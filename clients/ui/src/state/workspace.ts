@@ -92,8 +92,17 @@ export async function loadGitDiff(
   return { diff: reply.diff, truncated: reply.truncated };
 }
 
-export async function loadGitCommit(sessionId: string, sha: string): Promise<GitCommitDetail> {
-  const reply = await invoke({ type: "workspace_git_commit", session_id: sessionId, sha });
+export async function loadGitCommit(
+  sessionId: string,
+  sha: string,
+  path?: string,
+): Promise<GitCommitDetail> {
+  const reply = await invoke({
+    type: "workspace_git_commit",
+    session_id: sessionId,
+    sha,
+    ...(path ? { path } : {}),
+  });
   if (reply.type !== "workspace_git_commit") throw unexpected(reply);
   const { type: _, ...detail } = reply;
   return detail;

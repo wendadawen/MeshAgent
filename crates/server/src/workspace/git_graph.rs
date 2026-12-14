@@ -13,7 +13,7 @@ use crate::workspace::git_diff_filter::{
 use crate::workspace::traits::{GitGraphData, WorkspaceError};
 
 const MAX_COMMITS_LIMIT: u32 = 200;
-const MAX_DIFF_BYTES: usize = 128 * 1024;
+const MAX_DIFF_BYTES: usize = 256 * 1024;
 
 fn validate_sha(sha: &str) -> Result<&str, WorkspaceError> {
     let trimmed = sha.trim();
@@ -382,15 +382,51 @@ pub(super) async fn load_git_diff(
 }
 
 /// 读取单次提交的作者、时间、完整消息、变更文件列表与有界 diff 原文。
+/// 传入 `path` 时仅按单文件拉取有界 diff（跳过元信息与全量文件列表），避免被同提交内的大文件截断连累。
 pub(super) async fn load_git_commit_detail(
     dir: &Path,
     data_dir: &Path,
     sha: &str,
+    path: Option<&str>,
 ) -> Result<GitCommitDetail, WorkspaceError> {
     let sha = validate_sha(sha)?;
+    let clean_path = match path.filter(|s| !s.is_empty()) {
+        Some(p) => Some(validate_rel_path(p)?),
+        None => None,
+    };
     let Some(repo_root) = resolve_repo_root(dir).await? else {
         return Err(WorkspaceError::Git("当前目录不是 Git 仓库".into()));
     };
+    if let Some(p) = clean_path {
+        if is_raw_repo_path_sensitive(&repo_root, data_dir, p) {
+            return Err(WorkspaceError::FileAccessDenied(
+                "禁止查看受保护的敏感凭据文件差异".into(),
+            ));
+        }
+        let diff_args = [
+            "--literal-pathspecs",
+            "show",
+            "--format=",
+            "--patch",
+            "--no-ext-diff",
+            "--no-textconv",
+            sha,
+            "--",
+            p,
+        ];
+        let (raw_diff, diff_capped) = run_git_bounded(&repo_root, &diff_args).await?;
+        let (diff, truncated) =
+            truncate_diff(filter_sensitive_diff(&repo_root, data_dir, raw_diff));
+        return Ok(GitCommitDetail {
+            sha: sha.to_owned(),
+            author: String::new(),
+            timestamp: 0,
+            message: String::new(),
+            files: Vec::new(),
+            diff,
+            truncated: truncated || diff_capped,
+        });
+    }
     let meta_args = ["show", "-s", "--format=%H%x1f%an%x1f%at%x1f%B", sha];
     let status_args = ["show", "--name-status", "-z", "--format=", sha];
     let numstat_args = ["show", "--numstat", "-z", "--format=", sha];
@@ -505,80 +541,5 @@ mod tests {
         for bad in ["", "../secret", "a/../b", "/etc/passwd", "a\0b"] {
             assert!(validate_rel_path(bad).is_err(), "应拦截非法路径 {bad:?}");
         }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn load_git_diff_blocks_symlink_bypasses_and_reads_special_filenames() {
-        let base = std::env::temp_dir().join(format!("mesh-graph-diff-{}", uuid::Uuid::new_v4()));
-        let repo = base.join("repo");
-        let data = base.join("hub_data");
-        std::fs::create_dir_all(repo.join("docs")).expect("创建 docs");
-        std::fs::create_dir_all(repo.join("sub")).expect("创建 sub");
-        std::fs::create_dir_all(repo.join("a")).expect("创建 a");
-
-        assert!(run_git(&repo, &["init"]).await.is_ok());
-        std::fs::write(repo.join(".env"), "SECRET=committed_top\n").expect("写 .env");
-        std::fs::write(repo.join(".env.example"), "EXAMPLE=1\n").expect("写模板");
-        std::fs::write(repo.join("sub/.env"), "SUB_SECRET=committed_sub\n").expect("写 sub/.env");
-        std::fs::write(repo.join("docs/v1..v2.md"), "v1\n").expect("写 v1..v2.md");
-        std::fs::write(repo.join("-notes.txt"), "n1\n").expect("写 -notes.txt");
-        std::fs::write(repo.join(":draft.md"), "d1\n").expect("写 :draft.md");
-        assert!(run_git(&repo, &["add", "-A"]).await.is_ok());
-        assert!(
-            run_git(
-                &repo,
-                &[
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@local",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "commit",
-                    "-m",
-                    "init",
-                ],
-            )
-            .await
-            .is_ok()
-        );
-
-        // 1) `.env` 替换为指向 `.env.example` 的软链；2) `a/link` 指向 `../sub/.env`。
-        std::fs::remove_file(repo.join(".env")).expect("删除 .env");
-        std::os::unix::fs::symlink(".env.example", repo.join(".env")).expect("创建 .env 软链");
-        std::os::unix::fs::symlink("../sub/.env", repo.join("a/link")).expect("创建 a/link 软链");
-        std::fs::write(repo.join("docs/v1..v2.md"), "v2\n").expect("改 v1..v2.md");
-        std::fs::write(repo.join("-notes.txt"), "n2\n").expect("改 -notes.txt");
-        std::fs::write(repo.join(":draft.md"), "d2\n").expect("改 :draft.md");
-
-        assert!(matches!(
-            load_git_diff(&repo, &data, Some(".env"), false).await,
-            Err(WorkspaceError::FileAccessDenied(_))
-        ));
-        assert!(matches!(
-            load_git_diff(&repo, &data, Some("a/link"), false).await,
-            Err(WorkspaceError::FileAccessDenied(_))
-        ));
-        let (all_diff, _) = load_git_diff(&repo, &data, None, false)
-            .await
-            .expect("读取全仓 diff");
-        assert!(!all_diff.contains("committed_top"));
-        assert!(!all_diff.contains("committed_sub"));
-
-        let (v_diff, _) = load_git_diff(&repo, &data, Some("docs/v1..v2.md"), false)
-            .await
-            .expect("读取 docs/v1..v2.md");
-        assert!(v_diff.contains("+v2"));
-        let (dash_diff, _) = load_git_diff(&repo, &data, Some("-notes.txt"), false)
-            .await
-            .expect("读取 -notes.txt");
-        assert!(dash_diff.contains("+n2"));
-        let (colon_diff, _) = load_git_diff(&repo, &data, Some(":draft.md"), false)
-            .await
-            .expect("读取 :draft.md");
-        assert!(colon_diff.contains("+d2"));
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

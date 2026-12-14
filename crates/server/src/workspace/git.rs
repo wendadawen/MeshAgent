@@ -64,8 +64,9 @@ impl GitOps for LocalGitOps {
         &self,
         dir: &Path,
         sha: &str,
+        path: Option<&str>,
     ) -> Result<GitCommitDetail, WorkspaceError> {
-        git_graph::load_git_commit_detail(dir, &self.data_dir, sha).await
+        git_graph::load_git_commit_detail(dir, &self.data_dir, sha, path).await
     }
 }
 

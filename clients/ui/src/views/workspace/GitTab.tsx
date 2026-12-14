@@ -87,10 +87,16 @@ export function GitTab(props: { session: Session }) {
   const [detail, setDetail] = useState<GitCommitDetail | null>(null);
   const [detailFile, setDetailFile] = useState<string | null>(null);
   const [detailFileFilter, setDetailFileFilter] = useState("");
+  const [detailFileDiffs, setDetailFileDiffs] = useState<
+    Record<string, { diff: string; truncated: boolean }>
+  >({});
+  const [loadingFileDiff, setLoadingFileDiff] = useState(false);
+  const [detailFileErr, setDetailFileErr] = useState<string | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const mountedRef = useRef(true);
   const graphReqRef = useRef(0);
   const detailReqRef = useRef(0);
+  const fileDiffReqRef = useRef(0);
   const prevConnectedRef = useRef(connected);
 
   useEffect(() => {
@@ -99,6 +105,7 @@ export function GitTab(props: { session: Session }) {
       mountedRef.current = false;
       graphReqRef.current += 1;
       detailReqRef.current += 1;
+      fileDiffReqRef.current += 1;
     };
   }, []);
 
@@ -151,15 +158,23 @@ export function GitTab(props: { session: Session }) {
 
   const closeDetail = useCallback(() => {
     detailReqRef.current += 1;
+    fileDiffReqRef.current += 1;
     setLoadingDetail(false);
+    setLoadingFileDiff(false);
     setDetail(null);
     setDetailFile(null);
+    setDetailFileDiffs({});
+    setDetailFileErr(null);
     setDetailFileFilter("");
   }, []);
 
   const openCommit = async (sha: string) => {
     const seq = (detailReqRef.current += 1);
+    fileDiffReqRef.current += 1;
     setLoadingDetail(true);
+    setLoadingFileDiff(false);
+    setDetailFileDiffs({});
+    setDetailFileErr(null);
     try {
       const d = await loadGitCommit(session.id, sha);
       if (mountedRef.current && detailReqRef.current === seq) {
@@ -171,6 +186,53 @@ export function GitTab(props: { session: Session }) {
     } finally {
       if (mountedRef.current && detailReqRef.current === seq) setLoadingDetail(false);
     }
+  };
+
+  // 整次提交被截断时，点击具体文件按单文件单独拉取其 256 KB Diff，避免被前排大文件挤掉。
+  const selectDetailFile = (path: string | null) => {
+    const next = path !== null && detailFile === path ? null : path;
+    setDetailFile(next);
+    const seq = (fileDiffReqRef.current += 1);
+    setDetailFileErr(null);
+    if (!next || !detail || !detail.truncated || detailFileDiffs[next]) {
+      setLoadingFileDiff(false);
+      return;
+    }
+    const commitSeq = detailReqRef.current;
+    const sha = detail.sha;
+    setLoadingFileDiff(true);
+    void (async () => {
+      try {
+        const res = await loadGitCommit(session.id, sha, next);
+        if (
+          mountedRef.current &&
+          fileDiffReqRef.current === seq &&
+          detailReqRef.current === commitSeq
+        ) {
+          setDetailFileDiffs((prev) => ({
+            ...prev,
+            [next]: { diff: res.diff, truncated: res.truncated },
+          }));
+        }
+      } catch (err) {
+        if (
+          mountedRef.current &&
+          fileDiffReqRef.current === seq &&
+          detailReqRef.current === commitSeq
+        ) {
+          reportError(err);
+          setDetailFileErr("加载该文件 Diff 失败，可再次点击重试");
+        }
+      } finally {
+        if (
+          mountedRef.current &&
+          fileDiffReqRef.current === seq &&
+          detailReqRef.current === commitSeq
+        ) {
+          setLoadingFileDiff(false);
+        }
+      }
+    })();
   };
 
   const openDirtyDiff = async (file: GitStatusFile | null) => {
@@ -284,7 +346,7 @@ export function GitTab(props: { session: Session }) {
           ) : null}
         </div>
         <div className={styles.detailBody}>
-          {dirtyDiff.truncated ? <div className={styles.sectionLabel}>前 128 KB</div> : null}
+          {dirtyDiff.truncated ? <div className={styles.sectionLabel}>前 256 KB</div> : null}
           {dirtyDiff.diff ? (
             <DiffLines diff={dirtyDiff.diff} />
           ) : (
@@ -296,7 +358,12 @@ export function GitTab(props: { session: Session }) {
   }
 
   if (detail) {
-    const shownDiff = filterDiffByFile(detail.diff, detailFile);
+    const useRemoteFile = Boolean(detailFile && detail.truncated);
+    const remoteFile = useRemoteFile && detailFile ? detailFileDiffs[detailFile] : undefined;
+    const shownDiff = useRemoteFile
+      ? (remoteFile?.diff ?? null)
+      : filterDiffByFile(detail.diff, detailFile);
+    const shownTruncated = useRemoteFile ? Boolean(remoteFile?.truncated) : detail.truncated;
     return (
       <div className={styles.root}>
         <div className={styles.header}>
@@ -330,7 +397,7 @@ export function GitTab(props: { session: Session }) {
               <button
                 type="button"
                 className={styles.clearFilter}
-                onClick={() => setDetailFile(null)}
+                onClick={() => selectDetailFile(null)}
               >
                 查看全部
               </button>
@@ -354,7 +421,7 @@ export function GitTab(props: { session: Session }) {
                 className={
                   detailFile === f.path ? `${styles.fileRow} ${styles.fileRowOn}` : styles.fileRow
                 }
-                onClick={() => setDetailFile((cur) => (cur === f.path ? null : f.path))}
+                onClick={() => selectDetailFile(f.path)}
               >
                 <span className={styles.fileStatus} data-st={f.status}>
                   {f.status}
@@ -366,13 +433,13 @@ export function GitTab(props: { session: Session }) {
               </button>
             ))}
           </div>
-          <div className={styles.sectionLabel}>Diff{detail.truncated ? "（前 128 KB）" : ""}</div>
-          {shownDiff === null ? (
-            <div className={styles.empty}>
-              {detail.truncated
-                ? "未在已加载 Diff 中找到该文件（提交 Diff 已截断）"
-                : "未找到该文件的文本差异"}
-            </div>
+          <div className={styles.sectionLabel}>Diff{shownTruncated ? "（前 256 KB）" : ""}</div>
+          {useRemoteFile && loadingFileDiff && !remoteFile ? (
+            <div className={styles.empty}>正在加载文件 Diff…</div>
+          ) : useRemoteFile && detailFileErr && !remoteFile ? (
+            <div className={styles.empty}>{detailFileErr}</div>
+          ) : shownDiff === null ? (
+            <div className={styles.empty}>未找到该文件的文本差异</div>
           ) : shownDiff ? (
             <DiffLines diff={shownDiff} />
           ) : (

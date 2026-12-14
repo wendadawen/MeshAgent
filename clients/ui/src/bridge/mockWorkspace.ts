@@ -197,14 +197,17 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
       }
       case "workspace_git_commit": {
         const commit = SAMPLE_COMMITS.find((c) => c.sha === command.sha) ?? SAMPLE_COMMITS[0]!;
+        const target = command.path ?? "crates/server/src/lib.rs";
         return {
           type: "workspace_git_commit",
           sha: commit.sha,
           author: commit.author,
           timestamp: commit.timestamp,
           message: commit.message,
-          files: [{ status: "M", path: "crates/server/src/lib.rs", additions: 12, deletions: 3 }],
-          diff: "@@ -1,3 +1,5 @@\n //! Hub 核心服务端入口。\n+pub async fn start_server() {}\n",
+          files: command.path
+            ? []
+            : [{ status: "M", path: "crates/server/src/lib.rs", additions: 12, deletions: 3 }],
+          diff: `diff --git a/${target} b/${target}\n--- a/${target}\n+++ b/${target}\n@@ -1,3 +1,5 @@\n //! Hub 核心服务端入口。\n+pub async fn start_server() {}\n`,
           truncated: false,
         };
       }

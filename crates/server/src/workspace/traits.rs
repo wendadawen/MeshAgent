@@ -95,10 +95,11 @@ pub trait GitOps: Send + Sync {
         staged: bool,
     ) -> Result<(String, bool), WorkspaceError>;
 
-    /// 读取单次提交的改动文件列表与有界 diff 原文。
+    /// 读取单次提交的改动文件列表与有界 diff 原文（传入 `path` 时仅按该单文件拉取 diff）。
     async fn git_commit_detail(
         &self,
         dir: &Path,
         sha: &str,
+        path: Option<&str>,
     ) -> Result<GitCommitDetail, WorkspaceError>;
 }

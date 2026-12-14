@@ -89,3 +89,57 @@ it("筛选缺失第一父提交时不误连主线，其他父提交独立分叉"
   expect(second.lane).toBe(1);
   expect(third.lane).toBe(2);
 });
+
+it("整次提交 Diff 被前排大文件截断时，点选后续文件按单文件单独拉取并缓存", async () => {
+  vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
+    branch: "main",
+    branches: [],
+    dirty_files: [],
+    commits: [commit("big1", "root")],
+  });
+  const loadCommit = vi
+    .spyOn(workspace, "loadGitCommit")
+    .mockImplementation(async (_sid, sha, path) => {
+      if (path === "docs/dev/工作日志.md") {
+        return {
+          ...commit(sha, "root"),
+          files: [],
+          diff: "diff --git a/docs/dev/工作日志.md b/docs/dev/工作日志.md\n@@ -1 +1,2 @@\n+新增日志行\n",
+          truncated: false,
+        };
+      }
+      return {
+        ...commit(sha, "root"),
+        message: "含大 HTML 的提交",
+        files: [
+          { path: "docs/report.html", status: "M", additions: 199, deletions: 283 },
+          { path: "docs/dev/工作日志.md", status: "M", additions: 6, deletions: 0 },
+        ],
+        diff: "diff --git a/docs/report.html b/docs/report.html\n+<html>huge...",
+        truncated: true,
+      };
+    });
+  const session = makeSession({
+    id: "git-trunc",
+    title: "项目",
+    provider: "codex",
+    model: "gpt-5.6-sol",
+  });
+  render(<GitTab session={session} />);
+  fireEvent.click(await screen.findByRole("button", { name: /提交 big1/ }));
+  expect(await screen.findByText("Diff（前 256 KB）")).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: /工作日志\.md/ }));
+  expect(await screen.findByText("+新增日志行")).toBeTruthy();
+  expect(loadCommit).toHaveBeenCalledWith("git-trunc", "big1", "docs/dev/工作日志.md");
+  // 单文件本身未截断时，不显示误导性的“前 256 KB”标签。
+  expect(screen.getByText("Diff")).toBeTruthy();
+  expect(screen.queryByText("Diff（前 256 KB）")).toBeNull();
+
+  // 切回查看全部再点同一文件，直接命中缓存不重复请求。
+  fireEvent.click(screen.getByRole("button", { name: "查看全部" }));
+  expect(screen.getByText("Diff（前 256 KB）")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: /工作日志\.md/ }));
+  expect(await screen.findByText("+新增日志行")).toBeTruthy();
+  expect(loadCommit).toHaveBeenCalledTimes(2);
+});

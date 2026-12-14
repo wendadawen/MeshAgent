@@ -168,12 +168,20 @@ pub(crate) async fn dispatch(state: &AppState, conn_id: uuid::Uuid, command: Com
                 Err(err) => fail(err),
             }
         }
-        Command::WorkspaceGitCommit { session_id, sha } => {
+        Command::WorkspaceGitCommit {
+            session_id,
+            sha,
+            path,
+        } => {
             let root = match session_root_dir(state, &session_id).await {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
-            match state.git.git_commit_detail(&root, &sha).await {
+            match state
+                .git
+                .git_commit_detail(&root, &sha, path.as_deref())
+                .await
+            {
                 Ok(detail) => ok(Reply::WorkspaceGitCommit(detail)),
                 Err(err) => fail(err),
             }

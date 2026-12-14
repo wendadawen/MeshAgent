@@ -319,8 +319,9 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
         &pool,
         "gitview",
         Command::WorkspaceGitCommit {
-            session_id: sid,
+            session_id: sid.clone(),
             sha: head.sha.clone(),
+            path: None,
         },
     )
     .await?
@@ -335,6 +336,41 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
     );
     assert!(detail.files.iter().all(|f| !f.path.ends_with(".env")));
     assert!(!detail.diff.contains("ROOT_SECRET"));
+
+    // 提交详情按单文件精确拉取应返回该文件 diff 并持续拦截敏感路径
+    let Reply::WorkspaceGitCommit(single) = rpc(
+        &pool,
+        "gitview",
+        Command::WorkspaceGitCommit {
+            session_id: sid.clone(),
+            sha: head.sha.clone(),
+            path: Some("子目录 app/中文 说明.txt".into()),
+        },
+    )
+    .await?
+    else {
+        return Err("期望单文件 WorkspaceGitCommit 响应".into());
+    };
+    assert!(single.diff.contains("中文 说明.txt"));
+    assert!(!single.diff.contains("ROOT_SECRET"));
+    let sensitive_commit = pool
+        .send_command(
+            "gitview",
+            Command::WorkspaceGitCommit {
+                session_id: sid,
+                sha: head.sha.clone(),
+                path: Some(".env".into()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            sensitive_commit,
+            Err(ConnectorError::Remote(ref payload))
+                if payload.code == ErrorCode::FileAccessDenied
+        ),
+        "单文件提交详情必须拦截敏感路径，实际: {sensitive_commit:?}"
+    );
 
     // 非 Git 目录保持原契约：git_graph 报 Workspace 错误，git_diff 返回空差异
     let non_git_dir = tmp.path().join("非仓库 目录");

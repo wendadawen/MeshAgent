@@ -250,8 +250,14 @@ pub enum Command {
         #[serde(default)]
         staged: bool,
     },
-    /// 查询单次 Git 提交的改动文件与有界 diff。
-    WorkspaceGitCommit { session_id: String, sha: String },
+    /// 查询单次 Git 提交的改动文件与有界 diff（传入 `path` 时仅拉取该单文件的 diff，避免被同提交大文件截断连累）。
+    WorkspaceGitCommit {
+        session_id: String,
+        sha: String,
+        #[serde(default)]
+        #[ts(optional)]
+        path: Option<String>,
+    },
     /// 查询当前会话的真实操作系统进程树（Agent CLI 及其派生子进程）。
     SessionProcessTree { session_id: String },
     /// 优雅终止当前会话进程树中的指定派生子进程（禁止终止根进程）。

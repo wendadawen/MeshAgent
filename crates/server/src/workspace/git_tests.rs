@@ -102,7 +102,7 @@ async fn git_graph_and_commit_detail_work_on_real_repo() -> Result<(), Workspace
         .ok_or_else(|| WorkspaceError::Git("missing head".into()))?;
     assert_eq!(head.message, "add note");
 
-    let detail = ops.git_commit_detail(&root, &head.sha).await?;
+    let detail = ops.git_commit_detail(&root, &head.sha, None).await?;
     assert_eq!(detail.sha, head.sha);
     assert!(
         detail
@@ -207,4 +207,151 @@ fn commit_rename_and_copy_preserve_exact_destination_names() {
             ("plain", "A", 1, 0)
         ]
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn load_git_diff_blocks_symlink_bypasses_and_reads_special_filenames() {
+    let base = std::env::temp_dir().join(format!("mesh-graph-diff-{}", uuid::Uuid::new_v4()));
+    let repo = base.join("repo");
+    let data = base.join("hub_data");
+    std::fs::create_dir_all(repo.join("docs")).expect("创建 docs");
+    std::fs::create_dir_all(repo.join("sub")).expect("创建 sub");
+    std::fs::create_dir_all(repo.join("a")).expect("创建 a");
+
+    assert!(run_git(&repo, &["init"]).await.expect("git init").ok);
+    std::fs::write(repo.join(".env"), "SECRET=committed_top\n").expect("写 .env");
+    std::fs::write(repo.join(".env.example"), "EXAMPLE=1\n").expect("写模板");
+    std::fs::write(repo.join("sub/.env"), "SUB_SECRET=committed_sub\n").expect("写 sub/.env");
+    std::fs::write(repo.join("docs/v1..v2.md"), "v1\n").expect("写 v1..v2.md");
+    std::fs::write(repo.join("-notes.txt"), "n1\n").expect("写 -notes.txt");
+    std::fs::write(repo.join(":draft.md"), "d1\n").expect("写 :draft.md");
+    assert!(run_git(&repo, &["add", "-A"]).await.expect("git add").ok);
+    assert!(
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .await
+        .expect("git commit")
+        .ok
+    );
+
+    // 1) `.env` 替换为指向 `.env.example` 的软链；2) `a/link` 指向 `../sub/.env`。
+    std::fs::remove_file(repo.join(".env")).expect("删除 .env");
+    std::os::unix::fs::symlink(".env.example", repo.join(".env")).expect("创建 .env 软链");
+    std::os::unix::fs::symlink("../sub/.env", repo.join("a/link")).expect("创建 a/link 软链");
+    std::fs::write(repo.join("docs/v1..v2.md"), "v2\n").expect("改 v1..v2.md");
+    std::fs::write(repo.join("-notes.txt"), "n2\n").expect("改 -notes.txt");
+    std::fs::write(repo.join(":draft.md"), "d2\n").expect("改 :draft.md");
+
+    assert!(matches!(
+        git_graph::load_git_diff(&repo, &data, Some(".env"), false).await,
+        Err(WorkspaceError::FileAccessDenied(_))
+    ));
+    assert!(matches!(
+        git_graph::load_git_diff(&repo, &data, Some("a/link"), false).await,
+        Err(WorkspaceError::FileAccessDenied(_))
+    ));
+    let (all_diff, _) = git_graph::load_git_diff(&repo, &data, None, false)
+        .await
+        .expect("读取全仓 diff");
+    assert!(!all_diff.contains("committed_top"));
+    assert!(!all_diff.contains("committed_sub"));
+
+    let (v_diff, _) = git_graph::load_git_diff(&repo, &data, Some("docs/v1..v2.md"), false)
+        .await
+        .expect("读取 docs/v1..v2.md");
+    assert!(v_diff.contains("+v2"));
+    let (dash_diff, _) = git_graph::load_git_diff(&repo, &data, Some("-notes.txt"), false)
+        .await
+        .expect("读取 -notes.txt");
+    assert!(dash_diff.contains("+n2"));
+    let (colon_diff, _) = git_graph::load_git_diff(&repo, &data, Some(":draft.md"), false)
+        .await
+        .expect("读取 :draft.md");
+    assert!(colon_diff.contains("+d2"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_sensitive()
+-> Result<(), WorkspaceError> {
+    let root = init_temp_repo().await?;
+    let huge = "0123456789abcdef".repeat(20_000); // ~320 KB > 256 KB
+    tokio::fs::write(root.join("a_huge.html"), format!("{huge}\n"))
+        .await
+        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    tokio::fs::write(root.join("z_中文日志.md"), "第一行\n第二行\n")
+        .await
+        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    tokio::fs::write(root.join(".env"), "TOP_SECRET=1\n")
+        .await
+        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    assert!(run_git(&root, &["add", "-A"]).await?.ok);
+    assert!(
+        run_git(
+            &root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "huge html plus small note",
+            ],
+        )
+        .await?
+        .ok
+    );
+
+    let ops = LocalGitOps::with_data_dir(PathBuf::new());
+    let graph = ops.git_graph(&root, 10, None, None).await?;
+    let head = graph
+        .commits
+        .first()
+        .ok_or_else(|| WorkspaceError::Git("missing head".into()))?;
+
+    // 整次提交被前排大 HTML 截断在 256 KB，尾部小文件不在整包 diff 中。
+    let whole = ops.git_commit_detail(&root, &head.sha, None).await?;
+    assert!(whole.truncated);
+    assert!(whole.files.iter().any(|f| f.path == "z_中文日志.md"));
+    assert!(whole.files.iter().all(|f| f.path != ".env"));
+    assert!(!whole.diff.contains("第一行"));
+
+    // 按单文件拉取时，直接得到该文件的完整未截断 diff；敏感路径依然拦截。
+    let tail = ops
+        .git_commit_detail(&root, &head.sha, Some("z_中文日志.md"))
+        .await?;
+    assert!(!tail.truncated);
+    assert!(tail.diff.contains("+第一行"));
+    assert!(tail.diff.contains("+第二行"));
+
+    let big = ops
+        .git_commit_detail(&root, &head.sha, Some("a_huge.html"))
+        .await?;
+    assert!(big.truncated);
+    assert!(!big.diff.is_empty());
+
+    assert!(matches!(
+        ops.git_commit_detail(&root, &head.sha, Some(".env")).await,
+        Err(WorkspaceError::FileAccessDenied(_))
+    ));
+
+    let _ = tokio::fs::remove_dir_all(&root).await;
+    Ok(())
 }
