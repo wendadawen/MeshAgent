@@ -103,7 +103,7 @@ pub(crate) async fn connect_lan(
     .await?;
     let raw: Box<dyn Channel> = Box::new(WsChannel::from_client(socket, normalized, budget));
     let ch = handshake_pinned_initiator(raw, pinned).await?;
-    ch.unlock_large_frames();
+    ch.unlock_large_frames().await?;
     Ok(ch)
 }
 
@@ -163,7 +163,7 @@ mod tests {
             .expect("连接结果");
         assert!(!client.peer_label().is_empty());
         assert!(!server.peer_label().is_empty());
-        server.unlock_large_frames();
+        server.unlock_large_frames().await.expect("unlock");
 
         let text = b"hello".to_vec();
         let binary = vec![0xff, 0xfe, 0x00];
@@ -213,7 +213,7 @@ mod tests {
             .expect("connect");
 
         let payload = vec![42u8; 96 * 1024];
-        server.unlock_large_frames();
+        server.unlock_large_frames().await.expect("unlock");
         client.send(payload.clone()).await.expect("send");
         let got = server.recv().await.expect("recv").expect("some");
         assert_eq!(got, payload);

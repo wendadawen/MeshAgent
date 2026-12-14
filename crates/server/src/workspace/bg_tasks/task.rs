@@ -26,6 +26,9 @@ pub(super) struct TaskState {
     pub(super) exit_code: Option<i32>,
     pub(super) finished_at: Option<i64>,
     pub(super) log: LogBuf,
+    pub(super) wake_pending: Option<String>,
+    // 停机仅让驱动退出；持久态和保留策略仍按 Running 处理。
+    shutdown_exit: bool,
 }
 
 pub(super) struct ManagedTask {
@@ -68,6 +71,8 @@ impl ManagedTask {
                 exit_code: None,
                 finished_at: None,
                 log: LogBuf::default(),
+                wake_pending: None,
+                shutdown_exit: false,
             }),
             cancel,
         });
@@ -96,6 +101,8 @@ impl ManagedTask {
                 exit_code: record.exit_code,
                 finished_at: record.finished_at,
                 log,
+                wake_pending: record.wake_pending,
+                shutdown_exit: false,
             }),
             cancel,
         });
@@ -118,23 +125,36 @@ impl ManagedTask {
             fire_at: self.fire_at,
             log,
             log_truncated,
+            wake_pending: guard.wake_pending.clone(),
         }
     }
 
     pub(super) fn is_running(&self) -> bool {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.status == BgTaskStatus::Running
+        guard.status == BgTaskStatus::Running && !guard.shutdown_exit
     }
 
-    pub(super) fn retention_key(&self) -> (bool, i64) {
+    pub(super) fn mark_shutdown(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.shutdown_exit = guard.status == BgTaskStatus::Running;
+    }
+
+    pub(super) fn pending(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wake_pending
+            .clone()
+    }
+
+    pub(super) fn retention_key(&self) -> Retention {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let is_running = guard.status == BgTaskStatus::Running;
-        let ts = if is_running {
-            self.started_at
-        } else {
-            guard.finished_at.unwrap_or(self.started_at)
-        };
-        (is_running, ts)
+        retention(
+            guard.status,
+            self.started_at,
+            guard.finished_at,
+            guard.wake_pending.is_some(),
+        )
     }
 
     /// 原子地从运行态迁移到唯一终态；若已进入终态则保持原状并返回 false。
@@ -144,7 +164,7 @@ impl ManagedTask {
         exit_code: Option<i32>,
         finished_at: i64,
     ) -> bool {
-        self.finish_with_note(status, exit_code, finished_at, None)
+        self.finish_with_note(status, exit_code, finished_at, None, None)
     }
 
     pub(super) fn finish_with_note(
@@ -153,12 +173,15 @@ impl ManagedTask {
         exit_code: Option<i32>,
         finished_at: i64,
         note: Option<&str>,
+        wake_pending: Option<String>,
     ) -> bool {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.status != BgTaskStatus::Running {
             return false;
         }
         guard.status = status;
+        guard.wake_pending = wake_pending;
+        guard.shutdown_exit = false;
         guard.exit_code = exit_code;
         guard.finished_at = Some(finished_at);
         if let Some(line) = note {
@@ -188,7 +211,11 @@ impl ManagedTask {
             name: self.name.clone(),
             kind: self.kind,
             command: self.command.clone(),
-            status: guard.status,
+            status: if guard.shutdown_exit {
+                BgTaskStatus::Stopped
+            } else {
+                guard.status
+            },
             pid: guard.pid,
             exit_code: guard.exit_code,
             started_at: self.started_at,
@@ -299,6 +326,27 @@ pub(super) fn check_capacity_locked(
     Ok(())
 }
 
+pub(super) enum Retention {
+    Running(i64),
+    Pending,
+    Finished(i64),
+}
+
+fn retention(
+    status: BgTaskStatus,
+    started: i64,
+    finished: Option<i64>,
+    pending: bool,
+) -> Retention {
+    if status == BgTaskStatus::Running {
+        Retention::Running(started)
+    } else if pending {
+        Retention::Pending
+    } else {
+        Retention::Finished(finished.unwrap_or(started))
+    }
+}
+
 /// 按 `(时间, 位置)` 裁剪超额记录并保持剩余项原有相对顺序。
 /// - 运行中任务默认全保留；指定 `max_running` 时按开始时刻保留最新项。
 /// - 已结束任务按完成时刻（缺省回退开始时刻）保留最近 `max_finished` 项。
@@ -306,21 +354,25 @@ pub(super) fn retain_recent<T>(
     items: &mut Vec<T>,
     max_running: Option<usize>,
     max_finished: usize,
-    mut key_of: impl FnMut(&T) -> (bool, i64),
+    mut key_of: impl FnMut(&T) -> Retention,
 ) {
     let mut running = Vec::new();
     let mut finished = Vec::new();
+    let mut keep = vec![false; items.len()];
+    let mut history_slots = max_finished;
     for (idx, item) in items.iter().enumerate() {
-        let (is_run, ts) = key_of(item);
-        if is_run {
-            running.push((ts, idx));
-        } else {
-            finished.push((ts, idx));
+        match key_of(item) {
+            Retention::Running(ts) => running.push((ts, idx)),
+            Retention::Finished(ts) => finished.push((ts, idx)),
+            // 未获确认的唤醒不是可丢弃的历史，即使积压超过常规历史配额也须保留。
+            Retention::Pending => {
+                keep[idx] = true;
+                history_slots = history_slots.saturating_sub(1);
+            }
         }
     }
-    let mut keep = vec![false; items.len()];
     mark_recent(&mut keep, running, max_running);
-    mark_recent(&mut keep, finished, Some(max_finished));
+    mark_recent(&mut keep, finished, Some(history_slots));
     let mut mask = keep.into_iter();
     items.retain(|_| mask.next().unwrap_or(false));
 }
@@ -346,6 +398,7 @@ pub(super) fn build_updated_snapshot(
     status: BgTaskStatus,
     exit_code: Option<i32>,
     finished_at: i64,
+    wake_pending: Option<String>,
 ) -> SessionSnapshot {
     let mut tasks = Vec::with_capacity(bucket.items.len());
     let mut updated_target = None;
@@ -353,6 +406,7 @@ pub(super) fn build_updated_snapshot(
         let mut rec = item.to_persisted();
         if Arc::ptr_eq(item, target) {
             rec.status = status;
+            rec.wake_pending = wake_pending.clone();
             rec.exit_code = exit_code;
             rec.finished_at = Some(finished_at);
             updated_target = Some(rec);
@@ -394,13 +448,12 @@ pub(super) fn prune_finished_locked(
 
 pub(super) fn prune_persisted_tasks(tasks: &mut Vec<PersistedTask>) {
     retain_recent(tasks, None, MAX_FINISHED_PER_SESSION, |rec| {
-        let is_run = rec.status == BgTaskStatus::Running;
-        let ts = if is_run {
-            rec.started_at
-        } else {
-            rec.finished_at.unwrap_or(rec.started_at)
-        };
-        (is_run, ts)
+        retention(
+            rec.status,
+            rec.started_at,
+            rec.finished_at,
+            rec.wake_pending.is_some(),
+        )
     });
 }
 
@@ -434,4 +487,40 @@ pub(super) fn spawn_log_pump<R: AsyncRead + Unpin + Send + 'static>(
             guard.log.append(&buf[..n]);
         }
     })
+}
+
+/// 两条管道共享 500ms 宽限；超时后显式取消并等待，不让 JoinHandle 被丢弃后继续运行。
+pub(super) async fn drain_log_pumps(mut pumps: [Option<JoinHandle<()>>; 2]) -> bool {
+    let drained = tokio::time::timeout(Duration::from_millis(500), async {
+        for slot in &mut pumps {
+            if let Some(handle) = slot.as_mut() {
+                let _ = handle.await;
+                *slot = None;
+            }
+        }
+    })
+    .await
+    .is_ok();
+    for handle in pumps.into_iter().flatten() {
+        handle.abort();
+        let _ = handle.await;
+    }
+    drained
+}
+
+/// 主进程已 wait 后 Child::id() 为空，使用启动时记录的独立进程组清理继承管道的后代。
+pub(super) async fn reap_exited_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(group) = pid.filter(|id| *id > 1 && *id <= i32::MAX as u32) {
+        let mut kill = tokio::process::Command::new("/bin/kill");
+        kill.args(["-KILL", "--", &format!("-{group}")])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        if !matches!(tokio::time::timeout(Duration::from_secs(2), kill.status()).await, Ok(Ok(status)) if status.success())
+        {
+            tracing::warn!(group, "回收后台命令残留进程组失败或进程组已退出");
+        }
+    }
 }

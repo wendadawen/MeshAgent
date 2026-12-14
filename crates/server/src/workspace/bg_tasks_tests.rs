@@ -52,6 +52,7 @@ impl Harness {
                 "唤醒回调不应在全局任务表锁下执行"
             );
             let _ = wake_tx.send(n);
+            Box::pin(std::future::ready(Ok(())))
         }));
         Self {
             data_dir,
@@ -465,6 +466,7 @@ async fn archive_waits_for_inflight_wake_outside_tasks_lock() -> Result<(), Stri
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push("wake_done");
+        Box::pin(std::future::ready(Ok(())))
     }));
 
     let info = mgr

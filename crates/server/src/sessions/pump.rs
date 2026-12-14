@@ -11,10 +11,10 @@ use tokio::time::Instant;
 use crate::sessions::SessionError;
 use crate::sessions::collab::{CollabFinish, publish_turn_finished};
 use crate::sessions::engine::{self, Engine, now_ms};
-use crate::sessions::live::{LiveSession, is_busy, queue_snapshot};
+use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::pump_decisions::{on_approval, on_question};
 use crate::sessions::telemetry::{context_boundary, on_context};
-use crate::sessions::turn::{begin_system_turn, begin_turn, launch_promoted_message};
+use crate::sessions::turn::settle_after_turn;
 
 /// 流式文字/思考增量合并窗口（~22 Hz），在丝滑流式感与低 SQLite 写放大之间取得平衡。
 const DELTA_FLUSH_WINDOW: Duration = Duration::from_millis(45);
@@ -303,7 +303,7 @@ async fn on_process_state(
     live: &LiveSession,
     alive: bool,
 ) -> Result<(), SessionError> {
-    let session = {
+    let (rev, session) = {
         let mut state = live.inner.lock().await;
         if state.session.process_alive == alive {
             return Ok(());
@@ -316,9 +316,9 @@ async fn on_process_state(
         } else {
             state.driver_started_at = None;
         }
-        state.session.clone()
+        state.snapshot()
     };
-    engine::publish_session(engine, &session).await
+    live.persist_snapshot(engine, rev, &session, None).await
 }
 
 async fn apply_external_id(
@@ -326,7 +326,7 @@ async fn apply_external_id(
     live: &LiveSession,
     external_id: String,
 ) -> Result<(), SessionError> {
-    let (session, replaced) = {
+    let ((rev, session), replaced) = {
         let mut state = live.inner.lock().await;
         let replaced = state
             .session
@@ -338,13 +338,10 @@ async fn apply_external_id(
             state.session.context_used = None;
         }
         state.session.updated_at = now_ms();
-        (state.session.clone(), replaced)
+        (state.snapshot(), replaced)
     };
-    engine::persist(engine, &session).await?;
-    if replaced {
-        relay(engine, live, context_boundary(ContextResetKind::Switch)).await?;
-    }
-    engine::publish_session(engine, &session).await
+    let event = replaced.then(|| context_boundary(ContextResetKind::Switch));
+    live.persist_snapshot(engine, rev, &session, event).await
 }
 
 /// 底层 CLI 续聊失败并重置原生线程时，清理失效线程标识并记录上下文切换边界。
@@ -354,19 +351,23 @@ async fn on_session_reset(
     reason: String,
 ) -> Result<(), SessionError> {
     tracing::warn!(%reason, "底层原生会话已重置，已清理失效线程标识");
-    let session = {
+    let (rev, session) = {
         let mut state = live.inner.lock().await;
         state.session.external_id = None;
         state.session.context_used = None;
         state.session.updated_at = now_ms();
-        state.session.clone()
+        state.snapshot()
     };
-    engine::persist(engine, &session).await?;
-    relay(engine, live, context_boundary(ContextResetKind::Switch)).await?;
-    engine::publish_session(engine, &session).await
+    live.persist_snapshot(
+        engine,
+        rev,
+        &session,
+        Some(context_boundary(ContextResetKind::Switch)),
+    )
+    .await
 }
 
-async fn on_turn_finished(
+pub(super) async fn on_turn_finished(
     engine: &Engine,
     live: &Arc<LiveSession>,
     ok: bool,
@@ -376,7 +377,7 @@ async fn on_turn_finished(
 ) -> Result<(), SessionError> {
     let error =
         (!ok && !interrupted).then(|| error.unwrap_or_else(|| ErrorCode::TurnFailed.into()));
-    let (collab_parent, finished, promoted, drain_user, drain_system, detach) = {
+    let (collab_parent, finished) = {
         let mut state = live.inner.lock().await;
         let collab_parent = state
             .dispatched
@@ -385,27 +386,12 @@ async fn on_turn_finished(
         let Some(finished) = state.finish_turn_state(ok, interrupted) else {
             return Ok(());
         };
-        let detach = state.session.archived;
-        let promoted = (!detach)
-            .then(|| state.promoted_next.take())
-            .flatten()
-            .map(|msg| (msg, state.session.parent_id.is_none()));
-        let hold_user = finished.hold_queue || interrupted;
-        let drain_user = !detach && promoted.is_none() && !hold_user && !state.queue.is_empty();
-        let drain_system =
-            !detach && promoted.is_none() && !drain_user && !state.system_queue.is_empty();
-        (
-            collab_parent,
-            finished,
-            promoted,
-            drain_user,
-            drain_system,
-            detach,
-        )
+        (collab_parent, finished)
     };
-    let session_id = &finished.session.id;
-    engine::persist_and_publish(engine, &finished.session).await?;
-    publish_turn_finished(
+    let saved = live
+        .persist_snapshot(engine, finished.rev, &finished.session, None)
+        .await;
+    let published = publish_turn_finished(
         engine,
         &finished,
         ok,
@@ -414,42 +400,11 @@ async fn on_turn_finished(
         usage,
         CollabFinish::async_turn(collab_parent.as_deref()),
     )
-    .await?;
-    if detach {
-        live.detach_if_idle_locked(engine, None).await;
-        return Ok(());
-    }
-    if let Some((msg, is_top_level)) = promoted {
-        return launch_promoted_message(engine, live, msg, is_top_level).await;
-    }
-    if drain_user {
-        // 用户排队优先于系统续跑：先确保驱动就绪，再出队避免拉起失败丢失排队消息。
-        live.ensure_driver(engine).await?;
-        let next = {
-            let mut state = live.inner.lock().await;
-            let item = state.queue.pop_front();
-            let queue = queue_snapshot(&state.queue);
-            item.map(|msg| (msg.text, msg.images, queue))
-        };
-        if let Some((text, images, queue)) = next {
-            engine::publish(engine, Some(session_id), Event::QueueUpdated { queue }).await?;
-            begin_turn(engine, live, &text, images).await?;
-        }
-        return Ok(());
-    }
-    if drain_system {
-        live.ensure_driver(engine).await?;
-        let sys_text = live.inner.lock().await.system_queue.pop_front();
-        if let Some(text) = sys_text {
-            begin_system_turn(engine, live, &text).await?;
-        }
-        return Ok(());
-    }
-    // 繁忙期间若发生 MCP 配置变更或总控撤权，回合结束转空闲后立即卸载已过期的常驻驱动。
-    if live.inner.lock().await.mcp_dirty {
-        live.detach_if_idle_locked(engine, None).await;
-    }
-    Ok(())
+    .await;
+    let settled = settle_after_turn(engine, live).await;
+    saved?;
+    published?;
+    settled
 }
 
 async fn on_driver_closed(
@@ -457,56 +412,38 @@ async fn on_driver_closed(
     live: &Arc<LiveSession>,
     generation: u64,
 ) -> Result<(), SessionError> {
-    let outcome = {
+    let idle = {
         let mut state = live.inner.lock().await;
         if state.driver_gen != generation {
             return Ok(());
         }
         state.driver = None;
         state.driver_started_at = None;
+        state.applied_auto_compact = None;
+        state.mcp_dirty = false;
         let was_alive = state.session.process_alive;
         state.session.process_alive = false;
-        if !is_busy(state.session.status) {
-            if !was_alive {
-                return Ok(());
-            }
+        if is_busy(state.session.status) {
+            None
+        } else if was_alive {
             state.session.updated_at = now_ms();
-            (state.session.clone(), None)
+            Some(state.snapshot())
         } else {
-            let collab_parent = state
-                .dispatched
-                .then(|| state.session.parent_id.clone())
-                .flatten();
-            let finished = state.finish_turn_state(false, false);
-            let promoted = (!state.session.archived)
-                .then(|| state.promoted_next.take())
-                .flatten()
-                .map(|msg| (msg, state.session.parent_id.is_none()));
-            (
-                state.session.clone(),
-                finished.map(|turn| (turn, collab_parent, promoted)),
-            )
+            return Ok(());
         }
     };
-    let (session, active_turn) = outcome;
-    let Some((finished, collab_parent, promoted)) = active_turn else {
-        return engine::persist_and_publish(engine, &session).await;
-    };
-    engine::persist_and_publish(engine, &finished.session).await?;
-    publish_turn_finished(
+    if let Some((rev, session)) = idle {
+        return live.persist_snapshot(engine, rev, &session, None).await;
+    }
+    on_turn_finished(
         engine,
-        &finished,
+        live,
         false,
         false,
         Some(ErrorCode::AgentExited.into()),
         None,
-        CollabFinish::async_turn(collab_parent.as_deref()),
     )
-    .await?;
-    if let Some((msg, is_top_level)) = promoted {
-        launch_promoted_message(engine, live, msg, is_top_level).await?;
-    }
-    Ok(())
+    .await
 }
 
 #[cfg(test)]

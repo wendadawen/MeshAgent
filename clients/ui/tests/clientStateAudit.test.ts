@@ -235,21 +235,36 @@ describe("client 状态与桥接终审回归", () => {
     expect(useMesh.getState().queues.s1).toEqual([]);
 
     useMesh.setState({ timelines: {} });
+    const req4 = deferred<Reply>();
+    let waitGetN = 0;
     const hWait = makeHarness({
       hubs: [HUB_A],
       sessionsByHub: { "hub-a": [{ ...s1, status: "waiting_approval" }] },
-      onInvoke: (_id, cmd) => (cmd.type === "get_session" ? req3.promise : undefined),
+      onInvoke: (_id, cmd) =>
+        cmd.type === "get_session"
+          ? (waitGetN += 1) === 1
+            ? req3.promise
+            : req4.promise
+          : undefined,
     });
     stopConn();
     stopConn = startConnection(hWait.bridge);
-    await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
+    await waitFor(() => expect(useMesh.getState().sessions).toHaveLength(1));
     const p3 = ensureLoaded("s1");
     restoreSessionList([{ ...s1, status: "waiting_approval" }]);
     req3.resolve(
       detailOf(s1, [env(1, "s1", { type: "user_message", text: "旧快照", images: [] })]),
     );
-    await p3;
+    await waitFor(() => expect(waitGetN).toBe(2));
     expect(useMesh.getState().timelines.s1).toBeUndefined();
+    req4.resolve(
+      detailOf(s1, [env(2, "s1", { type: "user_message", text: "新审批快照", images: [] })]),
+    );
+    await p3;
+    expect(useMesh.getState().timelines.s1?.entries[0]).toMatchObject({
+      kind: "user",
+      text: "新审批快照",
+    });
   });
 
   it("bootstrap 局部失败不阻塞已存 Hub 加载，且通知点击保持可用", async () => {

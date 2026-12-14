@@ -7,7 +7,7 @@ use mesh_protocol::{Session, SessionProcessInfo};
 use tokio::process::Command;
 
 use crate::sessions::SessionError;
-use crate::sessions::engine::{self, now_ms};
+use crate::sessions::engine::now_ms;
 use crate::sessions::live::{is_busy, provider_err};
 use crate::sessions::manager::SessionManager;
 
@@ -91,14 +91,15 @@ impl SessionManager {
         };
         driver.warm_up().await.map_err(provider_err)?;
         let now = now_ms();
-        let session = {
+        let (rev, session) = {
             let mut state = live.inner.lock().await;
             state.session.process_alive = true;
             state.mark_active(now);
             state.driver_started_at.get_or_insert(now);
-            state.session.clone()
+            state.snapshot()
         };
-        engine::publish_session(&self.engine, &session).await?;
+        live.persist_snapshot(&self.engine, rev, &session, None)
+            .await?;
         Ok(session)
     }
 

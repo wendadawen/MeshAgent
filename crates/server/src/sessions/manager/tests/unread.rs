@@ -205,3 +205,41 @@ async fn send_message_atomically_clears_paused_flag_and_preserves_event_order() 
     let _ = tokio::fs::remove_dir_all(&h.data_dir).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn stale_running_and_unread_snapshots_cannot_overwrite_or_broadcast_after_read()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = harness().await?;
+    let m = &h.manager;
+    let session = m.create_session(mock_params(None, None, None)).await?;
+    let live = m.live_for(&session.id).await?;
+    // 先捕获运行中与未读两个快照，模拟释放 inner 后旧任务被挂起、已读抢先提交。
+    let ((running_rev, running), finished) = {
+        let mut state = live.inner.lock().await;
+        state.session.status = SessionStatus::Running;
+        state.turn_id = Some("逆序测试".into());
+        state.session.external_id = Some("原生线程".into());
+        let running = state.snapshot();
+        let finished = state.finish_turn_state(true, false).ok_or("缺少收尾快照")?;
+        (running, finished)
+    };
+    assert!(finished.session.unread && finished.rev > running_rev);
+    let read = m.mark_session_read(&session.id).await?;
+    assert!(!read.unread && read.status == SessionStatus::Idle);
+    let last_seq = h.store.latest_seq().await?;
+    let mut rx = m.subscribe();
+    live.persist_snapshot(&m.engine, finished.rev, &finished.session, None)
+        .await?;
+    live.persist_snapshot(&m.engine, running_rev, &running, None)
+        .await?;
+    assert_eq!(h.store.get_session(&session.id).await?, Some(read.clone()));
+    assert_eq!(m.mark_session_read(&session.id).await?, read);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    assert_eq!(h.store.latest_seq().await?, last_seq);
+    m.shutdown_all().await;
+    let _ = tokio::fs::remove_dir_all(&h.dir).await;
+    Ok(())
+}

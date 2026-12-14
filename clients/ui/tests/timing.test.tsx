@@ -432,7 +432,7 @@ describe("turn timing", () => {
 
     const summary = calcTurnInferences(turn);
     expect(summary.capped).toBe(false);
-    expect(summary.steps[0]?.tps).toBeCloseTo(20, 4);
+    expect(summary.steps[0]?.tps).toBeCloseTo(21, 4);
     expect(summary.steps[1]?.tps).toBeNull();
     expect(summary.steps[2]?.tps).toBeNull();
     expect(summary.steps[3]?.streamMs).toBeNull();
@@ -456,7 +456,8 @@ describe("turn timing", () => {
     expect(rows[0]?.textContent).not.toContain("17.5k");
     expect(rows[0]?.textContent).toContain("21");
     expect(rows[0]?.textContent).toContain("1.0s");
-    expect(rows[0]?.textContent).toContain("~20 tok/s");
+    expect(rows[0]?.textContent).toContain("21 tok/s");
+    expect(rows[0]?.textContent).not.toContain("~21 tok/s");
 
     expect(rows[1]?.textContent).toContain("—");
     expect(rows[2]?.textContent).toContain(steps[2]!.model!);
@@ -466,6 +467,40 @@ describe("turn timing", () => {
     expect(region.textContent).not.toContain("单次 TTFT");
     expect(region.textContent).not.toContain("非服务端实测");
     expect(region.textContent).not.toContain("$");
+
+    // 单步原生推理时，整轮 TPS 与逐次明细 TPS 公式完全一致且均不带 ~ 估算前缀
+    cleanup();
+    const singleNative = foldTurn([
+      env(1, 1000, { type: "turn_started", turn_id: "t-single-native", kind: "chat" }),
+      env(
+        2,
+        2500,
+        finish({
+          turn_id: "t-single-native",
+          duration_ms: 1500,
+          usage: usage(1000, 42, {
+            inferences: [
+              {
+                model: "claude-sonnet-4-5",
+                input_tokens: 1000,
+                output_tokens: 42,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                stream_ms: 1000,
+              },
+            ],
+          }),
+        }),
+      ),
+    ]);
+    render(<TurnFooter sessionId="s1" turn={singleNative} isLast />);
+    const singleBtn = screen.getByRole("button", { name: /性能详情/ });
+    expect(singleBtn.textContent).toContain("42 tok/s");
+    expect(singleBtn.textContent).not.toContain("~42 tok/s");
+    fireEvent.click(singleBtn);
+    const singleTable = screen.getByRole("table", { name: "逐次推理明细" });
+    expect(singleTable.textContent).toContain("42 tok/s");
+    expect(singleTable.textContent).not.toContain("~42 tok/s");
   });
 
   it("无原生推理边界时不渲染推理区块也不写解释句；达 64 步上限仅标「前 64 步」", () => {

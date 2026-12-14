@@ -62,6 +62,7 @@ impl ClaudeSession {
                 context_tier: spec.context_tier,
                 effort: spec.effort,
                 applied_effort: None,
+                applied_model: String::new(),
             }),
             permission: Mutex::new(spec.permission),
             channel: ConnSlot::default(),
@@ -72,6 +73,7 @@ impl ClaudeSession {
             parser: Mutex::new(ClaudeTurnParser::new(parser_ext_id)),
             quota_cache,
             flags: TurnFlags::default(),
+            sent_turn: Mutex::new(0),
         });
         // 与 ACP / Codex 对齐：后台静默预热常驻进程，降低首条消息等待耗时。
         let warm = Arc::clone(&state);
@@ -92,8 +94,12 @@ impl ClaudeSession {
 #[async_trait]
 impl DriverSession for ClaudeSession {
     async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError> {
-        self.state.flags.try_begin_turn()?;
-        self.state.parser.lock().await.reset_turn();
+        let turn_gen = {
+            let _gate = self.state.sent_turn.lock().await;
+            let turn_gen = self.state.flags.try_begin_turn()?;
+            self.state.parser.lock().await.reset_turn();
+            turn_gen
+        };
 
         let state = Arc::clone(&self.state);
         tokio::spawn(async move {
@@ -101,28 +107,43 @@ impl DriverSession for ClaudeSession {
                 Ok(ch) => ch,
                 Err(err) => {
                     if state.flags.is_cancelled() {
-                        state.finish_turn(false, true, None, None).await;
+                        state.finish_turn(turn_gen, false, true, None, None).await;
                     } else {
                         let detail = redact_mcp_secrets(&err.to_string(), &state.mcp_servers);
                         let error = ErrorPayload::new(ErrorCode::ProviderUnavailable, detail);
-                        state.finish_turn(false, false, Some(error), None).await;
+                        state
+                            .finish_turn(turn_gen, false, false, Some(error), None)
+                            .await;
                     }
                     return;
                 }
             };
-            channel.begin_turn().await;
-            if state.flags.is_cancelled() {
-                state.finish_turn(false, true, None, None).await;
+            if state.flags.current() != Some(turn_gen) {
                 return;
             }
-            let frame = build_user_frame(&input);
-            if let Err(err) = channel.send(&frame).await {
+            channel.begin_turn().await;
+            let result = {
+                let mut sent = state.sent_turn.lock().await;
+                if !state.flags.running(turn_gen) {
+                    drop(sent);
+                    state.finish_turn(turn_gen, false, true, None, None).await;
+                    return;
+                }
+                let result = channel.send(&build_user_frame(&input)).await;
+                if result.is_ok() {
+                    *sent = turn_gen;
+                }
+                result
+            };
+            if let Err(err) = result {
                 let cancelled = state.flags.is_cancelled();
                 let error = (!cancelled).then(|| {
                     let detail = redact_mcp_secrets(&err.to_string(), &state.mcp_servers);
                     ErrorPayload::new(ErrorCode::TurnFailed, detail)
                 });
-                state.finish_turn(false, cancelled, error, None).await;
+                state
+                    .finish_turn(turn_gen, false, cancelled, error, None)
+                    .await;
             }
         });
         Ok(())
@@ -158,7 +179,11 @@ impl DriverSession for ClaudeSession {
     }
 
     async fn interrupt(&self) -> Result<(), ProviderError> {
-        if !self.state.flags.mark_cancelled() {
+        let Some(turn_gen) = self.state.flags.mark_cancelled() else {
+            return Ok(());
+        };
+        let sent = self.state.sent_turn.lock().await;
+        if *sent != turn_gen || self.state.flags.current() != Some(turn_gen) {
             return Ok(());
         }
         self.state.cancel_pending_requests(true).await;
@@ -187,33 +212,18 @@ impl DriverSession for ClaudeSession {
         let next_effort = effort.map(str::to_string);
         let next_tier = context_tier.map(str::to_string);
         let wire_model = super::claude_wire_model(model, next_tier.as_deref());
-        let needs_restart = {
-            let mut m = self.state.model_state.lock().await;
-            let changed = m.effort != next_effort || m.applied_effort != next_effort;
-            if changed {
-                m.model = model.to_string();
-                m.context_tier = next_tier.clone();
-                m.effort = next_effort.clone();
-                true
-            } else {
-                false
-            }
-        };
-        if needs_restart {
-            // `--effort` 只能随重启生效：空闲时立即关闭旧进程；运行中留待下一轮 `ensure_channel` 重启，不向将销毁进程发多余控制帧。
-            if !self.state.flags.is_active() {
-                self.state.channel.shutdown().await;
-            }
-            return Ok(());
-        }
-        if let Some(ch) = self.state.channel.get_alive().await
-            && !wire_model.is_empty()
-        {
-            self.state
-                .send_control(&ch, json!({ "subtype": "set_model", "model": wire_model }))
-                .await?;
-        }
         let mut m = self.state.model_state.lock().await;
+        if let Some(ch) = self.state.channel.get_alive().await {
+            if m.applied_effort != next_effort {
+                // 强度只能随重启生效，活跃轮留到下一轮开始时重启。
+                if !self.state.flags.is_active() {
+                    self.state.channel.shutdown().await;
+                }
+            } else if m.applied_model != wire_model {
+                self.state.apply_model(&ch, &wire_model).await?;
+                m.applied_model = wire_model;
+            }
+        }
         m.model = model.to_string();
         m.context_tier = next_tier;
         m.effort = next_effort;

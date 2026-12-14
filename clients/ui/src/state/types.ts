@@ -197,6 +197,8 @@ export interface Timeline {
   hasMore: boolean;
   /** 是否正在向前翻页加载更早消息。 */
   loadingMore: boolean;
+  /** 最近一次向前翻页加载是否失败（阻止不足一屏自动补页死循环，重连或手动重试时清零）。 */
+  loadEarlierFailed: boolean;
   lastUser: { text: string; images: ImageAttachment[] } | null;
   userPending: boolean;
   context: number | null;

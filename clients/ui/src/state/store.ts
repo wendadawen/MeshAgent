@@ -70,6 +70,10 @@ export interface HubScopedState {
   runStartedAt: Record<string, number>;
   /** 只为打开过的会话维护时间线。 */
   timelines: Record<string, Timeline>;
+  /** 会话首次加载失败原因（按 sessionId 记录，重试或重连时清零）。 */
+  sessionLoadErrors: Record<string, string>;
+  /** 会话加载代际号（重连或重试递增，驱使 ChatView 重新触发加载）。 */
+  sessionLoadGen: number;
   /** 顶层会话的对话内协作快照（按 parentId 归属，切 Hub 清空）。 */
   collabs: Record<string, CollabChild[]>;
   /** 重连或未知子会话到达时需有限补取一次协作快照的 parentId 集合。 */
@@ -124,9 +128,16 @@ export type Dialog = { kind: "addHub"; scan?: boolean };
 /** 断线重建或漏帧时需清空的实时流与时间线瞬态切片。 */
 export const EMPTY_LIVE_STATE: Pick<
   HubScopedState,
-  "timelines" | "collabs" | "collabDirty" | "collabTurnEvents" | "queues" | "runStartedAt"
+  | "timelines"
+  | "sessionLoadErrors"
+  | "collabs"
+  | "collabDirty"
+  | "collabTurnEvents"
+  | "queues"
+  | "runStartedAt"
 > = {
   timelines: {},
+  sessionLoadErrors: {},
   collabs: {},
   collabDirty: {},
   collabTurnEvents: {},
@@ -153,6 +164,7 @@ export function createEmptyHubState(): HubScopedState {
     processes: [],
     sessions: [],
     activeId: null,
+    sessionLoadGen: 0,
     panels: {},
     composerInsert: null,
     fileOpenRequest: null,
@@ -218,17 +230,61 @@ export function sortSessions(list: Session[]): Session[] {
   return [...list].sort((a, b) => b.updated_at - a.updated_at);
 }
 
-/** 重连时，离线期间新增或已处理的审批不一定在补帧内。只让涉及等待的缓存会话重拉详情。 */
-export function restoreSessionList(list: Session[]) {
-  const sessions = sortSessions(list);
+let sessionMutationSeq = 0;
+const localCreatedSeq = new Map<string, number>();
+
+/** 捕获发起 `list_sessions` 时的本地变更序号，合并列表时保留请求发出后本地新建的会话。 */
+export function captureSessionListToken(): number {
+  return sessionMutationSeq;
+}
+
+/** 记录本地新建或实时首次出现的会话序号，避免慢 `list_sessions` 回包将其误删。 */
+export function recordLocalSessionCreated(sessionId: string) {
+  sessionMutationSeq += 1;
+  localCreatedSeq.set(sessionId, sessionMutationSeq);
+}
+
+/** 切换或移除 Hub 时清空会话新鲜度追踪缓存。 */
+export function clearSessionMergeState() {
+  localCreatedSeq.clear();
+}
+
+/** 仅当新快照不旧于本地同 ID 会话时写入，防止乱序回包覆盖较新元数据。 */
+export function upsertFreshSession(list: Session[], incoming: Session): Session[] {
+  const existing = list.find((s) => s.id === incoming.id);
+  if (existing && existing.updated_at > incoming.updated_at) return list;
+  return sortSessions([incoming, ...list.filter((s) => s.id !== incoming.id)]);
+}
+
+/** 重连时合并会话列表：按 updated_at 保留较新元数据与在途新建会话，并仅让等待态会话重拉详情。 */
+export function restoreSessionList(list: Session[], listToken?: number) {
   useMesh.setState((s) => {
+    const localById = new Map(s.sessions.map((x) => [x.id, x]));
+    const incomingIds = new Set<string>();
+    const mergedList: Session[] = [];
+    for (const incoming of list) {
+      incomingIds.add(incoming.id);
+      const local = localById.get(incoming.id);
+      mergedList.push(local && local.updated_at > incoming.updated_at ? local : incoming);
+    }
+    for (const local of s.sessions) {
+      if (incomingIds.has(local.id)) continue;
+      const createdAtSeq = localCreatedSeq.get(local.id);
+      if (listToken !== undefined && createdAtSeq !== undefined && createdAtSeq > listToken) {
+        mergedList.push(local);
+      } else {
+        localCreatedSeq.delete(local.id);
+      }
+    }
+    const sessions = sortSessions(mergedList);
     const keepActive = s.activeId && sessions.some((x) => x.id === s.activeId);
     const timelines = { ...s.timelines };
     const collabDirty = { ...s.collabDirty };
     for (const session of [...s.sessions, ...sessions]) {
       if (session.status === "waiting_approval") {
         delete timelines[session.id];
-        loadingBuffers.delete(session.id);
+        const pending = loadingBuffers.get(session.id);
+        if (pending) pending.stale = true;
       }
       if (session.parent_id && timelines[session.parent_id]?.loaded) {
         collabDirty[session.parent_id] = true;
@@ -241,6 +297,8 @@ export function restoreSessionList(list: Session[]) {
       sessions,
       timelines,
       collabDirty,
+      sessionLoadErrors: {},
+      sessionLoadGen: s.sessionLoadGen + 1,
       pendingVersion: s.pendingVersion + 1,
       activeId:
         keepActive || s.newChat
@@ -250,12 +308,13 @@ export function restoreSessionList(list: Session[]) {
   });
 }
 
-function upsert(list: Session[], session: Session): Session[] {
-  return sortSessions([session, ...list.filter((s) => s.id !== session.id)]);
+export interface LoadingBuffer {
+  events: EventEnvelope[];
+  stale: boolean;
 }
 
-/** 正在加载历史的会话：先缓存期间到达的实时事件，历史到齐后再补上。 */
-export const loadingBuffers = new Map<string, EventEnvelope[]>();
+/** 正在加载历史的会话：先缓存期间到达的实时事件，历史到齐后再补上；stale 表示需丢弃旧回包并重拉。 */
+export const loadingBuffers = new Map<string, LoadingBuffer>();
 
 /** 判断本设备当前是否正在前台直视指定会话（窄屏处于列表页或窗口隐藏时均不算正在查看）。 */
 export function isViewingSession(
@@ -357,7 +416,10 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       const ev = env.event;
       const sid = env.session_id;
       if (ev.type === "session_updated") {
-        sessions = upsert(sessions, ev.session);
+        if (!sessions.some((x) => x.id === ev.session.id)) {
+          recordLocalSessionCreated(ev.session.id);
+        }
+        sessions = upsertFreshSession(sessions, ev.session);
         collabs = patchCollabOnSessionUpdated(collabs, timelines, ev.session);
         if (ev.session.archived && queues[ev.session.id]?.length) {
           const { [ev.session.id]: _cleared, ...restQueues } = queues;
@@ -365,7 +427,7 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         }
       }
       if (ev.type === "collab_turn_updated") {
-        if (sid) loadingBuffers.get(sid)?.push(env);
+        if (sid) loadingBuffers.get(sid)?.events.push(env);
         const updated = applyCollabTurnUpdated(
           { hubId: s.hubId, sessions, collabs, collabDirty, collabTurnEvents },
           sid,
@@ -377,7 +439,7 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         continue;
       }
       if (!sid) continue;
-      loadingBuffers.get(sid)?.push(env);
+      loadingBuffers.get(sid)?.events.push(env);
       const tl = timelines[sid];
       if (tl) {
         const nextTl = applyEvent(tl, env);

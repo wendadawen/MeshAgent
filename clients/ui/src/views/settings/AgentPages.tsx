@@ -96,7 +96,9 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
 export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () => void }) {
   const provider = useMesh((s) => s.providers.find((p) => p.kind === props.kind) ?? null);
   const enabledMap = useMesh((s) => s.enabledModels);
+  const idleMinutes = useMesh((s) => s.idleMinutes);
   const online = useMesh((s) => s.connection.state === "connected");
+  const canEdit = online && idleMinutes !== null;
   const [query, setQuery] = useState("");
   const [refreshing, setRefreshing] = useState(false);
 
@@ -147,14 +149,14 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
               <>
                 <Button
                   size="xs"
-                  disabled={!online || custom === undefined}
+                  disabled={!canEdit || custom === undefined}
                   onClick={() => void setProviderEnabledModels(provider.kind, null)}
                 >
                   全选
                 </Button>
                 <Button
                   size="xs"
-                  disabled={!online || enabledCount === 0}
+                  disabled={!canEdit || enabledCount === 0}
                   onClick={() => void setProviderEnabledModels(provider.kind, [])}
                 >
                   清空
@@ -188,7 +190,7 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
                     key={m.id}
                     label={m.label}
                     checked={isEnabled(m.id)}
-                    disabled={!online}
+                    disabled={!canEdit}
                     extra={m.supports_image ? null : <Tag>不收图片</Tag>}
                     onToggle={() => void toggleProviderModel(provider.kind, m.id, allIds)}
                   />
@@ -198,7 +200,7 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
           </>
         )}
       </Card>
-      <AutoCompactSection kind={provider.kind} spec={provider.auto_compact} canEdit={online} />
+      <AutoCompactSection kind={provider.kind} spec={provider.auto_compact} canEdit={canEdit} />
       <Group title="CLI" />
       <Card>
         <Row label="版本" sub={provider.available ? provider.label : "未检测到 CLI"}>
@@ -226,13 +228,15 @@ function AutoCompactSection(props: {
   spec: AutoCompactSpec;
   canEdit: boolean;
 }) {
+  const hubId = useMesh((s) => s.hubId);
   const saved = useMesh((s) => s.autoCompact[props.kind] ?? "");
   const [draft, setDraft] = useState(saved);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     setDraft(saved);
-  }, [saved]);
+    setSaving(false);
+  }, [hubId, props.kind, saved]);
 
   if (props.spec.mode === "cloud_managed") {
     return (
@@ -271,11 +275,12 @@ function AutoCompactSection(props: {
 
   const commit = async (value: string) => {
     if (!props.canEdit || saving) return;
+    const epoch = conn.currentHubEpoch();
     setSaving(true);
     try {
       await setProviderAutoCompact(props.kind, value);
     } finally {
-      setSaving(false);
+      if (conn.isHubEpoch(epoch)) setSaving(false);
     }
   };
 

@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mesh_protocol::{
-    ApprovalRequest, ProviderKind, QuestionRequest, QueuedMessage, Session, SessionStatus, TurnKind,
+    ApprovalRequest, ImageAttachment, ProviderKind, QuestionRequest, QueuedMessage, Session,
+    SessionStatus, TurnKind,
 };
 use mesh_providers::{DriverSession, ProviderError, SessionLaunchSpec};
 use tokio::sync::Mutex;
@@ -16,9 +17,13 @@ use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::pump;
 
+pub(super) type SessionSnapshot = (u64, Session);
+
 /// 进程内正在托管的会话。
 pub(super) struct LiveSession {
     pub inner: Mutex<LiveState>,
+    /// 最近已提交的快照版本；先取此锁再取全局发布锁，禁止持有 inner 时等待此锁。
+    pub persist_gate: Mutex<u64>,
     /// 串行化发消息、打断、参数变更与轮次收尾，避免队列和状态交错。
     pub action: Mutex<()>,
     /// 串行化底层 CLI 驱动拉起与预热，不占 `action` 锁，确保冷启动期间打断与排队立即响应。
@@ -27,11 +32,12 @@ pub(super) struct LiveSession {
 
 pub(super) struct LiveState {
     pub session: Session,
+    session_rev: u64,
     pub driver: Option<Arc<dyn DriverSession>>,
     pub queue: VecDeque<QueuedMessage>,
     /// 系统唤醒专用队列：不混入用户排队消息胶囊、出队保持 `TurnKind::System`，且不受手动打断 `hold_queue` 搁置。
     pub system_queue: VecDeque<String>,
-    /// 忙时提升待立刻发出的单条排队消息：当前轮次收尾后优先启动，不连带放行其余搁置排队。
+    /// 忙时提升的单条排队消息，当前轮次收尾后优先启动。
     pub promoted_next: Option<QueuedMessage>,
     pub pending: Vec<ApprovalRequest>,
     pub pending_questions: Vec<QuestionRequest>,
@@ -46,7 +52,7 @@ pub(super) struct LiveState {
     pub turn_started_at: Option<Instant>,
     pub wait_started_at: Option<Instant>,
     pub wait_accumulated_ms: u64,
-    /// 手动打断后，本轮结束不要自动拉起队列。
+    /// 手动打断后持续搁置，直到主动发送、提升或清空用户队列。
     pub hold_queue: bool,
     pub(super) driver_gen: u64,
     /// 最近一次活跃时间（用于空闲超时休眠热进程）。
@@ -73,10 +79,20 @@ pub(super) struct FinishedTurn {
     pub provider: ProviderKind,
     pub duration_ms: u64,
     pub wait_ms: u64,
-    pub hold_queue: bool,
+    pub rev: u64,
 }
 
 impl LiveState {
+    pub(super) fn advance_rev(&mut self) -> u64 {
+        self.session_rev = self.session_rev.saturating_add(1);
+        self.session_rev
+    }
+
+    /// 在修改会话的同一把 inner 锁内分配版本，不能按异步落盘的先后分配。
+    pub(super) fn snapshot(&mut self) -> SessionSnapshot {
+        (self.advance_rev(), self.session.clone())
+    }
+
     pub(super) fn mark_wait_start(&mut self) {
         if self.wait_started_at.is_none() {
             self.wait_started_at = Some(Instant::now());
@@ -136,8 +152,6 @@ impl LiveState {
             .unwrap_or_else(|| engine::format_model_label(&self.session));
         let provider = self.turn_provider.take().unwrap_or(self.session.provider);
         let (duration_ms, wait_ms) = self.take_turn_timing();
-        let hold_queue = self.hold_queue;
-        self.hold_queue = false;
         self.session.status = if ok || interrupted {
             SessionStatus::Idle
         } else {
@@ -149,23 +163,26 @@ impl LiveState {
         let now = now_ms();
         self.session.updated_at = now;
         self.mark_active(now);
+        let (rev, session) = self.snapshot();
         Some(FinishedTurn {
-            session: self.session.clone(),
+            session,
             turn_id,
             model_label,
             provider,
             duration_ms,
             wait_ms,
-            hold_queue,
+            rev,
         })
     }
 
     /// 驱动当前是否处于可安全休眠卸载的空闲态（无运行中回合、无待处理审批/提问、无活跃排队或系统队列）。
     pub(super) fn can_detach_driver(&self) -> bool {
         let active_queue = ((!self.queue.is_empty() && !self.hold_queue)
+            || self.promoted_next.is_some()
             || !self.system_queue.is_empty())
             && !self.session.archived;
         !is_busy(self.session.status)
+            && self.turn_id.is_none()
             && !active_queue
             && self.pending.is_empty()
             && self.pending_questions.is_empty()
@@ -175,6 +192,7 @@ impl LiveState {
     pub(super) fn is_evictable(&self) -> bool {
         self.driver.is_none()
             && !is_busy(self.session.status)
+            && self.turn_id.is_none()
             && self.queue.is_empty()
             && self.system_queue.is_empty()
             && self.promoted_next.is_none()
@@ -199,14 +217,14 @@ impl LiveState {
     }
 
     /// 递增驱动代际并清理进程存活字段，返回被分离的驱动与需要对外广播的会话快照。
-    fn take_driver(&mut self) -> (Option<Arc<dyn DriverSession>>, Option<Session>) {
+    fn take_driver(&mut self) -> (Option<Arc<dyn DriverSession>>, Option<SessionSnapshot>) {
         self.driver_gen = self.driver_gen.saturating_add(1);
         let was_alive = self.session.process_alive;
         self.session.process_alive = false;
         self.driver_started_at = None;
         self.mcp_dirty = false;
         self.applied_auto_compact = None;
-        (self.driver.take(), was_alive.then(|| self.session.clone()))
+        (self.driver.take(), was_alive.then(|| self.snapshot()))
     }
 
     /// 统一刷新活跃时间戳：单调时钟与墙钟同步推进，杜绝两套时钟分叉。
@@ -236,6 +254,7 @@ impl LiveSession {
         Self {
             inner: Mutex::new(LiveState {
                 session,
+                session_rev: 0,
                 driver: None,
                 queue: VecDeque::new(),
                 system_queue: VecDeque::new(),
@@ -260,6 +279,7 @@ impl LiveSession {
                 applied_auto_compact: None,
                 reset_context_on_finish: false,
             }),
+            persist_gate: Mutex::new(0),
             action: Mutex::new(()),
             driver_init: Mutex::new(()),
         }
@@ -378,8 +398,8 @@ impl LiveSession {
                 Ok(pair) => pair,
                 Err(err) => {
                     if had_stale {
-                        let snapshot = self.inner.lock().await.session.clone();
-                        let _ = engine::publish_session(engine, &snapshot).await;
+                        let (rev, session) = self.inner.lock().await.snapshot();
+                        let _ = self.persist_snapshot(engine, rev, &session, None).await;
                     }
                     return Err(provider_err(err));
                 }
@@ -426,14 +446,14 @@ impl LiveSession {
                 let emit = if alive_now && !state.session.process_alive {
                     state.session.process_alive = true;
                     state.driver_started_at = Some(now);
-                    Some(state.session.clone())
+                    Some(state.snapshot())
                 } else {
                     None
                 };
                 (generation, emit)
             };
-            if let Some(session) = session_to_emit {
-                let _ = engine::publish_session(engine, &session).await;
+            if let Some((rev, session)) = session_to_emit {
+                let _ = self.persist_snapshot(engine, rev, &session, None).await;
             }
             let engine = engine.clone();
             let live = Arc::clone(self);
@@ -480,15 +500,15 @@ impl LiveSession {
         };
         if let Some(driver) = driver {
             stop_driver(driver).await;
-            if let Some(session) = session_to_emit {
-                let _ = engine::publish_session(engine, &session).await;
+            if let Some((rev, session)) = session_to_emit {
+                let _ = self.persist_snapshot(engine, rev, &session, None).await;
             }
             return true;
         }
         false
     }
 
-    async fn detach_driver(&self, wait: bool) -> Option<Session> {
+    async fn detach_driver(&self, wait: bool) -> Option<SessionSnapshot> {
         let (driver, session_to_emit) = self.inner.lock().await.take_driver();
         if let Some(driver) = driver {
             if wait {
@@ -500,12 +520,12 @@ impl LiveSession {
         session_to_emit
     }
 
-    pub(super) async fn force_stop(&self) -> Option<Session> {
+    pub(super) async fn force_stop(&self) -> Option<SessionSnapshot> {
         self.detach_driver(true).await
     }
 
     /// 立即分离旧驱动并在后台异步终止子进程，避免切换 Agent 阻塞等待旧 CLI 退出。
-    pub(super) async fn detach_driver_async(&self) -> Option<Session> {
+    pub(super) async fn detach_driver_async(&self) -> Option<SessionSnapshot> {
         self.detach_driver(false).await
     }
 }
@@ -524,7 +544,24 @@ fn launch_obsolete(state: &LiveState, expected: &Session, start_gen: u64) -> boo
 }
 
 pub(super) fn queue_snapshot(queue: &VecDeque<QueuedMessage>) -> Vec<QueuedMessage> {
-    queue.iter().cloned().collect()
+    // 队列广播与详情都只需要图片元数据；不克隆大图，原始数据留给出队或撤回。
+    queue
+        .iter()
+        .map(|msg| QueuedMessage {
+            id: msg.id.clone(),
+            text: msg.text.clone(),
+            queued_at: msg.queued_at,
+            images: msg
+                .images
+                .iter()
+                .map(|image| ImageAttachment {
+                    name: image.name.clone(),
+                    mime_type: image.mime_type.clone(),
+                    data_base64: String::new(),
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 async fn stop_driver(driver: Arc<dyn DriverSession>) {

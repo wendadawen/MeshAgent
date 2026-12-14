@@ -65,7 +65,13 @@ export function createTauriBridge(): ClientBridge {
   let listenerReady: Promise<void> = Promise.resolve();
   const platform = detectHostPlatform();
   const isMobile = platform === "android" || platform === "ios";
-  const trackKeepAlive = createAndroidKeepAliveTracker();
+  const keepAlive = createAndroidKeepAliveTracker();
+  const hubOps = new Map<string, number>();
+  const bumpHubOp = (hubId: string) => {
+    const next = (hubOps.get(hubId) ?? 0) + 1;
+    hubOps.set(hubId, next);
+    return next;
+  };
 
   return {
     capabilities: {
@@ -83,14 +89,34 @@ export function createTauriBridge(): ClientBridge {
       const deviceName = getAndroidDeviceModel();
       return invoke<HubEntry>("mesh_pair_hub", deviceName ? { code, deviceName } : { code });
     },
-    removeHub: (hubId) => invoke("mesh_remove_hub", { hubId }),
+    async removeHub(hubId: string): Promise<void> {
+      const op = bumpHubOp(hubId);
+      keepAlive.removeHub(hubId);
+      try {
+        await invoke("mesh_remove_hub", { hubId });
+      } finally {
+        if (hubOps.get(hubId) === op) {
+          keepAlive.removeHub(hubId);
+          hubOps.delete(hubId);
+        }
+      }
+    },
     updateHubNetwork: (hubId, patch: HubNetworkPatch) =>
       invoke<HubEntry>("mesh_update_hub_network", { hubId, patch }),
     async connect(hubId: string): Promise<void> {
+      bumpHubOp(hubId);
       await listenerReady;
       await invoke("mesh_connect", { hubId });
     },
-    disconnect: (hubId) => invoke("mesh_disconnect", { hubId }),
+    async disconnect(hubId: string): Promise<void> {
+      const op = bumpHubOp(hubId);
+      keepAlive.removeHub(hubId);
+      try {
+        await invoke("mesh_disconnect", { hubId });
+      } finally {
+        if (hubOps.get(hubId) === op) keepAlive.removeHub(hubId);
+      }
+    },
     getHubState: (hubId) => invoke<HubConnectionState>("mesh_hub_state", { hubId }),
     invoke: (hubId, command: Command) => invoke<Reply>("mesh_send_command", { hubId, command }),
     subscribe(listener: (event: BridgeEvent) => void): () => void {
@@ -98,7 +124,7 @@ export function createTauriBridge(): ClientBridge {
       let unlisten: (() => void) | null = null;
       const ready = listen<BridgeEvent>(BRIDGE_EVENT_NAME, (event) => {
         if (!active) return;
-        trackKeepAlive(event.payload);
+        keepAlive.onEvent(event.payload);
         listener(event.payload);
       })
         .then((fn) => {
@@ -135,7 +161,10 @@ export function createTauriBridge(): ClientBridge {
       isMobile
         ? Promise.resolve()
         : invoke("mesh_notify", target ? { title, body, target } : { title, body }),
-    takePendingNotification: () => invoke<NotifyTarget | null>("mesh_take_pending_notification"),
+    async takePendingNotification(): Promise<NotifyTarget | null> {
+      await listenerReady;
+      return invoke<NotifyTarget | null>("mesh_take_pending_notification");
+    },
     syncNotifyPrefs: (prefs: NotifySyncPrefs) =>
       isMobile
         ? invoke("mesh_sync_notify_prefs", {
@@ -172,7 +201,10 @@ export function createTauriBridge(): ClientBridge {
         }
       : {}),
     getUpdateState: () => invoke<UpdateState>("mesh_update_state"),
-    checkUpdate: () => invoke<UpdateState>("mesh_update_check"),
+    async checkUpdate(): Promise<UpdateState> {
+      await listenerReady;
+      return invoke<UpdateState>("mesh_update_check");
+    },
     async installUpdate(): Promise<string | void> {
       const localApk = await invoke<string | null>("mesh_update_install");
       if (typeof localApk === "string" && localApk.trim()) {

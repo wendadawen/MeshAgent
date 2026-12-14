@@ -32,8 +32,11 @@ export function FilesTab(props: { session: Session }) {
 
 function FilesPane(props: { session: Session; hubId: string | null }) {
   const { session, hubId } = props;
+  const connected = useMesh((s) => s.connection.state === "connected");
   const [tree, setTree] = useState<Record<string, FileEntry[]>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
   const [loadingDir, setLoadingDir] = useState<Record<string, boolean>>({});
   const [query, setQuery] = useState("");
   const [matches, setMatches] = useState<FileSearchMatch[] | null>(null);
@@ -85,8 +88,12 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
   );
 
   useEffect(() => {
+    if (!connected) return;
     void loadDir("");
-  }, [loadDir]);
+    for (const [dir, open] of Object.entries(expandedRef.current)) {
+      if (open) void loadDir(dir);
+    }
+  }, [loadDir, connected]);
 
   useEffect(() => {
     const q = query.trim();

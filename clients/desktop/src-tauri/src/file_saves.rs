@@ -25,9 +25,113 @@ struct PendingSave {
 }
 
 #[derive(Default)]
-pub(crate) struct FileSaves {
+struct FileSavesInner {
     next_id: AtomicU64,
+    generation: AtomicU64,
     pending: Mutex<HashMap<u64, Arc<Mutex<PendingSave>>>>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct FileSaves {
+    inner: Arc<FileSavesInner>,
+}
+
+impl FileSaves {
+    /// 关闭并清理全部未完成下载（删除临时 `.part` 文件并释放并发槽位），用于 WebView 重载或窗口销毁。
+    pub async fn abort_all(&self) {
+        self.inner.generation.fetch_add(1, Ordering::AcqRel);
+        let drained: Vec<Arc<Mutex<PendingSave>>> = {
+            let mut pending = self.inner.pending.lock().await;
+            pending.drain().map(|(_, handle)| handle).collect()
+        };
+        for handle in drained {
+            cleanup_handle(handle).await;
+        }
+    }
+
+    async fn begin_save_in_dir(&self, dir: PathBuf, file_name: String) -> SaveResult<u64> {
+        if self.inner.pending.lock().await.len() >= MAX_SAVES {
+            return Err(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                "同时进行的下载任务过多",
+            ));
+        }
+        let epoch = self.inner.generation.load(Ordering::Acquire);
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(storage_error)?;
+        let path = dir.clone();
+        let temp = tokio::task::spawn_blocking(move || {
+            tempfile::Builder::new()
+                .prefix(".meshagent-download-")
+                .suffix(".part")
+                .tempfile_in(path)
+        })
+        .await
+        .map_err(storage_error)?
+        .map_err(storage_error)?;
+        let (file, temp) = temp.into_parts();
+        let mut pending = self.inner.pending.lock().await;
+        if self.inner.generation.load(Ordering::Acquire) != epoch {
+            drop(file);
+            let _ = tokio::task::spawn_blocking(move || drop(temp)).await;
+            return Err(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                "页面已重载，下载任务已取消",
+            ));
+        }
+        if pending.len() >= MAX_SAVES {
+            drop(file);
+            let _ = tokio::task::spawn_blocking(move || drop(temp)).await;
+            return Err(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                "同时进行的下载任务过多",
+            ));
+        }
+        let token = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        pending.insert(
+            token,
+            Arc::new(Mutex::new(PendingSave {
+                file: File::from_std(file),
+                temp,
+                name: sanitize_download_name(&file_name),
+                dir,
+            })),
+        );
+        Ok(token)
+    }
+
+    async fn write_chunk(&self, token: u64, base64: String) -> SaveResult<()> {
+        if base64.len() > MAX_CHUNK_CHARS {
+            return Err(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                "下载分片超过大小上限",
+            ));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(base64)
+            .map_err(storage_error)?;
+        let handle = self
+            .inner
+            .pending
+            .lock()
+            .await
+            .get(&token)
+            .cloned()
+            .ok_or_else(missing_save)?;
+        let mut save = handle.lock().await;
+        save.file.write_all(&bytes).await.map_err(storage_error)
+    }
+}
+
+async fn cleanup_handle(handle: Arc<Mutex<PendingSave>>) {
+    {
+        let mut save = handle.lock().await;
+        let _ = save.file.shutdown().await;
+    }
+    if let Ok(save) = Arc::try_unwrap(handle) {
+        let _ = tokio::task::spawn_blocking(move || drop(save.into_inner())).await;
+    }
 }
 
 fn storage_error(err: impl std::fmt::Display) -> ErrorPayload {
@@ -98,51 +202,12 @@ pub(crate) async fn mesh_begin_save_file(
     saves: State<'_, FileSaves>,
     file_name: String,
 ) -> SaveResult<u64> {
-    if saves.pending.lock().await.len() >= MAX_SAVES {
-        return Err(ErrorPayload::new(
-            ErrorCode::InvalidInput,
-            "同时进行的下载任务过多",
-        ));
-    }
     let dir = app
         .path()
         .download_dir()
         .or_else(|_| app.path().home_dir().map(|home| home.join("Downloads")))
         .map_err(storage_error)?;
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .map_err(storage_error)?;
-    let path = dir.clone();
-    let temp = tokio::task::spawn_blocking(move || {
-        tempfile::Builder::new()
-            .prefix(".meshagent-download-")
-            .suffix(".part")
-            .tempfile_in(path)
-    })
-    .await
-    .map_err(storage_error)?
-    .map_err(storage_error)?;
-    let (file, temp) = temp.into_parts();
-    let mut pending = saves.pending.lock().await;
-    if pending.len() >= MAX_SAVES {
-        drop(file);
-        let _ = tokio::task::spawn_blocking(move || drop(temp)).await;
-        return Err(ErrorPayload::new(
-            ErrorCode::InvalidInput,
-            "同时进行的下载任务过多",
-        ));
-    }
-    let token = saves.next_id.fetch_add(1, Ordering::Relaxed);
-    pending.insert(
-        token,
-        Arc::new(Mutex::new(PendingSave {
-            file: File::from_std(file),
-            temp,
-            name: sanitize_download_name(&file_name),
-            dir,
-        })),
-    );
-    Ok(token)
+    saves.begin_save_in_dir(dir, file_name).await
 }
 
 #[tauri::command]
@@ -151,24 +216,7 @@ pub(crate) async fn mesh_write_save_file_chunk(
     token: u64,
     base64: String,
 ) -> SaveResult<()> {
-    if base64.len() > MAX_CHUNK_CHARS {
-        return Err(ErrorPayload::new(
-            ErrorCode::InvalidInput,
-            "下载分片超过大小上限",
-        ));
-    }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(base64)
-        .map_err(storage_error)?;
-    let handle = saves
-        .pending
-        .lock()
-        .await
-        .get(&token)
-        .cloned()
-        .ok_or_else(missing_save)?;
-    let mut save = handle.lock().await;
-    save.file.write_all(&bytes).await.map_err(storage_error)
+    saves.write_chunk(token, base64).await
 }
 
 #[tauri::command]
@@ -177,6 +225,7 @@ pub(crate) async fn mesh_finish_save_file(
     token: u64,
 ) -> SaveResult<String> {
     let handle = saves
+        .inner
         .pending
         .lock()
         .await
@@ -203,11 +252,8 @@ pub(crate) async fn mesh_abort_save_file(
     saves: State<'_, FileSaves>,
     token: u64,
 ) -> SaveResult<()> {
-    if let Some(handle) = saves.pending.lock().await.remove(&token) {
-        let _ = handle.lock().await.file.shutdown().await;
-        if let Ok(save) = Arc::try_unwrap(handle) {
-            let _ = tokio::task::spawn_blocking(move || drop(save.into_inner())).await;
-        }
+    if let Some(handle) = saves.inner.pending.lock().await.remove(&token) {
+        cleanup_handle(handle).await;
     }
     Ok(())
 }
@@ -237,6 +283,72 @@ mod tests {
             std::fs::read(dir.path().join(saved)).ok().as_deref(),
             Some(b"new".as_slice())
         );
+        Ok(())
+    }
+
+    fn count_part_files(dir: &Path) -> Result<usize, String> {
+        let entries = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
+        let mut count = 0;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.file_name().to_str().is_some_and(|name| {
+                name.starts_with(".meshagent-download-") && name.ends_with(".part")
+            }) {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    #[tokio::test]
+    async fn abort_all_releases_all_slots_and_removes_part_files() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let saves = FileSaves::default();
+        let mut tokens = Vec::new();
+        for idx in 0..MAX_SAVES {
+            let token = saves
+                .begin_save_in_dir(dir.path().to_path_buf(), format!("archive-{idx}.bin"))
+                .await
+                .map_err(|e| e.to_string())?;
+            tokens.push(token);
+        }
+        // 占满全部槽位后，新的下载应立即被并发上限拒绝。
+        let overflow = saves
+            .begin_save_in_dir(dir.path().to_path_buf(), "overflow.bin".to_owned())
+            .await;
+        assert!(matches!(
+            overflow,
+            Err(err) if err.code == ErrorCode::InvalidInput
+        ));
+        assert_eq!(count_part_files(dir.path())?, MAX_SAVES);
+
+        // 写入部分分片后调用 abort_all，应回收全部句柄、删除临时 .part 文件并释放槽位。
+        if let Some(&first) = tokens.first() {
+            saves
+                .write_chunk(
+                    first,
+                    base64::engine::general_purpose::STANDARD.encode(b"partial"),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        saves.abort_all().await;
+        assert_eq!(count_part_files(dir.path())?, 0);
+
+        // 旧令牌失效，新下载可重新申请槽位。
+        if let Some(&first) = tokens.first() {
+            let stale = saves.write_chunk(first, String::new()).await;
+            assert!(matches!(stale, Err(err) if err.code == ErrorCode::NotFound));
+        }
+        let fresh = saves
+            .begin_save_in_dir(dir.path().to_path_buf(), "fresh.bin".to_owned())
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(count_part_files(dir.path())?, 1);
+        if let Some(handle) = saves.inner.pending.lock().await.remove(&fresh) {
+            cleanup_handle(handle).await;
+        }
+        assert_eq!(count_part_files(dir.path())?, 0);
         Ok(())
     }
 }

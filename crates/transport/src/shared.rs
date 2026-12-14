@@ -6,13 +6,32 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures_util::SinkExt;
+use serde::{Deserialize, Serialize};
+use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::protocol::frame::Frame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
 use tokio_tungstenite::tungstenite::{Bytes, Message};
+
+/// `/hub` 控制通道下行通知。原有 `accept` 保持原样，`unlock_ack` 仅在解除读限额后确认成功。
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RelayControlNotice {
+    Accept { conn_id: String },
+    UnlockAck { conn_id: String, ok: bool },
+}
+
+/// 已认证 Hub 经 `/hub` 发送的控制指令。
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HubCommand {
+    Unlock { conn_id: String },
+}
 
 /// 完整消息最大字节数（覆盖 32 MiB 明文与 Noise 分片开销）。
 pub const MAX_WS_MESSAGE_BYTES: usize = 36 * 1024 * 1024;
@@ -38,6 +57,26 @@ pub fn control_ws_config() -> WebSocketConfig {
     cfg.write_buffer_size = 16 * 1024;
     cfg.max_write_buffer_size = 64 * 1024;
     cfg
+}
+
+/// 为长连接 TCP 套接字启用低延迟与保活探测（Linux 附加 30 秒发包确认超时，及时回收半死僵尸连接）。
+pub fn configure_tcp_keepalive(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock = SockRef::from(stream);
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        target_os = "ios",
+        target_os = "freebsd"
+    ))]
+    let keepalive = keepalive.with_retries(3);
+    let _ = sock.set_tcp_keepalive(&keepalive);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let _ = sock.set_tcp_user_timeout(Some(Duration::from_secs(30)));
 }
 
 /// 读字节限额流：在握手/鉴权完成前限制底层累计读入字节，配合 64 KiB 单帧上限双重防内存放大。

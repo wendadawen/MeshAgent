@@ -183,6 +183,20 @@ function safeTokenCount(n: number): number {
   return Number.isFinite(n) && n >= 0 ? n : 0;
 }
 
+/** 统一原生推理 TPS 口径（与整轮汇总一致：`outputTokens / (streamMs / 1000)`）。 */
+export function calcInferenceTps(outputTokens: number, streamMs: number | null): number | null {
+  if (
+    streamMs === null ||
+    !Number.isFinite(streamMs) ||
+    outputTokens < INFERENCE_MIN_OUTPUT_TOKENS ||
+    streamMs < INFERENCE_MIN_STREAM_MS
+  ) {
+    return null;
+  }
+  const rate = outputTokens / (streamMs / 1000);
+  return Number.isFinite(rate) && rate > 0.2 ? rate : null;
+}
+
 function calcInferenceStep(inf: TurnInference, index: number): InferenceStepMetrics {
   const model = inf.model?.trim() ? inf.model.trim() : null;
   const inputTokens = safeTokenCount(inf.input_tokens);
@@ -193,13 +207,7 @@ function calcInferenceStep(inf: TurnInference, index: number): InferenceStepMetr
     typeof inf.stream_ms === "number" && Number.isFinite(inf.stream_ms) && inf.stream_ms >= 0
       ? inf.stream_ms
       : null;
-  const rawTps =
-    streamMs !== null &&
-    outputTokens >= INFERENCE_MIN_OUTPUT_TOKENS &&
-    streamMs >= INFERENCE_MIN_STREAM_MS
-      ? (1000 * (outputTokens - 1)) / streamMs
-      : null;
-  const tps = rawTps !== null && Number.isFinite(rawTps) && rawTps > 0 ? rawTps : null;
+  const tps = calcInferenceTps(outputTokens, streamMs);
 
   return {
     index,

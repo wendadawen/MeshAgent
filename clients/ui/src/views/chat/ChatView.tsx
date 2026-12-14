@@ -9,7 +9,13 @@ import {
 } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
-import { ensureLoaded, loadEarlier, markSessionRead, openNewChat } from "../../state/actions";
+import {
+  ensureLoaded,
+  loadEarlier,
+  markSessionRead,
+  openNewChat,
+  retryLoadSession,
+} from "../../state/actions";
 import { registerBackHandler } from "../../state/back";
 import { clearNotificationTarget, consumeNotificationTarget } from "../../state/notificationTarget";
 import { useActiveSession, useTimeline } from "../../state/selectors";
@@ -32,11 +38,13 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
   const connected = useMesh((s) => s.connection.state === "connected");
   const sessionId = session?.id ?? null;
   const loaded = useMesh((s) => (sessionId ? Boolean(s.timelines[sessionId]?.loaded) : false));
+  const loadError = useMesh((s) => (sessionId ? (s.sessionLoadErrors[sessionId] ?? null) : null));
+  const loadGen = useMesh((s) => s.sessionLoadGen);
 
-  // 同时监听 `loaded`：当 `onStreamLagged` 清空过期时间线后自动触发当前会话重拉，避免永久白屏。
+  // 同时监听 `loaded` 与 `loadGen`：漏帧/重连/重试后自动触发重拉，仅在当前有失败提示时等待用户重试或重连。
   useEffect(() => {
-    if (sessionId && connected && !loaded) void ensureLoaded(sessionId);
-  }, [sessionId, connected, loaded]);
+    if (sessionId && connected && !loaded && !loadError) void ensureLoaded(sessionId);
+  }, [sessionId, connected, loaded, loadError, loadGen]);
 
   if (start) return <NewChat key={start.key} draft={start} {...props} />;
   if (!session) {
@@ -194,6 +202,8 @@ function ChatScroll(props: {
   activeMatchKey: string | null;
 }) {
   const timeline = useTimeline(props.session.id);
+  const connected = useMesh((s) => s.connection.state === "connected");
+  const loadError = useMesh((s) => s.sessionLoadErrors[props.session.id] ?? null);
   const narrowView = useMesh((s) => s.narrowView);
   const visible = !props.narrow || narrowView !== "list";
   const read = useCallback(() => {
@@ -232,6 +242,9 @@ function ChatScroll(props: {
   const onLoadEarlier = useCallback(() => {
     void loadEarlier(props.session.id);
   }, [props.session.id]);
+  const onRetryLoad = useCallback(() => {
+    void retryLoadSession(props.session.id);
+  }, [props.session.id]);
   const {
     scroll,
     flow,
@@ -251,6 +264,8 @@ function ChatScroll(props: {
     loaded: timeline.loaded,
     hasMore: timeline.hasMore,
     loadingMore: timeline.loadingMore,
+    loadEarlierFailed: timeline.loadEarlierFailed,
+    connected,
     visible,
     activeMatchKey: props.activeMatchKey,
     notificationTarget,
@@ -274,7 +289,11 @@ function ChatScroll(props: {
             session={props.session}
             entries={timeline.entries}
             loaded={timeline.loaded}
+            loadError={loadError}
+            onRetryLoad={onRetryLoad}
             loadingMore={timeline.loadingMore}
+            loadEarlierFailed={timeline.loadEarlierFailed}
+            onRetryLoadEarlier={onLoadEarlier}
             range={range}
             topSpacerRef={topSpacerRef}
             bottomSpacerRef={bottomSpacerRef}

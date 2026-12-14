@@ -319,6 +319,7 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
     let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
     pre.set_wake_callback(std::sync::Arc::new(move |n| {
         let _ = wake_tx.send(n);
+        Box::pin(async { Ok(()) })
     }));
 
     let done_cmd = pre

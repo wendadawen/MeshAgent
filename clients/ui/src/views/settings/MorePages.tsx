@@ -1,8 +1,9 @@
 // 外部 MCP 管理页与关于页。
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, Select, Switch, TextInput } from "../../components/controls";
+import * as conn from "../../state/connection";
 import {
   deleteExternalMcp,
   loadExternalMcps,
@@ -32,8 +33,8 @@ const MIRROR_MODES: { value: UpdateMirrorMode; label: string }[] = [
 const MCP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-/** 支持单双引号与反斜杠转义的参数解析，保留含空格路径与 JSON 参数完整性。 */
-function parseShellArgs(raw: string): { args: string[]; error: string | null } {
+/** 支持单双引号与反斜杠转义的参数解析；双引号内仅转义 `\"` 与 `\\`（与 `formatShellArgs` 对称），不破坏 Windows 路径与正则。 */
+export function parseShellArgs(raw: string): { args: string[]; error: string | null } {
   const args: string[] = [];
   let cur = "";
   let inToken = false;
@@ -42,8 +43,9 @@ function parseShellArgs(raw: string): { args: string[]; error: string | null } {
     const ch = raw[i];
     if (ch === undefined) break;
     if (quote) {
-      if (ch === "\\" && quote === '"' && i + 1 < raw.length) {
-        cur += raw[i + 1];
+      const next = raw[i + 1];
+      if (ch === "\\" && quote === '"' && (next === '"' || next === "\\")) {
+        cur += next;
         i += 1;
       } else if (ch === quote) {
         quote = null;
@@ -75,7 +77,7 @@ function parseShellArgs(raw: string): { args: string[]; error: string | null } {
   return { args, error: null };
 }
 
-function formatShellArgs(args: string[]): string {
+export function formatShellArgs(args: string[]): string {
   return args
     .map((arg) =>
       /[\s"'\\]/.test(arg) || arg === "" ? `"${arg.replace(/([\\"])/g, "\\$1")}"` : arg,
@@ -118,7 +120,15 @@ export function McpPage() {
   const [overwriteArmed, setOverwriteArmed] = useState<string | null>(null);
   const [expandedNames, setExpandedNames] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
-  const confirmDel = useConfirmAction();
+  const mountedRef = useRef(true);
+  const { armed: delArmed, trigger: triggerDel, disarm: disarmDel } = useConfirmAction();
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setEditingName(null);
@@ -129,10 +139,12 @@ export function McpPage() {
     setFormError(null);
     setOverwriteArmed(null);
     setExpandedNames([]);
+    setSaving(false);
+    disarmDel();
     if (connected) {
       void loadExternalMcps();
     }
-  }, [hubId, connected]);
+  }, [hubId, connected, disarmDel]);
 
   if (!connected) {
     return (
@@ -149,6 +161,7 @@ export function McpPage() {
   };
 
   const editServer = (server: ExternalMcpServer) => {
+    if (saving) return;
     setEditingName(server.name);
     setName(server.name);
     setCommand(server.command);
@@ -169,6 +182,7 @@ export function McpPage() {
   };
 
   const submit = async () => {
+    if (saving) return;
     const cleanName = name.trim();
     const cleanCmd = command.trim();
     if (!cleanName || !cleanCmd) return;
@@ -202,15 +216,19 @@ export function McpPage() {
     }
     setFormError(null);
     setOverwriteArmed(null);
+    const epoch = conn.currentHubEpoch();
     setSaving(true);
-    const ok = await saveExternalMcp({
-      name: cleanName,
-      command: cleanCmd,
-      args: parsedArgs.args,
-      env: parsedEnv.entries,
-    });
-    setSaving(false);
-    if (ok) resetForm();
+    try {
+      const ok = await saveExternalMcp({
+        name: cleanName,
+        command: cleanCmd,
+        args: parsedArgs.args,
+        env: parsedEnv.entries,
+      });
+      if (mountedRef.current && conn.isHubEpoch(epoch) && ok) resetForm();
+    } finally {
+      if (mountedRef.current && conn.isHubEpoch(epoch)) setSaving(false);
+    }
   };
 
   return (
@@ -253,17 +271,18 @@ export function McpPage() {
                       <small>stdio</small>
                     </span>
                   </button>
-                  <Button size="xs" onClick={() => editServer(server)}>
+                  <Button size="xs" disabled={saving} onClick={() => editServer(server)}>
                     编辑
                   </Button>
                   <Button
                     size="xs"
-                    variant={confirmDel.armed === server.name ? "danger" : undefined}
+                    disabled={saving}
+                    variant={delArmed === server.name ? "danger" : undefined}
                     onClick={() =>
-                      confirmDel.trigger(server.name, () => void deleteExternalMcp(server.name))
+                      triggerDel(server.name, () => void deleteExternalMcp(server.name))
                     }
                   >
-                    {confirmDel.armed === server.name ? "确认删除" : "删除"}
+                    {delArmed === server.name ? "确认删除" : "删除"}
                   </Button>
                 </div>
                 {expanded ? (
@@ -287,6 +306,7 @@ export function McpPage() {
         <div className={styles.row}>
           <TextInput
             placeholder="名称"
+            disabled={saving}
             className={moreStyles.shortInput}
             value={name}
             onChange={(e) => {
@@ -297,6 +317,7 @@ export function McpPage() {
           />
           <TextInput
             grow
+            disabled={saving}
             placeholder="命令"
             value={command}
             onChange={(e) => {
@@ -308,6 +329,7 @@ export function McpPage() {
         <div className={styles.row}>
           <TextInput
             grow
+            disabled={saving}
             placeholder="参数"
             value={argsText}
             onChange={(e) => {
@@ -320,6 +342,7 @@ export function McpPage() {
           <textarea
             className={moreStyles.mcpEnv}
             rows={2}
+            disabled={saving}
             placeholder="每行一条 KEY=VALUE"
             value={envText}
             onChange={(e) => {
@@ -336,7 +359,7 @@ export function McpPage() {
         <div className={styles.row}>
           <span className={styles.spacer} />
           {name || command || editingName ? (
-            <Button size="sm" onClick={resetForm}>
+            <Button size="sm" disabled={saving} onClick={resetForm}>
               {editingName ? "取消编辑" : "清空"}
             </Button>
           ) : null}

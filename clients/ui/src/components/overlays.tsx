@@ -134,6 +134,7 @@ export function Dialog(props: {
   children: ReactNode;
 }) {
   const { onClose } = props;
+  const backdropDownRef = useRef(false);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || isNativeImeEvent(e)) return;
@@ -145,7 +146,20 @@ export function Dialog(props: {
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
   return (
-    <div className={styles.ovl} onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div
+      className={styles.ovl}
+      onPointerDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onPointerCancel={() => {
+        backdropDownRef.current = false;
+      }}
+      onClick={(e) => {
+        const fromBackdrop = backdropDownRef.current;
+        backdropDownRef.current = false;
+        if (fromBackdrop && e.target === e.currentTarget) onClose();
+      }}
+    >
       <div
         className={cx(styles.dlg, props.narrow && styles.dlgNarrow)}
         role="dialog"

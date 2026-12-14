@@ -267,7 +267,13 @@ fn parse_numbered_option_line(line: &str) -> Option<&str> {
         let label = tail.trim();
         return (!label.is_empty()).then_some(label);
     }
-    None
+    let (num, tail) = rest.split_once(['.', ')'])?;
+    let label = tail.trim();
+    (!num.is_empty()
+        && num.bytes().all(|c| c.is_ascii_digit())
+        && tail.starts_with(char::is_whitespace)
+        && !label.is_empty())
+    .then_some(label)
 }
 
 fn parse_answer_line(line: &str) -> Option<(usize, &str)> {
@@ -330,6 +336,29 @@ mod tests {
                 ("需要哪些模块？".to_owned(), "Relay、Docs".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn agy_accepts_numbered_labels_but_not_versions_or_blank_options() {
+        let parsed = parse_numbered_question_text("如何安装？\n1. 源码\n2) 二进制\n* 10.\t容器")
+            .expect("编号选项");
+        let labels: Vec<_> = parsed.items[0]
+            .options
+            .iter()
+            .map(|o| o.label.as_str())
+            .collect();
+        assert_eq!(labels, ["源码", "二进制", "容器"]);
+        for invalid in [
+            "1.2",
+            "2.3.0 更新",
+            "1)选项",
+            "1.  ",
+            "1)\t",
+            ". 空",
+            "A. 字母",
+        ] {
+            assert_eq!(parse_numbered_option_line(invalid), None, "{invalid}");
+        }
     }
 
     #[test]

@@ -49,6 +49,7 @@ async fn connect_cdp_socket(url: &str) -> Result<CdpSocket, WorkspaceError> {
 }
 
 struct CdpSessionHandle {
+    conn_id: uuid::Uuid,
     generation: u64,
     session_id: String,
     owner_id: String,
@@ -365,6 +366,7 @@ impl WebPreviewManager {
     /// 附着指定 CDP 页面并开启按需高清 screencast 推流（自动按客户端视口重排并带代际防竞争清理）。
     pub async fn cdp_attach(
         &self,
+        conn_id: uuid::Uuid,
         session_id: &str,
         owner_id: &str,
         tab_id: &str,
@@ -409,6 +411,7 @@ impl WebPreviewManager {
             if let Some(prev) = map.insert(
                 tab_id.to_owned(),
                 CdpSessionHandle {
+                    conn_id,
                     generation,
                     session_id: session_id.to_owned(),
                     owner_id: owner_id.to_owned(),
@@ -486,6 +489,12 @@ impl WebPreviewManager {
             .await?
             .try_send(CdpControl::Resize(viewport))
             .map_err(|_| WorkspaceError::Io("CDP 视口队列繁忙或已断开".into()))
+    }
+
+    /// 只回收本连接仍持有的实况流，不影响页面及其他连接接管的新一代流。
+    pub async fn detach_for_conn(&self, conn_id: uuid::Uuid) {
+        let mut map = self.cdp_tabs.lock().await;
+        detach_matching(&mut map, |handle| handle.conn_id == conn_id);
     }
 
     pub async fn cdp_detach(&self, tab_id: &str) {

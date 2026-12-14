@@ -153,7 +153,7 @@ async fn unpaired_and_revoked_connections_cannot_dispatch_commands() -> Result<(
             Command::CreatePairingCode,
         ] {
             assert!(matches!(
-                router::dispatch(&state, Some(caller), "local", cmd).await,
+                router::dispatch(&state, uuid::Uuid::nil(), Some(caller), "local", cmd).await,
                 RpcResult::Ok(_)
             ));
         }
@@ -238,7 +238,8 @@ async fn unpaired_and_revoked_connections_cannot_dispatch_commands() -> Result<(
         },
     ] {
         for principal in [None, Some(&a)] {
-            let result = router::dispatch(&state, principal, "local", cmd.clone()).await;
+            let result =
+                router::dispatch(&state, uuid::Uuid::nil(), principal, "local", cmd.clone()).await;
             assert!(
                 matches!(&result, RpcResult::Err(e) if e.code == ErrorCode::Unauthorized),
                 "{cmd:?} 未拒绝：{result:?}"
@@ -310,7 +311,14 @@ async fn revoked_link_cannot_restore_even_when_parent_is_already_active() -> Res
             session_id: parent.into(),
             archived: false,
         };
-        let result = router::dispatch(&state, Some(&revoked), "local", restore.clone()).await;
+        let result = router::dispatch(
+            &state,
+            uuid::Uuid::nil(),
+            Some(&revoked),
+            "local",
+            restore.clone(),
+        )
+        .await;
         assert!(matches!(result,RpcResult::Err(e) if e.code==ErrorCode::Unauthorized));
         assert!(
             state
@@ -321,7 +329,7 @@ async fn revoked_link_cannot_restore_even_when_parent_is_already_active() -> Res
                 .archived
         );
         assert!(matches!(
-            router::dispatch(&state, Some(&paired), "local", restore).await,
+            router::dispatch(&state, uuid::Uuid::nil(), Some(&paired), "local", restore).await,
             RpcResult::Ok(_)
         ));
         assert!(

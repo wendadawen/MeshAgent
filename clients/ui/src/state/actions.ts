@@ -15,6 +15,7 @@ import {
   commitCreatedNewChatDraft,
   prepareNewChatState,
   prependHubDraft,
+  restoreFailedNewChatDraft,
   stashCurrentNewChat,
 } from "./drafts";
 import { fail, reportError, toError, unexpected } from "./errors";
@@ -22,11 +23,11 @@ import { rememberModelPref, toModelPref } from "./modelPrefs";
 import { clearNotificationTarget } from "./notificationTarget";
 import { resolveLastChoice, usePrefs } from "./prefs";
 import { isStatusBusy } from "./selectors";
-import { ensureLoaded, loadEarlier } from "./sessionLoad";
-import { sortSessions, toast, useMesh } from "./store";
+import { ensureLoaded, loadEarlier, retryLoadSession } from "./sessionLoad";
+import { recordLocalSessionCreated, toast, upsertFreshSession, useMesh } from "./store";
 import type { Draft, QueuedMessage } from "./types";
 
-export { ensureLoaded, loadEarlier };
+export { ensureLoaded, loadEarlier, retryLoadSession };
 
 function makeIdempotencyKey(): string {
   return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -153,7 +154,17 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
   const epoch = currentHubEpoch();
   const targetHubId = state.hubId;
   const hubGen = currentHubGen(targetHubId);
+  const savedNewChat = state.newChat;
   startingChats.add(key);
+  let cleared = false;
+  if (isHubGen(targetHubId, hubGen)) {
+    // 与已有会话保持一致：提交瞬间乐观清空新建草稿，避免等待建会话期间续打文字与已发首句粘连。
+    useMesh.setState((s) => {
+      const patch = clearSentDraft(s, targetHubId, key, draft);
+      if ("drafts" in patch || "hubDrafts" in patch) cleared = true;
+      return patch;
+    });
+  }
   try {
     const reply = await invoke({
       type: "create_session",
@@ -173,20 +184,30 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
     const { type: _t, ...session } = reply;
     if (!isHubEpoch(epoch)) {
       useMesh.setState((s) => {
-        const next = commitCreatedNewChatDraft(s, targetHubId, key, session.id, draft, true);
+        const next = commitCreatedNewChatDraft(
+          s,
+          targetHubId,
+          key,
+          session.id,
+          draft,
+          true,
+          cleared,
+        );
         if (s.hubId !== targetHubId) return next;
+        recordLocalSessionCreated(session.id);
         return {
           ...next,
-          sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
+          sessions: upsertFreshSession(s.sessions, session),
           ...(s.newChat?.key === key ? { activeId: session.id, newChat: null } : {}),
         };
       });
       return false;
     }
     claimSyncSeq("modelPrefs", nextSyncSeq());
+    recordLocalSessionCreated(session.id);
     useMesh.setState((s) => ({
-      ...commitCreatedNewChatDraft(s, targetHubId, key, session.id, draft, false),
-      sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
+      ...commitCreatedNewChatDraft(s, targetHubId, key, session.id, draft, false, cleared),
+      sessions: upsertFreshSession(s.sessions, session),
       modelPrefs: rememberModelPref(s.modelPrefs, session.provider, toModelPref(session)),
       ...(s.newChat?.key === key ? { activeId: session.id, newChat: null } : {}),
     }));
@@ -203,6 +224,9 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
     }
     return ok;
   } catch (err) {
+    if (cleared && isHubGen(targetHubId, hubGen)) {
+      useMesh.setState((s) => restoreFailedNewChatDraft(s, targetHubId, savedNewChat, draft));
+    }
     if (isHubEpoch(epoch)) reportError(err);
     return false;
   } finally {
@@ -239,7 +263,7 @@ export async function switchSessionAgent(input: SwitchAgentInput): Promise<boole
     const { type: _t, ...session } = reply;
     claimSyncSeq("modelPrefs", nextSyncSeq());
     useMesh.setState((s) => ({
-      sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
+      sessions: upsertFreshSession(s.sessions, session),
       modelPrefs: rememberModelPref(s.modelPrefs, session.provider, toModelPref(session)),
     }));
     toast("已切换，下一轮自动延续上下文", "check");
@@ -304,17 +328,27 @@ export function sendQueuedNow(sessionId: string, item: QueuedMessage) {
   ).finally(() => inFlightQueueOps.delete(opKey));
 }
 
-export async function cancelQueued(sessionId: string, queueId: string): Promise<boolean> {
+/** 撤回一条排队消息：优先返回服务端下发的完整消息（含原始图片附件），兼容旧版 `ok` 返回 `true`，失败或重复点击返回 `null`。 */
+export async function cancelQueued(
+  sessionId: string,
+  queueId: string,
+): Promise<QueuedMessage | true | null> {
   const epoch = currentHubEpoch();
   const opKey = `${epoch}:${sessionId}:${queueId}`;
-  if (inFlightQueueOps.has(opKey)) return false;
+  if (inFlightQueueOps.has(opKey)) return null;
   inFlightQueueOps.add(opKey);
   try {
-    await mutate({ type: "cancel_queued_message", session_id: sessionId, queue_id: queueId });
-    return true;
+    const reply = await invoke({
+      type: "cancel_queued_message",
+      session_id: sessionId,
+      queue_id: queueId,
+    });
+    if (reply.type === "queued_message") return reply.message;
+    if (reply.type === "ok") return true;
+    throw unexpected(reply);
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
-    return false;
+    return null;
   } finally {
     inFlightQueueOps.delete(opKey);
   }
@@ -325,14 +359,22 @@ export const interrupt = (sessionId: string) =>
 
 export { interruptAll };
 
+const inFlightRequests = new Set<string>();
+
 export function decide(sessionId: string, approvalId: string, decision: ApprovalDecision) {
+  const opKey = `${currentHubEpoch()}:approval:${sessionId}:${approvalId}`;
+  if (inFlightRequests.has(opKey)) return Promise.resolve();
+  inFlightRequests.add(opKey);
   clearNotificationTarget();
   return run(() =>
     mutate({ type: "respond_approval", session_id: sessionId, approval_id: approvalId, decision }),
-  );
+  ).finally(() => inFlightRequests.delete(opKey));
 }
 
 export function answer(sessionId: string, questionId: string, text: string) {
+  const opKey = `${currentHubEpoch()}:question:${sessionId}:${questionId}`;
+  if (inFlightRequests.has(opKey)) return Promise.resolve();
+  inFlightRequests.add(opKey);
   clearNotificationTarget();
   return run(() =>
     mutate({
@@ -341,7 +383,7 @@ export function answer(sessionId: string, questionId: string, text: string) {
       question_id: questionId,
       answer: text,
     }),
-  );
+  ).finally(() => inFlightRequests.delete(opKey));
 }
 
 export function setModel(
@@ -378,7 +420,7 @@ export function setModel(
     useMesh.setState((s) => ({
       ...("id" in updated
         ? {
-            sessions: sortSessions([updated, ...s.sessions.filter((x) => x.id !== updated.id)]),
+            sessions: upsertFreshSession(s.sessions, updated),
           }
         : {}),
       ...(target && pref ? { modelPrefs: rememberModelPref(s.modelPrefs, target, pref) } : {}),

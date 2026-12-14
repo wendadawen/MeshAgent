@@ -186,9 +186,10 @@ where
             .await
         {
             Ok(actual_sha256) if actual_sha256.eq_ignore_ascii_case(&release.sha256) => {
-                tokio::fs::rename(&part_path, &final_path)
-                    .await
-                    .map_err(|err| format!("落盘安装包失败: {err}"))?;
+                if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(format!("落盘安装包失败: {err}"));
+                }
                 return Ok(final_path);
             }
             Ok(_) => {
@@ -224,7 +225,7 @@ pub async fn cleanup_stale_apks(dest_dir: &Path, current_version: &str) {
             .strip_prefix("MeshAgent-")
             .and_then(|rest| rest.strip_suffix(".apk"));
         let stale = match (ver.and_then(|v| parse_semver(v).ok()), &cur) {
-            (Some(apk_ver), Some(cur_ver)) => apk_ver <= *cur_ver,
+            (Some(apk_ver), Some(cur_ver)) => apk_ver.cmp_precedence(cur_ver).is_le(),
             _ => true,
         };
         if stale {
@@ -397,6 +398,74 @@ async fn verify_existing_file_sha256(path: &Path, expected_hex: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cleanup_compares_apks_without_build_metadata() {
+        let dir = std::env::temp_dir().join(format!("mesh-updater-stale-{}", std::process::id()));
+        let same = dir.join("MeshAgent-1.2.3+build.2.apk");
+        let newer = dir.join("MeshAgent-1.2.4-rc.1+build.1.apk");
+        tokio::fs::create_dir(&dir).await.expect("创建测试目录");
+        tokio::fs::write(&same, b"same")
+            .await
+            .expect("写入同版本安装包");
+        tokio::fs::write(&newer, b"newer")
+            .await
+            .expect("写入新版本安装包");
+        cleanup_stale_apks(&dir, "1.2.3+build.1").await;
+        assert!(!same.exists(), "仅构建号更高的同版本安装包应清理");
+        assert!(newer.exists(), "更高版本的预发布包应保留");
+        tokio::fs::remove_dir_all(dir).await.expect("清理测试目录");
+    }
+
+    #[tokio::test]
+    async fn failed_rename_removes_verified_part() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("mesh-updater-rename-{}", std::process::id()));
+        let target = dir.join("MeshAgent-1.2.4.apk");
+        // 用目录占住最终路径，稳定触发文件重命名失败，不依赖当前用户的权限。
+        tokio::fs::create_dir_all(&target)
+            .await
+            .expect("占用目标路径");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("监听");
+        let addr = listener.local_addr().expect("监听地址");
+        let release = VerifiedAndroidRelease {
+            version: "1.2.4".into(),
+            url: Url::parse(&format!("http://{addr}/1.2.4.apk")).expect("测试地址"),
+            sha256: hex::encode(Sha256::digest(b"apk")),
+            size: 3,
+            notes: None,
+            winning_prefix: None,
+        };
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.expect("本地下载请求");
+            let mut lines = BufReader::new(&mut socket).lines();
+            while let Some(line) = lines.next_line().await.expect("读取请求") {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\napk")
+                .await
+                .expect("返回安装包");
+        };
+        let cfg = UpdaterConfig::default();
+        let download = download_verified_apk(&release, "1.2.3", &cfg, &dir, |_| {});
+        let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, download)
+        })
+        .await
+        .expect("本机下载超时");
+        assert!(result.expect_err("应落盘失败").contains("落盘安装包失败"));
+        assert!(target.is_dir(), "不能误删原目标");
+        assert!(
+            !dir.join("MeshAgent-1.2.4.apk.part").exists(),
+            "不能残留临时安装包"
+        );
+        tokio::fs::remove_dir_all(dir).await.expect("清理测试目录");
+    }
 
     #[tokio::test]
     async fn apk_download_future_reuses_verified_cache_with_bounded_size() {

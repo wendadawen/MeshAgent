@@ -2,6 +2,7 @@
 
 import { memo, type RefObject } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
+import { Button } from "../../components/controls";
 import { errorLine } from "../../state/errors";
 import { dayLabel, modelLabel, tailPath, VENDOR_NAME } from "../../state/format";
 import { useModels } from "../../state/selectors";
@@ -25,7 +26,11 @@ export const Flow = memo(function Flow(props: {
   session: Session;
   entries: Entry[];
   loaded: boolean;
+  loadError?: string | null;
+  onRetryLoad?: () => void;
   loadingMore: boolean;
+  loadEarlierFailed?: boolean;
+  onRetryLoadEarlier?: () => void;
   range: ChatWindowRange;
   topSpacerRef: RefObject<HTMLDivElement | null>;
   bottomSpacerRef: RefObject<HTMLDivElement | null>;
@@ -37,7 +42,22 @@ export const Flow = memo(function Flow(props: {
   const now = useNow(60_000);
   const isChild = Boolean(session.parent_id);
   if (entries.length === 0) {
-    return props.loaded ? <EmptyChat session={session} models={models} /> : null;
+    if (props.loaded) return <EmptyChat session={session} models={models} />;
+    if (props.loadError) {
+      return (
+        <div className={styles.loadErr} role="alert">
+          <Icon name="alert" size={16} />
+          <p className={styles.loadErrText}>加载会话失败：{props.loadError}</p>
+          {props.onRetryLoad ? (
+            <Button size="xs" onClick={props.onRetryLoad}>
+              <Icon name="refresh" size={12} />
+              重试
+            </Button>
+          ) : null}
+        </div>
+      );
+    }
+    return null;
   }
   const last = entries.length - 1;
   const visibleEntries = entries.slice(range.start, range.end + 1);
@@ -49,6 +69,13 @@ export const Flow = memo(function Flow(props: {
             <Icon name="spin" size={12} spin />
             加载更早消息…
           </span>
+        </div>
+      ) : props.loadEarlierFailed && props.onRetryLoadEarlier ? (
+        <div className={styles.moreWrap}>
+          <button type="button" className={styles.moreRetry} onClick={props.onRetryLoadEarlier}>
+            <Icon name="refresh" size={12} />
+            加载更早消息失败，点击重试
+          </button>
         </div>
       ) : null}
       {range.topPx > 0 ? <div ref={props.topSpacerRef} className={styles.virtualSpacer} /> : null}

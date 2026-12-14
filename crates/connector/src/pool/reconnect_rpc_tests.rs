@@ -192,3 +192,135 @@ async fn reconnecting_rejects_send_command_and_blocks_stale_epoch_replay() {
     assert_eq!(second_got_cmd.load(Ordering::SeqCst), 1);
     pool.disconnect("hub-reconn").await.expect("收尾断开");
 }
+
+async fn local_hub() -> (LanListener, HubConfig) {
+    let keys = Arc::new(NoiseKeypair::generate().expect("生成密钥"));
+    let key = keys.public_base64();
+    let listener = LanListener::bind("127.0.0.1:0", keys).await.expect("监听");
+    let config = HubConfig {
+        hub_id: "hub-reconn".into(),
+        name: "主机".into(),
+        lan_urls: vec![format!("ws://{}", listener.local_addr())],
+        relay_url: None,
+        hub_pub_key: Some(key),
+        token: Some("tok".into()),
+        network_mode: NetworkMode::LanOnly,
+    };
+    (listener, config)
+}
+
+async fn accept_hello(listener: &LanListener) -> Box<dyn Channel> {
+    let ch = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .expect("等待重连超时")
+        .expect("接入");
+    assert!(matches!(
+        read_frame(ch.as_ref()).await,
+        ClientFrame::Hello { .. }
+    ));
+    ch
+}
+
+#[tokio::test]
+async fn transient_handshake_rejections_back_off_until_welcome() {
+    let (listener, config) = local_hub().await;
+    let pool = HubPool::with_timing(Arc::new(MeshDialer), fast_timing());
+    let mut events = pool.subscribe();
+    pool.connect(config).await.expect("连接");
+    for (index, code) in [
+        ErrorCode::Storage,
+        ErrorCode::SessionBusy,
+        ErrorCode::Timeout,
+        ErrorCode::Transport,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ch = accept_hello(&listener).await;
+        write_frame(ch.as_ref(), &ServerFrame::Rejected { error: code.into() }).await;
+        wait_event(&mut events, |event| {
+            matches!(event, HubEvent::StateChanged {
+                state: ConnectionState::Reconnecting { attempt }, ..
+            } if *attempt as usize == index + 1)
+        })
+        .await;
+    }
+    let ch = accept_hello(&listener).await;
+    write_frame(ch.as_ref(), &welcome()).await;
+    wait_event(&mut events, |event| {
+        matches!(
+            event,
+            HubEvent::StateChanged {
+                state: ConnectionState::Connected { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    pool.disconnect("hub-reconn").await.expect("断开");
+}
+
+#[tokio::test]
+async fn explicit_disconnect_and_removal_publish_final_state_but_replacement_does_not() {
+    use crate::{FileHubStore, HubClient};
+
+    let (listener, mut config) = local_hub().await;
+    let dir = std::env::temp_dir().join(format!("mesh-stop-hub-{}", std::process::id()));
+    let store = Arc::new(FileHubStore::in_app_dir(&dir));
+    store.save(&config).expect("保存主机");
+    let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
+    let client = HubClient::new(Arc::clone(&pool), store);
+    let mut events = pool.subscribe();
+    let id = config.hub_id.clone();
+    for remove in [false, true] {
+        client.connect(&id).await.expect("启动连接");
+        let first = accept_hello(&listener).await;
+        write_frame(first.as_ref(), &welcome()).await;
+        wait_event(&mut events, |event| {
+            matches!(
+                event,
+                HubEvent::StateChanged {
+                    state: ConnectionState::Connected { .. },
+                    ..
+                }
+            )
+        })
+        .await;
+
+        // 不向前端暴露旧代际退出时的断开状态。
+        config.token = Some("新凭证".into());
+        pool.connect(config.clone()).await.expect("替换槽位");
+        let second = accept_hello(&listener).await;
+        write_frame(second.as_ref(), &welcome()).await;
+        wait_event(&mut events, |event| {
+            assert!(!matches!(
+                event,
+                HubEvent::StateChanged {
+                    state: ConnectionState::Disconnected { .. },
+                    ..
+                }
+            ));
+            matches!(
+                event,
+                HubEvent::StateChanged {
+                    state: ConnectionState::Connected { .. },
+                    ..
+                }
+            )
+        })
+        .await;
+
+        if remove {
+            client.remove_hub(&id).await.expect("移除主机");
+        } else {
+            client.disconnect(&id).await.expect("主动断开");
+        }
+        assert!(matches!(events.try_recv(), Ok(HubEvent::StateChanged {
+            hub_id, state: ConnectionState::Disconnected { reason: None }
+        }) if hub_id == id));
+        assert!(events.is_empty(), "终态只能发布一次");
+        assert!(pool.state(&id).await.is_none());
+    }
+    assert!(client.list_hubs().await.expect("主机列表").is_empty());
+    std::fs::remove_dir_all(dir).expect("清理测试目录");
+}

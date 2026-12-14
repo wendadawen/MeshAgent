@@ -38,6 +38,8 @@ interface ChatScrollOptions {
   loaded: boolean;
   hasMore: boolean;
   loadingMore: boolean;
+  loadEarlierFailed?: boolean;
+  connected?: boolean;
   visible?: boolean;
   activeMatchKey?: string | null;
   notificationTarget?: ScrollNotificationTarget | null;
@@ -211,6 +213,12 @@ export function useChatScroll(options: ChatScrollOptions) {
   const visible = options.visible ?? true;
   const activeMatchKey = options.activeMatchKey ?? null;
   const notificationTarget = options.notificationTarget ?? null;
+  const canAutoFill =
+    (options.connected ?? true) &&
+    !options.loadEarlierFailed &&
+    firstSeq !== null &&
+    hasMore &&
+    !loadingMore;
 
   const scroll = useRef<HTMLDivElement>(null);
   const flow = useRef<HTMLDivElement>(null);
@@ -309,7 +317,7 @@ export function useChatScroll(options: ChatScrollOptions) {
   };
   const triggerLoadEarlier = () => {
     const cur = optsRef.current;
-    if (!scroll.current || !cur.hasMore || cur.loadingMore) return;
+    if (!scroll.current || !cur.hasMore || cur.loadingMore || cur.connected === false) return;
     ctrl.current.pendingAnchor = captureAnchorFor(scroll.current, flow.current);
     cur.onLoadEarlier();
   };
@@ -374,15 +382,14 @@ export function useChatScroll(options: ChatScrollOptions) {
     s.lastScrollH = el.scrollHeight;
   }, [firstSeq]);
 
-  // 加载态结束时清理过期锚点；内容不足一屏且仍有更早历史时自动补拉一页。
+  // 加载态结束时清理过期锚点；在线且未失败、内容不足一屏且仍有更早历史时自动补拉一页。
   useEffect(() => {
     if (!loadingMore) ctrl.current.pendingAnchor = null;
     const el = scroll.current;
-    if (el && firstSeq !== null && hasMore && !loadingMore && el.clientHeight > 0) {
-      if (el.scrollHeight <= el.clientHeight + AUTO_FILL_MARGIN) triggerLoadEarlier();
-    }
+    if (!el || !canAutoFill || el.clientHeight <= 0) return;
+    if (el.scrollHeight <= el.clientHeight + AUTO_FILL_MARGIN) triggerLoadEarlier();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [firstSeq, hasMore, loadingMore, options.onLoadEarlier]);
+  }, [canAutoFill, firstSeq, loadingMore, options.onLoadEarlier]);
 
   // 尾部事件增长：贴底则紧跟，浏览历史则仅点亮「新消息」胶囊。
   useLayoutEffect(() => {

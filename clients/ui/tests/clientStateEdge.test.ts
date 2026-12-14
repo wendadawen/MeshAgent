@@ -116,7 +116,7 @@ describe("client 队列、归档、草稿与更新边界回归", () => {
     await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
 
     const c1 = cancelQueued("s1", "q1");
-    expect(await cancelQueued("s1", "q1")).toBe(false);
+    expect(await cancelQueued("s1", "q1")).toBeNull();
     expect(cancelN).toBe(1);
     cancelD.resolve({ type: "ok" });
     expect(await c1).toBe(true);

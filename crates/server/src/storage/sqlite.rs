@@ -29,6 +29,57 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
+    /// 退役事件在 LIMIT 前排除。未知或损坏行按原始序号推进游标并补足页长，防止同步误判到底。
+    async fn event_page(
+        &self,
+        session_id: Option<&str>,
+        mut start: i64,
+        mut end: i64,
+        backwards: bool,
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let scope = if session_id.is_some() {
+            "AND session_id = ?"
+        } else {
+            ""
+        };
+        let order = if backwards { "DESC" } else { "ASC" };
+        let sql = format!(
+            "SELECT seq, ts, session_id, payload_json FROM events \
+             WHERE seq BETWEEN ? AND ? {scope} \
+             AND event_type NOT IN ('session_cleared', 'native_agents_updated', 'child_archive_failed') \
+             ORDER BY seq {order} LIMIT ?"
+        );
+        let mut page = Vec::new();
+        while start <= end && page.len() < limit as usize {
+            let remaining = limit as usize - page.len();
+            let mut query = sqlx::query_as::<_, EventRow>(&sql).bind(start).bind(end);
+            if let Some(id) = session_id {
+                query = query.bind(id);
+            }
+            let rows = query
+                .bind(remaining as i64)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(query_err)?;
+            let last = rows.last().map(|row| row.seq);
+            let exhausted = rows.len() < remaining;
+            page.extend(decode_envelopes(rows, self.attachments_dir.as_deref())?);
+            if exhausted {
+                break;
+            }
+            match last {
+                Some(seq) if backwards => end = seq - 1,
+                Some(seq) if seq < end => start = seq + 1,
+                _ => break,
+            }
+        }
+        if backwards {
+            page.reverse();
+        }
+        Ok(page)
+    }
+
     /// 打开数据目录下的 `mesh.db`，核验 v4 版本或对空库原子建表，成功后开启 WAL 并收紧文件权限（`0o700`/`0o600`）。
     pub async fn open(data_dir: &Path) -> Result<Self, StoreError> {
         let db_path = data_dir.join("mesh.db");
@@ -392,17 +443,10 @@ impl Store for SqliteStore {
         since_seq: u64,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        let since = as_i64(since_seq, "since_seq")?;
-        let rows: Vec<EventRow> = sqlx::query_as(
-            "SELECT seq, ts, session_id, payload_json FROM events \
-             WHERE seq > ? ORDER BY seq ASC LIMIT ?",
-        )
-        .bind(since)
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(query_err)?;
-        decode_envelopes(rows, self.attachments_dir.as_deref())
+        let Some(start) = as_i64(since_seq, "since_seq")?.checked_add(1) else {
+            return Ok(Vec::new());
+        };
+        self.event_page(None, start, i64::MAX, false, limit).await
     }
 
     async fn list_session_events_before(
@@ -411,34 +455,11 @@ impl Store for SqliteStore {
         before_seq: Option<u64>,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        let rows: Vec<EventRow> = match before_seq {
-            Some(cursor) => sqlx::query_as(
-                "SELECT seq, ts, session_id, payload_json FROM ( \
-                    SELECT seq, ts, session_id, payload_json FROM events \
-                    WHERE session_id = ? AND seq < ? \
-                    ORDER BY seq DESC LIMIT ? \
-                 ) ORDER BY seq ASC",
-            )
-            .bind(session_id)
-            .bind(as_i64(cursor, "before_seq")?)
-            .bind(i64::from(limit))
-            .fetch_all(&self.pool)
-            .await
-            .map_err(query_err)?,
-            None => sqlx::query_as(
-                "SELECT seq, ts, session_id, payload_json FROM ( \
-                    SELECT seq, ts, session_id, payload_json FROM events \
-                    WHERE session_id = ? \
-                    ORDER BY seq DESC LIMIT ? \
-                 ) ORDER BY seq ASC",
-            )
-            .bind(session_id)
-            .bind(i64::from(limit))
-            .fetch_all(&self.pool)
-            .await
-            .map_err(query_err)?,
+        let end = match before_seq {
+            Some(cursor) => as_i64(cursor, "before_seq")? - 1,
+            None => i64::MAX,
         };
-        decode_envelopes(rows, self.attachments_dir.as_deref())
+        self.event_page(Some(session_id), 0, end, true, limit).await
     }
 
     async fn list_session_events_range(
@@ -448,15 +469,17 @@ impl Store for SqliteStore {
         end_seq: Option<u64>,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        collab::list_events_range(
-            &self.pool,
-            self.attachments_dir.as_deref(),
-            session_id,
-            start_seq,
-            end_seq,
-            limit,
-        )
-        .await
+        if limit == 0
+            || start_seq
+                .zip(end_seq)
+                .is_some_and(|(start, end)| start > end)
+        {
+            return Ok(Vec::new());
+        }
+        let start = as_i64(start_seq.unwrap_or(0), "start_seq")?;
+        let end = codec::opt_i64(end_seq, "end_seq")?.unwrap_or(i64::MAX);
+        self.event_page(Some(session_id), start, end, false, limit)
+            .await
     }
 
     async fn latest_seq(&self) -> Result<u64, StoreError> {

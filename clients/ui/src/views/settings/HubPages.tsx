@@ -62,9 +62,11 @@ export function HubServicePage() {
   const dotTone =
     connection.state !== "connected" ? "offline" : connection.via === "relay" ? "relay" : "online";
   const [logOpen, setLogOpen] = useState(false);
+  const closeLog = useCallback(() => setLogOpen(false), []);
 
   useEffect(() => {
     disarmStop();
+    setLogOpen(false);
   }, [hubId, online, disarmStop]);
   const copyPath = (p: string | undefined, notice: string) => (
     <Button size="xs" disabled={!p} onClick={() => p && copyText(p, notice)}>
@@ -176,7 +178,7 @@ export function HubServicePage() {
         <ServerLogModal
           logPath={server?.log_path ?? null}
           canOpenLocal={canOpenLocal}
-          onClose={() => setLogOpen(false)}
+          onClose={closeLog}
         />
       ) : null}
     </>
@@ -188,27 +190,55 @@ function ServerLogModal(props: {
   canOpenLocal: boolean;
   onClose: () => void;
 }) {
+  const hubId = useMesh((s) => s.hubId);
+  const online = useMesh((s) => s.connection.state === "connected");
   const [loading, setLoading] = useState(false);
   const [content, setContent] = useState("");
   const [truncated, setTruncated] = useState(false);
   const [sizeBytes, setSizeBytes] = useState(0);
   const [filter, setFilter] = useState("");
   const preRef = useRef<HTMLPreElement>(null);
+  const mountedRef = useRef(true);
+  const reqSeqRef = useRef(0);
+  const initialHubRef = useRef(hubId);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (hubId !== initialHubRef.current || !online) {
+      props.onClose();
+    }
+  }, [hubId, online, props.onClose]);
 
   const load = useCallback(async () => {
+    const epoch = conn.currentHubEpoch();
+    const seq = (reqSeqRef.current += 1);
     setLoading(true);
     try {
       const res = await readServerLog(500);
+      if (!mountedRef.current || !conn.isHubEpoch(epoch) || reqSeqRef.current !== seq) return;
       setContent(res.content);
       setTruncated(res.truncated);
       setSizeBytes(res.size_bytes);
       requestAnimationFrame(() => {
-        if (preRef.current) preRef.current.scrollTop = preRef.current.scrollHeight;
+        if (mountedRef.current && preRef.current) {
+          preRef.current.scrollTop = preRef.current.scrollHeight;
+        }
       });
     } catch (err) {
-      reportError(err);
+      if (mountedRef.current && conn.isHubEpoch(epoch) && reqSeqRef.current === seq) {
+        reportError(err);
+      }
     } finally {
-      setLoading(false);
+      if (mountedRef.current && conn.isHubEpoch(epoch) && reqSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -387,15 +417,62 @@ export function LinksPage() {
 
 export function NetworkPage() {
   const { current, online, meta } = useHubStatus();
+  const hubId = current?.hubId ?? null;
   const relayUrl = useMesh((s) => s.relayUrl);
   const savedRelay = online ? (relayUrl ?? "") : (current?.relayUrl ?? "");
   const [draftRelay, setDraftRelay] = useState(savedRelay);
+  const [saving, setSaving] = useState(false);
+  const mountedRef = useRef(true);
+  const saveSeqRef = useRef(0);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    saveSeqRef.current += 1;
     setDraftRelay(savedRelay);
-  }, [savedRelay]);
+    setSaving(false);
+  }, [hubId, online, savedRelay]);
 
   const dirty = draftRelay.trim() !== savedRelay;
+
+  const saveRelay = async () => {
+    if (!dirty || saving) return;
+    const next = draftRelay.trim();
+    const epoch = conn.currentHubEpoch();
+    const targetHubId = hubId;
+    const seq = (saveSeqRef.current += 1);
+    setSaving(true);
+    try {
+      if (online) {
+        const ok = await hubActions.updateHubSettings({ relayUrl: next });
+        if (ok && mountedRef.current && conn.isHubEpoch(epoch) && saveSeqRef.current === seq) {
+          setDraftRelay(useMesh.getState().relayUrl ?? "");
+        }
+      } else {
+        await hubActions.setHubNetwork({ relayUrl: next });
+        if (
+          mountedRef.current &&
+          useMesh.getState().hubId === targetHubId &&
+          saveSeqRef.current === seq
+        ) {
+          const state = useMesh.getState();
+          const latestHub = state.hubs.find((h) => h.hubId === targetHubId);
+          setDraftRelay(
+            state.connection.state === "connected"
+              ? (state.relayUrl ?? "")
+              : (latestHub?.relayUrl ?? ""),
+          );
+        }
+      }
+    } finally {
+      if (mountedRef.current && saveSeqRef.current === seq) setSaving(false);
+    }
+  };
 
   return (
     <>
@@ -435,6 +512,7 @@ export function NetworkPage() {
             <div className={styles.row}>
               <TextInput
                 grow
+                disabled={saving}
                 value={draftRelay}
                 onChange={(e) => setDraftRelay(e.target.value)}
                 placeholder="wss://relay.example.com"
@@ -442,14 +520,10 @@ export function NetworkPage() {
               <Button
                 variant="primary"
                 size="sm"
-                disabled={!dirty}
-                onClick={() => {
-                  const next = draftRelay.trim();
-                  if (online) void hubActions.updateHubSettings({ relayUrl: next });
-                  else void hubActions.setHubNetwork({ relayUrl: next });
-                }}
+                disabled={!dirty || saving}
+                onClick={() => void saveRelay()}
               >
-                保存
+                {saving ? "保存中…" : "保存"}
               </Button>
             </div>
           </>

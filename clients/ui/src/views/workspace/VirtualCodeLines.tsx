@@ -7,8 +7,15 @@ import styles from "./FilesTab.module.css";
 const VIRTUAL_THRESHOLD = 200;
 const OVERSCAN_LINES = 40;
 const DEFAULT_ROW_HEIGHT = 19;
+const DEFAULT_VIEW_HEIGHT = 600;
 const MAX_LINE_HIGHLIGHT_LEN = 2000;
 const MAX_HIGHLIGHT_CACHE = 1500;
+
+function initialViewHeight(): number {
+  return typeof window !== "undefined" && window.innerHeight > 0
+    ? window.innerHeight
+    : DEFAULT_VIEW_HEIGHT;
+}
 
 interface VirtualWindow {
   start: number;
@@ -17,16 +24,26 @@ interface VirtualWindow {
   bottomPx: number;
 }
 
-/** 根据滚动偏移与视口高度计算可见行区间及上下占位高度。 */
+/** 根据滚动偏移与视口高度计算可见行区间及上下占位高度；大文件在未测得视口高度时绝不退化为全量渲染。 */
 export function computeLineWindow(
   total: number,
   scrollTop: number,
   viewHeight: number,
   rowHeight: number,
 ): VirtualWindow {
-  if (total === 0) return { start: 0, end: -1, topPx: 0, bottomPx: 0 };
-  if (total <= VIRTUAL_THRESHOLD || viewHeight <= 0 || rowHeight <= 0) {
+  if (total <= 0) return { start: 0, end: -1, topPx: 0, bottomPx: 0 };
+  if (total <= VIRTUAL_THRESHOLD) {
     return { start: 0, end: total - 1, topPx: 0, bottomPx: 0 };
+  }
+  if (viewHeight <= 0 || rowHeight <= 0) {
+    const end = Math.min(total - 1, VIRTUAL_THRESHOLD - 1);
+    const estRow = rowHeight > 0 ? rowHeight : DEFAULT_ROW_HEIGHT;
+    return {
+      start: 0,
+      end,
+      topPx: 0,
+      bottomPx: Math.round(Math.max(0, total - 1 - end) * estRow),
+    };
   }
   const firstVisible = Math.floor(Math.max(0, scrollTop) / rowHeight);
   const visibleCount = Math.ceil(viewHeight / rowHeight);
@@ -65,7 +82,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
   const hitLineRef = useRef<HTMLDivElement | null>(null);
   const searchHitRef = useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
-  const [viewHeight, setViewHeight] = useState(0);
+  const [viewHeight, setViewHeight] = useState(initialViewHeight);
   const [rowHeight, setRowHeight] = useState(DEFAULT_ROW_HEIGHT);
 
   // 文件切换或源码变更时清空按需高亮缓存，避免旧行号命中旧文本。

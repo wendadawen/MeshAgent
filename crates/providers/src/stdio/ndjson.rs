@@ -29,7 +29,7 @@ const WRITER_CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
 type BoxWriter = Box<dyn AsyncWrite + Send + Unpin>;
 
 struct TurnProcesses {
-    before: Arc<mesh_execution::Children>,
+    before: mesh_execution::Children,
     samples: ToolSamples,
 }
 
@@ -62,7 +62,7 @@ pub(crate) struct NdjsonChannel {
     writer: Mutex<Option<BoxWriter>>,
     child: Arc<Mutex<Option<Child>>>,
     pid: Option<u32>,
-    turn: Mutex<Option<TurnProcesses>>,
+    turn: Arc<Mutex<Option<TurnProcesses>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     closed: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
@@ -155,6 +155,8 @@ impl NdjsonChannel {
         let child_slot = Arc::new(Mutex::new(child));
         let closed_reader = Arc::clone(&closed);
         let child_reaper = Arc::clone(&child_slot);
+        let turn = Arc::new(Mutex::new(None));
+        let reader_turn = Arc::clone(&turn);
         tokio::spawn(async move {
             let mut buf_reader = BufReader::new(reader);
             let mut raw = Vec::new();
@@ -216,10 +218,7 @@ impl NdjsonChannel {
             }
             // 消费端丢弃 rx 时绝不能把活着的 Child 拿走死等 wait()（会让 shutdown 扑空、子进程永久逃逸）。
             if !receiver_dropped {
-                let mut guard = child_reaper.lock().await;
-                if let Some(mut exited) = guard.take() {
-                    mesh_execution::terminate(&mut exited).await;
-                }
+                reap_child(&child_reaper, &reader_turn).await;
             }
         });
 
@@ -227,7 +226,7 @@ impl NdjsonChannel {
             writer: Mutex::new(Some(writer)),
             child: child_slot,
             pid,
-            turn: Mutex::new(None),
+            turn,
             stderr,
             closed,
             shutdown_tx,
@@ -240,25 +239,23 @@ impl NdjsonChannel {
         // 建立新基线期间若收到取消，不可沿用上一轮的快照。
         self.turn.lock().await.take();
         let before = mesh_execution::Children::capture(self.pid()).await;
-        *self.turn.lock().await = before.map(|before| TurnProcesses {
-            before: Arc::new(before),
+        let mut turn = self.turn.lock().await;
+        if self.is_closed() {
+            return;
+        }
+        *turn = before.map(|before| TurnProcesses {
+            before,
             samples: ToolSamples::default(),
         });
     }
 
     /// 驱动只提供采样时机，进程归属由执行层验证，不接收协议中的 PID；
-    /// 锁外等待本次采样完成，防止 `ToolStarted` 先于快照发出导致快速脱离的子进程逃逸。
+    /// 与停机取走基线串行，确保已开始的采样不会在合并后才写入历史观察记录。
     pub(crate) async fn observe_tool_start(&self) {
-        let target = {
-            let mut guard = self.turn.lock().await;
-            guard.as_mut().and_then(|turn| {
-                turn.samples
-                    .take(Instant::now())
-                    .then(|| Arc::clone(&turn.before))
-            })
-        };
-        if let Some(before) = target {
-            let _ = before.since().await;
+        if let Some(turn) = self.turn.lock().await.as_mut()
+            && turn.samples.take(Instant::now())
+        {
+            let _ = turn.before.since().await;
         }
     }
 
@@ -348,19 +345,20 @@ impl NdjsonChannel {
     pub(crate) async fn shutdown(&self) {
         self.closed.store(true, Ordering::SeqCst);
         let _ = self.shutdown_tx.send(true);
-        {
-            let mut guard = self.child.lock().await;
-            if let Some(mut child) = guard.take() {
-                mesh_execution::terminate(&mut child).await;
-            }
-        }
+        reap_child(&self.child, &self.turn).await;
         if let Ok(mut guard) = tokio::time::timeout(WRITER_CLOSE_TIMEOUT, self.writer.lock()).await
         {
             *guard = None;
         }
-        if let Ok(mut guard) = self.turn.try_lock() {
-            *guard = None;
-        }
+    }
+}
+
+/// 读端退出和主动关闭可能同时到达；只有取得子进程的一方能消耗本轮基线。
+async fn reap_child(child: &Mutex<Option<Child>>, turn: &Mutex<Option<TurnProcesses>>) {
+    let mut guard = child.lock().await;
+    if let Some(mut child) = guard.take() {
+        let turn = turn.lock().await.take();
+        mesh_execution::terminate_with_turn(&mut child, turn.as_ref().map(|t| &t.before)).await;
     }
 }
 

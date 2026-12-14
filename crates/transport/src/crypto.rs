@@ -417,8 +417,8 @@ impl Channel for EncryptedChannel {
         self.inner.peer_label()
     }
 
-    fn unlock_large_frames(&self) {
-        self.inner.unlock_large_frames();
+    async fn unlock_large_frames(&self) -> Result<(), TransportError> {
+        self.inner.unlock_large_frames().await
     }
 }
 

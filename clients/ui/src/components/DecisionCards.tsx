@@ -1,11 +1,61 @@
 // 回答里需要人决策的卡片：审批卡（警示色）与提问卡（强调色）。
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ApprovalDecision, DecisionActor, QuestionItem, QuestionOption } from "../protocol";
 import { Button } from "./controls";
 import { Icon } from "./Icon";
 import { isPlainEnter } from "./keys";
 import styles from "./DecisionCards.module.css";
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    "then" in value &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
+/** 审批与提问卡片的本地防重入提交锁：异步提交期间禁用交互，结束后自动释放。 */
+function useSubmitLock() {
+  const [submitting, setSubmitting] = useState(false);
+  const busyRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const run = (task: () => void | Promise<unknown>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setSubmitting(true);
+    let result: void | Promise<unknown>;
+    try {
+      result = task();
+    } catch {
+      busyRef.current = false;
+      if (mountedRef.current) setSubmitting(false);
+      return;
+    }
+    if (!isPromiseLike(result)) {
+      busyRef.current = false;
+      if (mountedRef.current) setSubmitting(false);
+      return;
+    }
+    void Promise.resolve(result)
+      .catch(() => undefined)
+      .finally(() => {
+        busyRef.current = false;
+        if (mountedRef.current) setSubmitting(false);
+      });
+  };
+
+  return { submitting, run };
+}
 
 export function ApprovalCard(props: {
   tool: string;
@@ -15,8 +65,9 @@ export function ApprovalCard(props: {
   by: DecisionActor;
   isChild?: boolean;
   cancelled: boolean;
-  onDecide: (decision: ApprovalDecision) => void;
+  onDecide: (decision: ApprovalDecision) => void | Promise<unknown>;
 }) {
+  const { submitting, run } = useSubmitLock();
   const pending = props.decision === null && !props.cancelled;
   const by = props.by === "parent_session" ? "父会话" : props.isChild ? "人工" : "";
   return (
@@ -43,11 +94,16 @@ export function ApprovalCard(props: {
       {props.reason ? <div className={styles.reason}>{props.reason}</div> : null}
       {pending ? (
         <div className={styles.actions}>
-          <Button variant="primary" size="sm" onClick={() => props.onDecide("allow")}>
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={submitting}
+            onClick={() => run(() => props.onDecide("allow"))}
+          >
             <Icon name="check" size={14} />
             允许执行
           </Button>
-          <Button size="sm" onClick={() => props.onDecide("deny")}>
+          <Button size="sm" disabled={submitting} onClick={() => run(() => props.onDecide("deny"))}>
             拒绝
           </Button>
         </div>
@@ -65,8 +121,9 @@ export function QuestionCard(props: {
   isChild?: boolean;
   awaitingParent?: boolean;
   cancelled: boolean;
-  onAnswer: (answer: string) => void;
+  onAnswer: (answer: string) => void | Promise<unknown>;
 }) {
+  const { submitting, run } = useSubmitLock();
   const [draft, setDraft] = useState("");
   const [picked, setPicked] = useState<Record<string, string[]>>({});
   const [customs, setCustoms] = useState<Record<string, string>>({});
@@ -94,7 +151,7 @@ export function QuestionCard(props: {
 
   const submitSingle = () => {
     const text = draft.trim();
-    if (text) props.onAnswer(text);
+    if (text && !submitting) run(() => props.onAnswer(text));
   };
 
   const toggleOption = (item: QuestionItem, label: string) => {
@@ -118,16 +175,16 @@ export function QuestionCard(props: {
   const hasMultiAnswer = items.some((it) => buildAnswerFor(it).length > 0);
 
   const submitMulti = () => {
-    if (!hasMultiAnswer) return;
+    if (!hasMultiAnswer || submitting) return;
     if (items.length === 1) {
       const only = items[0];
       if (!only) return;
       const ans = buildAnswerFor(only);
-      if (ans) props.onAnswer(ans);
+      if (ans) run(() => props.onAnswer(ans));
       return;
     }
     const lines = items.map((it, idx) => `${idx + 1}. ${buildAnswerFor(it) || "未选"}`);
-    props.onAnswer(lines.join("\n"));
+    run(() => props.onAnswer(lines.join("\n")));
   };
 
   if (!pending) {
@@ -169,8 +226,9 @@ export function QuestionCard(props: {
                 <button
                   key={o.id}
                   type="button"
+                  disabled={submitting}
                   className={styles.option}
-                  onClick={() => props.onAnswer(o.label)}
+                  onClick={() => run(() => props.onAnswer(o.label))}
                 >
                   {o.label}
                 </button>
@@ -181,13 +239,14 @@ export function QuestionCard(props: {
             <input
               className={styles.input}
               value={draft}
+              disabled={submitting}
               placeholder="其他回答"
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
                 if (isPlainEnter(e)) submitSingle();
               }}
             />
-            <Button size="sm" disabled={!draft.trim()} onClick={submitSingle}>
+            <Button size="sm" disabled={submitting || !draft.trim()} onClick={submitSingle}>
               回答
             </Button>
           </div>
@@ -211,6 +270,7 @@ export function QuestionCard(props: {
                         <button
                           key={o.id}
                           type="button"
+                          disabled={submitting}
                           className={on ? `${styles.option} ${styles.optionOn}` : styles.option}
                           onClick={() => toggleOption(item, o.label)}
                         >
@@ -226,6 +286,7 @@ export function QuestionCard(props: {
                 <input
                   className={`${styles.input} ${styles.multiInput}`}
                   value={customs[item.id] ?? ""}
+                  disabled={submitting}
                   placeholder="补充说明"
                   onChange={(e) => setCustoms((prev) => ({ ...prev, [item.id]: e.target.value }))}
                 />
@@ -233,7 +294,12 @@ export function QuestionCard(props: {
             );
           })}
           <div className={styles.actions}>
-            <Button variant="primary" size="sm" disabled={!hasMultiAnswer} onClick={submitMulti}>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={submitting || !hasMultiAnswer}
+              onClick={submitMulti}
+            >
               提交回答
             </Button>
           </div>

@@ -1,6 +1,7 @@
 //! 网关单测共用的内存状态与临时数据目录。
 
 use super::*;
+use mesh_protocol::Reply;
 
 pub(super) struct TempDir {
     path: PathBuf,
@@ -134,6 +135,7 @@ async fn archive_revokes_parent_and_child_bg_tokens_and_settings_sync_cache() ->
     // 1. UpdateHubSettings 同步 delegated_models 内存缓存与 browser_mcp_enabled 开关。
     let updated = router::dispatch(
         &state,
+        uuid::Uuid::nil(),
         Some(&principal),
         "local",
         Command::UpdateHubSettings {
@@ -213,6 +215,7 @@ async fn archive_revokes_parent_and_child_bg_tokens_and_settings_sync_cache() ->
 
     let archived = router::dispatch(
         &state,
+        uuid::Uuid::nil(),
         Some(&principal),
         "local",
         Command::ArchiveSession {
@@ -225,4 +228,133 @@ async fn archive_revokes_parent_and_child_bg_tokens_and_settings_sync_cache() ->
     assert!(!parent_token.exists(), "归档后父会话 bg 令牌文件必须被回收");
     assert!(!child_token.exists(), "归档后子会话 bg 令牌文件必须被回收");
     Ok(())
+}
+
+async fn new_test_session(state: &AppState) -> mesh_protocol::Session {
+    state
+        .sessions
+        .create_session(crate::sessions::CreateSessionParams {
+            provider: mesh_protocol::ProviderKind::Mock,
+            model: Some("mock-fast".into()),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            cwd: None,
+            title: Some("工作区回归测试".into()),
+            permission: None,
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn archive_cleanup_survives_dropped_caller_and_partial_failure() {
+    let (_dir, state) = test_app_state().await.unwrap();
+    let session = new_test_session(&state).await;
+    let sid = &session.id;
+    let schedule = || {
+        state
+            .bg_tasks
+            .schedule_timer(sid, None, 3600, "稍后通知".into())
+    };
+    schedule().await.unwrap();
+    workspace::cleanup_if_archived(&state, sid, false).await;
+    assert_eq!(
+        state.bg_tasks.list(sid).await.len(),
+        1,
+        "未提交时不能误清理"
+    );
+    let mut events = state.ephemeral_tx.subscribe();
+    // 模拟连接的取消分支丢弃正在等待的归档任务句柄。
+    drop(router::spawn_archive(state.clone(), sid.clone(), true));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let env = events.recv().await.unwrap();
+            if env.session_id.as_ref() == Some(sid)
+                && matches!(env.event, mesh_protocol::Event::BgTasksChanged)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        state
+            .store
+            .get_session(sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .archived
+    );
+    assert!(state.bg_tasks.list(sid).await.is_empty());
+    // 主会话已归档但级联报错时，仍按库中状态清理残留；重复清理无害。
+    schedule().await.unwrap();
+    workspace::cleanup_if_archived(&state, sid, false).await;
+    workspace::cleanup_if_archived(&state, sid, false).await;
+    assert!(state.bg_tasks.list(sid).await.is_empty());
+}
+
+#[tokio::test]
+async fn workspace_file_and_chunk_keep_leading_and_trailing_spaces() {
+    use mesh_protocol::{Command, RpcResult};
+    let (_dir, state) = test_app_state().await.unwrap();
+    let sid = new_test_session(&state).await.id;
+    let root = state.sessions.session_working_dir(&sid).await.unwrap();
+    let path = " 报告.txt ";
+    tokio::fs::create_dir_all(&root).await.unwrap();
+    tokio::fs::write(root.join(path), "正确").await.unwrap();
+    tokio::fs::write(root.join(path.trim()), "错误")
+        .await
+        .unwrap();
+    let read = Command::WorkspaceReadFile {
+        session_id: sid.clone(),
+        path: path.into(),
+    };
+    let chunk = Command::WorkspaceReadFileChunk {
+        session_id: sid,
+        path: path.into(),
+        offset: 0,
+        revision: None,
+    };
+    let id = uuid::Uuid::new_v4();
+    assert!(
+        matches!(workspace::dispatch(&state, id, read).await, RpcResult::Ok(reply) if matches!(reply.as_ref(), Reply::WorkspaceFile(file) if file.path == path && file.content == "正确"))
+    );
+    assert!(
+        matches!(workspace::dispatch(&state, id, chunk).await, RpcResult::Ok(reply) if matches!(reply.as_ref(), Reply::FileChunk(file) if file.file_name == path))
+    );
+}
+
+#[tokio::test]
+async fn startup_resets_stale_busy_state_before_restored_wakes() {
+    use mesh_protocol::SessionStatus;
+    let (_dir, state) = test_app_state().await.unwrap();
+    let mut session = new_test_session(&state).await;
+    session.status = SessionStatus::Running;
+    state.store.save_session(&session).await.unwrap();
+    let sessions = SessionManager::new(
+        state.store.clone(),
+        state.providers.clone(),
+        PathBuf::from(&state.meta.data_dir),
+    );
+    prepare_sessions(state.store.clone(), &sessions, "测试".into())
+        .await
+        .unwrap();
+    let restored = sessions.get_session(&session.id).await.unwrap();
+    assert_eq!(restored.status, SessionStatus::Idle);
+    let last = state
+        .store
+        .list_session_events_before(&session.id, None, 1)
+        .await
+        .unwrap();
+    assert!(matches!(
+        last[0].event,
+        mesh_protocol::Event::TurnFinished {
+            interrupted: true,
+            ..
+        }
+    ));
 }

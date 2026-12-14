@@ -7,7 +7,7 @@ use std::path::Path;
 use tokio::process::Command;
 
 pub use search_path::{agent_search_path, tool_search_path};
-pub use tree::{Children, terminate};
+pub use tree::{Children, terminate, terminate_with_turn};
 
 /// 提升进程可打开文件描述符软上限，避免 macOS GUI 启动默认 256 限制导致多会话或并发测试报 EMFILE。
 pub fn raise_nofile_limit() {

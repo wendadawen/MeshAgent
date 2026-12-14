@@ -45,6 +45,7 @@ pub(super) struct ClaudeModelState {
     pub effort: Option<String>,
     /// 当前存活进程实际启动时使用的 `--effort`，用于检测运行中修改强度后在下一轮自动重启生效。
     pub applied_effort: Option<String>,
+    pub applied_model: String,
 }
 
 type ControlWaiter = (usize, oneshot::Sender<Result<Value, ProviderError>>);
@@ -69,6 +70,8 @@ pub(super) struct ClaudeState {
     pub parser: Mutex<ClaudeTurnParser>,
     pub quota_cache: Arc<ClaudeQuotaCache>,
     pub flags: TurnFlags,
+    /// 最近已发送输入的轮号；开轮、写入与收尾串行，采集基线期间不接收旧轮结果。
+    pub sent_turn: Mutex<u64>,
 }
 
 impl ClaudeState {
@@ -76,56 +79,94 @@ impl ClaudeState {
         self: &Arc<Self>,
     ) -> Result<Arc<NdjsonChannel>, ProviderError> {
         let _ready = self.ready_gate.lock().await;
-        self.flags.ensure_running()?;
-        let (desired_model, desired_effort, effort_matches) = {
-            let m = self.model_state.lock().await;
-            (
-                super::claude_wire_model(&m.model, m.context_tier.as_deref()),
-                m.effort.clone(),
-                m.applied_effort == m.effort,
-            )
-        };
-        if let Some(existing) = self.channel.get_alive().await {
-            if effort_matches {
-                return Ok(existing);
+        loop {
+            self.flags.ensure_running()?;
+            let (desired_model, desired_effort) = {
+                let mut m = self.model_state.lock().await;
+                let target = super::claude_wire_model(&m.model, m.context_tier.as_deref());
+                if let Some(existing) = self.channel.get_alive().await {
+                    if m.applied_effort == m.effort {
+                        if m.applied_model != target {
+                            self.apply_model(&existing, &target).await?;
+                            m.applied_model = target;
+                        }
+                        return Ok(existing);
+                    }
+                    self.channel.shutdown().await;
+                }
+                (target, m.effort.clone())
+            };
+            let saved_id = self.external_id.lock().await.clone();
+            let mut reset_reason = None;
+            let (channel, activate_tx) = match self
+                .spawn_and_init(
+                    saved_id.as_deref(),
+                    &desired_model,
+                    desired_effort.as_deref(),
+                )
+                .await
+            {
+                Ok(pair) => pair,
+                Err(err) if saved_id.is_some() && !self.flags.is_stopped() => {
+                    // 旧 `--resume` 会话失效时先确认回退新建成功，再清 external_id 并触发重建交接。
+                    reset_reason = Some(format!("Claude 续聊失败，已自动回退新建会话: {err}"));
+                    self.spawn_and_init(None, &desired_model, desired_effort.as_deref())
+                        .await?
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(live) = self
+                .install_channel(
+                    channel,
+                    activate_tx,
+                    &desired_model,
+                    desired_effort,
+                    reset_reason,
+                )
+                .await?
+            {
+                return Ok(live);
             }
-            self.channel.shutdown().await;
         }
+    }
 
-        let saved_id = self.external_id.lock().await.clone();
-        let mut reset_reason = None;
-        let (channel, activate_tx) = match self
-            .spawn_and_init(
-                saved_id.as_deref(),
-                &desired_model,
-                desired_effort.as_deref(),
-            )
-            .await
-        {
-            Ok(pair) => pair,
-            Err(err) if saved_id.is_some() && !self.flags.is_stopped() => {
-                // 旧 `--resume` 会话失效时先确认回退新建成功，再清 external_id 并触发重建交接。
-                reset_reason = Some(format!("Claude 续聊失败，已自动回退新建会话: {err}"));
-                self.spawn_and_init(None, &desired_model, desired_effort.as_deref())
-                    .await?
-            }
-            Err(err) => return Err(err),
-        };
-        self.install_channel(channel, activate_tx, desired_effort, reset_reason)
-            .await
+    pub(super) async fn apply_model(
+        &self,
+        channel: &Arc<NdjsonChannel>,
+        model: &str,
+    ) -> Result<(), ProviderError> {
+        let model = if model.is_empty() { "default" } else { model };
+        self.send_control(channel, json!({"subtype":"set_model", "model":model}))
+            .await?;
+        Ok(())
     }
 
     async fn install_channel(
         &self,
         channel: Arc<NdjsonChannel>,
         activate_tx: oneshot::Sender<()>,
-        desired_effort: Option<String>,
+        launched_model: &str,
+        launched_effort: Option<String>,
         reset_reason: Option<String>,
-    ) -> Result<Arc<NdjsonChannel>, ProviderError> {
+    ) -> Result<Option<Arc<NdjsonChannel>>, ProviderError> {
+        // 从最后一次核对到激活持有配置锁，避免 set_model 落在核对与安装之间。
+        let mut m = self.model_state.lock().await;
+        if m.effort != launched_effort {
+            channel.shutdown().await;
+            return Ok(None);
+        }
+        let target = super::claude_wire_model(&m.model, m.context_tier.as_deref());
+        if target != launched_model
+            && let Err(err) = self.apply_model(&channel, &target).await
+        {
+            channel.shutdown().await;
+            return Err(err);
+        }
         self.channel
             .install(Arc::clone(&channel), &self.flags)
             .await?;
-        self.model_state.lock().await.applied_effort = desired_effort;
+        m.applied_effort = launched_effort;
+        m.applied_model = target;
         if let Some(reason) = reset_reason {
             *self.external_id.lock().await = None;
             self.parser.lock().await.clear_session_id();
@@ -135,7 +176,7 @@ impl ClaudeState {
         let _ = self
             .events
             .send(DriverEvent::ProcessStateChanged { alive: true });
-        Ok(channel)
+        Ok(Some(channel))
     }
 
     async fn spawn_and_init(
@@ -214,19 +255,21 @@ impl ClaudeState {
 
     pub(super) async fn finish_turn(
         &self,
+        turn_gen: u64,
         ok: bool,
         interrupted: bool,
         error: Option<ErrorPayload>,
         usage: Option<TurnUsage>,
     ) {
-        if !self.flags.finish_turn() {
+        let _gate = self.sent_turn.lock().await;
+        let Some(cancelled) = self.flags.finish_turn(turn_gen) else {
             return;
-        }
+        };
         self.cancel_pending_requests(false).await;
         let _ = self.events.send(DriverEvent::TurnFinished {
-            ok,
-            interrupted,
-            error,
+            ok: ok && !cancelled,
+            interrupted: interrupted || cancelled,
+            error: error.filter(|_| !cancelled),
             usage,
         });
     }
@@ -304,6 +347,7 @@ async fn pump_claude(
         }
     }
 
+    let turn_gen = state.flags.current();
     let raw_stderr = channel.stderr_snapshot().await;
     // 仅唤醒归属当前退出通道的控制请求，杜绝旧通道退出误杀新通道正在进行的 initialize 握手。
     let owner_ptr = Arc::as_ptr(&channel) as usize;
@@ -343,10 +387,12 @@ async fn pump_claude(
         return;
     }
 
-    if state.flags.is_active() {
+    if let Some(turn_gen) = turn_gen {
         let cancelled = state.flags.is_cancelled();
         let error = (!cancelled).then(|| ErrorPayload::new(ErrorCode::AgentExited, stderr));
-        state.finish_turn(false, cancelled, error, None).await;
+        state
+            .finish_turn(turn_gen, false, cancelled, error, None)
+            .await;
     }
     let _ = state
         .events
@@ -376,11 +422,16 @@ async fn handle_inbound_message(
     if msg.get("rate_limits").is_some() || msg.get("rate_limit_info").is_some() {
         state.quota_cache.record_msg(msg);
     }
-    let active = state.flags.is_active();
+    let turn_gen = state.flags.current();
     let cancelled = state.flags.is_cancelled() || state.flags.is_stopped();
     let is_init =
         msg_type == Some("system") && msg.get("subtype").and_then(Value::as_str) == Some("init");
-    if !is_init && (!active || (cancelled && msg_type != Some("result"))) {
+    if !is_init
+        && (turn_gen.is_none()
+            || (cancelled && msg_type != Some("result"))
+            || Some(*state.sent_turn.lock().await) != turn_gen
+            || state.flags.current() != turn_gen)
+    {
         return true;
     }
     let (events, finish) = state.parser.lock().await.push(msg);
@@ -400,11 +451,11 @@ async fn handle_inbound_message(
             }
         }
     }
-    if let Some((ok, err, usage)) = finish {
+    if let (Some(turn_gen), Some((ok, err, usage))) = (turn_gen, finish) {
         let cancelled = state.flags.is_cancelled() || state.flags.is_stopped();
         let error = err.filter(|_| !cancelled).map(result_error);
         state
-            .finish_turn(ok && !cancelled, cancelled, error, usage)
+            .finish_turn(turn_gen, ok && !cancelled, cancelled, error, usage)
             .await;
     }
     true

@@ -155,12 +155,7 @@ impl SessionManager {
                     return Err(err);
                 }
             };
-            if let Err(err) = engine::persist(&self.engine, &next).await {
-                self.evict_idle_live_if_unshared(session_id, &live).await;
-                return Err(err);
-            }
-            live.inner.lock().await.session = next.clone();
-            let publish_result = engine::publish_session(&self.engine, &next).await;
+            let publish_result = live.commit_archive(&self.engine, &next).await;
             self.evict_idle_live_if_unshared(session_id, &live).await;
             publish_result?;
             return Ok(next);
@@ -209,11 +204,8 @@ impl SessionManager {
             next.updated_at = now_ms();
             (next, had_queue, interrupted)
         };
-        // 先落盘再改写内存归档位，确保写盘失败时不出现“内存已归档、库未归档”而阻断重试。
-        engine::persist(&self.engine, &next).await?;
-        live.inner.lock().await.session = next.clone();
         let publish_result = async {
-            engine::publish_session(&self.engine, &next).await?;
+            live.commit_archive(&self.engine, &next).await?;
             if let Some(turn) = interrupted {
                 engine::publish(
                     &self.engine,

@@ -27,6 +27,8 @@ const codexWithPercent: ProviderInfo = {
 beforeEach(() => {
   hubActions.setProviderAutoCompact.mockClear();
   useMesh.setState({
+    hubId: "h1",
+    idleMinutes: 30,
     providers: PROVIDERS.map((p) => (p.kind === "codex" ? codexWithPercent : p)),
     enabledModels: {},
     autoCompact: {},

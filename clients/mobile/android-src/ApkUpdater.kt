@@ -7,11 +7,17 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import android.widget.Toast
 import androidx.core.content.FileProvider
+import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
@@ -22,9 +28,18 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class ApkUpdater(
     private val activity: Activity,
+    private val webView: WebView,
 ) {
+    companion object {
+        private const val TAG = "MeshApkUpdater"
+    }
+
     private val prefs by lazy {
         activity.getSharedPreferences("mesh_apk_updater", Activity.MODE_PRIVATE)
+    }
+
+    private val worker = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "mesh-apk-updater").apply { isDaemon = true }
     }
 
     @Volatile
@@ -62,21 +77,57 @@ class ApkUpdater(
     }
 
     fun onHostResume() {
+        if (destroyed) return
         val pending = loadPendingApk() ?: return
-        if (destroyed || !canInstallPackages()) return
+        // 无论是否已授权，回到前台后立即消费并清理 pending_apk_path，避免未授权返回后下次意外重触发。
         savePendingApk(null)
-        val apk = try {
-            resolveAllowedApk(pending)
-        } catch (_: Exception) {
+        if (!canInstallPackages()) {
+            reportResumeError("未授予安装未知应用权限，已取消自动继续安装")
             return
         }
-        if (verifyApkIdentity(apk) == null) {
-            launchSystemInstaller(apk)
+        try {
+            worker.execute {
+                if (destroyed) return@execute
+                val apk = try {
+                    resolveAllowedApk(pending)
+                } catch (err: Exception) {
+                    reportResumeError(err.message ?: "待安装的更新包已失效，请重新下载")
+                    return@execute
+                }
+                val verifyErr = verifyApkIdentity(apk)
+                if (verifyErr != null) {
+                    apk.delete()
+                    reportResumeError(verifyErr)
+                    return@execute
+                }
+                if (destroyed) return@execute
+                val launchErr = launchSystemInstaller(apk)
+                if (launchErr.isNotEmpty()) {
+                    reportResumeError(launchErr)
+                }
+            }
+        } catch (err: RejectedExecutionException) {
+            Log.w(TAG, "恢复 APK 安装任务提交失败：执行器已关闭", err)
         }
     }
 
     fun destroy() {
         destroyed = true
+        worker.shutdownNow()
+    }
+
+    private fun reportResumeError(message: String) {
+        Log.w(TAG, "恢复安装 APK 失败：$message")
+        if (destroyed || activity.isFinishing || activity.isDestroyed) return
+        val quoted = JSONObject.quote(message)
+        webView.post {
+            if (destroyed || activity.isFinishing || activity.isDestroyed) return@post
+            webView.evaluateJavascript(
+                "(function(){try{window.dispatchEvent(new CustomEvent('mesh-apk-install-error',{detail:$quoted}))}catch(e){}})()",
+                null,
+            )
+            Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun resolveAllowedApk(rawPath: String): File {

@@ -6,8 +6,7 @@ use crate::workspace::file_content::is_preview_image_path;
 use crate::workspace::traits::WorkspaceError;
 
 /// 判断请求路径是否为宿主机绝对路径或 `~/` 主目录路径。
-pub fn is_absolute_path_str(raw: &str) -> bool {
-    let s = raw.trim();
+pub fn is_absolute_path_str(s: &str) -> bool {
     if s.starts_with('/') || s.starts_with("~/") || s.starts_with("~\\") {
         return true;
     }
@@ -20,18 +19,14 @@ pub fn is_absolute_path_str(raw: &str) -> bool {
 
 /// 展开 `~` / `~/` 前缀为宿主机用户主目录。
 pub fn expand_tilde_path(raw: &str) -> Result<PathBuf, WorkspaceError> {
-    let trimmed = raw.trim();
-    if trimmed == "~" {
+    if raw == "~" {
         return home_dir();
     }
-    if let Some(rest) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix("~\\"))
-    {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         let home = home_dir()?;
         return Ok(home.join(rest));
     }
-    Ok(PathBuf::from(trimmed))
+    Ok(PathBuf::from(raw))
 }
 
 pub(super) fn home_dir() -> Result<PathBuf, WorkspaceError> {

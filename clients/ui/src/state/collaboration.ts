@@ -421,6 +421,17 @@ export async function loadCollabTurnEvents(
           }
         : s;
     });
+  } finally {
+    useMesh.setState((s) => {
+      const cur = s.collabTurnEvents[key];
+      if (!cur || !cur.loading || cur.reqId !== reqId) return s;
+      return {
+        collabTurnEvents: {
+          ...s.collabTurnEvents,
+          [key]: { ...cur, loading: false },
+        },
+      };
+    });
   }
 }
 

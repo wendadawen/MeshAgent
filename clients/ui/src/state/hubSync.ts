@@ -6,7 +6,7 @@ import { reportError, toError } from "./errors";
 import { normalizeModelPrefs } from "./modelPrefs";
 import * as notifyNav from "./notificationTarget";
 import { currentHubEpoch, invoke, isHubEpoch, updateHubNetwork } from "./rpc";
-import { restoreSessionList, useMesh } from "./store";
+import { captureSessionListToken, restoreSessionList, useMesh } from "./store";
 
 let syncSeq = 0;
 const appliedSync = {
@@ -177,6 +177,7 @@ export async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
 export async function refreshHub() {
   const epoch = currentHubEpoch();
   const sessSeq = nextSyncSeq();
+  const listToken = captureSessionListToken();
   const provSeq = nextSyncSeq();
   const setSeq = nextSyncSeq();
   notifyNav.markSessionsLoading(epoch);
@@ -188,7 +189,7 @@ export async function refreshHub() {
           notifyNav.clearNotificationTargetForEpoch(epoch);
           return;
         }
-        restoreSessionList(reply.sessions);
+        restoreSessionList(reply.sessions, listToken);
         const opened = notifyNav.applyNotificationOnSessionsReady(
           useMesh.getState().hubId,
           epoch,

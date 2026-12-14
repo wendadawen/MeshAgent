@@ -83,15 +83,63 @@ export function closeTab(sessionId: string, tabId: string) {
   });
 }
 
+const closingWebTargets = new Map<string, Set<string>>();
+const webSyncGens = new Map<string, number>();
+
+/** 标记指定会话的网页标签正在关闭，阻止并发刷新或慢列表回包将其复活。 */
+export function markWebTargetClosing(sessionId: string, targetId: string) {
+  let set = closingWebTargets.get(sessionId);
+  if (!set) {
+    set = new Set();
+    closingWebTargets.set(sessionId, set);
+  }
+  set.add(targetId);
+}
+
+/** 结束指定网页标签的关闭中标记。 */
+export function finishWebTargetClosing(sessionId: string, targetId: string) {
+  const set = closingWebTargets.get(sessionId);
+  if (!set) return;
+  set.delete(targetId);
+  if (set.size === 0) closingWebTargets.delete(sessionId);
+}
+
+/** 判断指定网页标签是否正处于关闭流程中。 */
+export function isWebTargetClosing(sessionId: string, targetId: string): boolean {
+  return closingWebTargets.get(sessionId)?.has(targetId) ?? false;
+}
+
+/** 读取指定会话当前的网页标签同步代际号。 */
+export function getWebSyncGen(sessionId: string): number {
+  return webSyncGens.get(sessionId) ?? 0;
+}
+
+/** 递增并返回指定会话的网页标签同步代际号，使更早发出的慢列表同步自动失效。 */
+export function bumpWebSyncGen(sessionId: string): number {
+  const next = (webSyncGens.get(sessionId) ?? 0) + 1;
+  webSyncGens.set(sessionId, next);
+  return next;
+}
+
+/** 清空当前 Hub 的网页标签关闭中标记与同步代际号（切换或移除 Hub 时调用）。 */
+export function clearWebTargetSyncState() {
+  closingWebTargets.clear();
+  webSyncGens.clear();
+}
+
 /** 将 Hub 上当前根会话的真实 Chrome 页面列表直接同步到工作区顶栏（1 对 1 映射，不补占位空白标签）。 */
 export function syncWebTabs(
   sessionId: string,
   port: number,
   targets: CdpTargetInfo[],
   activateTargetId?: string | null,
+  expectedGen?: number,
 ) {
+  if (expectedGen !== undefined && expectedGen !== getWebSyncGen(sessionId)) return;
+  const closing = closingWebTargets.get(sessionId);
+  const visibleTargets = closing?.size ? targets.filter((t) => !closing.has(t.id)) : targets;
   updatePanel(sessionId, (p) => {
-    const targetById = new Map(targets.map((t) => [t.id, t]));
+    const targetById = new Map(visibleTargets.map((t) => [t.id, t]));
     const seenTargetIds = new Set<string>();
     const nextTabs: PanelTabItem[] = [];
     let activeWasRemovedWeb = false;
@@ -113,7 +161,7 @@ export function syncWebTabs(
       }
     }
 
-    const addedWebTabs: PanelTabItem[] = targets
+    const addedWebTabs: PanelTabItem[] = visibleTargets
       .filter((t) => !seenTargetIds.has(t.id))
       .map((t) => ({
         id: webTabIdForTarget(t.id),
@@ -127,7 +175,10 @@ export function syncWebTabs(
     }
 
     let nextTab = p.tab;
-    const activateId = activateTargetId ? webTabIdForTarget(activateTargetId) : null;
+    const activateId =
+      activateTargetId && !isWebTargetClosing(sessionId, activateTargetId)
+        ? webTabIdForTarget(activateTargetId)
+        : null;
     if (activateId && nextTabs.some((t) => t.id === activateId)) {
       nextTab = activateId;
     } else if (activeWasRemovedWeb) {

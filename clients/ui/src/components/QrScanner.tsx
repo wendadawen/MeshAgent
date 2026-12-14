@@ -23,40 +23,59 @@ export function QrScanner(props: {
   useEffect(() => {
     let active = true;
     let stream: MediaStream | null = null;
+    let attachedVideo: HTMLVideoElement | null = null;
     let rafId = 0;
 
+    const releaseCamera = () => {
+      if (stream) {
+        stream.getTracks().forEach((track) => track.stop());
+        stream = null;
+      }
+      const video = attachedVideo ?? videoRef.current;
+      if (video && video.srcObject !== null) {
+        video.srcObject = null;
+      }
+      attachedVideo = null;
+    };
+
     async function start() {
-      if (prepareRef.current) {
-        const granted = await prepareRef.current();
-        if (!active) return;
-        if (!granted) {
-          setError("未授予相机权限，请前往系统设置开启或手动粘贴配对码。");
+      try {
+        if (prepareRef.current) {
+          const granted = await prepareRef.current();
+          if (!active) return;
+          if (!granted) {
+            setError("未授予相机权限，请前往系统设置开启或手动粘贴配对码。");
+            return;
+          }
+        }
+        if (!navigator.mediaDevices?.getUserMedia) {
+          setError("当前环境不支持扫码，请返回手动粘贴配对码。");
           return;
         }
-      }
-      if (!navigator.mediaDevices?.getUserMedia) {
-        setError("当前环境不支持扫码，请返回手动粘贴配对码。");
-        return;
-      }
-      try {
         stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: { ideal: "environment" } },
           audio: false,
         });
         if (!active) {
-          stream.getTracks().forEach((track) => track.stop());
+          releaseCamera();
           return;
         }
         const video = videoRef.current;
         if (!video) {
-          stream.getTracks().forEach((track) => track.stop());
-          stream = null;
+          releaseCamera();
           return;
         }
+        attachedVideo = video;
         video.srcObject = stream;
         await video.play();
+        if (!active) {
+          releaseCamera();
+          return;
+        }
         tick();
       } catch (err) {
+        releaseCamera();
+        if (!active) return;
         const raw = err instanceof Error ? err.message : String(err);
         const hintMsg = /denied|permission/i.test(raw)
           ? "未获得摄像头权限"
@@ -87,8 +106,7 @@ export function QrScanner(props: {
             const text = found.data.trim();
             if (text.startsWith("ma1-")) {
               active = false;
-              stream?.getTracks().forEach((track) => track.stop());
-              stream = null;
+              releaseCamera();
               navigator.vibrate?.(30);
               onScannedRef.current(text);
               return;
@@ -104,7 +122,7 @@ export function QrScanner(props: {
     return () => {
       active = false;
       window.cancelAnimationFrame(rafId);
-      stream?.getTracks().forEach((track) => track.stop());
+      releaseCamera();
     };
   }, []);
 

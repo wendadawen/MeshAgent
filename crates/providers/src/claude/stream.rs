@@ -1,11 +1,99 @@
 //! Claude Code 单次流式模型响应状态：追踪在途正文/思考草稿、用量与逐次推理观测。
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use mesh_protocol::{StreamChannel, TurnInference};
 use serde_json::Value;
 
 use crate::traits::DriverEvent;
+
+pub(super) fn message_id(message: &Value) -> Option<&str> {
+    message
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+/// 只对同一条消息去重；缺少原生编号时退回到当前工具步骤的输出状态。
+#[derive(Default)]
+pub(super) struct TextOutput {
+    current: Option<String>,
+    ids: HashSet<String>,
+    pub(super) emitted: bool,
+}
+
+impl TextOutput {
+    pub(super) fn begin(&mut self, id: Option<&str>) {
+        self.current = id.map(str::to_owned);
+        self.emitted = false;
+    }
+
+    /// 有些流缺少 message_start.id，允许后续块补全；旧消息副本不能重新占用当前步骤。
+    pub(super) fn observe_snapshot(&mut self, id: Option<&str>) -> bool {
+        let Some(id) = id else {
+            return true;
+        };
+        if self.current.as_deref() != Some(id) && self.ids.contains(id) {
+            return false;
+        }
+        if self.current.is_none() {
+            self.current = Some(id.to_owned());
+            if self.emitted {
+                self.ids.insert(id.to_owned());
+            }
+        }
+        true
+    }
+
+    pub(super) fn record(&mut self, id: Option<&str>) {
+        if let Some(id) = id {
+            self.current = Some(id.to_owned());
+        }
+        if !self.emitted || id.is_some() {
+            self.ids.extend(self.current.clone());
+        }
+        self.emitted = true;
+    }
+
+    pub(super) fn already_emitted(&self, id: Option<&str>) -> bool {
+        id.map_or(self.emitted, |id| self.ids.contains(id))
+    }
+
+    pub(super) fn rollback(&mut self, step: &ActiveStream) -> Vec<DriverEvent> {
+        if self.current.is_some() && step.id.is_some() && self.current != step.id {
+            return Vec::new();
+        }
+        if step.text.confirmed == 0 && !step.text.body.is_empty() {
+            if let Some(id) = &self.current {
+                self.ids.remove(id);
+            }
+            self.emitted = false;
+        }
+        step.rollback_events()
+    }
+}
+
+/// 快照既可能是完整前缀，也可能仅包含刚完成的单个块。只推进实际匹配的水位。
+#[derive(Default)]
+struct Draft {
+    body: String,
+    confirmed: usize,
+}
+
+impl Draft {
+    fn confirm(&mut self, snapshot: &str) {
+        if self.body.starts_with(snapshot) {
+            self.confirmed = self.confirmed.max(snapshot.len());
+        } else if self.body[self.confirmed..].starts_with(snapshot) {
+            self.confirmed += snapshot.len();
+        }
+    }
+
+    fn pending_chars(&self) -> usize {
+        self.body[self.confirmed..].chars().count()
+    }
+}
 
 /// 单次正在进行的流式模型响应状态（仅配对正常 `message_start` → `message_stop` 时落成一条观测步）。
 pub(super) struct ActiveStream {
@@ -15,17 +103,17 @@ pub(super) struct ActiveStream {
     has_input: bool,
     pub(super) has_final_output: bool,
     pub(super) has_stop_reason: bool,
-    pub(super) committed: bool,
+    id: Option<String>,
     raw_input_tokens: u64,
     cache_read_tokens: u64,
     cache_creation_tokens: u64,
     output_tokens: u64,
-    pub(super) text_chars: usize,
-    pub(super) thinking_chars: usize,
+    text: Draft,
+    thinking: Draft,
 }
 
 impl ActiveStream {
-    pub(super) fn new(started_at: Instant) -> Self {
+    pub(super) fn new(started_at: Instant, id: Option<&str>) -> Self {
         Self {
             started_at,
             model: None,
@@ -33,13 +121,13 @@ impl ActiveStream {
             has_input: false,
             has_final_output: false,
             has_stop_reason: false,
-            committed: false,
+            id: id.map(str::to_owned),
             raw_input_tokens: 0,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
             output_tokens: 0,
-            text_chars: 0,
-            thinking_chars: 0,
+            text: Draft::default(),
+            thinking: Draft::default(),
         }
     }
 
@@ -76,19 +164,45 @@ impl ActiveStream {
         self.input_tokens().saturating_add(self.output_tokens)
     }
 
-    pub(super) fn has_unconfirmed_draft(&self) -> bool {
-        !self.committed
-            && !self.has_stop_reason
-            && !self.has_final_output
-            && (self.text_chars > 0 || self.thinking_chars > 0)
+    pub(super) fn push_text(&mut self, text: &str) {
+        self.text.body.push_str(text);
     }
 
-    /// 构造未落定草稿的精确回滚事件（先正文后思考，保证与时间线追加顺序严格互逆）。
-    pub(super) fn rollback_events(&self) -> Vec<DriverEvent> {
-        if self.committed {
-            return Vec::new();
+    pub(super) fn push_thinking(&mut self, text: &str) {
+        self.thinking.body.push_str(text);
+    }
+
+    pub(super) fn confirm(&mut self, id: Option<&str>, content: &[Value]) {
+        if matches!((self.id.as_deref(), id), (Some(a), Some(b)) if a != b) {
+            return;
         }
-        rollback_pair(self.text_chars, self.thinking_chars)
+        if self.id.is_none() {
+            self.id = id.map(str::to_owned);
+        }
+        for (kind, draft) in [("text", &mut self.text), ("thinking", &mut self.thinking)] {
+            let snapshot: String = content
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some(kind))
+                .filter_map(|block| block.get(kind).and_then(Value::as_str))
+                .collect();
+            draft.confirm(&snapshot);
+        }
+    }
+
+    pub(super) fn confirm_tool_boundary(&mut self) {
+        self.text.confirmed = self.text.body.len();
+        self.thinking.confirmed = self.thinking.body.len();
+    }
+
+    pub(super) fn has_unconfirmed_draft(&self) -> bool {
+        !self.has_stop_reason
+            && !self.has_final_output
+            && (self.text.confirmed < self.text.body.len()
+                || self.thinking.confirmed < self.thinking.body.len())
+    }
+
+    fn rollback_events(&self) -> Vec<DriverEvent> {
+        rollback_pair(self.text.pending_chars(), self.thinking.pending_chars())
     }
 
     pub(super) fn into_inference(self, stopped_at: Instant) -> Option<TurnInference> {
@@ -114,7 +228,7 @@ impl ActiveStream {
     }
 }
 
-pub(super) fn rollback_pair(text_chars: usize, thinking_chars: usize) -> Vec<DriverEvent> {
+fn rollback_pair(text_chars: usize, thinking_chars: usize) -> Vec<DriverEvent> {
     let mut out = Vec::new();
     if text_chars > 0 {
         out.push(DriverEvent::StreamRollback {

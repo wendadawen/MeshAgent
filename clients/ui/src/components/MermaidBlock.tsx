@@ -8,14 +8,26 @@ interface MermaidApi {
   initialize(config: {
     startOnLoad: boolean;
     securityLevel: "strict";
-    suppressErrors: boolean;
+    suppressErrorRendering: boolean;
     theme: "dark" | "neutral";
   }): void;
-  render(id: string, text: string): Promise<{ svg: string }>;
+  render(id: string, text: string, container?: Element): Promise<{ svg: string }>;
 }
 
 let mermaidLoader: Promise<MermaidApi> | null = null;
 let lastTheme: "dark" | "neutral" | null = null;
+let renderSeq = 0;
+let renderQueue: Promise<void> = Promise.resolve();
+
+/** 串行化 Mermaid 全局初始化与渲染，防止多图并发污染全局状态或交错切主题。 */
+function enqueueMermaidRender<T>(task: () => Promise<T>): Promise<T> {
+  const run = renderQueue.then(task, task);
+  renderQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
 
 function loadMermaid(): Promise<MermaidApi> {
   if (!mermaidLoader) {
@@ -99,28 +111,41 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
       return;
     }
     let cancelled = false;
-    void loadMermaid()
-      .then(async (api) => {
-        if (lastTheme !== theme) {
-          api.initialize({
-            startOnLoad: false,
-            securityLevel: "strict",
-            suppressErrors: true,
-            theme,
-          });
-          lastTheme = theme;
-        }
-        const { svg } = await api.render(`${renderId}-${Date.now()}`, code);
+    void enqueueMermaidRender(async () => {
+      if (cancelled) return;
+      const api = await loadMermaid();
+      if (cancelled) return;
+      if (lastTheme !== theme) {
+        api.initialize({
+          startOnLoad: false,
+          securityLevel: "strict",
+          suppressErrorRendering: true,
+          theme,
+        });
+        lastTheme = theme;
+      }
+      const seq = (renderSeq += 1);
+      const id = `${renderId}-${seq}`;
+      const sandbox = document.createElement("div");
+      sandbox.setAttribute("aria-hidden", "true");
+      sandbox.hidden = true;
+      document.body.appendChild(sandbox);
+      try {
+        const { svg } = await api.render(id, code, sandbox);
         if (cancelled) return;
         setSvgMarkup(svg);
         setStatus("ready");
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setSvgMarkup(null);
-          setStatus("error");
-        }
-      });
+      } finally {
+        sandbox.remove();
+        document.getElementById(`d${id}`)?.remove();
+        document.getElementById(id)?.remove();
+      }
+    }).catch(() => {
+      if (!cancelled) {
+        setSvgMarkup(null);
+        setStatus("error");
+      }
+    });
     return () => {
       cancelled = true;
     };

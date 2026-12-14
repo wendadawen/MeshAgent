@@ -3,7 +3,7 @@
 //! 路径约定：
 //! - `GET /health`：健康检查（返回 HTTP 200）。
 //! - `WS  /hub?node_id=<id>`（`Authorization: Bearer <secret>`）：Hub 控制通道（16 KiB 单帧上限），
-//!   下行推送 `accept` 建桥通知，上行接收已认证 Hub 的 `unlock` 大帧放行指令。
+//!   下行推送 `accept` 建桥通知，收到 Hub 的 `unlock` 后返回 `unlock_ack` 大帧放行回执。
 //! - `WS  /link?node_id=<id>`：Link 发起远端接入（拒绝浏览器 Origin，读限额 48 KiB 直到目标 Hub 鉴权后显式 `unlock`）。
 //! - `WS  /bridge?conn_id=<id>`（`Authorization: Bearer <secret>`）：Hub 按通知建立单次桥接通道。
 
@@ -15,10 +15,10 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use mesh_transport::shared::{
-    CONTROL_WS_MESSAGE_BYTES, control_ws_config, ws_config as relay_ws_config,
+    CONTROL_WS_MESSAGE_BYTES, HubCommand, RelayControlNotice, configure_tcp_keepalive,
+    control_ws_config, ws_config as relay_ws_config,
 };
-use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
@@ -38,7 +38,9 @@ use crate::pipe::{RELAY_WRITE_TIMEOUT, WsStream, close_quietly, forward_msg, pip
 const BRIDGE_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
-const PING_INTERVAL: Duration = Duration::from_secs(25);
+const PING_INTERVAL: Duration = Duration::from_secs(20);
+/// 允许连续错失 3 次 Pong（约 60 秒）再判定失活，避免单次网络抖动误踢健康 Hub。
+const MAX_MISSED_PONGS: u8 = 3;
 /// 三类并发槽彻底隔离：预握手（256）、未认证/已认证 `/link`（640）、已认证 `/hub` + `/bridge`（384）。
 const MAX_PRE_HANDSHAKE_CONNS: usize = 256;
 const MAX_LINK_CONNS: usize = 640;
@@ -54,20 +56,6 @@ pub struct RelayConfig {
     pub token: Option<String>,
     /// 除本机回环外可信反向代理 IP 列表（仅对可信反代信任 `X-Forwarded-For` / `X-Real-IP`）。
     pub trusted_proxies: Vec<IpAddr>,
-}
-
-#[derive(Serialize)]
-struct AcceptNotice {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    conn_id: String,
-}
-
-#[derive(Deserialize)]
-struct HubCommand {
-    #[serde(rename = "type")]
-    kind: String,
-    conn_id: Option<String>,
 }
 
 struct HubEntry {
@@ -104,19 +92,25 @@ enum Route {
     Bridge { conn_id: String },
 }
 
+impl RelayState {
+    fn new(config: RelayConfig) -> Self {
+        Self {
+            token: config.token.filter(|t| !t.trim().is_empty()),
+            trusted_proxies: config.trusted_proxies,
+            next_gen: AtomicU64::new(1),
+            hubs: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            active_links: Mutex::new(HashMap::new()),
+            link_slots: Arc::new(Semaphore::new(MAX_LINK_CONNS)),
+            hub_slots: Arc::new(Semaphore::new(MAX_HUB_BRIDGE_CONNS)),
+            ip_guard: Arc::new(IpGuard::default()),
+        }
+    }
+}
+
 /// 在已绑定的 TCP 监听器上运行中继服务，直到任务被取消。
 pub async fn serve(listener: TcpListener, config: RelayConfig) -> std::io::Result<()> {
-    let state = Arc::new(RelayState {
-        token: config.token.filter(|t| !t.trim().is_empty()),
-        trusted_proxies: config.trusted_proxies,
-        next_gen: AtomicU64::new(1),
-        hubs: Mutex::new(HashMap::new()),
-        pending: Mutex::new(HashMap::new()),
-        active_links: Mutex::new(HashMap::new()),
-        link_slots: Arc::new(Semaphore::new(MAX_LINK_CONNS)),
-        hub_slots: Arc::new(Semaphore::new(MAX_HUB_BRIDGE_CONNS)),
-        ip_guard: Arc::new(IpGuard::default()),
-    });
+    let state = Arc::new(RelayState::new(config));
     let pre_handshake_slots = Arc::new(Semaphore::new(MAX_PRE_HANDSHAKE_CONNS));
 
     loop {
@@ -159,7 +153,7 @@ async fn handle_tcp(
     handshake_permit: OwnedSemaphorePermit,
     raw_ip_permit: Option<RawHandshakePermit>,
 ) -> Result<(), String> {
-    let _ = stream.set_nodelay(true);
+    configure_tcp_keepalive(&stream);
     let handshake_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
     let remain = handshake_deadline.saturating_duration_since(tokio::time::Instant::now());
     let (prefix, line) = read_request_line(&mut stream, remain).await?;
@@ -304,7 +298,19 @@ async fn handle_tcp(
     }
 }
 
-async fn handle_hub(ws: WsStream, node_id: String, state: Arc<RelayState>) -> Result<(), String> {
+/// 只有限时内写入成功才保留在线状态；即时写错和超时都必须进入同一清理路径。
+async fn control_write<E>(write: impl Future<Output = Result<(), E>>) -> bool {
+    matches!(
+        tokio::time::timeout(RELAY_WRITE_TIMEOUT, write).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn handle_hub<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: tokio_tungstenite::WebSocketStream<S>,
+    node_id: String,
+    state: Arc<RelayState>,
+) -> Result<(), String> {
     let (tx, mut rx) = mpsc::channel::<String>(HUB_NOTICE_QUEUE);
     let generation = state.next_gen.fetch_add(1, Ordering::Relaxed);
     {
@@ -321,60 +327,58 @@ async fn handle_hub(ws: WsStream, node_id: String, state: Arc<RelayState>) -> Re
         tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let mut awaiting_pong = false;
+    let mut missed_pongs: u8 = 0;
     loop {
         tokio::select! {
             maybe_notice = rx.recv() => {
                 let Some(text) = maybe_notice else { break; };
-                if tokio::time::timeout(RELAY_WRITE_TIMEOUT, sink.send(Message::Text(text.into())))
-                    .await
-                    .is_err()
-                {
+                if !control_write(sink.send(Message::Text(text.into()))).await {
                     break;
                 }
             }
             _ = ticker.tick() => {
-                if awaiting_pong {
-                    debug!(node_id = %node_id, "Hub 控制连接 Pong 超时，强制踢出死连接");
+                if missed_pongs >= MAX_MISSED_PONGS {
+                    debug!(node_id = %node_id, missed_pongs, "Hub 控制连接连续 Pong 超时，强制踢出死连接");
                     break;
                 }
-                if tokio::time::timeout(RELAY_WRITE_TIMEOUT, sink.send(Message::Ping(Vec::new().into())))
-                    .await
-                    .is_err()
-                {
+                if !control_write(sink.send(Message::Ping(Vec::new().into()))).await {
                     break;
                 }
-                awaiting_pong = true;
+                missed_pongs = missed_pongs.saturating_add(1);
             }
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Ping(_))) => {
-                        awaiting_pong = false;
-                        if tokio::time::timeout(RELAY_WRITE_TIMEOUT, sink.flush())
-                            .await
-                            .is_err()
-                        {
+                        missed_pongs = 0;
+                        if !control_write(sink.flush()).await {
                             break;
                         }
                     }
-                    Some(Ok(Message::Pong(_))) => awaiting_pong = false,
+                    Some(Ok(Message::Pong(_))) => missed_pongs = 0,
                     Some(Ok(Message::Text(ref t))) if t.len() <= CONTROL_WS_MESSAGE_BYTES => {
-                        awaiting_pong = false;
-                        if let Ok(cmd) = serde_json::from_str::<HubCommand>(t)
-                            && cmd.kind == "unlock"
-                            && let Some(cid) = cmd.conn_id
-                        {
-                            let links = state.active_links.lock().await;
-                            if let Some(active) = links.get(&cid)
-                                && active.node_id == node_id
-                            {
-                                active.budget.store(usize::MAX, Ordering::Release);
-                                active.unauth.release();
+                        missed_pongs = 0;
+                        if let Ok(HubCommand::Unlock { conn_id }) = serde_json::from_str(t) {
+                            let ok = {
+                                let links = state.active_links.lock().await;
+                                if let Some(active) = links.get(&conn_id)
+                                    && active.node_id == node_id
+                                {
+                                    active.budget.store(usize::MAX, Ordering::Release);
+                                    active.unauth.release();
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            let ack = RelayControlNotice::UnlockAck { conn_id, ok };
+                            let Ok(text) = serde_json::to_string(&ack) else { break; };
+                            if !control_write(sink.send(Message::Text(text.into()))).await {
+                                break;
                             }
                         }
                     }
                     Some(Ok(Message::Binary(ref b))) if b.len() <= CONTROL_WS_MESSAGE_BYTES => {
-                        awaiting_pong = false;
+                        missed_pongs = 0;
                     }
                     Some(Ok(Message::Text(_) | Message::Binary(_))) => {
                         warn!(node_id = %node_id, "Hub 控制连接收到超限帧，断开");
@@ -440,13 +444,12 @@ async fn handle_link(
         return Err(format!("待建桥队列已满: {node_id}"));
     }
 
-    let notice = serde_json::to_string(&AcceptNotice {
-        kind: "accept",
+    let notice = serde_json::to_string(&RelayControlNotice::Accept {
         conn_id: conn_id.clone(),
     })
     .map_err(|e| format!("序列化通知失败: {e}"))?;
 
-    // 在发出 AcceptNotice 前即登记 active_links，彻底消除早到的 unlock 通知被丢弃的竞态窗口。
+    // 在发出接入通知前即登记 active_links，彻底消除早到的 unlock 通知被丢弃的竞态窗口。
     state.active_links.lock().await.insert(
         conn_id.clone(),
         ActiveLink {

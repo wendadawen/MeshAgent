@@ -1,6 +1,6 @@
 // 回合页脚：Mac 与手机端严格单行极简呈现耗时、速率与复制，点击展开清爽性能详情。
 
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { send } from "../../state/actions";
@@ -53,6 +53,19 @@ export const TurnFooter = memo(function TurnFooter(props: {
       : null;
   const now = useNow(tickMs);
   const [detailOpen, setDetailOpen] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const retryingRef = useRef(false);
+  const retryTokenRef = useRef(0);
+
+  useEffect(() => {
+    retryTokenRef.current += 1;
+    retryingRef.current = false;
+    setRetrying(false);
+    return () => {
+      retryTokenRef.current += 1;
+      retryingRef.current = false;
+    };
+  }, [props.sessionId, props.isLast, turn.key]);
   const storeProvider = useMesh((s) =>
     props.sessionProvider === undefined && !turn.provider
       ? s.sessions.find((x) => x.id === props.sessionId)?.provider
@@ -192,11 +205,21 @@ export const TurnFooter = memo(function TurnFooter(props: {
             <Button
               size="xs"
               className={styles.footAct}
-              onClick={() =>
-                void (continueTurn
+              disabled={retrying}
+              onClick={() => {
+                if (retryingRef.current) return;
+                retryingRef.current = true;
+                setRetrying(true);
+                const token = retryTokenRef.current;
+                const req = continueTurn
                   ? send(props.sessionId, resumeText, [])
-                  : send(props.sessionId, retry.text, retry.images))
-              }
+                  : send(props.sessionId, retry.text, retry.images);
+                void Promise.resolve(req).finally(() => {
+                  if (retryTokenRef.current !== token) return;
+                  retryingRef.current = false;
+                  setRetrying(false);
+                });
+              }}
             >
               <Icon name="refresh" size={12} />
               {continueTurn ? "继续上轮" : "重试"}

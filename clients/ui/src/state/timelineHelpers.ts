@@ -3,6 +3,7 @@
 import type { ApprovalRequest, QuestionRequest, TurnUsage } from "../protocol";
 import {
   EMPTY_TIMING,
+  calcInferenceTps,
   calcTurnTiming,
   markPreBlocked,
   mergeRanges,
@@ -489,9 +490,9 @@ export function calcFinishedTokRate(turn: TurnEntry): { rate: number; estimated:
         allTimed = false;
       }
     }
-    if (allTimed && validOut >= 2 && validMs >= 300) {
-      const rate = validOut / (validMs / 1000);
-      return rate > 0.2 ? { rate, estimated: false } : null;
+    if (allTimed) {
+      const rate = calcInferenceTps(validOut, validMs);
+      return rate !== null ? { rate, estimated: false } : null;
     }
   }
   if (turn.usage && turn.usage.output_tokens > 0) {

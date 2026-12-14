@@ -42,6 +42,12 @@ interface ActiveDrag {
   lastSentY: number;
 }
 
+interface PendingFrame {
+  src: string;
+  width: number;
+  height: number;
+}
+
 export function WebStage(props: WebStageProps) {
   const { stageRef, attachedTabRef, frameSrc, frameSize, scopeKey = "", emptyText } = props;
   const hasFrame = Boolean(frameSrc);
@@ -49,7 +55,9 @@ export function WebStage(props: WebStageProps) {
   const imeInputRef = useRef<HTMLInputElement | null>(null);
   const imeComposingRef = useRef(false);
   const latestImgRef = useRef<HTMLImageElement | null>(null);
-  const decodeSeqRef = useRef(0);
+  const scopeSeqRef = useRef(0);
+  const decodingRef = useRef(false);
+  const pendingFrameRef = useRef<PendingFrame | null>(null);
   const zoomRef = useRef<StageZoomState>(IDENTITY_ZOOM);
   const frameSizeRef = useRef(frameSize);
 
@@ -89,7 +97,9 @@ export function WebStage(props: WebStageProps) {
   );
 
   const resetInteractionState = useCallback(() => {
-    decodeSeqRef.current += 1;
+    scopeSeqRef.current += 1;
+    decodingRef.current = false;
+    pendingFrameRef.current = null;
     latestImgRef.current = null;
     activeDragRef.current = null;
     lastClickRef.current = null;
@@ -109,40 +119,63 @@ export function WebStage(props: WebStageProps) {
   useEffect(() => {
     resetInteractionState();
     return () => {
-      decodeSeqRef.current += 1;
+      scopeSeqRef.current += 1;
+      decodingRef.current = false;
+      pendingFrameRef.current = null;
       latestImgRef.current = null;
       activeDragRef.current = null;
     };
   }, [scopeKey, resetInteractionState]);
 
-  // 离屏异步解码最新画面帧后原子绘制到画布，切换/静止补帧零闪烁；切标签清零缩放状态。
+  // 单槽背压合并解码：同一时刻最多 1 个在途 decode，新到帧覆写待解码槽，解码完成立即上屏再继续消费最新帧。
+  const pumpDecode = useCallback(() => {
+    if (decodingRef.current) return;
+    const next = pendingFrameRef.current;
+    if (!next) return;
+    pendingFrameRef.current = null;
+    decodingRef.current = true;
+    const myScope = scopeSeqRef.current;
+    const img = new Image();
+    img.decoding = "async";
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (scopeSeqRef.current !== myScope) return;
+      decodingRef.current = false;
+      if (ok) {
+        const canvas = canvasRef.current;
+        if (canvas) {
+          latestImgRef.current = img;
+          frameSizeRef.current = { width: next.width, height: next.height };
+          canvas.style.setProperty("--frame-w", String(Math.max(1, next.width)));
+          canvas.style.setProperty("--frame-h", String(Math.max(1, next.height)));
+          drawFrame();
+        }
+      }
+      if (pendingFrameRef.current) pumpDecode();
+    };
+    if (typeof img.decode === "function") {
+      img.src = next.src;
+      void img.decode().then(
+        () => finish(true),
+        () => finish(img.complete && img.naturalWidth > 0),
+      );
+    } else {
+      img.onload = () => finish(true);
+      img.onerror = () => finish(false);
+      img.src = next.src;
+    }
+  }, [drawFrame]);
+
   useEffect(() => {
     if (!frameSrc) {
       resetInteractionState();
       return;
     }
-    const seq = (decodeSeqRef.current += 1);
-    const img = new Image();
-    img.decoding = "async";
-    img.src = frameSrc;
-    const commit = () => {
-      const canvas = canvasRef.current;
-      if (decodeSeqRef.current !== seq || !canvas) return;
-      // 画面、逻辑尺寸与坐标映射同时切换，避免旧窄屏帧被新视口拉伸。
-      latestImgRef.current = img;
-      frameSizeRef.current = { width: frameSize.width, height: frameSize.height };
-      canvas.style.setProperty("--frame-w", String(Math.max(1, frameSize.width)));
-      canvas.style.setProperty("--frame-h", String(Math.max(1, frameSize.height)));
-      drawFrame();
-    };
-    if (typeof img.decode === "function") {
-      void img.decode().then(commit, () => {
-        if (img.complete && img.naturalWidth > 0) commit();
-      });
-    } else {
-      img.onload = commit;
-    }
-  }, [scopeKey, frameSrc, frameSize.width, frameSize.height, drawFrame, resetInteractionState]);
+    pendingFrameRef.current = { src: frameSrc, width: frameSize.width, height: frameSize.height };
+    pumpDecode();
+  }, [scopeKey, frameSrc, frameSize.width, frameSize.height, pumpDecode, resetInteractionState]);
 
   // 面板拖拽调宽时即时重绘画布，防止静态画面拉伸或发虚。
   useEffect(() => {

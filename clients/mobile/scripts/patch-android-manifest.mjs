@@ -39,6 +39,7 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
         private const val NOTIF_ID_EXTRA = "NotificationId"
         private const val NOTIF_OBJ_EXTRA = "LocalNotficationObject"
         private const val NOTIF_ACTION_EXTRA = "NotificationUserAction"
+        @Volatile private var meshPluginLoadedOnce = false
     }
 
     private var meshUpdater: ApkUpdater? = null
@@ -67,7 +68,7 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
     override fun onWebViewCreate(webView: WebView) {
         meshWebView = webView
         meshWebViewCreated = true
-        val updater = ApkUpdater(this)
+        val updater = ApkUpdater(this, webView)
         val host = AndroidHostBridge(this, webView)
         meshUpdater = updater
         meshHost = host
@@ -76,13 +77,20 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
         val launchIntent = intent
         val hasLaunchTap = captureNotificationIntent(launchIntent)
         super.onWebViewCreate(webView)
-        // Wry 在 setWebView 返回后同步执行 NotificationPlugin.load(webView)；下一帧仅清理旧启动 Intent 并补派期间新点击。
+        // Wry 仅在首次进程启动 setWebView 后同步执行 NotificationPlugin.load(webView)；
+        // 进程保活期间重建 Activity 时 PluginManager 单例不会再次 load，需补派 launchIntent 后再清理 extra。
         webView.post {
+            val wasPluginLoaded = meshPluginLoadedOnce
+            meshPluginLoadedOnce = true
             if (isFinishing || isDestroyed) return@post
             meshPluginsReady = true
             val deferred = meshPendingNotifyIntent
             meshPendingNotifyIntent = null
             if (hasLaunchTap && launchIntent !== deferred) {
+                if (wasPluginLoaded && launchIntent != null) {
+                    setIntent(launchIntent)
+                    super.onNewIntent(launchIntent)
+                }
                 clearNotificationExtras(launchIntent)
             }
             if (deferred != null && captureNotificationIntent(deferred)) {

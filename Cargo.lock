@@ -1088,6 +1088,7 @@ dependencies = [
  "serde",
  "serde_json",
  "snow",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-rustls",

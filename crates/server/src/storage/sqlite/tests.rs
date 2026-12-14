@@ -296,7 +296,7 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
 }
 
 #[tokio::test]
-async fn event_queries_paginate_strictly_without_legacy_event_filters() -> Result<(), StoreError> {
+async fn event_queries_paginate_strictly_across_all_scopes() -> Result<(), StoreError> {
     let store = SqliteStore::open_in_memory().await?;
     let s1 = store
         .append_event(Some("s1"), Event::TextDelta { text: "a".into() })
@@ -344,38 +344,69 @@ async fn event_queries_paginate_strictly_without_legacy_event_filters() -> Resul
         .await?;
     assert_eq!(r2.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![s3]);
 
-    // v4 不再为已退役 child_archive_failed 保留专有过滤：遇到未知/已退役事件直接返回 Codec 错误。
+    Ok(())
+}
+
+#[tokio::test]
+async fn retired_and_corrupt_events_never_shorten_or_break_pages() -> Result<(), StoreError> {
     for (kind, payload) in [
+        ("session_cleared", r#"{"type":"session_cleared"}"#),
+        // 即使载荷本身能解码，也应在 SQL 端按已退役类型剔除。
+        (
+            "session_cleared",
+            r#"{"type":"text_delta","text":"已退役"}"#,
+        ),
+        (
+            "native_agents_updated",
+            r#"{"type":"native_agents_updated"}"#,
+        ),
         (
             "child_archive_failed",
             r#"{"type":"child_archive_failed","child_id":"c1","title":"旧子","detail":"err"}"#,
         ),
         ("unknown_future_event", r#"{"type":"unknown_future_event"}"#),
+        ("text_delta", "损坏的 JSON"),
+        // 历史索引与载荷类型不一致时，解码器仍应跳过退役事件。
+        ("legacy", r#"{"type":"native_agents_updated"}"#),
     ] {
-        let isolated = SqliteStore::open_in_memory().await?;
+        let store = SqliteStore::open_in_memory().await?;
+        let first = store
+            .append_event(Some("s1"), Event::TextDelta { text: "前".into() })
+            .await?;
         sqlx::query(
             "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES (1, 's1', ?, ?)",
         )
         .bind(kind)
         .bind(payload)
-        .execute(&isolated.pool)
+        .execute(&store.pool)
         .await
         .map_err(query_err)?;
-        assert_eq!(isolated.latest_seq().await?, 1);
-        assert!(matches!(
-            isolated.list_events_since(0, 10).await,
-            Err(StoreError::Codec(_))
-        ));
-        assert!(matches!(
-            isolated.list_session_events_before("s1", None, 10).await,
-            Err(StoreError::Codec(_))
-        ));
-        assert!(matches!(
-            isolated
-                .list_session_events_range("s1", Some(1), None, 10)
-                .await,
-            Err(StoreError::Codec(_))
-        ));
+        let last = store
+            .append_event(Some("s1"), Event::TextDelta { text: "后".into() })
+            .await?;
+        assert_eq!(store.latest_seq().await?, last.seq);
+        for page in [
+            store.list_events_since(0, 2).await?,
+            store.list_session_events_before("s1", None, 2).await?,
+            store
+                .list_session_events_range("s1", Some(1), None, 2)
+                .await?,
+        ] {
+            assert_eq!(page, [first.clone(), last.clone()], "{kind}");
+        }
+        assert_eq!(
+            store
+                .list_session_events_before("s1", Some(last.seq), 1)
+                .await?,
+            std::slice::from_ref(&first)
+        );
+        assert_eq!(store.list_events_since(first.seq, 1).await?, [last]);
+        assert_eq!(
+            store
+                .list_session_events_range("s1", None, Some(2), 2)
+                .await?,
+            [first]
+        );
     }
     Ok(())
 }
@@ -500,5 +531,32 @@ async fn switch_profiles_legacy_event_compat_and_batched_resume_commit() -> Resu
     assert_eq!(cleared.len(), 3);
     assert!(cleared[0].seq < cleared[1].seq && cleared[1].seq < cleared[2].seq);
     assert!(!store.is_auto_continue_paused("s1").await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_of_old_queue_rows_also_omits_inline_images() -> Result<(), StoreError> {
+    let store = SqliteStore::open_in_memory().await?;
+    let mut item = mesh_protocol::QueuedMessage {
+        id: "q".into(),
+        text: "历史排队".into(),
+        queued_at: 1,
+        images: vec![mesh_protocol::ImageAttachment {
+            name: "原图.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: "YWJj".into(),
+        }],
+    };
+    store
+        .append_event(
+            Some("s1"),
+            Event::QueueUpdated {
+                queue: vec![item.clone()],
+            },
+        )
+        .await?;
+    item.images[0].data_base64.clear();
+    let replay = store.list_events_since(0, 1).await?;
+    assert_eq!(replay[0].event, Event::QueueUpdated { queue: vec![item] });
     Ok(())
 }

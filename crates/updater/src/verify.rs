@@ -59,7 +59,7 @@ pub fn parse_semver(raw: &str) -> Result<Version, String> {
 pub fn is_newer_version(current: &str, remote: &str) -> Result<bool, String> {
     let cur = parse_semver(current)?;
     let rem = parse_semver(remote)?;
-    Ok(rem > cur)
+    Ok(rem.cmp_precedence(&cur).is_gt())
 }
 
 /// 校验 64 位十六进制 SHA-256 摘要格式。
@@ -87,6 +87,14 @@ mod tests {
         assert!(!is_newer_version("0.3.14", "0.3.14-rc.1").unwrap());
         assert!(is_newer_version("v0.3.13", "v0.3.14").unwrap());
         assert!(!is_newer_version("0.3.14", "0.3.14").unwrap());
+    }
+
+    #[test]
+    fn build_metadata_does_not_change_version_precedence() {
+        assert!(!is_newer_version("1.2.3", "1.2.3+build.2").unwrap());
+        assert!(!is_newer_version("1.2.3+build.1", "1.2.3+build.2").unwrap());
+        assert!(!is_newer_version("1.2.3-rc.1+abc", "1.2.3-rc.1+def").unwrap());
+        assert!(is_newer_version("1.2.3-rc.1+build.9", "1.2.3+build.1").unwrap());
     }
 
     #[test]

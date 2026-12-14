@@ -8,6 +8,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 
 use mesh_protocol::{BgTaskKind, BgTaskStatus};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,8 @@ pub(super) struct PersistedTask {
     pub(super) log: String,
     #[serde(default)]
     pub(super) log_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) wake_pending: Option<String>,
 }
 
 /// 严格校验会话 ID 为单级安全标识符，禁止路径穿越或分隔符。
@@ -53,15 +56,61 @@ pub(super) fn is_valid_session_id(session_id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+/// 同步和异步停机共用。许可交给阻塞线程，调用者被取消也不会提前释放。
+#[derive(Debug, Default)]
+struct WriteBarrier {
+    state: Mutex<WriteState>,
+    drained: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct WriteState {
+    closed: bool,
+    active: usize,
+}
+
+struct WritePermit(Arc<WriteBarrier>);
+
+impl WriteBarrier {
+    fn enter(self: &Arc<Self>) -> io::Result<WritePermit> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Err(io::Error::other("后台快照存储已停止写入"));
+        }
+        state.active += 1;
+        Ok(WritePermit(self.clone()))
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        while state.active > 0 {
+            state = self.drained.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for WritePermit {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active -= 1;
+        if state.active == 0 {
+            self.0.drained.notify_all();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct SnapshotStore {
     data_dir: PathBuf,
+    writes: Arc<WriteBarrier>,
 }
 
 impl SnapshotStore {
     pub(super) fn new(data_dir: &Path) -> Self {
         Self {
             data_dir: data_dir.to_owned(),
+            writes: Arc::default(),
         }
     }
 
@@ -78,8 +127,17 @@ impl SnapshotStore {
         session_id: String,
         snapshot: Option<SessionSnapshot>,
     ) -> io::Result<()> {
+        let permit = self.writes.enter()?;
         let store = self.clone();
-        run_blocking(move || store.write_or_remove_sync(&session_id, snapshot.as_ref())).await
+        run_blocking(move || {
+            let _permit = permit;
+            store.write_or_remove_sync(&session_id, snapshot.as_ref())
+        })
+        .await
+    }
+
+    pub(super) fn close_writes(&self) {
+        self.writes.close();
     }
 
     pub(super) async fn list_session_files(&self) -> Vec<(String, PathBuf)> {
@@ -125,17 +183,7 @@ impl SnapshotStore {
         let Some(snapshot) = snapshot.filter(|s| !s.tasks.is_empty()) else {
             return self.remove_verified_file_sync(&target);
         };
-        let payload = serde_json::to_vec(snapshot).map_err(io::Error::other)?;
-        if payload.len() > MAX_SNAPSHOT_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "后台任务快照超出大小上限（{} > {} 字节）",
-                    payload.len(),
-                    MAX_SNAPSHOT_BYTES
-                ),
-            ));
-        }
+        let payload = encode_snapshot(snapshot)?;
         ensure_runtime_subdir(&self.data_dir, Some("bg-tasks"))?;
         write_private_atomic(&target, &payload)
     }
@@ -241,6 +289,54 @@ impl SnapshotStore {
     }
 }
 
+/// 先核算不可裁剪的元数据，再按转义后的实际大小平分剩余预算，只舍弃日志前缀。
+fn encode_snapshot(snapshot: &SessionSnapshot) -> io::Result<Vec<u8>> {
+    let mut bounded = snapshot.clone();
+    for record in &mut bounded.tasks {
+        record.log.clear();
+    }
+    let metadata = serde_json::to_vec(&bounded)
+        .map_err(io::Error::other)?
+        .len();
+    let Some(mut remaining) = MAX_SNAPSHOT_BYTES.checked_sub(metadata) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "后台任务快照元数据超过大小上限",
+        ));
+    };
+    let mut logs = Vec::new();
+    for (index, record) in snapshot.tasks.iter().enumerate() {
+        if !record.log.is_empty() {
+            let encoded = serde_json::to_vec(&record.log).map_err(io::Error::other)?;
+            logs.push((encoded.len() - 2, index));
+        }
+    }
+    logs.sort_unstable();
+    let count = logs.len();
+    for (i, (size, index)) in logs.into_iter().enumerate() {
+        let record = &mut bounded.tasks[index];
+        let original = &snapshot.tasks[index].log;
+        let budget = remaining / (count - i);
+        let mut start = 0;
+        let mut used = size;
+        while used > budget {
+            start += (original.len() - start).div_ceil(2);
+            while !original.is_char_boundary(start) {
+                start += 1;
+            }
+            used = serde_json::to_vec(&original[start..])
+                .map_err(io::Error::other)?
+                .len()
+                - 2;
+        }
+        record.log.push_str(&original[start..]);
+        record.log_truncated |= start > 0;
+        remaining -= used;
+    }
+    // false 改为 true 只会减少一个字节，元数据不会增长。
+    serde_json::to_vec(&bounded).map_err(io::Error::other)
+}
+
 async fn run_blocking<T, F>(op: F) -> io::Result<T>
 where
     T: Send + 'static,
@@ -249,4 +345,28 @@ where
     tokio::task::spawn_blocking(op)
         .await
         .map_err(|err| io::Error::other(format!("后台快照工作线程异常: {err}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_blocks_new_writes_and_waits_for_owned_permit() {
+        let writes = Arc::new(WriteBarrier::default());
+        let permit = writes.enter().unwrap();
+        let closing = Arc::clone(&writes);
+        let waiter = tokio::task::spawn_blocking(move || closing.close());
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !writes.state.lock().unwrap().closed {
+                tokio::task::yield_now().await;
+            }
+            assert!(!waiter.is_finished());
+            assert!(writes.enter().is_err());
+            drop(permit);
+            waiter.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 }

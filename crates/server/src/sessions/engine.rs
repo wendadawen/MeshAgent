@@ -10,6 +10,7 @@ use mesh_providers::ProviderRegistry;
 use tokio::sync::{Mutex, RwLock, broadcast};
 
 use crate::sessions::SessionError;
+use crate::sessions::live::LiveSession;
 use crate::storage::{Store, StoreError};
 
 /// 会话级动态额外 MCP 提供器（由装配层注入，直接接收已解析的工作目录与内置浏览器开关，避免重复推导路径或反向依赖上层）。
@@ -102,17 +103,68 @@ pub(super) fn map_store(err: StoreError) -> SessionError {
     SessionError::Storage(err.to_string())
 }
 
-pub(super) async fn persist(engine: &Engine, session: &Session) -> Result<(), SessionError> {
+async fn persist(engine: &Engine, session: &Session) -> Result<(), SessionError> {
     engine.store.save_session(session).await.map_err(map_store)
 }
 
-/// 持久化并广播最新的会话快照。
+/// 新建会话还没有内存实例；后续变更统一由 LiveSession 的版本闸门提交。
 pub(super) async fn persist_and_publish(
     engine: &Engine,
     session: &Session,
 ) -> Result<(), SessionError> {
     persist(engine, session).await?;
     publish_session(engine, session).await
+}
+
+impl LiveSession {
+    /// 归档/恢复先落盘再换入内存，失败时保留原归档位以便重试。
+    pub(super) async fn commit_archive(
+        &self,
+        engine: &Engine,
+        next: &Session,
+    ) -> Result<(), SessionError> {
+        let mut last = self.persist_gate.lock().await;
+        persist(engine, next).await?;
+        {
+            let mut state = self.inner.lock().await;
+            state.session = next.clone();
+            *last = state.advance_rev();
+        }
+        publish_session(engine, next).await
+    }
+
+    /// 会话内有序提交。历史快照可以丢弃，独立的审批、上下文等业务事件仍须发布。
+    pub(super) async fn persist_snapshot(
+        &self,
+        engine: &Engine,
+        rev: u64,
+        session: &Session,
+        event: Option<Event>,
+    ) -> Result<(), SessionError> {
+        let mut last = self.persist_gate.lock().await;
+        if rev < *last {
+            if let Some(event) = event {
+                publish(engine, Some(&session.id), event).await?;
+            }
+            return Ok(());
+        }
+        let _guard = engine.publish_lock.lock().await;
+        let mut events = Vec::with_capacity(2);
+        events.extend(event);
+        events.push(Event::SessionUpdated {
+            session: Box::new(session.clone()),
+        });
+        let saved = engine
+            .store
+            .save_session_events(session, events)
+            .await
+            .map_err(map_store)?;
+        *last = rev;
+        for envelope in saved {
+            let _ = engine.events.send(envelope);
+        }
+        Ok(())
+    }
 }
 
 /// 落盘一条事件并按严格单调序号顺序广播给已连接的客户端。
@@ -132,10 +184,7 @@ pub(super) async fn publish(
 }
 
 /// 广播最新的会话元数据快照事件。
-pub(super) async fn publish_session(
-    engine: &Engine,
-    session: &Session,
-) -> Result<(), SessionError> {
+async fn publish_session(engine: &Engine, session: &Session) -> Result<(), SessionError> {
     publish(
         engine,
         Some(&session.id),

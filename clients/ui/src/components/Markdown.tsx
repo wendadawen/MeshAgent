@@ -84,9 +84,35 @@ function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
   );
 }
 
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/g;
 const UNSAFE_HREF_RE = /^(javascript|vbscript|data|blob):/i;
+const SAFE_EXTERNAL_SCHEME_RE = /^(https?:|mailto:|tel:)/i;
+const LOCAL_FILE_URI_RE = /^file:\/\/(?:localhost)?\//i;
+const HAS_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const LOCAL_HREF_PREFIX = "file://mesh-local/";
+const LOCAL_HREF_PREFIX_RE = /^file:\/\/mesh-local\//i;
 const LOCAL_HREF_RE = /^(?:[a-zA-Z]:[\\/]|[^:/?#]+:\d+(?::\d+)?$)/;
+
+function stripControlAndTrim(value: string): string {
+  return value.replace(CONTROL_CHAR_RE, "").trim();
+}
+
+/** 校验并还原安全链接目标：受保护本地前缀必须严格符合本地路径格式，其余外链仅放行白名单协议或无协议相对路径。 */
+export function resolveSafeHref(rawHref: string | undefined): string | null {
+  if (!rawHref) return null;
+  const raw = stripControlAndTrim(rawHref);
+  if (!raw) return null;
+  if (LOCAL_HREF_PREFIX_RE.test(raw)) {
+    const local = stripControlAndTrim(raw.replace(LOCAL_HREF_PREFIX_RE, ""));
+    if (!local || UNSAFE_HREF_RE.test(local) || !LOCAL_HREF_RE.test(local)) return null;
+    return local;
+  }
+  if (UNSAFE_HREF_RE.test(raw)) return null;
+  if (LOCAL_HREF_RE.test(raw) || LOCAL_FILE_URI_RE.test(raw)) return raw;
+  if (SAFE_EXTERNAL_SCHEME_RE.test(raw)) return raw;
+  if (!HAS_SCHEME_RE.test(raw) && !raw.startsWith("//")) return raw;
+  return null;
+}
 
 /** 在 rehypeSanitize 之前为 `file.rs:120` 与 `C:/...` 本地路径临时加上合法 `file:` 前缀，避免被误判为未知协议剥离。 */
 function rehypeProtectLocalLinks() {
@@ -95,7 +121,7 @@ function rehypeProtectLocalLinks() {
       if (node.type === "element" && node.tagName === "a") {
         const href = node.properties?.href;
         if (typeof href === "string") {
-          const trimmed = href.trim();
+          const trimmed = stripControlAndTrim(href);
           if (trimmed && !UNSAFE_HREF_RE.test(trimmed) && LOCAL_HREF_RE.test(trimmed)) {
             node.properties = { ...node.properties, href: `${LOCAL_HREF_PREFIX}${trimmed}` };
           }
@@ -109,27 +135,31 @@ function rehypeProtectLocalLinks() {
   };
 }
 
-/** 覆盖 react-markdown 默认 URL 清洗：保留 `file://` 本地文件链接与 `file.py:120` 行号链接，同时继续阻断危险脚本协议。 */
+/** 覆盖 react-markdown 默认 URL 清洗：保留 `file://` 本地文件链接与 `file.py:120` 行号链接，同时阻断绕过与危险协议。 */
 function safeUrlTransform(url: string): string {
-  const trimmed = url.trim();
-  if (!trimmed || UNSAFE_HREF_RE.test(trimmed)) return "";
-  if (/^file:\/\//i.test(trimmed) || LOCAL_HREF_RE.test(trimmed)) {
-    return trimmed;
+  const cleaned = stripControlAndTrim(url);
+  if (!cleaned || UNSAFE_HREF_RE.test(cleaned)) return "";
+  if (LOCAL_HREF_PREFIX_RE.test(cleaned)) {
+    const local = stripControlAndTrim(cleaned.replace(LOCAL_HREF_PREFIX_RE, ""));
+    return local && !UNSAFE_HREF_RE.test(local) && LOCAL_HREF_RE.test(local)
+      ? `${LOCAL_HREF_PREFIX}${local}`
+      : "";
   }
-  return defaultUrlTransform(trimmed);
+  if (LOCAL_FILE_URI_RE.test(cleaned) || LOCAL_HREF_RE.test(cleaned)) {
+    return cleaned;
+  }
+  return defaultUrlTransform(cleaned);
 }
 
 function SafeLink(props: { href?: string; children?: ReactNode }) {
   const { onOpenLink } = useContext(MarkdownCtx);
-  const { href, children } = props;
-  const raw = href?.trim() ?? "";
-  const clean = raw.startsWith(LOCAL_HREF_PREFIX) ? raw.slice(LOCAL_HREF_PREFIX.length) : raw;
-  const isSafe = Boolean(clean && !UNSAFE_HREF_RE.test(clean));
-  const isHttp = Boolean(isSafe && /^https?:\/\//i.test(clean));
+  const clean = resolveSafeHref(props.href);
+  const isSafe = clean !== null;
+  const isHttp = Boolean(clean && /^https?:\/\//i.test(clean));
   return (
     <a
-      href={isSafe ? clean : undefined}
-      title={isSafe ? clean : undefined}
+      href={clean ?? undefined}
+      title={clean ?? undefined}
       target={isHttp && !onOpenLink ? "_blank" : undefined}
       rel={isHttp && !onOpenLink ? "noreferrer" : undefined}
       onClick={(e) => {
@@ -143,7 +173,7 @@ function SafeLink(props: { href?: string; children?: ReactNode }) {
         }
       }}
     >
-      {children}
+      {props.children}
     </a>
   );
 }

@@ -107,8 +107,7 @@ function normalizeDelegatedModels(
   return out;
 }
 
-/** 修改 Hub 名称、空闲休眠时长、自定义启用模型、全局派工授权、自动压缩策略、内置浏览器开关或 WSS 中继地址（只传要改的字段）。 */
-export async function updateHubSettings(patch: {
+interface HubSettingsPatch {
   name?: string;
   idleMinutes?: number;
   enabledModels?: Partial<Record<ProviderKind, string[]>>;
@@ -116,7 +115,29 @@ export async function updateHubSettings(patch: {
   autoCompact?: Partial<Record<ProviderKind, string>>;
   browserMcpEnabled?: boolean;
   relayUrl?: string;
-}): Promise<boolean> {
+}
+
+const settingsWriteQueues = new Map<number, Promise<void>>();
+
+/** 按 Hub 代际号串行排队整表设置写操作，出队执行时再读取最新仓库状态，防并发覆盖丢更新。 */
+function enqueueSettingsWrite<T>(task: () => Promise<T>, fallback: T): Promise<T> {
+  const epoch = currentHubEpoch();
+  const prev = settingsWriteQueues.get(epoch);
+  const runTask = prev
+    ? prev.then(() => (isHubEpoch(epoch) ? task() : fallback))
+    : (async () => (isHubEpoch(epoch) ? await task() : fallback))();
+  const tail = runTask.then(
+    () => undefined,
+    () => undefined,
+  );
+  settingsWriteQueues.set(epoch, tail);
+  void tail.finally(() => {
+    if (settingsWriteQueues.get(epoch) === tail) settingsWriteQueues.delete(epoch);
+  });
+  return runTask;
+}
+
+async function submitHubSettings(patch: HubSettingsPatch): Promise<boolean> {
   if (!isConnected()) return false;
   const targetHubId = useMesh.getState().hubId;
   const reqSeq = nextSyncSeq();
@@ -153,26 +174,33 @@ export async function updateHubSettings(patch: {
   );
 }
 
+/** 修改 Hub 名称、空闲休眠时长、自定义启用模型、全局派工授权、自动压缩策略、内置浏览器开关或 WSS 中继地址（只传要改的字段）。 */
+export function updateHubSettings(patch: HubSettingsPatch): Promise<boolean> {
+  return enqueueSettingsWrite(() => submitHubSettings(patch), false);
+}
+
 /** 切换单个模型的全局派工授权（保留其余厂商及失效/未探测项；设置未拉取前禁止盲写）。 */
-export async function toggleDelegatedModel(
-  provider: ProviderKind,
-  modelId: string,
-): Promise<boolean> {
+export function toggleDelegatedModel(provider: ProviderKind, modelId: string): Promise<boolean> {
   const id = modelId.trim();
-  const { idleMinutes, delegatedModels } = useMesh.getState();
-  if (!id || idleMinutes === null) return false;
-  const next = normalizeDelegatedModels(delegatedModels);
-  const list = next[provider] ?? [];
-  const rest = list.includes(id) ? list.filter((item) => item !== id) : [...list, id];
-  if (rest.length > 0) next[provider] = rest;
-  else delete next[provider];
-  return updateHubSettings({ delegatedModels: next });
+  if (!id) return Promise.resolve(false);
+  return enqueueSettingsWrite(async () => {
+    const { idleMinutes, delegatedModels } = useMesh.getState();
+    if (idleMinutes === null) return false;
+    const next = normalizeDelegatedModels(delegatedModels);
+    const list = next[provider] ?? [];
+    const rest = list.includes(id) ? list.filter((item) => item !== id) : [...list, id];
+    if (rest.length > 0) next[provider] = rest;
+    else delete next[provider];
+    return submitHubSettings({ delegatedModels: next });
+  }, false);
 }
 
 /** 清空当前 Hub 的全部派工授权（显式提交 {}，绝不扩大权限）。 */
-export async function clearDelegatedModels(): Promise<boolean> {
-  if (useMesh.getState().idleMinutes === null) return false;
-  return updateHubSettings({ delegatedModels: {} });
+export function clearDelegatedModels(): Promise<boolean> {
+  return enqueueSettingsWrite(async () => {
+    if (useMesh.getState().idleMinutes === null) return false;
+    return submitHubSettings({ delegatedModels: {} });
+  }, false);
 }
 
 export async function refreshQuotas(provider?: ProviderKind, silent = false) {
@@ -191,45 +219,51 @@ export async function refreshQuotas(provider?: ProviderKind, silent = false) {
 }
 
 /** 切换单个厂商下某个模型在 Hub 上是否对外显示（设置未拉取前禁止盲写）。 */
-export async function toggleProviderModel(
+export function toggleProviderModel(
   provider: ProviderKind,
   modelId: string,
   allIds: string[],
-) {
-  const { idleMinutes, enabledModels: curMap } = useMesh.getState();
-  if (idleMinutes === null) return;
-  const current = curMap[provider] ?? allIds;
-  const nextList = current.includes(modelId)
-    ? current.filter((id) => id !== modelId)
-    : [...current, modelId];
-  const nextMap: Partial<Record<ProviderKind, string[]>> = { ...curMap };
-  if (allIds.every((id) => nextList.includes(id))) delete nextMap[provider];
-  else nextMap[provider] = nextList;
-  await updateHubSettings({ enabledModels: nextMap });
+): Promise<void> {
+  return enqueueSettingsWrite(async () => {
+    const { idleMinutes, enabledModels: curMap } = useMesh.getState();
+    if (idleMinutes === null) return;
+    const current = curMap[provider] ?? allIds;
+    const nextList = current.includes(modelId)
+      ? current.filter((id) => id !== modelId)
+      : [...current, modelId];
+    const nextMap: Partial<Record<ProviderKind, string[]>> = { ...curMap };
+    if (allIds.every((id) => nextList.includes(id))) delete nextMap[provider];
+    else nextMap[provider] = nextList;
+    await submitHubSettings({ enabledModels: nextMap });
+  }, undefined);
 }
 
 /** 批量设置单个厂商在 Hub 上启用的模型（传 null 表示恢复全部启用；设置未拉取前禁止盲写）。 */
-export async function setProviderEnabledModels(provider: ProviderKind, ids: string[] | null) {
-  const { idleMinutes, enabledModels } = useMesh.getState();
-  if (idleMinutes === null) return;
-  const nextMap: Partial<Record<ProviderKind, string[]>> = { ...enabledModels };
-  if (ids === null) delete nextMap[provider];
-  else nextMap[provider] = ids;
-  await updateHubSettings({ enabledModels: nextMap });
+export function setProviderEnabledModels(
+  provider: ProviderKind,
+  ids: string[] | null,
+): Promise<void> {
+  return enqueueSettingsWrite(async () => {
+    const { idleMinutes, enabledModels } = useMesh.getState();
+    if (idleMinutes === null) return;
+    const nextMap: Partial<Record<ProviderKind, string[]>> = { ...enabledModels };
+    if (ids === null) delete nextMap[provider];
+    else nextMap[provider] = ids;
+    await submitHubSettings({ enabledModels: nextMap });
+  }, undefined);
 }
 
 /** 设置单个厂商在 Hub 上的自动压缩策略（空字符串表示恢复 CLI 默认；设置未拉取前禁止盲写）。 */
-export async function setProviderAutoCompact(
-  provider: ProviderKind,
-  value: string,
-): Promise<boolean> {
-  const { idleMinutes, autoCompact } = useMesh.getState();
-  if (idleMinutes === null) return false;
-  const nextMap: Partial<Record<ProviderKind, string>> = { ...autoCompact };
-  const trimmed = value.trim();
-  if (!trimmed) delete nextMap[provider];
-  else nextMap[provider] = trimmed;
-  return updateHubSettings({ autoCompact: nextMap });
+export function setProviderAutoCompact(provider: ProviderKind, value: string): Promise<boolean> {
+  return enqueueSettingsWrite(async () => {
+    const { idleMinutes, autoCompact } = useMesh.getState();
+    if (idleMinutes === null) return false;
+    const nextMap: Partial<Record<ProviderKind, string>> = { ...autoCompact };
+    const trimmed = value.trim();
+    if (!trimmed) delete nextMap[provider];
+    else nextMap[provider] = trimmed;
+    return submitHubSettings({ autoCompact: nextMap });
+  }, false);
 }
 
 export async function refreshProviders() {

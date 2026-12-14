@@ -30,10 +30,11 @@ async fn long_running_command_finishing_after_history_cap_keeps_output_and_never
     let (tx, _) = broadcast::channel(32);
     let manager = BackgroundTaskManager::new(tx.clone(), data.path().into());
     let (wake_tx, mut wakes) = mpsc::unbounded_channel();
-    let watch = Arc::new(move |notice| {
+    let wake_tx2 = wake_tx.clone();
+    manager.set_wake_callback(Arc::new(move |notice| {
         let _ = wake_tx.send(notice);
-    });
-    manager.set_wake_callback(watch.clone());
+        Box::pin(async { Ok(()) })
+    }));
     let long = manager
         .spawn_command(
             "s1",
@@ -55,8 +56,13 @@ async fn long_running_command_finishing_after_history_cap_keeps_output_and_never
         .await?
         .ok_or("任务唤醒通道关闭")?;
     assert!(notice.message.contains(&long.id) && notice.message.contains("long_cmd_final_output"));
+    // 模拟真实优雅停机：等待唤醒确认后的快照清除落盘，再拉起新实例验证不会二次唤醒。
+    manager.shutdown().await;
     let reopened = BackgroundTaskManager::new(tx, data.path().into());
-    reopened.set_wake_callback(watch);
+    reopened.set_wake_callback(Arc::new(move |notice| {
+        let _ = wake_tx2.send(notice);
+        Box::pin(async { Ok(()) })
+    }));
     reopened.restore(&["s1".into()]).await;
     for mgr in [manager, reopened] {
         let tasks = mgr.list("s1").await;

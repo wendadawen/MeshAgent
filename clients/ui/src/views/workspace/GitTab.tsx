@@ -15,10 +15,11 @@ import {
   loadGitGraph,
   type GitGraphResult,
 } from "../../state/workspace";
-import { toast } from "../../state/store";
+import { toast, useMesh } from "../../state/store";
 import { useNow } from "../hooks";
 import { FilterInput } from "./FilterInput";
-import { layoutGitGraph, type GraphRow } from "./gitGraph";
+import { filterDiffByFile, layoutGitGraph, type GraphRow } from "./gitGraph";
+export { filterDiffByFile };
 import styles from "./GitTab.module.css";
 
 // 连线用行高归一化坐标，节点用外层画布的实际半径。触屏行增高时圆点不会变成椭圆。
@@ -78,17 +79,6 @@ function diffLineClass(line: string): string | undefined {
   return styles.diffCtx;
 }
 
-/** 按文件路径从完整 patch 中抽取单个文件的 diff 段落。 */
-function filterDiffByFile(diff: string, filePath: string | null): string {
-  if (!filePath) return diff;
-  const sections = diff.split(/(?=^diff --git )/m);
-  const matched = sections.filter((sec) => {
-    const first = sec.split("\n", 1)[0] ?? "";
-    return first.endsWith(` b/${filePath}`) || first.includes(` a/${filePath} b/`);
-  });
-  return matched.length > 0 ? matched.join("") : diff;
-}
-
 function branchTrackMeta(b: { ahead: number; behind: number }): string | undefined {
   const track = [b.ahead > 0 ? `↑${b.ahead}` : "", b.behind > 0 ? `↓${b.behind}` : ""]
     .filter(Boolean)
@@ -98,6 +88,7 @@ function branchTrackMeta(b: { ahead: number; behind: number }): string | undefin
 
 export function GitTab(props: { session: Session }) {
   const { session } = props;
+  const connected = useMesh((s) => s.connection.state === "connected");
   const now = useNow(60_000);
   const [graph, setGraph] = useState<GitGraphResult | null>(null);
   const [loading, setLoading] = useState(false);
@@ -119,11 +110,14 @@ export function GitTab(props: { session: Session }) {
   const mountedRef = useRef(true);
   const graphReqRef = useRef(0);
   const detailReqRef = useRef(0);
+  const prevConnectedRef = useRef(connected);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      graphReqRef.current += 1;
+      detailReqRef.current += 1;
     };
   }, []);
 
@@ -149,14 +143,38 @@ export function GitTab(props: { session: Session }) {
   );
 
   useEffect(() => {
+    const justDisconnected = prevConnectedRef.current && !connected;
+    prevConnectedRef.current = connected;
+    if (justDisconnected) {
+      graphReqRef.current += 1;
+      setLoading(false);
+      return;
+    }
     const timer = window.setTimeout(
       () => {
         void reload(selectedBranch, searchText, limit);
       },
       searchText ? 220 : 0,
     );
-    return () => window.clearTimeout(timer);
-  }, [reload, selectedBranch, searchText, limit]);
+    return () => {
+      window.clearTimeout(timer);
+      graphReqRef.current += 1;
+    };
+  }, [reload, selectedBranch, searchText, limit, connected]);
+
+  const closeDirtyDiff = useCallback(() => {
+    detailReqRef.current += 1;
+    setLoadingDetail(false);
+    setDirtyDiff(null);
+  }, []);
+
+  const closeDetail = useCallback(() => {
+    detailReqRef.current += 1;
+    setLoadingDetail(false);
+    setDetail(null);
+    setDetailFile(null);
+    setDetailFileFilter("");
+  }, []);
 
   const openCommit = async (sha: string) => {
     const seq = (detailReqRef.current += 1);
@@ -232,17 +250,16 @@ export function GitTab(props: { session: Session }) {
     if (!dirtyDiff && !detail) return;
     return registerBackHandler(() => {
       if (dirtyDiff) {
-        setDirtyDiff(null);
+        closeDirtyDiff();
         return true;
       }
       if (detail) {
-        setDetail(null);
-        setDetailFileFilter("");
+        closeDetail();
         return true;
       }
       return false;
     });
-  }, [dirtyDiff, detail]);
+  }, [dirtyDiff, detail, closeDirtyDiff, closeDetail]);
 
   const dirtyCount = graph?.dirty_files.length ?? 0;
   useEffect(() => {
@@ -269,7 +286,7 @@ export function GitTab(props: { session: Session }) {
     return (
       <div className={styles.root}>
         <div className={styles.header}>
-          <IconButton title="返回" onClick={() => setDirtyDiff(null)}>
+          <IconButton title="返回" onClick={closeDirtyDiff}>
             <Icon name="back" size={14} />
           </IconButton>
           <span className={styles.detailTitle}>{dirtyDiff.title}</span>
@@ -302,13 +319,7 @@ export function GitTab(props: { session: Session }) {
     return (
       <div className={styles.root}>
         <div className={styles.header}>
-          <IconButton
-            title="返回"
-            onClick={() => {
-              setDetail(null);
-              setDetailFileFilter("");
-            }}
-          >
+          <IconButton title="返回" onClick={closeDetail}>
             <Icon name="back" size={14} />
           </IconButton>
           <button
@@ -375,7 +386,17 @@ export function GitTab(props: { session: Session }) {
             ))}
           </div>
           <div className={styles.sectionLabel}>Diff{detail.truncated ? "（前 128 KB）" : ""}</div>
-          <DiffLines diff={shownDiff} />
+          {shownDiff === null ? (
+            <div className={styles.empty}>
+              {detail.truncated
+                ? "未在已加载 Diff 中找到该文件（提交 Diff 已截断）"
+                : "未找到该文件的文本差异"}
+            </div>
+          ) : shownDiff ? (
+            <DiffLines diff={shownDiff} />
+          ) : (
+            <div className={styles.empty}>无文本差异</div>
+          )}
         </div>
       </div>
     );
@@ -393,6 +414,8 @@ export function GitTab(props: { session: Session }) {
             searchPlaceholder="搜索分支…"
             emptyText="没有匹配的分支"
             onChange={(v) => {
+              detailReqRef.current += 1;
+              setLoadingDetail(false);
               setSelectedBranch(v);
               setLimit(80);
             }}

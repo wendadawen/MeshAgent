@@ -408,7 +408,7 @@ async fn auto_continue_paused_and_restart_preserve_unhandled_terminal_turns()
     drop(store);
 
     // 模拟 Hub 重启：即使 sessions 全是 Idle，也必须闭合遗留 Running 轮次，
-    // 且保持重启中断与已处理独立、保留未处理终态和 auto_continue_paused。
+    // 重启中断同步标为已处理，但保留已有未处理终态和 auto_continue_paused。
     let reopened = SqliteStore::open(&dir).await?;
     assert!(reopened.reset_busy_sessions(900).await?.is_empty());
     assert!(reopened.is_auto_continue_paused("p1").await?);
@@ -433,7 +433,7 @@ async fn auto_continue_paused_and_restart_preserve_unhandled_terminal_turns()
             t_run.finished_at,
             t_run.handled_at
         ),
-        (Interrupted, Some(c1_direct), Some(900), None)
+        (Interrupted, Some(c1_direct), Some(900), Some(900))
     );
 
     let t_noev = find("t-run-noev")?;
@@ -449,7 +449,7 @@ async fn auto_continue_paused_and_restart_preserve_unhandled_terminal_turns()
                 t.finished_at,
                 t.handled_at
             ),
-            (Interrupted, None, Some(0), Some(900), None),
+            (Interrupted, None, Some(0), Some(900), Some(900)),
             "{tid} 重启后必须固定 end_seq=0"
         );
         assert!(
@@ -471,5 +471,29 @@ async fn auto_continue_paused_and_restart_preserve_unhandled_terminal_turns()
 
     drop(reopened);
     let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_settles_running_turns_without_reopening_handled_ones() -> Result<(), StoreError> {
+    let store = SqliteStore::open_in_memory().await?;
+    seed(&store, &[("p", None, false), ("c", Some("p"), false)]).await?;
+    for (id, round, handled_at) in [("new", 1, None), ("old", 2, Some(111))] {
+        let mut row = turn(id, "p", "c", round, Running);
+        row.handled_at = handled_at;
+        store.upsert_collab_turn(&row).await?;
+    }
+    store.reset_busy_sessions(222).await?;
+    store.reset_busy_sessions(333).await?;
+    assert!(store.list_collab_turns("p", None, true).await?.is_empty());
+    let all = store.list_collab_turns("p", None, false).await?;
+    assert_eq!(all.len(), 2);
+    for row in all {
+        assert_eq!(row.status, Interrupted);
+        assert_eq!(
+            row.handled_at,
+            Some(if row.turn_id == "old" { 111 } else { 222 })
+        );
+    }
     Ok(())
 }

@@ -8,8 +8,9 @@ use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, provider_err, queue_snapshot};
 use crate::sessions::manager::SessionManager;
+use crate::sessions::pump::on_turn_finished;
 use crate::sessions::records::resolve_provider_model;
-use crate::sessions::turn::{begin_chat_turn, spawn_cold_chat_turn};
+use crate::sessions::turn::launch_promoted_message;
 use crate::storage::AgentProfile;
 
 /// 会话中途切换 Agent 的入参。
@@ -121,7 +122,11 @@ impl SessionManager {
 
         // 旧驱动立即分离并在后台异步退出，切换结果和注记在同一事务里落盘。
         let _ = live.detach_driver_async().await;
+        let mut gate = live.persist_gate.lock().await;
         let _publish = self.engine.publish_lock.lock().await;
+        let mut state = live.inner.lock().await;
+        // 切换准备期间允许标记已读，提交时以当前内存快照为准。
+        updated.unread = state.session.unread;
         let events = self
             .engine
             .store
@@ -141,18 +146,17 @@ impl SessionManager {
             )
             .await
             .map_err(engine::map_store)?;
-        {
-            let mut state = live.inner.lock().await;
-            state.pending_questions.clear();
-            state.session = updated.clone();
-        }
+        state.pending_questions.clear();
+        state.session = updated.clone();
+        *gate = state.advance_rev();
+        drop(state);
         for envelope in events {
             let _ = self.engine.events.send(envelope);
         }
         Ok(updated)
     }
 
-    /// 立即发送指定排队消息：空闲态直接拉起发送；忙态先打断当前轮次，收尾后立刻启动该消息（不放行其余搁置排队）。
+    /// 立即发送指定排队消息：空闲态直接拉起发送；忙态先打断当前轮次，收尾后立刻启动该消息。
     pub async fn promote_queued_message(
         &self,
         session_id: &str,
@@ -178,23 +182,8 @@ impl SessionManager {
             promote_busy_locked(&self.engine, &live, queue_id).await?;
             return Ok((false, None));
         }
-        // 空闲态先拉起驱动，成功后再出队发送，确保拉起失败时不丢排队消息。
-        live.ensure_driver(&self.engine).await?;
-        let (removed, sid, queue) = {
-            let mut state = live.inner.lock().await;
-            let item = state.take_queued(queue_id)?;
-            state.hold_queue = false;
-            (item, state.session.id.clone(), queue_snapshot(&state.queue))
-        };
-        engine::publish(&self.engine, Some(&sid), Event::QueueUpdated { queue }).await?;
-        begin_chat_turn(
-            &self.engine,
-            &live,
-            &removed.text,
-            removed.images,
-            is_top_level,
-        )
-        .await?;
+        let removed = live.inner.lock().await.take_queued(queue_id)?;
+        launch_promoted_message(&self.engine, &live, removed, is_top_level).await?;
         Ok((false, None))
     }
 
@@ -420,10 +409,10 @@ impl SessionManager {
 /// 在调用方已持有 `live.action` 锁的前提下打断单个会话。
 async fn interrupt_live_locked(
     engine: &Engine,
-    live: &LiveSession,
+    live: &Arc<LiveSession>,
     pause_auto_continue: bool,
 ) -> Result<(), SessionError> {
-    let (session_id, driver, turn_id) = {
+    let (session_id, driver, turn_id, prev_hold_queue) = {
         let state = live.inner.lock().await;
         if state.session.archived {
             return Err(SessionError::Archived);
@@ -436,8 +425,13 @@ async fn interrupt_live_locked(
         }
         (
             state.session.id.clone(),
-            state.driver.clone(),
+            if state.cold_launching {
+                None
+            } else {
+                state.driver.clone()
+            },
             state.turn_id.clone(),
+            state.hold_queue,
         )
     };
 
@@ -465,20 +459,13 @@ async fn interrupt_live_locked(
         let _ = engine::publish(engine, Some(&session_id), Event::QueueUpdated { queue }).await;
     }
     let Some(driver) = driver else {
-        // 处于冷启动预热阶段尚未发往驱动：直接本地收口为已打断，后台预热完成后核对 turn_id 自动放弃。
-        if let Some(finished) = live.inner.lock().await.finish_turn_state(false, true) {
-            let _ = engine::persist_and_publish(engine, &finished.session).await;
-            let _ = crate::sessions::collab::publish_turn_finished(
-                engine, &finished, false, true, None, None, None,
-            )
-            .await;
-        }
-        return Ok(());
+        // 驱动即使已安装，尚未投递的冷启动也必须本地打断，后台按 turn_id 放弃旧轮次。
+        return on_turn_finished(engine, live, false, true, None, None).await;
     };
     if let Err(err) = driver.interrupt().await {
         let mut state = live.inner.lock().await;
         if state.turn_id == turn_id {
-            state.hold_queue = false;
+            state.hold_queue = prev_hold_queue;
         }
         drop(state);
         if newly_paused {
@@ -499,54 +486,34 @@ async fn promote_busy_locked(
     live: &Arc<LiveSession>,
     queue_id: &str,
 ) -> Result<(), SessionError> {
-    let (driver, turn_id, prev_hold_queue) = {
-        let mut state = live.inner.lock().await;
-        if state.driver.is_none() && !state.cold_launching {
-            return Err(SessionError::Provider("没有活跃的驱动会话".into()));
+    let driver = {
+        let state = live.inner.lock().await;
+        if state.cold_launching {
+            None
+        } else {
+            Some(
+                state
+                    .driver
+                    .clone()
+                    .ok_or_else(|| SessionError::Provider("没有活跃的驱动会话".into()))?,
+            )
         }
-        let prev_hold_queue = state.hold_queue;
-        state.hold_queue = true;
-        (state.driver.clone(), state.turn_id.clone(), prev_hold_queue)
     };
-    if let Some(driver) = driver {
-        if let Err(err) = driver.interrupt().await {
-            let mut state = live.inner.lock().await;
-            if state.turn_id == turn_id {
-                state.hold_queue = prev_hold_queue;
-            }
-            return Err(provider_err(err));
-        }
-        let (sid, queue) = {
-            let mut state = live.inner.lock().await;
-            let item = state.take_queued(queue_id)?;
-            if let Some(prev) = state.promoted_next.replace(item) {
-                state.queue.push_front(prev);
-            }
-            (state.session.id.clone(), queue_snapshot(&state.queue))
-        };
-        engine::publish(engine, Some(&sid), Event::QueueUpdated { queue }).await?;
-        return Ok(());
+    if let Some(driver) = &driver {
+        driver.interrupt().await.map_err(provider_err)?;
     }
-    // 驱动仍在冷启动中：先取走目标队列项、打断当前冷启动轮次并直接用新轮次接续预热。
-    let (sid, queue, item) = {
+    let (sid, queue) = {
         let mut state = live.inner.lock().await;
-        let item = match state.take_queued(queue_id) {
-            Ok(item) => item,
-            Err(err) => {
-                state.hold_queue = prev_hold_queue;
-                return Err(err);
-            }
-        };
-        (state.session.id.clone(), queue_snapshot(&state.queue), item)
+        let item = state.take_queued(queue_id)?;
+        if let Some(prev) = state.promoted_next.replace(item) {
+            state.queue.push_front(prev);
+        }
+        state.hold_queue = false;
+        (state.session.id.clone(), queue_snapshot(&state.queue))
     };
     engine::publish(engine, Some(&sid), Event::QueueUpdated { queue }).await?;
-    if let Some(finished) = live.inner.lock().await.finish_turn_state(false, true) {
-        let _ = engine::persist_and_publish(engine, &finished.session).await;
-        let _ = crate::sessions::collab::publish_turn_finished(
-            engine, &finished, false, true, None, None, None,
-        )
-        .await;
+    if driver.is_none() {
+        on_turn_finished(engine, live, false, true, None, None).await?;
     }
-    spawn_cold_chat_turn(engine, live, &item.text, item.images, false).await?;
     Ok(())
 }

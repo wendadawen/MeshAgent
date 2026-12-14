@@ -3,7 +3,7 @@
 use mesh_protocol::{ApprovalRequest, Event, QuestionItem, QuestionRequest, SessionStatus};
 
 use crate::sessions::SessionError;
-use crate::sessions::engine::{self, Engine, now_ms};
+use crate::sessions::engine::{Engine, now_ms};
 use crate::sessions::live::LiveSession;
 
 pub(super) async fn on_approval(
@@ -33,7 +33,7 @@ pub(super) async fn on_approval(
         }
         return Ok(());
     }
-    let (session, request) = {
+    let ((rev, session), request) = {
         let mut state = live.inner.lock().await;
         let request = ApprovalRequest {
             id: approval_id,
@@ -47,17 +47,15 @@ pub(super) async fn on_approval(
         state.mark_wait_start();
         state.session.status = SessionStatus::WaitingApproval;
         state.session.updated_at = now_ms();
-        (state.session.clone(), request)
+        (state.snapshot(), request)
     };
-    engine::persist(engine, &session).await?;
-    let session_id = session.id.clone();
-    engine::publish(
+    live.persist_snapshot(
         engine,
-        Some(&session_id),
-        Event::ApprovalRequested { request },
+        rev,
+        &session,
+        Some(Event::ApprovalRequested { request }),
     )
-    .await?;
-    engine::publish_session(engine, &session).await
+    .await
 }
 
 pub(super) async fn on_question(
@@ -68,7 +66,7 @@ pub(super) async fn on_question(
     deferred: bool,
 ) -> Result<(), SessionError> {
     let has_team_router = engine.extra_mcps.read().await.is_some();
-    let (session, request) = {
+    let ((rev, session), request) = {
         let mut state = live.inner.lock().await;
         let awaiting_parent =
             has_team_router && state.dispatched && state.session.parent_id.is_some();
@@ -86,15 +84,13 @@ pub(super) async fn on_question(
             state.session.status = SessionStatus::WaitingApproval;
         }
         state.session.updated_at = now_ms();
-        (state.session.clone(), request)
+        (state.snapshot(), request)
     };
-    engine::persist(engine, &session).await?;
-    let session_id = session.id.clone();
-    engine::publish(
+    live.persist_snapshot(
         engine,
-        Some(&session_id),
-        Event::QuestionRequested { request },
+        rev,
+        &session,
+        Some(Event::QuestionRequested { request }),
     )
-    .await?;
-    engine::publish_session(engine, &session).await
+    .await
 }

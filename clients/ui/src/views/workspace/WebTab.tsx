@@ -7,7 +7,7 @@ import { capabilities } from "../../state/connection";
 import { errorLine, reportError, toError } from "../../state/errors";
 import { useMesh } from "../../state/store";
 import type { CdpTargetInfo, PanelTabItem, Session } from "../../state/types";
-import { syncWebTabs } from "../../state/ui";
+import { getWebSyncGen, syncWebTabs } from "../../state/ui";
 import {
   attachCdp,
   detachCdp,
@@ -122,15 +122,16 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     const scope = captureScope();
     const livePort = liveRef.current.port;
     if (!scope || !livePort) return;
+    const syncGen = getWebSyncGen(scope.sessionId);
     try {
       const next = await listCdpTargets(livePort, scope.sessionId);
-      if (scope.isCurrent()) syncWebTabs(scope.sessionId, livePort, next);
+      if (scope.isCurrent()) syncWebTabs(scope.sessionId, livePort, next, null, syncGen);
     } catch {
       if (!scope.isCurrent() || !liveRef.current.target) return;
       const info = await ensureWebBrowser(scope.sessionId).catch(() => null);
       if (info && scope.isCurrent()) {
         liveRef.current.port = info.port;
-        syncWebTabs(scope.sessionId, info.port, info.targets);
+        syncWebTabs(scope.sessionId, info.port, info.targets, null, syncGen);
       }
     }
   }, [captureScope]);

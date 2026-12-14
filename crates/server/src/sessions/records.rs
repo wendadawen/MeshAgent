@@ -140,28 +140,18 @@ impl SessionManager {
     where
         F: FnOnce(&mut Session) -> Result<(), SessionError>,
     {
-        let live = self.lives.lock().await.get(session_id).cloned();
-        let session = if let Some(live) = live {
-            let _action = live.action.lock().await;
-            let session = {
-                let mut state = live.inner.lock().await;
-                update(&mut state.session)?;
-                if touch_updated_at {
-                    state.session.updated_at = now_ms();
-                }
-                state.session.clone()
-            };
-            engine::persist_and_publish(&self.engine, &session).await?;
-            session
-        } else {
-            let mut session = self.stored_session(session_id).await?;
-            update(&mut session)?;
+        let live = self.live_for(session_id).await?;
+        let _action = live.action.lock().await;
+        let (rev, session) = {
+            let mut state = live.inner.lock().await;
+            update(&mut state.session)?;
             if touch_updated_at {
-                session.updated_at = now_ms();
+                state.session.updated_at = now_ms();
             }
-            engine::persist_and_publish(&self.engine, &session).await?;
-            session
+            state.snapshot()
         };
+        live.persist_snapshot(&self.engine, rev, &session, None)
+            .await?;
         Ok(session)
     }
 
@@ -266,7 +256,7 @@ impl SessionManager {
                 .await
                 .map_err(|err| SessionError::Provider(err.to_string()))?;
         }
-        {
+        let (rev, updated) = {
             let mut state = live.inner.lock().await;
             state.session.model = model.to_owned();
             state.session.effort = next_effort;
@@ -280,13 +270,14 @@ impl SessionManager {
                 }
             }
             state.session.updated_at = now_ms();
-        }
+            state.snapshot()
+        };
         if detach_for_auto_compact {
             live.detach_if_idle_locked(&self.engine, None).await;
         }
-        let updated = live.inner.lock().await.session.clone();
-        engine::persist_and_publish(&self.engine, &updated).await?;
-        Ok(updated)
+        live.persist_snapshot(&self.engine, rev, &updated, None)
+            .await?;
+        Ok(live.inner.lock().await.session.clone())
     }
 
     pub async fn set_permission(
@@ -303,13 +294,14 @@ impl SessionManager {
                 .await
                 .map_err(|err| SessionError::Provider(err.to_string()))?;
         }
-        let updated = {
+        let (rev, updated) = {
             let mut state = live.inner.lock().await;
             state.session.permission = permission;
             state.session.updated_at = now_ms();
-            state.session.clone()
+            state.snapshot()
         };
-        engine::persist_and_publish(&self.engine, &updated).await?;
+        live.persist_snapshot(&self.engine, rev, &updated, None)
+            .await?;
         Ok(updated)
     }
 
@@ -351,21 +343,17 @@ impl SessionManager {
 
     /// 将会话标记为已读（幂等，且不改 `updated_at`），跨端同步消除未读状态；无需占 `live.action` 避免与流式/启动争锁。
     pub async fn mark_session_read(&self, session_id: &str) -> Result<Session, SessionError> {
-        let live = self.lives.lock().await.get(session_id).cloned();
-        let (session, changed) = if let Some(live) = live {
+        let live = self.live_for(session_id).await?;
+        let (rev, session) = {
             let mut state = live.inner.lock().await;
-            let changed = state.session.unread;
+            if !state.session.unread {
+                return Ok(state.session.clone());
+            }
             state.session.unread = false;
-            (state.session.clone(), changed)
-        } else {
-            let mut session = self.stored_session(session_id).await?;
-            let changed = session.unread;
-            session.unread = false;
-            (session, changed)
+            state.snapshot()
         };
-        if changed {
-            engine::persist_and_publish(&self.engine, &session).await?;
-        }
+        live.persist_snapshot(&self.engine, rev, &session, None)
+            .await?;
         Ok(session)
     }
 

@@ -306,9 +306,11 @@ export function Composer(
     const epoch = currentHubEpoch();
     const targetHubId = useMesh.getState().hubId;
     const gen = currentHubGen(targetHubId);
-    const ok = await cancelQueued(sid, item.id);
-    if (!ok || !isHubGen(targetHubId, gen)) return;
-    prependDraftForHub(targetHubId, sid, { text: item.text, images: item.images }, MAX_IMAGES);
+    const recalled = await cancelQueued(sid, item.id);
+    if (!recalled || !isHubGen(targetHubId, gen)) return;
+    const source = recalled === true ? item : recalled;
+    const images = source.images.filter((img) => img.data_base64.trim().length > 0);
+    prependDraftForHub(targetHubId, sid, { text: source.text, images }, MAX_IMAGES);
     if (isHubEpoch(epoch)) input.current?.focus({ preventScroll: true });
   };
 

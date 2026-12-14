@@ -21,6 +21,19 @@ use super::{ConnMachine, PendingRpc, SessionEnd, until_cancelled};
 /// 单连接最大同时在途 RPC 数量上限，防超时后堆积泄漏。
 const MAX_PENDING_RPCS: usize = 256;
 
+impl SessionEnd {
+    /// 仅服务端瞬态拒绝沿用断线退避；凭证、配对和协议错误必须等用户处理。
+    fn from_rejection(error: ErrorPayload) -> Self {
+        match error.code {
+            ErrorCode::Storage
+            | ErrorCode::Timeout
+            | ErrorCode::Transport
+            | ErrorCode::SessionBusy => Self::Lost(error.detail),
+            _ => Self::Rejected(error),
+        }
+    }
+}
+
 struct LiveView {
     server: mesh_protocol::ServerInfo,
     latest_seq: u64,
@@ -201,13 +214,7 @@ impl ConnMachine {
                             link,
                         })
                     }
-                    ServerFrame::Rejected { error } => {
-                        // 瞬态传输/限流类拒绝走指数退避重连，绝不永久终止自动重连。
-                        if matches!(error.code, ErrorCode::Transport | ErrorCode::Timeout) {
-                            return Err(SessionEnd::Lost(error.detail));
-                        }
-                        Err(SessionEnd::Rejected(error))
-                    }
+                    ServerFrame::Rejected { error } => Err(SessionEnd::from_rejection(error)),
                     _ => Err(SessionEnd::Lost("握手响应无效".into())),
                 },
                 Some(Ok(None)) => Err(SessionEnd::Lost("握手时连接关闭".into())),
@@ -390,7 +397,7 @@ impl ConnMachine {
                 self.on_event(envelope, view);
                 Ok(())
             }
-            ServerFrame::Rejected { error } => Err(SessionEnd::Rejected(error)),
+            ServerFrame::Rejected { error } => Err(SessionEnd::from_rejection(error)),
             ServerFrame::Welcome { .. } => Ok(()),
         }
     }

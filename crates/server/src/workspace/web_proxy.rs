@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, StreamExt, stream::SplitSink};
 use mesh_protocol::ExternalMcpServer;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::{
@@ -23,6 +23,10 @@ use uuid::Uuid;
 
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web::{ProxyTargetDecision, WebPreviewManager};
+
+#[path = "web_proxy_handshake.rs"]
+mod handshake;
+use handshake::{PrefixedStream, accept_loop, handle_conn};
 
 const SYNTH_ID_BASE: u64 = 900_000_000;
 const MAX_DEFERRED_EVENTS: usize = 256;
@@ -59,14 +63,17 @@ impl WebCdpProxy {
             shutdown: Arc::clone(&shutdown),
         });
         let p = Arc::clone(&proxy);
+        let mut stop = Box::pin(shutdown.notified_owned());
+        stop.as_mut().enable();
         tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = shutdown.notified() => break,
-                    Ok((s, _)) = listener.accept() => { tokio::spawn(handle_conn(Arc::clone(&p), s)); }
-                    else => break,
-                }
-            }
+            accept_loop(
+                stop,
+                || listener.accept(),
+                |(stream, _)| {
+                    tokio::spawn(handle_conn(Arc::clone(&p), stream));
+                },
+            )
+            .await;
         });
         Ok(proxy)
     }
@@ -109,35 +116,7 @@ impl WebCdpProxy {
     }
 }
 
-async fn handle_conn(proxy: Arc<WebCdpProxy>, stream: TcpStream) {
-    let mut peek = [0u8; 2048];
-    if let Ok(Ok(n @ 1..)) = tokio::time::timeout(HTTP_READ_TIMEOUT, stream.peek(&mut peek)).await {
-        if String::from_utf8_lossy(&peek[..n])
-            .to_ascii_lowercase()
-            .contains("upgrade: websocket")
-        {
-            handle_ws(proxy, stream).await;
-        } else {
-            handle_http(proxy, stream).await;
-        }
-    }
-}
-
-async fn handle_http(proxy: Arc<WebCdpProxy>, mut stream: TcpStream) {
-    let mut raw = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 1024];
-    let read = tokio::time::timeout(HTTP_READ_TIMEOUT, async {
-        while raw.len() < MAX_HTTP_REQ_BYTES && !raw.windows(4).any(|w| w == b"\r\n\r\n") {
-            match stream.read(&mut chunk).await.unwrap_or(0) {
-                0 => break,
-                n => raw.extend_from_slice(&chunk[..n]),
-            }
-        }
-    });
-    if read.await.is_err() || raw.is_empty() {
-        return;
-    }
-    let req = String::from_utf8_lossy(&raw);
+async fn handle_http(proxy: Arc<WebCdpProxy>, mut stream: TcpStream, req: &str) {
     let path = req
         .lines()
         .next()
@@ -171,7 +150,7 @@ async fn handle_http(proxy: Arc<WebCdpProxy>, mut stream: TcpStream) {
     let _ = write_http_json(&mut stream, code, &payload).await;
 }
 
-async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: TcpStream) {
+async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
     let mut path = String::new();
     let mut cfg = WebSocketConfig::default();
     cfg.max_message_size = Some(16 << 20);
@@ -184,19 +163,22 @@ async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: TcpStream) {
         },
         Some(cfg),
     );
-    if let Ok(client_ws) = accept.await
+    if let Ok(Ok(client_ws)) = tokio::time::timeout(HTTP_READ_TIMEOUT, accept).await
         && let Some(owner_id) = split_token_path(&path).and_then(|(t, _)| proxy.resolve_token(t))
         && let Ok(info) = proxy.web.ensure_browser(&owner_id).await
         && let Ok(ver) = proxy.web.browser_version_json(info.port).await
         && let Some(real_ws) = fstr(Some(&ver), "webSocketDebuggerUrl")
-        && let Ok((up_ws, _)) =
-            tokio_tungstenite::connect_async_with_config(real_ws, Some(cfg), false).await
+        && let Ok(Ok((up_ws, _))) = tokio::time::timeout(
+            HTTP_READ_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(real_ws, Some(cfg), false),
+        )
+        .await
     {
         run_filtered_relay(proxy.web.clone(), owner_id, client_ws, up_ws).await;
     }
 }
 
-type ClientSink = SplitSink<WebSocketStream<TcpStream>, Message>;
+type ClientSink = SplitSink<WebSocketStream<PrefixedStream>, Message>;
 type UpSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 
 fn pstr<'a>(v: &'a Value, ptr: &str) -> &'a str {
@@ -532,7 +514,7 @@ impl RelayState {
 async fn run_filtered_relay(
     web: WebPreviewManager,
     owner_id: String,
-    client_ws: WebSocketStream<TcpStream>,
+    client_ws: WebSocketStream<PrefixedStream>,
     up_ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
 ) {
     let ((c_sink, mut c_stream), (u_sink, mut u_stream)) = (client_ws.split(), up_ws.split());

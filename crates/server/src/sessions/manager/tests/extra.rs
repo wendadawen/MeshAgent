@@ -60,9 +60,10 @@ async fn approval_and_interrupt_hold_queue() -> TestResult {
     assert!(detail.pending_approvals.is_empty());
     assert_eq!(interrupts.load(Ordering::SeqCst), 1);
     assert_eq!(log.lock().await.clone(), vec!["block".to_owned()]);
-    manager
+    let removed = manager
         .cancel_queued_message(&session.id, &detail.queue[0].id)
         .await?;
+    assert_eq!(removed, detail.queue[0]);
 
     send_hold(&manager, &mut rx, &session.id, "block").await?;
     let pending = manager.get_session_detail(&session.id, None, None).await?;
@@ -522,5 +523,49 @@ async fn mcp_dirty_marked_while_busy_detaches_driver_once_turn_finishes() -> Tes
     assert!(manager.driver_of(&s.id).await.is_none());
     manager.shutdown_all().await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_byte_budget_returns_latest_tail_and_cursor_keeps_every_event() -> TestResult {
+    use crate::sessions::manager::{HISTORY_PAGE_BYTES, trim_history_bytes};
+    use crate::storage::Store;
+    let h = harness().await?;
+    let session = h
+        .manager
+        .create_session(mock_params(None, None, None))
+        .await?;
+    let mut seqs = Vec::new();
+    for text in ["前图", "后图"] {
+        let event = Event::UserMessage {
+            text: text.into(),
+            images: vec![mesh_protocol::ImageAttachment {
+                name: "图.png".into(),
+                mime_type: "image/png".into(),
+                data_base64: "a".repeat(HISTORY_PAGE_BYTES / 2),
+            }],
+        };
+        seqs.push(h.store.append_event(Some(&session.id), event).await?.seq);
+    }
+    let mut page = h
+        .manager
+        .get_session_detail(&session.id, None, Some(300))
+        .await?;
+    assert!(page.has_more);
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].seq, seqs[1]);
+    let previous = h
+        .manager
+        .get_session_detail(&session.id, Some(seqs[1]), Some(300))
+        .await?;
+    assert!(!previous.has_more);
+    assert_eq!(previous.events.last().map(|e| e.seq), Some(seqs[0]));
+    // 即使单个事件也超预算，仍必须保留它并让游标能推进。
+    page.events.insert(0, previous.events[0].clone());
+    assert!(trim_history_bytes(&mut page.events, 1)?);
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].seq, seqs[1]);
+    assert!(!trim_history_bytes(&mut page.events, 1)?);
+    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }

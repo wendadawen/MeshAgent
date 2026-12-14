@@ -46,20 +46,35 @@ async fn session_owner_id(
 }
 
 /// 根会话归档时统一释放其及直属子会话关联的共享浏览器标签、托管后台任务与 `bg-tokens` 凭据。
-pub(crate) async fn cleanup_session_resources(state: &AppState, session_id: &str) {
-    state.web_preview.close_tabs_for_owner(session_id).await;
-    state.bg_tasks.stop_for_session(session_id).await;
-    state.bg_mcp.revoke_session(session_id);
-    if let Ok(children) = state.store.list_child_sessions(session_id, true).await {
-        for child in children {
-            state.bg_tasks.stop_for_session(&child.id).await;
-            state.bg_mcp.revoke_session(&child.id);
+pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str, committed: bool) {
+    // 子项级联或协作轮次收尾可能在父会话已提交后报错，以数据库为准。
+    if !committed {
+        match state.store.get_session(session_id).await {
+            Ok(Some(session)) if session.archived => {}
+            Err(err) => {
+                tracing::warn!(session_id, %err, "核实归档提交状态失败");
+                return;
+            }
+            _ => return,
         }
     }
+    state.bg_mcp.revoke_session(session_id);
+    tokio::join!(state.web_preview.close_tabs_for_owner(session_id), async {
+        state.bg_tasks.stop_for_session(session_id).await;
+        match state.store.list_child_sessions(session_id, true).await {
+            Ok(children) => {
+                for child in children {
+                    state.bg_mcp.revoke_session(&child.id);
+                    state.bg_tasks.stop_for_session(&child.id).await;
+                }
+            }
+            Err(err) => tracing::warn!(session_id, %err, "归档后查询子会话资源失败"),
+        }
+    });
 }
 
 /// 分发全部工作区指令。
-pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
+pub(crate) async fn dispatch(state: &AppState, conn_id: uuid::Uuid, command: Command) -> RpcResult {
     match command {
         Command::ListDirs { path } => {
             let listing = match state.fs.list_dirs(path.as_deref()).await {
@@ -281,7 +296,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             );
             match state
                 .web_preview
-                .cdp_attach(&session_id, &owner, &tab_id, &ws_url, viewport)
+                .cdp_attach(conn_id, &session_id, &owner, &tab_id, &ws_url, viewport)
                 .await
             {
                 Ok(()) => ok(Reply::Ok),

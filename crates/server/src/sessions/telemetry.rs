@@ -5,7 +5,7 @@ use mesh_protocol::{
 };
 
 use crate::sessions::SessionError;
-use crate::sessions::engine::{self, Engine, now_ms};
+use crate::sessions::engine::{Engine, now_ms};
 use crate::sessions::live::LiveSession;
 
 const MAX_CONTEXT_SAMPLES: usize = 200;
@@ -27,7 +27,7 @@ pub(super) async fn on_context(
     limit: Option<u64>,
     reset: Option<ContextResetKind>,
 ) -> Result<(), SessionError> {
-    let session = {
+    let (rev, session) = {
         let mut state = live.inner.lock().await;
         // 压缩边界可晚于压缩后的水位事件。记下事实，保留最近一次真实测量。
         let next_used = used.or(state.session.context_used);
@@ -43,23 +43,15 @@ pub(super) async fn on_context(
         state.session.context_used = next_used;
         state.session.context_limit = next_limit;
         state.session.updated_at = now_ms();
-        state.session.clone()
+        state.snapshot()
     };
-    engine::persist(engine, &session).await?;
-    if used.is_some() || reset.is_some() {
-        engine::publish(
-            engine,
-            Some(&session.id),
-            Event::ContextUpdated {
-                used: used.unwrap_or_default(),
-                limit: session.context_limit,
-                measured: Some(used.is_some()),
-                reset,
-            },
-        )
-        .await?;
-    }
-    engine::publish_session(engine, &session).await
+    let event = (used.is_some() || reset.is_some()).then_some(Event::ContextUpdated {
+        used: used.unwrap_or_default(),
+        limit: session.context_limit,
+        measured: Some(used.is_some()),
+        reset,
+    });
+    live.persist_snapshot(engine, rev, &session, event).await
 }
 
 /// 累计实际观测与明确的边界事件。

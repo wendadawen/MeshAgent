@@ -1,6 +1,6 @@
 // 声明式画布图表：仅使用已校验的有限数值和 SVG 图形，不执行画布提供的代码。
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { array, recordOf, text } from "./types";
 import styles from "./CanvasPreview.module.css";
 
@@ -54,19 +54,18 @@ export function CanvasChart({
   type: "BarChart" | "LineChart" | "PieChart";
   props: Record<string, unknown>;
 }) {
-  const container = useRef<HTMLDivElement>(null);
+  const [containerEl, setContainerEl] = useState<HTMLDivElement | null>(null);
   const [measuredWidth, setMeasuredWidth] = useState(480);
   const [reading, setReading] = useState("");
   useEffect(() => {
-    const el = container.current;
-    if (!el) return;
-    const measure = () => setMeasuredWidth(Math.max(360, Math.floor(el.clientWidth)));
+    if (!containerEl) return;
+    const measure = () => setMeasuredWidth(Math.max(360, Math.floor(containerEl.clientWidth)));
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
-    observer.observe(el);
+    observer.observe(containerEl);
     return () => observer.disconnect();
-  }, []);
+  }, [containerEl]);
   useEffect(() => {
     setReading("");
   }, [props]);
@@ -85,7 +84,7 @@ export function CanvasChart({
     if (!Number.isFinite(total)) return <div className={styles.unsupported}>图表数值超出范围</div>;
     let offset = 0;
     return (
-      <div ref={container} className={styles.chart}>
+      <div ref={setContainerEl} className={styles.chart}>
         <svg viewBox="0 0 200 200" className={styles.pie} role="img" aria-label="构成图">
           {items.map((item, index) => {
             const part = (item.value / total) * 100;
@@ -188,7 +187,7 @@ export function CanvasChart({
   const ticks = Array.from({ length: 5 }, (_, i) => min + (span * i) / 4);
 
   return (
-    <div ref={container} className={styles.chart}>
+    <div ref={setContainerEl} className={styles.chart}>
       {series.length > 1 ? <Legend entries={series} /> : null}
       <svg
         viewBox={`0 0 ${width} ${height}`}

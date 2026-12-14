@@ -43,13 +43,12 @@ pub(super) fn format_overdue_wake_message(
 
 fn format_overdue_log_note(overdue_ms: i64) -> String {
     let delay = format_elapsed(overdue_ms);
-    format!("[已逾期] 原定时间已过（逾期 {delay}），已补发一次唤醒。")
+    format!("[已逾期] 原定时间已过（逾期 {delay}），已登记补发唤醒。")
 }
 
 struct PreparedTask {
     task: Arc<ManagedTask>,
     future_timer: Option<(watch::Receiver<bool>, Duration)>,
-    overdue_wake: Option<String>,
 }
 
 pub(super) async fn restore_all(mgr: &Arc<BackgroundTaskManager>, active_session_ids: &[String]) {
@@ -123,7 +122,7 @@ async fn restore_session(
     }
 
     let mut timers_to_spawn = Vec::new();
-    let mut overdue_wakes = Vec::new();
+    let mut pending = Vec::new();
     let (wake_gate, inserted_any) = {
         let mut guard = mgr.tasks.lock().await;
         let bucket = guard
@@ -138,8 +137,8 @@ async fn restore_session(
             if let Some((cancel_rx, remaining)) = item.future_timer {
                 timers_to_spawn.push((Arc::clone(&item.task), cancel_rx, remaining));
             }
-            if let Some(msg) = item.overdue_wake {
-                overdue_wakes.push(msg);
+            if item.task.pending().is_some() {
+                pending.push(Arc::clone(&item.task));
             }
             bucket.items.push(item.task);
             inserted += 1;
@@ -167,16 +166,9 @@ async fn restore_session(
         );
     }
 
-    for msg in overdue_wakes {
+    for task in pending {
         let _wake = wake_gate.lock().await;
-        let still_active = {
-            let guard = mgr.tasks.lock().await;
-            guard.contains_key(session_id)
-        };
-        if !still_active {
-            break;
-        }
-        mgr.fire_wake(session_id, msg);
+        mgr.deliver_pending(session_id, &task, &wake_gate).await;
     }
 }
 
@@ -190,7 +182,6 @@ fn reconcile_records(records: Vec<PersistedTask>, now: i64) -> Vec<PreparedTask>
             continue;
         }
         let mut future_delay = None;
-        let mut overdue_wake = None;
         let mut extra_log = None;
         let mut transitioned = false;
 
@@ -216,7 +207,7 @@ fn reconcile_records(records: Vec<PersistedTask>, now: i64) -> Vec<PreparedTask>
                         rec.exit_code = None;
                         rec.finished_at = Some(now.max(rec.started_at));
                         extra_log = Some(format_overdue_log_note(overdue_ms));
-                        overdue_wake = Some(format_overdue_wake_message(
+                        rec.wake_pending = Some(format_overdue_wake_message(
                             &rec.name,
                             &rec.id,
                             overdue_ms,
@@ -232,7 +223,6 @@ fn reconcile_records(records: Vec<PersistedTask>, now: i64) -> Vec<PreparedTask>
         let prepared = PreparedTask {
             task,
             future_timer: future_delay.map(|d| (cancel_rx, d)),
-            overdue_wake,
         };
         if transitioned {
             reconciled_now.push(prepared);
@@ -252,14 +242,7 @@ fn bound_prepared(mut items: Vec<PreparedTask>) -> Vec<PreparedTask> {
         &mut items,
         Some(MAX_RUNNING_PER_SESSION),
         MAX_FINISHED_PER_SESSION,
-        |item| {
-            // 尚未投递的逾期唤醒优先于纯历史。系统时钟回拨时也不能在投递前裁掉它。
-            if item.overdue_wake.is_some() {
-                (false, i64::MAX)
-            } else {
-                item.task.retention_key()
-            }
-        },
+        |item| item.task.retention_key(),
     );
     items
 }

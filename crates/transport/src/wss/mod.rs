@@ -40,7 +40,7 @@ pub(crate) async fn connect_wss(
         budget,
     ));
     let ch = handshake_pinned_initiator(raw, pinned).await?;
-    ch.unlock_large_frames();
+    ch.unlock_large_frames().await?;
     Ok(ch)
 }
 
@@ -298,9 +298,25 @@ mod tests {
 
     #[tokio::test]
     async fn real_tls_wss_relay_handshake_and_noise_exchange() {
+        exercise_tls_unlock(Some(true)).await;
+    }
+
+    #[tokio::test]
+    async fn relay_disconnect_wakes_pending_unlock() {
+        exercise_tls_unlock(None).await;
+    }
+
+    #[tokio::test]
+    async fn relay_refusal_fails_unlock() {
+        exercise_tls_unlock(Some(false)).await;
+    }
+
+    async fn exercise_tls_unlock(ack: Option<bool>) {
         use futures_util::{SinkExt, StreamExt};
         use rustls::pki_types::PrivateKeyDer;
+        use std::time::Duration;
         use tokio::net::TcpListener;
+        use tokio::time::timeout;
         use tokio_rustls::TlsAcceptor;
         use tokio_tungstenite::tungstenite::Message;
         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -326,6 +342,7 @@ mod tests {
 
         let hub_ready = Arc::new(tokio::sync::Notify::new());
         let hub_ready_tx = Arc::clone(&hub_ready);
+        let (control_tx, control_rx) = tokio::sync::oneshot::channel();
 
         // 迷你真 TLS 中继桩：验证 Hub Bearer 头、通知 /hub、桥接 /link <-> /bridge
         let relay_task = tokio::spawn(async move {
@@ -373,6 +390,7 @@ mod tests {
                     other => panic!("意外路径: {other}"),
                 }
             }
+            assert!(control_tx.send(hub_ctrl_opt.expect("控制通道")).is_ok());
             let (mut l_tx, mut l_rx) = link_opt.expect("link").split();
             let (mut b_tx, mut b_rx) = bridge_opt.expect("bridge").split();
             async fn send_frag<S, E>(sink: &mut S, msg: Message) -> Result<(), ()>
@@ -436,14 +454,56 @@ mod tests {
             .expect("wss tls 建连超时");
         let client_ch = client_ch.expect("client connect");
         let server_ch = server_ch.expect("server accept");
-        server_ch.unlock_large_frames();
+        let mut control = timeout(Duration::from_secs(2), control_rx)
+            .await
+            .expect("等待控制通道超时")
+            .expect("控制通道已关闭");
+        let mut unlock = server_ch.unlock_large_frames();
+        let request = tokio::select! {
+            biased;
+            result = &mut unlock => panic!("未收到回执就结束放行：{result:?}"),
+            item = timeout(Duration::from_secs(2), control.next()) => {
+                item.expect("未收到放行请求").expect("控制通道关闭").expect("读取放行请求")
+            }
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(request.to_text().expect("文本请求"))
+                .expect("放行指令"),
+            serde_json::json!({"type": "unlock", "conn_id": "cid-tls-1"})
+        );
+        assert!(
+            futures_util::poll!(&mut unlock).is_pending(),
+            "发出请求后仍须等待回执"
+        );
+        if let Some(ok) = ack {
+            let msg = serde_json::json!({"type":"unlock_ack", "conn_id":"cid-tls-1", "ok":ok});
+            control
+                .send(Message::Text(msg.to_string().into()))
+                .await
+                .expect("发送放行回执");
+        } else {
+            control.close(None).await.expect("关闭控制通道");
+        }
+        let result = timeout(Duration::from_secs(2), unlock)
+            .await
+            .expect("放行等待者未及时唤醒");
+        if ack != Some(true) {
+            assert!(matches!(result, Err(TransportError::Io(_))));
+            relay_task.abort();
+            return;
+        }
+        result.expect("中继确认放行");
 
         let payload = vec![0x5Au8; 96 * 1024];
         client_ch
             .send(payload.clone())
             .await
             .expect("send over wss");
-        let got = server_ch.recv().await.expect("recv").expect("some");
+        let got = timeout(Duration::from_secs(2), server_ch.recv())
+            .await
+            .expect("放行后接收大帧超时")
+            .expect("接收大帧")
+            .expect("放行后通道意外关闭");
         assert_eq!(got, payload);
 
         relay_task.abort();

@@ -152,7 +152,7 @@ export function SearchableSelect(props: {
 
       {open ? (
         <Popover placement="below-start" className={styles.pop}>
-          <div ref={popRef} className={styles.panel} onKeyDown={handleKeyDown}>
+          <div ref={popRef} data-ss-pop="" className={styles.panel} onKeyDown={handleKeyDown}>
             <div className={styles.searchRow}>
               <Icon name="search" size={13} />
               <input

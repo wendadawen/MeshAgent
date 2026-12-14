@@ -8,14 +8,17 @@ use serde::Deserialize;
 use tokio::net::TcpStream;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+const PORT_POLL_STEP: Duration = Duration::from_millis(50);
 /// 与 Hub 约定的首次配对码文件名（Hub 还没有任何 Link 时写入）。
 const PAIRING_FILE: &str = "pairing.code";
 
-/// Hub 写出的服务发现文件 `server.json`（这里只关心探活所需字段）。
+/// Hub 写出的服务发现文件 `server.json`（包含探活地址与可选进程号）。
 #[derive(Debug, Deserialize)]
-struct ServerFile {
+pub(super) struct ServerFile {
     ws_url: String,
     listen_addr: String,
+    #[serde(default)]
+    pub(super) pid: Option<u32>,
 }
 
 pub(super) fn default_data_dir() -> Result<PathBuf, String> {
@@ -53,7 +56,7 @@ pub(super) async fn read_pairing_code(dir: &Path) -> Option<String> {
     (!code.is_empty()).then(|| code.to_owned())
 }
 
-async fn read_server(dir: &Path) -> Option<ServerFile> {
+pub(super) async fn read_server(dir: &Path) -> Option<ServerFile> {
     let text = tokio::fs::read_to_string(dir.join("server.json"))
         .await
         .ok()?;
@@ -91,7 +94,7 @@ pub(super) fn launch(
         .map_err(|err| format!("无法启动同机 Hub: {err}"))
 }
 
-fn tcp_target(meta: &ServerFile) -> String {
+pub(super) fn tcp_target(meta: &ServerFile) -> String {
     let source = if meta.listen_addr.trim().is_empty() {
         websocket_host(&meta.ws_url).unwrap_or_default()
     } else {
@@ -136,6 +139,20 @@ async fn probe_tcp(addr: &str) -> bool {
     )
 }
 
+/// 等待目标监听端口停止接受连接（确保更新重启后新版 `mesh-server` 可顺利绑定同一端口）。
+pub(super) async fn wait_port_released(addr: &str, timeout: Duration) {
+    if addr.is_empty() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if !probe_tcp(addr).await {
+            return;
+        }
+        tokio::time::sleep(PORT_POLL_STEP).await;
+    }
+}
+
 pub(super) fn beside_current_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let path = exe.parent()?.join(server_file_name());
@@ -169,12 +186,27 @@ fn server_file_name() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_listen_addr;
+    use super::{ServerFile, normalize_listen_addr};
 
     #[test]
     fn maps_wildcard_addresses_to_loopback() {
         assert_eq!(normalize_listen_addr("0.0.0.0:9"), "127.0.0.1:9");
         assert_eq!(normalize_listen_addr("[::]:9"), "[::1]:9");
         assert_eq!(normalize_listen_addr("127.0.0.1:9"), "127.0.0.1:9");
+    }
+
+    #[test]
+    fn server_file_parses_optional_pid() -> Result<(), String> {
+        let without_pid: ServerFile =
+            serde_json::from_str(r#"{"ws_url":"ws://127.0.0.1:9/ws","listen_addr":"127.0.0.1:9"}"#)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(without_pid.pid, None);
+
+        let with_pid: ServerFile = serde_json::from_str(
+            r#"{"ws_url":"ws://127.0.0.1:9/ws","listen_addr":"127.0.0.1:9","pid":4242}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(with_pid.pid, Some(4242));
+        Ok(())
     }
 }

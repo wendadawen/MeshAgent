@@ -100,7 +100,7 @@ pub(super) struct SessionRow {
 
 #[derive(Debug, FromRow)]
 pub(super) struct EventRow {
-    seq: i64,
+    pub(super) seq: i64,
     ts: i64,
     session_id: Option<String>,
     payload_json: String,
@@ -237,7 +237,7 @@ enum LegacyEvent {
     Unknown,
 }
 
-/// 兼容存量 v4 数据库里的历史事件：优雅跳过已退役的 `session_cleared`，升级旧 `context_updated(clear)` 与旧单题 `question_requested`。
+/// 兼容存量 v4 数据库里的历史事件：跳过已退役类型，升级旧 `context_updated(clear)` 与旧单题 `question_requested`。
 fn decode_legacy_event(raw: &str) -> Result<LegacyEvent, StoreError> {
     let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw) else {
         return Ok(LegacyEvent::Unknown);
@@ -245,7 +245,10 @@ fn decode_legacy_event(raw: &str) -> Result<LegacyEvent, StoreError> {
     let Some(kind) = val.get("type").and_then(serde_json::Value::as_str) else {
         return Ok(LegacyEvent::Unknown);
     };
-    if kind == "session_cleared" {
+    if matches!(
+        kind,
+        "session_cleared" | "native_agents_updated" | "child_archive_failed"
+    ) {
         return Ok(LegacyEvent::Skip);
     }
     if kind == "context_updated"
@@ -311,7 +314,14 @@ impl EventRow {
                 LegacyEvent::Unknown => return Err(codec_err(err)),
             },
         };
-        super::attachments::hydrate_event(attachments_dir, &mut event);
+        // 旧队列快照也只回放图片元数据，避免补齐时重新加载大图并撑破帧上限。
+        if let Event::QueueUpdated { queue } = &mut event {
+            for image in queue.iter_mut().flat_map(|item| &mut item.images) {
+                image.data_base64 = String::new();
+            }
+        } else {
+            super::attachments::hydrate_event(attachments_dir, &mut event);
+        }
         Ok(Some(EventEnvelope {
             seq: as_u64(self.seq, "seq")?,
             ts: self.ts,
@@ -327,8 +337,11 @@ pub(super) fn decode_envelopes(
 ) -> Result<Vec<EventEnvelope>, StoreError> {
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        if let Some(env) = row.into_envelope(attachments_dir)? {
-            out.push(env);
+        let seq = row.seq;
+        match row.into_envelope(attachments_dir) {
+            Ok(Some(env)) => out.push(env),
+            Ok(None) => {}
+            Err(err) => tracing::warn!(seq, "跳过无法解码的历史事件：{err}"),
         }
     }
     Ok(out)

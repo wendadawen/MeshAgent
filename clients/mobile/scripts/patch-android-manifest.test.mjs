@@ -1,7 +1,9 @@
 // 验证 Android 清单与 MainActivity 注入脚本的幂等性与完整性。
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { patchMainActivityKt, patchManifestXml } from "./patch-android-manifest.mjs";
 
 const SAMPLE_MANIFEST = `<?xml version="1.0" encoding="utf-8"?>
@@ -42,11 +44,17 @@ test("patchMainActivityKt 注入安全区、返回键、通知 Intent 缓冲与�
   assert.match(once, /fitPageToVisibleArea/);
   assert.match(once, /__meshHandleBack/);
   assert.match(once, /MeshAndroidUpdater/);
+  assert.match(once, /ApkUpdater\(this, webView\)/);
   assert.match(once, /MeshAndroidHost/);
   assert.match(once, /meshHost\?\.destroy\(\)/);
   assert.match(once, /KeepAliveService\.refreshNotification/);
   assert.match(once, /mesh-host-resume/);
   assert.match(once, /override fun onNewIntent\(intent: Intent\)/);
+  assert.match(once, /@Volatile private var meshPluginLoadedOnce = false/);
+  assert.match(once, /val wasPluginLoaded = meshPluginLoadedOnce/);
+  assert.match(once, /meshPluginLoadedOnce = true/);
+  assert.match(once, /if \(wasPluginLoaded && launchIntent != null\)/);
+  assert.match(once, /setIntent\(launchIntent\)\s+super\.onNewIntent\(launchIntent\)/);
   assert.match(once, /meshWebViewCreated/);
   assert.match(once, /meshPendingNotifyIntent/);
   assert.match(once, /launchIntent !== deferred/);
@@ -77,4 +85,64 @@ class MainActivity : TauriActivity() {
   assert.equal((once.match(/override fun onNewIntent\b/g) ?? []).length, 1);
   assert.equal((once.match(/override fun onWebViewCreate\b/g) ?? []).length, 1);
   assert.equal(patchMainActivityKt(once), once);
+});
+
+test("patchMainActivityKt 就地升级旧版桥接块时保留唯一补丁并幂等", () => {
+  const legacyPatched = `package dev.meshagent.mobile
+
+import android.content.Intent
+import android.view.ViewGroup
+import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+
+class MainActivity : TauriActivity() {
+    // MESHAGENT_ANDROID_BRIDGES
+    private var legacy = true
+    // MESHAGENT_ANDROID_BRIDGES_END
+}
+`;
+  const upgraded = patchMainActivityKt(legacyPatched);
+  assert.doesNotMatch(upgraded, /private var legacy = true/);
+  assert.match(upgraded, /@Volatile private var meshPluginLoadedOnce = false/);
+  assert.match(upgraded, /ApkUpdater\(this, webView\)/);
+  assert.equal(patchMainActivityKt(upgraded), upgraded);
+});
+
+test("Android 原生保活、剪贴板与恢复安装源码满足关键不变量", () => {
+  const readAndroidSrc = (name) =>
+    readFileSync(fileURLToPath(new URL(`../android-src/${name}`, import.meta.url)), "utf8");
+
+  const keepAlive = readAndroidSrc("KeepAliveService.kt");
+  assert.match(keepAlive, /const val ACTION_STOP =/);
+  assert.match(keepAlive, /intent\.action == ACTION_STOP/);
+  assert.match(keepAlive, /ServiceCompat\.STOP_FOREGROUND_REMOVE/);
+  assert.match(keepAlive, /stopSelf\(/);
+  assert.match(keepAlive, /stateGeneration/);
+  assert.match(keepAlive, /fun updateKeepAlive\(/);
+
+  const hostBridge = readAndroidSrc("AndroidHostBridge.kt");
+  assert.match(hostBridge, /fun updateKeepAlive\(/);
+  assert.match(hostBridge, /Looper\.myLooper\(\) == Looper\.getMainLooper\(\)/);
+  assert.match(hostBridge, /activity\.runOnUiThread/);
+  assert.match(hostBridge, /CountDownLatch\(1\)/);
+  assert.match(hostBridge, /latch\.await\(COPY_TIMEOUT_MS, TimeUnit\.MILLISECONDS\)/);
+
+  const apkUpdater = readAndroidSrc("ApkUpdater.kt");
+  assert.match(apkUpdater, /private val webView: WebView/);
+  assert.match(apkUpdater, /Executors\.newSingleThreadExecutor/);
+  assert.match(apkUpdater, /worker\.execute/);
+  assert.match(apkUpdater, /worker\.shutdownNow\(\)/);
+  assert.match(apkUpdater, /webView\.post/);
+  assert.match(apkUpdater, /evaluateJavascript/);
+  const resumeBlock = apkUpdater.slice(
+    apkUpdater.indexOf("fun onHostResume()"),
+    apkUpdater.indexOf("fun destroy()"),
+  );
+  assert.ok(
+    resumeBlock.indexOf("savePendingApk(null)") !== -1 &&
+      resumeBlock.indexOf("savePendingApk(null)") < resumeBlock.indexOf("!canInstallPackages()"),
+    "onHostResume 应在检查未授权前清理 pending_apk_path",
+  );
 });

@@ -26,6 +26,7 @@ pub(super) struct ActivePrompt {
     pending_asks: HashMap<String, PendingAsk>,
     ignored_hooks: HashSet<String>,
     started_tools: HashSet<String>,
+    completed_tools: HashSet<String>,
     error_frame: Option<ErrorPayload>,
 }
 
@@ -42,6 +43,7 @@ impl ActivePrompt {
             pending_asks: HashMap::new(),
             ignored_hooks: HashSet::new(),
             started_tools: HashSet::new(),
+            completed_tools: HashSet::new(),
             error_frame: None,
         }
     }
@@ -63,6 +65,9 @@ impl ActivePrompt {
         let call_id = update.get("toolCallId").and_then(Value::as_str);
         match (update.get("sessionUpdate").and_then(Value::as_str), call_id) {
             (Some("tool_call"), Some(id)) => {
+                if self.completed_tools.contains(id) {
+                    return;
+                }
                 if is_hook_tool(update) {
                     self.ignored_hooks.insert(id.to_owned());
                     return;
@@ -100,7 +105,10 @@ impl ActivePrompt {
                     Some("completed" | "failed" | "cancelled" | "error")
                 ) =>
             {
-                if id.is_some_and(|id| self.ignored_hooks.remove(id)) {
+                if let Some(id) = id
+                    && (!self.completed_tools.insert(id.to_owned())
+                        || self.ignored_hooks.remove(id))
+                {
                     return;
                 }
                 already_started = id.is_some_and(|id| self.started_tools.remove(id));
@@ -254,5 +262,29 @@ mod tests {
             Some(DriverEvent::ToolStarted { call_id, .. }) if call_id == "call-1"
         ));
         assert!(second.is_none());
+    }
+
+    #[tokio::test]
+    async fn duplicate_terminal_update_cannot_flush_error_or_resurrect_tool() {
+        let (io, _peer) = tokio::io::duplex(1024);
+        let (r, w) = tokio::io::split(io);
+        let (ch, raw) = NdjsonChannel::from_streams(w, r);
+        let (rpc, _inbound) = JsonRpcClient::new(ch, raw);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut prompt = ActivePrompt::new(Arc::new(rpc), "s1".into(), tx);
+        let done = json!({"update":{"sessionUpdate":"tool_call_update", "toolCallId":"x", "status":"completed"}});
+        prompt.update(&DummyAdapter, &done).await;
+        assert!(matches!(rx.try_recv(), Ok(DriverEvent::ToolStarted { .. })));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DriverEvent::ToolFinished { .. })
+        ));
+        prompt.error_frame = Some(ErrorPayload::new(
+            mesh_protocol::ErrorCode::TurnFailed,
+            "异常尾帧",
+        ));
+        prompt.update(&DummyAdapter, &done).await;
+        assert!(rx.try_recv().is_err());
+        assert_eq!(prompt.finish().expect("应保留错误").detail, "异常尾帧");
     }
 }

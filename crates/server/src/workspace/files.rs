@@ -60,7 +60,7 @@ async fn resolve_jailed_path(
     let canon_root = tokio::fs::canonicalize(root)
         .await
         .map_err(|err| WorkspaceError::NotFound(format!("{}: {err}", display_path(root))))?;
-    let rel = rel_path.unwrap_or("").trim().trim_start_matches('/');
+    let rel = rel_path.unwrap_or("").trim_start_matches('/');
     if rel.is_empty() {
         return Ok((canon_root.clone(), canon_root));
     }
@@ -94,7 +94,7 @@ async fn resolve_jailed_path(
 #[async_trait]
 impl FileSystem for LocalFileSystem {
     async fn list_dirs(&self, path: Option<&str>) -> Result<DirListing, WorkspaceError> {
-        let raw = match path.map(str::trim).filter(|s| !s.is_empty()) {
+        let raw = match path.filter(|s| !s.is_empty()) {
             Some(value) if value == "~" || value.starts_with("~/") || value.starts_with("~\\") => {
                 external_files::expand_tilde_path(value)?
             }
@@ -417,6 +417,29 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(by_content.len(), 1);
         assert_eq!(by_content[0].line, Some(2));
+
+        let spaced = root.join(" 含空格 ");
+        tokio::fs::create_dir(&spaced)
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::fs::write(spaced.join(" 图.svg"), "<svg/>")
+            .await
+            .map_err(|e| e.to_string())?;
+        let entries = fs
+            .list_files(&root, Some(" 含空格 "))
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(entries[0].path, " 含空格 / 图.svg");
+        let svg_path = tokio::fs::canonicalize(spaced.join(" 图.svg"))
+            .await
+            .map_err(|e| e.to_string())?;
+        let svg = fs
+            .read_external_file(&svg_path)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(svg.content, "<svg/>");
+        assert_eq!(svg.mime_type.as_deref(), Some("image/svg+xml"));
+        assert!(svg.data_base64.is_none());
 
         // PDF 按二进制 Base64 预览返回 application/pdf
         tokio::fs::write(root.join("paper.pdf"), b"%PDF-1.7\n")

@@ -12,8 +12,13 @@ use nix::{
 
 /// 先对独立进程组请求退出，超时才强制结束。另建进程组的后代由快照单独处理。
 pub async fn terminate(child: &mut Child) {
+    terminate_with_turn(child, None).await;
+}
+
+/// 停机会话时把本轮已验证的脱离工具合入整树快照，终止根进程后再统一复核身份。
+pub async fn terminate_with_turn(child: &mut Child, before: Option<&Children>) {
     if let Some(pid) = child.id().filter(|p| *p > 1 && *p <= i32::MAX as u32) {
-        let mut children = Children::capture(Some(pid)).await;
+        let mut children = Children::for_shutdown(pid, before).await;
         let group = Pid::from_raw(pid as i32);
         let _ = killpg(group, Signal::SIGTERM);
         let exited = timeout(Duration::from_millis(400), child.wait())
@@ -22,7 +27,7 @@ pub async fn terminate(child: &mut Child) {
         if !exited {
             match children.as_mut() {
                 Some(captured) => captured.refresh().await,
-                None => children = Children::capture(Some(pid)).await,
+                None => children = Children::for_shutdown(pid, before).await,
             }
         }
         let _ = killpg(group, Signal::SIGKILL);
@@ -201,6 +206,27 @@ mod snapshot {
             Self::from_snapshot(pid?, std::process::id(), &processes().await?)
         }
 
+        pub(super) async fn for_shutdown(pid: u32, before: Option<&Self>) -> Option<Self> {
+            Self::shutdown_snapshot(pid, std::process::id(), &processes().await?, before)
+        }
+
+        fn shutdown_snapshot(
+            pid: u32,
+            owner: u32,
+            all: &Processes,
+            before: Option<&Self>,
+        ) -> Option<Self> {
+            let mut tree = Self::from_snapshot(pid, owner, all)?;
+            // 整树停机也要回收基线常驻进程，不能直接用仅含本轮增量的快照替换它。
+            if let Some(before) = before
+                && before.root == tree.root
+                && let Some(turn) = before.since_snapshot(owner, all)
+            {
+                tree.members.extend(turn.members);
+            }
+            Some(tree)
+        }
+
         /// 同一基线上多次观察取并集，保留已脱离但身份仍匹配的本轮后代。
         pub async fn since(&self) -> Option<Self> {
             self.since_snapshot(std::process::id(), &processes().await?)
@@ -302,6 +328,24 @@ mod snapshot {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn shutdown_reaps_verified_detached_tools_and_residents_but_not_reused_pids() {
+            let start = parse("100 10 100 cli\n101 100 101 resident");
+            let before = Children::from_snapshot(100, 10, &start).expect("轮次基线");
+            let observed = parse(
+                "100 10 100 cli\n101 100 101 resident\n102 100 102 tool\n103 100 103 tool\n104 100 104 tool",
+            );
+            before.since_snapshot(10, &observed).expect("工具启动");
+            let stop = parse(
+                "100 10 100 cli\n101 100 101 resident\n102 1 102 tool\n103 1 103 reused\n104 10 104 tool",
+            );
+            let tree =
+                Children::shutdown_snapshot(100, 10, &stop, Some(&before)).expect("停机前快照");
+            let after =
+                parse("101 1 101 resident\n102 1 102 tool\n103 1 103 reused\n104 1 104 tool");
+            assert_eq!(tree.reap_plan(10, &after), vec![101, 102]);
+        }
+
         #[test]
         fn observed_orphans_must_keep_their_identity_and_turn() {
             let baseline = parse("100 10 100 cli\n101 100 100 resident");

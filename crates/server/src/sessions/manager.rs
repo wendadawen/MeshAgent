@@ -29,6 +29,8 @@ const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// 会话历史单页默认拉取事件上限，保证长会话首屏秒开，支持向前翻页补齐更早历史。
 const DEFAULT_HISTORY_PAGE_LIMIT: u32 = 300;
 const MAX_HISTORY_PAGE_LIMIT: u32 = 2000;
+/// 为会话元数据、队列和协议封装预留帧空间。
+const HISTORY_PAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// 会话详情：元数据、当前页历史事件、是否还有更早历史、内存队列与待处理审批/提问。
 #[derive(Debug, Clone)]
@@ -249,6 +251,7 @@ impl SessionManager {
                 align_page_to_boundary(&mut raw);
             }
         }
+        has_more |= trim_history_bytes(&mut raw, HISTORY_PAGE_BYTES)?;
         let stats = telemetry_events.map(|events| {
             let page_last_seq = raw.last().map_or(0, |e| e.seq);
             telemetry::build_session_stats(&events, page_last_seq)
@@ -381,32 +384,25 @@ impl SessionManager {
         &self,
         session_id: &str,
         queue_id: &str,
-    ) -> Result<(), SessionError> {
+    ) -> Result<QueuedMessage, SessionError> {
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
-        let (found, session_id, queue) = {
+        let (removed, queue) = {
             let mut state = live.inner.lock().await;
-            let before = state.queue.len();
-            state.queue.retain(|item| item.id != queue_id);
-            (
-                state.queue.len() != before,
-                state.session.id.clone(),
-                live::queue_snapshot(&state.queue),
-            )
+            let removed = state.take_queued(queue_id)?;
+            if state.queue.is_empty() {
+                state.hold_queue = false;
+            }
+            (removed, live::queue_snapshot(&state.queue))
         };
-        if !found {
-            return Err(SessionError::NotFound(format!(
-                "队列消息不存在: {queue_id}"
-            )));
-        }
         engine::publish(
             &self.engine,
-            Some(&session_id),
+            Some(session_id),
             Event::QueueUpdated { queue },
         )
         .await?;
-        Ok(())
+        Ok(removed)
     }
 
     /// 扫描并休眠超过指定空闲时长的常驻驱动，运行中或待审批会话不会被回收。
@@ -483,6 +479,36 @@ pub(super) async fn sweep_idle(
         }
     }
     reaped
+}
+
+/// 直接统计 JSON 编码字节，不为内联图片再分配一份缓冲。至少保留最新事件以便游标推进。
+fn trim_history_bytes(
+    events: &mut Vec<EventEnvelope>,
+    budget: usize,
+) -> Result<bool, SessionError> {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut bytes = Counter(2); // 数组方括号
+    for (idx, event) in events.iter().enumerate().rev() {
+        let newest = idx + 1 == events.len();
+        bytes.0 += usize::from(!newest);
+        serde_json::to_writer(&mut bytes, event)
+            .map_err(|err| SessionError::Storage(format!("历史事件编码失败：{err}")))?;
+        if bytes.0 > budget {
+            let cut = idx + usize::from(!newest);
+            events.drain(..cut);
+            return Ok(cut > 0);
+        }
+    }
+    Ok(false)
 }
 
 /// 若分页左端正好切在某回合中间，向后对齐到首个完整消息/回合边界，避免出现半截回合。

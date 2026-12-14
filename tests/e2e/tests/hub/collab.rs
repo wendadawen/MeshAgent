@@ -94,6 +94,14 @@ async fn wait_delta(rx: &mut broadcast::Receiver<HubEvent>, sid: &str) -> Result
     Ok(())
 }
 
+async fn wait_started(rx: &mut broadcast::Receiver<HubEvent>, sid: &str) -> Result<(), String> {
+    wait_for_event(rx, EVENT_TIMEOUT, |e| {
+        e.session_id.as_deref() == Some(sid) && matches!(e.event, Event::TurnStarted { .. })
+    })
+    .await?;
+    Ok(())
+}
+
 async fn wait_finished(
     rx: &mut broadcast::Receiver<HubEvent>,
     sid: &str,
@@ -315,10 +323,10 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
     );
 
     // 3. 停止全部：父空闲但直属子忙时可打断直属子，且不影响无关独立会话。
-    for sid in [&other_parent, &child_stay] {
-        send_msg(&pool, hub, sid, "[slow] 持续任务").await?;
-        wait_delta(&mut events, sid).await?;
-    }
+    send_msg(&pool, hub, &other_parent, "[slow] 持续任务").await?;
+    wait_delta(&mut events, &other_parent).await?;
+    send_msg(&pool, hub, &child_stay, "[slow] 持续任务").await?;
+    wait_started(&mut events, &child_stay).await?;
     assert_eq!(
         rpc(
             &pool,
@@ -433,7 +441,7 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
     .await;
 
     send_msg(&peer_pool, peer_hub, &ask_of_auto, "[slow] 协作子运行中").await?;
-    wait_delta(&mut first_events, &ask_of_auto).await?;
+    wait_started(&mut first_events, &ask_of_auto).await?;
     send_msg(&peer_pool, peer_hub, &auto_p, "[slow] 自动父运行中").await?;
     wait_delta(&mut first_events, &auto_p).await?;
     let mut child_events = first_pool.subscribe();

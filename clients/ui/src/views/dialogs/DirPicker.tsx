@@ -17,6 +17,8 @@ export function DirPicker(props: {
   onChange: (dir: string | null) => void;
 }) {
   const { onChange, selected } = props;
+  const hubId = useMesh((s) => s.hubId);
+  const connected = useMesh((s) => s.connection.state === "connected");
   const [listing, setListing] = useState<DirListing | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
@@ -31,14 +33,25 @@ export function DirPicker(props: {
   );
 
   const reqIdRef = useRef(0);
+  const lastPathRef = useRef<string | null>(props.initial);
+  const didInitRef = useRef(false);
+  const prevScopeRef = useRef({ hubId, initial: props.initial });
+  const listingRef = useRef<DirListing | null>(listing);
+  listingRef.current = listing;
+  const errorRef = useRef<string | null>(error);
+  errorRef.current = error;
+  const connectedRef = useRef(connected);
+  connectedRef.current = connected;
 
   const enter = useCallback(
     async function load(path: string | null, initial = false): Promise<void> {
+      lastPathRef.current = path;
       const reqId = ++reqIdRef.current;
       // 切换中、加载失败或退回主目录时，不能沿用上一次的项目。
       onChange(null);
       setFilter("");
       setError(null);
+      if (!connectedRef.current) return;
       try {
         const next = await listDirs(path);
         if (reqId !== reqIdRef.current) return;
@@ -56,11 +69,39 @@ export function DirPicker(props: {
   );
 
   useEffect(() => {
-    void enter(props.initial, true);
-    return () => {
+    const scopeChanged =
+      !didInitRef.current ||
+      prevScopeRef.current.hubId !== hubId ||
+      prevScopeRef.current.initial !== props.initial;
+    didInitRef.current = true;
+    prevScopeRef.current = { hubId, initial: props.initial };
+    if (scopeChanged) {
       reqIdRef.current += 1;
-    };
-  }, [enter, props.initial]);
+      lastPathRef.current = props.initial;
+      setListing(null);
+      setError(null);
+      if (connected) {
+        void enter(props.initial, true);
+      } else {
+        onChange(null);
+      }
+      return;
+    }
+    if (!connected) {
+      reqIdRef.current += 1;
+      return;
+    }
+    if (!listingRef.current || errorRef.current !== null) {
+      void enter(lastPathRef.current, lastPathRef.current === props.initial);
+    }
+  }, [enter, hubId, props.initial, connected, onChange]);
+
+  useEffect(
+    () => () => {
+      reqIdRef.current += 1;
+    },
+    [],
+  );
 
   const crumbs = useMemo(() => {
     if (!listing) return [];
@@ -176,7 +217,22 @@ export function DirPicker(props: {
           }
         />
         <div className={styles.fsList}>
-          {error ? <div className={styles.fsEmpty}>{error}</div> : null}
+          {!connected && !listing ? (
+            <div className={styles.fsEmpty}>正在连接 Hub，连接后自动加载目录…</div>
+          ) : error ? (
+            <div className={styles.fsError} role="alert">
+              <span>{error}</span>
+              <Button
+                size="xs"
+                disabled={!connected}
+                onClick={() =>
+                  void enter(lastPathRef.current, lastPathRef.current === props.initial)
+                }
+              >
+                重试
+              </Button>
+            </div>
+          ) : null}
           {listing && listing.entries.length === 0 ? (
             <div className={styles.fsEmpty}>无子目录</div>
           ) : listing && visibleEntries.length === 0 ? (
@@ -203,11 +259,13 @@ export function DirPicker(props: {
             </>
           ) : (
             <span title={listing?.selection_error}>
-              {listing?.selection_error
-                ? "此目录只能浏览，请选择其他目录"
-                : listing || error
-                  ? "请选择项目目录，或选择「无项目」"
-                  : "读取中…"}
+              {!connected && !listing
+                ? "等待连接 Hub…"
+                : listing?.selection_error
+                  ? "此目录只能浏览，请选择其他目录"
+                  : listing || error
+                    ? "请选择项目目录，或选择「无项目」"
+                    : "读取中…"}
             </span>
           )}
         </div>

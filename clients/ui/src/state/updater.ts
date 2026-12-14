@@ -29,6 +29,9 @@ const DEFAULT_CONFIG: UpdateConfig = {
 let activeBridge: ClientBridge | null = null;
 let silentCheckRunning = false;
 let checkSeq = 0;
+let configSeq = 0;
+let appliedConfigSeq = 0;
+let configQueue: Promise<void> = Promise.resolve();
 
 export const useUpdater = create<UpdaterStore>(() => ({
   supported: false,
@@ -49,13 +52,21 @@ export function onUpdateEvent(update: UpdateState) {
 export async function initUpdater(bridge: ClientBridge) {
   activeBridge = bridge;
   const seq = (checkSeq += 1);
+  const initCfgSeq = (configSeq += 1);
+  appliedConfigSeq = 0;
+  configQueue = Promise.resolve();
   silentCheckRunning = false;
   const supported = bridge.capabilities.canAutoUpdate;
   useUpdater.setState({ supported });
   try {
     const [state, config] = await Promise.all([bridge.getUpdateState(), bridge.getUpdateConfig()]);
     if (activeBridge !== bridge || seq !== checkSeq) return;
-    useUpdater.setState({ state, config });
+    if (initCfgSeq >= appliedConfigSeq && initCfgSeq === configSeq) {
+      appliedConfigSeq = initCfgSeq;
+      useUpdater.setState({ state, config });
+    } else {
+      useUpdater.setState({ state });
+    }
     if (supported && config.autoCheck) {
       silentCheckRunning = true;
       try {
@@ -102,20 +113,33 @@ export async function installUpdate() {
   }
 }
 
-export async function saveUpdateConfig(patch: Partial<SetUpdateConfigInput>) {
-  if (!activeBridge) return;
-  const cur = useUpdater.getState().config;
-  const input: SetUpdateConfigInput = {
-    mode: patch.mode ?? cur.mode,
-    customUrl: patch.customUrl ?? cur.customUrl,
-    autoCheck: patch.autoCheck ?? cur.autoCheck,
-  };
-  try {
-    const config = await activeBridge.setUpdateConfig(input);
-    useUpdater.setState({ config });
-  } catch (err) {
-    reportError(err);
-  }
+export function saveUpdateConfig(patch: Partial<SetUpdateConfigInput>): Promise<void> {
+  const bridge = activeBridge;
+  if (!bridge) return Promise.resolve();
+  const mySeq = (configSeq += 1);
+  const runTask = configQueue.then(async () => {
+    if (activeBridge !== bridge) return;
+    const cur = useUpdater.getState().config;
+    const input: SetUpdateConfigInput = {
+      mode: patch.mode ?? cur.mode,
+      customUrl: patch.customUrl ?? cur.customUrl,
+      autoCheck: patch.autoCheck ?? cur.autoCheck,
+    };
+    try {
+      const config = await bridge.setUpdateConfig(input);
+      if (activeBridge === bridge && mySeq >= appliedConfigSeq) {
+        appliedConfigSeq = mySeq;
+        useUpdater.setState({ config });
+      }
+    } catch (err) {
+      if (activeBridge === bridge) reportError(err);
+    }
+  });
+  configQueue = runTask.then(
+    () => undefined,
+    () => undefined,
+  );
+  return runTask;
 }
 
 export function dismissUpdateBanner(version: string) {

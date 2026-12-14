@@ -1,0 +1,368 @@
+// 弹窗与设置页修复专项单测：DirPicker 断线自动恢复与重试、AddHubDialog 防重入、AgentDetail 就绪门控与切 Hub 清草稿、NetworkPage 脱敏清草稿、MorePages parseShellArgs 与保存锁、ServerLogModal 与 ProcessCard。
+
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { makeSession, PROVIDERS } from "../src/bridge/mockData";
+import * as hubActions from "../src/state/hubActions";
+import { useMesh } from "../src/state/store";
+import * as ui from "../src/state/ui";
+import * as workspace from "../src/state/workspace";
+import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
+import { DirPicker } from "../src/views/dialogs/DirPicker";
+import { AgentDetail } from "../src/views/settings/AgentPages";
+import { HubServicePage, NetworkPage } from "../src/views/settings/HubPages";
+import { formatShellArgs, McpPage, parseShellArgs } from "../src/views/settings/MorePages";
+import { ProcessCard } from "../src/views/settings/ProcessCard";
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const makeConnected = (hubId: string) => ({
+  state: "connected" as const,
+  server: {
+    node_id: hubId,
+    name: `Hub ${hubId}`,
+    version: "0.7.2",
+    platform: "macos",
+    data_dir: "/tmp",
+    log_path: "/tmp/hub.log",
+  },
+  latestSeq: 1,
+  latencyMs: 5,
+  via: "lan" as const,
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe("P1-D7a & P1-D7b: DirPicker 断线等待重连与 AddHubDialog 防重入", () => {
+  it("DirPicker 离线时暂缓请求并展示等待连接，连上后自动加载且报错支持手动重试", async () => {
+    useMesh.setState({
+      hubId: "h1",
+      connection: { state: "disconnected", reason: null },
+      sessions: [],
+    });
+    const listSpy = vi
+      .spyOn(hubActions, "listDirs")
+      .mockRejectedValueOnce({ code: "timeout", detail: "" })
+      .mockResolvedValueOnce({
+        type: "dirs",
+        current: "/Users/me",
+        parent: "/Users",
+        entries: [{ name: "Projects", path: "/Users/me/Projects" }],
+      });
+
+    render(<DirPicker initial={null} selected={null} onChange={() => {}} />);
+    expect(screen.getByText(/正在连接 Hub/)).toBeTruthy();
+    expect(listSpy).not.toHaveBeenCalled();
+
+    // Hub 连接后自动发起加载（首次模拟超时报错）
+    act(() => {
+      useMesh.setState({ connection: makeConnected("h1") });
+    });
+    await screen.findByText("请求超时");
+    expect(listSpy).toHaveBeenCalledTimes(1);
+
+    // 点击重试按钮后加载成功
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await screen.findByText("Projects");
+    expect(listSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("AddHubDialog 回车双击仅提交一次配对码并禁用输入框，卸载后不误关弹窗", async () => {
+    const gate = deferred<boolean>();
+    const addSpy = vi.spyOn(hubActions, "addHub").mockImplementation(() => gate.promise);
+    const closeSpy = vi.spyOn(ui, "closeDialog");
+
+    const { unmount } = render(<AddHubDialog />);
+    const input = screen.getByPlaceholderText("输入 ma1-… 配对码") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "ma1-test-code" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(addSpy).toHaveBeenCalledTimes(1);
+    expect(input.disabled).toBe(true);
+
+    unmount();
+    await act(async () => {
+      gate.resolve(true);
+      await Promise.resolve();
+    });
+    expect(closeSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("P1-D8a & P1-D8b: AgentDetail 就绪门控与 NetworkPage 脱敏清草稿", () => {
+  it("AgentDetail 在 idleMinutes=null 时禁用模型与压缩编辑，切 Hub 或切厂商清空未保存草稿", () => {
+    useMesh.setState({
+      hubId: "h1",
+      connection: makeConnected("h1"),
+      idleMinutes: null,
+      providers: PROVIDERS,
+      enabledModels: {},
+      autoCompact: {},
+    });
+
+    const { rerender } = render(<AgentDetail kind="claude" onBack={() => {}} />);
+    const clearBtn = screen.getByRole("button", { name: "清空" }) as HTMLButtonElement;
+    const compactInput = screen.getByPlaceholderText(/85%/) as HTMLInputElement;
+    expect(clearBtn.disabled).toBe(true);
+    expect(compactInput.disabled).toBe(true);
+
+    // 设置就绪后允许编辑，输入未保存草稿再切到同样默认空值的 h2
+    act(() => {
+      useMesh.setState({ idleMinutes: 30 });
+    });
+    expect(compactInput.disabled).toBe(false);
+    fireEvent.change(compactInput, { target: { value: "77%" } });
+    expect(compactInput.value).toBe("77%");
+
+    act(() => {
+      useMesh.setState({ hubId: "h2", connection: makeConnected("h2"), autoCompact: {} });
+    });
+    expect(compactInput.value).toBe("");
+
+    // 切厂商同样重置草稿
+    fireEvent.change(compactInput, { target: { value: "66%" } });
+    rerender(<AgentDetail kind="codex" onBack={() => {}} />);
+    const codexInput = screen.getByPlaceholderText(/900K/) as HTMLInputElement;
+    expect(codexInput.value).toBe("");
+  });
+
+  it("NetworkPage 保存含 ?token= 的同域名中继后清空明文并重置脏态，切 Hub 清空草稿", async () => {
+    const saveGate = deferred<boolean>();
+    const updateSpy = vi
+      .spyOn(hubActions, "updateHubSettings")
+      .mockImplementation(() => saveGate.promise);
+
+    useMesh.setState({
+      hubId: "h1",
+      hubs: [
+        {
+          hubId: "h1",
+          name: "Hub 1",
+          lanUrls: ["ws://127.0.0.1:39771/ws"],
+          relayUrl: "wss://relay.example.com",
+          networkMode: "auto",
+        },
+        {
+          hubId: "h2",
+          name: "Hub 2",
+          lanUrls: ["ws://127.0.0.1:39772/ws"],
+          relayUrl: null,
+          networkMode: "auto",
+        },
+      ],
+      connection: makeConnected("h1"),
+      relayUrl: "wss://relay.example.com",
+    });
+
+    render(<NetworkPage />);
+    const input = screen.getByPlaceholderText("wss://relay.example.com") as HTMLInputElement;
+    const saveBtn = screen.getByRole("button", { name: "保存" }) as HTMLButtonElement;
+    fireEvent.change(input, { target: { value: "wss://relay.example.com?token=secret123" } });
+    fireEvent.click(saveBtn);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(input.disabled).toBe(true);
+
+    // 后端返回脱敏后的同域 URL，应主动清空输入框里的 ?token= 并复位脏态
+    await act(async () => {
+      saveGate.resolve(true);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(input.value).toBe("wss://relay.example.com"));
+    expect(saveBtn.disabled).toBe(true);
+
+    // 切 Hub 即使两端 savedRelay 均为 "" 也清空旧草稿
+    act(() => {
+      useMesh.setState({ relayUrl: null });
+    });
+    fireEvent.change(input, { target: { value: "wss://draft-only.example.com" } });
+    act(() => {
+      useMesh.setState({ hubId: "h2", connection: makeConnected("h2"), relayUrl: null });
+    });
+    expect(input.value).toBe("");
+  });
+});
+
+describe("P2-19: parseShellArgs、McpPage、ServerLogModal 与 ProcessCard", () => {
+  it('parseShellArgs 双引号内仅转义 \\" 与 \\\\，保留 Windows 路径和正则并与 formatShellArgs 对称', () => {
+    expect(parseShellArgs('"C:\\Users\\demo\\app" "\\d+" "a \\"b\\" c" "end\\\\"')).toEqual({
+      args: ["C:\\Users\\demo\\app", "\\d+", 'a "b" c', "end\\"],
+      error: null,
+    });
+    const roundTrip = ["C:\\Program Files\\Tool\\run.exe", "\\d+\\.\\w+", 'say "hi"'];
+    expect(parseShellArgs(formatShellArgs(roundTrip))).toEqual({ args: roundTrip, error: null });
+  });
+
+  it("McpPage 保存期间锁定表单与编辑按钮，切 Hub 复位删除二次确认", async () => {
+    const saveGate = deferred<boolean>();
+    vi.spyOn(hubActions, "loadExternalMcps").mockResolvedValue(undefined);
+    vi.spyOn(hubActions, "saveExternalMcp").mockImplementation(() => saveGate.promise);
+
+    useMesh.setState({
+      hubId: "h1",
+      connection: makeConnected("h1"),
+      idleMinutes: 30,
+      externalMcps: [{ name: "fs", command: "npx", args: ["-y", "mcp-fs"], env: [] }],
+    });
+
+    render(<McpPage />);
+    // 先触发一次删除进入确认态，切 Hub 后应复位
+    fireEvent.click(screen.getByRole("button", { name: "删除" }));
+    expect(screen.getByRole("button", { name: "确认删除" })).toBeTruthy();
+    act(() => {
+      useMesh.setState({ hubId: "h2", connection: makeConnected("h2") });
+    });
+    expect(screen.queryByRole("button", { name: "确认删除" })).toBeNull();
+
+    // 保存期间锁定表单与行内编辑按钮
+    const nameInput = screen.getByPlaceholderText("名称") as HTMLInputElement;
+    const cmdInput = screen.getByPlaceholderText("命令") as HTMLInputElement;
+    const editBtn = screen.getByRole("button", { name: "编辑" }) as HTMLButtonElement;
+    fireEvent.change(nameInput, { target: { value: "demo" } });
+    fireEvent.change(cmdInput, { target: { value: "node" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(nameInput.disabled).toBe(true);
+    expect(cmdInput.disabled).toBe(true);
+    expect(editBtn.disabled).toBe(true);
+
+    await act(async () => {
+      saveGate.resolve(true);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(nameInput.disabled).toBe(false));
+  });
+
+  it("ServerLogModal 在 hubId/online 变化时自动关闭并屏蔽旧 Hub 延迟错误", async () => {
+    const logGate = deferred<{
+      path: string;
+      content: string;
+      truncated: boolean;
+      size_bytes: number;
+    }>();
+    vi.spyOn(workspace, "readServerLog").mockImplementation(() => logGate.promise);
+    vi.spyOn(hubActions, "refreshProcesses").mockResolvedValue(undefined);
+
+    useMesh.setState({
+      hubId: "h1",
+      hubName: "Hub 1",
+      hubs: [
+        {
+          hubId: "h1",
+          name: "Hub 1",
+          lanUrls: ["ws://127.0.0.1:39771/ws"],
+          relayUrl: null,
+          networkMode: "auto",
+        },
+      ],
+      connection: makeConnected("h1"),
+      idleMinutes: 30,
+      processes: [],
+      sessions: [],
+      toasts: [],
+    });
+
+    render(<HubServicePage />);
+    fireEvent.click(screen.getByRole("button", { name: "查看" }));
+    expect(screen.getByRole("dialog", { name: "Hub 服务日志" })).toBeTruthy();
+
+    // 切 Hub 时弹窗立即关闭
+    act(() => {
+      useMesh.setState({ hubId: "h2", connection: makeConnected("h2") });
+    });
+    expect(screen.queryByRole("dialog", { name: "Hub 服务日志" })).toBeNull();
+
+    // 旧 Hub 的延迟报错不得弹 toast
+    await act(async () => {
+      logGate.reject({ code: "workspace", detail: "stale hub error" });
+      await Promise.resolve();
+    });
+    expect(useMesh.getState().toasts).toHaveLength(0);
+  });
+
+  it("ProcessCard 用 Set 独立维护多行并发休眠忙态，互不覆盖解锁", async () => {
+    vi.spyOn(hubActions, "refreshProcesses").mockResolvedValue(undefined);
+    const gateA = deferred<void>();
+    const gateB = deferred<void>();
+    vi.spyOn(hubActions, "sleepSession").mockImplementation((id) =>
+      id === "p-a" ? gateA.promise : gateB.promise,
+    );
+
+    const base = makeSession({
+      id: "p-a",
+      title: "会话 A",
+      provider: "codex",
+      model: "gpt-5.6-sol",
+    });
+    useMesh.setState({
+      hubId: "h1",
+      connection: makeConnected("h1"),
+      idleMinutes: 30,
+      sessions: [base, { ...base, id: "p-b", title: "会话 B" }],
+      processes: [
+        {
+          session_id: "p-a",
+          session_title: "会话 A",
+          provider: "codex",
+          model: "gpt-5.6-sol",
+          pid: 101,
+          memory_bytes: 1024,
+          status: "idle",
+          started_at: Date.now(),
+          last_active_at: Date.now(),
+        },
+        {
+          session_id: "p-b",
+          session_title: "会话 B",
+          provider: "codex",
+          model: "gpt-5.6-sol",
+          pid: 102,
+          memory_bytes: 2048,
+          status: "idle",
+          started_at: Date.now(),
+          last_active_at: Date.now(),
+        },
+      ],
+    });
+
+    render(<ProcessCard online />);
+    const sleepButtons = screen.getAllByRole("button", { name: "休眠" }) as HTMLButtonElement[];
+    const btnA = sleepButtons[0]!;
+    const btnB = sleepButtons[1]!;
+
+    fireEvent.click(btnA);
+    fireEvent.click(btnB);
+    expect(btnA.disabled).toBe(true);
+    expect(btnB.disabled).toBe(true);
+
+    // A 完成后 B 仍应保持禁用，直到 B 也完成
+    await act(async () => {
+      gateA.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(btnA.disabled).toBe(false));
+    expect(btnB.disabled).toBe(true);
+
+    await act(async () => {
+      gateB.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(btnB.disabled).toBe(false));
+  });
+});

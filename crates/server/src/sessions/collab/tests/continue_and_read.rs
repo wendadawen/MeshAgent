@@ -239,9 +239,9 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
             .await?
             .is_empty()
     );
-    h.manager
-        .cancel_queued_message(&parent_id, &qid.ok_or("缺少队列 ID")?)
-        .await?;
+    let qid = qid.ok_or("缺少队列 ID")?;
+    let removed = h.manager.cancel_queued_message(&parent_id, &qid).await?;
+    assert_eq!(removed.id, qid);
     assert!(h.store.set_auto_continue_paused(&parent_id, true).await?);
     assert!(
         h.manager

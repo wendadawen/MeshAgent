@@ -3,6 +3,7 @@
 mod continue_and_read;
 mod deferred_question;
 mod live;
+mod settle;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

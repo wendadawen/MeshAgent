@@ -51,19 +51,16 @@ export function installAndroidLocalApk(filePath: string): string | null {
   throw { code: "storage", detail: res };
 }
 
-/** 根据连接状态事件同步 Android 前台保活服务；仅当在线集合或展示文案真正变化时调用，避免每 20s 心跳重复拉起前台服务。 */
-export function createAndroidKeepAliveTracker(): (event: BridgeEvent) => void {
+export interface AndroidKeepAliveTracker {
+  onEvent(event: BridgeEvent): void;
+  removeHub(hubId: string): void;
+}
+
+/** 根据连接状态事件与主动断连/移除同步 Android 前台保活服务；仅当在线集合或展示文案真正变化时调用，避免每 20s 心跳重复拉起前台服务。 */
+export function createAndroidKeepAliveTracker(): AndroidKeepAliveTracker {
   const connectedHubs = new Map<string, string>();
   let lastNotice: string | null = null;
-  return (event: BridgeEvent) => {
-    if (event.kind !== "state_changed") return;
-    if (event.connection.state === "connected") {
-      connectedHubs.set(event.hubId, event.connection.server.name);
-    } else if (event.connection.state === "disconnected") {
-      connectedHubs.delete(event.hubId);
-    } else {
-      return;
-    }
+  const sync = () => {
     const host = win().MeshAndroidHost;
     if (!host?.startKeepAlive || !host.stopKeepAlive) return;
     if (connectedHubs.size === 0) {
@@ -79,6 +76,23 @@ export function createAndroidKeepAliveTracker(): (event: BridgeEvent) => void {
     if (text === lastNotice) return;
     lastNotice = text;
     host.startKeepAlive("MeshAgent", text);
+  };
+  return {
+    onEvent(event: BridgeEvent) {
+      if (event.kind !== "state_changed") return;
+      if (event.connection.state === "connected") {
+        connectedHubs.set(event.hubId, event.connection.server.name);
+      } else if (event.connection.state === "disconnected") {
+        connectedHubs.delete(event.hubId);
+      } else {
+        return;
+      }
+      sync();
+    },
+    removeHub(hubId: string) {
+      if (!connectedHubs.delete(hubId)) return;
+      sync();
+    },
   };
 }
 

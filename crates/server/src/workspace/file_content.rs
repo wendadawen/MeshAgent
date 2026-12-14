@@ -204,11 +204,6 @@ pub(super) async fn read_file_content(
             data_base64: None,
         });
     }
-    let svg_b64 = if preview_mime == Some("image/svg+xml") && !truncated {
-        Some(BASE64.encode(&buf))
-    } else {
-        None
-    };
     let content = String::from_utf8_lossy(&buf).into_owned();
     Ok(FileContent {
         path: display_path_str,
@@ -217,6 +212,6 @@ pub(super) async fn read_file_content(
         binary: false,
         size,
         mime_type: preview_mime.map(str::to_owned),
-        data_base64: svg_b64,
+        data_base64: None,
     })
 }

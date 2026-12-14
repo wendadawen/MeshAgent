@@ -23,8 +23,8 @@ use thiserror::Error;
 use tokio::sync::{Notify, oneshot};
 
 use crate::gateway::{GatewayConfig, GatewayDeps};
-use crate::sessions::SessionManager;
-use crate::storage::{SqliteStore, Store};
+use crate::sessions::{SessionError, SessionManager};
+use crate::storage::SqliteStore;
 use crate::team::TeamCoordinator;
 use crate::workspace::{
     BackgroundTaskManager, BgMcpServer, LocalFileSystem, LocalGitOps, WebCdpProxy,
@@ -68,6 +68,7 @@ pub struct ServerHandle {
     pub ws_url: String,
     pub pub_key: String,
     pub info: ServerInfo,
+    bg_shutdown: Arc<BackgroundTaskManager>,
     stop_request: Arc<Notify>,
     shutdown_notifiers: Vec<Arc<Notify>>,
     on_shutdown: Vec<Box<dyn FnOnce() + Send>>,
@@ -84,6 +85,7 @@ impl ServerHandle {
     }
 
     fn begin_shutdown(&mut self) {
+        self.bg_shutdown.begin_shutdown();
         for stop in self.shutdown_notifiers.drain(..) {
             stop.notify_waiters();
         }
@@ -104,14 +106,20 @@ impl ServerHandle {
     /// 通知后台服务停止，回收运行时凭据并安全清理属于本进程的服务发现文件。
     pub fn shutdown(mut self) {
         self.begin_shutdown();
+        self.bg_shutdown.drain_snapshot_writes();
         self.cleanup_discovery();
     }
 
     /// 异步等待监听关闭与全部常驻 Agent 子进程优雅回收（最多 4 秒）。
     pub async fn shutdown_async(mut self) {
         self.begin_shutdown();
-        if let Some(done) = self.done_rx.take() {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(4), done).await;
+        if let Some(done) = self.done_rx.take()
+            && !matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(4), done).await,
+                Ok(Ok(()))
+            )
+        {
+            self.bg_shutdown.drain_snapshot_writes();
         }
         self.cleanup_discovery();
     }
@@ -151,11 +159,16 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
     let sessions_for_wake = Arc::clone(&sessions);
     bg_tasks.set_wake_callback(Arc::new(move |notice| {
         let s = Arc::clone(&sessions_for_wake);
-        tokio::spawn(async move {
-            let _ = s
-                .send_system_message(&notice.session_id, notice.message)
-                .await;
-        });
+        Box::pin(async move {
+            match s.send_system_message(&notice.session_id, notice.message).await {
+                Ok(_) => Ok(()),
+                Err(SessionError::Archived | SessionError::NotFound(_)) => {
+                    tracing::info!(session_id = %notice.session_id, "会话已归档或不存在，结束后台任务唤醒投递");
+                    Ok(())
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        })
     }));
     let bg_mcp = BgMcpServer::start(Arc::clone(&bg_tasks), config.data_dir.clone())
         .await
@@ -208,32 +221,29 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
             fs,
             git,
             providers,
-            sessions,
+            sessions: Arc::clone(&sessions),
             ephemeral_tx,
             web_preview,
             bg_tasks: Arc::clone(&bg_tasks),
             bg_mcp: Arc::clone(&bg_mcp),
-            shutdown_notifiers: vec![
-                team.shutdown_handle(),
-                bg_mcp.shutdown_handle(),
-                web_proxy.shutdown_handle(),
-            ],
+            shutdown_notifiers: vec![team.shutdown_handle(), web_proxy.shutdown_handle()],
             on_shutdown: vec![
                 Box::new(move || team_cleanup.cleanup_all_tokens()),
                 Box::new(move || bg_cleanup.cleanup_all_tokens()),
             ],
         },
     )
-    .await?;
-    let active_sessions: Vec<String> = match store.list_sessions(false, None).await {
-        Ok(list) => list.into_iter().map(|s| s.id).collect(),
-        Err(err) => {
-            handle.shutdown();
-            return Err(ServerError::Storage(err.to_string()));
-        }
-    };
-    bg_tasks.restore(&active_sessions).await;
-    Ok(handle)
+    .await;
+    if handle.is_err() {
+        // 恢复期可能已启动驱动；监听失败同样必须停止它们，避免下一次启动与旧实例同时写盘。
+        team.shutdown_handle().notify_waiters();
+        web_proxy.shutdown_handle().notify_waiters();
+        bg_tasks.shutdown().await;
+        sessions.shutdown_all().await;
+        team.cleanup_all_tokens();
+        bg_mcp.cleanup_all_tokens();
+    }
+    handle
 }
 
 /// 供 `mesh-server mcp-bridge` 子命令调用的统一入口，避免 `main.rs` 直调 `team` 深层内部模块。

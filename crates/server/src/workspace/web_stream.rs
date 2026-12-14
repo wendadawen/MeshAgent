@@ -171,6 +171,8 @@ where
                 }
             }
             ctrl = ctrl_rx.recv() => {
+                // 断连时队列可能已满，Detach 入队失败后也要尽快停止，不能继续回放积压输入。
+                let ctrl = if ctrl_rx.is_closed() { None } else { ctrl };
                 match ctrl {
                     None | Some(CdpControl::Detach) => {
                         let _ = send_ws_timed(&mut sink, send_cmd(next_id, "Page.stopScreencast", json!({}))).await;

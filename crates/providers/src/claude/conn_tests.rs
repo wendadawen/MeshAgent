@@ -36,6 +36,7 @@ fn test_state(
             context_tier: None,
             effort: None,
             applied_effort: None,
+            applied_model: "sonnet".into(),
         }),
         permission: Mutex::new(permission),
         channel: ConnSlot::default(),
@@ -46,6 +47,7 @@ fn test_state(
         parser: Mutex::new(ClaudeTurnParser::new(ext)),
         quota_cache: Arc::new(ClaudeQuotaCache::default()),
         flags: TurnFlags::default(),
+        sent_turn: Mutex::new(0),
     });
     (state, rx)
 }
@@ -548,7 +550,13 @@ async fn handshake_failure_stays_isolated_and_reset_precedes_new_external_id() {
     )
     .await;
     state
-        .install_channel(Arc::clone(&ok_ch), ok_act_tx, None, Some("回退新建".into()))
+        .install_channel(
+            Arc::clone(&ok_ch),
+            ok_act_tx,
+            "sonnet",
+            None,
+            Some("回退新建".into()),
+        )
         .await
         .expect("安装新通道应成功");
 
@@ -581,3 +589,6 @@ async fn handshake_failure_stays_isolated_and_reset_precedes_new_external_id() {
     drop(ok_sw);
     wait_pump(ok_pump).await;
 }
+
+#[path = "lifecycle_tests.rs"]
+mod lifecycle_tests;

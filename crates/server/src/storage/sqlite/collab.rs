@@ -1,14 +1,11 @@
-//! 协作轮次持久化、处理回执、范围事件分页、父子查询与自动继续暂停标记。
+//! 协作轮次持久化、处理回执、父子查询与自动继续暂停标记。
 
 use std::collections::HashSet;
 
-use mesh_protocol::{CollabTurn, CollabTurnStatus, EventEnvelope, Session};
+use mesh_protocol::{CollabTurn, CollabTurnStatus, Session};
 use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
 
-use super::codec::{
-    EventRow, SESSION_COLS, SessionRow, as_i64, decode_envelopes, enum_token, opt_i64, opt_u64,
-    parse_enum, query_err,
-};
+use super::codec::{SESSION_COLS, SessionRow, enum_token, opt_i64, opt_u64, parse_enum, query_err};
 use crate::storage::traits::StoreError;
 
 const COLLAB_TURN_COLS: &str = "turn_id, parent_id, child_id, round, status, start_seq, end_seq, \
@@ -438,7 +435,7 @@ pub(super) async fn mark_turns_handled(
     Ok(updated)
 }
 
-/// 启动恢复：仅将遗留 `Running` 轮次闭合为 `Interrupted`，不触碰既有终态与 `handled_at`。
+/// 启动恢复：遗留运行轮次没有待父会话消费的产出，中断并标记已处理；既有终态不变。
 pub(super) async fn close_running_turns_on_restart(
     tx: &mut Transaction<'_, Sqlite>,
     now: i64,
@@ -459,7 +456,8 @@ pub(super) async fn close_running_turns_on_restart(
                      )
                  END
              ),
-             finished_at = COALESCE(finished_at, ?1)
+             finished_at = COALESCE(finished_at, ?1),
+             handled_at = COALESCE(handled_at, ?1)
          WHERE status = 'running'",
     )
     .bind(now)
@@ -513,40 +511,4 @@ pub(super) async fn close_and_handle_parent_turns(
     .map_err(query_err)?;
     tx.commit().await.map_err(query_err)?;
     Ok(())
-}
-
-pub(super) async fn list_events_range(
-    pool: &SqlitePool,
-    attachments_dir: Option<&std::path::Path>,
-    session_id: &str,
-    start_seq: Option<u64>,
-    end_seq: Option<u64>,
-    limit: u32,
-) -> Result<Vec<EventEnvelope>, StoreError> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    if let (Some(start), Some(end)) = (start_seq, end_seq)
-        && start > end
-    {
-        return Ok(Vec::new());
-    }
-    let start = as_i64(start_seq.unwrap_or(0), "start_seq")?;
-    let end = match end_seq {
-        Some(value) => as_i64(value, "end_seq")?,
-        None => i64::MAX,
-    };
-    let rows: Vec<EventRow> = sqlx::query_as(
-        "SELECT seq, ts, session_id, payload_json FROM events \
-         WHERE session_id = ? AND seq >= ? AND seq <= ? \
-         ORDER BY seq ASC LIMIT ?",
-    )
-    .bind(session_id)
-    .bind(start)
-    .bind(end)
-    .bind(i64::from(limit))
-    .fetch_all(pool)
-    .await
-    .map_err(query_err)?;
-    decode_envelopes(rows, attachments_dir)
 }

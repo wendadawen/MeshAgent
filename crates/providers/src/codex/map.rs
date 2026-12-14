@@ -259,16 +259,27 @@ pub(crate) fn parse_user_question(params: &Value) -> Option<ParsedQuestionSet> {
     parse_question_or_prompt(params, Some("answer"))
 }
 
+/// 完成帧对本条正文的补齐策略；只有仍在通道尾部的草稿允许被完整替换。
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TextCompletion {
+    Skip,
+    Fresh,
+    Streamed {
+        prefix: Option<String>,
+        tail_chars: Option<usize>,
+    },
+}
+
 /// 解析 Codex `item/completed` 中的 `agentMessage`（覆盖新版 `request_user_input_async` 与非流式正文回退）。
-pub(crate) fn map_agent_message_completed(
+pub(super) fn map_agent_message_completed(
     params: &Value,
-    already_streamed: bool,
+    completion: TextCompletion,
 ) -> Vec<DriverEvent> {
     let Some(item) = params.get("item") else {
         return Vec::new();
     };
     let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-    if !kind.eq_ignore_ascii_case("agentMessage") {
+    if completion == TextCompletion::Skip || !kind.eq_ignore_ascii_case("agentMessage") {
         return Vec::new();
     }
     if let Some(raw_questions) = item.get("questions").and_then(Value::as_array)
@@ -280,12 +291,29 @@ pub(crate) fn map_agent_message_completed(
             deferred: true,
         }];
     }
-    if already_streamed {
+    let Some(mut text) = extract_agent_message_text(item) else {
         return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let TextCompletion::Streamed { prefix, tail_chars } = completion {
+        if let Some(prefix) = prefix.as_deref()
+            && let Some(suffix) = text.strip_prefix(prefix)
+        {
+            text = suffix.to_owned();
+        } else if let Some(chars) = tail_chars {
+            out.push(DriverEvent::StreamRollback {
+                channel: mesh_protocol::StreamChannel::Text,
+                chars,
+            });
+        } else {
+            // 工具边界之后不能跨段回滚，也不能拼接不匹配的快照。
+            return out;
+        }
     }
-    extract_agent_message_text(item)
-        .map(|text| vec![DriverEvent::TextDelta { text }])
-        .unwrap_or_default()
+    if !text.is_empty() {
+        out.push(DriverEvent::TextDelta { text });
+    }
+    out
 }
 
 fn extract_agent_message_text(item: &Value) -> Option<String> {
@@ -413,7 +441,7 @@ mod tests {
                 "questions": [{ "title": "选哪个？", "options": ["A", "B"] }]
             }
         });
-        let events = map_agent_message_completed(&completed, false);
+        let events = map_agent_message_completed(&completed, TextCompletion::Fresh);
         assert!(matches!(
             events.as_slice(),
             [DriverEvent::QuestionRequested { items, deferred: true, .. }]
@@ -427,10 +455,19 @@ mod tests {
             }
         });
         assert!(matches!(
-            map_agent_message_completed(&plain, false).as_slice(),
+            map_agent_message_completed(&plain, TextCompletion::Fresh).as_slice(),
             [DriverEvent::TextDelta { text }] if text == "未流式直出文本"
         ));
-        assert!(map_agent_message_completed(&plain, true).is_empty());
+        assert!(
+            map_agent_message_completed(
+                &plain,
+                TextCompletion::Streamed {
+                    prefix: Some("未流式直出文本".into()),
+                    tail_chars: None
+                }
+            )
+            .is_empty()
+        );
     }
 
     #[test]

@@ -120,9 +120,16 @@ async fn real_chrome_background_click_scroll_and_playwright_proxy_isolation() ->
 
     // 2. 附着处于后台的 tab_a，验证 Page.bringToFront + 2x 无损帧 + 点击 + 滚动全真链路
     let vp = CdpViewport::from_request(420, 760, Some(2), Some(true));
-    web.cdp_attach("root-a", "root-a", "stream-a", &tab_a.ws_url, vp)
-        .await
-        .map_err(|e| e.to_string())?;
+    web.cdp_attach(
+        uuid::Uuid::nil(),
+        "root-a",
+        "root-a",
+        "stream-a",
+        &tab_a.ws_url,
+        vp,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     web.cdp_navigate(
         "stream-a",
         WebCdpNavAction::Goto {
@@ -415,7 +422,7 @@ async fn proxy_blocks_unowned_or_foreign_pages_and_verifies_opener_and_create_re
         let web_relay = web.clone();
         let relay = tokio::spawn(async move {
             let Ok((c_sock, _)) = c_listener.accept().await else { return };
-            let Ok(c_ws) = tokio_tungstenite::accept_async(c_sock).await else { return };
+            let Ok(c_ws) = tokio_tungstenite::accept_async(super::PrefixedStream::new(Vec::new(), c_sock)).await else { return };
             let Ok((u_ws, _)) =
                 tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{u_port}/devtools/browser/fake")).await
             else {

@@ -1,0 +1,201 @@
+use super::recovery_tests::{RecoveryHarness, snapshot_file};
+use super::store::{MAX_PERSISTED_LOG_BYTES, MAX_SNAPSHOT_BYTES};
+use super::tests::TestDir;
+use super::*;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+fn snapshot(dir: &TestDir) -> SessionSnapshot {
+    let bytes = std::fs::read(snapshot_file(dir.path(), "s1")).unwrap();
+    assert!(bytes.len() <= MAX_SNAPSHOT_BYTES);
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn shutdown(mgr: &BackgroundTaskManager) {
+    timeout(Duration::from_secs(3), mgr.shutdown())
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_then_sibling_commit_preserves_timer_across_first_new_submission() {
+    let data = TestDir::new("shutdown-late-commit");
+    let h = RecoveryHarness::open(data.path());
+    let timer = h
+        .mgr
+        .schedule_timer("s1", None, 3600, "重启后执行".into())
+        .await
+        .unwrap();
+    let timer_task = h.mgr.find_task("s1", &timer.id).await.unwrap();
+    // 不启动真实命令，精确控制命令的终态提交发生在定时器驱动退出之后。
+    let (cmd, _rx) = ManagedTask::new(BgTaskKind::Command, None, "命令".into(), None, None);
+    let (_, gate) = h
+        .mgr
+        .persist_and_insert("s1", cmd.clone(), true)
+        .await
+        .unwrap();
+    h.mgr.shutdown_handle().notify_waiters();
+    timeout(Duration::from_secs(2), timer_task.cancel.closed())
+        .await
+        .unwrap();
+    assert_eq!(timer_task.snapshot().status, BgTaskStatus::Stopped);
+    h.mgr
+        .finish_and_notify(
+            "s1",
+            &cmd,
+            &gate,
+            BgTaskStatus::Completed,
+            Some(0),
+            true,
+            None::<fn(i64) -> String>,
+        )
+        .await;
+    shutdown(&h.mgr).await;
+    let old = snapshot(&data);
+    assert!(
+        old.tasks.iter().any(|t| t.id == timer.id
+            && t.status == BgTaskStatus::Running
+            && t.finished_at.is_none())
+    );
+    let next = RecoveryHarness::open(data.path());
+    next.mgr.restore(&["s1".into()]).await;
+    let added = next
+        .mgr
+        .schedule_timer("s1", None, 3600, "新任务".into())
+        .await
+        .unwrap();
+    let current = snapshot(&data);
+    for id in [timer.id, added.id] {
+        assert!(
+            current
+                .tasks
+                .iter()
+                .any(|t| t.id == id && t.status == BgTaskStatus::Running)
+        );
+    }
+    shutdown(&next.mgr).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_wake_is_durable_and_only_acknowledgement_clears_it() {
+    let data = TestDir::new("outbox");
+    let h = RecoveryHarness::open(data.path());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    h.mgr.set_wake_callback(Arc::new(move |notice| {
+        tx.send(notice.message).unwrap();
+        Box::pin(async { Err("会话暂不可用".into()) })
+    }));
+    h.mgr
+        .schedule_timer_duration("s1", None, Duration::ZERO, "检查发布".into())
+        .await
+        .unwrap();
+    let message = timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    shutdown(&h.mgr).await;
+    let saved = &snapshot(&data).tasks[0];
+    assert_eq!(saved.status, BgTaskStatus::Completed);
+    assert_eq!(saved.wake_pending.as_ref(), Some(&message));
+    let mut next = RecoveryHarness::open(data.path());
+    next.mgr.restore(&["s1".into()]).await;
+    assert_eq!(next.recv_wake().await.unwrap().message, message);
+    assert!(snapshot(&data).tasks[0].wake_pending.is_none());
+    shutdown(&next.mgr).await;
+    let mut last = RecoveryHarness::open(data.path());
+    last.mgr.restore(&["s1".into()]).await;
+    assert!(last.wake_rx.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_failure_retries_without_restart_and_shutdown_drains_ack_write() {
+    let data = TestDir::new("retry");
+    let h = RecoveryHarness::open(data.path());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let attempt = std::sync::atomic::AtomicUsize::new(0);
+    h.mgr.set_wake_callback(Arc::new(move |notice| {
+        let first = attempt.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+        tx.send(notice.message).unwrap();
+        Box::pin(async move {
+            if first {
+                Err("稍后再试".into())
+            } else {
+                Ok(())
+            }
+        })
+    }));
+    h.mgr
+        .schedule_timer_duration("s1", None, Duration::ZERO, "重试".into())
+        .await
+        .unwrap();
+    let first = timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(snapshot(&data).tasks[0].wake_pending.is_some());
+    let lock = h.mgr.io_locks.get_or_create("s1");
+    let held = lock.lock().await;
+    let retry = timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, retry);
+    let mut drain = std::pin::pin!(h.mgr.shutdown());
+    assert!(
+        futures_util::poll!(&mut drain).is_pending(),
+        "停机不能越过在途确认落盘"
+    );
+    drop(held);
+    timeout(Duration::from_secs(3), drain).await.unwrap();
+    assert!(snapshot(&data).tasks[0].wake_pending.is_none());
+}
+
+#[tokio::test]
+async fn escaped_logs_shrink_to_fit_without_blocking_cancel() {
+    let data = TestDir::new("escaped");
+    let h = RecoveryHarness::open(data.path());
+    let mut running = Vec::new();
+    for _ in 0..12 {
+        let (task, rx) = ManagedTask::new(BgTaskKind::Command, None, "输出".into(), None, None);
+        h.mgr
+            .persist_and_insert("s1", task.clone(), true)
+            .await
+            .unwrap();
+        running.push((task, rx));
+    }
+    for (task, _) in &running {
+        let mut state = task.state.lock().unwrap();
+        state.log.append(&vec![0; MAX_PERSISTED_LOG_BYTES]);
+        state.log.append("末尾".as_bytes());
+    }
+    let (task, rx) = &running[0];
+    let info = h.mgr.stop("s1", &task.id).await.unwrap();
+    assert_eq!(info.status, BgTaskStatus::Stopped);
+    assert!(*rx.borrow());
+    let snap = snapshot(&data);
+    assert_eq!(snap.tasks.len(), running.len());
+    assert!(snap.tasks.iter().any(|r| r.log_truncated));
+    assert!(snap.tasks.iter().all(|r| r.log.ends_with("末尾")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn log_pump_timeout_aborts_inherited_pipe_but_preserves_drained_tail() {
+    use tokio::io::AsyncWriteExt;
+    let (task, _rx) = ManagedTask::new(BgTaskKind::Command, None, "命令".into(), None, None);
+    let (held, reader) = tokio::io::duplex(8);
+    let (mut writer, finished) = tokio::io::duplex(16);
+    writer.write_all(b"tail").await.unwrap();
+    drop(writer);
+    let pumps = [
+        Some(spawn_log_pump(finished, task.clone())),
+        Some(spawn_log_pump(reader, task.clone())),
+    ];
+    assert!(!task::drain_log_pumps(pumps).await);
+    assert_eq!(task.tail_log(256), "tail");
+    assert_eq!(
+        Arc::strong_count(&task),
+        1,
+        "超时泵不得脱离管理继续占用日志"
+    );
+    drop(held);
+}

@@ -3,22 +3,21 @@
 //! 主动维持到中继 `/hub` 的控制长连接（显式 `rustls` TLS + 16 KiB 紧凑帧上限），
 //! 收到新 Link 接入通知后校验 `conn_id` 并按需打开 `/bridge` 完成 Noise XX 握手，
 //! 建链期间读流量封顶在 64 KiB；仅当网关层完成 244-bit Link 鉴权后，才经由已认证的 `/hub`
-//! 控制通道向中继发送 `{"type":"unlock","conn_id":"..."}` 放开大帧限额。
+//! 控制通道向中继发送 `{"type":"unlock","conn_id":"..."}` 并等待中继确认放开大帧限额。
 
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
 use crate::crypto::{NoiseKeypair, handshake_responder};
-use crate::shared::{control_ws_config, ws_config};
+use crate::shared::{HubCommand, RelayControlNotice, control_ws_config, ws_config};
 use crate::traits::{Channel, Listener, TransportError};
 use crate::ws::{PRE_AUTH_READ_LIMIT, WsChannel, connect_client_ws};
 
@@ -27,6 +26,7 @@ use super::{build_relay_request, sanitize_relay_url_for_pairing, validate_relay_
 const ACCEPT_QUEUE_CAPACITY: usize = 64;
 const UNLOCK_QUEUE_CAPACITY: usize = 256;
 const MAX_PENDING_UNLOCKS: usize = 256;
+const UNLOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_INFLIGHT_BRIDGES: usize = 64;
 /// 单条 `/bridge` 建桥 + Noise XX 握手合并总超时，防止半开建桥长期占槽。
 const BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -36,18 +36,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(15);
 const MIN_HEALTHY_DURATION: Duration = Duration::from_secs(30);
 const MAX_CONN_ID_LEN: usize = 128;
 
-#[derive(Deserialize)]
-struct RelayNotice {
-    #[serde(rename = "type")]
-    kind: String,
-    conn_id: Option<String>,
-}
-
-#[derive(Serialize)]
-struct UnlockNotice<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    conn_id: &'a str,
+struct UnlockRequest {
+    conn_id: String,
+    ack: oneshot::Sender<bool>,
 }
 
 /// Hub 侧 WSS 中继监听器（主动维持 `/hub` 控制通道并按通知建桥完成 Noise XX 握手）。
@@ -122,8 +113,6 @@ async fn hub_control_loop(
     tx: mpsc::Sender<Box<dyn Channel>>,
 ) {
     let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_BRIDGES));
-    let (unlock_tx, mut unlock_rx) = mpsc::channel::<String>(UNLOCK_QUEUE_CAPACITY);
-    let mut pending_unlocks: VecDeque<String> = VecDeque::new();
     let mut backoff = INITIAL_BACKOFF;
     let relay_label = sanitize_relay_url_for_pairing(&relay_url);
 
@@ -152,87 +141,88 @@ async fn hub_control_loop(
             Ok((mut ws, _budget)) => {
                 info!(relay = %relay_label, "已连接 WSS 中继");
 
-                const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(60);
+                const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(65);
                 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-                // 控制通道重连成功后，优先补发此前因断线滞留的 unlock 指令。
-                let mut flush_ok = true;
-                while let Some(conn_id) = pending_unlocks.front() {
-                    if send_unlock(&mut ws, conn_id, CONTROL_WRITE_TIMEOUT).await {
-                        pending_unlocks.pop_front();
-                    } else {
-                        flush_ok = false;
-                        break;
-                    }
-                }
-                if flush_ok {
-                    loop {
-                        if tx.is_closed() {
-                            let _ = ws.close(None).await;
-                            return;
+                // 队列和回执只属于本次控制连接。退出循环时丢弃两者，立即唤醒排队中和等待确认的调用方。
+                let (unlock_tx, mut unlock_rx) =
+                    mpsc::channel::<UnlockRequest>(UNLOCK_QUEUE_CAPACITY);
+                let mut pending = HashMap::<String, oneshot::Sender<bool>>::new();
+                loop {
+                    tokio::select! {
+                        _ = tx.closed() => return,
+                        Some(UnlockRequest { conn_id, ack }) = unlock_rx.recv() => {
+                            if ack.is_closed() {
+                                continue;
+                            }
+                            // 清除已超时或取消的等待者，避免未返回回执的中继耗尽名额。
+                            pending.retain(|_, waiter| !waiter.is_closed());
+                            if pending.len() >= MAX_PENDING_UNLOCKS || pending.contains_key(&conn_id) {
+                                let _ = ack.send(false);
+                                continue;
+                            }
+                            pending.insert(conn_id.clone(), ack);
+                            let Ok(text) = serde_json::to_string(&HubCommand::Unlock { conn_id }) else {
+                                break;
+                            };
+                            if !matches!(
+                                tokio::time::timeout(UNLOCK_TIMEOUT, ws.send(Message::Text(text.into()))).await,
+                                Ok(Ok(()))
+                            ) {
+                                break;
+                            }
                         }
-                        tokio::select! {
-                            maybe_unlock = unlock_rx.recv() => {
-                                let Some(conn_id) = maybe_unlock else { break; };
-                                if !send_unlock(&mut ws, &conn_id, CONTROL_WRITE_TIMEOUT).await {
-                                    // 发送失败则暂存以便控制连接重连后补发，绝不静默丢弃已认证通道的放行通知。
-                                    if pending_unlocks.len() >= MAX_PENDING_UNLOCKS {
-                                        pending_unlocks.pop_front();
-                                    }
-                                    pending_unlocks.push_back(conn_id);
+                        item = tokio::time::timeout(CONTROL_READ_TIMEOUT, ws.next()) => {
+                            let msg = match item {
+                                Ok(Some(Ok(msg))) => msg,
+                                Ok(Some(Err(err))) => {
+                                    debug!(error = %err, "WSS 中继控制连接断开");
                                     break;
                                 }
-                            }
-                            item = tokio::time::timeout(CONTROL_READ_TIMEOUT, ws.next()) => {
-                                let item = match item {
-                                    Ok(Some(item)) => item,
-                                    Ok(None) => break,
-                                    Err(_) => {
-                                        debug!("WSS 中继控制连接心跳超时，准备重连");
-                                        break;
-                                    }
-                                };
-                                match item {
-                                    Ok(Message::Text(text)) => {
-                                        if let Ok(notice) = serde_json::from_str::<RelayNotice>(&text)
-                                            && notice.kind == "accept"
-                                            && let Some(conn_id) = notice.conn_id
-                                        {
-                                            if !is_valid_conn_id(&conn_id) {
-                                                warn!("忽略非法的 RelayNotice conn_id");
-                                                continue;
-                                            }
-                                            let Ok(permit) = Arc::clone(&inflight).try_acquire_owned() else {
-                                                warn!(%conn_id, "中继并发建桥已达上限，已忽略过载请求");
-                                                continue;
-                                            };
-                                            let relay = relay_url.clone();
-                                            let kp = Arc::clone(&keypair);
-                                            let tls = tls_cfg.clone();
-                                            let tx = tx.clone();
-                                            let u_tx = unlock_tx.clone();
-                                            tokio::spawn(async move {
-                                                let _permit = permit;
-                                                bridge_and_enqueue(relay, conn_id, kp, tls, tx, u_tx).await;
-                                            });
+                                Ok(None) => break,
+                                Err(_) => {
+                                    debug!("WSS 中继控制连接心跳超时，准备重连");
+                                    break;
+                                }
+                            };
+                            match msg {
+                                Message::Text(text) => match serde_json::from_str::<RelayControlNotice>(&text) {
+                                    Ok(RelayControlNotice::UnlockAck { conn_id, ok }) => {
+                                        if let Some(ack) = pending.remove(&conn_id) {
+                                            let _ = ack.send(ok);
                                         }
                                     }
-                                    Ok(Message::Ping(_)) => {
-                                        // tungstenite 已自动排队 Pong，限时刷出即可；超时或底层写错均立即重连。
-                                        if !matches!(
-                                            tokio::time::timeout(CONTROL_WRITE_TIMEOUT, ws.flush())
-                                                .await,
-                                            Ok(Ok(()))
-                                        ) {
-                                            break;
+                                    Ok(RelayControlNotice::Accept { conn_id }) => {
+                                        if !is_valid_conn_id(&conn_id) {
+                                            warn!("忽略非法的中继连接编号");
+                                            continue;
                                         }
+                                        let Ok(permit) = Arc::clone(&inflight).try_acquire_owned() else {
+                                            warn!(%conn_id, "中继并发建桥已达上限，已忽略过载请求");
+                                            continue;
+                                        };
+                                        let relay = relay_url.clone();
+                                        let kp = Arc::clone(&keypair);
+                                        let tls = tls_cfg.clone();
+                                        let tx = tx.clone();
+                                        let u_tx = unlock_tx.clone();
+                                        tokio::spawn(async move {
+                                            let _permit = permit;
+                                            bridge_and_enqueue(relay, conn_id, kp, tls, tx, u_tx).await;
+                                        });
                                     }
-                                    Ok(Message::Pong(_) | Message::Binary(_) | Message::Frame(_)) => {}
-                                    Ok(Message::Close(_)) => break,
-                                    Err(err) => {
-                                        debug!(error = %err, "WSS 中继控制连接断开");
+                                    Err(_) => {}
+                                },
+                                Message::Ping(_) => {
+                                    // tungstenite 已自动排队 Pong，限时刷出即可；超时或底层写错均立即重连。
+                                    if !matches!(
+                                        tokio::time::timeout(CONTROL_WRITE_TIMEOUT, ws.flush()).await,
+                                        Ok(Ok(()))
+                                    ) {
                                         break;
                                     }
                                 }
+                                Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
+                                Message::Close(_) => break,
                             }
                         }
                     }
@@ -258,20 +248,24 @@ async fn hub_control_loop(
     }
 }
 
-async fn send_unlock<S, E>(ws: &mut S, conn_id: &str, timeout: Duration) -> bool
-where
-    S: SinkExt<Message, Error = E> + Unpin,
-{
-    let Ok(text) = serde_json::to_string(&UnlockNotice {
-        kind: "unlock",
-        conn_id,
-    }) else {
-        return false;
-    };
-    matches!(
-        tokio::time::timeout(timeout, ws.send(Message::Text(text.into()))).await,
-        Ok(Ok(()))
-    )
+async fn request_unlock(
+    tx: mpsc::Sender<UnlockRequest>,
+    conn_id: String,
+) -> Result<(), TransportError> {
+    // 同一截止时间覆盖等待队列空位、实际写入及中继确认，避免拥塞时无限阻塞握手。
+    tokio::time::timeout(UNLOCK_TIMEOUT, async {
+        let (ack, rx) = oneshot::channel();
+        tx.send(UnlockRequest { conn_id, ack })
+            .await
+            .map_err(|_| TransportError::Io("中继控制通道已关闭，无法投递放行请求".into()))?;
+        match rx.await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(TransportError::Io("中继拒绝放行大帧".into())),
+            Err(_) => Err(TransportError::Io("等待放行确认时中继控制通道断开".into())),
+        }
+    })
+    .await
+    .map_err(|_| TransportError::Io("等待中继放行大帧超时".into()))?
 }
 
 async fn bridge_and_enqueue(
@@ -280,7 +274,7 @@ async fn bridge_and_enqueue(
     keypair: Arc<NoiseKeypair>,
     tls_cfg: Option<Arc<rustls::ClientConfig>>,
     tx: mpsc::Sender<Box<dyn Channel>>,
-    unlock_tx: mpsc::Sender<String>,
+    unlock_tx: mpsc::Sender<UnlockRequest>,
 ) {
     let display = sanitize_relay_url_for_pairing(&relay_url);
     let bridge_req = match build_relay_request(&relay_url, "bridge", "conn_id", &conn_id) {
@@ -302,17 +296,11 @@ async fn bridge_and_enqueue(
         )
         .await
         .map_err(|err| format!("打开中继桥接连接失败: {err}"))?;
-        let cid_for_unlock = conn_id.clone();
-        let on_unlock: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if unlock_tx.try_send(cid_for_unlock.clone()).is_err() {
-                warn!(conn_id = %cid_for_unlock, "中继 unlock 通知队列已满，未能及时放行大帧");
-            }
-        });
         let raw: Box<dyn Channel> = Box::new(WsChannel::from_client_with_unlock(
             socket,
             format!("relay:{conn_id}"),
             budget,
-            on_unlock,
+            Box::new(move || Box::pin(request_unlock(unlock_tx.clone(), conn_id.clone()))),
         ));
         handshake_responder(raw, &keypair)
             .await
@@ -344,5 +332,36 @@ impl Listener for WssListener {
 
     fn local_addr(&self) -> String {
         self.display_addr.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn full_unlock_queue_waits_for_capacity_and_closed_queue_fails() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let permit = tx.reserve().await.expect("占满队列");
+        let request = request_unlock(tx.clone(), "等待空位".into());
+        tokio::pin!(request);
+        assert!(futures_util::poll!(&mut request).is_pending());
+        drop(permit);
+        let responder = async {
+            let next = rx.recv().await.expect("队列恢复后应投递请求");
+            assert_eq!(next.conn_id, "等待空位");
+            next.ack.send(true).expect("确认放行");
+        };
+        let (result, _) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(request, responder)
+        })
+        .await
+        .expect("未能在队列恢复后放行");
+        result.expect("放行");
+        drop(rx);
+        assert!(matches!(
+            request_unlock(tx, "控制连接已断开".into()).await,
+            Err(TransportError::Io(_))
+        ));
     }
 }

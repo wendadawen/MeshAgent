@@ -33,6 +33,7 @@ impl RecoveryHarness {
                 "恢复唤醒回调不应持有全局任务表锁"
             );
             let _ = wake_tx.send(n);
+            Box::pin(std::future::ready(Ok(())))
         }));
         Self { mgr, wake_rx }
     }
@@ -88,7 +89,9 @@ async fn snapshots_stay_in_protected_runtime_dir_and_isolate_sessions() -> Resul
     let canon_path = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
     assert!(external_files::is_sensitive_path(&canon_path, data.path()));
 
-    h1.mgr.shutdown_handle().notify_waiters();
+    tokio::time::timeout(Duration::from_secs(3), h1.mgr.shutdown())
+        .await
+        .map_err(|e| e.to_string())?;
     let mut h2 = RecoveryHarness::open(data.path());
     h2.mgr.restore(&["s1".into(), "s2".into()]).await;
 
@@ -153,8 +156,9 @@ async fn restart_reconciles_running_cmd_overdue_future_cancelled_and_archived() 
         )
         .await
         .map_err(|e| e.to_string())?;
-    h1.mgr.shutdown_handle().notify_waiters();
-    tokio::task::yield_now().await;
+    tokio::time::timeout(Duration::from_secs(3), h1.mgr.shutdown())
+        .await
+        .map_err(|e| e.to_string())?;
 
     // 向 s1 快照补充遗留运行中命令与已逾期定时器，一并验证重启核实。
     let mut snap: SessionSnapshot = serde_json::from_slice(
@@ -174,6 +178,7 @@ async fn restart_reconciles_running_cmd_overdue_future_cancelled_and_archived() 
         fire_at: None,
         log: "step 1 done\n".into(),
         log_truncated: false,
+        wake_pending: None,
     });
     snap.tasks.push(PersistedTask {
         id: "tmr-overdue1".into(),
@@ -188,6 +193,7 @@ async fn restart_reconciles_running_cmd_overdue_future_cancelled_and_archived() 
         fire_at: Some(now - 65_000),
         log: String::new(),
         log_truncated: false,
+        wake_pending: None,
     });
     write_snapshot(data.path(), "s1", snap.tasks);
 
@@ -241,6 +247,10 @@ async fn restart_reconciles_running_cmd_overdue_future_cancelled_and_archived() 
     assert!(h2.wake_rx.try_recv().is_err());
 
     // 二次重启后已补发逾期定时器与已取消定时器均不重放。
+    // 回调收到通知后还有一次投递确认回写，重启必须等旧实例完成优雅停机。
+    tokio::time::timeout(Duration::from_secs(3), h2.mgr.shutdown())
+        .await
+        .map_err(|e| e.to_string())?;
     let mut h3 = RecoveryHarness::open(data.path());
     h3.mgr.restore(&["s1".into()]).await;
     assert!(h3.wake_rx.try_recv().is_err());
@@ -355,6 +365,7 @@ async fn persist_failure_rejects_create_cancel_and_suppresses_unpersisted_wake()
                 fire_at: Some(now - 30_000),
                 log: String::new(),
                 log_truncated: false,
+                wake_pending: None,
             }],
         );
         let bg_dir = ro.path().join("runtime").join("bg-tasks");
@@ -444,6 +455,7 @@ async fn symlink_dir_and_size_bounds_are_enforced_for_read_write_and_delete() ->
             fire_at: None,
             log: String::new(),
             log_truncated: false,
+            wake_pending: None,
         }],
     };
     assert!(
@@ -487,6 +499,7 @@ async fn symlink_dir_and_size_bounds_are_enforced_for_read_write_and_delete() ->
                 "ok\n".into()
             },
             log_truncated: false,
+            wake_pending: None,
         })
         .collect();
     write_snapshot(data.path(), "s1", tasks);

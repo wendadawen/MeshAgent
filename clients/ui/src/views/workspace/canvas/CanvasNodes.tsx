@@ -154,6 +154,7 @@ function CanvasTextField({
     },
     onBlur: () => {
       focused.current = false;
+      setValue(text(props.value));
     },
     onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
       setValue(event.target.value);
@@ -293,8 +294,9 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
       );
     case "Card": {
       if (!p.collapsible) return box(p.variant === "borderless" ? styles.borderless : styles.card);
-      const parts = array(p.children);
+      const parts = Array.isArray(p.children) ? p.children : p.children == null ? [] : [p.children];
       const first = parts[0];
+      const hasHeader = isCanvasNode(first) && first.type === "CardHeader";
       return (
         <details
           ref={apply}
@@ -305,11 +307,9 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
           }}
         >
           <summary>
-            {isCanvasNode(first) && first.type === "CardHeader"
-              ? content(first.props.children ?? first.props.title)
-              : "详情"}
+            {hasHeader ? content(first.props.children ?? first.props.title) : "详情"}
           </summary>
-          {content(parts.length ? parts.slice(1) : p.children)}
+          {content(hasHeader ? parts.slice(1) : parts)}
         </details>
       );
     }

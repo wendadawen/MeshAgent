@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex as StateLock, MutexGuard};
 use std::time::Duration;
 
 use mesh_protocol::{ExternalMcpServer, ProviderInfo, ProviderKind};
 use serde_json::Value;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -101,15 +101,28 @@ pub(crate) fn log_process_exit(
     stderr
 }
 
-/// 常驻会话的轮次活跃、打断与停机原子状态机。
+/// 轮号和状态在同一短临界区内变更，过期任务不能用上一轮的检查结果结束新轮。
+#[derive(Default)]
+struct TurnState {
+    generation: u64,
+    active: bool,
+    cancelled: bool,
+    stopped: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct TurnFlags {
-    turn_active: AtomicBool,
-    cancelled: AtomicBool,
-    stopped: AtomicBool,
+    state: StateLock<TurnState>,
+    cancel_signal: Notify,
 }
 
 impl TurnFlags {
+    fn snapshot(&self) -> MutexGuard<'_, TurnState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn ensure_running(&self) -> Result<(), ProviderError> {
         if self.is_stopped() {
             return Err(ProviderError::Process("会话已停止".into()));
@@ -117,63 +130,93 @@ impl TurnFlags {
         Ok(())
     }
 
-    /// 原子抢占新一轮执行权并清零取消标记。
-    pub(crate) fn try_begin_turn(&self) -> Result<(), ProviderError> {
-        self.ensure_running()?;
-        if self
-            .turn_active
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+    pub(crate) fn try_begin_turn(&self) -> Result<u64, ProviderError> {
+        let mut state = self.snapshot();
+        if state.stopped {
+            return Err(ProviderError::Process("会话已停止".into()));
+        }
+        if state.active {
             return Err(ProviderError::Process("当前已有轮次在执行".into()));
         }
-        self.cancelled.store(false, Ordering::SeqCst);
-        Ok(())
+        state.generation = state
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| ProviderError::Process("会话轮次已耗尽".into()))?;
+        state.active = true;
+        state.cancelled = false;
+        Ok(state.generation)
     }
 
-    /// 结束当前轮次，返回此前是否处于活跃态（用于保证 `TurnFinished` 仅发一次）。
-    pub(crate) fn finish_turn(&self) -> bool {
-        self.turn_active.swap(false, Ordering::SeqCst)
+    pub(crate) fn current(&self) -> Option<u64> {
+        let state = self.snapshot();
+        state.active.then_some(state.generation)
+    }
+
+    pub(crate) fn running(&self, turn_gen: u64) -> bool {
+        let state = self.snapshot();
+        state.active && state.generation == turn_gen && !state.cancelled && !state.stopped
+    }
+
+    /// 原子认领本轮收尾权并返回最终取消状态；旧轮和重复收尾都没有认领权。
+    pub(crate) fn finish_turn(&self, turn_gen: u64) -> Option<bool> {
+        let mut state = self.snapshot();
+        if !state.active || state.generation != turn_gen {
+            return None;
+        }
+        state.active = false;
+        Some(state.cancelled)
     }
 
     pub(crate) fn is_active(&self) -> bool {
-        self.turn_active.load(Ordering::SeqCst)
+        self.snapshot().active
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.snapshot().cancelled
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst)
+        self.snapshot().stopped
     }
 
     pub(crate) fn is_active_uncancelled(&self) -> bool {
-        self.is_active() && !self.is_cancelled() && !self.is_stopped()
+        let state = self.snapshot();
+        state.active && !state.cancelled && !state.stopped
     }
 
-    /// 标记当前活跃轮次已打断；若当前空闲则返回 `false`。
-    pub(crate) fn mark_cancelled(&self) -> bool {
-        if !self.is_active() {
-            return false;
+    pub(crate) fn mark_cancelled(&self) -> Option<u64> {
+        let mut state = self.snapshot();
+        if !state.active || state.cancelled {
+            return None;
         }
-        self.cancelled.store(true, Ordering::SeqCst);
-        true
+        state.cancelled = true;
+        self.cancel_signal.notify_waiters();
+        Some(state.generation)
+    }
+
+    pub(crate) async fn wait_cancelled(&self, turn_gen: u64) {
+        // 先注册再核对状态，打断发生在注册前也不会丢失唤醒。
+        let notified = self.cancel_signal.notified();
+        if self.running(turn_gen) {
+            notified.await;
+        }
     }
 
     pub(crate) fn mark_stopped(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
-        self.cancelled.store(true, Ordering::SeqCst);
+        let mut state = self.snapshot();
+        state.stopped = true;
+        state.cancelled = true;
+        self.cancel_signal.notify_waiters();
     }
 
     #[cfg(test)]
     pub(crate) fn set_active_for_test(&self, active: bool) {
-        self.turn_active.store(active, Ordering::SeqCst);
+        self.snapshot().active = active;
     }
 
     #[cfg(test)]
     pub(crate) fn set_cancelled_for_test(&self, cancelled: bool) {
-        self.cancelled.store(cancelled, Ordering::SeqCst);
+        self.snapshot().cancelled = cancelled;
     }
 }
 

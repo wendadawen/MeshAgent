@@ -12,10 +12,12 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Base64
+import android.util.Log
 import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
 import android.webkit.WebView
@@ -25,6 +27,9 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Android 宿主权限桥接：向 WebView 暴露相机与通知动态权限申请。
@@ -35,9 +40,11 @@ class AndroidHostBridge(
     private val webView: WebView,
 ) {
     companion object {
+        private const val TAG = "MeshAndroidHost"
         private const val REQ_CAMERA = 4101
         private const val REQ_NOTIFICATIONS = 4102
         private const val MAX_SAVE_CHUNK_CHARS = 512 * 1024
+        private const val COPY_TIMEOUT_MS = 500L
     }
 
     private class PendingSave(
@@ -86,10 +93,20 @@ class AndroidHostBridge(
 
     @JavascriptInterface
     fun startKeepAlive(title: String?, text: String?) {
+        updateKeepAlive(title, text)
+    }
+
+    @JavascriptInterface
+    fun updateKeepAlive(title: String?, text: String?) {
+        val cleanText = text?.trim().orEmpty()
+        if (cleanText.isEmpty()) {
+            KeepAliveService.stop(activity)
+            return
+        }
         KeepAliveService.startOrUpdate(
             activity,
             title?.trim().orEmpty(),
-            text?.trim().orEmpty(),
+            cleanText,
         )
     }
 
@@ -160,12 +177,56 @@ class AndroidHostBridge(
     @JavascriptInterface
     fun copyText(text: String?): Boolean {
         val value = text ?: return false
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return writeClipboardOnMain(value)
+        }
+        if (activity.isFinishing || activity.isDestroyed) {
+            Log.w(TAG, "写入剪贴板失败：页面正在关闭或已销毁")
+            return false
+        }
+        val copied = AtomicBoolean(false)
+        val latch = CountDownLatch(1)
+        try {
+            activity.runOnUiThread {
+                try {
+                    if (activity.isFinishing || activity.isDestroyed) {
+                        Log.w(TAG, "主线程写入剪贴板中止：页面已不可用")
+                        return@runOnUiThread
+                    }
+                    copied.set(writeClipboardOnMain(value))
+                } finally {
+                    latch.countDown()
+                }
+            }
+        } catch (err: Exception) {
+            Log.w(TAG, "切主线程写入剪贴板失败：${err.message ?: "未知错误"}", err)
+            return false
+        }
+        val completed = try {
+            latch.await(COPY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            Log.w(TAG, "等待主线程写入剪贴板被中断")
+            return false
+        }
+        if (!completed) {
+            Log.w(TAG, "等待主线程写入剪贴板超时（${COPY_TIMEOUT_MS}ms）")
+            return false
+        }
+        return copied.get()
+    }
+
+    private fun writeClipboardOnMain(value: String): Boolean {
         return try {
             val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                ?: return false
+            if (cm == null) {
+                Log.w(TAG, "写入剪贴板失败：系统剪贴板服务不可用")
+                return false
+            }
             cm.setPrimaryClip(ClipData.newPlainText("MeshAgent", value))
             true
-        } catch (_: Exception) {
+        } catch (err: Exception) {
+            Log.w(TAG, "写入剪贴板异常：${err.message ?: "未知错误"}", err)
             false
         }
     }

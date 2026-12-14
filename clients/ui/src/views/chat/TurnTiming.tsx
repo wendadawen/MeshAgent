@@ -163,7 +163,7 @@ export function TurnTiming(props: { turn: TurnEntry; modelLabel?: string | null 
                         {step.streamMs !== null ? formatStreamMs(step.streamMs) : "—"}
                       </td>
                       <td className={styles.num}>
-                        {step.tps !== null ? formatTokRate(step.tps, true) : "—"}
+                        {step.tps !== null ? formatTokRate(step.tps, false) : "—"}
                       </td>
                     </tr>
                   );

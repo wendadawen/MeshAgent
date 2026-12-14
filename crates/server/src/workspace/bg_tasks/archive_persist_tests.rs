@@ -94,6 +94,7 @@ async fn stop_for_session_cleans_persist_during_wake_drain_and_serializes_archiv
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push("wake_done");
+        Box::pin(std::future::ready(Ok(())))
     }));
 
     let first = mgr

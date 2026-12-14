@@ -282,10 +282,12 @@ async fn queues_steers_and_cancels() -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     assert!(queued);
     let drop_id = drop_id.ok_or("缺少队列 ID")?;
-    manager
+    let removed = manager
         .cancel_queued_message(&session.id, &drop_id)
         .await
         .map_err(|err| err.to_string())?;
+    assert_eq!(removed.id, drop_id);
+    assert_eq!(removed.text, "drop");
     let detail = manager
         .get_session_detail(&session.id, None, None)
         .await

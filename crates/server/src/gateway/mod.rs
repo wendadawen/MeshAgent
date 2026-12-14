@@ -2,6 +2,7 @@
 
 pub mod auth;
 mod errors;
+mod idempotency;
 mod mcp;
 pub mod router;
 pub(crate) mod settings;
@@ -9,13 +10,13 @@ pub mod stream;
 mod stream_sync;
 pub(crate) mod workspace;
 
-use std::collections::VecDeque;
+use self::idempotency::IdempotencyCache;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use mesh_protocol::{EventEnvelope, Reply, ServerInfo};
+use mesh_protocol::{EventEnvelope, ServerInfo};
 use mesh_providers::ProviderRegistry;
 use mesh_transport::{
     LanListener, Listener, NoiseKeypair, TransportError, WssListener, detect_lan_addrs, lan_url,
@@ -52,45 +53,6 @@ pub struct GatewayDeps {
     pub shutdown_notifiers: Vec<Arc<Notify>>,
     /// 停机时需同步执行的本地清理钩子（如回收 `team-*.token` 与 `bg-tokens` 凭据）。
     pub on_shutdown: Vec<Box<dyn FnOnce() + Send>>,
-}
-
-/// 写指令有界幂等缓存（5 分钟窗口 / 最多 256 条），防止弱网重传导致重复建会话或重复发消息。
-pub(crate) struct IdempotencyCache {
-    entries: Mutex<VecDeque<(String, Instant, Reply)>>,
-}
-
-impl IdempotencyCache {
-    pub(crate) fn new() -> Self {
-        Self {
-            entries: Mutex::new(VecDeque::new()),
-        }
-    }
-
-    pub(crate) async fn get(&self, key: &str) -> Option<Reply> {
-        let mut guard = self.entries.lock().await;
-        let now = Instant::now();
-        while guard
-            .front()
-            .is_some_and(|(_, at, _)| now.duration_since(*at) > Duration::from_secs(300))
-        {
-            guard.pop_front();
-        }
-        guard
-            .iter()
-            .find(|(k, _, _)| k == key)
-            .map(|(_, _, reply)| reply.clone())
-    }
-
-    pub(crate) async fn put(&self, key: String, reply: Reply) {
-        let mut guard = self.entries.lock().await;
-        if guard.iter().any(|(k, _, _)| k == &key) {
-            return;
-        }
-        if guard.len() >= 256 {
-            guard.pop_front();
-        }
-        guard.push_back((key, Instant::now(), reply));
-    }
 }
 
 pub(crate) struct ServerMeta {
@@ -198,52 +160,12 @@ pub(crate) fn remove_discovery_if_owned(path: &Path, pid: u32) {
     }
 }
 
-/// 绑定监听、原子写入服务发现文件，并在后台同时接受局域网与动态 WSS 中继连接。
-pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHandle, ServerError> {
-    let GatewayConfig {
-        bind_addr,
-        data_dir,
-        node_name,
-    } = config;
-    let GatewayDeps {
-        store,
-        fs,
-        git,
-        providers,
-        sessions,
-        ephemeral_tx,
-        web_preview,
-        bg_tasks,
-        bg_mcp,
-        shutdown_notifiers,
-        on_shutdown,
-    } = deps;
-    let auth = AuthService::open(Arc::clone(&store), &data_dir).await?;
-    let keypair = auth.keypair().clone();
-    let pub_key = auth.pub_key_base64();
-    let settings = SettingsService::load(Arc::clone(&store), node_name)
-        .await
-        .map_err(|err| ServerError::Storage(err.to_string()))?;
-    let relay_rx = settings.subscribe_relay();
-    let current = settings.get().await;
-    let meta = ServerMeta {
-        node_id: auth.node_id().to_owned(),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-        platform: std::env::consts::OS.to_owned(),
-        data_dir: data_dir.display().to_string(),
-        log_path: data_dir.join("server.log").display().to_string(),
-    };
-    let info = ServerInfo {
-        node_id: meta.node_id.clone(),
-        name: current.name.clone(),
-        version: meta.version.clone(),
-        platform: meta.platform.clone(),
-        data_dir: meta.data_dir.clone(),
-        log_path: meta.log_path.clone(),
-    };
-    let listener = LanListener::bind(&bind_addr, Arc::new(keypair.clone()))
-        .await
-        .map_err(|err| ServerError::Transport(err.to_string()))?;
+/// 唤醒已逾期定时器之前，先复位遗留忙碌状态并装配用户设置，避免误排队或重置刚开始的系统回合。
+pub(crate) async fn prepare_sessions(
+    store: Arc<dyn Store>,
+    sessions: &SessionManager,
+    node_name: String,
+) -> Result<SettingsService, ServerError> {
     let now = chrono::Utc::now().timestamp_millis();
     let reset_ids = store
         .reset_busy_sessions(now)
@@ -276,6 +198,76 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
             "已复位上次异常退出遗留的忙碌会话状态并闭合未结回合"
         );
     }
+    let settings = SettingsService::load(Arc::clone(&store), node_name)
+        .await
+        .map_err(|err| ServerError::Storage(err.to_string()))?;
+    let current = settings.get().await;
+    sessions.set_idle_minutes(current.idle_minutes);
+    sessions
+        .set_auto_compact(current.auto_compact.clone())
+        .await;
+    sessions
+        .set_delegated_models(current.delegated_models.clone())
+        .await;
+    sessions.set_browser_mcp_enabled(current.browser_mcp_enabled);
+    Ok(settings)
+}
+
+/// 绑定监听、原子写入服务发现文件，并在后台同时接受局域网与动态 WSS 中继连接。
+pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHandle, ServerError> {
+    let GatewayConfig {
+        bind_addr,
+        data_dir,
+        node_name,
+    } = config;
+    let GatewayDeps {
+        store,
+        fs,
+        git,
+        providers,
+        sessions,
+        ephemeral_tx,
+        web_preview,
+        bg_tasks,
+        bg_mcp,
+        shutdown_notifiers,
+        on_shutdown,
+    } = deps;
+    let auth = AuthService::open(Arc::clone(&store), &data_dir).await?;
+    let keypair = auth.keypair().clone();
+    let pub_key = auth.pub_key_base64();
+    // 必须先绑定监听端口成功再复位忙碌会话与恢复后台任务，避免端口冲突时干扰另一个在运 Hub，
+    // 同时在开放连接接入前完成恢复，避免新请求覆盖尚未加载的旧任务快照。
+    let listener = LanListener::bind(&bind_addr, Arc::new(keypair.clone()))
+        .await
+        .map_err(|err| ServerError::Transport(err.to_string()))?;
+    let settings = prepare_sessions(Arc::clone(&store), &sessions, node_name).await?;
+    let active_sessions: Vec<String> = store
+        .list_sessions(false, None)
+        .await
+        .map_err(|err| ServerError::Storage(err.to_string()))?
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    bg_tasks.restore(&active_sessions).await;
+
+    let relay_rx = settings.subscribe_relay();
+    let current = settings.get().await;
+    let meta = ServerMeta {
+        node_id: auth.node_id().to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        platform: std::env::consts::OS.to_owned(),
+        data_dir: data_dir.display().to_string(),
+        log_path: data_dir.join("server.log").display().to_string(),
+    };
+    let info = ServerInfo {
+        node_id: meta.node_id.clone(),
+        name: current.name.clone(),
+        version: meta.version.clone(),
+        platform: meta.platform.clone(),
+        data_dir: meta.data_dir.clone(),
+        log_path: meta.log_path.clone(),
+    };
     let listen_addr = listener.local_addr();
     let ws_url = lan_url(&local_connect_addr(&listen_addr));
     let lan_addrs = detect_lan_addrs(&listen_addr);
@@ -295,18 +287,11 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
     };
     discovery.write(&current.name).await?;
 
-    sessions.set_idle_minutes(current.idle_minutes);
-    sessions
-        .set_auto_compact(current.auto_compact.clone())
-        .await;
-    sessions
-        .set_delegated_models(current.delegated_models.clone())
-        .await;
-    sessions.set_browser_mcp_enabled(current.browser_mcp_enabled);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (done_tx, done_rx) = oneshot::channel();
     let (stop_tx, stop_rx) = watch::channel(false);
     let stop_request = Arc::new(Notify::new());
+    let bg_shutdown = Arc::clone(&bg_tasks);
     let state = Arc::new(AppState {
         sessions,
         fs,
@@ -347,12 +332,14 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         let _ = stop_tx.send(true);
         drop(listener);
         let _ = relay_task.await;
+        state.bg_tasks.shutdown().await;
         state.web_preview.shutdown_all().await;
         state.sessions.shutdown_all().await;
         drop(_discovery);
         let _ = done_tx.send(());
     });
     Ok(ServerHandle {
+        bg_shutdown,
         listen_addr,
         ws_url,
         pub_key,

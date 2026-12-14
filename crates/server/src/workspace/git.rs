@@ -6,11 +6,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mesh_protocol::GitCommitDetail;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 use crate::workspace::git_graph;
 use crate::workspace::traits::{GitGraphData, GitOps, WorkspaceError};
 
+const STDOUT_LIMIT: usize = 2 * 1024 * 1024;
+const STDERR_LIMIT: usize = 64 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 需要清理的 Git 仓库覆写环境变量，防止宿主机环境劫持 `-C <dir>` 目标仓库。
@@ -67,6 +70,7 @@ impl GitOps for LocalGitOps {
 }
 
 struct GitOut {
+    truncated: bool,
     ok: bool,
     stdout: String,
     stderr: String,
@@ -106,11 +110,52 @@ pub(super) async fn resolve_repo_root(dir: &Path) -> Result<Option<PathBuf>, Wor
 }
 
 pub(super) async fn run_git_stdout(dir: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
+    let (text, truncated) = run_git_bounded(dir, args).await?;
+    if truncated {
+        return Err(WorkspaceError::Git("Git 输出超过读取上限".into()));
+    }
+    Ok(text)
+}
+
+pub(super) async fn run_git_bounded(
+    dir: &Path,
+    args: &[&str],
+) -> Result<(String, bool), WorkspaceError> {
     let out = run_git(dir, args).await?;
     if !out.ok {
         return Err(WorkspaceError::Git(out.message()));
     }
-    Ok(out.stdout)
+    Ok((out.stdout, out.truncated))
+}
+
+// 同时排空两条管道，任一达到预算立刻返回，不等待 EOF 或子进程自然退出。
+async fn read_pipes(
+    mut stdout: impl AsyncRead + Unpin,
+    mut stderr: impl AsyncRead + Unpin,
+) -> std::io::Result<(Vec<u8>, Vec<u8>, bool)> {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (mut out_buf, mut err_buf) = ([0; 8192], [0; 4096]);
+    let (mut out_done, mut err_done) = (false, false);
+    while !out_done || !err_done {
+        let out_cap = out_buf.len().min(STDOUT_LIMIT - out.len());
+        let err_cap = err_buf.len().min(STDERR_LIMIT - err.len());
+        tokio::select! {
+            n = stdout.read(&mut out_buf[..out_cap]), if !out_done => {
+                let n = n?;
+                out_done = n == 0;
+                out.extend_from_slice(&out_buf[..n]);
+            }
+            n = stderr.read(&mut err_buf[..err_cap]), if !err_done => {
+                let n = n?;
+                err_done = n == 0;
+                err.extend_from_slice(&err_buf[..n]);
+            }
+        }
+        if out.len() == STDOUT_LIMIT || err.len() == STDERR_LIMIT {
+            return Ok((out, err, true));
+        }
+    }
+    Ok((out, err, false))
 }
 
 async fn run_git(dir: &Path, args: &[&str]) -> Result<GitOut, WorkspaceError> {
@@ -147,31 +192,36 @@ async fn run_git(dir: &Path, args: &[&str]) -> Result<GitOut, WorkspaceError> {
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|err| WorkspaceError::Git(format!("启动 git 失败: {err}")))?;
-    #[cfg(unix)]
-    let pgid = child.id();
-
-    match tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(output)) => Ok(GitOut {
-            ok: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        }),
-        Ok(Err(err)) => Err(WorkspaceError::Git(format!("执行 git 失败: {err}"))),
-        Err(_) => {
-            #[cfg(unix)]
-            if let Some(pid) = pgid {
-                let _ = std::process::Command::new("kill")
-                    .args(["-KILL", "--", &format!("-{pid}")])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            Err(WorkspaceError::Git(format!("git {} 超时", args.join(" "))))
-        }
+    let result = tokio::time::timeout(GIT_TIMEOUT, async {
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::other("缺少标准输出管道"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| std::io::Error::other("缺少错误输出管道"))?;
+        let (out, err, truncated) = read_pipes(stdout, stderr).await?;
+        // 先读管道后 wait，截断时保留 Child 的组长编号以便整组回收。
+        let ok = truncated || child.wait().await?.success();
+        Ok::<_, std::io::Error>((out, err, truncated, ok))
+    })
+    .await;
+    if !matches!(result, Ok(Ok((_, _, false, _)))) {
+        mesh_execution::terminate(&mut child).await;
     }
+    let (out, err, truncated, ok) = result
+        .map_err(|_| WorkspaceError::Git(format!("git {} 超时", args.join(" "))))?
+        .map_err(|err| WorkspaceError::Git(format!("执行 git 失败: {err}")))?;
+    Ok(GitOut {
+        ok,
+        truncated,
+        stdout: String::from_utf8_lossy(&out).into_owned(),
+        stderr: String::from_utf8_lossy(&err).into_owned(),
+    })
 }
 
 #[cfg(test)]

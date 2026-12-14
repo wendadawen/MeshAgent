@@ -366,10 +366,13 @@ export function createMockBridge(
       }
       case "cancel_queued_message": {
         const prev = queues.get(command.session_id) ?? [];
-        const list = prev.filter((q) => q.id !== command.queue_id);
-        if (list.length === prev.length) throw mockError("not_found");
-        setQueue(command.session_id, list);
-        return { type: "ok" };
+        const removed = prev.find((q) => q.id === command.queue_id);
+        if (!removed) throw mockError("not_found");
+        setQueue(
+          command.session_id,
+          prev.filter((q) => q.id !== command.queue_id),
+        );
+        return { type: "queued_message", message: removed };
       }
       case "respond_approval":
       case "respond_question": {

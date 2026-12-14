@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::http::header::ORIGIN;
 
 use crate::crypto::{NoiseKeypair, handshake_responder};
-use crate::shared::{LimitedStream, normalize_ip, ws_config};
+use crate::shared::{LimitedStream, configure_tcp_keepalive, normalize_ip, ws_config};
 use crate::traits::{Channel, Listener, TransportError};
 use crate::ws::{PRE_AUTH_READ_LIMIT, WsChannel};
 
@@ -140,7 +140,7 @@ async fn upgrade_and_enqueue(
     ip_permit: PerIpPermit,
     tx: mpsc::Sender<Box<dyn Channel>>,
 ) {
-    let _ = stream.set_nodelay(true);
+    configure_tcp_keepalive(&stream);
     let (limited, budget) = LimitedStream::new(stream, PRE_AUTH_READ_LIMIT);
     let peer_label = peer.clone();
     let held_ip = Arc::new(StdMutex::new(Some(ip_permit)));

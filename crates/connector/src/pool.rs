@@ -253,6 +253,13 @@ impl HubPool {
         {
             slot.join.abort();
         }
+        // 主动停机已撤销代际，连接任务自身的终态会被过滤；替换槽位时则由新连接发布状态。
+        if clear_cursor && !lock(&self.active_gens).contains_key(hub_id) {
+            let _ = self.events_tx.send(HubEvent::StateChanged {
+                hub_id: hub_id.to_owned(),
+                state: ConnectionState::Disconnected { reason: None },
+            });
+        }
         true
     }
 }

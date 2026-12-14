@@ -200,3 +200,120 @@ async fn promote_queued_while_busy_interrupts_and_runs_immediately() -> TestResu
     let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn queue_previews_strip_images_but_cancel_and_launch_keep_originals() -> TestResult {
+    use mesh_protocol::ImageAttachment;
+    let h = harness().await?;
+    let (m, (sid, mut rx)) = (&h.manager, open_session(&h).await?);
+    start_blocked(m, &mut rx, &sid, false).await?;
+    let image = ImageAttachment {
+        name: "原图.png".into(),
+        mime_type: "image/png".into(),
+        data_base64: "YWJj".repeat(1024),
+    };
+    let (_, id) = m
+        .send_message(&sid, "撤回", vec![image.clone()], false)
+        .await?;
+    m.send_message(&sid, "续跑", vec![image.clone()], false)
+        .await?;
+    let detail = m.get_session_detail(&sid, None, None).await?;
+    let preview = ImageAttachment {
+        data_base64: String::new(),
+        ..image.clone()
+    };
+    assert_eq!(detail.queue.len(), 2);
+    for item in &detail.queue {
+        assert_eq!(item.images.as_slice(), std::slice::from_ref(&preview));
+    }
+    wait_event(
+        &mut rx,
+        |event| matches!(event, Event::QueueUpdated { queue } if queue == &detail.queue),
+    )
+    .await?;
+    let removed = m
+        .cancel_queued_message(&sid, &id.ok_or("缺少队列 ID")?)
+        .await?;
+    assert_eq!(removed.text, "撤回");
+    assert_eq!(removed.images.as_slice(), std::slice::from_ref(&image));
+    m.respond_approval(&sid, "ap-1", ApprovalDecision::Allow)
+        .await?;
+    wait_event(&mut rx, |event| {
+        matches!(event, Event::UserMessage { text, images } if text == "续跑" && images.as_slice() == std::slice::from_ref(&image))
+    }).await?;
+    wait_event(&mut rx, |event| {
+        matches!(event, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    m.shutdown_all().await;
+    let _ = tokio::fs::remove_dir_all(&h.dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_queue_survives_driver_reaping_and_resumes_only_on_user_input() -> TestResult {
+    let h = harness().await?;
+    let (m, (sid, mut rx)) = (&h.manager, open_session(&h).await?);
+    start_blocked(m, &mut rx, &sid, false).await?;
+    queue_user(m, &sid, "搁置消息", false).await?;
+    m.mark_all_mcp_dirty().await;
+    m.interrupt_session(&sid).await?;
+    collect_turns(&mut rx, true, 0).await?;
+    {
+        let live = m.live_for(&sid).await?;
+        let _action = tokio::time::timeout(Duration::from_secs(3), live.action.lock()).await?;
+        let state = live.inner.lock().await;
+        assert!(state.hold_queue && state.can_detach_driver());
+        assert!(state.driver.is_none() && !state.mcp_dirty);
+        assert!(!state.is_evictable());
+    }
+    m.wake_session(&sid).await?;
+    assert_eq!(m.reap_idle_drivers(Duration::ZERO).await, 1);
+    assert_state(m, &sid, Some(SessionStatus::Idle), &["搁置消息"]).await?;
+    m.send_message(&sid, "主动继续", Vec::new(), false).await?;
+    collect_turns(&mut rx, false, 2).await?;
+    assert_eq!(*h.log.lock().await, ["block", "主动继续", "搁置消息"]);
+    m.shutdown_all().await;
+    let _ = tokio::fs::remove_dir_all(&h.dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopping_cold_turn_with_installed_driver_settles_locally_and_runs_system_queue()
+-> TestResult {
+    let h = harness().await?;
+    let (m, (sid, mut rx)) = (&h.manager, open_session(&h).await?);
+    m.wake_session(&sid).await?;
+    let live = m.live_for(&sid).await?;
+    // 先安装驱动，再用预热闸门卡住后台投递，精确复现句柄已存在、send_turn 尚未调用的窗口。
+    let init = live.driver_init.lock().await;
+    {
+        let _action = live.action.lock().await;
+        crate::sessions::turn::spawn_cold_chat_turn(&m.engine, &live, "不应投递", Vec::new(), true)
+            .await?;
+        let state = live.inner.lock().await;
+        assert!(state.driver.is_some() && state.cold_launching);
+    }
+    let held = queue_user(m, &sid, "待处理", false).await?;
+    assert!(m.send_system_message(&sid, "系统提醒".into()).await?);
+    let release = async {
+        let result = collect_turns(&mut rx, true, 0).await;
+        drop(init);
+        result
+    };
+    let (stopped, interrupted) = tokio::join!(m.interrupt_session(&sid), release);
+    stopped?;
+    interrupted?;
+    assert_eq!(h.interrupts.load(Ordering::SeqCst), 0);
+    assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::System]);
+    assert_eq!(*h.log.lock().await, ["系统提醒"]);
+    assert_state(m, &sid, Some(SessionStatus::Idle), &["待处理"]).await?;
+    assert!(live.inner.lock().await.hold_queue);
+    assert_eq!(m.cancel_queued_message(&sid, &held).await?.text, "待处理");
+    let state = live.inner.lock().await;
+    assert!(!state.hold_queue && !state.cold_launching && state.turn_id.is_none());
+    drop(state);
+    m.shutdown_all().await;
+    let _ = tokio::fs::remove_dir_all(&h.dir).await;
+    Ok(())
+}

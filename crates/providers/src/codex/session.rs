@@ -67,28 +67,32 @@ impl CodexSession {
         Ok((Self { state }, rx))
     }
 
-    async fn begin_turn_state(&self, compacting: bool) -> Result<(), ProviderError> {
-        self.state.flags.try_begin_turn()?;
-        self.state.compacting.store(compacting, Ordering::SeqCst);
+    async fn begin_turn_state(&self, compacting: bool) -> Result<u64, ProviderError> {
+        let _gate = self.state.start_gate.lock().await;
+        // 在发布轮号前设置类型，避免打断已看见新轮却仍按普通对话处理压缩。
+        if !self.state.flags.is_active() {
+            self.state.compacting.store(compacting, Ordering::SeqCst);
+        }
+        let turn_gen = self.state.flags.try_begin_turn()?;
         self.state.turn_stream.lock().await.reset();
         self.state.usage_tracker.lock().await.begin_turn();
-        Ok(())
+        Ok(turn_gen)
     }
 }
 
 #[async_trait]
 impl DriverSession for CodexSession {
     async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError> {
-        self.begin_turn_state(false).await?;
+        let turn_gen = self.begin_turn_state(false).await?;
         let state = Arc::clone(&self.state);
         tokio::spawn(async move {
-            if let Err(err) = start_turn(&state, &input).await {
+            if let Err(err) = start_turn(&state, turn_gen, &input).await {
                 let cancelled = state.flags.is_cancelled();
                 let error = (!cancelled).then(|| {
                     let detail = redact_mcp_secrets(&err.to_string(), &state.mcp_servers);
                     ErrorPayload::new(ErrorCode::TurnFailed, detail)
                 });
-                state.finish_turn(false, cancelled, error).await;
+                state.finish_turn(turn_gen, false, cancelled, error).await;
             }
         });
         Ok(())
@@ -154,17 +158,19 @@ impl DriverSession for CodexSession {
     }
 
     async fn interrupt(&self) -> Result<(), ProviderError> {
-        if !self.state.flags.mark_cancelled() {
+        let Some(turn_gen) = self.state.flags.mark_cancelled() else {
             return Ok(());
-        }
+        };
         self.state.cancel_pending_requests().await;
         if self.state.compacting.load(Ordering::SeqCst) {
-            self.state.finish_turn(false, true, None).await;
+            self.state.finish_turn(turn_gen, false, true, None).await;
             return Ok(());
         }
         let conn = self.state.conn.get_alive().await;
         let turn_id = self.state.active_turn_id.lock().await.clone();
-        if let (Some(live), Some(turn_id)) = (conn, turn_id) {
+        if let (Some(live), Some(turn_id)) = (conn, turn_id)
+            && self.state.flags.current() == Some(turn_gen)
+        {
             let children = live.rpc.turn_children().await;
             if live
                 .rpc
@@ -176,7 +182,7 @@ impl DriverSession for CodexSession {
                 .await
                 .is_err()
             {
-                self.state.finish_turn(false, true, None).await;
+                self.state.finish_turn(turn_gen, false, true, None).await;
             }
             if let Some(children) = children {
                 children.reap().await;
@@ -204,32 +210,8 @@ impl DriverSession for CodexSession {
     }
 
     async fn compact(&self) -> Result<(), ProviderError> {
-        self.begin_turn_state(true).await?;
-        let state = Arc::clone(&self.state);
-        tokio::spawn(async move {
-            let live = match state.ensure_ready().await {
-                Ok(live) => live,
-                Err(err) => {
-                    let detail = redact_mcp_secrets(&err.to_string(), &state.mcp_servers);
-                    let error = ErrorPayload::new(ErrorCode::ProviderUnavailable, detail);
-                    state.finish_turn(false, false, Some(error)).await;
-                    return;
-                }
-            };
-            if let Err(err) = live
-                .rpc
-                .call(
-                    "thread/compact/start",
-                    json!({ "threadId": live.thread_id }),
-                    Some(TURN_START_TIMEOUT),
-                )
-                .await
-            {
-                let detail = redact_mcp_secrets(&err.to_string(), &state.mcp_servers);
-                let error = ErrorPayload::new(ErrorCode::TurnFailed, detail);
-                state.finish_turn(false, false, Some(error)).await;
-            }
-        });
+        let turn_gen = self.begin_turn_state(true).await?;
+        tokio::spawn(run_compact(Arc::clone(&self.state), turn_gen));
         Ok(())
     }
 
@@ -251,10 +233,55 @@ impl DriverSession for CodexSession {
     }
 }
 
-async fn start_turn(state: &Arc<CodexState>, input: &TurnInput) -> Result<(), ProviderError> {
+async fn run_compact(state: Arc<CodexState>, turn_gen: u64) {
+    if !state.flags.running(turn_gen) {
+        return;
+    }
+    let (code, err) = match state.ensure_ready().await {
+        Ok(live) => {
+            // 握手期间压缩可能已被打断，绝不能给复用该连接的新轮发送旧请求。
+            if !state.flags.running(turn_gen) {
+                return;
+            }
+            let Err(err) = live
+                .rpc
+                .call(
+                    "thread/compact/start",
+                    json!({ "threadId": live.thread_id }),
+                    Some(TURN_START_TIMEOUT),
+                )
+                .await
+            else {
+                return;
+            };
+            (ErrorCode::TurnFailed, err)
+        }
+        Err(err) => (ErrorCode::ProviderUnavailable, err),
+    };
+    if state.flags.running(turn_gen) {
+        let detail = redact_mcp_secrets(&err.to_string(), &state.mcp_servers);
+        state
+            .finish_turn(
+                turn_gen,
+                false,
+                false,
+                Some(ErrorPayload::new(code, detail)),
+            )
+            .await;
+    }
+}
+
+async fn start_turn(
+    state: &Arc<CodexState>,
+    turn_gen: u64,
+    input: &TurnInput,
+) -> Result<(), ProviderError> {
     let live = state.ensure_ready().await?;
+    if !state.flags.running(turn_gen) {
+        return Err(ProviderError::Process("已打断".into()));
+    }
     live.rpc.begin_turn().await;
-    if state.flags.is_cancelled() {
+    if !state.flags.running(turn_gen) {
         return Err(ProviderError::Process("已打断".into()));
     }
     let model = state.model.lock().await.clone();
@@ -274,6 +301,9 @@ async fn start_turn(state: &Arc<CodexState>, input: &TurnInput) -> Result<(), Pr
     }
     // JSON-RPC 回包和推送由两个任务处理；先绑定真正的轮次，再放行已排队的推送。
     let start = state.start_gate.lock().await;
+    if !state.flags.running(turn_gen) {
+        return Err(ProviderError::Process("已打断".into()));
+    }
     let res = live
         .rpc
         .call("turn/start", params, Some(TURN_START_TIMEOUT))
@@ -283,7 +313,7 @@ async fn start_turn(state: &Arc<CodexState>, input: &TurnInput) -> Result<(), Pr
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ProviderError::Process("Codex turn/start 未返回 turn.id".into()))?;
-    if state.flags.is_active() {
+    if state.flags.current() == Some(turn_gen) {
         *state.active_turn_id.lock().await = Some(tid.to_string());
         drop(start);
         // 若在 `turn/start` 往返期间用户已触发打断，拿到 turnId 后立刻补发原生打断。
@@ -300,3 +330,7 @@ async fn start_turn(state: &Arc<CodexState>, input: &TurnInput) -> Result<(), Pr
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

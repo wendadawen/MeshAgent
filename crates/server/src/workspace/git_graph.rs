@@ -5,7 +5,7 @@ use std::path::Path;
 use mesh_protocol::{GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile};
 
 use crate::workspace::external_files;
-use crate::workspace::git::{resolve_repo_root, run_git_stdout as run_git};
+use crate::workspace::git::{resolve_repo_root, run_git_bounded, run_git_stdout as run_git};
 use crate::workspace::git_diff_filter::{filter_sensitive_diff, is_repo_path_sensitive};
 use crate::workspace::traits::{GitGraphData, WorkspaceError};
 
@@ -40,13 +40,12 @@ fn validate_ref_name(name: &str) -> Result<&str, WorkspaceError> {
 }
 
 fn validate_rel_path(path: &str) -> Result<&str, WorkspaceError> {
-    let trimmed = path.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('-')
-        || trimmed.starts_with('/')
-        || trimmed.starts_with(':')
-        || trimmed.contains("..")
-        || trimmed.contains('\0')
+    if path.is_empty()
+        || path.starts_with('-')
+        || path.starts_with('/')
+        || path.starts_with(':')
+        || path.contains("..")
+        || path.contains('\0')
     {
         return Err(WorkspaceError::InvalidPath(format!(
             "无效的文件路径: {path}"
@@ -349,11 +348,10 @@ pub(super) async fn load_git_diff(
         args.push("--");
         args.push(p);
     }
-    let raw = run_git(&repo_root, &args).await?;
-    if !raw.trim().is_empty() {
-        return Ok(truncate_diff(filter_sensitive_diff(
-            &repo_root, data_dir, raw,
-        )));
+    let (raw, capped) = run_git_bounded(&repo_root, &args).await?;
+    if capped || !raw.trim().is_empty() {
+        let (diff, truncated) = truncate_diff(filter_sensitive_diff(&repo_root, data_dir, raw));
+        return Ok((diff, capped || truncated));
     }
     // 仅在合法 Git 仓库内对未跟踪常规非敏感文本文件生成新增预览（严格校验软链接逃逸、敏感黑名单与读取上限）。
     if !staged && let Some(p) = clean_path {
@@ -425,8 +423,8 @@ pub(super) async fn load_git_commit_detail(
         return Err(WorkspaceError::Git("当前目录不是 Git 仓库".into()));
     };
     let meta_args = ["show", "-s", "--format=%H%x1f%an%x1f%at%x1f%B", sha];
-    let status_args = ["show", "--name-status", "--format=", sha];
-    let numstat_args = ["show", "--numstat", "--format=", sha];
+    let status_args = ["show", "--name-status", "-z", "--format=", sha];
+    let numstat_args = ["show", "--numstat", "-z", "--format=", sha];
     let diff_args = [
         "show",
         "--format=",
@@ -437,9 +435,9 @@ pub(super) async fn load_git_commit_detail(
     ];
     let (meta_res, status_res, numstat_res, diff_res) = tokio::join!(
         run_git(&repo_root, &meta_args),
-        run_git(&repo_root, &status_args),
-        run_git(&repo_root, &numstat_args),
-        run_git(&repo_root, &diff_args),
+        run_git_bounded(&repo_root, &status_args),
+        run_git_bounded(&repo_root, &numstat_args),
+        run_git_bounded(&repo_root, &diff_args),
     );
     let meta_out = meta_res?;
     let fields: Vec<&str> = meta_out.splitn(4, '\x1f').collect();
@@ -451,47 +449,12 @@ pub(super) async fn load_git_commit_detail(
     let timestamp = fields[2].trim().parse::<i64>().unwrap_or(0) * 1000;
     let message = fields[3].trim().to_owned();
 
-    let status_out = status_res.unwrap_or_default();
-    let mut status_map = std::collections::HashMap::new();
-    for line in status_out.lines() {
-        let mut parts = line.split('\t');
-        let st = parts.next().unwrap_or("").trim();
-        let path = parts.next_back().unwrap_or("").trim();
-        if !st.is_empty() && !path.is_empty() {
-            status_map.insert(
-                path.to_owned(),
-                st.chars().next().unwrap_or('M').to_string(),
-            );
-        }
-    }
-
-    let numstat_out = numstat_res.unwrap_or_default();
-    let mut files = Vec::new();
-    for line in numstat_out.lines() {
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() < 3 {
-            continue;
-        }
-        let additions = parts[0].trim().parse::<u32>().unwrap_or(0);
-        let deletions = parts[1].trim().parse::<u32>().unwrap_or(0);
-        let path = parts[2].trim().to_owned();
-        if is_repo_path_sensitive(&repo_root, data_dir, &path) {
-            continue;
-        }
-        let status = status_map
-            .get(&path)
-            .cloned()
-            .unwrap_or_else(|| "M".to_owned());
-        files.push(GitFileChange {
-            path,
-            status,
-            additions,
-            deletions,
-        });
-    }
-
-    let raw_diff = diff_res.unwrap_or_default();
+    let (status_out, status_capped) = status_res?;
+    let (numstat_out, numstat_capped) = numstat_res?;
+    let files = parse_commit_files(&repo_root, data_dir, &status_out, &numstat_out);
+    let (raw_diff, diff_capped) = diff_res?;
     let (diff, truncated) = truncate_diff(filter_sensitive_diff(&repo_root, data_dir, raw_diff));
+    let truncated = truncated || diff_capped || status_capped || numstat_capped;
 
     Ok(GitCommitDetail {
         sha: full_sha,
@@ -502,4 +465,61 @@ pub(super) async fn load_git_commit_detail(
         diff,
         truncated,
     })
+}
+
+// -z 的状态、路径各自占一个字段；重命名的 numstat 则以空路径引出旧、新两个字段。
+pub(super) fn parse_commit_files(
+    repo: &Path,
+    data: &Path,
+    status: &str,
+    numstat: &str,
+) -> Vec<GitFileChange> {
+    // 有界读取可能截在路径中间，绝不能将尾部残片当作真实文件名。
+    let complete = |s: &str| s.rfind('\0').map_or(0, |n| n + 1);
+    let mut fields = status[..complete(status)].split_terminator('\0');
+    let mut by_path = std::collections::HashMap::new();
+    while let Some(code) = fields.next() {
+        let Some(kind) = code.chars().next() else {
+            continue;
+        };
+        let Some(first) = fields.next() else { break };
+        let path = if matches!(kind, 'R' | 'C') {
+            let Some(new) = fields.next() else { break };
+            new
+        } else {
+            first
+        };
+        by_path.insert(path, kind);
+    }
+    let mut fields = numstat[..complete(numstat)].split_terminator('\0');
+    let mut files = Vec::new();
+    while let Some(record) = fields.next() {
+        let mut parts = record.splitn(3, '\t');
+        let (Some(add), Some(del), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let path = if path.is_empty() {
+            let (Some(old), Some(new)) = (fields.next(), fields.next()) else {
+                break;
+            };
+            if is_repo_path_sensitive(repo, data, old) {
+                continue;
+            }
+            new
+        } else {
+            path
+        };
+        let Some(kind) = by_path.get(path) else {
+            continue;
+        };
+        if !path.is_empty() && !is_repo_path_sensitive(repo, data, path) {
+            files.push(GitFileChange {
+                path: path.to_owned(),
+                status: kind.to_string(),
+                additions: add.parse().unwrap_or(0),
+                deletions: del.parse().unwrap_or(0),
+            });
+        }
+    }
+    files
 }

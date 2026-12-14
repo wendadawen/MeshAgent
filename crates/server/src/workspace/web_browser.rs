@@ -422,12 +422,19 @@ mod tests {
         assert!(first.ws_url.starts_with(&ws_prefix));
         let vp = crate::workspace::CdpViewport::from_request(1280, 800, Some(2), Some(false));
         assert!(
-            mgr.cdp_attach("s2", "s2", "t-foreign", &first.ws_url, vp)
-                .await
-                .is_err(),
+            mgr.cdp_attach(
+                uuid::Uuid::nil(),
+                "s2",
+                "s2",
+                "t-foreign",
+                &first.ws_url,
+                vp
+            )
+            .await
+            .is_err(),
             "其他会话不得接管 s1 归属的标签"
         );
-        mgr.cdp_attach("s1", "s1", "t1", &first.ws_url, vp)
+        mgr.cdp_attach(uuid::Uuid::nil(), "s1", "s1", "t1", &first.ws_url, vp)
             .await
             .expect("cdp_attach");
 

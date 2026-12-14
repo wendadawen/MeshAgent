@@ -27,6 +27,7 @@ export const EMPTY_TIMELINE: Timeline = {
   loaded: false,
   hasMore: false,
   loadingMore: false,
+  loadEarlierFailed: false,
   lastUser: null,
   userPending: false,
   context: null,
@@ -119,6 +120,7 @@ export function prependOlderEvents(
     firstSeq: nextFirstSeq,
     hasMore,
     loadingMore: false,
+    loadEarlierFailed: false,
     contextHistory,
     contextPeak: current.statsAuthoritative
       ? current.contextPeak

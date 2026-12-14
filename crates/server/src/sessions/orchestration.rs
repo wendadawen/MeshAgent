@@ -155,7 +155,7 @@ impl SessionManager {
             .respond_approval(approval_id, decision)
             .await
             .map_err(provider_err)?;
-        let session = {
+        let (rev, session) = {
             let mut state = live.inner.lock().await;
             state.pending.retain(|item| item.id != approval_id);
             state.flush_wait_if_clear();
@@ -163,20 +163,18 @@ impl SessionManager {
                 state.session.status = SessionStatus::Running;
             }
             state.session.updated_at = now_ms();
-            state.session.clone()
+            state.snapshot()
         };
-        engine::persist(&self.engine, &session).await?;
-        let sid = session.id.clone();
-        engine::publish(
+        live.persist_snapshot(
             &self.engine,
-            Some(&sid),
-            Event::ApprovalResolved {
+            rev,
+            &session,
+            Some(Event::ApprovalResolved {
                 approval_id: approval_id.to_owned(),
                 decision,
-            },
+            }),
         )
-        .await?;
-        engine::publish_session(&self.engine, &session).await
+        .await
     }
 
     /// 由用户直接回答待处理提问请求。
@@ -277,7 +275,7 @@ impl SessionManager {
                 .await
                 .map_err(provider_err)?;
         }
-        let session = {
+        let (rev, session) = {
             let mut state = live.inner.lock().await;
             state
                 .pending_questions
@@ -289,21 +287,19 @@ impl SessionManager {
                 }
             }
             state.session.updated_at = now_ms();
-            state.session.clone()
+            state.snapshot()
         };
-        engine::persist(&self.engine, &session).await?;
-        let sid = session.id.clone();
-        engine::publish(
+        live.persist_snapshot(
             &self.engine,
-            Some(&sid),
-            Event::QuestionResolved {
+            rev,
+            &session,
+            Some(Event::QuestionResolved {
                 question_id: question_id.to_owned(),
                 answer: answer.to_owned(),
                 resolved_by: actor,
-            },
+            }),
         )
         .await?;
-        engine::publish_session(&self.engine, &session).await?;
         if is_deferred {
             if let Some(dispatch) = deferred_dispatch {
                 begin_collab_turn(&self.engine, &live, TurnKind::Chat, answer, dispatch).await?;

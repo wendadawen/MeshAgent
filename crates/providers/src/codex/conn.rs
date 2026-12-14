@@ -13,8 +13,8 @@ use tracing::warn;
 
 use crate::codex::map::{
     approval_cancel_reply, approval_policy, approval_reply, build_thread_params,
-    is_valid_codex_server_key, is_valid_env_key, map_agent_message_completed, map_notification,
-    parse_approval_request, parse_turn_completed, parse_user_question,
+    is_valid_codex_server_key, is_valid_env_key, map_notification, parse_approval_request,
+    parse_turn_completed, parse_user_question,
 };
 use crate::codex::stream::CodexTurnStream;
 use crate::codex::usage::CodexUsageTracker;
@@ -159,22 +159,24 @@ impl CodexState {
 
     pub(super) async fn finish_turn(
         &self,
+        turn_gen: u64,
         ok: bool,
         interrupted: bool,
         error: Option<ErrorPayload>,
     ) {
-        if !self.flags.finish_turn() {
+        let _gate = self.start_gate.lock().await;
+        let Some(cancelled) = self.flags.finish_turn(turn_gen) else {
             return;
-        }
+        };
         self.compacting.store(false, Ordering::SeqCst);
         *self.active_turn_id.lock().await = None;
         self.turn_stream.lock().await.reset();
         let usage = self.usage_tracker.lock().await.finish_turn();
         self.cancel_pending_requests().await;
         let _ = self.events.send(DriverEvent::TurnFinished {
-            ok,
-            interrupted,
-            error,
+            ok: ok && !cancelled,
+            interrupted: interrupted || cancelled,
+            error: error.filter(|_| !cancelled),
             usage,
         });
     }
@@ -330,15 +332,19 @@ async fn pump_inbound(
     while let Some(msg) = rx.recv().await {
         match msg {
             RpcInbound::Notification { method, params } => {
+                let turn_gen = state.flags.current();
                 if !super::routing::accept_parent_event(&state, &rpc, &method, &params).await {
                     continue;
                 }
-                if !state.flags.is_active() {
+                if state.flags.current() != turn_gen {
+                    continue;
+                }
+                let Some(turn_gen) = turn_gen else {
                     if method == "thread/tokenUsage/updated" {
                         state.usage_tracker.lock().await.observe_idle(&params);
                     }
                     continue;
-                }
+                };
                 if method == "thread/tokenUsage/updated" {
                     state.usage_tracker.lock().await.observe_turn(&params);
                 }
@@ -348,7 +354,9 @@ async fn pump_inbound(
                     let error = err
                         .filter(|_| !cancelled)
                         .map(|detail| ErrorPayload::new(ErrorCode::TurnFailed, detail));
-                    state.finish_turn(ok && !cancelled, cancelled, error).await;
+                    state
+                        .finish_turn(turn_gen, ok && !cancelled, cancelled, error)
+                        .await;
                     continue;
                 }
                 if matches!(method.as_str(), "item/started" | "item/completed")
@@ -388,12 +396,9 @@ async fn pump_inbound(
                     continue;
                 }
                 if method == "item/completed" {
-                    let (skip_msg, already_streamed) =
-                        state.turn_stream.lock().await.on_item_completed(&params);
-                    if !skip_msg {
-                        for event in map_agent_message_completed(&params, already_streamed) {
-                            let _ = state.events.send(event);
-                        }
+                    let events = state.turn_stream.lock().await.completion_events(&params);
+                    for event in events {
+                        let _ = state.events.send(event);
                     }
                     for event in map_notification(&method, &params) {
                         let _ = state.events.send(event);
@@ -417,6 +422,7 @@ async fn pump_inbound(
                 let _ = ack.send(());
             }
             RpcInbound::Closed { stderr } => {
+                let turn_gen = state.flags.current();
                 if !state.conn.clear_if(|cur| Arc::ptr_eq(&cur.rpc, &rpc)).await {
                     break;
                 }
@@ -426,11 +432,11 @@ async fn pump_inbound(
                     &state.mcp_servers,
                     state.flags.is_stopped(),
                 );
-                if state.flags.is_active() {
+                if let Some(turn_gen) = turn_gen {
                     let cancelled = state.flags.is_cancelled();
                     let error =
                         (!cancelled).then(|| ErrorPayload::new(ErrorCode::AgentExited, stderr));
-                    state.finish_turn(false, cancelled, error).await;
+                    state.finish_turn(turn_gen, false, cancelled, error).await;
                 }
                 let _ = state
                     .events
@@ -494,6 +500,36 @@ async fn handle_server_request(
 }
 
 #[cfg(test)]
+impl CodexState {
+    pub(super) fn for_test() -> (Self, mpsc::UnboundedReceiver<DriverEvent>) {
+        let (events, rx) = mpsc::unbounded_channel();
+        let state = Self {
+            bin: PathBuf::from("codex"),
+            cwd: std::env::temp_dir(),
+            mcp_servers: Vec::new(),
+            auto_compact_tokens: None,
+            system_prompt: None,
+            events,
+            external_id: Mutex::new(None),
+            model: Mutex::new("default".into()),
+            effort: Mutex::new(None),
+            permission: Mutex::new(PermissionMode::Auto),
+            conn: ConnSlot::default(),
+            ready_gate: Mutex::new(()),
+            approvals: PendingMap::default(),
+            questions: PendingMap::default(),
+            active_turn_id: Mutex::new(None),
+            start_gate: Mutex::new(()),
+            usage_tracker: Mutex::new(CodexUsageTracker::default()),
+            turn_stream: Mutex::new(CodexTurnStream::default()),
+            flags: TurnFlags::default(),
+            compacting: AtomicBool::new(false),
+        };
+        (state, rx)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -530,29 +566,8 @@ mod tests {
 
     #[tokio::test]
     async fn finish_turn_resets_turn_stream_dedup_state() {
-        let (events, _rx) = mpsc::unbounded_channel();
-        let state = CodexState {
-            bin: PathBuf::from("codex"),
-            cwd: std::env::temp_dir(),
-            mcp_servers: Vec::new(),
-            auto_compact_tokens: None,
-            system_prompt: None,
-            events,
-            external_id: Mutex::new(None),
-            model: Mutex::new("default".into()),
-            effort: Mutex::new(None),
-            permission: Mutex::new(PermissionMode::Auto),
-            conn: ConnSlot::default(),
-            ready_gate: Mutex::new(()),
-            approvals: PendingMap::default(),
-            questions: PendingMap::default(),
-            active_turn_id: Mutex::new(Some("t1".into())),
-            start_gate: Mutex::new(()),
-            usage_tracker: Mutex::new(CodexUsageTracker::default()),
-            turn_stream: Mutex::new(CodexTurnStream::default()),
-            flags: TurnFlags::default(),
-            compacting: AtomicBool::new(false),
-        };
+        let (state, _rx) = CodexState::for_test();
+        *state.active_turn_id.lock().await = Some("t1".into());
         state.flags.set_active_for_test(true);
         let _ = state.turn_stream.lock().await.on_delta(
             mesh_protocol::StreamChannel::Text,
@@ -560,14 +575,13 @@ mod tests {
             "hi".into(),
         );
         // 模拟 interrupt 直接调 finish_turn（未收到 turn/completed）。
-        state.finish_turn(false, true, None).await;
+        state.finish_turn(0, false, true, None).await;
         // 下一轮非流式 item/completed 不得被上一轮残留状态误判为已流式输出。
-        let (skip, already) = state
+        let completion = state
             .turn_stream
             .lock()
             .await
             .on_item_completed(&json!({ "item": { "type": "agentMessage", "id": "m1" } }));
-        assert!(!skip);
-        assert!(!already);
+        assert_eq!(completion, crate::codex::map::TextCompletion::Fresh);
     }
 }

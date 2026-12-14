@@ -57,6 +57,7 @@ async fn gui_hub_recovers_build_tools_without_loading_shell_profiles() -> Result
     let (tx, mut notices) = mpsc::unbounded_channel();
     tasks.set_wake_callback(Arc::new(move |notice| {
         let _ = tx.send(notice);
+        Box::pin(async { Ok(()) })
     }));
     let task = tasks
         .spawn_command(

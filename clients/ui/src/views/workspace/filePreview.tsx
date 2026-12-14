@@ -43,7 +43,10 @@ export function FilePreviewPane(props: {
   const ext = fileExt(file.path);
   const isHtml = (ext === "html" || ext === "htm") && !file.binary;
   const isMarkdown = (ext === "md" || ext === "markdown" || ext === "mdx") && !file.binary;
-  const isSvg = ext === "svg" && Boolean(file.data_base64);
+  const isSvgType = ext === "svg" || file.mime_type === "image/svg+xml";
+  const hasSvgInline =
+    isSvgType && !file.data_base64 && !file.binary && !file.truncated && Boolean(file.content);
+  const isSvg = isSvgType && (Boolean(file.data_base64) || hasSvgInline);
   const isTable = (ext === "csv" || ext === "tsv") && !file.binary;
   const isJson = ext === "json" && !file.binary;
   const isCanvas = file.path.toLowerCase().endsWith(".canvas.tsx") && !file.binary;
@@ -65,6 +68,7 @@ export function FilePreviewPane(props: {
   const [searchQuery, setSearchQuery] = useState("");
   const [activeHitIdx, setActiveHitIdx] = useState(0);
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
+  const [svgBlobUrl, setSvgBlobUrl] = useState<string | null>(null);
   const moreRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
   const prevPathRef = useRef(file.path);
@@ -146,6 +150,18 @@ export function FilePreviewPane(props: {
     return () => URL.revokeObjectURL(url);
   }, [isPdf, inlinePdf, file.data_base64]);
 
+  // 前瞻兼容后端 SVG 去重：无 data_base64 且文本未截断时，直接用 content 构造 Blob URL 预览。
+  useEffect(() => {
+    if (!hasSvgInline) {
+      setSvgBlobUrl(null);
+      return;
+    }
+    const blob = new Blob([file.content], { type: "image/svg+xml" });
+    const url = URL.createObjectURL(blob);
+    setSvgBlobUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [hasSvgInline, file.content]);
+
   const displayedSource = useMemo(() => {
     if (!isJson || !prettyJson || file.binary) return file.content;
     try {
@@ -189,7 +205,11 @@ export function FilePreviewPane(props: {
   );
 
   const imgSrc =
-    file.mime_type && file.data_base64 ? `data:${file.mime_type};base64,${file.data_base64}` : null;
+    file.mime_type && file.data_base64
+      ? `data:${file.mime_type};base64,${file.data_base64}`
+      : isSvgType && file.data_base64
+        ? `data:image/svg+xml;base64,${file.data_base64}`
+        : svgBlobUrl;
 
   const resolveMdImage = useCallback(
     async (src: string): Promise<string | null> => {
@@ -218,7 +238,9 @@ export function FilePreviewPane(props: {
         const url =
           res.mime_type && res.data_base64 && res.mime_type.startsWith("image/")
             ? `data:${res.mime_type};base64,${res.data_base64}`
-            : null;
+            : res.mime_type === "image/svg+xml" && !res.truncated && res.content
+              ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(res.content)}`
+              : null;
         cache.set(cacheKey, url);
         return url;
       } catch {
@@ -409,13 +431,17 @@ export function FilePreviewPane(props: {
             onCopy={writeClipboard}
           />
         </div>
-      ) : isSvg && imgSrc && viewMode === "preview" ? (
-        <div className={styles.imageStage}>
-          <button type="button" className={styles.imageBtn} onClick={() => openLightbox(imgSrc)}>
-            <img src={imgSrc} alt={file.path} className={styles.imagePreview} />
-          </button>
-          <span className={styles.imageMeta}>SVG · {formatBytes(file.size)}</span>
-        </div>
+      ) : isSvg && viewMode === "preview" ? (
+        imgSrc ? (
+          <div className={styles.imageStage}>
+            <button type="button" className={styles.imageBtn} onClick={() => openLightbox(imgSrc)}>
+              <img src={imgSrc} alt={file.path} className={styles.imagePreview} />
+            </button>
+            <span className={styles.imageMeta}>SVG · {formatBytes(file.size)}</span>
+          </div>
+        ) : (
+          <div className={styles.empty}>正在加载 SVG…</div>
+        )
       ) : isTable && viewMode === "preview" && tableRows.length > 0 ? (
         <div className={styles.tableWrap}>
           <table className={styles.csvTable}>

@@ -162,3 +162,49 @@ fn parse_status_files_z_preserves_unicode_spaces_renames_and_filters_sensitive()
         ]
     );
 }
+
+#[tokio::test]
+async fn bounded_pipes_do_not_wait_for_another_never_ending_pipe() {
+    let (_held, pending) = tokio::io::duplex(1);
+    let (out, err, capped) = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_pipes(tokio::io::repeat(42), pending),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(capped && err.is_empty());
+    assert_eq!(out.len(), STDOUT_LIMIT);
+    let (out, err, capped) = read_pipes(tokio::io::empty(), tokio::io::repeat(0))
+        .await
+        .unwrap();
+    assert!(capped && out.is_empty());
+    assert_eq!(err.len(), STDERR_LIMIT);
+}
+
+#[test]
+fn commit_rename_and_copy_preserve_exact_destination_names() {
+    let files = git_graph::parse_commit_files(
+        Path::new("."),
+        Path::new(""),
+        "R098\0a\0 b\t文\n \0C100\0old\0new\0A\0plain\0M\0partial",
+        concat!(
+            "2\t1\t\0a\0 b\t文\n \0",
+            "-\t-\t\0old\0new\0",
+            "1\t0\tplain\0",
+            "2\t0\tpartial"
+        ),
+    );
+    let changes: Vec<_> = files
+        .iter()
+        .map(|f| (f.path.as_str(), f.status.as_str(), f.additions, f.deletions))
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            (" b\t文\n ", "R", 2, 1),
+            ("new", "C", 0, 0),
+            ("plain", "A", 1, 0)
+        ]
+    );
+}

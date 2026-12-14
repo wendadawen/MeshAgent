@@ -384,6 +384,10 @@ pub enum Reply {
         queued: bool,
         queue_id: Option<String>,
     },
+    /// 撤回排队消息后返回包含原始图片附件的完整排队项，供前端无损还原至输入框。
+    QueuedMessage {
+        message: Box<QueuedMessage>,
+    },
     Processes {
         processes: Vec<SessionProcessInfo>,
     },

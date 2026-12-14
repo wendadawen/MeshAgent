@@ -266,41 +266,33 @@ async fn cdp_attach_verifies_ownership_and_allows_parent_view_and_reconnect() {
         let ws_wrong_port = format!("ws://127.0.0.1:{other_port}/devtools/page/t-a");
 
         // 禁止接管其他会话、无主页面、浏览器级地址或非当前实例端口。
-        assert!(
-            manager
-                .cdp_attach("root-a", "root-a", "tab-foreign", &ws_b, vp)
-                .await
-                .is_err()
-        );
-        assert!(
-            manager
-                .cdp_attach("root-a", "root-a", "tab-unowned", &ws_unowned, vp)
-                .await
-                .is_err()
-        );
-        assert!(
-            manager
-                .cdp_attach("root-a", "root-a", "tab-browser", &browser_url, vp)
-                .await
-                .is_err()
-        );
-        assert!(
-            manager
-                .cdp_attach("root-a", "root-a", "tab-port", &ws_wrong_port, vp)
-                .await
-                .is_err()
-        );
+        let old_conn = uuid::Uuid::new_v4();
+        let new_conn = uuid::Uuid::new_v4();
+        for (tab, url) in [
+            ("tab-foreign", &ws_b),
+            ("tab-unowned", &ws_unowned),
+            ("tab-browser", &browser_url),
+            ("tab-port", &ws_wrong_port),
+        ] {
+            assert!(
+                manager
+                    .cdp_attach(old_conn, "root-a", "root-a", tab, url, vp)
+                    .await
+                    .is_err(),
+                "不应允许附着 {tab}"
+            );
+        }
         assert!(path_rx.try_recv().is_err(), "拒绝的附着不得发起 CDP 连接");
 
         // 子会话附着本根会话标签；其他会话尝试撞同 tab_id 不得挤掉合法流。
         manager
-            .cdp_attach("child-a", "root-a", "stream-a", &ws_a, vp)
+            .cdp_attach(old_conn, "child-a", "root-a", "stream-a", &ws_a, vp)
             .await
             .unwrap();
         assert_eq!(path_rx.recv().await.as_deref(), Some("/devtools/page/t-a"));
         assert!(
             manager
-                .cdp_attach("root-b", "root-b", "stream-a", &ws_b, vp)
+                .cdp_attach(old_conn, "root-b", "root-b", "stream-a", &ws_b, vp)
                 .await
                 .is_err()
         );
@@ -308,16 +300,27 @@ async fn cdp_attach_verifies_ownership_and_allows_parent_view_and_reconnect() {
 
         // 父会话查看子会话页面，以及同会话重连，均应成功。
         manager
-            .cdp_attach("root-a", "root-a", "stream-a", &ws_a, vp)
+            .cdp_attach(old_conn, "root-a", "root-a", "stream-a", &ws_a, vp)
             .await
             .unwrap();
         assert_eq!(path_rx.recv().await.as_deref(), Some("/devtools/page/t-a"));
         manager
-            .cdp_attach("root-a", "root-a", "stream-a", &ws_a, vp)
+            .cdp_attach(new_conn, "root-a", "root-a", "stream-a", &ws_a, vp)
             .await
             .unwrap();
         assert_eq!(path_rx.recv().await.as_deref(), Some("/devtools/page/t-a"));
 
+        manager.detach_for_conn(old_conn).await;
+        assert!(
+            manager.cdp_resize("stream-a", vp).await.is_ok(),
+            "旧连接断开不能清除新流"
+        );
+        manager.detach_for_conn(new_conn).await;
+        assert!(manager.cdp_tabs.lock().await.is_empty());
+        manager
+            .verify_attach_owner("root-a", port, "t-a")
+            .await
+            .unwrap();
         manager.cdp_detach("stream-a").await;
         let _ = stop_tx.send(());
         server.await.unwrap();
@@ -434,7 +437,7 @@ async fn archive_detaches_child_stream_closes_tabs_and_silences_disconnect_callb
             ("root-d", "root-d", "stream-d", "t-d"),
         ] {
             let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/{tid}");
-            manager.cdp_attach(sid, oid, tab, &ws_url, vp).await.unwrap();
+            manager.cdp_attach(uuid::Uuid::nil(), sid, oid, tab, &ws_url, vp).await.unwrap();
             assert_eq!(attached_rx.recv().await.as_deref(), Some(tid));
         }
 
@@ -556,7 +559,7 @@ async fn archive_racing_with_inflight_cdp_attach_rejects_commit_and_retry() {
         ] {
             let ws = format!("ws://127.0.0.1:{port}/devtools/page/{tid}");
             let mgr = manager.clone();
-            let attach = tokio::spawn(async move { mgr.cdp_attach(owner, owner, tab, &ws, vp).await });
+            let attach = tokio::spawn(async move { mgr.cdp_attach(uuid::Uuid::nil(), owner, owner, tab, &ws, vp).await });
             assert_eq!(arrived_rx.recv().await.as_deref(), Some(tid));
             manager.close_tabs_for_owner(owner).await;
             release.notify_waiters();

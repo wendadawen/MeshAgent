@@ -7,6 +7,7 @@ use mesh_protocol::{
     Command, ErrorCode, ErrorPayload, Event, HubScope, HubSettings, Reply, RpcResult,
 };
 use mesh_transport::sanitize_relay_url_for_pairing;
+use std::sync::Arc;
 
 use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
@@ -17,7 +18,8 @@ use crate::sessions::{CreateSessionParams, SwitchAgentParams};
 
 /// 按身份分发一条指令。未配对连接只能兑换配对码。
 pub(crate) async fn dispatch(
-    state: &AppState,
+    state: &Arc<AppState>,
+    conn_id: uuid::Uuid,
     principal: Option<&Principal>,
     peer: &str,
     command: Command,
@@ -175,11 +177,10 @@ pub(crate) async fn dispatch(
                 .map(str::trim)
                 .filter(|k| !k.is_empty())
                 .map(|k| format!("create:{link_id}:{k}"));
-            if let Some(ref key) = idem_key
-                && let Some(cached) = state.idempotency.get(key).await
-            {
-                return ok(cached);
-            }
+            let reservation = match state.idempotency.reserve(idem_key).await {
+                Ok(guard) => guard,
+                Err(cached) => return RpcResult::Ok(cached),
+            };
             match state
                 .sessions
                 .create_session(CreateSessionParams {
@@ -197,9 +198,7 @@ pub(crate) async fn dispatch(
             {
                 Ok(session) => {
                     let reply = Reply::Session(Box::new(session.clone()));
-                    if let Some(key) = idem_key {
-                        state.idempotency.put(key, reply.clone()).await;
-                    }
+                    reservation.complete(&reply);
                     model_prefs::remember_session_model(state, &session).await;
                     ok(reply)
                 }
@@ -246,11 +245,10 @@ pub(crate) async fn dispatch(
                 .map(str::trim)
                 .filter(|k| !k.is_empty())
                 .map(|k| format!("send:{link_id}:{session_id}:{k}"));
-            if let Some(ref key) = idem_key
-                && let Some(cached) = state.idempotency.get(key).await
-            {
-                return ok(cached);
-            }
+            let reservation = match state.idempotency.reserve(idem_key).await {
+                Ok(guard) => guard,
+                Err(cached) => return RpcResult::Ok(cached),
+            };
             match state
                 .sessions
                 .send_message(&session_id, &text, images, steer)
@@ -258,9 +256,7 @@ pub(crate) async fn dispatch(
             {
                 Ok((queued, queue_id)) => {
                     let reply = Reply::MessageAccepted { queued, queue_id };
-                    if let Some(key) = idem_key {
-                        state.idempotency.put(key, reply.clone()).await;
-                    }
+                    reservation.complete(&reply);
                     ok(reply)
                 }
                 Err(error) => fail(error),
@@ -280,10 +276,16 @@ pub(crate) async fn dispatch(
         Command::CancelQueuedMessage {
             session_id,
             queue_id,
-        } => ack(state
+        } => match state
             .sessions
             .cancel_queued_message(&session_id, &queue_id)
-            .await),
+            .await
+        {
+            Ok(removed) => ok(Reply::QueuedMessage {
+                message: Box::new(removed),
+            }),
+            Err(error) => fail(error),
+        },
         Command::InterruptSession { session_id } => {
             ack(state.sessions.interrupt_session(&session_id).await)
         }
@@ -349,14 +351,13 @@ pub(crate) async fn dispatch(
         Command::ArchiveSession {
             session_id,
             archived,
-        } => match state.sessions.archive_session(&session_id, archived).await {
-            Ok(session) => {
-                if archived {
-                    workspace::cleanup_session_resources(state, &session_id).await;
-                }
-                ok(Reply::Session(Box::new(session)))
-            }
-            Err(error) => fail(error),
+        } => match spawn_archive(Arc::clone(state), session_id, archived).await {
+            Ok(Ok(session)) => ok(Reply::Session(Box::new(session))),
+            Ok(Err(error)) => fail(error),
+            Err(err) => fail(ErrorPayload::new(
+                ErrorCode::Workspace,
+                format!("归档任务异常退出: {err}"),
+            )),
         },
         Command::PinSession { session_id, pinned } => {
             match state.sessions.pin_session(&session_id, pinned).await {
@@ -447,8 +448,23 @@ pub(crate) async fn dispatch(
                 Err(err) => fail(ErrorPayload::new(ErrorCode::Workspace, err.to_string())),
             }
         }
-        other => workspace::dispatch(state, other).await,
+        other => workspace::dispatch(state, conn_id, other).await,
     }
+}
+
+/// 独立任务一经启动即负责提交和清理；连接取消只会丢弃等待结果的句柄。
+pub(super) fn spawn_archive(
+    state: Arc<AppState>,
+    session_id: String,
+    archived: bool,
+) -> tokio::task::JoinHandle<Result<mesh_protocol::Session, crate::sessions::SessionError>> {
+    tokio::spawn(async move {
+        let result = state.sessions.archive_session(&session_id, archived).await;
+        if archived {
+            workspace::cleanup_if_archived(&state, &session_id, result.is_ok()).await;
+        }
+        result
+    })
 }
 
 fn ack(result: Result<(), crate::sessions::SessionError>) -> RpcResult {

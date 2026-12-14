@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::CertificateDer;
@@ -21,7 +22,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::Data;
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
-use crate::shared::{LimitedStream, MAX_WS_FRAME_BYTES, send_fragmented};
+use crate::shared::{LimitedStream, MAX_WS_FRAME_BYTES, configure_tcp_keepalive, send_fragmented};
 use crate::traits::{Channel, TransportError};
 
 /// 握手与鉴权完成前的底层读入字节上限（足敷 TLS 证书链 + HTTP 升级 + Noise XX + Hello）。
@@ -111,7 +112,7 @@ where
             )));
         }
     }
-    let _ = tcp.set_nodelay(true);
+    configure_tcp_keepalive(&tcp);
     let (limited, budget) = LimitedStream::new(tcp, initial_read_limit);
 
     let connector = if scheme == "wss" {
@@ -182,13 +183,15 @@ impl WsReader {
     }
 }
 
+type UnlockCallback = Box<dyn Fn() -> BoxFuture<'static, Result<(), TransportError>> + Send + Sync>;
+
 pub(crate) struct WsChannel {
     writer: Mutex<WsWriter>,
     reader: Mutex<WsReader>,
     peer: String,
     closed_tx: watch::Sender<bool>,
     read_budget: Option<Arc<AtomicUsize>>,
-    on_unlock: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_unlock: Option<UnlockCallback>,
 }
 
 impl WsChannel {
@@ -211,7 +214,7 @@ impl WsChannel {
         socket: ClientSocket,
         peer: String,
         read_budget: Arc<AtomicUsize>,
-        on_unlock: Arc<dyn Fn() + Send + Sync>,
+        on_unlock: UnlockCallback,
     ) -> Self {
         let (sink, stream) = futures_util::StreamExt::split(socket);
         Self::from_halves(
@@ -235,7 +238,10 @@ impl WsChannel {
             WsReader::Server(stream),
             peer,
             Some(read_budget),
-            Some(on_unlock),
+            Some(Box::new(move || {
+                on_unlock();
+                Box::pin(std::future::ready(Ok(())))
+            })),
         )
     }
 
@@ -244,7 +250,7 @@ impl WsChannel {
         reader: WsReader,
         peer: String,
         read_budget: Option<Arc<AtomicUsize>>,
-        on_unlock: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_unlock: Option<UnlockCallback>,
     ) -> Self {
         let (closed_tx, _) = watch::channel(false);
         Self {
@@ -392,13 +398,14 @@ impl Channel for WsChannel {
         self.peer.clone()
     }
 
-    fn unlock_large_frames(&self) {
+    async fn unlock_large_frames(&self) -> Result<(), TransportError> {
+        if let Some(cb) = &self.on_unlock {
+            cb().await?;
+        }
         if let Some(budget) = &self.read_budget {
             budget.store(usize::MAX, Ordering::Release);
         }
-        if let Some(cb) = &self.on_unlock {
-            cb();
-        }
+        Ok(())
     }
 }
 

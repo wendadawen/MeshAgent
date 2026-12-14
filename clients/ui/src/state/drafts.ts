@@ -210,6 +210,17 @@ export function clearSentDraft(
   });
 }
 
+/** 剥离已提交首句前缀与原图引用，兜底确保新建会话迁移草稿时绝不残留已发内容。 */
+function stripSentDraftPrefix(latest: Draft, sent: Draft): Draft {
+  let text = latest.text;
+  if (sent.text && text.startsWith(sent.text)) {
+    text = text.slice(sent.text.length).replace(/^\r?\n/, "");
+  }
+  const sentImgs = new Set(sent.images);
+  const images = latest.images.filter((img) => !sentImgs.has(img));
+  return { text, images };
+}
+
 /** 建会话成功后迁出新建草稿 key；切离原 Hub 时将未发内容留在该 Hub 新会话而不自动补发。 */
 export function commitCreatedNewChatDraft(
   s: DraftSlice,
@@ -218,21 +229,62 @@ export function commitCreatedNewChatDraft(
   sessionId: string,
   sentDraft: Draft,
   keepUnsentDraft: boolean,
+  wasCleared = false,
 ): DraftPatch {
   return patchTargetHub(s, targetHubId, (drafts, isCurrent, cache) => {
     const latest = drafts[key];
     const hasKey =
-      hasDraft(latest) || (isCurrent && s.newChat?.key === key) || cache?.newChat?.key === key;
+      wasCleared ||
+      hasDraft(latest) ||
+      (isCurrent && s.newChat?.key === key) ||
+      cache?.newChat?.key === key;
     if (keepUnsentDraft && !hasKey) return null;
     const next = { ...drafts };
     delete next[key];
     if (keepUnsentDraft) {
-      next[sessionId] = mergeDrafts(hasDraft(latest) ? latest : sentDraft, next[sessionId]);
+      const unsent = wasCleared
+        ? mergeDrafts(sentDraft, latest)
+        : hasDraft(latest)
+          ? latest
+          : sentDraft;
+      next[sessionId] = mergeDrafts(unsent, next[sessionId]);
     } else if (latest && latest !== sentDraft) {
-      next[sessionId] = latest;
+      const remaining = wasCleared ? latest : stripSentDraftPrefix(latest, sentDraft);
+      if (hasDraft(remaining)) {
+        next[sessionId] = mergeDrafts(remaining, next[sessionId]);
+      }
     }
     return { drafts: next, clearKey: key };
   });
+}
+
+/** 建会话失败时无损回填乐观清空的新建草稿；若中途已切离新建页则同步恢复新建草稿元信息。 */
+export function restoreFailedNewChatDraft(
+  s: DraftSlice,
+  targetHubId: string | null,
+  savedNewChat: NewChatDraft,
+  draft: Draft,
+): DraftPatch {
+  const key = savedNewChat.key;
+  if (s.hubId === targetHubId) {
+    const drafts = { ...s.drafts, [key]: mergeDrafts(draft, s.drafts[key]) };
+    if (s.newChat?.key === key || !targetHubId) return { drafts };
+    const prev = s.hubDrafts[targetHubId];
+    if (prev?.newChat && hasDraft(drafts[prev.newChat.key])) return { drafts };
+    return {
+      drafts,
+      hubDrafts: setHubCache(s.hubDrafts, targetHubId, {
+        drafts: prev?.drafts ?? {},
+        newChat: savedNewChat,
+      }),
+    };
+  }
+  if (!targetHubId || !s.hubs.some((h) => h.hubId === targetHubId)) return {};
+  const cache = s.hubDrafts[targetHubId];
+  const drafts = { ...(cache?.drafts ?? {}), [key]: mergeDrafts(draft, cache?.drafts[key]) };
+  const newChat =
+    cache?.newChat && hasDraft(drafts[cache.newChat.key]) ? cache.newChat : savedNewChat;
+  return { hubDrafts: setHubCache(s.hubDrafts, targetHubId, { drafts, newChat }) };
 }
 
 /** 将发送失败或排队撤回的内容前置还原到归属 Hub 的目标会话；已移除的 Hub 不再复活。 */

@@ -1,6 +1,6 @@
 // 用配对码或扫码添加 Hub 的弹窗。
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { QrScanner } from "../../components/QrScanner";
 import { Button, TextInput } from "../../components/controls";
@@ -24,6 +24,15 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(Boolean(props.initialScan && canScan));
+  const busyRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useModalBack(() => {
     if (scanning) setScanning(false);
@@ -31,15 +40,22 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
   });
 
   const connectWith = async (raw: string) => {
+    if (busyRef.current) return;
     if (!raw.trim()) {
       setError("请输入配对码");
       return;
     }
+    busyRef.current = true;
     setError("");
     setBusy(true);
-    const added = await addHub(raw);
-    setBusy(false);
-    if (added) closeDialog();
+    try {
+      const added = await addHub(raw);
+      if (!mountedRef.current) return;
+      if (added) closeDialog();
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) setBusy(false);
+    }
   };
 
   if (scanning) {
@@ -75,6 +91,7 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
         <TextInput
           grow
           autoFocus={!canScan}
+          disabled={busy}
           className={styles.full}
           value={code}
           placeholder="输入 ma1-… 配对码"
@@ -83,7 +100,10 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
             if (error) setError("");
           }}
           onKeyDown={(e) => {
-            if (isPlainEnter(e)) void connectWith(code);
+            if (isPlainEnter(e)) {
+              e.preventDefault();
+              void connectWith(code);
+            }
           }}
         />
         {canScan ? (

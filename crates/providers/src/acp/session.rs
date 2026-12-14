@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, PermissionMode, TurnUsage};
@@ -23,6 +24,7 @@ use crate::traits::{
 /// 对外暴露的 ACP 常驻会话句柄。
 pub(crate) struct AcpSession {
     state: Arc<AcpState>,
+    cancel_grace: Duration,
 }
 
 impl AcpSession {
@@ -64,17 +66,24 @@ impl AcpSession {
             }
         });
 
-        Ok((Self { state }, rx))
+        Ok((
+            Self {
+                state,
+                cancel_grace: Duration::from_secs(5),
+            },
+            rx,
+        ))
     }
 }
 
 #[async_trait]
 impl DriverSession for AcpSession {
     async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError> {
-        self.state.flags.try_begin_turn()?;
+        let turn_gen = self.state.flags.try_begin_turn()?;
+        let cancel_grace = self.cancel_grace;
         let state = Arc::clone(&self.state);
         tokio::spawn(async move {
-            run_turn(state, input).await;
+            run_turn(state, input, turn_gen, cancel_grace).await;
         });
         Ok(())
     }
@@ -101,19 +110,29 @@ impl DriverSession for AcpSession {
     }
 
     async fn interrupt(&self) -> Result<(), ProviderError> {
-        if !self.state.flags.mark_cancelled() {
+        let Some(turn_gen) = self.state.flags.mark_cancelled() else {
             return Ok(());
-        }
-        if let Some(prompt) = self.state.active_prompt.lock().await.as_mut() {
-            prompt.discard_error_frame();
+        };
+        {
+            let mut active = self.state.active_prompt.lock().await;
+            if self.state.flags.current() != Some(turn_gen) {
+                return Ok(());
+            }
+            if let Some(prompt) = active.as_mut() {
+                prompt.discard_error_frame();
+            }
         }
         self.state.cancel_pending_approvals().await;
-        if let Some(live) = self.state.conn.get_alive().await {
+        if let Some(live) = self.state.conn.get_alive().await
+            && self.state.flags.current() == Some(turn_gen)
+        {
             let children = live.rpc.turn_children().await;
-            let _ = live
-                .rpc
-                .notify("session/cancel", json!({ "sessionId": live.session_id }))
-                .await;
+            if self.state.flags.current() == Some(turn_gen) {
+                let _ = live
+                    .rpc
+                    .notify("session/cancel", json!({ "sessionId": live.session_id }))
+                    .await;
+            }
             if let Some(children) = children {
                 children.reap().await;
             }
@@ -180,8 +199,8 @@ impl DriverSession for AcpSession {
     }
 }
 
-async fn run_turn(state: Arc<AcpState>, input: TurnInput) {
-    let outcome = execute_turn(&state, &input).await;
+async fn run_turn(state: Arc<AcpState>, input: TurnInput, turn_gen: u64, cancel_grace: Duration) {
+    let outcome = execute_turn(&state, &input, turn_gen, cancel_grace).await;
     let prompt = state.active_prompt.lock().await.take();
     state.cancel_pending_approvals().await;
 
@@ -229,11 +248,13 @@ async fn run_turn(state: Arc<AcpState>, input: TurnInput) {
     }
     // 若本轮在 Ask 模式下批准过 `allow_always`，或轮中从 Auto 切回 Ask，必须在释放 turn_active 前关闭连接清除永久放行缓存。
     state.reset_allow_always_conn().await;
-    state.flags.finish_turn();
+    let Some(cancelled) = state.flags.finish_turn(turn_gen) else {
+        return;
+    };
     let _ = state.events.send(DriverEvent::TurnFinished {
-        ok,
-        interrupted,
-        error,
+        ok: ok && !cancelled,
+        interrupted: interrupted || cancelled,
+        error: error.filter(|_| !cancelled),
         usage,
     });
 }
@@ -241,6 +262,8 @@ async fn run_turn(state: Arc<AcpState>, input: TurnInput) {
 async fn execute_turn(
     state: &Arc<AcpState>,
     input: &TurnInput,
+    turn_gen: u64,
+    cancel_grace: Duration,
 ) -> Result<(String, Option<TurnUsage>), ProviderError> {
     state.reset_allow_always_conn().await;
     let live = state.ensure_ready().await?;
@@ -261,19 +284,39 @@ async fn execute_turn(
     ));
 
     let runtime_prompt = live.pending_runtime_prompt.lock().await.clone();
-    let res = live
-        .rpc
-        .call(
-            "session/prompt",
-            json!({
-                "sessionId": live.session_id,
-                "prompt": build_prompt_blocks_with_runtime(input, runtime_prompt.as_deref()),
-            }),
-            None,
-        )
-        .await?;
-    // 通过入站栅栏确保 session/prompt 回包前排队的尾帧 session/update 全部处理完毕，再判定本轮结果。
-    live.rpc.flush_inbound().await?;
+    if !state.flags.running(turn_gen) {
+        return Ok(("cancelled".into(), None));
+    }
+    let prompt = live.rpc.call(
+        "session/prompt",
+        json!({
+            "sessionId": live.session_id,
+            "prompt": build_prompt_blocks_with_runtime(input, runtime_prompt.as_deref()),
+        }),
+        None,
+    );
+    tokio::pin!(prompt);
+    // 正常推理不限时；仅打断后等待原生回包，超时关闭本次连接，由 run_turn 唯一收尾。
+    let result = tokio::select! {
+        result = &mut prompt => result,
+        _ = state.flags.wait_cancelled(turn_gen) => {
+            match tokio::time::timeout(cancel_grace, &mut prompt).await {
+                Ok(result) => result,
+                Err(_) => {
+                    live.rpc.shutdown().await;
+                    return Ok(("cancelled".into(), None));
+                }
+            }
+        }
+    };
+    // 错误回包前的正文与工具终态也必须排空；栅栏错误不能覆盖原始 RPC 错误。
+    if !live.rpc.is_closed() {
+        let drained = live.rpc.flush_inbound().await;
+        if result.is_ok() {
+            drained?;
+        }
+    }
+    let res = result?;
     let reason = res
         .get("stopReason")
         .and_then(Value::as_str)
@@ -284,236 +327,5 @@ async fn execute_turn(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-    use std::time::Duration;
-
-    use mesh_protocol::{ProviderInfo, ProviderKind};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    use super::*;
-    use crate::acp::conn::{LiveConn, pump_inbound};
-    use crate::session_kit::unavailable_provider_info;
-    use crate::stdio::jsonrpc::JsonRpcClient;
-    use crate::stdio::ndjson::NdjsonChannel;
-
-    struct StubAdapter;
-
-    #[async_trait]
-    impl AcpAdapter for StubAdapter {
-        fn kind(&self) -> ProviderKind {
-            ProviderKind::Cursor
-        }
-
-        async fn probe(&self) -> (ProviderInfo, Vec<AcpModel>) {
-            (
-                unavailable_provider_info(ProviderKind::Cursor, "Stub", "ACP"),
-                Vec::new(),
-            )
-        }
-
-        fn launch_command(&self) -> Result<(PathBuf, Vec<String>), ProviderError> {
-            Err(ProviderError::Unavailable("test stub".into()))
-        }
-    }
-
-    async fn setup_session(
-        permission: PermissionMode,
-    ) -> (
-        AcpSession,
-        mpsc::UnboundedReceiver<DriverEvent>,
-        tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
-        tokio::io::WriteHalf<tokio::io::DuplexStream>,
-    ) {
-        let (client_io, server_io) = tokio::io::duplex(8192);
-        let (cr, cw) = tokio::io::split(client_io);
-        let (sr, sw) = tokio::io::split(server_io);
-        let (ch, raw_rx) = NdjsonChannel::from_streams(cw, cr);
-        let (rpc, inbound_rx) = JsonRpcClient::new(ch, raw_rx);
-        let rpc = Arc::new(rpc);
-        let (events, rx) = mpsc::unbounded_channel();
-        let state = Arc::new(AcpState {
-            adapter: Arc::new(StubAdapter),
-            cached_models: Arc::new(Mutex::new(Vec::new())),
-            cwd: std::env::temp_dir(),
-            mcp_servers: Vec::new(),
-            system_prompt: None,
-            events,
-            external_id: Mutex::new(Some("sid-1".into())),
-            desired_model: Mutex::new(DesiredModel {
-                model: "default".into(),
-                effort: None,
-                fast: false,
-                thinking: false,
-                context_tier: None,
-            }),
-            known_models: Mutex::new(Vec::new()),
-            permission: Mutex::new(permission),
-            conn: ConnSlot::default(),
-            ready_gate: Mutex::new(()),
-            approvals: PendingMap::default(),
-            flags: TurnFlags::default(),
-            active_prompt: Mutex::new(None),
-            used_allow_always: AtomicBool::new(false),
-        });
-        state
-            .conn
-            .set(Arc::new(LiveConn::for_test(
-                Arc::clone(&rpc),
-                "sid-1".into(),
-            )))
-            .await;
-        tokio::spawn(pump_inbound(Arc::clone(&state), rpc, inbound_rx));
-        (AcpSession { state }, rx, BufReader::new(sr).lines(), sw)
-    }
-
-    async fn send_json<W: AsyncWriteExt + Unpin>(w: &mut W, value: &Value) {
-        let line = format!("{}\n", serde_json::to_string(value).expect("ser"));
-        w.write_all(line.as_bytes()).await.expect("write");
-        w.flush().await.expect("flush");
-    }
-
-    async fn recv_json<R: tokio::io::AsyncRead + Unpin>(
-        lines: &mut tokio::io::Lines<BufReader<R>>,
-    ) -> Value {
-        let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
-            .await
-            .expect("read timeout")
-            .expect("read err")
-            .expect("eof");
-        serde_json::from_str(&line).expect("parse")
-    }
-
-    async fn recv_event(rx: &mut mpsc::UnboundedReceiver<DriverEvent>) -> DriverEvent {
-        tokio::time::timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .expect("event timeout")
-            .expect("event closed")
-    }
-
-    async fn send_perm_request<W: AsyncWriteExt + Unpin>(
-        w: &mut W,
-        id: u64,
-        option_id: &str,
-        kind: &str,
-    ) {
-        send_json(
-            w,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "session/request_permission",
-                "params": {
-                    "sessionId": "sid-1",
-                    "toolCall": { "kind": "execute", "title": "echo hi" },
-                    "options": [{ "optionId": option_id, "kind": kind }]
-                }
-            }),
-        )
-        .await;
-    }
-
-    async fn finish_prompt<W: AsyncWriteExt + Unpin>(w: &mut W, prompt_id: &Value) {
-        send_json(
-            w,
-            &json!({ "jsonrpc": "2.0", "id": prompt_id, "result": { "stopReason": "end_turn" } }),
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn ask_mode_allow_always_resets_conn_on_turn_finish() {
-        let (session, mut rx, mut srv_in, mut srv_out) = setup_session(PermissionMode::Ask).await;
-        session
-            .send_turn(TurnInput::text("run"))
-            .await
-            .expect("send_turn");
-        let prompt_req = recv_json(&mut srv_in).await;
-        assert_eq!(prompt_req["method"], "session/prompt");
-
-        // 服务端仅提供 allow_always，用户在 Ask 模式下批准后，轮末必须关闭连接清除永久放行缓存。
-        send_perm_request(&mut srv_out, 77, "always", "allow_always").await;
-        let approval_id = match recv_event(&mut rx).await {
-            DriverEvent::ApprovalRequested { approval_id, .. } => approval_id,
-            other => panic!("期望审批请求，实际 {other:?}"),
-        };
-        session
-            .respond_approval(&approval_id, ApprovalDecision::Allow)
-            .await
-            .expect("respond approval");
-        let perm_reply = recv_json(&mut srv_in).await;
-        assert_eq!(perm_reply["id"], 77);
-        assert_eq!(perm_reply["result"]["outcome"]["optionId"], "always");
-
-        finish_prompt(&mut srv_out, &prompt_req["id"]).await;
-        assert!(matches!(
-            recv_event(&mut rx).await,
-            DriverEvent::TurnFinished { ok: true, .. }
-        ));
-        assert!(
-            !session.process_status().await.alive,
-            "Ask 模式放行 allow_always 后，轮末必须立即关闭连接"
-        );
-        assert!(session.state.conn.get().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn auto_allow_always_switched_to_ask_mid_turn_resets_conn_in_run_turn() {
-        let (session, mut rx, mut srv_in, mut srv_out) = setup_session(PermissionMode::Auto).await;
-        session
-            .send_turn(TurnInput::text("auto run"))
-            .await
-            .expect("send_turn");
-        let prompt_req = recv_json(&mut srv_in).await;
-
-        send_perm_request(&mut srv_out, 88, "always", "allow_always").await;
-        let perm_reply = recv_json(&mut srv_in).await;
-        assert_eq!(perm_reply["id"], 88);
-        assert_eq!(perm_reply["result"]["outcome"]["optionId"], "always");
-
-        // 轮次进行中从 Auto 切回 Ask：此时不断开正在跑的连接，留待 run_turn 收尾前立即释放。
-        session
-            .set_permission(PermissionMode::Ask)
-            .await
-            .expect("switch to ask");
-        assert!(session.process_status().await.alive);
-
-        finish_prompt(&mut srv_out, &prompt_req["id"]).await;
-        assert!(matches!(
-            recv_event(&mut rx).await,
-            DriverEvent::TurnFinished { ok: true, .. }
-        ));
-        assert!(
-            !session.process_status().await.alive,
-            "轮中切回 Ask 后，run_turn 收尾必须真正复位连接"
-        );
-    }
-
-    #[tokio::test]
-    async fn ask_mode_allow_once_keeps_conn_alive() {
-        let (session, mut rx, mut srv_in, mut srv_out) = setup_session(PermissionMode::Ask).await;
-        session
-            .send_turn(TurnInput::text("once"))
-            .await
-            .expect("send_turn");
-        let prompt_req = recv_json(&mut srv_in).await;
-
-        send_perm_request(&mut srv_out, 99, "once", "allow_once").await;
-        let approval_id = match recv_event(&mut rx).await {
-            DriverEvent::ApprovalRequested { approval_id, .. } => approval_id,
-            other => panic!("期望审批请求，实际 {other:?}"),
-        };
-        session
-            .respond_approval(&approval_id, ApprovalDecision::Allow)
-            .await
-            .expect("respond");
-        let _ = recv_json(&mut srv_in).await;
-        finish_prompt(&mut srv_out, &prompt_req["id"]).await;
-        assert!(matches!(
-            recv_event(&mut rx).await,
-            DriverEvent::TurnFinished { ok: true, .. }
-        ));
-        assert!(session.process_status().await.alive);
-        session.stop().await.expect("stop");
-    }
-}
+#[path = "session_tests.rs"]
+mod tests;

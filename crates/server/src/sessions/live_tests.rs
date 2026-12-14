@@ -61,6 +61,7 @@ fn evictable_and_driver_detach_guards_respect_promoted_and_system_queues() {
         queued_at: 1_000,
     });
     assert!(!state.is_evictable());
+    assert!(!state.can_detach_driver());
     state.promoted_next = None;
 
     state.system_queue.push_back("wake".into());

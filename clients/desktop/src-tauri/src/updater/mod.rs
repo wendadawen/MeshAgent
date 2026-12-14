@@ -333,8 +333,8 @@ pub async fn mesh_update_install(
         },
     );
     #[cfg(windows)]
-    // Windows 下 `update.install` 启动安装器后会立即退出当前进程且运行中的 exe 会被文件锁占用，需提前停掉托管 Hub。
-    desktop.local_hub.stop_managed();
+    // Windows 下 `update.install` 启动安装器后会立即退出当前进程且运行中的 exe 会被文件锁占用，需提前优雅停掉内嵌 Hub。
+    desktop.local_hub.stop_embedded_for_update().await;
     if let Err(err) = update.install(&bytes) {
         // 安装失败同样恢复待安装句柄，允许用户解决权限或磁盘问题后直接重试。
         restore(update);
@@ -347,7 +347,7 @@ pub async fn mesh_update_install(
         ));
     }
     #[cfg(not(windows))]
-    // 重启前先回收由本桌面端托管的同机 Hub 进程，避免升级后遗留旧版常驻进程。
-    desktop.local_hub.stop_managed();
+    // 重启前优雅回收由本应用包内嵌的同机 Hub（含复用态进程），避免升级后遗留旧版常驻进程。
+    desktop.local_hub.stop_embedded_for_update().await;
     app.restart();
 }

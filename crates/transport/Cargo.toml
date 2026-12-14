@@ -18,6 +18,7 @@ rustls.workspace = true             # 显式 ring TLS 配置
 serde.workspace = true              # 序列化支持
 serde_json.workspace = true         # JSON 编解码
 snow.workspace = true               # Noise XX 端到端加密
+socket2.workspace = true            # TCP 保活与发包确认超时配置
 thiserror.workspace = true          # 错误定义
 tokio.workspace = true              # 异步网络与定时
 tokio-tungstenite.workspace = true  # WebSocket 与 TLS 实现

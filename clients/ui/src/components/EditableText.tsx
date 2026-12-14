@@ -1,6 +1,6 @@
 // 点击即改的单行文字：回车或失焦提交，Esc 取消；外观由调用方的样式类决定。
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { isComposing, isPlainEnter } from "./keys";
 
 export function EditableText(props: {
@@ -12,14 +12,39 @@ export function EditableText(props: {
   title?: string;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
+  const initialRef = useRef("");
+  const editingRef = useRef(false);
 
-  const commit = () => {
-    const next = draft?.trim() ?? "";
-    setDraft(null);
-    if (next && next !== props.value) props.onCommit(next);
+  useEffect(() => {
+    if (props.disabled && (draft !== null || editingRef.current)) {
+      editingRef.current = false;
+      setDraft(null);
+    }
+  }, [props.disabled, draft]);
+
+  const startEdit = () => {
+    if (props.disabled) return;
+    initialRef.current = props.value;
+    editingRef.current = true;
+    setDraft(props.value);
   };
 
-  if (draft !== null) {
+  const cancelEdit = () => {
+    editingRef.current = false;
+    setDraft(null);
+  };
+
+  const commit = () => {
+    if (!editingRef.current) return;
+    editingRef.current = false;
+    const next = draft?.trim() ?? "";
+    setDraft(null);
+    if (next && next !== initialRef.current && next !== props.value && !props.disabled) {
+      props.onCommit(next);
+    }
+  };
+
+  if (draft !== null && !props.disabled) {
     return (
       <input
         className={props.inputClassName}
@@ -33,7 +58,7 @@ export function EditableText(props: {
           if (e.key === "Escape" && !isComposing(e)) {
             e.preventDefault();
             e.stopPropagation();
-            setDraft(null);
+            cancelEdit();
           }
         }}
       />
@@ -43,7 +68,7 @@ export function EditableText(props: {
     <span
       className={props.className}
       title={props.title}
-      onClick={props.disabled ? undefined : () => setDraft(props.value)}
+      onClick={props.disabled ? undefined : startEdit}
     >
       {props.value}
     </span>

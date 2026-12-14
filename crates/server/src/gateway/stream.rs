@@ -14,7 +14,9 @@ use tokio::sync::{Semaphore, broadcast, watch};
 use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
 use crate::gateway::router;
-use crate::gateway::stream_sync::{catch_up_step, reject, send_frame, wait_revoked};
+use crate::gateway::stream_sync::{
+    ChildSessionCache, catch_up_step, reject, send_frame, wait_revoked,
+};
 
 /// 每次断线重连默认最大一次性补齐事件条数。
 pub const DEFAULT_CATCHUP_LIMIT: u32 = 2000;
@@ -66,7 +68,11 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     let principal = if let Some(token) = hello.token.as_deref() {
         match state.auth.authenticate(&peer, token).await {
             Ok(principal) => {
-                channel.unlock_large_frames();
+                if let Err(err) = channel.unlock_large_frames().await {
+                    tracing::warn!(%peer, "鉴权后放行大帧限额失败，关闭连接: {err}");
+                    let _ = channel.close().await;
+                    return;
+                }
                 Some(principal)
             }
             Err(err) => {
@@ -124,7 +130,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
         latest_seq,
         link,
     };
-    if !send_frame(channel.as_ref(), &welcome).await {
+    if !send_frame(channel.as_ref(), welcome).await {
         let _ = channel.close().await;
         return;
     }
@@ -135,7 +141,9 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
         (true, Some(since)) if since < latest_seq => (since, Some(latest_seq)),
         _ => (latest_seq, None),
     };
+    let conn_id = uuid::Uuid::new_v4();
     run_loop(
+        conn_id,
         &channel,
         &peer,
         &state,
@@ -151,6 +159,10 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     .await;
     drop(unauth_permit);
     let _ = cancel_tx.send(true);
+    drop(cancel_rx);
+    // 等全部附着请求退出后回收，避免并发提交把已断开连接的流重新插入。
+    cancel_tx.closed().await;
+    state.web_preview.detach_for_conn(conn_id).await;
     let _ = channel.close().await;
 }
 
@@ -195,6 +207,7 @@ async fn read_hello(channel: &dyn Channel) -> Result<HelloParts, ErrorPayload> {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_loop(
+    conn_id: uuid::Uuid,
     channel: &Arc<dyn Channel>,
     peer: &str,
     state: &Arc<AppState>,
@@ -218,6 +231,7 @@ async fn run_loop(
     let mut idle_deadline = tokio::time::Instant::now() + CONN_IDLE_TIMEOUT;
     let mut unauth_frames: u8 = 0;
     let mut unauth_requests: u8 = 0;
+    let mut child_cache = ChildSessionCache::default();
 
     loop {
         if *shutdown_rx.borrow() {
@@ -234,7 +248,7 @@ async fn run_loop(
             _ = wait_unauth_deadline(unauth_deadline) => {
                 let _ = send_frame(
                     channel.as_ref(),
-                    &ServerFrame::Rejected { error: ErrorCode::Timeout.into() },
+                    ServerFrame::Rejected { error: ErrorCode::Timeout.into() },
                 )
                 .await;
                 break;
@@ -274,7 +288,7 @@ async fn run_loop(
                                 ErrorCode::Unsupported,
                                 err.to_string(),
                             ));
-                            if send_frame(channel.as_ref(), &ServerFrame::Response { id, result }).await {
+                            if send_frame(channel.as_ref(), ServerFrame::Response { id, result }).await {
                                 continue;
                             }
                         } else {
@@ -296,7 +310,7 @@ async fn run_loop(
                         ClientFrame::Heartbeat { .. } => {}
                     }
                 }
-                if !handle_client(channel, peer, state, principal.as_ref(), &inflight, cancel_rx, frame).await {
+                if !handle_client(conn_id, channel, peer, state, principal.as_ref(), &inflight, cancel_rx, frame).await {
                     break;
                 }
             }
@@ -304,6 +318,7 @@ async fn run_loop(
                 let (cursor, alive, done) = catch_up_step(
                     channel.as_ref(),
                     state,
+                    &mut child_cache,
                     last_sent,
                     revoked.as_mut(),
                     shutdown_rx,
@@ -320,10 +335,13 @@ async fn run_loop(
             event = next_broadcast(events), if !catching_up => {
                 match event {
                     Some(Ok(envelope)) if envelope.seq > last_sent => {
-                        if !send_frame(channel.as_ref(), &ServerFrame::Event { envelope: envelope.clone() }).await {
+                        let seq = envelope.seq;
+                        if !child_cache.should_skip_for_link(state, &envelope).await
+                            && !send_frame(channel.as_ref(), ServerFrame::Event { envelope }).await
+                        {
                             break;
                         }
-                        last_sent = envelope.seq;
+                        last_sent = seq;
                     }
                     Some(Err(broadcast::error::RecvError::Lagged(skipped))) => {
                         tracing::debug!(skipped, "客户端事件通道滞后，转为数据库交错补齐");
@@ -344,7 +362,7 @@ async fn run_loop(
             live_frame = next_broadcast(ephemeral), if !catching_up => {
                 match live_frame {
                     Some(Ok(envelope)) => {
-                        if !send_frame(channel.as_ref(), &ServerFrame::Event { envelope }).await {
+                        if !send_frame(channel.as_ref(), ServerFrame::Event { envelope }).await {
                             break;
                         }
                     }
@@ -356,7 +374,9 @@ async fn run_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_client(
+    conn_id: uuid::Uuid,
     channel: &Arc<dyn Channel>,
     peer: &str,
     state: &Arc<AppState>,
@@ -367,7 +387,7 @@ async fn handle_client(
 ) -> bool {
     match frame {
         ClientFrame::Heartbeat { ts } => {
-            send_frame(channel.as_ref(), &ServerFrame::HeartbeatAck { ts }).await
+            send_frame(channel.as_ref(), ServerFrame::HeartbeatAck { ts }).await
         }
         ClientFrame::Request { id, command } => {
             let Ok(permit) = Arc::clone(inflight).try_acquire_owned() else {
@@ -375,7 +395,7 @@ async fn handle_client(
                     ErrorCode::SessionBusy,
                     "在途并发请求过多，请稍后重试",
                 ));
-                return send_frame(channel.as_ref(), &ServerFrame::Response { id, result }).await;
+                return send_frame(channel.as_ref(), ServerFrame::Response { id, result }).await;
             };
             let channel = Arc::clone(channel);
             let peer = peer.to_owned();
@@ -384,15 +404,17 @@ async fn handle_client(
             let mut cancel = cancel_rx.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                let result = tokio::select! {
+                tokio::select! {
                     biased;
-                    _ = cancel.changed() => return,
-                    res = router::dispatch(&state, principal.as_ref(), &peer, command) => res,
-                };
-                if *cancel.borrow() {
-                    return;
+                    _ = cancel.changed() => {},
+                    _ = async {
+                        let result = router::dispatch(&state, conn_id, principal.as_ref(), &peer, command).await;
+                        if !send_frame(channel.as_ref(), ServerFrame::Response { id, result }).await {
+                            tracing::warn!(id, "发送请求响应失败，关闭连接");
+                            let _ = channel.close().await;
+                        }
+                    } => {},
                 }
-                let _ = send_frame(channel.as_ref(), &ServerFrame::Response { id, result }).await;
             });
             true
         }
@@ -479,10 +501,11 @@ mod tests {
             "127.0.0.1:41001".into()
         }
 
-        fn unlock_large_frames(&self) {
+        async fn unlock_large_frames(&self) -> Result<(), TransportError> {
             if let Some(hook) = self.on_unlock.lock().ok().and_then(|mut g| g.take()) {
                 hook();
             }
+            Ok(())
         }
     }
 

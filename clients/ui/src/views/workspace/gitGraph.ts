@@ -64,3 +64,92 @@ export function layoutGitGraph(commits: GitCommitInfo[]): GraphRow[] {
     return { commit, lane, color, edges, columns: Math.max(before, lane + 1, tracks.length) };
   });
 }
+
+function normalizeDiffPath(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^"(.*)"$/, "$1")
+    .replace(/\/{2,}/g, "/")
+    .replace(/^\/+/, "");
+}
+
+function expandGitPathCandidates(filePath: string): string[] {
+  const trimmed = filePath.trim();
+  if (!trimmed) return [];
+  const brace = /^(.*)\{(.*)\s+=>\s+(.*)\}(.*)$/.exec(trimmed);
+  if (brace) {
+    const [, prefix = "", from = "", to = "", suffix = ""] = brace;
+    return [
+      ...new Set(
+        [
+          normalizeDiffPath(`${prefix}${to}${suffix}`),
+          normalizeDiffPath(`${prefix}${from}${suffix}`),
+        ].filter(Boolean),
+      ),
+    ];
+  }
+  const arrow = trimmed.indexOf(" => ");
+  if (arrow >= 0) {
+    return [
+      ...new Set(
+        [
+          normalizeDiffPath(trimmed.slice(arrow + 4)),
+          normalizeDiffPath(trimmed.slice(0, arrow)),
+        ].filter(Boolean),
+      ),
+    ];
+  }
+  return [normalizeDiffPath(trimmed)];
+}
+
+function sectionMatchesCandidates(sec: string, candidates: readonly string[]): boolean {
+  const headLines = sec.split("\n", 8);
+  const first = headLines[0] ?? "";
+  if (first.startsWith("diff --cc ")) {
+    return candidates.includes(normalizeDiffPath(first.slice("diff --cc ".length)));
+  }
+  if (first.startsWith("diff --combined ")) {
+    return candidates.includes(normalizeDiffPath(first.slice("diff --combined ".length)));
+  }
+  if (!first.startsWith("diff --git ")) return false;
+  for (const c of candidates) {
+    if (
+      first.endsWith(` b/${c}`) ||
+      first.endsWith(` "b/${c}"`) ||
+      first.startsWith(`diff --git a/${c} b/`) ||
+      first.startsWith(`diff --git "a/${c}" `)
+    ) {
+      return true;
+    }
+  }
+  for (let i = 1; i < headLines.length; i += 1) {
+    const line = headLines[i] ?? "";
+    if (line.startsWith("@@")) break;
+    for (const prefix of [
+      "rename from ",
+      "rename to ",
+      "copy from ",
+      "copy to ",
+      "--- a/",
+      "+++ b/",
+    ]) {
+      if (
+        line.startsWith(prefix) &&
+        candidates.includes(normalizeDiffPath(line.slice(prefix.length)))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** 按文件路径从完整 patch 中抽取单个文件的 diff 段落（支持重命名与合并提交头）；未命中返回 null。 */
+export function filterDiffByFile(diff: string, filePath: string | null): string | null {
+  if (!filePath) return diff;
+  const candidates = expandGitPathCandidates(filePath);
+  if (candidates.length === 0) return null;
+  const sections = diff.split(/(?=^diff --(?:git|cc|combined) )/m);
+  const matched = sections.filter((sec) => sectionMatchesCandidates(sec, candidates));
+  return matched.length > 0 ? matched.join("") : null;
+}

@@ -63,11 +63,16 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == MAIN_WINDOW
-                && matches!(event, tauri::WindowEvent::Destroyed)
-                && let Some(state) = window.app_handle().try_state::<DesktopState>()
-            {
-                state.notify.mark_not_ready();
+            if window.label() == MAIN_WINDOW && matches!(event, tauri::WindowEvent::Destroyed) {
+                if let Some(state) = window.app_handle().try_state::<DesktopState>() {
+                    state.notify.mark_not_ready();
+                }
+                if let Some(saves) = window.app_handle().try_state::<file_saves::FileSaves>() {
+                    let saves = saves.inner().clone();
+                    tauri::async_runtime::spawn(async move {
+                        saves.abort_all().await;
+                    });
+                }
             }
             #[cfg(target_os = "macos")]
             handle_macos_window_event(window, event);
@@ -77,9 +82,16 @@ pub fn run() {
         .on_page_load(|webview, payload| {
             if webview.label() == MAIN_WINDOW
                 && payload.event() == tauri::webview::PageLoadEvent::Started
-                && let Some(state) = webview.try_state::<DesktopState>()
             {
-                state.notify.mark_not_ready();
+                if let Some(state) = webview.try_state::<DesktopState>() {
+                    state.notify.mark_not_ready();
+                }
+                if let Some(saves) = webview.try_state::<file_saves::FileSaves>() {
+                    let saves = saves.inner().clone();
+                    tauri::async_runtime::spawn(async move {
+                        saves.abort_all().await;
+                    });
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
