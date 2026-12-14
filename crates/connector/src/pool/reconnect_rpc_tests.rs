@@ -324,3 +324,46 @@ async fn explicit_disconnect_and_removal_publish_final_state_but_replacement_doe
     assert!(client.list_hubs().await.expect("主机列表").is_empty());
     std::fs::remove_dir_all(dir).expect("清理测试目录");
 }
+
+#[tokio::test]
+async fn client_serializes_removal_and_network_replacement_with_connect() {
+    use crate::{FileHubStore, HubClient, HubNetworkPatch};
+
+    let (_listener, config) = local_hub().await;
+    let id = &config.hub_id;
+    let dir = std::env::temp_dir().join(format!("mesh-lifecycle-{}", std::process::id()));
+    let store = Arc::new(FileHubStore::in_app_dir(&dir));
+    let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
+    let client = HubClient::new(Arc::clone(&pool), Arc::clone(&store));
+    store.save(&config).expect("保存配置");
+    timeout(Duration::from_secs(5), async {
+        client.connect(id).await.expect("注册连接");
+        let generation = lock(&pool.active_gens)[id];
+        store.sync_hub_name(id, "改名").expect("保存新名称");
+        client.connect(id).await.expect("改名后探活");
+        assert_eq!(lock(&pool.active_gens)[id], generation);
+
+        let patch = HubNetworkPatch {
+            network_mode: Some(NetworkMode::Auto),
+            relay_url: None,
+        };
+        let (changed, connected) =
+            tokio::join!(client.update_hub_network(id, patch), client.connect(id));
+        changed.expect("更新网络");
+        connected.expect("新配置连接");
+        assert_eq!(lock(&pool.hubs)[id].config.network_mode, NetworkMode::Auto);
+        assert_ne!(lock(&pool.active_gens)[id], generation);
+
+        // 先把移除和迟到的连接排在同一个门闩后，再依序放行，连接必须重读已删除的配置。
+        let guard = pool.lock_hub(id).await;
+        let (removed, late, ()) =
+            tokio::join!(biased; client.remove_hub(id), client.connect(id), async { drop(guard) });
+        removed.expect("移除主机");
+        assert_eq!(late.expect_err("不得复活").code, ErrorCode::HubNotFound);
+        assert!(!store.has_hub(id));
+        assert!(pool.state(id).await.is_none());
+    })
+    .await
+    .expect("生命周期操作死锁");
+    std::fs::remove_dir_all(dir).expect("清理测试目录");
+}

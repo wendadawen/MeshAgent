@@ -1,4 +1,4 @@
-//! 对话内协作总控内置 MCP 服务。
+//! 对话内协作内置 MCP 服务。
 //!
 //! 位于服务端上层，与 `gateway` 互不依赖，仅向下调用 `sessions` 与 `workspace` 公共底座。
 //! 协作派工仅认 Hub 全局独立授权（`delegated_models`），待决子提问以 `sessions` 内存活跃态为唯一真源。
@@ -7,7 +7,7 @@ mod events;
 mod schema;
 mod tools;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,19 +16,16 @@ use std::time::Duration;
 
 use mesh_protocol::{ExternalMcpServer, Session};
 use tokio::sync::{Mutex, Notify};
-use uuid::Uuid;
 
 use crate::ServerError;
 use crate::sessions::{ExtraMcpProvider, SessionManager, ToolAutoApproveChecker};
 use crate::workspace::loopback_mcp::{
-    BridgeRequest, BridgeResponse, StdioBridgeConfig, constant_time_token_eq, run_stdio_mcp_bridge,
-    serve_loopback_rpc,
+    BridgeRequest, BridgeResponse, StdioBridgeConfig, TokenBook, arm_shutdown,
+    run_stdio_mcp_bridge, serve_loopback_rpc, sweep_orphan_tokens,
 };
-use crate::workspace::private_fs::{
-    ensure_runtime_subdir, remove_verified_file, write_private_atomic,
-};
+use crate::workspace::private_fs::ensure_runtime_subdir;
 
-/// 内置总控 MCP 保留名称（禁止外部 MCP 冲突）。
+/// 内置协作 MCP 保留名称（禁止外部 MCP 冲突）。
 pub const TEAM_MCP_NAME: &str = "mesh_team";
 /// 子会话待父会话回答提问的默认超时时长（90 秒无响应自动上报给人）。
 pub const DEFAULT_ESCALATION_TIMEOUT: Duration = Duration::from_secs(90);
@@ -48,23 +45,13 @@ pub(super) fn compact_inline(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// 每个顶层父会话独立绑定的环回鉴权令牌簿（杜绝跨父会话越权与子会话冒充）。
-#[derive(Default)]
-struct SessionTokenBook {
-    by_parent: HashMap<String, SessionToken>,
-}
-
-struct SessionToken {
-    value: String,
-    file: PathBuf,
-}
-
-/// 对话内协作总控协调器。
+/// 对话内协作协调器。
 pub struct TeamCoordinator {
     sessions: Arc<SessionManager>,
     data_dir: PathBuf,
     rpc_addr: SocketAddr,
-    tokens: StdMutex<SessionTokenBook>,
+    /// 每个顶层父会话独立绑定的环回鉴权令牌（杜绝跨父会话越权与子会话冒充）。
+    tokens: StdMutex<TokenBook<()>>,
     delegation_enabled: Arc<AtomicBool>,
     /// 串行化全局派工授权刷新，并记录会话侧最近已同步的 MCP 入口模式（`true` = `mesh_team`）。
     delegation_refresh: Mutex<bool>,
@@ -75,17 +62,25 @@ pub struct TeamCoordinator {
 }
 
 impl TeamCoordinator {
-    /// 启动总控协调器（本机环回 RPC 监听与事件循环）。
+    /// 启动协作协调器（本机环回 RPC 监听与事件循环）。
     pub async fn start(
         sessions: Arc<SessionManager>,
         data_dir: PathBuf,
     ) -> Result<Arc<Self>, ServerError> {
-        let escalation_timeout = std::env::var("MESHAGENT_TEAM_ESCALATION_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .map(Duration::from_secs)
-            .unwrap_or(DEFAULT_ESCALATION_TIMEOUT);
+        let escalation_timeout = match std::env::var("MESHAGENT_TEAM_ESCALATION_SECS") {
+            Ok(raw) => match raw.parse::<u64>() {
+                Ok(secs) if secs > 0 => Duration::from_secs(secs),
+                _ => {
+                    tracing::warn!(
+                        value = %raw,
+                        "MESHAGENT_TEAM_ESCALATION_SECS 不是正整数，改用默认 {} 秒",
+                        DEFAULT_ESCALATION_TIMEOUT.as_secs()
+                    );
+                    DEFAULT_ESCALATION_TIMEOUT
+                }
+            },
+            Err(_) => DEFAULT_ESCALATION_TIMEOUT,
+        };
         Self::start_with_escalation_timeout(sessions, data_dir, escalation_timeout).await
     }
 
@@ -96,10 +91,16 @@ impl TeamCoordinator {
     ) -> Result<Arc<Self>, ServerError> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .map_err(|err| ServerError::Runtime(format!("绑定总控环回端口失败: {err}")))?;
+            .map_err(|err| ServerError::Runtime(format!("绑定协作环回端口失败: {err}")))?;
         let rpc_addr = listener
             .local_addr()
-            .map_err(|err| ServerError::Runtime(format!("读取总控环回端口失败: {err}")))?;
+            .map_err(|err| ServerError::Runtime(format!("读取协作环回端口失败: {err}")))?;
+        // 令牌只存在于内存：清掉上次崩溃遗留的凭据文件。
+        if let Ok(runtime_dir) = ensure_runtime_subdir(&data_dir, None) {
+            tokio::task::spawn_blocking(move || sweep_orphan_tokens(&runtime_dir, "team-"))
+                .await
+                .map_err(|err| ServerError::Runtime(format!("清扫协作遗留令牌失败: {err}")))?;
+        }
         // 先订阅再读取本地已保存配置（零 CLI 探测），绝不因慢厂商探测阻塞 Hub 启动与端口就绪。
         let event_rx = sessions.subscribe();
         let initial_enabled = sessions
@@ -110,7 +111,7 @@ impl TeamCoordinator {
             sessions,
             data_dir,
             rpc_addr,
-            tokens: StdMutex::new(SessionTokenBook::default()),
+            tokens: StdMutex::new(TokenBook::default()),
             delegation_enabled: Arc::new(AtomicBool::new(initial_enabled)),
             delegation_refresh: Mutex::new(initial_enabled),
             escalation_timeout,
@@ -118,8 +119,11 @@ impl TeamCoordinator {
             shutdown: Arc::new(Notify::new()),
         });
 
+        // 停机通知统一在派生协程之前预注册，避免协程启动前的停机被漏掉。
+        let rpc_stop = arm_shutdown(&coord.shutdown);
+        let ev_stop = arm_shutdown(&coord.shutdown);
+        let init_stop = arm_shutdown(&coord.shutdown);
         let rpc_coord = Arc::clone(&coord);
-        let rpc_stop = Arc::clone(&coord.shutdown);
         tokio::spawn(async move {
             let handler = {
                 let c = Arc::clone(&rpc_coord);
@@ -135,7 +139,7 @@ impl TeamCoordinator {
                             }
                             None => BridgeResponse {
                                 ok: false,
-                                text: "总控鉴权失败或会话令牌已失效".into(),
+                                text: "协作鉴权失败或会话令牌已失效".into(),
                             },
                         }
                     }
@@ -146,7 +150,6 @@ impl TeamCoordinator {
         });
 
         let ev_coord = Arc::clone(&coord);
-        let ev_stop = Arc::clone(&coord.shutdown);
         tokio::spawn(async move {
             events::run_event_loop(ev_coord, event_rx, ev_stop).await;
         });
@@ -154,10 +157,9 @@ impl TeamCoordinator {
         // 已配置派工授权时，启动后异步校对各厂商真实可用性，避免阻塞监听就绪。
         if initial_enabled {
             let init_coord = Arc::clone(&coord);
-            let init_stop = Arc::clone(&coord.shutdown);
             tokio::spawn(async move {
                 tokio::select! {
-                    _ = init_stop.notified() => {}
+                    _ = init_stop => {}
                     _ = init_coord.refresh_delegation() => {}
                 }
             });
@@ -174,7 +176,7 @@ impl TeamCoordinator {
         })
     }
 
-    /// 返回给 `SessionManager` 注入的内置总控工具免审校验器（精确白名单，零跨层硬编码）。
+    /// 返回给 `SessionManager` 注入的内置协作工具免审校验器（精确白名单，零跨层硬编码）。
     pub fn auto_approve_tool_checker(self: &Arc<Self>) -> ToolAutoApproveChecker {
         let enabled = Arc::clone(&self.delegation_enabled);
         Arc::new(move |session: &Session, name: &str| {
@@ -183,21 +185,34 @@ impl TeamCoordinator {
     }
 
     /// 串行刷新全局派工授权并在锁内读取最新配置；
-    /// 仅在内置总控 MCP 挂载状态（有授权 ↔ 无授权）真实变化时触发会话重载。
+    /// 仅在内置协作 MCP 挂载状态（有授权 ↔ 无授权）真实变化时触发会话重载。
     pub async fn refresh_delegation(&self) -> bool {
         let mut mounted_enabled = self.delegation_refresh.lock().await;
-        let enabled = self
-            .sessions
-            .delegated_models()
-            .await
-            .map(|m| !m.is_empty())
-            .unwrap_or(false);
+        let enabled = self.probe_delegation(*mounted_enabled).await;
         self.apply_delegation_flag(enabled);
         if *mounted_enabled != enabled {
             self.sessions.mark_all_mcp_dirty().await;
             *mounted_enabled = enabled;
         }
         enabled
+    }
+
+    /// 探测当前授权状态。已配置授权的厂商因探测瞬时失败（未得到结果）而整体为空时，
+    /// 保留上一次授权状态（`previous`），避免瞬时抖动误拆已挂载的 `mesh_team`；
+    /// 厂商明确不可用或授权已撤销则照常关闭。
+    async fn probe_delegation(&self, previous: bool) -> bool {
+        match self.sessions.delegated_models_with_probe_state().await {
+            Ok((models, _)) if !models.is_empty() => true,
+            Ok((_, false)) => false,
+            Ok((_, true)) => {
+                tracing::warn!(previous, "协作授权厂商探测暂未得到结果，保留上一次授权状态");
+                previous
+            }
+            Err(err) => {
+                tracing::warn!(previous, "刷新协作授权失败，保留上一次授权状态: {err}");
+                previous
+            }
+        }
     }
 
     /// 工具异步查库发现结果与当前缓存不一致时，仅调度串行重刷收敛，
@@ -214,14 +229,12 @@ impl TeamCoordinator {
         }
     }
 
-    /// 在持有令牌簿锁期间原子更新授权标志；关闭全局授权时吊销全部已签发总控令牌。
+    /// 在持有令牌簿锁期间原子更新授权标志；关闭全局授权时吊销全部已签发协作令牌。
     fn apply_delegation_flag(&self, enabled: bool) {
         let mut book = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         self.delegation_enabled.store(enabled, Ordering::SeqCst);
         if !enabled {
-            for (_, token) in book.by_parent.drain() {
-                let _ = remove_verified_file(&token.file);
-            }
+            book.revoke_all();
         }
     }
 
@@ -260,32 +273,7 @@ impl TeamCoordinator {
             return None;
         }
         let runtime_dir = ensure_runtime_subdir(&self.data_dir, None).ok()?;
-        if let Some(token) = book.by_parent.get(parent_id)
-            && write_private_atomic(&token.file, token.value.as_bytes()).is_ok()
-        {
-            return Some(token.file.clone());
-        }
-        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let safe_id: String = parent_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let path = runtime_dir.join(format!("team-{safe_id}.token"));
-        write_private_atomic(&path, token.as_bytes()).ok()?;
-        book.by_parent.insert(
-            parent_id.to_owned(),
-            SessionToken {
-                value: token,
-                file: path.clone(),
-            },
-        );
-        Some(path)
+        book.ensure(parent_id, &runtime_dir, "team-", ())
     }
 
     /// 按常量时间比对令牌反查其唯一绑定的 `parent_id`，防止任意伪造 `session_id` 或越权调用。
@@ -294,30 +282,23 @@ impl TeamCoordinator {
             return None;
         }
         let book = self.tokens.lock().ok()?;
-        let mut matched: Option<String> = None;
-        for (parent_id, token) in &book.by_parent {
-            if constant_time_token_eq(&token.value, candidate) {
-                matched = Some(parent_id.clone());
-            }
-        }
-        matched
+        book.resolve(candidate)
+            .map(|(parent_id, _)| parent_id.to_owned())
     }
 
     /// 父会话归档时立即吊销其独立令牌并删除磁盘凭据文件。
     pub(super) fn revoke_session_token(&self, parent_id: &str) {
-        if let Ok(mut book) = self.tokens.lock()
-            && let Some(token) = book.by_parent.remove(parent_id)
-        {
-            let _ = remove_verified_file(&token.file);
+        if let Ok(mut book) = self.tokens.lock() {
+            book.revoke(parent_id);
         }
     }
 
     /// 停机或析构时回收全部由本实例签发的私有令牌文件。
     pub fn cleanup_all_tokens(&self) {
-        let mut book = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, token) in book.by_parent.drain() {
-            let _ = remove_verified_file(&token.file);
-        }
+        self.tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revoke_all();
     }
 
     pub(super) async fn clear_notified_for_child(&self, child_id: &str) {
@@ -334,7 +315,7 @@ impl TeamCoordinator {
             .retain(|(cid, rid, _)| cid != child_id || rid != request_id);
     }
 
-    /// 供内部测试或总控桥接直接调用工具入口。
+    /// 供内部测试或协作桥接直接调用工具入口。
     pub async fn call_tool(
         self: &Arc<Self>,
         parent_id: &str,
@@ -349,7 +330,7 @@ impl TeamCoordinator {
         Arc::clone(&self.shutdown)
     }
 
-    /// 停止总控后台监听并清理运行时令牌文件。
+    /// 停止协作后台监听并清理运行时令牌文件。
     pub fn shutdown(&self) {
         self.shutdown.notify_waiters();
         self.cleanup_all_tokens();
@@ -372,7 +353,7 @@ pub async fn run_mcp_bridge(addr: &str, token: &str) -> Result<(), String> {
             instructions: TEAM_MCP_INSTRUCTIONS,
             tools: schema::tool_definitions(),
             timeout: RPC_TIMEOUT,
-            service_label: "总控",
+            service_label: "协作",
         },
     )
     .await

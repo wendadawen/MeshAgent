@@ -81,6 +81,18 @@ pub struct HubConfig {
     pub network_mode: NetworkMode,
 }
 
+impl HubConfig {
+    /// 仅比较建链参数，Hub 改名不应重建健康连接。
+    pub(crate) fn same_connection_target(&self, other: &Self) -> bool {
+        self.hub_id == other.hub_id
+            && self.lan_urls == other.lan_urls
+            && self.relay_url == other.relay_url
+            && self.hub_pub_key == other.hub_pub_key
+            && self.token == other.token
+            && self.network_mode == other.network_mode
+    }
+}
+
 impl fmt::Debug for HubConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HubConfig")

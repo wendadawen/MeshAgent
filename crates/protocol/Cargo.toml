@@ -11,6 +11,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-serde.workspace = true       # 结构体序列化
-serde_json.workspace = true  # JSON 编解码
-ts-rs.workspace = true       # 导出前端类型定义
+serde.workspace = true # 结构体序列化
+ts-rs.workspace = true # 导出前端类型定义
+
+[dev-dependencies]
+serde_json.workspace = true # 测试用例 JSON 编解码

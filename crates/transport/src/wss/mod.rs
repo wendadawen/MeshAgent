@@ -327,9 +327,7 @@ mod tests {
         let cert_der = certified.cert.der().to_vec();
         let key_der = PrivateKeyDer::Pkcs8(certified.key_pair.serialize_der().into());
 
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        let server_cfg = rustls::ServerConfig::builder_with_provider(crate::ws::tls_provider())
             .with_safe_default_protocol_versions()
             .expect("tls versions")
             .with_no_client_auth()

@@ -19,7 +19,7 @@ use crate::workspace::{
     WebCdpInputEvent, WebCdpNavAction,
 };
 
-/// 拒绝单元指令附带未知字段（如旧版 `create_pairing_code` 携带已退役 `level` 参数），避免静默越权。
+/// 拒绝单元指令附带未知字段，避免非法参数被静默忽略。
 fn reject_extra_fields<'de, D>(deserializer: D) -> Result<(), D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -70,7 +70,7 @@ pub enum Command {
         #[ts(optional)]
         browser_mcp_enabled: Option<bool>,
     },
-    /// 生成一次性 Link 配对码，配对后各端平等（拒绝旧版带 `level` 参数的请求以防越权发码）。
+    /// 生成一次性 Link 配对码，配对后各端平等（拒绝附带未知字段）。
     #[serde(deserialize_with = "reject_extra_fields")]
     CreatePairingCode,
     /// 使用一次性配对码换取 Link 凭证。
@@ -222,7 +222,7 @@ pub enum Command {
         session_id: String,
         path: Option<String>,
     },
-    /// 第 5 期：只读预览工作区单个文件内容。
+    /// 只读预览工作区单个文件内容。
     WorkspaceReadFile { session_id: String, path: String },
     /// 从原始文件读取有界分片，首次请求 revision 为空。
     WorkspaceReadFileChunk {
@@ -232,7 +232,7 @@ pub enum Command {
         offset: u64,
         revision: Option<String>,
     },
-    /// 第 5 期：统一搜索工作区（文件名优先并兼顾文本内容）。
+    /// 统一搜索工作区（文件名优先并兼顾文本内容）。
     WorkspaceSearchFiles { session_id: String, query: String },
     /// 查询工作区 Git 分支列表（含本地与远程）、未提交文件列表与拓扑提交图（支持按分支与关键词筛选）。
     WorkspaceGitGraph {

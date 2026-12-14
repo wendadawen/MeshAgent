@@ -1,11 +1,11 @@
-//! 内置总控 MCP 工具名称白名单与 JSON Schema 定义。
+//! 内置协作 MCP 工具名称白名单与 JSON Schema 定义。
 
 use mesh_protocol::Session;
 use serde_json::{Value, json};
 
 use crate::team::TEAM_MCP_NAME;
 
-/// 内置总控 MCP 的全部精确工具名白名单（与免审校验及工具分派共享单一事实源）。
+/// 内置协作 MCP 的全部精确工具名白名单（与免审校验及工具分派共享单一事实源）。
 pub(super) const TEAM_TOOL_NAMES: &[&str] = &[
     "mesh_team_list_models",
     "mesh_team_list_children",
@@ -60,7 +60,7 @@ pub(super) fn tool_definitions() -> Value {
         },
         {
             "name": "mesh_team_list_children",
-            "description": "List child sessions delegated by this parent session (with turn status, unread count, and pending questions).",
+            "description": "List child sessions delegated by this parent session (with turn status, unread count, and pending questions). Each child lists only its 20 most recent turns; total_turns gives the full count.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": safe_annotations()
         },

@@ -10,7 +10,7 @@ use mesh_protocol::{
     ServerFrame,
 };
 use mesh_transport::{Channel, TransportError};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::traits::{ConnectionState, ConnectionVia, ConnectorError};
@@ -20,6 +20,7 @@ use super::{ConnMachine, PendingRpc, SessionEnd, until_cancelled};
 
 /// 单连接最大同时在途 RPC 数量上限，防超时后堆积泄漏。
 const MAX_PENDING_RPCS: usize = 256;
+type Pending = HashMap<u64, oneshot::Sender<Result<mesh_protocol::Reply, ConnectorError>>>;
 
 impl SessionEnd {
     /// 仅服务端瞬态拒绝沿用断线退避；凭证、配对和协议错误必须等用户处理。
@@ -106,20 +107,22 @@ impl ConnIo {
         }
     }
 
-    async fn shutdown(mut self) {
+    async fn shutdown(mut self, end: &SessionEnd, pending: Pending, hub_id: &str) {
+        // 仅主动关闭允许有界排空。异常退出先取消写任务并等待其析构，不能在报错后继续发送旧命令。
+        if !matches!(end, SessionEnd::Cancelled) {
+            self.writer.abort();
+        }
         drop(self.outgoing);
         if tokio::time::timeout(Duration::from_secs(1), &mut self.writer)
             .await
             .is_err()
         {
             self.writer.abort();
+            let _ = self.writer.await;
         }
-        if tokio::time::timeout(Duration::from_secs(1), &mut self.reader)
-            .await
-            .is_err()
-        {
-            self.reader.abort();
-        }
+        self.reader.abort();
+        let _ = self.reader.await;
+        fail_pending(pending, hub_id);
     }
 }
 
@@ -130,8 +133,16 @@ impl ConnMachine {
             Err(end) => return end,
         };
         let mut io = ConnIo::start(channel);
-        let end = self.drive(&mut io, via).await;
-        io.shutdown().await;
+        let mut pending = Pending::new();
+        let end = match self.handshake(&mut io, via).await {
+            Ok(view) => {
+                self.session_seq = self.session_seq.wrapping_add(1).max(1);
+                self.publish_connected(&view);
+                self.steady(&mut io, view, &mut pending).await
+            }
+            Err(end) => end,
+        };
+        io.shutdown(&end, pending, self.hub_id()).await;
         end
     }
 
@@ -160,16 +171,6 @@ impl ConnMachine {
             }
             DialError::Transient(msg) => SessionEnd::Lost(msg),
         })
-    }
-
-    async fn drive(&mut self, io: &mut ConnIo, via: ConnectionVia) -> SessionEnd {
-        let view = match self.handshake(io, via).await {
-            Ok(view) => view,
-            Err(end) => return end,
-        };
-        self.session_seq = self.session_seq.wrapping_add(1).max(1);
-        self.publish_connected(&view);
-        self.steady(io, view).await
     }
 
     async fn handshake(
@@ -224,29 +225,20 @@ impl ConnMachine {
         }
     }
 
-    async fn steady(&mut self, io: &mut ConnIo, mut view: LiveView) -> SessionEnd {
-        let mut pending = HashMap::<u64, tokio::sync::oneshot::Sender<_>>::new();
+    async fn steady(
+        &mut self,
+        io: &mut ConnIo,
+        mut view: LiveView,
+        pending: &mut Pending,
+    ) -> SessionEnd {
         let mut next_id = 1u64;
         let mut beat = Beat::Idle {
             next: Instant::now(),
         };
         let mut cancel_rx = self.cancel_rx.clone();
         let hub_id = self.hub_id().to_owned();
-        let mut last_wall = std::time::SystemTime::now();
-        let end = loop {
-            // 检测 Android Doze / 系统休眠导致的壁钟跳变，立即缩短探活窗口避免假在线盲区；
-            // 已处于主动 5s Probe 态时绝不覆写，防止把刚发出的快速探活冲回普通慢超时。
-            let now_wall = std::time::SystemTime::now();
-            if let Ok(delta) = now_wall.duration_since(last_wall)
-                && delta > self.args.timing.heartbeat_interval
-                && !matches!(beat, Beat::Probe { .. })
-            {
-                beat = Beat::Idle {
-                    next: Instant::now(),
-                };
-            }
-            last_wall = now_wall;
-
+        let mut last_tick = (SystemTime::now(), Instant::now());
+        loop {
             let deadline = match beat {
                 Beat::Idle { next } => next,
                 Beat::WaitAck { deadline } | Beat::Probe { deadline, .. } => deadline,
@@ -260,10 +252,18 @@ impl ConnMachine {
                 rpc = self.rpc_rx.recv() => Wake::Rpc(rpc),
                 incoming = io.incoming.recv() => Wake::Incoming(incoming),
             };
+            // 正常空闲等待也可能略长于心跳周期，仅以壁钟比单调时钟多走的时间判断休眠。
+            let now = (SystemTime::now(), Instant::now());
+            if !matches!(wake, Wake::Timer | Wake::ProbeNow)
+                && !matches!(beat, Beat::Probe { .. })
+                && resumed(last_tick, now, self.args.timing.heartbeat_interval)
+            {
+                beat = Beat::Idle { next: now.1 };
+            }
+            last_tick = now;
             match wake {
                 Wake::Cancel => break SessionEnd::Cancelled,
                 Wake::ProbeNow => {
-                    last_wall = SystemTime::now();
                     let token_ts = now_millis();
                     let frame = ClientFrame::Heartbeat { ts: token_ts };
                     if let Err(end) = send_client(&io.outgoing, &frame) {
@@ -281,8 +281,7 @@ impl ConnMachine {
                 }
                 Wake::Incoming(item) => match item {
                     Some(Ok(Some(bytes))) => {
-                        if let Err(end) = self.on_frame(&bytes, &mut view, &mut pending, &mut beat)
-                        {
+                        if let Err(end) = self.on_frame(&bytes, &mut view, pending, &mut beat) {
                             break end;
                         }
                     }
@@ -316,13 +315,10 @@ impl ConnMachine {
                         id,
                         command: rpc.command,
                     };
+                    pending.insert(id, rpc.reply_tx);
                     if let Err(end) = send_client(&io.outgoing, &frame) {
-                        let _ = rpc
-                            .reply_tx
-                            .send(Err(ConnectorError::Disconnected(hub_id.clone())));
                         break end;
                     }
-                    pending.insert(id, rpc.reply_tx);
                 }
                 Wake::Timer => match beat {
                     Beat::WaitAck { .. } | Beat::Probe { .. } => {
@@ -340,19 +336,14 @@ impl ConnMachine {
                     }
                 },
             }
-        };
-        fail_pending(&mut pending, &hub_id);
-        end
+        }
     }
 
     fn on_frame(
         &mut self,
         bytes: &[u8],
         view: &mut LiveView,
-        pending: &mut HashMap<
-            u64,
-            tokio::sync::oneshot::Sender<Result<mesh_protocol::Reply, ConnectorError>>,
-        >,
+        pending: &mut Pending,
         beat: &mut Beat,
     ) -> Result<(), SessionEnd> {
         match decode_server(bytes)? {
@@ -449,14 +440,14 @@ fn now_millis() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-fn fail_pending(
-    pending: &mut HashMap<
-        u64,
-        tokio::sync::oneshot::Sender<Result<mesh_protocol::Reply, ConnectorError>>,
-    >,
-    hub_id: &str,
-) {
-    for (_, tx) in pending.drain() {
+fn resumed(last: (SystemTime, Instant), now: (SystemTime, Instant), interval: Duration) -> bool {
+    now.0
+        .duration_since(last.0)
+        .is_ok_and(|wall| wall.saturating_sub(now.1.duration_since(last.1)) > interval)
+}
+
+fn fail_pending(pending: Pending, hub_id: &str) {
+    for (_, tx) in pending {
         let _ = tx.send(Err(ConnectorError::Disconnected(hub_id.to_owned())));
     }
 }
@@ -472,4 +463,51 @@ fn send_client(tx: &mpsc::Sender<Vec<u8>>, frame: &ClientFrame) -> Result<(), Se
 
 fn decode_server(bytes: &[u8]) -> Result<ServerFrame, SessionEnd> {
     serde_json::from_slice(bytes).map_err(|err| SessionEnd::Lost(format!("解码失败: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_idle_wait_does_not_trigger_a_second_heartbeat() {
+        let start = (SystemTime::now(), Instant::now());
+        let interval = Duration::from_secs(15);
+        let elapsed = interval + Duration::from_millis(2);
+        let idle = (start.0 + elapsed, start.1 + elapsed);
+        assert!(!resumed(start, idle, interval));
+        assert!(resumed(start, (idle.0 + elapsed, idle.1), interval));
+        assert!(!resumed(idle, start, interval));
+    }
+
+    #[tokio::test]
+    async fn lost_session_discards_writer_backlog_instead_of_draining_it() {
+        let (_, incoming) = mpsc::channel(1);
+        let (outgoing, mut queue) = mpsc::channel(2);
+        let (sent, mut received) = mpsc::channel(2);
+        let writer = tokio::spawn(async move {
+            while let Some(item) = queue.recv().await {
+                let _ = sent.send(item).await;
+            }
+        });
+        let io = ConnIo {
+            incoming,
+            outgoing,
+            reader: tokio::spawn(std::future::pending()),
+            writer,
+        };
+        let (reply, result) = oneshot::channel();
+        let pending = Pending::from([(1, reply)]);
+        assert!(io.outgoing.try_send(vec![1]).is_ok());
+        let end = SessionEnd::Lost("断线".into());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(biased; io.shutdown(&end, pending, "h"), async {
+                assert!(matches!(result.await, Ok(Err(ConnectorError::Disconnected(_)))));
+                assert!(received.is_closed(), "结算 RPC 前必须已经销毁写任务");
+                assert_eq!(received.recv().await, None, "异常断连不能排空旧队列");
+            });
+        })
+        .await
+        .expect("写任务未按时退出");
+    }
 }

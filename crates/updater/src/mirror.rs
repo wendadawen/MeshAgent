@@ -182,9 +182,6 @@ fn build_route_attempts(
         }
     };
     if cfg.mode != MirrorMode::Direct {
-        if let Some(prefix) = preferred_prefix.and_then(normalize_mirror_prefix) {
-            push((Some(prefix), false));
-        }
         if cfg.mode == MirrorMode::Custom
             && let Some(custom) = normalize_mirror_prefix(&cfg.custom_url)
         {
@@ -198,6 +195,14 @@ fn build_route_attempts(
         push((None, true));
     }
     push((None, false));
+    // 检查更新后可能已切换镜像，旧优胜者只能调整当前候选的顺序。
+    if let Some(prefix) = preferred_prefix.and_then(normalize_mirror_prefix)
+        && let Some(pos) = attempts
+            .iter()
+            .position(|(p, _)| p.as_ref() == Some(&prefix))
+    {
+        attempts[..=pos].rotate_right(1);
+    }
     attempts
 }
 
@@ -361,6 +366,21 @@ mod tests {
         assert!(attempts[2].2);
         assert_eq!(attempts[3].0, orig);
         assert!(!attempts[3].2);
+    }
+
+    #[test]
+    fn previous_custom_mirror_cannot_reenter_after_config_change() {
+        for mode in [MirrorMode::Auto, MirrorMode::Direct, MirrorMode::Custom] {
+            let cfg = UpdaterConfig {
+                mode,
+                custom_url: "https://new.example/".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                build_route_attempts(Some("https://old.example/"), &cfg, true),
+                build_check_attempts(&cfg, true)
+            );
+        }
     }
 
     #[test]

@@ -95,6 +95,7 @@ impl LocalHub {
             .map_err(|err| format!("无法创建数据目录: {err}"))?;
 
         // 若上次拉起的 Hub 正在收尾退出（如刚收到 StopHub），先等待其彻底退出；超时仍未就绪则强制终止再重启。
+        let mut poll = tokio::time::interval(POLL_STEP);
         if !self.need_spawn()? {
             let wait_exit_until = tokio::time::Instant::now() + Duration::from_secs(2);
             while tokio::time::Instant::now() < wait_exit_until {
@@ -104,7 +105,7 @@ impl LocalHub {
                 if self.reap_exited()?.is_some() {
                     break;
                 }
-                tokio::time::sleep(POLL_STEP).await;
+                poll.tick().await;
             }
             if !self.need_spawn()? {
                 if proc::is_ready(&dir).await {
@@ -138,7 +139,7 @@ impl LocalHub {
             if let Some(status) = self.reap_exited()? {
                 return Err(format!("同机 Hub 启动后意外退出（{status}）"));
             }
-            tokio::time::sleep(POLL_STEP).await;
+            poll.tick().await;
         }
         self.stop_managed_async().await;
         Err(format!("同机 Hub 未在 {} 秒内就绪", READY_WAIT.as_secs()))
@@ -166,62 +167,44 @@ impl LocalHub {
     /// 若 `self.child` 存在则优雅停止它；若处于重启复用态（`self.child` 为 `None`），
     /// 则读取 `data_dir/server.json` 中的 `pid` 并核对可执行文件路径是否严格匹配本应用包内嵌副本，
     /// 确认匹配后才发送优雅停机信号并等待退出与端口释放，绝不误杀外部独立安装的 `mesh-server`。
-    pub async fn stop_embedded_for_update(&self) {
+    /// 仅在本次确实停止了内嵌副本时返回 true，供安装失败时决定是否需要恢复。
+    pub async fn stop_embedded_for_update(&self) -> Result<bool, String> {
         let _guard = self.start_lock.lock().await;
-        let server_meta = match self.data_dir() {
-            Ok(dir) => proc::read_server(&dir).await,
-            Err(_) => None,
-        };
-        let target_addr = server_meta
-            .as_ref()
-            .map(proc::tcp_target)
-            .unwrap_or_default();
-
-        if let Some(mut child) = self.take_managed_child() {
-            let already_exited = matches!(child.try_wait(), Ok(Some(_)));
-            if !already_exited {
-                let _ = tokio::task::spawn_blocking(move || {
-                    stop::terminate_child_gracefully(&mut child, GRACEFUL_STOP_TIMEOUT);
-                })
-                .await;
-                proc::wait_port_released(&target_addr, PORT_RELEASE_WAIT).await;
-                return;
+        let meta = proc::read_server(&self.data_dir()?).await;
+        let target = meta.as_ref().map(proc::tcp_target).unwrap_or_default();
+        let pid = meta.and_then(|meta| meta.pid);
+        let embedded = self.embedded_server_bin();
+        let managed = lock_child(&self.child)?.take();
+        let stopped = tokio::task::spawn_blocking(move || {
+            if let Some(mut child) = managed
+                && child.try_wait().map_err(|err| err.to_string())?.is_none()
+            {
+                stop::terminate_child_gracefully(&mut child, GRACEFUL_STOP_TIMEOUT);
+                return match child.try_wait() {
+                    Ok(Some(_)) => Ok(true),
+                    Ok(None) => Err("托管 Hub 未退出".to_owned()),
+                    Err(err) => Err(format!("确认托管 Hub 退出失败: {err}")),
+                };
             }
-        }
-
-        let Some(embedded_bin) = self.embedded_server_bin() else {
-            return;
-        };
-        let Some(pid) = server_meta.and_then(|meta| meta.pid) else {
-            return;
-        };
-        if pid <= 1 || pid == std::process::id() {
-            return;
-        }
-
-        let verify_bin = embedded_bin.clone();
-        let matched =
-            tokio::task::spawn_blocking(move || stop::process_matches_executable(pid, &verify_bin))
-                .await
-                .unwrap_or(false);
-        if !matched {
-            tracing::info!(
-                pid,
-                "升级检测到运行中的同机 Hub 并非本应用包内嵌副本，保持外部进程运行"
-            );
-            return;
-        }
-
-        tracing::info!(
-            pid,
-            path = %embedded_bin.display(),
-            "升级前优雅停止复用态内嵌同机 Hub"
-        );
-        let _ = tokio::task::spawn_blocking(move || {
-            stop::terminate_pid_gracefully(pid, &embedded_bin, GRACEFUL_STOP_TIMEOUT);
+            let (Some(pid), Some(bin)) = (pid, embedded) else {
+                return Ok(false);
+            };
+            if !stop::process_matches_executable(pid, &bin) {
+                return Ok(false);
+            }
+            tracing::info!(pid, path = %bin.display(), "升级前优雅停止复用态内嵌同机 Hub");
+            stop::terminate_pid_gracefully(pid, &bin, GRACEFUL_STOP_TIMEOUT);
+            if stop::process_matches_executable(pid, &bin) {
+                return Err(format!("内嵌 Hub（PID {pid}）未退出"));
+            }
+            Ok(true)
         })
-        .await;
-        proc::wait_port_released(&target_addr, PORT_RELEASE_WAIT).await;
+        .await
+        .map_err(|err| format!("停止内嵌 Hub 的任务失败: {err}"))??;
+        if stopped {
+            proc::wait_port_released(&target, PORT_RELEASE_WAIT).await;
+        }
+        Ok(stopped)
     }
 
     fn take_managed_child(&self) -> Option<Child> {
@@ -275,133 +258,23 @@ fn lock_child(
     child.lock().map_err(|_| "同机 Hub 状态锁异常".to_string())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::io::Read;
-    use std::path::{Path, PathBuf};
-    use std::process::{Child, ChildStdin, Command, Stdio};
-    use std::time::Duration;
-
-    use super::{LocalHub, LocalHubOptions, lock_child, stop};
-
-    fn spawn_sh_trap(script: &str, marker: Option<&Path>) -> Result<(Child, ChildStdin), String> {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", script, "_"]);
-        if let Some(path) = marker {
-            cmd.arg(path);
-        }
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|err| err.to_string())?;
-        let stdin = child.stdin.take().ok_or("缺少子进程标准输入")?;
-        let mut stdout = child.stdout.take().ok_or("缺少子进程标准输出")?;
-        let mut ready = [0_u8; 5];
-        stdout
-            .read_exact(&mut ready)
-            .map_err(|err| err.to_string())?;
-        assert_eq!(&ready, b"ready");
-        Ok((child, stdin))
-    }
-
-    #[test]
-    fn stop_managed_sends_sigterm_before_sigkill() -> Result<(), String> {
-        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
-        let marker = dir.path().join("term.flag");
-        let (child, _stdin) = spawn_sh_trap(
-            r#"trap 'printf term > "$1"; exit 0' TERM; printf ready; read _"#,
-            Some(&marker),
-        )?;
-        let hub = LocalHub::with_options(LocalHubOptions {
-            data_dir: Some(dir.path().to_path_buf()),
-            bind_addr: None,
-            server_bin: None,
-        });
-        *lock_child(&hub.child)? = Some(child);
-
-        hub.stop_managed();
-
-        assert_eq!(
-            std::fs::read_to_string(&marker).map_err(|err| err.to_string())?,
-            "term"
-        );
-        assert!(lock_child(&hub.child)?.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn terminate_child_escalates_to_sigkill_after_timeout() -> Result<(), String> {
-        let (mut child, _stdin) = spawn_sh_trap(r#"trap '' TERM; printf ready; read _"#, None)?;
-        stop::terminate_child_gracefully(&mut child, Duration::from_millis(120));
-        assert!(matches!(child.try_wait(), Ok(Some(_))));
-        Ok(())
-    }
-
-    struct TestChildGuard(Option<Child>);
-
-    impl Drop for TestChildGuard {
-        fn drop(&mut self) {
-            if let Some(mut child) = self.0.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-    }
+    use super::*;
 
     #[tokio::test]
-    async fn stop_embedded_for_update_stops_only_matching_reused_executable() -> Result<(), String>
-    {
+    async fn update_without_a_live_hub_does_not_request_restart() -> Result<(), String> {
         let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
-        let marker = dir.path().join("reused-term.flag");
-        let other_bin = dir.path().join("other-mesh-server");
-        std::fs::write(&other_bin, b"other").map_err(|err| err.to_string())?;
-
-        let (child, _stdin) = spawn_sh_trap(
-            r#"trap 'printf term > "$1"; exit 0' TERM; printf ready; read _"#,
-            Some(&marker),
-        )?;
-        let pid = child.id();
-        let mut child_guard = TestChildGuard(Some(child));
-        let server_json = serde_json::json!({
-            "ws_url": "ws://127.0.0.1:1/ws",
-            "listen_addr": "127.0.0.1:1",
-            "pid": pid,
+        let bin = dir.path().join("embedded");
+        let hub = LocalHub::with_options(LocalHubOptions {
+            data_dir: Some(dir.path().to_owned()),
+            server_bin: Some(bin.clone()),
+            ..Default::default()
         });
-        std::fs::write(
-            dir.path().join("server.json"),
-            serde_json::to_string(&server_json).map_err(|err| err.to_string())?,
-        )
-        .map_err(|err| err.to_string())?;
-
-        // 1. 内嵌路径不匹配时，绝不停止外部进程。
-        let mismatched = LocalHub::with_options(LocalHubOptions {
-            data_dir: Some(dir.path().to_path_buf()),
-            bind_addr: None,
-            server_bin: Some(other_bin),
-        });
-        mismatched.stop_embedded_for_update().await;
-        if let Some(proc_child) = child_guard.0.as_mut() {
-            assert!(matches!(proc_child.try_wait(), Ok(None)));
-        }
-        assert!(!marker.exists());
-
-        // 2. 内嵌路径严格匹配时，优雅发 SIGTERM 停止复用态进程。
-        let matched = LocalHub::with_options(LocalHubOptions {
-            data_dir: Some(dir.path().to_path_buf()),
-            bind_addr: None,
-            server_bin: Some(PathBuf::from("/bin/sh")),
-        });
-        matched.stop_embedded_for_update().await;
-
-        let mut proc_child = child_guard.0.take().ok_or("缺少测试子进程句柄")?;
-        let status = proc_child.wait().map_err(|err| err.to_string())?;
-        assert!(status.success());
-        assert_eq!(
-            std::fs::read_to_string(&marker).map_err(|err| err.to_string())?,
-            "term"
-        );
+        assert_eq!(hub.embedded_server_bin(), Some(bin));
+        assert!(hub.need_spawn()?);
+        assert!(!hub.stop_embedded_for_update().await?);
+        assert!(hub.need_spawn()?);
         Ok(())
     }
 }

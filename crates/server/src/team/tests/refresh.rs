@@ -198,7 +198,7 @@ async fn wait_escalated_and_detached(
         Ok::<(), String>(())
     })
     .await
-    .map_err(|_| "等待总控事件超时".to_owned())?
+    .map_err(|_| "等待协作事件超时".to_owned())?
 }
 
 fn read_token(coord: &TeamCoordinator, session: &Session) -> Result<String, String> {

@@ -437,3 +437,74 @@ it("图片附件上限放宽至 20 张且受 20 MB 总大小保护，超限时�
     true,
   );
 });
+
+async function until(ready: () => boolean) {
+  for (let i = 0; i < 20 && !ready(); i += 1) await Promise.resolve();
+}
+
+function imageFile(name: string, size: number): File {
+  const file = new File(["x"], name, { type: "image/png" });
+  Object.defineProperty(file, "size", { value: size });
+  return file;
+}
+
+it("并行粘贴按会话串行合并，后一批基于最新草稿校验张数与 20 MB", async () => {
+  const pending: Array<() => void> = [];
+  const small = (file: File, mime?: string): ImageAttachment => ({
+    name: file.name,
+    mime_type: mime || "image/png",
+    data_base64: "QUFB",
+  });
+  vi.spyOn(ComposerParts, "readImage").mockImplementation(
+    (file, mime) =>
+      new Promise((resolve) => {
+        pending.push(() => resolve(small(file, mime)));
+      }),
+  );
+  useMesh.setState({ toasts: [] });
+  const view = render(<Composer session={session} />);
+  const input = screen.getByRole("textbox");
+  fireEvent.paste(input, {
+    clipboardData: { files: Array.from({ length: 18 }, (_, i) => imageFile(`a-${i}.png`, 32)) },
+  });
+  fireEvent.paste(input, {
+    clipboardData: { files: Array.from({ length: 5 }, (_, i) => imageFile(`b-${i}.png`, 32)) },
+  });
+  expect(pending).toHaveLength(18);
+
+  pending.splice(0).forEach((finish) => finish());
+  await until(() => pending.length === 2);
+  expect(pending).toHaveLength(2);
+  pending.splice(0).forEach((finish) => finish());
+  await until(() => (useMesh.getState().drafts[session.id]?.images.length ?? 0) === 20);
+  expect(useMesh.getState().drafts[session.id]?.images).toHaveLength(20);
+  expect(useMesh.getState().toasts.some((t) => t.text.includes("一次最多 20 张图片"))).toBe(true);
+
+  const mb6 = 6 * 1024 * 1024;
+  const big = "A".repeat((mb6 * 4) / 3);
+  pending.length = 0;
+  vi.spyOn(ComposerParts, "readImage").mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        pending.push(() => resolve({ name: "big.png", mime_type: "image/png", data_base64: big }));
+      }),
+  );
+  act(() => useMesh.setState({ drafts: {}, toasts: [] }));
+  fireEvent.paste(input, {
+    clipboardData: { files: [0, 1, 2].map((i) => imageFile(`big-${i}.png`, mb6)) },
+  });
+  fireEvent.paste(input, { clipboardData: { files: [imageFile("overflow.png", mb6)] } });
+  await until(() => pending.length >= 3);
+  expect(pending).toHaveLength(3);
+  view.unmount();
+
+  pending.splice(0).forEach((finish) => finish());
+  await until(() =>
+    useMesh.getState().toasts.some((t) => t.text.includes("图片总大小不能超过 20 MB")),
+  );
+  expect(pending).toHaveLength(0);
+  expect(useMesh.getState().drafts[session.id]?.images).toHaveLength(3);
+  expect(useMesh.getState().toasts.some((t) => t.text.includes("图片总大小不能超过 20 MB"))).toBe(
+    true,
+  );
+});

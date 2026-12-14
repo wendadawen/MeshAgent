@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::debug;
 
-use crate::codex::conn::CodexState;
+use crate::codex::conn::{CodexState, LiveCodex};
 use crate::codex::map::{approval_policy, approval_reply, build_turn_input, sandbox_policy};
 use crate::codex::stream::CodexTurnStream;
 use crate::codex::usage::CodexUsageTracker;
@@ -171,22 +171,7 @@ impl DriverSession for CodexSession {
         if let (Some(live), Some(turn_id)) = (conn, turn_id)
             && self.state.flags.current() == Some(turn_gen)
         {
-            let children = live.rpc.turn_children().await;
-            if live
-                .rpc
-                .call(
-                    "turn/interrupt",
-                    json!({ "threadId": live.thread_id, "turnId": turn_id }),
-                    Some(Duration::from_secs(5)),
-                )
-                .await
-                .is_err()
-            {
-                self.state.finish_turn(turn_gen, false, true, None).await;
-            }
-            if let Some(children) = children {
-                children.reap().await;
-            }
+            interrupt_live_turn(&self.state, &live, turn_gen, &turn_id).await;
         }
         Ok(())
     }
@@ -316,19 +301,33 @@ async fn start_turn(
     if state.flags.current() == Some(turn_gen) {
         *state.active_turn_id.lock().await = Some(tid.to_string());
         drop(start);
-        // 若在 `turn/start` 往返期间用户已触发打断，拿到 turnId 后立刻补发原生打断。
-        if state.flags.is_cancelled() && !live.rpc.is_closed() {
-            let _ = live
-                .rpc
-                .call(
-                    "turn/interrupt",
-                    json!({ "threadId": live.thread_id, "turnId": tid }),
-                    Some(Duration::from_secs(5)),
-                )
-                .await;
+        // 若在 `turn/start` 往返期间用户已触发打断，拿到 turnId 后立刻补发原生打断并兜底收尾与子进程回收。
+        if state.flags.is_cancelled() {
+            interrupt_live_turn(state, &live, turn_gen, tid).await;
         }
     }
     Ok(())
+}
+
+/// 统一发送原生 `turn/interrupt`：失败或通道已关闭时兜底收尾防卡死，并回收本轮子进程树。
+async fn interrupt_live_turn(state: &CodexState, live: &LiveCodex, turn_gen: u64, turn_id: &str) {
+    let children = live.rpc.turn_children().await;
+    let ok = !live.rpc.is_closed()
+        && live
+            .rpc
+            .call(
+                "turn/interrupt",
+                json!({ "threadId": live.thread_id, "turnId": turn_id }),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .is_ok();
+    if !ok {
+        state.finish_turn(turn_gen, false, true, None).await;
+    }
+    if let Some(children) = children {
+        children.reap().await;
+    }
 }
 
 #[cfg(test)]

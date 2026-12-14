@@ -51,9 +51,8 @@ pub(crate) async fn dispatch(
             relay_url,
             auto_compact,
             browser_mcp_enabled,
-        } => match settings::apply(
-            state,
-            settings::SettingsPatch {
+        } => {
+            let patch = settings::SettingsPatch {
                 name,
                 idle_minutes,
                 enabled_models,
@@ -61,16 +60,21 @@ pub(crate) async fn dispatch(
                 relay_url,
                 auto_compact,
                 browser_mcp_enabled,
-            },
-        )
-        .await
-        {
-            Ok(settings) => {
-                notify_hub(state, HubScope::Settings).await;
-                ok(Reply::HubSettings(public_settings(settings)))
-            }
-            Err(error) => fail(error),
-        },
+            };
+            // 一旦开始落盘，断连也不能中断后续发布或提前释放更新锁。
+            let state = Arc::clone(state);
+            tokio::spawn(async move {
+                match settings::apply(&state, patch).await {
+                    Ok(settings) => {
+                        notify_hub(&state, HubScope::Settings).await;
+                        ok(Reply::HubSettings(public_settings(settings)))
+                    }
+                    Err(error) => fail(error),
+                }
+            })
+            .await
+            .unwrap_or_else(|err| fail(ErrorPayload::new(ErrorCode::Storage, err.to_string())))
+        }
         Command::CreatePairingCode => {
             let current = state.settings.get().await;
             let lan_addrs = state.lan_addrs();
@@ -107,15 +111,8 @@ pub(crate) async fn dispatch(
             }
             Err(error) => fail(error),
         },
-        Command::StopHub => {
-            // 延后一个极短窗口再触发优雅停机，确保 Reply::Ok 先刷回请求方连接再断开监听。
-            let notify = std::sync::Arc::clone(&state.stop_request);
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                notify.notify_one();
-            });
-            ok(Reply::Ok)
-        }
+        // 鉴权通过后由连接层在响应写出时发出停机通知。
+        Command::StopHub => ok(Reply::Ok),
         Command::RevokeLink { link_id: target } => {
             match state.auth.revoke_link(link_id, &target).await {
                 Ok(true) => {
@@ -404,12 +401,7 @@ pub(crate) async fn dispatch(
             if let Err(error) = state.store.save_external_mcp(&normalized).await {
                 return fail(error);
             }
-            state.sessions.mark_all_mcp_dirty().await;
-            notify_hub(state, HubScope::Mcps).await;
-            match state.store.list_external_mcps().await {
-                Ok(servers) => ok(Reply::ExternalMcps { servers }),
-                Err(error) => fail(error),
-            }
+            after_mcp_change(state).await
         }
         Command::DeleteExternalMcp { name } => {
             let trimmed = name.trim();
@@ -423,12 +415,7 @@ pub(crate) async fn dispatch(
                 }
                 Err(error) => return fail(error),
             }
-            state.sessions.mark_all_mcp_dirty().await;
-            notify_hub(state, HubScope::Mcps).await;
-            match state.store.list_external_mcps().await {
-                Ok(servers) => ok(Reply::ExternalMcps { servers }),
-                Err(error) => fail(error),
-            }
+            after_mcp_change(state).await
         }
         Command::ReadServerLog { tail_lines } => {
             let dir = std::path::PathBuf::from(&state.meta.data_dir);
@@ -465,6 +452,15 @@ pub(super) fn spawn_archive(
         }
         result
     })
+}
+
+async fn after_mcp_change(state: &AppState) -> RpcResult {
+    state.sessions.mark_all_mcp_dirty().await;
+    notify_hub(state, HubScope::Mcps).await;
+    match state.store.list_external_mcps().await {
+        Ok(servers) => ok(Reply::ExternalMcps { servers }),
+        Err(error) => fail(error),
+    }
 }
 
 fn ack(result: Result<(), crate::sessions::SessionError>) -> RpcResult {

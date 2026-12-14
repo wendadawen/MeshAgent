@@ -6,15 +6,15 @@
 /// Hub 与本机启动器共用的默认相对目录。显式指定的数据目录不拼接此路径。
 pub const DEFAULT_HUB_SUBDIR: &str = ".meshagent/v4";
 
-pub mod collab;
-pub mod command;
-pub mod error;
-pub mod event;
-pub mod model;
+mod collab;
+mod command;
+mod error;
+mod event;
+mod model;
 mod model_prefs;
 mod usage;
-pub mod wire;
-pub mod workspace;
+mod wire;
+mod workspace;
 
 pub use collab::{CollabChild, CollabTurn, CollabTurnStatus};
 pub use command::{Command, Reply, RpcResult};

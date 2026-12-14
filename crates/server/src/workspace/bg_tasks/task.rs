@@ -4,12 +4,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
-use chrono::Utc;
 use mesh_protocol::{BgTaskInfo, BgTaskKind, BgTaskStatus};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
+use crate::workspace::bg_tasks::clock::now_ms;
+use crate::workspace::bg_tasks::recovery::format_timer_wake_message;
 use crate::workspace::bg_tasks::store::{
     MAX_PERSISTED_LOG_BYTES, PersistedTask, SNAPSHOT_VERSION, SessionSnapshot,
 };
@@ -36,6 +37,8 @@ pub(super) struct ManagedTask {
     pub(super) name: String,
     pub(super) kind: BgTaskKind,
     pub(super) command: String,
+    /// 命令进程组组长的启动标识，重启后据此核实 pid 未被复用（定时器与未取得标识时为空）。
+    pub(super) pid_start: Option<String>,
     pub(super) started_at: i64,
     pub(super) fire_at: Option<i64>,
     pub(super) state: StdMutex<TaskState>,
@@ -48,13 +51,14 @@ impl ManagedTask {
         name: Option<String>,
         command: String,
         pid: Option<u32>,
+        pid_start: Option<String>,
         delay: Option<Duration>,
     ) -> (Arc<Self>, watch::Receiver<bool>) {
         let prefix = match kind {
             BgTaskKind::Command => "bg",
             BgTaskKind::Timer => "tmr",
         };
-        let started_at = Utc::now().timestamp_millis();
+        let started_at = now_ms();
         let fire_at = delay
             .map(|d| started_at.saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX)));
         let (cancel, cancel_rx) = watch::channel(false);
@@ -63,6 +67,7 @@ impl ManagedTask {
             name: clean_name(name, &command),
             kind,
             command,
+            pid_start,
             started_at,
             fire_at,
             state: StdMutex::new(TaskState {
@@ -93,6 +98,7 @@ impl ManagedTask {
             name: record.name,
             kind: record.kind,
             command: record.command,
+            pid_start: record.pid_start,
             started_at: record.started_at,
             fire_at: record.fire_at,
             state: StdMutex::new(TaskState {
@@ -119,6 +125,7 @@ impl ManagedTask {
             command: self.command.clone(),
             status: guard.status,
             pid: guard.pid,
+            pid_start: self.pid_start.clone(),
             exit_code: guard.exit_code,
             started_at: self.started_at,
             finished_at: guard.finished_at,
@@ -224,7 +231,15 @@ impl ManagedTask {
         }
     }
 
-    pub(super) fn format_command_wake(
+    /// 终态对应的唤醒文案：命令按退出结果汇总最近输出，定时器按到点提示；无需唤醒时返回 `None`。
+    pub(super) fn wake_message(&self, end: &TaskEnd, finished_at: i64) -> Option<String> {
+        end.wake.then(|| match self.kind {
+            BgTaskKind::Command => self.format_command_wake(end.status, end.exit_code, finished_at),
+            BgTaskKind::Timer => format_timer_wake_message(&self.name, &self.id, &self.command),
+        })
+    }
+
+    fn format_command_wake(
         &self,
         final_status: BgTaskStatus,
         exit_code: Option<i32>,
@@ -302,7 +317,7 @@ pub(super) async fn take_and_cancel_session(
 ) -> Option<Arc<Mutex<()>>> {
     let mut guard = tasks.lock().await;
     guard.remove(session_id).map(|bucket| {
-        let now = Utc::now().timestamp_millis();
+        let now = now_ms();
         for task in bucket.items {
             task.cancel_running(now);
         }
@@ -457,6 +472,50 @@ pub(super) fn prune_persisted_tasks(tasks: &mut Vec<PersistedTask>) {
     });
 }
 
+/// 任务驱动协程收尾时的终态意图：目标状态、是否落盘覆盖、是否需要唤醒所属会话。
+pub(super) struct TaskEnd {
+    pub(super) status: BgTaskStatus,
+    pub(super) exit_code: Option<i32>,
+    /// 停机收尾不覆盖落盘的 Running 状态，交由下次启动核实。
+    pub(super) persist: bool,
+    pub(super) wake: bool,
+}
+
+impl TaskEnd {
+    pub(super) fn from_command(outcome: CommandOutcome, notify_on_finish: bool) -> Self {
+        let (status, exit_code, persist) = match outcome {
+            CommandOutcome::Cancelled => (BgTaskStatus::Stopped, None, true),
+            CommandOutcome::Shutdown => (BgTaskStatus::Stopped, None, false),
+            CommandOutcome::Exited(Ok(st)) if st.success() => {
+                (BgTaskStatus::Completed, st.code(), true)
+            }
+            CommandOutcome::Exited(Ok(st)) => (BgTaskStatus::Failed, st.code(), true),
+            CommandOutcome::Exited(Err(_)) => (BgTaskStatus::Failed, None, true),
+        };
+        Self {
+            status,
+            exit_code,
+            persist,
+            wake: notify_on_finish && status != BgTaskStatus::Stopped,
+        }
+    }
+
+    pub(super) fn from_timer(outcome: TimerOutcome) -> Self {
+        let (status, persist, wake) = match outcome {
+            TimerOutcome::Fired => (BgTaskStatus::Completed, true, true),
+            TimerOutcome::Cancelled => (BgTaskStatus::Stopped, true, false),
+            // 停机仅停止内存协程，不覆盖落盘状态，重启后按原定时间恢复或补发一次逾期唤醒。
+            TimerOutcome::Shutdown => (BgTaskStatus::Stopped, false, false),
+        };
+        Self {
+            status,
+            exit_code: None,
+            persist,
+            wake,
+        }
+    }
+}
+
 pub(super) enum CommandOutcome {
     Cancelled,
     Shutdown,
@@ -506,21 +565,4 @@ pub(super) async fn drain_log_pumps(mut pumps: [Option<JoinHandle<()>>; 2]) -> b
         let _ = handle.await;
     }
     drained
-}
-
-/// 主进程已 wait 后 Child::id() 为空，使用启动时记录的独立进程组清理继承管道的后代。
-pub(super) async fn reap_exited_group(pid: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(group) = pid.filter(|id| *id > 1 && *id <= i32::MAX as u32) {
-        let mut kill = tokio::process::Command::new("/bin/kill");
-        kill.args(["-KILL", "--", &format!("-{group}")])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        if !matches!(tokio::time::timeout(Duration::from_secs(2), kill.status()).await, Ok(Ok(status)) if status.success())
-        {
-            tracing::warn!(group, "回收后台命令残留进程组失败或进程组已退出");
-        }
-    }
 }

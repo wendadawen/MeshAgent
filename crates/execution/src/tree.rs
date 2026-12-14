@@ -1,5 +1,4 @@
 //! 子进程树先在父进程仍存活时确认，再发取消。仅凭进程名、cwd、进程组不能判断任务归属。
-#![cfg(unix)]
 
 use std::time::Duration;
 use tokio::process::Child;
@@ -216,15 +215,30 @@ mod snapshot {
             all: &Processes,
             before: Option<&Self>,
         ) -> Option<Self> {
-            let mut tree = Self::from_snapshot(pid, owner, all)?;
-            // 整树停机也要回收基线常驻进程，不能直接用仅含本轮增量的快照替换它。
-            if let Some(before) = before
-                && before.root == tree.root
-                && let Some(turn) = before.since_snapshot(owner, all)
-            {
-                tree.members.extend(turn.members);
+            if let Some(mut tree) = Self::from_snapshot(pid, owner, all) {
+                // 整树停机需一并合入已重挂到 ppid=1 的基线常驻成员与本轮已观测后代，交由 reap_plan 复核身份。
+                if let Some(before) = before
+                    && before.root == tree.root
+                {
+                    tree.members.extend(before.members.iter().cloned());
+                    if let Some(turn) = before.since_snapshot(owner, all) {
+                        tree.members.extend(turn.members);
+                    }
+                }
+                return Some(tree);
             }
-            Some(tree)
+            // 根进程已不可见时，以基线常驻与本轮观测成员的并集（空 baseline）兜底，交由 reap_plan 复核。
+            let before = before.filter(|b| b.root.pid == pid)?;
+            let mut members = before.members.clone();
+            if let Ok(observed) = before.observed.lock() {
+                members.extend(observed.iter().cloned());
+            }
+            Some(Self {
+                root: before.root.clone(),
+                members,
+                baseline: HashSet::new(),
+                observed: Mutex::default(),
+            })
         }
 
         /// 同一基线上多次观察取并集，保留已脱离但身份仍匹配的本轮后代。
@@ -490,6 +504,32 @@ mod snapshot {
             let after_kill =
                 parse("101 1 101 child\n102 1 102 detached\n103 1 103 spawned\n104 10 104 peer");
             assert_eq!(captured.reap_plan(10, &after_kill), vec![101, 102, 103]);
+        }
+
+        #[test]
+        fn shutdown_snapshot_reaps_detached_baseline_residents_under_same_root() {
+            let start = parse("100 10 100 cli\n101 100 101 mcp\n105 100 105 old_mcp");
+            let before = Children::from_snapshot(100, 10, &start).expect("轮次基线");
+            // 停机前常驻独立进程组 MCP 101 已重挂到 ppid=1，105 已被其他进程复用。
+            let stop = parse("100 10 100 cli\n101 1 101 mcp\n102 100 102 tool\n105 1 105 reused");
+            let tree = Children::shutdown_snapshot(100, 10, &stop, Some(&before)).expect("停机");
+            let after = parse("101 1 101 mcp\n102 1 102 tool\n105 1 105 reused\n109 10 109 peer");
+            assert_eq!(tree.reap_plan(10, &after), vec![101, 102]);
+        }
+
+        #[test]
+        fn shutdown_snapshot_falls_back_when_root_already_exited() {
+            let start = parse("100 10 100 cli\n101 100 101 mcp");
+            let before = Children::from_snapshot(100, 10, &start).expect("轮次基线");
+            let during =
+                parse("100 10 100 cli\n101 100 101 mcp\n102 100 102 tool\n103 100 103 tool");
+            before.since_snapshot(10, &during).expect("记录本轮后代");
+            // 根进程 100 已退出不可见：应合并基线常驻 101 与本轮观测 102，并拒绝复用 PID 103 与同级 104。
+            let exited = parse("101 1 101 mcp\n102 1 102 tool\n103 1 103 reused\n104 10 104 peer");
+            assert!(Children::shutdown_snapshot(999, 10, &exited, Some(&before)).is_none());
+            let fallback =
+                Children::shutdown_snapshot(100, 10, &exited, Some(&before)).expect("退化停机");
+            assert_eq!(fallback.reap_plan(10, &exited), vec![101, 102]);
         }
     }
 }

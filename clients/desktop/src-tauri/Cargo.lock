@@ -2366,7 +2366,6 @@ name = "mesh-protocol"
 version = "0.7.4"
 dependencies = [
  "serde",
- "serde_json",
  "ts-rs",
 ]
 

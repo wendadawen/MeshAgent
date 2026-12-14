@@ -148,7 +148,7 @@ impl DriverSession for AcpSession {
         thinking: bool,
         context_tier: Option<&str>,
     ) -> Result<(), ProviderError> {
-        *self.state.desired_model.lock().await = DesiredModel {
+        let next = DesiredModel {
             model: model.to_string(),
             effort: effort.map(str::to_string),
             fast,
@@ -158,8 +158,10 @@ impl DriverSession for AcpSession {
         if !self.state.flags.is_active()
             && let Some(live) = self.state.conn.get_alive().await
         {
-            self.state.sync_model(&live).await?;
+            // 先完成远端模型确认，成功后再提交本地目标，避免单次切模型失败毒化后续全部轮次。
+            self.state.sync_model_to(&live, &next).await?;
         }
+        *self.state.desired_model.lock().await = next;
         Ok(())
     }
 

@@ -217,3 +217,102 @@ async fn parent_answering_deferred_question_starts_tracked_collab_turn() -> Test
     assert!(!latest.text.contains("HUMAN_DIRECT_ANSWER"));
     Ok(())
 }
+
+#[tokio::test]
+async fn human_reply_keeps_deferred_question_when_launch_fails_and_resolves_on_success()
+-> TestResult {
+    let h = setup().await?;
+    h.manager
+        .set_extra_mcp_provider(Arc::new(|_, _, _| Vec::new()))
+        .await;
+    set_delegated(
+        &h.store,
+        BTreeMap::from([(ProviderKind::Mock, vec!["mock-a".into()])]),
+    )
+    .await?;
+    let (parent_id, child_id) = create_parent_and_child(&h, "提问保留子").await?;
+    let mut rx = h.manager.subscribe();
+    h.manager
+        .dispatch_collab_turn(&parent_id, &child_id, Uuid::new_v4(), "[DEFERRED_Q]")
+        .await?;
+    wait_turn_finished(&mut rx, &child_id, None).await?;
+    h.manager
+        .escalate_owned_child_request(&parent_id, &child_id, "q-def")
+        .await?;
+
+    // 回合启动失败：提问必须保留，且不广播 `QuestionResolved`。
+    h.fail_send.store(true, Ordering::SeqCst);
+    assert!(
+        h.manager
+            .send_message(&child_id, "[LAUNCH_ERR]", Vec::new(), false)
+            .await
+            .is_err()
+    );
+    let detail = h.manager.get_session_detail(&child_id, None, None).await?;
+    assert!(detail.pending_questions.iter().any(|q| q.id == "q-def"));
+    assert!(
+        !detail
+            .events
+            .iter()
+            .any(|env| matches!(env.event, Event::QuestionResolved { .. }))
+    );
+
+    // 启动成功后才移除提问并广播已解决。
+    h.fail_send.store(false, Ordering::SeqCst);
+    h.manager
+        .send_message(&child_id, "人工直接回复", Vec::new(), false)
+        .await?;
+    wait_event(&mut rx, |e| {
+        e.session_id.as_deref() == Some(child_id.as_str())
+            && matches!(&e.event, Event::QuestionResolved { question_id, .. } if question_id == "q-def")
+    })
+    .await?;
+    wait_turn_finished(&mut rx, &child_id, None).await?;
+    assert!(
+        h.manager
+            .get_session_detail(&child_id, None, None)
+            .await?
+            .pending_questions
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn collab_continue_only_checks_configured_authorization_without_probing_models() -> TestResult
+{
+    let h = setup().await?;
+    h.manager
+        .set_extra_mcp_provider(Arc::new(|_, _, _| Vec::new()))
+        .await;
+    set_delegated(
+        &h.store,
+        BTreeMap::from([(ProviderKind::Mock, vec!["mock-a".into()])]),
+    )
+    .await?;
+    let (parent_id, child_id) = create_parent_and_child(&h, "静态授权子").await?;
+    let mut rx = h.manager.subscribe();
+    let turn_id = Uuid::new_v4();
+    h.manager
+        .dispatch_collab_turn(&parent_id, &child_id, turn_id, "hello")
+        .await?;
+    wait_turn_finished(&mut rx, &child_id, Some(&turn_id.to_string())).await?;
+
+    // 授权清单仅含厂商当前并未列出的模型：静态判断仍视为“已配置授权”，续跑不做 CLI 探测。
+    let ghost = BTreeMap::from([(ProviderKind::Mock, vec!["ghost-model".to_owned()])]);
+    h.manager.set_delegated_models(ghost).await;
+    assert!(h.manager.has_configured_delegated_models().await?);
+    // 厂商可用但未列出该模型：交集为空，且不属于“探测失败”。
+    let (probed, probe_failed) = h.manager.delegated_models_with_probe_state().await?;
+    assert!(probed.is_empty() && !probe_failed);
+    let consumed = h
+        .manager
+        .try_collab_continue_batch(&parent_id, |items| {
+            let ids: Vec<String> = items.iter().map(|i| i.turn.turn_id.clone()).collect();
+            (format!("wake:{}", ids.join(",")), ids)
+        })
+        .await?;
+    assert_eq!(consumed.len(), 1);
+    wait_turn_finished(&mut rx, &parent_id, None).await?;
+    Ok(())
+}

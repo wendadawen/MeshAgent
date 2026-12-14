@@ -12,7 +12,9 @@ use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, watch};
 
 use crate::gateway::AppState;
-use crate::sessions::{DEFAULT_IDLE_MINUTES, DELEGATED_MODELS_KEY, clean_delegated_models};
+use crate::sessions::{
+    DEFAULT_IDLE_MINUTES, DELEGATED_MODELS_KEY, SessionManager, clean_delegated_models,
+};
 use crate::storage::{Store, StoreError};
 
 const NAME_KEY: &str = "hub_name";
@@ -127,9 +129,8 @@ impl SettingsService {
         self.current.read().await.clone()
     }
 
+    /// 运行时由 apply 持有 update_lock，current 的写锁只保护提交后的快照替换。
     async fn update(&self, patch: SettingsPatch) -> Result<UpdateOutcome, SettingsError> {
-        // 写互斥锁串行化更新，绝不持 RwLock::write 跨越 SQLite I/O 阻塞读请求。
-        let _write_guard = self.update_lock.lock().await;
         let prev = self.current.read().await.clone();
         let mut next = prev.clone();
         if let Some(name) = patch.name {
@@ -218,47 +219,44 @@ impl SettingsService {
     }
 }
 
-/// 去除模型 ID 首尾空白与重复项，保持原有顺序。
+/// 去除模型 ID 首尾空白与重复项，保持原有顺序（空列表保留，用于区分“显式清空”与“未配置”）。
 fn clean_enabled_models(
     raw: BTreeMap<ProviderKind, Vec<String>>,
 ) -> BTreeMap<ProviderKind, Vec<String>> {
     raw.into_iter()
-        .map(|(provider, ids)| {
-            let mut deduped = Vec::new();
-            for id in ids {
-                let trimmed = id.trim();
-                if !trimmed.is_empty() && !deduped.iter().any(|x| x == trimmed) {
-                    deduped.push(trimmed.to_owned());
-                }
-            }
-            (provider, deduped)
-        })
+        .map(|(provider, ids)| (provider, crate::sessions::clean_model_ids(ids)))
         .collect()
 }
 
-/// 保存修改并同步到会话层休眠阈值、派工授权缓存、内置浏览器 MCP 开关、空闲驱动重载、中继监听与服务发现文件。
+/// 初次装配与运行时发布使用同一组轻量缓存。
+pub(super) async fn sync_sessions(sessions: &SessionManager, settings: &HubSettings) {
+    sessions.set_idle_minutes(settings.idle_minutes);
+    sessions
+        .set_auto_compact(settings.auto_compact.clone())
+        .await;
+    sessions
+        .set_delegated_models(settings.delegated_models.clone())
+        .await;
+    sessions.set_browser_mcp_enabled(settings.browser_mcp_enabled);
+}
+
+/// 按提交顺序发布所有设置副本，再回收需要重载的空闲驱动。
 pub(crate) async fn apply(
     state: &AppState,
     patch: SettingsPatch,
 ) -> Result<HubSettings, SettingsError> {
+    let publish = state.settings.update_lock.lock().await;
     let renamed = patch.name.is_some();
     let UpdateOutcome {
         settings,
         changed_auto_compact,
         browser_mcp_changed,
     } = state.settings.update(patch).await?;
-    state.sessions.set_idle_minutes(settings.idle_minutes);
-    state
-        .sessions
-        .set_auto_compact(settings.auto_compact.clone())
-        .await;
-    state
-        .sessions
-        .set_delegated_models(settings.delegated_models.clone())
-        .await;
-    state
-        .sessions
-        .set_browser_mcp_enabled(settings.browser_mcp_enabled);
+    sync_sessions(&state.sessions, &settings).await;
+    if renamed && let Err(err) = state.discovery.write(&settings.name).await {
+        tracing::warn!("改名后更新服务发现文件失败: {err}");
+    }
+    drop(publish);
     if browser_mcp_changed {
         state.sessions.mark_all_mcp_dirty().await;
     }
@@ -271,9 +269,6 @@ pub(crate) async fn apply(
                 "自动压缩策略变更，已休眠空闲会话以便下轮热重载生效"
             );
         }
-    }
-    if renamed && let Err(err) = state.discovery.write(&settings.name).await {
-        tracing::warn!("改名后更新服务发现文件失败: {err}");
     }
     Ok(settings)
 }
@@ -309,6 +304,52 @@ fn diff_auto_compact(
 mod tests {
     use super::*;
     use crate::storage::SqliteStore;
+
+    #[tokio::test]
+    async fn concurrent_renames_publish_discovery_in_commit_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, state) = crate::gateway::tests::test_app_state().await?;
+        let mut committed = state.settings.subscribe_relay();
+        let blocked = state.discovery.write_lock.lock().await;
+        let first = apply(
+            &state,
+            SettingsPatch {
+                name: Some("先提交".into()),
+                relay_url: Some("wss://relay.example.com".into()),
+                ..Default::default()
+            },
+        );
+        let second = async {
+            committed.changed().await?;
+            // 发现文件被阻塞时仍能读最新快照，但不允许另一个写请求越过发布屏障。
+            assert_eq!(state.settings.get().await.name, "先提交");
+            assert!(state.settings.update_lock.try_lock().is_err());
+            let next = apply(
+                &state,
+                SettingsPatch {
+                    name: Some("后提交".into()),
+                    ..Default::default()
+                },
+            );
+            let (result, ()) = tokio::join!(biased; next, async { drop(blocked) });
+            Ok::<_, Box<dyn std::error::Error>>(result?)
+        };
+        let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(first, second)
+        })
+        .await?;
+        assert_eq!(a?.name, "先提交");
+        assert_eq!(b?.name, "后提交");
+        let path = &state.discovery.path;
+        let file: serde_json::Value = serde_json::from_slice(&tokio::fs::read(path).await?)?;
+        assert_eq!(file["node_name"], "后提交");
+        assert_eq!(state.settings.get().await.name, "后提交");
+        assert_eq!(
+            state.store.get_meta(NAME_KEY).await?.as_deref(),
+            Some("后提交")
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn persists_and_validates_hub_settings() -> Result<(), String> {

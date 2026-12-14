@@ -3,8 +3,10 @@
 use mesh_protocol::{Event, EventEnvelope, LinkInfo, Session};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use sqlx::{Connection, Executor, FromRow, Sqlite, SqliteConnection};
+use sqlx::sqlite::SqliteRow;
+use sqlx::{Connection, Executor, FromRow, Row, Sqlite, SqliteConnection};
 
+use super::legacy::{self, LegacyEvent, decode_legacy_event, is_empty_question};
 use crate::storage::traits::{AgentProfile, StoreError, StoredLink};
 
 pub(super) const SCHEMA_VERSION: i64 = 4;
@@ -58,6 +60,12 @@ pub(super) const SCHEMA: &[&str] = &[
 pub(super) const SESSION_COLS: &str = "id, title, provider, model, effort, fast, thinking, context_tier, agent_profiles_json, cwd, permission, \
     status, external_id, parent_id, archived, unread, pinned_at, \
     context_used, context_limit, created_at, updated_at";
+
+/// 含凭证哈希的完整 Link 列（仅鉴权查询使用）。
+pub(super) const LINK_COLS: &str = "id, name, token_hash, paired_at, last_seen_at";
+
+/// 对外展示用的 Link 列，不投影 `token_hash`。
+pub(super) const LINK_INFO_COLS: &str = "id, name, last_seen_at";
 
 pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, thinking, context_tier, cwd, \
     permission, status, external_id, parent_id, \
@@ -113,6 +121,23 @@ pub(super) struct LinkRow {
     token_hash: String,
     paired_at: i64,
     last_seen_at: i64,
+}
+
+#[derive(Debug, FromRow)]
+pub(super) struct LinkInfoRow {
+    id: String,
+    name: String,
+    last_seen_at: i64,
+}
+
+impl From<LinkInfoRow> for LinkInfo {
+    fn from(row: LinkInfoRow) -> Self {
+        Self {
+            id: row.id,
+            name: row.name,
+            last_seen_at: row.last_seen_at,
+        }
+    }
 }
 
 pub(super) fn query_err(err: sqlx::Error) -> StoreError {
@@ -190,6 +215,28 @@ pub(super) fn like_pattern(query: &str) -> String {
     format!("%{escaped}%")
 }
 
+/// 列表查询的逐行容错解码：单行损坏（类型不符、枚举未知等）只记录告警并跳过，不拖垮整次列表与启动。
+pub(super) fn decode_session_rows(rows: Vec<SqliteRow>) -> Vec<Session> {
+    rows.into_iter()
+        .filter_map(|row| {
+            let decoded = SessionRow::from_row(&row)
+                .map_err(query_err)
+                .and_then(SessionRow::into_session);
+            match decoded {
+                Ok(session) => Some(session),
+                Err(err) => {
+                    let id: Option<String> = row.try_get("id").ok();
+                    tracing::warn!(
+                        session_id = id.as_deref().unwrap_or("?"),
+                        "跳过无法解码的会话行：{err}"
+                    );
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
 impl SessionRow {
     pub(super) fn into_session(self) -> Result<Session, StoreError> {
         let cwd = (!self.cwd.trim().is_empty()).then_some(self.cwd);
@@ -231,87 +278,19 @@ impl SessionRow {
     }
 }
 
-enum LegacyEvent {
-    Skip,
-    Mapped(Event),
-    Unknown,
-}
-
-/// 兼容存量 v4 数据库里的历史事件：跳过已退役类型，升级旧 `context_updated(clear)` 与旧单题 `question_requested`。
-fn decode_legacy_event(raw: &str) -> Result<LegacyEvent, StoreError> {
-    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return Ok(LegacyEvent::Unknown);
-    };
-    let Some(kind) = val.get("type").and_then(serde_json::Value::as_str) else {
-        return Ok(LegacyEvent::Unknown);
-    };
-    if matches!(
-        kind,
-        "session_cleared" | "native_agents_updated" | "child_archive_failed"
-    ) {
-        return Ok(LegacyEvent::Skip);
-    }
-    if kind == "context_updated"
-        && val.get("reset").and_then(serde_json::Value::as_str) == Some("clear")
-    {
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert("reset".into(), serde_json::Value::String("switch".into()));
-        }
-        return serde_json::from_value(val)
-            .map(LegacyEvent::Mapped)
-            .map_err(codec_err);
-    }
-    if kind == "question_requested"
-        && let Some(req) = val
-            .get_mut("request")
-            .and_then(serde_json::Value::as_object_mut)
-        && req
-            .get("items")
-            .and_then(serde_json::Value::as_array)
-            .is_none_or(Vec::is_empty)
-    {
-        let prompt = req
-            .get("prompt")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let options = req
-            .get("options")
-            .cloned()
-            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
-        req.insert(
-            "items".into(),
-            serde_json::json!([{
-                "id": "q-0",
-                "prompt": prompt,
-                "options": options,
-                "multi_select": false
-            }]),
-        );
-        return serde_json::from_value(val)
-            .map(LegacyEvent::Mapped)
-            .map_err(codec_err);
-    }
-    Ok(LegacyEvent::Unknown)
-}
-
 impl EventRow {
     pub(super) fn into_envelope(
         self,
         attachments_dir: Option<&std::path::Path>,
     ) -> Result<Option<EventEnvelope>, StoreError> {
-        let mut event: Event = match serde_json::from_str(&self.payload_json) {
-            Ok(Event::QuestionRequested { ref request }) if request.items.is_empty() => {
-                match decode_legacy_event(&self.payload_json)? {
-                    LegacyEvent::Mapped(ev) => ev,
-                    _ => serde_json::from_str(&self.payload_json).map_err(codec_err)?,
-                }
-            }
-            Ok(ev) => ev,
-            Err(err) => match decode_legacy_event(&self.payload_json)? {
+        // 空题目的 `question_requested` 与解码失败一并交给旧格式兼容分支；兼容失败时保留原解析结果。
+        let parsed = serde_json::from_str::<Event>(&self.payload_json);
+        let mut event = match parsed {
+            Ok(ev) if !is_empty_question(&ev) => ev,
+            fallback => match decode_legacy_event(&self.payload_json)? {
                 LegacyEvent::Skip => return Ok(None),
                 LegacyEvent::Mapped(ev) => ev,
-                LegacyEvent::Unknown => return Err(codec_err(err)),
+                LegacyEvent::Unknown => fallback.map_err(codec_err)?,
             },
         };
         // 旧队列快照也只回放图片元数据，避免补齐时重新加载大图并撑破帧上限。
@@ -418,7 +397,7 @@ pub(super) async fn init_schema_with(
 ) -> Result<(), StoreError> {
     // 先只读检查，拒绝旧库或未知版本时不开启写事务、不改写原文件。
     if matches!(inspect_schema(conn).await?, SchemaState::ReadyV4) {
-        cleanup_legacy_v4_artifacts(conn).await?;
+        legacy::cleanup_legacy_v4_artifacts(conn).await?;
         return Ok(());
     }
 
@@ -431,7 +410,7 @@ pub(super) async fn init_schema_with(
         tx.commit()
             .await
             .map_err(|err| StoreError::Init(err.to_string()))?;
-        cleanup_legacy_v4_artifacts(conn).await?;
+        legacy::cleanup_legacy_v4_artifacts(conn).await?;
         return Ok(());
     }
     for stmt in stmts {
@@ -457,10 +436,10 @@ pub(super) async fn write_session<'a>(
     let provider = enum_token(&session.provider)?;
     let permission = enum_token(&session.permission)?;
     let status = enum_token(&session.status)?;
-    let archived: i64 = if session.archived { 1 } else { 0 };
-    let unread: i64 = if session.unread { 1 } else { 0 };
-    let fast: i64 = if session.fast { 1 } else { 0 };
-    let thinking: i64 = if session.thinking { 1 } else { 0 };
+    let archived = i64::from(session.archived);
+    let unread = i64::from(session.unread);
+    let fast = i64::from(session.fast);
+    let thinking = i64::from(session.thinking);
     let cwd = session.cwd.as_deref().unwrap_or("");
     sqlx::query(UPSERT_SESSION_SQL)
         .bind(&session.id)
@@ -518,34 +497,4 @@ pub(super) async fn write_event<'a>(
         session_id: session_id.map(str::to_owned),
         event,
     })
-}
-
-/// 同代 v4 存量库平滑瘦身（保持 `user_version = 4` 不变、零数据清空）：
-/// - 安全移除已废弃的高写放大索引 `idx_events_type_ts`；
-/// - 若 `links` 表仍残留已退役的 `level` 列则原地删列，避免新写入触发 `NOT NULL` 约束失败。
-async fn cleanup_legacy_v4_artifacts(conn: &mut SqliteConnection) -> Result<(), StoreError> {
-    let has_dead_idx: Option<(i64,)> = sqlx::query_as(
-        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_events_type_ts'",
-    )
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(|err| StoreError::Init(err.to_string()))?;
-    if has_dead_idx.is_some() {
-        sqlx::query("DROP INDEX IF EXISTS idx_events_type_ts")
-            .execute(&mut *conn)
-            .await
-            .map_err(|err| StoreError::Init(err.to_string()))?;
-    }
-    let link_cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
-        sqlx::query_as("PRAGMA table_info(links)")
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(|err| StoreError::Init(err.to_string()))?;
-    if link_cols.iter().any(|col| col.1 == "level") {
-        sqlx::query("ALTER TABLE links DROP COLUMN level")
-            .execute(&mut *conn)
-            .await
-            .map_err(|err| StoreError::Init(err.to_string()))?;
-    }
-    Ok(())
 }

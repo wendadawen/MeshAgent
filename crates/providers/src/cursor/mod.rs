@@ -17,7 +17,6 @@ use crate::acp::{AcpAdapter, define_acp_driver};
 use crate::process::{find_binary, probe_cli_version, run_short, utf8_path};
 use crate::session_kit::unavailable_provider_info;
 use crate::stdio::jsonrpc::JsonRpcClient;
-use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{ProviderError, ProviderQuotaSnapshot};
 
 const PROBE_CMD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -130,12 +129,7 @@ async fn probe_cursor_acp_models(bin: &Path) -> Vec<AcpModel> {
         return Vec::new();
     };
     let args = ["acp".to_owned()];
-    let Ok((channel, inbound)) = NdjsonChannel::spawn(bin, &args, &cwd, &[]) else {
-        return Vec::new();
-    };
-    let (rpc, rx) = JsonRpcClient::new(channel, inbound);
-    drop(rx);
-    let result = tokio::time::timeout(ACP_PROBE_TIMEOUT, async {
+    JsonRpcClient::probe(bin, &args, &cwd, ACP_PROBE_TIMEOUT, async |rpc| {
         rpc.call(
             "initialize",
             json!({
@@ -160,11 +154,7 @@ async fn probe_cursor_acp_models(bin: &Path) -> Vec<AcpModel> {
         Some(parse_available_models(&session))
     })
     .await
-    .ok()
-    .flatten()
-    .unwrap_or_default();
-    rpc.shutdown().await;
-    result
+    .unwrap_or_default()
 }
 
 fn matches_cursor_stem(model_id_lower: &str, stem: &str) -> bool {

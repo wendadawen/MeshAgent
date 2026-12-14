@@ -132,10 +132,13 @@ impl SessionManager {
                 let _ = live.force_stop().await;
             });
         }
-        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        let drained = tokio::time::timeout(Duration::from_secs(3), async {
             while tasks.join_next().await.is_some() {}
         })
         .await;
+        if drained.is_err() {
+            tracing::warn!("优雅关闭会话驱动超时（3 秒），剩余子进程交由进程树回收兜底");
+        }
     }
 
     /// 订阅全局带序号实时事件流。
@@ -160,9 +163,20 @@ impl SessionManager {
             .list_sessions(include_archived, query)
             .await
             .map_err(engine::map_store)?;
-        let lives = self.lives.lock().await;
+        // 先克隆驻留会话句柄并释放全局 `lives` 锁，再逐个锁会话 `inner`，避免全局锁跨会话锁等待。
+        let snapshot: HashMap<String, Arc<LiveSession>> = {
+            let lives = self.lives.lock().await;
+            sessions
+                .iter()
+                .filter_map(|s| {
+                    lives
+                        .get(&s.id)
+                        .map(|live| (s.id.clone(), Arc::clone(live)))
+                })
+                .collect()
+        };
         for session in &mut sessions {
-            if let Some(live) = lives.get(&session.id) {
+            if let Some(live) = snapshot.get(&session.id) {
                 *session = live.inner.lock().await.session.clone();
             }
         }
@@ -286,8 +300,8 @@ impl SessionManager {
         let lock_started = Instant::now();
         let _action = live.action.lock().await;
         let lock_wait_ms = lock_started.elapsed().as_millis() as u64;
-        let (busy, is_top_level, deferred_resolved) = {
-            let mut state = live.inner.lock().await;
+        let (busy, is_top_level, deferred_ids) = {
+            let state = live.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
             }
@@ -300,33 +314,19 @@ impl SessionManager {
             }
             let busy = is_busy(state.session.status);
             let is_top_level = state.session.parent_id.is_none();
-            let mut resolved_ids = Vec::new();
-            if !busy && has_deferred {
-                state.pending_questions.retain(|q| {
-                    if q.deferred {
-                        resolved_ids.push(q.id.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-            }
-            (busy, is_top_level, resolved_ids)
+            // 仅记录待解决的异步提问 ID；须待回合启动成功后才真正移除，启动失败不丢提问。
+            let deferred_ids: Vec<String> = if !busy && has_deferred {
+                state
+                    .pending_questions
+                    .iter()
+                    .filter(|q| q.deferred)
+                    .map(|q| q.id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (busy, is_top_level, deferred_ids)
         };
-        if !deferred_resolved.is_empty() {
-            for qid in deferred_resolved {
-                let _ = engine::publish(
-                    &self.engine,
-                    Some(session_id),
-                    Event::QuestionResolved {
-                        question_id: qid,
-                        answer: text.to_owned(),
-                        resolved_by: mesh_protocol::DecisionActor::Human,
-                    },
-                )
-                .await;
-            }
-        }
         if busy {
             let steered = steer
                 && crate::sessions::turn::try_steer(&self.engine, &live, text, &images).await?;
@@ -353,6 +353,8 @@ impl SessionManager {
         if live.prepare_cold_launch(&self.engine).await? {
             let db_ms =
                 spawn_cold_chat_turn(&self.engine, &live, text, images, is_top_level).await?;
+            self.resolve_deferred_questions(&live, session_id, &deferred_ids, text)
+                .await;
             tracing::debug!(
                 session_id,
                 cold = true,
@@ -366,6 +368,8 @@ impl SessionManager {
             return Ok((false, None));
         }
         let timing = begin_chat_turn(&self.engine, &live, text, images, is_top_level).await?;
+        self.resolve_deferred_questions(&live, session_id, &deferred_ids, text)
+            .await;
         let total_ms = started_at.elapsed().as_millis() as u64;
         tracing::debug!(
             session_id,
@@ -378,6 +382,41 @@ impl SessionManager {
             "send_message 回合启动完成"
         );
         Ok((false, None))
+    }
+
+    /// 回合启动成功后，将本次文字回复视为对异步提问的人工作答：移除并广播 `QuestionResolved`。
+    async fn resolve_deferred_questions(
+        &self,
+        live: &LiveSession,
+        session_id: &str,
+        question_ids: &[String],
+        answer: &str,
+    ) {
+        if question_ids.is_empty() {
+            return;
+        }
+        let resolved: Vec<String> = {
+            let mut state = live.inner.lock().await;
+            let mut removed = Vec::new();
+            state.pending_questions.retain(|q| {
+                let hit = q.deferred && question_ids.contains(&q.id);
+                if hit {
+                    removed.push(q.id.clone());
+                }
+                !hit
+            });
+            removed
+        };
+        for question_id in resolved {
+            let event = Event::QuestionResolved {
+                question_id: question_id.clone(),
+                answer: answer.to_owned(),
+                resolved_by: mesh_protocol::DecisionActor::Human,
+            };
+            if let Err(err) = engine::publish(&self.engine, Some(session_id), event).await {
+                tracing::warn!(session_id, question_id, "广播提问已解决事件失败: {err}");
+            }
+        }
     }
 
     pub async fn cancel_queued_message(

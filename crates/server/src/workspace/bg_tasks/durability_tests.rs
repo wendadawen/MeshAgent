@@ -1,5 +1,6 @@
 use super::recovery_tests::{RecoveryHarness, snapshot_file};
 use super::store::{MAX_PERSISTED_LOG_BYTES, MAX_SNAPSHOT_BYTES};
+use super::task::TaskEnd;
 use super::tests::TestDir;
 use super::*;
 use tokio::sync::mpsc;
@@ -28,7 +29,7 @@ async fn shutdown_then_sibling_commit_preserves_timer_across_first_new_submissio
         .unwrap();
     let timer_task = h.mgr.find_task("s1", &timer.id).await.unwrap();
     // 不启动真实命令，精确控制命令的终态提交发生在定时器驱动退出之后。
-    let (cmd, _rx) = ManagedTask::new(BgTaskKind::Command, None, "命令".into(), None, None);
+    let (cmd, _rx) = ManagedTask::new(BgTaskKind::Command, None, "命令".into(), None, None, None);
     let (_, gate) = h
         .mgr
         .persist_and_insert("s1", cmd.clone(), true)
@@ -41,13 +42,17 @@ async fn shutdown_then_sibling_commit_preserves_timer_across_first_new_submissio
     assert_eq!(timer_task.snapshot().status, BgTaskStatus::Stopped);
     h.mgr
         .finish_and_notify(
-            "s1",
-            &cmd,
-            &gate,
-            BgTaskStatus::Completed,
-            Some(0),
-            true,
-            None::<fn(i64) -> String>,
+            TaskCtx {
+                session_id: "s1",
+                task: &cmd,
+                wake_gate: &gate,
+            },
+            TaskEnd {
+                status: BgTaskStatus::Completed,
+                exit_code: Some(0),
+                persist: true,
+                wake: false,
+            },
         )
         .await;
     shutdown(&h.mgr).await;
@@ -156,7 +161,8 @@ async fn escaped_logs_shrink_to_fit_without_blocking_cancel() {
     let h = RecoveryHarness::open(data.path());
     let mut running = Vec::new();
     for _ in 0..12 {
-        let (task, rx) = ManagedTask::new(BgTaskKind::Command, None, "输出".into(), None, None);
+        let (task, rx) =
+            ManagedTask::new(BgTaskKind::Command, None, "输出".into(), None, None, None);
         h.mgr
             .persist_and_insert("s1", task.clone(), true)
             .await
@@ -181,7 +187,7 @@ async fn escaped_logs_shrink_to_fit_without_blocking_cancel() {
 #[tokio::test(start_paused = true)]
 async fn log_pump_timeout_aborts_inherited_pipe_but_preserves_drained_tail() {
     use tokio::io::AsyncWriteExt;
-    let (task, _rx) = ManagedTask::new(BgTaskKind::Command, None, "命令".into(), None, None);
+    let (task, _rx) = ManagedTask::new(BgTaskKind::Command, None, "命令".into(), None, None, None);
     let (held, reader) = tokio::io::duplex(8);
     let (mut writer, finished) = tokio::io::duplex(16);
     writer.write_all(b"tail").await.unwrap();

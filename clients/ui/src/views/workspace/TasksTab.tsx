@@ -45,6 +45,7 @@ function bgStatusMeta(task: BgTaskInfo): {
 type Task = BgTaskInfo & { owner: string; key: string };
 type LogState = { task: Task; text: string; truncated: boolean; loading: boolean; filter: string };
 
+const LOG_POLL_INTERVAL_MS = 2000;
 const taskKey = (owner: string, id: string) => `${owner}\0${id}`;
 const procKeyOf = (pid: number) => `proc:${pid}`;
 const emptyLog = (task: Task): LogState => ({
@@ -88,6 +89,7 @@ function TasksPane(props: { session: Session; connected: boolean }) {
 
   const mountedRef = useRef(true);
   const seqRef = useRef({ tasks: 0, log: 0, tree: 0 });
+  const logInFlightKeyRef = useRef<string | null>(null);
   const liveRef = useRef({
     log: logState,
     owners,
@@ -106,10 +108,18 @@ function TasksPane(props: { session: Session; connected: boolean }) {
     [disarmConfirm],
   );
 
+  const closeLog = useCallback(() => {
+    liveRef.current.log = null;
+    logInFlightKeyRef.current = null;
+    seqRef.current.log += 1;
+    setLogState(null);
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      logInFlightKeyRef.current = null;
       seqRef.current.tasks += 1;
       seqRef.current.log += 1;
       seqRef.current.tree += 1;
@@ -117,10 +127,11 @@ function TasksPane(props: { session: Session; connected: boolean }) {
   }, []);
 
   const loadLog = useCallback(
-    async (task: Task) => {
+    async (task: Pick<Task, "owner" | "id" | "key">, silent = false) => {
       const seq = (seqRef.current.log += 1);
       if (!connected) return;
-      setLogState((p) => (p ? { ...p, loading: true } : p));
+      logInFlightKeyRef.current = task.key;
+      if (!silent) setLogState((p) => (p ? { ...p, loading: true } : p));
       try {
         const res = await readBgTaskLog(task.owner, task.id);
         if (
@@ -129,12 +140,17 @@ function TasksPane(props: { session: Session; connected: boolean }) {
           liveRef.current.owners.includes(task.owner) &&
           liveRef.current.log?.task.key === task.key
         ) {
-          setLogState((p) => (p ? { ...p, text: res.log, truncated: res.truncated } : p));
+          setLogState((p) =>
+            p && (p.text !== res.log || p.truncated !== res.truncated)
+              ? { ...p, text: res.log, truncated: res.truncated }
+              : p,
+          );
         }
       } catch (err) {
-        if (mountedRef.current && seqRef.current.log === seq) reportError(err);
+        if (!silent && mountedRef.current && seqRef.current.log === seq) reportError(err);
       } finally {
-        if (mountedRef.current && seqRef.current.log === seq) {
+        if (seqRef.current.log === seq) logInFlightKeyRef.current = null;
+        if (!silent && mountedRef.current && seqRef.current.log === seq) {
           setLogState((p) => (p ? { ...p, loading: false } : p));
         }
       }
@@ -167,12 +183,11 @@ function TasksPane(props: { session: Session; connected: boolean }) {
       setBgTasks(items);
       const curLog = liveRef.current.log;
       if (curLog) {
-        if (items.some((t) => t.key === curLog.task.key)) void loadLog(curLog.task);
-        else {
-          liveRef.current.log = null;
-          seqRef.current.log += 1;
-          setLogState(null);
-        }
+        const latest = items.find((t) => t.key === curLog.task.key);
+        if (latest) {
+          setLogState((p) => (p && p.task.key === latest.key ? { ...p, task: latest } : p));
+          void loadLog(latest);
+        } else closeLog();
       }
       disarmMissing(
         "bg:",
@@ -181,7 +196,7 @@ function TasksPane(props: { session: Session; connected: boolean }) {
     } finally {
       if (mountedRef.current && seqRef.current.tasks === seq) setLoading(false);
     }
-  }, [connected, owners, loadLog, disarmMissing]);
+  }, [connected, owners, loadLog, closeLog, disarmMissing]);
 
   const refreshTree = useCallback(async () => {
     if (!treeOpen || !connected) return;
@@ -245,13 +260,39 @@ function TasksPane(props: { session: Session; connected: boolean }) {
 
   const setLogFilter = (filter: string) => setLogState((cur) => (cur ? { ...cur, filter } : cur));
 
+  const pollTask =
+    connected && logState
+      ? bgTasks.find(
+          (t) => t.key === logState.task.key && t.status === "running" && t.kind === "command",
+        )
+      : undefined;
+  const pollKey = pollTask?.key ?? null;
+  const pollOwner = pollTask?.owner ?? null;
+  const pollId = pollTask?.id ?? null;
+
+  // 运行中任务展开日志时按固定周期静默轮询新输出，收起、切换、任务结束或卸载时立即停止。
+  useEffect(() => {
+    if (!pollOwner || !pollId || !pollKey) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      if (cancelled) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (cancelled) return;
+        if (logInFlightKeyRef.current === pollKey) return schedule();
+        void loadLog({ owner: pollOwner, id: pollId, key: pollKey }, true).finally(schedule);
+      }, LOG_POLL_INTERVAL_MS);
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [pollOwner, pollId, pollKey, loadLog]);
+
   const toggleLog = (task: Task) => {
-    if (logState?.task.key === task.key) {
-      liveRef.current.log = null;
-      seqRef.current.log += 1;
-      setLogState(null);
-      return;
-    }
+    if (logState?.task.key === task.key) return closeLog();
     const next = emptyLog(task);
     liveRef.current.log = next;
     setLogState(next);

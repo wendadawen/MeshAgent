@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use mesh_protocol::{Command, Reply};
@@ -10,12 +10,12 @@ use mesh_transport::{
     Dialer, MeshDialer, PairingPayload, decode_public_key, lan_url, sanitize_relay_url_for_pairing,
     validate_relay_url,
 };
-use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::conn::pair::redeem_pairing_once;
 use crate::conn::{ConnArgs, ConnTiming, ConnectionProfile, PendingRpc, spawn_conn};
-use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubEvent};
+use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubEntry, HubEvent};
 
 /// 广播事件通道容量（大于服务端单批 2000 补齐上限，避免移动后台 WebView 挂起致 Lagged 丢帧）。
 const EVENTS_BROADCAST_CAP: usize = 4096;
@@ -39,7 +39,7 @@ pub struct HubPool {
     /// 每个槽位当前生效的连接代际号，抑制并发重连时旧连接迟到的 `Disconnected` 事件。
     active_gens: Arc<StdMutex<HashMap<String, u64>>>,
     next_gen: AtomicU64,
-    slot_lock: AsyncMutex<()>,
+    slot_locks: StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     timing: ConnTiming,
 }
 
@@ -62,7 +62,7 @@ impl HubPool {
             cursors: Arc::new(StdMutex::new(HashMap::new())),
             active_gens: Arc::new(StdMutex::new(HashMap::new())),
             next_gen: AtomicU64::new(1),
-            slot_lock: AsyncMutex::new(()),
+            slot_locks: StdMutex::new(HashMap::new()),
             timing,
         }
     }
@@ -125,22 +125,67 @@ impl HubPool {
         Ok(hub)
     }
 
+    /// 桥接层从读取配置开始持锁，直到槽位变更完成。各 Hub 独立排队，空闲锁不常驻。
+    pub(crate) async fn lock_hub(&self, hub_id: &str) -> OwnedMutexGuard<()> {
+        let mutex = {
+            let mut locks = lock(&self.slot_locks);
+            locks.retain(|_, weak| weak.strong_count() > 0);
+            let entry = locks.entry(hub_id.to_owned()).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let mutex = Arc::new(AsyncMutex::new(()));
+                *entry = Arc::downgrade(&mutex);
+                mutex
+            })
+        };
+        mutex.lock_owned().await
+    }
+
     /// 注册并启动对某个 Hub 的持久连接（含自动心跳与秒级重连）。
     pub async fn connect(&self, config: HubConfig) -> Result<(), ConnectorError> {
-        let _guard = self.slot_lock.lock().await;
+        let _guard = self.lock_hub(&config.hub_id).await;
+        self.connect_locked(config).await;
+        Ok(())
+    }
+
+    /// 只替换已启动且目标改变的连接，不因偏好写入自动连接离线 Hub。
+    pub(crate) async fn update_network_locked(&self, entry: &HubEntry) {
+        let config = {
+            let hubs = lock(&self.hubs);
+            let Some(slot) = hubs.get(&entry.hub_id) else {
+                return;
+            };
+            let next = HubConfig {
+                network_mode: entry.network_mode,
+                relay_url: entry.relay_url.clone(),
+                ..slot.config.clone()
+            };
+            if slot.config.same_connection_target(&next)
+                || matches!(
+                    slot.state_rx.borrow().0,
+                    ConnectionState::Disconnected { .. }
+                )
+            {
+                return;
+            }
+            next
+        };
+        self.connect_locked(config).await;
+    }
+
+    pub(crate) async fn connect_locked(&self, config: HubConfig) {
         let hub_id = config.hub_id.clone();
         // 若同配置槽位已在运行（如移动端切回前台触发重连/探活），只发唤醒信号保留原 ConnMachine 与 last_seq，绝不销毁重建！
         {
             let hubs = lock(&self.hubs);
             if let Some(existing) = hubs.get(&hub_id)
-                && existing.config == config
+                && existing.config.same_connection_target(&config)
                 && !matches!(
                     existing.state_rx.borrow().0,
                     ConnectionState::Disconnected { .. }
                 )
             {
                 existing.wake.notify_one();
-                return Ok(());
+                return;
             }
         }
         let conn_gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
@@ -178,12 +223,11 @@ impl HubPool {
                 join,
             },
         );
-        Ok(())
     }
 
     /// 断开并移除指定 Hub。
     pub async fn disconnect(&self, hub_id: &str) -> Result<(), ConnectorError> {
-        let _guard = self.slot_lock.lock().await;
+        let _guard = self.lock_hub(hub_id).await;
         if self.stop_hub_locked(hub_id, true).await {
             Ok(())
         } else {
@@ -233,34 +277,34 @@ impl HubPool {
         self.events_tx.subscribe()
     }
 
-    async fn stop_hub_locked(&self, hub_id: &str, clear_cursor: bool) -> bool {
+    pub(crate) async fn stop_hub_locked(&self, hub_id: &str, clear_cursor: bool) -> bool {
         if clear_cursor {
-            lock(&self.cursors).remove(hub_id);
             lock(&self.active_gens).remove(hub_id);
         }
-        let slot = {
-            let mut hubs = lock(&self.hubs);
-            hubs.remove(hub_id)
-        };
-        let Some(mut slot) = slot else {
-            return false;
-        };
-        let _ = slot.cancel_tx.send(true);
-        slot.wake.notify_one();
-        if tokio::time::timeout(Duration::from_secs(2), &mut slot.join)
-            .await
-            .is_err()
-        {
-            slot.join.abort();
+        let slot = lock(&self.hubs).remove(hub_id);
+        let existed = slot.is_some();
+        if let Some(mut slot) = slot {
+            let _ = slot.cancel_tx.send(true);
+            slot.wake.notify_one();
+            if tokio::time::timeout(Duration::from_secs(2), &mut slot.join)
+                .await
+                .is_err()
+            {
+                slot.join.abort();
+                let _ = slot.join.await;
+            }
         }
-        // 主动停机已撤销代际，连接任务自身的终态会被过滤；替换槽位时则由新连接发布状态。
-        if clear_cursor && !lock(&self.active_gens).contains_key(hub_id) {
-            let _ = self.events_tx.send(HubEvent::StateChanged {
-                hub_id: hub_id.to_owned(),
-                state: ConnectionState::Disconnected { reason: None },
-            });
+        // 旧任务不再写游标后才清除；新槽位必须等本 Hub 生命周期锁释放后才能注册。
+        if clear_cursor {
+            lock(&self.cursors).remove(hub_id);
+            if existed {
+                let _ = self.events_tx.send(HubEvent::StateChanged {
+                    hub_id: hub_id.to_owned(),
+                    state: ConnectionState::Disconnected { reason: None },
+                });
+            }
         }
-        true
+        existed
     }
 }
 

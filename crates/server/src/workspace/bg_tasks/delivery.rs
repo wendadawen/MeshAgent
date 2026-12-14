@@ -1,33 +1,38 @@
 //! 任务终态与唤醒投递分开提交；会话级闸门确保归档返回后不再调用会话层。
+use super::clock::now_ms;
+use super::task::TaskEnd;
 use super::*;
 
+/// 收尾提交所需的任务上下文：所属会话、任务本身与该会话的唤醒闸门。
+pub(super) struct TaskCtx<'a> {
+    pub(super) session_id: &'a str,
+    pub(super) task: &'a Arc<ManagedTask>,
+    pub(super) wake_gate: &'a Arc<Mutex<()>>,
+}
+
 impl BackgroundTaskManager {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn finish_and_notify<F>(
-        self: &Arc<Self>,
-        session_id: &str,
-        task: &Arc<ManagedTask>,
-        wake_gate: &Arc<Mutex<()>>,
-        status: BgTaskStatus,
-        exit_code: Option<i32>,
-        should_persist: bool,
-        build_wake: Option<F>,
-    ) where
-        F: FnOnce(i64) -> String,
-    {
-        if !should_persist {
+    pub(super) async fn finish_and_notify(self: &Arc<Self>, ctx: TaskCtx<'_>, end: TaskEnd) {
+        let TaskCtx {
+            session_id,
+            task,
+            wake_gate,
+        } = ctx;
+        if !end.persist {
             task.mark_shutdown();
             return;
         }
-        let _wake = if build_wake.is_some() {
+        let _wake = if end.wake {
             Some(wake_gate.lock().await)
         } else {
             None
         };
         let io_lock = self.io_locks.get_or_create(session_id);
         let io_guard = io_lock.lock().await;
-        let finished_at = Utc::now().timestamp_millis().max(task.started_at);
-        let pending = build_wake.map(|build| build(finished_at));
+        let finished_at = now_ms().max(task.started_at);
+        let pending = task.wake_message(&end, finished_at);
+        let TaskEnd {
+            status, exit_code, ..
+        } = end;
         let prospective = {
             let guard = self.tasks.lock().await;
             let Some(bucket) = guard

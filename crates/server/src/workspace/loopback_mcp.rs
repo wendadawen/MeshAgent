@@ -3,8 +3,10 @@
 //! 统一提供并发限流 NDJSON 环回短连接服务、标准 JSON-RPC 2.0 stdio MCP 桥接循环、
 //! 以及常量时间令牌校验原语，供 `workspace::bg_mcp` 与上层 `team` 直接复用。
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +16,10 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, mpsc};
-use tracing::debug;
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::workspace::private_fs::{remove_verified_file, write_private_atomic};
 
 const MAX_REQ_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESP_BYTES: usize = 4 * 1024 * 1024;
@@ -51,10 +56,123 @@ pub fn constant_time_token_eq(expected: &str, actual: &str) -> bool {
     !a.is_empty() && bool::from(a.ct_eq(b))
 }
 
+/// 在派生服务协程**之前**预注册停机通知：之后任意时刻的 `notify_waiters` 都不会丢失。
+pub fn arm_shutdown(notify: &Arc<Notify>) -> impl Future<Output = ()> + Send + Unpin + 'static {
+    let mut fut = Box::pin(Arc::clone(notify).notified_owned());
+    fut.as_mut().enable();
+    fut
+}
+
+/// 令牌簿条目。
+struct TokenEntry<Meta> {
+    value: String,
+    file: PathBuf,
+    meta: Meta,
+}
+
+/// 按键（父会话/会话编号）隔离的环回鉴权令牌簿：签发时原子落盘 `0600` 私有文件，
+/// 吊销与停机时回收文件；`Meta` 为令牌绑定的额外上下文（如会话工作目录）。
+pub struct TokenBook<Meta> {
+    entries: HashMap<String, TokenEntry<Meta>>,
+}
+
+impl<Meta> Default for TokenBook<Meta> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+}
+
+impl<Meta> TokenBook<Meta> {
+    /// 为 `key` 签发或复用令牌，落盘到 `dir/<prefix><key>.token` 并刷新绑定元数据；写盘失败返回 `None`。
+    pub fn ensure(&mut self, key: &str, dir: &Path, prefix: &str, meta: Meta) -> Option<PathBuf> {
+        if let Some(entry) = self.entries.get_mut(key)
+            && write_private_atomic(&entry.file, entry.value.as_bytes()).is_ok()
+        {
+            entry.meta = meta;
+            return Some(entry.file.clone());
+        }
+        let value = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let safe_key: String = key
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let file = dir.join(format!("{prefix}{safe_key}.token"));
+        write_private_atomic(&file, value.as_bytes()).ok()?;
+        self.entries.insert(
+            key.to_owned(),
+            TokenEntry {
+                value,
+                file: file.clone(),
+                meta,
+            },
+        );
+        Some(file)
+    }
+
+    /// 常量时间比对并反查令牌绑定的键与元数据（遍历全部条目，不按命中位置短路）。
+    pub fn resolve(&self, candidate: &str) -> Option<(&str, &Meta)> {
+        let mut matched = None;
+        for (key, entry) in &self.entries {
+            if constant_time_token_eq(&entry.value, candidate) {
+                matched = Some((key.as_str(), &entry.meta));
+            }
+        }
+        matched
+    }
+
+    /// 吊销单个键的令牌并删除凭据文件。
+    pub fn revoke(&mut self, key: &str) {
+        if let Some(entry) = self.entries.remove(key) {
+            remove_token_file(&entry.file);
+        }
+    }
+
+    /// 吊销全部令牌并回收凭据文件。
+    pub fn revoke_all(&mut self) {
+        for (_, entry) in self.entries.drain() {
+            remove_token_file(&entry.file);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+fn remove_token_file(file: &Path) {
+    if let Err(err) = remove_verified_file(file) {
+        warn!(path = %file.display(), "回收环回令牌文件失败: {err}");
+    }
+}
+
+/// 启动时清扫上次崩溃遗留的令牌文件：令牌只存在于进程内存，旧文件必然已失效。
+/// 仅处理 `dir` 下以 `prefix` 开头、`.token` 结尾的普通文件，目录不存在视为无遗留。
+pub fn sweep_orphan_tokens(dir: &Path, prefix: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(prefix) && name.ends_with(".token") {
+            remove_token_file(&entry.path());
+        }
+    }
+}
+
 /// 启动本机环回 NDJSON 监听循环，限制并发连接数、请求体积与单连接超时。
+/// `shutdown` 为循环外一次性预注册的停机信号（见 [`arm_shutdown`]），循环内不会再出现丢通知窗口。
 pub async fn serve_loopback_rpc<F, Fut>(
     listener: TcpListener,
-    shutdown: Arc<Notify>,
+    shutdown: impl Future<Output = ()> + Send,
     conn_timeout: Duration,
     handler: Arc<F>,
 ) where
@@ -62,9 +180,10 @@ pub async fn serve_loopback_rpc<F, Fut>(
     Fut: Future<Output = BridgeResponse> + Send + 'static,
 {
     let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+    let mut shutdown = std::pin::pin!(shutdown);
     loop {
         let accepted = tokio::select! {
-            _ = shutdown.notified() => break,
+            _ = &mut shutdown => break,
             res = listener.accept() => res,
         };
         let Ok((stream, _)) = accepted else {
@@ -112,10 +231,25 @@ where
     }
 
     let resp = match serde_json::from_str::<BridgeRequest>(&line) {
-        Ok(req) => match tokio::time::timeout_at(deadline, handler(req)).await {
-            Ok(resp) => resp,
-            Err(_) => return,
-        },
+        // 工具执行放入独立任务：等待超时只放弃回包，绝不 drop 正在执行的工具（避免副作用执行到一半被强杀）。
+        Ok(req) => {
+            let mut exec = tokio::spawn(handler(req));
+            match tokio::time::timeout_at(deadline, &mut exec).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(err)) => {
+                    warn!("环回 MCP 工具执行异常中断: {err}");
+                    BridgeResponse {
+                        ok: false,
+                        text: "工具执行异常中断".into(),
+                    }
+                }
+                Err(_) => BridgeResponse {
+                    ok: false,
+                    text: "等待工具结果超时；工具仍在 Hub 后台继续执行，请先查询状态再决定是否重试"
+                        .into(),
+                },
+            }
+        }
         Err(err) => {
             debug!("解析环回 MCP 请求失败: {err}");
             BridgeResponse {
@@ -345,3 +479,7 @@ pub async fn forward_tool_call(
         },
     }
 }
+
+#[cfg(test)]
+#[path = "loopback_mcp_tests.rs"]
+mod tests;

@@ -91,6 +91,15 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
+    /// 已授权的停机请求不随对端断开取消；写出响应或达到上限后通知进程退出。
+    async fn stop_after_reply(&self, send: impl Future<Output = bool>) -> bool {
+        let sent = tokio::time::timeout(Duration::from_secs(2), send)
+            .await
+            .unwrap_or(false);
+        self.stop_request.notify_one();
+        sent
+    }
+
     /// 节点信息（名称始终取自 Hub 设置唯一真源）。
     pub async fn server_info(&self) -> ServerInfo {
         ServerInfo {
@@ -172,27 +181,6 @@ pub(crate) async fn prepare_sessions(
         .await
         .map_err(|err| ServerError::Storage(err.to_string()))?;
     if !reset_ids.is_empty() {
-        for sid in &reset_ids {
-            let _ = store
-                .append_event(
-                    Some(sid),
-                    mesh_protocol::Event::TurnFinished {
-                        turn_id: format!("recovered-{now}"),
-                        ok: false,
-                        interrupted: true,
-                        error: Some(mesh_protocol::ErrorPayload::new(
-                            mesh_protocol::ErrorCode::AgentExited,
-                            "Hub 重启，上轮运行已中断",
-                        )),
-                        duration_ms: 0,
-                        wait_ms: 0,
-                        model: None,
-                        provider: None,
-                        usage: None,
-                    },
-                )
-                .await;
-        }
         tracing::info!(
             reset_count = reset_ids.len(),
             "已复位上次异常退出遗留的忙碌会话状态并闭合未结回合"
@@ -201,15 +189,7 @@ pub(crate) async fn prepare_sessions(
     let settings = SettingsService::load(Arc::clone(&store), node_name)
         .await
         .map_err(|err| ServerError::Storage(err.to_string()))?;
-    let current = settings.get().await;
-    sessions.set_idle_minutes(current.idle_minutes);
-    sessions
-        .set_auto_compact(current.auto_compact.clone())
-        .await;
-    sessions
-        .set_delegated_models(current.delegated_models.clone())
-        .await;
-    sessions.set_browser_mcp_enabled(current.browser_mcp_enabled);
+    settings::sync_sessions(sessions, &settings.get().await).await;
     Ok(settings)
 }
 
@@ -420,22 +400,12 @@ async fn relay_supervisor(
                     }
                     break;
                 }
-                accepted = listener.accept() => match accepted {
-                    Ok(channel) => {
-                        backoff_secs = 1;
-                        let state = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            stream::handle_connection(channel, state).await;
-                        });
-                    }
-                    Err(TransportError::Closed) => {
+                open = accept_next(&listener, &state) => {
+                    if !open {
                         closed_unexpectedly = true;
                         break;
                     }
-                    Err(err) => {
-                        tracing::warn!("WSS 中继接入暂遇错误: {err}");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
+                    backoff_secs = 1;
                 }
             }
         }
@@ -481,20 +451,25 @@ async fn accept_loop(
     loop {
         tokio::select! {
             _ = shutdown.as_mut() => break,
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok(channel) => {
-                        let state = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            stream::handle_connection(channel, state).await;
-                        });
-                    }
-                    Err(TransportError::Closed) => break,
-                    Err(err) => {
-                        tracing::warn!("接受连接暂遇错误，继续保持监听: {err}");
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    }
-                }
+            open = accept_next(listener, &state) => if !open { break; },
+        }
+    }
+}
+
+/// 两种监听共用接入与退避逻辑；停机或切换中继可随时取消正在等待的重试。
+async fn accept_next(listener: &dyn Listener, state: &Arc<AppState>) -> bool {
+    let mut delay = Duration::from_millis(50);
+    loop {
+        match listener.accept().await {
+            Ok(channel) => {
+                tokio::spawn(stream::handle_connection(channel, Arc::clone(state)));
+                return true;
+            }
+            Err(TransportError::Closed) => return false,
+            Err(err) => {
+                tracing::warn!("接入暂遇错误，稍后重试: {err}");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(1));
             }
         }
     }
@@ -502,3 +477,28 @@ async fn accept_loop(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn stop_notification_waits_for_reply_completion() -> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, state) = tests::test_app_state().await?;
+    let (release, blocked) = oneshot::channel();
+    let send = state.stop_after_reply(async { blocked.await.is_ok() });
+    let check = async {
+        // 首次轮询写操作后，通知不得早于写完成信号。
+        tokio::select! {
+            biased;
+            _ = state.stop_request.notified() => return false,
+            _ = std::future::ready(()) => {}
+        }
+        let _ = release.send(());
+        state.stop_request.notified().await;
+        true
+    };
+    let (sent, ordered) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(biased; send, check)
+    })
+    .await?;
+    assert!(sent && ordered);
+    Ok(())
+}

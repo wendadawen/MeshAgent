@@ -60,13 +60,29 @@ pub(super) async fn probe_claude_quota(cache: &ClaudeQuotaCache) -> ProviderQuot
         return ProviderQuotaSnapshot::default();
     };
     let auth_probe = run_short(&bin, &["auth", "status", "--json"], STATUS_TIMEOUT).await;
+    apply_auth_probe(
+        cache,
+        auth_probe
+            .as_ref()
+            .ok()
+            .map(|out| (out.success, out.stdout.as_str())),
+    )
+}
+
+fn apply_auth_probe(
+    cache: &ClaudeQuotaCache,
+    auth_probe: Option<(bool, &str)>,
+) -> ProviderQuotaSnapshot {
     let (logged_in, plan_label, clear_on_logout) = match auth_probe {
-        Ok(out) if out.success => {
-            let (ok, plan) = parse_auth_status(&out.stdout);
-            (ok, plan, !ok)
-        }
-        // 探测超时或瞬态失败时不清空已缓存的 5h/7d 官方限额窗口。
-        _ => (false, None, false),
+        Some((success, stdout)) => match parse_auth_status(stdout) {
+            Some((true, plan)) if success => (true, plan, false),
+            // 只要 JSON 明确声明 `loggedIn: false`（不依赖退出码）即视为已登出并清空缓存。
+            Some((false, _)) => (false, None, true),
+            // JSON 解析失败或退出异常时绝不误清有效缓存。
+            Some((true, _)) | None => (false, None, false),
+        },
+        // 探测超时或瞬态失败时不清空已缓存的官方限额窗口。
+        None => (false, None, false),
     };
     let buckets = if clear_on_logout {
         cache.snapshot(false)
@@ -82,16 +98,11 @@ pub(super) async fn probe_claude_quota(cache: &ClaudeQuotaCache) -> ProviderQuot
     }
 }
 
-pub(super) fn parse_auth_status(raw: &str) -> (bool, Option<String>) {
-    let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
-        return (false, None);
-    };
-    let logged_in = val
-        .get("loggedIn")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+pub(super) fn parse_auth_status(raw: &str) -> Option<(bool, Option<String>)> {
+    let val = serde_json::from_str::<Value>(raw.trim()).ok()?;
+    let logged_in = val.get("loggedIn").and_then(Value::as_bool)?;
     if !logged_in {
-        return (false, None);
+        return Some((false, None));
     }
     let plan = val
         .get("subscriptionType")
@@ -106,14 +117,19 @@ pub(super) fn parse_auth_status(raw: &str) -> (bool, Option<String>) {
                 _ => None,
             },
         );
-    (true, plan)
+    Some((true, plan))
 }
 
 pub(super) fn parse_claude_rate_limits(msg: &Value) -> Vec<QuotaBucket> {
     let mut buckets = Vec::new();
-    // 形态 1：`{ "rate_limits": { "five_hour": {...}, "seven_day": {...} } }`
+    // 形态 1：`{ "rate_limits": { "five_hour": {...}, "seven_day": {...}, ... } }`
     if let Some(rl) = msg.get("rate_limits").filter(|v| v.is_object()) {
-        for (key, label) in [("five_hour", "5 小时"), ("seven_day", "7 天")] {
+        for (key, label) in [
+            ("five_hour", "5 小时"),
+            ("seven_day", "7 天"),
+            ("seven_day_sonnet", "7 天 (Sonnet)"),
+            ("seven_day_opus", "7 天 (Opus)"),
+        ] {
             if let Some(win) = rl.get(key)
                 && let Some(bucket) = parse_window(label, win)
             {
@@ -131,7 +147,9 @@ pub(super) fn parse_claude_rate_limits(msg: &Value) -> Vec<QuotaBucket> {
             .unwrap_or("")
         {
             "five_hour" => "5 小时",
-            "seven_day" | "seven_day_sonnet" | "seven_day_opus" => "7 天",
+            "seven_day" => "7 天",
+            "seven_day_sonnet" => "7 天 (Sonnet)",
+            "seven_day_opus" => "7 天 (Opus)",
             _ => "速率窗口",
         };
         if let Some(bucket) = parse_window(label, info) {
@@ -166,9 +184,16 @@ mod tests {
     fn parses_auth_status_and_stream_rate_limits() {
         let (logged_in, plan) = parse_auth_status(
             r#"{"loggedIn":true,"authMethod":"oauth_token","configDirectory":"/tmp/.claude"}"#,
-        );
+        )
+        .expect("有效登录 JSON");
         assert!(logged_in);
         assert_eq!(plan.as_deref(), Some("Claude 订阅"));
+        assert_eq!(
+            parse_auth_status(r#"{"loggedIn":false}"#),
+            Some((false, None))
+        );
+        assert_eq!(parse_auth_status("not json"), None);
+        assert_eq!(parse_auth_status(r#"{"authMethod":"oauth_token"}"#), None);
 
         let buckets = parse_claude_rate_limits(&json!({
             "rate_limits": {
@@ -181,5 +206,54 @@ mod tests {
         assert_eq!(buckets[0].remaining_percent, Some(77));
         assert_eq!(buckets[0].resets_at, Some(1_738_425_600_000));
         assert_eq!(buckets[1].remaining_percent, Some(59));
+    }
+
+    #[test]
+    fn auth_probe_clears_cache_only_on_explicit_logout_and_keeps_model_buckets() {
+        let future_sec = chrono::Utc::now().timestamp() + 3600;
+        let cache = ClaudeQuotaCache::default();
+        cache.record_msg(&json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": { "rateLimitType": "seven_day", "utilization": 0.2, "resetsAt": future_sec }
+        }));
+        cache.record_msg(&json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": { "rateLimitType": "seven_day_sonnet", "utilization": 0.4, "resetsAt": future_sec }
+        }));
+        cache.record_msg(&json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": { "rateLimitType": "seven_day_opus", "utilization": 0.7, "resetsAt": future_sec }
+        }));
+
+        // JSON 解析失败绝不误清有效缓存。
+        let malformed = apply_auth_probe(&cache, Some((true, "warning: updating cli")));
+        assert!(!malformed.logged_in);
+        assert!(malformed.buckets.is_empty());
+
+        let logged = apply_auth_probe(
+            &cache,
+            Some((true, r#"{"loggedIn":true,"subscriptionType":"Max"}"#)),
+        );
+        assert!(logged.logged_in);
+        assert_eq!(logged.plan_label.as_deref(), Some("Max"));
+        let labels: Vec<(&str, Option<u8>)> = logged
+            .buckets
+            .iter()
+            .map(|b| (b.label.as_str(), b.remaining_percent))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                ("7 天", Some(80)),
+                ("7 天 (Sonnet)", Some(60)),
+                ("7 天 (Opus)", Some(30)),
+            ]
+        );
+
+        // 即使命令返回非零退出码，只要 JSON 明确声明 loggedIn: false，必须清空缓存。
+        let logged_out = apply_auth_probe(&cache, Some((false, r#"{"loggedIn":false}"#)));
+        assert!(!logged_out.logged_in);
+        assert!(logged_out.buckets.is_empty());
+        assert!(cache.snapshot(true).is_empty());
     }
 }

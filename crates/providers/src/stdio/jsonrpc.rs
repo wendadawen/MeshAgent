@@ -116,6 +116,22 @@ impl JsonRpcClient {
         }
     }
 
+    /// 短命探测专用：拉起临时 JSON-RPC 子进程，在统一外层总超时内执行回调，结束或超时后必定回收。
+    pub(crate) async fn probe<T>(
+        bin: &Path,
+        args: &[String],
+        cwd: &Path,
+        timeout: Duration,
+        f: impl AsyncFnOnce(&Self) -> Option<T>,
+    ) -> Option<T> {
+        let (channel, raw_rx) = NdjsonChannel::spawn(bin, args, cwd, &[]).ok()?;
+        let (rpc, inbound) = Self::new(channel, raw_rx);
+        drop(inbound);
+        let out = tokio::time::timeout(timeout, f(&rpc)).await.ok().flatten();
+        rpc.shutdown().await;
+        out
+    }
+
     /// 投递并等待入站同步栅栏，保证此前全部 `Notification` 已由 `pump_inbound` 消费完毕。
     pub(crate) async fn flush_inbound(&self) -> Result<(), ProviderError> {
         let (tx, rx) = oneshot::channel();

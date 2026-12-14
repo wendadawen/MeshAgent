@@ -78,7 +78,9 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     const dlSpy = vi.spyOn(downloads, "downloadWorkspaceFile").mockResolvedValue(undefined);
     const searchSpy = vi
       .spyOn(workspace, "searchWorkspaceFiles")
-      .mockResolvedValue([{ path: "crates/server/src/lib.rs", line: 4, preview: "MeshAgent Hub ready" }]);
+      .mockResolvedValue([
+        { path: "crates/server/src/lib.rs", line: 4, preview: "MeshAgent Hub ready" },
+      ]);
     const view = render(<FilesTab session={baseSession} />);
     await view.findByText("README.md");
 
@@ -158,7 +160,9 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     fireEvent.click(view.getByText("sub-a"));
     fireEvent.click(view.getByText("secret-a.md"));
     fireEvent.change(view.getByPlaceholderText("搜索文件或内容…"), { target: { value: "secret" } });
-    await waitFor(() => expect(workspace.searchWorkspaceFiles).toHaveBeenCalledWith(sessA.id, "secret"));
+    await waitFor(() =>
+      expect(workspace.searchWorkspaceFiles).toHaveBeenCalledWith(sessA.id, "secret"),
+    );
 
     // 切到会话 B：立即可见 B 的目录，不会继承 A 的搜索词或加载态
     view.rerender(<FilesTab session={sessB} />);
@@ -234,7 +238,9 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     vi.spyOn(workspace, "readWorkspaceFile").mockImplementation((_sid, path) => {
       if (path === "slow.txt") return slowFirst.promise;
       fastCalls += 1;
-      return fastCalls === 1 ? Promise.resolve(makeFile("fast.txt", "第二份正文")) : slowRefresh.promise;
+      return fastCalls === 1
+        ? Promise.resolve(makeFile("fast.txt", "第二份正文"))
+        : slowRefresh.promise;
     });
 
     const view = render(<FilesTab session={baseSession} />);
@@ -312,6 +318,77 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
         makeFile("shot.png", "", { binary: true, mime_type: "image/png", data_base64: "QUE=" }),
       );
     });
-    expect(view.container.querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,QkI=");
+    expect(view.container.querySelector("img")?.getAttribute("src")).toBe(
+      "data:image/png;base64,QkI=",
+    );
+  });
+
+  it("独立 HTML 预览使用 UTF-8 Blob URL 渲染并保留沙箱隔离，切换源码、内容更新与卸载均释放 URL", async () => {
+    let seq = 0;
+    const createUrl = vi.spyOn(URL, "createObjectURL").mockImplementation(() => {
+      seq += 1;
+      return `blob:html-preview-${seq}`;
+    });
+    const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+
+    const htmlV1 = makeFile(
+      "docs/report.html",
+      '<!doctype html><a href="#section-1">目录</a><h2 id="section-1">正文</h2>',
+    );
+    const view = render(
+      <FilePreviewPane
+        sessionId={baseSession.id}
+        file={htmlV1}
+        onBack={() => {}}
+        onRefresh={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      const frame = view.container.querySelector("iframe");
+      expect(frame?.getAttribute("src")).toBe("blob:html-preview-1");
+    });
+    const frame1 = view.container.querySelector("iframe");
+    expect(frame1?.getAttribute("title")).toBe("docs/report.html");
+    expect(frame1?.getAttribute("srcdoc")).toBeNull();
+    expect(frame1?.getAttribute("sandbox")).toBe("allow-scripts allow-downloads");
+    expect(createUrl).toHaveBeenCalledTimes(1);
+    const blob1 = createUrl.mock.calls[0]?.[0] as Blob;
+    expect(blob1.type).toBe("text/html;charset=utf-8");
+
+    // 切到源码模式：卸载 iframe 并立即释放首个 Blob URL
+    fireEvent.click(view.getByRole("button", { name: "源码" }));
+    await waitFor(() => expect(revokeUrl).toHaveBeenCalledWith("blob:html-preview-1"));
+    expect(view.container.querySelector("iframe")).toBeNull();
+
+    // 切回预览模式：重新构造新的 Blob URL 并保持沙箱策略
+    fireEvent.click(view.getByRole("button", { name: "预览" }));
+    await waitFor(() => {
+      const frame = view.container.querySelector("iframe");
+      expect(frame?.getAttribute("src")).toBe("blob:html-preview-2");
+      expect(frame?.getAttribute("sandbox")).toBe("allow-scripts allow-downloads");
+    });
+
+    // 内容更新：释放旧 URL 并生成新 URL
+    const htmlV2 = makeFile("docs/report.html", "<h1>第二版报告</h1>");
+    view.rerender(
+      <FilePreviewPane
+        sessionId={baseSession.id}
+        file={htmlV2}
+        onBack={() => {}}
+        onRefresh={() => {}}
+      />,
+    );
+    await waitFor(() => {
+      expect(revokeUrl).toHaveBeenCalledWith("blob:html-preview-2");
+      expect(view.container.querySelector("iframe")?.getAttribute("src")).toBe(
+        "blob:html-preview-3",
+      );
+    });
+
+    // 组件卸载：释放最后一个 Blob URL
+    view.unmount();
+    expect(revokeUrl).toHaveBeenCalledWith("blob:html-preview-3");
+    expect(revokeUrl).toHaveBeenCalledTimes(3);
   });
 });

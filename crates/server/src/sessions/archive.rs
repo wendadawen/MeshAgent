@@ -2,11 +2,13 @@
 
 use std::sync::{Arc, Weak};
 
-use mesh_protocol::{Event, Session, SessionStatus};
+use mesh_protocol::{CollabTurn, CollabTurnStatus, Event, Session, SessionStatus};
 use tokio::sync::Mutex;
 
+use super::collab::publish_collab_turn_locked;
 use super::engine::{self, now_ms};
 use super::{SessionError, SessionManager};
+use crate::storage::StoreError;
 
 enum ArchiveAction {
     RejectChild,
@@ -30,6 +32,83 @@ impl SessionManager {
         drop(archive_lock);
         self.prune_archive_lock(session_id).await;
         result
+    }
+
+    /// 受限入口：校验子会话确属 `parent_id` 后单独归档该直属子会话（供派工失败时回收孤儿子会话），
+    /// 与父归档/恢复共用同一把归档锁，不改动父会话；已归档视为成功（幂等）。
+    pub async fn archive_owned_child(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+    ) -> Result<(), SessionError> {
+        let archive_lock = self.archive_lock(parent_id).await;
+        let result = {
+            let _archive_guard = archive_lock.lock().await;
+            self.archive_owned_child_serialized(parent_id, child_id)
+                .await
+        };
+        drop(archive_lock);
+        self.prune_archive_lock(parent_id).await;
+        result
+    }
+
+    async fn archive_owned_child_serialized(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+    ) -> Result<(), SessionError> {
+        let child = self.get_session(child_id).await?;
+        if child.parent_id.as_deref() != Some(parent_id) {
+            return Err(SessionError::InvalidInput(format!(
+                "子会话 {child_id} 不属于当前父会话，无权归档"
+            )));
+        }
+        if child.archived {
+            return Ok(());
+        }
+        self.set_archived(child_id, true, true).await?;
+        self.close_child_collab_turns(parent_id, child_id).await
+    }
+
+    /// 闭合单个子会话遗留的 `Running` 协作轮次并将其未处理轮次全部标记已处理（对应父归档里按子会话的那部分收尾）。
+    async fn close_child_collab_turns(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+    ) -> Result<(), SessionError> {
+        let store = &self.engine.store;
+        let turns = store
+            .list_collab_turns(parent_id, Some(child_id), true)
+            .await
+            .map_err(engine::map_store)?;
+        let now = now_ms();
+        let guard = self.engine.publish_lock.lock().await;
+        for turn in turns {
+            let running = turn.status == CollabTurnStatus::Running;
+            let closed = CollabTurn {
+                status: if running {
+                    CollabTurnStatus::Interrupted
+                } else {
+                    turn.status
+                },
+                handled_at: Some(now),
+                finished_at: turn.finished_at.or(Some(now)),
+                ..turn
+            };
+            match store.upsert_collab_turn(&closed).await {
+                Ok(saved) => {
+                    if let Err(err) = publish_collab_turn_locked(&self.engine, &guard, saved).await
+                    {
+                        tracing::warn!(child_id, "广播子会话归档后的协作终态失败: {err}");
+                    }
+                }
+                Err(StoreError::Conflict(reason)) => {
+                    tracing::debug!(child_id, %reason, "协作轮次已被并发闭合，跳过");
+                }
+                Err(err) => return Err(engine::map_store(err)),
+            }
+        }
+        Ok(())
     }
 
     async fn archive_lock(&self, session_id: &str) -> Arc<Mutex<()>> {

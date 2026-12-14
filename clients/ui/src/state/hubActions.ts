@@ -287,10 +287,14 @@ export async function refreshLinks() {
   }, undefined);
 }
 
+let processListSeq = 0;
+
+/** 拉取后台进程列表。只采纳最后一次发出的回包，慢响应不能覆盖更新的快照。 */
 export async function refreshProcesses() {
+  const seq = (processListSeq += 1);
   await runEpoch(async (epoch) => {
     const reply = await invoke({ type: "list_processes" });
-    if (isHubEpoch(epoch) && reply.type === "processes") {
+    if (isHubEpoch(epoch) && reply.type === "processes" && seq === processListSeq) {
       useMesh.setState({ processes: reply.processes });
     }
   }, undefined);

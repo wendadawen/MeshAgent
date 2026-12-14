@@ -500,4 +500,37 @@ mod tests {
             matches!(stream.completion_events(&done).as_slice(), [DriverEvent::StreamRollback{chars,..},DriverEvent::TextDelta{text}] if *chars == size && text == "完整正文")
         );
     }
+
+    #[test]
+    fn dispatches_text_and_reasoning_delta_notifications() {
+        let mut stream = CodexTurnStream::default();
+        let text = stream
+            .handle_stream_notification("item/agentMessage/delta", &json!({ "delta": "你好" }))
+            .expect("正文增量");
+        assert!(matches!(text.as_slice(), [DriverEvent::TextDelta { text }] if text == "你好"));
+
+        for method in [
+            "item/reasoning/summaryTextDelta",
+            "item/reasoning/textDelta",
+        ] {
+            let thinking = stream
+                .handle_stream_notification(method, &json!({ "delta": "思路" }))
+                .expect("思考增量");
+            assert!(
+                matches!(thinking.as_slice(), [DriverEvent::ThinkingDelta { text }] if text == "思路")
+            );
+        }
+
+        assert!(
+            stream
+                .handle_stream_notification("item/agentMessage/delta", &json!({ "delta": "" }))
+                .expect("空增量")
+                .is_empty()
+        );
+        assert!(
+            stream
+                .handle_stream_notification("thread/tokenUsage/updated", &json!({}))
+                .is_none()
+        );
+    }
 }

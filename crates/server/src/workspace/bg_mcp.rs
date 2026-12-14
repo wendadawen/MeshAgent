@@ -1,6 +1,5 @@
 //! `mesh_bg` 内置后台任务 MCP 桥接与环回 RPC 服务（跨 4 家 CLI 通用，零外部重进程）。
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -10,16 +9,13 @@ use mesh_protocol::ExternalMcpServer;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
-use uuid::Uuid;
 
 use crate::workspace::bg_tasks::BackgroundTaskManager;
 use crate::workspace::loopback_mcp::{
-    BridgeResponse, StdioBridgeConfig, constant_time_token_eq, run_stdio_mcp_bridge,
-    serve_loopback_rpc,
+    BridgeResponse, StdioBridgeConfig, TokenBook, arm_shutdown, run_stdio_mcp_bridge,
+    serve_loopback_rpc, sweep_orphan_tokens,
 };
-use crate::workspace::private_fs::{
-    ensure_runtime_subdir, remove_verified_file, write_private_atomic,
-};
+use crate::workspace::private_fs::ensure_runtime_subdir;
 
 /// 内置后台任务 MCP 保留名称。
 pub const BG_MCP_NAME: &str = "mesh_bg";
@@ -42,18 +38,13 @@ pub fn is_safe_bg_tool(tool_name: &str) -> bool {
     )
 }
 
-struct SessionCred {
-    token: String,
-    token_path: PathBuf,
-    cwd: PathBuf,
-}
-
 /// Hub 侧环回 RPC 服务，承载各会话 `mesh-server bg-mcp` 桥接调用。
 pub struct BgMcpServer {
     bg: Arc<BackgroundTaskManager>,
     data_dir: PathBuf,
     rpc_addr: SocketAddr,
-    creds: StdMutex<HashMap<String, SessionCred>>,
+    /// 会话令牌簿，元数据为该会话当前工作目录。
+    tokens: StdMutex<TokenBook<PathBuf>>,
     shutdown: Arc<Notify>,
 }
 
@@ -69,11 +60,18 @@ impl BgMcpServer {
             .local_addr()
             .map_err(|err| format!("读取后台任务环回端口失败: {err}"))?;
         let shutdown = bg.shutdown_handle();
+        // 令牌只存在于内存：启动时清掉上次崩溃遗留的凭据文件，再预注册停机通知。
+        if let Ok(dir) = ensure_runtime_subdir(&data_dir, Some("bg-tokens")) {
+            tokio::task::spawn_blocking(move || sweep_orphan_tokens(&dir, ""))
+                .await
+                .map_err(|err| format!("清扫后台任务遗留令牌失败: {err}"))?;
+        }
+        let stop = arm_shutdown(&shutdown);
         let server = Arc::new(Self {
             bg,
             data_dir,
             rpc_addr,
-            creds: StdMutex::new(HashMap::new()),
+            tokens: StdMutex::new(TokenBook::default()),
             shutdown: Arc::clone(&shutdown),
         });
         let srv = Arc::clone(&server);
@@ -98,7 +96,7 @@ impl BgMcpServer {
                     }
                 })
             };
-            serve_loopback_rpc(listener, shutdown, RPC_TIMEOUT, handler).await;
+            serve_loopback_rpc(listener, stop, RPC_TIMEOUT, handler).await;
             srv.cleanup_all_tokens();
         });
         Ok(server)
@@ -123,78 +121,35 @@ impl BgMcpServer {
 
     /// 吊销并回收指定会话的私有令牌文件（供会话归档清理调用）。
     pub fn revoke_session(&self, session_id: &str) {
-        let removed = self
-            .creds
+        self.tokens
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(session_id);
-        if let Some(cred) = removed {
-            let _ = remove_verified_file(&cred.token_path);
-        }
+            .revoke(session_id);
     }
 
     /// 停机或析构时回收全部由本实例签发的私有令牌文件。
     pub fn cleanup_all_tokens(&self) {
-        let drained: Vec<SessionCred> = self
-            .creds
+        self.tokens
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .drain()
-            .map(|(_, cred)| cred)
-            .collect();
-        for cred in drained {
-            let _ = remove_verified_file(&cred.token_path);
-        }
+            .revoke_all();
     }
 
     fn ensure_cred(&self, session_id: &str, cwd: PathBuf) -> Option<PathBuf> {
         if session_id.trim().is_empty() {
             return None;
         }
-        let mut map = self.creds.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get_mut(session_id) {
-            existing.cwd = cwd.clone();
-            if existing.token_path.exists() {
-                return Some(existing.token_path.clone());
-            }
-        }
         let dir = ensure_runtime_subdir(&self.data_dir, Some("bg-tokens")).ok()?;
-        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let safe_id: String = session_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let path = dir.join(format!("{safe_id}.token"));
-        write_private_atomic(&path, token.as_bytes()).ok()?;
-        map.insert(
-            session_id.to_owned(),
-            SessionCred {
-                token,
-                token_path: path.clone(),
-                cwd,
-            },
-        );
-        Some(path)
+        self.tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ensure(session_id, &dir, "", cwd)
     }
 
     fn resolve_session(&self, token: &str) -> Option<(String, PathBuf)> {
-        if token.is_empty() {
-            return None;
-        }
-        let map = self.creds.lock().unwrap_or_else(|e| e.into_inner());
-        let mut matched = None;
-        for (sid, cred) in map.iter() {
-            if constant_time_token_eq(&cred.token, token) {
-                matched = Some((sid.clone(), cred.cwd.clone()));
-            }
-        }
-        matched
+        let book = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        book.resolve(token)
+            .map(|(sid, cwd)| (sid.to_owned(), cwd.clone()))
     }
 
     async fn call_tool(
@@ -378,6 +333,7 @@ mod tests {
     use super::*;
     use crate::workspace::loopback_mcp::{forward_tool_call, initialize_result};
     use tokio::sync::broadcast;
+    use uuid::Uuid;
 
     #[test]
     fn safe_bg_tool_whitelist_never_auto_approves_shell_run() {

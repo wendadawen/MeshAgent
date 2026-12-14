@@ -177,14 +177,6 @@ pub(crate) fn parse_model_list(result: &Value) -> Vec<ModelInfo> {
 
 pub(crate) fn map_notification(method: &str, params: &Value) -> Vec<DriverEvent> {
     match method {
-        "item/agentMessage/delta" => non_empty_str(params, "delta")
-            .map(|text| vec![DriverEvent::TextDelta { text }])
-            .unwrap_or_default(),
-        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
-            non_empty_str(params, "delta")
-                .map(|text| vec![DriverEvent::ThinkingDelta { text }])
-                .unwrap_or_default()
-        }
         "item/started" => map_tool_started(params),
         "item/completed" => map_tool_completed(params),
         "thread/tokenUsage/updated" => map_token_usage(params).into_iter().collect(),
@@ -366,13 +358,6 @@ fn map_token_usage(params: &Value) -> Option<DriverEvent> {
     }
 }
 
-fn non_empty_str(obj: &Value, key: &str) -> Option<String> {
-    obj.get(key)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,9 +381,10 @@ mod tests {
     }
 
     #[test]
-    fn maps_codex_deltas_tools_usage_and_completion() {
-        let delta = map_notification("item/agentMessage/delta", &json!({ "delta": "你好" }));
-        assert!(matches!(delta.as_slice(), [DriverEvent::TextDelta { text }] if text == "你好"));
+    fn maps_codex_usage_and_completion() {
+        assert!(
+            map_notification("item/agentMessage/delta", &json!({ "delta": "你好" })).is_empty()
+        );
         assert_eq!(
             parse_turn_completed(&json!({ "turn": { "status": "completed" } })),
             (true, false, None)

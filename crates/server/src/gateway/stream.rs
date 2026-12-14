@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{
-    ClientFrame, ErrorCode, ErrorPayload, EventEnvelope, PROTOCOL_VERSION, RpcResult, ServerFrame,
-    ServerInfo,
+    ClientFrame, Command, ErrorCode, ErrorPayload, EventEnvelope, PROTOCOL_VERSION, Reply,
+    RpcResult, ServerFrame, ServerInfo,
 };
 use mesh_transport::Channel;
 use serde::Deserialize;
@@ -400,16 +400,22 @@ async fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
             let mut cancel = conn.cancel_rx.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                tokio::select! {
+                let stop = matches!(command, Command::StopHub);
+                let result = tokio::select! {
                     biased;
-                    _ = cancel.changed() => {},
-                    _ = async {
-                        let result = router::dispatch(&state, conn_id, principal.as_ref(), &peer, command).await;
-                        if !send_frame(channel.as_ref(), ServerFrame::Response { id, result }).await {
-                            tracing::warn!(id, "发送请求响应失败，关闭连接");
-                            let _ = channel.close().await;
-                        }
-                    } => {},
+                    _ = cancel.changed() => return,
+                    result = router::dispatch(&state, conn_id, principal.as_ref(), &peer, command) => result,
+                };
+                let stop = stop && matches!(&result, RpcResult::Ok(reply) if **reply == Reply::Ok);
+                let send = send_frame(channel.as_ref(), ServerFrame::Response { id, result });
+                let sent = if stop {
+                    state.stop_after_reply(send).await
+                } else {
+                    tokio::select! { biased; _ = cancel.changed() => return, sent = send => sent }
+                };
+                if !sent {
+                    tracing::warn!(id, "发送请求响应失败，关闭连接");
+                    let _ = channel.close().await;
                 }
             });
             true

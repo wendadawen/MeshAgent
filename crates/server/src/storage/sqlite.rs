@@ -15,11 +15,13 @@ use crate::storage::traits::{AgentProfile, Store, StoreError, StoredLink};
 mod attachments;
 mod codec;
 mod collab;
+mod legacy;
 mod links;
 mod queries;
 
 use codec::{
-    EventRow, SESSION_COLS, SessionRow, as_i64, as_u64, decode_envelopes, like_pattern, query_err,
+    EventRow, SESSION_COLS, SessionRow, as_i64, as_u64, decode_envelopes, decode_session_rows,
+    like_pattern, query_err,
 };
 
 /// 基于 SQLite 的存储实现。
@@ -179,16 +181,7 @@ impl Store for SqliteStore {
     }
 
     async fn set_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO meta (key, value) VALUES (?, ?) \
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        )
-        .bind(key)
-        .bind(value)
-        .execute(&self.pool)
-        .await
-        .map_err(query_err)?;
-        Ok(())
+        self.set_meta_batch(&[(key, value)]).await
     }
 
     async fn set_meta_batch(&self, pairs: &[(&str, &str)]) -> Result<(), StoreError> {
@@ -267,89 +260,27 @@ impl Store for SqliteStore {
         include_archived: bool,
         query: Option<&str>,
     ) -> Result<Vec<Session>, StoreError> {
-        let pattern = query.and_then(|text| {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(like_pattern(&trimmed.to_lowercase()))
-            }
-        });
-        let archived_sql = if include_archived {
-            String::new()
-        } else {
-            "archived = 0".to_owned()
-        };
-        let (sql, bind_pattern) = match (archived_sql.is_empty(), pattern) {
-            (true, None) => (
-                format!("SELECT {SESSION_COLS} FROM sessions ORDER BY updated_at DESC"),
-                None,
-            ),
-            (false, None) => (
-                format!(
-                    "SELECT {SESSION_COLS} FROM sessions WHERE {archived_sql} ORDER BY updated_at DESC"
-                ),
-                None,
-            ),
-            (true, Some(pattern)) => (
-                format!(
-                    "SELECT {SESSION_COLS} FROM sessions \
-                     WHERE (LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(cwd) LIKE ? ESCAPE '\\') \
-                     ORDER BY updated_at DESC"
-                ),
-                Some(pattern),
-            ),
-            (false, Some(pattern)) => (
-                format!(
-                    "SELECT {SESSION_COLS} FROM sessions WHERE {archived_sql} AND \
-                     (LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(cwd) LIKE ? ESCAPE '\\') \
-                     ORDER BY updated_at DESC"
-                ),
-                Some(pattern),
-            ),
-        };
-        let rows = if let Some(pattern) = bind_pattern {
-            sqlx::query_as::<_, SessionRow>(&sql)
-                .bind(&pattern)
-                .bind(&pattern)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(query_err)?
-        } else {
-            sqlx::query_as::<_, SessionRow>(&sql)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(query_err)?
-        };
-        rows.into_iter().map(SessionRow::into_session).collect()
+        let pattern = query
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| like_pattern(&text.to_lowercase()));
+        let sql = format!(
+            "SELECT {SESSION_COLS} FROM sessions \
+             WHERE (?1 <> 0 OR archived = 0) \
+               AND (?2 IS NULL OR LOWER(title) LIKE ?2 ESCAPE '\\' OR LOWER(cwd) LIKE ?2 ESCAPE '\\') \
+             ORDER BY updated_at DESC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(i64::from(include_archived))
+            .bind(pattern)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(query_err)?;
+        Ok(decode_session_rows(rows))
     }
 
     async fn reset_busy_sessions(&self, now: i64) -> Result<Vec<String>, StoreError> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(query_err)?;
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT id FROM sessions \
-             WHERE status IN ('running', 'waiting_approval')",
-        )
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(query_err)?;
-        if !rows.is_empty() {
-            sqlx::query(
-                "UPDATE sessions SET status = 'idle', updated_at = ? \
-                 WHERE status IN ('running', 'waiting_approval')",
-            )
-            .bind(now)
-            .execute(&mut *tx)
-            .await
-            .map_err(query_err)?;
-        }
-        collab::close_running_turns_on_restart(&mut tx, now).await?;
-        tx.commit().await.map_err(query_err)?;
-        Ok(rows.into_iter().map(|r| r.0).collect())
+        queries::reset_busy_sessions(&self.pool, self.attachments_dir.as_deref(), now).await
     }
 
     async fn list_child_sessions(
@@ -543,6 +474,8 @@ impl Store for SqliteStore {
 
 #[cfg(test)]
 mod collab_tests;
+#[cfg(test)]
+mod recovery_tests;
 #[cfg(test)]
 mod schema_tests;
 #[cfg(test)]

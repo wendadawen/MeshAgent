@@ -1,4 +1,4 @@
-//! 驱动重复结束与总控重放是两个不同的入口；分别验证历史与主会话唤醒。
+//! 驱动重复结束与协作重放是两个不同的入口；分别验证历史与主会话唤醒。
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -57,7 +57,7 @@ async fn make_manual_harness() -> Result<ManualHarness, String> {
         sessions: Arc::clone(&sessions),
         data_dir,
         rpc_addr: "127.0.0.1:0".parse().map_err(err)?,
-        tokens: std::sync::Mutex::new(super::super::SessionTokenBook::default()),
+        tokens: std::sync::Mutex::new(crate::workspace::loopback_mcp::TokenBook::default()),
         delegation_enabled: Arc::new(AtomicBool::new(true)),
         delegation_refresh: Mutex::new(true),
         escalation_timeout: Duration::from_secs(30),
@@ -76,7 +76,7 @@ async fn make_manual_harness() -> Result<ManualHarness, String> {
 #[tokio::test]
 async fn duplicate_and_late_completions_only_publish_and_wake_once()
 -> Result<(), Box<dyn std::error::Error>> {
-    // 这里不启动自动消费，手动将同一完成回调交给总控，能明确等待所有重放都处理完毕。
+    // 这里不启动自动消费，手动将同一完成回调交给协作，能明确等待所有重放都处理完毕。
     let (store, sessions, coord, release, work, base) = make_manual_harness().await?;
     let parent = create_parent(&sessions, &work, "主会话", PermissionMode::Auto)
         .await?

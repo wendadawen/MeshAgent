@@ -54,9 +54,6 @@ pub struct NotifyTarget {
     pub request_id: Option<String>,
 }
 
-/// 通知点击定位目标语义别名。
-pub type NotificationClickTarget = NotifyTarget;
-
 /// 统一 ID 清洗：先拒绝任何控制字符，再裁剪首尾空格并拒绝空串、超长（>256 字节）与中间空白。
 fn sanitize_id(raw: &str) -> Option<String> {
     if raw.chars().any(char::is_control) {

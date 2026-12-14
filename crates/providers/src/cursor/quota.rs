@@ -15,7 +15,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 use crate::cursor::find_cursor_bin;
 use crate::process::{find_binary, run_short, run_short_with_stdin};
-use crate::quota::{quota_bucket, used_to_remaining};
+use crate::quota::{fraction_to_remaining, normalize_epoch_ms, quota_bucket, used_to_remaining};
 use crate::traits::ProviderQuotaSnapshot;
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(8);
@@ -24,18 +24,22 @@ const USAGE_ENDPOINT: &str =
     "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage";
 
 pub(super) async fn probe_cursor_quota() -> ProviderQuotaSnapshot {
-    let (logged_in, plan_label) = probe_agent_about().await;
-    let buckets = match read_cursor_ide_token().await {
+    let ((logged_in, plan_label), buckets) =
+        tokio::join!(probe_agent_about(), probe_cursor_ide_buckets());
+    ProviderQuotaSnapshot {
+        logged_in: logged_in || !buckets.is_empty(),
+        plan_label,
+        buckets,
+    }
+}
+
+async fn probe_cursor_ide_buckets() -> Vec<QuotaBucket> {
+    match read_cursor_ide_token().await {
         Some(token) => fetch_cursor_period_usage(&token)
             .await
             .map(|body| parse_cursor_period_usage(&body))
             .unwrap_or_default(),
         None => Vec::new(),
-    };
-    ProviderQuotaSnapshot {
-        logged_in: logged_in || !buckets.is_empty(),
-        plan_label,
-        buckets,
     }
 }
 
@@ -176,10 +180,13 @@ pub(super) fn parse_cursor_period_usage(raw: &str) -> Vec<QuotaBucket> {
     let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
         return Vec::new();
     };
-    let resets_at = val.get("billingCycleEnd").and_then(|v| {
-        v.as_i64()
-            .or_else(|| v.as_str().and_then(|s| i64::from_str(s.trim()).ok()))
-    });
+    let resets_at = val
+        .get("billingCycleEnd")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| i64::from_str(s.trim()).ok()))
+        })
+        .map(normalize_epoch_ms);
     let mut buckets = Vec::new();
     if let Some(plan) = val.get("planUsage").filter(|v| v.is_object()) {
         let remaining_cents = plan.get("remaining").and_then(Value::as_i64);
@@ -234,17 +241,16 @@ pub(super) fn parse_cursor_period_usage(raw: &str) -> Vec<QuotaBucket> {
         let used = spend.get("used").and_then(Value::as_i64).unwrap_or(0);
         let limit = spend.get("limit").and_then(Value::as_i64);
         let (rem_pct, detail) = match limit {
-            Some(lim) if lim > 0 => {
-                let pct = ((lim - used).max(0) as f64 / lim as f64 * 100.0).round() as u8;
-                (
-                    Some(pct.min(100)),
-                    Some(format!(
-                        "已用 ${:.2} / ${:.2}",
-                        (used.max(0) as f64) / 100.0,
-                        (lim as f64) / 100.0
-                    )),
-                )
-            }
+            Some(lim) if lim > 0 => (
+                Some(fraction_to_remaining(
+                    lim.saturating_sub(used.max(0)) as f64 / lim as f64,
+                )),
+                Some(format!(
+                    "已用 ${:.2} / ${:.2}",
+                    (used.max(0) as f64) / 100.0,
+                    (lim as f64) / 100.0
+                )),
+            ),
             _ => (
                 None,
                 Some(format!("已用 ${:.2}", (used.max(0) as f64) / 100.0)),
@@ -287,5 +293,32 @@ mod tests {
         assert_eq!(buckets[0].detail.as_deref(), Some("剩余 $4.84 / $20.00"));
         assert_eq!(buckets[3].label, "按量上限");
         assert_eq!(buckets[3].remaining_percent, Some(75));
+    }
+
+    #[test]
+    fn normalizes_billing_cycle_seconds_and_guards_spend_overflow() {
+        let seconds_and_min = format!(
+            r#"{{
+              "billingCycleEnd": "1789718953",
+              "spendLimitUsage": {{ "enabled": true, "used": {}, "limit": 1000 }}
+            }}"#,
+            i64::MIN
+        );
+        let buckets = parse_cursor_period_usage(&seconds_and_min);
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].resets_at, Some(1_789_718_953_000));
+        assert_eq!(buckets[0].remaining_percent, Some(100));
+
+        let exceeded_and_max = format!(
+            r#"{{
+              "billingCycleEnd": 1789718953,
+              "spendLimitUsage": {{ "enabled": true, "used": {}, "limit": 1000 }}
+            }}"#,
+            i64::MAX
+        );
+        let buckets = parse_cursor_period_usage(&exceeded_and_max);
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].resets_at, Some(1_789_718_953_000));
+        assert_eq!(buckets[0].remaining_percent, Some(0));
     }
 }

@@ -332,22 +332,89 @@ pub async fn mesh_update_install(
             version,
         },
     );
+    // Windows 安装器要替换运行中的 exe，必须先停机；其它平台仅在安装成功、准备重启时停止。
     #[cfg(windows)]
-    // Windows 下 `update.install` 启动安装器后会立即退出当前进程且运行中的 exe 会被文件锁占用，需提前优雅停掉内嵌 Hub。
-    desktop.local_hub.stop_embedded_for_update().await;
-    if let Err(err) = update.install(&bytes) {
-        // 安装失败同样恢复待安装句柄，允许用户解决权限或磁盘问题后直接重试。
+    let installed = install_on_windows(
+        desktop.local_hub.stop_embedded_for_update().await,
+        || update.install(&bytes).map_err(|err| err.to_string()),
+        desktop.local_hub.start(),
+    )
+    .await;
+    #[cfg(not(windows))]
+    let installed = update
+        .install(&bytes)
+        .map_err(|err| format!("安装更新失败: {err}"));
+    if let Err(message) = installed {
         restore(update);
-        return Err(fail(
-            &app,
-            &state,
-            current,
-            ErrorCode::Storage,
-            format!("安装更新失败: {err}"),
-        ));
+        return Err(fail(&app, &state, current, ErrorCode::Storage, message));
     }
     #[cfg(not(windows))]
-    // 重启前优雅回收由本应用包内嵌的同机 Hub（含复用态进程），避免升级后遗留旧版常驻进程。
-    desktop.local_hub.stop_embedded_for_update().await;
+    if let Err(err) = desktop.local_hub.stop_embedded_for_update().await {
+        tracing::warn!("更新已安装，重启前停止内嵌 Hub 失败: {err}");
+    }
     app.restart();
+}
+
+#[cfg(any(windows, test))]
+async fn install_on_windows(
+    stopped: Result<bool, String>,
+    install: impl FnOnce() -> Result<(), String>,
+    restart: impl Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    let stopped = stopped.map_err(|err| format!("安装前停止内嵌 Hub 失败: {err}"))?;
+    if let Err(err) = install() {
+        let mut message = format!("安装更新失败: {err}");
+        if stopped && let Err(err) = restart.await {
+            message.push_str(&format!("；恢复内嵌 Hub 失败: {err}"));
+        }
+        return Err(message);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::install_on_windows;
+
+    #[tokio::test]
+    async fn windows_install_restores_only_the_hub_stopped_by_this_attempt() {
+        for stopped in [false, true] {
+            for installed in [false, true] {
+                let mut restarted = false;
+                let result = install_on_windows(
+                    Ok(stopped),
+                    || {
+                        if installed {
+                            Ok(())
+                        } else {
+                            Err("磁盘不足".into())
+                        }
+                    },
+                    async {
+                        restarted = true;
+                        Ok(())
+                    },
+                )
+                .await;
+                assert_eq!(restarted, stopped && !installed);
+                assert_eq!(result.is_ok(), installed);
+            }
+        }
+        let result = install_on_windows(Ok(true), || Err("磁盘不足".into()), async {
+            Err("端口占用".into())
+        })
+        .await;
+        assert!(matches!(result, Err(msg) if msg.contains("磁盘不足") && msg.contains("端口占用")));
+        let mut attempted = false;
+        let result = install_on_windows(
+            Err("无法停止".into()),
+            || {
+                attempted = true;
+                Ok(())
+            },
+            async { Ok(()) },
+        )
+        .await;
+        assert!(result.is_err() && !attempted);
+    }
 }

@@ -380,6 +380,22 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
     if (r.startsWith("clients/ui/src/protocol/generated/")) continue;
     const content = fs.readFileSync(file, "utf8");
     checkTsDiscipline(content, r, fail);
+    const noComments = content.replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
+
+    const eslintDisables = content.match(/eslint-disable(?:-next-line|-line)?\b/g) ?? [];
+    const allowedEslintDisables = r === "clients/ui/src/views/chat/useChatScroll.ts" ? 2 : 0;
+    if (eslintDisables.length > allowedEslintDisables) {
+      fail(
+        "ui-no-eslint-disable",
+        `${r} 禁止新增 eslint-disable 抑制规则（发现 ${eslintDisables.length} 处，允许上限 ${allowedEslintDisables} 处），请修复真实 Hook 依赖`,
+      );
+    }
+    if (/\bconsole\.(?:log|debug|info)\s*\(/.test(noComments)) {
+      fail("ui-no-console-debug", `${r} 生产代码禁止残留 console.log/debug/info 调试输出`);
+    }
+    if (/\bcreateObjectURL\s*\(/.test(noComments) && !/\brevokeObjectURL\s*\(/.test(noComments)) {
+      fail("ui-object-url-revoke", `${r} 调用了 createObjectURL 但未配对调用 revokeObjectURL，存在内存泄漏风险`);
+    }
 
     if (r.endsWith(".tsx") && /\bstyle=\{\{/.test(content)) {
       fail("ui-no-inline-style", `${r} 禁止内联 style={{...}}，请使用 CSS Modules`);

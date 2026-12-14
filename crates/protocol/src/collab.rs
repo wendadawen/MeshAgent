@@ -1,4 +1,4 @@
-//! 对话内协作轮次与协作子会话数据结构（§6.1 契约）。
+//! 对话内协作轮次与协作子会话数据结构。
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;

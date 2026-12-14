@@ -100,3 +100,60 @@ async fn late_compact_failure_cannot_finish_new_turn() {
     assert!(session.state.flags.running(next));
     assert!(events.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn interrupt_during_turn_start_roundtrip_finishes_on_interrupt_error() {
+    let (session, mut events, mut peer) = setup().await;
+    session
+        .send_turn(TurnInput::text("你好"))
+        .await
+        .expect("发起轮次");
+
+    let start_req = receive(&mut peer).await;
+    assert_eq!(start_req["method"], "turn/start");
+
+    // `turn/start` 往返窗口内尚未拿到 turnId 时触发打断，仅标记取消，留待拿到 turnId 后补发。
+    session.interrupt().await.expect("窗口内打断");
+    assert!(events.try_recv().is_err());
+
+    let start_ok = json!({
+        "jsonrpc": "2.0",
+        "id": start_req["id"],
+        "result": { "turn": { "id": "turn-42" } }
+    });
+    peer.get_mut()
+        .write_all(format!("{start_ok}\n").as_bytes())
+        .await
+        .expect("回发 turn/start");
+
+    let int_req = receive(&mut peer).await;
+    assert_eq!(int_req["method"], "turn/interrupt");
+    assert_eq!(int_req["params"]["threadId"], "t");
+    assert_eq!(int_req["params"]["turnId"], "turn-42");
+
+    // 补发的 `turn/interrupt` 返回错误时必须兜底收尾，不得卡死活跃态。
+    let int_err = json!({
+        "jsonrpc": "2.0",
+        "id": int_req["id"],
+        "error": { "code": -32000, "message": "turn already finished" }
+    });
+    peer.get_mut()
+        .write_all(format!("{int_err}\n").as_bytes())
+        .await
+        .expect("回发 turn/interrupt 错误");
+
+    let ev = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("不得吞错卡死")
+        .expect("事件通道");
+    assert!(matches!(
+        ev,
+        DriverEvent::TurnFinished {
+            ok: false,
+            interrupted: true,
+            error: None,
+            ..
+        }
+    ));
+    assert!(!session.state.flags.is_active());
+}

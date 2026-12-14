@@ -15,6 +15,8 @@ use crate::sessions::manager::SessionManager;
 use crate::sessions::turn::{begin_collab_turn, begin_system_turn};
 
 const MAX_SYSTEM_QUEUE: usize = 32;
+/// 每个父会话允许同时存在的未归档子会话上限，防止失控派工耗尽资源。
+const MAX_ACTIVE_CHILDREN: usize = 64;
 
 /// 创建受父会话托管的单层子会话参数。
 #[derive(Debug, Clone)]
@@ -60,12 +62,30 @@ impl SessionManager {
         self.stored_session(session_id).await
     }
 
-    /// 创建单层子会话（强制校验父会话存在、未归档且本身非子会话）。
+    /// 创建单层子会话（强制校验父会话存在、未归档、本身非子会话，且未超过活跃子会话上限）。
+    /// 校验与落库全程持父会话 `action` 锁，与归档（先在同一把锁内置父归档、再级联列出子会话）互斥，
+    /// 杜绝“父已归档却冒出未归档子会话”的竞态。
     pub async fn create_child_session(
         &self,
         params: CreateChildParams,
     ) -> Result<Session, SessionError> {
+        // 先做无锁快速校验，避免无效父会话 ID 污染 `lives`。
         self.ensure_active_top_parent(&params.parent_id).await?;
+        let parent_live = self.live_for(&params.parent_id).await?;
+        let _parent_action = parent_live.action.lock().await;
+        self.ensure_active_top_parent(&params.parent_id).await?;
+        let active_children = self
+            .engine
+            .store
+            .list_child_sessions(&params.parent_id, false)
+            .await
+            .map_err(engine::map_store)?
+            .len();
+        if active_children >= MAX_ACTIVE_CHILDREN {
+            return Err(SessionError::InvalidInput(format!(
+                "父会话的活跃子会话已达上限 {MAX_ACTIVE_CHILDREN}，请先归档或完成已有子会话"
+            )));
+        }
         let now = now_ms();
         let session = Session {
             id: params.id,

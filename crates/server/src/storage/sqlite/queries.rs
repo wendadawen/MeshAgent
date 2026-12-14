@@ -1,9 +1,10 @@
-//! 切换 Agent 档案、统计遥测查询与回合启动合批落盘事务。
+//! 切换 Agent 档案、统计遥测查询、回合启动合批落盘与启动恢复事务。
 
-use mesh_protocol::{Event, EventEnvelope, Session};
+use mesh_protocol::{ErrorCode, ErrorPayload, Event, EventEnvelope, Session};
 use sqlx::SqlitePool;
 
 use super::codec::{EventRow, codec_err, decode_envelopes, query_err, write_event, write_session};
+use super::collab::close_running_turns;
 use crate::storage::traits::{AgentProfile, StoreError};
 
 /// 读取会话内部保存的各 Agent 模型参数与原生线程标识。
@@ -106,4 +107,46 @@ pub(super) async fn save_session_events_and_resume(
     }
     tx.commit().await.map_err(query_err)?;
     Ok(envelopes)
+}
+
+/// 启动恢复：在单个 `BEGIN IMMEDIATE` 事务内复位忙碌会话、为每个被复位会话落盘中断收尾事件并闭合运行中协作轮次。
+/// 任一步失败整体回滚，保证“状态已复位但缺收尾事件”的中间态不会落盘；重复调用无忙碌会话时为空操作。
+pub(super) async fn reset_busy_sessions(
+    pool: &SqlitePool,
+    attachments_dir: Option<&std::path::Path>,
+    now: i64,
+) -> Result<Vec<String>, StoreError> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(query_err)?;
+    let ids: Vec<String> = sqlx::query_scalar(
+        "UPDATE sessions SET status = 'idle', updated_at = ? \
+         WHERE status IN ('running', 'waiting_approval') RETURNING id",
+    )
+    .bind(now)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(query_err)?;
+    // 先写事件再闭合协作轮次，使被中断轮次的 end_seq 覆盖到该收尾事件。
+    for id in &ids {
+        let event = Event::TurnFinished {
+            turn_id: format!("recovered-{now}"),
+            ok: false,
+            interrupted: true,
+            error: Some(ErrorPayload::new(
+                ErrorCode::AgentExited,
+                "Hub 重启，上轮运行已中断",
+            )),
+            duration_ms: 0,
+            wait_ms: 0,
+            model: None,
+            provider: None,
+            usage: None,
+        };
+        write_event(&mut *tx, attachments_dir, Some(id), event).await?;
+    }
+    close_running_turns(&mut tx, None, now).await?;
+    tx.commit().await.map_err(query_err)?;
+    Ok(ids)
 }

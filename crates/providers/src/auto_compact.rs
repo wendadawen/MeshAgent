@@ -116,16 +116,24 @@ pub(crate) enum ClaudeAutoCompact {
     Tokens(String),
 }
 
-/// 将传给 Claude 驱动的启动策略解析为环境变量或 `--autocompact` 形态。
+/// 将传给 Claude 驱动的启动策略解析为环境变量或 `--autocompact` 形态：
+/// - `"off"` -> `Some(ClaudeAutoCompact::Disable)`；
+/// - 合法整数百分比（`1%`–`100%`）-> `Some(ClaudeAutoCompact::Percent("85"))`；
+/// - 合法绝对 token（`>= 100K`，含 `K`/`M` 单位归一）-> `Some(ClaudeAutoCompact::Tokens("800000"))`；
+/// - 空值、脏值或越界值 -> `None`（回退 Claude 原生默认）。
 pub(crate) fn parse_claude_launch_auto_compact(raw: Option<&str>) -> Option<ClaudeAutoCompact> {
     let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
     if trimmed.eq_ignore_ascii_case("off") {
-        Some(ClaudeAutoCompact::Disable)
-    } else if let Some(pct) = trimmed.strip_suffix('%') {
-        Some(ClaudeAutoCompact::Percent(pct.to_owned()))
-    } else {
-        Some(ClaudeAutoCompact::Tokens(trimmed.to_owned()))
+        return Some(ClaudeAutoCompact::Disable);
     }
+    if let Some(pct) = parse_percent(trimmed) {
+        return Some(ClaudeAutoCompact::Percent(pct.to_string()));
+    }
+    if trimmed.ends_with('%') {
+        return None;
+    }
+    parse_token_count(trimmed, MIN_CLAUDE_AUTO_COMPACT_TOKENS)
+        .map(|tokens| ClaudeAutoCompact::Tokens(tokens.to_string()))
 }
 
 /// 将传给 Codex 驱动的启动策略解析为 `model_auto_compact_token_limit` 整数参数：
@@ -295,6 +303,7 @@ mod tests {
         assert_eq!(parse_codex_launch_auto_compact(Some("0")), None);
 
         assert_eq!(parse_claude_launch_auto_compact(None), None);
+        assert_eq!(parse_claude_launch_auto_compact(Some("  ")), None);
         assert_eq!(
             parse_claude_launch_auto_compact(Some("OFF")),
             Some(ClaudeAutoCompact::Disable)
@@ -307,5 +316,23 @@ mod tests {
             parse_claude_launch_auto_compact(Some("800000")),
             Some(ClaudeAutoCompact::Tokens("800000".into()))
         );
+        assert_eq!(
+            parse_claude_launch_auto_compact(Some("800k")),
+            Some(ClaudeAutoCompact::Tokens("800000".into()))
+        );
+        assert_eq!(
+            parse_claude_launch_auto_compact(Some("1.5M")),
+            Some(ClaudeAutoCompact::Tokens("1500000".into()))
+        );
+        // 脏值与越界值必须回退 None，与 Codex 启动解析语义对齐。
+        for invalid in [
+            "0%", "101%", "85.5%", "abc%", "50k", "99999", "0", "200M", "bad",
+        ] {
+            assert_eq!(
+                parse_claude_launch_auto_compact(Some(invalid)),
+                None,
+                "应拒绝非法值 {invalid}"
+            );
+        }
     }
 }

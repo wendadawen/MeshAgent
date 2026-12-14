@@ -518,3 +518,16 @@ async fn dispatch_records_exact_turns_excludes_direct_chat_and_cleans_launch_fai
     assert!(all.iter().all(|t| t.status != CollabTurnStatus::Running));
     Ok(())
 }
+
+#[test]
+fn clean_model_ids_trims_drops_empty_and_dedups_in_order() {
+    let cleaned = super::clean_model_ids(vec![
+        " b ".into(),
+        "".into(),
+        "a".into(),
+        "b".into(),
+        "   ".into(),
+        "a ".into(),
+    ]);
+    assert_eq!(cleaned, ["b", "a"]);
+}

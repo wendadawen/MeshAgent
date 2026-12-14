@@ -136,9 +136,15 @@ impl HubClient {
     }
 
     pub async fn remove_hub(&self, hub_id: &str) -> Result<(), ErrorPayload> {
-        let _ = self.pool.disconnect(hub_id).await;
+        let guard = self.pool.lock_hub(hub_id).await;
+        self.pool.stop_hub_locked(hub_id, true).await;
         let id = hub_id.to_owned();
-        self.run_store(move |store| store.remove(&id)).await
+        // 即使调用方取消等待，也要持锁到阻塞线程完成删除，不能让后续连接读到旧配置。
+        self.run_store(move |store| {
+            let _guard = guard;
+            store.remove(&id)
+        })
+        .await
     }
 
     pub async fn update_hub_network(
@@ -146,12 +152,17 @@ impl HubClient {
         hub_id: &str,
         patch: HubNetworkPatch,
     ) -> Result<HubEntry, ErrorPayload> {
+        let _guard = self.pool.lock_hub(hub_id).await;
         let id = hub_id.to_owned();
-        self.run_store(move |store| store.update_network(&id, patch))
-            .await
+        let entry = self
+            .run_store(move |store| store.update_network(&id, patch))
+            .await?;
+        self.pool.update_network_locked(&entry).await;
+        Ok(entry)
     }
 
     pub async fn connect(&self, hub_id: &str) -> Result<(), ErrorPayload> {
+        let _guard = self.pool.lock_hub(hub_id).await;
         let id = hub_id.to_owned();
         let hub = self
             .run_store(move |store| {
@@ -163,7 +174,8 @@ impl HubClient {
                     .ok_or_else(|| ErrorPayload::from(ErrorCode::HubNotFound))
             })
             .await?;
-        Ok(self.pool.connect(hub).await?)
+        self.pool.connect_locked(hub).await;
+        Ok(())
     }
 
     pub async fn disconnect(&self, hub_id: &str) -> Result<(), ErrorPayload> {

@@ -373,3 +373,73 @@ async fn failed_barrier_does_not_mask_original_prompt_error() {
         matches!(recv_event(&mut rx).await, DriverEvent::TurnFinished {ok:false, error:Some(e),..} if e.detail.contains("原始错误"))
     );
 }
+
+#[tokio::test]
+async fn set_model_failure_keeps_previous_desired_model_and_next_turn_succeeds() {
+    let (session, mut rx, mut srv_in, mut srv_out) = setup_session(PermissionMode::Auto).await;
+
+    // 先成功切到合法模型，建立基线。
+    let first = session.set_model("good-model", Some("medium"), false, true, None);
+    let first_srv = async {
+        let req = recv_json(&mut srv_in).await;
+        assert_eq!(req["method"], "session/set_model");
+        assert_eq!(req["params"]["modelId"], "good-model");
+        send_json(
+            &mut srv_out,
+            &json!({ "jsonrpc": "2.0", "id": req["id"], "result": {} }),
+        )
+        .await;
+    };
+    let (res, ()) = tokio::join!(first, first_srv);
+    res.expect("首次切模型应成功");
+
+    // 切到远端拒绝的模型：返回错误且本地 desired_model 仍维持旧值。
+    let bad = session.set_model("bad-model", Some("high"), true, false, Some("1m"));
+    let bad_srv = async {
+        let req = recv_json(&mut srv_in).await;
+        assert_eq!(req["method"], "session/set_model");
+        assert_eq!(req["params"]["modelId"], "bad-model");
+        send_json(
+            &mut srv_out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "error": { "code": -32000, "message": "unsupported model" }
+            }),
+        )
+        .await;
+    };
+    let (bad_res, ()) = tokio::join!(bad, bad_srv);
+    assert!(bad_res.is_err());
+    assert_eq!(
+        *session.state.desired_model.lock().await,
+        DesiredModel {
+            model: "good-model".into(),
+            effort: Some("medium".into()),
+            fast: false,
+            thinking: true,
+            context_tier: None,
+        }
+    );
+
+    // 后续轮次必须以旧合法模型重新同步并正常完成，不被失败切换毒化。
+    session
+        .send_turn(TurnInput::text("继续"))
+        .await
+        .expect("send_turn");
+    let resync = recv_json(&mut srv_in).await;
+    assert_eq!(resync["method"], "session/set_model");
+    assert_eq!(resync["params"]["modelId"], "good-model");
+    send_json(
+        &mut srv_out,
+        &json!({ "jsonrpc": "2.0", "id": resync["id"], "result": {} }),
+    )
+    .await;
+    let prompt = recv_json(&mut srv_in).await;
+    assert_eq!(prompt["method"], "session/prompt");
+    finish_prompt(&mut srv_out, &prompt["id"]).await;
+    assert!(matches!(
+        recv_event(&mut rx).await,
+        DriverEvent::TurnFinished { ok: true, .. }
+    ));
+}

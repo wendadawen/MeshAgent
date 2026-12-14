@@ -18,7 +18,7 @@ mod turn;
 
 pub use collab::{
     CollabTurnOutput, DELEGATED_MODELS_KEY, PendingCollabQuestion, PendingCollabTurn,
-    clean_delegated_models,
+    clean_delegated_models, clean_model_ids,
 };
 pub use engine::{ExtraMcpProvider, ToolAutoApproveChecker};
 pub use error::SessionError;

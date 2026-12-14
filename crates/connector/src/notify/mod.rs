@@ -2,7 +2,7 @@
 //!
 //! 统一封装：
 //! - 通知点击定位目标与白名单 ID 校验（[`NotifyTarget`]、[`NotifyTargetKind`]）；
-//! - 启动/重载期与运行态互斥的单槽点击状态机（[`NotificationClickSlot`]、[`NotificationRelay`]）；
+//! - 启动/重载期与运行态互斥的单槽点击状态机（[`NotificationRelay`]）；
 //! - 按 Hub 隔离的实时事件通知决策、协作/排队降噪、补齐窗口汇总与有界去重（[`NotifyEngine`]）。
 
 mod state;
@@ -21,8 +21,7 @@ use self::state::HubNotifyState;
 use self::target::SentTargetRing;
 
 pub use self::target::{
-    EXTRA_TARGET_KEY, NotificationClickTarget, NotificationRelay, NotifyTarget, NotifyTargetKind,
-    TAP_ACTION_ID,
+    EXTRA_TARGET_KEY, NotificationRelay, NotifyTarget, NotifyTargetKind, TAP_ACTION_ID,
 };
 
 /// 与前端 `NotifySyncPrefs` 对齐的通知偏好开关。
@@ -216,15 +215,13 @@ impl NotifyEngine {
         out
     }
 
-    /// 广播通道溢出跳帧时结算所有未完结补齐窗口，防止目标 seq 被跳过导致待审批汇总永不触发。
+    /// 广播溢出仅结算已有摘要，缓冲区里仍可能有截止序号之前的历史帧。
     pub fn drain_catchups(&self) -> Vec<NotificationPayload> {
         let prefs = *lock_unpoisoned(&self.prefs);
         let mut hubs = lock_unpoisoned(&self.hubs);
         let mut out = Vec::new();
         for (hub_id, state) in hubs.iter_mut() {
-            if state.catchup_until.is_some()
-                && let Some(summary) = state.finish_catchup(hub_id, prefs)
-            {
+            if let Some(summary) = state.drain_summary(hub_id, prefs) {
                 out.push(summary);
             }
         }

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mesh_protocol::{
-    ModelInfo, PermissionMode, ProviderInfo, ProviderKind, Session, SessionStatus,
+    ModelInfo, ModelSelection, PermissionMode, ProviderInfo, ProviderKind, Session, SessionStatus,
 };
 use mesh_providers::ProviderRegistry;
 use uuid::Uuid;
@@ -62,14 +62,22 @@ impl SessionManager {
         if let Some(ref dir) = cwd {
             self.validate_project_dir(dir).await?;
         }
-        let (model, effort, fast, thinking, context_tier) = resolve_provider_model(
+        let ResolvedModel {
+            model,
+            effort,
+            fast,
+            thinking,
+            context_tier,
+        } = resolve_provider_model(
             &self.engine.providers,
             params.provider,
-            params.model,
-            params.effort,
-            params.fast,
-            params.thinking,
-            params.context_tier,
+            ModelSelection {
+                model: params.model,
+                effort: params.effort,
+                fast: params.fast,
+                thinking: params.thinking,
+                context_tier: params.context_tier,
+            },
         )
         .await?;
         let title = params
@@ -404,17 +412,28 @@ impl SessionManager {
     }
 }
 
-/// 探测厂商可用性并解析规范化后的 `(model, effort, fast, thinking, context_tier)`，供新建会话与切换 Agent 共享。
-#[allow(clippy::too_many_arguments)]
+/// 经厂商能力裁剪后的最终模型参数（`model` 必为非空具体模型 ID）。
+pub(super) struct ResolvedModel {
+    pub model: String,
+    pub effort: Option<String>,
+    pub fast: bool,
+    pub thinking: bool,
+    pub context_tier: Option<String>,
+}
+
+/// 探测厂商可用性并解析规范化后的模型参数，供新建会话与切换 Agent 共享。
 pub(super) async fn resolve_provider_model(
     providers: &ProviderRegistry,
     provider: ProviderKind,
-    model: Option<String>,
-    effort: Option<String>,
-    fast: bool,
-    thinking: bool,
-    context_tier: Option<String>,
-) -> Result<(String, Option<String>, bool, bool, Option<String>), SessionError> {
+    selection: ModelSelection,
+) -> Result<ResolvedModel, SessionError> {
+    let ModelSelection {
+        model,
+        effort,
+        fast,
+        thinking,
+        context_tier,
+    } = selection;
     let probe = providers
         .probe_one(provider)
         .await
@@ -444,7 +463,13 @@ pub(super) async fn resolve_provider_model(
         context_tier,
         model_explicit,
     );
-    Ok((model, effort, fast, thinking, context_tier))
+    Ok(ResolvedModel {
+        model,
+        effort,
+        fast,
+        thinking,
+        context_tier,
+    })
 }
 
 /// 按目标模型真实能力裁剪 `effort`/`fast`/`thinking`/`context_tier`（建会话、切模型与协作派工共用唯一规则）。

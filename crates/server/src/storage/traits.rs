@@ -101,7 +101,7 @@ pub trait Store: Send + Sync {
         include_archived: bool,
         query: Option<&str>,
     ) -> Result<Vec<Session>, StoreError>;
-    /// 启动时一次性重置上次异常退出遗留的忙碌状态会话与运行中协作轮次（保留未处理终态与暂停标记），并返回被重置的会话 ID 列表以便闭合未结回合。
+    /// 启动时在单事务内重置上次异常退出遗留的忙碌会话，为每个被重置会话写入 `recovered-{now}` 中断收尾事件并闭合运行中协作轮次（保留未处理终态与暂停标记），返回被重置的会话 ID 列表；任一步失败整体回滚。
     async fn reset_busy_sessions(&self, now: i64) -> Result<Vec<String>, StoreError>;
     /// 按父会话查询直属子会话（复用 `idx_sessions_parent_id`，不扫描全库；`include_archived = true` 含已归档记录）。
     async fn list_child_sessions(

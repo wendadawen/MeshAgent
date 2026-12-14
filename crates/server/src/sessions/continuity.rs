@@ -49,12 +49,16 @@ pub(super) async fn recover_disconnected_turn(
     before_seq: u64,
     latest_text: &str,
 ) -> String {
-    let Ok(events) = engine
+    let events = match engine
         .store
         .list_session_events_before(session_id, Some(before_seq), MAX_SCAN_EVENTS)
         .await
-    else {
-        return latest_text.to_owned();
+    {
+        Ok(events) => events,
+        Err(err) => {
+            tracing::warn!(session_id, "读取断流续聊历史失败，按原消息直接发送: {err}");
+            return latest_text.to_owned();
+        }
     };
     if events.is_empty() {
         return latest_text.to_owned();

@@ -36,6 +36,9 @@ pub(super) struct PersistedTask {
     pub(super) command: String,
     pub(super) status: BgTaskStatus,
     pub(super) pid: Option<u32>,
+    /// 进程组组长启动标识，重启时核对 pid 归属；旧快照缺省为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pid_start: Option<String>,
     pub(super) exit_code: Option<i32>,
     pub(super) started_at: i64,
     pub(super) finished_at: Option<i64>,

@@ -3,7 +3,7 @@
 use mesh_protocol::{ExternalMcpServer, LinkInfo};
 use sqlx::SqlitePool;
 
-use super::codec::{LinkRow, codec_err, query_err};
+use super::codec::{LINK_COLS, LINK_INFO_COLS, LinkInfoRow, LinkRow, codec_err, query_err};
 use crate::storage::traits::{StoreError, StoredLink};
 
 pub(super) async fn save(pool: &SqlitePool, link: &StoredLink) -> Result<(), StoreError> {
@@ -23,41 +23,35 @@ pub(super) async fn save(pool: &SqlitePool, link: &StoredLink) -> Result<(), Sto
 }
 
 pub(super) async fn get(pool: &SqlitePool, link_id: &str) -> Result<Option<LinkInfo>, StoreError> {
-    let row: Option<LinkRow> = sqlx::query_as(
-        "SELECT id, name, token_hash, paired_at, last_seen_at \
-         FROM links WHERE id = ?",
-    )
-    .bind(link_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(query_err)?;
-    Ok(row.map(|r| StoredLink::from(r).info))
+    let sql = format!("SELECT {LINK_INFO_COLS} FROM links WHERE id = ?");
+    let row: Option<LinkInfoRow> = sqlx::query_as(&sql)
+        .bind(link_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(query_err)?;
+    Ok(row.map(LinkInfo::from))
 }
 
 pub(super) async fn find_by_token_hash(
     pool: &SqlitePool,
     token_hash: &str,
 ) -> Result<Option<StoredLink>, StoreError> {
-    let row: Option<LinkRow> = sqlx::query_as(
-        "SELECT id, name, token_hash, paired_at, last_seen_at \
-         FROM links WHERE token_hash = ?",
-    )
-    .bind(token_hash)
-    .fetch_optional(pool)
-    .await
-    .map_err(query_err)?;
+    let sql = format!("SELECT {LINK_COLS} FROM links WHERE token_hash = ?");
+    let row: Option<LinkRow> = sqlx::query_as(&sql)
+        .bind(token_hash)
+        .fetch_optional(pool)
+        .await
+        .map_err(query_err)?;
     Ok(row.map(StoredLink::from))
 }
 
 pub(super) async fn list(pool: &SqlitePool) -> Result<Vec<LinkInfo>, StoreError> {
-    let rows: Vec<LinkRow> = sqlx::query_as(
-        "SELECT id, name, token_hash, paired_at, last_seen_at \
-         FROM links ORDER BY paired_at ASC",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(query_err)?;
-    Ok(rows.into_iter().map(|r| StoredLink::from(r).info).collect())
+    let sql = format!("SELECT {LINK_INFO_COLS} FROM links ORDER BY paired_at ASC");
+    let rows: Vec<LinkInfoRow> = sqlx::query_as(&sql)
+        .fetch_all(pool)
+        .await
+        .map_err(query_err)?;
+    Ok(rows.into_iter().map(LinkInfo::from).collect())
 }
 
 pub(super) async fn touch(

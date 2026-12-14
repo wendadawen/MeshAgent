@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mesh_protocol::{
-    CollabTurn, CollabTurnStatus, ErrorPayload, Event, EventEnvelope, ModelInfo, PermissionMode,
-    ProviderKind, TurnKind, TurnUsage,
+    CollabTurn, CollabTurnStatus, Event, EventEnvelope, ModelInfo, PermissionMode, ProviderKind,
+    TurnKind,
 };
 use uuid::Uuid;
 
@@ -17,7 +17,7 @@ use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{FinishedTurn, is_busy};
 use crate::sessions::manager::SessionManager;
-use crate::sessions::turn::begin_collab_turn;
+use crate::sessions::turn::{TurnOutcome, begin_collab_turn};
 use crate::storage::StoreError;
 
 pub(in crate::sessions) use live::publish_collab_turn_locked;
@@ -58,20 +58,35 @@ impl<'a> CollabFinish<'a> {
     }
 }
 
-/// 清洗全局派工授权表：去首尾空白、去重并丢弃空桶（缺省空表 = 全拒绝）。
+/// 协作轮次终态参数：由回合终态推导，供 `finalize_collab_turn` 一次性回写。
+struct TurnEnd<'a> {
+    status: CollabTurnStatus,
+    end_seq: Option<u64>,
+    err_detail: Option<&'a str>,
+    child_archived: bool,
+    force_handled: bool,
+}
+
+/// 清洗模型 ID 列表：去首尾空白、丢弃空串并按首次出现顺序去重。
+pub fn clean_model_ids(raw: Vec<String>) -> Vec<String> {
+    let mut cleaned: Vec<String> = Vec::with_capacity(raw.len());
+    for id in raw {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !cleaned.iter().any(|x| x == trimmed) {
+            cleaned.push(trimmed.to_owned());
+        }
+    }
+    cleaned
+}
+
+/// 清洗全局派工授权表：每个厂商的模型 ID 经 `clean_model_ids` 清洗并丢弃空桶（缺省空表 = 全拒绝）。
 pub fn clean_delegated_models(
     raw: BTreeMap<ProviderKind, Vec<String>>,
 ) -> BTreeMap<ProviderKind, Vec<String>> {
     raw.into_iter()
         .filter_map(|(provider, ids)| {
-            let mut deduped = Vec::new();
-            for id in ids {
-                let trimmed = id.trim();
-                if !trimmed.is_empty() && !deduped.iter().any(|x| x == trimmed) {
-                    deduped.push(trimmed.to_owned());
-                }
-            }
-            (!deduped.is_empty()).then_some((provider, deduped))
+            let ids = clean_model_ids(ids);
+            (!ids.is_empty()).then_some((provider, ids))
         })
         .collect()
 }
@@ -88,10 +103,16 @@ async fn load_raw_delegated_models(
         .get_meta(DELEGATED_MODELS_KEY)
         .await
         .map_err(engine::map_store)?;
-    Ok(raw
-        .and_then(|json| serde_json::from_str::<BTreeMap<ProviderKind, Vec<String>>>(&json).ok())
-        .map(clean_delegated_models)
-        .unwrap_or_default())
+    let Some(json) = raw else {
+        return Ok(BTreeMap::new());
+    };
+    match serde_json::from_str::<BTreeMap<ProviderKind, Vec<String>>>(&json) {
+        Ok(map) => Ok(clean_delegated_models(map)),
+        Err(err) => {
+            tracing::warn!("全局派工授权配置已损坏，按全拒绝处理：{err}");
+            Ok(BTreeMap::new())
+        }
+    }
 }
 
 pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -108,16 +129,18 @@ pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 /// 在单把 `publish_lock` 内落盘 `TurnFinished`、先回写协作终态再广播事件，杜绝订阅方先看到完成事件却读到 `Running`。
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn publish_turn_finished(
     engine: &Engine,
     finished: &FinishedTurn,
-    ok: bool,
-    interrupted: bool,
-    error: Option<ErrorPayload>,
-    usage: Option<TurnUsage>,
+    outcome: TurnOutcome,
     collab: Option<CollabFinish<'_>>,
 ) -> Result<EventEnvelope, SessionError> {
+    let TurnOutcome {
+        ok,
+        interrupted,
+        error,
+        usage,
+    } = outcome;
     let err_detail = error.as_ref().map(|e| e.detail.clone());
     let event = Event::TurnFinished {
         turn_id: finished.turn_id.clone(),
@@ -151,18 +174,14 @@ pub(super) async fn publish_turn_finished(
             .ok()
             .map(|env| env.seq)
             .or(meta.fallback_end_seq);
-        match finalize_collab_turn(
-            engine,
-            meta.parent_id,
-            session_id,
-            &finished.turn_id,
+        let end = TurnEnd {
             status,
             end_seq,
-            err_detail.as_deref(),
-            finished.session.archived,
-            meta.force_handled,
-        )
-        .await
+            err_detail: err_detail.as_deref(),
+            child_archived: finished.session.archived,
+            force_handled: meta.force_handled,
+        };
+        match finalize_collab_turn(engine, meta.parent_id, session_id, &finished.turn_id, end).await
         {
             Ok(saved) => finalized_turn = saved,
             Err(err) => {
@@ -190,18 +209,20 @@ pub(super) async fn publish_turn_finished(
 }
 
 /// 按精确 `(parent_id, child_id, turn_id)` 将进行中协作轮次推进到终态；已终态或并发闭合冲突安全忽略。
-#[allow(clippy::too_many_arguments)]
 async fn finalize_collab_turn(
     engine: &Engine,
     parent_id: &str,
     child_id: &str,
     turn_id: &str,
-    status: CollabTurnStatus,
-    end_seq: Option<u64>,
-    err_detail: Option<&str>,
-    child_archived: bool,
-    force_handled: bool,
+    end: TurnEnd<'_>,
 ) -> Result<Option<CollabTurn>, SessionError> {
+    let TurnEnd {
+        status,
+        end_seq,
+        err_detail,
+        child_archived,
+        force_handled,
+    } = end;
     if status == CollabTurnStatus::Running {
         return Ok(None);
     }
@@ -269,13 +290,21 @@ impl SessionManager {
     }
 
     /// 查询独立全局派工授权与当前可用厂商模型的交集（默认空 = 全拒绝，绝不继承 `enabled_models`）。
-    /// 多厂商并发探测，避免串行等待叠加延迟。
     pub async fn delegated_models(
         &self,
     ) -> Result<BTreeMap<ProviderKind, Vec<ModelInfo>>, SessionError> {
+        Ok(self.delegated_models_with_probe_state().await?.0)
+    }
+
+    /// 同 `delegated_models`，并额外返回“是否存在已配置厂商探测未得到结果”：
+    /// `probe_one` 返回 `None` 或探测任务 join 失败视为瞬时失败（`true`）；
+    /// `info.available == false` 属于厂商确实不可用，不算探测失败。多厂商并发探测，避免串行等待叠加延迟。
+    pub async fn delegated_models_with_probe_state(
+        &self,
+    ) -> Result<(BTreeMap<ProviderKind, Vec<ModelInfo>>, bool), SessionError> {
         let configured = load_raw_delegated_models(&self.engine).await?;
         if configured.is_empty() {
-            return Ok(BTreeMap::new());
+            return Ok((BTreeMap::new(), false));
         }
         let mut set = tokio::task::JoinSet::new();
         for (provider, ids) in configured {
@@ -283,8 +312,16 @@ impl SessionManager {
             set.spawn(async move { (provider, ids, providers.probe_one(provider).await) });
         }
         let mut allowed = BTreeMap::new();
+        let mut probe_failed = false;
         while let Some(joined) = set.join_next().await {
-            let Ok((provider, ids, Some(info))) = joined else {
+            let Ok((provider, ids, probed)) = joined else {
+                tracing::warn!("派工授权模型探测任务异常退出");
+                probe_failed = true;
+                continue;
+            };
+            let Some(info) = probed else {
+                tracing::warn!(provider = provider.as_str(), "派工授权模型探测未返回结果");
+                probe_failed = true;
                 continue;
             };
             if !info.available {
@@ -298,7 +335,7 @@ impl SessionManager {
                 allowed.insert(provider, models);
             }
         }
-        Ok(allowed)
+        Ok((allowed, probe_failed))
     }
 
     /// 检查指定 `(provider, model)` 是否同时处于全局派工授权清单且当前厂商可用（默认拒绝）。

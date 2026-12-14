@@ -31,6 +31,12 @@ pub(crate) const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// 客户端和中继测试服务端使用相同的 TLS 后端，不修改进程全局配置。
+#[allow(deprecated)]
+pub(crate) fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// 构建显式绑定 `ring` 后端与 `webpki-roots` 的 `rustls::ClientConfig`（可附加测试根证书）。
 pub(crate) fn build_tls_client_config(
     extra_roots: &[Vec<u8>],
@@ -42,9 +48,7 @@ pub(crate) fn build_tls_client_config(
             .add(CertificateDer::from(der.clone()))
             .map_err(|err| TransportError::Connect(format!("加载附加 TLS 根证书失败: {err}")))?;
     }
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+    let cfg = rustls::ClientConfig::builder_with_provider(tls_provider())
         .with_safe_default_protocol_versions()
         .map_err(|err| TransportError::Connect(format!("初始化 TLS 协议版本失败: {err}")))?
         .with_root_certificates(roots)

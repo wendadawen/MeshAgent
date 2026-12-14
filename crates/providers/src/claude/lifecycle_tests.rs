@@ -124,3 +124,75 @@ async fn changed_warmup_effort_discards_unactivated_process_for_restart() {
     assert!(state.channel.get().await.is_none());
     assert!(events.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn set_model_during_active_turn_defers_control_frame_to_next_turn() {
+    let (state, mut events) = test_state(PermissionMode::Auto, None);
+    let (ch, inbound, sr, mut sw) = duplex_channel(8192);
+    let (activate, activated) = oneshot::channel();
+    activate.send(()).expect("激活");
+    let pump = tokio::spawn(pump_claude(
+        Arc::clone(&state),
+        Arc::clone(&ch),
+        inbound,
+        activated,
+        None,
+    ));
+    state.channel.set(Arc::clone(&ch)).await;
+    state.model_state.lock().await.applied_model = "sonnet".into();
+    let session = ClaudeSession::from_state(Arc::clone(&state));
+    let mut lines = BufReader::new(sr).lines();
+
+    session
+        .send_turn(TurnInput::text("甲轮"))
+        .await
+        .expect("发起甲轮");
+    assert_eq!(read_frame(&mut lines).await["type"], "user");
+
+    // 活跃轮中仅更新内存目标，绝不发同步 set_model 控制帧阻塞当前轮。
+    session
+        .set_model("opus", None, false, false, Some("1m"))
+        .await
+        .expect("活跃轮切模型应直接返回");
+    {
+        let m = state.model_state.lock().await;
+        assert_eq!(m.model, "opus");
+        assert_eq!(m.context_tier.as_deref(), Some("1m"));
+        assert_eq!(m.applied_model, "sonnet");
+    }
+
+    write_frame(&mut sw, &json!({ "type": "result", "uuid": "r1" })).await;
+    let finished = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("等待甲轮结束")
+        .expect("事件通道");
+    assert!(matches!(
+        finished,
+        DriverEvent::TurnFinished { ok: true, .. }
+    ));
+
+    // 下一轮 ensure_channel 必须先下发 set_model，再发送新用户输入。
+    session
+        .send_turn(TurnInput::text("乙轮"))
+        .await
+        .expect("发起乙轮");
+    let ctrl = read_frame(&mut lines).await;
+    assert_eq!(ctrl["type"], "control_request");
+    assert_eq!(ctrl["request"]["subtype"], "set_model");
+    assert_eq!(ctrl["request"]["model"], "opus[1m]");
+    write_frame(
+        &mut sw,
+        &json!({
+            "type": "control_response",
+            "response": { "subtype": "success", "request_id": ctrl["request_id"] }
+        }),
+    )
+    .await;
+    let user = read_frame(&mut lines).await;
+    assert_eq!(user["type"], "user");
+    assert!(user.to_string().contains("乙轮"));
+    assert_eq!(state.model_state.lock().await.applied_model, "opus[1m]");
+
+    ch.shutdown().await;
+    wait_pump(pump).await;
+}

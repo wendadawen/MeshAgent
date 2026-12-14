@@ -382,6 +382,14 @@ fn preserves_pending_across_interrupted_catchup_lag_and_skipped_target_seq() {
         vec![note("MeshAgent", "有 2 条待处理的审批或提问")]
     );
     assert!(n.drain_catchups().is_empty());
+    // Lagged 后广播队列仍有历史帧，不能把历史完成事件当作实时通知。
+    for seq in [35, 40] {
+        assert!(send(&n, "h1", seq, Some("s3"), finish("old", true, false, None)).is_empty());
+    }
+    assert_eq!(
+        send(&n, "h1", 41, Some("s3"), finish("new", true, false, None)),
+        vec![note("MeshAgent", "已完成")]
+    );
 
     // 首次连接有历史 latest_seq 但无回放，直接收到 seq > target_seq 时实时事件正常触发。
     n.on_connected("h2", 50);

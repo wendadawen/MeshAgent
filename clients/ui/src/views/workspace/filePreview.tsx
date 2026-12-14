@@ -76,6 +76,7 @@ export function FilePreviewPane(props: {
   const [activeHitIdx, setActiveHitIdx] = useState(0);
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
   const [svgBlobUrl, setSvgBlobUrl] = useState<string | null>(null);
+  const [htmlBlobUrl, setHtmlBlobUrl] = useState<string | null>(null);
   const moreRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
   const scopeRef = useRef({ hubId, sessionId, path: file.path });
@@ -167,6 +168,18 @@ export function FilePreviewPane(props: {
     setSvgBlobUrl(url);
     return () => URL.revokeObjectURL(url);
   }, [hasSvgInline, file.content]);
+
+  // 独立 HTML 改用 Blob URL 挂载，避免 WKWebView 下 srcDoc 点击页内锚点跳转 about:srcdoc 导致整帧白屏。
+  useEffect(() => {
+    if (!isHtml || file.binary || viewMode !== "preview") {
+      setHtmlBlobUrl(null);
+      return;
+    }
+    const blob = new Blob([file.content], { type: "text/html;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    setHtmlBlobUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [isHtml, file.binary, viewMode, file.path, file.content]);
 
   const displayedSource = useMemo(() => {
     if (!isJson || !prettyJson || file.binary) return file.content;
@@ -455,12 +468,16 @@ export function FilePreviewPane(props: {
           </Suspense>
         )
       ) : isHtml && viewMode === "preview" ? (
-        <iframe
-          title={file.path}
-          srcDoc={file.content}
-          sandbox="allow-scripts allow-downloads"
-          className={styles.docFrame}
-        />
+        htmlBlobUrl ? (
+          <iframe
+            title={file.path}
+            src={htmlBlobUrl}
+            sandbox="allow-scripts allow-downloads"
+            className={styles.docFrame}
+          />
+        ) : (
+          <div className={styles.empty}>正在加载 HTML…</div>
+        )
       ) : isMarkdown && viewMode === "preview" ? (
         <div className={styles.mdWrap}>
           <Markdown

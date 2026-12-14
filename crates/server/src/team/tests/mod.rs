@@ -1,4 +1,5 @@
 mod collab_flow;
+mod hardening;
 mod question_lifecycle;
 mod receipts;
 mod refresh;
@@ -123,14 +124,14 @@ where
     loop {
         let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remain.is_zero() {
-            return Err("等待总控事件超时".into());
+            return Err("等待协作事件超时".into());
         }
         match tokio::time::timeout(remain, rx.recv()).await {
             Ok(Ok(env)) if pred(&env) => return Ok(env),
             Ok(Ok(_)) => continue,
             Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
             Ok(Err(err)) => return Err(format!("事件通道关闭: {err}")),
-            Err(_) => return Err("等待总控事件超时".into()),
+            Err(_) => return Err("等待协作事件超时".into()),
         }
     }
 }
@@ -465,7 +466,7 @@ async fn spawn_cwd_single_layer_busy_reject_and_stop_without_archive() -> Result
     })
     .await?;
 
-    // 单层限制：子会话不可挂载 MCP、不可免审、不可调用总控工具。
+    // 单层限制：子会话不可挂载 MCP、不可免审、不可调用协作工具。
     let child_snap = sessions
         .get_session(&child_id)
         .await

@@ -28,6 +28,11 @@ import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import { ProcessCard } from "./ProcessCard";
 import styles from "./Settings.module.css";
 
+/** 与设置回写一致：去掉查询口令并收掉末尾斜杠，供保存成功后回填草稿。 */
+function normalizeRelayDraft(raw: string): string {
+  return raw.trim().split("?")[0]?.replace(/\/+$/, "") ?? "";
+}
+
 const NETWORK_MODES = [
   ["auto", "自动"],
   ["lan_only", "仅局域网"],
@@ -424,6 +429,8 @@ export function NetworkPage() {
   const [saving, setSaving] = useState(false);
   const mountedRef = useRef(true);
   const saveSeqRef = useRef(0);
+  const savedRelayRef = useRef(savedRelay);
+  savedRelayRef.current = savedRelay;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -432,17 +439,19 @@ export function NetworkPage() {
     };
   }, []);
 
+  // 只在切换 Hub 时重置草稿。连接抖动与远端回写不覆盖未保存内容，也不作废在途保存序号。
   useEffect(() => {
     saveSeqRef.current += 1;
-    setDraftRelay(savedRelay);
+    setDraftRelay(savedRelayRef.current);
     setSaving(false);
-  }, [hubId, online, savedRelay]);
+  }, [hubId]);
 
   const dirty = draftRelay.trim() !== savedRelay;
 
   const saveRelay = async () => {
     if (!dirty || saving) return;
     const next = draftRelay.trim();
+    const normalized = normalizeRelayDraft(next);
     const epoch = conn.currentHubEpoch();
     const targetHubId = hubId;
     const seq = (saveSeqRef.current += 1);
@@ -451,7 +460,7 @@ export function NetworkPage() {
       if (online) {
         const ok = await hubActions.updateHubSettings({ relayUrl: next });
         if (ok && mountedRef.current && conn.isHubEpoch(epoch) && saveSeqRef.current === seq) {
-          setDraftRelay(useMesh.getState().relayUrl ?? "");
+          setDraftRelay(normalized);
         }
       } else {
         await hubActions.setHubNetwork({ relayUrl: next });
@@ -460,13 +469,7 @@ export function NetworkPage() {
           useMesh.getState().hubId === targetHubId &&
           saveSeqRef.current === seq
         ) {
-          const state = useMesh.getState();
-          const latestHub = state.hubs.find((h) => h.hubId === targetHubId);
-          setDraftRelay(
-            state.connection.state === "connected"
-              ? (state.relayUrl ?? "")
-              : (latestHub?.relayUrl ?? ""),
-          );
+          setDraftRelay(normalized);
         }
       }
     } finally {

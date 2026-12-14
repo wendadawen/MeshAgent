@@ -1,4 +1,4 @@
-//! 总控事件循环：全局授权刷新、子提问唤醒/超时上报与按真实状态分批合并自动继续。
+//! 协作事件循环：全局授权刷新、子提问唤醒/超时上报与按真实状态分批合并自动继续。
 //!
 //! 不再维护任何提问影子表或事件滞后对账；全部待决子提问直接以 `SessionManager::list_collab_pending_questions` 为唯一真源。
 
@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use mesh_protocol::{CollabTurnStatus, Event, EventEnvelope, HubScope, Session, SessionStatus};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
 use crate::sessions::{PendingCollabQuestion, PendingCollabTurn, SessionError};
 use crate::team::{TITLE_PREVIEW_CHARS, TeamCoordinator, compact_inline};
+use crate::workspace::loopback_mcp::arm_shutdown;
 
 /// 严格低于 `sessions/collab/wake.rs` 的 `MAX_COLLAB_CONTINUE_PROMPT_CHARS`（16_000），杜绝因截断吞掉未交付轮次。
 const SAFE_CONTINUE_PROMPT_CHARS: usize = 15_500;
@@ -19,13 +20,13 @@ const ERROR_PREVIEW_CHARS: usize = 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WakeOutcome {
-    /// 本次调用已成功唤醒父会话，需挂超时上报定时器。
+    /// 本次调用已成功唤醒父会话（超时上报定时器已随之挂上）。
     Notified,
-    /// 该提问已由并发路径唤醒过，仍需确保挂上超时上报定时器。
+    /// 该提问已由并发路径唤醒过（定时器由那条路径负责）。
     AlreadyNotified,
-    /// 父会话正忙/有真人排队，暂留待空闲再试，但仍需挂超时上报定时器。
+    /// 父会话正忙/有真人排队，暂不起表，待其轮次结束后由续跑路径重试唤醒。
     Busy,
-    /// 提问已结束或已立即上报给人，无需挂定时器。
+    /// 提问已结束或已立即上报给人。
     Ended,
 }
 
@@ -33,17 +34,24 @@ enum WakeOutcome {
 pub(super) async fn run_event_loop(
     coord: Arc<TeamCoordinator>,
     mut rx: broadcast::Receiver<EventEnvelope>,
-    shutdown: Arc<Notify>,
+    shutdown: impl std::future::Future<Output = ()> + Send,
 ) {
+    // 停机信号由调用方在派生前预注册，循环内复用同一个 future，不再有逐轮重建造成的丢通知窗口。
+    let mut shutdown = std::pin::pin!(shutdown);
     loop {
         let next = tokio::select! {
-            _ = shutdown.notified() => break,
+            _ = &mut shutdown => break,
             ev = rx.recv() => ev,
         };
         match next {
             Ok(env) => handle_event(&coord, env).await,
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                warn!(skipped, "总控事件订阅出现滞后，继续消费最新事件");
+                warn!(
+                    skipped,
+                    "协作事件订阅出现滞后，按存储真源补挂待决提问的唤醒/上报"
+                );
+                let c = Arc::clone(&coord);
+                tokio::spawn(async move { recover_after_lag(&c).await });
             }
             Err(broadcast::error::RecvError::Closed) => break,
         }
@@ -125,6 +133,17 @@ async fn handle_session_updated(coord: &Arc<TeamCoordinator>, s: Session) {
     }
 }
 
+/// 事件滞后后以存储中的待决提问为真源补挂：授权已关则整体上报给人，否则逐条补唤醒。
+pub(super) async fn recover_after_lag(coord: &Arc<TeamCoordinator>) {
+    if !coord.delegation_enabled.load(Ordering::SeqCst) {
+        escalate_pending_questions(coord, None).await;
+        return;
+    }
+    for item in coord.sessions.list_collab_pending_questions(None).await {
+        try_wake_question(coord, &item).await;
+    }
+}
+
 async fn on_child_question(
     coord: &Arc<TeamCoordinator>,
     child_id: String,
@@ -135,10 +154,7 @@ async fn on_child_question(
         return;
     };
     let Some(parent_id) = child.parent_id.filter(|_| !child.archived) else {
-        let _ = coord
-            .sessions
-            .escalate_request(&child_id, &request_id)
-            .await;
+        escalate(coord, &child_id, &request_id).await;
         return;
     };
     let Some(question) = coord
@@ -153,33 +169,7 @@ async fn on_child_question(
         return;
     };
     let outcome = try_wake_question(coord, &question).await;
-    if outcome == WakeOutcome::Ended {
-        return;
-    }
-    let c = Arc::clone(coord);
-    let cid = question.child_id.clone();
-    let rid = question.request_id.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = c.shutdown.notified() => (),
-            _ = tokio::time::sleep(c.escalation_timeout) => {
-                let still_live = c
-                    .sessions
-                    .list_collab_pending_questions(None)
-                    .await
-                    .into_iter()
-                    .any(|item| {
-                        item.child_id == cid
-                            && item.request_id == rid
-                            && item.created_at == created_at
-                    });
-                if still_live {
-                    let _ = c.sessions.escalate_request(&cid, &rid).await;
-                }
-            }
-        }
-    });
-    // 父轮次可能刚好在唤醒返回 Busy 之间结束，复查一次空闲态避免干等超时。
+    // 父轮次可能刚好在唤醒返回 Busy 之间结束，复查一次空闲态避免干等。
     if outcome == WakeOutcome::Busy
         && coord
             .sessions
@@ -191,7 +181,44 @@ async fn on_child_question(
     }
 }
 
-async fn try_wake_question(coord: &TeamCoordinator, item: &PendingCollabQuestion) -> WakeOutcome {
+/// 唤醒父会话成功后才起表：超时仍未处理则上报给人。停机通知在派生前预注册。
+fn spawn_escalation_timer(coord: &Arc<TeamCoordinator>, item: &PendingCollabQuestion) {
+    let c = Arc::clone(coord);
+    let (cid, rid, created_at) = (
+        item.child_id.clone(),
+        item.request_id.clone(),
+        item.created_at,
+    );
+    let stop = arm_shutdown(&coord.shutdown);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = stop => (),
+            _ = tokio::time::sleep(c.escalation_timeout) => {
+                let still_live = c
+                    .sessions
+                    .list_collab_pending_questions(None)
+                    .await
+                    .into_iter()
+                    .any(|q| q.child_id == cid && q.request_id == rid && q.created_at == created_at);
+                if still_live {
+                    escalate(&c, &cid, &rid).await;
+                }
+            }
+        }
+    });
+}
+
+/// 将子提问上报给人；失败只记录告警（提问仍留在待决态，可由人工界面处理）。
+async fn escalate(coord: &TeamCoordinator, child_id: &str, request_id: &str) {
+    if let Err(err) = coord.sessions.escalate_request(child_id, request_id).await {
+        warn!(child_id, request_id, "子提问上报给人失败: {err}");
+    }
+}
+
+async fn try_wake_question(
+    coord: &Arc<TeamCoordinator>,
+    item: &PendingCollabQuestion,
+) -> WakeOutcome {
     let key = (
         item.child_id.clone(),
         item.request_id.clone(),
@@ -213,7 +240,10 @@ async fn try_wake_question(coord: &TeamCoordinator, item: &PendingCollabQuestion
         .try_collab_wake_for_question(&item.parent_id, &item.child_id, &item.request_id, &wake)
         .await
     {
-        Ok(true) => WakeOutcome::Notified,
+        Ok(true) => {
+            spawn_escalation_timer(coord, item);
+            WakeOutcome::Notified
+        }
         Err(SessionError::Busy) => {
             coord.notified_questions.lock().await.remove(&key);
             WakeOutcome::Busy
@@ -225,16 +255,16 @@ async fn try_wake_question(coord: &TeamCoordinator, item: &PendingCollabQuestion
         Err(err) => {
             coord.notified_questions.lock().await.remove(&key);
             debug!(parent = %item.parent_id, "路由子提问失败，转人工: {err}");
-            let _ = coord
-                .sessions
-                .escalate_request(&item.child_id, &item.request_id)
-                .await;
+            escalate(coord, &item.child_id, &item.request_id).await;
             WakeOutcome::Ended
         }
     }
 }
 
-async fn try_wake_pending_question_for_parent(coord: &TeamCoordinator, parent_id: &str) -> bool {
+async fn try_wake_pending_question_for_parent(
+    coord: &Arc<TeamCoordinator>,
+    parent_id: &str,
+) -> bool {
     if !coord.delegation_enabled.load(Ordering::SeqCst) {
         escalate_pending_questions(coord, Some(parent_id)).await;
         return false;
@@ -262,10 +292,7 @@ async fn escalate_pending_questions(coord: &TeamCoordinator, parent_id: Option<&
         coord
             .remove_notified_question(&item.child_id, &item.request_id)
             .await;
-        let _ = coord
-            .sessions
-            .escalate_request(&item.child_id, &item.request_id)
-            .await;
+        escalate(coord, &item.child_id, &item.request_id).await;
     }
 }
 

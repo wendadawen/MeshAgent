@@ -1,8 +1,9 @@
 // 官方额度区块：内嵌于会话信息弹层，当前厂商置顶，其余已登录厂商紧凑展示。
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
-import { Button, ProgressBar, Tag } from "../../components/controls";
+import { QuotaBuckets } from "../../components/QuotaBuckets";
+import { Button, Tag } from "../../components/controls";
 import { formatResetIn, VENDOR_NAME } from "../../state/format";
 import { refreshQuotas } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
@@ -107,12 +108,6 @@ export function resolveSessionQuota(
   };
 }
 
-function pctTone(rem: number): string | undefined {
-  if (rem <= 5) return styles.pctZero;
-  if (rem <= 20) return styles.pctLow;
-  return styles.pct;
-}
-
 function fallbackSummary(q: ProviderQuota): string {
   if (!q.logged_in) return "未登录";
   return q.provider === "claude" ? "对话后获取" : "暂无官方数据";
@@ -126,22 +121,31 @@ export function QuotaPopover(props: {
   const quotas = useMesh((s) => s.quotas);
   const online = useMesh((s) => s.connection.state === "connected");
   const [loading, setLoading] = useState(false);
+  const reqSeqRef = useRef(0);
   const now = useNow(30_000);
 
-  const reload = async () => {
-    if (!online || loading) return;
+  const reload = useCallback(async () => {
+    if (useMesh.getState().connection.state !== "connected") return;
+    const seq = (reqSeqRef.current += 1);
     setLoading(true);
     try {
       await refreshQuotas();
     } finally {
-      setLoading(false);
+      if (reqSeqRef.current === seq) setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    if (online && quotas.length === 0) void reload();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [online]);
+    if (!online) {
+      reqSeqRef.current += 1;
+      setLoading(false);
+      return;
+    }
+    if (useMesh.getState().quotas.length === 0) void reload();
+    return () => {
+      reqSeqRef.current += 1;
+    };
+  }, [online, reload]);
 
   const raw = quotas.filter((q) => q.provider !== "mock" || quotas.length === 1);
   // 优先展示当前会话厂商与其余已登录厂商；全部未登录时回退原始列表。
@@ -189,26 +193,17 @@ export function QuotaPopover(props: {
                   ) : null}
                 </div>
                 {official.length > 0 ? (
-                  <div className={styles.buckets}>
-                    {official.map((b) => {
-                      const rem = b.remaining_percent ?? 0;
-                      const reset = formatResetIn(b.resets_at, now);
-                      return (
-                        <div key={b.label} className={styles.bucket}>
-                          <div className={styles.bucketRow}>
-                            <span className={styles.bucketLabel} title={b.label}>
-                              {b.label}
-                            </span>
-                            <span className={styles.bucketMeta}>
-                              <span className={pctTone(rem)}>剩余 {rem}%</span>
-                            </span>
-                          </div>
-                          <ProgressBar percent={rem} variant="meter" tone="remaining" warnAt={20} />
-                          {reset ? <div className={styles.reset}>{reset}</div> : null}
-                        </div>
-                      );
-                    })}
-                  </div>
+                  <QuotaBuckets
+                    variant="compact"
+                    zeroAt={5}
+                    lowAt={20}
+                    items={official.map((b) => ({
+                      key: b.label,
+                      label: b.label,
+                      remainingPercent: b.remaining_percent,
+                      resetText: formatResetIn(b.resets_at, now),
+                    }))}
+                  />
                 ) : (
                   <div className={styles.fallback}>{fallbackSummary(q)}</div>
                 )}

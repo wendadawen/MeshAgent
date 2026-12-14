@@ -259,3 +259,124 @@ async fn cascade_child_failure_continues_cleanup_returns_error_and_recovers_on_r
     let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn child_creation_is_capped_per_parent_without_affecting_other_parents() -> TestResult {
+    let h = harness().await?;
+    let m = &h.manager;
+    let cwd = Some(h.dir.to_string_lossy().into_owned());
+    let parent = m
+        .create_session(mock_params(cwd.clone(), None, None))
+        .await?;
+    let other = m
+        .create_session(mock_params(cwd.clone(), None, None))
+        .await?;
+
+    for idx in 0..64 {
+        spawn_child(m, &parent.id, &format!("子{idx}"), cwd.clone()).await?;
+    }
+    let err = spawn_child(m, &parent.id, "超限子", cwd.clone())
+        .await
+        .err()
+        .ok_or("第 65 个活跃子会话应被拒绝")?;
+    assert!(
+        err.to_string().contains("上限"),
+        "错误应明确提示上限: {err}"
+    );
+    assert_eq!(
+        h.store.list_child_sessions(&parent.id, false).await?.len(),
+        64
+    );
+
+    // 上限按父会话独立计数。
+    spawn_child(m, &other.id, "他父首子", cwd).await?;
+
+    m.shutdown_all().await;
+    let _ = tokio::fs::remove_dir_all(&h.dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn child_creation_racing_parent_archive_never_leaves_active_orphan() -> TestResult {
+    let h = harness().await?;
+    let m = &h.manager;
+    let cwd = Some(h.dir.to_string_lossy().into_owned());
+    let parent = m
+        .create_session(mock_params(cwd.clone(), None, None))
+        .await?;
+
+    let (created, archived) = tokio::join!(
+        spawn_child(m, &parent.id, "竞态子", cwd.clone()),
+        m.archive_session(&parent.id, true)
+    );
+    archived?;
+    // 无论谁先拿到父 `action` 锁：要么创建被拒（父已归档），要么子会话已被级联归档。
+    if let Err(err) = created {
+        assert!(
+            err.to_string().contains("归档"),
+            "拒绝原因应为父已归档: {err}"
+        );
+    }
+    assert!(
+        h.store
+            .list_child_sessions(&parent.id, false)
+            .await?
+            .is_empty(),
+        "已归档父会话下不得残留未归档子会话"
+    );
+    // 父已归档后再创建必须明确拒绝。
+    assert!(matches!(
+        spawn_child(m, &parent.id, "归档后子", cwd).await,
+        Err(err) if err.to_string().contains("归档")
+    ));
+
+    m.shutdown_all().await;
+    let _ = tokio::fs::remove_dir_all(&h.dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_owned_child_closes_only_that_child_and_is_idempotent() -> TestResult {
+    let h = harness().await?;
+    let (m, mut rx) = (&h.manager, h.manager.subscribe());
+    let cwd = Some(h.dir.to_string_lossy().into_owned());
+    let parent = m
+        .create_session(mock_params(cwd.clone(), None, None))
+        .await?;
+    let other = m
+        .create_session(mock_params(cwd.clone(), None, None))
+        .await?;
+    let child = spawn_child(m, &parent.id, "孤儿子", cwd.clone()).await?;
+    let sibling = spawn_child(m, &parent.id, "兄弟子", cwd).await?;
+    dispatch_collab_round(m, &mut rx, (&parent.id, &child), "block", false).await?;
+
+    // 非本父会话名下的子会话拒绝归档，且不改变其状态。
+    assert!(matches!(
+        m.archive_owned_child(&other.id, &child).await,
+        Err(SessionError::InvalidInput(_))
+    ));
+    assert!(!m.get_session(&child).await?.archived);
+
+    m.archive_owned_child(&parent.id, &child).await?;
+    assert!(m.get_session(&child).await?.archived);
+    assert!(m.driver_of(&child).await.is_none());
+    assert!(!m.get_session(&parent.id).await?.archived);
+    assert!(!m.get_session(&sibling).await?.archived);
+    let turns = h
+        .store
+        .list_collab_turns(&parent.id, Some(&child), false)
+        .await?;
+    assert_eq!(turns.len(), 1);
+    assert_eq!(
+        turns[0].status,
+        mesh_protocol::CollabTurnStatus::Interrupted
+    );
+    assert!(turns[0].handled_at.is_some());
+
+    // 幂等：已归档再次归档视为成功。
+    m.archive_owned_child(&parent.id, &child).await?;
+
+    m.shutdown_all().await;
+    let _ = tokio::fs::remove_dir_all(&h.dir).await;
+    Ok(())
+}

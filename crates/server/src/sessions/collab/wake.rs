@@ -67,9 +67,9 @@ impl SessionManager {
         if pending.is_empty() {
             return Ok(Vec::new());
         }
-        // 仅在确有未处理协作轮次时才探测可用派工授权，避免无子项的普通对话阻塞在模型探测上；
-        // 撤销全部可用授权后父会话不再挂载 mesh_team，已无读取子成果工具，不得唤醒或吞掉成果。
-        if self.delegated_models().await?.is_empty() {
+        // 仅静态读取已配置授权（不做 CLI 探测，且处于父 `action` 锁内，严禁阻塞在探测上）；
+        // 撤销全部授权后父会话不再挂载 mesh_team，已无读取子成果工具，不得唤醒或吞掉成果。
+        if !self.has_configured_delegated_models().await? {
             return Ok(Vec::new());
         }
         let (raw_prompt, explicit_ids) = format_batch(&pending);
@@ -147,7 +147,7 @@ impl SessionManager {
                 "父会话已暂停自动继续，子提问直接转人工".into(),
             ));
         }
-        if self.delegated_models().await?.is_empty() {
+        if !self.has_configured_delegated_models().await? {
             return Err(SessionError::InvalidInput(
                 "全局协作授权已撤销，子提问直接转人工".into(),
             ));

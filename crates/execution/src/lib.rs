@@ -1,7 +1,41 @@
 //! Agent 与 Hub 托管命令的进程底座：统一提供 PATH 补全、独立进程组命令构造与子进程树回收。
 
 mod search_path;
+#[cfg(unix)]
 mod tree;
+
+#[cfg(not(unix))]
+mod tree {
+    use std::time::Duration;
+    use tokio::process::Child;
+    use tokio::time::timeout;
+
+    /// 非 Unix 平台的空进程树快照占位（不执行 `/bin/ps` 枚举）。
+    pub struct Children;
+
+    impl Children {
+        pub async fn capture(_pid: Option<u32>) -> Option<Self> {
+            None
+        }
+
+        pub async fn since(&self) -> Option<Self> {
+            None
+        }
+
+        pub async fn reap(self) {}
+    }
+
+    /// 终止子进程并做有界等待。
+    pub async fn terminate(child: &mut Child) {
+        let _ = child.start_kill();
+        let _ = timeout(Duration::from_secs(2), child.wait()).await;
+    }
+
+    /// 停机时忽略进程树快照，直接终止根子进程并做有界等待。
+    pub async fn terminate_with_turn(child: &mut Child, _before: Option<&Children>) {
+        terminate(child).await;
+    }
+}
 
 use std::path::Path;
 use tokio::process::Command;

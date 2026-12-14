@@ -75,7 +75,7 @@ impl LiveConn {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DesiredModel {
     pub model: String,
     pub effort: Option<String>,
@@ -223,9 +223,17 @@ impl AcpState {
     }
 
     pub(super) async fn sync_model(&self, live: &LiveConn) -> Result<(), ProviderError> {
-        let mut applied = live.applied_model.lock().await;
         let desired = self.desired_model.lock().await.clone();
-        if applied.as_ref() == Some(&desired) {
+        self.sync_model_to(live, &desired).await
+    }
+
+    pub(super) async fn sync_model_to(
+        &self,
+        live: &LiveConn,
+        desired: &DesiredModel,
+    ) -> Result<(), ProviderError> {
+        let mut applied = live.applied_model.lock().await;
+        if applied.as_ref() == Some(desired) {
             return Ok(());
         }
         let req_trimmed = desired.model.trim();
@@ -253,7 +261,7 @@ impl AcpState {
         // 切换可能只完成部分选项，失败时不能继续信任旧缓存。
         *applied = None;
         if live.parameterized {
-            super::parameters::apply(live, &resolved, &desired).await?;
+            super::parameters::apply(live, &resolved, desired).await?;
         } else {
             live.rpc
                 .call(
@@ -266,7 +274,7 @@ impl AcpState {
                     ProviderError::Process(format!("ACP 切换模型 `{resolved}` 失败: {err}"))
                 })?;
         }
-        *applied = Some(desired);
+        *applied = Some(desired.clone());
         Ok(())
     }
 

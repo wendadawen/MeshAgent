@@ -2,14 +2,14 @@
 
 use std::sync::Arc;
 
-use mesh_protocol::{Event, ProviderKind, Session, SessionStatus};
+use mesh_protocol::{Event, ModelSelection, ProviderKind, Session, SessionStatus};
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, provider_err, queue_snapshot};
 use crate::sessions::manager::SessionManager;
 use crate::sessions::pump::on_turn_finished;
-use crate::sessions::records::resolve_provider_model;
+use crate::sessions::records::{ResolvedModel, resolve_provider_model};
 use crate::sessions::turn::launch_promoted_message;
 use crate::storage::AgentProfile;
 
@@ -59,20 +59,28 @@ impl SessionManager {
             .iter()
             .find(|profile| profile.provider == params.provider);
         let default_profile = saved.filter(|_| params.model.is_none());
-        let (model, effort, fast, thinking, context_tier) = resolve_provider_model(
+        let ResolvedModel {
+            model,
+            effort,
+            fast,
+            thinking,
+            context_tier,
+        } = resolve_provider_model(
             &self.engine.providers,
             params.provider,
-            params
-                .model
-                .or_else(|| default_profile.map(|profile| profile.model.clone())),
-            params
-                .effort
-                .or_else(|| default_profile.and_then(|profile| profile.effort.clone())),
-            default_profile.map_or(params.fast, |profile| profile.fast),
-            default_profile.map_or(params.thinking, |profile| profile.thinking),
-            params
-                .context_tier
-                .or_else(|| default_profile.and_then(|profile| profile.context_tier.clone())),
+            ModelSelection {
+                model: params
+                    .model
+                    .or_else(|| default_profile.map(|profile| profile.model.clone())),
+                effort: params
+                    .effort
+                    .or_else(|| default_profile.and_then(|profile| profile.effort.clone())),
+                fast: default_profile.map_or(params.fast, |profile| profile.fast),
+                thinking: default_profile.map_or(params.thinking, |profile| profile.thinking),
+                context_tier: params
+                    .context_tier
+                    .or_else(|| default_profile.and_then(|profile| profile.context_tier.clone())),
+            },
         )
         .await?;
 

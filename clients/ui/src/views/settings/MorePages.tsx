@@ -32,6 +32,16 @@ const MIRROR_MODES: { value: UpdateMirrorMode; label: string }[] = [
 
 const MCP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/** 与服务端 FORBIDDEN_ENV_KEYS 一致，提交前拦截动态链接器注入。 */
+const FORBIDDEN_MCP_ENV = new Set([
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "LD_AUDIT",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "DYLD_FRAMEWORK_PATH",
+  "DYLD_FORCE_FLAT_NAMESPACE",
+]);
 
 /** 支持单双引号与反斜杠转义的参数解析；双引号内仅转义 `\"` 与 `\\`（与 `formatShellArgs` 对称），不破坏 Windows 路径与正则。 */
 export function parseShellArgs(raw: string): { args: string[]; error: string | null } {
@@ -85,7 +95,7 @@ export function formatShellArgs(args: string[]): string {
     .join(" ");
 }
 
-function parseEnvLines(raw: string): { entries: [string, string][]; error: string | null } {
+export function parseEnvLines(raw: string): { entries: [string, string][]; error: string | null } {
   const entries: [string, string][] = [];
   const lines = raw.split("\n");
   for (let idx = 0; idx < lines.length; idx += 1) {
@@ -99,6 +109,12 @@ function parseEnvLines(raw: string): { entries: [string, string][]; error: strin
     const v = line.slice(eq + 1);
     if (!ENV_KEY_RE.test(k)) {
       return { entries: [], error: `第 ${idx + 1} 行环境变量名「${k}」无效` };
+    }
+    if (FORBIDDEN_MCP_ENV.has(k.toUpperCase())) {
+      return {
+        entries: [],
+        error: `第 ${idx + 1} 行不允许配置受限环境变量「${k}」`,
+      };
     }
     entries.push([k, v]);
   }

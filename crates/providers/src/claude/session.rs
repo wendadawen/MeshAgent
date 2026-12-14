@@ -213,12 +213,12 @@ impl DriverSession for ClaudeSession {
         let next_tier = context_tier.map(str::to_string);
         let wire_model = super::claude_wire_model(model, next_tier.as_deref());
         let mut m = self.state.model_state.lock().await;
-        if let Some(ch) = self.state.channel.get_alive().await {
+        if !self.state.flags.is_active()
+            && let Some(ch) = self.state.channel.get_alive().await
+        {
             if m.applied_effort != next_effort {
-                // 强度只能随重启生效，活跃轮留到下一轮开始时重启。
-                if !self.state.flags.is_active() {
-                    self.state.channel.shutdown().await;
-                }
+                // 强度只能随重启生效，空闲时立即回收，活跃轮留到下一轮开始时重启。
+                self.state.channel.shutdown().await;
             } else if m.applied_model != wire_model {
                 self.state.apply_model(&ch, &wire_model).await?;
                 m.applied_model = wire_model;

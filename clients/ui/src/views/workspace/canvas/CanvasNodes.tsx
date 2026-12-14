@@ -1,6 +1,15 @@
 // 将虚拟机输出的声明式节点映射到可信组件。事件只传递基本值或有限的按键语义。
 
-import { createElement, Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  createElement,
+  Fragment,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type SyntheticEvent,
+} from "react";
 import { Button, Switch } from "../../../components/controls";
 import { CanvasChart, chartColor } from "./CanvasCharts";
 import { applyCanvasStyle, canvasCss } from "./canvasStyle";
@@ -20,22 +29,15 @@ export interface CanvasRenderer {
   onOpenLink: (href: string) => void;
 }
 
-const tone = (value: unknown) =>
-  [
-    "success",
-    "danger",
-    "warning",
-    "info",
-    "neutral",
-    "secondary",
-    "tertiary",
-    "quaternary",
-    "added",
-    "deleted",
-    "renamed",
-  ].includes(text(value))
-    ? text(value)
-    : undefined;
+const tones = new Set(
+  "success danger warning info neutral secondary tertiary quaternary added deleted renamed".split(
+    " ",
+  ),
+);
+const tone = (value: unknown) => {
+  const key = text(value);
+  return tones.has(key) ? key : undefined;
+};
 const primitive = (value: unknown): string | number | undefined =>
   typeof value === "string" || typeof value === "number" ? value : undefined;
 
@@ -83,52 +85,52 @@ export function CanvasContent({
   return <CanvasElement node={value} renderer={renderer} />;
 }
 
-const svgTags = new Set([
-  "svg",
-  "g",
-  "path",
-  "circle",
-  "rect",
-  "line",
-  "polyline",
-  "polygon",
-  "text",
-  "title",
-  "ellipse",
-]);
+const svgTags = new Set(
+  "svg g path circle rect line polyline polygon text title ellipse".split(" "),
+);
 const svgAttributes = [
-  "viewBox",
-  "width",
-  "height",
-  "x",
-  "y",
-  "x1",
-  "x2",
-  "y1",
-  "y2",
-  "cx",
-  "cy",
-  "r",
-  "rx",
-  "ry",
-  "d",
-  "points",
-  "strokeWidth",
-  "strokeDasharray",
-  "strokeDashoffset",
-  "strokeLinecap",
-  "strokeLinejoin",
-  "fillOpacity",
-  "strokeOpacity",
-  "opacity",
-  "textAnchor",
-  "fontSize",
-  "fontWeight",
-  "transform",
-  "fillRule",
-  "clipRule",
-  "preserveAspectRatio",
-];
+  "viewBox width height x y x1 x2 y1 y2 cx cy r rx ry d points",
+  "strokeWidth strokeDasharray strokeDashoffset strokeLinecap strokeLinejoin",
+  "fillOpacity strokeOpacity opacity textAnchor fontSize fontWeight",
+  "transform fillRule clipRule preserveAspectRatio",
+]
+  .join(" ")
+  .split(" ");
+
+function CanvasDetails(args: {
+  props: Record<string, unknown>;
+  className: string;
+  controlledOpen?: boolean;
+  defaultOpen: boolean;
+  onOpenChange?: (open: boolean) => void;
+  summary: ReactNode;
+  children: ReactNode;
+}) {
+  const detailsRef = useRef<HTMLDetailsElement | null>(null);
+  const controlled = args.controlledOpen !== undefined;
+  const initialOpenRef = useRef<boolean | null>(controlled ? null : args.defaultOpen);
+  // 非受控折叠块仅在挂载时按 defaultOpen 初始化一次，避免后续画布重绘覆盖用户切换态。
+  useLayoutEffect(() => {
+    if (initialOpenRef.current !== null && detailsRef.current)
+      detailsRef.current.open = initialOpenRef.current;
+  }, []);
+  const onToggle = (e: SyntheticEvent<HTMLDetailsElement>) => {
+    if (args.controlledOpen !== e.currentTarget.open) args.onOpenChange?.(e.currentTarget.open);
+  };
+  return (
+    <details
+      ref={(el) => {
+        detailsRef.current = el;
+        applyCanvasStyle(el, args.props);
+      }}
+      className={args.className}
+      {...(controlled ? { open: args.controlledOpen, onToggle } : {})}
+    >
+      <summary>{args.summary}</summary>
+      {args.children}
+    </details>
+  );
+}
 
 function CanvasTextField({
   props,
@@ -298,19 +300,16 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
       const first = parts[0];
       const hasHeader = isCanvasNode(first) && first.type === "CardHeader";
       return (
-        <details
-          ref={apply}
+        <CanvasDetails
+          props={p}
           className={`${styles.node} ${styles.card}`}
-          open={Boolean(p.open ?? p.defaultOpen)}
-          onToggle={(e) => {
-            if (p.open !== e.currentTarget.open) send("onOpenChange", e.currentTarget.open);
-          }}
+          controlledOpen={typeof p.open === "boolean" ? p.open : undefined}
+          defaultOpen={Boolean(p.defaultOpen)}
+          onOpenChange={(open) => send("onOpenChange", open)}
+          summary={hasHeader ? content(first.props.children ?? first.props.title) : "详情"}
         >
-          <summary>
-            {hasHeader ? content(first.props.children ?? first.props.title) : "详情"}
-          </summary>
           {content(hasHeader ? parts.slice(1) : parts)}
-        </details>
+        </CanvasDetails>
       );
     }
     case "CardHeader":
@@ -450,18 +449,20 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
       );
     case "CollapsibleSection":
       return (
-        <details
-          ref={apply}
+        <CanvasDetails
+          props={p}
           className={`${styles.node} ${styles.disclosure}`}
-          open={Boolean(p.defaultOpen)}
+          defaultOpen={Boolean(p.defaultOpen)}
+          summary={
+            <>
+              {content(p.leading)}
+              {text(p.title)} {p.count != null ? text(p.count) : ""}
+              <span className={styles.trailing}>{content(p.trailing)}</span>
+            </>
+          }
         >
-          <summary>
-            {content(p.leading)}
-            {text(p.title)} {p.count != null ? text(p.count) : ""}
-            <span className={styles.trailing}>{content(p.trailing)}</span>
-          </summary>
           {children}
-        </details>
+        </CanvasDetails>
       );
     case "Swatch":
       return (

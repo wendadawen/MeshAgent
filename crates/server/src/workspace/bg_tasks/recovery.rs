@@ -6,13 +6,13 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
 
-use chrono::Utc;
 use mesh_protocol::{BgTaskKind, BgTaskStatus};
 use tokio::sync::watch;
 
 use crate::workspace::bg_tasks::BackgroundTaskManager;
+use crate::workspace::bg_tasks::clock::now_ms;
+use crate::workspace::bg_tasks::proc;
 use crate::workspace::bg_tasks::store::{
     PersistedTask, SNAPSHOT_VERSION, SessionSnapshot, is_valid_session_id,
 };
@@ -24,6 +24,8 @@ use crate::workspace::bg_util::format_elapsed;
 
 pub(super) const INTERRUPTED_LOG_NOTE: &str =
     "[Hub 重启中断] 进程归属无法核实，已标记中断，未自动重新执行。";
+pub(super) const REAPED_LOG_NOTE: &str =
+    "[Hub 重启中断] 核实进程启动标识一致，已回收残留进程组，未自动重新执行。";
 
 pub(super) fn format_timer_wake_message(name: &str, id: &str, prompt: &str) -> String {
     format!("[定时唤醒] 「{name}」（task_id: {id}）已到点：\n{prompt}")
@@ -48,12 +50,12 @@ fn format_overdue_log_note(overdue_ms: i64) -> String {
 
 struct PreparedTask {
     task: Arc<ManagedTask>,
-    future_timer: Option<(watch::Receiver<bool>, Duration)>,
+    future_timer: Option<watch::Receiver<bool>>,
 }
 
 pub(super) async fn restore_all(mgr: &Arc<BackgroundTaskManager>, active_session_ids: &[String]) {
     let active: HashSet<&str> = active_session_ids.iter().map(String::as_str).collect();
-    let now = Utc::now().timestamp_millis();
+    let now = now_ms();
 
     for (session_id, path) in mgr.store.list_session_files().await {
         if !is_valid_session_id(&session_id) || !active.contains(session_id.as_str()) {
@@ -73,7 +75,8 @@ async fn restore_session(
     records: Vec<PersistedTask>,
     now: i64,
 ) {
-    let prepared = reconcile_records(records, now);
+    let reaped = reap_verified_commands(&records).await;
+    let prepared = reconcile_records(records, now, &reaped);
     if prepared.is_empty() {
         return;
     }
@@ -134,8 +137,8 @@ async fn restore_session(
             if existing_ids.contains(&item.task.id) {
                 continue;
             }
-            if let Some((cancel_rx, remaining)) = item.future_timer {
-                timers_to_spawn.push((Arc::clone(&item.task), cancel_rx, remaining));
+            if let Some(cancel_rx) = item.future_timer {
+                timers_to_spawn.push((Arc::clone(&item.task), cancel_rx));
             }
             if item.task.pending().is_some() {
                 pending.push(Arc::clone(&item.task));
@@ -156,13 +159,12 @@ async fn restore_session(
     }
     mgr.emit_changed(session_id);
 
-    for (task, cancel_rx, remaining) in timers_to_spawn {
+    for (task, cancel_rx) in timers_to_spawn {
         mgr.spawn_timer_driver(
             session_id.to_owned(),
             task,
             Arc::clone(&wake_gate),
             cancel_rx,
-            remaining,
         );
     }
 
@@ -172,7 +174,31 @@ async fn restore_session(
     }
 }
 
-fn reconcile_records(records: Vec<PersistedTask>, now: i64) -> Vec<PreparedTask> {
+/// 对落盘仍为运行中的命令核对 pid 与启动标识：身份一致才回收其残留进程组，
+/// 无法核实（旧快照、进程已退出、pid 被复用）时保持不动，避免误杀无关进程。
+async fn reap_verified_commands(records: &[PersistedTask]) -> HashSet<String> {
+    let mut reaped = HashSet::new();
+    for rec in records {
+        let (BgTaskKind::Command, BgTaskStatus::Running) = (rec.kind, rec.status) else {
+            continue;
+        };
+        let (Some(pid), Some(start)) = (rec.pid, rec.pid_start.as_deref()) else {
+            continue;
+        };
+        if proc::is_same_group(pid, start).await {
+            tracing::info!(pid, task_id = %rec.id, "Hub 重启后回收身份一致的残留后台进程组");
+            proc::kill_group(Some(pid)).await;
+            reaped.insert(rec.id.clone());
+        }
+    }
+    reaped
+}
+
+fn reconcile_records(
+    records: Vec<PersistedTask>,
+    now: i64,
+    reaped: &HashSet<String>,
+) -> Vec<PreparedTask> {
     let mut seen_ids = HashSet::new();
     let mut stable = Vec::with_capacity(records.len());
     let mut reconciled_now = Vec::new();
@@ -181,26 +207,29 @@ fn reconcile_records(records: Vec<PersistedTask>, now: i64) -> Vec<PreparedTask>
         if rec.id.trim().is_empty() || !seen_ids.insert(rec.id.clone()) {
             continue;
         }
-        let mut future_delay = None;
+        let mut future_timer = false;
         let mut extra_log = None;
         let mut transitioned = false;
 
         if rec.status == BgTaskStatus::Running {
             match rec.kind {
                 BgTaskKind::Command => {
-                    // 重启后无法核实旧 PID 归属，既不按旧 PID 终止也不重跑，明确标记为中断。
+                    // 仅身份核实一致时才回收旧进程组；无论是否回收都不重跑，明确标记为中断。
                     rec.status = BgTaskStatus::Stopped;
                     rec.pid = None;
+                    rec.pid_start = None;
                     rec.exit_code = None;
                     rec.finished_at = Some(now.max(rec.started_at));
-                    extra_log = Some(INTERRUPTED_LOG_NOTE.to_owned());
+                    let note = if reaped.contains(&rec.id) {
+                        REAPED_LOG_NOTE
+                    } else {
+                        INTERRUPTED_LOG_NOTE
+                    };
+                    extra_log = Some(note.to_owned());
                     transitioned = true;
                 }
                 BgTaskKind::Timer => match rec.fire_at {
-                    Some(fire_at) if fire_at > now => {
-                        let remain_ms = u64::try_from(fire_at - now).unwrap_or(0);
-                        future_delay = Some(Duration::from_millis(remain_ms));
-                    }
+                    Some(fire_at) if fire_at > now => future_timer = true,
                     fire_at => {
                         let overdue_ms = fire_at.map(|at| now.saturating_sub(at)).unwrap_or(0);
                         rec.status = BgTaskStatus::Completed;
@@ -222,7 +251,7 @@ fn reconcile_records(records: Vec<PersistedTask>, now: i64) -> Vec<PreparedTask>
         let (task, cancel_rx) = ManagedTask::from_persisted(rec, extra_log.as_deref());
         let prepared = PreparedTask {
             task,
-            future_timer: future_delay.map(|d| (cancel_rx, d)),
+            future_timer: future_timer.then_some(cancel_rx),
         };
         if transitioned {
             reconciled_now.push(prepared);

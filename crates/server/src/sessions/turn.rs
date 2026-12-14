@@ -4,21 +4,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mesh_protocol::{
-    CollabTurn, CollabTurnStatus, ContextResetKind, ErrorCode, ErrorPayload, Event,
-    ImageAttachment, Session, SessionStatus, TurnKind, TurnUsage,
+    CollabTurn, ContextResetKind, ErrorCode, ErrorPayload, ImageAttachment, TurnKind, TurnUsage,
 };
-use mesh_providers::{DriverSession, ProviderError, TurnInput};
-use uuid::Uuid;
+use mesh_providers::{ProviderError, TurnInput};
 
 use crate::sessions::SessionError;
-use crate::sessions::collab::{
-    CollabDispatch, CollabFinish, publish_collab_turn_locked, publish_turn_finished,
-};
+use crate::sessions::collab::{CollabDispatch, CollabFinish, publish_turn_finished};
 use crate::sessions::continuity;
-use crate::sessions::engine::{self, Engine, now_ms};
-use crate::sessions::live::{FinishedTurn, LiveSession, is_busy, provider_err};
-use crate::sessions::records::title_from_message;
-use crate::sessions::telemetry::{ActiveTurn, context_boundary};
+use crate::sessions::engine::Engine;
+use crate::sessions::live::{FinishedTurn, LiveSession, provider_err};
+use crate::sessions::telemetry::context_boundary;
 
 /// 单轮启动各阶段耗时（毫秒），供 `send_message` 与回合启动诊断日志汇总。
 #[derive(Debug, Default, Clone, Copy)]
@@ -28,8 +23,10 @@ pub(super) struct TurnLaunchTiming {
 }
 
 mod queue;
+mod reserve;
 
 pub(super) use queue::{enqueue, launch_promoted_message, settle_after_turn, try_steer};
+use reserve::{ReserveSpec, Reserved, reserve_turn};
 
 /// 只有入库前失败才允许将消息放回；已提交的启动失败必须收尾并继续下一项。
 enum LaunchError {
@@ -68,17 +65,15 @@ pub(super) async fn begin_chat_turn(
     images: Vec<ImageAttachment>,
     clear_auto_continue_paused: bool,
 ) -> Result<TurnLaunchTiming, SessionError> {
-    let result = begin_turn_with_kind(
-        engine,
-        live,
-        TurnKind::Chat,
+    let spec = TurnSpec {
+        kind: TurnKind::Chat,
         text,
         images,
-        None,
-        true,
+        collab: None,
+        record_user_message: true,
         clear_auto_continue_paused,
-    )
-    .await;
+    };
+    let result = begin_turn_with_kind(engine, live, spec).await;
     let (_, timing) = after_launch(engine, live, result).await?;
     Ok(timing)
 }
@@ -89,17 +84,15 @@ pub(super) async fn begin_system_turn(
     live: &Arc<LiveSession>,
     text: &str,
 ) -> Result<(), SessionError> {
-    let result = begin_turn_with_kind(
-        engine,
-        live,
-        TurnKind::System,
+    let spec = TurnSpec {
+        kind: TurnKind::System,
         text,
-        Vec::new(),
-        None,
-        true,
-        false,
-    )
-    .await;
+        images: Vec::new(),
+        collab: None,
+        record_user_message: true,
+        clear_auto_continue_paused: false,
+    };
+    let result = begin_turn_with_kind(engine, live, spec).await;
     after_launch(engine, live, result).await?;
     Ok(())
 }
@@ -110,17 +103,15 @@ pub(super) async fn begin_collab_continue_turn(
     live: &Arc<LiveSession>,
     text: &str,
 ) -> Result<(), SessionError> {
-    let result = begin_turn_with_kind(
-        engine,
-        live,
-        TurnKind::System,
+    let spec = TurnSpec {
+        kind: TurnKind::System,
         text,
-        Vec::new(),
-        None,
-        false,
-        false,
-    )
-    .await;
+        images: Vec::new(),
+        collab: None,
+        record_user_message: false,
+        clear_auto_continue_paused: false,
+    };
+    let result = begin_turn_with_kind(engine, live, spec).await;
     after_launch(engine, live, result).await?;
     Ok(())
 }
@@ -133,17 +124,15 @@ pub(super) async fn begin_collab_turn(
     text: &str,
     dispatch: CollabDispatch,
 ) -> Result<CollabTurn, SessionError> {
-    let result = begin_turn_with_kind(
-        engine,
-        live,
+    let spec = TurnSpec {
         kind,
         text,
-        Vec::new(),
-        Some(dispatch),
-        true,
-        false,
-    )
-    .await;
+        images: Vec::new(),
+        collab: Some(dispatch),
+        record_user_message: true,
+        clear_auto_continue_paused: false,
+    };
+    let result = begin_turn_with_kind(engine, live, spec).await;
     let (saved, _) = after_launch(engine, live, result).await?;
     saved.ok_or_else(|| SessionError::Storage("协作轮次启动记录缺失".into()))
 }
@@ -159,14 +148,21 @@ pub(super) async fn spawn_cold_chat_turn(
     let result = reserve_turn(
         engine,
         live,
-        TurnKind::Chat,
-        Some((text, images.clone())),
-        None,
-        clear_auto_continue_paused,
-        false,
+        ReserveSpec {
+            kind: TurnKind::Chat,
+            user_payload: Some((text, images.clone())),
+            collab: None,
+            clear_auto_continue_paused,
+            require_driver: false,
+        },
     )
     .await;
-    let (_, turn_id, _, user_msg_seq, db_ms) = after_launch(engine, live, result).await?;
+    let Reserved {
+        turn_id,
+        user_msg_seq,
+        db_ms,
+        ..
+    } = after_launch(engine, live, result).await?;
     let engine_bg = engine.clone();
     let live_bg = Arc::clone(live);
     let owned_text = text.to_owned();
@@ -224,32 +220,55 @@ async fn complete_cold_chat_turn(
         }
     };
     let result = finish_launch(&engine, &live, None, outcome).await;
-    let _ = after_launch(&engine, &live, result).await;
+    if let Err(err) = after_launch(&engine, &live, result).await {
+        tracing::warn!(session_id = %session_id, "冷启动回合投递失败: {err}");
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// 同步启动一轮的参数：回合种类、送交驱动的文本与附件，以及落盘/协作/暂停标记等策略位。
+struct TurnSpec<'a> {
+    kind: TurnKind,
+    text: &'a str,
+    images: Vec<ImageAttachment>,
+    collab: Option<CollabDispatch>,
+    /// 是否落盘并广播 `UserMessage`（协作自动继续提示仅送交驱动，不展示为用户消息）。
+    record_user_message: bool,
+    clear_auto_continue_paused: bool,
+}
+
 async fn begin_turn_with_kind(
     engine: &Engine,
     live: &LiveSession,
-    kind: TurnKind,
-    text: &str,
-    images: Vec<ImageAttachment>,
-    collab: Option<CollabDispatch>,
-    record_user_message: bool,
-    clear_auto_continue_paused: bool,
+    spec: TurnSpec<'_>,
 ) -> Result<(Option<CollabTurn>, TurnLaunchTiming), LaunchError> {
+    let TurnSpec {
+        kind,
+        text,
+        images,
+        collab,
+        record_user_message,
+        clear_auto_continue_paused,
+    } = spec;
     let started_at = Instant::now();
     let images_count = images.len();
     let images_bytes: usize = images.iter().map(|img| img.data_base64.len()).sum();
     let user_payload = record_user_message.then(|| (text, images.clone()));
-    let (driver, _, saved_collab, user_msg_seq, db_ms) = reserve_turn(
+    let Reserved {
+        driver,
+        collab: saved_collab,
+        user_msg_seq,
+        db_ms,
+        ..
+    } = reserve_turn(
         engine,
         live,
-        kind,
-        user_payload,
-        collab,
-        clear_auto_continue_paused,
-        true,
+        ReserveSpec {
+            kind,
+            user_payload,
+            collab,
+            clear_auto_continue_paused,
+            require_driver: true,
+        },
     )
     .await?;
     let session_id = live.inner.lock().await.session.id.clone();
@@ -299,187 +318,21 @@ pub(super) async fn begin_compact(
     engine: &Engine,
     live: &Arc<LiveSession>,
 ) -> Result<(), SessionError> {
-    let result = reserve_turn(engine, live, TurnKind::Compact, None, None, false, true).await;
-    let (driver, _, _, _, _) = after_launch(engine, live, result).await?;
+    let spec = ReserveSpec {
+        kind: TurnKind::Compact,
+        user_payload: None,
+        collab: None,
+        clear_auto_continue_paused: false,
+        require_driver: true,
+    };
+    let result = reserve_turn(engine, live, spec).await;
+    let Reserved { driver, .. } = after_launch(engine, live, result).await?;
     let outcome = match driver {
         Some(driver) => driver.compact().await,
         None => Err(ProviderError::Process("会话驱动未就绪".into())),
     };
     let result = finish_launch(engine, live, None, outcome).await;
     after_launch(engine, live, result).await
-}
-
-async fn rollback_reserved_turn(live: &LiveSession, prev_session: &Session, prev_hold_queue: bool) {
-    let mut state = live.inner.lock().await;
-    state.session = prev_session.clone();
-    state.advance_rev();
-    state.current_turn = None;
-    state.hold_queue = prev_hold_queue;
-}
-
-type ReservedTurn = (
-    Option<Arc<dyn DriverSession>>,
-    String,
-    Option<CollabTurn>,
-    Option<u64>,
-    u64,
-);
-
-#[allow(clippy::too_many_arguments)]
-async fn reserve_turn(
-    engine: &Engine,
-    live: &LiveSession,
-    kind: TurnKind,
-    user_payload: Option<(&str, Vec<ImageAttachment>)>,
-    collab: Option<CollabDispatch>,
-    clear_auto_continue_paused: bool,
-    require_driver: bool,
-) -> Result<ReservedTurn, LaunchError> {
-    let mut gate = live.persist_gate.lock().await;
-    let (driver, turn_id, (rev, session), prev_session, prev_hold_queue) = {
-        let mut state = live.inner.lock().await;
-        if state.session.archived {
-            return Err(SessionError::Archived.into());
-        }
-        if is_busy(state.session.status) {
-            return Err(SessionError::Busy.into());
-        }
-        let driver = state.driver.clone();
-        if require_driver && driver.is_none() {
-            return Err(SessionError::Provider("会话驱动未就绪".into()).into());
-        }
-        let prev_session = state.session.clone();
-        let prev_hold_queue = state.hold_queue;
-        if kind == TurnKind::Chat
-            && let Some((text, images)) = &user_payload
-            && state.session.title.is_empty()
-            && let Some(title) = title_from_message(text, images)
-        {
-            state.session.title = title;
-        }
-        let turn_id = collab
-            .as_ref()
-            .map(|c| c.turn_id)
-            .unwrap_or_else(Uuid::new_v4)
-            .to_string();
-        state.current_turn = Some(ActiveTurn::new(
-            turn_id.clone(),
-            kind,
-            &state.session,
-            collab.is_some(),
-            !require_driver,
-        ));
-        if kind == TurnKind::Chat && collab.is_none() {
-            state.hold_queue = false;
-        }
-        state.session.status = SessionStatus::Running;
-        state.session.unread = false;
-        state.session.updated_at = now_ms();
-        (
-            driver,
-            turn_id,
-            state.snapshot(),
-            prev_session,
-            prev_hold_queue,
-        )
-    };
-
-    let session_id = session.id.clone();
-    let mut events = Vec::with_capacity(if user_payload.is_some() { 3 } else { 2 });
-    events.push(Event::SessionUpdated {
-        session: Box::new(session.clone()),
-    });
-    if let Some((text, images)) = user_payload {
-        events.push(Event::UserMessage {
-            text: text.to_owned(),
-            images,
-        });
-    }
-    events.push(Event::TurnStarted {
-        turn_id: turn_id.clone(),
-        kind,
-    });
-
-    // 在单把 `publish_lock` 内以单事务原子落盘会话快照、按需解除暂停标记与启动事件，再顺序广播。
-    let db_started = Instant::now();
-    let (saved_collab, user_msg_seq) = {
-        let guard = engine.publish_lock.lock().await;
-        let envelopes = match engine
-            .store
-            .save_session_events_and_resume(&session, events, clear_auto_continue_paused)
-            .await
-            .map_err(engine::map_store)
-        {
-            Ok(envelopes) => envelopes,
-            Err(err) => {
-                drop(guard);
-                rollback_reserved_turn(live, &prev_session, prev_hold_queue).await;
-                return Err(err.into());
-            }
-        };
-        *gate = rev;
-        drop(gate);
-        let user_msg_seq = envelopes
-            .iter()
-            .find(|env| matches!(env.event, Event::UserMessage { .. }))
-            .map(|env| env.seq);
-        let started_seq = envelopes.last().map(|env| env.seq);
-        if let Some(dispatch) = collab {
-            let running = CollabTurn {
-                turn_id: turn_id.clone(),
-                parent_id: dispatch.parent_id,
-                child_id: session_id.clone(),
-                round: dispatch.round,
-                status: CollabTurnStatus::Running,
-                start_seq: started_seq,
-                end_seq: None,
-                summary: None,
-                error: None,
-                handled_at: None,
-                created_at: now_ms(),
-                finished_at: None,
-            };
-            match engine
-                .store
-                .upsert_collab_turn(&running)
-                .await
-                .map_err(engine::map_store)
-            {
-                Ok(saved) => {
-                    for env in envelopes {
-                        let _ = engine.events.send(env);
-                    }
-                    if let Err(err) =
-                        publish_collab_turn_locked(engine, &guard, saved.clone()).await
-                    {
-                        tracing::warn!(
-                            parent_id = %saved.parent_id,
-                            child_id = %saved.child_id,
-                            turn_id = %saved.turn_id,
-                            "广播协作开始事件失败: {err}"
-                        );
-                    }
-                    (Some(saved), user_msg_seq)
-                }
-                Err(err) => {
-                    for env in envelopes {
-                        let _ = engine.events.send(env);
-                    }
-                    drop(guard);
-                    let error = ErrorPayload::new(ErrorCode::TurnFailed, err.to_string());
-                    fail_committed_launch(engine, live, None, error).await;
-                    return Err(LaunchError::Committed(err));
-                }
-            }
-        } else {
-            for env in envelopes {
-                let _ = engine.events.send(env);
-            }
-            (None, user_msg_seq)
-        }
-    };
-    let db_ms = db_started.elapsed().as_millis() as u64;
-    Ok((driver, turn_id, saved_collab, user_msg_seq, db_ms))
 }
 
 async fn finish_launch(
@@ -519,16 +372,7 @@ pub(super) async fn settle_turn(
     let saved = live
         .persist_snapshot(engine, finished.rev, &finished.session, boundary)
         .await;
-    let published = publish_turn_finished(
-        engine,
-        finished,
-        outcome.ok,
-        outcome.interrupted,
-        outcome.error,
-        outcome.usage,
-        collab,
-    )
-    .await;
+    let published = publish_turn_finished(engine, finished, outcome, collab).await;
     saved?;
     published?;
     Ok(())
@@ -540,7 +384,22 @@ async fn fail_committed_launch(
     collab: Option<&CollabTurn>,
     error: ErrorPayload,
 ) {
-    let Some(finished) = live.inner.lock().await.finish_turn_state(false, false) else {
+    let finished = {
+        let mut state = live.inner.lock().await;
+        // 启动失败不应吞掉上一轮遗留的异步提问（`deferred`），收尾后原样恢复以便用户再次作答。
+        let kept: Vec<_> = state
+            .pending_questions
+            .iter()
+            .filter(|q| q.deferred)
+            .cloned()
+            .collect();
+        let finished = state.finish_turn_state(false, false);
+        if finished.is_some() {
+            state.pending_questions = kept;
+        }
+        finished
+    };
+    let Some(finished) = finished else {
         return;
     };
     let collab_meta = collab.map(|c| CollabFinish {

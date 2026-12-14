@@ -13,19 +13,22 @@ use tokio::sync::{Mutex, Notify, broadcast, watch};
 use crate::workspace::bg_util::build_shell_command;
 use crate::workspace::traits::WorkspaceError;
 
+mod clock;
 mod delivery;
+mod proc;
 mod recovery;
 mod store;
 mod task;
 
-use self::recovery::format_timer_wake_message;
+use self::clock::now_ms;
+use self::delivery::TaskCtx;
 use self::store::{
     PersistedTask, SNAPSHOT_VERSION, SessionSnapshot, SnapshotStore, is_valid_session_id,
 };
 #[cfg(test)]
 use self::task::MAX_FINISHED_PER_SESSION;
 use self::task::{
-    CommandOutcome, ManagedTask, SessionLockMap, SessionTasks, TimerOutcome,
+    CommandOutcome, ManagedTask, SessionLockMap, SessionTasks, TaskEnd, TimerOutcome,
     build_updated_snapshot, check_capacity_locked, prune_finished_locked, spawn_log_pump,
     take_and_cancel_session, wait_cancelled,
 };
@@ -124,11 +127,15 @@ impl BackgroundTaskManager {
             .spawn()
             .map_err(|err| WorkspaceError::Io(format!("启动后台命令失败: {err}")))?;
         let pid = child.id();
+        let pid_start = match pid {
+            Some(id) => proc::start_identity(id).await,
+            None => None,
+        };
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
         let (task, mut cancel_rx) =
-            ManagedTask::new(BgTaskKind::Command, name, cmd_text, pid, None);
+            ManagedTask::new(BgTaskKind::Command, name, cmd_text, pid, pid_start, None);
         let mut stopping = self.stopping.subscribe();
         let mut shutdown_fut = Box::pin(Arc::clone(&self.shutdown).notified_owned());
         shutdown_fut.as_mut().enable();
@@ -170,36 +177,15 @@ impl BackgroundTaskManager {
             if !task::drain_log_pumps([out_pump, err_pump]).await
                 && matches!(outcome, CommandOutcome::Exited(_))
             {
-                task::reap_exited_group(pid).await;
+                proc::kill_group(pid).await;
             }
-
-            // Hub 优雅停机时不覆盖落盘的 Running 状态，交由下次启动统一核实并标记重启中断。
-            let (final_status, exit_code, should_persist) = match outcome {
-                CommandOutcome::Cancelled => (BgTaskStatus::Stopped, None, true),
-                CommandOutcome::Shutdown => (BgTaskStatus::Stopped, None, false),
-                CommandOutcome::Exited(Ok(st)) => {
-                    let code = st.code();
-                    if st.success() {
-                        (BgTaskStatus::Completed, code, true)
-                    } else {
-                        (BgTaskStatus::Failed, code, true)
-                    }
-                }
-                CommandOutcome::Exited(Err(_)) => (BgTaskStatus::Failed, None, true),
+            let ctx = TaskCtx {
+                session_id: &sid,
+                task: &task_run,
+                wake_gate: &wake_gate,
             };
-            let will_wake = notify_on_finish && final_status != BgTaskStatus::Stopped;
-            mgr.finish_and_notify(
-                &sid,
-                &task_run,
-                &wake_gate,
-                final_status,
-                exit_code,
-                should_persist,
-                will_wake.then_some(|finished_at: i64| {
-                    task_run.format_command_wake(final_status, exit_code, finished_at)
-                }),
-            )
-            .await;
+            mgr.finish_and_notify(ctx, TaskEnd::from_command(outcome, notify_on_finish))
+                .await;
         });
 
         Ok(info)
@@ -214,6 +200,14 @@ impl BackgroundTaskManager {
         prompt: String,
     ) -> Result<BgTaskInfo, WorkspaceError> {
         let secs = delay_secs.clamp(1, 86_400);
+        if secs != delay_secs {
+            tracing::warn!(
+                session_id,
+                delay_secs,
+                secs,
+                "定时唤醒延迟超出 1 秒 ~ 24 小时范围，已自动校正"
+            );
+        }
         self.schedule_timer_duration(session_id, name, Duration::from_secs(secs), prompt)
             .await
     }
@@ -235,24 +229,26 @@ impl BackgroundTaskManager {
             )));
         }
 
-        let (task, cancel_rx) = ManagedTask::new(BgTaskKind::Timer, name, text, None, Some(delay));
+        let (task, cancel_rx) =
+            ManagedTask::new(BgTaskKind::Timer, name, text, None, None, Some(delay));
         let (info, wake_gate) = self
             .persist_and_insert(session_id, Arc::clone(&task), true)
             .await?;
         self.emit_changed(session_id);
-        self.spawn_timer_driver(session_id.to_owned(), task, wake_gate, cancel_rx, delay);
+        self.spawn_timer_driver(session_id.to_owned(), task, wake_gate, cancel_rx);
         Ok(info)
     }
 
+    /// 按墙钟 `fire_at` 分段等待的定时器驱动；正常创建与重启恢复共用，到点、取消、停机三者互斥收尾。
     fn spawn_timer_driver(
         self: &Arc<Self>,
         sid: String,
         task_run: Arc<ManagedTask>,
         wake_gate: Arc<Mutex<()>>,
         mut cancel_rx: watch::Receiver<bool>,
-        delay: Duration,
     ) {
-        let sleep = tokio::time::sleep(delay);
+        // 定时器必有 fire_at；缺失（畸形快照）按已到点处理。
+        let fire_at = task_run.fire_at.unwrap_or(i64::MIN);
         let mut stopping = self.stopping.subscribe();
         let mut shutdown_fut = Box::pin(Arc::clone(&self.shutdown).notified_owned());
         shutdown_fut.as_mut().enable();
@@ -264,26 +260,15 @@ impl BackgroundTaskManager {
                 _ = wait_cancelled(&mut cancel_rx) => TimerOutcome::Cancelled,
                 _ = &mut shutdown_fut => TimerOutcome::Shutdown,
                 _ = stopping.wait_for(|&stopped| stopped) => TimerOutcome::Shutdown,
-                _ = sleep => TimerOutcome::Fired,
+                _ = clock::wait_until(fire_at) => TimerOutcome::Fired,
             };
-            // 停机仅停止当前内存协程，不覆盖落盘状态，确保重启后按原定时间恢复或补发一次逾期唤醒。
-            let (target_status, should_persist, fired) = match outcome {
-                TimerOutcome::Fired => (BgTaskStatus::Completed, true, true),
-                TimerOutcome::Cancelled => (BgTaskStatus::Stopped, true, false),
-                TimerOutcome::Shutdown => (BgTaskStatus::Stopped, false, false),
+            let ctx = TaskCtx {
+                session_id: &sid,
+                task: &task_run,
+                wake_gate: &wake_gate,
             };
-            mgr.finish_and_notify(
-                &sid,
-                &task_run,
-                &wake_gate,
-                target_status,
-                None,
-                should_persist,
-                fired.then_some(|_: i64| {
-                    format_timer_wake_message(&task_run.name, &task_run.id, &task_run.command)
-                }),
-            )
-            .await;
+            mgr.finish_and_notify(ctx, TaskEnd::from_timer(outcome))
+                .await;
         });
     }
 
@@ -336,7 +321,7 @@ impl BackgroundTaskManager {
             if !task.is_running() {
                 return Ok(task.snapshot());
             }
-            let now = Utc::now().timestamp_millis().max(task.started_at);
+            let now = now_ms().max(task.started_at);
             let snap = build_updated_snapshot(
                 session_id,
                 bucket,
@@ -449,10 +434,8 @@ impl BackgroundTaskManager {
             .await
             .map_err(|err| WorkspaceError::Io(format!("持久化后台任务失败: {err}")))?;
 
+        // 全程持有 io_lock 且所有插入都经此函数，写盘前的容量判定在此仍然成立。
         let mut guard = self.tasks.lock().await;
-        if check_capacity {
-            check_capacity_locked(&guard, session_id)?;
-        }
         let info = task.snapshot();
         let bucket = guard
             .entry(session_id.to_owned())
@@ -522,3 +505,6 @@ mod retention_tests;
 
 #[cfg(test)]
 mod durability_tests;
+
+#[cfg(test)]
+mod reap_tests;

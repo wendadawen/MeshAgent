@@ -1,4 +1,4 @@
-//! 内置总控 MCP 工具业务执行分派（Schema 与白名单见 `schema.rs`）。
+//! 内置协作 MCP 工具业务执行分派（Schema 与白名单见 `schema.rs`）。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,8 +11,10 @@ use crate::sessions::{CreateChildParams, SessionError, normalize_model_options};
 use crate::team::{TeamCoordinator, compact_inline};
 
 const DEFAULT_TITLE_CHARS: usize = 24;
+/// `mesh_team_list_children` 每个子会话最多返回的最近轮次数（更早的只计入 `total_turns`）。
+const LIST_CHILD_RECENT_TURNS: usize = 20;
 
-/// 统一执行单个总控 MCP 工具调用，严格校验父子归属关系、单层边界与全局派工授权。
+/// 统一执行单个协作 MCP 工具调用，严格校验父子归属关系、单层边界与全局派工授权。
 pub(super) async fn call_tool(
     coord: &Arc<TeamCoordinator>,
     parent_id: &str,
@@ -28,7 +30,7 @@ pub(super) async fn call_tool(
         return Err("父会话已归档，禁止调用内置工具".into());
     }
     if parent.parent_id.is_some() {
-        return Err("子会话不能再调用总控 MCP 拉起孙会话".into());
+        return Err("子会话不能再调用协作 MCP 拉起孙会话".into());
     }
     let result = match tool {
         "mesh_team_list_models" => handle_list_models(coord).await?,
@@ -38,7 +40,7 @@ pub(super) async fn call_tool(
         "mesh_team_read_child" => handle_read_child(coord, &parent, args).await?,
         "mesh_team_stop_child" => handle_stop_child(coord, &parent, args).await?,
         "mesh_team_decide_request" => handle_decide_request(coord, &parent, args).await?,
-        other => return Err(format!("未知总控工具: {other}")),
+        other => return Err(format!("未知协作工具: {other}")),
     };
     serde_json::to_string_pretty(&result).map_err(|err| err.to_string())
 }
@@ -107,7 +109,7 @@ async fn handle_list_children(
     }
     let items: Vec<Value> = children
         .into_iter()
-        .map(|child| {
+        .map(|mut child| {
             let pending_questions: Vec<Value> = if child.archived {
                 Vec::new()
             } else {
@@ -123,9 +125,13 @@ async fn handle_list_children(
                         && matches!(t.status, CollabTurnStatus::Done | CollabTurnStatus::Error)
                 })
                 .count();
+            let total_turns = child.turns.len();
+            child.turns.sort_by_key(|t| t.round);
+            let recent_from = total_turns.saturating_sub(LIST_CHILD_RECENT_TURNS);
             let turns: Vec<Value> = child
                 .turns
                 .into_iter()
+                .skip(recent_from)
                 .map(|t| {
                     json!({
                         "turn_id": t.turn_id,
@@ -146,6 +152,7 @@ async fn handle_list_children(
                 "status": child.status,
                 "archived": child.archived,
                 "unhandled_count": unhandled_count,
+                "total_turns": total_turns,
                 "turns": turns,
                 "pending_questions": pending_questions,
             })
@@ -229,11 +236,28 @@ async fn handle_spawn_child(
         .await
         .map_err(|err| err.to_string())?;
 
-    let turn = coord
+    let turn = match coord
         .sessions
         .dispatch_collab_turn(&parent.id, &child.id, Uuid::new_v4(), task)
         .await
-        .map_err(map_dispatch_error)?;
+    {
+        Ok(turn) => turn,
+        Err(err) => {
+            // 首轮派发失败时子会话没有任何任务可执行，立即归档避免遗留孤儿。
+            if let Err(archive_err) = coord
+                .sessions
+                .archive_owned_child(&parent.id, &child.id)
+                .await
+            {
+                tracing::warn!(child_id = %child.id, "归档派发失败的孤儿子会话失败: {archive_err}");
+            }
+            return Err(format!(
+                "{}（child_id: {}，该子会话已作废并归档）",
+                map_dispatch_error(err),
+                child.id
+            ));
+        }
+    };
 
     Ok(json!({
         "status": "dispatched",

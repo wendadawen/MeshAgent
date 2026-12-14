@@ -187,6 +187,9 @@ function checkRustHygiene() {
     if (/\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)/.test(strippedComments)) {
       fail("rust-no-unsafe", `${r} 生产代码禁止使用 unsafe`);
     }
+    if (/#\[\s*allow\([^)]*too_many_arguments[^)]*\)\s*\]/.test(strippedComments)) {
+      fail("rust-no-too-many-args", `${r} 生产代码禁止使用 #[allow(clippy::too_many_arguments)]，请收敛为参数结构体`);
+    }
   }
 }
 

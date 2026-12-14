@@ -403,6 +403,14 @@ impl HubNotifyState {
     ) -> Option<NotificationPayload> {
         self.catchup_until = None;
         self.catchup_deferred.clear();
+        self.drain_summary(hub_id, prefs)
+    }
+
+    pub(super) fn drain_summary(
+        &mut self,
+        hub_id: &str,
+        prefs: NotifyPrefs,
+    ) -> Option<NotificationPayload> {
         let pending = std::mem::take(&mut self.catchup_pending);
         let unresolved = pending.len();
         if unresolved == 0 || !prefs.approval {

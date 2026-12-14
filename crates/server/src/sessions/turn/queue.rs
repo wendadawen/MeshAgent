@@ -6,7 +6,7 @@ use mesh_protocol::{Event, ImageAttachment, QueuedMessage, SessionStatus, TurnKi
 use mesh_providers::{ProviderError, TurnInput};
 use uuid::Uuid;
 
-use super::{LaunchError, after_launch, begin_turn_with_kind};
+use super::{LaunchError, TurnSpec, after_launch, begin_turn_with_kind};
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, provider_err, queue_snapshot};
@@ -90,7 +90,9 @@ async fn restore_promoted_front(engine: &Engine, live: &LiveSession, msg: Queued
         state.queue.push_front(msg);
         (state.session.id.clone(), queue_snapshot(&state.queue))
     };
-    let _ = engine::publish(engine, Some(&sid), Event::QueueUpdated { queue }).await;
+    if let Err(err) = engine::publish(engine, Some(&sid), Event::QueueUpdated { queue }).await {
+        tracing::warn!(session_id = %sid, "广播队列更新失败: {err}");
+    }
 }
 
 /// 空闲态提升和忙态收尾共用启动逻辑，只有尚未提交的消息可以再次入队。
@@ -120,17 +122,15 @@ async fn launch_queued(
             engine::publish(engine, Some(&sid), Event::QueueUpdated { queue }).await?;
         }
         live.ensure_driver(engine).await?;
-        begin_turn_with_kind(
-            engine,
-            live,
-            TurnKind::Chat,
-            &msg.text,
-            msg.images.clone(),
-            None,
-            true,
-            resume,
-        )
-        .await?;
+        let spec = TurnSpec {
+            kind: TurnKind::Chat,
+            text: &msg.text,
+            images: msg.images.clone(),
+            collab: None,
+            record_user_message: true,
+            clear_auto_continue_paused: resume,
+        };
+        begin_turn_with_kind(engine, live, spec).await?;
         Ok(())
     }
     .await;
@@ -165,17 +165,15 @@ pub(in crate::sessions) async fn settle_after_turn(
             drop(state);
             let result = async {
                 live.ensure_driver(engine).await?;
-                begin_turn_with_kind(
-                    engine,
-                    live,
-                    TurnKind::System,
-                    &text,
-                    Vec::new(),
-                    None,
-                    true,
-                    false,
-                )
-                .await?;
+                let spec = TurnSpec {
+                    kind: TurnKind::System,
+                    text: &text,
+                    images: Vec::new(),
+                    collab: None,
+                    record_user_message: true,
+                    clear_auto_continue_paused: false,
+                };
+                begin_turn_with_kind(engine, live, spec).await?;
                 Ok(())
             }
             .await;

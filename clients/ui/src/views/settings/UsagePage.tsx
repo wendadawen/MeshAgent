@@ -1,8 +1,9 @@
 // 官方额度页面：仅展示各厂商官方实时额度（剩余百分比、官方余额、重置倒计时与不可用状态）。
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { VendorMark } from "../../components/Icon";
-import { Button, ProgressBar, Tag } from "../../components/controls";
+import { QuotaBuckets } from "../../components/QuotaBuckets";
+import { Button, Tag } from "../../components/controls";
 import { formatResetIn, VENDOR_NAME } from "../../state/format";
 import { refreshQuotas } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
@@ -17,12 +18,6 @@ function emptyHint(q: ProviderQuota): string {
   return "暂无官方额度";
 }
 
-function pctClass(rem: number): string | undefined {
-  if (rem <= 0) return styles.pctZero;
-  if (rem <= 20) return styles.pctLow;
-  return styles.pct;
-}
-
 export function UsagePage() {
   const quotas = useMesh((s) => s.quotas);
   const online = useMesh((s) => s.connection.state === "connected");
@@ -30,8 +25,8 @@ export function UsagePage() {
   const reqSeqRef = useRef(0);
   const now = useNow(30_000);
 
-  const reload = async () => {
-    if (!online) return;
+  const reload = useCallback(async () => {
+    if (useMesh.getState().connection.state !== "connected") return;
     const seq = (reqSeqRef.current += 1);
     setLoading(true);
     try {
@@ -39,7 +34,7 @@ export function UsagePage() {
     } finally {
       if (reqSeqRef.current === seq) setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     if (online) {
@@ -51,8 +46,7 @@ export function UsagePage() {
     return () => {
       reqSeqRef.current += 1;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [online]);
+  }, [online, reload]);
 
   const list = quotas.filter((q) => q.provider !== "mock" || quotas.length === 1);
 
@@ -87,37 +81,18 @@ export function UsagePage() {
                   </Value>
                 </div>
                 {official.length > 0 ? (
-                  <div className={styles.buckets}>
-                    {official.map((b, idx) => {
-                      const reset = formatResetIn(b.resets_at, now);
-                      return (
-                        <div key={`${b.label}-${idx}`} className={styles.bucket}>
-                          <div className={styles.bucketTop}>
-                            <span className={styles.bucketName}>{b.label}</span>
-                            <span className={styles.bucketMeta}>
-                              {b.remaining_percent !== null ? (
-                                <span className={pctClass(b.remaining_percent)}>
-                                  剩余 {b.remaining_percent}%
-                                </span>
-                              ) : (
-                                <span className={styles.reset}>暂不适用</span>
-                              )}
-                              {reset ? <span className={styles.reset}>{reset}</span> : null}
-                            </span>
-                          </div>
-                          {b.remaining_percent !== null ? (
-                            <ProgressBar
-                              percent={b.remaining_percent}
-                              variant="meter"
-                              tone="remaining"
-                              warnAt={20}
-                            />
-                          ) : null}
-                          {b.detail ? <div className={styles.detail}>{b.detail}</div> : null}
-                        </div>
-                      );
-                    })}
-                  </div>
+                  <QuotaBuckets
+                    variant="page"
+                    zeroAt={0}
+                    lowAt={20}
+                    items={official.map((b, idx) => ({
+                      key: `${b.label}-${idx}`,
+                      label: b.label,
+                      remainingPercent: b.remaining_percent,
+                      resetText: formatResetIn(b.resets_at, now),
+                      detail: b.detail ?? null,
+                    }))}
+                  />
                 ) : (
                   <div className={styles.note}>{emptyHint(q)}</div>
                 )}

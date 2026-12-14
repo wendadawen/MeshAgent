@@ -361,8 +361,10 @@ impl LiveSession {
                     mcp_servers.extend(extra);
                 }
             }
-            let system_prompt =
-                crate::sessions::prompt::build_system_prompt(&session, &mcp_servers);
+            let system_prompt = Some(crate::sessions::prompt::build_system_prompt(
+                &session,
+                &mcp_servers,
+            ));
             let spec = SessionLaunchSpec {
                 cwd,
                 model: session.model.clone(),

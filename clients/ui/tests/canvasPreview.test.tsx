@@ -5,6 +5,7 @@ import { createMockBridge } from "../src/bridge/mock";
 import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
+import { CanvasContent } from "../src/views/workspace/canvas/CanvasNodes";
 import type { CanvasRequest, CanvasReply } from "../src/views/workspace/canvas/types";
 
 const data = vi.hoisted(() => ({
@@ -249,4 +250,126 @@ it("保留图表、筛选、本地点击与安全链接，移除并忽略宿主�
   fireEvent.click(view.getByRole("link", { name: "非法链接" }));
   expect(openExternal).toHaveBeenCalledTimes(1);
   expect(useMesh.getState().fileOpenRequest).toBeNull();
+});
+
+it("Canvas 非受控折叠 Card 与 CollapsibleSection 仅挂载初始化 defaultOpen，重绘不覆盖用户切换", () => {
+  const renderer = { onEvent: vi.fn(), onOpenLink: vi.fn() };
+  const buildTree = (frameLabel: string) => ({
+    marker: "mesh-canvas-node" as const,
+    type: "Stack",
+    props: {
+      children: [
+        { marker: "mesh-canvas-node" as const, type: "Text", props: { children: frameLabel } },
+        {
+          marker: "mesh-canvas-node" as const,
+          type: "Card",
+          props: {
+            collapsible: true,
+            defaultOpen: false,
+            onOpenChange: { event: "9" },
+            children: [
+              {
+                marker: "mesh-canvas-node" as const,
+                type: "CardHeader",
+                props: { title: "非受控卡片" },
+              },
+              {
+                marker: "mesh-canvas-node" as const,
+                type: "Text",
+                props: { children: "卡片详情" },
+              },
+            ],
+          },
+        },
+        {
+          marker: "mesh-canvas-node" as const,
+          type: "CollapsibleSection",
+          props: {
+            title: "默认折叠区",
+            defaultOpen: false,
+            children: {
+              marker: "mesh-canvas-node" as const,
+              type: "Text",
+              props: { children: "折叠区内容" },
+            },
+          },
+        },
+        {
+          marker: "mesh-canvas-node" as const,
+          type: "CollapsibleSection",
+          props: {
+            title: "默认展开区",
+            defaultOpen: true,
+            children: {
+              marker: "mesh-canvas-node" as const,
+              type: "Text",
+              props: { children: "展开区内容" },
+            },
+          },
+        },
+      ],
+    },
+  });
+
+  const view = render(<CanvasContent value={buildTree("第一帧")} renderer={renderer} />);
+  const detailsList = Array.from(view.container.querySelectorAll("details"));
+  expect(detailsList).toHaveLength(3);
+  const [cardDetails, closedSection, openSection] = detailsList as [
+    HTMLDetailsElement,
+    HTMLDetailsElement,
+    HTMLDetailsElement,
+  ];
+  expect(cardDetails.open).toBe(false);
+  expect(closedSection.open).toBe(false);
+  expect(openSection.open).toBe(true);
+
+  // 模拟用户手动展开两个默认折叠块、收起默认展开块
+  cardDetails.open = true;
+  fireEvent(cardDetails, new Event("toggle"));
+  closedSection.open = true;
+  fireEvent(closedSection, new Event("toggle"));
+  openSection.open = false;
+  fireEvent(openSection, new Event("toggle"));
+
+  // 触发画布重绘后，用户的展开/折叠状态必须保留，且非受控卡片不误发 onOpenChange
+  view.rerender(<CanvasContent value={buildTree("第二帧")} renderer={renderer} />);
+  expect(view.getByText("第二帧")).toBeTruthy();
+  expect(cardDetails.open).toBe(true);
+  expect(closedSection.open).toBe(true);
+  expect(openSection.open).toBe(false);
+  expect(renderer.onEvent).not.toHaveBeenCalled();
+});
+
+it("Canvas 受控折叠 Card 按 open 属性同步并在用户切换时派发 onOpenChange", () => {
+  const renderer = { onEvent: vi.fn(), onOpenLink: vi.fn() };
+  const buildCard = (open: boolean) => ({
+    marker: "mesh-canvas-node" as const,
+    type: "Card",
+    props: {
+      collapsible: true,
+      open,
+      defaultOpen: true,
+      onOpenChange: { event: "7" },
+      children: [
+        { marker: "mesh-canvas-node" as const, type: "CardHeader", props: { title: "受控卡片" } },
+        { marker: "mesh-canvas-node" as const, type: "Text", props: { children: "受控正文" } },
+      ],
+    },
+  });
+
+  const view = render(<CanvasContent value={buildCard(false)} renderer={renderer} />);
+  const details = view.container.querySelector("details") as HTMLDetailsElement;
+  expect(details.open).toBe(false);
+
+  // 用户手动切换展开时触发 onOpenChange
+  details.open = true;
+  fireEvent(details, new Event("toggle"));
+  expect(renderer.onEvent).toHaveBeenCalledExactlyOnceWith("7", true);
+
+  // 外部受控 props 更新为 true / false 时严格同步 DOM
+  view.rerender(<CanvasContent value={buildCard(true)} renderer={renderer} />);
+  expect(details.open).toBe(true);
+
+  view.rerender(<CanvasContent value={buildCard(false)} renderer={renderer} />);
+  expect(details.open).toBe(false);
 });

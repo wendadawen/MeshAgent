@@ -13,6 +13,7 @@ use crate::traits::ProviderQuotaSnapshot;
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 const RPC_TIMEOUT: Duration = Duration::from_secs(3);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 
 pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
     let Ok(bin) = find_codex_bin() else {
@@ -29,26 +30,24 @@ pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
         return ProviderQuotaSnapshot::default();
     }
 
-    with_probe_rpc(&bin, RPC_TIMEOUT, async |rpc| {
+    with_probe_rpc(&bin, PROBE_TIMEOUT, async |rpc| {
         let mut snap = ProviderQuotaSnapshot {
             logged_in: true,
             plan_label: None,
             buckets: Vec::new(),
         };
-        if let Ok(acct) = rpc
-            .call(
+        let (acct, limits) = tokio::join!(
+            rpc.call(
                 "account/read",
                 json!({ "refreshToken": false }),
                 Some(RPC_TIMEOUT),
-            )
-            .await
-        {
+            ),
+            rpc.call("account/rateLimits/read", json!({}), Some(RPC_TIMEOUT)),
+        );
+        if let Ok(acct) = acct {
             snap.plan_label = parse_codex_plan(&acct);
         }
-        if let Ok(limits) = rpc
-            .call("account/rateLimits/read", json!({}), Some(RPC_TIMEOUT))
-            .await
-        {
+        if let Ok(limits) = limits {
             let (plan, buckets) = parse_codex_rate_limits(&limits);
             if snap.plan_label.is_none() {
                 snap.plan_label = plan;

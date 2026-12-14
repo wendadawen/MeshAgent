@@ -20,7 +20,6 @@ use tokio::sync::mpsc;
 use crate::process::{find_binary, probe_cli_version};
 use crate::session_kit::unavailable_provider_info;
 use crate::stdio::jsonrpc::JsonRpcClient;
-use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{
     DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionDriver,
     SessionLaunchSpec,
@@ -76,11 +75,8 @@ pub(super) async fn with_probe_rpc<T>(
 ) -> Option<T> {
     let cwd = std::env::temp_dir();
     let args = ["app-server".to_string(), "--stdio".to_string()];
-    let (ch, rx) = NdjsonChannel::spawn(bin, &args, &cwd, &[]).ok()?;
-    let (rpc, inbound) = JsonRpcClient::new(ch, rx);
-    drop(inbound);
-    let init = rpc
-        .call(
+    JsonRpcClient::probe(bin, &args, &cwd, timeout, async |rpc| {
+        rpc.call(
             "initialize",
             json!({
                 "clientInfo": { "name": "meshagent", "version": env!("CARGO_PKG_VERSION") },
@@ -88,15 +84,12 @@ pub(super) async fn with_probe_rpc<T>(
             }),
             Some(timeout),
         )
-        .await;
-    let out = if init.is_ok() {
+        .await
+        .ok()?;
         let _ = rpc.notify("initialized", json!({})).await;
-        Some(f(&rpc).await)
-    } else {
-        None
-    };
-    rpc.shutdown().await;
-    out
+        Some(f(rpc).await)
+    })
+    .await
 }
 
 async fn probe_codex_cli() -> ProviderInfo {
