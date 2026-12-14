@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::debug;
 
-use crate::codex::conn::{CodexState, CodexTurnStream};
+use crate::codex::conn::CodexState;
 use crate::codex::map::{approval_policy, approval_reply, build_turn_input, sandbox_policy};
+use crate::codex::stream::CodexTurnStream;
 use crate::codex::usage::CodexUsageTracker;
 use crate::process::redact_mcp_secrets;
 use crate::session_kit::{ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, trim_non_empty};

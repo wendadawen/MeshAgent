@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use mesh_protocol::{
     ApprovalDecision, ErrorPayload, ExternalMcpServer, ImageAttachment, PermissionMode,
-    ProviderInfo, ProviderKind, QuestionItem, QuotaBucket, TurnUsage,
+    ProviderInfo, ProviderKind, QuestionItem, QuotaBucket, StreamChannel, TurnUsage,
 };
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -88,6 +88,11 @@ pub enum DriverEvent {
     TextDelta { text: String },
     /// 思考过程增量。
     ThinkingDelta { text: String },
+    /// 底层流式断流重试，撤回对应通道末尾尚未落定的指定字符数草稿（按 Unicode 标量值计数）。
+    StreamRollback {
+        channel: StreamChannel,
+        chars: usize,
+    },
     /// 工具调用开始（原文参数，防异常 64KB 护栏）。
     ToolStarted {
         call_id: String,

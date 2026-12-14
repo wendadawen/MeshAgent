@@ -19,7 +19,7 @@ pub mod workspace;
 pub use collab::{CollabChild, CollabTurn, CollabTurnStatus};
 pub use command::{Command, Reply, RpcResult};
 pub use error::{ErrorCode, ErrorPayload};
-pub use event::{Event, EventEnvelope, HubScope, TurnKind};
+pub use event::{Event, EventEnvelope, HubScope, StreamChannel, TurnKind};
 pub use model::{
     ApprovalDecision, ApprovalRequest, AutoCompactSpec, ContextResetKind, ContextSample,
     DecisionActor, DirEntryInfo, ExternalMcpServer, HubSettings, ImageAttachment, LinkInfo,
@@ -49,8 +49,8 @@ mod ts_export {
         LinkInfo, ModelInfo, ModelPref, ModelPrefs, ModelSelection, PermissionMode, ProviderInfo,
         ProviderKind, ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage,
         QuotaBucket, Reply, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo,
-        SessionStats, SessionStatus, TurnInference, TurnKind, TurnUsage, WebBrowserInfo,
-        WebCdpInputEvent, WebCdpNavAction,
+        SessionStats, SessionStatus, StreamChannel, TurnInference, TurnKind, TurnUsage,
+        WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
     };
 
     #[test]
@@ -104,6 +104,7 @@ mod ts_export {
             EventEnvelope::export_all_to(&out_dir),
             HubScope::export_all_to(&out_dir),
             TurnKind::export_all_to(&out_dir),
+            StreamChannel::export_all_to(&out_dir),
             Event::export_all_to(&out_dir),
             FileEntry::export_all_to(&out_dir),
             FileContent::export_all_to(&out_dir),

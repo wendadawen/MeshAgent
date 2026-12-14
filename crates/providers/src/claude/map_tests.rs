@@ -425,3 +425,155 @@ fn skips_incomplete_unclosed_fallback_steps_and_isolates_turns() {
         None
     );
 }
+
+#[test]
+fn rolls_back_abandoned_drafts_on_api_retry_and_abandoned_blocks() {
+    let mut parser = ClaudeTurnParser::new(None);
+    let t0 = Instant::now();
+
+    // 场景 1：思考+正文流式半截收到 system/api_retry，先撤正文再撤思考，且废流不入 inferences。
+    parser.push_at(
+        &start_msg(
+            Some("claude-sonnet"),
+            Some(json!({ "input_tokens": 1000, "output_tokens": 1 })),
+        ),
+        t0,
+    );
+    let _ = parser.push_at(
+        &json!({
+            "type": "stream_event",
+            "event": { "type": "content_block_delta", "delta": { "type": "thinking_delta", "thinking": "废思考" } }
+        }),
+        t0 + Duration::from_millis(50),
+    );
+    let _ = parser.push_at(
+        &json!({
+            "type": "stream_event",
+            "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "废正文🚀" } }
+        }),
+        t0 + Duration::from_millis(100),
+    );
+    let (retry_events, _) = parser.push_at(
+        &json!({ "type": "system", "subtype": "api_retry", "attempt": 1 }),
+        t0 + Duration::from_millis(200),
+    );
+    assert!(matches!(
+        retry_events.as_slice(),
+        [
+            DriverEvent::StreamRollback {
+                channel: mesh_protocol::StreamChannel::Text,
+                chars: 4
+            },
+            DriverEvent::StreamRollback {
+                channel: mesh_protocol::StreamChannel::Thinking,
+                chars: 3
+            }
+        ]
+    ));
+
+    // 重试降级为非流式 assistant 帧时，不得被已撤回草稿的 streamed_text 脏标记吞掉。
+    let (fallback, _) = parser.push_at(
+        &json!({
+            "type": "assistant",
+            "message": { "id": "msg_ok", "content": [{ "type": "text", "text": "重试成功" }] }
+        }),
+        t0 + Duration::from_millis(300),
+    );
+    assert!(matches!(
+        fallback.as_slice(),
+        [DriverEvent::TextDelta { text }] if text == "重试成功"
+    ));
+
+    // 同 message.id 拆块重发 assistant 与 result 回退均不得重复输出。
+    let (dup_asst, _) = parser.push_at(
+        &json!({
+            "type": "assistant",
+            "message": { "id": "msg_ok", "content": [{ "type": "text", "text": "重试成功" }] }
+        }),
+        t0 + Duration::from_millis(310),
+    );
+    assert!(dup_asst.is_empty());
+
+    // 场景 2：合成 message_stop(abandoned_blocks) 后紧跟 api_retry，只撤回一次不重复撤回。
+    parser.push_at(
+        &start_msg(Some("claude-sonnet"), None),
+        t0 + Duration::from_millis(400),
+    );
+    let _ = parser.push_at(
+        &json!({
+            "type": "stream_event",
+            "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "半截A" } }
+        }),
+        t0 + Duration::from_millis(410),
+    );
+    let (abandoned, _) = parser.push_at(
+        &json!({
+            "type": "stream_event",
+            "event": { "type": "message_stop", "abandoned_blocks": [0] }
+        }),
+        t0 + Duration::from_millis(420),
+    );
+    assert!(matches!(
+        abandoned.as_slice(),
+        [DriverEvent::StreamRollback {
+            channel: mesh_protocol::StreamChannel::Text,
+            chars: 3
+        }]
+    ));
+    let (dup_retry, _) = parser.push_at(
+        &json!({ "type": "system", "subtype": "api_retry", "attempt": 2 }),
+        t0 + Duration::from_millis(430),
+    );
+    assert!(dup_retry.is_empty());
+
+    // 场景 3：无 message_delta 的合成 message_stop 后跟 api_retry，经 unconfirmed_draft 精准撤回。
+    parser.push_at(
+        &start_msg(Some("claude-sonnet"), None),
+        t0 + Duration::from_millis(500),
+    );
+    let _ = parser.push_at(
+        &json!({
+            "type": "stream_event",
+            "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "半截B" } }
+        }),
+        t0 + Duration::from_millis(510),
+    );
+    let (stop_ev, _) = parser.push_at(&stop_msg(), t0 + Duration::from_millis(520));
+    assert!(stop_ev.is_empty());
+    let (late_retry, _) = parser.push_at(
+        &json!({ "type": "system", "subtype": "api_retry", "attempt": 3 }),
+        t0 + Duration::from_millis(530),
+    );
+    assert!(matches!(
+        late_retry.as_slice(),
+        [DriverEvent::StreamRollback {
+            channel: mesh_protocol::StreamChannel::Text,
+            chars: 3
+        }]
+    ));
+
+    // 场景 4：正常流（无 message_delta，直接 message_stop -> result）不得误撤回。
+    parser.push_at(
+        &start_msg(Some("claude-sonnet"), None),
+        t0 + Duration::from_millis(600),
+    );
+    let _ = parser.push_at(
+        &json!({
+            "type": "stream_event",
+            "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "正常收尾" } }
+        }),
+        t0 + Duration::from_millis(610),
+    );
+    assert!(
+        parser
+            .push_at(&stop_msg(), t0 + Duration::from_millis(620))
+            .0
+            .is_empty()
+    );
+    let (res_ev, finish) = parser.push_at(
+        &json!({ "type": "result", "result": "正常收尾" }),
+        t0 + Duration::from_millis(630),
+    );
+    assert!(res_ev.is_empty());
+    assert!(matches!(finish, Some((true, None, _))));
+}

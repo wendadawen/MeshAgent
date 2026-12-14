@@ -16,6 +16,7 @@ use crate::codex::map::{
     is_valid_codex_server_key, is_valid_env_key, map_agent_message_completed, map_notification,
     parse_approval_request, parse_turn_completed, parse_user_question,
 };
+use crate::codex::stream::CodexTurnStream;
 use crate::codex::usage::CodexUsageTracker;
 use crate::process::utf8_path;
 use crate::session_kit::{
@@ -55,45 +56,6 @@ impl LiveProcess for LiveCodex {
 
     async fn shutdown(&self) {
         self.rpc.shutdown().await;
-    }
-}
-
-/// 单轮助手正文流式去重状态（归属 `CodexState`，随 `finish_turn` 统一复位，杜绝打断跨轮残留）。
-#[derive(Default)]
-pub(super) struct CodexTurnStream {
-    streamed_item_ids: HashSet<String>,
-    streamed_any_delta: bool,
-    saw_item_id: bool,
-}
-
-impl CodexTurnStream {
-    pub(super) fn reset(&mut self) {
-        self.streamed_item_ids.clear();
-        self.streamed_any_delta = false;
-        self.saw_item_id = false;
-    }
-
-    fn record_delta(&mut self, params: &Value) {
-        self.streamed_any_delta = true;
-        if let Some(item_id) = params
-            .get("itemId")
-            .or_else(|| params.get("item_id"))
-            .and_then(Value::as_str)
-        {
-            self.saw_item_id = true;
-            self.streamed_item_ids.insert(item_id.to_owned());
-        }
-    }
-
-    fn consume_completed(&mut self, params: &Value) -> bool {
-        let item_id = params
-            .get("item")
-            .and_then(|i| i.get("id"))
-            .and_then(Value::as_str);
-        match item_id {
-            Some(id) if self.saw_item_id => self.streamed_item_ids.remove(id),
-            _ => self.streamed_any_delta,
-        }
     }
 }
 
@@ -398,21 +360,47 @@ async fn pump_inbound(
                     }
                     continue;
                 }
-                if method == "item/agentMessage/delta" {
-                    state.turn_stream.lock().await.record_delta(&params);
-                }
-                if method == "item/completed" {
-                    let already_streamed =
-                        state.turn_stream.lock().await.consume_completed(&params);
-                    for event in map_agent_message_completed(&params, already_streamed) {
+                let stream_events = state
+                    .turn_stream
+                    .lock()
+                    .await
+                    .handle_stream_notification(&method, &params);
+                if let Some(events) = stream_events {
+                    for event in events {
                         let _ = state.events.send(event);
                     }
+                    continue;
+                }
+                if method == "item/started" {
+                    let (rollbacks, allow_tool) =
+                        state.turn_stream.lock().await.on_item_started(&params);
+                    for event in rollbacks {
+                        let _ = state.events.send(event);
+                    }
+                    if allow_tool {
+                        for event in map_notification(&method, &params) {
+                            if matches!(event, DriverEvent::ToolStarted { .. }) {
+                                rpc.observe_tool_start().await;
+                            }
+                            let _ = state.events.send(event);
+                        }
+                    }
+                    continue;
+                }
+                if method == "item/completed" {
+                    let (skip_msg, already_streamed) =
+                        state.turn_stream.lock().await.on_item_completed(&params);
+                    if !skip_msg {
+                        for event in map_agent_message_completed(&params, already_streamed) {
+                            let _ = state.events.send(event);
+                        }
+                    }
+                    for event in map_notification(&method, &params) {
+                        let _ = state.events.send(event);
+                    }
+                    continue;
                 }
                 for event in map_notification(&method, &params) {
-                    if method == "item/started" && matches!(event, DriverEvent::ToolStarted { .. })
-                    {
-                        rpc.observe_tool_start().await;
-                    }
                     let _ = state.events.send(event);
                 }
             }
@@ -566,19 +554,20 @@ mod tests {
             compacting: AtomicBool::new(false),
         };
         state.flags.set_active_for_test(true);
-        state
-            .turn_stream
-            .lock()
-            .await
-            .record_delta(&json!({ "itemId": "m1", "delta": "hi" }));
+        let _ = state.turn_stream.lock().await.on_delta(
+            mesh_protocol::StreamChannel::Text,
+            &json!({ "itemId": "m1" }),
+            "hi".into(),
+        );
         // 模拟 interrupt 直接调 finish_turn（未收到 turn/completed）。
         state.finish_turn(false, true, None).await;
         // 下一轮非流式 item/completed 不得被上一轮残留状态误判为已流式输出。
-        let already = state
+        let (skip, already) = state
             .turn_stream
             .lock()
             .await
-            .consume_completed(&json!({ "item": { "id": "m1" } }));
+            .on_item_completed(&json!({ "item": { "type": "agentMessage", "id": "m1" } }));
+        assert!(!skip);
         assert!(!already);
     }
 }

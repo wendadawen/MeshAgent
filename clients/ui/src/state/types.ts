@@ -52,6 +52,7 @@ export type {
   SessionProcessInfo,
   SessionStats,
   SessionStatus,
+  StreamChannel,
   TurnUsage,
   WebBrowserInfo,
   WebCdpInputEvent,
@@ -131,6 +132,12 @@ export type OrphanDecision =
   | { kind: "question"; answer: string; by: DecisionActor; resolvedAt: number }
   | { kind: "escalated" };
 
+/** 跨页切分在废稿与流式回滚事件之间时暂存的未抵消字符数，向上翻页缝合时从较早页尾部扣减。 */
+export interface PendingRollback {
+  text: number;
+  think: number;
+}
+
 export interface TurnEntry {
   turnId?: string;
   /** 只有收到 turn_started 才有明确起点，不能把前一页的快照并入新轮次。 */
@@ -162,6 +169,8 @@ export interface TurnEntry {
   timing?: TurnTimingData;
   /** 跨页切分在请求与裁决之间时暂存的孤立审批/提问终态，等待向上翻页缝合。 */
   orphanDecisions?: Record<string, OrphanDecision>;
+  /** 跨页切分导致的未抵消流式草稿回滚字符数，等待向上翻页从较早页尾部抵消。 */
+  pendingRollback?: PendingRollback;
 }
 
 export interface SwitchNoteMeta {

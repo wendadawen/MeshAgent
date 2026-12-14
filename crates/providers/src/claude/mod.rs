@@ -5,6 +5,7 @@ mod control;
 mod map;
 mod quota;
 mod session;
+mod stream;
 
 use std::path::PathBuf;
 use std::sync::Arc;

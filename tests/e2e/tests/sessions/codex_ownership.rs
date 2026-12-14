@@ -9,7 +9,7 @@ const CLI: &str = r#"#!/usr/bin/env node
 if (!process.argv.includes('app-server')) process.exit(0);
 const send = frame => console.log(JSON.stringify({jsonrpc:'2.0',...frame}));
 const note = (method, params) => send({method, params});
-const delta = (threadId,turnId,delta) => note('item/agentMessage/delta',{threadId,turnId,itemId:'msg',delta});
+const delta = (threadId,turnId,delta,itemId='msg') => note('item/agentMessage/delta',{threadId,turnId,itemId,delta});
 const finish = (threadId,id) => note('turn/completed',{threadId,turn:{id,status:'completed'}});
 let approvals = 0, resumed = false;
 require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
@@ -17,7 +17,15 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
   if (!method) {
     if (!error) process.exit(25); // 其他线程不能获得自动放行。
     if (++approvals === 2) {
-      delta('main','current','主任务完成');
+      note('item/started',{threadId:'main',turnId:'current',item:{type:'agentMessage',id:'msg-retry-1'}});
+      delta('main','current','断流废稿⭐🚀'.repeat(200),'msg-retry-1');
+      note('error',{threadId:'main','turnId':'current',willRetry:true,error:{message:'stream eof'}});
+      note('item/started',{threadId:'main',turnId:'current',item:{type:'agentMessage',id:'msg-retry-2'}});
+      delta('main','current','短废稿','msg-retry-2');
+      note('error',{threadId:'main',turnId:'current',willRetry:true,error:{message:'stream eof 2'}});
+      note('item/started',{threadId:'main',turnId:'current',item:{type:'agentMessage',id:'msg-final'}});
+      delta('main','current','主任务完成','msg-final');
+      note('item/completed',{threadId:'main',turnId:'current',item:{type:'agentMessage',id:'msg-final',text:'主任务完成'}});
       finish('main','current');
     }
     return;
@@ -54,7 +62,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
   delta('main','previous','上一轮迟到的正文');
   finish('main','previous');
   ok({turn:{id:'current'}});
-  delta('main','current','主任务进行中。');
+  note('item/started',{threadId:'main',turnId:'current',item:{type:'agentMessage',id:'msg-intro'}});
+  delta('main','current','主任务进行中。','msg-intro');
+  note('error',{threadId:'worker-1',turnId:'sub-1',willRetry:true,error:{message:'foreign retry'}});
+  note('item/completed',{threadId:'main',turnId:'current',item:{type:'agentMessage',id:'msg-intro',text:'主任务进行中。'}});
   const spawn={type:'collabAgentToolCall',id:'spawn-1',tool:'spawnAgent',status:'completed',senderThreadId:'main',
     receiverThreadIds:['worker-1'],model:'worker-model',prompt:'核对测试\n不应显示的完整内部指令',
     agentsStates:{'worker-1':{status:'running',message:'内部草稿'}}};
@@ -118,6 +129,16 @@ async fn worker_completion_does_not_end_parent_turn() -> Result<(), Box<dyn std:
     send_text(&pool, "hub", &sid, text, false).await?;
     let events = collect_own_turn(&mut rx, &sid, text, EVENT_TIMEOUT).await?;
     assert_eq!(joined_text(&events), "主任务进行中。主任务完成");
+    assert!(
+        events.iter().any(|e| matches!(
+            e.event,
+            Event::StreamRollback {
+                channel: mesh_protocol::StreamChannel::Text,
+                chars
+            } if chars > 0
+        )),
+        "超阈值已落盘废稿必须触发真实 StreamRollback 事件"
+    );
     ensure_finished_ok(&events, &sid)?;
     let raw = serde_json::to_string(&events)?;
     for private in [

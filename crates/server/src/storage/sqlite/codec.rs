@@ -134,6 +134,7 @@ pub(super) fn event_type_name(event: &Event) -> Option<&'static str> {
         Event::TurnStarted { .. } => "turn_started",
         Event::TextDelta { .. } => "text_delta",
         Event::ThinkingDelta { .. } => "thinking_delta",
+        Event::StreamRollback { .. } => "stream_rollback",
         Event::ToolStarted { .. } => "tool_started",
         Event::ToolFinished { .. } => "tool_finished",
         Event::ApprovalRequested { .. } => "approval_requested",

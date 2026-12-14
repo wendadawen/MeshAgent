@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use mesh_protocol::{CollabChild, CollabTurn, CollabTurnStatus, Event, EventEnvelope, Session};
+use mesh_protocol::{
+    CollabChild, CollabTurn, CollabTurnStatus, Event, EventEnvelope, Session, StreamChannel,
+};
 
 use crate::sessions::SessionError;
 use crate::sessions::collab::live::strip_collab_turn_payload;
@@ -57,6 +59,11 @@ impl TailTextBuf {
             }
             self.chars.push_back(ch);
         }
+    }
+
+    fn rollback_chars(&mut self, count: usize) {
+        let drop_n = count.min(self.chars.len());
+        self.chars.truncate(self.chars.len().saturating_sub(drop_n));
     }
 
     fn into_string(self) -> (String, bool) {
@@ -294,11 +301,14 @@ impl SessionManager {
                         finished = true;
                         break;
                     }
-                    TurnBoundary::Continue => {
-                        if let Event::TextDelta { text } = env.event {
-                            buf.push_str(&text);
-                        }
-                    }
+                    TurnBoundary::Continue => match env.event {
+                        Event::TextDelta { text } => buf.push_str(&text),
+                        Event::StreamRollback {
+                            channel: StreamChannel::Text,
+                            chars,
+                        } => buf.rollback_chars(usize::try_from(chars).unwrap_or(usize::MAX)),
+                        _ => {}
+                    },
                 }
             }
             if finished || page_len < COLLAB_EVENT_PAGE_LIMIT as usize {
@@ -336,5 +346,22 @@ fn readable_start(turn: &CollabTurn) -> Option<u64> {
         Some(end) if end >= start => Some(start),
         None if turn.status == CollabTurnStatus::Running => Some(start),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_text_buf_rolls_back_aborted_draft_preserving_committed_prefix() {
+        let mut buf = TailTextBuf::new(64);
+        buf.push_str("已提交前缀。");
+        buf.push_str("烂尾草稿⭐🚀");
+        buf.rollback_chars(6);
+        buf.push_str("正式结果");
+        let (text, truncated) = buf.into_string();
+        assert_eq!(text, "已提交前缀。正式结果");
+        assert!(!truncated);
     }
 }

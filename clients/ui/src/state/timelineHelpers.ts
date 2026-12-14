@@ -9,7 +9,14 @@ import {
   mergeTurnTiming,
   type TimeRange,
 } from "./timing";
-import type { ApprovalPart, ContextPoint, Part, Timeline, TurnEntry } from "./types";
+import type {
+  ApprovalPart,
+  ContextPoint,
+  Part,
+  PendingRollback,
+  Timeline,
+  TurnEntry,
+} from "./types";
 
 /** 单会话内存中保留的最大上下文采样点数，避免极长会话无限增长。 */
 const MAX_CONTEXT_POINTS = 200;
@@ -144,8 +151,107 @@ export function mergeContextHistory(
   return out;
 }
 
+/** 按 Unicode 标量值从字符串尾部精准裁掉最多 `count` 个字符（正确处理 UTF-16 代理对 emoji）。 */
+export function trimTrailingChars(text: string, count: number): { text: string; trimmed: number } {
+  if (count <= 0 || text.length === 0) return { text, trimmed: 0 };
+  let end = text.length;
+  let trimmed = 0;
+  while (end > 0 && trimmed < count) {
+    const code = text.charCodeAt(end - 1);
+    if (
+      code >= 0xdc00 &&
+      code <= 0xdfff &&
+      end >= 2 &&
+      text.charCodeAt(end - 2) >= 0xd800 &&
+      text.charCodeAt(end - 2) <= 0xdbff
+    ) {
+      end -= 2;
+    } else {
+      end -= 1;
+    }
+    trimmed += 1;
+  }
+  return { text: end === text.length ? text : text.slice(0, end), trimmed };
+}
+
+/** 从回合末尾回滚指定通道的未落定草稿，遇工具或其它通道边界立即停止，不越界误删已提交内容。 */
+export function rollbackParts(
+  parts: Part[],
+  kind: "text" | "think",
+  chars: number,
+): { parts: Part[]; remaining: number } {
+  if (chars <= 0 || parts.length === 0) return { parts, remaining: Math.max(0, chars) };
+  let remaining = chars;
+  const next = parts.slice();
+  while (remaining > 0 && next.length > 0) {
+    const last = next[next.length - 1];
+    if (!last || last.kind !== kind) break;
+    const { text, trimmed } = trimTrailingChars(last.text, remaining);
+    remaining -= trimmed;
+    if (text.length === 0) next.pop();
+    else next[next.length - 1] = { ...last, text };
+  }
+  return { parts: next, remaining };
+}
+
+/** 按 `call_id` 幂等插入或原地更新工具调用卡片，防止底层 CLI 刷新参数重复推送双卡片。 */
+export function upsertToolStarted(
+  parts: Part[],
+  callId: string,
+  name: string,
+  inputSummary: string,
+  ts: number,
+): Part[] {
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    const p = parts[i];
+    if (p && p.kind === "tool" && p.id === callId) {
+      const next = parts.slice();
+      next[i] = {
+        ...p,
+        name: name || p.name,
+        input: inputSummary.trim() ? inputSummary : p.input,
+      };
+      return next;
+    }
+  }
+  return [
+    ...parts,
+    {
+      kind: "tool",
+      id: callId,
+      name,
+      input: inputSummary,
+      output: null,
+      ok: null,
+      startedAt: ts,
+      durationMs: null,
+    },
+  ];
+}
+
 /** 缝合跨页切分的同一回合：保留较早页前置片段，并用较新页终态覆盖同名工具/审批/提问。 */
 export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
+  // 若较新页首部存在跨页结转的流式回滚债务，先按「先正文后思考」顺序从较早页尾部扣减。
+  let olderParts = older.parts;
+  let carriedText = older.pendingRollback?.text ?? 0;
+  let carriedThink = older.pendingRollback?.think ?? 0;
+  if (newer.pendingRollback) {
+    if (newer.pendingRollback.text > 0) {
+      const res = rollbackParts(olderParts, "text", newer.pendingRollback.text);
+      olderParts = res.parts;
+      if (!older.hasStart && res.parts.length === 0) carriedText += res.remaining;
+    }
+    if (newer.pendingRollback.think > 0) {
+      const res = rollbackParts(olderParts, "think", newer.pendingRollback.think);
+      olderParts = res.parts;
+      if (!older.hasStart && res.parts.length === 0) carriedThink += res.remaining;
+    }
+  }
+  const nextRollback: PendingRollback | undefined =
+    !older.hasStart && (carriedText > 0 || carriedThink > 0)
+      ? { text: carriedText, think: carriedThink }
+      : undefined;
+
   const newerById = new Map<string, Part>();
   for (const part of newer.parts) {
     if (part.kind === "tool" || part.kind === "approval" || part.kind === "question") {
@@ -156,7 +262,7 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
   const consumed = new Set<string>();
   const orphans = newer.orphanDecisions ?? {};
   const remainingOrphans = { ...orphans };
-  for (const part of older.parts) {
+  for (const part of olderParts) {
     if (part.kind === "tool" || part.kind === "approval" || part.kind === "question") {
       const replacement = newerById.get(part.id);
       if (replacement) {
@@ -230,6 +336,7 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
     parts: merged,
     ...mergedTiming,
     orphanDecisions: Object.keys(remainingOrphans).length > 0 ? remainingOrphans : undefined,
+    pendingRollback: nextRollback,
   };
 }
 

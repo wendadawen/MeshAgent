@@ -64,15 +64,23 @@ impl AcpAdapter for CursorAdapter {
     fn terminal_error(&self, chunk: &str) -> Option<ErrorCode> {
         // Cursor ACP 的异常处理会独立发送两个换行开头的错误帧，随后照常返回 end_turn。
         // 只接受完整的单行异常帧，不在普通正文或工具输出中搜索错误关键词。
-        let reason = chunk.strip_prefix("\n\nError: RetriableError: ")?;
-        if reason.is_empty() || reason.contains(['\n', '\r']) {
-            return None;
+        if let Some(reason) = chunk.strip_prefix("\n\nError: RetriableError: ") {
+            if reason.is_empty() || reason.contains(['\n', '\r']) {
+                return None;
+            }
+            return Some(if reason.starts_with("Connection ") {
+                ErrorCode::AgentConnection
+            } else {
+                ErrorCode::TurnFailed
+            });
         }
-        Some(if reason.starts_with("Connection ") {
-            ErrorCode::AgentConnection
-        } else {
-            ErrorCode::TurnFailed
-        })
+        if let Some(reason) = chunk.strip_prefix("\n\nError: [unauthenticated] ")
+            && !reason.is_empty()
+            && !reason.contains(['\n', '\r'])
+        {
+            return Some(ErrorCode::TurnFailed);
+        }
+        None
     }
 }
 
@@ -270,5 +278,23 @@ mod tests {
             grok.and_then(|m| m.default_context_tier.as_deref()),
             Some("256k")
         );
+    }
+
+    #[test]
+    fn terminal_error_classifies_cursor_retriable_and_unauthenticated_frames() {
+        let adapter = CursorAdapter;
+        assert_eq!(
+            adapter.terminal_error("\n\nError: RetriableError: Connection stalled"),
+            Some(ErrorCode::AgentConnection)
+        );
+        assert_eq!(
+            adapter.terminal_error("\n\nError: RetriableError: upstream 500"),
+            Some(ErrorCode::TurnFailed)
+        );
+        assert_eq!(
+            adapter.terminal_error("\n\nError: [unauthenticated] token expired"),
+            Some(ErrorCode::TurnFailed)
+        );
+        assert_eq!(adapter.terminal_error("Error: normal text"), None);
     }
 }

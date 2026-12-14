@@ -2,7 +2,7 @@
 //! 从本会话持久化事件流中提取最后一次成功/打断/切换之后的未确认请求与已执行工具结果，
 //! 拼入本轮发送给底层驱动的输入中，不跨会话、不跨 Agent，也不落盘修改原始用户消息。
 
-use mesh_protocol::{ErrorCode, Event};
+use mesh_protocol::{ErrorCode, Event, EventEnvelope, StreamChannel};
 
 use crate::sessions::engine::Engine;
 
@@ -19,6 +19,12 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &text[..end]
+}
+
+fn truncate_to_chars(buf: &mut String, max_chars: usize) {
+    if let Some((idx, _)) = buf.char_indices().nth(max_chars) {
+        buf.truncate(idx);
+    }
 }
 
 fn push_bounded(buf: &mut String, line: &str) {
@@ -98,26 +104,48 @@ pub(super) async fn recover_disconnected_turn(
         return latest_text.to_owned();
     }
 
+    let body = render_disconnected_tail(tail);
+    if body.is_empty() {
+        return latest_text.to_owned();
+    }
+
+    format!(
+        "[本会话上一轮因连接或进程异常未完成，以下为仅限本会话的未确认请求与已产生记录；已完成操作请勿重复执行]\n{body}\n\n[用户最新消息]\n{latest_text}"
+    )
+}
+
+fn render_disconnected_tail(tail: &[EventEnvelope]) -> String {
     let mut body = String::new();
     let mut partial_reply = String::new();
-    let flush_reply = |body: &mut String, reply: &mut String| {
+    let mut partial_total_chars = 0usize;
+    let flush_reply = |body: &mut String, reply: &mut String, total_chars: &mut usize| {
         let trimmed = reply.trim();
         if !trimmed.is_empty() {
             push_bounded(body, &format!("[已输出部分回复]\n{trimmed}"));
         }
         reply.clear();
+        *total_chars = 0;
     };
 
     for env in tail {
         match &env.event {
             Event::TextDelta { text } => {
+                partial_total_chars = partial_total_chars.saturating_add(text.chars().count());
                 if partial_reply.len() < MAX_RECOVERY_BYTES / 2 {
                     let room = (MAX_RECOVERY_BYTES / 2).saturating_sub(partial_reply.len());
                     partial_reply.push_str(truncate_utf8(text, room));
                 }
             }
+            Event::StreamRollback {
+                channel: StreamChannel::Text,
+                chars,
+            } => {
+                let drop_chars = usize::try_from(*chars).unwrap_or(usize::MAX);
+                partial_total_chars = partial_total_chars.saturating_sub(drop_chars);
+                truncate_to_chars(&mut partial_reply, partial_total_chars);
+            }
             Event::UserMessage { text, .. } | Event::UserSteered { text, .. } => {
-                flush_reply(&mut body, &mut partial_reply);
+                flush_reply(&mut body, &mut partial_reply, &mut partial_total_chars);
                 if !text.trim().is_empty() {
                     push_bounded(&mut body, &format!("[用户未完成请求]\n{text}"));
                 }
@@ -127,7 +155,7 @@ pub(super) async fn recover_disconnected_turn(
                 input_summary,
                 ..
             } => {
-                flush_reply(&mut body, &mut partial_reply);
+                flush_reply(&mut body, &mut partial_reply, &mut partial_total_chars);
                 push_bounded(
                     &mut body,
                     &format!("[已调用工具] {name}: {}", truncate_utf8(input_summary, 256)),
@@ -136,7 +164,7 @@ pub(super) async fn recover_disconnected_turn(
             Event::ToolFinished {
                 ok, output_summary, ..
             } => {
-                flush_reply(&mut body, &mut partial_reply);
+                flush_reply(&mut body, &mut partial_reply, &mut partial_total_chars);
                 let status = if *ok { "成功" } else { "失败" };
                 let out = truncate_utf8(output_summary.trim(), MAX_TOOL_OUTPUT_BYTES);
                 if !out.is_empty() {
@@ -146,13 +174,61 @@ pub(super) async fn recover_disconnected_turn(
             _ => {}
         }
     }
-    flush_reply(&mut body, &mut partial_reply);
+    flush_reply(&mut body, &mut partial_reply, &mut partial_total_chars);
+    body
+}
 
-    if body.is_empty() {
-        return latest_text.to_owned();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(seq: u64, event: Event) -> EventEnvelope {
+        EventEnvelope {
+            seq,
+            ts: seq as i64 * 1000,
+            session_id: Some("s1".into()),
+            event,
+        }
     }
 
-    format!(
-        "[本会话上一轮因连接或进程异常未完成，以下为仅限本会话的未确认请求与已产生记录；已完成操作请勿重复执行]\n{body}\n\n[用户最新消息]\n{latest_text}"
-    )
+    #[test]
+    fn disconnected_tail_drops_rolled_back_draft_and_keeps_committed_and_retried_text() {
+        let tail = vec![
+            env(
+                1,
+                Event::UserMessage {
+                    text: "查一下日志".into(),
+                    images: vec![],
+                },
+            ),
+            env(
+                2,
+                Event::TextDelta {
+                    text: "先查一下。".into(),
+                },
+            ),
+            env(
+                3,
+                Event::TextDelta {
+                    text: "废稿⭐🚀".into(),
+                },
+            ),
+            env(
+                4,
+                Event::StreamRollback {
+                    channel: StreamChannel::Text,
+                    chars: 4,
+                },
+            ),
+            env(
+                5,
+                Event::TextDelta {
+                    text: "重试正文".into(),
+                },
+            ),
+        ];
+        let rendered = render_disconnected_tail(&tail);
+        assert!(rendered.contains("先查一下。重试正文"));
+        assert!(!rendered.contains("废稿"));
+    }
 }

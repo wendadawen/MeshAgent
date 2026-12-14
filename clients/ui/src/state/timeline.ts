@@ -10,8 +10,10 @@ import {
   mergeSplitTurn,
   pushContextPoint,
   reconcilePending,
+  rollbackParts,
   upsertApprovalPart,
   upsertQuestionPart,
+  upsertToolStarted,
 } from "./timelineHelpers";
 export { reconcilePending };
 import { EMPTY_TIMING, markPreBlocked, recordStreamTiming } from "./timing";
@@ -180,24 +182,38 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       return withOpenStream(t, env, "think", ev.text);
     case "text_delta":
       return withOpenStream(t, env, "text", ev.text);
+    case "stream_rollback":
+      return withOpenTurn(t, env, (turn) => {
+        const kind = ev.channel === "thinking" ? "think" : "text";
+        const { parts, remaining } = rollbackParts(turn.parts, kind, ev.chars);
+        const carry = !turn.hasStart && remaining > 0 && parts.length === 0;
+        const prevDebt = turn.pendingRollback;
+        const pendingRollback = carry
+          ? {
+              text: (prevDebt?.text ?? 0) + (kind === "text" ? remaining : 0),
+              think: (prevDebt?.think ?? 0) + (kind === "think" ? remaining : 0),
+            }
+          : prevDebt;
+        const resetTiming = parts.length === 0;
+        return {
+          ...turn,
+          parts,
+          pendingRollback,
+          lastStreamAt: null,
+          streamSamples: [],
+          genMs: resetTiming ? 0 : turn.genMs,
+          genEstTokens: resetTiming ? 0 : turn.genEstTokens,
+          timing: resetTiming
+            ? { ...EMPTY_TIMING, preBlocked: turn.timing?.preBlocked ?? false }
+            : turn.timing,
+        };
+      });
     case "tool_started":
       return withOpenTurn(t, env, (turn) => ({
         ...turn,
         lastStreamAt: null,
         timing: markPreBlocked(turn.timing),
-        parts: [
-          ...turn.parts,
-          {
-            kind: "tool",
-            id: ev.call_id,
-            name: ev.name,
-            input: ev.input_summary,
-            output: null,
-            ok: null,
-            startedAt: env.ts,
-            durationMs: null,
-          },
-        ],
+        parts: upsertToolStarted(turn.parts, ev.call_id, ev.name, ev.input_summary, env.ts),
       }));
     case "tool_finished":
       return withOpenTurn(t, env, (turn) => {

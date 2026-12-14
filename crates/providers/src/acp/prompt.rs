@@ -74,16 +74,24 @@ impl ActivePrompt {
                         .and_then(|r| r.get("questions"))
                         .and_then(Value::as_array)
                         .cloned();
-                    self.pending_asks.insert(
-                        id.to_owned(),
-                        PendingAsk {
+                    self.pending_asks
+                        .entry(id.to_owned())
+                        .and_modify(|ask| {
+                            if ask.raw_questions.is_none() {
+                                ask.raw_questions = raw_questions.clone();
+                            }
+                        })
+                        .or_insert(PendingAsk {
                             raw_questions,
                             text: String::new(),
-                        },
-                    );
+                        });
                 } else if first {
                     // 只认首次 tool_call，终态回填的 ToolStarted 不代表刚启动。
                     self.rpc.observe_tool_start().await;
+                }
+                // 同一 toolCallId 重复下发 tool_call（如参数刷新）不重复发 ToolStarted 卡片。
+                if !first {
+                    return;
                 }
             }
             (Some("tool_call_update"), id)
@@ -186,4 +194,65 @@ fn is_ask_question_tool(update: &Value) -> bool {
         .and_then(|r| r.get("questions"))
         .and_then(Value::as_array)
         .is_some_and(|arr| !arr.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use async_trait::async_trait;
+    use mesh_protocol::{ProviderInfo, ProviderKind};
+    use serde_json::json;
+
+    use super::*;
+    use crate::acp::models::AcpModel;
+    use crate::session_kit::unavailable_provider_info;
+    use crate::stdio::ndjson::NdjsonChannel;
+    use crate::traits::ProviderError;
+
+    struct DummyAdapter;
+
+    #[async_trait]
+    impl AcpAdapter for DummyAdapter {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Cursor
+        }
+        async fn probe(&self) -> (ProviderInfo, Vec<AcpModel>) {
+            (
+                unavailable_provider_info(ProviderKind::Cursor, "Dummy", "ACP"),
+                Vec::new(),
+            )
+        }
+        fn launch_command(&self) -> Result<(PathBuf, Vec<String>), ProviderError> {
+            Err(ProviderError::Unavailable("dummy".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn deduplicates_repeated_tool_call_notifications_for_same_id() {
+        let (client_io, _server_io) = tokio::io::duplex(1024);
+        let (cr, cw) = tokio::io::split(client_io);
+        let (ch, raw_rx) = NdjsonChannel::from_streams(cw, cr);
+        let (rpc, _inbound_rx) = JsonRpcClient::new(ch, raw_rx);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut prompt = ActivePrompt::new(Arc::new(rpc), "s1".into(), tx);
+        let call = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-1",
+                "kind": "execute",
+                "title": "cargo test"
+            }
+        });
+        prompt.update(&DummyAdapter, &call).await;
+        prompt.update(&DummyAdapter, &call).await;
+        let first = rx.try_recv().ok();
+        let second = rx.try_recv().ok();
+        assert!(matches!(
+            first,
+            Some(DriverEvent::ToolStarted { call_id, .. }) if call_id == "call-1"
+        ));
+        assert!(second.is_none());
+    }
 }

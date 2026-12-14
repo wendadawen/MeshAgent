@@ -430,8 +430,20 @@ pub async fn wait_turn_started(
 pub fn joined_text(events: &[EventEnvelope]) -> String {
     let mut text = String::new();
     for env in events {
-        if let Event::TextDelta { text: delta } = &env.event {
-            text.push_str(delta);
+        match &env.event {
+            Event::TextDelta { text: delta } => text.push_str(delta),
+            Event::StreamRollback {
+                channel: mesh_protocol::StreamChannel::Text,
+                chars,
+            } => {
+                let count = usize::try_from(*chars).unwrap_or(usize::MAX);
+                let mut cut = text.len();
+                for (idx, _) in text.char_indices().rev().take(count) {
+                    cut = idx;
+                }
+                text.truncate(cut);
+            }
+            _ => {}
         }
     }
     text

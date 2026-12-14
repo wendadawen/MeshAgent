@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_protocol::{ContextResetKind, ErrorCode, ErrorPayload, Event, TurnUsage};
+use mesh_protocol::{ContextResetKind, ErrorCode, ErrorPayload, Event, StreamChannel, TurnUsage};
 use mesh_providers::DriverEvent;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -21,15 +21,9 @@ const DELTA_FLUSH_WINDOW: Duration = Duration::from_millis(45);
 /// 单批增量达到上限立即落盘，避免大块输出积压。
 const DELTA_FLUSH_BYTES: usize = 2048;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DeltaKind {
-    Text,
-    Thinking,
-}
-
 #[derive(Default)]
 struct DeltaBatch {
-    kind: Option<DeltaKind>,
+    kind: Option<StreamChannel>,
     buf: String,
     deadline: Option<Instant>,
 }
@@ -47,18 +41,45 @@ impl DeltaBatch {
             return None;
         }
         Some(match kind {
-            DeltaKind::Text => Event::TextDelta { text },
-            DeltaKind::Thinking => Event::ThinkingDelta { text },
+            StreamChannel::Text => Event::TextDelta { text },
+            StreamChannel::Thinking => Event::ThinkingDelta { text },
         })
     }
 
-    fn push(&mut self, kind: DeltaKind, text: &str) {
+    fn push(&mut self, kind: StreamChannel, text: &str) {
         if self.kind.is_none() {
             self.kind = Some(kind);
             self.deadline = Some(Instant::now() + DELTA_FLUSH_WINDOW);
         }
         self.buf.push_str(text);
     }
+
+    /// 优先从尚未落盘的同通道内存缓冲末尾抵消回滚字数，返回仍需发事件撤回的剩余字数。
+    fn rollback(&mut self, channel: StreamChannel, chars: usize) -> usize {
+        if chars == 0 || self.kind != Some(channel) || self.buf.is_empty() {
+            return chars;
+        }
+        let trimmed = trim_trailing_chars(&mut self.buf, chars);
+        if self.buf.is_empty() {
+            self.kind = None;
+            self.deadline = None;
+        }
+        chars.saturating_sub(trimmed)
+    }
+}
+
+fn trim_trailing_chars(buf: &mut String, count: usize) -> usize {
+    let mut trimmed = 0;
+    let mut cut = buf.len();
+    for (idx, _) in buf.char_indices().rev() {
+        if trimmed == count {
+            break;
+        }
+        cut = idx;
+        trimmed += 1;
+    }
+    buf.truncate(cut);
+    trimmed
 }
 
 /// 持续消费单个活跃驱动会话的事件流，直到驱动关闭。
@@ -98,6 +119,27 @@ pub(super) async fn run_pump(
                     }
                     continue;
                 }
+                if let DriverEvent::StreamRollback { channel, chars } = event {
+                    let remaining = batch.rollback(channel, chars);
+                    if remaining == 0 {
+                        continue;
+                    }
+                    if !flush_batch(&engine, &live, &mut batch, generation).await {
+                        return;
+                    }
+                    let _action = live.action.lock().await;
+                    if live.inner.lock().await.driver_gen != generation {
+                        return;
+                    }
+                    let rollback = DriverEvent::StreamRollback {
+                        channel,
+                        chars: remaining,
+                    };
+                    if let Err(err) = handle_event(&engine, &live, rollback).await {
+                        tracing::warn!("处理驱动流回滚事件失败: {err}");
+                    }
+                    continue;
+                }
                 if !flush_batch(&engine, &live, &mut batch, generation).await {
                     return;
                 }
@@ -117,10 +159,10 @@ pub(super) async fn run_pump(
     }
 }
 
-fn as_delta(event: &DriverEvent) -> Option<(DeltaKind, &str)> {
+fn as_delta(event: &DriverEvent) -> Option<(StreamChannel, &str)> {
     match event {
-        DriverEvent::TextDelta { text } => Some((DeltaKind::Text, text.as_str())),
-        DriverEvent::ThinkingDelta { text } => Some((DeltaKind::Thinking, text.as_str())),
+        DriverEvent::TextDelta { text } => Some((StreamChannel::Text, text.as_str())),
+        DriverEvent::ThinkingDelta { text } => Some((StreamChannel::Thinking, text.as_str())),
         _ => None,
     }
 }
@@ -180,6 +222,20 @@ async fn handle_event(
         DriverEvent::TextDelta { text } => relay(engine, live, Event::TextDelta { text }).await,
         DriverEvent::ThinkingDelta { text } => {
             relay(engine, live, Event::ThinkingDelta { text }).await
+        }
+        DriverEvent::StreamRollback { channel, chars } => {
+            if chars == 0 {
+                return Ok(());
+            }
+            relay(
+                engine,
+                live,
+                Event::StreamRollback {
+                    channel,
+                    chars: chars as u64,
+                },
+            )
+            .await
         }
         DriverEvent::ToolStarted {
             call_id,
@@ -446,4 +502,26 @@ async fn on_driver_closed(
         launch_promoted_message(engine, live, msg, is_top_level).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delta_batch_rollback_absorbs_buffered_chars_and_preserves_other_channel() {
+        let mut batch = DeltaBatch::default();
+        batch.push(StreamChannel::Text, "前置草稿⭐🚀");
+        // 回滚 3 个字符（`稿⭐🚀`）完全在内存缓冲内吸收，无需下发事件。
+        assert_eq!(batch.rollback(StreamChannel::Text, 3), 0);
+        assert_eq!(batch.buf, "前置草");
+        // 另一通道回滚不会误伤当前通道缓冲，原样透传剩余字数。
+        assert_eq!(batch.rollback(StreamChannel::Thinking, 5), 5);
+        assert_eq!(batch.buf, "前置草");
+        // 回滚量大于当前缓冲时清空缓冲，仅返回需向已落盘历史回滚的差额。
+        assert_eq!(batch.rollback(StreamChannel::Text, 10), 7);
+        assert!(batch.is_empty());
+        assert!(batch.kind.is_none());
+        assert!(batch.deadline.is_none());
+    }
 }

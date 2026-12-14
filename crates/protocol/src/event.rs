@@ -51,6 +51,16 @@ pub enum TurnKind {
     System,
 }
 
+/// 流式增量所属通道（区分助手正文与思考过程）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamChannel {
+    /// 助手正文流（`TextDelta`）。
+    Text,
+    /// 思考过程流（`ThinkingDelta`）。
+    Thinking,
+}
+
 /// 标准化实时事件（屏蔽底层各厂商 CLI 输出差异）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -79,6 +89,12 @@ pub enum Event {
     TextDelta { text: String },
     /// 模型思考过程流式增量。
     ThinkingDelta { text: String },
+    /// 底层流式断流重试，撤回对应通道末尾尚未落定的指定字符数草稿（按 Unicode 标量值计数）。
+    StreamRollback {
+        channel: StreamChannel,
+        #[ts(type = "number")]
+        chars: u64,
+    },
     /// Agent 发起工具调用（参数原文落盘）。
     ToolStarted {
         call_id: String,
