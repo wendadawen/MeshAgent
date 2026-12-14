@@ -333,7 +333,7 @@ fn equal_paths(left: &Path, right: &Path, ignore_case: bool) -> bool {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{parse_lsof_txt_path, paths_match_executable_inner};
+    use super::{equal_paths, parse_lsof_txt_path, paths_match_executable_inner};
 
     #[test]
     fn parses_first_lsof_txt_entry_including_spaces() {
@@ -376,10 +376,23 @@ mod tests {
             &deleted, &embedded, false, false
         ));
 
-        let upper = PathBuf::from(embedded.to_string_lossy().to_uppercase());
-        if upper != embedded {
-            assert!(paths_match_executable_inner(&upper, &embedded, false, true));
-        }
+        let upper_name = dir.path().join("MESH-SERVER");
+        assert!(paths_match_executable_inner(
+            &upper_name,
+            &embedded,
+            false,
+            true
+        ));
+        assert!(equal_paths(
+            Path::new(r"\\?\C:\Program Files\MeshAgent\MESH-SERVER.EXE"),
+            Path::new(r"C:\program files\meshagent\mesh-server.exe"),
+            true
+        ));
+        assert!(!equal_paths(
+            Path::new("/tmp/MESH-SERVER"),
+            Path::new("/tmp/mesh-server"),
+            false
+        ));
         Ok(())
     }
 }
