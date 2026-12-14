@@ -18,8 +18,10 @@ pub enum ClientFrame {
     Hello {
         protocol_version: u16,
         /// 已配对 Link 的凭证；配对前仅允许发送 `RedeemPairingCode`。
+        #[serde(default)]
         token: Option<String>,
         /// 若携带，服务端握手成功后自动推送 `(since_seq, latest_seq]` 补齐断线遗漏事件。
+        #[serde(default)]
         since_seq: Option<u64>,
     },
     /// 发起一条 RPC 指令。

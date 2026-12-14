@@ -93,6 +93,7 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
             unauth_conns: Arc::new(Semaphore::new(16)),
             shutdown_rx,
             idempotency: Arc::new(IdempotencyCache::new()),
+            detached_tasks: Arc::new(DetachedTasks::default()),
         }),
     ))
 }

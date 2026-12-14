@@ -62,6 +62,47 @@ pub(crate) struct ServerMeta {
     pub log_path: String,
 }
 
+/// 跟踪脱离连接取消边界的后台写任务，确保停机时有界等待落盘与服务发现清理收敛。
+#[derive(Default)]
+pub(crate) struct DetachedTasks {
+    count: std::sync::atomic::AtomicUsize,
+    idle: Notify,
+}
+
+pub(crate) struct DetachedPermit(Arc<DetachedTasks>);
+
+impl Drop for DetachedPermit {
+    fn drop(&mut self) {
+        if self
+            .0
+            .count
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1
+        {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+impl DetachedTasks {
+    pub(crate) fn track(self: &Arc<Self>) -> DetachedPermit {
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        DetachedPermit(Arc::clone(self))
+    }
+
+    pub(crate) async fn wait_empty(&self) {
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.count.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 pub(crate) struct AppState {
     pub sessions: Arc<SessionManager>,
     pub fs: Arc<dyn FileSystem>,
@@ -87,6 +128,8 @@ pub(crate) struct AppState {
     pub shutdown_rx: watch::Receiver<bool>,
     /// 写指令幂等去重缓存。
     pub idempotency: Arc<IdempotencyCache>,
+    /// 脱钩写任务计数器，停机时有界等待收敛。
+    pub detached_tasks: Arc<DetachedTasks>,
 }
 
 impl AppState {
@@ -154,11 +197,14 @@ impl Discovery {
 struct DiscoveryFile {
     path: PathBuf,
     pid: u32,
+    done: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for DiscoveryFile {
     fn drop(&mut self) {
-        remove_discovery_if_owned(&self.path, self.pid);
+        if !self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            remove_discovery_if_owned(&self.path, self.pid);
+        }
     }
 }
 
@@ -296,13 +342,17 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         unauth_conns: Arc::new(Semaphore::new(16)),
         shutdown_rx: stop_rx.clone(),
         idempotency: Arc::new(IdempotencyCache::new()),
+        detached_tasks: Arc::new(DetachedTasks::default()),
     });
     let handle_discovery = discovery_path.clone();
+    let discovery_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let task_discovery_done = Arc::clone(&discovery_done);
     let relay_node_id = info.node_id.clone();
     tokio::spawn(async move {
         let _discovery = DiscoveryFile {
             path: discovery_path,
             pid,
+            done: task_discovery_done,
         };
         let relay_task = tokio::spawn(relay_supervisor(
             relay_rx,
@@ -312,9 +362,11 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
             stop_rx,
         ));
         accept_loop(&listener, shutdown_rx, Arc::clone(&state)).await;
-        // 先广播停机取消在途连接并封锁新子进程，再释放监听端口并并发回收中继、后台任务、浏览器与全部会话，最后删 `server.json`。
+        // 先广播停机取消在途连接并封锁新子进程，释放监听端口并有界等待已脱钩写任务，再并发回收各组件，最后删 `server.json`。
         let _ = stop_tx.send(true);
         drop(listener);
+        let _ =
+            tokio::time::timeout(Duration::from_secs(3), state.detached_tasks.wait_empty()).await;
         tokio::join!(
             async {
                 let _ = relay_task.await;
@@ -338,6 +390,7 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         shutdown_tx: Some(shutdown_tx),
         done_rx: Some(done_rx),
         discovery_path: Some(handle_discovery),
+        discovery_done,
         pid,
         data_lock: None,
     })

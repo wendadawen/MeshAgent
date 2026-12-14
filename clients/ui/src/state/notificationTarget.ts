@@ -37,7 +37,7 @@ function cleanId(value: unknown): string | undefined {
 }
 
 /** 仅提取白名单真实 ID，丢弃非法字段与额外属性（不含正文、路径或密钥）。 */
-export function normalizeNotifyTarget(raw: unknown): NotifyTarget | null {
+function normalizeNotifyTarget(raw: unknown): NotifyTarget | null {
   if (!raw || typeof raw !== "object") return null;
   const rec = raw as Record<string, unknown>;
   const hubId = cleanId(rec.hubId);

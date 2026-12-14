@@ -2,6 +2,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { checkLayerImport, createImportReader } from "./uiImports.mjs";
 
 /** 剥离 :global(...) 包装与 CSS 注释，避免把外部库全局类（如 .hljs-* / .katex-*）误判为未用本地类。 */
 function stripCssGlobalBlocks(css) {
@@ -288,10 +289,15 @@ export function checkTauriCommandContract(root, fail) {
   const tauriTs = path.join(root, "clients/ui/src/bridge/tauri.ts");
   const desktopLib = path.join(root, "clients/desktop/src-tauri/src/lib.rs");
   const mobileLib = path.join(root, "clients/mobile/src-tauri/src/lib.rs");
-  if (!fs.existsSync(tauriTs) || !fs.existsSync(desktopLib) || !fs.existsSync(mobileLib)) return;
+  for (const file of [tauriTs, desktopLib, mobileLib]) {
+    if (!fs.existsSync(file)) {
+      fail("tauri-cmd-sync", `缺少 IPC 契约文件 ${path.relative(root, file)}`);
+      return;
+    }
+  }
 
   const extractRegistered = (file) => {
-    const text = fs.readFileSync(file, "utf8");
+    const text = fs.readFileSync(file, "utf8").replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
     const m = text.match(/tauri::generate_handler!\s*\[([\s\S]*?)\]/);
     if (!m) return new Set();
     return new Set([...m[1].matchAll(/\b(mesh_[a-z0-9_]+)\b/g)].map((x) => x[1]));
@@ -301,29 +307,28 @@ export function checkTauriCommandContract(root, fail) {
   const invoked = new Set([...tsText.matchAll(/\binvoke(?:<[^>]*>)?\(\s*["'](mesh_[a-z0-9_]+)["']/g)].map((x) => x[1]));
   const desktopCmds = extractRegistered(desktopLib);
   const mobileCmds = extractRegistered(mobileLib);
-  const allRegistered = new Set([...desktopCmds, ...mobileCmds]);
-
-  for (const cmd of invoked) {
-    if (!allRegistered.has(cmd)) {
-      fail("tauri-cmd-sync", `clients/ui/src/bridge/tauri.ts 调用了双端均未注册的命令 ${cmd}`);
-    }
-  }
-  for (const [label, cmds] of [
-    ["desktop", desktopCmds],
-    ["mobile", mobileCmds],
+  // 除显式平台专属命令外，每条前端调用都必须在两个原生壳分别注册。
+  const desktopOnly = new Set([
+    "mesh_local_hub_status", "mesh_start_local_hub", "mesh_open_external", "mesh_notify",
+    "mesh_open_local_path", "mesh_open_workspace_editor", "mesh_begin_save_file",
+    "mesh_write_save_file_chunk", "mesh_finish_save_file", "mesh_abort_save_file",
+  ]);
+  const mobileOnly = new Set(["mesh_sync_notify_prefs"]);
+  for (const [label, cmds, excluded] of [
+    ["desktop", desktopCmds, mobileOnly],
+    ["mobile", mobileCmds, desktopOnly],
   ]) {
-    for (const cmd of cmds) {
-      if (!invoked.has(cmd)) {
-        fail("tauri-cmd-sync", `clients/${label} 注册了未被 tauri.ts 调用的死命令 ${cmd}`);
+    for (const cmd of invoked) {
+      if (!excluded.has(cmd) && !cmds.has(cmd)) {
+        fail("tauri-cmd-sync", `clients/${label} 缺少 tauri.ts 调用的命令 ${cmd}`);
       }
     }
-  }
-  if (desktopCmds.has("mesh_sync_notify_prefs")) {
-    fail("tauri-cmd-sync", "desktop 原生壳禁止回流空壳命令 mesh_sync_notify_prefs");
-  }
-  for (const forbidden of ["mesh_local_hub_status", "mesh_start_local_hub", "mesh_open_external", "mesh_notify"]) {
-    if (mobileCmds.has(forbidden)) {
-      fail("tauri-cmd-sync", `mobile 原生壳禁止回流桌面专属假命令 ${forbidden}`);
+    for (const cmd of cmds) {
+      if (excluded.has(cmd)) {
+        fail("tauri-cmd-sync", `clients/${label} 禁止注册另一端专属命令 ${cmd}`);
+      } else if (!invoked.has(cmd)) {
+        fail("tauri-cmd-sync", `clients/${label} 注册了未被 tauri.ts 调用的死命令 ${cmd}`);
+      }
     }
   }
 }
@@ -373,6 +378,7 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
   }
 
   // TS/TSX 依赖方向、类型安全、CSS Modules 双向核对与 Zustand selector 稳定性检查。
+  const readImports = createImportReader(root);
   const tsFiles = walkFiles(uiSrc, (f) => f.endsWith(".ts") || f.endsWith(".tsx"));
   const cssUsage = new Map(moduleCssFiles.map((f) => [path.resolve(f), { imported: false, keys: new Set(), dynamic: false }]));
   for (const file of tsFiles) {
@@ -403,30 +409,18 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
     if (r.endsWith(".tsx") && /#[0-9a-fA-F]{3,8}\b/.test(content)) {
       fail("ui-no-hard-color", `${r} 禁止在组件中硬编码色值`);
     }
-    if (r.startsWith("clients/ui/src/components/") && /from\s+["'][^"']*\/(state|bridge|views)\b/.test(content)) {
-      fail("ui-layer", `${r} 纯展示组件禁止引用 state/、bridge/ 或 views/`);
-    }
-    if (r.startsWith("clients/ui/src/state/") && /from\s+["'][^"']*\/(components|views)\b/.test(content)) {
-      fail("ui-layer", `${r} 状态层禁止反向引用 components/ 或 views/`);
+    if (/^clients\/ui\/src\/(components|state|views)\//.test(r)) {
+      for (const ref of readImports(content, file)) checkLayerImport(r, ref, fail);
+      if (/\bnew\s+WebSocket\s*\(/.test(noComments)) {
+        fail("ui-layer", `${r} 禁止直接调用原生 WebSocket，必须经由 bridge/interface.ts`);
+      }
     }
     if (r.startsWith("clients/ui/src/views/")) {
-      if (/^import\s+(?!type\b)[^;\n]*from\s+["'][^"']*\/bridge\b/m.test(content)) {
-        fail("ui-layer", `${r} 视图层禁止运行时导入 bridge/，必须经由 state/`);
-      }
       if (/\binvoke\b/.test(content) && /from\s+["'][^"']*\/state\/connection["']/.test(content)) {
         const importInvoke = /import\s*\{[^}]*\binvoke\b[^}]*\}\s*from\s*["'][^"']*\/state\/connection["']/.test(content);
         if (importInvoke || /\bconn\.invoke\s*\(/.test(content)) {
           fail("ui-layer", `${r} 视图层禁止直接调用底层 invoke RPC，请归口到 state/ 操作函数`);
         }
-      }
-    }
-    if (
-      r.startsWith("clients/ui/src/components/") ||
-      r.startsWith("clients/ui/src/state/") ||
-      r.startsWith("clients/ui/src/views/")
-    ) {
-      if (/from\s+["']@tauri-apps\//.test(content) || /\bnew\s+WebSocket\s*\(/.test(content)) {
-        fail("ui-layer", `${r} 禁止直接调用 Tauri API 或原生 WebSocket，必须经由 bridge/interface.ts`);
       }
     }
     if (!r.startsWith("clients/ui/src/bridge/") && /\b__mesh[A-Za-z0-9_]*\b|["']mesh-host-resume["']/.test(content)) {

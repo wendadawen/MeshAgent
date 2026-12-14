@@ -9,6 +9,11 @@
   pointer-events: none;
 }
 
+/* 子项的外边距必须算入虚拟窗口实测高度，不能折叠到条目外。 */
+.entry {
+  display: flow-root;
+}
+
 .virtualSpacer {
   flex: none;
   height: var(--v-h, 0px);

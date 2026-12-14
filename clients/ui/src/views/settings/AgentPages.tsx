@@ -23,28 +23,12 @@ import agentStyles from "./AgentPages.module.css";
 import styles from "./Settings.module.css";
 
 export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
-  const hubId = useMesh((s) => s.hubId);
   const online = useMesh((s) => s.connection.state === "connected");
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const providers = useMesh((s) => s.providers);
   const enabledModels = useMesh((s) => s.enabledModels);
   const delegatedModels = useMesh((s) => s.delegatedModels);
-  const [delegationBusy, setDelegationBusy] = useState(false);
-
-  useEffect(() => {
-    setDelegationBusy(false);
-  }, [hubId, online]);
-
-  const runDelegation = async (task: () => Promise<boolean>) => {
-    if (delegationBusy) return;
-    const epoch = conn.currentHubEpoch();
-    setDelegationBusy(true);
-    try {
-      await task();
-    } finally {
-      if (conn.isHubEpoch(epoch)) setDelegationBusy(false);
-    }
-  };
+  const [delegationBusy, runDelegation] = useAgentAction(online && idleMinutes !== null);
 
   return (
     <>
@@ -93,6 +77,34 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
   );
 }
 
+// 业务结果由 state 校验 Hub 代际；本地按钮只由发起请求的实例释放。
+function useAgentAction(enabled: boolean) {
+  const hubId = useMesh((s) => s.hubId);
+  const [busy, setBusy] = useState(false);
+  const owner = useRef<symbol | null>(null);
+  useEffect(() => {
+    setBusy(false);
+    return () => {
+      owner.current = null;
+    };
+  }, [enabled, hubId]);
+  const run = async (task: () => Promise<unknown>) => {
+    if (!enabled || owner.current) return;
+    const id = Symbol();
+    owner.current = id;
+    setBusy(true);
+    try {
+      await task();
+    } finally {
+      if (owner.current === id) {
+        owner.current = null;
+        setBusy(false);
+      }
+    }
+  };
+  return [busy, run] as const;
+}
+
 export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () => void }) {
   const provider = useMesh((s) => s.providers.find((p) => p.kind === props.kind) ?? null);
   const enabledMap = useMesh((s) => s.enabledModels);
@@ -100,48 +112,8 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
   const online = useMesh((s) => s.connection.state === "connected");
   const canEdit = online && idleMinutes !== null;
   const [query, setQuery] = useState("");
-  const [refreshing, setRefreshing] = useState(false);
-  const [modelBusy, setModelBusy] = useState(false);
-  const refreshingRef = useRef(false);
-  const modelBusyRef = useRef(false);
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  const handleRefresh = async () => {
-    if (!online || refreshingRef.current) return;
-    const epoch = conn.currentHubEpoch();
-    refreshingRef.current = true;
-    setRefreshing(true);
-    try {
-      await refreshProviders();
-    } finally {
-      if (conn.isHubEpoch(epoch)) {
-        refreshingRef.current = false;
-        if (mountedRef.current) setRefreshing(false);
-      }
-    }
-  };
-
-  const runModelEdit = async (task: () => Promise<unknown>) => {
-    if (!canEdit || modelBusyRef.current) return;
-    const epoch = conn.currentHubEpoch();
-    modelBusyRef.current = true;
-    setModelBusy(true);
-    try {
-      await task();
-    } finally {
-      if (conn.isHubEpoch(epoch)) {
-        modelBusyRef.current = false;
-        if (mountedRef.current) setModelBusy(false);
-      }
-    }
-  };
+  const [refreshing, runRefresh] = useAgentAction(online);
+  const [modelBusy, runModelEdit] = useAgentAction(canEdit);
 
   const allIds = useMemo(() => provider?.models.map((m) => m.id) ?? [], [provider]);
   if (!provider) return null;
@@ -172,7 +144,11 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
         title={`模型显示（${enabledCount}/${provider.models.length}）`}
         extra={
           <>
-            <Button size="xs" disabled={!online || refreshing} onClick={() => void handleRefresh()}>
+            <Button
+              size="xs"
+              disabled={!online || refreshing}
+              onClick={() => void runRefresh(refreshProviders)}
+            >
               <Icon name="refresh" size={12} />
               {refreshing ? "刷新中…" : "刷新"}
             </Button>
@@ -244,7 +220,11 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
           <Value>{provider.available ? version(provider.version) : "—"}</Value>
         </Row>
         <Row label="状态检测">
-          <Button size="xs" disabled={!online || refreshing} onClick={() => void handleRefresh()}>
+          <Button
+            size="xs"
+            disabled={!online || refreshing}
+            onClick={() => void runRefresh(refreshProviders)}
+          >
             {refreshing ? "检测中…" : "重新检测"}
           </Button>
         </Row>
@@ -267,14 +247,13 @@ function AutoCompactSection(props: {
 }) {
   const hubId = useMesh((s) => s.hubId);
   const saved = useMesh((s) => s.autoCompact[props.kind] ?? "");
-  const [draft, setDraft] = useState(saved);
+  const [edit, setDraft] = useState<string | null>(null);
+  const draft = edit ?? saved;
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const mountedRef = useRef(true);
   const commitSeqRef = useRef(0);
-  const savedRef = useRef(saved);
   const ime = useCompositionGuard();
-  savedRef.current = saved;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -288,7 +267,7 @@ function AutoCompactSection(props: {
     commitSeqRef.current += 1;
     savingRef.current = false;
     ime.reset();
-    setDraft(savedRef.current);
+    setDraft(null);
     setSaving(false);
   }, [hubId, props.kind, ime.reset]);
 
@@ -337,12 +316,12 @@ function AutoCompactSection(props: {
     try {
       const ok = await setProviderAutoCompact(props.kind, trimmed);
       if (ok && mountedRef.current && conn.isHubEpoch(epoch) && commitSeqRef.current === seq) {
-        setDraft(trimmed);
+        setDraft(null);
       }
     } finally {
       if (commitSeqRef.current === seq) {
         savingRef.current = false;
-        if (mountedRef.current && conn.isHubEpoch(epoch)) setSaving(false);
+        if (mountedRef.current) setSaving(false);
       }
     }
   };
@@ -387,7 +366,7 @@ function AutoCompactSection(props: {
               value={draft}
               disabled={!props.canEdit || saving}
               placeholder={placeholder}
-              onChange={(e) => setDraft(e.target.value)}
+              onChange={(e) => setDraft(e.target.value === saved ? null : e.target.value)}
               onCompositionStart={ime.onCompositionStart}
               onCompositionEnd={ime.onCompositionEnd}
               onKeyDown={(e) => {

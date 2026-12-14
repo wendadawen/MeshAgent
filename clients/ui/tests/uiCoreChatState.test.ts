@@ -3,7 +3,7 @@
 
 import { waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HubConnectionState, UpdateConfig } from "../src/bridge/interface";
+import type { HubConnectionState, UpdateConfig, UpdateState } from "../src/bridge/interface";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import type {
   CdpTargetInfo,
@@ -262,9 +262,12 @@ describe("UI state 核心缺陷回归", () => {
   it("P2-11：同 Hub 递增 epoch 立即复位 loadingMore 与协作轮次 loading，旧请求收尾不再卡死", async () => {
     const s1 = sess("s1", "主会话");
     const earlierD = deferred<Reply>();
+    const nextPage = deferred<Reply>();
+    let reads = 0;
     const collabD = deferred<Reply>();
     const h = makeHarness({ "hub-a": [s1] }, (_id, cmd) => {
-      if (cmd.type === "get_session" && cmd.before_seq === 10) return earlierD.promise;
+      if (cmd.type === "get_session" && cmd.before_seq === 10)
+        return ++reads === 1 ? earlierD.promise : nextPage.promise;
       if (cmd.type === "get_collab_turn_events") return collabD.promise;
       return undefined;
     });
@@ -287,7 +290,8 @@ describe("UI state 核心缺陷回归", () => {
     expect(useMesh.getState().timelines.s1?.loadingMore).toBe(false);
     expect(useMesh.getState().collabTurnEvents[turnKey]?.loading).toBe(false);
 
-    // 旧代际请求稍后返回也不得重新卡住或误标失败。
+    // 相同游标的新请求先到达，旧代际的 finally 不能误清新请求。
+    const nextRead = loadEarlier("s1");
     earlierD.resolve({
       type: "session_detail",
       session: s1,
@@ -299,6 +303,18 @@ describe("UI state 核心缺陷回归", () => {
     });
     collabD.resolve({ type: "collab_turn_events", events: [], has_more: false });
     await Promise.all([pEarlier, pCollab]);
+    expect(useMesh.getState().timelines.s1?.loadingMore).toBe(true);
+    nextPage.resolve({
+      type: "session_detail",
+      session: s1,
+      events: [env(5, "s1", { type: "user_message", text: "更早", images: [] })],
+      has_more: false,
+      queue: [],
+      pending_approvals: [],
+      pending_questions: [],
+    });
+    await nextRead;
+    expect(useMesh.getState().timelines.s1?.firstSeq).toBe(5);
     expect(useMesh.getState().timelines.s1?.loadingMore).toBe(false);
     expect(useMesh.getState().timelines.s1?.loadEarlierFailed).toBe(false);
     expect(useMesh.getState().collabTurnEvents[turnKey]?.loading).toBe(false);
@@ -470,12 +486,19 @@ describe("UI state 核心缺陷回归", () => {
 
     // saveUpdateConfig 串行排队且不会被迟到的 initUpdater getUpdateConfig 回包覆盖。
     const initCfgD = deferred<UpdateConfig>();
+    const initStateD = deferred<UpdateState>();
+    const checkUpdate = vi.fn(async (): Promise<UpdateState> => ({
+      status: "idle",
+      current: "1.0.0",
+    }));
     const save1D = deferred<UpdateConfig>();
     const save2D = deferred<UpdateConfig>();
     const savedInputs: Array<{ mode: string; customUrl: string; autoCheck: boolean }> = [];
     const { bridge: updBridge } = createTestBridge({
       capabilities: { canAutoUpdate: true },
       getUpdateConfig: () => initCfgD.promise,
+      getUpdateState: () => initStateD.promise,
+      checkUpdate,
       setUpdateConfig: (input) => {
         savedInputs.push(input);
         return savedInputs.length === 1 ? save1D.promise : save2D.promise;
@@ -488,9 +511,17 @@ describe("UI state 核心缺陷回归", () => {
     const pSave1 = saveUpdateConfig({ autoCheck: false });
     const pSave2 = saveUpdateConfig({ mode: "custom", customUrl: "https://mirror.example" });
 
+    await Promise.resolve();
+    expect(savedInputs).toHaveLength(0);
+    const initial = {
+      mode: "custom" as const,
+      customUrl: "https://saved.example/",
+      autoCheck: true,
+    };
+    initCfgD.resolve({ ...initial, builtinMirrors: [] });
     await waitFor(() => expect(savedInputs).toHaveLength(1));
-    expect(savedInputs[0]).toEqual({ mode: "auto", customUrl: "", autoCheck: false });
-    save1D.resolve({ mode: "auto", customUrl: "", autoCheck: false, builtinMirrors: [] });
+    expect(savedInputs[0]).toEqual({ ...initial, autoCheck: false });
+    save1D.resolve({ ...initial, autoCheck: false, builtinMirrors: [] });
 
     await waitFor(() => expect(savedInputs).toHaveLength(2));
     expect(savedInputs[1]).toEqual({
@@ -506,9 +537,10 @@ describe("UI state 核心缺陷回归", () => {
     });
     await Promise.all([pSave1, pSave2]);
 
-    // 迟到的初始化配置回包不得覆写已保存的新配置。
-    initCfgD.resolve({ mode: "auto", customUrl: "", autoCheck: true, builtinMirrors: [] });
+    // 迟到的初始化状态不得覆写已保存的配置，也不能按旧开关启动检查。
+    initStateD.resolve({ status: "idle", current: "1.0.0" });
     await pInit;
+    expect(checkUpdate).not.toHaveBeenCalled();
     expect(useUpdater.getState().config).toMatchObject({
       mode: "custom",
       customUrl: "https://mirror.example",

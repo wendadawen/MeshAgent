@@ -216,20 +216,29 @@ impl NdjsonChannel {
             }
             closed_reader.store(true, Ordering::SeqCst);
             drop(buf_reader);
-            // stdout 先关或写端失败时，给 stderr 最后一批诊断留出排空窗口。
-            if let Some(mut task) = stderr_task
-                && tokio::time::timeout(STDERR_DRAIN, &mut task).await.is_err()
-            {
-                task.abort();
-            }
-            drained.send_replace(true);
+            // 主动关闭时先关闭 tx 送达完成信号；非取消退出先回收子进程并等待 stderr 排空，避免丢尾部诊断。
             if cancelled {
-                // 主动关闭或写故障时先关闭 tx 送达完成信号，避免被子进程回收拖延未决请求失败。
                 drop(tx);
-            }
-            // 消费端丢弃 rx 时绝不能把活着的 Child 拿走死等 wait()（会让 shutdown 扑空、子进程永久逃逸）。
-            if !receiver_dropped {
-                reap_child(&child_reaper, &reader_turn).await;
+                if !receiver_dropped {
+                    reap_child(&child_reaper, &reader_turn).await;
+                }
+                if let Some(mut task) = stderr_task
+                    && tokio::time::timeout(STDERR_DRAIN, &mut task).await.is_err()
+                {
+                    task.abort();
+                }
+                drained.send_replace(true);
+            } else {
+                if !receiver_dropped {
+                    reap_child(&child_reaper, &reader_turn).await;
+                }
+                if let Some(mut task) = stderr_task
+                    && tokio::time::timeout(STDERR_DRAIN, &mut task).await.is_err()
+                {
+                    task.abort();
+                }
+                drained.send_replace(true);
+                drop(tx);
             }
         });
 
@@ -357,15 +366,21 @@ impl NdjsonChannel {
         String::from_utf8_lossy(&guard).trim().to_string()
     }
 
-    /// 幂等关闭连接：先广播停止信号打断阻塞的读写任务，再回收子进程与写端。
+    /// 供无 Tokio runtime 的析构兜底路径同步标记关闭并触发读端退出。
+    pub(crate) fn abort_sync(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// 幂等关闭连接：先广播停止信号并关闭 stdin 写端（允许优雅 EOF 退出），再回收子进程。
     pub(crate) async fn shutdown(&self) {
         self.closed.store(true, Ordering::SeqCst);
         let _ = self.shutdown_tx.send(true);
-        reap_child(&self.child, &self.turn).await;
         if let Ok(mut guard) = tokio::time::timeout(WRITER_CLOSE_TIMEOUT, self.writer.lock()).await
         {
             *guard = None;
         }
+        reap_child(&self.child, &self.turn).await;
     }
 }
 

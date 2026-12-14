@@ -7,7 +7,7 @@ use crate::workspace::traits::WorkspaceError;
 
 /// 判断请求路径是否为宿主机绝对路径或 `~/` 主目录路径。
 pub fn is_absolute_path_str(s: &str) -> bool {
-    if s.starts_with('/') || s.starts_with("~/") || s.starts_with("~\\") {
+    if s.starts_with('/') || s.starts_with('\\') || s.starts_with("~/") || s.starts_with("~\\") {
         return true;
     }
     let bytes = s.as_bytes();
@@ -44,7 +44,9 @@ pub(super) fn home_dir() -> Result<PathBuf, WorkspaceError> {
 }
 
 fn to_slash_string(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    let raw = path.to_string_lossy().replace('\\', "/");
+    // 统一剥离 Windows 扩展长度前缀 `\\?\` / `//?/`，确保历史或未规范路径仍命中私有目录拦截。
+    raw.strip_prefix("//?/").map(str::to_owned).unwrap_or(raw)
 }
 
 /// 跨大小写不敏感文件系统（macOS/Windows）安全的路径前缀判断。
@@ -331,7 +333,7 @@ fn contains_path_with_boundary(text: &str, needle: &str) -> bool {
         if prev_ok && next_ok {
             return true;
         }
-        start = idx + needle.len().min(1);
+        start = idx + 1;
         while !text.is_char_boundary(start) && start < text.len() {
             start += 1;
         }

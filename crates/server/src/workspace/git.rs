@@ -199,6 +199,7 @@ pub(super) async fn run_git_io(
         .env("GIT_ASKPASS", "")
         .env("GCM_INTERACTIVE", "never")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("LC_ALL", "C")
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
         } else {
@@ -270,7 +271,15 @@ pub(super) async fn run_git_io(
         || args.contains(&"--show-toplevel")
         || args.first() == Some(&"branch")
     {
-        String::from_utf8(out).map_err(|_| WorkspaceError::Git("Git 路径不是 UTF-8".into()))?
+        // `-z` 列表被字节上限截断时先回退至上一个 `\0` 分隔符，避免截断在多字节 UTF-8 中间报错。
+        let clean = if truncated && args.contains(&"-z") {
+            let end = out.iter().rposition(|&b| b == 0).map_or(0, |i| i + 1);
+            &out[..end]
+        } else {
+            &out[..]
+        };
+        String::from_utf8(clean.to_vec())
+            .map_err(|_| WorkspaceError::Git("Git 路径不是 UTF-8".into()))?
     } else {
         String::from_utf8_lossy(&out).into_owned()
     };

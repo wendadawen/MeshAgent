@@ -11,7 +11,11 @@ import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
 import { DirPicker } from "../src/views/dialogs/DirPicker";
 import { AgentDetail } from "../src/views/settings/AgentPages";
 import { HubServicePage, NetworkPage } from "../src/views/settings/HubPages";
-import { formatShellArgs, McpPage, parseShellArgs } from "../src/views/settings/MorePages";
+import { formatShellArgs, parseShellArgs } from "../src/views/settings/mcpArgs";
+import { AboutPage, McpPage } from "../src/views/settings/MorePages";
+import { initUpdater } from "../src/state/updater";
+import { bumpHubEpoch } from "../src/state/rpc";
+import { createTestBridge } from "./fixtures/bridge";
 import { ProcessCard } from "../src/views/settings/ProcessCard";
 
 interface Deferred<T> {
@@ -124,11 +128,13 @@ describe("P1-D8a & P1-D8b: AgentDetail 就绪门控与 NetworkPage 脱敏清草�
     expect(clearBtn.disabled).toBe(true);
     expect(compactInput.disabled).toBe(true);
 
-    // 设置就绪后允许编辑，输入未保存草稿再切到同样默认空值的 h2
+    // 厂商列表先到时，未编辑的输入应跟随晚到的设置基线。
     act(() => {
-      useMesh.setState({ idleMinutes: 30 });
+      useMesh.setState({ idleMinutes: 30, autoCompact: { claude: "82%" } });
     });
     expect(compactInput.disabled).toBe(false);
+    expect(compactInput.value).toBe("82%");
+    expect(screen.getByRole("button", { name: "保存" })).toHaveProperty("disabled", true);
     fireEvent.change(compactInput, { target: { value: "77%" } });
     expect(compactInput.value).toBe("77%");
 
@@ -365,4 +371,63 @@ describe("P2-19: parseShellArgs、McpPage、ServerLogModal 与 ProcessCard", () 
     });
     await waitFor(() => expect(btnB.disabled).toBe(false));
   });
+});
+
+it("同 Hub 重连后旧请求收尾只释放各自按钮，不覆盖编辑内容", async () => {
+  useMesh.setState({
+    hubId: "h1",
+    connection: makeConnected("h1"),
+    idleMinutes: 30,
+    providers: PROVIDERS,
+    enabledModels: {},
+    autoCompact: {},
+  });
+  const model = deferred<void>();
+  const refresh = deferred<void>();
+  const compact = deferred<boolean>();
+  vi.spyOn(hubActions, "setProviderEnabledModels").mockReturnValue(model.promise);
+  vi.spyOn(hubActions, "refreshProviders").mockReturnValue(refresh.promise);
+  vi.spyOn(hubActions, "setProviderAutoCompact").mockReturnValue(compact.promise);
+  const view = render(<AgentDetail kind="claude" onBack={vi.fn()} />);
+  const clear = view.getByRole("button", { name: "清空" });
+  const detect = view.getByRole("button", { name: "重新检测" });
+  const input = view.getByPlaceholderText(/85%/);
+  fireEvent.click(clear);
+  fireEvent.click(detect);
+  fireEvent.change(input, { target: { value: "79%" } });
+  fireEvent.click(view.getByRole("button", { name: "保存" }));
+  for (const el of [clear, detect, input]) expect(el).toHaveProperty("disabled", true);
+  bumpHubEpoch();
+  await act(async () => {
+    model.resolve();
+    refresh.resolve();
+    compact.resolve(true);
+    await Promise.all([model.promise, refresh.promise, compact.promise]);
+  });
+  for (const el of [clear, detect, input]) expect(el).toHaveProperty("disabled", false);
+  expect(input).toHaveProperty("value", "79%");
+});
+
+it("镜像保存成功后采用原生端规范化 URL，不遗留脏态", async () => {
+  const { bridge } = createTestBridge({
+    capabilities: { canAutoUpdate: true },
+    getUpdateConfig: async () => ({
+      mode: "custom",
+      customUrl: "https://old.example/",
+      autoCheck: false,
+      builtinMirrors: [],
+    }),
+    setUpdateConfig: async (input) => ({
+      ...input,
+      customUrl: `${input.customUrl}/`,
+      builtinMirrors: [],
+    }),
+  });
+  await initUpdater(bridge);
+  const view = render(<AboutPage />);
+  const field = view.getByPlaceholderText("https://你的加速镜像域名/");
+  fireEvent.change(field, { target: { value: "https://new.example" } });
+  fireEvent.click(view.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(field).toHaveProperty("value", "https://new.example/"));
+  expect(view.getByRole("button", { name: "保存" })).toHaveProperty("disabled", true);
 });

@@ -178,7 +178,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for LimitedStream<S> {
 
 /// 单帧（含刷出）无进展超时与整条消息的绝对上限。
 pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-const WS_MESSAGE_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const WS_MESSAGE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 按 64 KiB 分片。每帧真正刷出后才续期，避免只向本地缓冲区排队也被当成进展。
 pub async fn send_fragmented<S, E>(sink: &mut S, bytes: Bytes, first: Data) -> Result<(), E>

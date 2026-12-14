@@ -1,0 +1,97 @@
+// 手势只改变跟随意图；测量、贴底与虚拟窗口坐标均由滚动控制器维护。
+import { distBottom, type ChatScrollState } from "./chatWindow";
+
+export const NEAR_BOTTOM = 90;
+/** 唤醒卡展开时冒泡，取消当前帧贴底，避免增高把卡片拉出视口。 */
+export const CHAT_RELEASE_STICK_EVENT = "mesh:release-stick";
+
+export function bindChatScrollInput(
+  el: HTMLDivElement,
+  s: ChatScrollState,
+  handlers: {
+    interact: () => void;
+    releaseFocus: () => void;
+    syncWindowTop: (box: HTMLDivElement) => void;
+    followBottom: (box: HTMLDivElement) => void;
+    settleJump: (box: HTMLDivElement) => void;
+  },
+) {
+  const ac = new AbortController();
+  const winOpts = { passive: true, signal: ac.signal };
+  const on = <K extends keyof HTMLElementEventMap>(
+    type: K,
+    fn: (e: HTMLElementEventMap[K]) => void,
+    capture = false,
+  ) => el.addEventListener(type, fn, { ...winOpts, capture });
+  const releaseFocus = handlers.releaseFocus;
+  const abortJump = () => {
+    if (!s.jumping) return;
+    s.jumping = false;
+    if (distBottom(el) >= NEAR_BOTTOM) s.stick = false;
+  };
+  const unlockStick = () => {
+    const wasStick = s.stick;
+    s.jumping = s.stick = false;
+    if (wasStick) handlers.syncWindowTop(el);
+  };
+  const onWheel = (e: WheelEvent) => {
+    handlers.interact();
+    releaseFocus();
+    if (e.deltaY < 0 && el.scrollTop > 0) {
+      unlockStick();
+    } else {
+      abortJump();
+    }
+  };
+  const onTouchStart = (e: TouchEvent) => {
+    handlers.interact();
+    releaseFocus();
+    s.touch = "hold";
+    s.touchY = e.touches?.[0]?.clientY ?? null;
+    abortJump();
+  };
+  const onTouchMove = (e: TouchEvent) => {
+    if (s.touch === "idle" || s.touchY === null) return;
+    const y = e.touches?.[0]?.clientY;
+    // 手指向下拖动即向上翻阅历史，立即释放贴底以保留原生惯性滑动。
+    if (typeof y === "number" && y > s.touchY + 4 && el.scrollTop > 0) {
+      s.touch = "scrolled";
+      unlockStick();
+    }
+  };
+  const onTouchEnd = () => {
+    s.touchY = null;
+    if (s.touch === "idle") return;
+    const pin = s.touch === "deferred" && s.stick;
+    s.touch = "idle";
+    if (pin) handlers.followBottom(el);
+  };
+  const armSkipPin = () => {
+    s.skipPin = true;
+    if (s.skipRaf !== null) window.cancelAnimationFrame(s.skipRaf);
+    s.skipRaf = window.requestAnimationFrame(() => {
+      s.skipRaf = window.requestAnimationFrame(() => {
+        s.skipRaf = null;
+        s.skipPin = false;
+      });
+    });
+  };
+  el.addEventListener(CHAT_RELEASE_STICK_EVENT, armSkipPin, winOpts);
+  on("wheel", onWheel, true);
+  on("touchstart", onTouchStart, true);
+  on("touchmove", onTouchMove, true);
+  window.addEventListener("touchend", onTouchEnd, winOpts);
+  window.addEventListener("touchcancel", onTouchEnd, winOpts);
+  on("pointerdown", () => (releaseFocus(), abortJump()));
+  on("keydown", abortJump);
+  on("scrollend", () => {
+    if (!s.jumping) return;
+    handlers.settleJump(el);
+  });
+  return () => {
+    ac.abort();
+    if (s.skipRaf !== null) window.cancelAnimationFrame(s.skipRaf);
+    s.skipRaf = null;
+    s.skipPin = false;
+  };
+}

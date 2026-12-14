@@ -378,10 +378,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     }
   };
 
-  const onFirstPaint = useCallback(() => {
-    metaRef.current.waitingFrame = null;
-  }, []);
-  const onFrameDecoded = useCallback(() => {
+  const markFrameReceived = useCallback(() => {
     metaRef.current.waitingFrame = null;
   }, []);
 
@@ -427,8 +424,8 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
         <WebStage
           stageRef={stageRef}
           attachedTabRef={attachedTabRef}
-          onFirstPaint={onFirstPaint}
-          onFrameDecoded={onFrameDecoded}
+          onFirstPaint={markFrameReceived}
+          onFrameDecoded={markFrameReceived}
           frameSinkRef={frameSinkRef}
           scopeKey={stageScopeKey}
           emptyText={emptyText}

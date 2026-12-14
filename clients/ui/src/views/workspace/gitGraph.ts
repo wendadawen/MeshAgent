@@ -67,37 +67,15 @@ export function layoutGitGraph(commits: GitCommitInfo[]): GraphRow[] {
 
 /** 解码 Git C-style 引号路径中的 `\ooo` 八进制字节（中文路径常被这样转义）。 */
 function decodeGitQuoted(body: string): string {
-  const bytes: number[] = [];
-  for (let i = 0; i < body.length; i += 1) {
-    if (body[i] === "\\" && i + 1 < body.length) {
-      const next = body[i + 1] ?? "";
-      if (next === "\\" || next === '"') {
-        bytes.push(next.charCodeAt(0));
-        i += 1;
-        continue;
-      }
-      if (next === "n") {
-        bytes.push(10);
-        i += 1;
-        continue;
-      }
-      if (next === "t") {
-        bytes.push(9);
-        i += 1;
-        continue;
-      }
-      const oct = /^[0-7]{3}/.exec(body.slice(i + 1));
-      if (oct) {
-        bytes.push(Number.parseInt(oct[0], 8));
-        i += oct[0].length;
-        continue;
-      }
-    }
-    const code = body.charCodeAt(i);
-    if (code <= 0xff) bytes.push(code);
-    else for (const b of new TextEncoder().encode(body[i] ?? "")) bytes.push(b);
-  }
-  return new TextDecoder().decode(Uint8Array.from(bytes));
+  // 普通片段已经是 Unicode 字符串，只有连续的八进制字节需要 UTF-8 解码。
+  return body.replace(/(?:\\[0-7]{3})+|\\[\\"nt]/g, (part) => {
+    if (part.length === 2) return part === "\\n" ? "\n" : part === "\\t" ? "\t" : part.slice(1);
+    const bytes = part
+      .slice(1)
+      .split("\\")
+      .map((oct) => Number.parseInt(oct, 8));
+    return new TextDecoder().decode(Uint8Array.from(bytes));
+  });
 }
 
 function normalizeDiffPath(raw: string): string {
@@ -109,48 +87,10 @@ function normalizeDiffPath(raw: string): string {
   return text.replace(/\/{2,}/g, "/").replace(/^\/+/, "");
 }
 
-function takeGitToken(input: string): { token: string; rest: string } | null {
-  const s = input.trimStart();
-  if (!s) return null;
-  if (s.startsWith('"')) {
-    let i = 1;
-    while (i < s.length) {
-      if (s[i] === "\\") {
-        i += 2;
-        continue;
-      }
-      if (s[i] === '"') return { token: s.slice(0, i + 1), rest: s.slice(i + 1) };
-      i += 1;
-    }
-    return null;
-  }
-  const cut = s.search(/\s/);
-  if (cut < 0) return { token: s, rest: "" };
-  return { token: s.slice(0, cut), rest: s.slice(cut) };
-}
-
 function stripDiffSide(path: string): string {
   const norm = normalizeDiffPath(path);
   if (norm.startsWith("a/") || norm.startsWith("b/")) return norm.slice(2);
   return norm;
-}
-
-function diffHeaderPaths(first: string): string[] | null {
-  if (first.startsWith("diff --git ")) {
-    const a = takeGitToken(first.slice("diff --git ".length));
-    if (!a) return [];
-    const b = takeGitToken(a.rest);
-    const paths = [stripDiffSide(a.token)];
-    if (b?.token) paths.push(stripDiffSide(b.token));
-    return paths;
-  }
-  if (first.startsWith("diff --cc ")) {
-    return [stripDiffSide(first.slice("diff --cc ".length))];
-  }
-  if (first.startsWith("diff --combined ")) {
-    return [stripDiffSide(first.slice("diff --combined ".length))];
-  }
-  return null;
 }
 
 function expandGitPathCandidates(filePath: string): string[] {
@@ -185,18 +125,24 @@ function expandGitPathCandidates(filePath: string): string[] {
 function sectionMatchesCandidates(sec: string, candidates: readonly string[]): boolean {
   const headLines = sec.split("\n", 8);
   const first = headLines[0] ?? "";
-  const headerPaths = diffHeaderPaths(first);
-  if (!headerPaths) return false;
-  if (headerPaths.some((path) => candidates.includes(path))) return true;
-  for (let i = 1; i < headLines.length; i += 1) {
-    const line = headLines[i] ?? "";
+  const combined = /^diff --(?:cc|combined) (.+)$/.exec(first);
+  if (combined?.[1]) return candidates.includes(normalizeDiffPath(combined[1]));
+  if (!first.startsWith("diff --git ")) return false;
+  const paths: string[] = [];
+  for (const line of headLines.slice(1)) {
     if (line.startsWith("@@")) break;
-    for (const prefix of ["rename from ", "rename to ", "copy from ", "copy to ", "--- ", "+++ "]) {
-      if (!line.startsWith(prefix)) continue;
-      if (candidates.includes(stripDiffSide(line.slice(prefix.length)))) return true;
+    const rename = /^(?:rename|copy) (?:from|to) (.*)$/.exec(line);
+    if (rename?.[1]) paths.push(normalizeDiffPath(rename[1]));
+    else if (line.startsWith("--- ") || line.startsWith("+++ ")) {
+      if (line.slice(4) !== "/dev/null") paths.push(stripDiffSide(line.slice(4)));
     }
   }
-  return false;
+  if (paths.length) return paths.some((path) => candidates.includes(path));
+  // 无路径元数据（如仅模式变化）时，普通空格不是 Git 路径分隔符。
+  const header = first.slice("diff --git ".length);
+  const quoted = /^("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")$/.exec(header);
+  if (quoted) return quoted.slice(1).some((path) => candidates.includes(stripDiffSide(path)));
+  return candidates.some((path) => header === `a/${path} b/${path}`);
 }
 
 /** 按文件路径从完整 patch 中抽取单个文件的 diff 段落（支持重命名与合并提交头）；未命中返回 null。 */

@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { NetworkPage } from "../src/views/settings/HubPages";
-import { McpPage, parseEnvLines } from "../src/views/settings/MorePages";
+import { parseEnvLines } from "../src/views/settings/mcpArgs";
+import { McpPage } from "../src/views/settings/MorePages";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;

@@ -12,7 +12,7 @@ export type { UpdateMirrorMode };
 import { reportError } from "./errors";
 import { toast } from "./store";
 
-export interface UpdaterStore {
+interface UpdaterStore {
   supported: boolean;
   state: UpdateState;
   config: UpdateConfig;
@@ -29,8 +29,7 @@ const DEFAULT_CONFIG: UpdateConfig = {
 let activeBridge: ClientBridge | null = null;
 let silentCheckRunning = false;
 let checkSeq = 0;
-let configSeq = 0;
-let appliedConfigSeq = 0;
+let configReady = false;
 let eventSeq = 0;
 let installBusy = false;
 let configQueue: Promise<void> = Promise.resolve();
@@ -56,14 +55,14 @@ export async function initUpdater(bridge: ClientBridge) {
   const switched = activeBridge !== bridge;
   activeBridge = bridge;
   const seq = (checkSeq += 1);
-  const initCfgSeq = (configSeq += 1);
-  const appliedAtStart = appliedConfigSeq;
-  const queueAtStart = configQueue;
   const seenEvents = eventSeq;
   silentCheckRunning = false;
   const supported = bridge.capabilities.canAutoUpdate;
   if (switched) {
+    configReady = false;
+    configQueue = Promise.resolve();
     useUpdater.setState({
+      config: DEFAULT_CONFIG,
       supported,
       dismissedVersion: null,
       state: { status: "idle", current: "" },
@@ -72,22 +71,21 @@ export async function initUpdater(bridge: ClientBridge) {
     useUpdater.setState({ supported });
   }
   try {
-    const [state, config] = await Promise.all([bridge.getUpdateState(), bridge.getUpdateConfig()]);
+    // 读取基线与局部修改共用队列，先取得持久化值，再依次合并用户改动。
+    const load = configQueue.then(async () => {
+      if (activeBridge !== bridge) return;
+      const config = await bridge.getUpdateConfig();
+      if (activeBridge !== bridge) return;
+      configReady = true;
+      useUpdater.setState({ config });
+    });
+    configQueue = load.catch(() => undefined);
+    const [state] = await Promise.all([bridge.getUpdateState(), load]);
     if (activeBridge !== bridge || seq !== checkSeq) return;
-    await queueAtStart;
+    await configQueue;
     if (activeBridge !== bridge || seq !== checkSeq) return;
-    const patch: { state?: UpdateState; config?: UpdateConfig } = {};
-    if (eventSeq === seenEvents) patch.state = state;
-    if (
-      initCfgSeq === configSeq &&
-      initCfgSeq >= appliedConfigSeq &&
-      appliedConfigSeq === appliedAtStart
-    ) {
-      appliedConfigSeq = initCfgSeq;
-      patch.config = config;
-    }
-    if (patch.state || patch.config) useUpdater.setState(patch);
-    if (supported && config.autoCheck) {
+    if (eventSeq === seenEvents) useUpdater.setState({ state });
+    if (supported && useUpdater.getState().config.autoCheck) {
       silentCheckRunning = true;
       try {
         const next = await bridge.checkUpdate();
@@ -138,32 +136,30 @@ export async function installUpdate() {
   }
 }
 
-export function saveUpdateConfig(patch: Partial<SetUpdateConfigInput>): Promise<void> {
+export function saveUpdateConfig(patch: Partial<SetUpdateConfigInput>): Promise<boolean> {
   const bridge = activeBridge;
-  if (!bridge) return Promise.resolve();
-  const mySeq = (configSeq += 1);
+  if (!bridge) return Promise.resolve(false);
   const runTask = configQueue.then(async () => {
-    if (activeBridge !== bridge) return;
-    const cur = useUpdater.getState().config;
-    const input: SetUpdateConfigInput = {
-      mode: patch.mode ?? cur.mode,
-      customUrl: patch.customUrl ?? cur.customUrl,
-      autoCheck: patch.autoCheck ?? cur.autoCheck,
-    };
+    if (activeBridge !== bridge) return false;
     try {
-      const config = await bridge.setUpdateConfig(input);
-      if (activeBridge === bridge && mySeq >= appliedConfigSeq) {
-        appliedConfigSeq = mySeq;
-        useUpdater.setState({ config });
-      }
+      // 初次读取失败时重读，不以默认配置覆盖原生端的其他字段。
+      const cur = configReady ? useUpdater.getState().config : await bridge.getUpdateConfig();
+      if (activeBridge !== bridge) return false;
+      const config = await bridge.setUpdateConfig({
+        mode: patch.mode ?? cur.mode,
+        customUrl: patch.customUrl ?? cur.customUrl,
+        autoCheck: patch.autoCheck ?? cur.autoCheck,
+      });
+      if (activeBridge !== bridge) return false;
+      configReady = true;
+      useUpdater.setState({ config });
+      return true;
     } catch (err) {
       if (activeBridge === bridge) reportError(err);
+      return false;
     }
   });
-  configQueue = runTask.then(
-    () => undefined,
-    () => undefined,
-  );
+  configQueue = runTask.then(() => undefined);
   return runTask;
 }
 

@@ -135,14 +135,28 @@ async fn handle_session_updated(coord: &Arc<TeamCoordinator>, s: Session) {
     }
 }
 
-/// 事件滞后后以存储中的待决提问为真源补挂：授权已关则整体上报给人，否则逐条补唤醒。
+/// 事件滞后后以存储真源补挂：先刷新全局派工授权，再补唤醒待决提问并补扫终态未处理协作轮次。
 pub(super) async fn recover_after_lag(coord: &Arc<TeamCoordinator>) {
-    if !coord.delegation_enabled.load(Ordering::SeqCst) {
+    if !coord.refresh_delegation().await {
         escalate_pending_questions(coord, None).await;
         return;
     }
     for item in coord.sessions.list_collab_pending_questions(None).await {
         try_wake_question(coord, &item).await;
+    }
+    if let Ok(sessions) = coord.sessions.list_sessions(false, None).await {
+        for parent in sessions.into_iter().filter(|s| s.parent_id.is_none()) {
+            if let Ok(turns) = coord
+                .sessions
+                .list_collab_turns(&parent.id, None, true)
+                .await
+                && turns
+                    .iter()
+                    .any(|t| t.status != mesh_protocol::CollabTurnStatus::Running)
+            {
+                try_continue_parent(coord, &parent.id).await;
+            }
+        }
     }
 }
 

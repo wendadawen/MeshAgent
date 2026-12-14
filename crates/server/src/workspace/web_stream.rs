@@ -142,6 +142,7 @@ where
     let mut motion_seq: u64 = 0;
     let mut hi_res_motion_seq: u64 = 0;
     let mut consecutive_shot_errors: u8 = 0;
+    let mut first_shot_error_at: Option<Instant> = None;
     let mut last_frame_at: Option<Instant> = None;
     let mut last_motion_at: Option<Instant> = None;
     let mut last_front_at: Option<Instant> = Some(Instant::now());
@@ -394,14 +395,17 @@ where
                             error = %err,
                             "CDP Page.captureScreenshot 失败"
                         );
+                        let first_err = *first_shot_error_at.get_or_insert_with(Instant::now);
                         if consecutive_shot_errors >= 3
-                            && last_frame_at.is_some_and(|at| at.elapsed() >= FIRST_FRAME_STALL_TIMEOUT)
+                            && last_frame_at.is_some()
+                            && first_err.elapsed() >= FIRST_FRAME_STALL_TIMEOUT
                         {
                             return CdpLoopExit::FrameUnavailable;
                         }
                         refine_deadline = Some(Instant::now() + Duration::from_millis(300));
                     } else if let Some(Value::String(data)) = val.pointer_mut("/result/data").map(Value::take) {
                         consecutive_shot_errors = 0;
+                        first_shot_error_at = None;
                         if shot.hi_res && data.len() > MAX_HI_RES_WEBP_B64_BYTES {
                             // 超大相册页高分 WebP 过重时，自动回退一帧 JPEG 保持流畅。
                             let shot_id = next_id;
@@ -420,7 +424,11 @@ where
                             hi_res_motion_seq = motion_seq;
                             last_frame_at = Some(Instant::now());
                             emit(data, &cur_url, vp.width, vp.height);
+                        } else {
+                            refine_deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
                         }
+                    } else {
+                        refine_deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
                     }
                     continue;
                 }
@@ -517,57 +525,3 @@ where
 #[cfg(test)]
 #[path = "web_stream_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[tokio::test]
-async fn abandoned_eval_releases_its_slot_before_next_request() {
-    use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
-    tokio::time::timeout(Duration::from_secs(3), async {
-        let (a, b) = tokio::io::duplex(65536);
-        let client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
-        let mut browser = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
-        let (tx, rx) = mpsc::channel(64);
-        let worker = tokio::spawn(run_cdp_loop(
-            client,
-            rx,
-            Arc::default(),
-            1,
-            "s".into(),
-            "tab".into(),
-            CdpViewport::from_request(800, 600, None, None),
-        ));
-        let request = || {
-            let (reply, recv) = oneshot::channel();
-            tx.try_send(CdpControl::ExtractSelection { reply }).unwrap();
-            recv
-        };
-        let mut held = Vec::new();
-        for _ in 0..MAX_PENDING_EVALS {
-            held.push(request());
-        }
-        assert!(request().await.unwrap().is_err());
-        held.pop();
-        let accepted = request();
-        let mut evals = 0;
-        while let Some(Ok(Message::Text(text))) = browser.next().await {
-            let msg: Value = serde_json::from_str(&text).unwrap();
-            if msg["method"] != "Runtime.evaluate" {
-                continue;
-            }
-            evals += 1;
-            if evals > MAX_PENDING_EVALS {
-                let response = json!({"id": msg["id"], "result":{"result":{"value":"ok"}}});
-                browser
-                    .send(Message::Text(response.to_string().into()))
-                    .await
-                    .unwrap();
-                break;
-            }
-        }
-        assert_eq!(accepted.await.unwrap().unwrap(), "ok");
-        drop(tx);
-        worker.await.unwrap();
-    })
-    .await
-    .unwrap();
-}

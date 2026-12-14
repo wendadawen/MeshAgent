@@ -11,7 +11,7 @@ use crate::sessions::collab::{PendingCollabTurn, live, truncate_chars};
 use crate::sessions::engine::{self, now_ms};
 use crate::sessions::live::LiveSession;
 use crate::sessions::manager::SessionManager;
-use crate::sessions::turn::{TurnSpec, launch_turn};
+use crate::sessions::turn::{LaunchMode, TurnSpec, launch_turn_as};
 
 const MAX_COLLAB_CONTINUE_PROMPT_CHARS: usize = 16_000;
 
@@ -72,10 +72,13 @@ impl SessionManager {
             return Ok(Vec::new());
         }
         live.touch().await;
-        launch_turn(
+        // 同步预热并强制 Warm 投递，确保仅在消息真正送达父驱动后才标记 CollabTurns 已处理。
+        live.ensure_driver(&self.engine).await?;
+        launch_turn_as(
             &self.engine,
             &live,
             TurnSpec::hidden_system(&bounded_prompt),
+            LaunchMode::Warm,
         )
         .await?;
         live::mark_and_publish_handled(&self.engine, parent_id, &confirmed_ids, now_ms()).await
@@ -126,10 +129,12 @@ impl SessionManager {
         {
             return Ok(false);
         }
-        launch_turn(
+        live.ensure_driver(&self.engine).await?;
+        launch_turn_as(
             &self.engine,
             &live,
             TurnSpec::hidden_system(&bounded_prompt),
+            LaunchMode::Warm,
         )
         .await?;
         Ok(true)

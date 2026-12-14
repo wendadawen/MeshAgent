@@ -41,9 +41,9 @@ impl ManagedBrowser {
         ) {
             return true;
         }
-        let _ = self.child.start_kill();
+        mesh_execution::terminate(&mut self.child).await;
         matches!(
-            tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await,
+            tokio::time::timeout(Duration::from_secs(1), self.child.wait()).await,
             Ok(Ok(_))
         )
     }
@@ -147,7 +147,7 @@ async fn launch_browser_in_profile(profile_dir: &Path) -> Result<ManagedBrowser,
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 
-    let _ = child.start_kill();
+    mesh_execution::terminate(&mut child).await;
     Err(WorkspaceError::Io(format!(
         "等待宿主机浏览器在端口 {port} 就绪超时"
     )))
@@ -177,6 +177,8 @@ fn spawn_chrome_on_port(
     .stdout(Stdio::null())
     .stderr(Stdio::null())
     .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.spawn()
         .map_err(|err| WorkspaceError::Io(format!("启动宿主机浏览器失败: {err}")))
 }

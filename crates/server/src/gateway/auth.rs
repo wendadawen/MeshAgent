@@ -75,7 +75,7 @@ pub struct AuthService {
     first_code_path: PathBuf,
     pending: Mutex<VecDeque<PendingCode>>,
     auth_failures: Mutex<HashMap<String, VecDeque<Instant>>>,
-    valid_token_hashes: RwLock<HashSet<String>>,
+    valid_token_hashes: RwLock<(u64, HashSet<String>)>,
     /// 已配对 Link 内存缓存与失活代次，避免每条 RPC 回表查 SQLite 并防并发撤销/改名回填脏数据。
     links_cache: RwLock<(u64, HashMap<String, LinkInfo>)>,
     write_lock: Mutex<()>,
@@ -104,7 +104,7 @@ impl AuthService {
             first_code_path: data_dir.join(FIRST_PAIRING_FILE),
             pending: Mutex::new(VecDeque::new()),
             auth_failures: Mutex::new(HashMap::new()),
-            valid_token_hashes: RwLock::new(HashSet::new()),
+            valid_token_hashes: RwLock::new((0, HashSet::new())),
             links_cache: RwLock::new((0, HashMap::new())),
             write_lock: Mutex::new(()),
             revoked_tx,
@@ -267,7 +267,7 @@ impl AuthService {
             self.pending.lock().await.push_front(consumed);
             return Err(err.into());
         }
-        self.valid_token_hashes.write().await.insert(hash);
+        self.valid_token_hashes.write().await.1.insert(hash);
         self.links_cache
             .write()
             .await
@@ -294,14 +294,20 @@ impl AuthService {
             });
         }
         let hash = token_hash(token);
-        let in_cache = self.valid_token_hashes.read().await.contains(&hash);
+        let (epoch, in_cache) = {
+            let guard = self.valid_token_hashes.read().await;
+            (guard.0, guard.1.contains(&hash))
+        };
         let limited = !in_cache && self.check_rate_limit(&bucket).await.is_err();
         if limited {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         if let Some(link) = self.store.find_link_by_token_hash(&hash).await? {
             if !in_cache {
-                self.valid_token_hashes.write().await.insert(hash);
+                let mut guard = self.valid_token_hashes.write().await;
+                if guard.0 == epoch {
+                    guard.1.insert(hash);
+                }
             }
             // 最近在线时间属于审计元信息，写盘瞬时失败仅告警，不得拒绝合法认证。
             if let Err(err) = self.store.touch_link(&link.info.id, now_ms()).await {
@@ -315,7 +321,7 @@ impl AuthService {
             });
         }
         if in_cache {
-            self.valid_token_hashes.write().await.remove(&hash);
+            self.valid_token_hashes.write().await.1.remove(&hash);
         }
         self.record_auth_failure(&bucket).await;
         Err(if limited {
@@ -411,7 +417,9 @@ impl AuthService {
         self.link(caller_link_id).await?;
         let removed = self.store.delete_link(link_id).await?;
         if removed {
-            self.valid_token_hashes.write().await.clear();
+            let mut guard = self.valid_token_hashes.write().await;
+            guard.0 = guard.0.wrapping_add(1);
+            guard.1.clear();
             self.invalidate_link_cache(link_id).await;
             let _ = self.revoked_tx.send(link_id.to_owned());
         }

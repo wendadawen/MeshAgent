@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use mesh_protocol::{ErrorCode, ErrorPayload, Event, EventEnvelope, RpcResult, ServerFrame};
+use mesh_protocol::{
+    ClientFrame, ErrorCode, ErrorPayload, Event, EventEnvelope, RpcResult, ServerFrame,
+};
 use mesh_transport::Channel;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -46,12 +48,11 @@ impl ChildSessionCache {
         if let Some(&is_child) = self.entries.get(sid) {
             return is_child;
         }
-        let is_child = state
-            .sessions
-            .get_session(sid)
-            .await
-            .ok()
-            .is_some_and(|session| session.parent_id.is_some());
+        let Ok(session) = state.sessions.get_session(sid).await else {
+            // 存储瞬时报错不写入缓存，避免将子会话误标为顶层并持续泄露其海量正文事件。
+            return false;
+        };
+        let is_child = session.parent_id.is_some();
         self.record(sid, is_child);
         is_child
     }
@@ -175,18 +176,9 @@ fn fit_frame(
     }
 }
 
-fn encode_frame(frame: ServerFrame, budget: usize) -> serde_json::Result<Option<Vec<u8>>> {
-    fit_frame(frame, budget, true)
-}
-
-/// 零大缓冲区分配检查单条事件是否可在预算内下发给 Link。
-fn event_within_budget(envelope: EventEnvelope, budget: usize) -> bool {
-    fit_frame(ServerFrame::Event { envelope }, budget, false).is_ok_and(|out| out.is_some())
-}
-
 /// 仅超大事件允许跳过并推进游标；真实传输失败仍需断开连接。
 async fn send_frame(channel: &dyn Channel, frame: ServerFrame) -> bool {
-    match encode_frame(frame, FRAME_BUDGET) {
+    match fit_frame(frame, FRAME_BUDGET, true) {
         Ok(Some(bytes)) => channel.send(bytes).await.is_ok(),
         Ok(None) => true,
         Err(err) => {
@@ -203,11 +195,13 @@ enum Terminal {
 
 type OutboundItem = (ServerFrame, Option<oneshot::Sender<bool>>);
 
-/// 连接独占出站写句柄：高优先级控制通道严格优先于数据通道，避免撤销时中途 Drop 写操作置毒底层通道。
+/// 连接独占出站写句柄：控制通道优先但心跳过滤合并为单槽最新时间戳，杜绝心跳洪泛饿死数据帧。
 #[derive(Clone)]
 pub(super) struct OutboundWriter {
     control_tx: mpsc::Sender<OutboundItem>,
     data_tx: mpsc::Sender<OutboundItem>,
+    heartbeat_ack: Arc<StdMutex<Option<i64>>>,
+    heartbeat_notify: Arc<tokio::sync::Notify>,
     terminal_tx: Arc<StdMutex<Option<oneshot::Sender<Terminal>>>>,
 }
 
@@ -222,10 +216,21 @@ impl OutboundWriter {
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAP);
         let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE_CAP);
         let (terminal_tx, terminal_rx) = oneshot::channel();
-        let handle = tokio::spawn(run_writer(channel, control_rx, data_rx, terminal_rx));
+        let heartbeat_ack = Arc::new(StdMutex::new(None));
+        let heartbeat_notify = Arc::new(tokio::sync::Notify::new());
+        let handle = tokio::spawn(run_writer(
+            channel,
+            control_rx,
+            data_rx,
+            Arc::clone(&heartbeat_ack),
+            Arc::clone(&heartbeat_notify),
+            terminal_rx,
+        ));
         let writer = Self {
             control_tx,
             data_tx,
+            heartbeat_ack,
+            heartbeat_notify,
             terminal_tx: Arc::new(StdMutex::new(Some(terminal_tx))),
         };
         (writer, handle)
@@ -241,11 +246,14 @@ impl OutboundWriter {
         tx.send((frame, Some(done_tx))).await.is_ok() && done_rx.await.unwrap_or(false)
     }
 
-    pub(super) fn try_send_control(&self, frame: ServerFrame) -> bool {
-        !matches!(
-            self.control_tx.try_send((frame, None)),
-            Err(mpsc::error::TrySendError::Closed(_))
-        )
+    /// 仅保留最新一次心跳响应时间戳，防止对端无节流刷心跳塞满控制队列饿死数据帧。
+    pub(super) fn try_send_heartbeat_ack(&self, ts: i64) -> bool {
+        if self.control_tx.is_closed() {
+            return false;
+        }
+        *self.heartbeat_ack.lock().unwrap_or_else(|e| e.into_inner()) = Some(ts);
+        self.heartbeat_notify.notify_one();
+        true
     }
 
     pub(super) async fn send_data(&self, frame: ServerFrame) -> bool {
@@ -299,27 +307,61 @@ async fn run_writer(
     channel: Arc<dyn Channel>,
     mut control_rx: mpsc::Receiver<OutboundItem>,
     mut data_rx: mpsc::Receiver<OutboundItem>,
+    heartbeat_ack: Arc<StdMutex<Option<i64>>>,
+    heartbeat_notify: Arc<tokio::sync::Notify>,
     mut terminal_rx: oneshot::Receiver<Terminal>,
 ) {
     let mut terminal_closed = false;
+    let mut prefer_data = false;
     loop {
-        let (frame, done) = tokio::select! {
-            biased;
-            term = &mut terminal_rx, if !terminal_closed => match term {
-                Ok(Terminal::Reject(error, done)) => {
-                    let ok = send_frame(channel.as_ref(), ServerFrame::Rejected { error }).await;
-                    let _ = done.send(ok);
-                    break;
+        let pending_hb = heartbeat_ack
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let (frame, done) = if let Some(ts) = pending_hb {
+            if let Ok(term) = terminal_rx.try_recv() {
+                match term {
+                    Terminal::Reject(error, done) => {
+                        let ok =
+                            send_frame(channel.as_ref(), ServerFrame::Rejected { error }).await;
+                        let _ = done.send(ok);
+                    }
+                    Terminal::Abort => {}
                 }
-                Ok(Terminal::Abort) => break,
-                Err(_) => {
-                    terminal_closed = true;
-                    continue;
-                }
-            },
-            Some(item) = control_rx.recv() => item,
-            Some(item) = data_rx.recv() => item,
-            else => break,
+                break;
+            }
+            // 心跳与数据轮流让出，防止连续心跳饿死响应与事件帧。
+            if prefer_data && let Ok(item) = data_rx.try_recv() {
+                *heartbeat_ack.lock().unwrap_or_else(|e| e.into_inner()) = Some(ts);
+                prefer_data = false;
+                item
+            } else {
+                prefer_data = true;
+                (ServerFrame::HeartbeatAck { ts }, None)
+            }
+        } else {
+            let notified = heartbeat_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            tokio::select! {
+                biased;
+                term = &mut terminal_rx, if !terminal_closed => match term {
+                    Ok(Terminal::Reject(error, done)) => {
+                        let ok = send_frame(channel.as_ref(), ServerFrame::Rejected { error }).await;
+                        let _ = done.send(ok);
+                        break;
+                    }
+                    Ok(Terminal::Abort) => break,
+                    Err(_) => {
+                        terminal_closed = true;
+                        continue;
+                    }
+                },
+                Some(item) = control_rx.recv() => item,
+                _ = notified => continue,
+                Some(item) = data_rx.recv() => item,
+                else => break,
+            }
         };
         let ok = send_frame(channel.as_ref(), frame).await;
         if let Some(done) = done {
@@ -363,7 +405,8 @@ async fn visible_latest_seq_with_budget(
         for envelope in page {
             let seq = envelope.seq;
             if !child_cache.should_skip_for_link(state, &envelope).await
-                && event_within_budget(envelope, budget)
+                && fit_frame(ServerFrame::Event { envelope }, budget, false)
+                    .is_ok_and(|out| out.is_some())
             {
                 return Ok(seq);
             }
@@ -437,161 +480,53 @@ pub(super) async fn wait_revoked(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mesh_protocol::{EventEnvelope, ImageAttachment, QueuedMessage};
-
-    fn mk_env(seq: u64, sid: Option<&str>, event: Event) -> EventEnvelope {
-        EventEnvelope {
-            seq,
-            ts: 1,
-            session_id: sid.map(str::to_owned),
-            event,
-        }
-    }
-
-    #[test]
-    fn oversized_queue_response_and_events_follow_frame_budget() {
-        let img = ImageAttachment {
-            name: "图.png".into(),
-            mime_type: "image/png".into(),
-            data_base64: "a".repeat(1024),
-        };
-        let msg = QueuedMessage {
-            id: "q".into(),
-            text: "正文".into(),
-            queued_at: 2,
-            images: vec![img],
-        };
-        let ev_frame = |event| ServerFrame::Event {
-            envelope: mk_env(47, None, event),
-        };
-        let bytes = encode_frame(ev_frame(Event::QueueUpdated { queue: vec![msg] }), 512)
-            .unwrap()
-            .unwrap();
-        let ServerFrame::Event { envelope } = serde_json::from_slice(&bytes).unwrap() else {
-            unreachable!()
-        };
-        let Event::QueueUpdated { queue } = envelope.event else {
-            unreachable!()
-        };
-        assert_eq!(envelope.seq, 47);
-        assert!(queue[0].images[0].name == "图.png" && queue[0].images[0].data_base64.is_empty());
-        assert!(
-            encode_frame(ev_frame(Event::BgTasksChanged), 1)
-                .unwrap()
-                .is_none()
-        );
-
-        let resp = ServerFrame::Response {
-            id: 92,
-            result: RpcResult::Err(ErrorPayload::new(ErrorCode::Storage, "\0".repeat(128))),
-        };
-        let bytes = encode_frame(resp, 256).unwrap().unwrap();
-        let decoded: ServerFrame = serde_json::from_slice(&bytes).unwrap();
-        assert!(
-            matches!(decoded, ServerFrame::Response { id: 92, result: RpcResult::Err(e) } if e.code == ErrorCode::Workspace && e.detail == "响应内容超过单帧传输上限")
-        );
-    }
-
-    #[tokio::test]
-    async fn child_session_heavy_body_events_are_skipped_while_control_and_top_level_pass() {
-        use crate::gateway::tests::{new_test_child, new_test_session, test_app_state};
-
-        let (_dir, state) = test_app_state().await.unwrap();
-        let parent = new_test_session(&state).await;
-        let child = new_test_child(&state, &parent.id).await;
-        let mut cache = ChildSessionCache::default();
-        let delta = |t: &str| Event::TextDelta { text: t.into() };
-        let tool = Event::ToolFinished {
-            call_id: "c1".into(),
-            ok: true,
-            output_summary: "big".into(),
-            input_summary: None,
-        };
-        let done = Event::TurnFinished {
-            turn_id: "t1".into(),
-            ok: true,
-            interrupted: false,
-            error: None,
-            duration_ms: 10,
-            wait_ms: 0,
-            model: None,
-            provider: None,
-            usage: None,
-        };
-        let c_hi = mk_env(1, Some(&child.id), delta("hi"));
-        let c_tool = mk_env(1, Some(&child.id), tool);
-        let c_done = mk_env(1, Some(&child.id), done);
-        let p_ok = mk_env(1, Some(&parent.id), delta("ok"));
-        assert!(cache.should_skip_for_link(&state, &c_hi).await);
-        assert!(cache.should_skip_for_link(&state, &c_tool).await);
-        assert!(!cache.should_skip_for_link(&state, &c_done).await);
-        assert!(!cache.should_skip_for_link(&state, &p_ok).await);
-
-        let s = &state.store;
-        let vis = s.append_event(Some(&parent.id), delta("ok")).await.unwrap();
-        let _ = s.append_event(Some(&child.id), delta("h")).await.unwrap();
-        let big = delta(&"x".repeat(512));
-        let huge = s.append_event(Some(&parent.id), big).await.unwrap();
-        let got = visible_latest_seq_with_budget(&state, &mut cache, huge.seq, 256)
-            .await
-            .unwrap();
-        assert_eq!(got, vis.seq);
-    }
-
-    #[tokio::test]
-    async fn ephemeral_forwarder_and_lagged_control_channel_recover_owned_failures() {
-        let frames = WebFrames::default();
-        let screen = mk_env(
-            0,
-            Some("s1"),
-            Event::WebScreencastFrame {
-                tab_id: "o".into(),
-                target_url: String::new(),
-                title: String::new(),
-                image_base64: "s".into(),
-                width: 800,
-                height: 600,
-            },
-        );
-        assert!(control_events(&frames, Ok(screen)).is_empty());
-        let (tx, mut rx) = broadcast::channel(1);
-        let tgt = Event::WebTargetsChanged {
-            owner_id: "s1".into(),
-            active_target_id: Some("t1".into()),
-        };
-        let _ = tx.send(mk_env(0, Some("s1"), tgt));
-        let out = control_events(&frames, rx.recv().await);
-        assert!(
-            matches!(out.as_slice(), [e] if matches!(e.event, Event::WebTargetsChanged { .. }))
-        );
-        let fail = mk_env(
-            0,
-            Some("s1"),
-            Event::WebPreviewFailed {
-                tab_id: "tab".into(),
-                detail: "断开".into(),
-            },
-        );
-        frames.remember_failure("tab".into(), fail.clone());
-        let _ = (tx.send(fail.clone()), tx.send(fail.clone()));
-        let lagged = rx.recv().await;
-        assert!(matches!(
-            lagged,
-            Err(broadcast::error::RecvError::Lagged(1))
+pub(super) async fn read_hello(
+    channel: &dyn Channel,
+) -> Result<(u16, Option<String>, Option<u64>), ErrorPayload> {
+    let bytes = match tokio::time::timeout(std::time::Duration::from_secs(5), channel.recv()).await
+    {
+        Ok(Ok(Some(bytes))) => bytes,
+        Ok(Ok(None)) | Ok(Err(_)) => return Err(ErrorCode::Disconnected.into()),
+        Err(_) => return Err(ErrorCode::Timeout.into()),
+    };
+    if bytes.len() > 16 * 1024 {
+        return Err(ErrorPayload::new(
+            ErrorCode::ProtocolMismatch,
+            "Hello 帧超出大小上限",
         ));
-        assert!(control_events(&WebFrames::default(), lagged.clone()).is_empty());
-        let rec = control_events(&frames, lagged);
-        assert!(matches!(rec.as_slice(), [e] if matches!(e.event, Event::WebPreviewFailed { .. })));
-        assert!(!frames.forward_control(&rec[0], |_| false));
-        assert_eq!(frames.failures(None).len(), 1);
-        assert!(frames.forward_control(&rec[0], |_| true));
-        assert!(control_events(&frames, Ok(rx.try_recv().unwrap())).is_empty());
-        frames.remember_failure("tab".into(), fail.clone());
-        assert_eq!(control_events(&frames, Ok(fail.clone())).len(), 1);
-        assert!(frames.forward_control(&fail, |_| true));
-        assert!(frames.failures(None).is_empty());
+    }
+    match serde_json::from_slice::<ClientFrame>(&bytes) {
+        Ok(ClientFrame::Hello {
+            protocol_version,
+            token,
+            since_seq,
+        }) => Ok((protocol_version, token.filter(|v| !v.is_empty()), since_seq)),
+        Ok(_) => Err(ErrorPayload::new(
+            ErrorCode::ProtocolMismatch,
+            "首帧不是 Hello",
+        )),
+        Err(err) => Err(ErrorPayload::new(
+            ErrorCode::ProtocolMismatch,
+            err.to_string(),
+        )),
     }
 }
+
+#[derive(serde::Deserialize)]
+struct RequestHeader<'a> {
+    frame: &'a str,
+    id: u64,
+}
+
+/// 轻量提取未知请求帧的 `id`（不分配 `serde_json::Value` 树，防止大帧二次解析放大）。
+pub(super) fn request_id(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() > 64 * 1024 {
+        return None;
+    }
+    let header: RequestHeader<'_> = serde_json::from_slice(bytes).ok()?;
+    (header.frame == "request").then_some(header.id)
+}
+
+#[cfg(test)]
+#[path = "stream_sync_tests.rs"]
+mod tests;

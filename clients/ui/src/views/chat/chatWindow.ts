@@ -22,7 +22,7 @@ export interface ScrollNotificationTarget {
   requestId?: string;
 }
 
-export interface ViewportAnchor {
+interface ViewportAnchor {
   key: string;
   topOffset: number;
 }
@@ -97,9 +97,11 @@ export function computeChatWindow(
 ): ChatWindowRange {
   const n = entries.length;
   if (n === 0) return { start: 0, end: -1, topPx: 0, bottomPx: 0 };
-  if (n <= CHAT_VIRTUAL_THRESHOLD || viewHeight <= 0) {
+  if (n <= CHAT_VIRTUAL_THRESHOLD) {
     return { start: 0, end: n - 1, topPx: 0, bottomPx: 0 };
   }
+  // 尚未测到容器时估算一屏，不能让缓存历史全量挂载。
+  if (viewHeight <= 0) viewHeight = 800;
   const { offsets, total } = buildOffsets(entries, heights);
   const hAt = (i: number) => heights.get(entries[i]!.key) ?? ESTIMATED_ENTRY_H;
   let start: number;
@@ -178,10 +180,11 @@ export function alignToViewportAnchor(
   scrollEl: HTMLDivElement,
   flowEl: HTMLDivElement | null,
   anchor: ViewportAnchor | null,
-): boolean {
-  if (!flowEl || !anchor) return false;
+): boolean | null {
+  // null 表示找不到锚点；false 表示已对齐，无需估算补偿。
+  if (!flowEl || !anchor) return null;
   const node = entryNodes(flowEl).find((n) => n.dataset.entryKey === anchor.key);
-  if (!node) return false;
+  if (!node) return null;
   const boxTop = scrollEl.getBoundingClientRect().top;
   const drift = node.getBoundingClientRect().top - boxTop - anchor.topOffset;
   if (Math.abs(drift) < 1) return false;
@@ -204,7 +207,7 @@ export function capturePrependAnchor(el: HTMLDivElement, flowEl: HTMLDivElement 
   };
 }
 
-export type PrependAnchor = ReturnType<typeof capturePrependAnchor>;
+type PrependAnchor = ReturnType<typeof capturePrependAnchor>;
 
 export function computePrependDelta(
   el: HTMLDivElement,
@@ -224,3 +227,39 @@ export function computePrependDelta(
   const baseH = anchor?.scrollHeight ?? lastScrollH;
   return baseH > 0 ? el.scrollHeight - baseH : 0;
 }
+
+/** 每个会话只创建一次；滚动、手势与异步测量共享同一份状态。 */
+export function createChatScrollState(firstSeq: number | null, lastSeq: number, count: number) {
+  return {
+    stick: true,
+    jumping: false,
+    jumpTarget: 0,
+    touch: "idle" as "idle" | "hold" | "deferred" | "scrolled",
+    touchY: null as number | null,
+    lastClientH: 0,
+    lastScrollH: 0,
+    lastScrollTop: 0,
+    programmaticTop: null as number | null,
+    followRaf: null as number | null,
+    windowRaf: null as number | null,
+    skipRaf: null as number | null,
+    skipPin: false,
+    suppressFollow: false,
+    suppressTopLoad: false,
+    pendingAnchor: null as PrependAnchor | null,
+    viewAnchor: null as ViewportAnchor | null,
+    prevFirstSeq: firstSeq,
+    prevLastSeq: lastSeq,
+    prevEntryCount: count,
+    opened: false,
+    appliedTargetId: null as number | null,
+    lastMatchKey: null as string | null,
+    heights: new Map<string, number>(),
+    focusKey: null as string | null,
+    focusIndex: null as number | null,
+    vh: 0,
+    range: { start: 0, end: -1, topPx: 0, bottomPx: 0 } as ChatWindowRange,
+  };
+}
+
+export type ChatScrollState = ReturnType<typeof createChatScrollState>;

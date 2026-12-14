@@ -135,33 +135,37 @@ export function useModalBack(onClose: () => void, open = true) {
 
 /** 点击 ref 之外的区域或触发返回键时关闭（兼容鼠标与触控，同时忽略 Portal 弹层内部点击）。 */
 export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, onClose: () => void) {
+  // 回调更新不应重新入栈，避免背景弹层因重绘跳到前面。
+  const close = useRef(onClose);
+  close.current = onClose;
   useEffect(() => {
     if (!open) return;
+    const dismiss = () => close.current();
     const onDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
       if (ref.current?.contains(target)) return;
       if (target instanceof Element && target.closest("[data-mesh-popover]")) return;
-      suppressNextClick(e.pointerType);
-      onClose();
+      suppressNextClick(e);
+      dismiss();
     };
-    openMenus.add(onClose);
+    openMenus.add(dismiss);
     const offEscape = registerEscapeHandler(() => {
-      onClose();
+      dismiss();
       return true;
     });
     const offBack = registerBackHandler(() => {
-      onClose();
+      dismiss();
       return true;
     });
     document.addEventListener("pointerdown", onDown);
     return () => {
-      openMenus.delete(onClose);
+      openMenus.delete(dismiss);
       offEscape();
       offBack();
       document.removeEventListener("pointerdown", onDown);
     };
-  }, [ref, open, onClose]);
+  }, [ref, open]);
 }
 
 function avoidSplitSurrogate(text: string, index: number): number {

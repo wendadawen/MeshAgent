@@ -124,6 +124,33 @@ export function resolveRelativeWorkspacePath(
   return resolveDecodedRelativePath(decoded, baseFilePath);
 }
 
+/** URL 的查询和片段必须在解码前剥离，保留文件名中的字面 #、? 与 %。 */
+function decodeLocalPath(text: string): string | null {
+  if (!text || CONTROL_CHAR_RE.test(text)) return null;
+  if (/^file:/i.test(text)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(text);
+    } catch {
+      return null;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host && host !== "localhost") return null;
+    text = parsed.pathname;
+    if (/^\/[a-zA-Z]:\//.test(text)) text = text.slice(1);
+  }
+
+  const decodedPath = safeDecode(text);
+  if (decodedPath === null) return null;
+  return decodedPath.replace(/\\/g, "/");
+}
+
+export function resolveWorkspaceImageRef(src: string, baseFilePath?: string): string | null {
+  const path = decodeLocalPath(src.trim().split(/[?#]/)[0] ?? "");
+  if (!path) return null;
+  return isAbsoluteFilePath(path) ? path : resolveDecodedRelativePath(path, baseFilePath);
+}
+
 function parseFileTarget(rawHref: string): {
   path: string;
   line?: number;
@@ -155,22 +182,9 @@ function parseFileTarget(rawHref: string): {
     text = text.slice(0, queryIdx);
   }
 
-  if (/^file:/i.test(text)) {
-    let parsed: URL;
-    try {
-      parsed = new URL(text);
-    } catch {
-      return { path: "", line, endLine };
-    }
-    const host = parsed.hostname.toLowerCase();
-    if (host && host !== "localhost") return { path: "", line, endLine };
-    text = parsed.pathname;
-    if (/^\/[a-zA-Z]:\//.test(text)) text = text.slice(1);
-  }
-
-  const decodedPath = safeDecode(text);
-  if (decodedPath === null) return { path: "", line, endLine };
-  text = decodedPath.replace(/\\/g, "/");
+  const decodedPath = decodeLocalPath(text);
+  if (!decodedPath) return { path: "", line, endLine };
+  text = decodedPath;
 
   // 支持 `foo.rs:120`、`foo.rs:120:4`、`foo.rs:10-20` 或 `foo.rs:L10-L20` 行号后缀（跳过 Windows 盘符 `C:/`）。
   if (line === undefined) {

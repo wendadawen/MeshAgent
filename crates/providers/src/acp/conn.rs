@@ -45,6 +45,8 @@ pub(super) struct LiveConn {
     applied_model: Mutex<Option<DesiredModel>>,
     /// 仅在服务端未开放原生 systemPrompt 且本次新建原生线程时有值，首轮成功后清空。
     pub pending_runtime_prompt: Mutex<Option<String>>,
+    /// 记录本连接是否曾向 ACP 回复过 `allow_always`；在 `Ask` 模式下需重启该连接清除永久放行缓存。
+    pub used_allow_always: AtomicBool,
 }
 
 impl LiveProcess for LiveConn {
@@ -71,6 +73,7 @@ impl LiveConn {
             parameterized: false,
             applied_model: Mutex::new(None),
             pending_runtime_prompt: Mutex::new(None),
+            used_allow_always: AtomicBool::new(false),
         }
     }
 }
@@ -102,18 +105,18 @@ pub(super) struct AcpState {
     pub approvals: PendingMap<PendingApproval>,
     pub flags: TurnFlags,
     pub active_prompt: Mutex<Option<ActivePrompt>>,
-    /// 记录本连接是否曾向 ACP 回复过 `allow_always`；在 `Ask` 模式下需重启连接清除服务端永久放行缓存。
-    pub used_allow_always: AtomicBool,
 }
 
 impl AcpState {
-    /// 若当前处于 `Ask` 模式且本连接曾放行过 `allow_always`，立即关闭连接清除永久放行缓存。
+    /// 若当前处于 `Ask` 模式且存活连接曾放行过 `allow_always`，立即关闭该连接清除永久放行缓存。
     /// 调用方须自行确保当前时机允许关闭连接（如 `set_permission` 在空闲态调用，或 `run_turn` 轮末 / `execute_turn` 轮首调用）。
     pub(super) async fn reset_allow_always_conn(&self) {
         if *self.permission.lock().await == PermissionMode::Ask
-            && self.used_allow_always.swap(false, Ordering::SeqCst)
+            && let Some(live) = self.conn.get().await
+            && live.used_allow_always.swap(false, Ordering::SeqCst)
         {
-            self.conn.shutdown().await;
+            let _ = self.conn.clear_if(|cur| Arc::ptr_eq(cur, &live)).await;
+            live.shutdown().await;
         }
     }
 
@@ -204,6 +207,7 @@ impl AcpState {
             parameterized: supports_parameters && super::parameters::available(&session_res),
             applied_model: Mutex::new(None),
             pending_runtime_prompt: Mutex::new(pending_runtime_prompt),
+            used_allow_always: AtomicBool::new(false),
         });
         if let Err(err) = self.sync_model(&live).await {
             rpc.shutdown().await;
@@ -424,15 +428,18 @@ async fn handle_permission(
             let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
             return;
         }
-        if parsed.allow_is_always {
-            state.used_allow_always.store(true, Ordering::SeqCst);
-        }
         let outcome = permission_outcome(
             ApprovalDecision::Allow,
             parsed.allow_option_id.as_deref(),
             parsed.deny_option_id.as_deref(),
         );
-        let _ = rpc.reply_ok(rpc_id, outcome).await;
+        if rpc.reply_ok(rpc_id, outcome).await.is_ok()
+            && parsed.allow_is_always
+            && let Some(live) = state.conn.get().await
+            && Arc::ptr_eq(&live.rpc, rpc)
+        {
+            live.used_allow_always.store(true, Ordering::SeqCst);
+        }
         return;
     }
     let pending = PendingApproval {

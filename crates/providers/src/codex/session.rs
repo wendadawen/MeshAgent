@@ -311,10 +311,20 @@ async fn start_turn(
         }
         *gate = Some(Default::default());
     }
-    let res = live
+    let res = match live
         .rpc
-        .call("turn/start", params, Some(TURN_START_TIMEOUT))
-        .await?;
+        .call_detailed("turn/start", params, Some(TURN_START_TIMEOUT))
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            // 超时或本地未知结果时服务端可能已接收 turn/start，关停连接杜绝孤儿原生回合冲突。
+            if matches!(err, crate::stdio::jsonrpc::RpcFailure::Local(_)) {
+                live.rpc.shutdown().await;
+            }
+            return Err(err.into());
+        }
+    };
     let tid = res
         .pointer("/turn/id")
         .and_then(Value::as_str)

@@ -233,7 +233,13 @@ mod tests {
         drop(tx);
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            run_pump(rx, manager.engine.clone(), live.clone(), generation),
+            run_pump(
+                rx,
+                Vec::new(),
+                manager.engine.clone(),
+                live.clone(),
+                generation,
+            ),
         )
         .await?;
         let mut finishes = vec![];

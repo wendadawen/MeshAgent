@@ -185,7 +185,7 @@ pub(super) async fn reserve_turn(
             Some(Err(err)) => {
                 drop(guard);
                 let error = ErrorPayload::new(ErrorCode::TurnFailed, err.to_string());
-                fail_committed_launch(engine, live, None, error).await;
+                fail_committed_launch(engine, live, None, error, true).await;
                 return Err(LaunchError::Committed(err));
             }
         }

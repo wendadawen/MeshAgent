@@ -166,10 +166,12 @@ pub(crate) fn resolve_client_ip(
     }
     if let Some(real_ip) = req
         .headers()
-        .get("x-real-ip")
+        .get_all("x-real-ip")
+        .iter()
+        .rev()
         .map(|v| String::from_utf8_lossy(v.as_bytes()))
-        .and_then(|v| v.trim().parse::<IpAddr>().ok())
-        .map(unmap_ipv4)
+        .filter_map(|v| v.trim().parse::<IpAddr>().ok().map(unmap_ipv4))
+        .find(|ip| !ip.is_loopback() && !trusted_proxies.contains(ip))
     {
         return real_ip;
     }
@@ -290,12 +292,17 @@ fn prune_bucket(q: &mut VecDeque<Instant>, now: Instant) {
     }
 }
 
-fn cap_buckets(map: &mut HashMap<IpAddr, VecDeque<Instant>>, ip: IpAddr, now: Instant) {
+fn cap_buckets(
+    map: &mut HashMap<IpAddr, VecDeque<Instant>>,
+    ip: IpAddr,
+    now: Instant,
+    full_threshold: usize,
+) {
     if !map.contains_key(&ip)
         && map.len() >= MAX_TRACKED_IPS
         && let Some(oldest) = map
             .iter()
-            .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
+            .min_by_key(|(_, q)| (q.len() >= full_threshold, q.back().copied().unwrap_or(now)))
             .map(|(k, _)| *k)
     {
         map.remove(&oldest);
@@ -354,7 +361,7 @@ impl IpGuard {
                 return Err("handshake rate limit exceeded");
             }
         }
-        cap_buckets(&mut state.handshakes, ip, now);
+        cap_buckets(&mut state.handshakes, ip, now, MAX_LINK_HANDSHAKES_PER_IP);
         state.handshakes.entry(ip).or_default().push_back(now);
         state.active.insert(ip, cur + 1);
         state.unauth_active.insert(ip, cur_unauth + 1);
@@ -393,7 +400,7 @@ impl IpGuard {
             .unwrap_or_else(|poison| poison.into_inner());
         let now = Instant::now();
         maybe_prune(&mut state, now);
-        cap_buckets(&mut state.auth_fails, ip, now);
+        cap_buckets(&mut state.auth_fails, ip, now, MAX_AUTH_FAILS_PER_IP);
         let q = state.auth_fails.entry(ip).or_default();
         prune_bucket(q, now);
         if q.len() < MAX_AUTH_FAILS_PER_IP {

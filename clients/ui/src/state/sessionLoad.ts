@@ -16,6 +16,7 @@ import type { Timeline } from "./types";
 
 const MAX_CACHED_TIMELINES = 24;
 const MAX_STALE_RETRIES = 2;
+const pageRequests = new Map<string, symbol>();
 
 function pruneTimelines(
   timelines: Record<string, Timeline>,
@@ -188,6 +189,10 @@ export async function loadEarlier(sessionId: string) {
     return;
   }
   const beforeSeq = current.firstSeq;
+  // 同 Hub 重连、漏帧重拉后，游标可能相同，只有这次请求能结算自己的加载态。
+  const request = Symbol();
+  pageRequests.set(sessionId, request);
+  const ownsPage = () => isHubEpoch(epoch) && pageRequests.get(sessionId) === request;
   useMesh.setState((s) => {
     const tl = s.timelines[sessionId];
     return tl
@@ -208,7 +213,7 @@ export async function loadEarlier(sessionId: string) {
       before_seq: beforeSeq,
       limit: null,
     });
-    if (!isHubEpoch(epoch)) return;
+    if (!ownsPage()) return;
     if (detail.type !== "session_detail") {
       failed = true;
       throw unexpected(detail);
@@ -226,10 +231,11 @@ export async function loadEarlier(sessionId: string) {
     });
   } catch (err) {
     failed = true;
-    if (isHubEpoch(epoch)) reportError(err);
+    if (ownsPage()) reportError(err);
   } finally {
-    if (!applied) {
-      const sameEpoch = isHubEpoch(epoch);
+    const currentRequest = ownsPage();
+    if (pageRequests.get(sessionId) === request) pageRequests.delete(sessionId);
+    if (currentRequest && !applied) {
       useMesh.setState((s) => {
         if (s.hubId !== targetHubId) return s;
         const latest = s.timelines[sessionId];
@@ -240,7 +246,7 @@ export async function loadEarlier(sessionId: string) {
             [sessionId]: {
               ...latest,
               loadingMore: false,
-              ...(sameEpoch && failed ? { loadEarlierFailed: true } : {}),
+              ...(failed ? { loadEarlierFailed: true } : {}),
             },
           },
         };

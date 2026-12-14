@@ -1,6 +1,6 @@
 // 正式输入、轮内插话与系统唤醒通知：普通输入保持气泡，后台任务与定时唤醒默认折叠为紧凑系统条。
 import { memo, useMemo, useState, type MouseEvent } from "react";
-import { CHAT_RELEASE_STICK_EVENT } from "./useChatScroll";
+import { CHAT_RELEASE_STICK_EVENT } from "./chatScrollInput";
 import { Icon } from "../../components/Icon";
 import { IconButton, ImageAttachments } from "../../components/controls";
 import { clock, fullTime } from "../../state/format";

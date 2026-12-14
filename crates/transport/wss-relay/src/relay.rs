@@ -40,7 +40,7 @@ use crate::pipe::{WsStream, close_ws, pipe_bidirectional};
 const BRIDGE_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const PING_INTERVAL: Duration = Duration::from_secs(20);
-/// 允许连续错失 3 次 Pong（约 60 秒）再判定失活，避免单次网络抖动误踢健康 Hub。
+/// 允许连续错失 3 次 Pong（第 4 个心跳周期触发，约 80 秒）再判定失活，避免单次网络抖动误踢健康 Hub。
 const MAX_MISSED_PONGS: u8 = 3;
 /// 三类并发槽彻底隔离：预握手（256）、未认证/已认证 `/link`（640）、已认证 `/hub` + `/bridge`（384）。
 const MAX_PRE_HANDSHAKE_CONNS: usize = 256;

@@ -193,6 +193,9 @@ impl SessionManager {
         let _action = live.action.lock().await;
         let (current, driver, applied_auto_compact) = {
             let state = live.inner.lock().await;
+            if state.session.archived {
+                return Err(SessionError::Archived);
+            }
             (
                 state.session.clone(),
                 state.driver.clone(),
@@ -295,7 +298,13 @@ impl SessionManager {
     ) -> Result<Session, SessionError> {
         let live = self.live_for(session_id).await?;
         let _action = live.action.lock().await;
-        let driver = live.inner.lock().await.driver.clone();
+        let driver = {
+            let state = live.inner.lock().await;
+            if state.session.archived {
+                return Err(SessionError::Archived);
+            }
+            state.driver.clone()
+        };
         if let Some(driver) = driver {
             driver
                 .set_permission(permission)

@@ -10,7 +10,7 @@ import {
 import workerUrl from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?url";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
-import { base64ToBytes } from "./filePreviewHelpers";
+import { base64ToBytes } from "../../state/bytes";
 import styles from "./PdfPreview.module.css";
 
 const MAX_RENDER_PIXELS = 12_000_000;

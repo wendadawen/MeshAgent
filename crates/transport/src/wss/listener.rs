@@ -116,6 +116,8 @@ async fn hub_control_loop(
     tx: mpsc::Sender<Box<dyn Channel>>,
 ) {
     let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_BRIDGES));
+    // 托管所有在途建桥任务，避免控制连接抖动误杀健康建桥，且监听器释放时统一取消无泄漏。
+    let mut bridges = tokio::task::JoinSet::new();
     let mut backoff = INITIAL_BACKOFF;
     let relay_label = sanitize_relay_url_for_pairing(&relay_url);
 
@@ -154,6 +156,7 @@ async fn hub_control_loop(
                 loop {
                     tokio::select! {
                         _ = tx.closed() => return,
+                        Some(_) = bridges.join_next(), if !bridges.is_empty() => {}
                         _ = sleep_until(read_deadline) => {
                             debug!("WSS 中继控制连接心跳超时，准备重连");
                             break;
@@ -210,7 +213,7 @@ async fn hub_control_loop(
                                         let tls = tls_cfg.clone();
                                         let tx = tx.clone();
                                         let u_tx = unlock_tx.clone();
-                                        tokio::spawn(async move {
+                                        bridges.spawn(async move {
                                             let _permit = permit;
                                             bridge_and_enqueue(relay, conn_id, kp, tls, tx, u_tx).await;
                                         });

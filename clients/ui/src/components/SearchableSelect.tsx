@@ -6,14 +6,14 @@ import { isNativeImeEvent, useCompositionGuard } from "./keys";
 import { MenuTitle, Popover, suppressNextClick } from "./overlays";
 import styles from "./SearchableSelect.module.css";
 
-export interface SelectOption {
+interface SelectOption {
   value: string;
   label: string;
   meta?: string;
   keywords?: string;
 }
 
-export interface SelectGroup {
+interface SelectGroup {
   label?: string;
   options: SelectOption[];
 }
@@ -84,7 +84,7 @@ export function SearchableSelect(props: {
       if (!(target instanceof Node)) return;
       if (wrapRef.current?.contains(target) || popRef.current?.contains(target)) return;
       e.stopPropagation();
-      suppressNextClick(e.pointerType);
+      suppressNextClick(e);
       setOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {

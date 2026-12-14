@@ -74,7 +74,6 @@ async fn setup_unpumped(
         approvals: PendingMap::default(),
         flags: TurnFlags::default(),
         active_prompt: Mutex::new(None),
-        used_allow_always: AtomicBool::new(false),
     });
     state
         .conn

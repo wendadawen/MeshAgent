@@ -108,7 +108,7 @@ export function selectSession(sessionId: string) {
   void refreshCollabIfDirty(sessionId);
 }
 
-export interface NewSession {
+interface NewSession {
   provider: ProviderKind;
   model: string | null;
   effort: string | null;
@@ -255,7 +255,7 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
   }
 }
 
-export interface SwitchAgentInput {
+interface SwitchAgentInput {
   sessionId: string;
   provider: ProviderKind;
   model: string | null;

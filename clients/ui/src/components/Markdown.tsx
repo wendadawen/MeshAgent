@@ -357,19 +357,16 @@ const REMARK: Options["remarkPlugins"] = [
   remarkMath,
   remarkSafeMath,
 ];
-const REHYPE: Options["rehypePlugins"] = [
-  rehypeRaw,
-  rehypeProtectLocalLinks,
-  [rehypeSanitize, SANITIZE_SCHEMA],
-  [rehypeKatex, { throwOnError: false, strict: false, errorColor: "inherit", trust: false }],
-  [rehypeHighlight, { detect: false, ignoreMissing: true }],
-];
-// 流式末尾活跃块跳过整段语法高亮，待该块闭合或回复完成瞬间自动切入完整高亮，大幅降低流式 CPU 占用。
 const REHYPE_STREAMING_TAIL: Options["rehypePlugins"] = [
   rehypeRaw,
   rehypeProtectLocalLinks,
   [rehypeSanitize, SANITIZE_SCHEMA],
   [rehypeKatex, { throwOnError: false, strict: false, errorColor: "inherit", trust: false }],
+];
+// 流式末块只跳过高亮，完成后按整篇语义解析（引用定义、松散列表可能跨空行）。
+const REHYPE: Options["rehypePlugins"] = [
+  ...REHYPE_STREAMING_TAIL,
+  [rehypeHighlight, { detect: false, ignoreMissing: true }],
 ];
 
 /** 统计一行里真实的 `<details>` 开闭次数，跳过反引号行内代码。 */
@@ -466,8 +463,8 @@ export const Markdown = memo(function Markdown(props: {
   const { onOpenLink, onResolveImage, onCopy, streaming = false } = props;
   const source = useMemo(() => normalizeMathDelimiters(props.text), [props.text]);
   const blocks = useMemo(
-    () => (source.length > 320 ? splitStreamingBlocks(source) : null),
-    [source],
+    () => (streaming && source.length > 320 ? splitStreamingBlocks(source) : null),
+    [streaming, source],
   );
   const runtime = useMemo<MarkdownRuntime>(
     () => ({ streaming, onOpenLink, onResolveImage, onCopy }),
@@ -479,11 +476,7 @@ export const Markdown = memo(function Markdown(props: {
       <div className={streaming ? `${styles.md} ${styles.streaming}` : styles.md}>
         {blocks && blocks.length > 1 ? (
           blocks.map((block, idx) => (
-            <MarkdownBlock
-              key={idx}
-              source={block}
-              light={streaming && idx === blocks.length - 1}
-            />
+            <MarkdownBlock key={idx} source={block} light={idx === blocks.length - 1} />
           ))
         ) : (
           <MarkdownBlock source={source} light={streaming} />

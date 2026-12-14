@@ -83,11 +83,14 @@ impl SessionManager {
             return Err(SessionError::Archived);
         }
         live.ensure_driver(&self.engine).await?;
+        let need_warm = live.inner.lock().await.session.external_id.is_none();
         let driver = live.inner.lock().await.driver.clone();
         let Some(driver) = driver else {
             return Err(SessionError::Provider("会话驱动未就绪".into()));
         };
-        driver.warm_up().await.map_err(provider_err)?;
+        if need_warm {
+            driver.warm_up().await.map_err(provider_err)?;
+        }
         let now = now_ms();
         let (rev, session) = {
             let mut state = live.inner.lock().await;

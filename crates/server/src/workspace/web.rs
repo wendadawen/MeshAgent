@@ -203,12 +203,23 @@ impl WebPreviewManager {
                 ProxyTargetDecision::Reject
             };
         }
+        let mut matched_owner = false;
         for id in [Some(tid), opener, opener_frame].into_iter().flatten() {
-            if !id.is_empty() && owners.owner_of(id).is_some_and(|o| o != owner_id) {
-                return ProxyTargetDecision::Reject;
+            if !id.is_empty()
+                && let Some(o) = owners.owner_of(id)
+            {
+                if o != owner_id {
+                    return ProxyTargetDecision::Reject;
+                }
+                matched_owner = true;
             }
         }
-        ProxyTargetDecision::NonPage
+        // 非页面目标（worker / OOP iframe）仅在明确归属本会话或属于 browser 根节点时放行，避免跨会话泄露。
+        if matched_owner || ttype == "browser" {
+            ProxyTargetDecision::NonPage
+        } else {
+            ProxyTargetDecision::Reject
+        }
     }
 
     /// 仅用于真机集成测试：绑定指定隔离 Chrome 端口，避免触碰宿主机正在使用的 9222 浏览器。

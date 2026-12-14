@@ -61,7 +61,7 @@ pub(super) fn tool_definitions() -> Value {
         },
         {
             "name": "mesh_team_list_children",
-            "description": "List child sessions delegated by this parent session (with turn status, unread count, and pending questions). Each child lists only its 20 most recent turns; total_turns gives the full count.",
+            "description": "List child sessions delegated by this parent session (with turn status, unhandled count, and pending questions). Each child lists only its 20 most recent turns; total_turns gives the full count.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": annotations(true, false, true)
         },

@@ -25,8 +25,6 @@ import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import moreStyles from "./MorePages.module.css";
 import styles from "./Settings.module.css";
 
-export { formatShellArgs, parseEnvLines, parseShellArgs };
-
 const MIRROR_MODES: { value: UpdateMirrorMode; label: string }[] = [
   { value: "auto", label: "自动" },
   { value: "direct", label: "直连 GitHub" },
@@ -348,16 +346,15 @@ export function AboutPage() {
   const supported = useUpdater((s) => s.supported);
   const update = useUpdater((s) => s.state);
   const config = useUpdater((s) => s.config);
-  const [customUrl, setCustomUrl] = useState(config.customUrl);
+  const [customDraft, setCustomDraft] = useState<string | null>(null);
+  const customUrl = customDraft ?? config.customUrl;
   const [savingMirror, setSavingMirror] = useState(false);
   const [startingUpdate, setStartingUpdate] = useState(false);
   const savingMirrorRef = useRef(false);
   const startingUpdateRef = useRef(false);
-  const savedCustomUrlRef = useRef(config.customUrl);
-  savedCustomUrlRef.current = config.customUrl;
 
   useEffect(() => {
-    setCustomUrl(savedCustomUrlRef.current);
+    setCustomDraft(null);
   }, [config.mode]);
 
   useEffect(() => {
@@ -406,10 +403,14 @@ export function AboutPage() {
     if (savingMirrorRef.current) return;
     savingMirrorRef.current = true;
     setSavingMirror(true);
-    void saveUpdateConfig(patch).finally(() => {
-      savingMirrorRef.current = false;
-      setSavingMirror(false);
-    });
+    void saveUpdateConfig(patch)
+      .then((ok) => {
+        if (ok && patch.customUrl !== undefined) setCustomDraft(null);
+      })
+      .finally(() => {
+        savingMirrorRef.current = false;
+        setSavingMirror(false);
+      });
   };
 
   return (
@@ -448,6 +449,7 @@ export function AboutPage() {
           <Row label="启动时自动检查更新">
             <Switch
               on={config.autoCheck}
+              disabled={savingMirror}
               label="启动时自动检查更新"
               onChange={(autoCheck) => saveMirror({ autoCheck })}
             />
@@ -472,7 +474,7 @@ export function AboutPage() {
                   grow
                   disabled={busy || savingMirror}
                   value={customUrl}
-                  onChange={(e) => setCustomUrl(e.target.value)}
+                  onChange={(e) => setCustomDraft(e.target.value)}
                   placeholder="https://你的加速镜像域名/"
                 />
                 <Button

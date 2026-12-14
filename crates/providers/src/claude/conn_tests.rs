@@ -43,7 +43,7 @@ fn test_state(
         ready_gate: Mutex::new(()),
         approvals: PendingMap::default(),
         questions: PendingMap::default(),
-        control_waiters: Mutex::new(HashMap::new()),
+        control_waiters: std::sync::Mutex::new(HashMap::new()),
         parser: Mutex::new(ClaudeTurnParser::new(ext)),
         quota_cache: Arc::new(ClaudeQuotaCache::default()),
         flags: TurnFlags::default(),
@@ -443,7 +443,7 @@ async fn control_response_only_resolves_waiter_of_same_channel() {
     state
         .control_waiters
         .lock()
-        .await
+        .unwrap_or_else(|e| e.into_inner())
         .insert("req-1".into(), (Arc::as_ptr(&new_ch) as usize, tx));
 
     let old_pump = tokio::spawn(pump_claude(

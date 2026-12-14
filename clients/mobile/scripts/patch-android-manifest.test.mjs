@@ -48,7 +48,8 @@ test("patchMainActivityKt 注入安全区、返回键、通知 Intent 缓冲与�
   assert.match(once, /ApkUpdater\(this, webView\)/);
   assert.match(once, /MeshAndroidHost/);
   assert.match(once, /host\.startNetworkMonitor\(\)/);
-  assert.match(once, /meshHost\?\.abortAllSaveFiles\(\)/);
+  assert.doesNotMatch(once, /meshHost\?\.abortAllSaveFiles\(\)/);
+  assert.equal(once.match(/meshHost\?\.destroy\(\)/g)?.length, 2);
   assert.match(once, /meshHost\?\.destroy\(\)/);
   assert.match(once, /KeepAliveService\.refreshNotification/);
   assert.match(once, /mesh-host-resume/);
@@ -127,6 +128,8 @@ test("Android 原生保活、剪贴板与恢复安装源码满足关键不变量
   assert.match(keepAlive, /Build\.VERSION\.SDK_INT < Build\.VERSION_CODES\.N/);
   assert.match(keepAlive, /registerDefaultNetworkCallback/);
   assert.match(keepAlive, /unregisterNetworkCallback/);
+  assert.match(keepAlive, /val active = cm\.activeNetwork[\s\S]+lastNetworkHandle = active\?\.networkHandle[\s\S]+registerDefaultNetworkCallback/);
+  assert.equal(keepAlive.match(/callback !== this/g)?.length, 3);
   assert.match(keepAlive, /override fun onAvailable\(/);
   assert.match(keepAlive, /override fun onLost\(/);
   assert.match(keepAlive, /override fun onCapabilitiesChanged\(/);
@@ -147,6 +150,8 @@ test("Android 原生保活、剪贴板与恢复安装源码满足关键不变量
   assert.match(hostBridge, /private val savesLock = Any\(\)/);
   assert.match(hostBridge, /val ioLock: Any = Any\(\)/);
   assert.match(hostBridge, /fun abortAllSaveFiles\(\)/);
+  assert.match(hostBridge, /fun destroy\(\)[\s\S]+destroyed = true[\s\S]+abortAllSaveFiles\(\)/);
+  assert.match(hostBridge, /saveCleanup\.execute \{\s*for \(entry in drained\) cleanupPendingSave\(entry\)/);
   assert.match(hostBridge, /parsed\.userInfo != null/);
   assert.match(hostBridge, /scheme != "https" && scheme != "http"/);
   assert.match(hostBridge, /SAFE_MIME_REGEX/);

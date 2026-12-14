@@ -3,7 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_protocol::{ContextResetKind, ErrorCode, ErrorPayload, Event, StreamChannel, TurnUsage};
+use mesh_protocol::{
+    ContextResetKind, ErrorCode, ErrorPayload, Event, SessionStatus, StreamChannel, TurnUsage,
+};
 use mesh_providers::DriverEvent;
 use tokio::sync::{MutexGuard, mpsc};
 use tokio::time::Instant;
@@ -82,12 +84,24 @@ fn trim_trailing_chars(buf: &mut String, count: usize) -> usize {
 /// 持续消费单个活跃驱动会话的事件流，直到驱动关闭。
 pub(super) async fn run_pump(
     mut rx: mpsc::UnboundedReceiver<DriverEvent>,
+    deferred_startup: Vec<DriverEvent>,
     engine: Engine,
     live: Arc<LiveSession>,
     generation: u64,
 ) {
     let mut batch = DeltaBatch::default();
+    let mut startup = std::collections::VecDeque::from(deferred_startup);
     loop {
+        if let Some(event) = startup.pop_front() {
+            let Some(_action) = enter_gen(&live, generation).await else {
+                return;
+            };
+            if let Err(err) = handle_event(&engine, &live, event).await {
+                abort_pump(&engine, &live, generation, err).await;
+                return;
+            }
+            continue;
+        }
         tokio::select! {
             biased;
             _ = wait_deadline(batch.deadline) => {
@@ -167,17 +181,21 @@ async fn enter_gen(live: &LiveSession, generation: u64) -> Option<MutexGuard<'_,
     (live.inner.lock().await.driver_gen == generation).then_some(action)
 }
 
-/// 先刷出缓冲增量，再 `enter_gen`，保证事件严格晚于此前的流式文本；返回 `None` 表示泵已过期。
+/// 一次性取得 `live.action` 并核对代次后刷出缓冲增量，消除 flush 与事件处理之间的锁空窗。
 async fn with_gen<'a>(
     engine: &Engine,
     live: &'a LiveSession,
     batch: &mut DeltaBatch,
     generation: u64,
 ) -> Option<MutexGuard<'a, ()>> {
-    if !flush_batch(engine, live, batch, generation).await {
+    let action = enter_gen(live, generation).await?;
+    if let Some(event) = batch.take_event()
+        && let Err(err) = relay(engine, live, event).await
+    {
+        abort_pump(engine, live, generation, err).await;
         return None;
     }
-    enter_gen(live, generation).await
+    Some(action)
 }
 
 /// 在持有 `live.action` 并核对 `driver_gen == generation` 下刷出流式增量，杜绝旧进程残留增量污染切换后的新会话。
@@ -222,7 +240,17 @@ async fn abort_pump(engine: &Engine, live: &LiveSession, generation: u64, err: S
         commit_turn(engine, live, false, false, Some(error), None)
             .await
             .map(|_| ())
-    } else if let Some((rev, session)) = offline {
+    } else if let Some((mut rev, mut session)) = offline {
+        // 空闲态存在未消化系统唤醒时切为 Error，避免会话永久停留 Idle 且无法被空闲回收。
+        {
+            let mut state = live.inner.lock().await;
+            if !state.system_queue.is_empty() && state.session.status != SessionStatus::Error {
+                state.session.status = SessionStatus::Error;
+                let (next_rev, next_session) = state.snapshot();
+                rev = next_rev;
+                session = next_session;
+            }
+        };
         live.persist_snapshot(engine, rev, &session, None).await
     } else {
         return;
@@ -232,15 +260,29 @@ async fn abort_pump(engine: &Engine, live: &LiveSession, generation: u64, err: S
     }
 }
 
+/// 启动阶段仅消费与回合无关的元数据事件；回合/审批/提问事件保留至装好驱动后由事件泵顺序处理。
 pub(super) async fn apply_startup_events(
     engine: &Engine,
     live: &Arc<LiveSession>,
     rx: &mut mpsc::UnboundedReceiver<DriverEvent>,
-) -> Result<(), SessionError> {
+) -> Result<Vec<DriverEvent>, SessionError> {
+    let mut deferred = Vec::new();
     while let Ok(event) = rx.try_recv() {
-        handle_event(engine, live, event).await?;
+        let is_metadata = matches!(
+            event,
+            DriverEvent::ProcessStateChanged { .. }
+                | DriverEvent::SessionReset { .. }
+                | DriverEvent::ExternalId { .. }
+                | DriverEvent::ContextWindow { .. }
+                | DriverEvent::ContextUpdated { .. }
+        );
+        if is_metadata {
+            handle_event(engine, live, event).await?;
+        } else {
+            deferred.push(event);
+        }
     }
-    Ok(())
+    Ok(deferred)
 }
 
 async fn handle_event(

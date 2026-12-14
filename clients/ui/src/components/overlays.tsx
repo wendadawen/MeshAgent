@@ -49,22 +49,37 @@ export function registerEscapeHandler(handler: EscapeHandler, priority = 2): () 
   };
 }
 
-/** 触屏/手写笔在浮层外 pointerdown 触发关闭时，一次性拦截紧随的合成 click，避免点透下层元素。 */
-export function suppressNextClick(pointerType: string) {
-  if (pointerType !== "touch" && pointerType !== "pen") return;
+/** 只消耗当前触摸/笔抬起后的合成点击；拖动取消、下一次按下和键盘激活不能被误吞。 */
+export function suppressNextClick(down: PointerEvent) {
+  if (down.pointerType !== "touch" && down.pointerType !== "pen") return;
+  const ac = new AbortController();
+  const options = { capture: true, signal: ac.signal };
   let timer = 0;
   const cleanup = () => {
     window.clearTimeout(timer);
-    document.removeEventListener("click", block, true);
+    ac.abort();
   };
-  const block = (ev: MouseEvent) => {
-    cleanup();
-    ev.preventDefault();
-    ev.stopPropagation();
-    ev.stopImmediatePropagation();
-  };
-  document.addEventListener("click", block, true);
-  timer = window.setTimeout(cleanup, 400);
+  document.addEventListener("pointerdown", cleanup, options);
+  document.addEventListener("pointercancel", cleanup, options);
+  window.addEventListener("blur", cleanup, options);
+  document.addEventListener(
+    "pointerup",
+    (up) => {
+      if (up.pointerId !== down.pointerId) return;
+      document.addEventListener(
+        "click",
+        (click) => {
+          if (!click.detail || ("pointerId" in click && click.pointerId !== down.pointerId)) return;
+          cleanup();
+          click.preventDefault();
+          click.stopImmediatePropagation();
+        },
+        options,
+      );
+      timer = window.setTimeout(cleanup, 400);
+    },
+    options,
+  );
 }
 
 /** 通过 Portal 挂到 body 顶层并按锚点与可视视口边界自动钳位，兼容移动端软键盘与父容器 overflow 裁切。 */
@@ -198,12 +213,16 @@ export function Dialog(props: {
 }) {
   const { onClose } = props;
   const backdropDownRef = useRef(false);
-  useEffect(() => {
-    return registerEscapeHandler(() => {
-      onClose();
-      return true;
-    }, 1);
-  }, [onClose]);
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(
+    () =>
+      registerEscapeHandler(() => {
+        close.current();
+        return true;
+      }, 1),
+    [],
+  );
   return (
     <div
       className={styles.ovl}

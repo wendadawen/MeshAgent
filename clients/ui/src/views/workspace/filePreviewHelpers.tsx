@@ -1,10 +1,7 @@
-// 文件预览纯辅助函数：语言映射、Base64 解码、CSV/TSV 解析与行级语法高亮。
+// 文件预览纯辅助函数：语言映射、CSV/TSV 解析与行级语法高亮。
 
 import { createLowlight, common } from "lowlight";
 import type { ReactNode } from "react";
-import { base64ToBytes } from "../../state/bytes";
-
-export { base64ToBytes };
 
 const lowlight = createLowlight(common);
 
@@ -82,36 +79,6 @@ export function fileExt(path: string): string {
 
 export function fileName(path: string): string {
   return path.split("/").pop() || "download";
-}
-
-const IMAGE_CTRL_RE = /[\u0000-\u001f\u007f]/;
-
-/** 解码 Markdown 插图地址：校验 `file://` 主机，控制字符直接拒绝。 */
-export function decodeWorkspaceImageRef(src: string): string | null {
-  const trimmed = src.trim();
-  if (!trimmed || IMAGE_CTRL_RE.test(trimmed)) return null;
-  let decoded = trimmed;
-  try {
-    decoded = decodeURIComponent(trimmed);
-  } catch {
-    decoded = trimmed;
-  }
-  if (IMAGE_CTRL_RE.test(decoded)) return null;
-  if (/^file:/i.test(decoded)) {
-    let url: URL;
-    try {
-      url = new URL(decoded);
-    } catch {
-      return null;
-    }
-    const host = url.hostname.toLowerCase();
-    if (host && host !== "localhost") return null;
-    let path = url.pathname;
-    if (/^\/[a-zA-Z]:\//.test(path)) path = path.slice(1);
-    if (IMAGE_CTRL_RE.test(path)) return null;
-    return path;
-  }
-  return decoded.replace(/\\/g, "/");
 }
 
 export function parseDelimited(text: string, sep: string): string[][] {

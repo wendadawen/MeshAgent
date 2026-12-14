@@ -185,6 +185,26 @@ where
     let mut rx = pool.subscribe();
     let mut synced_names: HashMap<String, String> = HashMap::new();
     let mut active_hubs: HashSet<String> = HashSet::new();
+    // 串行有界写盘队列，避免多次改名在阻塞池乱序覆盖；仅在落盘成功后才记录已同步名称。
+    let (sync_tx, mut sync_rx) = tokio::sync::mpsc::channel::<(String, String)>(64);
+    let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<(String, String)>(64);
+    let sync_store = Arc::clone(&hubs);
+    let sync_worker = tokio::spawn(async move {
+        while let Some((id, name)) = sync_rx.recv().await {
+            let store = Arc::clone(&sync_store);
+            let id_save = id.clone();
+            let name_save = name.clone();
+            match tokio::task::spawn_blocking(move || store.sync_hub_name(&id_save, &name_save))
+                .await
+            {
+                Ok(Ok(_)) => {
+                    let _ = ack_tx.try_send((id, name));
+                }
+                Ok(Err(err)) => tracing::warn!("同步 Hub 名称失败: {err}"),
+                Err(err) => tracing::warn!("同步 Hub 名称任务异常退出: {err}"),
+            }
+        }
+    });
     let sync_and_emit_state = |hub_id: String,
                                state: ConnectionState,
                                synced_names: &mut HashMap<String, String>,
@@ -192,24 +212,14 @@ where
                                emit: &mut F| {
         if matches!(state, ConnectionState::Disconnected { .. }) {
             active_hubs.remove(&hub_id);
+            synced_names.remove(&hub_id);
         } else {
             active_hubs.insert(hub_id.clone());
         }
         if let ConnectionState::Connected { ref server, .. } = state
             && synced_names.get(&hub_id).map(String::as_str) != Some(server.name.as_str())
         {
-            let store = Arc::clone(&hubs);
-            let id = hub_id.clone();
-            let name = server.name.clone();
-            synced_names.insert(hub_id.clone(), server.name.clone());
-            // 落盘含原子重命名与 fsync，统一交由阻塞线程池执行，避免桌面与移动端事件转发卡顿。
-            tokio::spawn(async move {
-                let res =
-                    tokio::task::spawn_blocking(move || store.sync_hub_name(&id, &name)).await;
-                if let Ok(Err(err)) = res {
-                    tracing::warn!("同步 Hub 名称失败: {err}");
-                }
-            });
+            let _ = sync_tx.try_send((hub_id.clone(), server.name.clone()));
         }
         emit(BridgeEventDto::StateChanged {
             hub_id,
@@ -217,39 +227,54 @@ where
         });
     };
     loop {
-        let event = match rx.recv().await {
-            Ok(event) => event,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                tracing::warn!(skipped, "桥接事件流滞后，通知前端重载并重推连接快照");
-                emit(BridgeEventDto::StreamLagged);
-                let snapshots = pool.snapshot_states();
-                let live_ids: HashSet<&str> = snapshots.iter().map(|(id, _)| id.as_str()).collect();
-                let vanished: Vec<String> = active_hubs
-                    .iter()
-                    .filter(|id| !live_ids.contains(id.as_str()))
-                    .cloned()
-                    .collect();
-                for hub_id in vanished {
-                    sync_and_emit_state(
-                        hub_id,
-                        ConnectionState::Disconnected { reason: None },
-                        &mut synced_names,
-                        &mut active_hubs,
-                        &mut emit,
-                    );
-                }
-                for (hub_id, state) in snapshots {
-                    sync_and_emit_state(
-                        hub_id,
-                        state,
-                        &mut synced_names,
-                        &mut active_hubs,
-                        &mut emit,
-                    );
+        while let Ok((id, name)) = ack_rx.try_recv() {
+            if active_hubs.contains(&id) {
+                synced_names.insert(id, name);
+            }
+        }
+        let event = tokio::select! {
+            ack = ack_rx.recv() => {
+                if let Some((id, name)) = ack
+                    && active_hubs.contains(&id)
+                {
+                    synced_names.insert(id, name);
                 }
                 continue;
             }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            ev = rx.recv() => match ev {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "桥接事件流滞后，通知前端重载并重推连接快照");
+                    emit(BridgeEventDto::StreamLagged);
+                    let snapshots = pool.snapshot_states();
+                    let live_ids: HashSet<&str> = snapshots.iter().map(|(id, _)| id.as_str()).collect();
+                    let vanished: Vec<String> = active_hubs
+                        .iter()
+                        .filter(|id| !live_ids.contains(id.as_str()))
+                        .cloned()
+                        .collect();
+                    for hub_id in vanished {
+                        sync_and_emit_state(
+                            hub_id,
+                            ConnectionState::Disconnected { reason: None },
+                            &mut synced_names,
+                            &mut active_hubs,
+                            &mut emit,
+                        );
+                    }
+                    for (hub_id, state) in snapshots {
+                        sync_and_emit_state(
+                            hub_id,
+                            state,
+                            &mut synced_names,
+                            &mut active_hubs,
+                            &mut emit,
+                        );
+                    }
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
         };
         match event {
             HubEvent::StateChanged { hub_id, state } => {
@@ -266,6 +291,8 @@ where
             }
         }
     }
+    drop(sync_tx);
+    let _ = sync_worker.await;
 }
 
 #[cfg(test)]

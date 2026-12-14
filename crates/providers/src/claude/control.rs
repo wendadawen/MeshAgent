@@ -272,6 +272,169 @@ pub(crate) fn result_error(detail: String) -> ErrorPayload {
     ErrorPayload::new(code, detail)
 }
 
+use std::sync::Arc;
+
+use super::conn::{ClaudeState, PendingApproval, PendingQuestion};
+use crate::process::redact_mcp_secrets;
+use crate::stdio::ndjson::NdjsonChannel;
+use crate::traits::{DriverEvent, ProviderError};
+use mesh_protocol::PermissionMode;
+
+/// 常驻进程退出时唤醒控制请求的错误前缀，`resume_session_missing` 据此识别进程退出类失败。
+pub(super) const EXIT_REASON_PREFIX: &str = "Claude 常驻进程";
+
+pub(super) fn exit_reason(state: &ClaudeState, raw_stderr: &str) -> String {
+    let stderr = redact_mcp_secrets(raw_stderr, &state.mcp_servers);
+    if stderr.is_empty() {
+        format!("{EXIT_REASON_PREFIX}已退出")
+    } else {
+        format!("{EXIT_REASON_PREFIX}退出: {stderr}")
+    }
+}
+
+/// 判定握手失败是否明确源于旧 `--resume` 会话已不存在（进程退出且 stderr 带会话缺失特征）。
+/// 超时、通道瞬断与启动 I/O 失败均不属于此类，必须保留原 `external_id` 上抛。
+pub(super) fn resume_session_missing(err: &ProviderError) -> bool {
+    let ProviderError::Process(detail) = err else {
+        return false;
+    };
+    let lowered = detail.to_lowercase();
+    detail.starts_with(EXIT_REASON_PREFIX)
+        && ["no conversation found", "session not found"]
+            .iter()
+            .any(|marker| lowered.contains(marker))
+}
+
+pub(super) async fn resolve_control_response(
+    state: &ClaudeState,
+    channel: &Arc<NdjsonChannel>,
+    msg: &Value,
+) {
+    let Some(resp) = msg.get("response") else {
+        return;
+    };
+    let Some(req_id) = resp
+        .get("request_id")
+        .or_else(|| msg.get("request_id"))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    let owner_ptr = Arc::as_ptr(channel) as usize;
+    let waiter = {
+        let mut waiters = state
+            .control_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if waiters
+            .get(req_id)
+            .is_some_and(|(ptr, _)| *ptr == owner_ptr)
+        {
+            waiters.remove(req_id).map(|(_, tx)| tx)
+        } else {
+            None
+        }
+    };
+    let Some(waiter) = waiter else {
+        return;
+    };
+    if resp.get("subtype").and_then(Value::as_str) == Some("error") {
+        let detail = resp
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Claude 控制指令被拒绝");
+        let _ = waiter.send(Err(ProviderError::Process(detail.to_owned())));
+    } else {
+        let _ = waiter.send(Ok(resp.clone()));
+    }
+}
+
+pub(super) async fn reject_control_request(channel: &Arc<NdjsonChannel>, msg: &Value) {
+    if let Some(parsed) = parse_control_approval(msg) {
+        let reply = build_permission_response(
+            &parsed.request_id,
+            ApprovalDecision::Deny,
+            &parsed.input,
+            true,
+        );
+        let _ = channel.send(&reply).await;
+    } else if let Some(rid) = msg.get("request_id").and_then(Value::as_str) {
+        let _ = channel
+            .send(&build_control_error(rid, "客户端未实现该控制请求"))
+            .await;
+    }
+}
+
+pub(super) async fn handle_control_request(
+    state: &ClaudeState,
+    channel: &Arc<NdjsonChannel>,
+    msg: &Value,
+) {
+    if !state.flags.is_active_uncancelled() {
+        reject_control_request(channel, msg).await;
+        return;
+    }
+    if let Some(parsed_q) = parse_control_question(msg) {
+        let pending = PendingQuestion {
+            channel: Arc::clone(channel),
+            request_id: parsed_q.request_id,
+            question_keys: parsed_q.parsed.keys,
+            input: parsed_q.input,
+        };
+        let Some(question_id) = state
+            .questions
+            .insert_if(|| state.flags.is_active_uncancelled(), pending)
+            .await
+        else {
+            reject_control_request(channel, msg).await;
+            return;
+        };
+        let _ = state.events.send(DriverEvent::QuestionRequested {
+            question_id,
+            items: parsed_q.parsed.items,
+            deferred: false,
+        });
+        return;
+    }
+    let Some(parsed) = parse_control_approval(msg) else {
+        reject_control_request(channel, msg).await;
+        return;
+    };
+    if *state.permission.lock().await == PermissionMode::Auto {
+        if !state.flags.is_active_uncancelled() {
+            reject_control_request(channel, msg).await;
+            return;
+        }
+        let reply = build_permission_response(
+            &parsed.request_id,
+            ApprovalDecision::Allow,
+            &parsed.input,
+            false,
+        );
+        let _ = channel.send(&reply).await;
+        return;
+    }
+    let pending = PendingApproval {
+        channel: Arc::clone(channel),
+        request_id: parsed.request_id,
+        input: parsed.input,
+    };
+    let Some(approval_id) = state
+        .approvals
+        .insert_if(|| state.flags.is_active_uncancelled(), pending)
+        .await
+    else {
+        reject_control_request(channel, msg).await;
+        return;
+    };
+    let _ = state.events.send(DriverEvent::ApprovalRequested {
+        approval_id,
+        tool_name: parsed.tool_name,
+        summary: parsed.summary,
+        detail: parsed.detail,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

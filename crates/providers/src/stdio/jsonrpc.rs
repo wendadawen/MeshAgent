@@ -59,10 +59,13 @@ impl ShutdownGuard {
 
 impl Drop for ShutdownGuard {
     fn drop(&mut self) {
-        if let Some(rpc) = self.0.take()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            runtime.spawn(async move { rpc.shutdown().await });
+        if let Some(rpc) = self.0.take() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move { rpc.shutdown().await });
+            } else {
+                rpc.closed.store(true, Ordering::SeqCst);
+                rpc.channel.abort_sync();
+            }
         }
     }
 }
@@ -89,7 +92,9 @@ pub(crate) struct JsonRpcClient {
     channel: Arc<NdjsonChannel>,
     next_id: AtomicU64,
     pending: PendingMap,
-    inbound_tx: mpsc::Sender<RpcInbound>,
+    inbound_queue: Arc<Mutex<std::collections::VecDeque<RpcInbound>>>,
+    inbound_notify: Arc<tokio::sync::Notify>,
+    inbound_dead: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
 }
 
@@ -108,18 +113,65 @@ impl JsonRpcClient {
         let closed_loop = Arc::clone(&closed);
         // 仅持有 stderr 句柄而非整条 `Arc<NdjsonChannel>`，避免超时取消丢弃客户端时永久泄漏子进程。
         let stderr_loop = channel.stderr_handle();
-        let inbound_loop = inbound_tx.clone();
+
+        // 响应帧直接唤醒 pending（绝不经过 inbound_tx 背压），通知/反向请求经有界内存队列解耦转发，杜绝队头阻塞死锁。
+        const MAX_BUFFERED_INBOUND: usize = 4096;
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::<RpcInbound>::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let q_fwd = Arc::clone(&queue);
+        let n_fwd = Arc::clone(&notify);
+        let d_fwd = Arc::clone(&done);
+        let inbound_dead = Arc::new(AtomicBool::new(false));
+        let dead_fwd = Arc::clone(&inbound_dead);
+        let inbound_fwd = inbound_tx;
+        tokio::spawn(async move {
+            loop {
+                let notified = n_fwd.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let next = q_fwd.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                if let Some(event) = next {
+                    if inbound_fwd.send(event).await.is_err() {
+                        dead_fwd.store(true, Ordering::SeqCst);
+                        q_fwd.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                        break;
+                    }
+                    continue;
+                }
+                if d_fwd.load(Ordering::SeqCst) {
+                    dead_fwd.store(true, Ordering::SeqCst);
+                    break;
+                }
+                notified.await;
+            }
+        });
+
+        let queue_client = Arc::clone(&queue);
+        let notify_client = Arc::clone(&notify);
 
         tokio::spawn(async move {
+            let mut overflowed = false;
             while let Some(msg) = incoming.recv().await {
-                dispatch_frame(msg, &pending_loop, &inbound_loop).await;
+                if let Some(event) = dispatch_frame(msg, &pending_loop) {
+                    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                    if q.len() >= MAX_BUFFERED_INBOUND {
+                        overflowed = true;
+                        break;
+                    }
+                    q.push_back(event);
+                    drop(q);
+                    notify.notify_one();
+                }
             }
             closed_loop.store(true, Ordering::SeqCst);
             let stderr = {
                 let guard = stderr_loop.lock().await;
                 String::from_utf8_lossy(&guard).trim().to_string()
             };
-            let reason = if stderr.is_empty() {
+            let reason = if overflowed {
+                "底层常驻进程入站消息积压超限，已断开".to_string()
+            } else if stderr.is_empty() {
                 "底层常驻进程意外退出".to_string()
             } else {
                 format!("底层常驻进程退出: {stderr}")
@@ -130,14 +182,28 @@ impl JsonRpcClient {
                     reason.clone(),
                 ))));
             }
-            let _ = inbound_loop.send(RpcInbound::Closed { stderr }).await;
+            let close_stderr = if overflowed && stderr.is_empty() {
+                reason
+            } else {
+                stderr
+            };
+            queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(RpcInbound::Closed {
+                    stderr: close_stderr,
+                });
+            done.store(true, Ordering::SeqCst);
+            notify.notify_one();
         });
 
         let client = Self {
             channel,
             next_id: AtomicU64::new(1),
             pending,
-            inbound_tx,
+            inbound_queue: queue_client,
+            inbound_notify: notify_client,
+            inbound_dead,
             closed,
         };
         (client, inbound_rx)
@@ -184,15 +250,28 @@ impl JsonRpcClient {
         out
     }
 
-    /// 投递并等待入站同步栅栏，保证此前全部 `Notification` 已由 `pump_inbound` 消费完毕。
+    /// 投递并等待入站同步栅栏，保证此前全部 `Notification` / `Request` 已由 `pump_inbound` 消费完毕。
     pub(crate) async fn flush_inbound(&self) -> Result<(), ProviderError> {
         let (tx, rx) = oneshot::channel();
-        let drained = tokio::time::timeout(Duration::from_secs(2), async {
-            self.inbound_tx.send(RpcInbound::Barrier(tx)).await.ok()?;
-            rx.await.ok()
-        })
-        .await;
-        if matches!(drained, Ok(Some(()))) {
+        let queued = {
+            let mut q = self.inbound_queue.lock().unwrap_or_else(|e| e.into_inner());
+            if self.inbound_dead.load(Ordering::SeqCst) {
+                false
+            } else {
+                q.push_back(RpcInbound::Barrier(tx));
+                true
+            }
+        };
+        let drained = if queued {
+            self.inbound_notify.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), rx).await
+        } else {
+            self.shutdown().await;
+            return Err(ProviderError::Process(
+                "无法确认入站消息已处理完毕，已关闭连接".into(),
+            ));
+        };
+        if matches!(drained, Ok(Ok(()))) {
             return Ok(());
         }
         // 不能确认历史已排空时绝不复用这条连接，否则迟到的回放帧可能混入新轮次。
@@ -223,7 +302,7 @@ impl JsonRpcClient {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let pending = PendingCall {
             map: &self.pending,
-            key: id.to_string(),
+            key: format!("n:{id}"),
         };
         let (tx, rx) = oneshot::channel();
         {
@@ -311,7 +390,7 @@ impl JsonRpcClient {
     }
 }
 
-async fn dispatch_frame(msg: Value, pending: &PendingMap, inbound_tx: &mpsc::Sender<RpcInbound>) {
+fn dispatch_frame(msg: Value, pending: &PendingMap) -> Option<RpcInbound> {
     let has_method = msg.get("method").and_then(Value::as_str).is_some();
     let id = msg.get("id").filter(|val| !val.is_null()).cloned();
 
@@ -322,29 +401,22 @@ async fn dispatch_frame(msg: Value, pending: &PendingMap, inbound_tx: &mpsc::Sen
             .unwrap_or("")
             .to_string();
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
-        let event = match id {
+        return Some(match id {
             Some(req_id) => RpcInbound::Request {
                 id: req_id,
                 method,
                 params,
             },
             None => RpcInbound::Notification { method, params },
-        };
-        let _ = inbound_tx.send(event).await;
-        return;
+        });
     }
 
-    let Some(resp_id) = id else {
-        return;
-    };
+    let resp_id = id?;
     let key = id_key(&resp_id);
     let waiter = pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&key);
-    let Some(waiter) = waiter else {
-        return;
-    };
+        .remove(&key)?;
     if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
         let detail = format_rpc_error(err);
         let failure = if err.get("code").and_then(Value::as_i64) == Some(-32601) {
@@ -364,13 +436,14 @@ async fn dispatch_frame(msg: Value, pending: &PendingMap, inbound_tx: &mpsc::Sen
         let result = msg.get("result").cloned().unwrap_or(Value::Null);
         let _ = waiter.send(Ok(result));
     }
+    None
 }
 
 fn id_key(id: &Value) -> String {
     match id {
-        Value::String(text) => text.clone(),
-        Value::Number(num) => num.to_string(),
-        other => other.to_string(),
+        Value::String(text) => format!("s:{text}"),
+        Value::Number(num) => format!("n:{num}"),
+        other => format!("o:{other}"),
     }
 }
 
@@ -390,156 +463,5 @@ fn format_rpc_error(err: &Value) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    use super::*;
-
-    #[tokio::test]
-    async fn lost_inbound_consumer_fails_closed() {
-        let (io, _peer) = tokio::io::duplex(512);
-        let (reader, writer) = tokio::io::split(io);
-        let (ch, rx) = NdjsonChannel::from_streams(writer, reader);
-        let (rpc, inbound) = JsonRpcClient::new(ch, rx);
-        drop(inbound);
-        assert!(rpc.flush_inbound().await.is_err());
-        assert!(rpc.is_closed());
-    }
-
-    #[tokio::test]
-    async fn handles_call_notification_and_reverse_request() {
-        let (client_io, server_io) = tokio::io::duplex(8192);
-        let (client_r, client_w) = tokio::io::split(client_io);
-        let (server_r, mut server_w) = tokio::io::split(server_io);
-
-        let (ch, rx) = NdjsonChannel::from_streams(client_w, client_r);
-        let (rpc, mut inbound) = JsonRpcClient::new(ch, rx);
-        let rpc = Arc::new(rpc);
-
-        let rpc_call = Arc::clone(&rpc);
-        let call_task = tokio::spawn(async move {
-            rpc_call
-                .call("ping", json!({"n": 1}), Some(Duration::from_secs(2)))
-                .await
-        });
-
-        let mut server_lines = BufReader::new(server_r).lines();
-        let req_line = server_lines
-            .next_line()
-            .await
-            .expect("read req")
-            .expect("req exists");
-        let req: Value = serde_json::from_str(&req_line).expect("json req");
-        assert_eq!(req["method"], "ping");
-
-        // 服务端先推送一条通知与一条反向审批请求，再返回原调用结果。
-        let frames = [
-            json!({"jsonrpc": "2.0", "method": "session/update", "params": {"ok": 1}}),
-            json!({"jsonrpc": "2.0", "id": 99, "method": "session/request_permission", "params": {"x": 2}}),
-            json!({"jsonrpc": "2.0", "id": req["id"], "result": {"pong": true}}),
-        ];
-        for frame in frames {
-            let text = format!("{}\n", serde_json::to_string(&frame).expect("ser"));
-            server_w.write_all(text.as_bytes()).await.expect("write");
-        }
-        server_w.flush().await.expect("flush");
-
-        assert!(matches!(
-            inbound.recv().await,
-            Some(RpcInbound::Notification { method, .. }) if method == "session/update"
-        ));
-        let rev_id = match inbound.recv().await {
-            Some(RpcInbound::Request { id, method, .. })
-                if method == "session/request_permission" =>
-            {
-                id
-            }
-            other => panic!("unexpected inbound: {other:?}"),
-        };
-        rpc.reply_ok(rev_id, json!({"outcome": "selected"}))
-            .await
-            .expect("reply ok");
-
-        let reply_line = server_lines
-            .next_line()
-            .await
-            .expect("read reply")
-            .expect("reply exists");
-        let reply: Value = serde_json::from_str(&reply_line).expect("json reply");
-        assert_eq!(reply["id"], 99);
-        assert_eq!(reply["result"]["outcome"], "selected");
-
-        let res = call_task.await.expect("join").expect("rpc result");
-        assert_eq!(res["pong"], true);
-        rpc.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn dropped_call_and_local_timeout_do_not_leave_pending_entries() {
-        let (io, _peer) = tokio::io::duplex(1024);
-        let (r, w) = tokio::io::split(io);
-        let (ch, rx) = NdjsonChannel::from_streams(w, r);
-        let (rpc, _inbound) = JsonRpcClient::new(ch, rx);
-        {
-            let mut call = Box::pin(rpc.call("turn/steer", Value::Null, None));
-            tokio::select! { biased;
-                _ = &mut call => panic!("不应收到回包"),
-                _ = std::future::ready(()) => {}
-            }
-            assert_eq!(rpc.pending.lock().unwrap().len(), 1);
-        }
-        assert!(rpc.pending.lock().unwrap().is_empty());
-        let result = rpc
-            .call_detailed("session/load", Value::Null, Some(Duration::ZERO))
-            .await;
-        assert!(matches!(result, Err(RpcFailure::Local(_))));
-        assert!(rpc.pending.lock().unwrap().is_empty());
-        assert!(!rpc.is_closed());
-    }
-
-    #[tokio::test]
-    async fn cancelled_handshake_closes_rpc_even_while_pump_owns_it() {
-        let (io, _peer) = tokio::io::duplex(1024);
-        let (r, w) = tokio::io::split(io);
-        let (ch, rx) = NdjsonChannel::from_streams(w, r);
-        let (rpc, mut inbound) = JsonRpcClient::new(ch, rx);
-        let rpc = Arc::new(rpc);
-        drop(ShutdownGuard(Some(Arc::clone(&rpc))));
-        let event = tokio::time::timeout(Duration::from_secs(1), inbound.recv())
-            .await
-            .unwrap();
-        assert!(matches!(event, Some(RpcInbound::Closed { .. })));
-        assert!(rpc.is_closed());
-    }
-
-    #[tokio::test]
-    async fn only_valid_error_responses_are_remote_rejections() {
-        let (io, peer) = tokio::io::duplex(1024);
-        let (r, w) = tokio::io::split(io);
-        let (ch, rx) = NdjsonChannel::from_streams(w, r);
-        let (rpc, _inbound) = JsonRpcClient::new(ch, rx);
-        let mut peer = BufReader::new(peer);
-        for (error, remote) in [
-            (json!({"code":-32000, "message":"session not found"}), true),
-            (json!({"message":"缺少错误码"}), false),
-        ] {
-            let server = async {
-                let mut line = String::new();
-                peer.read_line(&mut line).await.unwrap();
-                let req: Value = serde_json::from_str(&line).unwrap();
-                let res = json!({"id":req["id"], "error":error});
-                peer.get_mut()
-                    .write_all(format!("{res}\n").as_bytes())
-                    .await
-                    .unwrap();
-            };
-            let call =
-                rpc.call_detailed("thread/resume", Value::Null, Some(Duration::from_secs(1)));
-            let (result, ()) =
-                tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(call, server) })
-                    .await
-                    .unwrap();
-            assert_eq!(matches!(result.unwrap_err(), RpcFailure::Remote(_)), remote);
-        }
-    }
-}
+#[path = "jsonrpc_tests.rs"]
+mod tests;

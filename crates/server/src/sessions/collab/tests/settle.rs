@@ -504,7 +504,6 @@ async fn publish_turn_finished_does_not_mark_collab_done_when_event_append_fails
         Some(crate::sessions::collab::CollabFinish {
             parent_id: &parent_id,
             force_handled: false,
-            fallback_end_seq: Some(1),
         }),
     )
     .await;

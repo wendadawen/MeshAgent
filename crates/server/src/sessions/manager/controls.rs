@@ -463,6 +463,7 @@ async fn control_locked(
             .map_err(engine::map_store)?,
         _ => false,
     };
+    let mut promoted_from: Option<(String, usize)> = None;
     match ctl {
         Control::Stop { .. } => live.inner.lock().await.gate = QueueGate::Held,
         Control::Promote(queue_id) => {
@@ -476,6 +477,7 @@ async fn control_locked(
                     state.queue.push_front(item);
                 }
                 state.gate = QueueGate::Promoting;
+                promoted_from = Some((queue_id.to_owned(), pos));
                 Ok(())
             })
             .await?;
@@ -490,6 +492,20 @@ async fn control_locked(
             state.gate = prev_gate;
         }
         drop(state);
+        if let Some((qid, orig_pos)) = promoted_from {
+            let _ = live
+                .edit_queue(engine, |state| {
+                    if let Some(cur) = state.queue.iter().position(|item| item.id == qid)
+                        && cur != orig_pos
+                        && let Some(item) = state.queue.remove(cur)
+                    {
+                        let dest = orig_pos.min(state.queue.len());
+                        state.queue.insert(dest, item);
+                    }
+                    Ok(())
+                })
+                .await;
+        }
         if newly_paused {
             let _ = engine
                 .store

@@ -7,6 +7,7 @@ use mesh_protocol::Reply;
 use tokio::sync::watch;
 
 const MAX_COMPLETED: usize = 256;
+const MAX_INFLIGHT: usize = 256;
 const TTL: Duration = Duration::from_secs(300);
 
 enum Entry {
@@ -37,12 +38,26 @@ impl IdempotencyCache {
         while let Some(k) = &key {
             let mut waiter = {
                 let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                entries.retain(
+                    |_, entry| !matches!(entry, Entry::Completed(at, _) if at.elapsed() >= TTL),
+                );
                 match entries.get(k) {
                     Some(Entry::Completed(at, reply)) if at.elapsed() < TTL => {
                         return Err(reply.clone());
                     }
                     Some(Entry::InFlight(sender)) => sender.subscribe(),
                     _ => {
+                        let inflight = entries
+                            .values()
+                            .filter(|e| matches!(e, Entry::InFlight(_)))
+                            .count();
+                        if inflight >= MAX_INFLIGHT {
+                            // 在途占位达上限时放弃缓存占位直接执行，避免断连重试打爆内存。
+                            return Ok(Reservation {
+                                cache: Arc::clone(self),
+                                key: None,
+                            });
+                        }
                         entries.insert(k.clone(), Entry::InFlight(watch::channel(None).0));
                         break;
                     }
@@ -65,6 +80,7 @@ impl Reservation {
     pub(super) fn complete(mut self, reply: &Reply) {
         let Some(key) = self.key.take() else { return };
         let mut entries = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|_, entry| !matches!(entry, Entry::Completed(at, _) if at.elapsed() >= TTL));
         let mut completed = 0;
         let oldest = entries
             .iter()

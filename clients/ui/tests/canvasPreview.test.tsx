@@ -71,7 +71,7 @@ it("文件默认渲染画布，交互更新并可切换源码", async () => {
   await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
   const session = useMesh.getState().sessions.find((item) => item.cwd)!;
   const source = 'export default function Canvas() { return "preview"; }';
-  const { findByRole, getByText, queryByRole, findByText } = render(
+  const { findByRole, getByText, queryByRole, findByText, getByTitle } = render(
     <FilePreviewPane
       sessionId={session.id}
       file={{
@@ -99,6 +99,15 @@ it("文件默认渲染画布，交互更新并可切换源码", async () => {
     id: "1",
     value: true,
   });
+  // 画布源码没变，只替换配套数据；刷新仍要重新读取并创建新 Worker。
+  data.loadCanvasData.mockResolvedValueOnce('{"metric":43}');
+  fireEvent.click(getByTitle("更多操作"));
+  fireEvent.click(getByText("刷新"));
+  await waitFor(() =>
+    expect(workers[1]?.postMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "load", data: '{"metric":43}' }),
+    ),
+  );
   fireEvent.click(getByText("源码"));
   expect(queryByRole("switch")).toBeNull();
   expect(workers[0]?.terminate).toHaveBeenCalled();

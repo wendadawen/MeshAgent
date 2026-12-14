@@ -338,21 +338,16 @@ pub async fn mesh_update_install(
     #[cfg(windows)]
     let (restored_update, installed) = {
         let stopped = desktop.local_hub.stop_embedded_for_update().await;
-        let mut slot = None;
-        let res = install_on_windows(
+        install_on_windows(
             stopped,
-            || async {
-                let (returned, res) = install_blocking(update, bytes).await;
-                slot = returned;
-                res
-            },
+            update,
+            |u| install_blocking(u, bytes),
             || {
                 gate.take();
             },
             || desktop.local_hub.start(),
         )
-        .await;
-        (slot, res)
+        .await
     };
     #[cfg(not(windows))]
     let (restored_update, installed) = {
@@ -389,32 +384,34 @@ async fn install_blocking(update: Update, bytes: Vec<u8>) -> (Option<Update>, Re
 }
 
 #[cfg(any(windows, test))]
-async fn install_on_windows<IFut, RFut>(
+async fn install_on_windows<T, IFut, RFut>(
     stopped: Result<bool, String>,
-    install: impl FnOnce() -> IFut,
+    update: T,
+    install: impl FnOnce(T) -> IFut,
     release_gate: impl FnOnce(),
     restart: impl FnOnce() -> RFut,
-) -> Result<(), String>
+) -> (Option<T>, Result<(), String>)
 where
-    IFut: Future<Output = Result<(), String>>,
+    IFut: Future<Output = (Option<T>, Result<(), String>)>,
     RFut: Future<Output = Result<(), String>>,
 {
     let stopped = match stopped {
         Ok(stopped) => stopped,
         Err(err) => {
             release_gate();
-            return Err(format!("安装前停止内嵌 Hub 失败: {err}"));
+            return (Some(update), Err(format!("安装前停止内嵌 Hub 失败: {err}")));
         }
     };
-    if let Err(err) = install().await {
+    let (returned, result) = install(update).await;
+    if let Err(err) = result {
         release_gate();
         let mut message = format!("安装更新失败: {err}");
         if stopped && let Err(err) = restart().await {
             message.push_str(&format!("；恢复内嵌 Hub 失败: {err}"));
         }
-        return Err(message);
+        return (returned, Err(message));
     }
-    Ok(())
+    (returned, Ok(()))
 }
 
 #[cfg(test)]
@@ -429,14 +426,18 @@ mod tests {
             for installed in [false, true] {
                 let mut restarted = false;
                 let released = Cell::new(false);
-                let result = install_on_windows(
+                let (pending, result) = install_on_windows(
                     Ok(stopped),
-                    || async {
-                        if installed {
-                            Ok(())
-                        } else {
-                            Err("磁盘不足".into())
-                        }
+                    "待安装",
+                    |u| async move {
+                        (
+                            Some(u),
+                            if installed {
+                                Ok(())
+                            } else {
+                                Err("磁盘不足".into())
+                            },
+                        )
                     },
                     || {
                         released.set(true);
@@ -448,15 +449,17 @@ mod tests {
                     },
                 )
                 .await;
+                assert_eq!(pending, Some("待安装"));
                 assert_eq!(released.get(), !installed);
                 assert_eq!(restarted, stopped && !installed);
                 assert_eq!(result.is_ok(), installed);
             }
         }
         let mut released = false;
-        let result = install_on_windows(
+        let (_, result) = install_on_windows(
             Ok(true),
-            || async { Err("磁盘不足".into()) },
+            (),
+            |u| async move { (Some(u), Err("磁盘不足".into())) },
             || {
                 released = true;
             },
@@ -467,11 +470,12 @@ mod tests {
         assert!(matches!(result, Err(msg) if msg.contains("磁盘不足") && msg.contains("端口占用")));
         let mut attempted = false;
         let mut released = false;
-        let result = install_on_windows(
+        let (pending, result) = install_on_windows(
             Err("无法停止".into()),
-            || async {
+            "待安装",
+            |_| async {
                 attempted = true;
-                Ok(())
+                (None, Ok(()))
             },
             || {
                 released = true;
@@ -480,5 +484,6 @@ mod tests {
         )
         .await;
         assert!(result.is_err() && !attempted && released);
+        assert_eq!(pending, Some("待安装"));
     }
 }

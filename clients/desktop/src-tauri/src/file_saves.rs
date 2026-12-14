@@ -50,13 +50,14 @@ impl FileSaves {
     }
 
     async fn begin_save_in_dir(&self, dir: PathBuf, file_name: String) -> SaveResult<u64> {
+        // 首次等待前绑定页面世代，避免排队中的旧请求跨越重载。
+        let epoch = self.inner.generation.load(Ordering::Acquire);
         if self.inner.pending.lock().await.len() >= MAX_SAVES {
             return Err(ErrorPayload::new(
                 ErrorCode::InvalidInput,
                 "同时进行的下载任务过多",
             ));
         }
-        let epoch = self.inner.generation.load(Ordering::Acquire);
         tokio::fs::create_dir_all(&dir)
             .await
             .map_err(storage_error)?;
@@ -72,21 +73,17 @@ impl FileSaves {
         .map_err(storage_error)?;
         let (file, temp) = temp.into_parts();
         let mut pending = self.inner.pending.lock().await;
-        if self.inner.generation.load(Ordering::Acquire) != epoch {
-            drop(file);
-            let _ = tokio::task::spawn_blocking(move || drop(temp)).await;
-            return Err(ErrorPayload::new(
-                ErrorCode::InvalidInput,
-                "页面已重载，下载任务已取消",
-            ));
-        }
-        if pending.len() >= MAX_SAVES {
-            drop(file);
-            let _ = tokio::task::spawn_blocking(move || drop(temp)).await;
-            return Err(ErrorPayload::new(
-                ErrorCode::InvalidInput,
-                "同时进行的下载任务过多",
-            ));
+        let rejection = if self.inner.generation.load(Ordering::Acquire) != epoch {
+            Some("页面已重载，下载任务已取消")
+        } else if pending.len() >= MAX_SAVES {
+            Some("同时进行的下载任务过多")
+        } else {
+            None
+        };
+        if let Some(reason) = rejection {
+            drop(pending);
+            let _ = tokio::task::spawn_blocking(move || drop((file, temp))).await;
+            return Err(ErrorPayload::new(ErrorCode::InvalidInput, reason));
         }
         let token = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         pending.insert(
@@ -99,6 +96,13 @@ impl FileSaves {
             })),
         );
         Ok(token)
+    }
+
+    async fn abort_save(&self, token: u64) {
+        let handle = self.inner.pending.lock().await.remove(&token);
+        if let Some(handle) = handle {
+            cleanup_handle(handle).await;
+        }
     }
 
     async fn finish_save(&self, token: u64) -> SaveResult<String> {
@@ -284,9 +288,7 @@ pub(crate) async fn mesh_abort_save_file(
     saves: State<'_, FileSaves>,
     token: u64,
 ) -> SaveResult<()> {
-    if let Some(handle) = saves.inner.pending.lock().await.remove(&token) {
-        cleanup_handle(handle).await;
-    }
+    saves.abort_save(token).await;
     Ok(())
 }
 
@@ -384,9 +386,7 @@ mod tests {
             .await
             .map_err(|e| e.to_string())?;
         assert_eq!(count_part_files(dir.path())?, 1);
-        if let Some(handle) = saves.inner.pending.lock().await.remove(&fresh) {
-            cleanup_handle(handle).await;
-        }
+        saves.abort_save(fresh).await;
         assert_eq!(count_part_files(dir.path())?, 0);
         Ok(())
     }
@@ -414,6 +414,64 @@ mod tests {
         let saved = saves.finish_save(token).await.map_err(|e| e.to_string())?;
         assert_eq!(saved, "keep.bin");
         assert!(dir.path().join("keep.bin").is_file());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_slow_save_does_not_block_other_tokens() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let saves = FileSaves::default();
+        let begin = |name: &str| saves.begin_save_in_dir(dir.path().to_owned(), name.to_owned());
+        let a = begin("a").await.map_err(|e| e.to_string())?;
+        let b = begin("b").await.map_err(|e| e.to_string())?;
+        let handle = saves
+            .inner
+            .pending
+            .lock()
+            .await
+            .get(&a)
+            .cloned()
+            .ok_or("缺失下载")?;
+        let writing = handle.lock().await;
+        let cancelling = saves.abort_save(a);
+        tokio::pin!(cancelling);
+        // 先轮询取消操作，确保已摘下 A 且在等待 A 的文件锁。
+        tokio::select! {
+            biased;
+            () = &mut cancelling => return Err("取消未等待在途写入".into()),
+            () = std::future::ready(()) => {}
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            saves.write_chunk(b, "Yg==".into()),
+        )
+        .await
+        .map_err(|_| "取消 A 阻塞了 B")?
+        .map_err(|e| e.to_string())?;
+        drop(writing);
+        drop(handle);
+        cancelling.await;
+        saves.abort_save(b).await;
+        assert_eq!(count_part_files(dir.path())?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn begin_queued_before_reload_cannot_join_new_generation() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let saves = FileSaves::default();
+        let guard = saves.inner.pending.lock().await;
+        let begin = saves.begin_save_in_dir(dir.path().to_owned(), "old".into());
+        tokio::pin!(begin);
+        tokio::select! {
+            biased;
+            _ = &mut begin => return Err("创建下载未等待令牌锁".into()),
+            () = std::future::ready(()) => {}
+        }
+        drop(guard);
+        let ((), result) = tokio::join!(biased; saves.abort_all(), begin);
+        assert!(matches!(result, Err(e) if e.code == ErrorCode::InvalidInput));
+        assert_eq!(count_part_files(dir.path())?, 0);
         Ok(())
     }
 }

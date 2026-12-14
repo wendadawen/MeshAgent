@@ -54,6 +54,7 @@ export function FileSearchBar(props: {
         onKeyDown={(e) => {
           if (isComposing(e)) return;
           if (e.key === "Escape") {
+            if (document.querySelector('[data-mesh-popover], [role="dialog"]')) return;
             e.preventDefault();
             e.stopPropagation();
             props.onClose();

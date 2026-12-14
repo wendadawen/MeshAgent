@@ -95,9 +95,17 @@ async fn resolve_file(
     let canon = match tokio::fs::canonicalize(&requested).await {
         Ok(path) => path,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let has_parent_dir = requested
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir));
+            let canon_root = tokio::fs::canonicalize(&root)
+                .await
+                .unwrap_or_else(|_| root.clone());
+            let in_root = !has_parent_dir
+                && (requested.starts_with(&root) || requested.starts_with(&canon_root));
             if !absolute
-                || requested.starts_with(&root)
-                || policy.is_artifact(&requested)
+                || in_root
+                || (!has_parent_dir && policy.is_artifact(&requested))
                 || session_mentions_file(state, session_id, &requested, raw).await
             {
                 return Err(ErrorPayload::new(

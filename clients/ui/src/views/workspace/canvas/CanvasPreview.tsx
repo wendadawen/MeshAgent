@@ -24,10 +24,11 @@ export default function CanvasPreview(props: {
   source: string;
   identity: string;
   loadData: () => Promise<string>;
+  refreshTick: number;
   onOpenLink: CanvasRenderer["onOpenLink"];
   onSource: () => void;
 }) {
-  const { source, identity, loadData } = props;
+  const { source, identity, loadData, refreshTick } = props;
   const [tree, setTree] = useState<unknown>(null);
   const [view, setView] = useState<Record<string, unknown>[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -141,7 +142,7 @@ export default function CanvasPreview(props: {
       instance?.terminate();
       sendRequest.current = null;
     };
-  }, [source, identity, loadData, attempt]);
+  }, [source, identity, loadData, refreshTick, attempt]);
 
   useEffect(() => {
     const root = container.current;

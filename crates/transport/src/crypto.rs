@@ -4,7 +4,7 @@
 //! - 支持大帧自动分片（单帧上限 32 MiB），每片含结束标记并受 AEAD 完整性保护。
 //! - 发送与接收使用独立 nonce 与独立门控锁；任一异常或发送取消均永久置毒并关闭底层通道，杜绝 nonce 失步或回绕。
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -36,7 +36,7 @@ const FLAG_FINAL: u8 = 0x01;
 /// Noise 规范保留 `u64::MAX` 不可用；提前终止会话并拒绝回绕，杜绝同密钥 nonce 复用。
 const MAX_NOISE_NONCE: u64 = u64::MAX - 1;
 
-/// 严格 DH 包装器：依据 RFC 7748 §6.1 以常量时间拒绝全零共享密钥（拦截所有 12 个 Curve25519 低阶点）。
+/// 严格 DH 包装器：依据 RFC 7748 §6.1 以无分支按位或累计拒绝全零共享密钥（拦截所有 12 个 Curve25519 低阶点）。
 struct StrictDh {
     inner: Box<dyn Dh>,
 }
@@ -94,12 +94,33 @@ impl CryptoResolver for StrictCryptoResolver {
 }
 
 fn noise_builder() -> Result<Builder<'static>, TransportError> {
+    let params: NoiseParams = NOISE_PATTERN
+        .parse()
+        .map_err(|e| TransportError::Codec(format!("解析 Noise 参数失败: {e}")))?;
     Ok(Builder::with_resolver(
-        noise_params()?,
+        params,
         Box::new(StrictCryptoResolver),
     ))
 }
 
+fn curve25519_dh() -> Result<Box<dyn Dh>, TransportError> {
+    StrictCryptoResolver
+        .resolve_dh(&DHChoice::Curve25519)
+        .ok_or_else(|| TransportError::Codec("缺少 Curve25519 算法实现".into()))
+}
+
+fn decode_key32(encoded: &str, label: &str) -> Result<Vec<u8>, TransportError> {
+    let bytes = STANDARD
+        .decode(encoded.trim())
+        .map_err(|e| TransportError::Codec(format!("解析 {label} 失败: {e}")))?;
+    if bytes.len() != NOISE_KEY_LEN {
+        return Err(TransportError::Codec(format!(
+            "{label} 长度非法: 期望 {NOISE_KEY_LEN} 字节，实际 {} 字节",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
 /// Curve25519 静态密钥对（Hub 持久化于 `secrets/noise.key`，Link 按连接或设备持有）。
 #[derive(Clone)]
 pub struct NoiseKeypair {
@@ -129,20 +150,8 @@ impl NoiseKeypair {
 
     /// 从 Base64 编码的 32 字节私钥恢复完整密钥对（自动推导公钥）。
     pub fn from_private_base64(encoded: &str) -> Result<Self, TransportError> {
-        let private = Zeroizing::new(
-            STANDARD
-                .decode(encoded.trim())
-                .map_err(|e| TransportError::Codec(format!("解析 Noise 私钥 Base64 失败: {e}")))?,
-        );
-        if private.len() != NOISE_KEY_LEN {
-            return Err(TransportError::Codec(format!(
-                "Noise 私钥长度非法: 期望 {NOISE_KEY_LEN} 字节，实际 {} 字节",
-                private.len()
-            )));
-        }
-        let mut dh = StrictCryptoResolver
-            .resolve_dh(&DHChoice::Curve25519)
-            .ok_or_else(|| TransportError::Codec("缺少 Curve25519 算法实现".into()))?;
+        let private = Zeroizing::new(decode_key32(encoded, "Noise 私钥")?);
+        let mut dh = curve25519_dh()?;
         dh.set(&private);
         let public = dh.pubkey().to_vec();
         Ok(Self { private, public })
@@ -161,15 +170,7 @@ impl NoiseKeypair {
 
 /// 解析 Base64 编码的 32 字节 Hub 静态公钥（拒绝非规范编码与全部低阶弱公钥）。
 pub fn decode_public_key(encoded: &str) -> Result<Vec<u8>, TransportError> {
-    let bytes = STANDARD
-        .decode(encoded.trim())
-        .map_err(|e| TransportError::Codec(format!("解析 Hub 公钥失败: {e}")))?;
-    if bytes.len() != NOISE_KEY_LEN {
-        return Err(TransportError::Codec(format!(
-            "Hub 公钥长度非法: 期望 {NOISE_KEY_LEN} 字节，实际 {} 字节",
-            bytes.len()
-        )));
-    }
+    let bytes = decode_key32(encoded, "Hub 公钥")?;
     // 拒绝非规范 Curve25519 u 坐标（最高位为 1 或 u >= 2^255 - 19），防止钉扎校验出现歧义。
     let non_canonical = (bytes[31] & 0x80) != 0
         || (bytes[31] == 0x7f && bytes[1..31].iter().all(|&b| b == 0xff) && bytes[0] >= 0xed);
@@ -188,31 +189,18 @@ pub fn decode_public_key(encoded: &str) -> Result<Vec<u8>, TransportError> {
     Ok(bytes)
 }
 
-/// Noise 会话帧加解密器（透明支持任意长度大帧分片）。
+/// Noise 会话帧加解密器（透明支持任意长度大帧分片；nonce 由外层通道互斥锁串行管理）。
 struct NoiseCipher {
     state: StatelessTransportState,
-    send_nonce: AtomicU64,
-    recv_nonce: AtomicU64,
 }
 
 impl NoiseCipher {
     fn new(state: StatelessTransportState) -> Self {
-        Self {
-            state,
-            send_nonce: AtomicU64::new(0),
-            recv_nonce: AtomicU64::new(0),
-        }
+        Self { state }
     }
 
-    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, TransportError> {
-        if plaintext.len() > MAX_FRAME_BYTES {
-            return Err(TransportError::Codec(format!(
-                "待加密帧超出大小上限（{} > {MAX_FRAME_BYTES}）",
-                plaintext.len()
-            )));
-        }
+    fn seal(&self, plaintext: &[u8], cur_nonce: u64) -> Result<(Vec<u8>, u64), TransportError> {
         let chunk_count = plaintext.len().div_ceil(CHUNK_PLAIN_MAX).max(1);
-        let cur_nonce = self.send_nonce.load(Ordering::Relaxed);
         let next_nonce = cur_nonce
             .checked_add(chunk_count as u64)
             .filter(|&n| n <= MAX_NOISE_NONCE)
@@ -245,11 +233,14 @@ impl NoiseCipher {
             out.extend_from_slice(&len_u16.to_be_bytes());
             out.extend_from_slice(&cipher_buf[..len]);
         }
-        self.send_nonce.store(next_nonce, Ordering::Release);
-        Ok(out)
+        Ok((out, next_nonce))
     }
 
-    fn open(&self, ciphertext: &[u8]) -> Result<Vec<u8>, TransportError> {
+    fn open(
+        &self,
+        ciphertext: &[u8],
+        mut next_nonce: u64,
+    ) -> Result<(Vec<u8>, u64), TransportError> {
         if ciphertext.len() > MAX_CIPHER_FRAME_BYTES {
             return Err(TransportError::Codec("密文帧超出大小上限".into()));
         }
@@ -259,7 +250,6 @@ impl NoiseCipher {
         let buf_cap = ciphertext.len().min(CHUNK_PLAIN_MAX + 1 + NOISE_TAG_LEN);
         let mut plain_buf = Zeroizing::new(vec![0u8; buf_cap]);
         let mut finished = false;
-        let mut next_nonce = self.recv_nonce.load(Ordering::Relaxed);
 
         while cursor < ciphertext.len() {
             if finished {
@@ -319,8 +309,7 @@ impl NoiseCipher {
         if !finished {
             return Err(TransportError::Codec("密文帧不完整或被截断".into()));
         }
-        self.recv_nonce.store(next_nonce, Ordering::Release);
-        Ok(out)
+        Ok((out, next_nonce))
     }
 }
 
@@ -328,8 +317,8 @@ impl NoiseCipher {
 pub(crate) struct EncryptedChannel {
     inner: Box<dyn Channel>,
     cipher: NoiseCipher,
-    send_gate: Mutex<()>,
-    recv_gate: Mutex<()>,
+    send_gate: Mutex<u64>,
+    recv_gate: Mutex<u64>,
     poisoned: AtomicBool,
 }
 
@@ -344,10 +333,16 @@ impl EncryptedChannel {
         Ok(Self {
             inner,
             cipher: NoiseCipher::new(transport),
-            send_gate: Mutex::new(()),
-            recv_gate: Mutex::new(()),
+            send_gate: Mutex::new(0),
+            recv_gate: Mutex::new(0),
             poisoned: AtomicBool::new(false),
         })
+    }
+
+    async fn poison_and_close<T>(&self, err: TransportError) -> Result<T, TransportError> {
+        self.poisoned.store(true, Ordering::Release);
+        let _ = self.inner.close().await;
+        Err(err)
     }
 }
 
@@ -377,7 +372,7 @@ impl Channel for EncryptedChannel {
                 payload.len()
             )));
         }
-        let _guard = self.send_gate.lock().await;
+        let mut send_nonce = self.send_gate.lock().await;
         if self.poisoned.load(Ordering::Acquire) {
             return Err(TransportError::Closed);
         }
@@ -385,7 +380,8 @@ impl Channel for EncryptedChannel {
             flag: &self.poisoned,
             armed: true,
         };
-        let sealed = self.cipher.seal(&payload)?;
+        let (sealed, next_nonce) = self.cipher.seal(&payload, *send_nonce)?;
+        *send_nonce = next_nonce;
         if let Err(err) = self.inner.send(sealed).await {
             let _ = self.inner.close().await;
             return Err(err);
@@ -398,7 +394,7 @@ impl Channel for EncryptedChannel {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(TransportError::Closed);
         }
-        let _guard = self.recv_gate.lock().await;
+        let mut recv_nonce = self.recv_gate.lock().await;
         if self.poisoned.load(Ordering::Acquire) {
             return Err(TransportError::Closed);
         }
@@ -406,23 +402,17 @@ impl Channel for EncryptedChannel {
             Ok(None) => Ok(None),
             Ok(Some(bytes)) => {
                 if self.poisoned.load(Ordering::Acquire) {
-                    let _ = self.inner.close().await;
-                    return Err(TransportError::Closed);
+                    return self.poison_and_close(TransportError::Closed).await;
                 }
-                match self.cipher.open(&bytes) {
-                    Ok(plain) => Ok(Some(plain)),
-                    Err(err) => {
-                        self.poisoned.store(true, Ordering::Release);
-                        let _ = self.inner.close().await;
-                        Err(err)
+                match self.cipher.open(&bytes, *recv_nonce) {
+                    Ok((plain, next_nonce)) => {
+                        *recv_nonce = next_nonce;
+                        Ok(Some(plain))
                     }
+                    Err(err) => self.poison_and_close(err).await,
                 }
             }
-            Err(err) => {
-                self.poisoned.store(true, Ordering::Release);
-                let _ = self.inner.close().await;
-                Err(err)
-            }
+            Err(err) => self.poison_and_close(err).await,
         }
     }
 
@@ -440,134 +430,11 @@ impl Channel for EncryptedChannel {
     }
 }
 
-/// 校验必须存在的 Hub 静态公钥指纹，并解析验证格式（局域网与 WSS 拨号共用）。
-pub(crate) fn require_pinned_pub_key(
-    expected_pub_key: Option<&str>,
-) -> Result<Vec<u8>, TransportError> {
-    let key = expected_pub_key
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .ok_or_else(|| {
-            TransportError::PublicKeyMismatch("缺少 Hub 公钥指纹，拒绝建立未钉扎的加密通道".into())
-        })?;
-    decode_public_key(key)
-}
-
-/// 客户端（发起方）按临时密钥对执行带公钥钉扎的 Noise XX 握手。
-pub(crate) async fn handshake_pinned_initiator(
-    inner: Box<dyn Channel>,
-    pinned_pub_key: Vec<u8>,
-) -> Result<Box<dyn Channel>, TransportError> {
-    let kp = NoiseKeypair::generate()?;
-    let enc = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        run_initiator(inner, &kp, &pinned_pub_key),
-    )
-    .await
-    .map_err(|_| TransportError::Connect("Noise XX 握手超时".into()))??;
-    Ok(Box::new(enc))
-}
-
-async fn run_initiator(
-    inner: Box<dyn Channel>,
-    local_keypair: &NoiseKeypair,
-    expected_remote: &[u8],
-) -> Result<EncryptedChannel, TransportError> {
-    let mut state = noise_builder()?
-        .local_private_key(&local_keypair.private)
-        .build_initiator()
-        .map_err(|e| TransportError::Codec(format!("构建 Noise 发起方失败: {e}")))?;
-
-    let mut buf = vec![0u8; HANDSHAKE_BUF_LEN];
-    let n = state
-        .write_message(&[], &mut buf)
-        .map_err(|e| TransportError::Codec(format!("Noise 握手第 1 步失败: {e}")))?;
-    inner.send(buf[..n].to_vec()).await?;
-
-    let msg2 = inner
-        .recv()
-        .await?
-        .ok_or_else(|| TransportError::Connect("Noise 握手期间对端断开".into()))?;
-    if msg2.len() > HANDSHAKE_BUF_LEN {
-        return Err(TransportError::Codec("Noise 握手第 2 步帧超出上限".into()));
-    }
-    state
-        .read_message(&msg2, &mut buf)
-        .map_err(|e| TransportError::Codec(format!("Noise 握手第 2 步失败: {e}")))?;
-
-    let remote_static = state
-        .get_remote_static()
-        .ok_or_else(|| TransportError::Codec("未能获取 Hub 静态公钥".into()))?;
-    if remote_static != expected_remote {
-        let _ = inner.close().await;
-        return Err(TransportError::PublicKeyMismatch(
-            "Hub 公钥指纹不匹配，疑似中间人或已重置，请重新配对".into(),
-        ));
-    }
-
-    let n = state
-        .write_message(&[], &mut buf)
-        .map_err(|e| TransportError::Codec(format!("Noise 握手第 3 步失败: {e}")))?;
-    inner.send(buf[..n].to_vec()).await?;
-
-    EncryptedChannel::from_handshake(inner, state)
-}
-
-/// 服务端（响应方）执行 Noise XX 三步握手。
-pub(crate) async fn handshake_responder(
-    inner: Box<dyn Channel>,
-    local_keypair: &NoiseKeypair,
-) -> Result<EncryptedChannel, TransportError> {
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, run_responder(inner, local_keypair))
-        .await
-        .map_err(|_| TransportError::Connect("Noise XX 握手超时".into()))?
-}
-
-async fn run_responder(
-    inner: Box<dyn Channel>,
-    local_keypair: &NoiseKeypair,
-) -> Result<EncryptedChannel, TransportError> {
-    let mut state = noise_builder()?
-        .local_private_key(&local_keypair.private)
-        .build_responder()
-        .map_err(|e| TransportError::Codec(format!("构建 Noise 响应方失败: {e}")))?;
-
-    let mut buf = vec![0u8; HANDSHAKE_BUF_LEN];
-    let msg1 = inner
-        .recv()
-        .await?
-        .ok_or_else(|| TransportError::Connect("Noise 握手第 1 步前断开".into()))?;
-    if msg1.len() > HANDSHAKE_BUF_LEN {
-        return Err(TransportError::Codec("Noise 握手第 1 步帧超出上限".into()));
-    }
-    state
-        .read_message(&msg1, &mut buf)
-        .map_err(|e| TransportError::Codec(format!("Noise 握手第 1 步读取失败: {e}")))?;
-
-    let n = state
-        .write_message(&[], &mut buf)
-        .map_err(|e| TransportError::Codec(format!("Noise 握手第 2 步发送失败: {e}")))?;
-    inner.send(buf[..n].to_vec()).await?;
-
-    let msg3 = inner
-        .recv()
-        .await?
-        .ok_or_else(|| TransportError::Connect("Noise 握手第 3 步前断开".into()))?;
-    if msg3.len() > HANDSHAKE_BUF_LEN {
-        return Err(TransportError::Codec("Noise 握手第 3 步帧超出上限".into()));
-    }
-    state
-        .read_message(&msg3, &mut buf)
-        .map_err(|e| TransportError::Codec(format!("Noise 握手第 3 步读取失败: {e}")))?;
-
-    EncryptedChannel::from_handshake(inner, state)
-}
-
-fn noise_params() -> Result<NoiseParams, TransportError> {
-    NOISE_PATTERN
-        .parse()
-        .map_err(|e| TransportError::Codec(format!("解析 Noise 参数失败: {e}")))
-}
+#[path = "crypto_handshake.rs"]
+mod handshake;
+pub(crate) use handshake::{
+    handshake_pinned_initiator, handshake_responder, require_pinned_pub_key,
+};
 
 #[cfg(test)]
 #[path = "crypto_tests.rs"]

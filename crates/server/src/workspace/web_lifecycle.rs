@@ -316,7 +316,10 @@ impl WebPreviewManager {
                 }
             }
         }
-        // 原页面可能全部在加载或已失效；使用独立空白页二次确认浏览器渲染能力。
+        if guard.is_none() {
+            return;
+        }
+        // 原页面可能全部在加载或已失效；仅在确有托管浏览器实例时使用独立空白页二次确认渲染能力。
         if let Ok(item) = cdp_create_tab(port, None).await
             && let Some(probe) = parse_cdp_target(&item)
         {

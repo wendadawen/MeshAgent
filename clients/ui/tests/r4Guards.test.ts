@@ -10,6 +10,7 @@ import {
   canOpenDownloadOnClient,
   handleMarkdownLink,
   resolveRelativeWorkspacePath,
+  resolveWorkspaceImageRef,
 } from "../src/state/linkRouter";
 import { useMesh } from "../src/state/store";
 import {
@@ -19,7 +20,6 @@ import {
   saveUpdateConfig,
   useUpdater,
 } from "../src/state/updater";
-import { decodeWorkspaceImageRef } from "../src/views/workspace/filePreviewHelpers";
 import { runWithConcurrency } from "../src/views/workspace/filesTreeHelpers";
 import { filterDiffByFile } from "../src/views/workspace/gitGraph";
 import { isInternalInfraProcess } from "../src/views/workspace/taskHelpers";
@@ -159,9 +159,24 @@ describe("第 4 轮前端守卫", () => {
     expect(Array.from(base64ToBytes("YQ=="))).toEqual([97]);
     expect(() => base64ToBytes("!!!!")).toThrow(/Base64/);
     expect(() => base64ToBytes("abc")).toThrow(/Base64/);
-    expect(decodeWorkspaceImageRef("file://evil.com/a.png")).toBeNull();
-    expect(decodeWorkspaceImageRef("images/%E4%B8%AD.png")).toBe("images/中.png");
+    expect(resolveWorkspaceImageRef("file://evil.com/a.png")).toBeNull();
+    expect(resolveWorkspaceImageRef("images/%E4%B8%AD.png")).toBe("images/中.png");
 
+    expect(resolveWorkspaceImageRef("assets/a%23b.png?ver=2", "docs/info.md")).toBe(
+      "docs/assets/a#b.png",
+    );
+    expect(resolveWorkspaceImageRef("assets/a%2520b.jpg", "docs/info.md")).toBe(
+      "docs/assets/a%20b.jpg",
+    );
+    expect(resolveWorkspaceImageRef("file:///tmp/%E5%9B%BE%20A.png")).toBe("/tmp/图 A.png");
+    const spaced =
+      "diff --git a/foo b/foo\n--- a/foo\n+++ b/foo\n@@\n+first\ndiff --git a/foo bar b/foo bar\n--- a/foo bar\n+++ b/foo bar\n@@\n+other";
+    expect(filterDiffByFile(spaced, "foo")).toContain("+first");
+    expect(filterDiffByFile(spaced, "foo")).not.toContain("+other");
+    expect(filterDiffByFile(spaced, "foo bar")).toContain("+other");
+    expect(filterDiffByFile('diff --git "a/é🚲.txt" "b/é🚲.txt"\n@@\n+ok', "é🚲.txt")).toContain(
+      "+ok",
+    );
     const octal = [
       'diff --git "a/docs/\\345\\267\\245\\344\\275\\234.md" "b/docs/\\345\\267\\245\\344\\275\\234.md"',
       "@@ -1 +1 @@",

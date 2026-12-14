@@ -79,8 +79,15 @@ pub struct ServerHandle {
     shutdown_tx: Option<oneshot::Sender<()>>,
     done_rx: Option<oneshot::Receiver<()>>,
     discovery_path: Option<PathBuf>,
+    discovery_done: Arc<std::sync::atomic::AtomicBool>,
     pid: u32,
     pub(crate) data_lock: Option<DataDirLock>,
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        self.begin_shutdown();
+    }
 }
 
 impl ServerHandle {
@@ -103,6 +110,8 @@ impl ServerHandle {
     }
 
     fn cleanup_discovery(&mut self) {
+        self.discovery_done
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(path) = self.discovery_path.take() {
             gateway::remove_discovery_if_owned(&path, self.pid);
         }
@@ -182,13 +191,26 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
             }
         })
     }));
-    let bg_mcp = BgMcpServer::start(Arc::clone(&bg_tasks), config.data_dir.clone())
-        .await
-        .map_err(ServerError::Runtime)?;
+    let bg_mcp = match BgMcpServer::start(Arc::clone(&bg_tasks), config.data_dir.clone()).await {
+        Ok(srv) => srv,
+        Err(err) => {
+            team.shutdown_handle().notify_waiters();
+            tokio::join!(bg_tasks.shutdown(), sessions.shutdown_all());
+            team.cleanup_all_tokens();
+            return Err(ServerError::Runtime(err));
+        }
+    };
     let web_preview = WebPreviewManager::new(config.data_dir.clone(), ephemeral_tx.clone());
-    let web_proxy = WebCdpProxy::start(web_preview.clone())
-        .await
-        .map_err(|err| ServerError::Runtime(err.to_string()))?;
+    let web_proxy = match WebCdpProxy::start(web_preview.clone()).await {
+        Ok(proxy) => proxy,
+        Err(err) => {
+            team.shutdown_handle().notify_waiters();
+            tokio::join!(bg_tasks.shutdown(), sessions.shutdown_all());
+            team.cleanup_all_tokens();
+            bg_mcp.cleanup_all_tokens();
+            return Err(ServerError::Runtime(err.to_string()));
+        }
+    };
 
     let team_for_mcp = Arc::clone(&team);
     let bg_for_mcp = Arc::clone(&bg_mcp);

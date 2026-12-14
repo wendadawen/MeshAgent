@@ -1,0 +1,92 @@
+// 每个展开的任务独占日志状态；轮询和列表刷新串行，卸载后不再发起后续读取。
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Button } from "../../components/controls";
+import { reportError } from "../../state/errors";
+import type { BgTaskInfo } from "../../state/types";
+import { readBgTaskLog } from "../../state/workspace";
+import { FilterInput, filterLogLines } from "./FilterInput";
+import styles from "./TasksTab.module.css";
+
+const LOG_POLL_INTERVAL_MS = 2000;
+
+export function TaskLog({ task }: { task: BgTaskInfo & { owner: string } }) {
+  const [log, setLog] = useState({ text: "", truncated: false });
+  const [loading, setLoading] = useState(true);
+  const [refresh, setRefresh] = useState(0);
+  const [logFilter, setLogFilter] = useState("");
+  const inFlight = useRef<Promise<void> | null>(null);
+  const filteredLog = useMemo(() => filterLogLines(log.text, logFilter), [log.text, logFilter]);
+
+  useEffect(() => {
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const read = async (silent: boolean) => {
+      try {
+        const res = await readBgTaskLog(task.owner, task.id);
+        if (!disposed)
+          setLog((prev) =>
+            prev.text === res.log && prev.truncated === res.truncated
+              ? prev
+              : { text: res.log, truncated: res.truncated },
+          );
+      } catch (err) {
+        if (!disposed && !silent) reportError(err);
+      } finally {
+        if (!disposed) {
+          setLoading(false);
+          if (task.status === "running")
+            timer = setTimeout(() => schedule(true), LOG_POLL_INTERVAL_MS);
+        }
+      }
+    };
+    const schedule = (silent: boolean) => {
+      // 任务快照变更需补读终态；等待上次读取结束，仅最后一代继续。
+      const next = () => (disposed ? undefined : read(silent));
+      const pending = inFlight.current ? inFlight.current.then(next) : read(silent);
+      inFlight.current = pending;
+      void pending.then(() => {
+        if (inFlight.current === pending) inFlight.current = null;
+      });
+    };
+    schedule(false);
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+    };
+  }, [task, refresh]);
+  return (
+    <div className={styles.logBox}>
+      <div className={styles.logBar}>
+        <span className={styles.logMeta}>
+          {loading ? "读取日志中…" : log.truncated ? "尾部日志" : "日志"}
+          {filteredLog.active ? ` · 匹配 ${filteredLog.matched} / ${filteredLog.total} 行` : ""}
+        </span>
+        <Button
+          size="xs"
+          disabled={loading}
+          onClick={() => {
+            setLoading(true);
+            setRefresh((n) => n + 1);
+          }}
+        >
+          刷新
+        </Button>
+      </div>
+      <FilterInput
+        variant="compact"
+        value={logFilter}
+        placeholder="筛选日志…"
+        ariaLabel="筛选后台任务日志"
+        clearLabel="清空筛选"
+        onChange={setLogFilter}
+      />
+      <pre className={styles.logPre}>
+        {!log.text
+          ? "暂无输出"
+          : filteredLog.active && filteredLog.matched === 0
+            ? "无匹配日志行"
+            : filteredLog.text}
+      </pre>
+    </div>
+  );
+}

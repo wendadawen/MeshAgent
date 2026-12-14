@@ -3,7 +3,7 @@
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Entry } from "../src/state/types";
-import { computeChatWindow } from "../src/views/chat/useChatScroll";
+import { computeChatWindow } from "../src/views/chat/chatWindow";
 import { computeLineWindow, VirtualCodeLines } from "../src/views/workspace/VirtualCodeLines";
 
 afterEach(cleanup);

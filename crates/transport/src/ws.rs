@@ -261,7 +261,14 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Channel for WsChannel<S> {
         if *closed_rx.borrow() {
             return Err(TransportError::Closed);
         }
-        // 等锁、写错或取消都不能继续复用可能只写了一部分的通道。
+        // 先等写锁完成再武装置毒守卫，防止并发等待超时误杀正在健康发送长消息的一方。
+        let mut writer = tokio::select! {
+            biased;
+            _ = closed_rx.changed() => return Err(TransportError::Closed),
+            guard = timeout(crate::shared::WS_MESSAGE_TIMEOUT, self.writer.lock()) => {
+                guard.map_err(|_| TransportError::Io("等待 WebSocket 写锁超时".into()))?
+            }
+        };
         let mut guard = SendDropGuard {
             closed_tx: &self.closed_tx,
             armed: true,
@@ -269,11 +276,9 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Channel for WsChannel<S> {
         tokio::select! {
             biased;
             _ = closed_rx.changed() => return Err(TransportError::Closed),
-            result = async {
-                let mut writer = timeout(WS_WRITE_TIMEOUT, self.writer.lock()).await
-                    .map_err(|_| TransportError::Io("等待 WebSocket 写锁超时".into()))?;
-                send_fragmented(&mut *writer, payload.into(), Data::Binary).await.map_err(map_ws)
-            } => result?,
+            result = send_fragmented(&mut *writer, payload.into(), Data::Binary) => {
+                result.map_err(map_ws)?;
+            }
         }
         guard.armed = false;
         Ok(())

@@ -111,9 +111,13 @@ impl LiveState {
         }
     }
 
+    pub(super) fn has_blocking_questions(&self) -> bool {
+        self.pending_questions.iter().any(|q| !q.deferred)
+    }
+
     pub(super) fn flush_wait_if_clear(&mut self) {
         if self.pending.is_empty()
-            && self.pending_questions.is_empty()
+            && !self.has_blocking_questions()
             && let Some(turn) = self.current_turn.as_mut()
         {
             turn.flush_wait();
@@ -380,8 +384,9 @@ impl LiveSession {
             Err(err) => return Err(provider_err(err)),
         };
         let driver: Arc<dyn DriverSession> = Arc::from(boxed);
+        let mut deferred_startup = Vec::new();
         if session.external_id.is_some() {
-            // 先预热确认原生线程可恢复，并应用启动阶段事件（如底层 SessionReset）。
+            // 先预热确认原生线程可恢复，并仅应用元数据启动事件；其余事件留待安装驱动后由事件泵顺序消费。
             if let Err(err) = driver.warm_up().await {
                 stop_driver(driver).await;
                 return Err(provider_err(err));
@@ -390,9 +395,12 @@ impl LiveSession {
                 stop_driver(driver).await;
                 return Ok(false);
             }
-            if let Err(err) = pump::apply_startup_events(engine, self, &mut rx).await {
-                stop_driver(driver).await;
-                return Err(err);
+            match pump::apply_startup_events(engine, self, &mut rx).await {
+                Ok(pending) => deferred_startup = pending,
+                Err(err) => {
+                    stop_driver(driver).await;
+                    return Err(err);
+                }
             }
         }
         let alive_now = driver.process_status().await.alive;
@@ -429,7 +437,7 @@ impl LiveSession {
         let engine = engine.clone();
         let live = Arc::clone(self);
         tokio::spawn(async move {
-            pump::run_pump(rx, engine, live, generation).await;
+            pump::run_pump(rx, deferred_startup, engine, live, generation).await;
         });
         Ok(true)
     }

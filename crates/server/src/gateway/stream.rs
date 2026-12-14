@@ -8,22 +8,19 @@ use mesh_protocol::{
     RpcResult, ServerFrame, ServerInfo,
 };
 use mesh_transport::Channel;
-use serde::Deserialize;
 use tokio::sync::{Semaphore, broadcast, watch};
 
 use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
 use crate::gateway::router;
 use crate::gateway::stream_sync::{
-    ChildSessionCache, OutboundWriter, SendState, catch_up_step, control_events, reject,
-    visible_latest_seq, wait_revoked,
+    ChildSessionCache, OutboundWriter, SendState, catch_up_step, control_events, read_hello,
+    reject, request_id, visible_latest_seq, wait_revoked,
 };
 
-const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// 未认证连接最长存活时长与单帧大小上限（仅用于单次兑换配对码）。
 const UNAUTH_CONN_TTL: Duration = Duration::from_secs(15);
 const UNAUTH_MAX_FRAME_BYTES: usize = 16 * 1024;
-const UNKNOWN_REQ_ID_MAX_BYTES: usize = 64 * 1024;
 /// 已认证连接读空闲超时（远大于 20s/30s 心跳周期，清理僵尸半开连接）。
 const CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// 单条连接允许同时在途的 RPC 请求上限，防止慢请求阻塞心跳/推流或打爆任务池。
@@ -45,8 +42,8 @@ async fn handshake(
     peer: &str,
     state: &Arc<AppState>,
 ) -> Result<Handshake, Option<ErrorPayload>> {
-    // 预握手读 Hello 使用独立的短超时大槽位，读完立即归还，避免 16 槽未认证配对池锁死合法设备登录。
-    let pre_hello_permit = Arc::clone(&state.pre_hello_conns)
+    // 持有预握手槽直至鉴权与握手查库全部完成，防止伪造 token 绕过并发限流。
+    let _pre_hello_permit = Arc::clone(&state.pre_hello_conns)
         .try_acquire_owned()
         .map_err(|_| {
             Some(ErrorPayload::new(
@@ -54,17 +51,16 @@ async fn handshake(
                 "握手并发连接已达上限，请稍后重试",
             ))
         })?;
-    let hello = read_hello(channel).await.map_err(Some)?;
-    drop(pre_hello_permit);
-    if hello.protocol_version != PROTOCOL_VERSION {
-        let detail = format!("Hub {PROTOCOL_VERSION}，Link {}", hello.protocol_version);
+    let (protocol_version, hello_token, since_seq) = read_hello(channel).await.map_err(Some)?;
+    if protocol_version != PROTOCOL_VERSION {
+        let detail = format!("Hub {PROTOCOL_VERSION}，Link {protocol_version}");
         return Err(Some(ErrorPayload::new(ErrorCode::ProtocolMismatch, detail)));
     }
 
     // 先订阅撤销广播再做鉴权，消除建连握手期间的 TOCTOU 逃逸窗口。
     let revocations = state.auth.subscribe_revocations();
     let mut unauth_permit = None;
-    let principal = if let Some(token) = hello.token.as_deref() {
+    let principal = if let Some(token) = hello_token.as_deref() {
         let principal = state
             .auth
             .authenticate(peer, token)
@@ -118,7 +114,7 @@ async fn handshake(
             None,
         )
     };
-    let sync = match (principal.is_some(), hello.since_seq) {
+    let sync = match (principal.is_some(), since_seq) {
         (true, Some(since)) if since < visible_seq => SyncCursor {
             last_sent: since,
             catchup_until: Some(visible_seq),
@@ -199,47 +195,14 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     cancel_tx.closed().await;
     state.web_preview.detach_for_conn(conn_id).await;
     drop(writer);
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
+    let mut writer_task = writer_task;
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
     let _ = channel.close().await;
-}
-
-struct HelloParts {
-    protocol_version: u16,
-    token: Option<String>,
-    since_seq: Option<u64>,
-}
-
-async fn read_hello(channel: &dyn Channel) -> Result<HelloParts, ErrorPayload> {
-    let bytes = match tokio::time::timeout(HELLO_TIMEOUT, channel.recv()).await {
-        Ok(Ok(Some(bytes))) => bytes,
-        Ok(Ok(None)) | Ok(Err(_)) => return Err(ErrorCode::Disconnected.into()),
-        Err(_) => return Err(ErrorCode::Timeout.into()),
-    };
-    if bytes.len() > UNAUTH_MAX_FRAME_BYTES {
-        return Err(ErrorPayload::new(
-            ErrorCode::ProtocolMismatch,
-            "Hello 帧超出大小上限",
-        ));
-    }
-    match serde_json::from_slice::<ClientFrame>(&bytes) {
-        Ok(ClientFrame::Hello {
-            protocol_version,
-            token,
-            since_seq,
-        }) => Ok(HelloParts {
-            protocol_version,
-            token: token.filter(|value| !value.is_empty()),
-            since_seq,
-        }),
-        Ok(_) => Err(ErrorPayload::new(
-            ErrorCode::ProtocolMismatch,
-            "首帧不是 Hello",
-        )),
-        Err(err) => Err(ErrorPayload::new(
-            ErrorCode::ProtocolMismatch,
-            err.to_string(),
-        )),
-    }
 }
 
 #[derive(Default)]
@@ -287,7 +250,8 @@ async fn run_loop(
     let mut idle_deadline = tokio::time::Instant::now() + CONN_IDLE_TIMEOUT;
     let mut unauth_frames: u8 = 0;
     let mut unauth_requests: u8 = 0;
-    let mut controls = Vec::new();
+    let mut controls = std::collections::VecDeque::new();
+    let mut prefer_sync = false;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -387,22 +351,24 @@ async fn run_loop(
                     break;
                 }
             }
-            _ = async {}, if can_send_data && !controls.is_empty() => {
-                if let Some(event) = controls.last()
+            _ = async {}, if can_send_data && !controls.is_empty() && !prefer_sync => {
+                if let Some(event) = controls.front()
                     && frames.forward_control(event, |envelope| matches!(
                         writer.try_send_data(ServerFrame::Event { envelope }), SendState::Sent
                     )) {
-                    controls.pop();
+                    controls.pop_front();
+                    prefer_sync = true;
                 }
             }
-            control = next_broadcast(&mut ephemeral), if can_send_data && controls.is_empty() => {
+            control = next_broadcast(&mut ephemeral), if can_send_data && controls.is_empty() && !prefer_sync => {
                 match control {
                     Err(broadcast::error::RecvError::Closed) => ephemeral = None,
-                    event => controls = control_events(&frames, event),
+                    event => controls.extend(control_events(&frames, event)),
                 }
             }
             (cursor, alive, done) = catch_up_step(writer, state, &mut child_cache, sync.last_sent),
                 if catching_up && can_send_data => {
+                prefer_sync = false;
                 if !alive {
                     break;
                 }
@@ -415,6 +381,7 @@ async fn run_loop(
                 }
             }
             event = next_broadcast(&mut events), if !catching_up && can_send_data => {
+                prefer_sync = false;
                 match event {
                     Ok(envelope) if envelope.seq > sync.last_sent => {
                         let seq = envelope.seq;
@@ -456,9 +423,7 @@ async fn run_loop(
 
 fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
     match frame {
-        ClientFrame::Heartbeat { ts } => conn
-            .writer
-            .try_send_control(ServerFrame::HeartbeatAck { ts }),
+        ClientFrame::Heartbeat { ts } => conn.writer.try_send_heartbeat_ack(ts),
         ClientFrame::Request { id, command } => {
             let Ok(permit) = Arc::clone(&conn.inflight).try_acquire_owned() else {
                 let result = RpcResult::Err(ErrorPayload::new(
@@ -509,21 +474,6 @@ fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
     }
 }
 
-#[derive(Deserialize)]
-struct RequestHeader<'a> {
-    frame: &'a str,
-    id: u64,
-}
-
-/// 轻量提取未知请求帧的 `id`（不分配 `serde_json::Value` 树，防止大帧二次解析放大）。
-fn request_id(bytes: &[u8]) -> Option<u64> {
-    if bytes.len() > UNKNOWN_REQ_ID_MAX_BYTES {
-        return None;
-    }
-    let header: RequestHeader<'_> = serde_json::from_slice(bytes).ok()?;
-    (header.frame == "request").then_some(header.id)
-}
-
 async fn wait_unauth_deadline(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -541,45 +491,5 @@ async fn next_broadcast<T: Clone>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{handle_connection, request_id};
-    use crate::gateway::tests::{TestChannel, encode_hello, next_frame, pair_link, test_app_state};
-    use mesh_protocol::{ErrorCode, Event, HubScope, ServerFrame};
-    use std::sync::Arc;
-
-    #[test]
-    fn extracts_id_only_from_request_frames() {
-        let unknown = br#"{"frame":"request","id":7,"command":{"type":"future_command"}}"#;
-        assert_eq!(request_id(unknown), Some(7));
-        assert_eq!(request_id(br#"{"frame":"heartbeat","ts":1}"#), None);
-        assert_eq!(request_id(b"not json"), None);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn link_revoked_between_authenticate_and_welcome_is_rejected_without_welcome() {
-        let (_dir, state) = test_app_state().await.unwrap();
-        let (admin, _) = pair_link(&state, "主端").await;
-        let (victim, token) = pair_link(&state, "待撤销端").await;
-        let ev = Event::HubInvalidated {
-            scope: HubScope::Links,
-        };
-        state.store.append_event(None, ev).await.unwrap();
-        let (auth, aid, vid) = (Arc::clone(&state.auth), admin.id, victim.id);
-        let rt = tokio::runtime::Handle::current();
-        let hook = Box::new(move || {
-            let _ = std::thread::spawn(move || {
-                let _ = rt.block_on(auth.revoke_link(&aid, &vid));
-            })
-            .join();
-        });
-        let (ch, in_tx, mut out_rx) = TestChannel::pair(None, Some(hook));
-        let _ = in_tx.send(encode_hello(Some(token), None));
-        drop(in_tx);
-        handle_connection(ch, Arc::clone(&state)).await;
-        let first = next_frame(&mut out_rx).await;
-        assert!(
-            matches!(first, ServerFrame::Rejected { error } if error.code == ErrorCode::Unauthorized)
-        );
-        assert!(out_rx.try_recv().is_err());
-    }
-}
+#[path = "stream_tests.rs"]
+mod tests;

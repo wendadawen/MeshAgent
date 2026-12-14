@@ -1,6 +1,7 @@
 //! OpenAI Codex CLI 驱动适配：基于常驻 `codex app-server --stdio` 双向 JSON-RPC。
 
 mod conn;
+mod launch;
 mod map;
 mod quota;
 mod routing;

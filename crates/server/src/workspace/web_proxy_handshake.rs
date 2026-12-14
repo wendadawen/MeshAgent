@@ -180,11 +180,11 @@ mod tests {
         let proxy = WebCdpProxy::start(web).await.unwrap();
         timeout(Duration::from_secs(3), async {
             let mut client = TcpStream::connect(proxy.addr).await.unwrap();
-            // 无效令牌在握手后被拒绝，不会启动真实浏览器。
+            // 无效令牌必须在 WebSocket 101 升级之前被 403 拒绝，且不启动真实浏览器。
             let req = format!("GET /invalid/devtools/browser/x HTTP/1.1\r\nHost: localhost\r\nX-Pad: {}\r\nUpgrade:\twebsocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", "x".repeat(3000));
             client.write_all(req.as_bytes()).await.unwrap();
             let (raw, _) = read_head(&mut client).await.unwrap();
-            assert!(raw.starts_with(b"HTTP/1.1 101"));
+            assert!(raw.starts_with(b"HTTP/1.1 403"));
         }).await.unwrap();
         proxy.shutdown_handle().notify_waiters();
     }

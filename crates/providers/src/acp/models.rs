@@ -136,16 +136,15 @@ fn find_matching_available<'a>(
     for cand in &candidates {
         if let Some(tier) = tier_lower
             && let Some(found) = available.iter().find(|m| {
-                (m.id.eq_ignore_ascii_case(cand) || m.name.eq_ignore_ascii_case(cand))
+                (model_stem(&m.id).eq_ignore_ascii_case(cand) || m.name.eq_ignore_ascii_case(cand))
                     && extract_context_tier(&m.id).as_deref() == Some(tier)
             })
         {
             return Some(found);
         }
-        if let Some(found) = available
-            .iter()
-            .find(|m| m.id.eq_ignore_ascii_case(cand) || m.name.eq_ignore_ascii_case(cand))
-        {
+        if let Some(found) = available.iter().find(|m| {
+            model_stem(&m.id).eq_ignore_ascii_case(cand) || m.name.eq_ignore_ascii_case(cand)
+        }) {
             return Some(found);
         }
     }
@@ -169,6 +168,15 @@ fn find_matching_available<'a>(
         return Some(found);
     }
     let boundary_prefix = format!("{base}-");
+    if let Some(tier) = tier_lower
+        && let Some(found) = available.iter().find(|m| {
+            let stem = model_stem(&m.id);
+            (stem == base || stem.starts_with(&boundary_prefix))
+                && extract_context_tier(&m.id).as_deref() == Some(tier)
+        })
+    {
+        return Some(found);
+    }
     available.iter().find(|m| {
         let stem = model_stem(&m.id);
         stem == base || stem.starts_with(&boundary_prefix)

@@ -17,7 +17,6 @@ const MAX_ID_LEN: usize = 256;
 const MAX_SENT_TARGETS: usize = 128;
 /// 避开 `0`、`i32::MIN`（插件无通知哨兵）及 Android `KeepAliveService` 固定通知 ID `41001`。
 const FIRST_NOTIFICATION_ID: i32 = 50_000;
-const KEEP_ALIVE_NOTIFICATION_ID: i32 = 41_001;
 
 /// 通知定位类型（全小写序列化，与前后端 `NotifyTarget.kind` 契约一致）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,19 +185,12 @@ impl Default for SentTargetRing {
 
 impl SentTargetRing {
     pub(super) fn register(&mut self, target: NotifyTarget) -> i32 {
-        let mut id = self.next_id;
-        loop {
-            let next = if id >= i32::MAX - 1 {
-                FIRST_NOTIFICATION_ID
-            } else {
-                id + 1
-            };
-            self.next_id = next;
-            if id != 0 && id != i32::MIN && id != KEEP_ALIVE_NOTIFICATION_ID {
-                break;
-            }
-            id = next;
-        }
+        let id = self.next_id;
+        self.next_id = if id >= i32::MAX - 1 {
+            FIRST_NOTIFICATION_ID
+        } else {
+            id + 1
+        };
         self.entries.push_back((id, target));
         while self.entries.len() > MAX_SENT_TARGETS {
             self.entries.pop_front();

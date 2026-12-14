@@ -156,14 +156,9 @@ pub(crate) async fn run_short_with_stdin(
             err_task.abort();
             if child.id().is_some() {
                 mesh_execution::terminate_with_turn(&mut child, children.as_ref()).await;
-            } else {
-                // 根进程已 wait，持有管道的后代仍可能使读任务永久挂起。
-                if let Some(pid) = pid {
-                    mesh_execution::kill_process_group_now(pid);
-                }
-                if let Some(children) = children {
-                    children.reap().await;
-                }
+            } else if let Some(children) = children {
+                // 根进程已 wait 回收，不可再按裸 PID 盲杀进程组（防 PID 复用误杀），仅回收已验明的后代快照。
+                children.reap().await;
             }
             let detail = match failure {
                 Ok(Err(err)) => format!("等待 {} 失败: {err}", bin.display()),

@@ -22,7 +22,6 @@ import { useNow } from "../hooks";
 import { FilterInput } from "./FilterInput";
 import { filterDiffByFile, layoutGitGraph } from "./gitGraph";
 import { CommitRail } from "./gitRail";
-export { filterDiffByFile };
 import styles from "./GitTab.module.css";
 
 function branchTrackMeta(b: { ahead: number; behind: number }): string | undefined {

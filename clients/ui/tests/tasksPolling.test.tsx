@@ -82,6 +82,33 @@ describe("TasksTab 运行中任务日志轮询与清理", () => {
     vi.useRealTimers();
   });
 
+  it("首次日志未返回时列表刷新，尾随读取完成后释放刷新按钮", async () => {
+    const first = deferred<ReturnType<typeof makeLog>>();
+    vi.spyOn(workspace, "listBgTasks").mockResolvedValue([makeTask({ id: "a", name: "任务" })]);
+    const read = vi
+      .spyOn(workspace, "readBgTaskLog")
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValue(makeLog("a", "最新输出"));
+    const view = render(<TasksTab session={session} />);
+    await flushMicrotasks();
+    fireEvent.click(view.getByText("日志"));
+    act(() =>
+      emitWorkspaceEvent({
+        seq: 1,
+        ts: Date.now(),
+        session_id: session.id,
+        event: { type: "bg_tasks_changed" },
+      }),
+    );
+    await flushMicrotasks();
+    expect(read).toHaveBeenCalledOnce();
+    first.resolve(makeLog("a", "旧输出"));
+    await flushMicrotasks();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(view.getByText("最新输出")).toBeTruthy();
+    expect(view.getByText("刷新")).toHaveProperty("disabled", false);
+  });
+
   it("展开运行中任务日志后按周期拉取最新输出，任务结束后自动停止轮询", async () => {
     let tasks: BgTaskInfo[] = [makeTask({ id: "t-run", name: "持续构建" })];
     vi.spyOn(workspace, "listBgTasks").mockImplementation(async () => tasks);

@@ -5,49 +5,28 @@ import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
 import { Button, IconButton } from "../../components/controls";
 import { isNativeImeEvent } from "../../components/keys";
-import { MenuItem, Popover } from "../../components/overlays";
+import { MenuItem, Popover, registerEscapeHandler } from "../../components/overlays";
 import { registerBackHandler } from "../../state/back";
 import { loadCanvasData } from "../../state/canvas";
 import { toast, useMesh } from "../../state/store";
-import { capabilities, currentHubEpoch, isHubEpoch } from "../../state/connection";
+import { capabilities } from "../../state/connection";
 import { downloadWorkspaceFile } from "../../state/downloads";
 import { formatBytes } from "../../state/format";
-import {
-  handleMarkdownLink,
-  isAbsoluteFilePath,
-  resolveRelativeWorkspacePath,
-} from "../../state/linkRouter";
+import { handleMarkdownLink, isAbsoluteFilePath } from "../../state/linkRouter";
 import type { FileContent } from "../../state/types";
 import { copyText, insertToComposer, openLightbox, writeClipboard } from "../../state/ui";
-import { readWorkspaceFile } from "../../state/workspace";
+import { useMarkdownImages, usePreviewUrl } from "./usePreviewAssets";
 import { useDismiss } from "../hooks";
 import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FileDiffView } from "./FileDiffView";
 import { FileSearchBar, findMatchingLineNumbers } from "./FileSearchBar";
-import {
-  base64ToBytes,
-  decodeWorkspaceImageRef,
-  EXT_LANG,
-  fileExt,
-  fileName,
-  parseDelimited,
-} from "./filePreviewHelpers";
+import { EXT_LANG, fileExt, fileName, parseDelimited } from "./filePreviewHelpers";
 import { formatFileMention } from "./filesTreeHelpers";
 import { VirtualCodeLines } from "./VirtualCodeLines";
 import styles from "./FilesTab.module.css";
 
 const PdfPreview = lazy(() => import("./PdfPreview"));
 const CanvasPreview = lazy(() => import("./canvas/CanvasPreview"));
-const IMAGE_CACHE_MAX = 48;
-
-function rememberImage(cache: Map<string, string | null>, key: string, url: string | null) {
-  if (!cache.has(key) && cache.size >= IMAGE_CACHE_MAX) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
-  }
-  cache.set(key, url);
-}
-
 export function FilePreviewPane(props: {
   sessionId: string;
   file: FileContent;
@@ -83,40 +62,17 @@ export function FilePreviewPane(props: {
   const [viewMode, setViewMode] = useState<"preview" | "source" | "diff">(
     hasRichPreview && !targetLine ? "preview" : "source",
   );
-  const [diffTick, setDiffTick] = useState(0);
+  const [refreshTick, setRefreshTick] = useState(0);
   const [prettyJson, setPrettyJson] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeHitIdx, setActiveHitIdx] = useState(0);
-  const [pdfUrl, setPdfUrl] = useState<string | null>(null);
-  const [svgBlobUrl, setSvgBlobUrl] = useState<string | null>(null);
-  const [htmlBlobUrl, setHtmlBlobUrl] = useState<string | null>(null);
   const moreRef = useRef<HTMLDivElement | null>(null);
-  const mountedRef = useRef(true);
-  const scopeRef = useRef({ hubId, sessionId, path: file.path });
-  if (
-    scopeRef.current.hubId !== hubId ||
-    scopeRef.current.sessionId !== sessionId ||
-    scopeRef.current.path !== file.path
-  ) {
-    scopeRef.current = { hubId, sessionId, path: file.path };
-  }
-  const imageCacheRef = useRef<Map<string, string | null>>(new Map());
+  const resolveMdImage = useMarkdownImages(hubId, sessionId, file.path, refreshTick);
   const closeMore = useCallback(() => setMoreOpen(false), []);
   useDismiss(moreRef, moreOpen, closeMore);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    imageCacheRef.current.clear();
-  }, [hubId, sessionId]);
 
   const onBackRef = useRef(props.onBack);
   onBackRef.current = props.onBack;
@@ -144,64 +100,39 @@ export function FilePreviewPane(props: {
     if (!fullscreen) return;
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && !e.shiftKey && !e.altKey) {
-        if (file.binary || document.querySelector('[role="dialog"]')) return;
+        if (
+          e.defaultPrevented ||
+          isNativeImeEvent(e) ||
+          file.binary ||
+          document.querySelector('[role="dialog"]')
+        )
+          return;
         e.preventDefault();
         e.stopPropagation();
         setViewMode("source");
         setSearchOpen(true);
         return;
       }
-      if (e.key === "Escape" && !e.defaultPrevented && !isNativeImeEvent(e)) {
-        e.preventDefault();
-        e.stopPropagation();
-        if (searchOpen) closeSearch();
-        else setFullscreen(false);
-      }
     };
+    const offEscape = registerEscapeHandler(() => {
+      if (searchOpen) closeSearch();
+      else setFullscreen(false);
+      return true;
+    }, 0);
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      offEscape();
+      window.removeEventListener("keydown", onKey);
+    };
   }, [fullscreen, searchOpen, file.binary, closeSearch]);
 
-  useEffect(() => {
-    if (!isPdf || inlinePdf || !file.data_base64) {
-      setPdfUrl(null);
-      return;
-    }
-    let url = "";
-    try {
-      const blob = new Blob([base64ToBytes(file.data_base64)], { type: "application/pdf" });
-      url = URL.createObjectURL(blob);
-    } catch {
-      setPdfUrl(null);
-      return;
-    }
-    setPdfUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [isPdf, inlinePdf, file.data_base64]);
-
-  // 前瞻兼容后端 SVG 去重：无 data_base64 且文本未截断时，直接用 content 构造 Blob URL 预览。
-  useEffect(() => {
-    if (!hasSvgInline) {
-      setSvgBlobUrl(null);
-      return;
-    }
-    const blob = new Blob([file.content], { type: "image/svg+xml" });
-    const url = URL.createObjectURL(blob);
-    setSvgBlobUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [hasSvgInline, file.content]);
-
-  // 独立 HTML 改用 Blob URL 挂载，避免 WKWebView 下 srcDoc 点击页内锚点跳转 about:srcdoc 导致整帧白屏。
-  useEffect(() => {
-    if (!isHtml || file.binary || file.truncated || viewMode !== "preview") {
-      setHtmlBlobUrl(null);
-      return;
-    }
-    const blob = new Blob([file.content], { type: "text/html;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    setHtmlBlobUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [isHtml, file.binary, file.truncated, viewMode, file.path, file.content]);
+  const pdfUrl = usePreviewUrl(isPdf && !inlinePdf ? file.data_base64 : null, "application/pdf");
+  const svgBlobUrl = usePreviewUrl(hasSvgInline ? file.content : null, "image/svg+xml");
+  // 使用独立 Blob URL 保留 WKWebView 页内锚点跳转，截断内容不创建预览。
+  const htmlBlobUrl = usePreviewUrl(
+    isHtml && !file.truncated && viewMode === "preview" ? file.content : null,
+    "text/html;charset=utf-8",
+  );
 
   const displayedSource = useMemo(() => {
     if (!isJson || !prettyJson || file.binary) return file.content;
@@ -246,43 +177,6 @@ export function FilePreviewPane(props: {
   const svgInlineHref = hasSvgInline
     ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(file.content)}`
     : null;
-
-  const resolveMdImage = useCallback(
-    async (src: string): Promise<string | null> => {
-      const decoded = decodeWorkspaceImageRef(src);
-      if (!decoded) return null;
-      const targetPath = isAbsoluteFilePath(decoded)
-        ? decoded
-        : resolveRelativeWorkspacePath(decoded, file.path);
-      if (!targetPath) return null;
-      const cacheKey = `${hubId ?? ""}\0${sessionId}\0${targetPath}`;
-      const cache = imageCacheRef.current;
-      if (cache.has(cacheKey)) return cache.get(cacheKey) ?? null;
-      const epoch = currentHubEpoch();
-      const scope = scopeRef.current;
-      const alive = () =>
-        mountedRef.current &&
-        isHubEpoch(epoch) &&
-        scopeRef.current === scope &&
-        useMesh.getState().hubId === scope.hubId;
-      try {
-        const res = await readWorkspaceFile(sessionId, targetPath);
-        if (!alive()) return null;
-        const url =
-          res.mime_type && res.data_base64 && res.mime_type.startsWith("image/")
-            ? `data:${res.mime_type};base64,${res.data_base64}`
-            : res.mime_type === "image/svg+xml" && !res.truncated && res.content
-              ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(res.content)}`
-              : null;
-        rememberImage(cache, cacheKey, url);
-        return url;
-      } catch {
-        if (alive()) rememberImage(cache, cacheKey, null);
-        return null;
-      }
-    },
-    [hubId, sessionId, file.path],
-  );
 
   const handleDownload = () => {
     void downloadWorkspaceFile(sessionId, file.path, fileName(file.path));
@@ -394,8 +288,7 @@ export function FilePreviewPane(props: {
                 label="刷新"
                 onClick={() => {
                   closeMore();
-                  imageCacheRef.current.clear();
-                  setDiffTick((t) => t + 1);
+                  setRefreshTick((t) => t + 1);
                   props.onRefresh();
                 }}
               />
@@ -444,10 +337,7 @@ export function FilePreviewPane(props: {
             setActiveHitIdx((i) => (i - 1 + matchedLineNos.length) % matchedLineNos.length)
           }
           onNext={() => setActiveHitIdx((i) => (i + 1) % matchedLineNos.length)}
-          onClose={() => {
-            setSearchOpen(false);
-            setSearchQuery("");
-          }}
+          onClose={closeSearch}
         />
       ) : null}
 
@@ -456,7 +346,7 @@ export function FilePreviewPane(props: {
           sessionId={sessionId}
           path={props.gitPath ?? file.path}
           preferStaged={Boolean(props.gitStaged)}
-          refreshTick={diffTick}
+          refreshTick={refreshTick}
         />
       ) : inlinePdf && file.data_base64 ? (
         <Suspense fallback={<div className={styles.empty}>正在加载 PDF…</div>}>
@@ -488,6 +378,7 @@ export function FilePreviewPane(props: {
               source={file.content}
               identity={JSON.stringify([hubId, sessionId, file.path])}
               loadData={readCanvasData}
+              refreshTick={refreshTick}
               onOpenLink={openMdLink}
               onSource={() => setViewMode("source")}
             />

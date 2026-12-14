@@ -24,8 +24,8 @@ pub async fn terminate_with_turn(child: &mut Child, before: Option<&Children>) {
                 Some(captured) => captured.refresh().await,
                 None => children = Children::for_shutdown(pid, before).await,
             }
+            kill_process_group_now(pid);
         }
-        kill_process_group_now(pid);
         if let Some(children) = children
             && (!exited || !children.is_empty())
         {
@@ -54,7 +54,7 @@ mod snapshot {
     /// 只读取 PID、父子关系、组号和启动时间；不扫描命令正文或其他进程的环境变量。
     async fn processes() -> Option<Processes> {
         Some(parse(
-            &query_ps(&["-axo", "pid=,ppid=,pgid=,lstart="]).await?,
+            &query_ps(&["-eo", "pid=,ppid=,pgid=,lstart="]).await?,
         ))
     }
 

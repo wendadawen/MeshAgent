@@ -259,7 +259,10 @@ pub(crate) async fn apply(
         browser_mcp_changed,
     } = state.settings.update(patch).await?;
     sync_sessions(&state.sessions, &settings).await;
-    if renamed && let Err(err) = state.discovery.write(&settings.name).await {
+    if renamed
+        && !*state.shutdown_rx.borrow()
+        && let Err(err) = state.discovery.write(&settings.name).await
+    {
         tracing::warn!("改名后更新服务发现文件失败: {err}");
     }
     drop(publish);

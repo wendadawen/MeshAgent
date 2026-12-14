@@ -2,9 +2,13 @@
 
 use std::path::Path;
 
-use mesh_protocol::{GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile};
+use mesh_protocol::{GitBranchInfo, GitCommitDetail, GitCommitInfo, GitStatusFile};
 
 use crate::workspace::files::ensure_safe_rel_path;
+#[path = "git_graph_parse.rs"]
+mod parse;
+pub(super) use parse::parse_commit_files;
+
 use crate::workspace::git::{resolve_repo_root, run_git_bounded, run_git_stdout as run_git};
 use crate::workspace::git_diff_filter::{
     RepoPaths, filter_sensitive_diff, parse_porcelain_z, with_repo_paths,
@@ -132,6 +136,7 @@ pub(super) async fn load_git_graph(
         args.push(format!("--grep={q}"));
     }
     args.push("--format=%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s%x1f%D%x1e".into());
+    args.push("--".into());
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
     // 并发执行 status / branch / log，降低大仓库打开与刷新延迟。
@@ -152,7 +157,13 @@ pub(super) async fn load_git_graph(
         parse_status_files_z(&status_out, paths)
     })
     .await?;
-    let branch_out = branch_res.unwrap_or_default();
+    let branch_out = match branch_res {
+        Ok(out) => out,
+        Err(err) => {
+            tracing::warn!("读取 Git 分支列表失败: {err}");
+            String::new()
+        }
+    };
 
     let mut current_branch = None;
     let mut branches = Vec::new();
@@ -466,9 +477,42 @@ pub(super) async fn load_git_commit_detail(
     let timestamp = fields[2].trim().parse::<i64>().unwrap_or(0) * 1000;
     let message = fields[3].trim().to_owned();
 
-    let (status_out, status_capped) = status_res?;
-    let (numstat_out, numstat_capped) = numstat_res?;
+    let (mut status_out, mut status_capped) = status_res?;
+    let (mut numstat_out, mut numstat_capped) = numstat_res?;
     let (raw_diff, diff_capped) = diff_res?;
+    // 合并提交默认 combined diff 下 `--numstat` 常为空，回退到 `--first-parent -m` 获取文件清单。
+    if numstat_out.is_empty() && !raw_diff.is_empty() {
+        let m_status = [
+            "show",
+            "-m",
+            "--first-parent",
+            "--name-status",
+            "-z",
+            "--format=",
+            sha,
+        ];
+        let m_numstat = [
+            "show",
+            "-m",
+            "--first-parent",
+            "--numstat",
+            "-z",
+            "--format=",
+            sha,
+        ];
+        let (ms, mn) = tokio::join!(
+            run_git_bounded(&repo_root, &m_status),
+            run_git_bounded(&repo_root, &m_numstat),
+        );
+        if let Ok((out, cap)) = ms {
+            status_out = out;
+            status_capped = cap;
+        }
+        if let Ok((out, cap)) = mn {
+            numstat_out = out;
+            numstat_capped = cap;
+        }
+    }
     let (files, (diff, truncated)) = with_repo_paths(&repo_root, data_dir, move |paths| {
         (
             parse_commit_files(paths, &status_out, &numstat_out),
@@ -487,79 +531,4 @@ pub(super) async fn load_git_commit_detail(
         diff,
         truncated,
     })
-}
-
-// -z 的状态、路径各自占一个字段；重命名的 numstat 则以空路径引出旧、新两个字段。
-pub(super) fn parse_commit_files(
-    paths: &RepoPaths,
-    status: &str,
-    numstat: &str,
-) -> Vec<GitFileChange> {
-    // 有界读取可能截在路径中间，绝不能将尾部残片当作真实文件名。
-    let complete = |s: &str| s.rfind('\0').map_or(0, |n| n + 1);
-    let mut fields = status[..complete(status)].split_terminator('\0');
-    let mut by_path = std::collections::HashMap::new();
-    while let Some(code) = fields.next() {
-        let Some(kind) = code.chars().next() else {
-            continue;
-        };
-        let Some(first) = fields.next() else { break };
-        let path = if matches!(kind, 'R' | 'C') {
-            let Some(new) = fields.next() else { break };
-            new
-        } else {
-            first
-        };
-        by_path.insert(path, kind);
-    }
-    let mut fields = numstat[..complete(numstat)].split_terminator('\0');
-    let mut files = Vec::new();
-    while let Some(record) = fields.next() {
-        let mut parts = record.splitn(3, '\t');
-        let (Some(add), Some(del), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
-        };
-        let path = if path.is_empty() {
-            let (Some(old), Some(new)) = (fields.next(), fields.next()) else {
-                break;
-            };
-            if paths.sensitive(old) {
-                continue;
-            }
-            new
-        } else {
-            path
-        };
-        let Some(kind) = by_path.get(path) else {
-            continue;
-        };
-        if !path.is_empty() && !paths.sensitive(path) {
-            files.push(GitFileChange {
-                path: path.to_owned(),
-                status: kind.to_string(),
-                additions: add.parse().unwrap_or(0),
-                deletions: del.parse().unwrap_or(0),
-            });
-        }
-    }
-    files
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validate_rel_path_accepts_special_names_and_rejects_traversal() {
-        for ok in ["docs/v1..v2.md", "-notes.txt", ":draft.md", "src/lib.rs"] {
-            assert_eq!(
-                ensure_safe_rel_path(ok).ok(),
-                Some(ok),
-                "应放行合法路径 {ok}"
-            );
-        }
-        for bad in ["", "../secret", "a/../b", "/etc/passwd", "a\0b"] {
-            assert!(ensure_safe_rel_path(bad).is_err(), "应拦截非法路径 {bad:?}");
-        }
-    }
 }

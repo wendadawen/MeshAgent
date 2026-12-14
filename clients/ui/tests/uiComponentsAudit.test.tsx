@@ -6,7 +6,7 @@ import { ApprovalCard, QuestionCard } from "../src/components/DecisionCards";
 import { EditableText } from "../src/components/EditableText";
 import { Markdown, resolveSafeHref } from "../src/components/Markdown";
 import { MermaidBlock } from "../src/components/MermaidBlock";
-import { Dialog } from "../src/components/overlays";
+import { Dialog, suppressNextClick } from "../src/components/overlays";
 import { QrScanner } from "../src/components/QrScanner";
 import { SearchableSelect } from "../src/components/SearchableSelect";
 import { dispatchBack, registerBackHandler } from "../src/state/back";
@@ -339,4 +339,44 @@ describe("P1-D7b & P2-19: QrScanner、DecisionCards 与 EditableText", () => {
     expect(onCommit).toHaveBeenCalledTimes(1);
     expect(onCommit).toHaveBeenCalledWith("Hub D");
   });
+});
+
+it("流式结束和直接挂载长文均恢复跨段落链接和松散列表", () => {
+  const text = `${"正文".repeat(190)}\n\n[链接][doc]\n\n[doc]: https://example.org/docs\n\n1. 首项\n\n   续段\n\n2. 次项`;
+  const view = render(<Markdown text={text} streaming />);
+  view.rerender(<Markdown text={text} />);
+  expect(view.getByRole("link").getAttribute("href")).toBe("https://example.org/docs");
+  expect(view.container.querySelectorAll("ol")).toHaveLength(1);
+  expect(view.container.querySelector("ol > li")?.textContent).toContain("续段");
+  const finished = view.container.innerHTML;
+  view.unmount();
+  expect(render(<Markdown text={text} />).container.innerHTML).toBe(finished);
+});
+
+it("触屏只拦截同一指针抬起后的合成点击，取消、新手势和键盘不被误吞", () => {
+  const button = document.createElement("button");
+  document.body.append(button);
+  const clicked = vi.fn();
+  button.onclick = clicked;
+  const touch = { pointerId: 12, pointerType: "touch", bubbles: true };
+  const suppress = () => suppressNextClick(new PointerEvent("pointerdown", touch));
+  try {
+    suppress();
+    fireEvent.pointerCancel(button, touch);
+    fireEvent.click(button, { detail: 1 });
+    expect(clicked).toHaveBeenCalledTimes(1);
+    suppress();
+    fireEvent.pointerUp(button, touch);
+    fireEvent.click(button, { detail: 0 });
+    expect(clicked).toHaveBeenCalledTimes(2);
+    fireEvent(button, new PointerEvent("click", { ...touch, detail: 1 }));
+    expect(clicked).toHaveBeenCalledTimes(2);
+    suppress();
+    fireEvent.pointerUp(button, touch);
+    fireEvent.pointerDown(button, touch);
+    fireEvent.click(button, { detail: 1 });
+    expect(clicked).toHaveBeenCalledTimes(3);
+  } finally {
+    button.remove();
+  }
 });

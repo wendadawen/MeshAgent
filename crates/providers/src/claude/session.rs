@@ -69,7 +69,7 @@ impl ClaudeSession {
             ready_gate: Mutex::new(()),
             approvals: PendingMap::default(),
             questions: PendingMap::default(),
-            control_waiters: Mutex::new(HashMap::new()),
+            control_waiters: std::sync::Mutex::new(HashMap::new()),
             parser: Mutex::new(ClaudeTurnParser::new(parser_ext_id)),
             quota_cache,
             flags: TurnFlags::default(),
@@ -118,23 +118,30 @@ impl DriverSession for ClaudeSession {
                     return;
                 }
             };
-            if state.flags.current() != Some(turn_gen) {
+            if !state.flags.running(turn_gen) {
+                if state.flags.current() == Some(turn_gen) {
+                    state.finish_turn(turn_gen, false, true, None, None).await;
+                }
                 return;
             }
             channel.begin_turn().await;
-            let result = {
+            {
                 let mut sent = state.sent_turn.lock().await;
                 if !state.flags.running(turn_gen) {
                     drop(sent);
                     state.finish_turn(turn_gen, false, true, None, None).await;
                     return;
                 }
-                let result = channel.send(&build_user_frame(&input)).await;
-                if result.is_ok() {
-                    *sent = turn_gen;
+                *sent = turn_gen;
+            }
+            // 不持 `sent_turn` 跨越 stdin 写入，避免子进程stdout背压与入站泵/interrupt 互锁。
+            let result = channel.send(&build_user_frame(&input)).await;
+            if result.is_err() {
+                let mut sent = state.sent_turn.lock().await;
+                if *sent == turn_gen {
+                    *sent = 0;
                 }
-                result
-            };
+            }
             if let Err(err) = result {
                 let cancelled = state.flags.is_cancelled();
                 let error = (!cancelled).then(|| {

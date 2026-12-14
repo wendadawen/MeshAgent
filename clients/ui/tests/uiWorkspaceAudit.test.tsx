@@ -18,7 +18,8 @@ import { CanvasChart } from "../src/views/workspace/canvas/CanvasCharts";
 import { CanvasContent } from "../src/views/workspace/canvas/CanvasNodes";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
 import { FilesTab } from "../src/views/workspace/FilesTab";
-import { filterDiffByFile, GitTab } from "../src/views/workspace/GitTab";
+import { filterDiffByFile } from "../src/views/workspace/gitGraph";
+import { GitTab } from "../src/views/workspace/GitTab";
 import { computeLineWindow, VirtualCodeLines } from "../src/views/workspace/VirtualCodeLines";
 import { WebKeyboardBar } from "../src/views/workspace/WebKeyboardBar";
 import { WebStage } from "../src/views/workspace/WebStage";
@@ -486,4 +487,76 @@ describe("P2-18: WebKeyboardBar、Canvas 折叠卡、输入框与图表尺寸监
     );
     expect(observed).toHaveLength(1);
   });
+});
+
+it("大文件按首轮实测行高定位，隐藏后可见和重复搜索也能定位", () => {
+  let height = 0;
+  let measure = () => {};
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(cb: () => void) {
+        measure = cb;
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(() => height);
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(0, 0, 450, 17.825),
+  );
+  const lines = Array<string>(1400).fill("abc");
+  const code = (activeSearchLine: number | null) => (
+    <VirtualCodeLines
+      filePath="big.ts"
+      lines={lines}
+      sourceLength={5600}
+      lang={null}
+      targetLine={1000}
+      endLine={1000}
+      matchedLineSet={new Set()}
+      activeSearchLine={activeSearchLine}
+      searchJumpKey={0}
+    />
+  );
+  const view = render(code(null));
+  const box = view.container.firstElementChild as HTMLElement;
+  expect(box.scrollTop).toBe(0);
+  height = 600;
+  act(measure);
+  expect(box.scrollTop).toBeCloseTo(999 * 17.825 - 300);
+  expect(box.querySelector('[data-code-line="1000"]')).not.toBeNull();
+  view.rerender(code(300));
+  expect(box.scrollTop).toBeCloseTo(299 * 17.825 - 300);
+  view.rerender(code(null));
+  box.scrollTop = 0;
+  view.rerender(code(300));
+  expect(box.scrollTop).toBeCloseTo(299 * 17.825 - 300);
+  view.unmount();
+  const visible = render(code(null));
+  expect(visible.container.querySelector('[data-code-line="1000"]')).not.toBeNull();
+});
+
+it("全屏文件打开更多菜单后，Escape 只关闭最上层", () => {
+  const file: FileContent = {
+    path: "a.txt",
+    content: "文件内容",
+    binary: false,
+    truncated: false,
+    size: 4,
+    mime_type: null,
+    data_base64: null,
+  };
+  const view = render(
+    <FilePreviewPane sessionId="s" file={file} onBack={vi.fn()} onRefresh={vi.fn()} />,
+  );
+  fireEvent.click(view.getByTitle("全屏阅读"));
+  fireEvent.click(view.getByTitle("更多操作"));
+  expect(document.querySelector("[data-mesh-popover]")).not.toBeNull();
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(document.querySelector("[data-mesh-popover]")).toBeNull();
+  expect(view.getByTitle("退出全屏")).toBeTruthy();
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(view.getByTitle("全屏阅读")).toBeTruthy();
 });

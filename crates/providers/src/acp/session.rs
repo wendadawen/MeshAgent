@@ -1,7 +1,7 @@
 //! ACP `DriverSession` 实现：后台预热、轮次执行、图片透传、交互审批回包与原生打断。
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -56,7 +56,6 @@ impl AcpSession {
             approvals: PendingMap::default(),
             flags: TurnFlags::default(),
             active_prompt: Mutex::new(None),
-            used_allow_always: AtomicBool::new(false),
         });
 
         let warm = Arc::clone(&state);
@@ -98,15 +97,20 @@ impl DriverSession for AcpSession {
             .approvals
             .take(approval_id, "未找到待处理的审批请求")
             .await?;
-        if decision == ApprovalDecision::Allow && pending.allow_is_always {
-            self.state.used_allow_always.store(true, Ordering::SeqCst);
-        }
         let outcome = permission_outcome(
             decision,
             pending.allow_option_id.as_deref(),
             pending.deny_option_id.as_deref(),
         );
-        pending.rpc.reply_ok(pending.rpc_id, outcome).await
+        pending.rpc.reply_ok(pending.rpc_id, outcome).await?;
+        if decision == ApprovalDecision::Allow
+            && pending.allow_is_always
+            && let Some(live) = self.state.conn.get().await
+            && Arc::ptr_eq(&live.rpc, &pending.rpc)
+        {
+            live.used_allow_always.store(true, Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     async fn interrupt(&self) -> Result<(), ProviderError> {

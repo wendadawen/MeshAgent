@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use mesh_protocol::{
     CollabTurn, CollabTurnStatus, Event, EventEnvelope, ModelInfo, PermissionMode, ProviderKind,
-    TurnKind,
+    Session, TurnKind,
 };
 use uuid::Uuid;
 
@@ -17,7 +17,7 @@ use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{FinishedTurn, is_busy};
 use crate::sessions::manager::SessionManager;
-use crate::sessions::turn::{TurnOutcome, TurnSpec, launch_turn};
+use crate::sessions::turn::{LaunchMode, TurnOutcome, TurnSpec, launch_turn_as};
 use crate::storage::StoreError;
 
 pub(in crate::sessions) use live::publish_collab_turn_locked;
@@ -45,9 +45,6 @@ pub(super) struct CollabDispatch {
 pub(super) struct CollabFinish<'a> {
     pub parent_id: &'a str,
     pub force_handled: bool,
-    /// 保留兼容启动失败收尾构造；仅当 `TurnFinished` 成功落盘后才以真实 `envelope.seq` 回写终态。
-    #[allow(dead_code)]
-    pub fallback_end_seq: Option<u64>,
 }
 
 impl<'a> CollabFinish<'a> {
@@ -55,7 +52,6 @@ impl<'a> CollabFinish<'a> {
         parent_id.map(|parent_id| Self {
             parent_id,
             force_handled: false,
-            fallback_end_seq: None,
         })
     }
 }
@@ -372,10 +368,30 @@ impl SessionManager {
             return Err(SessionError::InvalidInput("派发内容不能为空".into()));
         }
         let live = self.live_for(child_id).await?;
+        let child_provider_model = {
+            let state = live.inner.lock().await;
+            (state.session.provider, state.session.model.clone())
+        };
+        // 在获取 child.action 锁前先探测模型授权，避免慢 CLI 探测阻塞打断/归档子会话。
+        if !self
+            .is_model_delegated(child_provider_model.0, &child_provider_model.1)
+            .await?
+        {
+            return Err(SessionError::InvalidInput(format!(
+                "模型 {}:{} 未获全局派工授权或当前不可用",
+                child_provider_model.0.as_str(),
+                child_provider_model.1
+            )));
+        }
         let _action = live.action.lock().await;
         let child_snapshot = {
             let state = live.inner.lock().await;
             Self::check_owned_child(&state.session, parent_id)?;
+            if state.session.provider != child_provider_model.0
+                || state.session.model != child_provider_model.1
+            {
+                return Err(SessionError::Busy);
+            }
             if is_busy(state.session.status) {
                 return Err(SessionError::Busy);
             }
@@ -386,6 +402,28 @@ impl SessionManager {
             }
             state.session.clone()
         };
+        self.ensure_collab_dispatch_allowed(parent_id, &child_snapshot, false)
+            .await?;
+        let dispatch = self
+            .next_collab_dispatch(parent_id, child_id, turn_id)
+            .await?;
+        live.touch().await;
+        // 派工方需同步得知拉起失败（否则父会话会误以为已开工并永久等待），故此处保持同步预热并强制 Warm 投递。
+        live.ensure_driver(&self.engine).await?;
+        let spec = TurnSpec::collab(TurnKind::Chat, text, dispatch);
+        let launched = launch_turn_as(&self.engine, &live, spec, LaunchMode::Warm).await?;
+        launched
+            .collab
+            .ok_or_else(|| SessionError::Storage("协作轮次启动记录缺失".into()))
+    }
+
+    /// 校验父子派工权限、授权模型（可选实时探测）与并发子会话上限（派工与父代答共用）。
+    pub(super) async fn ensure_collab_dispatch_allowed(
+        &self,
+        parent_id: &str,
+        child_snapshot: &Session,
+        check_model: bool,
+    ) -> Result<(), SessionError> {
         let parent = self.ensure_active_top_parent(parent_id).await?;
         if parent.permission != PermissionMode::Auto
             && child_snapshot.permission == PermissionMode::Auto
@@ -394,9 +432,10 @@ impl SessionManager {
                 "Ask 模式父会话无权向 Auto 模式子会话派发指令".into(),
             ));
         }
-        if !self
-            .is_model_delegated(child_snapshot.provider, &child_snapshot.model)
-            .await?
+        if check_model
+            && !self
+                .is_model_delegated(child_snapshot.provider, &child_snapshot.model)
+                .await?
         {
             return Err(SessionError::InvalidInput(format!(
                 "模型 {}:{} 未获全局派工授权或当前不可用",
@@ -410,17 +449,7 @@ impl SessionManager {
                 Self::MAX_RUNNING_CHILDREN
             )));
         }
-        let dispatch = self
-            .next_collab_dispatch(parent_id, child_id, turn_id)
-            .await?;
-        live.touch().await;
-        // 派工方需同步得知拉起失败（否则父会话会误以为已开工并永久等待），故此处保持同步预热。
-        live.ensure_driver(&self.engine).await?;
-        let spec = TurnSpec::collab(TurnKind::Chat, text, dispatch);
-        let launched = launch_turn(&self.engine, &live, spec).await?;
-        launched
-            .collab
-            .ok_or_else(|| SessionError::Storage("协作轮次启动记录缺失".into()))
+        Ok(())
     }
 
     /// 由持有子会话操作锁的派工和父代答路径共用。

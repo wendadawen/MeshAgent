@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton } from "../../components/controls";
+import { IconButton } from "../../components/controls";
 import { reportError } from "../../state/errors";
 import { memorySize, titleOf } from "../../state/format";
 import { useTaskOwnerIds } from "../../state/selectors";
@@ -13,11 +13,10 @@ import {
   listBgTasks,
   listSessionProcessTree,
   onWorkspaceEvent,
-  readBgTaskLog,
   stopBgTask,
 } from "../../state/workspace";
 import { useConfirmAction, useNow } from "../hooks";
-import { FilterInput, filterLogLines } from "./FilterInput";
+import { TaskLog } from "./TaskLog";
 import {
   bgTimingText,
   cpuText,
@@ -43,18 +42,8 @@ function bgStatusMeta(task: BgTaskInfo): {
 }
 
 type Task = BgTaskInfo & { owner: string; key: string };
-type LogState = { task: Task; text: string; truncated: boolean; loading: boolean; filter: string };
-
-const LOG_POLL_INTERVAL_MS = 2000;
 const taskKey = (owner: string, id: string) => `${owner}\0${id}`;
 const procKeyOf = (pid: number) => `proc:${pid}`;
-const emptyLog = (task: Task): LogState => ({
-  task,
-  text: "",
-  truncated: false,
-  loading: false,
-  filter: "",
-});
 
 /** 外壳按 Hub、会话与连接态设 key，切换时由 React 卸载重挂，天然丢弃跨作用域局部状态。 */
 export function TasksTab(props: { session: Session }) {
@@ -69,7 +58,7 @@ function TasksPane(props: { session: Session; connected: boolean }) {
   const { session, connected } = props;
   const owners = useTaskOwnerIds(session.id);
   const sessions = useMesh((s) => s.sessions);
-  const [bgTasks, setBgTasks] = useState<Task[]>([]);
+  const [taskSnapshot, setTaskSnapshot] = useState<Task[]>([]);
   const [list, setList] = useState<SessionProcessEntry[]>([]);
   const [treeOpen, setTreeOpen] = useState(false);
   const [showInternal, setShowInternal] = useState(false);
@@ -77,28 +66,29 @@ function TasksPane(props: { session: Session; connected: boolean }) {
   const [loading, setLoading] = useState(false);
   const [treeLoading, setTreeLoading] = useState(false);
   const [busyKeys, setBusyKeys] = useState<string[]>([]);
-  const [logState, setLogState] = useState<LogState | null>(null);
+  const [openLogKey, setOpenLogKey] = useState<string | null>(null);
   const {
     armed: confirmArmed,
     trigger: triggerConfirm,
     disarm: disarmConfirm,
   } = useConfirmAction();
 
+  // 归属变更后立即卸载已移出会话的日志，不等下一轮任务列表 RPC 返回。
+  const bgTasks = useMemo(() => {
+    const currentOwners = new Set(owners);
+    return taskSnapshot.filter((task) => currentOwners.has(task.owner));
+  }, [taskSnapshot, owners]);
+
   const runningBgCount = bgTasks.filter((t) => t.status === "running").length;
   const now = useNow(runningBgCount > 0 ? 1000 : null);
 
   const mountedRef = useRef(true);
-  const seqRef = useRef({ tasks: 0, log: 0, tree: 0 });
-  const logInFlightKeyRef = useRef<string | null>(null);
+  const seqRef = useRef({ tasks: 0, tree: 0 });
   const liveRef = useRef({
-    log: logState,
-    owners,
     confirmArmed,
     refresh: async () => undefined as void,
     refreshTree: async () => undefined as void,
   });
-  liveRef.current.log = logState;
-  liveRef.current.owners = owners;
   liveRef.current.confirmArmed = confirmArmed;
 
   const disarmMissing = useCallback(
@@ -108,55 +98,14 @@ function TasksPane(props: { session: Session; connected: boolean }) {
     [disarmConfirm],
   );
 
-  const closeLog = useCallback(() => {
-    liveRef.current.log = null;
-    logInFlightKeyRef.current = null;
-    seqRef.current.log += 1;
-    setLogState(null);
-  }, []);
-
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      logInFlightKeyRef.current = null;
       seqRef.current.tasks += 1;
-      seqRef.current.log += 1;
       seqRef.current.tree += 1;
     };
   }, []);
-
-  const loadLog = useCallback(
-    async (task: Pick<Task, "owner" | "id" | "key">, silent = false) => {
-      const seq = (seqRef.current.log += 1);
-      if (!connected) return;
-      logInFlightKeyRef.current = task.key;
-      if (!silent) setLogState((p) => (p ? { ...p, loading: true } : p));
-      try {
-        const res = await readBgTaskLog(task.owner, task.id);
-        if (
-          mountedRef.current &&
-          seqRef.current.log === seq &&
-          liveRef.current.owners.includes(task.owner) &&
-          liveRef.current.log?.task.key === task.key
-        ) {
-          setLogState((p) =>
-            p && (p.text !== res.log || p.truncated !== res.truncated)
-              ? { ...p, text: res.log, truncated: res.truncated }
-              : p,
-          );
-        }
-      } catch (err) {
-        if (!silent && mountedRef.current && seqRef.current.log === seq) reportError(err);
-      } finally {
-        if (seqRef.current.log === seq) logInFlightKeyRef.current = null;
-        if (!silent && mountedRef.current && seqRef.current.log === seq) {
-          setLogState((p) => (p ? { ...p, loading: false } : p));
-        }
-      }
-    },
-    [connected],
-  );
 
   const refresh = useCallback(async () => {
     if (!connected) return;
@@ -180,15 +129,8 @@ function TasksPane(props: { session: Session; connected: boolean }) {
           Number(b.status === "running") - Number(a.status === "running") ||
           b.started_at - a.started_at,
       );
-      setBgTasks(items);
-      const curLog = liveRef.current.log;
-      if (curLog) {
-        const latest = items.find((t) => t.key === curLog.task.key);
-        if (latest) {
-          setLogState((p) => (p && p.task.key === latest.key ? { ...p, task: latest } : p));
-          void loadLog(latest, true);
-        } else closeLog();
-      }
+      setTaskSnapshot(items);
+      setOpenLogKey((key) => (key && items.some((item) => item.key === key) ? key : null));
       disarmMissing(
         "bg:",
         items.some((t) => t.status === "running" && `bg:${t.key}` === liveRef.current.confirmArmed),
@@ -196,7 +138,7 @@ function TasksPane(props: { session: Session; connected: boolean }) {
     } finally {
       if (mountedRef.current && seqRef.current.tasks === seq) setLoading(false);
     }
-  }, [connected, owners, loadLog, closeLog, disarmMissing]);
+  }, [connected, owners, disarmMissing]);
 
   const refreshTree = useCallback(async () => {
     if (!treeOpen || !connected) return;
@@ -258,47 +200,6 @@ function TasksPane(props: { session: Session; connected: boolean }) {
     }
   };
 
-  const setLogFilter = (filter: string) => setLogState((cur) => (cur ? { ...cur, filter } : cur));
-
-  const pollTask =
-    connected && logState
-      ? bgTasks.find(
-          (t) => t.key === logState.task.key && t.status === "running" && t.kind === "command",
-        )
-      : undefined;
-  const pollKey = pollTask?.key ?? null;
-  const pollOwner = pollTask?.owner ?? null;
-  const pollId = pollTask?.id ?? null;
-
-  // 运行中任务展开日志时按固定周期静默轮询新输出，收起、切换、任务结束或卸载时立即停止。
-  useEffect(() => {
-    if (!pollOwner || !pollId || !pollKey) return;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const schedule = () => {
-      if (cancelled) return;
-      timer = setTimeout(() => {
-        timer = null;
-        if (cancelled) return;
-        if (logInFlightKeyRef.current === pollKey) return schedule();
-        void loadLog({ owner: pollOwner, id: pollId, key: pollKey }, true).finally(schedule);
-      }, LOG_POLL_INTERVAL_MS);
-    };
-    schedule();
-    return () => {
-      cancelled = true;
-      if (timer !== null) clearTimeout(timer);
-    };
-  }, [pollOwner, pollId, pollKey, loadLog]);
-
-  const toggleLog = (task: Task) => {
-    if (logState?.task.key === task.key) return closeLog();
-    const next = emptyLog(task);
-    liveRef.current.log = next;
-    setLogState(next);
-    void loadLog(task);
-  };
-
   const toggleTree = () => {
     if (treeOpen) {
       seqRef.current.tree += 1;
@@ -331,18 +232,9 @@ function TasksPane(props: { session: Session; connected: boolean }) {
       () => liveRef.current.refreshTree(),
     );
 
-  const logText = logState?.text ?? "";
-  const logFilter = logState?.filter ?? "";
-  const filteredLog = useMemo(() => filterLogLines(logText, logFilter), [logText, logFilter]);
-
-  const hiddenInternalCount = useMemo(
-    () => list.filter((p) => isInternalInfraProcess(p.command)).length,
-    [list],
-  );
-  const visibleProcs = useMemo(
-    () => (showInternal ? list : list.filter((p) => !isInternalInfraProcess(p.command))),
-    [list, showInternal],
-  );
+  const userProcs = useMemo(() => list.filter((p) => !isInternalInfraProcess(p.command)), [list]);
+  const hiddenInternalCount = list.length - userProcs.length;
+  const visibleProcs = showInternal ? list : userProcs;
   const depths = useMemo(() => processDepths(visibleProcs), [visibleProcs]);
 
   const summaryParts: string[] = [];
@@ -378,7 +270,7 @@ function TasksPane(props: { session: Session; connected: boolean }) {
                 const status = bgStatusMeta(task);
                 const stopKey = `bg:${task.key}`;
                 const armed = confirmArmed === stopKey;
-                const isOpen = logState?.task.key === task.key;
+                const isOpen = openLogKey === task.key;
                 const isRunning = task.status === "running";
                 const stopLabel = task.kind === "timer" ? "取消" : "停止";
                 return (
@@ -402,7 +294,7 @@ function TasksPane(props: { session: Session; connected: boolean }) {
                                 : styles.actionBtn
                             }
                             disabled={!connected}
-                            onClick={() => toggleLog(task)}
+                            onClick={() => setOpenLogKey(isOpen ? null : task.key)}
                           >
                             {isOpen ? "收起" : "日志"}
                           </button>
@@ -445,44 +337,7 @@ function TasksPane(props: { session: Session; connected: boolean }) {
                         {task.command}
                       </span>
                     </div>
-                    {isOpen && logState ? (
-                      <div className={styles.logBox}>
-                        <div className={styles.logBar}>
-                          <span className={styles.logMeta}>
-                            {logState.loading
-                              ? "读取日志中…"
-                              : logState.truncated
-                                ? "尾部日志"
-                                : "日志"}
-                            {filteredLog.active
-                              ? ` · 匹配 ${filteredLog.matched} / ${filteredLog.total} 行`
-                              : ""}
-                          </span>
-                          <Button
-                            size="xs"
-                            disabled={logState.loading || !connected}
-                            onClick={() => void loadLog(task)}
-                          >
-                            刷新
-                          </Button>
-                        </div>
-                        <FilterInput
-                          variant="compact"
-                          value={logFilter}
-                          placeholder="筛选日志…"
-                          ariaLabel="筛选后台任务日志"
-                          clearLabel="清空筛选"
-                          onChange={setLogFilter}
-                        />
-                        <pre className={styles.logPre}>
-                          {!logText
-                            ? "暂无输出"
-                            : filteredLog.active && filteredLog.matched === 0
-                              ? "无匹配日志行"
-                              : filteredLog.text}
-                        </pre>
-                      </div>
-                    ) : null}
+                    {isOpen ? <TaskLog task={task} /> : null}
                   </div>
                 );
               })}

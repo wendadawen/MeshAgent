@@ -11,7 +11,7 @@ import { fillComposer } from "../../state/ui";
 import { useNow } from "../hooks";
 import { UserMessage } from "./UserMessage";
 import { TurnView } from "./TurnView";
-import type { ChatWindowRange } from "./useChatScroll";
+import type { ChatWindowRange } from "./chatWindow";
 import styles from "./Flow.module.css";
 
 const DIVIDER_GAP = 30 * 60_000;
@@ -99,7 +99,12 @@ export const Flow = memo(function Flow(props: {
           <div
             key={entry.key}
             data-entry-key={entry.key}
-            className={isActiveMatch ? styles.searchActive : isMatch ? styles.searchHit : undefined}
+            className={[
+              styles.entry,
+              isActiveMatch ? styles.searchActive : isMatch ? styles.searchHit : null,
+            ]
+              .filter(Boolean)
+              .join(" ")}
           >
             {divider ? <div className={styles.divider}>{dayLabel(entry.ts, now)}</div> : null}
             <EntryView

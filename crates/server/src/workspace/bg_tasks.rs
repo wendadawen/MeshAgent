@@ -16,6 +16,7 @@ use crate::workspace::traits::WorkspaceError;
 mod clock;
 mod delivery;
 mod recovery;
+mod retention;
 mod store;
 mod task;
 
@@ -218,7 +219,10 @@ impl BackgroundTaskManager {
             if !task::drain_log_pumps([out_pump, err_pump]).await
                 && matches!(outcome, CommandOutcome::Exited(_))
                 && let Some(pid) = pid
+                && let Some(expected) = task_run.pid_start.as_deref()
+                && mesh_execution::start_identity(pid).await.as_deref() == Some(expected)
             {
+                // 排空等待后先核验启动标识再清理残留进程组，避免 PID 复用误杀无关进程。
                 mesh_execution::kill_process_group_now(pid);
             }
             let ctx = TaskCtx {

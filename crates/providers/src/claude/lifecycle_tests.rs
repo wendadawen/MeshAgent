@@ -229,5 +229,11 @@ async fn failed_initialize_write_reports_missing_resume_from_stderr() {
         .await
         .unwrap_err();
     assert!(resume_session_missing(&err));
-    assert!(state.control_waiters.lock().await.is_empty());
+    assert!(
+        state
+            .control_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    );
 }

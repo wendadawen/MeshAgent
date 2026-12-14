@@ -31,10 +31,11 @@ pub(super) async fn owns(
     let Some(id) = native_id(method, params) else {
         return false;
     };
-    // 手动压缩的启动回执没有 turn.id，只能从同线程的压缩开始事件取得。
+    // 手动压缩的启动回执没有 turn.id，只能从同线程的压缩开始事件（或直达的完成帧）取得。
     if current.is_none()
         && state.compacting.load(Ordering::SeqCst)
         && (method == "turn/started"
+            || method == "turn/completed"
             || (method == "item/started"
                 && params.pointer("/item/type").and_then(Value::as_str)
                     == Some("contextCompaction")))
@@ -78,6 +79,9 @@ async fn deliver(
         }
         return;
     };
+    if state.flags.is_cancelled() && method != "turn/completed" {
+        return;
+    }
     if method == "thread/tokenUsage/updated" {
         state.usage_tracker.lock().await.observe_turn(&params);
     }
@@ -141,31 +145,97 @@ async fn deliver(
     }
 }
 
-/// 仅在 turn/start 往返及重放期间存在。限制帧数与总字节，噪声过多时优先保留完成帧。
+const MAX_EARLY_FRAMES: usize = 128;
+const MAX_EARLY_BYTES: usize = 2 * 1024 * 1024;
+
+enum EarlyFrame {
+    Notification {
+        method: String,
+        params: Value,
+    },
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+}
+
+fn estimate_json_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        Value::Number(_) => 16,
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(items) => items.iter().fold(2usize, |acc, item| {
+            acc.saturating_add(estimate_json_bytes(item) + 1)
+        }),
+        Value::Object(map) => map.iter().fold(2usize, |acc, (k, v)| {
+            acc.saturating_add(k.len().saturating_add(4))
+                .saturating_add(estimate_json_bytes(v))
+        }),
+    }
+}
+
+/// 仅在 turn/start 往返及重放期间存在。限制帧数与总字节，噪声过多时优先保留完成帧与反向请求。
 #[derive(Default)]
 pub(super) struct EarlyNotifications {
-    frames: VecDeque<(String, Value, usize)>,
+    frames: VecDeque<(EarlyFrame, usize)>,
     bytes: usize,
 }
 
 impl EarlyNotifications {
-    fn push(&mut self, method: String, params: Value) {
-        let size = method.len() + params.to_string().len();
-        while self.frames.len() >= 128 || self.bytes + size > 2 * 1024 * 1024 {
+    fn is_terminal(frame: &EarlyFrame) -> bool {
+        matches!(frame, EarlyFrame::Notification { method, .. } if method == "turn/completed")
+    }
+
+    fn push(&mut self, frame: EarlyFrame) {
+        let is_terminal = Self::is_terminal(&frame);
+        let size = match &frame {
+            EarlyFrame::Notification { method, params } => {
+                method.len().saturating_add(estimate_json_bytes(params))
+            }
+            EarlyFrame::Request { method, params, .. } => method
+                .len()
+                .saturating_add(estimate_json_bytes(params))
+                .saturating_add(32),
+        };
+        // 单帧超限且非终态时直接丢弃，避免清空已缓冲的正常前缀帧。
+        if size > MAX_EARLY_BYTES && !is_terminal {
+            return;
+        }
+        while self.frames.len() >= MAX_EARLY_FRAMES
+            || self.bytes.saturating_add(size) > MAX_EARLY_BYTES
+        {
             let pos = self
                 .frames
                 .iter()
-                .position(|(m, _, _)| m != "turn/completed");
-            if pos.is_none() && method != "turn/completed" {
-                return;
-            }
-            let Some((_, _, removed)) = self.frames.remove(pos.unwrap_or(0)) else {
+                .position(|(f, _)| {
+                    !Self::is_terminal(f) && matches!(f, EarlyFrame::Notification { .. })
+                })
+                .or_else(|| self.frames.iter().position(|(f, _)| !Self::is_terminal(f)));
+            let Some(idx) = pos else {
+                if !is_terminal {
+                    return;
+                }
                 break;
             };
-            self.bytes -= removed;
+            let Some((_, removed)) = self.frames.remove(idx) else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(removed);
         }
-        self.bytes += size;
-        self.frames.push_back((method, params, size));
+        if is_terminal && size > MAX_EARLY_BYTES {
+            self.frames.clear();
+            self.bytes = 0;
+        }
+        self.bytes = self.bytes.saturating_add(size);
+        self.frames.push_back((frame, size));
     }
 }
 
@@ -186,7 +256,7 @@ pub(super) async fn route_notification(
         }
         if let Some(early) = gate.as_mut() {
             if native_id(&method, &params).is_some() {
-                early.push(method, params);
+                early.push(EarlyFrame::Notification { method, params });
             }
             return;
         }
@@ -194,7 +264,35 @@ pub(super) async fn route_notification(
     deliver(state, rpc, method, params, turn_gen).await;
 }
 
-/// 重放期间新通知仍进入队尾，防止新帧越过旧帧。锁内只取一帧，不执行回调或 I/O。
+pub(super) async fn route_request(
+    state: &CodexState,
+    rpc: &Arc<JsonRpcClient>,
+    id: Value,
+    method: String,
+    params: Value,
+) {
+    let turn_gen = state.flags.current();
+    if same_thread(state, rpc, &params).await {
+        let mut gate = state.start_gate.lock().await;
+        if turn_gen != state.flags.current() {
+            let _ = rpc.reply_error(id, -32602, "请求不属于当前会话轮次").await;
+            return;
+        }
+        if let Some(early) = gate.as_mut() {
+            early.push(EarlyFrame::Request { id, method, params });
+            return;
+        }
+    }
+    if owns(state, rpc, &method, &params).await
+        && let Some(turn_gen) = turn_gen
+    {
+        super::conn::handle_server_request(state, rpc, id, &method, &params, turn_gen).await;
+    } else {
+        let _ = rpc.reply_error(id, -32602, "请求不属于当前会话轮次").await;
+    }
+}
+
+/// 重放期间新通知/请求仍进入队尾，防止新帧越过旧帧。锁内只取一帧，不执行回调或 I/O。
 pub(super) async fn replay(state: &CodexState, rpc: &Arc<JsonRpcClient>, turn_gen: u64) {
     loop {
         let mut gate = state.start_gate.lock().await;
@@ -204,13 +302,25 @@ pub(super) async fn replay(state: &CodexState, rpc: &Arc<JsonRpcClient>, turn_ge
         let Some(early) = gate.as_mut() else {
             return;
         };
-        let Some((method, params, size)) = early.frames.pop_front() else {
+        let Some((frame, size)) = early.frames.pop_front() else {
             *gate = None;
             return;
         };
-        early.bytes -= size;
+        early.bytes = early.bytes.saturating_sub(size);
         drop(gate);
-        deliver(state, rpc, method, params, Some(turn_gen)).await;
+        match frame {
+            EarlyFrame::Notification { method, params } => {
+                deliver(state, rpc, method, params, Some(turn_gen)).await;
+            }
+            EarlyFrame::Request { id, method, params } => {
+                if owns(state, rpc, &method, &params).await {
+                    super::conn::handle_server_request(state, rpc, id, &method, &params, turn_gen)
+                        .await;
+                } else {
+                    let _ = rpc.reply_error(id, -32602, "请求不属于当前会话轮次").await;
+                }
+            }
+        }
     }
 }
 

@@ -329,7 +329,6 @@ internal object DefaultNetworkMonitor {
     private var refCount = 0
     private var appCtx: Context? = null
     private var callback: ConnectivityManager.NetworkCallback? = null
-    private var initialized = false
     private var lastNetworkHandle: Long? = null
     private var lastTransportMask = 0
 
@@ -341,8 +340,12 @@ internal object DefaultNetworkMonitor {
             refCount += 1
             appCtx = ctx
             if (callback != null) return
-            val cb = createCallback(cm)
+            val cb = createCallback()
             try {
+                // 注册时就固定基线：null 表示离线，随后首次来网也必须触发恢复。
+                val active = cm.activeNetwork
+                lastNetworkHandle = active?.networkHandle
+                lastTransportMask = active?.let { readTransportMask(cm, it) } ?: 0
                 cm.registerDefaultNetworkCallback(cb)
                 callback = cb
             } catch (_: Exception) {
@@ -362,7 +365,6 @@ internal object DefaultNetworkMonitor {
             val savedCtx = appCtx
             callback = null
             appCtx = null
-            initialized = false
             lastNetworkHandle = null
             lastTransportMask = 0
             savedCtx to current
@@ -375,73 +377,38 @@ internal object DefaultNetworkMonitor {
         }
     }
 
-    private fun createCallback(cm: ConnectivityManager): ConnectivityManager.NetworkCallback =
+    private fun createCallback(): ConnectivityManager.NetworkCallback =
         object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                val trigger = synchronized(lock) {
-                    val handle = network.networkHandle
-                    val mask = readTransportMask(cm, network)
-                    if (!initialized) {
-                        initialized = true
-                        lastNetworkHandle = handle
-                        lastTransportMask = mask
-                        false
-                    } else if (lastNetworkHandle != handle) {
-                        lastNetworkHandle = handle
-                        lastTransportMask = mask
-                        true
-                    } else {
-                        false
-                    }
+                synchronized(lock) {
+                    if (callback !== this || lastNetworkHandle == network.networkHandle) return
+                    lastNetworkHandle = network.networkHandle
+                    lastTransportMask = 0
+                    KeepAliveService.notifyNetworkChanged()
                 }
-                if (trigger) KeepAliveService.notifyNetworkChanged()
             }
 
             override fun onLost(network: Network) {
-                val trigger = synchronized(lock) {
-                    val handle = network.networkHandle
-                    if (initialized && (lastNetworkHandle == null || lastNetworkHandle == handle)) {
-                        lastNetworkHandle = null
-                        lastTransportMask = 0
-                        true
-                    } else {
-                        false
-                    }
+                synchronized(lock) {
+                    if (callback !== this || lastNetworkHandle != network.networkHandle) return
+                    lastNetworkHandle = null
+                    lastTransportMask = 0
+                    KeepAliveService.notifyNetworkChanged()
                 }
-                if (trigger) KeepAliveService.notifyNetworkChanged()
             }
 
             override fun onCapabilitiesChanged(
                 network: Network,
                 networkCapabilities: NetworkCapabilities,
             ) {
-                val trigger = synchronized(lock) {
-                    val handle = network.networkHandle
+                synchronized(lock) {
+                    // 上一代监听、已丢失网络的迟到回调均不得覆盖当前默认网络。
+                    if (callback !== this || lastNetworkHandle != network.networkHandle) return
                     val mask = transportMask(networkCapabilities)
-                    when {
-                        !initialized -> {
-                            initialized = true
-                            lastNetworkHandle = handle
-                            lastTransportMask = mask
-                            false
-                        }
-                        lastNetworkHandle != handle -> {
-                            lastNetworkHandle = handle
-                            lastTransportMask = mask
-                            true
-                        }
-                        lastTransportMask != 0 && mask != 0 && lastTransportMask != mask -> {
-                            lastTransportMask = mask
-                            true
-                        }
-                        lastTransportMask == 0 && mask != 0 -> {
-                            lastTransportMask = mask
-                            false
-                        }
-                        else -> false
-                    }
+                    if (mask == 0 || mask == lastTransportMask) return
+                    if (lastTransportMask != 0) KeepAliveService.notifyNetworkChanged()
+                    lastTransportMask = mask
                 }
-                if (trigger) KeepAliveService.notifyNetworkChanged()
             }
         }
 

@@ -64,7 +64,7 @@ pub(crate) async fn dispatch(
             };
             // 一旦开始落盘，断连也不能中断后续发布或提前释放更新锁。
             let detached = Arc::clone(state);
-            run_detached(async move {
+            run_detached(&state.detached_tasks, async move {
                 match settings::apply(&detached, patch).await {
                     Ok(settings) => {
                         notify_hub(&detached, HubScope::Settings).await;
@@ -90,7 +90,7 @@ pub(crate) async fn dispatch(
         Command::RedeemPairingCode { code, link_name } => {
             let detached = Arc::clone(state);
             let peer = peer.to_owned();
-            run_detached(async move {
+            run_detached(&state.detached_tasks, async move {
                 match detached
                     .auth
                     .redeem_pairing_code(&peer, &code, &link_name)
@@ -176,7 +176,7 @@ pub(crate) async fn dispatch(
         } => {
             let key = idem_key(idempotency_key.as_deref(), &format!("create:{link_id}"));
             let detached = Arc::clone(state);
-            run_detached_idempotent(&state.idempotency, key, async move {
+            run_detached_idempotent(&state.detached_tasks, &state.idempotency, key, async move {
                 match detached
                     .sessions
                     .create_session(CreateSessionParams {
@@ -241,7 +241,7 @@ pub(crate) async fn dispatch(
                 &format!("send:{link_id}:{session_id}"),
             );
             let detached = Arc::clone(state);
-            run_detached_idempotent(&state.idempotency, key, async move {
+            run_detached_idempotent(&state.detached_tasks, &state.idempotency, key, async move {
                 match detached
                     .sessions
                     .send_message(&session_id, &text, images, steer)
@@ -258,7 +258,7 @@ pub(crate) async fn dispatch(
             queue_id,
         } => {
             let detached = Arc::clone(state);
-            run_detached(async move {
+            run_detached(&state.detached_tasks, async move {
                 match detached
                     .sessions
                     .promote_queued_message(&session_id, &queue_id)
@@ -351,8 +351,10 @@ pub(crate) async fn dispatch(
         }
         Command::CompactSession { session_id } => {
             let detached = Arc::clone(state);
-            run_detached(async move { ack(detached.sessions.compact_session(&session_id).await) })
-                .await
+            run_detached(&state.detached_tasks, async move {
+                ack(detached.sessions.compact_session(&session_id).await)
+            })
+            .await
         }
         Command::ListProcesses => ok(Reply::Processes {
             processes: state.sessions.list_processes().await,
@@ -416,7 +418,9 @@ pub(super) fn spawn_archive(
     session_id: String,
     archived: bool,
 ) -> tokio::task::JoinHandle<RpcResult> {
+    let permit = state.detached_tasks.track();
     tokio::spawn(async move {
+        let _permit = permit;
         let result = state.sessions.archive_session(&session_id, archived).await;
         if archived {
             workspace::cleanup_if_archived(&state, &session_id, result.is_ok()).await;
@@ -431,16 +435,22 @@ async fn join_detached(handle: tokio::task::JoinHandle<RpcResult>) -> RpcResult 
         .unwrap_or_else(|err| fail(ErrorPayload::new(ErrorCode::Storage, err.to_string())))
 }
 
-/// 将服务端写操作脱离连接取消边界执行，确保落盘、回滚与广播完整收敛。
-async fn run_detached<F>(fut: F) -> RpcResult
+/// 将服务端写操作脱离连接取消边界执行，并登记停机跟踪，确保落盘、回滚与广播完整收敛。
+async fn run_detached<F>(tasks: &Arc<crate::gateway::DetachedTasks>, fut: F) -> RpcResult
 where
     F: Future<Output = RpcResult> + Send + 'static,
 {
-    join_detached(tokio::spawn(fut)).await
+    let permit = tasks.track();
+    join_detached(tokio::spawn(async move {
+        let _permit = permit;
+        fut.await
+    }))
+    .await
 }
 
 /// 先原子占位幂等键，再将占位句柄移入独立任务执行；断连只放弃等回包，服务端完成后自动封存结果。
 async fn run_detached_idempotent<F>(
+    tasks: &Arc<crate::gateway::DetachedTasks>,
     cache: &Arc<IdempotencyCache>,
     key: Option<String>,
     fut: F,
@@ -452,7 +462,7 @@ where
         Ok(guard) => guard,
         Err(cached) => return RpcResult::Ok(cached),
     };
-    run_detached(async move {
+    run_detached(tasks, async move {
         let result = fut.await;
         if let RpcResult::Ok(reply) = &result {
             reservation.complete(reply);
@@ -462,9 +472,11 @@ where
     .await
 }
 
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
+
 fn idem_key(raw: Option<&str>, prefix: &str) -> Option<String> {
     raw.map(str::trim)
-        .filter(|k| !k.is_empty())
+        .filter(|k| !k.is_empty() && k.len() <= MAX_IDEMPOTENCY_KEY_LEN)
         .map(|k| format!("{prefix}:{k}"))
 }
 

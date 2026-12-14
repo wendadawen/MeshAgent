@@ -366,7 +366,7 @@ function hasPendingParentWork(
 }
 
 /** 未实测的水位事件不覆盖已用量，且只在上限为正时更新上限，避免闪成 0/0。 */
-export function applyContextWatermark(
+function applyContextWatermark(
   session: Session,
   ev: { used: number; limit: number; measured?: boolean },
 ): Session {

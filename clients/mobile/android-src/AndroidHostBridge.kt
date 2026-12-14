@@ -29,6 +29,7 @@ import java.io.OutputStream
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -47,6 +48,7 @@ class AndroidHostBridge(
         private const val MAX_SAVE_CHUNK_CHARS = 512 * 1024
         private const val MAX_PENDING_SAVES = 8
         private const val COPY_TIMEOUT_MS = 500L
+        private val saveCleanup = Executors.newSingleThreadExecutor()
         private val SAFE_MIME_REGEX = Regex("^[a-z0-9.+-]+/[a-z0-9.+-]+$")
     }
 
@@ -63,6 +65,7 @@ class AndroidHostBridge(
     private val savesLock = Any()
     private val publishLock = Any()
     private var savesGeneration = 0L
+    private var destroyed = false
     private val pendingSaves = mutableMapOf<String, PendingSave>()
     private val networkMonitorHeld = AtomicBoolean(false)
 
@@ -261,6 +264,7 @@ class AndroidHostBridge(
     @JavascriptInterface
     fun beginSaveFile(rawName: String?, rawMime: String?): String {
         val epoch = synchronized(savesLock) {
+            if (destroyed) return "err:页面已关闭"
             if (pendingSaves.size >= MAX_PENDING_SAVES) {
                 return "err:同时进行的下载任务过多，请稍后重试"
             }
@@ -429,12 +433,17 @@ class AndroidHostBridge(
             savesGeneration += 1
             pendingSaves.values.toList().also { pendingSaves.clear() }
         }
-        for (entry in drained) {
-            cleanupPendingSave(entry)
+        // Activity 线程只摘除令牌，不等待文件锁或 MediaStore I/O。
+        if (drained.isNotEmpty()) saveCleanup.execute {
+            for (entry in drained) cleanupPendingSave(entry)
         }
     }
 
     fun destroy() {
+        synchronized(savesLock) {
+            if (destroyed) return
+            destroyed = true
+        }
         if (networkMonitorHeld.compareAndSet(true, false)) {
             DefaultNetworkMonitor.release()
         }

@@ -268,21 +268,21 @@ pub(super) fn parse_cursor_period_usage(raw: &str) -> Vec<QuotaBucket> {
     buckets
 }
 
-#[test]
-fn token_cannot_break_curl_config() {
-    assert!(valid_curl_token("eyJ.0-_~+/="));
-    assert!(valid_curl_token(&"a".repeat(16 * 1024)));
-    assert!(!valid_curl_token(&"a".repeat(16 * 1024 + 1)));
-    for raw in [
-        "", "a b", "a\n", "x\r", "x\t", "a\\", "x\"", "非ASCII", "\x7f",
-    ] {
-        assert!(!valid_curl_token(raw));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_cannot_break_curl_config() {
+        assert!(valid_curl_token("eyJ.0-_~+/="));
+        assert!(valid_curl_token(&"a".repeat(16 * 1024)));
+        assert!(!valid_curl_token(&"a".repeat(16 * 1024 + 1)));
+        for raw in [
+            "", "a b", "a\n", "x\r", "x\t", "a\\", "x\"", "非ASCII", "\x7f",
+        ] {
+            assert!(!valid_curl_token(raw));
+        }
+    }
 
     #[test]
     fn parses_agent_about_and_period_usage() {

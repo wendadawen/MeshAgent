@@ -64,6 +64,7 @@ export function FilterInput(props: {
           props.onKeyDown?.(e);
           if (e.defaultPrevented || isComposing(e)) return;
           if (e.key === "Escape" && props.value) {
+            if (document.querySelector("[data-mesh-popover], [data-ss-pop]")) return;
             e.preventDefault();
             e.stopPropagation();
             props.onChange("");

@@ -371,3 +371,56 @@ async fn frame_slots_overwrite_per_tab_and_drop_detached_generations() {
     publish(1, "stale");
     assert!(frames.take().is_none());
 }
+
+#[tokio::test]
+async fn abandoned_eval_releases_its_slot_before_next_request() {
+    use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (a, b) = tokio::io::duplex(65536);
+        let client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+        let mut browser = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+        let (tx, rx) = mpsc::channel(64);
+        let worker = tokio::spawn(run_cdp_loop(
+            client,
+            rx,
+            Arc::default(),
+            1,
+            "s".into(),
+            "tab".into(),
+            CdpViewport::from_request(800, 600, None, None),
+        ));
+        let request = || {
+            let (reply, recv) = oneshot::channel();
+            tx.try_send(CdpControl::ExtractSelection { reply }).unwrap();
+            recv
+        };
+        let mut held = Vec::new();
+        for _ in 0..MAX_PENDING_EVALS {
+            held.push(request());
+        }
+        assert!(request().await.unwrap().is_err());
+        held.pop();
+        let accepted = request();
+        let mut evals = 0;
+        while let Some(Ok(Message::Text(text))) = browser.next().await {
+            let msg: Value = serde_json::from_str(&text).unwrap();
+            if msg["method"] != "Runtime.evaluate" {
+                continue;
+            }
+            evals += 1;
+            if evals > MAX_PENDING_EVALS {
+                let response = json!({"id": msg["id"], "result":{"result":{"value":"ok"}}});
+                browser
+                    .send(Message::Text(response.to_string().into()))
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        assert_eq!(accepted.await.unwrap().unwrap(), "ok");
+        drop(tx);
+        worker.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

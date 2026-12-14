@@ -213,7 +213,7 @@ async fn launch(
         ));
     } else {
         let outcome = deliver(engine, live, driver, pending).await;
-        finish_launch(engine, live, saved.as_ref(), outcome).await?;
+        finish_launch(engine, live, saved.as_ref(), outcome, true).await?;
     }
     Ok(Launched { collab: saved })
 }
@@ -280,7 +280,7 @@ fn complete_cold_turn(
             Err(err) => Err(ProviderError::Process(err.to_string())),
             Ok(()) => deliver(&engine, &live, driver, turn).await,
         };
-        let result = finish_launch(&engine, &live, collab.as_ref(), outcome).await;
+        let result = finish_launch(&engine, &live, collab.as_ref(), outcome, false).await;
         if let Err(err) = after_launch(&engine, &live, result).await {
             tracing::warn!("冷启动回合投递失败: {err}");
         }
@@ -305,7 +305,7 @@ pub(super) async fn begin_compact(
         Some(driver) => driver.compact().await,
         None => Err(ProviderError::Process("会话驱动未就绪".into())),
     };
-    let result = finish_launch(engine, live, None, outcome).await;
+    let result = finish_launch(engine, live, None, outcome, true).await;
     after_launch(engine, live, result).await
 }
 
@@ -314,12 +314,13 @@ async fn finish_launch(
     live: &LiveSession,
     collab: Option<&CollabTurn>,
     outcome: Result<(), ProviderError>,
+    force_handled: bool,
 ) -> Result<(), LaunchError> {
     let Err(err) = outcome else {
         return Ok(());
     };
     let error = ErrorPayload::new(ErrorCode::ProviderUnavailable, err.to_string());
-    fail_committed_launch(engine, live, collab, error).await;
+    fail_committed_launch(engine, live, collab, error, force_handled).await;
     Err(LaunchError::Committed(provider_err(err)))
 }
 
@@ -357,6 +358,7 @@ async fn fail_committed_launch(
     live: &LiveSession,
     collab: Option<&CollabTurn>,
     error: ErrorPayload,
+    force_handled: bool,
 ) {
     let finished = {
         let mut state = live.inner.lock().await;
@@ -378,8 +380,7 @@ async fn fail_committed_launch(
     };
     let collab_meta = collab.map(|c| CollabFinish {
         parent_id: c.parent_id.as_str(),
-        force_handled: true,
-        fallback_end_seq: c.start_seq,
+        force_handled,
     });
     let outcome = TurnOutcome {
         ok: false,

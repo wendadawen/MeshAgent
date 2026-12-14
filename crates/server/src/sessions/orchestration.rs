@@ -234,7 +234,7 @@ impl SessionManager {
             let mut state = live.inner.lock().await;
             state.pending.retain(|item| item.id != approval_id);
             state.flush_wait_if_clear();
-            if state.pending.is_empty() && state.pending_questions.is_empty() {
+            if state.pending.is_empty() && !state.has_blocking_questions() {
                 state.session.status = SessionStatus::Running;
             }
             state.session.updated_at = now_ms();
@@ -331,8 +331,11 @@ impl SessionManager {
         if let Some(parent_id) = expected_parent {
             self.ensure_active_top_parent(parent_id).await?;
         }
-        // 父代答异步提问（Codex / ACP）需以新协作轮次续跑；先确认轮号并确保驱动就绪，失败时不提前丢弃待回答提问。
+        // 父代答异步提问（Codex / ACP）需以新协作轮次续跑；先校验派工权限/授权/并发上限并确保驱动就绪，失败时不提前丢弃待回答提问。
         let deferred_dispatch = if is_deferred && let Some(parent_id) = expected_parent {
+            let child_snapshot = live.inner.lock().await.session.clone();
+            self.ensure_collab_dispatch_allowed(parent_id, &child_snapshot, true)
+                .await?;
             let dispatch = self
                 .next_collab_dispatch(parent_id, session_id, Uuid::new_v4())
                 .await?;
@@ -341,7 +344,32 @@ impl SessionManager {
         } else {
             None
         };
-        if !is_deferred {
+        if is_deferred {
+            if let Some(dispatch) = deferred_dispatch {
+                let spec = TurnSpec::collab(TurnKind::Chat, answer, dispatch);
+                crate::sessions::turn::launch_turn_as(
+                    &self.engine,
+                    &live,
+                    spec,
+                    crate::sessions::turn::LaunchMode::Warm,
+                )
+                .await?;
+            } else {
+                // 保持 `_action` 先启动/入队回复，仅在确认成功后才移除待回答提问并广播 QuestionResolved。
+                if is_busy(live.inner.lock().await.session.status) {
+                    crate::sessions::turn::enqueue(
+                        &self.engine,
+                        &live,
+                        answer.to_owned(),
+                        Vec::new(),
+                    )
+                    .await?;
+                } else {
+                    let spec = TurnSpec::chat(answer, Vec::new(), false);
+                    launch_turn(&self.engine, &live, spec).await?;
+                }
+            }
+        } else {
             let Some(driver) = driver else {
                 return Err(SessionError::Provider("会话驱动未就绪".into()));
             };
@@ -357,7 +385,7 @@ impl SessionManager {
                 .retain(|item| item.id != question_id);
             if !is_deferred {
                 state.flush_wait_if_clear();
-                if state.pending.is_empty() && state.pending_questions.is_empty() {
+                if state.pending.is_empty() && !state.has_blocking_questions() {
                     state.session.status = SessionStatus::Running;
                 }
             }
@@ -375,16 +403,6 @@ impl SessionManager {
             }),
         )
         .await?;
-        if is_deferred {
-            if let Some(dispatch) = deferred_dispatch {
-                let spec = TurnSpec::collab(TurnKind::Chat, answer, dispatch);
-                launch_turn(&self.engine, &live, spec).await?;
-            } else {
-                drop(_action);
-                self.send_message(session_id, answer, Vec::new(), false)
-                    .await?;
-            }
-        }
         Ok(())
     }
 

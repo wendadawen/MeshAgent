@@ -352,7 +352,18 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
         return Err("期望单文件 WorkspaceGitCommit 响应".into());
     };
     assert!(single.diff.contains("中文 说明.txt"));
-    assert!(!single.diff.contains("ROOT_SECRET"));
+    assert!(single.diff.contains("+sub-staged-v1"));
+    assert!(!single.truncated);
+    assert_eq!(single.diff.matches("diff --git ").count(), 1);
+    for other in [
+        "root-staged-v1",
+        "root-v1",
+        "sub-v1",
+        "nested-v1",
+        "ROOT_SECRET",
+    ] {
+        assert!(!single.diff.contains(other), "单文件回包混入了 {other}");
+    }
     let sensitive_commit = pool
         .send_command(
             "gitview",

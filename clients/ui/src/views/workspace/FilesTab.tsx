@@ -1,12 +1,12 @@
 // 工作区「文件」标签页：VS Code 风格目录树（Git 状态着色/冒泡、忽略置灰、单子目录合并、隐藏文件切换、缩进引导线与路径引用）。
 
-import { DefaultFolderOpenedIcon, FileIcon, FolderIcon } from "@react-symbols/icons/utils";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { FileIcon } from "@react-symbols/icons/utils";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { reportError, toError } from "../../state/errors";
-import { formatBytes } from "../../state/format";
+import { FileTree } from "./FileTree";
 import { toast, useMesh } from "../../state/store";
 import type { FileContent, FileEntry, FileSearchMatch, Session } from "../../state/types";
 import { clearFileOpenRequest, insertToComposer } from "../../state/ui";
@@ -17,10 +17,8 @@ import {
   filterVisibleEntries,
   findTreeEntry,
   formatFileMention,
-  gitStatusTitle,
   pruneRecordByPrefix,
   pruneTreeToKeys,
-  resolveCompactFolderChain,
   runWithConcurrency,
 } from "./filesTreeHelpers";
 import { FilterInput } from "./FilterInput";
@@ -348,115 +346,6 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
 
   const filter = { dirtyOnly, showHidden };
 
-  const renderNodes = (rel: string, depth: number, ancestors: Set<string>): ReactNode => {
-    if (ancestors.has(rel)) return null;
-    const rawEntries = tree[rel];
-    if (!rawEntries) return null;
-    const entries = filterVisibleEntries(rawEntries, filter);
-    if (entries.length === 0 && depth === 0) {
-      return <div className={styles.empty}>{dirtyOnly ? "暂无未提交改动" : "目录为空"}</div>;
-    }
-    const nextAncestors = new Set(ancestors);
-    nextAncestors.add(rel);
-    const d = Math.min(depth, 8);
-    const guides =
-      d > 0
-        ? Array.from({ length: d }, (_, idx) => (
-            <span key={idx} className={styles.guide} aria-hidden="true" />
-          ))
-        : null;
-    return entries.map((entry) => {
-      if (entry.is_dir) {
-        if (nextAncestors.has(entry.path)) return null;
-        const compact = resolveCompactFolderChain(entry, tree, expanded, filter, nextAncestors);
-        const open = Boolean(expanded[entry.path]);
-        const busy = compact.chain.some((item) => Boolean(loadingDir[item.path]));
-        const statusTitle = gitStatusTitle(compact.tail);
-        const chainAncestors = new Set(nextAncestors);
-        for (let i = 0; i < compact.chain.length - 1; i += 1) {
-          chainAncestors.add(compact.chain[i]!.path);
-        }
-        return (
-          <div key={entry.path}>
-            <button
-              type="button"
-              className={styles.row}
-              data-git={compact.gitStatus || undefined}
-              data-ignored={compact.gitIgnored ? "true" : undefined}
-              title={statusTitle ? `${compact.tail.path} · ${statusTitle}` : compact.tail.path}
-              onClick={() => toggleDirChain(compact.chain, nextAncestors)}
-            >
-              {guides}
-              <span className={styles.caret}>
-                <Icon name={open ? "chevD" : "chevR"} size={12} />
-              </span>
-              <span className={styles.fileIco}>
-                {open ? (
-                  <DefaultFolderOpenedIcon width={16} height={16} />
-                ) : (
-                  <FolderIcon folderName={compact.tail.name} width={16} height={16} />
-                )}
-              </span>
-              <span className={styles.name}>{compact.label}</span>
-              {busy ? (
-                <span className={styles.size}>…</span>
-              ) : compact.gitStatus ? (
-                <span
-                  className={styles.gitDot}
-                  data-git={compact.gitStatus}
-                  aria-label={statusTitle}
-                />
-              ) : null}
-            </button>
-            {open && !chainAncestors.has(compact.tail.path)
-              ? renderNodes(compact.tail.path, depth + 1, chainAncestors)
-              : null}
-          </div>
-        );
-      }
-
-      const statusTitle = gitStatusTitle(entry);
-      return (
-        <div key={entry.path} className={styles.rowWrap}>
-          <button
-            type="button"
-            className={styles.row}
-            data-git={entry.git_status || undefined}
-            data-ignored={entry.git_ignored ? "true" : undefined}
-            title={statusTitle ? `${entry.path} · ${statusTitle}` : entry.path}
-            onClick={() => void openFile(entry.path, { entry })}
-          >
-            {guides}
-            <span className={styles.caret} />
-            <span className={styles.fileIco}>
-              <FileIcon fileName={entry.name} autoAssign width={16} height={16} />
-            </span>
-            <span className={styles.name}>{entry.name}</span>
-            <span className={styles.size}>{formatBytes(entry.size)}</span>
-            {entry.git_status ? (
-              <span
-                className={styles.gitBadge}
-                data-git={entry.git_status}
-                aria-label={statusTitle}
-              >
-                {entry.git_status}
-              </span>
-            ) : null}
-          </button>
-          <button
-            type="button"
-            className={styles.refBtn}
-            title="插入路径到输入框"
-            aria-label={`插入路径 ${entry.path}`}
-            onClick={() => handleInsertRef(entry.path)}
-          >
-            <Icon name="inter" size={11} />
-          </button>
-        </div>
-      );
-    });
-  };
-
   if (preview) {
     return (
       <FilePreviewPane
@@ -574,7 +463,15 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
             })
           )
         ) : (
-          renderNodes("", 0, new Set())
+          <FileTree
+            tree={tree}
+            expanded={expanded}
+            loadingDir={loadingDir}
+            filter={filter}
+            onToggle={toggleDirChain}
+            onOpen={(entry) => void openFile(entry.path, { entry })}
+            onInsert={handleInsertRef}
+          />
         )}
       </div>
     </div>

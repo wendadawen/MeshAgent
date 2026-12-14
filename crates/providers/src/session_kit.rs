@@ -232,6 +232,11 @@ impl TurnFlags {
         self.cancel_signal.notify_waiters();
     }
 
+    pub(crate) fn current_and_cancelled(&self) -> (Option<u64>, bool) {
+        let state = self.snapshot();
+        (state.active.then_some(state.generation), state.cancelled)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_active_for_test(&self, active: bool) {
         self.snapshot().active = active;
@@ -367,19 +372,24 @@ impl<T: LiveProcess> ConnSlot<T> {
         *self.inner.lock().await = Some(conn);
     }
 
-    /// 在未停机前提下安装新连接；若并发收到 `stop()` 则立即关闭新连接并返回错误。
+    /// 在未停机前提下安装新连接（若覆盖旧连接则在释放锁后关停旧连接）；若并发收到 `stop()` 则立即关闭新连接并返回错误。
     pub(crate) async fn install(
         &self,
         conn: Arc<T>,
         flags: &TurnFlags,
     ) -> Result<(), ProviderError> {
-        let mut guard = self.inner.lock().await;
-        if flags.is_stopped() {
-            drop(guard);
-            conn.shutdown().await;
-            return Err(ProviderError::Process("会话已停止".into()));
+        let replaced = {
+            let mut guard = self.inner.lock().await;
+            if flags.is_stopped() {
+                drop(guard);
+                conn.shutdown().await;
+                return Err(ProviderError::Process("会话已停止".into()));
+            }
+            guard.replace(conn)
+        };
+        if let Some(old) = replaced {
+            old.shutdown().await;
         }
-        *guard = Some(conn);
         Ok(())
     }
 
@@ -421,10 +431,10 @@ where
     T: LiveProcess,
     Fut: Future<Output = ()>,
 {
-    let turn_gen = closed.flags.current();
     if !slot.clear_if(is_owner).await {
         return false;
     }
+    let (turn_gen, cancelled) = closed.flags.current_and_cancelled();
     let stderr = log_process_exit(
         closed.driver,
         closed.stderr,
@@ -432,7 +442,6 @@ where
         closed.flags.is_stopped(),
     );
     if let Some(turn_gen) = turn_gen {
-        let cancelled = closed.flags.is_cancelled();
         let error = (!cancelled).then(|| ErrorPayload::new(ErrorCode::AgentExited, stderr));
         finish_turn(turn_gen, cancelled, error).await;
     }

@@ -65,11 +65,22 @@ enum Wake {
     Timer,
 }
 
+struct ConnTasks {
+    reader: JoinHandle<()>,
+    writer: JoinHandle<()>,
+}
+
+impl Drop for ConnTasks {
+    fn drop(&mut self) {
+        self.reader.abort();
+        self.writer.abort();
+    }
+}
+
 struct ConnIo {
     incoming: mpsc::Receiver<Result<Option<Vec<u8>>, TransportError>>,
     outgoing: mpsc::Sender<Vec<u8>>,
-    reader: JoinHandle<()>,
-    writer: JoinHandle<()>,
+    tasks: Option<ConnTasks>,
 }
 
 impl ConnIo {
@@ -102,26 +113,27 @@ impl ConnIo {
         Self {
             incoming,
             outgoing,
-            reader,
-            writer,
+            tasks: Some(ConnTasks { reader, writer }),
         }
     }
 
     async fn shutdown(mut self, end: &SessionEnd, pending: Pending, hub_id: &str) {
-        // 仅主动关闭允许有界排空。异常退出先取消写任务并等待其析构，不能在报错后继续发送旧命令。
-        if !matches!(end, SessionEnd::Cancelled) {
-            self.writer.abort();
+        if let Some(mut tasks) = self.tasks.take() {
+            // 仅主动关闭允许有界排空。异常退出先取消写任务并等待其析构，不能在报错后继续发送旧命令。
+            if !matches!(end, SessionEnd::Cancelled) {
+                tasks.writer.abort();
+            }
+            drop(self.outgoing);
+            if tokio::time::timeout(Duration::from_secs(1), &mut tasks.writer)
+                .await
+                .is_err()
+            {
+                tasks.writer.abort();
+                let _ = (&mut tasks.writer).await;
+            }
+            tasks.reader.abort();
+            let _ = (&mut tasks.reader).await;
         }
-        drop(self.outgoing);
-        if tokio::time::timeout(Duration::from_secs(1), &mut self.writer)
-            .await
-            .is_err()
-        {
-            self.writer.abort();
-            let _ = self.writer.await;
-        }
-        self.reader.abort();
-        let _ = self.reader.await;
         fail_pending(pending, hub_id);
     }
 }
@@ -189,7 +201,6 @@ impl ConnMachine {
         io: &mut ConnIo,
         via: ConnectionVia,
     ) -> Result<LiveView, SessionEnd> {
-        let _ = self.wake_rx.borrow_and_update();
         let rewake_ready_at = self
             .last_rewake
             .map(|t| t + self.args.timing.rewake_debounce);
@@ -517,8 +528,10 @@ mod tests {
         let io = ConnIo {
             incoming,
             outgoing,
-            reader: tokio::spawn(std::future::pending()),
-            writer,
+            tasks: Some(ConnTasks {
+                reader: tokio::spawn(std::future::pending()),
+                writer,
+            }),
         };
         let (reply, result) = oneshot::channel();
         let pending = Pending::from([(1, reply)]);
