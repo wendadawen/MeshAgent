@@ -171,6 +171,12 @@ pub trait Store: Send + Sync {
         since_seq: u64,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError>;
+    /// 按全局序号倒序分页拉取最近事件（`before_seq = None` 从最新序号开始，返回 `seq DESC`）。
+    async fn list_recent_events(
+        &self,
+        before_seq: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError>;
     /// 按游标向前分页查询单个会话的历史事件流（`before_seq = None` 取最新，返回升序结果）。
     async fn list_session_events_before(
         &self,

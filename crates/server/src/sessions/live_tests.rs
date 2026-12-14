@@ -8,6 +8,7 @@ use mesh_protocol::{
 };
 
 use super::LiveSession;
+use crate::sessions::queue_state::{Next, QueueGate};
 use crate::sessions::telemetry::ActiveTurn;
 
 fn sample_session() -> Session {
@@ -50,26 +51,65 @@ fn mark_active_and_idle_elapsed_cover_wall_clock_advance() {
     assert!(state.idle_elapsed(5_000) < Duration::from_secs(5));
 }
 
+fn queued(id: &str) -> QueuedMessage {
+    QueuedMessage {
+        id: id.into(),
+        text: id.into(),
+        images: Vec::new(),
+        queued_at: 1_000,
+    }
+}
+
 #[test]
-fn evictable_and_driver_detach_guards_respect_promoted_and_system_queues() {
+fn evictable_and_driver_detach_guards_follow_queue_gate_and_system_queue() {
     let live = LiveSession::new(sample_session());
     let mut state = live.inner.blocking_lock();
     assert!(state.is_evictable());
     assert!(state.can_detach_driver());
 
-    state.promoted_next = Some(QueuedMessage {
-        id: "q-1".into(),
-        text: "promoted".into(),
-        images: Vec::new(),
-        queued_at: 1_000,
-    });
-    assert!(!state.is_evictable());
-    assert!(!state.can_detach_driver());
-    state.promoted_next = None;
+    // 提升中的队首消息必然会自动启动，驱动不可回收；搁置的用户队列则允许回收但不可驱逐。
+    state.queue.push_back(queued("q-1"));
+    state.gate = QueueGate::Promoting;
+    assert!(!state.is_evictable() && !state.can_detach_driver());
+    state.gate = QueueGate::Held;
+    assert!(!state.is_evictable() && state.can_detach_driver());
+    state.queue.clear();
+    state.gate = QueueGate::Open;
 
     state.system_queue.push_back("wake".into());
-    assert!(!state.is_evictable());
-    assert!(!state.can_detach_driver());
+    assert!(!state.is_evictable() && !state.can_detach_driver());
+    // 续跑失败后的 Error 态不再自动重试系统唤醒，驱动必须可回收（队列内容保留待用户下次发送）。
+    state.session.status = SessionStatus::Error;
+    assert!(state.can_detach_driver() && !state.is_evictable());
+}
+
+#[test]
+fn take_next_prefers_promoted_then_user_queue_then_merged_system_wakes() {
+    let live = LiveSession::new(sample_session());
+    let mut state = live.inner.blocking_lock();
+    state.queue.extend([queued("a"), queued("b"), queued("c")]);
+    state
+        .system_queue
+        .extend(["s1".to_owned(), "s2".to_owned()]);
+
+    // 搁置时只放行系统唤醒（多条合并为一轮）。
+    state.gate = QueueGate::Held;
+    assert!(matches!(state.take_next(), Next::System(text) if text == "s1\n\ns2"));
+    assert!(matches!(state.take_next(), Next::Idle));
+
+    // 提升后队首优先，随后闸门回到 Open 并按 FIFO 续跑。
+    state.gate = QueueGate::Promoting;
+    assert!(matches!(state.take_next(), Next::User { msg, resume: true } if msg.id == "a"));
+    assert_eq!(state.gate, QueueGate::Open);
+    assert!(matches!(state.take_next(), Next::User { msg, resume: false } if msg.id == "b"));
+
+    // 入库前失败的消息放回队首，原顺序不变。
+    let next = state.take_next();
+    state.restore(next);
+    assert_eq!(state.queue.front().map(|m| m.id.as_str()), Some("c"));
+    // 已被提升的队首不可再撤回。
+    state.gate = QueueGate::Promoting;
+    assert!(state.take_queued("c").is_err());
 }
 
 #[tokio::test]

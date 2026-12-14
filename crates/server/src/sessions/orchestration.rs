@@ -12,7 +12,7 @@ use crate::sessions::SessionError;
 use crate::sessions::engine::{self, ExtraMcpProvider, ToolAutoApproveChecker, now_ms};
 use crate::sessions::live::{is_busy, provider_err};
 use crate::sessions::manager::SessionManager;
-use crate::sessions::turn::{begin_collab_turn, begin_system_turn};
+use crate::sessions::turn::{TurnSpec, launch_turn};
 
 const MAX_SYSTEM_QUEUE: usize = 32;
 /// 每个父会话允许同时存在的未归档子会话上限，防止失控派工耗尽资源。
@@ -146,8 +146,7 @@ impl SessionManager {
         if busy {
             return Ok(true);
         }
-        live.ensure_driver(&self.engine).await?;
-        begin_system_turn(&self.engine, &live, trimmed).await?;
+        launch_turn(&self.engine, &live, TurnSpec::system(trimmed)).await?;
         Ok(false)
     }
 
@@ -322,7 +321,8 @@ impl SessionManager {
         .await?;
         if is_deferred {
             if let Some(dispatch) = deferred_dispatch {
-                begin_collab_turn(&self.engine, &live, TurnKind::Chat, answer, dispatch).await?;
+                let spec = TurnSpec::collab(TurnKind::Chat, answer, dispatch);
+                launch_turn(&self.engine, &live, spec).await?;
             } else {
                 drop(_action);
                 self.send_message(session_id, answer, Vec::new(), false)

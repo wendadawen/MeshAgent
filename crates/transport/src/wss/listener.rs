@@ -7,17 +7,20 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
 use crate::crypto::{NoiseKeypair, handshake_responder};
-use crate::shared::{HubCommand, RelayControlNotice, control_ws_config, ws_config};
+use crate::shared::{
+    HubCommand, RelayControlNotice, WS_WRITE_TIMEOUT, control_ws_config, ws_config,
+};
 use crate::traits::{Channel, Listener, TransportError};
 use crate::ws::{PRE_AUTH_READ_LIMIT, WsChannel, connect_client_ws};
 
@@ -142,7 +145,8 @@ async fn hub_control_loop(
                 info!(relay = %relay_label, "已连接 WSS 中继");
 
                 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(65);
-                const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+                // 只有中继入站帧能证明连接存活，本地放行请求不续期。
+                let mut read_deadline = Instant::now() + CONTROL_READ_TIMEOUT;
                 // 队列和回执只属于本次控制连接。退出循环时丢弃两者，立即唤醒排队中和等待确认的调用方。
                 let (unlock_tx, mut unlock_rx) =
                     mpsc::channel::<UnlockRequest>(UNLOCK_QUEUE_CAPACITY);
@@ -150,6 +154,10 @@ async fn hub_control_loop(
                 loop {
                     tokio::select! {
                         _ = tx.closed() => return,
+                        _ = sleep_until(read_deadline) => {
+                            debug!("WSS 中继控制连接心跳超时，准备重连");
+                            break;
+                        }
                         Some(UnlockRequest { conn_id, ack }) = unlock_rx.recv() => {
                             if ack.is_closed() {
                                 continue;
@@ -165,25 +173,22 @@ async fn hub_control_loop(
                                 break;
                             };
                             if !matches!(
-                                tokio::time::timeout(UNLOCK_TIMEOUT, ws.send(Message::Text(text.into()))).await,
+                                timeout_at(read_deadline.min(Instant::now() + UNLOCK_TIMEOUT), ws.send(Message::Text(text.into()))).await,
                                 Ok(Ok(()))
                             ) {
                                 break;
                             }
                         }
-                        item = tokio::time::timeout(CONTROL_READ_TIMEOUT, ws.next()) => {
+                        item = ws.next() => {
                             let msg = match item {
-                                Ok(Some(Ok(msg))) => msg,
-                                Ok(Some(Err(err))) => {
+                                Some(Ok(msg)) => msg,
+                                Some(Err(err)) => {
                                     debug!(error = %err, "WSS 中继控制连接断开");
                                     break;
                                 }
-                                Ok(None) => break,
-                                Err(_) => {
-                                    debug!("WSS 中继控制连接心跳超时，准备重连");
-                                    break;
-                                }
+                                None => break,
                             };
+                            read_deadline = Instant::now() + CONTROL_READ_TIMEOUT;
                             match msg {
                                 Message::Text(text) => match serde_json::from_str::<RelayControlNotice>(&text) {
                                     Ok(RelayControlNotice::UnlockAck { conn_id, ok }) => {
@@ -215,7 +220,7 @@ async fn hub_control_loop(
                                 Message::Ping(_) => {
                                     // tungstenite 已自动排队 Pong，限时刷出即可；超时或底层写错均立即重连。
                                     if !matches!(
-                                        tokio::time::timeout(CONTROL_WRITE_TIMEOUT, ws.flush()).await,
+                                        tokio::time::timeout(WS_WRITE_TIMEOUT, ws.flush()).await,
                                         Ok(Ok(()))
                                     ) {
                                         break;
@@ -243,7 +248,7 @@ async fn hub_control_loop(
         if tx.is_closed() {
             break;
         }
-        tokio::time::sleep(backoff + jitter_ms(500)).await;
+        sleep_until(Instant::now() + backoff + jitter_ms(500)).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
@@ -296,11 +301,13 @@ async fn bridge_and_enqueue(
         )
         .await
         .map_err(|err| format!("打开中继桥接连接失败: {err}"))?;
-        let raw: Box<dyn Channel> = Box::new(WsChannel::from_client_with_unlock(
+        let raw: Box<dyn Channel> = Box::new(WsChannel::new(
             socket,
             format!("relay:{conn_id}"),
             budget,
-            Box::new(move || Box::pin(request_unlock(unlock_tx.clone(), conn_id.clone()))),
+            Some(Box::new(move || {
+                Box::pin(request_unlock(unlock_tx.clone(), conn_id.clone()))
+            })),
         ));
         handshake_responder(raw, &keypair)
             .await

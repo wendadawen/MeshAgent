@@ -276,12 +276,7 @@ fn maybe_prune(state: &mut IpQuotaState, now: Instant) {
 
 fn prune_map(map: &mut HashMap<IpAddr, VecDeque<Instant>>, now: Instant) {
     map.retain(|_, q| {
-        while q
-            .front()
-            .is_some_and(|ts| now.duration_since(*ts) >= RATE_WINDOW)
-        {
-            q.pop_front();
-        }
+        prune_bucket(q, now);
         !q.is_empty()
     });
 }

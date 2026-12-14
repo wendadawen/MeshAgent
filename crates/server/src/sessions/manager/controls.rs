@@ -6,9 +6,10 @@ use mesh_protocol::{Event, ModelSelection, ProviderKind, Session, SessionStatus}
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
-use crate::sessions::live::{LiveSession, is_busy, provider_err, queue_snapshot};
+use crate::sessions::live::{LiveSession, is_busy, provider_err};
 use crate::sessions::manager::SessionManager;
 use crate::sessions::pump::on_turn_finished;
+use crate::sessions::queue_state::QueueGate;
 use crate::sessions::records::{ResolvedModel, resolve_provider_model};
 use crate::sessions::turn::launch_promoted_message;
 use crate::storage::AgentProfile;
@@ -187,7 +188,7 @@ impl SessionManager {
             )
         };
         if busy {
-            promote_busy_locked(&self.engine, &live, queue_id).await?;
+            control_locked(&self.engine, &live, Control::Promote(queue_id)).await?;
             return Ok((false, None));
         }
         let removed = live.inner.lock().await.take_queued(queue_id)?;
@@ -201,7 +202,14 @@ impl SessionManager {
         live.touch().await;
         let _action = live.action.lock().await;
         let is_top_level = live.inner.lock().await.session.parent_id.is_none();
-        interrupt_live_locked(&self.engine, &live, is_top_level).await
+        control_locked(
+            &self.engine,
+            &live,
+            Control::Stop {
+                pause: is_top_level,
+            },
+        )
+        .await
     }
 
     /// 受限入口：在子会话 `action` 锁内复核 `parent_id` 归属后打断其当前执行（不暂停任何顶层自动继续，不持双锁）。
@@ -217,7 +225,7 @@ impl SessionManager {
         let _action = live.action.lock().await;
         Self::check_owned_child(&live.inner.lock().await.session, parent_id)?;
         self.ensure_active_top_parent(parent_id).await?;
-        interrupt_live_locked(&self.engine, &live, false).await
+        control_locked(&self.engine, &live, Control::Stop { pause: false }).await
     }
 
     /// 核对子会话归属与归档状态（在子锁内或未驻留快照上复用）。
@@ -306,7 +314,7 @@ impl SessionManager {
         }
         if !is_top_level {
             // 单层子会话无下属，按单会话打断处理。
-            interrupt_live_locked(&self.engine, &live, false).await?;
+            control_locked(&self.engine, &live, Control::Stop { pause: false }).await?;
             return Ok(PreparedInterruptAll {
                 first_err: None,
                 busy_children: Vec::new(),
@@ -325,7 +333,7 @@ impl SessionManager {
         let mut first_err = None;
         if busy {
             // 暂停已由上方在父锁内确立；此处仅打断父执行，并在释放父锁前合并打断期间新出现的忙碌子项。
-            let res = interrupt_live_locked(&self.engine, &live, false).await;
+            let res = control_locked(&self.engine, &live, Control::Stop { pause: false }).await;
             for child in self.live_busy_attached_children(session_id).await {
                 if !busy_children
                     .iter()
@@ -365,7 +373,7 @@ impl SessionManager {
         for child_live in prepared.busy_children {
             child_live.touch().await;
             let _child_action = child_live.action.lock().await;
-            match interrupt_live_locked(&self.engine, &child_live, false).await {
+            match control_locked(&self.engine, &child_live, Control::Stop { pause: false }).await {
                 Ok(()) | Err(SessionError::Idle | SessionError::Archived) => {}
                 Err(err) => {
                     if first_err.is_none() {
@@ -414,13 +422,21 @@ impl SessionManager {
     }
 }
 
-/// 在调用方已持有 `live.action` 锁的前提下打断单个会话。
-async fn interrupt_live_locked(
+/// 在调用方已持有 `live.action` 锁时对单个会话执行的控制动作。
+enum Control<'a> {
+    /// 打断当前轮次并搁置用户队列；`pause` 为真时同步持久化暂停协作自动继续。
+    Stop { pause: bool },
+    /// 忙态提升指定排队消息：移至队首并置 `Promoting`，打断收尾后立即以普通对话轮次启动。
+    Promote(&'a str),
+}
+
+/// 统一的打断控制入口：先确立队列闸门，再打断驱动；打断失败时回滚闸门与暂停标记。
+async fn control_locked(
     engine: &Engine,
     live: &Arc<LiveSession>,
-    pause_auto_continue: bool,
+    ctl: Control<'_>,
 ) -> Result<(), SessionError> {
-    let (session_id, driver, turn_id, prev_hold_queue) = {
+    let (session_id, driver, turn_id, prev_gate) = {
         let state = live.inner.lock().await;
         if state.session.archived {
             return Err(SessionError::Archived);
@@ -433,47 +449,45 @@ async fn interrupt_live_locked(
         }
         (
             state.session.id.clone(),
-            if state.cold_launching() {
-                None
-            } else {
-                state.driver.clone()
-            },
+            // 尚未投递的冷启动没有可打断的驱动，直接本地收尾，后台按 turn_id 放弃旧轮次。
+            state.driver.clone().filter(|_| !state.cold_launching()),
             state.turn_id().map(str::to_owned),
-            state.hold_queue,
+            state.gate,
         )
     };
-
-    let newly_paused = if pause_auto_continue {
-        engine
+    let newly_paused = match ctl {
+        Control::Stop { pause: true } => engine
             .store
             .try_pause_auto_continue(&session_id)
             .await
-            .map_err(engine::map_store)?
-    } else {
-        false
+            .map_err(engine::map_store)?,
+        _ => false,
     };
-
-    let restored_queue = {
-        let mut state = live.inner.lock().await;
-        state.hold_queue = true;
-        if let Some(promoted) = state.promoted_next.take() {
-            state.queue.push_front(promoted);
-            Some(queue_snapshot(&state.queue))
-        } else {
-            None
+    match ctl {
+        Control::Stop { .. } => live.inner.lock().await.gate = QueueGate::Held,
+        Control::Promote(queue_id) => {
+            live.edit_queue(engine, |state| {
+                let pos = state
+                    .queue
+                    .iter()
+                    .position(|item| item.id == queue_id)
+                    .ok_or_else(|| SessionError::NotFound(queue_id.to_owned()))?;
+                if let Some(item) = state.queue.remove(pos) {
+                    state.queue.push_front(item);
+                }
+                state.gate = QueueGate::Promoting;
+                Ok(())
+            })
+            .await?;
         }
-    };
-    if let Some(queue) = restored_queue {
-        let _ = engine::publish(engine, Some(&session_id), Event::QueueUpdated { queue }).await;
     }
     let Some(driver) = driver else {
-        // 驱动即使已安装，尚未投递的冷启动也必须本地打断，后台按 turn_id 放弃旧轮次。
         return on_turn_finished(engine, live, false, true, None, None).await;
     };
     if let Err(err) = driver.interrupt().await {
         let mut state = live.inner.lock().await;
         if state.turn_id() == turn_id.as_deref() {
-            state.hold_queue = prev_hold_queue;
+            state.gate = prev_gate;
         }
         drop(state);
         if newly_paused {
@@ -483,45 +497,6 @@ async fn interrupt_live_locked(
                 .await;
         }
         return Err(provider_err(err));
-    }
-    Ok(())
-}
-
-/// 忙态提升指定排队消息：持有 `live.action` 时请求打断当前轮次并挂载 `promoted_next`，
-/// 待 `on_turn_finished` 收尾后立即以普通对话轮次启动，期间绝不丢失消息。
-async fn promote_busy_locked(
-    engine: &Engine,
-    live: &Arc<LiveSession>,
-    queue_id: &str,
-) -> Result<(), SessionError> {
-    let driver = {
-        let state = live.inner.lock().await;
-        if state.cold_launching() {
-            None
-        } else {
-            Some(
-                state
-                    .driver
-                    .clone()
-                    .ok_or_else(|| SessionError::Provider("没有活跃的驱动会话".into()))?,
-            )
-        }
-    };
-    if let Some(driver) = &driver {
-        driver.interrupt().await.map_err(provider_err)?;
-    }
-    let (sid, queue) = {
-        let mut state = live.inner.lock().await;
-        let item = state.take_queued(queue_id)?;
-        if let Some(prev) = state.promoted_next.replace(item) {
-            state.queue.push_front(prev);
-        }
-        state.hold_queue = false;
-        (state.session.id.clone(), queue_snapshot(&state.queue))
-    };
-    engine::publish(engine, Some(&sid), Event::QueueUpdated { queue }).await?;
-    if driver.is_none() {
-        on_turn_finished(engine, live, false, true, None, None).await?;
     }
     Ok(())
 }

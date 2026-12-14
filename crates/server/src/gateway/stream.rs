@@ -15,11 +15,9 @@ use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
 use crate::gateway::router;
 use crate::gateway::stream_sync::{
-    ChildSessionCache, catch_up_step, forward_ephemeral, reject, send_frame, wait_revoked,
+    ChildSessionCache, OutboundWriter, SendState, catch_up_step, control_events, reject,
+    visible_latest_seq, wait_revoked,
 };
-
-/// 每次断线重连默认最大一次性补齐事件条数。
-pub const DEFAULT_CATCHUP_LIMIT: u32 = 2000;
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// 未认证连接最长存活时长与单帧大小上限（仅用于单次兑换配对码）。
@@ -31,84 +29,79 @@ const CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// 单条连接允许同时在途的 RPC 请求上限，防止慢请求阻塞心跳/推流或打爆任务池。
 const MAX_INFLIGHT_RPCS: usize = 32;
 
-/// 处理一条传输通道的完整生命周期。
-pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppState>) {
-    let channel: Arc<dyn Channel> = Arc::from(channel);
-    let peer = channel.peer_label();
+struct Handshake {
+    principal: Option<Principal>,
+    unauth_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    revocations: broadcast::Receiver<String>,
+    events: Option<broadcast::Receiver<EventEnvelope>>,
+    ephemeral: Option<broadcast::Receiver<EventEnvelope>>,
+    welcome: ServerFrame,
+    sync: SyncCursor,
+    child_cache: ChildSessionCache,
+}
+
+async fn handshake(
+    channel: &dyn Channel,
+    peer: &str,
+    state: &Arc<AppState>,
+) -> Result<Handshake, Option<ErrorPayload>> {
     // 预握手读 Hello 使用独立的短超时大槽位，读完立即归还，避免 16 槽未认证配对池锁死合法设备登录。
-    let pre_hello_permit = match Arc::clone(&state.pre_hello_conns).try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            let err = ErrorPayload::new(ErrorCode::Transport, "握手并发连接已达上限，请稍后重试");
-            reject(channel.as_ref(), err).await;
-            return;
-        }
-    };
-    let hello = match read_hello(channel.as_ref()).await {
-        Ok(hello) => hello,
-        Err(error) => {
-            reject(channel.as_ref(), error).await;
-            return;
-        }
-    };
+    let pre_hello_permit = Arc::clone(&state.pre_hello_conns)
+        .try_acquire_owned()
+        .map_err(|_| {
+            Some(ErrorPayload::new(
+                ErrorCode::Transport,
+                "握手并发连接已达上限，请稍后重试",
+            ))
+        })?;
+    let hello = read_hello(channel).await.map_err(Some)?;
     drop(pre_hello_permit);
     if hello.protocol_version != PROTOCOL_VERSION {
         let detail = format!("Hub {PROTOCOL_VERSION}，Link {}", hello.protocol_version);
-        reject(
-            channel.as_ref(),
-            ErrorPayload::new(ErrorCode::ProtocolMismatch, detail),
-        )
-        .await;
-        return;
+        return Err(Some(ErrorPayload::new(ErrorCode::ProtocolMismatch, detail)));
     }
 
     // 先订阅撤销广播再做鉴权，消除建连握手期间的 TOCTOU 逃逸窗口。
     let revocations = state.auth.subscribe_revocations();
     let mut unauth_permit = None;
     let principal = if let Some(token) = hello.token.as_deref() {
-        match state.auth.authenticate(&peer, token).await {
-            Ok(principal) => {
-                if let Err(err) = channel.unlock_large_frames().await {
-                    tracing::warn!(%peer, "鉴权后放行大帧限额失败，关闭连接: {err}");
-                    let _ = channel.close().await;
-                    return;
-                }
-                Some(principal)
-            }
-            Err(err) => {
-                reject(channel.as_ref(), err.into()).await;
-                return;
-            }
+        let principal = state
+            .auth
+            .authenticate(peer, token)
+            .await
+            .map_err(|err| Some(err.into()))?;
+        if let Err(err) = channel.unlock_large_frames().await {
+            tracing::warn!(%peer, "鉴权后放行大帧限额失败，关闭连接: {err}");
+            return Err(None);
         }
+        Some(principal)
     } else {
-        let Ok(permit) = Arc::clone(&state.unauth_conns).try_acquire_owned() else {
-            let err =
-                ErrorPayload::new(ErrorCode::Transport, "未认证配对连接数已达上限，请稍后重试");
-            reject(channel.as_ref(), err).await;
-            return;
-        };
+        let permit = Arc::clone(&state.unauth_conns)
+            .try_acquire_owned()
+            .map_err(|_| {
+                Some(ErrorPayload::new(
+                    ErrorCode::Transport,
+                    "未认证配对连接数已达上限，请稍后重试",
+                ))
+            })?;
         unauth_permit = Some(permit);
         None
     };
 
     let events = principal.as_ref().map(|_| state.sessions.subscribe());
     let ephemeral = principal.as_ref().map(|_| state.ephemeral_tx.subscribe());
-    let (server_info, latest_seq, link) = if let Some(auth_principal) = principal.as_ref() {
-        let seq = match state.store.latest_seq().await {
-            Ok(seq) => seq,
-            Err(err) => {
-                reject(channel.as_ref(), err.into()).await;
-                return;
-            }
-        };
-        let link = match state.auth.link(&auth_principal.link_id).await {
-            Ok(info) => Some(info),
-            Err(err) => {
-                reject(channel.as_ref(), err.into()).await;
-                return;
-            }
-        };
-        (state.server_info().await, seq, link)
+    let mut child_cache = ChildSessionCache::default();
+    let (server, raw_seq, visible_seq, link) = if let Some(auth_principal) = principal.as_ref() {
+        let raw_seq = state.store.latest_seq().await.map_err(|e| Some(e.into()))?;
+        let visible_seq = visible_latest_seq(state, &mut child_cache, raw_seq)
+            .await
+            .map_err(|e| Some(e.into()))?;
+        let link = state
+            .auth
+            .link(&auth_principal.link_id)
+            .await
+            .map_err(|e| Some(e.into()))?;
+        (state.server_info().await, raw_seq, visible_seq, Some(link))
     } else {
         // 未认证连接最小化暴露，不泄漏 node_id、主机名、本机路径与真实事件活动序号。
         (
@@ -121,49 +114,92 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
                 log_path: String::new(),
             },
             0,
+            0,
             None,
         )
     };
-    let welcome = ServerFrame::Welcome {
-        protocol_version: PROTOCOL_VERSION,
-        server: server_info,
-        latest_seq,
-        link,
+    let sync = match (principal.is_some(), hello.since_seq) {
+        (true, Some(since)) if since < visible_seq => SyncCursor {
+            last_sent: since,
+            catchup_until: Some(visible_seq),
+            initial_raw_seq: Some(raw_seq),
+        },
+        (true, _) => SyncCursor {
+            last_sent: raw_seq,
+            catchup_until: None,
+            initial_raw_seq: None,
+        },
+        (false, _) => SyncCursor::default(),
     };
-    if !send_frame(channel.as_ref(), welcome).await {
+    Ok(Handshake {
+        principal,
+        unauth_permit,
+        revocations,
+        events,
+        ephemeral,
+        welcome: ServerFrame::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            server,
+            latest_seq: visible_seq,
+            link,
+        },
+        sync,
+        child_cache,
+    })
+}
+
+/// 处理一条传输通道的完整生命周期。
+pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppState>) {
+    let channel: Arc<dyn Channel> = Arc::from(channel);
+    let peer = channel.peer_label();
+    let hs = match handshake(channel.as_ref(), &peer, &state).await {
+        Ok(hs) => hs,
+        Err(Some(err)) => {
+            reject(channel.as_ref(), err).await;
+            return;
+        }
+        Err(None) => {
+            let _ = channel.close().await;
+            return;
+        }
+    };
+    let (writer, writer_task) = OutboundWriter::spawn(Arc::clone(&channel));
+    if !writer.send_and_wait(true, hs.welcome).await {
+        writer.abort();
+        drop(writer);
         let _ = channel.close().await;
+        let _ = writer_task.await;
         return;
     }
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    let (last_sent, catchup_until) = match (principal.is_some(), hello.since_seq) {
-        (true, Some(since)) if since < latest_seq => (since, Some(latest_seq)),
-        _ => (latest_seq, None),
-    };
     let conn_id = uuid::Uuid::new_v4();
     let conn = Connection {
         conn_id,
         channel: &channel,
+        writer: &writer,
         peer: &peer,
         state: &state,
-        principal,
+        principal: hs.principal,
         cancel_rx,
         inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS)),
     };
     run_loop(
         conn,
-        events,
-        ephemeral,
-        revocations,
-        last_sent,
-        catchup_until,
+        hs.events,
+        hs.ephemeral,
+        hs.revocations,
+        hs.child_cache,
+        hs.sync,
     )
     .await;
-    drop(unauth_permit);
+    drop(hs.unauth_permit);
     let _ = cancel_tx.send(true);
     // 等全部附着请求退出后回收，避免并发提交把已断开连接的流重新插入。
     cancel_tx.closed().await;
     state.web_preview.detach_for_conn(conn_id).await;
+    drop(writer);
+    let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
     let _ = channel.close().await;
 }
 
@@ -206,9 +242,17 @@ async fn read_hello(channel: &dyn Channel) -> Result<HelloParts, ErrorPayload> {
     }
 }
 
+#[derive(Default)]
+struct SyncCursor {
+    last_sent: u64,
+    catchup_until: Option<u64>,
+    initial_raw_seq: Option<u64>,
+}
+
 struct Connection<'a> {
     conn_id: uuid::Uuid,
     channel: &'a Arc<dyn Channel>,
+    writer: &'a OutboundWriter,
     peer: &'a str,
     state: &'a Arc<AppState>,
     principal: Option<Principal>,
@@ -221,10 +265,16 @@ async fn run_loop(
     mut events: Option<broadcast::Receiver<EventEnvelope>>,
     mut ephemeral: Option<broadcast::Receiver<EventEnvelope>>,
     revocations: broadcast::Receiver<String>,
-    mut last_sent: u64,
-    mut catchup_until: Option<u64>,
+    mut child_cache: ChildSessionCache,
+    mut sync: SyncCursor,
 ) {
-    let (channel, state, peer, principal) = (conn.channel, conn.state, conn.peer, &conn.principal);
+    let (channel, writer, state, peer, principal) = (
+        conn.channel,
+        conn.writer,
+        conn.state,
+        conn.peer,
+        &conn.principal,
+    );
     let mut shutdown_rx = state.shutdown_rx.clone();
     let frames = state.web_preview.web_frames(conn.conn_id).await;
     // 补齐和实时阶段轮询同一个撤销监听器，避免切换阶段丢失滞后后的重新核验。
@@ -237,30 +287,38 @@ async fn run_loop(
     let mut idle_deadline = tokio::time::Instant::now() + CONN_IDLE_TIMEOUT;
     let mut unauth_frames: u8 = 0;
     let mut unauth_requests: u8 = 0;
-    let mut child_cache = ChildSessionCache::default();
 
     loop {
         if *shutdown_rx.borrow() {
+            writer.abort();
             break;
         }
-        let catching_up = catchup_until.is_some_and(|target| last_sent < target);
+        let can_send_data = writer.has_data_capacity();
+        let catching_up = sync
+            .catchup_until
+            .is_some_and(|target| sync.last_sent < target);
         tokio::select! {
             biased;
-            _ = shutdown_rx.changed() => break,
-            _ = &mut revoked => {
-                reject(channel.as_ref(), ErrorCode::Unauthorized.into()).await;
+            _ = shutdown_rx.changed() => {
+                writer.abort();
                 break;
             }
+            _ = &mut revoked => {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => writer.abort(),
+                    _ = writer.reject_and_close(ErrorCode::Unauthorized.into()) => {}
+                }
+                break;
+            }
+            _ = writer.closed() => break,
             _ = wait_unauth_deadline(unauth_deadline) => {
-                let _ = send_frame(
-                    channel.as_ref(),
-                    ServerFrame::Rejected { error: ErrorCode::Timeout.into() },
-                )
-                .await;
+                writer.reject_and_close(ErrorCode::Timeout.into()).await;
                 break;
             }
             _ = tokio::time::sleep_until(idle_deadline) => {
                 tracing::debug!(peer, "连接读空闲超时，断开连接");
+                writer.abort();
                 break;
             }
             incoming = channel.recv() => {
@@ -279,7 +337,7 @@ async fn run_loop(
                     // 未认证连接全生命周期至多允许 3 帧（覆盖单次配对请求与建连首探心跳），杜绝刷帧滥用。
                     unauth_frames = unauth_frames.saturating_add(1);
                     if unauth_frames > 3 {
-                        reject(channel.as_ref(), ErrorCode::Unauthorized.into()).await;
+                        writer.reject_and_close(ErrorCode::Unauthorized.into()).await;
                         break;
                     }
                 }
@@ -294,7 +352,10 @@ async fn run_loop(
                                 ErrorCode::Unsupported,
                                 err.to_string(),
                             ));
-                            if send_frame(channel.as_ref(), ServerFrame::Response { id, result }).await {
+                            if !matches!(
+                                writer.try_send_data(ServerFrame::Response { id, result }),
+                                SendState::Closed
+                            ) {
                                 continue;
                             }
                         } else {
@@ -308,7 +369,7 @@ async fn run_loop(
                         ClientFrame::Request { .. } => {
                             unauth_requests = unauth_requests.saturating_add(1);
                             if unauth_requests > 1 {
-                                reject(channel.as_ref(), ErrorCode::Unauthorized.into()).await;
+                                writer.reject_and_close(ErrorCode::Unauthorized.into()).await;
                                 break;
                             }
                         }
@@ -316,83 +377,102 @@ async fn run_loop(
                         ClientFrame::Heartbeat { .. } => {}
                     }
                 }
-                if !handle_client(&conn, frame).await {
+                if !handle_client(&conn, frame) {
                     break;
                 }
             }
-            control = next_broadcast(&mut ephemeral) => {
-                match control {
-                    Err(broadcast::error::RecvError::Closed) => ephemeral = None,
-                    event => if !forward_ephemeral(channel.as_ref(), &frames, event).await { break; },
-                }
-            }
-            _ = async {}, if catching_up => {
-                let (cursor, alive, done) = catch_up_step(
-                    channel.as_ref(),
-                    state,
-                    &mut child_cache,
-                    last_sent,
-                    revoked.as_mut(),
-                    &mut shutdown_rx,
-                )
-                .await;
+            alive = writer.wait_data_capacity(), if !can_send_data => {
                 if !alive {
                     break;
                 }
-                last_sent = cursor;
-                if done || catchup_until.is_some_and(|target| last_sent >= target) {
-                    catchup_until = None;
+            }
+            control = next_broadcast(&mut ephemeral), if can_send_data => {
+                match control {
+                    Err(broadcast::error::RecvError::Closed) => ephemeral = None,
+                    event => {
+                        for envelope in control_events(&frames, event) {
+                            if matches!(
+                                writer.try_send_data(ServerFrame::Event { envelope }),
+                                SendState::Closed
+                            ) {
+                                return;
+                            }
+                        }
+                    }
                 }
             }
-            event = next_broadcast(&mut events), if !catching_up => {
+            _ = async {}, if catching_up && can_send_data => {
+                let (cursor, alive, done) =
+                    catch_up_step(writer, state, &mut child_cache, sync.last_sent).await;
+                if !alive {
+                    break;
+                }
+                sync.last_sent = cursor;
+                if done || sync.catchup_until.is_some_and(|target| sync.last_sent >= target) {
+                    if let Some(raw) = sync.initial_raw_seq.take() {
+                        sync.last_sent = sync.last_sent.max(raw);
+                    }
+                    sync.catchup_until = None;
+                }
+            }
+            event = next_broadcast(&mut events), if !catching_up && can_send_data => {
                 match event {
-                    Ok(envelope) if envelope.seq > last_sent => {
+                    Ok(envelope) if envelope.seq > sync.last_sent => {
                         let seq = envelope.seq;
-                        if !child_cache.should_skip_for_link(state, &envelope).await
-                            && !send_frame(channel.as_ref(), ServerFrame::Event { envelope }).await
-                        {
-                            break;
+                        if child_cache.should_skip_for_link(state, &envelope).await {
+                            sync.last_sent = seq;
+                            continue;
                         }
-                        last_sent = seq;
+                        match writer.try_send_data(ServerFrame::Event { envelope }) {
+                            SendState::Sent => sync.last_sent = seq,
+                            SendState::Full => sync.catchup_until = Some(seq),
+                            SendState::Closed => break,
+                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::debug!(skipped, "客户端事件通道滞后，转为数据库交错补齐");
                         match state.store.latest_seq().await {
-                            Ok(latest) => catchup_until = Some(latest),
+                            Ok(latest) => sync.catchup_until = Some(latest),
                             Err(err) => {
                                 tracing::warn!("滞后补齐查最新序号失败，断连重试: {err}");
                                 break;
                             }
                         }
                     }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        events = None;
-                    }
+                    Err(broadcast::error::RecvError::Closed) => events = None,
                     Ok(_) => {}
                 }
             }
-            envelope = frames.recv(), if !catching_up && principal.is_some() => {
-                if !send_frame(channel.as_ref(), ServerFrame::Event { envelope }).await { break; }
+            envelope = frames.recv(), if !catching_up && principal.is_some() && can_send_data => {
+                if matches!(
+                    writer.try_send_data(ServerFrame::Event { envelope }),
+                    SendState::Closed
+                ) {
+                    break;
+                }
             }
         }
     }
 }
 
-async fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
-    let channel = conn.channel;
+fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
     match frame {
-        ClientFrame::Heartbeat { ts } => {
-            send_frame(channel.as_ref(), ServerFrame::HeartbeatAck { ts }).await
-        }
+        ClientFrame::Heartbeat { ts } => conn
+            .writer
+            .try_send_control(ServerFrame::HeartbeatAck { ts }),
         ClientFrame::Request { id, command } => {
             let Ok(permit) = Arc::clone(&conn.inflight).try_acquire_owned() else {
                 let result = RpcResult::Err(ErrorPayload::new(
                     ErrorCode::SessionBusy,
                     "在途并发请求过多，请稍后重试",
                 ));
-                return send_frame(channel.as_ref(), ServerFrame::Response { id, result }).await;
+                return !matches!(
+                    conn.writer
+                        .try_send_data(ServerFrame::Response { id, result }),
+                    SendState::Closed
+                );
             };
-            let channel = Arc::clone(channel);
+            let writer = conn.writer.clone();
             let conn_id = conn.conn_id;
             let peer = conn.peer.to_owned();
             let state = Arc::clone(conn.state);
@@ -407,15 +487,21 @@ async fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
                     result = router::dispatch(&state, conn_id, principal.as_ref(), &peer, command) => result,
                 };
                 let stop = stop && matches!(&result, RpcResult::Ok(reply) if **reply == Reply::Ok);
-                let send = send_frame(channel.as_ref(), ServerFrame::Response { id, result });
+                let frame = ServerFrame::Response { id, result };
                 let sent = if stop {
-                    state.stop_after_reply(send).await
+                    state
+                        .stop_after_reply(writer.send_and_wait(false, frame))
+                        .await
                 } else {
-                    tokio::select! { biased; _ = cancel.changed() => return, sent = send => sent }
+                    tokio::select! {
+                        biased;
+                        _ = cancel.changed() => return,
+                        sent = writer.send_data(frame) => sent,
+                    }
                 };
                 if !sent {
                     tracing::warn!(id, "发送请求响应失败，关闭连接");
-                    let _ = channel.close().await;
+                    writer.abort();
                 }
             });
             true
@@ -457,14 +543,10 @@ async fn next_broadcast<T: Clone>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex as StdMutex};
-
-    use async_trait::async_trait;
-    use mesh_protocol::{ClientFrame, ErrorCode, Event, PROTOCOL_VERSION, ServerFrame};
-    use mesh_transport::{Channel, TransportError};
-
     use super::{handle_connection, request_id};
+    use crate::gateway::tests::{TestChannel, encode_hello, next_frame, pair_link, test_app_state};
+    use mesh_protocol::{ErrorCode, Event, HubScope, ServerFrame};
+    use std::sync::Arc;
 
     #[test]
     fn extracts_id_only_from_request_frames() {
@@ -474,117 +556,31 @@ mod tests {
         assert_eq!(request_id(b"not json"), None);
     }
 
-    struct MockChannel {
-        incoming: StdMutex<VecDeque<Vec<u8>>>,
-        sent: Arc<StdMutex<Vec<ServerFrame>>>,
-        on_unlock: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
-    }
-
-    #[async_trait]
-    impl Channel for MockChannel {
-        async fn send(&self, payload: Vec<u8>) -> Result<(), TransportError> {
-            let frame: ServerFrame = serde_json::from_slice(&payload)
-                .map_err(|e| TransportError::Codec(e.to_string()))?;
-            if let Ok(mut guard) = self.sent.lock() {
-                guard.push(frame);
-            }
-            Ok(())
-        }
-
-        async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
-            Ok(self.incoming.lock().ok().and_then(|mut q| q.pop_front()))
-        }
-
-        async fn close(&self) -> Result<(), TransportError> {
-            Ok(())
-        }
-
-        fn peer_label(&self) -> String {
-            "127.0.0.1:41001".into()
-        }
-
-        async fn unlock_large_frames(&self) -> Result<(), TransportError> {
-            if let Some(hook) = self.on_unlock.lock().ok().and_then(|mut g| g.take()) {
-                hook();
-            }
-            Ok(())
-        }
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn link_revoked_between_authenticate_and_welcome_is_rejected_without_welcome()
-    -> Result<(), String> {
-        let (_dir, state) = crate::gateway::tests::test_app_state().await?;
-        let addrs = vec!["127.0.0.1:1".to_owned()];
-        let (c1, _) = state
-            .auth
-            .create_pairing_code("TestHub", &addrs, None)
-            .await
-            .map_err(|e| e.to_string())?;
-        let (admin, _) = state
-            .auth
-            .redeem_pairing_code("127.0.0.1:41000", &c1, "主端")
-            .await
-            .map_err(|e| e.to_string())?;
-        let (c2, _) = state
-            .auth
-            .create_pairing_code("TestHub", &addrs, None)
-            .await
-            .map_err(|e| e.to_string())?;
-        let (victim, victim_token) = state
-            .auth
-            .redeem_pairing_code("127.0.0.1:41001", &c2, "待撤销端")
-            .await
-            .map_err(|e| e.to_string())?;
-        state
-            .store
-            .append_event(
-                None,
-                Event::HubInvalidated {
-                    scope: mesh_protocol::HubScope::Links,
-                },
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-
-        let hello = serde_json::to_vec(&ClientFrame::Hello {
-            protocol_version: PROTOCOL_VERSION,
-            token: Some(victim_token),
-            since_seq: None,
-        })
-        .map_err(|e| e.to_string())?;
-        let sent = Arc::new(StdMutex::new(Vec::new()));
-        let auth_for_hook = Arc::clone(&state.auth);
-        let admin_id = admin.id.clone();
-        let victim_id = victim.id.clone();
-        let rt = tokio::runtime::Handle::current();
-        let channel = MockChannel {
-            incoming: StdMutex::new(VecDeque::from([hello])),
-            sent: Arc::clone(&sent),
-            on_unlock: StdMutex::new(Some(Box::new(move || {
-                let _ = std::thread::spawn(move || {
-                    let _ = rt.block_on(auth_for_hook.revoke_link(&admin_id, &victim_id));
-                })
-                .join();
-            }))),
+    async fn link_revoked_between_authenticate_and_welcome_is_rejected_without_welcome() {
+        let (_dir, state) = test_app_state().await.unwrap();
+        let (admin, _) = pair_link(&state, "主端").await;
+        let (victim, token) = pair_link(&state, "待撤销端").await;
+        let ev = Event::HubInvalidated {
+            scope: HubScope::Links,
         };
-
-        handle_connection(Box::new(channel), Arc::clone(&state)).await;
-
-        let frames = sent.lock().map_err(|_| "锁已损坏".to_owned())?.clone();
+        state.store.append_event(None, ev).await.unwrap();
+        let (auth, aid, vid) = (Arc::clone(&state.auth), admin.id, victim.id);
+        let rt = tokio::runtime::Handle::current();
+        let hook = Box::new(move || {
+            let _ = std::thread::spawn(move || {
+                let _ = rt.block_on(auth.revoke_link(&aid, &vid));
+            })
+            .join();
+        });
+        let (ch, in_tx, mut out_rx) = TestChannel::pair(None, Some(hook));
+        let _ = in_tx.send(encode_hello(Some(token), None));
+        drop(in_tx);
+        handle_connection(ch, Arc::clone(&state)).await;
+        let first = next_frame(&mut out_rx).await;
         assert!(
-            !frames
-                .iter()
-                .any(|f| matches!(f, ServerFrame::Welcome { .. })),
-            "鉴权后至 Welcome 前被撤销的 Link 不得收到含 ServerInfo 与 latest_seq 的 Welcome 帧: {frames:?}"
+            matches!(first, ServerFrame::Rejected { error } if error.code == ErrorCode::Unauthorized)
         );
-        assert!(
-            matches!(
-                frames.first(),
-                Some(ServerFrame::Rejected { error }) if error.code == ErrorCode::Unauthorized
-            ),
-            "被撤销的 Link 应直接收到 Unauthorized 拒绝帧，实际: {frames:?}"
-        );
-        Ok(())
+        assert!(out_rx.try_recv().is_err());
     }
 }

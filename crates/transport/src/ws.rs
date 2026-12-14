@@ -4,31 +4,35 @@
 //! - 显式构造 `rustls`（`ring` 后端 + `webpki-roots`）TLS 连接器，杜绝无默认 CryptoProvider 运行时崩溃。
 //! - 单帧硬限 64 KiB（超长载荷按 RFC 6455 自动分片发送）并叠加 `LimitedStream` 读限额，根除 14 字节帧头触发 36 MiB 堆分配的攻击。
 
+use std::io;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
-use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::stream::{FuturesUnordered, SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::CertificateDer;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::{Mutex, watch};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::Error as WsError;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::Data;
-use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
-use crate::shared::{LimitedStream, MAX_WS_FRAME_BYTES, configure_tcp_keepalive, send_fragmented};
+use crate::shared::{LimitedStream, WS_WRITE_TIMEOUT, configure_tcp_keepalive, send_fragmented};
 use crate::traits::{Channel, TransportError};
 
 /// 握手与鉴权完成前的底层读入字节上限（足敷 TLS 证书链 + HTTP 升级 + Noise XX + Hello）。
 pub(crate) const PRE_AUTH_READ_LIMIT: usize = 64 * 1024;
-pub(crate) const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DIAL_STAGGER: Duration = Duration::from_millis(250);
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 客户端和中继测试服务端使用相同的 TLS 后端，不修改进程全局配置。
@@ -64,8 +68,44 @@ pub(crate) fn default_tls_client_config() -> Result<Arc<rustls::ClientConfig>, T
     }
 }
 
-pub(crate) type ClientSocket = WebSocketStream<MaybeTlsStream<LimitedStream<TcpStream>>>;
-pub(crate) type ServerSocket = WebSocketStream<LimitedStream<TcpStream>>;
+type ClientSocket = WebSocketStream<MaybeTlsStream<LimitedStream<TcpStream>>>;
+
+/// 保留 DNS 首选地址族和族内顺序；失败立即补位，慢连接则错峰并发。胜出后其余拨号随集合释放。
+async fn race_addresses<T, F>(
+    addresses: impl Iterator<Item = SocketAddr>,
+    mut connect: impl FnMut(SocketAddr) -> F,
+) -> io::Result<T>
+where
+    F: Future<Output = io::Result<T>>,
+{
+    let mut addresses = addresses.peekable();
+    let v6_first = addresses.peek().is_some_and(SocketAddr::is_ipv6);
+    let (primary, fallback): (Vec<_>, Vec<_>) = addresses.partition(|a| a.is_ipv6() == v6_first);
+    let mut candidates = (0..primary.len().max(fallback.len()))
+        .flat_map(move |i| [primary.get(i).copied(), fallback.get(i).copied()])
+        .flatten()
+        .peekable();
+    let first = candidates
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS 未返回可用地址"))?;
+    let mut pending = FuturesUnordered::new();
+    pending.push(connect(first));
+    loop {
+        let next_dial = Instant::now() + DIAL_STAGGER;
+        tokio::select! {
+            biased;
+            Some(result) = pending.next() => match result {
+                Ok(stream) => return Ok(stream),
+                Err(err) if pending.is_empty() && candidates.peek().is_none() => return Err(err),
+                Err(_) => {}
+            },
+            _ = sleep_until(next_dial), if candidates.peek().is_some() => {}
+        }
+        if let Some(addr) = candidates.next() {
+            pending.push(connect(addr));
+        }
+    }
+}
 
 /// 带超时、协议头预校验、解析后回环复验、显式 `rustls` 连接器与握手期读限额的客户端 WebSocket 拨号。
 pub(crate) async fn connect_client_ws<R>(
@@ -101,10 +141,15 @@ where
         host
     };
 
-    let tcp = tokio::time::timeout(WS_CONNECT_TIMEOUT, TcpStream::connect((connect_host, port)))
-        .await
-        .map_err(|_| TransportError::Connect(format!("{display_target}: TCP 连接超时")))?
-        .map_err(|err| TransportError::Connect(format!("{display_target}: {err}")))?;
+    // DNS、所有 TCP 尝试和 TLS/HTTP 升级共用一个截止时间。请求保留原域名用于 SNI 与 Host。
+    let deadline = Instant::now() + WS_CONNECT_TIMEOUT;
+    let tcp = timeout_at(deadline, async {
+        let addresses = lookup_host((connect_host, port)).await?;
+        race_addresses(addresses, TcpStream::connect).await
+    })
+    .await
+    .map_err(|_| TransportError::Connect(format!("{display_target}: DNS 解析或 TCP 连接超时")))?
+    .map_err(|err| TransportError::Connect(format!("{display_target}: {err}")))?;
     if scheme == "ws" && require_loopback_if_plain {
         let peer_ip = tcp
             .peer_addr()
@@ -129,8 +174,8 @@ where
         Some(Connector::Plain)
     };
 
-    let (socket, _) = tokio::time::timeout(
-        WS_CONNECT_TIMEOUT,
+    let (socket, _) = timeout_at(
+        deadline,
         tokio_tungstenite::client_async_tls_with_config(req, limited, Some(config), connector),
     )
     .await
@@ -140,139 +185,59 @@ where
     Ok((socket, budget))
 }
 
-enum WsWriter {
-    Client(SplitSink<ClientSocket, Message>),
-    Server(SplitSink<ServerSocket, Message>),
-}
-
-enum WsReader {
-    Client(SplitStream<ClientSocket>),
-    Server(SplitStream<ServerSocket>),
-}
-
-impl WsWriter {
-    async fn send(&mut self, message: Message) -> Result<(), WsError> {
-        match self {
-            Self::Client(sink) => sink.send(message).await,
-            Self::Server(sink) => sink.send(message).await,
-        }
-    }
-
-    async fn flush(&mut self) -> Result<(), WsError> {
-        match self {
-            Self::Client(sink) => sink.flush().await,
-            Self::Server(sink) => sink.flush().await,
-        }
-    }
-
-    /// 按 `MAX_WS_FRAME_BYTES` 发送完整二进制消息（超过 64 KiB 自动拆成标准 RFC 6455 续传帧）。
-    async fn send_binary_fragmented(&mut self, payload: Vec<u8>) -> Result<(), WsError> {
-        if payload.len() <= MAX_WS_FRAME_BYTES {
-            return self.send(Message::binary(payload)).await;
-        }
-        let bytes = Bytes::from(payload);
-        match self {
-            Self::Client(sink) => send_fragmented(sink, bytes, Data::Binary).await,
-            Self::Server(sink) => send_fragmented(sink, bytes, Data::Binary).await,
-        }
-    }
-}
-
-impl WsReader {
-    async fn next(&mut self) -> Option<Result<Message, WsError>> {
-        match self {
-            Self::Client(stream) => stream.next().await,
-            Self::Server(stream) => stream.next().await,
-        }
-    }
-}
-
 type UnlockCallback = Box<dyn Fn() -> BoxFuture<'static, Result<(), TransportError>> + Send + Sync>;
 
-pub(crate) struct WsChannel {
-    writer: Mutex<WsWriter>,
-    reader: Mutex<WsReader>,
+pub(crate) struct WsChannel<S> {
+    writer: Mutex<SplitSink<WebSocketStream<S>, Message>>,
+    reader: Mutex<SplitStream<WebSocketStream<S>>>,
     peer: String,
     closed_tx: watch::Sender<bool>,
-    read_budget: Option<Arc<AtomicUsize>>,
+    read_budget: Arc<AtomicUsize>,
     on_unlock: Option<UnlockCallback>,
 }
 
-impl WsChannel {
-    pub(crate) fn from_client(
-        socket: ClientSocket,
+impl<S: AsyncRead + AsyncWrite + Unpin> WsChannel<S> {
+    pub(crate) fn new(
+        socket: WebSocketStream<S>,
         peer: String,
         read_budget: Arc<AtomicUsize>,
-    ) -> Self {
-        let (sink, stream) = futures_util::StreamExt::split(socket);
-        Self::from_halves(
-            WsWriter::Client(sink),
-            WsReader::Client(stream),
-            peer,
-            Some(read_budget),
-            None,
-        )
-    }
-
-    pub(crate) fn from_client_with_unlock(
-        socket: ClientSocket,
-        peer: String,
-        read_budget: Arc<AtomicUsize>,
-        on_unlock: UnlockCallback,
-    ) -> Self {
-        let (sink, stream) = futures_util::StreamExt::split(socket);
-        Self::from_halves(
-            WsWriter::Client(sink),
-            WsReader::Client(stream),
-            peer,
-            Some(read_budget),
-            Some(on_unlock),
-        )
-    }
-
-    pub(crate) fn from_server_with_unlock(
-        socket: ServerSocket,
-        peer: String,
-        read_budget: Arc<AtomicUsize>,
-        on_unlock: Arc<dyn Fn() + Send + Sync>,
-    ) -> Self {
-        let (sink, stream) = futures_util::StreamExt::split(socket);
-        Self::from_halves(
-            WsWriter::Server(sink),
-            WsReader::Server(stream),
-            peer,
-            Some(read_budget),
-            Some(Box::new(move || {
-                on_unlock();
-                Box::pin(std::future::ready(Ok(())))
-            })),
-        )
-    }
-
-    fn from_halves(
-        writer: WsWriter,
-        reader: WsReader,
-        peer: String,
-        read_budget: Option<Arc<AtomicUsize>>,
         on_unlock: Option<UnlockCallback>,
     ) -> Self {
-        let (closed_tx, _) = watch::channel(false);
+        let (writer, reader) = socket.split();
         Self {
             writer: Mutex::new(writer),
             reader: Mutex::new(reader),
             peer,
-            closed_tx,
+            closed_tx: watch::Sender::new(false),
             read_budget,
             on_unlock,
         }
     }
 
-    fn is_closed(&self) -> bool {
-        *self.closed_tx.borrow()
+    fn mark_closed(&self) -> bool {
+        self.closed_tx.send_replace(true)
     }
 
-    fn mark_closed(&self) {
-        let _ = self.closed_tx.send(true);
+    /// 被动关闭时协议栈已将回执排队；主动关闭才发起新握手。等锁和刷出共用收尾预算。
+    async fn finish_close(&self, passive: bool) -> Result<(), TransportError> {
+        if self.mark_closed() && !passive {
+            return Ok(());
+        }
+        let result = timeout(WS_CLOSE_TIMEOUT, async {
+            let mut writer = self.writer.lock().await;
+            if passive {
+                writer.flush().await
+            } else {
+                writer.close().await
+            }
+        })
+        .await;
+        match result {
+            Ok(Err(WsError::ConnectionClosed | WsError::AlreadyClosed)) | Ok(Ok(())) | Err(_) => {
+                Ok(())
+            }
+            Ok(Err(err)) => Err(map_ws(err)),
+        }
     }
 }
 
@@ -284,53 +249,37 @@ struct SendDropGuard<'a> {
 impl Drop for SendDropGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.closed_tx.send(true);
+            self.closed_tx.send_replace(true);
         }
     }
 }
 
 #[async_trait]
-impl Channel for WsChannel {
+impl<S: AsyncRead + AsyncWrite + Send + Unpin> Channel for WsChannel<S> {
     async fn send(&self, payload: Vec<u8>) -> Result<(), TransportError> {
-        if self.is_closed() {
+        let mut closed_rx = self.closed_tx.subscribe();
+        if *closed_rx.borrow() {
             return Err(TransportError::Closed);
         }
-        // 在等写锁与分片发送全过程挂起守卫：任一阶段被上层取消/丢弃均立刻触发 closed_tx 唤醒阻塞中的 recv()。
+        // 等锁、写错或取消都不能继续复用可能只写了一部分的通道。
         let mut guard = SendDropGuard {
             closed_tx: &self.closed_tx,
             armed: true,
         };
-        let mut writer = tokio::time::timeout(WS_WRITE_TIMEOUT, self.writer.lock())
-            .await
-            .map_err(|_| {
-                self.mark_closed();
-                TransportError::Io("等待 WebSocket 写锁超时".into())
-            })?;
-        if self.is_closed() {
-            return Err(TransportError::Closed);
+        tokio::select! {
+            biased;
+            _ = closed_rx.changed() => return Err(TransportError::Closed),
+            result = async {
+                let mut writer = timeout(WS_WRITE_TIMEOUT, self.writer.lock()).await
+                    .map_err(|_| TransportError::Io("等待 WebSocket 写锁超时".into()))?;
+                send_fragmented(&mut *writer, payload.into(), Data::Binary).await.map_err(map_ws)
+            } => result?,
         }
-        let res =
-            tokio::time::timeout(WS_WRITE_TIMEOUT, writer.send_binary_fragmented(payload)).await;
-        match res {
-            Ok(Ok(())) => {
-                guard.armed = false;
-                Ok(())
-            }
-            Ok(Err(err)) => {
-                self.mark_closed();
-                Err(map_ws(err))
-            }
-            Err(_) => {
-                self.mark_closed();
-                Err(TransportError::Io("WebSocket 发送超时".into()))
-            }
-        }
+        guard.armed = false;
+        Ok(())
     }
 
     async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
-        if self.is_closed() {
-            return Err(TransportError::Closed);
-        }
         let mut closed_rx = self.closed_tx.subscribe();
         let mut reader = self.reader.lock().await;
         loop {
@@ -343,11 +292,7 @@ impl Channel for WsChannel {
                 item = reader.next() => item,
             };
             match item {
-                None => {
-                    self.mark_closed();
-                    return Ok(None);
-                }
-                Some(Err(WsError::ConnectionClosed)) => {
+                None | Some(Err(WsError::ConnectionClosed)) => {
                     self.mark_closed();
                     return Ok(None);
                 }
@@ -359,7 +304,7 @@ impl Channel for WsChannel {
                     // 若 send 正在持锁发送大帧，其内部 flush 会一并刷出 tungstenite 自动排队的 Pong，
                     // 不必在 2s 抢锁失败时误杀健康大帧传输；仅在写锁空闲时主动限时刷出。
                     if let Ok(mut writer) = self.writer.try_lock() {
-                        match tokio::time::timeout(WS_WRITE_TIMEOUT, writer.flush()).await {
+                        match timeout(WS_WRITE_TIMEOUT, writer.flush()).await {
                             Ok(Ok(())) => {}
                             Ok(Err(err)) => {
                                 self.mark_closed();
@@ -374,7 +319,7 @@ impl Channel for WsChannel {
                 }
                 Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
                 Some(Ok(Message::Close(_))) => {
-                    self.mark_closed();
+                    self.finish_close(true).await?;
                     return Ok(None);
                 }
                 Some(Ok(Message::Text(text))) => return Ok(Some(text.as_bytes().to_vec())),
@@ -384,18 +329,7 @@ impl Channel for WsChannel {
     }
 
     async fn close(&self) -> Result<(), TransportError> {
-        if self.closed_tx.send_replace(true) {
-            return Ok(());
-        }
-        let Ok(mut writer) = tokio::time::timeout(WS_CLOSE_TIMEOUT, self.writer.lock()).await
-        else {
-            return Ok(());
-        };
-        match tokio::time::timeout(WS_CLOSE_TIMEOUT, writer.send(Message::Close(None))).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(WsError::ConnectionClosed | WsError::AlreadyClosed)) | Err(_) => Ok(()),
-            Ok(Err(err)) => Err(map_ws(err)),
-        }
+        self.finish_close(false).await
     }
 
     fn peer_label(&self) -> String {
@@ -406,9 +340,7 @@ impl Channel for WsChannel {
         if let Some(cb) = &self.on_unlock {
             cb().await?;
         }
-        if let Some(budget) = &self.read_budget {
-            budget.store(usize::MAX, Ordering::Release);
-        }
+        self.read_budget.store(usize::MAX, Ordering::Release);
         Ok(())
     }
 }
@@ -417,5 +349,113 @@ fn map_ws(err: WsError) -> TransportError {
     match err {
         WsError::ConnectionClosed | WsError::AlreadyClosed => TransportError::Closed,
         other => TransportError::Io(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use tokio::io::DuplexStream;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test]
+    async fn stalled_ipv6_races_ipv4_and_loser_is_cancelled() {
+        let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 1));
+        let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 2));
+        let other_v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 3));
+        let mut attempts = Vec::new();
+        let pending = Arc::new(());
+        let start = Instant::now();
+        let race = race_addresses([v6, other_v6, v4].into_iter(), |addr| {
+            attempts.push(addr);
+            let token = Arc::clone(&pending);
+            async move {
+                if addr.is_ipv6() {
+                    std::future::pending::<()>().await;
+                }
+                drop(token);
+                Ok(addr)
+            }
+        });
+        let winner = timeout(Duration::from_secs(2), race)
+            .await
+            .expect("IPv4 未及时补位")
+            .expect("拨号");
+        assert_eq!(winner, v4);
+        assert!(start.elapsed() >= DIAL_STAGGER);
+        assert_eq!(attempts, [v6, v4]);
+        assert_eq!(Arc::strong_count(&pending), 1, "慢拨号未被取消");
+    }
+
+    #[tokio::test]
+    async fn immediate_failure_interleaves_families_without_waiting() {
+        let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+        let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 2));
+        let other_v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 3));
+        let mut attempts = Vec::new();
+        let race = race_addresses([v4, other_v4, v6].into_iter(), |addr| {
+            attempts.push(addr);
+            std::future::ready(Err::<(), _>(io::Error::from(
+                io::ErrorKind::ConnectionRefused,
+            )))
+        });
+        assert!(matches!(
+            futures_util::poll!(Box::pin(race)),
+            std::task::Poll::Ready(Err(_))
+        ));
+        assert_eq!(attempts, [v4, v6, other_v4]);
+    }
+
+    async fn pair() -> (WsChannel<DuplexStream>, WebSocketStream<DuplexStream>) {
+        let (local, peer) = tokio::io::duplex(256);
+        let ws = WebSocketStream::from_raw_socket(local, Role::Server, None).await;
+        let peer = WebSocketStream::from_raw_socket(peer, Role::Client, None).await;
+        (
+            WsChannel::new(
+                ws,
+                "测试".into(),
+                Arc::new(AtomicUsize::new(usize::MAX)),
+                None,
+            ),
+            peer,
+        )
+    }
+
+    #[tokio::test]
+    async fn passive_close_flushes_reply_and_stays_closed() {
+        let (channel, mut peer) = pair().await;
+        peer.close(None).await.expect("对端关闭");
+        assert_eq!(channel.recv().await.expect("接收关闭"), None);
+        let reply = timeout(Duration::from_secs(1), peer.next())
+            .await
+            .expect("未刷出回执");
+        assert!(matches!(reply, Some(Ok(Message::Close(_)))));
+        assert!(matches!(channel.recv().await, Err(TransportError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn active_close_persists_without_receivers_and_sends_close() {
+        let (channel, mut peer) = pair().await;
+        channel.close().await.expect("主动关闭");
+        assert!(*channel.closed_tx.borrow());
+        let close = timeout(Duration::from_secs(1), peer.next())
+            .await
+            .expect("未发送关闭帧");
+        assert!(matches!(close, Some(Ok(Message::Close(_)))));
+        assert!(matches!(
+            channel.send(vec![1]).await,
+            Err(TransportError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_write_stays_closed_without_subscribers() {
+        let (channel, _peer) = pair().await;
+        let mut send = channel.send(vec![7; 4096]);
+        assert!(futures_util::poll!(&mut send).is_pending());
+        drop(send);
+        assert!(*channel.closed_tx.borrow());
+        assert!(matches!(channel.recv().await, Err(TransportError::Closed)));
     }
 }

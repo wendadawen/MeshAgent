@@ -7,8 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mesh_protocol::{
-    ApprovalRequest, ImageAttachment, ProviderKind, QuestionRequest, QueuedMessage, Session,
-    SessionStatus, TurnKind,
+    ApprovalRequest, ProviderKind, QuestionRequest, QueuedMessage, Session, SessionStatus, TurnKind,
 };
 use mesh_providers::{DriverSession, ProviderError, SessionLaunchSpec};
 use tokio::sync::Mutex;
@@ -16,7 +15,11 @@ use tokio::sync::Mutex;
 use crate::sessions::SessionError;
 use crate::sessions::engine::{Engine, now_ms};
 use crate::sessions::pump;
+use crate::sessions::queue_state::QueueGate;
 use crate::sessions::telemetry::ActiveTurn;
+
+/// 冷启动窗口内会话参数被改动时，重新拉起驱动的最大重试次数。
+const MAX_LAUNCH_RETRIES: usize = 2;
 
 pub(super) type SessionSnapshot = (u64, Session);
 /// 已从 `LiveState` 摘除、待回收的旧驱动，以及需要对外广播的 `process_alive=false` 快照。
@@ -38,16 +41,14 @@ pub(super) struct LiveState {
     session_rev: u64,
     pub driver: Option<Arc<dyn DriverSession>>,
     pub queue: VecDeque<QueuedMessage>,
-    /// 系统唤醒专用队列：不混入用户排队消息胶囊、出队保持 `TurnKind::System`，且不受手动打断 `hold_queue` 搁置。
+    /// 系统唤醒专用队列：不混入用户排队消息胶囊、出队保持 `TurnKind::System`，且不受用户队列闸门搁置。
     pub system_queue: VecDeque<String>,
-    /// 忙时提升的单条排队消息，当前轮次收尾后优先启动。
-    pub promoted_next: Option<QueuedMessage>,
     pub pending: Vec<ApprovalRequest>,
     pub pending_questions: Vec<QuestionRequest>,
     /// 当前回合的全部运行期状态；结束或回滚时整体 `take()` / 置空，不会残留零散字段。
     pub current_turn: Option<ActiveTurn>,
-    /// 手动打断后持续搁置，直到主动发送、提升或清空用户队列。
-    pub hold_queue: bool,
+    /// 用户队列闸门：手动打断后搁置，忙时提升后优先启动队首。
+    pub gate: QueueGate,
     pub(super) driver_gen: u64,
     /// 最近一次活跃时间（用于空闲超时休眠热进程）。
     pub last_activity: Instant,
@@ -180,13 +181,9 @@ impl LiveState {
 
     /// 驱动当前是否处于可安全休眠卸载的空闲态（无运行中回合、无待处理审批/提问、无活跃排队或系统队列）。
     pub(super) fn can_detach_driver(&self) -> bool {
-        let active_queue = ((!self.queue.is_empty() && !self.hold_queue)
-            || self.promoted_next.is_some()
-            || !self.system_queue.is_empty())
-            && !self.session.archived;
         !is_busy(self.session.status)
             && self.current_turn.is_none()
-            && !active_queue
+            && (self.session.archived || !self.has_pending_work())
             && self.pending.is_empty()
             && self.pending_questions.is_empty()
     }
@@ -198,21 +195,8 @@ impl LiveState {
             && self.current_turn.is_none()
             && self.queue.is_empty()
             && self.system_queue.is_empty()
-            && self.promoted_next.is_none()
             && self.pending.is_empty()
             && self.pending_questions.is_empty()
-    }
-
-    /// 按消息 ID 从用户排队中移除并返回该条目。
-    pub(super) fn take_queued(&mut self, queue_id: &str) -> Result<QueuedMessage, SessionError> {
-        let pos = self
-            .queue
-            .iter()
-            .position(|item| item.id == queue_id)
-            .ok_or_else(|| SessionError::NotFound(queue_id.to_owned()))?;
-        self.queue
-            .remove(pos)
-            .ok_or_else(|| SessionError::NotFound(queue_id.to_owned()))
     }
 
     fn driver_matches_config(&self, auto_compact: &Option<String>) -> bool {
@@ -261,11 +245,10 @@ impl LiveSession {
                 driver: None,
                 queue: VecDeque::new(),
                 system_queue: VecDeque::new(),
-                promoted_next: None,
                 pending: Vec::new(),
                 pending_questions: Vec::new(),
                 current_turn: None,
-                hold_queue: false,
+                gate: QueueGate::Open,
                 driver_gen: 0,
                 last_activity: Instant::now(),
                 last_active_at,
@@ -304,142 +287,151 @@ impl LiveSession {
     }
 
     /// 懒加载或按 `external_id` 恢复底层驱动，并只启动一路事件泵（由 `driver_init` 互斥，不要求持有 `self.action`）。
+    /// 冷启动窗口内用户切换模型/权限会让本次拉起作废：基于最新会话快照有界重试，而不是让刚发出的消息失败。
     pub(super) fn ensure_driver<'a>(
         self: &'a Arc<Self>,
         engine: &'a Engine,
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
         Box::pin(async move {
-            let _init = self.driver_init.lock().await;
-            if engine.is_shutting_down() {
-                return Err(SessionError::Provider(
-                    "Hub 正在停机，已拒绝启动新进程".into(),
-                ));
-            }
-            let session = self.inner.lock().await.session.clone();
-            let auto_compact = engine.resolved_auto_compact(&session).await;
-            let (taken, start_gen) = {
-                let mut state = self.inner.lock().await;
-                if state.session.archived {
-                    return Err(SessionError::Archived);
-                }
-                // 冷启动回合尚未投递给驱动，旧脏驱动不算在用，必须允许就地退役重建。
-                let in_use = !state.cold_launching()
-                    && (is_busy(state.session.status)
-                        || !state.pending.is_empty()
-                        || !state.pending_questions.is_empty());
-                if state.driver_matches_config(&auto_compact) || (state.driver.is_some() && in_use)
-                {
+            for _ in 0..=MAX_LAUNCH_RETRIES {
+                // 已归档或停机会在每轮开头照常报错，不会被重试吞掉。
+                if self.ensure_driver_once(engine).await? {
                     return Ok(());
                 }
-                state.mcp_dirty = false;
-                let taken = if state.driver.is_some() {
-                    state.take_driver()
-                } else {
-                    (None, None)
-                };
-                (taken, state.driver_gen)
-            };
-            // 摘除后立即退役并持久化 `process_alive=false` 快照，后续任一早期失败都不会丢失。
-            self.retire_and_persist(engine, taken, false).await;
-            let provider = engine.providers.get(session.provider).ok_or_else(|| {
-                SessionError::Provider(format!("未注册厂商: {}", session.provider.as_str()))
-            })?;
-            let cwd = engine.resolve_working_dir(&session).await?;
-            let mut mcp_servers = engine
-                .store
-                .list_external_mcps()
-                .await
-                .map_err(|err| SessionError::Storage(err.to_string()))?;
-            if let Some(provider) = engine.extra_mcps.read().await.as_ref() {
-                let extra = provider(&session, &cwd, engine.browser_mcp_enabled());
-                if !extra.is_empty() {
-                    let reserved: std::collections::HashSet<String> = extra
-                        .iter()
-                        .map(|s| s.name.trim().to_ascii_lowercase())
-                        .collect();
-                    mcp_servers.retain(|s| !reserved.contains(&s.name.trim().to_ascii_lowercase()));
-                    mcp_servers.extend(extra);
-                }
             }
-            let system_prompt = Some(crate::sessions::prompt::build_system_prompt(
-                &session,
-                &mcp_servers,
-            ));
-            let spec = SessionLaunchSpec {
-                cwd,
-                model: session.model.clone(),
-                effort: session.effort.clone(),
-                fast: session.fast,
-                thinking: session.thinking,
-                context_tier: session.context_tier.clone(),
-                permission: session.permission,
-                external_id: session.external_id.clone(),
-                mcp_servers,
-                auto_compact: auto_compact.clone(),
-                system_prompt,
-            };
-            let (boxed, mut rx) = match provider.open(spec).await {
-                Ok(pair) => pair,
-                Err(err) => return Err(provider_err(err)),
-            };
-            let driver: Arc<dyn DriverSession> = Arc::from(boxed);
-            if session.external_id.is_some() {
-                // 先预热确认原生线程可恢复，并应用启动阶段事件（如底层 SessionReset）。
-                if let Err(err) = driver.warm_up().await {
-                    stop_driver(driver).await;
-                    return Err(provider_err(err));
-                }
-                if launch_obsolete(&*self.inner.lock().await, &session, start_gen) {
-                    stop_driver(driver).await;
-                    return Err(SessionError::Provider(
-                        "会话状态已变更，已取消旧驱动启动".into(),
-                    ));
-                }
-                if let Err(err) = pump::apply_startup_events(engine, self, &mut rx).await {
-                    stop_driver(driver).await;
-                    return Err(err);
-                }
-            }
-            let alive_now = driver.process_status().await.alive;
-            let now = now_ms();
-            let (generation, session_to_emit) = {
-                let mut state = self.inner.lock().await;
-                if engine.is_shutting_down() || launch_obsolete(&state, &session, start_gen) {
-                    drop(state);
-                    stop_driver(driver).await;
-                    return Err(SessionError::Provider(
-                        "会话状态已变更，已取消启动新进程".into(),
-                    ));
-                }
-                if state.driver.is_some() {
-                    drop(state);
-                    stop_driver(driver).await;
-                    return Ok(());
-                }
-                state.driver_gen = state.driver_gen.saturating_add(1);
-                let generation = state.driver_gen;
-                state.driver = Some(Arc::clone(&driver));
-                state.applied_auto_compact = auto_compact;
-                state.mark_active(now);
-                let emit = if alive_now && !state.session.process_alive {
-                    state.session.process_alive = true;
-                    state.driver_started_at = Some(now);
-                    Some(state.snapshot())
-                } else {
-                    None
-                };
-                (generation, emit)
-            };
-            if let Some((rev, session)) = session_to_emit {
-                let _ = self.persist_snapshot(engine, rev, &session, None).await;
-            }
-            let engine = engine.clone();
-            let live = Arc::clone(self);
-            tokio::spawn(async move {
-                pump::run_pump(rx, engine, live, generation).await;
-            });
-            Ok(())
+            Err(SessionError::Provider(
+                "会话参数持续变更，已取消启动新进程".into(),
+            ))
         })
+    }
+
+    /// 单次拉起尝试：`Ok(true)` 表示驱动已就绪，`Ok(false)` 表示期间会话参数变更、本次拉起已作废需重试。
+    async fn ensure_driver_once(self: &Arc<Self>, engine: &Engine) -> Result<bool, SessionError> {
+        let _init = self.driver_init.lock().await;
+        if engine.is_shutting_down() {
+            return Err(SessionError::Provider(
+                "Hub 正在停机，已拒绝启动新进程".into(),
+            ));
+        }
+        let session = self.inner.lock().await.session.clone();
+        let auto_compact = engine.resolved_auto_compact(&session).await;
+        let (taken, start_gen) = {
+            let mut state = self.inner.lock().await;
+            if state.session.archived {
+                return Err(SessionError::Archived);
+            }
+            // 冷启动回合尚未投递给驱动，旧脏驱动不算在用，必须允许就地退役重建。
+            let in_use = !state.cold_launching()
+                && (is_busy(state.session.status)
+                    || !state.pending.is_empty()
+                    || !state.pending_questions.is_empty());
+            if state.driver_matches_config(&auto_compact) || (state.driver.is_some() && in_use) {
+                return Ok(true);
+            }
+            state.mcp_dirty = false;
+            let taken = if state.driver.is_some() {
+                state.take_driver()
+            } else {
+                (None, None)
+            };
+            (taken, state.driver_gen)
+        };
+        // 摘除后立即退役并持久化 `process_alive=false` 快照，后续任一早期失败都不会丢失。
+        self.retire_and_persist(engine, taken, false).await;
+        let provider = engine.providers.get(session.provider).ok_or_else(|| {
+            SessionError::Provider(format!("未注册厂商: {}", session.provider.as_str()))
+        })?;
+        let cwd = engine.resolve_working_dir(&session).await?;
+        let mut mcp_servers = engine
+            .store
+            .list_external_mcps()
+            .await
+            .map_err(|err| SessionError::Storage(err.to_string()))?;
+        if let Some(provider) = engine.extra_mcps.read().await.as_ref() {
+            let extra = provider(&session, &cwd, engine.browser_mcp_enabled());
+            if !extra.is_empty() {
+                let reserved: std::collections::HashSet<String> = extra
+                    .iter()
+                    .map(|s| s.name.trim().to_ascii_lowercase())
+                    .collect();
+                mcp_servers.retain(|s| !reserved.contains(&s.name.trim().to_ascii_lowercase()));
+                mcp_servers.extend(extra);
+            }
+        }
+        let system_prompt = Some(crate::sessions::prompt::build_system_prompt(
+            &session,
+            &mcp_servers,
+        ));
+        let spec = SessionLaunchSpec {
+            cwd,
+            model: session.model.clone(),
+            effort: session.effort.clone(),
+            fast: session.fast,
+            thinking: session.thinking,
+            context_tier: session.context_tier.clone(),
+            permission: session.permission,
+            external_id: session.external_id.clone(),
+            mcp_servers,
+            auto_compact: auto_compact.clone(),
+            system_prompt,
+        };
+        let (boxed, mut rx) = match provider.open(spec).await {
+            Ok(pair) => pair,
+            Err(err) => return Err(provider_err(err)),
+        };
+        let driver: Arc<dyn DriverSession> = Arc::from(boxed);
+        if session.external_id.is_some() {
+            // 先预热确认原生线程可恢复，并应用启动阶段事件（如底层 SessionReset）。
+            if let Err(err) = driver.warm_up().await {
+                stop_driver(driver).await;
+                return Err(provider_err(err));
+            }
+            if launch_obsolete(&*self.inner.lock().await, &session, start_gen) {
+                stop_driver(driver).await;
+                return Ok(false);
+            }
+            if let Err(err) = pump::apply_startup_events(engine, self, &mut rx).await {
+                stop_driver(driver).await;
+                return Err(err);
+            }
+        }
+        let alive_now = driver.process_status().await.alive;
+        let now = now_ms();
+        let (generation, session_to_emit) = {
+            let mut state = self.inner.lock().await;
+            if engine.is_shutting_down() || launch_obsolete(&state, &session, start_gen) {
+                drop(state);
+                stop_driver(driver).await;
+                return Ok(false);
+            }
+            if state.driver.is_some() {
+                drop(state);
+                stop_driver(driver).await;
+                return Ok(true);
+            }
+            state.driver_gen = state.driver_gen.saturating_add(1);
+            let generation = state.driver_gen;
+            state.driver = Some(Arc::clone(&driver));
+            state.applied_auto_compact = auto_compact;
+            state.mark_active(now);
+            let emit = if alive_now && !state.session.process_alive {
+                state.session.process_alive = true;
+                state.driver_started_at = Some(now);
+                Some(state.snapshot())
+            } else {
+                None
+            };
+            (generation, emit)
+        };
+        if let Some((rev, session)) = session_to_emit {
+            let _ = self.persist_snapshot(engine, rev, &session, None).await;
+        }
+        let engine = engine.clone();
+        let live = Arc::clone(self);
+        tokio::spawn(async move {
+            pump::run_pump(rx, engine, live, generation).await;
+        });
+        Ok(true)
     }
 
     pub(super) async fn touch(&self) {
@@ -514,27 +506,6 @@ fn launch_obsolete(state: &LiveState, expected: &Session, start_gen: u64) -> boo
         || s.thinking != expected.thinking
         || s.context_tier != expected.context_tier
         || s.permission != expected.permission
-}
-
-pub(super) fn queue_snapshot(queue: &VecDeque<QueuedMessage>) -> Vec<QueuedMessage> {
-    // 队列广播与详情都只需要图片元数据；不克隆大图，原始数据留给出队或撤回。
-    queue
-        .iter()
-        .map(|msg| QueuedMessage {
-            id: msg.id.clone(),
-            text: msg.text.clone(),
-            queued_at: msg.queued_at,
-            images: msg
-                .images
-                .iter()
-                .map(|image| ImageAttachment {
-                    name: image.name.clone(),
-                    mime_type: image.mime_type.clone(),
-                    data_base64: String::new(),
-                })
-                .collect(),
-        })
-        .collect()
 }
 
 /// 所有摘除旧驱动入口的统一收尾：回收进程（`wait` 决定是否等待退出）并交还待广播的离线快照。

@@ -87,12 +87,14 @@ fn decode_public_key_rejects_curve25519_low_order_points() {
 #[tokio::test]
 async fn noise_xx_roundtrip_small_empty_and_large_multichunk() {
     let hub_kp = NoiseKeypair::generate().expect("hub kp");
-    let link_kp = NoiseKeypair::generate().expect("link kp");
     let hub_pub = hub_kp.public_base64();
     let (c_raw, s_raw) = mem_pair();
 
     let (client, server) = tokio::join!(
-        handshake_initiator(c_raw, &link_kp, Some(&hub_pub)),
+        handshake_pinned_initiator(
+            c_raw,
+            require_pinned_pub_key(Some(&hub_pub)).expect("校验公钥")
+        ),
         handshake_responder(s_raw, &hub_kp)
     );
     let client = client.expect("client handshake");
@@ -114,12 +116,14 @@ async fn noise_xx_roundtrip_small_empty_and_large_multichunk() {
 async fn wrong_expected_hub_pub_key_is_rejected() {
     let hub_kp = NoiseKeypair::generate().expect("hub kp");
     let fake_kp = NoiseKeypair::generate().expect("fake kp");
-    let link_kp = NoiseKeypair::generate().expect("link kp");
     let (c_raw, s_raw) = mem_pair();
 
     let fake_pub = fake_kp.public_base64();
     let (client, _server) = tokio::join!(
-        handshake_initiator(c_raw, &link_kp, Some(&fake_pub)),
+        handshake_pinned_initiator(
+            c_raw,
+            require_pinned_pub_key(Some(&fake_pub)).expect("校验公钥")
+        ),
         handshake_responder(s_raw, &hub_kp)
     );
     let err = client.err().expect("公钥不匹配必须拒绝连接");

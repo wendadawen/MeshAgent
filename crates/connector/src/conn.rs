@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use mesh_protocol::{Command, ErrorPayload, Reply};
 use mesh_transport::Dialer;
-use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubEvent};
 
@@ -19,6 +20,10 @@ use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubEvent};
 pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 /// 默认单次 RPC 请求超时时间。
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// 连接在稳态持续存活达到该时长后才复位重连退避，消除握手后秒断引发的 200ms 重连风暴。
+pub(crate) const MIN_HEALTHY_DURATION: Duration = Duration::from_secs(10);
+/// 拨号/握手阶段响应切网唤醒的最小重拨间隔，防止短时间网络抖动导致重拨活锁。
+pub(crate) const REWAKE_DEBOUNCE: Duration = Duration::from_millis(400);
 
 /// 客户端运行形态预设：将桌面端与移动端的心跳/超时策略收敛为单一抽象，避免向外暴露零散时序参数。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -40,6 +45,8 @@ pub(crate) struct ConnTiming {
     pub connect_wait: Duration,
     pub backoff_initial: Duration,
     pub backoff_max: Duration,
+    pub min_healthy_duration: Duration,
+    pub rewake_debounce: Duration,
 }
 
 impl ConnTiming {
@@ -65,6 +72,8 @@ impl Default for ConnTiming {
             connect_wait: Duration::from_secs(14),
             backoff_initial: Duration::from_millis(200),
             backoff_max: Duration::from_secs(5),
+            min_healthy_duration: MIN_HEALTHY_DURATION,
+            rewake_debounce: REWAKE_DEBOUNCE,
         }
     }
 }
@@ -83,7 +92,6 @@ pub(crate) struct ConnArgs {
     pub cursors: Arc<StdMutex<HashMap<String, (u64, bool)>>>,
     pub active_gens: Arc<StdMutex<HashMap<String, u64>>>,
     pub conn_gen: u64,
-    pub wake: Arc<Notify>,
     pub initial_seq: u64,
     pub initial_synced: bool,
     pub timing: ConnTiming,
@@ -91,6 +99,8 @@ pub(crate) struct ConnArgs {
 
 enum SessionEnd {
     Cancelled,
+    /// 拨号或握手期间收到切网/显式重连唤醒，立刻中止旧链路等待并重新拨号（不累加退避）。
+    Rewake,
     /// Hub 拒绝本连接（凭证失效、协议版本不一致等），不再重连。
     Rejected(ErrorPayload),
     /// 连接意外中断，退避后重连（原因只记日志）。
@@ -102,6 +112,10 @@ struct ConnMachine {
     state_tx: watch::Sender<(ConnectionState, u64)>,
     rpc_rx: mpsc::Receiver<PendingRpc>,
     cancel_rx: watch::Receiver<bool>,
+    /// 单调递增的显式唤醒代际接收端，替代易残留 permit 的 `Notify`。
+    wake_rx: watch::Receiver<u64>,
+    /// 最近一次在拨号/握手期因切网唤醒中止旧链路的时间戳，用于防抖合并短时间风暴。
+    last_rewake: Option<Instant>,
     /// 已确认的最大事件序号。首次握手前为 0，且 `synced == false`。
     last_seq: u64,
     /// 是否已经完成过一次 Welcome 或收到过事件。未同步时 Hello 不带 `since_seq`。
@@ -117,6 +131,7 @@ pub(crate) fn spawn_conn(
     state_tx: watch::Sender<(ConnectionState, u64)>,
     rpc_rx: mpsc::Receiver<PendingRpc>,
     cancel_rx: watch::Receiver<bool>,
+    wake_rx: watch::Receiver<u64>,
 ) -> JoinHandle<()> {
     let backoff = args.timing.backoff_initial;
     let last_seq = args.initial_seq;
@@ -127,6 +142,8 @@ pub(crate) fn spawn_conn(
             state_tx,
             rpc_rx,
             cancel_rx,
+            wake_rx,
+            last_rewake: None,
             last_seq,
             synced,
             attempt: 0,
@@ -149,6 +166,14 @@ impl ConnMachine {
             }
             match self.run_session().await {
                 SessionEnd::Cancelled => break,
+                SessionEnd::Rewake => {
+                    tracing::debug!(
+                        hub = %self.args.config.hub_id,
+                        "拨号或握手期间收到切网唤醒，立即中止旧链路并重新拨号"
+                    );
+                    self.fail_queued();
+                    self.last_rewake = Some(Instant::now());
+                }
                 SessionEnd::Rejected(error) => {
                     tracing::debug!(hub = %self.args.config.hub_id, %error, "Hub 拒绝连接，停止重连");
                     reason = Some(error);
@@ -225,7 +250,7 @@ impl ConnMachine {
                     }
                     None => return Err(()),
                 },
-                _ = self.args.wake.notified() => return Ok(()),
+                _ = wait_wake(&mut self.wake_rx) => return Ok(()),
                 _ = &mut sleep => return Ok(()),
             }
         }
@@ -237,6 +262,27 @@ async fn until_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
         return;
     }
     let _ = cancel_rx.wait_for(|flag| *flag).await;
+}
+
+/// 等待下一次单调代际唤醒；通道关闭时挂起，由取消信号负责退出。
+async fn wait_wake(wake_rx: &mut watch::Receiver<u64>) {
+    if wake_rx.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+    let _ = wake_rx.borrow_and_update();
+}
+
+/// 等待拨号/握手阶段的切网重拨唤醒：首次切网立即触发，防抖窗口内的连发唤醒合并至窗口到期后触发。
+async fn wait_rewake(wake_rx: &mut watch::Receiver<u64>, ready_at: Option<Instant>) {
+    if wake_rx.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+    if let Some(until) = ready_at
+        && Instant::now() < until
+    {
+        tokio::time::sleep_until(until).await;
+    }
+    let _ = wake_rx.borrow_and_update();
 }
 
 fn grow_backoff(current: Duration, max: Duration) -> Duration {

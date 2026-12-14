@@ -340,14 +340,27 @@ impl HubNotifyState {
         );
     }
 
+    /// 补齐与实时分支共享的前置状态维护：推进序号，并同步会话元数据、排队状态与请求解决标记。
+    pub(super) fn apply_state_event(&mut self, seq: u64, session_id: Option<&str>, event: &Event) {
+        self.last_seen_seq = seq;
+        match event {
+            Event::SessionUpdated { session } => self.record_session(session, Some(seq)),
+            Event::QueueUpdated { queue } => self.record_queue(session_id, !queue.is_empty()),
+            Event::ApprovalResolved { approval_id, .. } => {
+                self.mark_request_resolved(session_id, approval_id);
+            }
+            Event::QuestionResolved { question_id, .. } => {
+                self.mark_request_resolved(session_id, question_id);
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn track_catchup_event(&mut self, session_id: Option<&str>, event: &Event) {
         let sid = session_id.map(str::to_owned);
         match event {
             Event::ApprovalRequested { request } => {
                 self.record_catchup_request(session_id, &request.id, false, false);
-            }
-            Event::ApprovalResolved { approval_id, .. } => {
-                self.mark_request_resolved(session_id, approval_id);
             }
             Event::QuestionRequested { request } => {
                 let id = request.id.trim();
@@ -357,9 +370,6 @@ impl HubNotifyState {
                 if !request.awaiting_parent {
                     self.record_catchup_request(session_id, id, true, request.deferred);
                 }
-            }
-            Event::QuestionResolved { question_id, .. } => {
-                self.mark_request_resolved(session_id, question_id);
             }
             Event::RequestEscalated { request_id } => {
                 let id = request_id.trim();
@@ -388,9 +398,6 @@ impl HubNotifyState {
                             .retain(|(s, _)| s.as_deref() != Some(target));
                     }
                 }
-            }
-            Event::QueueUpdated { queue } => {
-                self.record_queue(session_id, !queue.is_empty());
             }
             _ => {}
         }
@@ -471,18 +478,6 @@ impl HubNotifyState {
         event: &Event,
     ) -> Option<NotificationPayload> {
         match event {
-            Event::QueueUpdated { queue } => {
-                self.record_queue(session_id, !queue.is_empty());
-                None
-            }
-            Event::ApprovalResolved { approval_id, .. } => {
-                self.mark_request_resolved(session_id, approval_id);
-                None
-            }
-            Event::QuestionResolved { question_id, .. } => {
-                self.mark_request_resolved(session_id, question_id);
-                None
-            }
             Event::TurnFinished {
                 turn_id,
                 ok,

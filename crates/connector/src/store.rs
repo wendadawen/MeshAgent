@@ -43,12 +43,7 @@ impl FileHubStore {
             .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))?;
         let mut hubs = self.read_locked(&mut cache)?;
         change(&mut hubs);
-        write_private(&self.path, &hubs)?;
-        *cache = Some(CachedHubs {
-            stamp: self.file_stamp(),
-            hubs,
-        });
-        Ok(())
+        self.commit_locked(&mut cache, hubs)
     }
 
     /// 两端共用一个更新入口，避免校验、口令脱敏和本机偏好写入出现差异。
@@ -57,20 +52,13 @@ impl FileHubStore {
         hub_id: &str,
         patch: HubNetworkPatch,
     ) -> Result<HubEntry, ErrorPayload> {
-        let relay =
-            match patch.relay_url.as_deref() {
-                Some(raw) => {
-                    let clean = mesh_transport::sanitize_relay_url_for_pairing(raw);
-                    Some(if clean.is_empty() {
-                        None
-                    } else {
-                        Some(mesh_transport::validate_relay_url(&clean).map_err(|e| {
-                            ErrorPayload::new(ErrorCode::InvalidInput, e.to_string())
-                        })?)
-                    })
-                }
-                None => None,
-            };
+        let relay = match patch.relay_url.as_deref() {
+            Some(raw) => Some(
+                normalize_relay_url(raw)
+                    .map_err(|e| ErrorPayload::new(ErrorCode::InvalidInput, e.to_string()))?,
+            ),
+            None => None,
+        };
         let hub = self
             .mutate_hub(hub_id, |hub| {
                 if let Some(mode) = patch.network_mode {
@@ -153,13 +141,22 @@ impl FileHubStore {
         let dirty = change(target);
         let updated = target.clone();
         if dirty {
-            write_private(&self.path, &hubs)?;
-            *cache = Some(CachedHubs {
-                stamp: self.file_stamp(),
-                hubs,
-            });
+            self.commit_locked(&mut cache, hubs)?;
         }
         Ok(Some(updated))
+    }
+
+    fn commit_locked(
+        &self,
+        cache: &mut Option<CachedHubs>,
+        hubs: Vec<HubConfig>,
+    ) -> Result<(), ConnectorError> {
+        write_private(&self.path, &hubs)?;
+        *cache = Some(CachedHubs {
+            stamp: self.file_stamp(),
+            hubs,
+        });
+        Ok(())
     }
 
     fn read_locked(
@@ -188,6 +185,17 @@ impl FileHubStore {
         });
         Ok(hubs)
     }
+}
+
+/// 清洗并校验中继地址：空串或仅空白视作清空配置，非空地址须通过传输层校验。
+pub(crate) fn normalize_relay_url(
+    raw: &str,
+) -> Result<Option<String>, mesh_transport::TransportError> {
+    let clean = mesh_transport::sanitize_relay_url_for_pairing(raw);
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    mesh_transport::validate_relay_url(&clean).map(Some)
 }
 
 fn upsert_hub(hubs: &mut Vec<HubConfig>, hub: HubConfig) {

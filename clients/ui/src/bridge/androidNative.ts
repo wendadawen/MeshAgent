@@ -1,6 +1,6 @@
 // Android 原生 WebView 桥接适配：仅由 `bridge/tauri.ts` 内部使用，界面层与状态层严禁直接感知。
 
-import type { BridgeEvent, SaveFileInput } from "./interface";
+import type { BridgeEvent, HubConnectionState, SaveFileInput } from "./interface";
 
 interface AndroidNativeInstaller {
   installLocalApk(filePath: string): string;
@@ -53,18 +53,27 @@ export function installAndroidLocalApk(filePath: string): string | null {
 
 export interface AndroidKeepAliveTracker {
   onEvent(event: BridgeEvent): void;
+  onState(hubId: string, connection: HubConnectionState): void;
   removeHub(hubId: string): void;
+  hasHub(hubId: string): boolean;
+  syncSnapshot(entries: ReadonlyArray<readonly [string, HubConnectionState]>): void;
 }
 
-/** 根据连接状态事件与主动断连/移除同步 Android 前台保活服务；仅当在线集合或展示文案真正变化时调用，避免每 20s 心跳重复拉起前台服务。 */
+/** 当前宿主是否提供 Android 前台保活控制能力。 */
+export function hasAndroidKeepAlive(): boolean {
+  const host = win().MeshAndroidHost;
+  return Boolean(host?.startKeepAlive && host?.stopKeepAlive);
+}
+
+/** 根据连接状态事件与主动断连/移除同步 Android 前台保活服务；取消对空表和 lastNotice 的停服短路抑制，避免 Activity 重建后留下僵尸前台服务。 */
 export function createAndroidKeepAliveTracker(): AndroidKeepAliveTracker {
   const connectedHubs = new Map<string, string>();
   let lastNotice: string | null = null;
-  const sync = () => {
+  const sync = (forceStop = false) => {
     const host = win().MeshAndroidHost;
     if (!host?.startKeepAlive || !host.stopKeepAlive) return;
     if (connectedHubs.size === 0) {
-      if (lastNotice !== null) {
+      if (forceStop || lastNotice !== null) {
         lastNotice = null;
         host.stopKeepAlive();
       }
@@ -77,21 +86,36 @@ export function createAndroidKeepAliveTracker(): AndroidKeepAliveTracker {
     lastNotice = text;
     host.startKeepAlive("MeshAgent", text);
   };
+  const onState = (hubId: string, connection: HubConnectionState) => {
+    if (connection.state === "connected") {
+      connectedHubs.set(hubId, connection.server.name);
+      sync();
+    } else if (connection.state === "disconnected") {
+      connectedHubs.delete(hubId);
+      sync(true);
+    }
+  };
   return {
     onEvent(event: BridgeEvent) {
       if (event.kind !== "state_changed") return;
-      if (event.connection.state === "connected") {
-        connectedHubs.set(event.hubId, event.connection.server.name);
-      } else if (event.connection.state === "disconnected") {
-        connectedHubs.delete(event.hubId);
-      } else {
-        return;
-      }
-      sync();
+      onState(event.hubId, event.connection);
     },
+    onState,
     removeHub(hubId: string) {
-      if (!connectedHubs.delete(hubId)) return;
-      sync();
+      connectedHubs.delete(hubId);
+      sync(true);
+    },
+    hasHub(hubId: string) {
+      return connectedHubs.has(hubId);
+    },
+    syncSnapshot(entries: ReadonlyArray<readonly [string, HubConnectionState]>) {
+      connectedHubs.clear();
+      for (const [hubId, connection] of entries) {
+        if (connection.state === "connected") {
+          connectedHubs.set(hubId, connection.server.name);
+        }
+      }
+      sync(true);
     },
   };
 }
@@ -111,21 +135,24 @@ export function registerAndroidBackHandler(handler: () => boolean): () => void {
   };
 }
 
-/** 统一监听前台恢复（标准页面可见性切换 + Android Activity onResume），短窗口去重避免双触发。 */
+/** 统一监听前台恢复与原生切网唤醒（visibilitychange 仅前台触发，mesh-host-resume 前后台均生效），短窗口去重避免双触发。 */
 export function registerHostResume(handler: () => void): () => void {
   let lastFired = 0;
-  const onVisible = () => {
-    if (document.visibilityState === "hidden") return;
+  const fire = () => {
     const now = Date.now();
     if (now - lastFired < 300) return;
     lastFired = now;
     handler();
   };
+  const onVisible = () => {
+    if (document.visibilityState === "hidden") return;
+    fire();
+  };
   document.addEventListener("visibilitychange", onVisible);
-  window.addEventListener("mesh-host-resume", onVisible);
+  window.addEventListener("mesh-host-resume", fire);
   return () => {
     document.removeEventListener("visibilitychange", onVisible);
-    window.removeEventListener("mesh-host-resume", onVisible);
+    window.removeEventListener("mesh-host-resume", fire);
   };
 }
 

@@ -8,7 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::lan::is_allowed_lan_ip;
+use crate::lan::is_allowed_lan_addr;
 
 /// MeshAgent 配对码统一前缀。
 pub const PAIRING_PREFIX: &str = "ma1-";
@@ -108,10 +108,7 @@ impl PairingPayload {
             let sock: SocketAddr = addr.parse().map_err(|_| {
                 PairingError::InvalidJson(format!("配对码包含非法局域网地址: {addr}"))
             })?;
-            if sock.port() == 0
-                || matches!(sock, SocketAddr::V6(v6) if v6.scope_id() != 0)
-                || !is_allowed_lan_ip(sock.ip())
-            {
+            if !is_allowed_lan_addr(sock) {
                 return Err(PairingError::InvalidJson(format!(
                     "配对码局域网地址不在允许范围: {addr}"
                 )));
@@ -154,6 +151,9 @@ mod tests {
             "8.8.8.8:80",
             "0.0.0.0:39771",
             "127.0.0.1:0",
+            "[::]:39771",
+            "[fd00::1%3]:39771",
+            "[::1]:0",
         ] {
             let mut bad = payload.clone();
             bad.lan_addrs = vec![bad_addr.into()];

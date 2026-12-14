@@ -1,62 +1,21 @@
 //! 桌面端与移动端共用的桥接契约、异步无阻塞 Hub 操作门面与连接事件转发循环。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use mesh_protocol::{Command, ErrorCode, ErrorPayload, EventEnvelope, LinkInfo, Reply, ServerInfo};
+use mesh_protocol::{Command, ErrorCode, ErrorPayload, EventEnvelope, Reply};
 use serde::Serialize;
 
 use crate::notify::NotifyTarget;
 use crate::pool::HubPool;
 use crate::store::FileHubStore;
-use crate::traits::{ConnectionState, ConnectionVia, HubEntry, HubEvent, HubNetworkPatch};
+use crate::traits::{ConnectionState, HubEntry, HubEvent, HubNetworkPatch};
 
 /// 推给前端的统一 Tauri 事件通道名（桌面端与移动端共用）。
 pub const BRIDGE_EVENT_NAME: &str = "mesh://bridge-event";
 
-/// 推给前端的连接状态快照（与 `clients/ui/src/bridge/interface.ts` 字段严格对齐）。
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum HubConnectionStateDto {
-    Disconnected {
-        reason: Option<ErrorPayload>,
-    },
-    Connecting,
-    #[serde(rename_all = "camelCase")]
-    Connected {
-        server: ServerInfo,
-        link: Option<LinkInfo>,
-        latest_seq: u64,
-        latency_ms: Option<u64>,
-        via: ConnectionVia,
-    },
-    Reconnecting {
-        attempt: u32,
-    },
-}
-
-impl From<ConnectionState> for HubConnectionStateDto {
-    fn from(value: ConnectionState) -> Self {
-        match value {
-            ConnectionState::Disconnected { reason } => Self::Disconnected { reason },
-            ConnectionState::Connecting => Self::Connecting,
-            ConnectionState::Connected {
-                server,
-                link,
-                latest_seq,
-                latency_ms,
-                via,
-            } => Self::Connected {
-                server,
-                link,
-                latest_seq,
-                latency_ms,
-                via,
-            },
-            ConnectionState::Reconnecting { attempt } => Self::Reconnecting { attempt },
-        }
-    }
-}
+/// 前端连接状态 DTO 与核心 [`ConnectionState`] 共享同一线协议定义，避免镜像枚举漂移。
+pub type HubConnectionStateDto = ConnectionState;
 
 /// 推给前端的统一桥接事件（桌面端与移动端共享同一线协议）。
 #[derive(Debug, Clone, Serialize)]
@@ -65,7 +24,7 @@ pub enum BridgeEventDto {
     #[serde(rename_all = "camelCase")]
     StateChanged {
         hub_id: String,
-        connection: HubConnectionStateDto,
+        connection: ConnectionState,
     },
     #[serde(rename_all = "camelCase")]
     Envelope {
@@ -182,11 +141,11 @@ impl HubClient {
         Ok(self.pool.disconnect(hub_id).await?)
     }
 
-    pub async fn hub_state(&self, hub_id: &str) -> HubConnectionStateDto {
-        self.pool.state(hub_id).await.map_or(
-            HubConnectionStateDto::Disconnected { reason: None },
-            HubConnectionStateDto::from,
-        )
+    pub async fn hub_state(&self, hub_id: &str) -> ConnectionState {
+        self.pool
+            .state(hub_id)
+            .await
+            .unwrap_or(ConnectionState::Disconnected { reason: None })
     }
 
     /// 发送协议指令；若返回了最新 Hub 设置，则在后台阻塞线程池同步本地 Hub 名称而不阻断返回。
@@ -217,62 +176,106 @@ impl HubClient {
     }
 }
 
-/// 统一桥接事件转发循环：消费 `HubPool` 事件并异步无阻塞同步变更后的 Hub 名称。
+/// 统一桥接事件转发循环：消费 `HubPool` 事件并异步无阻塞同步变更后的 Hub 名称；
+/// 当广播通道发生 `Lagged` 时，发出 `StreamLagged` 并重推所有 Hub 的最新 `StateChanged` 快照以消除失步。
 pub async fn run_event_forwarder<F>(pool: Arc<HubPool>, hubs: Arc<FileHubStore>, mut emit: F)
 where
     F: FnMut(BridgeEventDto) + Send,
 {
     let mut rx = pool.subscribe();
     let mut synced_names: HashMap<String, String> = HashMap::new();
+    let mut active_hubs: HashSet<String> = HashSet::new();
+    let sync_and_emit_state = |hub_id: String,
+                               state: ConnectionState,
+                               synced_names: &mut HashMap<String, String>,
+                               active_hubs: &mut HashSet<String>,
+                               emit: &mut F| {
+        if matches!(state, ConnectionState::Disconnected { .. }) {
+            active_hubs.remove(&hub_id);
+        } else {
+            active_hubs.insert(hub_id.clone());
+        }
+        if let ConnectionState::Connected { ref server, .. } = state
+            && synced_names.get(&hub_id).map(String::as_str) != Some(server.name.as_str())
+        {
+            let store = Arc::clone(&hubs);
+            let id = hub_id.clone();
+            let name = server.name.clone();
+            synced_names.insert(hub_id.clone(), server.name.clone());
+            // 落盘含原子重命名与 fsync，统一交由阻塞线程池执行，避免桌面与移动端事件转发卡顿。
+            tokio::spawn(async move {
+                let res =
+                    tokio::task::spawn_blocking(move || store.sync_hub_name(&id, &name)).await;
+                if let Ok(Err(err)) = res {
+                    tracing::warn!("同步 Hub 名称失败: {err}");
+                }
+            });
+        }
+        emit(BridgeEventDto::StateChanged {
+            hub_id,
+            connection: state,
+        });
+    };
     loop {
         let event = match rx.recv().await {
             Ok(event) => event,
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                tracing::warn!(skipped, "桥接事件流滞后，通知前端重载活跃会话");
+                tracing::warn!(skipped, "桥接事件流滞后，通知前端重载并重推连接快照");
                 emit(BridgeEventDto::StreamLagged);
+                let snapshots = pool.snapshot_states();
+                let live_ids: HashSet<&str> = snapshots.iter().map(|(id, _)| id.as_str()).collect();
+                let vanished: Vec<String> = active_hubs
+                    .iter()
+                    .filter(|id| !live_ids.contains(id.as_str()))
+                    .cloned()
+                    .collect();
+                for hub_id in vanished {
+                    sync_and_emit_state(
+                        hub_id,
+                        ConnectionState::Disconnected { reason: None },
+                        &mut synced_names,
+                        &mut active_hubs,
+                        &mut emit,
+                    );
+                }
+                for (hub_id, state) in snapshots {
+                    sync_and_emit_state(
+                        hub_id,
+                        state,
+                        &mut synced_names,
+                        &mut active_hubs,
+                        &mut emit,
+                    );
+                }
                 continue;
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         };
-        let payload = match event {
+        match event {
             HubEvent::StateChanged { hub_id, state } => {
-                if let ConnectionState::Connected { ref server, .. } = state
-                    && synced_names.get(&hub_id).map(String::as_str) != Some(server.name.as_str())
-                {
-                    let store = Arc::clone(&hubs);
-                    let id = hub_id.clone();
-                    let name = server.name.clone();
-                    synced_names.insert(hub_id.clone(), server.name.clone());
-                    // 落盘含原子重命名与 fsync，统一交由阻塞线程池执行，避免桌面与移动端事件转发卡顿。
-                    tokio::spawn(async move {
-                        let res =
-                            tokio::task::spawn_blocking(move || store.sync_hub_name(&id, &name))
-                                .await;
-                        if let Ok(Err(err)) = res {
-                            tracing::warn!("同步 Hub 名称失败: {err}");
-                        }
-                    });
-                }
-                BridgeEventDto::StateChanged {
+                sync_and_emit_state(
                     hub_id,
-                    connection: HubConnectionStateDto::from(state),
-                }
+                    state,
+                    &mut synced_names,
+                    &mut active_hubs,
+                    &mut emit,
+                );
             }
             HubEvent::Envelope { hub_id, envelope } => {
-                BridgeEventDto::Envelope { hub_id, envelope }
+                emit(BridgeEventDto::Envelope { hub_id, envelope });
             }
-        };
-        emit(payload);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use mesh_protocol::ServerInfo;
     use serde_json::json;
 
     use crate::conn::ConnectionProfile;
     use crate::notify::NotifyTargetKind;
-    use crate::traits::{HubConfig, NetworkMode};
+    use crate::traits::{ConnectionVia, HubConfig, NetworkMode};
 
     use super::*;
 
@@ -303,7 +306,7 @@ mod tests {
             })
         );
 
-        let connected = HubConnectionStateDto::from(ConnectionState::Connected {
+        let connected = ConnectionState::Connected {
             server: ServerInfo {
                 node_id: "hub-1".into(),
                 name: "Mac".into(),
@@ -316,12 +319,24 @@ mod tests {
             latest_seq: 42,
             latency_ms: Some(12),
             via: ConnectionVia::Lan,
-        });
-        let val = serde_json::to_value(connected)?;
+        };
+        let val = serde_json::to_value(&connected)?;
         assert_eq!(val["state"], "connected");
         assert_eq!(val["latestSeq"], 42);
         assert_eq!(val["latencyMs"], 12);
         assert_eq!(val["via"], "lan");
+        assert_eq!(
+            serde_json::to_value(ConnectionState::Disconnected { reason: None })?,
+            json!({ "state": "disconnected", "reason": null })
+        );
+        assert_eq!(
+            serde_json::to_value(ConnectionState::Connecting)?,
+            json!({ "state": "connecting" })
+        );
+        assert_eq!(
+            serde_json::to_value(ConnectionState::Reconnecting { attempt: 3 })?,
+            json!({ "state": "reconnecting", "attempt": 3 })
+        );
         Ok(())
     }
 
@@ -369,6 +384,98 @@ mod tests {
 
         client.remove_hub("h1").await?;
         assert!(client.list_hubs().await?.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_event_forwarder_replays_snapshots_and_vanished_hubs_after_lag()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mesh-connector-lag-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let store = Arc::new(FileHubStore::in_app_dir(&dir));
+        let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
+        let connected = |id: &str, name: &str| ConnectionState::Connected {
+            server: ServerInfo {
+                node_id: id.into(),
+                name: name.into(),
+                version: "0.7.5".into(),
+                platform: "macos".into(),
+                data_dir: "/tmp".into(),
+                log_path: "/tmp/s.log".into(),
+            },
+            link: None,
+            latest_seq: 9,
+            latency_ms: Some(2),
+            via: ConnectionVia::Lan,
+        };
+        pool.set_test_slot_state("hub-live", connected("hub-live", "在线主机"));
+        pool.set_test_slot_state("hub-gone", connected("hub-gone", "已删主机"));
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let forward_pool = Arc::clone(&pool);
+        let forward_store = Arc::clone(&store);
+        let task = tokio::spawn(async move {
+            run_event_forwarder(forward_pool, forward_store, move |ev| {
+                let _ = out_tx.send(ev);
+            })
+            .await;
+        });
+
+        // 让 forwarder 订阅就绪并消费初始 hub-gone 上线事件（记入 active_hubs）。
+        tokio::task::yield_now().await;
+        pool.send_test_state("hub-gone", connected("hub-gone", "已删主机"));
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), out_rx.recv())
+            .await?
+            .ok_or("未收到初始状态事件")?;
+        assert!(matches!(
+            first,
+            BridgeEventDto::StateChanged { ref hub_id, .. } if hub_id == "hub-gone"
+        ));
+
+        // 同一轮同步移槽并灌满广播通道，必然让 forwarder 收到真实 RecvError::Lagged。
+        pool.remove_test_slot("hub-gone");
+        pool.broadcast_test_lag("hub-live");
+
+        let mut saw_lag = false;
+        let mut live_replayed = false;
+        let mut gone_replayed = false;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(ev) = out_rx.recv().await {
+                match ev {
+                    BridgeEventDto::StreamLagged => saw_lag = true,
+                    BridgeEventDto::StateChanged {
+                        hub_id,
+                        connection: ConnectionState::Connected { latest_seq: 9, .. },
+                    } if saw_lag && hub_id == "hub-live" => live_replayed = true,
+                    BridgeEventDto::StateChanged {
+                        hub_id,
+                        connection: ConnectionState::Disconnected { reason: None },
+                    } if saw_lag && hub_id == "hub-gone" => gone_replayed = true,
+                    _ => {}
+                }
+                if saw_lag && live_replayed && gone_replayed {
+                    break;
+                }
+            }
+        })
+        .await?;
+        assert!(saw_lag, "滞后后必须发出 StreamLagged");
+        assert!(live_replayed, "StreamLagged 后必须重推在线 Hub 的最新快照");
+        assert!(
+            gone_replayed,
+            "StreamLagged 后必须为已消失 Hub 补发 Disconnected"
+        );
+
+        task.abort();
+        pool.remove_test_slot("hub-live");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

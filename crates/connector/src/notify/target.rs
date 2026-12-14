@@ -29,17 +29,6 @@ pub enum NotifyTargetKind {
     Question,
 }
 
-impl NotifyTargetKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Done => "done",
-            Self::Failed => "failed",
-            Self::Approval => "approval",
-            Self::Question => "question",
-        }
-    }
-}
-
 /// 通知点击定位目标（camelCase，仅含真实定位 ID，不含正文/路径/凭据）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,23 +112,6 @@ impl NotifyTarget {
         serde_json::from_value::<Self>(value.clone())
             .ok()
             .and_then(Self::sanitize)
-    }
-
-    /// 导出写入系统通知 `extra` 的白名单键值对，绝不含标题、正文、路径或凭据。
-    pub fn extra_entries(&self) -> Vec<(&'static str, &str)> {
-        let mut entries = Vec::with_capacity(4);
-        entries.push(("hubId", self.hub_id.as_str()));
-        if let Some(sid) = self.session_id.as_deref() {
-            entries.push(("sessionId", sid));
-        }
-        entries.push(("kind", self.kind.as_str()));
-        if let Some(tid) = self.turn_id.as_deref() {
-            entries.push(("turnId", tid));
-        }
-        if let Some(rid) = self.request_id.as_deref() {
-            entries.push(("requestId", rid));
-        }
-        entries
     }
 }
 

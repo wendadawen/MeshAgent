@@ -5,6 +5,8 @@ use tokio::sync::broadcast;
 
 use super::extra::mock_params;
 use super::*;
+use crate::sessions::queue_state::QueueGate;
+use crate::sessions::turn::{LaunchMode, TurnSpec, launch_turn_as};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -98,20 +100,13 @@ async fn user_queue_drains_before_system_queue() -> TestResult {
 
     m.respond_approval(&sid, "ap-1", ApprovalDecision::Allow)
         .await?;
-    let kinds = collect_turns(&mut rx, false, 5).await?;
+    // 积压的多条系统唤醒合并为同一轮，不再逐条各占一轮。
+    let kinds = collect_turns(&mut rx, false, 4).await?;
     assert_eq!(
         *h.log.lock().await,
-        ["block", "user-1", "user-2", "sys-1", "sys-2"]
+        ["block", "user-1", "user-2", "sys-1\n\nsys-2"]
     );
-    assert_eq!(
-        kinds,
-        [
-            TurnKind::Chat,
-            TurnKind::Chat,
-            TurnKind::System,
-            TurnKind::System
-        ]
-    );
+    assert_eq!(kinds, [TurnKind::Chat, TurnKind::Chat, TurnKind::System]);
 
     // 系统轮次运行期间又有用户排队和新的系统提醒，结束后同样先执行用户输入。
     start_blocked(m, &mut rx, &sid, true).await?;
@@ -126,8 +121,7 @@ async fn user_queue_drains_before_system_queue() -> TestResult {
             "block",
             "user-1",
             "user-2",
-            "sys-1",
-            "sys-2",
+            "sys-1\n\nsys-2",
             "block",
             "user-urgent",
             "sys-after"
@@ -263,7 +257,7 @@ async fn held_queue_survives_driver_reaping_and_resumes_only_on_user_input() -> 
         let live = m.live_for(&sid).await?;
         let _action = tokio::time::timeout(Duration::from_secs(3), live.action.lock()).await?;
         let state = live.inner.lock().await;
-        assert!(state.hold_queue && state.can_detach_driver());
+        assert!(state.gate == QueueGate::Held && state.can_detach_driver());
         assert!(state.driver.is_none() && !state.mcp_dirty);
         assert!(!state.is_evictable());
     }
@@ -289,8 +283,8 @@ async fn stopping_cold_turn_with_installed_driver_settles_locally_and_runs_syste
     let init = live.driver_init.lock().await;
     {
         let _action = live.action.lock().await;
-        crate::sessions::turn::spawn_cold_chat_turn(&m.engine, &live, "不应投递", Vec::new(), true)
-            .await?;
+        let spec = TurnSpec::chat("不应投递", Vec::new(), true);
+        launch_turn_as(&m.engine, &live, spec, LaunchMode::Cold).await?;
         let state = live.inner.lock().await;
         assert!(state.driver.is_some() && state.cold_launching());
     }
@@ -308,10 +302,10 @@ async fn stopping_cold_turn_with_installed_driver_settles_locally_and_runs_syste
     assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::System]);
     assert_eq!(*h.log.lock().await, ["系统提醒"]);
     assert_state(m, &sid, Some(SessionStatus::Idle), &["待处理"]).await?;
-    assert!(live.inner.lock().await.hold_queue);
+    assert_eq!(live.inner.lock().await.gate, QueueGate::Held);
     assert_eq!(m.cancel_queued_message(&sid, &held).await?.text, "待处理");
     let state = live.inner.lock().await;
-    assert!(!state.hold_queue && !state.cold_launching() && state.turn_id().is_none());
+    assert!(state.gate == QueueGate::Open && !state.cold_launching() && state.turn_id().is_none());
     drop(state);
     m.shutdown_all().await;
     let _ = tokio::fs::remove_dir_all(&h.dir).await;

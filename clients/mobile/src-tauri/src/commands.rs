@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use mesh_connector::notify::{NotifyEngine, NotifyPrefs, NotifyTarget};
-use mesh_connector::{HubClient, HubConnectionStateDto, HubEntry, HubNetworkPatch};
+use mesh_connector::{ConnectionState, HubClient, HubEntry, HubNetworkPatch};
 use mesh_protocol::{Command, ErrorPayload, Reply};
 use tauri::State;
 
@@ -51,7 +51,10 @@ pub async fn mesh_pair_hub(
 #[tauri::command]
 pub async fn mesh_remove_hub(state: State<'_, MobileState>, hub_id: String) -> CommandResult<()> {
     state.notifier.clear_hub(&hub_id);
-    state.client.remove_hub(&hub_id).await
+    let res = state.client.remove_hub(&hub_id).await;
+    // 停机窗口期间连接任务仍可能吐出残留事件并回填通知状态，移除完成后再清一次彻底兜底。
+    state.notifier.clear_hub(&hub_id);
+    res
 }
 
 #[tauri::command]
@@ -77,7 +80,7 @@ pub async fn mesh_disconnect(state: State<'_, MobileState>, hub_id: String) -> C
 pub async fn mesh_hub_state(
     state: State<'_, MobileState>,
     hub_id: String,
-) -> CommandResult<HubConnectionStateDto> {
+) -> CommandResult<ConnectionState> {
     Ok(state.client.hub_state(&hub_id).await)
 }
 

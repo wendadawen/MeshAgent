@@ -2,9 +2,17 @@
 
 import type { NotifyKind, NotifyTarget } from "../bridge/interface";
 import { stashCurrentNewChat } from "./drafts";
+import { toError } from "./errors";
 import { useMesh } from "./store";
 
 const VALID_KINDS = new Set<NotifyKind>(["done", "failed", "approval", "question"]);
+const PERMANENT_CONNECT_ERRORS = new Set([
+  "hub_not_found",
+  "unauthorized",
+  "forbidden",
+  "protocol_mismatch",
+  "hub_key_mismatch",
+]);
 
 interface PendingTarget {
   id: number;
@@ -13,6 +21,8 @@ interface PendingTarget {
   epoch: number | null;
   startedInSettings: boolean;
   startedSettingsPage: string | null;
+  /** 目标会话首次未命中后已退化至列表页，后续等待列表或实时事件补齐时不重复复位视图。 */
+  fallbackShown?: boolean;
 }
 
 let seq = 0;
@@ -87,8 +97,26 @@ export function clearNotificationTargetForEpoch(epoch: number) {
   if (pending?.epoch === epoch) pending = null;
 }
 
+/** 仅结束本次会话列表加载标记，保留待定位目标供重连或下一次列表成功时自动落位。 */
+export function finishSessionsLoading(epoch: number) {
+  if (sessionsLoadingEpoch === epoch) sessionsLoadingEpoch = -1;
+}
+
 export function markSessionsLoading(epoch: number) {
   sessionsLoadingEpoch = epoch;
+}
+
+function hasUserMovedAway(
+  cur: PendingTarget,
+  state: { mode: "chat" | "settings"; settingsPage: string | null },
+): boolean {
+  const userMovedToSettings = !cur.startedInSettings && state.mode === "settings";
+  const userChangedSettingsPage =
+    cur.startedInSettings &&
+    state.mode === "settings" &&
+    state.settingsPage !== cur.startedSettingsPage &&
+    state.settingsPage !== null;
+  return userMovedToSettings || userChangedSettingsPage;
 }
 
 /** 处理实时收到的 `notification_clicked` 事件；启动完成前仅暂存最新单条目标。 */
@@ -137,16 +165,29 @@ export function applyNotificationOnSessionsReady(
   if (!pending || !hubId) return null;
   if (pending.target.hubId !== hubId || pending.epoch !== epoch || !isEpoch(epoch)) return null;
   const cur = pending;
-  pending = null;
   const state = useMesh.getState();
-  const userMovedToSettings = !cur.startedInSettings && state.mode === "settings";
-  const userChangedSettingsPage =
-    cur.startedInSettings &&
-    state.mode === "settings" &&
-    state.settingsPage !== cur.startedSettingsPage &&
-    state.settingsPage !== null;
-  if (userMovedToSettings || userChangedSettingsPage) return null;
-  return applyToCurrentHub(cur.id, cur.target);
+  if (hasUserMovedAway(cur, state)) {
+    pending = null;
+    return null;
+  }
+  return resolvePendingOnCurrentHub(cur, true);
+}
+
+/** 实时收到 `session_updated` 后复查暂未命中的待定位会话，出现后立即自动打开。 */
+export function applyNotificationOnSessionsUpdated(
+  hubId: string | null,
+  epoch: number,
+  isEpoch: (e: number) => boolean,
+): string | null {
+  if (!pending || !hubId || !pending.target.sessionId) return null;
+  if (pending.target.hubId !== hubId || pending.epoch !== epoch || !isEpoch(epoch)) return null;
+  const cur = pending;
+  const state = useMesh.getState();
+  if (hasUserMovedAway(cur, state)) {
+    pending = null;
+    return null;
+  }
+  return resolvePendingOnCurrentHub(cur, false);
 }
 
 function routeTarget(
@@ -154,22 +195,27 @@ function routeTarget(
   connectHub: (hubId: string) => Promise<void>,
   currentEpoch: () => number,
 ): boolean {
+  const state = useMesh.getState();
+  if (pending && hasUserMovedAway(pending, state)) pending = null;
   // 同一条点击仍在等待或尚未被对话视图消费时忽略重复触达；不设时间窗阻止用户后续重开。
-  if (
-    sameTarget(pending?.target, target) ||
-    sameTarget(useMesh.getState().notificationTarget, target)
-  ) {
+  if (sameTarget(pending?.target, target) || sameTarget(state.notificationTarget, target)) {
     return false;
   }
-  const state = useMesh.getState();
   if (!state.hubs.some((h) => h.hubId === target.hubId)) return false;
 
   const id = (seq += 1);
   if (state.hubId === target.hubId) {
     const epoch = currentEpoch();
     if (state.connection.state === "connected" && sessionsLoadingEpoch !== epoch) {
-      pending = null;
-      applyToCurrentHub(id, target);
+      const cur: PendingTarget = {
+        id,
+        target,
+        epoch,
+        startedInSettings: state.mode === "settings",
+        startedSettingsPage: state.settingsPage,
+      };
+      pending = cur;
+      resolvePendingOnCurrentHub(cur, true);
       return true;
     }
     if (state.connection.state === "disconnected" && state.connection.reason !== null) {
@@ -205,31 +251,44 @@ function startSwitch(
 ) {
   const promise = connectHub(item.target.hubId);
   if (pending?.id === item.id) item.epoch = currentEpoch();
-  void promise.catch(() => {
-    if (pending?.id === item.id) pending = null;
+  void promise.catch((err) => {
+    if (pending?.id !== item.id) return;
+    // 瞬时断网/超时保留 pending 等自动重连；仅在未切入目标主机或永久鉴权/协议拒绝时清除。
+    const switched = useMesh.getState().hubId === item.target.hubId;
+    if (!switched || PERMANENT_CONNECT_ERRORS.has(toError(err).code)) {
+      pending = null;
+    }
   });
 }
 
-function applyToCurrentHub(id: number, target: NotifyTarget): string | null {
+function resolvePendingOnCurrentHub(cur: PendingTarget, allowListFallback: boolean): string | null {
   const state = useMesh.getState();
+  const { id, target } = cur;
   if (state.hubId !== target.hubId || !state.hubs.some((h) => h.hubId === target.hubId)) {
+    pending = null;
     return null;
   }
   const session = target.sessionId
     ? state.sessions.find((s) => s.id === target.sessionId)
     : undefined;
   if (!session) {
-    // 汇总通知或已不存在的会话：退化至会话列表，保留草稿，不自动创建或重开。
-    useMesh.setState({
-      mode: "chat",
-      settingsPage: null,
-      narrowView: "list",
-      dialog: null,
-      lightbox: null,
-      notificationTarget: null,
-    });
+    if (!target.sessionId) {
+      pending = null;
+      if (allowListFallback) fallbackToList();
+      return null;
+    }
+    if (allowListFallback && !cur.fallbackShown) {
+      fallbackToList();
+      pending = {
+        ...cur,
+        startedInSettings: false,
+        startedSettingsPage: null,
+        fallbackShown: true,
+      };
+    }
     return null;
   }
+  pending = null;
   // 纯导航：复用 ChatView 既有加载与滚动逻辑，不标已读、不改草稿、不自动审批或发言。
   useMesh.setState((s) => ({
     ...stashCurrentNewChat(s),
@@ -243,4 +302,16 @@ function applyToCurrentHub(id: number, target: NotifyTarget): string | null {
     notificationTarget: { ...target, id, sessionId: session.id },
   }));
   return session.id;
+}
+
+function fallbackToList() {
+  // 汇总通知或暂未出现在列表中的会话：先退化至会话列表，保留草稿，不自动创建或重开。
+  useMesh.setState({
+    mode: "chat",
+    settingsPage: null,
+    narrowView: "list",
+    dialog: null,
+    lightbox: null,
+    notificationTarget: null,
+  });
 }

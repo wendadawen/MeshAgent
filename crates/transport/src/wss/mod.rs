@@ -34,10 +34,11 @@ pub(crate) async fn connect_wss(
         &display,
     )
     .await?;
-    let raw: Box<dyn Channel> = Box::new(WsChannel::from_client(
+    let raw: Box<dyn Channel> = Box::new(WsChannel::new(
         socket,
         format!("relay:{node_id}"),
         budget,
+        None,
     ));
     let ch = handshake_pinned_initiator(raw, pinned).await?;
     ch.unlock_large_frames().await?;
@@ -394,6 +395,7 @@ mod tests {
             async fn send_frag<S, E>(sink: &mut S, msg: Message) -> Result<(), ()>
             where
                 S: SinkExt<Message, Error = E> + Unpin,
+                E: From<std::io::Error>,
             {
                 use tokio_tungstenite::tungstenite::protocol::frame::coding::Data;
                 match msg {

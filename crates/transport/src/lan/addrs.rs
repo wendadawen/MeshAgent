@@ -1,9 +1,11 @@
 //! 局域网可用接入地址探测（零外部依赖，零发包）。
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+
+use super::is_allowed_lan_addr;
 
 /// 路由表探测目标：覆盖公网默认出口与常见局域网/热点私网段（UDP `connect` 不发包）。
-const PROBE_TARGETS: &[&str] = &[
+const V4_PROBES: &[&str] = &[
     "223.5.5.5:53",
     "8.8.8.8:53",
     "192.0.2.1:80",
@@ -13,52 +15,53 @@ const PROBE_TARGETS: &[&str] = &[
     "10.0.0.1:80",
 ];
 
-/// 根据实际监听地址推导写入配对码的局域网候选地址列表。
-///
-/// - 绑定在通配地址（`0.0.0.0:port` / `[::]:port`）时，优先返回真实局域网 IPv4，其次虚拟/隧道 IP，最后 `127.0.0.1`。
-/// - 绑定在具体地址时直接返回该地址。
+const V6_PROBES: &[&str] = &["[fd00::1]:80", "[fc00::1]:80", "[2001:db8::1]:80"];
+
+/// 通配监听只探测同族出口，最后追加同族回环；具体地址也须能通过配对解码校验。
 pub fn detect_lan_addrs(listen_addr: &str) -> Vec<String> {
-    let Ok(sock) = listen_addr.parse::<SocketAddr>() else {
-        return vec![listen_addr.to_string()];
+    let Ok(addr) = listen_addr.parse::<SocketAddr>() else {
+        return Vec::new();
     };
-    if !sock.ip().is_unspecified() {
-        return vec![sock.to_string()];
+    if !addr.ip().is_unspecified() {
+        return is_allowed_lan_addr(addr)
+            .then(|| addr.to_string())
+            .into_iter()
+            .collect();
     }
-    let port = sock.port();
-    let ips = rank_lan_ipv4s(probe_local_ipv4s());
-    let mut addrs: Vec<String> = ips.into_iter().map(|ip| format!("{ip}:{port}")).collect();
-    addrs.push(format!("127.0.0.1:{port}"));
-    addrs
-}
-
-/// 利用操作系统路由表收集本机非回环出口 IPv4（不产生实际网络流量）。
-fn probe_local_ipv4s() -> Vec<Ipv4Addr> {
+    let (probes, loopback_ip) = if addr.is_ipv4() {
+        (V4_PROBES, IpAddr::V4(Ipv4Addr::LOCALHOST))
+    } else {
+        (V6_PROBES, IpAddr::V6(Ipv6Addr::LOCALHOST))
+    };
+    let mut loopback = addr;
+    loopback.set_ip(loopback_ip);
+    if !is_allowed_lan_addr(loopback) {
+        return Vec::new();
+    }
     let mut found = Vec::new();
-    for probe in PROBE_TARGETS {
-        let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+    for probe in probes {
+        let Ok(socket) = UdpSocket::bind(SocketAddr::new(addr.ip(), 0)) else {
             continue;
         };
-        if socket.connect(probe).is_err() {
+        let Ok(mut local) = socket.connect(probe).and_then(|_| socket.local_addr()) else {
             continue;
+        };
+        local.set_port(addr.port());
+        if !local.ip().is_loopback() && is_allowed_lan_addr(local) && !found.contains(&local) {
+            found.push(local);
         }
-        let Ok(local) = socket.local_addr() else {
-            continue;
-        };
-        let IpAddr::V4(ip) = local.ip() else {
-            continue;
-        };
-        if ip.is_loopback() || !super::is_allowed_lan_ip(IpAddr::V4(ip)) || found.contains(&ip) {
-            continue;
-        }
-        found.push(ip);
     }
-    found
+    rank_lan_addrs(&mut found);
+    found.push(loopback);
+    found.into_iter().map(|addr| addr.to_string()).collect()
 }
 
-/// 将候选 IPv4 按局域网可达优先级排序，避免 VPN 虚拟网卡地址排在真实 Wi-Fi/热点之前。
-fn rank_lan_ipv4s(mut ips: Vec<Ipv4Addr>) -> Vec<Ipv4Addr> {
-    ips.sort_by_key(|ip| lan_priority(*ip));
-    ips
+/// 真实局域网地址优先于 VPN 虚拟网卡。
+fn rank_lan_addrs(addrs: &mut [SocketAddr]) {
+    addrs.sort_by_key(|addr| match addr.ip() {
+        IpAddr::V4(ip) => lan_priority(ip),
+        IpAddr::V6(_) => 0,
+    });
 }
 
 fn lan_priority(ip: Ipv4Addr) -> u8 {
@@ -99,14 +102,30 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_v6_only_advertises_valid_v6_candidates() {
+        let addrs = detect_lan_addrs("[::]:39771");
+        assert_eq!(addrs.last().map(String::as_str), Some("[::1]:39771"));
+        for addr in addrs {
+            let addr: SocketAddr = addr.parse().expect("候选地址");
+            assert!(addr.is_ipv6() && is_allowed_lan_addr(addr));
+            assert_eq!(addr.port(), 39771);
+        }
+        for bad in ["8.8.8.8:80", "[fd00::1%2]:80", "[::]:0", "bad"] {
+            assert!(detect_lan_addrs(bad).is_empty());
+        }
+    }
+
+    #[test]
     fn rfc1918_lan_ip_ranks_before_tun_and_cgnat() {
-        let ranked = rank_lan_ipv4s(vec![
+        let mut ranked = [
             Ipv4Addr::new(198, 18, 0, 1),
             Ipv4Addr::new(100, 64, 0, 2),
             Ipv4Addr::new(10, 162, 127, 43),
             Ipv4Addr::new(169, 254, 1, 9),
-        ]);
-        assert_eq!(ranked[0], Ipv4Addr::new(10, 162, 127, 43));
-        assert_eq!(ranked[1], Ipv4Addr::new(100, 64, 0, 2));
+        ]
+        .map(|ip| SocketAddr::new(ip.into(), 39771));
+        rank_lan_addrs(&mut ranked);
+        assert_eq!(ranked[0].ip(), Ipv4Addr::new(10, 162, 127, 43));
+        assert_eq!(ranked[1].ip(), Ipv4Addr::new(100, 64, 0, 2));
     }
 }

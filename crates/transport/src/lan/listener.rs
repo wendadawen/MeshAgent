@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::http::header::ORIGIN;
 
 use crate::crypto::{NoiseKeypair, handshake_responder};
-use crate::shared::{LimitedStream, configure_tcp_keepalive, normalize_ip, ws_config};
+use crate::shared::{LimitedStream, accept_tcp, configure_tcp_keepalive, normalize_ip, ws_config};
 use crate::traits::{Channel, Listener, TransportError};
 use crate::ws::{PRE_AUTH_READ_LIMIT, WsChannel};
 
@@ -24,7 +24,6 @@ const MAX_INFLIGHT_HANDSHAKES: usize = 64;
 const MAX_INFLIGHT_PER_IP: usize = 4;
 /// WS 升级 + Noise XX 握手的合并总超时，消除分段叠加拉长占槽时间。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
-const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 struct PerIpPermit {
     ip: IpAddr,
@@ -106,14 +105,7 @@ async fn accept_tcp_loop(
         if tx.is_closed() {
             break;
         }
-        let (stream, peer) = match listener.accept().await {
-            Ok(pair) => pair,
-            Err(err) => {
-                tracing::debug!("TCP 接入暂遇错误，稍后继续监听: {err}");
-                tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
-                continue;
-            }
-        };
+        let (stream, peer) = accept_tcp(&listener).await;
         let Some(ip_permit) = try_enter_ip(&per_ip, peer.ip()) else {
             tracing::warn!(%peer, "单 IP 局域网并发握手已达上限，已拒绝新连接");
             continue;
@@ -142,15 +134,8 @@ async fn upgrade_and_enqueue(
 ) {
     configure_tcp_keepalive(&stream);
     let (limited, budget) = LimitedStream::new(stream, PRE_AUTH_READ_LIMIT);
-    let peer_label = peer.clone();
-    let held_ip = Arc::new(StdMutex::new(Some(ip_permit)));
-    let on_unlock_slot = Arc::clone(&held_ip);
-    let on_unlock: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        if let Ok(mut guard) = on_unlock_slot.lock() {
-            guard.take();
-        }
-    });
-    let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
+    let held_ip = StdMutex::new(Some(ip_permit));
+    let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let socket = tokio_tungstenite::accept_hdr_async_with_config(
             limited,
             |req: &Request, resp: Response| {
@@ -167,11 +152,16 @@ async fn upgrade_and_enqueue(
         .await
         .map_err(|err| format!("非 WebSocket 或被拒连接: {err}"))?;
 
-        let raw: Box<dyn Channel> = Box::new(WsChannel::from_server_with_unlock(
+        let raw: Box<dyn Channel> = Box::new(WsChannel::new(
             socket,
-            peer_label.clone(),
+            peer.clone(),
             budget,
-            on_unlock,
+            Some(Box::new(move || {
+                if let Ok(mut guard) = held_ip.lock() {
+                    guard.take();
+                }
+                Box::pin(std::future::ready(Ok(())))
+            })),
         ));
         handshake_responder(raw, &keypair)
             .await

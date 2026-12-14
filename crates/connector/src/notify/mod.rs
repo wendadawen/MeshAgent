@@ -82,6 +82,15 @@ impl NotifyEngine {
             .on_connected(latest_seq);
     }
 
+    /// 广播 `Lagged` 后对账在线 Hub 游标：新上线或检测到清库重建（序号倒退）时立即复位并同步。
+    pub fn reconcile_connected(&self, hub_id: &str, latest_seq: u64, was_connected: bool) {
+        let mut hubs = lock_unpoisoned(&self.hubs);
+        let state = hubs.entry(hub_id.to_owned()).or_default();
+        if !was_connected || state.last_seen_seq > latest_seq {
+            state.on_connected(latest_seq);
+        }
+    }
+
     /// 移除 Hub 时彻底清理该 Hub 的缓存状态、已发通知目标映射与待认领目标，防止跨 Hub 残留。
     pub fn clear_hub(&self, hub_id: &str) {
         lock_unpoisoned(&self.hubs).remove(hub_id);
@@ -188,10 +197,7 @@ impl NotifyEngine {
 
         if let Some(target_seq) = state.catchup_until {
             if envelope.seq <= target_seq {
-                state.last_seen_seq = envelope.seq;
-                if let Event::SessionUpdated { session } = &envelope.event {
-                    state.record_session(session, Some(envelope.seq));
-                }
+                state.apply_state_event(envelope.seq, sid, &envelope.event);
                 state.track_catchup_event(sid, &envelope.event);
                 if envelope.seq == target_seq
                     && let Some(summary) = state.finish_catchup(hub_id, prefs)
@@ -205,10 +211,7 @@ impl NotifyEngine {
             }
         }
 
-        state.last_seen_seq = envelope.seq;
-        if let Event::SessionUpdated { session } = &envelope.event {
-            state.record_session(session, Some(envelope.seq));
-        }
+        state.apply_state_event(envelope.seq, sid, &envelope.event);
         if let Some(payload) = state.handle_live_event(hub_id, prefs, sid, &envelope.event) {
             out.push(payload);
         }
@@ -271,6 +274,23 @@ pub fn apply_connection_state(
     }
 }
 
+/// 广播 `Lagged` 后用连接池最新快照对账 `connected_hubs` 与各 Hub 游标，防止漏掉清库重连致通知永久静音。
+pub fn reconcile_connection_states(
+    connected_hubs: &mut HashSet<String>,
+    engine: &NotifyEngine,
+    snapshots: &[(String, ConnectionState)],
+) {
+    let mut next_connected = HashSet::new();
+    for (hub_id, state) in snapshots {
+        if let ConnectionState::Connected { latest_seq, .. } = state {
+            let was_connected = connected_hubs.contains(hub_id);
+            next_connected.insert(hub_id.clone());
+            engine.reconcile_connected(hub_id, *latest_seq, was_connected);
+        }
+    }
+    *connected_hubs = next_connected;
+}
+
 /// 独立的原生通知消费者循环：订阅 `HubPool` 并经由 `NotifyEngine` 产出通知载荷交由平台层展示。
 pub async fn run_notify_consumer<F>(pool: Arc<HubPool>, engine: Arc<NotifyEngine>, mut deliver: F)
 where
@@ -282,10 +302,15 @@ where
         let event = match rx.recv().await {
             Ok(event) => event,
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                tracing::warn!(skipped, "原生通知事件流滞后，结算已暂存补齐通知并继续监听");
+                tracing::warn!(
+                    skipped,
+                    "原生通知事件流滞后，结算已暂存补齐通知并按快照对账连接态"
+                );
                 for payload in engine.drain_catchups() {
                     deliver(payload, "补齐汇总通知发送失败");
                 }
+                let snapshots = pool.snapshot_states();
+                reconcile_connection_states(&mut connected_hubs, &engine, &snapshots);
                 continue;
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -336,7 +361,9 @@ mod connection_tests {
     use crate::traits::{ConnectionState, ConnectionVia};
 
     use super::tests::{finish, note, send, session};
-    use super::{NotifyEngine, apply_connection_state};
+    use super::{
+        NotifyEngine, apply_connection_state, reconcile_connection_states, run_notify_consumer,
+    };
 
     fn connected(latest_seq: u64) -> ConnectionState {
         ConnectionState::Connected {
@@ -480,5 +507,87 @@ mod connection_tests {
             send(&n, "h1", 3, Some("p1"), finish("t2", true, false, None)),
             vec![note("主会话", "已完成")]
         );
+    }
+
+    #[tokio::test]
+    async fn lagged_consumer_reconciles_db_reset_and_disconnected_hubs() {
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+
+        use crate::conn::ConnectionProfile;
+        use crate::pool::HubPool;
+
+        let engine = Arc::new(NotifyEngine::new());
+        let mut connected_hubs = HashSet::new();
+
+        // 1. 单元测试 reconcile_connection_states：清库重连（序号倒退）与断线移除均正确对账。
+        apply_connection_state(&mut connected_hubs, &engine, "h1", &connected(500));
+        apply_connection_state(&mut connected_hubs, &engine, "h2", &connected(20));
+        assert_eq!(
+            send(
+                &engine,
+                "h1",
+                501,
+                Some("s1"),
+                finish("t-before", true, false, None)
+            )
+            .len(),
+            1
+        );
+        // h1 经历清库重连后序号回退至 3，h2 已不在快照中。
+        reconcile_connection_states(&mut connected_hubs, &engine, &[("h1".into(), connected(3))]);
+        assert!(connected_hubs.contains("h1"));
+        assert!(!connected_hubs.contains("h2"));
+        assert_eq!(
+            send(
+                &engine,
+                "h1",
+                4,
+                Some("s1"),
+                finish("t-after-reset", true, false, None)
+            )
+            .len(),
+            1,
+            "Lagged 对账后清库重连的后续事件不得被旧游标永久静音"
+        );
+
+        // 2. 端到端验证 run_notify_consumer 触发真实广播 Lagged 后自动对账清库重连。
+        let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
+        pool.set_test_slot_state("h-reset", connected(100));
+        let live_engine = Arc::new(NotifyEngine::new());
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run_notify_consumer(
+            Arc::clone(&pool),
+            Arc::clone(&live_engine),
+            move |payload, _| {
+                let _ = seen_tx.send(payload);
+            },
+        ));
+        tokio::task::yield_now().await;
+        // 先让 consumer 真实记录 h-reset 已在线且 last_seen_seq 推进到 101。
+        pool.send_test_state("h-reset", connected(100));
+        pool.send_test_envelope("h-reset", 101, Some("s1"), finish("old", true, false, None));
+        let before = tokio::time::timeout(std::time::Duration::from_secs(2), seen_rx.recv())
+            .await
+            .expect("等待初始通知超时")
+            .expect("通知通道");
+        assert_eq!(before.body, "已完成");
+
+        // 模拟清库重连（latest_seq 回退至 2）被 Lagged 跳过，随后到来 seq=3 的新完工事件。
+        pool.set_test_slot_state("h-reset", connected(2));
+        pool.broadcast_test_lag("h-reset");
+        pool.send_test_envelope(
+            "h-reset",
+            3,
+            Some("s1"),
+            finish("after-lag", true, false, None),
+        );
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), seen_rx.recv())
+            .await
+            .expect("等待 Lagged 后通知超时")
+            .expect("通知通道");
+        assert_eq!(got.body, "已完成");
+        task.abort();
+        pool.remove_test_slot("h-reset");
     }
 }

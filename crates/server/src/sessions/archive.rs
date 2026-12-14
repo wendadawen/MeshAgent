@@ -7,6 +7,7 @@ use tokio::sync::Mutex;
 
 use super::collab::publish_collab_turn_locked;
 use super::engine::{self, now_ms};
+use super::queue_state::QueueGate;
 use super::{SessionError, SessionManager};
 use crate::storage::StoreError;
 
@@ -267,13 +268,12 @@ impl SessionManager {
         let (next, had_queue, interrupted) = {
             let mut state = live.inner.lock().await;
             let interrupted = state.finish_turn_state(false, true);
-            let had_queue = !state.queue.is_empty() || state.promoted_next.is_some();
+            let had_queue = !state.queue.is_empty();
             state.queue.clear();
             state.system_queue.clear();
-            state.promoted_next = None;
             state.pending.clear();
             state.pending_questions.clear();
-            state.hold_queue = false;
+            state.gate = QueueGate::Open;
             state.session.status = SessionStatus::Idle;
             state.session.process_alive = false;
             let mut next = state.session.clone();

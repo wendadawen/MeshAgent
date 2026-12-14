@@ -8,13 +8,18 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.webkit.WebView
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import java.lang.ref.WeakReference
 
 /**
  * Android 前台保活服务：切到后台或息屏时维持 Hub 长连接，确保 Agent 审批与完工通知及时送达。
@@ -31,6 +36,7 @@ class KeepAliveService : Service() {
         private const val EXTRA_GENERATION = "generation"
         private const val DEFAULT_TITLE = "MeshAgent"
         private const val DEFAULT_TEXT = "已保持后台连接"
+        private const val NETWORK_DEBOUNCE_MS = 350L
 
         private val mainHandler = Handler(Looper.getMainLooper())
         @Volatile private var stateGeneration = 0L
@@ -39,6 +45,37 @@ class KeepAliveService : Service() {
         @Volatile private var activeInstance: KeepAliveService? = null
         @Volatile private var latestTitle = DEFAULT_TITLE
         @Volatile private var latestText = DEFAULT_TEXT
+        @Volatile private var attachedWebView: WeakReference<WebView>? = null
+        private val pendingNetworkResume = Runnable { dispatchHostResumeOnMain() }
+
+        fun bindWebView(webView: WebView) {
+            attachedWebView = WeakReference(webView)
+        }
+
+        fun unbindWebView(webView: WebView) {
+            if (attachedWebView?.get() === webView) {
+                attachedWebView = null
+                mainHandler.removeCallbacks(pendingNetworkResume)
+            }
+        }
+
+        /** 网络切换去抖唤醒：合并 Wi-Fi/5G 切换瞬间的连发回调，向 WebView 派发一次 `mesh-host-resume`。 */
+        fun notifyNetworkChanged() {
+            mainHandler.removeCallbacks(pendingNetworkResume)
+            mainHandler.postDelayed(pendingNetworkResume, NETWORK_DEBOUNCE_MS)
+        }
+
+        private fun dispatchHostResumeOnMain() {
+            val webView = attachedWebView?.get() ?: return
+            try {
+                webView.evaluateJavascript(
+                    "(function(){try{window.dispatchEvent(new Event('mesh-host-resume'))}catch(e){}})()",
+                    null,
+                )
+            } catch (_: Exception) {
+                // WebView 正在销毁或不可用时安全忽略
+            }
+        }
 
         fun startOrUpdate(context: Context, title: String, text: String) {
             val cleanText = text.trim()
@@ -59,15 +96,6 @@ class KeepAliveService : Service() {
                 }
                 launchForegroundServiceOnMain(appCtx, cleanTitle, cleanText, generation)
             }
-        }
-
-        fun updateKeepAlive(context: Context, title: String?, text: String?) {
-            val cleanText = text?.trim().orEmpty()
-            if (cleanText.isEmpty()) {
-                stop(context)
-                return
-            }
-            startOrUpdate(context, title.orEmpty(), cleanText)
         }
 
         fun refreshNotification(context: Context) {
@@ -186,6 +214,15 @@ class KeepAliveService : Service() {
         }
     }
 
+    private var networkMonitor: DefaultNetworkMonitor? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        networkMonitor = DefaultNetworkMonitor(this) { notifyNetworkChanged() }.also {
+            it.register()
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -261,6 +298,8 @@ class KeepAliveService : Service() {
     }
 
     override fun onDestroy() {
+        networkMonitor?.unregister()
+        networkMonitor = null
         if (activeInstance === this) {
             activeInstance = null
         }
@@ -274,5 +313,137 @@ class KeepAliveService : Service() {
             cancelNotification(applicationContext)
         }
         super.onDestroy()
+    }
+}
+
+/**
+ * 系统默认网络切换监听器（Android N+）：感知 `onAvailable`、`onLost` 与传输类型切换（Wi-Fi/蜂窝/以太网/VPN），
+ * 忽略注册初始回调与信号强度抖动，并在销毁时严格反注册防止泄漏。
+ */
+internal class DefaultNetworkMonitor(
+    context: Context,
+    private val onNetworkChanged: () -> Unit,
+) {
+    private val appCtx = context.applicationContext
+    private val lock = Any()
+    private var callback: ConnectivityManager.NetworkCallback? = null
+    private var initialized = false
+    private var lastNetworkHandle: Long? = null
+    private var lastTransportMask = 0
+
+    fun register() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        synchronized(lock) {
+            if (callback != null) return
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val trigger = synchronized(lock) {
+                        val handle = network.networkHandle
+                        val mask = readTransportMask(cm, network)
+                        if (!initialized) {
+                            initialized = true
+                            lastNetworkHandle = handle
+                            lastTransportMask = mask
+                            false
+                        } else if (lastNetworkHandle != handle) {
+                            lastNetworkHandle = handle
+                            lastTransportMask = mask
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (trigger) onNetworkChanged()
+                }
+
+                override fun onLost(network: Network) {
+                    val trigger = synchronized(lock) {
+                        val handle = network.networkHandle
+                        if (initialized && (lastNetworkHandle == null || lastNetworkHandle == handle)) {
+                            lastNetworkHandle = null
+                            lastTransportMask = 0
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (trigger) onNetworkChanged()
+                }
+
+                override fun onCapabilitiesChanged(
+                    network: Network,
+                    networkCapabilities: NetworkCapabilities,
+                ) {
+                    val trigger = synchronized(lock) {
+                        val handle = network.networkHandle
+                        val mask = transportMask(networkCapabilities)
+                        when {
+                            !initialized -> {
+                                initialized = true
+                                lastNetworkHandle = handle
+                                lastTransportMask = mask
+                                false
+                            }
+                            lastNetworkHandle != handle -> {
+                                lastNetworkHandle = handle
+                                lastTransportMask = mask
+                                true
+                            }
+                            lastTransportMask != 0 && mask != 0 && lastTransportMask != mask -> {
+                                lastTransportMask = mask
+                                true
+                            }
+                            lastTransportMask == 0 && mask != 0 -> {
+                                lastTransportMask = mask
+                                false
+                            }
+                            else -> false
+                        }
+                    }
+                    if (trigger) onNetworkChanged()
+                }
+            }
+            try {
+                cm.registerDefaultNetworkCallback(cb)
+                callback = cb
+            } catch (_: Exception) {
+                callback = null
+            }
+        }
+    }
+
+    fun unregister() {
+        val cb = synchronized(lock) {
+            val current = callback ?: return
+            callback = null
+            initialized = false
+            lastNetworkHandle = null
+            lastTransportMask = 0
+            current
+        }
+        val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        try {
+            cm.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {
+            // 忽略系统侧已自动解绑异常
+        }
+    }
+
+    private fun readTransportMask(cm: ConnectivityManager, network: Network): Int {
+        return try {
+            cm.getNetworkCapabilities(network)?.let { transportMask(it) } ?: 0
+        } catch (_: Exception) {
+            0
+        }
+    }
+
+    private fun transportMask(caps: NetworkCapabilities): Int {
+        var mask = 0
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) mask = mask or 1
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) mask = mask or 2
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) mask = mask or 4
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) mask = mask or 8
+        return mask
     }
 }

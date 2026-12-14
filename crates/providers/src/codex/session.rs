@@ -113,10 +113,22 @@ impl DriverSession for CodexSession {
             "expectedTurnId": turn_id,
             "input": build_turn_input(input),
         });
-        let result = live
-            .rpc
-            .call("turn/steer", params, Some(Duration::from_secs(5)))
-            .await?;
+        // 自行计时以区分「超时」与「服务端明确拒绝」：只有后者才确定消息未被接收，可安全降级排队。
+        let call = live.rpc.call("turn/steer", params, None);
+        let result = match tokio::time::timeout(Duration::from_secs(5), call).await {
+            Err(_) => {
+                return Err(ProviderError::Process(
+                    "turn/steer 等待回执超时，未自动重发".into(),
+                ));
+            }
+            // 连接仍存活时的 RPC 错误回执即服务端明确拒绝（轮次已结束或不匹配）；连接已断开则保留原错误。
+            Ok(Err(ProviderError::Process(detail))) if !live.rpc.is_closed() => {
+                return Err(ProviderError::Unsupported(format!(
+                    "Codex 拒绝插话: {detail}"
+                )));
+            }
+            Ok(other) => other?,
+        };
         if result.get("turnId").and_then(Value::as_str) != Some(turn_id.as_str()) {
             return Err(ProviderError::Process(
                 "插话回执与当前轮次不符，未自动重发".into(),

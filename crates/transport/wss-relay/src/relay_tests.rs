@@ -160,3 +160,83 @@ async fn immediate_control_write_error_removes_hub_while_reader_is_open() {
         .expect("控制循环收尾");
     assert!(!state.hubs.lock().await.contains_key("hub-fail"));
 }
+
+#[tokio::test]
+async fn replacement_interrupts_a_blocked_control_write() {
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    let state = Arc::new(RelayState::new(RelayConfig::default()));
+    let (old, _old_peer) = tokio::io::duplex(32);
+    let (new, _new_peer) = tokio::io::duplex(32);
+    let old = WebSocketStream::from_raw_socket(old, Role::Server, None).await;
+    let new = WebSocketStream::from_raw_socket(new, Role::Server, None).await;
+    let first = handle_hub(old, "重复节点".into(), Arc::clone(&state));
+    tokio::pin!(first);
+    assert!(futures_util::poll!(&mut first).is_pending());
+    // 故意保留旧发送端，且让写入卡在满管道上。仅依赖 rx.recv() 返回 None 无法退出。
+    let old_tx = state.hubs.lock().await["重复节点"].tx.clone();
+    old_tx.try_send("a".repeat(128)).expect("通知旧 Hub");
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert_eq!(old_tx.capacity(), HUB_NOTICE_QUEUE);
+    let second = handle_hub(new, "重复节点".into(), Arc::clone(&state));
+    tokio::pin!(second);
+    assert!(futures_util::poll!(&mut second).is_pending());
+    tokio::time::timeout(Duration::from_secs(1), first)
+        .await
+        .expect("旧控制任务未被中止")
+        .expect("旧控制任务退出");
+    assert!(old_tx.is_closed());
+    assert!(!state.hubs.lock().await["重复节点"].tx.is_closed());
+}
+
+#[tokio::test]
+async fn replacement_preserves_authenticated_bridge_but_serve_abort_closes_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("监听");
+    let addr = listener.local_addr().expect("地址");
+    let server = tokio::spawn(serve(listener, RelayConfig::default()));
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let hub = format!("ws://{addr}/hub?node_id=existing");
+        let (mut old, _) = connect_async(&hub).await.expect("旧控制通道");
+        let (mut link, _) = connect_async(format!("ws://{addr}/link?node_id=existing"))
+            .await
+            .expect("Link 接入");
+        let notice = old.next().await.expect("接入通知").expect("读取通知");
+        let notice: serde_json::Value =
+            serde_json::from_str(notice.to_text().expect("文本")).expect("通知");
+        let id = notice["conn_id"].as_str().expect("连接编号");
+        let (mut bridge, _) = connect_async(format!("ws://{addr}/bridge?conn_id={id}"))
+            .await
+            .expect("建桥");
+        let unlock = serde_json::json!({"type":"unlock", "conn_id":id});
+        old.send(Message::text(unlock.to_string()))
+            .await
+            .expect("请求放行");
+        let ack = old.next().await.expect("放行回执").expect("读取回执");
+        assert!(matches!(
+            serde_json::from_str(ack.to_text().expect("文本")),
+            Ok(RelayControlNotice::UnlockAck { ok: true, .. })
+        ));
+        let (mut new, _) = connect_async(&hub).await.expect("新控制通道");
+        assert!(matches!(
+            old.next().await,
+            None | Some(Err(_) | Ok(Message::Close(_)))
+        ));
+        link.send(Message::text("仍可用")).await.expect("桥接发送");
+        assert_eq!(
+            bridge.next().await.transpose().expect("桥接接收"),
+            Some(Message::text("仍可用"))
+        );
+
+        server.abort();
+        assert!(server.await.expect_err("服务应已取消").is_cancelled());
+        for socket in [&mut link, &mut bridge, &mut new] {
+            assert!(matches!(
+                socket.next().await,
+                None | Some(Err(_) | Ok(Message::Close(_)))
+            ));
+        }
+    })
+    .await
+    .expect("中继退出后仍有遗留连接");
+}

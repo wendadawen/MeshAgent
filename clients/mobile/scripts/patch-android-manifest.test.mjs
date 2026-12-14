@@ -15,6 +15,7 @@ const SAMPLE_MANIFEST = `<?xml version="1.0" encoding="utf-8"?>
 
 test("patchManifestXml 注入权限、adjustResize、singleTop 与 FileProvider 且幂等", () => {
   const once = patchManifestXml(SAMPLE_MANIFEST);
+  assert.match(once, /android\.permission\.ACCESS_NETWORK_STATE/);
   assert.match(once, /android\.permission\.CAMERA/);
   assert.match(once, /android\.permission\.REQUEST_INSTALL_PACKAGES/);
   assert.match(once, /android\.permission\.FOREGROUND_SERVICE_REMOTE_MESSAGING/);
@@ -46,6 +47,7 @@ test("patchMainActivityKt 注入安全区、返回键、通知 Intent 缓冲与�
   assert.match(once, /MeshAndroidUpdater/);
   assert.match(once, /ApkUpdater\(this, webView\)/);
   assert.match(once, /MeshAndroidHost/);
+  assert.match(once, /host\.startNetworkMonitor\(\)/);
   assert.match(once, /meshHost\?\.destroy\(\)/);
   assert.match(once, /KeepAliveService\.refreshNotification/);
   assert.match(once, /mesh-host-resume/);
@@ -120,10 +122,28 @@ test("Android 原生保活、剪贴板与恢复安装源码满足关键不变量
   assert.match(keepAlive, /ServiceCompat\.STOP_FOREGROUND_REMOVE/);
   assert.match(keepAlive, /stopSelf\(/);
   assert.match(keepAlive, /stateGeneration/);
-  assert.match(keepAlive, /fun updateKeepAlive\(/);
+  assert.doesNotMatch(keepAlive, /fun updateKeepAlive\(/);
+  assert.match(keepAlive, /Build\.VERSION\.SDK_INT < Build\.VERSION_CODES\.N/);
+  assert.match(keepAlive, /registerDefaultNetworkCallback/);
+  assert.match(keepAlive, /unregisterNetworkCallback/);
+  assert.match(keepAlive, /override fun onAvailable\(/);
+  assert.match(keepAlive, /override fun onLost\(/);
+  assert.match(keepAlive, /override fun onCapabilitiesChanged\(/);
+  assert.match(keepAlive, /TRANSPORT_WIFI/);
+  assert.match(keepAlive, /TRANSPORT_CELLULAR/);
+  assert.match(keepAlive, /removeCallbacks\(pendingNetworkResume\)/);
+  assert.match(keepAlive, /postDelayed\(pendingNetworkResume/);
+  assert.match(keepAlive, /mesh-host-resume/);
+  assert.match(keepAlive, /WeakReference<WebView>/);
+  assert.match(keepAlive, /networkMonitor\?\.unregister\(\)/);
 
   const hostBridge = readAndroidSrc("AndroidHostBridge.kt");
-  assert.match(hostBridge, /fun updateKeepAlive\(/);
+  assert.doesNotMatch(hostBridge, /fun updateKeepAlive\(/);
+  assert.match(hostBridge, /fun startNetworkMonitor\(\)/);
+  assert.match(hostBridge, /KeepAliveService\.bindWebView\(webView\)/);
+  assert.match(hostBridge, /KeepAliveService\.unbindWebView\(webView\)/);
+  assert.match(hostBridge, /networkMonitor\.register\(\)/);
+  assert.match(hostBridge, /networkMonitor\.unregister\(\)/);
   assert.match(hostBridge, /Looper\.myLooper\(\) == Looper\.getMainLooper\(\)/);
   assert.match(hostBridge, /activity\.runOnUiThread/);
   assert.match(hostBridge, /CountDownLatch\(1\)/);

@@ -76,9 +76,6 @@ impl SqliteStore {
                 _ => break,
             }
         }
-        if backwards {
-            page.reverse();
-        }
         Ok(page)
     }
 
@@ -380,6 +377,18 @@ impl Store for SqliteStore {
         self.event_page(None, start, i64::MAX, false, limit).await
     }
 
+    async fn list_recent_events(
+        &self,
+        before_seq: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let end = match before_seq {
+            Some(cursor) => as_i64(cursor, "before_seq")? - 1,
+            None => i64::MAX,
+        };
+        self.event_page(None, 0, end, true, limit).await
+    }
+
     async fn list_session_events_before(
         &self,
         session_id: &str,
@@ -390,7 +399,11 @@ impl Store for SqliteStore {
             Some(cursor) => as_i64(cursor, "before_seq")? - 1,
             None => i64::MAX,
         };
-        self.event_page(Some(session_id), 0, end, true, limit).await
+        let mut page = self
+            .event_page(Some(session_id), 0, end, true, limit)
+            .await?;
+        page.reverse();
+        Ok(page)
     }
 
     async fn list_session_events_range(

@@ -55,6 +55,15 @@ class AndroidHostBridge(
     )
 
     private val pendingSaves = mutableMapOf<String, PendingSave>()
+    private val networkMonitor = DefaultNetworkMonitor(activity) {
+        KeepAliveService.notifyNetworkChanged()
+    }
+
+    /** 绑定当前 WebView 并启动默认网络切换监听，确保未启动前台保活时前后台切网也能立即唤醒重连。 */
+    fun startNetworkMonitor() {
+        KeepAliveService.bindWebView(webView)
+        networkMonitor.register()
+    }
 
     /** Android 13+ 启动时按需申请一次通知权限，避免 Agent 审批/完工通知被系统静默拦截。 */
     fun ensureNotificationPermission() {
@@ -93,11 +102,6 @@ class AndroidHostBridge(
 
     @JavascriptInterface
     fun startKeepAlive(title: String?, text: String?) {
-        updateKeepAlive(title, text)
-    }
-
-    @JavascriptInterface
-    fun updateKeepAlive(title: String?, text: String?) {
         val cleanText = text?.trim().orEmpty()
         if (cleanText.isEmpty()) {
             KeepAliveService.stop(activity)
@@ -359,6 +363,8 @@ class AndroidHostBridge(
 
     @Synchronized
     fun destroy() {
+        networkMonitor.unregister()
+        KeepAliveService.unbindWebView(webView)
         val keys = pendingSaves.keys.toList()
         for (key in keys) {
             pendingSaves.remove(key)?.let { cleanupPendingSave(it) }

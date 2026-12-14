@@ -12,6 +12,7 @@ mod processes;
 mod prompt;
 mod pump;
 mod pump_decisions;
+mod queue_state;
 mod records;
 mod telemetry;
 mod turn;

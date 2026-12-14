@@ -51,11 +51,6 @@ fn show_notification(
     if let Some(id) = notif_id {
         builder = builder.id(id);
     }
-    if let Some(ref target) = payload.target {
-        for (key, value) in target.extra_entries() {
-            builder = builder.extra(key, value);
-        }
-    }
     match builder.show() {
         Ok(()) => true,
         Err(err) => {

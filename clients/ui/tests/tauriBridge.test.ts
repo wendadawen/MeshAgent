@@ -149,4 +149,77 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
     expect(stopKeepAlive).toHaveBeenCalledTimes(1);
     off();
   });
+
+  it("初始化、getHubState 与 stream_lagged 对账时同步刷新 Android 保活并清理 Activity 重建遗留服务", async () => {
+    const startKeepAlive = vi.fn();
+    const stopKeepAlive = vi.fn();
+    win.MeshAndroidHost = {
+      requestCameraPermission: vi.fn(),
+      startKeepAlive,
+      stopKeepAlive,
+    };
+
+    let emitEvent: ((ev: { payload: BridgeEvent }) => void) | null = null;
+    tauriMocks.listen.mockImplementation(
+      async (_name: string, cb: (ev: { payload: BridgeEvent }) => void) => {
+        emitEvent = cb;
+        return () => undefined;
+      },
+    );
+
+    const connected = (hubId: string, name: string) => ({
+      state: "connected" as const,
+      server: {
+        node_id: hubId,
+        name,
+        version: "0.7.5",
+        platform: "macos",
+        data_dir: "/tmp",
+        log_path: "",
+      },
+      latestSeq: 5,
+      latencyMs: 2,
+      via: "lan" as const,
+    });
+
+    // 1. 初始化对账：当前无任何在线 Hub，立即调用 stopKeepAlive 清理重建残留僵尸前台服务。
+    let hubStateReply: ReturnType<typeof connected> | { state: "disconnected"; reason: null } = {
+      state: "disconnected",
+      reason: null,
+    };
+    tauriMocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "mesh_list_hubs") {
+        return [
+          {
+            hubId: "hub-a",
+            name: "主机 A",
+            lanUrls: [],
+            relayUrl: null,
+            networkMode: "auto",
+          },
+        ];
+      }
+      if (cmd === "mesh_hub_state") return hubStateReply;
+      return undefined;
+    });
+
+    const bridge = createTauriBridge();
+    const off = bridge.subscribe(() => undefined);
+    await vi.waitFor(() => {
+      expect(stopKeepAlive).toHaveBeenCalledTimes(1);
+    });
+
+    // 2. getHubState 返回已连接时，同步点亮保活通知。
+    hubStateReply = connected("hub-a", "主机 A");
+    await bridge.getHubState("hub-a");
+    expect(startKeepAlive).toHaveBeenLastCalledWith("MeshAgent", "已连接 主机 A");
+
+    // 3. 收到 stream_lagged 时全量对账，若所有 Hub 已断开则立刻停服。
+    hubStateReply = { state: "disconnected", reason: null };
+    emitEvent!({ payload: { kind: "stream_lagged" } });
+    await vi.waitFor(() => {
+      expect(stopKeepAlive).toHaveBeenCalledTimes(2);
+    });
+    off();
+  });
 });

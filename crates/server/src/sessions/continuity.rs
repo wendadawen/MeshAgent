@@ -2,7 +2,7 @@
 //! 从本会话持久化事件流中提取最后一次成功/打断/切换之后的未确认请求与已执行工具结果，
 //! 拼入本轮发送给底层驱动的输入中，不跨会话、不跨 Agent，也不落盘修改原始用户消息。
 
-use mesh_protocol::{ErrorCode, Event, EventEnvelope, StreamChannel};
+use mesh_protocol::{ErrorCode, Event, EventEnvelope, StreamChannel, TurnKind};
 
 use crate::sessions::engine::Engine;
 
@@ -43,10 +43,12 @@ fn push_bounded(buf: &mut String, line: &str) {
 
 /// 若本会话在 `before_seq` 之前存在未确认的异常失败轮次，则拼出带断流续聊上下文的提示词；
 /// 正常完成、用户主动打断或刚切换 Agent 后的新一轮直接原样返回 `latest_text`。
+/// 所有落盘 `UserMessage` 的轮次（含系统唤醒）都必须走这里，否则先跑的唤醒轮会耗掉未完成请求的边界。
 pub(super) async fn recover_disconnected_turn(
     engine: &Engine,
     session_id: &str,
     before_seq: u64,
+    kind: TurnKind,
     latest_text: &str,
 ) -> String {
     let events = match engine
@@ -114,8 +116,18 @@ pub(super) async fn recover_disconnected_turn(
     }
 
     format!(
-        "[本会话上一轮因连接或进程异常未完成，以下为仅限本会话的未确认请求与已产生记录；已完成操作请勿重复执行]\n{body}\n\n[用户最新消息]\n{latest_text}"
+        "[本会话上一轮因连接或进程异常未完成，以下为仅限本会话的未确认请求与已产生记录；已完成操作请勿重复执行]\n{body}\n\n{}\n{latest_text}",
+        latest_label(kind)
     )
+}
+
+/// 用户对话轮次沿用「用户最新消息」；系统唤醒等非用户来源使用中性标签，避免把唤醒文本冒充用户输入。
+fn latest_label(kind: TurnKind) -> &'static str {
+    if kind == TurnKind::Chat {
+        "[用户最新消息]"
+    } else {
+        "[本轮最新输入]"
+    }
 }
 
 fn render_disconnected_tail(tail: &[EventEnvelope]) -> String {
@@ -193,6 +205,12 @@ mod tests {
             session_id: Some("s1".into()),
             event,
         }
+    }
+
+    #[test]
+    fn only_chat_turns_keep_the_user_label() {
+        assert_eq!(latest_label(TurnKind::Chat), "[用户最新消息]");
+        assert_eq!(latest_label(TurnKind::System), "[本轮最新输入]");
     }
 
     #[test]

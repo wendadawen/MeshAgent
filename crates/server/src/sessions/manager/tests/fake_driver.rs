@@ -22,6 +22,8 @@ pub(super) struct FakeDriver {
     pub approvals: Arc<Mutex<Vec<(String, ApprovalDecision)>>>,
     pub stop_gate: Option<Gate>,
     pub interrupt_gate: Option<Gate>,
+    /// 拉起闸门：`open` 先通知已进入，再等待放行，用于卡住冷启动窗口。
+    pub open_gate: Option<Gate>,
 }
 
 impl FakeDriver {
@@ -35,6 +37,7 @@ impl FakeDriver {
             approvals: Arc::default(),
             stop_gate: None,
             interrupt_gate: None,
+            open_gate: None,
         }
     }
 }
@@ -250,6 +253,10 @@ impl SessionDriver for FakeDriver {
             .lock()
             .await
             .push((self.kind, spec.external_id.clone()));
+        if let Some((entered, release)) = &self.open_gate {
+            entered.notify_one();
+            release.notified().await;
+        }
         if let Some(compacts) = &self.auto_compacts {
             compacts.lock().await.push((self.kind, spec.auto_compact));
         }

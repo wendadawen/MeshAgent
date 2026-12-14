@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 use crate::traits::{ConnectionState, ConnectionVia, ConnectorError};
 
 use super::routes::{DialError, dial_candidates};
-use super::{ConnMachine, PendingRpc, SessionEnd, until_cancelled};
+use super::{ConnMachine, PendingRpc, SessionEnd, until_cancelled, wait_rewake, wait_wake};
 
 /// 单连接最大同时在途 RPC 数量上限，防超时后堆积泄漏。
 const MAX_PENDING_RPCS: usize = 256;
@@ -146,15 +146,26 @@ impl ConnMachine {
         end
     }
 
-    async fn open_channel(&self) -> Result<(Box<dyn Channel>, ConnectionVia), SessionEnd> {
-        dial_candidates(
+    async fn open_channel(&mut self) -> Result<(Box<dyn Channel>, ConnectionVia), SessionEnd> {
+        let _ = self.wake_rx.borrow_and_update();
+        let rewake_ready_at = self
+            .last_rewake
+            .map(|t| t + self.args.timing.rewake_debounce);
+        let mut cancel_rx = self.cancel_rx.clone();
+        let mut wake_rx = self.wake_rx.clone();
+        let dial = dial_candidates(
             &self.args.dialer,
             &self.args.config,
             self.args.timing.handshake_timeout,
             Some(&self.cancel_rx),
-        )
-        .await
-        .map_err(|err| match err {
+        );
+        let res = tokio::select! {
+            biased;
+            _ = until_cancelled(&mut cancel_rx) => return Err(SessionEnd::Cancelled),
+            _ = wait_rewake(&mut wake_rx, rewake_ready_at) => return Err(SessionEnd::Rewake),
+            res = dial => res,
+        };
+        res.map_err(|err| match err {
             DialError::NoEndpoints => {
                 let reason = match self.args.config.network_mode {
                     crate::NetworkMode::RelayOnly => {
@@ -178,6 +189,10 @@ impl ConnMachine {
         io: &mut ConnIo,
         via: ConnectionVia,
     ) -> Result<LiveView, SessionEnd> {
+        let _ = self.wake_rx.borrow_and_update();
+        let rewake_ready_at = self
+            .last_rewake
+            .map(|t| t + self.args.timing.rewake_debounce);
         let since_seq = self.synced.then_some(self.last_seq);
         let hello = ClientFrame::Hello {
             protocol_version: PROTOCOL_VERSION,
@@ -190,6 +205,7 @@ impl ConnMachine {
         tokio::select! {
             biased;
             _ = until_cancelled(&mut cancel_rx) => Err(SessionEnd::Cancelled),
+            _ = wait_rewake(&mut self.wake_rx, rewake_ready_at) => Err(SessionEnd::Rewake),
             _ = tokio::time::sleep_until(deadline) => Err(SessionEnd::Lost("握手超时".into())),
             incoming = io.incoming.recv() => match incoming {
                 Some(Ok(Some(bytes))) => match decode_server(&bytes)? {
@@ -205,8 +221,6 @@ impl ConnMachine {
                         }
                         self.synced = true;
                         self.save_cursor();
-                        self.attempt = 0;
-                        self.backoff = self.args.timing.backoff_initial;
                         Ok(LiveView {
                             server,
                             latest_seq,
@@ -231,6 +245,9 @@ impl ConnMachine {
         mut view: LiveView,
         pending: &mut Pending,
     ) -> SessionEnd {
+        // 排空拨号/握手期间残留的旧唤醒代际，杜绝建连第 0ms 误触发 5s 主动探活。
+        let _ = self.wake_rx.borrow_and_update();
+        let connected_at = Instant::now();
         let mut next_id = 1u64;
         let mut beat = Beat::Idle {
             next: Instant::now(),
@@ -238,7 +255,7 @@ impl ConnMachine {
         let mut cancel_rx = self.cancel_rx.clone();
         let hub_id = self.hub_id().to_owned();
         let mut last_tick = (SystemTime::now(), Instant::now());
-        loop {
+        let end = loop {
             let deadline = match beat {
                 Beat::Idle { next } => next,
                 Beat::WaitAck { deadline } | Beat::Probe { deadline, .. } => deadline,
@@ -247,7 +264,7 @@ impl ConnMachine {
             let wake = tokio::select! {
                 biased;
                 _ = until_cancelled(&mut cancel_rx) => Wake::Cancel,
-                _ = self.args.wake.notified() => Wake::ProbeNow,
+                _ = wait_wake(&mut self.wake_rx) => Wake::ProbeNow,
                 _ = tokio::time::sleep_until(deadline) => Wake::Timer,
                 rpc = self.rpc_rx.recv() => Wake::Rpc(rpc),
                 incoming = io.incoming.recv() => Wake::Incoming(incoming),
@@ -336,7 +353,14 @@ impl ConnMachine {
                     }
                 },
             }
+        };
+        // 仅当连接稳定存活达到最小健康时长后才复位重连退避，避免握手后秒断陷入 200ms 自旋风暴。
+        if connected_at.elapsed() >= self.args.timing.min_healthy_duration {
+            self.attempt = 0;
+            self.backoff = self.args.timing.backoff_initial;
+            self.last_rewake = None;
         }
+        end
     }
 
     fn on_frame(

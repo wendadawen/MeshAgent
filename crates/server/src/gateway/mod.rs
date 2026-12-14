@@ -87,7 +87,7 @@ pub(crate) struct AppState {
     /// 服务停机广播信号，通知所有在途连接立刻结束并取消在途 RPC。
     pub shutdown_rx: watch::Receiver<bool>,
     /// 写指令幂等去重缓存。
-    pub idempotency: IdempotencyCache,
+    pub idempotency: Arc<IdempotencyCache>,
 }
 
 impl AppState {
@@ -291,7 +291,7 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         pre_hello_conns: Arc::new(Semaphore::new(64)),
         unauth_conns: Arc::new(Semaphore::new(16)),
         shutdown_rx: stop_rx.clone(),
-        idempotency: IdempotencyCache::new(),
+        idempotency: Arc::new(IdempotencyCache::new()),
     });
     let handle_discovery = discovery_path.clone();
     let relay_node_id = info.node_id.clone();

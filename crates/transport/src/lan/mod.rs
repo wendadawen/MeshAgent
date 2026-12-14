@@ -42,6 +42,13 @@ pub fn is_allowed_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// 候选生成、配对解码、直连共用同一规则。带网卡作用域的地址不能跨设备复用。
+pub(crate) fn is_allowed_lan_addr(addr: SocketAddr) -> bool {
+    addr.port() != 0
+        && !matches!(addr, SocketAddr::V6(v6) if v6.scope_id() != 0)
+        && is_allowed_lan_ip(addr.ip())
+}
+
 /// 校验局域网直连 WebSocket 地址：仅允许 `ws://<lan_ip>:<port>` 或 `/ws`，杜绝 SSRF、路径注入与凭据注入。
 fn validate_lan_ws_url(raw: &str) -> Result<String, TransportError> {
     let trimmed = raw.trim();
@@ -68,10 +75,7 @@ fn validate_lan_ws_url(raw: &str) -> Result<String, TransportError> {
         .as_str()
         .parse()
         .map_err(|_| TransportError::Connect("局域网连接地址必须使用合法 IP:端口".into()))?;
-    if sock.port() == 0
-        || matches!(sock, SocketAddr::V6(v6) if v6.scope_id() != 0)
-        || !is_allowed_lan_ip(sock.ip())
-    {
+    if !is_allowed_lan_addr(sock) {
         return Err(TransportError::Connect(
             "局域网连接地址仅允许合法端口的私网或本机回环 IP".into(),
         ));
@@ -101,7 +105,7 @@ pub(crate) async fn connect_lan(
         &normalized,
     )
     .await?;
-    let raw: Box<dyn Channel> = Box::new(WsChannel::from_client(socket, normalized, budget));
+    let raw: Box<dyn Channel> = Box::new(WsChannel::new(socket, normalized, budget, None));
     let ch = handshake_pinned_initiator(raw, pinned).await?;
     ch.unlock_large_frames().await?;
     Ok(ch)

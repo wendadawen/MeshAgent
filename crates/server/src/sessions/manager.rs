@@ -16,9 +16,10 @@ use tokio::sync::{Mutex, RwLock, broadcast};
 use crate::sessions::SessionError;
 use crate::sessions::collab::clean_delegated_models;
 use crate::sessions::engine::{self, Engine, now_ms};
-use crate::sessions::live::{self, LiveSession, is_busy};
+use crate::sessions::live::{LiveSession, is_busy};
+use crate::sessions::queue_state::{QueueGate, queue_snapshot};
 use crate::sessions::telemetry;
-use crate::sessions::turn::{begin_chat_turn, enqueue, spawn_cold_chat_turn};
+use crate::sessions::turn::{TurnSpec, enqueue, launch_turn};
 use crate::storage::Store;
 
 pub use controls::SwitchAgentParams;
@@ -194,7 +195,7 @@ impl SessionManager {
                 let state = live.inner.lock().await;
                 (
                     state.session.clone(),
-                    live::queue_snapshot(&state.queue),
+                    queue_snapshot(&state.queue),
                     state.pending.clone(),
                     state.pending_questions.clone(),
                 )
@@ -327,7 +328,10 @@ impl SessionManager {
             };
             (busy, is_top_level, deferred_ids)
         };
-        if busy {
+        let outcome = if busy {
+            // 先解除暂停再插话/入队：消息一旦被接受就不能再因收尾失败返回伪失败，诱发前端重发。
+            self.clear_auto_continue_paused(session_id, is_top_level)
+                .await?;
             let steered = steer
                 && crate::sessions::turn::try_steer(&self.engine, &live, text, &images).await?;
             let queue_id = if steered {
@@ -335,53 +339,25 @@ impl SessionManager {
             } else {
                 Some(enqueue(&self.engine, &live, text.to_owned(), images).await?)
             };
-            self.clear_auto_continue_paused(session_id, is_top_level)
-                .await?;
-            let total_ms = started_at.elapsed().as_millis() as u64;
-            tracing::debug!(
-                session_id,
-                busy = true,
-                steered,
-                lock_wait_ms,
-                total_ms,
-                images_count,
-                images_bytes,
-                "send_message 忙碌路径完成"
-            );
-            return Ok((queue_id.is_some(), queue_id));
-        }
-        if live.prepare_cold_launch(&self.engine).await? {
-            let db_ms =
-                spawn_cold_chat_turn(&self.engine, &live, text, images, is_top_level).await?;
+            (queue_id.is_some(), queue_id)
+        } else {
+            let spec = TurnSpec::chat(text, images, is_top_level);
+            launch_turn(&self.engine, &live, spec).await?;
             self.resolve_deferred_questions(&live, session_id, &deferred_ids, text)
                 .await;
-            tracing::debug!(
-                session_id,
-                cold = true,
-                lock_wait_ms,
-                db_ms,
-                total_ms = started_at.elapsed().as_millis() as u64,
-                images_count,
-                images_bytes,
-                "send_message 冷启动秒回并转入后台预热"
-            );
-            return Ok((false, None));
-        }
-        let timing = begin_chat_turn(&self.engine, &live, text, images, is_top_level).await?;
-        self.resolve_deferred_questions(&live, session_id, &deferred_ids, text)
-            .await;
-        let total_ms = started_at.elapsed().as_millis() as u64;
+            (false, None)
+        };
         tracing::debug!(
             session_id,
+            busy,
+            queued = outcome.0,
             lock_wait_ms,
-            db_ms = timing.db_ms,
-            send_turn_ms = timing.send_turn_ms,
-            total_ms,
+            total_ms = started_at.elapsed().as_millis() as u64,
             images_count,
             images_bytes,
-            "send_message 回合启动完成"
+            "send_message 完成"
         );
-        Ok((false, None))
+        Ok(outcome)
     }
 
     /// 回合启动成功后，将本次文字回复视为对异步提问的人工作答：移除并广播 `QuestionResolved`。
@@ -427,21 +403,14 @@ impl SessionManager {
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
-        let (removed, queue) = {
-            let mut state = live.inner.lock().await;
+        live.edit_queue(&self.engine, |state| {
             let removed = state.take_queued(queue_id)?;
-            if state.queue.is_empty() {
-                state.hold_queue = false;
+            if state.queue.is_empty() && state.gate == QueueGate::Held {
+                state.gate = QueueGate::Open;
             }
-            (removed, live::queue_snapshot(&state.queue))
-        };
-        engine::publish(
-            &self.engine,
-            Some(session_id),
-            Event::QueueUpdated { queue },
-        )
-        .await?;
-        Ok(removed)
+            Ok(removed)
+        })
+        .await
     }
 
     /// 扫描并休眠超过指定空闲时长的常驻驱动，运行中或待审批会话不会被回收。

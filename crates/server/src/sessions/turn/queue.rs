@@ -6,10 +6,11 @@ use mesh_protocol::{Event, ImageAttachment, QueuedMessage, SessionStatus, TurnKi
 use mesh_providers::{ProviderError, TurnInput};
 use uuid::Uuid;
 
-use super::{LaunchError, TurnSpec, after_launch, begin_turn_with_kind};
+use super::{LaunchError, TurnSpec, after_launch, launch_auto};
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
-use crate::sessions::live::{LiveSession, provider_err, queue_snapshot};
+use crate::sessions::live::{LiveSession, is_busy, provider_err};
+use crate::sessions::queue_state::{Next, QueueGate};
 
 /// 调用方持有本会话 action 锁，保证插话回执先于该轮结束事件落库。只在明确未投递时才排队。
 pub(in crate::sessions) async fn try_steer(
@@ -21,8 +22,7 @@ pub(in crate::sessions) async fn try_steer(
     let (session_id, turn_id, driver) = {
         let state = live.inner.lock().await;
         if state.session.status != SessionStatus::Running
-            || state.hold_queue
-            || state.promoted_next.is_some()
+            || state.gate != QueueGate::Open
             || state.cold_launching()
             || state.turn_kind() != Some(TurnKind::Chat)
         {
@@ -68,76 +68,91 @@ pub(in crate::sessions) async fn enqueue(
     images: Vec<ImageAttachment>,
 ) -> Result<String, SessionError> {
     let id = Uuid::new_v4().to_string();
-    let (session_id, queue) = {
-        let mut state = live.inner.lock().await;
-        let message = QueuedMessage {
-            id: id.clone(),
-            text,
-            images,
-            queued_at: now_ms(),
-        };
-        state.hold_queue = false;
-        state.queue.push_back(message);
-        (state.session.id.clone(), queue_snapshot(&state.queue))
+    let message = QueuedMessage {
+        id: id.clone(),
+        text,
+        images,
+        queued_at: now_ms(),
     };
-    engine::publish(engine, Some(&session_id), Event::QueueUpdated { queue }).await?;
+    live.edit_queue(engine, |state| {
+        // 新排队消息解除手动搁置；正被提升的队首保持优先。
+        if state.gate == QueueGate::Held {
+            state.gate = QueueGate::Open;
+        }
+        state.queue.push_back(message);
+        Ok(())
+    })
+    .await?;
     Ok(id)
 }
 
-async fn restore_promoted_front(engine: &Engine, live: &LiveSession, msg: QueuedMessage) {
-    let (sid, queue) = {
-        let mut state = live.inner.lock().await;
-        state.queue.push_front(msg);
-        (state.session.id.clone(), queue_snapshot(&state.queue))
-    };
-    if let Err(err) = engine::publish(engine, Some(&sid), Event::QueueUpdated { queue }).await {
-        tracing::warn!(session_id = %sid, "广播队列更新失败: {err}");
-    }
-}
-
-/// 空闲态提升和忙态收尾共用启动逻辑，只有尚未提交的消息可以再次入队。
+/// 空闲态提升：只有尚未提交的消息可以再次放回队首。
 pub(in crate::sessions) async fn launch_promoted_message(
     engine: &Engine,
     live: &Arc<LiveSession>,
     msg: QueuedMessage,
-    is_top_level: bool,
+    resume: bool,
 ) -> Result<(), SessionError> {
-    let result = launch_queued(engine, live, msg, is_top_level, true).await;
+    let next = Next::User { msg, resume };
+    let result = launch_next(engine, live, &next).await;
+    if matches!(result, Err(LaunchError::BeforeCommit(_))) {
+        let restored = live
+            .edit_queue(engine, |state| {
+                state.restore(next);
+                Ok(())
+            })
+            .await;
+        if let Err(err) = restored {
+            tracing::warn!("放回提升失败的排队消息时广播出错: {err}");
+        }
+    }
     after_launch(engine, live, result).await
 }
 
-async fn launch_queued(
+/// 启动收尾后选出的下一项；用户消息出队后先广播最新队列。
+async fn launch_next(
     engine: &Engine,
     live: &Arc<LiveSession>,
-    msg: QueuedMessage,
-    resume: bool,
-    publish_queue: bool,
+    next: &Next,
 ) -> Result<(), LaunchError> {
-    let result = async {
-        if publish_queue {
-            let (sid, queue) = {
-                let state = live.inner.lock().await;
-                (state.session.id.clone(), queue_snapshot(&state.queue))
-            };
-            engine::publish(engine, Some(&sid), Event::QueueUpdated { queue }).await?;
+    let spec = match next {
+        Next::User { msg, resume } => {
+            live.edit_queue(engine, |_| Ok(())).await?;
+            TurnSpec::chat(&msg.text, msg.images.clone(), *resume)
         }
-        live.ensure_driver(engine).await?;
-        let spec = TurnSpec {
-            kind: TurnKind::Chat,
-            text: &msg.text,
-            images: msg.images.clone(),
-            collab: None,
-            record_user_message: true,
-            clear_auto_continue_paused: resume,
-        };
-        begin_turn_with_kind(engine, live, spec).await?;
-        Ok(())
+        Next::System(text) => TurnSpec::system(text),
+        Next::Idle => return Ok(()),
+    };
+    launch_auto(engine, live, spec).await?;
+    Ok(())
+}
+
+/// 续跑在入库前失败：放回队首、搁置用户队列（让驱动可回收）并把会话标为 Error，避免静默卡死且让用户可见。
+async fn park_failed_launch(engine: &Engine, live: &LiveSession, next: Next) {
+    let parked = live
+        .edit_queue(engine, |state| {
+            state.restore(next);
+            if !state.queue.is_empty() {
+                state.gate = QueueGate::Held;
+            }
+            Ok(())
+        })
+        .await;
+    if let Err(err) = parked {
+        tracing::warn!("广播续跑失败后的队列状态出错: {err}");
     }
-    .await;
-    if matches!(result, Err(LaunchError::BeforeCommit(_))) {
-        restore_promoted_front(engine, live, msg).await;
+    let (rev, session) = {
+        let mut state = live.inner.lock().await;
+        if state.session.archived || state.current_turn.is_some() || is_busy(state.session.status) {
+            return;
+        }
+        state.session.status = SessionStatus::Error;
+        state.session.updated_at = now_ms();
+        state.snapshot()
+    };
+    if let Err(err) = live.persist_snapshot(engine, rev, &session, None).await {
+        tracing::warn!("持久化续跑失败状态出错: {err}");
     }
-    result
 }
 
 /// 所有终态走同一条续跑路径。连续投递失败时迭代消费已记账的轮次，避免递归和重复发送。
@@ -146,52 +161,27 @@ pub(in crate::sessions) async fn settle_after_turn(
     live: &Arc<LiveSession>,
 ) -> Result<(), SessionError> {
     loop {
-        let mut state = live.inner.lock().await;
-        if state.session.archived {
-            drop(state);
-            live.detach_if_idle_locked(engine, None).await;
-            return Ok(());
-        }
-        let result = if let Some(msg) = state.promoted_next.take() {
-            let resume = state.session.parent_id.is_none();
-            drop(state);
-            launch_queued(engine, live, msg, resume, false).await
-        } else if !state.hold_queue
-            && let Some(msg) = state.queue.pop_front()
-        {
-            drop(state);
-            launch_queued(engine, live, msg, false, true).await
-        } else if let Some(text) = state.system_queue.pop_front() {
-            drop(state);
-            let result = async {
-                live.ensure_driver(engine).await?;
-                let spec = TurnSpec {
-                    kind: TurnKind::System,
-                    text: &text,
-                    images: Vec::new(),
-                    collab: None,
-                    record_user_message: true,
-                    clear_auto_continue_paused: false,
-                };
-                begin_turn_with_kind(engine, live, spec).await?;
-                Ok(())
+        let (next, dirty) = {
+            let mut state = live.inner.lock().await;
+            if state.session.archived {
+                drop(state);
+                live.detach_if_idle_locked(engine, None).await;
+                return Ok(());
             }
-            .await;
-            if matches!(result, Err(LaunchError::BeforeCommit(_))) {
-                live.inner.lock().await.system_queue.push_front(text);
-            }
-            result
-        } else {
-            let dirty = state.mcp_dirty;
-            drop(state);
+            (state.take_next(), state.mcp_dirty)
+        };
+        if matches!(next, Next::Idle) {
             if dirty {
                 live.detach_if_idle_locked(engine, None).await;
             }
             return Ok(());
-        };
-        match result {
+        }
+        match launch_next(engine, live, &next).await {
             Ok(()) => return Ok(()),
-            Err(LaunchError::BeforeCommit(err)) => return Err(err),
+            Err(LaunchError::BeforeCommit(err)) => {
+                park_failed_launch(engine, live, next).await;
+                return Err(err);
+            }
             Err(LaunchError::Committed(err)) => {
                 tracing::warn!("排队轮次投递失败，继续处理下一项：{err}")
             }

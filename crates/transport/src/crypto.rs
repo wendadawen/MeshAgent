@@ -13,7 +13,7 @@ use base64::engine::general_purpose::STANDARD;
 use snow::params::{CipherChoice, DHChoice, HashChoice, NoiseParams};
 use snow::resolvers::{CryptoResolver, DefaultResolver};
 use snow::types::{Cipher, Dh, Hash, Random};
-use snow::{Builder, StatelessTransportState};
+use snow::{Builder, HandshakeState, StatelessTransportState};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
@@ -333,6 +333,24 @@ pub(crate) struct EncryptedChannel {
     poisoned: AtomicBool,
 }
 
+impl EncryptedChannel {
+    fn from_handshake(
+        inner: Box<dyn Channel>,
+        state: HandshakeState,
+    ) -> Result<Self, TransportError> {
+        let transport = state
+            .into_stateless_transport_mode()
+            .map_err(|e| TransportError::Codec(format!("进入 Noise 传输态失败: {e}")))?;
+        Ok(Self {
+            inner,
+            cipher: NoiseCipher::new(transport),
+            send_gate: Mutex::new(()),
+            recv_gate: Mutex::new(()),
+            poisoned: AtomicBool::new(false),
+        })
+    }
+}
+
 struct PoisonOnDrop<'a> {
     flag: &'a AtomicBool,
     armed: bool,
@@ -425,46 +443,35 @@ impl Channel for EncryptedChannel {
 /// 校验必须存在的 Hub 静态公钥指纹，并解析验证格式（局域网与 WSS 拨号共用）。
 pub(crate) fn require_pinned_pub_key(
     expected_pub_key: Option<&str>,
-) -> Result<&str, TransportError> {
+) -> Result<Vec<u8>, TransportError> {
     let key = expected_pub_key
         .map(str::trim)
         .filter(|k| !k.is_empty())
         .ok_or_else(|| {
             TransportError::PublicKeyMismatch("缺少 Hub 公钥指纹，拒绝建立未钉扎的加密通道".into())
         })?;
-    decode_public_key(key)?;
-    Ok(key)
+    decode_public_key(key)
 }
 
 /// 客户端（发起方）按临时密钥对执行带公钥钉扎的 Noise XX 握手。
 pub(crate) async fn handshake_pinned_initiator(
     inner: Box<dyn Channel>,
-    pinned_pub_key: &str,
+    pinned_pub_key: Vec<u8>,
 ) -> Result<Box<dyn Channel>, TransportError> {
     let kp = NoiseKeypair::generate()?;
-    let enc = handshake_initiator(inner, &kp, Some(pinned_pub_key)).await?;
-    Ok(Box::new(enc))
-}
-
-/// 客户端（发起方）执行 Noise XX 三步握手，并校验 Hub 静态公钥（若指定）。
-pub(crate) async fn handshake_initiator(
-    inner: Box<dyn Channel>,
-    local_keypair: &NoiseKeypair,
-    expected_remote_pub_b64: Option<&str>,
-) -> Result<EncryptedChannel, TransportError> {
-    let expected_remote = expected_remote_pub_b64.map(decode_public_key).transpose()?;
-    tokio::time::timeout(
+    let enc = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        run_initiator(inner, local_keypair, expected_remote.as_deref()),
+        run_initiator(inner, &kp, &pinned_pub_key),
     )
     .await
-    .map_err(|_| TransportError::Connect("Noise XX 握手超时".into()))?
+    .map_err(|_| TransportError::Connect("Noise XX 握手超时".into()))??;
+    Ok(Box::new(enc))
 }
 
 async fn run_initiator(
     inner: Box<dyn Channel>,
     local_keypair: &NoiseKeypair,
-    expected_remote: Option<&[u8]>,
+    expected_remote: &[u8],
 ) -> Result<EncryptedChannel, TransportError> {
     let mut state = noise_builder()?
         .local_private_key(&local_keypair.private)
@@ -490,11 +497,8 @@ async fn run_initiator(
 
     let remote_static = state
         .get_remote_static()
-        .ok_or_else(|| TransportError::Codec("未能获取 Hub 静态公钥".into()))?
-        .to_vec();
-    if let Some(expected) = expected_remote
-        && remote_static.as_slice() != expected
-    {
+        .ok_or_else(|| TransportError::Codec("未能获取 Hub 静态公钥".into()))?;
+    if remote_static != expected_remote {
         let _ = inner.close().await;
         return Err(TransportError::PublicKeyMismatch(
             "Hub 公钥指纹不匹配，疑似中间人或已重置，请重新配对".into(),
@@ -506,16 +510,7 @@ async fn run_initiator(
         .map_err(|e| TransportError::Codec(format!("Noise 握手第 3 步失败: {e}")))?;
     inner.send(buf[..n].to_vec()).await?;
 
-    let transport = state
-        .into_stateless_transport_mode()
-        .map_err(|e| TransportError::Codec(format!("进入 Noise 传输态失败: {e}")))?;
-    Ok(EncryptedChannel {
-        inner,
-        cipher: NoiseCipher::new(transport),
-        send_gate: Mutex::new(()),
-        recv_gate: Mutex::new(()),
-        poisoned: AtomicBool::new(false),
-    })
+    EncryptedChannel::from_handshake(inner, state)
 }
 
 /// 服务端（响应方）执行 Noise XX 三步握手。
@@ -565,16 +560,7 @@ async fn run_responder(
         .read_message(&msg3, &mut buf)
         .map_err(|e| TransportError::Codec(format!("Noise 握手第 3 步读取失败: {e}")))?;
 
-    let transport = state
-        .into_stateless_transport_mode()
-        .map_err(|e| TransportError::Codec(format!("进入 Noise 传输态失败: {e}")))?;
-    Ok(EncryptedChannel {
-        inner,
-        cipher: NoiseCipher::new(transport),
-        send_gate: Mutex::new(()),
-        recv_gate: Mutex::new(()),
-        poisoned: AtomicBool::new(false),
-    })
+    EncryptedChannel::from_handshake(inner, state)
 }
 
 fn noise_params() -> Result<NoiseParams, TransportError> {

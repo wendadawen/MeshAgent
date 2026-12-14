@@ -186,7 +186,7 @@ export async function refreshHub() {
       .then((reply) => {
         if (!isHubEpoch(epoch) || !claimSyncSeq("sessions", sessSeq)) return;
         if (reply.type !== "sessions") {
-          notifyNav.clearNotificationTargetForEpoch(epoch);
+          notifyNav.finishSessionsLoading(epoch);
           return;
         }
         restoreSessionList(reply.sessions, listToken);
@@ -200,7 +200,7 @@ export async function refreshHub() {
         }
       })
       .catch((err) => {
-        notifyNav.clearNotificationTargetForEpoch(epoch);
+        notifyNav.finishSessionsLoading(epoch);
         throw err;
       }),
     invoke({ type: "list_providers", force_refresh: false }).then((reply) => {

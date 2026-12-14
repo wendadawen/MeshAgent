@@ -6,24 +6,22 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use mesh_protocol::{Command, Reply};
-use mesh_transport::{
-    Dialer, MeshDialer, PairingPayload, decode_public_key, lan_url, sanitize_relay_url_for_pairing,
-    validate_relay_url,
-};
-use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, broadcast, mpsc, oneshot, watch};
+use mesh_transport::{Dialer, MeshDialer, PairingPayload, decode_public_key, lan_url};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::conn::pair::redeem_pairing_once;
 use crate::conn::{ConnArgs, ConnTiming, ConnectionProfile, PendingRpc, spawn_conn};
+use crate::store::normalize_relay_url;
 use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubEntry, HubEvent};
 
-/// 广播事件通道容量（大于服务端单批 2000 补齐上限，避免移动后台 WebView 挂起致 Lagged 丢帧）。
+/// 广播事件通道容量（缓冲重连补齐与瞬时突发流量，降低订阅方触发 `Lagged` 的概率）。
 const EVENTS_BROADCAST_CAP: usize = 4096;
 
 struct HubSlot {
     config: HubConfig,
     cancel_tx: watch::Sender<bool>,
-    wake: Arc<Notify>,
+    wake_tx: watch::Sender<u64>,
     state_rx: watch::Receiver<(ConnectionState, u64)>,
     rpc_tx: mpsc::Sender<PendingRpc>,
     join: JoinHandle<()>,
@@ -83,15 +81,10 @@ impl HubPool {
         decode_public_key(&pub_key).map_err(|err| {
             ConnectorError::InvalidPairingCode(format!("配对码中的 Hub 公钥无效: {err}"))
         })?;
-        let sanitized_relay = match payload
-            .relay_url
-            .as_deref()
-            .map(sanitize_relay_url_for_pairing)
-            .filter(|s| !s.is_empty())
-        {
-            Some(url) => Some(validate_relay_url(&url).map_err(|err| {
+        let sanitized_relay = match payload.relay_url.as_deref() {
+            Some(raw) => normalize_relay_url(raw).map_err(|err| {
                 ConnectorError::InvalidPairingCode(format!("配对码中的中继地址无效: {err}"))
-            })?),
+            })?,
             None => None,
         };
         let mut hub = HubConfig {
@@ -184,7 +177,9 @@ impl HubPool {
                     ConnectionState::Disconnected { .. }
                 )
             {
-                existing.wake.notify_one();
+                existing
+                    .wake_tx
+                    .send_modify(|seq| *seq = seq.wrapping_add(1));
                 return;
             }
         }
@@ -196,9 +191,9 @@ impl HubPool {
             .copied()
             .unwrap_or((0, false));
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (wake_tx, wake_rx) = watch::channel(0u64);
         let (state_tx, state_rx) = watch::channel((ConnectionState::Connecting, 0));
         let (rpc_tx, rpc_rx) = mpsc::channel(64);
-        let wake = Arc::new(Notify::new());
         let args = ConnArgs {
             config: config.clone(),
             dialer: Arc::clone(&self.dialer),
@@ -206,18 +201,17 @@ impl HubPool {
             cursors: Arc::clone(&self.cursors),
             active_gens: Arc::clone(&self.active_gens),
             conn_gen,
-            wake: Arc::clone(&wake),
             initial_seq,
             initial_synced,
             timing: self.timing,
         };
-        let join = spawn_conn(args, state_tx, rpc_rx, cancel_rx);
+        let join = spawn_conn(args, state_tx, rpc_rx, cancel_rx, wake_rx);
         lock(&self.hubs).insert(
             hub_id,
             HubSlot {
                 config,
                 cancel_tx,
-                wake,
+                wake_tx,
                 state_rx,
                 rpc_tx,
                 join,
@@ -240,6 +234,14 @@ impl HubPool {
         lock(&self.hubs)
             .get(hub_id)
             .map(|slot| slot.state_rx.borrow().0.clone())
+    }
+
+    /// 原子快照当前连接池中全部 Hub 的最新连接状态，供订阅端在广播 `Lagged` 后对账。
+    pub fn snapshot_states(&self) -> Vec<(String, ConnectionState)> {
+        lock(&self.hubs)
+            .iter()
+            .map(|(hub_id, slot)| (hub_id.clone(), slot.state_rx.borrow().0.clone()))
+            .collect()
     }
 
     /// 向指定 Hub 发送强类型 RPC 指令并等待带超时的响应。
@@ -285,7 +287,6 @@ impl HubPool {
         let existed = slot.is_some();
         if let Some(mut slot) = slot {
             let _ = slot.cancel_tx.send(true);
-            slot.wake.notify_one();
             if tokio::time::timeout(Duration::from_secs(2), &mut slot.join)
                 .await
                 .is_err()
@@ -332,6 +333,84 @@ async fn wait_ready(
         }
     }
     Err(ConnectorError::Disconnected(hub_id.to_owned()))
+}
+
+#[cfg(test)]
+impl HubPool {
+    pub(crate) fn set_test_slot_state(&self, hub_id: &str, state: ConnectionState) {
+        let mut hubs = lock(&self.hubs);
+        let (cancel_tx, _) = watch::channel(false);
+        let (wake_tx, _) = watch::channel(0u64);
+        let (_state_tx, state_rx) = watch::channel((state, 1));
+        let (rpc_tx, _rpc_rx) = mpsc::channel(1);
+        let join = tokio::spawn(std::future::pending::<()>());
+        if let Some(old) = hubs.insert(
+            hub_id.to_owned(),
+            HubSlot {
+                config: HubConfig {
+                    hub_id: hub_id.to_owned(),
+                    name: hub_id.to_owned(),
+                    lan_urls: Vec::new(),
+                    relay_url: None,
+                    hub_pub_key: None,
+                    token: None,
+                    network_mode: Default::default(),
+                },
+                cancel_tx,
+                wake_tx,
+                state_rx,
+                rpc_tx,
+                join,
+            },
+        ) {
+            old.join.abort();
+        }
+    }
+
+    pub(crate) fn remove_test_slot(&self, hub_id: &str) {
+        if let Some(slot) = lock(&self.hubs).remove(hub_id) {
+            slot.join.abort();
+        }
+    }
+
+    pub(crate) fn send_test_state(&self, hub_id: &str, state: ConnectionState) {
+        let _ = self.events_tx.send(HubEvent::StateChanged {
+            hub_id: hub_id.to_owned(),
+            state,
+        });
+    }
+
+    pub(crate) fn send_test_envelope(
+        &self,
+        hub_id: &str,
+        seq: u64,
+        session_id: Option<&str>,
+        event: mesh_protocol::Event,
+    ) {
+        let _ = self.events_tx.send(HubEvent::Envelope {
+            hub_id: hub_id.to_owned(),
+            envelope: mesh_protocol::EventEnvelope {
+                seq,
+                ts: 0,
+                session_id: session_id.map(str::to_owned),
+                event,
+            },
+        });
+    }
+
+    pub(crate) fn broadcast_test_lag(&self, hub_id: &str) {
+        for idx in 0..(EVENTS_BROADCAST_CAP + 16) {
+            let _ = self.events_tx.send(HubEvent::Envelope {
+                hub_id: hub_id.to_owned(),
+                envelope: mesh_protocol::EventEnvelope {
+                    seq: 0,
+                    ts: idx as i64,
+                    session_id: None,
+                    event: mesh_protocol::Event::BgTasksChanged,
+                },
+            });
+        }
+    }
 }
 
 #[cfg(test)]

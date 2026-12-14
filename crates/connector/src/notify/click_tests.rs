@@ -224,12 +224,7 @@ fn live_notifications_carry_real_ids_lowercase_kind_and_no_sensitive_text() {
     let cases = [
         (
             env(1, Some("s1"), finish("t1", true, None)),
-            vec![
-                ("hubId", "h1"),
-                ("sessionId", "s1"),
-                ("kind", "done"),
-                ("turnId", "t1"),
-            ],
+            json!({ "hubId": "h1", "sessionId": "s1", "kind": "done", "turnId": "t1" }),
         ),
         (
             env(
@@ -237,12 +232,7 @@ fn live_notifications_carry_real_ids_lowercase_kind_and_no_sensitive_text() {
                 Some("s1"),
                 finish("t2", false, Some("读取 /private/secret_token 失败")),
             ),
-            vec![
-                ("hubId", "h1"),
-                ("sessionId", "s1"),
-                ("kind", "failed"),
-                ("turnId", "t2"),
-            ],
+            json!({ "hubId": "h1", "sessionId": "s1", "kind": "failed", "turnId": "t2" }),
         ),
         (
             env(
@@ -250,21 +240,11 @@ fn live_notifications_carry_real_ids_lowercase_kind_and_no_sensitive_text() {
                 Some("s1"),
                 approval("ap1", "s1", "Bash", Some("Bearer sk-secret")),
             ),
-            vec![
-                ("hubId", "h1"),
-                ("sessionId", "s1"),
-                ("kind", "approval"),
-                ("requestId", "ap1"),
-            ],
+            json!({ "hubId": "h1", "sessionId": "s1", "kind": "approval", "requestId": "ap1" }),
         ),
         (
             env(4, Some("s1"), question("q1", "s1", false)),
-            vec![
-                ("hubId", "h1"),
-                ("sessionId", "s1"),
-                ("kind", "question"),
-                ("requestId", "q1"),
-            ],
+            json!({ "hubId": "h1", "sessionId": "s1", "kind": "question", "requestId": "q1" }),
         ),
         (
             env(
@@ -274,19 +254,17 @@ fn live_notifications_carry_real_ids_lowercase_kind_and_no_sensitive_text() {
                     request_id: "q2".into(),
                 },
             ),
-            vec![
-                ("hubId", "h1"),
-                ("sessionId", "c1"),
-                ("kind", "question"),
-                ("requestId", "q2"),
-            ],
+            json!({ "hubId": "h1", "sessionId": "c1", "kind": "question", "requestId": "q2" }),
         ),
     ];
     for (envelope, expected_extra) in cases {
         let out = n.process_envelope("h1", &envelope);
         assert_eq!(out.len(), 1);
         assert_eq!(
-            out[0].target.as_ref().map(NotifyTarget::extra_entries),
+            out[0]
+                .target
+                .clone()
+                .and_then(NotifyTarget::into_extra_value),
             Some(expected_extra)
         );
     }

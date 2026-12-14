@@ -1,6 +1,6 @@
 //! 协作续跑、子提问权威查询与受限唤醒原语：校验授权/暂停/真人优先，严格按实际可见轮次确认回执。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -11,7 +11,7 @@ use crate::sessions::collab::{PendingCollabTurn, live, truncate_chars};
 use crate::sessions::engine::{self, now_ms};
 use crate::sessions::live::LiveSession;
 use crate::sessions::manager::SessionManager;
-use crate::sessions::turn::begin_collab_continue_turn;
+use crate::sessions::turn::{TurnSpec, launch_turn};
 
 const MAX_COLLAB_CONTINUE_PROMPT_CHARS: usize = 16_000;
 
@@ -25,6 +25,13 @@ pub struct PendingCollabQuestion {
     pub prompt: String,
     pub deferred: bool,
     pub created_at: i64,
+}
+
+/// 父会话唤醒门禁结论。
+enum WakeGate {
+    Ready,
+    Busy,
+    Reject(SessionError),
 }
 
 impl SessionManager {
@@ -44,32 +51,14 @@ impl SessionManager {
         }
         let live = self.live_for(parent_id).await?;
         let _action = live.action.lock().await;
-        {
-            let state = live.inner.lock().await;
-            if state.session.parent_id.is_some() {
-                return Err(SessionError::InvalidInput(
-                    "仅顶层主会话支持协作自动继续".into(),
-                ));
-            }
-            if state.session.archived
-                || state.session.status != SessionStatus::Idle
-                || !state.queue.is_empty()
-                || !state.pending.is_empty()
-                || !state.pending_questions.is_empty()
-            {
-                return Ok(Vec::new());
-            }
-        }
-        if self.collab_auto_continue_paused(parent_id).await? {
+        if !matches!(
+            self.parent_wake_gate(&live, parent_id).await?,
+            WakeGate::Ready
+        ) {
             return Ok(Vec::new());
         }
         let pending = self.collect_valid_unhandled_turns(parent_id).await?;
         if pending.is_empty() {
-            return Ok(Vec::new());
-        }
-        // 仅静态读取已配置授权（不做 CLI 探测，且处于父 `action` 锁内，严禁阻塞在探测上）；
-        // 撤销全部授权后父会话不再挂载 mesh_team，已无读取子成果工具，不得唤醒或吞掉成果。
-        if !self.has_configured_delegated_models().await? {
             return Ok(Vec::new());
         }
         let (raw_prompt, explicit_ids) = format_batch(&pending);
@@ -83,8 +72,12 @@ impl SessionManager {
             return Ok(Vec::new());
         }
         live.touch().await;
-        live.ensure_driver(&self.engine).await?;
-        begin_collab_continue_turn(&self.engine, &live, &bounded_prompt).await?;
+        launch_turn(
+            &self.engine,
+            &live,
+            TurnSpec::hidden_system(&bounded_prompt),
+        )
+        .await?;
         live::mark_and_publish_handled(&self.engine, parent_id, &confirmed_ids, now_ms()).await
     }
 
@@ -121,49 +114,24 @@ impl SessionManager {
         {
             return Ok(false);
         }
-        let (is_idle, has_human_queue, has_blockers) = {
-            let state = live.inner.lock().await;
-            if state.session.parent_id.is_some() {
-                return Err(SessionError::InvalidInput(
-                    "仅顶层主会话允许处理子会话提问".into(),
-                ));
-            }
-            if state.session.archived {
-                return Err(SessionError::Archived);
-            }
-            if state.session.status == SessionStatus::Error {
-                return Err(SessionError::InvalidInput(
-                    "父会话处于错误状态，子提问直接转人工".into(),
-                ));
-            }
-            (
-                state.session.status == SessionStatus::Idle,
-                !state.queue.is_empty(),
-                !state.pending.is_empty() || !state.pending_questions.is_empty(),
-            )
-        };
-        if self.collab_auto_continue_paused(parent_id).await? {
-            return Err(SessionError::InvalidInput(
-                "父会话已暂停自动继续，子提问直接转人工".into(),
-            ));
-        }
-        if !self.has_configured_delegated_models().await? {
-            return Err(SessionError::InvalidInput(
-                "全局协作授权已撤销，子提问直接转人工".into(),
-            ));
-        }
-        if !is_idle || has_human_queue || has_blockers {
-            return Err(SessionError::Busy);
+        match self.parent_wake_gate(&live, parent_id).await? {
+            WakeGate::Ready => {}
+            WakeGate::Busy => return Err(SessionError::Busy),
+            WakeGate::Reject(err) => return Err(err),
         }
         live.touch().await;
-        live.ensure_driver(&self.engine).await?;
         if !self
             .is_child_question_awaiting_parent(parent_id, child_id, request_id)
             .await
         {
             return Ok(false);
         }
-        begin_collab_continue_turn(&self.engine, &live, &bounded_prompt).await?;
+        launch_turn(
+            &self.engine,
+            &live,
+            TurnSpec::hidden_system(&bounded_prompt),
+        )
+        .await?;
         Ok(true)
     }
 
@@ -208,6 +176,52 @@ impl SessionManager {
                 .then_with(|| a.request_id.cmp(&b.request_id))
         });
         items
+    }
+
+    /// 父会话唤醒统一门禁（调用方持父 `action` 锁）：顶层/归档/错误态/暂停/授权依次判定，
+    /// 全部通过后再区分空闲可唤醒与忙碌（正忙、有真人排队或待审批/提问）。
+    async fn parent_wake_gate(
+        &self,
+        live: &LiveSession,
+        parent_id: &str,
+    ) -> Result<WakeGate, SessionError> {
+        let ready = {
+            let state = live.inner.lock().await;
+            if state.session.parent_id.is_some() {
+                return Err(SessionError::InvalidInput(
+                    "仅顶层主会话支持协作唤醒".into(),
+                ));
+            }
+            if state.session.archived {
+                return Ok(WakeGate::Reject(SessionError::Archived));
+            }
+            if state.session.status == SessionStatus::Error {
+                return Ok(WakeGate::Reject(SessionError::InvalidInput(
+                    "父会话处于错误状态，子提问直接转人工".into(),
+                )));
+            }
+            state.session.status == SessionStatus::Idle
+                && state.queue.is_empty()
+                && state.pending.is_empty()
+                && state.pending_questions.is_empty()
+        };
+        if self.collab_auto_continue_paused(parent_id).await? {
+            return Ok(WakeGate::Reject(SessionError::InvalidInput(
+                "父会话已暂停自动继续，子提问直接转人工".into(),
+            )));
+        }
+        // 仅静态读取已配置授权（不做 CLI 探测，且处于父 `action` 锁内，严禁阻塞在探测上）；
+        // 撤销全部授权后父会话不再挂载 mesh_team，已无读取子成果工具，不得唤醒或吞掉成果。
+        if !self.has_configured_delegated_models().await? {
+            return Ok(WakeGate::Reject(SessionError::InvalidInput(
+                "全局协作授权已撤销，子提问直接转人工".into(),
+            )));
+        }
+        Ok(if ready {
+            WakeGate::Ready
+        } else {
+            WakeGate::Busy
+        })
     }
 
     /// 恢复协作只认用户的实际暂停状态，不能从近期对话反推。
@@ -290,20 +304,20 @@ impl SessionManager {
     }
 }
 
+/// 仅确认属于当前未处理集合、且在最终提示词中完整可见的轮次；
+/// 显式 ID 数超过待处理总数（重复或越界注入）即 fail-closed 返回空，绝不扩大确认范围。
 fn resolve_confirmed_turn_ids(
     pending: &[PendingCollabTurn],
     explicit_ids: &[String],
     bounded_prompt: &str,
 ) -> Vec<String> {
-    let valid_ids: HashSet<&str> = pending.iter().map(|p| p.turn.turn_id.as_str()).collect();
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    if explicit_ids.len() > pending.len() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::with_capacity(explicit_ids.len());
     for id in explicit_ids {
-        let id_str = id.as_str();
-        if valid_ids.contains(id_str)
-            && contains_turn_id(bounded_prompt, id_str)
-            && seen.insert(id_str)
-        {
+        let known = pending.iter().any(|p| p.turn.turn_id == *id);
+        if known && contains_turn_id(bounded_prompt, id) && !out.contains(id) {
             out.push(id.clone());
         }
     }
@@ -335,4 +349,56 @@ fn contains_turn_id(text: &str, turn_id: &str) -> bool {
         offset = start + step;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(id: &str) -> PendingCollabTurn {
+        PendingCollabTurn {
+            child_title: "子会话".into(),
+            turn: CollabTurn {
+                turn_id: id.into(),
+                parent_id: "p".into(),
+                child_id: "c".into(),
+                round: 1,
+                status: CollabTurnStatus::Done,
+                start_seq: None,
+                end_seq: None,
+                summary: None,
+                error: None,
+                handled_at: None,
+                created_at: 0,
+                finished_at: None,
+            },
+        }
+    }
+
+    #[test]
+    fn confirmed_ids_are_subset_of_pending_and_visible_in_prompt() {
+        let items = [pending("turn-1"), pending("turn-2")];
+        let ids = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let prompt = "已完成 turn-1，turn-22 与 turn-2…";
+        // 仅确认完整可见的已知轮次：前缀误命中、截断半截 ID 与未知 ID 都不算。
+        assert_eq!(
+            resolve_confirmed_turn_ids(&items, &ids(&["turn-1", "turn-2"]), prompt),
+            ids(&["turn-1"])
+        );
+        assert_eq!(
+            resolve_confirmed_turn_ids(&items, &ids(&["turn-9"]), "turn-9"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn oversized_explicit_id_list_fails_closed() {
+        let items = [pending("turn-1")];
+        let flood: Vec<String> = ["turn-1", "turn-1", "turn-x"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        // 显式 ID 数超过待处理总数（重复或越界注入）一律不确认，绝不扩大确认范围。
+        assert!(resolve_confirmed_turn_ids(&items, &flood, "turn-1 turn-x").is_empty());
+    }
 }

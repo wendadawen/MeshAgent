@@ -1,9 +1,10 @@
 // 会话历史加载与向前翻页：按单次请求缓冲身份与 Hub 代际号隔离过期回包，按序回放加载期事件。
 
+import type { EventEnvelope } from "../protocol";
 import { applyCollabTurnUpdated, commitCollabSnapshot } from "./collaboration";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { errorText, reportError, toError, unexpected } from "./errors";
-import { applyContextWatermark, loadingBuffers, useMesh, type LoadingBuffer } from "./store";
+import { loadingBuffers, useMesh, type LoadingBuffer } from "./store";
 import {
   EMPTY_TIMELINE,
   foldEvents,
@@ -89,19 +90,12 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
         buffer.events.filter((e) => e.event.type !== "collab_turn_updated"),
         reconciled,
       );
-      let latestSession = detail.session;
-      let latestQueue = detail.queue;
-      for (const env of buffer.events) {
-        if (env.event.type === "session_updated" && (env.seq === 0 || env.seq > detailSeq)) {
-          if (env.event.session.updated_at >= latestSession.updated_at) {
-            latestSession = env.event.session;
-          }
-        } else if (env.event.type === "context_updated" && (env.seq === 0 || env.seq > detailSeq)) {
-          latestSession = applyContextWatermark(latestSession, env.event);
-        } else if (env.event.type === "queue_updated" && (env.seq === 0 || env.seq > detailSeq)) {
-          latestQueue = env.event.queue;
-        }
-      }
+      // 加载期间的实时 session_updated / context_updated / queue_updated 已由 store.ts::ingest 写入，
+      // 仅在不存在更新事件时用 detail 快照补齐，避免重复维护两套合并逻辑产生分叉。
+      const hasNewer = (type: EventEnvelope["event"]["type"]) =>
+        buffer.events.some((e) => e.event.type === type && (e.seq === 0 || e.seq > detailSeq));
+      const hasLiveSession = hasNewer("session_updated") || hasNewer("context_updated");
+      const hasLiveQueue = hasNewer("queue_updated");
       const timeline: Timeline = {
         ...folded,
         loaded: true,
@@ -114,19 +108,21 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
         const { [sessionId]: _old, ...rest } = s.timelines;
         const merged = pruneTimelines({ ...rest, [sessionId]: timeline }, [s.activeId, sessionId]);
         const { [sessionId]: _errCleared, ...restErrors } = s.sessionLoadErrors;
-        const sessions = s.sessions.some((x) => x.id === latestSession.id)
-          ? s.sessions.map((x) =>
-              x.id === latestSession.id && latestSession.updated_at >= x.updated_at
-                ? latestSession
-                : x,
-            )
-          : s.sessions;
-        if (latestSession.parent_id || detail.collab === undefined) {
+        const sessions =
+          !hasLiveSession && s.sessions.some((x) => x.id === detail.session.id)
+            ? s.sessions.map((x) =>
+                x.id === detail.session.id && detail.session.updated_at >= x.updated_at
+                  ? detail.session
+                  : x,
+              )
+            : s.sessions;
+        const queues = hasLiveQueue ? s.queues : { ...s.queues, [sessionId]: detail.queue };
+        if (detail.session.parent_id || detail.collab === undefined) {
           return {
             sessions,
             timelines: merged,
             sessionLoadErrors: restErrors,
-            queues: { ...s.queues, [sessionId]: latestQueue },
+            queues,
           };
         }
         const { [sessionId]: _dirty, ...restDirty } = s.collabDirty;
@@ -154,7 +150,7 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
           sessions,
           timelines: merged,
           sessionLoadErrors: restErrors,
-          queues: { ...s.queues, [sessionId]: latestQueue },
+          queues,
           ...next,
         };
       });

@@ -2,87 +2,133 @@
 
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
-use mesh_transport::shared::{MAX_WS_FRAME_BYTES, send_fragmented};
+use futures_util::{SinkExt, StreamExt, stream};
+use mesh_transport::shared::send_fragmented;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
+use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::Data;
-use tokio_tungstenite::tungstenite::{Bytes, Message};
-use tracing::debug;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tracing::{debug, warn};
 
 use crate::guard::{LimitedStream, PrefixedStream};
 
-pub(crate) const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const RELAY_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const BRIDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(crate) type WsStream = WebSocketStream<PrefixedStream<LimitedStream<TcpStream>>>;
 
-pub(crate) async fn close_quietly(ws: &mut WsStream) {
-    let _ = tokio::time::timeout(RELAY_CLOSE_TIMEOUT, ws.close(None)).await;
+pub(crate) async fn close_ws(
+    writer: &mut (impl SinkExt<Message, Error = WsError> + Unpin),
+    side: &str,
+) {
+    match timeout(RELAY_CLOSE_TIMEOUT, writer.close()).await {
+        Ok(Ok(())) | Ok(Err(WsError::AlreadyClosed | WsError::ConnectionClosed)) => {}
+        Ok(Err(err)) => debug!(side, error = %err, "中继关闭写端失败"),
+        Err(_) => debug!(side, "中继关闭写端超时"),
+    }
 }
 
-pub(crate) async fn pipe_bidirectional(link_ws: WsStream, hub_ws: WsStream) {
-    let (mut link_tx, mut link_rx) = link_ws.split();
-    let (mut hub_tx, mut hub_rx) = hub_ws.split();
+pub(crate) async fn pipe_bidirectional<S: AsyncRead + AsyncWrite + Unpin>(
+    link_ws: WebSocketStream<S>,
+    hub_ws: WebSocketStream<S>,
+    early: Vec<Message>,
+) {
+    let (mut link_tx, link_rx) = link_ws.split();
+    let (mut hub_tx, hub_rx) = hub_ws.split();
+    // 早到帧也走同一个泵，保序且不阻塞反向流量。
+    let link_rx = stream::iter(early.into_iter().map(Ok)).chain(link_rx);
+    let activity = Notify::new();
+    let idle = async {
+        while timeout(BRIDGE_IDLE_TIMEOUT, activity.notified())
+            .await
+            .is_ok()
+        {}
+    };
+    tokio::select! {
+        _ = pump(link_rx, &mut hub_tx, "link→hub", &activity) => {}
+        _ = pump(hub_rx, &mut link_tx, "hub→link", &activity) => {}
+        _ = idle => debug!("中继桥接双向空闲超时"),
+    }
+    tokio::join!(close_ws(&mut hub_tx, "hub"), close_ws(&mut link_tx, "link"));
+}
 
-    loop {
-        tokio::select! {
-            item = link_rx.next() => match item {
-                Some(Ok(msg)) => {
-                    if forward_msg(&mut hub_tx, msg).await.is_err() {
-                        break;
-                    }
-                }
-                _ => break,
-            },
-            item = hub_rx.next() => match item {
-                Some(Ok(msg)) => {
-                    if forward_msg(&mut link_tx, msg).await.is_err() {
-                        break;
-                    }
-                }
-                _ => break,
-            },
-            _ = tokio::time::sleep(BRIDGE_IDLE_TIMEOUT) => {
-                debug!("中继桥接空闲超时，已自动关闭");
-                break;
+async fn pump(
+    mut reader: impl StreamExt<Item = Result<Message, WsError>> + Unpin,
+    writer: &mut (impl SinkExt<Message, Error = WsError> + Unpin),
+    direction: &str,
+    activity: &Notify,
+) {
+    while let Some(item) = reader.next().await {
+        let msg = match item {
+            Ok(msg) => msg,
+            Err(err) => {
+                debug!(direction, error = %err, "中继读取失败");
+                return;
             }
+        };
+        activity.notify_one();
+        let bytes = msg.len();
+        let (payload, opcode) = match msg {
+            Message::Binary(data) => (data, Data::Binary),
+            Message::Text(data) => (data.into(), Data::Text),
+            Message::Close(frame) => {
+                debug!(direction, bytes, code = ?frame.map(|f| f.code), "中继收到对端关闭帧");
+                return;
+            }
+            // Ping/Pong 只属于当前这条连接，继续读取会驱动协议栈刷出自动回执。
+            _ => continue,
+        };
+        if let Err(err) = send_fragmented(writer, payload, opcode).await {
+            warn!(direction, bytes, error = %err, "中继转发失败");
+            return;
         }
     }
-    let _ = tokio::time::timeout(RELAY_CLOSE_TIMEOUT, hub_tx.close()).await;
-    let _ = tokio::time::timeout(RELAY_CLOSE_TIMEOUT, link_tx.close()).await;
+    debug!(direction, "中继对端已断开");
 }
 
-/// 按 64 KiB 标准 RFC 6455 分片转发大二进制/文本消息，与收端 `max_frame_size = 64 KiB` 严格对齐。
-async fn forward_fragmented<S, E>(sink: &mut S, bytes: Bytes, first: Data) -> Result<(), ()>
-where
-    S: SinkExt<Message, Error = E> + Unpin,
-{
-    tokio::time::timeout(RELAY_WRITE_TIMEOUT, send_fragmented(sink, bytes, first))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{DuplexStream, duplex};
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    async fn pair() -> (WebSocketStream<DuplexStream>, WebSocketStream<DuplexStream>) {
+        let (client, relay) = duplex(1024);
+        (
+            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            WebSocketStream::from_raw_socket(relay, Role::Server, None).await,
+        )
+    }
+
+    #[tokio::test]
+    async fn blocked_writer_does_not_block_reverse_traffic_or_forward_ping() {
+        let (mut link, left) = pair().await;
+        let (mut hub, right) = pair().await;
+        let bridge = tokio::spawn(pipe_bidirectional(left, right, Vec::new()));
+        timeout(Duration::from_secs(2), async {
+            link.send(Message::Ping(vec![1].into()))
+                .await
+                .expect("探活");
+            assert_eq!(
+                link.next().await.transpose().expect("回复"),
+                Some(Message::Pong(vec![1].into()))
+            );
+            // 数据大于内存管道；Hub 暂时不读，确保 link→hub 写入尚未完成。
+            let large = Message::binary(vec![7; 8192]);
+            link.send(large.clone()).await.expect("大消息");
+            hub.send(Message::text("反向消息")).await.expect("反向发送");
+            assert_eq!(
+                link.next().await.transpose().expect("反向接收"),
+                Some(Message::text("反向消息"))
+            );
+            assert_eq!(hub.next().await.transpose().expect("正向接收"), Some(large));
+            link.close(None).await.expect("关闭");
+            bridge.await.expect("桥接退出");
+        })
         .await
-        .map_err(|_| ())?
-        .map_err(|_| ())
-}
-
-pub(crate) async fn forward_msg<S, E>(sink: &mut S, msg: Message) -> Result<(), ()>
-where
-    S: SinkExt<Message, Error = E> + Unpin,
-{
-    match msg {
-        Message::Binary(bytes) if bytes.len() > MAX_WS_FRAME_BYTES => {
-            forward_fragmented(sink, bytes, Data::Binary).await
-        }
-        Message::Text(text) if text.len() > MAX_WS_FRAME_BYTES => {
-            forward_fragmented(sink, text.into(), Data::Text).await
-        }
-        Message::Binary(_) | Message::Text(_) | Message::Ping(_) | Message::Pong(_) => {
-            match tokio::time::timeout(RELAY_WRITE_TIMEOUT, sink.send(msg)).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(_)) | Err(_) => Err(()),
-            }
-        }
-        Message::Close(_) => Err(()),
-        Message::Frame(_) => Ok(()),
+        .expect("反向通信被慢写阻塞");
     }
 }

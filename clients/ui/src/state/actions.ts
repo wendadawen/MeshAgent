@@ -3,6 +3,7 @@
 import type {
   ApprovalDecision,
   Command,
+  ErrorCode,
   ImageAttachment,
   PermissionMode,
   ProviderKind,
@@ -11,10 +12,12 @@ import { interruptAll, refreshCollabIfDirty } from "./collaboration";
 import { currentHubEpoch, currentHubGen, invoke, isHubEpoch, isHubGen } from "./connection";
 import { claimSyncSeq, nextSyncSeq } from "./hubSync";
 import {
+  attachDraftSendKey,
   clearSentDraft,
   commitCreatedNewChatDraft,
   prepareNewChatState,
   prependHubDraft,
+  readDraftSendKey,
   restoreFailedNewChatDraft,
   stashCurrentNewChat,
 } from "./drafts";
@@ -28,6 +31,14 @@ import { recordLocalSessionCreated, toast, upsertFreshSession, useMesh } from ".
 import type { Draft, QueuedMessage } from "./types";
 
 export { ensureLoaded, loadEarlier, retryLoadSession };
+
+/** 仅在断线/超时/传输异常等不确定失败时保留幂等键，明确业务拒绝则下次重发生成新键。 */
+const UNCERTAIN_SEND_ERRORS: ReadonlySet<ErrorCode> = new Set([
+  "timeout",
+  "disconnected",
+  "transport",
+  "unknown",
+]);
 
 function makeIdempotencyKey(): string {
   return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -217,12 +228,22 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
       prefs.last,
     );
     prefs.setLastForHub(targetHubId, { permission: input.permission, dir: input.dir ?? prev.dir });
-    const ok = await send(session.id, draft.text, draft.images);
-    if (!ok && isHubGen(targetHubId, hubGen)) {
+    const firstKey = readDraftSendKey(draft) || makeIdempotencyKey();
+    const res = await sendMessageWithKey(
+      session.id,
+      draft.text,
+      draft.images,
+      false,
+      undefined,
+      firstKey,
+    );
+    if (!res.ok && isHubGen(targetHubId, hubGen)) {
+      const base: Draft = { text: draft.text, images: draft.images };
+      const restored = res.uncertain ? attachDraftSendKey(base, firstKey) : base;
       // 创建成功后发送失败时，在对应 Hub 真实会话里恢复草稿，重试不再创建空会话。
-      useMesh.setState((s) => prependHubDraft(s, targetHubId, session.id, draft));
+      useMesh.setState((s) => prependHubDraft(s, targetHubId, session.id, restored));
     }
-    return ok;
+    return res.ok;
   } catch (err) {
     if (cleared && isHubGen(targetHubId, hubGen)) {
       useMesh.setState((s) => restoreFailedNewChatDraft(s, targetHubId, savedNewChat, draft));
@@ -274,19 +295,21 @@ export async function switchSessionAgent(input: SwitchAgentInput): Promise<boole
   }
 }
 
-export async function send(
+async function sendMessageWithKey(
   sessionId: string,
   text: string,
   images: ImageAttachment[],
-  steer = false,
+  steer: boolean,
   draftSnapshot?: Draft,
-): Promise<boolean> {
+  explicitKey?: string,
+): Promise<{ ok: boolean; uncertain: boolean }> {
   clearNotificationTarget();
   const body = text.trim();
-  if (!body && images.length === 0) return false;
+  if (!body && images.length === 0) return { ok: false, uncertain: false };
   const epoch = currentHubEpoch();
   const targetHubId = useMesh.getState().hubId;
   const hubGen = currentHubGen(targetHubId);
+  const idempotencyKey = explicitKey || readDraftSendKey(draftSnapshot) || makeIdempotencyKey();
   let cleared = false;
   if (draftSnapshot && isHubGen(targetHubId, hubGen)) {
     // 发出前立即乐观清空本次发送的草稿，避免等待 RPC 期间新输入与旧文本粘连。
@@ -303,17 +326,30 @@ export async function send(
       text: body,
       images,
       steer,
-      idempotency_key: makeIdempotencyKey(),
+      idempotency_key: idempotencyKey,
     });
-    return true;
+    return { ok: true, uncertain: false };
   } catch (err) {
+    const uncertain = UNCERTAIN_SEND_ERRORS.has(toError(err).code);
     if (cleared && draftSnapshot && isHubGen(targetHubId, hubGen)) {
+      const base: Draft = { text: draftSnapshot.text, images: draftSnapshot.images };
+      const restored = uncertain ? attachDraftSendKey(base, idempotencyKey) : base;
       // 发送失败时无损回填到归属 Hub 同周期当前草稿前部，绝不覆盖用户新敲的文字。
-      useMesh.setState((s) => prependHubDraft(s, targetHubId, sessionId, draftSnapshot));
+      useMesh.setState((s) => prependHubDraft(s, targetHubId, sessionId, restored));
     }
     if (isHubEpoch(epoch)) reportError(err);
-    return false;
+    return { ok: false, uncertain };
   }
+}
+
+export async function send(
+  sessionId: string,
+  text: string,
+  images: ImageAttachment[],
+  steer = false,
+  draftSnapshot?: Draft,
+): Promise<boolean> {
+  return (await sendMessageWithKey(sessionId, text, images, steer, draftSnapshot)).ok;
 }
 
 const inFlightQueueOps = new Set<string>();

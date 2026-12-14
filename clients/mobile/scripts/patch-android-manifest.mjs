@@ -101,6 +101,7 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
         }
         fitPageToVisibleArea()
         host.ensureNotificationPermission()
+        host.startNetworkMonitor()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 webView.evaluateJavascript(

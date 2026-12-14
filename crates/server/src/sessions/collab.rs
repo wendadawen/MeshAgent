@@ -17,7 +17,7 @@ use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{FinishedTurn, is_busy};
 use crate::sessions::manager::SessionManager;
-use crate::sessions::turn::{TurnOutcome, begin_collab_turn};
+use crate::sessions::turn::{TurnOutcome, TurnSpec, launch_turn};
 use crate::storage::StoreError;
 
 pub(in crate::sessions) use live::publish_collab_turn_locked;
@@ -410,8 +410,13 @@ impl SessionManager {
             .next_collab_dispatch(parent_id, child_id, turn_id)
             .await?;
         live.touch().await;
+        // 派工方需同步得知拉起失败（否则父会话会误以为已开工并永久等待），故此处保持同步预热。
         live.ensure_driver(&self.engine).await?;
-        begin_collab_turn(&self.engine, &live, TurnKind::Chat, text, dispatch).await
+        let spec = TurnSpec::collab(TurnKind::Chat, text, dispatch);
+        let launched = launch_turn(&self.engine, &live, spec).await?;
+        launched
+            .collab
+            .ok_or_else(|| SessionError::Storage("协作轮次启动记录缺失".into()))
     }
 
     /// 由持有子会话操作锁的派工和父代答路径共用。

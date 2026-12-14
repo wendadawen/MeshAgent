@@ -29,18 +29,38 @@ type NewChatOpts = { dir?: string | null; noDir?: boolean; initialDraft?: string
 
 export const EMPTY_DRAFT: Draft = { text: "", images: [] };
 
+const draftSendKeys = new WeakMap<Draft, string>();
+
+/** 读取挂在草稿快照引用上的重试幂等键（未绑定时返回 undefined）。 */
+export function readDraftSendKey(draft: Draft | undefined | null): string | undefined {
+  return draft ? draftSendKeys.get(draft) : undefined;
+}
+
+/** 为草稿快照绑定发送幂等键（仅与当前不可变对象关联，用户编辑产生新对象时自动失效）。 */
+export function attachDraftSendKey(draft: Draft, key: string): Draft {
+  draftSendKeys.set(draft, key);
+  return draft;
+}
+
 const hasDraft = (draft: Draft | undefined | null): draft is Draft =>
   Boolean(draft && (draft.text.length > 0 || draft.images.length > 0));
 
 function mergeDrafts(first: Draft, second: Draft | undefined, maxImages?: number): Draft {
-  const images = hasDraft(second) ? [...first.images, ...second.images] : first.images;
+  const hasSecond = hasDraft(second);
+  const images = hasSecond ? [...first.images, ...second.images] : first.images;
   const text =
-    hasDraft(second) && first.text.trim() && second.text.trim()
+    hasSecond && first.text.trim() && second.text.trim()
       ? `${first.text}\n${second.text}`
       : first.text.trim()
         ? first.text
         : second?.text || first.text || "";
-  return { text, images: maxImages ? images.slice(0, maxImages) : images };
+  const sliced = maxImages ? images.slice(0, maxImages) : images;
+  const merged: Draft = { text, images: sliced };
+  // 仅当未拼入新草稿且图片未被截断时延续原幂等键；内容发生变化必须换新键。
+  const key =
+    !hasSecond && sliced.length === first.images.length ? draftSendKeys.get(first) : undefined;
+  if (key) draftSendKeys.set(merged, key);
+  return merged;
 }
 
 function pruneDrafts(drafts: Record<string, Draft>): Record<string, Draft> {

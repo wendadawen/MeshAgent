@@ -3,6 +3,7 @@
 use super::*;
 use crate::traits::NetworkMode;
 use std::sync::atomic::AtomicU32;
+use tokio::sync::Notify;
 
 fn welcome() -> ServerFrame {
     ServerFrame::Welcome {
@@ -366,4 +367,179 @@ async fn client_serializes_removal_and_network_replacement_with_connect() {
     .await
     .expect("生命周期操作死锁");
     std::fs::remove_dir_all(dir).expect("清理测试目录");
+}
+
+#[tokio::test]
+async fn stale_wake_during_handshake_does_not_trigger_probe_on_steady_entry() {
+    let (listener, config) = local_hub().await;
+    let pool = HubPool::with_timing(
+        Arc::new(MeshDialer),
+        ConnTiming {
+            heartbeat_interval: Duration::from_millis(40),
+            heartbeat_timeout: Duration::from_secs(5),
+            rewake_debounce: Duration::from_secs(5),
+            ..fast_timing()
+        },
+    );
+    let mut events = pool.subscribe();
+    pool.connect(config.clone()).await.expect("启动连接");
+
+    // 第一次握手期间发 wake：立即中止第一次连接并进入 5s rewake 防抖窗口。
+    let _first = accept_hello(&listener).await;
+    pool.connect(config.clone()).await.expect("首次切网重拨");
+
+    // 第二次握手期间再次发 wake（落在防抖窗口内，不会打断握手，但会留下未消费的新代际号）。
+    let second = accept_hello(&listener).await;
+    pool.connect(config.clone()).await.expect("握手期残留唤醒");
+    write_frame(second.as_ref(), &welcome()).await;
+    wait_event(&mut events, |event| {
+        matches!(
+            event,
+            HubEvent::StateChanged {
+                state: ConnectionState::Connected { .. },
+                ..
+            }
+        )
+    })
+    .await;
+
+    // 建连后客户端发首条常规心跳；服务端只回普通 Event 不回 HeartbeatAck：
+    // 若陈旧 wake 已排空，客户端处于 Beat::WaitAck 会被 Event 重置为 Idle 并在 40ms 后发出第 2 条心跳；
+    // 若误入 Beat::Probe，则普通 Event 无法解除 Probe，绝不会再发第 2 条心跳。
+    assert!(matches!(
+        read_frame(second.as_ref()).await,
+        ClientFrame::Heartbeat { .. }
+    ));
+    write_frame(
+        second.as_ref(),
+        &ServerFrame::Event {
+            envelope: envelope(2),
+        },
+    )
+    .await;
+    assert!(matches!(
+        read_frame(second.as_ref()).await,
+        ClientFrame::Heartbeat { .. }
+    ));
+    pool.disconnect("hub-reconn").await.expect("断开");
+}
+
+#[tokio::test]
+async fn rapid_post_welcome_drop_keeps_backoff_until_min_healthy_duration() {
+    let (listener, config) = local_hub().await;
+    let pool = HubPool::with_timing(
+        Arc::new(MeshDialer),
+        ConnTiming {
+            heartbeat_interval: Duration::from_millis(35),
+            heartbeat_timeout: Duration::from_secs(2),
+            backoff_initial: Duration::from_millis(20),
+            backoff_max: Duration::from_millis(200),
+            min_healthy_duration: Duration::from_millis(55),
+            ..fast_timing()
+        },
+    );
+    let mut events = pool.subscribe();
+    pool.connect(config).await.expect("启动连接");
+
+    // 前两次握手拿到 Welcome 后秒断（存活远小于 55ms），attempt 必须递增而非被 Welcome 清零。
+    for expected_attempt in [1u32, 2u32] {
+        let ch = accept_hello(&listener).await;
+        write_frame(ch.as_ref(), &welcome()).await;
+        let _ = ch.close().await;
+        wait_event(&mut events, |event| {
+            matches!(
+                event,
+                HubEvent::StateChanged {
+                    state: ConnectionState::Reconnecting { attempt },
+                    ..
+                } if *attempt == expected_attempt
+            )
+        })
+        .await;
+    }
+
+    // 第 3 次稳定存活：连续完成 3 轮心跳（t=0, 35ms, 70ms > 55ms）后再断开，退避计数应复位为 1。
+    let ch = accept_hello(&listener).await;
+    write_frame(ch.as_ref(), &welcome()).await;
+    for _ in 0..3 {
+        let ClientFrame::Heartbeat { ts } = read_frame(ch.as_ref()).await else {
+            panic!("预期稳态心跳");
+        };
+        write_frame(ch.as_ref(), &ServerFrame::HeartbeatAck { ts }).await;
+    }
+    let _ = ch.close().await;
+    wait_event(&mut events, |event| {
+        matches!(
+            event,
+            HubEvent::StateChanged {
+                state: ConnectionState::Reconnecting { attempt: 1 },
+                ..
+            }
+        )
+    })
+    .await;
+    pool.disconnect("hub-reconn").await.expect("断开");
+}
+
+#[tokio::test]
+async fn open_channel_and_handshake_abort_immediately_on_network_wake() {
+    use mesh_transport::{Endpoint, TransportError};
+
+    struct StallingFirstDialer {
+        calls: AtomicU32,
+        first_started: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Dialer for StallingFirstDialer {
+        async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                self.first_started.notify_one();
+                std::future::pending::<()>().await;
+            }
+            MeshDialer.connect(endpoint).await
+        }
+    }
+
+    let (listener, config) = local_hub().await;
+    let first_started = Arc::new(Notify::new());
+    let dialer = Arc::new(StallingFirstDialer {
+        calls: AtomicU32::new(0),
+        first_started: Arc::clone(&first_started),
+    });
+    let pool = HubPool::with_timing(
+        dialer,
+        ConnTiming {
+            handshake_timeout: Duration::from_secs(10),
+            rewake_debounce: Duration::ZERO,
+            ..fast_timing()
+        },
+    );
+    let mut events = pool.subscribe();
+    pool.connect(config.clone()).await.expect("启动连接");
+
+    // 1. open_channel 阻塞在旧网卡上时，切网唤醒必须立刻中止并重拨（远早于 10s 握手超时）。
+    timeout(Duration::from_secs(1), first_started.notified())
+        .await
+        .expect("等待首次拨号进入阻塞");
+    pool.connect(config.clone()).await.expect("拨号期切网唤醒");
+
+    // 2. 第 2 次拨号连上后故意卡在 handshake 不发 Welcome，再次切网唤醒应立刻中止旧握手重拨。
+    let stalled_handshake = accept_hello(&listener).await;
+    pool.connect(config).await.expect("握手期切网唤醒");
+    let third = accept_hello(&listener).await;
+    drop(stalled_handshake);
+    write_frame(third.as_ref(), &welcome()).await;
+    wait_event(&mut events, |event| {
+        matches!(
+            event,
+            HubEvent::StateChanged {
+                state: ConnectionState::Connected { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    pool.disconnect("hub-reconn").await.expect("断开");
 }

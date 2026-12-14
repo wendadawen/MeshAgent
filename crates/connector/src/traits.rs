@@ -147,6 +147,7 @@ pub enum ConnectionState {
         reason: Option<ErrorPayload>,
     },
     Connecting,
+    #[serde(rename_all = "camelCase")]
     Connected {
         server: ServerInfo,
         latest_seq: u64,

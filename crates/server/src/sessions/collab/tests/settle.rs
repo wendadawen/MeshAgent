@@ -4,7 +4,7 @@ use mesh_protocol::{ErrorCode, SessionStatus, TurnKind};
 
 use super::*;
 use crate::sessions::collab::CollabDispatch;
-use crate::sessions::turn::{begin_chat_turn, begin_collab_turn};
+use crate::sessions::turn::{LaunchMode, TurnSpec, launch_turn_as};
 
 async fn block(h: &CollabHarness, sid: &str) -> TestResult<broadcast::Receiver<EventEnvelope>> {
     let mut rx = h.manager.subscribe();
@@ -55,24 +55,42 @@ async fn committed_promotion_failure_is_not_replayed_and_drains_both_queues() ->
 }
 
 #[tokio::test]
-async fn failed_open_before_promotion_preserves_the_complete_message() -> TestResult {
+async fn cold_promotion_open_failure_commits_message_and_reports_failed_turn() -> TestResult {
     let h = setup().await?;
     let (sid, _) = create_parent_and_child(&h, "子会话").await?;
     let mut rx = block(&h, &sid).await?;
-    let id = queue(&h, &sid, "保留原条目").await?;
+    let id = queue(&h, &sid, "冷启动提升").await?;
     h.manager.interrupt_session(&sid).await?;
     wait_turn_finished(&mut rx, &sid, None).await?;
     h.manager.sleep_session(&sid).await?;
-    let before = h.manager.get_session_detail(&sid, None, None).await?;
     h.fail_open.store(true, Ordering::SeqCst);
-    assert!(h.manager.promote_queued_message(&sid, &id).await.is_err());
+    // 空闲提升走异步冷启动：不在 action 锁内等待拉起，立即返回；拉起失败以失败轮次呈现而非丢消息。
+    h.manager.promote_queued_message(&sid, &id).await?;
+    let failed = wait_turn_finished(&mut rx, &sid, None).await?;
+    assert!(matches!(
+        failed.event,
+        Event::TurnFinished {
+            ok: false,
+            interrupted: false,
+            ..
+        }
+    ));
     let after = h.manager.get_session_detail(&sid, None, None).await?;
-    assert_eq!(before.queue, after.queue);
+    assert!(after.queue.is_empty());
     assert_eq!(*h.sent.lock().await, ["[BLOCK]"]);
-    assert!(
-        !after.events.iter().any(
-            |env| matches!(&env.event, Event::UserMessage { text, .. } if text == "保留原条目")
-        )
+    assert_eq!(
+        after
+            .events
+            .iter()
+            .filter(
+                |env| matches!(&env.event, Event::UserMessage { text, .. } if text == "冷启动提升")
+            )
+            .count(),
+        1
+    );
+    assert_eq!(
+        h.manager.get_session(&sid).await?.status,
+        SessionStatus::Error
     );
     Ok(())
 }
@@ -132,8 +150,9 @@ async fn rejected_collab_upsert_finishes_reserved_turn_and_runs_pending_system_w
             turn_id: tid,
             round: 1,
         };
+        let spec = TurnSpec::collab(TurnKind::Chat, "未投递", dispatch);
         assert!(
-            begin_collab_turn(&m.engine, &live, TurnKind::Chat, "未投递", dispatch)
+            launch_turn_as(&m.engine, &live, spec, LaunchMode::Warm)
                 .await
                 .is_err()
         );
@@ -163,8 +182,9 @@ async fn failed_send_detaches_dirty_driver_without_waiting_for_the_idle_sweep() 
     let _action = live.action.lock().await;
     live.ensure_driver(&m.engine).await?;
     live.inner.lock().await.mcp_dirty = true;
+    let spec = TurnSpec::chat("[LAUNCH_ERR]", Vec::new(), true);
     assert!(
-        begin_chat_turn(&m.engine, &live, "[LAUNCH_ERR]", Vec::new(), true)
+        launch_turn_as(&m.engine, &live, spec, LaunchMode::Warm)
             .await
             .is_err()
     );
@@ -172,5 +192,35 @@ async fn failed_send_detaches_dirty_driver_without_waiting_for_the_idle_sweep() 
     assert!(state.driver.is_none() && !state.mcp_dirty);
     assert!(state.turn_id().is_none());
     assert_eq!(state.session.status, SessionStatus::Error);
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_turn_after_disconnect_carries_unfinished_request_with_neutral_label() -> TestResult
+{
+    let h = setup().await?;
+    let (sid, _) = create_parent_and_child(&h, "子会话").await?;
+    let mut rx = block(&h, &sid).await?;
+    queue(&h, &sid, "[CRASH]").await?;
+    assert!(
+        h.manager
+            .send_system_message(&sid, "系统提醒".into())
+            .await?
+    );
+    h.manager
+        .respond_approval(&sid, "ap-1", ApprovalDecision::Allow)
+        .await?;
+    wait_turn_finished(&mut rx, &sid, None).await?;
+    let crash = wait_turn_finished(&mut rx, &sid, None).await?;
+    assert!(
+        matches!(crash.event, Event::TurnFinished { error: Some(err), .. } if err.code == ErrorCode::AgentExited)
+    );
+    // 断流后先跑的是系统唤醒轮：它不能耗掉未完成用户请求的续接边界。
+    let done = wait_turn_finished(&mut rx, &sid, None).await?;
+    assert!(matches!(done.event, Event::TurnFinished { ok: true, .. }));
+    let sent = h.sent.lock().await;
+    assert_eq!(sent.len(), 3);
+    assert!(sent[2].contains("[用户未完成请求]\n[CRASH]"), "{}", sent[2]);
+    assert!(sent[2].ends_with("[本轮最新输入]\n系统提醒"), "{}", sent[2]);
     Ok(())
 }

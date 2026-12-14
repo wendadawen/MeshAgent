@@ -157,3 +157,57 @@ async fn interrupt_during_turn_start_roundtrip_finishes_on_interrupt_error() {
     ));
     assert!(!session.state.flags.is_active());
 }
+
+async fn begin_active_turn(session: &CodexSession) {
+    session.begin_turn_state(false).await.expect("开始轮次");
+    *session.state.active_turn_id.lock().await = Some("turn-1".into());
+}
+
+/// 对挂起的 `turn/steer` 请求回发一帧响应，返回该请求供断言。
+async fn answer_steer(peer: &mut BufReader<DuplexStream>, body: Value) -> Value {
+    let req = receive(peer).await;
+    assert_eq!(req["method"], "turn/steer");
+    assert_eq!(req["params"]["expectedTurnId"], "turn-1");
+    let mut frame = json!({ "jsonrpc": "2.0", "id": req["id"] });
+    frame
+        .as_object_mut()
+        .expect("响应对象")
+        .extend(body.as_object().expect("响应体").clone());
+    peer.get_mut()
+        .write_all(format!("{frame}\n").as_bytes())
+        .await
+        .expect("回发 turn/steer 响应");
+    req
+}
+
+#[tokio::test]
+async fn steer_explicit_rpc_rejection_maps_to_unsupported_so_it_falls_back_to_queue() {
+    let (session, _events, mut peer) = setup().await;
+    begin_active_turn(&session).await;
+    let input = TurnInput::text("改成 B 方案");
+    let rejection = json!({ "error": { "code": -32000, "message": "expected turn mismatch" } });
+    let (result, _) = tokio::join!(session.steer(&input), answer_steer(&mut peer, rejection));
+    assert!(
+        matches!(result, Err(ProviderError::Unsupported(_))),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn steer_acknowledged_succeeds_and_closed_channel_keeps_original_error() {
+    let (session, _events, mut peer) = setup().await;
+    begin_active_turn(&session).await;
+    let input = TurnInput::text("补充要求");
+    let ack = json!({ "result": { "turnId": "turn-1" } });
+    let (result, _) = tokio::join!(session.steer(&input), answer_steer(&mut peer, ack));
+    assert!(result.is_ok(), "{result:?}");
+
+    // 连接已断开时无法确认服务端是否收到，必须保留原错误而不是误降级为排队重发。
+    let live = session.state.conn.get().await.expect("连接");
+    live.rpc.shutdown().await;
+    let result = session.steer(&input).await;
+    assert!(
+        matches!(result, Err(ProviderError::Process(_))),
+        "{result:?}"
+    );
+}

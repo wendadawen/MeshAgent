@@ -11,6 +11,7 @@ import {
   hasAndroidBatteryOptControl,
   hasAndroidClipboard,
   hasAndroidFileSaver,
+  hasAndroidKeepAlive,
   installAndroidLocalApk,
   isAndroidIgnoringBatteryOptimizations,
   openAndroidExternal,
@@ -67,11 +68,65 @@ export function createTauriBridge(): ClientBridge {
   const isMobile = platform === "android" || platform === "ios";
   const keepAlive = createAndroidKeepAliveTracker();
   const hubOps = new Map<string, number>();
+  const hubStateRevs = new Map<string, number>();
   const bumpHubOp = (hubId: string) => {
     const next = (hubOps.get(hubId) ?? 0) + 1;
     hubOps.set(hubId, next);
     return next;
   };
+  const bumpHubStateRev = (hubId: string) => {
+    const next = (hubStateRevs.get(hubId) ?? 0) + 1;
+    hubStateRevs.set(hubId, next);
+    return next;
+  };
+  const isHubConnectionState = (value: unknown): value is HubConnectionState =>
+    typeof value === "object" && value !== null && "state" in value;
+
+  let reconcileSeq = 0;
+  const reconcileKeepAlive = async (): Promise<void> => {
+    if (!hasAndroidKeepAlive()) return;
+    const seq = ++reconcileSeq;
+    const startRevs = new Map(hubStateRevs);
+    let hubs: HubEntry[];
+    try {
+      const raw = await invoke<HubEntry[]>("mesh_list_hubs");
+      if (!Array.isArray(raw)) return;
+      hubs = raw;
+    } catch {
+      return;
+    }
+    if (seq !== reconcileSeq) return;
+    const snapshots = await Promise.all(
+      hubs.map(async (entry): Promise<readonly [string, HubConnectionState] | null> => {
+        const revBefore = hubStateRevs.get(entry.hubId) ?? 0;
+        try {
+          const state = await invoke<HubConnectionState>("mesh_hub_state", { hubId: entry.hubId });
+          if (!isHubConnectionState(state)) return null;
+          if ((hubStateRevs.get(entry.hubId) ?? 0) !== revBefore) return null;
+          return [entry.hubId, state] as const;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    if (seq !== reconcileSeq) return;
+    const mutatedDuringReconcile =
+      hubStateRevs.size !== startRevs.size ||
+      [...hubStateRevs.entries()].some(([id, rev]) => startRevs.get(id) !== rev);
+    if (!mutatedDuringReconcile) {
+      const valid = snapshots.filter(
+        (item): item is readonly [string, HubConnectionState] => item !== null,
+      );
+      if (valid.length === hubs.length) {
+        keepAlive.syncSnapshot(valid);
+        return;
+      }
+    }
+    for (const item of snapshots) {
+      if (item) keepAlive.onState(item[0], item[1]);
+    }
+  };
+  void reconcileKeepAlive();
 
   return {
     capabilities: {
@@ -91,12 +146,13 @@ export function createTauriBridge(): ClientBridge {
     },
     async removeHub(hubId: string): Promise<void> {
       const op = bumpHubOp(hubId);
+      bumpHubStateRev(hubId);
       keepAlive.removeHub(hubId);
       try {
         await invoke("mesh_remove_hub", { hubId });
       } finally {
         if (hubOps.get(hubId) === op) {
-          keepAlive.removeHub(hubId);
+          if (keepAlive.hasHub(hubId)) keepAlive.removeHub(hubId);
           hubOps.delete(hubId);
         }
       }
@@ -105,26 +161,42 @@ export function createTauriBridge(): ClientBridge {
       invoke<HubEntry>("mesh_update_hub_network", { hubId, patch }),
     async connect(hubId: string): Promise<void> {
       bumpHubOp(hubId);
+      bumpHubStateRev(hubId);
       await listenerReady;
       await invoke("mesh_connect", { hubId });
     },
     async disconnect(hubId: string): Promise<void> {
       const op = bumpHubOp(hubId);
+      bumpHubStateRev(hubId);
       keepAlive.removeHub(hubId);
       try {
         await invoke("mesh_disconnect", { hubId });
       } finally {
-        if (hubOps.get(hubId) === op) keepAlive.removeHub(hubId);
+        if (hubOps.get(hubId) === op && keepAlive.hasHub(hubId)) {
+          keepAlive.removeHub(hubId);
+        }
       }
     },
-    getHubState: (hubId) => invoke<HubConnectionState>("mesh_hub_state", { hubId }),
+    async getHubState(hubId: string): Promise<HubConnectionState> {
+      const rev = hubStateRevs.get(hubId) ?? 0;
+      const state = await invoke<HubConnectionState>("mesh_hub_state", { hubId });
+      if (isHubConnectionState(state) && (hubStateRevs.get(hubId) ?? 0) === rev) {
+        keepAlive.onState(hubId, state);
+      }
+      return state;
+    },
     invoke: (hubId, command: Command) => invoke<Reply>("mesh_send_command", { hubId, command }),
     subscribe(listener: (event: BridgeEvent) => void): () => void {
       let active = true;
       let unlisten: (() => void) | null = null;
       const ready = listen<BridgeEvent>(BRIDGE_EVENT_NAME, (event) => {
         if (!active) return;
-        keepAlive.onEvent(event.payload);
+        if (event.payload.kind === "stream_lagged") {
+          void reconcileKeepAlive();
+        } else {
+          if (event.payload.kind === "state_changed") bumpHubStateRev(event.payload.hubId);
+          keepAlive.onEvent(event.payload);
+        }
         listener(event.payload);
       })
         .then((fn) => {

@@ -26,22 +26,21 @@ enum RaceError {
     Transient(String),
 }
 
-pub(super) fn build_endpoints(cfg: &HubConfig) -> Vec<(ConnectionVia, Endpoint)> {
-    let mut endpoints = Vec::new();
+pub(super) fn build_endpoints(cfg: &HubConfig) -> Vec<(ConnectionVia, Vec<Endpoint>)> {
+    let mut groups = Vec::new();
     if cfg.network_mode != NetworkMode::RelayOnly {
-        for url in cfg
+        let lan: Vec<Endpoint> = cfg
             .lan_urls
             .iter()
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-        {
-            endpoints.push((
-                ConnectionVia::Lan,
-                Endpoint::LanWs {
-                    url: url.to_owned(),
-                    expected_pub_key: cfg.hub_pub_key.clone(),
-                },
-            ));
+            .map(|url| Endpoint::LanWs {
+                url: url.to_owned(),
+                expected_pub_key: cfg.hub_pub_key.clone(),
+            })
+            .collect();
+        if !lan.is_empty() {
+            groups.push((ConnectionVia::Lan, lan));
         }
     }
     if cfg.network_mode != NetworkMode::LanOnly
@@ -51,16 +50,16 @@ pub(super) fn build_endpoints(cfg: &HubConfig) -> Vec<(ConnectionVia, Endpoint)>
             .map(str::trim)
             .filter(|s| !s.is_empty())
     {
-        endpoints.push((
+        groups.push((
             ConnectionVia::Relay,
-            Endpoint::WssRelay {
+            vec![Endpoint::WssRelay {
                 relay_url: url.to_owned(),
                 node_id: cfg.hub_id.clone(),
                 expected_pub_key: cfg.hub_pub_key.clone(),
-            },
+            }],
         ));
     }
-    endpoints
+    groups
 }
 
 /// 按链路类型分组并同组并发竞速拨号（配对兑换与常驻连接共用），区分中继/局域网公钥失配与瞬态断网。
@@ -70,19 +69,9 @@ pub(super) async fn dial_candidates(
     handshake_timeout: Duration,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<(Box<dyn Channel>, ConnectionVia), DialError> {
-    let candidates = build_endpoints(config);
-    if candidates.is_empty() {
+    let groups = build_endpoints(config);
+    if groups.is_empty() {
         return Err(DialError::NoEndpoints);
-    }
-    let mut groups: Vec<(ConnectionVia, Vec<Endpoint>)> = Vec::new();
-    for (via, endpoint) in candidates {
-        if let Some((last_via, list)) = groups.last_mut()
-            && *last_via == via
-        {
-            list.push(endpoint);
-        } else {
-            groups.push((via, vec![endpoint]));
-        }
     }
     let total = groups.len();
     let mut last_error = String::from("建立通道超时");
@@ -203,17 +192,17 @@ mod tests {
         let via = |c: &HubConfig| {
             build_endpoints(c)
                 .into_iter()
-                .map(|(v, _)| v)
+                .map(|(v, eps)| (v, eps.len()))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(via(&cfg), [Lan, Lan, Relay]);
+        assert_eq!(via(&cfg), [(Lan, 2), (Relay, 1)]);
         cfg.network_mode = NetworkMode::RelayOnly;
-        assert_eq!(via(&cfg), [Relay]);
+        assert_eq!(via(&cfg), [(Relay, 1)]);
         cfg.relay_url = None;
         assert!(via(&cfg).is_empty());
         cfg.network_mode = NetworkMode::LanOnly;
         cfg.relay_url = Some("wss://relay.invalid".into());
-        assert_eq!(via(&cfg), [Lan, Lan]);
+        assert_eq!(via(&cfg), [(Lan, 2)]);
         cfg.lan_urls.clear();
         assert!(via(&cfg).is_empty());
     }

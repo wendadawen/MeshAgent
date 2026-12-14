@@ -1,7 +1,7 @@
 //! 传输层与 WSS 盲转中继共用的安全原语：读字节限额流、WebSocket 安全配置、RFC 6455 分片发送、IP 归一化与 URL 解码。
 
 use std::io;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,7 +12,8 @@ use futures_util::SinkExt;
 use serde::{Deserialize, Serialize};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{Instant, timeout_at};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::protocol::frame::Frame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
@@ -57,6 +58,21 @@ pub fn control_ws_config() -> WebSocketConfig {
     cfg.write_buffer_size = 16 * 1024;
     cfg.max_write_buffer_size = 64 * 1024;
     cfg
+}
+
+/// 接入暂时失败时逐步延长重试间隔，避免文件描述符耗尽等持续故障触发忙循环。
+pub async fn accept_tcp(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    let mut backoff = Duration::from_millis(50);
+    loop {
+        match listener.accept().await {
+            Ok(pair) => return pair,
+            Err(err) => {
+                tracing::warn!(error = %err, ?backoff, "TCP 接入失败，稍后重试");
+                tokio::time::sleep_until(Instant::now() + backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(1));
+            }
+        }
+    }
 }
 
 /// 为长连接 TCP 套接字启用低延迟与保活探测（Linux 附加 30 秒发包确认超时，及时回收半死僵尸连接）。
@@ -160,25 +176,51 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for LimitedStream<S> {
     }
 }
 
-/// 按 `MAX_WS_FRAME_BYTES` 标准 RFC 6455 分片发送数据消息，与对端 64 KiB 单帧上限严格对齐。
+/// 单帧（含刷出）无进展超时与整条消息的绝对上限。
+pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_MESSAGE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// 按 64 KiB 分片。每帧真正刷出后才续期，避免只向本地缓冲区排队也被当成进展。
 pub async fn send_fragmented<S, E>(sink: &mut S, bytes: Bytes, first: Data) -> Result<(), E>
 where
     S: SinkExt<Message, Error = E> + Unpin,
+    E: From<io::Error>,
 {
-    let total = bytes.len();
-    let mut offset = 0usize;
-    while offset < total {
-        let end = (offset + MAX_WS_FRAME_BYTES).min(total);
-        let opcode = if offset == 0 {
-            OpCode::Data(first)
-        } else {
-            OpCode::Data(Data::Continue)
-        };
-        let frame = Frame::message(bytes.slice(offset..end), opcode, end == total);
-        sink.feed(Message::Frame(frame)).await?;
-        offset = end;
+    send_with_limits(sink, bytes, first, WS_WRITE_TIMEOUT, WS_MESSAGE_TIMEOUT).await
+}
+
+async fn send_with_limits<S, E>(
+    sink: &mut S,
+    mut bytes: Bytes,
+    mut opcode: Data,
+    step: Duration,
+    total: Duration,
+) -> Result<(), E>
+where
+    S: SinkExt<Message, Error = E> + Unpin,
+    E: From<io::Error>,
+{
+    let deadline = Instant::now() + total;
+    // 空消息也要发送一个 FIN 帧。
+    loop {
+        let part = bytes.split_to(bytes.len().min(MAX_WS_FRAME_BYTES));
+        let frame = Frame::message(part, OpCode::Data(opcode), bytes.is_empty());
+        let until = deadline.min(Instant::now() + step);
+        timeout_at(until, sink.send(Message::Frame(frame)))
+            .await
+            .map_err(|_| {
+                let reason = if until == deadline {
+                    "WebSocket 消息发送总超时"
+                } else {
+                    "WebSocket 单帧写入超时"
+                };
+                io::Error::new(io::ErrorKind::TimedOut, reason)
+            })??;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        opcode = Data::Continue;
     }
-    sink.flush().await
 }
 
 /// 归一化限流 IP 键：IPv4-mapped IPv6 还原为 IPv4，IPv6 按 `/64` 网段聚合以防 `/128` 轮换绕过。
@@ -221,5 +263,68 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::sink;
+
+    #[tokio::test]
+    async fn progress_renews_frame_timeout_but_not_message_deadline() {
+        // 用周期性开放的写窗口模拟慢链路；整条消息跨越多个单帧预算。
+        let step = Duration::from_millis(250);
+        let mut window = tokio::time::interval(Duration::from_millis(50));
+        window.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut sink = Box::pin(sink::unfold(window, |mut window, _: Message| async move {
+            window.tick().await;
+            Ok::<_, io::Error>(window)
+        }));
+        let bytes = Bytes::from(vec![1; MAX_WS_FRAME_BYTES * 9]);
+        let start = Instant::now();
+        send_with_limits(
+            &mut sink,
+            bytes.clone(),
+            Data::Binary,
+            step,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("持续推进的分片不应超时");
+        assert!(start.elapsed() > step);
+        let err = send_with_limits(
+            &mut sink,
+            bytes,
+            Data::Binary,
+            step,
+            Duration::from_millis(150),
+        )
+        .await
+        .expect_err("持续推进也有总上限");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("总超时"));
+    }
+
+    #[tokio::test]
+    async fn stalled_flush_expires_with_one_frame_budget() {
+        let mut sink = Box::pin(sink::unfold((), |_, _: Message| {
+            std::future::pending::<io::Result<()>>()
+        }));
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            send_with_limits(
+                &mut sink,
+                Bytes::new(),
+                Data::Binary,
+                Duration::from_millis(10),
+                WS_MESSAGE_TIMEOUT,
+            ),
+        )
+        .await
+        .expect("未按单帧期限断开")
+        .expect_err("卡死的空消息也必须超时");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("单帧"));
     }
 }

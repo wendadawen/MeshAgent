@@ -76,8 +76,8 @@ pub struct AuthService {
     pending: Mutex<VecDeque<PendingCode>>,
     auth_failures: Mutex<HashMap<String, VecDeque<Instant>>>,
     valid_token_hashes: RwLock<HashSet<String>>,
-    /// 已配对 Link 内存缓存，避免每条 RPC 都回表查 SQLite（配对、改名、撤销时同步维护）。
-    links_cache: RwLock<HashMap<String, LinkInfo>>,
+    /// 已配对 Link 内存缓存与失活代次，避免每条 RPC 回表查 SQLite 并防并发撤销/改名回填脏数据。
+    links_cache: RwLock<(u64, HashMap<String, LinkInfo>)>,
     write_lock: Mutex<()>,
     revoked_tx: broadcast::Sender<String>,
 }
@@ -105,7 +105,7 @@ impl AuthService {
             pending: Mutex::new(VecDeque::new()),
             auth_failures: Mutex::new(HashMap::new()),
             valid_token_hashes: RwLock::new(HashSet::new()),
-            links_cache: RwLock::new(HashMap::new()),
+            links_cache: RwLock::new((0, HashMap::new())),
             write_lock: Mutex::new(()),
             revoked_tx,
         })
@@ -271,6 +271,7 @@ impl AuthService {
         self.links_cache
             .write()
             .await
+            .1
             .insert(info.id.clone(), info.clone());
         remove_quietly(&self.first_code_path);
         Ok((info, token))
@@ -355,25 +356,39 @@ impl AuthService {
     }
 
     pub async fn link(&self, link_id: &str) -> Result<LinkInfo, AuthError> {
-        if let Some(cached) = self.links_cache.read().await.get(link_id).cloned() {
-            return Ok(cached);
-        }
+        let epoch = {
+            let guard = self.links_cache.read().await;
+            if let Some(cached) = guard.1.get(link_id) {
+                return Ok(cached.clone());
+            }
+            guard.0
+        };
         let info = self
             .store
             .get_link(link_id)
             .await?
             .ok_or(AuthError::Unauthorized)?;
-        self.links_cache
-            .write()
-            .await
-            .insert(link_id.to_owned(), info.clone());
+        self.cache_link_if_epoch(link_id, &info, epoch).await;
         Ok(info)
+    }
+
+    async fn cache_link_if_epoch(&self, link_id: &str, info: &LinkInfo, epoch: u64) {
+        let mut guard = self.links_cache.write().await;
+        if guard.0 == epoch {
+            guard.1.insert(link_id.to_owned(), info.clone());
+        }
+    }
+
+    async fn invalidate_link_cache(&self, link_id: &str) {
+        let mut guard = self.links_cache.write().await;
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1.remove(link_id);
     }
 
     pub async fn rename_link(&self, link_id: &str, name: &str) -> Result<LinkInfo, AuthError> {
         let name = valid_name(name)?;
         self.store.rename_link(link_id, &name).await?;
-        self.links_cache.write().await.remove(link_id);
+        self.invalidate_link_cache(link_id).await;
         self.link(link_id).await
     }
 
@@ -391,7 +406,7 @@ impl AuthService {
         let removed = self.store.delete_link(link_id).await?;
         if removed {
             self.valid_token_hashes.write().await.clear();
-            self.links_cache.write().await.remove(link_id);
+            self.invalidate_link_cache(link_id).await;
             let _ = self.revoked_tx.send(link_id.to_owned());
         }
         Ok(removed)
@@ -495,3 +510,82 @@ fn remove_quietly(path: &Path) {
 #[cfg(test)]
 #[path = "auth_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod cache_toctou_tests {
+    use super::*;
+    use crate::storage::SqliteStore;
+    use tokio::sync::Barrier;
+
+    async fn pair_device(auth: &AuthService, name: &str) -> LinkInfo {
+        let (code, _) = auth.create_pairing_code("Hub", &[], None).await.unwrap();
+        auth.redeem_pairing_code("local", &code, name)
+            .await
+            .unwrap()
+            .0
+    }
+
+    async fn evict_epoch(auth: &AuthService, id: &str) -> u64 {
+        let mut guard = auth.links_cache.write().await;
+        guard.1.remove(id);
+        guard.0
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn link_cache_epoch_blocks_stale_backfill_across_revoke_and_rename() {
+        let dir = std::env::temp_dir().join(format!("mesh-auth-toctou-{}", Uuid::new_v4()));
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&dir).await.unwrap());
+        let auth = Arc::new(AuthService::open(store, &dir).await.unwrap());
+        let admin = pair_device(&auth, "主端").await;
+        let victim = pair_device(&auth, "待撤端").await;
+
+        // 1. 读未命中后、写回前发生 revoke_link：旧代次回填必须被拒绝。
+        let stale_epoch = evict_epoch(&auth, &victim.id).await;
+        assert!(auth.revoke_link(&admin.id, &victim.id).await.unwrap());
+        auth.cache_link_if_epoch(&victim.id, &victim, stale_epoch)
+            .await;
+        assert!(matches!(
+            auth.link(&victim.id).await,
+            Err(AuthError::Unauthorized)
+        ));
+
+        // 2. 读未命中后、写回前发生 rename_link：旧名称不得覆盖新名称。
+        let rename_epoch = evict_epoch(&auth, &admin.id).await;
+        assert_eq!(
+            auth.rename_link(&admin.id, "主端新名").await.unwrap().name,
+            "主端新名"
+        );
+        auth.cache_link_if_epoch(&admin.id, &admin, rename_epoch)
+            .await;
+        assert_eq!(auth.link(&admin.id).await.unwrap().name, "主端新名");
+
+        // 3. 多轮并发竞态：多路 link() 与 revoke_link() 并发撞击，撤销后绝不被回填污染。
+        for round in 0..12 {
+            let temp = pair_device(&auth, &format!("并发端-{round}")).await;
+            let _ = evict_epoch(&auth, &temp.id).await;
+            let bar = Arc::new(Barrier::new(7));
+            let mut tasks = Vec::with_capacity(6);
+            for _ in 0..6 {
+                let (a, b, id) = (Arc::clone(&auth), Arc::clone(&bar), temp.id.clone());
+                tasks.push(tokio::spawn(async move {
+                    b.wait().await;
+                    let _ = a.link(&id).await;
+                }));
+            }
+            let (a, aid, tid) = (Arc::clone(&auth), admin.id.clone(), temp.id.clone());
+            let rev = tokio::spawn(async move {
+                bar.wait().await;
+                a.revoke_link(&aid, &tid).await
+            });
+            for h in tasks {
+                h.await.unwrap();
+            }
+            assert!(rev.await.unwrap().unwrap());
+            assert!(matches!(
+                auth.link(&temp.id).await,
+                Err(AuthError::Unauthorized)
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
