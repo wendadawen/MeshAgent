@@ -443,6 +443,11 @@ async fn on_turn_finished(
         if let Some(text) = sys_text {
             begin_system_turn(engine, live, &text).await?;
         }
+        return Ok(());
+    }
+    // 繁忙期间若发生 MCP 配置变更或总控撤权，回合结束转空闲后立即卸载已过期的常驻驱动。
+    if live.inner.lock().await.mcp_dirty {
+        live.detach_if_idle_locked(engine, None).await;
     }
     Ok(())
 }

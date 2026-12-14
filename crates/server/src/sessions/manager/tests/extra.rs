@@ -491,3 +491,36 @@ async fn codex_auto_compact_percent_lifecycle() -> TestResult {
     let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn mcp_dirty_marked_while_busy_detaches_driver_once_turn_finishes() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("mesh-mcp-dirty-{}", uuid::Uuid::new_v4()));
+    let (data_dir, work_dir) = (dir.join("data"), dir.join("work"));
+    tokio::fs::create_dir_all(&data_dir).await?;
+    tokio::fs::create_dir_all(&work_dir).await?;
+    let store = Arc::new(SqliteStore::open_in_memory().await?);
+    let mut providers = ProviderRegistry::new();
+    providers.register(Arc::new(mesh_providers::MockDriver::new()));
+    let manager = SessionManager::new(store, Arc::new(providers), data_dir);
+    let mut rx = manager.subscribe();
+    let cwd = Some(work_dir.to_string_lossy().into_owned());
+    let s = manager.create_session(mock_params(cwd, None, None)).await?;
+    // 启动受控慢轮次，确保 mark_all_mcp_dirty 发生在繁忙态。
+    manager
+        .send_message(&s.id, "[slow] busy", vec![], false)
+        .await?;
+    wait_event(&mut rx, |e| matches!(e, Event::TextDelta { .. })).await?;
+    manager.mark_all_mcp_dirty().await;
+    assert!(manager.driver_of(&s.id).await.is_some());
+
+    // 打断收尾转空闲后，必须立即卸载已过期驱动并广播 process_alive=false。
+    manager.interrupt_session(&s.id).await?;
+    wait_event(&mut rx, |e| {
+        matches!(e, Event::SessionUpdated { session } if session.id == s.id && !session.process_alive)
+    })
+    .await?;
+    assert!(manager.driver_of(&s.id).await.is_none());
+    manager.shutdown_all().await;
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}

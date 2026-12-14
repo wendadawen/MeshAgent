@@ -204,6 +204,7 @@ impl LiveState {
         let was_alive = self.session.process_alive;
         self.session.process_alive = false;
         self.driver_started_at = None;
+        self.mcp_dirty = false;
         self.applied_auto_compact = None;
         (self.driver.take(), was_alive.then(|| self.session.clone()))
     }
