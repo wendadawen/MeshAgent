@@ -1,15 +1,7 @@
 // 将虚拟机输出的声明式节点映射到可信组件。事件只传递基本值或有限的按键语义。
 
-import {
-  createElement,
-  Fragment,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ReactNode,
-  type SyntheticEvent,
-} from "react";
+import { createElement, Fragment, type ReactNode } from "react";
+import { CanvasDetails, CanvasTextField } from "./canvasFields";
 import { Button, Switch } from "../../../components/controls";
 import { CanvasChart, chartColor } from "./CanvasCharts";
 import { applyCanvasStyle, canvasCss } from "./canvasStyle";
@@ -97,89 +89,24 @@ const svgAttributes = [
   .join(" ")
   .split(" ");
 
-function CanvasDetails(args: {
-  props: Record<string, unknown>;
-  className: string;
-  controlledOpen?: boolean;
-  defaultOpen: boolean;
-  onOpenChange?: (open: boolean) => void;
-  summary: ReactNode;
-  children: ReactNode;
-}) {
-  const detailsRef = useRef<HTMLDetailsElement | null>(null);
-  const controlled = args.controlledOpen !== undefined;
-  const initialOpenRef = useRef<boolean | null>(controlled ? null : args.defaultOpen);
-  // 非受控折叠块仅在挂载时按 defaultOpen 初始化一次，避免后续画布重绘覆盖用户切换态。
-  useLayoutEffect(() => {
-    if (initialOpenRef.current !== null && detailsRef.current)
-      detailsRef.current.open = initialOpenRef.current;
-  }, []);
-  const onToggle = (e: SyntheticEvent<HTMLDetailsElement>) => {
-    if (args.controlledOpen !== e.currentTarget.open) args.onOpenChange?.(e.currentTarget.open);
-  };
-  return (
-    <details
-      ref={(el) => {
-        detailsRef.current = el;
-        applyCanvasStyle(el, args.props);
-      }}
-      className={args.className}
-      {...(controlled ? { open: args.controlledOpen, onToggle } : {})}
-    >
-      <summary>{args.summary}</summary>
-      {args.children}
-    </details>
-  );
-}
+const SVG_NUMERIC = new Set(
+  "width height x y x1 x2 y1 y2 cx cy r rx ry strokeWidth fontSize opacity fillOpacity strokeOpacity".split(
+    " ",
+  ),
+);
 
-function CanvasTextField({
-  props,
-  multiline,
-  onChange,
-}: {
-  props: Record<string, unknown>;
-  multiline: boolean;
-  onChange: (value: string) => void;
-}) {
-  const [value, setValue] = useState(text(props.value));
-  const focused = useRef(false);
-  useEffect(() => {
-    if (!focused.current) setValue(text(props.value));
-  }, [props.value]);
-  const controls = {
-    className: `${styles.node} ${styles.input}`,
-    value,
-    placeholder: text(props.placeholder),
-    disabled: Boolean(props.disabled),
-    onFocus: () => {
-      focused.current = true;
-    },
-    onBlur: () => {
-      focused.current = false;
-      setValue(text(props.value));
-    },
-    onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-      setValue(event.target.value);
-      onChange(event.target.value);
-    },
-  };
-  return multiline ? (
-    <textarea
-      {...controls}
-      ref={(el) => applyCanvasStyle(el, props)}
-      rows={Math.max(2, Math.min(12, Number(props.rows) || 3))}
-    />
-  ) : (
-    <input
-      {...controls}
-      ref={(el) => applyCanvasStyle(el, props)}
-      type={
-        ["text", "email", "number", "url", "search", "password"].includes(text(props.type))
-          ? text(props.type)
-          : "text"
-      }
-    />
-  );
+function svgAttrValue(key: string, value: string | number): string | number | undefined {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return undefined;
+    return Math.min(1_000_000, Math.max(-1_000_000, value));
+  }
+  if (SVG_NUMERIC.has(key)) {
+    const num = Number(value);
+    if (value.trim() !== "" && Number.isFinite(num)) {
+      return Math.min(1_000_000, Math.max(-1_000_000, num));
+    }
+  }
+  return value.length <= 30000 ? value : undefined;
 }
 
 function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasRenderer }) {
@@ -471,8 +398,9 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
         </svg>
       );
     case "UsageBar": {
-      const segments = array(p.segments).map(recordOf);
-      const total = Math.max(1, Number(p.total) || 1);
+      const segments = array(p.segments).slice(0, 24).map(recordOf);
+      const rawTotal = Number(p.total);
+      const total = Number.isFinite(rawTotal) && rawTotal > 0 ? Math.min(rawTotal, 1e12) : 1;
       let sum = 0;
       return box(
         styles.stack,
@@ -483,7 +411,8 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
           </div>
           <div className={styles.usage}>
             {segments.map((segment, index) => {
-              const value = Math.max(0, Number(segment.value) || 0);
+              const raw = Number(segment.value);
+              const value = Number.isFinite(raw) ? Math.max(0, Math.min(total, raw)) : 0;
               sum += value;
               return (
                 <span
@@ -504,8 +433,8 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
       );
     }
     case "Table": {
-      const headers = array(p.headers);
-      const rows = array(p.rows);
+      const headers = array(p.headers).slice(0, 32);
+      const rows = array(p.rows).slice(0, 200);
       const align = array(p.columnAlign);
       const alignment = (i: number) =>
         align[i] === "right" ? "right" : align[i] === "center" ? "center" : "left";
@@ -575,7 +504,9 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
       const attrs: Record<string, string | number> = {};
       for (const key of svgAttributes) {
         const value = primitive(p[key]);
-        if (value !== undefined && String(value).length <= 30000) attrs[key] = value;
+        if (value === undefined) continue;
+        const next = svgAttrValue(key, value);
+        if (next !== undefined) attrs[key] = next;
       }
       for (const key of ["fill", "stroke"]) {
         const value = canvasCss(p[key]);

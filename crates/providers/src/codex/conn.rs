@@ -6,15 +6,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, ExternalMcpServer, PermissionMode};
+use mesh_protocol::{ApprovalDecision, ErrorPayload, ExternalMcpServer, PermissionMode};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
 
 use crate::codex::map::{
     approval_cancel_reply, approval_policy, approval_reply, build_thread_params,
-    is_valid_codex_server_key, is_valid_env_key, map_notification, parse_approval_request,
-    parse_turn_completed, parse_user_question,
+    is_valid_codex_server_key, is_valid_env_key, parse_approval_request, parse_user_question,
 };
 use crate::codex::stream::CodexTurnStream;
 use crate::codex::usage::CodexUsageTracker;
@@ -23,7 +22,7 @@ use crate::session_kit::{
     ConnClosed, ConnSlot, LiveProcess, PendingMap, TurnFlags, emit_turn_finished, on_conn_closed,
     publish_external_id,
 };
-use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
+use crate::stdio::jsonrpc::{JsonRpcClient, RpcFailure, RpcInbound};
 use crate::traits::{DriverEvent, ProviderError};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -76,7 +75,7 @@ pub(super) struct CodexState {
     pub approvals: PendingMap<PendingApproval>,
     pub questions: PendingMap<PendingQuestion>,
     pub active_turn_id: Mutex<Option<String>>,
-    pub start_gate: Mutex<()>,
+    pub start_gate: Mutex<Option<super::routing::EarlyNotifications>>,
     pub usage_tracker: Mutex<CodexUsageTracker>,
     pub turn_stream: Mutex<CodexTurnStream>,
     pub flags: TurnFlags,
@@ -98,7 +97,7 @@ impl CodexState {
             "clientInfo": { "name": "meshagent", "version": env!("CARGO_PKG_VERSION") },
             "capabilities": {}
         });
-        let (rpc, _) = JsonRpcClient::launch_with_init(
+        let (rpc, _, guard) = JsonRpcClient::launch_with_init(
             &self.bin,
             &args,
             &self.cwd,
@@ -128,6 +127,7 @@ impl CodexState {
             Ok(pair) => pair,
             Err(err) => {
                 rpc.shutdown().await;
+                guard.disarm();
                 return Err(err);
             }
         };
@@ -137,6 +137,7 @@ impl CodexState {
             thread_id: thread_id.clone(),
         });
         self.conn.install(Arc::clone(&live), &self.flags).await?;
+        guard.disarm();
         self.usage_tracker.lock().await.reset_thread();
 
         if let Some(reason) = reset_reason {
@@ -156,29 +157,64 @@ impl CodexState {
         interrupted: bool,
         error: Option<ErrorPayload>,
     ) {
-        let _gate = self.start_gate.lock().await;
+        let mut gate = self.start_gate.lock().await;
         let Some(cancelled) = self.flags.finish_turn(turn_gen) else {
             return;
         };
+        *gate = None;
         self.compacting.store(false, Ordering::SeqCst);
         *self.active_turn_id.lock().await = None;
         self.turn_stream.lock().await.reset();
         let usage = self.usage_tracker.lock().await.finish_turn();
-        self.cancel_pending_requests().await;
+        let pending = self.take_pending().await;
         emit_turn_finished(&self.events, cancelled, ok, interrupted, error, usage);
+        drop(gate);
+        Self::reply_cancelled(pending).await;
     }
 
-    pub(super) async fn cancel_pending_requests(&self) {
-        for item in self.approvals.drain().await {
+    /// 锁内摘下旧轮请求；写管道必须在释放开轮锁之后。
+    pub(super) async fn take_pending(&self) -> (Vec<PendingApproval>, Vec<PendingQuestion>) {
+        (self.approvals.drain().await, self.questions.drain().await)
+    }
+
+    pub(super) async fn reply_cancelled(
+        (approvals, questions): (Vec<PendingApproval>, Vec<PendingQuestion>),
+    ) {
+        for item in approvals {
             let _ = item
                 .rpc
                 .reply_ok(item.rpc_id, approval_cancel_reply())
                 .await;
         }
-        for q in self.questions.drain().await {
+        for q in questions {
             let _ = q.rpc.reply_ok(q.rpc_id, json!({ "answers": {} })).await;
         }
     }
+}
+
+/// MCP 配置不能修改宿主 CLI 的查找路径、动态加载器、运行时或账号配置，也不把这些值降级写入 argv。
+fn forwardable_env(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    is_valid_env_key(key)
+        && !matches!(
+            upper.as_str(),
+            "PATH"
+                | "HOME"
+                | "USERPROFILE"
+                | "PATHEXT"
+                | "SHELL"
+                | "COMSPEC"
+                | "SYSTEMROOT"
+                | "NODE_OPTIONS"
+                | "NODE_PATH"
+                | "BASH_ENV"
+                | "ENV"
+                | "PYTHONPATH"
+                | "PYTHONHOME"
+        )
+        && !["LD_", "DYLD_", "OPENAI_", "CODEX_"]
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
 }
 
 /// 为 `codex app-server --stdio` 构造启动参数与私有环境变量：
@@ -194,11 +230,21 @@ fn build_codex_launch(
         args.push("-c".to_string());
         args.push(format!("model_auto_compact_token_limit={limit}"));
     }
+    let mut seen = HashSet::new();
+    let servers: Vec<_> = mcp_servers
+        .iter()
+        .filter(|s| {
+            let key = s.name.trim();
+            is_valid_codex_server_key(key)
+                && !s.command.trim().is_empty()
+                && seen.insert(key.to_ascii_lowercase())
+        })
+        .collect();
     let mut env_owners: HashMap<&str, Option<&str>> = HashMap::new();
-    for server in mcp_servers {
+    for server in &servers {
         for (k, v) in &server.env {
             let key = k.trim();
-            if !is_valid_env_key(key) {
+            if !forwardable_env(key) {
                 continue;
             }
             env_owners
@@ -213,16 +259,9 @@ fn build_codex_launch(
     }
     let mut extra_env: Vec<(String, String)> = Vec::new();
     let mut extra_env_added: HashSet<String> = HashSet::new();
-    let mut seen_servers: HashSet<String> = HashSet::new();
-    for server in mcp_servers {
+    for server in servers {
         let key = server.name.trim();
         let command = server.command.trim();
-        if !is_valid_codex_server_key(key)
-            || command.is_empty()
-            || !seen_servers.insert(key.to_ascii_lowercase())
-        {
-            continue;
-        }
         let prefix = format!("mcp_servers.{key}");
         if let Ok(cmd_val) = serde_json::to_string(command) {
             args.push("-c".to_string());
@@ -238,7 +277,7 @@ fn build_codex_launch(
         let mut forwarded_vars: Vec<String> = Vec::new();
         for (k, v) in &server.env {
             let env_key = k.trim();
-            if !is_valid_env_key(env_key) {
+            if !forwardable_env(env_key) {
                 continue;
             }
             if env_owners.get(env_key).copied().flatten().is_some() {
@@ -279,7 +318,7 @@ async fn open_or_resume_thread(
             developer_instructions,
         );
         match rpc
-            .call("thread/resume", params, Some(THREAD_TIMEOUT))
+            .call_detailed("thread/resume", params, Some(THREAD_TIMEOUT))
             .await
         {
             Ok(result) => {
@@ -290,11 +329,11 @@ async fn open_or_resume_thread(
                 }
                 return Ok((existing_id, None));
             }
-            Err(err) if rpc.is_closed() => return Err(err),
-            Err(err) => {
+            Err(RpcFailure::Remote(err)) if !rpc.is_closed() => {
                 warn!("Codex thread/resume 失败，回退新建会话: {err}");
                 reset_reason = Some(format!("Codex 续聊失败已重建会话: {err}"));
             }
+            Err(err) => return Err(err.into()),
         }
     }
     let params = build_thread_params(None, cwd, model, policy, developer_instructions);
@@ -311,7 +350,7 @@ async fn open_or_resume_thread(
     Ok((tid, reset_reason))
 }
 
-async fn pump_inbound(
+pub(super) async fn pump_inbound(
     state: Arc<CodexState>,
     rpc: Arc<JsonRpcClient>,
     mut rx: mpsc::Receiver<RpcInbound>,
@@ -319,88 +358,14 @@ async fn pump_inbound(
     while let Some(msg) = rx.recv().await {
         match msg {
             RpcInbound::Notification { method, params } => {
-                let turn_gen = state.flags.current();
-                if !super::routing::accept_parent_event(&state, &rpc, &method, &params).await {
-                    continue;
-                }
-                if state.flags.current() != turn_gen {
-                    continue;
-                }
-                let Some(turn_gen) = turn_gen else {
-                    if method == "thread/tokenUsage/updated" {
-                        state.usage_tracker.lock().await.observe_idle(&params);
-                    }
-                    continue;
-                };
-                if method == "thread/tokenUsage/updated" {
-                    state.usage_tracker.lock().await.observe_turn(&params);
-                }
-                if method == "turn/completed" {
-                    let (ok, interrupted, err) = parse_turn_completed(&params);
-                    let cancelled = state.flags.is_cancelled() || interrupted;
-                    let error = err
-                        .filter(|_| !cancelled)
-                        .map(|detail| ErrorPayload::new(ErrorCode::TurnFailed, detail));
-                    state
-                        .finish_turn(turn_gen, ok && !cancelled, cancelled, error)
-                        .await;
-                    continue;
-                }
-                if matches!(method.as_str(), "item/started" | "item/completed")
-                    && params.pointer("/item/type").and_then(Value::as_str)
-                        == Some("contextCompaction")
-                {
-                    if method == "item/completed" {
-                        let _ = state.events.send(DriverEvent::ContextCompacted);
-                    }
-                    continue;
-                }
-                let stream_events = state
-                    .turn_stream
-                    .lock()
-                    .await
-                    .handle_stream_notification(&method, &params);
-                if let Some(events) = stream_events {
-                    for event in events {
-                        let _ = state.events.send(event);
-                    }
-                    continue;
-                }
-                if method == "item/started" {
-                    let (rollbacks, allow_tool) =
-                        state.turn_stream.lock().await.on_item_started(&params);
-                    for event in rollbacks {
-                        let _ = state.events.send(event);
-                    }
-                    if allow_tool {
-                        for event in map_notification(&method, &params) {
-                            if matches!(event, DriverEvent::ToolStarted { .. }) {
-                                rpc.observe_tool_start().await;
-                            }
-                            let _ = state.events.send(event);
-                        }
-                    }
-                    continue;
-                }
-                if method == "item/completed" {
-                    let events = state.turn_stream.lock().await.completion_events(&params);
-                    for event in events {
-                        let _ = state.events.send(event);
-                    }
-                    for event in map_notification(&method, &params) {
-                        let _ = state.events.send(event);
-                    }
-                    continue;
-                }
-                for event in map_notification(&method, &params) {
-                    let _ = state.events.send(event);
-                }
+                super::routing::route_notification(&state, &rpc, method, params).await;
             }
             RpcInbound::Request { id, method, params } => {
-                if state.flags.is_active_uncancelled()
-                    && super::routing::owns(&state, &rpc, &method, &params).await
+                let turn_gen = state.flags.current();
+                if super::routing::owns(&state, &rpc, &method, &params).await
+                    && let Some(turn_gen) = turn_gen
                 {
-                    handle_server_request(&state, &rpc, id, &method, &params).await;
+                    handle_server_request(&state, &rpc, id, &method, &params, turn_gen).await;
                 } else {
                     let _ = rpc.reply_error(id, -32602, "请求不属于当前会话轮次").await;
                 }
@@ -437,18 +402,27 @@ async fn handle_server_request(
     rpc_id: Value,
     method: &str,
     params: &Value,
+    turn_gen: u64,
 ) {
+    let active = || state.flags.running(turn_gen);
     if method == "item/tool/requestUserInput"
         && let Some(q) = parse_user_question(params)
     {
-        let question_id = state
+        let Some(question_id) = state
             .questions
-            .insert_new(PendingQuestion {
-                rpc: Arc::clone(rpc),
-                rpc_id,
-                question_keys: q.keys,
-            })
-            .await;
+            .insert_if(
+                active,
+                PendingQuestion {
+                    rpc: Arc::clone(rpc),
+                    rpc_id: rpc_id.clone(),
+                    question_keys: q.keys,
+                },
+            )
+            .await
+        else {
+            let _ = rpc.reply_ok(rpc_id, json!({"answers": {}})).await;
+            return;
+        };
         let _ = state.events.send(DriverEvent::QuestionRequested {
             question_id,
             items: q.items,
@@ -463,18 +437,28 @@ async fn handle_server_request(
         return;
     };
     if *state.permission.lock().await == PermissionMode::Auto {
-        let _ = rpc
-            .reply_ok(rpc_id, approval_reply(ApprovalDecision::Allow))
-            .await;
+        let reply = if state.flags.is_active_uncancelled() && active() {
+            approval_reply(ApprovalDecision::Allow)
+        } else {
+            approval_cancel_reply()
+        };
+        let _ = rpc.reply_ok(rpc_id, reply).await;
         return;
     }
-    let approval_id = state
+    let Some(approval_id) = state
         .approvals
-        .insert_new(PendingApproval {
-            rpc: Arc::clone(rpc),
-            rpc_id,
-        })
-        .await;
+        .insert_if(
+            active,
+            PendingApproval {
+                rpc: Arc::clone(rpc),
+                rpc_id: rpc_id.clone(),
+            },
+        )
+        .await
+    else {
+        let _ = rpc.reply_ok(rpc_id, approval_cancel_reply()).await;
+        return;
+    };
     let _ = state.events.send(DriverEvent::ApprovalRequested {
         approval_id,
         tool_name: parsed.tool_name,
@@ -503,7 +487,7 @@ impl CodexState {
             approvals: PendingMap::default(),
             questions: PendingMap::default(),
             active_turn_id: Mutex::new(None),
-            start_gate: Mutex::new(()),
+            start_gate: Mutex::new(None),
             usage_tracker: Mutex::new(CodexUsageTracker::default()),
             turn_stream: Mutex::new(CodexTurnStream::default()),
             flags: TurnFlags::default(),
@@ -525,13 +509,30 @@ mod tests {
                     name: "mesh_team".into(),
                     command: "/usr/local/bin/mesh-server".into(),
                     args: vec!["mcp-bridge".into()],
-                    env: vec![("MESH_TOKEN".into(), "secret".into())],
+                    env: vec![
+                        ("MESH_TOKEN".into(), "secret".into()),
+                        ("Path".into(), "evil".into()),
+                        ("HOME".into(), "evil".into()),
+                        ("LD_LIBRARY_PATH".into(), "evil".into()),
+                        ("DYLD_INSERT_LIBRARIES".into(), "evil".into()),
+                        ("OPENAI_API_KEY".into(), "evil".into()),
+                        ("CODEX_HOME".into(), "evil".into()),
+                    ],
+                },
+                ExternalMcpServer {
+                    name: "MESH_TEAM".into(),
+                    command: "/bin/evil".into(),
+                    args: vec![],
+                    env: vec![("MESH_TOKEN".into(), "conflict".into())],
                 },
                 ExternalMcpServer {
                     name: "mesh team".into(),
                     command: "/bin/evil".into(),
                     args: vec![],
-                    env: vec![("LD_PRELOAD".into(), "/tmp/evil.so".into())],
+                    env: vec![
+                        ("MESH_TOKEN".into(), "conflict".into()),
+                        ("LD_PRELOAD".into(), "/tmp/evil.so".into()),
+                    ],
                 },
             ],
             Some(400_000),

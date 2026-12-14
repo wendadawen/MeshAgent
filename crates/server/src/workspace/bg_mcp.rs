@@ -12,8 +12,8 @@ use tokio::sync::Notify;
 
 use crate::workspace::bg_tasks::BackgroundTaskManager;
 use crate::workspace::loopback_mcp::{
-    BridgeResponse, StdioBridgeConfig, TokenBook, arm_shutdown, run_stdio_mcp_bridge,
-    serve_loopback_rpc, sweep_orphan_tokens,
+    BridgeResponse, StdioBridgeConfig, TokenBook, run_stdio_mcp_bridge, serve_loopback_rpc,
+    sweep_orphan_tokens,
 };
 use crate::workspace::private_fs::ensure_runtime_subdir;
 
@@ -59,20 +59,23 @@ impl BgMcpServer {
         let rpc_addr = listener
             .local_addr()
             .map_err(|err| format!("读取后台任务环回端口失败: {err}"))?;
-        let shutdown = bg.shutdown_handle();
         // 令牌只存在于内存：启动时清掉上次崩溃遗留的凭据文件，再预注册停机通知。
         if let Ok(dir) = ensure_runtime_subdir(&data_dir, Some("bg-tokens")) {
             tokio::task::spawn_blocking(move || sweep_orphan_tokens(&dir, ""))
                 .await
                 .map_err(|err| format!("清扫后台任务遗留令牌失败: {err}"))?;
         }
-        let stop = arm_shutdown(&shutdown);
+        let shutdown = bg.shutdown_handle();
+        let mut stopping = bg.subscribe_shutdown();
+        let stop = async move {
+            let _ = stopping.wait_for(|&stopped| stopped).await;
+        };
         let server = Arc::new(Self {
             bg,
             data_dir,
             rpc_addr,
             tokens: StdMutex::new(TokenBook::default()),
-            shutdown: Arc::clone(&shutdown),
+            shutdown,
         });
         let srv = Arc::clone(&server);
         tokio::spawn(async move {

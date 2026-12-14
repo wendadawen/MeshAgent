@@ -30,8 +30,8 @@ pub struct CreateParams {
 }
 
 impl SessionManager {
-    /// 浏览目录不等于能用它启动 Agent。预选和实际创建都按真实路径校验。
-    pub(crate) async fn validate_project_dir(&self, dir: &str) -> Result<(), SessionError> {
+    /// 浏览目录不等于能用它启动 Agent。预选和实际创建都按真实路径校验，并返回规范化绝对路径。
+    pub(crate) async fn validate_project_dir(&self, dir: &str) -> Result<String, SessionError> {
         let path = tokio::fs::canonicalize(dir)
             .await
             .map_err(|_| SessionError::PathNotFound(dir.into()))?;
@@ -49,19 +49,19 @@ impl SessionManager {
                 "工作目录不能指向或包含 MeshAgent 内部数据目录".into(),
             ));
         }
-        Ok(())
+        Ok(path.to_string_lossy().into_owned())
     }
 
     pub async fn create_session(&self, params: CreateParams) -> Result<Session, SessionError> {
-        let cwd = params
+        let cwd = match params
             .cwd
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        if let Some(ref dir) = cwd {
-            self.validate_project_dir(dir).await?;
-        }
+        {
+            Some(dir) => Some(self.validate_project_dir(dir).await?),
+            None => None,
+        };
         let ResolvedModel {
             model,
             effort,

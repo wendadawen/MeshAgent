@@ -165,11 +165,24 @@ fn cargo_debug_binary() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 fn path_binary() -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&paths) {
         let path = dir.join(server_file_name());
-        if path.is_file() {
+        if is_executable_file(&path) {
             return Some(path);
         }
     }
@@ -207,6 +220,22 @@ mod tests {
         )
         .map_err(|e| e.to_string())?;
         assert_eq!(with_pid.pid, Some(4242));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_check_requires_execute_bit_on_unix() -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let plain = dir.path().join("plain-mesh-server");
+        std::fs::write(&plain, b"#!/bin/sh\n").map_err(|e| e.to_string())?;
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644))
+            .map_err(|e| e.to_string())?;
+        assert!(!super::is_executable_file(&plain));
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+        assert!(super::is_executable_file(&plain));
         Ok(())
     }
 }

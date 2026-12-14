@@ -457,9 +457,12 @@ async fn spawn_cwd_single_layer_busy_reject_and_stop_without_archive() -> Result
         .as_str()
         .ok_or("缺少 child_id")?
         .to_owned();
+    let expected_custom = tokio::fs::canonicalize(&custom_dir)
+        .await
+        .map_err(|e| e.to_string())?;
     assert_eq!(
         spawned["cwd"].as_str(),
-        Some(custom_dir.to_string_lossy().as_ref())
+        Some(expected_custom.to_string_lossy().as_ref())
     );
     wait_session_ev(&mut rx, &child_id, |ev| {
         matches!(ev, Event::TextDelta { .. })

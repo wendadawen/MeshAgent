@@ -76,9 +76,6 @@ const BLOCKED_HOME_DIRS: &[&str] = &[
     ".cursor",
     ".config/gh",
     ".config/gcloud",
-    "Documents",
-    "Desktop",
-    "Downloads",
     "Library/Keychains",
     "Library/Messages",
     "Library/Mail",
@@ -120,113 +117,137 @@ fn is_sensitive_session_internal(path: &Path, data: &Path) -> bool {
     })
 }
 
-/// 硬安全黑名单：无论相对路径还是绝对路径，绝不允许通过预览或搜索接口读取宿主机凭据、私钥与数据库。
-pub fn is_sensitive_path(canon_path: &Path, data_dir: &Path) -> bool {
-    if !data_dir.as_os_str().is_empty() {
-        let canon_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-        for sub in ["secrets", "bg-tokens", "runtime", "browser-profile"] {
-            if path_starts_with_safe(canon_path, &canon_data.join(sub)) {
-                return true;
-            }
-        }
-        if is_sensitive_session_internal(canon_path, &canon_data) {
-            return true;
-        }
-        if path_starts_with_safe(canon_path, &canon_data)
-            && let Some(name) = canon_path.file_name().and_then(|n| n.to_str())
-        {
-            let lower = name.to_ascii_lowercase();
-            if lower.ends_with(".db")
-                || lower.ends_with(".db-wal")
-                || lower.ends_with(".db-shm")
-                || lower.ends_with(".db-journal")
-                || lower.ends_with(".key")
-                || lower == "server.json"
-                || lower == "pairing.code"
-                || lower == "server.log"
-                || lower.starts_with("server.log.")
-            {
-                return true;
-            }
-        }
-    }
-
-    if let Ok(home) = home_dir() {
-        let canon_home = std::fs::canonicalize(&home).unwrap_or(home);
-        // Agent 报告/计划白名单目录（如 ~/.gemini/antigravity-cli/brain、~/.claude/plans）豁免父目录黑名单，
-        // 但仍必须通过下方所有敏感文件名与私钥后缀校验（如 .env / *.key / auth.json）。
-        let in_artifact_dir = is_agent_artifact_path(canon_path);
-        for blocked in BLOCKED_HOME_DIRS {
-            if !in_artifact_dir && path_starts_with_safe(canon_path, &canon_home.join(blocked)) {
-                return true;
-            }
-        }
-        for blocked in BLOCKED_HOME_FILES {
-            if path_starts_with_safe(canon_path, &canon_home.join(blocked)) {
-                return true;
-            }
-        }
-    }
-
-    for sys_secret in [
-        "/etc/passwd",
-        "/etc/shadow",
-        "/etc/sudoers",
-        "/private/etc/passwd",
-        "/private/etc/shadow",
-        "/private/etc/sudoers",
-    ] {
-        if path_starts_with_safe(canon_path, Path::new(sys_secret)) {
-            return true;
-        }
-    }
-
-    let Some(file_name) = canon_path.file_name().and_then(|n| n.to_str()) else {
-        return true;
-    };
-    let lower = file_name.to_ascii_lowercase();
-    let is_env_template = matches!(
-        lower.as_str(),
-        ".env.example" | ".env.sample" | ".env.template"
-    );
-    (!is_env_template && (lower == ".env" || lower.starts_with(".env.")))
-        || matches!(
-            lower.as_str(),
-            "id_rsa"
-                | "id_dsa"
-                | "id_ecdsa"
-                | "id_ed25519"
-                | "credentials"
-                | "credentials.json"
-                | "auth.json"
-                | "shadow"
-                | "sudoers"
-        )
-        || lower.ends_with(".pem")
-        || lower.ends_with(".key")
-        || lower.ends_with(".p12")
-        || lower.ends_with(".pfx")
-        || lower.ends_with(".kdbx")
+/// 同一批目录、搜索或 Git 查询共用已核实的策略根；构造时需要访问文件系统。
+pub(crate) struct PathPolicy {
+    data: Option<PathBuf>,
+    private_dirs: Vec<PathBuf>,
+    private_files: Vec<PathBuf>,
+    artifacts: Vec<PathBuf>,
 }
 
-/// 已知 Agent 报告与计划产物目录白名单（无需引用直接可预览）。
-pub fn is_agent_artifact_path(canon_path: &Path) -> bool {
-    let Ok(home) = home_dir().and_then(|path| {
-        std::fs::canonicalize(path).map_err(|err| WorkspaceError::Io(err.to_string()))
-    }) else {
-        return false;
-    };
-    let roots = [
-        home.join(".gemini/antigravity-cli/brain"),
-        home.join(".claude/plans"),
-        home.join(".cursor/plans"),
-        home.join(".codex/plans"),
-    ];
-    roots.iter().any(|root| {
-        std::fs::canonicalize(root).ok().is_some_and(|canon_root| {
-            canon_root == *root && path_starts_with_safe(canon_path, &canon_root)
-        })
-    })
+impl PathPolicy {
+    pub(crate) fn new(data_dir: &Path) -> Self {
+        let data = (!data_dir.as_os_str().is_empty())
+            .then(|| std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_owned()));
+        let home = home_dir()
+            .ok()
+            .map(|home| std::fs::canonicalize(&home).unwrap_or(home));
+        let roots = |names: &[&str]| -> Vec<PathBuf> {
+            home.iter()
+                .flat_map(|home| names.iter().map(move |name| home.join(name)))
+                .collect()
+        };
+        let mut artifacts = roots(&[
+            ".gemini/antigravity-cli/brain",
+            ".claude/plans",
+            ".cursor/plans",
+            ".codex/plans",
+        ]);
+        artifacts.retain(|root| std::fs::canonicalize(root).is_ok_and(|real| real == *root));
+        Self {
+            data,
+            private_dirs: roots(BLOCKED_HOME_DIRS),
+            private_files: roots(BLOCKED_HOME_FILES),
+            artifacts,
+        }
+    }
+
+    pub(crate) fn is_artifact(&self, path: &Path) -> bool {
+        self.artifacts
+            .iter()
+            .any(|root| path_starts_with_safe(path, root))
+    }
+
+    pub(crate) fn is_sensitive(&self, canon_path: &Path) -> bool {
+        if canon_path.to_str().is_none() {
+            return true;
+        }
+        if let Some(canon_data) = self.data.as_deref() {
+            for sub in ["secrets", "bg-tokens", "runtime", "browser-profile"] {
+                if path_starts_with_safe(canon_path, &canon_data.join(sub)) {
+                    return true;
+                }
+            }
+            if is_sensitive_session_internal(canon_path, canon_data) {
+                return true;
+            }
+            if path_starts_with_safe(canon_path, canon_data)
+                && let Some(name) = canon_path.file_name().and_then(|n| n.to_str())
+            {
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".db")
+                    || lower.ends_with(".db-wal")
+                    || lower.ends_with(".db-shm")
+                    || lower.ends_with(".db-journal")
+                    || lower.ends_with(".key")
+                    || lower == "server.json"
+                    || lower == "pairing.code"
+                    || lower == "server.log"
+                    || lower.starts_with("server.log.")
+                {
+                    return true;
+                }
+            }
+        }
+
+        // 报告白名单只豁免父目录；敏感文件名、私钥后缀仍须校验。
+        if (!self.is_artifact(canon_path)
+            && self
+                .private_dirs
+                .iter()
+                .any(|root| path_starts_with_safe(canon_path, root)))
+            || self
+                .private_files
+                .iter()
+                .any(|root| path_starts_with_safe(canon_path, root))
+        {
+            return true;
+        }
+
+        for sys_secret in [
+            "/etc/passwd",
+            "/etc/shadow",
+            "/etc/sudoers",
+            "/private/etc/passwd",
+            "/private/etc/shadow",
+            "/private/etc/sudoers",
+        ] {
+            if path_starts_with_safe(canon_path, Path::new(sys_secret)) {
+                return true;
+            }
+        }
+
+        let Some(file_name) = canon_path.file_name().and_then(|n| n.to_str()) else {
+            return true;
+        };
+        let lower = file_name.to_ascii_lowercase();
+        let is_env_template = matches!(
+            lower.as_str(),
+            ".env.example" | ".env.sample" | ".env.template"
+        );
+        (!is_env_template && (lower == ".env" || lower.starts_with(".env.")))
+            || matches!(
+                lower.as_str(),
+                "id_rsa"
+                    | "id_dsa"
+                    | "id_ecdsa"
+                    | "id_ed25519"
+                    | "credentials"
+                    | "credentials.json"
+                    | "auth.json"
+                    | "shadow"
+                    | "sudoers"
+            )
+            || lower.ends_with(".pem")
+            || lower.ends_with(".key")
+            || lower.ends_with(".p12")
+            || lower.ends_with(".pfx")
+            || lower.ends_with(".kdbx")
+    }
+}
+
+pub fn is_sensitive_path(path: &Path, data_dir: &Path) -> bool {
+    PathPolicy::new(data_dir).is_sensitive(path)
 }
 
 /// Cursor 画布仅由所属项目的会话显式引用后读取。只识别固定目录中的单个画布源文件及其数据文件。
@@ -252,7 +273,9 @@ fn cursor_canvas_artifact_in(
     let home = std::fs::canonicalize(home).ok()?;
     let project = std::fs::canonicalize(project_root).ok()?;
     // Cursor 使用工作区路径的目录键（分隔符与版本号中的点转换为连字符）。
-    let key: String = to_slash_string(&project)
+    let key: String = project
+        .to_str()?
+        .replace('\\', "/")
         .trim_start_matches('/')
         .chars()
         .map(|c| {
@@ -316,7 +339,7 @@ fn contains_path_with_boundary(text: &str, needle: &str) -> bool {
     false
 }
 
-fn candidate_path_needles(canon_path: &Path, raw_path: &str) -> Vec<String> {
+fn candidate_path_needles(canon_path: &Path, raw_path: &str, home: Option<&Path>) -> Vec<String> {
     let mut out = Vec::new();
     let push_unique = |out: &mut Vec<String>, s: String| {
         if !s.is_empty() && !out.contains(&s) {
@@ -332,11 +355,10 @@ fn candidate_path_needles(canon_path: &Path, raw_path: &str) -> Vec<String> {
     if !raw_norm.is_empty() && !raw_norm.contains("..") {
         push_unique(&mut out, raw_norm);
     }
-    if let Ok(home) = home_dir() {
-        let canon_home = std::fs::canonicalize(&home).unwrap_or(home);
-        if let Ok(rel) = canon_path.strip_prefix(&canon_home) {
-            push_unique(&mut out, format!("~/{}", to_slash_string(rel)));
-        }
+    if let Some(home) = home
+        && let Ok(rel) = canon_path.strip_prefix(home)
+    {
+        push_unique(&mut out, format!("~/{}", to_slash_string(rel)));
     }
     let paths = out.clone();
     for path in paths {
@@ -363,25 +385,45 @@ fn candidate_path_needles(canon_path: &Path, raw_path: &str) -> Vec<String> {
     out
 }
 
-/// 校验外部绝对路径是否真实出现在本会话 Agent 输出或工具记录中；
-/// 若目标为图片且**精确同目录**下有被本会话提及的 Markdown/HTML 文档，亦放行以便文档内相对插图正常加载。
-pub fn is_path_mentioned_in_texts(canon_path: &Path, raw_path: &str, texts: &[String]) -> bool {
-    let needles = candidate_path_needles(canon_path, raw_path);
-    if texts
-        .iter()
-        .any(|text| needles.iter().any(|n| contains_path_with_boundary(text, n)))
-    {
-        return true;
+/// 分页扫描会话时复用路径候选，避免每页重新访问主目录。
+pub(crate) struct MentionPaths {
+    needles: Vec<String>,
+    dir_prefixes: Vec<String>,
+}
+
+impl MentionPaths {
+    pub(crate) fn new(path: &Path, raw: &str) -> Self {
+        let home = home_dir()
+            .ok()
+            .map(|dir| std::fs::canonicalize(&dir).unwrap_or(dir));
+        let needles = candidate_path_needles(path, raw, home.as_deref());
+        let dir_prefixes = if is_preview_image_path(path)
+            && let Some(parent) = path.parent()
+        {
+            candidate_path_needles(parent, "", home.as_deref())
+                .into_iter()
+                .map(|p| format!("{}/", p.trim_end_matches('/')))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            needles,
+            dir_prefixes,
+        }
     }
-    if is_preview_image_path(canon_path)
-        && let Some(parent) = canon_path.parent()
-    {
-        let dir_prefixes = candidate_path_needles(parent, "")
-            .into_iter()
-            .map(|p| format!("{}/", p.trim_end_matches('/')))
-            .collect::<Vec<_>>();
+
+    /// 图片允许引用精确同目录下的 Markdown 或 HTML 文档。
+    pub(crate) fn matches(&self, texts: &[String]) -> bool {
+        if texts.iter().any(|text| {
+            self.needles
+                .iter()
+                .any(|n| contains_path_with_boundary(text, n))
+        }) {
+            return true;
+        }
         for text in texts {
-            for prefix in &dir_prefixes {
+            for prefix in &self.dir_prefixes {
                 let mut offset = 0;
                 while let Some(rel) = text[offset..].find(prefix.as_str()) {
                     let idx = offset + rel;
@@ -415,8 +457,12 @@ pub fn is_path_mentioned_in_texts(canon_path: &Path, raw_path: &str, texts: &[St
                 }
             }
         }
+        false
     }
-    false
+}
+
+pub fn is_path_mentioned_in_texts(canon_path: &Path, raw_path: &str, texts: &[String]) -> bool {
+    MentionPaths::new(canon_path, raw_path).matches(texts)
 }
 
 #[cfg(test)]

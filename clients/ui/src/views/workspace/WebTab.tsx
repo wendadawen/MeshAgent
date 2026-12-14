@@ -300,6 +300,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
       if (!matched) return;
       if (event.type === "web_preview_failed") {
         metaRef.current.waitingFrame = null;
+        clearTimerList(lifeRef.current.timers);
         frameSinkRef.current?.(null);
         lifeRef.current.attachSeq += 1;
         attachedTabRef.current = null;
@@ -355,11 +356,16 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     }
   };
 
+  const reloadingRef = useRef(false);
   const reloadCurrentPage = async () => {
+    if (reloadingRef.current) return;
     const scope = captureScope();
     if (!scope || !target) return;
+    reloadingRef.current = true;
     try {
-      const id = attachedTabRef.current ?? (await connectTarget(target));
+      const id =
+        attachedTabRef.current ??
+        (metaRef.current.pendingTabId ? null : await connectTarget(target));
       if (!id || !scope.isCurrent() || attachedTabRef.current !== id) return;
       await navigateCdp(id, { kind: "reload" });
       if (scope.isCurrent()) {
@@ -367,10 +373,15 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
       }
     } catch (err) {
       if (scope.isCurrent()) reportError(err);
+    } finally {
+      reloadingRef.current = false;
     }
   };
 
   const onFirstPaint = useCallback(() => {
+    metaRef.current.waitingFrame = null;
+  }, []);
+  const onFrameDecoded = useCallback(() => {
     metaRef.current.waitingFrame = null;
   }, []);
 
@@ -417,6 +428,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
           stageRef={stageRef}
           attachedTabRef={attachedTabRef}
           onFirstPaint={onFirstPaint}
+          onFrameDecoded={onFrameDecoded}
           frameSinkRef={frameSinkRef}
           scopeKey={stageScopeKey}
           emptyText={emptyText}

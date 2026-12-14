@@ -15,6 +15,7 @@ import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -134,7 +135,10 @@ class ApkUpdater(
         val allowedDir = File(activity.cacheDir, "updates").canonicalFile
         val target = File(rawPath).canonicalFile
         val prefix = allowedDir.path + File.separator
-        if (!target.path.startsWith(prefix) || !target.isFile) {
+        if (!target.path.startsWith(prefix)
+            || !target.name.lowercase(Locale.ROOT).endsWith(".apk")
+            || !target.isFile
+        ) {
             throw SecurityException("拒绝安装非受控缓存目录中的安装包")
         }
         return target
@@ -235,7 +239,9 @@ class ApkUpdater(
 
     private fun openUnknownSourcesSettings() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (destroyed || activity.isFinishing || activity.isDestroyed) return
         activity.runOnUiThread {
+            if (destroyed || activity.isFinishing || activity.isDestroyed) return@runOnUiThread
             val intent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${activity.packageName}"),

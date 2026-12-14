@@ -178,43 +178,37 @@ pub(super) async fn cdp_http_request(
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(502);
-    let content_length = lines
-        .filter_map(|line| line.split_once(':'))
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-        .map(|n| n.min(MAX_HTTP_BODY_BYTES));
-
-    let mut body = raw[header_end + 4..].to_vec();
-    if let Some(expected) = content_length {
-        while body.len() < expected {
-            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remain.is_zero() {
-                return Err(WorkspaceError::Io("读取本机 CDP 响应超时".into()));
+    let mut content_length = None;
+    for (key, value) in lines.filter_map(|line| line.split_once(':')) {
+        if key.trim().eq_ignore_ascii_case("content-length") {
+            let size = value
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| WorkspaceError::Io("无效的 CDP 响应长度".into()))?;
+            if size > MAX_HTTP_BODY_BYTES || content_length.replace(size).is_some() {
+                return Err(WorkspaceError::Io("CDP 响应长度超限或重复".into()));
             }
-            let mut buf = [0u8; 8192];
-            let n = tokio::time::timeout(remain, stream.read(&mut buf))
-                .await
-                .map_err(|_| WorkspaceError::Io("读取本机 CDP 响应超时".into()))?
-                .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-            if n == 0 {
-                break;
-            }
-            body.extend_from_slice(&buf[..n]);
         }
-        body.truncate(expected);
-    } else {
-        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let mut rest = Vec::new();
-        let _ = tokio::time::timeout(
-            remain,
-            (&mut stream)
-                .take(MAX_HTTP_BODY_BYTES.saturating_sub(body.len()) as u64)
-                .read_to_end(&mut rest),
-        )
-        .await;
-        body.extend_from_slice(&rest);
     }
-    body.truncate(MAX_HTTP_BODY_BYTES);
+
+    let mut body = raw.split_off(header_end + 4);
+    tokio::time::timeout_at(deadline, async {
+        if let Some(expected) = content_length {
+            let start = body.len().min(expected);
+            body.resize(expected, 0);
+            stream.read_exact(&mut body[start..]).await?;
+        } else {
+            let remaining = MAX_HTTP_BODY_BYTES + 1 - body.len();
+            stream.take(remaining as u64).read_to_end(&mut body).await?;
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| WorkspaceError::Io("读取本机 CDP 响应超时".into()))?
+    .map_err(|err| WorkspaceError::Io(format!("读取本机 CDP 响应失败: {err}")))?;
+    if body.len() > MAX_HTTP_BODY_BYTES {
+        return Err(WorkspaceError::Io("CDP 响应体超限".into()));
+    }
     Ok((status, body))
 }
 
@@ -282,7 +276,7 @@ mod tests {
             sock.write_all(resp.as_bytes()).await.expect("write head");
             sock.write_all(body).await.expect("write body");
             // 模拟 Chrome CDP HTTP/1.1 keep-alive：发完响应体后保持 TCP 连接不主动关闭。
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            let _ = sock.read_u8().await;
         });
 
         let (status, bytes) =
@@ -292,5 +286,30 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(bytes, br#"{"Browser":"Chrome/158.0"}"#);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_and_truncated_responses() {
+        for (header, size) in [
+            (
+                format!("Content-Length: {}\r\n", MAX_HTTP_BODY_BYTES + 1),
+                0,
+            ),
+            ("Content-Length: 2\r\n".into(), 1),
+            (String::new(), MAX_HTTP_BODY_BYTES + 1),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let serve = async {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = sock.read(&mut [0u8; 512]).await.unwrap();
+                sock.write_all(format!("HTTP/1.1 200 OK\r\n{header}\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                let _ = sock.write_all(&vec![b'x'; size]).await;
+            };
+            let (result, ()) = tokio::join!(cdp_http_get(port, "/"), serve);
+            assert!(result.is_err());
+        }
     }
 }

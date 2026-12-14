@@ -1,32 +1,33 @@
-//! 会话真实 OS 进程树观测器：扫描指定会话 Agent CLI派生的真实子进程，支持安全终止非根子进程。
+//! 会话进程树只信任 Hub 的直接子进程；发信号前再次校验目标身份。
+use std::collections::{HashMap, VecDeque};
 
-use std::collections::{HashMap, HashSet, VecDeque};
-
+use mesh_execution::{
+    ProcessSignal, ProcessSnapshot, collect_ancestors, kill_group, kill_pid, process_identity,
+    snapshot_processes,
+};
 use mesh_protocol::SessionProcessEntry;
 
 use crate::workspace::traits::WorkspaceError;
 
-#[derive(Debug, Clone)]
-struct RawProc {
-    pid: u32,
-    ppid: u32,
-    cpu_tenths: u32,
-    memory_bytes: u64,
-    elapsed: String,
-    command: String,
-}
-
-/// 列出指定会话关联的全部真实操作系统进程（Agent 主进程及其子进程树）。
 pub async fn list_session_processes(agent_pid: Option<u32>) -> Vec<SessionProcessEntry> {
     let Some(root) = agent_pid else {
         return Vec::new();
     };
-    tokio::task::spawn_blocking(move || collect_tree(root))
-        .await
-        .unwrap_or_default()
+    let raw = snapshot_processes().await.unwrap_or_default();
+    collect_tree(root, &raw)
+        .into_iter()
+        .map(|info| SessionProcessEntry {
+            pid: info.pid,
+            ppid: info.ppid,
+            command: info.command.clone(),
+            cpu_percent_tenths: info.cpu_tenths,
+            memory_bytes: info.memory_bytes,
+            elapsed: info.elapsed.clone(),
+            is_root: info.pid == root,
+        })
+        .collect()
 }
 
-/// 优雅终止指定会话进程树中的派生子进程（严格校验必须属于该会话派生树且非根进程，禁止越权杀宿主无关进程）。
 pub async fn kill_session_child_process(
     agent_pid: Option<u32>,
     target_pid: u32,
@@ -34,175 +35,69 @@ pub async fn kill_session_child_process(
     if target_pid <= 1 {
         return Err(WorkspaceError::InvalidPath("禁止终止系统关键进程".into()));
     }
-    let tree = list_session_processes(agent_pid).await;
-    let Some(entry) = tree.iter().find(|p| p.pid == target_pid) else {
-        return Err(WorkspaceError::NotFound(format!(
-            "PID {target_pid} 不在当前会话的进程树内"
-        )));
-    };
-    if entry.is_root {
+    if Some(target_pid) == agent_pid {
         return Err(WorkspaceError::InvalidPath(
             "不能在此终止 Agent 主进程，请使用休眠".into(),
         ));
     }
-    terminate_pid(target_pid).await
+    let missing =
+        || WorkspaceError::NotFound(format!("PID {target_pid} 不在当前会话的进程树内或已退出"));
+    let root = agent_pid.ok_or_else(missing)?;
+    let raw = snapshot_processes().await.ok_or_else(missing)?;
+    let entry = collect_tree(root, &raw)
+        .into_iter()
+        .find(|p| p.pid == target_pid)
+        .ok_or_else(missing)?;
+    let identity = process_identity(target_pid).await.ok_or_else(missing)?;
+    if identity.0 != entry.pgid || identity.1 != entry.started {
+        return Err(missing());
+    }
+    // 仅组长可按组终止，绝不向继承自 Agent 的进程组发信号。
+    if entry.pgid == target_pid {
+        kill_group(target_pid, ProcessSignal::Term)
+    } else {
+        kill_pid(target_pid, ProcessSignal::Term)
+    }
+    .map_err(|err| WorkspaceError::Io(format!("发送终止信号失败: {err}")))
 }
 
-fn collect_tree(root_pid: u32) -> Vec<SessionProcessEntry> {
-    let raw = snapshot_os_processes();
-    if raw.is_empty() {
+fn collect_tree(root: u32, raw: &[ProcessSnapshot]) -> Vec<&ProcessSnapshot> {
+    let owner = std::process::id();
+    let by_pid: HashMap<_, _> = raw.iter().map(|p| (p.pid, p)).collect();
+    if root <= 1 || !by_pid.get(&root).is_some_and(|p| p.ppid == owner) {
         return Vec::new();
     }
-    let mut by_pid: HashMap<u32, &RawProc> = HashMap::with_capacity(raw.len());
+    let mut seen = collect_ancestors(owner, |pid| by_pid.get(&pid).map(|p| p.ppid));
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for proc in &raw {
-        by_pid.insert(proc.pid, proc);
-        children.entry(proc.ppid).or_default().push(proc.pid);
+    for p in raw {
+        children.entry(p.ppid).or_default().push(p.pid);
     }
-
-    let mut seen = HashSet::new();
+    let mut queue = VecDeque::from([root]);
     let mut out = Vec::new();
-    let mut queue = VecDeque::new();
-    queue.push_back((root_pid, true));
-    while let Some((pid, is_root)) = queue.pop_front() {
-        if !seen.insert(pid) {
+    while let Some(pid) = queue.pop_front() {
+        if pid <= 1 || !seen.insert(pid) {
             continue;
         }
-        if let Some(info) = by_pid.get(&pid) {
-            out.push(SessionProcessEntry {
-                pid: info.pid,
-                ppid: info.ppid,
-                command: info.command.clone(),
-                cpu_percent_tenths: info.cpu_tenths,
-                memory_bytes: info.memory_bytes,
-                elapsed: info.elapsed.clone(),
-                is_root,
-            });
-        }
-        if let Some(kids) = children.get(&pid) {
-            let mut sorted = kids.clone();
-            sorted.sort_unstable();
-            for kid in sorted {
-                queue.push_back((kid, false));
+        if let Some(&info) = by_pid.get(&pid) {
+            out.push(info);
+            if let Some(kids) = children.get_mut(&pid) {
+                kids.sort_unstable();
+                queue.extend(kids.iter().copied());
             }
         }
     }
     out
-}
-
-#[cfg(unix)]
-fn snapshot_os_processes() -> Vec<RawProc> {
-    let Ok(output) = std::process::Command::new("ps")
-        .args(["-ww", "-eo", "pid=,ppid=,%cpu=,rss=,etime=,command="])
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    parse_ps_output(&String::from_utf8_lossy(&output.stdout))
-}
-
-#[cfg(not(unix))]
-fn snapshot_os_processes() -> Vec<RawProc> {
-    Vec::new()
-}
-
-fn parse_ps_output(stdout: &str) -> Vec<RawProc> {
-    let mut out = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let fields = split_first_n(trimmed, 6);
-        if fields.len() < 6 {
-            continue;
-        }
-        let Ok(pid) = fields[0].parse::<u32>() else {
-            continue;
-        };
-        let Ok(ppid) = fields[1].parse::<u32>() else {
-            continue;
-        };
-        let cpu_tenths = fields[2]
-            .parse::<f64>()
-            .ok()
-            .map(|v| (v.max(0.0) * 10.0).round() as u32)
-            .unwrap_or(0);
-        let rss_kib = fields[3].parse::<u64>().unwrap_or(0);
-        let elapsed = fields[4].to_owned();
-        let command = fields[5].to_owned();
-        out.push(RawProc {
-            pid,
-            ppid,
-            cpu_tenths,
-            memory_bytes: rss_kib.saturating_mul(1024),
-            elapsed,
-            command,
-        });
-    }
-    out
-}
-
-fn split_first_n(mut s: &str, count: usize) -> Vec<&str> {
-    let mut out = Vec::with_capacity(count);
-    for idx in 0..count {
-        s = s.trim_start();
-        if s.is_empty() {
-            break;
-        }
-        if idx + 1 == count {
-            out.push(s);
-            break;
-        }
-        match s.find(char::is_whitespace) {
-            Some(pos) => {
-                out.push(&s[..pos]);
-                s = &s[pos..];
-            }
-            None => {
-                out.push(s);
-                break;
-            }
-        }
-    }
-    out
-}
-
-#[cfg(unix)]
-async fn terminate_pid(pid: u32) -> Result<(), WorkspaceError> {
-    let pid_str = pid.to_string();
-    let out = tokio::process::Command::new("kill")
-        .args(["-TERM", &pid_str])
-        .output()
-        .await
-        .map_err(|err| WorkspaceError::Io(format!("发送终止信号失败: {err}")))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        return Err(WorkspaceError::Io(if stderr.is_empty() {
-            format!("终止进程 {pid} 失败")
-        } else {
-            stderr
-        }));
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-async fn terminate_pid(_pid: u32) -> Result<(), WorkspaceError> {
-    Err(WorkspaceError::Io("当前平台暂不支持进程树终止".into()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mesh_execution::parse_process_snapshot;
 
     #[test]
     fn parses_ps_rows_with_spaces_in_command() {
-        let sample = "  1234     1   1.5  20480  02:15 node /Users/me/My App/server.js --port 3000\n  1235  1234  12.4   4096  00:10 cargo test --lib\n";
-        let parsed = parse_ps_output(sample);
+        let sample = "1234 1 1234 1.5 20480 02:15 Sat Dec 5 13:34:05 2026 node /Users/me/My App/server.js --port 3000\n1235 1234 1234 12.4 4096 00:10 Sat Dec 5 13:35:00 2026 cargo test --lib\n";
+        let parsed = parse_process_snapshot(sample);
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].pid, 1234);
         assert_eq!(parsed[0].cpu_tenths, 15);
@@ -210,5 +105,41 @@ mod tests {
         assert!(parsed[0].command.contains("My App/server.js"));
         assert_eq!(parsed[1].ppid, 1234);
         assert_eq!(parsed[1].cpu_tenths, 124);
+    }
+
+    #[test]
+    fn rejects_reparented_root_and_protects_owner_chain() {
+        let owner = std::process::id();
+        let root = owner + 10;
+        let ancestor = owner + 11;
+        let child = owner + 12;
+        let rows = [
+            (owner, ancestor),
+            (ancestor, 1),
+            (root, owner),
+            (child, root),
+        ];
+        let mut raw = parse_process_snapshot(
+            &rows
+                .into_iter()
+                .map(|(pid, ppid)| {
+                    format!("{pid} {ppid} {pid} 0 0 00:01 Sat Dec 5 13:34:05 2026 cli\n")
+                })
+                .collect::<String>(),
+        );
+        assert_eq!(
+            collect_tree(root, &raw)
+                .iter()
+                .map(|p| p.pid)
+                .collect::<Vec<_>>(),
+            vec![root, child]
+        );
+        // 异常父链成环时根也成了宿主祖先，整个子树都不得放行。
+        raw[1].ppid = root;
+        assert!(collect_tree(root, &raw).is_empty());
+        raw[1].ppid = 1;
+        raw[2].ppid = 1;
+        assert!(collect_tree(root, &raw).is_empty());
+        assert!(collect_tree(root, &raw[3..]).is_empty());
     }
 }

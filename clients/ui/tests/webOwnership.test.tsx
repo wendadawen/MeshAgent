@@ -307,7 +307,7 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
     expect(detach).toHaveBeenCalledWith(id);
   });
 
-  it("只收到无法绘制的帧不解除首帧超时，超时后回收附着", async () => {
+  it("已解码但暂不可绘制的帧不误断连接", async () => {
     const target = makeTarget("unpainted", "坏帧", "https://bad.example.com/");
     syncWebTabs(baseSession.id, 9222, [target], target.id);
     vi.mocked(viewport.paintStageCanvas).mockReturnValue(null);
@@ -321,8 +321,8 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
       await act(async () => emitFrame(baseSession.id, id, target.url));
       expect(view.queryByLabelText("浏览器实况")).toBeNull();
       await act(async () => vi.advanceTimersByTimeAsync(12000).then(() => undefined));
-      expect(detach).toHaveBeenCalledWith(id);
-      expect(view.getByRole("alert").textContent).toContain("暂未返回画面");
+      expect(detach).not.toHaveBeenCalled();
+      expect(view.queryByRole("alert")).toBeNull();
     } finally {
       vi.useRealTimers();
     }

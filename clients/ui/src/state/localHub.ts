@@ -1,6 +1,7 @@
 // 同机 Hub 无状态辅助函数：不持有通信桥或额外状态源，全部状态仍归 useMesh.localHub 与 connection.ts。
 
 import type { ClientBridge, HubEntry, LocalHubStatus } from "../bridge/interface";
+import { fail } from "./errors";
 import { useMesh } from "./store";
 
 export const EMPTY_LOCAL_HUB: LocalHubStatus = {
@@ -12,7 +13,9 @@ export const EMPTY_LOCAL_HUB: LocalHubStatus = {
 /** 地址指向本机回环的 Hub，就是与本 Link 同机的 Hub。 */
 export function isOnThisMachine(hub: HubEntry | undefined): boolean {
   return (
-    hub?.lanUrls.some((url) => /^wss?:\/\/(127\.0\.0\.1|localhost|\[::1\])[:/]/.test(url)) ?? false
+    hub?.lanUrls.some((url) =>
+      /^wss?:\/\/(?:127(?:\.\d{1,3}){3}|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(url),
+    ) ?? false
   );
 }
 
@@ -26,8 +29,12 @@ export async function refreshLocalHubStatus(
     if (isCurrent()) useMesh.setState({ localHub: EMPTY_LOCAL_HUB });
     return;
   }
-  const status = await b.localHubStatus();
-  if (isCurrent()) useMesh.setState({ localHub: status });
+  try {
+    const status = await b.localHubStatus();
+    if (isCurrent()) useMesh.setState({ localHub: status });
+  } catch {
+    // 查询失败保留上次状态，避免打断启动或重启。
+  }
 }
 
 /** 本 Link 还没有任何 Hub、而同机 Hub 正在等待首次配对时，用首次配对码把本 Link 配对上。 */
@@ -81,12 +88,20 @@ export async function restartLocalHubWith(
     await stopHub();
     if (!isCurrent()) return;
     const deadline = Date.now() + 5_000;
+    let stillRunning = true;
     while (Date.now() < deadline && isCurrent()) {
       const status = await b.localHubStatus();
-      if (!isCurrent() || !status.running) break;
+      if (!isCurrent()) return;
+      if (!status.running) {
+        stillRunning = false;
+        break;
+      }
       await new Promise<void>((resolve) => window.setTimeout(resolve, 100));
     }
     if (!isCurrent()) return;
+    if (stillRunning) {
+      throw fail("local_hub_start_failed", "同机 Hub 未在时限内退出，已中止重启");
+    }
     await b.startLocalHub();
     if (!isCurrent()) return;
     await refreshLocalHubStatus(b, isCurrent);

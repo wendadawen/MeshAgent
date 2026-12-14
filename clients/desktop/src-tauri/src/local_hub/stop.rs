@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
+#[cfg(windows)]
+const TERMINATE_POLL_STEP: Duration = Duration::from_millis(120);
+#[cfg(not(windows))]
 const TERMINATE_POLL_STEP: Duration = Duration::from_millis(25);
 const KILL_EXIT_WAIT: Duration = Duration::from_secs(1);
 #[cfg(windows)]
@@ -61,6 +64,10 @@ pub(super) fn terminate_pid_gracefully(pid: u32, expected_exe: &Path, timeout: D
         if send_windows_taskkill(pid, false) && wait_pid_exit(pid, timeout) {
             return;
         }
+        if !is_pid_alive(pid) {
+            return;
+        }
+        // 超时升级强杀前再次核验可执行文件路径，防止等待期间 PID 已被系统复用到无关进程。
         if process_matches_executable(pid, expected_exe) {
             let _ = send_windows_taskkill(pid, true);
             let _ = wait_pid_exit(pid, KILL_EXIT_WAIT);
@@ -249,9 +256,42 @@ fn send_windows_taskkill(pid: u32, force: bool) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+#[cfg(any(windows, test))]
+fn parse_tasklist_pid_alive(stdout: &str, pid: u32) -> bool {
+    let pid_str = pid.to_string();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('"') {
+            continue;
+        }
+        let mut fields = trimmed.split("\",\"");
+        let _image = fields.next();
+        let Some(raw_pid) = fields.next() else {
+            continue;
+        };
+        if raw_pid.trim_matches('"').trim() == pid_str {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(windows)]
 fn is_pid_alive(pid: u32) -> bool {
-    windows_process_executable(pid).is_some()
+    let filter = format!("PID eq {pid}");
+    let Ok(output) = Command::new("tasklist")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    parse_tasklist_pid_alive(&String::from_utf8_lossy(&output.stdout), pid)
 }
 
 #[cfg(windows)]
@@ -333,7 +373,29 @@ fn equal_paths(left: &Path, right: &Path, ignore_case: bool) -> bool {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{equal_paths, parse_lsof_txt_path, paths_match_executable_inner};
+    use super::{
+        equal_paths, parse_lsof_txt_path, parse_tasklist_pid_alive, paths_match_executable_inner,
+    };
+
+    #[test]
+    fn parses_tasklist_csv_pid_liveness_across_locales() {
+        assert!(parse_tasklist_pid_alive(
+            "\"mesh-server.exe\",\"4242\",\"Console\",\"1\",\"12,340 K\"\r\n",
+            4242
+        ));
+        assert!(!parse_tasklist_pid_alive(
+            "\"mesh-server.exe\",\"42420\",\"Console\",\"1\",\"12,340 K\"\r\n",
+            4242
+        ));
+        assert!(!parse_tasklist_pid_alive(
+            "INFO: No tasks are running which match the specified criteria.\r\n",
+            4242
+        ));
+        assert!(!parse_tasklist_pid_alive(
+            "信息: 没有运行的任务匹配指定标准。\r\n",
+            4242
+        ));
+    }
 
     #[test]
     fn parses_first_lsof_txt_entry_including_spaces() {

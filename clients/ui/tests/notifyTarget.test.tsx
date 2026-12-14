@@ -12,12 +12,7 @@ import { resetNotificationTarget } from "../src/state/notificationTarget";
 import { useMesh } from "../src/state/store";
 import { openSettings } from "../src/state/ui";
 import { ChatView } from "../src/views/chat/ChatView";
-import {
-  createTestBridge,
-  defaultHubReply,
-  testConnectedState,
-  testHub,
-} from "./fixtures/bridge";
+import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
 
 const tauriInvokeMock = vi.fn();
 const tauriListenMock = vi.fn();

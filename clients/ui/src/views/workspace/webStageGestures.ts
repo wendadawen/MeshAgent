@@ -175,9 +175,12 @@ export function bindStageGestures(deps: StageGestureDeps): () => void {
 
   const onTouchCancel = () => {
     gesture = null;
+    pendingTabId = null;
+    pendingDx = 0;
+    pendingDy = 0;
     if (rafId) {
       window.cancelAnimationFrame(rafId);
-      flushWheel();
+      rafId = 0;
     }
   };
 

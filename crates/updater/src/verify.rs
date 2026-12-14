@@ -30,7 +30,8 @@ pub fn verify_minisign(
     let sig_text =
         decode_maybe_base64(signature_raw).map_err(|err| format!("更新签名格式无效: {err}"))?;
     let sig = Signature::decode(&sig_text).map_err(|err| format!("解析更新签名失败: {err}"))?;
-    pk.verify(payload, &sig, true)
+    // Tauri signer 与现代 minisign 默认输出预哈希（ED / BLAKE2b-512）签名，禁用旧式纯 Ed（Ed）降级。
+    pk.verify(payload, &sig, false)
         .map_err(|err| format!("更新清单签名校验失败: {err}"))
 }
 
@@ -79,6 +80,15 @@ mod tests {
         assert!(err.is_err());
         let pk_text = decode_maybe_base64(EMBEDDED_PUBKEY).unwrap();
         assert!(PublicKey::decode(&pk_text).is_ok());
+    }
+
+    #[test]
+    fn verifies_prehashed_minisign_vector_with_legacy_disabled() {
+        // 来自 minisign-verify 公开测试向量（算法标识 ED，预哈希模式）。
+        let pubkey = "untrusted comment: minisign public key E7620F1842B4E81F\nRWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+        let sig = "untrusted comment: signature from minisign secret key\nRUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\ntrusted comment: timestamp:1633700835\tfile:test\tprehashed\nwLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJAgAooBQ==";
+        assert!(verify_minisign(pubkey, b"test", sig).is_ok());
+        assert!(verify_minisign(pubkey, b"tampered", sig).is_err());
     }
 
     #[test]

@@ -61,20 +61,35 @@ async fn resolve_file(
     } else {
         resolve_relative_in_root(canon_root.as_deref(), raw)?
     };
+    let (policy, canvas) = {
+        let data = data_dir.to_owned();
+        let project = root.clone();
+        let path = requested.clone();
+        tokio::task::spawn_blocking(move || {
+            let policy = external_files::PathPolicy::new(&data);
+            let canvas = absolute
+                .then(|| external_files::cursor_canvas_artifact(&path, &project))
+                .flatten();
+            (policy, canvas)
+        })
+        .await
+        .map_err(|_| denied())?
+    };
     // 只允许读取本项目、由会话引用的单个 Cursor 画布及配套数据文件。
-    if absolute
-        && let Some((target, source)) = external_files::cursor_canvas_artifact(&requested, &root)
+    if let Some((target, source)) = canvas
+        && let Some(source_str) = source.to_str()
+        && target.to_str().is_some()
         && (data_dir.as_os_str().is_empty()
             || !target.starts_with(
                 tokio::fs::canonicalize(data_dir)
                     .await
-                    .unwrap_or_else(|_| data_dir.to_path_buf()),
+                    .unwrap_or_else(|_| data_dir.to_owned()),
             ))
-        && session_mentions_file(state, session_id, &source, &source.to_string_lossy()).await
+        && session_mentions_file(state, session_id, &source, source_str).await
     {
         return Ok(ScopedFile::new(target, None));
     }
-    if external_files::is_sensitive_path(&requested, data_dir) {
+    if policy.is_sensitive(&requested) {
         return Err(sensitive());
     }
     let canon = match tokio::fs::canonicalize(&requested).await {
@@ -82,7 +97,7 @@ async fn resolve_file(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if !absolute
                 || requested.starts_with(&root)
-                || external_files::is_agent_artifact_path(&requested)
+                || policy.is_artifact(&requested)
                 || session_mentions_file(state, session_id, &requested, raw).await
             {
                 return Err(ErrorPayload::new(
@@ -97,7 +112,7 @@ async fn resolve_file(
         }
         Err(_) => return Err(denied()),
     };
-    if external_files::is_sensitive_path(&canon, data_dir) {
+    if policy.is_sensitive(&canon) {
         return Err(sensitive());
     }
     if let Some(root) = canon_root.as_deref().filter(|root| canon.starts_with(root)) {
@@ -109,7 +124,7 @@ async fn resolve_file(
             "路径超出项目根目录范围",
         ));
     }
-    if external_files::is_agent_artifact_path(&canon) {
+    if policy.is_artifact(&canon) {
         return Ok(ScopedFile::new(canon, None));
     }
     // 项目外文件仍须由本会话的 Agent 提及。
@@ -180,6 +195,13 @@ async fn agent_path_mentioned(
     path: &Path,
     raw_path: &str,
 ) -> bool {
+    let (path, raw_path) = (path.to_owned(), raw_path.to_owned());
+    let Ok(mentions) =
+        tokio::task::spawn_blocking(move || external_files::MentionPaths::new(&path, &raw_path))
+            .await
+    else {
+        return false;
+    };
     for sid in session_ids {
         let mut before = None;
         let mut reversed_chunks = Vec::new();
@@ -211,12 +233,12 @@ async fn agent_path_mentioned(
                     _ => {}
                 }
             }
-            if external_files::is_path_mentioned_in_texts(path, raw_path, &texts) {
+            if mentions.matches(&texts) {
                 return true;
             }
         }
         reversed_chunks.reverse();
-        if external_files::is_path_mentioned_in_texts(path, raw_path, &[reversed_chunks.concat()]) {
+        if mentions.matches(&[reversed_chunks.concat()]) {
             return true;
         }
     }

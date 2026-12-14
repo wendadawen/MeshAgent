@@ -1,5 +1,6 @@
 //! Codex `app-server` 协议消息到标准 `DriverEvent` 的纯映射函数（零 I/O，可单测）。
 
+use crate::json_util::{join_content_text, str_field};
 use mesh_protocol::{ApprovalDecision, ModelInfo, PermissionMode};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -125,9 +126,7 @@ pub(crate) fn parse_model_list(result: &Value) -> Vec<ModelInfo> {
         if id.to_ascii_lowercase().starts_with("gpt-image-") {
             continue;
         }
-        let label = item
-            .get("displayName")
-            .and_then(Value::as_str)
+        let label = str_field(item, "displayName")
             .filter(|label| !label.is_empty())
             .unwrap_or(id);
         let efforts: Vec<String> = item
@@ -136,17 +135,14 @@ pub(crate) fn parse_model_list(result: &Value) -> Vec<ModelInfo> {
             .map(|arr| {
                 arr.iter()
                     .filter_map(|e| {
-                        e.get("reasoningEffort")
-                            .and_then(Value::as_str)
+                        str_field(e, "reasoningEffort")
                             .or_else(|| e.as_str())
                             .map(str::to_string)
                     })
                     .collect()
             })
             .unwrap_or_default();
-        let default_effort = item
-            .get("defaultReasoningEffort")
-            .and_then(Value::as_str)
+        let default_effort = str_field(item, "defaultReasoningEffort")
             .map(str::to_string)
             .or_else(|| efforts.first().cloned());
         let supports_image = item
@@ -186,21 +182,14 @@ pub(crate) fn map_notification(method: &str, params: &Value) -> Vec<DriverEvent>
 
 pub(crate) fn parse_turn_completed(params: &Value) -> (bool, bool, Option<String>) {
     let turn = params.get("turn").unwrap_or(params);
-    let status = turn
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("completed");
+    let status = str_field(turn, "status").unwrap_or("completed");
     match status {
         "completed" => (true, false, None),
         "interrupted" | "cancelled" => (false, true, None),
         _ => {
             let err = turn
                 .get("error")
-                .and_then(|e| {
-                    e.get("message")
-                        .and_then(Value::as_str)
-                        .or_else(|| e.as_str())
-                })
+                .and_then(|e| str_field(e, "message").or_else(|| e.as_str()))
                 .filter(|msg| !msg.is_empty())
                 .map(str::to_string);
             (false, false, err)
@@ -211,15 +200,11 @@ pub(crate) fn parse_turn_completed(params: &Value) -> (bool, bool, Option<String
 pub(crate) fn parse_approval_request(method: &str, params: &Value) -> Option<ParsedCodexApproval> {
     match method {
         "item/commandExecution/requestApproval" => {
-            let cmd = params
-                .get("command")
-                .and_then(Value::as_str)
-                .or_else(|| params.get("parsedCmd").and_then(Value::as_str))
+            let cmd = str_field(params, "command")
+                .or_else(|| str_field(params, "parsedCmd"))
                 .unwrap_or("执行命令");
-            let detail = params
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(|s| truncate_chars(s, TOOL_PAYLOAD_GUARD_CHARS));
+            let detail =
+                str_field(params, "reason").map(|s| truncate_chars(s, TOOL_PAYLOAD_GUARD_CHARS));
             Some(ParsedCodexApproval {
                 tool_name: "shell".into(),
                 summary: truncate_chars(cmd, TOOL_PAYLOAD_GUARD_CHARS),
@@ -227,13 +212,9 @@ pub(crate) fn parse_approval_request(method: &str, params: &Value) -> Option<Par
             })
         }
         "item/fileChange/requestApproval" => {
-            let detail = params
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(|s| truncate_chars(s, TOOL_PAYLOAD_GUARD_CHARS));
-            let summary = params
-                .get("grantRoot")
-                .and_then(Value::as_str)
+            let detail =
+                str_field(params, "reason").map(|s| truncate_chars(s, TOOL_PAYLOAD_GUARD_CHARS));
+            let summary = str_field(params, "grantRoot")
                 .map(|root| format!("修改文件 ({root})"))
                 .unwrap_or_else(|| "修改项目文件".into());
             Some(ParsedCodexApproval {
@@ -270,7 +251,7 @@ pub(super) fn map_agent_message_completed(
     let Some(item) = params.get("item") else {
         return Vec::new();
     };
-    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+    let kind = str_field(item, "type").unwrap_or("");
     if completion == TextCompletion::Skip || !kind.eq_ignore_ascii_case("agentMessage") {
         return Vec::new();
     }
@@ -309,21 +290,11 @@ pub(super) fn map_agent_message_completed(
 }
 
 fn extract_agent_message_text(item: &Value) -> Option<String> {
-    if let Some(text) = item
-        .get("text")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(text) = str_field(item, "text").filter(|s| !s.is_empty()) {
         return Some(text.to_owned());
     }
-    let parts: Vec<&str> = item
-        .get("content")
-        .and_then(Value::as_array)?
-        .iter()
-        .filter_map(|block| block.get("text").and_then(Value::as_str))
-        .filter(|s| !s.is_empty())
-        .collect();
-    (!parts.is_empty()).then(|| parts.join("\n"))
+    let items = item.get("content")?.as_array()?;
+    join_content_text(items.iter().filter_map(|block| str_field(block, "text")))
 }
 
 pub(crate) fn approval_reply(decision: ApprovalDecision) -> Value {

@@ -71,10 +71,19 @@ describe("完整文件下载", () => {
     };
     bridge.saveNativeFile.mockImplementation(writer);
     for (const cancel of [
-      () => { useMesh.getState().toasts.find((item) => item.action)?.action?.onClick(); },
-      () => { useMesh.setState({ hubId: "hub-b" }); },
+      () => {
+        useMesh
+          .getState()
+          .toasts.find((item) => item.action)
+          ?.action?.onClick();
+      },
+      () => {
+        useMesh.setState({ hubId: "hub-b" });
+      },
     ]) {
-      bridge.invoke.mockReset().mockResolvedValueOnce(chunk(0, "AAEC"))
+      bridge.invoke
+        .mockReset()
+        .mockResolvedValueOnce(chunk(0, "AAEC"))
         .mockImplementationOnce(() => new Promise(() => undefined));
       const pending = downloadWorkspaceFile("session", "result.bin", "result.bin");
       await waitFor(() => expect(bridge.invoke).toHaveBeenCalledTimes(2));

@@ -8,6 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind};
 
+use crate::acp::models::{sort_efforts, split_effort};
 use crate::acp::{AcpAdapter, AcpModel, define_acp_driver};
 use crate::process::{find_binary, probe_cli_version, run_short, strip_noise};
 use crate::session_kit::unavailable_provider_info;
@@ -15,7 +16,6 @@ use crate::traits::{ProviderError, ProviderQuotaSnapshot};
 
 const PROBE_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 const CANDIDATES: &[&str] = &["agy"];
-const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 define_acp_driver!(
     "Antigravity 厂商驱动（内部委托给标准 ACP 常驻引擎）。",
@@ -109,6 +109,7 @@ fn parse_agy_models_output(raw: &str) -> (Vec<ModelInfo>, Vec<AcpModel>) {
             name: label.to_owned(),
         });
         let (family, effort) = split_effort(id);
+        let effort = effort.map(str::to_owned);
         if let Some(existing) = families.iter_mut().find(|item| item.id == family) {
             if let Some(eff) = effort
                 && !existing.efforts.iter().any(|e| e == &eff)
@@ -117,9 +118,9 @@ fn parse_agy_models_output(raw: &str) -> (Vec<ModelInfo>, Vec<AcpModel>) {
             }
             continue;
         }
-        let clean_label = strip_paren_effort(label, effort.as_deref(), &family);
+        let clean_label = strip_paren_effort(label, effort.as_deref(), family);
         families.push(ModelInfo {
-            id: family,
+            id: family.to_owned(),
             label: clean_label,
             efforts: effort.into_iter().collect(),
             default_effort: None,
@@ -132,9 +133,7 @@ fn parse_agy_models_output(raw: &str) -> (Vec<ModelInfo>, Vec<AcpModel>) {
         });
     }
     for model in &mut families {
-        model
-            .efforts
-            .sort_by_key(|e| EFFORTS.iter().position(|x| x == e).unwrap_or(99));
+        sort_efforts(&mut model.efforts);
         model.default_effort = if model.efforts.iter().any(|e| e == "high") {
             Some("high".into())
         } else {
@@ -142,18 +141,6 @@ fn parse_agy_models_output(raw: &str) -> (Vec<ModelInfo>, Vec<AcpModel>) {
         };
     }
     (families, raw_models)
-}
-
-fn split_effort(id: &str) -> (String, Option<String>) {
-    for eff in EFFORTS {
-        let suffix = format!("-{eff}");
-        if let Some(base) = id.strip_suffix(&suffix)
-            && !base.is_empty()
-        {
-            return (base.to_string(), Some((*eff).to_string()));
-        }
-    }
-    (id.to_string(), None)
 }
 
 fn strip_paren_effort(label: &str, effort: Option<&str>, fallback: &str) -> String {

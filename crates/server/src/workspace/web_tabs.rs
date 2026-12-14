@@ -20,12 +20,15 @@ pub(super) struct OwnedTab {
 struct TabSnapshot {
     browser: Option<String>,
     tabs: HashMap<String, OwnedTab>,
+    #[serde(default)]
+    closing: HashMap<String, String>,
 }
 
 #[derive(Default)]
 pub(super) struct TabOwnership {
     data_dir: Option<PathBuf>,
     snapshot: TabSnapshot,
+    generations: HashMap<String, u64>,
     /// 记录托管隔离浏览器首次接入时的唯一空白启动页，供首个新建标签复用并避免泄漏空白页。
     initial_blank: Option<String>,
 }
@@ -48,6 +51,7 @@ impl TabOwnership {
         Self {
             data_dir: Some(data_dir.to_owned()),
             snapshot,
+            generations: HashMap::new(),
             initial_blank: None,
         }
     }
@@ -71,6 +75,7 @@ impl TabOwnership {
     pub(super) fn select_browser(&mut self, browser: &str, live: &[CdpTargetInfo]) {
         let live_ids: HashSet<&str> = live.iter().map(|target| target.id.as_str()).collect();
         if self.snapshot.browser.as_deref() != Some(browser) {
+            self.snapshot.closing.clear();
             for (id, tab) in &mut self.snapshot.tabs {
                 tab.restore_pending = !live_ids.contains(id.as_str());
             }
@@ -132,7 +137,10 @@ impl TabOwnership {
     }
 
     pub(super) fn register(&mut self, target_id: &str, owner_id: &str, url: Option<&str>) -> bool {
-        if target_id.is_empty() || owner_id.trim().is_empty() {
+        if target_id.is_empty()
+            || owner_id.trim().is_empty()
+            || self.snapshot.closing.contains_key(target_id)
+        {
             return false;
         }
         if self.initial_blank.as_deref() == Some(target_id) {
@@ -224,8 +232,7 @@ impl TabOwnership {
         let owner = self
             .verified_opener_owner(opener_id, opener_frame_id)?
             .to_owned();
-        self.register(target_id, &owner, url);
-        Some(owner)
+        self.register(target_id, &owner, url).then_some(owner)
     }
 
     /// 代理层校验页面归属：仅放行已归属本会话页面或由可核实 openerId / openerFrameId 派生的页面。
@@ -237,7 +244,10 @@ impl TabOwnership {
         owner_id: &str,
         url: Option<&str>,
     ) -> (bool, bool) {
-        if target_id.is_empty() || owner_id.trim().is_empty() {
+        if target_id.is_empty()
+            || owner_id.trim().is_empty()
+            || self.snapshot.closing.contains_key(target_id)
+        {
             return (false, false);
         }
         if let Some(existing) = self.owner_of(target_id) {
@@ -254,17 +264,23 @@ impl TabOwnership {
         (false, false)
     }
 
+    pub(super) fn known_ids(&self) -> HashSet<String> {
+        self.snapshot.tabs.keys().cloned().collect()
+    }
+
     /// 同步存活标签并严格按 `owner_id` 过滤（强制归属，绝不因空会话绕过隔离）。
     pub(super) fn sync_and_filter(
         &mut self,
         live: &[CdpTargetInfo],
         owner_id: &str,
+        observed: &HashSet<String>,
     ) -> Vec<CdpTargetInfo> {
         let live_ids: HashSet<&str> = live.iter().map(|t| t.id.as_str()).collect();
         let prev_len = self.snapshot.tabs.len();
-        self.snapshot
-            .tabs
-            .retain(|id, tab| tab.restore_pending || live_ids.contains(id.as_str()));
+        // 拉取清单期间监听器或代理新登记的页面不在旧快照中，不能据此删除。
+        self.snapshot.tabs.retain(|id, tab| {
+            tab.restore_pending || !observed.contains(id) || live_ids.contains(id.as_str())
+        });
         if let Some(initial) = self.initial_blank.as_deref()
             && !live.iter().any(|t| {
                 t.id == initial && is_blank_url(&t.url) && !self.snapshot.tabs.contains_key(&t.id)
@@ -298,11 +314,39 @@ impl TabOwnership {
         let found = live.iter().find(|t| {
             t.id == initial_id && !self.snapshot.tabs.contains_key(&t.id) && is_blank_url(&t.url)
         })?;
-        self.register(&found.id, owner_id, None);
-        Some(found.clone())
+        self.register(&found.id, owner_id, None)
+            .then(|| found.clone())
+    }
+
+    pub(super) fn generation(&self, owner: &str) -> u64 {
+        self.generations.get(owner).copied().unwrap_or_default()
+    }
+
+    pub(super) fn closing_ids(&self, owner: Option<&str>) -> Vec<String> {
+        self.snapshot
+            .closing
+            .iter()
+            .filter(|(_, o)| owner.is_none_or(|v| v == *o))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub(super) fn confirm_closed(&mut self, ids: &[String]) {
+        for id in ids {
+            self.snapshot.closing.remove(id);
+        }
+        self.persist();
+    }
+
+    pub(super) fn queue_close(&mut self, id: &str, owner: &str) {
+        self.snapshot
+            .closing
+            .insert(id.to_owned(), owner.to_owned());
+        self.persist();
     }
 
     pub(super) fn take_owner_tabs(&mut self, owner_id: &str) -> Vec<String> {
+        *self.generations.entry(owner_id.to_owned()).or_default() += 1;
         let mut dirty = false;
         let mut ids = Vec::new();
         self.snapshot.tabs.retain(|id, tab| {
@@ -311,6 +355,9 @@ impl TabOwnership {
             }
             if !tab.restore_pending {
                 ids.push(id.clone());
+                self.snapshot
+                    .closing
+                    .insert(id.clone(), owner_id.to_owned());
             }
             dirty = true;
             false
@@ -353,17 +400,37 @@ mod tests {
     }
 
     #[test]
+    fn stale_list_cannot_erase_a_newly_registered_tab() {
+        let mut book = TabOwnership::default();
+        book.register("old", "root", None);
+        let observed = book.known_ids();
+        book.register("new", "root", None);
+        book.sync_and_filter(&[], "root", &observed);
+        assert_eq!(book.owner_of("old"), None);
+        assert_eq!(book.owner_of("new"), Some("root"));
+    }
+
+    #[test]
     fn isolates_tabs_by_root_owner_and_claims_initial_blank_once() {
         let mut book = TabOwnership::default();
         let initial = vec![tab("t0", "about:blank")];
         book.select_browser("ws://127.0.0.1:9222/devtools/browser/m0", &initial);
 
-        assert!(book.sync_and_filter(&initial, "root-a").is_empty());
+        assert!(
+            book.sync_and_filter(&initial, "root-a", &book.known_ids())
+                .is_empty()
+        );
         let claimed = book.claim_unowned_blank(&initial, "root-a");
         assert_eq!(claimed.as_ref().map(|t| t.id.as_str()), Some("t0"));
 
-        assert!(book.sync_and_filter(&initial, "root-b").is_empty());
-        assert!(book.sync_and_filter(&initial, "").is_empty());
+        assert!(
+            book.sync_and_filter(&initial, "root-b", &book.known_ids())
+                .is_empty()
+        );
+        assert!(
+            book.sync_and_filter(&initial, "", &book.known_ids())
+                .is_empty()
+        );
         assert!(book.claim_unowned_blank(&initial, "root-b").is_none());
 
         let with_race = vec![tab("t0", "https://a.test"), tab("t-race", "about:blank")];
@@ -371,8 +438,14 @@ mod tests {
 
         book.register("t1", "root-b", None);
         let both = vec![tab("t0", "https://a.test"), tab("t1", "https://b.test")];
-        assert_eq!(book.sync_and_filter(&both, "root-a")[0].id, "t0");
-        assert_eq!(book.sync_and_filter(&both, "root-b")[0].id, "t1");
+        assert_eq!(
+            book.sync_and_filter(&both, "root-a", &book.known_ids())[0].id,
+            "t0"
+        );
+        assert_eq!(
+            book.sync_and_filter(&both, "root-b", &book.known_ids())[0].id,
+            "t1"
+        );
     }
 
     #[test]
@@ -403,14 +476,22 @@ mod tests {
             tab("t_orphan", "https://orphan.test"),
             tab("t_unknown", "https://unknown.test"),
         ];
-        let a_tabs = book.sync_and_filter(&after, "root-a");
+        let a_tabs = book.sync_and_filter(&after, "root-a", &book.known_ids());
         assert_eq!(a_tabs.len(), 2);
         assert!(a_tabs.iter().any(|t| t.id == "t_popup"));
-        assert_eq!(book.sync_and_filter(&after, "root-b").len(), 2);
+        assert_eq!(
+            book.sync_and_filter(&after, "root-b", &book.known_ids())
+                .len(),
+            2
+        );
         assert_eq!(book.owner_of("t_unknown"), None);
 
         assert_eq!(book.take_owner_tabs("root-a").len(), 2);
-        assert_eq!(book.sync_and_filter(&after, "root-b").len(), 2);
+        assert_eq!(
+            book.sync_and_filter(&after, "root-b", &book.known_ids())
+                .len(),
+            2
+        );
     }
 
     #[test]

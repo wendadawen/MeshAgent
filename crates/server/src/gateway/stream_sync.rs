@@ -78,7 +78,7 @@ pub(super) fn is_heavy_session_body_event(event: &Event) -> bool {
     )
 }
 
-/// 大帧只走连接私有槽。失败通知从本连接待确认记录中取出，广播滞后时补齐遗漏而不重复推送。
+/// 大帧只走连接私有槽。失败通知只取快照，待出站队列接收后确认；广播滞后时补齐。
 pub(super) fn control_events(
     frames: &WebFrames,
     event: Result<EventEnvelope, broadcast::error::RecvError>,
@@ -86,14 +86,12 @@ pub(super) fn control_events(
     match event {
         Ok(envelope) => match &envelope.event {
             Event::WebScreencastFrame { .. } => Vec::new(),
-            Event::WebPreviewFailed { tab_id, .. } => {
-                frames.take_failure(tab_id).into_iter().collect()
-            }
+            Event::WebPreviewFailed { tab_id, .. } => frames.failures(Some(tab_id)),
             _ => vec![envelope],
         },
         Err(broadcast::error::RecvError::Lagged(skipped)) => {
             tracing::debug!(skipped, "瞬态控制通道滞后，补发已中断的网页流通知");
-            frames.drain_failures()
+            frames.failures(None)
         }
         Err(broadcast::error::RecvError::Closed) => Vec::new(),
     }
@@ -395,21 +393,22 @@ pub(super) async fn catch_up_step(
             return (cursor, false, true);
         }
     };
-    if batch.is_empty() {
-        return (cursor, true, true);
-    }
+    // 查询期间仍可被心跳或控制事件抢占。首帧入队后不再 await，防止取消时丢失游标。
     let mut next_cursor = cursor;
     let exhausted = (batch.len() as u32) < CATCHUP_CHUNK_LIMIT;
+    let mut ready = Vec::with_capacity(batch.len());
     for envelope in batch {
         let seq = envelope.seq;
-        if child_cache.should_skip_for_link(state, &envelope).await {
-            next_cursor = seq;
-            continue;
+        if !child_cache.should_skip_for_link(state, &envelope).await {
+            ready.push((next_cursor, envelope));
         }
+        next_cursor = seq;
+    }
+    for (before, envelope) in ready {
         match writer.try_send_data(ServerFrame::Event { envelope }) {
-            SendState::Sent => next_cursor = seq,
-            SendState::Full => return (next_cursor, true, false),
-            SendState::Closed => return (next_cursor, false, true),
+            SendState::Sent => {}
+            SendState::Full => return (before, true, false),
+            SendState::Closed => return (before, false, true),
         }
     }
     (next_cursor, true, exhausted)
@@ -586,9 +585,13 @@ mod tests {
         assert!(control_events(&WebFrames::default(), lagged.clone()).is_empty());
         let rec = control_events(&frames, lagged);
         assert!(matches!(rec.as_slice(), [e] if matches!(e.event, Event::WebPreviewFailed { .. })));
+        assert!(!frames.forward_control(&rec[0], |_| false));
+        assert_eq!(frames.failures(None).len(), 1);
+        assert!(frames.forward_control(&rec[0], |_| true));
         assert!(control_events(&frames, Ok(rx.try_recv().unwrap())).is_empty());
         frames.remember_failure("tab".into(), fail.clone());
-        assert_eq!(control_events(&frames, Ok(fail)).len(), 1);
-        assert!(frames.drain_failures().is_empty());
+        assert_eq!(control_events(&frames, Ok(fail.clone())).len(), 1);
+        assert!(frames.forward_control(&fail, |_| true));
+        assert!(frames.failures(None).is_empty());
     }
 }

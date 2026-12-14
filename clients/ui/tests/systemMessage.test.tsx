@@ -130,9 +130,7 @@ describe("UserMessage 折叠系统唤醒条渲染", () => {
     expect(container.querySelector("[data-system-wake]")).toBeNull();
     expect(screen.getByText("插话")).toBeTruthy();
 
-    rerender(
-      <UserMessage entry={{ text: "普通用户消息", images: [], ts: 1_700_000_000_000 }} />,
-    );
+    rerender(<UserMessage entry={{ text: "普通用户消息", images: [], ts: 1_700_000_000_000 }} />);
     expect(container.querySelector("[data-system-wake]")).toBeNull();
     expect(screen.getByText("普通用户消息")).toBeTruthy();
   });

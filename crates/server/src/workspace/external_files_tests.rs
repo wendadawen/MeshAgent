@@ -74,6 +74,34 @@ fn sensitive_path_blocks_credentials_and_hub_internals() {
         Path::new("/Users/me/code/demo-app/report.md"),
         &data_dir
     ));
+    // 用户常见项目与文档目录（Documents/Desktop/Downloads）不属于敏感凭据黑名单，但其中的 .env/私钥仍须硬拦截。
+    if let Ok(home) = home_dir() {
+        let canon_home = std::fs::canonicalize(&home).unwrap_or(home);
+        assert!(!is_sensitive_path(
+            &canon_home.join("Documents/thesis/report.md"),
+            &data_dir
+        ));
+        assert!(!is_sensitive_path(
+            &canon_home.join("Desktop/export.pdf"),
+            &data_dir
+        ));
+        assert!(!is_sensitive_path(
+            &canon_home.join("Downloads/notes.html"),
+            &data_dir
+        ));
+        assert!(is_sensitive_path(
+            &canon_home.join("Documents/thesis/.env"),
+            &data_dir
+        ));
+        assert!(is_sensitive_path(
+            &canon_home.join("Desktop/id_ed25519"),
+            &data_dir
+        ));
+        assert!(is_sensitive_path(
+            &canon_home.join(".ssh/id_ed25519"),
+            &data_dir
+        ));
+    }
 }
 
 #[test]

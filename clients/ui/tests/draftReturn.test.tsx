@@ -12,12 +12,7 @@ import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
 import { draftOf, setDraft } from "../src/state/ui";
 import { Composer } from "../src/views/composer/Composer";
-import {
-  createTestBridge,
-  defaultHubReply,
-  testConnectedState,
-  testHub,
-} from "./fixtures/bridge";
+import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
 
 function deferred<T>() {
   let resolve!: (v: T) => void;

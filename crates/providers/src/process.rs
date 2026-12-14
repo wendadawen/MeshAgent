@@ -33,24 +33,40 @@ pub(crate) struct CommandOutput {
 
 /// 按“显式环境变量覆盖 → 扩展后的 `PATH`（以 `~/.local/bin` 居首）”顺序定位可执行文件。
 pub(crate) fn find_binary(env_override: Option<&str>, candidates: &[&str]) -> Option<PathBuf> {
-    if let Some(key) = env_override
-        && let Some(raw) = std::env::var_os(key)
-    {
-        let path = PathBuf::from(raw);
-        if is_executable(&path) {
-            return Some(path);
+    #[cfg(windows)]
+    let extensions = std::env::var("PATHEXT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
+    let resolve = |candidate: PathBuf| {
+        if is_executable(&candidate) {
+            return Some(candidate);
         }
-    }
-    let path_var = agent_search_path()?;
-    for dir in std::env::split_paths(&path_var) {
-        for name in candidates {
-            let candidate = dir.join(name);
-            if is_executable(&candidate) {
-                return Some(candidate);
+        #[cfg(windows)]
+        for ext in extensions
+            .split(';')
+            .map(str::trim)
+            .filter(|e| e.starts_with('.'))
+        {
+            let mut path = candidate.clone().into_os_string();
+            path.push(ext);
+            let path = PathBuf::from(path);
+            if is_executable(&path) {
+                return Some(path);
             }
         }
+        None
+    };
+    if let Some(path) = env_override
+        .and_then(std::env::var_os)
+        .map(PathBuf::from)
+        .and_then(resolve)
+    {
+        return Some(path);
     }
-    None
+    let path_var = agent_search_path()?;
+    std::env::split_paths(&path_var)
+        .find_map(|dir| candidates.iter().find_map(|name| resolve(dir.join(name))))
 }
 
 /// 清理嵌套标记变量，补充 `~/.local/bin` 到 `PATH`，注入静默开关与额外环境变量。
@@ -96,7 +112,7 @@ pub(crate) async fn run_short_with_stdin(
 ) -> Result<CommandOutput, ProviderError> {
     use tokio::io::AsyncWriteExt;
 
-    let mut cmd = Command::new(bin);
+    let mut cmd = mesh_execution::agent_command(bin, Path::new("."));
     cmd.args(args)
         .stdin(if stdin_payload.is_some() {
             Stdio::piped()
@@ -104,44 +120,56 @@ pub(crate) async fn run_short_with_stdin(
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
+        .stderr(Stdio::piped());
     configure_command(&mut cmd, &[]);
     let mut child = cmd
         .spawn()
         .map_err(|err| ProviderError::Process(format!("启动 {} 失败: {err}", bin.display())))?;
-    let mut stdin = child.stdin.take();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let out_task = tokio::spawn(read_optional(stdout, CAPTURE_LIMIT));
-    let err_task = tokio::spawn(read_optional(stderr, CAPTURE_LIMIT));
-    let wait_all = async {
-        if let (Some(bytes), Some(mut pipe)) = (stdin_payload, stdin.take()) {
-            let _ = pipe.write_all(bytes).await;
-            let _ = pipe.shutdown().await;
+    let pid = child.id();
+    let deadline = tokio::time::Instant::now() + time_limit;
+    let children = tokio::time::timeout_at(deadline, mesh_execution::Children::capture(pid))
+        .await
+        .ok()
+        .flatten();
+    let mut out_task = tokio::spawn(read_optional(child.stdout.take(), CAPTURE_LIMIT));
+    let mut err_task = tokio::spawn(read_optional(child.stderr.take(), CAPTURE_LIMIT));
+    let input = child.stdin.take().zip(stdin_payload.map(<[u8]>::to_vec));
+    let mut write_task = tokio::spawn(async move {
+        if let Some((mut pipe, bytes)) = input {
+            pipe.write_all(&bytes).await?;
+            pipe.shutdown().await?;
         }
+        Ok::<_, std::io::Error>(())
+    });
+    let wait_all = async {
+        (&mut write_task).await??;
         let status = child.wait().await?;
-        let out = out_task.await.unwrap_or_default();
-        let err = err_task.await.unwrap_or_default();
+        let out = (&mut out_task).await??;
+        let err = (&mut err_task).await??;
         Ok::<_, std::io::Error>((status, out, err))
     };
-    let (status, stdout, stderr) = match tokio::time::timeout(time_limit, wait_all).await {
+    let (status, stdout, stderr) = match tokio::time::timeout_at(deadline, wait_all).await {
         Ok(Ok(triple)) => triple,
-        Ok(Err(err)) => {
-            mesh_execution::terminate(&mut child).await;
-            return Err(ProviderError::Process(format!(
-                "等待 {} 失败: {err}",
-                bin.display()
-            )));
-        }
-        Err(_) => {
-            mesh_execution::terminate(&mut child).await;
-            return Err(ProviderError::Process(format!(
-                "执行 {} 超时",
-                bin.display()
-            )));
+        failure => {
+            write_task.abort();
+            out_task.abort();
+            err_task.abort();
+            if child.id().is_some() {
+                mesh_execution::terminate_with_turn(&mut child, children.as_ref()).await;
+            } else {
+                // 根进程已 wait，持有管道的后代仍可能使读任务永久挂起。
+                if let Some(pid) = pid {
+                    mesh_execution::kill_process_group_now(pid);
+                }
+                if let Some(children) = children {
+                    children.reap().await;
+                }
+            }
+            let detail = match failure {
+                Ok(Err(err)) => format!("等待 {} 失败: {err}", bin.display()),
+                _ => format!("执行 {} 超时", bin.display()),
+            };
+            return Err(ProviderError::Process(detail));
         }
     };
     Ok(CommandOutput {
@@ -169,21 +197,24 @@ pub(crate) fn spawn_piped(
 }
 
 /// 有界捕获异步字节流并在超限后继续排空到 sink，防止提前关闭管道向健康 CLI 触发 SIGPIPE。
-async fn read_limited<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> String {
+async fn read_optional<R: AsyncRead + Unpin>(
+    reader: Option<R>,
+    limit: usize,
+) -> std::io::Result<String> {
+    let Some(mut reader) = reader else {
+        return Ok(String::new());
+    };
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if buf.len() < limit {
-                    let take = n.min(limit - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                }
-            }
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
         }
+        let take = n.min(limit.saturating_sub(buf.len()));
+        buf.extend_from_slice(&chunk[..take]);
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 pub(crate) fn utf8_path(path: &Path) -> Result<String, ProviderError> {
@@ -232,13 +263,6 @@ fn first_non_empty_line(raw: &str, max_chars: usize) -> Option<String> {
         .find(|line| !line.is_empty())?;
     let text = truncate_chars(line, max_chars);
     if text.is_empty() { None } else { Some(text) }
-}
-
-async fn read_optional<R: AsyncRead + Unpin>(reader: Option<R>, limit: usize) -> String {
-    match reader {
-        Some(reader) => read_limited(reader, limit).await,
-        None => String::new(),
-    }
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -342,6 +366,22 @@ impl Drop for PrivateTempFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn capture_keeps_the_prefix_while_draining_the_whole_pipe() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(4);
+        let feed = async move {
+            writer.write_all(b"123456789").await.unwrap();
+        };
+        let capture = read_optional(Some(reader), 3);
+        let (_, out) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(feed, capture)
+        })
+        .await
+        .unwrap();
+        assert_eq!(out.unwrap(), "123");
+    }
 
     #[test]
     fn strip_noise_removes_ansi_and_zero_width() {

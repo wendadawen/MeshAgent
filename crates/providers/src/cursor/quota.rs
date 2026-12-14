@@ -142,9 +142,16 @@ fn cursor_state_db_path() -> Option<PathBuf> {
     }
 }
 
+fn valid_curl_token(token: &str) -> bool {
+    (1..=16 * 1024).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
+}
+
 /// 第 2 层请求：经 `process::run_short_with_stdin` 调用 `curl -K -`（令牌仅经 stdin 传入，进程组与输出上限受控）。
 async fn fetch_cursor_period_usage(token: &str) -> Option<String> {
-    if token.contains(['\r', '\n', '"']) {
+    if !valid_curl_token(token) {
         return None;
     }
     let curl = find_binary(None, &["curl"])?;
@@ -259,6 +266,18 @@ pub(super) fn parse_cursor_period_usage(raw: &str) -> Vec<QuotaBucket> {
         buckets.push(quota_bucket("按量上限", rem_pct, resets_at, detail));
     }
     buckets
+}
+
+#[test]
+fn token_cannot_break_curl_config() {
+    assert!(valid_curl_token("eyJ.0-_~+/="));
+    assert!(valid_curl_token(&"a".repeat(16 * 1024)));
+    assert!(!valid_curl_token(&"a".repeat(16 * 1024 + 1)));
+    for raw in [
+        "", "a b", "a\n", "x\r", "x\t", "a\\", "x\"", "非ASCII", "\x7f",
+    ] {
+        assert!(!valid_curl_token(raw));
+    }
 }
 
 #[cfg(test)]

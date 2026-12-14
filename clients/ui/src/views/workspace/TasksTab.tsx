@@ -186,7 +186,7 @@ function TasksPane(props: { session: Session; connected: boolean }) {
         const latest = items.find((t) => t.key === curLog.task.key);
         if (latest) {
           setLogState((p) => (p && p.task.key === latest.key ? { ...p, task: latest } : p));
-          void loadLog(latest);
+          void loadLog(latest, true);
         } else closeLog();
       }
       disarmMissing(

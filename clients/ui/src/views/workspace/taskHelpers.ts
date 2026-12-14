@@ -11,9 +11,28 @@ const INTERNAL_PROC_PATTERNS = [
   "playwright-mcp",
 ] as const;
 
+const LAUNCHERS = new Set(["node", "nodejs", "npx", "pnpm", "yarn", "bun", "meshagent"]);
+
+function tokenHitsInfra(token: string, pat: string): boolean {
+  const lower = token.toLowerCase();
+  if (lower === pat || lower.startsWith(`${pat}@`)) return true;
+  return lower.split(/[/\\]/).some((part) => part === pat || part.startsWith(`${pat}@`));
+}
+
+/** 只把基础设施可执行文件本身收起，避免用户命令里偶然出现同名参数被隐藏。 */
 export function isInternalInfraProcess(command: string): boolean {
-  const lower = command.toLowerCase();
-  return INTERNAL_PROC_PATTERNS.some((pat) => lower.includes(pat));
+  const tokens = command.trim().split(/\s+/).filter(Boolean);
+  const argv0 = tokens[0];
+  if (!argv0) return false;
+  const base = argv0.split(/[/\\]/).pop()?.toLowerCase() ?? "";
+  const candidates = [argv0];
+  if (LAUNCHERS.has(base)) {
+    const script = tokens.slice(1).find((tok) => !tok.startsWith("-"));
+    if (script) candidates.push(script);
+  }
+  return candidates.some((token) =>
+    INTERNAL_PROC_PATTERNS.some((pat) => tokenHitsInfra(token, pat)),
+  );
 }
 
 export function cpuText(tenths: number): string {

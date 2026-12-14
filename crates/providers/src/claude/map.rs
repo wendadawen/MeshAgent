@@ -1,5 +1,6 @@
 //! Claude Code 双向 `stream-json` 事件映射（原文落库、零 I/O，可独立单测）。
 
+use crate::json_util::{join_content_text, str_field, text_part};
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -74,7 +75,7 @@ impl ClaudeTurnParser {
         {
             return (Vec::new(), None);
         }
-        let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
+        let kind = str_field(msg, "type").unwrap_or("");
         match kind {
             "system" => (self.on_system(msg), None),
             "stream_event" => (self.on_stream_event(msg, now), None),
@@ -86,7 +87,7 @@ impl ClaudeTurnParser {
     }
 
     fn on_system(&mut self, msg: &Value) -> Vec<DriverEvent> {
-        match msg.get("subtype").and_then(Value::as_str).unwrap_or("") {
+        match str_field(msg, "subtype").unwrap_or("") {
             "api_retry" => return self.abort_active_or_unconfirmed(),
             "compact_boundary" => {
                 self.last_context_used = None;
@@ -97,11 +98,7 @@ impl ClaudeTurnParser {
             "init" => {}
             _ => return Vec::new(),
         }
-        let Some(sid) = msg
-            .get("session_id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        else {
+        let Some(sid) = str_field(msg, "session_id").filter(|id| !id.is_empty()) else {
             return Vec::new();
         };
         if self.last_session_id.as_deref() == Some(sid) {
@@ -117,7 +114,7 @@ impl ClaudeTurnParser {
         let Some(event) = msg.get("event") else {
             return Vec::new();
         };
-        match event.get("type").and_then(Value::as_str).unwrap_or("") {
+        match str_field(event, "type").unwrap_or("") {
             "message_start" => {
                 // 若上一条流式响应从未收到结束原因或确认快照就重起，先回滚未落定草稿。
                 let mut out = if let Some(prev) = self.active_stream.take()
@@ -133,7 +130,7 @@ impl ClaudeTurnParser {
                 self.output.begin(id);
                 let mut step = ActiveStream::new(now, id);
                 if let Some(message) = event.get("message") {
-                    if message.get("model").and_then(Value::as_str) == Some("<synthetic>") {
+                    if str_field(message, "model") == Some("<synthetic>") {
                         step.synthetic = true;
                     } else {
                         if let Some(model) = extract_model(message) {
@@ -190,10 +187,8 @@ impl ClaudeTurnParser {
                 let Some(delta) = event.get("delta") else {
                     return Vec::new();
                 };
-                match delta.get("type").and_then(Value::as_str).unwrap_or("") {
-                    "text_delta" => delta
-                        .get("text")
-                        .and_then(Value::as_str)
+                match str_field(delta, "type").unwrap_or("") {
+                    "text_delta" => str_field(delta, "text")
                         .filter(|s| !s.is_empty())
                         .map(|text| {
                             self.output.record(None);
@@ -205,9 +200,7 @@ impl ClaudeTurnParser {
                             }]
                         })
                         .unwrap_or_default(),
-                    "thinking_delta" => delta
-                        .get("thinking")
-                        .and_then(Value::as_str)
+                    "thinking_delta" => str_field(delta, "thinking")
                         .filter(|s| !s.is_empty())
                         .map(|text| {
                             if let Some(step) = self.active_stream.as_mut() {
@@ -225,7 +218,7 @@ impl ClaudeTurnParser {
                 let Some(block) = event.get("content_block") else {
                     return Vec::new();
                 };
-                if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                if str_field(block, "type") != Some("tool_use") {
                     return Vec::new();
                 }
                 // 流式块起手时 `input` 通常为空对象 `{}`，待随后的完整 `assistant` 块携真实入参再发射，
@@ -244,7 +237,7 @@ impl ClaudeTurnParser {
         let Some(message) = msg.get("message") else {
             return Vec::new();
         };
-        if message.get("model").and_then(Value::as_str) == Some("<synthetic>") {
+        if str_field(message, "model") == Some("<synthetic>") {
             return Vec::new();
         }
         let msg_id = message_id(message);
@@ -285,13 +278,9 @@ impl ClaudeTurnParser {
         let already_emitted = self.output.already_emitted(msg_id);
         let mut assistant_text = String::new();
         for block in content {
-            match block.get("type").and_then(Value::as_str).unwrap_or("") {
+            match str_field(block, "type").unwrap_or("") {
                 "text" => {
-                    if let Some(text) = block
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
+                    if let Some(text) = str_field(block, "text").filter(|s| !s.is_empty()) {
                         assistant_text.push_str(text);
                         if !already_emitted {
                             out.push(DriverEvent::TextDelta {
@@ -345,7 +334,7 @@ impl ClaudeTurnParser {
         };
         let mut out = Vec::new();
         for block in content {
-            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+            if str_field(block, "type") != Some("tool_result") {
                 continue;
             }
             self.unconfirmed_draft = None;
@@ -353,9 +342,7 @@ impl ClaudeTurnParser {
                 step.confirm_tool_boundary();
             }
             self.output.begin(None);
-            let call_id = block
-                .get("tool_use_id")
-                .and_then(Value::as_str)
+            let call_id = str_field(block, "tool_use_id")
                 .unwrap_or("tool")
                 .to_string();
             let ok = block.get("is_error").and_then(Value::as_bool) != Some(true);
@@ -401,13 +388,8 @@ impl ClaudeTurnParser {
             });
         }
         let is_err = msg.get("is_error").and_then(Value::as_bool) == Some(true)
-            || msg
-                .get("subtype")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s == "error" || s.starts_with("error_"));
-        let text = msg
-            .get("result")
-            .and_then(Value::as_str)
+            || str_field(msg, "subtype").is_some_and(|s| s == "error" || s.starts_with("error_"));
+        let text = str_field(msg, "result")
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
@@ -443,19 +425,11 @@ impl ClaudeTurnParser {
     }
 
     fn emit_tool_started(&mut self, block: &Value) -> Vec<DriverEvent> {
-        let call_id = block
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("tool")
-            .to_string();
+        let call_id = str_field(block, "id").unwrap_or("tool").to_string();
         if !self.started_tools.insert(call_id.clone()) {
             return Vec::new();
         }
-        let name = block
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("tool")
-            .to_string();
+        let name = str_field(block, "name").unwrap_or("tool").to_string();
         let input_summary = block.get("input").map(summarize_input).unwrap_or_default();
         vec![DriverEvent::ToolStarted {
             call_id,
@@ -486,28 +460,13 @@ pub(crate) fn summarize_input(input: &Value) -> String {
 fn extract_tool_result_text(content: Option<&Value>) -> Option<String> {
     match content? {
         Value::String(text) => (!text.trim().is_empty()).then(|| text.trim().to_string()),
-        Value::Array(items) => {
-            let parts: Vec<&str> = items
-                .iter()
-                .filter_map(|item| {
-                    item.get("text")
-                        .and_then(Value::as_str)
-                        .or_else(|| item.as_str())
-                        .map(str::trim)
-                })
-                .filter(|s| !s.is_empty())
-                .collect();
-            (!parts.is_empty()).then(|| parts.join("\n"))
-        }
+        Value::Array(items) => join_content_text(items.iter().filter_map(text_part)),
         _ => None,
     }
 }
 
 fn extract_model(message: &Value) -> Option<&str> {
-    message
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|m| !m.is_empty() && *m != "<synthetic>")
+    str_field(message, "model").filter(|m| !m.is_empty() && *m != "<synthetic>")
 }
 
 fn parse_usage(usage: &Value) -> Option<TurnUsage> {

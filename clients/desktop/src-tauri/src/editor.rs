@@ -7,7 +7,7 @@ use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply};
 use serde::Deserialize;
 use tauri::State;
 
-use crate::commands::DesktopState;
+use crate::commands::{DesktopState, canonicalize_within};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -40,37 +40,30 @@ struct LocalIdentity {
 }
 
 fn resolve_target(root: &Path, relative: Option<&str>) -> Result<PathBuf, ErrorPayload> {
-    let root = root.canonicalize().map_err(|err| {
-        ErrorPayload::new(ErrorCode::PathNotFound, format!("项目目录不存在: {err}"))
-    })?;
-    if !root.is_dir() {
-        return Err(ErrorPayload::new(
-            ErrorCode::InvalidInput,
-            "项目路径不是目录",
-        ));
-    }
-    let Some(relative) = relative.filter(|path| !path.is_empty()) else {
-        return Ok(root);
+    let candidate = match relative.filter(|path| !path.is_empty()) {
+        None => None,
+        Some(relative) => {
+            if relative.chars().any(char::is_control)
+                || !Path::new(relative)
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+            {
+                return Err(ErrorPayload::new(
+                    ErrorCode::Forbidden,
+                    "只能打开项目内文件",
+                ));
+            }
+            Some(root.join(relative))
+        }
     };
-    if relative.chars().any(char::is_control)
-        || !Path::new(relative)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-    {
-        return Err(ErrorPayload::new(
-            ErrorCode::Forbidden,
-            "只能打开项目内文件",
-        ));
-    }
-    let target = root.join(relative).canonicalize().map_err(|err| {
-        ErrorPayload::new(ErrorCode::PathNotFound, format!("目标路径不存在: {err}"))
-    })?;
-    if !target.starts_with(&root) {
-        return Err(ErrorPayload::new(
-            ErrorCode::Forbidden,
-            "只能打开项目内文件",
-        ));
-    }
+    let (_, target) = canonicalize_within(
+        root,
+        candidate.as_deref(),
+        ErrorCode::PathNotFound,
+        "项目目录不存在",
+        ErrorCode::PathNotFound,
+        "只能打开项目内文件",
+    )?;
     Ok(target)
 }
 

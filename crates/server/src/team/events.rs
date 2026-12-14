@@ -16,6 +16,8 @@ use crate::workspace::loopback_mcp::arm_shutdown;
 
 /// 严格低于 `sessions/collab/wake.rs` 的 `MAX_COLLAB_CONTINUE_PROMPT_CHARS`（16_000），杜绝因截断吞掉未交付轮次。
 const SAFE_CONTINUE_PROMPT_CHARS: usize = 15_500;
+/// 拼入父唤醒提示前对单条子提问正文限长，给标题与末尾 `mesh_team_decide_request` 指令留足预算。
+const QUESTION_PROMPT_MAX_CHARS: usize = 8_000;
 const ERROR_PREVIEW_CHARS: usize = 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,14 +229,7 @@ async fn try_wake_question(
     if !coord.notified_questions.lock().await.insert(key.clone()) {
         return WakeOutcome::AlreadyNotified;
     }
-    let title = compact_inline(&item.child_title, TITLE_PREVIEW_CHARS);
-    let wake = format!(
-        "[协作提问待处理] 子会话「{title}」（child_id: {}）发起普通提问（request_id: {}）：\n{}\n请调用 `mesh_team_decide_request` 回答（action=\"answer\"）或上报给人处理（action=\"escalate\"）；{} 秒内未处理将自动上报给人。",
-        item.child_id,
-        item.request_id,
-        item.prompt,
-        coord.escalation_timeout.as_secs()
-    );
+    let wake = format_question_wake_prompt(item, coord.escalation_timeout.as_secs());
     match coord
         .sessions
         .try_collab_wake_for_question(&item.parent_id, &item.child_id, &item.request_id, &wake)
@@ -477,6 +472,32 @@ fn batch_header(total_children: usize, total_turns: usize, delivered_turns: usiz
             "[协作结果待处理] 共 {total_children} 项子会话、{total_turns} 轮未处理已完成；受长度限制本次先交付 {delivered_turns} 轮，请调用 `mesh_team_read_child(child_id, turn_id)` 获取以下各轮结果：\n"
         )
     }
+}
+
+/// 构造子会话提问的父唤醒提示：先对单条 `item.prompt` 保留换行限长，避免末尾工具调用与超时指令被 16k 上限截断。
+pub(super) fn format_question_wake_prompt(
+    item: &PendingCollabQuestion,
+    timeout_secs: u64,
+) -> String {
+    let title = compact_inline(&item.child_title, TITLE_PREVIEW_CHARS);
+    let prompt = truncate_multiline(&item.prompt, QUESTION_PROMPT_MAX_CHARS);
+    format!(
+        "[协作提问待处理] 子会话「{title}」（child_id: {}）发起普通提问（request_id: {}）：\n{prompt}\n请调用 `mesh_team_decide_request` 回答（action=\"answer\"）或上报给人处理（action=\"escalate\"）；{timeout_secs} 秒内未处理将自动上报给人。",
+        item.child_id, item.request_id,
+    )
+}
+
+fn truncate_multiline(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let mut out = String::new();
+    for (idx, ch) in trimmed.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn batch_footer(remaining_turns: usize) -> String {

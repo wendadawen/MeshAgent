@@ -22,7 +22,7 @@ impl FileSink {
         let _ = crate::storage::secrets::ensure_private_dir(dir);
         let path = dir.join("server.log");
         let backup = dir.join("server.log.1");
-        let (file, written) = open_append(&path);
+        let (file, written) = open_append(&path).unwrap_or_default();
         Self {
             path,
             backup,
@@ -31,22 +31,34 @@ impl FileSink {
         }
     }
 
-    fn write_bytes(&mut self, buf: &[u8]) {
+    fn write_bytes(&mut self, buf: &[u8]) -> io::Result<()> {
+        const MARK: &[u8] = b"...[truncated]\n";
+        let oversized = buf.len() as u64 > MAX_LOG_BYTES;
+        let (body, suffix) = if oversized {
+            let mut end = MAX_LOG_BYTES as usize - MARK.len();
+            // 不在 UTF-8 延续字节中间裁切。
+            while end > 0 && (buf[end] & 0xc0) == 0x80 {
+                end -= 1;
+            }
+            (&buf[..end], MARK)
+        } else {
+            (buf, &[][..])
+        };
+        let len = (body.len() + suffix.len()) as u64;
         if self.file.is_none() {
-            let (file, written) = open_append(&self.path);
-            self.file = file;
-            self.written = written;
+            (self.file, self.written) = open_append(&self.path)?;
         }
-        if self.written.saturating_add(buf.len() as u64) > MAX_LOG_BYTES {
-            self.rotate();
+        if self.written.saturating_add(len) > MAX_LOG_BYTES {
+            self.rotate()?;
         }
         if let Some(file) = self.file.as_mut() {
-            if file.write_all(buf).is_ok() {
-                self.written = self.written.saturating_add(buf.len() as u64);
-            } else {
+            if let Err(err) = file.write_all(body).and_then(|()| file.write_all(suffix)) {
                 self.file = None;
+                return Err(err);
             }
+            self.written += len;
         }
+        Ok(())
     }
 
     fn flush(&mut self) {
@@ -55,24 +67,23 @@ impl FileSink {
         }
     }
 
-    fn rotate(&mut self) {
+    fn rotate(&mut self) -> io::Result<()> {
         self.file = None;
-        let _ = fs::remove_file(&self.backup);
-        let _ = fs::rename(&self.path, &self.backup);
-        let (file, written) = open_append(&self.path);
-        self.file = file;
-        self.written = written;
+        if let Err(err) = fs::remove_file(&self.backup)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            return Err(err);
+        }
+        fs::rename(&self.path, &self.backup)?;
+        (self.file, self.written) = open_append(&self.path)?;
+        Ok(())
     }
 }
 
-fn open_append(path: &Path) -> (Option<File>, u64) {
-    match OpenOptions::new().create(true).append(true).open(path) {
-        Ok(file) => {
-            let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-            (Some(file), size)
-        }
-        Err(_) => (None, 0),
-    }
+fn open_append(path: &Path) -> io::Result<(Option<File>, u64)> {
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    let size = file.metadata()?.len();
+    Ok((Some(file), size))
 }
 
 /// 同时写入轮转日志文件与标准错误流的 `MakeWriter`。
@@ -106,7 +117,7 @@ impl<'a> MakeWriter<'a> for RotatingLogMakeWriter {
 impl Write for RotatingLogGuard {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if let Ok(mut sink) = self.sink.lock() {
-            sink.write_bytes(buf);
+            let _ = sink.write_bytes(buf);
         }
         let _ = io::stderr().write_all(buf);
         Ok(buf.len())
@@ -144,18 +155,33 @@ pub fn read_server_log_tail(
 
     let path = data_dir.join("server.log");
     let path_str = path.display().to_string();
-    let Ok(mut file) = fs::File::open(&path) else {
-        return Ok((path_str, String::new(), false, 0));
+    let read_err = |err: io::Error| format!("读取日志文件失败: {err}");
+    let mut file = match fs::metadata(&path).and_then(|meta| {
+        if !meta.is_file() {
+            return Err(io::Error::other("日志路径不是普通文件"));
+        }
+        File::open(&path)
+    }) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok((path_str, String::new(), false, 0));
+        }
+        Err(err) => return Err(read_err(err)),
     };
-    let size_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut truncated = false;
-    if size_bytes > MAX_LOG_TAIL_BYTES {
-        truncated = true;
-        let _ = file.seek(SeekFrom::End(-(MAX_LOG_TAIL_BYTES as i64)));
+    let meta = file.metadata().map_err(read_err)?;
+    if !meta.is_file() {
+        return Err("日志路径不是普通文件".into());
+    }
+    let size_bytes = meta.len();
+    let mut truncated = size_bytes > MAX_LOG_TAIL_BYTES;
+    if truncated {
+        file.seek(SeekFrom::End(-(MAX_LOG_TAIL_BYTES as i64)))
+            .map_err(read_err)?;
     }
     let mut buf = Vec::with_capacity(size_bytes.min(MAX_LOG_TAIL_BYTES) as usize);
-    file.read_to_end(&mut buf)
-        .map_err(|err| format!("读取日志文件失败: {err}"))?;
+    file.take(MAX_LOG_TAIL_BYTES)
+        .read_to_end(&mut buf)
+        .map_err(read_err)?;
     let mut text = String::from_utf8_lossy(&buf).into_owned();
     if truncated && let Some(pos) = text.find('\n') {
         // 跳过字节截断后残缺的首行，保证每行日志完整可读。
@@ -179,11 +205,37 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mesh-log-test-{}", uuid::Uuid::new_v4()));
         let mut sink = FileSink::open(&dir);
         sink.written = MAX_LOG_BYTES;
-        sink.write_bytes(b"first line\n");
+        sink.write_bytes(b"first line\n").unwrap();
         sink.flush();
         assert!(dir.join("server.log").exists());
         assert!(dir.join("server.log.1").exists());
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn missing_log_is_empty_but_non_file_is_an_error() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        assert!(read_server_log_tail(&dir, 20).unwrap().1.is_empty());
+        fs::create_dir_all(dir.join("server.log")).unwrap();
+        assert!(read_server_log_tail(&dir, 20).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn oversized_utf8_is_bounded_and_failed_rotation_never_appends() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut sink = FileSink::open(&dir);
+        sink.write_bytes("测".repeat(MAX_LOG_BYTES as usize / 3 + 1).as_bytes())
+            .unwrap();
+        let text = fs::read_to_string(&sink.path).unwrap();
+        assert!(text.len() as u64 <= MAX_LOG_BYTES);
+        assert!(text.ends_with("[truncated]\n"));
+        fs::create_dir(&sink.backup).unwrap();
+        for _ in 0..2 {
+            assert!(sink.write_bytes(b"must not append").is_err());
+        }
+        assert_eq!(fs::metadata(&sink.path).unwrap().len(), text.len() as u64);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

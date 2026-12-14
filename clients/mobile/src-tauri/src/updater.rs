@@ -9,9 +9,9 @@ use std::path::PathBuf;
 use mesh_connector::BRIDGE_EVENT_NAME;
 use mesh_protocol::{ErrorCode, ErrorPayload};
 use mesh_updater::{
-    ConfigError, EMBEDDED_PUBKEY, SetUpdateConfigInput, UpdateStateDto, UpdaterConfigDto,
-    UpdaterCore, VerifiedAndroidRelease, apply_config_in_dir, check_android_update,
-    cleanup_stale_apks, download_verified_apk, github_repo, load_config_in_dir,
+    EMBEDDED_PUBKEY, SetUpdateConfigInput, UpdateStateDto, UpdaterConfigDto, UpdaterCore,
+    VerifiedAndroidRelease, apply_config_in_dir, check_android_update, cleanup_stale_apks,
+    download_verified_apk, github_repo, load_config_in_dir, read_config_dto,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -29,13 +29,6 @@ fn apk_cache_dir(app: &AppHandle) -> Option<PathBuf> {
         .app_cache_dir()
         .ok()
         .map(|dir| dir.join("updates"))
-}
-
-fn map_config_err(err: ConfigError) -> ErrorPayload {
-    match err {
-        ConfigError::InvalidMirror(msg) => ErrorPayload::new(ErrorCode::InvalidInput, msg),
-        ConfigError::Storage(msg) => ErrorPayload::new(ErrorCode::Storage, msg),
-    }
 }
 
 /// 启动时异步清理过期的 `.part` 与旧版 APK 缓存。
@@ -57,7 +50,7 @@ pub fn mesh_update_state(app: AppHandle, state: State<'_, UpdaterState>) -> Upda
 #[tauri::command]
 pub async fn mesh_update_config(app: AppHandle) -> UpdaterConfigDto {
     let dir = app.path().app_data_dir().ok();
-    UpdaterConfigDto::from_config(&load_config_in_dir(dir.as_deref()).await)
+    read_config_dto(dir.as_deref()).await
 }
 
 #[tauri::command]
@@ -68,7 +61,13 @@ pub async fn mesh_set_update_config(
     let dir = app.path().app_data_dir().ok();
     apply_config_in_dir(dir.as_deref(), input)
         .await
-        .map_err(map_config_err)
+        .map_err(|err| {
+            err.into_coded(
+                ErrorCode::InvalidInput,
+                ErrorCode::Storage,
+                ErrorPayload::new,
+            )
+        })
 }
 
 #[tauri::command]
@@ -160,14 +159,9 @@ pub async fn mesh_update_install(
         Ok(path) => path,
         Err(message) => {
             state.set_pending(Some(release));
-            publish(
-                &app,
-                &state,
-                UpdateStateDto::Error {
-                    current,
-                    message: message.clone(),
-                },
-            );
+            let message = state.publish_error(current, message, |event| {
+                let _ = app.emit(BRIDGE_EVENT_NAME, event);
+            });
             return Err(ErrorPayload::new(ErrorCode::Transport, message));
         }
     };

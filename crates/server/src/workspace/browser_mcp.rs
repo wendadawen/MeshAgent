@@ -6,6 +6,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::http::Uri;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -21,7 +23,6 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), 
 
     let output_dir = data_dir.join("browser-output");
     let _ = tokio::fs::create_dir_all(&output_dir).await;
-    let output_dir_str = output_dir.to_string_lossy().into_owned();
     let mut cmd = Command::new(&npx);
     cmd.args([
         "-y",
@@ -29,8 +30,8 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), 
         "--cdp-endpoint",
         endpoint,
         "--output-dir",
-        &output_dir_str,
     ])
+    .arg(output_dir)
     .env("PATH", &enriched_path)
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
@@ -42,7 +43,7 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), 
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("启动 @playwright/mcp 失败: {err}"))?;
-    let mut child_stdin = child
+    let child_stdin = child
         .stdin
         .take()
         .ok_or_else(|| "获取 @playwright/mcp stdin 失败".to_owned())?;
@@ -51,37 +52,55 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), 
         .take()
         .ok_or_else(|| "获取 @playwright/mcp stdout 失败".to_owned())?;
 
-    let stdout_task = tokio::spawn(async move {
+    let output = async {
         let mut out = tokio::io::stdout();
         let mut buf = [0u8; 16 * 1024];
-        while let Ok(n) = child_stdout.read(&mut buf).await {
-            if n == 0 || out.write_all(&buf[..n]).await.is_err() || out.flush().await.is_err() {
+        loop {
+            let n = child_stdout.read(&mut buf).await?;
+            if n == 0 {
+                return Ok::<(), std::io::Error>(());
+            }
+            out.write_all(&buf[..n]).await?;
+            out.flush().await?;
+        }
+    };
+    tokio::pin!(output);
+    // 任一端断开都关闭子进程输入。仅排空尚未完成的输出，避免再次轮询已完成的 future。
+    let (result, drained) = tokio::select! {
+        r = forward_stdin(child_stdin) => (r, false),
+        r = &mut output => (r, true),
+        r = child.wait() => (r.map(|_| ()), false),
+    };
+    if !drained {
+        let _ = tokio::time::timeout(Duration::from_secs(1), output).await;
+    }
+    mesh_execution::terminate(&mut child).await;
+    result.map_err(|err| format!("浏览器 MCP 转发失败: {err}"))
+}
+
+async fn forward_stdin(mut child_stdin: tokio::process::ChildStdin) -> std::io::Result<()> {
+    // stdin 的阻塞读无法取消；独立线程不占用 Tokio 关停时必须等待的阻塞池。
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    std::thread::Builder::new().spawn(move || {
+        use std::io::Read;
+        let mut input = std::io::stdin().lock();
+        let mut buf = [0; 16 * 1024];
+        loop {
+            let chunk = match input.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => Ok(buf[..n].to_vec()),
+                Err(err) => Err(err),
+            };
+            let failed = chunk.is_err();
+            if tx.blocking_send(chunk).is_err() || failed {
                 break;
             }
         }
-    });
-
-    let mut stdin = tokio::io::stdin();
-    let mut buf = [0u8; 16 * 1024];
-    while let Ok(n) = stdin.read(&mut buf).await {
-        if n == 0
-            || child_stdin.write_all(&buf[..n]).await.is_err()
-            || child_stdin.flush().await.is_err()
-        {
-            break;
-        }
+    })?;
+    while let Some(bytes) = rx.recv().await {
+        child_stdin.write_all(&bytes?).await?;
+        child_stdin.flush().await?;
     }
-
-    drop(child_stdin);
-    #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .status()
-            .await;
-    }
-    let _ = child.kill().await;
-    stdout_task.abort();
     Ok(())
 }
 
@@ -90,8 +109,14 @@ fn validate_cdp_endpoint(cdp_endpoint: &str) -> Result<&str, String> {
     if endpoint.is_empty() {
         return Err("缺少 Hub 签发的 --cdp-endpoint 回环代理地址".to_owned());
     }
-    if !endpoint.starts_with("http://127.0.0.1:") && !endpoint.starts_with("http://localhost:") {
-        return Err(format!("安全策略拒绝非本机回环 CDP 代理地址: {endpoint}"));
+    let uri = endpoint.parse::<Uri>().map_err(|_| "无效的 CDP 代理地址")?;
+    if uri.scheme_str() != Some("http")
+        || !matches!(uri.host(), Some("127.0.0.1" | "localhost" | "[::1]"))
+        || uri.authority().is_none_or(|a| a.as_str().contains('@'))
+        || uri.port_u16().is_none_or(|port| port == 0)
+        || uri.path().trim_matches('/').is_empty()
+    {
+        return Err("需要带有效端口和路径的本机回环 HTTP 代理地址".into());
     }
     Ok(endpoint)
 }
@@ -119,6 +144,16 @@ mod tests {
 
     #[test]
     fn requires_loopback_cdp_endpoint() {
+        for invalid in [
+            "http://localhost:0/t",
+            "http://localhost:65536/t",
+            "http://localhost:42/",
+            "http://localhost:42",
+            "http://user@localhost:42/t",
+            "https://localhost:42/t",
+        ] {
+            assert!(validate_cdp_endpoint(invalid).is_err(), "{invalid}");
+        }
         assert!(validate_cdp_endpoint("").is_err());
         assert!(validate_cdp_endpoint("   ").is_err());
         assert!(validate_cdp_endpoint("http://192.168.1.2:9222/tok").is_err());

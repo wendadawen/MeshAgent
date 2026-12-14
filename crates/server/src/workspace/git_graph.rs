@@ -4,11 +4,10 @@ use std::path::Path;
 
 use mesh_protocol::{GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile};
 
-use crate::workspace::external_files;
 use crate::workspace::files::ensure_safe_rel_path;
 use crate::workspace::git::{resolve_repo_root, run_git_bounded, run_git_stdout as run_git};
 use crate::workspace::git_diff_filter::{
-    filter_sensitive_diff, is_raw_repo_path_sensitive, parse_porcelain_z,
+    RepoPaths, filter_sensitive_diff, parse_porcelain_z, with_repo_paths,
 };
 use crate::workspace::traits::{GitGraphData, WorkspaceError};
 
@@ -42,10 +41,6 @@ fn validate_ref_name(name: &str) -> Result<&str, WorkspaceError> {
     Ok(trimmed)
 }
 
-fn validate_rel_path(path: &str) -> Result<&str, WorkspaceError> {
-    ensure_safe_rel_path(path)
-}
-
 fn truncate_diff(raw: String) -> (String, bool) {
     if raw.len() > MAX_DIFF_BYTES {
         let mut end = MAX_DIFF_BYTES;
@@ -73,13 +68,9 @@ fn parse_track_counts(track: &str) -> (u32, u32) {
     (ahead, behind)
 }
 
-pub(super) fn parse_status_files_z(
-    status_out: &str,
-    repo_root: &Path,
-    data_dir: &Path,
-) -> Vec<GitStatusFile> {
+pub(super) fn parse_status_files_z(status_out: &str, paths: &RepoPaths) -> Vec<GitStatusFile> {
     let mut files = Vec::new();
-    for entry in parse_porcelain_z(status_out, repo_root, data_dir) {
+    for entry in parse_porcelain_z(status_out, paths) {
         let path = entry.path.to_owned();
         if entry.x == '?' && entry.y == '?' {
             files.push(GitStatusFile {
@@ -157,7 +148,10 @@ pub(super) async fn load_git_graph(
         run_git(&repo_root, &arg_refs),
     );
     let status_out = status_res?;
-    let dirty_files = parse_status_files_z(&status_out, &repo_root, data_dir);
+    let dirty_files = with_repo_paths(&repo_root, data_dir, move |paths| {
+        parse_status_files_z(&status_out, paths)
+    })
+    .await?;
     let branch_out = branch_res.unwrap_or_default();
 
     let mut current_branch = None;
@@ -223,7 +217,19 @@ pub(super) async fn load_git_graph(
         )
         .await
     {
-        commits = parse_commits(&single);
+        let mut found = parse_commits(&single);
+        if let Some(branch) = clean_branch
+            && let Some(commit) = found.first()
+            && run_git(
+                &repo_root,
+                &["merge-base", "--is-ancestor", &commit.sha, branch],
+            )
+            .await
+            .is_err()
+        {
+            found.clear();
+        }
+        commits = found;
     }
 
     Ok(GitGraphData {
@@ -252,7 +258,6 @@ fn parse_commits(log_out: &str) -> Vec<GitCommitInfo> {
         let short_sha = fields[1].trim().to_owned();
         let parents = fields[2]
             .split_whitespace()
-            .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .collect();
         let author = fields[3].trim().to_owned();
@@ -281,6 +286,27 @@ fn parse_commits(log_out: &str) -> Vec<GitCommitInfo> {
     commits
 }
 
+async fn check_diff_path(repo: &Path, data: &Path, path: &str) -> Result<(), WorkspaceError> {
+    let path = path.to_owned();
+    if with_repo_paths(repo, data, move |paths| paths.sensitive(&path)).await? {
+        return Err(WorkspaceError::FileAccessDenied(
+            "禁止查看受保护的敏感凭据文件差异".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn filtered_diff(
+    repo: &Path,
+    data: &Path,
+    raw: String,
+) -> Result<(String, bool), WorkspaceError> {
+    with_repo_paths(repo, data, move |paths| {
+        truncate_diff(filter_sensitive_diff(paths, raw))
+    })
+    .await
+}
+
 /// 读取工作区未提交改动（已暂存或未暂存）的有界 diff；对未跟踪新文件自动拼出新增预览（严禁读取敏感凭据）。
 pub(super) async fn load_git_diff(
     dir: &Path,
@@ -288,18 +314,14 @@ pub(super) async fn load_git_diff(
     path: Option<&str>,
     staged: bool,
 ) -> Result<(String, bool), WorkspaceError> {
-    let clean_path = match path.filter(|s| !s.is_empty()) {
-        Some(p) => Some(validate_rel_path(p)?),
-        None => None,
-    };
+    let clean_path = path
+        .filter(|s| !s.is_empty())
+        .map(ensure_safe_rel_path)
+        .transpose()?;
     let repo_root = resolve_repo_root(dir).await?;
     let check_base = repo_root.as_deref().unwrap_or(dir);
-    if let Some(p) = clean_path
-        && is_raw_repo_path_sensitive(check_base, data_dir, p)
-    {
-        return Err(WorkspaceError::FileAccessDenied(
-            "禁止查看受保护的敏感凭据文件差异".into(),
-        ));
+    if let Some(p) = clean_path {
+        check_diff_path(check_base, data_dir, p).await?;
     }
     let Some(repo_root) = repo_root else {
         return Ok((String::new(), false));
@@ -319,7 +341,7 @@ pub(super) async fn load_git_diff(
     }
     let (raw, capped) = run_git_bounded(&repo_root, &args).await?;
     if capped || !raw.trim().is_empty() {
-        let (diff, truncated) = truncate_diff(filter_sensitive_diff(&repo_root, data_dir, raw));
+        let (diff, truncated) = filtered_diff(&repo_root, data_dir, raw).await?;
         return Ok((diff, capped || truncated));
     }
     // 仅在合法 Git 仓库内对未跟踪常规非敏感文本文件生成新增预览（严格校验软链接逃逸、敏感黑名单与读取上限）。
@@ -341,42 +363,37 @@ pub(super) async fn load_git_diff(
         if untracked.strip_suffix('\0') != Some(p) {
             return Ok((String::new(), false));
         }
-        let full = repo_root.join(p);
-        if let Ok(meta) = tokio::fs::symlink_metadata(&full).await
-            && meta.file_type().is_file()
-            && let (Ok(canon_root), Ok(canon_full)) = (
-                tokio::fs::canonicalize(&repo_root).await,
-                tokio::fs::canonicalize(&full).await,
-            )
-            && canon_full.starts_with(&canon_root)
-            && !external_files::is_sensitive_path(&canon_full, data_dir)
-            && let Ok(file) = tokio::fs::File::open(&canon_full).await
-        {
-            use tokio::io::AsyncReadExt;
+        let p = p.to_owned();
+        return with_repo_paths(&repo_root, data_dir, move |paths| {
+            use std::io::Read;
+            let Some(file) = paths.worktree_file(&p) else {
+                return (String::new(), false);
+            };
             let mut bytes = Vec::new();
             if file
                 .take((MAX_DIFF_BYTES + 1) as u64)
                 .read_to_end(&mut bytes)
-                .await
-                .is_ok()
-                && !bytes[..bytes.len().min(4096)].contains(&0)
+                .is_err()
+                || bytes[..bytes.len().min(4096)].contains(&0)
             {
-                let text = String::from_utf8_lossy(&bytes);
-                let mut synthetic = format!(
-                    "--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,{} @@\n",
-                    text.lines().count()
-                );
-                for line in text.lines() {
-                    synthetic.push('+');
-                    synthetic.push_str(line);
-                    synthetic.push('\n');
-                    if synthetic.len() > MAX_DIFF_BYTES {
-                        break;
-                    }
-                }
-                return Ok(truncate_diff(synthetic));
+                return (String::new(), false);
             }
-        }
+            let text = String::from_utf8_lossy(&bytes);
+            let mut synthetic = format!(
+                "--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,{} @@\n",
+                text.lines().count()
+            );
+            for line in text.lines() {
+                synthetic.push('+');
+                synthetic.push_str(line);
+                synthetic.push('\n');
+                if synthetic.len() > MAX_DIFF_BYTES {
+                    break;
+                }
+            }
+            truncate_diff(synthetic)
+        })
+        .await;
     }
     Ok((String::new(), false))
 }
@@ -390,19 +407,15 @@ pub(super) async fn load_git_commit_detail(
     path: Option<&str>,
 ) -> Result<GitCommitDetail, WorkspaceError> {
     let sha = validate_sha(sha)?;
-    let clean_path = match path.filter(|s| !s.is_empty()) {
-        Some(p) => Some(validate_rel_path(p)?),
-        None => None,
-    };
+    let clean_path = path
+        .filter(|s| !s.is_empty())
+        .map(ensure_safe_rel_path)
+        .transpose()?;
     let Some(repo_root) = resolve_repo_root(dir).await? else {
         return Err(WorkspaceError::Git("当前目录不是 Git 仓库".into()));
     };
     if let Some(p) = clean_path {
-        if is_raw_repo_path_sensitive(&repo_root, data_dir, p) {
-            return Err(WorkspaceError::FileAccessDenied(
-                "禁止查看受保护的敏感凭据文件差异".into(),
-            ));
-        }
+        check_diff_path(&repo_root, data_dir, p).await?;
         let diff_args = [
             "--literal-pathspecs",
             "show",
@@ -415,8 +428,7 @@ pub(super) async fn load_git_commit_detail(
             p,
         ];
         let (raw_diff, diff_capped) = run_git_bounded(&repo_root, &diff_args).await?;
-        let (diff, truncated) =
-            truncate_diff(filter_sensitive_diff(&repo_root, data_dir, raw_diff));
+        let (diff, truncated) = filtered_diff(&repo_root, data_dir, raw_diff).await?;
         return Ok(GitCommitDetail {
             sha: sha.to_owned(),
             author: String::new(),
@@ -456,9 +468,14 @@ pub(super) async fn load_git_commit_detail(
 
     let (status_out, status_capped) = status_res?;
     let (numstat_out, numstat_capped) = numstat_res?;
-    let files = parse_commit_files(&repo_root, data_dir, &status_out, &numstat_out);
     let (raw_diff, diff_capped) = diff_res?;
-    let (diff, truncated) = truncate_diff(filter_sensitive_diff(&repo_root, data_dir, raw_diff));
+    let (files, (diff, truncated)) = with_repo_paths(&repo_root, data_dir, move |paths| {
+        (
+            parse_commit_files(paths, &status_out, &numstat_out),
+            truncate_diff(filter_sensitive_diff(paths, raw_diff)),
+        )
+    })
+    .await?;
     let truncated = truncated || diff_capped || status_capped || numstat_capped;
 
     Ok(GitCommitDetail {
@@ -474,8 +491,7 @@ pub(super) async fn load_git_commit_detail(
 
 // -z 的状态、路径各自占一个字段；重命名的 numstat 则以空路径引出旧、新两个字段。
 pub(super) fn parse_commit_files(
-    repo: &Path,
-    data: &Path,
+    paths: &RepoPaths,
     status: &str,
     numstat: &str,
 ) -> Vec<GitFileChange> {
@@ -507,7 +523,7 @@ pub(super) fn parse_commit_files(
             let (Some(old), Some(new)) = (fields.next(), fields.next()) else {
                 break;
             };
-            if is_raw_repo_path_sensitive(repo, data, old) {
+            if paths.sensitive(old) {
                 continue;
             }
             new
@@ -517,7 +533,7 @@ pub(super) fn parse_commit_files(
         let Some(kind) = by_path.get(path) else {
             continue;
         };
-        if !path.is_empty() && !is_raw_repo_path_sensitive(repo, data, path) {
+        if !path.is_empty() && !paths.sensitive(path) {
             files.push(GitFileChange {
                 path: path.to_owned(),
                 status: kind.to_string(),
@@ -536,10 +552,14 @@ mod tests {
     #[test]
     fn validate_rel_path_accepts_special_names_and_rejects_traversal() {
         for ok in ["docs/v1..v2.md", "-notes.txt", ":draft.md", "src/lib.rs"] {
-            assert_eq!(validate_rel_path(ok).ok(), Some(ok), "应放行合法路径 {ok}");
+            assert_eq!(
+                ensure_safe_rel_path(ok).ok(),
+                Some(ok),
+                "应放行合法路径 {ok}"
+            );
         }
         for bad in ["", "../secret", "a/../b", "/etc/passwd", "a\0b"] {
-            assert!(validate_rel_path(bad).is_err(), "应拦截非法路径 {bad:?}");
+            assert!(ensure_safe_rel_path(bad).is_err(), "应拦截非法路径 {bad:?}");
         }
     }
 }

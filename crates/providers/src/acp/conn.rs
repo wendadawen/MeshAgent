@@ -22,7 +22,7 @@ use crate::session_kit::{
     ConnClosed, ConnSlot, LiveProcess, PendingMap, TurnFlags, emit_turn_finished, on_conn_closed,
     publish_external_id,
 };
-use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
+use crate::stdio::jsonrpc::{JsonRpcClient, RpcFailure, RpcInbound};
 use crate::traits::{DriverEvent, ProviderError};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -148,7 +148,7 @@ impl AcpState {
         } else {
             json!({})
         };
-        let (rpc, init) = JsonRpcClient::launch_with_init(
+        let (rpc, init, guard) = JsonRpcClient::launch_with_init(
             &bin,
             &args,
             &self.cwd,
@@ -176,6 +176,7 @@ impl AcpState {
             Ok(quad) => quad,
             Err(err) => {
                 rpc.shutdown().await;
+                guard.disarm();
                 return Err(err);
             }
         };
@@ -206,11 +207,13 @@ impl AcpState {
         });
         if let Err(err) = self.sync_model(&live).await {
             rpc.shutdown().await;
+            guard.disarm();
             return Err(err);
         }
         // session/load 可回放历史。先消费完回放帧，再允许同一原生 ID 开始新一轮。
         rpc.flush_inbound().await?;
         self.conn.install(Arc::clone(&live), &self.flags).await?;
+        guard.disarm();
 
         if let Some(reason) = reset_reason {
             let _ = self.events.send(DriverEvent::SessionReset { reason });
@@ -223,7 +226,7 @@ impl AcpState {
     }
 
     pub(super) async fn sync_model(&self, live: &LiveConn) -> Result<(), ProviderError> {
-        let desired = self.desired_model.lock().await.clone();
+        let desired = self.desired_model.lock().await;
         self.sync_model_to(live, &desired).await
     }
 
@@ -298,7 +301,7 @@ async fn open_or_load_session(
         let mut params = json!({ "sessionId": existing_id, "cwd": cwd, "mcpServers": mcp_json });
         attach_session_system_prompt(&mut params, prompt_mode, system_prompt);
         match rpc
-            .call("session/load", params, Some(SESSION_TIMEOUT))
+            .call_detailed("session/load", params, Some(SESSION_TIMEOUT))
             .await
         {
             Ok(res) => {
@@ -311,10 +314,11 @@ async fn open_or_load_session(
                 }
                 return Ok((existing_id, res, None, false));
             }
-            Err(err) => {
+            Err(RpcFailure::Remote(err)) if !rpc.is_closed() => {
                 warn!("ACP session/load 失败，回退新建会话: {err}");
                 reset_reason = Some(format!("ACP 续聊失败已重建会话: {err}"));
             }
+            Err(err) => return Err(err.into()),
         }
     }
     let mut params = json!({ "cwd": cwd, "mcpServers": mcp_json });

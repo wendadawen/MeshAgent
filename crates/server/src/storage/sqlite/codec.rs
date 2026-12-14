@@ -11,13 +11,60 @@ use crate::storage::traits::{AgentProfile, StoreError, StoredLink};
 
 pub(super) const SCHEMA_VERSION: i64 = 4;
 
-const REQUIRED_TABLES: &[&str] = &[
-    "meta",
-    "sessions",
-    "collab_turns",
-    "events",
-    "links",
-    "external_mcps",
+const REQUIRED_TABLE_COLUMNS: &[(&str, &[&str])] = &[
+    ("meta", &["key", "value"]),
+    (
+        "sessions",
+        &[
+            "id",
+            "title",
+            "provider",
+            "model",
+            "cwd",
+            "permission",
+            "status",
+            "external_id",
+            "parent_id",
+            "archived",
+            "unread",
+            "pinned_at",
+            "context_used",
+            "context_limit",
+            "created_at",
+            "updated_at",
+            "effort",
+            "fast",
+            "thinking",
+            "context_tier",
+            "agent_profiles_json",
+            "auto_continue_paused",
+        ],
+    ),
+    (
+        "collab_turns",
+        &[
+            "turn_id",
+            "parent_id",
+            "child_id",
+            "round",
+            "status",
+            "start_seq",
+            "end_seq",
+            "error",
+            "handled_at",
+            "created_at",
+            "finished_at",
+        ],
+    ),
+    (
+        "events",
+        &["seq", "ts", "session_id", "event_type", "payload_json"],
+    ),
+    (
+        "links",
+        &["id", "name", "token_hash", "paired_at", "last_seen_at"],
+    ),
+    ("external_mcps", &["name", "payload_json"]),
 ];
 
 pub(super) const SCHEMA: &[&str] = &[
@@ -356,9 +403,9 @@ async fn inspect_schema(conn: &mut SqliteConnection) -> Result<SchemaState, Stor
                 .fetch_all(&mut *conn)
                 .await
                 .map_err(|err| StoreError::Init(err.to_string()))?;
-        let missing: Vec<&str> = REQUIRED_TABLES
+        let missing: Vec<&str> = REQUIRED_TABLE_COLUMNS
             .iter()
-            .copied()
+            .map(|(table, _)| *table)
             .filter(|name| !existing.iter().any(|row| row == name))
             .collect();
         if !missing.is_empty() {
@@ -366,6 +413,25 @@ async fn inspect_schema(conn: &mut SqliteConnection) -> Result<SchemaState, Stor
                 "数据库版本为 v{SCHEMA_VERSION} 但缺少必要表（{}），禁止自动覆写；请检查或更换全新的数据目录（--data-dir / MESHAGENT_HOME）",
                 missing.join(", ")
             )));
+        }
+        for (table, required_cols) in REQUIRED_TABLE_COLUMNS {
+            let pragma = format!("PRAGMA table_info({table})");
+            let cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
+                sqlx::query_as(&pragma)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(|err| StoreError::Init(err.to_string()))?;
+            let missing_cols: Vec<&str> = required_cols
+                .iter()
+                .copied()
+                .filter(|col| !cols.iter().any(|info| info.1 == *col))
+                .collect();
+            if !missing_cols.is_empty() {
+                return Err(StoreError::Init(format!(
+                    "数据库版本为 v{SCHEMA_VERSION} 但表 {table} 缺少必要列（{}），禁止自动覆写；请检查或更换全新的数据目录（--data-dir / MESHAGENT_HOME）",
+                    missing_cols.join(", ")
+                )));
+            }
         }
         return Ok(SchemaState::ReadyV4);
     }

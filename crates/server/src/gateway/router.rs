@@ -363,10 +363,7 @@ pub(crate) async fn dispatch(
         Command::SleepSession { session_id } => {
             session_reply(state.sessions.sleep_session(&session_id).await)
         }
-        Command::ListExternalMcps => match state.store.list_external_mcps().await {
-            Ok(servers) => ok(Reply::ExternalMcps { servers }),
-            Err(error) => fail(error),
-        },
+        Command::ListExternalMcps => list_external_mcps_reply(state).await,
         Command::SaveExternalMcp { server } => {
             let normalized = match validate_and_normalize_mcp(server) {
                 Ok(item) => item,
@@ -477,13 +474,17 @@ fn session_reply(
     result.map_or_else(fail, |session| ok(Reply::Session(Box::new(session))))
 }
 
-async fn after_mcp_change(state: &AppState) -> RpcResult {
-    state.sessions.mark_all_mcp_dirty().await;
-    notify_hub(state, HubScope::Mcps).await;
+async fn list_external_mcps_reply(state: &AppState) -> RpcResult {
     match state.store.list_external_mcps().await {
         Ok(servers) => ok(Reply::ExternalMcps { servers }),
         Err(error) => fail(error),
     }
+}
+
+async fn after_mcp_change(state: &AppState) -> RpcResult {
+    state.sessions.mark_all_mcp_dirty().await;
+    notify_hub(state, HubScope::Mcps).await;
+    list_external_mcps_reply(state).await
 }
 
 fn ack(result: Result<(), crate::sessions::SessionError>) -> RpcResult {

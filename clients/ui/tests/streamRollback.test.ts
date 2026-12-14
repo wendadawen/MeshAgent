@@ -32,8 +32,18 @@ describe("流式草稿回滚与跨页缝合", () => {
     const tl = foldEvents([
       env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
       env(2, 1100, { type: "text_delta", text: "我先核对三天提交。" }),
-      env(3, 1200, { type: "tool_started", call_id: "c1", name: "search", input_summary: "sglang" }),
-      env(4, 1300, { type: "tool_finished", call_id: "c1", ok: true, output_summary: "249 commits" }),
+      env(3, 1200, {
+        type: "tool_started",
+        call_id: "c1",
+        name: "search",
+        input_summary: "sglang",
+      }),
+      env(4, 1300, {
+        type: "tool_finished",
+        call_id: "c1",
+        ok: true,
+        output_summary: "249 commits",
+      }),
       env(5, 2000, { type: "text_delta", text: draft1 }),
       env(6, 2500, { type: "stream_rollback", channel: "text", chars: codePoints(draft1) }),
       env(7, 3000, { type: "text_delta", text: draft2 }),
@@ -125,7 +135,12 @@ describe("流式草稿回滚与跨页缝合", () => {
     const tl = foldEvents([
       env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
       env(2, 1100, { type: "tool_started", call_id: "c1", name: "shell", input_summary: "" }),
-      env(3, 1200, { type: "tool_started", call_id: "c1", name: "shell", input_summary: "git status" }),
+      env(3, 1200, {
+        type: "tool_started",
+        call_id: "c1",
+        name: "shell",
+        input_summary: "git status",
+      }),
       env(4, 1300, { type: "tool_finished", call_id: "c1", ok: true, output_summary: "clean" }),
     ]);
 

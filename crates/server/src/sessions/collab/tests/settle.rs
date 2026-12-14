@@ -224,3 +224,300 @@ async fn system_turn_after_disconnect_carries_unfinished_request_with_neutral_la
     assert!(sent[2].ends_with("[本轮最新输入]\n系统提醒"), "{}", sent[2]);
     Ok(())
 }
+
+#[tokio::test]
+async fn read_collab_turn_survives_over_8192_non_text_events_without_losing_tail() -> TestResult {
+    let h = setup().await?;
+    let (parent_id, child_id) = create_parent_and_child(&h, "长轮次子会话").await?;
+    let turn_id = Uuid::new_v4().to_string();
+    let start = h
+        .store
+        .append_event(
+            Some(&child_id),
+            Event::TurnStarted {
+                turn_id: turn_id.clone(),
+                kind: TurnKind::Chat,
+            },
+        )
+        .await?;
+    // 写入 8500 条高频非正文思考事件，远超 32 页 × 256 = 8192 条上限。
+    for _ in 0..8_500 {
+        h.store
+            .append_event(
+                Some(&child_id),
+                Event::ThinkingDelta {
+                    text: "t".to_owned(),
+                },
+            )
+            .await?;
+    }
+    h.store
+        .append_event(
+            Some(&child_id),
+            Event::TextDelta {
+                text: "FINAL-ANSWER".to_owned(),
+            },
+        )
+        .await?;
+    let end = h
+        .store
+        .append_event(
+            Some(&child_id),
+            Event::TurnFinished {
+                turn_id: turn_id.clone(),
+                ok: true,
+                interrupted: false,
+                error: None,
+                duration_ms: 10,
+                wait_ms: 0,
+                model: None,
+                provider: None,
+                usage: None,
+            },
+        )
+        .await?;
+    h.store
+        .upsert_collab_turn(&mesh_protocol::CollabTurn {
+            turn_id: turn_id.clone(),
+            parent_id: parent_id.clone(),
+            child_id: child_id.clone(),
+            round: 1,
+            status: CollabTurnStatus::Done,
+            start_seq: Some(start.seq),
+            end_seq: Some(end.seq),
+            summary: None,
+            error: None,
+            handled_at: None,
+            created_at: 10,
+            finished_at: Some(20),
+        })
+        .await?;
+    let snap = h
+        .manager
+        .read_collab_turn(&parent_id, &child_id, Some(&turn_id), None)
+        .await?;
+    assert_eq!(snap.text, "FINAL-ANSWER");
+    assert!(!snap.truncated);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_parent_skips_zero_turn_orphan_child_and_archive_owned_child_handles_terminal()
+-> TestResult {
+    let h = setup().await?;
+    set_delegated(
+        &h.store,
+        BTreeMap::from([(ProviderKind::Mock, vec!["mock-a".into()])]),
+    )
+    .await?;
+    let (parent_id, real_child) = create_parent_and_child(&h, "正常子会话").await?;
+    let orphan_child =
+        create_child(&h, &parent_id, "孤儿子会话", "mock-a", PermissionMode::Auto).await?;
+    let mut rx = h.manager.subscribe();
+
+    // 正常子会话先完成第 1 轮（Done 未处理），再进入第 2 轮（Running）。
+    let t_done = Uuid::new_v4();
+    h.manager
+        .dispatch_collab_turn(&parent_id, &real_child, t_done, "done-round")
+        .await?;
+    wait_turn_finished(&mut rx, &real_child, Some(&t_done.to_string())).await?;
+    let t_run = Uuid::new_v4();
+    h.manager
+        .dispatch_collab_turn(&parent_id, &real_child, t_run, "[BLOCK]")
+        .await?;
+    wait_event(&mut rx, |e| {
+        e.session_id.as_deref() == Some(real_child.as_str())
+            && matches!(e.event, Event::ApprovalRequested { .. })
+    })
+    .await?;
+
+    // P2-7: 单独归档子会话时，已终态 Done 轮次须经 mark_collab_turns_handled 标已处理，Running 变 Interrupted。
+    h.manager
+        .archive_owned_child(&parent_id, &real_child)
+        .await?;
+    let done_row = h
+        .store
+        .get_collab_turn(&parent_id, &real_child, Some(&t_done.to_string()))
+        .await?
+        .ok_or("缺少已完成轮次")?;
+    assert_eq!(done_row.status, CollabTurnStatus::Done);
+    assert!(done_row.handled_at.is_some(), "终态未处理轮次必须标已处理");
+    let run_row = h
+        .store
+        .get_collab_turn(&parent_id, &real_child, Some(&t_run.to_string()))
+        .await?
+        .ok_or("缺少中断轮次")?;
+    assert_eq!(run_row.status, CollabTurnStatus::Interrupted);
+    assert!(run_row.handled_at.is_some());
+    assert!(
+        h.store
+            .list_collab_turns(&parent_id, Some(&real_child), true)
+            .await?
+            .is_empty()
+    );
+
+    // P2-6: 孤儿子会话（0 协作轮次、0 对话事件）被单独归档后，归档再恢复父会话时不得被复活。
+    h.manager
+        .archive_owned_child(&parent_id, &orphan_child)
+        .await?;
+    assert!(h.manager.archive_session(&parent_id, true).await?.archived);
+    assert!(!h.manager.archive_session(&parent_id, false).await?.archived);
+    assert!(
+        !h.manager.get_session(&real_child).await?.archived,
+        "有协作轮次的子会话应随父恢复"
+    );
+    assert!(
+        h.manager.get_session(&orphan_child).await?.archived,
+        "0 协作轮次的孤儿子会话不得被父恢复复活"
+    );
+    Ok(())
+}
+
+struct FailAppendEventStore(Arc<SqliteStore>);
+
+macro_rules! impl_fail_append_store {
+    ($(async fn $name:ident(&self $(, $arg:ident: $ty:ty)*) -> Result<$ret:ty, crate::storage::StoreError>;)*) => {
+        #[async_trait]
+        impl Store for FailAppendEventStore {
+            async fn append_event(
+                &self,
+                _: Option<&str>,
+                _: Event,
+            ) -> Result<EventEnvelope, crate::storage::StoreError> {
+                Err(crate::storage::StoreError::Query("模拟 TurnFinished 写盘失败".into()))
+            }
+            async fn get_collab_turn(
+                &self,
+                p: &str,
+                c: &str,
+                t: Option<&str>,
+            ) -> Result<Option<mesh_protocol::CollabTurn>, crate::storage::StoreError> {
+                self.0.get_collab_turn(p, c, t).await
+            }
+            async fn upsert_collab_turn(
+                &self,
+                turn: &mesh_protocol::CollabTurn,
+            ) -> Result<mesh_protocol::CollabTurn, crate::storage::StoreError> {
+                self.0.upsert_collab_turn(turn).await
+            }
+            async fn get_session(
+                &self,
+                id: &str,
+            ) -> Result<Option<mesh_protocol::Session>, crate::storage::StoreError> {
+                self.0.get_session(id).await
+            }
+            $(
+                async fn $name(&self $(, $arg: $ty)*) -> Result<$ret, crate::storage::StoreError> {
+                    $(let _ = $arg;)*
+                    Err(crate::storage::StoreError::Query("测试桩未调用".into()))
+                }
+            )*
+        }
+    };
+}
+
+impl_fail_append_store! {
+    async fn get_meta(&self, a: &str) -> Result<Option<String>, crate::storage::StoreError>;
+    async fn set_meta(&self, a: &str, b: &str) -> Result<(), crate::storage::StoreError>;
+    async fn set_meta_batch(&self, a: &[(&str, &str)]) -> Result<(), crate::storage::StoreError>;
+    async fn save_session(&self, a: &mesh_protocol::Session) -> Result<(), crate::storage::StoreError>;
+    async fn get_agent_profiles(&self, a: &str) -> Result<Vec<crate::storage::AgentProfile>, crate::storage::StoreError>;
+    async fn save_session_switch_events(&self, a: &mesh_protocol::Session, b: &[crate::storage::AgentProfile], c: Vec<Event>) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
+    async fn save_session_events_and_resume(&self, a: &mesh_protocol::Session, b: Vec<Event>, c: bool) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
+    async fn list_sessions(&self, a: bool, b: Option<&str>) -> Result<Vec<mesh_protocol::Session>, crate::storage::StoreError>;
+    async fn reset_busy_sessions(&self, a: i64) -> Result<Vec<String>, crate::storage::StoreError>;
+    async fn list_child_sessions(&self, a: &str, b: bool) -> Result<Vec<mesh_protocol::Session>, crate::storage::StoreError>;
+    async fn is_auto_continue_paused(&self, a: &str) -> Result<bool, crate::storage::StoreError>;
+    async fn set_auto_continue_paused(&self, a: &str, b: bool) -> Result<bool, crate::storage::StoreError>;
+    async fn try_pause_auto_continue(&self, a: &str) -> Result<bool, crate::storage::StoreError>;
+    async fn next_collab_round(&self, a: &str, b: &str, c: &str) -> Result<Option<u32>, crate::storage::StoreError>;
+    async fn list_collab_turns(&self, a: &str, b: Option<&str>, c: bool) -> Result<Vec<mesh_protocol::CollabTurn>, crate::storage::StoreError>;
+    async fn mark_collab_turns_handled(&self, a: &str, b: &[String], c: i64) -> Result<Vec<mesh_protocol::CollabTurn>, crate::storage::StoreError>;
+    async fn close_and_handle_parent_collab_turns(&self, a: &str, b: i64) -> Result<(), crate::storage::StoreError>;
+    async fn list_events_since(&self, a: u64, b: u32) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
+    async fn list_recent_events(&self, a: Option<u64>, b: u32) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
+    async fn list_session_events_before(&self, a: &str, b: Option<u64>, c: u32) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
+    async fn list_session_events_range(&self, a: &str, b: Option<u64>, c: Option<u64>, d: u32) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
+    async fn list_session_events_range_by_types(&self, a: &str, b: Option<u64>, c: Option<u64>, d: &[&str], e: u32) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
+    async fn latest_seq(&self) -> Result<u64, crate::storage::StoreError>;
+    async fn list_session_telemetry_events(&self, a: &str) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
+    async fn save_link(&self, a: &crate::storage::StoredLink) -> Result<(), crate::storage::StoreError>;
+    async fn get_link(&self, a: &str) -> Result<Option<mesh_protocol::LinkInfo>, crate::storage::StoreError>;
+    async fn find_link_by_token_hash(&self, a: &str) -> Result<Option<crate::storage::StoredLink>, crate::storage::StoreError>;
+    async fn list_links(&self) -> Result<Vec<mesh_protocol::LinkInfo>, crate::storage::StoreError>;
+    async fn touch_link(&self, a: &str, b: i64) -> Result<(), crate::storage::StoreError>;
+    async fn rename_link(&self, a: &str, b: &str) -> Result<bool, crate::storage::StoreError>;
+    async fn delete_link(&self, a: &str) -> Result<bool, crate::storage::StoreError>;
+    async fn list_external_mcps(&self) -> Result<Vec<mesh_protocol::ExternalMcpServer>, crate::storage::StoreError>;
+    async fn save_external_mcp(&self, a: &mesh_protocol::ExternalMcpServer) -> Result<(), crate::storage::StoreError>;
+    async fn delete_external_mcp(&self, a: &str) -> Result<bool, crate::storage::StoreError>;
+}
+
+#[tokio::test]
+async fn publish_turn_finished_does_not_mark_collab_done_when_event_append_fails() -> TestResult {
+    let h = setup().await?;
+    let (parent_id, child_id) = create_parent_and_child(&h, "子会话").await?;
+    let turn_id = Uuid::new_v4().to_string();
+    h.store
+        .upsert_collab_turn(&mesh_protocol::CollabTurn {
+            turn_id: turn_id.clone(),
+            parent_id: parent_id.clone(),
+            child_id: child_id.clone(),
+            round: 1,
+            status: CollabTurnStatus::Running,
+            start_seq: Some(1),
+            end_seq: None,
+            summary: None,
+            error: None,
+            handled_at: None,
+            created_at: 10,
+            finished_at: None,
+        })
+        .await?;
+    let child_session = h.manager.get_session(&child_id).await?;
+    let fail_store: Arc<dyn Store> = Arc::new(FailAppendEventStore(Arc::clone(&h.store)));
+    let fail_mgr = SessionManager::new(
+        fail_store,
+        Arc::new(ProviderRegistry::new()),
+        h.dir.join("fail-data"),
+    );
+    let finished = crate::sessions::live::FinishedTurn {
+        rev: 1,
+        session: child_session,
+        turn_id: turn_id.clone(),
+        duration_ms: 5,
+        wait_ms: 0,
+        model_label: "mock-a".into(),
+        provider: ProviderKind::Mock,
+        emit_compact_boundary: false,
+    };
+    let outcome = crate::sessions::turn::TurnOutcome {
+        ok: true,
+        interrupted: false,
+        error: None,
+        usage: None,
+    };
+    let res = crate::sessions::collab::publish_turn_finished(
+        &fail_mgr.engine,
+        &finished,
+        outcome,
+        Some(crate::sessions::collab::CollabFinish {
+            parent_id: &parent_id,
+            force_handled: false,
+            fallback_end_seq: Some(1),
+        }),
+    )
+    .await;
+    assert!(res.is_err(), "append_event 失败必须向上报错");
+    let turn = h
+        .store
+        .get_collab_turn(&parent_id, &child_id, Some(&turn_id))
+        .await?
+        .ok_or("缺少协作轮次")?;
+    assert_eq!(
+        turn.status,
+        CollabTurnStatus::Running,
+        "TurnFinished 未落盘时不得静默写入未广播的 Done 状态"
+    );
+    Ok(())
+}

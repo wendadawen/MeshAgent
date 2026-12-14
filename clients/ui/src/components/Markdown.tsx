@@ -268,10 +268,8 @@ function SafeImage(props: { src?: string; alt?: string }) {
       setResolved(raw);
       return;
     }
-    if (!raw || !onResolveImage || UNSAFE_HREF_RE.test(raw)) {
-      setResolved(null);
-      return;
-    }
+    setResolved(null);
+    if (!raw || !onResolveImage || UNSAFE_HREF_RE.test(raw)) return;
     let alive = true;
     void onResolveImage(raw).then((url) => {
       if (alive) setResolved(url);
@@ -282,7 +280,15 @@ function SafeImage(props: { src?: string; alt?: string }) {
   }, [raw, isDirect, onResolveImage]);
 
   if (!resolved) return null;
-  return <img src={resolved} alt={props.alt ?? ""} loading="lazy" />;
+  const remote = /^https?:/i.test(resolved);
+  return (
+    <img
+      src={resolved}
+      alt={props.alt ?? ""}
+      loading="lazy"
+      {...(remote ? { referrerPolicy: "no-referrer" as const } : {})}
+    />
+  );
 }
 
 function InlineCode(props: { className?: string; children?: ReactNode }) {
@@ -355,7 +361,7 @@ const REHYPE: Options["rehypePlugins"] = [
   rehypeRaw,
   rehypeProtectLocalLinks,
   [rehypeSanitize, SANITIZE_SCHEMA],
-  [rehypeKatex, { throwOnError: false, strict: false, errorColor: "inherit" }],
+  [rehypeKatex, { throwOnError: false, strict: false, errorColor: "inherit", trust: false }],
   [rehypeHighlight, { detect: false, ignoreMissing: true }],
 ];
 // 流式末尾活跃块跳过整段语法高亮，待该块闭合或回复完成瞬间自动切入完整高亮，大幅降低流式 CPU 占用。
@@ -363,11 +369,41 @@ const REHYPE_STREAMING_TAIL: Options["rehypePlugins"] = [
   rehypeRaw,
   rehypeProtectLocalLinks,
   [rehypeSanitize, SANITIZE_SCHEMA],
-  [rehypeKatex, { throwOnError: false, strict: false, errorColor: "inherit" }],
+  [rehypeKatex, { throwOnError: false, strict: false, errorColor: "inherit", trust: false }],
 ];
 
+/** 统计一行里真实的 `<details>` 开闭次数，跳过反引号行内代码。 */
+function scanDetailsDepth(line: string, depth: number): number {
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] === "`") {
+      let ticks = 1;
+      while (line[i + ticks] === "`") ticks += 1;
+      const end = line.indexOf("`".repeat(ticks), i + ticks);
+      if (end < 0) return depth;
+      i = end + ticks;
+      continue;
+    }
+    const rest = line.slice(i);
+    const open = /^<details(?=[\s>/])/i.exec(rest);
+    if (open) {
+      depth += 1;
+      i += open[0].length;
+      continue;
+    }
+    const close = /^<\/details>/i.exec(rest);
+    if (close) {
+      depth = Math.max(0, depth - 1);
+      i += close[0].length;
+      continue;
+    }
+    i += 1;
+  }
+  return depth;
+}
+
 /** 流式分块器：按顶层空行切分独立块（严格保护围栏代码块、`$$` 公式块与 `<details>` 折叠块），使已定稿块零重解析。 */
-function splitStreamingBlocks(source: string): string[] {
+export function splitStreamingBlocks(source: string): string[] {
   const lines = source.split("\n");
   const blocks: string[] = [];
   let buf: string[] = [];
@@ -392,8 +428,7 @@ function splitStreamingBlocks(source: string): string[] {
       buf.push(line);
       continue;
     }
-    if (/<details[\s>]/i.test(line)) detailsDepth += 1;
-    if (/<\/details>/i.test(line)) detailsDepth = Math.max(0, detailsDepth - 1);
+    detailsDepth = scanDetailsDepth(line, detailsDepth);
 
     if (!inMathBlock && detailsDepth === 0 && line.trim() === "") {
       if (buf.length > 0) {
@@ -431,8 +466,8 @@ export const Markdown = memo(function Markdown(props: {
   const { onOpenLink, onResolveImage, onCopy, streaming = false } = props;
   const source = useMemo(() => normalizeMathDelimiters(props.text), [props.text]);
   const blocks = useMemo(
-    () => (streaming && source.length > 320 ? splitStreamingBlocks(source) : null),
-    [streaming, source],
+    () => (source.length > 320 ? splitStreamingBlocks(source) : null),
+    [source],
   );
   const runtime = useMemo<MarkdownRuntime>(
     () => ({ streaming, onOpenLink, onResolveImage, onCopy }),
@@ -444,7 +479,11 @@ export const Markdown = memo(function Markdown(props: {
       <div className={streaming ? `${styles.md} ${styles.streaming}` : styles.md}>
         {blocks && blocks.length > 1 ? (
           blocks.map((block, idx) => (
-            <MarkdownBlock key={idx} source={block} light={idx === blocks.length - 1} />
+            <MarkdownBlock
+              key={idx}
+              source={block}
+              light={streaming && idx === blocks.length - 1}
+            />
           ))
         ) : (
           <MarkdownBlock source={source} light={streaming} />

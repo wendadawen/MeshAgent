@@ -32,9 +32,11 @@ fn fake_claude(on_resume: &str) -> (PathBuf, PathBuf) {
     let dir = std::env::temp_dir().join(format!("meshagent-resume-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("创建临时目录");
     let bin = dir.join("claude");
+    let log = dir.join("calls.log");
+    let log_str = log.display();
     let script = format!(
         r#"#!/bin/sh
-echo "$*" >> "$(dirname "$0")/calls.log"
+printf '%s\n' "$*" >> "{log_str}"
 case "$*" in *--resume*) {on_resume};; esac
 read line
 id=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
@@ -44,7 +46,7 @@ cat >/dev/null
     );
     std::fs::write(&bin, script).expect("写入伪 claude");
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("授予执行权限");
-    (bin, dir.join("calls.log"))
+    (bin, log)
 }
 
 fn state_with_bin(bin: PathBuf) -> (Arc<ClaudeState>, mpsc::UnboundedReceiver<DriverEvent>) {

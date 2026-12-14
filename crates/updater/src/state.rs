@@ -26,6 +26,16 @@ pub enum ConfigError {
     Storage(String),
 }
 
+impl ConfigError {
+    /// 将配置错误映射为宿主协议错误载荷（保持 `mesh-updater` 零内部依赖）。
+    pub fn into_coded<C, E>(self, invalid: C, storage: C, build: impl FnOnce(C, String) -> E) -> E {
+        match self {
+            Self::InvalidMirror(msg) => build(invalid, msg.to_owned()),
+            Self::Storage(msg) => build(storage, msg),
+        }
+    }
+}
+
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -65,6 +75,21 @@ impl<P> UpdaterCore<P> {
         next
     }
 
+    /// 统一发布错误状态并原样返回错误消息，供桌面端与移动端构造协议错误载荷。
+    pub fn publish_error<F>(&self, current: String, message: String, emit: F) -> String
+    where
+        F: FnOnce(UpdateBridgeEvent<'_>),
+    {
+        self.publish(
+            UpdateStateDto::Error {
+                current,
+                message: message.clone(),
+            },
+            emit,
+        );
+        message
+    }
+
     pub fn try_lock_operation(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
         self.operation.try_lock().ok()
     }
@@ -84,6 +109,11 @@ pub async fn load_config_in_dir(app_data_dir: Option<&Path>) -> UpdaterConfig {
         Some(dir) => load_config(&dir.join(CONFIG_FILE_NAME)).await,
         None => UpdaterConfig::default(),
     }
+}
+
+/// 读取应用数据目录中的更新配置快照 DTO（供桌面端与移动端命令直接返回）。
+pub async fn read_config_dto(app_data_dir: Option<&Path>) -> UpdaterConfigDto {
+    UpdaterConfigDto::from_config(&load_config_in_dir(app_data_dir).await)
 }
 
 /// 校验自定义镜像前缀并将更新配置原子落盘。
@@ -196,9 +226,14 @@ mod tests {
         .unwrap();
         assert_eq!(saved.custom_url, "https://mirror.example.com/");
         assert!(!saved.auto_check);
+        assert_eq!(read_config_dto(Some(&dir)).await, saved);
         assert_eq!(
-            UpdaterConfigDto::from_config(&load_config_in_dir(Some(&dir)).await),
-            saved
+            ConfigError::InvalidMirror("bad").into_coded("invalid", "storage", |c, m| (c, m)),
+            ("invalid", "bad".to_owned())
+        );
+        assert_eq!(
+            ConfigError::Storage("io".into()).into_coded("invalid", "storage", |c, m| (c, m)),
+            ("storage", "io".to_owned())
         );
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

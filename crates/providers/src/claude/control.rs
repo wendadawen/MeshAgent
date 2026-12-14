@@ -1,5 +1,6 @@
 //! Claude Code 双向控制协议（`control_request` / `control_response`）与输入编码。
 
+use crate::json_util::str_field;
 use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, ExternalMcpServer};
 use serde_json::{Value, json};
 
@@ -56,19 +57,17 @@ pub(crate) fn build_user_frame(input: &TurnInput) -> Value {
 
 /// 若反向 `can_use_tool` 属于 `AskUserQuestion`，提取提问文本与选项。
 pub(crate) fn parse_control_question(msg: &Value) -> Option<ParsedClaudeQuestion> {
-    if msg.get("type").and_then(Value::as_str) != Some("control_request") {
+    if str_field(msg, "type") != Some("control_request") {
         return None;
     }
-    let request_id = msg
-        .get("request_id")
-        .and_then(Value::as_str)
+    let request_id = str_field(msg, "request_id")
         .filter(|s| !s.is_empty())?
         .to_string();
     let req = msg.get("request")?;
-    if req.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
+    if str_field(req, "subtype") != Some("can_use_tool") {
         return None;
     }
-    let tool = req.get("tool_name").and_then(Value::as_str).unwrap_or("");
+    let tool = str_field(req, "tool_name").unwrap_or("");
     if tool != "AskUserQuestion" && tool != "AskQuestion" {
         return None;
     }
@@ -100,21 +99,17 @@ pub(crate) fn build_question_response(
 }
 
 pub(crate) fn parse_control_approval(msg: &Value) -> Option<ParsedClaudeApproval> {
-    if msg.get("type").and_then(Value::as_str) != Some("control_request") {
+    if str_field(msg, "type") != Some("control_request") {
         return None;
     }
-    let request_id = msg
-        .get("request_id")
-        .and_then(Value::as_str)
+    let request_id = str_field(msg, "request_id")
         .filter(|s| !s.is_empty())?
         .to_string();
     let req = msg.get("request")?;
-    if req.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
+    if str_field(req, "subtype") != Some("can_use_tool") {
         return None;
     }
-    let tool_name = req
-        .get("tool_name")
-        .and_then(Value::as_str)
+    let tool_name = str_field(req, "tool_name")
         .filter(|s| !s.is_empty())
         .unwrap_or("tool")
         .to_string();

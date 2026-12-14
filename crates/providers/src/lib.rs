@@ -14,6 +14,7 @@ pub mod auto_compact;
 mod claude;
 mod codex;
 mod cursor;
+mod json_util;
 mod mock;
 pub(crate) mod process;
 pub(crate) mod question;

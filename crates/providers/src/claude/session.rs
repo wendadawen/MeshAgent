@@ -186,6 +186,7 @@ impl DriverSession for ClaudeSession {
         if *sent != turn_gen || self.state.flags.current() != Some(turn_gen) {
             return Ok(());
         }
+        drop(sent);
         self.state.cancel_pending_requests(true).await;
         if let Some(ch) = self.state.channel.get_alive().await {
             let frame = build_control_request(

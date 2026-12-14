@@ -31,25 +31,35 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-    /// 退役事件在 LIMIT 前排除。未知或损坏行按原始序号推进游标并补足页长，防止同步误判到底。
+    /// 退役事件在 LIMIT 前排除；可选按 `event_types` 白名单精确过滤。未知或损坏行按原始序号推进游标并补足页长，防止同步误判到底。
     async fn event_page(
         &self,
         session_id: Option<&str>,
         mut start: i64,
         mut end: i64,
         backwards: bool,
+        event_types: Option<&[&str]>,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
+        if limit == 0 || event_types.is_some_and(<[&str]>::is_empty) {
+            return Ok(Vec::new());
+        }
         let scope = if session_id.is_some() {
             "AND session_id = ?"
         } else {
             ""
         };
+        let type_filter = match event_types {
+            Some(types) => {
+                let placeholders = vec!["?"; types.len()].join(", ");
+                format!("AND event_type IN ({placeholders})")
+            }
+            None => "AND event_type NOT IN ('session_cleared', 'native_agents_updated', 'child_archive_failed')".to_owned(),
+        };
         let order = if backwards { "DESC" } else { "ASC" };
         let sql = format!(
             "SELECT seq, ts, session_id, payload_json FROM events \
-             WHERE seq BETWEEN ? AND ? {scope} \
-             AND event_type NOT IN ('session_cleared', 'native_agents_updated', 'child_archive_failed') \
+             WHERE seq BETWEEN ? AND ? {scope} {type_filter} \
              ORDER BY seq {order} LIMIT ?"
         );
         let mut page = Vec::new();
@@ -58,6 +68,11 @@ impl SqliteStore {
             let mut query = sqlx::query_as::<_, EventRow>(&sql).bind(start).bind(end);
             if let Some(id) = session_id {
                 query = query.bind(id);
+            }
+            if let Some(types) = event_types {
+                for ty in types {
+                    query = query.bind(*ty);
+                }
             }
             let rows = query
                 .bind(remaining as i64)
@@ -77,6 +92,28 @@ impl SqliteStore {
             }
         }
         Ok(page)
+    }
+
+    async fn session_events_range(
+        &self,
+        session_id: &str,
+        start_seq: Option<u64>,
+        end_seq: Option<u64>,
+        event_types: Option<&[&str]>,
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        if limit == 0
+            || event_types.is_some_and(<[&str]>::is_empty)
+            || start_seq
+                .zip(end_seq)
+                .is_some_and(|(start, end)| start > end)
+        {
+            return Ok(Vec::new());
+        }
+        let start = as_i64(start_seq.unwrap_or(0), "start_seq")?;
+        let end = codec::opt_i64(end_seq, "end_seq")?.unwrap_or(i64::MAX);
+        self.event_page(Some(session_id), start, end, false, event_types, limit)
+            .await
     }
 
     /// 打开数据目录下的 `mesh.db`，核验 v4 版本或对空库原子建表，成功后开启 WAL 并收紧文件权限（`0o700`/`0o600`）。
@@ -374,7 +411,8 @@ impl Store for SqliteStore {
         let Some(start) = as_i64(since_seq, "since_seq")?.checked_add(1) else {
             return Ok(Vec::new());
         };
-        self.event_page(None, start, i64::MAX, false, limit).await
+        self.event_page(None, start, i64::MAX, false, None, limit)
+            .await
     }
 
     async fn list_recent_events(
@@ -386,7 +424,7 @@ impl Store for SqliteStore {
             Some(cursor) => as_i64(cursor, "before_seq")? - 1,
             None => i64::MAX,
         };
-        self.event_page(None, 0, end, true, limit).await
+        self.event_page(None, 0, end, true, None, limit).await
     }
 
     async fn list_session_events_before(
@@ -400,7 +438,7 @@ impl Store for SqliteStore {
             None => i64::MAX,
         };
         let mut page = self
-            .event_page(Some(session_id), 0, end, true, limit)
+            .event_page(Some(session_id), 0, end, true, None, limit)
             .await?;
         page.reverse();
         Ok(page)
@@ -413,16 +451,19 @@ impl Store for SqliteStore {
         end_seq: Option<u64>,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        if limit == 0
-            || start_seq
-                .zip(end_seq)
-                .is_some_and(|(start, end)| start > end)
-        {
-            return Ok(Vec::new());
-        }
-        let start = as_i64(start_seq.unwrap_or(0), "start_seq")?;
-        let end = codec::opt_i64(end_seq, "end_seq")?.unwrap_or(i64::MAX);
-        self.event_page(Some(session_id), start, end, false, limit)
+        self.session_events_range(session_id, start_seq, end_seq, None, limit)
+            .await
+    }
+
+    async fn list_session_events_range_by_types(
+        &self,
+        session_id: &str,
+        start_seq: Option<u64>,
+        end_seq: Option<u64>,
+        event_types: &[&str],
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        self.session_events_range(session_id, start_seq, end_seq, Some(event_types), limit)
             .await
     }
 

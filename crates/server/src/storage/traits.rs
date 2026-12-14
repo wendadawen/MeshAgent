@@ -192,6 +192,15 @@ pub trait Store: Send + Sync {
         end_seq: Option<u64>,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError>;
+    /// 按闭区间 `[start_seq, end_seq]` 及事件类型白名单升序分页查询单个会话的事件流（避免无关高频事件挤占页长上限）。
+    async fn list_session_events_range_by_types(
+        &self,
+        session_id: &str,
+        start_seq: Option<u64>,
+        end_seq: Option<u64>,
+        event_types: &[&str],
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError>;
     /// 获取当前最新事件序号（空库返回 0）。
     async fn latest_seq(&self) -> Result<u64, StoreError>;
     /// 查询单个会话用于全局统计与上下文曲线聚合的轻量事件（仅回合结束、上下文更新与切换事件）。

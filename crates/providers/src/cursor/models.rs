@@ -5,27 +5,7 @@ use mesh_protocol::ModelInfo;
 use crate::acp::AcpModel;
 use crate::process::strip_noise;
 
-const EFFORTS_ORDER: &[&str] = &[
-    "none",
-    "minimal",
-    "low",
-    "medium",
-    "high",
-    "extra-high",
-    "xhigh",
-    "max",
-];
-/// 按长度从长到短匹配后缀，避免 `-extra-high` 被误截成 `-high`。
-const EFFORT_SUFFIXES: &[&str] = &[
-    "extra-high",
-    "minimal",
-    "medium",
-    "xhigh",
-    "none",
-    "high",
-    "low",
-    "max",
-];
+use crate::acp::models::{sort_efforts, split_effort};
 
 /// 单遍解析 `agent models` 输出，聚合成模型族并同步保留原始模型清单（已统一剥离列表符号）。
 pub(crate) fn parse_models_output(raw: &str) -> (Vec<ModelInfo>, Vec<AcpModel>) {
@@ -83,9 +63,7 @@ pub(crate) fn parse_models_output(raw: &str) -> (Vec<ModelInfo>, Vec<AcpModel>) 
     let mut out: Vec<ModelInfo> = families
         .into_iter()
         .map(|mut acc| {
-            acc.info
-                .efforts
-                .sort_by_key(|e| EFFORTS_ORDER.iter().position(|x| x == e).unwrap_or(99));
+            sort_efforts(&mut acc.info.efforts);
             acc.info.default_effort = pick_default_effort(&acc.info.efforts);
             let toggleable = acc.has_thinking && acc.has_non_thinking;
             acc.info.supports_thinking = toggleable;
@@ -124,24 +102,14 @@ fn split_variant(id: &str) -> (String, Option<String>, bool, bool) {
         base = stripped;
         thinking = true;
     }
-    let mut effort = None;
-    for eff in EFFORT_SUFFIXES {
-        let suffix = format!("-{eff}");
-        if let Some(stripped) = base.strip_suffix(&suffix)
-            && !stripped.is_empty()
-        {
-            base = stripped;
-            effort = Some((*eff).to_string());
-            break;
-        }
-    }
+    let (mut base, effort) = split_effort(base);
     if let Some(stripped) = base.strip_suffix("-thinking")
         && !stripped.is_empty()
     {
         base = stripped;
         thinking = true;
     }
-    (base.to_string(), effort, fast, thinking)
+    (base.to_string(), effort.map(str::to_owned), fast, thinking)
 }
 
 fn clean_family_label(family: &str, raw_label: &str) -> String {

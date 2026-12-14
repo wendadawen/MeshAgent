@@ -45,22 +45,65 @@ function currentMermaidTheme(): "dark" | "neutral" {
   return document.documentElement.dataset.theme === "dark" ? "dark" : "neutral";
 }
 
+const SVG_DROP_TAGS = new Set(["script", "foreignobject", "iframe", "object", "embed"]);
+
+function sanitizeSvgTree(root: Element) {
+  const doomed: Element[] = [];
+  const nodes = [root, ...root.querySelectorAll("*")];
+  for (const el of nodes) {
+    if (SVG_DROP_TAGS.has(el.tagName.toLowerCase())) {
+      doomed.push(el);
+      continue;
+    }
+    for (const attr of [...el.attributes]) {
+      const name = attr.name.toLowerCase();
+      const compact = attr.value.replace(/[\u0000-\s]+/g, "");
+      if (name.startsWith("on") || /^javascript:/i.test(compact)) el.removeAttribute(attr.name);
+    }
+  }
+  for (const el of doomed) el.remove();
+}
+
 function mountSvg(container: HTMLDivElement, svgMarkup: string): boolean {
   const doc = new DOMParser().parseFromString(svgMarkup, "image/svg+xml");
   const svg = doc.documentElement;
   if (!svg || svg.nodeName.toLowerCase() !== "svg" || doc.querySelector("parsererror")) {
     return false;
   }
+  sanitizeSvgTree(svg);
   const imported = document.importNode(svg, true);
   container.replaceChildren(imported);
   return true;
+}
+
+function withTimeout<T>(task: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error("图表渲染超时")), ms);
+    task.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (err: unknown) => {
+        window.clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
 }
 
 /** 统一的复制 + 1600ms 成功回执 Hook（供代码块与 Mermaid 图表块共用）。 */
 export function useCopyFeedback(onCopy?: (text: string) => Promise<boolean>) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef(0);
-  useEffect(() => () => window.clearTimeout(timerRef.current), []);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      window.clearTimeout(timerRef.current);
+    };
+  }, []);
   const copy = (text: string) => {
     const task = onCopy
       ? onCopy(text)
@@ -69,7 +112,7 @@ export function useCopyFeedback(onCopy?: (text: string) => Promise<boolean>) {
           () => false,
         );
     void task?.then((ok) => {
-      if (!ok) return;
+      if (!ok || !mountedRef.current) return;
       setCopied(true);
       window.clearTimeout(timerRef.current);
       timerRef.current = window.setTimeout(() => setCopied(false), 1600);
@@ -131,7 +174,7 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
       sandbox.hidden = true;
       document.body.appendChild(sandbox);
       try {
-        const { svg } = await api.render(id, code, sandbox);
+        const { svg } = await withTimeout(api.render(id, code, sandbox), 8_000);
         if (cancelled) return;
         setSvgMarkup(svg);
         setStatus("ready");

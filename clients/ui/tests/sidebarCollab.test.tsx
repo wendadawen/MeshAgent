@@ -341,9 +341,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     // 3. 后台任务查询失败：保守弹出确认，不静默归档
     const failArch = view.getByTitle("探测失败会话").querySelector('button[title="归档"]');
     if (failArch) fireEvent.click(failArch);
-    await waitFor(() =>
-      expect(document.body.textContent).toContain("后台任务状态未核实"),
-    );
+    await waitFor(() => expect(document.body.textContent).toContain("后台任务状态未核实"));
     expect(archiveSpy).not.toHaveBeenCalled();
   });
 

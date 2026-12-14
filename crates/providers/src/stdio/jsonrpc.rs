@@ -5,19 +5,67 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::ProviderError;
 
 const INBOUND_CHANNEL_CAP: usize = 512;
 
-type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, ProviderError>>>>>;
+/// 只有收到结构合法的错误回执才能认定远端拒绝；本地超时、断链均不确定是否已执行。
+#[derive(Debug)]
+pub(crate) enum RpcFailure {
+    Local(ProviderError),
+    Remote(ProviderError),
+}
+
+impl From<RpcFailure> for ProviderError {
+    fn from(error: RpcFailure) -> Self {
+        match error {
+            RpcFailure::Local(err) | RpcFailure::Remote(err) => err,
+        }
+    }
+}
+
+type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, RpcFailure>>>>>;
+
+// 锁内只增删条目，不跨 await；调用方中止 future 也能同步清除等待项。
+struct PendingCall<'a> {
+    map: &'a PendingMap,
+    key: String,
+}
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+/// 入站泵持有客户端强引用，安装前握手被取消时须主动打破循环。
+pub(crate) struct ShutdownGuard(Option<Arc<JsonRpcClient>>);
+
+impl ShutdownGuard {
+    pub(crate) fn disarm(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        if let Some(rpc) = self.0.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move { rpc.shutdown().await });
+        }
+    }
+}
 
 /// 从远端收到的非响应入站消息。
 #[derive(Debug)]
@@ -76,9 +124,11 @@ impl JsonRpcClient {
             } else {
                 format!("底层常驻进程退出: {stderr}")
             };
-            let mut map = pending_loop.lock().await;
-            for (_, waiter) in map.drain() {
-                let _ = waiter.send(Err(ProviderError::Process(reason.clone())));
+            let map = std::mem::take(&mut *pending_loop.lock().unwrap_or_else(|e| e.into_inner()));
+            for (_, waiter) in map {
+                let _ = waiter.send(Err(RpcFailure::Local(ProviderError::Process(
+                    reason.clone(),
+                ))));
             }
             let _ = inbound_loop.send(RpcInbound::Closed { stderr }).await;
         });
@@ -102,15 +152,17 @@ impl JsonRpcClient {
         init_params: Value,
         timeout: Duration,
         spawn_pump: impl FnOnce(Arc<Self>, mpsc::Receiver<RpcInbound>),
-    ) -> Result<(Arc<Self>, Value), ProviderError> {
+    ) -> Result<(Arc<Self>, Value, ShutdownGuard), ProviderError> {
         let (channel, raw_rx) = NdjsonChannel::spawn(bin, args, cwd, env)?;
         let (rpc, inbound_rx) = Self::new(channel, raw_rx);
         let rpc = Arc::new(rpc);
+        let guard = ShutdownGuard(Some(Arc::clone(&rpc)));
         spawn_pump(Arc::clone(&rpc), inbound_rx);
         match rpc.call("initialize", init_params, Some(timeout)).await {
-            Ok(init) => Ok((rpc, init)),
+            Ok(init) => Ok((rpc, init, guard)),
             Err(err) => {
                 rpc.shutdown().await;
+                guard.disarm();
                 Err(err)
             }
         }
@@ -157,44 +209,45 @@ impl JsonRpcClient {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, ProviderError> {
-        let id_num = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let key = id_num.to_string();
+        self.call_detailed(method, params, timeout)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub(crate) async fn call_detailed(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, RpcFailure> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let pending = PendingCall {
+            map: &self.pending,
+            key: id.to_string(),
+        };
         let (tx, rx) = oneshot::channel();
         {
-            let mut guard = self.pending.lock().await;
+            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             if self.is_closed() {
-                return Err(ProviderError::Process("JSON-RPC 通道已关闭".into()));
+                return Err(RpcFailure::Local(ProviderError::Process(
+                    "JSON-RPC 通道已关闭".into(),
+                )));
             }
-            guard.insert(key.clone(), tx);
+            guard.insert(pending.key.clone(), tx);
         }
-
-        let frame = json!({
-            "jsonrpc": "2.0",
-            "id": id_num,
-            "method": method,
-            "params": params,
-        });
-        if let Err(err) = self.channel.send(&frame).await {
-            self.pending.lock().await.remove(&key);
-            return Err(err);
-        }
-
-        match timeout {
-            Some(limit) => match tokio::time::timeout(limit, rx).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(_)) => Err(ProviderError::Process("JSON-RPC 等待响应时通道断开".into())),
-                Err(_) => {
-                    self.pending.lock().await.remove(&key);
-                    Err(ProviderError::Process(format!(
-                        "JSON-RPC 调用 `{method}` 超时"
-                    )))
-                }
-            },
-            None => match rx.await {
-                Ok(result) => result,
-                Err(_) => Err(ProviderError::Process("JSON-RPC 等待响应时通道断开".into())),
-            },
-        }
+        let frame = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
+        self.channel.send(&frame).await.map_err(RpcFailure::Local)?;
+        let received = match timeout {
+            Some(limit) => tokio::time::timeout(limit, rx).await.map_err(|_| {
+                RpcFailure::Local(ProviderError::Process(format!(
+                    "JSON-RPC 调用 `{method}` 超时"
+                )))
+            })?,
+            None => rx.await,
+        };
+        received.map_err(|_| {
+            RpcFailure::Local(ProviderError::Process("JSON-RPC 等待响应时通道断开".into()))
+        })?
     }
 
     /// 发送单向 JSON-RPC 通知（无 `id`）。
@@ -285,7 +338,10 @@ async fn dispatch_frame(msg: Value, pending: &PendingMap, inbound_tx: &mpsc::Sen
         return;
     };
     let key = id_key(&resp_id);
-    let waiter = pending.lock().await.remove(&key);
+    let waiter = pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
     let Some(waiter) = waiter else {
         return;
     };
@@ -295,6 +351,13 @@ async fn dispatch_frame(msg: Value, pending: &PendingMap, inbound_tx: &mpsc::Sen
             ProviderError::Unsupported(detail)
         } else {
             ProviderError::Process(detail)
+        };
+        let failure = if err.get("code").and_then(Value::as_i64).is_some()
+            && err.get("message").and_then(Value::as_str).is_some()
+        {
+            RpcFailure::Remote(failure)
+        } else {
+            RpcFailure::Local(failure)
         };
         let _ = waiter.send(Err(failure));
     } else {
@@ -409,5 +472,74 @@ mod tests {
         let res = call_task.await.expect("join").expect("rpc result");
         assert_eq!(res["pong"], true);
         rpc.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dropped_call_and_local_timeout_do_not_leave_pending_entries() {
+        let (io, _peer) = tokio::io::duplex(1024);
+        let (r, w) = tokio::io::split(io);
+        let (ch, rx) = NdjsonChannel::from_streams(w, r);
+        let (rpc, _inbound) = JsonRpcClient::new(ch, rx);
+        {
+            let mut call = Box::pin(rpc.call("turn/steer", Value::Null, None));
+            tokio::select! { biased;
+                _ = &mut call => panic!("不应收到回包"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(rpc.pending.lock().unwrap().len(), 1);
+        }
+        assert!(rpc.pending.lock().unwrap().is_empty());
+        let result = rpc
+            .call_detailed("session/load", Value::Null, Some(Duration::ZERO))
+            .await;
+        assert!(matches!(result, Err(RpcFailure::Local(_))));
+        assert!(rpc.pending.lock().unwrap().is_empty());
+        assert!(!rpc.is_closed());
+    }
+
+    #[tokio::test]
+    async fn cancelled_handshake_closes_rpc_even_while_pump_owns_it() {
+        let (io, _peer) = tokio::io::duplex(1024);
+        let (r, w) = tokio::io::split(io);
+        let (ch, rx) = NdjsonChannel::from_streams(w, r);
+        let (rpc, mut inbound) = JsonRpcClient::new(ch, rx);
+        let rpc = Arc::new(rpc);
+        drop(ShutdownGuard(Some(Arc::clone(&rpc))));
+        let event = tokio::time::timeout(Duration::from_secs(1), inbound.recv())
+            .await
+            .unwrap();
+        assert!(matches!(event, Some(RpcInbound::Closed { .. })));
+        assert!(rpc.is_closed());
+    }
+
+    #[tokio::test]
+    async fn only_valid_error_responses_are_remote_rejections() {
+        let (io, peer) = tokio::io::duplex(1024);
+        let (r, w) = tokio::io::split(io);
+        let (ch, rx) = NdjsonChannel::from_streams(w, r);
+        let (rpc, _inbound) = JsonRpcClient::new(ch, rx);
+        let mut peer = BufReader::new(peer);
+        for (error, remote) in [
+            (json!({"code":-32000, "message":"session not found"}), true),
+            (json!({"message":"缺少错误码"}), false),
+        ] {
+            let server = async {
+                let mut line = String::new();
+                peer.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let res = json!({"id":req["id"], "error":error});
+                peer.get_mut()
+                    .write_all(format!("{res}\n").as_bytes())
+                    .await
+                    .unwrap();
+            };
+            let call =
+                rpc.call_detailed("thread/resume", Value::Null, Some(Duration::from_secs(1)));
+            let (result, ()) =
+                tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(call, server) })
+                    .await
+                    .unwrap();
+            assert_eq!(matches!(result.unwrap_err(), RpcFailure::Remote(_)), remote);
+        }
     }
 }

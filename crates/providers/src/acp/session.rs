@@ -155,13 +155,14 @@ impl DriverSession for AcpSession {
             thinking,
             context_tier: context_tier.map(str::to_string),
         };
+        let mut desired = self.state.desired_model.lock().await;
         if !self.state.flags.is_active()
             && let Some(live) = self.state.conn.get_alive().await
         {
             // 先完成远端模型确认，成功后再提交本地目标，避免单次切模型失败毒化后续全部轮次。
             self.state.sync_model_to(&live, &next).await?;
         }
-        *self.state.desired_model.lock().await = next;
+        *desired = next;
         Ok(())
     }
 

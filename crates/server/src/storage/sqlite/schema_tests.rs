@@ -407,3 +407,41 @@ async fn opening_existing_v4_db_cleans_dead_index_and_legacy_links_level_without
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn rejects_v4_db_missing_required_columns_without_modification() -> Result<(), StoreError> {
+    let dir = TempDir::new("v4-missing-col")?;
+    let missing_col_sessions = "CREATE TABLE sessions (\
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, provider TEXT NOT NULL, \
+        model TEXT NOT NULL, cwd TEXT NOT NULL, permission TEXT NOT NULL, \
+        status TEXT NOT NULL, external_id TEXT, parent_id TEXT, \
+        archived INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, context_used INTEGER, \
+        context_limit INTEGER NOT NULL DEFAULT 0, \
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
+        effort TEXT, fast INTEGER NOT NULL DEFAULT 0, thinking INTEGER NOT NULL DEFAULT 0, \
+        context_tier TEXT, agent_profiles_json TEXT)";
+    let mut stmts: Vec<&str> = SCHEMA
+        .iter()
+        .map(|s| {
+            if s.starts_with("CREATE TABLE sessions ") {
+                missing_col_sessions
+            } else {
+                *s
+            }
+        })
+        .collect();
+    stmts.push("PRAGMA user_version = 4");
+    let before = seed_raw_db(&dir.0, false, &stmts).await?;
+    let err = match SqliteStore::open(&dir.0).await {
+        Ok(_) => return Err(StoreError::Init("缺列 v4 库不应成功打开".into())),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(&err, StoreError::Init(msg) if msg.contains("auto_continue_paused") && msg.contains("目录")),
+        "缺列报错应明确指出表与列名并提示目录: {err}"
+    );
+    let after =
+        std::fs::read(dir.0.join("mesh.db")).map_err(|e| StoreError::Query(e.to_string()))?;
+    assert_eq!(before, after, "缺列拒绝后不得改写数据库文件");
+    Ok(())
+}

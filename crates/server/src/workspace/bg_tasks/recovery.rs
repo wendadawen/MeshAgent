@@ -12,7 +12,6 @@ use tokio::sync::watch;
 
 use crate::workspace::bg_tasks::BackgroundTaskManager;
 use crate::workspace::bg_tasks::clock::now_ms;
-use crate::workspace::bg_tasks::proc;
 use crate::workspace::bg_tasks::store::{
     PersistedTask, SNAPSHOT_VERSION, SessionSnapshot, is_valid_session_id,
 };
@@ -185,9 +184,10 @@ async fn reap_verified_commands(records: &[PersistedTask]) -> HashSet<String> {
         let (Some(pid), Some(start)) = (rec.pid, rec.pid_start.as_deref()) else {
             continue;
         };
-        if proc::is_same_group(pid, start).await {
+        if mesh_execution::is_same_group(pid, start).await
+            && mesh_execution::kill_group(pid, mesh_execution::ProcessSignal::Kill).is_ok()
+        {
             tracing::info!(pid, task_id = %rec.id, "Hub 重启后回收身份一致的残留后台进程组");
-            proc::kill_group(Some(pid)).await;
             reaped.insert(rec.id.clone());
         }
     }

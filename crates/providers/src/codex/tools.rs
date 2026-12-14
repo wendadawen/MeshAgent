@@ -5,6 +5,7 @@
 //! - `fileChange` 通过 `changes[].path` 与 `changes[].diff` 描述改动文件与补丁；
 //! - `mcpToolCall` 输出字段在 `result.content[].text` / `result.structuredContent` / `error.message`。
 
+use crate::json_util::{join_content_text, str_field, text_part};
 use serde_json::Value;
 
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
@@ -14,12 +15,8 @@ pub(crate) fn map_tool_started(params: &Value) -> Vec<DriverEvent> {
     let Some(item) = params.get("item") else {
         return Vec::new();
     };
-    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-    let call_id = item
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("item")
-        .to_string();
+    let kind = str_field(item, "type").unwrap_or("");
+    let call_id = str_field(item, "id").unwrap_or("item").to_string();
     let (name, summary) = match kind {
         "commandExecution" => (
             "shell",
@@ -41,22 +38,15 @@ pub(crate) fn map_tool_completed(params: &Value) -> Vec<DriverEvent> {
     let Some(item) = params.get("item") else {
         return Vec::new();
     };
-    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+    let kind = str_field(item, "type").unwrap_or("");
     if !matches!(
         kind,
         "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch"
     ) {
         return Vec::new();
     }
-    let call_id = item
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("item")
-        .to_string();
-    let status = item
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("completed");
+    let call_id = str_field(item, "id").unwrap_or("item").to_string();
+    let status = str_field(item, "status").unwrap_or("completed");
     let ok = !matches!(status, "failed" | "declined" | "error" | "cancelled")
         && item.get("exitCode").and_then(Value::as_i64).unwrap_or(0) == 0;
 
@@ -109,7 +99,7 @@ fn web_search_summary(item: &Value) -> Option<String> {
         return Some(q);
     }
     let action = item.get("action")?;
-    match action.get("type").and_then(Value::as_str).unwrap_or("") {
+    match str_field(action, "type").unwrap_or("") {
         "search" => {
             if let Some(q) = trimmed_str(action, "query") {
                 return Some(q);
@@ -164,7 +154,7 @@ fn web_search_output(item: &Value) -> Option<String> {
         }
     }
     let action = item.get("action")?;
-    match action.get("type").and_then(Value::as_str).unwrap_or("") {
+    match str_field(action, "type").unwrap_or("") {
         "openPage" => trimmed_str(action, "url").map(|u| format!("打开网页: {u}")),
         "findInPage" => match (trimmed_str(action, "pattern"), trimmed_str(action, "url")) {
             (Some(p), Some(u)) => Some(format!("页内查找「{p}」@ {u}")),
@@ -195,9 +185,7 @@ fn file_change_summary(item: &Value) -> Option<String> {
     let changes = item.get("changes").and_then(Value::as_array)?;
     let mut paths: Vec<&str> = Vec::new();
     for ch in changes {
-        if let Some(p) = ch
-            .get("path")
-            .and_then(Value::as_str)
+        if let Some(p) = str_field(ch, "path")
             .map(str::trim)
             .filter(|s| !s.is_empty())
             && !paths.contains(&p)
@@ -237,20 +225,10 @@ fn file_change_output(item: &Value) -> Option<String> {
 
 fn mcp_tool_output(item: &Value) -> Option<String> {
     if let Some(result) = item.get("result") {
-        if let Some(content) = result.get("content").and_then(Value::as_array) {
-            let parts: Vec<&str> = content
-                .iter()
-                .filter_map(|c| {
-                    c.get("text")
-                        .and_then(Value::as_str)
-                        .or_else(|| c.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-                .collect();
-            if !parts.is_empty() {
-                return Some(parts.join("\n"));
-            }
+        if let Some(content) = result.get("content").and_then(Value::as_array)
+            && let Some(text) = join_content_text(content.iter().filter_map(text_part))
+        {
+            return Some(text);
         }
         if let Some(structured) = result.get("structuredContent")
             && !structured.is_null()

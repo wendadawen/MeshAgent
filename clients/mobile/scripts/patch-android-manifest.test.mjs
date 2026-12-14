@@ -48,6 +48,7 @@ test("patchMainActivityKt 注入安全区、返回键、通知 Intent 缓冲与�
   assert.match(once, /ApkUpdater\(this, webView\)/);
   assert.match(once, /MeshAndroidHost/);
   assert.match(once, /host\.startNetworkMonitor\(\)/);
+  assert.match(once, /meshHost\?\.abortAllSaveFiles\(\)/);
   assert.match(once, /meshHost\?\.destroy\(\)/);
   assert.match(once, /KeepAliveService\.refreshNotification/);
   assert.match(once, /mesh-host-resume/);
@@ -135,21 +136,36 @@ test("Android 原生保活、剪贴板与恢复安装源码满足关键不变量
   assert.match(keepAlive, /postDelayed\(pendingNetworkResume/);
   assert.match(keepAlive, /mesh-host-resume/);
   assert.match(keepAlive, /WeakReference<WebView>/);
-  assert.match(keepAlive, /networkMonitor\?\.unregister\(\)/);
+  assert.match(keepAlive, /internal object DefaultNetworkMonitor/);
+  assert.match(keepAlive, /private var refCount = 0/);
+  assert.match(keepAlive, /DefaultNetworkMonitor\.acquire\(this\)/);
+  assert.match(keepAlive, /DefaultNetworkMonitor\.release\(\)/);
 
   const hostBridge = readAndroidSrc("AndroidHostBridge.kt");
   assert.doesNotMatch(hostBridge, /fun updateKeepAlive\(/);
+  assert.doesNotMatch(hostBridge, /@Synchronized\s+fun (beginSaveFile|writeSaveFileChunk|finishSaveFile|abortSaveFile)/);
+  assert.match(hostBridge, /private val savesLock = Any\(\)/);
+  assert.match(hostBridge, /val ioLock: Any = Any\(\)/);
+  assert.match(hostBridge, /fun abortAllSaveFiles\(\)/);
+  assert.match(hostBridge, /parsed\.userInfo != null/);
+  assert.match(hostBridge, /scheme != "https" && scheme != "http"/);
+  assert.match(hostBridge, /SAFE_MIME_REGEX/);
+  assert.match(hostBridge, /offsetByCodePoints/);
+  assert.match(hostBridge, /createNewFile\(\)/);
   assert.match(hostBridge, /fun startNetworkMonitor\(\)/);
   assert.match(hostBridge, /KeepAliveService\.bindWebView\(webView\)/);
   assert.match(hostBridge, /KeepAliveService\.unbindWebView\(webView\)/);
-  assert.match(hostBridge, /networkMonitor\.register\(\)/);
-  assert.match(hostBridge, /networkMonitor\.unregister\(\)/);
+  assert.match(hostBridge, /DefaultNetworkMonitor\.acquire\(activity\)/);
+  assert.match(hostBridge, /DefaultNetworkMonitor\.release\(\)/);
   assert.match(hostBridge, /Looper\.myLooper\(\) == Looper\.getMainLooper\(\)/);
   assert.match(hostBridge, /activity\.runOnUiThread/);
   assert.match(hostBridge, /CountDownLatch\(1\)/);
   assert.match(hostBridge, /latch\.await\(COPY_TIMEOUT_MS, TimeUnit\.MILLISECONDS\)/);
 
   const apkUpdater = readAndroidSrc("ApkUpdater.kt");
+  assert.match(apkUpdater, /endsWith\("\.apk"\)/);
+  const unknownSourcesBlock = apkUpdater.slice(apkUpdater.indexOf("private fun openUnknownSourcesSettings()"));
+  assert.match(unknownSourcesBlock, /activity\.isFinishing \|\| activity\.isDestroyed/);
   assert.match(apkUpdater, /private val webView: WebView/);
   assert.match(apkUpdater, /Executors\.newSingleThreadExecutor/);
   assert.match(apkUpdater, /worker\.execute/);

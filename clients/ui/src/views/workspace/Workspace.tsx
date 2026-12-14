@@ -83,10 +83,13 @@ const Panel = memo(
       let alive = true;
       let inFlight = false;
       let pendingFollow: string | null | undefined;
+      const expectedHub = hubId;
+      const hubOk = () => alive && useMesh.getState().hubId === expectedHub;
 
       const syncFromHub = async (followId: string | null) => {
+        if (!hubOk()) return;
         if (inFlight) {
-          pendingFollow = followId;
+          if (followId !== null || pendingFollow === undefined) pendingFollow = followId;
           return;
         }
         inFlight = true;
@@ -113,7 +116,7 @@ const Panel = memo(
             port = info.port;
             targets = info.targets;
           }
-          if (!alive) return;
+          if (!hubOk()) return;
           knownPortRef.current = port;
           const viewingWeb = panelRef.current.tabs.some((t) => t.id === panelRef.current.tab);
           syncWebTabs(session.id, port, targets, viewingWeb ? followId : null, syncGen);
@@ -121,7 +124,7 @@ const Panel = memo(
           // 瞬态刷新失败不打断用户当前页面
         } finally {
           inFlight = false;
-          if (pendingFollow !== undefined && alive) {
+          if (pendingFollow !== undefined && hubOk()) {
             const nextFollow = pendingFollow;
             pendingFollow = undefined;
             void syncFromHub(nextFollow);
@@ -138,7 +141,7 @@ const Panel = memo(
         alive = false;
         off();
       };
-    }, [rootOwnerId, session.id]);
+    }, [rootOwnerId, session.id, hubId]);
 
     const handleCloseTab = (item: PanelTabItem) => {
       if (item.cdpPort) knownPortRef.current = item.cdpPort;
@@ -297,7 +300,7 @@ const Panel = memo(
             {dynamic ? (
               <WebTab key={session.id} session={session} tab={dynamic} />
             ) : tab === "git" ? (
-              <GitTab key={session.id} session={session} />
+              <GitTab key={`${hubId ?? ""}\0${session.id}`} session={session} />
             ) : tab === "tasks" ? (
               <TasksTab key={session.id} session={session} />
             ) : (

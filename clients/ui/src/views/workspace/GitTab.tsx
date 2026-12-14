@@ -1,6 +1,6 @@
 // 工作区「Git」标签页（只读增强）：本地/远程分支筛选、未提交改动直看 Diff、提交搜索、拓扑提交图与按文件查看单次提交 Diff。
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DiffLines } from "../../components/DiffLines";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Tag } from "../../components/controls";
@@ -16,49 +16,14 @@ import {
   loadGitGraph,
   type GitGraphResult,
 } from "../../state/workspace";
+import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { toast, useMesh } from "../../state/store";
 import { useNow } from "../hooks";
 import { FilterInput } from "./FilterInput";
-import { filterDiffByFile, layoutGitGraph, type GraphRow } from "./gitGraph";
+import { filterDiffByFile, layoutGitGraph } from "./gitGraph";
+import { CommitRail } from "./gitRail";
 export { filterDiffByFile };
 import styles from "./GitTab.module.css";
-
-// 连线用行高归一化坐标，节点用外层画布的实际半径。触屏行增高时圆点不会变成椭圆。
-const laneX = (lane: number) => 6 + lane * 12;
-
-const CommitRail = memo(function CommitRail({ row }: { row: GraphRow }) {
-  const width = row.columns * 12;
-  const x = laneX(row.lane);
-  const merge = row.commit.parents.length > 1;
-  return (
-    <svg className={styles.graphSvg} width={width} height="100%" aria-hidden="true">
-      <svg viewBox={`0 0 ${width} 24`} preserveAspectRatio="none">
-        {row.edges.map(({ from, to, color, part }, i) => {
-          const a = laneX(from);
-          const b = laneX(to);
-          const start = part === "out" ? 12 : 0;
-          const end = part === "in" ? 12 : 24;
-          const d =
-            a === b
-              ? `M${a} ${start}V${end}`
-              : part === "in"
-                ? `M${a} 0 Q${a} 12 ${b} 12`
-                : `M${a} 12 Q${b} 12 ${b} 24`;
-          return <path key={i} d={d} data-track={color} vectorEffect="non-scaling-stroke" />;
-        })}
-      </svg>
-      <g data-track={row.color}>
-        <circle
-          cx={x}
-          cy="50%"
-          r={merge ? 4.5 : 4}
-          className={merge ? styles.merge : styles.node}
-        />
-        {merge ? <circle cx={x} cy="50%" r={1.9} fill="currentColor" /> : null}
-      </g>
-    </svg>
-  );
-});
 
 function branchTrackMeta(b: { ahead: number; behind: number }): string | undefined {
   const track = [b.ahead > 0 ? `↑${b.ahead}` : "", b.behind > 0 ? `↓${b.behind}` : ""]
@@ -111,6 +76,8 @@ export function GitTab(props: { session: Session }) {
 
   const reload = useCallback(
     async (branchVal: string, queryVal: string, limitVal: number) => {
+      if (useMesh.getState().connection.state !== "connected") return;
+      const epoch = currentHubEpoch();
       const seq = (graphReqRef.current += 1);
       setLoading(true);
       try {
@@ -120,9 +87,10 @@ export function GitTab(props: { session: Session }) {
           branchVal || null,
           queryVal.trim() || null,
         );
-        if (mountedRef.current && graphReqRef.current === seq) setGraph(data);
+        if (mountedRef.current && graphReqRef.current === seq && isHubEpoch(epoch)) setGraph(data);
       } catch (err) {
-        if (mountedRef.current && graphReqRef.current === seq) reportError(err);
+        if (mountedRef.current && graphReqRef.current === seq && isHubEpoch(epoch))
+          reportError(err);
       } finally {
         if (mountedRef.current && graphReqRef.current === seq) setLoading(false);
       }
@@ -133,9 +101,11 @@ export function GitTab(props: { session: Session }) {
   useEffect(() => {
     const justDisconnected = prevConnectedRef.current && !connected;
     prevConnectedRef.current = connected;
-    if (justDisconnected) {
-      graphReqRef.current += 1;
-      setLoading(false);
+    if (!connected) {
+      if (justDisconnected) {
+        graphReqRef.current += 1;
+        setLoading(false);
+      }
       return;
     }
     const timer = window.setTimeout(

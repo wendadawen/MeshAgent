@@ -351,7 +351,7 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     const frame1 = view.container.querySelector("iframe");
     expect(frame1?.getAttribute("title")).toBe("docs/report.html");
     expect(frame1?.getAttribute("srcdoc")).toBeNull();
-    expect(frame1?.getAttribute("sandbox")).toBe("allow-scripts allow-downloads");
+    expect(frame1?.getAttribute("sandbox")).toBe("allow-scripts");
     expect(createUrl).toHaveBeenCalledTimes(1);
     const blob1 = createUrl.mock.calls[0]?.[0] as Blob;
     expect(blob1.type).toBe("text/html;charset=utf-8");
@@ -366,7 +366,7 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     await waitFor(() => {
       const frame = view.container.querySelector("iframe");
       expect(frame?.getAttribute("src")).toBe("blob:html-preview-2");
-      expect(frame?.getAttribute("sandbox")).toBe("allow-scripts allow-downloads");
+      expect(frame?.getAttribute("sandbox")).toBe("allow-scripts");
     });
 
     // 内容更新：释放旧 URL 并生成新 URL

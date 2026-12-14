@@ -53,16 +53,13 @@ pub(crate) fn validate_and_normalize_mcp(
             "外部 MCP 启动命令不能包含空字节或换行符",
         ));
     }
-    let mut args = Vec::with_capacity(server.args.len());
-    for arg in server.args {
-        if arg.contains('\0') {
-            return Err(ErrorPayload::new(
-                ErrorCode::InvalidInput,
-                "外部 MCP 启动参数不能包含空字节",
-            ));
-        }
-        args.push(arg);
+    if server.args.iter().any(|arg| arg.contains('\0')) {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "外部 MCP 启动参数不能包含空字节",
+        ));
     }
+    let mut seen = std::collections::HashSet::with_capacity(server.env.len());
     let mut env = Vec::with_capacity(server.env.len());
     for (k, v) in server.env {
         let key = k.trim();
@@ -87,12 +84,23 @@ pub(crate) fn validate_and_normalize_mcp(
                 format!("外部 MCP 环境变量值不能包含空字节: {key}"),
             ));
         }
+        let canonical = if cfg!(windows) {
+            key.to_ascii_uppercase()
+        } else {
+            key.to_owned()
+        };
+        if !seen.insert(canonical) {
+            return Err(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                format!("外部 MCP 环境变量名重复: {key}"),
+            ));
+        }
         env.push((key.to_owned(), v));
     }
     Ok(ExternalMcpServer {
         name: name.to_owned(),
         command: command.to_owned(),
-        args,
+        args: server.args,
         env,
     })
 }
@@ -151,5 +159,17 @@ mod tests {
         }
         assert!(validate_and_normalize_mcp(server("my_mcp")).is_ok());
         assert!(validate_and_normalize_mcp(server("browser")).is_ok());
+    }
+
+    #[test]
+    fn rejects_duplicate_normalized_env_keys() {
+        for (second, invalid) in [(" KEY ", true), ("Key", cfg!(windows))] {
+            let mut mcp = server("test");
+            mcp.env = vec![("KEY".into(), "1".into()), (second.into(), "2".into())];
+            assert_eq!(
+                validate_and_normalize_mcp(mcp).err().map(|err| err.code),
+                invalid.then_some(ErrorCode::InvalidInput)
+            );
+        }
     }
 }

@@ -210,7 +210,7 @@ pub(super) async fn cdp_close_tab(port: u16, target_id: &str) -> Result<(), Work
     let safe_id = validate_target_id(target_id)?;
     let path = format!("/json/close/{safe_id}");
     let (status, _) = cdp_http_request("GET", port, &path, HTTP_TIMEOUT).await?;
-    if status >= 400 {
+    if !(200..300).contains(&status) {
         return Err(WorkspaceError::Io(format!(
             "关闭浏览器标签页失败（HTTP {status}）"
         )));
@@ -322,6 +322,24 @@ fn find_chrome_binary() -> Option<PathBuf> {
             return Some(cached);
         }
     }
+    #[cfg(windows)]
+    for base in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+    {
+        for suffix in [
+            "Google/Chrome/Application/chrome.exe",
+            "Microsoft/Edge/Application/msedge.exe",
+            "Chromium/Application/chrome.exe",
+            "Chromium/Application/chromium.exe",
+        ] {
+            let path = base.join(suffix);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
     let candidates: &[&str] = &[
         #[cfg(target_os = "macos")]
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -346,9 +364,15 @@ fn find_chrome_binary() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    if let Ok(path_var) = std::env::var("PATH") {
+    if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             for name in [
+                #[cfg(windows)]
+                "chrome.exe",
+                #[cfg(windows)]
+                "msedge.exe",
+                #[cfg(windows)]
+                "chromium.exe",
                 "google-chrome",
                 "google-chrome-stable",
                 "chromium",

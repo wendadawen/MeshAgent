@@ -23,6 +23,7 @@ pub use mirror::{
 };
 pub use state::{
     ConfigError, UpdateBridgeEvent, UpdaterCore, apply_config_in_dir, load_config_in_dir,
+    read_config_dto,
 };
 
 /// 官方 Release 更新签名公钥（与 `clients/desktop/src-tauri/tauri.conf.json` 保持完全一致）。

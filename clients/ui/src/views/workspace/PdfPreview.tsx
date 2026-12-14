@@ -52,7 +52,8 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
     setError(null);
     let task: ReturnType<typeof getDocument>;
     try {
-      task = getDocument({
+      // 变量承接参数，避免 pdf.js 类型未声明 isEvalSupported 时被多余属性检查拒绝。
+      const source = {
         data: base64ToBytes(props.base64),
         cMapUrl: resourceUrl("cmaps"),
         cMapPacked: true,
@@ -60,7 +61,9 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
         wasmUrl: resourceUrl("wasm"),
         iccUrl: resourceUrl("iccs"),
         enableXfa: false,
-      });
+        isEvalSupported: false,
+      };
+      task = getDocument(source);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       return;
@@ -98,10 +101,14 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
     let renderTask: RenderTask | undefined;
     setError(null);
     void (async () => {
+      let pdfPage: Awaited<ReturnType<PDFDocumentProxy["getPage"]>> | undefined;
       try {
-        const pdfPage = await pdf.getPage(page);
+        pdfPage = await pdf.getPage(page);
         if (disposed) return;
         const natural = pdfPage.getViewport({ scale: 1 });
+        if (!(natural.width > 0) || !(natural.height > 0)) {
+          throw new Error("PDF 页面尺寸无效");
+        }
         const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
         const scale = Math.min(
           (width * dpr * zoom) / (natural.width * 100),
@@ -125,11 +132,12 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
         context.drawImage(offscreen, 0, 0);
         canvas.style.setProperty("--pdf-width", `${zoom}%`);
         setRendered({ pdf, page, width, zoom });
-        pdfPage.cleanup();
       } catch (err) {
         if (!disposed) {
           setError(err instanceof Error ? err.message : String(err));
         }
+      } finally {
+        pdfPage?.cleanup();
       }
     })();
     return () => {

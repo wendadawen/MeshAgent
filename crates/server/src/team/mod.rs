@@ -7,7 +7,7 @@ mod events;
 mod schema;
 mod tools;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,7 +58,32 @@ pub struct TeamCoordinator {
     escalation_timeout: Duration,
     /// 仅记录已成功唤醒或正在尝试唤醒父会话的提问键，防止父轮次结束后重复唤醒同一待决提问。
     notified_questions: Mutex<HashSet<QuestionKey>>,
+    /// 记录按父会话维度正在创建/首轮派发中的 `child_id`，与活跃运行子会话去重合并后防止并发 spawn 击穿上限。
+    inflight_spawns: StdMutex<HashMap<String, HashSet<String>>>,
     shutdown: Arc<Notify>,
+}
+
+/// 在途子会话派发槽位守卫：离开作用域自动释放占位，确保成功或失败都不会泄漏名额。
+pub(super) struct SpawnReservation {
+    coord: Arc<TeamCoordinator>,
+    parent_id: String,
+    child_id: String,
+}
+
+impl Drop for SpawnReservation {
+    fn drop(&mut self) {
+        let mut guard = self
+            .coord
+            .inflight_spawns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = guard.get_mut(&self.parent_id) {
+            set.remove(&self.child_id);
+            if set.is_empty() {
+                guard.remove(&self.parent_id);
+            }
+        }
+    }
 }
 
 impl TeamCoordinator {
@@ -116,6 +141,7 @@ impl TeamCoordinator {
             delegation_refresh: Mutex::new(initial_enabled),
             escalation_timeout,
             notified_questions: Mutex::new(HashSet::new()),
+            inflight_spawns: StdMutex::new(HashMap::new()),
             shutdown: Arc::new(Notify::new()),
         });
 
@@ -299,6 +325,46 @@ impl TeamCoordinator {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .revoke_all();
+    }
+
+    /// 为并发 `mesh_team_spawn_child` 预留运行槽位（按运行中子会话与在途 spawn 去重并集计数，防止并发击穿并发上限）。
+    pub(super) async fn reserve_spawn_slot(
+        self: &Arc<Self>,
+        parent_id: &str,
+        child_id: &str,
+    ) -> Result<SpawnReservation, String> {
+        let running = self
+            .sessions
+            .running_child_ids(parent_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        let mut inflight = self
+            .inflight_spawns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = inflight.entry(parent_id.to_owned()).or_default();
+        let active_count = entry
+            .iter()
+            .map(String::as_str)
+            .chain(running.iter().map(String::as_str))
+            .collect::<HashSet<_>>()
+            .len();
+        if active_count >= SessionManager::MAX_RUNNING_CHILDREN {
+            if entry.is_empty() {
+                inflight.remove(parent_id);
+            }
+            return Err(format!(
+                "父会话同时运行的子会话已达上限 {}，请等待部分子会话完成后再创建",
+                SessionManager::MAX_RUNNING_CHILDREN
+            ));
+        }
+        entry.insert(child_id.to_owned());
+        drop(inflight);
+        Ok(SpawnReservation {
+            coord: Arc::clone(self),
+            parent_id: parent_id.to_owned(),
+            child_id: child_id.to_owned(),
+        })
     }
 
     pub(super) async fn clear_notified_for_child(&self, child_id: &str) {

@@ -45,6 +45,8 @@ pub(super) struct CollabDispatch {
 pub(super) struct CollabFinish<'a> {
     pub parent_id: &'a str,
     pub force_handled: bool,
+    /// 保留兼容启动失败收尾构造；仅当 `TurnFinished` 成功落盘后才以真实 `envelope.seq` 回写终态。
+    #[allow(dead_code)]
     pub fallback_end_seq: Option<u64>,
 }
 
@@ -162,21 +164,18 @@ pub(super) async fn publish_turn_finished(
     };
     let session_id = finished.session.id.as_str();
     let guard = engine.publish_lock.lock().await;
-    let appended = engine
+    // 必须先确保 `TurnFinished` 落盘成功，再回写协作轮次终态并广播；
+    // 避免事件落盘失败时静默写入未广播的 `Done` 轮次导致父会话永久丢失唤醒。
+    let envelope = engine
         .store
         .append_event(Some(session_id), event)
         .await
-        .map_err(engine::map_store);
+        .map_err(engine::map_store)?;
     let mut finalized_turn = None;
     if let Some(meta) = collab {
-        let end_seq = appended
-            .as_ref()
-            .ok()
-            .map(|env| env.seq)
-            .or(meta.fallback_end_seq);
         let end = TurnEnd {
             status,
-            end_seq,
+            end_seq: Some(envelope.seq),
             err_detail: err_detail.as_deref(),
             child_archived: finished.session.archived,
             force_handled: meta.force_handled,
@@ -194,7 +193,6 @@ pub(super) async fn publish_turn_finished(
             }
         }
     }
-    let envelope = appended?;
     let _ = engine.events.send(envelope.clone());
     if let Some(turn) = finalized_turn
         && let Err(err) = publish_collab_turn_locked(engine, &guard, turn).await
@@ -404,6 +402,12 @@ impl SessionManager {
                 "模型 {}:{} 未获全局派工授权或当前不可用",
                 child_snapshot.provider.as_str(),
                 child_snapshot.model
+            )));
+        }
+        if self.running_child_ids(parent_id).await?.len() >= Self::MAX_RUNNING_CHILDREN {
+            return Err(SessionError::InvalidInput(format!(
+                "父会话同时运行的子会话已达上限 {}，请等待部分子会话完成后再派发",
+                Self::MAX_RUNNING_CHILDREN
             )));
         }
         let dispatch = self

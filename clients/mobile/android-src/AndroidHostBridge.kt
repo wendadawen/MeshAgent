@@ -26,6 +26,7 @@ import androidx.core.content.ContextCompat
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -44,7 +45,9 @@ class AndroidHostBridge(
         private const val REQ_CAMERA = 4101
         private const val REQ_NOTIFICATIONS = 4102
         private const val MAX_SAVE_CHUNK_CHARS = 512 * 1024
+        private const val MAX_PENDING_SAVES = 8
         private const val COPY_TIMEOUT_MS = 500L
+        private val SAFE_MIME_REGEX = Regex("^[a-z0-9.+-]+/[a-z0-9.+-]+$")
     }
 
     private class PendingSave(
@@ -52,27 +55,34 @@ class AndroidHostBridge(
         val stream: OutputStream,
         val uri: Uri?,
         val file: File?,
+        val ioLock: Any = Any(),
+        var closed: Boolean = false,
     )
 
+    // 锁序约定：savesLock 仅短暂保护 map 与世代号，严禁在持有 entry.ioLock 时反取 savesLock。
+    private val savesLock = Any()
+    private val publishLock = Any()
+    private var savesGeneration = 0L
     private val pendingSaves = mutableMapOf<String, PendingSave>()
-    private val networkMonitor = DefaultNetworkMonitor(activity) {
-        KeepAliveService.notifyNetworkChanged()
-    }
+    private val networkMonitorHeld = AtomicBoolean(false)
 
-    /** 绑定当前 WebView 并启动默认网络切换监听，确保未启动前台保活时前后台切网也能立即唤醒重连。 */
+    /** 绑定当前 WebView 并获取进程级单实例网络切换监听。 */
     fun startNetworkMonitor() {
         KeepAliveService.bindWebView(webView)
-        networkMonitor.register()
+        if (networkMonitorHeld.compareAndSet(false, true)) {
+            DefaultNetworkMonitor.acquire(activity)
+        }
     }
 
     /** Android 13+ 启动时按需申请一次通知权限，避免 Agent 审批/完工通知被系统静默拦截。 */
     fun ensureNotificationPermission() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (activity.isFinishing || activity.isDestroyed) return
         val granted = ContextCompat.checkSelfPermission(
             activity,
             Manifest.permission.POST_NOTIFICATIONS,
         ) == PackageManager.PERMISSION_GRANTED
-        if (!granted) {
+        if (!granted && !activity.isFinishing && !activity.isDestroyed) {
             ActivityCompat.requestPermissions(
                 activity,
                 arrayOf(Manifest.permission.POST_NOTIFICATIONS),
@@ -91,7 +101,9 @@ class AndroidHostBridge(
             notifyCameraResult(true)
             return
         }
+        if (activity.isFinishing || activity.isDestroyed) return
         activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
             ActivityCompat.requestPermissions(
                 activity,
                 arrayOf(Manifest.permission.CAMERA),
@@ -136,6 +148,7 @@ class AndroidHostBridge(
     @JavascriptInterface
     fun requestIgnoreBatteryOptimizations(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        if (activity.isFinishing || activity.isDestroyed) return false
         val direct = Intent(
             Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
             Uri.parse("package:${activity.packageName}"),
@@ -146,6 +159,7 @@ class AndroidHostBridge(
             activity.startActivity(direct)
             true
         } catch (_: Exception) {
+            if (activity.isFinishing || activity.isDestroyed) return false
             try {
                 val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -161,11 +175,20 @@ class AndroidHostBridge(
     @JavascriptInterface
     fun openExternal(url: String?): Boolean {
         val clean = url?.trim().orEmpty()
-        val lower = clean.lowercase()
+        val lower = clean.lowercase(Locale.ROOT)
         if (!(lower.startsWith("https://") || lower.startsWith("http://"))) return false
         if (clean.any { it.isISOControl() }) return false
         val parsed = Uri.parse(clean)
-        if (parsed.host.isNullOrBlank()) return false
+        val scheme = parsed.scheme?.lowercase(Locale.ROOT)
+        if (scheme != "https" && scheme != "http") return false
+        if (parsed.userInfo != null
+            || !parsed.encodedUserInfo.isNullOrEmpty()
+            || parsed.authority?.contains('@') == true
+            || parsed.host.isNullOrBlank()
+        ) {
+            return false
+        }
+        if (activity.isFinishing || activity.isDestroyed) return false
         return try {
             val intent = Intent(Intent.ACTION_VIEW, parsed).apply {
                 addCategory(Intent.CATEGORY_BROWSABLE)
@@ -236,18 +259,24 @@ class AndroidHostBridge(
     }
 
     @JavascriptInterface
-    @Synchronized
     fun beginSaveFile(rawName: String?, rawMime: String?): String {
-        if (pendingSaves.size >= 8) return "err:同时进行的下载任务过多，请稍后重试"
+        val epoch = synchronized(savesLock) {
+            if (pendingSaves.size >= MAX_PENDING_SAVES) {
+                return "err:同时进行的下载任务过多，请稍后重试"
+            }
+            savesGeneration
+        }
         val safeName = sanitizeFileName(rawName)
-        // Android 10+ MediaStore 拒绝带 `;charset=...` 参数的 MIME 类型，必须先剥离参数只保留主/子类型。
-        val baseMime = rawMime?.substringBefore(';')?.trim().orEmpty()
-        val safeMime = baseMime.takeIf { it != "application/octet-stream" && it.contains("/") && !it.any { ch -> ch.isISOControl() } }
-            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(safeName.substringAfterLast('.', "").lowercase())
+        // Android 10+ MediaStore 拒绝带 `;charset=...` 参数的 MIME 类型，剥离参数并严格校验主/子类型。
+        val baseMime = rawMime?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val safeMime = baseMime
+            .takeIf { it != "application/octet-stream" && SAFE_MIME_REGEX.matches(it) }
+            ?: MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(safeName.substringAfterLast('.', "").lowercase(Locale.ROOT))
             ?: "application/octet-stream"
         return try {
             val token = UUID.randomUUID().toString()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val entry = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val resolver = activity.contentResolver
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, safeName)
@@ -267,7 +296,7 @@ class AndroidHostBridge(
                     resolver.delete(uri, null, null)
                     return "err:无法写入目标文件"
                 }
-                pendingSaves[token] = PendingSave(safeName, stream, uri, null)
+                PendingSave(safeName, stream, uri, null)
             } else {
                 val dir = activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                     ?: activity.filesDir
@@ -279,7 +308,21 @@ class AndroidHostBridge(
                     part.delete()
                     throw e
                 }
-                pendingSaves[token] = PendingSave(safeName, stream, null, part)
+                PendingSave(safeName, stream, null, part)
+            }
+            val rejectReason = synchronized(savesLock) {
+                when {
+                    savesGeneration != epoch -> "err:页面已重载，下载任务已取消"
+                    pendingSaves.size >= MAX_PENDING_SAVES -> "err:同时进行的下载任务过多，请稍后重试"
+                    else -> {
+                        pendingSaves[token] = entry
+                        null
+                    }
+                }
+            }
+            if (rejectReason != null) {
+                cleanupPendingSave(entry)
+                return rejectReason
             }
             "ok:$token"
         } catch (e: Exception) {
@@ -288,52 +331,71 @@ class AndroidHostBridge(
     }
 
     @JavascriptInterface
-    @Synchronized
     fun writeSaveFileChunk(token: String?, base64Chunk: String?): String {
         val key = token?.trim().orEmpty()
-        val entry = pendingSaves[key] ?: return "下载会话不存在或已结束"
+        val entry = synchronized(savesLock) { pendingSaves[key] } ?: return "下载会话不存在或已结束"
         val payload = base64Chunk.orEmpty()
         if (payload.isEmpty()) return ""
         if (payload.length > MAX_SAVE_CHUNK_CHARS) {
             abortSaveFile(key)
             return "下载分片超过大小上限"
         }
-        return try {
-            entry.stream.write(Base64.decode(payload, Base64.DEFAULT))
-            ""
+        val decoded = try {
+            Base64.decode(payload, Base64.DEFAULT)
         } catch (e: Exception) {
             abortSaveFile(key)
-            "写入文件失败：${e.message ?: "未知错误"}"
+            return "写入文件失败：${e.message ?: "未知错误"}"
         }
+        var writeError: String? = null
+        try {
+            synchronized(entry.ioLock) {
+                if (entry.closed) return "下载会话不存在或已结束"
+                entry.stream.write(decoded)
+            }
+        } catch (e: Exception) {
+            writeError = "写入文件失败：${e.message ?: "未知错误"}"
+        }
+        if (writeError != null) {
+            abortSaveFile(key)
+            return writeError
+        }
+        return ""
     }
 
     @JavascriptInterface
-    @Synchronized
     fun finishSaveFile(token: String?): String {
         val key = token?.trim().orEmpty()
-        val entry = pendingSaves.remove(key) ?: return "err:下载会话不存在或已结束"
-        return try {
-            entry.stream.flush()
-            entry.stream.close()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && entry.uri != null) {
-                val doneValues = ContentValues().apply {
-                    put(MediaStore.Downloads.IS_PENDING, 0)
+        val entry = synchronized(savesLock) { pendingSaves.remove(key) }
+            ?: return "err:下载会话不存在或已结束"
+        synchronized(entry.ioLock) {
+            if (entry.closed) return "err:下载会话不存在或已结束"
+            entry.closed = true
+            return try {
+                entry.stream.flush()
+                entry.stream.close()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && entry.uri != null) {
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    if (activity.contentResolver.update(entry.uri, doneValues, null, null) != 1) {
+                        throw java.io.IOException("无法发布下载文件")
+                    }
+                    val actualName = queryDisplayName(entry.uri) ?: entry.displayName
+                    "ok:$actualName"
+                } else if (entry.file != null) {
+                    val target = publishLocalFileNoOverwrite(
+                        entry.file,
+                        entry.file.parentFile ?: activity.filesDir,
+                        entry.displayName,
+                    )
+                    "ok:${target.name}"
+                } else {
+                    "ok:${entry.displayName}"
                 }
-                if (activity.contentResolver.update(entry.uri, doneValues, null, null) != 1) {
-                    throw java.io.IOException("无法发布下载文件")
-                }
-                val actualName = queryDisplayName(entry.uri) ?: entry.displayName
-                return "ok:$actualName"
+            } catch (e: Exception) {
+                cleanupPendingSaveLocked(entry)
+                "err:完成文件保存失败：${e.message ?: "未知错误"}"
             }
-            if (entry.file != null) {
-                val target = uniqueLocalFile(entry.file.parentFile ?: activity.filesDir, entry.displayName)
-                if (!entry.file.renameTo(target)) throw java.io.IOException("无法发布下载文件")
-                return "ok:${target.name}"
-            }
-            "ok:${entry.displayName}"
-        } catch (e: Exception) {
-            cleanupPendingSave(entry)
-            "err:完成文件保存失败：${e.message ?: "未知错误"}"
         }
     }
 
@@ -354,24 +416,41 @@ class AndroidHostBridge(
     }
 
     @JavascriptInterface
-    @Synchronized
     fun abortSaveFile(token: String?) {
         val key = token?.trim().orEmpty()
-        val entry = pendingSaves.remove(key) ?: return
+        val entry = synchronized(savesLock) { pendingSaves.remove(key) } ?: return
         cleanupPendingSave(entry)
     }
 
-    @Synchronized
-    fun destroy() {
-        networkMonitor.unregister()
-        KeepAliveService.unbindWebView(webView)
-        val keys = pendingSaves.keys.toList()
-        for (key in keys) {
-            pendingSaves.remove(key)?.let { cleanupPendingSave(it) }
+    /** 取消并清理全部未完成下载（递增世代号防在途创建竞态，用于 WebView 刷新、重建或销毁）。 */
+    @JavascriptInterface
+    fun abortAllSaveFiles() {
+        val drained = synchronized(savesLock) {
+            savesGeneration += 1
+            pendingSaves.values.toList().also { pendingSaves.clear() }
+        }
+        for (entry in drained) {
+            cleanupPendingSave(entry)
         }
     }
 
+    fun destroy() {
+        if (networkMonitorHeld.compareAndSet(true, false)) {
+            DefaultNetworkMonitor.release()
+        }
+        KeepAliveService.unbindWebView(webView)
+        abortAllSaveFiles()
+    }
+
     private fun cleanupPendingSave(entry: PendingSave) {
+        synchronized(entry.ioLock) {
+            if (entry.closed) return
+            entry.closed = true
+            cleanupPendingSaveLocked(entry)
+        }
+    }
+
+    private fun cleanupPendingSaveLocked(entry: PendingSave) {
         try {
             entry.stream.close()
         } catch (_: Exception) {
@@ -390,6 +469,13 @@ class AndroidHostBridge(
         }
     }
 
+    private fun takeCodePoints(text: String, maxCodePoints: Int): String {
+        if (maxCodePoints <= 0 || text.isEmpty()) return ""
+        val count = text.codePointCount(0, text.length)
+        if (count <= maxCodePoints) return text
+        return text.substring(0, text.offsetByCodePoints(0, maxCodePoints))
+    }
+
     private fun sanitizeFileName(raw: String?): String {
         val base = raw
             ?.replace('\\', '/')
@@ -401,29 +487,38 @@ class AndroidHostBridge(
                 if (ch.isISOControl() || ch in "/\\:*?\"<>|") continue
                 append(ch)
             }
-        }.trimStart('.', ' ').trim()
+        }.trim { it == '.' || it.isWhitespace() }
         if (cleaned.isEmpty()) return "download"
-        if (cleaned.length <= 120) return cleaned
+        if (cleaned.codePointCount(0, cleaned.length) <= 120) return cleaned
         val dot = cleaned.lastIndexOf('.')
         if (dot in 1 until cleaned.length - 1) {
-            val ext = cleaned.substring(dot).take(16)
-            val stem = cleaned.substring(0, dot).take((120 - ext.length).coerceAtLeast(1))
+            val ext = takeCodePoints(cleaned.substring(dot), 16)
+            val extCp = ext.codePointCount(0, ext.length)
+            val stem = takeCodePoints(cleaned.substring(0, dot), (120 - extCp).coerceAtLeast(1))
             return "$stem$ext"
         }
-        return cleaned.take(120)
+        return takeCodePoints(cleaned, 120)
     }
 
-    private fun uniqueLocalFile(dir: File, name: String): File {
-        var candidate = File(dir, name)
-        if (!candidate.exists()) return candidate
+    private fun publishLocalFileNoOverwrite(part: File, dir: File, name: String): File {
         val dot = name.lastIndexOf('.')
         val stem = if (dot > 0) name.substring(0, dot) else name
         val ext = if (dot > 0) name.substring(dot) else ""
-        for (i in 1..999) {
-            candidate = File(dir, "$stem ($i)$ext")
-            if (!candidate.exists()) return candidate
+        synchronized(publishLock) {
+            for (i in 0..999) {
+                val target = File(dir, if (i == 0) name else "$stem ($i)$ext")
+                // createNewFile 对应 O_CREAT | O_EXCL，原子抢占新文件名避免覆盖已有文件。
+                if (!target.createNewFile()) continue
+                if (part.renameTo(target)) return target
+                target.delete()
+                throw java.io.IOException("无法发布下载文件")
+            }
+            val fallback = File(dir, "${stem}_${System.currentTimeMillis()}$ext")
+            if (!fallback.createNewFile()) throw java.io.IOException("同名文件过多")
+            if (part.renameTo(fallback)) return fallback
+            fallback.delete()
+            throw java.io.IOException("无法发布下载文件")
         }
-        return File(dir, "${stem}_${System.currentTimeMillis()}$ext")
     }
 
     fun onRequestPermissionsResult(requestCode: Int, grantResults: IntArray) {

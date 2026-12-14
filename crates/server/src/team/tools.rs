@@ -1,9 +1,10 @@
 //! 内置协作 MCP 工具业务执行分派（Schema 与白名单见 `schema.rs`）。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 
-use mesh_protocol::{CollabTurnStatus, ProviderKind, Session};
+use mesh_protocol::{CollabTurnStatus, ModelInfo, ProviderKind, Session};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -45,13 +46,21 @@ pub(super) async fn call_tool(
     serde_json::to_string_pretty(&result).map_err(|err| err.to_string())
 }
 
-async fn handle_list_models(coord: &Arc<TeamCoordinator>) -> Result<Value, String> {
+/// 查询当前全局授权并可用的厂商模型表，并按结果同步协调器的授权标志。
+async fn authorized_models(
+    coord: &Arc<TeamCoordinator>,
+) -> Result<BTreeMap<ProviderKind, Vec<ModelInfo>>, String> {
     let allowed = coord
         .sessions
         .delegated_models()
         .await
         .map_err(|err| err.to_string())?;
     coord.sync_delegation_flag(!allowed.is_empty());
+    Ok(allowed)
+}
+
+async fn handle_list_models(coord: &Arc<TeamCoordinator>) -> Result<Value, String> {
+    let allowed = authorized_models(coord).await?;
     if allowed.is_empty() {
         return Err("未开启全局协作派工授权，禁止调度子会话".into());
     }
@@ -79,12 +88,7 @@ async fn handle_list_children(
     coord: &Arc<TeamCoordinator>,
     parent: &Session,
 ) -> Result<Value, String> {
-    let allowed = coord
-        .sessions
-        .delegated_models()
-        .await
-        .map_err(|err| err.to_string())?;
-    coord.sync_delegation_flag(!allowed.is_empty());
+    let allowed = authorized_models(coord).await?;
     let children = coord
         .sessions
         .list_collab_children(&parent.id)
@@ -173,12 +177,7 @@ async fn handle_spawn_child(
     let model = required_str(args, "model")?;
     let task = required_str(args, "task")?;
 
-    let allowed = coord
-        .sessions
-        .delegated_models()
-        .await
-        .map_err(|err| err.to_string())?;
-    coord.sync_delegation_flag(!allowed.is_empty());
+    let allowed = authorized_models(coord).await?;
     let model_info = allowed
         .get(&provider)
         .and_then(|list| list.iter().find(|m| m.id == model))
@@ -193,12 +192,22 @@ async fn handle_spawn_child(
 
     let cwd = match optional_str(args, "cwd") {
         Some(dir) => {
-            coord
+            let candidate = Path::new(dir);
+            let resolved = if candidate.is_relative() {
+                if let Some(parent_cwd) = parent.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Path::new(parent_cwd).join(candidate)
+                } else {
+                    return Err("无项目父会话不能使用相对工作目录，请传入绝对路径".into());
+                }
+            } else {
+                candidate.to_path_buf()
+            };
+            let canonical = coord
                 .sessions
-                .validate_project_dir(dir)
+                .validate_project_dir(&resolved.to_string_lossy())
                 .await
                 .map_err(|err| err.to_string())?;
-            Some(dir.to_owned())
+            Some(canonical)
         }
         None => parent.cwd.clone(),
     };
@@ -218,6 +227,7 @@ async fn handle_spawn_child(
         .unwrap_or_else(|| default_child_title(task));
 
     let child_id = Uuid::new_v4().to_string();
+    let _spawn_slot = coord.reserve_spawn_slot(&parent.id, &child_id).await?;
     let child = coord
         .sessions
         .create_child_session(CreateChildParams {

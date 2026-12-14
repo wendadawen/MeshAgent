@@ -103,27 +103,31 @@ describe("工作区套件、提问卡片与服务日志", () => {
     await findByText("已停止");
   });
 
-  it("主会话汇总子任务，重名任务的停止与日志精确路由；进程树未展开时不扫描",async()=>{
-    const session=useMesh.getState().sessions[0]!;
-    const child={...session,id:"child",title:"独立子会话",parent_id:session.id};
-    useMesh.setState({sessions:[session,child]});
-    const tree=vi.spyOn(workspace,"listSessionProcessTree");
-    const logs=vi.spyOn(workspace,"readBgTaskLog");
-    const stop=vi.spyOn(workspace,"stopBgTask");
+  it("主会话汇总子任务，重名任务的停止与日志精确路由；进程树未展开时不扫描", async () => {
+    const session = useMesh.getState().sessions[0]!;
+    const child = { ...session, id: "child", title: "独立子会话", parent_id: session.id };
+    useMesh.setState({ sessions: [session, child] });
+    const tree = vi.spyOn(workspace, "listSessionProcessTree");
+    const logs = vi.spyOn(workspace, "readBgTaskLog");
+    const stop = vi.spyOn(workspace, "stopBgTask");
     try {
-      const view=render(<TasksTab session={session}/>);
-      const owner=(await view.findAllByText("独立子会话"))[0];
-      const row=owner?.parentElement?.parentElement;
+      const view = render(<TasksTab session={session} />);
+      const owner = (await view.findAllByText("独立子会话"))[0];
+      const row = owner?.parentElement?.parentElement;
       if (!row) throw new Error("任务缺少来源");
       expect(tree).not.toHaveBeenCalled();
       fireEvent.click(within(row).getByText("日志"));
-      await waitFor(()=>expect(logs).toHaveBeenCalledWith("child","bg-demo01"));
+      await waitFor(() => expect(logs).toHaveBeenCalledWith("child", "bg-demo01"));
       fireEvent.click(within(row).getByText("停止"));
       fireEvent.click(within(row).getByText("确认停止"));
-      await waitFor(()=>expect(stop).toHaveBeenCalledExactlyOnceWith("child","bg-demo01"));
+      await waitFor(() => expect(stop).toHaveBeenCalledExactlyOnceWith("child", "bg-demo01"));
       await view.findByText("已停止");
       expect(view.getByText("运行中")).toBeTruthy();
-    } finally {tree.mockRestore();logs.mockRestore();stop.mockRestore();}
+    } finally {
+      tree.mockRestore();
+      logs.mockRestore();
+      stop.mockRestore();
+    }
   });
 
   it("Workspace 单层顶栏：仅点击 + 新建网页标签、支持地址栏导航，关闭最后网页标签彻底消失并切回文件页不重生", async () => {
@@ -194,9 +198,9 @@ describe("工作区套件、提问卡片与服务日志", () => {
     await waitFor(() => {
       expect(useMesh.getState().panels[session.id]?.tabs).toEqual([]);
     });
-    expect(
-      invokeSpy.mock.calls.filter(([, cmd]) => cmd.type === "web_browser_ensure").length,
-    ).toBe(ensureBeforeClose);
+    expect(invokeSpy.mock.calls.filter(([, cmd]) => cmd.type === "web_browser_ensure").length).toBe(
+      ensureBeforeClose,
+    );
   });
 
   it("Workspace 顶栏按根会话隔离网页标签：切换顶层会话互不串台且同步 Agent 新开页面", async () => {
@@ -260,7 +264,9 @@ describe("工作区套件、提问卡片与服务日志", () => {
     try {
       const view = render(<UsagePage />);
       await view.findByText("正在读取各 Agent 官方额度…");
-      expect((view.getByRole("button", { name: "刷新中…" }) as HTMLButtonElement).disabled).toBe(true);
+      expect((view.getByRole("button", { name: "刷新中…" }) as HTMLButtonElement).disabled).toBe(
+        true,
+      );
 
       await waitFor(() => expect(release).not.toBeNull());
       await act(async () => {
@@ -276,7 +282,9 @@ describe("工作区套件、提问卡片与服务日志", () => {
 
       fireEvent.click(refreshBtn);
       await waitFor(() => {
-        expect((view.getByRole("button", { name: "刷新中…" }) as HTMLButtonElement).disabled).toBe(true);
+        expect((view.getByRole("button", { name: "刷新中…" }) as HTMLButtonElement).disabled).toBe(
+          true,
+        );
         expect(release).not.toBeNull();
       });
       await act(async () => {
@@ -284,7 +292,9 @@ describe("工作区套件、提问卡片与服务日志", () => {
         release = null;
       });
       await waitFor(() =>
-        expect((view.getByRole("button", { name: "刷新" }) as HTMLButtonElement).disabled).toBe(false),
+        expect((view.getByRole("button", { name: "刷新" }) as HTMLButtonElement).disabled).toBe(
+          false,
+        ),
       );
 
       const commandTypes = invokeSpy.mock.calls.map((c) => c[1].type);

@@ -1,10 +1,13 @@
 use crate::gateway::router;
+use async_trait::async_trait;
 use mesh_protocol::{
-    Command, ErrorCode, ExternalMcpServer, PermissionMode, ProviderKind, RpcResult,
+    CollabTurn, Command, ErrorCode, Event, EventEnvelope, ExternalMcpServer, PermissionMode,
+    ProviderKind, RpcResult, Session, TurnKind,
 };
+use tokio::sync::Barrier;
 
 use super::*;
-use crate::storage::SqliteStore;
+use crate::storage::{AgentProfile, SqliteStore};
 
 async fn setup() -> Result<(AuthService, Arc<dyn Store>, PathBuf), String> {
     let dir = std::env::temp_dir().join(format!("mesh-auth-{}", Uuid::new_v4()));
@@ -307,6 +310,17 @@ async fn revoked_link_cannot_restore_even_when_parent_is_already_active() -> Res
                 .await
                 .map_err(|e| e.to_string())?;
         }
+        state
+            .store
+            .append_event(
+                Some(&child),
+                Event::TurnStarted {
+                    turn_id: format!("t-{parent}"),
+                    kind: TurnKind::Chat,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
         let restore = Command::ArchiveSession {
             session_id: parent.into(),
             archived: false,
@@ -341,5 +355,183 @@ async fn revoked_link_cannot_restore_even_when_parent_is_already_active() -> Res
                 .archived
         );
     }
+    Ok(())
+}
+
+async fn pair_device(auth: &AuthService, name: &str) -> LinkInfo {
+    let (code, _) = auth.create_pairing_code("Hub", &[], None).await.unwrap();
+    auth.redeem_pairing_code("local", &code, name)
+        .await
+        .unwrap()
+        .0
+}
+
+async fn evict_epoch(auth: &AuthService, id: &str) -> u64 {
+    let mut guard = auth.links_cache.write().await;
+    guard.1.remove(id);
+    guard.0
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn link_cache_epoch_blocks_stale_backfill_across_revoke_and_rename() {
+    let dir = std::env::temp_dir().join(format!("mesh-auth-toctou-{}", Uuid::new_v4()));
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&dir).await.unwrap());
+    let auth = Arc::new(AuthService::open(store, &dir).await.unwrap());
+    let admin = pair_device(&auth, "主端").await;
+    let victim = pair_device(&auth, "待撤端").await;
+
+    // 1. 读未命中后、写回前发生 revoke_link：旧代次回填必须被拒绝。
+    let stale_epoch = evict_epoch(&auth, &victim.id).await;
+    assert!(auth.revoke_link(&admin.id, &victim.id).await.unwrap());
+    auth.cache_link_if_epoch(&victim.id, &victim, stale_epoch)
+        .await;
+    assert!(matches!(
+        auth.link(&victim.id).await,
+        Err(AuthError::Unauthorized)
+    ));
+
+    // 2. 读未命中后、写回前发生 rename_link：旧名称不得覆盖新名称。
+    let rename_epoch = evict_epoch(&auth, &admin.id).await;
+    assert_eq!(
+        auth.rename_link(&admin.id, "主端新名").await.unwrap().name,
+        "主端新名"
+    );
+    auth.cache_link_if_epoch(&admin.id, &admin, rename_epoch)
+        .await;
+    assert_eq!(auth.link(&admin.id).await.unwrap().name, "主端新名");
+
+    // 3. 多轮并发竞态：多路 link() 与 revoke_link() 并发撞击，撤销后绝不被回填污染。
+    for round in 0..12 {
+        let temp = pair_device(&auth, &format!("并发端-{round}")).await;
+        let _ = evict_epoch(&auth, &temp.id).await;
+        let bar = Arc::new(Barrier::new(7));
+        let mut tasks = Vec::with_capacity(6);
+        for _ in 0..6 {
+            let (a, b, id) = (Arc::clone(&auth), Arc::clone(&bar), temp.id.clone());
+            tasks.push(tokio::spawn(async move {
+                b.wait().await;
+                let _ = a.link(&id).await;
+            }));
+        }
+        let (a, aid, tid) = (Arc::clone(&auth), admin.id.clone(), temp.id.clone());
+        let rev = tokio::spawn(async move {
+            bar.wait().await;
+            a.revoke_link(&aid, &tid).await
+        });
+        for h in tasks {
+            h.await.unwrap();
+        }
+        assert!(rev.await.unwrap().unwrap());
+        assert!(matches!(
+            auth.link(&temp.id).await,
+            Err(AuthError::Unauthorized)
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct FailTouchStore(Arc<SqliteStore>);
+
+macro_rules! impl_fail_touch_store {
+    ($(async fn $name:ident(&self $(, $arg:ident: $ty:ty)*) -> Result<$ret:ty, StoreError>;)*) => {
+        #[async_trait]
+        impl Store for FailTouchStore {
+            async fn get_meta(&self, k: &str) -> Result<Option<String>, StoreError> {
+                self.0.get_meta(k).await
+            }
+            async fn set_meta(&self, k: &str, v: &str) -> Result<(), StoreError> {
+                self.0.set_meta(k, v).await
+            }
+            async fn set_meta_batch(&self, p: &[(&str, &str)]) -> Result<(), StoreError> {
+                self.0.set_meta_batch(p).await
+            }
+            async fn save_link(&self, l: &StoredLink) -> Result<(), StoreError> {
+                self.0.save_link(l).await
+            }
+            async fn get_link(&self, id: &str) -> Result<Option<LinkInfo>, StoreError> {
+                self.0.get_link(id).await
+            }
+            async fn find_link_by_token_hash(&self, h: &str) -> Result<Option<StoredLink>, StoreError> {
+                self.0.find_link_by_token_hash(h).await
+            }
+            async fn list_links(&self) -> Result<Vec<LinkInfo>, StoreError> {
+                self.0.list_links().await
+            }
+            async fn touch_link(&self, _: &str, _: i64) -> Result<(), StoreError> {
+                Err(StoreError::Query("模拟磁盘短暂写锁失败".into()))
+            }
+            async fn rename_link(&self, id: &str, n: &str) -> Result<bool, StoreError> {
+                self.0.rename_link(id, n).await
+            }
+            async fn delete_link(&self, id: &str) -> Result<bool, StoreError> {
+                self.0.delete_link(id).await
+            }
+            $(
+                async fn $name(&self $(, $arg: $ty)*) -> Result<$ret, StoreError> {
+                    $(let _ = $arg;)*
+                    Err(StoreError::Query("测试桩未调用".into()))
+                }
+            )*
+        }
+    };
+}
+
+impl_fail_touch_store! {
+    async fn save_session(&self, a: &Session) -> Result<(), StoreError>;
+    async fn get_agent_profiles(&self, a: &str) -> Result<Vec<AgentProfile>, StoreError>;
+    async fn save_session_switch_events(&self, a: &Session, b: &[AgentProfile], c: Vec<Event>) -> Result<Vec<EventEnvelope>, StoreError>;
+    async fn save_session_events_and_resume(&self, a: &Session, b: Vec<Event>, c: bool) -> Result<Vec<EventEnvelope>, StoreError>;
+    async fn get_session(&self, a: &str) -> Result<Option<Session>, StoreError>;
+    async fn list_sessions(&self, a: bool, b: Option<&str>) -> Result<Vec<Session>, StoreError>;
+    async fn reset_busy_sessions(&self, a: i64) -> Result<Vec<String>, StoreError>;
+    async fn list_child_sessions(&self, a: &str, b: bool) -> Result<Vec<Session>, StoreError>;
+    async fn is_auto_continue_paused(&self, a: &str) -> Result<bool, StoreError>;
+    async fn set_auto_continue_paused(&self, a: &str, b: bool) -> Result<bool, StoreError>;
+    async fn try_pause_auto_continue(&self, a: &str) -> Result<bool, StoreError>;
+    async fn upsert_collab_turn(&self, a: &CollabTurn) -> Result<CollabTurn, StoreError>;
+    async fn get_collab_turn(&self, a: &str, b: &str, c: Option<&str>) -> Result<Option<CollabTurn>, StoreError>;
+    async fn next_collab_round(&self, a: &str, b: &str, c: &str) -> Result<Option<u32>, StoreError>;
+    async fn list_collab_turns(&self, a: &str, b: Option<&str>, c: bool) -> Result<Vec<CollabTurn>, StoreError>;
+    async fn mark_collab_turns_handled(&self, a: &str, b: &[String], c: i64) -> Result<Vec<CollabTurn>, StoreError>;
+    async fn close_and_handle_parent_collab_turns(&self, a: &str, b: i64) -> Result<(), StoreError>;
+    async fn append_event(&self, a: Option<&str>, b: Event) -> Result<EventEnvelope, StoreError>;
+    async fn list_events_since(&self, a: u64, b: u32) -> Result<Vec<EventEnvelope>, StoreError>;
+    async fn list_recent_events(&self, a: Option<u64>, b: u32) -> Result<Vec<EventEnvelope>, StoreError>;
+    async fn list_session_events_before(&self, a: &str, b: Option<u64>, c: u32) -> Result<Vec<EventEnvelope>, StoreError>;
+    async fn list_session_events_range(&self, a: &str, b: Option<u64>, c: Option<u64>, d: u32) -> Result<Vec<EventEnvelope>, StoreError>;
+    async fn list_session_events_range_by_types(&self, a: &str, b: Option<u64>, c: Option<u64>, d: &[&str], e: u32) -> Result<Vec<EventEnvelope>, StoreError>;
+    async fn latest_seq(&self) -> Result<u64, StoreError>;
+    async fn list_session_telemetry_events(&self, a: &str) -> Result<Vec<EventEnvelope>, StoreError>;
+    async fn list_external_mcps(&self) -> Result<Vec<ExternalMcpServer>, StoreError>;
+    async fn save_external_mcp(&self, a: &ExternalMcpServer) -> Result<(), StoreError>;
+    async fn delete_external_mcp(&self, a: &str) -> Result<bool, StoreError>;
+}
+
+#[tokio::test]
+async fn authenticate_allows_valid_link_when_touch_link_fails() -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("mesh-auth-touch-{}", Uuid::new_v4()));
+    let inner = Arc::new(
+        SqliteStore::open_in_memory()
+            .await
+            .map_err(|e| e.to_string())?,
+    );
+    let store: Arc<dyn Store> = Arc::new(FailTouchStore(inner));
+    let auth = AuthService::open(store, &dir)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (code, _) = auth
+        .create_pairing_code("Hub", &[], None)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (info, token) = auth
+        .redeem_pairing_code("local", &code, "Mac")
+        .await
+        .map_err(|e| e.to_string())?;
+    let principal = auth
+        .authenticate("local", &token)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(principal.link_id, info.id);
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

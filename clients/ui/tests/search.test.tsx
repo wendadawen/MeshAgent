@@ -119,8 +119,8 @@ describe("搜索与筛选能力", () => {
   it("历史目录失效只退回浏览；不能选中受保护目录，也不能在跳转时沿用旧选择", async () => {
     const listing = vi.spyOn(hub, "listDirs").mockRejectedValueOnce(new Error("目录已删除"));
     openNewChat({ dir: "/gone" });
-    const view = render(<ChatView narrow collapsed={false} onExpand={()=>{}} />);
-    fireEvent.change(view.getByPlaceholderText(/发消息给/), {target:{value:"检查目录"}});
+    const view = render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
+    fireEvent.change(view.getByPlaceholderText(/发消息给/), { target: { value: "检查目录" } });
     const create = view.getByRole("button", { name: "发送" }) as HTMLButtonElement;
     await view.findByText("Documents");
     expect(listing).toHaveBeenCalledWith(null);
@@ -143,11 +143,15 @@ describe("搜索与筛选能力", () => {
     useMesh.setState({ sessions: [child, parent], activeId: child.id });
     const listing = vi.spyOn(hub, "listDirs");
     openNewChat();
-    const view = render(<ChatView narrow collapsed={false} onExpand={()=>{}} />);
-    fireEvent.change(view.getByPlaceholderText(/发消息给/), {target:{value:"检查目录"}});
+    const view = render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
+    fireEvent.change(view.getByPlaceholderText(/发消息给/), { target: { value: "检查目录" } });
     await waitFor(() => expect(listing).toHaveBeenCalledWith(parent.cwd));
     expect(listing).not.toHaveBeenCalledWith(child.cwd);
-    await waitFor(() => expect((view.getByRole("button", {name:"发送"}) as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() =>
+      expect((view.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
   });
 
   it("ChatSearchBar 的匹配函数支持消息、回复与工具内容多关键词匹配", () => {
@@ -351,9 +355,9 @@ describe("搜索与筛选能力", () => {
     stopBoot = startConnection(customBridge);
     await downloadFile({ fileName: "README.md", mimeType: "text/markdown", base64: "IyBIaQ==" });
     expect(saveFile).toHaveBeenCalledTimes(1);
-    expect(useMesh.getState().toasts.some((t) => t.text.includes("已保存到「下载」：README.md"))).toBe(
-      true,
-    );
+    expect(
+      useMesh.getState().toasts.some((t) => t.text.includes("已保存到「下载」：README.md")),
+    ).toBe(true);
   });
 
   it("Markdown 保留本地文件路径行号链接与 file:// 图片并拦截 javascript: 协议", async () => {

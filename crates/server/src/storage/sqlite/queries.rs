@@ -29,6 +29,54 @@ pub(super) async fn get_agent_profiles(
         .unwrap_or_default())
 }
 
+enum SessionTxExtra {
+    None,
+    AgentProfiles(Option<String>),
+    ClearAutoContinuePaused,
+}
+
+/// 统一 `BEGIN IMMEDIATE -> write_session -> 可选附加列更新 -> 批量 write_event -> commit` 事务骨架。
+async fn write_session_and_events(
+    pool: &SqlitePool,
+    attachments_dir: Option<&std::path::Path>,
+    session: &Session,
+    events: Vec<Event>,
+    extra: SessionTxExtra,
+) -> Result<Vec<EventEnvelope>, StoreError> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(query_err)?;
+    write_session(&mut *tx, session).await?;
+    match extra {
+        SessionTxExtra::None => {}
+        SessionTxExtra::AgentProfiles(profiles_json) => {
+            sqlx::query("UPDATE sessions SET agent_profiles_json = ? WHERE id = ?")
+                .bind(profiles_json)
+                .bind(&session.id)
+                .execute(&mut *tx)
+                .await
+                .map_err(query_err)?;
+        }
+        SessionTxExtra::ClearAutoContinuePaused => {
+            sqlx::query(
+                "UPDATE sessions SET auto_continue_paused = 0 \
+                 WHERE id = ? AND auto_continue_paused != 0",
+            )
+            .bind(&session.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(query_err)?;
+        }
+    }
+    let mut envelopes = Vec::with_capacity(events.len());
+    for event in events {
+        envelopes.push(write_event(&mut *tx, attachments_dir, Some(&session.id), event).await?);
+    }
+    tx.commit().await.map_err(query_err)?;
+    Ok(envelopes)
+}
+
 /// 在单个 `BEGIN IMMEDIATE` 事务内原子写入会话快照、各 Agent 线程档案与切换事件。
 pub(super) async fn save_session_switch_events(
     pool: &SqlitePool,
@@ -41,23 +89,14 @@ pub(super) async fn save_session_switch_events(
         .then(|| serde_json::to_string(profiles))
         .transpose()
         .map_err(codec_err)?;
-    let mut tx = pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(query_err)?;
-    write_session(&mut *tx, session).await?;
-    sqlx::query("UPDATE sessions SET agent_profiles_json = ? WHERE id = ?")
-        .bind(profiles_json)
-        .bind(&session.id)
-        .execute(&mut *tx)
-        .await
-        .map_err(query_err)?;
-    let mut envelopes = Vec::with_capacity(events.len());
-    for event in events {
-        envelopes.push(write_event(&mut *tx, attachments_dir, Some(&session.id), event).await?);
-    }
-    tx.commit().await.map_err(query_err)?;
-    Ok(envelopes)
+    write_session_and_events(
+        pool,
+        attachments_dir,
+        session,
+        events,
+        SessionTxExtra::AgentProfiles(profiles_json),
+    )
+    .await
 }
 
 /// 用 `ORDER BY +seq` 引导 SQLite 走 `idx_events_session_type_seq`，避免切会话时扫整条会话所有事件。
@@ -86,27 +125,12 @@ pub(super) async fn save_session_events_and_resume(
     events: Vec<Event>,
     clear_auto_continue_paused: bool,
 ) -> Result<Vec<EventEnvelope>, StoreError> {
-    let mut tx = pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(query_err)?;
-    write_session(&mut *tx, session).await?;
-    if clear_auto_continue_paused {
-        sqlx::query(
-            "UPDATE sessions SET auto_continue_paused = 0 \
-             WHERE id = ? AND auto_continue_paused != 0",
-        )
-        .bind(&session.id)
-        .execute(&mut *tx)
-        .await
-        .map_err(query_err)?;
-    }
-    let mut envelopes = Vec::with_capacity(events.len());
-    for event in events {
-        envelopes.push(write_event(&mut *tx, attachments_dir, Some(&session.id), event).await?);
-    }
-    tx.commit().await.map_err(query_err)?;
-    Ok(envelopes)
+    let extra = if clear_auto_continue_paused {
+        SessionTxExtra::ClearAutoContinuePaused
+    } else {
+        SessionTxExtra::None
+    };
+    write_session_and_events(pool, attachments_dir, session, events, extra).await
 }
 
 /// 启动恢复：在单个 `BEGIN IMMEDIATE` 事务内复位忙碌会话、为每个被复位会话落盘中断收尾事件并闭合运行中协作轮次。

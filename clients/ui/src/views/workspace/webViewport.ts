@@ -367,14 +367,18 @@ export function isBlankBrowserUrl(url: string): boolean {
   return !url || url === "about:blank" || url.startsWith("chrome://newtab");
 }
 
-/** 补全用户输入地址的协议头：本机回环补 http://，其余域名补 https://。 */
+const HOST_PORT_RE = /^[^/\s:@]+:\d+(?:[/?#]|$)/;
+const LOOPBACK_RE = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?(?:[/?#]|$)/i;
+
+/** 补全用户输入地址：仅放行 http(s)，拒绝其它显式协议，本机回环补 http://。 */
 export function normalizeWebUrl(raw: string): string | null {
   const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed)) return trimmed;
-  if (/^(?:localhost|127(?:\.\d+){3}|\[::1\])(?::\d+)?(?:\/|$)/i.test(trimmed)) {
-    return `http://${trimmed}`;
-  }
+  if (!trimmed || /[\u0000-\u001f\u007f\s]/.test(trimmed)) return null;
+  if (/^https?:/i.test(trimmed)) return trimmed;
+  const scheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed);
+  // `localhost:5173` 的冒号是端口，不能当成协议，否则后面的回环分支永远走不到。
+  if (scheme && !HOST_PORT_RE.test(trimmed)) return null;
+  if (LOOPBACK_RE.test(trimmed)) return `http://${trimmed}`;
   return `https://${trimmed}`;
 }
 

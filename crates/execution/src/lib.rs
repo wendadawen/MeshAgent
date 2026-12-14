@@ -1,5 +1,6 @@
 //! Agent 与 Hub 托管命令的进程底座：统一提供 PATH 补全、独立进程组命令构造与子进程树回收。
 
+mod proc_ops;
 mod search_path;
 #[cfg(unix)]
 mod tree;
@@ -40,6 +41,11 @@ mod tree {
 use std::path::Path;
 use tokio::process::Command;
 
+pub use proc_ops::{
+    ProcessSignal, ProcessSnapshot, collect_ancestors, is_same_group, kill_group, kill_pid,
+    kill_process_group_now, parse_process_snapshot, process_identity, snapshot_processes,
+    start_identity,
+};
 pub use search_path::{agent_search_path, tool_search_path};
 pub use tree::{Children, terminate, terminate_with_turn};
 
@@ -84,11 +90,10 @@ pub fn background_command(bin: &Path, cwd: &Path) -> Command {
     cmd
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn raise_nofile_limit_lifts_low_macos_gui_soft_limit() -> Result<(), Box<dyn std::error::Error>>
     {

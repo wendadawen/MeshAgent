@@ -22,9 +22,22 @@ pub fn tool_search_path() -> Option<OsString> {
     search_path(false)
 }
 
+fn current_home() -> Option<OsString> {
+    #[cfg(windows)]
+    let fallback = std::env::var_os("USERPROFILE");
+    #[cfg(not(windows))]
+    let fallback = None;
+    resolve_home_env(std::env::var_os("HOME"), fallback)
+}
+
+fn resolve_home_env(home: Option<OsString>, userprofile: Option<OsString>) -> Option<OsString> {
+    home.filter(|v| !v.is_empty())
+        .or_else(|| userprofile.filter(|v| !v.is_empty()))
+}
+
 fn search_path(prefer_local: bool) -> Option<OsString> {
     static CACHE: OnceLock<Mutex<Vec<CachedPath>>> = OnceLock::new();
-    let home = std::env::var_os("HOME");
+    let home = current_home();
     let base = std::env::var_os("PATH");
     let key = (prefer_local, base.clone(), home.clone());
     let now = Instant::now();
@@ -63,13 +76,18 @@ fn augment_path(base: Option<&OsStr>, home: Option<&Path>, prefer_local: bool) -
     if prefer_local && let Some(local) = &local {
         add(local.clone());
     }
+    let mut added_base = false;
     if let Some(base) = base {
         for dir in std::env::split_paths(base) {
-            add(dir);
+            if !dir.as_os_str().is_empty() {
+                added_base = true;
+                add(dir);
+            }
         }
-    } else {
+    }
+    if !added_base {
         #[cfg(unix)]
-        for sys in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        for sys in ["/usr/bin", "/bin"] {
             add(PathBuf::from(sys));
         }
     }
@@ -182,5 +200,39 @@ mod tests {
         assert!(found.contains(&new_bin));
         assert!(!found.contains(&old_bin));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_home_falls_back_to_userprofile_when_home_empty_or_missing() {
+        assert_eq!(
+            resolve_home_env(None, Some(OsString::from("C:\\Users\\demo"))),
+            Some(OsString::from("C:\\Users\\demo"))
+        );
+        assert_eq!(
+            resolve_home_env(
+                Some(OsString::new()),
+                Some(OsString::from("C:\\Users\\demo"))
+            ),
+            Some(OsString::from("C:\\Users\\demo"))
+        );
+        assert_eq!(
+            resolve_home_env(
+                Some(OsString::from("/Users/demo")),
+                Some(OsString::from("C:\\Users\\demo"))
+            ),
+            Some(OsString::from("/Users/demo"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_or_colon_only_path_falls_back_to_unix_system_dirs() {
+        for raw in ["", ":::"] {
+            let path =
+                augment_path(Some(OsStr::new(raw)), None, false).expect("空 PATH 应兜底系统目录");
+            let dirs: Vec<_> = std::env::split_paths(&path).collect();
+            assert!(dirs.contains(&PathBuf::from("/usr/bin")));
+            assert!(dirs.contains(&PathBuf::from("/bin")));
+        }
     }
 }

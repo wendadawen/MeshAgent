@@ -149,3 +149,94 @@ async fn list_queries_skip_undecodable_rows_but_get_session_still_errors() -> Re
     assert!(store.get_session("bad-type").await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn list_external_mcps_skips_corrupted_rows_without_failing() -> Result<(), StoreError> {
+    let store = SqliteStore::open_in_memory().await?;
+    let good = ExternalMcpServer {
+        name: "good-mcp".into(),
+        command: "npx".into(),
+        args: vec!["-y".into(), "demo".into()],
+        env: Vec::new(),
+    };
+    store.save_external_mcp(&good).await?;
+    sqlx::query("INSERT INTO external_mcps (name, payload_json) VALUES ('bad-mcp', '{corrupt')")
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
+    let list = store.list_external_mcps().await?;
+    assert_eq!(list, vec![good]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_session_events_range_by_types_filters_and_paginates() -> Result<(), StoreError> {
+    let store = SqliteStore::open_in_memory().await?;
+    let start = store
+        .append_event(
+            Some("s1"),
+            Event::TurnStarted {
+                turn_id: "t1".into(),
+                kind: mesh_protocol::TurnKind::Chat,
+            },
+        )
+        .await?;
+    for i in 0..10 {
+        store
+            .append_event(
+                Some("s1"),
+                Event::ThinkingDelta {
+                    text: format!("thought-{i}"),
+                },
+            )
+            .await?;
+    }
+    let delta = store
+        .append_event(
+            Some("s1"),
+            Event::TextDelta {
+                text: "final".into(),
+            },
+        )
+        .await?;
+    let end = store
+        .append_event(
+            Some("s1"),
+            Event::TurnFinished {
+                turn_id: "t1".into(),
+                ok: true,
+                interrupted: false,
+                error: None,
+                duration_ms: 1,
+                wait_ms: 0,
+                model: None,
+                provider: None,
+                usage: None,
+            },
+        )
+        .await?;
+    let types = &[
+        "text_delta",
+        "stream_rollback",
+        "turn_started",
+        "turn_finished",
+    ];
+    let p1 = store
+        .list_session_events_range_by_types("s1", Some(start.seq), Some(end.seq), types, 2)
+        .await?;
+    assert_eq!(
+        p1.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![start.seq, delta.seq]
+    );
+    let p2 = store
+        .list_session_events_range_by_types("s1", Some(delta.seq + 1), Some(end.seq), types, 2)
+        .await?;
+    assert_eq!(p2.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![end.seq]);
+    assert!(
+        store
+            .list_session_events_range_by_types("s1", Some(start.seq), Some(end.seq), &[], 10)
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}

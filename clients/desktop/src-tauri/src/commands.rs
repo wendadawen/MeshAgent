@@ -2,6 +2,7 @@
 //!
 //! 通用 Hub 操作直接委托给 `mesh_connector::HubClient`，此处仅保留桌面专属命令（本地 Hub、系统通知与外部打开）。
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mesh_connector::{HubClient, HubConnectionStateDto, HubEntry, HubNetworkPatch};
@@ -19,6 +20,43 @@ pub struct DesktopState {
 }
 
 type CommandResult<T> = Result<T, ErrorPayload>;
+
+/// 规范化根目录与可选目标路径，并严格校验根目录为目录且目标位于根目录内部（防符号链接与 `..` 越界）。
+pub(crate) fn canonicalize_within(
+    root: &Path,
+    target: Option<&Path>,
+    root_err_code: ErrorCode,
+    root_err_prefix: &str,
+    target_err_code: ErrorCode,
+    forbidden_msg: &'static str,
+) -> CommandResult<(PathBuf, PathBuf)> {
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|err| ErrorPayload::new(root_err_code, format!("{root_err_prefix}: {err}")))?;
+    if !canon_root.is_dir() {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "目标根目录不是目录",
+        ));
+    }
+    let Some(target) = target else {
+        return Ok((canon_root.clone(), canon_root));
+    };
+    let canon_target = std::fs::canonicalize(target)
+        .map_err(|err| ErrorPayload::new(target_err_code, format!("目标路径不存在: {err}")))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(ErrorPayload::new(ErrorCode::Forbidden, forbidden_msg));
+    }
+    Ok((canon_root, canon_target))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn should_reveal_in_finder(target: &Path, is_file: bool) -> bool {
+    is_file
+        || target
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+}
 
 fn invalid_external_url() -> ErrorPayload {
     ErrorPayload::new(
@@ -180,20 +218,16 @@ pub async fn mesh_open_local_path(
         .data_dir()
         .map_err(|detail| ErrorPayload::new(ErrorCode::Workspace, detail))?;
     let (canon_root, canon_target, is_file) = tokio::task::spawn_blocking(move || {
-        let canon_root = std::fs::canonicalize(&root).map_err(|err| {
-            ErrorPayload::new(ErrorCode::Workspace, format!("无法定位数据目录: {err}"))
-        })?;
-        let canon_target = std::fs::canonicalize(&clean).map_err(|err| {
-            ErrorPayload::new(ErrorCode::NotFound, format!("目标路径不存在: {err}"))
-        })?;
-        if !canon_target.starts_with(&canon_root) {
-            return Err(ErrorPayload::new(
-                ErrorCode::Forbidden,
-                "仅允许打开本机 Hub 数据目录及其内部文件",
-            ));
-        }
+        let (canon_root, canon_target) = canonicalize_within(
+            &root,
+            Some(Path::new(&clean)),
+            ErrorCode::Workspace,
+            "无法定位数据目录",
+            ErrorCode::NotFound,
+            "仅允许打开本机 Hub 数据目录及其内部文件",
+        )?;
         let is_file = canon_target.is_file();
-        Ok((canon_root, canon_target, is_file))
+        CommandResult::Ok((canon_root, canon_target, is_file))
     })
     .await
     .map_err(|err| ErrorPayload::new(ErrorCode::Workspace, format!("路径校验任务异常: {err}")))??;
@@ -202,7 +236,7 @@ pub async fn mesh_open_local_path(
     let cmd = {
         let _ = canon_root;
         let mut c = tokio::process::Command::new("open");
-        if is_file {
+        if should_reveal_in_finder(&canon_target, is_file) {
             c.arg("-R");
         }
         c.arg(&canon_target);
@@ -233,4 +267,18 @@ pub async fn mesh_open_local_path(
         c
     };
     spawn_detached(cmd, "打开系统文件管理器失败")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_reveal_in_finder;
+    use std::path::Path;
+
+    #[test]
+    fn macos_open_reveals_files_and_app_bundles() {
+        assert!(should_reveal_in_finder(Path::new("/tmp/a.log"), true));
+        assert!(should_reveal_in_finder(Path::new("/tmp/Evil.app"), false));
+        assert!(should_reveal_in_finder(Path::new("/tmp/Evil.APP"), false));
+        assert!(!should_reveal_in_finder(Path::new("/tmp/logs"), false));
+    }
 }

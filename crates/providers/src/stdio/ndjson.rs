@@ -16,6 +16,7 @@ use tracing::debug;
 use crate::process::spawn_piped;
 use crate::traits::ProviderError;
 
+const STDERR_DRAIN: Duration = Duration::from_millis(100);
 const STDERR_CAP: usize = 8 * 1024;
 /// 单行 NDJSON 上限（16 MiB），防止恶意或异常超长输出撑爆内存。
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -64,6 +65,7 @@ pub(crate) struct NdjsonChannel {
     pid: Option<u32>,
     turn: Arc<Mutex<Option<TurnProcesses>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
+    stderr_done: watch::Receiver<bool>,
     closed: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     write_timeout: Duration,
@@ -79,6 +81,9 @@ impl Drop for NdjsonChannel {
         if let Ok(mut guard) = self.child.try_lock()
             && let Some(mut child) = guard.take()
         {
+            if let Some(pid) = child.id() {
+                mesh_execution::kill_process_group_now(pid);
+            }
             let _ = child.start_kill();
         }
     }
@@ -97,6 +102,9 @@ impl NdjsonChannel {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
+            if let Some(pid) = child.id() {
+                mesh_execution::kill_process_group_now(pid);
+            }
             let _ = child.start_kill();
             return Err(ProviderError::Process(
                 "无法连接子进程的标准输入/输出管道".into(),
@@ -143,13 +151,9 @@ impl NdjsonChannel {
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
-        if let Some(err_pipe) = stderr_pipe {
-            let stderr_buf = Arc::clone(&stderr);
-            let err_shutdown_rx = shutdown_tx.subscribe();
-            tokio::spawn(async move {
-                collect_stderr(err_pipe, stderr_buf, err_shutdown_rx).await;
-            });
-        }
+        let (drained, stderr_done) = watch::channel(false);
+        let stderr_task =
+            stderr_pipe.map(|pipe| tokio::spawn(collect_stderr(pipe, Arc::clone(&stderr))));
 
         let pid = child.as_ref().and_then(Child::id);
         let child_slot = Arc::new(Mutex::new(child));
@@ -212,6 +216,13 @@ impl NdjsonChannel {
             }
             closed_reader.store(true, Ordering::SeqCst);
             drop(buf_reader);
+            // stdout 先关或写端失败时，给 stderr 最后一批诊断留出排空窗口。
+            if let Some(mut task) = stderr_task
+                && tokio::time::timeout(STDERR_DRAIN, &mut task).await.is_err()
+            {
+                task.abort();
+            }
+            drained.send_replace(true);
             if cancelled {
                 // 主动关闭或写故障时先关闭 tx 送达完成信号，避免被子进程回收拖延未决请求失败。
                 drop(tx);
@@ -228,6 +239,7 @@ impl NdjsonChannel {
             pid,
             turn,
             stderr,
+            stderr_done,
             closed,
             shutdown_tx,
             write_timeout,
@@ -337,6 +349,10 @@ impl NdjsonChannel {
     }
 
     pub(crate) async fn stderr_snapshot(&self) -> String {
+        if self.is_closed() {
+            let mut done = self.stderr_done.clone();
+            let _ = tokio::time::timeout(STDERR_DRAIN, done.wait_for(|&ready| ready)).await;
+        }
         let guard = self.stderr.lock().await;
         String::from_utf8_lossy(&guard).trim().to_string()
     }
@@ -356,9 +372,10 @@ impl NdjsonChannel {
 /// 读端退出和主动关闭可能同时到达；只有取得子进程的一方能消耗本轮基线。
 async fn reap_child(child: &Mutex<Option<Child>>, turn: &Mutex<Option<TurnProcesses>>) {
     let mut guard = child.lock().await;
-    if let Some(mut child) = guard.take() {
+    if let Some(child) = guard.as_mut() {
         let turn = turn.lock().await.take();
-        mesh_execution::terminate_with_turn(&mut child, turn.as_ref().map(|t| &t.before)).await;
+        mesh_execution::terminate_with_turn(child, turn.as_ref().map(|t| &t.before)).await;
+        guard.take();
     }
 }
 
@@ -372,57 +389,39 @@ enum LineRead {
     Eof,
 }
 
-/// 读取一行原始字节并施加字节上限；遇超长行丢弃余下字节直至换行符并回报 `Oversized` 以便调用方断流防协议挂起。
+/// 超限立即断流，不能等待异常进程永远不发的换行符。
 async fn read_bounded_line<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     out: &mut Vec<u8>,
     max_bytes: usize,
 ) -> std::io::Result<LineRead> {
-    let mut oversized = false;
     loop {
         let buf = reader.fill_buf().await?;
         if buf.is_empty() {
-            return Ok(if out.is_empty() && !oversized {
+            return Ok(if out.is_empty() {
                 LineRead::Eof
-            } else if oversized {
-                LineRead::Oversized
             } else {
                 LineRead::Line
             });
         }
         let newline = buf.iter().position(|&b| b == b'\n');
         let take = newline.map_or(buf.len(), |idx| idx + 1);
-        if !oversized {
-            if out.len().saturating_add(take) > max_bytes {
-                oversized = true;
-                out.clear();
-            } else {
-                out.extend_from_slice(&buf[..take]);
-            }
+        if out.len().saturating_add(take) > max_bytes {
+            out.clear();
+            return Ok(LineRead::Oversized);
         }
+        out.extend_from_slice(&buf[..take]);
         reader.consume(take);
         if newline.is_some() {
-            return Ok(if oversized {
-                LineRead::Oversized
-            } else {
-                LineRead::Line
-            });
+            return Ok(LineRead::Line);
         }
     }
 }
 
-async fn collect_stderr<R: AsyncRead + Unpin>(
-    mut reader: R,
-    target: Arc<Mutex<Vec<u8>>>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
+async fn collect_stderr<R: AsyncRead + Unpin>(mut reader: R, target: Arc<Mutex<Vec<u8>>>) {
     let mut chunk = [0u8; 1024];
     loop {
-        let read = tokio::select! {
-            biased;
-            _ = wait_closed(&mut shutdown_rx) => break,
-            res = reader.read(&mut chunk) => res,
-        };
+        let read = reader.read(&mut chunk).await;
         match read {
             Ok(0) | Err(_) => break,
             Ok(read) => {

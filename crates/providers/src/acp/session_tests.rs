@@ -443,3 +443,26 @@ async fn set_model_failure_keeps_previous_desired_model_and_next_turn_succeeds()
         DriverEvent::TurnFinished { ok: true, .. }
     ));
 }
+
+#[tokio::test]
+async fn turn_started_during_model_change_waits_for_confirmed_model() {
+    let (session, mut events, mut lines, mut out) = setup_session(PermissionMode::Auto).await;
+    let switching = session.set_model("next", None, false, false, None);
+    let server = async {
+        let request = recv_json(&mut lines).await;
+        assert_eq!(request["method"], "session/set_model");
+        assert!(session.state.desired_model.try_lock().is_err());
+        session.send_turn(TurnInput::text("继续")).await.unwrap();
+        send_json(&mut out, &json!({"id":request["id"],"result":{}})).await;
+        let prompt = recv_json(&mut lines).await;
+        assert_eq!(prompt["method"], "session/prompt");
+        finish_prompt(&mut out, &prompt["id"]).await;
+    };
+    let (result, ()) = tokio::join!(switching, server);
+    result.unwrap();
+    assert!(matches!(
+        recv_event(&mut events).await,
+        DriverEvent::TurnFinished { ok: true, .. }
+    ));
+    assert_eq!(session.state.desired_model.lock().await.model, "next");
+}

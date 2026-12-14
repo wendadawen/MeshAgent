@@ -183,7 +183,17 @@ describe("ChatView & Sidebar core interactions", () => {
     try {
       const view = render(<UsagePage />);
       const text = view.container.textContent ?? "";
-      for (const expected of ["剩余 84%", "剩余 24%", "剩余 $4.84 / $20.00", "已用 $2.50", "后重置", "暂不适用", "受周额度限制，暂不适用", "暂无官方额度", "未登录"]) {
+      for (const expected of [
+        "剩余 84%",
+        "剩余 24%",
+        "剩余 $4.84 / $20.00",
+        "已用 $2.50",
+        "后重置",
+        "暂不适用",
+        "受周额度限制，暂不适用",
+        "暂无官方额度",
+        "未登录",
+      ]) {
         expect(text).toContain(expected);
       }
       for (const forbidden of ["本机近 7 天汇总", "按 Agent 本地统计", "会话用量排行"]) {
@@ -381,7 +391,10 @@ describe("ChatView & Sidebar core interactions", () => {
     tc.unmount();
 
     // 2. 侧栏空闲 + 热进程存活：左侧保持静止灰点 idle，右侧厂商图标显示静止绿点角标
-    const idleAlive: Session = { ...makeSession("s-alive", "空闲热进程", "codex"), process_alive: true };
+    const idleAlive: Session = {
+      ...makeSession("s-alive", "空闲热进程", "codex"),
+      process_alive: true,
+    };
     expect(toneOf(idleAlive, false)).toBe("idle");
     const row = render(
       <SessionRow
@@ -492,7 +505,10 @@ describe("ChatView & Sidebar core interactions", () => {
   it("AgentDetail 模型显示区域提供刷新按钮并正确展示刷新态", async () => {
     let finishRefresh: () => void = () => {};
     const refreshSpy = vi.spyOn(hubActionsMod, "refreshProviders").mockImplementation(
-      () => new Promise<void>((resolve) => { finishRefresh = resolve; }),
+      () =>
+        new Promise<void>((resolve) => {
+          finishRefresh = resolve;
+        }),
     );
     const model = {
       id: "gemini-4-neon",
@@ -509,18 +525,20 @@ describe("ChatView & Sidebar core interactions", () => {
     useMesh.setState({
       connection: testConnectedState("h1", "mac", { latencyMs: 5 }),
       currentLink: testLink("l1", "mac", { last_seen_at: 0 }),
-      providers: [{
-        kind: "agy",
-        label: "Antigravity CLI",
-        protocol: "ACP",
-        available: true,
-        version: "1.5.25",
-        native_steer: false,
-        native_compact: false,
-        models: [model],
-        default_model: "gemini-4-neon",
-        auto_compact: { mode: "fixed_default", default_label: "~512K" },
-      }],
+      providers: [
+        {
+          kind: "agy",
+          label: "Antigravity CLI",
+          protocol: "ACP",
+          available: true,
+          version: "1.5.25",
+          native_steer: false,
+          native_compact: false,
+          models: [model],
+          default_model: "gemini-4-neon",
+          auto_compact: { mode: "fixed_default", default_label: "~512K" },
+        },
+      ],
     });
     const view = render(<AgentDetail kind="agy" onBack={() => {}} />);
     const btn = Array.from(view.container.querySelectorAll("button")).find(
@@ -532,7 +550,9 @@ describe("ChatView & Sidebar core interactions", () => {
       expect(refreshSpy).toHaveBeenCalledTimes(1);
       expect(view.container.textContent).toContain("刷新中…");
     });
-    await act(async () => { finishRefresh(); });
+    await act(async () => {
+      finishRefresh();
+    });
     await waitFor(() => expect(view.container.textContent).not.toContain("刷新中…"));
     refreshSpy.mockRestore();
     view.unmount();

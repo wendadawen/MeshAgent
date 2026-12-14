@@ -1,10 +1,12 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
 import type { GitCommitInfo } from "../src/protocol";
+import { useMesh } from "../src/state/store";
 import * as workspace from "../src/state/workspace";
 import { layoutGitGraph } from "../src/views/workspace/gitGraph";
 import { GitTab } from "../src/views/workspace/GitTab";
+import { testConnectedState } from "./fixtures/bridge";
 
 const commit = (sha: string, ...parents: string[]): GitCommitInfo => ({
   sha,
@@ -21,6 +23,10 @@ const history = [
   commit("base", "root"),
   commit("root"),
 ];
+
+beforeEach(() => {
+  useMesh.setState({ connection: testConnectedState("hub", "Hub") });
+});
 
 afterEach(() => {
   cleanup();

@@ -91,17 +91,25 @@ pub(super) async fn delete(pool: &SqlitePool, link_id: &str) -> Result<bool, Sto
     Ok(result.rows_affected() > 0)
 }
 
+/// 逐行容错反序列化外部 MCP 配置：单行损坏仅记录告警并跳过，不阻断全会话启动。
 pub(super) async fn list_external_mcps(
     pool: &SqlitePool,
 ) -> Result<Vec<ExternalMcpServer>, StoreError> {
-    let rows: Vec<(String,)> =
-        sqlx::query_as("SELECT payload_json FROM external_mcps ORDER BY name ASC")
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, payload_json FROM external_mcps ORDER BY name ASC")
             .fetch_all(pool)
             .await
             .map_err(query_err)?;
-    rows.into_iter()
-        .map(|row| serde_json::from_str(&row.0).map_err(codec_err))
-        .collect()
+    Ok(rows
+        .into_iter()
+        .filter_map(|(name, payload)| match serde_json::from_str(&payload) {
+            Ok(server) => Some(server),
+            Err(err) => {
+                tracing::warn!(mcp_name = %name, "跳过无法解码的外部 MCP 配置：{err}");
+                None
+            }
+        })
+        .collect())
 }
 
 pub(super) async fn save_external_mcp(

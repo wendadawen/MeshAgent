@@ -30,11 +30,7 @@ async fn shutdown_then_sibling_commit_preserves_timer_across_first_new_submissio
     let timer_task = h.mgr.find_task("s1", &timer.id).await.unwrap();
     // 不启动真实命令，精确控制命令的终态提交发生在定时器驱动退出之后。
     let (cmd, _rx) = ManagedTask::new(BgTaskKind::Command, None, "命令".into(), None, None, None);
-    let (_, gate) = h
-        .mgr
-        .persist_and_insert("s1", cmd.clone(), true)
-        .await
-        .unwrap();
+    let (_, gate) = h.mgr.persist_and_insert("s1", cmd.clone()).await.unwrap();
     h.mgr.shutdown_handle().notify_waiters();
     timeout(Duration::from_secs(2), timer_task.cancel.closed())
         .await
@@ -163,10 +159,7 @@ async fn escaped_logs_shrink_to_fit_without_blocking_cancel() {
     for _ in 0..12 {
         let (task, rx) =
             ManagedTask::new(BgTaskKind::Command, None, "输出".into(), None, None, None);
-        h.mgr
-            .persist_and_insert("s1", task.clone(), true)
-            .await
-            .unwrap();
+        h.mgr.persist_and_insert("s1", task.clone()).await.unwrap();
         running.push((task, rx));
     }
     for (task, _) in &running {
@@ -204,4 +197,71 @@ async fn log_pump_timeout_aborts_inherited_pipe_but_preserves_drained_tail() {
         "超时泵不得脱离管理继续占用日志"
     );
     drop(held);
+}
+
+#[tokio::test]
+async fn oversized_prompt_and_command_never_reach_the_snapshot() {
+    let data = TestDir::new("large-input");
+    let h = RecoveryHarness::open(data.path());
+    let text = "界".repeat(64 * 1024 / 3 + 1);
+    assert!(matches!(
+        h.mgr
+            .spawn_command("s1", data.path().to_path_buf(), None, text.clone(), false)
+            .await,
+        Err(WorkspaceError::InvalidPath(_))
+    ));
+    assert!(matches!(
+        h.mgr
+            .schedule_timer_duration("s1", None, Duration::ZERO, text)
+            .await,
+        Err(WorkspaceError::InvalidPath(_))
+    ));
+    assert!(!snapshot_file(data.path(), "s1").exists());
+    assert!(check_text_limit(&"a".repeat(64 * 1024)).is_ok());
+}
+
+#[tokio::test]
+async fn stop_waits_for_driver_outside_snapshot_lock() {
+    for archive in [false, true] {
+        let data = TestDir::new("wait-for-driver");
+        let h = RecoveryHarness::open(data.path());
+        let (command, mut driver) = ManagedTask::new(
+            BgTaskKind::Command,
+            None,
+            "测试".into(),
+            Some(42),
+            None,
+            None,
+        );
+        h.mgr
+            .persist_and_insert("s1", command.clone())
+            .await
+            .unwrap();
+        let stopping = async {
+            if archive {
+                h.mgr.stop_for_session("s1").await;
+            } else {
+                h.mgr.stop("s1", &command.id).await.unwrap();
+            }
+        };
+        tokio::pin!(stopping);
+        timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                biased;
+                _ = &mut stopping => panic!("驱动还未退出"),
+                _ = wait_cancelled(&mut driver) => {}
+            }
+            let lock = h.mgr.io_locks.get_or_create("s1");
+            let _io = tokio::select! {
+                biased;
+                _ = &mut stopping => panic!("驱动还未退出"),
+                guard = lock.lock() => guard,
+            };
+            assert!(futures_util::poll!(&mut stopping).is_pending());
+            drop(driver);
+            stopping.await;
+        })
+        .await
+        .expect("等待驱动时不能占用快照锁");
+    }
 }

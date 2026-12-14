@@ -169,13 +169,52 @@ async fn restart_resume_and_reconnect_catchup() -> Result<(), String> {
     result
 }
 
+async fn mark_session_running(
+    data_dir: &Path,
+    session_id: &str,
+) -> Result<(mesh_server::storage::SqliteStore, u64), String> {
+    use mesh_server::storage::{SqliteStore, Store};
+    let store = SqliteStore::open(data_dir)
+        .await
+        .map_err(|err| err.to_string())?;
+    let mut session = store
+        .get_session(session_id)
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or("缺少会话")?;
+    session.status = mesh_protocol::SessionStatus::Running;
+    store
+        .save_session(&session)
+        .await
+        .map_err(|err| err.to_string())?;
+    let seq = store.latest_seq().await.map_err(|err| err.to_string())?;
+    Ok((store, seq))
+}
+
+async fn assert_running_untouched(
+    store: &mesh_server::storage::SqliteStore,
+    session_id: &str,
+    expected_seq: u64,
+) -> Result<(), String> {
+    use mesh_server::storage::Store;
+    assert_eq!(
+        store.latest_seq().await.map_err(|err| err.to_string())?,
+        expected_seq
+    );
+    assert_eq!(
+        store
+            .get_session(session_id)
+            .await
+            .map_err(|err| err.to_string())?
+            .map(|s| s.status),
+        Some(mesh_protocol::SessionStatus::Running)
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn listener_conflict_does_not_recover_another_hubs_active_sessions() -> Result<(), String> {
-    use mesh_protocol::SessionStatus;
-    use mesh_server::storage::{SqliteStore, Store};
-
-    let data = TempDir::create()?;
-    let work = TempDir::create()?;
+    let (data, work) = (TempDir::create()?, TempDir::create()?);
     let mut running = Running::boot(data.path()).await?;
     let (pool, _) = connect(
         running.ws_url(),
@@ -185,44 +224,62 @@ async fn listener_conflict_does_not_recover_another_hubs_active_sessions() -> Re
     )
     .await?;
     let id = create_session(&pool, "e2e-bind", work.path()).await?;
-    let store = SqliteStore::open(data.path())
+    pool.disconnect("e2e-bind")
         .await
-        .map_err(|err| err.to_string())?;
-    let mut session = store
-        .get_session(&id)
-        .await
-        .map_err(|err| err.to_string())?
-        .ok_or("缺少会话")?;
-    session.status = SessionStatus::Running;
-    store
-        .save_session(&session)
-        .await
-        .map_err(|err| err.to_string())?;
-    let before = store.latest_seq().await.map_err(|err| err.to_string())?;
-    let bind = running
-        .ws_url()
-        .strip_prefix("ws://")
-        .ok_or("本地监听地址格式无效")?
-        .trim_end_matches('/');
+        .map_err(|err| format!("断开连接失败: {err}"))?;
+    running.shutdown();
+
+    // 先释放原 Hub 实例锁，再用独立 TcpListener 占住目标端口，验证端口冲突时绝不复位忙碌会话。
+    let occupied =
+        std::net::TcpListener::bind("127.0.0.1:0").map_err(|err| format!("占位监听失败: {err}"))?;
+    let bind = occupied
+        .local_addr()
+        .map_err(|err| format!("读取占位地址失败: {err}"))?;
+    let (store, before) = mark_session_running(data.path(), &id).await?;
     let mut config = server_config(data.path());
-    config.bind_addr = bind.to_owned();
+    config.bind_addr = bind.to_string();
     assert!(matches!(
         mesh_server::start_server(config).await,
         Err(mesh_server::ServerError::Transport(_))
     ));
-    assert_eq!(
-        store.latest_seq().await.map_err(|err| err.to_string())?,
-        before
+    assert_running_untouched(&store, &id, before).await?;
+    drop(occupied);
+    Ok(())
+}
+
+#[tokio::test]
+async fn duplicate_hub_in_same_data_dir_is_blocked_by_lock_without_resetting_sessions()
+-> Result<(), String> {
+    let (data, work) = (TempDir::create()?, TempDir::create()?);
+    let mut running = Running::boot(data.path()).await?;
+    let (pool, _) = connect(
+        running.ws_url(),
+        running.pub_key(),
+        Some(running.token()),
+        "e2e-lock",
+    )
+    .await?;
+    let id = create_session(&pool, "e2e-lock", work.path()).await?;
+    let (store, before) = mark_session_running(data.path(), &id).await?;
+
+    // 同 data_dir 不同端口启动第二个 Hub，必须在打开数据库前被 hub.lock 拦截且不触发 reset_busy_sessions。
+    let err = match mesh_server::start_server(server_config(data.path())).await {
+        Ok(_) => return Err("同目录双实例不应启动成功".into()),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(&err, mesh_server::ServerError::Runtime(msg) if msg.contains("占用")),
+        "应被数据目录独占锁拦截: {err}"
     );
-    assert_eq!(
-        store
-            .get_session(&id)
-            .await
-            .map_err(|err| err.to_string())?
-            .map(|s| s.status),
-        Some(SessionStatus::Running)
-    );
+    assert_running_untouched(&store, &id, before).await?;
+    pool.disconnect("e2e-lock")
+        .await
+        .map_err(|err| format!("断开连接失败: {err}"))?;
+    let token = running.token().to_owned();
     running.shutdown();
+    // 停机清理完成后独占锁立即释放，紧接重启零竞态。
+    let mut restarted = Running::restart(data.path(), token).await?;
+    restarted.shutdown();
     Ok(())
 }
 

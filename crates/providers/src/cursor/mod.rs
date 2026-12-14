@@ -11,7 +11,8 @@ use mesh_protocol::{ErrorCode, ModelInfo, ProviderInfo, ProviderKind};
 use serde_json::json;
 
 use crate::acp::models::{
-    AcpModel, default_resolve_model, extract_context_tier, model_stem, parse_available_models,
+    AcpModel, default_resolve_model, extract_context_tier, matches_model_stem, model_stem,
+    parse_available_models,
 };
 use crate::acp::{AcpAdapter, define_acp_driver};
 use crate::process::{find_binary, probe_cli_version, run_short, utf8_path};
@@ -157,12 +158,6 @@ async fn probe_cursor_acp_models(bin: &Path) -> Vec<AcpModel> {
     .unwrap_or_default()
 }
 
-fn matches_cursor_stem(model_id_lower: &str, stem: &str) -> bool {
-    model_id_lower == stem
-        || model_id_lower.strip_prefix("cursor-") == Some(stem)
-        || (model_id_lower == "auto" && stem.starts_with("auto"))
-}
-
 /// 以 `agent acp` 真实暴露的模型列表为权威边界过滤 `agent models`，补齐仅在 ACP 出现的新模型，并聚合各模型的 `context=` 上下文窗口档位。
 fn reconcile_acp_models(cli_models: Vec<ModelInfo>, acp_models: &[AcpModel]) -> Vec<ModelInfo> {
     let mut kept: Vec<ModelInfo> = cli_models
@@ -186,7 +181,7 @@ fn reconcile_acp_models(cli_models: Vec<ModelInfo>, acp_models: &[AcpModel]) -> 
         }
         let already = kept
             .iter()
-            .any(|m| matches_cursor_stem(&m.id.to_ascii_lowercase(), &stem));
+            .any(|m| matches_model_stem(&m.id.to_ascii_lowercase(), &stem));
         if !already {
             kept.push(ModelInfo {
                 id: stem,
@@ -207,7 +202,7 @@ fn reconcile_acp_models(cli_models: Vec<ModelInfo>, acp_models: &[AcpModel]) -> 
         let mut tiers: Vec<String> = Vec::new();
         for raw in acp_models {
             let stem = model_stem(&raw.id);
-            if matches_cursor_stem(&id_low, &stem)
+            if matches_model_stem(&id_low, &stem)
                 && let Some(tier) = extract_context_tier(&raw.id)
                 && !tiers.iter().any(|t| t == &tier)
             {

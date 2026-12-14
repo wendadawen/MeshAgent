@@ -13,21 +13,22 @@ async fn setup() -> (
     let (io, peer) = tokio::io::duplex(4096);
     let (r, w) = tokio::io::split(io);
     let (ch, frames) = NdjsonChannel::from_streams(w, r);
-    let (rpc, _inbound) = JsonRpcClient::new(ch, frames);
+    let (rpc, inbound) = JsonRpcClient::new(ch, frames);
+    let rpc = Arc::new(rpc);
+    let state = Arc::new(state);
+    tokio::spawn(crate::codex::conn::pump_inbound(
+        Arc::clone(&state),
+        Arc::clone(&rpc),
+        inbound,
+    ));
     state
         .conn
         .set(Arc::new(LiveCodex {
-            rpc: Arc::new(rpc),
+            rpc,
             thread_id: "t".into(),
         }))
         .await;
-    (
-        CodexSession {
-            state: Arc::new(state),
-        },
-        events,
-        BufReader::new(peer),
-    )
+    (CodexSession { state }, events, BufReader::new(peer))
 }
 
 async fn receive(peer: &mut BufReader<DuplexStream>) -> Value {
@@ -210,4 +211,99 @@ async fn steer_acknowledged_succeeds_and_closed_channel_keeps_original_error() {
         matches!(result, Err(ProviderError::Process(_))),
         "{result:?}"
     );
+}
+
+async fn send(peer: &mut BufReader<DuplexStream>, value: Value) {
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        peer.get_mut().write_all(format!("{value}\n").as_bytes()),
+    )
+    .await
+    .expect("写入入站帧超时")
+    .unwrap();
+}
+
+#[tokio::test]
+async fn start_drains_more_than_channel_capacity_then_replays_only_bound_turn() {
+    let (session, mut events, mut peer) = setup().await;
+    session.send_turn(TurnInput::text("你好")).await.unwrap();
+    let start = receive(&mut peer).await;
+    // 同一线程先送入超过两级有界队列总容量的旧轮通知，再送本轮正文、完成和启动回执。
+    let stale = json!({"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"old","delta":"旧"}});
+    for _ in 0..1100 {
+        send(&mut peer, stale.clone()).await;
+    }
+    for (thread, turn, text) in [
+        ("foreign", "new", "外"),
+        ("t", "new", "甲"),
+        ("t", "old", "迟"),
+        ("t", "new", "乙"),
+    ] {
+        send(&mut peer, json!({"method":"item/agentMessage/delta","params":{"threadId":thread,"turnId":turn,"delta":text}})).await;
+    }
+    send(
+        &mut peer,
+        json!({"method":"turn/completed","params":{"threadId":"t","turn":{"id":"new"}}}),
+    )
+    .await;
+    send(
+        &mut peer,
+        json!({"id":start["id"],"result":{"turn":{"id":"new"}}}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        for expected in ["甲", "乙"] {
+            assert!(matches!(events.recv().await, Some(DriverEvent::TextDelta { text }) if text == expected));
+        }
+        assert!(matches!(events.recv().await, Some(DriverEvent::TurnFinished {ok:true,..})));
+    }).await.expect("回执被通知堵住");
+    assert!(!session.state.flags.is_active());
+}
+
+#[tokio::test]
+async fn bound_compact_uses_native_interrupt() {
+    let (session, mut events, mut peer) = setup().await;
+    session.begin_turn_state(true).await.unwrap();
+    *session.state.active_turn_id.lock().await = Some("compact".into());
+    let answer = async {
+        let req = receive(&mut peer).await;
+        assert_eq!(req["method"], "turn/interrupt");
+        assert_eq!(req["params"]["turnId"], "compact");
+        send(
+            &mut peer,
+            json!({"id":req["id"],"error":{"code":-32000,"message":"已结束"}}),
+        )
+        .await;
+    };
+    let (res, ()) = tokio::join!(session.interrupt(), answer);
+    res.unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(DriverEvent::TurnFinished {
+            interrupted: true,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn cancelled_turn_answers_reverse_requests_without_publishing_them() {
+    let (session, mut events, mut peer) = setup().await;
+    begin_active_turn(&session).await;
+    session.state.flags.mark_cancelled();
+    for (id, method, reply) in [
+        (
+            91,
+            "item/commandExecution/requestApproval",
+            json!({"decision":"cancel"}),
+        ),
+        (92, "item/tool/requestUserInput", json!({"answers":{}})),
+    ] {
+        send(&mut peer, json!({"id":id,"method":method,"params":{"threadId":"t","turnId":"turn-1","prompt":"继续？"}})).await;
+        let response = receive(&mut peer).await;
+        assert_eq!(response["id"], id);
+        assert_eq!(response["result"], reply);
+    }
+    assert!(events.try_recv().is_err());
+    assert!(session.state.approvals.is_empty().await && session.state.questions.is_empty().await);
 }

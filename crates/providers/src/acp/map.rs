@@ -1,5 +1,6 @@
 //! ACP 协议消息到标准 `DriverEvent` 的纯映射函数（零 I/O，可独立单测）。
 
+use crate::json_util::{join_content_text, str_field};
 use mesh_protocol::{ApprovalDecision, ExternalMcpServer, TurnUsage};
 use serde_json::{Value, json};
 
@@ -25,10 +26,7 @@ const ACP_BRIEF_KEYS: &[&str] = &[
 
 /// Cursor 把本机钩子执行（如 `hookAdditionalContexts`）也报成工具调用，并非模型行为，统一过滤。
 pub(super) fn is_hook_tool(update: &Value) -> bool {
-    update
-        .get("kind")
-        .and_then(Value::as_str)
-        .is_some_and(|k| k.starts_with("hook"))
+    str_field(update, "kind").is_some_and(|k| k.starts_with("hook"))
 }
 
 /// 解析后的 ACP 工具权限审批请求。
@@ -234,10 +232,7 @@ pub(crate) fn map_session_update_with_state(
     let Some(update) = params.get("update") else {
         return Vec::new();
     };
-    let kind = update
-        .get("sessionUpdate")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let kind = str_field(update, "sessionUpdate").unwrap_or("");
     match kind {
         "agent_thought_chunk" => extract_chunk_text(update)
             .map(|text| vec![DriverEvent::ThinkingDelta { text }])
@@ -328,9 +323,7 @@ pub(crate) fn cancelled_outcome() -> Value {
 }
 
 fn extract_tool_input_summary(update: &Value) -> Option<String> {
-    update
-        .get("title")
-        .and_then(Value::as_str)
+    str_field(update, "title")
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|text| truncate_chars(text, TOOL_PAYLOAD_GUARD_CHARS))
@@ -347,14 +340,10 @@ fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
     if is_hook_tool(update) {
         return Vec::new();
     }
-    let call_id = update
-        .get("toolCallId")
-        .and_then(Value::as_str)
+    let call_id = str_field(update, "toolCallId")
         .unwrap_or("call")
         .to_string();
-    let kind = update
-        .get("kind")
-        .and_then(Value::as_str)
+    let kind = str_field(update, "kind")
         .filter(|s| !s.is_empty())
         .unwrap_or("tool");
     let input_summary = extract_tool_input_summary(update).unwrap_or_default();
@@ -369,14 +358,12 @@ fn map_tool_update(update: &Value, tool_already_started: bool) -> Vec<DriverEven
     if is_hook_tool(update) {
         return Vec::new();
     }
-    let ok = match update.get("status").and_then(Value::as_str).unwrap_or("") {
+    let ok = match str_field(update, "status").unwrap_or("") {
         "completed" => true,
         "failed" | "cancelled" | "error" => false,
         _ => return Vec::new(),
     };
-    let call_id = update
-        .get("toolCallId")
-        .and_then(Value::as_str)
+    let call_id = str_field(update, "toolCallId")
         .unwrap_or("call")
         .to_string();
     let output_summary = update
@@ -420,36 +407,26 @@ fn map_usage_update(update: &Value) -> Option<DriverEvent> {
 
 fn extract_chunk_text(update: &Value) -> Option<String> {
     let content = update.get("content")?;
-    let text = content
-        .get("text")
-        .and_then(Value::as_str)
-        .or_else(|| content.as_str())?;
+    let text = str_field(content, "text").or_else(|| content.as_str())?;
     (!text.is_empty()).then(|| text.to_string())
 }
 
 fn extract_tool_content_text(obj: &Value) -> Option<String> {
-    let parts: Vec<&str> = obj
-        .get("content")?
-        .as_array()?
-        .iter()
-        .filter_map(|item| {
-            item.get("content")
-                .and_then(|inner| inner.get("text"))
-                .and_then(Value::as_str)
-                .or_else(|| item.get("text").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .collect();
-    (!parts.is_empty()).then(|| parts.join("\n"))
+    let items = obj.get("content")?.as_array()?;
+    join_content_text(items.iter().filter_map(|item| {
+        item.get("content")
+            .and_then(|inner| str_field(inner, "text"))
+            .or_else(|| str_field(item, "text"))
+            .map(str::trim)
+    }))
 }
 
 fn pick_option_id(options: &[Value], preferred_kinds: &[&str]) -> Option<String> {
     preferred_kinds.iter().find_map(|target| {
         options
             .iter()
-            .find(|opt| opt.get("kind").and_then(Value::as_str) == Some(*target))
-            .and_then(|opt| opt.get("optionId").and_then(Value::as_str))
+            .find(|opt| str_field(opt, "kind") == Some(*target))
+            .and_then(|opt| str_field(opt, "optionId"))
             .map(str::to_string)
     })
 }

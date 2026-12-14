@@ -8,6 +8,7 @@ mod stop;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -40,6 +41,28 @@ pub struct LocalHub {
     options: LocalHubOptions,
     start_lock: tokio::sync::Mutex<()>,
     child: Mutex<Option<Child>>,
+    updating: AtomicBool,
+}
+
+/// 更新期间的同机 Hub 启动闸门：持有期间阻止 `start()` 拉起旧版 Hub；
+/// 析构时自动释放（安装失败或任务取消自动回滚），确认即将重启时调用 `commit()` 保持锁闭直至进程退出。
+pub struct UpdateGate<'a> {
+    hub: &'a LocalHub,
+    committed: bool,
+}
+
+impl UpdateGate<'_> {
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for UpdateGate<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.hub.updating.store(false, Ordering::Release);
+        }
+    }
 }
 
 impl Default for LocalHub {
@@ -58,7 +81,22 @@ impl LocalHub {
             options,
             start_lock: tokio::sync::Mutex::new(()),
             child: Mutex::new(None),
+            updating: AtomicBool::new(false),
         }
+    }
+
+    /// 进入更新中闸门：停机、安装与重启前阻止 `start()` 复活旧版 Hub。
+    pub fn enter_update_gate(&self) -> UpdateGate<'_> {
+        self.updating.store(true, Ordering::Release);
+        UpdateGate {
+            hub: self,
+            committed: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_updating(&self) -> bool {
+        self.updating.load(Ordering::Acquire)
     }
 
     pub async fn status(&self) -> LocalHubStatus {
@@ -85,7 +123,13 @@ impl LocalHub {
 
     /// 启动同机 Hub（已在运行则直接返回），等到可连接为止。
     pub async fn start(&self) -> Result<(), String> {
+        if self.updating.load(Ordering::Acquire) {
+            return Err("正在安装更新，暂不启动同机 Hub".into());
+        }
         let _guard = self.start_lock.lock().await;
+        if self.updating.load(Ordering::Acquire) {
+            return Err("正在安装更新，暂不启动同机 Hub".into());
+        }
         let dir = self.data_dir()?;
         if proc::is_ready(&dir).await {
             return Ok(());
@@ -120,6 +164,9 @@ impl LocalHub {
             // 若等待期间外部 Hub 已就绪，则直接复用，不再重复拉起。
             if proc::is_ready(&dir).await {
                 return Ok(());
+            }
+            if self.updating.load(Ordering::Acquire) {
+                return Err("正在安装更新，暂不启动同机 Hub".into());
             }
             let _ = tokio::fs::remove_file(dir.join("server.json")).await;
             let binary = match &self.options.server_bin {
@@ -275,6 +322,28 @@ mod tests {
         assert!(hub.need_spawn()?);
         assert!(!hub.stop_embedded_for_update().await?);
         assert!(hub.need_spawn()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_gate_blocks_start_and_rolls_back_on_drop() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let hub = LocalHub::with_options(LocalHubOptions {
+            data_dir: Some(dir.path().to_owned()),
+            server_bin: Some(dir.path().join("missing-server")),
+            ..Default::default()
+        });
+        let gate = hub.enter_update_gate();
+        assert!(hub.is_updating());
+        let blocked = hub.start().await.expect_err("更新期间应拒绝启动旧版 Hub");
+        assert!(blocked.contains("更新"));
+        drop(gate);
+        assert!(!hub.is_updating());
+
+        let committed = hub.enter_update_gate();
+        committed.commit();
+        assert!(hub.is_updating());
+        assert!(hub.start().await.is_err());
         Ok(())
     }
 }

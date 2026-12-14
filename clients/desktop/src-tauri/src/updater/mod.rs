@@ -6,9 +6,9 @@ use std::time::Duration;
 use mesh_connector::BRIDGE_EVENT_NAME;
 use mesh_protocol::{ErrorCode, ErrorPayload};
 use mesh_updater::{
-    ConfigError, SetUpdateConfigInput, UpdateStateDto, UpdaterConfigDto, UpdaterCore,
-    apply_config_in_dir, apply_mirror_prefix, build_check_attempts, build_download_attempts,
-    is_allowed_endpoint_download, load_config_in_dir, system_proxy_url,
+    SetUpdateConfigInput, UpdateStateDto, UpdaterConfigDto, UpdaterCore, apply_config_in_dir,
+    apply_mirror_prefix, build_check_attempts, build_download_attempts,
+    is_allowed_endpoint_download, load_config_in_dir, read_config_dto, system_proxy_url,
 };
 use tauri::{AppHandle, Emitter, Manager, State, Url};
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -39,22 +39,10 @@ fn fail(
     code: ErrorCode,
     message: String,
 ) -> ErrorPayload {
-    publish(
-        app,
-        state,
-        UpdateStateDto::Error {
-            current,
-            message: message.clone(),
-        },
-    );
+    let message = state.publish_error(current, message, |event| {
+        let _ = app.emit(BRIDGE_EVENT_NAME, event);
+    });
     ErrorPayload::new(code, message)
-}
-
-fn map_config_err(err: ConfigError) -> ErrorPayload {
-    match err {
-        ConfigError::InvalidMirror(msg) => ErrorPayload::new(ErrorCode::InvalidInput, msg),
-        ConfigError::Storage(msg) => ErrorPayload::new(ErrorCode::Storage, msg),
-    }
 }
 
 fn configured_endpoints(app: &AppHandle) -> Vec<Url> {
@@ -125,7 +113,7 @@ pub fn mesh_update_state(app: AppHandle, state: State<'_, UpdaterState>) -> Upda
 #[tauri::command]
 pub async fn mesh_update_config(app: AppHandle) -> UpdaterConfigDto {
     let dir = app.path().app_data_dir().ok();
-    UpdaterConfigDto::from_config(&load_config_in_dir(dir.as_deref()).await)
+    read_config_dto(dir.as_deref()).await
 }
 
 #[tauri::command]
@@ -136,7 +124,13 @@ pub async fn mesh_set_update_config(
     let dir = app.path().app_data_dir().ok();
     apply_config_in_dir(dir.as_deref(), input)
         .await
-        .map_err(map_config_err)
+        .map_err(|err| {
+            err.into_coded(
+                ErrorCode::InvalidInput,
+                ErrorCode::Storage,
+                ErrorPayload::new,
+            )
+        })
 }
 
 #[tauri::command]
@@ -287,9 +281,13 @@ pub async fn mesh_update_install(
         match update
             .download(
                 |chunk, total| {
-                    downloaded += chunk as u64;
+                    downloaded = downloaded.saturating_add(chunk as u64);
                     if let Some(total) = total.filter(|t| *t > 0) {
-                        let percent = (100 * downloaded / total).min(100);
+                        let percent = downloaded
+                            .saturating_mul(100)
+                            .checked_div(total)
+                            .unwrap_or(100)
+                            .min(100);
                         if percent != last_percent {
                             last_percent = percent;
                             emit_progress(percent);
@@ -332,39 +330,86 @@ pub async fn mesh_update_install(
             version,
         },
     );
-    // Windows 安装器要替换运行中的 exe，必须先停机；其它平台仅在安装成功、准备重启时停止。
+    // 停机、安装与重启期间持闸门阻止 mesh_start_local_hub 复活旧版 Hub；失败时自动释放回滚。
     #[cfg(windows)]
-    let installed = install_on_windows(
-        desktop.local_hub.stop_embedded_for_update().await,
-        || update.install(&bytes).map_err(|err| err.to_string()),
-        desktop.local_hub.start(),
-    )
-    .await;
+    let mut gate = Some(desktop.local_hub.enter_update_gate());
     #[cfg(not(windows))]
-    let installed = update
-        .install(&bytes)
-        .map_err(|err| format!("安装更新失败: {err}"));
+    let gate = Some(desktop.local_hub.enter_update_gate());
+    #[cfg(windows)]
+    let (restored_update, installed) = {
+        let stopped = desktop.local_hub.stop_embedded_for_update().await;
+        let mut slot = None;
+        let res = install_on_windows(
+            stopped,
+            || async {
+                let (returned, res) = install_blocking(update, bytes).await;
+                slot = returned;
+                res
+            },
+            || {
+                gate.take();
+            },
+            || desktop.local_hub.start(),
+        )
+        .await;
+        (slot, res)
+    };
+    #[cfg(not(windows))]
+    let (restored_update, installed) = {
+        let (returned, res) = install_blocking(update, bytes).await;
+        (returned, res.map_err(|err| format!("安装更新失败: {err}")))
+    };
     if let Err(message) = installed {
-        restore(update);
+        drop(gate);
+        if let Some(u) = restored_update {
+            restore(u);
+        }
         return Err(fail(&app, &state, current, ErrorCode::Storage, message));
     }
     #[cfg(not(windows))]
     if let Err(err) = desktop.local_hub.stop_embedded_for_update().await {
         tracing::warn!("更新已安装，重启前停止内嵌 Hub 失败: {err}");
     }
+    if let Some(g) = gate {
+        g.commit();
+    }
     app.restart();
 }
 
+async fn install_blocking(update: Update, bytes: Vec<u8>) -> (Option<Update>, Result<(), String>) {
+    match tokio::task::spawn_blocking(move || {
+        let res = update.install(&bytes).map_err(|err| err.to_string());
+        (update, res)
+    })
+    .await
+    {
+        Ok((update, res)) => (Some(update), res),
+        Err(err) => (None, Err(format!("安装任务异常中止: {err}"))),
+    }
+}
+
 #[cfg(any(windows, test))]
-async fn install_on_windows(
+async fn install_on_windows<IFut, RFut>(
     stopped: Result<bool, String>,
-    install: impl FnOnce() -> Result<(), String>,
-    restart: impl Future<Output = Result<(), String>>,
-) -> Result<(), String> {
-    let stopped = stopped.map_err(|err| format!("安装前停止内嵌 Hub 失败: {err}"))?;
-    if let Err(err) = install() {
+    install: impl FnOnce() -> IFut,
+    release_gate: impl FnOnce(),
+    restart: impl FnOnce() -> RFut,
+) -> Result<(), String>
+where
+    IFut: Future<Output = Result<(), String>>,
+    RFut: Future<Output = Result<(), String>>,
+{
+    let stopped = match stopped {
+        Ok(stopped) => stopped,
+        Err(err) => {
+            release_gate();
+            return Err(format!("安装前停止内嵌 Hub 失败: {err}"));
+        }
+    };
+    if let Err(err) = install().await {
+        release_gate();
         let mut message = format!("安装更新失败: {err}");
-        if stopped && let Err(err) = restart.await {
+        if stopped && let Err(err) = restart().await {
             message.push_str(&format!("；恢复内嵌 Hub 失败: {err}"));
         }
         return Err(message);
@@ -378,43 +423,62 @@ mod tests {
 
     #[tokio::test]
     async fn windows_install_restores_only_the_hub_stopped_by_this_attempt() {
+        use std::cell::Cell;
+
         for stopped in [false, true] {
             for installed in [false, true] {
                 let mut restarted = false;
+                let released = Cell::new(false);
                 let result = install_on_windows(
                     Ok(stopped),
-                    || {
+                    || async {
                         if installed {
                             Ok(())
                         } else {
                             Err("磁盘不足".into())
                         }
                     },
-                    async {
+                    || {
+                        released.set(true);
+                    },
+                    || async {
+                        assert!(released.get(), "恢复 Hub 前必须先释放更新闸门");
                         restarted = true;
                         Ok(())
                     },
                 )
                 .await;
+                assert_eq!(released.get(), !installed);
                 assert_eq!(restarted, stopped && !installed);
                 assert_eq!(result.is_ok(), installed);
             }
         }
-        let result = install_on_windows(Ok(true), || Err("磁盘不足".into()), async {
-            Err("端口占用".into())
-        })
+        let mut released = false;
+        let result = install_on_windows(
+            Ok(true),
+            || async { Err("磁盘不足".into()) },
+            || {
+                released = true;
+            },
+            || async { Err("端口占用".into()) },
+        )
         .await;
+        assert!(released);
         assert!(matches!(result, Err(msg) if msg.contains("磁盘不足") && msg.contains("端口占用")));
         let mut attempted = false;
+        let mut released = false;
         let result = install_on_windows(
             Err("无法停止".into()),
-            || {
+            || async {
                 attempted = true;
                 Ok(())
             },
-            async { Ok(()) },
+            || {
+                released = true;
+            },
+            || async { Ok(()) },
         )
         .await;
-        assert!(result.is_err() && !attempted);
+        assert!(result.is_err() && !attempted && released);
     }
 }

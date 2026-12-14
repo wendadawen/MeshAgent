@@ -1,4 +1,5 @@
 use super::*;
+use crate::workspace::git_diff_filter::RepoPaths;
 
 async fn init_temp_repo() -> Result<PathBuf, WorkspaceError> {
     let root = std::env::temp_dir().join(format!("mesh-git-{}", uuid::Uuid::new_v4()));
@@ -102,6 +103,21 @@ async fn git_graph_and_commit_detail_work_on_real_repo() -> Result<(), Workspace
         .ok_or_else(|| WorkspaceError::Git("missing head".into()))?;
     assert_eq!(head.message, "add note");
 
+    // 同一仓库的提交在筛选分支上不可达时，哈希搜索也不能越过分支范围。
+    let prefix = &head.sha[..12];
+    assert!(
+        ops.git_graph(&root, 20, Some("HEAD~1"), Some(prefix))
+            .await?
+            .commits
+            .is_empty()
+    );
+    assert_eq!(
+        ops.git_graph(&root, 20, Some("HEAD"), Some(prefix))
+            .await?
+            .commits
+            .len(),
+        1
+    );
     let detail = ops.git_commit_detail(&root, &head.sha, None).await?;
     assert_eq!(detail.sha, head.sha);
     assert!(
@@ -146,7 +162,7 @@ fn parse_status_files_z_preserves_unicode_spaces_renames_and_filters_sensitive()
         "?? 子目录 app/未跟踪 笔记.txt\0",
         "?? 子目录 app/.env\0",
     );
-    let parsed = git_graph::parse_status_files_z(raw, repo, data);
+    let parsed = git_graph::parse_status_files_z(raw, &RepoPaths::new(repo, data));
     assert_eq!(
         parsed
             .iter()
@@ -175,18 +191,31 @@ async fn bounded_pipes_do_not_wait_for_another_never_ending_pipe() {
     .unwrap();
     assert!(capped && err.is_empty());
     assert_eq!(out.len(), STDOUT_LIMIT);
-    let (out, err, capped) = read_pipes(tokio::io::empty(), tokio::io::repeat(0))
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_pipes(tokio::io::empty(), tokio::io::repeat(0)),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(err.to_string().contains("标准错误输出"));
+}
+
+#[tokio::test]
+async fn exact_pipe_limits_are_not_truncated() {
+    let stdout = vec![0; STDOUT_LIMIT];
+    let stderr = vec![0; STDERR_LIMIT];
+    let (out, err, capped) = read_pipes(stdout.as_slice(), stderr.as_slice())
         .await
         .unwrap();
-    assert!(capped && out.is_empty());
-    assert_eq!(err.len(), STDERR_LIMIT);
+    assert!(!capped);
+    assert_eq!((out.len(), err.len()), (STDOUT_LIMIT, STDERR_LIMIT));
 }
 
 #[test]
 fn commit_rename_and_copy_preserve_exact_destination_names() {
     let files = git_graph::parse_commit_files(
-        Path::new("."),
-        Path::new(""),
+        &RepoPaths::new(Path::new("."), Path::new("")),
         "R098\0a\0 b\t文\n \0C100\0old\0new\0A\0plain\0M\0partial",
         concat!(
             "2\t1\t\0a\0 b\t文\n \0",

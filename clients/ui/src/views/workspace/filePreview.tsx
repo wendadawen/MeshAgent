@@ -24,13 +24,29 @@ import { useDismiss } from "../hooks";
 import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FileDiffView } from "./FileDiffView";
 import { FileSearchBar, findMatchingLineNumbers } from "./FileSearchBar";
-import { base64ToBytes, EXT_LANG, fileExt, fileName, parseDelimited } from "./filePreviewHelpers";
+import {
+  base64ToBytes,
+  decodeWorkspaceImageRef,
+  EXT_LANG,
+  fileExt,
+  fileName,
+  parseDelimited,
+} from "./filePreviewHelpers";
 import { formatFileMention } from "./filesTreeHelpers";
 import { VirtualCodeLines } from "./VirtualCodeLines";
 import styles from "./FilesTab.module.css";
 
 const PdfPreview = lazy(() => import("./PdfPreview"));
 const CanvasPreview = lazy(() => import("./canvas/CanvasPreview"));
+const IMAGE_CACHE_MAX = 48;
+
+function rememberImage(cache: Map<string, string | null>, key: string, url: string | null) {
+  if (!cache.has(key) && cache.size >= IMAGE_CACHE_MAX) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, url);
+}
 
 export function FilePreviewPane(props: {
   sessionId: string;
@@ -151,8 +167,14 @@ export function FilePreviewPane(props: {
       setPdfUrl(null);
       return;
     }
-    const blob = new Blob([base64ToBytes(file.data_base64)], { type: "application/pdf" });
-    const url = URL.createObjectURL(blob);
+    let url = "";
+    try {
+      const blob = new Blob([base64ToBytes(file.data_base64)], { type: "application/pdf" });
+      url = URL.createObjectURL(blob);
+    } catch {
+      setPdfUrl(null);
+      return;
+    }
     setPdfUrl(url);
     return () => URL.revokeObjectURL(url);
   }, [isPdf, inlinePdf, file.data_base64]);
@@ -171,7 +193,7 @@ export function FilePreviewPane(props: {
 
   // 独立 HTML 改用 Blob URL 挂载，避免 WKWebView 下 srcDoc 点击页内锚点跳转 about:srcdoc 导致整帧白屏。
   useEffect(() => {
-    if (!isHtml || file.binary || viewMode !== "preview") {
+    if (!isHtml || file.binary || file.truncated || viewMode !== "preview") {
       setHtmlBlobUrl(null);
       return;
     }
@@ -179,7 +201,7 @@ export function FilePreviewPane(props: {
     const url = URL.createObjectURL(blob);
     setHtmlBlobUrl(url);
     return () => URL.revokeObjectURL(url);
-  }, [isHtml, file.binary, viewMode, file.path, file.content]);
+  }, [isHtml, file.binary, file.truncated, viewMode, file.path, file.content]);
 
   const displayedSource = useMemo(() => {
     if (!isJson || !prettyJson || file.binary) return file.content;
@@ -221,17 +243,17 @@ export function FilePreviewPane(props: {
       : isSvgType && file.data_base64
         ? `data:image/svg+xml;base64,${file.data_base64}`
         : svgBlobUrl;
+  const svgInlineHref = hasSvgInline
+    ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(file.content)}`
+    : null;
 
   const resolveMdImage = useCallback(
     async (src: string): Promise<string | null> => {
-      const stripped = src
-        .trim()
-        .replace(/^file:\/\/localhost/i, "")
-        .replace(/^file:\/\//i, "")
-        .replace(/\\/g, "/");
-      const targetPath = isAbsoluteFilePath(stripped)
-        ? stripped
-        : resolveRelativeWorkspacePath(src, file.path);
+      const decoded = decodeWorkspaceImageRef(src);
+      if (!decoded) return null;
+      const targetPath = isAbsoluteFilePath(decoded)
+        ? decoded
+        : resolveRelativeWorkspacePath(decoded, file.path);
       if (!targetPath) return null;
       const cacheKey = `${hubId ?? ""}\0${sessionId}\0${targetPath}`;
       const cache = imageCacheRef.current;
@@ -252,10 +274,10 @@ export function FilePreviewPane(props: {
             : res.mime_type === "image/svg+xml" && !res.truncated && res.content
               ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(res.content)}`
               : null;
-        cache.set(cacheKey, url);
+        rememberImage(cache, cacheKey, url);
         return url;
       } catch {
-        if (alive()) cache.set(cacheKey, null);
+        if (alive()) rememberImage(cache, cacheKey, null);
         return null;
       }
     },
@@ -272,7 +294,11 @@ export function FilePreviewPane(props: {
     [sessionId, file.path],
   );
 
-  const readCanvasData = useCallback(() => loadCanvasData(sessionId, file.path), [sessionId, file]);
+  const canvasPath = file.path;
+  const readCanvasData = useCallback(
+    () => loadCanvasData(sessionId, canvasPath),
+    [sessionId, canvasPath],
+  );
 
   return (
     <div
@@ -468,11 +494,13 @@ export function FilePreviewPane(props: {
           </Suspense>
         )
       ) : isHtml && viewMode === "preview" ? (
-        htmlBlobUrl ? (
+        file.truncated ? (
+          <div className={styles.empty}>HTML 已截断，无法安全预览完整页面，请下载原文件</div>
+        ) : htmlBlobUrl ? (
           <iframe
             title={file.path}
             src={htmlBlobUrl}
-            sandbox="allow-scripts allow-downloads"
+            sandbox="allow-scripts"
             className={styles.docFrame}
           />
         ) : (
@@ -490,7 +518,11 @@ export function FilePreviewPane(props: {
       ) : isSvg && viewMode === "preview" ? (
         imgSrc ? (
           <div className={styles.imageStage}>
-            <button type="button" className={styles.imageBtn} onClick={() => openLightbox(imgSrc)}>
+            <button
+              type="button"
+              className={styles.imageBtn}
+              onClick={() => openLightbox(svgInlineHref ?? imgSrc)}
+            >
               <img src={imgSrc} alt={file.path} className={styles.imagePreview} />
             </button>
             <span className={styles.imageMeta}>SVG · {formatBytes(file.size)}</span>

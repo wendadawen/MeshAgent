@@ -214,12 +214,13 @@ class KeepAliveService : Service() {
         }
     }
 
-    private var networkMonitor: DefaultNetworkMonitor? = null
+    private var networkMonitorHeld = false
 
     override fun onCreate() {
         super.onCreate()
-        networkMonitor = DefaultNetworkMonitor(this) { notifyNetworkChanged() }.also {
-            it.register()
+        if (!networkMonitorHeld) {
+            networkMonitorHeld = true
+            DefaultNetworkMonitor.acquire(this)
         }
     }
 
@@ -298,8 +299,10 @@ class KeepAliveService : Service() {
     }
 
     override fun onDestroy() {
-        networkMonitor?.unregister()
-        networkMonitor = null
+        if (networkMonitorHeld) {
+            networkMonitorHeld = false
+            DefaultNetworkMonitor.release()
+        }
         if (activeInstance === this) {
             activeInstance = null
         }
@@ -317,93 +320,28 @@ class KeepAliveService : Service() {
 }
 
 /**
- * 系统默认网络切换监听器（Android N+）：感知 `onAvailable`、`onLost` 与传输类型切换（Wi-Fi/蜂窝/以太网/VPN），
- * 忽略注册初始回调与信号强度抖动，并在销毁时严格反注册防止泄漏。
+ * 进程级单实例引用计数的默认网络切换监听器（Android N+）：
+ * 确保宿主 Activity 与前台保活服务同时存活时仅注册一个 `ConnectivityManager` 回调，
+ * 保活启停既不重复派发也不提前注销；直接转发到 `KeepAliveService.notifyNetworkChanged()`，避免持有宿主引用。
  */
-internal class DefaultNetworkMonitor(
-    context: Context,
-    private val onNetworkChanged: () -> Unit,
-) {
-    private val appCtx = context.applicationContext
+internal object DefaultNetworkMonitor {
     private val lock = Any()
+    private var refCount = 0
+    private var appCtx: Context? = null
     private var callback: ConnectivityManager.NetworkCallback? = null
     private var initialized = false
     private var lastNetworkHandle: Long? = null
     private var lastTransportMask = 0
 
-    fun register() {
+    fun acquire(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
-        val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val ctx = context.applicationContext
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         synchronized(lock) {
+            refCount += 1
+            appCtx = ctx
             if (callback != null) return
-            val cb = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    val trigger = synchronized(lock) {
-                        val handle = network.networkHandle
-                        val mask = readTransportMask(cm, network)
-                        if (!initialized) {
-                            initialized = true
-                            lastNetworkHandle = handle
-                            lastTransportMask = mask
-                            false
-                        } else if (lastNetworkHandle != handle) {
-                            lastNetworkHandle = handle
-                            lastTransportMask = mask
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    if (trigger) onNetworkChanged()
-                }
-
-                override fun onLost(network: Network) {
-                    val trigger = synchronized(lock) {
-                        val handle = network.networkHandle
-                        if (initialized && (lastNetworkHandle == null || lastNetworkHandle == handle)) {
-                            lastNetworkHandle = null
-                            lastTransportMask = 0
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    if (trigger) onNetworkChanged()
-                }
-
-                override fun onCapabilitiesChanged(
-                    network: Network,
-                    networkCapabilities: NetworkCapabilities,
-                ) {
-                    val trigger = synchronized(lock) {
-                        val handle = network.networkHandle
-                        val mask = transportMask(networkCapabilities)
-                        when {
-                            !initialized -> {
-                                initialized = true
-                                lastNetworkHandle = handle
-                                lastTransportMask = mask
-                                false
-                            }
-                            lastNetworkHandle != handle -> {
-                                lastNetworkHandle = handle
-                                lastTransportMask = mask
-                                true
-                            }
-                            lastTransportMask != 0 && mask != 0 && lastTransportMask != mask -> {
-                                lastTransportMask = mask
-                                true
-                            }
-                            lastTransportMask == 0 && mask != 0 -> {
-                                lastTransportMask = mask
-                                false
-                            }
-                            else -> false
-                        }
-                    }
-                    if (trigger) onNetworkChanged()
-                }
-            }
+            val cb = createCallback(cm)
             try {
                 cm.registerDefaultNetworkCallback(cb)
                 callback = cb
@@ -413,22 +351,99 @@ internal class DefaultNetworkMonitor(
         }
     }
 
-    fun unregister() {
-        val cb = synchronized(lock) {
-            val current = callback ?: return
+    fun release() {
+        val (ctx, cb) = synchronized(lock) {
+            if (refCount > 0) refCount -= 1
+            if (refCount > 0) return
+            val current = callback ?: run {
+                appCtx = null
+                return
+            }
+            val savedCtx = appCtx
             callback = null
+            appCtx = null
             initialized = false
             lastNetworkHandle = null
             lastTransportMask = 0
-            current
+            savedCtx to current
         }
-        val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val cm = ctx?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         try {
             cm.unregisterNetworkCallback(cb)
         } catch (_: Exception) {
             // 忽略系统侧已自动解绑异常
         }
     }
+
+    private fun createCallback(cm: ConnectivityManager): ConnectivityManager.NetworkCallback =
+        object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val trigger = synchronized(lock) {
+                    val handle = network.networkHandle
+                    val mask = readTransportMask(cm, network)
+                    if (!initialized) {
+                        initialized = true
+                        lastNetworkHandle = handle
+                        lastTransportMask = mask
+                        false
+                    } else if (lastNetworkHandle != handle) {
+                        lastNetworkHandle = handle
+                        lastTransportMask = mask
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (trigger) KeepAliveService.notifyNetworkChanged()
+            }
+
+            override fun onLost(network: Network) {
+                val trigger = synchronized(lock) {
+                    val handle = network.networkHandle
+                    if (initialized && (lastNetworkHandle == null || lastNetworkHandle == handle)) {
+                        lastNetworkHandle = null
+                        lastTransportMask = 0
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (trigger) KeepAliveService.notifyNetworkChanged()
+            }
+
+            override fun onCapabilitiesChanged(
+                network: Network,
+                networkCapabilities: NetworkCapabilities,
+            ) {
+                val trigger = synchronized(lock) {
+                    val handle = network.networkHandle
+                    val mask = transportMask(networkCapabilities)
+                    when {
+                        !initialized -> {
+                            initialized = true
+                            lastNetworkHandle = handle
+                            lastTransportMask = mask
+                            false
+                        }
+                        lastNetworkHandle != handle -> {
+                            lastNetworkHandle = handle
+                            lastTransportMask = mask
+                            true
+                        }
+                        lastTransportMask != 0 && mask != 0 && lastTransportMask != mask -> {
+                            lastTransportMask = mask
+                            true
+                        }
+                        lastTransportMask == 0 && mask != 0 -> {
+                            lastTransportMask = mask
+                            false
+                        }
+                        else -> false
+                    }
+                }
+                if (trigger) KeepAliveService.notifyNetworkChanged()
+            }
+        }
 
     private fun readTransportMask(cm: ConnectivityManager, network: Network): Int {
         return try {

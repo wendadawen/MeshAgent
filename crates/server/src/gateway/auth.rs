@@ -303,7 +303,13 @@ impl AuthService {
             if !in_cache {
                 self.valid_token_hashes.write().await.insert(hash);
             }
-            self.store.touch_link(&link.info.id, now_ms()).await?;
+            // 最近在线时间属于审计元信息，写盘瞬时失败仅告警，不得拒绝合法认证。
+            if let Err(err) = self.store.touch_link(&link.info.id, now_ms()).await {
+                tracing::warn!(
+                    link_id = %link.info.id,
+                    "更新 Link 最近在线时间失败，已放行合法认证: {err}"
+                );
+            }
             return Ok(Principal {
                 link_id: link.info.id,
             });
@@ -510,82 +516,3 @@ fn remove_quietly(path: &Path) {
 #[cfg(test)]
 #[path = "auth_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod cache_toctou_tests {
-    use super::*;
-    use crate::storage::SqliteStore;
-    use tokio::sync::Barrier;
-
-    async fn pair_device(auth: &AuthService, name: &str) -> LinkInfo {
-        let (code, _) = auth.create_pairing_code("Hub", &[], None).await.unwrap();
-        auth.redeem_pairing_code("local", &code, name)
-            .await
-            .unwrap()
-            .0
-    }
-
-    async fn evict_epoch(auth: &AuthService, id: &str) -> u64 {
-        let mut guard = auth.links_cache.write().await;
-        guard.1.remove(id);
-        guard.0
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn link_cache_epoch_blocks_stale_backfill_across_revoke_and_rename() {
-        let dir = std::env::temp_dir().join(format!("mesh-auth-toctou-{}", Uuid::new_v4()));
-        let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&dir).await.unwrap());
-        let auth = Arc::new(AuthService::open(store, &dir).await.unwrap());
-        let admin = pair_device(&auth, "主端").await;
-        let victim = pair_device(&auth, "待撤端").await;
-
-        // 1. 读未命中后、写回前发生 revoke_link：旧代次回填必须被拒绝。
-        let stale_epoch = evict_epoch(&auth, &victim.id).await;
-        assert!(auth.revoke_link(&admin.id, &victim.id).await.unwrap());
-        auth.cache_link_if_epoch(&victim.id, &victim, stale_epoch)
-            .await;
-        assert!(matches!(
-            auth.link(&victim.id).await,
-            Err(AuthError::Unauthorized)
-        ));
-
-        // 2. 读未命中后、写回前发生 rename_link：旧名称不得覆盖新名称。
-        let rename_epoch = evict_epoch(&auth, &admin.id).await;
-        assert_eq!(
-            auth.rename_link(&admin.id, "主端新名").await.unwrap().name,
-            "主端新名"
-        );
-        auth.cache_link_if_epoch(&admin.id, &admin, rename_epoch)
-            .await;
-        assert_eq!(auth.link(&admin.id).await.unwrap().name, "主端新名");
-
-        // 3. 多轮并发竞态：多路 link() 与 revoke_link() 并发撞击，撤销后绝不被回填污染。
-        for round in 0..12 {
-            let temp = pair_device(&auth, &format!("并发端-{round}")).await;
-            let _ = evict_epoch(&auth, &temp.id).await;
-            let bar = Arc::new(Barrier::new(7));
-            let mut tasks = Vec::with_capacity(6);
-            for _ in 0..6 {
-                let (a, b, id) = (Arc::clone(&auth), Arc::clone(&bar), temp.id.clone());
-                tasks.push(tokio::spawn(async move {
-                    b.wait().await;
-                    let _ = a.link(&id).await;
-                }));
-            }
-            let (a, aid, tid) = (Arc::clone(&auth), admin.id.clone(), temp.id.clone());
-            let rev = tokio::spawn(async move {
-                bar.wait().await;
-                a.revoke_link(&aid, &tid).await
-            });
-            for h in tasks {
-                h.await.unwrap();
-            }
-            assert!(rev.await.unwrap().unwrap());
-            assert!(matches!(
-                auth.link(&temp.id).await,
-                Err(AuthError::Unauthorized)
-            ));
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}

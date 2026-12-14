@@ -2,11 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type {
-  BridgeCapabilities,
-  HubConnectionState,
-  HubEntry,
-} from "../src/bridge/interface";
+import type { BridgeCapabilities, HubConnectionState, HubEntry } from "../src/bridge/interface";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import { createMockHub } from "../src/bridge/mockHub";
 import type { Command, LinkInfo, Reply } from "../src/protocol";
@@ -40,7 +36,10 @@ const REMOTE_HUB: HubEntry = testHub("hub-remote", "工作室 Mac", {
 });
 
 function makeLink(overrides: Partial<LinkInfo> & Pick<LinkInfo, "id" | "name">): LinkInfo {
-  return testLink(overrides.id, overrides.name, { last_seen_at: Date.now() - 60_000, ...overrides });
+  return testLink(overrides.id, overrides.name, {
+    last_seen_at: Date.now() - 60_000,
+    ...overrides,
+  });
 }
 
 async function setupMockBridge(opts: {
@@ -97,7 +96,11 @@ async function setupMockBridge(opts: {
     }),
   });
 
-  usePrefs.setState({ lastHubId: opts.hub.hubId, last: { permission: "auto", dir: null }, lastByHub: {} });
+  usePrefs.setState({
+    lastHubId: opts.hub.hubId,
+    last: { permission: "auto", dir: null },
+    lastByHub: {},
+  });
   const stop = startConnection(bridge);
   await waitFor(() => {
     const s = useMesh.getState();
@@ -172,9 +175,9 @@ describe("设备配对、平等管理与身份安全边界", () => {
     mockHub.pairHub(codeReply?.type === "pairing_code" ? codeReply.code : "");
     const second = mockHub.currentLink();
     expect(second).not.toBeNull();
-    expect(() =>
-      mockHub.answer({ type: "revoke_link", link_id: second?.id ?? "" }),
-    ).toThrow(expect.objectContaining({ code: "invalid_input" }));
+    expect(() => mockHub.answer({ type: "revoke_link", link_id: second?.id ?? "" })).toThrow(
+      expect.objectContaining({ code: "invalid_input" }),
+    );
     expect(mockHub.answer({ type: "revoke_link", link_id: first?.id ?? "" })).toEqual({
       type: "ok",
     });
@@ -213,7 +216,9 @@ describe("设备配对、平等管理与身份安全边界", () => {
       ]);
       unmount();
 
-      const settingsView = render(<SettingsView narrow={false} collapsed={false} onExpand={() => {}} />);
+      const settingsView = render(
+        <SettingsView narrow={false} collapsed={false} onExpand={() => {}} />,
+      );
       expect(screen.getByRole("button", { name: "Hub 服务" })).toBeTruthy();
       expect(screen.getByRole("button", { name: "Link" })).toBeTruthy();
       expect(screen.getByRole("button", { name: "外部 MCP" })).toBeTruthy();
@@ -256,7 +261,9 @@ describe("设备配对、平等管理与身份安全边界", () => {
       expect(useMesh.getState().currentLink).toBeNull();
       useMesh.setState({ settingsPage: "links", links: [peer, self] });
 
-      const settings = render(<SettingsView narrow={false} collapsed={false} onExpand={() => {}} />);
+      const settings = render(
+        <SettingsView narrow={false} collapsed={false} onExpand={() => {}} />,
+      );
       expect(screen.queryByRole("button", { name: "Hub 服务" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Link" })).toBeNull();
       expect(screen.queryByRole("button", { name: "外部 MCP" })).toBeNull();
@@ -275,9 +282,9 @@ describe("设备配对、平等管理与身份安全边界", () => {
       // 身份未确认时无法识别本机，严禁渲染踢下线按钮防误自撤
       expect(screen.queryByRole("button", { name: "踢下线" })).toBeNull();
       // 在线态不再由 hasLink 假门禁拦截页面渲染
-      expect((screen.getByRole("button", { name: "生成配对码" }) as HTMLButtonElement).disabled).toBe(
-        false,
-      );
+      expect(
+        (screen.getByRole("button", { name: "生成配对码" }) as HTMLButtonElement).disabled,
+      ).toBe(false);
       expect(screen.getByRole("button", { name: "停止" })).toBeTruthy();
 
       // 身份确认后撤销断线：立即清空 currentLink、links 与 externalMcps，并进入离线只读态
@@ -291,9 +298,9 @@ describe("设备配对、平等管理与身份安全边界", () => {
       expect(useMesh.getState().currentLink).toBeNull();
       expect(useMesh.getState().links).toEqual([]);
       expect(useMesh.getState().externalMcps).toEqual([]);
-      expect((screen.getByRole("button", { name: "生成配对码" }) as HTMLButtonElement).disabled).toBe(
-        true,
-      );
+      expect(
+        (screen.getByRole("button", { name: "生成配对码" }) as HTMLButtonElement).disabled,
+      ).toBe(true);
       expect(screen.queryByRole("button", { name: "停止" })).toBeNull();
       expect(screen.getByText("请先连接 Hub 后管理 MCP")).toBeTruthy();
     } finally {
@@ -303,7 +310,12 @@ describe("设备配对、平等管理与身份安全边界", () => {
 
   it("撤销断线后迟到的身份回包不能重新恢复 currentLink 与 links", async () => {
     const self = makeLink({ id: "late", name: "设备" });
-    const env = await setupMockBridge({ hub: REMOTE_HUB, currentLink: self, links: [self], holdCurrentLink: true });
+    const env = await setupMockBridge({
+      hub: REMOTE_HUB,
+      currentLink: self,
+      links: [self],
+      holdCurrentLink: true,
+    });
     try {
       env.emitState({ state: "disconnected", reason: { code: "unauthorized", detail: "revoked" } });
       await act(async () => env.resolveLateLinks([self]));

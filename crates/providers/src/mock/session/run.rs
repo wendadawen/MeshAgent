@@ -275,11 +275,9 @@ fn summarize(text: &str) -> String {
 
 async fn wait_oneshot<T>(ctrl: &TurnCtrl, mut rx: oneshot::Receiver<T>) -> Option<T> {
     loop {
-        if ctrl.cancel.load(Ordering::SeqCst) {
-            return None;
-        }
         let notified = ctrl.notify.notified();
         tokio::pin!(notified);
+        notified.as_mut().enable();
         if ctrl.cancel.load(Ordering::SeqCst) {
             return None;
         }
@@ -297,11 +295,9 @@ async fn wait_oneshot<T>(ctrl: &TurnCtrl, mut rx: oneshot::Receiver<T>) -> Optio
 
 async fn until_cancelled(ctrl: &TurnCtrl) {
     loop {
-        if ctrl.cancel.load(Ordering::SeqCst) {
-            return;
-        }
         let notified = ctrl.notify.notified();
         tokio::pin!(notified);
+        notified.as_mut().enable();
         if ctrl.cancel.load(Ordering::SeqCst) {
             return;
         }

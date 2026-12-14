@@ -2,19 +2,14 @@
 
 import type { SaveFileInput } from "../bridge/interface";
 import type { FileChunk } from "../protocol";
+import { base64ToBytes, isCanonicalBase64 } from "./bytes";
 import { currentHubEpoch, invoke, isHubEpoch, saveNativeFile } from "./connection";
 import { errorLine, fail, reportError, unexpected } from "./errors";
 import { dismissToast, toast, useMesh } from "./store";
 
 const BASE64_CHUNK_CHARS = 512 * 1024;
+const CHUNK_WAIT_MS = 30_000;
 const activeDownloads = new Map<string, AbortController>();
-
-function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
 
 async function saveChunks(input: SaveFileInput): Promise<void> {
   const saved = await saveNativeFile(input);
@@ -33,7 +28,8 @@ async function saveChunks(input: SaveFileInput): Promise<void> {
   document.body.appendChild(link);
   link.click();
   link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  // 浏览器开始读取 Blob 可能晚于 click，延迟回收避免下载被掐断。
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
 /** 保存已经在界面内存中的图片等小文件。 */
@@ -64,7 +60,22 @@ function waitForChunk(
   signal: AbortSignal,
 ): Promise<FileChunk> {
   return new Promise((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      fn();
+    };
+    const onAbort = () => finish(() => reject(signal.reason));
+    const timer = window.setTimeout(() => {
+      finish(() => reject(fail("timeout", "读取文件分片超时")));
+    }, CHUNK_WAIT_MS);
+    if (signal.aborted) {
+      finish(() => reject(signal.reason));
+      return;
+    }
     signal.addEventListener("abort", onAbort, { once: true });
     void invoke({
       type: "workspace_read_file_chunk",
@@ -74,11 +85,13 @@ function waitForChunk(
       revision,
     })
       .then((reply) => {
-        if (reply.type !== "file_chunk") throw unexpected(reply);
-        resolve(reply);
+        if (reply.type !== "file_chunk") {
+          finish(() => reject(unexpected(reply)));
+          return;
+        }
+        finish(() => resolve(reply));
       })
-      .catch(reject)
-      .finally(() => signal.removeEventListener("abort", onAbort));
+      .catch((err: unknown) => finish(() => reject(err)));
   });
 }
 
@@ -128,7 +141,7 @@ export async function downloadWorkspaceFile(
           chunk.offset !== offset ||
           chunk.size !== size ||
           chunk.revision !== revision ||
-          base64.length % 4 !== 0 ||
+          !isCanonicalBase64(base64) ||
           base64.length > BASE64_CHUNK_CHARS ||
           offset + count > size ||
           (count === 0 && offset !== size)

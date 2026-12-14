@@ -1,5 +1,6 @@
 //! 归档与恢复：串行停机、按主会话级联并发布状态；Hub 不自动提交、清理或删除 Git 目录与分支。
 
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 use mesh_protocol::{CollabTurn, CollabTurnStatus, Event, Session, SessionStatus};
@@ -71,7 +72,7 @@ impl SessionManager {
         self.close_child_collab_turns(parent_id, child_id).await
     }
 
-    /// 闭合单个子会话遗留的 `Running` 协作轮次并将其未处理轮次全部标记已处理（对应父归档里按子会话的那部分收尾）。
+    /// 闭合单个子会话遗留的 `Running` 协作轮次，并将已终态但未处理的轮次通过 `mark_collab_turns_handled` 标为已处理。
     async fn close_child_collab_turns(
         &self,
         parent_id: &str,
@@ -82,16 +83,20 @@ impl SessionManager {
             .list_collab_turns(parent_id, Some(child_id), true)
             .await
             .map_err(engine::map_store)?;
+        if turns.is_empty() {
+            return Ok(());
+        }
         let now = now_ms();
+        let mut terminal_ids = Vec::new();
         let guard = self.engine.publish_lock.lock().await;
         for turn in turns {
-            let running = turn.status == CollabTurnStatus::Running;
+            if turn.status != CollabTurnStatus::Running {
+                terminal_ids.push(turn.turn_id);
+                continue;
+            }
+            let turn_id = turn.turn_id.clone();
             let closed = CollabTurn {
-                status: if running {
-                    CollabTurnStatus::Interrupted
-                } else {
-                    turn.status
-                },
+                status: CollabTurnStatus::Interrupted,
                 handled_at: Some(now),
                 finished_at: turn.finished_at.or(Some(now)),
                 ..turn
@@ -104,9 +109,21 @@ impl SessionManager {
                     }
                 }
                 Err(StoreError::Conflict(reason)) => {
-                    tracing::debug!(child_id, %reason, "协作轮次已被并发闭合，跳过");
+                    tracing::debug!(child_id, %reason, "协作轮次已被并发闭合，改由已处理标记兜底");
+                    terminal_ids.push(turn_id);
                 }
                 Err(err) => return Err(engine::map_store(err)),
+            }
+        }
+        if !terminal_ids.is_empty() {
+            let changed = store
+                .mark_collab_turns_handled(parent_id, &terminal_ids, now)
+                .await
+                .map_err(engine::map_store)?;
+            for saved in changed {
+                if let Err(err) = publish_collab_turn_locked(&self.engine, &guard, saved).await {
+                    tracing::warn!(child_id, "广播子会话归档后的协作已处理回执失败: {err}");
+                }
             }
         }
         Ok(())
@@ -146,8 +163,37 @@ impl SessionManager {
                 .list_child_sessions(session_id, true)
                 .await
                 .map_err(engine::map_store)?;
+            let children_with_turns: HashSet<String> = self
+                .engine
+                .store
+                .list_collab_turns(session_id, None, false)
+                .await
+                .map_err(engine::map_store)?
+                .into_iter()
+                .map(|turn| turn.child_id)
+                .collect();
             let mut first_err = None;
             for child in children.into_iter().filter(|c| c.archived) {
+                if !children_with_turns.contains(&child.id) {
+                    // 0 协作轮次且从未产生过对话回合的子会话属于首轮派发失败被作废回收的孤儿子会话，
+                    // 恢复父会话时保持其归档状态，避免无效孤儿复活；已有直聊历史的子会话照常恢复。
+                    let had_dialogue = !self
+                        .engine
+                        .store
+                        .list_session_events_range_by_types(
+                            &child.id,
+                            None,
+                            None,
+                            &["user_message", "turn_started"],
+                            1,
+                        )
+                        .await
+                        .map_err(engine::map_store)?
+                        .is_empty();
+                    if !had_dialogue {
+                        continue;
+                    }
+                }
                 if let Err(err) = self.set_archived(&child.id, false, true).await {
                     tracing::warn!(child_id = %child.id, "级联恢复子会话失败: {err}");
                     if first_err.is_none() {

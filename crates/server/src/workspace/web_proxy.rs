@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt, stream::SplitSink};
+use futures_util::{StreamExt, stream::SplitSink};
 use mesh_protocol::ExternalMcpServer;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -22,8 +22,10 @@ use tokio_tungstenite::tungstenite::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
 
+use crate::workspace::loopback_mcp::arm_shutdown;
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web::{ProxyTargetDecision, WebPreviewManager};
+use crate::workspace::web_stream::send_ws_timed as write;
 
 #[path = "web_proxy_handshake.rs"]
 mod handshake;
@@ -65,8 +67,7 @@ impl WebCdpProxy {
             shutdown: Arc::clone(&shutdown),
         });
         let p = Arc::clone(&proxy);
-        let mut stop = Box::pin(shutdown.notified_owned());
-        stop.as_mut().enable();
+        let stop = arm_shutdown(&shutdown);
         tokio::spawn(async move {
             // 接入循环退出后关闭发送端，同时取消所有握手、在途写入与存量转发。
             let (running, _) = watch::channel(());
@@ -197,10 +198,6 @@ fn fstr<'a>(v: Option<&'a Value>, key: &str) -> Option<&'a str> {
     v.and_then(|o| o.get(key)).and_then(Value::as_str)
 }
 
-async fn write(sink: &mut (impl futures_util::Sink<Message> + Unpin), msg: Message) -> bool {
-    matches!(timeout(WRITE_TIMEOUT, sink.send(msg)).await, Ok(Ok(())))
-}
-
 enum Pending {
     Create,
     Attach(String),
@@ -222,6 +219,7 @@ struct RelayMaps {
 struct RelayState {
     web: WebPreviewManager,
     owner_id: String,
+    generation: u64,
     c_sink: ClientSink,
     u_sink: UpSink,
     maps: RelayMaps,
@@ -481,7 +479,10 @@ impl RelayState {
                 Some(Pending::Create) => {
                     let created = val.pointer("/result/targetId").and_then(Value::as_str);
                     if let Some(tid) = created
-                        && self.web.proxy_register_target(tid, &self.owner_id).await
+                        && self
+                            .web
+                            .proxy_commit_target(tid, &self.owner_id, self.generation)
+                            .await
                     {
                         self.notify(Some(tid.to_owned()), true);
                     }
@@ -538,6 +539,7 @@ async fn run_filtered_relay(
 ) {
     let ((c_sink, mut c_stream), (u_sink, mut u_stream)) = (client_ws.split(), up_ws.split());
     let mut st = RelayState {
+        generation: web.owner_generation(&owner_id).await,
         web,
         owner_id,
         c_sink,

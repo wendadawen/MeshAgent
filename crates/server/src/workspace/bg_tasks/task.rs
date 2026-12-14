@@ -314,12 +314,16 @@ impl SessionTasks {
 pub(super) async fn take_and_cancel_session(
     tasks: &Mutex<HashMap<String, SessionTasks>>,
     session_id: &str,
+    commands: &mut Vec<Arc<ManagedTask>>,
 ) -> Option<Arc<Mutex<()>>> {
     let mut guard = tasks.lock().await;
     guard.remove(session_id).map(|bucket| {
         let now = now_ms();
         for task in bucket.items {
             task.cancel_running(now);
+            if task.kind == BgTaskKind::Command {
+                commands.push(task);
+            }
         }
         bucket.wake_gate
     })

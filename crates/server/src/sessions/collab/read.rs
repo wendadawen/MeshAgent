@@ -17,6 +17,13 @@ const MAX_COLLAB_READ_CHARS: usize = 64_000;
 const COLLAB_EVENT_PAGE_LIMIT: u32 = 256;
 const COLLAB_MAX_EVENT_PAGES: usize = 32;
 const MAX_COLLAB_TURN_EVENTS_LIMIT: u32 = 500;
+/// 提取协作正文仅需的 4 类事件，在 SQLite 层过滤掉高频思考/工具事件，避免长轮次触及页上限截丢末尾答案。
+const COLLAB_TEXT_EVENT_TYPES: &[&str] = &[
+    "text_delta",
+    "stream_rollback",
+    "turn_started",
+    "turn_finished",
+];
 
 /// 单轮协作结果的只读快照（严格限定在 `[start_seq, end_seq]` 区间内，绝不消费 `handled_at`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,10 +279,11 @@ impl SessionManager {
             let page = self
                 .engine
                 .store
-                .list_session_events_range(
+                .list_session_events_range_by_types(
                     &turn.child_id,
                     cursor,
                     turn.end_seq,
+                    COLLAB_TEXT_EVENT_TYPES,
                     COLLAB_EVENT_PAGE_LIMIT,
                 )
                 .await

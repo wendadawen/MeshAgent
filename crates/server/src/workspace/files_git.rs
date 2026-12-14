@@ -8,7 +8,8 @@ use mesh_protocol::FileEntry;
 
 use crate::workspace::files::to_slash_path;
 use crate::workspace::git::{resolve_repo_root_with_timeout, run_git_io};
-use crate::workspace::git_diff_filter::{is_raw_repo_path_sensitive, parse_porcelain_z};
+use crate::workspace::git_diff_filter::{parse_porcelain_z, with_repo_paths};
+use crate::workspace::traits::WorkspaceError;
 
 const GIT_TREE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -78,23 +79,25 @@ pub(super) async fn annotate_entries(
     canon_root: &Path,
     target: &Path,
     data_dir: &Path,
-    entries: &mut [FileEntry],
-) {
+    mut entries: Vec<FileEntry>,
+) -> Result<Vec<FileEntry>, WorkspaceError> {
     if entries.is_empty() {
-        return;
+        return Ok(entries);
     }
     let Ok(Some(repo_root)) = resolve_repo_root_with_timeout(target, GIT_TREE_TIMEOUT).await else {
-        return;
+        return Ok(entries);
     };
     let canon_repo = tokio::fs::canonicalize(&repo_root)
         .await
         .unwrap_or(repo_root);
     let Ok(target_strip) = target.strip_prefix(&canon_repo) else {
-        return;
+        return Ok(entries);
     };
-    let target_repo_rel = to_slash_path(target_strip);
-    // 仅当会话根与当前仓库根一致（位于同一仓库子目录）时下发 git_path，避免子模块或多仓库父目录单文件 Diff 跨仓错配。
-    let emit_git_path = canon_root != canon_repo && canon_root.starts_with(&canon_repo);
+    let Some(target_repo_rel) = to_slash_path(target_strip) else {
+        return Ok(entries);
+    };
+    // 子目录和软链别名可有不同的 Git 路径，子模块或多仓库父目录则不能跨仓下发。
+    let emit_git_path = canon_root.starts_with(&canon_repo);
 
     let mut status_args: Vec<&str> = vec![
         "--literal-pathspecs",
@@ -129,95 +132,100 @@ pub(super) async fn annotate_entries(
         ),
     );
 
-    let mut ignored_set: HashSet<String> = HashSet::new();
-    if let Ok(out) = ignore_res
-        && !out.truncated
-        && !out.stdout.is_empty()
-    {
-        for raw in out.stdout.split('\0') {
-            let trimmed = raw.trim_end_matches('/');
-            if !trimmed.is_empty() {
-                ignored_set.insert(trimmed.to_owned());
-            }
-        }
-    }
-
-    let mut by_name: HashMap<String, usize> = HashMap::with_capacity(entries.len());
-    for (idx, entry) in entries.iter_mut().enumerate() {
-        let repo_rel = join_repo_rel(&target_repo_rel, &entry.name);
-        if ignored_set.contains(&repo_rel) {
-            entry.git_ignored = true;
-        }
-        by_name.insert(entry.name.clone(), idx);
-    }
-
-    let Ok(status_out) = status_res else {
-        return;
-    };
-    if !status_out.ok || status_out.truncated {
-        return;
-    }
-
-    let target_prefix = if target_repo_rel.is_empty() {
-        String::new()
-    } else {
-        format!("{target_repo_rel}/")
-    };
-    let mut target_inside_untracked = false;
-
-    for rec in parse_porcelain_z(&status_out.stdout, &canon_repo, data_dir) {
-        let Some((code, staged_only)) = classify_xy(rec.x, rec.y) else {
-            continue;
-        };
-
-        if rec.x == '?'
-            && rec.y == '?'
-            && rec.is_trailing_dir
-            && (rec.path == target_repo_rel
-                || (!target_repo_rel.is_empty()
-                    && target_repo_rel.starts_with(&format!("{}/", rec.path))))
+    with_repo_paths(&canon_repo, data_dir, move |paths| {
+        let mut ignored_set: HashSet<String> = HashSet::new();
+        if let Ok(out) = ignore_res
+            && !out.truncated
+            && !out.stdout.is_empty()
         {
-            target_inside_untracked = true;
-            continue;
+            for raw in out.stdout.split('\0') {
+                let trimmed = raw.trim_end_matches('/');
+                if !trimmed.is_empty() {
+                    ignored_set.insert(trimmed.to_owned());
+                }
+            }
         }
 
-        let Some(rest) = rec.path.strip_prefix(&target_prefix) else {
-            continue;
+        let mut by_name: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+        for (idx, entry) in entries.iter_mut().enumerate() {
+            let repo_rel = join_repo_rel(&target_repo_rel, &entry.name);
+            if ignored_set.contains(&repo_rel) {
+                entry.git_ignored = true;
+            }
+            by_name.insert(entry.name.clone(), idx);
+        }
+
+        let Ok(status_out) = status_res else {
+            return entries;
         };
-        if let Some((child_dir, _)) = rest.split_once('/') {
-            if let Some(&idx) = by_name.get(child_dir)
-                && entries[idx].is_dir
-            {
-                merge_status(&mut entries[idx].git_status, code);
-            }
-        } else if let Some(&idx) = by_name.get(rest) {
-            let entry = &mut entries[idx];
-            merge_status(&mut entry.git_status, code);
-            if !entry.is_dir {
-                entry.git_staged = staged_only;
-            }
+        if !status_out.ok || status_out.truncated {
+            return entries;
         }
-    }
 
-    if target_inside_untracked {
-        for entry in entries.iter_mut() {
-            if entry.git_ignored || entry.git_status.is_some() {
+        let target_prefix = if target_repo_rel.is_empty() {
+            String::new()
+        } else {
+            format!("{target_repo_rel}/")
+        };
+        let mut target_inside_untracked = false;
+
+        for rec in parse_porcelain_z(&status_out.stdout, paths) {
+            let Some((code, staged_only)) = classify_xy(rec.x, rec.y) else {
+                continue;
+            };
+
+            if rec.x == '?'
+                && rec.y == '?'
+                && rec.is_trailing_dir
+                && (rec.path == target_repo_rel
+                    || (!target_repo_rel.is_empty()
+                        && target_repo_rel.starts_with(&format!("{}/", rec.path))))
+            {
+                target_inside_untracked = true;
                 continue;
             }
-            let repo_rel = join_repo_rel(&target_repo_rel, &entry.name);
-            if !is_raw_repo_path_sensitive(&canon_repo, data_dir, &repo_rel) {
-                entry.git_status = Some("U".into());
-            }
-        }
-    }
 
-    if emit_git_path {
-        for entry in entries.iter_mut() {
-            if !entry.is_dir && entry.git_status.is_some() {
-                entry.git_path = Some(join_repo_rel(&target_repo_rel, &entry.name));
+            let Some(rest) = rec.path.strip_prefix(&target_prefix) else {
+                continue;
+            };
+            if let Some((child_dir, _)) = rest.split_once('/') {
+                if let Some(&idx) = by_name.get(child_dir)
+                    && entries[idx].is_dir
+                {
+                    merge_status(&mut entries[idx].git_status, code);
+                }
+            } else if let Some(&idx) = by_name.get(rest) {
+                let entry = &mut entries[idx];
+                merge_status(&mut entry.git_status, code);
+                if !entry.is_dir {
+                    entry.git_staged = staged_only;
+                }
             }
         }
-    }
+
+        if target_inside_untracked {
+            for entry in entries.iter_mut() {
+                if entry.git_ignored || entry.git_status.is_some() {
+                    continue;
+                }
+                let repo_rel = join_repo_rel(&target_repo_rel, &entry.name);
+                if !paths.sensitive(&repo_rel) {
+                    entry.git_status = Some("U".into());
+                }
+            }
+        }
+
+        if emit_git_path {
+            for entry in entries.iter_mut() {
+                if !entry.is_dir && entry.git_status.is_some() {
+                    let repo_path = join_repo_rel(&target_repo_rel, &entry.name);
+                    entry.git_path = (repo_path != entry.path).then_some(repo_path);
+                }
+            }
+        }
+        entries
+    })
+    .await
 }
 
 #[cfg(test)]

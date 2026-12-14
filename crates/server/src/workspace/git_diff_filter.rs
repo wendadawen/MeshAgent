@@ -1,75 +1,142 @@
-//! Git diff / status 敏感路径过滤器：拦截 `diff --git`、`diff --cc`、`diff --combined`、重命名与二进制段中的凭据文件。
+//! Git diff / status 路径策略：文件头按 Git C 风格解码；`-z` 原始路径不反转义、不剥前缀。
 
-use std::path::Path;
+use crate::workspace::external_files::PathPolicy;
+use crate::workspace::traits::WorkspaceError;
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
-use crate::workspace::external_files;
+pub(super) struct RepoPaths {
+    root: PathBuf,
+    policy: PathPolicy,
+}
 
-pub(super) fn unquote_git_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
-        return trimmed.to_owned();
-    };
-    let bytes = inner.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'n' => out.push(b'\n'),
-                b't' => out.push(b'\t'),
-                b'r' => out.push(b'\r'),
-                b'"' => out.push(b'"'),
-                b'\\' => out.push(b'\\'),
-                b'0'..=b'7'
-                    if i + 3 < bytes.len()
-                        && bytes[i + 1..i + 4].iter().all(|b| matches!(b, b'0'..=b'7')) =>
-                {
-                    if let Ok(val) = u8::from_str_radix(&inner[i + 1..i + 4], 8) {
-                        out.push(val);
-                        i += 4;
-                        continue;
-                    }
-                    out.push(bytes[i + 1]);
-                }
-                other => out.push(other),
-            }
-            i += 2;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
+impl RepoPaths {
+    pub(super) fn new(root: &Path, data: &Path) -> Self {
+        Self {
+            root: root.to_owned(),
+            policy: PathPolicy::new(data),
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+
+    // 先查逻辑名再查真实目标，二者任一命中即拦截。
+    pub(super) fn sensitive(&self, rel: &str) -> bool {
+        if rel.is_empty() || rel == "/dev/null" {
+            return false;
+        }
+        let joined = self.root.join(rel);
+        self.policy.is_sensitive(&joined)
+            || std::fs::canonicalize(&joined).is_ok_and(|path| self.policy.is_sensitive(&path))
+    }
+
+    /// 未跟踪文件只能取仓库内普通文件，且逻辑路径和规范路径都必须允许访问。
+    pub(super) fn worktree_file(&self, rel: &str) -> Option<std::fs::File> {
+        let path = self.root.join(rel);
+        if self.policy.is_sensitive(&path) || !path.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        let target = path.canonicalize().ok()?;
+        if !target.starts_with(self.root.canonicalize().ok()?) || self.policy.is_sensitive(&target)
+        {
+            return None;
+        }
+        let file = std::fs::File::open(target).ok()?;
+        file.metadata().ok()?.is_file().then_some(file)
+    }
+
+    fn header_sensitive(&self, raw: &str, prefixed: bool) -> bool {
+        // 正文可容忍替代字符，但不能据此重新寻址可能已经损坏的文件名。
+        if raw.contains(char::REPLACEMENT_CHARACTER) {
+            return true;
+        }
+        let Some(path) = unquote_git_path(raw) else {
+            return true;
+        };
+        let rel = if prefixed {
+            path.strip_prefix("a/")
+                .or_else(|| path.strip_prefix("b/"))
+                .unwrap_or(&path)
+        } else {
+            &path
+        };
+        rel.is_empty() || self.sensitive(rel)
+    }
 }
 
-/// 校验原始仓库相对路径（用于 `-z` 输出及无 `a/`/`b/` 前缀的头路径，不做反转义与前缀剥离）。
-/// 先查拼接路径再查规范化目标，二者任一命中即拦截，彻底堵死 `.env -> .env.example` 与 `a/link -> ../.env` 软链绕过。
-pub(super) fn is_raw_repo_path_sensitive(repo_root: &Path, data_dir: &Path, raw_rel: &str) -> bool {
-    if raw_rel.is_empty() || raw_rel == "/dev/null" {
-        return false;
-    }
-    let joined = repo_root.join(raw_rel);
-    external_files::is_sensitive_path(&joined, data_dir)
-        || std::fs::canonicalize(&joined)
-            .is_ok_and(|canon| external_files::is_sensitive_path(&canon, data_dir))
+/// 将策略根探测和整批路径的真实目标检查一起移出异步工作线程。
+pub(super) async fn with_repo_paths<T: Send + 'static>(
+    root: &Path,
+    data: &Path,
+    work: impl FnOnce(&RepoPaths) -> T + Send + 'static,
+) -> Result<T, WorkspaceError> {
+    let (root, data) = (root.to_owned(), data.to_owned());
+    tokio::task::spawn_blocking(move || work(&RepoPaths::new(&root, &data)))
+        .await
+        .map_err(|err| WorkspaceError::Io(err.to_string()))
 }
 
-/// 校验 diff 头路径（仅用于 `diff --git`、`---`、`+++` 与二进制段等带引号及 `a/`/`b/` 前缀的路径）。
-pub(super) fn is_diff_path_sensitive(
-    repo_root: &Path,
-    data_dir: &Path,
-    raw_header_path: &str,
-) -> bool {
-    let unquoted = unquote_git_path(raw_header_path);
-    let trimmed = unquoted.trim();
-    if trimmed.is_empty() || trimmed == "/dev/null" {
-        return false;
+fn unquote_git_path(raw: &str) -> Option<Cow<'_, str>> {
+    let Some(quoted) = raw.strip_prefix('"') else {
+        return Some(Cow::Borrowed(raw));
+    };
+    let inner = quoted.strip_suffix('"')?;
+    let mut out = Vec::with_capacity(inner.len());
+    let mut bytes = inner.bytes();
+    while let Some(b) = bytes.next() {
+        out.push(match b {
+            b'"' => return None,
+            b'\\' => match bytes.next()? {
+                b'a' => 7,
+                b'b' => 8,
+                b't' => 9,
+                b'n' => 10,
+                b'v' => 11,
+                b'f' => 12,
+                b'r' => 13,
+                escaped @ (b'"' | b'\\') => escaped,
+                first @ b'0'..=b'3' => {
+                    let [second @ b'0'..=b'7', third @ b'0'..=b'7'] =
+                        [bytes.next()?, bytes.next()?]
+                    else {
+                        return None;
+                    };
+                    (first - b'0') * 64 + (second - b'0') * 8 + (third - b'0')
+                }
+                _ => return None,
+            },
+            byte => byte,
+        });
     }
-    let rel = trimmed
-        .strip_prefix("a/")
-        .or_else(|| trimmed.strip_prefix("b/"))
-        .unwrap_or(trimmed);
-    is_raw_repo_path_sensitive(repo_root, data_dir, rel)
+    String::from_utf8(out).ok().map(Cow::Owned)
+}
+
+/// 引号内允许空格、转义引号和字面量 ` b/`，不能直接按空白分词。
+fn header_pair_sensitive(paths: &RepoPaths, pair: &str) -> bool {
+    let check = |left: &str, right: &str| {
+        paths.header_sensitive(left, true) || paths.header_sensitive(right, true)
+    };
+    if let Some(quoted) = pair.strip_prefix('"') {
+        let mut escaped = false;
+        for (i, byte) in quoted.bytes().enumerate() {
+            if !escaped && byte == b'"' {
+                let (left, rest) = pair.split_at(i + 2);
+                return rest
+                    .strip_prefix(' ')
+                    .is_none_or(|right| check(left, right));
+            }
+            escaped = !escaped && byte == b'\\';
+        }
+        return true;
+    }
+    if let Some(pos) = pair.find(" \"") {
+        return check(&pair[..pos], &pair[pos + 1..]);
+    }
+    // 未加引号的路径也可能包含空格；首尾两种切分都要检查。
+    let Some(first) = pair.find(" b/") else {
+        return true;
+    };
+    let last = pair.rfind(" b/").unwrap_or(first);
+    check(&pair[..first], &pair[first + 1..])
+        || (first != last && check(&pair[..last], &pair[last + 1..]))
 }
 
 /// `git status --porcelain -z` 的单条已过滤记录。
@@ -85,8 +152,7 @@ pub(super) struct PorcelainEntry<'a> {
 /// 解析 `git status --porcelain -z` 输出：统一处理 `R`/`C` 双路径并按原始路径规则过滤敏感凭据。
 pub(super) fn parse_porcelain_z<'a>(
     status_out: &'a str,
-    repo_root: &'a Path,
-    data_dir: &'a Path,
+    paths: &'a RepoPaths,
 ) -> impl Iterator<Item = PorcelainEntry<'a>> {
     let mut records = status_out.split('\0');
     std::iter::from_fn(move || {
@@ -106,10 +172,8 @@ pub(super) fn parse_porcelain_z<'a>(
             let is_trailing_dir = raw_path.ends_with('/');
             let path = raw_path.trim_end_matches('/');
             if path.is_empty()
-                || is_raw_repo_path_sensitive(repo_root, data_dir, path)
-                || orig_path.is_some_and(|orig| {
-                    is_raw_repo_path_sensitive(repo_root, data_dir, orig.trim_end_matches('/'))
-                })
+                || paths.sensitive(path)
+                || orig_path.is_some_and(|orig| paths.sensitive(orig.trim_end_matches('/')))
             {
                 continue;
             }
@@ -124,15 +188,11 @@ pub(super) fn parse_porcelain_z<'a>(
     })
 }
 
-fn is_unprefixed_header_sensitive(repo_root: &Path, data_dir: &Path, raw: &str) -> bool {
-    is_raw_repo_path_sensitive(repo_root, data_dir, raw)
-        || (raw.starts_with('"')
-            && raw.ends_with('"')
-            && is_raw_repo_path_sensitive(repo_root, data_dir, &unquote_git_path(raw)))
-}
-
-fn section_touches_sensitive(repo_root: &Path, data_dir: &Path, section: &str) -> bool {
+fn section_touches_sensitive(paths: &RepoPaths, section: &str) -> bool {
     for line in section.lines() {
+        if line.starts_with("@@") || line == "GIT binary patch" {
+            break;
+        }
         if let Some(rest) = line
             .strip_prefix("diff --cc ")
             .or_else(|| line.strip_prefix("diff --combined "))
@@ -141,26 +201,11 @@ fn section_touches_sensitive(repo_root: &Path, data_dir: &Path, section: &str) -
             .or_else(|| line.strip_prefix("copy from "))
             .or_else(|| line.strip_prefix("copy to "))
         {
-            if is_unprefixed_header_sensitive(repo_root, data_dir, rest) {
+            if paths.header_sensitive(rest, false) {
                 return true;
             }
         } else if let Some(rest) = line.strip_prefix("diff --git ") {
-            let trimmed = rest.trim();
-            let Some((left, right)) = trimmed.split_once(" b/") else {
-                // 无法解析的 diff 头按 fail-closed 拦截，防绕过。
-                return true;
-            };
-            // `split_once(" b/")` 已消耗右侧的 `b/` 前缀，右侧须按原始仓库路径校验，避免二次剥离 `a/`/`b/`。
-            if is_diff_path_sensitive(repo_root, data_dir, left)
-                || is_raw_repo_path_sensitive(repo_root, data_dir, right)
-            {
-                return true;
-            }
-            if let Some((rleft, rright)) = trimmed.rsplit_once(" b/")
-                && (rleft != left || rright != right)
-                && (is_diff_path_sensitive(repo_root, data_dir, rleft)
-                    || is_raw_repo_path_sensitive(repo_root, data_dir, rright))
-            {
+            if header_pair_sensitive(paths, rest) {
                 return true;
             }
         } else if let Some(rest) = line
@@ -168,16 +213,14 @@ fn section_touches_sensitive(repo_root: &Path, data_dir: &Path, section: &str) -
             .or_else(|| line.strip_prefix("+++ "))
         {
             let clean = rest.split('\t').next().unwrap_or(rest);
-            if is_diff_path_sensitive(repo_root, data_dir, clean) {
+            if paths.header_sensitive(clean, true) {
                 return true;
             }
         } else if let Some(rest) = line.strip_prefix("Binary files ")
             && let Some((left, right_all)) = rest.split_once(" and ")
         {
             let right = right_all.strip_suffix(" differ").unwrap_or(right_all);
-            if is_diff_path_sensitive(repo_root, data_dir, left)
-                || is_diff_path_sensitive(repo_root, data_dir, right)
-            {
+            if paths.header_sensitive(left, true) || paths.header_sensitive(right, true) {
                 return true;
             }
         }
@@ -186,7 +229,7 @@ fn section_touches_sensitive(repo_root: &Path, data_dir: &Path, section: &str) -
 }
 
 /// 过滤 git diff / show 输出中涉及敏感凭据文件的分段（覆盖 `diff --git`、`diff --cc`、`diff --combined` 及 rename/copy/binary）。
-pub(super) fn filter_sensitive_diff(repo_root: &Path, data_dir: &Path, raw: String) -> String {
+pub(super) fn filter_sensitive_diff(paths: &RepoPaths, raw: String) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut section = String::new();
     let mut in_section = false;
@@ -195,7 +238,7 @@ pub(super) fn filter_sensitive_diff(repo_root: &Path, data_dir: &Path, raw: Stri
             || line.starts_with("diff --cc ")
             || line.starts_with("diff --combined ");
         if starts {
-            if in_section && !section_touches_sensitive(repo_root, data_dir, &section) {
+            if in_section && !section_touches_sensitive(paths, &section) {
                 out.push_str(&section);
             }
             section.clear();
@@ -205,7 +248,7 @@ pub(super) fn filter_sensitive_diff(repo_root: &Path, data_dir: &Path, raw: Stri
             section.push_str(line);
         }
     }
-    if in_section && !section_touches_sensitive(repo_root, data_dir, &section) {
+    if in_section && !section_touches_sensitive(paths, &section) {
         out.push_str(&section);
     }
     out
@@ -236,7 +279,7 @@ mod tests {
             "+pub fn ok() {}\n",
         )
         .to_owned();
-        let filtered = filter_sensitive_diff(repo, data, raw);
+        let filtered = filter_sensitive_diff(&RepoPaths::new(repo, data), raw);
         assert!(!filtered.contains("leaked"));
         assert!(!filtered.contains("rename_leaked"));
         assert!(filtered.contains("pub fn ok() {}"));
@@ -254,10 +297,11 @@ mod tests {
         std::os::unix::fs::symlink(repo1.join(".env.example"), repo1.join(".env"))
             .expect("创建 .env 软链");
 
-        assert!(is_raw_repo_path_sensitive(&repo1, &data, ".env"));
-        assert!(is_diff_path_sensitive(&repo1, &data, "a/.env"));
-        assert!(is_diff_path_sensitive(&repo1, &data, "b/.env"));
-        assert!(!is_raw_repo_path_sensitive(&repo1, &data, ".env.example"));
+        let paths1 = RepoPaths::new(&repo1, &data);
+        assert!(paths1.sensitive(".env"));
+        assert!(paths1.header_sensitive("a/.env", true));
+        assert!(paths1.header_sensitive("b/.env", true));
+        assert!(!paths1.sensitive(".env.example"));
         let diff1 = concat!(
             "diff --git a/.env b/.env\n",
             "--- a/.env\n",
@@ -270,10 +314,10 @@ mod tests {
             "+pub fn safe() {}\n",
         )
         .to_owned();
-        let out1 = filter_sensitive_diff(&repo1, &data, diff1);
+        let out1 = filter_sensitive_diff(&paths1, diff1);
         assert!(!out1.contains("old_committed_secret"));
         assert!(out1.contains("pub fn safe() {}"));
-        let status1: Vec<_> = parse_porcelain_z(" M .env\0 M .env.example\0", &repo1, &data)
+        let status1: Vec<_> = parse_porcelain_z(" M .env\0 M .env.example\0", &paths1)
             .map(|e| e.path)
             .collect();
         assert_eq!(status1, vec![".env.example"]);
@@ -285,10 +329,11 @@ mod tests {
         std::fs::write(repo2.join("a/ok.txt"), "ok\n").expect("写 ok.txt");
         std::os::unix::fs::symlink("../.env", repo2.join("a/link")).expect("创建 a/link 软链");
 
-        assert!(is_raw_repo_path_sensitive(&repo2, &data, "a/link"));
-        assert!(is_diff_path_sensitive(&repo2, &data, "a/a/link"));
-        assert!(is_diff_path_sensitive(&repo2, &data, "b/a/link"));
-        assert!(!is_raw_repo_path_sensitive(&repo2, &data, "a/ok.txt"));
+        let paths2 = RepoPaths::new(&repo2, &data);
+        assert!(paths2.sensitive("a/link"));
+        assert!(paths2.header_sensitive("a/a/link", true));
+        assert!(paths2.header_sensitive("b/a/link", true));
+        assert!(!paths2.sensitive("a/ok.txt"));
         let diff2 = concat!(
             "diff --cc a/link\n",
             "++SECRET_CC\n",
@@ -306,20 +351,32 @@ mod tests {
             "+ok_change\n",
         )
         .to_owned();
-        let out2 = filter_sensitive_diff(&repo2, &data, diff2);
+        let out2 = filter_sensitive_diff(&paths2, diff2);
         assert!(!out2.contains("SECRET_CC"));
         assert!(!out2.contains("SECRET_RENAME"));
         assert!(!out2.contains("SECRET_DIRECT"));
         assert!(out2.contains("ok_change"));
-        let status2: Vec<_> = parse_porcelain_z(
-            " M a/link\0R  safe.txt\0a/link\0 M a/ok.txt\0",
-            &repo2,
-            &data,
-        )
-        .map(|e| e.path)
-        .collect();
+        let status2: Vec<_> =
+            parse_porcelain_z(" M a/link\0R  safe.txt\0a/link\0 M a/ok.txt\0", &paths2)
+                .map(|e| e.path)
+                .collect();
         assert_eq!(status2, vec!["a/ok.txt"]);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn quoted_headers_are_decoded_but_hunk_lines_are_not_paths() {
+        let paths = RepoPaths::new(Path::new("."), Path::new(""));
+        let raw = concat!(
+            "diff --git \"a/strange\\t\\\" b/ok\" \"b/strange\\t\\\" b/ok\"\n",
+            "@@ -1 +1 @@\n--- a/.env\n+++ b/.env\n",
+            "diff --git a/ok \"b/\\056env\"\n+secret\n",
+            "diff --git \"a/\\377\" b/other\n+invalid\n",
+        );
+        let filtered = filter_sensitive_diff(&paths, raw.to_owned());
+        assert!(filtered.contains("+++ b/.env"));
+        assert!(!filtered.contains("secret"));
+        assert!(!filtered.contains("invalid"));
     }
 }

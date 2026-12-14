@@ -4,10 +4,7 @@ use std::time::Duration;
 use tokio::process::Child;
 use tokio::time::timeout;
 
-use nix::{
-    sys::signal::{Signal, killpg},
-    unistd::Pid,
-};
+use crate::{ProcessSignal, kill_group, kill_process_group_now};
 
 /// 先对独立进程组请求退出，超时才强制结束。另建进程组的后代由快照单独处理。
 pub async fn terminate(child: &mut Child) {
@@ -18,8 +15,7 @@ pub async fn terminate(child: &mut Child) {
 pub async fn terminate_with_turn(child: &mut Child, before: Option<&Children>) {
     if let Some(pid) = child.id().filter(|p| *p > 1 && *p <= i32::MAX as u32) {
         let mut children = Children::for_shutdown(pid, before).await;
-        let group = Pid::from_raw(pid as i32);
-        let _ = killpg(group, Signal::SIGTERM);
+        let _ = kill_group(pid, ProcessSignal::Term);
         let exited = timeout(Duration::from_millis(400), child.wait())
             .await
             .is_ok();
@@ -29,7 +25,7 @@ pub async fn terminate_with_turn(child: &mut Child, before: Option<&Children>) {
                 None => children = Children::for_shutdown(pid, before).await,
             }
         }
-        let _ = killpg(group, Signal::SIGKILL);
+        kill_process_group_now(pid);
         if let Some(children) = children
             && (!exited || !children.is_empty())
         {
@@ -43,15 +39,9 @@ pub async fn terminate_with_turn(child: &mut Child, before: Option<&Children>) {
 pub use snapshot::Children;
 
 mod snapshot {
-    use nix::{
-        sys::signal::{Signal, kill},
-        unistd::Pid,
-    };
+    use crate::{ProcessSignal, collect_ancestors, kill_pid, proc_ops::query_ps};
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
-    use std::time::Duration;
-    use tokio::process::Command;
-    use tokio::time::timeout;
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     struct Identity {
@@ -63,22 +53,9 @@ mod snapshot {
 
     /// 只读取 PID、父子关系、组号和启动时间；不扫描命令正文或其他进程的环境变量。
     async fn processes() -> Option<Processes> {
-        let result = timeout(
-            Duration::from_secs(1),
-            Command::new("/bin/ps")
-                .args(["-axo", "pid=,ppid=,pgid=,lstart="])
-                .env("LC_ALL", "C")
-                .env("TZ", "UTC")
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        if !result.status.success() {
-            return None;
-        }
-        Some(parse(&String::from_utf8_lossy(&result.stdout)))
+        Some(parse(
+            &query_ps(&["-axo", "pid=,ppid=,pgid=,lstart="]).await?,
+        ))
     }
 
     fn parse(raw: &str) -> Processes {
@@ -106,15 +83,7 @@ mod snapshot {
 
     /// 收集当前进程（owner）及其全部祖先，避免异常快照下误伤父进程链。
     fn owner_ancestors(owner: u32, all: &Processes) -> HashSet<u32> {
-        let mut protected = HashSet::from([owner]);
-        let mut cur = owner;
-        while let Some((ppid, _)) = all.get(&cur) {
-            if *ppid <= 1 || !protected.insert(*ppid) {
-                break;
-            }
-            cur = *ppid;
-        }
-        protected
+        collect_ancestors(owner, |pid| all.get(&pid).map(|(ppid, _)| *ppid))
     }
 
     /// 进程若沿父链回到 owner 却未经过当前仍有效的 root，说明属于其他会话、新根或独立托管任务。
@@ -334,7 +303,7 @@ mod snapshot {
                 return;
             };
             for pid in self.reap_plan(std::process::id(), &now) {
-                let _ = kill(Pid::from_raw(pid as i32), Signal::SIGKILL);
+                let _ = kill_pid(pid, ProcessSignal::Kill);
             }
         }
     }

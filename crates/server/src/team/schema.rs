@@ -41,10 +41,11 @@ pub(super) fn is_builtin_team_tool(
     TEAM_TOOL_NAMES.contains(&candidate)
 }
 
-fn safe_annotations() -> Value {
+fn annotations(read_only: bool, destructive: bool, idempotent: bool) -> Value {
     json!({
-        "readOnlyHint": true,
-        "destructiveHint": false,
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
         "openWorldHint": false
     })
 }
@@ -56,13 +57,13 @@ pub(super) fn tool_definitions() -> Value {
             "name": "mesh_team_list_models",
             "description": "List Hub-authorized delegation providers and models (with supported effort, fast, thinking, and context tiers).",
             "inputSchema": { "type": "object", "properties": {} },
-            "annotations": safe_annotations()
+            "annotations": annotations(true, false, true)
         },
         {
             "name": "mesh_team_list_children",
             "description": "List child sessions delegated by this parent session (with turn status, unread count, and pending questions). Each child lists only its 20 most recent turns; total_turns gives the full count.",
             "inputSchema": { "type": "object", "properties": {} },
-            "annotations": safe_annotations()
+            "annotations": annotations(true, false, true)
         },
         {
             "name": "mesh_team_spawn_child",
@@ -82,7 +83,7 @@ pub(super) fn tool_definitions() -> Value {
                     "context_tier": { "type": "string", "description": "Context window tier (optional)." }
                 }
             },
-            "annotations": safe_annotations()
+            "annotations": annotations(false, false, false)
         },
         {
             "name": "mesh_team_send_to_child",
@@ -95,7 +96,7 @@ pub(super) fn tool_definitions() -> Value {
                     "message": { "type": "string" }
                 }
             },
-            "annotations": safe_annotations()
+            "annotations": annotations(false, false, false)
         },
         {
             "name": "mesh_team_read_child",
@@ -109,7 +110,7 @@ pub(super) fn tool_definitions() -> Value {
                     "max_chars": { "type": "integer", "minimum": 1, "description": "Maximum characters to return (optional)." }
                 }
             },
-            "annotations": safe_annotations()
+            "annotations": annotations(false, false, true)
         },
         {
             "name": "mesh_team_stop_child",
@@ -121,7 +122,7 @@ pub(super) fn tool_definitions() -> Value {
                     "child_id": { "type": "string" }
                 }
             },
-            "annotations": safe_annotations()
+            "annotations": annotations(false, true, true)
         },
         {
             "name": "mesh_team_decide_request",
@@ -136,7 +137,7 @@ pub(super) fn tool_definitions() -> Value {
                     "answer": { "type": "string", "description": "Answer text when action is answer." }
                 }
             },
-            "annotations": safe_annotations()
+            "annotations": annotations(false, false, false)
         }
     ])
 }
@@ -155,5 +156,26 @@ mod tests {
             .unwrap_or("");
         assert!(spawn.contains("mesh_team_list_models"));
         assert!(spawn.contains("built-in subagents"));
+    }
+
+    #[test]
+    fn tool_annotations_mark_only_list_tools_as_read_only() {
+        let defs = tool_definitions();
+        let arr = defs.as_array().expect("工具定义应为数组");
+        assert_eq!(arr.len(), super::TEAM_TOOL_NAMES.len());
+        for def in arr {
+            let name = def["name"].as_str().unwrap_or("");
+            let read_only = def["annotations"]["readOnlyHint"].as_bool();
+            let expected = name.starts_with("mesh_team_list_");
+            assert_eq!(
+                read_only,
+                Some(expected),
+                "工具 {name} 的 readOnlyHint 应为 {expected}"
+            );
+            assert_eq!(def["annotations"]["openWorldHint"].as_bool(), Some(false));
+            if name == "mesh_team_stop_child" {
+                assert_eq!(def["annotations"]["destructiveHint"].as_bool(), Some(true));
+            }
+        }
     }
 }

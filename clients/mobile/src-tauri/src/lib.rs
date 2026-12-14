@@ -102,6 +102,10 @@ pub fn run() {
                 && let Some(state) = webview.try_state::<MobileState>()
             {
                 state.notifier.mark_not_ready();
+                #[cfg(target_os = "android")]
+                let _ = webview.eval(
+                    "try{window.MeshAndroidHost&&window.MeshAndroidHost.abortAllSaveFiles&&window.MeshAndroidHost.abortAllSaveFiles()}catch(e){}",
+                );
             }
         })
         .invoke_handler(tauri::generate_handler![

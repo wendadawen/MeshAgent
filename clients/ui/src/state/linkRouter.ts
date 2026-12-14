@@ -11,24 +11,18 @@ const EXTERNAL_NON_WEB_SCHEME_RE = /^(mailto|tel):/i;
 const BARE_FILE_LINE_RE =
   /^(?:[^:/\\]+\.[a-zA-Z0-9]{1,12}|Makefile|Dockerfile|LICENSE|Containerfile|Justfile|Gemfile|Rakefile|Procfile|Vagrantfile):L?\d+(?::\d+|-L?\d+)?$/i;
 
-function safeDecode(raw: string): string {
+function safeDecode(raw: string): string | null {
+  let decoded = raw;
   try {
-    return decodeURIComponent(raw);
+    decoded = decodeURIComponent(raw);
   } catch {
-    return raw;
+    decoded = raw;
   }
+  if (CONTROL_CHAR_RE.test(decoded)) return null;
+  return decoded;
 }
 
-function hubLocalHost(hostname: string): boolean {
-  const host = hostname.replace(/\.$/, "");
-  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local"))
-    return true;
-  if (/^\[(?:::1?\]|::ffff:|f[cd]|fe[89ab])/.test(host)) return true;
-  if (!host.includes(".") && !host.startsWith("[")) return true;
-  const ip = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(host);
-  if (!ip) return false;
-  const first = Number(ip[1]);
-  const second = Number(ip[2]);
+function isPrivateV4(first: number, second: number): boolean {
   return (
     first === 0 ||
     first === 10 ||
@@ -37,6 +31,33 @@ function hubLocalHost(hostname: string): boolean {
     (first === 172 && second >= 16 && second <= 31) ||
     (first === 192 && second === 168)
   );
+}
+
+/** `::ffff:` 仅在后面是私网或回环 IPv4 时视为本机地址。 */
+function mappedV4Local(host: string): boolean | null {
+  const dotted = /^\[::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\]$/i.exec(host);
+  if (dotted) {
+    const nums = [1, 2, 3, 4].map((i) => Number(dotted[i]));
+    if (nums.some((n) => n > 255)) return false;
+    return isPrivateV4(nums[0] ?? 0, nums[1] ?? 0);
+  }
+  const hex = /^\[::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/i.exec(host);
+  if (!hex?.[1] || !hex[2]) return null;
+  const hi = Number.parseInt(hex[1], 16);
+  return isPrivateV4(hi >> 8, hi & 0xff);
+}
+
+function hubLocalHost(hostname: string): boolean {
+  const host = hostname.replace(/\.$/, "").toLowerCase();
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local"))
+    return true;
+  const mapped = mappedV4Local(host);
+  if (mapped !== null) return mapped;
+  if (/^\[(?:::\]|::1\]|f[cd]|fe[89ab])/.test(host)) return true;
+  if (!host.includes(".") && !host.startsWith("[")) return true;
+  const ip = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(host);
+  if (!ip) return false;
+  return isPrivateV4(Number(ip[1]), Number(ip[2]));
 }
 
 /** 回环和内网地址仅归属 Hub 宿主机，非同机客户端不可直接外部打开。 */
@@ -99,6 +120,7 @@ export function resolveRelativeWorkspacePath(
   baseFilePath?: string,
 ): string | null {
   const decoded = safeDecode(rawPath.split(/[?#]/)[0] ?? "");
+  if (decoded === null) return null;
   return resolveDecodedRelativePath(decoded, baseFilePath);
 }
 
@@ -133,14 +155,22 @@ function parseFileTarget(rawHref: string): {
     text = text.slice(0, queryIdx);
   }
 
-  if (/^file:\/\//i.test(text)) {
-    text = text.replace(/^file:\/\/localhost/i, "").replace(/^file:\/\//i, "");
-    if (/^\/[a-zA-Z]:\//.test(text)) {
-      text = text.slice(1);
+  if (/^file:/i.test(text)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(text);
+    } catch {
+      return { path: "", line, endLine };
     }
+    const host = parsed.hostname.toLowerCase();
+    if (host && host !== "localhost") return { path: "", line, endLine };
+    text = parsed.pathname;
+    if (/^\/[a-zA-Z]:\//.test(text)) text = text.slice(1);
   }
 
-  text = safeDecode(text).replace(/\\/g, "/");
+  const decodedPath = safeDecode(text);
+  if (decodedPath === null) return { path: "", line, endLine };
+  text = decodedPath.replace(/\\/g, "/");
 
   // 支持 `foo.rs:120`、`foo.rs:120:4`、`foo.rs:10-20` 或 `foo.rs:L10-L20` 行号后缀（跳过 Windows 盘符 `C:/`）。
   if (line === undefined) {
@@ -207,10 +237,12 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
   if (isAbs) {
     if (cwd && target.path.startsWith(`${cwd}/`)) {
       const rel = normalizeRelativePath(target.path.slice(cwd.length + 1).split("/"));
-      if (rel) {
-        openWorkspaceFile(sessionId, rel, target.line, target.endLine);
+      if (!rel) {
+        toast("路径超出当前项目目录", "alert", "", "error");
         return;
       }
+      openWorkspaceFile(sessionId, rel, target.line, target.endLine);
+      return;
     }
     // 项目外绝对路径（如 Agy 报告、计划文档或会话提及文件）直交 Hub 受控只读鉴权与预览。
     openWorkspaceFile(sessionId, target.path, target.line, target.endLine);

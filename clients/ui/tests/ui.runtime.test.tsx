@@ -172,7 +172,14 @@ describe("核心页面与状态机运行时防回归", () => {
       expect(screen.getByText("Claude 4")).toBeTruthy();
       unmount();
 
-      render(<NewChat draft={{ key: "local", dir: null, noDir: true }} narrow collapsed={false} onExpand={()=>{}} />);
+      render(
+        <NewChat
+          draft={{ key: "local", dir: null, noDir: true }}
+          narrow
+          collapsed={false}
+          onExpand={() => {}}
+        />,
+      );
       expect(screen.getByText("新建会话")).toBeTruthy();
       expect(screen.getByText("Claude 4")).toBeTruthy();
     } finally {
@@ -304,7 +311,12 @@ describe("核心页面与状态机运行时防回归", () => {
   it("分页起点为孤立 TurnStarted 时不被误吞为压缩注记，且前置切换注记正常保留", () => {
     const page = foldEvents(
       [
-        { seq: 50, ts: 1, session_id: "s1", event: { type: "turn_started", turn_id: "t50", kind: "chat" } },
+        {
+          seq: 50,
+          ts: 1,
+          session_id: "s1",
+          event: { type: "turn_started", turn_id: "t50", kind: "chat" },
+        },
         { seq: 51, ts: 2, session_id: "s1", event: { type: "text_delta", text: "完整正文回答" } },
         {
           seq: 52,
@@ -367,9 +379,7 @@ describe("核心页面与状态机运行时防回归", () => {
   });
 
   it("Hub 改名广播同步刷新本地 hubs 列表，Providers 广播刷新厂商清单，且页脚展示缓存命中", async () => {
-    const nextProviders: ProviderInfo[] = [
-      { ...SAMPLE_PROVIDERS[0]!, version: "2.0.0" },
-    ];
+    const nextProviders: ProviderInfo[] = [{ ...SAMPLE_PROVIDERS[0]!, version: "2.0.0" }];
     const { bridge, emit } = makeFakeBridge({}, (command) =>
       defaultHubReply(command, {
         name: "客厅 Mac Mini",

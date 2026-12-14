@@ -490,3 +490,32 @@ async fn drop_channel_stops_background_tasks_and_closes_rx() {
     assert_eq!(within(rx.recv(), "drop closes rx").await, None);
     s.res.assert_all_released().await;
 }
+
+#[tokio::test]
+async fn oversized_unterminated_line_fails_without_eof() {
+    let (mut tx, rx) = tokio::io::duplex(32);
+    tx.write_all(b"12345").await.unwrap();
+    let mut reader = BufReader::new(rx);
+    let mut out = Vec::new();
+    assert!(matches!(
+        within(read_bounded_line(&mut reader, &mut out, 4), "超长无换行").await,
+        Ok(LineRead::Oversized)
+    ));
+}
+
+#[tokio::test]
+async fn stderr_survives_immediate_shutdown() {
+    let (mut err, pipe) = tokio::io::duplex(128);
+    err.write_all(b"session not found").await.unwrap();
+    drop(err);
+    let (channel, mut rx) = NdjsonChannel::from_parts(
+        Box::new(tokio::io::sink()),
+        tokio::io::empty(),
+        Some(pipe),
+        None,
+        WRITE_TIMEOUT,
+    );
+    channel.shutdown().await;
+    assert!(within(rx.recv(), "等待读端结束").await.is_none());
+    assert_eq!(channel.stderr_snapshot().await, "session not found");
+}

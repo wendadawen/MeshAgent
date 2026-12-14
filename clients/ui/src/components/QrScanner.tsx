@@ -93,8 +93,10 @@ export function QrScanner(props: {
       if (video && canvas && video.readyState === video.HAVE_ENOUGH_DATA && video.videoWidth > 0) {
         const width = Math.min(video.videoWidth, 640);
         const height = Math.round((video.videoHeight / video.videoWidth) * width);
-        canvas.width = width;
-        canvas.height = height;
+        if (canvas.width !== width || canvas.height !== height) {
+          canvas.width = width;
+          canvas.height = height;
+        }
         const ctx = canvas.getContext("2d", { willReadFrequently: true });
         if (ctx) {
           ctx.drawImage(video, 0, 0, width, height);

@@ -196,3 +196,38 @@ async fn set_model_during_active_turn_defers_control_frame_to_next_turn() {
     ch.shutdown().await;
     wait_pump(pump).await;
 }
+
+#[tokio::test]
+async fn cancelled_initializer_closes_unactivated_channel() {
+    let (state, _events) = test_state(PermissionMode::Auto, None);
+    let (channel, inbound, _reader, _writer) = duplex_channel(1024);
+    let (activate, ready) = oneshot::channel();
+    let pump = tokio::spawn(pump_claude(
+        state,
+        Arc::clone(&channel),
+        inbound,
+        ready,
+        None,
+    ));
+    drop(activate);
+    wait_pump(pump).await;
+    assert!(channel.is_closed());
+}
+
+#[tokio::test]
+async fn failed_initialize_write_reports_missing_resume_from_stderr() {
+    let (state, _events) = test_state(PermissionMode::Auto, Some("old"));
+    let (channel, _inbound, _reader, _writer) = duplex_channel(1024);
+    channel
+        .stderr_handle()
+        .lock()
+        .await
+        .extend_from_slice(b"session not found");
+    channel.shutdown().await;
+    let err = state
+        .send_control(&channel, json!({"subtype":"initialize"}))
+        .await
+        .unwrap_err();
+    assert!(resume_session_missing(&err));
+    assert!(state.control_waiters.lock().await.is_empty());
+}

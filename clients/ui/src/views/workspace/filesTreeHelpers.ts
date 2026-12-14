@@ -113,22 +113,27 @@ export function pruneTreeToKeys(
   return pruned ? next : tree;
 }
 
-/** 有界并发执行器：按最大并发度依次消费任务，每步前校验中止条件。 */
+/** 有界并发执行器：按最大并发度依次消费任务，单任务失败不打断其余任务，整体承诺始终结束。 */
 export function runWithConcurrency<T>(
   items: readonly T[],
   limit: number,
   worker: (item: T) => Promise<void>,
   shouldContinue: () => boolean,
-): void {
+): Promise<void> {
+  if (items.length === 0) return Promise.resolve();
   let cursor = 0;
   const count = Math.min(Math.max(1, limit), items.length);
   const loop = async () => {
     while (cursor < items.length && shouldContinue()) {
       const item = items[cursor++]!;
-      await worker(item);
+      try {
+        await worker(item);
+      } catch {
+        // 调用方负责上报；这里只避免未处理拒绝打断其余目录。
+      }
     }
   };
-  for (let i = 0; i < count; i += 1) void loop();
+  return Promise.all(Array.from({ length: count }, () => loop())).then(() => undefined);
 }
 
 /** 构造插入聊天输入框的工作区文件引用（含可选行号范围）。 */

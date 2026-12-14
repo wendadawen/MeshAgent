@@ -13,7 +13,6 @@ pub(crate) mod workspace;
 use self::idempotency::IdempotencyCache;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use mesh_protocol::{EventEnvelope, ServerInfo};
@@ -127,13 +126,11 @@ pub(crate) struct Discovery {
     pub_key: String,
     pid: u32,
     write_lock: Mutex<()>,
-    write_seq: AtomicU64,
 }
 
 impl Discovery {
     pub(crate) async fn write(&self, name: &str) -> Result<(), ServerError> {
         let _guard = self.write_lock.lock().await;
-        let seq = self.write_seq.fetch_add(1, Ordering::Relaxed);
         let value = serde_json::json!({
             "ws_url": &self.ws_url,
             "listen_addr": &self.listen_addr,
@@ -142,7 +139,15 @@ impl Discovery {
             "pub_key": &self.pub_key,
             "pid": self.pid,
         });
-        write_atomic(&self.path, &value, self.pid, seq).await
+        let bytes = serde_json::to_vec_pretty(&value)
+            .map_err(|err| ServerError::Runtime(err.to_string()))?;
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::storage::secrets::write_private_atomic(&path, &bytes)
+        })
+        .await
+        .map_err(|err| ServerError::Runtime(err.to_string()))?
+        .map_err(|err| ServerError::Runtime(err.to_string()))
     }
 }
 
@@ -263,7 +268,6 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         pub_key: pub_key.clone(),
         pid,
         write_lock: Mutex::new(()),
-        write_seq: AtomicU64::new(0),
     };
     discovery.write(&current.name).await?;
 
@@ -308,13 +312,17 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
             stop_rx,
         ));
         accept_loop(&listener, shutdown_rx, Arc::clone(&state)).await;
-        // 先广播停机取消在途连接并封锁新子进程，再释放监听端口与全部会话，最后删 `server.json`。
+        // 先广播停机取消在途连接并封锁新子进程，再释放监听端口并并发回收中继、后台任务、浏览器与全部会话，最后删 `server.json`。
         let _ = stop_tx.send(true);
         drop(listener);
-        let _ = relay_task.await;
-        state.bg_tasks.shutdown().await;
-        state.web_preview.shutdown_all().await;
-        state.sessions.shutdown_all().await;
+        tokio::join!(
+            async {
+                let _ = relay_task.await;
+            },
+            state.bg_tasks.shutdown(),
+            state.web_preview.shutdown_all(),
+            state.sessions.shutdown_all(),
+        );
         drop(_discovery);
         let _ = done_tx.send(());
     });
@@ -331,6 +339,7 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         done_rx: Some(done_rx),
         discovery_path: Some(handle_discovery),
         pid,
+        data_lock: None,
     })
 }
 
@@ -425,23 +434,6 @@ async fn relay_supervisor(
     }
 }
 
-async fn write_atomic(
-    path: &Path,
-    value: &serde_json::Value,
-    pid: u32,
-    seq: u64,
-) -> Result<(), ServerError> {
-    let bytes =
-        serde_json::to_vec_pretty(value).map_err(|err| ServerError::Runtime(err.to_string()))?;
-    let tmp = path.with_extension(format!("json.tmp.{pid}.{seq}"));
-    tokio::fs::write(&tmp, bytes)
-        .await
-        .map_err(|err| ServerError::Runtime(err.to_string()))?;
-    tokio::fs::rename(&tmp, path)
-        .await
-        .map_err(|err| ServerError::Runtime(err.to_string()))
-}
-
 async fn accept_loop(
     listener: &dyn Listener,
     shutdown: oneshot::Receiver<()>,
@@ -500,5 +492,37 @@ async fn stop_notification_waits_for_reply_completion() -> Result<(), Box<dyn st
     })
     .await?;
     assert!(sent && ordered);
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn discovery_write_persists_valid_private_json_atomically()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("mesh-discovery-{}", uuid::Uuid::new_v4()));
+    let path = dir.join("server.json");
+    let discovery = Discovery {
+        path: path.clone(),
+        ws_url: "ws://127.0.0.1:39771".into(),
+        listen_addr: "127.0.0.1:39771".into(),
+        node_id: "node-1".into(),
+        pub_key: "pub-1".into(),
+        pid: std::process::id(),
+        write_lock: Mutex::new(()),
+    };
+    discovery.write("演示主机").await?;
+    let raw = std::fs::read_to_string(&path)?;
+    let val: serde_json::Value = serde_json::from_str(&raw)?;
+    assert_eq!(val["node_name"], "演示主机");
+    assert_eq!(val["pid"], std::process::id());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&path)?.permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

@@ -35,6 +35,7 @@ interface WebStageProps {
   attachedTabRef: RefObject<string | null>;
   frameSinkRef: RefObject<StageFrameSink | null>;
   onFirstPaint?: () => void;
+  onFrameDecoded?: () => void;
   scopeKey?: string;
   emptyText?: string;
 }
@@ -51,7 +52,15 @@ interface ActiveDrag {
 const DEFAULT_FRAME_SIZE = { width: 1280, height: 800 };
 
 export function WebStage(props: WebStageProps) {
-  const { stageRef, attachedTabRef, frameSinkRef, onFirstPaint, scopeKey = "", emptyText } = props;
+  const {
+    stageRef,
+    attachedTabRef,
+    frameSinkRef,
+    onFirstPaint,
+    onFrameDecoded,
+    scopeKey = "",
+    emptyText,
+  } = props;
   const [phase, setPhase] = useState<"empty" | "decoded" | "ready">("empty");
   const hasImage = phase !== "empty";
   const hasFrame = phase === "ready";
@@ -173,6 +182,7 @@ export function WebStage(props: WebStageProps) {
       decodingRef.current = false;
       if (ok) {
         latestImgRef.current = { img, width: next.width, height: next.height };
+        onFrameDecoded?.();
         if (canvasRef.current) drawFrame();
         else setPhase("decoded");
       }
@@ -189,7 +199,7 @@ export function WebStage(props: WebStageProps) {
       img.onerror = () => finish(false);
       img.src = next.src;
     }
-  }, [drawFrame]);
+  }, [drawFrame, onFrameDecoded]);
 
   useEffect(() => {
     frameSinkRef.current = (frame) => {

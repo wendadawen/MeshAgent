@@ -7,7 +7,13 @@ import { createMockBridge } from "../src/bridge/mock";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import { MOCK_HUB_ID } from "../src/bridge/mockHub";
 import type { Command, ModelPrefs, Reply, Session } from "../src/protocol";
-import { openNewChat, selectSession, setModel, startChat, switchSessionAgent } from "../src/state/actions";
+import {
+  openNewChat,
+  selectSession,
+  setModel,
+  startChat,
+  switchSessionAgent,
+} from "../src/state/actions";
 import { connectHub, startConnection } from "../src/state/connection";
 import {
   EMPTY_MODEL_PREFS,
@@ -57,8 +63,8 @@ function makeMultiHubBridge(nodes: HubNode[], onGetSettings?: (hubId: string) =>
       : st;
   };
 
-  let emitBridge: (event: Parameters<Parameters<ClientBridge["subscribe"]>[0]>[0]) => void =
-    () => undefined;
+  let emitBridge: (event: Parameters<Parameters<ClientBridge["subscribe"]>[0]>[0]) => void = () =>
+    undefined;
   const emitSettings = (hubId: string) => {
     seq += 1;
     emitBridge({

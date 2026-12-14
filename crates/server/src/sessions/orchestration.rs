@@ -1,10 +1,10 @@
 //! 会话编排支撑原语：子会话创建、系统唤醒、归属方审批/提问裁决、请求升级与热进程 MCP 刷新。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use mesh_protocol::{
-    ApprovalDecision, DecisionActor, Event, PermissionMode, ProviderKind, Session, SessionStatus,
-    TurnKind,
+    ApprovalDecision, CollabTurnStatus, DecisionActor, Event, PermissionMode, ProviderKind,
+    Session, SessionStatus, TurnKind,
 };
 use uuid::Uuid;
 
@@ -15,8 +15,8 @@ use crate::sessions::manager::SessionManager;
 use crate::sessions::turn::{TurnSpec, launch_turn};
 
 const MAX_SYSTEM_QUEUE: usize = 32;
-/// 每个父会话允许同时存在的未归档子会话上限，防止失控派工耗尽资源。
-const MAX_ACTIVE_CHILDREN: usize = 64;
+/// 每个父会话允许累积的“从未完成任何协作轮次”的空置子会话上限，防止无节制空建；历史已完成子会话不计入。
+const MAX_UNSTARTED_CHILDREN: usize = 64;
 
 /// 创建受父会话托管的单层子会话参数。
 #[derive(Debug, Clone)]
@@ -35,6 +35,9 @@ pub struct CreateChildParams {
 }
 
 impl SessionManager {
+    /// 每个父会话允许同时处于运行中/等待审批（非终态）的并发子会话上限，防止并行失控耗尽资源。
+    pub(crate) const MAX_RUNNING_CHILDREN: usize = 16;
+
     /// 注入会话级动态额外 MCP 提供器（由 `lib.rs` 装配，严禁 `sessions` 反向依赖 `team`）。
     pub async fn set_extra_mcp_provider(&self, provider: ExtraMcpProvider) {
         *self.engine.extra_mcps.write().await = Some(provider);
@@ -62,9 +65,40 @@ impl SessionManager {
         self.stored_session(session_id).await
     }
 
-    /// 创建单层子会话（强制校验父会话存在、未归档、本身非子会话，且未超过活跃子会话上限）。
-    /// 校验与落库全程持父会话 `action` 锁，与归档（先在同一把锁内置父归档、再级联列出子会话）互斥，
-    /// 杜绝“父已归档却冒出未归档子会话”的竞态。
+    /// 列出父会话当前处于运行中或等待审批（非终态）的未归档子会话 ID（优先取内存实时状态）。
+    pub(crate) async fn running_child_ids(
+        &self,
+        parent_id: &str,
+    ) -> Result<Vec<String>, SessionError> {
+        let children = self
+            .engine
+            .store
+            .list_child_sessions(parent_id, false)
+            .await
+            .map_err(engine::map_store)?;
+        Ok(self.collect_running_child_ids(&children).await)
+    }
+
+    async fn collect_running_child_ids(&self, children: &[Session]) -> Vec<String> {
+        let live_refs: Vec<_> = {
+            let lives = self.lives.lock().await;
+            children.iter().map(|c| lives.get(&c.id).cloned()).collect()
+        };
+        let mut running = Vec::new();
+        for (child, live) in children.iter().zip(live_refs) {
+            let status = match live {
+                Some(live) => live.inner.lock().await.session.status,
+                None => child.status,
+            };
+            if is_busy(status) {
+                running.push(child.id.clone());
+            }
+        }
+        running
+    }
+
+    /// 创建单层子会话（强制校验父会话存在、未归档、本身非子会话，且未超过并发运行子会话上限）。
+    /// 历史已完成协作轮次的空闲子会话不占运行名额；校验与落库全程持父会话 `action` 锁，与归档互斥。
     pub async fn create_child_session(
         &self,
         params: CreateChildParams,
@@ -74,17 +108,39 @@ impl SessionManager {
         let parent_live = self.live_for(&params.parent_id).await?;
         let _parent_action = parent_live.action.lock().await;
         self.ensure_active_top_parent(&params.parent_id).await?;
-        let active_children = self
+        let children = self
             .engine
             .store
             .list_child_sessions(&params.parent_id, false)
             .await
-            .map_err(engine::map_store)?
-            .len();
-        if active_children >= MAX_ACTIVE_CHILDREN {
+            .map_err(engine::map_store)?;
+        let running_count = self.collect_running_child_ids(&children).await.len();
+        if running_count >= Self::MAX_RUNNING_CHILDREN {
             return Err(SessionError::InvalidInput(format!(
-                "父会话的活跃子会话已达上限 {MAX_ACTIVE_CHILDREN}，请先归档或完成已有子会话"
+                "父会话同时运行的子会话已达上限 {}，请等待部分子会话完成后再创建",
+                Self::MAX_RUNNING_CHILDREN
             )));
+        }
+        if children.len() >= MAX_UNSTARTED_CHILDREN {
+            let completed_children: HashSet<String> = self
+                .engine
+                .store
+                .list_collab_turns(&params.parent_id, None, false)
+                .await
+                .map_err(engine::map_store)?
+                .into_iter()
+                .filter(|t| t.status != CollabTurnStatus::Running)
+                .map(|t| t.child_id)
+                .collect();
+            let unstarted_count = children
+                .iter()
+                .filter(|c| !completed_children.contains(&c.id))
+                .count();
+            if unstarted_count >= MAX_UNSTARTED_CHILDREN {
+                return Err(SessionError::InvalidInput(format!(
+                    "父会话未完成的空置子会话已达上限 {MAX_UNSTARTED_CHILDREN}，请先完成或归档已有子会话"
+                )));
+            }
         }
         let now = now_ms();
         let session = Session {

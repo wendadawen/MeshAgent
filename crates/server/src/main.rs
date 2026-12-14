@@ -34,35 +34,11 @@ async fn main() {
         return;
     }
 
-    let mut bind_addr = "0.0.0.0:39771".to_owned();
-    let mut data_dir = default_data_dir();
-    let mut node_name = default_node_name();
-    let mut drivers = DriverSet::Native;
-
-    let mut args = raw_args.into_iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--bind" => bind_addr = required_value(&arg, &mut args),
-            "--data-dir" => data_dir = PathBuf::from(required_value(&arg, &mut args)),
-            "--name" => node_name = required_value(&arg, &mut args),
-            "--enable-mock" => {
-                drivers = DriverSet::NativeAndMock;
-            }
-            _ => {
-                eprintln!("未知参数：{arg}，请运行 mesh-server --help");
-                std::process::exit(2);
-            }
-        }
-    }
-
-    logging::init_server_logging(&data_dir);
-
-    let config = ServerConfig {
-        bind_addr,
-        data_dir,
-        node_name,
-        drivers,
-    };
+    let config = parse_config(&raw_args).unwrap_or_else(|err| {
+        eprintln!("{err}，请运行 mesh-server --help");
+        std::process::exit(2);
+    });
+    logging::init_server_logging(&config.data_dir);
 
     match start_server(config).await {
         Ok(handle) => {
@@ -85,14 +61,44 @@ async fn main() {
     }
 }
 
-fn required_value(flag: &str, args: &mut impl Iterator<Item = String>) -> String {
-    match args.next().filter(|value| !value.starts_with("--")) {
-        Some(value) => value,
-        None => {
-            eprintln!("{flag} 缺少参数值，请运行 mesh-server --help");
-            std::process::exit(2);
+fn required_value<'a>(
+    flag: &str,
+    args: &mut impl Iterator<Item = &'a str>,
+) -> Result<&'a str, String> {
+    args.next()
+        .filter(|v| !v.trim().is_empty() && !v.starts_with("--") && *v != "-h")
+        .ok_or_else(|| format!("{flag} 缺少参数值"))
+}
+
+fn parse_config(raw_args: &[String]) -> Result<ServerConfig, String> {
+    let mut bind_addr = "0.0.0.0:39771".to_owned();
+    let mut data_dir = default_data_dir();
+    let mut node_name = None;
+    let mut drivers = DriverSet::Native;
+
+    let mut args = raw_args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--bind" => bind_addr = required_value(arg, &mut args)?.to_owned(),
+            "--data-dir" => data_dir = PathBuf::from(required_value(arg, &mut args)?),
+            "--name" => {
+                node_name = Some(ServerConfig::normalize_node_name(required_value(
+                    arg, &mut args,
+                )?)?)
+            }
+            "--enable-mock" => {
+                drivers = DriverSet::NativeAndMock;
+            }
+            _ => return Err(format!("未知参数：{arg}")),
         }
     }
+
+    Ok(ServerConfig {
+        bind_addr,
+        data_dir,
+        node_name: node_name.unwrap_or_else(default_node_name),
+        drivers,
+    })
 }
 
 /// 获取默认本机数据目录（`$MESHAGENT_HOME` 或用户目录下的 `.meshagent/v4`）。
@@ -118,8 +124,7 @@ fn default_data_dir() -> PathBuf {
 /// 默认 Hub 名称：本机电脑名（macOS 即「关于本机」里的名称），取不到时用「MeshAgent Hub」。
 fn default_node_name() -> String {
     computer_name()
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
+        .and_then(|name| ServerConfig::normalize_node_name(&name).ok())
         .unwrap_or_else(|| "MeshAgent Hub".to_owned())
 }
 
@@ -162,26 +167,19 @@ async fn wait_shutdown_signal() {
 }
 
 async fn run_loopback_bridge_cli(raw: &[String], label: &str, is_team: bool) -> Result<(), String> {
-    let mut addr = String::new();
-    let mut token_file = String::new();
-    let mut idx = 0;
-    while idx < raw.len() {
-        match raw[idx].as_str() {
-            "--addr" if idx + 1 < raw.len() => {
-                addr = raw[idx + 1].clone();
-                idx += 2;
-            }
-            "--token-file" if idx + 1 < raw.len() => {
-                token_file = raw[idx + 1].clone();
-                idx += 2;
-            }
-            _ => idx += 1,
+    let (mut addr, mut token_file) = ("", "");
+    let mut args = raw.iter().map(String::as_str);
+    while let Some(flag) = args.next() {
+        match flag {
+            "--addr" => addr = required_value(flag, &mut args)?,
+            "--token-file" => token_file = required_value(flag, &mut args)?,
+            _ => return Err(format!("未知参数：{flag}")),
         }
     }
     if addr.is_empty() || token_file.is_empty() {
         return Err("缺少 --addr 或 --token-file 凭据".into());
     }
-    let token = tokio::fs::read_to_string(&token_file)
+    let token = tokio::fs::read_to_string(token_file)
         .await
         .map_err(|err| format!("读取{label}令牌文件失败: {err}"))?
         .trim()
@@ -190,31 +188,52 @@ async fn run_loopback_bridge_cli(raw: &[String], label: &str, is_team: bool) -> 
         return Err(format!("{label}令牌文件内容为空"));
     }
     if is_team {
-        mesh_server::run_mcp_bridge(&addr, &token).await
+        mesh_server::run_mcp_bridge(addr, &token).await
     } else {
-        mesh_server::run_bg_mcp(&addr, &token).await
+        mesh_server::run_bg_mcp(addr, &token).await
     }
 }
 
 async fn run_browser_mcp_cli(raw: &[String]) -> Result<(), String> {
     let mut data_dir = default_data_dir();
-    let mut cdp_endpoint = String::new();
-    let mut idx = 0;
-    while idx < raw.len() {
-        match raw[idx].as_str() {
-            "--data-dir" if idx + 1 < raw.len() => {
-                data_dir = PathBuf::from(&raw[idx + 1]);
-                idx += 2;
-            }
-            "--cdp-endpoint" if idx + 1 < raw.len() => {
-                cdp_endpoint = raw[idx + 1].clone();
-                idx += 2;
-            }
-            _ => idx += 1,
+    let mut cdp_endpoint = "";
+    let mut args = raw.iter().map(String::as_str);
+    while let Some(flag) = args.next() {
+        match flag {
+            "--data-dir" => data_dir = PathBuf::from(required_value(flag, &mut args)?),
+            "--cdp-endpoint" => cdp_endpoint = required_value(flag, &mut args)?,
+            _ => return Err(format!("未知参数：{flag}")),
         }
     }
     if cdp_endpoint.trim().is_empty() {
         return Err("缺少必填参数 --cdp-endpoint".into());
     }
-    mesh_server::run_browser_mcp(&data_dir, &cdp_endpoint).await
+    mesh_server::run_browser_mcp(&data_dir, cdp_endpoint).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_unknown_bridge_flags_and_invalid_values() {
+        let unknown = ["--unknown".to_owned()];
+        assert!(
+            run_loopback_bridge_cli(&unknown, "测试", false)
+                .await
+                .unwrap_err()
+                .contains("未知")
+        );
+        assert!(
+            run_browser_mcp_cli(&unknown)
+                .await
+                .unwrap_err()
+                .contains("未知")
+        );
+        for bad in ["  ", "--bind", &"名".repeat(33)] {
+            assert!(parse_config(&["--name".into(), bad.into()]).is_err());
+        }
+        let cfg = parse_config(&["--name".into(), " 测试 ".into()]).unwrap();
+        assert_eq!(cfg.node_name, "测试");
+    }
 }

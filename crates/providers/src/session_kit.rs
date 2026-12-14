@@ -218,6 +218,8 @@ impl TurnFlags {
     pub(crate) async fn wait_cancelled(&self, turn_gen: u64) {
         // 先注册再核对状态，打断发生在注册前也不会丢失唤醒。
         let notified = self.cancel_signal.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.running(turn_gen) {
             notified.await;
         }
@@ -255,12 +257,6 @@ impl<T> Default for PendingMap<T> {
 }
 
 impl<T> PendingMap<T> {
-    pub(crate) async fn insert_new(&self, item: T) -> String {
-        let id = Uuid::new_v4().to_string();
-        self.items.lock().await.insert(id.clone(), item);
-        id
-    }
-
     /// 持锁二次校验状态后插入，杜绝打断竞态下残留孤儿请求。
     pub(crate) async fn insert_if(&self, allow: impl FnOnce() -> bool, item: T) -> Option<String> {
         let mut map = self.items.lock().await;
@@ -449,6 +445,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancellation_wakes_existing_and_late_waiters() {
+        let flags = TurnFlags::default();
+        let generation = flags.try_begin_turn().unwrap();
+        let waiting = flags.wait_cancelled(generation);
+        tokio::pin!(waiting);
+        tokio::select! { biased;
+            _ = &mut waiting => panic!("轮次仍在运行"),
+            _ = std::future::ready(()) => {}
+        }
+        flags.mark_cancelled();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            waiting.await;
+            flags.wait_cancelled(generation).await;
+        })
+        .await
+        .unwrap();
+    }
 
     struct SlowConn {
         started: Notify,

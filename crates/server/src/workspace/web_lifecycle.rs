@@ -83,51 +83,58 @@ impl WebPreviewManager {
         let pending = {
             let mut owners = self.tab_owners.lock().await;
             owners.select_browser(&endpoint, &live);
-            owners.pending_restore()
+            owners
+                .pending_restore()
+                .into_iter()
+                .map(|(id, tab)| {
+                    let generation = owners.generation(&tab.owner_id);
+                    (id, tab, generation)
+                })
+                .collect::<Vec<_>>()
         };
         self.last_port.store(port, Ordering::Relaxed);
         if let Err(err) = self.ensure_monitor(&endpoint).await {
             tracing::warn!(port, "监听 Chrome 标签事件失败: {err}");
         }
 
+        self.retry_closing(None).await;
         let mut restored_owners = HashMap::new();
-        for (old_id, tab) in pending {
+        for (old_id, tab, generation) in pending {
+            if self.owner_generation(&tab.owner_id).await != generation {
+                continue;
+            }
             match open_target(port, tab.url.as_deref()).await {
                 Ok(target) => {
-                    let owner = self.tab_owners.lock().await.restore_tab(&old_id, &target);
+                    let mut owners = self.tab_owners.lock().await;
+                    let owner = (owners.generation(&tab.owner_id) == generation)
+                        .then(|| owners.restore_tab(&old_id, &target))
+                        .flatten();
                     if let Some(owner) = owner {
                         restored_owners
                             .entry(owner)
                             .or_insert_with(|| target.id.clone());
                     } else {
-                        let _ = cdp_close_tab(port, &target.id).await;
+                        owners.queue_close(&target.id, &tab.owner_id);
+                        drop(owners);
+                        self.retry_closing(Some(&tab.owner_id)).await;
                     }
                 }
                 Err(err) => tracing::warn!(owner_id = %tab.owner_id, "恢复网页标签失败: {err}"),
             }
         }
         for (owner, active) in restored_owners {
-            self.notify_targets_changed(&owner, Some(active));
+            if self.tab_owners.lock().await.owner_of(&active) == Some(owner.as_str()) {
+                self.notify_targets_changed(&owner, Some(active));
+            }
         }
 
-        let mut owners = self.tab_owners.lock().await;
+        let observed = self.tab_owners.lock().await.known_ids();
         let live = self.raw_cdp_targets(port).await?;
-        Ok(owners.sync_and_filter(&live, owner_id))
-    }
-
-    async fn open_owned_tab(
-        &self,
-        port: u16,
-        url: Option<&str>,
-        owner_id: &str,
-    ) -> Result<CdpTargetInfo, WorkspaceError> {
-        let target = open_target(port, url).await?;
-        self.tab_owners
+        Ok(self
+            .tab_owners
             .lock()
             .await
-            .register(&target.id, owner_id, Some(&target.url));
-        self.notify_targets_changed(owner_id, Some(target.id.clone()));
-        Ok(target)
+            .sync_and_filter(&live, owner_id, &observed))
     }
 
     pub async fn cdp_new_tab(
@@ -137,21 +144,37 @@ impl WebPreviewManager {
         owner_id: &str,
     ) -> Result<CdpTargetInfo, WorkspaceError> {
         let owner_id = require_owner_id(owner_id)?;
+        let generation = self.owner_generation(owner_id).await;
+        let archived = || WorkspaceError::InvalidPath("网页归属会话已归档".into());
         let _guard = self.browser.lock().await;
+        if self.owner_generation(owner_id).await != generation {
+            return Err(archived());
+        }
         self.check_instance(port).await?;
         if url.is_none() {
             let live = self.raw_cdp_targets(port).await?;
-            if let Some(claimed) = self
-                .tab_owners
-                .lock()
-                .await
-                .claim_unowned_blank(&live, owner_id)
-            {
+            let mut owners = self.tab_owners.lock().await;
+            if owners.generation(owner_id) != generation {
+                return Err(archived());
+            }
+            if let Some(claimed) = owners.claim_unowned_blank(&live, owner_id) {
                 self.notify_targets_changed(owner_id, Some(claimed.id.clone()));
                 return Ok(claimed);
             }
         }
-        self.open_owned_tab(port, url, owner_id).await
+        let target = open_target(port, url).await?;
+        let mut owners = self.tab_owners.lock().await;
+        if owners.generation(owner_id) != generation {
+            owners.queue_close(&target.id, owner_id);
+            drop(owners);
+            self.retry_closing(Some(owner_id)).await;
+            return Err(archived());
+        }
+        if !owners.register_if_unowned(&target.id, owner_id, Some(&target.url)) {
+            return Err(WorkspaceError::InvalidPath("新页面归属已变更".into()));
+        }
+        self.notify_targets_changed(owner_id, Some(target.id.clone()));
+        Ok(target)
     }
 
     pub async fn cdp_close_tab(&self, port: u16, target_id: &str) -> Result<(), WorkspaceError> {
@@ -171,17 +194,17 @@ impl WebPreviewManager {
     ) -> Result<Vec<CdpTargetInfo>, WorkspaceError> {
         let owner_id = require_owner_id(owner_id)?;
         let _guard = self.browser.lock().await;
-        let mut owners = self.tab_owners.lock().await;
+        let observed = self.tab_owners.lock().await.known_ids();
         let live = self.raw_cdp_targets(port).await?;
+        let endpoint = self.browser_endpoint(port).await?;
+        let mut owners = self.tab_owners.lock().await;
         // 清单读取后验证实例，避免用恰好重启的 Chrome 清单删除待恢复标签。
-        if self.last_port.load(Ordering::Relaxed) != port
-            || !owners.is_browser(&self.browser_endpoint(port).await?)
-        {
+        if self.last_port.load(Ordering::Relaxed) != port || !owners.is_browser(&endpoint) {
             return Err(WorkspaceError::BrowserConnection(
                 "浏览器实例已变更，请重新连接".into(),
             ));
         }
-        Ok(owners.sync_and_filter(&live, owner_id))
+        Ok(owners.sync_and_filter(&live, owner_id, &observed))
     }
 
     async fn check_instance(&self, port: u16) -> Result<(), WorkspaceError> {

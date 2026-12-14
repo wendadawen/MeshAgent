@@ -101,6 +101,34 @@ impl FileSaves {
         Ok(token)
     }
 
+    async fn finish_save(&self, token: u64) -> SaveResult<String> {
+        let handle = {
+            let mut pending = self.inner.pending.lock().await;
+            let Some(entry) = pending.get(&token) else {
+                return Err(missing_save());
+            };
+            // 先在锁内确认无在途分片持有克隆引用，再移除令牌，避免误删仍在写入的下载任务。
+            if Arc::strong_count(entry) != 1 {
+                return Err(storage_error("仍有未完成的下载分片正在写入"));
+            }
+            pending.remove(&token).ok_or_else(missing_save)?
+        };
+        let PendingSave {
+            mut file,
+            temp,
+            name,
+            dir,
+        } = Arc::into_inner(handle)
+            .ok_or_else(|| storage_error("仍有未完成的下载分片正在写入"))?
+            .into_inner();
+        file.flush().await.map_err(storage_error)?;
+        file.sync_all().await.map_err(storage_error)?;
+        drop(file);
+        tokio::task::spawn_blocking(move || publish_file(temp, &dir, &name))
+            .await
+            .map_err(storage_error)?
+    }
+
     async fn write_chunk(&self, token: u64, base64: String) -> SaveResult<()> {
         if base64.len() > MAX_CHUNK_CHARS {
             return Err(ErrorPayload::new(
@@ -142,6 +170,17 @@ fn missing_save() -> ErrorPayload {
     ErrorPayload::new(ErrorCode::NotFound, "下载任务不存在或已结束")
 }
 
+fn is_windows_reserved_device(stem: &str) -> bool {
+    let upper = stem.trim_end_matches(' ').to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let bytes = upper.as_bytes();
+    bytes.len() == 4
+        && (bytes.starts_with(b"COM") || bytes.starts_with(b"LPT"))
+        && matches!(bytes[3], b'1'..=b'9')
+}
+
 fn sanitize_download_name(raw: &str) -> String {
     const MAX_NAME_BYTES: usize = 240;
     let base = raw
@@ -157,24 +196,37 @@ fn sanitize_download_name(raw: &str) -> String {
             !ch.is_control() && !matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
         })
         .collect();
-    let trimmed = cleaned.trim_start_matches(['.', ' ']).trim();
+    let trimmed = cleaned.trim_matches(['.', ' ']).trim();
     if trimmed.is_empty() {
         return "download".to_owned();
     }
-    if trimmed.len() <= MAX_NAME_BYTES {
-        return trimmed.to_owned();
+    let first_part = trimmed.split('.').next().unwrap_or("");
+    let safe = if is_windows_reserved_device(first_part) {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    if safe.len() <= MAX_NAME_BYTES {
+        return safe;
     }
-    if let Some(dot) = trimmed.rfind('.')
+    if let Some(dot) = safe.rfind('.')
         && dot > 0
-        && dot < trimmed.len() - 1
+        && dot < safe.len() - 1
     {
-        let ext = &trimmed[dot..];
+        let ext = &safe[dot..];
         let ext = &ext[..ext.floor_char_boundary(32)];
-        let stem = &trimmed[..dot];
+        let stem = &safe[..dot];
         let stem = &stem[..stem.floor_char_boundary(MAX_NAME_BYTES - ext.len())];
         return format!("{stem}{ext}");
     }
-    trimmed[..trimmed.floor_char_boundary(MAX_NAME_BYTES)].to_owned()
+    let truncated = safe[..safe.floor_char_boundary(MAX_NAME_BYTES)]
+        .trim_end_matches(['.', ' '])
+        .to_owned();
+    if truncated.is_empty() {
+        "download".to_owned()
+    } else {
+        truncated
+    }
 }
 
 fn publish_file(mut temp: TempPath, dir: &Path, name: &str) -> SaveResult<String> {
@@ -224,27 +276,7 @@ pub(crate) async fn mesh_finish_save_file(
     saves: State<'_, FileSaves>,
     token: u64,
 ) -> SaveResult<String> {
-    let handle = saves
-        .inner
-        .pending
-        .lock()
-        .await
-        .remove(&token)
-        .ok_or_else(missing_save)?;
-    let PendingSave {
-        mut file,
-        temp,
-        name,
-        dir,
-    } = Arc::into_inner(handle)
-        .ok_or_else(|| storage_error("仍有未完成的下载分片正在写入"))?
-        .into_inner();
-    file.flush().await.map_err(storage_error)?;
-    file.sync_all().await.map_err(storage_error)?;
-    drop(file);
-    tokio::task::spawn_blocking(move || publish_file(temp, &dir, &name))
-        .await
-        .map_err(storage_error)?
+    saves.finish_save(token).await
 }
 
 #[tauri::command]
@@ -266,6 +298,13 @@ mod tests {
     fn sanitizes_download_name_and_publishes_without_overwriting() -> Result<(), String> {
         assert_eq!(sanitize_download_name("../../etc/passwd"), "passwd");
         assert_eq!(sanitize_download_name("..hidden.txt"), "hidden.txt");
+        assert_eq!(sanitize_download_name("report.pdf...  "), "report.pdf");
+        assert_eq!(sanitize_download_name("CON"), "_CON");
+        assert_eq!(sanitize_download_name("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_download_name("COM1.tar.gz"), "_COM1.tar.gz");
+        assert_eq!(sanitize_download_name("lpt9."), "_lpt9");
+        assert_eq!(sanitize_download_name("aux .log"), "_aux .log");
+        assert_eq!(sanitize_download_name("file.CON"), "file.CON");
         assert_eq!(sanitize_download_name("a:b*c?d.md"), "abcd.md");
         assert_eq!(sanitize_download_name("   "), "download");
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -349,6 +388,32 @@ mod tests {
             cleanup_handle(handle).await;
         }
         assert_eq!(count_part_files(dir.path())?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finish_save_keeps_token_when_chunk_reference_is_active() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let saves = FileSaves::default();
+        let token = saves
+            .begin_save_in_dir(dir.path().to_path_buf(), "keep.bin".to_owned())
+            .await
+            .map_err(|e| e.to_string())?;
+        let active_ref = saves
+            .inner
+            .pending
+            .lock()
+            .await
+            .get(&token)
+            .cloned()
+            .ok_or("应存在待完成句柄")?;
+        let busy = saves.finish_save(token).await;
+        assert!(matches!(busy, Err(err) if err.code == ErrorCode::Storage));
+        assert!(saves.inner.pending.lock().await.contains_key(&token));
+        drop(active_ref);
+        let saved = saves.finish_save(token).await.map_err(|e| e.to_string())?;
+        assert_eq!(saved, "keep.bin");
+        assert!(dir.path().join("keep.bin").is_file());
         Ok(())
     }
 }

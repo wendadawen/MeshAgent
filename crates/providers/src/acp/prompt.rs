@@ -1,5 +1,6 @@
 //! 单轮 ACP 入站状态。原生会话、连接、工具引用与待确认的错误帧只在本轮有效。
 
+use crate::json_util::str_field;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -50,7 +51,7 @@ impl ActivePrompt {
 
     pub(super) fn owns(&self, rpc: &Arc<JsonRpcClient>, params: &Value) -> bool {
         Arc::ptr_eq(&self.rpc, rpc)
-            && params.get("sessionId").and_then(Value::as_str) == Some(self.session_id.as_str())
+            && str_field(params, "sessionId") == Some(self.session_id.as_str())
     }
 
     pub(super) fn connection_closed(&self) -> bool {
@@ -62,8 +63,8 @@ impl ActivePrompt {
             return;
         };
         let mut already_started = true;
-        let call_id = update.get("toolCallId").and_then(Value::as_str);
-        match (update.get("sessionUpdate").and_then(Value::as_str), call_id) {
+        let call_id = str_field(update, "toolCallId");
+        match (str_field(update, "sessionUpdate"), call_id) {
             (Some("tool_call"), Some(id)) => {
                 if self.completed_tools.contains(id) {
                     return;
@@ -101,7 +102,7 @@ impl ActivePrompt {
             }
             (Some("tool_call_update"), id)
                 if matches!(
-                    update.get("status").and_then(Value::as_str),
+                    str_field(update, "status"),
                     Some("completed" | "failed" | "cancelled" | "error")
                 ) =>
             {

@@ -66,6 +66,9 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
     }
 
     override fun onWebViewCreate(webView: WebView) {
+        meshUpdater?.destroy()
+        meshHost?.abortAllSaveFiles()
+        meshHost?.destroy()
         meshWebView = webView
         meshWebViewCreated = true
         val updater = ApkUpdater(this, webView)
@@ -165,6 +168,7 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
 
     override fun onDestroy() {
         meshUpdater?.destroy()
+        meshHost?.abortAllSaveFiles()
         meshHost?.destroy()
         meshUpdater = null
         meshHost = null

@@ -3,7 +3,6 @@
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 
-use super::proc;
 use super::recovery::{INTERRUPTED_LOG_NOTE, REAPED_LOG_NOTE};
 use super::recovery_tests::{RecoveryHarness, write_snapshot};
 use super::store::PersistedTask;
@@ -43,14 +42,25 @@ async fn restart_reaps_stale_group_only_when_identity_matches() -> Result<(), St
     let data = TestDir::new("reap");
     let mut verified = spawn_sleeper()?;
     let mut stranger = spawn_sleeper()?;
-    let start = proc::start_identity(verified.id())
+    let start = mesh_execution::start_identity(verified.id())
         .await
         .ok_or("无法取得启动标识")?;
+    let pid = verified.id();
+    let snapshot = mesh_execution::snapshot_processes()
+        .await
+        .ok_or("无法取得进程快照")?;
+    let row = snapshot
+        .iter()
+        .find(|p| p.pid == pid)
+        .ok_or("缺少组长进程")?;
+    assert_eq!(row.pgid, pid);
+    assert_eq!(row.started, start);
+    assert!(mesh_execution::is_same_group(pid, &start).await);
     write_snapshot(
         data.path(),
         "s1",
         vec![
-            stale_cmd("bg-verified", verified.id(), Some(start)),
+            stale_cmd("bg-verified", pid, Some(start.clone())),
             // 启动标识不符（pid 被复用的情形）：绝不能误杀。
             stale_cmd(
                 "bg-stranger",
@@ -72,6 +82,7 @@ async fn restart_reaps_stale_group_only_when_identity_matches() -> Result<(), St
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
     assert!(!status.success());
+    assert!(!mesh_execution::is_same_group(pid, &start).await);
     assert!(
         stranger.try_wait().map_err(|e| e.to_string())?.is_none(),
         "无法核实身份的进程必须保持存活"

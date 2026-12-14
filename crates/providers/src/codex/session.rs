@@ -51,7 +51,7 @@ impl CodexSession {
             approvals: PendingMap::default(),
             questions: PendingMap::default(),
             active_turn_id: Mutex::new(None),
-            start_gate: Mutex::new(()),
+            start_gate: Mutex::new(None),
             usage_tracker: Mutex::new(CodexUsageTracker::default()),
             turn_stream: Mutex::new(CodexTurnStream::default()),
             flags: TurnFlags::default(),
@@ -114,7 +114,7 @@ impl DriverSession for CodexSession {
             "input": build_turn_input(input),
         });
         // 自行计时以区分「超时」与「服务端明确拒绝」：只有后者才确定消息未被接收，可安全降级排队。
-        let call = live.rpc.call("turn/steer", params, None);
+        let call = live.rpc.call_detailed("turn/steer", params, None);
         let result = match tokio::time::timeout(Duration::from_secs(5), call).await {
             Err(_) => {
                 return Err(ProviderError::Process(
@@ -122,7 +122,7 @@ impl DriverSession for CodexSession {
                 ));
             }
             // 连接仍存活时的 RPC 错误回执即服务端明确拒绝（轮次已结束或不匹配）；连接已断开则保留原错误。
-            Ok(Err(ProviderError::Process(detail))) if !live.rpc.is_closed() => {
+            Ok(Err(crate::stdio::jsonrpc::RpcFailure::Remote(detail))) if !live.rpc.is_closed() => {
                 return Err(ProviderError::Unsupported(format!(
                     "Codex 拒绝插话: {detail}"
                 )));
@@ -170,20 +170,25 @@ impl DriverSession for CodexSession {
     }
 
     async fn interrupt(&self) -> Result<(), ProviderError> {
-        let Some(turn_gen) = self.state.flags.mark_cancelled() else {
-            return Ok(());
+        let (turn_gen, turn_id, compacting, pending) = {
+            let _gate = self.state.start_gate.lock().await;
+            let Some(turn_gen) = self.state.flags.mark_cancelled() else {
+                return Ok(());
+            };
+            (
+                turn_gen,
+                self.state.active_turn_id.lock().await.clone(),
+                self.state.compacting.load(Ordering::SeqCst),
+                self.state.take_pending().await,
+            )
         };
-        self.state.cancel_pending_requests().await;
-        if self.state.compacting.load(Ordering::SeqCst) {
-            self.state.finish_turn(turn_gen, false, true, None).await;
-            return Ok(());
-        }
-        let conn = self.state.conn.get_alive().await;
-        let turn_id = self.state.active_turn_id.lock().await.clone();
-        if let (Some(live), Some(turn_id)) = (conn, turn_id)
+        CodexState::reply_cancelled(pending).await;
+        if let (Some(turn_id), Some(live)) = (turn_id, self.state.conn.get_alive().await)
             && self.state.flags.current() == Some(turn_gen)
         {
             interrupt_live_turn(&self.state, &live, turn_gen, &turn_id).await;
+        } else if compacting {
+            self.state.finish_turn(turn_gen, false, true, None).await;
         }
         Ok(())
     }
@@ -223,8 +228,10 @@ impl DriverSession for CodexSession {
 
     async fn stop(&self) -> Result<(), ProviderError> {
         self.state.flags.mark_stopped();
-        let _ =
-            tokio::time::timeout(STOP_DRAIN_TIMEOUT, self.state.cancel_pending_requests()).await;
+        let _ = tokio::time::timeout(STOP_DRAIN_TIMEOUT, async {
+            CodexState::reply_cancelled(self.state.take_pending().await).await;
+        })
+        .await;
         self.state.conn.shutdown().await;
         Ok(())
     }
@@ -296,10 +303,13 @@ async fn start_turn(
     if let Some(eff) = effort.filter(|e| !e.trim().is_empty()) {
         params["effort"] = Value::String(eff);
     }
-    // JSON-RPC 回包和推送由两个任务处理；先绑定真正的轮次，再放行已排队的推送。
-    let start = state.start_gate.lock().await;
-    if !state.flags.running(turn_gen) {
-        return Err(ProviderError::Process("已打断".into()));
+    // 允许入站泵在等待回执期间继续消费，避免通知填满有界通道后堵住回执。
+    {
+        let mut gate = state.start_gate.lock().await;
+        if !state.flags.running(turn_gen) {
+            return Err(ProviderError::Process("已打断".into()));
+        }
+        *gate = Some(Default::default());
     }
     let res = live
         .rpc
@@ -310,13 +320,17 @@ async fn start_turn(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ProviderError::Process("Codex turn/start 未返回 turn.id".into()))?;
-    if state.flags.current() == Some(turn_gen) {
-        *state.active_turn_id.lock().await = Some(tid.to_string());
-        drop(start);
-        // 若在 `turn/start` 往返期间用户已触发打断，拿到 turnId 后立刻补发原生打断并兜底收尾与子进程回收。
-        if state.flags.is_cancelled() {
-            interrupt_live_turn(state, &live, turn_gen, tid).await;
+    let cancelled = {
+        let _gate = state.start_gate.lock().await;
+        if state.flags.current() != Some(turn_gen) {
+            return Ok(());
         }
+        *state.active_turn_id.lock().await = Some(tid.to_string());
+        state.flags.is_cancelled()
+    };
+    super::routing::replay(state, &live.rpc, turn_gen).await;
+    if cancelled && state.flags.current() == Some(turn_gen) {
+        interrupt_live_turn(state, &live, turn_gen, tid).await;
     }
     Ok(())
 }

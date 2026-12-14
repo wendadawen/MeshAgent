@@ -14,7 +14,7 @@ use url::Url;
 
 use crate::mirror::{
     UpdaterConfig, apply_mirror_prefix, build_check_attempts, build_download_attempts,
-    is_allowed_release_asset, is_github_host, system_proxy_url,
+    has_unsafe_path_str, is_allowed_release_asset, is_github_host, system_proxy_url,
 };
 use crate::verify::{
     AndroidManifest, is_newer_version, is_valid_sha256_hex, parse_semver, verify_minisign,
@@ -22,7 +22,8 @@ use crate::verify::{
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(18);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_MAX_DURATION: Duration = Duration::from_secs(900);
 const MAX_REDIRECTS: usize = 5;
 const MAX_MANIFEST_BYTES: usize = 128 * 1024;
 const MAX_SIG_BYTES: usize = 16 * 1024;
@@ -63,7 +64,7 @@ pub async fn check_android_update(
         let client = match build_client(
             prefix.as_deref(),
             use_proxy.then_some(proxy.as_ref()).flatten(),
-            CHECK_TIMEOUT,
+            Some(CHECK_TIMEOUT),
             current_version,
         ) {
             Ok(c) => c,
@@ -104,8 +105,12 @@ pub async fn check_android_update(
         }
         let manifest: AndroidManifest = serde_json::from_slice(&manifest_bytes)
             .map_err(|err| format!("解析更新清单 JSON 失败: {err}"))?;
+        let raw_asset_url = manifest.url.trim();
+        if has_unsafe_path_str(raw_asset_url) {
+            return Err("更新清单中的安装包地址包含非法路径转义".into());
+        }
         let asset_url =
-            Url::parse(manifest.url.trim()).map_err(|err| format!("安装包地址无效: {err}"))?;
+            Url::parse(raw_asset_url).map_err(|err| format!("安装包地址无效: {err}"))?;
         if !is_allowed_release_asset(repo, &asset_url) {
             return Err("更新清单中的安装包地址不属于官方发布仓库".into());
         }
@@ -173,7 +178,7 @@ where
         let client = match build_client(
             prefix.as_deref(),
             use_proxy.then_some(proxy.as_ref()).flatten(),
-            DOWNLOAD_TIMEOUT,
+            None,
             current_version,
         ) {
             Ok(c) => c,
@@ -185,7 +190,12 @@ where
         match stream_download_and_hash(&client, &url, &part_path, release.size, &mut on_progress)
             .await
         {
-            Ok(actual_sha256) if actual_sha256.eq_ignore_ascii_case(&release.sha256) => {
+            Ok((actual_sha256, last_percent))
+                if actual_sha256.eq_ignore_ascii_case(&release.sha256) =>
+            {
+                if last_percent < 100 {
+                    on_progress(100);
+                }
                 if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
                     let _ = tokio::fs::remove_file(&part_path).await;
                     return Err(format!("落盘安装包失败: {err}"));
@@ -221,12 +231,16 @@ pub async fn cleanup_stale_apks(dest_dir: &Path, current_version: &str) {
             let _ = tokio::fs::remove_file(&path).await;
             continue;
         }
-        let ver = name
+        let Some(ver) = name
             .strip_prefix("MeshAgent-")
-            .and_then(|rest| rest.strip_suffix(".apk"));
-        let stale = match (ver.and_then(|v| parse_semver(v).ok()), &cur) {
+            .and_then(|rest| rest.strip_suffix(".apk"))
+        else {
+            continue;
+        };
+        let stale = match (parse_semver(ver).ok(), &cur) {
             (Some(apk_ver), Some(cur_ver)) => apk_ver.cmp_precedence(cur_ver).is_le(),
-            _ => true,
+            (None, _) => true,
+            (Some(_), None) => false,
         };
         if stale {
             let _ = tokio::fs::remove_file(&path).await;
@@ -234,10 +248,40 @@ pub async fn cleanup_stale_apks(dest_dir: &Path, current_version: &str) {
     }
 }
 
+fn decide_redirect(
+    mirror_host: Option<&str>,
+    next: &Url,
+    prev_len: usize,
+) -> Result<(), &'static str> {
+    if prev_len >= MAX_REDIRECTS {
+        return Err("更新源重定向次数过多");
+    }
+    if next.scheme() != "https" {
+        return Err("拒绝不受信任的更新重定向目标");
+    }
+    let Some(host) = next.host_str() else {
+        return Err("拒绝不受信任的更新重定向目标");
+    };
+    if let Some(mirror) = mirror_host {
+        // 镜像客户端关闭了系统代理：遇到 302 回落 GitHub 主机时立即失败切换下一源，避免直连卡满超时。
+        if mirror.eq_ignore_ascii_case(host) {
+            return Ok(());
+        }
+        if is_github_host(host) {
+            return Err("镜像源重定向至非镜像 GitHub 主机，快速切换下一源");
+        }
+        return Err("拒绝不受信任的更新重定向目标");
+    }
+    if !is_github_host(host) {
+        return Err("拒绝不受信任的更新重定向目标");
+    }
+    Ok(())
+}
+
 fn build_client(
     mirror_prefix: Option<&str>,
     proxy_url: Option<&Url>,
-    timeout: Duration,
+    total_timeout: Option<Duration>,
     current_version: &str,
 ) -> Result<Client, String> {
     let mirror_host = mirror_prefix
@@ -245,27 +289,24 @@ fn build_client(
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
     let tls_config = build_rustls_config()?;
     let redirect_policy = redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= MAX_REDIRECTS {
-            return attempt.error("更新源重定向次数过多");
+        match decide_redirect(
+            mirror_host.as_deref(),
+            attempt.url(),
+            attempt.previous().len(),
+        ) {
+            Ok(()) => attempt.follow(),
+            Err(msg) => attempt.error(msg),
         }
-        let next = attempt.url();
-        let host_ok = next.host_str().is_some_and(|h| {
-            is_github_host(h)
-                || mirror_host
-                    .as_deref()
-                    .is_some_and(|m| m.eq_ignore_ascii_case(h))
-        });
-        if next.scheme() != "https" || !host_ok {
-            return attempt.error("拒绝不受信任的更新重定向目标");
-        }
-        attempt.follow()
     });
     let mut builder = Client::builder()
         .use_preconfigured_tls(tls_config)
         .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(timeout)
+        .read_timeout(DOWNLOAD_READ_TIMEOUT)
         .user_agent(format!("MeshAgent-Updater/{current_version}"))
         .redirect(redirect_policy);
+    if let Some(timeout) = total_timeout {
+        builder = builder.timeout(timeout);
+    }
     if let Some(proxy) = proxy_url {
         let p = Proxy::all(proxy.as_str()).map_err(|err| format!("代理配置无效: {err}"))?;
         builder = builder.proxy(p);
@@ -322,14 +363,13 @@ async fn stream_download_and_hash<F>(
     part_path: &Path,
     expected_size: u64,
     on_progress: &mut F,
-) -> Result<String, String>
+) -> Result<(String, u64), String>
 where
     F: FnMut(u64),
 {
-    let resp = client
-        .get(url.clone())
-        .send()
+    let resp = tokio::time::timeout(DOWNLOAD_READ_TIMEOUT, client.get(url.clone()).send())
         .await
+        .map_err(|_| "下载响应头超时".to_owned())?
         .map_err(|err| format!("下载请求失败: {err}"))?;
     let status = resp.status();
     if !status.is_success() {
@@ -349,8 +389,20 @@ where
     let mut stream = resp.bytes_stream();
     let mut downloaded: u64 = 0;
     let mut last_percent: u64 = 0;
+    let deadline = tokio::time::Instant::now() + DOWNLOAD_MAX_DURATION;
 
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err("下载耗时超出安全上限".into());
+        }
+        let step = (deadline - now).min(DOWNLOAD_READ_TIMEOUT);
+        let next = tokio::time::timeout(step, stream.next())
+            .await
+            .map_err(|_| "读取安装包分块超时".to_owned())?;
+        let Some(chunk) = next else {
+            break;
+        };
         let chunk = chunk.map_err(|err| format!("读取安装包数据失败: {err}"))?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if downloaded > MAX_APK_BYTES {
@@ -373,7 +425,7 @@ where
     file.flush()
         .await
         .map_err(|err| format!("刷新临时安装包失败: {err}"))?;
-    Ok(hex::encode(hasher.finalize()))
+    Ok((hex::encode(hasher.finalize()), last_percent))
 }
 
 async fn verify_existing_file_sha256(path: &Path, expected_hex: &str) -> bool {
@@ -396,108 +448,5 @@ async fn verify_existing_file_sha256(path: &Path, expected_hex: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn cleanup_compares_apks_without_build_metadata() {
-        let dir = std::env::temp_dir().join(format!("mesh-updater-stale-{}", std::process::id()));
-        let same = dir.join("MeshAgent-1.2.3+build.2.apk");
-        let newer = dir.join("MeshAgent-1.2.4-rc.1+build.1.apk");
-        tokio::fs::create_dir(&dir).await.expect("创建测试目录");
-        tokio::fs::write(&same, b"same")
-            .await
-            .expect("写入同版本安装包");
-        tokio::fs::write(&newer, b"newer")
-            .await
-            .expect("写入新版本安装包");
-        cleanup_stale_apks(&dir, "1.2.3+build.1").await;
-        assert!(!same.exists(), "仅构建号更高的同版本安装包应清理");
-        assert!(newer.exists(), "更高版本的预发布包应保留");
-        tokio::fs::remove_dir_all(dir).await.expect("清理测试目录");
-    }
-
-    #[tokio::test]
-    async fn failed_rename_removes_verified_part() {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        use tokio::net::TcpListener;
-
-        let dir = std::env::temp_dir().join(format!("mesh-updater-rename-{}", std::process::id()));
-        let target = dir.join("MeshAgent-1.2.4.apk");
-        // 用目录占住最终路径，稳定触发文件重命名失败，不依赖当前用户的权限。
-        tokio::fs::create_dir_all(&target)
-            .await
-            .expect("占用目标路径");
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("监听");
-        let addr = listener.local_addr().expect("监听地址");
-        let release = VerifiedAndroidRelease {
-            version: "1.2.4".into(),
-            url: Url::parse(&format!("http://{addr}/1.2.4.apk")).expect("测试地址"),
-            sha256: hex::encode(Sha256::digest(b"apk")),
-            size: 3,
-            notes: None,
-            winning_prefix: None,
-        };
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.expect("本地下载请求");
-            let mut lines = BufReader::new(&mut socket).lines();
-            while let Some(line) = lines.next_line().await.expect("读取请求") {
-                if line.is_empty() {
-                    break;
-                }
-            }
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\napk")
-                .await
-                .expect("返回安装包");
-        };
-        let cfg = UpdaterConfig::default();
-        let download = download_verified_apk(&release, "1.2.3", &cfg, &dir, |_| {});
-        let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(serve, download)
-        })
-        .await
-        .expect("本机下载超时");
-        assert!(result.expect_err("应落盘失败").contains("落盘安装包失败"));
-        assert!(target.is_dir(), "不能误删原目标");
-        assert!(
-            !dir.join("MeshAgent-1.2.4.apk.part").exists(),
-            "不能残留临时安装包"
-        );
-        tokio::fs::remove_dir_all(dir).await.expect("清理测试目录");
-    }
-
-    #[tokio::test]
-    async fn apk_download_future_reuses_verified_cache_with_bounded_size() {
-        let data = vec![0x5a; 128 * 1024 + 1];
-        let release = VerifiedAndroidRelease {
-            version: "1.1.0".into(),
-            // 缓存未命中时直接请求失败，保证单测不会访问外部网络。
-            url: Url::parse("file:///MeshAgent-1.1.0.apk").unwrap(),
-            sha256: hex::encode(Sha256::digest(&data)),
-            size: data.len() as u64,
-            notes: None,
-            winning_prefix: None,
-        };
-        let dest_dir =
-            std::env::temp_dir().join(format!("mesh-updater-cache-{}", std::process::id()));
-        let path = dest_dir.join("MeshAgent-1.1.0.apk");
-        let cfg = UpdaterConfig::default();
-        let mut progress = Vec::new();
-        let download =
-            download_verified_apk(&release, "1.0.0", &cfg, &dest_dir, |pct| progress.push(pct));
-        let size = std::mem::size_of_val(&download);
-        // 限制传递到 Android IPC 命令的 Future 体积，避免大缓冲区随异步状态机一起复制到线程栈。
-        assert!(size <= 16 * 1024, "APK 下载 Future 过大：{size} 字节");
-
-        tokio::fs::create_dir(&dest_dir).await.unwrap();
-        tokio::fs::write(&path, &data).await.unwrap();
-        let reused = download.await;
-        let wrong_hash = verify_existing_file_sha256(&path, &"0".repeat(64)).await;
-        tokio::fs::remove_dir_all(&dest_dir).await.unwrap();
-
-        assert_eq!(reused.unwrap(), path);
-        assert_eq!(progress, [100]);
-        assert!(!wrong_hash);
-    }
-}
+#[path = "android_tests.rs"]
+mod tests;

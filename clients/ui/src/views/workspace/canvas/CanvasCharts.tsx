@@ -15,6 +15,28 @@ const COLORS = [
 const finite = (value: unknown, fallback = 0) =>
   typeof value === "number" && Number.isFinite(value) ? value : fallback;
 
+function svgLen(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.min(max, Math.max(min, value));
+}
+
+function chartReadingKey(type: string, props: Record<string, unknown>): string {
+  const brief = (value: unknown, limit: number) => {
+    try {
+      return JSON.stringify(value)?.slice(0, limit) ?? "";
+    } catch {
+      return "";
+    }
+  };
+  return [
+    type,
+    brief(props.categories, 240),
+    brief(props.series, 480),
+    brief(props.data, 240),
+    brief(props.referenceLines, 120),
+  ].join("\u0001");
+}
+
 export function chartColor(index: number, tone?: unknown): string {
   switch (tone) {
     case "success":
@@ -66,9 +88,10 @@ export function CanvasChart({
     observer.observe(containerEl);
     return () => observer.disconnect();
   }, [containerEl]);
+  const readingKey = chartReadingKey(type, props);
   useEffect(() => {
     setReading("");
-  }, [props]);
+  }, [readingKey]);
 
   if (type === "PieChart") {
     const items = array(props.data)
@@ -148,7 +171,7 @@ export function CanvasChart({
           row[index] = total ? (Math.max(0, row[index] ?? 0) / total) * 100 : 0;
     });
   }
-  const referenceLines = array(props.referenceLines).map(recordOf);
+  const referenceLines = array(props.referenceLines).slice(0, 8).map(recordOf);
   const totals = stacked
     ? categories.flatMap((_, index) => [
         values.reduce((sum, row) => sum + Math.max(0, row[index] ?? 0), 0),
@@ -167,10 +190,14 @@ export function CanvasChart({
   }
   const span = range > 0 ? range : Math.max(1, Math.abs(min) * 0.1);
   const max = min + span;
-  const width = Math.min(1400, measuredWidth);
-  const height = Math.min(
+  const width = svgLen(Math.min(1400, measuredWidth), 1, 1400);
+  const height = svgLen(
+    Math.min(
+      1800,
+      Math.max(180, finite(props.height, 260), horizontal ? categories.length * 24 + 56 : 0),
+    ),
+    180,
     1800,
-    Math.max(180, finite(props.height, 260), horizontal ? categories.length * 24 + 56 : 0),
   );
   const left = horizontal ? 135 : 76,
     right = 18,
@@ -179,8 +206,8 @@ export function CanvasChart({
   const plotW = width - left - right,
     plotH = height - top - bottom;
   const project = (value: number) => Math.max(0, Math.min(1, (value - min) / span));
-  const x = (value: number) => left + project(value) * plotW;
-  const y = (value: number) => top + (1 - project(value)) * plotH;
+  const x = (value: number) => svgLen(left + project(value) * plotW, 0, width);
+  const y = (value: number) => svgLen(top + (1 - project(value)) * plotH, 0, height);
   const categorySize = (horizontal ? plotH : plotW) / categories.length;
   const format = (value: number) =>
     `${normalized ? "" : text(props.valuePrefix)}${Number(value.toPrecision(4)).toLocaleString()}${normalized ? "%" : text(props.valueSuffix)}`;

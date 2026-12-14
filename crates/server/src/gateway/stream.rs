@@ -287,6 +287,7 @@ async fn run_loop(
     let mut idle_deadline = tokio::time::Instant::now() + CONN_IDLE_TIMEOUT;
     let mut unauth_frames: u8 = 0;
     let mut unauth_requests: u8 = 0;
+    let mut controls = Vec::new();
 
     loop {
         if *shutdown_rx.borrow() {
@@ -386,24 +387,22 @@ async fn run_loop(
                     break;
                 }
             }
-            control = next_broadcast(&mut ephemeral), if can_send_data => {
-                match control {
-                    Err(broadcast::error::RecvError::Closed) => ephemeral = None,
-                    event => {
-                        for envelope in control_events(&frames, event) {
-                            if matches!(
-                                writer.try_send_data(ServerFrame::Event { envelope }),
-                                SendState::Closed
-                            ) {
-                                return;
-                            }
-                        }
-                    }
+            _ = async {}, if can_send_data && !controls.is_empty() => {
+                if let Some(event) = controls.last()
+                    && frames.forward_control(event, |envelope| matches!(
+                        writer.try_send_data(ServerFrame::Event { envelope }), SendState::Sent
+                    )) {
+                    controls.pop();
                 }
             }
-            _ = async {}, if catching_up && can_send_data => {
-                let (cursor, alive, done) =
-                    catch_up_step(writer, state, &mut child_cache, sync.last_sent).await;
+            control = next_broadcast(&mut ephemeral), if can_send_data && controls.is_empty() => {
+                match control {
+                    Err(broadcast::error::RecvError::Closed) => ephemeral = None,
+                    event => controls = control_events(&frames, event),
+                }
+            }
+            (cursor, alive, done) = catch_up_step(writer, state, &mut child_cache, sync.last_sent),
+                if catching_up && can_send_data => {
                 if !alive {
                     break;
                 }

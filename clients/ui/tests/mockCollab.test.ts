@@ -3,11 +3,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { MOCK_HUB_ID } from "../src/bridge/mockHub";
 import type { Command, EventEnvelope } from "../src/protocol";
-import {
-  COLLAB_PARENT_ID,
-  createCollabMockBridge,
-  type MockScenario,
-} from "./fixtures/mockCollab";
+import { COLLAB_PARENT_ID, createCollabMockBridge, type MockScenario } from "./fixtures/mockCollab";
 
 async function boot(scenario?: MockScenario) {
   const bridge = createCollabMockBridge(scenario);

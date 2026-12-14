@@ -25,11 +25,15 @@ use tokio::sync::{Notify, oneshot};
 use crate::gateway::{GatewayConfig, GatewayDeps};
 use crate::sessions::{SessionError, SessionManager};
 use crate::storage::SqliteStore;
+use crate::storage::secrets::{DataDirLock, acquire_data_dir_lock};
 use crate::team::TeamCoordinator;
 use crate::workspace::{
     BackgroundTaskManager, BgMcpServer, LocalFileSystem, LocalGitOps, WebCdpProxy,
     WebPreviewManager, is_safe_bg_tool,
 };
+
+/// 优雅停机外层等待预算：大于并发停机阶段中浏览器（最长约 8 秒）与会话（3 秒）的单阶段回收上限。
+const SHUTDOWN_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// 服务端启动与运行错误。
 #[derive(Debug, Error)]
@@ -76,6 +80,7 @@ pub struct ServerHandle {
     done_rx: Option<oneshot::Receiver<()>>,
     discovery_path: Option<PathBuf>,
     pid: u32,
+    pub(crate) data_lock: Option<DataDirLock>,
 }
 
 impl ServerHandle {
@@ -103,31 +108,38 @@ impl ServerHandle {
         }
     }
 
-    /// 通知后台服务停止，回收运行时凭据并安全清理属于本进程的服务发现文件。
+    fn release_data_lock(&mut self) {
+        drop(self.data_lock.take());
+    }
+
+    /// 通知后台服务停止，回收运行时凭据、清理服务发现文件并立即释放数据目录独占锁。
     pub fn shutdown(mut self) {
         self.begin_shutdown();
         self.bg_shutdown.drain_snapshot_writes();
         self.cleanup_discovery();
+        self.release_data_lock();
     }
 
-    /// 异步等待监听关闭与全部常驻 Agent 子进程优雅回收（最多 4 秒）。
+    /// 异步等待监听关闭与全部组件并发优雅回收（最多 10 秒），清理完成后立即释放数据目录独占锁。
     pub async fn shutdown_async(mut self) {
         self.begin_shutdown();
         if let Some(done) = self.done_rx.take()
             && !matches!(
-                tokio::time::timeout(std::time::Duration::from_secs(4), done).await,
+                tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, done).await,
                 Ok(Ok(()))
             )
         {
             self.bg_shutdown.drain_snapshot_writes();
         }
         self.cleanup_discovery();
+        self.release_data_lock();
     }
 }
 
-/// 唯一装配入口：组装存储、工作区、厂商驱动、会话引擎与网关并开始监听。
+/// 唯一装配入口：先抢占数据目录独占锁，再组装存储、工作区、厂商驱动、会话引擎与网关并开始监听。
 pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerError> {
     mesh_execution::raise_nofile_limit();
+    let data_lock = acquire_data_dir_lock(&config.data_dir).map_err(ServerError::Runtime)?;
     let store = Arc::new(
         SqliteStore::open(&config.data_dir)
             .await
@@ -234,16 +246,22 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         },
     )
     .await;
-    if handle.is_err() {
-        // 恢复期可能已启动驱动；监听失败同样必须停止它们，避免下一次启动与旧实例同时写盘。
-        team.shutdown_handle().notify_waiters();
-        web_proxy.shutdown_handle().notify_waiters();
-        bg_tasks.shutdown().await;
-        sessions.shutdown_all().await;
-        team.cleanup_all_tokens();
-        bg_mcp.cleanup_all_tokens();
+    match handle {
+        Ok(mut server) => {
+            server.data_lock = Some(data_lock);
+            Ok(server)
+        }
+        Err(err) => {
+            // 恢复期可能已启动驱动；监听失败同样必须并发停止它们，避免下一次启动与旧实例同时写盘。
+            team.shutdown_handle().notify_waiters();
+            web_proxy.shutdown_handle().notify_waiters();
+            tokio::join!(bg_tasks.shutdown(), sessions.shutdown_all());
+            team.cleanup_all_tokens();
+            bg_mcp.cleanup_all_tokens();
+            drop(data_lock);
+            Err(err)
+        }
     }
-    handle
 }
 
 /// 供 `mesh-server mcp-bridge` 子命令调用的统一入口，避免 `main.rs` 直调 `team` 深层内部模块。

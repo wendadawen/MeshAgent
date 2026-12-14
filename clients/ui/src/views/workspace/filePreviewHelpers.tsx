@@ -2,10 +2,14 @@
 
 import { createLowlight, common } from "lowlight";
 import type { ReactNode } from "react";
+import { base64ToBytes } from "../../state/bytes";
+
+export { base64ToBytes };
 
 const lowlight = createLowlight(common);
 
 export const MAX_HIGHLIGHT_CHARS = 200_000;
+export const MAX_LINE_HIGHLIGHT_LEN = 2000;
 
 export const EXT_LANG: Record<string, string> = {
   rs: "rust",
@@ -80,18 +84,34 @@ export function fileName(path: string): string {
   return path.split("/").pop() || "download";
 }
 
-export function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+const IMAGE_CTRL_RE = /[\u0000-\u001f\u007f]/;
+
+/** 解码 Markdown 插图地址：校验 `file://` 主机，控制字符直接拒绝。 */
+export function decodeWorkspaceImageRef(src: string): string | null {
+  const trimmed = src.trim();
+  if (!trimmed || IMAGE_CTRL_RE.test(trimmed)) return null;
+  let decoded = trimmed;
   try {
-    const binary = atob(b64);
-    const buf = new ArrayBuffer(binary.length);
-    const bytes = new Uint8Array(buf);
-    for (let i = 0; i < binary.length; i += 1) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    return bytes;
+    decoded = decodeURIComponent(trimmed);
   } catch {
-    return new Uint8Array(new ArrayBuffer(0));
+    decoded = trimmed;
   }
+  if (IMAGE_CTRL_RE.test(decoded)) return null;
+  if (/^file:/i.test(decoded)) {
+    let url: URL;
+    try {
+      url = new URL(decoded);
+    } catch {
+      return null;
+    }
+    const host = url.hostname.toLowerCase();
+    if (host && host !== "localhost") return null;
+    let path = url.pathname;
+    if (/^\/[a-zA-Z]:\//.test(path)) path = path.slice(1);
+    if (IMAGE_CTRL_RE.test(path)) return null;
+    return path;
+  }
+  return decoded.replace(/\\/g, "/");
 }
 
 export function parseDelimited(text: string, sep: string): string[][] {
@@ -154,7 +174,7 @@ function renderHast(nodes: HastNode[] | undefined, prefix: string): ReactNode[] 
 }
 
 export function highlightLine(line: string, lang: string | null): ReactNode {
-  if (!lang || !line || line.length > 4000) return line || " ";
+  if (!lang || !line || line.length > MAX_LINE_HIGHLIGHT_LEN) return line || " ";
   try {
     const tree = lowlight.highlight(lang, line);
     return renderHast(tree.children as HastNode[], "h");

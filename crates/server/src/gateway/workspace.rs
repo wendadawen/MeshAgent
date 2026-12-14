@@ -22,11 +22,7 @@ async fn session_root_dir(state: &AppState, session_id: &str) -> Result<PathBuf,
 }
 
 /// 解析会话对应的根会话归属 ID（父会话及其子会话共享同一标签归属，拒绝空会话或已归档会话）。
-async fn session_owner_id(
-    state: &AppState,
-    session_id: &str,
-    require_active: bool,
-) -> Result<String, ErrorPayload> {
+async fn session_owner_id(state: &AppState, session_id: &str) -> Result<String, ErrorPayload> {
     let sid = session_id.trim();
     if sid.is_empty() {
         return Err(ErrorPayload::new(
@@ -39,7 +35,7 @@ async fn session_owner_id(
         .get_session(sid)
         .await
         .map_err(ErrorPayload::from)?;
-    if require_active && session.archived {
+    if session.archived {
         return Err(ErrorCode::SessionArchived.into());
     }
     Ok(session.parent_id.unwrap_or(session.id))
@@ -240,7 +236,7 @@ pub(crate) async fn dispatch(state: &AppState, conn_id: uuid::Uuid, command: Com
             }
         }
         Command::WebBrowserEnsure { session_id } => {
-            let owner = match session_owner_id(state, &session_id, true).await {
+            let owner = match session_owner_id(state, &session_id).await {
                 Ok(o) => o,
                 Err(err) => return fail(err),
             };
@@ -250,7 +246,7 @@ pub(crate) async fn dispatch(state: &AppState, conn_id: uuid::Uuid, command: Com
             }
         }
         Command::WebCdpTargets { port, session_id } => {
-            let owner = match session_owner_id(state, &session_id, true).await {
+            let owner = match session_owner_id(state, &session_id).await {
                 Ok(o) => o,
                 Err(err) => return fail(err),
             };
@@ -264,7 +260,7 @@ pub(crate) async fn dispatch(state: &AppState, conn_id: uuid::Uuid, command: Com
             url,
             session_id,
         } => {
-            let owner = match session_owner_id(state, &session_id, true).await {
+            let owner = match session_owner_id(state, &session_id).await {
                 Ok(o) => o,
                 Err(err) => return fail(err),
             };
@@ -292,7 +288,7 @@ pub(crate) async fn dispatch(state: &AppState, conn_id: uuid::Uuid, command: Com
             device_scale_factor,
             mobile,
         } => {
-            let owner = match session_owner_id(state, &session_id, true).await {
+            let owner = match session_owner_id(state, &session_id).await {
                 Ok(o) => o,
                 Err(err) => return fail(err),
             };
@@ -330,7 +326,10 @@ pub(crate) async fn dispatch(state: &AppState, conn_id: uuid::Uuid, command: Com
             }
         }
         Command::WebCdpDetach { tab_id } => {
-            state.web_preview.cdp_detach(&tab_id).await;
+            state
+                .web_preview
+                .cdp_detach_for_conn(conn_id, &tab_id)
+                .await;
             ok(Reply::Ok)
         }
         Command::WebCdpInput { tab_id, input } => {

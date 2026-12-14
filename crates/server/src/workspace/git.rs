@@ -105,13 +105,13 @@ pub(super) async fn resolve_repo_root_with_timeout(
     dir: &Path,
     timeout: Duration,
 ) -> Result<Option<PathBuf>, WorkspaceError> {
-    if !dir.is_dir() {
-        return Ok(None);
-    }
-    let probe = tokio::fs::canonicalize(dir)
-        .await
-        .unwrap_or_else(|_| dir.to_path_buf());
-    if !has_git_marker(&probe) {
+    let path = dir.to_owned();
+    let found = tokio::task::spawn_blocking(move || {
+        path.is_dir() && has_git_marker(&std::fs::canonicalize(&path).unwrap_or(path))
+    })
+    .await
+    .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    if !found {
         return Ok(None);
     }
     let out = run_git_io(
@@ -151,7 +151,7 @@ pub(super) async fn run_git_bounded(
     Ok((out.stdout, out.truncated))
 }
 
-// 同时排空两条管道，任一达到预算立刻返回，不等待 EOF 或子进程自然退出。
+// 各管道额外探测一字节；只有确实超限才提前回收，不把恰好达到上限的输出误判为截断。
 async fn read_pipes(
     mut stdout: impl AsyncRead + Unpin,
     mut stderr: impl AsyncRead + Unpin,
@@ -160,8 +160,8 @@ async fn read_pipes(
     let (mut out_buf, mut err_buf) = ([0; 8192], [0; 4096]);
     let (mut out_done, mut err_done) = (false, false);
     while !out_done || !err_done {
-        let out_cap = out_buf.len().min(STDOUT_LIMIT - out.len());
-        let err_cap = err_buf.len().min(STDERR_LIMIT - err.len());
+        let out_cap = out_buf.len().min(STDOUT_LIMIT + 1 - out.len());
+        let err_cap = err_buf.len().min(STDERR_LIMIT + 1 - err.len());
         tokio::select! {
             n = stdout.read(&mut out_buf[..out_cap]), if !out_done => {
                 let n = n?;
@@ -174,7 +174,11 @@ async fn read_pipes(
                 err.extend_from_slice(&err_buf[..n]);
             }
         }
-        if out.len() == STDOUT_LIMIT || err.len() == STDERR_LIMIT {
+        if err.len() > STDERR_LIMIT {
+            return Err(std::io::Error::other("Git 标准错误输出超过读取上限"));
+        }
+        if out.len() > STDOUT_LIMIT {
+            out.truncate(STDOUT_LIMIT);
             return Ok((out, err, true));
         }
     }
@@ -244,8 +248,12 @@ pub(super) async fn run_git_io(
                 let _ = pipe.shutdown().await;
             }
         };
-        let ((), read_res) = tokio::join!(write_fut, read_pipes(stdout, stderr));
-        let (out, err, truncated) = read_res?;
+        let read = read_pipes(stdout, stderr);
+        tokio::pin!(read);
+        let (out, err, truncated) = tokio::select! {
+            result = &mut read => result?,
+            () = write_fut => read.await?,
+        };
         // 先读管道后 wait，截断时保留 Child 的组长编号以便整组回收。
         let ok = truncated || child.wait().await?.success();
         Ok::<_, std::io::Error>((out, err, truncated, ok))
@@ -257,10 +265,19 @@ pub(super) async fn run_git_io(
     let (out, err, truncated, ok) = result
         .map_err(|_| WorkspaceError::Git(format!("git {} 超时", args.join(" "))))?
         .map_err(|err| WorkspaceError::Git(format!("执行 git 失败: {err}")))?;
+    // 路径输出不可用替代字符再次寻址；正文则允许展示非 UTF-8 文本的可读部分。
+    let stdout = if args.contains(&"-z")
+        || args.contains(&"--show-toplevel")
+        || args.first() == Some(&"branch")
+    {
+        String::from_utf8(out).map_err(|_| WorkspaceError::Git("Git 路径不是 UTF-8".into()))?
+    } else {
+        String::from_utf8_lossy(&out).into_owned()
+    };
     Ok(GitOut {
         ok,
         truncated,
-        stdout: String::from_utf8_lossy(&out).into_owned(),
+        stdout,
         stderr: String::from_utf8_lossy(&err).into_owned(),
     })
 }

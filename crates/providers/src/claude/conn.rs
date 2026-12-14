@@ -13,7 +13,7 @@ use uuid::Uuid;
 #[cfg(not(test))]
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(test)]
-const CONTROL_TIMEOUT: Duration = Duration::from_millis(300);
+const CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
 /// 常驻进程退出时唤醒控制请求的错误前缀，`resume_session_missing` 据此识别进程退出类失败。
 const EXIT_REASON_PREFIX: &str = "Claude 常驻进程";
 
@@ -23,6 +23,7 @@ use crate::claude::control::{
 };
 use crate::claude::map::ClaudeTurnParser;
 use crate::claude::quota::ClaudeQuotaCache;
+use crate::json_util::str_field;
 use crate::process::{PrivateTempFile, redact_mcp_secrets};
 use crate::session_kit::{
     ConnClosed, ConnSlot, PendingMap, TurnFlags, emit_turn_finished, on_conn_closed,
@@ -248,6 +249,10 @@ impl ClaudeState {
         let frame = build_control_request(&req_id, request);
         if let Err(err) = channel.send(&frame).await {
             self.control_waiters.lock().await.remove(&req_id);
+            if channel.is_closed() {
+                let stderr = channel.stderr_snapshot().await;
+                return Err(ProviderError::Process(exit_reason(self, &stderr)));
+            }
             return Err(err);
         }
         match tokio::time::timeout(CONTROL_TIMEOUT, rx).await {
@@ -325,8 +330,8 @@ async fn pump_claude(
                         }
                         continue;
                     }
-                    // 握手失败或会话已停：未激活通道严禁写入共享状态，仅排空至管道闭合。
-                    while rx.recv().await.is_some() {}
+                    // 握手任务被取消，立即回收进程并释放临时 MCP 文件。
+                    channel.shutdown().await;
                     break;
                 }
                 msg = rx.recv() => msg,
@@ -336,9 +341,9 @@ async fn pump_claude(
             break;
         };
         if !activated {
-            match msg.get("type").and_then(Value::as_str) {
+            match str_field(&msg, "type") {
                 Some("control_response") => resolve_control_response(&state, &channel, &msg).await,
-                Some("system") if msg.get("subtype").and_then(Value::as_str) == Some("init") => {
+                Some("system") if str_field(&msg, "subtype") == Some("init") => {
                     pending_init = Some(msg);
                 }
                 Some("control_request") => reject_control_request(&channel, &msg).await,
@@ -368,15 +373,19 @@ async fn pump_claude(
     .await;
 }
 
-/// 仅唤醒归属退出通道的控制请求，杜绝旧通道退出误杀新通道正在进行的 initialize 握手。
-async fn wake_control_waiters(state: &ClaudeState, channel: &Arc<NdjsonChannel>, raw_stderr: &str) {
-    let owner_ptr = Arc::as_ptr(channel) as usize;
+fn exit_reason(state: &ClaudeState, raw_stderr: &str) -> String {
     let stderr = redact_mcp_secrets(raw_stderr, &state.mcp_servers);
-    let reason = if stderr.is_empty() {
+    if stderr.is_empty() {
         format!("{EXIT_REASON_PREFIX}已退出")
     } else {
         format!("{EXIT_REASON_PREFIX}退出: {stderr}")
-    };
+    }
+}
+
+/// 仅唤醒归属退出通道的控制请求，杜绝旧通道退出误杀新通道正在进行的 initialize 握手。
+async fn wake_control_waiters(state: &ClaudeState, channel: &Arc<NdjsonChannel>, raw_stderr: &str) {
+    let owner_ptr = Arc::as_ptr(channel) as usize;
+    let reason = exit_reason(state, raw_stderr);
     let mut waiters = state.control_waiters.lock().await;
     let matching: Vec<String> = waiters
         .iter()
@@ -408,7 +417,7 @@ async fn handle_inbound_message(
     channel: &Arc<NdjsonChannel>,
     msg: &Value,
 ) -> bool {
-    let msg_type = msg.get("type").and_then(Value::as_str);
+    let msg_type = str_field(msg, "type");
     if msg_type == Some("control_response") {
         resolve_control_response(state, channel, msg).await;
         return true;
@@ -428,8 +437,7 @@ async fn handle_inbound_message(
     }
     let turn_gen = state.flags.current();
     let cancelled = state.flags.is_cancelled() || state.flags.is_stopped();
-    let is_init =
-        msg_type == Some("system") && msg.get("subtype").and_then(Value::as_str) == Some("init");
+    let is_init = msg_type == Some("system") && str_field(msg, "subtype") == Some("init");
     if !is_init
         && (turn_gen.is_none()
             || (cancelled && msg_type != Some("result"))

@@ -1,14 +1,13 @@
 // 大文件源码虚拟滚动渲染器：仅挂载视口及缓冲行，并对可见行按需语法高亮，保持万行大文件零卡顿。
 
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { highlightLine, MAX_HIGHLIGHT_CHARS } from "./filePreviewHelpers";
+import { highlightLine, MAX_HIGHLIGHT_CHARS, MAX_LINE_HIGHLIGHT_LEN } from "./filePreviewHelpers";
 import styles from "./FilesTab.module.css";
 
 const VIRTUAL_THRESHOLD = 200;
 const OVERSCAN_LINES = 40;
 const DEFAULT_ROW_HEIGHT = 19;
 const DEFAULT_VIEW_HEIGHT = 600;
-const MAX_LINE_HIGHLIGHT_LEN = 2000;
 const MAX_HIGHLIGHT_CACHE = 1500;
 
 function initialViewHeight(): number {
@@ -81,6 +80,8 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
   const bottomSpacerRef = useRef<HTMLDivElement | null>(null);
   const hitLineRef = useRef<HTMLDivElement | null>(null);
   const searchHitRef = useRef<HTMLDivElement | null>(null);
+  const jumpedTargetRef = useRef("");
+  const jumpedSearchRef = useRef("");
   const [scrollTop, setScrollTop] = useState(0);
   const [viewHeight, setViewHeight] = useState(initialViewHeight);
   const [rowHeight, setRowHeight] = useState(DEFAULT_ROW_HEIGHT);
@@ -148,27 +149,37 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
   // 定位到指定跳转行或搜索命中行：虚拟窗口内优先精准滚动，窗口外按行高直接跳到目标行居中。
   useEffect(() => {
     if (!targetLine || targetLine < 1 || targetLine > lines.length) return;
+    const mark = `${filePath}\0${targetLine}`;
+    if (jumpedTargetRef.current === mark) return;
     const el = wrapRef.current;
-    if (el && lines.length > VIRTUAL_THRESHOLD && el.clientHeight > 0) {
+    if (el && lines.length > VIRTUAL_THRESHOLD) {
+      if (el.clientHeight <= 0) return;
       const nextTop = Math.max(0, (targetLine - 1) * rowHeight - el.clientHeight / 2);
       el.scrollTop = nextTop;
       setScrollTop(nextTop);
+      jumpedTargetRef.current = mark;
       return;
     }
     hitLineRef.current?.scrollIntoView?.({ block: "center" });
+    jumpedTargetRef.current = mark;
   }, [targetLine, filePath, lines.length, rowHeight]);
 
   useEffect(() => {
     if (!activeSearchLine || activeSearchLine < 1 || activeSearchLine > lines.length) return;
+    const mark = `${filePath}\0${activeSearchLine}\0${searchJumpKey}`;
+    if (jumpedSearchRef.current === mark) return;
     const el = wrapRef.current;
-    if (el && lines.length > VIRTUAL_THRESHOLD && el.clientHeight > 0) {
+    if (el && lines.length > VIRTUAL_THRESHOLD) {
+      if (el.clientHeight <= 0) return;
       const nextTop = Math.max(0, (activeSearchLine - 1) * rowHeight - el.clientHeight / 2);
       el.scrollTop = nextTop;
       setScrollTop(nextTop);
+      jumpedSearchRef.current = mark;
       return;
     }
     searchHitRef.current?.scrollIntoView?.({ block: "center" });
-  }, [activeSearchLine, searchJumpKey, lines.length, rowHeight]);
+    jumpedSearchRef.current = mark;
+  }, [activeSearchLine, searchJumpKey, filePath, lines.length, rowHeight]);
 
   const renderLine = (idx: number): ReactNode => {
     const line = lines[idx] ?? "";

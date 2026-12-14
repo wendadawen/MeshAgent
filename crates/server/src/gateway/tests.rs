@@ -2,6 +2,7 @@
 
 use super::*;
 use mesh_protocol::Reply;
+use std::sync::atomic::Ordering;
 
 pub(super) struct TempDir {
     path: PathBuf,
@@ -62,7 +63,6 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
         pub_key: auth.pub_key_base64(),
         pid: std::process::id(),
         write_lock: Mutex::new(()),
-        write_seq: AtomicU64::new(0),
     };
     let bg_tasks = BackgroundTaskManager::new(ephemeral_tx.clone(), data_dir.clone());
     let bg_mcp = BgMcpServer::start(Arc::clone(&bg_tasks), data_dir.clone()).await?;

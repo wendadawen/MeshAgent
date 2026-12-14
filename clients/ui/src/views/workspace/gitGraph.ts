@@ -65,12 +65,92 @@ export function layoutGitGraph(commits: GitCommitInfo[]): GraphRow[] {
   });
 }
 
+/** 解码 Git C-style 引号路径中的 `\ooo` 八进制字节（中文路径常被这样转义）。 */
+function decodeGitQuoted(body: string): string {
+  const bytes: number[] = [];
+  for (let i = 0; i < body.length; i += 1) {
+    if (body[i] === "\\" && i + 1 < body.length) {
+      const next = body[i + 1] ?? "";
+      if (next === "\\" || next === '"') {
+        bytes.push(next.charCodeAt(0));
+        i += 1;
+        continue;
+      }
+      if (next === "n") {
+        bytes.push(10);
+        i += 1;
+        continue;
+      }
+      if (next === "t") {
+        bytes.push(9);
+        i += 1;
+        continue;
+      }
+      const oct = /^[0-7]{3}/.exec(body.slice(i + 1));
+      if (oct) {
+        bytes.push(Number.parseInt(oct[0], 8));
+        i += oct[0].length;
+        continue;
+      }
+    }
+    const code = body.charCodeAt(i);
+    if (code <= 0xff) bytes.push(code);
+    else for (const b of new TextEncoder().encode(body[i] ?? "")) bytes.push(b);
+  }
+  return new TextDecoder().decode(Uint8Array.from(bytes));
+}
+
 function normalizeDiffPath(raw: string): string {
-  return raw
-    .trim()
-    .replace(/^"(.*)"$/, "$1")
-    .replace(/\/{2,}/g, "/")
-    .replace(/^\/+/, "");
+  const trimmed = raw.trim();
+  const text =
+    trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')
+      ? decodeGitQuoted(trimmed.slice(1, -1))
+      : trimmed;
+  return text.replace(/\/{2,}/g, "/").replace(/^\/+/, "");
+}
+
+function takeGitToken(input: string): { token: string; rest: string } | null {
+  const s = input.trimStart();
+  if (!s) return null;
+  if (s.startsWith('"')) {
+    let i = 1;
+    while (i < s.length) {
+      if (s[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (s[i] === '"') return { token: s.slice(0, i + 1), rest: s.slice(i + 1) };
+      i += 1;
+    }
+    return null;
+  }
+  const cut = s.search(/\s/);
+  if (cut < 0) return { token: s, rest: "" };
+  return { token: s.slice(0, cut), rest: s.slice(cut) };
+}
+
+function stripDiffSide(path: string): string {
+  const norm = normalizeDiffPath(path);
+  if (norm.startsWith("a/") || norm.startsWith("b/")) return norm.slice(2);
+  return norm;
+}
+
+function diffHeaderPaths(first: string): string[] | null {
+  if (first.startsWith("diff --git ")) {
+    const a = takeGitToken(first.slice("diff --git ".length));
+    if (!a) return [];
+    const b = takeGitToken(a.rest);
+    const paths = [stripDiffSide(a.token)];
+    if (b?.token) paths.push(stripDiffSide(b.token));
+    return paths;
+  }
+  if (first.startsWith("diff --cc ")) {
+    return [stripDiffSide(first.slice("diff --cc ".length))];
+  }
+  if (first.startsWith("diff --combined ")) {
+    return [stripDiffSide(first.slice("diff --combined ".length))];
+  }
+  return null;
 }
 
 function expandGitPathCandidates(filePath: string): string[] {
@@ -105,40 +185,15 @@ function expandGitPathCandidates(filePath: string): string[] {
 function sectionMatchesCandidates(sec: string, candidates: readonly string[]): boolean {
   const headLines = sec.split("\n", 8);
   const first = headLines[0] ?? "";
-  if (first.startsWith("diff --cc ")) {
-    return candidates.includes(normalizeDiffPath(first.slice("diff --cc ".length)));
-  }
-  if (first.startsWith("diff --combined ")) {
-    return candidates.includes(normalizeDiffPath(first.slice("diff --combined ".length)));
-  }
-  if (!first.startsWith("diff --git ")) return false;
-  for (const c of candidates) {
-    if (
-      first.endsWith(` b/${c}`) ||
-      first.endsWith(` "b/${c}"`) ||
-      first.startsWith(`diff --git a/${c} b/`) ||
-      first.startsWith(`diff --git "a/${c}" `)
-    ) {
-      return true;
-    }
-  }
+  const headerPaths = diffHeaderPaths(first);
+  if (!headerPaths) return false;
+  if (headerPaths.some((path) => candidates.includes(path))) return true;
   for (let i = 1; i < headLines.length; i += 1) {
     const line = headLines[i] ?? "";
     if (line.startsWith("@@")) break;
-    for (const prefix of [
-      "rename from ",
-      "rename to ",
-      "copy from ",
-      "copy to ",
-      "--- a/",
-      "+++ b/",
-    ]) {
-      if (
-        line.startsWith(prefix) &&
-        candidates.includes(normalizeDiffPath(line.slice(prefix.length)))
-      ) {
-        return true;
-      }
+    for (const prefix of ["rename from ", "rename to ", "copy from ", "copy to ", "--- ", "+++ "]) {
+      if (!line.startsWith(prefix)) continue;
+      if (candidates.includes(stripDiffSide(line.slice(prefix.length)))) return true;
     }
   }
   return false;

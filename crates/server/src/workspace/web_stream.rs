@@ -1,14 +1,14 @@
 //! CDP 实况推流循环：混合 screencast 与静止高分屏 WebP 补帧（交互跟手 + 静止锐利防回糊）。
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use mesh_protocol::{Event, EventEnvelope, WebCdpInputEvent};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -19,6 +19,7 @@ use crate::workspace::web_cdp::{
     device_metrics_params, merge_input, screencast_params,
 };
 
+const MAX_PENDING_EVALS: usize = 32;
 const MAX_CDP_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const SHOT_GRACE: Duration = Duration::from_millis(1500);
@@ -54,79 +55,9 @@ pub(super) enum CdpControl {
     },
 }
 
-/// 每条连接一个收件箱。每次附着用唯一代际占一个槽，旧流退出后不能再写入。轮转取帧避免快标签饿死慢标签。
-#[derive(Default)]
-pub(crate) struct WebFrames {
-    slots: Mutex<VecDeque<(u64, Option<EventEnvelope>)>>,
-    ready: Notify,
-    failures: Mutex<HashMap<String, EventEnvelope>>,
-}
-
-impl WebFrames {
-    pub(super) fn attach(&self, generation: u64, tab_id: &str) {
-        self.take_failure(tab_id);
-        self.slots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back((generation, None));
-    }
-
-    pub(super) fn detach(&self, generation: u64) {
-        self.slots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(id, _)| *id != generation);
-    }
-
-    fn publish(&self, generation: u64, frame: EventEnvelope) {
-        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, slot)) = slots.iter_mut().find(|(id, _)| *id == generation) {
-            *slot = Some(frame);
-            self.ready.notify_one();
-        }
-    }
-
-    fn take(&self) -> Option<EventEnvelope> {
-        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let pos = slots.iter().position(|(_, slot)| slot.is_some())?;
-        let (id, frame) = slots.remove(pos)?;
-        slots.push_back((id, None));
-        frame
-    }
-
-    pub(crate) async fn recv(&self) -> EventEnvelope {
-        loop {
-            if let Some(frame) = self.take() {
-                return frame;
-            }
-            self.ready.notified().await;
-        }
-    }
-
-    // 失败通知仍走瞬态控制通道，保留到本连接消费，以便 Lagged 时补发。
-    pub(crate) fn remember_failure(&self, tab: String, event: EventEnvelope) {
-        self.failures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(tab, event);
-    }
-
-    pub(crate) fn take_failure(&self, tab: &str) -> Option<EventEnvelope> {
-        self.failures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(tab)
-    }
-
-    pub(crate) fn drain_failures(&self) -> Vec<EventEnvelope> {
-        self.failures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain()
-            .map(|(_, event)| event)
-            .collect()
-    }
-}
+#[path = "web_frames.rs"]
+mod frames;
+pub(crate) use frames::WebFrames;
 
 struct PendingShot {
     id: u64,
@@ -152,13 +83,10 @@ impl PendingShot {
     }
 }
 
-async fn send_ws_timed<S>(
-    sink: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
+pub(super) async fn send_ws_timed(
+    sink: &mut (impl futures_util::Sink<Message> + Unpin),
     msg: Message,
-) -> bool
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
+) -> bool {
     matches!(
         tokio::time::timeout(WS_SEND_TIMEOUT, sink.send(msg)).await,
         Ok(Ok(()))
@@ -363,6 +291,12 @@ where
                         }
                     }
                     Some(CdpControl::ExtractSelection { reply }) => {
+                        pending_evals.retain(|_, sender| !sender.is_closed());
+                        if reply.is_closed() { continue; }
+                        if pending_evals.len() >= MAX_PENDING_EVALS {
+                            let _ = reply.send(Err(WorkspaceError::Io("提取页面文本请求过多".into())));
+                            continue;
+                        }
                         let eval_id = next_id;
                         next_id += 1;
                         pending_evals.insert(eval_id, reply);
@@ -583,3 +517,57 @@ where
 #[cfg(test)]
 #[path = "web_stream_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn abandoned_eval_releases_its_slot_before_next_request() {
+    use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (a, b) = tokio::io::duplex(65536);
+        let client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+        let mut browser = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+        let (tx, rx) = mpsc::channel(64);
+        let worker = tokio::spawn(run_cdp_loop(
+            client,
+            rx,
+            Arc::default(),
+            1,
+            "s".into(),
+            "tab".into(),
+            CdpViewport::from_request(800, 600, None, None),
+        ));
+        let request = || {
+            let (reply, recv) = oneshot::channel();
+            tx.try_send(CdpControl::ExtractSelection { reply }).unwrap();
+            recv
+        };
+        let mut held = Vec::new();
+        for _ in 0..MAX_PENDING_EVALS {
+            held.push(request());
+        }
+        assert!(request().await.unwrap().is_err());
+        held.pop();
+        let accepted = request();
+        let mut evals = 0;
+        while let Some(Ok(Message::Text(text))) = browser.next().await {
+            let msg: Value = serde_json::from_str(&text).unwrap();
+            if msg["method"] != "Runtime.evaluate" {
+                continue;
+            }
+            evals += 1;
+            if evals > MAX_PENDING_EVALS {
+                let response = json!({"id": msg["id"], "result":{"result":{"value":"ok"}}});
+                browser
+                    .send(Message::Text(response.to_string().into()))
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        assert_eq!(accepted.await.unwrap().unwrap(), "ok");
+        drop(tx);
+        worker.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

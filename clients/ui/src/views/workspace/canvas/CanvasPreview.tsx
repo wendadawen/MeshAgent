@@ -92,7 +92,13 @@ export default function CanvasPreview(props: {
             setTree(result.tree);
             setView(result.view);
             setReady(true);
-            if (result.state && result.state.length <= MAX_STATE_CHARS) {
+            if (result.state === "") {
+              try {
+                localStorage.removeItem(storageKey);
+              } catch {
+                /* 清理失败时继续本次预览。 */
+              }
+            } else if (result.state && result.state.length <= MAX_STATE_CHARS) {
               try {
                 localStorage.setItem(storageKey, result.state);
               } catch {

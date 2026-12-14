@@ -26,6 +26,17 @@ const BROWSER_MCP_KEY: &str = "browser_mcp_enabled";
 const NAME_MAX_CHARS: usize = 32;
 const IDLE_MAX_MINUTES: u32 = 24 * 60;
 
+impl crate::ServerConfig {
+    /// 启动参数与运行时改名共用同一套名称规则。
+    pub fn normalize_node_name(raw: &str) -> Result<String, String> {
+        let name = raw.trim();
+        if name.is_empty() || name.chars().count() > NAME_MAX_CHARS {
+            return Err(format!("名称需为 1–{NAME_MAX_CHARS} 个字符"));
+        }
+        Ok(name.to_owned())
+    }
+}
+
 #[derive(Debug, Error)]
 pub(crate) enum SettingsError {
     #[error("{0}")]
@@ -134,13 +145,8 @@ impl SettingsService {
         let prev = self.current.read().await.clone();
         let mut next = prev.clone();
         if let Some(name) = patch.name {
-            let name = name.trim();
-            if name.is_empty() || name.chars().count() > NAME_MAX_CHARS {
-                return Err(SettingsError::Invalid(format!(
-                    "名称需为 1–{NAME_MAX_CHARS} 个字符"
-                )));
-            }
-            next.name = name.to_owned();
+            next.name =
+                crate::ServerConfig::normalize_node_name(&name).map_err(SettingsError::Invalid)?;
         }
         if let Some(minutes) = patch.idle_minutes {
             if minutes > IDLE_MAX_MINUTES {
