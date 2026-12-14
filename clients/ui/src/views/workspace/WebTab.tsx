@@ -53,7 +53,6 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
   const hasHardwareKeyboard = capabilities().hasHardwareKeyboard;
 
   const [error, setError] = useState<string | null>(null);
-  const [hasFrame, setHasFrame] = useState(false);
   const [urlInput, setUrlInput] = useState("");
   const [showKeyboard, setShowKeyboard] = useState(false);
   const [textInput, setTextInput] = useState("");
@@ -99,9 +98,6 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     attachedTabRef.current = null;
     metaRef.current = emptyAttachMeta();
     frameSinkRef.current?.(null);
-    if (lifeRef.current.mounted) {
-      setHasFrame(false);
-    }
     if (!isHubOnline(ownerHubId)) return;
     if (readyId) await detachCdp(readyId).catch(() => undefined);
     if (inflightId && inflightId !== readyId) await detachCdp(inflightId).catch(() => undefined);
@@ -114,7 +110,6 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     void detachCurrent();
     if (!lifeRef.current.mounted) return;
     setError(null);
-    setHasFrame(false);
     frameSizeRef.current = { width: 1280, height: 800 };
     setUrlInput("");
     setTextInput("");
@@ -190,8 +185,6 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
       try {
         const vp = computeWebViewport(stageRef.current, capabilities().hasHardwareKeyboard);
         frameSizeRef.current = { width: vp.width, height: vp.height };
-        frameSinkRef.current?.(null);
-        setHasFrame(false);
         await attachCdp(
           scope.sessionId,
           tabId,
@@ -221,24 +214,28 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
           12000,
         );
         void syncViewport();
-        const queued = pendingNavRef.current;
-        if (queued && queued.targetId === nextTarget.id) {
-          pendingNavRef.current = null;
-          await navigateCdp(tabId, { kind: "goto", url: queued.url });
-          if (scope.isCurrent()) {
-            scheduleScopedTimer(lifeRef.current.timers, scope, () => void refreshTargets(), 600);
-          }
-        }
-        return tabId;
       } catch (err) {
         if (metaRef.current.pendingTabId === tabId) metaRef.current.pendingTabId = null;
-        if (attachedTabRef.current === tabId) attachedTabRef.current = null;
         if (scope.isCurrent() && lifeRef.current.attachSeq === seq) {
           setError(errorLine(err));
           if (toError(err).code === "browser_connection") void refreshTargets();
         }
         return null;
       }
+      // 已附着的句柄由正常生命周期回收。排队导航失败不等于连接失败。
+      const queued = pendingNavRef.current;
+      if (queued && queued.targetId === nextTarget.id) {
+        pendingNavRef.current = null;
+        try {
+          await navigateCdp(tabId, { kind: "goto", url: queued.url });
+          if (scope.isCurrent() && attachedTabRef.current === tabId) {
+            scheduleScopedTimer(lifeRef.current.timers, scope, () => void refreshTargets(), 600);
+          }
+        } catch (err) {
+          if (scope.isCurrent() && attachedTabRef.current === tabId) reportError(err);
+        }
+      }
+      return tabId;
     },
     [captureScope, detachCurrent, refreshTargets, syncViewport],
   );
@@ -301,8 +298,9 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
         metaRef.current.pendingTabId,
       );
       if (!matched) return;
-      metaRef.current.waitingFrame = null;
       if (event.type === "web_preview_failed") {
+        metaRef.current.waitingFrame = null;
+        frameSinkRef.current?.(null);
         lifeRef.current.attachSeq += 1;
         attachedTabRef.current = null;
         metaRef.current.pendingTabId = null;
@@ -318,7 +316,6 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
         width: nextWidth,
         height: nextHeight,
       });
-      setHasFrame(true);
       if (event.target_url && event.target_url !== "about:blank") {
         if (!urlEditingRef.current) setUrlInput(event.target_url);
         if (event.target_url !== metaRef.current.lastSyncedUrl) {
@@ -373,6 +370,10 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     }
   };
 
+  const onFirstPaint = useCallback(() => {
+    metaRef.current.waitingFrame = null;
+  }, []);
+
   const emptyText = !connected
     ? "连接已断开，重连后恢复页面"
     : target
@@ -415,7 +416,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
         <WebStage
           stageRef={stageRef}
           attachedTabRef={attachedTabRef}
-          hasFrame={hasFrame}
+          onFirstPaint={onFirstPaint}
           frameSinkRef={frameSinkRef}
           scopeKey={stageScopeKey}
           emptyText={emptyText}

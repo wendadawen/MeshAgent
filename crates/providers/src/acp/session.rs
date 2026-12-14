@@ -248,15 +248,7 @@ async fn run_turn(state: Arc<AcpState>, input: TurnInput, turn_gen: u64, cancel_
     }
     // 若本轮在 Ask 模式下批准过 `allow_always`，或轮中从 Auto 切回 Ask，必须在释放 turn_active 前关闭连接清除永久放行缓存。
     state.reset_allow_always_conn().await;
-    let Some(cancelled) = state.flags.finish_turn(turn_gen) else {
-        return;
-    };
-    let _ = state.events.send(DriverEvent::TurnFinished {
-        ok: ok && !cancelled,
-        interrupted: interrupted || cancelled,
-        error: error.filter(|_| !cancelled),
-        usage,
-    });
+    state.finish_turn(turn_gen, ok, interrupted, error, usage);
 }
 
 async fn execute_turn(

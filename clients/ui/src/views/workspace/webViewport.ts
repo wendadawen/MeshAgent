@@ -21,43 +21,68 @@ export type StageFrameSink = (frame: StageFrame | null) => void;
 export function createContinuousInputQueue(
   send: (tabId: string, input: WebCdpInputEvent) => Promise<void>,
 ) {
+  type Boundary = Extract<WebCdpInputEvent, { kind: "mouse_down" | "mouse_up" }>;
+  type Pointer = Boundary | Extract<WebCdpInputEvent, { kind: "mouse_move" }>;
+  let generation = 0;
   let wheelBusy = false;
   let pendingWheel: { tabId: string; x: number; y: number; dx: number; dy: number } | null = null;
-  let moveBusy = false;
-  let pendingMove: { tabId: string; x: number; y: number; buttons: number } | null = null;
+  let pointerBusy = false;
+  const pointers: { tabId: string; input: Pointer }[] = [];
+  let lastSent: { tabId: string; x: number; y: number } | null = null;
 
   const flushWheel = () => {
     if (wheelBusy || !pendingWheel) return;
     const job = pendingWheel;
     pendingWheel = null;
     if (job.dx === 0 && job.dy === 0) return;
+    const gen = generation;
     wheelBusy = true;
+    const done = () => {
+      if (gen !== generation) return;
+      wheelBusy = false;
+      flushWheel();
+    };
     void send(job.tabId, {
       kind: "wheel",
       x: job.x,
       y: job.y,
       delta_x: job.dx,
       delta_y: job.dy,
-    }).finally(() => {
-      wheelBusy = false;
-      flushWheel();
-    });
+    }).then(done, done);
   };
 
-  const flushMove = () => {
-    if (moveBusy || !pendingMove) return;
-    const job = pendingMove;
-    pendingMove = null;
-    moveBusy = true;
-    void send(job.tabId, {
-      kind: "mouse_move",
-      x: job.x,
-      y: job.y,
-      buttons: job.buttons,
-    }).finally(() => {
-      moveBusy = false;
-      flushMove();
-    });
+  // 按下、移动和释放共享一条串行通道，只有相邻移动可合并。释放前依据实际发出的位置补齐末次拖动。
+  const flushPointer = () => {
+    if (pointerBusy) return;
+    const job = pointers.shift();
+    if (!job) return;
+    const { tabId } = job;
+    let { input } = job;
+    if (
+      input.kind === "mouse_up" &&
+      lastSent?.tabId === tabId &&
+      (input.x !== lastSent.x || input.y !== lastSent.y)
+    ) {
+      pointers.unshift(job);
+      const buttons = input.button === "right" ? 2 : input.button === "middle" ? 4 : 1;
+      input = { kind: "mouse_move", x: input.x, y: input.y, buttons };
+    }
+    const gen = generation;
+    pointerBusy = true;
+    lastSent = input.kind === "mouse_up" ? null : { tabId, x: input.x, y: input.y };
+    const done = () => {
+      if (gen !== generation) return;
+      pointerBusy = false;
+      flushPointer();
+    };
+    void send(tabId, input).then(done, done);
+  };
+
+  const enqueuePointer = (tabId: string, input: Pointer) => {
+    const tail = pointers.at(-1);
+    if (tail?.tabId === tabId && tail.input.kind === "mouse_move") pointers.pop();
+    pointers.push({ tabId, input });
+    flushPointer();
   };
 
   return {
@@ -74,12 +99,17 @@ export function createContinuousInputQueue(
       flushWheel();
     },
     pushMove(tabId: string, x: number, y: number, buttons: number) {
-      pendingMove = { tabId, x, y, buttons };
-      flushMove();
+      enqueuePointer(tabId, { kind: "mouse_move", x, y, buttons });
+    },
+    enqueueBoundary(tabId: string, input: Boundary) {
+      enqueuePointer(tabId, input);
     },
     clear() {
+      generation += 1;
+      wheelBusy = pointerBusy = false;
       pendingWheel = null;
-      pendingMove = null;
+      lastSent = null;
+      pointers.length = 0;
     },
   };
 }
@@ -267,9 +297,9 @@ export function paintStageCanvas(
   canvas: HTMLCanvasElement,
   img: HTMLImageElement,
   zoom: StageZoomState,
-): StageZoomState {
+): StageZoomState | null {
   const rect = canvas.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return zoom;
+  if (rect.width <= 0 || rect.height <= 0) return null;
   const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 2));
   const targetW = Math.max(1, Math.round(rect.width * dpr));
   const targetH = Math.max(1, Math.round(rect.height * dpr));
@@ -278,7 +308,7 @@ export function paintStageCanvas(
     canvas.height = targetH;
   }
   const ctx = canvas.getContext("2d");
-  if (!ctx) return zoom;
+  if (!ctx) return null;
   const clamped = clampStageZoom(rect, zoom.scale, zoom.tx, zoom.ty);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, targetW, targetH);

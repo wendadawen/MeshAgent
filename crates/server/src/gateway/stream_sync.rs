@@ -8,6 +8,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::gateway::AppState;
 use crate::gateway::auth::{AuthService, Principal};
+use crate::workspace::web::WebFrames;
 
 /// 交错补齐单轮批大小，确保大积压重连期间不阻塞首屏 RPC 与心跳。
 const CATCHUP_CHUNK_LIMIT: u32 = 200;
@@ -72,57 +73,33 @@ pub(super) fn is_heavy_session_body_event(event: &Event) -> bool {
     )
 }
 
-/// 从实时通道合并取出当前批次事件：
-/// 1) 过滤掉不属于本连接的 `WebScreencastFrame`，避免把单设备网页实况灌给其它在线端；
-/// 2) 同一 `tab_id` 积压多帧时只保留最新一帧，彻底消除慢网/中继下的画面积压与队头阻塞。
-async fn collect_latest_ephemeral(
-    state: &AppState,
-    conn_id: uuid::Uuid,
-    first: EventEnvelope,
-    rx: &mut Option<broadcast::Receiver<EventEnvelope>>,
+/// 大帧只走连接私有槽。失败通知从本连接待确认记录中取出，广播滞后时补齐遗漏而不重复推送。
+fn control_events(
+    frames: &WebFrames,
+    event: Result<EventEnvelope, broadcast::error::RecvError>,
 ) -> Vec<EventEnvelope> {
-    let mut batch = vec![first];
-    if let Some(receiver) = rx.as_mut() {
-        for _ in 0..64 {
-            match receiver.try_recv() {
-                Ok(env) => batch.push(env),
-                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                Err(broadcast::error::TryRecvError::Empty) => break,
-                Err(broadcast::error::TryRecvError::Closed) => {
-                    *rx = None;
-                    break;
-                }
+    match event {
+        Ok(envelope) => match &envelope.event {
+            Event::WebScreencastFrame { .. } => Vec::new(),
+            Event::WebPreviewFailed { tab_id, .. } => {
+                frames.take_failure(tab_id).into_iter().collect()
             }
+            _ => vec![envelope],
+        },
+        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+            tracing::debug!(skipped, "瞬态控制通道滞后，补发已中断的网页流通知");
+            frames.drain_failures()
         }
+        Err(broadcast::error::RecvError::Closed) => Vec::new(),
     }
-    let mut out: Vec<EventEnvelope> = Vec::with_capacity(batch.len());
-    let mut latest_frame_idx: HashMap<String, usize> = HashMap::new();
-    for env in batch {
-        if let Event::WebScreencastFrame { ref tab_id, .. } = env.event {
-            if !state.web_preview.owns_tab(conn_id, tab_id).await {
-                continue;
-            }
-            if let Some(&pos) = latest_frame_idx.get(tab_id) {
-                out[pos] = env;
-            } else {
-                latest_frame_idx.insert(tab_id.clone(), out.len());
-                out.push(env);
-            }
-        } else {
-            out.push(env);
-        }
-    }
-    out
 }
 
-pub(super) async fn forward_latest_ephemeral(
+pub(super) async fn forward_ephemeral(
     channel: &dyn Channel,
-    state: &AppState,
-    conn_id: uuid::Uuid,
-    first: EventEnvelope,
-    rx: &mut Option<broadcast::Receiver<EventEnvelope>>,
+    frames: &WebFrames,
+    event: Result<EventEnvelope, broadcast::error::RecvError>,
 ) -> bool {
-    for envelope in collect_latest_ephemeral(state, conn_id, first, rx).await {
+    for envelope in control_events(frames, event) {
         if !send_frame(channel, ServerFrame::Event { envelope }).await {
             return false;
         }
@@ -450,8 +427,8 @@ mod tests {
     -> Result<(), String> {
         let (_dir, state) = crate::gateway::tests::test_app_state().await?;
         let conn_id = uuid::Uuid::new_v4();
-        let (tx, rx) = broadcast::channel(8);
-        let mut rx_opt = Some(rx);
+        let (tx, mut rx) = broadcast::channel(8);
+        let frames = state.web_preview.web_frames(conn_id).await;
         let first = EventEnvelope {
             seq: 0,
             ts: 1,
@@ -474,9 +451,43 @@ mod tests {
                 active_target_id: Some("t1".into()),
             },
         });
-        let out = collect_latest_ephemeral(&state, conn_id, first, &mut rx_opt).await;
+        assert!(control_events(&frames, Ok(first)).is_empty());
+        let out = control_events(&frames, rx.recv().await);
         assert_eq!(out.len(), 1);
         assert!(matches!(out[0].event, Event::WebTargetsChanged { .. }));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn lagged_control_channel_recovers_only_own_unacknowledged_failure_once() {
+        let frames = WebFrames::default();
+        let (tx, mut rx) = broadcast::channel(1);
+        let failure = EventEnvelope {
+            seq: 0,
+            ts: 1,
+            session_id: Some("s1".into()),
+            event: Event::WebPreviewFailed {
+                tab_id: "tab".into(),
+                detail: "断开".into(),
+            },
+        };
+        frames.remember_failure("tab".into(), failure.clone());
+        tx.send(failure.clone()).unwrap();
+        tx.send(failure.clone()).unwrap();
+        let lagged = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            lagged,
+            Err(broadcast::error::RecvError::Lagged(1))
+        ));
+        assert!(control_events(&WebFrames::default(), lagged.clone()).is_empty());
+        let recovered = control_events(&frames, lagged);
+        assert_eq!(recovered.len(), 1);
+        assert!(matches!(recovered[0].event, Event::WebPreviewFailed { .. }));
+        assert!(control_events(&frames, Ok(rx.try_recv().unwrap())).is_empty());
+        frames.remember_failure("tab".into(), failure.clone());
+        assert_eq!(control_events(&frames, Ok(failure)).len(), 1);
+        assert!(frames.drain_failures().is_empty());
     }
 }

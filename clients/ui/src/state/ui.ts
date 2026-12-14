@@ -259,37 +259,33 @@ export async function writeClipboard(text: string): Promise<boolean> {
   }
 }
 
-export function copyText(text: string, message = "已复制") {
-  void writeClipboard(text).then((ok) => {
-    toast(ok ? message : "复制失败，请手动长按选择复制", ok ? "copy" : "alert");
-  });
+export async function copyText(text: string, message = "已复制"): Promise<boolean> {
+  if (!text) return false;
+  const ok = await writeClipboard(text).catch(() => false);
+  toast(ok ? message : "复制失败，请手动长按选择复制", ok ? "copy" : "alert");
+  return ok;
 }
 
-/** 同步用户手势内发起异步取文本写剪贴板（Safari/WKWebView 需借 ClipboardItem Promise 保持手势上下文）。 */
-export function copyAsyncText(load: Promise<string>, message = "已复制") {
-  const canItem =
-    typeof ClipboardItem !== "undefined" && typeof navigator.clipboard?.write === "function";
-  if (canItem) {
-    const item = new ClipboardItem({
-      "text/plain": load.then((t) => new Blob([t], { type: "text/plain" })),
+/** 同步用户手势内发起异步写入，Safari/WKWebView 需借 ClipboardItem Promise 保持手势上下文。 */
+export async function copyAsyncText(load: Promise<string>, message = "已复制"): Promise<boolean> {
+  const text = load.catch(() => "");
+  if (typeof ClipboardItem !== "undefined" && typeof navigator.clipboard?.write === "function") {
+    const data = text.then((value) => {
+      if (!value) throw new Error("没有可复制的选区");
+      return new Blob([value], { type: "text/plain" });
     });
-    void navigator.clipboard.write([item]).then(
-      () => {
-        void load.then((t) => {
-          if (t) toast(message, "copy");
-        });
-      },
-      () => {
-        void load.then((t) => {
-          if (t) copyText(t, message);
-        });
-      },
-    );
-    return;
+    // 权限被拒时浏览器可能根本不读取数据，仍需接住空选区的拒绝。
+    void data.catch(() => undefined);
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ "text/plain": data })]);
+      if (!(await text)) return false;
+      toast(message, "copy");
+      return true;
+    } catch {
+      // 不支持异步数据或剪贴板写入失败时再尝试原生桥与文本回退。
+    }
   }
-  void load.then((t) => {
-    if (t) copyText(t, message);
-  });
+  return copyText(await text, message);
 }
 
 let insertTick = 0;

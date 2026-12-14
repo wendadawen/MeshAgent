@@ -10,6 +10,7 @@ import type { Session } from "../src/state/types";
 import { selectTab, syncWebTabs, webTabIdForTarget } from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
 import { emitWorkspaceEvent } from "../src/state/workspaceEvents";
+import * as viewport from "../src/views/workspace/webViewport";
 import { WebStage } from "../src/views/workspace/WebStage";
 import { WebTab } from "../src/views/workspace/WebTab";
 
@@ -57,6 +58,16 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
   let baseSession: Session;
 
   beforeEach(async () => {
+    vi.stubGlobal(
+      "Image",
+      class {
+        decode() {
+          return Promise.resolve();
+        }
+      },
+    );
+    vi.spyOn(viewport, "paintStageCanvas").mockImplementation((_canvas, _img, zoom) => zoom);
+    vi.spyOn(viewport, "clearStageCanvas").mockImplementation(() => undefined);
     useMesh.setState({ panels: {}, mode: "chat", toasts: [] });
     bridge = createMockBridge();
     stopConnection = startConnection(bridge);
@@ -72,6 +83,7 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
     stopConnection?.();
     stopConnection = null;
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("支持多标签切换接管与窄屏键盘输入，且只控制当前激活目标", async () => {
@@ -269,6 +281,118 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
     expect(view.queryByLabelText("浏览器实况")).toBeNull();
   });
 
+  it("排队导航失败后保留附着句柄，刷新复用且卸载正常回收", async () => {
+    const target = makeTarget("queued", "初始页", "https://a.example.com/");
+    syncWebTabs(baseSession.id, 9222, [target], target.id);
+    const gate = deferred<void>();
+    const attach = vi.spyOn(workspace, "attachCdp").mockImplementation(() => gate.promise);
+    const detach = vi.spyOn(workspace, "detachCdp").mockResolvedValue(undefined);
+    const navigate = vi
+      .spyOn(workspace, "navigateCdp")
+      .mockRejectedValueOnce(new Error("无效网址"))
+      .mockResolvedValue(undefined);
+    const view = render(<BoundWebTab session={baseSession} />);
+    await waitFor(() => expect(attach).toHaveBeenCalledOnce());
+    const id = attach.mock.calls[0]![1];
+    const address = view.getByLabelText("网址");
+    fireEvent.change(address, { target: { value: "https://new.example.com/" } });
+    fireEvent.keyDown(address, { key: "Enter" });
+    await act(async () => gate.resolve());
+    expect(navigate).toHaveBeenCalledWith(id, { kind: "goto", url: "https://new.example.com/" });
+    fireEvent.click(view.getByTitle("刷新"));
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith(id, { kind: "reload" }));
+    expect(attach).toHaveBeenCalledOnce();
+    expect(detach).not.toHaveBeenCalled();
+    view.unmount();
+    expect(detach).toHaveBeenCalledWith(id);
+  });
+
+  it("只收到无法绘制的帧不解除首帧超时，超时后回收附着", async () => {
+    const target = makeTarget("unpainted", "坏帧", "https://bad.example.com/");
+    syncWebTabs(baseSession.id, 9222, [target], target.id);
+    vi.mocked(viewport.paintStageCanvas).mockReturnValue(null);
+    const attach = vi.spyOn(workspace, "attachCdp").mockResolvedValue(undefined);
+    const detach = vi.spyOn(workspace, "detachCdp").mockResolvedValue(undefined);
+    vi.useFakeTimers();
+    try {
+      const view = render(<BoundWebTab session={baseSession} />);
+      await act(async () => vi.advanceTimersByTimeAsync(0).then(() => undefined));
+      const id = attach.mock.calls[0]![1];
+      await act(async () => emitFrame(baseSession.id, id, target.url));
+      expect(view.queryByLabelText("浏览器实况")).toBeNull();
+      await act(async () => vi.advanceTimersByTimeAsync(12000).then(() => undefined));
+      expect(detach).toHaveBeenCalledWith(id);
+      expect(view.getByRole("alert").textContent).toContain("暂未返回画面");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("剪切必须等非空选区成功写入本地剪贴板", async () => {
+    vi.stubGlobal("ClipboardItem", undefined);
+    const gate = deferred<boolean>();
+    const write = vi
+      .fn()
+      .mockResolvedValueOnce(false)
+      .mockImplementationOnce(() => gate.promise);
+    Object.defineProperty(bridge, "writeClipboard", { value: write, configurable: true });
+    vi.spyOn(workspace, "extractCdpSelection")
+      .mockRejectedValueOnce(new Error("提取失败"))
+      .mockResolvedValueOnce("")
+      .mockResolvedValue("选区");
+    const input = vi.spyOn(workspace, "sendCdpInput").mockResolvedValue(undefined);
+    const view = render(
+      <WebStage
+        stageRef={{ current: null }}
+        attachedTabRef={{ current: "tab" }}
+        frameSinkRef={{ current: null }}
+      />,
+    );
+    const ime = view.container.querySelector("input")!;
+    const cut = () =>
+      act(async () => {
+        fireEvent.keyDown(ime, { key: "x", ctrlKey: true });
+      });
+    await cut();
+    await cut();
+    expect(write).not.toHaveBeenCalled();
+    await cut();
+    expect(write).toHaveBeenCalledWith("选区");
+    expect(input).not.toHaveBeenCalled();
+    await cut();
+    expect(input).not.toHaveBeenCalled();
+    await act(async () => gate.resolve(true));
+    expect(input).toHaveBeenCalledExactlyOnceWith("tab", {
+      kind: "shortcut",
+      key: "x",
+      modifiers: 2,
+    });
+  });
+
+  it("剪贴板确认时标签已切走，不向新旧标签发送剪切", async () => {
+    const gate = deferred<boolean>();
+    const write = vi.fn(() => gate.promise);
+    vi.stubGlobal("ClipboardItem", undefined);
+    Object.defineProperty(bridge, "writeClipboard", { value: write, configurable: true });
+    vi.spyOn(workspace, "extractCdpSelection").mockResolvedValue("文本");
+    const input = vi.spyOn(workspace, "sendCdpInput").mockResolvedValue(undefined);
+    const attachedTabRef = { current: "tab-a" };
+    const view = render(
+      <WebStage
+        stageRef={{ current: null }}
+        attachedTabRef={attachedTabRef}
+        frameSinkRef={{ current: null }}
+      />,
+    );
+    await act(async () => {
+      fireEvent.keyDown(view.container.querySelector("input")!, { key: "x", metaKey: true });
+    });
+    expect(write).toHaveBeenCalledWith("文本");
+    attachedTabRef.current = "tab-b";
+    await act(async () => gate.resolve(true));
+    expect(input).not.toHaveBeenCalled();
+  });
+
   it("WebStage 切走上下文后作废在途剪切回包与滚轮帧，不再向旧页面发输入", async () => {
     const cutText = deferred<string>();
     const extractSpy = vi
@@ -286,14 +410,21 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
 
     const stageRef = { current: null };
     const attachedTabRef: { current: string | null } = { current: "old-tab" };
+    const frameSinkRef: { current: viewport.StageFrameSink | null } = { current: null };
     const view = render(
       <WebStage
         stageRef={stageRef}
         attachedTabRef={attachedTabRef}
-        frameSrc="data:image/png;base64,iVBORw0KGgo="
-        frameSize={{ width: 800, height: 600 }}
+        frameSinkRef={frameSinkRef}
         scopeKey="hub-1:sess-a:t-a:1"
       />,
+    );
+    await act(async () =>
+      frameSinkRef.current?.({
+        src: "data:image/png;base64,iVBORw0KGgo=",
+        width: 800,
+        height: 600,
+      }),
     );
     const canvas = view.getByLabelText("浏览器实况");
     vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 300));
@@ -310,8 +441,7 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
       <WebStage
         stageRef={stageRef}
         attachedTabRef={attachedTabRef}
-        frameSrc={null}
-        frameSize={{ width: 800, height: 600 }}
+        frameSinkRef={frameSinkRef}
         scopeKey="hub-1:sess-b:t-b:1"
       />,
     );

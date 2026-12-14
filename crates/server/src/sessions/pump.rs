@@ -5,16 +5,16 @@ use std::time::Duration;
 
 use mesh_protocol::{ContextResetKind, ErrorCode, ErrorPayload, Event, StreamChannel, TurnUsage};
 use mesh_providers::DriverEvent;
-use tokio::sync::mpsc;
+use tokio::sync::{MutexGuard, mpsc};
 use tokio::time::Instant;
 
 use crate::sessions::SessionError;
-use crate::sessions::collab::{CollabFinish, publish_turn_finished};
+use crate::sessions::collab::CollabFinish;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::pump_decisions::{on_approval, on_question};
 use crate::sessions::telemetry::{context_boundary, on_context};
-use crate::sessions::turn::settle_after_turn;
+use crate::sessions::turn::{TurnOutcome, settle_after_turn, settle_turn};
 
 /// 流式文字/思考增量合并窗口（~22 Hz），在丝滑流式感与低 SQLite 写放大之间取得平衡。
 const DELTA_FLUSH_WINDOW: Duration = Duration::from_millis(45);
@@ -29,10 +29,6 @@ struct DeltaBatch {
 }
 
 impl DeltaBatch {
-    fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-
     fn take_event(&mut self) -> Option<Event> {
         let kind = self.kind.take()?;
         self.deadline = None;
@@ -119,34 +115,23 @@ pub(super) async fn run_pump(
                     }
                     continue;
                 }
-                if let DriverEvent::StreamRollback { channel, chars } = event {
-                    let remaining = batch.rollback(channel, chars);
-                    if remaining == 0 {
-                        continue;
+                // 回滚先被未落盘缓冲吸收，仅剩余字数才需要作为事件下发。
+                let event = match event {
+                    DriverEvent::StreamRollback { channel, chars } => {
+                        let remaining = batch.rollback(channel, chars);
+                        if remaining == 0 {
+                            continue;
+                        }
+                        DriverEvent::StreamRollback {
+                            channel,
+                            chars: remaining,
+                        }
                     }
-                    if !flush_batch(&engine, &live, &mut batch, generation).await {
-                        return;
-                    }
-                    let _action = live.action.lock().await;
-                    if live.inner.lock().await.driver_gen != generation {
-                        return;
-                    }
-                    let rollback = DriverEvent::StreamRollback {
-                        channel,
-                        chars: remaining,
-                    };
-                    if let Err(err) = handle_event(&engine, &live, rollback).await {
-                        tracing::warn!("处理驱动流回滚事件失败: {err}");
-                    }
-                    continue;
-                }
-                if !flush_batch(&engine, &live, &mut batch, generation).await {
+                    other => other,
+                };
+                let Some(_action) = with_gen(&engine, &live, &mut batch, generation).await else {
                     return;
-                }
-                let _action = live.action.lock().await;
-                if live.inner.lock().await.driver_gen != generation {
-                    return;
-                }
+                };
                 if let Err(err) = handle_event(&engine, &live, event).await {
                     tracing::warn!("处理驱动事件失败: {err}");
                 }
@@ -174,6 +159,25 @@ async fn wait_deadline(deadline: Option<Instant>) {
     }
 }
 
+/// 取得 `live.action` 并核对 `driver_gen == generation`；旧驱动（已被替换）返回 `None`，泵应立即退出。
+async fn enter_gen(live: &LiveSession, generation: u64) -> Option<MutexGuard<'_, ()>> {
+    let action = live.action.lock().await;
+    (live.inner.lock().await.driver_gen == generation).then_some(action)
+}
+
+/// 先刷出缓冲增量，再 `enter_gen`，保证事件严格晚于此前的流式文本；返回 `None` 表示泵已过期。
+async fn with_gen<'a>(
+    engine: &Engine,
+    live: &'a LiveSession,
+    batch: &mut DeltaBatch,
+    generation: u64,
+) -> Option<MutexGuard<'a, ()>> {
+    if !flush_batch(engine, live, batch, generation).await {
+        return None;
+    }
+    enter_gen(live, generation).await
+}
+
 /// 在持有 `live.action` 并核对 `driver_gen == generation` 下刷出流式增量，杜绝旧进程残留增量污染切换后的新会话。
 async fn flush_batch(
     engine: &Engine,
@@ -181,16 +185,12 @@ async fn flush_batch(
     batch: &mut DeltaBatch,
     generation: u64,
 ) -> bool {
-    if batch.is_empty() {
-        return true;
-    }
     let Some(event) = batch.take_event() else {
         return true;
     };
-    let _action = live.action.lock().await;
-    if live.inner.lock().await.driver_gen != generation {
+    let Some(_action) = enter_gen(live, generation).await else {
         return false;
-    }
+    };
     if let Err(err) = relay(engine, live, event).await {
         tracing::warn!("刷新流式增量失败: {err}");
     }
@@ -380,7 +380,7 @@ pub(super) async fn on_turn_finished(
     let (collab_parent, finished) = {
         let mut state = live.inner.lock().await;
         let collab_parent = state
-            .dispatched
+            .dispatched()
             .then(|| state.session.parent_id.clone())
             .flatten();
         let Some(finished) = state.finish_turn_state(ok, interrupted) else {
@@ -388,26 +388,17 @@ pub(super) async fn on_turn_finished(
         };
         (collab_parent, finished)
     };
-    let compact_boundary = finished
-        .emit_compact_boundary
-        .then(|| context_boundary(ContextResetKind::Compact));
-    let saved = live
-        .persist_snapshot(engine, finished.rev, &finished.session, compact_boundary)
-        .await;
-    let published = publish_turn_finished(
-        engine,
-        &finished,
+    let outcome = TurnOutcome {
         ok,
         interrupted,
         error,
         usage,
-        CollabFinish::async_turn(collab_parent.as_deref()),
-    )
-    .await;
-    let settled = settle_after_turn(engine, live).await;
-    saved?;
-    published?;
-    settled
+    };
+    let collab = CollabFinish::async_turn(collab_parent.as_deref());
+    let settled = settle_turn(engine, live, &finished, outcome, collab).await;
+    let resumed = settle_after_turn(engine, live).await;
+    settled?;
+    resumed
 }
 
 async fn on_driver_closed(
@@ -465,7 +456,7 @@ mod tests {
         assert_eq!(batch.buf, "前置草");
         // 回滚量大于当前缓冲时清空缓冲，仅返回需向已落盘历史回滚的差额。
         assert_eq!(batch.rollback(StreamChannel::Text, 10), 7);
-        assert!(batch.is_empty());
+        assert!(batch.buf.is_empty());
         assert!(batch.kind.is_none());
         assert!(batch.deadline.is_none());
     }

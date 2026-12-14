@@ -8,15 +8,16 @@ import { entrySearchText } from "../src/views/chat/ChatSearchBar";
 import { TurnView } from "../src/views/chat/TurnView";
 
 function turnFor(events: Event[]) {
-  const [turn] = foldEvents([
-    { type: "turn_started", turn_id: "t1", kind: "chat" } as const,
-    ...events,
-  ].map((event, index) => ({
-    seq: index + 1,
-    ts: index + 1,
-    session_id: "s1",
-    event,
-  }))).entries;
+  const [turn] = foldEvents(
+    [{ type: "turn_started", turn_id: "t1", kind: "chat" } as const, ...events].map(
+      (event, index) => ({
+        seq: index + 1,
+        ts: index + 1,
+        session_id: "s1",
+        event,
+      }),
+    ),
+  ).entries;
   if (turn?.kind !== "turn") throw new Error("缺少测试回合");
   return turn;
 }
@@ -59,7 +60,7 @@ describe("浏览收尾标记", () => {
     expect(view.getByText("可以。正文从这里开始。")).toBeTruthy();
     expect(view.container.textContent).not.toContain("browser-complete");
     expect(entrySearchText(turn)).toBe("可以。正文从这里开始。");
-    const copy = vi.spyOn(ui, "copyText").mockImplementation(() => undefined);
+    const copy = vi.spyOn(ui, "copyText").mockResolvedValue(true);
     fireEvent.click(view.getByTitle("复制回答"));
     expect(copy).toHaveBeenCalledWith("可以。正文从这里开始。");
   });

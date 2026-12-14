@@ -343,7 +343,7 @@ it("切换会话不沿用上个会话滚动位置；略超一屏已完成答复�
   }
 });
 
-it("手机返回列表后重进同一会话重新定位答复开头，切工作区面板不重置阅读位置", () => {
+it("手机返回列表后重进同一会话保持阅读位置，切工作区面板也不重置", () => {
   let box: HTMLElement | null = null;
   const size = vi
     .spyOn(HTMLElement.prototype, "getBoundingClientRect")
@@ -368,10 +368,10 @@ it("手机返回列表后重进同一会话重新定位答复开头，切工作�
   act(() => useMesh.setState({ narrowView: "chat" }));
   expect(box.scrollTop).toBe(140);
 
-  // 退回会话列表再重进该会话：重新定位到最新已完成答复开头。
+  // 退回会话列表再重进同一会话：组件未重挂载，保持手动阅读位置。
   act(() => useMesh.setState({ narrowView: "list" }));
   act(() => useMesh.setState({ narrowView: "chat" }));
-  expect(box.scrollTop).toBe(500);
+  expect(box.scrollTop).toBe(140);
   size.mockRestore();
 });
 

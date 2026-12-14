@@ -592,3 +592,5 @@ async fn handshake_failure_stays_isolated_and_reset_precedes_new_external_id() {
 
 #[path = "lifecycle_tests.rs"]
 mod lifecycle_tests;
+#[path = "resume_tests.rs"]
+mod resume_tests;

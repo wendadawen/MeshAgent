@@ -1,11 +1,11 @@
 // 工作区「文件」标签页：VS Code 风格目录树（Git 状态着色/冒泡、忽略置灰、单子目录合并、隐藏文件切换、缩进引导线与路径引用）。
 
 import { DefaultFolderOpenedIcon, FileIcon, FolderIcon } from "@react-symbols/icons/utils";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
-import { reportError } from "../../state/errors";
+import { reportError, toError } from "../../state/errors";
 import { formatBytes } from "../../state/format";
 import { toast, useMesh } from "../../state/store";
 import type { FileContent, FileEntry, FileSearchMatch, Session } from "../../state/types";
@@ -15,9 +15,13 @@ import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FilePreviewPane } from "./filePreview";
 import {
   filterVisibleEntries,
+  findTreeEntry,
   formatFileMention,
   gitStatusTitle,
+  pruneRecordByPrefix,
+  pruneTreeToKeys,
   resolveCompactFolderChain,
+  runWithConcurrency,
 } from "./filesTreeHelpers";
 import { FilterInput } from "./FilterInput";
 import styles from "./FilesTab.module.css";
@@ -34,6 +38,7 @@ interface PreviewEntry {
 const MAX_DIRTY_AUTO_DEPTH = 4;
 const MAX_DIRTY_AUTO_FETCH = 20;
 const MAX_COMPACT_EXPAND_HOPS = 5;
+const REFRESH_CONCURRENCY = 4;
 
 /** 外壳按 Hub 与会话设 key，切换时由 React 卸载重挂，天然丢弃跨作用域预览与在途请求。 */
 export function FilesTab(props: { session: Session }) {
@@ -63,10 +68,7 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
   const [loadingFile, setLoadingFile] = useState(false);
   const mountedRef = useRef(true);
   const dirReqRef = useRef<Map<string, number>>(new Map());
-  const fileReqRef = useRef(0);
-  const searchReqRef = useRef(0);
-  const dirtyExpandSeqRef = useRef(0);
-  const chainSeqRef = useRef(0);
+  const seqRef = useRef({ file: 0, search: 0, dirty: 0, chain: 0, refresh: 0 });
   const fileOpenRequest = useMesh((s) => s.fileOpenRequest);
   const filterRef = useRef({ dirtyOnly, showHidden });
   filterRef.current = { dirtyOnly, showHidden };
@@ -79,18 +81,20 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
 
   useEffect(() => {
     mountedRef.current = true;
+    const seq = seqRef.current;
     return () => {
       mountedRef.current = false;
       dirReqRef.current.clear();
-      fileReqRef.current += 1;
-      searchReqRef.current += 1;
-      dirtyExpandSeqRef.current += 1;
-      chainSeqRef.current += 1;
+      seq.file += 1;
+      seq.search += 1;
+      seq.dirty += 1;
+      seq.chain += 1;
+      seq.refresh += 1;
     };
   }, []);
 
   const loadDir = useCallback(
-    async (rel: string): Promise<FileEntry[] | null> => {
+    async (rel: string, opts?: { silentMissing?: boolean }): Promise<FileEntry[] | null> => {
       const epoch = currentHubEpoch();
       const seq = (dirReqRef.current.get(rel) ?? 0) + 1;
       dirReqRef.current.set(rel, seq);
@@ -101,7 +105,14 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
         setTree((prev) => ({ ...prev, [rel]: res.entries }));
         return res.entries;
       } catch (err) {
-        if (isAlive(epoch) && dirReqRef.current.get(rel) === seq) reportError(err);
+        if (isAlive(epoch) && dirReqRef.current.get(rel) === seq) {
+          if (opts?.silentMissing && rel !== "" && toError(err).code === "path_not_found") {
+            setExpanded((prev) => pruneRecordByPrefix(prev, rel));
+            setTree((prev) => pruneRecordByPrefix(prev, rel));
+          } else {
+            reportError(err);
+          }
+        }
         return null;
       } finally {
         if (isAlive(epoch) && dirReqRef.current.get(rel) === seq) {
@@ -113,67 +124,79 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
   );
 
   const refreshOpenDirs = useCallback(() => {
-    void loadDir("");
-    for (const [dir, open] of Object.entries(expandedRef.current)) {
-      if (open) void loadDir(dir);
-    }
-  }, [loadDir]);
+    const epoch = currentHubEpoch();
+    const refreshSeq = (seqRef.current.refresh += 1);
+    const openDirs = Object.entries(expandedRef.current)
+      .filter(([dir, open]) => dir !== "" && open)
+      .map(([dir]) => dir);
+    // 同步清理非展开目录的旧缓存，避免后续再次展开时展示过期文件或 Git 状态。
+    setTree((prev) => pruneTreeToKeys(prev, new Set(["", ...openDirs])));
+    runWithConcurrency(
+      ["", ...openDirs],
+      REFRESH_CONCURRENCY,
+      async (dir) => {
+        if (dir !== "" && !expandedRef.current[dir]) return;
+        await loadDir(dir, { silentMissing: dir !== "" });
+      },
+      () => isAlive(epoch) && seqRef.current.refresh === refreshSeq,
+    );
+  }, [isAlive, loadDir]);
 
   useEffect(() => {
-    if (!connected) return;
-    refreshOpenDirs();
+    if (connected) refreshOpenDirs();
   }, [refreshOpenDirs, connected]);
 
-  // Agent 回合由忙碌转为结束时静默刷新已展开目录，实时同步新建/改动文件的 Git 状态。
-  const isSessionBusy = session.status === "running" || session.status === "waiting_approval";
+  // 订阅 store 实时状态（绕过 Workspace Panel memo 对 session.status 的隔离），回合结束时静默刷新文件树。
+  const liveStatus = useMesh(
+    (s) => s.sessions.find((x) => x.id === session.id)?.status ?? session.status,
+  );
+  const isSessionBusy = liveStatus === "running" || liveStatus === "waiting_approval";
   const prevBusyRef = useRef(isSessionBusy);
   useEffect(() => {
     const wasBusy = prevBusyRef.current;
     prevBusyRef.current = isSessionBusy;
-    if (wasBusy && !isSessionBusy && connected) {
-      refreshOpenDirs();
-    }
+    if (wasBusy && !isSessionBusy && connected) refreshOpenDirs();
   }, [isSessionBusy, connected, refreshOpenDirs]);
 
-  // 开启「仅看改动」时按有界深度自动展开含改动的文件夹，一次点击直达变更文件。
+  // 开启「仅看改动」时按有界深度自动展开含改动的文件夹，仅在确认或真实拉取子项后再标记展开。
   const expandDirtyDirs = useCallback(async () => {
     const epoch = currentHubEpoch();
-    const runSeq = (dirtyExpandSeqRef.current += 1);
+    const runSeq = (seqRef.current.dirty += 1);
     let fetched = 0;
     const queue: Array<{ dir: string; depth: number }> = [{ dir: "", depth: 0 }];
+    const visited = new Set<string>([""]);
     const toExpand: string[] = [];
 
-    while (queue.length > 0 && fetched < MAX_DIRTY_AUTO_FETCH) {
-      if (!isAlive(epoch) || dirtyExpandSeqRef.current !== runSeq) return;
+    while (queue.length > 0) {
+      if (!isAlive(epoch) || seqRef.current.dirty !== runSeq) return;
       const cur = queue.shift();
       if (!cur) break;
       let entries: FileEntry[] | undefined = treeRef.current[cur.dir];
       if (!entries) {
+        if (fetched >= MAX_DIRTY_AUTO_FETCH) continue;
         fetched += 1;
         const loaded = await loadDir(cur.dir);
-        if (!loaded || !isAlive(epoch) || dirtyExpandSeqRef.current !== runSeq) return;
+        if (!isAlive(epoch) || seqRef.current.dirty !== runSeq) return;
+        if (!loaded) continue;
         entries = loaded;
       }
+      if (cur.dir !== "") toExpand.push(cur.dir);
       if (cur.depth >= MAX_DIRTY_AUTO_DEPTH) continue;
       for (const entry of entries) {
-        if (entry.is_dir && entry.git_status) {
-          toExpand.push(entry.path);
+        if (entry.is_dir && entry.git_status && !visited.has(entry.path)) {
+          visited.add(entry.path);
           queue.push({ dir: entry.path, depth: cur.depth + 1 });
         }
       }
     }
 
-    if (toExpand.length > 0 && isAlive(epoch) && dirtyExpandSeqRef.current === runSeq) {
+    if (toExpand.length > 0 && isAlive(epoch) && seqRef.current.dirty === runSeq) {
       setExpanded((prev) => {
-        let changed = false;
+        const missing = toExpand.filter((p) => !prev[p]);
+        if (missing.length === 0) return prev;
         const next = { ...prev };
-        for (const p of toExpand) {
-          if (!next[p]) {
-            next[p] = true;
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
+        for (const p of missing) next[p] = true;
+        return next;
       });
     }
   }, [isAlive, loadDir]);
@@ -181,72 +204,64 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
   useEffect(() => {
     const q = query.trim();
     if (!q) {
-      searchReqRef.current += 1;
+      seqRef.current.search += 1;
       setMatches(null);
       setSearching(false);
       return;
     }
     const epoch = currentHubEpoch();
-    const seq = (searchReqRef.current += 1);
+    const seq = (seqRef.current.search += 1);
     const timer = window.setTimeout(() => {
-      if (!isAlive(epoch) || searchReqRef.current !== seq) return;
+      if (!isAlive(epoch) || seqRef.current.search !== seq) return;
       setSearching(true);
       void searchWorkspaceFiles(session.id, q)
         .then((res) => {
-          if (isAlive(epoch) && searchReqRef.current === seq) setMatches(res);
+          if (isAlive(epoch) && seqRef.current.search === seq) setMatches(res);
         })
         .catch((err) => {
-          if (isAlive(epoch) && searchReqRef.current === seq) reportError(err);
+          if (isAlive(epoch) && seqRef.current.search === seq) reportError(err);
         })
         .finally(() => {
-          if (isAlive(epoch) && searchReqRef.current === seq) setSearching(false);
+          if (isAlive(epoch) && seqRef.current.search === seq) setSearching(false);
         });
     }, 220);
     return () => {
       window.clearTimeout(timer);
-      searchReqRef.current += 1;
+      seqRef.current.search += 1;
     };
   }, [query, session.id, isAlive]);
-
-  const entryByPath = useMemo(() => {
-    const map = new Map<string, FileEntry>();
-    for (const list of Object.values(tree)) {
-      for (const item of list) map.set(item.path, item);
-    }
-    return map;
-  }, [tree]);
-
-  const entryByPathRef = useRef(entryByPath);
-  entryByPathRef.current = entryByPath;
 
   const hasExpanded = useMemo(() => Object.values(expanded).some(Boolean), [expanded]);
 
   const expandSingleChain = useCallback(
-    async (startPath: string, seq: number) => {
+    async (startPath: string, seq: number, ancestors: Set<string>) => {
       const epoch = currentHubEpoch();
+      const visited = new Set<string>(ancestors);
+      if (visited.has(startPath)) return;
+      visited.add(startPath);
       let curPath = startPath;
       for (let hop = 0; hop < MAX_COMPACT_EXPAND_HOPS; hop += 1) {
         const entries = treeRef.current[curPath] ?? (await loadDir(curPath));
-        if (!entries || !isAlive(epoch) || chainSeqRef.current !== seq) return;
+        if (!entries || !isAlive(epoch) || seqRef.current.chain !== seq) return;
         const visible = filterVisibleEntries(entries, filterRef.current);
         const only = visible.length === 1 ? visible[0] : undefined;
-        if (!only || !only.is_dir || only.git_ignored) return;
+        if (!only || !only.is_dir || only.git_ignored || visited.has(only.path)) return;
+        visited.add(only.path);
         setExpanded((prev) => (prev[only.path] ? prev : { ...prev, [only.path]: true }));
         curPath = only.path;
       }
-      if (!treeRef.current[curPath] && isAlive(epoch) && chainSeqRef.current === seq) {
+      if (!treeRef.current[curPath] && isAlive(epoch) && seqRef.current.chain === seq) {
         await loadDir(curPath);
       }
     },
     [isAlive, loadDir],
   );
 
-  const toggleDirChain = (chain: FileEntry[]) => {
+  const toggleDirChain = (chain: FileEntry[], ancestors: Set<string>) => {
     const head = chain[0];
     if (!head) return;
-    const seq = (chainSeqRef.current += 1);
-    const isOpen = Boolean(expanded[head.path]);
-    if (isOpen) {
+    const seq = (seqRef.current.chain += 1);
+    if (expanded[head.path]) {
       setExpanded((prev) => {
         const next = { ...prev };
         for (const item of chain) next[item.path] = false;
@@ -255,7 +270,7 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
       return;
     }
     setExpanded((prev) => ({ ...prev, [head.path]: true }));
-    void expandSingleChain(head.path, seq);
+    void expandSingleChain(head.path, seq, ancestors);
   };
 
   const handleInsertRef = (path: string) => {
@@ -265,8 +280,6 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
 
   const previewRef = useRef<PreviewEntry | null>(null);
   previewRef.current = preview;
-  const historyRef = useRef<PreviewEntry[]>([]);
-  historyRef.current = history;
 
   const openFile = useCallback(
     async (
@@ -280,32 +293,32 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
       },
     ) => {
       const epoch = currentHubEpoch();
-      const seq = (fileReqRef.current += 1);
+      const seq = (seqRef.current.file += 1);
       setLoadingFile(true);
       try {
         const file = await readWorkspaceFile(session.id, rel);
-        if (isAlive(epoch) && fileReqRef.current === seq) {
+        if (isAlive(epoch) && seqRef.current.file === seq) {
           const prev = previewRef.current;
           if (opts?.pushHistory && prev && prev.file.path !== file.path) {
             setHistory((stack) => [...stack.slice(-19), prev]);
           } else if (!opts?.pushHistory && !opts?.keepHistory) {
             setHistory([]);
           }
-          const meta = opts?.entry ?? entryByPathRef.current.get(file.path);
+          const meta = opts?.entry ?? findTreeEntry(treeRef.current, file.path);
           const samePrev = opts?.keepHistory && prev?.file.path === file.path ? prev : null;
           setPreview({
             file,
             line: opts?.line,
             endLine: opts?.endLine,
-            gitStatus: meta?.git_status ?? samePrev?.gitStatus,
-            gitPath: meta?.git_path ?? samePrev?.gitPath,
-            gitStaged: meta?.git_staged ?? samePrev?.gitStaged,
+            gitStatus: meta ? meta.git_status : samePrev?.gitStatus,
+            gitPath: meta ? meta.git_path : samePrev?.gitPath,
+            gitStaged: meta ? meta.git_staged : samePrev?.gitStaged,
           });
         }
       } catch (err) {
-        if (isAlive(epoch) && fileReqRef.current === seq) reportError(err);
+        if (isAlive(epoch) && seqRef.current.file === seq) reportError(err);
       } finally {
-        if (isAlive(epoch) && fileReqRef.current === seq) setLoadingFile(false);
+        if (isAlive(epoch) && seqRef.current.file === seq) setLoadingFile(false);
       }
     },
     [session.id, isAlive],
@@ -322,34 +335,47 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
   }, [fileOpenRequest, session.id, openFile]);
 
   const handlePreviewBack = () => {
-    fileReqRef.current += 1;
+    seqRef.current.file += 1;
     setLoadingFile(false);
-    const stack = historyRef.current;
-    if (stack.length === 0) {
+    if (history.length === 0) {
       setPreview(null);
       return;
     }
-    const prev = stack[stack.length - 1] ?? null;
-    setHistory(stack.slice(0, -1));
+    const prev = history[history.length - 1] ?? null;
+    setHistory((stack) => stack.slice(0, -1));
     setPreview(prev);
   };
 
   const filter = { dirtyOnly, showHidden };
 
-  const renderNodes = (rel: string, depth: number) => {
+  const renderNodes = (rel: string, depth: number, ancestors: Set<string>): ReactNode => {
+    if (ancestors.has(rel)) return null;
     const rawEntries = tree[rel];
     if (!rawEntries) return null;
     const entries = filterVisibleEntries(rawEntries, filter);
     if (entries.length === 0 && depth === 0) {
       return <div className={styles.empty}>{dirtyOnly ? "暂无未提交改动" : "目录为空"}</div>;
     }
+    const nextAncestors = new Set(ancestors);
+    nextAncestors.add(rel);
     const d = Math.min(depth, 8);
+    const guides =
+      d > 0
+        ? Array.from({ length: d }, (_, idx) => (
+            <span key={idx} className={styles.guide} aria-hidden="true" />
+          ))
+        : null;
     return entries.map((entry) => {
       if (entry.is_dir) {
-        const compact = resolveCompactFolderChain(entry, tree, expanded, filter);
+        if (nextAncestors.has(entry.path)) return null;
+        const compact = resolveCompactFolderChain(entry, tree, expanded, filter, nextAncestors);
         const open = Boolean(expanded[entry.path]);
         const busy = compact.chain.some((item) => Boolean(loadingDir[item.path]));
         const statusTitle = gitStatusTitle(compact.tail);
+        const chainAncestors = new Set(nextAncestors);
+        for (let i = 0; i < compact.chain.length - 1; i += 1) {
+          chainAncestors.add(compact.chain[i]!.path);
+        }
         return (
           <div key={entry.path}>
             <button
@@ -358,13 +384,9 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
               data-git={compact.gitStatus || undefined}
               data-ignored={compact.gitIgnored ? "true" : undefined}
               title={statusTitle ? `${compact.tail.path} · ${statusTitle}` : compact.tail.path}
-              onClick={() => toggleDirChain(compact.chain)}
+              onClick={() => toggleDirChain(compact.chain, nextAncestors)}
             >
-              {d > 0
-                ? Array.from({ length: d }, (_, idx) => (
-                    <span key={idx} className={styles.guide} aria-hidden="true" />
-                  ))
-                : null}
+              {guides}
               <span className={styles.caret}>
                 <Icon name={open ? "chevD" : "chevR"} size={12} />
               </span>
@@ -386,7 +408,9 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
                 />
               ) : null}
             </button>
-            {open ? renderNodes(compact.tail.path, depth + 1) : null}
+            {open && !chainAncestors.has(compact.tail.path)
+              ? renderNodes(compact.tail.path, depth + 1, chainAncestors)
+              : null}
           </div>
         );
       }
@@ -402,11 +426,7 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
             title={statusTitle ? `${entry.path} · ${statusTitle}` : entry.path}
             onClick={() => void openFile(entry.path, { entry })}
           >
-            {d > 0
-              ? Array.from({ length: d }, (_, idx) => (
-                  <span key={idx} className={styles.guide} aria-hidden="true" />
-                ))
-              : null}
+            {guides}
             <span className={styles.caret} />
             <span className={styles.fileIco}>
               <FileIcon fileName={entry.name} autoAssign width={16} height={16} />
@@ -480,7 +500,7 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
               const next = !dirtyOnly;
               setDirtyOnly(next);
               if (next) void expandDirtyDirs();
-              else dirtyExpandSeqRef.current += 1;
+              else seqRef.current.dirty += 1;
             }}
           >
             <Icon name="branch" size={14} />
@@ -498,8 +518,8 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
           <IconButton
             title="折叠全部目录"
             onClick={() => {
-              dirtyExpandSeqRef.current += 1;
-              chainSeqRef.current += 1;
+              seqRef.current.dirty += 1;
+              seqRef.current.chain += 1;
               setExpanded({});
             }}
           >
@@ -521,7 +541,7 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
             <div className={styles.empty}>未找到匹配项</div>
           ) : (
             matches.map((m, i) => {
-              const known = entryByPath.get(m.path);
+              const known = findTreeEntry(tree, m.path);
               return (
                 <button
                   key={`${m.path}-${m.line ?? 0}-${i}`}
@@ -554,7 +574,7 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
             })
           )
         ) : (
-          renderNodes("", 0)
+          renderNodes("", 0, new Set())
         )}
       </div>
     </div>

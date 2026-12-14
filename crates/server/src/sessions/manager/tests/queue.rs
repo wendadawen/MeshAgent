@@ -292,7 +292,7 @@ async fn stopping_cold_turn_with_installed_driver_settles_locally_and_runs_syste
         crate::sessions::turn::spawn_cold_chat_turn(&m.engine, &live, "不应投递", Vec::new(), true)
             .await?;
         let state = live.inner.lock().await;
-        assert!(state.driver.is_some() && state.cold_launching);
+        assert!(state.driver.is_some() && state.cold_launching());
     }
     let held = queue_user(m, &sid, "待处理", false).await?;
     assert!(m.send_system_message(&sid, "系统提醒".into()).await?);
@@ -311,7 +311,7 @@ async fn stopping_cold_turn_with_installed_driver_settles_locally_and_runs_syste
     assert!(live.inner.lock().await.hold_queue);
     assert_eq!(m.cancel_queued_message(&sid, &held).await?.text, "待处理");
     let state = live.inner.lock().await;
-    assert!(!state.hold_queue && !state.cold_launching && state.turn_id.is_none());
+    assert!(!state.hold_queue && !state.cold_launching() && state.turn_id().is_none());
     drop(state);
     m.shutdown_all().await;
     let _ = tokio::fs::remove_dir_all(&h.dir).await;

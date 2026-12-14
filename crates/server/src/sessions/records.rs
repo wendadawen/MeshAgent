@@ -265,8 +265,8 @@ impl SessionManager {
             state.session.context_tier = next_tier;
             if window_reset {
                 state.session.context_limit = 0;
-                if is_busy(state.session.status) {
-                    state.reset_context_on_finish = true;
+                if let Some(turn) = state.current_turn.as_mut() {
+                    turn.reset_context_on_finish = true;
                 }
             }
             state.session.updated_at = now_ms();
@@ -360,7 +360,7 @@ impl SessionManager {
     pub async fn compact_session(&self, session_id: &str) -> Result<(), SessionError> {
         let live = self.live_for(session_id).await?;
         let _action = live.action.lock().await;
-        {
+        let provider = {
             let state = live.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
@@ -368,6 +368,20 @@ impl SessionManager {
             if is_busy(state.session.status) {
                 return Err(SessionError::Busy);
             }
+            state.session.provider
+        };
+        // 先于启动驱动与落盘回合校验能力，避免对不支持原生压缩的厂商制造假失败回合。
+        let native_compact = self
+            .engine
+            .providers
+            .probe_one(provider)
+            .await
+            .is_some_and(|info| info.native_compact);
+        if !native_compact {
+            return Err(SessionError::InvalidInput(format!(
+                "{} 不支持原生上下文压缩",
+                provider.as_str()
+            )));
         }
         live.ensure_driver(&self.engine).await?;
         begin_compact(&self.engine, &live).await

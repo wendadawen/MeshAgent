@@ -10,6 +10,7 @@ import type {
 import type { CollabChild, EventEnvelope } from "../protocol";
 import {
   applyCollabTurnUpdated,
+  dropRunningCollabDetails,
   isCollabChild,
   patchCollabOnSessionUpdated,
   type CollabTurnEventsState,
@@ -364,6 +365,17 @@ function hasPendingParentWork(
   );
 }
 
+/** 未实测的水位事件不覆盖已用量，且只在上限为正时更新上限，避免闪成 0/0。 */
+export function applyContextWatermark(
+  session: Session,
+  ev: { used: number; limit: number; measured?: boolean },
+): Session {
+  if (ev.measured === false) {
+    return ev.limit > 0 ? { ...session, context_limit: ev.limit } : session;
+  }
+  return { ...session, context_used: ev.used, context_limit: ev.limit };
+}
+
 /** 把一批实时事件合并进仓库，返回其中值得提醒用户的动静。 */
 export function ingest(batch: EventEnvelope[]): Alert[] {
   const alerts: Alert[] = [];
@@ -420,7 +432,15 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
           recordLocalSessionCreated(ev.session.id);
         }
         sessions = upsertFreshSession(sessions, ev.session);
-        collabs = patchCollabOnSessionUpdated(collabs, timelines, ev.session);
+        const patched = patchCollabOnSessionUpdated(
+          collabs,
+          timelines,
+          ev.session,
+          s.hubId,
+          collabTurnEvents,
+        );
+        collabs = patched.collabs;
+        collabTurnEvents = patched.collabTurnEvents;
         if (ev.session.archived && queues[ev.session.id]?.length) {
           const { [ev.session.id]: _cleared, ...restQueues } = queues;
           queues = restQueues;
@@ -448,9 +468,7 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       if (ev.type === "queue_updated") {
         queues = { ...queues, [sid]: ev.queue };
       } else if (ev.type === "context_updated") {
-        sessions = sessions.map((x) =>
-          x.id === sid ? { ...x, context_used: ev.used, context_limit: ev.limit } : x,
-        );
+        sessions = sessions.map((x) => (x.id === sid ? applyContextWatermark(x, ev) : x));
       } else if (ev.type === "turn_started") {
         runStartedAt = { ...runStartedAt, [sid]: env.ts };
       } else if (ev.type === "turn_finished") {
@@ -465,6 +483,7 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
           pushAlert(sid, ev.ok ? "done" : "failed", ev.error, { turnId: ev.turn_id });
         }
       } else if (ev.type === "approval_requested") {
+        collabTurnEvents = dropRunningCollabDetails(collabs, collabTurnEvents, s.hubId, sid);
         pendingVersion += 1;
         pushAlert(sid, "approval", null, { requestId: ev.request.id });
       } else if (ev.type === "question_requested") {
@@ -473,6 +492,9 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
           pushAlert(sid, "question", null, { requestId: ev.request.id });
         }
       } else if (ev.type === "approval_resolved" || ev.type === "question_resolved") {
+        if (ev.type === "approval_resolved") {
+          collabTurnEvents = dropRunningCollabDetails(collabs, collabTurnEvents, s.hubId, sid);
+        }
         pendingVersion += 1;
       } else if (ev.type === "request_escalated") {
         pendingVersion += 1;

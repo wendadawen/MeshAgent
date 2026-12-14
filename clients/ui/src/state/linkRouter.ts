@@ -8,6 +8,8 @@ import { copyText, openWorkspaceFile } from "./ui";
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const DANGEROUS_SCHEME_RE = /^(javascript|vbscript|data|blob):/i;
 const EXTERNAL_NON_WEB_SCHEME_RE = /^(mailto|tel):/i;
+const BARE_FILE_LINE_RE =
+  /^(?:[^:/\\]+\.[a-zA-Z0-9]{1,12}|Makefile|Dockerfile|LICENSE|Containerfile|Justfile|Gemfile|Rakefile|Procfile|Vagrantfile):L?\d+(?::\d+|-L?\d+)?$/i;
 
 function safeDecode(raw: string): string {
   try {
@@ -68,16 +70,10 @@ export function isAbsoluteFilePath(path: string): boolean {
   return s.startsWith("/") || s.startsWith("~/") || /^[a-zA-Z]:\//.test(s);
 }
 
-/** 结合当前预览文件路径（如有）把 Markdown 相对路径解析为工作区根相对路径（外部绝对基路径下则解析为绝对路径）。 */
-export function resolveRelativeWorkspacePath(
-  rawPath: string,
-  baseFilePath?: string,
-): string | null {
-  const cleaned = safeDecode(rawPath.split(/[?#]/)[0] ?? "")
-    .replace(/\\/g, "/")
-    .trim();
-  if (!cleaned) return null;
-  if (isAbsoluteFilePath(cleaned)) {
+/** 解析已完成解码且已剥离查询/锚点的相对路径（不再二次拆 `[?#]`，保留字面 `#`/`?` 文件名）。 */
+function resolveDecodedRelativePath(decodedPath: string, baseFilePath?: string): string | null {
+  const cleaned = decodedPath.replace(/\\/g, "/").trim();
+  if (!cleaned || isAbsoluteFilePath(cleaned)) {
     return null;
   }
   const baseNorm = baseFilePath?.replace(/\\/g, "/").trim() ?? "";
@@ -95,6 +91,15 @@ export function resolveRelativeWorkspacePath(
   }
   const baseParts = baseNorm ? baseNorm.split("/").slice(0, -1) : [];
   return normalizeRelativePath([...baseParts, ...cleaned.split("/")]);
+}
+
+/** 结合当前预览文件路径（如有）把 Markdown 相对路径解析为工作区根相对路径（外部绝对基路径下则解析为绝对路径）。 */
+export function resolveRelativeWorkspacePath(
+  rawPath: string,
+  baseFilePath?: string,
+): string | null {
+  const decoded = safeDecode(rawPath.split(/[?#]/)[0] ?? "");
+  return resolveDecodedRelativePath(decoded, baseFilePath);
 }
 
 function parseFileTarget(rawHref: string): {
@@ -180,8 +185,8 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
     return;
   }
 
-  // 其余未知协议不按文件路径误解析，但允许 `README.md:42` / `foo.rs:10-20` / `foo.rs:L10-L20` 这类无斜杠文件行号写法。
-  const looksLikeFileLine = /^[^:/\\]+\.[a-zA-Z0-9]{1,12}:L?\d+(?::\d+|-L?\d+)?$/i.test(href);
+  // 其余未知协议不按文件路径误解析，但允许 `README.md:42`、`Makefile:42`、`foo.rs:L10-L20` 这类无斜杠文件行号写法。
+  const looksLikeFileLine = BARE_FILE_LINE_RE.test(href);
   if (
     !looksLikeFileLine &&
     /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href) &&
@@ -212,23 +217,16 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
     return;
   }
 
-  if (baseFilePath && isAbsoluteFilePath(baseFilePath)) {
-    const extTarget = resolveRelativeWorkspacePath(target.path, baseFilePath);
-    if (extTarget) {
-      openWorkspaceFile(sessionId, extTarget, target.line, target.endLine);
-      return;
-    }
-  }
-
-  if (!cwd) {
+  const hasAbsBase = Boolean(baseFilePath && isAbsoluteFilePath(baseFilePath));
+  if (!hasAbsBase && !cwd) {
     copyText(target.path, "当前会话未绑定项目目录，已复制路径");
     return;
   }
 
-  const rel = resolveRelativeWorkspacePath(target.path, baseFilePath);
-  if (!rel) {
+  const resolved = resolveDecodedRelativePath(target.path, baseFilePath);
+  if (!resolved) {
     toast("路径超出当前项目目录", "alert", "", "error");
     return;
   }
-  openWorkspaceFile(sessionId, rel, target.line, target.endLine);
+  openWorkspaceFile(sessionId, resolved, target.line, target.endLine);
 }

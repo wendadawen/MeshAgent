@@ -1,14 +1,86 @@
 //! 会话全量统计与上下文变化曲线聚合（以 Hub SQLite 为唯一真值源，确保桌面端、移动端与网页端完全一致）。
 
+use std::time::Instant;
+
 use mesh_protocol::{
-    ContextResetKind, ContextSample, Event, EventEnvelope, SessionStats, TurnUsage,
+    ContextResetKind, ContextSample, Event, EventEnvelope, ProviderKind, Session, SessionStats,
+    TurnKind, TurnUsage,
 };
 
 use crate::sessions::SessionError;
-use crate::sessions::engine::{Engine, now_ms};
+use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::LiveSession;
 
 const MAX_CONTEXT_SAMPLES: usize = 200;
+
+/// 单个回合的运行期状态：回合开始时整体创建，收尾或回滚时整体丢弃。
+pub(super) struct ActiveTurn {
+    pub id: String,
+    pub kind: TurnKind,
+    /// 仅本轮由父会话派发。子会话本身不代表本轮消息的来源。
+    pub dispatched: bool,
+    /// 本轮是否正处于冷启动后台预热阶段（尚未发往底层驱动），用于区分正常冷启动打断与驱动异常丢失。
+    pub cold_launching: bool,
+    /// 本轮启动时冻结的模型标签与厂商，避免运行中热切模型污染当前回合记账。
+    pub model_label: String,
+    pub provider: ProviderKind,
+    /// 本轮执行中发生切模型/切档位，收尾时清零 `context_limit`，防旧模型尾包污染新模型。
+    pub reset_context_on_finish: bool,
+    /// 手动压缩轮次追踪状态（仅 `TurnKind::Compact` 期间为 `Some`）。
+    pub compact: Option<CompactTurnState>,
+    started_at: Instant,
+    wait_started_at: Option<Instant>,
+    wait_accumulated_ms: u64,
+}
+
+impl ActiveTurn {
+    pub(super) fn new(
+        id: String,
+        kind: TurnKind,
+        session: &Session,
+        dispatched: bool,
+        cold_launching: bool,
+    ) -> Self {
+        Self {
+            id,
+            kind,
+            dispatched,
+            cold_launching,
+            model_label: engine::format_model_label(session),
+            provider: session.provider,
+            reset_context_on_finish: false,
+            compact: (kind == TurnKind::Compact).then(|| CompactTurnState {
+                pre_used: session.context_used,
+                ..CompactTurnState::default()
+            }),
+            started_at: Instant::now(),
+            wait_started_at: None,
+            wait_accumulated_ms: 0,
+        }
+    }
+
+    pub(super) fn mark_wait_start(&mut self) {
+        self.wait_started_at.get_or_insert_with(Instant::now);
+    }
+
+    pub(super) fn flush_wait(&mut self) {
+        if let Some(started) = self.wait_started_at.take() {
+            self.wait_accumulated_ms = self
+                .wait_accumulated_ms
+                .saturating_add(started.elapsed().as_millis() as u64);
+        }
+    }
+
+    /// 结算本轮的 `(执行用时ms, 等待人工耗时ms)`，等待耗时不计入执行用时。
+    pub(super) fn timing(mut self) -> (u64, u64) {
+        self.flush_wait();
+        let total_ms = self.started_at.elapsed().as_millis() as u64;
+        (
+            total_ms.saturating_sub(self.wait_accumulated_ms),
+            self.wait_accumulated_ms,
+        )
+    }
+}
 
 /// 手动压缩轮次追踪：过滤仅反映「旧上下文 + 摘要输出」的膨胀上报，并在缺省边界时收尾补记。
 #[derive(Debug, Clone, Copy, Default)]
@@ -56,7 +128,11 @@ pub(super) async fn on_context(
 ) -> Result<(), SessionError> {
     let ((rev, session), effective_used) = {
         let mut state = live.inner.lock().await;
-        let effective_used = if let Some(compact) = state.compact_turn.as_mut() {
+        let effective_used = if let Some(compact) = state
+            .current_turn
+            .as_mut()
+            .and_then(|turn| turn.compact.as_mut())
+        {
             compact.observe(used, reset)
         } else {
             used
@@ -171,6 +247,19 @@ fn push_sample(history: &mut Vec<ContextSample>, point: ContextSample) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sessions::live::LiveState;
+
+    fn compact_turn(id: &str, session: &Session) -> ActiveTurn {
+        ActiveTurn::new(id.into(), TurnKind::Compact, session, false, false)
+    }
+
+    fn compact_state(state: &mut LiveState) -> &mut CompactTurnState {
+        state
+            .current_turn
+            .as_mut()
+            .and_then(|turn| turn.compact.as_mut())
+            .expect("压缩追踪状态")
+    }
 
     fn env(seq: u64, event: Event) -> EventEnvelope {
         EventEnvelope {
@@ -368,20 +457,8 @@ mod tests {
         // 1) 摘要调用消耗 516_730 >= 510_849 被过滤，收尾清零水位并补发压缩边界。
         let live1 = make_live(Some(510_849));
         let mut st1 = live1.inner.lock().await;
-        st1.turn_id = Some("t1".into());
-        st1.turn_kind = Some(mesh_protocol::TurnKind::Compact);
-        st1.compact_turn = Some(CompactTurnState {
-            pre_used: Some(510_849),
-            measured_post: false,
-            boundary_emitted: false,
-        });
-        assert_eq!(
-            st1.compact_turn
-                .as_mut()
-                .unwrap()
-                .observe(Some(516_730), None),
-            None
-        );
+        st1.current_turn = Some(compact_turn("t1", &st1.session));
+        assert_eq!(compact_state(&mut st1).observe(Some(516_730), None), None);
         let fin1 = st1.finish_turn_state(true, false).expect("压缩收尾");
         assert_eq!(fin1.session.context_used, None);
         assert!(fin1.emit_compact_boundary);
@@ -390,18 +467,8 @@ mod tests {
         // 2) 真正下降的压缩后水位（18_500 < 510_849）与显式压缩边界原样保留。
         let live2 = make_live(Some(510_849));
         let mut st2 = live2.inner.lock().await;
-        st2.turn_id = Some("t2".into());
-        st2.turn_kind = Some(mesh_protocol::TurnKind::Compact);
-        st2.compact_turn = Some(CompactTurnState {
-            pre_used: Some(510_849),
-            measured_post: false,
-            boundary_emitted: false,
-        });
-        let post = st2
-            .compact_turn
-            .as_mut()
-            .unwrap()
-            .observe(Some(18_500), Some(ContextResetKind::Compact));
+        st2.current_turn = Some(compact_turn("t2", &st2.session));
+        let post = compact_state(&mut st2).observe(Some(18_500), Some(ContextResetKind::Compact));
         assert_eq!(post, Some(18_500));
         st2.session.context_used = post;
         let fin2 = st2.finish_turn_state(true, false).expect("压缩收尾");

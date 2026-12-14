@@ -1,6 +1,14 @@
 // 网页实况视网膜画布：离屏解码零闪烁渲染、Mac 键鼠拖拽/悬停/快捷键/IME 跟随、移动端双指缩放平移与 60Hz 跟手滚动。
 
-import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { isComposing } from "../../components/keys";
 import { reportError } from "../../state/errors";
 import { copyAsyncText } from "../../state/ui";
@@ -25,10 +33,8 @@ import styles from "./WebTab.module.css";
 interface WebStageProps {
   stageRef: RefObject<HTMLDivElement | null>;
   attachedTabRef: RefObject<string | null>;
-  frameSrc?: string | null;
-  frameSize?: { width: number; height: number };
-  hasFrame?: boolean;
-  frameSinkRef?: RefObject<StageFrameSink | null>;
+  frameSinkRef: RefObject<StageFrameSink | null>;
+  onFirstPaint?: () => void;
   scopeKey?: string;
   emptyText?: string;
 }
@@ -39,33 +45,28 @@ interface ActiveDrag {
   button: "left" | "middle" | "right";
   mask: number;
   clickCount: number;
-  lastSentX: number;
-  lastSentY: number;
+  lastPoint: { x: number; y: number };
 }
 
 const DEFAULT_FRAME_SIZE = { width: 1280, height: 800 };
 
 export function WebStage(props: WebStageProps) {
-  const {
-    stageRef,
-    attachedTabRef,
-    frameSrc = null,
-    frameSize = DEFAULT_FRAME_SIZE,
-    hasFrame: hasFrameProp,
-    frameSinkRef,
-    scopeKey = "",
-    emptyText,
-  } = props;
-  const hasFrame = hasFrameProp ?? Boolean(frameSrc);
+  const { stageRef, attachedTabRef, frameSinkRef, onFirstPaint, scopeKey = "", emptyText } = props;
+  const [phase, setPhase] = useState<"empty" | "decoded" | "ready">("empty");
+  const hasImage = phase !== "empty";
+  const hasFrame = phase === "ready";
+  const paintedRef = useRef(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imeInputRef = useRef<HTMLInputElement | null>(null);
   const imeComposingRef = useRef(false);
-  const latestImgRef = useRef<HTMLImageElement | null>(null);
+  const latestImgRef = useRef<{ img: HTMLImageElement; width: number; height: number } | null>(
+    null,
+  );
   const scopeSeqRef = useRef(0);
   const decodingRef = useRef(false);
   const pendingFrameRef = useRef<StageFrame | null>(null);
   const zoomRef = useRef<StageZoomState>(IDENTITY_ZOOM);
-  const frameSizeRef = useRef(frameSize);
+  const frameSizeRef = useRef(DEFAULT_FRAME_SIZE);
 
   const activeDragRef = useRef<ActiveDrag | null>(null);
   const lastMoveAtRef = useRef(0);
@@ -81,10 +82,20 @@ export function WebStage(props: WebStageProps) {
 
   const drawFrame = useCallback(() => {
     const canvas = canvasRef.current;
-    const img = latestImgRef.current;
-    if (!canvas || !img) return;
-    zoomRef.current = paintStageCanvas(canvas, img, zoomRef.current);
-  }, []);
+    const frame = latestImgRef.current;
+    if (!canvas || !frame) return;
+    canvas.style.setProperty("--frame-w", String(Math.max(1, frame.width)));
+    canvas.style.setProperty("--frame-h", String(Math.max(1, frame.height)));
+    const zoom = paintStageCanvas(canvas, frame.img, zoomRef.current);
+    if (!zoom) return;
+    frameSizeRef.current = { width: frame.width, height: frame.height };
+    zoomRef.current = zoom;
+    if (!paintedRef.current) {
+      paintedRef.current = true;
+      setPhase("ready");
+      onFirstPaint?.();
+    }
+  }, [onFirstPaint]);
 
   const resetZoom = useCallback(() => {
     zoomRef.current = IDENTITY_ZOOM;
@@ -93,31 +104,32 @@ export function WebStage(props: WebStageProps) {
   }, [drawFrame]);
 
   const sendInput = useCallback(
-    (tabId: string, input: WebCdpInputEvent, report = true) => {
-      if (attachedTabRef.current !== tabId) return;
-      void sendCdpInput(tabId, input).catch((err) => {
+    (
+      tabId: string,
+      input: WebCdpInputEvent,
+      report = input.kind !== "mouse_move" && input.kind !== "wheel",
+    ) => {
+      if (attachedTabRef.current !== tabId) return Promise.resolve();
+      return sendCdpInput(tabId, input).catch((err) => {
         if (report && attachedTabRef.current === tabId) reportError(err);
       });
     },
     [attachedTabRef],
   );
 
-  const inputQueueRef = useRef<ReturnType<typeof createContinuousInputQueue> | null>(null);
-  if (!inputQueueRef.current) {
-    inputQueueRef.current = createContinuousInputQueue((tabId, input) => {
-      if (attachedTabRef.current !== tabId) return Promise.resolve();
-      return sendCdpInput(tabId, input).catch(() => undefined);
-    });
-  }
+  const inputQueue = useMemo(() => createContinuousInputQueue(sendInput), [sendInput]);
 
   const resetInteractionState = useCallback(() => {
     scopeSeqRef.current += 1;
+    paintedRef.current = false;
+    setPhase("empty");
     decodingRef.current = false;
     pendingFrameRef.current = null;
     latestImgRef.current = null;
     activeDragRef.current = null;
-    inputQueueRef.current?.clear();
+    inputQueue.clear();
     lastClickRef.current = null;
+    lastMoveAtRef.current = 0;
     lastTapAtRef.current = 0;
     zoomRef.current = IDENTITY_ZOOM;
     setZoomPercent(100);
@@ -128,10 +140,10 @@ export function WebStage(props: WebStageProps) {
       ime.blur();
     }
     clearStageCanvas(canvasRef.current);
-  }, []);
+  }, [inputQueue]);
 
   // 切换会话、Hub、目标页面或断线时立即清理旧画面、拖拽、缩放与输入法状态。
-  useEffect(() => {
+  useLayoutEffect(() => {
     resetInteractionState();
     return () => {
       scopeSeqRef.current += 1;
@@ -139,8 +151,9 @@ export function WebStage(props: WebStageProps) {
       pendingFrameRef.current = null;
       latestImgRef.current = null;
       activeDragRef.current = null;
+      inputQueue.clear();
     };
-  }, [scopeKey, resetInteractionState]);
+  }, [scopeKey, resetInteractionState, inputQueue]);
 
   // 单槽背压合并解码：同一时刻最多 1 个在途 decode，新到帧覆写待解码槽，解码完成立即上屏再继续消费最新帧。
   const pumpDecode = useCallback(() => {
@@ -159,14 +172,9 @@ export function WebStage(props: WebStageProps) {
       if (scopeSeqRef.current !== myScope) return;
       decodingRef.current = false;
       if (ok) {
-        latestImgRef.current = img;
-        frameSizeRef.current = { width: next.width, height: next.height };
-        const canvas = canvasRef.current;
-        if (canvas) {
-          canvas.style.setProperty("--frame-w", String(Math.max(1, next.width)));
-          canvas.style.setProperty("--frame-h", String(Math.max(1, next.height)));
-          drawFrame();
-        }
+        latestImgRef.current = { img, width: next.width, height: next.height };
+        if (canvasRef.current) drawFrame();
+        else setPhase("decoded");
       }
       if (pendingFrameRef.current) pumpDecode();
     };
@@ -184,7 +192,6 @@ export function WebStage(props: WebStageProps) {
   }, [drawFrame]);
 
   useEffect(() => {
-    if (!frameSinkRef) return;
     frameSinkRef.current = (frame) => {
       if (!frame) {
         resetInteractionState();
@@ -198,43 +205,21 @@ export function WebStage(props: WebStageProps) {
     };
   }, [frameSinkRef, pumpDecode, resetInteractionState]);
 
-  useEffect(() => {
-    if (frameSinkRef && !frameSrc) return;
-    if (!frameSrc) {
-      resetInteractionState();
-      return;
-    }
-    pendingFrameRef.current = { src: frameSrc, width: frameSize.width, height: frameSize.height };
-    pumpDecode();
-  }, [
-    frameSinkRef,
-    scopeKey,
-    frameSrc,
-    frameSize.width,
-    frameSize.height,
-    pumpDecode,
-    resetInteractionState,
-  ]);
-
   // 画布首次挂载或面板拖拽调宽时即时重绘最新解码帧，避免首帧竞态与拉伸发虚。
-  useEffect(() => {
+  useLayoutEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    if (latestImgRef.current) {
-      canvas.style.setProperty("--frame-w", String(Math.max(1, frameSizeRef.current.width)));
-      canvas.style.setProperty("--frame-h", String(Math.max(1, frameSizeRef.current.height)));
-      drawFrame();
-    }
+    drawFrame();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => drawFrame());
     ro.observe(canvas);
     return () => ro.disconnect();
-  }, [scopeKey, hasFrame, drawFrame]);
+  }, [scopeKey, hasImage, drawFrame]);
 
   // 非被动 60Hz rAF 合并滚轮 + 移动端双指缩放/平移/单指滚页与点击手势（依赖 hasFrame 而非帧内容，绝不丢帧）。
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas || !hasFrame) return;
     return bindStageGestures({
       canvas,
       attachedTabRef,
@@ -243,10 +228,10 @@ export function WebStage(props: WebStageProps) {
       lastTapAtRef,
       setZoomPercent,
       drawFrame,
-      pushWheel: (tabId, x, y, dx, dy) => inputQueueRef.current?.pushWheel(tabId, x, y, dx, dy),
+      pushWheel: inputQueue.pushWheel,
       sendInput,
     });
-  }, [scopeKey, attachedTabRef, hasFrame, drawFrame, sendInput]);
+  }, [scopeKey, attachedTabRef, hasFrame, drawFrame, sendInput, inputQueue]);
 
   const focusImeAt = (clientX: number, clientY: number) => {
     const ime = imeInputRef.current;
@@ -262,7 +247,7 @@ export function WebStage(props: WebStageProps) {
     mapStagePoint(el, x, y, frameSizeRef.current, zoomRef.current);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.pointerType === "touch") return;
+    if (e.pointerType === "touch" || !hasFrame) return;
     const id = attachedTabRef.current;
     if (!id) return;
     const pt = pointAt(e.currentTarget, e.clientX, e.clientY);
@@ -291,15 +276,20 @@ export function WebStage(props: WebStageProps) {
       button,
       mask,
       clickCount,
-      lastSentX: pt.x,
-      lastSentY: pt.y,
+      lastPoint: pt,
     };
     lastMoveAtRef.current = now;
-    sendInput(id, { kind: "mouse_down", x: pt.x, y: pt.y, button, click_count: clickCount });
+    inputQueue.enqueueBoundary(id, {
+      kind: "mouse_down",
+      x: pt.x,
+      y: pt.y,
+      button,
+      click_count: clickCount,
+    });
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.pointerType === "touch") return;
+    if (e.pointerType === "touch" || !hasFrame) return;
     const id = attachedTabRef.current;
     if (!id) return;
     const drag = activeDragRef.current;
@@ -313,16 +303,13 @@ export function WebStage(props: WebStageProps) {
     const pt = pointAt(e.currentTarget, e.clientX, e.clientY);
     if (!pt) return;
     lastMoveAtRef.current = now;
-    if (drag) {
-      drag.lastSentX = pt.x;
-      drag.lastSentY = pt.y;
-    }
+    if (drag) drag.lastPoint = pt;
     const buttons = drag ? e.buttons || drag.mask : 0;
-    inputQueueRef.current?.pushMove(id, pt.x, pt.y, buttons);
+    inputQueue.pushMove(id, pt.x, pt.y, buttons);
   };
 
   const finishPointerDrag = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.pointerType === "touch") return;
+    if (e.pointerType === "touch" || !hasFrame) return;
     const drag = activeDragRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
     activeDragRef.current = null;
@@ -335,12 +322,8 @@ export function WebStage(props: WebStageProps) {
     }
     const id = attachedTabRef.current;
     if (!id || drag.tabId !== id) return;
-    const pt = pointAt(e.currentTarget, e.clientX, e.clientY);
-    if (!pt) return;
-    if (pt.x !== drag.lastSentX || pt.y !== drag.lastSentY) {
-      sendInput(id, { kind: "mouse_move", x: pt.x, y: pt.y, buttons: drag.mask }, false);
-    }
-    sendInput(id, {
+    const pt = pointAt(e.currentTarget, e.clientX, e.clientY) ?? drag.lastPoint;
+    inputQueue.enqueueBoundary(id, {
       kind: "mouse_up",
       x: pt.x,
       y: pt.y,
@@ -359,20 +342,7 @@ export function WebStage(props: WebStageProps) {
         // 放行原生 paste 事件，由 handleImePaste 直接读取系统剪贴板并插入远程页面。
         return;
       }
-      if (lower === "c" && !e.altKey && !e.shiftKey) {
-        e.preventDefault();
-        copyAsyncText(
-          extractCdpSelection(id)
-            .then((text) => (attachedTabRef.current === id ? text : ""))
-            .catch((err) => {
-              if (attachedTabRef.current === id) reportError(err);
-              return "";
-            }),
-          "已复制选中内容",
-        );
-        return;
-      }
-      if (lower === "x" && !e.altKey && !e.shiftKey) {
+      if ((lower === "c" || lower === "x") && !e.altKey && !e.shiftKey) {
         e.preventDefault();
         const extracted = extractCdpSelection(id)
           .then((text) => (attachedTabRef.current === id ? text : ""))
@@ -380,9 +350,8 @@ export function WebStage(props: WebStageProps) {
             if (attachedTabRef.current === id) reportError(err);
             return "";
           });
-        copyAsyncText(extracted, "已剪切选中内容");
-        void extracted.then(() => {
-          if (attachedTabRef.current === id) {
+        void copyAsyncText(extracted, "已复制选中内容").then((copied) => {
+          if (lower === "x" && copied === true && attachedTabRef.current === id) {
             sendInput(id, { kind: "shortcut", key: "x", modifiers });
           }
         });
@@ -441,10 +410,10 @@ export function WebStage(props: WebStageProps) {
           onCompositionEnd={handleImeCompositionEnd}
           onPaste={handleImePaste}
         />
-        {hasFrame ? (
+        {hasImage ? (
           <canvas
             ref={canvasRef}
-            aria-label="浏览器实况"
+            aria-label={hasFrame ? "浏览器实况" : undefined}
             tabIndex={0}
             className={styles.cdpCanvas}
             onPointerDown={handlePointerDown}

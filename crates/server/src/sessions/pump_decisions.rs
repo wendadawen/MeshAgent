@@ -69,7 +69,7 @@ pub(super) async fn on_question(
     let ((rev, session), request) = {
         let mut state = live.inner.lock().await;
         let awaiting_parent =
-            has_team_router && state.dispatched && state.session.parent_id.is_some();
+            has_team_router && state.dispatched() && state.session.parent_id.is_some();
         let request = QuestionRequest {
             id: question_id,
             session_id: state.session.id.clone(),

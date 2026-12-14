@@ -42,7 +42,12 @@ describe("linkRouter", () => {
     const open = vi.spyOn(window, "open").mockImplementation(() => null);
     const dmg = "https://github.com/example/app/releases/download/v1/app.DMG?source=chat";
     const apk = "https://example.com/files/app.apk";
-    render(<Markdown text={`[Mac 安装包](${dmg}) [Android 安装包](${apk})`} onOpenLink={(url) => handleMarkdownLink("s1", url)} />);
+    render(
+      <Markdown
+        text={`[Mac 安装包](${dmg}) [Android 安装包](${apk})`}
+        onOpenLink={(url) => handleMarkdownLink("s1", url)}
+      />,
+    );
     fireEvent.click(screen.getByText("Mac 安装包"));
     fireEvent.click(screen.getByText("Android 安装包"));
     expect(open).toHaveBeenCalledWith(dmg, "_blank", "noopener,noreferrer");
@@ -53,12 +58,18 @@ describe("linkRouter", () => {
 
   it("远端 Hub 回环下载保留宿主机语义，同机 Mac 可交给系统浏览器", () => {
     const local = "http://127.0.0.1:8080/report.zip";
-    const hub = { hubId:"hub",name:"Hub",lanUrls:["ws://192.168.1.5:39771/ws"],relayUrl:null,networkMode:"lan_only" as const };
-    useMesh.setState({ hubId:"hub",hubs:[hub] });
+    const hub = {
+      hubId: "hub",
+      name: "Hub",
+      lanUrls: ["ws://192.168.1.5:39771/ws"],
+      relayUrl: null,
+      networkMode: "lan_only" as const,
+    };
+    useMesh.setState({ hubId: "hub", hubs: [hub] });
     expect(canOpenDownloadOnClient(local)).toBe(false);
     expect(canOpenDownloadOnClient("http://192.168.0.8/report.zip")).toBe(false);
     expect(canOpenDownloadOnClient("https://localhost.example.com/report.zip")).toBe(true);
-    useMesh.setState({ hubs:[{...hub,lanUrls:["ws://127.0.0.1:39771/ws"]}] });
+    useMesh.setState({ hubs: [{ ...hub, lanUrls: ["ws://127.0.0.1:39771/ws"] }] });
     expect(canOpenDownloadOnClient(local)).toBe(true);
   });
 
@@ -71,7 +82,9 @@ describe("linkRouter", () => {
       await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
       const sid = useMesh.getState().sessions[0]!.id;
       const url = "https://arxiv.org/abs/2501.00001";
-      render(<Markdown text={`[论文](${url})`} onOpenLink={(href) => handleMarkdownLink(sid, href)} />);
+      render(
+        <Markdown text={`[论文](${url})`} onOpenLink={(href) => handleMarkdownLink(sid, href)} />,
+      );
       fireEvent.click(screen.getByText("论文"));
 
       expect(external).toHaveBeenCalledWith(url);
@@ -93,7 +106,7 @@ describe("linkRouter", () => {
 
   it("阻断恶意 URL、危险协议与非同机 Hub 本地地址误开", () => {
     const open = vi.spyOn(window, "open").mockImplementation(() => null);
-    const copy = vi.spyOn(ui, "copyText").mockImplementation(() => undefined);
+    const copy = vi.spyOn(ui, "copyText").mockResolvedValue(true);
     const remoteHub = {
       hubId: "hub-r",
       name: "Remote",
@@ -149,7 +162,11 @@ describe("linkRouter", () => {
 
     useMesh.setState({ hubs: [{ ...remoteHub, lanUrls: ["ws://127.0.0.1:39771/ws"] }] });
     handleMarkdownLink("s1", "http://127.0.0.1:3000/dashboard");
-    expect(open).toHaveBeenCalledWith("http://127.0.0.1:3000/dashboard", "_blank", "noopener,noreferrer");
+    expect(open).toHaveBeenCalledWith(
+      "http://127.0.0.1:3000/dashboard",
+      "_blank",
+      "noopener,noreferrer",
+    );
   });
 
   it("真实 Markdown 渲染的 file:// 行号链接可直接点击打开并阻断 javascript: 协议", () => {
@@ -197,9 +214,9 @@ describe("linkRouter", () => {
     expect(normalizeRelativePath(["notes", ".", "sub", "..", "a.html"])).toBe("notes/a.html");
     expect(resolveRelativeWorkspacePath("../README.md", "notes/guide.md")).toBe("README.md");
     expect(resolveRelativeWorkspacePath("../../etc/passwd", "notes/guide.md")).toBeNull();
-    expect(
-      resolveRelativeWorkspacePath("./chart.png", "/Users/me/reports/c1/report.md"),
-    ).toBe("/Users/me/reports/c1/chart.png");
+    expect(resolveRelativeWorkspacePath("./chart.png", "/Users/me/reports/c1/report.md")).toBe(
+      "/Users/me/reports/c1/chart.png",
+    );
 
     handleMarkdownLink("s1", "file:///Users/me/reports/c1/summary_report.md");
     expect(useMesh.getState().fileOpenRequest).toMatchObject({
@@ -213,6 +230,48 @@ describe("linkRouter", () => {
       sessionId: "s1",
       path: "README.md",
       line: 42,
+    });
+  });
+
+  it("支持无扩展名白名单文件行号与含 %23/%3F 编码字符的文件路径直达预览", () => {
+    handleMarkdownLink("s1", "Makefile:42");
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({
+      sessionId: "s1",
+      path: "Makefile",
+      line: 42,
+      endLine: undefined,
+    });
+
+    handleMarkdownLink("s1", "Dockerfile:L10-L15");
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({
+      sessionId: "s1",
+      path: "Dockerfile",
+      line: 10,
+      endLine: 15,
+    });
+
+    handleMarkdownLink("s1", "LICENSE:3");
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({
+      sessionId: "s1",
+      path: "LICENSE",
+      line: 3,
+    });
+
+    // %23 与 %3F 解码后成为字面 # / ?，不得在相对路径解析时被二次 split(/[?#]/) 截断。
+    handleMarkdownLink("s1", "notes/C%23-guide.md#L10-L20");
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({
+      sessionId: "s1",
+      path: "notes/C#-guide.md",
+      line: 10,
+      endLine: 20,
+    });
+
+    handleMarkdownLink("s1", "docs/what%3F.md?raw=1#L5");
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({
+      sessionId: "s1",
+      path: "docs/what?.md",
+      line: 5,
+      endLine: undefined,
     });
   });
 });

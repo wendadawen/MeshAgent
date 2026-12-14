@@ -15,7 +15,7 @@ use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
 use crate::gateway::router;
 use crate::gateway::stream_sync::{
-    ChildSessionCache, catch_up_step, forward_latest_ephemeral, reject, send_frame, wait_revoked,
+    ChildSessionCache, catch_up_step, forward_ephemeral, reject, send_frame, wait_revoked,
 };
 
 /// 每次断线重连默认最大一次性补齐事件条数。
@@ -91,8 +91,8 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
         None
     };
 
-    let mut events = principal.as_ref().map(|_| state.sessions.subscribe());
-    let mut ephemeral = principal.as_ref().map(|_| state.ephemeral_tx.subscribe());
+    let events = principal.as_ref().map(|_| state.sessions.subscribe());
+    let ephemeral = principal.as_ref().map(|_| state.ephemeral_tx.subscribe());
     let (server_info, latest_seq, link) = if let Some(auth_principal) = principal.as_ref() {
         let seq = match state.store.latest_seq().await {
             Ok(seq) => seq,
@@ -136,30 +136,31 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     }
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    let mut shutdown_rx = state.shutdown_rx.clone();
     let (last_sent, catchup_until) = match (principal.is_some(), hello.since_seq) {
         (true, Some(since)) if since < latest_seq => (since, Some(latest_seq)),
         _ => (latest_seq, None),
     };
     let conn_id = uuid::Uuid::new_v4();
-    run_loop(
+    let conn = Connection {
         conn_id,
-        &channel,
-        &peer,
-        &state,
+        channel: &channel,
+        peer: &peer,
+        state: &state,
         principal,
-        &mut events,
-        &mut ephemeral,
+        cancel_rx,
+        inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS)),
+    };
+    run_loop(
+        conn,
+        events,
+        ephemeral,
         revocations,
-        &mut shutdown_rx,
-        &cancel_rx,
         last_sent,
         catchup_until,
     )
     .await;
     drop(unauth_permit);
     let _ = cancel_tx.send(true);
-    drop(cancel_rx);
     // 等全部附着请求退出后回收，避免并发提交把已断开连接的流重新插入。
     cancel_tx.closed().await;
     state.web_preview.detach_for_conn(conn_id).await;
@@ -205,25 +206,30 @@ async fn read_hello(channel: &dyn Channel) -> Result<HelloParts, ErrorPayload> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_loop(
+struct Connection<'a> {
     conn_id: uuid::Uuid,
-    channel: &Arc<dyn Channel>,
-    peer: &str,
-    state: &Arc<AppState>,
+    channel: &'a Arc<dyn Channel>,
+    peer: &'a str,
+    state: &'a Arc<AppState>,
     principal: Option<Principal>,
-    events: &mut Option<broadcast::Receiver<EventEnvelope>>,
-    ephemeral: &mut Option<broadcast::Receiver<EventEnvelope>>,
+    cancel_rx: watch::Receiver<bool>,
+    inflight: Arc<Semaphore>,
+}
+
+async fn run_loop(
+    conn: Connection<'_>,
+    mut events: Option<broadcast::Receiver<EventEnvelope>>,
+    mut ephemeral: Option<broadcast::Receiver<EventEnvelope>>,
     revocations: broadcast::Receiver<String>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-    cancel_rx: &watch::Receiver<bool>,
     mut last_sent: u64,
     mut catchup_until: Option<u64>,
 ) {
+    let (channel, state, peer, principal) = (conn.channel, conn.state, conn.peer, &conn.principal);
+    let mut shutdown_rx = state.shutdown_rx.clone();
+    let frames = state.web_preview.web_frames(conn.conn_id).await;
     // 补齐和实时阶段轮询同一个撤销监听器，避免切换阶段丢失滞后后的重新核验。
     let revoked = wait_revoked(&state.auth, principal.as_ref(), revocations);
     tokio::pin!(revoked);
-    let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS));
     let unauth_deadline = principal
         .is_none()
         .then(|| tokio::time::Instant::now() + UNAUTH_CONN_TTL);
@@ -310,8 +316,14 @@ async fn run_loop(
                         ClientFrame::Heartbeat { .. } => {}
                     }
                 }
-                if !handle_client(conn_id, channel, peer, state, principal.as_ref(), &inflight, cancel_rx, frame).await {
+                if !handle_client(&conn, frame).await {
                     break;
+                }
+            }
+            control = next_broadcast(&mut ephemeral) => {
+                match control {
+                    Err(broadcast::error::RecvError::Closed) => ephemeral = None,
+                    event => if !forward_ephemeral(channel.as_ref(), &frames, event).await { break; },
                 }
             }
             _ = async {}, if catching_up => {
@@ -321,7 +333,7 @@ async fn run_loop(
                     &mut child_cache,
                     last_sent,
                     revoked.as_mut(),
-                    shutdown_rx,
+                    &mut shutdown_rx,
                 )
                 .await;
                 if !alive {
@@ -332,9 +344,9 @@ async fn run_loop(
                     catchup_until = None;
                 }
             }
-            event = next_broadcast(events), if !catching_up => {
+            event = next_broadcast(&mut events), if !catching_up => {
                 match event {
-                    Some(Ok(envelope)) if envelope.seq > last_sent => {
+                    Ok(envelope) if envelope.seq > last_sent => {
                         let seq = envelope.seq;
                         if !child_cache.should_skip_for_link(state, &envelope).await
                             && !send_frame(channel.as_ref(), ServerFrame::Event { envelope }).await
@@ -343,7 +355,7 @@ async fn run_loop(
                         }
                         last_sent = seq;
                     }
-                    Some(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::debug!(skipped, "客户端事件通道滞后，转为数据库交错补齐");
                         match state.store.latest_seq().await {
                             Ok(latest) => catchup_until = Some(latest),
@@ -353,44 +365,27 @@ async fn run_loop(
                             }
                         }
                     }
-                    Some(Err(broadcast::error::RecvError::Closed)) => {
-                        *events = None;
+                    Err(broadcast::error::RecvError::Closed) => {
+                        events = None;
                     }
-                    Some(Ok(_)) | None => {}
+                    Ok(_) => {}
                 }
             }
-            live_frame = next_broadcast(ephemeral), if !catching_up => {
-                match live_frame {
-                    Some(Ok(envelope)) => {
-                        if !forward_latest_ephemeral(channel.as_ref(), state, conn_id, envelope, ephemeral).await {
-                            break;
-                        }
-                    }
-                    Some(Err(broadcast::error::RecvError::Closed)) => *ephemeral = None,
-                    _ => {}
-                }
+            envelope = frames.recv(), if !catching_up && principal.is_some() => {
+                if !send_frame(channel.as_ref(), ServerFrame::Event { envelope }).await { break; }
             }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_client(
-    conn_id: uuid::Uuid,
-    channel: &Arc<dyn Channel>,
-    peer: &str,
-    state: &Arc<AppState>,
-    principal: Option<&Principal>,
-    inflight: &Arc<Semaphore>,
-    cancel_rx: &watch::Receiver<bool>,
-    frame: ClientFrame,
-) -> bool {
+async fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
+    let channel = conn.channel;
     match frame {
         ClientFrame::Heartbeat { ts } => {
             send_frame(channel.as_ref(), ServerFrame::HeartbeatAck { ts }).await
         }
         ClientFrame::Request { id, command } => {
-            let Ok(permit) = Arc::clone(inflight).try_acquire_owned() else {
+            let Ok(permit) = Arc::clone(&conn.inflight).try_acquire_owned() else {
                 let result = RpcResult::Err(ErrorPayload::new(
                     ErrorCode::SessionBusy,
                     "在途并发请求过多，请稍后重试",
@@ -398,10 +393,11 @@ async fn handle_client(
                 return send_frame(channel.as_ref(), ServerFrame::Response { id, result }).await;
             };
             let channel = Arc::clone(channel);
-            let peer = peer.to_owned();
-            let state = Arc::clone(state);
-            let principal = principal.cloned();
-            let mut cancel = cancel_rx.clone();
+            let conn_id = conn.conn_id;
+            let peer = conn.peer.to_owned();
+            let state = Arc::clone(conn.state);
+            let principal = conn.principal.clone();
+            let mut cancel = conn.cancel_rx.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 tokio::select! {
@@ -446,9 +442,9 @@ async fn wait_unauth_deadline(deadline: Option<tokio::time::Instant>) {
 
 async fn next_broadcast<T: Clone>(
     rx: &mut Option<broadcast::Receiver<T>>,
-) -> Option<Result<T, broadcast::error::RecvError>> {
+) -> Result<T, broadcast::error::RecvError> {
     match rx.as_mut() {
-        Some(receiver) => Some(receiver.recv().await),
+        Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,
     }
 }

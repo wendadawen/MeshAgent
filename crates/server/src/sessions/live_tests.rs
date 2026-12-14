@@ -3,9 +3,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_protocol::{PermissionMode, ProviderKind, QueuedMessage, Session, SessionStatus};
+use mesh_protocol::{
+    Event, PermissionMode, ProviderKind, QueuedMessage, Session, SessionStatus, TurnKind,
+};
 
 use super::LiveSession;
+use crate::sessions::telemetry::ActiveTurn;
 
 fn sample_session() -> Session {
     Session {
@@ -115,6 +118,84 @@ async fn wake_while_busy_defers_auto_compact_rebuild_until_idle()
     ));
     assert_eq!(st.applied_auto_compact.as_deref(), Some("85%"));
     drop(st);
+    manager.shutdown_all().await;
+    let _ = tokio::fs::remove_dir_all(&root).await;
+    Ok(())
+}
+
+#[test]
+fn finish_turn_state_clears_stale_watermark_only_when_compaction_actually_happened() {
+    // (ok, interrupted, boundary_emitted, measured_post) -> (清空水位, 补发兜底边界)
+    let cases = [
+        ((true, false, false, false), (true, true)),
+        ((true, false, true, false), (true, false)),
+        ((true, false, true, true), (false, false)),
+        ((false, true, true, false), (true, false)),
+        ((false, false, true, false), (true, false)),
+        ((false, true, false, false), (false, false)),
+        ((false, false, false, false), (false, false)),
+    ];
+    for ((ok, interrupted, boundary, measured), (cleared, fallback)) in cases {
+        let mut session = sample_session();
+        session.status = SessionStatus::Running;
+        session.context_used = Some(900);
+        let live = LiveSession::new(session);
+        let mut state = live.inner.blocking_lock();
+        let turn = ActiveTurn::new("t".into(), TurnKind::Compact, &state.session, false, false);
+        state.current_turn = Some(turn);
+        if let Some(compact) = state.current_turn.as_mut().and_then(|t| t.compact.as_mut()) {
+            compact.boundary_emitted = boundary;
+            compact.measured_post = measured;
+        }
+        let finished = state
+            .finish_turn_state(ok, interrupted)
+            .expect("应有回合可收尾");
+        let case = (ok, interrupted, boundary, measured);
+        assert_eq!(finished.session.context_used.is_none(), cleared, "{case:?}");
+        assert_eq!(finished.emit_compact_boundary, fallback, "{case:?}");
+        assert!(state.current_turn.is_none(), "收尾后不得残留回合状态");
+    }
+}
+
+#[tokio::test]
+async fn dirty_driver_is_kept_by_prepare_and_retired_with_offline_snapshot_by_ensure()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::sessions::SessionManager;
+    use crate::storage::{SqliteStore, Store};
+    let root = std::env::temp_dir().join(format!("mesh-live-{}", uuid::Uuid::new_v4()));
+    tokio::fs::create_dir_all(&root).await?;
+    let store = Arc::new(SqliteStore::open_in_memory().await?);
+    let mut s = sample_session();
+    s.cwd = None;
+    store.save_session(&s).await?;
+    let mut reg = mesh_providers::ProviderRegistry::new();
+    reg.register(Arc::new(mesh_providers::MockDriver::new()));
+    let manager = SessionManager::new(store, Arc::new(reg), root.clone());
+    manager.wake_session(&s.id).await?;
+    let live = manager.live_for(&s.id).await?;
+    let gen_before = {
+        let mut st = live.inner.lock().await;
+        st.mcp_dirty = true;
+        st.driver_gen
+    };
+
+    // 预检只判断是否需要冷启动，绝不提前摘除旧驱动或吞掉离线快照。
+    assert!(live.prepare_cold_launch(&manager.engine).await?);
+    {
+        let st = live.inner.lock().await;
+        assert!(st.driver.is_some() && st.session.process_alive);
+        assert_eq!(st.driver_gen, gen_before);
+    }
+
+    let mut rx = manager.subscribe();
+    live.ensure_driver(&manager.engine).await?;
+    let mut offline_seen = false;
+    while let Ok(env) = rx.try_recv() {
+        offline_seen |=
+            matches!(&env.event, Event::SessionUpdated { session } if !session.process_alive);
+    }
+    assert!(offline_seen, "旧驱动退役必须持久化广播 process_alive=false");
+    assert!(live.inner.lock().await.driver_gen > gen_before);
     manager.shutdown_all().await;
     let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())

@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mesh_protocol::{
-    CollabTurn, CollabTurnStatus, ErrorCode, ErrorPayload, Event, ImageAttachment, Session,
-    SessionStatus, TurnKind,
+    CollabTurn, CollabTurnStatus, ContextResetKind, ErrorCode, ErrorPayload, Event,
+    ImageAttachment, Session, SessionStatus, TurnKind, TurnUsage,
 };
 use mesh_providers::{DriverSession, ProviderError, TurnInput};
 use uuid::Uuid;
@@ -16,8 +16,9 @@ use crate::sessions::collab::{
 };
 use crate::sessions::continuity;
 use crate::sessions::engine::{self, Engine, now_ms};
-use crate::sessions::live::{LiveSession, is_busy, provider_err};
+use crate::sessions::live::{FinishedTurn, LiveSession, is_busy, provider_err};
 use crate::sessions::records::title_from_message;
+use crate::sessions::telemetry::{ActiveTurn, context_boundary};
 
 /// 单轮启动各阶段耗时（毫秒），供 `send_message` 与回合启动诊断日志汇总。
 #[derive(Debug, Default, Clone, Copy)]
@@ -195,7 +196,7 @@ async fn complete_cold_chat_turn(
     let _action = live.action.lock().await;
     let (session_id, driver) = {
         let mut state = live.inner.lock().await;
-        if state.turn_id.as_deref() != Some(turn_id.as_str()) {
+        if state.turn_id() != Some(turn_id.as_str()) {
             // 冷启动打断时驱动可能尚未完成安装，补收回此后才就绪的过期配置。
             let dirty = state.mcp_dirty;
             drop(state);
@@ -204,7 +205,9 @@ async fn complete_cold_chat_turn(
             }
             return;
         }
-        state.cold_launching = false;
+        if let Some(turn) = state.current_turn.as_mut() {
+            turn.cold_launching = false;
+        }
         (state.session.id.clone(), state.driver.clone())
     };
     let outcome = match (ensure_res, driver) {
@@ -310,17 +313,8 @@ async fn rollback_reserved_turn(live: &LiveSession, prev_session: &Session, prev
     let mut state = live.inner.lock().await;
     state.session = prev_session.clone();
     state.advance_rev();
-    state.dispatched = false;
-    state.cold_launching = false;
-    state.turn_id = None;
-    state.turn_kind = None;
-    state.turn_model_label = None;
-    state.turn_provider = None;
-    state.turn_started_at = None;
-    state.wait_started_at = None;
-    state.wait_accumulated_ms = 0;
+    state.current_turn = None;
     state.hold_queue = prev_hold_queue;
-    state.compact_turn = None;
 }
 
 type ReservedTurn = (
@@ -368,21 +362,13 @@ async fn reserve_turn(
             .map(|c| c.turn_id)
             .unwrap_or_else(Uuid::new_v4)
             .to_string();
-        state.dispatched = collab.is_some();
-        state.cold_launching = !require_driver;
-        state.turn_id = Some(turn_id.clone());
-        state.turn_kind = Some(kind);
-        state.compact_turn =
-            (kind == TurnKind::Compact).then_some(crate::sessions::telemetry::CompactTurnState {
-                pre_used: prev_session.context_used,
-                measured_post: false,
-                boundary_emitted: false,
-            });
-        state.turn_model_label = Some(engine::format_model_label(&state.session));
-        state.turn_provider = Some(state.session.provider);
-        state.turn_started_at = Some(Instant::now());
-        state.wait_started_at = None;
-        state.wait_accumulated_ms = 0;
+        state.current_turn = Some(ActiveTurn::new(
+            turn_id.clone(),
+            kind,
+            &state.session,
+            collab.is_some(),
+            !require_driver,
+        ));
         if kind == TurnKind::Chat && collab.is_none() {
             state.hold_queue = false;
         }
@@ -510,6 +496,44 @@ async fn finish_launch(
     Err(LaunchError::Committed(provider_err(err)))
 }
 
+/// 回合终态参数（`TurnFinished` 事件载荷）。
+pub(super) struct TurnOutcome {
+    pub ok: bool,
+    pub interrupted: bool,
+    pub error: Option<ErrorPayload>,
+    pub usage: Option<TurnUsage>,
+}
+
+/// 回合收尾公共序列：落盘会话快照（压缩轮按需补边界）并广播 `TurnFinished`。
+/// 落盘与广播各自尝试、互不阻断，返回首个错误；调用方负责后续排队续跑。
+pub(super) async fn settle_turn(
+    engine: &Engine,
+    live: &LiveSession,
+    finished: &FinishedTurn,
+    outcome: TurnOutcome,
+    collab: Option<CollabFinish<'_>>,
+) -> Result<(), SessionError> {
+    let boundary = finished
+        .emit_compact_boundary
+        .then(|| context_boundary(ContextResetKind::Compact));
+    let saved = live
+        .persist_snapshot(engine, finished.rev, &finished.session, boundary)
+        .await;
+    let published = publish_turn_finished(
+        engine,
+        finished,
+        outcome.ok,
+        outcome.interrupted,
+        outcome.error,
+        outcome.usage,
+        collab,
+    )
+    .await;
+    saved?;
+    published?;
+    Ok(())
+}
+
 async fn fail_committed_launch(
     engine: &Engine,
     live: &LiveSession,
@@ -519,28 +543,18 @@ async fn fail_committed_launch(
     let Some(finished) = live.inner.lock().await.finish_turn_state(false, false) else {
         return;
     };
-    if let Err(err) = live
-        .persist_snapshot(engine, finished.rev, &finished.session, None)
-        .await
-    {
-        tracing::warn!("启动失败后保存会话状态出错：{err}");
-    }
     let collab_meta = collab.map(|c| CollabFinish {
         parent_id: c.parent_id.as_str(),
         force_handled: true,
         fallback_end_seq: c.start_seq,
     });
-    if let Err(err) = publish_turn_finished(
-        engine,
-        &finished,
-        false,
-        false,
-        Some(error),
-        None,
-        collab_meta,
-    )
-    .await
-    {
-        tracing::warn!("广播失败轮次结束事件出错：{err}");
+    let outcome = TurnOutcome {
+        ok: false,
+        interrupted: false,
+        error: Some(error),
+        usage: None,
+    };
+    if let Err(err) = settle_turn(engine, live, &finished, outcome, collab_meta).await {
+        tracing::warn!("启动失败后收尾回合出错：{err}");
     }
 }

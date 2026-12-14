@@ -122,39 +122,27 @@ describe("P1-D3: WebStage 单槽背压合并防连续帧冻结", () => {
 
     const stageRef = { current: null };
     const attachedTabRef = { current: "tab-1" };
-    const size = { width: 800, height: 600 };
-
-    const { rerender } = render(
+    const frameSinkRef: { current: webViewport.StageFrameSink | null } = { current: null };
+    const push = (id: string) =>
+      frameSinkRef.current?.({ src: `data:image/jpeg;base64,${id}`, width: 800, height: 600 });
+    const stage = (scopeKey: string) => (
       <WebStage
         stageRef={stageRef}
         attachedTabRef={attachedTabRef}
-        frameSrc="data:image/jpeg;base64,F1"
-        frameSize={size}
-        scopeKey="scope-a"
-      />,
+        frameSinkRef={frameSinkRef}
+        scopeKey={scopeKey}
+      />
     );
+    const { rerender } = render(stage("scope-a"));
+    act(() => push("F1"));
     expect(decodes).toHaveLength(1);
     expect(decodes[0]?.src).toBe("data:image/jpeg;base64,F1");
 
     // 解码期间连续到来 F2 与 F3，不启动并发 decode
-    rerender(
-      <WebStage
-        stageRef={stageRef}
-        attachedTabRef={attachedTabRef}
-        frameSrc="data:image/jpeg;base64,F2"
-        frameSize={size}
-        scopeKey="scope-a"
-      />,
-    );
-    rerender(
-      <WebStage
-        stageRef={stageRef}
-        attachedTabRef={attachedTabRef}
-        frameSrc="data:image/jpeg;base64,F3"
-        frameSize={size}
-        scopeKey="scope-a"
-      />,
-    );
+    act(() => {
+      push("F2");
+      push("F3");
+    });
     expect(decodes).toHaveLength(1);
 
     // F1 完成解码：先绘 F1，再立刻消费合并槽中的最新帧 F3（丢弃过时 F2）
@@ -167,15 +155,7 @@ describe("P1-D3: WebStage 单槽背压合并防连续帧冻结", () => {
     expect(decodes[1]?.src).toBe("data:image/jpeg;base64,F3");
 
     // 切标签后旧解码完成不再污染新画布
-    rerender(
-      <WebStage
-        stageRef={stageRef}
-        attachedTabRef={attachedTabRef}
-        frameSrc={null}
-        frameSize={size}
-        scopeKey="scope-b"
-      />,
-    );
+    rerender(stage("scope-b"));
     await act(async () => {
       decodes[1]!.gate.resolve();
       await Promise.resolve();

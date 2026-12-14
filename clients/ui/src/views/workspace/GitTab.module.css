@@ -293,44 +293,6 @@
   color: var(--color-text-3);
 }
 
-.diff {
-  margin: 0;
-  padding: 8px 0;
-  overflow-x: auto;
-  border-radius: var(--radius-md);
-  background: var(--color-surface-sub);
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  line-height: 1.5;
-  font-variant-ligatures: none;
-}
-
-.diffAdd {
-  min-width: max-content;
-  padding: 0 8px;
-  background: var(--color-ok-soft);
-  color: var(--color-ok);
-}
-
-.diffDel {
-  min-width: max-content;
-  padding: 0 8px;
-  background: var(--color-err-soft);
-  color: var(--color-err);
-}
-
-.diffHunk {
-  min-width: max-content;
-  padding: 0 8px;
-  color: var(--color-accent);
-}
-
-.diffCtx {
-  min-width: max-content;
-  padding: 0 8px;
-  color: var(--color-text-2);
-}
-
 .moreBar {
   display: flex;
   justify-content: center;

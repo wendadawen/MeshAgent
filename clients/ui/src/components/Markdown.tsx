@@ -42,37 +42,73 @@ const MarkdownCtx = createContext<MarkdownRuntime>({ streaming: false });
 const InPreCtx = createContext(false);
 const InLinkCtx = createContext(false);
 
-const BARE_FILE_EXT_RE =
+// 完整路径（含 `/`）或附带显式行号时允许的工作区文件扩展名。
+const PATH_FILE_EXT_RE =
   /\.(?:tsx?|jsx?|mjs|cjs|rs|py|go|java|kt|kts|swift|c|cc|cpp|h|hpp|css|scss|less|html?|vue|svelte|jsonc?|toml|ya?ml|mdx?|sh|bash|zsh|sql|xml|svg|csv|tsv|pdf|txt|lock|proto|gradle|ini|cfg|conf|env|dockerfile|makefile)$/i;
-const BARE_KNOWN_NAMES = new Set([
-  "Makefile",
-  "Dockerfile",
-  "Cargo.toml",
-  "Cargo.lock",
+// 无 `/` 且无行号时的安全扩展名：排除易与对象属性/方法/ccTLD 域名冲突的短后缀（.env/.json/.go/.lock/.h/.c/.rs/.sh/.ts/.js/.py 等）。
+const BARE_SAFE_EXT_RE =
+  /\.(?:tsx|jsx|mjs|cjs|java|kt|kts|swift|cpp|hpp|scss|less|vue|svelte|jsonc|toml|ya?ml|mdx?|bash|zsh|sql|xml|svg|csv|tsv|pdf|txt|proto|gradle|dockerfile|makefile)$/i;
+// 复合工程后缀（如 `vite.config.ts`、`FilesTab.module.css`、`index.d.ts`），与对象属性链天然无交集。
+const BARE_COMPOUND_EXT_RE =
+  /\.(?:config|conf|module|test|spec|d)\.(?:tsx?|jsx?|mjs|cjs|css|scss|json)$/i;
+// 无扩展名工作区常见根文件白名单（已剔除被扩展名规则覆盖的冗余项）。
+const BARE_KNOWN_NAMES = new Set(["Makefile", "Dockerfile", "LICENSE"]);
+// 使用歧义后缀（`.json`/`.lock`/`.html`）但高置信度属于项目根目录清单的文件名。
+const BARE_ROOT_MANIFESTS = new Set([
   "package.json",
+  "package-lock.json",
   "tsconfig.json",
-  "README.md",
-  "LICENSE",
+  "Cargo.lock",
+  "yarn.lock",
+  "poetry.lock",
+  "uv.lock",
+  "Gemfile.lock",
+  "flake.lock",
+  "composer.json",
+  "deno.json",
+  "biome.json",
+  "turbo.json",
+  "vercel.json",
+  "tauri.conf.json",
+  "index.html",
 ]);
-const INLINE_PATH_SUFFIX_RE = /(?::L?\d+(?::\d+|-L?\d+)?|#L?\d+(?:-L?\d+)?)$/i;
+const COLON_LINE_SRC = ":L?\\d+(?::\\d+|-L?\\d+)?";
+const LINE_SUFFIX_RE = new RegExp(`(?:${COLON_LINE_SRC}|#L?\\d+(?:-L?\\d+)?)$`, "i");
 
-/** 识别行内反引号中的工作区文件路径（可选行号/范围），严格排除命令行、版本号与常见方法调用。 */
+function hasValidFileStem(seg: string): boolean {
+  const dot = seg.lastIndexOf(".");
+  if (dot <= 0) return false;
+  return /[\p{L}\p{N}_]/u.test(seg.slice(0, dot));
+}
+
+/** 识别行内反引号中的工作区文件路径（可选行号/范围），严格排除命令行、版本号、纯后缀、对象属性与常见域名。 */
 export function looksLikeWorkspaceFileRef(raw: string): boolean {
   const text = raw.trim();
   if (text.length < 3 || text.length > 260) return false;
-  if (/[\s\u0000-\u001f\u007f<>|`"'?*\\]/.test(text)) return false;
+  if (/[\s\u0000-\u001f\u007f<>|`"'?*\\()[\]{};,=@]/.test(text)) return false;
   if (/^(?:https?:|mailto:|tel:|javascript:|vbscript:|data:|blob:|[-$@#~])/.test(text)) {
     return false;
   }
-  if (text.includes("://") || text.includes("..")) return false;
-  const base = text.replace(INLINE_PATH_SUFFIX_RE, "");
-  if (!base || base.endsWith("/") || /^v?\d+(?:\.\d+)+$/i.test(base)) return false;
+  if (text.includes("://") || text.includes("..") || text.includes("//")) return false;
+  const base = text.replace(LINE_SUFFIX_RE, "");
+  const hasLineSuffix = base !== text;
+  if (!base || base.endsWith("/") || base.includes("#") || /^v?\d+(?:\.\d+)+$/i.test(base)) {
+    return false;
+  }
+  // 仅允许 Windows 盘符（`C:/...`）与末尾行号处存在 `:`，拒绝 `std::fs` / `foo:bar.ts` / 多段冒号。
+  const colonChecked = /^[a-zA-Z]:\//.test(base) ? base.slice(2) : base;
+  if (colonChecked.includes(":")) return false;
+
   if (base.includes("/")) {
     const seg = base.split("/").pop() ?? "";
     if (!seg || seg === ".") return false;
-    return BARE_FILE_EXT_RE.test(seg) || BARE_KNOWN_NAMES.has(seg);
+    return BARE_KNOWN_NAMES.has(seg) || (hasValidFileStem(seg) && PATH_FILE_EXT_RE.test(seg));
   }
-  return BARE_FILE_EXT_RE.test(base) || BARE_KNOWN_NAMES.has(base);
+
+  if (BARE_KNOWN_NAMES.has(base) || BARE_ROOT_MANIFESTS.has(base)) return true;
+  if (!hasValidFileStem(base)) return false;
+  if (hasLineSuffix) return PATH_FILE_EXT_RE.test(base);
+  return BARE_SAFE_EXT_RE.test(base) || BARE_COMPOUND_EXT_RE.test(base);
 }
 
 function textOf(node: HastNode | undefined): string {
@@ -128,10 +164,19 @@ const LOCAL_FILE_URI_RE = /^file:\/\/(?:localhost)?\//i;
 const HAS_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const LOCAL_HREF_PREFIX = "file://mesh-local/";
 const LOCAL_HREF_PREFIX_RE = /^file:\/\/mesh-local\//i;
-const LOCAL_HREF_RE = /^(?:[a-zA-Z]:[\\/]|[^:/?#]+:\d+(?::\d+)?$)/;
+const LOCAL_HREF_RE = new RegExp(`^(?:[a-zA-Z]:[\\\\/]|[^:/?#]+${COLON_LINE_SRC}$)`, "i");
 
 function stripControlAndTrim(value: string): string {
   return value.replace(CONTROL_CHAR_RE, "").trim();
+}
+
+function isProtectedLocalHref(value: string): boolean {
+  return (
+    Boolean(value) &&
+    !UNSAFE_HREF_RE.test(value) &&
+    !SAFE_EXTERNAL_SCHEME_RE.test(value) &&
+    LOCAL_HREF_RE.test(value)
+  );
 }
 
 /** 校验并还原安全链接目标：受保护本地前缀必须严格符合本地路径格式，其余外链仅放行白名单协议或无协议相对路径。 */
@@ -141,12 +186,11 @@ export function resolveSafeHref(rawHref: string | undefined): string | null {
   if (!raw) return null;
   if (LOCAL_HREF_PREFIX_RE.test(raw)) {
     const local = stripControlAndTrim(raw.replace(LOCAL_HREF_PREFIX_RE, ""));
-    if (!local || UNSAFE_HREF_RE.test(local) || !LOCAL_HREF_RE.test(local)) return null;
-    return local;
+    return isProtectedLocalHref(local) ? local : null;
   }
   if (UNSAFE_HREF_RE.test(raw)) return null;
-  if (LOCAL_HREF_RE.test(raw) || LOCAL_FILE_URI_RE.test(raw)) return raw;
   if (SAFE_EXTERNAL_SCHEME_RE.test(raw)) return raw;
+  if (LOCAL_HREF_RE.test(raw) || LOCAL_FILE_URI_RE.test(raw)) return raw;
   if (!HAS_SCHEME_RE.test(raw) && !raw.startsWith("//")) return raw;
   return null;
 }
@@ -159,7 +203,7 @@ function rehypeProtectLocalLinks() {
         const href = node.properties?.href;
         if (typeof href === "string") {
           const trimmed = stripControlAndTrim(href);
-          if (trimmed && !UNSAFE_HREF_RE.test(trimmed) && LOCAL_HREF_RE.test(trimmed)) {
+          if (isProtectedLocalHref(trimmed)) {
             node.properties = { ...node.properties, href: `${LOCAL_HREF_PREFIX}${trimmed}` };
           }
         }
@@ -178,11 +222,9 @@ function safeUrlTransform(url: string): string {
   if (!cleaned || UNSAFE_HREF_RE.test(cleaned)) return "";
   if (LOCAL_HREF_PREFIX_RE.test(cleaned)) {
     const local = stripControlAndTrim(cleaned.replace(LOCAL_HREF_PREFIX_RE, ""));
-    return local && !UNSAFE_HREF_RE.test(local) && LOCAL_HREF_RE.test(local)
-      ? `${LOCAL_HREF_PREFIX}${local}`
-      : "";
+    return isProtectedLocalHref(local) ? `${LOCAL_HREF_PREFIX}${local}` : "";
   }
-  if (LOCAL_FILE_URI_RE.test(cleaned) || LOCAL_HREF_RE.test(cleaned)) {
+  if (LOCAL_FILE_URI_RE.test(cleaned) || isProtectedLocalHref(cleaned)) {
     return cleaned;
   }
   return defaultUrlTransform(cleaned);

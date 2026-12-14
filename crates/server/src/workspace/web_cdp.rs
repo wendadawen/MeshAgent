@@ -113,6 +113,43 @@ fn mouse_button_mask(button: &str) -> u8 {
     }
 }
 
+/// 只合并相邻且同类的连续输入，按键、按下、释放等离散事件都是顺序边界。
+pub(super) fn merge_input(current: &mut WebCdpInputEvent, next: &WebCdpInputEvent) -> bool {
+    use WebCdpInputEvent::{MouseMove, Wheel};
+    match (current, next) {
+        (
+            Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            },
+            Wheel {
+                x: nx,
+                y: ny,
+                delta_x: dx,
+                delta_y: dy,
+            },
+        ) => {
+            (*x, *y) = (*nx, *ny);
+            *delta_x = delta_x.saturating_add(*dx);
+            *delta_y = delta_y.saturating_add(*dy);
+        }
+        (
+            MouseMove { x, y, buttons },
+            MouseMove {
+                x: nx,
+                y: ny,
+                buttons: b,
+            },
+        ) if buttons == b => {
+            (*x, *y) = (*nx, *ny);
+        }
+        _ => return false,
+    }
+    true
+}
+
 pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Value)> {
     match ev {
         WebCdpInputEvent::Click { x, y, button } => {

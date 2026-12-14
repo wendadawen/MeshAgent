@@ -345,6 +345,7 @@ describe("UI state 核心缺陷回归", () => {
     ingest([
       env(5, "s1", { type: "context_updated", used: 333, limit: 2000 }),
       env(15, "s1", { type: "context_updated", used: 777, limit: 4000 }),
+      env(16, "s1", { type: "context_updated", used: 0, limit: 0, measured: false }),
     ]);
     detailD.resolve({
       type: "session_detail",
@@ -359,6 +360,11 @@ describe("UI state 核心缺陷回归", () => {
     expect(useMesh.getState().sessions.find((x) => x.id === "s1")).toMatchObject({
       context_used: 777,
       context_limit: 4000,
+    });
+    ingest([env(17, "s1", { type: "context_updated", used: 1, limit: 9000, measured: false })]);
+    expect(useMesh.getState().sessions.find((x) => x.id === "s1")).toMatchObject({
+      context_used: 777,
+      context_limit: 9000,
     });
 
     await setModel("s1", "haiku", null, false, false);

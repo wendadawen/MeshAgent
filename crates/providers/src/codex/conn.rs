@@ -20,10 +20,10 @@ use crate::codex::stream::CodexTurnStream;
 use crate::codex::usage::CodexUsageTracker;
 use crate::process::utf8_path;
 use crate::session_kit::{
-    ConnSlot, LiveProcess, PendingMap, TurnFlags, log_process_exit, publish_external_id,
+    ConnClosed, ConnSlot, LiveProcess, PendingMap, TurnFlags, emit_turn_finished, on_conn_closed,
+    publish_external_id,
 };
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
-use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, ProviderError};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -94,30 +94,22 @@ impl CodexState {
 
         let (args, extra_env) = build_codex_launch(&self.mcp_servers, self.auto_compact_tokens);
         let cwd_text = utf8_path(&self.cwd)?;
-        let (channel, raw_rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &extra_env)?;
-        let (rpc, inbound_rx) = JsonRpcClient::new(channel, raw_rx);
-        let rpc = Arc::new(rpc);
-
-        let state_loop = Arc::clone(self);
-        let rpc_loop = Arc::clone(&rpc);
-        tokio::spawn(async move {
-            pump_inbound(state_loop, rpc_loop, inbound_rx).await;
+        let init_params = json!({
+            "clientInfo": { "name": "meshagent", "version": env!("CARGO_PKG_VERSION") },
+            "capabilities": {}
         });
-
-        let init_res = rpc
-            .call(
-                "initialize",
-                json!({
-                    "clientInfo": { "name": "meshagent", "version": env!("CARGO_PKG_VERSION") },
-                    "capabilities": {}
-                }),
-                Some(INIT_TIMEOUT),
-            )
-            .await;
-        if let Err(err) = init_res {
-            rpc.shutdown().await;
-            return Err(err);
-        }
+        let (rpc, _) = JsonRpcClient::launch_with_init(
+            &self.bin,
+            &args,
+            &self.cwd,
+            &extra_env,
+            init_params,
+            INIT_TIMEOUT,
+            |rpc, inbound_rx| {
+                tokio::spawn(pump_inbound(Arc::clone(self), rpc, inbound_rx));
+            },
+        )
+        .await?;
         let _ = rpc.notify("initialized", json!({})).await;
 
         let model = self.model.lock().await.clone();
@@ -173,12 +165,7 @@ impl CodexState {
         self.turn_stream.lock().await.reset();
         let usage = self.usage_tracker.lock().await.finish_turn();
         self.cancel_pending_requests().await;
-        let _ = self.events.send(DriverEvent::TurnFinished {
-            ok: ok && !cancelled,
-            interrupted: interrupted || cancelled,
-            error: error.filter(|_| !cancelled),
-            usage,
-        });
+        emit_turn_finished(&self.events, cancelled, ok, interrupted, error, usage);
     }
 
     pub(super) async fn cancel_pending_requests(&self) {
@@ -422,25 +409,22 @@ async fn pump_inbound(
                 let _ = ack.send(());
             }
             RpcInbound::Closed { stderr } => {
-                let turn_gen = state.flags.current();
-                if !state.conn.clear_if(|cur| Arc::ptr_eq(&cur.rpc, &rpc)).await {
-                    break;
-                }
-                let stderr = log_process_exit(
-                    "Codex",
-                    &stderr,
-                    &state.mcp_servers,
-                    state.flags.is_stopped(),
-                );
-                if let Some(turn_gen) = turn_gen {
-                    let cancelled = state.flags.is_cancelled();
-                    let error =
-                        (!cancelled).then(|| ErrorPayload::new(ErrorCode::AgentExited, stderr));
-                    state.finish_turn(turn_gen, false, cancelled, error).await;
-                }
-                let _ = state
-                    .events
-                    .send(DriverEvent::ProcessStateChanged { alive: false });
+                let closed = ConnClosed {
+                    driver: "Codex",
+                    stderr: &stderr,
+                    mcp_servers: &state.mcp_servers,
+                    flags: &state.flags,
+                    events: &state.events,
+                };
+                on_conn_closed(
+                    &state.conn,
+                    |cur| Arc::ptr_eq(&cur.rpc, &rpc),
+                    closed,
+                    |turn_gen, interrupted, error| {
+                        state.finish_turn(turn_gen, false, interrupted, error)
+                    },
+                )
+                .await;
                 break;
             }
         }

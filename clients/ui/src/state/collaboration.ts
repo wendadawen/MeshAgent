@@ -16,7 +16,7 @@ export interface CollabTurnEventsState {
   stale?: boolean;
 }
 
-export type ChildState = "waiting" | "running" | "error" | "interrupted" | "done";
+export type ChildState = "waiting" | "running" | "preparing" | "error" | "interrupted" | "done";
 
 export const EMPTY_COLLAB: CollabChild[] = [];
 export const EMPTY_TURN_EVENTS: EventEnvelope[] = [];
@@ -39,6 +39,8 @@ export function childState(child: CollabChild): ChildState {
   if (active && (child.status === "running" || child.turns.some((t) => t.status === "running"))) {
     return "running";
   }
+  // 已创建但还没有轮次：留在活跃区，不显示成已完成。
+  if (active && child.turns.length === 0 && child.status !== "error") return "preparing";
   const last = child.turns.at(-1);
   if (child.status === "error" || last?.status === "error") return "error";
   if (last?.status === "interrupted") return "interrupted";
@@ -91,12 +93,19 @@ export function mergeCollabSnapshot(
       ...(prev?.turns.filter((t) => !incomingIds.has(t.turn_id)) ?? []),
     ]);
     const active = !child.archived;
-    const status =
-      active && turns.some((t) => t.status === "running")
+    const running = turns.some((t) => t.status === "running");
+    // 轮次都已终态时，迟到快照里残留的 running 按实时事件的终态规则收成 idle / error。
+    const status = !active
+      ? child.status
+      : running
         ? child.status === "waiting_approval"
           ? "waiting_approval"
           : "running"
-        : child.status;
+        : child.status === "running" && turns.length > 0
+          ? turns.at(-1)?.status === "error"
+            ? "error"
+            : "idle"
+          : child.status;
     return { ...child, status, turns };
   });
   if (prevList) {
@@ -169,15 +178,15 @@ export function applyCollabTurnUpdated(
   if (state.hubId) {
     const key = collabTurnKey(state.hubId, parentId, childId, turnId);
     const cached = collabTurnEvents[key];
+    const approvalShift = (child.status === "waiting_approval") !== (status === "waiting_approval");
     if (
       cached &&
       (cached.loaded || cached.loading) &&
-      (prevTurn?.status !== merged.status || prevTurn?.end_seq !== merged.end_seq)
+      (prevTurn?.status !== merged.status ||
+        prevTurn?.end_seq !== merged.end_seq ||
+        (merged.status === "running" && approvalShift))
     ) {
-      collabTurnEvents = {
-        ...collabTurnEvents,
-        [key]: { ...cached, loaded: false, ...(cached.loading ? { stale: true } : {}) },
-      };
+      collabTurnEvents = { ...collabTurnEvents, [key]: staleTurnCache(cached) };
     }
   }
   return {
@@ -187,33 +196,106 @@ export function applyCollabTurnUpdated(
   };
 }
 
-/** 收到 `session_updated` 时增量同步子会话元数据，不发起额外拉取。 */
+function staleTurnCache(cached: CollabTurnEventsState): CollabTurnEventsState {
+  return { ...cached, loaded: false, ...(cached.loading ? { stale: true } : {}) };
+}
+
+/** 作废仍在运行的轮次明细，让展开中的审批卡随下一次渲染重拉。 */
+function dropRunningTurnCache(
+  events: Record<string, CollabTurnEventsState>,
+  hubId: string | null,
+  parentId: string,
+  child: CollabChild,
+): Record<string, CollabTurnEventsState> {
+  if (!hubId) return events;
+  let next = events;
+  for (const turn of child.turns) {
+    if (turn.status !== "running") continue;
+    const key = collabTurnKey(hubId, parentId, child.child_id, turn.turn_id);
+    const cached = next[key];
+    if (!cached || (!cached.loaded && !cached.loading)) continue;
+    if (next === events) next = { ...events };
+    next[key] = staleTurnCache(cached);
+  }
+  return next;
+}
+
+export function dropRunningCollabDetails(
+  collabs: Record<string, CollabChild[]>,
+  events: Record<string, CollabTurnEventsState>,
+  hubId: string | null,
+  childId: string,
+): Record<string, CollabTurnEventsState> {
+  let next = events;
+  for (const [parentId, list] of Object.entries(collabs)) {
+    const child = list.find((c) => c.child_id === childId);
+    if (child) next = dropRunningTurnCache(next, hubId, parentId, child);
+  }
+  return next;
+}
+
+/** 快照合并后，子项跨过待审批边界时作废其运行中轮次的明细缓存。 */
+export function commitCollabSnapshot(
+  hubId: string | null,
+  prevList: readonly CollabChild[] | undefined,
+  incoming: readonly CollabChild[],
+  events: Record<string, CollabTurnEventsState>,
+): { collab: CollabChild[]; collabTurnEvents: Record<string, CollabTurnEventsState> } {
+  const collab = mergeCollabSnapshot(prevList, incoming);
+  if (!hubId || !prevList) return { collab, collabTurnEvents: events };
+  const prevStatus = new Map(prevList.map((c) => [c.child_id, c.status]));
+  let collabTurnEvents = events;
+  for (const child of collab) {
+    const before = prevStatus.get(child.child_id);
+    if (
+      before === undefined ||
+      (before === "waiting_approval") === (child.status === "waiting_approval")
+    ) {
+      continue;
+    }
+    const parentId = child.turns[0]?.parent_id;
+    if (!parentId) continue;
+    collabTurnEvents = dropRunningTurnCache(collabTurnEvents, hubId, parentId, child);
+  }
+  return { collab, collabTurnEvents };
+}
+
+/** 收到 `session_updated` 时增量同步子会话元数据；进出待审批时作废运行中轮次明细。 */
 export function patchCollabOnSessionUpdated(
   collabs: Record<string, CollabChild[]>,
   timelines: Record<string, { loaded: boolean }>,
   session: Session,
-): Record<string, CollabChild[]> {
+  hubId: string | null = null,
+  collabTurnEvents: Record<string, CollabTurnEventsState> = {},
+): {
+  collabs: Record<string, CollabChild[]>;
+  collabTurnEvents: Record<string, CollabTurnEventsState>;
+} {
+  const same = { collabs, collabTurnEvents };
   const pid = session.parent_id;
-  if (!pid) return collabs;
+  if (!pid) return same;
   const list = collabs[pid];
-  if (!list && !timelines[pid]?.loaded) return collabs;
+  if (!list && !timelines[pid]?.loaded) return same;
   const base = list ?? [];
   const idx = base.findIndex((c) => c.child_id === session.id);
   if (idx === -1) {
     return {
-      ...collabs,
-      [pid]: [
-        ...base,
-        {
-          child_id: session.id,
-          title: session.title,
-          provider: session.provider,
-          model: session.model,
-          status: session.status,
-          archived: session.archived,
-          turns: [],
-        },
-      ],
+      collabs: {
+        ...collabs,
+        [pid]: [
+          ...base,
+          {
+            child_id: session.id,
+            title: session.title,
+            provider: session.provider,
+            model: session.model,
+            status: session.status,
+            archived: session.archived,
+            turns: [],
+          },
+        ],
+      },
+      collabTurnEvents,
     };
   }
   const cur = base[idx]!;
@@ -224,22 +306,22 @@ export function patchCollabOnSessionUpdated(
     cur.status === session.status &&
     cur.archived === session.archived
   ) {
-    return collabs;
+    return same;
   }
+  const nextChild: CollabChild = {
+    ...cur,
+    title: session.title,
+    provider: session.provider,
+    model: session.model,
+    status: session.status,
+    archived: session.archived,
+  };
+  const crossed = (cur.status === "waiting_approval") !== (session.status === "waiting_approval");
   return {
-    ...collabs,
-    [pid]: base.map((c, i) =>
-      i === idx
-        ? {
-            ...cur,
-            title: session.title,
-            provider: session.provider,
-            model: session.model,
-            status: session.status,
-            archived: session.archived,
-          }
-        : c,
-    ),
+    collabs: { ...collabs, [pid]: base.map((c, i) => (i === idx ? nextChild : c)) },
+    collabTurnEvents: crossed
+      ? dropRunningTurnCache(collabTurnEvents, hubId, pid, nextChild)
+      : collabTurnEvents,
   };
 }
 
@@ -255,7 +337,7 @@ export function isCollabChild(
 }
 
 export function summarizeCollab(children: readonly CollabChild[]) {
-  const counts = { waiting: 0, running: 0, error: 0, interrupted: 0, done: 0 };
+  const counts = { waiting: 0, running: 0, preparing: 0, error: 0, interrupted: 0, done: 0 };
   for (const c of children) {
     counts[childState(c)] += 1;
   }
@@ -269,9 +351,10 @@ export function summarizeCollab(children: readonly CollabChild[]) {
 const CHILD_STATE_PRIORITY: Record<ChildState, number> = {
   waiting: 0,
   running: 1,
-  error: 2,
-  interrupted: 3,
-  done: 4,
+  preparing: 2,
+  error: 3,
+  interrupted: 4,
+  done: 5,
 };
 
 export function childLastActivityAt(child: CollabChild): number {
@@ -283,15 +366,11 @@ export function childLastActivityAt(child: CollabChild): number {
   return latest;
 }
 
-/** 单个子协作是否已完全终态且全部轮次均已由父会话回执处理（或已归档）。 */
+/** 单个子协作是否已完全终态且全部轮次均已回执（或已归档）。未开始的新子会话不算已结清。 */
 export function isChildSettledAndHandled(child: CollabChild): boolean {
-  return (
-    child.archived ||
-    (!isStatusBusy(child.status) &&
-      (child.turns.length > 0
-        ? child.turns.every((t) => t.status !== "running" && t.handled_at !== null)
-        : child.status !== "error"))
-  );
+  if (child.archived) return true;
+  if (isStatusBusy(child.status) || child.turns.length === 0) return false;
+  return child.turns.every((t) => t.status !== "running" && t.handled_at !== null);
 }
 
 /** 将子协作拆分为「当前待关注批次」与「已结清历史」，并按关注优先级与最近活跃时间倒序排列。 */
@@ -372,12 +451,18 @@ export async function refreshCollabIfDirty(parentId: string, expectedEpoch?: num
     )
       return;
     if (reply.type !== "session_detail" || reply.session.parent_id !== null) return;
-    useMesh.setState((s) => ({
-      collabs: {
-        ...s.collabs,
-        [parentId]: mergeCollabSnapshot(s.collabs[parentId], reply.collab ?? []),
-      },
-    }));
+    useMesh.setState((s) => {
+      const next = commitCollabSnapshot(
+        s.hubId,
+        s.collabs[parentId],
+        reply.collab ?? [],
+        s.collabTurnEvents,
+      );
+      return {
+        collabs: { ...s.collabs, [parentId]: next.collab },
+        collabTurnEvents: next.collabTurnEvents,
+      };
+    });
   } catch {
     if (
       isHubEpoch(epoch) &&

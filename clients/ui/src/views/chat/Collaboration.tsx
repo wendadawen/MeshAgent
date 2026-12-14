@@ -36,6 +36,7 @@ const STATE_VIEW: Record<
   ChildState | CollabTurnStatus,
   [string, "active" | "ok" | "error" | "warn"]
 > = {
+  preparing: ["准备中", "active"],
   running: ["进行中", "active"],
   waiting: ["待处理", "warn"],
   done: ["已完成", "ok"],
@@ -113,6 +114,9 @@ export function Collaboration({ session }: { session: Session }) {
           <span className={styles.counts}>
             {stats.waiting > 0 ? (
               <span className={styles.warn}>· 待处理 {stats.waiting}</span>
+            ) : null}
+            {stats.preparing > 0 ? (
+              <span className={styles.muted}>· 准备中 {stats.preparing}</span>
             ) : null}
             {stats.running > 0 ? (
               <span className={styles.active}>· 进行中 {stats.running}</span>

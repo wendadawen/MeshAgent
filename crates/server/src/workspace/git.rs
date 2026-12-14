@@ -93,20 +93,42 @@ pub(super) fn parse_repo_root_output(stdout: &str) -> Option<PathBuf> {
     (inside == "true" && !root.is_empty()).then(|| PathBuf::from(root))
 }
 
-/// 统一探测目录所在 Git 工作区根目录（单次 `rev-parse`，非工作树返回 `Ok(None)`）。
-pub(super) async fn resolve_repo_root(dir: &Path) -> Result<Option<PathBuf>, WorkspaceError> {
+/// 沿祖先目录快检 `.git` 标记（兼容普通仓库、worktree 与 submodule），非 Git 目录免派生子进程。
+fn has_git_marker(dir: &Path) -> bool {
+    dir.ancestors()
+        .any(|ancestor| std::fs::symlink_metadata(ancestor.join(".git")).is_ok())
+}
+
+/// 按指定超时探测目录所在 Git 工作区根目录（单次 `rev-parse`，非工作树返回 `Ok(None)`）。
+pub(super) async fn resolve_repo_root_with_timeout(
+    dir: &Path,
+    timeout: Duration,
+) -> Result<Option<PathBuf>, WorkspaceError> {
     if !dir.is_dir() {
         return Ok(None);
     }
-    let out = run_git(
+    let probe = tokio::fs::canonicalize(dir)
+        .await
+        .unwrap_or_else(|_| dir.to_path_buf());
+    if !has_git_marker(&probe) {
+        return Ok(None);
+    }
+    let out = run_git_io(
         dir,
         &["rev-parse", "--is-inside-work-tree", "--show-toplevel"],
+        None,
+        timeout,
     )
     .await?;
     if !out.ok {
         return Ok(None);
     }
     Ok(parse_repo_root_output(&out.stdout))
+}
+
+/// 统一探测目录所在 Git 工作区根目录（单次 `rev-parse`，非工作树返回 `Ok(None)`）。
+pub(super) async fn resolve_repo_root(dir: &Path) -> Result<Option<PathBuf>, WorkspaceError> {
+    resolve_repo_root_with_timeout(dir, GIT_TIMEOUT).await
 }
 
 pub(super) async fn run_git_stdout(dir: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
@@ -171,6 +193,7 @@ pub(super) async fn run_git_io(
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "")
         .env("GCM_INTERACTIVE", "never")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
         } else {
@@ -248,3 +271,38 @@ async fn run_git(dir: &Path, args: &[&str]) -> Result<GitOut, WorkspaceError> {
 #[cfg(test)]
 #[path = "git_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fast_probe_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fast_git_marker_handles_non_git_and_gitfile_submodule() -> Result<(), WorkspaceError> {
+        let base = std::env::temp_dir().join(format!("mesh-git-probe-{}", uuid::Uuid::new_v4()));
+        let non_git = base.join("plain/nested");
+        let submod_src = base.join("submod/src");
+        tokio::fs::create_dir_all(&non_git)
+            .await
+            .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+        tokio::fs::create_dir_all(&submod_src)
+            .await
+            .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+        // 模拟 worktree / submodule 的 `.git` 指针文件
+        tokio::fs::write(base.join("submod/.git"), "gitdir: ../.git/modules/submod\n")
+            .await
+            .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+
+        if !has_git_marker(&std::env::temp_dir()) {
+            assert!(!has_git_marker(&non_git));
+        }
+        assert!(has_git_marker(&base.join("submod")));
+        assert!(has_git_marker(&submod_src));
+        assert_eq!(
+            resolve_repo_root_with_timeout(&non_git, Duration::from_secs(5)).await?,
+            None
+        );
+
+        let _ = tokio::fs::remove_dir_all(&base).await;
+        Ok(())
+    }
+}

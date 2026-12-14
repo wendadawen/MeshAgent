@@ -3,13 +3,17 @@
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../src/bridge/mock";
-import type { Command } from "../src/protocol";
+import type { Command, WebCdpInputEvent } from "../src/protocol";
 import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
 import type { PanelTabItem } from "../src/state/types";
 import { WebStage } from "../src/views/workspace/WebStage";
 import { WebTab } from "../src/views/workspace/WebTab";
-import { createContinuousInputQueue } from "../src/views/workspace/webViewport";
+import * as viewport from "../src/views/workspace/webViewport";
+import {
+  createContinuousInputQueue,
+  type StageFrameSink,
+} from "../src/views/workspace/webViewport";
 
 describe("网页视口恢复", () => {
   let stopConnection: (() => void) | undefined;
@@ -101,34 +105,73 @@ describe("网页视口恢复", () => {
     }
     vi.stubGlobal("Image", DeferredImage);
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
-    const stageRef = { current: null };
-    const attachedTabRef = { current: null };
+    vi.spyOn(viewport, "paintStageCanvas").mockImplementation((_canvas, _img, zoom) => zoom);
+    const onFirstPaint = vi.fn();
+    const frameSinkRef: { current: StageFrameSink | null } = { current: null };
     const view = render(
       <WebStage
-        stageRef={stageRef}
-        attachedTabRef={attachedTabRef}
-        frameSrc="data:image/png;base64,old"
-        frameSize={{ width: 320, height: 900 }}
+        stageRef={{ current: null }}
+        attachedTabRef={{ current: null }}
+        frameSinkRef={frameSinkRef}
+        onFirstPaint={onFirstPaint}
       />,
     );
-    const canvas = view.getByLabelText("浏览器实况");
+    act(() =>
+      frameSinkRef.current?.({ src: "data:image/png;base64,old", width: 320, height: 900 }),
+    );
+    expect(view.queryByLabelText("浏览器实况")).toBeNull();
+    expect(onFirstPaint).not.toHaveBeenCalled();
     await act(async () => decoders.shift()?.());
+    const canvas = view.getByLabelText("浏览器实况");
+    expect(onFirstPaint).toHaveBeenCalledOnce();
     expect(canvas.style.getPropertyValue("--frame-w")).toBe("320");
     expect(canvas.style.getPropertyValue("--frame-h")).toBe("900");
-
-    view.rerender(
-      <WebStage
-        stageRef={stageRef}
-        attachedTabRef={attachedTabRef}
-        frameSrc="data:image/png;base64,new"
-        frameSize={{ width: 895, height: 920 }}
-      />,
+    act(() =>
+      frameSinkRef.current?.({ src: "data:image/png;base64,new", width: 895, height: 920 }),
     );
     expect(canvas.style.getPropertyValue("--frame-w")).toBe("320");
     expect(canvas.style.getPropertyValue("--frame-h")).toBe("900");
     await act(async () => decoders.shift()?.());
     expect(canvas.style.getPropertyValue("--frame-w")).toBe("895");
     expect(canvas.style.getPropertyValue("--frame-h")).toBe("920");
+  });
+
+  it("坏图或画布暂不可绘制时，等待下一张真正上屏的首帧", async () => {
+    vi.stubGlobal(
+      "Image",
+      class {
+        src = "";
+        decode() {
+          return this.src === "bad" ? Promise.reject(new Error("解码失败")) : Promise.resolve();
+        }
+      },
+    );
+    vi.spyOn(viewport, "clearStageCanvas").mockImplementation(() => undefined);
+    const paint = vi
+      .spyOn(viewport, "paintStageCanvas")
+      .mockReturnValueOnce(null)
+      .mockImplementation((_c, _i, zoom) => zoom);
+    const onFirstPaint = vi.fn();
+    const frameSinkRef: { current: StageFrameSink | null } = { current: null };
+    const view = render(
+      <WebStage
+        stageRef={{ current: null }}
+        attachedTabRef={{ current: "a" }}
+        frameSinkRef={frameSinkRef}
+        onFirstPaint={onFirstPaint}
+      />,
+    );
+    const push = (src: string) =>
+      act(async () => frameSinkRef.current?.({ src, width: 320, height: 600 }));
+    await push("bad");
+    expect(paint).not.toHaveBeenCalled();
+    await push("zero-size");
+    expect(onFirstPaint).not.toHaveBeenCalled();
+    expect(view.queryByLabelText("浏览器实况")).toBeNull();
+    await push("ok");
+    await push("newer");
+    expect(onFirstPaint).toHaveBeenCalledOnce();
+    expect(view.getByLabelText("浏览器实况")).toBeTruthy();
   });
 
   it("网页附着失败时显示准确错误并允许重新连接", async () => {
@@ -190,6 +233,73 @@ describe("网页视口恢复", () => {
     gates.shift()?.();
     await waitFor(() => expect(sent).toHaveLength(2));
     expect(sent[1]?.input).toMatchObject({ kind: "wheel", x: 10, y: 40, delta_x: 3, delta_y: 140 });
+  });
+
+  it("清空输入队列立即放行新标签，旧标签回执不能释放新标签的在途锁", async () => {
+    const sent: string[] = [];
+    const gates: Array<() => void> = [];
+    const queue = createContinuousInputQueue(
+      (id, input) =>
+        new Promise<void>((resolve) => {
+          sent.push(`${id}:${input.kind}`);
+          gates.push(resolve);
+        }),
+    );
+    const push = (id: string) => {
+      queue.pushMove(id, 10, 20, 1);
+      queue.pushWheel(id, 10, 20, 0, 1);
+    };
+    push("old");
+    push("old");
+    queue.clear();
+    push("new");
+    push("new");
+    expect(sent).toEqual(["old:mouse_move", "old:wheel", "new:mouse_move", "new:wheel"]);
+    gates.shift()?.();
+    gates.shift()?.();
+    await Promise.resolve();
+    expect(sent).toHaveLength(4);
+    gates.shift()?.();
+    gates.shift()?.();
+    await Promise.resolve();
+    expect(sent.slice(4)).toEqual(["new:mouse_move", "new:wheel"]);
+  });
+
+  it("慢拖动只发送最终坐标，旧移动不能越过释放和下一次按下", async () => {
+    const sent: WebCdpInputEvent[] = [];
+    const gates: Array<() => void> = [];
+    const queue = createContinuousInputQueue(
+      (_id, input) =>
+        new Promise<void>((resolve) => {
+          sent.push(input);
+          gates.push(resolve);
+        }),
+    );
+    const boundary = (kind: "mouse_down" | "mouse_up", x: number) =>
+      queue.enqueueBoundary("t", { kind, x, y: 2, button: "left", click_count: 1 });
+    boundary("mouse_down", 0);
+    gates.shift()?.();
+    await Promise.resolve();
+    queue.pushMove("t", 10, 2, 1);
+    queue.pushMove("t", 20, 2, 1);
+    queue.pushMove("t", 30, 2, 1);
+    boundary("mouse_up", 30);
+    boundary("mouse_down", 40);
+    boundary("mouse_up", 40);
+    expect(sent).toHaveLength(2);
+    for (let i = 0; i < 5; i++) {
+      gates.shift()?.();
+      await Promise.resolve();
+    }
+    expect(sent.map((input) => input.kind)).toEqual([
+      "mouse_down",
+      "mouse_move",
+      "mouse_move",
+      "mouse_up",
+      "mouse_down",
+      "mouse_up",
+    ]);
+    expect(sent[2]).toEqual({ kind: "mouse_move", x: 30, y: 2, buttons: 1 });
   });
 });
 

@@ -24,66 +24,57 @@ const MAX_CONTEXT_POINTS = 200;
 
 const BROWSER_COMPLETE_PREFIX = '::browser-complete{title="';
 
-/** 浏览收尾标记属于界面控制信息。历史分片可能已把它与下一段答复拼在一起。 */
+/** 浏览收尾标记的结束位置。`open` 为最后一截尚未闭合。快慢路径只扫这一处。 */
+function browserPrefixEnd(text: string): { end: number; open: boolean } {
+  let end = 0;
+  const mark = BROWSER_COMPLETE_PREFIX;
+  while (text.startsWith(mark, end)) {
+    const from = end + mark.length;
+    const nl = text.indexOf("\n", from);
+    const cr = text.indexOf("\r", from);
+    const lineEnd = Math.min(nl < 0 ? text.length : nl, cr < 0 ? text.length : cr);
+    const quote = text.indexOf('"', from);
+    if (quote <= from || quote > lineEnd || text[quote + 1] !== "}") return { end, open: true };
+    end = quote + 2;
+    if (text.startsWith("\r\n", end)) end += 2;
+    else if (text[end] === "\n") end += 1;
+  }
+  return { end, open: false };
+}
+
+function isPrefixFragment(tail: string): boolean {
+  return BROWSER_COMPLETE_PREFIX.startsWith(tail);
+}
+
+function isPartialPrefix(tail: string): boolean {
+  return tail.length < BROWSER_COMPLETE_PREFIX.length && isPrefixFragment(tail);
+}
+
+/** 剥掉浏览收尾标记。流式阶段未闭合或只剩前缀碎片时先隐藏。 */
 export function assistantReplyText(text: string, streaming: boolean): string {
-  let visible = text;
-  while (visible.startsWith(BROWSER_COMPLETE_PREFIX)) {
-    const tail = visible.slice(BROWSER_COMPLETE_PREFIX.length);
-    const end = /^[^"\r\n]+"\}(?:\r?\n)?/.exec(tail);
-    if (!end) return streaming && /^[^"\r\n]*"?$/.test(tail) ? "" : visible;
-    visible = tail.slice(end[0].length);
+  const { end, open } = browserPrefixEnd(text);
+  if (open) {
+    const tail = text.slice(end + BROWSER_COMPLETE_PREFIX.length);
+    return streaming && /^[^"\r\n]*"?$/.test(tail) ? "" : text;
   }
-  return streaming && BROWSER_COMPLETE_PREFIX.startsWith(visible) ? "" : visible;
+  const rest = text.slice(end);
+  return streaming && isPrefixFragment(rest) ? "" : rest;
 }
 
-function browserCompletePrefixLen(text: string): number {
-  let pos = 0;
-  while (text.startsWith(BROWSER_COMPLETE_PREFIX, pos)) {
-    const tailStart = pos + BROWSER_COMPLETE_PREFIX.length;
-    const nl = text.indexOf("\n", tailStart);
-    const lineEnd = nl === -1 ? text.length : nl;
-    const close = text.indexOf('"}', tailStart);
-    if (close === -1 || close > lineEnd) return -1;
-    pos = close + 2;
-    if (text[pos] === "\r" && text[pos + 1] === "\n") pos += 2;
-    else if (text[pos] === "\n") pos += 1;
-  }
-  return pos;
-}
-
-function hasNonWhitespaceFrom(text: string, start: number): boolean {
-  for (let i = start; i < text.length; i += 1) {
-    const c = text.charCodeAt(i);
-    if (c !== 32 && c !== 9 && c !== 10 && c !== 13 && !/\s/.test(text[i] ?? "")) return true;
-  }
-  return false;
-}
-
-/** 提取本次流式增量的新增可见文本，过滤未闭合或已剥离的界面控制前缀（已越过前缀后走 O(delta) 快路径，避免 O(K²) 扫描）。 */
+/** 提取本次流式增量的新增可见文本。已越过前缀后只看增量，避免反复扫描整段。 */
 export function extractStreamDelta(
   parts: Part[],
   kind: "think" | "text",
   text: string,
 ): { visibleDelta: string; hasNonWhitespace: boolean } {
-  if (kind !== "text") {
-    return { visibleDelta: text, hasNonWhitespace: /\S/.test(text) };
-  }
+  if (kind !== "text") return { visibleDelta: text, hasNonWhitespace: /\S/.test(text) };
   const last = parts[parts.length - 1];
   const prevRaw = last?.kind === "text" ? last.text : "";
-  if (prevRaw.length > 0) {
-    const prefixEnd = browserCompletePrefixLen(prevRaw);
-    if (prefixEnd >= 0) {
-      const tailLen = prevRaw.length - prefixEnd;
-      const mayBePartialPrefix =
-        tailLen === 0 ||
-        (tailLen < BROWSER_COMPLETE_PREFIX.length &&
-          BROWSER_COMPLETE_PREFIX.startsWith(prevRaw.slice(prefixEnd)));
-      if (!mayBePartialPrefix) {
-        return {
-          visibleDelta: text,
-          hasNonWhitespace: /\S/.test(text) || hasNonWhitespaceFrom(prevRaw, prefixEnd),
-        };
-      }
+  if (prevRaw) {
+    const scanned = browserPrefixEnd(prevRaw);
+    const tail = prevRaw.slice(scanned.end);
+    if (!scanned.open && !isPartialPrefix(tail)) {
+      return { visibleDelta: text, hasNonWhitespace: /\S/.test(text) || /\S/.test(tail) };
     }
   }
   const prevVisible = assistantReplyText(prevRaw, true);

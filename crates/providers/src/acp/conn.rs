@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use mesh_protocol::{ApprovalDecision, ExternalMcpServer, PermissionMode};
+use mesh_protocol::{ApprovalDecision, ErrorPayload, ExternalMcpServer, PermissionMode, TurnUsage};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
@@ -19,10 +19,10 @@ use crate::acp::models::{AcpModel, default_resolve_model, parse_available_models
 use crate::acp::prompt::ActivePrompt;
 use crate::process::utf8_path;
 use crate::session_kit::{
-    ConnSlot, LiveProcess, PendingMap, TurnFlags, log_process_exit, publish_external_id,
+    ConnClosed, ConnSlot, LiveProcess, PendingMap, TurnFlags, emit_turn_finished, on_conn_closed,
+    publish_external_id,
 };
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
-use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, ProviderError};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -117,6 +117,20 @@ impl AcpState {
         }
     }
 
+    /// 认领本轮收尾权并推送归一化的 `TurnFinished`；旧轮与重复收尾静默忽略。
+    pub(super) fn finish_turn(
+        &self,
+        turn_gen: u64,
+        ok: bool,
+        interrupted: bool,
+        error: Option<ErrorPayload>,
+        usage: Option<TurnUsage>,
+    ) {
+        if let Some(cancelled) = self.flags.finish_turn(turn_gen) {
+            emit_turn_finished(&self.events, cancelled, ok, interrupted, error, usage);
+        }
+    }
+
     /// 确保常驻 ACP 子进程存活且会话已就绪；若意外退出则自动拉起并 `session/load` 恢复。
     pub(super) async fn ensure_ready(self: &Arc<Self>) -> Result<Arc<LiveConn>, ProviderError> {
         let _ready = self.ready_gate.lock().await;
@@ -128,36 +142,24 @@ impl AcpState {
         let (bin, args) = self.adapter.launch_command()?;
         let cwd_text = utf8_path(&self.cwd)?;
         let saved_id = self.external_id.lock().await.clone();
-        let (channel, raw_rx) = NdjsonChannel::spawn(&bin, &args, &self.cwd, &[])?;
-        let (rpc, inbound_rx) = JsonRpcClient::new(channel, raw_rx);
-        let rpc = Arc::new(rpc);
-
-        let state_for_inbound = Arc::clone(self);
-        let rpc_for_inbound = Arc::clone(&rpc);
-        tokio::spawn(async move {
-            pump_inbound(state_for_inbound, rpc_for_inbound, inbound_rx).await;
-        });
-
         let supports_parameters = self.adapter.parameterized_picker();
         let capabilities = if supports_parameters {
             json!({"_meta":{"parameterizedModelPicker": true}})
         } else {
             json!({})
         };
-        let init = match rpc
-            .call(
-                "initialize",
-                json!({ "protocolVersion": 1, "clientCapabilities": capabilities }),
-                Some(INIT_TIMEOUT),
-            )
-            .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                rpc.shutdown().await;
-                return Err(err);
-            }
-        };
+        let (rpc, init) = JsonRpcClient::launch_with_init(
+            &bin,
+            &args,
+            &self.cwd,
+            &[],
+            json!({ "protocolVersion": 1, "clientCapabilities": capabilities }),
+            INIT_TIMEOUT,
+            |rpc, inbound_rx| {
+                tokio::spawn(pump_inbound(Arc::clone(self), rpc, inbound_rx));
+            },
+        )
+        .await?;
         let prompt_mode = detect_system_prompt_mode(&init);
 
         let mcp_json = map_mcp_servers(&self.mcp_servers);
@@ -368,14 +370,25 @@ pub(super) async fn pump_inbound(
                 let _ = ack.send(());
             }
             RpcInbound::Closed { stderr } => {
-                if !state.conn.clear_if(|cur| Arc::ptr_eq(&cur.rpc, &rpc)).await {
-                    break;
+                let closed = ConnClosed {
+                    driver: "ACP",
+                    stderr: &stderr,
+                    mcp_servers: &state.mcp_servers,
+                    flags: &state.flags,
+                    events: &state.events,
+                };
+                // ACP 回合由 `run_turn` 独占收尾（保留断流错误帧并区分 `AgentConnection`），
+                // 此处绝不代结 `turn_gen`，避免旧连接延迟关闭误杀下一轮 `ensure_ready` 中的新回合。
+                let owned = on_conn_closed(
+                    &state.conn,
+                    |cur| Arc::ptr_eq(&cur.rpc, &rpc),
+                    closed,
+                    |_, _, _| std::future::ready(()),
+                )
+                .await;
+                if owned {
+                    state.cancel_pending_approvals().await;
                 }
-                log_process_exit("ACP", &stderr, &state.mcp_servers, state.flags.is_stopped());
-                state.cancel_pending_approvals().await;
-                let _ = state
-                    .events
-                    .send(DriverEvent::ProcessStateChanged { alive: false });
                 break;
             }
             RpcInbound::Notification { .. } => {}

@@ -1,0 +1,43 @@
+.pre {
+  margin: 0;
+  padding: 8px 0;
+  overflow-x: auto;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sub);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  line-height: 1.5;
+  font-variant-ligatures: none;
+  --diff-pad-x: 8px;
+}
+
+.pane {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  border-radius: 0;
+  background: var(--color-surface);
+  font-size: var(--fs-xs);
+  line-height: 1.55;
+  --diff-pad-x: 10px;
+}
+
+.line {
+  min-width: max-content;
+  padding: 0 var(--diff-pad-x);
+  color: var(--color-text-2);
+}
+
+.add {
+  background: var(--color-ok-soft);
+  color: var(--color-ok);
+}
+
+.del {
+  background: var(--color-err-soft);
+  color: var(--color-err);
+}
+
+.hunk {
+  color: var(--color-accent);
+}

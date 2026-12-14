@@ -44,7 +44,8 @@ fn display_path(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn to_slash_path(path: &Path) -> String {
+/// 将路径规范化为以 `/` 分隔的相对路径字符串。
+pub fn to_slash_path(path: &Path) -> String {
     path.components()
         .filter_map(|c| match c {
             Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
@@ -52,6 +53,26 @@ fn to_slash_path(path: &Path) -> String {
         })
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// 校验工作区相对路径安全性：仅拒绝空路径、NUL 字节及越界/绝对路径段（`..`、根路径、盘符前缀）。
+pub fn ensure_safe_rel_path(path: &str) -> Result<&str, WorkspaceError> {
+    if path.is_empty() || path.contains('\0') {
+        return Err(WorkspaceError::InvalidPath(format!(
+            "无效的文件路径: {path}"
+        )));
+    }
+    for comp in Path::new(path).components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(WorkspaceError::InvalidPath(format!(
+                "禁止越界访问路径: {path}"
+            )));
+        }
+    }
+    Ok(path)
 }
 
 async fn resolve_jailed_path(
@@ -65,18 +86,8 @@ async fn resolve_jailed_path(
     if rel.is_empty() {
         return Ok((canon_root.clone(), canon_root));
     }
-    let rel_buf = PathBuf::from(rel);
-    for comp in rel_buf.components() {
-        if matches!(
-            comp,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        ) {
-            return Err(WorkspaceError::InvalidPath(format!(
-                "禁止越界访问路径: {rel}"
-            )));
-        }
-    }
-    let candidate = canon_root.join(&rel_buf);
+    let rel = ensure_safe_rel_path(rel)?;
+    let candidate = canon_root.join(rel);
     let canon_target =
         tokio::fs::canonicalize(&candidate)
             .await
@@ -197,6 +208,10 @@ impl FileSystem for LocalFileSystem {
                 let Ok(meta) = tokio::fs::metadata(&real).await else {
                     continue;
                 };
+                // 跳过指向当前目录或任一祖先目录的软链（如 `a/back -> ..`、`sub/self -> .`），防止前端目录树递归死循环。
+                if meta.is_dir() && target.starts_with(&real) {
+                    continue;
+                }
                 meta
             } else {
                 sym_meta
@@ -351,119 +366,110 @@ fn search_blocking(root: &Path, data_dir: &Path, needle: &str) -> Vec<FileSearch
 mod tests {
     use super::*;
 
+    type TestRes = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn ensure_safe_rel_path_accepts_special_names_and_rejects_traversal() {
+        for ok in ["docs/v1..v2.md", "-notes.txt", ":draft.md", "src/lib.rs"] {
+            assert_eq!(ensure_safe_rel_path(ok).ok(), Some(ok));
+        }
+        for bad in ["", "../etc", "a/../b", "/etc/passwd", "a\0b"] {
+            assert!(ensure_safe_rel_path(bad).is_err());
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
-    async fn lists_reads_searches_and_blocks_traversal() -> Result<(), String> {
+    async fn list_files_skips_ancestor_and_self_directory_symlinks() -> TestRes {
+        let root = std::env::temp_dir().join(format!("mesh-fs-loop-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(root.join("a/sub")).await?;
+        tokio::fs::create_dir_all(root.join("sibling")).await?;
+        tokio::fs::write(root.join("a/keep.txt"), "ok").await?;
+        std::os::unix::fs::symlink("..", root.join("a/back"))?;
+        std::os::unix::fs::symlink(".", root.join("a/sub/self"))?;
+        std::os::unix::fs::symlink("../..", root.join("a/sub/up"))?;
+        std::os::unix::fs::symlink("../sibling", root.join("a/to_sibling"))?;
+
+        let fs = LocalFileSystem::with_data_dir(PathBuf::new());
+        let a_names: Vec<_> = fs
+            .list_files(&root, Some("a"))
+            .await?
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert!(!a_names.contains(&"back".to_owned()));
+        assert!(a_names.contains(&"sub".to_owned()));
+        assert!(a_names.contains(&"to_sibling".to_owned()));
+        assert!(a_names.contains(&"keep.txt".to_owned()));
+
+        let sub_entries = fs.list_files(&root, Some("a/sub")).await?;
+        assert!(sub_entries.is_empty(), "自指与祖先目录软链应全部跳过");
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lists_reads_searches_and_blocks_traversal() -> TestRes {
         let root = std::env::temp_dir().join(format!("mesh-fs-{}", uuid::Uuid::new_v4()));
-        tokio::fs::create_dir_all(root.join("src"))
-            .await
-            .map_err(|e| e.to_string())?;
-        tokio::fs::create_dir_all(root.join("node_modules/pkg"))
-            .await
-            .map_err(|e| e.to_string())?;
+        tokio::fs::create_dir_all(root.join("src")).await?;
+        tokio::fs::create_dir_all(root.join("node_modules/pkg")).await?;
         tokio::fs::write(
             root.join("src/main.rs"),
             "fn main() {\n    println!(\"hello_mesh\");\n}\n",
         )
-        .await
-        .map_err(|e| e.to_string())?;
-        tokio::fs::write(root.join("bin.dat"), [0u8, 1, 2, 3])
-            .await
-            .map_err(|e| e.to_string())?;
-        tokio::fs::write(root.join("node_modules/pkg/a.js"), "hello_mesh")
-            .await
-            .map_err(|e| e.to_string())?;
-        tokio::fs::write(root.join(".env"), "API_KEY=hello_mesh_secret")
-            .await
-            .map_err(|e| e.to_string())?;
-        tokio::fs::write(root.join("server.key"), "hello_mesh_private_key")
-            .await
-            .map_err(|e| e.to_string())?;
+        .await?;
+        tokio::fs::write(root.join("bin.dat"), [0u8, 1, 2, 3]).await?;
+        tokio::fs::write(root.join("node_modules/pkg/a.js"), "hello_mesh").await?;
+        tokio::fs::write(root.join(".env"), "API_KEY=hello_mesh_secret").await?;
+        tokio::fs::write(root.join("server.key"), "hello_mesh_private_key").await?;
 
         let fs = LocalFileSystem::with_data_dir(PathBuf::new());
-        let top = fs
-            .list_files(&root, None)
-            .await
-            .map_err(|e| e.to_string())?;
+        let top = fs.list_files(&root, None).await?;
         assert!(top.iter().any(|e| e.path == "src" && e.is_dir));
         assert!(top.iter().any(|e| e.path == "bin.dat" && !e.is_dir));
-
         // 越界访问必须被拦截
         assert!(fs.list_files(&root, Some("../etc")).await.is_err());
 
-        let main_rs = tokio::fs::canonicalize(root.join("src/main.rs"))
-            .await
-            .map_err(|e| e.to_string())?;
-        let rs = fs
-            .read_external_file(&main_rs)
-            .await
-            .map_err(|e| e.to_string())?;
+        let main_rs = tokio::fs::canonicalize(root.join("src/main.rs")).await?;
+        let rs = fs.read_external_file(&main_rs).await?;
         assert!(!rs.binary && !rs.truncated && rs.content.lines().count() == 3);
         assert!(rs.content.contains("hello_mesh"));
 
-        let bin_dat = tokio::fs::canonicalize(root.join("bin.dat"))
-            .await
-            .map_err(|e| e.to_string())?;
-        let bin = fs
-            .read_external_file(&bin_dat)
-            .await
-            .map_err(|e| e.to_string())?;
+        let bin_dat = tokio::fs::canonicalize(root.join("bin.dat")).await?;
+        let bin = fs.read_external_file(&bin_dat).await?;
         assert!(bin.binary);
 
-        let by_name = fs
-            .search_files(&root, "main.rs")
-            .await
-            .map_err(|e| e.to_string())?;
+        let by_name = fs.search_files(&root, "main.rs").await?;
         assert_eq!(by_name.len(), 1);
         assert_eq!(by_name[0].path, "src/main.rs");
         assert_eq!(by_name[0].line, None);
 
-        let by_content = fs
-            .search_files(&root, "hello_mesh")
-            .await
-            .map_err(|e| e.to_string())?;
+        let by_content = fs.search_files(&root, "hello_mesh").await?;
         assert_eq!(by_content.len(), 1);
         assert_eq!(by_content[0].line, Some(2));
 
         let spaced = root.join(" 含空格 ");
-        tokio::fs::create_dir(&spaced)
-            .await
-            .map_err(|e| e.to_string())?;
-        tokio::fs::write(spaced.join(" 图.svg"), "<svg/>")
-            .await
-            .map_err(|e| e.to_string())?;
-        let entries = fs
-            .list_files(&root, Some(" 含空格 "))
-            .await
-            .map_err(|e| e.to_string())?;
+        tokio::fs::create_dir(&spaced).await?;
+        tokio::fs::write(spaced.join(" 图.svg"), "<svg/>").await?;
+        let entries = fs.list_files(&root, Some(" 含空格 ")).await?;
         assert_eq!(entries[0].path, " 含空格 / 图.svg");
-        let svg_path = tokio::fs::canonicalize(spaced.join(" 图.svg"))
-            .await
-            .map_err(|e| e.to_string())?;
-        let svg = fs
-            .read_external_file(&svg_path)
-            .await
-            .map_err(|e| e.to_string())?;
+        let svg_path = tokio::fs::canonicalize(spaced.join(" 图.svg")).await?;
+        let svg = fs.read_external_file(&svg_path).await?;
         assert_eq!(svg.content, "<svg/>");
         assert_eq!(svg.mime_type.as_deref(), Some("image/svg+xml"));
         assert!(svg.data_base64.is_none());
 
         // PDF 按二进制 Base64 预览返回 application/pdf
-        tokio::fs::write(root.join("paper.pdf"), b"%PDF-1.7\n")
-            .await
-            .map_err(|e| e.to_string())?;
-        let pdf_path = tokio::fs::canonicalize(root.join("paper.pdf"))
-            .await
-            .map_err(|e| e.to_string())?;
-        let pdf = fs
-            .read_external_file(&pdf_path)
-            .await
-            .map_err(|e| e.to_string())?;
+        tokio::fs::write(root.join("paper.pdf"), b"%PDF-1.7\n").await?;
+        let pdf_path = tokio::fs::canonicalize(root.join("paper.pdf")).await?;
+        let pdf = fs.read_external_file(&pdf_path).await?;
         assert!(pdf.binary && !pdf.truncated);
         assert_eq!(pdf.mime_type.as_deref(), Some("application/pdf"));
         assert!(pdf.data_base64.is_some());
 
         // `~` 路径跳转应正确展开到用户主目录
-        let home_list = fs.list_dirs(Some("~")).await.map_err(|e| e.to_string())?;
+        let home_list = fs.list_dirs(Some("~")).await?;
         assert!(!home_list.current.is_empty() && !home_list.current.contains('~'));
 
         let _ = tokio::fs::remove_dir_all(&root).await;
@@ -471,68 +477,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unified_search_prioritizes_filenames_and_enforces_bounds_and_security()
-    -> Result<(), String> {
+    async fn unified_search_prioritizes_filenames_and_enforces_bounds_and_security() -> TestRes {
         let root = std::env::temp_dir().join(format!("mesh-fs-unified-{}", uuid::Uuid::new_v4()));
         let outside =
             std::env::temp_dir().join(format!("mesh-fs-outside-{}", uuid::Uuid::new_v4()));
-        tokio::fs::create_dir_all(root.join("sub"))
-            .await
-            .map_err(|e| e.to_string())?;
-        tokio::fs::create_dir_all(&outside)
-            .await
-            .map_err(|e| e.to_string())?;
+        tokio::fs::create_dir_all(root.join("sub")).await?;
+        tokio::fs::create_dir_all(&outside).await?;
         // 字母序更靠前的纯内容命中文件 + 同时命中文件名与内容的文件 + 纯文件名命中文件。
         tokio::fs::write(
             root.join("a_content_only.rs"),
             "let x = \"alpha_token\";\nlet y = 1;\n",
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         tokio::fs::write(
             root.join("z_alpha_token.rs"),
             "fn alpha_token() {\n    // alpha_token detail\n}\n",
         )
-        .await
-        .map_err(|e| e.to_string())?;
-        tokio::fs::write(root.join("sub/alpha_token_only.md"), "无正文关键词\n")
-            .await
-            .map_err(|e| e.to_string())?;
+        .await?;
+        tokio::fs::write(root.join("sub/alpha_token_only.md"), "无正文关键词\n").await?;
         // 敏感文件与指向工作区外的软链（文件与目录）必须持续拦截。
-        tokio::fs::write(root.join(".env"), "SECRET=alpha_token\n")
-            .await
-            .map_err(|e| e.to_string())?;
-        tokio::fs::write(root.join("alpha_token.key"), "alpha_token")
-            .await
-            .map_err(|e| e.to_string())?;
-        tokio::fs::write(outside.join("leak.rs"), "alpha_token_outside")
-            .await
-            .map_err(|e| e.to_string())?;
+        tokio::fs::write(root.join(".env"), "SECRET=alpha_token\n").await?;
+        tokio::fs::write(root.join("alpha_token.key"), "alpha_token").await?;
+        tokio::fs::write(outside.join("leak.rs"), "alpha_token_outside").await?;
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(outside.join("leak.rs"), root.join("alpha_token_link.rs"))
-                .map_err(|e| e.to_string())?;
-            std::os::unix::fs::symlink(&outside, root.join("alpha_token_dir"))
-                .map_err(|e| e.to_string())?;
+            std::os::unix::fs::symlink(outside.join("leak.rs"), root.join("alpha_token_link.rs"))?;
+            std::os::unix::fs::symlink(&outside, root.join("alpha_token_dir"))?;
         }
         // 大文件（超过单文件内容扫描上限）不读正文，但文件名仍可命中。
         let oversized = vec![b'a'; (MAX_SEARCH_FILE_BYTES as usize) + 128];
-        tokio::fs::write(root.join("big_alpha_token.txt"), oversized)
-            .await
-            .map_err(|e| e.to_string())?;
+        tokio::fs::write(root.join("big_alpha_token.txt"), oversized).await?;
 
         let fs = LocalFileSystem::with_data_dir(PathBuf::new());
-        assert!(
-            fs.search_files(&root, "   ")
-                .await
-                .map_err(|e| e.to_string())?
-                .is_empty()
-        );
+        assert!(fs.search_files(&root, "   ").await?.is_empty());
 
-        let hits = fs
-            .search_files(&root, "ALPHA_TOKEN")
-            .await
-            .map_err(|e| e.to_string())?;
+        let hits = fs.search_files(&root, "ALPHA_TOKEN").await?;
         // 不得泄露敏感文件或软链目标。
         assert!(hits.iter().all(|m| {
             !m.path.contains(".env")
@@ -568,16 +547,9 @@ mod tests {
 
         // 大量正文命中挤满上限时，后扫描到的文件名命中仍必须优先排在最前且总条数受控。
         let many_lines = "cap_burst_kw line\n".repeat(MAX_SEARCH_MATCHES + 30);
-        tokio::fs::write(root.join("a_many_hits.txt"), many_lines)
-            .await
-            .map_err(|e| e.to_string())?;
-        tokio::fs::write(root.join("zz_cap_burst_kw.rs"), "no body match\n")
-            .await
-            .map_err(|e| e.to_string())?;
-        let capped = fs
-            .search_files(&root, "cap_burst_kw")
-            .await
-            .map_err(|e| e.to_string())?;
+        tokio::fs::write(root.join("a_many_hits.txt"), many_lines).await?;
+        tokio::fs::write(root.join("zz_cap_burst_kw.rs"), "no body match\n").await?;
+        let capped = fs.search_files(&root, "cap_burst_kw").await?;
         assert_eq!(capped.len(), MAX_SEARCH_MATCHES);
         assert_eq!(capped[0].path, "zz_cap_burst_kw.rs");
         assert_eq!(capped[0].line, None);

@@ -12,7 +12,8 @@ use mesh_protocol::ExternalMcpServer;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
+use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{
     Message,
     handshake::server::{ErrorResponse, Request, Response},
@@ -31,6 +32,7 @@ use handshake::{PrefixedStream, accept_loop, handle_conn};
 const SYNTH_ID_BASE: u64 = 900_000_000;
 const MAX_DEFERRED_EVENTS: usize = 256;
 const NOTIFY_DEBOUNCE: Duration = Duration::from_millis(250);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HTTP_REQ_BYTES: usize = 8192;
 const ERR_NOT_OWNED: &str = "target does not belong to this session";
@@ -66,11 +68,17 @@ impl WebCdpProxy {
         let mut stop = Box::pin(shutdown.notified_owned());
         stop.as_mut().enable();
         tokio::spawn(async move {
+            // 接入循环退出后关闭发送端，同时取消所有握手、在途写入与存量转发。
+            let (running, _) = watch::channel(());
             accept_loop(
                 stop,
                 || listener.accept(),
                 |(stream, _)| {
-                    tokio::spawn(handle_conn(Arc::clone(&p), stream));
+                    let conn = handle_conn(Arc::clone(&p), stream);
+                    let mut stop = running.subscribe();
+                    tokio::spawn(async move {
+                        tokio::select! { _ = stop.changed() => {}, _ = conn => {} }
+                    });
                 },
             )
             .await;
@@ -147,7 +155,7 @@ async fn handle_http(proxy: Arc<WebCdpProxy>, mut stream: TcpStream, req: &str) 
             },
         },
     };
-    let _ = write_http_json(&mut stream, code, &payload).await;
+    let _ = timeout(WRITE_TIMEOUT, write_http_json(&mut stream, code, &payload)).await;
 }
 
 async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
@@ -163,12 +171,12 @@ async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
         },
         Some(cfg),
     );
-    if let Ok(Ok(client_ws)) = tokio::time::timeout(HTTP_READ_TIMEOUT, accept).await
+    if let Ok(Ok(client_ws)) = timeout(HTTP_READ_TIMEOUT, accept).await
         && let Some(owner_id) = split_token_path(&path).and_then(|(t, _)| proxy.resolve_token(t))
         && let Ok(info) = proxy.web.ensure_browser(&owner_id).await
         && let Ok(ver) = proxy.web.browser_version_json(info.port).await
         && let Some(real_ws) = fstr(Some(&ver), "webSocketDebuggerUrl")
-        && let Ok(Ok((up_ws, _))) = tokio::time::timeout(
+        && let Ok(Ok((up_ws, _))) = timeout(
             HTTP_READ_TIMEOUT,
             tokio_tungstenite::connect_async_with_config(real_ws, Some(cfg), false),
         )
@@ -189,14 +197,23 @@ fn fstr<'a>(v: Option<&'a Value>, key: &str) -> Option<&'a str> {
     v.and_then(|o| o.get(key)).and_then(Value::as_str)
 }
 
-struct Deferred(String, String, Value, String);
+async fn write(sink: &mut (impl futures_util::Sink<Message> + Unpin), msg: Message) -> bool {
+    matches!(timeout(WRITE_TIMEOUT, sink.send(msg)).await, Ok(Ok(())))
+}
+
+enum Pending {
+    Create,
+    Attach(String),
+    GetTargets,
+    Close(String),
+}
+
+struct Deferred(String, String, String);
 
 #[derive(Default)]
 struct RelayMaps {
     attached: HashMap<String, String>,
-    pending_creates: HashSet<u64>,
-    pending_attaches: HashMap<u64, String>,
-    pending_get_targets: HashSet<u64>,
+    pending: HashMap<u64, Pending>,
     known_non_page: HashSet<String>,
     deferred: Vec<Deferred>,
     last_notify: Option<Instant>,
@@ -212,10 +229,17 @@ struct RelayState {
 }
 
 impl RelayState {
+    fn creating(&self) -> bool {
+        self.maps
+            .pending
+            .values()
+            .any(|p| matches!(p, Pending::Create))
+    }
+
     async fn send_err(&mut self, id: Option<u64>, msg: &str) -> bool {
         let Some(mid) = id else { return true };
         let body = json!({"id": mid, "error": {"code": -32000, "message": msg}}).to_string();
-        self.c_sink.send(Message::Text(body.into())).await.is_ok()
+        write(&mut self.c_sink, Message::Text(body.into())).await
     }
 
     async fn is_owned(&self, tid: &str) -> bool {
@@ -256,14 +280,14 @@ impl RelayState {
                 }
                 Some(true)
             }
-            D::UnownedPage if defer && !self.maps.pending_creates.is_empty() => None,
+            D::UnownedPage if defer && self.creating() => None,
             D::UnownedPage | D::Reject => Some(false),
         }
     }
 
-    async fn detach_unowned(&mut self, sid: &str, waiting: bool) {
+    async fn detach_unowned(&mut self, sid: &str, waiting: bool) -> bool {
         if sid.is_empty() {
-            return;
+            return true;
         }
         let msgs = [
             waiting.then(|| json!({"id": self.synth_id, "sessionId": sid, "method": "Runtime.runIfWaitingForDebugger"})),
@@ -271,11 +295,11 @@ impl RelayState {
         ];
         self.synth_id += 1 + u64::from(waiting);
         for msg in msgs.into_iter().flatten() {
-            let _ = self
-                .u_sink
-                .send(Message::Text(msg.to_string().into()))
-                .await;
+            if !write(&mut self.u_sink, Message::Text(msg.to_string().into())).await {
+                return false;
+            }
         }
+        true
     }
 
     fn notify(&mut self, active: Option<String>, force: bool) {
@@ -290,30 +314,22 @@ impl RelayState {
         }
     }
 
-    fn defer(
-        &mut self,
-        allow: bool,
-        tid: &str,
-        sid: &str,
-        known_only: bool,
-        val: Value,
-        text: String,
-    ) {
+    fn defer(&mut self, allow: bool, tid: &str, sid: &str, known_only: bool, text: String) {
         if !allow || self.maps.deferred.len() >= MAX_DEFERRED_EVENTS {
             return;
         }
         let known = (!tid.is_empty() && self.maps.deferred.iter().any(|e| e.0 == tid))
             || (!sid.is_empty() && self.maps.deferred.iter().any(|e| e.1 == sid));
-        if !known_only || (!self.maps.pending_creates.is_empty() && known) {
+        if !known_only || (self.creating() && known) {
             self.maps
                 .deferred
-                .push(Deferred(tid.to_owned(), sid.to_owned(), val, text));
+                .push(Deferred(tid.to_owned(), sid.to_owned(), text));
         }
     }
 
     async fn handle_client(&mut self, text: String) -> bool {
         let Ok(val) = serde_json::from_str::<Value>(&text) else {
-            return self.u_sink.send(Message::Text(text.into())).await.is_ok();
+            return write(&mut self.u_sink, Message::Text(text.into())).await;
         };
         let (id, sid) = (
             val.get("id").and_then(Value::as_u64),
@@ -322,52 +338,45 @@ impl RelayState {
         if !sid.is_empty() && !self.maps.attached.contains_key(sid) {
             return self.send_err(id, ERR_NOT_OWNED).await;
         }
-        match pstr(&val, "/method") {
+        let pending = match pstr(&val, "/method") {
             "Browser.close" => return self.send_err(id, ERR_CLOSE).await,
-            "Target.createTarget" => {
-                if let Some(m) = id {
-                    self.maps.pending_creates.insert(m);
-                }
-            }
-            "Target.getTargets" => {
-                if let Some(m) = id {
-                    self.maps.pending_get_targets.insert(m);
-                }
-            }
+            "Target.createTarget" => Some(Pending::Create),
+            "Target.getTargets" => Some(Pending::GetTargets),
             m @ ("Target.closeTarget" | "Target.activateTarget") => {
                 let tid = pstr(&val, "/params/targetId");
                 if !self.is_owned(tid).await {
                     return self.send_err(id, ERR_NOT_OWNED).await;
                 }
-                let active = (m == "Target.activateTarget").then(|| tid.to_owned());
-                if active.is_none() {
-                    self.web.proxy_remove_target(tid).await;
+                if m == "Target.closeTarget" {
+                    Some(Pending::Close(tid.to_owned()))
+                } else {
+                    self.notify(Some(tid.to_owned()), true);
+                    None
                 }
-                self.web.notify_targets_changed(&self.owner_id, active);
             }
             m @ ("Target.attachToTarget" | "Target.getTargetInfo") => {
                 let opt = val.pointer("/params/targetId").and_then(Value::as_str);
-                if m == "Target.attachToTarget" || opt.is_some() {
-                    let tid = opt.unwrap_or("");
-                    if !self.is_owned(tid).await && !self.maps.known_non_page.contains(tid) {
-                        return self.send_err(id, ERR_NOT_OWNED).await;
-                    }
-                    if m == "Target.attachToTarget"
-                        && let Some(mid) = id
-                    {
-                        self.maps.pending_attaches.insert(mid, tid.to_owned());
-                    }
+                let tid = opt.unwrap_or("");
+                if (m == "Target.attachToTarget" || opt.is_some())
+                    && !self.is_owned(tid).await
+                    && !self.maps.known_non_page.contains(tid)
+                {
+                    return self.send_err(id, ERR_NOT_OWNED).await;
                 }
+                (m == "Target.attachToTarget").then(|| Pending::Attach(tid.to_owned()))
             }
             "Page.navigate" => {
                 if let Some(tid) = self.maps.attached.get(sid) {
-                    self.web
-                        .notify_targets_changed(&self.owner_id, Some(tid.clone()));
+                    self.notify(Some(tid.clone()), true);
                 }
+                None
             }
-            _ => {}
+            _ => None,
+        };
+        if let (Some(id), Some(request)) = (id, pending) {
+            self.maps.pending.insert(id, request);
         }
-        self.u_sink.send(Message::Text(text.into())).await.is_ok()
+        write(&mut self.u_sink, Message::Text(text.into())).await
     }
 
     async fn handle_up_event(&mut self, val: Value, text: String, allow_defer: bool) -> bool {
@@ -386,8 +395,7 @@ impl RelayState {
                     && val.pointer("/params/waitingForDebugger") == Some(&Value::Bool(true));
                 let psid = pstr(&val, "/sessionId");
                 if is_attach && !psid.is_empty() && !self.maps.attached.contains_key(psid) {
-                    self.detach_unowned(&sid, waiting).await;
-                    return true;
+                    return self.detach_unowned(&sid, waiting).await;
                 }
                 let tid = pstr(&val, "/params/targetInfo/targetId").to_owned();
                 let ti = val.pointer("/params/targetInfo");
@@ -397,23 +405,22 @@ impl RelayState {
                     }
                     Some(true) => {}
                     None if self.maps.deferred.len() < MAX_DEFERRED_EVENTS => {
-                        self.defer(true, &tid, &sid, false, val, text);
+                        self.defer(true, &tid, &sid, false, text);
                         return true;
                     }
                     None | Some(false) => {
-                        if is_attach {
-                            self.detach_unowned(&sid, waiting).await;
-                        }
-                        return true;
+                        return !is_attach || self.detach_unowned(&sid, waiting).await;
                     }
                 }
             }
             "Target.targetDestroyed" => {
                 let tid = pstr(&val, "/params/targetId").to_owned();
-                if self.is_owned(&tid).await {
+                if self.web.proxy_remove_target(&tid, &self.owner_id).await {
                     self.notify(None, true);
-                } else if !self.maps.known_non_page.remove(&tid) {
-                    self.defer(allow_defer, &tid, "", true, val, text);
+                } else if !self.maps.known_non_page.remove(&tid)
+                    && !self.maps.attached.values().any(|id| id == &tid)
+                {
+                    self.defer(allow_defer, &tid, "", true, text);
                     return true;
                 }
             }
@@ -432,12 +439,12 @@ impl RelayState {
                         !self.maps.attached.contains_key(&sid)
                     };
                 if missing {
-                    self.defer(allow_defer, "", &sid, true, val, text);
+                    self.defer(allow_defer, "", &sid, true, text);
                     return true;
                 }
             }
         }
-        self.c_sink.send(Message::Text(text.into())).await.is_ok()
+        write(&mut self.c_sink, Message::Text(text.into())).await
     }
 
     async fn flush_deferred(&mut self, only: Option<&str>) -> bool {
@@ -453,7 +460,9 @@ impl RelayState {
                     ready_sids.insert(ev.1.clone());
                 }
             }
-            if !self.handle_up_event(ev.2, ev.3, false).await {
+            if let Ok(val) = serde_json::from_str(&ev.2)
+                && !self.handle_up_event(val, ev.2, false).await
+            {
                 return false;
             }
         }
@@ -462,49 +471,59 @@ impl RelayState {
 
     async fn handle_up(&mut self, text: String) -> bool {
         let Ok(mut val) = serde_json::from_str::<Value>(&text) else {
-            return self.c_sink.send(Message::Text(text.into())).await.is_ok();
+            return write(&mut self.c_sink, Message::Text(text.into())).await;
         };
         if let Some(mid) = val.get("id").and_then(Value::as_u64) {
             if mid >= SYNTH_ID_BASE {
                 return true;
             }
-            if self.maps.pending_creates.remove(&mid) {
-                let created = val.pointer("/result/targetId").and_then(Value::as_str);
-                if let Some(tid) = created
-                    && self.web.proxy_register_target(tid, &self.owner_id).await
-                {
-                    self.web
-                        .notify_targets_changed(&self.owner_id, Some(tid.to_owned()));
-                }
-                let only = (!self.maps.pending_creates.is_empty())
-                    .then_some(created)
-                    .flatten();
-                if (self.maps.pending_creates.is_empty() || only.is_some())
-                    && !self.flush_deferred(only).await
-                {
-                    return false;
-                }
-            }
-            if let Some(tid) = self.maps.pending_attaches.remove(&mid) {
-                let sid = pstr(&val, "/result/sessionId");
-                if !sid.is_empty() {
-                    self.maps.attached.insert(sid.to_owned(), tid);
-                }
-            }
-            if self.maps.pending_get_targets.remove(&mid)
-                && let Some(arr) = val
-                    .pointer_mut("/result/targetInfos")
-                    .and_then(Value::as_array_mut)
-            {
-                let mut kept = Vec::with_capacity(arr.len());
-                for item in arr.drain(..) {
-                    if self.classify(Some(&item), false, false).await == Some(true) {
-                        kept.push(item);
+            match self.maps.pending.remove(&mid) {
+                Some(Pending::Create) => {
+                    let created = val.pointer("/result/targetId").and_then(Value::as_str);
+                    if let Some(tid) = created
+                        && self.web.proxy_register_target(tid, &self.owner_id).await
+                    {
+                        self.notify(Some(tid.to_owned()), true);
+                    }
+                    let more = self.creating();
+                    if (!more || created.is_some())
+                        && !self.flush_deferred(if more { created } else { None }).await
+                    {
+                        return false;
                     }
                 }
-                *arr = kept;
-                let out = val.to_string();
-                return self.c_sink.send(Message::Text(out.into())).await.is_ok();
+                Some(Pending::Close(tid)) => {
+                    if val.get("error").is_none()
+                        && val.get("result").is_some_and(Value::is_object)
+                        && val.pointer("/result/success") != Some(&Value::Bool(false))
+                        && self.web.proxy_remove_target(&tid, &self.owner_id).await
+                    {
+                        self.notify(None, true);
+                    }
+                }
+                Some(Pending::Attach(tid)) => {
+                    let sid = pstr(&val, "/result/sessionId");
+                    if !sid.is_empty() {
+                        self.maps.attached.insert(sid.to_owned(), tid);
+                    }
+                }
+                Some(Pending::GetTargets) => {
+                    if let Some(arr) = val
+                        .pointer_mut("/result/targetInfos")
+                        .and_then(Value::as_array_mut)
+                    {
+                        let mut kept = Vec::with_capacity(arr.len());
+                        for item in arr.drain(..) {
+                            if self.classify(Some(&item), false, false).await == Some(true) {
+                                kept.push(item);
+                            }
+                        }
+                        *arr = kept;
+                        return write(&mut self.c_sink, Message::Text(val.to_string().into()))
+                            .await;
+                    }
+                }
+                None => {}
             }
         }
         self.handle_up_event(val, text, true).await
@@ -530,12 +549,12 @@ async fn run_filtered_relay(
         tokio::select! {
             msg = c_stream.next() => match msg {
                 Some(Ok(Message::Text(t))) => if !st.handle_client(t.to_string()).await { break; },
-                Some(Ok(m)) if !m.is_close() => if st.u_sink.send(m).await.is_err() { break; },
+                Some(Ok(m)) if !m.is_close() => if !write(&mut st.u_sink, m).await { break; },
                 _ => break,
             },
             msg = u_stream.next() => match msg {
                 Some(Ok(Message::Text(t))) => if !st.handle_up(t.to_string()).await { break; },
-                Some(Ok(m)) if !m.is_close() => if st.c_sink.send(m).await.is_err() { break; },
+                Some(Ok(m)) if !m.is_close() => if !write(&mut st.c_sink, m).await { break; },
                 _ => break,
             },
         }

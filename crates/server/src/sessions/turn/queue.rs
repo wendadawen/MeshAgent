@@ -23,17 +23,17 @@ pub(in crate::sessions) async fn try_steer(
         if state.session.status != SessionStatus::Running
             || state.hold_queue
             || state.promoted_next.is_some()
-            || state.cold_launching
-            || state.turn_kind != Some(TurnKind::Chat)
+            || state.cold_launching()
+            || state.turn_kind() != Some(TurnKind::Chat)
         {
             return Ok(false);
         }
-        let (Some(driver), Some(turn_id)) = (&state.driver, &state.turn_id) else {
+        let (Some(driver), Some(turn_id)) = (&state.driver, state.turn_id()) else {
             return Ok(false);
         };
         (
             state.session.id.clone(),
-            turn_id.clone(),
+            turn_id.to_owned(),
             Arc::clone(driver),
         )
     };

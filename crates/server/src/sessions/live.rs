@@ -14,11 +14,13 @@ use mesh_providers::{DriverSession, ProviderError, SessionLaunchSpec};
 use tokio::sync::Mutex;
 
 use crate::sessions::SessionError;
-use crate::sessions::engine::{self, Engine, now_ms};
+use crate::sessions::engine::{Engine, now_ms};
 use crate::sessions::pump;
-use crate::sessions::telemetry::CompactTurnState;
+use crate::sessions::telemetry::ActiveTurn;
 
 pub(super) type SessionSnapshot = (u64, Session);
+/// 已从 `LiveState` 摘除、待回收的旧驱动，以及需要对外广播的 `process_alive=false` 快照。
+type TakenDriver = (Option<Arc<dyn DriverSession>>, Option<SessionSnapshot>);
 
 /// 进程内正在托管的会话。
 pub(super) struct LiveSession {
@@ -42,17 +44,8 @@ pub(super) struct LiveState {
     pub promoted_next: Option<QueuedMessage>,
     pub pending: Vec<ApprovalRequest>,
     pub pending_questions: Vec<QuestionRequest>,
-    pub turn_id: Option<String>,
-    /// 仅本轮由父会话派发。子会话本身不代表本轮消息的来源。
-    pub dispatched: bool,
-    /// 本轮类型（仅 `TurnKind::Chat` 允许原生插话，系统唤醒与压缩回合不接受插话）。
-    pub turn_kind: Option<TurnKind>,
-    /// 本轮启动时冻结的模型标签与厂商，避免运行中热切模型污染当前回合记账。
-    pub turn_model_label: Option<String>,
-    pub turn_provider: Option<ProviderKind>,
-    pub turn_started_at: Option<Instant>,
-    pub wait_started_at: Option<Instant>,
-    pub wait_accumulated_ms: u64,
+    /// 当前回合的全部运行期状态；结束或回滚时整体 `take()` / 置空，不会残留零散字段。
+    pub current_turn: Option<ActiveTurn>,
     /// 手动打断后持续搁置，直到主动发送、提升或清空用户队列。
     pub hold_queue: bool,
     pub(super) driver_gen: u64,
@@ -62,16 +55,10 @@ pub(super) struct LiveState {
     pub last_active_at: i64,
     /// 当前常驻子进程的启动时间戳（Unix 毫秒）。
     pub driver_started_at: Option<i64>,
-    /// 本轮是否正处于冷启动后台预热阶段（尚未发往底层驱动），用于区分正常冷启动打断与驱动异常丢失。
-    pub cold_launching: bool,
     /// 外部 MCP 或总控 MCP 挂载状态发生变化，空闲态下轮启动前自动无感重建热进程。
     pub mcp_dirty: bool,
     /// 当前存活驱动启动时实际传入的自动压缩参数，用于窗口确认或切模型后重建驱动。
     pub applied_auto_compact: Option<String>,
-    /// 本轮执行中发生切模型/切档位，收尾时清零 `context_limit`，防旧模型尾包污染新模型。
-    pub reset_context_on_finish: bool,
-    /// 手动压缩轮次追踪状态（仅 `TurnKind::Compact` 期间为 `Some`）。
-    pub compact_turn: Option<CompactTurnState>,
 }
 
 /// 单轮收尾结算结果（供正常结束、启动失败与驱动异常退出三条路径共享，避免状态遗漏）。
@@ -97,74 +84,69 @@ impl LiveState {
         (self.advance_rev(), self.session.clone())
     }
 
+    pub(super) fn turn_id(&self) -> Option<&str> {
+        self.current_turn.as_ref().map(|turn| turn.id.as_str())
+    }
+
+    pub(super) fn turn_kind(&self) -> Option<TurnKind> {
+        self.current_turn.as_ref().map(|turn| turn.kind)
+    }
+
+    pub(super) fn dispatched(&self) -> bool {
+        self.current_turn
+            .as_ref()
+            .is_some_and(|turn| turn.dispatched)
+    }
+
+    pub(super) fn cold_launching(&self) -> bool {
+        self.current_turn
+            .as_ref()
+            .is_some_and(|turn| turn.cold_launching)
+    }
+
     pub(super) fn mark_wait_start(&mut self) {
-        if self.wait_started_at.is_none() {
-            self.wait_started_at = Some(Instant::now());
+        if let Some(turn) = self.current_turn.as_mut() {
+            turn.mark_wait_start();
         }
     }
 
     pub(super) fn flush_wait_if_clear(&mut self) {
         if self.pending.is_empty()
             && self.pending_questions.is_empty()
-            && let Some(started) = self.wait_started_at.take()
+            && let Some(turn) = self.current_turn.as_mut()
         {
-            self.wait_accumulated_ms = self
-                .wait_accumulated_ms
-                .saturating_add(started.elapsed().as_millis() as u64);
+            turn.flush_wait();
         }
     }
 
-    /// 结算本轮的 `(执行用时ms, 等待人工耗时ms)`，等待耗时不计入执行用时。
-    pub(super) fn take_turn_timing(&mut self) -> (u64, u64) {
-        if let Some(started) = self.wait_started_at.take() {
-            self.wait_accumulated_ms = self
-                .wait_accumulated_ms
-                .saturating_add(started.elapsed().as_millis() as u64);
-        }
-        let wait_ms = std::mem::take(&mut self.wait_accumulated_ms);
-        let total_ms = self
-            .turn_started_at
-            .take()
-            .map(|t| t.elapsed().as_millis() as u64)
-            .unwrap_or(0);
-        (total_ms.saturating_sub(wait_ms), wait_ms)
-    }
-
-    /// 统一收尾本轮状态：清空审批/提问与回合记账字段，并切换会话状态。
+    /// 统一收尾本轮状态：整体取走 `current_turn`，清空审批/提问并切换会话状态。
     pub(super) fn finish_turn_state(
         &mut self,
         ok: bool,
         interrupted: bool,
     ) -> Option<FinishedTurn> {
-        let turn_id = self.turn_id.take()?;
-        self.turn_kind = None;
+        let turn = self.current_turn.take()?;
+        let done = ok && !interrupted;
         self.pending.clear();
-        if ok && !interrupted {
+        if done {
             // 异步轮次型提问（如 Codex `request_user_input_async`、Agy `ask_question`）在回合正常结束后仍保留待答。
             self.pending_questions.retain(|q| q.deferred);
         } else {
             self.pending_questions.clear();
         }
-        self.dispatched = false;
-        self.cold_launching = false;
-        if std::mem::take(&mut self.reset_context_on_finish) {
+        if turn.reset_context_on_finish {
             self.session.context_limit = 0;
         }
-        let emit_compact_boundary = match self.compact_turn.take() {
-            Some(compact) if ok && !interrupted => {
-                if !compact.measured_post {
-                    self.session.context_used = None;
-                }
-                !compact.boundary_emitted
+        // 压缩未测得压缩后水位时旧高水位已失真：成功收尾，或被打断/失败但边界已落下，均须清空。
+        let emit_compact_boundary = turn.compact.is_some_and(|compact| {
+            if !compact.measured_post && (done || compact.boundary_emitted) {
+                self.session.context_used = None;
             }
-            _ => false,
-        };
-        let model_label = self
-            .turn_model_label
-            .take()
-            .unwrap_or_else(|| engine::format_model_label(&self.session));
-        let provider = self.turn_provider.take().unwrap_or(self.session.provider);
-        let (duration_ms, wait_ms) = self.take_turn_timing();
+            done && !compact.boundary_emitted
+        });
+        let (model_label, provider, turn_id) =
+            (turn.model_label.clone(), turn.provider, turn.id.clone());
+        let (duration_ms, wait_ms) = turn.timing();
         self.session.status = if ok || interrupted {
             SessionStatus::Idle
         } else {
@@ -189,6 +171,13 @@ impl LiveState {
         })
     }
 
+    /// 测试辅助：不经落盘直接装入一个普通对话回合。
+    #[cfg(test)]
+    pub(super) fn begin_test_turn(&mut self, id: &str) {
+        let turn = ActiveTurn::new(id.into(), TurnKind::Chat, &self.session, false, false);
+        self.current_turn = Some(turn);
+    }
+
     /// 驱动当前是否处于可安全休眠卸载的空闲态（无运行中回合、无待处理审批/提问、无活跃排队或系统队列）。
     pub(super) fn can_detach_driver(&self) -> bool {
         let active_queue = ((!self.queue.is_empty() && !self.hold_queue)
@@ -196,7 +185,7 @@ impl LiveState {
             || !self.system_queue.is_empty())
             && !self.session.archived;
         !is_busy(self.session.status)
-            && self.turn_id.is_none()
+            && self.current_turn.is_none()
             && !active_queue
             && self.pending.is_empty()
             && self.pending_questions.is_empty()
@@ -206,7 +195,7 @@ impl LiveState {
     pub(super) fn is_evictable(&self) -> bool {
         self.driver.is_none()
             && !is_busy(self.session.status)
-            && self.turn_id.is_none()
+            && self.current_turn.is_none()
             && self.queue.is_empty()
             && self.system_queue.is_empty()
             && self.promoted_next.is_none()
@@ -231,7 +220,7 @@ impl LiveState {
     }
 
     /// 递增驱动代际并清理进程存活字段，返回被分离的驱动与需要对外广播的会话快照。
-    fn take_driver(&mut self) -> (Option<Arc<dyn DriverSession>>, Option<SessionSnapshot>) {
+    fn take_driver(&mut self) -> TakenDriver {
         self.driver_gen = self.driver_gen.saturating_add(1);
         let was_alive = self.session.process_alive;
         self.session.process_alive = false;
@@ -275,24 +264,14 @@ impl LiveSession {
                 promoted_next: None,
                 pending: Vec::new(),
                 pending_questions: Vec::new(),
-                turn_id: None,
-                dispatched: false,
-                turn_kind: None,
-                turn_model_label: None,
-                turn_provider: None,
-                turn_started_at: None,
-                wait_started_at: None,
-                wait_accumulated_ms: 0,
+                current_turn: None,
                 hold_queue: false,
                 driver_gen: 0,
                 last_activity: Instant::now(),
                 last_active_at,
                 driver_started_at: None,
-                cold_launching: false,
                 mcp_dirty: false,
                 applied_auto_compact: None,
-                reset_context_on_finish: false,
-                compact_turn: None,
             }),
             persist_gate: Mutex::new(0),
             action: Mutex::new(()),
@@ -302,7 +281,7 @@ impl LiveSession {
 
     /// 预检本次发消息是否需要冷启动或重建驱动（调用方已持有 `self.action`）：
     /// - 驱动已热常驻且配置未脏 -> 返回 `Ok(false)` 走同步快路径；
-    /// - 需要拉起/重建 -> 同步校验厂商与目录合法性、异步回收旧脏驱动，返回 `Ok(true)` 走秒回异步冷启动。
+    /// - 需要拉起/重建 -> 仅同步校验厂商与目录合法性并返回 `Ok(true)` 走秒回异步冷启动；旧脏驱动统一由 `ensure_driver` 退役。
     pub(super) async fn prepare_cold_launch(&self, engine: &Engine) -> Result<bool, SessionError> {
         if engine.is_shutting_down() {
             return Err(SessionError::Provider(
@@ -321,18 +300,6 @@ impl LiveSession {
             )));
         }
         let _ = engine.resolve_working_dir(&session).await?;
-        let stale = {
-            let mut state = self.inner.lock().await;
-            state.mcp_dirty = false;
-            state
-                .driver
-                .is_some()
-                .then(|| state.take_driver().0)
-                .flatten()
-        };
-        if let Some(old_driver) = stale {
-            tokio::spawn(stop_driver(old_driver));
-        }
         Ok(true)
     }
 
@@ -350,30 +317,30 @@ impl LiveSession {
             }
             let session = self.inner.lock().await.session.clone();
             let auto_compact = engine.resolved_auto_compact(&session).await;
-            let (stale_driver, start_gen) = {
+            let (taken, start_gen) = {
                 let mut state = self.inner.lock().await;
                 if state.session.archived {
                     return Err(SessionError::Archived);
                 }
-                let in_use = is_busy(state.session.status)
-                    || !state.pending.is_empty()
-                    || !state.pending_questions.is_empty();
+                // 冷启动回合尚未投递给驱动，旧脏驱动不算在用，必须允许就地退役重建。
+                let in_use = !state.cold_launching()
+                    && (is_busy(state.session.status)
+                        || !state.pending.is_empty()
+                        || !state.pending_questions.is_empty());
                 if state.driver_matches_config(&auto_compact) || (state.driver.is_some() && in_use)
                 {
                     return Ok(());
                 }
                 state.mcp_dirty = false;
-                let stale = state
-                    .driver
-                    .is_some()
-                    .then(|| state.take_driver().0)
-                    .flatten();
-                (stale, state.driver_gen)
+                let taken = if state.driver.is_some() {
+                    state.take_driver()
+                } else {
+                    (None, None)
+                };
+                (taken, state.driver_gen)
             };
-            let had_stale = stale_driver.is_some();
-            if let Some(old_driver) = stale_driver {
-                tokio::spawn(stop_driver(old_driver));
-            }
+            // 摘除后立即退役并持久化 `process_alive=false` 快照，后续任一早期失败都不会丢失。
+            self.retire_and_persist(engine, taken, false).await;
             let provider = engine.providers.get(session.provider).ok_or_else(|| {
                 SessionError::Provider(format!("未注册厂商: {}", session.provider.as_str()))
             })?;
@@ -411,13 +378,7 @@ impl LiveSession {
             };
             let (boxed, mut rx) = match provider.open(spec).await {
                 Ok(pair) => pair,
-                Err(err) => {
-                    if had_stale {
-                        let (rev, session) = self.inner.lock().await.snapshot();
-                        let _ = self.persist_snapshot(engine, rev, &session, None).await;
-                    }
-                    return Err(provider_err(err));
-                }
+                Err(err) => return Err(provider_err(err)),
             };
             let driver: Arc<dyn DriverSession> = Arc::from(boxed);
             if session.external_id.is_some() {
@@ -501,7 +462,7 @@ impl LiveSession {
         engine: &Engine,
         min_idle: Option<Duration>,
     ) -> bool {
-        let (driver, session_to_emit) = {
+        let taken = {
             let mut state = self.inner.lock().await;
             if state.driver.is_none() || !state.can_detach_driver() {
                 return false;
@@ -513,26 +474,21 @@ impl LiveSession {
             }
             state.take_driver()
         };
-        if let Some(driver) = driver {
-            stop_driver(driver).await;
-            if let Some((rev, session)) = session_to_emit {
-                let _ = self.persist_snapshot(engine, rev, &session, None).await;
-            }
-            return true;
+        self.retire_and_persist(engine, taken, true).await
+    }
+
+    /// 退役已摘除的驱动并立即持久化广播离线快照，返回是否真有驱动被回收。
+    async fn retire_and_persist(&self, engine: &Engine, taken: TakenDriver, wait: bool) -> bool {
+        let had_driver = taken.0.is_some();
+        if let Some((rev, session)) = retire_driver(taken, wait).await {
+            let _ = self.persist_snapshot(engine, rev, &session, None).await;
         }
-        false
+        had_driver
     }
 
     async fn detach_driver(&self, wait: bool) -> Option<SessionSnapshot> {
-        let (driver, session_to_emit) = self.inner.lock().await.take_driver();
-        if let Some(driver) = driver {
-            if wait {
-                stop_driver(driver).await;
-            } else {
-                tokio::spawn(stop_driver(driver));
-            }
-        }
-        session_to_emit
+        let taken = self.inner.lock().await.take_driver();
+        retire_driver(taken, wait).await
     }
 
     pub(super) async fn force_stop(&self) -> Option<SessionSnapshot> {
@@ -577,6 +533,18 @@ pub(super) fn queue_snapshot(queue: &VecDeque<QueuedMessage>) -> Vec<QueuedMessa
                 .collect(),
         })
         .collect()
+}
+
+/// 所有摘除旧驱动入口的统一收尾：回收进程（`wait` 决定是否等待退出）并交还待广播的离线快照。
+async fn retire_driver((driver, snapshot): TakenDriver, wait: bool) -> Option<SessionSnapshot> {
+    if let Some(driver) = driver {
+        if wait {
+            stop_driver(driver).await;
+        } else {
+            tokio::spawn(stop_driver(driver));
+        }
+    }
+    snapshot
 }
 
 async fn stop_driver(driver: Arc<dyn DriverSession>) {

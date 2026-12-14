@@ -1,9 +1,9 @@
 // 会话历史加载与向前翻页：按单次请求缓冲身份与 Hub 代际号隔离过期回包，按序回放加载期事件。
 
-import { applyCollabTurnUpdated, mergeCollabSnapshot } from "./collaboration";
+import { applyCollabTurnUpdated, commitCollabSnapshot } from "./collaboration";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { errorText, reportError, toError, unexpected } from "./errors";
-import { loadingBuffers, useMesh, type LoadingBuffer } from "./store";
+import { applyContextWatermark, loadingBuffers, useMesh, type LoadingBuffer } from "./store";
 import {
   EMPTY_TIMELINE,
   foldEvents,
@@ -97,11 +97,7 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
             latestSession = env.event.session;
           }
         } else if (env.event.type === "context_updated" && (env.seq === 0 || env.seq > detailSeq)) {
-          latestSession = {
-            ...latestSession,
-            context_used: env.event.used,
-            context_limit: env.event.limit,
-          };
+          latestSession = applyContextWatermark(latestSession, env.event);
         } else if (env.event.type === "queue_updated" && (env.seq === 0 || env.seq > detailSeq)) {
           latestQueue = env.event.queue;
         }
@@ -134,13 +130,16 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
           };
         }
         const { [sessionId]: _dirty, ...restDirty } = s.collabDirty;
+        const snap = commitCollabSnapshot(
+          s.hubId,
+          s.collabs[sessionId],
+          detail.collab,
+          s.collabTurnEvents,
+        );
         let next = {
-          collabs: {
-            ...s.collabs,
-            [sessionId]: mergeCollabSnapshot(s.collabs[sessionId], detail.collab),
-          },
+          collabs: { ...s.collabs, [sessionId]: snap.collab },
           collabDirty: restDirty,
-          collabTurnEvents: s.collabTurnEvents,
+          collabTurnEvents: snap.collabTurnEvents,
         };
         for (const env of buffer.events) {
           if (env.event.type === "collab_turn_updated") {

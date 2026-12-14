@@ -1,6 +1,7 @@
 // 工作区「Git」标签页（只读增强）：本地/远程分支筛选、未提交改动直看 Diff、提交搜索、拓扑提交图与按文件查看单次提交 Diff。
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { DiffLines } from "../../components/DiffLines";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Tag } from "../../components/controls";
 import { SearchableSelect } from "../../components/SearchableSelect";
@@ -58,26 +59,6 @@ const CommitRail = memo(function CommitRail({ row }: { row: GraphRow }) {
     </svg>
   );
 });
-
-const DiffLines = memo(function DiffLines({ diff }: { diff: string }) {
-  const lines = useMemo(() => diff.split("\n"), [diff]);
-  return (
-    <pre className={styles.diff}>
-      {lines.map((line, i) => (
-        <div key={i} className={diffLineClass(line)}>
-          {line || " "}
-        </div>
-      ))}
-    </pre>
-  );
-});
-
-function diffLineClass(line: string): string | undefined {
-  if (line.startsWith("+") && !line.startsWith("+++")) return styles.diffAdd;
-  if (line.startsWith("-") && !line.startsWith("---")) return styles.diffDel;
-  if (line.startsWith("@@")) return styles.diffHunk;
-  return styles.diffCtx;
-}
 
 function branchTrackMeta(b: { ahead: number; behind: number }): string | undefined {
   const track = [b.ahead > 0 ? `↑${b.ahead}` : "", b.behind > 0 ? `↓${b.behind}` : ""]

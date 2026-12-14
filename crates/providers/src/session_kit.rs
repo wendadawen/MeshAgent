@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::{Mutex as StateLock, MutexGuard};
 use std::time::Duration;
 
-use mesh_protocol::{ExternalMcpServer, ProviderInfo, ProviderKind};
+use mesh_protocol::{
+    ErrorCode, ErrorPayload, ExternalMcpServer, ProviderInfo, ProviderKind, TurnUsage,
+};
 use serde_json::Value;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tracing::warn;
@@ -99,6 +101,25 @@ pub(crate) fn log_process_exit(
         warn!("{driver_name} 常驻进程退出，stderr: {stderr}");
     }
     stderr
+}
+
+/// 回合终态归一化并推送 `TurnFinished`：已取消的轮次一律按打断收尾，且不携带成功标记与错误。
+///
+/// 调用方须先经 `TurnFlags::finish_turn` 认领收尾权并传入其返回的 `cancelled`。
+pub(crate) fn emit_turn_finished(
+    events: &mpsc::UnboundedSender<DriverEvent>,
+    cancelled: bool,
+    ok: bool,
+    interrupted: bool,
+    error: Option<ErrorPayload>,
+    usage: Option<TurnUsage>,
+) {
+    let _ = events.send(DriverEvent::TurnFinished {
+        ok: ok && !cancelled,
+        interrupted: interrupted || cancelled,
+        error: error.filter(|_| !cancelled),
+        usage,
+    });
 }
 
 /// 轮号和状态在同一短临界区内变更，过期任务不能用上一轮的检查结果结束新轮。
@@ -318,8 +339,10 @@ impl<T: LiveProcess> ConnSlot<T> {
             .cloned()
     }
 
+    /// 先摘槽并释放槽锁，再等待进程回收，期间 `get_alive` / `is_current` 不被阻塞。
     pub(crate) async fn shutdown(&self) {
-        if let Some(conn) = self.inner.lock().await.take() {
+        let conn = self.inner.lock().await.take();
+        if let Some(conn) = conn {
             conn.shutdown().await;
         }
     }
@@ -376,5 +399,103 @@ impl<T: LiveProcess> ConnSlot<T> {
                 pid: None,
             },
         }
+    }
+}
+
+/// 连接关闭收尾所需的上下文（驱动名、原始 stderr 与回合/事件通道）。
+pub(crate) struct ConnClosed<'a> {
+    pub driver: &'a str,
+    pub stderr: &'a str,
+    pub mcp_servers: &'a [ExternalMcpServer],
+    pub flags: &'a TurnFlags,
+    pub events: &'a mpsc::UnboundedSender<DriverEvent>,
+}
+
+/// 连接关闭统一收尾：清槽 -> 记录退出日志 -> 以 `AgentExited` 结束在途回合 -> 广播进程离线。
+///
+/// `is_owner` 判定退出的连接是否仍占据槽位；旧连接退出返回 `false` 且不做任何收尾。
+/// `finish_turn(轮号, 是否被取消, 错误)` 由驱动实现各自的回合收尾（含私有状态清理）。
+pub(crate) async fn on_conn_closed<T, Fut>(
+    slot: &ConnSlot<T>,
+    is_owner: impl FnOnce(&Arc<T>) -> bool,
+    closed: ConnClosed<'_>,
+    finish_turn: impl FnOnce(u64, bool, Option<ErrorPayload>) -> Fut,
+) -> bool
+where
+    T: LiveProcess,
+    Fut: Future<Output = ()>,
+{
+    let turn_gen = closed.flags.current();
+    if !slot.clear_if(is_owner).await {
+        return false;
+    }
+    let stderr = log_process_exit(
+        closed.driver,
+        closed.stderr,
+        closed.mcp_servers,
+        closed.flags.is_stopped(),
+    );
+    if let Some(turn_gen) = turn_gen {
+        let cancelled = closed.flags.is_cancelled();
+        let error = (!cancelled).then(|| ErrorPayload::new(ErrorCode::AgentExited, stderr));
+        finish_turn(turn_gen, cancelled, error).await;
+    }
+    let _ = closed
+        .events
+        .send(DriverEvent::ProcessStateChanged { alive: false });
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SlowConn {
+        started: Notify,
+        release: Notify,
+    }
+
+    impl LiveProcess for SlowConn {
+        fn is_closed(&self) -> bool {
+            false
+        }
+
+        fn pid(&self) -> Option<u32> {
+            None
+        }
+
+        async fn shutdown(&self) {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_hold_slot_lock_while_reaping() {
+        let slot = Arc::new(ConnSlot::default());
+        let conn = Arc::new(SlowConn {
+            started: Notify::new(),
+            release: Notify::new(),
+        });
+        slot.set(Arc::clone(&conn)).await;
+        let task = tokio::spawn({
+            let slot = Arc::clone(&slot);
+            async move { slot.shutdown().await }
+        });
+        conn.started.notified().await;
+
+        let probe = async {
+            assert!(slot.get_alive().await.is_none());
+            assert!(!slot.is_current(&conn).await);
+        };
+        tokio::time::timeout(Duration::from_secs(2), probe)
+            .await
+            .expect("shutdown 期间槽位查询不应被阻塞");
+
+        conn.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("shutdown 应在连接释放后返回")
+            .expect("shutdown 任务异常");
     }
 }

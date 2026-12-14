@@ -170,7 +170,7 @@ async fn failed_send_detaches_dirty_driver_without_waiting_for_the_idle_sweep() 
     );
     let state = live.inner.lock().await;
     assert!(state.driver.is_none() && !state.mcp_dirty);
-    assert!(state.turn_id.is_none());
+    assert!(state.turn_id().is_none());
     assert_eq!(state.session.status, SessionStatus::Error);
     Ok(())
 }

@@ -4,11 +4,16 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MOCK_HUB_ID } from "../src/bridge/mockHub";
 import { COLLAB_PARENT_ID, createCollabMockBridge } from "./fixtures/mockCollab";
-import type { CollabChild, CollabTurn } from "../src/protocol";
+import type { CollabChild, CollabTurn, Session } from "../src/protocol";
 import { ensureLoaded } from "../src/state/actions";
-import { partitionCollabChildren } from "../src/state/collaboration";
+import {
+  childState,
+  isChildSettledAndHandled,
+  mergeCollabSnapshot,
+  partitionCollabChildren,
+} from "../src/state/collaboration";
 import * as connection from "../src/state/connection";
-import { useMesh } from "../src/state/store";
+import { ingest, useMesh } from "../src/state/store";
 import { ChatView } from "../src/views/chat/ChatView";
 
 function makeTurn(
@@ -85,6 +90,45 @@ describe("协作批次聚焦、历史收纳与单项停止", () => {
       "done-unhandled",
     ]);
     expect(history.map((c) => c.child_id)).toEqual(["hist-new", "hist-old"]);
+  });
+
+  it("未开始的新子会话留在活跃区，已归档零轮次仍进历史；迟到 running 不回写已终态轮次", () => {
+    const fresh: CollabChild = {
+      child_id: "fresh",
+      title: "新协作",
+      provider: "codex",
+      model: "gpt-5.6-mini",
+      status: "idle",
+      archived: false,
+      turns: [],
+    };
+    const archivedEmpty: CollabChild = { ...fresh, child_id: "old", archived: true };
+    expect(childState(fresh)).toBe("preparing");
+    expect(isChildSettledAndHandled(fresh)).toBe(false);
+    expect(isChildSettledAndHandled(archivedEmpty)).toBe(true);
+    const split = partitionCollabChildren([fresh, archivedEmpty]);
+    expect(split.active.map((c) => c.child_id)).toEqual(["fresh"]);
+    expect(split.history.map((c) => c.child_id)).toEqual(["old"]);
+
+    const base = { ...fresh, child_id: "c" };
+    expect(
+      mergeCollabSnapshot(undefined, [
+        { ...base, status: "running", turns: [makeTurn("c", "done", 1000, 2000)] },
+      ])[0]?.status,
+    ).toBe("idle");
+    expect(
+      mergeCollabSnapshot(undefined, [
+        { ...base, status: "running", turns: [makeTurn("c", "error", 1000, null)] },
+      ])[0]?.status,
+    ).toBe("error");
+    expect(
+      mergeCollabSnapshot(undefined, [
+        { ...base, status: "waiting_approval", turns: [makeTurn("c", "running", 1000, null)] },
+      ])[0]?.status,
+    ).toBe("waiting_approval");
+    expect(
+      mergeCollabSnapshot(undefined, [{ ...base, status: "running", turns: [] }])[0]?.status,
+    ).toBe("running");
   });
 
   it("长会话折叠头部聚焦当前批次，展开支持单项停止并默认收纳历史协作", async () => {
@@ -173,5 +217,83 @@ describe("协作批次聚焦、历史收纳与单项停止", () => {
       ),
     ).toEqual(["h-5", "h-4", "h-3", "h-2", "h-1", "h-0"]);
     expect(within(histList).queryByRole("button", { name: /^停止 / })).toBeNull();
+  });
+
+  it("展开中的运行轮次进入或退出待审批时重拉明细", async () => {
+    useMesh.setState({ collabs: {}, collabDirty: {}, collabTurnEvents: {}, timelines: {} });
+    const bridge = createCollabMockBridge("collaboration");
+    const rawInvoke = bridge.invoke.bind(bridge);
+    const turnCalls: string[] = [];
+    vi.spyOn(bridge, "invoke").mockImplementation(async (hubId, cmd) => {
+      if (cmd.type === "get_collab_turn_events") turnCalls.push(cmd.turn_id);
+      return rawInvoke(hubId, cmd);
+    });
+    stopBoot = connection.startConnection(bridge);
+    await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
+    await act(async () => {
+      useMesh.setState({
+        activeId: COLLAB_PARENT_ID,
+        mode: "chat",
+        narrowView: "chat",
+        newChat: null,
+        timelines: {},
+      });
+      await ensureLoaded(COLLAB_PARENT_ID);
+    });
+    render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
+    const collab = screen.getByRole("region", { name: "协作会话" });
+    fireEvent.click(within(collab).getByRole("button", { name: /协作/ }));
+    const childRow = collab.querySelector('[data-collab-child="s-collab-4"]');
+    if (!(childRow instanceof HTMLElement)) throw new Error("缺少归档压测");
+    fireEvent.click(
+      within(childRow).getByRole("button", {
+        name: (name) => name.includes("归档压测") && !name.startsWith("停止"),
+      }),
+    );
+    fireEvent.click(within(childRow).getByRole("button", { name: /第 2 轮/ }));
+    await waitFor(() => expect(turnCalls).toEqual(["ct-4-2"]));
+
+    const child = useMesh.getState().sessions.find((s) => s.id === "s-collab-4");
+    if (!child) throw new Error("缺少运行中子会话");
+    act(() => {
+      ingest([
+        {
+          seq: useMesh.getState().lastSeq + 1,
+          ts: Date.now(),
+          session_id: child.id,
+          event: {
+            type: "approval_requested",
+            request: {
+              id: "ap-run",
+              session_id: child.id,
+              tool_name: "bash",
+              summary: "ls",
+              detail: null,
+              created_at: Date.now(),
+            },
+          },
+        },
+      ]);
+    });
+    await waitFor(() => expect(turnCalls).toHaveLength(2));
+    const pushStatus = (status: Session["status"]) => {
+      act(() => {
+        ingest([
+          {
+            seq: useMesh.getState().lastSeq + 1,
+            ts: Date.now(),
+            session_id: child.id,
+            event: {
+              type: "session_updated",
+              session: { ...child, status, updated_at: Date.now() },
+            },
+          },
+        ]);
+      });
+    };
+    pushStatus("waiting_approval");
+    await waitFor(() => expect(turnCalls).toHaveLength(3));
+    pushStatus("running");
+    await waitFor(() => expect(turnCalls).toHaveLength(4));
   });
 });

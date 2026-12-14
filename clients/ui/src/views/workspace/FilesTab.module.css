@@ -91,22 +91,31 @@
   opacity: 0.5;
 }
 
-.row[data-git="M"] .name {
-  color: var(--color-warn);
+/* Git 状态统一色板变量，供行名、角标、目录圆点与预览头部复用。 */
+.root [data-git="M"] {
+  --git-fg: var(--color-warn);
+  --git-bg: var(--color-warn-soft);
 }
 
-.row[data-git="U"] .name,
-.row[data-git="A"] .name {
-  color: var(--color-ok);
+.root [data-git="U"],
+.root [data-git="A"] {
+  --git-fg: var(--color-ok);
+  --git-bg: var(--color-ok-soft);
 }
 
-.row[data-git="R"] .name {
-  color: var(--color-accent);
+.root [data-git="R"] {
+  --git-fg: var(--color-accent);
+  --git-bg: var(--color-accent-soft);
 }
 
-.row[data-git="D"] .name,
-.row[data-git="C"] .name {
-  color: var(--color-err);
+.root [data-git="D"],
+.root [data-git="C"] {
+  --git-fg: var(--color-err);
+  --git-bg: var(--color-err-soft);
+}
+
+.row[data-git] .name {
+  color: var(--git-fg, inherit);
 }
 
 .guide {
@@ -164,25 +173,7 @@
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   font-weight: 700;
-  color: var(--color-text-3);
-}
-
-.gitBadge[data-git="M"] {
-  color: var(--color-warn);
-}
-
-.gitBadge[data-git="U"],
-.gitBadge[data-git="A"] {
-  color: var(--color-ok);
-}
-
-.gitBadge[data-git="R"] {
-  color: var(--color-accent);
-}
-
-.gitBadge[data-git="D"],
-.gitBadge[data-git="C"] {
-  color: var(--color-err);
+  color: var(--git-fg, var(--color-text-3));
 }
 
 .gitDot {
@@ -191,25 +182,7 @@
   height: 6px;
   margin-right: 4px;
   border-radius: var(--radius-full);
-  background: var(--color-text-3);
-}
-
-.gitDot[data-git="M"] {
-  background: var(--color-warn);
-}
-
-.gitDot[data-git="U"],
-.gitDot[data-git="A"] {
-  background: var(--color-ok);
-}
-
-.gitDot[data-git="R"] {
-  background: var(--color-accent);
-}
-
-.gitDot[data-git="D"],
-.gitDot[data-git="C"] {
-  background: var(--color-err);
+  background: var(--git-fg, var(--color-text-3));
 }
 
 .matchRow {
@@ -315,33 +288,11 @@
   flex: none;
   padding: 1px 5px;
   border-radius: var(--radius-sm);
-  background: var(--color-surface-sub);
+  background: var(--git-bg, var(--color-surface-sub));
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   font-weight: 700;
-  color: var(--color-text-3);
-}
-
-.gitChip[data-git="M"] {
-  background: var(--color-warn-soft);
-  color: var(--color-warn);
-}
-
-.gitChip[data-git="U"],
-.gitChip[data-git="A"] {
-  background: var(--color-ok-soft);
-  color: var(--color-ok);
-}
-
-.gitChip[data-git="R"] {
-  background: var(--color-accent-soft);
-  color: var(--color-accent);
-}
-
-.gitChip[data-git="D"],
-.gitChip[data-git="C"] {
-  background: var(--color-err-soft);
-  color: var(--color-err);
+  color: var(--git-fg, var(--color-text-3));
 }
 
 .diffWrap {
@@ -362,45 +313,6 @@
   border-bottom: 1px solid var(--color-line);
   font-size: var(--fs-2xs);
   color: var(--color-text-3);
-}
-
-.diffPre {
-  flex: 1;
-  min-height: 0;
-  margin: 0;
-  padding: 8px 0;
-  overflow: auto;
-  background: var(--color-surface);
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  line-height: 1.55;
-  font-variant-ligatures: none;
-}
-
-.diffAdd {
-  min-width: max-content;
-  padding: 0 10px;
-  background: var(--color-ok-soft);
-  color: var(--color-ok);
-}
-
-.diffDel {
-  min-width: max-content;
-  padding: 0 10px;
-  background: var(--color-err-soft);
-  color: var(--color-err);
-}
-
-.diffHunk {
-  min-width: max-content;
-  padding: 0 10px;
-  color: var(--color-accent);
-}
-
-.diffCtx {
-  min-width: max-content;
-  padding: 0 10px;
-  color: var(--color-text-2);
 }
 
 .mdWrap {

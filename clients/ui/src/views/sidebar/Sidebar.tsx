@@ -7,7 +7,7 @@ import { archive, openNewChat, selectSession } from "../../state/actions";
 import { capabilities } from "../../state/connection";
 import { useMesh } from "../../state/store";
 import { openDialog, openSettings } from "../../state/ui";
-import { SessionList, type SessionViewFilter } from "./SessionList";
+import { isActiveTopSession, SessionList, type SessionViewFilter } from "./SessionList";
 import { SessionRow } from "./SessionRow";
 import { HubMenu, InboxMenu } from "./SidebarMenus";
 import styles from "./Sidebar.module.css";
@@ -32,18 +32,11 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
       }
     }
     const liveTop = sessions.filter((x) => !x.archived && !x.parent_id);
-    const active = liveTop.filter(
-      (x) =>
-        x.status === "running" ||
-        x.status === "waiting_approval" ||
-        x.unread ||
-        busyParents.has(x.id),
-    ).length;
     return {
       archived: sessions.filter((x) => x.archived && !x.parent_id),
       kidsByParent: kids,
       topCount: liveTop.length,
-      activeCount: active,
+      activeCount: sessions.filter((x) => isActiveTopSession(x, busyParents)).length,
     };
   }, [sessions]);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));

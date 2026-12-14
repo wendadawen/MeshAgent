@@ -5,14 +5,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_protocol::{
-    ApprovalDecision, ErrorCode, ErrorPayload, ExternalMcpServer, PermissionMode, TurnUsage,
-};
+use mesh_protocol::{ApprovalDecision, ErrorPayload, ExternalMcpServer, PermissionMode, TurnUsage};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use uuid::Uuid;
 
+#[cfg(not(test))]
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const CONTROL_TIMEOUT: Duration = Duration::from_millis(300);
+/// 常驻进程退出时唤醒控制请求的错误前缀，`resume_session_missing` 据此识别进程退出类失败。
+const EXIT_REASON_PREFIX: &str = "Claude 常驻进程";
 
 use crate::claude::control::{
     build_claude_args, build_control_error, build_control_request, build_permission_response,
@@ -20,8 +23,10 @@ use crate::claude::control::{
 };
 use crate::claude::map::ClaudeTurnParser;
 use crate::claude::quota::ClaudeQuotaCache;
-use crate::process::PrivateTempFile;
-use crate::session_kit::{ConnSlot, PendingMap, TurnFlags, log_process_exit};
+use crate::process::{PrivateTempFile, redact_mcp_secrets};
+use crate::session_kit::{
+    ConnClosed, ConnSlot, PendingMap, TurnFlags, emit_turn_finished, on_conn_closed,
+};
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, ProviderError};
 
@@ -107,8 +112,12 @@ impl ClaudeState {
                 .await
             {
                 Ok(pair) => pair,
-                Err(err) if saved_id.is_some() && !self.flags.is_stopped() => {
-                    // 旧 `--resume` 会话失效时先确认回退新建成功，再清 external_id 并触发重建交接。
+                Err(err)
+                    if saved_id.is_some()
+                        && !self.flags.is_stopped()
+                        && resume_session_missing(&err) =>
+                {
+                    // 仅当旧 `--resume` 会话明确不存在时才先确认回退新建成功，再清 external_id 并触发重建交接。
                     reset_reason = Some(format!("Claude 续聊失败，已自动回退新建会话: {err}"));
                     self.spawn_and_init(None, &desired_model, desired_effort.as_deref())
                         .await?
@@ -266,12 +275,7 @@ impl ClaudeState {
             return;
         };
         self.cancel_pending_requests(false).await;
-        let _ = self.events.send(DriverEvent::TurnFinished {
-            ok: ok && !cancelled,
-            interrupted: interrupted || cancelled,
-            error: error.filter(|_| !cancelled),
-            usage,
-        });
+        emit_turn_finished(&self.events, cancelled, ok, interrupted, error, usage);
     }
 
     pub(super) async fn cancel_pending_requests(&self, interrupt: bool) {
@@ -347,56 +351,56 @@ async fn pump_claude(
         }
     }
 
-    let turn_gen = state.flags.current();
     let raw_stderr = channel.stderr_snapshot().await;
-    // 仅唤醒归属当前退出通道的控制请求，杜绝旧通道退出误杀新通道正在进行的 initialize 握手。
-    let owner_ptr = Arc::as_ptr(&channel) as usize;
-    let is_current = state
-        .channel
-        .clear_if(|cur| Arc::ptr_eq(cur, &channel))
-        .await;
-    let stderr = if is_current {
-        log_process_exit(
-            "Claude",
-            &raw_stderr,
-            &state.mcp_servers,
-            state.flags.is_stopped(),
-        )
+    wake_control_waiters(&state, &channel, &raw_stderr).await;
+    on_conn_closed(
+        &state.channel,
+        |cur| Arc::ptr_eq(cur, &channel),
+        ConnClosed {
+            driver: "Claude",
+            stderr: &raw_stderr,
+            mcp_servers: &state.mcp_servers,
+            flags: &state.flags,
+            events: &state.events,
+        },
+        |turn_gen, cancelled, error| state.finish_turn(turn_gen, false, cancelled, error, None),
+    )
+    .await;
+}
+
+/// 仅唤醒归属退出通道的控制请求，杜绝旧通道退出误杀新通道正在进行的 initialize 握手。
+async fn wake_control_waiters(state: &ClaudeState, channel: &Arc<NdjsonChannel>, raw_stderr: &str) {
+    let owner_ptr = Arc::as_ptr(channel) as usize;
+    let stderr = redact_mcp_secrets(raw_stderr, &state.mcp_servers);
+    let reason = if stderr.is_empty() {
+        format!("{EXIT_REASON_PREFIX}已退出")
     } else {
-        crate::process::redact_mcp_secrets(&raw_stderr, &state.mcp_servers)
+        format!("{EXIT_REASON_PREFIX}退出: {stderr}")
     };
-    {
-        let reason = if stderr.is_empty() {
-            "Claude 常驻进程已退出".to_string()
-        } else {
-            format!("Claude 常驻进程退出: {stderr}")
-        };
-        let mut waiters = state.control_waiters.lock().await;
-        let matching: Vec<String> = waiters
-            .iter()
-            .filter(|(_, (ptr, _))| *ptr == owner_ptr)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in matching {
-            if let Some((_, waiter)) = waiters.remove(&key) {
-                let _ = waiter.send(Err(ProviderError::Process(reason.clone())));
-            }
+    let mut waiters = state.control_waiters.lock().await;
+    let matching: Vec<String> = waiters
+        .iter()
+        .filter(|(_, (ptr, _))| *ptr == owner_ptr)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in matching {
+        if let Some((_, waiter)) = waiters.remove(&key) {
+            let _ = waiter.send(Err(ProviderError::Process(reason.clone())));
         }
     }
-    if !is_current {
-        return;
-    }
+}
 
-    if let Some(turn_gen) = turn_gen {
-        let cancelled = state.flags.is_cancelled();
-        let error = (!cancelled).then(|| ErrorPayload::new(ErrorCode::AgentExited, stderr));
-        state
-            .finish_turn(turn_gen, false, cancelled, error, None)
-            .await;
-    }
-    let _ = state
-        .events
-        .send(DriverEvent::ProcessStateChanged { alive: false });
+/// 判定握手失败是否明确源于旧 `--resume` 会话已不存在（进程退出且 stderr 带会话缺失特征）。
+/// 超时、通道瞬断与启动 I/O 失败均不属于此类，必须保留原 `external_id` 上抛。
+fn resume_session_missing(err: &ProviderError) -> bool {
+    let ProviderError::Process(detail) = err else {
+        return false;
+    };
+    let lowered = detail.to_lowercase();
+    detail.starts_with(EXIT_REASON_PREFIX)
+        && ["no conversation found", "session not found"]
+            .iter()
+            .any(|marker| lowered.contains(marker))
 }
 
 async fn handle_inbound_message(

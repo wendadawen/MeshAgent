@@ -104,6 +104,35 @@ async fn compact_runs_lifecycle_and_rejects_busy() -> TestResult {
 }
 
 #[tokio::test]
+async fn compact_rejects_unsupported_provider_without_fake_failed_turn() -> TestResult {
+    let Harness {
+        manager,
+        dir,
+        opens,
+        ..
+    } = harness().await?;
+    let mut params = mock_params(Some(dir.to_string_lossy().into_owned()), None, None);
+    params.provider = ProviderKind::Claude;
+    let session = manager.create_session(params).await?;
+    let mut rx = manager.subscribe();
+
+    let err = manager.compact_session(&session.id).await.err();
+    assert!(
+        matches!(err, Some(crate::sessions::SessionError::InvalidInput(_))),
+        "{err:?}"
+    );
+
+    let detail = manager.get_session_detail(&session.id, None, None).await?;
+    assert_eq!(detail.session.status, SessionStatus::Idle);
+    assert!(!detail.session.unread);
+    assert!(opens.lock().await.is_empty(), "不支持压缩时不应拉起驱动");
+    assert!(rx.try_recv().is_err(), "不应广播任何回合事件");
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn archive_and_idle_reap_release_idle_drivers_but_keep_busy() -> TestResult {
     let Harness {
         manager, dir, log, ..
@@ -499,22 +528,22 @@ async fn mcp_dirty_marked_while_busy_detaches_driver_once_turn_finishes() -> Tes
     let (data_dir, work_dir) = (dir.join("data"), dir.join("work"));
     tokio::fs::create_dir_all(&data_dir).await?;
     tokio::fs::create_dir_all(&work_dir).await?;
-    let store = Arc::new(SqliteStore::open_in_memory().await?);
     let mut providers = ProviderRegistry::new();
     providers.register(Arc::new(mesh_providers::MockDriver::new()));
-    let manager = SessionManager::new(store, Arc::new(providers), data_dir);
+    let manager = SessionManager::new(
+        Arc::new(SqliteStore::open_in_memory().await?),
+        Arc::new(providers),
+        data_dir,
+    );
     let mut rx = manager.subscribe();
     let cwd = Some(work_dir.to_string_lossy().into_owned());
     let s = manager.create_session(mock_params(cwd, None, None)).await?;
-    // 启动受控慢轮次，确保 mark_all_mcp_dirty 发生在繁忙态。
     manager
         .send_message(&s.id, "[slow] busy", vec![], false)
         .await?;
     wait_event(&mut rx, |e| matches!(e, Event::TextDelta { .. })).await?;
     manager.mark_all_mcp_dirty().await;
     assert!(manager.driver_of(&s.id).await.is_some());
-
-    // 打断收尾转空闲后，必须立即卸载已过期驱动并广播 process_alive=false。
     manager.interrupt_session(&s.id).await?;
     wait_event(&mut rx, |e| {
         matches!(e, Event::SessionUpdated { session } if session.id == s.id && !session.process_alive)
@@ -558,14 +587,11 @@ async fn history_byte_budget_returns_latest_tail_and_cursor_keeps_every_event() 
         .manager
         .get_session_detail(&session.id, Some(seqs[1]), Some(300))
         .await?;
-    assert!(!previous.has_more);
-    assert_eq!(previous.events.last().map(|e| e.seq), Some(seqs[0]));
+    assert!(!previous.has_more && previous.events.last().map(|e| e.seq) == Some(seqs[0]));
     // 即使单个事件也超预算，仍必须保留它并让游标能推进。
     page.events.insert(0, previous.events[0].clone());
-    assert!(trim_history_bytes(&mut page.events, 1)?);
-    assert_eq!(page.events.len(), 1);
-    assert_eq!(page.events[0].seq, seqs[1]);
-    assert!(!trim_history_bytes(&mut page.events, 1)?);
+    assert!(trim_history_bytes(&mut page.events, 1)? && page.events.len() == 1);
+    assert!(page.events[0].seq == seqs[1] && !trim_history_bytes(&mut page.events, 1)?);
     let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }

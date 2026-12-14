@@ -78,7 +78,6 @@ export function FilePreviewPane(props: {
   const [svgBlobUrl, setSvgBlobUrl] = useState<string | null>(null);
   const moreRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
-  const prevPathRef = useRef(file.path);
   const scopeRef = useRef({ hubId, sessionId, path: file.path });
   if (
     scopeRef.current.hubId !== hubId ||
@@ -190,14 +189,6 @@ export function FilePreviewPane(props: {
   const matchedLineSet = useMemo(() => new Set(matchedLineNos), [matchedLineNos]);
   const safeHitIdx = matchedLineNos.length > 0 ? activeHitIdx % matchedLineNos.length : 0;
   const activeSearchLine = matchedLineNos[safeHitIdx] ?? null;
-
-  useEffect(() => {
-    if (prevPathRef.current === file.path) return;
-    prevPathRef.current = file.path;
-    setSearchOpen(false);
-    setSearchQuery("");
-    setActiveHitIdx(0);
-  }, [file.path]);
 
   useEffect(() => {
     setActiveHitIdx(0);

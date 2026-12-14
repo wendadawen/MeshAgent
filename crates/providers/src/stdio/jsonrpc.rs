@@ -4,6 +4,7 @@
 //! 供 ACP（Cursor / Antigravity）与 Codex `app-server` 共同复用。
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -90,6 +91,29 @@ impl JsonRpcClient {
             closed,
         };
         (client, inbound_rx)
+    }
+
+    /// 拉起子进程并完成 `initialize` 握手：spawn -> 启动入站泵 -> 带超时握手，失败即回收子进程。
+    pub(crate) async fn launch_with_init(
+        bin: &Path,
+        args: &[String],
+        cwd: &Path,
+        env: &[(String, String)],
+        init_params: Value,
+        timeout: Duration,
+        spawn_pump: impl FnOnce(Arc<Self>, mpsc::Receiver<RpcInbound>),
+    ) -> Result<(Arc<Self>, Value), ProviderError> {
+        let (channel, raw_rx) = NdjsonChannel::spawn(bin, args, cwd, env)?;
+        let (rpc, inbound_rx) = Self::new(channel, raw_rx);
+        let rpc = Arc::new(rpc);
+        spawn_pump(Arc::clone(&rpc), inbound_rx);
+        match rpc.call("initialize", init_params, Some(timeout)).await {
+            Ok(init) => Ok((rpc, init)),
+            Err(err) => {
+                rpc.shutdown().await;
+                Err(err)
+            }
+        }
     }
 
     /// 投递并等待入站同步栅栏，保证此前全部 `Notification` 已由 `pump_inbound` 消费完毕。

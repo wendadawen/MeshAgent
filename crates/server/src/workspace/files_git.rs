@@ -1,25 +1,16 @@
 //! 目录树 Git 状态与 `.gitignore` 标注：为 `list_files` 结果补充文件变更标、目录冒泡状态与忽略降噪标记。
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path};
+use std::path::Path;
 use std::time::Duration;
 
 use mesh_protocol::FileEntry;
 
-use crate::workspace::git::{resolve_repo_root, run_git_io};
-use crate::workspace::git_diff_filter::is_repo_path_sensitive;
+use crate::workspace::files::to_slash_path;
+use crate::workspace::git::{resolve_repo_root_with_timeout, run_git_io};
+use crate::workspace::git_diff_filter::{is_raw_repo_path_sensitive, parse_porcelain_z};
 
 const GIT_TREE_TIMEOUT: Duration = Duration::from_secs(5);
-
-fn to_slash_path(path: &Path) -> String {
-    path.components()
-        .filter_map(|c| match c {
-            Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
 
 fn join_repo_rel(prefix: &str, rel: &str) -> String {
     if prefix.is_empty() {
@@ -92,20 +83,18 @@ pub(super) async fn annotate_entries(
     if entries.is_empty() {
         return;
     }
-    let Ok(Some(repo_root)) = resolve_repo_root(target).await else {
+    let Ok(Some(repo_root)) = resolve_repo_root_with_timeout(target, GIT_TREE_TIMEOUT).await else {
         return;
     };
     let canon_repo = tokio::fs::canonicalize(&repo_root)
         .await
         .unwrap_or(repo_root);
-    let (Ok(cwd_strip), Ok(target_strip)) = (
-        canon_root.strip_prefix(&canon_repo),
-        target.strip_prefix(&canon_repo),
-    ) else {
+    let Ok(target_strip) = target.strip_prefix(&canon_repo) else {
         return;
     };
-    let cwd_prefix = to_slash_path(cwd_strip);
     let target_repo_rel = to_slash_path(target_strip);
+    // 仅当会话根与当前仓库根一致（位于同一仓库子目录）时下发 git_path，避免子模块或多仓库父目录单文件 Diff 跨仓错配。
+    let emit_git_path = canon_root != canon_repo && canon_root.starts_with(&canon_repo);
 
     let mut status_args: Vec<&str> = vec![
         "--literal-pathspecs",
@@ -122,7 +111,7 @@ pub(super) async fn annotate_entries(
     // 仅为当前目录可见条目批量检查 .gitignore，目录项追加尾部斜杠以兼容含尾斜杠规则。
     let mut ignore_stdin = Vec::new();
     for entry in entries.iter() {
-        let repo_rel = join_repo_rel(&cwd_prefix, &entry.path);
+        let repo_rel = join_repo_rel(&target_repo_rel, &entry.name);
         ignore_stdin.extend_from_slice(repo_rel.as_bytes());
         if entry.is_dir {
             ignore_stdin.push(b'/');
@@ -155,7 +144,7 @@ pub(super) async fn annotate_entries(
 
     let mut by_name: HashMap<String, usize> = HashMap::with_capacity(entries.len());
     for (idx, entry) in entries.iter_mut().enumerate() {
-        let repo_rel = join_repo_rel(&cwd_prefix, &entry.path);
+        let repo_rel = join_repo_rel(&target_repo_rel, &entry.name);
         if ignored_set.contains(&repo_rel) {
             entry.git_ignored = true;
         }
@@ -176,47 +165,23 @@ pub(super) async fn annotate_entries(
     };
     let mut target_inside_untracked = false;
 
-    let mut iter = status_out.stdout.split('\0');
-    while let Some(rec) = iter.next() {
-        if rec.len() < 4 {
-            continue;
-        }
-        let bytes = rec.as_bytes();
-        let x = bytes[0] as char;
-        let y = bytes[1] as char;
-        if bytes[2] != b' ' {
-            continue;
-        }
-        let raw_path = &rec[3..];
-        let orig_path = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
-            iter.next()
-        } else {
-            None
-        };
-        let is_trailing_dir = raw_path.ends_with('/');
-        let clean = raw_path.trim_end_matches('/');
-        if clean.is_empty()
-            || is_repo_path_sensitive(&canon_repo, data_dir, clean)
-            || orig_path.is_some_and(|orig| is_repo_path_sensitive(&canon_repo, data_dir, orig))
-        {
-            continue;
-        }
-        let Some((code, staged_only)) = classify_xy(x, y) else {
+    for rec in parse_porcelain_z(&status_out.stdout, &canon_repo, data_dir) {
+        let Some((code, staged_only)) = classify_xy(rec.x, rec.y) else {
             continue;
         };
 
-        if x == '?'
-            && y == '?'
-            && is_trailing_dir
-            && (clean == target_repo_rel
+        if rec.x == '?'
+            && rec.y == '?'
+            && rec.is_trailing_dir
+            && (rec.path == target_repo_rel
                 || (!target_repo_rel.is_empty()
-                    && target_repo_rel.starts_with(&format!("{clean}/"))))
+                    && target_repo_rel.starts_with(&format!("{}/", rec.path))))
         {
             target_inside_untracked = true;
             continue;
         }
 
-        let Some(rest) = clean.strip_prefix(&target_prefix) else {
+        let Some(rest) = rec.path.strip_prefix(&target_prefix) else {
             continue;
         };
         if let Some((child_dir, _)) = rest.split_once('/') {
@@ -239,17 +204,17 @@ pub(super) async fn annotate_entries(
             if entry.git_ignored || entry.git_status.is_some() {
                 continue;
             }
-            let repo_rel = join_repo_rel(&cwd_prefix, &entry.path);
-            if !is_repo_path_sensitive(&canon_repo, data_dir, &repo_rel) {
+            let repo_rel = join_repo_rel(&target_repo_rel, &entry.name);
+            if !is_raw_repo_path_sensitive(&canon_repo, data_dir, &repo_rel) {
                 entry.git_status = Some("U".into());
             }
         }
     }
 
-    if !cwd_prefix.is_empty() {
+    if emit_git_path {
         for entry in entries.iter_mut() {
             if !entry.is_dir && entry.git_status.is_some() {
-                entry.git_path = Some(join_repo_rel(&cwd_prefix, &entry.path));
+                entry.git_path = Some(join_repo_rel(&target_repo_rel, &entry.name));
             }
         }
     }
@@ -394,5 +359,144 @@ mod tests {
             .expect("debug.log");
         assert!(debug_log.git_ignored);
         assert_eq!(debug_log.git_status, None);
+    }
+
+    #[tokio::test]
+    async fn annotates_multi_repo_parent_submodule_and_hides_symlink_secrets() {
+        let tmp = TempDir::new("mesh-files-git-nested");
+        let fs = LocalFileSystem::with_data_dir(tmp.path().join("hub_data"));
+
+        // 1) 非 Git 多仓库父目录包含子仓库：父目录列表不报错，子仓库内状态与忽略完整生效且不下发跨仓 git_path。
+        let multi_root = tmp.path().join("workspace");
+        let child_repo = multi_root.join("child_repo");
+        std::fs::create_dir_all(child_repo.join("src")).expect("创建 child_repo/src");
+        git(&child_repo, &["init"]);
+        std::fs::write(child_repo.join(".gitignore"), "*.log\n").expect("写 gitignore");
+        std::fs::write(child_repo.join("src/lib.rs"), "pub fn v1() {}\n").expect("写 lib.rs");
+        git(&child_repo, &["add", "-A"]);
+        git(
+            &child_repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+        std::fs::write(child_repo.join("src/lib.rs"), "pub fn v2() {}\n").expect("改 lib.rs");
+        std::fs::write(child_repo.join("debug.log"), "ignored\n").expect("写 debug.log");
+        std::fs::write(child_repo.join("new.txt"), "u\n").expect("写 new.txt");
+
+        let top = fs
+            .list_files(&multi_root, None)
+            .await
+            .expect("列出非 Git 父目录");
+        let child_dir = top
+            .iter()
+            .find(|e| e.name == "child_repo")
+            .expect("child_repo");
+        assert_eq!(child_dir.git_status, None);
+
+        let repo_entries = fs
+            .list_files(&multi_root, Some("child_repo"))
+            .await
+            .expect("列出 child_repo");
+        let src = repo_entries.iter().find(|e| e.name == "src").expect("src");
+        assert_eq!(src.git_status.as_deref(), Some("M"));
+        let log = repo_entries
+            .iter()
+            .find(|e| e.name == "debug.log")
+            .expect("debug.log");
+        assert!(log.git_ignored);
+        let new_f = repo_entries
+            .iter()
+            .find(|e| e.name == "new.txt")
+            .expect("new.txt");
+        assert_eq!(new_f.git_status.as_deref(), Some("U"));
+        assert_eq!(new_f.git_path, None);
+
+        let src_entries = fs
+            .list_files(&multi_root, Some("child_repo/src"))
+            .await
+            .expect("列出 child_repo/src");
+        let lib = src_entries
+            .iter()
+            .find(|e| e.name == "lib.rs")
+            .expect("lib.rs");
+        assert_eq!(lib.git_status.as_deref(), Some("M"));
+        assert_eq!(lib.git_path, None);
+
+        // 2) 父仓库内含 `.git` 指针文件的 submodule：子模块内展示真实状态与忽略，但 git_path 为 None 防错配。
+        let outer = tmp.path().join("outer_repo");
+        let submod = outer.join("submod");
+        let submod_gitdir = outer.join(".git/modules/submod");
+        std::fs::create_dir_all(&submod).expect("创建 submod");
+        git(&outer, &["init"]);
+        std::fs::create_dir_all(outer.join(".git/modules")).expect("创建 modules");
+        let gitdir_str = submod_gitdir.to_string_lossy().into_owned();
+        git(&submod, &["init", "--separate-git-dir", &gitdir_str]);
+        assert!(submod.join(".git").is_file(), "submodule 应使用 .git 文件");
+        std::fs::write(submod.join(".gitignore"), "*.tmp\n").expect("写 submod gitignore");
+        std::fs::write(submod.join("app.rs"), "v1\n").expect("写 app.rs");
+        std::fs::write(submod.join(".env"), "SECRET=1\n").expect("写 submod .env");
+        std::fs::write(submod.join(".env.example"), "EX=1\n").expect("写 submod 模板");
+        git(&submod, &["add", "-A"]);
+        git(
+            &submod,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "sub init",
+            ],
+        );
+        std::fs::write(submod.join("app.rs"), "v2\n").expect("改 app.rs");
+        std::fs::write(submod.join("cache.tmp"), "x\n").expect("写 cache.tmp");
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(submod.join("a")).expect("创建 a");
+            std::fs::create_dir_all(submod.join("s")).expect("创建 s");
+            std::fs::write(submod.join("s/.env"), "SECRET=2\n").expect("写 s/.env");
+            std::fs::remove_file(submod.join(".env")).expect("删 .env");
+            std::os::unix::fs::symlink(".env.example", submod.join(".env")).expect(".env 软链");
+            std::os::unix::fs::symlink("../s/.env", submod.join("a/link")).expect("a/link 软链");
+        }
+
+        let sub_entries = fs
+            .list_files(&outer, Some("submod"))
+            .await
+            .expect("列出 submod");
+        let app = sub_entries
+            .iter()
+            .find(|e| e.name == "app.rs")
+            .expect("app.rs");
+        assert_eq!(app.git_status.as_deref(), Some("M"));
+        assert_eq!(app.git_path, None);
+        let tmp_f = sub_entries
+            .iter()
+            .find(|e| e.name == "cache.tmp")
+            .expect("cache.tmp");
+        assert!(tmp_f.git_ignored);
+        #[cfg(unix)]
+        {
+            let env_entry = sub_entries.iter().find(|e| e.name == ".env").expect(".env");
+            assert_eq!(env_entry.git_status, None);
+            let a_entries = fs
+                .list_files(&outer, Some("submod/a"))
+                .await
+                .expect("列出 submod/a");
+            let link = a_entries.iter().find(|e| e.name == "link").expect("link");
+            assert_eq!(link.git_status, None);
+        }
     }
 }

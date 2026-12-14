@@ -396,7 +396,7 @@ mod tests {
     #[ignore = "需要本机安装 Chrome，用于真机冒烟验证"]
     async fn real_chrome_ensure_attach_receives_frame_and_shuts_down() {
         let dir = std::env::temp_dir().join(format!("mesh-chrome-smoke-{}", uuid::Uuid::new_v4()));
-        let (tx, mut rx) = broadcast::channel(32);
+        let (tx, _rx) = broadcast::channel(32);
         let mgr = WebPreviewManager::new(dir.clone(), tx);
 
         let browser = launch_isolated_test_browser(&dir)
@@ -434,13 +434,14 @@ mod tests {
             .is_err(),
             "其他会话不得接管 s1 归属的标签"
         );
+        let frames = mgr.web_frames(uuid::Uuid::nil()).await;
         mgr.cdp_attach(uuid::Uuid::nil(), "s1", "s1", "t1", &first.ws_url, vp)
             .await
             .expect("cdp_attach");
 
         let frame = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let env = rx.recv().await.expect("event");
+                let env = frames.recv().await;
                 if env.session_id.as_deref() == Some("s1")
                     && let Event::WebScreencastFrame {
                         tab_id,

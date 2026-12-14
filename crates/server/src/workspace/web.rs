@@ -23,6 +23,7 @@ use crate::workspace::web_cdp::CdpViewport;
 use crate::workspace::web_http::{
     HTTP_TIMEOUT, normalize_loopback_ws_url, validate_cdp_navigate_url, validate_target_id,
 };
+pub(crate) use crate::workspace::web_stream::WebFrames;
 use crate::workspace::web_stream::{CdpControl, CdpLoopExit, CdpNav, run_cdp_loop};
 use crate::workspace::web_tabs::TabOwnership;
 
@@ -54,20 +55,20 @@ struct CdpSessionHandle {
     session_id: String,
     owner_id: String,
     ctrl_tx: mpsc::Sender<CdpControl>,
+    frames: Arc<WebFrames>,
+}
+
+impl Drop for CdpSessionHandle {
+    fn drop(&mut self) {
+        self.frames.detach(self.generation);
+    }
 }
 
 fn detach_matching(
     map: &mut HashMap<String, CdpSessionHandle>,
     mut pred: impl FnMut(&CdpSessionHandle) -> bool,
 ) {
-    map.retain(|_, handle| {
-        if pred(handle) {
-            let _ = handle.ctrl_tx.try_send(CdpControl::Detach);
-            false
-        } else {
-            true
-        }
-    });
+    map.retain(|_, handle| !pred(handle));
 }
 
 fn check_cdp_limits(
@@ -128,6 +129,7 @@ pub struct WebPreviewManager {
     monitor: Arc<Mutex<Option<BrowserMonitor>>>,
     last_port: Arc<AtomicU16>,
     cdp_tabs: Arc<Mutex<HashMap<String, CdpSessionHandle>>>,
+    frames: Arc<Mutex<HashMap<uuid::Uuid, Arc<WebFrames>>>>,
     tab_owners: Arc<Mutex<TabOwnership>>,
     next_gen: Arc<AtomicU64>,
     last_recover_ms: Arc<AtomicU64>,
@@ -143,6 +145,7 @@ impl WebPreviewManager {
             browser: Arc::new(Mutex::new(None)),
             last_port: Arc::new(AtomicU16::new(0)),
             cdp_tabs: Arc::new(Mutex::new(HashMap::new())),
+            frames: Arc::default(),
             tab_owners: Arc::new(Mutex::new(owners)),
             next_gen: Arc::new(AtomicU64::new(1)),
             last_recover_ms: Arc::new(AtomicU64::new(0)),
@@ -178,8 +181,9 @@ impl WebPreviewManager {
             .register_if_unowned(target_id, owner_id, None)
     }
 
-    pub(super) async fn proxy_remove_target(&self, target_id: &str) {
-        let _ = self.tab_owners.lock().await.remove(target_id);
+    pub(super) async fn proxy_remove_target(&self, target_id: &str, owner_id: &str) -> bool {
+        let mut owners = self.tab_owners.lock().await;
+        owners.owner_of(target_id) == Some(owner_id) && owners.remove(target_id).is_some()
     }
 
     pub(super) async fn proxy_classify_target(
@@ -254,13 +258,8 @@ impl WebPreviewManager {
 
     /// Hub 退出时优雅关闭由 MeshAgent 托管拉起的浏览器子进程。
     pub async fn shutdown_all(&self) {
-        let handles: Vec<CdpSessionHandle> = {
-            let mut map = self.cdp_tabs.lock().await;
-            map.drain().map(|(_, h)| h).collect()
-        };
-        for h in handles {
-            let _ = h.ctrl_tx.send(CdpControl::Detach).await;
-        }
+        self.cdp_tabs.lock().await.clear();
+        self.frames.lock().await.clear();
         if let Some(mut b) = self.browser.lock().await.take() {
             b.shutdown().await;
         }
@@ -386,9 +385,7 @@ impl WebPreviewManager {
                     "该网页标签不属于当前会话，无法接管".into(),
                 ));
             }
-            if let Some(prev) = map.remove(tab_id) {
-                let _ = prev.ctrl_tx.try_send(CdpControl::Detach);
-            }
+            map.remove(tab_id);
             check_cdp_limits(&map, session_id, tab_id)?;
         }
 
@@ -396,6 +393,7 @@ impl WebPreviewManager {
             .connect_target_socket(owner_id, &safe_ws, &endpoint)
             .await?;
 
+        let frames = self.web_frames(conn_id).await;
         let (ctrl_tx, ctrl_rx) = mpsc::channel(128);
         let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
         {
@@ -408,7 +406,8 @@ impl WebPreviewManager {
                 ));
             }
             check_cdp_limits(&map, session_id, tab_id)?;
-            if let Some(prev) = map.insert(
+            frames.attach(generation, tab_id);
+            map.insert(
                 tab_id.to_owned(),
                 CdpSessionHandle {
                     conn_id,
@@ -416,15 +415,13 @@ impl WebPreviewManager {
                     session_id: session_id.to_owned(),
                     owner_id: owner_id.to_owned(),
                     ctrl_tx,
+                    frames: frames.clone(),
                 },
-            ) {
-                let _ = prev.ctrl_tx.try_send(CdpControl::Detach);
-            }
+            );
         }
 
         let mgr = self.clone();
         let tabs = Arc::clone(&self.cdp_tabs);
-        let ephemeral_tx = self.ephemeral_tx.clone();
         let sid = session_id.to_owned();
         let oid = owner_id.to_owned();
         let tid = tab_id.to_owned();
@@ -433,50 +430,59 @@ impl WebPreviewManager {
             let exit = run_cdp_loop(
                 ws_stream,
                 ctrl_rx,
-                ephemeral_tx,
+                frames.clone(),
+                generation,
                 sid.clone(),
                 tid.clone(),
                 viewport,
             )
             .await;
-            let report_failure = {
+            {
                 let owners = mgr.tab_owners.lock().await;
                 let mut map = tabs.lock().await;
-                if map.get(&tid).is_some_and(|h| h.generation == generation) {
-                    map.remove(&tid);
-                    owners.owner_of(&target_id) == Some(oid.as_str())
-                        && mgr.last_port.load(Ordering::Relaxed) == port
-                } else {
-                    false
+                if !map.get(&tid).is_some_and(|h| h.generation == generation) {
+                    return;
                 }
-            };
-            if report_failure && !matches!(exit, CdpLoopExit::Normal) {
+                map.remove(&tid);
+                if matches!(exit, CdpLoopExit::Normal)
+                    || owners.owner_of(&target_id) != Some(oid.as_str())
+                    || mgr.last_port.load(Ordering::Relaxed) != port
+                {
+                    return;
+                }
                 let detail = match exit {
                     CdpLoopExit::FrameUnavailable => "当前网页未返回画面，请重试连接",
                     _ => "网页实况连接已断开，请重试连接",
                 };
-                let _ = mgr.ephemeral_tx.send(EventEnvelope {
+                let failure = EventEnvelope {
                     seq: 0,
                     ts: Utc::now().timestamp_millis(),
                     session_id: Some(sid),
                     event: Event::WebPreviewFailed {
-                        tab_id: tid,
+                        tab_id: tid.clone(),
                         detail: detail.to_owned(),
                     },
-                });
-                if matches!(exit, CdpLoopExit::FrameUnavailable) || !probe_cdp_port(port).await {
-                    mgr.recover_unhealthy_browser(&oid, port, &target_id).await;
-                }
+                };
+                frames.remember_failure(tid, failure.clone());
+                let _ = mgr.ephemeral_tx.send(failure);
+            }
+            if matches!(exit, CdpLoopExit::FrameUnavailable) || !probe_cdp_port(port).await {
+                mgr.recover_unhealthy_browser(&oid, port, &target_id).await;
             }
         });
         Ok(())
     }
 
-    async fn cdp_ctrl(&self, tab_id: &str) -> Result<mpsc::Sender<CdpControl>, WorkspaceError> {
+    // 发送端由句柄独占，删除句柄即可关闭通道，队列已满时也无需排队发送 Detach。
+    async fn cdp_ctrl(&self, tab_id: &str, control: CdpControl) -> Result<(), WorkspaceError> {
         let map = self.cdp_tabs.lock().await;
-        map.get(tab_id)
-            .map(|h| h.ctrl_tx.clone())
-            .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))
+        let handle = map
+            .get(tab_id)
+            .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?;
+        handle
+            .ctrl_tx
+            .try_send(control)
+            .map_err(|_| WorkspaceError::Io("CDP 指令队列繁忙或已断开".into()))
     }
 
     /// 动态调整已附着 CDP 页面的逻辑视口与缩放比（无需重新附着，静态页同步重绘）。
@@ -485,31 +491,22 @@ impl WebPreviewManager {
         tab_id: &str,
         viewport: CdpViewport,
     ) -> Result<(), WorkspaceError> {
-        self.cdp_ctrl(tab_id)
-            .await?
-            .try_send(CdpControl::Resize(viewport))
-            .map_err(|_| WorkspaceError::Io("CDP 视口队列繁忙或已断开".into()))
+        self.cdp_ctrl(tab_id, CdpControl::Resize(viewport)).await
     }
 
-    /// 判断指定连接当前是否持有该 CDP 实况标签，供网关单播过滤避免向其他端广播大帧。
-    pub async fn owns_tab(&self, conn_id: uuid::Uuid, tab_id: &str) -> bool {
-        self.cdp_tabs
-            .lock()
-            .await
-            .get(tab_id)
-            .is_some_and(|handle| handle.conn_id == conn_id)
+    pub(crate) async fn web_frames(&self, conn_id: uuid::Uuid) -> Arc<WebFrames> {
+        self.frames.lock().await.entry(conn_id).or_default().clone()
     }
 
     /// 只回收本连接仍持有的实况流，不影响页面及其他连接接管的新一代流。
     pub async fn detach_for_conn(&self, conn_id: uuid::Uuid) {
         let mut map = self.cdp_tabs.lock().await;
         detach_matching(&mut map, |handle| handle.conn_id == conn_id);
+        self.frames.lock().await.remove(&conn_id);
     }
 
     pub async fn cdp_detach(&self, tab_id: &str) {
-        if let Some(handle) = self.cdp_tabs.lock().await.remove(tab_id) {
-            let _ = handle.ctrl_tx.try_send(CdpControl::Detach);
-        }
+        self.cdp_tabs.lock().await.remove(tab_id);
     }
 
     pub async fn cdp_input(
@@ -517,18 +514,14 @@ impl WebPreviewManager {
         tab_id: &str,
         input: WebCdpInputEvent,
     ) -> Result<(), WorkspaceError> {
-        self.cdp_ctrl(tab_id)
-            .await?
-            .try_send(CdpControl::Input(input))
-            .map_err(|_| WorkspaceError::Io("CDP 输入队列繁忙或已断开".into()))
+        self.cdp_ctrl(tab_id, CdpControl::Input(input)).await
     }
 
     /// 提取已附着 CDP 页面的当前选中文本（供快捷键复制与剪切）。
     pub async fn cdp_extract_selection(&self, tab_id: &str) -> Result<String, WorkspaceError> {
-        let tx = self.cdp_ctrl(tab_id).await?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        tx.try_send(CdpControl::ExtractSelection { reply: reply_tx })
-            .map_err(|_| WorkspaceError::Io("CDP 指令队列繁忙或已断开".into()))?;
+        self.cdp_ctrl(tab_id, CdpControl::ExtractSelection { reply: reply_tx })
+            .await?;
         tokio::time::timeout(std::time::Duration::from_secs(5), reply_rx)
             .await
             .map_err(|_| WorkspaceError::Io("提取页面选中文本超时".into()))?
@@ -544,10 +537,7 @@ impl WebPreviewManager {
             WebCdpNavAction::Goto { url } => CdpNav::Goto(validate_cdp_navigate_url(&url)?),
             WebCdpNavAction::Reload => CdpNav::Reload,
         };
-        self.cdp_ctrl(tab_id)
-            .await?
-            .try_send(CdpControl::Navigate(nav))
-            .map_err(|_| WorkspaceError::Io("CDP 导航队列繁忙或已断开".into()))
+        self.cdp_ctrl(tab_id, CdpControl::Navigate(nav)).await
     }
 }
 

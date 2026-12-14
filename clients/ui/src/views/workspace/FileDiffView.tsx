@@ -1,6 +1,7 @@
 // 单文件预览内嵌 Git Diff 视图：按 Hub/会话/路径隔离加载有界差异，自动在未暂存与已暂存间回退。
 
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
+import { DiffLines } from "../../components/DiffLines";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { errorText, toError } from "../../state/errors";
 import { useMesh } from "../../state/store";
@@ -13,13 +14,6 @@ interface DiffState {
   truncated: boolean;
   staged: boolean;
   error: string | null;
-}
-
-function diffLineClass(line: string): string | undefined {
-  if (line.startsWith("+") && !line.startsWith("+++")) return styles.diffAdd;
-  if (line.startsWith("-") && !line.startsWith("---")) return styles.diffDel;
-  if (line.startsWith("@@")) return styles.diffHunk;
-  return styles.diffCtx;
 }
 
 export const FileDiffView = memo(function FileDiffView(props: {
@@ -85,8 +79,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
     };
   }, [hubId, sessionId, path, preferStaged, refreshTick]);
 
-  const lines = useMemo(() => (state.diff ? state.diff.split("\n") : []), [state.diff]);
-
   if (state.loading) {
     return <div className={styles.empty}>正在加载 Diff…</div>;
   }
@@ -103,13 +95,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
         <span>{state.staged ? "已暂存变更" : "工作区变更"}</span>
         {state.truncated ? <span className={styles.truncChip}>已截断</span> : null}
       </div>
-      <pre className={styles.diffPre}>
-        {lines.map((line, i) => (
-          <div key={i} className={diffLineClass(line)}>
-            {line || " "}
-          </div>
-        ))}
-      </pre>
+      <DiffLines diff={state.diff} variant="pane" />
     </div>
   );
 });

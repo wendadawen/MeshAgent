@@ -3,9 +3,9 @@
 use super::session_root_dir;
 use crate::gateway::AppState;
 use crate::gateway::router::{fail, ok};
-use crate::workspace::external_files;
+use crate::workspace::{external_files, files};
 use mesh_protocol::{ErrorCode, ErrorPayload, Event, Reply, RpcResult};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 struct ScopedFile {
     path: PathBuf,
@@ -33,6 +33,14 @@ fn sensitive() -> ErrorPayload {
     ErrorPayload::new(ErrorCode::FileAccessDenied, "受保护的敏感凭据路径")
 }
 
+fn resolve_relative_in_root(canon_root: Option<&Path>, raw: &str) -> Result<PathBuf, ErrorPayload> {
+    let safe_rel = files::ensure_safe_rel_path(raw)
+        .map_err(|_| ErrorPayload::new(ErrorCode::InvalidInput, "路径超出项目根目录范围"))?;
+    Ok(canon_root
+        .ok_or_else(|| ErrorPayload::new(ErrorCode::PathNotFound, "工作目录不存在"))?
+        .join(safe_rel))
+}
+
 async fn resolve_file(
     state: &AppState,
     session_id: &str,
@@ -51,21 +59,7 @@ async fn resolve_file(
     let requested = if absolute {
         external_files::expand_tilde_path(raw)?
     } else {
-        if Path::new(raw).components().any(|c| {
-            matches!(
-                c,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        }) {
-            return Err(ErrorPayload::new(
-                ErrorCode::InvalidInput,
-                "路径超出项目根目录范围",
-            ));
-        }
-        canon_root
-            .as_ref()
-            .ok_or_else(|| ErrorPayload::new(ErrorCode::PathNotFound, "工作目录不存在"))?
-            .join(raw)
+        resolve_relative_in_root(canon_root.as_deref(), raw)?
     };
     // 只允许读取本项目、由会话引用的单个 Cursor 画布及配套数据文件。
     if absolute
@@ -232,3 +226,23 @@ async fn agent_path_mentioned(
 #[cfg(test)]
 #[path = "workspace_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod rel_path_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_relative_in_root_allows_special_names_and_blocks_traversal() {
+        let root = Path::new("/tmp/mesh-project");
+        for ok in ["docs/v1..v2.md", "-notes.txt", ":draft.md"] {
+            assert_eq!(
+                resolve_relative_in_root(Some(root), ok).ok(),
+                Some(root.join(ok))
+            );
+        }
+        for bad in ["", "../etc/passwd", "a/../b", "/etc/passwd", "a\0b"] {
+            let err = resolve_relative_in_root(Some(root), bad).expect_err("应拒绝越界路径");
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+        }
+    }
+}

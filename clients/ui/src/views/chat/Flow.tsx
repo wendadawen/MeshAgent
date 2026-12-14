@@ -1,6 +1,6 @@
 // 消息流：时间分隔、用户消息、助手回答、注记与错误；没有消息时显示空会话页。
 
-import { memo, type RefObject } from "react";
+import { memo, useCallback, useState, type RefObject } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button } from "../../components/controls";
 import { errorLine } from "../../state/errors";
@@ -40,6 +40,16 @@ export const Flow = memo(function Flow(props: {
   const { session, entries, range } = props;
   const models = useModels(session.provider);
   const now = useNow(60_000);
+  // 唤醒卡展开态挂在虚拟窗口外，滚出 overscan 再回来不会把高度打回折叠态。
+  const [openWakes, setOpenWakes] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleWake = useCallback((key: string) => {
+    setOpenWakes((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
   const isChild = Boolean(session.parent_id);
   if (entries.length === 0) {
     if (props.loaded) return <EmptyChat session={session} models={models} />;
@@ -99,6 +109,8 @@ export const Flow = memo(function Flow(props: {
               entry={entry}
               isLast={i === last}
               searching={isMatch}
+              wakeOpen={openWakes.has(entry.key)}
+              onToggleWake={toggleWake}
             />
           </div>
         );
@@ -117,11 +129,21 @@ const EntryView = memo(function EntryView(props: {
   entry: Entry;
   isLast: boolean;
   searching: boolean;
+  wakeOpen: boolean;
+  onToggleWake: (key: string) => void;
 }) {
   const { entry } = props;
   switch (entry.kind) {
     case "user":
-      return <UserMessage entry={entry} searching={props.searching} />;
+      return (
+        <UserMessage
+          entry={entry}
+          searching={props.searching}
+          wakeKey={entry.key}
+          wakeOpen={props.wakeOpen}
+          onToggleWake={props.onToggleWake}
+        />
+      );
     case "turn":
       return (
         <TurnView

@@ -134,7 +134,7 @@ async fn errored_top_level_session_marks_unread_and_clears_on_read_while_interru
     let live = LiveSession::new(archived);
     {
         let mut st = live.inner.lock().await;
-        st.turn_id = Some("t-arch".into());
+        st.begin_test_turn("t-arch");
         let finished = st
             .finish_turn_state(false, false)
             .ok_or("finish_turn_state 返回 None")?;
@@ -217,7 +217,7 @@ async fn stale_running_and_unread_snapshots_cannot_overwrite_or_broadcast_after_
     let ((running_rev, running), finished) = {
         let mut state = live.inner.lock().await;
         state.session.status = SessionStatus::Running;
-        state.turn_id = Some("逆序测试".into());
+        state.begin_test_turn("逆序测试");
         state.session.external_id = Some("原生线程".into());
         let running = state.snapshot();
         let finished = state.finish_turn_state(true, false).ok_or("缺少收尾快照")?;

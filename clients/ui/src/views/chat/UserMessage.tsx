@@ -1,5 +1,6 @@
 // 正式输入、轮内插话与系统唤醒通知：普通输入保持气泡，后台任务与定时唤醒默认折叠为紧凑系统条。
-import { memo, useMemo, useState } from "react";
+import { memo, useMemo, useState, type MouseEvent } from "react";
+import { CHAT_RELEASE_STICK_EVENT } from "./useChatScroll";
 import { Icon } from "../../components/Icon";
 import { IconButton, ImageAttachments } from "../../components/controls";
 import { clock, fullTime } from "../../state/format";
@@ -24,10 +25,16 @@ export const UserMessage = memo(function UserMessage({
   entry,
   steer,
   searching,
+  wakeKey,
+  wakeOpen,
+  onToggleWake,
 }: {
   entry: Draft & { ts: number };
   steer?: boolean;
   searching?: boolean;
+  wakeKey?: string;
+  wakeOpen?: boolean;
+  onToggleWake?: (key: string) => void;
 }) {
   const wake = useMemo(
     () => (!steer && entry.images.length === 0 ? parseSystemWakeMessage(entry.text) : null),
@@ -40,6 +47,9 @@ export const UserMessage = memo(function UserMessage({
         ts={entry.ts}
         rawText={entry.text}
         forceOpen={Boolean(searching)}
+        wakeKey={wakeKey}
+        wakeOpen={wakeOpen}
+        onToggleWake={onToggleWake}
       />
     );
   }
@@ -65,19 +75,27 @@ function SystemWakeCard(props: {
   ts: number;
   rawText: string;
   forceOpen: boolean;
+  wakeKey?: string;
+  wakeOpen?: boolean;
+  onToggleWake?: (key: string) => void;
 }) {
-  const { wake, ts, rawText, forceOpen } = props;
-  const [expanded, setExpanded] = useState(false);
+  const { wake, ts, rawText, forceOpen, wakeKey, wakeOpen, onToggleWake } = props;
+  const [localOpen, setLocalOpen] = useState(false);
+  const expanded = onToggleWake ? Boolean(wakeOpen) : localOpen;
   const open = expanded || forceOpen;
+  const toggle = (event: MouseEvent<HTMLButtonElement>) => {
+    if (!open) {
+      event.currentTarget.dispatchEvent(
+        new CustomEvent(CHAT_RELEASE_STICK_EVENT, { bubbles: true }),
+      );
+    }
+    if (onToggleWake && wakeKey) onToggleWake(wakeKey);
+    else setLocalOpen((v) => !v);
+  };
 
   return (
     <div className={wakeStyles.card} data-system-wake={wake.kind}>
-      <button
-        type="button"
-        className={wakeStyles.head}
-        aria-expanded={open}
-        onClick={() => setExpanded((v) => !v)}
-      >
+      <button type="button" className={wakeStyles.head} aria-expanded={open} onClick={toggle}>
         <span className={wakeStyles.chev}>
           <Icon name={open ? "chevD" : "chevR"} size={12} />
         </span>

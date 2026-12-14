@@ -420,17 +420,17 @@ async fn interrupt_live_locked(
         if !is_busy(state.session.status) {
             return Err(SessionError::Idle);
         }
-        if state.driver.is_none() && !state.cold_launching {
+        if state.driver.is_none() && !state.cold_launching() {
             return Err(SessionError::Provider("没有活跃的驱动会话".into()));
         }
         (
             state.session.id.clone(),
-            if state.cold_launching {
+            if state.cold_launching() {
                 None
             } else {
                 state.driver.clone()
             },
-            state.turn_id.clone(),
+            state.turn_id().map(str::to_owned),
             state.hold_queue,
         )
     };
@@ -464,7 +464,7 @@ async fn interrupt_live_locked(
     };
     if let Err(err) = driver.interrupt().await {
         let mut state = live.inner.lock().await;
-        if state.turn_id == turn_id {
+        if state.turn_id() == turn_id.as_deref() {
             state.hold_queue = prev_hold_queue;
         }
         drop(state);
@@ -488,7 +488,7 @@ async fn promote_busy_locked(
 ) -> Result<(), SessionError> {
     let driver = {
         let state = live.inner.lock().await;
-        if state.cold_launching {
+        if state.cold_launching() {
             None
         } else {
             Some(

@@ -17,29 +17,55 @@ use crate::workspace::web_browser::launch_isolated_test_browser;
 use crate::workspace::web_cdp::CdpViewport;
 use crate::workspace::web_proxy::WebCdpProxy;
 
-async fn eval_in_tab(ws_url: &str, expr: &str) -> Result<Value, String> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
-        .await
-        .map_err(|e| e.to_string())?;
-    let req = json!({
-        "id": 1,
-        "method": "Runtime.evaluate",
-        "params": { "expression": expr, "returnByValue": true }
-    });
-    ws.send(Message::Text(req.to_string().into()))
-        .await
-        .map_err(|e| e.to_string())?;
-    while let Some(Ok(Message::Text(t))) = ws.next().await {
-        if let Ok(v) = serde_json::from_str::<Value>(&t)
-            && v.get("id").and_then(Value::as_u64) == Some(1)
-        {
-            return Ok(v
-                .pointer("/result/result/value")
-                .cloned()
-                .unwrap_or(Value::Null));
-        }
+fn webp_size(data: &[u8]) -> Option<(u32, u32)> {
+    if data.get(..4)? != b"RIFF" || data.get(8..12)? != b"WEBP" {
+        return None;
     }
-    Err("Runtime.evaluate 未返回结果".into())
+    let bytes = data.get(20..)?;
+    let le = |i| Some(u16::from_le_bytes(bytes.get(i..i + 2)?.try_into().ok()?) as u32);
+    match data.get(12..16)? {
+        b"VP8 " if bytes.get(3..6)? == [0x9d, 1, 0x2a] => Some((le(6)? & 0x3fff, le(8)? & 0x3fff)),
+        b"VP8L" if bytes.first()? == &0x2f => {
+            let bits = u32::from_le_bytes(bytes.get(1..5)?.try_into().ok()?);
+            Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+        }
+        b"VP8X" => Some((
+            1 + le(4)? + (u32::from(*bytes.get(6)?) << 16),
+            1 + le(7)? + (u32::from(*bytes.get(9)?) << 16),
+        )),
+        _ => None,
+    }
+}
+
+async fn wait_in_tab(ws_url: &str, condition: &str) -> Result<(), String> {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let expr = format!("new Promise(resolve => {{ function check() {{ if ({condition}) resolve(true); else requestAnimationFrame(check); }} check(); }})");
+        let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
+            .await
+            .map_err(|e| e.to_string())?;
+        let req = json!({
+            "id": 1,
+            "method": "Runtime.evaluate",
+            "params": { "expression": expr, "returnByValue": true, "awaitPromise": true }
+        });
+        ws.send(Message::Text(req.to_string().into()))
+            .await
+            .map_err(|e| e.to_string())?;
+        while let Some(Ok(Message::Text(t))) = ws.next().await {
+            if let Ok(v) = serde_json::from_str::<Value>(&t)
+                && v.get("id").and_then(Value::as_u64) == Some(1)
+            {
+                return if v.pointer("/result/result/value") == Some(&Value::Bool(true)) {
+                    Ok(())
+                } else {
+                    Err(v.to_string())
+                };
+            }
+        }
+        Err("Runtime.evaluate 未返回结果".into())
+    })
+    .await
+    .map_err(|_| format!("等待页面条件超时: {condition}"))?
 }
 
 async fn send_rpc(stdin: &mut tokio::process::ChildStdin, val: Value) -> Result<(), String> {
@@ -118,8 +144,9 @@ async fn real_chrome_background_click_scroll_and_playwright_proxy_isolation() ->
         }
     });
 
-    // 2. 附着处于后台的 tab_a，验证 Page.bringToFront + 2x 无损帧 + 点击 + 滚动全真链路
+    // 2. 附着处于后台的 tab_a，验证 Page.bringToFront + 2x WebP 帧 + 点击 + 滚动全真链路
     let vp = CdpViewport::from_request(420, 760, Some(2), Some(true));
+    let frames = web.web_frames(uuid::Uuid::nil()).await;
     web.cdp_attach(
         uuid::Uuid::nil(),
         "root-a",
@@ -139,31 +166,27 @@ async fn real_chrome_background_click_scroll_and_playwright_proxy_isolation() ->
     .await
     .map_err(|e| e.to_string())?;
 
-    // 等待收到无损 PNG 帧（以 iVBOR 开头）并校验真实物理宽 >= 840px
-    let png_w = tokio::time::timeout(Duration::from_secs(6), async {
+    // 仅校验导航完成后对应页面的截图，不能把初始空白页或实时 JPEG 当作精修帧。
+    let size = tokio::time::timeout(Duration::from_secs(6), async {
         loop {
-            if let Ok(env) = rx.recv().await
-                && let Event::WebScreencastFrame {
-                    tab_id,
-                    image_base64,
-                    ..
-                } = env.event
+            if let Event::WebScreencastFrame {
+                tab_id,
+                image_base64,
+                target_url,
+                ..
+            } = frames.recv().await.event
                 && tab_id == "stream-a"
-                && image_base64.starts_with("iVBOR")
+                && target_url == format!("http://127.0.0.1:{page_port}/")
+                && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(image_base64)
+                && let Some(size) = webp_size(&bytes)
             {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(&image_base64)
-                    .map_err(|e| e.to_string())?;
-                if bytes.len() >= 24 {
-                    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-                    return Ok::<u32, String>(w);
-                }
+                return size;
             }
         }
     })
     .await
-    .map_err(|_| "等待 2x PNG 画面帧超时".to_owned())??;
-    assert!(png_w >= 840, "期望 2x PNG 宽度 >= 840，实际 {png_w}");
+    .map_err(|_| "等待 2x WebP 画面帧超时".to_owned())?;
+    assert_eq!(size, (840, 1520));
 
     // 执行真实点击与滚轮事件
     web.cdp_input(
@@ -187,19 +210,11 @@ async fn real_chrome_background_click_scroll_and_playwright_proxy_isolation() ->
     )
     .await
     .map_err(|e| e.to_string())?;
-    tokio::time::sleep(Duration::from_millis(350)).await;
-
-    let clicked = eval_in_tab(
+    wait_in_tab(
         &tab_a.ws_url,
-        "document.getElementById('b')?.dataset.clicked",
+        "document.getElementById('b')?.dataset.clicked === '1' && window.scrollY >= 300",
     )
     .await?;
-    let scroll_y = eval_in_tab(&tab_a.ws_url, "window.scrollY").await?;
-    assert_eq!(clicked, Value::String("1".into()), "点击按钮未生效");
-    assert!(
-        scroll_y.as_f64().unwrap_or(0.0) >= 300.0,
-        "滚轮未生效 scrollY={scroll_y}"
-    );
 
     // 验证真实拖拽划选文本 + 选区/全文提取 + Cmd+A 全选输入框
     for ev in [
@@ -230,7 +245,11 @@ async fn real_chrome_background_click_scroll_and_playwright_proxy_isolation() ->
             .await
             .map_err(|e| e.to_string())?;
     }
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_in_tab(
+        &tab_a.ws_url,
+        "window.getSelection().toString().includes('MeshAgent')",
+    )
+    .await?;
     let dragged = web
         .cdp_extract_selection("stream-a")
         .await
@@ -263,7 +282,7 @@ async fn real_chrome_background_click_scroll_and_playwright_proxy_isolation() ->
             .await
             .map_err(|e| e.to_string())?;
     }
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_in_tab(&tab_a.ws_url, "document.activeElement.id === 'inp' && inp.selectionStart === 0 && inp.selectionEnd === inp.value.length").await?;
     let selected_input = web
         .cdp_extract_selection("stream-a")
         .await
@@ -348,16 +367,14 @@ async fn real_chrome_background_click_scroll_and_playwright_proxy_isolation() ->
     .await?;
     let _ = read_id(&mut pw_out, 4).await?;
 
-    let mut saw_change = false;
-    while let Ok(env) = rx.try_recv() {
-        if let Event::WebTargetsChanged { owner_id, .. } = env.event
-            && owner_id == "root-a"
-        {
-            saw_change = true;
-            break;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while let Ok(env) = rx.recv().await {
+            if matches!(env.event, Event::WebTargetsChanged { owner_id, .. } if owner_id == "root-a") {
+                return Ok::<(), String>(());
+            }
         }
-    }
-    assert!(saw_change, "Agent 新开页后必须实时广播 WebTargetsChanged");
+        Err("标签通知通道已断开".into())
+    }).await.map_err(|_| "Agent 新开页未广播 WebTargetsChanged".to_owned())??;
 
     let a_tabs = web
         .cdp_targets(port, "root-a")
@@ -511,6 +528,20 @@ async fn proxy_blocks_unowned_or_foreign_pages_and_verifies_opener_and_create_re
         assert_eq!(web.proxy_owner_of("t-pop-b").await, None);
         assert_eq!(web.proxy_owner_of("t-pop-unk").await, None);
 
+        assert_eq!(web.proxy_owner_of("t-a").await, None);
+        // 关闭请求本身不能删除归属；错误回执、显式失败都允许同一标签重试。
+        for (id, reply) in [
+            (20, json!({"id":20,"error":{"code":-1}})),
+            (21, json!({"id":21,"result":{"success":false}})),
+            (22, json!({"id":22,"result":{"success":true}})),
+        ] {
+            send_json(&mut client, json!({"id":id,"method":"Target.closeTarget","params":{"targetId":"t-new-a"}})).await?;
+            assert_eq!(recv_json(&mut upstream).await?["id"], id);
+            assert_eq!(web.proxy_owner_of("t-new-a").await.as_deref(), Some("root-a"));
+            send_json(&mut upstream, reply).await?;
+            assert_eq!(recv_json(&mut client).await?["id"], id);
+            assert_eq!(web.proxy_owner_of("t-new-a").await.as_deref(), (id != 22).then_some("root-a"));
+        }
         drop(client);
         drop(upstream);
         relay.await.map_err(|e| e.to_string())?;
@@ -535,4 +566,31 @@ fn parses_proxy_token_and_browser_ws_path() {
         super::extract_ws_path("ws://127.0.0.1:9222/devtools/browser/uuid-1"),
         Some("/devtools/browser/uuid-1")
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_relay_write_exits_at_the_deadline() {
+    let (io, _blocked_reader) = tokio::io::duplex(1);
+    let mut socket = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        io,
+        tokio_tungstenite::tungstenite::protocol::Role::Server,
+        None,
+    )
+    .await;
+    let before = tokio::time::Instant::now();
+    let result = tokio::time::timeout(
+        super::WRITE_TIMEOUT * 2,
+        super::write(&mut socket, Message::Text("blocked".into())),
+    )
+    .await;
+    assert!(matches!(result, Ok(false)));
+    assert_eq!(before.elapsed(), super::WRITE_TIMEOUT);
+}
+
+#[test]
+fn webp_header_yields_physical_dimensions() {
+    let header = b"RIFF\x16\0\0\0WEBPVP8 \x0a\0\0\0\0\0\0\x9d\x01\x2a\x48\x03\xf0\x05";
+    assert_eq!(webp_size(header), Some((840, 1520)));
+    assert_eq!(webp_size(&header[..28]), None);
+    assert_eq!(webp_size(b"RIFF....NOTP"), None);
 }

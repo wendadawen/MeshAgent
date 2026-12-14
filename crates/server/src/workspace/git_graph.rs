@@ -5,8 +5,11 @@ use std::path::Path;
 use mesh_protocol::{GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile};
 
 use crate::workspace::external_files;
+use crate::workspace::files::ensure_safe_rel_path;
 use crate::workspace::git::{resolve_repo_root, run_git_bounded, run_git_stdout as run_git};
-use crate::workspace::git_diff_filter::{filter_sensitive_diff, is_repo_path_sensitive};
+use crate::workspace::git_diff_filter::{
+    filter_sensitive_diff, is_raw_repo_path_sensitive, parse_porcelain_z,
+};
 use crate::workspace::traits::{GitGraphData, WorkspaceError};
 
 const MAX_COMMITS_LIMIT: u32 = 200;
@@ -40,18 +43,7 @@ fn validate_ref_name(name: &str) -> Result<&str, WorkspaceError> {
 }
 
 fn validate_rel_path(path: &str) -> Result<&str, WorkspaceError> {
-    if path.is_empty()
-        || path.starts_with('-')
-        || path.starts_with('/')
-        || path.starts_with(':')
-        || path.contains("..")
-        || path.contains('\0')
-    {
-        return Err(WorkspaceError::InvalidPath(format!(
-            "无效的文件路径: {path}"
-        )));
-    }
-    Ok(path)
+    ensure_safe_rel_path(path)
 }
 
 fn truncate_diff(raw: String) -> (String, bool) {
@@ -87,30 +79,9 @@ pub(super) fn parse_status_files_z(
     data_dir: &Path,
 ) -> Vec<GitStatusFile> {
     let mut files = Vec::new();
-    let mut entries = status_out.split('\0');
-    while let Some(entry) = entries.next() {
-        if entry.len() < 4 {
-            continue;
-        }
-        let bytes = entry.as_bytes();
-        let x = bytes[0] as char;
-        let y = bytes[1] as char;
-        if bytes[2] != b' ' {
-            continue;
-        }
-        let path = entry[3..].to_owned();
-        let orig_path = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
-            entries.next()
-        } else {
-            None
-        };
-        if path.is_empty()
-            || is_repo_path_sensitive(repo_root, data_dir, &path)
-            || orig_path.is_some_and(|orig| is_repo_path_sensitive(repo_root, data_dir, orig))
-        {
-            continue;
-        }
-        if x == '?' && y == '?' {
+    for entry in parse_porcelain_z(status_out, repo_root, data_dir) {
+        let path = entry.path.to_owned();
+        if entry.x == '?' && entry.y == '?' {
             files.push(GitStatusFile {
                 path,
                 status: "?".into(),
@@ -118,17 +89,17 @@ pub(super) fn parse_status_files_z(
             });
             continue;
         }
-        if x != ' ' {
+        if entry.x != ' ' {
             files.push(GitStatusFile {
                 path: path.clone(),
-                status: x.to_string(),
+                status: entry.x.to_string(),
                 staged: true,
             });
         }
-        if y != ' ' {
+        if entry.y != ' ' {
             files.push(GitStatusFile {
                 path,
-                status: y.to_string(),
+                status: entry.y.to_string(),
                 staged: false,
             });
         }
@@ -323,14 +294,12 @@ pub(super) async fn load_git_diff(
     };
     let repo_root = resolve_repo_root(dir).await?;
     let check_base = repo_root.as_deref().unwrap_or(dir);
-    if let Some(p) = clean_path {
-        let joined = check_base.join(p);
-        let check_path = tokio::fs::canonicalize(&joined).await.unwrap_or(joined);
-        if external_files::is_sensitive_path(&check_path, data_dir) {
-            return Err(WorkspaceError::FileAccessDenied(
-                "禁止查看受保护的敏感凭据文件差异".into(),
-            ));
-        }
+    if let Some(p) = clean_path
+        && is_raw_repo_path_sensitive(check_base, data_dir, p)
+    {
+        return Err(WorkspaceError::FileAccessDenied(
+            "禁止查看受保护的敏感凭据文件差异".into(),
+        ));
     }
     let Some(repo_root) = repo_root else {
         return Ok((String::new(), false));
@@ -502,7 +471,7 @@ pub(super) fn parse_commit_files(
             let (Some(old), Some(new)) = (fields.next(), fields.next()) else {
                 break;
             };
-            if is_repo_path_sensitive(repo, data, old) {
+            if is_raw_repo_path_sensitive(repo, data, old) {
                 continue;
             }
             new
@@ -512,7 +481,7 @@ pub(super) fn parse_commit_files(
         let Some(kind) = by_path.get(path) else {
             continue;
         };
-        if !path.is_empty() && !is_repo_path_sensitive(repo, data, path) {
+        if !path.is_empty() && !is_raw_repo_path_sensitive(repo, data, path) {
             files.push(GitFileChange {
                 path: path.to_owned(),
                 status: kind.to_string(),
@@ -522,4 +491,94 @@ pub(super) fn parse_commit_files(
         }
     }
     files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_rel_path_accepts_special_names_and_rejects_traversal() {
+        for ok in ["docs/v1..v2.md", "-notes.txt", ":draft.md", "src/lib.rs"] {
+            assert_eq!(validate_rel_path(ok).ok(), Some(ok), "应放行合法路径 {ok}");
+        }
+        for bad in ["", "../secret", "a/../b", "/etc/passwd", "a\0b"] {
+            assert!(validate_rel_path(bad).is_err(), "应拦截非法路径 {bad:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn load_git_diff_blocks_symlink_bypasses_and_reads_special_filenames() {
+        let base = std::env::temp_dir().join(format!("mesh-graph-diff-{}", uuid::Uuid::new_v4()));
+        let repo = base.join("repo");
+        let data = base.join("hub_data");
+        std::fs::create_dir_all(repo.join("docs")).expect("创建 docs");
+        std::fs::create_dir_all(repo.join("sub")).expect("创建 sub");
+        std::fs::create_dir_all(repo.join("a")).expect("创建 a");
+
+        assert!(run_git(&repo, &["init"]).await.is_ok());
+        std::fs::write(repo.join(".env"), "SECRET=committed_top\n").expect("写 .env");
+        std::fs::write(repo.join(".env.example"), "EXAMPLE=1\n").expect("写模板");
+        std::fs::write(repo.join("sub/.env"), "SUB_SECRET=committed_sub\n").expect("写 sub/.env");
+        std::fs::write(repo.join("docs/v1..v2.md"), "v1\n").expect("写 v1..v2.md");
+        std::fs::write(repo.join("-notes.txt"), "n1\n").expect("写 -notes.txt");
+        std::fs::write(repo.join(":draft.md"), "d1\n").expect("写 :draft.md");
+        assert!(run_git(&repo, &["add", "-A"]).await.is_ok());
+        assert!(
+            run_git(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@local",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    "init",
+                ],
+            )
+            .await
+            .is_ok()
+        );
+
+        // 1) `.env` 替换为指向 `.env.example` 的软链；2) `a/link` 指向 `../sub/.env`。
+        std::fs::remove_file(repo.join(".env")).expect("删除 .env");
+        std::os::unix::fs::symlink(".env.example", repo.join(".env")).expect("创建 .env 软链");
+        std::os::unix::fs::symlink("../sub/.env", repo.join("a/link")).expect("创建 a/link 软链");
+        std::fs::write(repo.join("docs/v1..v2.md"), "v2\n").expect("改 v1..v2.md");
+        std::fs::write(repo.join("-notes.txt"), "n2\n").expect("改 -notes.txt");
+        std::fs::write(repo.join(":draft.md"), "d2\n").expect("改 :draft.md");
+
+        assert!(matches!(
+            load_git_diff(&repo, &data, Some(".env"), false).await,
+            Err(WorkspaceError::FileAccessDenied(_))
+        ));
+        assert!(matches!(
+            load_git_diff(&repo, &data, Some("a/link"), false).await,
+            Err(WorkspaceError::FileAccessDenied(_))
+        ));
+        let (all_diff, _) = load_git_diff(&repo, &data, None, false)
+            .await
+            .expect("读取全仓 diff");
+        assert!(!all_diff.contains("committed_top"));
+        assert!(!all_diff.contains("committed_sub"));
+
+        let (v_diff, _) = load_git_diff(&repo, &data, Some("docs/v1..v2.md"), false)
+            .await
+            .expect("读取 docs/v1..v2.md");
+        assert!(v_diff.contains("+v2"));
+        let (dash_diff, _) = load_git_diff(&repo, &data, Some("-notes.txt"), false)
+            .await
+            .expect("读取 -notes.txt");
+        assert!(dash_diff.contains("+n2"));
+        let (colon_diff, _) = load_git_diff(&repo, &data, Some(":draft.md"), false)
+            .await
+            .expect("读取 :draft.md");
+        assert!(colon_diff.contains("+d2"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

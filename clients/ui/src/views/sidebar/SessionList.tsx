@@ -17,6 +17,21 @@ const PREVIEW = 3;
 
 export type SessionViewFilter = "project" | "active" | "recent";
 
+/** 顶层活跃会话：自身在跑或待审批、有未读，或底下还有未归档的忙子项。 */
+export function isActiveTopSession(
+  session: Session,
+  busyChildParents: ReadonlySet<string>,
+): boolean {
+  return (
+    !session.parent_id &&
+    !session.archived &&
+    (session.status === "running" ||
+      session.status === "waiting_approval" ||
+      session.unread ||
+      busyChildParents.has(session.id))
+  );
+}
+
 interface Group {
   key: string;
   name: string;
@@ -195,13 +210,7 @@ export function SessionList(props: { query: string; filter?: SessionViewFilter; 
 
   if (filter === "active") {
     const activeSessions = top
-      .filter(
-        (s) =>
-          s.status === "running" ||
-          s.status === "waiting_approval" ||
-          s.unread ||
-          busyCollabParents.has(s.id),
-      )
+      .filter((s) => isActiveTopSession(s, busyCollabParents))
       .sort((a, b) => {
         const rank = (s: Session) =>
           needsHuman(s) ? 0 : s.status === "running" || busyCollabParents.has(s.id) ? 1 : 2;
