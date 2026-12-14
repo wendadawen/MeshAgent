@@ -61,9 +61,12 @@ export async function ensureLoaded(sessionId: string) {
       buffer.filter((e) => e.event.type !== "collab_turn_updated"),
       reconciled,
     );
+    let latestSession = detail.session;
     let latestQueue = detail.queue;
     for (const env of buffer) {
-      if (env.event.type === "queue_updated" && (env.seq === 0 || env.seq > detailSeq)) {
+      if (env.event.type === "session_updated" && (env.seq === 0 || env.seq > detailSeq)) {
+        latestSession = env.event.session;
+      } else if (env.event.type === "queue_updated" && (env.seq === 0 || env.seq > detailSeq)) {
         latestQueue = env.event.queue;
       }
     }
@@ -77,8 +80,11 @@ export async function ensureLoaded(sessionId: string) {
       // 将最新访问的会话移至对象尾端，实现轻量 LRU 淘汰。
       const { [sessionId]: _old, ...rest } = s.timelines;
       const merged = pruneTimelines({ ...rest, [sessionId]: timeline }, [s.activeId, sessionId]);
-      if (detail.session.parent_id || detail.collab === undefined) {
-        return { timelines: merged, queues: { ...s.queues, [sessionId]: latestQueue } };
+      const sessions = s.sessions.some((x) => x.id === latestSession.id)
+        ? s.sessions.map((x) => (x.id === latestSession.id ? latestSession : x))
+        : s.sessions;
+      if (latestSession.parent_id || detail.collab === undefined) {
+        return { sessions, timelines: merged, queues: { ...s.queues, [sessionId]: latestQueue } };
       }
       const { [sessionId]: _dirty, ...restDirty } = s.collabDirty;
       let next = {
@@ -92,13 +98,18 @@ export async function ensureLoaded(sessionId: string) {
       for (const env of buffer) {
         if (env.event.type === "collab_turn_updated") {
           next = applyCollabTurnUpdated(
-            { hubId: s.hubId, sessions: s.sessions, ...next },
+            { hubId: s.hubId, sessions, ...next },
             env.session_id,
             env.event.turn,
           );
         }
       }
-      return { timelines: merged, queues: { ...s.queues, [sessionId]: latestQueue }, ...next };
+      return {
+        sessions,
+        timelines: merged,
+        queues: { ...s.queues, [sessionId]: latestQueue },
+        ...next,
+      };
     });
   } catch (err) {
     if (isHubEpoch(epoch) && loadingBuffers.get(sessionId) === buffer) reportError(err);

@@ -513,5 +513,26 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
       }));
     });
     expect(screen.queryByRole("region", { name: "协作会话" })).toBeNull();
+
+    // 历史已归档且无分轮记录的子会话（如旧版迁移数据）在活跃主会话中同样自动隐藏，不得永久占位。
+    act(() => {
+      useMesh.setState((s) => ({
+        collabs: {
+          ...s.collabs,
+          [COLLAB_PARENT_ID]: [
+            {
+              child_id: "legacy-archived-1",
+              title: "历史已归档协作",
+              provider: "codex",
+              model: "gpt-6.3-astra",
+              status: "idle",
+              archived: true,
+              turns: [],
+            },
+          ],
+        },
+      }));
+    });
+    expect(screen.queryByRole("region", { name: "协作会话" })).toBeNull();
   });
 });
