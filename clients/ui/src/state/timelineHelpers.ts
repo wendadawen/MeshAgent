@@ -1,23 +1,18 @@
 // 时间线纯算法辅助：token 累加、上下文采样与跨页回合缝合。
 
 import type { ApprovalRequest, QuestionRequest, TurnUsage } from "../protocol";
-import {
-  EMPTY_TIMING,
-  calcInferenceTps,
-  calcTurnTiming,
-  markPreBlocked,
-  mergeRanges,
-  mergeTurnTiming,
-  type TimeRange,
-} from "./timing";
+import { EMPTY_TIMING, markPreBlocked, mergeTurnTiming } from "./timing";
 import type {
   ApprovalPart,
   ContextPoint,
   Part,
-  PendingRollback,
+  OrphanDecision,
+  Entry,
   Timeline,
   TurnEntry,
 } from "./types";
+
+export { calcTurnLlmMs, calcFinishedTokRate, calcLiveTokRate } from "./timing";
 
 /** 单会话内存中保留的最大上下文采样点数，避免极长会话无限增长。 */
 const MAX_CONTEXT_POINTS = 200;
@@ -30,11 +25,10 @@ function browserPrefixEnd(text: string): { end: number; open: boolean } {
   const mark = BROWSER_COMPLETE_PREFIX;
   while (text.startsWith(mark, end)) {
     const from = end + mark.length;
-    const nl = text.indexOf("\n", from);
-    const cr = text.indexOf("\r", from);
-    const lineEnd = Math.min(nl < 0 ? text.length : nl, cr < 0 ? text.length : cr);
-    const quote = text.indexOf('"', from);
-    if (quote <= from || quote > lineEnd || text[quote + 1] !== "}") return { end, open: true };
+    let quote = from;
+    while (quote < text.length && !/["\r\n]/.test(text[quote]!)) quote++;
+    if (quote === from || text[quote] !== '"' || text[quote + 1] !== "}")
+      return { end, open: true };
     end = quote + 2;
     if (text.startsWith("\r\n", end)) end += 2;
     else if (text[end] === "\n") end += 1;
@@ -44,10 +38,6 @@ function browserPrefixEnd(text: string): { end: number; open: boolean } {
 
 function isPrefixFragment(tail: string): boolean {
   return BROWSER_COMPLETE_PREFIX.startsWith(tail);
-}
-
-function isPartialPrefix(tail: string): boolean {
-  return tail.length < BROWSER_COMPLETE_PREFIX.length && isPrefixFragment(tail);
 }
 
 /** 剥掉浏览收尾标记。流式阶段未闭合或只剩前缀碎片时先隐藏。 */
@@ -61,28 +51,31 @@ export function assistantReplyText(text: string, streaming: boolean): string {
   return streaming && isPrefixFragment(rest) ? "" : rest;
 }
 
-/** 提取本次流式增量的新增可见文本。已越过前缀后只看增量，避免反复扫描整段。 */
-export function extractStreamDelta(
-  parts: Part[],
-  kind: "think" | "text",
-  text: string,
-): { visibleDelta: string; hasNonWhitespace: boolean } {
-  if (kind !== "text") return { visibleDelta: text, hasNonWhitespace: /\S/.test(text) };
-  const last = parts[parts.length - 1];
-  const prevRaw = last?.kind === "text" ? last.text : "";
-  if (prevRaw) {
-    const scanned = browserPrefixEnd(prevRaw);
-    const tail = prevRaw.slice(scanned.end);
-    if (!scanned.open && !isPartialPrefix(tail)) {
-      return { visibleDelta: text, hasNonWhitespace: /\S/.test(text) || /\S/.test(tail) };
+/** 只缓存已越过控制前缀的块；回滚和翻页合并会换块，自动重新解析。 */
+const visibleBodies = new WeakSet<Part>();
+
+/** 每块只复制一次 parts；普通正文一旦可见，后续只扫描本次增量。 */
+export function appendStream(parts: Part[], kind: "text" | "think", text: string, seq: number) {
+  const last = parts.at(-1);
+  const previous = last?.kind === kind ? last : undefined;
+  const raw = previous?.text ?? "";
+  const combined = raw + text;
+  const part: Part = { kind, id: previous?.id ?? `${kind}${seq}`, text: combined };
+  const next = parts.slice();
+  if (previous) next[next.length - 1] = part;
+  else next.push(part);
+  let visibleDelta = text;
+  if (kind === "text" && combined) {
+    if ((previous && visibleBodies.has(previous)) || !combined.startsWith(":"))
+      visibleBodies.add(part);
+    else {
+      const old = assistantReplyText(raw, true);
+      const visible = assistantReplyText(combined, true);
+      visibleDelta = visible.startsWith(old) ? visible.slice(old.length) : visible;
+      if (visible) visibleBodies.add(part);
     }
   }
-  const prevVisible = assistantReplyText(prevRaw, true);
-  const nextVisible = assistantReplyText(prevRaw + text, true);
-  const visibleDelta = nextVisible.startsWith(prevVisible)
-    ? nextVisible.slice(prevVisible.length)
-    : nextVisible;
-  return { visibleDelta, hasNonWhitespace: /\S/.test(nextVisible) };
+  return { parts: next, visibleDelta, hasNonWhitespace: /\S/.test(visibleDelta) };
 }
 
 export const EMPTY_USAGE: TurnUsage = {
@@ -103,7 +96,7 @@ export function addUsage(a: TurnUsage, b: TurnUsage): TurnUsage {
   };
 }
 
-/** 与 Hub 使用相同的追加规则，优先保留首尾、边界及其前后水位。 */
+/** 与 Hub 一致，连续相同水位去重，滚动保留最近 200 点。 */
 export function pushContextPoint(history: ContextPoint[], point: ContextPoint): ContextPoint[] {
   const prev = history[history.length - 1];
   if (
@@ -129,18 +122,13 @@ export function mergeContextHistory(
 ): ContextPoint[] {
   if (older.length === 0) return current;
   if (current.length === 0) return older;
-  const seen = new Set<number>();
-  const combined: ContextPoint[] = [];
-  for (const pt of [...older, ...current].sort((a, b) => a.seq - b.seq)) {
-    if (seen.has(pt.seq)) continue;
-    seen.add(pt.seq);
-    combined.push(pt);
-  }
-  let out: ContextPoint[] = [];
-  for (const pt of combined) {
-    out = pushContextPoint(out, pt);
-  }
-  return out;
+  // 调用方已按 firstSeq 去掉重叠区间，只需处理接缝处的重复值。
+  const head = current[0]!;
+  const joined = pushContextPoint(
+    older.at(-1)!.seq < head.seq ? older : older.filter((p) => p.seq < head.seq),
+    head,
+  );
+  return joined.concat(current.slice(1)).slice(-MAX_CONTEXT_POINTS);
 }
 
 /** 按 Unicode 标量值从字符串尾部精准裁掉最多 `count` 个字符（正确处理 UTF-16 代理对 emoji）。 */
@@ -181,7 +169,7 @@ export function rollbackParts(
     const { text, trimmed } = trimTrailingChars(last.text, remaining);
     remaining -= trimmed;
     if (text.length === 0) next.pop();
-    else next[next.length - 1] = { ...last, text };
+    else next[next.length - 1] = { kind: last.kind, id: last.id, text };
   }
   return { parts: next, remaining };
 }
@@ -221,114 +209,126 @@ export function upsertToolStarted(
   ];
 }
 
-/** 缝合跨页切分的同一回合：保留较早页前置片段，并用较新页终态覆盖同名工具/审批/提问。 */
-export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
-  // 若较新页首部存在跨页结转的流式回滚债务，先按「先正文后思考」顺序从较早页尾部扣减。
-  let olderParts = older.parts;
-  let carriedText = older.pendingRollback?.text ?? 0;
-  let carriedThink = older.pendingRollback?.think ?? 0;
-  if (newer.pendingRollback) {
-    if (newer.pendingRollback.text > 0) {
-      const res = rollbackParts(olderParts, "text", newer.pendingRollback.text);
-      olderParts = res.parts;
-      if (!older.hasStart && res.parts.length === 0) carriedText += res.remaining;
-    }
-    if (newer.pendingRollback.think > 0) {
-      const res = rollbackParts(olderParts, "think", newer.pendingRollback.think);
-      olderParts = res.parts;
-      if (!older.hasStart && res.parts.length === 0) carriedThink += res.remaining;
-    }
-  }
-  const nextRollback: PendingRollback | undefined =
-    !older.hasStart && (carriedText > 0 || carriedThink > 0)
-      ? { text: carriedText, think: carriedThink }
-      : undefined;
+/** 回滚仅在尚未找到起点且没有遇到边界时结转；下一页按原事件顺序重放。 */
+export function rollbackTurn(turn: TurnEntry, kind: "think" | "text", chars: number): TurnEntry {
+  const { parts, remaining } = rollbackParts(turn.parts, kind, chars);
+  const carry = !turn.hasStart && remaining > 0 && !parts.length;
+  const debt = turn.pendingRollback ?? { text: 0, think: 0 };
+  return {
+    ...turn,
+    parts,
+    lastStreamAt: null,
+    streamSamples: [],
+    ...(carry
+      ? {
+          pendingRollback: { ...debt, [kind]: debt[kind] + remaining },
+          rollbackSteps: [...(turn.rollbackSteps ?? []), { kind, chars: remaining }],
+        }
+      : {}),
+    ...(!parts.length
+      ? {
+          genMs: 0,
+          genEstTokens: 0,
+          timing: { ...EMPTY_TIMING, preBlocked: turn.timing?.preBlocked ?? false },
+        }
+      : {}),
+  };
+}
 
-  const newerById = new Map<string, Part>();
+function cardKey(part: Part) {
+  return part.kind === "tool" || part.kind === "approval" || part.kind === "question"
+    ? `${part.kind}:${part.id}`
+    : null;
+}
+
+/** 同一回合的切片复用实时回滚规则；起点数据来自旧页，收尾数据来自新页。 */
+export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
+  for (const step of newer.rollbackSteps ?? []) older = rollbackTurn(older, step.kind, step.chars);
+  const merged = older.parts.slice();
+  const slots = new Map<string, number>();
+  merged.forEach((part, i) => {
+    const key = cardKey(part);
+    if (key) slots.set(key, i);
+  });
   for (const part of newer.parts) {
-    if (part.kind === "tool" || part.kind === "approval" || part.kind === "question") {
-      newerById.set(part.id, part);
-    }
-  }
-  const merged: Part[] = [];
-  const consumed = new Set<string>();
-  const orphans = newer.orphanDecisions ?? {};
-  const remainingOrphans = { ...orphans };
-  for (const part of olderParts) {
-    if (part.kind === "tool" || part.kind === "approval" || part.kind === "question") {
-      const replacement = newerById.get(part.id);
-      if (replacement) {
-        if (part.kind === "tool" && replacement.kind === "tool" && !replacement.name) {
-          merged.push({
-            ...part,
-            input: replacement.input.trim() ? replacement.input : part.input,
-            ok: replacement.ok,
-            output: replacement.output,
-            durationMs: Math.max(0, replacement.startedAt - part.startedAt),
-          });
-        } else {
-          merged.push(replacement);
-        }
-        consumed.add(part.id);
-        delete remainingOrphans[part.id];
-        continue;
-      }
-      const orphan = remainingOrphans[part.id];
-      if (orphan) {
-        delete remainingOrphans[part.id];
-        if (part.kind === "approval" && orphan.kind === "approval") {
-          merged.push({
-            ...part,
-            decision: orphan.decision,
-            by: orphan.by,
-            resolvedAt: orphan.resolvedAt,
-            cancelled: false,
-          });
-          continue;
-        }
-        if (part.kind === "question" && orphan.kind === "question") {
-          merged.push({
-            ...part,
-            answer: orphan.answer,
-            by: orphan.by,
-            awaitingParent: false,
-            resolvedAt: orphan.resolvedAt,
-            cancelled: false,
-          });
-          continue;
-        }
-        if (orphan.kind === "escalated" && part.kind === "question") {
-          merged.push({ ...part, awaitingParent: false });
-          continue;
-        }
-      }
-    }
-    merged.push(part);
-  }
-  for (const part of newer.parts) {
-    if (
-      (part.kind === "tool" || part.kind === "approval" || part.kind === "question") &&
-      consumed.has(part.id)
-    ) {
-      continue;
-    }
-    const last = merged[merged.length - 1];
-    if (last && (part.kind === "think" || part.kind === "text") && last.kind === part.kind) {
+    const key = cardKey(part);
+    const i = key ? slots.get(key) : undefined;
+    const last = merged.at(-1);
+    if (i !== undefined) {
+      const prev = merged[i];
+      if (prev?.kind === "tool" && part.kind === "tool") {
+        const end = part.durationMs === null ? part.startedAt : part.startedAt + part.durationMs;
+        merged[i] = {
+          ...part,
+          name: part.name || prev.name,
+          input: part.input.trim() ? part.input : prev.input,
+          startedAt: prev.startedAt,
+          durationMs: part.ok === null ? null : Math.max(0, end - prev.startedAt),
+        };
+      } else merged[i] = part;
+    } else if ((part.kind === "think" || part.kind === "text") && last?.kind === part.kind) {
       merged[merged.length - 1] = { ...last, text: last.text + part.text };
-    } else {
-      merged.push(part);
-    }
+    } else merged.push(part);
   }
-  const mergedTiming = mergeTurnTiming(older, newer);
   return {
     ...newer,
+    ...mergeTurnTiming(older, newer),
     ts: older.ts,
-    turnId: newer.turnId ?? older.turnId,
     hasStart: older.hasStart,
+    turnId: newer.turnId ?? older.turnId,
+    retry: older.retry ?? newer.retry,
+    compactFrom: older.compactFrom,
+    measuredContext: newer.measuredContext ?? older.measuredContext,
+    compactBoundary: older.compactBoundary || newer.compactBoundary,
     parts: merged,
-    ...mergedTiming,
-    orphanDecisions: Object.keys(remainingOrphans).length > 0 ? remainingOrphans : undefined,
-    pendingRollback: nextRollback,
+    pendingRollback: older.pendingRollback,
+    rollbackSteps: older.rollbackSteps,
+  };
+}
+
+/** 从最新的同类卡片向前匹配；异步问题允许跨回合结算。entries 是本批私有数组。 */
+export function applyDecision(entries: Entry[], key: string, value: OrphanDecision): boolean {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry?.kind !== "turn") continue;
+    const index = entry.parts.findIndex((p) => cardKey(p) === key);
+    if (index < 0) continue;
+    const part = entry.parts[index];
+    const parts = entry.parts.slice();
+    if (part?.kind === "approval" && value.kind === "approval")
+      parts[index] = { ...part, ...value, cancelled: false };
+    else if (part?.kind === "question" && value.kind === "question")
+      parts[index] = { ...part, ...value, awaitingParent: false, cancelled: false };
+    else if (part?.kind === "question" && value.kind === "escalated")
+      parts[index] = { ...part, awaitingParent: false };
+    else continue;
+    entries[i] = { ...entry, parts };
+    return true;
+  }
+  return false;
+}
+
+export function emptyTurn(key: string, ts: number): TurnEntry {
+  return {
+    kind: "turn",
+    key,
+    ts,
+    parts: [],
+    state: "live",
+    error: null,
+    finishedAt: null,
+    durationMs: 0,
+    waitMs: 0,
+    provider: null,
+    model: null,
+    usage: null,
+    retry: null,
+    compactFrom: null,
+    genMs: 0,
+    genEstTokens: 0,
+    lastStreamAt: null,
+    streamSamples: [],
+    timing: EMPTY_TIMING,
   };
 }
 
@@ -390,137 +390,11 @@ export function reconcilePending(
   }
   const ts = approvals[0]?.created_at ?? questions[0]?.created_at ?? Date.now();
   const synthetic: TurnEntry = {
-    kind: "turn",
-    key: `pending-${ts}`,
-    ts,
+    ...emptyTurn(`pending-${ts}`, ts),
     parts: extraParts,
-    state: "live",
-    error: null,
-    finishedAt: null,
-    durationMs: 0,
-    waitMs: 0,
-    provider: null,
-    model: null,
-    usage: null,
-    retry: null,
-    compactFrom: null,
-    genMs: 0,
-    genEstTokens: 0,
-    lastStreamAt: null,
-    streamSamples: [],
     timing: markPreBlocked(EMPTY_TIMING),
   };
   return { ...base, entries: [...base.entries, synthetic], open: base.entries.length };
-}
-
-function overlapMs(a: TimeRange[], b: TimeRange[]): number {
-  let total = 0;
-  let i = 0;
-  let j = 0;
-  while (i < a.length && j < b.length) {
-    const ra = a[i];
-    const rb = b[j];
-    if (!ra || !rb) break;
-    const lo = Math.max(ra[0], rb[0]);
-    const hi = Math.min(ra[1], rb[1]);
-    if (hi > lo) total += hi - lo;
-    if (ra[1] < rb[1]) i += 1;
-    else j += 1;
-  }
-  return total;
-}
-
-/** 计算本轮模型推理/生成耗时：从已扣人工等待的 `durationMs` 中再扣除并发合并后的工具执行时间（不重复扣审批等待）。 */
-export function calcTurnLlmMs(turn: TurnEntry): number {
-  if (turn.durationMs < 300) return 0;
-  const toolRanges: TimeRange[] = [];
-  const waitRanges: TimeRange[] = [];
-  for (const p of turn.parts) {
-    if (p.kind === "tool" && p.durationMs !== null && p.durationMs > 0) {
-      toolRanges.push([p.startedAt, p.startedAt + p.durationMs]);
-    } else if (
-      (p.kind === "approval" || p.kind === "question") &&
-      p.resolvedAt !== null &&
-      p.resolvedAt > p.ts
-    ) {
-      waitRanges.push([p.ts, p.resolvedAt]);
-    }
-  }
-  const mergedTools = mergeRanges(toolRanges);
-  const mergedWaits = mergeRanges(waitRanges);
-  const rawToolMs = mergedTools.reduce((acc, [a, b]) => acc + (b - a), 0);
-  const toolExecMs = Math.max(0, rawToolMs - overlapMs(mergedTools, mergedWaits));
-  const llmMs = turn.durationMs - toolExecMs;
-  // 防止系统休眠或子代理并行工具耗时超出单调 `durationMs` 导致分母失真。
-  return llmMs >= 300 ? llmMs : turn.durationMs;
-}
-
-/**
- * 已完成回合生成速率（TPS）：
- * 1. 驱动完整上报逐次推理流式耗时（如 Claude `message_start -> message_stop`）时，
- *    直接用各步纯解码输出与耗时求和，天然剔除每步首字等待与工具耗时；
- * 2. 仅有整轮 `usage.output_tokens` 时，在扣除工具耗时后的模型耗时上，进一步扣除精确观测到的首步 TTFT；
- * 3. 无 `usage` 时退回流式文本估算。
- */
-export function calcFinishedTokRate(turn: TurnEntry): { rate: number; estimated: boolean } | null {
-  const inferences = turn.usage?.inferences;
-  if (inferences && inferences.length > 0) {
-    let validOut = 0;
-    let validMs = 0;
-    let allTimed = true;
-    for (const inf of inferences) {
-      if (
-        typeof inf.stream_ms === "number" &&
-        Number.isFinite(inf.stream_ms) &&
-        inf.stream_ms > 0 &&
-        inf.output_tokens > 0
-      ) {
-        validOut += inf.output_tokens;
-        validMs += inf.stream_ms;
-      } else if (inf.output_tokens > 0) {
-        allTimed = false;
-      }
-    }
-    if (allTimed) {
-      const rate = calcInferenceTps(validOut, validMs);
-      return rate !== null ? { rate, estimated: false } : null;
-    }
-  }
-  if (turn.usage && turn.usage.output_tokens > 0) {
-    const llmMs = calcTurnLlmMs(turn);
-    if (llmMs < 300) return null;
-    const { ttft } = calcTurnTiming(turn);
-    const decodeMs =
-      ttft.value !== null && !ttft.estimated && ttft.value > 0 && llmMs - ttft.value >= 300
-        ? llmMs - ttft.value
-        : llmMs;
-    const rate = turn.usage.output_tokens / (decodeMs / 1000);
-    return rate > 0.2 ? { rate, estimated: false } : null;
-  }
-  if (turn.genEstTokens >= 4 && turn.genMs >= 400) {
-    const rate = turn.genEstTokens / (turn.genMs / 1000);
-    return rate > 0.2 ? { rate, estimated: true } : null;
-  }
-  return null;
-}
-
-/** 进行中实时吐字速率：剔除窗口起点首块未计时突推，仅以区间内增量 token 除以真实时间跨度。 */
-export function calcLiveTokRate(turn: TurnEntry, now: number): number | null {
-  const samples = turn.streamSamples;
-  if (samples.length < 2) return null;
-  const first = samples[0];
-  const last = samples[samples.length - 1];
-  if (!first || !last || now - last.ts > 3000) return null;
-  const sampleSpanMs = last.ts - first.ts;
-  if (sampleSpanMs < 400) return null;
-  let sum = 0;
-  for (let i = 1; i < samples.length; i += 1) {
-    sum += samples[i]?.tokens ?? 0;
-  }
-  if (sum < 2) return null;
-  const spanMs = Math.max(sampleSpanMs, now - first.ts);
-  const rate = sum / (spanMs / 1000);
-  return rate > 0.2 ? rate : null;
 }
 
 function approvalPart(req: ApprovalRequest, ts: number, previous?: ApprovalPart): ApprovalPart {
@@ -566,18 +440,15 @@ function questionPart(req: QuestionRequest, ts: number): Extract<Part, { kind: "
 
 /** 按 `id` 幂等插入或原地更新待提问卡片。 */
 export function upsertQuestionPart(parts: Part[], req: QuestionRequest, ts: number): Part[] {
-  const exists = parts.some((p) => p.kind === "question" && p.id === req.id);
-  if (exists) {
-    return parts.map((p) =>
-      p.kind === "question" && p.id === req.id
-        ? {
-            ...p,
-            items: req.items,
-            deferred: Boolean(req.deferred),
-            awaitingParent: req.awaiting_parent,
-          }
-        : p,
-    );
-  }
-  return [...parts, questionPart(req, ts)];
+  const index = parts.findIndex((p) => p.kind === "question" && p.id === req.id);
+  const previous = parts[index];
+  if (previous?.kind !== "question") return [...parts, questionPart(req, ts)];
+  const next = parts.slice();
+  next[index] = {
+    ...previous,
+    items: req.items,
+    deferred: Boolean(req.deferred),
+    awaitingParent: req.awaiting_parent,
+  };
+  return next;
 }

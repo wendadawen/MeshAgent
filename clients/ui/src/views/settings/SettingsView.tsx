@@ -5,7 +5,6 @@ import { Icon, type IconName } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { registerBackHandler } from "../../state/back";
 import { VENDOR_NAME } from "../../state/format";
-import { refreshLinks, refreshProcesses } from "../../state/hubActions";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { AgentDetail, AgentsPage } from "./AgentPages";
@@ -91,8 +90,6 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
   const go = (next: Page) => {
     setPage(next);
     setAgent(null);
-    if (next === "links" && currentLink) void refreshLinks();
-    if (next === "host" && currentLink) void refreshProcesses();
   };
   const back = () => {
     if (agent) setAgent(null);

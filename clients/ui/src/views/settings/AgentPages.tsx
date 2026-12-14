@@ -1,9 +1,9 @@
 // 「Agents」设置：厂商列表与单个厂商的模型显示控制、自动压缩策略与 CLI 维护。
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button, IconButton, Tag, TextInput } from "../../components/controls";
-import { isComposing } from "../../components/keys";
+import { useCompositionGuard } from "../../components/keys";
 import * as conn from "../../state/connection";
 import { tokens, version, VENDOR_NAME } from "../../state/format";
 import {
@@ -101,14 +101,45 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
   const canEdit = online && idleMinutes !== null;
   const [query, setQuery] = useState("");
   const [refreshing, setRefreshing] = useState(false);
+  const [modelBusy, setModelBusy] = useState(false);
+  const refreshingRef = useRef(false);
+  const modelBusyRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const handleRefresh = async () => {
-    if (!online || refreshing) return;
+    if (!online || refreshingRef.current) return;
+    const epoch = conn.currentHubEpoch();
+    refreshingRef.current = true;
     setRefreshing(true);
     try {
       await refreshProviders();
     } finally {
-      setRefreshing(false);
+      if (conn.isHubEpoch(epoch)) {
+        refreshingRef.current = false;
+        if (mountedRef.current) setRefreshing(false);
+      }
+    }
+  };
+
+  const runModelEdit = async (task: () => Promise<unknown>) => {
+    if (!canEdit || modelBusyRef.current) return;
+    const epoch = conn.currentHubEpoch();
+    modelBusyRef.current = true;
+    setModelBusy(true);
+    try {
+      await task();
+    } finally {
+      if (conn.isHubEpoch(epoch)) {
+        modelBusyRef.current = false;
+        if (mountedRef.current) setModelBusy(false);
+      }
     }
   };
 
@@ -149,15 +180,19 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
               <>
                 <Button
                   size="xs"
-                  disabled={!canEdit || custom === undefined}
-                  onClick={() => void setProviderEnabledModels(provider.kind, null)}
+                  disabled={!canEdit || modelBusy || custom === undefined}
+                  onClick={() =>
+                    void runModelEdit(() => setProviderEnabledModels(provider.kind, null))
+                  }
                 >
                   全选
                 </Button>
                 <Button
                   size="xs"
-                  disabled={!canEdit || enabledCount === 0}
-                  onClick={() => void setProviderEnabledModels(provider.kind, [])}
+                  disabled={!canEdit || modelBusy || enabledCount === 0}
+                  onClick={() =>
+                    void runModelEdit(() => setProviderEnabledModels(provider.kind, []))
+                  }
                 >
                   清空
                 </Button>
@@ -190,9 +225,11 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
                     key={m.id}
                     label={m.label}
                     checked={isEnabled(m.id)}
-                    disabled={!canEdit}
+                    disabled={!canEdit || modelBusy}
                     extra={m.supports_image ? null : <Tag>不收图片</Tag>}
-                    onToggle={() => void toggleProviderModel(provider.kind, m.id, allIds)}
+                    onToggle={() =>
+                      void runModelEdit(() => toggleProviderModel(provider.kind, m.id, allIds))
+                    }
                   />
                 ))
               )}
@@ -232,11 +269,28 @@ function AutoCompactSection(props: {
   const saved = useMesh((s) => s.autoCompact[props.kind] ?? "");
   const [draft, setDraft] = useState(saved);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const commitSeqRef = useRef(0);
+  const savedRef = useRef(saved);
+  const ime = useCompositionGuard();
+  savedRef.current = saved;
 
   useEffect(() => {
-    setDraft(saved);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // 仅在切换 Hub 或厂商时重置草稿，避免远端同步/重连回写覆盖正在编辑的自定义阈值。
+  useEffect(() => {
+    commitSeqRef.current += 1;
+    savingRef.current = false;
+    ime.reset();
+    setDraft(savedRef.current);
     setSaving(false);
-  }, [hubId, props.kind, saved]);
+  }, [hubId, props.kind, ime.reset]);
 
   if (props.spec.mode === "cloud_managed") {
     return (
@@ -274,13 +328,22 @@ function AutoCompactSection(props: {
     : `如 ${supports_off ? "off / " : ""}900K / 900000`;
 
   const commit = async (value: string) => {
-    if (!props.canEdit || saving) return;
+    if (!props.canEdit || savingRef.current) return;
+    const trimmed = value.trim();
     const epoch = conn.currentHubEpoch();
+    const seq = (commitSeqRef.current += 1);
+    savingRef.current = true;
     setSaving(true);
     try {
-      await setProviderAutoCompact(props.kind, value);
+      const ok = await setProviderAutoCompact(props.kind, trimmed);
+      if (ok && mountedRef.current && conn.isHubEpoch(epoch) && commitSeqRef.current === seq) {
+        setDraft(trimmed);
+      }
     } finally {
-      if (conn.isHubEpoch(epoch)) setSaving(false);
+      if (commitSeqRef.current === seq) {
+        savingRef.current = false;
+        if (mountedRef.current && conn.isHubEpoch(epoch)) setSaving(false);
+      }
     }
   };
 
@@ -325,8 +388,14 @@ function AutoCompactSection(props: {
               disabled={!props.canEdit || saving}
               placeholder={placeholder}
               onChange={(e) => setDraft(e.target.value)}
+              onCompositionStart={ime.onCompositionStart}
+              onCompositionEnd={ime.onCompositionEnd}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !isComposing(e) && dirty) void commit(draft);
+                if (ime.shouldIgnoreKeyDown(e)) return;
+                if (e.key === "Enter" && dirty) {
+                  e.preventDefault();
+                  void commit(draft);
+                }
               }}
             />
             <Button

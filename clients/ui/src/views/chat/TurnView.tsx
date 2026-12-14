@@ -4,7 +4,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApprovalCard, QuestionCard } from "../../components/DecisionCards";
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
-import { ToolCard, ToolGroup, toolSummary } from "../../components/ToolCard";
+import { ToolCard, ToolGroup, toolSummary, type ToolGroupItem } from "../../components/ToolCard";
 import { answer, decide } from "../../state/actions";
 import { toolDuration } from "../../state/format";
 import { handleMarkdownLink } from "../../state/linkRouter";
@@ -53,6 +53,27 @@ function groupParts(parts: Part[]): RenderBlock[] {
   return blocks;
 }
 
+function reuseUnchangedToolGroups(prev: RenderBlock[], next: RenderBlock[]): RenderBlock[] {
+  if (prev.length === 0) return next;
+  const prevGroups = new Map<string, Extract<RenderBlock, { kind: "tool_group" }>>();
+  for (const block of prev) {
+    if (block.kind === "tool_group") prevGroups.set(block.key, block);
+  }
+  return next.map((block) => {
+    if (block.kind !== "tool_group") return block;
+    const old = prevGroups.get(block.key);
+    if (
+      old &&
+      old.isTail === block.isTail &&
+      old.items.length === block.items.length &&
+      old.items.every((item, idx) => item === block.items[idx])
+    ) {
+      return old;
+    }
+    return block;
+  });
+}
+
 function pending(part: Part) {
   return (
     (part.kind === "question" && !part.cancelled && part.answer === null) ||
@@ -94,21 +115,23 @@ export const TurnView = memo(function TurnView(props: {
     [foldable, turn.parts],
   );
   const summary = useMemo(() => (tools.length ? toolSummary(tools) : null), [tools]);
-  // 已按整轮展开时直接还原每个工具，不再要求用户点第二层分组。
-  const blocks = useMemo<RenderBlock[]>(
-    () =>
-      foldable
-        ? (showSteps
-            ? turn.parts
-            : turn.parts.filter((part) => part === tail || part.kind === "steer")
-          ).map((part) => ({
-            kind: "part",
-            part,
-            isTail: part === tail,
-          }))
-        : groupParts(turn.parts),
-    [foldable, showSteps, turn.parts, tail],
-  );
+  // 已按整轮展开时直接还原每个工具，不再要求用户点第二层分组；复用未变更工具组引用保住 ToolGroup memo。
+  const prevBlocksRef = useRef<RenderBlock[]>([]);
+  const blocks = useMemo<RenderBlock[]>(() => {
+    const next: RenderBlock[] = foldable
+      ? (showSteps
+          ? turn.parts
+          : turn.parts.filter((part) => part === tail || part.kind === "steer")
+        ).map((part) => ({
+          kind: "part",
+          part,
+          isTail: part === tail,
+        }))
+      : groupParts(turn.parts);
+    const stabilized = reuseUnchangedToolGroups(prevBlocksRef.current, next);
+    prevBlocksRef.current = stabilized;
+    return stabilized;
+  }, [foldable, showSteps, turn.parts, tail]);
   return (
     <article className={styles.turn} data-turn-id={turn.turnId || undefined}>
       {turn.parts.length === 0 && live ? (
@@ -140,23 +163,7 @@ export const TurnView = memo(function TurnView(props: {
       ) : null}
       {blocks.map((block) =>
         block.kind === "tool_group" ? (
-          <ToolGroup
-            key={block.key}
-            live={live && block.isTail}
-            totalDuration={
-              block.items.some((item) => item.durationMs !== null)
-                ? toolDuration(block.items.reduce((sum, item) => sum + (item.durationMs ?? 0), 0))
-                : null
-            }
-            items={block.items.map((item) => ({
-              id: item.id,
-              name: item.name,
-              input: item.input,
-              output: item.output,
-              ok: item.ok,
-              duration: item.durationMs === null ? null : toolDuration(item.durationMs),
-            }))}
-          />
+          <ToolGroupBlock key={block.key} parts={block.items} live={live && block.isTail} />
         ) : (
           <div
             key={block.part.id}
@@ -186,6 +193,33 @@ export const TurnView = memo(function TurnView(props: {
       />
     </article>
   );
+});
+
+const ToolGroupBlock = memo(function ToolGroupBlock(props: {
+  parts: readonly ToolPart[];
+  live: boolean;
+}) {
+  const { parts, live } = props;
+  const items = useMemo<ToolGroupItem[]>(
+    () =>
+      parts.map((item) => ({
+        id: item.id,
+        name: item.name,
+        input: item.input,
+        output: item.output,
+        ok: item.ok,
+        duration: item.durationMs === null ? null : toolDuration(item.durationMs),
+      })),
+    [parts],
+  );
+  const totalDuration = useMemo(
+    () =>
+      parts.some((item) => item.durationMs !== null)
+        ? toolDuration(parts.reduce((sum, item) => sum + (item.durationMs ?? 0), 0))
+        : null,
+    [parts],
+  );
+  return <ToolGroup items={items} totalDuration={totalDuration} live={live} />;
 });
 
 const PartView = memo(function PartView(props: {
@@ -224,7 +258,7 @@ const PartView = memo(function PartView(props: {
           by={part.by}
           isChild={isChild}
           cancelled={part.cancelled}
-          onDecide={(d) => void decide(sessionId, part.id, d)}
+          onDecide={(d) => decide(sessionId, part.id, d)}
         />
       );
     case "question":
@@ -236,7 +270,7 @@ const PartView = memo(function PartView(props: {
           isChild={isChild}
           awaitingParent={part.awaitingParent}
           cancelled={part.cancelled}
-          onAnswer={(text) => void answer(sessionId, part.id, text)}
+          onAnswer={(text) => answer(sessionId, part.id, text)}
         />
       );
   }
@@ -269,8 +303,11 @@ const Thinking = memo(function Thinking(props: { text: string; live: boolean }) 
     [props.live, props.text],
   );
   const box = useRef<HTMLDivElement>(null);
+  const stickBottomRef = useRef(true);
   useEffect(() => {
-    if (props.live && box.current) box.current.scrollTop = box.current.scrollHeight;
+    if (props.live && stickBottomRef.current && box.current) {
+      box.current.scrollTop = box.current.scrollHeight;
+    }
   }, [shown, props.live]);
 
   if (props.live) {
@@ -280,7 +317,14 @@ const Thinking = memo(function Thinking(props: { text: string; live: boolean }) 
           <Icon name="spark" size={14} className={styles.thinkSpin} />
           <span className={styles.shimmer}>思考中…</span>
         </div>
-        <div className={`${styles.thinkBody} ${styles.thinkLive}`} ref={box}>
+        <div
+          className={`${styles.thinkBody} ${styles.thinkLive}`}
+          ref={box}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+          }}
+        >
           {shown}
         </div>
       </div>

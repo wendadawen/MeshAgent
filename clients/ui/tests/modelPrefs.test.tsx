@@ -26,7 +26,7 @@ import { useMesh } from "../src/state/store";
 import { ChatView } from "../src/views/chat/ChatView";
 import { NewChat } from "../src/views/chat/NewChat";
 import { ModelMenu } from "../src/views/composer/ModelMenu";
-import { createTestBridge, testHub } from "./fixtures/bridge";
+import { createTestBridge, testConnectedState, testHub } from "./fixtures/bridge";
 
 interface HubNode {
   entry: HubEntry;
@@ -342,6 +342,7 @@ describe("跨端模型偏好与本机隔离", () => {
     });
     useMesh.setState({
       hubId: "hub-a",
+      connection: testConnectedState("hub-a", "Hub A"),
       providers: PROVIDERS,
       enabledModels: {},
       sessions: [existing],

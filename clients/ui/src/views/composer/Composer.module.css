@@ -43,7 +43,6 @@
 
 .box {
   position: relative;
-  margin-bottom: env(safe-area-inset-bottom, 0px);
   border-radius: var(--radius-2xl);
   background: var(--color-surface);
   box-shadow:

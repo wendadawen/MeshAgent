@@ -18,7 +18,7 @@ import {
 import type { HubDraftCache, NewChatDraft } from "./drafts";
 import { titleOf } from "./format";
 import { EMPTY_MODEL_PREFS } from "./modelPrefs";
-import { applyEvent } from "./timeline";
+import { foldEvents } from "./timeline";
 import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
 import type {
   ActiveNotificationTarget,
@@ -401,14 +401,7 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       lastSeq,
       pendingVersion,
     } = s;
-    let timelinesCloned = false;
-    const ensureTimelines = () => {
-      if (!timelinesCloned) {
-        timelines = { ...timelines };
-        timelinesCloned = true;
-      }
-      return timelines;
-    };
+    const bySession = new Map<string, EventEnvelope[]>();
     const pushAlert = (
       sid: string,
       kind: Alert["kind"],
@@ -462,8 +455,9 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       loadingBuffers.get(sid)?.events.push(env);
       const tl = timelines[sid];
       if (tl) {
-        const nextTl = applyEvent(tl, env);
-        if (nextTl !== tl) ensureTimelines()[sid] = nextTl;
+        const pending = bySession.get(sid);
+        if (pending) pending.push(env);
+        else bySession.set(sid, [env]);
       }
       if (ev.type === "queue_updated") {
         queues = { ...queues, [sid]: ev.queue };
@@ -502,6 +496,14 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
           requestId: ev.request_id,
         });
       }
+    }
+    for (const [id, events] of bySession) {
+      const tl = timelines[id];
+      if (!tl) continue;
+      const next = foldEvents(events, tl);
+      if (next === tl) continue;
+      if (timelines === s.timelines) timelines = { ...timelines };
+      timelines[id] = next;
     }
     return {
       sessions,

@@ -353,6 +353,7 @@ describe("对话与输入核心交互回归", () => {
       streamSamples: [],
     };
 
+    useMesh.setState({ connection: testConnectedState("hub-a", "Hub A") });
     render(<TurnFooter sessionId="s1" turn={errTurn} isLast />);
     const btn = screen.getByRole("button", { name: "重试" }) as HTMLButtonElement;
     fireEvent.click(btn);

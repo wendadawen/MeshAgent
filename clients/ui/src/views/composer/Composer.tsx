@@ -1,6 +1,7 @@
 // 输入舱：排队胶囊、待发图片、自动增高的输入框、模型 / 权限 / 发送按钮。
 
 import {
+  memo,
   useCallback,
   useEffect,
   useRef,
@@ -11,7 +12,7 @@ import {
 } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
-import { isComposing, isPostCompositionEnter } from "../../components/keys";
+import { useCompositionGuard } from "../../components/keys";
 import { cancelQueued, interrupt, send, sendQueuedNow, setPermission } from "../../state/actions";
 import {
   capabilities,
@@ -23,46 +24,14 @@ import {
 import { modelLabel, VENDOR_NAME } from "../../state/format";
 import { usePrefs } from "../../state/prefs";
 import { isBusy, useModels, useQueue } from "../../state/selectors";
-import { toast, useMesh } from "../../state/store";
-import type {
-  Draft,
-  ImageAttachment,
-  PermissionMode,
-  QueuedMessage,
-  Session,
-} from "../../state/types";
+import { useMesh } from "../../state/store";
+import type { Draft, PermissionMode, QueuedMessage, Session } from "../../state/types";
 import { clearComposerInsert, draftOf, prependDraftForHub, setDraft } from "../../state/ui";
 import { clamp, useDismiss, useDragSize } from "../hooks";
-import { Attachments, QueueBar, readImage, resolveImageMime } from "./ComposerParts";
+import { Attachments, QueueBar, resolveImageMime } from "./ComposerParts";
+import { addComposerImages, MAX_IMAGES } from "./composerImages";
 import { type AgentSelection, ModelMenu } from "./ModelMenu";
 import styles from "./Composer.module.css";
-
-const MAX_IMAGES = 20;
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-const MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
-
-function imageByteSize(img: ImageAttachment): number {
-  const len = img.data_base64.length;
-  if (len === 0) return 0;
-  const pad = img.data_base64.endsWith("==") ? 2 : img.data_base64.endsWith("=") ? 1 : 0;
-  return Math.max(0, Math.floor((len * 3) / 4) - pad);
-}
-
-/** 同一会话的粘贴/选图串行合并，后一批基于队列中已写入的最新草稿校验张数与总大小。 */
-const imageAddQueue = new Map<string, Promise<void>>();
-
-function enqueueImageAdd(sessionId: string, task: () => Promise<void>): void {
-  const prev = imageAddQueue.get(sessionId);
-  const run = prev ? prev.then(task, task) : task();
-  const settled = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  imageAddQueue.set(sessionId, settled);
-  void settled.finally(() => {
-    if (imageAddQueue.get(sessionId) === settled) imageAddQueue.delete(sessionId);
-  });
-}
 
 type FirstMessage = {
   choice: AgentSelection & { id: string; permission: PermissionMode };
@@ -72,7 +41,7 @@ type FirstMessage = {
   onSend: (draft: Draft) => Promise<boolean>;
 };
 
-export function Composer(
+export const Composer = memo(function Composer(
   props:
     | { session: Session; start?: never; onSent?: () => void }
     | { start: FirstMessage; session?: never; onSent?: () => void },
@@ -95,23 +64,14 @@ export function Composer(
   const [modelOpen, setModelOpen] = useState(false);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
+  const recallingIdsRef = useRef<Set<string>>(new Set());
   const lastSubmittedDraftRef = useRef<Draft | null>(null);
-  const composingEnterAtRef = useRef<number | null>(null);
-  const postCompEndAtRef = useRef<number | null>(null);
-  const postCompRafRef = useRef<number | null>(null);
+  const ime = useCompositionGuard();
   const input = useRef<HTMLTextAreaElement>(null);
   const file = useRef<HTMLInputElement>(null);
   const modelRef = useRef<HTMLDivElement>(null);
   const closeModel = useCallback(() => setModelOpen(false), []);
   useDismiss(modelRef, modelOpen, closeModel);
-
-  const clearPostCompGuard = useCallback(() => {
-    postCompEndAtRef.current = null;
-    if (postCompRafRef.current !== null) {
-      window.cancelAnimationFrame(postCompRafRef.current);
-      postCompRafRef.current = null;
-    }
-  }, []);
 
   const busy = isBusy(props.session);
   const nativeSteer = useMesh(
@@ -133,11 +93,23 @@ export function Composer(
 
   useEffect(() => {
     setModelOpen(false);
-    composingEnterAtRef.current = null;
     lastSubmittedDraftRef.current = null;
-    clearPostCompGuard();
-    return clearPostCompGuard;
-  }, [sid, clearPostCompGuard]);
+    recallingIdsRef.current.clear();
+    ime.reset();
+    return ime.reset;
+  }, [sid, ime.reset]);
+
+  // 拖拽取消（如按 Escape 或切窗口）可能不触发目标元素的 dragleave/drop，全局监听确保高亮态复位。
+  useEffect(() => {
+    if (!dropping) return;
+    const clearDrop = () => setDropping(false);
+    window.addEventListener("dragend", clearDrop);
+    window.addEventListener("drop", clearDrop);
+    return () => {
+      window.removeEventListener("dragend", clearDrop);
+      window.removeEventListener("drop", clearDrop);
+    };
+  }, [dropping]);
 
   useEffect(() => {
     if (!composerInsert || composerInsert.sessionId !== sid) return;
@@ -193,14 +165,7 @@ export function Composer(
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.defaultPrevented) return;
-    if (isComposing(e)) {
-      clearPostCompGuard();
-      if (e.key === "Enter") composingEnterAtRef.current = e.timeStamp;
-      return;
-    }
-    const postCompAt = postCompEndAtRef.current;
-    clearPostCompGuard();
-    if (isPostCompositionEnter(e, postCompAt)) return;
+    if (ime.shouldIgnoreKeyDown(e)) return;
     // macOS WKWebView 取消中文组词时可能漏发 compositionend，收到非组词键事件立即自愈。
     syncDraftFromDom(e.currentTarget.value);
     if (e.key !== "Enter" || !hasKeyboard || e.repeat) return;
@@ -218,91 +183,27 @@ export function Composer(
     }
   };
 
-  const addImages = (files: File[]) => {
-    const epoch = currentHubEpoch();
-    const originHubId = useMesh.getState().hubId;
-    const sessionId = sid;
-    const allowImages = imagesOk;
-    const modelName = model?.label ?? session.model;
-    enqueueImageAdd(sessionId, async () => {
-      const resolved = files.map((f) => ({ file: f, info: resolveImageMime(f) }));
-      const supported = resolved.filter(
-        (x): x is { file: File; info: { kind: "ok"; mime: string } } =>
-          x.info.kind === "ok" && Boolean(x.info.mime),
-      );
-      const hasUnsupported = resolved.some((x) => x.info.kind === "unsupported");
-      if (hasUnsupported) {
-        toast("暂不支持该图片格式，仅支持 PNG/JPG/WebP/GIF", "alert");
-      }
-      if (supported.length === 0) return;
-      if (!allowImages) {
-        toast(`${modelName} 不支持图片`, "alert");
-        return;
-      }
-      const valid = supported.filter((x) => x.file.size <= MAX_IMAGE_BYTES);
-      if (valid.length < supported.length) {
-        toast("单张图片不能超过 10 MB", "alert");
-      }
-      if (valid.length === 0) return;
-      const existingImages = draftOf(sessionId).images;
-      const currentCount = existingImages.length;
-      if (currentCount + valid.length > MAX_IMAGES) {
-        toast(`一次最多 ${MAX_IMAGES} 张图片`, "alert");
-      }
-      const withinCount = valid.slice(0, Math.max(0, MAX_IMAGES - currentCount));
-      let usedBytes = existingImages.reduce((sum, img) => sum + imageByteSize(img), 0);
-      const accepted: typeof withinCount = [];
-      let totalExceeded = false;
-      for (const item of withinCount) {
-        if (usedBytes + item.file.size > MAX_TOTAL_IMAGE_BYTES) {
-          totalExceeded = true;
-          continue;
-        }
-        usedBytes += item.file.size;
-        accepted.push(item);
-      }
-      if (totalExceeded) {
-        toast("图片总大小不能超过 20 MB", "alert");
-      }
-      if (accepted.length === 0) return;
-      const read = await Promise.all(accepted.map(({ file: f, info }) => readImage(f, info.mime)));
-      const added = read.filter((x): x is ImageAttachment => x !== null);
-      if (added.length === 0 || !isHubEpoch(epoch) || useMesh.getState().hubId !== originHubId)
-        return;
-      const latest = draftOf(sessionId);
-      let latestBytes = latest.images.reduce((sum, img) => sum + imageByteSize(img), 0);
-      const merged = [...latest.images];
-      let latestOverflow = false;
-      for (const img of added) {
-        if (merged.length >= MAX_IMAGES) break;
-        const size = imageByteSize(img);
-        if (latestBytes + size > MAX_TOTAL_IMAGE_BYTES) {
-          latestOverflow = true;
-          continue;
-        }
-        latestBytes += size;
-        merged.push(img);
-      }
-      if (latestOverflow && !totalExceeded) {
-        toast("图片总大小不能超过 20 MB", "alert");
-      }
-      setDraft(sessionId, { ...latest, images: merged });
+  const addImages = (files: File[]) =>
+    addComposerImages({
+      sessionId: sid,
+      files,
+      allowImages: imagesOk,
+      modelName: model?.label ?? session.model,
     });
-  };
 
   const onPaste = (e: ClipboardEvent) => {
     if (archived) return;
     const files = Array.from(e.clipboardData.files);
     if (files.some((f) => resolveImageMime(f).kind !== "ignore")) {
       e.preventDefault();
-      void addImages(files);
+      addImages(files);
     }
   };
   const onDrop = (e: DragEvent) => {
     e.preventDefault();
     setDropping(false);
     if (archived) return;
-    void addImages(Array.from(e.dataTransfer.files));
+    addImages(Array.from(e.dataTransfer.files));
   };
   const dragHeight = useDragSize({
     axis: "y",
@@ -323,27 +224,51 @@ export function Composer(
     [sid],
   );
 
-  const recallQueued = async (item: QueuedMessage) => {
-    const epoch = currentHubEpoch();
-    const targetHubId = useMesh.getState().hubId;
-    const gen = currentHubGen(targetHubId);
-    const recalled = await cancelQueued(sid, item.id);
-    if (!recalled || !isHubGen(targetHubId, gen)) return;
-    const source = recalled === true ? item : recalled;
-    const images = source.images.filter((img) => img.data_base64.trim().length > 0);
-    prependDraftForHub(targetHubId, sid, { text: source.text, images }, MAX_IMAGES);
-    if (isHubEpoch(epoch)) input.current?.focus({ preventScroll: true });
-  };
+  const sendQueuedItem = useCallback(
+    (item: QueuedMessage) => {
+      void sendQueuedNow(sid, item);
+    },
+    [sid],
+  );
+
+  const recallQueued = useCallback(
+    async (item: QueuedMessage) => {
+      if (recallingIdsRef.current.has(item.id)) return;
+      recallingIdsRef.current.add(item.id);
+      const epoch = currentHubEpoch();
+      const targetHubId = useMesh.getState().hubId;
+      const gen = currentHubGen(targetHubId);
+      try {
+        const recalled = await cancelQueued(sid, item.id);
+        if (!recalled || !isHubGen(targetHubId, gen)) return;
+        const source = recalled === true ? item : recalled;
+        const images = source.images.filter((img) => img.data_base64.trim().length > 0);
+        prependDraftForHub(targetHubId, sid, { text: source.text, images }, MAX_IMAGES);
+        if (isHubEpoch(epoch)) input.current?.focus({ preventScroll: true });
+      } finally {
+        recallingIdsRef.current.delete(item.id);
+      }
+    },
+    [sid],
+  );
+
+  const onQueueRemove = useCallback(
+    (item: QueuedMessage) => {
+      void recallQueued(item);
+    },
+    [recallQueued],
+  );
 
   const boxClass = [styles.box, focused ? styles.focus : "", dropping ? styles.drop : ""]
     .filter(Boolean)
     .join(" ");
+  const permDisabled = archived || (!props.start && !connected);
   return (
     <>
       <QueueBar
         queue={queue}
-        onSendNow={!archived && connected ? (q) => void sendQueuedNow(sid, q) : undefined}
-        onRemove={(item) => void recallQueued(item)}
+        onSendNow={!archived && connected ? sendQueuedItem : undefined}
+        onRemove={onQueueRemove}
       />
       <div
         className={boxClass}
@@ -376,23 +301,9 @@ export function Composer(
               archived ? "已归档，恢复后可继续" : `发消息给 ${VENDOR_NAME[session.provider]}`
             }
             onChange={(e) => update({ text: e.target.value })}
-            onCompositionStart={() => {
-              composingEnterAtRef.current = null;
-              clearPostCompGuard();
-            }}
+            onCompositionStart={ime.onCompositionStart}
             onCompositionEnd={(e) => {
-              const enterAt = composingEnterAtRef.current;
-              composingEnterAtRef.current = null;
-              const enterHandledBeforeEnd =
-                enterAt !== null && e.timeStamp - enterAt >= 0 && e.timeStamp - enterAt <= 80;
-              if (!enterHandledBeforeEnd) {
-                clearPostCompGuard();
-                postCompEndAtRef.current = e.timeStamp;
-                postCompRafRef.current = window.requestAnimationFrame(() => {
-                  postCompEndAtRef.current = null;
-                  postCompRafRef.current = null;
-                });
-              }
+              ime.onCompositionEnd(e);
               syncDraftFromDom(e.currentTarget.value);
             }}
             onKeyDown={onKeyDown}
@@ -426,7 +337,7 @@ export function Composer(
               multiple
               hidden
               onChange={(e) => {
-                void addImages(Array.from(e.target.files ?? []));
+                addImages(Array.from(e.target.files ?? []));
                 e.target.value = "";
               }}
             />
@@ -461,7 +372,7 @@ export function Composer(
             </div>
             <button
               type="button"
-              disabled={archived}
+              disabled={permDisabled}
               className={
                 session.permission === "ask"
                   ? `${styles.chip} ${styles.perm} ${styles.chipAsk}`
@@ -523,4 +434,4 @@ export function Composer(
       </div>
     </>
   );
-}
+});

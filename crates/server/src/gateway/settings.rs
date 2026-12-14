@@ -215,7 +215,7 @@ impl SettingsService {
             changed
         };
         if relay_changed {
-            let _ = self.relay_tx.send(next.relay_url.clone());
+            self.relay_tx.send_replace(next.relay_url.clone());
         }
         Ok(UpdateOutcome {
             settings: next,
@@ -297,13 +297,13 @@ fn diff_auto_compact(
     prev: &BTreeMap<ProviderKind, String>,
     next: &BTreeMap<ProviderKind, String>,
 ) -> Vec<ProviderKind> {
-    let mut changed = Vec::new();
-    for provider in prev.keys().chain(next.keys()) {
-        if prev.get(provider) != next.get(provider) && !changed.contains(provider) {
-            changed.push(*provider);
-        }
-    }
-    changed
+    prev.keys()
+        .chain(next.keys())
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter(|provider| prev.get(provider) != next.get(provider))
+        .collect()
 }
 
 #[cfg(test)]
@@ -357,16 +357,14 @@ mod tests {
         Ok(())
     }
 
+    async fn memory_store() -> Result<Arc<dyn Store>, StoreError> {
+        Ok(Arc::new(SqliteStore::open_in_memory().await?))
+    }
+
     #[tokio::test]
-    async fn persists_and_validates_hub_settings() -> Result<(), String> {
-        let store: Arc<dyn Store> = Arc::new(
-            SqliteStore::open_in_memory()
-                .await
-                .map_err(|err| err.to_string())?,
-        );
-        let service = SettingsService::load(Arc::clone(&store), "MacBook".into())
-            .await
-            .map_err(|err| err.to_string())?;
+    async fn persists_and_validates_hub_settings() -> Result<(), Box<dyn std::error::Error>> {
+        let store = memory_store().await?;
+        let service = SettingsService::load(Arc::clone(&store), "MacBook".into()).await?;
         let initial = service.get().await;
         assert_eq!(initial.name, "MacBook");
         assert_eq!(initial.idle_minutes, DEFAULT_IDLE_MINUTES);
@@ -395,8 +393,7 @@ mod tests {
                 browser_mcp_enabled: Some(false),
                 ..Default::default()
             })
-            .await
-            .map_err(|err| err.to_string())?;
+            .await?;
         let updated = outcome.settings;
         assert_eq!(updated.name, "工作站");
         assert_eq!(updated.idle_minutes, 0);
@@ -460,32 +457,24 @@ mod tests {
         }
         assert_eq!(service.get().await, updated);
 
-        let reloaded = SettingsService::load(store, "MacBook".into())
-            .await
-            .map_err(|err| err.to_string())?;
+        let reloaded = SettingsService::load(store, "MacBook".into()).await?;
         assert_eq!(reloaded.get().await, updated);
         Ok(())
     }
 
     #[tokio::test]
-    async fn delegated_models_isolated_persisted_and_revoked() -> Result<(), String> {
-        let store: Arc<dyn Store> = Arc::new(
-            SqliteStore::open_in_memory()
-                .await
-                .map_err(|err| err.to_string())?,
-        );
+    async fn delegated_models_isolated_persisted_and_revoked()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = memory_store().await?;
         // 模拟旧库已有 enabled_models 且 delegated_models 损坏或缺失：必须默认空（全拒绝）。
         store
             .set_meta_batch(&[
                 (ENABLED_MODELS_KEY, r#"{"claude":["sonnet"]}"#),
                 (DELEGATED_MODELS_KEY, "{invalid-json"),
             ])
-            .await
-            .map_err(|err| err.to_string())?;
+            .await?;
 
-        let service = SettingsService::load(Arc::clone(&store), "Hub".into())
-            .await
-            .map_err(|err| err.to_string())?;
+        let service = SettingsService::load(Arc::clone(&store), "Hub".into()).await?;
         let initial = service.get().await;
         assert_eq!(
             initial.enabled_models.get(&ProviderKind::Claude),
@@ -505,8 +494,7 @@ mod tests {
                 ])),
                 ..Default::default()
             })
-            .await
-            .map_err(|err| err.to_string())?
+            .await?
             .settings;
         assert_eq!(
             granted.delegated_models,
@@ -525,8 +513,7 @@ mod tests {
                 )])),
                 ..Default::default()
             })
-            .await
-            .map_err(|err| err.to_string())?
+            .await?
             .settings;
         assert_eq!(after_other.delegated_models, granted.delegated_models);
         assert_eq!(
@@ -554,9 +541,7 @@ mod tests {
         );
 
         // 重载后持久化一致。
-        let reloaded = SettingsService::load(Arc::clone(&store), "Hub".into())
-            .await
-            .map_err(|err| err.to_string())?;
+        let reloaded = SettingsService::load(Arc::clone(&store), "Hub".into()).await?;
         assert_eq!(reloaded.get().await, after_other);
 
         // 显式传空集合可撤销全部派工授权，且不影响 enabled_models。
@@ -565,15 +550,12 @@ mod tests {
                 delegated_models: Some(BTreeMap::new()),
                 ..Default::default()
             })
-            .await
-            .map_err(|err| err.to_string())?
+            .await?
             .settings;
         assert!(revoked.delegated_models.is_empty());
         assert_eq!(revoked.enabled_models, after_other.enabled_models);
 
-        let after_revoke = SettingsService::load(store, "Hub".into())
-            .await
-            .map_err(|err| err.to_string())?;
+        let after_revoke = SettingsService::load(store, "Hub".into()).await?;
         assert!(after_revoke.get().await.delegated_models.is_empty());
         assert_eq!(
             after_revoke.get().await.enabled_models,

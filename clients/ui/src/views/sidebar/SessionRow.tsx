@@ -1,6 +1,6 @@
 // 侧栏会话行：仅展示顶层主会话，主选择按钮与右侧操作按钮平行无嵌套。
 
-import { useCallback, useRef, useState } from "react";
+import { memo, useCallback, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton, StatusDot, type DotTone } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
@@ -31,7 +31,20 @@ const TONE_TITLE: Partial<Record<DotTone, string>> = {
   error: "执行失败",
 };
 
-export function SessionRow(props: {
+function RowTime(props: { running: boolean; runStartedAt: number | null; updatedAt: number }) {
+  const now = useNow(props.running ? 1000 : 30_000);
+  return props.running ? (
+    <span className={`${styles.time} ${styles.timeRun}`}>
+      {tick(now - (props.runStartedAt ?? now))}
+    </span>
+  ) : (
+    <span className={styles.time} title={fullTime(props.updatedAt)}>
+      {relShort(props.updatedAt, now)}
+    </span>
+  );
+}
+
+export const SessionRow = memo(function SessionRow(props: {
   session: Session;
   active: boolean;
   unread: boolean;
@@ -39,9 +52,10 @@ export function SessionRow(props: {
   runStartedAt: number | null;
   waitingCollab?: boolean;
   note?: string;
-  onSelect: () => void;
-  onPin?: () => void;
-  onArchive?: () => void;
+  actionsDisabled?: boolean;
+  onSelect: (sessionId: string) => void;
+  onPin?: (sessionId: string) => void;
+  onArchive?: (sessionId: string) => void;
 }) {
   const { session } = props;
   const tone: DotTone = props.waitingCollab ? "waiting" : toneOf(session, props.unread);
@@ -54,26 +68,17 @@ export function SessionRow(props: {
   const closeMenu = useCallback(() => setMenuOpen(false), []);
   useDismiss(moreRef, menuOpen, closeMenu);
   const running = session.status === "running" && props.runStartedAt !== null;
-  const now = useNow(running ? 1000 : 30_000);
-  const time = running ? (
-    <span className={`${styles.time} ${styles.timeRun}`}>
-      {tick(now - (props.runStartedAt ?? now))}
-    </span>
-  ) : (
-    <span className={styles.time} title={fullTime(session.updated_at)}>
-      {relShort(session.updated_at, now)}
-    </span>
-  );
   const canPin = !session.archived && Boolean(props.onPin);
   const canArchive = Boolean(props.onArchive);
   const hasActions = canPin || canArchive;
+  const actsDisabled = Boolean(props.actionsDisabled);
   const cls = [styles.row, props.note ? styles.rowSub : "", props.active ? styles.rowOn : ""]
     .filter(Boolean)
     .join(" ");
 
   return (
     <div className={cls} title={session.title} data-menu-open={menuOpen ? "true" : undefined}>
-      <button type="button" className={styles.rowMain} onClick={props.onSelect}>
+      <button type="button" className={styles.rowMain} onClick={() => props.onSelect(session.id)}>
         <StatusDot tone={tone} title={toneTitle} />
         <span className={styles.titleBox}>
           <span className={styles.title}>{titleOf(session)}</span>
@@ -93,7 +98,11 @@ export function SessionRow(props: {
               <span className={styles.aliveBadge} aria-label="进程常驻" />
             ) : null}
           </span>
-          {time}
+          <RowTime
+            running={running}
+            runStartedAt={props.runStartedAt}
+            updatedAt={session.updated_at}
+          />
         </span>
       </button>
       {hasActions ? (
@@ -103,9 +112,10 @@ export function SessionRow(props: {
               <IconButton
                 size="row"
                 active={props.pinned}
+                disabled={actsDisabled}
                 className={props.pinned ? styles.pinOn : undefined}
                 title={props.pinned ? "取消置顶" : "置顶"}
-                onClick={props.onPin}
+                onClick={() => props.onPin?.(session.id)}
               >
                 <Icon name="pin" size={14} />
               </IconButton>
@@ -113,8 +123,9 @@ export function SessionRow(props: {
             {canArchive ? (
               <IconButton
                 size="row"
+                disabled={actsDisabled}
                 title={session.archived ? "恢复" : "归档"}
-                onClick={props.onArchive}
+                onClick={() => props.onArchive?.(session.id)}
               >
                 <Icon name={session.archived ? "restore" : "archive"} size={14} />
               </IconButton>
@@ -134,20 +145,22 @@ export function SessionRow(props: {
                 {canPin ? (
                   <MenuItem
                     icon="pin"
+                    disabled={actsDisabled}
                     label={props.pinned ? "取消置顶" : "置顶"}
                     onClick={() => {
                       setMenuOpen(false);
-                      props.onPin?.();
+                      props.onPin?.(session.id);
                     }}
                   />
                 ) : null}
                 {canArchive ? (
                   <MenuItem
                     icon={session.archived ? "restore" : "archive"}
+                    disabled={actsDisabled}
                     label={session.archived ? "恢复" : "归档"}
                     onClick={() => {
                       setMenuOpen(false);
-                      props.onArchive?.();
+                      props.onArchive?.(session.id);
                     }}
                   />
                 ) : null}
@@ -158,4 +171,4 @@ export function SessionRow(props: {
       ) : null}
     </div>
   );
-}
+});

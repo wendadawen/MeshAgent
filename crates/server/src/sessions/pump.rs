@@ -13,6 +13,7 @@ use crate::sessions::collab::CollabFinish;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::pump_decisions::{on_approval, on_question};
+use crate::sessions::queue_state::QueueGate;
 use crate::sessions::telemetry::{context_boundary, on_context};
 use crate::sessions::turn::{TurnOutcome, settle_after_turn, settle_turn};
 
@@ -133,14 +134,15 @@ pub(super) async fn run_pump(
                     return;
                 };
                 if let Err(err) = handle_event(&engine, &live, event).await {
-                    tracing::warn!("处理驱动事件失败: {err}");
+                    abort_pump(&engine, &live, generation, err).await;
+                    return;
                 }
             }
         }
     }
     let _action = live.action.lock().await;
     if let Err(err) = on_driver_closed(&engine, &live, generation).await {
-        tracing::warn!("处理驱动关闭失败: {err}");
+        abort_pump(&engine, &live, generation, err).await;
     }
 }
 
@@ -192,9 +194,42 @@ async fn flush_batch(
         return false;
     };
     if let Err(err) = relay(engine, live, event).await {
-        tracing::warn!("刷新流式增量失败: {err}");
+        abort_pump(engine, live, generation, err).await;
+        return false;
     }
     true
+}
+
+/// 已持有 action。关键事件不能可靠发布时终止本代驱动，不重放可能已提交的事件，也不续跑队列。
+async fn abort_pump(engine: &Engine, live: &LiveSession, generation: u64, err: SessionError) {
+    tracing::warn!("驱动事件处理失败，停止本代事件泵: {err}");
+    {
+        let mut state = live.inner.lock().await;
+        if state.driver_gen != generation {
+            return;
+        }
+        if !state.queue.is_empty() {
+            state.gate = QueueGate::Held;
+        }
+    }
+    let offline = live.detach_driver_async().await;
+    // 若原收尾已取走回合，绝不能再次发送 TurnFinished。
+    let result = if live.inner.lock().await.current_turn.is_some() {
+        let error = match err {
+            SessionError::Storage(detail) => ErrorPayload::new(ErrorCode::Storage, detail),
+            other => ErrorPayload::new(ErrorCode::TurnFailed, other.to_string()),
+        };
+        commit_turn(engine, live, false, false, Some(error), None)
+            .await
+            .map(|_| ())
+    } else if let Some((rev, session)) = offline {
+        live.persist_snapshot(engine, rev, &session, None).await
+    } else {
+        return;
+    };
+    if let Err(save_err) = result {
+        tracing::warn!("事件泵异常收尾失败: {save_err}");
+    }
 }
 
 pub(super) async fn apply_startup_events(
@@ -288,7 +323,15 @@ async fn handle_event(
             interrupted,
             error,
             usage,
-        } => on_turn_finished(engine, live, ok, interrupted, error, usage).await,
+        } => {
+            if commit_turn(engine, live, ok, interrupted, error, usage).await?
+                && let Err(err) = settle_after_turn(engine, live).await
+            {
+                // 上轮已提交成功，后续启动失败由队列层原样搁置，不得误退役仍可用的驱动。
+                tracing::warn!("下一轮启动失败，队列已搁置: {err}");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -375,6 +418,20 @@ pub(super) async fn on_turn_finished(
     error: Option<ErrorPayload>,
     usage: Option<TurnUsage>,
 ) -> Result<(), SessionError> {
+    if commit_turn(engine, live, ok, interrupted, error, usage).await? {
+        settle_after_turn(engine, live).await?;
+    }
+    Ok(())
+}
+
+async fn commit_turn(
+    engine: &Engine,
+    live: &LiveSession,
+    ok: bool,
+    interrupted: bool,
+    error: Option<ErrorPayload>,
+    usage: Option<TurnUsage>,
+) -> Result<bool, SessionError> {
     let error =
         (!ok && !interrupted).then(|| error.unwrap_or_else(|| ErrorCode::TurnFailed.into()));
     let (collab_parent, finished) = {
@@ -384,7 +441,7 @@ pub(super) async fn on_turn_finished(
             .then(|| state.session.parent_id.clone())
             .flatten();
         let Some(finished) = state.finish_turn_state(ok, interrupted) else {
-            return Ok(());
+            return Ok(false);
         };
         (collab_parent, finished)
     };
@@ -395,10 +452,8 @@ pub(super) async fn on_turn_finished(
         usage,
     };
     let collab = CollabFinish::async_turn(collab_parent.as_deref());
-    let settled = settle_turn(engine, live, &finished, outcome, collab).await;
-    let resumed = settle_after_turn(engine, live).await;
-    settled?;
-    resumed
+    settle_turn(engine, live, &finished, outcome, collab).await?;
+    Ok(true)
 }
 
 async fn on_driver_closed(

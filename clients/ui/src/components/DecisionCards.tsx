@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ApprovalDecision, DecisionActor, QuestionItem, QuestionOption } from "../protocol";
 import { Button } from "./controls";
 import { Icon } from "./Icon";
-import { isPlainEnter } from "./keys";
+import { isPlainEnter, useCompositionGuard } from "./keys";
 import styles from "./DecisionCards.module.css";
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
@@ -124,6 +124,7 @@ export function QuestionCard(props: {
   onAnswer: (answer: string) => void | Promise<unknown>;
 }) {
   const { submitting, run } = useSubmitLock();
+  const ime = useCompositionGuard();
   const [draft, setDraft] = useState("");
   const [picked, setPicked] = useState<Record<string, string[]>>({});
   const [customs, setCustoms] = useState<Record<string, string>>({});
@@ -154,19 +155,24 @@ export function QuestionCard(props: {
     if (text && !submitting) run(() => props.onAnswer(text));
   };
 
-  const toggleOption = (item: QuestionItem, label: string) => {
+  const toggleOption = (item: QuestionItem, optionId: string) => {
     setPicked((prev) => {
       const cur = prev[item.id] ?? [];
       if (item.multi_select) {
-        const next = cur.includes(label) ? cur.filter((x) => x !== label) : [...cur, label];
+        const next = cur.includes(optionId)
+          ? cur.filter((x) => x !== optionId)
+          : [...cur, optionId];
         return { ...prev, [item.id]: next };
       }
-      return { ...prev, [item.id]: cur[0] === label ? [] : [label] };
+      return { ...prev, [item.id]: cur[0] === optionId ? [] : [optionId] };
     });
   };
 
   const buildAnswerFor = (item: QuestionItem): string => {
-    const sel = picked[item.id] ?? [];
+    const selIds = picked[item.id] ?? [];
+    const sel = selIds
+      .map((id) => item.options.find((o) => o.id === id)?.label)
+      .filter((label): label is string => Boolean(label));
     const extra = (customs[item.id] ?? "").trim();
     const parts = extra ? [...sel, extra] : sel;
     return parts.join("、");
@@ -242,8 +248,14 @@ export function QuestionCard(props: {
               disabled={submitting}
               placeholder="其他回答"
               onChange={(e) => setDraft(e.target.value)}
+              onCompositionStart={ime.onCompositionStart}
+              onCompositionEnd={ime.onCompositionEnd}
               onKeyDown={(e) => {
-                if (isPlainEnter(e)) submitSingle();
+                if (ime.shouldIgnoreKeyDown(e)) return;
+                if (isPlainEnter(e)) {
+                  e.preventDefault();
+                  submitSingle();
+                }
               }}
             />
             <Button size="sm" disabled={submitting || !draft.trim()} onClick={submitSingle}>
@@ -265,14 +277,15 @@ export function QuestionCard(props: {
                 {item.options.length > 0 ? (
                   <div className={styles.options}>
                     {item.options.map((o) => {
-                      const on = sel.includes(o.label);
+                      const on = sel.includes(o.id);
                       return (
                         <button
                           key={o.id}
                           type="button"
                           disabled={submitting}
+                          aria-pressed={on}
                           className={on ? `${styles.option} ${styles.optionOn}` : styles.option}
-                          onClick={() => toggleOption(item, o.label)}
+                          onClick={() => toggleOption(item, o.id)}
                         >
                           <span className={styles.optCheck}>
                             {on ? <Icon name="check" size={12} /> : null}

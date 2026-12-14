@@ -21,6 +21,11 @@ import { Sidebar } from "./sidebar/Sidebar";
 import { Workspace } from "./workspace/Workspace";
 import styles from "./AppShell.module.css";
 
+function StoreToasts() {
+  const toasts = useMesh((s) => s.toasts);
+  return <Toasts items={toasts} onClose={dismissToast} />;
+}
+
 export function AppShell() {
   const narrow = useNarrow();
   const [collapsed, setCollapsed] = useState(false);
@@ -30,7 +35,6 @@ export function AppShell() {
   const view = useMesh((s) => s.narrowView);
   const dialog = useMesh((s) => s.dialog);
   const panelOpen = useMesh((s) => (s.activeId ? (s.panels[s.activeId]?.open ?? false) : false));
-  const toasts = useMesh((s) => s.toasts);
   const lightbox = useMesh((s) => s.lightbox);
   const setPrefs = usePrefs((s) => s.set);
   const sideCollapsed = !narrow && collapsed;
@@ -59,11 +63,17 @@ export function AppShell() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = capabilities().platform === "macos" ? e.metaKey && !e.ctrlKey : e.ctrlKey;
-      if (!mod || e.defaultPrevented || isNativeImeEvent(e)) return;
+      if (!mod || e.shiftKey || e.altKey || e.defaultPrevented || isNativeImeEvent(e)) return;
       if (document.querySelector('[role="dialog"], [data-fullscreen-overlay]')) return;
       const key = e.key.toLowerCase();
       const s = useMesh.getState();
-      if (key === "n" && s.hubId && !s.dialog && !s.lightbox) {
+      if (
+        key === "n" &&
+        s.hubId &&
+        s.connection.state === "connected" &&
+        !s.dialog &&
+        !s.lightbox
+      ) {
         e.preventDefault();
         openNewChat();
       } else if (key === "b" && !narrow) {
@@ -172,7 +182,7 @@ export function AppShell() {
       <ErrorBoundary onReset={closeDialog}>
         <Dialogs />
       </ErrorBoundary>
-      <Toasts items={toasts} onClose={dismissToast} />
+      <StoreToasts />
       {lightbox ? (
         <Lightbox
           src={lightbox}

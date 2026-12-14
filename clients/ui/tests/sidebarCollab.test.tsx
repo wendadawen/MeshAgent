@@ -57,7 +57,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     useMesh.setState({
       hubId: "hub-1",
       hubName: "本机 Hub",
-      connection: { state: "disconnected", reason: null },
+      connection: testConnectedState("hub-1", "本机 Hub"),
       sessions: [],
       activeId: null,
       mode: "chat",

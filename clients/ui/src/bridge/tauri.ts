@@ -69,8 +69,9 @@ export function createTauriBridge(): ClientBridge {
   const keepAlive = createAndroidKeepAliveTracker();
   const hubOps = new Map<string, number>();
   const hubStateRevs = new Map<string, number>();
+  let opSeq = 0;
   const bumpHubOp = (hubId: string) => {
-    const next = (hubOps.get(hubId) ?? 0) + 1;
+    const next = ++opSeq;
     hubOps.set(hubId, next);
     return next;
   };
@@ -97,13 +98,13 @@ export function createTauriBridge(): ClientBridge {
     }
     if (seq !== reconcileSeq) return;
     const snapshots = await Promise.all(
-      hubs.map(async (entry): Promise<readonly [string, HubConnectionState] | null> => {
+      hubs.map(async (entry): Promise<readonly [string, HubConnectionState, number] | null> => {
         const revBefore = hubStateRevs.get(entry.hubId) ?? 0;
         try {
           const state = await invoke<HubConnectionState>("mesh_hub_state", { hubId: entry.hubId });
           if (!isHubConnectionState(state)) return null;
           if ((hubStateRevs.get(entry.hubId) ?? 0) !== revBefore) return null;
-          return [entry.hubId, state] as const;
+          return [entry.hubId, state, revBefore] as const;
         } catch {
           return null;
         }
@@ -114,16 +115,14 @@ export function createTauriBridge(): ClientBridge {
       hubStateRevs.size !== startRevs.size ||
       [...hubStateRevs.entries()].some(([id, rev]) => startRevs.get(id) !== rev);
     if (!mutatedDuringReconcile) {
-      const valid = snapshots.filter(
-        (item): item is readonly [string, HubConnectionState] => item !== null,
-      );
+      const valid = snapshots.flatMap((item) => (item ? [[item[0], item[1]] as const] : []));
       if (valid.length === hubs.length) {
         keepAlive.syncSnapshot(valid);
         return;
       }
     }
     for (const item of snapshots) {
-      if (item) keepAlive.onState(item[0], item[1]);
+      if (item && (hubStateRevs.get(item[0]) ?? 0) === item[2]) keepAlive.onState(item[0], item[1]);
     }
   };
   void reconcileKeepAlive();
@@ -160,9 +159,10 @@ export function createTauriBridge(): ClientBridge {
     updateHubNetwork: (hubId, patch: HubNetworkPatch) =>
       invoke<HubEntry>("mesh_update_hub_network", { hubId, patch }),
     async connect(hubId: string): Promise<void> {
-      bumpHubOp(hubId);
+      const op = bumpHubOp(hubId);
       bumpHubStateRev(hubId);
       await listenerReady;
+      if (hubOps.get(hubId) !== op) return;
       await invoke("mesh_connect", { hubId });
     },
     async disconnect(hubId: string): Promise<void> {

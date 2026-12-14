@@ -1,9 +1,9 @@
 // 会话模型选择。跨 Agent 切换先选好目标配置，确认后一次提交。
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, Segmented, Switch } from "../../components/controls";
-import { isComposing } from "../../components/keys";
+import { useCompositionGuard } from "../../components/keys";
 import { MenuSep, Popover } from "../../components/overlays";
 import { setModel, switchSessionAgent } from "../../state/actions";
 import { formatContextTier, modelParams, VENDOR_NAME } from "../../state/format";
@@ -40,14 +40,26 @@ export function ModelMenu({
   const providers = useMesh((s) => s.providers);
   const enabledModels = useMesh((s) => s.enabledModels);
   const modelPrefs = useMesh((s) => s.modelPrefs);
+  const connected = useMesh((s) => s.connection.state === "connected");
+  const offlineLock = !onChoose && !connected;
   const [draft, setDraft] = useState<AgentSelection | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const mountedRef = useRef(true);
   const [query, setQuery] = useState("");
+  const ime = useCompositionGuard();
   const choice = draft ?? session;
   const models = useVisibleModels(choice.provider, choice.model);
   const current = models.find((model) => model.id === choice.model);
   const tiers = current?.context_tiers ?? [];
   const resetProvider = onChoose ? null : session.provider;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setDraft(null);
@@ -65,7 +77,7 @@ export function ModelMenu({
   }, [models, query, showSearch]);
 
   const update = (change: Partial<Selection>) => {
-    if (submitting) return;
+    if (submittingRef.current || submitting || offlineLock) return;
     if (draft) {
       setDraft({ ...draft, ...change });
     } else {
@@ -100,12 +112,13 @@ export function ModelMenu({
   };
 
   const confirm = async () => {
-    if (!draft || busy || submitting) return;
+    if (!draft || busy || submittingRef.current || offlineLock) return;
     if (onChoose) {
       onChoose(draft);
       onClose?.();
       return;
     }
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const ok = await switchSessionAgent({
@@ -117,12 +130,13 @@ export function ModelMenu({
         thinking: draft.thinking,
         contextTier: draft.context_tier,
       });
-      if (ok) {
+      if (ok && mountedRef.current) {
         setDraft(null);
         onClose?.();
       }
     } finally {
-      setSubmitting(false);
+      submittingRef.current = false;
+      if (mountedRef.current) setSubmitting(false);
     }
   };
 
@@ -159,8 +173,11 @@ export function ModelMenu({
               placeholder="搜索模型…"
               aria-label="搜索模型"
               onChange={(event) => setQuery(event.target.value)}
+              onCompositionStart={ime.onCompositionStart}
+              onCompositionEnd={ime.onCompositionEnd}
               onKeyDown={(event) => {
-                if (event.key === "Escape" && !isComposing(event) && query) {
+                if (ime.shouldIgnoreKeyDown(event)) return;
+                if (event.key === "Escape" && query) {
                   event.preventDefault();
                   event.stopPropagation();
                   setQuery("");
@@ -195,7 +212,7 @@ export function ModelMenu({
                   key={model.id}
                   type="button"
                   className={styles.mrow}
-                  disabled={submitting}
+                  disabled={submitting || offlineLock}
                   onClick={() =>
                     update(
                       selectModel(model, {
@@ -227,6 +244,7 @@ export function ModelMenu({
                 value={choice.context_tier ?? current.default_context_tier ?? ""}
                 options={tiers.map((tier) => [tier, formatContextTier(tier)] as const)}
                 onChange={(context_tier) => update({ context_tier })}
+                disabled={submitting || offlineLock}
               />
             </div>
           </>
@@ -240,6 +258,7 @@ export function ModelMenu({
                 value={choice.effort ?? current.default_effort ?? ""}
                 options={current.efforts.map((effort) => [effort, effort] as const)}
                 onChange={(effort) => update({ effort })}
+                disabled={submitting || offlineLock}
               />
             </div>
           </>
@@ -250,6 +269,7 @@ export function ModelMenu({
             <Switch
               on={choice.thinking}
               label="Thinking"
+              disabled={submitting || offlineLock}
               onChange={(thinking) => update({ thinking })}
             />
           </div>
@@ -257,7 +277,12 @@ export function ModelMenu({
         {current?.supports_fast ? (
           <div className={styles.mopt}>
             Fast
-            <Switch on={choice.fast} label="Fast" onChange={(fast) => update({ fast })} />
+            <Switch
+              on={choice.fast}
+              label="Fast"
+              disabled={submitting || offlineLock}
+              onChange={(fast) => update({ fast })}
+            />
           </div>
         ) : null}
       </div>
@@ -275,10 +300,18 @@ export function ModelMenu({
           <Button
             size="xs"
             variant="primary"
-            disabled={busy || submitting || !current}
+            disabled={busy || submitting || offlineLock || !current}
             onClick={() => void confirm()}
           >
-            {busy ? "空闲后可切换" : submitting ? "切换中…" : onChoose ? "使用此模型" : "确认切换"}
+            {offlineLock
+              ? "离线不可切换"
+              : busy
+                ? "空闲后可切换"
+                : submitting
+                  ? "切换中…"
+                  : onChoose
+                    ? "使用此模型"
+                    : "确认切换"}
           </Button>
         ) : busy ? (
           <span>下一轮生效</span>

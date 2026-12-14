@@ -84,6 +84,36 @@ export function mergeQuotas(
   return merged;
 }
 
+// 后台预拉与手动刷新共用序号：旧全量回包只能补入未被后续单厂商刷新覆盖的项。
+let allQuotaSeq = 0;
+const providerQuotaSeq = new Map<ProviderKind, number>();
+export async function probeQuotas(epoch: number, provider?: ProviderKind) {
+  if (!isHubEpoch(epoch)) return;
+  const seq = nextSyncSeq();
+  if (provider) providerQuotaSeq.set(provider, seq);
+  else allQuotaSeq = seq;
+  const fresh = (kind: ProviderKind) =>
+    seq >= Math.max(allQuotaSeq, providerQuotaSeq.get(kind) ?? 0);
+  const reply = await invoke({ type: "probe_provider_quotas", provider: provider ?? null });
+  if (
+    !isHubEpoch(epoch) ||
+    reply.type !== "quotas" ||
+    seq < allQuotaSeq ||
+    (provider && !fresh(provider))
+  )
+    return;
+  useMesh.setState((s) => {
+    const incoming = reply.quotas.filter(
+      (q) => fresh(q.provider) && (!provider || q.provider === provider),
+    );
+    return {
+      quotas: provider
+        ? mergeQuotas(s.quotas, incoming, provider)
+        : [...incoming, ...s.quotas.filter((q) => !fresh(q.provider))],
+    };
+  });
+}
+
 const QUOTA_THROTTLE_MS = 120_000;
 const lastQuotaProbe = new Map<string, number>();
 export const clearQuotaThrottle = () => lastQuotaProbe.clear();
@@ -94,9 +124,7 @@ export async function probeQuotasSilent(epoch: number, provider?: ProviderKind) 
   if (now - (lastQuotaProbe.get(key) ?? 0) < QUOTA_THROTTLE_MS) return;
   lastQuotaProbe.set(key, now);
   try {
-    const reply = await invoke({ type: "probe_provider_quotas", provider: provider ?? null });
-    if (!isHubEpoch(epoch) || reply.type !== "quotas") return;
-    useMesh.setState((s) => ({ quotas: mergeQuotas(s.quotas, reply.quotas, provider) }));
+    await probeQuotas(epoch, provider);
   } catch {
     // 后台预拉额度失败静默忽略，用户点击弹层刷新时仍可显式报错。
   }

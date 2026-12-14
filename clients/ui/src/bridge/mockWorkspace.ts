@@ -100,7 +100,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           name: rest,
           path,
           is_dir: false,
-          size: content.length,
+          size: new TextEncoder().encode(content).length,
           ...(path === dirtyPath ? { git_status: "M" } : {}),
         });
       }
@@ -135,7 +135,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           type: "workspace_file",
           path: command.path,
           content,
-          size: content.length,
+          size: new TextEncoder().encode(content).length,
           truncated: false,
           binary: false,
           mime_type: null,

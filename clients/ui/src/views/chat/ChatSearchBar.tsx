@@ -3,7 +3,7 @@
 import { useEffect, useRef } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
-import { isComposing } from "../../components/keys";
+import { useCompositionGuard } from "../../components/keys";
 import { assistantReplyText } from "../../state/timelineHelpers";
 import type { Entry } from "../../state/types";
 import styles from "./ChatView.module.css";
@@ -41,12 +41,22 @@ export function entrySearchText(entry: Entry): string {
   }
 }
 
+const searchTextCache = new WeakMap<Entry, string>();
+
+function entrySearchTextLower(entry: Entry): string {
+  const cached = searchTextCache.get(entry);
+  if (cached !== undefined) return cached;
+  const lower = entrySearchText(entry).toLowerCase();
+  searchTextCache.set(entry, lower);
+  return lower;
+}
+
 export function findMatchingEntryKeys(entries: Entry[], query: string): string[] {
   const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return [];
   const keys: string[] = [];
   for (const entry of entries) {
-    const hay = entrySearchText(entry).toLowerCase();
+    const hay = entrySearchTextLower(entry);
     if (tokens.every((t) => hay.includes(t))) keys.push(entry.key);
   }
   return keys;
@@ -62,6 +72,7 @@ export function ChatSearchBar(props: {
   onClose: () => void;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const ime = useCompositionGuard();
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -84,9 +95,13 @@ export function ChatSearchBar(props: {
         placeholder="搜索当前会话消息与工具输出…"
         aria-label="搜索当前会话"
         onChange={(e) => props.onChange(e.target.value)}
+        onCompositionStart={ime.onCompositionStart}
+        onCompositionEnd={ime.onCompositionEnd}
         onKeyDown={(e) => {
-          if (isComposing(e)) return;
+          if (ime.shouldIgnoreKeyDown(e)) return;
           if (e.key === "Escape") {
+            // 若上方已有打开的 Popover/下拉选择器，优先让顶层浮层消费 Escape。
+            if (document.querySelector("[data-mesh-popover], [data-ss-pop]")) return;
             e.preventDefault();
             e.stopPropagation();
             props.onClose();

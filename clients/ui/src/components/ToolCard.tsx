@@ -6,12 +6,19 @@ import styles from "./ToolCard.module.css";
 
 const PREVIEW_CHARS = 2000;
 const PREVIEW_CMD_CHARS = 2000;
+const EXPAND_STEP_CHARS = 20_000;
+const COLORIZE_MAX_CHARS = 50_000;
+const MAX_RENDER_CHARS = 200_000;
 /** 折叠顶栏单行摘要上限：避免超长单行命令（如 base64 上传脚本）触发 macOS WebKit ellipsis 布局溢出变空白。 */
 const HEAD_SUMMARY_CHARS = 240;
 
 function clipHeadSummary(text: string): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  if (flat.length <= HEAD_SUMMARY_CHARS) return flat;
+  // 先裁剪前段再执行空白折叠正则，避免数百 KB 单行命令在渲染摘要时全量扫描。
+  const head = text.trimStart().slice(0, HEAD_SUMMARY_CHARS * 4);
+  const flat = head.replace(/\s+/g, " ").trim();
+  if (flat.length <= HEAD_SUMMARY_CHARS && text.trimStart().length <= HEAD_SUMMARY_CHARS * 4) {
+    return flat;
+  }
   return `${flat.slice(0, HEAD_SUMMARY_CHARS)}…`;
 }
 
@@ -67,7 +74,7 @@ export const ToolCard = memo(function ToolCard(props: {
   duration: string | null;
 }) {
   const [open, setOpen] = useState(false);
-  const [full, setFull] = useState(false);
+  const [shownLimit, setShownLimit] = useState(PREVIEW_CHARS);
   const [fullCmd, setFullCmd] = useState(false);
   const kind = useMemo(() => kindOf(props.name), [props.name]);
   const command = useMemo(() => commandOf(props.input), [props.input]);
@@ -80,12 +87,18 @@ export const ToolCard = memo(function ToolCard(props: {
   }, [command, output, props.ok]);
   const longCmd = command.length > PREVIEW_CMD_CHARS;
   const shownCmd = longCmd && !fullCmd ? `${command.slice(0, PREVIEW_CMD_CHARS)}…` : command;
+  const capLimit = Math.min(shownLimit, MAX_RENDER_CHARS);
   const long = output.length > PREVIEW_CHARS;
-  const shown = long && !full ? `${output.slice(0, PREVIEW_CHARS)}…` : output;
-  const coloredOut = useMemo(
-    () => (open && props.ok !== null ? colorize(shown || "无输出") : null),
-    [open, props.ok, shown],
-  );
+  const truncated = output.length > capLimit;
+  const canExpandMore = truncated && capLimit < MAX_RENDER_CHARS;
+  const hitHardCap = output.length > MAX_RENDER_CHARS && capLimit >= MAX_RENDER_CHARS;
+  const shown = truncated ? `${output.slice(0, capLimit)}…` : output;
+  const tooLargeToColorize = shown.length > COLORIZE_MAX_CHARS;
+  const renderedOut = useMemo(() => {
+    if (!open || props.ok === null) return null;
+    if (!shown) return "无输出";
+    return tooLargeToColorize ? shown : colorize(shown);
+  }, [open, props.ok, shown, tooLargeToColorize]);
   const status =
     props.ok === null ? (
       <Icon name="spin" size={14} spin className={styles.run} />
@@ -97,7 +110,12 @@ export const ToolCard = memo(function ToolCard(props: {
 
   return (
     <div className={open ? `${styles.tool} ${styles.open}` : styles.tool}>
-      <button type="button" className={styles.head} onClick={() => setOpen((v) => !v)}>
+      <button
+        type="button"
+        className={styles.head}
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
         {status}
         <span className={styles.kind}>{kind.label}</span>
         <span className={styles.cmd}>{headSummary}</span>
@@ -117,10 +135,26 @@ export const ToolCard = memo(function ToolCard(props: {
               {fullCmd ? "收起命令" : `展开完整命令 · ${command.length} 字`}
             </button>
           ) : null}
-          <pre className={styles.out}>{props.ok === null ? "执行中…" : coloredOut}</pre>
+          <pre className={styles.out}>{props.ok === null ? "执行中…" : renderedOut}</pre>
           {long ? (
-            <button type="button" className={styles.more} onClick={() => setFull((v) => !v)}>
-              {full ? "收起" : `展开全部 · ${output.length} 字`}
+            <button
+              type="button"
+              className={styles.more}
+              onClick={() =>
+                setShownLimit((cur) => {
+                  if (cur >= Math.min(output.length, MAX_RENDER_CHARS)) return PREVIEW_CHARS;
+                  if (output.length <= COLORIZE_MAX_CHARS) return output.length;
+                  return Math.min(output.length, MAX_RENDER_CHARS, cur + EXPAND_STEP_CHARS);
+                })
+              }
+            >
+              {canExpandMore
+                ? output.length <= COLORIZE_MAX_CHARS
+                  ? `展开全部 · ${output.length} 字`
+                  : `继续展开 · 已显示 ${capLimit} / ${output.length} 字`
+                : hitHardCap
+                  ? `收起（已达预览上限 ${MAX_RENDER_CHARS} / ${output.length} 字）`
+                  : "收起"}
             </button>
           ) : null}
         </div>
@@ -170,7 +204,10 @@ export const ToolGroup = memo(function ToolGroup(props: {
   const { items, live } = props;
   const [expanded, setExpanded] = useState(false);
 
-  const { runningCount, failedCount, title, breakdown } = toolSummary(items);
+  const { runningCount, failedCount, title, breakdown } = useMemo(
+    () => toolSummary(items),
+    [items],
+  );
   const preview = !expanded && (runningCount > 0 || live) ? items.slice(-2) : [];
   const visible = expanded ? items : preview;
 

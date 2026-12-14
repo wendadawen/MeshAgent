@@ -3,12 +3,15 @@
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
+  useDeferredValue,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
+import { isNativeImeEvent } from "../../components/keys";
 import {
   ensureLoaded,
   loadEarlier,
@@ -98,21 +101,39 @@ function ActiveChatView(props: {
   const [activeIdx, setActiveIdx] = useState(0);
   // 仅在搜索栏展开时订阅时间线条目，避免流式输出期间每帧触发整个对话外壳（TopBar/Composer/Collaboration）重渲染。
   const searchEntries = useMesh((s) => (searchOpen ? s.timelines[session.id]?.entries : undefined));
+  const deferredQuery = useDeferredValue(searchQuery);
+  const prevMatchRef = useRef<{ keys: string[]; set: ReadonlySet<string> }>({
+    keys: [],
+    set: EMPTY_MATCHED_SET,
+  });
 
-  const matchedKeys = useMemo(
-    () => (searchOpen && searchEntries ? findMatchingEntryKeys(searchEntries, searchQuery) : []),
-    [searchOpen, searchEntries, searchQuery],
-  );
-  const matchedSet = useMemo<ReadonlySet<string>>(
-    () => (matchedKeys.length > 0 ? new Set(matchedKeys) : EMPTY_MATCHED_SET),
-    [matchedKeys],
-  );
+  const { matchedKeys, matchedSet } = useMemo(() => {
+    const nextKeys =
+      searchOpen && searchEntries ? findMatchingEntryKeys(searchEntries, deferredQuery) : [];
+    const prev = prevMatchRef.current;
+    if (
+      prev.keys.length === nextKeys.length &&
+      prev.keys.every((key, idx) => key === nextKeys[idx])
+    ) {
+      return { matchedKeys: prev.keys, matchedSet: prev.set };
+    }
+    const nextSet = nextKeys.length > 0 ? new Set(nextKeys) : EMPTY_MATCHED_SET;
+    prevMatchRef.current = { keys: nextKeys, set: nextSet };
+    return { matchedKeys: nextKeys, matchedSet: nextSet };
+  }, [searchOpen, searchEntries, deferredQuery]);
   const safeIdx = matchedKeys.length > 0 ? Math.min(activeIdx, matchedKeys.length - 1) : 0;
   const activeMatchKey = matchedKeys[safeIdx] ?? null;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && !e.shiftKey && !e.altKey) {
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.key.toLowerCase() === "f" &&
+        !e.shiftKey &&
+        !e.altKey &&
+        !e.defaultPrevented &&
+        !isNativeImeEvent(e)
+      ) {
         // 对话框或全屏覆盖层打开、以及窄屏未在对话页时不抢焦点。
         if (document.querySelector('[role="dialog"], [data-fullscreen-overlay]')) return;
         if (props.narrow && useMesh.getState().narrowView !== "chat") return;
@@ -141,10 +162,11 @@ function ActiveChatView(props: {
   useEffect(() => {
     if (!searchOpen) return;
     return registerBackHandler(() => {
+      if (props.narrow && useMesh.getState().narrowView !== "chat") return false;
       closeSearch();
       return true;
     });
-  }, [searchOpen, closeSearch]);
+  }, [searchOpen, closeSearch, props.narrow]);
 
   const toggleSearch = useCallback(() => {
     setSearchOpen((open) => {

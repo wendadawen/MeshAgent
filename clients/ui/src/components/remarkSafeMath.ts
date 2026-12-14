@@ -103,20 +103,20 @@ function formatDisplayBlock(prefix: string, rawExpr: string): string {
 }
 
 function normalizeMathChunk(chunk: string): string {
-  // 1. 保留行首容器前缀（引用 `> `、列表缩进）转换 `\[...\]` 块级公式。
+  // 1. 保留行首容器前缀（引用 `> `、列表缩进）转换 `\[...\]` 块级公式，避免跨过提前闭合标记吞并同行多段公式。
   let next = chunk.replace(
-    /(^|\n)([ \t]*(?:>[ \t]?)*[ \t]*)\\\[([\s\S]*?)\\\][ \t]*(?=\n|$)/g,
+    /(^|\n)([ \t]*(?:>[ \t]?)*[ \t]*)\\\[((?:(?!\\\]|\\\[)[\s\S])*?)\\\][ \t]*(?=\n|$)/g,
     (_m, nl: string, prefix: string, expr: string) => `${nl}${formatDisplayBlock(prefix, expr)}`,
   );
   // 2. 其余行内残留的 `\[...\]`（如与文字同行）。
   next = next.replace(/\\\[([\s\S]*?)\\\]/g, (_m, expr: string) => `\n$$\n${expr.trim()}\n$$\n`);
   // 3. 保留容器前缀（引用 `> `、列表项 `- ` / `1. ` 或缩进）将独占一行的单行 `$$...$$` 升格为块级公式。
   next = next.replace(
-    /(^|\n)([ \t]*(?:>[ \t]?)*[ \t]*)\$\$([^\n]+?)\$\$[ \t]*(?=\n|$)/g,
+    /(^|\n)([ \t]*(?:>[ \t]?)*[ \t]*)\$\$((?:(?!\$\$)[^\n])+)\$\$[ \t]*(?=\n|$)/g,
     (_m, nl: string, prefix: string, expr: string) => `${nl}${formatDisplayBlock(prefix, expr)}`,
   );
   next = next.replace(
-    /(^|\n)([ \t]*(?:[-*+]|\d+[.)])[ \t]+)\$\$([^\n]+?)\$\$[ \t]*(?=\n|$)/g,
+    /(^|\n)([ \t]*(?:[-*+]|\d+[.)])[ \t]+)\$\$((?:(?!\$\$)[^\n])+)\$\$[ \t]*(?=\n|$)/g,
     (_m, nl: string, listLead: string, expr: string) => {
       const indent = " ".repeat(listLead.length);
       return `${nl}${listLead}\n${formatDisplayBlock(indent, expr)}`;

@@ -65,6 +65,7 @@ export function Segmented<T extends string>(props: {
   value: T;
   options: readonly (readonly [T, ReactNode])[];
   onChange: (value: T) => void;
+  disabled?: boolean;
 }) {
   return (
     <div className={styles.seg} role="radiogroup">
@@ -73,6 +74,7 @@ export function Segmented<T extends string>(props: {
           key={value}
           type="button"
           role="radio"
+          disabled={props.disabled}
           aria-checked={value === props.value}
           className={cx(styles.segBtn, value === props.value && styles.segOn)}
           onClick={() => props.onChange(value)}

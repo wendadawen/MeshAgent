@@ -5,6 +5,7 @@
 //! - 启动/重载期与运行态互斥的单槽点击状态机（[`NotificationRelay`]）；
 //! - 按 Hub 隔离的实时事件通知决策、协作/排队降噪、补齐窗口汇总与有界去重（[`NotifyEngine`]）。
 
+mod session_cache;
 mod state;
 mod target;
 
@@ -155,22 +156,33 @@ impl NotifyEngine {
         match reply {
             Reply::Sessions { sessions } => {
                 for session in sessions {
-                    state.record_session(session, None);
+                    state.sessions.record_session(session, None);
                 }
             }
             Reply::Session(session) => {
-                state.record_session(session, None);
+                state.sessions.record_session(session, None);
             }
             Reply::SessionDetail {
                 session,
                 queue,
+                stats,
+                events,
                 collab,
                 ..
             } => {
-                state.record_session(session, None);
-                state.record_queue(Some(&session.id), !session.archived && !queue.is_empty());
+                // 队列和父会话可用详情游标；子会话有独立事件流，不能冒用父会话水位。
+                let seq = stats
+                    .as_ref()
+                    .map(|s| s.as_of_seq)
+                    .or_else(|| events.last().map(|e| e.seq));
+                state.sessions.record_session(session, seq);
+                state.sessions.record_queue(
+                    Some(&session.id),
+                    !session.archived && !queue.is_empty(),
+                    seq,
+                );
                 for child in collab {
-                    state.record_collab_child(&session.id, child);
+                    state.sessions.record_collab_child(&session.id, child);
                 }
             }
             _ => {}
@@ -345,249 +357,46 @@ fn effective_session_id<'a>(envelope_sid: Option<&'a str>, event: &'a Event) -> 
         })
 }
 
+/// 系统通知只显示与 Link 一致的短文案，不把原始诊断信息送到锁屏。
+fn error_text(code: mesh_protocol::ErrorCode) -> &'static str {
+    use mesh_protocol::ErrorCode;
+    match code {
+        ErrorCode::Unauthorized => "本 Link 的凭证已失效，请重新配对",
+        ErrorCode::Forbidden => "本 Link 没有权限执行此操作",
+        ErrorCode::ProtocolMismatch => "Hub 与本 Link 版本不一致，请把两端更新到同一版本",
+        ErrorCode::Unsupported => "当前 Hub 版本不支持该操作，请更新 Hub",
+        ErrorCode::PairingCodeInvalid => "配对码无效或已被使用",
+        ErrorCode::PairingCodeExpired => "配对码已过期，请重新生成",
+        ErrorCode::PairingCodeLimit => "待使用的配对码太多，请稍后再生成",
+        ErrorCode::NotFound => "内容不存在或已被删除",
+        ErrorCode::SessionArchived => "会话已归档",
+        ErrorCode::SessionBusy => "会话正在生成，请稍后再试",
+        ErrorCode::SessionIdle => "当前没有正在生成的回答",
+        ErrorCode::PathNotFound => "目录或文件不存在",
+        ErrorCode::ProviderUnavailable => "Agent 暂时不可用",
+        ErrorCode::TurnFailed => "本轮执行失败",
+        ErrorCode::AgentConnection => "Agent 的 API 连接中断",
+        ErrorCode::AgentExited => "Agent 进程意外退出",
+        ErrorCode::InvalidInput => "输入内容无效",
+        ErrorCode::Storage => "Hub 数据读写失败",
+        ErrorCode::Workspace => "Hub 工作区操作失败",
+        ErrorCode::FileAccessDenied => "文件预览受限",
+        ErrorCode::BrowserConnection => "网页连接失败",
+        ErrorCode::HubNotFound => "本 Link 没有保存该 Hub",
+        ErrorCode::Disconnected => "Hub 未连接",
+        ErrorCode::Timeout => "请求超时",
+        ErrorCode::Transport => "无法连接 Hub",
+        ErrorCode::HubKeyMismatch => "Hub 公钥指纹与配对记录不匹配，请确认安全后重新配对",
+        ErrorCode::HubStore => "Hub 列表读写失败",
+        ErrorCode::LocalHubStartFailed => "Hub 启动失败",
+        ErrorCode::Unknown => "操作失败",
+    }
+}
+
 #[cfg(test)]
 mod click_tests;
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
-mod connection_tests {
-    use std::collections::HashSet;
-
-    use mesh_protocol::{
-        CollabChild, ProviderKind, QueuedMessage, Reply, ServerInfo, SessionStatus,
-    };
-
-    use crate::traits::{ConnectionState, ConnectionVia};
-
-    use super::tests::{finish, note, send, session};
-    use super::{
-        NotifyEngine, apply_connection_state, reconcile_connection_states, run_notify_consumer,
-    };
-
-    fn connected(latest_seq: u64) -> ConnectionState {
-        ConnectionState::Connected {
-            server: ServerInfo {
-                node_id: "h1".into(),
-                name: "Mac".into(),
-                version: "0.6.5".into(),
-                platform: "macos".into(),
-                data_dir: "/tmp".into(),
-                log_path: "/tmp/server.log".into(),
-            },
-            link: None,
-            latest_seq,
-            latency_ms: Some(1),
-            via: ConnectionVia::Lan,
-        }
-    }
-
-    #[test]
-    fn connecting_transition_rearms_catchup_and_handles_hub_reset_without_breaking_heartbeat() {
-        let engine = NotifyEngine::new();
-        let mut connected_hubs = HashSet::new();
-
-        apply_connection_state(&mut connected_hubs, &engine, "h1", &connected(10));
-        assert_eq!(
-            send(
-                &engine,
-                "h1",
-                11,
-                Some("s1"),
-                finish("t1", true, false, None)
-            )
-            .len(),
-            1
-        );
-
-        // 心跳刷新重复推 Connected 不得重新开启补齐窗口。
-        apply_connection_state(&mut connected_hubs, &engine, "h1", &connected(20));
-        assert_eq!(
-            send(
-                &engine,
-                "h1",
-                12,
-                Some("s1"),
-                finish("t2", true, false, None)
-            )
-            .len(),
-            1
-        );
-
-        // 修改网络配置重建连接时，经 Connecting -> Connected 必须重装补齐窗口。
-        apply_connection_state(
-            &mut connected_hubs,
-            &engine,
-            "h1",
-            &ConnectionState::Connecting,
-        );
-        apply_connection_state(&mut connected_hubs, &engine, "h1", &connected(20));
-        assert!(
-            send(
-                &engine,
-                "h1",
-                15,
-                Some("s1"),
-                finish("t-old", true, false, None)
-            )
-            .is_empty()
-        );
-        assert_eq!(
-            send(
-                &engine,
-                "h1",
-                21,
-                Some("s1"),
-                finish("t-live", true, false, None)
-            )
-            .len(),
-            1
-        );
-
-        // Hub 重建后序号倒退，经 Connecting -> Connected 必须复位游标，不能永久静音。
-        apply_connection_state(
-            &mut connected_hubs,
-            &engine,
-            "h1",
-            &ConnectionState::Connecting,
-        );
-        apply_connection_state(&mut connected_hubs, &engine, "h1", &connected(3));
-        assert_eq!(
-            send(
-                &engine,
-                "h1",
-                4,
-                Some("s1"),
-                finish("t-reset", true, false, None)
-            )
-            .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn session_detail_populates_queue_and_active_collab_children() {
-        let n = NotifyEngine::new();
-        let parent = session("p1", "主会话", None);
-        let detail = |queue, child_status| Reply::SessionDetail {
-            session: Box::new(parent.clone()),
-            events: Vec::new(),
-            has_more: false,
-            queue,
-            pending_approvals: Vec::new(),
-            pending_questions: Vec::new(),
-            stats: None,
-            collab: vec![CollabChild {
-                child_id: "c1".into(),
-                title: "子调研".into(),
-                provider: ProviderKind::Codex,
-                model: "gpt-5.4".into(),
-                status: child_status,
-                archived: false,
-                turns: Vec::new(),
-            }],
-        };
-        n.observe_reply(
-            "h1",
-            &detail(
-                vec![QueuedMessage {
-                    id: "q1".into(),
-                    text: "继续".into(),
-                    images: Vec::new(),
-                    queued_at: 1,
-                }],
-                SessionStatus::Running,
-            ),
-        );
-        assert!(send(&n, "h1", 1, Some("p1"), finish("t1", true, false, None)).is_empty());
-        assert!(send(&n, "h1", 2, Some("c1"), finish("ct1", true, false, None)).is_empty());
-
-        n.observe_reply("h1", &detail(Vec::new(), SessionStatus::Idle));
-        assert_eq!(
-            send(&n, "h1", 3, Some("p1"), finish("t2", true, false, None)),
-            vec![note("主会话", "已完成")]
-        );
-    }
-
-    #[tokio::test]
-    async fn lagged_consumer_reconciles_db_reset_and_disconnected_hubs() {
-        use std::sync::Arc;
-        use tokio::sync::mpsc;
-
-        use crate::conn::ConnectionProfile;
-        use crate::pool::HubPool;
-
-        let engine = Arc::new(NotifyEngine::new());
-        let mut connected_hubs = HashSet::new();
-
-        // 1. 单元测试 reconcile_connection_states：清库重连（序号倒退）与断线移除均正确对账。
-        apply_connection_state(&mut connected_hubs, &engine, "h1", &connected(500));
-        apply_connection_state(&mut connected_hubs, &engine, "h2", &connected(20));
-        assert_eq!(
-            send(
-                &engine,
-                "h1",
-                501,
-                Some("s1"),
-                finish("t-before", true, false, None)
-            )
-            .len(),
-            1
-        );
-        // h1 经历清库重连后序号回退至 3，h2 已不在快照中。
-        reconcile_connection_states(&mut connected_hubs, &engine, &[("h1".into(), connected(3))]);
-        assert!(connected_hubs.contains("h1"));
-        assert!(!connected_hubs.contains("h2"));
-        assert_eq!(
-            send(
-                &engine,
-                "h1",
-                4,
-                Some("s1"),
-                finish("t-after-reset", true, false, None)
-            )
-            .len(),
-            1,
-            "Lagged 对账后清库重连的后续事件不得被旧游标永久静音"
-        );
-
-        // 2. 端到端验证 run_notify_consumer 触发真实广播 Lagged 后自动对账清库重连。
-        let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
-        pool.set_test_slot_state("h-reset", connected(100));
-        let live_engine = Arc::new(NotifyEngine::new());
-        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(run_notify_consumer(
-            Arc::clone(&pool),
-            Arc::clone(&live_engine),
-            move |payload, _| {
-                let _ = seen_tx.send(payload);
-            },
-        ));
-        tokio::task::yield_now().await;
-        // 先让 consumer 真实记录 h-reset 已在线且 last_seen_seq 推进到 101。
-        pool.send_test_state("h-reset", connected(100));
-        pool.send_test_envelope("h-reset", 101, Some("s1"), finish("old", true, false, None));
-        let before = tokio::time::timeout(std::time::Duration::from_secs(2), seen_rx.recv())
-            .await
-            .expect("等待初始通知超时")
-            .expect("通知通道");
-        assert_eq!(before.body, "已完成");
-
-        // 模拟清库重连（latest_seq 回退至 2）被 Lagged 跳过，随后到来 seq=3 的新完工事件。
-        pool.set_test_slot_state("h-reset", connected(2));
-        pool.broadcast_test_lag("h-reset");
-        pool.send_test_envelope(
-            "h-reset",
-            3,
-            Some("s1"),
-            finish("after-lag", true, false, None),
-        );
-        let got = tokio::time::timeout(std::time::Duration::from_secs(2), seen_rx.recv())
-            .await
-            .expect("等待 Lagged 后通知超时")
-            .expect("通知通道");
-        assert_eq!(got.body, "已完成");
-        task.abort();
-        pool.remove_test_slot("h-reset");
-    }
-}
+mod connection_tests;

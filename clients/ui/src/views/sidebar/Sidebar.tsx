@@ -1,8 +1,9 @@
 // 左侧栏：Hub、新建会话、搜索、待处理、会话列表、已归档抽屉与设置入口。
 
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, Segmented, StatusDot } from "../../components/controls";
+import { useCompositionGuard } from "../../components/keys";
 import { archive, openNewChat, selectSession } from "../../state/actions";
 import { capabilities } from "../../state/connection";
 import { useMesh } from "../../state/store";
@@ -16,7 +17,21 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
   const [query, setQuery] = useState("");
   const [viewFilter, setViewFilter] = useState<SessionViewFilter>("project");
   const [archOpen, setArchOpen] = useState(false);
+  const ime = useCompositionGuard();
+  const hubId = useMesh((s) => s.hubId);
   const sessions = useMesh((s) => s.sessions);
+
+  useEffect(() => {
+    setQuery("");
+  }, [hubId]);
+
+  const handleSelect = useCallback((sessionId: string) => {
+    selectSession(sessionId);
+  }, []);
+
+  const handleRestore = useCallback((sessionId: string) => {
+    void archive(sessionId, false);
+  }, []);
   const aliveCount = useMemo(() => sessions.filter((x) => x.process_alive).length, [sessions]);
   const { archived, kidsByParent, topCount, activeCount } = useMemo(() => {
     const kids = new Map<string, number>();
@@ -87,7 +102,22 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
             placeholder="搜索会话"
             autoComplete="off"
             onChange={(e) => setQuery(e.target.value)}
+            onCompositionStart={ime.onCompositionStart}
+            onCompositionEnd={ime.onCompositionEnd}
+            onKeyDown={(e) => {
+              if (ime.shouldIgnoreKeyDown(e)) return;
+              if (e.key === "Escape" && query) {
+                e.preventDefault();
+                e.stopPropagation();
+                setQuery("");
+              }
+            }}
           />
+          {query ? (
+            <IconButton size="row" title="清空搜索" onClick={() => setQuery("")}>
+              <Icon name="x" size={13} />
+            </IconButton>
+          ) : null}
         </label>
         <InboxMenu />
       </div>
@@ -129,8 +159,9 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
                     pinned={false}
                     runStartedAt={null}
                     note={count > 0 ? `含 ${count} 条归档协作` : undefined}
-                    onSelect={() => selectSession(s.id)}
-                    onArchive={() => void archive(s.id, false)}
+                    actionsDisabled={!online}
+                    onSelect={handleSelect}
+                    onArchive={handleRestore}
                   />
                 );
               })

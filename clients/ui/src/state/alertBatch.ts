@@ -160,8 +160,8 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
         hubs.set(cleanHub, state);
       }
       if (!enteredConnected) return;
-      if (latestSeq > 0 && state.lastSeenSeq < latestSeq) state.catchupUntil = latestSeq;
-      else if (state.catchupPending.size === 0) state.catchupUntil = null;
+      state.catchupUntil =
+        latestSeq > state.lastSeenSeq || state.catchupPending.size > 0 ? latestSeq : null;
     },
 
     processBatch(hubId, batch, rawAlerts) {
@@ -182,8 +182,10 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
           state.catchupUntil !== null && env.seq > 0 && env.seq <= state.catchupUntil;
         if (env.seq > 0) state.lastSeenSeq = env.seq;
 
-        const sid = cleanId(env.session_id);
         const ev = env.event;
+        const sid =
+          cleanId(env.session_id) ??
+          (ev.type === "session_updated" ? cleanId(ev.session.id) : undefined);
         if (sid) {
           const markResolved = (id: string | undefined) => {
             if (!id) return;
@@ -275,8 +277,8 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
       const cleanHub = cleanId(hubId);
       const state = cleanHub ? hubs.get(cleanHub) : undefined;
       if (!state) return;
+      // 未投递的请求仍由同一 Hub 持有，重新连接时游标会跳过这段历史。
       state.catchupUntil = null;
-      state.catchupPending.clear();
     },
 
     clearHub(hubId) {

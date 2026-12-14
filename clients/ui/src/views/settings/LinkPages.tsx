@@ -1,6 +1,6 @@
 // 「Link」设置：通用（本 Link 名称、外观、输入）、通知、Hub 列表。
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Segmented, Switch, Tag } from "../../components/controls";
@@ -50,9 +50,10 @@ export function GeneralPage() {
           {currentLink ? (
             <EditableText
               value={currentLink.name}
+              disabled={!connected}
               onCommit={(name) => void renameCurrentLink(name)}
-              title="点击改名"
-              className={`${styles.nameValue} ${styles.editable}`}
+              title={connected ? "点击改名" : undefined}
+              className={connected ? `${styles.nameValue} ${styles.editable}` : styles.nameValue}
               inputClassName={styles.nameInput}
             />
           ) : (
@@ -99,7 +100,7 @@ export function NotifyPage() {
   const notify = usePrefs((s) => s.notify);
   const setNotify = usePrefs((s) => s.setNotify);
   const caps = capabilities();
-  const [batteryIgnored, setBatteryIgnored] = useState(true);
+  const [batteryIgnored, setBatteryIgnored] = useState<boolean | null>(null);
 
   useEffect(() => {
     if (!caps.canManageBatteryOptimization) return;
@@ -139,9 +140,9 @@ export function NotifyPage() {
             <Row label="忽略电池优化" hint="允许后台保活，减少系统省电导致的断连与漏通知。">
               <span className={styles.inline}>
                 <Value tone={batteryIgnored ? "ok" : "off"}>
-                  {batteryIgnored ? "已放行" : "受限制"}
+                  {batteryIgnored === null ? "检测中…" : batteryIgnored ? "已放行" : "受限制"}
                 </Value>
-                {!batteryIgnored ? (
+                {batteryIgnored === false ? (
                   <Button size="xs" onClick={() => void requestIgnoreBatteryOptimizations()}>
                     去设置
                   </Button>
@@ -161,16 +162,60 @@ export function HubsPage() {
   const count = useMesh((s) => s.sessions.filter((x) => !x.parent_id && !x.archived).length);
   const { current, meta } = useHubStatus();
   const { armed, trigger } = useConfirmAction();
-  const renderRemove = (hubId: string) =>
-    armed === hubId ? (
-      <Button size="xs" variant="danger" onClick={() => trigger(hubId, () => forgetHub(hubId))}>
-        确认移除
+  const [removingId, setRemovingId] = useState<string | null>(null);
+  const [switchingId, setSwitchingId] = useState<string | null>(null);
+  const removingRef = useRef<Set<string>>(new Set());
+  const switchingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const runRemove = (hubId: string) => {
+    if (removingRef.current.has(hubId)) return;
+    removingRef.current.add(hubId);
+    setRemovingId(hubId);
+    void forgetHub(hubId).finally(() => {
+      removingRef.current.delete(hubId);
+      if (mountedRef.current) setRemovingId((cur) => (cur === hubId ? null : cur));
+    });
+  };
+
+  const runSwitch = (hubId: string) => {
+    if (switchingRef.current) return;
+    switchingRef.current = true;
+    setSwitchingId(hubId);
+    void switchHub(hubId).finally(() => {
+      switchingRef.current = false;
+      if (mountedRef.current) setSwitchingId(null);
+    });
+  };
+
+  const renderRemove = (hubId: string) => {
+    const removing = removingId === hubId;
+    return armed === hubId ? (
+      <Button
+        size="xs"
+        variant="danger"
+        disabled={removing}
+        onClick={() => trigger(hubId, () => runRemove(hubId))}
+      >
+        {removing ? "移除中…" : "确认移除"}
       </Button>
     ) : (
-      <IconButton title="移除" onClick={() => trigger(hubId, () => forgetHub(hubId))}>
+      <IconButton
+        title="移除"
+        disabled={removing}
+        onClick={() => trigger(hubId, () => runRemove(hubId))}
+      >
         <Icon name="trash" size={14} />
       </IconButton>
     );
+  };
   return (
     <>
       <Group
@@ -206,8 +251,12 @@ export function HubsPage() {
               label={hub.name}
               sub={hub.relayUrl ? "支持远程中继" : "仅局域网"}
             >
-              <Button size="xs" onClick={() => void switchHub(hub.hubId)}>
-                切换
+              <Button
+                size="xs"
+                disabled={switchingId !== null || removingId === hub.hubId}
+                onClick={() => runSwitch(hub.hubId)}
+              >
+                {switchingId === hub.hubId ? "切换中…" : "切换"}
               </Button>
               {renderRemove(hub.hubId)}
             </Row>

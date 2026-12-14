@@ -13,8 +13,8 @@ import {
   startLocalHub,
   updateHubNetwork,
 } from "./connection";
-import { alertError, reportError, unexpected } from "./errors";
-import { applyHubSettingsReply, claimSyncSeq, mergeQuotas, nextSyncSeq } from "./hubSync";
+import { alertError, fail, reportError, unexpected } from "./errors";
+import { applyHubSettingsReply, claimSyncSeq, probeQuotas, nextSyncSeq } from "./hubSync";
 import { useMesh } from "./store";
 import type { PendingItem } from "./types";
 
@@ -68,16 +68,31 @@ export const forgetHub = (hubId: string) => runSafe(() => removeHub(hubId));
 export const switchHub = (hubId: string) => runSafe(() => connectHub(hubId));
 
 /** 更新当前 Hub 在本 Link 保存的网络偏好并立即按新策略重连。 */
-export async function setHubNetwork(patch: HubNetworkPatch) {
+export async function setHubNetwork(patch: HubNetworkPatch): Promise<boolean> {
   const hubId = useMesh.getState().hubId;
-  if (!hubId) return;
-  await runEpoch(async (epoch) => {
+  if (!hubId) {
+    alertError(fail("disconnected"));
+    return false;
+  }
+  let epoch = currentHubEpoch();
+  try {
     await updateHubNetwork(hubId, patch);
-    if (!isHubEpoch(epoch)) return;
+    if (!isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return false;
     if (patch.networkMode !== undefined || patch.relayUrl !== undefined) {
-      await connectHub(hubId);
+      const connecting = connectHub(hubId);
+      // 同 Hub 主动重连会同步推进代际，错误也应归属新一代。
+      epoch = currentHubEpoch();
+      await connecting;
+      const state = useMesh.getState();
+      if (!isHubEpoch(epoch) || state.hubId !== hubId) return false;
+      if (state.connection.state === "disconnected")
+        throw state.connection.reason ?? fail("disconnected");
     }
-  }, undefined);
+    return true;
+  } catch (err) {
+    if (isHubEpoch(epoch) && useMesh.getState().hubId === hubId) alertError(err);
+    return false;
+  }
 }
 
 /** 修改本 Link 在当前 Hub 上显示的名称。 */
@@ -179,20 +194,39 @@ export function updateHubSettings(patch: HubSettingsPatch): Promise<boolean> {
   return enqueueSettingsWrite(() => submitHubSettings(patch), false);
 }
 
+/** 整表字段在出队后重读已提交快照，不能用入队前的旧表恢复其他 Link 刚撤销的授权。 */
+function editSettings(
+  build: (state: ReturnType<typeof useMesh.getState>) => HubSettingsPatch,
+): Promise<boolean> {
+  return enqueueSettingsWrite(
+    () =>
+      runEpoch(async (epoch) => {
+        const { hubId, idleMinutes } = useMesh.getState();
+        if (!hubId || idleMinutes === null || !isConnected()) return false;
+        const seq = nextSyncSeq();
+        const reply = await invoke({ type: "get_hub_settings" });
+        if (!isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return false;
+        if (reply.type !== "hub_settings") throw unexpected(reply);
+        applyHubSettingsReply(hubId, reply, false, seq);
+        if (!isHubEpoch(epoch)) return false;
+        return submitHubSettings(build(useMesh.getState()));
+      }, false),
+    false,
+  );
+}
+
 /** 切换单个模型的全局派工授权（保留其余厂商及失效/未探测项；设置未拉取前禁止盲写）。 */
 export function toggleDelegatedModel(provider: ProviderKind, modelId: string): Promise<boolean> {
   const id = modelId.trim();
   if (!id) return Promise.resolve(false);
-  return enqueueSettingsWrite(async () => {
-    const { idleMinutes, delegatedModels } = useMesh.getState();
-    if (idleMinutes === null) return false;
+  return editSettings(({ delegatedModels }) => {
     const next = normalizeDelegatedModels(delegatedModels);
     const list = next[provider] ?? [];
     const rest = list.includes(id) ? list.filter((item) => item !== id) : [...list, id];
     if (rest.length > 0) next[provider] = rest;
     else delete next[provider];
-    return submitHubSettings({ delegatedModels: next });
-  }, false);
+    return { delegatedModels: next };
+  });
 }
 
 /** 清空当前 Hub 的全部派工授权（显式提交 {}，绝不扩大权限）。 */
@@ -205,12 +239,7 @@ export function clearDelegatedModels(): Promise<boolean> {
 
 export async function refreshQuotas(provider?: ProviderKind, silent = false) {
   await runEpoch(
-    async (epoch) => {
-      const reply = await invoke({ type: "probe_provider_quotas", provider: provider ?? null });
-      if (isHubEpoch(epoch) && reply.type === "quotas") {
-        useMesh.setState((s) => ({ quotas: mergeQuotas(s.quotas, reply.quotas, provider) }));
-      }
-    },
+    (epoch) => probeQuotas(epoch, provider),
     undefined,
     (err, epoch) => {
       if (!silent && isHubEpoch(epoch)) reportError(err);
@@ -219,14 +248,12 @@ export async function refreshQuotas(provider?: ProviderKind, silent = false) {
 }
 
 /** 切换单个厂商下某个模型在 Hub 上是否对外显示（设置未拉取前禁止盲写）。 */
-export function toggleProviderModel(
+export async function toggleProviderModel(
   provider: ProviderKind,
   modelId: string,
   allIds: string[],
 ): Promise<void> {
-  return enqueueSettingsWrite(async () => {
-    const { idleMinutes, enabledModels: curMap } = useMesh.getState();
-    if (idleMinutes === null) return;
+  await editSettings(({ enabledModels: curMap }) => {
     const current = curMap[provider] ?? allIds;
     const nextList = current.includes(modelId)
       ? current.filter((id) => id !== modelId)
@@ -234,36 +261,32 @@ export function toggleProviderModel(
     const nextMap: Partial<Record<ProviderKind, string[]>> = { ...curMap };
     if (allIds.every((id) => nextList.includes(id))) delete nextMap[provider];
     else nextMap[provider] = nextList;
-    await submitHubSettings({ enabledModels: nextMap });
-  }, undefined);
+    return { enabledModels: nextMap };
+  });
 }
 
 /** 批量设置单个厂商在 Hub 上启用的模型（传 null 表示恢复全部启用；设置未拉取前禁止盲写）。 */
-export function setProviderEnabledModels(
+export async function setProviderEnabledModels(
   provider: ProviderKind,
   ids: string[] | null,
 ): Promise<void> {
-  return enqueueSettingsWrite(async () => {
-    const { idleMinutes, enabledModels } = useMesh.getState();
-    if (idleMinutes === null) return;
+  await editSettings(({ enabledModels }) => {
     const nextMap: Partial<Record<ProviderKind, string[]>> = { ...enabledModels };
     if (ids === null) delete nextMap[provider];
     else nextMap[provider] = ids;
-    await submitHubSettings({ enabledModels: nextMap });
-  }, undefined);
+    return { enabledModels: nextMap };
+  });
 }
 
 /** 设置单个厂商在 Hub 上的自动压缩策略（空字符串表示恢复 CLI 默认；设置未拉取前禁止盲写）。 */
 export function setProviderAutoCompact(provider: ProviderKind, value: string): Promise<boolean> {
-  return enqueueSettingsWrite(async () => {
-    const { idleMinutes, autoCompact } = useMesh.getState();
-    if (idleMinutes === null) return false;
+  return editSettings(({ autoCompact }) => {
     const nextMap: Partial<Record<ProviderKind, string>> = { ...autoCompact };
     const trimmed = value.trim();
     if (!trimmed) delete nextMap[provider];
     else nextMap[provider] = trimmed;
-    return submitHubSettings({ autoCompact: nextMap });
-  }, false);
+    return { autoCompact: nextMap };
+  });
 }
 
 export async function refreshProviders() {
@@ -346,9 +369,18 @@ export async function listDirs(path: string | null): Promise<DirListing> {
 /** 汇总当前 Hub 所有等待处理的审批与提问（最新的在前，单个会话失败不影响其余汇总）。 */
 export async function loadPending(): Promise<PendingItem[]> {
   const epoch = currentHubEpoch();
-  const waiting = useMesh
-    .getState()
-    .sessions.filter((s) => s.status === "waiting_approval" && !s.archived);
+  const { sessions, timelines } = useMesh.getState();
+  const waiting = sessions.filter(
+    (s) =>
+      !s.archived &&
+      (s.status === "waiting_approval" ||
+        s.status === "running" ||
+        timelines[s.id]?.entries.some(
+          (entry) =>
+            entry.kind === "turn" &&
+            entry.parts.some((p) => p.kind === "question" && p.answer === null && !p.cancelled),
+        )),
+  );
   const results = await Promise.allSettled(
     waiting.map(async (session) => {
       const reply = await invoke({

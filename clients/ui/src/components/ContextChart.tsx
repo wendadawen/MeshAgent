@@ -1,6 +1,6 @@
 // 会话上下文曲线，只读取 Hub 采样与统计。
 
-import { useId, useState } from "react";
+import { memo, useId, useState } from "react";
 import type { ContextResetKind, ContextSample } from "../protocol";
 import styles from "./ContextChart.module.css";
 
@@ -50,7 +50,11 @@ function pathsFor(coords: Point[]): Point[][] {
   return paths;
 }
 
-export function ContextChart({ points, peak, compactions }: ContextChartProps) {
+export const ContextChart = memo(function ContextChart({
+  points,
+  peak,
+  compactions,
+}: ContextChartProps) {
   const gradId = useId();
   const [selectedSeq, setSelectedSeq] = useState<number | null>(null);
   if (points.length === 0) return null;
@@ -190,4 +194,4 @@ export function ContextChart({ points, peak, compactions }: ContextChartProps) {
       </div>
     </div>
   );
-}
+});

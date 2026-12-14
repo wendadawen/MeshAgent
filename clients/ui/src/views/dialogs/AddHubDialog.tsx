@@ -34,9 +34,14 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
     };
   }, []);
 
+  const requestClose = () => {
+    if (busyRef.current) return;
+    closeDialog();
+  };
+
   useModalBack(() => {
     if (scanning) setScanning(false);
-    else closeDialog();
+    else requestClose();
   });
 
   const connectWith = async (raw: string) => {
@@ -76,10 +81,12 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
     <Dialog
       title="添加 Hub"
       narrow
-      onClose={closeDialog}
+      onClose={requestClose}
       footer={
         <>
-          <Button onClick={closeDialog}>取消</Button>
+          <Button disabled={busy} onClick={requestClose}>
+            取消
+          </Button>
           <Button variant="primary" disabled={busy} onClick={() => void connectWith(code)}>
             {busy ? "连接中…" : "连接"}
           </Button>

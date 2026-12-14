@@ -1,6 +1,7 @@
 // 浏览器模拟桥的初始数据：四家厂商、示例会话与历史事件。
 
 import type {
+  Reply,
   DirEntryInfo,
   Event,
   ModelInfo,
@@ -44,7 +45,8 @@ export function turnDoneEvent(
     ok: boolean;
     interrupted: boolean;
     durationMs: number;
-    model: string | null;
+    waitMs?: number;
+    model?: string | null;
     usage: TurnUsage | null;
   },
 ): Event {
@@ -55,8 +57,21 @@ export function turnDoneEvent(
     interrupted: opts.interrupted,
     error: null,
     duration_ms: opts.durationMs,
-    wait_ms: 0,
-    model: opts.model,
+    wait_ms: opts.waitMs ?? 0,
+    model:
+      opts.model !== undefined
+        ? opts.model
+        : s
+          ? [
+              s.model,
+              s.context_tier,
+              s.effort,
+              s.thinking ? "thinking" : null,
+              s.fast ? "fast" : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")
+          : null,
     provider: s?.provider ?? null,
     usage: opts.usage,
   };
@@ -362,4 +377,23 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
   ]);
 
   return out;
+}
+
+export function mockProcesses(sessions: Session[]): Reply {
+  return {
+    type: "processes",
+    processes: sessions
+      .filter((s) => s.process_alive)
+      .map((s, idx) => ({
+        session_id: s.id,
+        session_title: s.title,
+        provider: s.provider,
+        model: s.model,
+        status: s.status,
+        pid: 42000 + idx,
+        memory_bytes: 128 * 1024 * 1024,
+        last_active_at: s.updated_at,
+        started_at: s.updated_at - 60_000,
+      })),
+  };
 }

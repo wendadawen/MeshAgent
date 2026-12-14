@@ -12,7 +12,62 @@ const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).j
 const POP_MARGIN = 8;
 const POP_GAP = 6;
 
-/** 通过 Portal 挂到 body 顶层并按锚点与视口边界自动钳位，彻底避免被任意父容器 overflow 裁切或溢出窄屏。 */
+type EscapeHandler = (e: KeyboardEvent) => boolean;
+
+const escapeStack: Array<{ id: number; priority: number; handler: EscapeHandler }> = [];
+let escapeSeq = 0;
+let escapeListening = false;
+
+function onGlobalEscape(e: KeyboardEvent) {
+  if (e.key !== "Escape" || e.defaultPrevented || isNativeImeEvent(e)) return;
+  const ordered = [...escapeStack].sort((a, b) => b.priority - a.priority || b.id - a.id);
+  for (const item of ordered) {
+    if (item.handler(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      return;
+    }
+  }
+}
+
+/** 按优先级 + LIFO 顺序分发 Escape：Popover（高优先级）始终先于 Dialog 关闭，即使同帧挂载也不反转。 */
+export function registerEscapeHandler(handler: EscapeHandler, priority = 2): () => void {
+  const id = (escapeSeq += 1);
+  escapeStack.push({ id, priority, handler });
+  if (!escapeListening) {
+    window.addEventListener("keydown", onGlobalEscape);
+    escapeListening = true;
+  }
+  return () => {
+    const idx = escapeStack.findIndex((item) => item.id === id);
+    if (idx >= 0) escapeStack.splice(idx, 1);
+    if (escapeStack.length === 0 && escapeListening) {
+      window.removeEventListener("keydown", onGlobalEscape);
+      escapeListening = false;
+    }
+  };
+}
+
+/** 触屏/手写笔在浮层外 pointerdown 触发关闭时，一次性拦截紧随的合成 click，避免点透下层元素。 */
+export function suppressNextClick(pointerType: string) {
+  if (pointerType !== "touch" && pointerType !== "pen") return;
+  let timer = 0;
+  const cleanup = () => {
+    window.clearTimeout(timer);
+    document.removeEventListener("click", block, true);
+  };
+  const block = (ev: MouseEvent) => {
+    cleanup();
+    ev.preventDefault();
+    ev.stopPropagation();
+    ev.stopImmediatePropagation();
+  };
+  document.addEventListener("click", block, true);
+  timer = window.setTimeout(cleanup, 400);
+}
+
+/** 通过 Portal 挂到 body 顶层并按锚点与可视视口边界自动钳位，兼容移动端软键盘与父容器 overflow 裁切。 */
 export function Popover(props: {
   placement: "below-start" | "below-end" | "above-start";
   className?: string;
@@ -28,24 +83,27 @@ export function Popover(props: {
       const pop = popRef.current;
       if (!anchor || !pop) return;
       const rect = anchor.getBoundingClientRect();
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
+      const vv = window.visualViewport;
+      const vw = vv?.width ?? window.innerWidth;
+      const vh = vv?.height ?? window.innerHeight;
+      const vx = vv?.offsetLeft ?? 0;
+      const vy = vv?.offsetTop ?? 0;
       // 使用 offsetWidth/offsetHeight 避免 pop-in 缩放动画首帧导致尺寸低估而越界。
       const rawW = pop.offsetWidth || pop.getBoundingClientRect().width;
       const rawH = pop.offsetHeight || pop.getBoundingClientRect().height;
       const w = Math.min(rawW, vw - POP_MARGIN * 2);
       const rawLeft = placement === "below-end" ? rect.right - w : rect.left;
-      const left = Math.max(POP_MARGIN, Math.min(rawLeft, vw - w - POP_MARGIN));
+      const left = Math.max(vx + POP_MARGIN, Math.min(rawLeft, vx + vw - w - POP_MARGIN));
 
-      const spaceBelow = vh - rect.bottom - POP_GAP - POP_MARGIN;
-      const spaceAbove = rect.top - POP_GAP - POP_MARGIN;
+      const spaceBelow = vy + vh - rect.bottom - POP_GAP - POP_MARGIN;
+      const spaceAbove = rect.top - vy - POP_GAP - POP_MARGIN;
       const openAbove =
         placement === "above-start" || (rawH > spaceBelow && spaceAbove > spaceBelow);
       const maxH = Math.max(120, openAbove ? spaceAbove : spaceBelow);
       const h = Math.min(rawH, maxH);
       const top = openAbove
-        ? Math.max(POP_MARGIN, rect.top - POP_GAP - h)
-        : Math.min(vh - h - POP_MARGIN, rect.bottom + POP_GAP);
+        ? Math.max(vy + POP_MARGIN, rect.top - POP_GAP - h)
+        : Math.min(vy + vh - h - POP_MARGIN, rect.bottom + POP_GAP);
 
       pop.style.setProperty("--pop-x", `${Math.round(left)}px`);
       pop.style.setProperty("--pop-y", `${Math.round(top)}px`);
@@ -69,13 +127,18 @@ export function Popover(props: {
     };
     window.addEventListener("resize", schedulePlace);
     window.addEventListener("scroll", schedulePlace, { capture: true, passive: true });
+    const vv = window.visualViewport;
+    vv?.addEventListener("resize", schedulePlace);
+    vv?.addEventListener("scroll", schedulePlace);
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
       ro?.disconnect();
       window.removeEventListener("resize", schedulePlace);
       window.removeEventListener("scroll", schedulePlace, true);
+      vv?.removeEventListener("resize", schedulePlace);
+      vv?.removeEventListener("scroll", schedulePlace);
     };
-  }, [placement, props.children]);
+  }, [placement]);
 
   return (
     <>
@@ -136,14 +199,10 @@ export function Dialog(props: {
   const { onClose } = props;
   const backdropDownRef = useRef(false);
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || isNativeImeEvent(e)) return;
-      e.preventDefault();
-      e.stopPropagation();
+    return registerEscapeHandler(() => {
       onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+      return true;
+    }, 1);
   }, [onClose]);
   return (
     <div
@@ -245,6 +304,7 @@ export function Lightbox(props: { src: string; onClose: () => void; onDownload?:
       if (e.key !== "Escape" || e.defaultPrevented || isNativeImeEvent(e)) return;
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation();
       onClose();
     };
     window.addEventListener("keydown", onKey, true);

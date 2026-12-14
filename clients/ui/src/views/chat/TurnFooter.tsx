@@ -71,6 +71,9 @@ export const TurnFooter = memo(function TurnFooter(props: {
       ? s.sessions.find((x) => x.id === props.sessionId)?.provider
       : undefined,
   );
+  const canRetryOnline = useMesh((s) =>
+    turn.state === "error" && props.isLast ? s.connection.state === "connected" : true,
+  );
   const models = useModels(turn.provider ?? props.sessionProvider ?? storeProvider);
   const modelText = useMemo(
     () => (turn.model ? describeModel(models, turn.model) : null),
@@ -94,8 +97,8 @@ export const TurnFooter = memo(function TurnFooter(props: {
   if (live) {
     const waiting = turn.parts.find(
       (p) =>
-        (p.kind === "approval" && p.decision === null) ||
-        (p.kind === "question" && p.answer === null),
+        (p.kind === "approval" && !p.cancelled && p.decision === null) ||
+        (p.kind === "question" && !p.cancelled && p.answer === null),
     );
     if (waiting && (waiting.kind === "approval" || waiting.kind === "question")) {
       return (
@@ -148,27 +151,28 @@ export const TurnFooter = memo(function TurnFooter(props: {
     </IconButton>
   ) : null;
 
-  if (turn.state === "stopped") {
-    const summaryText = `${ago} · 已停止 · ${dur}`;
-    return (
-      <div className={styles.footWrap}>
-        <div className={styles.foot}>
-          <TurnTimingTrigger
-            summary={summaryText}
-            open={detailOpen}
-            title={fullTime(fin)}
-            onToggle={() => setDetailOpen((v) => !v)}
-          />
-          {modelText ? (
-            <span className={styles.footModel} title={modelText}>
-              {modelText}
-            </span>
-          ) : null}
-          {copy}
-        </div>
-        {detailOpen ? <TurnTiming turn={turn} modelLabel={modelText} /> : null}
+  const renderSummaryFooter = (summaryText: string) => (
+    <div className={styles.footWrap}>
+      <div className={styles.foot}>
+        <TurnTimingTrigger
+          summary={summaryText}
+          open={detailOpen}
+          title={fullTime(fin)}
+          onToggle={() => setDetailOpen((v) => !v)}
+        />
+        {modelText ? (
+          <span className={styles.footModel} title={modelText}>
+            {modelText}
+          </span>
+        ) : null}
+        {copy}
       </div>
-    );
+      {detailOpen ? <TurnTiming turn={turn} modelLabel={modelText} /> : null}
+    </div>
+  );
+
+  if (turn.state === "stopped") {
+    return renderSummaryFooter(`${ago} · 已停止 · ${dur}`);
   }
 
   if (turn.state === "error") {
@@ -205,7 +209,7 @@ export const TurnFooter = memo(function TurnFooter(props: {
             <Button
               size="xs"
               className={styles.footAct}
-              disabled={retrying}
+              disabled={!canRetryOnline || retrying}
               onClick={() => {
                 if (retryingRef.current) return;
                 retryingRef.current = true;
@@ -237,24 +241,5 @@ export const TurnFooter = memo(function TurnFooter(props: {
     );
   }
 
-  const summaryText = finRate ? `${ago} · ${dur} · ${finRate}` : `${ago} · ${dur}`;
-  return (
-    <div className={styles.footWrap}>
-      <div className={styles.foot}>
-        <TurnTimingTrigger
-          summary={summaryText}
-          open={detailOpen}
-          title={fullTime(fin)}
-          onToggle={() => setDetailOpen((v) => !v)}
-        />
-        {modelText ? (
-          <span className={styles.footModel} title={modelText}>
-            {modelText}
-          </span>
-        ) : null}
-        {copy}
-      </div>
-      {detailOpen ? <TurnTiming turn={turn} modelLabel={modelText} /> : null}
-    </div>
-  );
+  return renderSummaryFooter(finRate ? `${ago} · ${dur} · ${finRate}` : `${ago} · ${dur}`);
 });

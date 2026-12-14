@@ -2,8 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./Icon";
-import { isComposing, isNativeImeEvent } from "./keys";
-import { MenuTitle, Popover } from "./overlays";
+import { isNativeImeEvent, useCompositionGuard } from "./keys";
+import { MenuTitle, Popover, suppressNextClick } from "./overlays";
 import styles from "./SearchableSelect.module.css";
 
 export interface SelectOption {
@@ -50,6 +50,11 @@ export function SearchableSelect(props: {
   const popRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const ime = useCompositionGuard();
+
+  useEffect(() => {
+    if (disabled) setOpen(false);
+  }, [disabled]);
 
   const allOptions = useMemo(() => groups.flatMap((g) => g.options), [groups]);
   const selectedOption = allOptions.find((o) => o.value === value) ?? null;
@@ -79,6 +84,7 @@ export function SearchableSelect(props: {
       if (!(target instanceof Node)) return;
       if (wrapRef.current?.contains(target) || popRef.current?.contains(target)) return;
       e.stopPropagation();
+      suppressNextClick(e.pointerType);
       setOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -114,7 +120,12 @@ export function SearchableSelect(props: {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (isComposing(e) || flatOptions.length === 0) return;
+    if (ime.shouldIgnoreKeyDown(e)) return;
+    if (e.key === "Tab") {
+      setOpen(false);
+      return;
+    }
+    if (flatOptions.length === 0) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       const next =
@@ -164,6 +175,8 @@ export function SearchableSelect(props: {
                   setQuery(e.target.value);
                   setActiveIdx(0);
                 }}
+                onCompositionStart={ime.onCompositionStart}
+                onCompositionEnd={ime.onCompositionEnd}
               />
               {query ? (
                 <>

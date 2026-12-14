@@ -76,6 +76,18 @@ export function mergeCollabTurn(prev: CollabTurn | undefined, next: CollabTurn):
     : merged;
 }
 
+/** 实时与快照统一：迟到的 running / waiting_approval 不能复活已收尾的同一轮。 */
+function withTurns(child: CollabChild, turns: CollabTurn[], snapshot = false): CollabChild {
+  let status = child.status;
+  if (!child.archived && turns.length) {
+    if (turns.some((t) => t.status === "running"))
+      status = status === "waiting_approval" ? status : "running";
+    else if (!snapshot || isStatusBusy(status))
+      status = turns.at(-1)?.status === "error" ? "error" : "idle";
+  }
+  return { ...child, status, turns };
+}
+
 /** 将快照与本地已有协作态单调合并，保留补取在途期间到达的实时新轮次与子会话。 */
 export function mergeCollabSnapshot(
   prevList: readonly CollabChild[] | undefined,
@@ -92,21 +104,7 @@ export function mergeCollabSnapshot(
       ...child.turns.map((t) => mergeCollabTurn(prevTurns.get(t.turn_id), t)),
       ...(prev?.turns.filter((t) => !incomingIds.has(t.turn_id)) ?? []),
     ]);
-    const active = !child.archived;
-    const running = turns.some((t) => t.status === "running");
-    // 轮次都已终态时，迟到快照里残留的 running 按实时事件的终态规则收成 idle / error。
-    const status = !active
-      ? child.status
-      : running
-        ? child.status === "waiting_approval"
-          ? "waiting_approval"
-          : "running"
-        : child.status === "running" && turns.length > 0
-          ? turns.at(-1)?.status === "error"
-            ? "error"
-            : "idle"
-          : child.status;
-    return { ...child, status, turns };
+    return withTurns(child, turns, true);
   });
   if (prevList) {
     for (const prev of prevList) {
@@ -114,6 +112,18 @@ export function mergeCollabSnapshot(
     }
   }
   return merged;
+}
+
+function sessionChild(s: Session, turns: CollabTurn[] = []): CollabChild {
+  return {
+    child_id: s.id,
+    title: s.title,
+    provider: s.provider,
+    model: s.model,
+    status: s.status,
+    archived: s.archived,
+    turns,
+  };
 }
 
 /** 收到 `collab_turn_updated` 时按父/子/轮次单调升级；未知子会话仅标脏等待有限补取。 */
@@ -140,15 +150,7 @@ export function applyCollabTurnUpdated(
         ? state
         : { ...state, collabDirty: { ...state.collabDirty, [parentId]: true as const } };
     }
-    child = {
-      child_id: s.id,
-      title: s.title,
-      provider: s.provider,
-      model: s.model,
-      status: s.status,
-      archived: s.archived,
-      turns: [],
-    };
+    child = sessionChild(s);
   }
   const tIdx = child.turns.findIndex((t) => t.turn_id === turnId);
   const prevTurn = tIdx === -1 ? undefined : child.turns[tIdx];
@@ -158,37 +160,17 @@ export function applyCollabTurnUpdated(
   const turns = sortTurns(
     tIdx === -1 ? [...child.turns, merged] : child.turns.map((t, i) => (i === tIdx ? merged : t)),
   );
-  const active = !child.archived;
-  const running = turns.some((t) => t.status === "running");
-  const status = !active
-    ? child.status
-    : running
-      ? child.status === "waiting_approval"
-        ? "waiting_approval"
-        : "running"
-      : turns.at(-1)?.status === "error"
-        ? "error"
-        : "idle";
-  const nextChild: CollabChild = { ...child, status, turns };
+  const nextChild = withTurns(child, turns);
   const base = list ?? [];
   const nextList =
     idx === -1 ? [...base, nextChild] : base.map((c, i) => (i === idx ? nextChild : c));
 
-  let collabTurnEvents = state.collabTurnEvents;
-  if (state.hubId) {
-    const key = collabTurnKey(state.hubId, parentId, childId, turnId);
-    const cached = collabTurnEvents[key];
-    const approvalShift = (child.status === "waiting_approval") !== (status === "waiting_approval");
-    if (
-      cached &&
-      (cached.loaded || cached.loading) &&
-      (prevTurn?.status !== merged.status ||
-        prevTurn?.end_seq !== merged.end_seq ||
-        (merged.status === "running" && approvalShift))
-    ) {
-      collabTurnEvents = { ...collabTurnEvents, [key]: staleTurnCache(cached) };
-    }
-  }
+  const collabTurnEvents = invalidateTurnChanges(
+    state.collabTurnEvents,
+    state.hubId,
+    child,
+    nextChild,
+  );
   return {
     collabs: { ...state.collabs, [parentId]: nextList },
     collabDirty: state.collabDirty,
@@ -200,26 +182,6 @@ function staleTurnCache(cached: CollabTurnEventsState): CollabTurnEventsState {
   return { ...cached, loaded: false, ...(cached.loading ? { stale: true } : {}) };
 }
 
-/** 作废仍在运行的轮次明细，让展开中的审批卡随下一次渲染重拉。 */
-function dropRunningTurnCache(
-  events: Record<string, CollabTurnEventsState>,
-  hubId: string | null,
-  parentId: string,
-  child: CollabChild,
-): Record<string, CollabTurnEventsState> {
-  if (!hubId) return events;
-  let next = events;
-  for (const turn of child.turns) {
-    if (turn.status !== "running") continue;
-    const key = collabTurnKey(hubId, parentId, child.child_id, turn.turn_id);
-    const cached = next[key];
-    if (!cached || (!cached.loaded && !cached.loading)) continue;
-    if (next === events) next = { ...events };
-    next[key] = staleTurnCache(cached);
-  }
-  return next;
-}
-
 export function dropRunningCollabDetails(
   collabs: Record<string, CollabChild[]>,
   events: Record<string, CollabTurnEventsState>,
@@ -227,14 +189,42 @@ export function dropRunningCollabDetails(
   childId: string,
 ): Record<string, CollabTurnEventsState> {
   let next = events;
-  for (const [parentId, list] of Object.entries(collabs)) {
+  for (const list of Object.values(collabs)) {
     const child = list.find((c) => c.child_id === childId);
-    if (child) next = dropRunningTurnCache(next, hubId, parentId, child);
+    if (child) next = invalidateTurnChanges(next, hubId, undefined, child);
   }
   return next;
 }
 
-/** 快照合并后，子项跨过待审批边界时作废其运行中轮次的明细缓存。 */
+/** 轮次终态、结束游标和待审批边界改变时，已加载和在途的过程页都要失效。 */
+function invalidateTurnChanges(
+  events: Record<string, CollabTurnEventsState>,
+  hubId: string | null,
+  prev: CollabChild | undefined,
+  child: CollabChild,
+) {
+  if (!hubId) return events;
+  const before = new Map(prev?.turns.map((t) => [t.turn_id, t]));
+  const shifted = (prev?.status === "waiting_approval") !== (child.status === "waiting_approval");
+  let next = events;
+  for (const turn of child.turns) {
+    if (!prev && turn.status !== "running") continue;
+    const old = before.get(turn.turn_id);
+    if (
+      old?.status === turn.status &&
+      old.end_seq === turn.end_seq &&
+      !(shifted && turn.status === "running")
+    )
+      continue;
+    const key = collabTurnKey(hubId, turn.parent_id, child.child_id, turn.turn_id);
+    const cached = events[key];
+    if (!cached || (!cached.loaded && !cached.loading)) continue;
+    if (next === events) next = { ...events };
+    next[key] = staleTurnCache(cached);
+  }
+  return next;
+}
+
 export function commitCollabSnapshot(
   hubId: string | null,
   prevList: readonly CollabChild[] | undefined,
@@ -243,20 +233,15 @@ export function commitCollabSnapshot(
 ): { collab: CollabChild[]; collabTurnEvents: Record<string, CollabTurnEventsState> } {
   const collab = mergeCollabSnapshot(prevList, incoming);
   if (!hubId || !prevList) return { collab, collabTurnEvents: events };
-  const prevStatus = new Map(prevList.map((c) => [c.child_id, c.status]));
+  const previous = new Map(prevList.map((c) => [c.child_id, c]));
   let collabTurnEvents = events;
-  for (const child of collab) {
-    const before = prevStatus.get(child.child_id);
-    if (
-      before === undefined ||
-      (before === "waiting_approval") === (child.status === "waiting_approval")
-    ) {
-      continue;
-    }
-    const parentId = child.turns[0]?.parent_id;
-    if (!parentId) continue;
-    collabTurnEvents = dropRunningTurnCache(collabTurnEvents, hubId, parentId, child);
-  }
+  for (const child of collab)
+    collabTurnEvents = invalidateTurnChanges(
+      collabTurnEvents,
+      hubId,
+      previous.get(child.child_id),
+      child,
+    );
   return { collab, collabTurnEvents };
 }
 
@@ -282,18 +267,7 @@ export function patchCollabOnSessionUpdated(
     return {
       collabs: {
         ...collabs,
-        [pid]: [
-          ...base,
-          {
-            child_id: session.id,
-            title: session.title,
-            provider: session.provider,
-            model: session.model,
-            status: session.status,
-            archived: session.archived,
-            turns: [],
-          },
-        ],
+        [pid]: [...base, sessionChild(session)],
       },
       collabTurnEvents,
     };
@@ -308,19 +282,12 @@ export function patchCollabOnSessionUpdated(
   ) {
     return same;
   }
-  const nextChild: CollabChild = {
-    ...cur,
-    title: session.title,
-    provider: session.provider,
-    model: session.model,
-    status: session.status,
-    archived: session.archived,
-  };
+  const nextChild = sessionChild(session, cur.turns);
   const crossed = (cur.status === "waiting_approval") !== (session.status === "waiting_approval");
   return {
     collabs: { ...collabs, [pid]: base.map((c, i) => (i === idx ? nextChild : c)) },
     collabTurnEvents: crossed
-      ? dropRunningTurnCache(collabTurnEvents, hubId, pid, nextChild)
+      ? invalidateTurnChanges(collabTurnEvents, hubId, undefined, nextChild)
       : collabTurnEvents,
   };
 }
@@ -384,19 +351,14 @@ export function partitionCollabChildren(children: readonly CollabChild[]): {
     if (isChildSettledAndHandled(child)) history.push({ child, index });
     else active.push({ child, index });
   });
-  active.sort((a, b) => {
-    const pDiff =
-      CHILD_STATE_PRIORITY[childState(a.child)] - CHILD_STATE_PRIORITY[childState(b.child)];
-    if (pDiff !== 0) return pDiff;
-    const tDiff = childLastActivityAt(b.child) - childLastActivityAt(a.child);
-    if (tDiff !== 0) return tDiff;
-    return b.index - a.index;
-  });
-  history.sort((a, b) => {
-    const tDiff = childLastActivityAt(b.child) - childLastActivityAt(a.child);
-    if (tDiff !== 0) return tDiff;
-    return b.index - a.index;
-  });
+  const recent = (a: (typeof active)[number], b: (typeof active)[number]) =>
+    childLastActivityAt(b.child) - childLastActivityAt(a.child) || b.index - a.index;
+  active.sort(
+    (a, b) =>
+      CHILD_STATE_PRIORITY[childState(a.child)] - CHILD_STATE_PRIORITY[childState(b.child)] ||
+      recent(a, b),
+  );
+  history.sort(recent);
   return {
     active: active.map((item) => item.child),
     history: history.map((item) => item.child),

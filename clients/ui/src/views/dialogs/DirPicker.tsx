@@ -20,6 +20,7 @@ export function DirPicker(props: {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
   const [listing, setListing] = useState<DirListing | null>(null);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
   const sessions = useMesh((s) => s.sessions);
@@ -45,13 +46,15 @@ export function DirPicker(props: {
 
   const enter = useCallback(
     async function load(path: string | null, initial = false): Promise<void> {
+      // 离线时不发起请求，也不清空当前已选目录以免打断用户草稿。
+      if (!connectedRef.current) return;
       lastPathRef.current = path;
       const reqId = ++reqIdRef.current;
       // 切换中、加载失败或退回主目录时，不能沿用上一次的项目。
       onChange(null);
       setFilter("");
       setError(null);
-      if (!connectedRef.current) return;
+      setLoading(true);
       try {
         const next = await listDirs(path);
         if (reqId !== reqIdRef.current) return;
@@ -63,6 +66,8 @@ export function DirPicker(props: {
         if (reqId !== reqIdRef.current) return;
         if (initial && path) return load(null);
         setError(errorText(err));
+      } finally {
+        if (reqId === reqIdRef.current) setLoading(false);
       }
     },
     [onChange],
@@ -80,6 +85,7 @@ export function DirPicker(props: {
       lastPathRef.current = props.initial;
       setListing(null);
       setError(null);
+      setLoading(false);
       if (connected) {
         void enter(props.initial, true);
       } else {
@@ -89,6 +95,7 @@ export function DirPicker(props: {
     }
     if (!connected) {
       reqIdRef.current += 1;
+      setLoading(false);
       return;
     }
     if (!listingRef.current || errorRef.current !== null) {
@@ -152,6 +159,8 @@ export function DirPicker(props: {
     });
   }, [listing?.entries, trimmedFilter, isJumpPath]);
 
+  const navDisabled = !connected || loading;
+
   return (
     <>
       {recent.length > 0 ? (
@@ -160,11 +169,12 @@ export function DirPicker(props: {
             <button
               key={dir}
               type="button"
+              disabled={navDisabled}
               title={dir}
               className={
                 selected === dir ? `${styles.recentChip} ${styles.recentChipOn}` : styles.recentChip
               }
-              onClick={() => enter(dir)}
+              onClick={() => void enter(dir)}
             >
               <Icon name="folder" size={13} />
               {baseName(dir)}
@@ -176,8 +186,8 @@ export function DirPicker(props: {
         <div className={styles.fsBar}>
           <IconButton
             title="上级"
-            disabled={!listing?.parent}
-            onClick={() => enter(listing?.parent ?? null)}
+            disabled={navDisabled || !listing?.parent}
+            onClick={() => void enter(listing?.parent ?? null)}
           >
             <Icon name="back" size={15} />
           </IconButton>
@@ -185,7 +195,7 @@ export function DirPicker(props: {
             {crumbs.map((c, i) => (
               <span key={c.path}>
                 {i > 0 ? <span className={styles.crumbSep}>/</span> : null}
-                <button type="button" onClick={() => enter(c.path)}>
+                <button type="button" disabled={navDisabled} onClick={() => void enter(c.path)}>
                   {c.label}
                 </button>
               </span>
@@ -199,18 +209,18 @@ export function DirPicker(props: {
           clearLabel="清空目录筛选"
           onChange={setFilter}
           onKeyDown={(e) => {
-            if (isComposing(e) || e.key !== "Enter") return;
+            if (isComposing(e) || e.key !== "Enter" || navDisabled) return;
             if (isJumpPath) {
               e.preventDefault();
-              enter(trimmedFilter);
+              void enter(trimmedFilter);
             } else if (visibleEntries.length === 1 && visibleEntries[0]) {
               e.preventDefault();
-              enter(visibleEntries[0].path);
+              void enter(visibleEntries[0].path);
             }
           }}
           trailing={
             isJumpPath ? (
-              <Button size="xs" onClick={() => enter(trimmedFilter)}>
+              <Button size="xs" disabled={navDisabled} onClick={() => void enter(trimmedFilter)}>
                 跳转
               </Button>
             ) : undefined
@@ -219,12 +229,14 @@ export function DirPicker(props: {
         <div className={styles.fsList}>
           {!connected && !listing ? (
             <div className={styles.fsEmpty}>正在连接 Hub，连接后自动加载目录…</div>
+          ) : loading && !listing ? (
+            <div className={styles.fsEmpty}>正在读取目录…</div>
           ) : error ? (
             <div className={styles.fsError} role="alert">
-              <span>{error}</span>
+              <span>{listing ? `${error}（当前仍显示上一目录）` : error}</span>
               <Button
                 size="xs"
-                disabled={!connected}
+                disabled={navDisabled}
                 onClick={() =>
                   void enter(lastPathRef.current, lastPathRef.current === props.initial)
                 }
@@ -233,17 +245,18 @@ export function DirPicker(props: {
               </Button>
             </div>
           ) : null}
-          {listing && listing.entries.length === 0 ? (
+          {!loading && listing && listing.entries.length === 0 ? (
             <div className={styles.fsEmpty}>无子目录</div>
-          ) : listing && visibleEntries.length === 0 ? (
+          ) : !loading && listing && visibleEntries.length === 0 ? (
             <div className={styles.fsEmpty}>没有匹配的子目录</div>
           ) : null}
           {visibleEntries.map((e) => (
             <button
               key={e.path}
               type="button"
+              disabled={navDisabled}
               className={styles.fsRow}
-              onClick={() => enter(e.path)}
+              onClick={() => void enter(e.path)}
             >
               <Icon name="folder" size={15} className={styles.muted} />
               <span>{e.name}</span>
@@ -261,11 +274,13 @@ export function DirPicker(props: {
             <span title={listing?.selection_error}>
               {!connected && !listing
                 ? "等待连接 Hub…"
-                : listing?.selection_error
-                  ? "此目录只能浏览，请选择其他目录"
-                  : listing || error
-                    ? "请选择项目目录，或选择「无项目」"
-                    : "读取中…"}
+                : loading
+                  ? "读取中…"
+                  : listing?.selection_error
+                    ? "此目录只能浏览，请选择其他目录"
+                    : listing || error
+                      ? "请选择项目目录，或选择「无项目」"
+                      : "读取中…"}
             </span>
           )}
         </div>

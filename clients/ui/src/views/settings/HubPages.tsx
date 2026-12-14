@@ -1,6 +1,6 @@
 // 「Hub」设置：Hub 服务、Link 管理、网络与中继。
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { QrCode } from "../../components/QrCode";
@@ -13,19 +13,17 @@ import {
   Tag,
   TextInput,
 } from "../../components/controls";
-import { Dialog } from "../../components/overlays";
+import { useCompositionGuard } from "../../components/keys";
 import * as conn from "../../state/connection";
-import { reportError } from "../../state/errors";
-import { formatBytes, relAgo } from "../../state/format";
-import { readServerLog } from "../../state/workspace";
+import { relAgo } from "../../state/format";
 import * as hubActions from "../../state/hubActions";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
-import { useConfirmAction, useModalBack, useNow } from "../hooks";
-import { FilterInput, filterLogLines } from "../workspace/FilterInput";
+import { useConfirmAction, useNow } from "../hooks";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import { ProcessCard } from "./ProcessCard";
+import { ServerLogModal } from "./ServerLogModal";
 import styles from "./Settings.module.css";
 
 /** 与设置回写一致：去掉查询口令并收掉末尾斜杠，供保存成功后回填草稿。 */
@@ -190,120 +188,6 @@ export function HubServicePage() {
   );
 }
 
-function ServerLogModal(props: {
-  logPath: string | null;
-  canOpenLocal: boolean;
-  onClose: () => void;
-}) {
-  const hubId = useMesh((s) => s.hubId);
-  const online = useMesh((s) => s.connection.state === "connected");
-  const [loading, setLoading] = useState(false);
-  const [content, setContent] = useState("");
-  const [truncated, setTruncated] = useState(false);
-  const [sizeBytes, setSizeBytes] = useState(0);
-  const [filter, setFilter] = useState("");
-  const preRef = useRef<HTMLPreElement>(null);
-  const mountedRef = useRef(true);
-  const reqSeqRef = useRef(0);
-  const initialHubRef = useRef(hubId);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      reqSeqRef.current += 1;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (hubId !== initialHubRef.current || !online) {
-      props.onClose();
-    }
-  }, [hubId, online, props.onClose]);
-
-  const load = useCallback(async () => {
-    const epoch = conn.currentHubEpoch();
-    const seq = (reqSeqRef.current += 1);
-    setLoading(true);
-    try {
-      const res = await readServerLog(500);
-      if (!mountedRef.current || !conn.isHubEpoch(epoch) || reqSeqRef.current !== seq) return;
-      setContent(res.content);
-      setTruncated(res.truncated);
-      setSizeBytes(res.size_bytes);
-      requestAnimationFrame(() => {
-        if (mountedRef.current && preRef.current) {
-          preRef.current.scrollTop = preRef.current.scrollHeight;
-        }
-      });
-    } catch (err) {
-      if (mountedRef.current && conn.isHubEpoch(epoch) && reqSeqRef.current === seq) {
-        reportError(err);
-      }
-    } finally {
-      if (mountedRef.current && conn.isHubEpoch(epoch) && reqSeqRef.current === seq) {
-        setLoading(false);
-      }
-    }
-  }, []);
-
-  useModalBack(props.onClose);
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const filterResult = useMemo(() => filterLogLines(content, filter), [content, filter]);
-
-  const displayContent =
-    loading && !content
-      ? "正在读取日志…"
-      : !content
-        ? "暂无日志"
-        : filterResult.active && filterResult.matched === 0
-          ? "无匹配日志行"
-          : filterResult.text;
-
-  return (
-    <Dialog title="Hub 服务日志" onClose={props.onClose}>
-      <div className={styles.logBar}>
-        <span className={styles.logMeta}>
-          {formatBytes(sizeBytes)}
-          {truncated ? " · 仅显示末尾 500 行" : ""}
-          {filterResult.active ? ` · 匹配 ${filterResult.matched} / ${filterResult.total} 行` : ""}
-        </span>
-        <div className={styles.logActs}>
-          <Button size="xs" disabled={loading} onClick={() => void load()}>
-            {loading ? "读取中…" : "刷新"}
-          </Button>
-          <Button
-            size="xs"
-            disabled={!filterResult.text}
-            onClick={() => copyText(filterResult.text, "已复制日志")}
-          >
-            复制
-          </Button>
-          {props.canOpenLocal && props.logPath ? (
-            <Button size="xs" onClick={() => conn.openLocalPath(props.logPath!)}>
-              {conn.capabilities().platform === "macos" ? "访达显示" : "打开目录"}
-            </Button>
-          ) : null}
-        </div>
-      </div>
-      <FilterInput
-        className={styles.logFilter}
-        value={filter}
-        placeholder="筛选日志…"
-        ariaLabel="筛选 Hub 服务日志"
-        clearLabel="清空筛选"
-        onChange={setFilter}
-      />
-      <pre ref={preRef} className={styles.logPre}>
-        {displayContent}
-      </pre>
-    </Dialog>
-  );
-}
-
 export function LinksPage() {
   const hubId = useMesh((s) => s.hubId);
   const links = useMesh((s) => s.links);
@@ -311,29 +195,53 @@ export function LinksPage() {
   const online = useMesh((s) => s.connection.state === "connected");
   const [pair, setPair] = useState<{ code: string; expiresAt: number } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const busyKeyRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const wasOnlineRef = useRef(online);
+  const linksLenRef = useRef(links.length);
+  linksLenRef.current = links.length;
   const { armed, trigger, disarm } = useConfirmAction();
   const now = useNow(pair ? 1000 : links.length > 0 ? 30_000 : null);
   const left = pair ? Math.max(0, Math.round((pair.expiresAt - now) / 1000)) : 0;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (pair && left === 0) setPair(null);
   }, [pair, left]);
 
   useEffect(() => {
+    busyKeyRef.current = null;
     setPair(null);
     setBusyKey(null);
     disarm();
   }, [hubId, online, disarm]);
 
+  // 仅在列表尚未同步或刚从离线恢复时补拉，避免直达已同步的 LinksPage 重复发送 list_links。
+  useEffect(() => {
+    const reconnected = !wasOnlineRef.current && online;
+    wasOnlineRef.current = online;
+    if (online && currentLink && (reconnected || linksLenRef.current === 0)) {
+      void hubActions.refreshLinks();
+    }
+  }, [online, currentLink?.id]);
+
   const run = async <T,>(key: string, task: () => Promise<T>, onDone?: (res: T) => void) => {
-    if (busyKey || !online) return;
+    if (busyKeyRef.current || !online) return;
     const epoch = conn.currentHubEpoch();
+    busyKeyRef.current = key;
     setBusyKey(key);
     try {
       const res = await task();
-      if (conn.isHubEpoch(epoch)) onDone?.(res);
+      if (mountedRef.current && conn.isHubEpoch(epoch)) onDone?.(res);
     } finally {
-      if (conn.isHubEpoch(epoch)) setBusyKey(null);
+      if (busyKeyRef.current === key) busyKeyRef.current = null;
+      if (mountedRef.current && conn.isHubEpoch(epoch)) setBusyKey(null);
     }
   };
 
@@ -427,9 +335,11 @@ export function NetworkPage() {
   const savedRelay = online ? (relayUrl ?? "") : (current?.relayUrl ?? "");
   const [draftRelay, setDraftRelay] = useState(savedRelay);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const mountedRef = useRef(true);
   const saveSeqRef = useRef(0);
   const savedRelayRef = useRef(savedRelay);
+  const ime = useCompositionGuard();
   savedRelayRef.current = savedRelay;
 
   useEffect(() => {
@@ -442,19 +352,22 @@ export function NetworkPage() {
   // 只在切换 Hub 时重置草稿。连接抖动与远端回写不覆盖未保存内容，也不作废在途保存序号。
   useEffect(() => {
     saveSeqRef.current += 1;
+    savingRef.current = false;
+    ime.reset();
     setDraftRelay(savedRelayRef.current);
     setSaving(false);
-  }, [hubId]);
+  }, [hubId, ime.reset]);
 
   const dirty = draftRelay.trim() !== savedRelay;
 
   const saveRelay = async () => {
-    if (!dirty || saving) return;
+    if (!dirty || savingRef.current) return;
     const next = draftRelay.trim();
     const normalized = normalizeRelayDraft(next);
     const epoch = conn.currentHubEpoch();
     const targetHubId = hubId;
     const seq = (saveSeqRef.current += 1);
+    savingRef.current = true;
     setSaving(true);
     try {
       if (online) {
@@ -463,8 +376,9 @@ export function NetworkPage() {
           setDraftRelay(normalized);
         }
       } else {
-        await hubActions.setHubNetwork({ relayUrl: next });
+        const ok = Boolean(await hubActions.setHubNetwork({ relayUrl: next }));
         if (
+          ok &&
           mountedRef.current &&
           useMesh.getState().hubId === targetHubId &&
           saveSeqRef.current === seq
@@ -473,7 +387,10 @@ export function NetworkPage() {
         }
       }
     } finally {
-      if (mountedRef.current && saveSeqRef.current === seq) setSaving(false);
+      if (saveSeqRef.current === seq) {
+        savingRef.current = false;
+        if (mountedRef.current) setSaving(false);
+      }
     }
   };
 
@@ -518,6 +435,15 @@ export function NetworkPage() {
                 disabled={saving}
                 value={draftRelay}
                 onChange={(e) => setDraftRelay(e.target.value)}
+                onCompositionStart={ime.onCompositionStart}
+                onCompositionEnd={ime.onCompositionEnd}
+                onKeyDown={(e) => {
+                  if (ime.shouldIgnoreKeyDown(e)) return;
+                  if (e.key === "Enter" && dirty && !saving) {
+                    e.preventDefault();
+                    void saveRelay();
+                  }
+                }}
                 placeholder="wss://relay.example.com"
               />
               <Button

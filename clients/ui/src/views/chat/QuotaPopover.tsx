@@ -1,15 +1,14 @@
 // 官方额度区块：内嵌于会话信息弹层，当前厂商置顶，其余已登录厂商紧凑展示。
 
-import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { QuotaBuckets } from "../../components/QuotaBuckets";
 import { Button, Tag } from "../../components/controls";
 import { formatResetIn, VENDOR_NAME } from "../../state/format";
-import { refreshQuotas } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
 import type { ProviderKind, ProviderQuota, QuotaBucket } from "../../state/types";
 import { openSettings } from "../../state/ui";
 import { useNow } from "../hooks";
+import { useQuotaLoader } from "./useQuotaLoader";
 import styles from "./QuotaPopover.module.css";
 
 export interface SessionQuotaSummary {
@@ -119,33 +118,8 @@ export function QuotaPopover(props: {
   onClose?: () => void;
 }) {
   const quotas = useMesh((s) => s.quotas);
-  const online = useMesh((s) => s.connection.state === "connected");
-  const [loading, setLoading] = useState(false);
-  const reqSeqRef = useRef(0);
+  const { online, loading, reload } = useQuotaLoader({ onlyWhenEmpty: true });
   const now = useNow(30_000);
-
-  const reload = useCallback(async () => {
-    if (useMesh.getState().connection.state !== "connected") return;
-    const seq = (reqSeqRef.current += 1);
-    setLoading(true);
-    try {
-      await refreshQuotas();
-    } finally {
-      if (reqSeqRef.current === seq) setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!online) {
-      reqSeqRef.current += 1;
-      setLoading(false);
-      return;
-    }
-    if (useMesh.getState().quotas.length === 0) void reload();
-    return () => {
-      reqSeqRef.current += 1;
-    };
-  }, [online, reload]);
 
   const raw = quotas.filter((q) => q.provider !== "mock" || quotas.length === 1);
   // 优先展示当前会话厂商与其余已登录厂商；全部未登录时回退原始列表。

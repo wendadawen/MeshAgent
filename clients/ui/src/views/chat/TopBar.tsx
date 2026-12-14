@@ -1,11 +1,12 @@
 // 对话顶栏：返回 / 展开侧栏、可改名标题、路径、单一上下文与额度入口胶囊、搜索与工作区开关。
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { IconButton, ProgressBar } from "../../components/controls";
 import { Popover } from "../../components/overlays";
 import { rename } from "../../state/actions";
+import { registerBackHandler } from "../../state/back";
 import { formatResetIn, limit, tailPath, titleOf, tokens, VENDOR_NAME } from "../../state/format";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
@@ -37,11 +38,21 @@ export function TopBar(props: {
 }) {
   const { session } = props;
   const [infoOpen, setInfoOpen] = useState(false);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [cancelTitleTick, setCancelTitleTick] = useState(0);
   const infoRef = useRef<HTMLDivElement>(null);
   const panelOpen = useMesh((s) => s.panels[session.id]?.open ?? false);
   const quotas = useMesh((s) => s.quotas);
   const closeInfo = useCallback(() => setInfoOpen(false), []);
   useDismiss(infoRef, infoOpen, closeInfo);
+
+  useEffect(() => {
+    if (!editingTitle) return;
+    return registerBackHandler(() => {
+      setCancelTitleTick((n) => n + 1);
+      return true;
+    });
+  }, [editingTitle]);
   const now = useNow(60_000);
   const ctx = contextText(session);
   const pct = contextPercent(session);
@@ -81,6 +92,8 @@ export function TopBar(props: {
           onCommit={(next) => void rename(session.id, next)}
           className={styles.title}
           inputClassName={styles.titleInput}
+          cancelTick={cancelTitleTick}
+          onEditingChange={setEditingTitle}
         />
         {session.cwd ? (
           <button

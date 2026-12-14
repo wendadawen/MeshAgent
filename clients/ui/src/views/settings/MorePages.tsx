@@ -20,9 +20,12 @@ import {
   type UpdateMirrorMode,
 } from "../../state/updater";
 import { useConfirmAction } from "../hooks";
+import { formatShellArgs, parseEnvLines, parseShellArgs } from "./mcpArgs";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import moreStyles from "./MorePages.module.css";
 import styles from "./Settings.module.css";
+
+export { formatShellArgs, parseEnvLines, parseShellArgs };
 
 const MIRROR_MODES: { value: UpdateMirrorMode; label: string }[] = [
   { value: "auto", label: "自动" },
@@ -31,95 +34,6 @@ const MIRROR_MODES: { value: UpdateMirrorMode; label: string }[] = [
 ];
 
 const MCP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-/** 与服务端 FORBIDDEN_ENV_KEYS 一致，提交前拦截动态链接器注入。 */
-const FORBIDDEN_MCP_ENV = new Set([
-  "LD_PRELOAD",
-  "LD_LIBRARY_PATH",
-  "LD_AUDIT",
-  "DYLD_INSERT_LIBRARIES",
-  "DYLD_LIBRARY_PATH",
-  "DYLD_FRAMEWORK_PATH",
-  "DYLD_FORCE_FLAT_NAMESPACE",
-]);
-
-/** 支持单双引号与反斜杠转义的参数解析；双引号内仅转义 `\"` 与 `\\`（与 `formatShellArgs` 对称），不破坏 Windows 路径与正则。 */
-export function parseShellArgs(raw: string): { args: string[]; error: string | null } {
-  const args: string[] = [];
-  let cur = "";
-  let inToken = false;
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i];
-    if (ch === undefined) break;
-    if (quote) {
-      const next = raw[i + 1];
-      if (ch === "\\" && quote === '"' && (next === '"' || next === "\\")) {
-        cur += next;
-        i += 1;
-      } else if (ch === quote) {
-        quote = null;
-      } else {
-        cur += ch;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      inToken = true;
-    } else if (ch === "\\" && i + 1 < raw.length) {
-      cur += raw[i + 1];
-      i += 1;
-      inToken = true;
-    } else if (/\s/.test(ch)) {
-      if (inToken) {
-        args.push(cur);
-        cur = "";
-        inToken = false;
-      }
-    } else {
-      cur += ch;
-      inToken = true;
-    }
-  }
-  if (quote) return { args: [], error: "参数存在未闭合的引号" };
-  if (inToken) args.push(cur);
-  return { args, error: null };
-}
-
-export function formatShellArgs(args: string[]): string {
-  return args
-    .map((arg) =>
-      /[\s"'\\]/.test(arg) || arg === "" ? `"${arg.replace(/([\\"])/g, "\\$1")}"` : arg,
-    )
-    .join(" ");
-}
-
-export function parseEnvLines(raw: string): { entries: [string, string][]; error: string | null } {
-  const entries: [string, string][] = [];
-  const lines = raw.split("\n");
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const line = lines[idx] ?? "";
-    if (!line.trim()) continue;
-    const eq = line.indexOf("=");
-    if (eq <= 0) {
-      return { entries: [], error: `第 ${idx + 1} 行环境变量格式错误，请使用 KEY=VALUE` };
-    }
-    const k = line.slice(0, eq).trim();
-    const v = line.slice(eq + 1);
-    if (!ENV_KEY_RE.test(k)) {
-      return { entries: [], error: `第 ${idx + 1} 行环境变量名「${k}」无效` };
-    }
-    if (FORBIDDEN_MCP_ENV.has(k.toUpperCase())) {
-      return {
-        entries: [],
-        error: `第 ${idx + 1} 行不允许配置受限环境变量「${k}」`,
-      };
-    }
-    entries.push([k, v]);
-  }
-  return { entries, error: null };
-}
 
 export function McpPage() {
   const hubId = useMesh((s) => s.hubId);
@@ -136,6 +50,9 @@ export function McpPage() {
   const [overwriteArmed, setOverwriteArmed] = useState<string | null>(null);
   const [expandedNames, setExpandedNames] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
+  const [deletingName, setDeletingName] = useState<string | null>(null);
+  const savingRef = useRef(false);
+  const deletingRef = useRef(false);
   const mountedRef = useRef(true);
   const { armed: delArmed, trigger: triggerDel, disarm: disarmDel } = useConfirmAction();
 
@@ -147,6 +64,8 @@ export function McpPage() {
   }, []);
 
   useEffect(() => {
+    savingRef.current = false;
+    deletingRef.current = false;
     setEditingName(null);
     setName("");
     setCommand("");
@@ -156,6 +75,7 @@ export function McpPage() {
     setOverwriteArmed(null);
     setExpandedNames([]);
     setSaving(false);
+    setDeletingName(null);
     disarmDel();
     if (connected) {
       void loadExternalMcps();
@@ -170,6 +90,8 @@ export function McpPage() {
     );
   }
 
+  const formLocked = saving || deletingName !== null;
+
   const toggleExpand = (serverName: string) => {
     setExpandedNames((cur) =>
       cur.includes(serverName) ? cur.filter((n) => n !== serverName) : [...cur, serverName],
@@ -177,7 +99,7 @@ export function McpPage() {
   };
 
   const editServer = (server: ExternalMcpServer) => {
-    if (saving) return;
+    if (formLocked) return;
     setEditingName(server.name);
     setName(server.name);
     setCommand(server.command);
@@ -197,8 +119,35 @@ export function McpPage() {
     setOverwriteArmed(null);
   };
 
+  const removeServer = async (serverName: string) => {
+    if (savingRef.current || deletingRef.current) return;
+    const epoch = conn.currentHubEpoch();
+    deletingRef.current = true;
+    setDeletingName(serverName);
+    try {
+      const ok = await deleteExternalMcp(serverName);
+      if (ok && mountedRef.current && conn.isHubEpoch(epoch)) {
+        setEditingName((cur) => {
+          if (cur === serverName) {
+            setName("");
+            setCommand("");
+            setArgsText("");
+            setEnvText("");
+            setFormError(null);
+            setOverwriteArmed(null);
+            return null;
+          }
+          return cur;
+        });
+      }
+    } finally {
+      deletingRef.current = false;
+      if (mountedRef.current && conn.isHubEpoch(epoch)) setDeletingName(null);
+    }
+  };
+
   const submit = async () => {
-    if (saving) return;
+    if (savingRef.current || deletingRef.current) return;
     const cleanName = name.trim();
     const cleanCmd = command.trim();
     if (!cleanName || !cleanCmd) return;
@@ -233,6 +182,7 @@ export function McpPage() {
     setFormError(null);
     setOverwriteArmed(null);
     const epoch = conn.currentHubEpoch();
+    savingRef.current = true;
     setSaving(true);
     try {
       const ok = await saveExternalMcp({
@@ -243,6 +193,7 @@ export function McpPage() {
       });
       if (mountedRef.current && conn.isHubEpoch(epoch) && ok) resetForm();
     } finally {
+      savingRef.current = false;
       if (mountedRef.current && conn.isHubEpoch(epoch)) setSaving(false);
     }
   };
@@ -272,6 +223,7 @@ export function McpPage() {
           servers.map((server) => {
             const expanded = expandedNames.includes(server.name);
             const fullCmd = `${server.command}${server.args.length > 0 ? ` ${formatShellArgs(server.args)}` : ""}`;
+            const deleting = deletingName === server.name;
             return (
               <div key={server.name} className={moreStyles.mcpItem}>
                 <div className={styles.row}>
@@ -287,18 +239,16 @@ export function McpPage() {
                       <small>stdio</small>
                     </span>
                   </button>
-                  <Button size="xs" disabled={saving} onClick={() => editServer(server)}>
+                  <Button size="xs" disabled={formLocked} onClick={() => editServer(server)}>
                     编辑
                   </Button>
                   <Button
                     size="xs"
-                    disabled={saving}
+                    disabled={formLocked}
                     variant={delArmed === server.name ? "danger" : undefined}
-                    onClick={() =>
-                      triggerDel(server.name, () => void deleteExternalMcp(server.name))
-                    }
+                    onClick={() => triggerDel(server.name, () => removeServer(server.name))}
                   >
-                    {delArmed === server.name ? "确认删除" : "删除"}
+                    {deleting ? "删除中…" : delArmed === server.name ? "确认删除" : "删除"}
                   </Button>
                 </div>
                 {expanded ? (
@@ -322,7 +272,7 @@ export function McpPage() {
         <div className={styles.row}>
           <TextInput
             placeholder="名称"
-            disabled={saving}
+            disabled={formLocked}
             className={moreStyles.shortInput}
             value={name}
             onChange={(e) => {
@@ -333,7 +283,7 @@ export function McpPage() {
           />
           <TextInput
             grow
-            disabled={saving}
+            disabled={formLocked}
             placeholder="命令"
             value={command}
             onChange={(e) => {
@@ -345,7 +295,7 @@ export function McpPage() {
         <div className={styles.row}>
           <TextInput
             grow
-            disabled={saving}
+            disabled={formLocked}
             placeholder="参数"
             value={argsText}
             onChange={(e) => {
@@ -358,7 +308,7 @@ export function McpPage() {
           <textarea
             className={moreStyles.mcpEnv}
             rows={2}
-            disabled={saving}
+            disabled={formLocked}
             placeholder="每行一条 KEY=VALUE"
             value={envText}
             onChange={(e) => {
@@ -375,14 +325,14 @@ export function McpPage() {
         <div className={styles.row}>
           <span className={styles.spacer} />
           {name || command || editingName ? (
-            <Button size="sm" disabled={saving} onClick={resetForm}>
+            <Button size="sm" disabled={formLocked} onClick={resetForm}>
               {editingName ? "取消编辑" : "清空"}
             </Button>
           ) : null}
           <Button
             size="sm"
             variant="primary"
-            disabled={saving || !name.trim() || !command.trim()}
+            disabled={formLocked || !name.trim() || !command.trim()}
             onClick={() => void submit()}
           >
             {saving ? "保存中…" : overwriteArmed ? "确认覆盖" : "保存"}
@@ -399,10 +349,23 @@ export function AboutPage() {
   const update = useUpdater((s) => s.state);
   const config = useUpdater((s) => s.config);
   const [customUrl, setCustomUrl] = useState(config.customUrl);
+  const [savingMirror, setSavingMirror] = useState(false);
+  const [startingUpdate, setStartingUpdate] = useState(false);
+  const savingMirrorRef = useRef(false);
+  const startingUpdateRef = useRef(false);
+  const savedCustomUrlRef = useRef(config.customUrl);
+  savedCustomUrlRef.current = config.customUrl;
 
   useEffect(() => {
-    setCustomUrl(config.customUrl);
-  }, [config.customUrl]);
+    setCustomUrl(savedCustomUrlRef.current);
+  }, [config.mode]);
+
+  useEffect(() => {
+    if (update.status !== "available") {
+      startingUpdateRef.current = false;
+      setStartingUpdate(false);
+    }
+  }, [update.status]);
 
   const appVer = update.current
     ? `v${update.current}`
@@ -433,10 +396,21 @@ export function AboutPage() {
     update.status === "checking" ||
     update.status === "downloading" ||
     update.status === "installing";
+  const dirtyCustomUrl = customUrl.trim() !== config.customUrl;
   const mirrorHint =
     config.builtinMirrors.length > 0
       ? `安装包校验签名，镜像不通自动回落直连。内置镜像：${config.builtinMirrors.join("、")}`
       : "安装包校验签名，镜像不通自动回落直连。";
+
+  const saveMirror = (patch: Parameters<typeof saveUpdateConfig>[0]) => {
+    if (savingMirrorRef.current) return;
+    savingMirrorRef.current = true;
+    setSavingMirror(true);
+    void saveUpdateConfig(patch).finally(() => {
+      savingMirrorRef.current = false;
+      setSavingMirror(false);
+    });
+  };
 
   return (
     <>
@@ -445,8 +419,21 @@ export function AboutPage() {
         <Row label="MeshAgent" sub={statusText} mono={update.status === "idle"}>
           {supported ? (
             update.status === "available" ? (
-              <Button size="sm" variant="primary" onClick={() => void installUpdate()}>
-                立即更新
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={startingUpdate}
+                onClick={() => {
+                  if (startingUpdateRef.current) return;
+                  startingUpdateRef.current = true;
+                  setStartingUpdate(true);
+                  void installUpdate().finally(() => {
+                    startingUpdateRef.current = false;
+                    setStartingUpdate(false);
+                  });
+                }}
+              >
+                {startingUpdate ? "准备中…" : "立即更新"}
               </Button>
             ) : (
               <Button size="sm" disabled={busy} onClick={() => void checkForUpdates()}>
@@ -462,7 +449,7 @@ export function AboutPage() {
             <Switch
               on={config.autoCheck}
               label="启动时自动检查更新"
-              onChange={(autoCheck) => void saveUpdateConfig({ autoCheck })}
+              onChange={(autoCheck) => saveMirror({ autoCheck })}
             />
           </Row>
         ) : null}
@@ -474,14 +461,16 @@ export function AboutPage() {
             <Row label="更新源" hint={mirrorHint}>
               <Select
                 value={config.mode}
+                disabled={busy || savingMirror}
                 groups={[{ options: MIRROR_MODES }]}
-                onChange={(v) => void saveUpdateConfig({ mode: v as UpdateMirrorMode })}
+                onChange={(v) => saveMirror({ mode: v as UpdateMirrorMode })}
               />
             </Row>
             {config.mode === "custom" ? (
               <div className={styles.row}>
                 <TextInput
                   grow
+                  disabled={busy || savingMirror}
                   value={customUrl}
                   onChange={(e) => setCustomUrl(e.target.value)}
                   placeholder="https://你的加速镜像域名/"
@@ -489,9 +478,10 @@ export function AboutPage() {
                 <Button
                   size="sm"
                   variant="primary"
-                  onClick={() => void saveUpdateConfig({ mode: "custom", customUrl })}
+                  disabled={busy || savingMirror || !dirtyCustomUrl}
+                  onClick={() => saveMirror({ mode: "custom", customUrl: customUrl.trim() })}
                 >
-                  保存
+                  {savingMirror ? "保存中…" : "保存"}
                 </Button>
               </div>
             ) : null}

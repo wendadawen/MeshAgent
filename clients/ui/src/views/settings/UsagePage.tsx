@@ -1,13 +1,12 @@
 // 官方额度页面：仅展示各厂商官方实时额度（剩余百分比、官方余额、重置倒计时与不可用状态）。
 
-import { useCallback, useEffect, useRef, useState } from "react";
 import { VendorMark } from "../../components/Icon";
 import { QuotaBuckets } from "../../components/QuotaBuckets";
 import { Button, Tag } from "../../components/controls";
 import { formatResetIn, VENDOR_NAME } from "../../state/format";
-import { refreshQuotas } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
 import type { ProviderQuota } from "../../state/types";
+import { useQuotaLoader } from "../chat/useQuotaLoader";
 import { useNow } from "../hooks";
 import { Card, EmptyRow, Group, Value } from "./parts";
 import styles from "./UsagePage.module.css";
@@ -20,33 +19,8 @@ function emptyHint(q: ProviderQuota): string {
 
 export function UsagePage() {
   const quotas = useMesh((s) => s.quotas);
-  const online = useMesh((s) => s.connection.state === "connected");
-  const [loading, setLoading] = useState(false);
-  const reqSeqRef = useRef(0);
+  const { online, loading, reload } = useQuotaLoader({ onlyWhenEmpty: false });
   const now = useNow(30_000);
-
-  const reload = useCallback(async () => {
-    if (useMesh.getState().connection.state !== "connected") return;
-    const seq = (reqSeqRef.current += 1);
-    setLoading(true);
-    try {
-      await refreshQuotas();
-    } finally {
-      if (reqSeqRef.current === seq) setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (online) {
-      void reload();
-    } else {
-      reqSeqRef.current += 1;
-      setLoading(false);
-    }
-    return () => {
-      reqSeqRef.current += 1;
-    };
-  }, [online, reload]);
 
   const list = quotas.filter((q) => q.provider !== "mock" || quotas.length === 1);
 

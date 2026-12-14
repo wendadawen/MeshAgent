@@ -10,7 +10,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
-import { isNativeImeEvent } from "../components/keys";
+import { registerEscapeHandler, suppressNextClick } from "../components/overlays";
 import { registerBackHandler } from "../state/back";
 
 export const clamp = (value: number, min: number, max: number) =>
@@ -142,46 +142,98 @@ export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, on
       if (!target) return;
       if (ref.current?.contains(target)) return;
       if (target instanceof Element && target.closest("[data-mesh-popover]")) return;
-      onClose();
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || isNativeImeEvent(e)) return;
-      e.preventDefault();
-      e.stopPropagation();
+      suppressNextClick(e.pointerType);
       onClose();
     };
     openMenus.add(onClose);
+    const offEscape = registerEscapeHandler(() => {
+      onClose();
+      return true;
+    });
     const offBack = registerBackHandler(() => {
       onClose();
       return true;
     });
     document.addEventListener("pointerdown", onDown);
-    window.addEventListener("keydown", onKey);
     return () => {
       openMenus.delete(onClose);
+      offEscape();
       offBack();
       document.removeEventListener("pointerdown", onDown);
-      window.removeEventListener("keydown", onKey);
     };
   }, [ref, open, onClose]);
 }
 
-/** 流式回复时按帧平滑追赶新增文本；挂载时直接展示已有内容，避免切入活跃会话从 0 重播卡顿。 */
+function avoidSplitSurrogate(text: string, index: number): number {
+  if (index <= 0 || index >= text.length) return index;
+  const code = text.charCodeAt(index - 1);
+  // 停在高代理项上时顺延一位，避免切碎 Emoji 代理对闪出替换符。
+  return code >= 0xd800 && code <= 0xdbff ? index + 1 : index;
+}
+
+/** 流式回复时按帧平滑追赶新增文本；挂载时直接展示已有内容，持续流式批次下不取消在途 rAF。 */
 export function useSmoothText(target: string, live: boolean): string {
   const [shown, setShown] = useState(() => target.length);
+  const shownRef = useRef(shown);
+  const targetRef = useRef(target);
+  const rafRef = useRef<number | null>(null);
+  targetRef.current = target;
+  shownRef.current = shown;
+
   useEffect(() => {
-    if (!live || shown === target.length) return;
-    if (shown > target.length) {
+    if (!live) {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      if (shownRef.current !== target.length) {
+        shownRef.current = target.length;
+        setShown(target.length);
+      }
+      return;
+    }
+    if (shownRef.current > target.length) {
+      shownRef.current = target.length;
       setShown(target.length);
       return;
     }
-    const id = window.requestAnimationFrame(() => {
-      const backlog = target.length - shown;
-      setShown(Math.min(target.length, shown + Math.max(4, Math.ceil(backlog / 6))));
-    });
-    return () => window.cancelAnimationFrame(id);
-  }, [target, shown, live]);
-  return live && shown < target.length ? target.slice(0, shown) : target;
+    if (shownRef.current === target.length || rafRef.current !== null) return;
+    const step = () => {
+      rafRef.current = null;
+      const latest = targetRef.current;
+      const cur = shownRef.current;
+      if (cur >= latest.length) {
+        if (cur !== latest.length) {
+          shownRef.current = latest.length;
+          setShown(latest.length);
+        }
+        return;
+      }
+      const backlog = latest.length - cur;
+      const nextRaw = Math.min(latest.length, cur + Math.max(4, Math.ceil(backlog / 6)));
+      const next = avoidSplitSurrogate(latest, nextRaw);
+      shownRef.current = next;
+      setShown(next);
+      if (next < targetRef.current.length) {
+        rafRef.current = window.requestAnimationFrame(step);
+      }
+    };
+    rafRef.current = window.requestAnimationFrame(step);
+  }, [target, live]);
+
+  useEffect(
+    () => () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    },
+    [],
+  );
+
+  return live && shown < target.length
+    ? target.slice(0, avoidSplitSurrogate(target, shown))
+    : target;
 }
 
 /** 按下拖动条后跟随指针计算新尺寸（拖动期间直改 CSS 变量避免高频写 localStorage 与整树重绘，松手一次落盘）。 */

@@ -1,6 +1,7 @@
 // 会话信息弹层：分为「上下文与会话」与「官方额度」两大区块，信息紧凑克制。
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { ContextChart } from "../../components/ContextChart";
 import { Icon } from "../../components/Icon";
 import { Button, ProgressBar, StatusDot } from "../../components/controls";
@@ -20,14 +21,36 @@ import {
   VENDOR_NAME,
 } from "../../state/format";
 import { refreshProcesses, sleepSession, wakeSession } from "../../state/hubActions";
-import { isBusy, useModels, useSession, useTimeline } from "../../state/selectors";
+import { isBusy, useModels, useSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
+import { EMPTY_TIMELINE } from "../../state/timeline";
 import type { Session } from "../../state/types";
 import { copyText } from "../../state/ui";
 import { useNow } from "../hooks";
 import { QuotaPopover } from "./QuotaPopover";
 import { contextPercent, contextText } from "./TopBar";
 import styles from "./TopBar.module.css";
+
+function CreatedAgo({ ts }: { ts: number }) {
+  const now = useNow(20_000);
+  return <>{relAgo(ts, now)}</>;
+}
+
+function IdleCountdown(props: {
+  busy: boolean;
+  status: Session["status"];
+  lastActiveAt: number;
+  idleMinutes: number | null;
+}) {
+  const now = useNow(props.busy ? null : 1000);
+  return (
+    <>
+      {props.busy
+        ? "运行中"
+        : idleCountdownText(props.status, props.lastActiveAt, now, props.idleMinutes, "compact")}
+    </>
+  );
+}
 
 function Row(props: { label: string; children: ReactNode; title?: string }) {
   return (
@@ -44,16 +67,30 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
   const canCompact = useMesh(
     (s) => s.providers.find((p) => p.kind === session.provider)?.native_compact,
   );
-  const timeline = useTimeline(session.id);
+  // 仅订阅统计与上下文采样字段，避免流式文本每 16ms 刷新导致整个弹层与 ContextChart 无效重渲。
+  const timelineStats = useMesh(
+    useShallow((s) => {
+      const t = s.timelines[session.id] ?? EMPTY_TIMELINE;
+      return {
+        hasUsage: t.hasUsage,
+        totalUsage: t.totalUsage,
+        turnCount: t.turnCount,
+        contextHistory: t.contextHistory,
+        contextPeak: t.contextPeak,
+        contextCompactions: t.contextCompactions,
+      };
+    }),
+  );
   const parent = useSession(session.parent_id);
   const proc = useMesh((s) => s.processes.find((p) => p.session_id === session.id) ?? null);
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const online = useMesh((s) => s.connection.state === "connected");
-  const [procBusy, setProcBusy] = useState(false);
+  const [procAction, setProcAction] = useState<"waking" | "sleeping" | null>(null);
   const [compacting, setCompacting] = useState(false);
+  const procBusyRef = useRef(false);
+  const compactRef = useRef(false);
   const alive = session.process_alive || proc !== null;
   const busy = isBusy(session);
-  const now = useNow(alive ? 1000 : 20_000);
 
   useEffect(() => {
     if (!online) return;
@@ -63,27 +100,25 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
   }, [online, session.id]);
 
   const toggleProcess = async () => {
-    setProcBusy(true);
+    if (procBusyRef.current) return;
+    procBusyRef.current = true;
+    const action = alive ? "sleeping" : "waking";
+    setProcAction(action);
     try {
-      if (alive) await sleepSession(session.id);
+      if (action === "sleeping") await sleepSession(session.id);
       else await wakeSession(session.id);
     } finally {
-      setProcBusy(false);
+      procBusyRef.current = false;
+      setProcAction(null);
     }
   };
 
-  const idleText = busy
-    ? "运行中"
-    : proc
-      ? idleCountdownText(session.status, proc.last_active_at, now, idleMinutes, "compact")
-      : "—";
-
-  const hasUsage = timeline.hasUsage;
-  const totalIn = timeline.totalUsage.input_tokens;
-  const totalOut = timeline.totalUsage.output_tokens;
+  const hasUsage = timelineStats.hasUsage;
+  const totalIn = timelineStats.totalUsage.input_tokens;
+  const totalOut = timelineStats.totalUsage.output_tokens;
   const cacheSummary = formatCacheSummary(
-    timeline.totalUsage.cache_read_tokens,
-    timeline.totalUsage.cache_creation_tokens,
+    timelineStats.totalUsage.cache_read_tokens,
+    timelineStats.totalUsage.cache_creation_tokens,
     "long",
   );
   const pct = contextPercent(session);
@@ -98,10 +133,13 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
               size="xs"
               disabled={!online || session.archived || busy || compacting}
               onClick={async () => {
+                if (compactRef.current) return;
+                compactRef.current = true;
                 setCompacting(true);
                 try {
                   await compact(session.id);
                 } finally {
+                  compactRef.current = false;
                   setCompacting(false);
                 }
               }}
@@ -116,11 +154,11 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
             <ProgressBar percent={pct} variant="meter" warnAt={75} />
           </div>
         )}
-        {timeline.contextHistory.length > 0 ? (
+        {timelineStats.contextHistory.length > 0 ? (
           <ContextChart
-            points={timeline.contextHistory}
-            peak={timeline.contextPeak}
-            compactions={timeline.contextCompactions}
+            points={timelineStats.contextHistory}
+            peak={timelineStats.contextPeak}
+            compactions={timelineStats.contextCompactions}
           />
         ) : null}
         {hasUsage ? (
@@ -136,7 +174,7 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
           </Row>
         ) : null}
         <Row label="回合" title={fullTime(session.created_at)}>
-          {timeline.turnCount} 轮 · {relAgo(session.created_at, now)}
+          {timelineStats.turnCount} 轮 · <CreatedAgo ts={session.created_at} />
         </Row>
         <div className={styles.ur}>
           <span>进程</span>
@@ -145,11 +183,17 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
             <span>{alive ? (busy ? "运行中" : "常驻") : "已休眠"}</span>
             <Button
               size="xs"
-              disabled={!online || procBusy || (alive && busy)}
+              disabled={!online || procAction !== null || (alive && busy)}
               title={alive && busy ? "运行中无法休眠" : undefined}
               onClick={() => void toggleProcess()}
             >
-              {procBusy ? (alive ? "休眠中…" : "启动中…") : alive ? "休眠" : "启动"}
+              {procAction === "sleeping"
+                ? "休眠中…"
+                : procAction === "waking"
+                  ? "启动中…"
+                  : alive
+                    ? "休眠"
+                    : "启动"}
             </Button>
           </span>
         </div>
@@ -161,7 +205,14 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
               </span>
             </Row>
             <Row label="闲置">
-              <span className={styles.mono}>{idleText}</span>
+              <span className={styles.mono}>
+                <IdleCountdown
+                  busy={busy}
+                  status={session.status}
+                  lastActiveAt={proc.last_active_at}
+                  idleMinutes={idleMinutes}
+                />
+              </span>
             </Row>
           </>
         ) : null}
@@ -208,7 +259,10 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
               <button
                 type="button"
                 className={styles.upath}
-                onClick={() => selectSession(parent.id)}
+                onClick={() => {
+                  props.onClose?.();
+                  selectSession(parent.id);
+                }}
               >
                 <span>{titleOf(parent)}</span>
                 <Icon name="chevR" size={12} />

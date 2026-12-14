@@ -6,6 +6,7 @@ import { useMesh } from "../src/state/store";
 import { foldEvents } from "../src/state/timeline";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
 import { ModelMenu } from "../src/views/composer/ModelMenu";
+import { testConnectedState } from "./fixtures/bridge";
 
 const actions = vi.hoisted(() => ({
   switchSessionAgent: vi.fn(),
@@ -36,7 +37,12 @@ const session = makeSession({
 
 beforeEach(() => {
   actions.switchSessionAgent.mockResolvedValue(true);
-  useMesh.setState({ providers: PROVIDERS, enabledModels: {}, sessions: [session] });
+  useMesh.setState({
+    connection: testConnectedState("hub-1", "Hub"),
+    providers: PROVIDERS,
+    enabledModels: {},
+    sessions: [session],
+  });
 });
 
 afterEach(() => {

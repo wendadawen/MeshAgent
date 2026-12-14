@@ -162,7 +162,7 @@ fn respects_notify_prefs_and_ignores_interrupted_turns() {
             Some("m"),
             finish("t3", false, false, Some("权限被拒"))
         ),
-        vec![note("主对话", "出错：权限被拒")]
+        vec![note("主对话", "出错：本轮执行失败")]
     );
     assert!(send(&n, "h1", 4, Some("m"), finish("t4", false, true, None)).is_empty());
     assert_eq!(
@@ -484,7 +484,7 @@ fn suppresses_parent_done_only_for_active_unarchived_direct_children() {
     let fail = finish("t2", false, false, Some("超时"));
     assert_eq!(
         send(&n, "h1", 2, Some("p1"), fail),
-        vec![note("主一", "出错：超时")]
+        vec![note("主一", "出错：本轮执行失败")]
     );
     assert_eq!(
         send(&n, "h1", 3, Some("p1"), approval("ap1", "p1", "Bash", None)),
@@ -540,7 +540,7 @@ fn suppresses_done_while_queued_and_recovers_after_queue_clears() {
     let fail = finish("t2", false, false, Some("断流"));
     assert_eq!(
         send(&n, "h1", 3, Some("p1"), fail),
-        vec![note("主一", "出错：断流")]
+        vec![note("主一", "出错：本轮执行失败")]
     );
     assert_eq!(
         send(&n, "h1", 4, Some("p1"), question("q1", "p1", false, false)),

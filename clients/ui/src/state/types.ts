@@ -139,6 +139,7 @@ export interface PendingRollback {
 }
 
 export interface TurnEntry {
+  endSeq?: number;
   turnId?: string;
   /** 只有收到 turn_started 才有明确起点，不能把前一页的快照并入新轮次。 */
   hasStart?: boolean;
@@ -167,8 +168,11 @@ export interface TurnEntry {
   streamSamples: StreamSample[];
   /** 回合性能观测锚点（可选，兼容历史构造的测试对象）。 */
   timing?: TurnTimingData;
-  /** 跨页切分在请求与裁决之间时暂存的孤立审批/提问终态，等待向上翻页缝合。 */
-  orphanDecisions?: Record<string, OrphanDecision>;
+  /** 跨页保留原始回滚顺序，不能按通道重排。 */
+  rollbackSteps?: Array<{ kind: "text" | "think"; chars: number }>;
+  /** 本轮内最后实测水位与压缩边界，区分缺测和零。 */
+  measuredContext?: number;
+  compactBoundary?: boolean;
   /** 跨页切分导致的未抵消流式草稿回滚字符数，等待向上翻页从较早页尾部抵消。 */
   pendingRollback?: PendingRollback;
 }
@@ -181,10 +185,22 @@ export interface SwitchNoteMeta {
 export type Entry =
   | { kind: "user"; key: string; ts: number; text: string; images: ImageAttachment[] }
   | TurnEntry
-  | { kind: "note"; key: string; ts: number; text: string; switched?: SwitchNoteMeta }
+  | {
+      kind: "note";
+      key: string;
+      ts: number;
+      text: string;
+      compactTo?: number;
+      switched?: SwitchNoteMeta;
+    }
   | { kind: "error"; key: string; ts: number; error: ErrorPayload };
 
 export interface Timeline {
+  /** 决策可能在原回合关闭后才抵达，不能寄存在另一回合。 */
+  orphanDecisions?: Record<string, OrphanDecision>;
+  contextSeq?: number;
+  headContext?: number;
+  headCompactBoundary?: boolean;
   entries: Entry[];
   /** 正在进行的回合在 entries 中的下标。 */
   open: number | null;

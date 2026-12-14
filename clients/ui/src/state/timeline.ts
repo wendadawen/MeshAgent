@@ -5,19 +5,21 @@ import { tokens, VENDOR_NAME } from "./format";
 import {
   EMPTY_USAGE,
   addUsage,
-  extractStreamDelta,
+  appendStream,
   mergeContextHistory,
   mergeSplitTurn,
   pushContextPoint,
   reconcilePending,
-  rollbackParts,
+  rollbackTurn,
+  emptyTurn,
+  applyDecision,
   upsertApprovalPart,
   upsertQuestionPart,
   upsertToolStarted,
 } from "./timelineHelpers";
 export { reconcilePending };
-import { EMPTY_TIMING, markPreBlocked, recordStreamTiming } from "./timing";
-import type { Entry, Part, Timeline, TurnEntry } from "./types";
+import { markPreBlocked, recordStreamTiming } from "./timing";
+import type { Entry, Part, Timeline, TurnEntry, OrphanDecision } from "./types";
 
 export const EMPTY_TIMELINE: Timeline = {
   entries: [],
@@ -43,7 +45,7 @@ export const EMPTY_TIMELINE: Timeline = {
 
 /** 用 Hub 下发的全量权威统计初始化时间线基线，保证各端首屏统计与曲线 100% 一致。 */
 export function seedSessionStats(tl: Timeline, stats: SessionStats | undefined): Timeline {
-  if (!stats) return tl;
+  if (!stats || stats.as_of_seq < tl.statsSeq) return tl;
   return {
     ...tl,
     turnCount: stats.turn_count,
@@ -60,89 +62,137 @@ export function seedSessionStats(tl: Timeline, stats: SessionStats | undefined):
 }
 
 export function foldEvents(events: EventEnvelope[], base: Timeline = EMPTY_TIMELINE): Timeline {
-  return events.reduce(applyEvent, base);
+  let draft = base;
+  for (const env of events) {
+    if (env.seq <= draft.lastSeq) continue;
+    // 仅首次写入复制 entries；历史回合与外部快照永远不就地修改。
+    if (draft === base) draft = { ...base, firstSeq: base.firstSeq ?? env.seq };
+    const type = env.event.type;
+    if (
+      draft.entries === base.entries &&
+      type !== "session_updated" &&
+      type !== "queue_updated" &&
+      (type !== "context_updated" || draft.open !== null)
+    )
+      draft.entries = base.entries.slice();
+    draft.lastSeq = env.seq;
+    draft = reduceEvent(draft, env);
+  }
+  return draft;
 }
 
-/** 将更早一页历史事件折叠并无损拼接到当前时间线头部，无缝缝合跨页腰斩回合与上下文曲线。 */
+/** 先按游标去掉重叠区间，再折叠；权威统计不受翻页影响。 */
 export function prependOlderEvents(
   olderEvents: EventEnvelope[],
   hasMore: boolean,
   current: Timeline,
 ): Timeline {
-  const foldedOlder = foldEvents(olderEvents, EMPTY_TIMELINE);
-  const olderOpen = openTurn(foldedOlder);
-  const currentFirst = current.entries[0];
-  let olderEntries: Entry[];
-  let currentEntries = current.entries;
-  let openOffset: number;
-
+  const before = current.firstSeq ?? Infinity;
+  const old = foldEvents(olderEvents.filter((e) => e.seq < before));
+  const flags = { hasMore, loadingMore: false, loadEarlierFailed: false };
+  if (old === EMPTY_TIMELINE) return { ...current, ...flags };
+  if (old.entries === EMPTY_TIMELINE.entries) old.entries = [];
+  const older = openTurn(old);
+  const first = current.entries[0];
+  let skip = 0;
+  let context = current.contextSeq ? current.context : old.context;
+  let contextSeq = current.contextSeq ?? old.contextSeq;
+  let open = current.open === null ? null : current.open + old.entries.length;
   if (
-    olderOpen &&
-    foldedOlder.open !== null &&
-    currentFirst?.kind === "turn" &&
-    !currentFirst.hasStart &&
-    (!olderOpen.turnId || !currentFirst.turnId || olderOpen.turnId === currentFirst.turnId)
+    older &&
+    old.open !== null &&
+    first?.kind === "turn" &&
+    !first.hasStart &&
+    (!older.turnId || !first.turnId || older.turnId === first.turnId)
   ) {
-    // 较早页末尾未收口回合与当前页头部孤立回合属于同一回合的跨页切分，合并而非误判失败。
-    const mergedTurn = mergeSplitTurn(olderOpen, currentFirst);
-    olderEntries = foldedOlder.entries.slice(0, foldedOlder.open);
-    const existingKeys = new Set(currentEntries.slice(1).map((entry) => entry.key));
-    olderEntries = olderEntries.filter((entry) => !existingKeys.has(entry.key));
-    currentEntries = [mergedTurn, ...currentEntries.slice(1)];
-    openOffset = olderEntries.length;
-  } else {
-    const older = closeOpen(foldedOlder);
-    const existingKeys = new Set(currentEntries.map((entry) => entry.key));
-    olderEntries = older.entries.filter((entry) => !existingKeys.has(entry.key));
-    openOffset = olderEntries.length;
+    const turn = mergeSplitTurn(older, first);
+    old.entries[old.open] = finalizeEntry(turn);
+    if (
+      turn.compactFrom !== null &&
+      turn.state !== "live" &&
+      (turn.state === "done" || turn.compactBoundary) &&
+      (!current.contextSeq || current.contextSeq <= (first.endSeq ?? 0))
+    ) {
+      context = turn.measuredContext ?? null;
+      contextSeq = first.endSeq;
+    }
+    skip = 1;
+    if (open !== null) open--;
+  } else if (first) {
+    closeOpen(old);
+    // 水位更新和 turn_finished 也可能各在一页，保留夹在两页之间的实测值。
+    if (
+      !old.entries.length &&
+      first.kind === "turn" &&
+      !first.hasStart &&
+      (old.headContext !== undefined || old.headCompactBoundary)
+    ) {
+      old.entries.push({
+        ...first,
+        measuredContext: first.measuredContext ?? old.headContext,
+        compactBoundary: old.headCompactBoundary || first.compactBoundary,
+      });
+      skip = 1;
+    } else if (first.kind === "note" && first.compactTo !== undefined && old.context !== null) {
+      old.entries.push({
+        ...first,
+        text: compactText(old.context, first.compactTo),
+        compactTo: undefined,
+      });
+      skip = 1;
+    } else if (first.kind === "turn" && first.hasStart && old.userPending && !first.retry) {
+      old.entries.push({ ...first, retry: old.lastUser });
+      skip = 1;
+    }
+  } else if (older && old.open !== null) {
+    open = old.open;
+    old.entries[old.open] = {
+      ...older,
+      measuredContext: current.headContext ?? older.measuredContext,
+      compactBoundary: current.headCompactBoundary || older.compactBoundary,
+    };
   }
-
-  const nextFirstSeq =
-    foldedOlder.firstSeq !== null && current.firstSeq !== null
-      ? Math.min(foldedOlder.firstSeq, current.firstSeq)
-      : (foldedOlder.firstSeq ?? current.firstSeq);
-  const contextHistory = current.statsAuthoritative
-    ? current.contextHistory
-    : mergeContextHistory(foldedOlder.contextHistory, current.contextHistory);
-  const turnCount = current.statsAuthoritative
-    ? current.turnCount
-    : current.turnCount + foldedOlder.turnCount;
-  const totalUsage = current.statsAuthoritative
-    ? current.totalUsage
-    : addUsage(current.totalUsage, foldedOlder.totalUsage);
-  const hasUsage = current.statsAuthoritative
-    ? current.hasUsage
-    : current.hasUsage || foldedOlder.hasUsage;
+  const unresolved = { ...old.orphanDecisions, ...current.orphanDecisions };
+  for (const [key, value] of Object.entries(unresolved)) {
+    if (applyDecision(old.entries, key, value)) delete unresolved[key];
+  }
+  const entries = old.entries.concat(current.entries.slice(skip));
+  const stats = current.statsAuthoritative
+    ? {}
+    : {
+        contextHistory: mergeContextHistory(old.contextHistory, current.contextHistory),
+        contextPeak: Math.max(current.contextPeak, old.contextPeak),
+        contextCompactions: current.contextCompactions + old.contextCompactions,
+        turnCount: current.turnCount + old.turnCount,
+        totalUsage: addUsage(current.totalUsage, old.totalUsage),
+        hasUsage: current.hasUsage || old.hasUsage,
+        statsSeq: Math.max(current.statsSeq, old.statsSeq),
+      };
   return {
     ...current,
-    entries: [...olderEntries, ...currentEntries],
-    open: current.open !== null ? current.open + openOffset : null,
-    firstSeq: nextFirstSeq,
-    hasMore,
-    loadingMore: false,
-    loadEarlierFailed: false,
-    contextHistory,
-    contextPeak: current.statsAuthoritative
-      ? current.contextPeak
-      : Math.max(current.contextPeak, foldedOlder.contextPeak),
-    contextCompactions: current.statsAuthoritative
-      ? current.contextCompactions
-      : current.contextCompactions + foldedOlder.contextCompactions,
-    turnCount,
-    totalUsage,
-    hasUsage,
+    ...flags,
+    ...stats,
+    entries,
+    open,
+    firstSeq: old.firstSeq,
+    lastSeq: Math.max(old.lastSeq, current.lastSeq),
+    context,
+    contextSeq,
+    lastUser: current.lastUser ?? old.lastUser,
+    userPending: first ? current.userPending : old.userPending,
+    headContext: !old.entries.length ? (current.headContext ?? old.headContext) : old.headContext,
+    headCompactBoundary:
+      old.headCompactBoundary || (!old.entries.length && current.headCompactBoundary),
+    orphanDecisions: hasMore && Object.keys(unresolved).length ? unresolved : undefined,
   };
 }
 
 export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
-  if (env.seq <= tl.lastSeq) return tl;
-  const firstSeq = tl.firstSeq === null ? env.seq : Math.min(tl.firstSeq, env.seq);
+  return foldEvents([env], tl);
+}
+
+function reduceEvent(t: Timeline, env: EventEnvelope): Timeline {
   const ev = env.event;
-  const t: Timeline = {
-    ...tl,
-    firstSeq,
-    lastSeq: env.seq,
-  };
   switch (ev.type) {
     case "user_message": {
       const images = ev.images ?? [];
@@ -174,42 +224,19 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
     }
     case "turn_started": {
       const c = closeOpen(t);
-      return {
-        ...push(c, newTurn(c, env, ev.kind === "compact")),
-        open: c.entries.length,
-        userPending: false,
-      };
+      const turn = newTurn(c, env, ev.kind === "compact");
+      c.open = c.entries.length;
+      c.userPending = false;
+      return push(c, turn);
     }
     case "thinking_delta":
       return withOpenStream(t, env, "think", ev.text);
     case "text_delta":
       return withOpenStream(t, env, "text", ev.text);
     case "stream_rollback":
-      return withOpenTurn(t, env, (turn) => {
-        const kind = ev.channel === "thinking" ? "think" : "text";
-        const { parts, remaining } = rollbackParts(turn.parts, kind, ev.chars);
-        const carry = !turn.hasStart && remaining > 0 && parts.length === 0;
-        const prevDebt = turn.pendingRollback;
-        const pendingRollback = carry
-          ? {
-              text: (prevDebt?.text ?? 0) + (kind === "text" ? remaining : 0),
-              think: (prevDebt?.think ?? 0) + (kind === "think" ? remaining : 0),
-            }
-          : prevDebt;
-        const resetTiming = parts.length === 0;
-        return {
-          ...turn,
-          parts,
-          pendingRollback,
-          lastStreamAt: null,
-          streamSamples: [],
-          genMs: resetTiming ? 0 : turn.genMs,
-          genEstTokens: resetTiming ? 0 : turn.genEstTokens,
-          timing: resetTiming
-            ? { ...EMPTY_TIMING, preBlocked: turn.timing?.preBlocked ?? false }
-            : turn.timing,
-        };
-      });
+      return withOpenTurn(t, env, (turn) =>
+        rollbackTurn(turn, ev.channel === "thinking" ? "think" : "text", ev.chars),
+      );
     case "tool_started":
       return withOpenTurn(t, env, (turn) => ({
         ...turn,
@@ -261,26 +288,12 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         parts: upsertApprovalPart(turn.parts, ev.request, env.ts),
       }));
     case "approval_resolved":
-      return resolveOrStash(
-        t,
-        env,
-        ev.approval_id,
-        (p) =>
-          p.kind === "approval"
-            ? {
-                ...p,
-                decision: ev.decision,
-                by: "human",
-                resolvedAt: env.ts,
-              }
-            : p,
-        {
-          kind: "approval",
-          decision: ev.decision,
-          by: "human",
-          resolvedAt: env.ts,
-        },
-      );
+      return resolveOrStash(t, ev.approval_id, {
+        kind: "approval",
+        decision: ev.decision,
+        by: "human",
+        resolvedAt: env.ts,
+      });
     case "question_requested":
       return withOpenTurn(t, env, (turn) => ({
         ...turn,
@@ -289,41 +302,32 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         parts: upsertQuestionPart(turn.parts, ev.request, env.ts),
       }));
     case "question_resolved":
-      return resolveOrStash(
-        t,
-        env,
-        ev.question_id,
-        (p) =>
-          p.kind === "question"
-            ? {
-                ...p,
-                answer: ev.answer,
-                by: ev.resolved_by ?? "human",
-                awaitingParent: false,
-                resolvedAt: env.ts,
-              }
-            : p,
-        {
-          kind: "question",
-          answer: ev.answer,
-          by: ev.resolved_by ?? "human",
-          resolvedAt: env.ts,
-        },
-      );
+      return resolveOrStash(t, ev.question_id, {
+        kind: "question",
+        answer: ev.answer,
+        by: ev.resolved_by ?? "human",
+        resolvedAt: env.ts,
+      });
     case "request_escalated":
-      return resolveOrStash(
-        t,
-        env,
-        ev.request_id,
-        (p) => (p.kind === "question" ? { ...p, awaitingParent: false } : p),
-        { kind: "escalated" },
-      );
+      return resolveOrStash(t, ev.request_id, { kind: "escalated" });
     case "context_updated": {
       if (ev.measured === false && !ev.reset) return t;
       const measured = ev.measured !== false;
+      const turn = openTurn(t);
+      if (turn && t.open !== null && (turn.compactFrom !== null || !turn.hasStart)) {
+        t.entries[t.open] = {
+          ...turn,
+          measuredContext: measured ? ev.used : turn.measuredContext,
+          compactBoundary: ev.reset === "compact" || turn.compactBoundary,
+        };
+      } else if (t.entries.length === 0) {
+        if (measured) t.headContext = ev.used;
+        if (ev.reset === "compact") t.headCompactBoundary = true;
+      }
       const counted = env.seq > t.statsSeq;
       return {
         ...t,
+        contextSeq: measured || ev.reset !== "compact" ? env.seq : t.contextSeq,
         context: measured ? ev.used : ev.reset === "compact" ? t.context : null,
         statsSeq: Math.max(t.statsSeq, env.seq),
         contextPeak: measured && counted ? Math.max(t.contextPeak, ev.used) : t.contextPeak,
@@ -368,6 +372,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
           },
         }),
         context: null,
+        contextSeq: env.seq,
         statsSeq: Math.max(c.statsSeq, env.seq),
         contextHistory: nextHistory,
       };
@@ -378,13 +383,13 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
 }
 
 function push(t: Timeline, entry: Entry): Timeline {
-  return { ...t, entries: [...t.entries, entry] };
+  t.entries.push(entry);
+  return t;
 }
 
 function replaceAt(t: Timeline, index: number, entry: Entry): Timeline {
-  const entries = t.entries.slice();
-  entries[index] = entry;
-  return { ...t, entries };
+  t.entries[index] = entry;
+  return t;
 }
 
 function openTurn(t: Timeline): TurnEntry | null {
@@ -393,29 +398,16 @@ function openTurn(t: Timeline): TurnEntry | null {
 }
 
 function newTurn(t: Timeline, env: EventEnvelope, isCompact: boolean): TurnEntry {
+  const started = env.event.type === "turn_started";
   return {
-    kind: "turn",
-    key: `t${env.seq}`,
+    ...emptyTurn(`t${env.seq}`, env.ts),
     turnId: env.event.type === "turn_started" ? env.event.turn_id : undefined,
-    hasStart: env.event.type === "turn_started",
-    ts: env.ts,
-    parts: [],
-    state: "live",
-    error: null,
-    finishedAt: null,
-    durationMs: 0,
-    waitMs: 0,
-    provider: null,
-    model: null,
-    usage: null,
+    hasStart: started,
     retry: t.userPending ? t.lastUser : null,
-    // 仅由协议显式标注 `kind === "compact"` 的回合才记为压缩回合，绝不靠启发式误吞正文。
     compactFrom: isCompact ? (t.context ?? 0) : null,
-    genMs: 0,
-    genEstTokens: 0,
-    lastStreamAt: null,
-    streamSamples: [],
-    timing: EMPTY_TIMING,
+    ...(!started && !t.entries.length
+      ? { measuredContext: t.headContext, compactBoundary: t.headCompactBoundary }
+      : {}),
   };
 }
 
@@ -425,13 +417,14 @@ function withOpenTurn(
   env: EventEnvelope,
   update: (turn: TurnEntry) => TurnEntry,
 ): Timeline {
-  let base = t;
-  let turn = openTurn(base);
+  let turn = openTurn(t);
   if (!turn) {
-    turn = newTurn(base, env, false);
-    base = { ...push(base, turn), open: base.entries.length, userPending: false };
+    turn = newTurn(t, env, false);
+    t.open = t.entries.length;
+    t.userPending = false;
+    return push(t, update(turn));
   }
-  return replaceAt(base, base.open ?? 0, update(turn));
+  return replaceAt(t, t.open ?? 0, update(turn));
 }
 
 /** 追加思考或正文增量，并同步累计活跃吐字耗时、滑窗样本与首/末输出时间锚点。 */
@@ -442,42 +435,20 @@ function withOpenStream(
   text: string,
 ): Timeline {
   return withOpenTurn(t, env, (turn) => {
-    const { visibleDelta, hasNonWhitespace } = extractStreamDelta(turn.parts, kind, text);
+    const { visibleDelta, hasNonWhitespace, parts } = appendStream(turn.parts, kind, text, env.seq);
     const stream = recordStreamTiming(turn, env.ts, visibleDelta, hasNonWhitespace);
-    return { ...turn, parts: appendText(turn.parts, kind, text, env.seq), ...stream };
+    return { ...turn, parts, ...stream };
   });
 }
 
-function appendText(parts: Part[], kind: "think" | "text", text: string, seq: number): Part[] {
-  const last = parts[parts.length - 1];
-  if (last && last.kind === kind)
-    return [...parts.slice(0, -1), { ...last, text: last.text + text }];
-  return [...parts, { kind, id: `${kind}${seq}`, text }];
-}
-
-function resolveOrStash(
-  t: Timeline,
-  env: EventEnvelope,
-  id: string,
-  patch: (p: Part) => Part,
-  orphan: import("./types").OrphanDecision,
-): Timeline {
-  for (let i = t.entries.length - 1; i >= 0; i -= 1) {
-    const e = t.entries[i];
-    if (e?.kind !== "turn") continue;
-    const idx = e.parts.findIndex(
-      (p) => (p.kind === "approval" || p.kind === "question") && p.id === id,
-    );
-    if (idx < 0) continue;
-    const parts = e.parts.slice();
-    const target = parts[idx];
-    if (target) parts[idx] = patch(target);
-    return replaceAt(t, i, { ...e, parts });
+function resolveOrStash(t: Timeline, id: string, decision: OrphanDecision): Timeline {
+  const key = `${decision.kind === "approval" ? "approval" : "question"}:${id}`;
+  if (!applyDecision(t.entries, key, decision) && (!t.loaded || t.hasMore)) {
+    const prev = t.orphanDecisions?.[key];
+    if (!prev || decision.kind !== "escalated")
+      t.orphanDecisions = { ...t.orphanDecisions, [key]: decision };
   }
-  return withOpenTurn(t, env, (turn) => ({
-    ...turn,
-    orphanDecisions: { ...(turn.orphanDecisions ?? {}), [id]: orphan },
-  }));
+  return t;
 }
 
 /** 回合结束时：仍未处理的审批与同步提问视为已取消；正常结束时保留异步提问卡片待用户点击。 */
@@ -501,63 +472,63 @@ function closeOpen(t: Timeline): Timeline {
   };
 }
 
+function compactText(before: number, after: number | undefined) {
+  return after === undefined || !before || after >= before
+    ? "上下文已压缩"
+    : `上下文已压缩 · ${tokens(before)} → ${tokens(after)}`;
+}
+
+/** 正常结束和跨页缝合后都按同一规则收尾。 */
+function finalizeEntry(turn: TurnEntry): Entry {
+  if (turn.state === "live") return turn;
+  if (turn.compactFrom !== null && turn.state === "done" && !turn.parts.length) {
+    const after = turn.measuredContext;
+    return {
+      kind: "note",
+      key: turn.key,
+      ts: turn.finishedAt ?? turn.ts,
+      text: compactText(turn.compactFrom, after),
+      ...(turn.compactFrom === 0 && after !== undefined ? { compactTo: after } : {}),
+    };
+  }
+  return {
+    ...turn,
+    parts: settlePending(turn.parts, turn.state === "done"),
+    lastStreamAt: null,
+    streamSamples: [],
+  };
+}
+
 function finishTurn(
   t: Timeline,
   env: EventEnvelope,
   ev: Extract<Event, { type: "turn_finished" }>,
 ): Timeline {
-  const counted = env.seq > t.statsSeq;
-  const nextStats: Pick<Timeline, "turnCount" | "totalUsage" | "hasUsage" | "statsSeq"> = counted
-    ? {
-        turnCount: t.turnCount + 1,
-        totalUsage: ev.usage ? addUsage(t.totalUsage, ev.usage) : t.totalUsage,
-        hasUsage: t.hasUsage || ev.usage !== null,
-        statsSeq: Math.max(t.statsSeq, env.seq),
-      }
-    : {
-        turnCount: t.turnCount,
-        totalUsage: t.totalUsage,
-        hasUsage: t.hasUsage,
-        statsSeq: t.statsSeq,
-      };
-  const state = ev.interrupted ? "stopped" : ev.ok ? "done" : "error";
   const turn = openTurn(t);
-  if (!turn || t.open === null) {
-    const base = { ...t, ...nextStats };
-    // 历史页恰好落在 turn_finished 边界时，保留无起点残片等待向上翻页缝合。
-    if (!t.loaded && t.entries.length === 0 && t.turnCount === 0) {
-      return push(base, {
-        ...newTurn(t, env, false),
-        turnId: ev.turn_id,
-        state,
-        error: state === "error" ? (ev.error ?? { code: "turn_failed", detail: "" }) : null,
-        finishedAt: env.ts,
-        durationMs: ev.duration_ms ?? 0,
-        waitMs: ev.wait_ms ?? 0,
-        provider: ev.provider ?? null,
-        model: ev.model ?? null,
-        usage: ev.usage ?? null,
-      });
+  if (
+    turn?.turnId &&
+    turn.turnId !== ev.turn_id &&
+    t.entries.some((e) => e.kind === "turn" && e.turnId === ev.turn_id)
+  )
+    return t;
+  if (env.seq > t.statsSeq) {
+    t.turnCount++;
+    if (ev.usage) {
+      t.totalUsage = addUsage(t.totalUsage, ev.usage);
+      t.hasUsage = true;
     }
+    t.statsSeq = env.seq;
+  }
+  if (!turn && (t.loaded || t.entries.length))
     return ev.error
-      ? push(base, { kind: "error", key: `e${env.seq}`, ts: env.ts, error: ev.error })
-      : base;
-  }
-  if (turn.compactFrom !== null && state === "done" && turn.parts.length === 0) {
-    const text =
-      t.context === null || turn.compactFrom === 0 || t.context >= turn.compactFrom
-        ? "上下文已压缩"
-        : `上下文已压缩 · ${tokens(turn.compactFrom)} → ${tokens(t.context)}`;
-    return {
-      ...replaceAt(t, t.open, { kind: "note", key: turn.key, ts: env.ts, text }),
-      ...nextStats,
-      open: null,
-    };
-  }
+      ? push(t, { kind: "error", key: `e${env.seq}`, ts: env.ts, error: ev.error })
+      : t;
+  const state = ev.interrupted ? "stopped" : ev.ok ? "done" : "error";
   const finished: TurnEntry = {
-    ...turn,
-    parts: settlePending(turn.parts, state === "done"),
+    ...(turn ?? newTurn(t, env, false)),
+    turnId: turn?.turnId ?? ev.turn_id,
     state,
+    endSeq: env.seq,
     error: state === "error" ? (ev.error ?? { code: "turn_failed", detail: "" }) : null,
     finishedAt: env.ts,
     durationMs: ev.duration_ms ?? 0,
@@ -565,8 +536,12 @@ function finishTurn(
     provider: ev.provider ?? null,
     model: ev.model ?? null,
     usage: ev.usage ?? null,
-    lastStreamAt: null,
-    streamSamples: [],
   };
-  return { ...replaceAt(t, t.open, finished), ...nextStats, open: null };
+  if (finished.compactFrom !== null && (state === "done" || finished.compactBoundary)) {
+    t.context = finished.measuredContext ?? null;
+    t.contextSeq = env.seq;
+  }
+  const index = t.open ?? t.entries.length;
+  t.open = null;
+  return replaceAt(t, index, finalizeEntry(finished));
 }

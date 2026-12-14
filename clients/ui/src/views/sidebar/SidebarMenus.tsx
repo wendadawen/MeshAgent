@@ -91,10 +91,12 @@ export function InboxMenu() {
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<PendingItem[]>([]);
   const ref = useRef<HTMLDivElement>(null);
+  const hubId = useMesh((s) => s.hubId);
+  const online = useMesh((s) => s.connection.state === "connected");
   const sessions = useMesh((s) => s.sessions);
   const pendingVersion = useMesh((s) => s.pendingVersion);
   const waiting = sessions.filter((s) => s.status === "waiting_approval" && !s.archived);
-  const version = `${pendingVersion}|${waiting.map((s) => `${s.id}:${s.updated_at}`).join("|")}`;
+  const version = `${hubId ?? ""}|${pendingVersion}|${waiting.map((s) => `${s.id}:${s.updated_at}`).join("|")}`;
   const close = useCallback(() => setOpen(false), []);
   useDismiss(ref, open, close);
 
@@ -104,6 +106,7 @@ export function InboxMenu() {
       setOpen(false);
       return;
     }
+    if (!online) return;
     let stale = false;
     loadPending()
       .then((list) => {
@@ -113,13 +116,14 @@ export function InboxMenu() {
     return () => {
       stale = true;
     };
-  }, [version, waiting.length]);
+  }, [version, waiting.length, online]);
 
   if (items.length === 0) return null;
   return (
     <div className={styles.anchor} ref={ref}>
       <button
         type="button"
+        aria-expanded={open}
         className={open ? `${styles.inbox} ${styles.inboxOn}` : styles.inbox}
         onClick={() => setOpen((v) => !v)}
       >
@@ -130,6 +134,7 @@ export function InboxMenu() {
       {open ? (
         <InboxPopover
           items={items}
+          online={online}
           onOpen={(id) => {
             close();
             selectSession(id);
@@ -140,9 +145,34 @@ export function InboxMenu() {
   );
 }
 
-function InboxPopover(props: { items: PendingItem[]; onOpen: (sessionId: string) => void }) {
+function InboxPopover(props: {
+  items: PendingItem[];
+  online: boolean;
+  onOpen: (sessionId: string) => void;
+}) {
   const sessions = useMesh((s) => s.sessions);
   const now = useNow(20_000);
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
+  const busyRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const submitItem = (id: string, task: () => Promise<unknown>) => {
+    if (!props.online || busyRef.current.has(id)) return;
+    busyRef.current.add(id);
+    setBusyIds(new Set(busyRef.current));
+    void task().finally(() => {
+      busyRef.current.delete(id);
+      if (mountedRef.current) setBusyIds(new Set(busyRef.current));
+    });
+  };
+
   const list = props.items;
   return (
     <Popover placement="below-start" className={ibxStyles.ibx}>
@@ -150,6 +180,7 @@ function InboxPopover(props: { items: PendingItem[]; onOpen: (sessionId: string)
       {list.map((item) => {
         const s = sessions.find((x) => x.id === item.sessionId);
         const parent = s?.parent_id ? sessions.find((x) => x.id === s.parent_id) : null;
+        const disabled = !props.online || busyIds.has(item.id);
         return (
           <div key={item.id} className={ibxStyles.ibxItem}>
             <div className={ibxStyles.ibxHead}>
@@ -167,11 +198,20 @@ function InboxPopover(props: { items: PendingItem[]; onOpen: (sessionId: string)
                   <Button
                     variant="primary"
                     size="xs"
-                    onClick={() => void decide(item.sessionId, item.id, "allow")}
+                    disabled={disabled}
+                    onClick={() =>
+                      submitItem(item.id, () => decide(item.sessionId, item.id, "allow"))
+                    }
                   >
                     允许
                   </Button>
-                  <Button size="xs" onClick={() => void decide(item.sessionId, item.id, "deny")}>
+                  <Button
+                    size="xs"
+                    disabled={disabled}
+                    onClick={() =>
+                      submitItem(item.id, () => decide(item.sessionId, item.id, "deny"))
+                    }
+                  >
                     拒绝
                   </Button>
                   <span className={styles.spacer} />
@@ -188,8 +228,11 @@ function InboxPopover(props: { items: PendingItem[]; onOpen: (sessionId: string)
                     <Button
                       key={o.id}
                       size="xs"
+                      disabled={disabled}
                       className={ibxStyles.ibxOpt}
-                      onClick={() => void answer(item.sessionId, item.id, o.label)}
+                      onClick={() =>
+                        submitItem(item.id, () => answer(item.sessionId, item.id, o.label))
+                      }
                     >
                       {o.label}
                     </Button>

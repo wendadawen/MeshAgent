@@ -22,13 +22,69 @@ const FIRST_CODE = "ma1-mock-first";
 const LINK_NAME = "MacBook Pro";
 const RESERVED_MCP = /^mesh_team($|[_-])/;
 
-function cleanDelegatedModels(
+function cleanModels(
   raw: HubSettings["delegated_models"],
+  keepEmpty = false,
 ): HubSettings["delegated_models"] {
   const entries = Object.entries(raw)
     .map(([k, ids]) => [k, [...new Set((ids ?? []).map((id) => id.trim()).filter(Boolean))]])
-    .filter(([, ids]) => (ids as string[]).length > 0);
+    .filter(([, ids]) => keepEmpty || (ids as string[]).length > 0);
   return Object.fromEntries(entries);
+}
+
+function cleanCompact(raw: HubSettings["auto_compact"]): HubSettings["auto_compact"] {
+  const out: HubSettings["auto_compact"] = {};
+  for (const key of Object.keys(raw) as (keyof typeof raw)[]) {
+    const value = raw[key]?.trim();
+    if (!value) continue;
+    if (key === "mock") {
+      out[key] = value;
+      continue;
+    }
+    if (key === "cursor" || key === "agy")
+      throw mockError("invalid_input", "该厂商不支持自定义自动压缩阈值");
+    if (value.toLowerCase() === "off") {
+      out[key] = "off";
+      continue;
+    }
+    const percent = /^\+?(\d+)\s*%$/.exec(value);
+    if (percent && Number(percent[1]) >= 1 && Number(percent[1]) <= 100) {
+      out[key] = `${Number(percent[1])}%`;
+      continue;
+    }
+    const number = value.replace(/[,_]/g, "");
+    const scaled = /^([+]?([0-9]+\.?[0-9]*|\.[0-9]+)(?:e[+-]?\d+)?)\s*([km])$/i.exec(number);
+    const tokens = scaled
+      ? Math.round(Number(scaled[1]) * (scaled[3]?.toLowerCase() === "k" ? 1000 : 1e6))
+      : /^\+?\d+$/.test(number)
+        ? Number(number)
+        : 0;
+    if (tokens < (key === "claude" ? 100000 : 1000) || tokens > 100000000)
+      throw mockError("invalid_input", "自动压缩策略无效");
+    out[key] = String(tokens);
+  }
+  return out;
+}
+
+function cleanRelay(raw: string): string | null {
+  const url = raw.trim();
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    const local = /^(?:localhost|127(?:\.\d+){3}|\[::1\])$/i.test(parsed.hostname);
+    if (
+      !/^wss?:\/\//.test(url) ||
+      /[#\s]/.test(url) ||
+      parsed.username ||
+      parsed.password ||
+      parsed.port === "0" ||
+      (parsed.protocol === "ws:" && !local)
+    )
+      throw mockError("invalid_input");
+    return url.split("?")[0]?.replace(/\/+$/, "") || null;
+  } catch {
+    throw mockError("invalid_input", "中继地址无效");
+  }
 }
 
 export interface MockHub {
@@ -96,22 +152,37 @@ export function createMockHub(
     switch (command.type) {
       case "get_hub_settings":
         return { type: "hub_settings", ...settings };
-      case "update_hub_settings":
+      case "update_hub_settings": {
+        const name = command.name?.trim() ?? settings.name;
+        const minutes = command.idle_minutes ?? settings.idle_minutes;
+        if (
+          !name ||
+          [...name].length > 32 ||
+          !Number.isInteger(minutes) ||
+          minutes < 0 ||
+          minutes > 1440
+        )
+          throw mockError("invalid_input", "名称或休眠时长无效");
         settings = {
-          name: command.name?.trim() || settings.name,
-          idle_minutes: command.idle_minutes ?? settings.idle_minutes,
-          enabled_models: command.enabled_models ?? settings.enabled_models,
+          name,
+          idle_minutes: minutes,
+          enabled_models: command.enabled_models
+            ? cleanModels(command.enabled_models, true)
+            : settings.enabled_models,
           delegated_models:
             command.delegated_models != null
-              ? cleanDelegatedModels(command.delegated_models)
+              ? cleanModels(command.delegated_models)
               : settings.delegated_models,
           relay_url:
-            command.relay_url !== null ? command.relay_url.trim() || null : settings.relay_url,
-          auto_compact: command.auto_compact ?? settings.auto_compact,
+            command.relay_url !== null ? cleanRelay(command.relay_url) : settings.relay_url,
+          auto_compact: command.auto_compact
+            ? cleanCompact(command.auto_compact)
+            : settings.auto_compact,
           browser_mcp_enabled: command.browser_mcp_enabled ?? settings.browser_mcp_enabled,
           model_prefs: settings.model_prefs,
         };
         return { type: "hub_settings", ...settings };
+      }
       case "probe_provider_quotas":
         return {
           type: "quotas",

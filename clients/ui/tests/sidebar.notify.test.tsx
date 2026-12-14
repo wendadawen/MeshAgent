@@ -14,7 +14,8 @@ import { TopBar } from "../src/views/chat/TopBar";
 import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { toneOf } from "../src/views/sidebar/SessionRow";
-import { createTestBridge } from "./fixtures/bridge";
+import * as workspaceMod from "../src/state/workspace";
+import { createTestBridge, testConnectedState } from "./fixtures/bridge";
 
 function makeSession(overrides: Partial<Session> & { id: string; title: string }): Session {
   return {
@@ -44,6 +45,8 @@ function makeSession(overrides: Partial<Session> & { id: string; title: string }
 describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
   beforeEach(() => {
     useMesh.setState({
+      hubId: "hub-1",
+      connection: testConnectedState("hub-1", "Hub"),
       sessions: [],
       activeId: null,
       mode: "chat",
@@ -74,6 +77,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
   it("SessionList 按 pinned_at 倒序置顶，且移动端更多菜单可触发置顶与归档并保留相对时间", async () => {
     const pinSpy = vi.spyOn(actionsMod, "pin").mockResolvedValue(undefined);
     const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
+    vi.spyOn(workspaceMod, "listBgTasks").mockResolvedValue([]);
     const s1 = makeSession({ id: "s1", title: "早置顶", pinned_at: 1000 });
     const s2 = makeSession({ id: "s2", title: "后置顶", pinned_at: 2000 });
     const s3 = makeSession({ id: "s3", title: "普通会话", pinned_at: null });
@@ -144,6 +148,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
 
   it("项目分组归档需二次确认，仅归档该分组内未置顶会话且不误伤置顶会话", async () => {
     const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
+    vi.spyOn(workspaceMod, "listBgTasks").mockResolvedValue([]);
     const pinnedSameDir = makeSession({ id: "p1", title: "置顶保留", cwd: "/tmp", pinned_at: 100 });
     const g1 = makeSession({ id: "g1", title: "临时会话 1", cwd: "/tmp" });
     const g2 = makeSession({ id: "g2", title: "临时会话 2", cwd: "/tmp" });

@@ -1,5 +1,6 @@
 // 顶部更新提示条：发现应用新版本或本机 Hub 版本落后时提示用户确认更新或重启换新。
 
+import { useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
 import { Button } from "../components/controls";
 import { upgradeLocalHub } from "../state/hubActions";
@@ -13,6 +14,15 @@ export function UpdateBanner() {
   const dismissed = useUpdater((s) => s.dismissedVersion);
   const { localOutdated } = useHubStatus();
   const busy = useMesh((s) => s.localHubBusy);
+  const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
+
+  useEffect(() => {
+    if (update.status !== "available") {
+      startingRef.current = false;
+      setStarting(false);
+    }
+  }, [update.status]);
 
   if (update.status === "available") {
     if (dismissed !== update.version) {
@@ -20,8 +30,21 @@ export function UpdateBanner() {
         <div className={`${styles.banner} ${styles.accent}`}>
           <Icon name="download" size={13} />
           发现新版本 v{update.version}
-          <Button size="xs" variant="primary" onClick={() => void installUpdate()}>
-            立即更新
+          <Button
+            size="xs"
+            variant="primary"
+            disabled={starting}
+            onClick={() => {
+              if (startingRef.current) return;
+              startingRef.current = true;
+              setStarting(true);
+              void installUpdate().finally(() => {
+                startingRef.current = false;
+                setStarting(false);
+              });
+            }}
+          >
+            {starting ? "准备中…" : "立即更新"}
           </Button>
           <Button size="xs" onClick={() => dismissUpdateBanner(update.version)}>
             稍后

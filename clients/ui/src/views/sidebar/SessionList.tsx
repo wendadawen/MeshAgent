@@ -1,6 +1,6 @@
 // 侧栏会话列表：仅按顶层主会话组织，搜索归并协作记录到原主会话，归档前整体确认活跃工作。
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, StatusDot } from "../../components/controls";
 import { archive, openNewChat, pin, selectSession } from "../../state/actions";
@@ -93,17 +93,20 @@ function searchMainSessions(sessions: Session[], q: string): { session: Session;
 export function SessionList(props: { query: string; filter?: SessionViewFilter; narrow: boolean }) {
   const filter = props.filter ?? "project";
   const hubId = useMesh((s) => s.hubId);
+  const online = useMesh((s) => s.connection.state === "connected");
   const sessions = useMesh((s) => s.sessions);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
   const runStartedAt = useMesh((s) => s.runStartedAt);
   const [closed, setClosed] = useState<Record<string, boolean>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [checkingArchive, setCheckingArchive] = useState(false);
+  const checkingArchiveRef = useRef(false);
   const [pendingArchive, setPendingArchive] = useState<{ plan: ArchivePlan; epoch: number } | null>(
     null,
   );
   const mountedRef = useRef(true);
   const checkSeqRef = useRef(0);
-  const { armed, trigger } = useConfirmAction();
+  const { armed, trigger, disarm } = useConfirmAction();
 
   useEffect(() => {
     mountedRef.current = true;
@@ -114,8 +117,11 @@ export function SessionList(props: { query: string; filter?: SessionViewFilter; 
 
   useEffect(() => {
     checkSeqRef.current += 1;
+    checkingArchiveRef.current = false;
+    setCheckingArchive(false);
     setPendingArchive(null);
-  }, [hubId]);
+    disarm();
+  }, [hubId, disarm]);
 
   const { waitingCollabParents, busyCollabParents } = useMemo(() => {
     const waiting = new Set<string>();
@@ -134,20 +140,50 @@ export function SessionList(props: { query: string; filter?: SessionViewFilter; 
 
   const archiveIds = (ids: string[]) => void Promise.allSettled(ids.map((id) => archive(id, true)));
 
-  const requestArchive = async (targets: Session[], title: string) => {
+  const requestArchive = useCallback(async (targets: Session[], title: string) => {
+    if (checkingArchiveRef.current || useMesh.getState().connection.state !== "connected") return;
     const epoch = currentHubEpoch();
     const seq = (checkSeqRef.current += 1);
-    const plan = await buildArchivePlan(targets, title);
-    if (!mountedRef.current || checkSeqRef.current !== seq || !isHubEpoch(epoch) || !plan) return;
-    if (plan.reasons.length > 0) setPendingArchive({ plan, epoch });
-    else archiveIds(plan.sessionIds);
-  };
+    checkingArchiveRef.current = true;
+    setCheckingArchive(true);
+    try {
+      const plan = await buildArchivePlan(targets, title);
+      if (!mountedRef.current || checkSeqRef.current !== seq || !isHubEpoch(epoch) || !plan) return;
+      if (plan.reasons.length > 0) setPendingArchive({ plan, epoch });
+      else archiveIds(plan.sessionIds);
+    } finally {
+      if (checkSeqRef.current === seq) {
+        checkingArchiveRef.current = false;
+        if (mountedRef.current) setCheckingArchive(false);
+      }
+    }
+  }, []);
 
   const confirmArchive = () => {
     const current = pendingArchive;
     setPendingArchive(null);
     if (current && isHubEpoch(current.epoch)) archiveIds(current.plan.sessionIds);
   };
+
+  const handleSelect = useCallback((sessionId: string) => {
+    selectSession(sessionId);
+  }, []);
+
+  const handlePin = useCallback((sessionId: string) => {
+    const target = useMesh.getState().sessions.find((item) => item.id === sessionId);
+    if (!target || useMesh.getState().connection.state !== "connected") return;
+    void pin(sessionId, target.pinned_at === null);
+  }, []);
+
+  const handleArchive = useCallback(
+    (sessionId: string) => {
+      const target = useMesh.getState().sessions.find((item) => item.id === sessionId);
+      if (!target || useMesh.getState().connection.state !== "connected") return;
+      if (target.archived) void archive(sessionId, false);
+      else void requestArchive([target], titleOf(target));
+    },
+    [requestArchive],
+  );
 
   const row = (s: Session, note?: string) => (
     <SessionRow
@@ -159,13 +195,21 @@ export function SessionList(props: { query: string; filter?: SessionViewFilter; 
       runStartedAt={runStartedAt[s.id] ?? null}
       waitingCollab={!s.archived && waitingCollabParents.has(s.id)}
       note={note}
-      onSelect={() => selectSession(s.id)}
-      onPin={() => void pin(s.id, s.pinned_at === null)}
-      onArchive={() =>
-        s.archived ? void archive(s.id, false) : void requestArchive([s], titleOf(s))
-      }
+      actionsDisabled={!online || checkingArchive}
+      onSelect={handleSelect}
+      onPin={handlePin}
+      onArchive={handleArchive}
     />
   );
+
+  const { top, pins, groups } = useMemo(() => {
+    const nextTop = sessions.filter((s) => !s.parent_id && !s.archived);
+    const nextPins = nextTop
+      .filter((s) => s.pinned_at !== null)
+      .sort((a, b) => (b.pinned_at ?? 0) - (a.pinned_at ?? 0));
+    const nextGroups = groupByDir(nextTop.filter((s) => s.pinned_at === null));
+    return { top: nextTop, pins: nextPins, groups: nextGroups };
+  }, [sessions]);
 
   const modal = pendingArchive ? (
     <ArchiveConfirmDialog
@@ -191,11 +235,6 @@ export function SessionList(props: { query: string; filter?: SessionViewFilter; 
     );
   }
 
-  const top = sessions.filter((s) => !s.parent_id && !s.archived);
-  const pins = top
-    .filter((s) => s.pinned_at !== null)
-    .sort((a, b) => (b.pinned_at ?? 0) - (a.pinned_at ?? 0));
-  const groups = groupByDir(top.filter((s) => s.pinned_at === null));
   if (top.length === 0) {
     return (
       <>
@@ -262,9 +301,19 @@ export function SessionList(props: { query: string; filter?: SessionViewFilter; 
         return (
           <div key={g.key}>
             <div
+              role="button"
+              tabIndex={0}
+              aria-expanded={!isClosed}
               className={styles.group}
               title={g.dir ?? undefined}
               onClick={() => setClosed((m) => ({ ...m, [g.key]: !isClosed }))}
+              onKeyDown={(e) => {
+                if (e.target !== e.currentTarget) return;
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  setClosed((m) => ({ ...m, [g.key]: !isClosed }));
+                }
+              }}
             >
               <Icon name={isClosed ? "folder" : "chevD"} size={15} className={styles.groupIco} />
               <span className={styles.groupName}>{g.name}</span>
@@ -274,6 +323,7 @@ export function SessionList(props: { query: string; filter?: SessionViewFilter; 
                   <Button
                     size="xs"
                     variant="danger"
+                    disabled={!online || checkingArchive}
                     onClick={() => trigger(g.key, () => requestArchive(g.sessions, g.name))}
                   >
                     归档 {g.sessions.length}
@@ -282,6 +332,7 @@ export function SessionList(props: { query: string; filter?: SessionViewFilter; 
                   <IconButton
                     size="row"
                     className={styles.groupAct}
+                    disabled={!online || checkingArchive}
                     title={`归档「${g.name}」全部 ${g.sessions.length} 个会话`}
                     onClick={() => trigger(g.key, () => requestArchive(g.sessions, g.name))}
                   >
@@ -291,6 +342,7 @@ export function SessionList(props: { query: string; filter?: SessionViewFilter; 
                 <IconButton
                   size="row"
                   className={styles.groupAct}
+                  disabled={!online}
                   title="新建会话"
                   onClick={() => openNewChat({ dir: g.dir, noDir: g.dir === null })}
                 >

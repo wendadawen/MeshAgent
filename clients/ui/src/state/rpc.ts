@@ -54,10 +54,10 @@ export function capabilities() {
 }
 
 /** 发送指令到当前 Hub。 */
-export async function invoke(command: Command): Promise<Reply> {
+export function invoke(command: Command): Promise<Reply> {
   const hubId = useMesh.getState().hubId;
-  if (!hubId) throw fail("disconnected");
-  return requireBridge().invoke(hubId, command);
+  if (!hubId || !bridge) return Promise.reject(fail("disconnected"));
+  return bridge.invoke(hubId, command);
 }
 
 export async function updateHubNetwork(hubId: string, patch: HubNetworkPatch): Promise<HubEntry> {

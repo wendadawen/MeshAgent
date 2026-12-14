@@ -19,17 +19,40 @@ import { useNow } from "../hooks";
 import { Card, EmptyRow, Group } from "./parts";
 import styles from "./Settings.module.css";
 
+function ProcIdleMeta(props: {
+  providerLabel: string;
+  pid: number | null;
+  memoryBytes: number | null;
+  status: Parameters<typeof idleCountdownText>[0];
+  lastActiveAt: number;
+  idleMinutes: number | null;
+}) {
+  const now = useNow(1000);
+  const meta = [
+    props.providerLabel,
+    props.pid !== null ? `PID ${props.pid}` : null,
+    `内存 ${memorySize(props.memoryBytes)}`,
+    idleCountdownText(props.status, props.lastActiveAt, now, props.idleMinutes, "dot"),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return <small className={styles.mono}>{meta}</small>;
+}
+
 export function ProcessCard(props: { online: boolean }) {
   const hubId = useMesh((s) => s.hubId);
   const processes = useMesh((s) => s.processes);
   const sessions = useMesh((s) => s.sessions);
   const providers = useMesh((s) => s.providers);
   const idleMinutes = useMesh((s) => s.idleMinutes);
-  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
-  const busyRef = useRef<Set<string>>(new Set());
+  const [busyActions, setBusyActions] = useState<ReadonlyMap<string, "sleep" | "wake">>(
+    () => new Map(),
+  );
+  const busyRef = useRef<Map<string, "sleep" | "wake">>(new Map());
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshingRef = useRef(false);
   const mountedRef = useRef(true);
   const [showSleeping, setShowSleeping] = useState(false);
-  const now = useNow(processes.length > 0 ? 1000 : null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -40,7 +63,9 @@ export function ProcessCard(props: { online: boolean }) {
 
   useEffect(() => {
     busyRef.current.clear();
-    setBusyIds(new Set());
+    refreshingRef.current = false;
+    setBusyActions(new Map());
+    setRefreshing(false);
   }, [hubId, props.online]);
 
   useEffect(() => {
@@ -55,17 +80,36 @@ export function ProcessCard(props: { online: boolean }) {
     [sessions],
   );
 
-  const runOne = async (sessionId: string, action: (id: string) => Promise<void>) => {
+  const handleRefresh = async () => {
+    if (!props.online || refreshingRef.current) return;
+    const epoch = conn.currentHubEpoch();
+    refreshingRef.current = true;
+    setRefreshing(true);
+    try {
+      await refreshProcesses();
+    } finally {
+      if (conn.isHubEpoch(epoch)) {
+        refreshingRef.current = false;
+        if (mountedRef.current) setRefreshing(false);
+      }
+    }
+  };
+
+  const runOne = async (
+    sessionId: string,
+    kind: "sleep" | "wake",
+    action: (id: string) => Promise<void>,
+  ) => {
     if (busyRef.current.has(sessionId)) return;
     const epoch = conn.currentHubEpoch();
-    busyRef.current.add(sessionId);
-    setBusyIds(new Set(busyRef.current));
+    busyRef.current.set(sessionId, kind);
+    setBusyActions(new Map(busyRef.current));
     try {
       await action(sessionId);
     } finally {
       if (conn.isHubEpoch(epoch)) {
         busyRef.current.delete(sessionId);
-        if (mountedRef.current) setBusyIds(new Set(busyRef.current));
+        if (mountedRef.current) setBusyActions(new Map(busyRef.current));
       }
     }
   };
@@ -75,9 +119,13 @@ export function ProcessCard(props: { online: boolean }) {
       <Group
         title={`后台进程（${processes.length}）`}
         extra={
-          <Button size="xs" disabled={!props.online} onClick={() => void refreshProcesses()}>
-            <Icon name="refresh" size={12} />
-            刷新
+          <Button
+            size="xs"
+            disabled={!props.online || refreshing}
+            onClick={() => void handleRefresh()}
+          >
+            <Icon name="refresh" size={12} spin={refreshing} />
+            {refreshing ? "刷新中…" : "刷新"}
           </Button>
         }
       />
@@ -88,14 +136,7 @@ export function ProcessCard(props: { online: boolean }) {
           processes.map((proc) => {
             const busy = isStatusBusy(proc.status);
             const title = proc.session_title || "新会话";
-            const meta = [
-              VENDOR_NAME[proc.provider],
-              proc.pid !== null ? `PID ${proc.pid}` : null,
-              `内存 ${memorySize(proc.memory_bytes)}`,
-              idleCountdownText(proc.status, proc.last_active_at, now, idleMinutes, "dot"),
-            ]
-              .filter(Boolean)
-              .join(" · ");
+            const actionKind = busyActions.get(proc.session_id);
             return (
               <div key={proc.session_id} className={styles.row}>
                 <StatusDot tone={busy ? "running" : "online"} />
@@ -110,15 +151,22 @@ export function ProcessCard(props: { online: boolean }) {
                       {title}
                     </button>
                   </b>
-                  <small className={styles.mono}>{meta}</small>
+                  <ProcIdleMeta
+                    providerLabel={VENDOR_NAME[proc.provider]}
+                    pid={proc.pid}
+                    memoryBytes={proc.memory_bytes}
+                    status={proc.status}
+                    lastActiveAt={proc.last_active_at}
+                    idleMinutes={idleMinutes}
+                  />
                 </div>
                 <Button
                   size="xs"
-                  disabled={!props.online || busy || busyIds.has(proc.session_id)}
+                  disabled={!props.online || busy || actionKind !== undefined}
                   title={busy ? "运行中无法休眠" : "休眠进程"}
-                  onClick={() => void runOne(proc.session_id, sleepSession)}
+                  onClick={() => void runOne(proc.session_id, "sleep", sleepSession)}
                 >
-                  休眠
+                  {actionKind === "sleep" ? "休眠中…" : "休眠"}
                 </Button>
               </div>
             );
@@ -165,10 +213,10 @@ export function ProcessCard(props: { online: boolean }) {
                   </div>
                   <Button
                     size="xs"
-                    disabled={!props.online || busyIds.has(s.id)}
-                    onClick={() => void runOne(s.id, wakeSession)}
+                    disabled={!props.online || busyActions.has(s.id)}
+                    onClick={() => void runOne(s.id, "wake", wakeSession)}
                   >
-                    {busyIds.has(s.id) ? "启动中…" : "启动"}
+                    {busyActions.get(s.id) === "wake" ? "启动中…" : "启动"}
                   </Button>
                 </div>
               ))}

@@ -298,13 +298,21 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     });
 
     render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
-    fireEvent.click(screen.getByRole("button", { name: /协作/ }));
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "协作会话" })).getByRole("button", {
+        name: /协作/,
+      }),
+    );
     fireEvent.click(screen.getByRole("button", { name: /历史协作（1）/ }));
     fireEvent.click(screen.getByRole("button", { name: /协议核对/ }));
     fireEvent.click(screen.getByRole("button", { name: /第 1 轮/ }));
 
     act(() => useMesh.setState({ activeId: "s-cursor" }));
-    fireEvent.click(screen.getByRole("button", { name: /协作/ }));
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "协作会话" })).getByRole("button", {
+        name: /协作/,
+      }),
+    );
     fireEvent.click(screen.getByRole("button", { name: /B项/ }));
     fireEvent.click(screen.getByRole("button", { name: /第 1 轮/ }));
     await waitFor(() => expect(screen.getByText("会话B真实内容")).toBeTruthy());

@@ -12,6 +12,7 @@ import type {
 } from "../protocol";
 import type { BridgeEvent, ClientBridge, HubConnectionState, UpdateConfig } from "./interface";
 import {
+  mockProcesses,
   DEMO_QUESTION_ITEMS,
   DEMO_REPLY_OK,
   DEMO_USAGE,
@@ -26,7 +27,12 @@ import {
 import { MOCK_HUB_ID as HUB, createMockHub, mockError } from "./mockHub";
 import { createMockWorkspaceHandler } from "./mockWorkspace";
 
+type PendingEvent = Extract<Event, { type: "approval_requested" | "question_requested" }>;
+
 interface Run {
+  pending?: PendingEvent;
+  snapshot: Session;
+  waitMs: number;
   turnId: string;
   stopped: boolean;
   resolve: ((answer: string | null) => void) | null;
@@ -145,13 +151,17 @@ export function createMockBridge(
     }
   }
 
-  async function wait(sid: string, run: Run, event: Event): Promise<string | null> {
+  async function wait(sid: string, run: Run, event: PendingEvent): Promise<string | null> {
+    const start = Date.now();
+    run.pending = event;
     patch(sid, { status: "waiting_approval" });
     const res = await new Promise<string | null>((resolve) => {
       run.resolve = resolve;
       push(sid, event);
     });
+    run.waitMs += Date.now() - start;
     run.resolve = null;
+    delete run.pending;
     if (!run.stopped) patch(sid, { status: "running" });
     return res;
   }
@@ -159,7 +169,13 @@ export function createMockBridge(
   async function turn(sid: string, text: string) {
     const started = Date.now();
     const turnId = `t${started}`;
-    const run: Run = { turnId, stopped: false, resolve: null };
+    const run: Run = {
+      turnId,
+      stopped: false,
+      resolve: null,
+      snapshot: { ...need(sid) },
+      waitMs: 0,
+    };
     runs.set(sid, run);
     patch(sid, { status: "running", unread: false });
     push(sid, { type: "turn_started", turn_id: turnId, kind: "chat" });
@@ -217,17 +233,14 @@ export function createMockBridge(
     runs.delete(sid);
     const s = find(sid);
     const used = (s?.context_used ?? 0) + 2600;
-    const model = s
-      ? [s.model, s.effort, s.fast ? "fast" : null].filter(Boolean).join(" · ")
-      : null;
     push(sid, { type: "context_updated", used, limit: s?.context_limit ?? 0 });
     push(
       sid,
-      turnDoneEvent(turnId, s, {
+      turnDoneEvent(turnId, run.snapshot, {
         ok: !run.stopped,
         interrupted: run.stopped,
-        durationMs: Date.now() - started,
-        model,
+        durationMs: Math.max(0, Date.now() - started - run.waitMs),
+        waitMs: run.waitMs,
         usage: DEMO_USAGE,
       }),
     );
@@ -277,6 +290,7 @@ export function createMockBridge(
         return { type: "sessions", sessions: sessions.map((s) => ({ ...s })) };
       case "get_session": {
         const s = need(command.session_id);
+        const pending = runs.get(s.id)?.pending;
         const before = command.before_seq;
         const limit = command.limit ?? 300;
         const matched = history.filter(
@@ -289,8 +303,8 @@ export function createMockBridge(
           events: hasMore ? matched.slice(-limit) : matched,
           has_more: hasMore,
           queue: [...(queues.get(s.id) ?? [])],
-          pending_approvals: [],
-          pending_questions: [],
+          pending_approvals: pending?.type === "approval_requested" ? [pending.request] : [],
+          pending_questions: pending?.type === "question_requested" ? [pending.request] : [],
           collab: before === null && !s.parent_id ? (ext?.listCollab?.(s.id) ?? []) : [],
         };
       }
@@ -349,7 +363,7 @@ export function createMockBridge(
         return { type: "session", ...s };
       }
       case "send_message":
-        return send(command.session_id, command.text, command.images, command.steer);
+        return send(need(command.session_id).id, command.text, command.images, command.steer);
       case "promote_queued_message": {
         const list = [...(queues.get(command.session_id) ?? [])];
         const idx = list.findIndex((q) => q.id === command.queue_id);
@@ -377,6 +391,16 @@ export function createMockBridge(
       case "respond_approval":
       case "respond_question": {
         const isAppr = command.type === "respond_approval";
+        const run = runs.get(command.session_id);
+        const pending = run?.pending;
+        if (
+          !run?.resolve ||
+          !pending ||
+          pending.type !== (isAppr ? "approval_requested" : "question_requested") ||
+          pending.request.id !== (isAppr ? command.approval_id : command.question_id)
+        )
+          throw mockError("not_found");
+        delete run.pending;
         push(
           command.session_id,
           isAppr
@@ -392,7 +416,7 @@ export function createMockBridge(
                 resolved_by: "human",
               },
         );
-        runs.get(command.session_id)?.resolve?.(isAppr ? command.decision : command.answer);
+        run.resolve(isAppr ? command.decision : command.answer);
         return { type: "ok" };
       }
       case "set_session_model": {
@@ -461,7 +485,13 @@ export function createMockBridge(
         const cur = find(sid);
         const used = Math.round((cur?.context_used ?? 0) * 0.2);
         push(sid, { type: "turn_started", turn_id: turnId, kind: "compact" });
-        push(sid, { type: "context_updated", used, limit: cur?.context_limit ?? 0 });
+        push(sid, {
+          type: "context_updated",
+          used,
+          limit: cur?.context_limit ?? 0,
+          measured: true,
+          reset: "compact",
+        });
         push(
           sid,
           turnDoneEvent(turnId, cur, {
@@ -476,26 +506,11 @@ export function createMockBridge(
         return { type: "ok" };
       }
       case "list_processes":
-        return {
-          type: "processes",
-          processes: sessions
-            .filter((s) => s.process_alive)
-            .map((s, idx) => ({
-              session_id: s.id,
-              session_title: s.title,
-              provider: s.provider,
-              model: s.model,
-              status: s.status,
-              pid: 42000 + idx,
-              memory_bytes: 128 * 1024 * 1024,
-              last_active_at: s.updated_at,
-              started_at: s.updated_at - 60_000,
-            })),
-        };
+        return mockProcesses(sessions);
       case "wake_session":
       case "sleep_session": {
-        const s = find(command.session_id);
-        if (!s) return { type: "ok" };
+        const s = need(command.session_id);
+        if (s.archived && command.type === "wake_session") throw mockError("session_archived");
         patch(s.id, { process_alive: command.type === "wake_session" });
         return { type: "session", ...s };
       }
