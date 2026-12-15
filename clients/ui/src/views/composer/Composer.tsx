@@ -96,7 +96,7 @@ export const Composer = memo(
     const modelRef = useRef<HTMLDivElement>(null);
     const closeModel = useCallback(() => setModelOpen(false), []);
     useDismiss(modelRef, modelOpen, closeModel);
-    const { text, textRef, flushText, commitLocalText } = useComposerDraft({
+    const { hasText, textRef, flushText, commitLocalText } = useComposerDraft({
       sid,
       hubId,
       storeDraft,
@@ -118,7 +118,7 @@ export const Composer = memo(
     const primary = steer ? "插话" : busy ? "加入排队" : "发送";
     const model = models.find((m) => m.id === session.model);
     const imagesOk = model?.supports_image ?? true;
-    const hasInput = text.trim().length > 0 || draftImages.length > 0;
+    const hasInput = hasText || draftImages.length > 0;
 
     const focusInput = useCallback(() => {
       const el = input.current;
@@ -354,7 +354,7 @@ export const Composer = memo(
               rows={1}
               disabled={archived}
               enterKeyHint={hasKeyboard && sendKey === "enter" ? "send" : "enter"}
-              value={text}
+              defaultValue={textRef.current}
               placeholder={
                 archived ? "已归档，恢复后可继续" : `发消息给 ${VENDOR_NAME[session.provider]}`
               }

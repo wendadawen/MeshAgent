@@ -508,3 +508,44 @@ it("并行粘贴按会话串行合并，后一批基于最新草稿校验张数�
     true,
   );
 });
+
+it("连续同行打字不反复写全局草稿也不先缩成 0px 强制回流，Enter 发送仍立刻清空", () => {
+  const rafQueue: FrameRequestCallback[] = [];
+  vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+    rafQueue.push(cb);
+    return rafQueue.length;
+  });
+  vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => undefined);
+
+  let storeUpdates = 0;
+  const off = useMesh.subscribe(() => {
+    storeUpdates += 1;
+  });
+  try {
+    render(<Composer session={session} />);
+    const input = screen.getByRole<HTMLTextAreaElement>("textbox");
+    Object.defineProperty(input, "clientHeight", { configurable: true, get: () => 40 });
+    Object.defineProperty(input, "scrollHeight", { configurable: true, get: () => 40 });
+    const setPropSpy = vi.spyOn(input.style, "setProperty");
+
+    // 首个字符跨越空->非空边界会刷新一次按钮与 store，后续连续同行按键零 store 扇出、零 --ta-h:0px 回流
+    fireEvent.change(input, { target: { value: "你" } });
+    const afterFirst = storeUpdates;
+    for (const next of ["你好", "你好世", "你好世界", "你好世界测", "你好世界测试"]) {
+      fireEvent.change(input, { target: { value: next } });
+    }
+    act(() => {
+      while (rafQueue.length > 0) rafQueue.shift()?.(16);
+    });
+    expect(storeUpdates).toBe(afterFirst);
+    expect(setPropSpy).not.toHaveBeenCalledWith("--ta-h", "0px");
+
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 13 });
+    expect(input.value).toBe("");
+    expect(connection.invoke).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "send_message", text: "你好世界测试" }),
+    );
+  } finally {
+    off();
+  }
+});

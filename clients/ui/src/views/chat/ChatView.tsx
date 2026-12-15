@@ -21,7 +21,7 @@ import {
 } from "../../state/actions";
 import { registerBackHandler } from "../../state/back";
 import { clearNotificationTarget, consumeNotificationTarget } from "../../state/notificationTarget";
-import { useActiveSession, useTimeline } from "../../state/selectors";
+import { sessionById, useActiveSession, useTimeline } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { setNarrowView } from "../../state/ui";
@@ -234,7 +234,7 @@ function ChatScroll(props: {
     const s = useMesh.getState();
     const hasTarget = s.notificationTarget !== null;
     const isUnread =
-      props.session.unread || s.sessions.some((x) => x.id === props.session.id && x.unread);
+      props.session.unread || Boolean(sessionById(s.sessions, props.session.id)?.unread);
     if (!hasTarget && !isUnread) return;
     if (hasTarget) clearNotificationTarget();
     if (

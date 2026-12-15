@@ -283,17 +283,13 @@ const LiveMarkdown = memo(function LiveMarkdown(props: {
   text: string;
   live: boolean;
 }) {
+  const shown = useSmoothText(props.text, props.live);
   const openLink = useCallback(
     (url: string) => handleMarkdownLink(props.sessionId, url),
     [props.sessionId],
   );
   return (
-    <Markdown
-      text={props.text}
-      streaming={props.live}
-      onOpenLink={openLink}
-      onCopy={writeClipboard}
-    />
+    <Markdown text={shown} streaming={props.live} onOpenLink={openLink} onCopy={writeClipboard} />
   );
 });
 

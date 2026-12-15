@@ -175,9 +175,9 @@ function avoidSplitSurrogate(text: string, index: number): number {
   return code >= 0xd800 && code <= 0xdbff ? index + 1 : index;
 }
 
-const SMOOTH_MIN_FRAME_MS = 33;
+const SMOOTH_MIN_FRAME_MS = 15;
 
-/** 流式回复时按帧限流（≤ ~30fps）平滑追赶新增文本；挂载时直接展示已有内容，持续流式批次下不取消在途 rAF。 */
+/** 流式回复时按 ~60fps 节拍平滑追赶新增文本；挂载时直接展示已有内容，持续流式批次下不取消在途 rAF。 */
 export function useSmoothText(target: string, live: boolean): string {
   const [shown, setShown] = useState(() => target.length);
   const shownRef = useRef(shown);
@@ -212,6 +212,10 @@ export function useSmoothText(target: string, live: boolean): string {
         rafRef.current = window.requestAnimationFrame(step);
         return;
       }
+      const dt =
+        lastFrameAtRef.current === null
+          ? 16
+          : Math.min(64, Math.max(12, ts - lastFrameAtRef.current));
       lastFrameAtRef.current = ts;
       const latest = targetRef.current;
       const cur = shownRef.current;
@@ -224,7 +228,9 @@ export function useSmoothText(target: string, live: boolean): string {
         return;
       }
       const backlog = latest.length - cur;
-      const nextRaw = Math.min(latest.length, cur + Math.max(8, Math.ceil(backlog / 4)));
+      const frames = dt / 16;
+      const stepChars = Math.max(Math.ceil(2 * frames), Math.ceil((backlog / 5) * frames));
+      const nextRaw = Math.min(latest.length, cur + stepChars);
       const next = avoidSplitSurrogate(latest, nextRaw);
       shownRef.current = next;
       setShown(next);
