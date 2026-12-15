@@ -22,7 +22,7 @@ exclude = [
 
 # 所有子模块共用的基础元信息
 [workspace.package]
-version = "0.7.7"
+version = "0.7.8"
 edition = "2024"
 license = "PolyForm-Noncommercial-1.0.0"
 repository = "https://github.com/wendadawen/MeshAgent"
