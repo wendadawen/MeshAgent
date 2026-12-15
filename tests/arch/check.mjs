@@ -197,20 +197,24 @@ function checkRustHygiene() {
 function checkVersionConsistency() {
   const readTomlVer = (p) =>
     fs.readFileSync(path.join(ROOT, p), "utf8").match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1];
+  const hasWorkspaceVer = (p) =>
+    /^\s*version\.workspace\s*=\s*true\b/m.test(fs.readFileSync(path.join(ROOT, p), "utf8"));
   const readJsonVer = (p) => JSON.parse(fs.readFileSync(path.join(ROOT, p), "utf8")).version;
+  const base = readTomlVer("Cargo.toml");
+  for (const member of ["clients/desktop/src-tauri/Cargo.toml", "clients/mobile/src-tauri/Cargo.toml"]) {
+    if (!hasWorkspaceVer(member)) {
+      fail("version-sync", `${member} 必须使用 version.workspace = true 继承根 Cargo.toml 版本`);
+    }
+  }
   const targets = [
-    ["Cargo.toml", readTomlVer("Cargo.toml")],
-    ["clients/desktop/src-tauri/Cargo.toml", readTomlVer("clients/desktop/src-tauri/Cargo.toml")],
     ["clients/desktop/src-tauri/tauri.conf.json", readJsonVer("clients/desktop/src-tauri/tauri.conf.json")],
     ["clients/desktop/package.json", readJsonVer("clients/desktop/package.json")],
-    ["clients/mobile/src-tauri/Cargo.toml", readTomlVer("clients/mobile/src-tauri/Cargo.toml")],
     ["clients/mobile/src-tauri/tauri.conf.json", readJsonVer("clients/mobile/src-tauri/tauri.conf.json")],
     ["clients/mobile/package.json", readJsonVer("clients/mobile/package.json")],
     ["clients/ui/package.json", readJsonVer("clients/ui/package.json")],
   ];
-  const base = targets[0][1];
   for (const [file, ver] of targets) {
-    if (!ver || ver !== base) {
+    if (!base || !ver || ver !== base) {
       fail("version-sync", `${file} 版本号为 ${ver ?? "缺失"}，与根 Cargo.toml (${base}) 不一致`);
     }
   }
@@ -218,9 +222,9 @@ function checkVersionConsistency() {
 
 // 6. 校验强耦合 CSS-ABI 依赖（KaTeX HTML 生成器与 CSS 样式表）版本一致，防止类名裂脑导致静默排版崩坏
 function checkKatexAbiConsistency() {
-  const lockPath = path.join(ROOT, "clients/ui/package-lock.json");
+  const lockPath = path.join(ROOT, "package-lock.json");
   if (!fs.existsSync(lockPath)) {
-    fail("katex-abi-sync", "缺少 clients/ui/package-lock.json，无法校验 KaTeX ABI 版本一致性");
+    fail("katex-abi-sync", "缺少根 package-lock.json，无法校验 KaTeX ABI 版本一致性");
     return;
   }
   const lock = JSON.parse(fs.readFileSync(lockPath, "utf8"));

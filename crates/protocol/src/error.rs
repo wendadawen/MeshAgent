@@ -5,10 +5,12 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use ts_rs::TS;
 
 /// 稳定错误码。新增错误码须同步补齐前端文案表。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     /// Link 凭证无效或已被撤销。
@@ -75,7 +77,8 @@ pub enum ErrorCode {
 }
 
 /// 统一结构化错误载荷。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct ErrorPayload {
     pub code: ErrorCode,
     /// 原始技术说明（CLI 输出、IO 错误等），仅供展开排查；错误码已能说清时为空。

@@ -3,12 +3,14 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use ts_rs::TS;
 
 use crate::ProviderKind;
 
 /// 创建会话或切换 Agent 时的模型参数选择（`model` 为空表示采用厂商默认模型）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct ModelSelection {
     #[serde(default)]
     pub model: Option<String>,
@@ -19,32 +21,34 @@ pub struct ModelSelection {
     #[serde(default)]
     pub thinking: bool,
     #[serde(default)]
-    #[ts(optional)]
+    #[cfg_attr(test, ts(optional))]
     pub context_tier: Option<String>,
 }
 
 /// 单个 Agent 最近一次由用户显式确认的模型参数偏好（不含权限、工作目录、密钥或草稿）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct ModelPref {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(test, ts(optional))]
     pub effort: Option<String>,
     #[serde(default)]
     pub fast: bool,
     #[serde(default)]
     pub thinking: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(test, ts(optional))]
     pub context_tier: Option<String>,
 }
 
 /// 单个 Hub 内按 Agent 隔离的模型偏好集合（仅记录用户显式确认项）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct ModelPrefs {
     /// 最近一次用户显式确认使用的 Agent。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(test, ts(optional))]
     pub last_provider: Option<ProviderKind>,
     /// 各 Agent 最近一次显式确认的模型参数。
     #[serde(default)]

@@ -1,12 +1,14 @@
 //! 对话内协作轮次与协作子会话数据结构。
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use ts_rs::TS;
 
 use crate::{ProviderKind, SessionStatus};
 
 /// 协作轮次执行状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "snake_case")]
 pub enum CollabTurnStatus {
     Running,
@@ -16,7 +18,8 @@ pub enum CollabTurnStatus {
 }
 
 /// 单次父派工协作轮次快照（以 `start_seq..=end_seq` 引用子会话事件区间，不落全量正文）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct CollabTurn {
     pub turn_id: String,
     pub parent_id: String,
@@ -24,10 +27,10 @@ pub struct CollabTurn {
     pub round: u32,
     pub status: CollabTurnStatus,
     #[serde(default)]
-    #[ts(type = "number | null")]
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub start_seq: Option<u64>,
     #[serde(default)]
-    #[ts(type = "number | null")]
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub end_seq: Option<u64>,
     /// 有界短摘要，不落全量正文。
     #[serde(default)]
@@ -35,17 +38,18 @@ pub struct CollabTurn {
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
-    #[ts(type = "number | null")]
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub handled_at: Option<i64>,
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub created_at: i64,
     #[serde(default)]
-    #[ts(type = "number | null")]
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub finished_at: Option<i64>,
 }
 
 /// 主会话协作视图中的单个协作子会话快照。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct CollabChild {
     pub child_id: String,
     pub title: String,

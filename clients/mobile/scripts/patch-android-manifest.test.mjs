@@ -202,6 +202,7 @@ test("patchBuildGradleKts 注入去重复 Rust 编译守卫且幂等", () => {
   assert.match(once, /MESH_SKIP_GRADLE_RUST_BUILD/);
   assert.match(once, /libmesh_mobile_lib\.so/);
   assert.match(once, /providers\.environmentVariable/);
-  assert.match(once, /layout\.projectDirectory\.file/);
+  assert.match(once, /enabled = false/);
+  assert.doesNotMatch(once, /onlyIf/);
   assert.equal(patchBuildGradleKts(once), once);
 });

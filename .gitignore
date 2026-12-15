@@ -1,7 +1,5 @@
 # Rust / Cargo
 /target/
-/target-desktop/
-/target-mobile/
 **/target/
 .playwright-mcp/
 **/*.rs.bk

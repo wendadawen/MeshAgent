@@ -1,4 +1,4 @@
-# GitHub Actions 自动化检查配置（四路并行 + mold 极速链接 + 独立 target 防缓存互踩）
+# GitHub Actions 自动化检查配置（单一 Cargo/npm Workspace + 四路并行 + mold 极速链接）
 
 name: CI
 
@@ -22,9 +22,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: clients/ui/package-lock.json
+          cache-dependency-path: package-lock.json
       - run: node tests/arch/check.mjs
-      - run: npm --prefix clients/ui ci
+      - run: npm ci
       - run: make test-ui
       - run: npm --prefix clients/ui run bundle
       - run: node --test clients/mobile/scripts/patch-android-manifest.test.mjs
@@ -40,20 +40,19 @@ jobs:
       - name: 安装 mold 链接器
         run: |
           sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends mold
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: . -> target
-      - name: 格式、Clippy、工作区单测与 E2E
+      - name: 格式、Clippy、核心工作区单测与 E2E
         env:
           MESH_E2E_QUICK_DOWNLOAD: "0"
         run: |
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace --lib --bins --tests
+          cargo clippy --workspace --exclude mesh-desktop --exclude mesh-mobile --all-targets -- -D warnings
+          cargo test --workspace --exclude mesh-desktop --exclude mesh-mobile --lib --bins --tests
           git diff --exit-code clients/ui/src/protocol/generated
           test -z "$(git status --porcelain clients/ui/src/protocol/generated)" || {
             echo "错误：clients/ui/src/protocol/generated 存在未提交的新增或未跟踪文件"
@@ -71,24 +70,19 @@ jobs:
       - name: 安装 mold 与 Linux 桌面端依赖
         run: |
           sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends \
             mold libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      # 根工作区（mesh-server）与桌面端分离 target 目录，彻底消除缓存互踩重编
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            . -> target
-            clients/desktop/src-tauri -> target-desktop
       - name: 编译后台并校验桌面端
         run: |
-          cargo build -p mesh-server
           mkdir -p clients/ui/dist
-          cargo fmt --manifest-path clients/desktop/src-tauri/Cargo.toml -- --check
-          CARGO_TARGET_DIR="$PWD/target-desktop" cargo clippy --manifest-path clients/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
-          CARGO_TARGET_DIR="$PWD/target-desktop" cargo test --manifest-path clients/desktop/src-tauri/Cargo.toml --lib --bins --tests
+          cargo build -p mesh-server
+          cargo clippy -p mesh-desktop --all-targets -- -D warnings
+          cargo test -p mesh-desktop --lib --bins --tests
 
   mobile-check:
     name: 移动端原生壳检查与单测
@@ -101,17 +95,15 @@ jobs:
       - name: 安装 mold 与 Linux 原生壳依赖
         run: |
           sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends \
             mold libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: clients/mobile/src-tauri -> target
       - name: 校验移动端
         run: |
           mkdir -p clients/ui/dist
-          cargo fmt --manifest-path clients/mobile/src-tauri/Cargo.toml -- --check
-          cargo clippy --manifest-path clients/mobile/src-tauri/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path clients/mobile/src-tauri/Cargo.toml --lib --bins --tests
+          cargo clippy -p mesh-mobile --all-targets -- -D warnings
+          cargo test -p mesh-mobile --lib --bins --tests

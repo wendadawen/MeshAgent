@@ -33,6 +33,8 @@ pub struct LocalHubOptions {
     pub data_dir: Option<PathBuf>,
     pub bind_addr: Option<String>,
     pub server_bin: Option<PathBuf>,
+    /// 优雅停止等待超时（默认 `GRACEFUL_STOP_TIMEOUT`，集成测试可注入短超时加速 SIGKILL 升级验证）。
+    pub graceful_stop_timeout: Option<Duration>,
 }
 
 /// 同机 Hub 管理器。
@@ -192,10 +194,16 @@ impl LocalHub {
         Err(format!("同机 Hub 未在 {} 秒内就绪", READY_WAIT.as_secs()))
     }
 
+    fn graceful_stop_timeout(&self) -> Duration {
+        self.options
+            .graceful_stop_timeout
+            .unwrap_or(GRACEFUL_STOP_TIMEOUT)
+    }
+
     /// 优雅停止由本桌面端拉起的托管 `mesh-server` 子进程（Unix 先发 `SIGTERM` 等待退出，超时再升级 `SIGKILL`）。
     pub fn stop_managed(&self) {
         if let Some(mut child) = self.take_managed_child() {
-            stop::terminate_child_gracefully(&mut child, GRACEFUL_STOP_TIMEOUT);
+            stop::terminate_child_gracefully(&mut child, self.graceful_stop_timeout());
         }
     }
 
@@ -204,8 +212,9 @@ impl LocalHub {
         let Some(mut child) = self.take_managed_child() else {
             return;
         };
+        let timeout = self.graceful_stop_timeout();
         let _ = tokio::task::spawn_blocking(move || {
-            stop::terminate_child_gracefully(&mut child, GRACEFUL_STOP_TIMEOUT);
+            stop::terminate_child_gracefully(&mut child, timeout);
         })
         .await;
     }
@@ -222,11 +231,12 @@ impl LocalHub {
         let pid = meta.and_then(|meta| meta.pid);
         let embedded = self.embedded_server_bin();
         let managed = lock_child(&self.child)?.take();
+        let graceful_timeout = self.graceful_stop_timeout();
         let stopped = tokio::task::spawn_blocking(move || {
             if let Some(mut child) = managed
                 && child.try_wait().map_err(|err| err.to_string())?.is_none()
             {
-                stop::terminate_child_gracefully(&mut child, GRACEFUL_STOP_TIMEOUT);
+                stop::terminate_child_gracefully(&mut child, graceful_timeout);
                 return match child.try_wait() {
                     Ok(Some(_)) => Ok(true),
                     Ok(None) => Err("托管 Hub 未退出".to_owned()),
@@ -240,7 +250,7 @@ impl LocalHub {
                 return Ok(false);
             }
             tracing::info!(pid, path = %bin.display(), "升级前优雅停止复用态内嵌同机 Hub");
-            stop::terminate_pid_gracefully(pid, &bin, GRACEFUL_STOP_TIMEOUT);
+            stop::terminate_pid_gracefully(pid, &bin, graceful_timeout);
             if stop::process_matches_executable(pid, &bin) {
                 return Err(format!("内嵌 Hub（PID {pid}）未退出"));
             }

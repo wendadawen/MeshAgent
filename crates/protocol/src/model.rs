@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use ts_rs::TS;
 
 pub use crate::model_prefs::{ModelPref, ModelPrefs, ModelSelection};
@@ -13,7 +14,8 @@ fn default_true() -> bool {
 }
 
 /// 支持的 Agent 厂商标识。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     /// Cursor CLI（`agent acp`）。
@@ -42,7 +44,8 @@ impl ProviderKind {
 }
 
 /// 会话工具执行权限档位。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
     /// 默认全自动放行。
@@ -53,7 +56,8 @@ pub enum PermissionMode {
 }
 
 /// 会话当前运行状态。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "snake_case")]
 pub enum SessionStatus {
     /// 空闲，可立即接收新消息。
@@ -68,7 +72,8 @@ pub enum SessionStatus {
 }
 
 /// 单个可选模型族信息（由驱动屏蔽底层参数拼接差异）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct ModelInfo {
     /// 模型族基础 ID（如 `grok-4.7`、`gpt-5.6-sol`、`gemini-4-neon`、`sonnet`）。
     pub id: String,
@@ -101,7 +106,8 @@ pub struct ModelInfo {
 }
 
 /// 厂商自动压缩支持规格（由驱动声明、服务端与前端共同以此为单一事实源）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum AutoCompactSpec {
     /// 支持自定义自动压缩阈值。
@@ -120,7 +126,8 @@ pub enum AutoCompactSpec {
 }
 
 /// 厂商驱动运行态探测信息。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct ProviderInfo {
     pub kind: ProviderKind,
     pub label: String,
@@ -142,7 +149,8 @@ pub struct ProviderInfo {
 }
 
 /// 统一会话实体（普通会话与父/子会话共用同一数据结构）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct Session {
     pub id: String,
     pub title: String,
@@ -162,7 +170,7 @@ pub struct Session {
     pub context_tier: Option<String>,
     /// 此会话在各 Agent 中最近使用的模型配置（仅含展示/切回所需的模型参数，不含后端检查点）。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[ts(as = "Option<BTreeMap<ProviderKind, ModelPref>>", optional)]
+    #[cfg_attr(test, ts(as = "Option<BTreeMap<ProviderKind, ModelPref>>", optional))]
     pub agent_models: BTreeMap<ProviderKind, ModelPref>,
     /// 项目工作目录；为空表示无项目（侧栏归入「无项目」，后台使用独立沙箱目录）。
     #[serde(default)]
@@ -179,26 +187,27 @@ pub struct Session {
     pub unread: bool,
     /// 会话置顶时间戳（毫秒）；非空表示已置顶，并按此值倒序排列实现跨端同步置顶。
     #[serde(default)]
-    #[ts(type = "number | null")]
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub pinned_at: Option<i64>,
     /// 当前上下文已使用 token 数（若厂商上报）。
-    #[ts(type = "number | null")]
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub context_used: Option<u64>,
     /// 模型上下文上限 token 数；0 表示尚未接入。
     #[serde(default)]
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub context_limit: u64,
     /// 当前会话在 Hub 后台是否持有存活的常驻 CLI 子进程（纯运行态，不落盘）。
     #[serde(default)]
     pub process_alive: bool,
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub created_at: i64,
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub updated_at: i64,
 }
 
 /// 单个会话后台常驻 CLI 子进程的实时快照（PID、内存占用与活跃时间）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct SessionProcessInfo {
     pub session_id: String,
     pub session_title: String,
@@ -208,18 +217,19 @@ pub struct SessionProcessInfo {
     /// 操作系统进程 ID（拉起中或测试驱动可能为空）。
     pub pid: Option<u32>,
     /// 进程树常驻内存（RSS，字节）；平台不支持或进程刚退出时为空。
-    #[ts(type = "number | null")]
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub memory_bytes: Option<u64>,
     /// 最近一次活跃的 Unix 毫秒时间戳。
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub last_active_at: i64,
     /// 子进程启动的 Unix 毫秒时间戳。
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub started_at: i64,
 }
 
 /// 图片附件（仅支持图片输入）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct ImageAttachment {
     pub name: String,
     pub mime_type: String,
@@ -228,18 +238,20 @@ pub struct ImageAttachment {
 }
 
 /// 忙时排队等待发送的用户消息。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct QueuedMessage {
     pub id: String,
     pub text: String,
     #[serde(default)]
     pub images: Vec<ImageAttachment>,
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub queued_at: i64,
 }
 
 /// 审批或提问的决策者来源。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionActor {
     #[default]
@@ -248,7 +260,8 @@ pub enum DecisionActor {
 }
 
 /// 工具审批决策。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
     Allow,
@@ -256,26 +269,29 @@ pub enum ApprovalDecision {
 }
 
 /// 待确认的工具审批请求。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct ApprovalRequest {
     pub id: String,
     pub session_id: String,
     pub tool_name: String,
     pub summary: String,
     pub detail: Option<String>,
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub created_at: i64,
 }
 
 /// Agent 提问的快捷选项。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct QuestionOption {
     pub id: String,
     pub label: String,
 }
 
 /// 单个结构化子问题（支持单选、多选或自由补充，供四家 CLI 统一呈现）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct QuestionItem {
     pub id: String,
     pub prompt: String,
@@ -286,7 +302,8 @@ pub struct QuestionItem {
 }
 
 /// Agent 发起的待回答提问请求。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct QuestionRequest {
     pub id: String,
     pub session_id: String,
@@ -299,7 +316,7 @@ pub struct QuestionRequest {
     /// 子会话提问先由父会话裁决期间为 `true`；上报给人或顶层会话为 `false`。
     #[serde(default)]
     pub awaiting_parent: bool,
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub created_at: i64,
 }
 
@@ -316,7 +333,8 @@ impl QuestionRequest {
 }
 
 /// 会话上下文曲线上的回落/重置类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "snake_case")]
 pub enum ContextResetKind {
     Compact,
@@ -324,30 +342,32 @@ pub enum ContextResetKind {
 }
 
 /// 会话上下文长度变化采样点（由 Hub 从完整持久化事件流聚合）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct ContextSample {
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub seq: u64,
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub ts: i64,
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub used: u64,
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub limit: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(test, ts(optional))]
     pub reset: Option<ContextResetKind>,
     // 边界标记可以没有对应的 token 水位。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(test, ts(optional))]
     pub measured: Option<bool>,
 }
 
 /// 会话全量统计与上下文变化曲线（自建会话起的权威聚合，确保多端一致）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct SessionStats {
     /// 已纳入本次统计的最新事件序号（前端增量叠加实时事件时的精确去重基线）。
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub as_of_seq: u64,
     pub turn_count: u32,
     pub total_usage: TurnUsage,
@@ -355,31 +375,34 @@ pub struct SessionStats {
     pub context_history: Vec<ContextSample>,
     // 统计基于原始事件，与曲线展示采样无关。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(type = "number", optional)]
+    #[cfg_attr(test, ts(type = "number", optional))]
     pub context_peak: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(test, ts(optional))]
     pub context_compactions: Option<u32>,
 }
 
 /// 目录选择与文件列表条目。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct DirEntryInfo {
     pub name: String,
     pub path: String,
 }
 
 /// 已配对 Link 元数据。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct LinkInfo {
     pub id: String,
     pub name: String,
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub last_seen_at: i64,
 }
 
 /// Hub 节点基础信息。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct ServerInfo {
     pub node_id: String,
     pub name: String,
@@ -394,7 +417,8 @@ pub struct ServerInfo {
 }
 
 /// Hub 可调设置。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct HubSettings {
     /// Hub 显示名称（侧栏、配对码与 Link 列表均使用）。
     pub name: String,
@@ -417,25 +441,27 @@ pub struct HubSettings {
     pub browser_mcp_enabled: bool,
     /// 按 Agent 记住的用户最近显式提交模型偏好（跨端同步，不含权限、目录、密钥或草稿）。
     #[serde(default)]
-    #[ts(as = "Option<ModelPrefs>", optional)]
+    #[cfg_attr(test, ts(as = "Option<ModelPrefs>", optional))]
     pub model_prefs: ModelPrefs,
 }
 
 /// 厂商官方额度桶：百分比、重置时间及余额说明均由厂商提供。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct QuotaBucket {
     pub label: String,
     pub remaining_percent: Option<u8>,
-    #[ts(type = "number | null")]
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub resets_at: Option<i64>,
     // 附加说明（如官方金额余额、已用/上限或停用状态）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(test, ts(optional))]
     pub detail: Option<String>,
 }
 
 /// 单个厂商的本机登录态、套餐与多桶额度快照。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct ProviderQuota {
     pub provider: ProviderKind,
     pub logged_in: bool,
@@ -444,7 +470,8 @@ pub struct ProviderQuota {
 }
 
 /// 用户挂载的外部 MCP 服务配置（所有会话通用，如浏览器控制等外围工具）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct ExternalMcpServer {
     pub name: String,
     pub command: String,

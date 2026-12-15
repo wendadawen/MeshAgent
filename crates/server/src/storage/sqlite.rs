@@ -19,6 +19,7 @@ mod legacy;
 mod links;
 mod pages;
 mod queries;
+mod rows;
 use pages::ReadOrder;
 
 use codec::{

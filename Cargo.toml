@@ -2,7 +2,7 @@
 
 [workspace]
 resolver = "2"
-# 纳入工作区统一编译与测试的模块
+# 纳入工作区统一编译与锁定的全部模块（单一 Cargo.lock，彻底消除跨端依赖版本分裂）
 members = [
     "crates/protocol",             # 数据格式与通信协议
     "crates/transport",            # 网络连接与传输层
@@ -13,11 +13,20 @@ members = [
     "crates/connector",            # 客户端连接与重连管理
     "crates/updater",              # 桌面与移动共享的更新路由与验签引擎
     "tests/e2e",                   # 完整流程自动化测试
+    "clients/desktop/src-tauri",   # 桌面客户端原生壳（Tauri）
+    "clients/mobile/src-tauri",    # 移动端客户端原生壳（Tauri）
 ]
-# 桌面端与移动端依赖平台图形库，单独管理，避免无界面的 Linux 测试环境编译失败
-exclude = [
-    "clients/desktop/src-tauri",
-    "clients/mobile/src-tauri",
+# 默认编译/测试仅包含纯核心模块，保证无 GUI 依赖的 Linux 环境直接 `cargo test` 零障碍
+default-members = [
+    "crates/protocol",
+    "crates/transport",
+    "crates/transport/wss-relay",
+    "crates/execution",
+    "crates/providers",
+    "crates/server",
+    "crates/connector",
+    "crates/updater",
+    "tests/e2e",
 ]
 
 # 所有子模块共用的基础元信息
@@ -54,14 +63,20 @@ serde_json = "1"             # JSON 读写
 sha2 = "0.10"                # SHA-256 哈希计算
 snow = "0.9"                 # Noise 端到端加密协议（纯 Rust 实现）
 socket2 = "0.6"              # 跨平台 TCP 保活与 Linux 发包超时配置
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros"] } # SQLite 本地数据库
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] } # SQLite 本地数据库（禁用编译期 macros 减少 30+ 过程宏依赖）
 subtle = "2"                 # 常量时间字节比较
+tempfile = "3"               # 下载暂存与测试临时目录
 thiserror = "2"              # 错误类型定义
 tokio = { version = "1", features = ["full"] }     # 异步运行时
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] } # WebSocket 与纯 Rust TLS 通信
 tracing = "0.1"              # 结构化日志记录
 tracing-subscriber = { version = "0.3", features = ["env-filter"] } # 日志输出与过滤
 ts-rs = { version = "10", features = ["serde-compat", "no-serde-warnings"] } # 自动导出前端 TypeScript 类型
+url = "2"                    # URL 解析与安全校验
 uuid = { version = "1", features = ["v4", "serde"] } # 唯一编号生成
 webpki-roots = "0.26"        # 根证书集合（不依赖宿主系统证书库）
 zeroize = "1"                # 密钥与明文缓冲防优化安全擦除
+
+# 正式构建自动裁剪调试符号（不增加编译耗时，显著缩小 macOS / Android / 中继产物）
+[profile.release]
+strip = "symbols"

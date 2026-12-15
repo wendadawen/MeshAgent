@@ -1,43 +1,46 @@
 //! 工作区协议模型：文件、Git、后台任务和网页。
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use ts_rs::TS;
 
 /// 工作区目录树条目（路径一律相对会话根目录，严格防越界）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct FileEntry {
     pub name: String,
     /// 相对会话根目录的正斜杠路径（如 `src/main.rs`）。
     pub path: String,
     pub is_dir: bool,
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub size: u64,
     /// Git 变更状态（文件直出或目录子树冒泡聚合）：`"M"` / `"A"` / `"U"` / `"R"` / `"D"` / `"C"`，无改动时省略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(test, ts(optional))]
     pub git_status: Option<String>,
     /// 是否命中 `.gitignore` 忽略规则（用于目录树置灰降噪）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    #[ts(as = "Option<bool>", optional)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub git_ignored: bool,
     /// 当文件仅存在暂存区改动（无工作区未暂存修改）时为 true，供单文件预览直切 Diff 精准选择对比基准。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    #[ts(as = "Option<bool>", optional)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub git_staged: bool,
     /// 相对 Git 仓库根目录的路径（仅当会话根目录位于仓库子目录且条目存在改动时下发，供预览页直查 Diff）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(test, ts(optional))]
     pub git_path: Option<String>,
 }
 
 /// 工作区文件只读预览载荷（超大文本自动截断，图片与 PDF 按预览上限返回）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct FileContent {
     pub path: String,
     pub content: String,
     pub truncated: bool,
     pub binary: bool,
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub size: u64,
     /// 图片等可渲染二进制文件的 MIME 类型（如 `image/png`、`image/svg+xml`）。
     #[serde(default)]
@@ -48,20 +51,22 @@ pub struct FileContent {
 }
 
 /// 原始文件的有界分片。revision 在整个下载期间必须一致。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct FileChunk {
     pub file_name: String,
     pub mime_type: String,
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub size: u64,
     pub revision: String,
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub offset: u64,
     pub data_base64: String,
 }
 
 /// 工作区文件名或内容搜索命中项。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct FileSearchMatch {
     pub path: String,
     /// 内容搜索时返回 1-based 行号；文件名搜索时为空。
@@ -71,7 +76,8 @@ pub struct FileSearchMatch {
 }
 
 /// Git 分支简要信息（含本地与远程分支，以及相对上游的领先/落后提交数）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct GitBranchInfo {
     pub name: String,
     pub current: bool,
@@ -84,7 +90,8 @@ pub struct GitBranchInfo {
 }
 
 /// 工作区未提交改动条目（供 Git 标签只读列表与点击查看 diff）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct GitStatusFile {
     pub path: String,
     /// 变更状态标识（如 `M` / `A` / `D` / `R` / `?`）。
@@ -93,20 +100,22 @@ pub struct GitStatusFile {
 }
 
 /// Git 提交图单个节点（按拓扑顺序返回，含父提交列表与分支/标签引用）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct GitCommitInfo {
     pub sha: String,
     pub short_sha: String,
     pub parents: Vec<String>,
     pub author: String,
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub timestamp: i64,
     pub message: String,
     pub refs: Vec<String>,
 }
 
 /// 单次提交改动的文件统计项。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct GitFileChange {
     pub path: String,
     /// 变更状态标识（如 `M` / `A` / `D` / `R`）。
@@ -116,11 +125,12 @@ pub struct GitFileChange {
 }
 
 /// 单次提交详情与有界 diff 原文。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct GitCommitDetail {
     pub sha: String,
     pub author: String,
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub timestamp: i64,
     pub message: String,
     pub files: Vec<GitFileChange>,
@@ -129,27 +139,30 @@ pub struct GitCommitDetail {
 }
 
 /// 当前会话的进程树节点。CPU 占用以 0.1% 为单位；is_root 标识不可由子进程按钮终止的 Agent 主进程。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct SessionProcessEntry {
     pub pid: u32,
     pub ppid: u32,
     pub command: String,
     pub cpu_percent_tenths: u32,
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub memory_bytes: u64,
     pub elapsed: String,
     pub is_root: bool,
 }
 
 /// Hub 宿主机真实浏览器实况状态（自动发现已有调试浏览器或按需拉起本机 Chrome）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct WebBrowserInfo {
     pub port: u16,
     pub targets: Vec<CdpTargetInfo>,
 }
 
 /// Hub 本机 CDP 浏览器可附着页面目标。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct CdpTargetInfo {
     pub id: String,
     pub title: String,
@@ -158,7 +171,8 @@ pub struct CdpTargetInfo {
 }
 
 /// 网页标签 CDP 远程键鼠输入事件（人与 Agent 同屏无锁协作）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WebCdpInputEvent {
     Click {
@@ -202,7 +216,8 @@ pub enum WebCdpInputEvent {
 }
 
 /// 网页标签 CDP 导航动作。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WebCdpNavAction {
     Goto { url: String },
@@ -210,7 +225,8 @@ pub enum WebCdpNavAction {
 }
 
 /// 托管后台任务类型（后台命令或定时唤醒）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "snake_case")]
 pub enum BgTaskKind {
     Command,
@@ -218,7 +234,8 @@ pub enum BgTaskKind {
 }
 
 /// 托管后台任务运行态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "snake_case")]
 pub enum BgTaskStatus {
     Running,
@@ -228,7 +245,8 @@ pub enum BgTaskStatus {
 }
 
 /// 单个 Hub 托管后台任务 / 定时唤醒快照（展示在「进程」标签页，结束时自动唤醒对应会话）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct BgTaskInfo {
     pub id: String,
     pub name: String,
@@ -238,10 +256,10 @@ pub struct BgTaskInfo {
     pub status: BgTaskStatus,
     pub pid: Option<u32>,
     pub exit_code: Option<i32>,
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub started_at: i64,
-    #[ts(type = "number | null")]
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub finished_at: Option<i64>,
-    #[ts(type = "number | null")]
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub fire_at: Option<i64>,
 }

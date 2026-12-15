@@ -1,6 +1,5 @@
 # GitHub Actions 统一发版与缓存预热工作流（macOS + Linux WSS 中继 + Android APK）
-# - 推送 v* 标签：三平台并行发版并上传到同一 GitHub Release（自动跳过已存在的本机直传产物，只读 main 缓存不白写标签死缓存）
-# - 推送 main（仅改动锁文件、移动端或本工作流，且非 chore: release v* 提交）：按需预热对应平台缓存，供后续全部 v* 标签共享命中
+# 单一 Cargo Workspace + 单一 npm Workspace：全平台共享统一锁文件与干净缓存，无目录隔离套娃。
 
 name: Release
 
@@ -11,8 +10,9 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "package.json"
+      - "package-lock.json"
       - "clients/desktop/src-tauri/Cargo.toml"
-      - "clients/desktop/src-tauri/Cargo.lock"
       - "clients/mobile/**"
       - ".github/workflows/release.yml"
   workflow_dispatch:
@@ -48,7 +48,6 @@ on:
 permissions:
   contents: write
 
-# 正式标签发版排队防产物错配；main 预热自动取消旧任务
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
@@ -56,7 +55,6 @@ concurrency:
 jobs:
   prepare:
     name: 判定模式、校验版本与分发平台
-    # 推发版提交（chore: release v*）并同时推标签时，跳过 main 的重复预热，只走标签发版流
     if: "${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' || !startsWith(github.event.head_commit.message, 'chore: release v') }}"
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -106,9 +104,9 @@ jobs:
             else
               changed=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "ALL")
               need_mac="false"; need_relay="false"; need_android="false"
-              printf '%s\n' "$changed" | grep -qE '^(ALL|Cargo\.(toml|lock)|clients/desktop/src-tauri/Cargo\.(toml|lock)|\.github/workflows/release\.yml)$' && need_mac="true" || true
+              printf '%s\n' "$changed" | grep -qE '^(ALL|Cargo\.(toml|lock)|package(-lock)?\.json|clients/desktop/src-tauri/Cargo\.toml|\.github/workflows/release\.yml)$' && need_mac="true" || true
               printf '%s\n' "$changed" | grep -qE '^(ALL|Cargo\.(toml|lock)|\.github/workflows/release\.yml)$' && need_relay="true" || true
-              printf '%s\n' "$changed" | grep -qE '^(ALL|Cargo\.(toml|lock)|clients/mobile/|\.github/workflows/release\.yml)$' && need_android="true" || true
+              printf '%s\n' "$changed" | grep -qE '^(ALL|Cargo\.(toml|lock)|package(-lock)?\.json|clients/mobile/|\.github/workflows/release\.yml)$' && need_android="true" || true
             fi
           else
             existing=$(gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null || true)
@@ -143,28 +141,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # 与 main 预热共享 shared-key，隔离 target-desktop 防止缓存互踩；标签只读不白写死缓存
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            . -> target
-            clients/desktop/src-tauri -> target-desktop
-          shared-key: release-macos-v1
+          shared-key: release-macos-v2
           add-job-id-key: false
           save-if: ${{ github.ref_type != 'tag' }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: clients/ui/package-lock.json
+          cache-dependency-path: package-lock.json
 
       - name: 预热 macOS Release 依赖缓存
         if: needs.prepare.outputs.mode == 'warmup'
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target-desktop
         run: |
-          npm --prefix clients/desktop install
-          CARGO_TARGET_DIR="${{ github.workspace }}/target" cargo build --release --locked -p mesh-server
+          npm ci
+          cargo build --release --locked -p mesh-server
           mkdir -p clients/ui/dist
           printf '<!doctype html>\n' > clients/ui/dist/index.html
           npm --prefix clients/desktop run build -- --no-bundle --ci --config '{"build":{"beforeBuildCommand":""}}'
@@ -176,20 +168,18 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           RELEASE_BASE_URL: https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/
-          DESKTOP_TARGET_DIR: ${{ github.workspace }}/target-desktop
         run: |
-          npm --prefix clients/ui ci
-          npm --prefix clients/desktop install
+          npm ci
           sudo mdutil -a -i off || true
           make release
-          test -x target-desktop/release/bundle/macos/MeshAgent.app/Contents/MacOS/mesh-server
+          test -x target/release/bundle/macos/MeshAgent.app/Contents/MacOS/mesh-server
           shopt -s nullglob
           files=(
-            target-desktop/release/bundle/dmg/*.dmg
-            target-desktop/release/bundle/macos/*.app.tar.gz
-            target-desktop/release/bundle/macos/*.app.tar.gz.sig
+            target/release/bundle/dmg/*.dmg
+            target/release/bundle/macos/*.app.tar.gz
+            target/release/bundle/macos/*.app.tar.gz.sig
           )
-          [ -f target-desktop/release/bundle/latest.json ] && files+=(target-desktop/release/bundle/latest.json)
+          [ -f target/release/bundle/latest.json ] && files+=(target/release/bundle/latest.json)
           ls -lh "${files[@]}"
           gh release upload "$TAG" "${files[@]}" --clobber
 
@@ -206,14 +196,14 @@ jobs:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: . -> target
-          shared-key: release-wss-relay-v1
+          shared-key: release-wss-relay-v2
           add-job-id-key: false
           save-if: ${{ github.ref_type != 'tag' }}
       - name: 安装 musl 工具并编译静态二进制
         run: |
           sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
-          sudo apt-get update -y && sudo apt-get install -y --no-install-recommends musl-tools
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends musl-tools
           cargo build --release --locked --target x86_64-unknown-linux-musl -p mesh-wss-relay
       - name: 打包并上传中继产物
         if: needs.prepare.outputs.mode == 'release'
@@ -224,7 +214,6 @@ jobs:
         run: |
           bin="target/x86_64-unknown-linux-musl/release/mesh-wss-relay"
           test -x "$bin"
-          strip "$bin" || true
           out_dir="target/release/bundle/wss-relay"
           mkdir -p "$out_dir"
           tarball="mesh-wss-relay-v${VERSION}-linux-x86_64.tar.gz"
@@ -267,8 +256,7 @@ jobs:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: clients/mobile/src-tauri -> target
-          shared-key: android-arm64-v3
+          shared-key: android-arm64-v4
           add-job-id-key: false
           save-if: ${{ github.ref_type != 'tag' }}
       - uses: actions/cache@v4
@@ -277,8 +265,9 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ runner.os }}-android-gradle-v4-${{ hashFiles('clients/mobile/package.json', 'clients/mobile/src-tauri/Cargo.lock', 'clients/mobile/scripts/patch-android-manifest.mjs') }}
+          key: ${{ runner.os }}-android-gradle-v5-${{ hashFiles('package-lock.json', 'Cargo.lock', 'clients/mobile/scripts/patch-android-manifest.mjs') }}
           restore-keys: |
+            ${{ runner.os }}-android-gradle-v5-
             ${{ runner.os }}-android-gradle-v4-
             ${{ runner.os }}-android-gradle-v3-
       - uses: actions/cache/restore@v4
@@ -287,22 +276,22 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ runner.os }}-android-gradle-v4-${{ hashFiles('clients/mobile/package.json', 'clients/mobile/src-tauri/Cargo.lock', 'clients/mobile/scripts/patch-android-manifest.mjs') }}
+          key: ${{ runner.os }}-android-gradle-v5-${{ hashFiles('package-lock.json', 'Cargo.lock', 'clients/mobile/scripts/patch-android-manifest.mjs') }}
           restore-keys: |
+            ${{ runner.os }}-android-gradle-v5-
             ${{ runner.os }}-android-gradle-v4-
             ${{ runner.os }}-android-gradle-v3-
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: clients/ui/package-lock.json
+          cache-dependency-path: package-lock.json
 
       - name: 构建 Android APK（跳过 Gradle 二次重复编译 Rust）
         env:
           MESH_SKIP_GRADLE_RUST_BUILD: "1"
         run: |
-          npm --prefix clients/ui ci
-          npm --prefix clients/mobile install
+          npm ci
           mkdir -p "$HOME/.gradle/init.d"
           cp clients/mobile/scripts/maven-mirrors.gradle "$HOME/.gradle/init.d/maven-mirrors.gradle"
           cat <<'EOF' > "$HOME/.gradle/gradle.properties"

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use ts_rs::TS;
 
 use crate::collab::CollabChild;
@@ -39,7 +40,8 @@ pub enum RpcResult {
 }
 
 /// Link 向 Hub 发起的所有操作指令。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
     /// 停止 Hub 服务（停止后只能在 Hub 所在机器上重新启动）。
@@ -56,18 +58,18 @@ pub enum Command {
         enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
         /// 更新全局允许主 Agent 调度的模型清单（省略保持不变；显式传空集合清空授权）。
         #[serde(default)]
-        #[ts(optional)]
+        #[cfg_attr(test, ts(optional))]
         delegated_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
         /// 修改 WSS 中继地址；传入空字符串表示清空并关闭远程中继。
         #[serde(default)]
         relay_url: Option<String>,
         /// 更新各厂商自动压缩策略（空字符串表示恢复该厂商 CLI 默认值）。
         #[serde(default)]
-        #[ts(optional)]
+        #[cfg_attr(test, ts(optional))]
         auto_compact: Option<BTreeMap<ProviderKind, String>>,
         /// 开关内置隔离浏览器 MCP（省略保持不变）。
         #[serde(default)]
-        #[ts(optional)]
+        #[cfg_attr(test, ts(optional))]
         browser_mcp_enabled: Option<bool>,
     },
     /// 生成一次性 Link 配对码，配对后各端平等（拒绝附带未知字段）。
@@ -108,7 +110,7 @@ pub enum Command {
         title: Option<String>,
         permission: Option<PermissionMode>,
         #[serde(default)]
-        #[ts(optional)]
+        #[cfg_attr(test, ts(optional))]
         idempotency_key: Option<String>,
     },
     /// 会话中途无损切换执行 Agent（仅空闲/出错态允许）。
@@ -126,7 +128,7 @@ pub enum Command {
     GetSession {
         session_id: String,
         #[serde(default)]
-        #[ts(type = "number | null")]
+        #[cfg_attr(test, ts(type = "number | null"))]
         before_seq: Option<u64>,
         #[serde(default)]
         limit: Option<u32>,
@@ -134,7 +136,7 @@ pub enum Command {
     /// 向前翻页读取轻量历史事件片段，仅返回事件与 `has_more`。
     GetSessionHistory {
         session_id: String,
-        #[ts(type = "number")]
+        #[cfg_attr(test, ts(type = "number"))]
         before_seq: u64,
         #[serde(default)]
         limit: Option<u32>,
@@ -147,7 +149,7 @@ pub enum Command {
         images: Vec<ImageAttachment>,
         steer: bool,
         #[serde(default)]
-        #[ts(optional)]
+        #[cfg_attr(test, ts(optional))]
         idempotency_key: Option<String>,
     },
     /// 仅在空闲时将排队中的一条消息移出并发送，忙时保留原队列。
@@ -170,10 +172,10 @@ pub enum Command {
         child_id: String,
         turn_id: String,
         #[serde(default)]
-        #[ts(optional, type = "number | null")]
+        #[cfg_attr(test, ts(optional, type = "number | null"))]
         after_seq: Option<u64>,
         #[serde(default)]
-        #[ts(optional = nullable)]
+        #[cfg_attr(test, ts(optional = nullable))]
         limit: Option<u32>,
     },
     /// 响应工具审批请求。
@@ -199,7 +201,7 @@ pub enum Command {
         #[serde(default)]
         thinking: Option<bool>,
         #[serde(default)]
-        #[ts(optional)]
+        #[cfg_attr(test, ts(optional))]
         context_tier: Option<String>,
     },
     /// 切换会话权限档位。
@@ -240,7 +242,7 @@ pub enum Command {
     WorkspaceReadFileChunk {
         session_id: String,
         path: String,
-        #[ts(type = "number")]
+        #[cfg_attr(test, ts(type = "number"))]
         offset: u64,
         revision: Option<String>,
     },
@@ -267,7 +269,7 @@ pub enum Command {
         session_id: String,
         sha: String,
         #[serde(default)]
-        #[ts(optional)]
+        #[cfg_attr(test, ts(optional))]
         path: Option<String>,
     },
     /// 查询当前会话的真实操作系统进程树（Agent CLI 及其派生子进程）。
@@ -302,10 +304,10 @@ pub enum Command {
         max_width: u32,
         max_height: u32,
         #[serde(default)]
-        #[ts(optional)]
+        #[cfg_attr(test, ts(optional))]
         device_scale_factor: Option<u8>,
         #[serde(default)]
-        #[ts(optional)]
+        #[cfg_attr(test, ts(optional))]
         mobile: Option<bool>,
     },
     /// 动态调整已附着 CDP 页面的视口尺寸、缩放比与移动端模式（零重连即时重排）。
@@ -314,10 +316,10 @@ pub enum Command {
         width: u32,
         height: u32,
         #[serde(default)]
-        #[ts(optional)]
+        #[cfg_attr(test, ts(optional))]
         device_scale_factor: Option<u8>,
         #[serde(default)]
-        #[ts(optional)]
+        #[cfg_attr(test, ts(optional))]
         mobile: Option<bool>,
     },
     /// 断开指定网页标签的 CDP 推流。
@@ -337,14 +339,15 @@ pub enum Command {
 }
 
 /// 对应指令的强类型返回载荷。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
     Ok,
     HubSettings(HubSettings),
     PairingCode {
         code: String,
-        #[ts(type = "number")]
+        #[cfg_attr(test, ts(type = "number"))]
         expires_at: i64,
     },
     Paired {
@@ -366,7 +369,7 @@ pub enum Reply {
         entries: Vec<DirEntryInfo>,
         /// 当前目录可浏览但不能用于新建会话时，给出原因。
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[cfg_attr(test, ts(optional))]
         selection_error: Option<String>,
     },
     Sessions {
@@ -397,11 +400,11 @@ pub enum Reply {
         pending_questions: Vec<QuestionRequest>,
         /// 会话权威全量统计与上下文变化曲线（仅首次加载最新页时下发，向前翻页为空）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[cfg_attr(test, ts(optional))]
         stats: Option<SessionStats>,
         /// 顶层会话的协作子会话及轮次状态快照（仅顶层最新页下发，向前翻页或子会话省略/为空）。
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        #[ts(as = "Option<Vec<CollabChild>>", optional)]
+        #[cfg_attr(test, ts(as = "Option<Vec<CollabChild>>", optional))]
         collab: Vec<CollabChild>,
     },
     /// 单轮协作的只读受限事件快照分页结果。
@@ -459,7 +462,7 @@ pub enum Reply {
         path: String,
         content: String,
         truncated: bool,
-        #[ts(type = "number")]
+        #[cfg_attr(test, ts(type = "number"))]
         size_bytes: u64,
     },
     WebBrowser(WebBrowserInfo),

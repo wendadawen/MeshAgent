@@ -1,13 +1,14 @@
 //! SQLite 行映射、表结构与枚举编解码。
 
-use mesh_protocol::{Event, EventEnvelope, LinkInfo, Session};
+use mesh_protocol::{Event, EventEnvelope, Session};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Connection, Executor, FromRow, Row, Sqlite, SqliteConnection};
 
 use super::legacy::{self, LegacyEvent, decode_legacy_event, is_empty_question};
-use crate::storage::traits::{AgentProfile, StoreError, StoredLink};
+pub(super) use super::rows::{EventRow, LinkInfoRow, LinkRow, SessionRow};
+use crate::storage::traits::{AgentProfile, StoreError};
 
 pub(super) const SCHEMA_VERSION: i64 = 4;
 
@@ -127,65 +128,6 @@ pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, pr
     unread = excluded.unread, pinned_at = excluded.pinned_at, \
     context_used = excluded.context_used, context_limit = excluded.context_limit, \
     created_at = excluded.created_at, updated_at = excluded.updated_at";
-
-#[derive(Debug, FromRow)]
-pub(super) struct SessionRow {
-    id: String,
-    title: String,
-    provider: String,
-    model: String,
-    effort: Option<String>,
-    fast: i64,
-    thinking: i64,
-    context_tier: Option<String>,
-    agent_profiles_json: Option<String>,
-    cwd: String,
-    permission: String,
-    status: String,
-    external_id: Option<String>,
-    parent_id: Option<String>,
-    archived: i64,
-    unread: i64,
-    pinned_at: Option<i64>,
-    context_used: Option<i64>,
-    context_limit: i64,
-    created_at: i64,
-    updated_at: i64,
-}
-
-#[derive(Debug, FromRow)]
-pub(super) struct EventRow {
-    pub(super) seq: i64,
-    ts: i64,
-    session_id: Option<String>,
-    payload_json: String,
-}
-
-#[derive(Debug, FromRow)]
-pub(super) struct LinkRow {
-    id: String,
-    name: String,
-    token_hash: String,
-    paired_at: i64,
-    last_seen_at: i64,
-}
-
-#[derive(Debug, FromRow)]
-pub(super) struct LinkInfoRow {
-    id: String,
-    name: String,
-    last_seen_at: i64,
-}
-
-impl From<LinkInfoRow> for LinkInfo {
-    fn from(row: LinkInfoRow) -> Self {
-        Self {
-            id: row.id,
-            name: row.name,
-            last_seen_at: row.last_seen_at,
-        }
-    }
-}
 
 pub(super) fn query_err(err: sqlx::Error) -> StoreError {
     StoreError::Query(err.to_string())
@@ -357,20 +299,6 @@ impl EventRow {
             session_id: self.session_id,
             event,
         }))
-    }
-}
-
-impl From<LinkRow> for StoredLink {
-    fn from(row: LinkRow) -> Self {
-        Self {
-            info: LinkInfo {
-                id: row.id,
-                name: row.name,
-                last_seen_at: row.last_seen_at,
-            },
-            token_hash: row.token_hash,
-            paired_at: row.paired_at,
-        }
     }
 }
 

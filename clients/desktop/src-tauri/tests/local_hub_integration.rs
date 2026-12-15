@@ -63,6 +63,7 @@ async fn opening_local_hub_and_querying_status_never_auto_starts_hub() -> Result
         data_dir: Some(missing_dir.clone()),
         bind_addr: Some("127.0.0.1:0".into()),
         server_bin: Some(server_bin.clone()),
+        ..Default::default()
     });
     for _ in 0..2 {
         let status = cold_hub.status().await;
@@ -84,6 +85,7 @@ async fn opening_local_hub_and_querying_status_never_auto_starts_hub() -> Result
         data_dir: Some(stale_dir.clone()),
         bind_addr: Some("127.0.0.1:0".into()),
         server_bin: Some(server_bin),
+        ..Default::default()
     });
     let status = stale_hub.status().await;
     assert!(status.supported);
@@ -120,6 +122,7 @@ async fn verify_external_hub(mut cmd: ProcessCommand, dir: &Path) -> Result<(), 
         data_dir: Some(dir.to_path_buf()),
         bind_addr: Some("127.0.0.1:0".into()),
         server_bin: Some(dir.join("must-not-spawn-mesh-server")),
+        ..Default::default()
     });
 
     let mut poll = tokio::time::interval(POLL_STEP);
@@ -162,6 +165,7 @@ async fn local_hub_starts_pairs_first_link_and_stops_by_command() -> Result<(), 
         data_dir: Some(data_dir.path().to_path_buf()),
         bind_addr: Some("127.0.0.1:0".into()),
         server_bin: Some(find_server_binary()?),
+        ..Default::default()
     });
     let _cleanup = ManagedHubGuard(&local_hub);
     assert!(!local_hub.status().await.running);
@@ -257,6 +261,7 @@ read -r line <&3
         let hub = LocalHub::with_options(LocalHubOptions {
             data_dir: Some(dir.to_owned()),
             server_bin: Some(script),
+            graceful_stop_timeout: Some(Duration::from_millis(200)),
             ..Default::default()
         });
         let started = timeout(START_WAIT, hub.start()).await;

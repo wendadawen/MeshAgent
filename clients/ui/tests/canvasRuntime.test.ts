@@ -1,4 +1,3 @@
-// @vitest-environment node
 // 使用实际 QuickJS 与 TSX 编译链验证画布状态、事件、数据文件和主题。
 import releaseVariant from "@jitl/quickjs-wasmfile-release-sync";
 import { newQuickJSWASMModuleFromVariant } from "quickjs-emscripten-core";

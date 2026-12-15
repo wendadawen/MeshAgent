@@ -1,63 +1,66 @@
 //! 单轮与单次推理 token 用量契约（仅保留令牌与原生可判定步观测，不含费用）。
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use ts_rs::TS;
 
 /// 单轮最多附带的逐次推理观测步数上限，防止超长工具循环撑大事件载荷。
 pub const MAX_TURN_INFERENCES: usize = 64;
 
 /// 单次完整闭合模型推理的观测用量（仅在驱动存在原生起止边界且计数完整时记录）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct TurnInference {
     /// 该次推理实际使用的模型标识（原生未上报时为空）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(test, ts(optional))]
     pub model: Option<String>,
     /// 本次推理输入 token 总数（含缓存读取与缓存写入，口径与整轮一致）。
     #[serde(default)]
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub input_tokens: u64,
     /// 本次推理输出 token 数。
     #[serde(default)]
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub output_tokens: u64,
     /// 命中提示词缓存的输入 token 数（`input_tokens` 的子集）。
     #[serde(default)]
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub cache_read_tokens: u64,
     /// 新写入提示词缓存的输入 token 数（`input_tokens` 的子集）。
     #[serde(default)]
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub cache_creation_tokens: u64,
     /// 驱动单调时钟观测到的流式响应区间耗时（毫秒，如 `message_start` 到 `message_stop`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(type = "number", optional)]
+    #[cfg_attr(test, ts(type = "number", optional))]
     pub stream_ms: Option<u64>,
 }
 
 /// 单轮推理 token 用量统计（用于回答页脚、会话详情与本地用量汇总）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct TurnUsage {
     #[serde(default)]
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub input_tokens: u64,
     #[serde(default)]
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub output_tokens: u64,
     #[serde(default)]
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub total_tokens: u64,
     /// 命中提示词缓存的输入 token 数（`input_tokens` 的子集，历史记录默认 0）。
     #[serde(default)]
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub cache_read_tokens: u64,
     /// 新写入提示词缓存的输入 token 数（主要为 Claude 上报，`input_tokens` 的子集，默认 0）。
     #[serde(default)]
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub cache_creation_tokens: u64,
     /// 驱动基于原生起止边界观测到的逐次推理明细（最多前 64 步；无原生边界或空则省略）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(test, ts(optional))]
     pub inferences: Option<Vec<TurnInference>>,
 }
 

@@ -13,10 +13,12 @@ const SKIP_DUP_RUST_END = "// MESHAGENT_SKIP_DUP_RUST_END";
 // rustBuild*Release 又会触发 android-studio-script 完整重编一遍（tauri#15910）。
 // 仅在显式开启环境变量且 arm64 .so 已就绪时跳过第二次重编，不影响 Android Studio 直接构建。
 const SKIP_DUP_RUST_BLOCK = `${SKIP_DUP_RUST_START}
-val meshSkipGradleRust = providers.environmentVariable("MESH_SKIP_GRADLE_RUST_BUILD")
-val meshPrebuiltArm64So = layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libmesh_mobile_lib.so").asFile
-tasks.matching { it.name.startsWith("rustBuild") && it.name.endsWith("Release") }.configureEach {
-    onlyIf { !(meshSkipGradleRust.orNull == "1" && meshPrebuiltArm64So.exists()) }
+if (providers.environmentVariable("MESH_SKIP_GRADLE_RUST_BUILD").orNull == "1" &&
+    layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libmesh_mobile_lib.so").asFile.exists()
+) {
+    tasks.matching { it.name.startsWith("rustBuild") && it.name.endsWith("Release") }.configureEach {
+        enabled = false
+    }
 }
 ${SKIP_DUP_RUST_END}`;
 

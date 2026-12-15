@@ -3,38 +3,30 @@
 
 [package]
 name = "mesh-desktop"
-version = "0.7.10"
-edition = "2024"
-license = "PolyForm-Noncommercial-1.0.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
-# 与根目录保持一致的代码安全规则
-[lints.rust]
-unsafe_code = "forbid"
-
-[lints.clippy]
-unwrap_used = "deny"
-expect_used = "deny"
-panic = "deny"
-todo = "deny"
-unimplemented = "deny"
+[lints]
+workspace = true
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] } # 构建期生成应用配置与图标资源
 
 [dependencies]
-base64 = "0.22"                                         # 桌面端原生文件下载 Base64 解码
+base64.workspace = true                                 # 桌面端原生文件下载 Base64 解码
 mesh-connector = { path = "../../../crates/connector" } # 客户端连接管理
 mesh-protocol = { path = "../../../crates/protocol" }   # 通信协议
 mesh-updater = { path = "../../../crates/updater", default-features = false } # 共享更新路由与配置引擎
-serde = { version = "1", features = ["derive"] }        # 序列化支持
-serde_json = "1"                                        # JSON 读写
+serde.workspace = true                                  # 序列化支持
+serde_json.workspace = true                             # JSON 读写
 tauri = { version = "2", features = [] }                # 桌面窗口框架
 tauri-plugin-updater = "2"                              # 应用内自动更新与签名校验
-tempfile = "3"                                         # 下载暂存与无覆盖发布
-tokio = { version = "1", features = ["full"] }          # 异步任务处理
-tracing = "0.1"                                         # 运行日志
-tracing-subscriber = { version = "0.3", features = ["env-filter"] } # 结构化日志输出
-url = "2"                                               # 外部链接严格校验
+tempfile.workspace = true                               # 下载暂存与无覆盖发布
+tokio.workspace = true                                  # 异步任务处理
+tracing.workspace = true                                # 运行日志
+tracing-subscriber.workspace = true                     # 结构化日志输出
+url.workspace = true                                    # 外部链接严格校验
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # macOS 使用原生事件驱动 UNUserNotificationCenter，彻底消除旧版 NSUserNotificationCenter 轮询线程泄漏与主线程卡顿

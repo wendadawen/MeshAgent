@@ -1,6 +1,7 @@
 //! 服务端推送的带单调递增序号实时事件。
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use ts_rs::TS;
 
 use crate::collab::CollabTurn;
@@ -11,13 +12,14 @@ use crate::model::{
 };
 
 /// 带全局单调递增序号的事件信封（客户端断线重连后凭 `seq` 精确补齐不漏消息）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 pub struct EventEnvelope {
     /// 服务端全局严格递增序号（从 1 开始）。
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub seq: u64,
     /// 事件产生的 Unix 毫秒时间戳。
-    #[ts(type = "number")]
+    #[cfg_attr(test, ts(type = "number"))]
     pub ts: i64,
     /// 关联的会话 ID；全局事件为空。
     pub session_id: Option<String>,
@@ -25,7 +27,8 @@ pub struct EventEnvelope {
 }
 
 /// Hub 级控制面变更域：用于多端实时同步共享配置，避免客户端必须退出重进页面才看到变动。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "snake_case")]
 pub enum HubScope {
     /// 已配对 Link 列表、名称或在线时间发生变化。
@@ -39,7 +42,8 @@ pub enum HubScope {
 }
 
 /// 回合类型：明确区分普通对话、手动上下文压缩与系统唤醒回合，前端不再用启发式猜测。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "snake_case")]
 pub enum TurnKind {
     /// 普通用户对话回合。
@@ -52,7 +56,8 @@ pub enum TurnKind {
 }
 
 /// 流式增量所属通道（区分助手正文与思考过程）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "snake_case")]
 pub enum StreamChannel {
     /// 助手正文流（`TextDelta`）。
@@ -62,7 +67,8 @@ pub enum StreamChannel {
 }
 
 /// 标准化实时事件（屏蔽底层各厂商 CLI 输出差异）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     /// Hub 级控制面状态已更新，在线客户端按域拉取最新快照。
@@ -92,7 +98,7 @@ pub enum Event {
     /// 底层流式断流重试，撤回对应通道末尾尚未落定的指定字符数草稿（按 Unicode 标量值计数）。
     StreamRollback {
         channel: StreamChannel,
-        #[ts(type = "number")]
+        #[cfg_attr(test, ts(type = "number"))]
         chars: u64,
     },
     /// Agent 发起工具调用（参数原文落盘）。
@@ -107,7 +113,7 @@ pub enum Event {
         ok: bool,
         output_summary: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[cfg_attr(test, ts(optional))]
         input_summary: Option<String>,
     },
     /// 请求确认工具执行。
@@ -133,22 +139,22 @@ pub enum Event {
         to_provider: ProviderKind,
         to_model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[cfg_attr(test, ts(optional))]
         resumed: Option<bool>,
     },
     /// 上下文窗口占用更新。
     ContextUpdated {
-        #[ts(type = "number")]
+        #[cfg_attr(test, ts(type = "number"))]
         used: u64,
         // 上下文上限 token 数；0 表示尚未接入。
-        #[ts(type = "number")]
+        #[cfg_attr(test, ts(type = "number"))]
         limit: u64,
         // 未测量时只记录边界或说明该历史水位不可验证。
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[cfg_attr(test, ts(optional))]
         measured: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[cfg_attr(test, ts(optional))]
         reset: Option<crate::ContextResetKind>,
     },
     /// 当前轮次结束（含执行耗时、单独计量的等待人处理耗时、实际模型与 token 用量）。
@@ -160,10 +166,10 @@ pub enum Event {
         // 失败原因；成功或被打断时为空。
         error: Option<ErrorPayload>,
         #[serde(default)]
-        #[ts(type = "number")]
+        #[cfg_attr(test, ts(type = "number"))]
         duration_ms: u64,
         #[serde(default)]
-        #[ts(type = "number")]
+        #[cfg_attr(test, ts(type = "number"))]
         wait_ms: u64,
         #[serde(default)]
         model: Option<String>,
