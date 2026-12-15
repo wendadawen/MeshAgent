@@ -36,6 +36,8 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    // 跳过对 200+ 离线 PDF/WASM 资源的重复 gzip 体积统计，缩短每次前端打包耗时
+    reportCompressedSize: false,
     rollupOptions: {
       output: {
         // 将大体积第三方依赖拆为独立分包，利于浏览器缓存并避免主包过大

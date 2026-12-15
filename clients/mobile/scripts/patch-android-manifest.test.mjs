@@ -4,7 +4,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { patchMainActivityKt, patchManifestXml } from "./patch-android-manifest.mjs";
+import {
+  patchBuildGradleKts,
+  patchMainActivityKt,
+  patchManifestXml,
+} from "./patch-android-manifest.mjs";
 
 const SAMPLE_MANIFEST = `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -190,4 +194,14 @@ test("Android 原生保活、剪贴板与恢复安装源码满足关键不变量
       resumeBlock.indexOf("savePendingApk(null)") < resumeBlock.indexOf("!canInstallPackages()"),
     "onHostResume 应在检查未授权前清理 pending_apk_path",
   );
+});
+
+test("patchBuildGradleKts 注入去重复 Rust 编译守卫且幂等", () => {
+  const sample = 'plugins {\n    id("com.android.application")\n    id("rust")\n}\n';
+  const once = patchBuildGradleKts(sample);
+  assert.match(once, /MESH_SKIP_GRADLE_RUST_BUILD/);
+  assert.match(once, /libmesh_mobile_lib\.so/);
+  assert.match(once, /providers\.environmentVariable/);
+  assert.match(once, /layout\.projectDirectory\.file/);
+  assert.equal(patchBuildGradleKts(once), once);
 });

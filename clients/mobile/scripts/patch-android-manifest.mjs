@@ -6,6 +6,19 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const BRIDGE_START = "// MESHAGENT_ANDROID_BRIDGES";
 const BRIDGE_END = "// MESHAGENT_ANDROID_BRIDGES_END";
+const SKIP_DUP_RUST_START = "// MESHAGENT_SKIP_DUP_RUST";
+const SKIP_DUP_RUST_END = "// MESHAGENT_SKIP_DUP_RUST_END";
+
+// tauri android build 会在调用 Gradle 前先编译并软链 libmesh_mobile_lib.so，随后 Gradle 的
+// rustBuild*Release 又会触发 android-studio-script 完整重编一遍（tauri#15910）。
+// 仅在显式开启环境变量且 arm64 .so 已就绪时跳过第二次重编，不影响 Android Studio 直接构建。
+const SKIP_DUP_RUST_BLOCK = `${SKIP_DUP_RUST_START}
+val meshSkipGradleRust = providers.environmentVariable("MESH_SKIP_GRADLE_RUST_BUILD")
+val meshPrebuiltArm64So = layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libmesh_mobile_lib.so").asFile
+tasks.matching { it.name.startsWith("rustBuild") && it.name.endsWith("Release") }.configureEach {
+    onlyIf { !(meshSkipGradleRust.orNull == "1" && meshPrebuiltArm64So.exists()) }
+}
+${SKIP_DUP_RUST_END}`;
 
 const REQUIRED_PERMISSIONS = [
   '<uses-permission android:name="android.permission.INTERNET" />',
@@ -267,6 +280,20 @@ export function patchMainActivityKt(rawSource) {
   return `${beforeClose}${sep}${MAIN_ACTIVITY_BRIDGES}\n${source.slice(closeIdx)}`;
 }
 
+export function patchBuildGradleKts(rawSource) {
+  const startIdx = rawSource.indexOf(SKIP_DUP_RUST_START);
+  const endIdx = rawSource.indexOf(SKIP_DUP_RUST_END);
+  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+    return (
+      rawSource.slice(0, startIdx) +
+      SKIP_DUP_RUST_BLOCK +
+      rawSource.slice(endIdx + SKIP_DUP_RUST_END.length)
+    );
+  }
+  const trimmed = rawSource.replace(/\s*$/, "");
+  return `${trimmed}\n\n${SKIP_DUP_RUST_BLOCK}\n`;
+}
+
 export function applyAndroidPatches(androidGenRoot, opts = {}) {
   const srcDir = opts.srcDir ?? fileURLToPath(new URL("../android-src", import.meta.url));
   const mainDir = path.join(androidGenRoot, "app", "src", "main");
@@ -303,7 +330,12 @@ export function applyAndroidPatches(androidGenRoot, opts = {}) {
     throw new Error(`patch-android-manifest: 找不到 ${mainActivityPath}`);
   }
   writeFileSync(mainActivityPath, patchMainActivityKt(readFileSync(mainActivityPath, "utf8")));
-  return { manifestPath, mainActivityPath, pkgDir, xmlDir };
+
+  const buildGradlePath = path.join(androidGenRoot, "app", "build.gradle.kts");
+  if (existsSync(buildGradlePath)) {
+    writeFileSync(buildGradlePath, patchBuildGradleKts(readFileSync(buildGradlePath, "utf8")));
+  }
+  return { manifestPath, mainActivityPath, buildGradlePath, pkgDir, xmlDir };
 }
 
 const isCli = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;

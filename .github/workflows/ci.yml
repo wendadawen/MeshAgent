@@ -1,61 +1,117 @@
-# GitHub Actions 自动化检查配置
-# 每次推送到 main 分支或提交 Pull Request 时自动运行。
+# GitHub Actions 自动化检查配置（四路并行 + mold 极速链接 + 独立 target 防缓存互踩）
 
 name: CI
 
-# 触发条件
 on:
   push:
     branches: [main]
   pull_request:
 
-# 同一个分支或 PR 有新提交时，自动取消之前还没跑完的旧任务
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: 架构检查、前后端测试与构建
-    # 在 Linux 云端环境运行（启动快、不排队）
+  frontend:
+    name: 架构守卫与前端验证
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      # 拉取当前仓库代码
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: clients/ui/package-lock.json
+      - run: node tests/arch/check.mjs
+      - run: npm --prefix clients/ui ci
+      - run: make test-ui
+      - run: npm --prefix clients/ui run bundle
+      - run: node --test clients/mobile/scripts/patch-android-manifest.test.mjs
 
-      # 安装桌面端（Tauri）在 Linux 上编译所需的系统图形库
-      - name: 安装 Linux 桌面端编译依赖
+  rust-workspace:
+    name: Rust 核心工作区测试与协议同步
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 mold 链接器
         run: |
           sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf
-
-      # 安装 Rust 工具链，并附带代码检查工具（clippy）和格式化工具（rustfmt）
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+      - name: 格式、Clippy、工作区单测与 E2E
+        env:
+          MESH_E2E_QUICK_DOWNLOAD: "0"
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --lib --bins --tests
+          git diff --exit-code clients/ui/src/protocol/generated
+          test -z "$(git status --porcelain clients/ui/src/protocol/generated)" || {
+            echo "错误：clients/ui/src/protocol/generated 存在未提交的新增或未跟踪文件"
+            exit 1
+          }
 
-      # 缓存 Rust 编译依赖，加快后续运行速度
+  desktop-check:
+    name: 桌面端原生壳检查与集成测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 mold 与 Linux 桌面端依赖
+        run: |
+          sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+            mold libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      # 根工作区（mesh-server）与桌面端分离 target 目录，彻底消除缓存互踩重编
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             . -> target
-            clients/desktop/src-tauri -> target
-            clients/mobile/src-tauri -> target
+            clients/desktop/src-tauri -> target-desktop
+      - name: 编译后台并校验桌面端
+        run: |
+          cargo build -p mesh-server
+          mkdir -p clients/ui/dist
+          cargo fmt --manifest-path clients/desktop/src-tauri/Cargo.toml -- --check
+          CARGO_TARGET_DIR="$PWD/target-desktop" cargo clippy --manifest-path clients/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+          CARGO_TARGET_DIR="$PWD/target-desktop" cargo test --manifest-path clients/desktop/src-tauri/Cargo.toml --lib --bins --tests
 
-      # 安装 Node.js（用于运行前端构建和检查脚本）
-      - uses: actions/setup-node@v4
+  mobile-check:
+    name: 移动端原生壳检查与单测
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 mold 与 Linux 原生壳依赖
+        run: |
+          sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+            mold libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: 22
-
-      # 按锁文件安装前端依赖
-      - name: 安装前端依赖
-        run: npm --prefix clients/ui ci
-
-      # 运行完整检查与测试（含后端、前端与桌面端）
-      - name: 运行全部检查与测试
-        run: make test
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/mobile/src-tauri -> target
+      - name: 校验移动端
+        run: |
+          mkdir -p clients/ui/dist
+          cargo fmt --manifest-path clients/mobile/src-tauri/Cargo.toml -- --check
+          cargo clippy --manifest-path clients/mobile/src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path clients/mobile/src-tauri/Cargo.toml --lib --bins --tests
