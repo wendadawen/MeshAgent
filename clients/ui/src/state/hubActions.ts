@@ -14,6 +14,7 @@ import {
   updateHubNetwork,
 } from "./connection";
 import { alertError, fail, reportError, unexpected } from "./errors";
+import { normalizeRelayUrl } from "./format";
 import { applyHubSettingsReply, claimSyncSeq, probeQuotas, nextSyncSeq } from "./hubSync";
 import { useMesh } from "./store";
 import type { PendingItem } from "./types";
@@ -175,7 +176,7 @@ async function submitHubSettings(patch: HubSettingsPatch): Promise<boolean> {
       if (reply.type !== "hub_settings") return false;
       if (patch.relayUrl !== undefined && targetHubId) {
         // 同步剥离查询口令后的中继地址到请求发起时锁定的目标 Hub，防止切 Hub 后串写到另一台机器。
-        const clean = (reply.relay_url ?? "").split("?")[0]?.replace(/\/+$/, "") ?? "";
+        const clean = normalizeRelayUrl(reply.relay_url);
         await updateHubNetwork(targetHubId, { relayUrl: clean });
       }
       if (!isHubEpoch(epoch) || useMesh.getState().hubId !== targetHubId) return true;

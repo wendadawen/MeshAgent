@@ -302,3 +302,23 @@ export function formatTokRate(rate: number, estimated: boolean): string {
   const num = rate >= 10 ? String(Math.round(rate)) : rate.toFixed(1);
   return `${prefix}${num} tok/s`;
 }
+
+/** 窄屏断点媒体查询（与样式层保持单一真源）。 */
+export const NARROW_MEDIA_QUERY = "(max-width: 959px)";
+
+/** 当前视口是否处于窄屏布局。 */
+export function isNarrowViewport(): boolean {
+  return typeof window !== "undefined" && Boolean(window.matchMedia?.(NARROW_MEDIA_QUERY).matches);
+}
+
+/** 规范化中继地址展示与同步值：去首尾空白、剥离查询口令并收掉末尾斜杠。 */
+export function normalizeRelayUrl(raw: string | null | undefined): string {
+  return (raw ?? "").trim().split("?")[0]?.replace(/\/+$/, "") ?? "";
+}
+
+/** 归一化非空标识字符串，非字符串或纯空白返回 undefined。 */
+export function cleanId(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}

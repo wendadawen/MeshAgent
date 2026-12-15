@@ -2,6 +2,7 @@
 // 抵消已解决事项，在补齐期间抑制历史完成提醒，同时保留仍需真人决定的未解决审批/提问。
 
 import type { EventEnvelope } from "../protocol";
+import { cleanId } from "./format";
 import type { Alert } from "./types";
 
 const MAX_DEDUP_KEYS = 512;
@@ -46,11 +47,6 @@ const emptyHubState = (): HubAlertState => ({
   notifiedRequests: new Set(),
   resolvedRequests: new Set(),
 });
-
-const cleanId = (value: string | null | undefined): string | undefined => {
-  const trimmed = value?.trim();
-  return trimmed ? trimmed : undefined;
-};
 
 const makeKey = (sid: string, id: string) => `${sid}\0${id}`;
 const alertKey = (sid: string, kind: Alert["kind"], id: string) => `${sid}\0${kind}\0${id}`;

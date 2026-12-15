@@ -11,6 +11,7 @@ import type {
   ProviderKind,
   QuestionItem,
   QuestionOption,
+  SessionStatus,
   TurnUsage,
 } from "../protocol";
 
@@ -305,3 +306,8 @@ export type PendingItem =
     };
 
 export type NarrowView = "list" | "chat" | "panel";
+
+/** 会话或子协作是否正处于活跃生成/等待审批态。 */
+export function isStatusBusy(status: SessionStatus | undefined): boolean {
+  return status === "running" || status === "waiting_approval";
+}

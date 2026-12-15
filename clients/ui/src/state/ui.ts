@@ -1,7 +1,8 @@
 // 只存在本 Link 内存里的界面状态操作：输入草稿、右侧工作区、视图切换。
 
-import { writeNativeClipboard } from "./connection";
 import { EMPTY_DRAFT, prependHubDraft, type NewChatDraft } from "./drafts";
+import { isNarrowViewport } from "./format";
+import { writeNativeClipboard } from "./rpc";
 import { toast, useMesh, type Dialog } from "./store";
 import type { CdpTargetInfo, Draft, NarrowView, PanelState, PanelTab, PanelTabItem } from "./types";
 
@@ -318,12 +319,6 @@ export function insertToComposer(sessionId: string, text: string) {
 
 export function clearComposerInsert(tick: number) {
   useMesh.setState((s) => (s.composerInsert?.tick === tick ? { composerInsert: null } : s));
-}
-
-function isNarrowViewport(): boolean {
-  return (
-    typeof window !== "undefined" && Boolean(window.matchMedia?.("(max-width: 959px)").matches)
-  );
 }
 
 let workspaceReqTick = 0;

@@ -1,8 +1,9 @@
 // Hub 控制面同步与单调序号守卫：负责设置、厂商、会话、Link/MCP 刷新与额度合并，避免同 Hub 乱序覆盖。
 
 import type { HubScope, ProviderKind, ProviderQuota, Reply } from "../protocol";
-import { refreshCollabIfDirty } from "./collaboration";
+import { refreshCollabIfDirty } from "./collabRefresh";
 import { reportError, toError } from "./errors";
+import { normalizeRelayUrl } from "./format";
 import { normalizeModelPrefs } from "./modelPrefs";
 import * as notifyNav from "./notificationTarget";
 import { currentHubEpoch, invoke, isHubEpoch, updateHubNetwork } from "./rpc";
@@ -44,7 +45,7 @@ export function applyHubName(hubId: string | null, name: string) {
 /** 将 Hub 下发的脱敏中继地址同步到本 Link 列表，确保手机离开局域网后可直接走中继。 */
 function syncHubRelay(hubId: string | null, rawRelay: string | null) {
   if (!hubId) return;
-  const clean = (rawRelay ?? "").split("?")[0]?.replace(/\/+$/, "") ?? "";
+  const clean = normalizeRelayUrl(rawRelay);
   const saved = useMesh.getState().hubs.find((h) => h.hubId === hubId)?.relayUrl ?? "";
   if (clean === saved) return;
   void updateHubNetwork(hubId, { relayUrl: clean }).catch(() => undefined);

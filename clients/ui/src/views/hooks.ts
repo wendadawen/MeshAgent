@@ -12,6 +12,7 @@ import {
 } from "react";
 import { registerEscapeHandler, suppressNextClick } from "../components/overlays";
 import { registerBackHandler } from "../state/back";
+import { NARROW_MEDIA_QUERY } from "../state/format";
 
 export const clamp = (value: number, min: number, max: number) =>
   Math.max(min, Math.min(max, value));
@@ -100,12 +101,10 @@ export function useConfirmAction(timeoutMs = 4000) {
   return { armed, trigger, disarm };
 }
 
-const NARROW_QUERY = "(max-width: 959px)";
-
 export function useNarrow(): boolean {
-  const [narrow, setNarrow] = useState(() => window.matchMedia(NARROW_QUERY).matches);
+  const [narrow, setNarrow] = useState(() => window.matchMedia(NARROW_MEDIA_QUERY).matches);
   useEffect(() => {
-    const media = window.matchMedia(NARROW_QUERY);
+    const media = window.matchMedia(NARROW_MEDIA_QUERY);
     const onChange = () => setNarrow(media.matches);
     media.addEventListener("change", onChange);
     return () => media.removeEventListener("change", onChange);

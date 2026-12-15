@@ -3,6 +3,7 @@
 import type { NotifyKind, NotifyTarget } from "../bridge/interface";
 import { stashCurrentNewChat } from "./drafts";
 import { toError } from "./errors";
+import { cleanId } from "./format";
 import { useMesh } from "./store";
 
 const VALID_KINDS = new Set<NotifyKind>(["done", "failed", "approval", "question"]);
@@ -29,12 +30,6 @@ let seq = 0;
 let bootstrapped = false;
 let pending: PendingTarget | null = null;
 let sessionsLoadingEpoch = -1;
-
-function cleanId(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
 
 /** 仅提取白名单真实 ID，丢弃非法字段与额外属性（不含正文、路径或密钥）。 */
 function normalizeNotifyTarget(raw: unknown): NotifyTarget | null {

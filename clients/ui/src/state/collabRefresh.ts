@@ -1,6 +1,6 @@
 // 同代际、同父会话共享一个请求。请求期间的新脏标记只追加一轮补取，失败时保留脏位并退避。
-import { commitCollabSnapshot } from "./collaboration";
-import { currentHubEpoch, invoke, isHubEpoch } from "./rpc";
+import { commitCollabSnapshot } from "./collabModel";
+import { currentHubEpoch, expectReply, invoke, isHubEpoch } from "./rpc";
 import { useMesh } from "./store";
 
 interface Refresh {
@@ -49,9 +49,11 @@ export function refreshCollabIfDirty(parentId: string, expectedEpoch?: number): 
   const run = async (version: number) => {
     try {
       while (current()) {
-        const reply = await invoke({ type: "get_collab_snapshot", parent_id: parentId });
+        const reply = expectReply(
+          await invoke({ type: "get_collab_snapshot", parent_id: parentId }),
+          "collab_snapshot",
+        );
         if (!current()) return;
-        if (reply.type !== "collab_snapshot") throw new Error("协作快照响应类型错误");
         slot.failures = 0;
         // 新一轮失效已发生：旧快照连临时展示都不做，避免过期子会话被合入且无法删除。
         claimDirty();

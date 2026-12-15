@@ -22,7 +22,11 @@ export function mockError(code: ErrorCode, detail = ""): ErrorPayload {
 export const MOCK_HUB_ID = "mock-hub";
 const FIRST_CODE = "ma1-mock-first";
 const LINK_NAME = "MacBook Pro";
-const RESERVED_MCP = /^mesh_team($|[_-])/;
+const RESERVED_MCP = /^mesh_(?:team|bg)($|[_-])/;
+
+function stripRelayUrl(raw: string): string | null {
+  return raw.trim().split("?")[0]?.replace(/\/+$/, "") || null;
+}
 
 function cleanModels(
   raw: HubSettings["delegated_models"],
@@ -83,7 +87,7 @@ function cleanRelay(raw: string): string | null {
       (parsed.protocol === "ws:" && !local)
     )
       throw mockError("invalid_input");
-    return url.split("?")[0]?.replace(/\/+$/, "") || null;
+    return stripRelayUrl(url);
   } catch {
     throw mockError("invalid_input", "中继地址无效");
   }
@@ -269,9 +273,7 @@ export function createMockHub(
       const target = saved.find((hub) => hub.hubId === hubId);
       if (!target) throw mockError("hub_not_found");
       const relayUrl =
-        patch.relayUrl !== undefined
-          ? patch.relayUrl.trim().split("?")[0]?.replace(/\/+$/, "") || null
-          : target.relayUrl;
+        patch.relayUrl !== undefined ? stripRelayUrl(patch.relayUrl) : target.relayUrl;
       const next: HubEntry = {
         ...target,
         networkMode: patch.networkMode ?? target.networkMode,

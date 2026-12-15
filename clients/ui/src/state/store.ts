@@ -14,9 +14,9 @@ import {
   isCollabChild,
   patchCollabOnSessionUpdated,
   type CollabTurnEventsState,
-} from "./collaboration";
+} from "./collabModel";
 import type { HubDraftCache, NewChatDraft } from "./drafts";
-import { titleOf } from "./format";
+import { cleanId, isNarrowViewport, titleOf } from "./format";
 import { EMPTY_MODEL_PREFS } from "./modelPrefs";
 import {
   applyTimelineBatch,
@@ -339,7 +339,7 @@ export function isViewingSession(
 ): boolean {
   if (s.mode !== "chat" || s.activeId !== sid) return false;
   if (typeof document !== "undefined" && document.hidden) return false;
-  if (typeof window !== "undefined" && window.matchMedia?.("(max-width: 959px)").matches) {
+  if (isNarrowViewport()) {
     return s.narrowView === "chat";
   }
   return true;
@@ -376,11 +376,11 @@ function buildAlertTarget(
   kind: Alert["kind"],
   ids: { turnId?: string; requestId?: string },
 ): NotifyTarget | undefined {
-  const cleanHub = hubId?.trim();
-  const cleanSession = sessionId.trim();
+  const cleanHub = cleanId(hubId);
+  const cleanSession = cleanId(sessionId);
   if (!cleanHub || !cleanSession) return undefined;
-  const turnId = ids.turnId?.trim();
-  const requestId = ids.requestId?.trim();
+  const turnId = cleanId(ids.turnId);
+  const requestId = cleanId(ids.requestId);
   return {
     hubId: cleanHub,
     sessionId: cleanSession,

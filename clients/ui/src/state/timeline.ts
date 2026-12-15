@@ -106,10 +106,6 @@ export function prependOlderEvents(
   return prependOlderPage(olderEvents, hasMore, current, EMPTY_TIMELINE, foldEvents);
 }
 
-export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
-  return foldEvents([env], tl);
-}
-
 function reduceEvent(t: Timeline, env: EventEnvelope, stream: StreamDraft): Timeline {
   const ev = env.event;
   switch (ev.type) {

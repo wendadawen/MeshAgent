@@ -1,22 +1,15 @@
 // Hub 连接：连接本 Link 保存的 Hub（还没有 Hub 时用同机 Hub 的首次配对码自动配对）、
 // 连上后拉取会话、厂商、Hub 设置与本 Link 身份，断线时复查同机 Hub 是否在运行。
 
-import type {
-  ClientBridge,
-  HubConnectionState,
-  HubEntry,
-  HubNetworkPatch,
-  SaveFileInput,
-  WorkspaceEditor,
-} from "../bridge/interface";
-import type { Command, EventEnvelope, HubScope, ProviderKind, Reply } from "../protocol";
+import type { ClientBridge, HubConnectionState, HubEntry } from "../bridge/interface";
+import type { EventEnvelope, HubScope, ProviderKind } from "../protocol";
 import { alertBatch } from "./alertBatch";
-import { clearCollabRefreshes } from "./collabRefresh";
+import { clearCollabRefreshes, refreshCollabIfDirty } from "./collabRefresh";
 import { dispatchBack } from "./back";
-import { refreshCollabIfDirty, type CollabTurnEventsState } from "./collaboration";
+import type { CollabTurnEventsState } from "./collabModel";
 import { dropHubDrafts, switchHubDrafts } from "./drafts";
 import { reportError } from "./errors";
-import { parseSafeHttpUrl } from "./format";
+import { NARROW_MEDIA_QUERY } from "./format";
 import {
   applyHubName,
   clearLinkIdentity,
@@ -46,104 +39,43 @@ import {
 import type { Timeline } from "./types";
 import { clearWebTargetSyncState } from "./ui";
 import { initUpdater, onUpdateEvent } from "./updater";
-import { emitWorkspaceEvent } from "./workspaceEvents";
+import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
 
 const BATCH_MS = 16;
 type BatchDrainMode = "flush" | "sync_only" | "discard";
 let drainPendingBatch: (mode?: BatchDrainMode) => void = () => undefined;
 
-export const currentHubEpoch = rpc.currentHubEpoch;
-export const isHubEpoch = rpc.isHubEpoch;
-export const currentHubGen = rpc.currentHubGen;
-export const isHubGen = rpc.isHubGen;
 export const isOnThisMachine = localHub.isOnThisMachine;
+export {
+  canOpenLocalPath,
+  canOpenWorkspaceEditor,
+  capabilities,
+  currentHubEpoch,
+  currentHubGen,
+  invoke,
+  isHubEpoch,
+  isHubGen,
+  isIgnoringBatteryOptimizations,
+  openExternalUrl,
+  openLocalPath,
+  openWorkspaceEditor,
+  requestCamera,
+  requestIgnoreBatteryOptimizations,
+  saveNativeFile,
+  subscribeHostResume,
+  updateHubNetwork,
+  writeNativeClipboard,
+} from "./rpc";
 
-export function capabilities() {
-  return rpc.capabilities();
-}
-export function invoke(command: Command): Promise<Reply> {
-  return rpc.invoke(command);
-}
-export function updateHubNetwork(hubId: string, patch: HubNetworkPatch): Promise<HubEntry> {
-  return rpc.updateHubNetwork(hubId, patch);
-}
-
-/** 切换/移除 Hub 或重连初始化时丢弃旧批次并递增代际号。 */
-const resetHubEpoch = () => {
-  drainPendingBatch("discard");
+/** 切换/移除或同 Hub 重连时清理在途批次并递增代际号（同 Hub 重连先 sync_only 刷空尾部增量）。 */
+function resetHubEpoch(drainMode: "discard" | "sync_only" = "discard") {
+  drainPendingBatch(drainMode);
   clearCollabRefreshes();
   clearHubFlights();
   clearReconnectGrace();
   const epoch = rpc.bumpHubEpoch();
   clearQuotaThrottle();
   return epoch;
-};
-
-/** 同 Hub 重连前先同步刷空已收到的 16ms 批次，避免尾部增量或回合结束被静默吞掉。 */
-const reconnectSameHubEpoch = () => {
-  drainPendingBatch("sync_only");
-  clearCollabRefreshes();
-  clearHubFlights();
-  clearReconnectGrace();
-  const epoch = rpc.bumpHubEpoch();
-  clearQuotaThrottle();
-  return epoch;
-};
-
-export const isIgnoringBatteryOptimizations = () => {
-  const b = rpc.getBridge();
-  return b ? b.isIgnoringBatteryOptimizations() : Promise.resolve(true);
-};
-export const requestIgnoreBatteryOptimizations = () => {
-  const b = rpc.getBridge();
-  return b ? b.requestIgnoreBatteryOptimizations() : Promise.resolve();
-};
-export const subscribeHostResume = (handler: () => void) => {
-  const b = rpc.getBridge();
-  return b ? b.onHostResume(handler) : () => undefined;
-};
-export const requestCamera = () => {
-  const b = rpc.getBridge();
-  return b ? b.requestCamera() : Promise.resolve(true);
-};
-export const canOpenLocalPath = () => Boolean(rpc.getBridge()?.openLocalPath);
-export const canOpenWorkspaceEditor = () => Boolean(rpc.getBridge()?.openWorkspaceEditor);
-export const saveNativeFile = (input: SaveFileInput): Promise<string | null> => {
-  const b = rpc.getBridge();
-  return b?.saveFile ? b.saveFile(input) : Promise.resolve(null);
-};
-export const writeNativeClipboard = (text: string): Promise<boolean | null> => {
-  const b = rpc.getBridge();
-  return b?.writeClipboard ? b.writeClipboard(text) : Promise.resolve(null);
-};
-
-/** 使用系统默认浏览器打开外部 HTTP(S) 链接（阻断控制字符、内嵌凭证与无效主机名）。 */
-export function openExternalUrl(url: string) {
-  const u = parseSafeHttpUrl(url);
-  if (!u) return;
-  const b = rpc.getBridge();
-  if (!b) window.open(u.href, "_blank", "noopener,noreferrer");
-  else void b.openExternal(u.href).catch(reportError);
-}
-
-/** 在系统文件管理器中打开同机 Hub 数据目录或选中其中文件。 */
-export function openLocalPath(path: string) {
-  const clean = path.trim();
-  const b = rpc.getBridge();
-  if (!clean || !b?.openLocalPath) return;
-  void b.openLocalPath(clean).catch(reportError);
-}
-
-export function openWorkspaceEditor(
-  sessionId: string,
-  editor: WorkspaceEditor,
-  relativePath?: string,
-) {
-  const hubId = useMesh.getState().hubId;
-  const b = rpc.getBridge();
-  if (hubId && b?.openWorkspaceEditor) {
-    void b.openWorkspaceEditor(hubId, sessionId, editor, relativePath).catch(reportError);
-  }
 }
 
 const connectFromNotification = (hubId: string) => connectHub(hubId, { fromNotification: true });
@@ -172,7 +104,8 @@ export function startConnection(b: ClientBridge): () => void {
     const batchHubId = pendingHubId;
     const batchEpoch = pendingEpoch;
     pendingHubId = null;
-    if (mode === "discard" || batch.length === 0 || !batchHubId || !isHubEpoch(batchEpoch)) return;
+    if (mode === "discard" || batch.length === 0 || !batchHubId || !rpc.isHubEpoch(batchEpoch))
+      return;
     if (useMesh.getState().hubId !== batchHubId) return;
     const scopes = new Set<HubScope>();
     const finishedProviders = new Set<ProviderKind>();
@@ -186,7 +119,7 @@ export function startConnection(b: ClientBridge): () => void {
     }
     announceAlerts(rpc.getBridge(), alertBatch.processBatch(batchHubId, batch, ingest(batch)));
     const opened = hasSessionUpdate
-      ? notifyNav.applyNotificationOnSessionsUpdated(batchHubId, batchEpoch, isHubEpoch)
+      ? notifyNav.applyNotificationOnSessionsUpdated(batchHubId, batchEpoch, rpc.isHubEpoch)
       : null;
     if (mode === "sync_only") return;
     const activeId = opened ?? useMesh.getState().activeId;
@@ -203,11 +136,15 @@ export function startConnection(b: ClientBridge): () => void {
     if (event.kind === "stream_lagged") return onStreamLagged();
     if (event.kind === "notification_clicked") {
       if (
-        notifyNav.receiveNotificationClick(event.target, connectFromNotification, currentHubEpoch)
+        notifyNav.receiveNotificationClick(
+          event.target,
+          connectFromNotification,
+          rpc.currentHubEpoch,
+        )
       ) {
         const opened = useMesh.getState().activeId;
         if (opened && useMesh.getState().collabDirty[opened]) {
-          void refreshCollabIfDirty(opened, currentHubEpoch());
+          void refreshCollabIfDirty(opened, rpc.currentHubEpoch());
         }
       }
       return;
@@ -222,18 +159,13 @@ export function startConnection(b: ClientBridge): () => void {
       if (!event.envelopes.length) return;
       if (!pending.length) {
         pendingHubId = event.hubId;
-        pendingEpoch = currentHubEpoch();
+        pendingEpoch = rpc.currentHubEpoch();
       }
       for (const envelope of event.envelopes) pending.push(envelope);
       drain();
       return;
     }
-    const type = event.envelope.event.type;
-    if (
-      type === "web_screencast_frame" ||
-      type === "web_preview_failed" ||
-      type === "web_targets_changed"
-    ) {
+    if (isEphemeralWorkspaceEvent(event.envelope)) {
       if (pending.length) drain();
       emitWorkspaceEvent(event.envelope);
       return;
@@ -241,12 +173,12 @@ export function startConnection(b: ClientBridge): () => void {
     pending.push(event.envelope);
     if (!timer) {
       pendingHubId = event.hubId;
-      pendingEpoch = currentHubEpoch();
+      pendingEpoch = rpc.currentHubEpoch();
       timer = window.setTimeout(() => drain("flush"), BATCH_MS);
     }
   });
   const offBack = b.onBackRequest(dispatchBack);
-  const narrow = window.matchMedia?.("(max-width: 959px)");
+  const narrow = window.matchMedia?.(NARROW_MEDIA_QUERY);
   narrow?.addEventListener?.("change", resumeVisibleTimeline);
   document.addEventListener("visibilitychange", resumeVisibleTimeline);
   const offResume = b.onHostResume(() => {
@@ -308,7 +240,9 @@ async function bootstrap(b: ClientBridge, gen: number) {
     const rawCold = await b.takePendingNotification?.().catch(() => null);
     if (!rpc.isGeneration(gen)) return;
     resolvedNotify = true;
-    if (notifyNav.resolveBootstrapNotification(rawCold, connectFromNotification, currentHubEpoch)) {
+    if (
+      notifyNav.resolveBootstrapNotification(rawCold, connectFromNotification, rpc.currentHubEpoch)
+    ) {
       return;
     }
     const lastId = usePrefs.getState().lastHubId;
@@ -318,7 +252,7 @@ async function bootstrap(b: ClientBridge, gen: number) {
     if (rpc.isGeneration(gen)) reportError(err);
   } finally {
     if (rpc.isGeneration(gen) && !resolvedNotify) {
-      notifyNav.resolveBootstrapNotification(null, connectFromNotification, currentHubEpoch);
+      notifyNav.resolveBootstrapNotification(null, connectFromNotification, rpc.currentHubEpoch);
     }
   }
 }
@@ -341,20 +275,33 @@ function clearHubState(prevHubId: string | null, nextHubId: string | null, dropH
   }));
 }
 
+function mapTimelines(
+  source: Record<string, Timeline>,
+  update: (tl: Timeline) => Timeline | null,
+): Record<string, Timeline> | null {
+  let changed = false;
+  const next: Record<string, Timeline> = {};
+  for (const [id, tl] of Object.entries(source)) {
+    const updated = update(tl);
+    if (updated) {
+      changed = true;
+      next[id] = updated;
+    } else {
+      next[id] = tl;
+    }
+  }
+  return changed ? next : null;
+}
+
 /** 同 Hub 递增 epoch 时复位所有在途分页与协作事件加载态，避免旧请求因代际过期永久卡死。 */
 function resetInFlightLoadingStates() {
   loadingBuffers.clear();
   useMesh.setState((s) => {
-    let timelinesChanged = false;
-    const timelines: Record<string, Timeline> = {};
-    for (const [id, tl] of Object.entries(s.timelines)) {
-      if (tl.loadingMore || tl.loadEarlierFailed) {
-        timelinesChanged = true;
-        timelines[id] = { ...tl, loadingMore: false, loadEarlierFailed: false };
-      } else {
-        timelines[id] = tl;
-      }
-    }
+    const timelines = mapTimelines(s.timelines, (tl) =>
+      tl.loadingMore || tl.loadEarlierFailed
+        ? { ...tl, loadingMore: false, loadEarlierFailed: false }
+        : null,
+    );
     let collabChanged = false;
     const collabTurnEvents: Record<string, CollabTurnEventsState> = {};
     for (const [key, item] of Object.entries(s.collabTurnEvents)) {
@@ -365,9 +312,9 @@ function resetInFlightLoadingStates() {
         collabTurnEvents[key] = item;
       }
     }
-    if (!timelinesChanged && !collabChanged) return s;
+    if (!timelines && !collabChanged) return s;
     return {
-      ...(timelinesChanged ? { timelines } : {}),
+      ...(timelines ? { timelines } : {}),
       ...(collabChanged ? { collabTurnEvents } : {}),
     };
   });
@@ -376,18 +323,11 @@ function resetInFlightLoadingStates() {
 /** 重连恢复时清除会话首屏与向前翻页失败标记，并递增加载代际号触发自动补拉。 */
 function clearLoadFailuresOnReconnect() {
   useMesh.setState((s) => {
-    let timelinesChanged = false;
-    const timelines: Record<string, Timeline> = {};
-    for (const [id, tl] of Object.entries(s.timelines)) {
-      if (tl.loadEarlierFailed) {
-        timelinesChanged = true;
-        timelines[id] = { ...tl, loadEarlierFailed: false };
-      } else {
-        timelines[id] = tl;
-      }
-    }
+    const timelines = mapTimelines(s.timelines, (tl) =>
+      tl.loadEarlierFailed ? { ...tl, loadEarlierFailed: false } : null,
+    );
     return {
-      ...(timelinesChanged ? { timelines } : {}),
+      ...(timelines ? { timelines } : {}),
       sessionLoadErrors: {},
       sessionLoadGen: s.sessionLoadGen + 1,
     };
@@ -401,7 +341,7 @@ export async function connectHub(hubId: string, options?: { fromNotification?: b
   const prevHubId = useMesh.getState().hubId;
   const entry = useMesh.getState().hubs.find((hub) => hub.hubId === hubId);
   const sameHub = Boolean(prevHubId && prevHubId === hubId);
-  const epoch = sameHub ? reconnectSameHubEpoch() : resetHubEpoch();
+  const epoch = resetHubEpoch(sameHub ? "sync_only" : "discard");
   if (prevHubId && prevHubId !== hubId) clearHubState(prevHubId, hubId);
   else if (!prevHubId) useMesh.setState((s) => switchHubDrafts(s, null, hubId));
   else resetInFlightLoadingStates();
@@ -409,19 +349,19 @@ export async function connectHub(hubId: string, options?: { fromNotification?: b
   useMesh.setState({ hubId, hubName: entry?.name ?? "Hub", connection: { state: "connecting" } });
   if (prevHubId && prevHubId !== hubId) {
     await b.disconnect(prevHubId).catch(() => {});
-    if (!isHubEpoch(epoch)) return;
+    if (!rpc.isHubEpoch(epoch)) return;
   }
   try {
     await b.connect(hubId);
   } catch (err) {
-    if (isHubEpoch(epoch)) {
+    if (rpc.isHubEpoch(epoch)) {
       useMesh.setState({ connection: { state: "disconnected", reason: null } });
     }
     throw err;
   }
-  if (!isHubEpoch(epoch)) return;
+  if (!rpc.isHubEpoch(epoch)) return;
   const state = await b.getHubState(hubId);
-  if (isHubEpoch(epoch)) onConnection(state);
+  if (rpc.isHubEpoch(epoch)) onConnection(state);
 }
 
 /** 启动同机 Hub：本 Link 还没有 Hub 时顺带完成首次配对，否则立即重连当前 Hub（不等重连退避）。 */
@@ -433,7 +373,7 @@ export function startLocalHub() {
 /** 优雅停止旧版同机 Hub，确认进程退出后以最新内嵌版本重新拉起并重连。 */
 export function restartLocalHub() {
   const gen = rpc.currentGeneration();
-  const stop = () => invoke({ type: "stop_hub" }).then(() => undefined);
+  const stop = () => rpc.invoke({ type: "stop_hub" }).then(() => undefined);
   return localHub.restartLocalHubWith(rpc.requireBridge(), stop, connectHub, () =>
     rpc.isGeneration(gen),
   );
@@ -463,7 +403,7 @@ export async function removeHub(hubId: string) {
   alertBatch.clearHub(hubId);
   rpc.bumpHubGen(hubId);
   const wasCurrent = useMesh.getState().hubId === hubId;
-  const epoch = wasCurrent ? resetHubEpoch() : currentHubEpoch();
+  const epoch = wasCurrent ? resetHubEpoch() : rpc.currentHubEpoch();
   if (wasCurrent) {
     clearHubState(null, null, hubId);
     useMesh.setState({
@@ -481,7 +421,7 @@ export async function removeHub(hubId: string) {
   if (!rpc.isGeneration(gen)) return;
   useMesh.setState({ hubs });
   if (hubs.length === 0) usePrefs.getState().set({ lastHubId: null });
-  if (wasCurrent && isHubEpoch(epoch) && hubs[0]) await connectHub(hubs[0].hubId);
+  if (wasCurrent && rpc.isHubEpoch(epoch) && hubs[0]) await connectHub(hubs[0].hubId);
 }
 
 /** 当事件流游标不可信（广播溢出或服务端序号倒退）时，统一清空实时时间线并触发重拉。 */
@@ -514,7 +454,7 @@ function onConnection(next: HubConnectionState) {
   if (next.state !== "connected") {
     if (prev === "connected") clearHubFlights(next.state !== "reconnecting");
     if (next.state === "disconnected" && next.reason !== null) {
-      notifyNav.clearNotificationTargetForEpoch(currentHubEpoch());
+      notifyNav.clearNotificationTargetForEpoch(rpc.currentHubEpoch());
     }
     refreshLocalHub().catch(reportError);
     return;

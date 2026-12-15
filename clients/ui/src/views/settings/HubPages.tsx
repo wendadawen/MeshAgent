@@ -15,7 +15,7 @@ import {
 } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import * as conn from "../../state/connection";
-import { relAgo } from "../../state/format";
+import { normalizeRelayUrl, relAgo } from "../../state/format";
 import * as hubActions from "../../state/hubActions";
 import { isInteractive } from "../../state/reconnectGrace";
 import { useHubStatus } from "../../state/selectors";
@@ -26,11 +26,6 @@ import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import { ProcessCard } from "./ProcessCard";
 import { ServerLogModal } from "./ServerLogModal";
 import styles from "./Settings.module.css";
-
-/** 与设置回写一致：去掉查询口令并收掉末尾斜杠，供保存成功后回填草稿。 */
-function normalizeRelayDraft(raw: string): string {
-  return raw.trim().split("?")[0]?.replace(/\/+$/, "") ?? "";
-}
 
 const NETWORK_MODES = [
   ["auto", "自动"],
@@ -365,7 +360,7 @@ export function NetworkPage() {
   const saveRelay = async () => {
     if (!dirty || savingRef.current) return;
     const next = draftRelay.trim();
-    const normalized = normalizeRelayDraft(next);
+    const normalized = normalizeRelayUrl(next);
     const epoch = conn.currentHubEpoch();
     const targetHubId = hubId;
     const seq = (saveSeqRef.current += 1);
