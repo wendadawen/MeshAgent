@@ -448,6 +448,9 @@ export const Composer = memo(
                     : "当前权限：全自动，点击切换需审批"
                 }
                 title={session.permission === "ask" ? "需审批" : "全自动"}
+                onMouseDown={(e) => {
+                  if (hasKeyboard) e.preventDefault();
+                }}
                 onClick={() => {
                   const next = session.permission === "ask" ? "auto" : "ask";
                   if (props.start) props.start.onPermission(next);
@@ -485,6 +488,9 @@ export const Composer = memo(
                   disabled={!canSend || sending}
                   title={primary}
                   aria-label={primary}
+                  onMouseDown={(e) => {
+                    if (hasKeyboard) e.preventDefault();
+                  }}
                   onClick={() => {
                     void submit();
                     if (hasKeyboard) focusInput();

@@ -176,7 +176,7 @@ export function WebStage(props: WebStageProps) {
     const ime = imeInputRef.current;
     if (ime) {
       ime.value = "";
-      ime.blur();
+      if (document.activeElement === ime) ime.blur();
     }
     clearStageCanvas(canvasRef.current);
   }, [inputQueue]);

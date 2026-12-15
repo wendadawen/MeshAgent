@@ -549,3 +549,16 @@ it("连续同行打字不反复写全局草稿也不先缩成 0px 强制回流�
     off();
   }
 });
+
+it("鼠标按下发送或权限切换按钮时阻止默认失焦，不打断输入框连续打字", () => {
+  render(<Composer session={session} />);
+  const input = screen.getByRole<HTMLTextAreaElement>("textbox");
+  input.focus();
+  fireEvent.change(input, { target: { value: "不断焦点" } });
+
+  const sendBtn = screen.getByRole("button", { name: "发送" });
+  const permBtn = screen.getByRole("button", { name: /当前权限/ });
+  expect(fireEvent.mouseDown(permBtn)).toBe(false);
+  expect(fireEvent.mouseDown(sendBtn)).toBe(false);
+  expect(document.activeElement).toBe(input);
+});
