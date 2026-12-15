@@ -8,22 +8,17 @@
 - 零数据库、零账号体系，资源占用极低，任意国内入门云服务器 + 域名 HTTPS 即可运行。
 - 每个正式 Release 均自动发布预编译 `mesh-wss-relay-vX.Y.Z-linux-x86_64.tar.gz` 及 `.sha256` 校验文件。
 
-## 一键部署（Ubuntu / Debian + Caddy 自动 HTTPS）
+## 部署方式
 
-先将域名 A 记录解析到云服务器公网 IP，并放行防火墙 `80` / `443` 端口，再在服务器上执行：
+1. 从 [GitHub Releases](https://github.com/wendadawen/MeshAgent/releases) 下载对应版本的 `mesh-wss-relay-vX.Y.Z-linux-x86_64.tar.gz` 并解压（其他架构可直接 `cargo build --release -p mesh-wss-relay` 编译）。
+2. 设置监听地址与随机口令启动程序（可按服务器习惯用 `systemd`、Docker 等托管）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wendadawen/MeshAgent/main/scripts/deploy-wss-relay.sh -o deploy-wss-relay.sh
-sudo DOMAIN=relay.example.com bash deploy-wss-relay.sh
+RELAY_ADDR=127.0.0.1:39780 RELAY_TOKEN="你的随机口令" ./mesh-wss-relay
 ```
 
-脚本会自动完成：
-1. 从 GitHub Releases 下载最新 `mesh-wss-relay` 并校验 SHA-256；
-2. 生成随机 `RELAY_TOKEN`（也可通过环境变量自指定）并配置为 `systemd` 常驻服务（仅监听 `127.0.0.1:39780`）；
-3. 安装并配置 Caddy 自动申请 HTTPS 证书并反代至本机中继端口；
-4. 输出可直接粘贴到 MeshAgent「设置 → 网络 → 远程中继地址」的完整地址 `wss://relay.example.com?token=...`。
-
-如需仅部署中继（自行使用 Nginx / 负载均衡做 HTTPS 反代），可加 `--no-caddy` 参数；如在 ARM64 等其它架构上部署，可先 `cargo build --release -p mesh-wss-relay` 再通过 `--local-bin` 传入二进制路径。
+3. 用你自己的 Nginx / Caddy 为域名配置 HTTPS（支持 WebSocket 升级），反代到 `127.0.0.1:39780`。
+4. 将 `wss://你的域名?token=你的随机口令` 填入桌面端「设置 → 网络 → 远程中继地址」保存即可。
 
 ## 环境变量
 

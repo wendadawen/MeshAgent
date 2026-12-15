@@ -9,8 +9,6 @@ TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),$(ROOT_DIR)/target)
 BUNDLE_BIN := $(TARGET_DIR)/bundle-bin/mesh-server
 
 HOST = $(shell rustc --print host-tuple)
-UPDATER_ARCH = $(if $(filter aarch64-apple-darwin,$(HOST)),darwin-aarch64,$(if $(filter x86_64-apple-darwin,$(HOST)),darwin-x86_64,$(HOST)))
-RELEASE_BASE_URL ?= https://github.com/wendadawen/MeshAgent/releases/latest/download/
 GC_DAYS ?= 7
 
 # 本机若安装了 sccache，则在正式 Release 编译（CARGO_INCREMENTAL=0）时自动复用跨目录/跨清理缓存
@@ -29,7 +27,7 @@ help:
 	@echo "  make install          首次拉代码后，一键安装全部前端与 Tauri 依赖"
 	@echo "  make dev              编译后台并开发模式启动桌面端"
 	@echo "  make build            本地打包桌面应用 MeshAgent.app（内嵌后台）"
-	@echo "  make release          正式发版打包（供云端流水线生成安装包与签名清单）"
+	@echo "  make release          正式发版打包（生成安装包与自动更新签名）"
 	@echo "  make ship             一键发版（全量验收 -> 打标推送触发云端发版与自动验货）"
 	@echo "  make fmt              格式化全部后端与前端代码"
 	@echo "  make test-ui          前端格式、类型与行为测试（开发自检）"
@@ -65,7 +63,7 @@ build:
 	$(VERIFY_APP)
 	@echo "打包完成：$(TARGET_DIR)/release/bundle/macos/MeshAgent.app"
 
-# 正式发版打包（并行编译后台与前端；设置 TAURI_SIGNING_PRIVATE_KEY 时生成自动更新签名与 latest.json）
+# 正式发版打包（并行编译后台与前端；设置 TAURI_SIGNING_PRIVATE_KEY 时生成自动更新包与签名）
 release:
 	@set -e; \
 		$(RELEASE_CARGO_ENV) cargo build --release -p mesh-server & p1=$$!; \
@@ -75,7 +73,6 @@ release:
 	cp "$(TARGET_DIR)/release/mesh-server" "$(BUNDLE_BIN)-$(HOST)"
 	@set -e; if [ -n "$$TAURI_SIGNING_PRIVATE_KEY" ]; then \
 		$(RELEASE_CARGO_ENV) TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" npm --prefix clients/desktop run build -- --ci --config '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":true,"externalBin":["$(BUNDLE_BIN)"]}}'; \
-		node "$(ROOT_DIR)/scripts/make-update-manifest.mjs" "$(RELEASE_BASE_URL)" "$(TARGET_DIR)/release/bundle/latest.json" "$(UPDATER_ARCH)=$(TARGET_DIR)/release/bundle/macos/MeshAgent.app.tar.gz"; \
 	else \
 		echo "提示：未设置 TAURI_SIGNING_PRIVATE_KEY，本次不生成自动更新签名"; \
 		$(RELEASE_CARGO_ENV) npm --prefix clients/desktop run build -- --config '{"build":{"beforeBuildCommand":""},"bundle":{"externalBin":["$(BUNDLE_BIN)"]}}'; \

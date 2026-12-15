@@ -57,14 +57,7 @@ MeshAgent 不接管你的账号或代理配置，按需安装并登录任意一�
 
 ### 3. 可选：外出 4G/5G 远程连接（自建 WSS 中继）
 
-网络模式默认「自动」：局域网内直连，离开局域网自动切换中继。在任意公网 Linux 服务器执行以下命令即可一键部署盲转中继：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/wendadawen/MeshAgent/main/scripts/deploy-wss-relay.sh -o deploy-wss-relay.sh
-sudo DOMAIN=relay.example.com bash deploy-wss-relay.sh
-```
-
-将输出的 `wss://...` 地址填入桌面端「设置 → 网络 → 远程中继地址」保存即可。详见 [crates/transport/wss-relay/README.md](crates/transport/wss-relay/README.md)。
+网络模式默认「自动」：局域网内直连，离开局域网自动切换中继。从 [Releases](https://github.com/wendadawen/MeshAgent/releases) 下载 `mesh-wss-relay` 单文件，配置 `RELAY_TOKEN` 并用你自己的 Nginx / Caddy 挂上 HTTPS 反代，最后把 `wss://...` 地址填入桌面端「设置 → 网络 → 远程中继地址」保存即可。详见 [crates/transport/wss-relay/README.md](crates/transport/wss-relay/README.md)。
 
 ## 本地构建与开发
 
@@ -98,7 +91,6 @@ Hub 默认将数据存放在 `~/.meshagent/v4/`（可通过 `--data-dir` 或 `ME
 │   ├── ui/          # 全端共享 React + TypeScript 界面
 │   ├── desktop/     # macOS Tauri 桌面端（内置 Hub 启动管理）
 │   └── mobile/      # Android Tauri 移动端
-├── scripts/         # 中继部署与更新清单生成脚本
 └── tests/           # 架构守卫脚本与端到端测试套件
 ```
 

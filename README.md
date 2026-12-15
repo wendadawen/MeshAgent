@@ -57,14 +57,7 @@ Open **Settings → Agents** to detect installed versions, choose enabled models
 
 ### 3. Optional: Remote Access via Self-Hosted WSS Relay
 
-By default, clients prefer direct LAN connections and automatically fall back to your configured relay on mobile networks (4G/5G). You can deploy the blind relay on any public Linux server with a single command:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/wendadawen/MeshAgent/main/scripts/deploy-wss-relay.sh -o deploy-wss-relay.sh
-sudo DOMAIN=relay.example.com bash deploy-wss-relay.sh
-```
-
-Paste the generated `wss://...` URL into **Settings → Network → Remote Relay URL**. See [crates/transport/wss-relay/README.md](crates/transport/wss-relay/README.md) for details.
+By default, clients prefer direct LAN connections and automatically fall back to your configured relay on mobile networks (4G/5G). Download the prebuilt `mesh-wss-relay` binary from [Releases](https://github.com/wendadawen/MeshAgent/releases), run it with `RELAY_TOKEN` behind your own HTTPS reverse proxy (Nginx / Caddy), and paste the resulting `wss://...` URL into **Settings → Network → Remote Relay URL**. See [crates/transport/wss-relay/README.md](crates/transport/wss-relay/README.md) for details.
 
 ## Building from Source
 
@@ -98,7 +91,6 @@ Hub runtime data is stored in `~/.meshagent/v4/` by default (override via `--dat
 │   ├── ui/          # Shared React + TypeScript interface
 │   ├── desktop/     # Tauri macOS desktop shell (with embedded Hub launcher)
 │   └── mobile/      # Tauri Android mobile shell
-├── scripts/         # Relay deployment and update manifest helpers
 └── tests/           # Architecture boundary guard and end-to-end test suites
 ```
 
