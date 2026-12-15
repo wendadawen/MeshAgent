@@ -25,7 +25,7 @@ sha2.workspace = true                    # 凭证哈希校验
 sqlx.workspace = true                    # 本地 SQLite 数据库
 subtle.workspace = true                  # 常量时间凭证校验
 thiserror.workspace = true               # 错误定义
-tokio.workspace = true                   # 异步运行时
+tokio = { workspace = true, features = ["fs", "io-std", "process", "signal"] } # 异步运行时
 tokio-tungstenite.workspace = true       # 第 5 期本机 CDP WebSocket 客户端
 tracing.workspace = true                 # 日志记录
 tracing-subscriber.workspace = true      # 日志文件与终端输出

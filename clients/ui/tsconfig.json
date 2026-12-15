@@ -12,6 +12,8 @@
     "noUncheckedIndexedAccess": true,
     "isolatedModules": true,
     "skipLibCheck": true,
+    "incremental": true,
+    "tsBuildInfoFile": "../../target/ui-tsc.tsbuildinfo",
     "noEmit": true
   },
   "include": ["src", "tests"]

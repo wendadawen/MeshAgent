@@ -37,7 +37,7 @@ semver = { version = "1", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs"] }
 tracing = { workspace = true, optional = true }
-url = "2"
+url.workspace = true
 webpki-roots = { workspace = true, optional = true }

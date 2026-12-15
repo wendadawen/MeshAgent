@@ -1,34 +1,12 @@
-# GitHub Actions 统一发版与缓存预热工作流（macOS + Linux WSS 中继 + Android APK）
-# 单一 Cargo Workspace + 单一 npm Workspace：全平台共享统一锁文件与干净缓存，无目录隔离套娃。
+# GitHub Actions 正式发版流水线（仅在推送 v* 标签或手动触发时运行：macOS + Android + Linux 中继）
 
 name: Release
 
 on:
   push:
     tags: ["v*"]
-    branches: [main]
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "package.json"
-      - "package-lock.json"
-      - "clients/desktop/src-tauri/Cargo.toml"
-      - "clients/mobile/**"
-      - ".github/workflows/release.yml"
   workflow_dispatch:
     inputs:
-      mode:
-        description: "执行模式：release（正式发版）或 warmup（仅预热缓存不上传）"
-        required: false
-        type: choice
-        default: release
-        options: [release, warmup]
-      macos_runner:
-        description: "Mac 云端机型（排队久时可切 macos-15）"
-        required: false
-        type: choice
-        default: macos-latest
-        options: [macos-latest, macos-15]
       force_mac:
         description: "强制重打 Mac 包"
         required: false
@@ -50,16 +28,14 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  cancel-in-progress: false
 
 jobs:
   prepare:
-    name: 判定模式、校验版本与分发平台
-    if: "${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' || !startsWith(github.event.head_commit.message, 'chore: release v') }}"
+    name: 校验版本并准备 Release
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      mode: ${{ steps.meta.outputs.mode }}
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       need_mac: ${{ steps.meta.outputs.need_mac }}
@@ -67,17 +43,12 @@ jobs:
       need_android: ${{ steps.meta.outputs.need_android }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
-
-      - name: 校验版本号并决策需运行的平台任务
+      - name: 校验版本并跳过已上传平台
         id: meta
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
-          INPUT_MODE: ${{ inputs.mode }}
           FORCE_MAC: ${{ inputs.force_mac }}
           FORCE_RELAY: ${{ inputs.force_relay }}
           FORCE_ANDROID: ${{ inputs.force_android }}
@@ -87,82 +58,51 @@ jobs:
           test "$version" = "$mobile_ver" || { echo "桌面端版本 v${version} 与移动端 v${mobile_ver} 不一致"; exit 1; }
 
           if [ "$REF_TYPE" = "tag" ]; then
-            mode="release"
             tag="$REF_NAME"
             test "v${version}" = "$tag" || { echo "配置版本 v${version} 与标签 ${tag} 不一致"; exit 1; }
-          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${INPUT_MODE:-release}" = "release" ]; then
-            mode="release"
-            tag="v${version}"
           else
-            mode="warmup"
-            tag=""
+            tag="v${version}"
           fi
 
-          if [ "$mode" = "warmup" ]; then
-            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-              need_mac="true"; need_relay="true"; need_android="true"
-            else
-              changed=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "ALL")
-              need_mac="false"; need_relay="false"; need_android="false"
-              printf '%s\n' "$changed" | grep -qE '^(ALL|Cargo\.(toml|lock)|package(-lock)?\.json|clients/desktop/src-tauri/Cargo\.toml|\.github/workflows/release\.yml)$' && need_mac="true" || true
-              printf '%s\n' "$changed" | grep -qE '^(ALL|Cargo\.(toml|lock)|\.github/workflows/release\.yml)$' && need_relay="true" || true
-              printf '%s\n' "$changed" | grep -qE '^(ALL|Cargo\.(toml|lock)|package(-lock)?\.json|clients/mobile/|\.github/workflows/release\.yml)$' && need_android="true" || true
-            fi
-          else
-            existing=$(gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null || true)
-            has_asset() { printf '%s\n' "$existing" | grep -F -qx "$1"; }
-            need_mac="true"
-            [ "$FORCE_MAC" != "true" ] && has_asset "MeshAgent.app.tar.gz" && need_mac="false"
-            need_relay="true"
-            [ "$FORCE_RELAY" != "true" ] && has_asset "mesh-wss-relay-v${version}-linux-x86_64.tar.gz" && need_relay="false"
-            need_android="true"
-            [ "$FORCE_ANDROID" != "true" ] && has_asset "MeshAgent-${tag}-android-arm64.apk" && need_android="false"
-            if ! gh release view "$tag" >/dev/null 2>&1; then
-              gh release create "$tag" --title "MeshAgent $tag" --generate-notes
-            fi
+          existing=$(gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null || true)
+          has_asset() { printf '%s\n' "$existing" | grep -F -qx "$1"; }
+          need_mac="true"
+          [ "$FORCE_MAC" != "true" ] && has_asset "MeshAgent.app.tar.gz" && need_mac="false"
+          need_relay="true"
+          [ "$FORCE_RELAY" != "true" ] && has_asset "mesh-wss-relay-v${version}-linux-x86_64.tar.gz" && need_relay="false"
+          need_android="true"
+          [ "$FORCE_ANDROID" != "true" ] && has_asset "MeshAgent-${tag}-android-arm64.apk" && need_android="false"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --title "MeshAgent $tag" --generate-notes
           fi
 
           {
-            echo "mode=${mode}"
             echo "version=${version}"
             echo "tag=${tag}"
             echo "need_mac=${need_mac}"
             echo "need_relay=${need_relay}"
             echo "need_android=${need_android}"
           } >> "$GITHUB_OUTPUT"
-          echo "决策结果: mode=${mode} tag=${tag:-none} mac=${need_mac} relay=${need_relay} android=${need_android}"
 
   release-macos:
-    name: macOS 打包发布 / 缓存预热
+    name: 打包发布 macOS
     needs: prepare
     if: needs.prepare.outputs.need_mac == 'true'
-    runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-macos-v2
           add-job-id-key: false
-          save-if: ${{ github.ref_type != 'tag' }}
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: package-lock.json
-
-      - name: 预热 macOS Release 依赖缓存
-        if: needs.prepare.outputs.mode == 'warmup'
-        run: |
-          npm ci
-          cargo build --release --locked -p mesh-server
-          mkdir -p clients/ui/dist
-          printf '<!doctype html>\n' > clients/ui/dist/index.html
-          npm --prefix clients/desktop run build -- --no-bundle --ci --config '{"build":{"beforeBuildCommand":""}}'
-
-      - name: 签名打包并上传 macOS 产物
-        if: needs.prepare.outputs.mode == 'release'
+      - name: 签名打包、生成更新清单并上传
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -175,7 +115,7 @@ jobs:
           make release
           test -x target/release/bundle/macos/MeshAgent.app/Contents/MacOS/mesh-server
           ARTIFACT="target/release/bundle/macos/MeshAgent.app.tar.gz"
-          test -s "${ARTIFACT}.sig"
+          test -s "$ARTIFACT" && test -s "${ARTIFACT}.sig"
           PLATFORM=$([ "$(uname -m)" = "arm64" ] && echo "darwin-aarch64" || echo "darwin-x86_64")
           node -e '
             const fs = require("node:fs");
@@ -194,38 +134,33 @@ jobs:
             target/release/bundle/macos/*.app.tar.gz.sig
             target/release/bundle/latest.json
           )
+          test "${#files[@]}" -eq 4
           ls -lh "${files[@]}"
           gh release upload "$TAG" "${files[@]}" --clobber
 
   release-wss-relay:
-    name: Linux WSS 中继打包发布 / 缓存预热
+    name: 打包发布 Linux WSS 中继
     needs: prepare
     if: needs.prepare.outputs.need_relay == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-musl
+      - run: rustup target add x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-wss-relay-v2
           add-job-id-key: false
-          save-if: ${{ github.ref_type != 'tag' }}
-      - name: 安装 musl 工具并编译静态二进制
-        run: |
-          sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
-          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 update -y
-          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends musl-tools
-          cargo build --release --locked --target x86_64-unknown-linux-musl -p mesh-wss-relay
-      - name: 打包并上传中继产物
-        if: needs.prepare.outputs.mode == 'release'
+      - name: 编译静态二进制并上传
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
+          sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends musl-tools
+          cargo build --release --locked --target x86_64-unknown-linux-musl -p mesh-wss-relay
           bin="target/x86_64-unknown-linux-musl/release/mesh-wss-relay"
           test -x "$bin"
           out_dir="target/release/bundle/wss-relay"
@@ -236,7 +171,7 @@ jobs:
           gh release upload "$TAG" "${out_dir}/${tarball}" "${out_dir}/${tarball}.sha256" --clobber
 
   release-android:
-    name: Android APK 打包发布 / 缓存预热
+    name: 打包发布 Android APK
     needs: prepare
     if: needs.prepare.outputs.need_android == 'true'
     runs-on: ubuntu-latest
@@ -247,7 +182,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - name: 配置 Android SDK 与 NDK（已预装则直接跳过）
+      - name: 配置 Android SDK 与 NDK
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           missing=()
@@ -265,16 +200,12 @@ jobs:
             echo "ANDROID_SDK_ROOT=$SDK_ROOT"
             echo "NDK_HOME=$SDK_ROOT/ndk/26.3.11579264"
           } >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
+      - run: rustup target add aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: android-arm64-v4
           add-job-id-key: false
-          save-if: ${{ github.ref_type != 'tag' }}
       - uses: actions/cache@v4
-        if: github.ref_type != 'tag'
         with:
           path: |
             ~/.gradle/caches
@@ -283,28 +214,28 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-android-gradle-v5-
             ${{ runner.os }}-android-gradle-v4-
-            ${{ runner.os }}-android-gradle-v3-
-      - uses: actions/cache/restore@v4
-        if: github.ref_type == 'tag'
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: ${{ runner.os }}-android-gradle-v5-${{ hashFiles('package-lock.json', 'Cargo.lock', 'clients/mobile/scripts/patch-android-manifest.mjs') }}
-          restore-keys: |
-            ${{ runner.os }}-android-gradle-v5-
-            ${{ runner.os }}-android-gradle-v4-
-            ${{ runner.os }}-android-gradle-v3-
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: package-lock.json
-
-      - name: 构建 Android APK（跳过 Gradle 二次重复编译 Rust）
+      - name: 构建、签名并上传 Android APK
         env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           MESH_SKIP_GRADLE_RUST_BUILD: "1"
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
+          test -n "$KEYSTORE_B64" && test -n "$TAURI_SIGNING_PRIVATE_KEY" || {
+            echo "::error::正式发版缺少 ANDROID_KEYSTORE_BASE64 或 TAURI_SIGNING_PRIVATE_KEY"
+            exit 1
+          }
           npm ci
           mkdir -p "$HOME/.gradle/init.d"
           cp clients/mobile/scripts/maven-mirrors.gradle "$HOME/.gradle/init.d/maven-mirrors.gradle"
@@ -327,23 +258,6 @@ jobs:
             sleep 15
           done
 
-      - name: 对齐、签名、核验 .so 并发布 APK
-        if: needs.prepare.outputs.mode == 'release'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          test -n "$KEYSTORE_B64" && test -n "$TAURI_SIGNING_PRIVATE_KEY" || {
-            echo "::error::正式发版缺少 ANDROID_KEYSTORE_BASE64 或 TAURI_SIGNING_PRIVATE_KEY"
-            exit 1
-          }
           BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
           RAW_APK=$(find clients/mobile/src-tauri/gen/android/app/build/outputs/apk/universal/release -name "*.apk" 2>/dev/null | sort | head -n 1)
           [ -n "$RAW_APK" ] || RAW_APK=$(find clients/mobile/src-tauri/gen/android/app/build/outputs/apk -path "*release*" -name "*.apk" | sort | head -n 1)
@@ -379,31 +293,3 @@ jobs:
           test -s "${MANIFEST}.sig"
           ls -lh "$SIGNED" "$MANIFEST" "${MANIFEST}.sig"
           gh release upload "$TAG" "$SIGNED" "$MANIFEST" "${MANIFEST}.sig" --clobber
-
-  verify-release:
-    name: 校验发版产物齐全
-    needs: [prepare, release-macos, release-wss-relay, release-android]
-    if: always() && needs.prepare.outputs.mode == 'release' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: 核对 Release 全部产物非空且齐全
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          assets=$(gh release view "$TAG" --repo "${{ github.repository }}" --json assets --jq '.assets[] | select(.size > 0) | .name')
-          echo "$assets"
-          for expected in \
-            "MeshAgent_${VERSION}_aarch64.dmg" \
-            "MeshAgent.app.tar.gz" \
-            "MeshAgent.app.tar.gz.sig" \
-            "latest.json" \
-            "MeshAgent-${TAG}-android-arm64.apk" \
-            "android-latest.json" \
-            "android-latest.json.sig" \
-            "mesh-wss-relay-${TAG}-linux-x86_64.tar.gz" \
-            "mesh-wss-relay-${TAG}-linux-x86_64.tar.gz.sha256"; do
-            echo "$assets" | grep -Fxq "$expected" || { echo "缺失产物：$expected" >&2; exit 1; }
-          done

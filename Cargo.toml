@@ -67,7 +67,7 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 subtle = "2"                 # 常量时间字节比较
 tempfile = "3"               # 下载暂存与测试临时目录
 thiserror = "2"              # 错误类型定义
-tokio = { version = "1", features = ["full"] }     # 异步运行时
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] } # 异步运行时（按需启用，各子包再按需叠加 fs/process/signal）
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] } # WebSocket 与纯 Rust TLS 通信
 tracing = "0.1"              # 结构化日志记录
 tracing-subscriber = { version = "0.3", features = ["env-filter"] } # 日志输出与过滤

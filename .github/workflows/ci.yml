@@ -1,52 +1,48 @@
-# GitHub Actions 自动化检查配置（单一 Cargo/npm Workspace + 四路并行 + mold 极速链接）
+# GitHub Actions 自动化检查（2 台机器：Linux 全栈核心 + macOS 真实客户端，零本地依赖）
 
 name: CI
 
 on:
   push:
     branches: [main]
+    paths-ignore: ["**/*.md", "LICENSE"]
   pull_request:
+    paths-ignore: ["**/*.md", "LICENSE"]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  frontend:
-    name: 架构守卫与前端验证
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: package-lock.json
-      - run: node tests/arch/check.mjs
-      - run: npm ci
-      - run: make test-ui
-      - run: npm --prefix clients/ui run bundle
-      - run: node --test clients/mobile/scripts/patch-android-manifest.test.mjs
-
-  rust-workspace:
-    name: Rust 核心工作区测试与协议同步
+  linux:
+    name: Linux（架构守卫 + 前端 + 后端核心与中继）
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v4
-      - name: 安装 mold 链接器
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: 架构守卫与前端全检
+        run: |
+          node tests/arch/check.mjs
+          node --test tests/arch/uiImports.test.mjs clients/mobile/scripts/patch-android-manifest.test.mjs
+          npm ci
+          make test-ui
+          npm --prefix clients/ui run bundle
+      - name: 安装 mold 并激活锁定 Rust 版本
         run: |
           sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 update
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends mold
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
-      - name: 格式、Clippy、核心工作区单测与 E2E
+      - name: 后端格式、静态检查、全量测试与协议同步
         env:
           MESH_E2E_QUICK_DOWNLOAD: "0"
         run: |
@@ -59,68 +55,17 @@ jobs:
             exit 1
           }
 
-  desktop-check:
-    name: 桌面端原生壳检查与集成测试
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    env:
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-    steps:
-      - uses: actions/checkout@v4
-      - name: 安装 mold 与 Linux 桌面端依赖
-        run: |
-          sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
-          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends \
-            mold libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-      - name: 编译后台并校验桌面端
-        run: |
-          mkdir -p clients/ui/dist
-          cargo build -p mesh-server
-          cargo clippy -p mesh-desktop --all-targets -- -D warnings
-          cargo test -p mesh-desktop --lib --bins --tests
-
-  mobile-check:
-    name: 移动端原生壳检查与单测
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-    steps:
-      - uses: actions/checkout@v4
-      - name: 安装 mold 与 Linux 原生壳依赖
-        run: |
-          sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
-          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends \
-            mold libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-      - name: 校验移动端
-        run: |
-          mkdir -p clients/ui/dist
-          cargo clippy -p mesh-mobile --all-targets -- -D warnings
-          cargo test -p mesh-mobile --lib --bins --tests
-
-  macos-desktop-check:
-    name: macOS 桌面端原生代码检查与集成测试
+  macos:
+    name: macOS（桌面端与移动端原生壳检查与测试）
     runs-on: macos-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
-      - name: 编译后台并校验 macOS 桌面端
+      - name: 编译后台并统一校验桌面端与移动端
         run: |
           mkdir -p clients/ui/dist
-          cargo build -p mesh-server
-          cargo clippy -p mesh-desktop --all-targets -- -D warnings
-          cargo test -p mesh-desktop --lib --bins --tests
+          cargo build --workspace --bin mesh-server
+          cargo clippy -p mesh-desktop -p mesh-mobile --all-targets -- -D warnings
+          cargo test -p mesh-desktop -p mesh-mobile --lib --bins --tests

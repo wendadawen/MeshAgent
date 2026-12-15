@@ -23,7 +23,7 @@ serde_json.workspace = true                             # JSON 读写
 tauri = { version = "2", features = [] }                # 桌面窗口框架
 tauri-plugin-updater = "2"                              # 应用内自动更新与签名校验
 tempfile.workspace = true                               # 下载暂存与无覆盖发布
-tokio.workspace = true                                  # 异步任务处理
+tokio = { workspace = true, features = ["fs", "process"] } # 异步任务、文件落盘与本地 Hub 子进程管理
 tracing.workspace = true                                # 运行日志
 tracing-subscriber.workspace = true                     # 结构化日志输出
 url.workspace = true                                    # 外部链接严格校验

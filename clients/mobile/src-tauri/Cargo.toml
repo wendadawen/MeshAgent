@@ -11,9 +11,9 @@ license.workspace = true
 workspace = true
 
 [lib]
-# 同时导出静态库、动态库与 Rust 库，满足 Android JNI、iOS FFI 与本机单测需求
+# 仅导出 Android JNI 所需动态库（cdylib）与本机单测库（rlib），跳过未使用的 iOS 静态库编译
 name = "mesh_mobile_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] } # 构建期生成应用配置与图标资源

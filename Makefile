@@ -16,8 +16,6 @@ SCCACHE := $(shell command -v sccache 2>/dev/null)
 RELEASE_WRAPPER := $(if $(RUSTC_WRAPPER),$(RUSTC_WRAPPER),$(SCCACHE))
 RELEASE_CARGO_ENV := $(if $(RELEASE_WRAPPER),RUSTC_WRAPPER="$(RELEASE_WRAPPER)",)
 
-CORE_EXCLUDE := --exclude mesh-desktop --exclude mesh-mobile
-
 .PHONY: help install dev build release ship fmt test test-ui test-hub test-sessions gc clean
 
 help:
@@ -110,25 +108,24 @@ test-sessions:
 	cargo test -p mesh-server --lib history
 	cargo test -p mesh-e2e --test sessions
 
-# 完整验收：快速失败门禁 -> 核心工作区（含协议导出）-> 前端与双端原生壳两路并行
+# 完整验收：快速失败门禁 -> 协议导出校验 -> 前端与全工作区后端两路并行（统一特性集合，避免缓存互相覆盖）
 # 前端构建校验输出到 target/ui-dist-check，避免刷新 clients/ui/dist 触发 tauri-build 重编双端原生壳
 test:
 	node tests/arch/check.mjs
+	node --test tests/arch/uiImports.test.mjs clients/mobile/scripts/patch-android-manifest.test.mjs
 	cargo fmt --all -- --check
 	npm --prefix clients/ui run fmt:check
-	cargo clippy --workspace $(CORE_EXCLUDE) --all-targets -- -D warnings
-	MESH_E2E_QUICK_DOWNLOAD=0 cargo test --workspace $(CORE_EXCLUDE) --lib --bins --tests
+	@mkdir -p clients/ui/dist
+	cargo test -p mesh-protocol --lib
 	git diff --exit-code clients/ui/src/protocol/generated
 	@test -z "$$(git status --porcelain clients/ui/src/protocol/generated)" || (echo "错误：clients/ui/src/protocol/generated 存在未提交的新增或未跟踪文件" && exit 1)
-	@mkdir -p clients/ui/dist
 	@set -e; \
 		(npm --prefix clients/ui run check \
 			&& npm --prefix clients/ui test \
-			&& npm --prefix clients/ui run bundle -- --outDir "$(TARGET_DIR)/ui-dist-check" --emptyOutDir \
-			&& node --test clients/mobile/scripts/patch-android-manifest.test.mjs) & p1=$$!; \
-		(cargo build -p mesh-server \
-			&& cargo clippy -p mesh-desktop -p mesh-mobile --all-targets -- -D warnings \
-			&& cargo test -p mesh-desktop -p mesh-mobile --lib --bins --tests) & p2=$$!; \
+			&& npm --prefix clients/ui run bundle -- --outDir "$(TARGET_DIR)/ui-dist-check" --emptyOutDir) & p1=$$!; \
+		(cargo clippy --workspace --all-targets -- -D warnings \
+			&& cargo build --workspace --bin mesh-server \
+			&& MESH_E2E_QUICK_DOWNLOAD=0 cargo test --workspace --lib --bins --tests) & p2=$$!; \
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
 
 # 清理陈旧增量碎片与过期依赖产物，防止本机 target/ 无限膨胀
