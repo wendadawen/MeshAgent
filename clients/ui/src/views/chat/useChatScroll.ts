@@ -1,6 +1,5 @@
 // 对话滚动与虚拟窗口：贴底、翻页补偿、视口锚点防跳动、搜索与通知定位共用一套控制器。
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { Entry } from "../../state/types";
 import {
   alignToViewportAnchor,
   buildOffsets,
@@ -16,8 +15,8 @@ import {
   measureEntryHeights,
   resolveAnchor,
   sameWindowIndices,
+  type ChatScrollOptions,
   type ChatScrollState,
-  type ScrollNotificationTarget,
 } from "./chatWindow";
 import {
   canFollowBottom,
@@ -25,6 +24,7 @@ import {
   createSpacerWriter,
   getCachedOffsets,
   hasUnmeasuredEntries,
+  needsWindowShift,
 } from "./chatScrollObserver";
 import { bindChatScrollInput, NEAR_BOTTOM } from "./chatScrollInput";
 
@@ -32,24 +32,6 @@ const BOTTOM_EPSILON = 20;
 const AUTO_FILL_MARGIN = NEAR_BOTTOM + 24;
 const SHOW_JUMP = 400;
 const TOP_LOAD_THRESHOLD = 180;
-
-interface ChatScrollOptions {
-  entries: readonly Entry[];
-  firstSeq: number | null;
-  lastSeq: number;
-  loaded: boolean;
-  hasMore: boolean;
-  loadingMore: boolean;
-  loadEarlierFailed?: boolean;
-  connected?: boolean;
-  visible?: boolean;
-  narrow?: boolean;
-  activeMatchKey?: string | null;
-  notificationTarget?: ScrollNotificationTarget | null;
-  onLoadEarlier: () => void;
-  onNotificationTargetApplied?: (id: number) => void;
-  onUserInteract?: () => void;
-}
 
 export function useChatScroll(options: ChatScrollOptions) {
   const { entries, firstSeq, lastSeq, loaded, hasMore, loadingMore } = options;
@@ -138,21 +120,42 @@ export function useChatScroll(options: ChatScrollOptions) {
     s.programmaticTop = box.scrollTop;
     syncMetrics(box);
   };
-  const syncWindowTop = (box: HTMLDivElement) => {
+  const syncWindowTop = (
+    box: HTMLDivElement,
+    opts?: { captureAnchor?: boolean; force?: boolean },
+  ) => {
     const top = Math.round(box.scrollTop);
     const curEntries = optsRef.current.entries;
     if (curEntries.length <= CHAT_VIRTUAL_THRESHOLD || s.vh <= 0) return;
-    const nextRange = computeChatWindow(
-      curEntries,
-      s.heights,
-      top,
-      s.vh,
-      !s.opened || (s.stick && !s.jumping),
-      s.focusIndex,
-      { narrow: optsRef.current.narrow, offsets: getOffsets() },
-    );
-    if (!sameWindowIndices(nextRange, s.range) || s.focusIndex !== null) {
-      setWin((w) => (w.top === top ? { ...w, epoch: w.epoch + 1 } : { ...w, top }));
+    const isTail = !s.opened || (s.stick && !s.jumping);
+    const table = getOffsets();
+    const force = Boolean(opts?.force);
+    if (
+      !force &&
+      !isTail &&
+      s.focusIndex === null &&
+      !needsWindowShift(
+        s.range,
+        curEntries,
+        s.heights,
+        top,
+        s.vh,
+        Boolean(optsRef.current.narrow),
+        table.offsets,
+      )
+    ) {
+      return;
+    }
+    const nextRange = computeChatWindow(curEntries, s.heights, top, s.vh, isTail, s.focusIndex, {
+      narrow: optsRef.current.narrow,
+      offsets: table,
+    });
+    if (opts?.captureAnchor && !s.stick && s.opened && !s.jumping) {
+      // 切窗前采样文档坐标锚点，提交阶段只回补纯布局位移，不被并发惯性滚动污染。
+      s.viewAnchor = captureViewportAnchor(box, flow.current);
+    }
+    if (force || !sameWindowIndices(nextRange, s.range) || s.focusIndex !== null) {
+      setWin((w) => (w.top === top ? (force ? w : { ...w, epoch: w.epoch + 1 }) : { ...w, top }));
     }
   };
   const alignViewport = (box: HTMLDivElement) => {
@@ -176,7 +179,7 @@ export function useChatScroll(options: ChatScrollOptions) {
   const settleJump = (box: HTMLDivElement) => {
     s.stick = true;
     pinBottom(box);
-    syncWindowTop(box);
+    syncWindowTop(box, { force: true });
   };
   // 唯一贴底入口。视口变高把滚动夹住时仍钉底；用户主动上滑则放过。
   const followBottom = (box: HTMLDivElement): boolean => {
@@ -198,7 +201,7 @@ export function useChatScroll(options: ChatScrollOptions) {
     s.viewAnchor = s.stick ? null : captureViewportAnchor(box, flow.current);
     setPill(distance > SHOW_JUMP ? "jump" : "none");
     if (box.scrollTop <= TOP_LOAD_THRESHOLD) suppressTopBriefly();
-    syncWindowTop(box);
+    syncWindowTop(box, { force: true });
   };
   const triggerLoadEarlier = () => {
     const cur = optsRef.current;
@@ -234,14 +237,17 @@ export function useChatScroll(options: ChatScrollOptions) {
       area &&
       !prepending &&
       s.opened &&
-      !s.stick &&
       !s.jumping &&
-      s.viewAnchor &&
-      focusIndex === null &&
-      spacerChanged
+      focusIndex === null
     ) {
-      alignViewport(box);
-      s.viewAnchor = captureViewportAnchor(box, area);
+      if (s.stick) {
+        if (spacerChanged) pinBottom(box);
+      } else {
+        const aligned = s.viewAnchor ? alignViewport(box) : null;
+        if (aligned === null || spacerChanged) {
+          s.viewAnchor = captureViewportAnchor(box, area);
+        }
+      }
     }
   }, [
     entries.length,
@@ -453,7 +459,10 @@ export function useChatScroll(options: ChatScrollOptions) {
           const key = s.focusKey;
           if (key) setWin((w) => (w.released === key ? w : { ...w, released: key }));
         },
-        syncWindowTop,
+        syncWindowTop: (box) => {
+          if (!s.stick && !s.viewAnchor) s.viewAnchor = captureViewportAnchor(box, flow.current);
+          syncWindowTop(box, { force: true });
+        },
         followBottom,
         settleJump,
       });
@@ -500,26 +509,7 @@ export function useChatScroll(options: ChatScrollOptions) {
     ) {
       s.windowRaf = window.requestAnimationFrame(() => {
         s.windowRaf = null;
-        const box = scroll.current;
-        if (!box) return;
-        const top = Math.round(box.scrollTop);
-        const curEntries = optsRef.current.entries;
-        const nextRange = computeChatWindow(
-          curEntries,
-          s.heights,
-          top,
-          s.vh,
-          !s.opened || (s.stick && !s.jumping),
-          s.focusIndex,
-          { narrow: optsRef.current.narrow, offsets: getOffsets() },
-        );
-        if (!s.stick && s.opened && !s.jumping) {
-          s.viewAnchor = captureViewportAnchor(box, flow.current);
-        }
-        // 仅当起止索引实际变化时才触发重渲，缓冲带内保持零重渲纯原生滚动。
-        if (!sameWindowIndices(nextRange, s.range)) {
-          setWin((w) => (w.top === top ? { ...w, epoch: w.epoch + 1 } : { ...w, top }));
-        }
+        if (scroll.current) syncWindowTop(scroll.current, { captureAnchor: true });
       });
     }
     const movingUp = st < prevTop;
@@ -536,10 +526,10 @@ export function useChatScroll(options: ChatScrollOptions) {
       if (s.touch !== "idle") s.touch = "scrolled";
       s.stick = false;
     } else if (s.touch !== "idle" && s.stick) return;
-    else s.stick = dist < NEAR_BOTTOM;
+    else s.stick = dist <= BOTTOM_EPSILON;
     if (wasStick && !s.stick) {
       s.viewAnchor = captureViewportAnchor(el, flow.current);
-      syncWindowTop(el);
+      syncWindowTop(el, { force: true });
     }
     if (s.stick) {
       s.viewAnchor = null;

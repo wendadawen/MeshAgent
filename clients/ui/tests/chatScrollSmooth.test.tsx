@@ -170,22 +170,30 @@ describe("长会话首屏定位与零跳动滑动", () => {
     scrollEl.append(flowEl);
     scrollEl.scrollTop = 2000;
 
-    let shift = 0;
+    let layoutShift = 0;
     vi.spyOn(scrollEl, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 50, 400, 600));
     vi.spyOn(n1, "getBoundingClientRect").mockImplementation(
-      () => new DOMRect(0, -100 + shift, 400, 120),
+      () => new DOMRect(0, -100 + layoutShift - (scrollEl.scrollTop - 2000), 400, 120),
     );
     vi.spyOn(n2, "getBoundingClientRect").mockImplementation(
-      () => new DOMRect(0, 70 + shift, 400, 300),
+      () => new DOMRect(0, 70 + layoutShift - (scrollEl.scrollTop - 2000), 400, 300),
     );
 
     const anchor = captureViewportAnchor(scrollEl, flowEl);
-    expect(anchor).toEqual({ key: "e-11", topOffset: 20 });
+    expect(anchor).toEqual({ key: "e-11", docTop: 2020 });
 
-    // 上方条目实测高出估算值 480px，锚点节点下移 480px -> 一步回补 scrollTop 480px
-    shift = 480;
+    // 用户惯性继续上滑 350px（无上方布局变化）：文档坐标严格不变，绝不回弹拽回
+    scrollEl.scrollTop = 1650;
+    expect(alignToViewportAnchor(scrollEl, flowEl, anchor)).toBe(false);
+    expect(scrollEl.scrollTop).toBe(1650);
+
+    // 上滑途中上方条目实测再高出 480px：仅回补 480px 纯布局位移，保留用户 350px 滑动
+    layoutShift = 480;
     expect(alignToViewportAnchor(scrollEl, flowEl, anchor)).toBe(true);
-    expect(scrollEl.scrollTop).toBe(2480);
+    expect(scrollEl.scrollTop).toBe(2130);
+    // 锚点已自动推进，重复回调不再二次偏移
+    expect(alignToViewportAnchor(scrollEl, flowEl, anchor)).toBe(false);
+    expect(scrollEl.scrollTop).toBe(2130);
 
     // LRU 淘汰只移除最久未访问键，不清空整张缓存
     const heights = new Map<string, number>();
@@ -427,5 +435,74 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
     view.rerender(<Harness {...props} />);
     expect(geo.visible(box)[0]).toBe("e-100");
     expect(applied).toHaveBeenCalledOnce();
+  });
+
+  it("惯性高速上滑期间触发 ResizeObserver，绝不被旧锚点弹回原位，同时精确回补真实增高", () => {
+    const geo = scrollGeometry();
+    const entries = makeLongEntries(120);
+    const view = render(<Harness entries={entries} lastSeq={120} />);
+    const box = view.getByTestId("scroll");
+    geo.scrollTo(box, 6400);
+
+    // 模拟触控板/手机惯性继续上滑 450px，尚未 flush windowRaf 时上方条目发生异步增高
+    box.scrollTop = 5950;
+    fireEvent.scroll(box);
+    // 仅下方条目增高（流式输出）：scrollTop 必须原封不动留在 5950，绝不被旧锚点拽回 6400
+    geo.resize("e-45", 560);
+    expect(box.scrollTop).toBe(5950);
+
+    // 上方条目增高 +300px：仅回补 +300px 到 6250，保留用户的 450px 惯性上滑
+    geo.resize("e-35", 460);
+    expect(box.scrollTop).toBe(6250);
+  });
+
+  it("连续上滑穿过大量高于估算的未测长条目时，可见条目屏幕位置零跳动且不反向乒乓切窗", () => {
+    const geo = scrollGeometry();
+    const entries = makeLongEntries(80);
+    // 预先把历史条目真实高度设为 500px（估算值仅 160px），但尚未挂载测量
+    for (let i = 0; i < 65; i += 1) geo.resize(`e-${i}`, 500);
+    const view = render(<Harness entries={entries} lastSeq={80} />);
+    const box = view.getByTestId("scroll");
+
+    let prevStart = Number(box.dataset.start);
+    let currentTop = box.scrollTop;
+    for (let step = 0; step < 12; step += 1) {
+      // 每次上滑 320px，记录滑动后首条可见节点在切窗前的屏幕位置
+      currentTop = Math.max(0, box.scrollTop - 320);
+      box.scrollTop = currentTop;
+      fireEvent.scroll(box);
+      const anchorEl = Array.from(box.querySelectorAll<HTMLElement>("[data-entry-key]")).find(
+        (el) => el.getBoundingClientRect().bottom > 1,
+      );
+      const anchorKey = anchorEl?.dataset.entryKey;
+      const beforeTop = anchorEl?.getBoundingClientRect().top ?? 0;
+
+      geo.flush();
+
+      if (anchorKey) {
+        const afterEl = box.querySelector<HTMLElement>(`[data-entry-key="${anchorKey}"]`);
+        expect(afterEl).not.toBeNull();
+        expect(Math.abs((afterEl?.getBoundingClientRect().top ?? 0) - beforeTop)).toBeLessThan(2);
+      }
+      const nextStart = Number(box.dataset.start);
+      // 持续上滑期间窗口起点只允许单调不增，绝不反向乒乓回弹
+      expect(nextStart).toBeLessThanOrEqual(prevStart);
+      prevStart = nextStart;
+    }
+  });
+
+  it("距底 60px 缓停时不误触发自动吸底把画面向下拽回", () => {
+    const geo = scrollGeometry();
+    const entries = makeLongEntries(60);
+    const view = render(<Harness entries={entries} lastSeq={60} />);
+    const box = view.getByTestId("scroll");
+    const maxTop = box.scrollHeight - box.clientHeight;
+    // 上滑离开底部后再慢慢下滑停在距底 60px 处
+    geo.scrollTo(box, maxTop - 300);
+    geo.scrollTo(box, maxTop - 60);
+    // 新消息到来增长内容：不得误判吸底把用户拽回底部
+    geo.resize("e-59", 420);
+    view.rerender(<Harness entries={[...entries]} lastSeq={61} />);
+    expect(box.scrollTop).toBe(maxTop - 60);
   });
 });

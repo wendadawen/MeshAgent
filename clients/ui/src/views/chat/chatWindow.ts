@@ -36,9 +36,29 @@ export interface ScrollNotificationTarget {
   requestId?: string;
 }
 
-interface ViewportAnchor {
+export interface ChatScrollOptions {
+  entries: readonly Entry[];
+  firstSeq: number | null;
+  lastSeq: number;
+  loaded: boolean;
+  hasMore: boolean;
+  loadingMore: boolean;
+  loadEarlierFailed?: boolean;
+  connected?: boolean;
+  visible?: boolean;
+  narrow?: boolean;
+  activeMatchKey?: string | null;
+  notificationTarget?: ScrollNotificationTarget | null;
+  onLoadEarlier: () => void;
+  onNotificationTargetApplied?: (id: number) => void;
+  onUserInteract?: () => void;
+}
+
+export interface ViewportAnchor {
   key: string;
-  topOffset: number;
+  /** 锚点节点在滚动内容坐标系中的顶边位置：(node.top - box.top) + box.scrollTop。
+   * 用户自由滚动时该坐标严格不变，仅在节点上方发生真实布局位移时改变，彻底杜绝惯性滑动被旧锚点拽回。 */
+  docTop: number;
 }
 
 export const escAttr = (v: string) =>
@@ -180,7 +200,7 @@ export function measureEntryHeights(flowEl: HTMLDivElement, heights: Map<string,
   return changed;
 }
 
-/** 捕获当前视口最顶部的可见条目及其距容器顶边偏移，单节点只测一次 Rect。 */
+/** 捕获当前视口最顶部的可见条目及其文档坐标系顶边位置，单节点只测一次 Rect。 */
 export function captureViewportAnchor(
   scrollEl: HTMLDivElement,
   flowEl: HTMLDivElement | null,
@@ -189,6 +209,7 @@ export function captureViewportAnchor(
   const items = entryNodes(flowEl);
   if (items.length === 0) return null;
   const boxTop = scrollEl.getBoundingClientRect().top;
+  const baseTop = scrollEl.scrollTop - boxTop;
   let pickedKey: string | null = null;
   let pickedTop = 0;
   for (const node of items) {
@@ -205,23 +226,25 @@ export function captureViewportAnchor(
     const first = items[0];
     const key = first?.dataset.entryKey;
     if (!first || !key) return null;
-    return { key, topOffset: first.getBoundingClientRect().top - boxTop };
+    return { key, docTop: first.getBoundingClientRect().top + baseTop };
   }
-  return { key: pickedKey, topOffset: pickedTop - boxTop };
+  return { key: pickedKey, docTop: pickedTop + baseTop };
 }
 
-/** 根据捕获的视口锚点精确回补 scrollTop 漂移，消除虚拟切窗、图片加载与翻页跳动。 */
+/** 仅按文档坐标系纯布局位移回补 scrollTop（与用户并发惯性滚动严格解耦），消除虚拟切窗、图片加载与翻页跳动。 */
 export function alignToViewportAnchor(
   scrollEl: HTMLDivElement,
   flowEl: HTMLDivElement | null,
   anchor: ViewportAnchor | null,
 ): boolean | null {
-  // null 表示找不到锚点；false 表示已对齐，无需估算补偿。
+  // null 表示找不到锚点；false 表示节点上方无布局位移，无需改动 scrollTop。
   if (!flowEl || !anchor) return null;
   const node = entryNodes(flowEl).find((n) => n.dataset.entryKey === anchor.key);
   if (!node) return null;
   const boxTop = scrollEl.getBoundingClientRect().top;
-  const drift = node.getBoundingClientRect().top - boxTop - anchor.topOffset;
+  const nextDocTop = node.getBoundingClientRect().top - boxTop + scrollEl.scrollTop;
+  const drift = nextDocTop - anchor.docTop;
+  anchor.docTop = nextDocTop;
   if (Math.abs(drift) < 1) return false;
   scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + drift);
   return true;

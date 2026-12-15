@@ -2,10 +2,13 @@
 
 import type { Entry } from "../../state/types";
 import {
+  CHAT_VIRTUAL_THRESHOLD,
   ESTIMATED_ENTRY_H,
   entryNodes,
+  getOverscanPx,
   measureEntryHeights,
   recordEntryHeight,
+  type ChatWindowRange,
 } from "./chatWindow";
 
 export interface OffsetTable {
@@ -144,12 +147,41 @@ export function hasUnmeasuredEntries(
   return false;
 }
 
-/** 仅在垫片节点或像素高度真实变化时写入 CSS 变量，避免无意义的样式脏标记。 */
+/** 虚拟窗口滞回判断：视口距当前已挂载边界仍有足够缓冲时绝不切窗，消除反复挂载卸载与双向抖动。 */
+export function needsWindowShift(
+  range: ChatWindowRange,
+  entries: readonly Entry[],
+  heights: ReadonlyMap<string, number>,
+  scrollTop: number,
+  viewHeight: number,
+  narrow: boolean,
+  offsets: readonly number[],
+): boolean {
+  const n = entries.length;
+  if (n <= CHAT_VIRTUAL_THRESHOLD || viewHeight <= 0) return false;
+  if (range.start < 0 || range.end < range.start || range.end >= n) return true;
+  const overscan = getOverscanPx(viewHeight, narrow);
+  const margin = Math.max(240, Math.round(overscan * 0.35));
+  const pruneLimit = overscan * 2.5;
+  const mountedTop = offsets[range.start] ?? 0;
+  const endH = heights.get(entries[range.end]!.key) ?? ESTIMATED_ENTRY_H;
+  const mountedBottom = (offsets[range.end] ?? 0) + endH;
+  const viewBottom = scrollTop + viewHeight;
+  const topBuf = scrollTop - mountedTop;
+  const botBuf = mountedBottom - viewBottom;
+  if (range.start > 0 && topBuf < margin) return true;
+  if (range.end < n - 1 && botBuf < margin) return true;
+  if (topBuf > pruneLimit || botBuf > pruneLimit) return true;
+  return false;
+}
+
+/** 仅在垫片节点或像素高度真实变化时写入 CSS 变量；同时精确追踪 0 ↔ >0 边界切换。 */
 export function createSpacerWriter() {
+  let initialized = false;
   let topEl: HTMLDivElement | null = null;
-  let topPx = -1;
+  let topPx = 0;
   let botEl: HTMLDivElement | null = null;
-  let botPx = -1;
+  let botPx = 0;
   return {
     apply(
       nextTopEl: HTMLDivElement | null,
@@ -157,23 +189,20 @@ export function createSpacerWriter() {
       nextBotEl: HTMLDivElement | null,
       nextBotPx: number,
     ): boolean {
-      const changed = topPx >= 0 && topPx !== nextTopPx;
-      if (nextTopEl && (topEl !== nextTopEl || topPx !== nextTopPx)) {
-        nextTopEl.style.setProperty("--v-h", `${nextTopPx}px`);
-        topEl = nextTopEl;
-        topPx = nextTopPx;
-      } else if (!nextTopEl) {
-        topEl = null;
-        topPx = -1;
+      const effectiveTop = nextTopEl ? nextTopPx : 0;
+      const changed = initialized && topPx !== effectiveTop;
+      initialized = true;
+      if (nextTopEl && (topEl !== nextTopEl || topPx !== effectiveTop)) {
+        nextTopEl.style.setProperty("--v-h", `${effectiveTop}px`);
       }
-      if (nextBotEl && (botEl !== nextBotEl || botPx !== nextBotPx)) {
-        nextBotEl.style.setProperty("--v-h", `${nextBotPx}px`);
-        botEl = nextBotEl;
-        botPx = nextBotPx;
-      } else if (!nextBotEl) {
-        botEl = null;
-        botPx = -1;
+      topEl = nextTopEl;
+      topPx = effectiveTop;
+      const effectiveBot = nextBotEl ? nextBotPx : 0;
+      if (nextBotEl && (botEl !== nextBotEl || botPx !== effectiveBot)) {
+        nextBotEl.style.setProperty("--v-h", `${effectiveBot}px`);
       }
+      botEl = nextBotEl;
+      botPx = effectiveBot;
       return changed;
     },
   };
@@ -219,8 +248,10 @@ export function createEntryResizeObserver(opts: {
       } else {
         changed = measureEntryHeights(flowEl, opts.heights);
       }
-      if (changed) opts.onHeightChanged();
-      opts.onMeasure();
+      if (changed) {
+        opts.onHeightChanged();
+        opts.onMeasure();
+      }
     });
     return observer;
   };
