@@ -1,9 +1,10 @@
 //! 切换 Agent 档案、统计遥测查询、回合启动合批落盘与启动恢复事务。
 
+use futures_util::TryStreamExt;
 use mesh_protocol::{ErrorCode, ErrorPayload, Event, EventEnvelope, Session};
 use sqlx::SqlitePool;
 
-use super::codec::{EventRow, codec_err, decode_envelopes, query_err, write_event, write_session};
+use super::codec::{EventRow, codec_err, query_err, write_event, write_session};
 use super::collab::close_running_turns;
 use crate::storage::traits::{AgentProfile, StoreError};
 
@@ -99,26 +100,30 @@ pub(super) async fn save_session_switch_events(
     .await
 }
 
-/// 用 `ORDER BY +seq` 引导 SQLite 走 `idx_events_session_type_seq`，避免切会话时扫整条会话所有事件。
-pub(super) async fn list_session_telemetry_events(
+/// 只排序覆盖索引中的序号，再按主键取正文，逐行交给统计草稿，避免冷缓存时持有全量历史。
+pub(super) async fn scan_session_telemetry_events(
     pool: &SqlitePool,
     session_id: &str,
     after_seq: u64,
     through_seq: u64,
-) -> Result<Vec<EventEnvelope>, StoreError> {
-    let rows: Vec<EventRow> = sqlx::query_as(
-        "SELECT seq, ts, session_id, payload_json FROM events \
-         WHERE session_id = ?1 \
-           AND seq > ?2 AND seq <= ?3 AND event_type IN ('turn_finished', 'context_updated', 'agent_switched') \
-         ORDER BY +seq ASC",
+    visit: &mut (dyn FnMut(EventEnvelope) + Send),
+) -> Result<(), StoreError> {
+    let mut rows = sqlx::query_as::<_, EventRow>(
+        "SELECT seq, ts, session_id, payload_json FROM events WHERE seq IN (\
+         SELECT seq FROM events WHERE session_id = ?1 \
+         AND seq > ?2 AND seq <= ?3 AND event_type IN ('turn_finished', 'context_updated', 'agent_switched')\
+         ) ORDER BY seq ASC",
     )
     .bind(session_id)
-    .bind(super::codec::as_i64(after_seq,"after_seq")?)
-    .bind(super::codec::as_i64(through_seq,"through_seq")?)
-    .fetch_all(pool)
-    .await
-    .map_err(query_err)?;
-    decode_envelopes(rows, None)
+    .bind(super::codec::as_i64(after_seq, "after_seq")?)
+    .bind(super::codec::as_i64(through_seq, "through_seq")?)
+    .fetch(pool);
+    while let Some(row) = rows.try_next().await.map_err(query_err)? {
+        if let Some(event) = row.decode() {
+            visit(event);
+        }
+    }
+    Ok(())
 }
 
 /// 在单个 `BEGIN IMMEDIATE` 事务内原子写入会话快照、可选解除自动继续暂停标记并追加多条会话事件。
@@ -197,4 +202,35 @@ pub(super) async fn recent_event_headers(
     rows.into_iter()
         .map(|(seq, sid, kind)| Ok((super::codec::as_u64(seq, "seq")?, sid, kind)))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{SqliteStore, Store};
+
+    #[tokio::test]
+    async fn telemetry_scan_respects_bounds_and_skips_broken_rows_in_order()
+    -> Result<(), StoreError> {
+        let store = SqliteStore::open_in_memory().await?;
+        let sample = |used| Event::ContextUpdated {
+            used,
+            limit: 1024,
+            measured: Some(true),
+            reset: None,
+        };
+        let before = store.append_event(Some("s"), sample(1)).await?;
+        let first = store.append_event(Some("s"), sample(2)).await?;
+        sqlx::query("INSERT INTO events(ts, session_id, event_type, payload_json) VALUES (1, 's', 'context_updated', 'invalid')")
+            .execute(&store.pool).await.map_err(query_err)?;
+        store.append_event(Some("other"), sample(3)).await?;
+        let last = store.append_event(Some("s"), sample(4)).await?;
+        store.append_event(Some("s"), sample(5)).await?;
+        let mut seen = vec![];
+        store
+            .scan_session_telemetry_events("s", before.seq, last.seq, &mut |event| seen.push(event))
+            .await?;
+        assert_eq!(seen, [first, last]);
+        Ok(())
+    }
 }

@@ -90,6 +90,8 @@ export const Composer = memo(
     const dragRafRef = useRef<number | null>(null);
     const dragPendingRef = useRef(0);
     const boxRef = useRef<HTMLDivElement>(null);
+    const activeScopeRef = useRef({ sid, hubId });
+    activeScopeRef.current = { sid, hubId };
     const ime = useCompositionGuard();
     const input = useRef<HTMLTextAreaElement>(null);
     const file = useRef<HTMLInputElement>(null);
@@ -150,7 +152,7 @@ export const Composer = memo(
 
     useEffect(() => {
       if (!composerInsert || composerInsert.sessionId !== sid) return;
-      flushText(sid, textRef.current, hubId);
+      flushText(sid, input.current?.value ?? textRef.current, hubId);
       const latest = draftOf(sid);
       const sep = latest.text && !/\s$/.test(latest.text) ? " " : "";
       const next = { ...latest, text: `${latest.text}${sep}${composerInsert.text}` };
@@ -228,7 +230,7 @@ export const Composer = memo(
     };
 
     const addImages = (files: File[]) => {
-      flushText(sid, textRef.current, hubId);
+      flushText(sid, input.current?.value ?? textRef.current, hubId);
       addComposerImages({
         sessionId: sid,
         files,
@@ -274,7 +276,7 @@ export const Composer = memo(
     });
     const removeImage = useCallback(
       (index: number) => {
-        flushText(sid, textRef.current, hubId);
+        flushText(sid, input.current?.value ?? textRef.current, hubId);
         const cur = draftOf(sid);
         setDraft(sid, { ...cur, images: cur.images.filter((_, j) => j !== index) });
       },
@@ -300,13 +302,17 @@ export const Composer = memo(
           if (!recalled || !isHubGen(targetHubId, gen)) return;
           const source = recalled === true ? item : recalled;
           const images = source.images.filter((img) => img.data_base64.trim().length > 0);
+          // 异步撤回完成时若仍停留在同一会话与 Hub，先刷出本地未落库文字防并发丢失。
+          if (activeScopeRef.current.sid === sid && activeScopeRef.current.hubId === targetHubId) {
+            flushText(sid, input.current?.value ?? textRef.current, targetHubId);
+          }
           prependDraftForHub(targetHubId, sid, { text: source.text, images }, MAX_IMAGES);
           if (isHubEpoch(epoch)) input.current?.focus({ preventScroll: true });
         } finally {
           recallingIdsRef.current.delete(item.id);
         }
       },
-      [sid],
+      [sid, flushText],
     );
 
     const onQueueRemove = useCallback(

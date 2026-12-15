@@ -443,7 +443,7 @@ impl_fail_append_store! {
     async fn list_session_events_range(&self, a: &str, b: Option<u64>, c: Option<u64>, d: u32) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
     async fn list_session_events_range_by_types(&self, a: &str, b: Option<u64>, c: Option<u64>, d: &[&str], e: u32) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
     async fn latest_seq(&self) -> Result<u64, crate::storage::StoreError>;
-    async fn list_session_telemetry_events(&self, a: &str,b:u64,c:u64) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
+    async fn scan_session_telemetry_events(&self, a: &str, b: u64, c: u64, visit: &mut (dyn FnMut(EventEnvelope) + Send)) -> Result<(), crate::storage::StoreError>;
     async fn save_link(&self, a: &crate::storage::StoredLink) -> Result<(), crate::storage::StoreError>;
     async fn get_link(&self, a: &str) -> Result<Option<mesh_protocol::LinkInfo>, crate::storage::StoreError>;
     async fn find_link_by_token_hash(&self, a: &str) -> Result<Option<crate::storage::StoredLink>, crate::storage::StoreError>;

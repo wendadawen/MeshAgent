@@ -1,6 +1,6 @@
 //! 事件分页：统一游标推进；仅历史候选页延后装载外置附件。
-use super::codec::{EventRow, as_i64, decode_envelopes, query_err};
-use super::{EventEnvelope, SqliteStore, StoreError, codec};
+use super::codec::{EventRow, as_i64, query_err};
+use super::{EventEnvelope, SqliteStore, StoreError, attachments, codec};
 pub(super) enum ReadOrder {
     Asc,
     Desc,
@@ -64,7 +64,7 @@ impl SqliteStore {
                 .map_err(query_err)?;
             let last = rows.last().map(|row| row.seq);
             let exhausted = rows.len() < remaining;
-            page.extend(decode_envelopes(rows, dir)?);
+            page.extend(rows.into_iter().filter_map(EventRow::decode));
             if exhausted {
                 break;
             }
@@ -73,6 +73,20 @@ impl SqliteStore {
                 Some(seq) if seq < end => start = seq + 1,
                 _ => break,
             }
+        }
+        // 历史候选页仍由 finish_history_page 预裁剪。其他读取只为确有外置图片的页切一次阻塞池。
+        if let Some(dir) = dir
+            && page.iter().any(|env| attachments::has_blob(&env.event))
+        {
+            let dir = dir.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                for env in &mut page {
+                    attachments::hydrate_event(Some(&dir), &mut env.event);
+                }
+                page
+            })
+            .await
+            .map_err(|err| StoreError::Query(format!("读取图片附件失败：{err}")));
         }
         Ok(page)
     }

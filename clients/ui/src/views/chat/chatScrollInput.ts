@@ -66,6 +66,10 @@ export function bindChatScrollInput(
     s.touch = "idle";
     if (pin) handlers.followBottom(el);
   };
+  // 切后台或失焦可能吞掉 touchend，及时复位触控态避免贴底跟随永久挂起。
+  const onTouchInterrupt = () => {
+    if (document.hidden || s.touch !== "idle") onTouchEnd();
+  };
   const armSkipPin = () => {
     s.skipPin = true;
     if (s.skipRaf !== null) window.cancelAnimationFrame(s.skipRaf);
@@ -82,6 +86,8 @@ export function bindChatScrollInput(
   on("touchmove", onTouchMove, true);
   window.addEventListener("touchend", onTouchEnd, winOpts);
   window.addEventListener("touchcancel", onTouchEnd, winOpts);
+  window.addEventListener("blur", onTouchInterrupt, winOpts);
+  document.addEventListener("visibilitychange", onTouchInterrupt, winOpts);
   on("pointerdown", () => (releaseFocus(), abortJump()));
   on("keydown", abortJump);
   on("scrollend", () => {

@@ -442,13 +442,21 @@ impl Store for SqliteStore {
         as_u64(row.0, "seq")
     }
 
-    async fn list_session_telemetry_events(
+    async fn scan_session_telemetry_events(
         &self,
         session_id: &str,
         after_seq: u64,
         through_seq: u64,
-    ) -> Result<Vec<EventEnvelope>, StoreError> {
-        queries::list_session_telemetry_events(&self.pool, session_id, after_seq, through_seq).await
+        visit: &mut (dyn FnMut(EventEnvelope) + Send),
+    ) -> Result<(), StoreError> {
+        queries::scan_session_telemetry_events(
+            &self.pool,
+            session_id,
+            after_seq,
+            through_seq,
+            visit,
+        )
+        .await
     }
 
     async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError> {

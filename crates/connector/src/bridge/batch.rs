@@ -87,7 +87,7 @@ impl BridgeInput {
                 envelope,
             }) = &next
                 && *id == hub_id
-                && envelope.seq != 0
+                && envelopes.last().is_some_and(|tail| envelope.seq > tail.seq)
                 && let Some(cost) = charge(envelope)
                 && bytes + cost <= MAX_BYTES
                 && let Ok(HubEvent::Envelope { envelope, .. }) = next
@@ -166,6 +166,22 @@ mod tests {
             Ok(HubEvent::StateChanged { .. })
         ));
     }
+    #[tokio::test]
+    async fn seq_reset_and_ephemeral_events_are_batch_barriers() {
+        let (tx, rx) = broadcast::channel(8);
+        let mut input = BridgeInput::new(rx);
+        for seq in [7, 9, 9, 2, 0, 3] {
+            tx.send(event("a", env(seq))).unwrap();
+        }
+        assert_eq!(take(&mut input).await.1, vec![env(7), env(9)]);
+        assert_eq!(take(&mut input).await.1, vec![env(9)]);
+        assert_eq!(take(&mut input).await.1, vec![env(2)]);
+        assert!(
+            matches!(input.recv().await, Ok(HubEvent::Envelope { envelope, .. }) if envelope.seq == 0)
+        );
+        assert_eq!(take(&mut input).await.1, vec![env(3)]);
+    }
+
     #[tokio::test]
     async fn bounded_batches_stage_lag_without_swallowing_the_tail() {
         let (tx, rx) = broadcast::channel(64);

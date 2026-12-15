@@ -373,7 +373,7 @@ impl ConnMachine {
                             .send(Err(ConnectorError::Disconnected(hub_id.clone())));
                         continue;
                     }
-                    pending.retain(|_, tx| !tx.is_closed());
+                    reap_abandoned(pending, &self.args.frames, &hub_id);
                     if pending.len() >= MAX_PENDING_RPCS {
                         let _ = rpc
                             .reply_tx
@@ -397,7 +397,7 @@ impl ConnMachine {
                         break SessionEnd::Lost("心跳超时".into());
                     }
                     Beat::Idle { .. } => {
-                        pending.retain(|_, tx| !tx.is_closed());
+                        reap_abandoned(pending, &self.args.frames, &hub_id);
                         let frame = ClientFrame::Heartbeat { ts: now_millis() };
                         if let Err(end) = send_client(&io.outgoing, &frame) {
                             break end;
@@ -443,9 +443,6 @@ impl ConnMachine {
                 Ok(())
             }
             ServerFrame::Response { id, result } => {
-                if matches!(result, RpcResult::Err(_)) {
-                    self.args.frames.reject(self.hub_id(), id);
-                }
                 // 收到真实下行响应即证明链路存活，避免高负载/移动网络抖动时误触发心跳超时。
                 if matches!(beat, Beat::WaitAck { .. }) {
                     *beat = Beat::Idle {
@@ -457,7 +454,10 @@ impl ConnMachine {
                         RpcResult::Ok(reply) => Ok(*reply),
                         RpcResult::Err(err) => Err(ConnectorError::Remote(err)),
                     };
-                    let _ = waiter.send(mapped);
+                    let failed = mapped.is_err();
+                    if waiter.send(mapped).is_err() || failed {
+                        self.args.frames.reject(self.hub_id(), id);
+                    }
                 }
                 Ok(())
             }
@@ -526,6 +526,17 @@ fn resumed(last: (SystemTime, Instant), now: (SystemTime, Instant), interval: Du
     now.0
         .duration_since(last.0)
         .is_ok_and(|wall| wall.saturating_sub(now.1.duration_since(last.1)) > interval)
+}
+
+/// 附着指令在发送时即预建帧槽。调用方超时退出后，RPC 和它的预留槽必须一起回收。
+fn reap_abandoned(pending: &mut Pending, frames: &FrameSlots, hub: &str) {
+    pending.retain(|&id, reply| {
+        if reply.is_closed() {
+            frames.reject(hub, id);
+            return false;
+        }
+        true
+    });
 }
 
 fn fail_pending(pending: Pending, hub_id: &str) {

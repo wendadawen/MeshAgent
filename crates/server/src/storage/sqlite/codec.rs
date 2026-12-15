@@ -326,10 +326,15 @@ impl SessionRow {
 }
 
 impl EventRow {
-    pub(super) fn into_envelope(
-        self,
-        attachments_dir: Option<&std::path::Path>,
-    ) -> Result<Option<EventEnvelope>, StoreError> {
+    pub(super) fn decode(self) -> Option<EventEnvelope> {
+        let seq = self.seq;
+        self.into_envelope().unwrap_or_else(|err| {
+            tracing::warn!(seq, "跳过无法解码的历史事件：{err}");
+            None
+        })
+    }
+
+    fn into_envelope(self) -> Result<Option<EventEnvelope>, StoreError> {
         // 空题目的 `question_requested` 与解码失败一并交给旧格式兼容分支；兼容失败时保留原解析结果。
         let parsed = serde_json::from_str::<Event>(&self.payload_json);
         let mut event = match parsed {
@@ -345,8 +350,6 @@ impl EventRow {
             for image in queue.iter_mut().flat_map(|item| &mut item.images) {
                 image.data_base64 = String::new();
             }
-        } else {
-            super::attachments::hydrate_event(attachments_dir, &mut event);
         }
         Ok(Some(EventEnvelope {
             seq: as_u64(self.seq, "seq")?,
@@ -355,22 +358,6 @@ impl EventRow {
             event,
         }))
     }
-}
-
-pub(super) fn decode_envelopes(
-    rows: Vec<EventRow>,
-    attachments_dir: Option<&std::path::Path>,
-) -> Result<Vec<EventEnvelope>, StoreError> {
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let seq = row.seq;
-        match row.into_envelope(attachments_dir) {
-            Ok(Some(env)) => out.push(env),
-            Ok(None) => {}
-            Err(err) => tracing::warn!(seq, "跳过无法解码的历史事件：{err}"),
-        }
-    }
-    Ok(out)
 }
 
 impl From<LinkRow> for StoredLink {
@@ -544,8 +531,7 @@ pub(super) async fn write_event<'a>(
         return Err(StoreError::Codec("瞬态工作区事件禁止写入持久事件流".into()));
     };
     let ts = chrono::Utc::now().timestamp_millis();
-    let stored = super::attachments::externalize_for_storage(attachments_dir, &event)?;
-    let payload = serde_json::to_string(stored.as_ref().unwrap_or(&event)).map_err(codec_err)?;
+    let (event, payload) = super::attachments::encode_for_storage(attachments_dir, event).await?;
     let result = sqlx::query(
         "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES (?, ?, ?, ?)",
     )

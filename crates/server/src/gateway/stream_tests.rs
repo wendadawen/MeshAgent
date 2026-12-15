@@ -40,3 +40,33 @@ async fn link_revoked_between_authenticate_and_welcome_is_rejected_without_welco
     );
     assert!(out_rx.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn consecutive_ephemeral_events_do_not_need_a_persistent_wakeup()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, state) = test_app_state().await?;
+    let (_, token) = pair_link(&state, "控制端").await;
+    let (ch, incoming, mut out) = TestChannel::pair(None, None);
+    let task = tokio::spawn(handle_connection(ch, Arc::clone(&state)));
+    incoming.send(encode_hello(Some(token), None))?;
+    assert!(matches!(
+        next_frame(&mut out).await,
+        ServerFrame::Welcome { .. }
+    ));
+    for ts in 1..=3 {
+        let event = mesh_protocol::EventEnvelope {
+            seq: 0,
+            ts,
+            session_id: None,
+            event: Event::BgTasksChanged,
+        };
+        state.ephemeral_tx.send(event.clone())?;
+        assert_eq!(
+            next_frame(&mut out).await,
+            ServerFrame::Event { envelope: event }
+        );
+    }
+    drop(incoming);
+    tokio::time::timeout(std::time::Duration::from_secs(3), task).await??;
+    Ok(())
+}

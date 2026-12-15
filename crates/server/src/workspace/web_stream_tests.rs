@@ -298,6 +298,49 @@ async fn late_shots_after_drag_and_main_navigation_are_discarded() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn main_navigation_discards_queued_frame_and_resets_stream_cooldown() {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let (hub, browser) = duplex(16 * 1024);
+        let ws = WebSocketStream::from_raw_socket(hub, Role::Client, None).await;
+        let mut browser = WebSocketStream::from_raw_socket(browser, Role::Server, None).await;
+        let (ctrl, ctrl_rx) = mpsc::channel(8);
+        let rx = mailbox();
+        let task = tokio::spawn(run_cdp_loop(
+            ws,
+            ctrl_rx,
+            rx.clone(),
+            1,
+            "session".into(),
+            "tab".into(),
+            CdpViewport::from_request(800, 600, Some(2), None),
+        ));
+        next_command(&mut browser, "Page.captureScreenshot").await;
+        screencast(&mut browser, 1, "old").await;
+        let at = Instant::now();
+        send_json(
+            &mut browser,
+            json!({"method":"Page.frameNavigated","params":{"frame":{"url":"https://new.test/"}}}),
+        )
+        .await;
+        // CDP 帧和控制消息是独立输入，使用同一读流内的空帧 ACK 作为导航屏障。
+        send_json(
+            &mut browser,
+            json!({"method":"Page.screencastFrame","params":{"sessionId":2}}),
+        )
+        .await;
+        next_command(&mut browser, "Page.screencastFrameAck").await;
+        assert!(rx.take().is_none());
+        screencast(&mut browser, 3, "new").await;
+        assert!(at.elapsed() < MIN_STREAM_FRAME_INTERVAL);
+        assert_eq!(next_image(&rx).await, "new");
+        drop(ctrl);
+        assert!(matches!(task.await.unwrap(), CdpLoopExit::Normal));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn closing_a_full_control_channel_discards_buffered_input_and_navigation() {
     tokio::time::timeout(Duration::from_secs(1), async {
         let (hub, browser) = duplex(16 * 1024);

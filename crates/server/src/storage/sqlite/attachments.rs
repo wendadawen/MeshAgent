@@ -127,18 +127,41 @@ fn hydrate_slice(attachments_dir: &Path, imgs: &mut [ImageAttachment]) {
     }
 }
 
-/// 落盘前将事件中的内联 base64 图片外置为内容寻址文件，返回仅供写入数据库的精简副本；
-/// 若事件不含图片或当前为内存库则返回 `Ok(None)`（零克隆）。
-pub(super) fn externalize_for_storage(
-    attachments_dir: Option<&Path>,
-    event: &Event,
-) -> Result<Option<Event>, StoreError> {
-    let Some(dir) = attachments_dir else {
-        return Ok(None);
-    };
-    if !event_has_image(event, |img| {
+fn has_inline_image(event: &Event) -> bool {
+    event_has_image(event, |img| {
         !img.data_base64.is_empty() && !img.data_base64.starts_with(BLOB_REF_PREFIX)
-    }) {
+    })
+}
+
+/// 文件落盘、摘要与大块 Base64 转码不占用 Tokio 工作线程。普通文字流不切换线程。
+pub(super) async fn encode_for_storage(
+    dir: Option<&Path>,
+    event: Event,
+) -> Result<(Event, String), StoreError> {
+    if let Some(dir) = dir
+        && has_inline_image(&event)
+    {
+        let dir = dir.to_owned();
+        return tokio::task::spawn_blocking(move || {
+            let slim = externalize_for_storage(&dir, &event)?;
+            let payload =
+                serde_json::to_string(slim.as_ref().unwrap_or(&event)).map_err(codec_err)?;
+            Ok((event, payload))
+        })
+        .await
+        .map_err(|err| StoreError::Query(format!("写入图片附件失败：{err}")))?;
+    }
+    let payload = serde_json::to_string(&event).map_err(codec_err)?;
+    Ok((event, payload))
+}
+
+pub(super) fn has_blob(event: &Event) -> bool {
+    event_has_image(event, |img| img.data_base64.starts_with(BLOB_REF_PREFIX))
+}
+
+/// 落盘前将事件中的内联 base64 图片外置为内容寻址文件，返回仅供写入数据库的精简副本。
+fn externalize_for_storage(dir: &Path, event: &Event) -> Result<Option<Event>, StoreError> {
+    if !has_inline_image(event) {
         return Ok(None);
     }
     let mut cloned = event.clone();
@@ -151,7 +174,7 @@ pub(super) fn hydrate_event(attachments_dir: Option<&Path>, event: &mut Event) {
     let Some(dir) = attachments_dir else {
         return;
     };
-    if !event_has_image(event, |img| img.data_base64.starts_with(BLOB_REF_PREFIX)) {
+    if !has_blob(event) {
         return;
     }
     let _ = visit_event_images_mut::<std::convert::Infallible>(event, |imgs| {
@@ -260,15 +283,21 @@ pub(super) async fn migrate_inline_images_once(
         .await
         .map_err(query_err)?;
         let last = rows.last().map(|row| row.0);
-        let mut updates: Vec<(i64, String)> = Vec::new();
-        for (seq, payload) in rows {
-            let Ok(event) = serde_json::from_str::<Event>(&payload) else {
-                continue;
-            };
-            if let Some(slim) = externalize_for_storage(Some(attachments_dir), &event)? {
-                updates.push((seq, serde_json::to_string(&slim).map_err(codec_err)?));
+        let dir = attachments_dir.to_owned();
+        let updates = tokio::task::spawn_blocking(move || {
+            let mut updates: Vec<(i64, String)> = Vec::new();
+            for (seq, payload) in rows {
+                let Ok(event) = serde_json::from_str::<Event>(&payload) else {
+                    continue;
+                };
+                if let Some(slim) = externalize_for_storage(&dir, &event)? {
+                    updates.push((seq, serde_json::to_string(&slim).map_err(codec_err)?));
+                }
             }
-        }
+            Ok::<_, StoreError>(updates)
+        })
+        .await
+        .map_err(|err| StoreError::Query(format!("迁移图片附件失败：{err}")))??;
         let mut tx = conn
             .begin_with("BEGIN IMMEDIATE")
             .await
@@ -344,6 +373,11 @@ mod tests {
                     .await?,
             );
         }
+        // 普通追赶页仍须一次性恢复附图；仅候选页允许携带内部引用。
+        assert_eq!(store.list_events_since(0, 4).await?, original);
+        let mut recent = store.list_recent_events(None, 4).await?;
+        recent.reverse();
+        assert_eq!(recent, original);
         let mut candidates = store.history_candidates("s", None, 4).await?;
         assert!(
             candidates

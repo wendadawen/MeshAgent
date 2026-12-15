@@ -264,6 +264,9 @@ async fn run_loop(
         let catching_up = sync
             .catchup_until
             .is_some_and(|target| sync.last_sent < target);
+        // 只在持久流确有可处理事件时让行，否则连续的瞬态通知会卡到下一条聊天事件才发送。
+        let allow_controls = !prefer_sync
+            || (!catching_up && events.as_ref().is_none_or(broadcast::Receiver::is_empty));
         let enable_frames = !catching_up && principal.is_some();
         if frames_enabled != enable_frames {
             frames_enabled = enable_frames;
@@ -358,7 +361,7 @@ async fn run_loop(
                     break;
                 }
             }
-            _ = async {}, if can_send_data && !controls.is_empty() && !prefer_sync => {
+            _ = async {}, if can_send_data && !controls.is_empty() && allow_controls => {
                 if let Some(event) = controls.front()
                     && frames.forward_control(event, |envelope| matches!(
                         writer.try_send_data(ServerFrame::Event { envelope }), SendState::Sent
@@ -367,7 +370,7 @@ async fn run_loop(
                     prefer_sync = true;
                 }
             }
-            control = next_broadcast(&mut ephemeral), if can_send_data && controls.is_empty() && !prefer_sync => {
+            control = next_broadcast(&mut ephemeral), if can_send_data && controls.is_empty() && allow_controls => {
                 match control {
                     Err(broadcast::error::RecvError::Closed) => ephemeral = None,
                     event => controls.extend(control_events(&frames, event)),

@@ -100,6 +100,10 @@ export function trackPage(id: string, events: EventEnvelope[], reset = false) {
 
 /** 任何路径切换活跃会话（包括通知）时都按访问顺序淘汰，活跃会话始终保留。 */
 export function pruneTimelines(timelines: Timelines, activeId: string | null): Timelines {
+  // 先清掉已不在 timelines 中的幽灵计数条目，避免按虚高体积误删正常会话。
+  for (const id of recent.keys()) {
+    if (!(id in timelines)) recent.delete(id);
+  }
   let count = 0,
     bytes = 0;
   for (const item of recent.values()) {
@@ -126,8 +130,10 @@ export function resumeTimeline(id: string, tl: Timeline): Timeline {
   if (entry.stale) return tl.loaded ? { ...tl, loaded: false, loadingMore: false } : tl;
   if (!entry.pending.length) return tl;
   const next = foldEvents(entry.pending, tl);
-  entry.count += entry.pending.length;
-  entry.bytes += entry.pendingBytes;
+  if (next !== tl) {
+    entry.count += entry.pending.length;
+    entry.bytes += entry.pendingBytes;
+  }
   entry.pending = [];
   entry.pendingBytes = 0;
   return next;

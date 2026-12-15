@@ -306,11 +306,17 @@ pub fn reconcile_connection_states(
 }
 
 /// 独立的原生通知消费者循环：订阅 `HubPool` 并经由 `NotifyEngine` 产出通知载荷交由平台层展示。
-pub async fn run_notify_consumer<F>(pool: Arc<HubPool>, engine: Arc<NotifyEngine>, mut deliver: F)
-where
-    F: FnMut(NotificationPayload, &'static str) + Send,
+pub async fn run_notify_consumer<F, Fut>(
+    pool: Arc<HubPool>,
+    engine: Arc<NotifyEngine>,
+    mut deliver: F,
+) where
+    F: FnMut(NotificationPayload, &'static str) -> Fut + Send,
+    Fut: Future<Output = ()> + Send,
 {
     let mut rx = pool.subscribe();
+    let owner = Arc::downgrade(&pool);
+    drop(pool);
     let mut connected_hubs: HashSet<String> = HashSet::new();
     loop {
         let event = match rx.recv().await {
@@ -321,8 +327,9 @@ where
                     "原生通知事件流滞后，结算已暂存补齐通知并按快照对账连接态"
                 );
                 for payload in engine.drain_catchups() {
-                    deliver(payload, "补齐汇总通知发送失败");
+                    deliver(payload, "补齐汇总通知发送失败").await;
                 }
+                let Some(pool) = owner.upgrade() else { break };
                 let snapshots = pool.snapshot_states();
                 reconcile_connection_states(&mut connected_hubs, &engine, &snapshots);
                 continue;
@@ -335,7 +342,7 @@ where
             }
             HubEvent::Envelope { hub_id, envelope } => {
                 for payload in engine.process_envelope(&hub_id, &envelope) {
-                    deliver(payload, "原生系统通知发送失败");
+                    deliver(payload, "原生系统通知发送失败").await;
                 }
             }
         }

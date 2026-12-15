@@ -28,10 +28,19 @@ export function scanDetailsDepth(line: string, depth: number): number {
         i = nextLt + 8;
         continue;
       }
-    } else if (lower.startsWith("</details>", nextLt)) {
-      depth = Math.max(0, depth - 1);
-      i = nextLt + 10;
-      continue;
+    } else if (lower.startsWith("</details", nextLt)) {
+      let closeIdx = nextLt + 9;
+      while (
+        closeIdx < len &&
+        (lower.charCodeAt(closeIdx) === 32 || lower.charCodeAt(closeIdx) === 9)
+      ) {
+        closeIdx += 1;
+      }
+      if (lower.charCodeAt(closeIdx) === 62) {
+        depth = Math.max(0, depth - 1);
+        i = closeIdx + 1;
+        continue;
+      }
     }
     i = nextLt + 1;
   }

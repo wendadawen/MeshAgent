@@ -99,7 +99,11 @@ pub async fn mesh_pair_hub(
 pub async fn mesh_remove_hub(state: State<'_, DesktopState>, hub_id: String) -> CommandResult<()> {
     state.notify.clear_hub(&hub_id);
     state.notifier.clear_hub(&hub_id);
-    state.client.remove_hub(&hub_id).await
+    let result = state.client.remove_hub(&hub_id).await;
+    // 断连与凭证删除之间仍可能收到尾事件；落盘后再清理一次。
+    state.notify.clear_hub(&hub_id);
+    state.notifier.clear_hub(&hub_id);
+    result
 }
 
 /// 更新本机保存的单个 Hub 的连接方式与中继地址配置。

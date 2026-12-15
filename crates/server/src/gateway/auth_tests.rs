@@ -504,7 +504,7 @@ impl_fail_touch_store! {
     async fn list_session_events_range(&self, a: &str, b: Option<u64>, c: Option<u64>, d: u32) -> Result<Vec<EventEnvelope>, StoreError>;
     async fn list_session_events_range_by_types(&self, a: &str, b: Option<u64>, c: Option<u64>, d: &[&str], e: u32) -> Result<Vec<EventEnvelope>, StoreError>;
     async fn latest_seq(&self) -> Result<u64, StoreError>;
-    async fn list_session_telemetry_events(&self, a: &str,b:u64,c:u64) -> Result<Vec<EventEnvelope>, StoreError>;
+    async fn scan_session_telemetry_events(&self, a: &str, b: u64, c: u64, visit: &mut (dyn FnMut(EventEnvelope) + Send)) -> Result<(), StoreError>;
     async fn list_external_mcps(&self) -> Result<Vec<ExternalMcpServer>, StoreError>;
     async fn save_external_mcp(&self, a: &ExternalMcpServer) -> Result<(), StoreError>;
     async fn delete_external_mcp(&self, a: &str) -> Result<bool, StoreError>;

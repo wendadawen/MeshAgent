@@ -31,6 +31,14 @@ impl WebFrames {
             .retain(|(id, _)| *id != generation);
     }
 
+    /// 页面导航或视口重排时，撤回尚未交给网关的上一张画面，但不影响同连接的其他标签。
+    pub(super) fn invalidate(&self, generation: u64) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, image)) = slots.iter_mut().find(|(id, _)| *id == generation) {
+            *image = None;
+        }
+    }
+
     pub(super) fn publish(&self, generation: u64, frame: EventEnvelope) {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, slot)) = slots.iter_mut().find(|(id, _)| *id == generation) {

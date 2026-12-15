@@ -57,8 +57,11 @@ export const DiffLines = memo(function DiffLines(props: {
         });
         return;
       }
-      const offsetTop = scroller === pre ? 0 : pre.offsetTop;
-      const relTop = Math.max(0, scroller.scrollTop - offsetTop);
+      // 统一按视口坐标差计算滚动相对偏移，彻底摆脱嵌套 offsetParent 导致的错位空白。
+      const relTop =
+        scroller === pre
+          ? Math.max(0, scroller.scrollTop)
+          : Math.max(0, scroller.getBoundingClientRect().top - pre.getBoundingClientRect().top);
       const first = Math.floor(relTop / rowHeight);
       const count = Math.ceil(vh / rowHeight);
       const start = Math.max(0, first - OVERSCAN_LINES);
@@ -80,7 +83,7 @@ export const DiffLines = memo(function DiffLines(props: {
       window.removeEventListener("resize", onScroll);
       if (raf !== null) window.cancelAnimationFrame(raf);
     };
-  }, [virtualized, lines.length, rowHeight, variant]);
+  }, [virtualized, diff, lines.length, rowHeight, variant]);
 
   const safeStart = virtualized ? Math.min(win.start, Math.max(0, lines.length - 1)) : 0;
   const safeEnd = virtualized

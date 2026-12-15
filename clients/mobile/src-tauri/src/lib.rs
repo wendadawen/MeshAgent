@@ -26,18 +26,24 @@ fn register_notification_action_listener(
 ) {
     let emit_app = app.clone();
     if let Err(err) = app.notification().on_action(move |performed| {
-        if let Some(target) =
-            notify::handle_action_performed(&notifier, performed, |hub_id| hubs.has_hub(hub_id))
-            && let Err(emit_err) = emit_app.emit(
+        let notifier = Arc::clone(&notifier);
+        let hubs = Arc::clone(&hubs);
+        let emit_app = emit_app.clone();
+        let performed = performed.clone();
+        // has_hub 即便缓存命中也要读取文件元数据，不能占用插件回调线程。
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Some(target) = notify::handle_action_performed(&notifier, &performed, |hub_id| {
+                hubs.has_hub(hub_id)
+            }) && let Err(emit_err) = emit_app.emit(
                 BRIDGE_EVENT_NAME,
                 BridgeEventDto::NotificationClicked {
                     target: target.clone(),
                 },
-            )
-        {
-            tracing::warn!("转发移动端通知点击事件失败，已回存待认领槽: {emit_err}");
-            notifier.stash_failed_emit(target);
-        }
+            ) {
+                tracing::warn!("转发移动端通知点击事件失败，已回存待认领槽: {emit_err}");
+                notifier.stash_failed_emit(target);
+            }
+        });
     }) {
         tracing::warn!("注册移动端通知点击监听失败: {err}");
     }
@@ -85,7 +91,7 @@ pub fn run() {
                 Arc::clone(&pool),
                 Arc::clone(&notifier),
                 move |payload, context| {
-                    notify::deliver(&notify_app, &notify_engine, payload, context);
+                    notify::deliver(notify_app.clone(), Arc::clone(&notify_engine), payload, context)
                 },
             ));
             Ok(())

@@ -42,8 +42,13 @@ export function SidebarVirtualList<T>(props: {
         });
         return;
       }
-      const listOffset = anchorRef.current ? anchorRef.current.offsetTop : 0;
-      const relTop = Math.max(0, scroller.scrollTop - listOffset);
+      // 按视口坐标差计算滚动相对偏移，规避外层带定位容器时 offsetTop 基准错位。
+      const relTop = anchorRef.current
+        ? Math.max(
+            0,
+            scroller.getBoundingClientRect().top - anchorRef.current.getBoundingClientRect().top,
+          )
+        : Math.max(0, scroller.scrollTop);
       const first = Math.floor(relTop / rowHeight);
       const count = Math.ceil(vh / rowHeight);
       const start = Math.max(0, first - OVERSCAN_ROWS);

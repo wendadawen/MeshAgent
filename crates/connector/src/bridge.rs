@@ -193,6 +193,10 @@ where
     F: FnMut(BridgeEventDto) + Send,
 {
     let mut input = batch::BridgeInput::new(pool.subscribe());
+    // 消费者不能自己保活广播发送端；最后一个 Link 释放后靠 Closed 唤醒并退出。
+    let frames = Arc::clone(&pool.frames);
+    let owner = Arc::downgrade(&pool);
+    drop(pool);
     let mut synced_names: HashMap<String, String> = HashMap::new();
     let mut active_hubs: HashSet<String> = HashSet::new();
     // 串行有界写盘队列，避免多次改名在阻塞池乱序覆盖；仅在落盘成功后才记录已同步名称。
@@ -256,10 +260,8 @@ where
         };
         let event = tokio::select! {
             biased;
-            ack = ack_rx.recv() => {
-                if let Some((id, name)) = ack
-                    && active_hubs.contains(&id)
-                {
+            Some((id, name)) = ack_rx.recv() => {
+                if active_hubs.contains(&id) {
                     synced_names.insert(id, name);
                 }
                 continue;
@@ -269,6 +271,7 @@ where
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "桥接事件流滞后，通知前端重载并重推连接快照");
                     emit(BridgeEventDto::StreamLagged);
+                    let Some(pool) = owner.upgrade() else { break };
                     let snapshots = pool.snapshot_states();
                     let live_ids: HashSet<&str> = snapshots.iter().map(|(id, _)| id.as_str()).collect();
                     let vanished: Vec<String> = active_hubs
@@ -298,7 +301,7 @@ where
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             },
-            (hub_id, envelope) = pool.frames.recv(), if frame_ready => {
+            (hub_id, envelope) = frames.recv(), if frame_ready => {
                 next_frame_at = Some(Instant::now() + FRAME_EMIT_MIN_INTERVAL);
                 emit(BridgeEventDto::Envelope { hub_id, envelope });
                 continue;
@@ -533,8 +536,9 @@ mod tests {
             "StreamLagged 后必须为已消失 Hub 补发 Disconnected"
         );
 
-        task.abort();
         pool.remove_test_slot("hub-live");
+        drop(pool);
+        tokio::time::timeout(Duration::from_secs(2), task).await??;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

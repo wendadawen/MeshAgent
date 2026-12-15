@@ -237,6 +237,7 @@ where
                             continue;
                         }
                         vp = next_vp;
+                        frames.invalidate(generation);
                         has_hi_res = false;
                         last_stream_emit_at = None;
                         motion_seq = motion_seq.saturating_add(1);
@@ -325,6 +326,7 @@ where
                         if last_frame_at.is_none() {
                             first_frame_deadline = now + FIRST_FRAME_STALL_TIMEOUT;
                         }
+                        frames.invalidate(generation);
                         has_hi_res = false;
                         last_stream_emit_at = None;
                         motion_seq = motion_seq.saturating_add(1);
@@ -444,6 +446,8 @@ where
                         .and_then(Value::as_str)
                         .is_some();
                     if !is_subframe {
+                        frames.invalidate(generation);
+                        last_stream_emit_at = None;
                         nav_seq += 1;
                         cur_url = val.pointer("/params/frame/url").and_then(Value::as_str).unwrap_or_default().to_owned();
                         if last_frame_at.is_none() {

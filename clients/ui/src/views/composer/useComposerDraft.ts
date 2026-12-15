@@ -25,6 +25,7 @@ export function useComposerDraft(opts: {
   const draftTimerRef = useRef<number | null>(null);
   const resizeRafRef = useRef<number | null>(null);
   const lastTaHRef = useRef(0);
+  const lastWidthRef = useRef(0);
   const resizeShrinkRef = useRef(false);
 
   const clearDraftTimer = useCallback(() => {
@@ -77,8 +78,8 @@ export function useComposerDraft(opts: {
   );
 
   const applyDomText = useCallback(
-    (next: string) => {
-      const shrank = next.length < textRef.current.length;
+    (next: string, forceShrink = false) => {
+      const shrank = forceShrink || next.length < textRef.current.length;
       textRef.current = next;
       const el = inputRef.current;
       if (el && el.value !== next) el.value = next;
@@ -148,21 +149,47 @@ export function useComposerDraft(opts: {
     prevScopeRef.current = { sid, hubId };
     const fresh = useMesh.getState().drafts[sid];
     lastSyncedStoreRef.current = fresh;
-    applyDomText(fresh?.text ?? "");
+    // 切会话时强制允许收缩高度，避免短多行草稿切到长单行草稿后残留多余空白。
+    applyDomText(fresh?.text ?? "", true);
   }, [sid, hubId, clearDraftTimer, applyDomText]);
 
   // 监听外部写入（fillComposer、撤回排队回填、发送失败回填或发送后清空），在绘制前同步 DOM 零闪烁。
   useLayoutEffect(() => {
     if (prevScopeRef.current.sid !== sid || prevScopeRef.current.hubId !== hubId) return;
     if (storeDraft === lastSyncedStoreRef.current) return;
+    const prevSynced = lastSyncedStoreRef.current?.text ?? "";
+    const storeText = storeDraft?.text ?? "";
+    const localText = textRef.current;
+    // 异步发送失败触发 prependHubDraft 时，若本地仍有 200ms 内未落库的输入，保留前置回填并拼接本地尾巴。
+    if (dirtyRef.current && prevSynced.trim().length > 0 && storeText.endsWith(`\n${prevSynced}`)) {
+      const prefix = storeText.slice(0, storeText.length - prevSynced.length);
+      const merged = prefix + localText;
+      applyDomText(merged, true);
+      flushText(sid, merged, hubId);
+      return;
+    }
     clearDraftTimer();
     dirtyRef.current = false;
     lastSyncedStoreRef.current = storeDraft;
-    const next = storeDraft?.text ?? "";
-    if (textRef.current !== next || (inputRef.current && inputRef.current.value !== next)) {
-      applyDomText(next);
+    if (localText !== storeText || (inputRef.current && inputRef.current.value !== storeText)) {
+      applyDomText(storeText, true);
     }
-  }, [storeDraft, sid, hubId, clearDraftTimer, applyDomText, inputRef]);
+  }, [storeDraft, sid, hubId, clearDraftTimer, applyDomText, flushText, inputRef]);
+
+  // 容器宽度变化（缩放窗口、收起侧栏、开关工作区）时重算自适应高度，避免换行裁切或底部留白。
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    lastWidthRef.current = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      const w = el.clientWidth;
+      if (w <= 0 || Math.abs(w - lastWidthRef.current) < 1) return;
+      lastWidthRef.current = w;
+      if (el.value.length > 0) scheduleResize(true);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [inputRef, scheduleResize]);
 
   useEffect(
     () => () => {

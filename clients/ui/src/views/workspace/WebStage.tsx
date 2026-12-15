@@ -127,6 +127,11 @@ export function WebStage(props: WebStageProps) {
   const resetZoom = useCallback(() => {
     zoomRef.current = IDENTITY_ZOOM;
     appliedFrameVarsRef.current = { w: 0, h: 0 };
+    canvasSizeRef.current = null;
+    if (resizeRafRef.current !== null) {
+      window.cancelAnimationFrame(resizeRafRef.current);
+      resizeRafRef.current = null;
+    }
     setZoomPercent(100);
     drawFrame();
   }, [drawFrame]);
@@ -161,6 +166,11 @@ export function WebStage(props: WebStageProps) {
     lastTapAtRef.current = 0;
     zoomRef.current = IDENTITY_ZOOM;
     appliedFrameVarsRef.current = { w: 0, h: 0 };
+    canvasSizeRef.current = null;
+    if (resizeRafRef.current !== null) {
+      window.cancelAnimationFrame(resizeRafRef.current);
+      resizeRafRef.current = null;
+    }
     setZoomPercent(100);
     imeComposingRef.current = false;
     const ime = imeInputRef.current;
@@ -356,6 +366,15 @@ export function WebStage(props: WebStageProps) {
     inputQueue.pushMove(id, pt.x, pt.y, buttons);
   };
 
+  // 窗口失焦时清理未完成的拖拽态，避免切回后悬停移动仍携带旧按键掩码。
+  useEffect(() => {
+    const clearDrag = () => {
+      activeDragRef.current = null;
+    };
+    window.addEventListener("blur", clearDrag);
+    return () => window.removeEventListener("blur", clearDrag);
+  }, []);
+
   const finishPointerDrag = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.pointerType === "touch" || !hasFrame) return;
     const drag = activeDragRef.current;
@@ -468,6 +487,7 @@ export function WebStage(props: WebStageProps) {
             onPointerMove={handlePointerMove}
             onPointerUp={finishPointerDrag}
             onPointerCancel={finishPointerDrag}
+            onLostPointerCapture={finishPointerDrag}
             onContextMenu={(e) => e.preventDefault()}
           />
         ) : (

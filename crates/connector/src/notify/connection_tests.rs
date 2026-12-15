@@ -205,6 +205,7 @@ async fn lagged_consumer_reconciles_db_reset_and_disconnected_hubs() {
         Arc::clone(&live_engine),
         move |payload, _| {
             let _ = seen_tx.send(payload);
+            std::future::ready(())
         },
     ));
     tokio::task::yield_now().await;
@@ -231,8 +232,12 @@ async fn lagged_consumer_reconciles_db_reset_and_disconnected_hubs() {
         .expect("等待 Lagged 后通知超时")
         .expect("通知通道");
     assert_eq!(got.body, "已完成");
-    task.abort();
     pool.remove_test_slot("h-reset");
+    drop(pool);
+    tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("释放连接池后通知循环应退出")
+        .expect("通知循环异常");
 }
 
 #[test]

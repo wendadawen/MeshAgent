@@ -175,7 +175,8 @@ function avoidSplitSurrogate(text: string, index: number): number {
   return code >= 0xd800 && code <= 0xdbff ? index + 1 : index;
 }
 
-const SMOOTH_MIN_FRAME_MS = 15;
+// 12ms 节拍：120Hz 屏限至 ~60fps，同时避免 60Hz 屏偶发 14.8ms 抖动误跳帧掉到 30fps。
+const SMOOTH_MIN_FRAME_MS = 12;
 
 /** 流式回复时按 ~60fps 节拍平滑追赶新增文本；挂载时直接展示已有内容，持续流式批次下不取消在途 rAF。 */
 export function useSmoothText(target: string, live: boolean): string {
@@ -201,6 +202,11 @@ export function useSmoothText(target: string, live: boolean): string {
       return;
     }
     if (shownRef.current > target.length) {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      lastFrameAtRef.current = null;
       shownRef.current = target.length;
       setShown(target.length);
       return;

@@ -45,3 +45,45 @@ async fn lost_session_discards_writer_backlog_instead_of_draining_it() {
     .await
     .expect("写任务未按时退出");
 }
+
+#[test]
+fn abandoned_attach_releases_its_ticket_but_not_a_newer_attach() {
+    let slots = FrameSlots::default();
+    let attach = mesh_protocol::Command::WebCdpAttach {
+        tab_id: "tab".into(),
+        session_id: "s".into(),
+        ws_url: String::new(),
+        max_width: 10,
+        max_height: 10,
+        device_scale_factor: None,
+        mobile: None,
+    };
+    let frame = || EventEnvelope {
+        seq: 0,
+        ts: 1,
+        session_id: Some("s".into()),
+        event: Event::WebScreencastFrame {
+            tab_id: "tab".into(),
+            target_url: String::new(),
+            title: String::new(),
+            image_base64: "frame".into(),
+            width: 10,
+            height: 10,
+        },
+    };
+    let (old, old_rx) = oneshot::channel();
+    let (new, new_rx) = oneshot::channel();
+    let mut pending = Pending::from([(1, old), (2, new)]);
+    slots.command("h", 1, &attach);
+    slots.command("h", 2, &attach);
+    drop(old_rx);
+    reap_abandoned(&mut pending, &slots, "h");
+    assert_eq!(pending.len(), 1);
+    let ticket = slots.offer("h", frame()).unwrap();
+    drop(new_rx);
+    reap_abandoned(&mut pending, &slots, "h");
+    assert!(pending.is_empty());
+    slots.release(ticket);
+    assert!(slots.take().is_none());
+    assert!(slots.offer("h", frame()).is_none());
+}

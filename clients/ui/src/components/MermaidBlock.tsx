@@ -136,12 +136,15 @@ export function useCopyFeedback(onCopy?: (text: string) => Promise<boolean>) {
           () => true,
           () => false,
         );
-    void task?.then((ok) => {
-      if (!ok || !mountedRef.current) return;
-      setCopied(true);
-      window.clearTimeout(timerRef.current);
-      timerRef.current = window.setTimeout(() => setCopied(false), 1600);
-    });
+    void task?.then(
+      (ok) => {
+        if (!ok || !mountedRef.current) return;
+        setCopied(true);
+        window.clearTimeout(timerRef.current);
+        timerRef.current = window.setTimeout(() => setCopied(false), 1600);
+      },
+      () => undefined,
+    );
   };
   return { copied, copy };
 }

@@ -171,7 +171,9 @@ export function needsWindowShift(
   const botBuf = mountedBottom - viewBottom;
   if (range.start > 0 && topBuf < margin) return true;
   if (range.end < n - 1 && botBuf < margin) return true;
-  if (topBuf > pruneLimit || botBuf > pruneLimit) return true;
+  // 已触及首/尾边界时不再因超大条目触发裁剪重算，消除滚动帧内无效回流。
+  if (range.start > 0 && topBuf > pruneLimit) return true;
+  if (range.end < n - 1 && botBuf > pruneLimit) return true;
   return false;
 }
 

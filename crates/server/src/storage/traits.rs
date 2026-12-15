@@ -226,13 +226,14 @@ pub trait Store: Send + Sync {
     ) -> Result<Vec<EventEnvelope>, StoreError>;
     /// 获取当前最新事件序号（空库返回 0）。
     async fn latest_seq(&self) -> Result<u64, StoreError>;
-    /// 查询单个会话用于全局统计与上下文曲线聚合的轻量事件（仅回合结束、上下文更新与切换事件）。
-    async fn list_session_telemetry_events(
+    /// 按序逐条读取 `(after_seq, through_seq]` 内遥测事件。读取可能中断，调用方只在成功后提交草稿。
+    async fn scan_session_telemetry_events(
         &self,
         session_id: &str,
         after_seq: u64,
         through_seq: u64,
-    ) -> Result<Vec<EventEnvelope>, StoreError>;
+        visit: &mut (dyn FnMut(EventEnvelope) + Send),
+    ) -> Result<(), StoreError>;
     /// 已配对 Link 与凭证管理。
     async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError>;
     async fn get_link(&self, link_id: &str) -> Result<Option<LinkInfo>, StoreError>;

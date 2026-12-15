@@ -58,11 +58,12 @@ impl StatsCache {
             #[cfg(test)]
             self.gap_reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let gap = store
-                .list_session_telemetry_events(id, next.as_of_seq, before_page)
+            store
+                .scan_session_telemetry_events(id, next.as_of_seq, before_page, &mut |env| {
+                    telemetry::extend_session_stats(&mut next, std::slice::from_ref(&env));
+                })
                 .await
                 .map_err(engine::map_store)?;
-            telemetry::extend_session_stats(&mut next, &gap);
         }
         // 新页通常已经覆盖了命中缓存后的所有增量，无需第二次读库。
         telemetry::extend_session_stats(&mut next, events);
