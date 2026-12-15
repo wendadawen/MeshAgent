@@ -29,10 +29,16 @@ mesh-updater = { path = "../../../crates/updater", default-features = false } # 
 serde = { version = "1", features = ["derive"] }        # 序列化支持
 serde_json = "1"                                        # JSON 读写
 tauri = { version = "2", features = [] }                # 桌面窗口框架
-tauri-plugin-notification = "2"                         # 系统原生通知
 tauri-plugin-updater = "2"                              # 应用内自动更新与签名校验
 tempfile = "3"                                         # 下载暂存与无覆盖发布
 tokio = { version = "1", features = ["full"] }          # 异步任务处理
 tracing = "0.1"                                         # 运行日志
 tracing-subscriber = { version = "0.3", features = ["env-filter"] } # 结构化日志输出
 url = "2"                                               # 外部链接严格校验
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# macOS 使用原生事件驱动 UNUserNotificationCenter，彻底消除旧版 NSUserNotificationCenter 轮询线程泄漏与主线程卡顿
+mac-usernotifications = { version = "0.3.1", default-features = false }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+tauri-plugin-notification = "2"                         # Windows / Linux 系统原生通知

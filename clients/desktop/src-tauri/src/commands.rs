@@ -7,16 +7,17 @@ use std::sync::Arc;
 
 use mesh_connector::{HubClient, HubConnectionStateDto, HubEntry, HubNetworkPatch};
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply};
-use tauri::{AppHandle, State};
+use tauri::State;
 use url::Url;
 
 use crate::local_hub::{LocalHub, LocalHubStatus};
-use crate::notify::{NotificationRelay, NotifyTarget};
+use crate::notify::{DesktopNotifier, NotificationRelay, NotifyTarget};
 
 pub struct DesktopState {
     pub client: HubClient,
     pub local_hub: LocalHub,
     pub notify: Arc<NotificationRelay>,
+    pub notifier: Arc<DesktopNotifier>,
 }
 
 type CommandResult<T> = Result<T, ErrorPayload>;
@@ -97,6 +98,7 @@ pub async fn mesh_pair_hub(
 #[tauri::command]
 pub async fn mesh_remove_hub(state: State<'_, DesktopState>, hub_id: String) -> CommandResult<()> {
     state.notify.clear_hub(&hub_id);
+    state.notifier.clear_hub(&hub_id);
     state.client.remove_hub(&hub_id).await
 }
 
@@ -146,8 +148,13 @@ pub async fn mesh_local_hub_status(
 
 /// 以 MeshAgent 自己的身份弹系统通知（文字由界面编写；可选携带纯定位 ID 目标，无目标或非法时降级为普通通知）。
 #[tauri::command]
-pub fn mesh_notify(app: AppHandle, title: String, body: String, target: Option<NotifyTarget>) {
-    crate::notify::show(&app, title, body, target);
+pub fn mesh_notify(
+    state: State<'_, DesktopState>,
+    title: String,
+    body: String,
+    target: Option<NotifyTarget>,
+) {
+    state.notifier.show(title, body, target);
 }
 
 /// 显式取走启动或主窗口重建期间暂存的单条通知点击定位目标，并标记前端就绪。

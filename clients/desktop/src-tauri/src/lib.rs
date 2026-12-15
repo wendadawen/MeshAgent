@@ -15,16 +15,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mesh_connector::{
-    BRIDGE_EVENT_NAME, BridgeEventDto, ConnectionProfile, FileHubStore, HubClient, HubPool,
-    run_event_forwarder,
+    BRIDGE_EVENT_NAME, ConnectionProfile, FileHubStore, HubClient, HubPool, run_event_forwarder,
 };
 use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_notification::NotificationExt;
 use tracing_subscriber::EnvFilter;
 
 use crate::commands::DesktopState;
 use crate::local_hub::LocalHub;
-use crate::notify::{NotificationRelay, parse_tap};
+use crate::notify::{DesktopNotifier, NotificationRelay};
 use crate::updater::UpdaterState;
 
 const MAIN_WINDOW: &str = "main";
@@ -38,20 +36,24 @@ pub fn run() {
         .try_init();
     let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
 
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_notification::init())
+    let builder = tauri::Builder::default();
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.plugin(tauri_plugin_notification::init());
+    let app = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             let hubs = Arc::new(FileHubStore::in_app_dir(&app.path().app_data_dir()?));
             let notify = Arc::new(NotificationRelay::default());
+            let notifier =
+                DesktopNotifier::init(app.handle(), Arc::clone(&hubs), Arc::clone(&notify));
             app.manage(DesktopState {
                 client: HubClient::new(Arc::clone(&pool), Arc::clone(&hubs)),
                 local_hub: LocalHub::new(),
-                notify: Arc::clone(&notify),
+                notify,
+                notifier,
             });
             app.manage(UpdaterState::default());
             app.manage(file_saves::FileSaves::default());
-            register_notification_action_handler(app.handle(), Arc::clone(&hubs), notify);
             let forward_app = app.handle().clone();
             tauri::async_runtime::spawn(run_event_forwarder(
                 Arc::clone(&pool),
@@ -139,44 +141,6 @@ pub fn run() {
     }
 }
 
-/// 注册系统通知点击监听：在后台线程先完成已配对 Hub 白名单核验，主线程仅执行唤窗与事件转发，绝不阻塞 UI 线程。
-fn register_notification_action_handler(
-    app: &AppHandle,
-    hubs: Arc<FileHubStore>,
-    relay: Arc<NotificationRelay>,
-) {
-    let handle = app.clone();
-    if let Err(err) = app.notification().on_action(move |action| {
-        let Some(target) = parse_tap(action) else {
-            return;
-        };
-        let valid_target = target.filter(|t| hubs.has_hub(&t.hub_id));
-        let ui_handle = handle.clone();
-        let ui_relay = Arc::clone(&relay);
-        if let Err(err) = handle.run_on_main_thread(move || {
-            let window_existed = reveal_main_window(&ui_handle);
-            let Some(target) = valid_target else {
-                return;
-            };
-            if let Some(target) = ui_relay.route(target, window_existed)
-                && let Err(err) = ui_handle.emit(
-                    BRIDGE_EVENT_NAME,
-                    BridgeEventDto::NotificationClicked {
-                        target: target.clone(),
-                    },
-                )
-            {
-                tracing::warn!("转发通知点击事件失败，暂存待取: {err}");
-                ui_relay.stash_failed_emit(target);
-            }
-        }) {
-            tracing::warn!("调度通知点击主线程处理失败: {err}");
-        }
-    }) {
-        tracing::warn!("注册系统通知点击监听失败: {err}");
-    }
-}
-
 /// macOS 全屏下点红叉关窗时先退出全屏、等待系统 Space 滑出动画彻底结束后再隐藏，
 /// 避免直接 `hide()`（或 `tao` 同步清空 `is_fullscreen` 后立即 `hide()`）把用户锁死在黑屏 Space。
 #[cfg(target_os = "macos")]
@@ -243,7 +207,7 @@ fn handle_macos_window_event(window: &tauri::Window, event: &tauri::WindowEvent)
 }
 
 /// 重新显示并激活主窗口；若窗口已被销毁则按配置重建。返回主窗口原本是否存活。
-fn reveal_main_window(handle: &AppHandle) -> bool {
+pub(crate) fn reveal_main_window(handle: &AppHandle) -> bool {
     #[cfg(target_os = "macos")]
     HIDE_AFTER_FULLSCREEN.store(false, Ordering::SeqCst);
     if let Some(window) = handle.get_webview_window(MAIN_WINDOW) {
