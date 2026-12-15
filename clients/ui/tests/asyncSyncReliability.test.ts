@@ -436,4 +436,55 @@ describe("前端异步消息与重连追赶可靠性", () => {
     await pLoad;
     expect(useMesh.getState().queues.s1?.map((q) => q.id)).toEqual(["q-live"]);
   });
+
+  it("同 Hub 带 since_seq 闪断重连跳过已完成的全量会话/厂商/设置拉取，序号回退与漏帧仍触发全量恢复", async () => {
+    const s1 = sess("s1", "会话 1");
+    const h = makeHarness({
+      hubs: [HUB_A],
+      sessionsByHub: { "hub-a": [s1] },
+    });
+    stopConn = startConnection(h.bridge);
+    await waitFor(() => expect(useMesh.getState().sessions.map((x) => x.id)).toEqual(["s1"]));
+    await waitFor(() =>
+      expect(h.invoked.some((x) => x.cmd.type === "list_external_mcps")).toBe(true),
+    );
+
+    const countCmd = (type: string) => h.invoked.filter((x) => x.cmd.type === type).length;
+    expect(countCmd("list_sessions")).toBe(1);
+    expect(countCmd("list_providers")).toBe(1);
+    expect(countCmd("get_hub_settings")).toBe(1);
+
+    // 1. 同 Hub 闪断重连（latestSeq 递增，since_seq 自动补齐）：跳过大体积控制面，只轻刷被清空的 links/mcps
+    h.emit({
+      kind: "state_changed",
+      hubId: "hub-a",
+      connection: { state: "reconnecting", attempt: 1 },
+    });
+    h.emit({
+      kind: "state_changed",
+      hubId: "hub-a",
+      connection: testConnectedState("hub-a", "Hub A", { latestSeq: 12 }),
+    });
+    await waitFor(() => expect(countCmd("list_links")).toBe(2));
+    expect(countCmd("list_sessions")).toBe(1);
+    expect(countCmd("list_providers")).toBe(1);
+    expect(countCmd("get_hub_settings")).toBe(1);
+
+    // 2. stream_lagged 必须清空基线并全量重拉 sessions
+    h.emit({ kind: "stream_lagged" });
+    await waitFor(() => expect(countCmd("list_sessions")).toBe(2));
+
+    // 3. 服务端序号回退（Hub 重建库）同样必须全量重拉 sessions
+    h.emit({
+      kind: "state_changed",
+      hubId: "hub-a",
+      connection: { state: "reconnecting", attempt: 1 },
+    });
+    h.emit({
+      kind: "state_changed",
+      hubId: "hub-a",
+      connection: testConnectedState("hub-a", "Hub A", { latestSeq: 1 }),
+    });
+    await waitFor(() => expect(countCmd("list_sessions")).toBe(3));
+  });
 });

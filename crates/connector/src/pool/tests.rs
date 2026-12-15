@@ -24,6 +24,7 @@ fn fast_timing() -> ConnTiming {
     ConnTiming {
         heartbeat_interval: Duration::from_millis(30),
         heartbeat_timeout: Duration::from_millis(300),
+        probe_timeout: Duration::from_millis(300),
         request_timeout: Duration::from_secs(2),
         handshake_timeout: Duration::from_secs(2),
         connect_wait: Duration::from_secs(2),

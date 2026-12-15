@@ -498,7 +498,7 @@ function onConnection(next: HubConnectionState) {
   if (next.state !== "connected" || prev !== "connected") clearLinkIdentity();
   useMesh.setState({ connection: next });
   if (next.state !== "connected") {
-    if (prev === "connected") clearHubFlights();
+    if (prev === "connected") clearHubFlights(next.state !== "reconnecting");
     if (next.state === "disconnected" && next.reason !== null) {
       notifyNav.clearNotificationTargetForEpoch(currentHubEpoch());
     }
@@ -525,7 +525,10 @@ function onConnection(next: HubConnectionState) {
       applyHubName(useMesh.getState().hubId, next.server.name);
       if (next.link) useMesh.setState({ currentLink: next.link });
     }
-    void refreshHub();
+    // 同 Hub 携带有效 since_seq 的闪断重连会由服务端增量补齐所有 session_updated / hub_invalidated，
+    // 跳过已完成初始同步的大体积切片（如全量会话列表），大幅压低弱网重连流量突刺。
+    const skipSynced = prev === "reconnecting" && !seqRolledBack && lastSeq > 0;
+    void refreshHub(false, { skipSynced });
   }
 }
 

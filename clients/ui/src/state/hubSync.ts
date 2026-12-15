@@ -134,6 +134,8 @@ export async function probeQuotasSilent(epoch: number, provider?: ProviderKind) 
 export function clearLinkIdentity(seq = nextSyncSeq()) {
   if (!claimSyncSeq("links", seq)) return;
   claimSyncSeq("mcps", seq);
+  syncedScopes.delete("links");
+  syncedScopes.delete("mcps");
   useMesh.setState({ currentLink: null, links: [], externalMcps: [] });
 }
 
@@ -144,10 +146,25 @@ interface Flight {
   task: Promise<void>;
 }
 const flights = new Map<string, Flight>();
+let syncedEpoch = -1;
+const syncedScopes = new Set<ReadScope>();
 
-/** 真正断线、漏帧、切 Hub 是读取屏障。旧请求即使成功，也不能认领新连接的状态。 */
-export function clearHubFlights() {
+function markScopeSynced(scope: ReadScope, epoch: number) {
+  if (!isHubEpoch(epoch)) return;
+  if (syncedEpoch !== epoch) {
+    syncedEpoch = epoch;
+    syncedScopes.clear();
+  }
+  syncedScopes.add(scope);
+}
+
+/** 真正断线、漏帧、切 Hub 是读取屏障。`resetSynced=false` 仅用于同 Hub 闪断重连，保留已由 `since_seq` 续传覆盖的基线标记。 */
+export function clearHubFlights(resetSynced = true) {
   flights.clear();
+  if (resetSynced) {
+    syncedEpoch = -1;
+    syncedScopes.clear();
+  }
 }
 
 async function readScope(scope: ReadScope, epoch: number, current: () => boolean) {
@@ -160,6 +177,7 @@ async function readScope(scope: ReadScope, epoch: number, current: () => boolean
       if (!current() || !claimSyncSeq("sessions", seq)) return;
       if (reply.type !== "sessions") return;
       restoreSessionList(reply.sessions, listToken);
+      markScopeSynced("sessions", epoch);
       const opened = notifyNav.applyNotificationOnSessionsReady(
         useMesh.getState().hubId,
         epoch,
@@ -174,14 +192,18 @@ async function readScope(scope: ReadScope, epoch: number, current: () => boolean
   }
   if (scope === "settings") {
     const reply = await invoke({ type: "get_hub_settings" });
-    if (current() && reply.type === "hub_settings")
+    if (current() && reply.type === "hub_settings") {
       applyHubSettingsReply(useMesh.getState().hubId, reply, true, seq);
+      markScopeSynced("settings", epoch);
+    }
     return;
   }
   if (scope === "providers") {
     const reply = await invoke({ type: "list_providers", force_refresh: false });
-    if (current() && reply.type === "providers" && claimSyncSeq(scope, seq))
+    if (current() && reply.type === "providers" && claimSyncSeq(scope, seq)) {
       useMesh.setState({ providers: reply.providers });
+      markScopeSynced("providers", epoch);
+    }
     return;
   }
   try {
@@ -195,7 +217,11 @@ async function readScope(scope: ReadScope, epoch: number, current: () => boolean
         links: reply.links,
         currentLink: cur ? (reply.links.find((item) => item.id === cur.id) ?? cur) : cur,
       });
-    } else if (reply.type === "external_mcps") useMesh.setState({ externalMcps: reply.servers });
+      markScopeSynced("links", epoch);
+    } else if (reply.type === "external_mcps") {
+      useMesh.setState({ externalMcps: reply.servers });
+      markScopeSynced("mcps", epoch);
+    }
   } catch (err) {
     if (current() && seq >= appliedSync[scope] && toError(err).code === "unauthorized")
       clearLinkIdentity();
@@ -244,9 +270,18 @@ export async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
   await Promise.allSettled([...needed].map((scope) => requestScope(scope, epoch, "invalidate")));
 }
 
-export async function refreshHub(recovery = false) {
+export async function refreshHub(recovery = false, options?: { skipSynced?: boolean }) {
   const epoch = currentHubEpoch();
-  const scopes: ReadScope[] = ["sessions", "providers", "settings", "links", "mcps"];
+  if (recovery) {
+    syncedEpoch = -1;
+    syncedScopes.clear();
+  }
+  const allScopes: ReadScope[] = ["sessions", "providers", "settings", "links", "mcps"];
+  const scopes =
+    !recovery && options?.skipSynced && syncedEpoch === epoch
+      ? allScopes.filter((scope) => !syncedScopes.has(scope))
+      : allScopes;
+  if (scopes.length === 0) return;
   const results = await Promise.allSettled(
     scopes.map((scope) => requestScope(scope, epoch, recovery ? "recovery" : "initial")),
   );

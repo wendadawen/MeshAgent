@@ -338,7 +338,7 @@ impl ConnMachine {
                         .args
                         .timing
                         .heartbeat_timeout
-                        .min(Duration::from_secs(5));
+                        .min(self.args.timing.probe_timeout);
                     beat = Beat::Probe {
                         deadline: Instant::now() + probe_limit,
                         token_ts,

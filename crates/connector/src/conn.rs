@@ -31,7 +31,7 @@ pub enum ConnectionProfile {
     /// 桌面端（低延迟局域网/宽带常驻）。
     #[default]
     Desktop,
-    /// 移动端（适配后台 Doze 与蜂窝/Wi-Fi 抖动，同时保持在 WSS 中继 25s 与 NAT 超时窗口内）。
+    /// 移动端（适配后台 Doze、运营商 NAT 老化与蜂窝/Wi-Fi 抖动，兼顾快探活与抗抖容错）。
     Mobile,
 }
 
@@ -40,6 +40,7 @@ pub enum ConnectionProfile {
 pub(crate) struct ConnTiming {
     pub heartbeat_interval: Duration,
     pub heartbeat_timeout: Duration,
+    pub probe_timeout: Duration,
     pub request_timeout: Duration,
     pub handshake_timeout: Duration,
     pub connect_wait: Duration,
@@ -54,8 +55,9 @@ impl ConnTiming {
         match profile {
             ConnectionProfile::Desktop => Self::default(),
             ConnectionProfile::Mobile => Self {
-                heartbeat_interval: Duration::from_secs(20),
-                heartbeat_timeout: Duration::from_secs(25),
+                heartbeat_interval: Duration::from_secs(12),
+                heartbeat_timeout: Duration::from_secs(18),
+                probe_timeout: Duration::from_secs(8),
                 ..Self::default()
             },
         }
@@ -67,6 +69,7 @@ impl Default for ConnTiming {
         Self {
             heartbeat_interval: HEARTBEAT_INTERVAL,
             heartbeat_timeout: HEARTBEAT_INTERVAL,
+            probe_timeout: Duration::from_secs(5),
             request_timeout: REQUEST_TIMEOUT,
             handshake_timeout: Duration::from_secs(10),
             connect_wait: Duration::from_secs(14),
