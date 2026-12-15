@@ -5,17 +5,17 @@ use serde_json::{Value, json};
 
 use crate::workspace::web_http::normalize_loopback_ws_url;
 
-/// 实时运动推流 JPEG 质量（平衡跟手流畅度与带宽，比 95 质量小 3~5 倍）。
-pub(super) const CDP_STREAM_JPEG_QUALITY: u8 = 72;
+/// 实时运动推流 JPEG 质量（平衡跟手流畅度与带宽，比 95 质量小 4~6 倍）。
+pub(super) const CDP_STREAM_JPEG_QUALITY: u8 = 64;
 /// 静止高分补帧 WebP 质量（保持 Retina 锐度同时比无损 PNG 小 5~8 倍、编解码快数倍）。
-pub(super) const CDP_REFINE_WEBP_QUALITY: u8 = 88;
+pub(super) const CDP_REFINE_WEBP_QUALITY: u8 = 86;
 /// 超大图降级 JPEG 质量。
-pub(super) const CDP_FALLBACK_JPEG_QUALITY: u8 = 82;
-/// 高分 WebP 补帧 Base64 上限（约 675 KB 原始图；超限自动回退 JPEG 防大图拥塞）。
-pub(super) const MAX_HI_RES_WEBP_B64_BYTES: usize = 900_000;
-/// 实时运动推流物理像素上限（静止补帧仍按原生 DPR 满分辨率输出）。
-const MAX_STREAM_WIDTH: u32 = 1920;
-const MAX_STREAM_HEIGHT: u32 = 1600;
+pub(super) const CDP_FALLBACK_JPEG_QUALITY: u8 = 80;
+/// 高分 WebP 补帧 Base64 上限（约 410 KB 原始图；超限自动回退 JPEG 防大图拥塞 WebView）。
+pub(super) const MAX_HI_RES_WEBP_B64_BYTES: usize = 550_000;
+/// 实时运动推流物理像素上限（控制单帧编码与跨桥体量，静止后由 WebP 补帧恢复清晰度）。
+const MAX_STREAM_WIDTH: u32 = 1280;
+const MAX_STREAM_HEIGHT: u32 = 960;
 
 /// 客户端请求的浏览器逻辑视口（CSS 尺寸、设备像素比与移动端布局开关）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,8 +35,7 @@ impl CdpViewport {
     ) -> Self {
         let w = width.clamp(320, 1920);
         let h = height.clamp(320, 1600);
-        let max_dpr = if w < 640 { 3 } else { 2 };
-        let dpr = device_scale_factor.unwrap_or(2).clamp(1, max_dpr);
+        let dpr = device_scale_factor.unwrap_or(2).clamp(1, 2);
         let is_mobile = mobile.unwrap_or(w < 640);
         Self {
             width: w,
@@ -79,7 +78,7 @@ pub(super) fn screencast_params(vp: CdpViewport) -> Value {
         "quality": CDP_STREAM_JPEG_QUALITY,
         "maxWidth": max_w,
         "maxHeight": max_h,
-        "everyNthFrame": 1,
+        "everyNthFrame": 2,
     })
 }
 
@@ -408,26 +407,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn portrait_phone_viewport_uses_3x_dpr_and_mobile_emulation() {
+    fn portrait_phone_viewport_caps_2x_dpr_and_enables_mobile_emulation() {
         let vp = CdpViewport::from_request(390, 760, Some(3), None);
         assert_eq!(vp.width, 390);
         assert_eq!(vp.height, 760);
-        assert_eq!(vp.dpr, 3);
+        assert_eq!(vp.dpr, 2);
         assert!(vp.mobile);
-        assert_eq!(vp.screencast_pixels(), (1170, 1600));
+        assert_eq!(vp.screencast_pixels(), (780, 960));
         let sc = screencast_params(vp);
         assert_eq!(sc["quality"], CDP_STREAM_JPEG_QUALITY);
-        assert_eq!(sc["maxWidth"], 1170);
-        assert_eq!(sc["maxHeight"], 1600);
+        assert_eq!(sc["maxWidth"], 780);
+        assert_eq!(sc["maxHeight"], 960);
+        assert_eq!(sc["everyNthFrame"], 2);
     }
 
     #[test]
     fn desktop_viewport_disables_mobile_and_bounds_motion_stream_pixels() {
         let vp = CdpViewport::from_request(1280, 900, Some(2), Some(false));
         assert!(!vp.mobile);
-        assert_eq!(vp.screencast_pixels(), (1920, 1600));
+        assert_eq!(vp.screencast_pixels(), (1280, 960));
         let wide = CdpViewport::from_request(1920, 1600, Some(2), Some(false));
-        assert_eq!(wide.screencast_pixels(), (1920, 1600));
+        assert_eq!(wide.screencast_pixels(), (1280, 960));
     }
 
     #[test]

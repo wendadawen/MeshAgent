@@ -25,8 +25,10 @@ const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const SHOT_GRACE: Duration = Duration::from_millis(1500);
 /// 交互或页面变动静止后补发一帧高分 WebP 的防抖窗口（避开连续滚动/输入停顿，杜绝滚到一半触发截屏卡顿）。
 const HI_RES_REFINE_DELAY: Duration = Duration::from_millis(220);
-/// 持续动画/加载页上两次高分 WebP 补帧的最小间隔，避免连拍阻塞合成器与中继带宽。
-const MIN_ANIM_REFINE_INTERVAL: Duration = Duration::from_millis(900);
+/// 持续动画/加载页上两次高分 WebP 补帧的最小间隔，避免连拍阻塞 Chrome 合成器与 WebView 主线程。
+const MIN_ANIM_REFINE_INTERVAL: Duration = Duration::from_millis(1800);
+/// 运动态 screencast 最小推帧间隔（≤ 20 fps），防止 60fps 大图连发把 Tauri WebView IPC 队列打爆。
+const MIN_STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 /// 用户交互后的高速运动窗口：窗口内直接推轻量 screencast 保证跟手，高分 WebP 落地后锁定防迟到帧回糊。
 const ACTIVE_MOTION_WINDOW: Duration = Duration::from_millis(450);
 /// 节流 `Page.bringToFront` 的最小间隔，避免每次按键/滚动都触发额外的标签激活往返。
@@ -144,6 +146,7 @@ where
     let mut consecutive_shot_errors: u8 = 0;
     let mut first_shot_error_at: Option<Instant> = None;
     let mut last_frame_at: Option<Instant> = None;
+    let mut last_stream_emit_at: Option<Instant> = None;
     let mut last_motion_at: Option<Instant> = None;
     let mut last_front_at: Option<Instant> = Some(Instant::now());
     let mut last_refine_sent_at: Option<Instant> = None;
@@ -235,6 +238,7 @@ where
                         }
                         vp = next_vp;
                         has_hi_res = false;
+                        last_stream_emit_at = None;
                         motion_seq = motion_seq.saturating_add(1);
                         refine_deadline = None;
                         last_front_at = Some(Instant::now());
@@ -322,6 +326,7 @@ where
                             first_frame_deadline = now + FIRST_FRAME_STALL_TIMEOUT;
                         }
                         has_hi_res = false;
+                        last_stream_emit_at = None;
                         motion_seq = motion_seq.saturating_add(1);
                         last_motion_at = Some(now);
                         last_front_at = Some(now);
@@ -480,6 +485,11 @@ where
                         // 当前交互后已锁定高清帧，不再拿迟到的 screencast 帧覆盖回糊，交由 refine 刷新。
                         continue;
                     }
+                    if last_stream_emit_at
+                        .is_some_and(|t| now.saturating_duration_since(t) < MIN_STREAM_FRAME_INTERVAL)
+                    {
+                        continue;
+                    }
                     if let Some(Value::String(data)) = params.get_mut("data").map(Value::take)
                         && data.len() <= MAX_CDP_FRAME_BYTES
                     {
@@ -491,7 +501,8 @@ where
                             .pointer("/metadata/deviceHeight")
                             .and_then(Value::as_u64)
                             .unwrap_or(vp.height as u64) as u32;
-                        last_frame_at = Some(Instant::now());
+                        last_frame_at = Some(now);
+                        last_stream_emit_at = Some(now);
                         consecutive_shot_errors = 0;
                         emit(data, &cur_url, width, height);
                     }

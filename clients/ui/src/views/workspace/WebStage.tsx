@@ -77,6 +77,7 @@ export function WebStage(props: WebStageProps) {
   const zoomRef = useRef<StageZoomState>(IDENTITY_ZOOM);
   const frameSizeRef = useRef(DEFAULT_FRAME_SIZE);
   const appliedFrameVarsRef = useRef({ w: 0, h: 0 });
+  const canvasSizeRef = useRef<{ width: number; height: number } | null>(null);
   const resizeRafRef = useRef<number | null>(null);
 
   const activeDragRef = useRef<ActiveDrag | null>(null);
@@ -103,10 +104,14 @@ export function WebStage(props: WebStageProps) {
       if (prevDims.w !== w || prevDims.h !== h) {
         prevDims.w = w;
         prevDims.h = h;
+        canvasSizeRef.current = null;
         canvas.style.setProperty("--frame-w", String(w));
         canvas.style.setProperty("--frame-h", String(h));
       }
-      const zoom = paintStageCanvas(canvas, frame.img, zoomRef.current, { interactive });
+      const zoom = paintStageCanvas(canvas, frame.img, zoomRef.current, {
+        interactive,
+        cachedSize: canvasSizeRef.current,
+      });
       if (!zoom) return;
       frameSizeRef.current = { width: frame.width, height: frame.height };
       zoomRef.current = zoom;
@@ -236,7 +241,13 @@ export function WebStage(props: WebStageProps) {
     if (!canvas) return;
     drawFrame();
     if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => {
+    const ro = new ResizeObserver((entries) => {
+      const box = entries[0]?.contentRect;
+      if (box && box.width > 0 && box.height > 0) {
+        canvasSizeRef.current = { width: box.width, height: box.height };
+      } else {
+        canvasSizeRef.current = null;
+      }
       if (resizeRafRef.current !== null) return;
       resizeRafRef.current = window.requestAnimationFrame(() => {
         resizeRafRef.current = null;

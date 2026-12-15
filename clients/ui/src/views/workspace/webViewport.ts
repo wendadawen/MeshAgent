@@ -297,9 +297,12 @@ export function paintStageCanvas(
   canvas: HTMLCanvasElement,
   img: HTMLImageElement,
   zoom: StageZoomState,
-  opts?: { interactive?: boolean },
+  opts?: { interactive?: boolean; cachedSize?: { width: number; height: number } | null },
 ): StageZoomState | null {
-  const rect = canvas.getBoundingClientRect();
+  const rect =
+    opts?.cachedSize && opts.cachedSize.width > 0 && opts.cachedSize.height > 0
+      ? opts.cachedSize
+      : canvas.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return null;
   const mobile = typeof window !== "undefined" && window.innerWidth < 960;
   const maxDpr = opts?.interactive || mobile ? 2 : 3;
@@ -337,10 +340,9 @@ export function computeWebViewport(stage: HTMLElement | null, isDesktop: boolean
   const rawH = rect && rect.height >= 200 ? rect.height : fallbackH;
   const width = Math.max(320, Math.min(1920, Math.round(rawW)));
   const height = Math.max(320, Math.min(1600, Math.round(rawH)));
-  const maxDpr = width < 640 ? 3 : 2;
   const dpr =
     typeof window !== "undefined"
-      ? Math.min(maxDpr, Math.max(1, Math.round(window.devicePixelRatio || 2)))
+      ? Math.min(2, Math.max(1, Math.round(window.devicePixelRatio || 2)))
       : 2;
   // 桌面端即使侧栏宽度 < 640px 也严禁切入 mobile 仿真，否则内部 PC 后台系统会被缩放成极小字号。
   return { width, height, dpr, mobile: !isDesktop && width < 640 };
