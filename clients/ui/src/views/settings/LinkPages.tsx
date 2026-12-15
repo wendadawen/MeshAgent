@@ -1,8 +1,9 @@
 // 「Link」设置：通用（本 Link 名称、外观、输入）、通知、Hub 列表。
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
+import { useKeyedLock, useSubmitLock } from "../../components/asyncHooks";
 import { Button, IconButton, Segmented, Switch, Tag } from "../../components/controls";
 import {
   capabilities,
@@ -162,41 +163,25 @@ export function HubsPage() {
   const count = useMesh((s) => s.sessions.filter((x) => !x.parent_id && !x.archived).length);
   const { current, meta } = useHubStatus();
   const { armed, trigger } = useConfirmAction();
-  const [removingId, setRemovingId] = useState<string | null>(null);
+  const { busyKeys: removingIds, run: runRemoveLock } = useKeyedLock();
   const [switchingId, setSwitchingId] = useState<string | null>(null);
-  const removingRef = useRef<Set<string>>(new Set());
-  const switchingRef = useRef(false);
-  const mountedRef = useRef(true);
+  const switchLock = useSubmitLock();
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  const runRemove = (hubId: string) => {
-    if (removingRef.current.has(hubId)) return;
-    removingRef.current.add(hubId);
-    setRemovingId(hubId);
-    void forgetHub(hubId).finally(() => {
-      removingRef.current.delete(hubId);
-      if (mountedRef.current) setRemovingId((cur) => (cur === hubId ? null : cur));
-    });
-  };
+  const runRemove = (hubId: string) => runRemoveLock(hubId, () => forgetHub(hubId));
 
   const runSwitch = (hubId: string) => {
-    if (switchingRef.current) return;
-    switchingRef.current = true;
-    setSwitchingId(hubId);
-    void switchHub(hubId).finally(() => {
-      switchingRef.current = false;
-      if (mountedRef.current) setSwitchingId(null);
+    switchLock.run(async () => {
+      setSwitchingId(hubId);
+      try {
+        await switchHub(hubId);
+      } finally {
+        if (switchLock.mountedRef.current) setSwitchingId(null);
+      }
     });
   };
 
   const renderRemove = (hubId: string) => {
-    const removing = removingId === hubId;
+    const removing = removingIds.has(hubId);
     return armed === hubId ? (
       <Button
         size="xs"
@@ -253,7 +238,7 @@ export function HubsPage() {
             >
               <Button
                 size="xs"
-                disabled={switchingId !== null || removingId === hub.hubId}
+                disabled={switchingId !== null || removingIds.has(hub.hubId)}
                 onClick={() => runSwitch(hub.hubId)}
               >
                 {switchingId === hub.hubId ? "切换中…" : "切换"}

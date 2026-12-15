@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
+import { useMountedRef, useSubmitLock } from "../../components/asyncHooks";
 import { Button, Select, Switch, TextInput } from "../../components/controls";
 import * as conn from "../../state/connection";
 import {
@@ -53,15 +54,8 @@ export function McpPage() {
   const [deletingName, setDeletingName] = useState<string | null>(null);
   const savingRef = useRef(false);
   const deletingRef = useRef(false);
-  const mountedRef = useRef(true);
+  const mountedRef = useMountedRef();
   const { armed: delArmed, trigger: triggerDel, disarm: disarmDel } = useConfirmAction();
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   useEffect(() => {
     savingRef.current = false;
@@ -351,23 +345,14 @@ export function AboutPage() {
   const supported = useUpdater((s) => s.supported);
   const update = useUpdater((s) => s.state);
   const config = useUpdater((s) => s.config);
+  const installing = useUpdater((s) => s.installing);
   const [customDraft, setCustomDraft] = useState<string | null>(null);
   const customUrl = customDraft ?? config.customUrl;
-  const [savingMirror, setSavingMirror] = useState(false);
-  const [startingUpdate, setStartingUpdate] = useState(false);
-  const savingMirrorRef = useRef(false);
-  const startingUpdateRef = useRef(false);
+  const mirrorLock = useSubmitLock();
 
   useEffect(() => {
     setCustomDraft(null);
   }, [config.mode]);
-
-  useEffect(() => {
-    if (update.status !== "available") {
-      startingUpdateRef.current = false;
-      setStartingUpdate(false);
-    }
-  }, [update.status]);
 
   const appVer = update.current
     ? `v${update.current}`
@@ -405,17 +390,12 @@ export function AboutPage() {
       : "安装包校验签名，镜像不通自动回落直连。";
 
   const saveMirror = (patch: Parameters<typeof saveUpdateConfig>[0]) => {
-    if (savingMirrorRef.current) return;
-    savingMirrorRef.current = true;
-    setSavingMirror(true);
-    void saveUpdateConfig(patch)
-      .then((ok) => {
-        if (ok && patch.customUrl !== undefined) setCustomDraft(null);
-      })
-      .finally(() => {
-        savingMirrorRef.current = false;
-        setSavingMirror(false);
-      });
+    mirrorLock.run(async () => {
+      const ok = await saveUpdateConfig(patch);
+      if (ok && mirrorLock.mountedRef.current && patch.customUrl !== undefined) {
+        setCustomDraft(null);
+      }
+    });
   };
 
   return (
@@ -428,18 +408,10 @@ export function AboutPage() {
               <Button
                 size="sm"
                 variant="primary"
-                disabled={startingUpdate}
-                onClick={() => {
-                  if (startingUpdateRef.current) return;
-                  startingUpdateRef.current = true;
-                  setStartingUpdate(true);
-                  void installUpdate().finally(() => {
-                    startingUpdateRef.current = false;
-                    setStartingUpdate(false);
-                  });
-                }}
+                disabled={installing}
+                onClick={() => void installUpdate()}
               >
-                {startingUpdate ? "准备中…" : "立即更新"}
+                {installing ? "准备中…" : "立即更新"}
               </Button>
             ) : (
               <Button size="sm" disabled={busy} onClick={() => void checkForUpdates()}>
@@ -454,7 +426,7 @@ export function AboutPage() {
           <Row label="启动时自动检查更新">
             <Switch
               on={config.autoCheck}
-              disabled={savingMirror}
+              disabled={mirrorLock.busy}
               label="启动时自动检查更新"
               onChange={(autoCheck) => saveMirror({ autoCheck })}
             />
@@ -468,7 +440,7 @@ export function AboutPage() {
             <Row label="更新源" hint={mirrorHint}>
               <Select
                 value={config.mode}
-                disabled={busy || savingMirror}
+                disabled={busy || mirrorLock.busy}
                 groups={[{ options: MIRROR_MODES }]}
                 onChange={(v) => saveMirror({ mode: v as UpdateMirrorMode })}
               />
@@ -477,7 +449,7 @@ export function AboutPage() {
               <div className={styles.row}>
                 <TextInput
                   grow
-                  disabled={busy || savingMirror}
+                  disabled={busy || mirrorLock.busy}
                   value={customUrl}
                   onChange={(e) => setCustomDraft(e.target.value)}
                   placeholder="https://你的加速镜像域名/"
@@ -485,10 +457,10 @@ export function AboutPage() {
                 <Button
                   size="sm"
                   variant="primary"
-                  disabled={busy || savingMirror || !dirtyCustomUrl}
+                  disabled={busy || mirrorLock.busy || !dirtyCustomUrl}
                   onClick={() => saveMirror({ mode: "custom", customUrl: customUrl.trim() })}
                 >
-                  {savingMirror ? "保存中…" : "保存"}
+                  {mirrorLock.busy ? "保存中…" : "保存"}
                 </Button>
               </div>
             ) : null}

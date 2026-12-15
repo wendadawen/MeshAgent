@@ -1,5 +1,6 @@
 // 移动端页面键盘输入栏。
-import { type RefObject, useEffect, useRef, useState } from "react";
+import { type RefObject, useRef } from "react";
+import { useSubmitLock } from "../../components/asyncHooks";
 import { Button } from "../../components/controls";
 import { isComposing } from "../../components/keys";
 import { reportError } from "../../state/errors";
@@ -12,18 +13,9 @@ export function WebKeyboardBar(props: {
   attachedTabRef: RefObject<string | null>;
   disabled?: boolean;
 }) {
-  const [sending, setSending] = useState(false);
-  const sendingRef = useRef(false);
-  const mountedRef = useRef(true);
+  const sendLock = useSubmitLock();
   const latestValueRef = useRef(props.value);
   latestValueRef.current = props.value;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   const sendKey = (key: string) => {
     const id = props.attachedTabRef.current;
@@ -33,32 +25,29 @@ export function WebKeyboardBar(props: {
     });
   };
 
-  const submit = async (enter: boolean) => {
+  const submit = (enter: boolean) => {
     const id = props.attachedTabRef.current;
-    if (props.disabled || !id || sendingRef.current) return;
+    if (props.disabled || !id) return;
     const snapshot = latestValueRef.current;
-    sendingRef.current = true;
-    setSending(true);
-    try {
-      if (snapshot) {
-        await sendCdpInput(id, { kind: "text", text: snapshot });
-        if (props.attachedTabRef.current !== id) return;
-        const current = latestValueRef.current;
-        if (current === snapshot) {
-          props.onChange("");
-        } else if (current.startsWith(snapshot)) {
-          props.onChange(current.slice(snapshot.length));
+    sendLock.run(async () => {
+      try {
+        if (snapshot) {
+          await sendCdpInput(id, { kind: "text", text: snapshot });
+          if (props.attachedTabRef.current !== id) return;
+          const current = latestValueRef.current;
+          if (current === snapshot) {
+            props.onChange("");
+          } else if (current.startsWith(snapshot)) {
+            props.onChange(current.slice(snapshot.length));
+          }
         }
+        if (enter && props.attachedTabRef.current === id) {
+          await sendCdpInput(id, { kind: "key", key: "Enter" });
+        }
+      } catch (err) {
+        if (props.attachedTabRef.current === id) reportError(err);
       }
-      if (enter && props.attachedTabRef.current === id) {
-        await sendCdpInput(id, { kind: "key", key: "Enter" });
-      }
-    } catch (err) {
-      if (props.attachedTabRef.current === id) reportError(err);
-    } finally {
-      sendingRef.current = false;
-      if (mountedRef.current) setSending(false);
-    }
+    });
   };
 
   return (
@@ -72,11 +61,11 @@ export function WebKeyboardBar(props: {
         onKeyDown={(e) => {
           if (e.key === "Enter" && !isComposing(e)) {
             e.preventDefault();
-            void submit(true);
+            submit(true);
           }
         }}
       />
-      <Button size="xs" disabled={props.disabled || sending} onClick={() => void submit(false)}>
+      <Button size="xs" disabled={props.disabled || sendLock.busy} onClick={() => submit(false)}>
         输入
       </Button>
       <button

@@ -1,7 +1,7 @@
 // 连接横幅：同机 Hub 停止时提供启动入口，Hub 拒绝连接时说明原因，断线时显示重连进度。
 
-import { useRef, useState } from "react";
 import { Icon } from "../components/Icon";
+import { useSubmitLock } from "../components/asyncHooks";
 import { Button } from "../components/controls";
 import { errorText } from "../state/errors";
 import { startHub, setHubNetwork } from "../state/hubActions";
@@ -15,10 +15,8 @@ export function ConnBanner() {
   const hubName = useMesh((s) => s.hubName);
   const busy = useMesh((s) => s.localHubBusy);
   const { localStopped, current } = useHubStatus();
-  const [switching, setSwitching] = useState(false);
-  const switchingRef = useRef(false);
-  const [starting, setStarting] = useState(false);
-  const startingRef = useRef(false);
+  const switchLock = useSubmitLock();
+  const startLock = useSubmitLock();
 
   if (busy || connection.state === "connected" || connection.state === "connecting") return null;
   if (localStopped) {
@@ -29,18 +27,10 @@ export function ConnBanner() {
         <Button
           size="xs"
           variant="primary"
-          disabled={starting}
-          onClick={() => {
-            if (startingRef.current) return;
-            startingRef.current = true;
-            setStarting(true);
-            void startHub().finally(() => {
-              startingRef.current = false;
-              setStarting(false);
-            });
-          }}
+          disabled={startLock.busy}
+          onClick={() => startLock.run(startHub)}
         >
-          {starting ? "启动中…" : "启动"}
+          {startLock.busy ? "启动中…" : "启动"}
         </Button>
       </div>
     );
@@ -49,18 +39,10 @@ export function ConnBanner() {
     current && current.networkMode !== "auto" ? (
       <Button
         size="xs"
-        disabled={switching}
-        onClick={() => {
-          if (switchingRef.current) return;
-          switchingRef.current = true;
-          setSwitching(true);
-          void setHubNetwork({ networkMode: "auto" }).finally(() => {
-            switchingRef.current = false;
-            setSwitching(false);
-          });
-        }}
+        disabled={switchLock.busy}
+        onClick={() => switchLock.run(() => setHubNetwork({ networkMode: "auto" }))}
       >
-        {switching ? "切换中…" : "切回自动"}
+        {switchLock.busy ? "切换中…" : "切回自动"}
       </Button>
     ) : null;
   if (connection.state === "disconnected" && connection.reason) {

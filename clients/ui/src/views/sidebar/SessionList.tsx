@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Icon } from "../../components/Icon";
+import { useMountedRef } from "../../components/asyncHooks";
 import { Button, IconButton, StatusDot } from "../../components/controls";
 import { archive, openNewChat, pin, selectSession } from "../../state/actions";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
@@ -115,16 +116,9 @@ export function SessionList(props: {
   const [pendingArchive, setPendingArchive] = useState<{ plan: ArchivePlan; epoch: number } | null>(
     null,
   );
-  const mountedRef = useRef(true);
+  const mountedRef = useMountedRef();
   const checkSeqRef = useRef(0);
   const { armed, trigger, disarm } = useConfirmAction();
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   useEffect(() => {
     checkSeqRef.current += 1;

@@ -1,7 +1,8 @@
 // 已加载的目录树展示：扁平化节点 + 单 CSS 变量缩进引导线 + 超过 80 行固定行高虚拟滚动，文件图标按需懒加载。
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useMemo, type RefObject } from "react";
 import { Icon } from "../../components/Icon";
+import { useVirtualWindow } from "../../components/useVirtualWindow";
 import { formatBytes } from "../../state/format";
 import type { FileEntry } from "../../state/types";
 import {
@@ -111,70 +112,23 @@ export function FileTree(props: {
     () => (rootEntries ? flattenTree(tree, expanded, loadingDir, filter) : []),
     [rootEntries, tree, expanded, loadingDir, filter],
   );
-  const virtualized = nodes.length > VIRTUAL_THRESHOLD;
-  const topSpacerRef = useRef<HTMLDivElement | null>(null);
-  const bottomSpacerRef = useRef<HTMLDivElement | null>(null);
-  const [win, setWin] = useState({
-    start: 0,
-    end: Math.min(nodes.length - 1, VIRTUAL_THRESHOLD - 1),
-  });
-
-  useEffect(() => {
-    if (!virtualized || !scrollRef) return;
-    const scroller = scrollRef.current;
-    if (!scroller) return;
-    let raf: number | null = null;
-    const update = () => {
-      const vh = scroller.clientHeight;
-      if (vh <= 0) {
-        setWin((prev) => {
-          const end = Math.min(nodes.length - 1, VIRTUAL_THRESHOLD - 1);
-          return prev.start === 0 && prev.end === end ? prev : { start: 0, end };
-        });
-        return;
-      }
-      const first = Math.floor(Math.max(0, scroller.scrollTop) / ROW_HEIGHT);
-      const count = Math.ceil(vh / ROW_HEIGHT);
-      const start = Math.max(0, first - OVERSCAN_ROWS);
-      const end = Math.min(nodes.length - 1, first + count + OVERSCAN_ROWS);
-      setWin((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
-    };
-    const onScroll = () => {
-      if (raf !== null) return;
-      raf = window.requestAnimationFrame(() => {
-        raf = null;
-        update();
-      });
-    };
-    update();
-    scroller.addEventListener("scroll", onScroll, { passive: true });
-    window.addEventListener("resize", onScroll, { passive: true });
-    return () => {
-      scroller.removeEventListener("scroll", onScroll);
-      window.removeEventListener("resize", onScroll);
-      if (raf !== null) window.cancelAnimationFrame(raf);
-    };
-  }, [virtualized, nodes.length, scrollRef]);
-
-  const safeStart = virtualized ? Math.min(win.start, Math.max(0, nodes.length - 1)) : 0;
-  const safeEnd = virtualized
-    ? Math.min(Math.max(safeStart, win.end), nodes.length - 1)
-    : nodes.length - 1;
-  const topPx = virtualized ? safeStart * ROW_HEIGHT : 0;
-  const bottomPx = virtualized ? Math.max(0, (nodes.length - 1 - safeEnd) * ROW_HEIGHT) : 0;
-
-  useLayoutEffect(() => {
-    if (!virtualized) return;
-    topSpacerRef.current?.style.setProperty("--v-h", `${topPx}px`);
-    bottomSpacerRef.current?.style.setProperty("--v-h", `${bottomPx}px`);
-  }, [virtualized, topPx, bottomPx]);
+  const { virtualized, start, end, topPx, bottomPx, topSpacerRef, bottomSpacerRef } =
+    useVirtualWindow({
+      count: nodes.length,
+      rowHeight: ROW_HEIGHT,
+      threshold: VIRTUAL_THRESHOLD,
+      overscan: OVERSCAN_ROWS,
+      resolveScroller: () => scrollRef?.current ?? null,
+      spacerCssVar: "--v-h",
+      resetKey: scrollRef,
+    });
 
   if (!rootEntries) return null;
   if (nodes.length === 0) {
     return <div className={styles.empty}>{filter.dirtyOnly ? "暂无未提交改动" : "目录为空"}</div>;
   }
 
-  const visible = virtualized ? nodes.slice(safeStart, safeEnd + 1) : nodes;
+  const visible = virtualized ? nodes.slice(start, end + 1) : nodes;
 
   return (
     <>

@@ -1,11 +1,6 @@
-// 文件预览内搜索条：按关键词检索文本行号，支持上下跳转与键盘快捷键。
+// 文件预览内搜索条：按关键词检索文本行号，复用共享查找条支持上下跳转、输入法守卫与快捷键。
 
-import { useEffect, useRef } from "react";
-import { Icon } from "../../components/Icon";
-import { IconButton } from "../../components/controls";
-import { isComposing } from "../../components/keys";
-import { FilterInput } from "./FilterInput";
-import styles from "./FilesTab.module.css";
+import { InlineSearchBar } from "../../components/InlineSearchBar";
 
 /** 返回包含关键词（不区分大小写）的 1-based 行号列表。 */
 export function findMatchingLineNumbers(lines: readonly string[], query: string): number[] {
@@ -30,58 +25,23 @@ export function FileSearchBar(props: {
   onNext: () => void;
   onClose: () => void;
 }) {
-  const inputRef = useRef<HTMLInputElement | null>(null);
-  const { query, total, activeIndex } = props;
-
-  useEffect(() => {
-    inputRef.current?.focus();
-    inputRef.current?.select();
-  }, []);
-
-  const hasQuery = query.trim().length > 0;
-  const counter = hasQuery ? (total > 0 ? `${activeIndex + 1} / ${total}` : "0 / 0") : "";
-
   return (
-    <div className={styles.previewSearch} role="search" aria-label="文件内搜索">
-      <FilterInput
-        grow
-        inputRef={inputRef}
-        value={query}
-        placeholder="在文件内查找…"
-        ariaLabel="在文件内查找"
-        clearLabel="清空"
-        onChange={props.onQueryChange}
-        onKeyDown={(e) => {
-          if (isComposing(e)) return;
-          if (e.key === "Escape") {
-            if (document.querySelector('[data-mesh-popover], [role="dialog"]')) return;
-            e.preventDefault();
-            e.stopPropagation();
-            props.onClose();
-          } else if (e.key === "Enter") {
-            e.preventDefault();
-            if (total > 0) {
-              if (e.shiftKey) props.onPrev();
-              else props.onNext();
-            }
-          }
-        }}
-      />
-      {counter ? <span className={styles.searchCount}>{counter}</span> : null}
-      <IconButton
-        size="sm"
-        title="上一处（Shift+Enter）"
-        disabled={total === 0}
-        onClick={props.onPrev}
-      >
-        <Icon name="up" size={13} />
-      </IconButton>
-      <IconButton size="sm" title="下一处（Enter）" disabled={total === 0} onClick={props.onNext}>
-        <Icon name="down" size={13} />
-      </IconButton>
-      <IconButton size="sm" title="关闭搜索（Esc）" onClick={props.onClose}>
-        <Icon name="x" size={13} />
-      </IconButton>
-    </div>
+    <InlineSearchBar
+      query={props.query}
+      total={props.total}
+      activeIndex={props.activeIndex}
+      placeholder="在文件内查找…"
+      inputAriaLabel="在文件内查找"
+      barAriaLabel="文件内搜索"
+      variant="boxed"
+      clearable
+      prevTitle="上一处（Shift+Enter）"
+      nextTitle="下一处（Enter）"
+      closeTitle="关闭搜索（Esc）"
+      onChange={props.onQueryChange}
+      onPrev={props.onPrev}
+      onNext={props.onNext}
+      onClose={props.onClose}
+    />
   );
 }

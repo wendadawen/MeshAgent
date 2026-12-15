@@ -87,3 +87,56 @@ export function checkLayerImport(file, { spec, typeOnly }, fail) {
     fail("ui-layer", `${file} 视图层禁止运行时导入 ${spec}，必须经由 state/`);
   }
 }
+
+/** Tarjan 强连通分量检测：锁死 clients/ui/src/state/ 运行时导入必须为严格无环图（DAG），防止循环依赖回流。 */
+export function checkStateAcyclic(stateEdges, fail) {
+  let index = 0;
+  const indices = new Map();
+  const lowlink = new Map();
+  const onStack = new Set();
+  const stack = [];
+  const cycles = [];
+
+  const strongConnect = (v) => {
+    indices.set(v, index);
+    lowlink.set(v, index);
+    index += 1;
+    stack.push(v);
+    onStack.add(v);
+
+    for (const w of stateEdges.get(v) ?? []) {
+      if (!stateEdges.has(w)) continue;
+      if (w === v) {
+        cycles.push([v]);
+        continue;
+      }
+      if (!indices.has(w)) {
+        strongConnect(w);
+        lowlink.set(v, Math.min(lowlink.get(v), lowlink.get(w)));
+      } else if (onStack.has(w)) {
+        lowlink.set(v, Math.min(lowlink.get(v), indices.get(w)));
+      }
+    }
+
+    if (lowlink.get(v) === indices.get(v)) {
+      const comp = [];
+      let w;
+      do {
+        w = stack.pop();
+        onStack.delete(w);
+        comp.push(w);
+      } while (w !== v);
+      if (comp.length > 1) cycles.push(comp.sort());
+    }
+  };
+
+  for (const node of [...stateEdges.keys()].sort()) {
+    if (!indices.has(node)) strongConnect(node);
+  }
+  for (const cycle of cycles) {
+    fail(
+      "ui-state-acyclic",
+      `clients/ui/src/state/ 禁止运行时循环依赖（发现环：${cycle.join(" <-> ")}）`,
+    );
+  }
+}

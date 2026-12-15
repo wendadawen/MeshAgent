@@ -1,61 +1,12 @@
 // 回答里需要人决策的卡片：审批卡（警示色）与提问卡（强调色）。
 
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import type { ApprovalDecision, DecisionActor, QuestionItem, QuestionOption } from "../protocol";
+import { useSubmitLock } from "./asyncHooks";
 import { Button } from "./controls";
 import { Icon } from "./Icon";
 import { isPlainEnter, useCompositionGuard } from "./keys";
 import styles from "./DecisionCards.module.css";
-
-function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
-  return (
-    (typeof value === "object" || typeof value === "function") &&
-    value !== null &&
-    "then" in value &&
-    typeof (value as { then?: unknown }).then === "function"
-  );
-}
-
-/** 审批与提问卡片的本地防重入提交锁：异步提交期间禁用交互，结束后自动释放。 */
-function useSubmitLock() {
-  const [submitting, setSubmitting] = useState(false);
-  const busyRef = useRef(false);
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  const run = (task: () => void | Promise<unknown>) => {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    setSubmitting(true);
-    let result: void | Promise<unknown>;
-    try {
-      result = task();
-    } catch {
-      busyRef.current = false;
-      if (mountedRef.current) setSubmitting(false);
-      return;
-    }
-    if (!isPromiseLike(result)) {
-      busyRef.current = false;
-      if (mountedRef.current) setSubmitting(false);
-      return;
-    }
-    void Promise.resolve(result)
-      .catch(() => undefined)
-      .finally(() => {
-        busyRef.current = false;
-        if (mountedRef.current) setSubmitting(false);
-      });
-  };
-
-  return { submitting, run };
-}
 
 export function ApprovalCard(props: {
   tool: string;
@@ -67,7 +18,7 @@ export function ApprovalCard(props: {
   cancelled: boolean;
   onDecide: (decision: ApprovalDecision) => void | Promise<unknown>;
 }) {
-  const { submitting, run } = useSubmitLock();
+  const { busy: submitting, run } = useSubmitLock();
   const pending = props.decision === null && !props.cancelled;
   const by = props.by === "parent_session" ? "父会话" : props.isChild ? "人工" : "";
   return (
@@ -123,7 +74,7 @@ export function QuestionCard(props: {
   cancelled: boolean;
   onAnswer: (answer: string) => void | Promise<unknown>;
 }) {
-  const { submitting, run } = useSubmitLock();
+  const { busy: submitting, run } = useSubmitLock();
   const ime = useCompositionGuard();
   const [draft, setDraft] = useState("");
   const [picked, setPicked] = useState<Record<string, string[]>>({});

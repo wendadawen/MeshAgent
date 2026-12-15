@@ -2,7 +2,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { checkLayerImport, createImportReader } from "./uiImports.mjs";
+import { checkLayerImport, checkStateAcyclic, createImportReader } from "./uiImports.mjs";
 
 /** 剥离 :global(...) 包装与 CSS 注释，避免把外部库全局类（如 .hljs-* / .katex-*）误判为未用本地类。 */
 function stripCssGlobalBlocks(css) {
@@ -380,6 +380,7 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
   // TS/TSX 依赖方向、类型安全、CSS Modules 双向核对与 Zustand selector 稳定性检查。
   const readImports = createImportReader(root);
   const tsFiles = walkFiles(uiSrc, (f) => f.endsWith(".ts") || f.endsWith(".tsx"));
+  const stateEdges = new Map();
   const cssUsage = new Map(moduleCssFiles.map((f) => [path.resolve(f), { imported: false, keys: new Set(), dynamic: false }]));
   for (const file of tsFiles) {
     const r = rel(file);
@@ -410,7 +411,19 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
       fail("ui-no-hard-color", `${r} 禁止在组件中硬编码色值`);
     }
     if (/^clients\/ui\/src\/(components|state|views)\//.test(r)) {
-      for (const ref of readImports(content, file)) checkLayerImport(r, ref, fail);
+      const refs = readImports(content, file);
+      const stateDeps = r.startsWith("clients/ui/src/state/") ? new Set() : null;
+      if (stateDeps) stateEdges.set(r.slice("clients/ui/src/state/".length), stateDeps);
+      for (const ref of refs) {
+        checkLayerImport(r, ref, fail);
+        if (stateDeps && !ref.typeOnly && ref.spec.startsWith(".")) {
+          const resolved = path.posix.join(path.posix.dirname(r), ref.spec);
+          if (resolved.startsWith("clients/ui/src/state/")) {
+            const name = resolved.slice("clients/ui/src/state/".length);
+            stateDeps.add(name.endsWith(".ts") ? name : `${name}.ts`);
+          }
+        }
+      }
       if (/\bnew\s+WebSocket\s*\(/.test(noComments)) {
         fail("ui-layer", `${r} 禁止直接调用原生 WebSocket，必须经由 bridge/interface.ts`);
       }
@@ -452,6 +465,8 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
     }
     checkZustandSelectors(content, r, fail);
   }
+
+  checkStateAcyclic(stateEdges, fail);
 
   // 反向核对孤立 .module.css 文件与未被引用的本地 CSS 类。
   for (const cssFile of moduleCssFiles) {

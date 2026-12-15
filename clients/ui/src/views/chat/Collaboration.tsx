@@ -1,7 +1,8 @@
 // 主对话协作区：紧凑极简卡片，默认聚焦当前活跃批次并自动收纳已结清历史，支持单项与批量停止。
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
+import { useKeyedLock, useSubmitLock } from "../../components/asyncHooks";
 import { Button, IconButton, Tag } from "../../components/controls";
 import type { CollabChild, CollabTurn, CollabTurnStatus } from "../../protocol";
 import { interrupt, interruptAll } from "../../state/actions";
@@ -52,18 +53,8 @@ export const Collaboration = memo(function Collaboration({ session }: { session:
   const [openTurnsByChild, setOpenTurnsByChild] = useState<Record<string, Record<string, boolean>>>(
     {},
   );
-  const [busyStop, setBusyStop] = useState(false);
-  const [stoppingChild, setStoppingChild] = useState<Record<string, boolean>>({});
-  const busyStopRef = useRef(false);
-  const stoppingChildRef = useRef<Set<string>>(new Set());
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  const { busy: busyStop, run: runStopAll } = useSubmitLock();
+  const { busyKeys: stoppingChild, run: runStopChild } = useKeyedLock();
 
   useEffect(() => {
     if (connected && dirty && !session.parent_id) void refreshCollabIfDirty(session.id);
@@ -91,30 +82,15 @@ export const Collaboration = memo(function Collaboration({ session }: { session:
     });
   }, []);
 
-  const handleStopChild = useCallback((childId: string) => {
-    if (stoppingChildRef.current.has(childId)) return;
-    stoppingChildRef.current.add(childId);
-    setStoppingChild((m) => (m[childId] ? m : { ...m, [childId]: true }));
-    void interrupt(childId).finally(() => {
-      stoppingChildRef.current.delete(childId);
-      if (!mountedRef.current) return;
-      setStoppingChild((m) => {
-        if (!m[childId]) return m;
-        const { [childId]: _removed, ...rest } = m;
-        return rest;
-      });
-    });
-  }, []);
+  const handleStopChild = useCallback(
+    (childId: string) => runStopChild(childId, () => interrupt(childId)),
+    [runStopChild],
+  );
 
-  const handleStopAll = useCallback(() => {
-    if (busyStopRef.current) return;
-    busyStopRef.current = true;
-    setBusyStop(true);
-    void interruptAll(session.id).finally(() => {
-      busyStopRef.current = false;
-      if (mountedRef.current) setBusyStop(false);
-    });
-  }, [session.id]);
+  const handleStopAll = useCallback(
+    () => runStopAll(() => interruptAll(session.id)),
+    [runStopAll, session.id],
+  );
 
   if (
     session.parent_id ||
@@ -143,7 +119,7 @@ export const Collaboration = memo(function Collaboration({ session }: { session:
           open={Boolean(openChild[child.child_id])}
           openTurns={openTurnsByChild[child.child_id] ?? EMPTY_OPEN_TURNS}
           connected={connected}
-          stopping={Boolean(stoppingChild[child.child_id])}
+          stopping={stoppingChild.has(child.child_id)}
           onToggleChild={handleToggleChild}
           onToggleTurn={handleToggleTurn}
           onStopChild={handleStopChild}

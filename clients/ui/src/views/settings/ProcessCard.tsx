@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
+import { useMountedRef } from "../../components/asyncHooks";
 import { Button, StatusDot } from "../../components/controls";
 import { selectSession } from "../../state/actions";
 import * as conn from "../../state/connection";
@@ -51,15 +52,8 @@ export function ProcessCard(props: { online: boolean }) {
   const busyRef = useRef<Map<string, "sleep" | "wake">>(new Map());
   const [refreshing, setRefreshing] = useState(false);
   const refreshingRef = useRef(false);
-  const mountedRef = useRef(true);
+  const mountedRef = useMountedRef();
   const [showSleeping, setShowSleeping] = useState(false);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   useEffect(() => {
     busyRef.current.clear();

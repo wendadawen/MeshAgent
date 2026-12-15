@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { QrCode } from "../../components/QrCode";
+import { useMountedRef } from "../../components/asyncHooks";
 import {
   Button,
   IconButton,
@@ -193,20 +194,13 @@ export function LinksPage() {
   const [pair, setPair] = useState<{ code: string; expiresAt: number } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const busyKeyRef = useRef<string | null>(null);
-  const mountedRef = useRef(true);
+  const mountedRef = useMountedRef();
   const wasOnlineRef = useRef(online);
   const linksLenRef = useRef(links.length);
   linksLenRef.current = links.length;
   const { armed, trigger, disarm } = useConfirmAction();
   const now = useNow(pair ? 1000 : links.length > 0 ? 30_000 : null);
   const left = pair ? Math.max(0, Math.round((pair.expiresAt - now) / 1000)) : 0;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   useEffect(() => {
     if (pair && left === 0) setPair(null);
@@ -333,18 +327,11 @@ export function NetworkPage() {
   const [draftRelay, setDraftRelay] = useState(savedRelay);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
-  const mountedRef = useRef(true);
+  const mountedRef = useMountedRef();
   const saveSeqRef = useRef(0);
   const savedRelayRef = useRef(savedRelay);
   const ime = useCompositionGuard();
   savedRelayRef.current = savedRelay;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   // 只在切换 Hub 时重置草稿。连接抖动与远端回写不覆盖未保存内容，也不作废在途保存序号。
   useEffect(() => {

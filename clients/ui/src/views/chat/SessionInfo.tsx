@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { ContextChart } from "../../components/ContextChart";
 import { Icon } from "../../components/Icon";
+import { useMountedRef, useSubmitLock } from "../../components/asyncHooks";
 import { Button, ProgressBar, StatusDot } from "../../components/controls";
 import { MenuSep } from "../../components/overlays";
 import { compact, selectSession } from "../../state/actions";
@@ -86,9 +87,9 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const online = useMesh((s) => s.connection.state === "connected");
   const [procAction, setProcAction] = useState<"waking" | "sleeping" | null>(null);
-  const [compacting, setCompacting] = useState(false);
   const procBusyRef = useRef(false);
-  const compactRef = useRef(false);
+  const mountedRef = useMountedRef();
+  const compactLock = useSubmitLock();
   const alive = session.process_alive || proc !== null;
   const busy = isBusy(session);
 
@@ -109,7 +110,7 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
       else await wakeSession(session.id);
     } finally {
       procBusyRef.current = false;
-      setProcAction(null);
+      if (mountedRef.current) setProcAction(null);
     }
   };
 
@@ -131,18 +132,8 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
           {canCompact ? (
             <Button
               size="xs"
-              disabled={!online || session.archived || busy || compacting}
-              onClick={async () => {
-                if (compactRef.current) return;
-                compactRef.current = true;
-                setCompacting(true);
-                try {
-                  await compact(session.id);
-                } finally {
-                  compactRef.current = false;
-                  setCompacting(false);
-                }
-              }}
+              disabled={!online || session.archived || busy || compactLock.busy}
+              onClick={() => compactLock.run(() => compact(session.id))}
             >
               压缩上下文
             </Button>

@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
+import { useMountedRef } from "../../components/asyncHooks";
 import { Button, IconButton, Tag, TextInput } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import * as conn from "../../state/connection";
@@ -251,16 +252,9 @@ function AutoCompactSection(props: {
   const draft = edit ?? saved;
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
-  const mountedRef = useRef(true);
+  const mountedRef = useMountedRef();
   const commitSeqRef = useRef(0);
   const ime = useCompositionGuard();
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   // 仅在切换 Hub 或厂商时重置草稿，避免远端同步/重连回写覆盖正在编辑的自定义阈值。
   useEffect(() => {

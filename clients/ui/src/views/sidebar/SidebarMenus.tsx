@@ -2,6 +2,7 @@
 
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
+import { useKeyedLock } from "../../components/asyncHooks";
 import { Button, StatusDot, type DotTone } from "../../components/controls";
 import { MenuItem, MenuSep, MenuTitle, Popover } from "../../components/overlays";
 import { answer, decide, selectSession } from "../../state/actions";
@@ -168,25 +169,11 @@ function InboxPopover(props: {
   const sessions = useMesh((s) => s.sessions);
   const active = useContext(SidebarActiveCtx);
   const now = useNow(active ? 20_000 : null);
-  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
-  const busyRef = useRef<Set<string>>(new Set());
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  const { busyKeys: busyIds, run } = useKeyedLock();
 
   const submitItem = (id: string, task: () => Promise<unknown>) => {
-    if (!props.online || busyRef.current.has(id)) return;
-    busyRef.current.add(id);
-    setBusyIds(new Set(busyRef.current));
-    void task().finally(() => {
-      busyRef.current.delete(id);
-      if (mountedRef.current) setBusyIds(new Set(busyRef.current));
-    });
+    if (!props.online) return;
+    run(id, task);
   };
 
   const list = props.items;

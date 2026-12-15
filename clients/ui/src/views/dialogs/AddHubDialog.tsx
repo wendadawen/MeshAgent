@@ -1,7 +1,8 @@
 // 用配对码或扫码添加 Hub 的弹窗。
 
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { Icon } from "../../components/Icon";
+import { useSubmitLock } from "../../components/asyncHooks";
 import { Button, TextInput } from "../../components/controls";
 import { isPlainEnter } from "../../components/keys";
 import { Dialog } from "../../components/overlays";
@@ -25,17 +26,8 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
   const canScan = capabilities().canScanQr;
   const [code, setCode] = useState("");
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(Boolean(props.initialScan && canScan));
-  const busyRef = useRef(false);
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  const { busy, busyRef, mountedRef, run } = useSubmitLock();
 
   const requestClose = () => {
     if (busyRef.current) return;
@@ -47,23 +39,17 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
     else requestClose();
   });
 
-  const connectWith = async (raw: string) => {
+  const connectWith = (raw: string) => {
     if (busyRef.current) return;
     if (!raw.trim()) {
       setError("请输入配对码");
       return;
     }
-    busyRef.current = true;
     setError("");
-    setBusy(true);
-    try {
+    run(async () => {
       const added = await addHub(raw);
-      if (!mountedRef.current) return;
-      if (added) closeDialog();
-    } finally {
-      busyRef.current = false;
-      if (mountedRef.current) setBusy(false);
-    }
+      if (mountedRef.current && added) closeDialog();
+    });
   };
 
   if (scanning) {

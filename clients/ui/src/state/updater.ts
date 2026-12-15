@@ -17,6 +17,7 @@ interface UpdaterStore {
   state: UpdateState;
   config: UpdateConfig;
   dismissedVersion: string | null;
+  installing: boolean;
 }
 
 const DEFAULT_CONFIG: UpdateConfig = {
@@ -39,6 +40,7 @@ export const useUpdater = create<UpdaterStore>(() => ({
   state: { status: "idle", current: "" },
   config: DEFAULT_CONFIG,
   dismissedVersion: null,
+  installing: false,
 }));
 
 export function onUpdateEvent(update: UpdateState) {
@@ -60,12 +62,14 @@ export async function initUpdater(bridge: ClientBridge) {
   const supported = bridge.capabilities.canAutoUpdate;
   if (switched) {
     configReady = false;
+    installBusy = false;
     configQueue = Promise.resolve();
     useUpdater.setState({
       config: DEFAULT_CONFIG,
       supported,
       dismissedVersion: null,
       state: { status: "idle", current: "" },
+      installing: false,
     });
   } else {
     useUpdater.setState({ supported });
@@ -123,6 +127,7 @@ export async function installUpdate() {
   const bridge = activeBridge;
   if (!bridge || installBusy) return;
   installBusy = true;
+  useUpdater.setState({ installing: true });
   try {
     const notice = await bridge.installUpdate();
     if (activeBridge !== bridge) return;
@@ -133,6 +138,7 @@ export async function installUpdate() {
     if (activeBridge === bridge) reportError(err);
   } finally {
     installBusy = false;
+    if (activeBridge === bridge) useUpdater.setState({ installing: false });
   }
 }
 

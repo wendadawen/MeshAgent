@@ -1,7 +1,8 @@
 // 会话模型选择。跨 Agent 切换先选好目标配置，确认后一次提交。
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
+import { useSubmitLock } from "../../components/asyncHooks";
 import { Button, Segmented, Switch } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { MenuSep, Popover } from "../../components/overlays";
@@ -43,9 +44,7 @@ export function ModelMenu({
   const connected = useMesh((s) => s.connection.state === "connected");
   const offlineLock = !onChoose && !connected;
   const [draft, setDraft] = useState<AgentSelection | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-  const submittingRef = useRef(false);
-  const mountedRef = useRef(true);
+  const { busy: submitting, busyRef: submittingRef, mountedRef, run: runSubmit } = useSubmitLock();
   const [query, setQuery] = useState("");
   const ime = useCompositionGuard();
   const choice = draft ?? session;
@@ -53,13 +52,6 @@ export function ModelMenu({
   const current = models.find((model) => model.id === choice.model);
   const tiers = current?.context_tiers ?? [];
   const resetProvider = onChoose ? null : session.provider;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   useEffect(() => {
     setDraft(null);
@@ -111,33 +103,29 @@ export function ModelMenu({
     setDraft({ provider, ...selection });
   };
 
-  const confirm = async () => {
+  const confirm = () => {
     if (!draft || busy || submittingRef.current || offlineLock) return;
     if (onChoose) {
       onChoose(draft);
       onClose?.();
       return;
     }
-    submittingRef.current = true;
-    setSubmitting(true);
-    try {
+    const target = draft;
+    runSubmit(async () => {
       const ok = await switchSessionAgent({
         sessionId: session.id,
-        provider: draft.provider,
-        model: draft.model,
-        effort: draft.effort,
-        fast: draft.fast,
-        thinking: draft.thinking,
-        contextTier: draft.context_tier,
+        provider: target.provider,
+        model: target.model,
+        effort: target.effort,
+        fast: target.fast,
+        thinking: target.thinking,
+        contextTier: target.context_tier,
       });
       if (ok && mountedRef.current) {
         setDraft(null);
         onClose?.();
       }
-    } finally {
-      submittingRef.current = false;
-      if (mountedRef.current) setSubmitting(false);
-    }
+    });
   };
 
   return (
