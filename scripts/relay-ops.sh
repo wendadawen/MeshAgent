@@ -6,9 +6,9 @@
 #   harden   将现有目录版中继 + Caddy 迁移至 systemd 崩溃自启，并配置 logrotate 定期清日志
 #
 # 用法示例：
-#   make relay-status HOST=root@<你的服务器IP>
-#   make relay-upgrade HOST=root@<你的服务器IP> TAG=v0.7.10
-#   make relay-harden HOST=root@<你的服务器IP>
+#   bash scripts/relay-ops.sh status --host root@<server> --base /opt/mesh-relay
+#   bash scripts/relay-ops.sh upgrade --host root@<server> --tag v0.7.10 --base /opt/mesh-relay --user mesh-relay
+#   bash scripts/relay-ops.sh harden --host root@<server> --base /opt/mesh-relay --user mesh-relay
 
 set -euo pipefail
 
@@ -18,8 +18,8 @@ shift || true
 SSH_HOST="${MESH_RELAY_HOST:-}"
 TAG=""
 REPO="${GITHUB_REPO:-wendadawen/MeshAgent}"
-RELAY_BASE="${MESH_RELAY_BASE:-/home/wendadawen/mesh-relay}"
-RELAY_USER="${MESH_RELAY_USER:-wendadawen}"
+RELAY_BASE="${MESH_RELAY_BASE:-/opt/mesh-relay}"
+RELAY_USER="${MESH_RELAY_USER:-mesh-relay}"
 RELAY_PORT="${MESH_RELAY_PORT:-39780}"
 
 while [ "$#" -gt 0 ]; do

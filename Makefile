@@ -20,7 +20,7 @@ RELEASE_CARGO_ENV := $(if $(RELEASE_WRAPPER),RUSTC_WRAPPER="$(RELEASE_WRAPPER)",
 
 CORE_EXCLUDE := --exclude mesh-desktop --exclude mesh-mobile
 
-.PHONY: help install dev build release ship release-verify relay-status relay-upgrade relay-harden fmt test test-ui test-hub test-sessions gc clean
+.PHONY: help install dev build release ship fmt test test-ui test-hub test-sessions gc clean
 
 help:
 	@echo ""
@@ -29,18 +29,14 @@ help:
 	@echo "  make install          首次拉代码后，一键安装全部前端与 Tauri 依赖"
 	@echo "  make dev              编译后台并开发模式启动桌面端"
 	@echo "  make build            本地打包桌面应用 MeshAgent.app（内嵌后台）"
-	@echo "  make release          正式发版打包（供云端发版流水线生成 .app / .dmg 与签名清单）"
-	@echo "  make ship             一键发版（全量验收 -> 打标推送触发云端全平台发版与自动验货）"
-	@echo "  make release-verify   发版验货（校验 Release 产物齐全、链接可达、公钥验签通过）"
-	@echo "  make relay-status     一键查看云端中继健康状态、连接数与日志"
-	@echo "  make relay-upgrade    安全热更新云端中继（需传 HOST=user@host TAG=vX.Y.Z）"
-	@echo "  make relay-harden     给云端中继配置崩溃自启与日志自动清理（需传 HOST=user@host）"
+	@echo "  make release          正式发版打包（供云端流水线生成安装包与签名清单）"
+	@echo "  make ship             一键发版（全量验收 -> 打标推送触发云端发版与自动验货）"
 	@echo "  make fmt              格式化全部后端与前端代码"
 	@echo "  make test-ui          前端格式、类型与行为测试（开发自检）"
 	@echo "  make test-hub         主机流程快检（纯模拟 Agent、跨片小文件）"
 	@echo "  make test-sessions    会话归属、隔离、授权和插话回归（不请求模型）"
 	@echo "  make test             完整验收（提交前必跑）"
-	@echo "  make gc               清理陈旧增量碎片与过期依赖缓存（保留近期热缓存）"
+	@echo "  make gc               清理陈旧编译缓存（防止 target/ 膨胀）"
 	@echo "  make clean            清理全部编译缓存"
 	@echo ""
 
@@ -98,22 +94,6 @@ ship:
 		git tag -f "$$tag"; \
 		git push origin main "$$tag"; \
 		echo "已推送 $$tag，云端正在构建并自动验货！"
-
-# 校验指定版本的 GitHub Release 产物完整性、下载可达性与内置公钥验签
-release-verify:
-	@ver="$$(node -p "require('./clients/desktop/src-tauri/tauri.conf.json').version")"; \
-		node "$(ROOT_DIR)/scripts/verify-release.mjs" "$${TAG:-v$$ver}"
-
-# 云端中继统一运维入口（通过 HOST=user@host 或本地环境变量 MESH_RELAY_HOST 传入，绝不硬编码进仓库）
-relay-status:
-	@bash "$(ROOT_DIR)/scripts/relay-ops.sh" status $(if $(HOST),--host "$(HOST)",)
-
-relay-upgrade:
-	@ver="$$(node -p "require('./clients/desktop/src-tauri/tauri.conf.json').version")"; \
-		bash "$(ROOT_DIR)/scripts/relay-ops.sh" upgrade $(if $(HOST),--host "$(HOST)",) --tag "$${TAG:-v$$ver}"
-
-relay-harden:
-	@bash "$(ROOT_DIR)/scripts/relay-ops.sh" harden $(if $(HOST),--host "$(HOST)",)
 
 fmt:
 	cargo fmt --all
