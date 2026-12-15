@@ -1,0 +1,12 @@
+{
+  "name": "meshagent-clients",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "workspaces": [
+    "ui",
+    "desktop",
+    "mobile"
+  ]
+}

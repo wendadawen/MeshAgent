@@ -222,9 +222,9 @@ function checkVersionConsistency() {
 
 // 6. 校验强耦合 CSS-ABI 依赖（KaTeX HTML 生成器与 CSS 样式表）版本一致，防止类名裂脑导致静默排版崩坏
 function checkKatexAbiConsistency() {
-  const lockPath = path.join(ROOT, "package-lock.json");
+  const lockPath = path.join(ROOT, "clients/package-lock.json");
   if (!fs.existsSync(lockPath)) {
-    fail("katex-abi-sync", "缺少根 package-lock.json，无法校验 KaTeX ABI 版本一致性");
+    fail("katex-abi-sync", "缺少 clients/package-lock.json，无法校验 KaTeX ABI 版本一致性");
     return;
   }
   const lock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
@@ -238,7 +238,7 @@ function checkKatexAbiConsistency() {
     return m ? `${m[1]}.${m[2]}` : null;
   };
   if (!rootVer) {
-    fail("katex-abi-sync", "clients/ui/package-lock.json 缺少顶层 node_modules/katex 解析记录");
+    fail("katex-abi-sync", "clients/package-lock.json 缺少顶层 node_modules/katex 解析记录");
     return;
   }
   if (nestedVer && majorMinor(nestedVer) !== majorMinor(rootVer)) {

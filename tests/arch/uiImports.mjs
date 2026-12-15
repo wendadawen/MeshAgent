@@ -4,8 +4,11 @@ import path from "node:path";
 import { createRequire } from "node:module";
 
 export function createImportReader(root) {
-  const tsDir = path.join(root, "clients/ui/node_modules/typescript");
-  if (!fs.existsSync(tsDir)) return readImportsWithoutTs;
+  const tsDir = [
+    path.join(root, "clients/node_modules/typescript"),
+    path.join(root, "clients/ui/node_modules/typescript"),
+  ].find((dir) => fs.existsSync(dir));
+  if (!tsDir) return readImportsWithoutTs;
   const ts = createRequire(import.meta.url)(tsDir);
   return (source, file) => {
     const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest);

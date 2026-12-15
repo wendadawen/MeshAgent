@@ -1,9 +1,0 @@
-{
-  "name": "meshagent",
-  "private": true,
-  "workspaces": [
-    "clients/ui",
-    "clients/desktop",
-    "clients/mobile"
-  ]
-}

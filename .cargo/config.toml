@@ -1,8 +1,0 @@
-# 每棵工作树独立存放编译产物，后台、桌面端和移动端在树内共用。
-[build]
-target-dir = "target"
-
-# 避免日常编译和测试在 macOS 留下大量调试目标文件。需要断点调试时
-# 用 CARGO_PROFILE_DEV_DEBUG=2 显式开启；断言、溢出检查和正式构建不变。
-[profile.dev]
-debug = 0

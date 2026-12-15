@@ -37,7 +37,7 @@ help:
 	@echo ""
 
 install:
-	npm ci
+	npm --prefix clients ci
 
 dev:
 	cargo build -p mesh-server
