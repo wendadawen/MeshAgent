@@ -440,10 +440,21 @@ async fn handle_link(
     .await;
     let outcome = match result {
         Ok((hub_ws, _bridge_permit, early)) => {
-            debug!(%node_id, %conn_id, "中继桥接已建立");
-            pipe_bidirectional(link_ws, hub_ws, early)
+            let started = Instant::now();
+            let short_id = &conn_id[..conn_id.len().min(8)];
+            info!(%node_id, conn = short_id, "中继桥接已建立");
+            let end = pipe_bidirectional(link_ws, hub_ws, early)
                 .instrument(debug_span!("中继桥接", %node_id, %conn_id))
                 .await;
+            info!(
+                %node_id,
+                conn = short_id,
+                duration_s = started.elapsed().as_secs(),
+                reason = end.reason,
+                to_link = end.to_link,
+                to_hub = end.to_hub,
+                "中继桥接已结束"
+            );
             Ok(())
         }
         Err(err) => {

@@ -135,14 +135,31 @@ export function registerAndroidBackHandler(handler: () => boolean): () => void {
   };
 }
 
-/** 统一监听前台恢复与原生切网唤醒（visibilitychange 仅前台触发，mesh-host-resume 前后台均生效），短窗口去重避免双触发。 */
+/** 统一监听前台恢复与原生切网唤醒（visibilitychange 仅前台触发，mesh-host-resume 前后台均生效），前缘立发+300ms 尾缘补调避免吞掉紧随其后的真实切网。 */
 export function registerHostResume(handler: () => void): () => void {
+  const THROTTLE_MS = 300;
   let lastFired = 0;
-  const fire = () => {
-    const now = Date.now();
-    if (now - lastFired < 300) return;
-    lastFired = now;
+  let trailingTimer = 0;
+  const invoke = () => {
+    lastFired = Date.now();
     handler();
+  };
+  const fire = () => {
+    const elapsed = Date.now() - lastFired;
+    if (elapsed >= THROTTLE_MS) {
+      if (trailingTimer) {
+        window.clearTimeout(trailingTimer);
+        trailingTimer = 0;
+      }
+      invoke();
+      return;
+    }
+    if (!trailingTimer) {
+      trailingTimer = window.setTimeout(() => {
+        trailingTimer = 0;
+        invoke();
+      }, THROTTLE_MS - elapsed);
+    }
   };
   const onVisible = () => {
     if (document.visibilityState === "hidden") return;
@@ -151,6 +168,10 @@ export function registerHostResume(handler: () => void): () => void {
   document.addEventListener("visibilitychange", onVisible);
   window.addEventListener("mesh-host-resume", fire);
   return () => {
+    if (trailingTimer) {
+      window.clearTimeout(trailingTimer);
+      trailingTimer = 0;
+    }
     document.removeEventListener("visibilitychange", onVisible);
     window.removeEventListener("mesh-host-resume", fire);
   };

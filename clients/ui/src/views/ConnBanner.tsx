@@ -11,6 +11,7 @@ import styles from "./Banner.module.css";
 
 export function ConnBanner() {
   const connection = useMesh((s) => s.connection);
+  const reconnectGrace = useMesh((s) => s.reconnectGrace);
   const hubName = useMesh((s) => s.hubName);
   const busy = useMesh((s) => s.localHubBusy);
   const { localStopped, current } = useHubStatus();
@@ -71,7 +72,7 @@ export function ConnBanner() {
       </div>
     );
   }
-  if (connection.state !== "reconnecting") return null;
+  if (connection.state !== "reconnecting" || reconnectGrace !== null) return null;
   return (
     <div className={`${styles.banner} ${styles.warn}`}>
       <Icon name="spin" size={13} spin />与 {hubName} 的连接已断开，正在重连（第{" "}

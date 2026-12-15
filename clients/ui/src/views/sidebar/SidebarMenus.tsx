@@ -8,6 +8,7 @@ import { answer, decide, selectSession } from "../../state/actions";
 import { reportError } from "../../state/errors";
 import { relAgo, titleOf } from "../../state/format";
 import { loadPending, switchHub } from "../../state/hubActions";
+import { isInteractive } from "../../state/reconnectGrace";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { PendingItem } from "../../state/types";
@@ -21,6 +22,7 @@ export function HubMenu() {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const connection = useMesh((s) => s.connection);
+  const reconnectGrace = useMesh((s) => s.reconnectGrace);
   const hubs = useMesh((s) => s.hubs);
   const hubName = useMesh((s) => s.hubName);
   const { current, localStopped, meta } = useHubStatus();
@@ -34,7 +36,11 @@ export function HubMenu() {
         : "online"
       : localStopped || connection.state === "disconnected"
         ? "offline"
-        : "warn";
+        : connection.state === "reconnecting" && reconnectGrace !== null
+          ? reconnectGrace.via === "relay"
+            ? "relay"
+            : "online"
+          : "warn";
 
   return (
     <div className={styles.anchor} ref={ref}>
@@ -94,6 +100,7 @@ export function InboxMenu() {
   const ref = useRef<HTMLDivElement>(null);
   const hubId = useMesh((s) => s.hubId);
   const online = useMesh((s) => s.connection.state === "connected");
+  const interactive = useMesh(isInteractive);
   const sessions = useMesh((s) => s.sessions);
   const pendingVersion = useMesh((s) => s.pendingVersion);
   const waitingVersion = useMemo(() => {
@@ -142,7 +149,7 @@ export function InboxMenu() {
       {open ? (
         <InboxPopover
           items={items}
-          online={online}
+          online={interactive}
           onOpen={(id) => {
             close();
             selectSession(id);

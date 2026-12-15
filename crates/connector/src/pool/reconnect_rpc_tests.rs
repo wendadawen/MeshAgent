@@ -160,6 +160,7 @@ async fn reconnecting_rejects_send_command_and_blocks_stale_epoch_replay() {
         .send(PendingRpc {
             session_epoch: old_epoch,
             command: Command::ListLinks,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
             reply_tx: stale_tx,
         })
         .await

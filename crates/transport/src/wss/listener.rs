@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_tungstenite::tungstenite::Message;
@@ -38,6 +38,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(15);
 /// 控制连接至少稳定存活此时长后才重置退避，防止被秒踢时以 1 次/秒高频自旋。
 const MIN_HEALTHY_DURATION: Duration = Duration::from_secs(30);
 const MAX_CONN_ID_LEN: usize = 128;
+
+type ActiveUnlockSlot = watch::Receiver<Option<mpsc::Sender<UnlockRequest>>>;
 
 struct UnlockRequest {
     conn_id: String,
@@ -118,6 +120,8 @@ async fn hub_control_loop(
     let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_BRIDGES));
     // 托管所有在途建桥任务，避免控制连接抖动误杀健康建桥，且监听器释放时统一取消无泄漏。
     let mut bridges = tokio::task::JoinSet::new();
+    let (unlock_slot_tx, unlock_slot_rx) =
+        watch::channel::<Option<mpsc::Sender<UnlockRequest>>>(None);
     let mut backoff = INITIAL_BACKOFF;
     let relay_label = sanitize_relay_url_for_pairing(&relay_url);
 
@@ -149,9 +153,10 @@ async fn hub_control_loop(
                 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(65);
                 // 只有中继入站帧能证明连接存活，本地放行请求不续期。
                 let mut read_deadline = Instant::now() + CONTROL_READ_TIMEOUT;
-                // 队列和回执只属于本次控制连接。退出循环时丢弃两者，立即唤醒排队中和等待确认的调用方。
+                // 队列和回执只属于本次控制连接；共享槽指向当前活跃代际，使控制连接切代后在途建桥仍可放行。
                 let (unlock_tx, mut unlock_rx) =
                     mpsc::channel::<UnlockRequest>(UNLOCK_QUEUE_CAPACITY);
+                unlock_slot_tx.send_replace(Some(unlock_tx));
                 let mut pending = HashMap::<String, oneshot::Sender<bool>>::new();
                 loop {
                     tokio::select! {
@@ -212,10 +217,11 @@ async fn hub_control_loop(
                                         let kp = Arc::clone(&keypair);
                                         let tls = tls_cfg.clone();
                                         let tx = tx.clone();
-                                        let u_tx = unlock_tx.clone();
+                                        let u_slot = unlock_slot_rx.clone();
                                         bridges.spawn(async move {
                                             let _permit = permit;
-                                            bridge_and_enqueue(relay, conn_id, kp, tls, tx, u_tx).await;
+                                            bridge_and_enqueue(relay, conn_id, kp, tls, tx, u_slot)
+                                                .await;
                                         });
                                     }
                                     Err(_) => {}
@@ -235,6 +241,7 @@ async fn hub_control_loop(
                         }
                     }
                 }
+                unlock_slot_tx.send_replace(None);
                 if connected_at.elapsed() >= MIN_HEALTHY_DURATION {
                     backoff = INITIAL_BACKOFF;
                 }
@@ -256,11 +263,12 @@ async fn hub_control_loop(
     }
 }
 
-async fn request_unlock(
-    tx: mpsc::Sender<UnlockRequest>,
-    conn_id: String,
-) -> Result<(), TransportError> {
-    // 同一截止时间覆盖等待队列空位、实际写入及中继确认，避免拥塞时无限阻塞握手。
+async fn request_unlock(slot: ActiveUnlockSlot, conn_id: String) -> Result<(), TransportError> {
+    // 始终取当前活跃控制代际（控制连接切代后在途建桥可直接复用新代际）；若当前无活跃控制通道或等待中途断开，立即唤醒报错。
+    let tx = slot
+        .borrow()
+        .clone()
+        .ok_or_else(|| TransportError::Io("中继控制通道已断开，无法投递放行请求".into()))?;
     tokio::time::timeout(UNLOCK_TIMEOUT, async {
         let (ack, rx) = oneshot::channel();
         tx.send(UnlockRequest { conn_id, ack })
@@ -282,7 +290,7 @@ async fn bridge_and_enqueue(
     keypair: Arc<NoiseKeypair>,
     tls_cfg: Option<Arc<rustls::ClientConfig>>,
     tx: mpsc::Sender<Box<dyn Channel>>,
-    unlock_tx: mpsc::Sender<UnlockRequest>,
+    unlock_slot: ActiveUnlockSlot,
 ) {
     let display = sanitize_relay_url_for_pairing(&relay_url);
     let bridge_req = match build_relay_request(&relay_url, "bridge", "conn_id", &conn_id) {
@@ -309,7 +317,7 @@ async fn bridge_and_enqueue(
             format!("relay:{conn_id}"),
             budget,
             Some(Box::new(move || {
-                Box::pin(request_unlock(unlock_tx.clone(), conn_id.clone()))
+                Box::pin(request_unlock(unlock_slot.clone(), conn_id.clone()))
             })),
         ));
         handshake_responder(raw, &keypair)
@@ -350,10 +358,11 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn full_unlock_queue_waits_for_capacity_and_closed_queue_fails() {
+    async fn full_unlock_queue_waits_for_capacity_and_control_rotation_recovers() {
         let (tx, mut rx) = mpsc::channel(1);
+        let (slot_tx, slot_rx) = watch::channel(Some(tx.clone()));
         let permit = tx.reserve().await.expect("占满队列");
-        let request = request_unlock(tx.clone(), "等待空位".into());
+        let request = request_unlock(slot_rx.clone(), "等待空位".into());
         tokio::pin!(request);
         assert!(futures_util::poll!(&mut request).is_pending());
         drop(permit);
@@ -368,9 +377,28 @@ mod tests {
         .await
         .expect("未能在队列恢复后放行");
         result.expect("放行");
+
+        // 控制通道已完成切代后发起的 unlock 自动命中新代际，不因旧通道释放误杀。
         drop(rx);
+        let (tx2, mut rx2) = mpsc::channel(1);
+        slot_tx.send_replace(Some(tx2));
+        let req2 = request_unlock(slot_rx.clone(), "切代放行".into());
+        let rotated = async move {
+            let next = rx2.recv().await.expect("新通道应收到放行请求");
+            assert_eq!(next.conn_id, "切代放行");
+            next.ack.send(true).expect("确认放行");
+        };
+        let (res2, _) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(req2, rotated)
+        })
+        .await
+        .expect("控制连接切代后未能在限时内放行");
+        res2.expect("控制连接切代后应放行成功");
+
+        // 控制通道断开时应立即报错退出，不得干等超时。
+        slot_tx.send_replace(None);
         assert!(matches!(
-            request_unlock(tx, "控制连接已断开".into()).await,
+            request_unlock(slot_rx, "通道已断".into()).await,
             Err(TransportError::Io(_))
         ));
     }

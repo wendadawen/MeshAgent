@@ -25,6 +25,12 @@ import { fail, reportError, toError, unexpected } from "./errors";
 import { rememberModelPref, toModelPref } from "./modelPrefs";
 import { clearNotificationTarget } from "./notificationTarget";
 import { resolveLastChoice, usePrefs } from "./prefs";
+import {
+  awaitQuietReconnectAfterDisconnect,
+  isInteractive,
+  isQuietReconnecting,
+  waitForReconnectIfQuiet,
+} from "./reconnectGrace";
 import { isStatusBusy } from "./selectors";
 import { ensureLoaded, loadEarlier, retryLoadSession } from "./sessionLoad";
 import { touchTimeline } from "./timelineCache";
@@ -56,8 +62,30 @@ async function run(task: () => Promise<unknown>) {
   }
 }
 
-async function mutate(command: Command) {
-  const reply = await invoke(command);
+async function invokeWithQuietWait(command: Command, retryOnDisconnect = false) {
+  const epoch = currentHubEpoch();
+  if (isQuietReconnecting(useMesh.getState())) {
+    const recovered = await waitForReconnectIfQuiet(epoch);
+    if (!recovered || !isHubEpoch(epoch)) throw fail("disconnected");
+  }
+  try {
+    return await invoke(command);
+  } catch (err) {
+    // 幂等操作撞上断线临界竞态（RPC 拒绝早于 state_changed 到达 JS）：若进入静默宽限并恢复则无感补发一次。
+    if (
+      retryOnDisconnect &&
+      toError(err).code === "disconnected" &&
+      (await awaitQuietReconnectAfterDisconnect(epoch)) &&
+      isHubEpoch(epoch)
+    ) {
+      return await invoke(command);
+    }
+    throw err;
+  }
+}
+
+async function mutate(command: Command, retryOnDisconnect = false) {
+  const reply = await invokeWithQuietWait(command, retryOnDisconnect);
   if (reply.type !== "ok" && reply.type !== "session" && reply.type !== "message_accepted") {
     throw unexpected(reply);
   }
@@ -160,7 +188,7 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
   if (
     startingChats.has(key) ||
     state.newChat?.key !== key ||
-    state.connection.state !== "connected" ||
+    !isInteractive(state) ||
     (!draft.text.trim() && !draft.images.length)
   )
     return false;
@@ -179,19 +207,22 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
     });
   }
   try {
-    const reply = await invoke({
-      type: "create_session",
-      provider: input.provider,
-      model: input.model,
-      effort: input.effort,
-      fast: input.fast,
-      thinking: input.thinking,
-      ...(input.contextTier ? { context_tier: input.contextTier } : {}),
-      cwd: input.dir,
-      title: null,
-      permission: input.permission,
-      idempotency_key: key,
-    });
+    const reply = await invokeWithQuietWait(
+      {
+        type: "create_session",
+        provider: input.provider,
+        model: input.model,
+        effort: input.effort,
+        fast: input.fast,
+        thinking: input.thinking,
+        ...(input.contextTier ? { context_tier: input.contextTier } : {}),
+        cwd: input.dir,
+        title: null,
+        permission: input.permission,
+        idempotency_key: key,
+      },
+      true,
+    );
     if (reply.type !== "session") throw unexpected(reply);
     if (!isHubGen(targetHubId, hubGen)) return false;
     const { type: _t, ...session } = reply;
@@ -322,14 +353,17 @@ async function sendMessageWithKey(
     });
   }
   try {
-    await mutate({
-      type: "send_message",
-      session_id: sessionId,
-      text: body,
-      images,
-      steer,
-      idempotency_key: idempotencyKey,
-    });
+    await mutate(
+      {
+        type: "send_message",
+        session_id: sessionId,
+        text: body,
+        images,
+        steer,
+        idempotency_key: idempotencyKey,
+      },
+      true,
+    );
     return { ok: true, uncertain: false };
   } catch (err) {
     const uncertain = UNCERTAIN_SEND_ERRORS.has(toError(err).code);
@@ -362,7 +396,7 @@ export function sendQueuedNow(sessionId: string, item: QueuedMessage) {
   if (inFlightQueueOps.has(opKey)) return Promise.resolve();
   inFlightQueueOps.add(opKey);
   return run(() =>
-    mutate({ type: "promote_queued_message", session_id: sessionId, queue_id: item.id }),
+    mutate({ type: "promote_queued_message", session_id: sessionId, queue_id: item.id }, true),
   ).finally(() => inFlightQueueOps.delete(opKey));
 }
 
@@ -376,11 +410,14 @@ export async function cancelQueued(
   if (inFlightQueueOps.has(opKey)) return null;
   inFlightQueueOps.add(opKey);
   try {
-    const reply = await invoke({
-      type: "cancel_queued_message",
-      session_id: sessionId,
-      queue_id: queueId,
-    });
+    const reply = await invokeWithQuietWait(
+      {
+        type: "cancel_queued_message",
+        session_id: sessionId,
+        queue_id: queueId,
+      },
+      true,
+    );
     if (reply.type === "queued_message") return reply.message;
     if (reply.type === "ok") return true;
     throw unexpected(reply);

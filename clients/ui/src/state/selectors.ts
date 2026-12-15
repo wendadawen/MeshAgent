@@ -36,6 +36,7 @@ export function useHubStatus(): HubStatus {
   const hubs = useMesh((s) => s.hubs);
   const hubId = useMesh((s) => s.hubId);
   const connection = useMesh((s) => s.connection);
+  const reconnectGrace = useMesh((s) => s.reconnectGrace);
   const localHub = useMesh((s) => s.localHub);
   const appVersion = useUpdater((s) => s.state.current);
   const current = hubs.find((hub) => hub.hubId === hubId);
@@ -52,16 +53,20 @@ export function useHubStatus(): HubStatus {
       : null;
   const viaLabel =
     connection.state === "connected" ? (connection.via === "relay" ? "中继" : "局域网") : "";
+  const quietReconnecting =
+    !localStopped && connection.state === "reconnecting" && reconnectGrace !== null;
   const meta =
     connection.state === "connected"
       ? connection.latencyMs !== null
         ? `${viaLabel} · ${connection.latencyMs}ms`
         : viaLabel
-      : localStopped
-        ? "已停止"
-        : connection.state === "reconnecting"
-          ? `重连第 ${connection.attempt} 次`
-          : "离线";
+      : quietReconnecting
+        ? reconnectGrace.meta
+        : localStopped
+          ? "已停止"
+          : connection.state === "reconnecting"
+            ? `重连第 ${connection.attempt} 次`
+            : "离线";
   return { current, online, localStopped, localOutdated, meta };
 }
 

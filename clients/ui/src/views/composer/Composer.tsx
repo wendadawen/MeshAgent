@@ -23,6 +23,7 @@ import {
 } from "../../state/connection";
 import { modelLabel, VENDOR_NAME } from "../../state/format";
 import { usePrefs } from "../../state/prefs";
+import { isInteractive } from "../../state/reconnectGrace";
 import { isBusy, useModels, useQueue } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Draft, PermissionMode, QueuedMessage, Session } from "../../state/types";
@@ -72,7 +73,7 @@ export const Composer = memo(
     const draftImages = storeDraft?.images ?? draftOf(sid).images;
     const focusTick = useMesh((s) => s.focusTick);
     const composerInsert = useMesh((s) => s.composerInsert);
-    const connected = useMesh((s) => s.connection.state === "connected");
+    const interactive = useMesh(isInteractive);
     const queue = useQueue(sid);
     const models = useModels(session.provider);
     const sendKey = usePrefs((s) => s.sendKey);
@@ -176,13 +177,13 @@ export const Composer = memo(
     };
 
     const canSend =
-      !archived && connected && ready && hasInput && (imagesOk || draftImages.length === 0);
+      !archived && interactive && ready && hasInput && (imagesOk || draftImages.length === 0);
     const submit = async (inline = steer) => {
       flushText(sid, input.current?.value ?? textRef.current, hubId);
       const current = draftOf(sid);
       const liveInput = current.text.trim().length > 0 || current.images.length > 0;
       const canSubmit =
-        !archived && connected && ready && liveInput && (imagesOk || current.images.length === 0);
+        !archived && interactive && ready && liveInput && (imagesOk || current.images.length === 0);
       if (!canSubmit) return;
       if (props.start) {
         if (sendingRef.current) return;
@@ -223,7 +224,7 @@ export const Composer = memo(
       const current = draftOf(sid);
       if (current.text.trim().length > 0 || current.images.length > 0) {
         void submit();
-      } else if (!props.start && !archived && connected && queue.length > 0) {
+      } else if (!props.start && !archived && interactive && queue.length > 0) {
         // 输入框为空且已有排队消息时，再按发送键立即发送队首消息（忙态由 Hub 先打断再发）。
         void sendQueuedNow(sid, queue[0]!);
       }
@@ -325,12 +326,12 @@ export const Composer = memo(
     const boxClass = [styles.box, focused ? styles.focus : "", dropping ? styles.drop : ""]
       .filter(Boolean)
       .join(" ");
-    const permDisabled = archived || (!props.start && !connected);
+    const permDisabled = archived || (!props.start && !interactive);
     return (
       <>
         <QueueBar
           queue={queue}
-          onSendNow={!archived && connected ? sendQueuedItem : undefined}
+          onSendNow={!archived && interactive ? sendQueuedItem : undefined}
           onRemove={onQueueRemove}
         />
         <div
@@ -468,7 +469,7 @@ export const Composer = memo(
                 <button
                   type="button"
                   className={styles.stop}
-                  disabled={!connected}
+                  disabled={!interactive}
                   aria-label="停止当前执行"
                   title="停止当前执行"
                   onMouseDown={(e) => {

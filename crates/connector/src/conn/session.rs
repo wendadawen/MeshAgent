@@ -1,28 +1,25 @@
 //! 单次连接的握手、心跳、RPC 与事件去重。
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::frames::FrameSlots;
-use mesh_protocol::Event;
 use mesh_protocol::{
     ClientFrame, ErrorCode, ErrorPayload, EventEnvelope, LinkInfo, PROTOCOL_VERSION, RpcResult,
     ServerFrame,
 };
 use mesh_transport::Channel;
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
 
 use crate::traits::{ConnectionState, ConnectionVia, ConnectorError};
 
+use super::io::{ConnIo, Incoming, MAX_PENDING_RPCS, OutboundHeartbeat, OutboundRpc, Pending};
 use super::routes::{DialError, dial_candidates};
-use super::{ConnMachine, PendingRpc, SessionEnd, until_cancelled, wait_rewake, wait_wake};
-
-/// 单连接最大同时在途 RPC 数量上限，防超时后堆积泄漏。
-const MAX_PENDING_RPCS: usize = 256;
-type Pending = HashMap<u64, oneshot::Sender<Result<mesh_protocol::Reply, ConnectorError>>>;
+use super::{
+    ConnMachine, MAX_CONSECUTIVE_REWAKES, PendingRpc, SessionEnd, until_cancelled, wait_rewake,
+    wait_wake,
+};
 
 impl SessionEnd {
     /// 仅服务端瞬态拒绝沿用断线退避；凭证、配对和协议错误必须等用户处理。
@@ -52,17 +49,18 @@ enum Beat {
     },
     WaitAck {
         deadline: Instant,
+        expected_ts: i64,
+        hb_seq: u64,
+        sent_at: Instant,
+        /// 若大消息写队列尚未轮到发送该心跳，允许顺延一次周期（底层仍有单帧 15s 超时兜底）。
+        extended: bool,
     },
-    /// 前后台切换等主动探活：仅接受时间戳 `>= token_ts` 的真实 `HeartbeatAck`，避免被旧缓冲帧误判成功。
+    /// 前后台切换、切网或系统休眠恢复后的主动探活：严格匹配单调标识，重复唤醒不延长截止时刻。
     Probe {
         deadline: Instant,
         token_ts: i64,
+        sent_at: Instant,
     },
-}
-
-enum Incoming {
-    Wire(Box<ServerFrame>),
-    Preview(u64),
 }
 
 enum Wake {
@@ -71,103 +69,6 @@ enum Wake {
     Incoming(Option<Result<Incoming, SessionEnd>>),
     Rpc(Option<PendingRpc>),
     Timer,
-}
-
-struct ConnTasks {
-    reader: JoinHandle<()>,
-    writer: JoinHandle<()>,
-}
-
-impl Drop for ConnTasks {
-    fn drop(&mut self) {
-        self.reader.abort();
-        self.writer.abort();
-    }
-}
-
-struct ConnIo {
-    incoming: mpsc::Receiver<Result<Incoming, SessionEnd>>,
-    outgoing: mpsc::Sender<Vec<u8>>,
-    tasks: Option<ConnTasks>,
-}
-
-impl ConnIo {
-    fn start(channel: Box<dyn Channel>, frames: Arc<FrameSlots>, hub: String) -> Self {
-        let channel: Arc<dyn Channel> = Arc::from(channel);
-        let reader_ch = Arc::clone(&channel);
-        let writer_ch = channel;
-        let (in_tx, incoming) = mpsc::channel(64);
-        let (outgoing, mut out_rx) = mpsc::channel::<Vec<u8>>(MAX_PENDING_RPCS);
-        let reader = tokio::spawn(async move {
-            loop {
-                let item = match reader_ch.recv().await {
-                    Ok(Some(bytes)) => decode_server(&bytes).map(|frame| match frame {
-                        ServerFrame::Event { envelope }
-                            if matches!(envelope.event, Event::WebScreencastFrame { .. }) =>
-                        {
-                            frames.offer(&hub, envelope).map(Incoming::Preview)
-                        }
-                        frame => {
-                            if let ServerFrame::Event { envelope } = &frame {
-                                match &envelope.event {
-                                    Event::WebPreviewFailed { tab_id, .. } => {
-                                        frames.detach(&hub, tab_id)
-                                    }
-                                    Event::WebTargetsChanged { owner_id, .. } => {
-                                        frames.invalidate(&hub, owner_id)
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            Some(Incoming::Wire(Box::new(frame)))
-                        }
-                    }),
-                    Ok(None) => Err(SessionEnd::Lost("连接已关闭".into())),
-                    Err(err) => Err(SessionEnd::Lost(err.to_string())),
-                };
-                let Some(item) = item.transpose() else {
-                    continue;
-                };
-                let stop = item.is_err();
-                if in_tx.send(item).await.is_err() || stop {
-                    break;
-                }
-            }
-        });
-        let writer = tokio::spawn(async move {
-            while let Some(payload) = out_rx.recv().await {
-                if writer_ch.send(payload).await.is_err() {
-                    break;
-                }
-            }
-            let _ = writer_ch.close().await;
-        });
-        Self {
-            incoming,
-            outgoing,
-            tasks: Some(ConnTasks { reader, writer }),
-        }
-    }
-
-    async fn shutdown(mut self, end: &SessionEnd, pending: Pending, hub_id: &str) {
-        if let Some(mut tasks) = self.tasks.take() {
-            // 仅主动关闭允许有界排空。异常退出先取消写任务并等待其析构，不能在报错后继续发送旧命令。
-            if !matches!(end, SessionEnd::Cancelled) {
-                tasks.writer.abort();
-            }
-            drop(self.outgoing);
-            if tokio::time::timeout(Duration::from_secs(1), &mut tasks.writer)
-                .await
-                .is_err()
-            {
-                tasks.writer.abort();
-                let _ = (&mut tasks.writer).await;
-            }
-            tasks.reader.abort();
-            let _ = (&mut tasks.reader).await;
-        }
-        fail_pending(pending, hub_id);
-    }
 }
 
 impl ConnMachine {
@@ -184,6 +85,7 @@ impl ConnMachine {
         let mut pending = Pending::new();
         let end = match self.handshake(&mut io, via).await {
             Ok(view) => {
+                self.consecutive_rewakes = 0;
                 self.session_seq = self.session_seq.wrapping_add(1).max(1);
                 self.publish_connected(&view);
                 self.steady(&mut io, view, &mut pending).await
@@ -200,6 +102,7 @@ impl ConnMachine {
         let rewake_ready_at = self
             .last_rewake
             .map(|t| t + self.args.timing.rewake_debounce);
+        let allow_rewake = self.consecutive_rewakes < MAX_CONSECUTIVE_REWAKES;
         let mut cancel_rx = self.cancel_rx.clone();
         let mut wake_rx = self.wake_rx.clone();
         let dial = dial_candidates(
@@ -211,7 +114,7 @@ impl ConnMachine {
         let res = tokio::select! {
             biased;
             _ = until_cancelled(&mut cancel_rx) => return Err(SessionEnd::Cancelled),
-            _ = wait_rewake(&mut wake_rx, rewake_ready_at) => return Err(SessionEnd::Rewake),
+            _ = wait_rewake(&mut wake_rx, rewake_ready_at), if allow_rewake => return Err(SessionEnd::Rewake),
             res = dial => res,
         };
         res.map_err(|err| match err {
@@ -241,19 +144,20 @@ impl ConnMachine {
         let rewake_ready_at = self
             .last_rewake
             .map(|t| t + self.args.timing.rewake_debounce);
+        let allow_rewake = self.consecutive_rewakes < MAX_CONSECUTIVE_REWAKES;
         let since_seq = self.synced.then_some(self.last_seq);
         let hello = ClientFrame::Hello {
             protocol_version: PROTOCOL_VERSION,
             token: self.args.config.token.clone(),
             since_seq,
         };
-        send_client(&io.outgoing, &hello)?;
         let deadline = Instant::now() + self.args.timing.handshake_timeout;
+        send_rpc(&io.outgoing, &hello, deadline)?;
         let mut cancel_rx = self.cancel_rx.clone();
         tokio::select! {
             biased;
             _ = until_cancelled(&mut cancel_rx) => Err(SessionEnd::Cancelled),
-            _ = wait_rewake(&mut self.wake_rx, rewake_ready_at) => Err(SessionEnd::Rewake),
+            _ = wait_rewake(&mut self.wake_rx, rewake_ready_at), if allow_rewake => Err(SessionEnd::Rewake),
             _ = tokio::time::sleep_until(deadline) => Err(SessionEnd::Lost("握手超时".into())),
             incoming = io.incoming.recv() => match incoming {
                 Some(Ok(Incoming::Wire(frame))) => match *frame {
@@ -293,20 +197,28 @@ impl ConnMachine {
         mut view: LiveView,
         pending: &mut Pending,
     ) -> SessionEnd {
-        // 排空拨号/握手期间残留的旧唤醒代际，杜绝建连第 0ms 误触发 5s 主动探活。
+        // 排空拨号/握手期间残留的旧唤醒代际，杜绝建连第 0ms 误触发主动探活。
         let _ = self.wake_rx.borrow_and_update();
         let connected_at = Instant::now();
         let mut next_id = 1u64;
+        let mut last_hb_ts = 0i64;
+        let mut next_hb_seq = 0u64;
         let mut beat = Beat::Idle {
             next: Instant::now(),
         };
         let mut cancel_rx = self.cancel_rx.clone();
         let hub_id = self.hub_id().to_owned();
         let mut last_tick = (SystemTime::now(), Instant::now());
+        let probe_limit = self
+            .args
+            .timing
+            .heartbeat_timeout
+            .min(self.args.timing.probe_timeout);
+
         let end = loop {
             let deadline = match beat {
                 Beat::Idle { next } => next,
-                Beat::WaitAck { deadline } | Beat::Probe { deadline, .. } => deadline,
+                Beat::WaitAck { deadline, .. } | Beat::Probe { deadline, .. } => deadline,
             };
             // 控制面优先于高频入站流，防止持续推流饿死心跳与打断指令。
             let wake = tokio::select! {
@@ -317,31 +229,48 @@ impl ConnMachine {
                 rpc = self.rpc_rx.recv() => Wake::Rpc(rpc),
                 incoming = io.incoming.recv() => Wake::Incoming(incoming),
             };
-            // 正常空闲等待也可能略长于心跳周期，仅以壁钟比单调时钟多走的时间判断休眠。
+            // 系统休眠期间单调时钟停摆而壁钟继续前进：醒来时优先转入主动 Probe，避免误判心跳超时。
             let now = (SystemTime::now(), Instant::now());
-            if !matches!(wake, Wake::Timer | Wake::ProbeNow)
-                && !matches!(beat, Beat::Probe { .. })
-                && resumed(last_tick, now, self.args.timing.heartbeat_interval)
-            {
-                beat = Beat::Idle { next: now.1 };
-            }
+            let woke_from_sleep = !matches!(
+                wake,
+                Wake::Cancel | Wake::Rpc(None) | Wake::Incoming(None | Some(Err(_)))
+            ) && resumed(last_tick, now, self.args.timing.heartbeat_interval);
             last_tick = now;
+            if woke_from_sleep && !matches!(beat, Beat::Probe { .. }) {
+                let (token_ts, hb_seq) = next_hb_token(&mut last_hb_ts, &mut next_hb_seq);
+                if let Err(end) = send_heartbeat(&io.heartbeat_tx, token_ts, hb_seq) {
+                    break end;
+                }
+                beat = Beat::Probe {
+                    deadline: now.1 + probe_limit,
+                    token_ts,
+                    sent_at: now.1,
+                };
+                if matches!(wake, Wake::Timer | Wake::ProbeNow) {
+                    continue;
+                }
+            }
+
             match wake {
                 Wake::Cancel => break SessionEnd::Cancelled,
                 Wake::ProbeNow => {
-                    let token_ts = now_millis();
-                    let frame = ClientFrame::Heartbeat { ts: token_ts };
-                    if let Err(end) = send_client(&io.outgoing, &frame) {
+                    // 合并同一轮主动探活内的重复唤醒，绝不无限延长原截止时刻或冲掉在途探活标识。
+                    if matches!(beat, Beat::Probe { .. }) {
+                        continue;
+                    }
+                    let (token_ts, hb_seq) = next_hb_token(&mut last_hb_ts, &mut next_hb_seq);
+                    if let Err(end) = send_heartbeat(&io.heartbeat_tx, token_ts, hb_seq) {
                         break end;
                     }
-                    let probe_limit = self
-                        .args
-                        .timing
-                        .heartbeat_timeout
-                        .min(self.args.timing.probe_timeout);
+                    let sent_at = Instant::now();
+                    let next_deadline = match beat {
+                        Beat::WaitAck { deadline, .. } => deadline.min(sent_at + probe_limit),
+                        _ => sent_at + probe_limit,
+                    };
                     beat = Beat::Probe {
-                        deadline: Instant::now() + probe_limit,
+                        deadline: next_deadline,
                         token_ts,
+                        sent_at,
                     };
                 }
                 Wake::Incoming(item) => match item {
@@ -364,7 +293,7 @@ impl ConnMachine {
                 Wake::Rpc(None) => break SessionEnd::Cancelled,
                 Wake::Rpc(Some(rpc)) => {
                     // 调用方已因超时放弃等待时跳过发送，避免断线积压的非幂等指令在重连后重复执行。
-                    if rpc.reply_tx.is_closed() {
+                    if rpc.reply_tx.is_closed() || Instant::now() >= rpc.deadline {
                         continue;
                     }
                     // 丢弃旧连接中滞留的命令，重连只补事件。
@@ -389,22 +318,44 @@ impl ConnMachine {
                         command: rpc.command,
                     };
                     pending.insert(id, rpc.reply_tx);
-                    if let Err(end) = send_client(&io.outgoing, &frame) {
+                    if let Err(end) = send_rpc(&io.outgoing, &frame, rpc.deadline) {
                         break end;
                     }
                 }
                 Wake::Timer => match beat {
+                    Beat::WaitAck {
+                        expected_ts,
+                        hb_seq,
+                        sent_at,
+                        extended: false,
+                        ..
+                    } if io.sent_hb_seq() < hb_seq => {
+                        // 正在传输大帧导致心跳尚未真正写出：最多顺延一轮（底层单帧 15s 超时独立兜底）。
+                        beat = Beat::WaitAck {
+                            deadline: Instant::now() + self.args.timing.heartbeat_timeout,
+                            expected_ts,
+                            hb_seq,
+                            sent_at,
+                            extended: true,
+                        };
+                    }
                     Beat::WaitAck { .. } | Beat::Probe { .. } => {
                         break SessionEnd::Lost("心跳超时".into());
                     }
                     Beat::Idle { .. } => {
                         reap_abandoned(pending, &self.args.frames, &hub_id);
-                        let frame = ClientFrame::Heartbeat { ts: now_millis() };
-                        if let Err(end) = send_client(&io.outgoing, &frame) {
+                        let (expected_ts, hb_seq) =
+                            next_hb_token(&mut last_hb_ts, &mut next_hb_seq);
+                        if let Err(end) = send_heartbeat(&io.heartbeat_tx, expected_ts, hb_seq) {
                             break end;
                         }
+                        let sent_at = Instant::now();
                         beat = Beat::WaitAck {
-                            deadline: Instant::now() + self.args.timing.heartbeat_timeout,
+                            deadline: sent_at + self.args.timing.heartbeat_timeout,
+                            expected_ts,
+                            hb_seq,
+                            sent_at,
+                            extended: false,
                         };
                     }
                 },
@@ -415,6 +366,7 @@ impl ConnMachine {
             self.attempt = 0;
             self.backoff = self.args.timing.backoff_initial;
             self.last_rewake = None;
+            self.consecutive_rewakes = 0;
         }
         end
     }
@@ -428,19 +380,25 @@ impl ConnMachine {
     ) -> Result<(), SessionEnd> {
         match frame {
             ServerFrame::HeartbeatAck { ts } => {
-                let now = now_millis();
-                view.latency_ms = Some(u64::try_from(now.saturating_sub(ts)).unwrap_or(0));
-                let ack_ok = match beat {
-                    Beat::WaitAck { .. } => true,
-                    Beat::Probe { token_ts, .. } => ts >= *token_ts,
-                    Beat::Idle { .. } => false,
+                let matched_sent_at = match beat {
+                    Beat::WaitAck {
+                        expected_ts,
+                        sent_at,
+                        ..
+                    } if ts == *expected_ts => Some(*sent_at),
+                    Beat::Probe {
+                        token_ts, sent_at, ..
+                    } if ts == *token_ts => Some(*sent_at),
+                    _ => None,
                 };
-                if ack_ok {
+                if let Some(sent_at) = matched_sent_at {
+                    view.latency_ms =
+                        Some(u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX));
                     *beat = Beat::Idle {
                         next: Instant::now() + self.args.timing.heartbeat_interval,
                     };
+                    self.publish_connected(view);
                 }
-                self.publish_connected(view);
                 Ok(())
             }
             ServerFrame::Response { id, result } => {
@@ -523,6 +481,13 @@ fn now_millis() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
+fn next_hb_token(last_ts: &mut i64, seq: &mut u64) -> (i64, u64) {
+    let ts = now_millis().max(last_ts.saturating_add(1));
+    *last_ts = ts;
+    *seq = seq.saturating_add(1);
+    (ts, *seq)
+}
+
 fn resumed(last: (SystemTime, Instant), now: (SystemTime, Instant), interval: Duration) -> bool {
     now.0
         .duration_since(last.0)
@@ -540,23 +505,36 @@ fn reap_abandoned(pending: &mut Pending, frames: &FrameSlots, hub: &str) {
     });
 }
 
-fn fail_pending(pending: Pending, hub_id: &str) {
-    for (_, tx) in pending {
-        let _ = tx.send(Err(ConnectorError::Disconnected(hub_id.to_owned())));
-    }
+fn send_heartbeat(
+    tx: &mpsc::Sender<OutboundHeartbeat>,
+    ts: i64,
+    seq: u64,
+) -> Result<(), SessionEnd> {
+    let payload = serde_json::to_vec(&ClientFrame::Heartbeat { ts })
+        .map_err(|err| SessionEnd::Lost(format!("编码失败: {err}")))?;
+    tx.try_send(OutboundHeartbeat { seq, payload })
+        .map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                SessionEnd::Lost("心跳发送队列已满，链路疑似失活".into())
+            }
+            mpsc::error::TrySendError::Closed(_) => SessionEnd::Lost("发送通道已关闭".into()),
+        })
 }
 
-fn send_client(tx: &mpsc::Sender<Vec<u8>>, frame: &ClientFrame) -> Result<(), SessionEnd> {
-    let bytes =
+fn send_rpc(
+    tx: &mpsc::Sender<OutboundRpc>,
+    frame: &ClientFrame,
+    deadline: Instant,
+) -> Result<(), SessionEnd> {
+    let payload =
         serde_json::to_vec(frame).map_err(|err| SessionEnd::Lost(format!("编码失败: {err}")))?;
-    tx.try_send(bytes).map_err(|err| match err {
-        mpsc::error::TrySendError::Full(_) => SessionEnd::Lost("发送队列已满，链路疑似失活".into()),
-        mpsc::error::TrySendError::Closed(_) => SessionEnd::Lost("发送通道已关闭".into()),
-    })
-}
-
-fn decode_server(bytes: &[u8]) -> Result<ServerFrame, SessionEnd> {
-    serde_json::from_slice(bytes).map_err(|err| SessionEnd::Lost(format!("解码失败: {err}")))
+    tx.try_send(OutboundRpc { payload, deadline })
+        .map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                SessionEnd::Lost("发送队列已满，链路疑似失活".into())
+            }
+            mpsc::error::TrySendError::Closed(_) => SessionEnd::Lost("发送通道已关闭".into()),
+        })
 }
 
 #[cfg(test)]

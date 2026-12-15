@@ -10,6 +10,7 @@ import {
   saveExternalMcp,
   updateHubSettings,
 } from "../../state/hubActions";
+import { isInteractive } from "../../state/reconnectGrace";
 import { useMesh } from "../../state/store";
 import type { ExternalMcpServer } from "../../state/types";
 import {
@@ -36,6 +37,7 @@ const MCP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 export function McpPage() {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
+  const interactive = useMesh(isInteractive);
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const browserMcpEnabled = useMesh((s) => s.browserMcpEnabled);
   const servers = useMesh((s) => s.externalMcps);
@@ -75,12 +77,15 @@ export function McpPage() {
     setSaving(false);
     setDeletingName(null);
     disarmDel();
+  }, [hubId, interactive, disarmDel]);
+
+  useEffect(() => {
     if (connected) {
       void loadExternalMcps();
     }
-  }, [hubId, connected, disarmDel]);
+  }, [hubId, connected]);
 
-  if (!connected) {
+  if (!interactive) {
     return (
       <Card>
         <EmptyRow>请先连接 Hub 后管理 MCP</EmptyRow>

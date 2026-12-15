@@ -22,6 +22,7 @@ import {
   clearLinkIdentity,
   clearHubFlights,
   clearQuotaThrottle,
+  invalidateLinkScopes,
   probeQuotasSilent,
   refreshHub,
   syncHubScopes,
@@ -30,6 +31,7 @@ import * as localHub from "./localHub";
 import * as notifyNav from "./notificationTarget";
 import { announceAlerts, bindNotifyPrefs } from "./notify";
 import { usePrefs } from "./prefs";
+import { clearReconnectGrace, transitionReconnectGrace } from "./reconnectGrace";
 import * as rpc from "./rpc";
 import {
   clearSessionMergeState,
@@ -71,6 +73,7 @@ const resetHubEpoch = () => {
   drainPendingBatch("discard");
   clearCollabRefreshes();
   clearHubFlights();
+  clearReconnectGrace();
   const epoch = rpc.bumpHubEpoch();
   clearQuotaThrottle();
   return epoch;
@@ -81,6 +84,7 @@ const reconnectSameHubEpoch = () => {
   drainPendingBatch("sync_only");
   clearCollabRefreshes();
   clearHubFlights();
+  clearReconnectGrace();
   const epoch = rpc.bumpHubEpoch();
   clearQuotaThrottle();
   return epoch;
@@ -251,6 +255,7 @@ export function startConnection(b: ClientBridge): () => void {
     const { hubId, connection } = useMesh.getState();
     if (!hubId) return;
     const shouldWake =
+      connection.state === "connecting" ||
       connection.state === "reconnecting" ||
       connection.state === "connected" ||
       (connection.state === "disconnected" && connection.reason === null);
@@ -465,6 +470,7 @@ export async function removeHub(hubId: string) {
       hubId: null,
       hubName: "Hub",
       connection: { state: "disconnected", reason: null },
+      reconnectGrace: null,
     });
   } else {
     useMesh.setState((s) => ({ hubDrafts: dropHubDrafts(s.hubDrafts, hubId) }));
@@ -494,9 +500,17 @@ function invalidateLiveState(options: { resetSessions?: boolean; nextLastSeq?: n
 }
 
 function onConnection(next: HubConnectionState) {
-  const prev = useMesh.getState().connection.state;
-  if (next.state !== "connected" || prev !== "connected") clearLinkIdentity();
-  useMesh.setState({ connection: next });
+  const prevConn = useMesh.getState().connection;
+  const prev = prevConn.state;
+  const { prevGrace, nextGrace } = transitionReconnectGrace(prevConn, next, clearLinkIdentity);
+  // 静默闪断宽限期内仅作废 links/mcps 同步标记（重连后必重新核验），保留界面身份避免设置页闪退与表单销毁；
+  // 宽限期超时、重试升级或真正断连时立刻清空身份状态。
+  if (next.state === "reconnecting" && nextGrace !== null) {
+    invalidateLinkScopes();
+  } else if (next.state !== "connected" || (prev !== "connected" && prevGrace === null)) {
+    clearLinkIdentity();
+  }
+  useMesh.setState({ connection: next, reconnectGrace: nextGrace });
   if (next.state !== "connected") {
     if (prev === "connected") clearHubFlights(next.state !== "reconnecting");
     if (next.state === "disconnected" && next.reason !== null) {
@@ -514,7 +528,8 @@ function onConnection(next: HubConnectionState) {
   } else {
     useMesh.setState({ lastSeq: Math.max(lastSeq, next.latestSeq) });
   }
-  if (prev === "reconnecting" && lastSeq > 0 && next.latestSeq >= lastSeq) {
+  // 仅当断连已超出静默宽限期（用户已感知到重连提示）时才弹“已重连”轻提示，避免短闪断频繁刷屏。
+  if (prev === "reconnecting" && prevGrace === null && lastSeq > 0 && next.latestSeq >= lastSeq) {
     const missed = Math.max(0, next.latestSeq - lastSeq);
     toast(missed > 0 ? `已重连，补齐 ${missed} 条事件` : "已重连", "check");
   }
@@ -523,7 +538,7 @@ function onConnection(next: HubConnectionState) {
       // 仅在刚建立连接时用握手名与本 Link 身份初始化，避免每轮心跳覆盖改名后的状态。
       clearLoadFailuresOnReconnect();
       applyHubName(useMesh.getState().hubId, next.server.name);
-      if (next.link) useMesh.setState({ currentLink: next.link });
+      useMesh.setState({ currentLink: next.link ?? null });
     }
     // 同 Hub 携带有效 since_seq 的闪断重连会由服务端增量补齐所有 session_updated / hub_invalidated，
     // 跳过已完成初始同步的大体积切片（如全量会话列表），大幅压低弱网重连流量突刺。

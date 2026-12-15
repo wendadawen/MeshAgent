@@ -7,6 +7,7 @@ import { archive, openNewChat, pin, selectSession } from "../../state/actions";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../state/concurrency";
 import { baseName, titleOf, VENDOR_NAME } from "../../state/format";
+import { isInteractive } from "../../state/reconnectGrace";
 import { sessionById, sessionGroups } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
@@ -103,7 +104,7 @@ export function SessionList(props: {
   const scrollRef = props.scrollRef ?? fallbackScrollRef;
   const filter = props.filter ?? "project";
   const hubId = useMesh((s) => s.hubId);
-  const online = useMesh((s) => s.connection.state === "connected");
+  const online = useMesh(isInteractive);
   const sessions = useMesh((s) => s.sessions);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
   const runStartedAt = useMesh((s) => s.runStartedAt);

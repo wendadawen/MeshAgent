@@ -4,6 +4,8 @@ pub mod commands;
 pub mod notify;
 pub mod updater;
 
+#[cfg(unix)]
+use std::path::Path;
 use std::sync::Arc;
 
 use mesh_connector::notify::{NotifyEngine, run_notify_consumer};
@@ -49,6 +51,38 @@ fn register_notification_action_listener(
     }
 }
 
+#[cfg(unix)]
+const NET_WAKE_SOCK_NAME: &str = "net-wake.sock";
+
+/// 在应用私有数据目录建立仅本进程可访问的 Unix 域唤醒套接字：
+/// Android 后台/息屏或 Activity 销毁导致 WebView JS 冻结时，原生网络监听仍可直接唤醒 `HubPool`。
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+fn spawn_network_wake_listener(
+    data_dir: &Path,
+    pool: Arc<HubPool>,
+) -> std::io::Result<tauri::async_runtime::JoinHandle<()>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::create_dir_all(data_dir)?;
+    let sock_path = data_dir.join(NET_WAKE_SOCK_NAME);
+    if sock_path.exists() {
+        let _ = std::fs::remove_file(&sock_path);
+    }
+    let std_listener = std::os::unix::net::UnixListener::bind(&sock_path)?;
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
+    std_listener.set_nonblocking(true)?;
+    Ok(tauri::async_runtime::spawn(async move {
+        let Ok(listener) = tokio::net::UnixListener::from_std(std_listener) else {
+            return;
+        };
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+            pool.wake_active();
+        }
+    }))
+}
+
 /// 启动 MeshAgent 移动端应用（Android / iOS 统一入口）。
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -62,7 +96,12 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .setup(move |app| {
-            let hubs = Arc::new(FileHubStore::in_app_dir(&app.path().app_data_dir()?));
+            let data_dir = app.path().app_data_dir()?;
+            let hubs = Arc::new(FileHubStore::in_app_dir(&data_dir));
+            #[cfg(target_os = "android")]
+            if let Err(err) = spawn_network_wake_listener(&data_dir, Arc::clone(&pool)) {
+                tracing::warn!("启动移动端原生切网唤醒监听失败: {err}");
+            }
             let notifier = Arc::new(NotifyEngine::new());
             app.manage(MobileState {
                 client: HubClient::new(Arc::clone(&pool), Arc::clone(&hubs)),
@@ -136,5 +175,31 @@ pub fn run() {
     match app {
         Ok(app) => app.run(|_, _| {}),
         Err(err) => tracing::error!("MeshAgent 移动端启动失败: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn network_wake_socket_binds_with_private_mode_and_accepts_signal() {
+        let dir =
+            std::env::temp_dir().join(format!("mesh-mobile-wake-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pool = Arc::new(HubPool::default_client(ConnectionProfile::Mobile));
+        let task = spawn_network_wake_listener(&dir, pool).expect("绑定唤醒套接字");
+        let sock_path = dir.join(NET_WAKE_SOCK_NAME);
+        let meta = std::fs::metadata(&sock_path).expect("读取套接字权限");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let stream = tokio::net::UnixStream::connect(&sock_path)
+            .await
+            .expect("连接唤醒套接字");
+        drop(stream);
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

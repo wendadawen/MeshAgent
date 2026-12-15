@@ -232,6 +232,19 @@ impl HubPool {
         }
     }
 
+    /// 唤醒所有运行中（非 `Disconnected`）的 Hub 槽位立即探活或跳过退避重连，供移动端原生切网监听直连调用。
+    pub fn wake_active(&self) {
+        let hubs = lock(&self.hubs);
+        for slot in hubs.values() {
+            if !matches!(
+                slot.state_rx.borrow().0,
+                ConnectionState::Disconnected { .. }
+            ) {
+                slot.wake_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+            }
+        }
+    }
+
     /// 获取指定 Hub 当前连接状态。
     pub async fn state(&self, hub_id: &str) -> Option<ConnectionState> {
         lock(&self.hubs)
@@ -261,16 +274,21 @@ impl HubPool {
             (slot.rpc_tx.clone(), slot.state_rx.clone())
         };
         let epoch = wait_ready(&mut state_rx, hub_id, self.timing.connect_wait).await?;
+        let deadline = tokio::time::Instant::now() + self.timing.request_timeout;
         let (reply_tx, reply_rx) = oneshot::channel();
-        rpc_tx
-            .send(PendingRpc {
+        tokio::time::timeout_at(
+            deadline,
+            rpc_tx.send(PendingRpc {
                 session_epoch: epoch,
                 command,
+                deadline,
                 reply_tx,
-            })
-            .await
-            .map_err(|_| ConnectorError::Disconnected(hub_id.to_owned()))?;
-        match tokio::time::timeout(self.timing.request_timeout, reply_rx).await {
+            }),
+        )
+        .await
+        .map_err(|_| ConnectorError::Timeout(hub_id.to_owned()))?
+        .map_err(|_| ConnectorError::Disconnected(hub_id.to_owned()))?;
+        match tokio::time::timeout_at(deadline, reply_rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(ConnectorError::Disconnected(hub_id.to_owned())),
             Err(_) => Err(ConnectorError::Timeout(hub_id.to_owned())),

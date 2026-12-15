@@ -114,6 +114,7 @@ async fn dial_candidates_with_head_start(
     let mut cancel_owned = cancel_rx.cloned();
     let mut last_error = String::from("建立通道超时");
     let mut lan_key_rejected: Option<String> = None;
+    let mut lan_transient_failed = false;
     let mut relay_transient_failed = false;
 
     loop {
@@ -134,6 +135,9 @@ async fn dial_candidates_with_head_start(
                 return Err(DialError::Cancelled);
             }
             _ = sleep_until(overall_deadline) => {
+                if !lan_tasks.is_empty() {
+                    lan_transient_failed = true;
+                }
                 if has_relay && (!relay_started || !relay_tasks.is_empty()) {
                     relay_transient_failed = true;
                 }
@@ -153,9 +157,12 @@ async fn dial_candidates_with_head_start(
                         last_error = detail;
                     }
                     Ok(Err(err)) => {
+                        lan_transient_failed = true;
                         last_error = err.to_string();
                     }
-                    Err(_) => {}
+                    Err(_) => {
+                        lan_transient_failed = true;
+                    }
                 }
                 if lan_tasks.is_empty() && !relay_started {
                     spawn_relay(&mut relay_tasks, &mut relay_endpoints);
@@ -191,8 +198,11 @@ async fn dial_candidates_with_head_start(
         }
     }
 
-    // 若仅局域网旧 IP 遇公钥失配且中继遭遇临时抖动，则返回瞬态错误以继续等待中继恢复。
-    if !relay_transient_failed && let Some(detail) = lan_key_rejected {
+    // 仅当其余局域网候选与中继均未遭遇瞬态失败、仅剩明确公钥失配时，才终止重连。
+    if !relay_transient_failed
+        && !lan_transient_failed
+        && let Some(detail) = lan_key_rejected
+    {
         return Err(DialError::KeyMismatch(detail));
     }
     Err(DialError::Transient(last_error))
@@ -386,6 +396,42 @@ mod tests {
             )
             .await,
             Err(DialError::KeyMismatch(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn stale_lan_key_mismatch_does_not_mask_other_lan_transient_failure() {
+        struct MultiLanDialer;
+        #[async_trait]
+        impl Dialer for MultiLanDialer {
+            async fn connect(
+                &self,
+                endpoint: &Endpoint,
+            ) -> Result<Box<dyn Channel>, TransportError> {
+                match endpoint {
+                    Endpoint::LanWs { url, .. } if url.contains("192.168.1.2") => Err(
+                        TransportError::PublicKeyMismatch("旧内网 IP 公钥失配".into()),
+                    ),
+                    _ => Err(TransportError::Connect("切网中暂不可达".into())),
+                }
+            }
+        }
+        let dialer: Arc<dyn Dialer> = Arc::new(MultiLanDialer);
+        let config = HubConfig {
+            hub_id: "hub-1".into(),
+            name: "Hub".into(),
+            lan_urls: vec![
+                "ws://192.168.1.2:4132/ws".into(),
+                "ws://192.168.1.3:4132/ws".into(),
+            ],
+            relay_url: None,
+            hub_pub_key: Some("pk".into()),
+            token: Some("tok".into()),
+            network_mode: NetworkMode::LanOnly,
+        };
+        assert!(matches!(
+            dial_candidates(&dialer, &config, Duration::from_secs(2), None).await,
+            Err(DialError::Transient(_))
         ));
     }
 }

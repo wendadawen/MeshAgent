@@ -1,5 +1,11 @@
 //! 单连接定时与关闭行为回归。
 
+use std::sync::atomic::AtomicU64;
+
+use mesh_protocol::Event;
+use tokio::sync::oneshot;
+
+use super::super::io::{ConnIo, ConnTasks, OutboundRpc, Pending};
 use super::*;
 
 #[test]
@@ -16,16 +22,19 @@ fn normal_idle_wait_does_not_trigger_a_second_heartbeat() {
 #[tokio::test]
 async fn lost_session_discards_writer_backlog_instead_of_draining_it() {
     let (_, incoming) = mpsc::channel(1);
-    let (outgoing, mut queue) = mpsc::channel(2);
+    let (heartbeat_tx, _hb_rx) = mpsc::channel(2);
+    let (outgoing, mut queue) = mpsc::channel::<OutboundRpc>(2);
     let (sent, mut received) = mpsc::channel(2);
     let writer = tokio::spawn(async move {
         while let Some(item) = queue.recv().await {
-            let _ = sent.send(item).await;
+            let _ = sent.send(item.payload).await;
         }
     });
     let io = ConnIo {
         incoming,
+        heartbeat_tx,
         outgoing,
+        sent_hb_seq: Arc::new(AtomicU64::new(0)),
         tasks: Some(ConnTasks {
             reader: tokio::spawn(std::future::pending()),
             writer,
@@ -33,7 +42,14 @@ async fn lost_session_discards_writer_backlog_instead_of_draining_it() {
     };
     let (reply, result) = oneshot::channel();
     let pending = Pending::from([(1, reply)]);
-    assert!(io.outgoing.try_send(vec![1]).is_ok());
+    assert!(
+        io.outgoing
+            .try_send(OutboundRpc {
+                payload: vec![1],
+                deadline: Instant::now() + Duration::from_secs(5),
+            })
+            .is_ok()
+    );
     let end = SessionEnd::Lost("断线".into());
     tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(biased; io.shutdown(&end, pending, "h"), async {
@@ -86,4 +102,97 @@ fn abandoned_attach_releases_its_ticket_but_not_a_newer_attach() {
     slots.release(ticket);
     assert!(slots.take().is_none());
     assert!(slots.offer("h", frame()).is_none());
+}
+
+#[tokio::test]
+async fn writer_skips_expired_rpc_and_prioritizes_heartbeat() {
+    use async_trait::async_trait;
+    use mesh_transport::{Channel, TransportError};
+
+    struct RecordChannel {
+        sent: mpsc::UnboundedSender<Vec<u8>>,
+        block_first: tokio::sync::Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait]
+    impl Channel for RecordChannel {
+        async fn send(&self, payload: Vec<u8>) -> Result<(), TransportError> {
+            let _ = self.sent.send(payload);
+            if let Some(gate) = self.block_first.lock().await.take() {
+                let _ = gate.await;
+            }
+            Ok(())
+        }
+        async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
+            std::future::pending().await
+        }
+        async fn close(&self) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn peer_label(&self) -> String {
+            "test".into()
+        }
+    }
+
+    let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let ch = Box::new(RecordChannel {
+        sent: sent_tx,
+        block_first: tokio::sync::Mutex::new(Some(gate_rx)),
+    });
+    let io = ConnIo::start(ch, Arc::new(FrameSlots::default()), "h".into());
+
+    // 先压入一条慢消息占住 writer，再压入一条已过期 RPC 与一条心跳。
+    io.outgoing
+        .try_send(OutboundRpc {
+            payload: b"first".to_vec(),
+            deadline: Instant::now() + Duration::from_secs(5),
+        })
+        .expect("首帧入队");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
+            .await
+            .expect("等待首帧")
+            .as_deref(),
+        Some(&b"first"[..])
+    );
+
+    io.outgoing
+        .try_send(OutboundRpc {
+            payload: b"expired".to_vec(),
+            deadline: Instant::now() - Duration::from_millis(1),
+        })
+        .expect("过期帧入队");
+    io.outgoing
+        .try_send(OutboundRpc {
+            payload: b"fresh".to_vec(),
+            deadline: Instant::now() + Duration::from_secs(5),
+        })
+        .expect("新鲜帧入队");
+    io.heartbeat_tx
+        .try_send(OutboundHeartbeat {
+            seq: 1,
+            payload: b"hb".to_vec(),
+        })
+        .expect("心跳入队");
+
+    // 放行首帧后：心跳必须先于 fresh 发出，且 expired 必须被彻底跳过。
+    let _ = gate_tx.send(());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
+            .await
+            .expect("心跳应优先")
+            .as_deref(),
+        Some(&b"hb"[..])
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
+            .await
+            .expect("新鲜 RPC 应送达")
+            .as_deref(),
+        Some(&b"fresh"[..])
+    );
+    assert_eq!(io.sent_hb_seq(), 1);
+    io.shutdown(&SessionEnd::Cancelled, Pending::new(), "h")
+        .await;
 }

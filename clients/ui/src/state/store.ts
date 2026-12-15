@@ -104,12 +104,19 @@ export interface HubScopedState {
   lastSeq: number;
 }
 
+export interface ReconnectGrace {
+  via: "lan" | "relay";
+  meta: string;
+}
+
 export interface MeshState extends HubScopedState {
   /** 本 Link 保存的 Hub（按添加顺序）。 */
   hubs: HubEntry[];
   /** 当前所选 Hub；还没有任何 Hub 时为 null。 */
   hubId: string | null;
   connection: HubConnectionState;
+  /** 已连上后的首次闪断宽限快照：短时内隐藏横幅、稳住状态灯与发信按钮并抑制“已重连”提示。 */
+  reconnectGrace: ReconnectGrace | null;
   /** 当前 Hub 的名称（连上后以 Hub 设置为准，断线后仍保留）。 */
   hubName: string;
   /** 同机 Hub 状态（只有能在本机启动 Hub 的平台才有意义）。 */
@@ -186,6 +193,7 @@ export const useMesh = create<MeshState>()(() => ({
   hubs: [],
   hubId: null,
   connection: { state: "disconnected", reason: null },
+  reconnectGrace: null,
   hubName: "Hub",
   localHub: { supported: false, running: false, pairingCode: null },
   localHubBusy: false,

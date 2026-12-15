@@ -273,6 +273,14 @@ impl OutboundWriter {
         self.data_tx.send((frame, None)).await.is_ok()
     }
 
+    pub(super) fn try_send_control(&self, frame: ServerFrame) -> SendState {
+        match self.control_tx.try_send((frame, None)) {
+            Ok(()) => SendState::Sent,
+            Err(mpsc::error::TrySendError::Full(_)) => SendState::Full,
+            Err(mpsc::error::TrySendError::Closed(_)) => SendState::Closed,
+        }
+    }
+
     pub(super) fn try_send_data(&self, frame: ServerFrame) -> SendState {
         match self.data_tx.try_send((frame, None)) {
             Ok(()) => SendState::Sent,
@@ -345,9 +353,12 @@ async fn run_writer(
                 }
                 break;
             }
-            // 心跳与数据轮流让出，防止连续心跳饿死响应与事件帧。
+            // 心跳与数据轮流让出，防止连续心跳饿死响应与事件帧；回填仅在槽仍空时放回，绝不覆盖更新的探活时间戳。
             if prefer_data && let Ok(item) = data_rx.try_recv() {
-                *heartbeat_ack.lock().unwrap_or_else(|e| e.into_inner()) = Some(ts);
+                let mut slot = heartbeat_ack.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.is_none() {
+                    *slot = Some(ts);
+                }
                 prefer_data = false;
                 item
             } else {
@@ -374,7 +385,10 @@ async fn run_writer(
                 },
                 Some(item) = control_rx.recv() => item,
                 _ = notified => continue,
-                Some(item) = data_rx.recv() => item,
+                Some(item) = data_rx.recv() => {
+                    prefer_data = false;
+                    item
+                }
                 changed = frames_rx.changed() => {
                     if changed.is_err() { break; }
                     frames = frames_rx.borrow_and_update().clone();

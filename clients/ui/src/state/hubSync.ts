@@ -130,12 +130,18 @@ export async function probeQuotasSilent(epoch: number, provider?: ProviderKind) 
   }
 }
 
-/** 断线后先让旧连接上尚未返回的身份和列表请求失效。 */
-export function clearLinkIdentity(seq = nextSyncSeq()) {
-  if (!claimSyncSeq("links", seq)) return;
+/** 仅作废链接与 MCP 的同步标记与序号（静默闪断宽限期内保留界面身份展示，重连后仍强制重新校验）。 */
+export function invalidateLinkScopes(seq = nextSyncSeq()): boolean {
+  if (!claimSyncSeq("links", seq)) return false;
   claimSyncSeq("mcps", seq);
   syncedScopes.delete("links");
   syncedScopes.delete("mcps");
+  return true;
+}
+
+/** 断线后先让旧连接上尚未返回的身份和列表请求失效。 */
+export function clearLinkIdentity(seq = nextSyncSeq()) {
+  if (!invalidateLinkScopes(seq)) return;
   useMesh.setState({ currentLink: null, links: [], externalMcps: [] });
 }
 

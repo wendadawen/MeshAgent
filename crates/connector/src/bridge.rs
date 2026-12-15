@@ -270,8 +270,10 @@ where
                 Ok(event) => event,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "桥接事件流滞后，通知前端重载并重推连接快照");
-                    emit(BridgeEventDto::StreamLagged);
                     let Some(pool) = owner.upgrade() else { break };
+                    // 先建立新的广播接收边界再拍快照，杜绝快照前积压的旧 Connected(旧seq) 晚到覆写新快照触发误清空。
+                    input = batch::BridgeInput::new(pool.subscribe());
+                    emit(BridgeEventDto::StreamLagged);
                     let snapshots = pool.snapshot_states();
                     let live_ids: HashSet<&str> = snapshots.iter().map(|(id, _)| id.as_str()).collect();
                     let vanished: Vec<String> = active_hubs

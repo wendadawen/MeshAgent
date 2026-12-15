@@ -14,6 +14,7 @@ import {
   tick,
 } from "../../state/format";
 import { useModels } from "../../state/selectors";
+import { isInteractive } from "../../state/reconnectGrace";
 import { useMesh } from "../../state/store";
 import {
   assistantReplyText,
@@ -76,7 +77,7 @@ export const TurnFooter = memo(function TurnFooter(props: {
       : undefined,
   );
   const canRetryOnline = useMesh((s) =>
-    turn.state === "error" && props.isLast ? s.connection.state === "connected" : true,
+    turn.state === "error" && props.isLast ? isInteractive(s) : true,
   );
   const models = useModels(turn.provider ?? props.sessionProvider ?? storeProvider);
   const modelText = useMemo(

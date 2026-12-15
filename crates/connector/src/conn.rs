@@ -1,5 +1,6 @@
 //! 单条 Hub 长连接：局域网优先、强心跳、退避重连与 `since_seq` 续传。
 
+mod io;
 pub(crate) mod pair;
 mod routes;
 mod session;
@@ -24,6 +25,8 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const MIN_HEALTHY_DURATION: Duration = Duration::from_secs(10);
 /// 拨号/握手阶段响应切网唤醒的最小重拨间隔，防止短时间网络抖动导致重拨活锁。
 pub(crate) const REWAKE_DEBOUNCE: Duration = Duration::from_millis(400);
+/// 连续切网唤醒最多允许打断拨号/握手的次数，超限后放行当前拨号跑完，防止高频切网活锁。
+pub(crate) const MAX_CONSECUTIVE_REWAKES: u8 = 2;
 
 /// 客户端运行形态预设：将桌面端与移动端的心跳/超时策略收敛为单一抽象，避免向外暴露零散时序参数。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -56,8 +59,8 @@ impl ConnTiming {
             ConnectionProfile::Desktop => Self::default(),
             ConnectionProfile::Mobile => Self {
                 heartbeat_interval: Duration::from_secs(12),
-                heartbeat_timeout: Duration::from_secs(18),
-                probe_timeout: Duration::from_secs(8),
+                heartbeat_timeout: Duration::from_secs(15),
+                probe_timeout: Duration::from_secs(5),
                 ..Self::default()
             },
         }
@@ -69,7 +72,7 @@ impl Default for ConnTiming {
         Self {
             heartbeat_interval: HEARTBEAT_INTERVAL,
             heartbeat_timeout: HEARTBEAT_INTERVAL,
-            probe_timeout: Duration::from_secs(5),
+            probe_timeout: Duration::from_secs(4),
             request_timeout: REQUEST_TIMEOUT,
             handshake_timeout: Duration::from_secs(10),
             connect_wait: Duration::from_secs(14),
@@ -81,10 +84,11 @@ impl Default for ConnTiming {
     }
 }
 
-/// 等待中的 RPC 只允许发给接单时的连接。
+/// 等待中的 RPC 只允许发给接单时的连接，且携带绝对截止时间防队列阻塞后幽灵写出。
 pub(crate) struct PendingRpc {
     pub session_epoch: u64,
     pub command: Command,
+    pub deadline: Instant,
     pub reply_tx: oneshot::Sender<Result<Reply, ConnectorError>>,
 }
 
@@ -120,6 +124,8 @@ struct ConnMachine {
     wake_rx: watch::Receiver<u64>,
     /// 最近一次在拨号/握手期因切网唤醒中止旧链路的时间戳，用于防抖合并短时间风暴。
     last_rewake: Option<Instant>,
+    /// 本轮重连内已连续通过 `Rewake` 中断拨号/握手的次数，防止高频切网永远无法完成握手。
+    consecutive_rewakes: u8,
     /// 已确认的最大事件序号。首次握手前为 0，且 `synced == false`。
     last_seq: u64,
     /// 是否已经完成过一次 Welcome 或收到过事件。未同步时 Hello 不带 `since_seq`。
@@ -148,6 +154,7 @@ pub(crate) fn spawn_conn(
             cancel_rx,
             wake_rx,
             last_rewake: None,
+            consecutive_rewakes: 0,
             last_seq,
             synced,
             attempt: 0,
@@ -173,10 +180,12 @@ impl ConnMachine {
                 SessionEnd::Rewake => {
                     tracing::debug!(
                         hub = %self.args.config.hub_id,
+                        consecutive_rewakes = self.consecutive_rewakes + 1,
                         "拨号或握手期间收到切网唤醒，立即中止旧链路并重新拨号"
                     );
                     self.fail_queued();
                     self.last_rewake = Some(Instant::now());
+                    self.consecutive_rewakes = self.consecutive_rewakes.saturating_add(1);
                 }
                 SessionEnd::Rejected(error) => {
                     tracing::debug!(hub = %self.args.config.hub_id, %error, "Hub 拒绝连接，停止重连");
@@ -187,6 +196,7 @@ impl ConnMachine {
                     tracing::debug!(hub = %self.args.config.hub_id, %message, "连接中断，准备重连");
                     // 断线瞬间立即清空待发队列，杜绝旧连接周期的写指令跨越重连幽灵执行。
                     self.fail_queued();
+                    self.consecutive_rewakes = 0;
                     self.attempt = self.attempt.saturating_add(1);
                     self.publish(ConnectionState::Reconnecting {
                         attempt: self.attempt,
@@ -293,5 +303,23 @@ fn grow_backoff(current: Duration, max: Duration) -> Duration {
     match current.checked_mul(2) {
         Some(next) => next.min(max),
         None => max,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_and_desktop_profiles_use_fast_probe_and_balanced_heartbeats() {
+        let mobile = ConnTiming::for_profile(ConnectionProfile::Mobile);
+        assert_eq!(mobile.heartbeat_interval, Duration::from_secs(12));
+        assert_eq!(mobile.heartbeat_timeout, Duration::from_secs(15));
+        assert_eq!(mobile.probe_timeout, Duration::from_secs(5));
+
+        let desktop = ConnTiming::for_profile(ConnectionProfile::Desktop);
+        assert_eq!(desktop.heartbeat_interval, Duration::from_secs(15));
+        assert_eq!(desktop.heartbeat_timeout, Duration::from_secs(15));
+        assert_eq!(desktop.probe_timeout, Duration::from_secs(4));
     }
 }

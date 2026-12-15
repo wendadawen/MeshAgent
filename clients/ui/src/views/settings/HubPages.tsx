@@ -17,6 +17,7 @@ import { useCompositionGuard } from "../../components/keys";
 import * as conn from "../../state/connection";
 import { relAgo } from "../../state/format";
 import * as hubActions from "../../state/hubActions";
+import { isInteractive } from "../../state/reconnectGrace";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
@@ -193,6 +194,7 @@ export function LinksPage() {
   const links = useMesh((s) => s.links);
   const currentLink = useMesh((s) => s.currentLink);
   const online = useMesh((s) => s.connection.state === "connected");
+  const interactive = useMesh(isInteractive);
   const [pair, setPair] = useState<{ code: string; expiresAt: number } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const busyKeyRef = useRef<string | null>(null);
@@ -220,7 +222,7 @@ export function LinksPage() {
     setPair(null);
     setBusyKey(null);
     disarm();
-  }, [hubId, online, disarm]);
+  }, [hubId, interactive, disarm]);
 
   // 仅在列表尚未同步或刚从离线恢复时补拉，避免直达已同步的 LinksPage 重复发送 list_links。
   useEffect(() => {

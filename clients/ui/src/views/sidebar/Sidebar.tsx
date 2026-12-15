@@ -6,6 +6,7 @@ import { IconButton, Segmented, StatusDot } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { archive, openNewChat, selectSession } from "../../state/actions";
 import { capabilities } from "../../state/connection";
+import { isInteractive } from "../../state/reconnectGrace";
 import { sessionGroups } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { openDialog, openSettings } from "../../state/ui";
@@ -63,7 +64,7 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
   }, [sessions]);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
   const settingsOpen = useMesh((s) => s.mode === "settings");
-  const online = useMesh((s) => s.connection.state === "connected");
+  const online = useMesh(isInteractive);
   const canScan = capabilities().canScanQr;
 
   return (

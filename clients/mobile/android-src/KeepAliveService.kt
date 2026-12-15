@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -19,7 +21,9 @@ import android.webkit.WebView
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import java.io.File
 import java.lang.ref.WeakReference
+import java.util.concurrent.Executors
 
 /**
  * Android 前台保活服务：切到后台或息屏时维持 Hub 长连接，确保 Agent 审批与完工通知及时送达。
@@ -37,32 +41,63 @@ class KeepAliveService : Service() {
         private const val DEFAULT_TITLE = "MeshAgent"
         private const val DEFAULT_TEXT = "已保持后台连接"
         private const val NETWORK_DEBOUNCE_MS = 350L
+        private const val NET_WAKE_SOCK_NAME = "net-wake.sock"
 
         private val mainHandler = Handler(Looper.getMainLooper())
+        private val networkWakeExecutor = Executors.newSingleThreadExecutor()
         @Volatile private var stateGeneration = 0L
         @Volatile private var desiredRunning = false
         @Volatile private var running = false
         @Volatile private var activeInstance: KeepAliveService? = null
+        @Volatile private var appContext: Context? = null
         @Volatile private var latestTitle = DEFAULT_TITLE
         @Volatile private var latestText = DEFAULT_TEXT
         @Volatile private var attachedWebView: WeakReference<WebView>? = null
-        private val pendingNetworkResume = Runnable { dispatchHostResumeOnMain() }
+        private val pendingNetworkResume = Runnable {
+            signalNativeNetworkWake()
+            dispatchHostResumeOnMain()
+        }
+
+        fun rememberAppContext(context: Context) {
+            appContext = context.applicationContext
+        }
 
         fun bindWebView(webView: WebView) {
+            appContext = webView.context.applicationContext
             attachedWebView = WeakReference(webView)
         }
 
         fun unbindWebView(webView: WebView) {
             if (attachedWebView?.get() === webView) {
                 attachedWebView = null
-                mainHandler.removeCallbacks(pendingNetworkResume)
             }
         }
 
-        /** 网络切换去抖唤醒：合并 Wi-Fi/5G 切换瞬间的连发回调，向 WebView 派发一次 `mesh-host-resume`。 */
-        fun notifyNetworkChanged() {
+        /** 网络切换去抖唤醒：先经私有 Unix 域套接字直达 Rust 连接池（不受后台 WebView 冻结影响），再通知前台 WebView。 */
+        fun notifyNetworkChanged(context: Context? = null) {
+            if (context != null) appContext = context.applicationContext
             mainHandler.removeCallbacks(pendingNetworkResume)
             mainHandler.postDelayed(pendingNetworkResume, NETWORK_DEBOUNCE_MS)
+        }
+
+        private fun signalNativeNetworkWake() {
+            val ctx = appContext ?: return
+            networkWakeExecutor.execute {
+                val sockFile = File(ctx.filesDir, NET_WAKE_SOCK_NAME)
+                if (!sockFile.exists()) return@execute
+                try {
+                    LocalSocket(LocalSocket.SOCKET_STREAM).use { sock ->
+                        sock.connect(
+                            LocalSocketAddress(
+                                sockFile.absolutePath,
+                                LocalSocketAddress.Namespace.FILESYSTEM,
+                            ),
+                        )
+                    }
+                } catch (_: Exception) {
+                    // 进程尚未初始化监听套接字或正退出时安全忽略
+                }
+            }
         }
 
         private fun dispatchHostResumeOnMain() {
@@ -335,6 +370,7 @@ internal object DefaultNetworkMonitor {
     fun acquire(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
         val ctx = context.applicationContext
+        KeepAliveService.rememberAppContext(ctx)
         val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         synchronized(lock) {
             refCount += 1
@@ -384,7 +420,7 @@ internal object DefaultNetworkMonitor {
                     if (callback !== this || lastNetworkHandle == network.networkHandle) return
                     lastNetworkHandle = network.networkHandle
                     lastTransportMask = 0
-                    KeepAliveService.notifyNetworkChanged()
+                    KeepAliveService.notifyNetworkChanged(appCtx)
                 }
             }
 
@@ -393,7 +429,7 @@ internal object DefaultNetworkMonitor {
                     if (callback !== this || lastNetworkHandle != network.networkHandle) return
                     lastNetworkHandle = null
                     lastTransportMask = 0
-                    KeepAliveService.notifyNetworkChanged()
+                    KeepAliveService.notifyNetworkChanged(appCtx)
                 }
             }
 
@@ -406,7 +442,7 @@ internal object DefaultNetworkMonitor {
                     if (callback !== this || lastNetworkHandle != network.networkHandle) return
                     val mask = transportMask(networkCapabilities)
                     if (mask == 0 || mask == lastTransportMask) return
-                    if (lastTransportMask != 0) KeepAliveService.notifyNetworkChanged()
+                    if (lastTransportMask != 0) KeepAliveService.notifyNetworkChanged(appCtx)
                     lastTransportMask = mask
                 }
             }

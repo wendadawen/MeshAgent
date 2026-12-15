@@ -327,9 +327,9 @@ async fn run_loop(
                                 ErrorCode::Unsupported,
                                 err.to_string(),
                             ));
-                            if !matches!(
-                                writer.try_send_data(ServerFrame::Response { id, result }),
-                                SendState::Closed
+                            if matches!(
+                                writer.try_send_control(ServerFrame::Response { id, result }),
+                                SendState::Sent
                             ) {
                                 continue;
                             }
@@ -433,10 +433,10 @@ fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
                     ErrorCode::RateLimited,
                     "在途并发请求过多，请稍后重试",
                 ));
-                return !matches!(
+                return matches!(
                     conn.writer
-                        .try_send_data(ServerFrame::Response { id, result }),
-                    SendState::Closed
+                        .try_send_control(ServerFrame::Response { id, result }),
+                    SendState::Sent
                 );
             };
             let writer = conn.writer.clone();

@@ -137,6 +137,10 @@ test("Android 原生保活、剪贴板与恢复安装源码满足关键不变量
   assert.match(keepAlive, /TRANSPORT_CELLULAR/);
   assert.match(keepAlive, /removeCallbacks\(pendingNetworkResume\)/);
   assert.match(keepAlive, /postDelayed\(pendingNetworkResume/);
+  assert.match(keepAlive, /NET_WAKE_SOCK_NAME = "net-wake\.sock"/);
+  assert.match(keepAlive, /signalNativeNetworkWake\(\)/);
+  assert.match(keepAlive, /LocalSocket\(LocalSocket\.SOCKET_STREAM\)/);
+  assert.match(keepAlive, /LocalSocketAddress\.Namespace\.FILESYSTEM/);
   assert.match(keepAlive, /mesh-host-resume/);
   assert.match(keepAlive, /WeakReference<WebView>/);
   assert.match(keepAlive, /internal object DefaultNetworkMonitor/);
