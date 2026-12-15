@@ -193,30 +193,63 @@ function checkRustHygiene() {
   }
 }
 
-// 5. 校验全仓各包与原生壳版本号严格一致，防止发布版本漂移引发“本机 Hub 无限重启换新”循环
-function checkVersionConsistency() {
-  const readTomlVer = (p) =>
-    fs.readFileSync(path.join(ROOT, p), "utf8").match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1];
-  const hasWorkspaceVer = (p) =>
-    /^\s*version\.workspace\s*=\s*true\b/m.test(fs.readFileSync(path.join(ROOT, p), "utf8"));
-  const readJsonVer = (p) => JSON.parse(fs.readFileSync(path.join(ROOT, p), "utf8")).version;
-  const base = readTomlVer("Cargo.toml");
-  for (const member of ["clients/desktop/src-tauri/Cargo.toml", "clients/mobile/src-tauri/Cargo.toml"]) {
-    if (!hasWorkspaceVer(member)) {
-      fail("version-sync", `${member} 必须使用 version.workspace = true 继承根 Cargo.toml 版本`);
+// 5. 校验全仓版本号与共享安全配置单一真源（唯一版本号位于根 Cargo.toml，禁止子配置重复手写）
+function checkSingleSourceConfigs() {
+  const rootCargo = fs.readFileSync(path.join(ROOT, "Cargo.toml"), "utf8");
+  const base = rootCargo.match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1];
+  if (!base || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(base)) {
+    fail("version-sync", `根 Cargo.toml 缺少合法的 [workspace.package].version（当前: ${base ?? "缺失"}）`);
+  }
+  const memberManifests = [
+    "crates/protocol/Cargo.toml",
+    "crates/transport/Cargo.toml",
+    "crates/transport/wss-relay/Cargo.toml",
+    "crates/execution/Cargo.toml",
+    "crates/providers/Cargo.toml",
+    "crates/server/Cargo.toml",
+    "crates/connector/Cargo.toml",
+    "crates/updater/Cargo.toml",
+    "tests/e2e/Cargo.toml",
+    "clients/desktop/src-tauri/Cargo.toml",
+    "clients/mobile/src-tauri/Cargo.toml",
+  ];
+  for (const manifest of memberManifests) {
+    const text = fs.readFileSync(path.join(ROOT, manifest), "utf8");
+    if (!/^\s*version\.workspace\s*=\s*true\b/m.test(text)) {
+      fail("version-sync", `${manifest} 必须使用 version.workspace = true 继承根 Cargo.toml 版本`);
+    }
+    if (/^\s*version\s*=\s*"/m.test(text)) {
+      fail("version-sync", `${manifest} 禁止重复手写硬编码 version 字段`);
     }
   }
-  const targets = [
-    ["clients/desktop/src-tauri/tauri.conf.json", readJsonVer("clients/desktop/src-tauri/tauri.conf.json")],
-    ["clients/desktop/package.json", readJsonVer("clients/desktop/package.json")],
-    ["clients/mobile/src-tauri/tauri.conf.json", readJsonVer("clients/mobile/src-tauri/tauri.conf.json")],
-    ["clients/mobile/package.json", readJsonVer("clients/mobile/package.json")],
-    ["clients/ui/package.json", readJsonVer("clients/ui/package.json")],
+  const noDuplicateVersionFiles = [
+    "clients/desktop/src-tauri/tauri.conf.json",
+    "clients/mobile/src-tauri/tauri.conf.json",
+    "clients/desktop/package.json",
+    "clients/mobile/package.json",
+    "clients/ui/package.json",
   ];
-  for (const [file, ver] of targets) {
-    if (!base || !ver || ver !== base) {
-      fail("version-sync", `${file} 版本号为 ${ver ?? "缺失"}，与根 Cargo.toml (${base}) 不一致`);
+  for (const file of noDuplicateVersionFiles) {
+    const json = JSON.parse(fs.readFileSync(path.join(ROOT, file), "utf8"));
+    if (Object.prototype.hasOwnProperty.call(json, "version")) {
+      fail("version-sync", `${file} 禁止重复声明 version 字段，请统一由根 Cargo.toml 继承`);
     }
+  }
+  // 校验双端 CSP 与更新公钥不漂移
+  const desktopTauri = JSON.parse(
+    fs.readFileSync(path.join(ROOT, "clients/desktop/src-tauri/tauri.conf.json"), "utf8"),
+  );
+  const mobileTauri = JSON.parse(
+    fs.readFileSync(path.join(ROOT, "clients/mobile/src-tauri/tauri.conf.json"), "utf8"),
+  );
+  if (desktopTauri.app?.security?.csp !== mobileTauri.app?.security?.csp) {
+    fail("config-sync", "桌面端与移动端 tauri.conf.json 的 app.security.csp 不一致");
+  }
+  const updaterLib = fs.readFileSync(path.join(ROOT, "crates/updater/src/lib.rs"), "utf8");
+  const embeddedKey = updaterLib.match(/EMBEDDED_PUBKEY:\s*&str\s*=\s*"([^"]+)"/)?.[1];
+  const desktopKey = desktopTauri.plugins?.updater?.pubkey;
+  if (!embeddedKey || embeddedKey !== desktopKey) {
+    fail("config-sync", "crates/updater EMBEDDED_PUBKEY 与桌面端 tauri.conf.json 更新公钥不一致");
   }
 }
 
@@ -286,7 +319,7 @@ checkFileSizes();
 checkRustHygiene();
 checkFrontendRules(ROOT, walkFiles, rel, fail);
 checkTauriCommandContract(ROOT, fail);
-checkVersionConsistency();
+checkSingleSourceConfigs();
 checkKatexAbiConsistency();
 checkTestHygiene();
 

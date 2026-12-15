@@ -53,9 +53,8 @@ jobs:
           FORCE_RELAY: ${{ inputs.force_relay }}
           FORCE_ANDROID: ${{ inputs.force_android }}
         run: |
-          version=$(node -p "require('./clients/desktop/src-tauri/tauri.conf.json').version")
-          mobile_ver=$(node -p "require('./clients/mobile/package.json').version")
-          test "$version" = "$mobile_ver" || { echo "桌面端版本 v${version} 与移动端 v${mobile_ver} 不一致"; exit 1; }
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          test -n "$version" || { echo "无法从根 Cargo.toml 读取版本号"; exit 1; }
 
           if [ "$REF_TYPE" = "tag" ]; then
             tag="$REF_NAME"
@@ -246,11 +245,11 @@ jobs:
           org.gradle.internal.repository.initial.backoff=2000
           org.gradle.workers.max=4
           EOF
-          npm --prefix clients/mobile run android:init -- --ci
+          npm --prefix clients/mobile run android:init -- --ci --config "{\"version\":\"$VERSION\"}"
           node clients/mobile/scripts/patch-android-manifest.mjs
           npm --prefix clients/mobile run android:icons
           for attempt in 1 2; do
-            if npm --prefix clients/mobile run android:build -- --target aarch64; then
+            if npm --prefix clients/mobile run android:build -- --target aarch64 --config "{\"version\":\"$VERSION\"}"; then
               break
             fi
             [ "$attempt" -eq 2 ] && exit 1

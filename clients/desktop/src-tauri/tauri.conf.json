@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "MeshAgent",
-  "version": "0.7.10",
   "identifier": "dev.meshagent.desktop",
   "build": {
     "beforeDevCommand": "npm --prefix ../ui run dev",

@@ -9,6 +9,7 @@ TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),$(ROOT_DIR)/target)
 BUNDLE_BIN := $(TARGET_DIR)/bundle-bin/mesh-server
 
 HOST = $(shell rustc --print host-tuple)
+VERSION = $(shell sed -n 's/^version = "\([^"]*\)"/\1/p' "$(ROOT_DIR)/Cargo.toml" | head -n 1)
 GC_DAYS ?= 7
 
 # 本机若安装了 sccache，则在正式 Release 编译（CARGO_INCREMENTAL=0）时自动复用跨目录/跨清理缓存
@@ -57,7 +58,7 @@ build:
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
 	mkdir -p "$(TARGET_DIR)/bundle-bin"
 	cp "$(TARGET_DIR)/release/mesh-server" "$(BUNDLE_BIN)-$(HOST)"
-	$(RELEASE_CARGO_ENV) npm --prefix clients/desktop run build -- --bundles app --config '{"build":{"beforeBuildCommand":""},"bundle":{"externalBin":["$(BUNDLE_BIN)"]}}'
+	$(RELEASE_CARGO_ENV) npm --prefix clients/desktop run build -- --bundles app --config '{"version":"$(VERSION)","build":{"beforeBuildCommand":""},"bundle":{"externalBin":["$(BUNDLE_BIN)"]}}'
 	$(VERIFY_APP)
 	@echo "打包完成：$(TARGET_DIR)/release/bundle/macos/MeshAgent.app"
 
@@ -70,10 +71,10 @@ release:
 	mkdir -p "$(TARGET_DIR)/bundle-bin"
 	cp "$(TARGET_DIR)/release/mesh-server" "$(BUNDLE_BIN)-$(HOST)"
 	@set -e; if [ -n "$$TAURI_SIGNING_PRIVATE_KEY" ]; then \
-		$(RELEASE_CARGO_ENV) TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" npm --prefix clients/desktop run build -- --ci --config '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":true,"externalBin":["$(BUNDLE_BIN)"]}}'; \
+		$(RELEASE_CARGO_ENV) TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" npm --prefix clients/desktop run build -- --ci --config '{"version":"$(VERSION)","build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":true,"externalBin":["$(BUNDLE_BIN)"]}}'; \
 	else \
 		echo "提示：未设置 TAURI_SIGNING_PRIVATE_KEY，本次不生成自动更新签名"; \
-		$(RELEASE_CARGO_ENV) npm --prefix clients/desktop run build -- --config '{"build":{"beforeBuildCommand":""},"bundle":{"externalBin":["$(BUNDLE_BIN)"]}}'; \
+		$(RELEASE_CARGO_ENV) npm --prefix clients/desktop run build -- --config '{"version":"$(VERSION)","build":{"beforeBuildCommand":""},"bundle":{"externalBin":["$(BUNDLE_BIN)"]}}'; \
 	fi
 	$(VERIFY_APP)
 	@echo "发版产物目录：$(TARGET_DIR)/release/bundle/"
@@ -81,7 +82,8 @@ release:
 # 一键发版：先全量验收并校验工作区干净与版本号一致，再打标推送触发云端全平台发版与自动验货
 ship:
 	@set -e; \
-		ver="$$(node -p "require('./clients/desktop/src-tauri/tauri.conf.json').version")"; \
+		ver="$(VERSION)"; \
+		test -n "$$ver" || { echo "错误：无法从根 Cargo.toml 读取版本号" >&2; exit 1; }; \
 		tag="$${TAG:-v$$ver}"; \
 		test "$$tag" = "v$$ver" || { echo "错误：TAG=$$tag 与当前版本 v$$ver 不一致" >&2; exit 1; }; \
 		test -z "$$(git status --porcelain)" || { echo "错误：工作区有未提交改动，请先提交再发版" >&2; exit 1; }; \
