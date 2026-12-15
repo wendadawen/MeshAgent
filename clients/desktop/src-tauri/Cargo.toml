@@ -3,7 +3,7 @@
 
 [package]
 name = "mesh-desktop"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2024"
 license = "PolyForm-Noncommercial-1.0.0"
 
