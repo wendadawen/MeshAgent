@@ -116,7 +116,9 @@ fi
 install_binary() {
   if [ -n "$LOCAL_BIN" ]; then
     test -x "$LOCAL_BIN" || { echo "找不到可执行文件: $LOCAL_BIN" >&2; exit 1; }
-    install -m 0755 "$LOCAL_BIN" /usr/local/bin/mesh-wss-relay
+    [ -f /usr/local/bin/mesh-wss-relay ] && cp -p /usr/local/bin/mesh-wss-relay /usr/local/bin/mesh-wss-relay.prev
+    install -m 0755 "$LOCAL_BIN" /usr/local/bin/mesh-wss-relay.new
+    mv -f /usr/local/bin/mesh-wss-relay.new /usr/local/bin/mesh-wss-relay
     return
   fi
 
@@ -148,7 +150,9 @@ install_binary() {
   fi
   (cd "$TMP_DIR" && printf '%s  %s\n' "$expected_sha" "$tarball" | sha256sum -c -)
   tar --no-same-owner -xzf "${TMP_DIR}/${tarball}" -C "$TMP_DIR" mesh-wss-relay
-  install -m 0755 "${TMP_DIR}/mesh-wss-relay" /usr/local/bin/mesh-wss-relay
+  [ -f /usr/local/bin/mesh-wss-relay ] && cp -p /usr/local/bin/mesh-wss-relay /usr/local/bin/mesh-wss-relay.prev
+  install -m 0755 "${TMP_DIR}/mesh-wss-relay" /usr/local/bin/mesh-wss-relay.new
+  mv -f /usr/local/bin/mesh-wss-relay.new /usr/local/bin/mesh-wss-relay
 }
 
 setup_systemd() {
@@ -250,6 +254,23 @@ EOF
   systemctl daemon-reload
   systemctl enable mesh-wss-relay.service
   systemctl restart mesh-wss-relay.service
+
+  local ok="false"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if curl -fsS --max-time 2 "http://127.0.0.1:${RELAY_PORT}/health" 2>/dev/null | grep -qx "ok"; then
+      ok="true"
+      break
+    fi
+    sleep 0.3
+  done
+  if [ "$ok" != "true" ]; then
+    echo "错误：新版本中继健康检查失败，自动回滚至上一版本！" >&2
+    if [ -f /usr/local/bin/mesh-wss-relay.prev ]; then
+      mv -f /usr/local/bin/mesh-wss-relay.prev /usr/local/bin/mesh-wss-relay
+      systemctl restart mesh-wss-relay.service || true
+    fi
+    exit 1
+  fi
 }
 
 setup_caddy() {
