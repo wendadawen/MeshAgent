@@ -13,9 +13,10 @@ import {
   startLocalHub,
   updateHubNetwork,
 } from "./connection";
-import { alertError, fail, reportError, unexpected } from "./errors";
+import { alertError, fail, reportError } from "./errors";
 import { normalizeRelayUrl } from "./format";
 import { applyHubSettingsReply, claimSyncSeq, probeQuotas, nextSyncSeq } from "./hubSync";
+import { expectReply, runEpoch } from "./rpc";
 import { useMesh } from "./store";
 import type { PendingItem } from "./types";
 
@@ -26,21 +27,6 @@ async function runSafe(task: () => Promise<unknown>) {
     await task();
   } catch (err) {
     reportError(err);
-  }
-}
-
-async function runEpoch<T>(
-  task: (epoch: number) => Promise<T>,
-  fallback: T,
-  onError?: (err: unknown, epoch: number) => void,
-): Promise<T> {
-  const epoch = currentHubEpoch();
-  try {
-    return await task(epoch);
-  } catch (err) {
-    if (onError) onError(err, epoch);
-    else if (isHubEpoch(epoch)) reportError(err);
-    return fallback;
   }
 }
 
@@ -205,9 +191,8 @@ function editSettings(
         const { hubId, idleMinutes } = useMesh.getState();
         if (!hubId || idleMinutes === null || !isConnected()) return false;
         const seq = nextSyncSeq();
-        const reply = await invoke({ type: "get_hub_settings" });
+        const reply = expectReply(await invoke({ type: "get_hub_settings" }), "hub_settings");
         if (!isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return false;
-        if (reply.type !== "hub_settings") throw unexpected(reply);
         applyHubSettingsReply(hubId, reply, false, seq);
         if (!isHubEpoch(epoch)) return false;
         return submitHubSettings(build(useMesh.getState()));
@@ -326,8 +311,7 @@ export async function refreshProcesses() {
 
 async function toggleSessionProcess(type: "wake_session" | "sleep_session", sessionId: string) {
   await runEpoch(async (epoch) => {
-    const reply = await invoke({ type, session_id: sessionId });
-    if (reply.type !== "session") throw unexpected(reply);
+    expectReply(await invoke({ type, session_id: sessionId }), "session");
     if (isHubEpoch(epoch)) await refreshProcesses();
   }, undefined);
 }
@@ -342,8 +326,7 @@ export const sleepSession = (sessionId: string) => toggleSessionProcess("sleep_s
 export async function createPairingCode(): Promise<{ code: string; expiresAt: number } | null> {
   if (!isConnected()) return null;
   return runEpoch(async (epoch) => {
-    const reply = await invoke({ type: "create_pairing_code" });
-    if (reply.type !== "pairing_code") throw unexpected(reply);
+    const reply = expectReply(await invoke({ type: "create_pairing_code" }), "pairing_code");
     return isHubEpoch(epoch) ? { code: reply.code, expiresAt: reply.expires_at * 1000 } : null;
   }, null);
 }
@@ -362,9 +345,7 @@ export async function revokeLink(linkId: string): Promise<boolean> {
 export type DirListing = Extract<Reply, { type: "dirs" }>;
 
 export async function listDirs(path: string | null): Promise<DirListing> {
-  const reply = await invoke({ type: "list_dirs", path });
-  if (reply.type !== "dirs") throw unexpected(reply);
-  return reply;
+  return expectReply(await invoke({ type: "list_dirs", path }), "dirs");
 }
 
 /** 一次获取所有待决请求，包含不在本地缓存里的异步问题。 */
@@ -421,8 +402,7 @@ async function mutateExternalMcps(
   if (!isConnected()) return false;
   const seq = nextSyncSeq();
   return runEpoch(async (epoch) => {
-    const reply = await invoke(cmd);
-    if (reply.type !== "external_mcps") throw unexpected(reply);
+    const reply = expectReply(await invoke(cmd), "external_mcps");
     if (!isHubEpoch(epoch)) return false;
     if (claimSyncSeq("mcps", seq)) useMesh.setState({ externalMcps: reply.servers });
     return true;

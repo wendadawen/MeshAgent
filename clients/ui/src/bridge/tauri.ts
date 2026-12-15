@@ -127,6 +127,24 @@ export function createTauriBridge(): ClientBridge {
   };
   void reconcileKeepAlive();
 
+  const dropHubKeepAlive = async (
+    hubId: string,
+    rpc: () => Promise<unknown>,
+    clearOp: boolean,
+  ): Promise<void> => {
+    const op = bumpHubOp(hubId);
+    bumpHubStateRev(hubId);
+    keepAlive.removeHub(hubId);
+    try {
+      await rpc();
+    } finally {
+      if (hubOps.get(hubId) === op) {
+        if (keepAlive.hasHub(hubId)) keepAlive.removeHub(hubId);
+        if (clearOp) hubOps.delete(hubId);
+      }
+    }
+  };
+
   return {
     capabilities: {
       platform,
@@ -143,19 +161,8 @@ export function createTauriBridge(): ClientBridge {
       const deviceName = getAndroidDeviceModel();
       return invoke<HubEntry>("mesh_pair_hub", deviceName ? { code, deviceName } : { code });
     },
-    async removeHub(hubId: string): Promise<void> {
-      const op = bumpHubOp(hubId);
-      bumpHubStateRev(hubId);
-      keepAlive.removeHub(hubId);
-      try {
-        await invoke("mesh_remove_hub", { hubId });
-      } finally {
-        if (hubOps.get(hubId) === op) {
-          if (keepAlive.hasHub(hubId)) keepAlive.removeHub(hubId);
-          hubOps.delete(hubId);
-        }
-      }
-    },
+    removeHub: (hubId: string) =>
+      dropHubKeepAlive(hubId, () => invoke("mesh_remove_hub", { hubId }), true),
     updateHubNetwork: (hubId, patch: HubNetworkPatch) =>
       invoke<HubEntry>("mesh_update_hub_network", { hubId, patch }),
     async connect(hubId: string): Promise<void> {
@@ -165,18 +172,8 @@ export function createTauriBridge(): ClientBridge {
       if (hubOps.get(hubId) !== op) return;
       await invoke("mesh_connect", { hubId });
     },
-    async disconnect(hubId: string): Promise<void> {
-      const op = bumpHubOp(hubId);
-      bumpHubStateRev(hubId);
-      keepAlive.removeHub(hubId);
-      try {
-        await invoke("mesh_disconnect", { hubId });
-      } finally {
-        if (hubOps.get(hubId) === op && keepAlive.hasHub(hubId)) {
-          keepAlive.removeHub(hubId);
-        }
-      }
-    },
+    disconnect: (hubId: string) =>
+      dropHubKeepAlive(hubId, () => invoke("mesh_disconnect", { hubId }), false),
     async getHubState(hubId: string): Promise<HubConnectionState> {
       const rev = hubStateRevs.get(hubId) ?? 0;
       const state = await invoke<HubConnectionState>("mesh_hub_state", { hubId });

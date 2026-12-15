@@ -4,6 +4,7 @@ import type { EventEnvelope } from "../protocol";
 import { applyCollabTurnUpdated, commitCollabSnapshot } from "./collaboration";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { errorText, reportError, toError, unexpected } from "./errors";
+import { expectReply } from "./rpc";
 import { loadingBuffers, resumeVisibleTimeline, useMesh, type LoadingBuffer } from "./store";
 import { touchTimeline, trackPage, pruneTimelines } from "./timelineCache";
 import {
@@ -53,7 +54,7 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
   if (s0.sessionLoadErrors[sessionId]) clearSessionLoadError(sessionId);
   let shouldRetryStale = false;
   try {
-    const detail = await invoke({
+    const reply = await invoke({
       type: "get_session",
       session_id: sessionId,
       before_seq: null,
@@ -67,7 +68,7 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
         setSessionLoadError(sessionId, "会话状态已变更，请重试加载");
       }
     } else {
-      if (detail.type !== "session_detail") throw unexpected(detail);
+      const detail = expectReply(reply, "session_detail");
       const base = seedSessionStats(foldEvents(detail.events, EMPTY_TIMELINE), detail.stats);
       const detailSeq = Math.max(base.lastSeq, detail.stats?.as_of_seq ?? 0);
       const reconciled = reconcilePending(base, detail.pending_approvals, detail.pending_questions);

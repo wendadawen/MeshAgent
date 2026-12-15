@@ -4,7 +4,8 @@ import type { SaveFileInput } from "../bridge/interface";
 import type { FileChunk } from "../protocol";
 import { base64ToBytes, isCanonicalBase64 } from "./bytes";
 import { currentHubEpoch, invoke, isHubEpoch, saveNativeFile } from "./connection";
-import { errorLine, fail, reportError, unexpected } from "./errors";
+import { errorLine, fail, reportError } from "./errors";
+import { expectReply } from "./rpc";
 import { dismissToast, toast, useMesh } from "./store";
 
 const BASE64_CHUNK_CHARS = 512 * 1024;
@@ -84,13 +85,8 @@ function waitForChunk(
       offset,
       revision,
     })
-      .then((reply) => {
-        if (reply.type !== "file_chunk") {
-          finish(() => reject(unexpected(reply)));
-          return;
-        }
-        finish(() => resolve(reply));
-      })
+      .then((reply) => expectReply(reply, "file_chunk"))
+      .then((chunk) => finish(() => resolve(chunk)))
       .catch((err: unknown) => finish(() => reject(err)));
   });
 }

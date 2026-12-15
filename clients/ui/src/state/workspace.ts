@@ -3,6 +3,7 @@
 import type {
   BgTaskInfo,
   CdpTargetInfo,
+  Command,
   FileContent,
   FileEntry,
   FileSearchMatch,
@@ -10,13 +11,14 @@ import type {
   GitCommitDetail,
   GitCommitInfo,
   GitStatusFile,
+  Reply,
   SessionProcessEntry,
   WebBrowserInfo,
   WebCdpInputEvent,
   WebCdpNavAction,
 } from "../protocol";
 import { invoke } from "./connection";
-import { unexpected } from "./errors";
+import { expectReply } from "./rpc";
 export { onWorkspaceEvent } from "./workspaceEvents";
 
 export interface GitGraphResult {
@@ -26,19 +28,33 @@ export interface GitGraphResult {
   commits: GitCommitInfo[];
 }
 
+async function call<T extends Reply["type"]>(
+  command: Command,
+  expected: T,
+): Promise<Extract<Reply, { type: T }>> {
+  return expectReply(await invoke(command), expected);
+}
+
+async function callOk(command: Command): Promise<void> {
+  await call(command, "ok");
+}
+
 export async function listWorkspaceFiles(
   sessionId: string,
   path: string | null = null,
 ): Promise<{ path: string; entries: FileEntry[] }> {
-  const reply = await invoke({ type: "workspace_list_files", session_id: sessionId, path });
-  if (reply.type !== "workspace_files") throw unexpected(reply);
+  const reply = await call(
+    { type: "workspace_list_files", session_id: sessionId, path },
+    "workspace_files",
+  );
   return { path: path ?? "", entries: reply.entries };
 }
 
 export async function readWorkspaceFile(sessionId: string, path: string): Promise<FileContent> {
-  const reply = await invoke({ type: "workspace_read_file", session_id: sessionId, path });
-  if (reply.type !== "workspace_file") throw unexpected(reply);
-  const { type: _, ...file } = reply;
+  const { type: _, ...file } = await call(
+    { type: "workspace_read_file", session_id: sessionId, path },
+    "workspace_file",
+  );
   return file;
 }
 
@@ -46,13 +62,9 @@ export async function searchWorkspaceFiles(
   sessionId: string,
   query: string,
 ): Promise<FileSearchMatch[]> {
-  const reply = await invoke({
-    type: "workspace_search_files",
-    session_id: sessionId,
-    query,
-  });
-  if (reply.type !== "workspace_search") throw unexpected(reply);
-  return reply.matches;
+  return (
+    await call({ type: "workspace_search_files", session_id: sessionId, query }, "workspace_search")
+  ).matches;
 }
 
 export async function loadGitGraph(
@@ -61,14 +73,10 @@ export async function loadGitGraph(
   branch: string | null = null,
   search: string | null = null,
 ): Promise<GitGraphResult> {
-  const reply = await invoke({
-    type: "workspace_git_graph",
-    session_id: sessionId,
-    limit,
-    branch,
-    search,
-  });
-  if (reply.type !== "workspace_git_graph") throw unexpected(reply);
+  const reply = await call(
+    { type: "workspace_git_graph", session_id: sessionId, limit, branch, search },
+    "workspace_git_graph",
+  );
   return {
     branch: reply.current_branch,
     dirty_files: reply.dirty_files ?? [],
@@ -82,14 +90,11 @@ export async function loadGitDiff(
   path: string | null,
   staged: boolean,
 ): Promise<{ diff: string; truncated: boolean }> {
-  const reply = await invoke({
-    type: "workspace_git_diff",
-    session_id: sessionId,
-    path,
-    staged,
-  });
-  if (reply.type !== "workspace_git_diff") throw unexpected(reply);
-  return { diff: reply.diff, truncated: reply.truncated };
+  const { diff, truncated } = await call(
+    { type: "workspace_git_diff", session_id: sessionId, path, staged },
+    "workspace_git_diff",
+  );
+  return { diff, truncated };
 }
 
 export async function loadGitCommit(
@@ -97,63 +102,51 @@ export async function loadGitCommit(
   sha: string,
   path?: string,
 ): Promise<GitCommitDetail> {
-  const reply = await invoke({
-    type: "workspace_git_commit",
-    session_id: sessionId,
-    sha,
-    ...(path ? { path } : {}),
-  });
-  if (reply.type !== "workspace_git_commit") throw unexpected(reply);
-  const { type: _, ...detail } = reply;
+  const { type: _, ...detail } = await call(
+    { type: "workspace_git_commit", session_id: sessionId, sha, ...(path ? { path } : {}) },
+    "workspace_git_commit",
+  );
   return detail;
 }
 
 export async function listSessionProcessTree(sessionId: string): Promise<SessionProcessEntry[]> {
-  const reply = await invoke({ type: "session_process_tree", session_id: sessionId });
-  if (reply.type !== "session_process_tree") throw unexpected(reply);
-  return reply.processes;
+  return (
+    await call({ type: "session_process_tree", session_id: sessionId }, "session_process_tree")
+  ).processes;
 }
 
-export async function killSessionProcess(sessionId: string, pid: number): Promise<void> {
-  const reply = await invoke({ type: "kill_session_process", session_id: sessionId, pid });
-  if (reply.type !== "ok") throw unexpected(reply);
-}
+export const killSessionProcess = (sessionId: string, pid: number) =>
+  callOk({ type: "kill_session_process", session_id: sessionId, pid });
 
 export async function listBgTasks(sessionId: string): Promise<BgTaskInfo[]> {
-  const reply = await invoke({ type: "bg_task_list", session_id: sessionId });
-  if (reply.type !== "bg_tasks") throw unexpected(reply);
-  return reply.tasks;
+  return (await call({ type: "bg_task_list", session_id: sessionId }, "bg_tasks")).tasks;
 }
 
 export async function readBgTaskLog(
   sessionId: string,
   taskId: string,
 ): Promise<{ task_id: string; log: string; truncated: boolean }> {
-  const reply = await invoke({
-    type: "bg_task_log",
-    session_id: sessionId,
-    task_id: taskId,
-  });
-  if (reply.type !== "bg_task_log") throw unexpected(reply);
-  return { task_id: reply.task_id, log: reply.log, truncated: reply.truncated };
+  const { task_id, log, truncated } = await call(
+    { type: "bg_task_log", session_id: sessionId, task_id: taskId },
+    "bg_task_log",
+  );
+  return { task_id, log, truncated };
 }
 
-export async function stopBgTask(sessionId: string, taskId: string): Promise<void> {
-  const reply = await invoke({ type: "bg_task_stop", session_id: sessionId, task_id: taskId });
-  if (reply.type !== "ok") throw unexpected(reply);
-}
+export const stopBgTask = (sessionId: string, taskId: string) =>
+  callOk({ type: "bg_task_stop", session_id: sessionId, task_id: taskId });
 
 export async function ensureWebBrowser(sessionId: string): Promise<WebBrowserInfo> {
-  const reply = await invoke({ type: "web_browser_ensure", session_id: sessionId });
-  if (reply.type !== "web_browser") throw unexpected(reply);
-  const { type: _, ...info } = reply;
+  const { type: _, ...info } = await call(
+    { type: "web_browser_ensure", session_id: sessionId },
+    "web_browser",
+  );
   return info;
 }
 
 export async function listCdpTargets(port: number, sessionId: string): Promise<CdpTargetInfo[]> {
-  const reply = await invoke({ type: "web_cdp_targets", port, session_id: sessionId });
-  if (reply.type !== "web_cdp_targets") throw unexpected(reply);
-  return reply.targets;
+  return (await call({ type: "web_cdp_targets", port, session_id: sessionId }, "web_cdp_targets"))
+    .targets;
 }
 
 export async function createWebTab(
@@ -161,23 +154,17 @@ export async function createWebTab(
   sessionId: string,
   url: string | null = null,
 ): Promise<CdpTargetInfo> {
-  const reply = await invoke({
-    type: "web_cdp_new_tab",
-    port,
-    url,
-    session_id: sessionId,
-  });
-  if (reply.type !== "web_cdp_target") throw unexpected(reply);
-  const { type: _, ...target } = reply;
+  const { type: _, ...target } = await call(
+    { type: "web_cdp_new_tab", port, url, session_id: sessionId },
+    "web_cdp_target",
+  );
   return target;
 }
 
-export async function closeCdpTab(port: number, targetId: string): Promise<void> {
-  const reply = await invoke({ type: "web_cdp_close_tab", port, target_id: targetId });
-  if (reply.type !== "ok") throw unexpected(reply);
-}
+export const closeCdpTab = (port: number, targetId: string) =>
+  callOk({ type: "web_cdp_close_tab", port, target_id: targetId });
 
-export async function attachCdp(
+export const attachCdp = (
   sessionId: string,
   tabId: string,
   wsUrl: string,
@@ -185,8 +172,8 @@ export async function attachCdp(
   maxHeight = 800,
   deviceScaleFactor = 2,
   mobile?: boolean,
-): Promise<void> {
-  const reply = await invoke({
+) =>
+  callOk({
     type: "web_cdp_attach",
     session_id: sessionId,
     tab_id: tabId,
@@ -196,17 +183,15 @@ export async function attachCdp(
     device_scale_factor: deviceScaleFactor,
     ...(mobile !== undefined ? { mobile } : {}),
   });
-  if (reply.type !== "ok") throw unexpected(reply);
-}
 
-export async function resizeCdp(
+export const resizeCdp = (
   tabId: string,
   width: number,
   height: number,
   deviceScaleFactor = 2,
   mobile?: boolean,
-): Promise<void> {
-  const reply = await invoke({
+) =>
+  callOk({
     type: "web_cdp_resize",
     tab_id: tabId,
     width,
@@ -214,42 +199,25 @@ export async function resizeCdp(
     device_scale_factor: deviceScaleFactor,
     ...(mobile !== undefined ? { mobile } : {}),
   });
-  if (reply.type !== "ok") throw unexpected(reply);
-}
 
-export async function detachCdp(tabId: string): Promise<void> {
-  const reply = await invoke({ type: "web_cdp_detach", tab_id: tabId });
-  if (reply.type !== "ok") throw unexpected(reply);
-}
+export const detachCdp = (tabId: string) => callOk({ type: "web_cdp_detach", tab_id: tabId });
 
-export async function sendCdpInput(tabId: string, input: WebCdpInputEvent): Promise<void> {
-  const reply = await invoke({ type: "web_cdp_input", tab_id: tabId, input });
-  if (reply.type !== "ok") throw unexpected(reply);
-}
+export const sendCdpInput = (tabId: string, input: WebCdpInputEvent) =>
+  callOk({ type: "web_cdp_input", tab_id: tabId, input });
 
-export async function navigateCdp(tabId: string, action: WebCdpNavAction): Promise<void> {
-  const reply = await invoke({ type: "web_cdp_navigate", tab_id: tabId, action });
-  if (reply.type !== "ok") throw unexpected(reply);
-}
+export const navigateCdp = (tabId: string, action: WebCdpNavAction) =>
+  callOk({ type: "web_cdp_navigate", tab_id: tabId, action });
 
 export async function extractCdpSelection(tabId: string): Promise<string> {
-  const reply = await invoke({
-    type: "web_cdp_extract_selection",
-    tab_id: tabId,
-  });
-  if (reply.type !== "web_cdp_text") throw unexpected(reply);
-  return reply.text;
+  return (await call({ type: "web_cdp_extract_selection", tab_id: tabId }, "web_cdp_text")).text;
 }
 
 export async function readServerLog(
   tailLines = 400,
 ): Promise<{ path: string; content: string; truncated: boolean; size_bytes: number }> {
-  const reply = await invoke({ type: "read_server_log", tail_lines: tailLines });
-  if (reply.type !== "server_log") throw unexpected(reply);
-  return {
-    path: reply.path,
-    content: reply.content,
-    truncated: reply.truncated,
-    size_bytes: reply.size_bytes,
-  };
+  const { path, content, truncated, size_bytes } = await call(
+    { type: "read_server_log", tail_lines: tailLines },
+    "server_log",
+  );
+  return { path, content, truncated, size_bytes };
 }
