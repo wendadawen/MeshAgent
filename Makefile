@@ -29,8 +29,8 @@ help:
 	@echo "  make install          首次拉代码后，一键安装全部前端与 Tauri 依赖"
 	@echo "  make dev              编译后台并开发模式启动桌面端"
 	@echo "  make build            本地打包桌面应用 MeshAgent.app（内嵌后台）"
-	@echo "  make release          正式发版打包（UPLOAD=1 时本机签封直传 GitHub Releases）"
-	@echo "  make ship             一键发版（验收 -> 打标推送；LOCAL_MAC=1 时本机先传 Mac 包免排队）"
+	@echo "  make release          正式发版打包（供云端发版流水线生成 .app / .dmg 与签名清单）"
+	@echo "  make ship             一键发版（全量验收 -> 打标推送触发云端全平台发版与自动验货）"
 	@echo "  make release-verify   发版验货（校验 Release 产物齐全、链接可达、公钥验签通过）"
 	@echo "  make relay-status     一键查看云端中继健康状态、连接数与日志"
 	@echo "  make relay-upgrade    安全热更新云端中继（需传 HOST=user@host TAG=vX.Y.Z）"
@@ -69,47 +69,25 @@ build:
 	$(VERIFY_APP)
 	@echo "打包完成：$(TARGET_DIR)/release/bundle/macos/MeshAgent.app"
 
-# 正式发版打包（并行编译后台与前端；UPLOAD=1 时直传 GitHub Releases，云端自动跳过 Mac 排队）
+# 正式发版打包（并行编译后台与前端；设置 TAURI_SIGNING_PRIVATE_KEY 时生成自动更新签名与 latest.json）
 release:
 	@set -e; \
-		if [ "$(UPLOAD)" = "1" ]; then \
-			test -n "$$TAURI_SIGNING_PRIVATE_KEY" || { echo "错误：UPLOAD=1 需要设置 TAURI_SIGNING_PRIVATE_KEY" >&2; exit 1; }; \
-			gh auth status >/dev/null 2>&1 || { echo "错误：请先执行 gh auth login" >&2; exit 1; }; \
-		fi; \
 		$(RELEASE_CARGO_ENV) cargo build --release -p mesh-server & p1=$$!; \
 		npm --prefix clients/ui run build & p2=$$!; \
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
 	mkdir -p "$(TARGET_DIR)/bundle-bin"
 	cp "$(TARGET_DIR)/release/mesh-server" "$(BUNDLE_BIN)-$(HOST)"
-	@set -e; \
-		base_url="$(RELEASE_BASE_URL)"; \
-		ver="$$(node -p "require('./clients/desktop/src-tauri/tauri.conf.json').version")"; \
-		tag="v$$ver"; \
-		if [ "$(UPLOAD)" = "1" ]; then \
-			repo="$${GITHUB_REPO:-$$(gh repo view --json nameWithOwner --jq '.nameWithOwner')}"; \
-			base_url="https://github.com/$$repo/releases/download/$$tag/"; \
-		fi; \
-		if [ -n "$$TAURI_SIGNING_PRIVATE_KEY" ]; then \
-			$(RELEASE_CARGO_ENV) TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" npm --prefix clients/desktop run build -- --ci --config '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":true,"externalBin":["$(BUNDLE_BIN)"]}}'; \
-			node "$(ROOT_DIR)/scripts/make-update-manifest.mjs" "$$base_url" "$(TARGET_DIR)/release/bundle/latest.json" "$(UPDATER_ARCH)=$(TARGET_DIR)/release/bundle/macos/MeshAgent.app.tar.gz"; \
-		else \
-			echo "提示：未设置 TAURI_SIGNING_PRIVATE_KEY，本次不生成自动更新签名"; \
-			$(RELEASE_CARGO_ENV) npm --prefix clients/desktop run build -- --config '{"build":{"beforeBuildCommand":""},"bundle":{"externalBin":["$(BUNDLE_BIN)"]}}'; \
-		fi; \
-		$(if $(VERIFY_APP),$(VERIFY_APP);) \
-		if [ "$(UPLOAD)" = "1" ]; then \
-			test -x "$(TARGET_DIR)/release/bundle/macos/MeshAgent.app/Contents/MacOS/mesh-server"; \
-			gh release view "$$tag" --repo "$$repo" >/dev/null 2>&1 || gh release create "$$tag" --repo "$$repo" --title "MeshAgent $$tag" --generate-notes; \
-			gh release upload "$$tag" --repo "$$repo" \
-				"$(TARGET_DIR)"/release/bundle/dmg/*.dmg \
-				"$(TARGET_DIR)/release/bundle/macos/MeshAgent.app.tar.gz" \
-				"$(TARGET_DIR)/release/bundle/macos/MeshAgent.app.tar.gz.sig" \
-				"$(TARGET_DIR)/release/bundle/latest.json" --clobber; \
-			echo "已直传 GitHub Releases $$tag（云端发版将自动跳过 Mac 打包）"; \
-		fi
+	@set -e; if [ -n "$$TAURI_SIGNING_PRIVATE_KEY" ]; then \
+		$(RELEASE_CARGO_ENV) TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" npm --prefix clients/desktop run build -- --ci --config '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":true,"externalBin":["$(BUNDLE_BIN)"]}}'; \
+		node "$(ROOT_DIR)/scripts/make-update-manifest.mjs" "$(RELEASE_BASE_URL)" "$(TARGET_DIR)/release/bundle/latest.json" "$(UPDATER_ARCH)=$(TARGET_DIR)/release/bundle/macos/MeshAgent.app.tar.gz"; \
+	else \
+		echo "提示：未设置 TAURI_SIGNING_PRIVATE_KEY，本次不生成自动更新签名"; \
+		$(RELEASE_CARGO_ENV) npm --prefix clients/desktop run build -- --config '{"build":{"beforeBuildCommand":""},"bundle":{"externalBin":["$(BUNDLE_BIN)"]}}'; \
+	fi
+	$(VERIFY_APP)
 	@echo "发版产物目录：$(TARGET_DIR)/release/bundle/"
 
-# 一键发版：先全量验收并校验工作区干净与版本号一致，可选本机先传 Mac 包，最后打标推送触发全平台发版
+# 一键发版：先全量验收并校验工作区干净与版本号一致，再打标推送触发云端全平台发版与自动验货
 ship:
 	@set -e; \
 		ver="$$(node -p "require('./clients/desktop/src-tauri/tauri.conf.json').version")"; \
@@ -117,7 +95,6 @@ ship:
 		test "$$tag" = "v$$ver" || { echo "错误：TAG=$$tag 与当前版本 v$$ver 不一致" >&2; exit 1; }; \
 		test -z "$$(git status --porcelain)" || { echo "错误：工作区有未提交改动，请先提交再发版" >&2; exit 1; }; \
 		$(MAKE) test; \
-		if [ "$(LOCAL_MAC)" = "1" ]; then UPLOAD=1 $(MAKE) release; fi; \
 		git tag -f "$$tag"; \
 		git push origin main "$$tag"; \
 		echo "已推送 $$tag，云端正在构建并自动验货！"
