@@ -14,6 +14,9 @@ use tokio::time::timeout;
 use super::*;
 use crate::traits::HubEvent;
 
+#[path = "frame_tests.rs"]
+mod frame_tests;
+
 #[path = "reconnect_rpc_tests.rs"]
 mod reconnect_rpc_tests;
 

@@ -2,11 +2,25 @@
 
 import type { NotifyKind } from "../../bridge/interface";
 import type { Entry } from "../../state/types";
+import {
+  binaryFindEnd,
+  binaryFindStart,
+  createOffsetCache,
+  type OffsetCache,
+  type OffsetTable,
+} from "./chatScrollObserver";
 
-export const CHAT_VIRTUAL_THRESHOLD = 40;
+export const CHAT_VIRTUAL_THRESHOLD = 24;
 export const ESTIMATED_ENTRY_H = 160;
-const OVERSCAN_PX = 1400;
+const WIDE_OVERSCAN_PX = 900;
+const NARROW_MIN_OVERSCAN_PX = 480;
 const MAX_HEIGHT_CACHE = 2000;
+
+export function getOverscanPx(viewHeight: number, narrow = false): number {
+  if (narrow)
+    return Math.max(NARROW_MIN_OVERSCAN_PX, Math.round(viewHeight > 0 ? viewHeight : 800));
+  return WIDE_OVERSCAN_PX;
+}
 
 export interface ChatWindowRange {
   start: number;
@@ -86,7 +100,7 @@ export function buildOffsets(entries: readonly Entry[], heights: ReadonlyMap<str
   return { offsets, total: y };
 }
 
-/** 计算当前可视窗口与前后缓冲区间；贴底与自由滚动共用同一高度公式，避免跨阈值突跳。 */
+/** 计算当前可视窗口与前后缓冲区间；贴底与自由滚动共用同一高度公式，支持前缀和缓存与二分定位。 */
 export function computeChatWindow(
   entries: readonly Entry[],
   heights: ReadonlyMap<string, number>,
@@ -94,6 +108,7 @@ export function computeChatWindow(
   viewHeight: number,
   anchorTail: boolean,
   focusIndex: number | null,
+  opts?: { narrow?: boolean; offsets?: OffsetTable },
 ): ChatWindowRange {
   const n = entries.length;
   if (n === 0) return { start: 0, end: -1, topPx: 0, bottomPx: 0 };
@@ -101,8 +116,9 @@ export function computeChatWindow(
     return { start: 0, end: n - 1, topPx: 0, bottomPx: 0 };
   }
   // 尚未测到容器时估算一屏，不能让缓存历史全量挂载。
-  if (viewHeight <= 0) viewHeight = 800;
-  const { offsets, total } = buildOffsets(entries, heights);
+  const effectiveVh = viewHeight > 0 ? viewHeight : 800;
+  const overscan = getOverscanPx(effectiveVh, Boolean(opts?.narrow));
+  const { offsets, total } = opts?.offsets ?? buildOffsets(entries, heights);
   const hAt = (i: number) => heights.get(entries[i]!.key) ?? ESTIMATED_ENTRY_H;
   let start: number;
   let end: number;
@@ -110,16 +126,17 @@ export function computeChatWindow(
     start = Math.max(0, focusIndex - 10);
     end = Math.min(n - 1, focusIndex + 16);
   } else {
-    const effectiveTop = anchorTail ? Math.max(0, total - viewHeight) : Math.max(0, scrollTop);
-    const minTop = Math.max(0, effectiveTop - OVERSCAN_PX);
-    const maxBottom = anchorTail ? total : effectiveTop + viewHeight + OVERSCAN_PX;
-    start = 0;
-    while (start < n - 1 && offsets[start]! + hAt(start) < minTop) start += 1;
+    const effectiveTop = anchorTail ? Math.max(0, total - effectiveVh) : Math.max(0, scrollTop);
+    const minTop = Math.max(0, effectiveTop - overscan);
+    const maxBottom = anchorTail ? total : effectiveTop + effectiveVh + overscan;
+    start = binaryFindStart(offsets, entries, heights, minTop);
     if (anchorTail) {
       end = n - 1;
     } else {
-      end = effectiveTop + viewHeight >= total - OVERSCAN_PX ? n - 1 : start;
-      while (end < n - 1 && offsets[end + 1]! <= maxBottom) end += 1;
+      end =
+        effectiveTop + effectiveVh >= total - overscan
+          ? n - 1
+          : binaryFindEnd(offsets, start, maxBottom);
     }
   }
   const topPx = Math.round(offsets[start] ?? 0);
@@ -132,15 +149,22 @@ export function sameWindowIndices(a: ChatWindowRange, b: ChatWindowRange): boole
   return a.start === b.start && a.end === b.end;
 }
 
-/** 按 LRU 淘汰记录实测条目高度，避免全量清表引发整页高度突变。 */
-export function recordEntryHeight(heights: Map<string, number>, key: string, measured: number) {
-  if (heights.has(key)) heights.delete(key);
+/** 按 LRU 淘汰记录实测条目高度，返回高度是否真实变化（差值 ≥ 2px 或首次记录）。 */
+export function recordEntryHeight(
+  heights: Map<string, number>,
+  key: string,
+  measured: number,
+): boolean {
+  const prev = heights.get(key);
+  const changed = prev === undefined || Math.abs(prev - measured) >= 2;
+  if (prev !== undefined) heights.delete(key);
   heights.set(key, measured);
   while (heights.size > MAX_HEIGHT_CACHE) {
     const oldest = heights.keys().next().value;
     if (oldest === undefined) break;
     heights.delete(oldest);
   }
+  return changed;
 }
 
 /** 静默采集已挂载条目的真实高度写入缓存，绝不直接改动 scrollTop。 */
@@ -151,16 +175,12 @@ export function measureEntryHeights(flowEl: HTMLDivElement, heights: Map<string,
     if (!key) continue;
     const measured = Math.ceil(child.getBoundingClientRect().height);
     if (measured <= 0) continue;
-    const prev = heights.get(key);
-    if (prev === undefined || Math.abs(prev - measured) >= 2) {
-      recordEntryHeight(heights, key, measured);
-      changed = true;
-    }
+    if (recordEntryHeight(heights, key, measured)) changed = true;
   }
   return changed;
 }
 
-/** 捕获当前视口最顶部的可见条目及其距容器顶边偏移，用作 DOM 变更后的精确回补锚点。 */
+/** 捕获当前视口最顶部的可见条目及其距容器顶边偏移，单节点只测一次 Rect。 */
 export function captureViewportAnchor(
   scrollEl: HTMLDivElement,
   flowEl: HTMLDivElement | null,
@@ -169,10 +189,25 @@ export function captureViewportAnchor(
   const items = entryNodes(flowEl);
   if (items.length === 0) return null;
   const boxTop = scrollEl.getBoundingClientRect().top;
-  const picked = items.find((node) => node.getBoundingClientRect().bottom > boxTop + 1) ?? items[0];
-  const key = picked?.dataset.entryKey;
-  if (!picked || !key) return null;
-  return { key, topOffset: picked.getBoundingClientRect().top - boxTop };
+  let pickedKey: string | null = null;
+  let pickedTop = 0;
+  for (const node of items) {
+    const rect = node.getBoundingClientRect();
+    if (rect.bottom > boxTop + 1) {
+      const key = node.dataset.entryKey;
+      if (!key) continue;
+      pickedKey = key;
+      pickedTop = rect.top;
+      break;
+    }
+  }
+  if (!pickedKey) {
+    const first = items[0];
+    const key = first?.dataset.entryKey;
+    if (!first || !key) return null;
+    return { key, topOffset: first.getBoundingClientRect().top - boxTop };
+  }
+  return { key: pickedKey, topOffset: pickedTop - boxTop };
 }
 
 /** 根据捕获的视口锚点精确回补 scrollTop 漂移，消除虚拟切窗、图片加载与翻页跳动。 */
@@ -242,6 +277,7 @@ export function createChatScrollState(firstSeq: number | null, lastSeq: number, 
     programmaticTop: null as number | null,
     followRaf: null as number | null,
     windowRaf: null as number | null,
+    resizeRaf: null as number | null,
     skipRaf: null as number | null,
     skipPin: false,
     suppressFollow: false,
@@ -255,6 +291,10 @@ export function createChatScrollState(firstSeq: number | null, lastSeq: number, 
     appliedTargetId: null as number | null,
     lastMatchKey: null as string | null,
     heights: new Map<string, number>(),
+    heightsVersion: 0,
+    offsetCache: createOffsetCache() as OffsetCache,
+    lastTopPx: -1,
+    lastBottomPx: -1,
     focusKey: null as string | null,
     focusIndex: null as number | null,
     vh: 0,

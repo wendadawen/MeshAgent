@@ -347,3 +347,84 @@ mod extra;
 mod launch;
 mod queue;
 mod unread;
+
+#[tokio::test]
+async fn pending_reads_only_live_actionable_requests() -> Result<(), Box<dyn std::error::Error>> {
+    let h = harness().await?;
+    for archived in [false, true] {
+        let session = h
+            .manager
+            .create_session(extra::mock_params(None, None, None))
+            .await?;
+        let live = h.manager.live_for(&session.id).await?;
+        let mut state = live.inner.lock().await;
+        state.session.archived = archived;
+        state.pending.push(mesh_protocol::ApprovalRequest {
+            id: "a".into(),
+            session_id: session.id.clone(),
+            tool_name: "工具".into(),
+            summary: "请求".into(),
+            detail: None,
+            created_at: 1,
+        });
+        for awaiting_parent in [false, true] {
+            state
+                .pending_questions
+                .push(mesh_protocol::QuestionRequest {
+                    id: "q".into(),
+                    session_id: session.id.clone(),
+                    items: Vec::new(),
+                    deferred: true,
+                    awaiting_parent,
+                    created_at: 2,
+                });
+        }
+    }
+    let (approvals, questions) = h.manager.list_pending().await;
+    assert_eq!((approvals.len(), questions.len()), (1, 1));
+    assert!(questions[0].deferred && !questions[0].awaiting_parent);
+    assert_eq!(approvals[0].session_id, questions[0].session_id);
+    assert_eq!(h.manager.list_pending().await, (approvals, questions));
+    Ok(())
+}
+
+#[tokio::test]
+async fn small_history_pages_do_not_expose_overscanned_turns()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::storage::Store;
+    let h = harness().await?;
+    let session = h
+        .manager
+        .create_session(extra::mock_params(None, None, None))
+        .await?;
+    let message = |text: &str| Event::UserMessage {
+        text: text.into(),
+        images: vec![],
+    };
+    let delta = || Event::TextDelta {
+        text: "增量".into(),
+    };
+    let mut events = vec![
+        message("第一轮"),
+        delta(),
+        message("第二轮"),
+        delta(),
+        delta(),
+    ];
+    events.push(message("长回合"));
+    events.extend((0..132).map(|_| delta()));
+    let persisted = h.store.save_session_events(&session, events).await?;
+    let page = h
+        .manager
+        .get_session_detail(&session.id, None, Some(1))
+        .await?;
+    assert_eq!(page.events, &persisted[5..]);
+    assert!(page.has_more);
+    let previous = h
+        .manager
+        .get_session_detail(&session.id, Some(persisted[5].seq), Some(1))
+        .await?;
+    assert_eq!(previous.events, &persisted[2..5]);
+    assert!(previous.has_more);
+    Ok(())
+}

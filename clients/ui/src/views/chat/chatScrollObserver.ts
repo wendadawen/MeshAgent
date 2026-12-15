@@ -1,0 +1,280 @@
+// 对话虚拟滚动辅助：前缀和缓存（二分定位）与单例增量条目 ResizeObserver，避免滚动与流式阶段反复全量测量。
+
+import type { Entry } from "../../state/types";
+import {
+  ESTIMATED_ENTRY_H,
+  entryNodes,
+  measureEntryHeights,
+  recordEntryHeight,
+} from "./chatWindow";
+
+export interface OffsetTable {
+  offsets: number[];
+  total: number;
+}
+
+export interface OffsetCache {
+  entries: readonly Entry[] | null;
+  length: number;
+  heightsVersion: number;
+  table: OffsetTable;
+}
+
+export function createOffsetCache(): OffsetCache {
+  return {
+    entries: null,
+    length: 0,
+    heightsVersion: -1,
+    table: { offsets: [], total: 0 },
+  };
+}
+
+/** 计算并缓存条目纵坐标前缀和；仅在条目引用、长度或实测高度版本变化时重建。 */
+export function getCachedOffsets(
+  cache: OffsetCache,
+  entries: readonly Entry[],
+  heights: ReadonlyMap<string, number>,
+  heightsVersion: number,
+  build: (list: readonly Entry[], h: ReadonlyMap<string, number>) => OffsetTable,
+): OffsetTable {
+  if (
+    cache.entries === entries &&
+    cache.length === entries.length &&
+    cache.heightsVersion === heightsVersion
+  ) {
+    return cache.table;
+  }
+  const table = build(entries, heights);
+  cache.entries = entries;
+  cache.length = entries.length;
+  cache.heightsVersion = heightsVersion;
+  cache.table = table;
+  return table;
+}
+
+/** 二分查找首个底边 ≥ minTop 的条目索引（offsets 单调递增）。 */
+export function binaryFindStart(
+  offsets: readonly number[],
+  entries: readonly Entry[],
+  heights: ReadonlyMap<string, number>,
+  minTop: number,
+): number {
+  let lo = 0;
+  let hi = entries.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const h = heights.get(entries[mid]!.key) ?? ESTIMATED_ENTRY_H;
+    if (offsets[mid]! + h < minTop) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** 二分查找最后一个顶边 ≤ maxBottom 的条目索引。 */
+export function binaryFindEnd(
+  offsets: readonly number[],
+  start: number,
+  maxBottom: number,
+): number {
+  let lo = start;
+  let hi = offsets.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1;
+    if (offsets[mid]! <= maxBottom) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+function readObservedHeight(entry: ResizeObserverEntry): number {
+  const borderBox = entry.borderBoxSize;
+  const firstBox = Array.isArray(borderBox) ? borderBox[0] : borderBox;
+  if (firstBox && typeof firstBox.blockSize === "number" && firstBox.blockSize > 0) {
+    return Math.ceil(firstBox.blockSize);
+  }
+  const contentH = entry.contentRect?.height ?? 0;
+  return contentH > 0 ? Math.ceil(contentH) : 0;
+}
+
+export function canFollowBottom(
+  box: HTMLDivElement,
+  state: {
+    suppressFollow: boolean;
+    skipPin: boolean;
+    opened: boolean;
+    jumping: boolean;
+    stick: boolean;
+    touch: "idle" | "hold" | "deferred" | "scrolled";
+    lastClientH: number;
+    lastScrollH: number;
+    lastScrollTop: number;
+  },
+  hidden: boolean,
+  bottomEpsilon: number,
+): boolean {
+  if (state.suppressFollow || state.skipPin || !state.opened || state.jumping || hidden) {
+    return false;
+  }
+  if (!state.stick) return false;
+  if (state.touch === "hold") {
+    state.touch = "deferred";
+    return false;
+  }
+  const ch = box.clientHeight;
+  if (state.touch !== "idle" || ch <= 0) return false;
+  const sh = box.scrollHeight;
+  const st = box.scrollTop;
+  const dist = sh - st - ch;
+  const grew = state.lastClientH > 0 && ch > state.lastClientH;
+  const minBottom = Math.max(0, state.lastScrollH - ch) - bottomEpsilon;
+  const clamped = grew && (dist <= bottomEpsilon || st >= minBottom);
+  if (st + 1 < state.lastScrollTop && !clamped) return false;
+  if (dist <= bottomEpsilon && !clamped) return false;
+  return true;
+}
+
+export function hasUnmeasuredEntries(
+  flowEl: HTMLDivElement,
+  heights: ReadonlyMap<string, number>,
+): boolean {
+  for (const child of entryNodes(flowEl)) {
+    const key = child.dataset.entryKey;
+    if (key && !heights.has(key)) return true;
+  }
+  return false;
+}
+
+/** 仅在垫片节点或像素高度真实变化时写入 CSS 变量，避免无意义的样式脏标记。 */
+export function createSpacerWriter() {
+  let topEl: HTMLDivElement | null = null;
+  let topPx = -1;
+  let botEl: HTMLDivElement | null = null;
+  let botPx = -1;
+  return {
+    apply(
+      nextTopEl: HTMLDivElement | null,
+      nextTopPx: number,
+      nextBotEl: HTMLDivElement | null,
+      nextBotPx: number,
+    ): boolean {
+      const changed = topPx >= 0 && topPx !== nextTopPx;
+      if (nextTopEl && (topEl !== nextTopEl || topPx !== nextTopPx)) {
+        nextTopEl.style.setProperty("--v-h", `${nextTopPx}px`);
+        topEl = nextTopEl;
+        topPx = nextTopPx;
+      } else if (!nextTopEl) {
+        topEl = null;
+        topPx = -1;
+      }
+      if (nextBotEl && (botEl !== nextBotEl || botPx !== nextBotPx)) {
+        nextBotEl.style.setProperty("--v-h", `${nextBotPx}px`);
+        botEl = nextBotEl;
+        botPx = nextBotPx;
+      } else if (!nextBotEl) {
+        botEl = null;
+        botPx = -1;
+      }
+      return changed;
+    },
+  };
+}
+
+export interface EntryObserverController {
+  sync(flowEl: HTMLDivElement | null, active: boolean): void;
+  disconnect(): void;
+}
+
+/**
+ * 单例增量条目 ResizeObserver：
+ * - 切窗时仅 diff 增删 observe/unobserve，不销毁重建；
+ * - 真实浏览器直接从 roEntries.borderBoxSize 读取高度（零 forced reflow）；
+ * - 兼容 jsdom mock 无参数/空数组回调，退回轻量测量。
+ */
+export function createEntryResizeObserver(opts: {
+  getFlow: () => HTMLDivElement | null;
+  heights: Map<string, number>;
+  onHeightChanged: () => void;
+  onMeasure: () => void;
+}): EntryObserverController {
+  const observed = new Set<HTMLElement>();
+  let observer: ResizeObserver | null = null;
+
+  const ensureObserver = (): ResizeObserver | null => {
+    if (typeof ResizeObserver === "undefined") return null;
+    if (observer) return observer;
+    observer = new ResizeObserver((roEntries) => {
+      const flowEl = opts.getFlow();
+      if (!flowEl) return;
+      let changed = false;
+      if (Array.isArray(roEntries) && roEntries.length > 0) {
+        for (const entry of roEntries) {
+          const target = entry.target;
+          if (!(target instanceof HTMLElement)) continue;
+          const key = target.dataset.entryKey;
+          if (!key) continue;
+          const measured = readObservedHeight(entry);
+          if (measured <= 0) continue;
+          if (recordEntryHeight(opts.heights, key, measured)) changed = true;
+        }
+      } else {
+        changed = measureEntryHeights(flowEl, opts.heights);
+      }
+      if (changed) opts.onHeightChanged();
+      opts.onMeasure();
+    });
+    return observer;
+  };
+
+  const clearObserved = () => {
+    if (!observer || observed.size === 0) return;
+    if (typeof observer.unobserve === "function") {
+      for (const node of observed) observer.unobserve(node);
+    } else {
+      observer.disconnect();
+    }
+    observed.clear();
+  };
+
+  return {
+    sync(flowEl, active) {
+      if (!active || !flowEl) {
+        clearObserved();
+        return;
+      }
+      const ro = ensureObserver();
+      if (!ro) return;
+      const nextNodes = new Set(entryNodes(flowEl));
+      if (typeof ro.unobserve === "function") {
+        for (const oldNode of observed) {
+          if (!nextNodes.has(oldNode)) {
+            ro.unobserve(oldNode);
+            observed.delete(oldNode);
+          }
+        }
+      } else {
+        let dropped = false;
+        for (const oldNode of observed) {
+          if (!nextNodes.has(oldNode)) {
+            dropped = true;
+            break;
+          }
+        }
+        if (dropped) {
+          ro.disconnect();
+          observed.clear();
+        }
+      }
+      for (const node of nextNodes) {
+        if (!observed.has(node)) {
+          ro.observe(node);
+          observed.add(node);
+        }
+      }
+    },
+    disconnect() {
+      observer?.disconnect();
+      observer = null;
+      observed.clear();
+    },
+  };
+}

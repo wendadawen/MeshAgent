@@ -1,6 +1,5 @@
-// 已加载的目录树展示：单子目录折叠、缩进引导与 Git 状态，异步读写由 FilesTab 负责。
-import { DefaultFolderOpenedIcon, FileIcon, FolderIcon } from "@react-symbols/icons/utils";
-import type { ReactNode } from "react";
+// 已加载的目录树展示：单子目录折叠、缩进引导与 Git 状态，异步读写由 FilesTab 负责；文件图标按需懒加载。
+import { useEffect, useState, type ReactNode } from "react";
 import { Icon } from "../../components/Icon";
 import { formatBytes } from "../../state/format";
 import type { FileEntry } from "../../state/types";
@@ -12,6 +11,38 @@ import {
 } from "./filesTreeHelpers";
 import styles from "./FilesTab.module.css";
 
+type SymbolIconsMod = typeof import("@react-symbols/icons/utils");
+
+let cachedSymbolIcons: SymbolIconsMod | null = null;
+let loadingSymbolIcons: Promise<SymbolIconsMod> | null = null;
+
+function useSymbolIcons(): SymbolIconsMod | null {
+  const [mod, setMod] = useState<SymbolIconsMod | null>(cachedSymbolIcons);
+  useEffect(() => {
+    if (cachedSymbolIcons) {
+      if (mod !== cachedSymbolIcons) setMod(cachedSymbolIcons);
+      return;
+    }
+    let alive = true;
+    loadingSymbolIcons ??= import("@react-symbols/icons/utils").then((m) => {
+      cachedSymbolIcons = m;
+      return m;
+    });
+    void loadingSymbolIcons.then(
+      (m) => {
+        if (alive) setMod(m);
+      },
+      () => {
+        loadingSymbolIcons = null;
+      },
+    );
+    return () => {
+      alive = false;
+    };
+  }, [mod]);
+  return mod;
+}
+
 export function FileTree(props: {
   tree: Record<string, FileEntry[]>;
   expanded: Record<string, boolean>;
@@ -22,6 +53,7 @@ export function FileTree(props: {
   onInsert: (path: string) => void;
 }) {
   const { tree, expanded, loadingDir, filter, onToggle, onOpen, onInsert } = props;
+  const icons = useSymbolIcons();
   const renderNodes = (rel: string, depth: number, ancestors: Set<string>): ReactNode => {
     if (ancestors.has(rel)) return null;
     const rawEntries = tree[rel];
@@ -65,10 +97,14 @@ export function FileTree(props: {
                 <Icon name={open ? "chevD" : "chevR"} size={12} />
               </span>
               <span className={styles.fileIco}>
-                {open ? (
-                  <DefaultFolderOpenedIcon width={16} height={16} />
+                {icons ? (
+                  open ? (
+                    <icons.DefaultFolderOpenedIcon width={16} height={16} />
+                  ) : (
+                    <icons.FolderIcon folderName={compact.tail.name} width={16} height={16} />
+                  )
                 ) : (
-                  <FolderIcon folderName={compact.tail.name} width={16} height={16} />
+                  <Icon name="folder" size={14} />
                 )}
               </span>
               <span className={styles.name}>{compact.label}</span>
@@ -103,7 +139,9 @@ export function FileTree(props: {
             {guides}
             <span className={styles.caret} />
             <span className={styles.fileIco}>
-              <FileIcon fileName={entry.name} autoAssign width={16} height={16} />
+              {icons ? (
+                <icons.FileIcon fileName={entry.name} autoAssign width={16} height={16} />
+              ) : null}
             </span>
             <span className={styles.name}>{entry.name}</span>
             <span className={styles.size}>{formatBytes(entry.size)}</span>

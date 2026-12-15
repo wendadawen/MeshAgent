@@ -224,6 +224,8 @@ pub(crate) async fn dispatch(
             }
             Err(error) => fail(error),
         },
+        Command::ListPending => collab::list_pending(state).await,
+        Command::GetCollabSnapshot { parent_id } => collab::snapshot(state, &parent_id).await,
         Command::GetSession {
             session_id,
             before_seq,

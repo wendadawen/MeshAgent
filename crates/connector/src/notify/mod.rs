@@ -195,13 +195,15 @@ impl NotifyEngine {
         hub_id: &str,
         envelope: &EventEnvelope,
     ) -> Vec<NotificationPayload> {
+        // 画面不进入订阅通道；其余瞬态控制也不必取通知锁。
+        if envelope.seq == 0 {
+            return Vec::new();
+        }
         let prefs = *lock_unpoisoned(&self.prefs);
         let mut hubs = lock_unpoisoned(&self.hubs);
         let state = hubs.entry(hub_id.to_owned()).or_default();
         let mut out = Vec::new();
-
-        // `seq == 0` 为工作区瞬态流式帧，不推进序号、不关闭补齐窗口、不触发系统通知。
-        if envelope.seq == 0 || envelope.seq <= state.last_seen_seq {
+        if envelope.seq <= state.last_seen_seq {
             return out;
         }
 

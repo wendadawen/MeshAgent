@@ -366,66 +366,38 @@ export async function listDirs(path: string | null): Promise<DirListing> {
   return reply;
 }
 
-/** 汇总当前 Hub 所有等待处理的审批与提问（最新的在前，单个会话失败不影响其余汇总）。 */
+/** 一次获取所有待决请求，包含不在本地缓存里的异步问题。 */
 export async function loadPending(): Promise<PendingItem[]> {
   const epoch = currentHubEpoch();
-  const { sessions, timelines } = useMesh.getState();
-  const waiting = sessions.filter(
-    (s) =>
-      !s.archived &&
-      (s.status === "waiting_approval" ||
-        s.status === "running" ||
-        timelines[s.id]?.entries.some(
-          (entry) =>
-            entry.kind === "turn" &&
-            entry.parts.some((p) => p.kind === "question" && p.answer === null && !p.cancelled),
-        )),
-  );
-  const results = await Promise.allSettled(
-    waiting.map(async (session) => {
-      const reply = await invoke({
-        type: "get_session",
-        session_id: session.id,
-        before_seq: null,
-        limit: 1,
-      });
-      if (!isHubEpoch(epoch) || reply.type !== "session_detail") return [] as PendingItem[];
-      const items: PendingItem[] = [];
-      for (const a of reply.pending_approvals) {
-        items.push({
-          kind: "approval",
-          sessionId: session.id,
-          ts: a.created_at,
-          id: a.id,
-          command: a.summary,
-          reason: a.detail,
-        });
-      }
-      for (const q of reply.pending_questions) {
-        if (q.awaiting_parent) continue;
-        const first = q.items[0];
-        const single = q.items.length <= 1;
-        items.push({
-          kind: "question",
-          sessionId: session.id,
-          ts: q.created_at,
-          id: q.id,
-          prompt: single
-            ? (first?.prompt ?? "")
-            : q.items
-                .map((item) => item.prompt.trim())
-                .filter(Boolean)
-                .join("\n"),
-          options: single ? (first?.options ?? []) : [],
-        });
-      }
-      return items;
-    }),
-  );
-  if (!isHubEpoch(epoch)) return [];
-  const out: PendingItem[] = [];
-  for (const res of results) if (res.status === "fulfilled") out.push(...res.value);
-  return out.sort((a, b) => b.ts - a.ts);
+  const reply = await invoke({ type: "list_pending" });
+  if (!isHubEpoch(epoch) || reply.type !== "pending") return [];
+  const items: PendingItem[] = reply.approvals.map((a) => ({
+    kind: "approval",
+    sessionId: a.session_id,
+    ts: a.created_at,
+    id: a.id,
+    command: a.summary,
+    reason: a.detail,
+  }));
+  for (const q of reply.questions) {
+    if (q.awaiting_parent) continue;
+    const first = q.items[0];
+    const single = q.items.length <= 1;
+    items.push({
+      kind: "question",
+      sessionId: q.session_id,
+      ts: q.created_at,
+      id: q.id,
+      prompt: single
+        ? (first?.prompt ?? "")
+        : q.items
+            .map((item) => item.prompt.trim())
+            .filter(Boolean)
+            .join("\n"),
+      options: single ? (first?.options ?? []) : [],
+    });
+  }
+  return items.sort((a, b) => b.ts - a.ts);
 }
 
 /** 刷新 Hub 通用外部 MCP 清单。 */

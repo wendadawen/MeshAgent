@@ -7,6 +7,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -18,10 +19,18 @@ import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { Icon } from "./Icon";
+import {
+  createStreamingBlockCache,
+  hasCrossBlockDefinitions,
+  splitStreamingBlocks,
+  updateStreamingBlocks,
+} from "./markdownBlocks";
 import { MermaidBlock, useCopyFeedback } from "./MermaidBlock";
 import { remarkCjkEmphasis } from "./remarkCjkEmphasis";
-import { matchFenceOpen, normalizeMathDelimiters, remarkSafeMath } from "./remarkSafeMath";
+import { normalizeMathDelimiters, remarkSafeMath } from "./remarkSafeMath";
 import styles from "./Markdown.module.css";
+
+export { splitStreamingBlocks };
 
 interface HastNode {
   type: string;
@@ -351,104 +360,82 @@ const SANITIZE_SCHEMA = {
 };
 
 // 禁用单波浪线 `~` 删除线，避免中文范围表达（如 `1~3 秒`、`几万~十几万`）被误判为 `<del>` 并破坏加粗配对。
-const REMARK: Options["remarkPlugins"] = [
-  remarkCjkEmphasis,
-  [remarkGfm, { singleTilde: false }],
-  remarkMath,
-  remarkSafeMath,
+const REMARK_GFM: NonNullable<Options["remarkPlugins"]>[number] = [
+  remarkGfm,
+  { singleTilde: false },
 ];
-const REHYPE_STREAMING_TAIL: Options["rehypePlugins"] = [
-  rehypeRaw,
-  rehypeProtectLocalLinks,
-  [rehypeSanitize, SANITIZE_SCHEMA],
-  [rehypeKatex, { throwOnError: false, strict: false, errorColor: "inherit", trust: false }],
+const REHYPE_KATEX_PLUGIN: NonNullable<Options["rehypePlugins"]>[number] = [
+  rehypeKatex,
+  { throwOnError: false, strict: false, errorColor: "inherit", trust: false },
 ];
-// 流式末块只跳过高亮，完成后按整篇语义解析（引用定义、松散列表可能跨空行）。
-const REHYPE: Options["rehypePlugins"] = [
-  ...REHYPE_STREAMING_TAIL,
-  [rehypeHighlight, { detect: false, ignoreMissing: true }],
+const REHYPE_SANITIZE_PLUGIN: NonNullable<Options["rehypePlugins"]>[number] = [
+  rehypeSanitize,
+  SANITIZE_SCHEMA,
+];
+const REHYPE_HIGHLIGHT_PLUGIN: NonNullable<Options["rehypePlugins"]>[number] = [
+  rehypeHighlight,
+  { detect: false, ignoreMissing: true },
 ];
 
-/** 统计一行里真实的 `<details>` 开闭次数，跳过反引号行内代码。 */
-function scanDetailsDepth(line: string, depth: number): number {
-  let i = 0;
-  while (i < line.length) {
-    if (line[i] === "`") {
-      let ticks = 1;
-      while (line[i + ticks] === "`") ticks += 1;
-      const end = line.indexOf("`".repeat(ticks), i + ticks);
-      if (end < 0) return depth;
-      i = end + ticks;
-      continue;
+// 按内容特征缓存插件组合（bitmask）：纯文本跳过数学、HTML 清洗、KaTeX 与高亮，提速 3×+。
+const REMARK_CACHE = new Map<number, Options["remarkPlugins"]>();
+const REHYPE_CACHE = new Map<number, Options["rehypePlugins"]>();
+
+function getRemarkPlugins(hasStar: boolean, hasMath: boolean): Options["remarkPlugins"] {
+  const key = (hasStar ? 1 : 0) | (hasMath ? 2 : 0);
+  let plugins = REMARK_CACHE.get(key);
+  if (!plugins) {
+    plugins = [];
+    if (hasStar) plugins.push(remarkCjkEmphasis);
+    plugins.push(REMARK_GFM);
+    if (hasMath) {
+      plugins.push(remarkMath);
+      plugins.push(remarkSafeMath);
     }
-    const rest = line.slice(i);
-    const open = /^<details(?=[\s>/])/i.exec(rest);
-    if (open) {
-      depth += 1;
-      i += open[0].length;
-      continue;
-    }
-    const close = /^<\/details>/i.exec(rest);
-    if (close) {
-      depth = Math.max(0, depth - 1);
-      i += close[0].length;
-      continue;
-    }
-    i += 1;
+    REMARK_CACHE.set(key, plugins);
   }
-  return depth;
+  return plugins;
 }
 
-/** 流式分块器：按顶层空行切分独立块（严格保护围栏代码块、`$$` 公式块与 `<details>` 折叠块），使已定稿块零重解析。 */
-export function splitStreamingBlocks(source: string): string[] {
-  const lines = source.split("\n");
-  const blocks: string[] = [];
-  let buf: string[] = [];
-  let fenceCloseRe: RegExp | null = null;
-  let inMathBlock = false;
-  let detailsDepth = 0;
-
-  for (const line of lines) {
-    if (fenceCloseRe) {
-      buf.push(line);
-      if (fenceCloseRe.test(line)) fenceCloseRe = null;
-      continue;
+function getRehypePlugins(
+  hasHtml: boolean,
+  hasMath: boolean,
+  needHighlight: boolean,
+): Options["rehypePlugins"] {
+  const key = (hasHtml ? 1 : 0) | (hasMath ? 2 : 0) | (needHighlight ? 4 : 0);
+  let plugins = REHYPE_CACHE.get(key);
+  if (!plugins) {
+    plugins = [];
+    if (hasHtml) {
+      plugins.push(rehypeRaw, rehypeProtectLocalLinks, REHYPE_SANITIZE_PLUGIN);
     }
-    const closeRe = matchFenceOpen(line);
-    if (closeRe) {
-      fenceCloseRe = closeRe;
-      buf.push(line);
-      continue;
-    }
-    if (/^[ \t]*\$\$[ \t]*$/.test(line)) {
-      inMathBlock = !inMathBlock;
-      buf.push(line);
-      continue;
-    }
-    detailsDepth = scanDetailsDepth(line, detailsDepth);
-
-    if (!inMathBlock && detailsDepth === 0 && line.trim() === "") {
-      if (buf.length > 0) {
-        blocks.push(buf.join("\n"));
-        buf = [];
-      }
-      continue;
-    }
-    buf.push(line);
+    if (hasMath) plugins.push(REHYPE_KATEX_PLUGIN);
+    if (needHighlight) plugins.push(REHYPE_HIGHLIGHT_PLUGIN);
+    REHYPE_CACHE.set(key, plugins);
   }
-  if (buf.length > 0) blocks.push(buf.join("\n"));
-  return blocks.length > 0 ? blocks : [source];
+  return plugins;
 }
 
 const MarkdownBlock = memo(function MarkdownBlock(props: { source: string; light?: boolean }) {
+  const { source, light = false } = props;
+  const { remarkPlugins, rehypePlugins } = useMemo(() => {
+    const hasStar = source.includes("*");
+    const hasMath = source.includes("$") || source.includes("\\(") || source.includes("\\[");
+    const hasHtml = source.includes("<");
+    const hasFence = source.includes("```") || source.includes("~~~");
+    return {
+      remarkPlugins: getRemarkPlugins(hasStar, hasMath),
+      rehypePlugins: getRehypePlugins(hasHtml, hasMath, !light && hasFence),
+    };
+  }, [source, light]);
   return (
     <ReactMarkdown
-      remarkPlugins={REMARK}
-      rehypePlugins={props.light ? REHYPE_STREAMING_TAIL : REHYPE}
+      remarkPlugins={remarkPlugins}
+      rehypePlugins={rehypePlugins}
       urlTransform={safeUrlTransform}
       components={MARKDOWN_COMPONENTS}
     >
-      {props.source}
+      {source}
     </ReactMarkdown>
   );
 });
@@ -461,11 +448,29 @@ export const Markdown = memo(function Markdown(props: {
   onCopy?: (text: string) => Promise<boolean>;
 }) {
   const { onOpenLink, onResolveImage, onCopy, streaming = false } = props;
-  const source = useMemo(() => normalizeMathDelimiters(props.text), [props.text]);
-  const blocks = useMemo(
-    () => (streaming && source.length > 320 ? splitStreamingBlocks(source) : null),
-    [streaming, source],
-  );
+  const blockCacheRef = useRef(createStreamingBlockCache());
+  const stickyBlocksRef = useRef<string[] | null>(null);
+
+  const { blocks, fullSource } = useMemo(() => {
+    if (streaming && props.text.length > 320) {
+      const next = updateStreamingBlocks(blockCacheRef.current, props.text);
+      stickyBlocksRef.current = next;
+      return { blocks: next, fullSource: "" };
+    }
+    if (
+      !streaming &&
+      stickyBlocksRef.current &&
+      stickyBlocksRef.current.length > 1 &&
+      props.text === blockCacheRef.current.rawSource &&
+      !hasCrossBlockDefinitions(props.text)
+    ) {
+      // 回复结束且无跨块引用定义时原地保留已定稿块，避免整篇销毁重挂载与 Mermaid 闪烁。
+      return { blocks: stickyBlocksRef.current, fullSource: "" };
+    }
+    stickyBlocksRef.current = null;
+    return { blocks: null, fullSource: normalizeMathDelimiters(props.text) };
+  }, [streaming, props.text]);
+
   const runtime = useMemo<MarkdownRuntime>(
     () => ({ streaming, onOpenLink, onResolveImage, onCopy }),
     [streaming, onOpenLink, onResolveImage, onCopy],
@@ -476,10 +481,14 @@ export const Markdown = memo(function Markdown(props: {
       <div className={streaming ? `${styles.md} ${styles.streaming}` : styles.md}>
         {blocks && blocks.length > 1 ? (
           blocks.map((block, idx) => (
-            <MarkdownBlock key={idx} source={block} light={idx === blocks.length - 1} />
+            <MarkdownBlock
+              key={idx}
+              source={block}
+              light={streaming && idx === blocks.length - 1}
+            />
           ))
         ) : (
-          <MarkdownBlock source={source} light={streaming} />
+          <MarkdownBlock source={blocks ? (blocks[0] ?? "") : fullSource} light={streaming} />
         )}
       </div>
     </MarkdownCtx.Provider>

@@ -252,6 +252,7 @@ async fn run_loop(
     let mut unauth_requests: u8 = 0;
     let mut controls = std::collections::VecDeque::new();
     let mut prefer_sync = false;
+    let mut frames_enabled = false;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -262,6 +263,11 @@ async fn run_loop(
         let catching_up = sync
             .catchup_until
             .is_some_and(|target| sync.last_sent < target);
+        let enable_frames = !catching_up && principal.is_some();
+        if frames_enabled != enable_frames {
+            frames_enabled = enable_frames;
+            writer.set_frames(enable_frames.then(|| Arc::clone(&frames)));
+        }
         tokio::select! {
             biased;
             _ = shutdown_rx.changed() => {
@@ -407,14 +413,6 @@ async fn run_loop(
                     }
                     Err(broadcast::error::RecvError::Closed) => events = None,
                     Ok(_) => {}
-                }
-            }
-            envelope = frames.recv(), if !catching_up && principal.is_some() && can_send_data => {
-                if matches!(
-                    writer.try_send_data(ServerFrame::Event { envelope }),
-                    SendState::Closed
-                ) {
-                    break;
                 }
             }
         }

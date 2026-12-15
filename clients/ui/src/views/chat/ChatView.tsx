@@ -228,6 +228,7 @@ function ChatScroll(props: {
   const loadError = useMesh((s) => s.sessionLoadErrors[props.session.id] ?? null);
   const narrowView = useMesh((s) => s.narrowView);
   const visible = !props.narrow || narrowView !== "list";
+  const pageActive = !props.narrow || narrowView === "chat";
   const read = useCallback(() => {
     const s = useMesh.getState();
     const hasTarget = s.notificationTarget !== null;
@@ -289,6 +290,7 @@ function ChatScroll(props: {
     loadEarlierFailed: timeline.loadEarlierFailed,
     connected,
     visible,
+    narrow: props.narrow,
     activeMatchKey: props.activeMatchKey,
     notificationTarget,
     onLoadEarlier,
@@ -321,6 +323,7 @@ function ChatScroll(props: {
             bottomSpacerRef={bottomSpacerRef}
             matchedKeys={props.matchedKeys}
             activeMatchKey={props.activeMatchKey}
+            active={pageActive}
           />
           {!props.session.parent_id ? <Collaboration session={props.session} /> : null}
         </div>

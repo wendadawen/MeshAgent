@@ -7,6 +7,8 @@ import { capabilities, isOnThisMachine } from "./connection";
 import { compareSemver } from "./format";
 import { filterVisibleModels } from "./modelPrefs";
 import { useMesh } from "./store";
+import { sessionById, sessionGroups } from "./sessionIndex";
+export { sessionById, sessionGroups };
 import { EMPTY_TIMELINE } from "./timeline";
 import { useUpdater } from "./updater";
 import type {
@@ -67,11 +69,11 @@ const NO_MODELS: ModelInfo[] = [];
 const NO_QUEUE: QueuedMessage[] = [];
 
 export function useActiveSession(): Session | null {
-  return useMesh((s) => s.sessions.find((x) => x.id === s.activeId) ?? null);
+  return useMesh((s) => sessionById(s.sessions, s.activeId) ?? null);
 }
 
 export function useSession(sessionId: string | null): Session | null {
-  return useMesh((s) => (sessionId ? (s.sessions.find((x) => x.id === sessionId) ?? null) : null));
+  return useMesh((s) => sessionById(s.sessions, sessionId) ?? null);
 }
 
 export function useModels(kind: ProviderKind | undefined): ModelInfo[] {
@@ -112,10 +114,7 @@ export function isBusy(session: Session | null | undefined): boolean {
 export function useTaskOwnerIds(sessionId: string): string[] {
   const select = useShallow((s: ReturnType<typeof useMesh.getState>) => [
     sessionId,
-    ...s.sessions
-      .filter((item) => item.parent_id === sessionId && !item.archived)
-      .map((item) => item.id)
-      .sort(),
+    ...(sessionGroups(s.sessions).children.get(sessionId) ?? []),
   ]);
   return useMesh(select);
 }

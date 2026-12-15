@@ -175,17 +175,8 @@ describe("侧栏主会话视图与父归档整体确认", () => {
 
   it("不隐藏等待真人处理的协作：主行标黄、超出预览不被折叠，待处理入口仍可直接审批", async () => {
     const invokeSpy = vi.spyOn(connection, "invoke").mockResolvedValue({
-      type: "session_detail",
-      session: makeSession({
-        id: "c-wait",
-        parent_id: "p4",
-        title: "审批子任务",
-        status: "waiting_approval",
-      }),
-      events: [],
-      has_more: false,
-      queue: [],
-      pending_approvals: [
+      type: "pending",
+      approvals: [
         {
           id: "ap-1",
           session_id: "c-wait",
@@ -195,8 +186,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
           created_at: Date.now() - 5_000,
         },
       ],
-      pending_questions: [],
-      collab: [],
+      questions: [],
     });
     const decideSpy = vi.spyOn(actionsMod, "decide").mockResolvedValue(undefined);
     const sessions = [
@@ -220,7 +210,13 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     expect(p4Row.querySelector('[title="协作等待审批或回答"]')).not.toBeNull();
 
     // 现有「待处理」入口唯一且可直批子会话工具审批，不新增第二个收件箱
-    await waitFor(() => expect(invokeSpy).toHaveBeenCalled());
+    await waitFor(() => expect(invokeSpy).toHaveBeenCalledWith({ type: "list_pending" }));
+    await waitFor(() => {
+      const btns = Array.from(view.container.querySelectorAll("button")).filter((b) =>
+        b.textContent?.includes("待处理"),
+      );
+      expect(btns).toHaveLength(1);
+    });
     const inboxBtns = Array.from(view.container.querySelectorAll("button")).filter((b) =>
       b.textContent?.includes("待处理"),
     );

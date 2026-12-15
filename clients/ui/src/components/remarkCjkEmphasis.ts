@@ -79,19 +79,49 @@ function isWhitespaceOrEof(code: number | null): boolean {
 
 function classify(code: number | null): 0 | 1 | 2 {
   if (isWhitespaceOrEof(code)) return 1;
-  const ch = String.fromCodePoint(code as number);
+  const c = code as number;
+  // ASCII 快路径：避免每个 `*` 定界符前后都分配单字符并执行 Unicode 属性正则。
+  if (c < 128) {
+    if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) return 0;
+    return 2;
+  }
+  if (c >= 0x4e00 && c <= 0x9fff) return 0;
+  if (
+    (c >= 0x3000 && c <= 0x303f) ||
+    (c >= 0xff01 && c <= 0xff60) ||
+    (c >= 0xffe0 && c <= 0xffe6) ||
+    (c >= 0x2018 && c <= 0x201f) ||
+    c === 0x2026 ||
+    c === 0x2014
+  ) {
+    return 2;
+  }
+  const ch = String.fromCodePoint(c);
   if (UNICODE_PUNCT_RE.test(ch)) return 2;
   return 0;
 }
 
 function isCjkIdeograph(code: number | null): boolean {
   if (code === null || code < 0) return false;
+  if (code >= 0x4e00 && code <= 0x9fff) return true;
+  if (code < 0x3040) return false;
   return CJK_RE.test(String.fromCodePoint(code));
 }
 
 function isCjkPunct(code: number | null): boolean {
   if (code === null || code < 0) return false;
-  return CJK_PUNCT_RE.test(String.fromCodePoint(code));
+  if (code < 0x2014) return false;
+  if (
+    (code >= 0x3000 && code <= 0x303f) ||
+    (code >= 0xff01 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6) ||
+    (code >= 0x2018 && code <= 0x201f) ||
+    code === 0x2026 ||
+    code === 0x2014
+  ) {
+    return true;
+  }
+  return code > 0xff60 ? CJK_PUNCT_RE.test(String.fromCodePoint(code)) : false;
 }
 
 const cjkAsteriskAttention: MicromarkConstruct = {

@@ -5,11 +5,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
+use crate::frames::FrameSlots;
+use mesh_protocol::Event;
 use mesh_protocol::{
     ClientFrame, ErrorCode, ErrorPayload, EventEnvelope, LinkInfo, PROTOCOL_VERSION, RpcResult,
     ServerFrame,
 };
-use mesh_transport::{Channel, TransportError};
+use mesh_transport::Channel;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -57,10 +59,15 @@ enum Beat {
     },
 }
 
+enum Incoming {
+    Wire(Box<ServerFrame>),
+    Preview(u64),
+}
+
 enum Wake {
     Cancel,
     ProbeNow,
-    Incoming(Option<Result<Option<Vec<u8>>, TransportError>>),
+    Incoming(Option<Result<Incoming, SessionEnd>>),
     Rpc(Option<PendingRpc>),
     Timer,
 }
@@ -78,13 +85,13 @@ impl Drop for ConnTasks {
 }
 
 struct ConnIo {
-    incoming: mpsc::Receiver<Result<Option<Vec<u8>>, TransportError>>,
+    incoming: mpsc::Receiver<Result<Incoming, SessionEnd>>,
     outgoing: mpsc::Sender<Vec<u8>>,
     tasks: Option<ConnTasks>,
 }
 
 impl ConnIo {
-    fn start(channel: Box<dyn Channel>) -> Self {
+    fn start(channel: Box<dyn Channel>, frames: Arc<FrameSlots>, hub: String) -> Self {
         let channel: Arc<dyn Channel> = Arc::from(channel);
         let reader_ch = Arc::clone(&channel);
         let writer_ch = channel;
@@ -92,12 +99,36 @@ impl ConnIo {
         let (outgoing, mut out_rx) = mpsc::channel::<Vec<u8>>(MAX_PENDING_RPCS);
         let reader = tokio::spawn(async move {
             loop {
-                let item = reader_ch.recv().await;
-                let stop = !matches!(item, Ok(Some(_)));
-                if in_tx.send(item).await.is_err() {
-                    break;
-                }
-                if stop {
+                let item = match reader_ch.recv().await {
+                    Ok(Some(bytes)) => decode_server(&bytes).map(|frame| match frame {
+                        ServerFrame::Event { envelope }
+                            if matches!(envelope.event, Event::WebScreencastFrame { .. }) =>
+                        {
+                            frames.offer(&hub, envelope).map(Incoming::Preview)
+                        }
+                        frame => {
+                            if let ServerFrame::Event { envelope } = &frame {
+                                match &envelope.event {
+                                    Event::WebPreviewFailed { tab_id, .. } => {
+                                        frames.detach(&hub, tab_id)
+                                    }
+                                    Event::WebTargetsChanged { owner_id, .. } => {
+                                        frames.invalidate(&hub, owner_id)
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Some(Incoming::Wire(Box::new(frame)))
+                        }
+                    }),
+                    Ok(None) => Err(SessionEnd::Lost("连接已关闭".into())),
+                    Err(err) => Err(SessionEnd::Lost(err.to_string())),
+                };
+                let Some(item) = item.transpose() else {
+                    continue;
+                };
+                let stop = item.is_err();
+                if in_tx.send(item).await.is_err() || stop {
                     break;
                 }
             }
@@ -144,7 +175,11 @@ impl ConnMachine {
             Ok(pair) => pair,
             Err(end) => return end,
         };
-        let mut io = ConnIo::start(channel);
+        let mut io = ConnIo::start(
+            channel,
+            Arc::clone(&self.args.frames),
+            self.hub_id().to_owned(),
+        );
         let mut pending = Pending::new();
         let end = match self.handshake(&mut io, via).await {
             Ok(view) => {
@@ -155,6 +190,7 @@ impl ConnMachine {
             Err(end) => end,
         };
         io.shutdown(&end, pending, self.hub_id()).await;
+        self.args.frames.disconnect(self.hub_id());
         end
     }
 
@@ -219,7 +255,7 @@ impl ConnMachine {
             _ = wait_rewake(&mut self.wake_rx, rewake_ready_at) => Err(SessionEnd::Rewake),
             _ = tokio::time::sleep_until(deadline) => Err(SessionEnd::Lost("握手超时".into())),
             incoming = io.incoming.recv() => match incoming {
-                Some(Ok(Some(bytes))) => match decode_server(&bytes)? {
+                Some(Ok(Incoming::Wire(frame))) => match *frame {
                     ServerFrame::Welcome {
                         server,
                         latest_seq,
@@ -243,8 +279,8 @@ impl ConnMachine {
                     ServerFrame::Rejected { error } => Err(SessionEnd::from_rejection(error)),
                     _ => Err(SessionEnd::Lost("握手响应无效".into())),
                 },
-                Some(Ok(None)) => Err(SessionEnd::Lost("握手时连接关闭".into())),
-                Some(Err(err)) => Err(SessionEnd::Lost(err.to_string())),
+                Some(Ok(Incoming::Preview(_))) => Err(SessionEnd::Lost("握手响应无效".into())),
+                Some(Err(end)) => Err(end),
                 None => Err(SessionEnd::Lost("读通道已关闭".into())),
             },
         }
@@ -308,13 +344,20 @@ impl ConnMachine {
                     };
                 }
                 Wake::Incoming(item) => match item {
-                    Some(Ok(Some(bytes))) => {
-                        if let Err(end) = self.on_frame(&bytes, &mut view, pending, &mut beat) {
+                    Some(Ok(Incoming::Preview(ticket))) => {
+                        self.args.frames.release(ticket);
+                        if matches!(beat, Beat::WaitAck { .. }) {
+                            beat = Beat::Idle {
+                                next: Instant::now() + self.args.timing.heartbeat_interval,
+                            };
+                        }
+                    }
+                    Some(Ok(Incoming::Wire(frame))) => {
+                        if let Err(end) = self.on_frame(*frame, &mut view, pending, &mut beat) {
                             break end;
                         }
                     }
-                    Some(Ok(None)) => break SessionEnd::Lost("连接已关闭".into()),
-                    Some(Err(err)) => break SessionEnd::Lost(err.to_string()),
+                    Some(Err(end)) => break end,
                     None => break SessionEnd::Lost("读通道已关闭".into()),
                 },
                 Wake::Rpc(None) => break SessionEnd::Cancelled,
@@ -339,6 +382,7 @@ impl ConnMachine {
                     }
                     let id = next_id;
                     next_id = next_id.saturating_add(1);
+                    self.args.frames.command(&hub_id, id, &rpc.command);
                     let frame = ClientFrame::Request {
                         id,
                         command: rpc.command,
@@ -376,12 +420,12 @@ impl ConnMachine {
 
     fn on_frame(
         &mut self,
-        bytes: &[u8],
+        frame: ServerFrame,
         view: &mut LiveView,
         pending: &mut Pending,
         beat: &mut Beat,
     ) -> Result<(), SessionEnd> {
-        match decode_server(bytes)? {
+        match frame {
             ServerFrame::HeartbeatAck { ts } => {
                 let now = now_millis();
                 view.latency_ms = Some(u64::try_from(now.saturating_sub(ts)).unwrap_or(0));
@@ -399,6 +443,9 @@ impl ConnMachine {
                 Ok(())
             }
             ServerFrame::Response { id, result } => {
+                if matches!(result, RpcResult::Err(_)) {
+                    self.args.frames.reject(self.hub_id(), id);
+                }
                 // 收到真实下行响应即证明链路存活，避免高负载/移动网络抖动时误触发心跳超时。
                 if matches!(beat, Beat::WaitAck { .. }) {
                     *beat = Beat::Idle {
@@ -429,7 +476,7 @@ impl ConnMachine {
     }
 
     fn on_event(&mut self, envelope: EventEnvelope, view: &mut LiveView) {
-        // `seq == 0` 为工作区瞬态流式帧（后台任务变化、CDP 画面），直接透传且不污染聊天续传游标。
+        // `seq == 0` 为工作区瞬态控制帧（后台任务变化、网页失败等），直接透传且不污染聊天续传游标。
         if envelope.seq == 0 {
             let _ = self.args.events_tx.send(crate::traits::HubEvent::Envelope {
                 hub_id: self.hub_id().to_owned(),
@@ -501,50 +548,5 @@ fn decode_server(bytes: &[u8]) -> Result<ServerFrame, SessionEnd> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normal_idle_wait_does_not_trigger_a_second_heartbeat() {
-        let start = (SystemTime::now(), Instant::now());
-        let interval = Duration::from_secs(15);
-        let elapsed = interval + Duration::from_millis(2);
-        let idle = (start.0 + elapsed, start.1 + elapsed);
-        assert!(!resumed(start, idle, interval));
-        assert!(resumed(start, (idle.0 + elapsed, idle.1), interval));
-        assert!(!resumed(idle, start, interval));
-    }
-
-    #[tokio::test]
-    async fn lost_session_discards_writer_backlog_instead_of_draining_it() {
-        let (_, incoming) = mpsc::channel(1);
-        let (outgoing, mut queue) = mpsc::channel(2);
-        let (sent, mut received) = mpsc::channel(2);
-        let writer = tokio::spawn(async move {
-            while let Some(item) = queue.recv().await {
-                let _ = sent.send(item).await;
-            }
-        });
-        let io = ConnIo {
-            incoming,
-            outgoing,
-            tasks: Some(ConnTasks {
-                reader: tokio::spawn(std::future::pending()),
-                writer,
-            }),
-        };
-        let (reply, result) = oneshot::channel();
-        let pending = Pending::from([(1, reply)]);
-        assert!(io.outgoing.try_send(vec![1]).is_ok());
-        let end = SessionEnd::Lost("断线".into());
-        tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(biased; io.shutdown(&end, pending, "h"), async {
-                assert!(matches!(result.await, Ok(Err(ConnectorError::Disconnected(_)))));
-                assert!(received.is_closed(), "结算 RPC 前必须已经销毁写任务");
-                assert_eq!(received.recv().await, None, "异常断连不能排空旧队列");
-            });
-        })
-        .await
-        .expect("写任务未按时退出");
-    }
-}
+#[path = "session_tests.rs"]
+mod tests;

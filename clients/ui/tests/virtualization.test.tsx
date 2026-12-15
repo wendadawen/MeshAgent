@@ -78,9 +78,9 @@ describe("useChatScroll virtualization", () => {
     expect(focusWin.end).toBeGreaterThanOrEqual(15);
   });
 
-  it("40 条以内短对话关闭虚拟化以保持零额外开销", () => {
-    const entries = makeEntries(30);
+  it("24 条以内短对话关闭虚拟化以保持零额外开销", () => {
+    const entries = makeEntries(24);
     const win = computeChatWindow(entries, new Map(), 500, 600, false, null);
-    expect(win).toEqual({ start: 0, end: 29, topPx: 0, bottomPx: 0 });
+    expect(win).toEqual({ start: 0, end: 23, topPx: 0, bottomPx: 0 });
   });
 });

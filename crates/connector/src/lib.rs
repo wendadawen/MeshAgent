@@ -4,6 +4,7 @@
 
 pub mod bridge;
 pub mod conn;
+mod frames;
 pub mod notify;
 pub mod pool;
 pub mod store;

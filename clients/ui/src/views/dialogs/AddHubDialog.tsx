@@ -1,8 +1,7 @@
 // 用配对码或扫码添加 Hub 的弹窗。
 
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
-import { QrScanner } from "../../components/QrScanner";
 import { Button, TextInput } from "../../components/controls";
 import { isPlainEnter } from "../../components/keys";
 import { Dialog } from "../../components/overlays";
@@ -12,6 +11,10 @@ import { addHub } from "../../state/hubActions";
 import { closeDialog } from "../../state/ui";
 import { useModalBack } from "../hooks";
 import styles from "./Dialogs.module.css";
+
+const QrScanner = lazy(() =>
+  import("../../components/QrScanner").then((m) => ({ default: m.QrScanner })),
+);
 
 export function Dialogs() {
   const dialog = useMesh((s) => s.dialog);
@@ -65,15 +68,19 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
 
   if (scanning) {
     return (
-      <QrScanner
-        prepareCamera={requestCamera}
-        onClose={() => setScanning(false)}
-        onScanned={(scanned) => {
-          setScanning(false);
-          setCode(scanned);
-          void connectWith(scanned);
-        }}
-      />
+      <Suspense
+        fallback={<div role="dialog" aria-label="扫码配对" data-fullscreen-overlay="true" />}
+      >
+        <QrScanner
+          prepareCamera={requestCamera}
+          onClose={() => setScanning(false)}
+          onScanned={(scanned) => {
+            setScanning(false);
+            setCode(scanned);
+            void connectWith(scanned);
+          }}
+        />
+      </Suspense>
     );
   }
 

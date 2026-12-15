@@ -2,6 +2,7 @@
 
 import type {
   Command,
+  Event,
   ErrorCode,
   ErrorPayload,
   ExternalMcpServer,
@@ -286,4 +287,23 @@ export function createMockHub(
     startLocalHub: () => setRunning(true),
     answer,
   };
+}
+
+/** 与 Hub 一样，只返回仍需真人处理的请求，不读取模拟历史。 */
+export function mockPending(
+  runs: ReadonlyMap<string, { pending?: Event }>,
+  archived: (id: string) => boolean,
+): Reply {
+  const reply: Extract<Reply, { type: "pending" }> = {
+    type: "pending",
+    approvals: [],
+    questions: [],
+  };
+  for (const [id, { pending }] of runs) {
+    if (archived(id)) continue;
+    if (pending?.type === "approval_requested") reply.approvals.push(pending.request);
+    if (pending?.type === "question_requested" && !pending.request.awaiting_parent)
+      reply.questions.push(pending.request);
+  }
+  return reply;
 }

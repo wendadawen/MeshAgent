@@ -11,6 +11,7 @@ import type {
 } from "../bridge/interface";
 import type { Command, EventEnvelope, HubScope, ProviderKind, Reply } from "../protocol";
 import { alertBatch } from "./alertBatch";
+import { clearCollabRefreshes } from "./collabRefresh";
 import { dispatchBack } from "./back";
 import { refreshCollabIfDirty, type CollabTurnEventsState } from "./collaboration";
 import { dropHubDrafts, switchHubDrafts } from "./drafts";
@@ -41,6 +42,7 @@ import {
 import type { Timeline } from "./types";
 import { clearWebTargetSyncState } from "./ui";
 import { initUpdater, onUpdateEvent } from "./updater";
+import { emitWorkspaceEvent } from "./workspaceEvents";
 
 const BATCH_MS = 16;
 type BatchDrainMode = "flush" | "sync_only" | "discard";
@@ -65,6 +67,7 @@ export function updateHubNetwork(hubId: string, patch: HubNetworkPatch): Promise
 /** 切换/移除 Hub 或重连初始化时丢弃旧批次并递增代际号。 */
 const resetHubEpoch = () => {
   drainPendingBatch("discard");
+  clearCollabRefreshes();
   const epoch = rpc.bumpHubEpoch();
   clearQuotaThrottle();
   return epoch;
@@ -73,6 +76,7 @@ const resetHubEpoch = () => {
 /** 同 Hub 重连前先同步刷空已收到的 16ms 批次，避免尾部增量或回合结束被静默吞掉。 */
 const reconnectSameHubEpoch = () => {
   drainPendingBatch("sync_only");
+  clearCollabRefreshes();
   const epoch = rpc.bumpHubEpoch();
   clearQuotaThrottle();
   return epoch;
@@ -204,6 +208,27 @@ export function startConnection(b: ClientBridge): () => void {
     if (event.kind === "state_changed") {
       if (pending.length > 0 && pendingHubId === event.hubId) drain("flush");
       return onConnection(event.connection);
+    }
+    if (event.kind === "envelope_batch") {
+      // 原生已经按时限、条数和字节拆好批次；旧的单件仍须排在前面。
+      if (!event.envelopes.length) return;
+      if (!pending.length) {
+        pendingHubId = event.hubId;
+        pendingEpoch = currentHubEpoch();
+      }
+      for (const envelope of event.envelopes) pending.push(envelope);
+      drain();
+      return;
+    }
+    const type = event.envelope.event.type;
+    if (
+      type === "web_screencast_frame" ||
+      type === "web_preview_failed" ||
+      type === "web_targets_changed"
+    ) {
+      if (pending.length) drain();
+      emitWorkspaceEvent(event.envelope);
+      return;
     }
     pending.push(event.envelope);
     if (!timer) {
@@ -446,6 +471,7 @@ export async function removeHub(hubId: string) {
 /** 当事件流游标不可信（广播溢出或服务端序号倒退）时，统一清空实时时间线并触发重拉。 */
 function invalidateLiveState(options: { resetSessions?: boolean; nextLastSeq?: number } = {}) {
   drainPendingBatch("discard");
+  clearCollabRefreshes();
   loadingBuffers.clear();
   if (options.resetSessions) clearSessionMergeState();
   useMesh.setState((s) => ({

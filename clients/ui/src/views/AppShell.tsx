@@ -1,6 +1,6 @@
 // 应用骨架：宽屏「侧栏 + 主区 + 右侧工作区」三栏，窄屏三页滑动切换；全局快捷键与拖动调宽。
 
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { isNativeImeEvent } from "../components/keys";
 import { Lightbox, Toasts } from "../components/overlays";
@@ -16,10 +16,15 @@ import { ConnBanner } from "./ConnBanner";
 import { UpdateBanner } from "./UpdateBanner";
 import { Dialogs } from "./dialogs/AddHubDialog";
 import { clamp, useDragSize, useModalBack, useNarrow } from "./hooks";
-import { SettingsView } from "./settings/SettingsView";
 import { Sidebar } from "./sidebar/Sidebar";
-import { Workspace } from "./workspace/Workspace";
 import styles from "./AppShell.module.css";
+
+const SettingsView = lazy(() =>
+  import("./settings/SettingsView").then((m) => ({ default: m.SettingsView })),
+);
+const Workspace = lazy(() =>
+  import("./workspace/Workspace").then((m) => ({ default: m.Workspace })),
+);
 
 function StoreToasts() {
   const toasts = useMesh((s) => s.toasts);
@@ -29,7 +34,12 @@ function StoreToasts() {
 export function AppShell() {
   const narrow = useNarrow();
   const [collapsed, setCollapsed] = useState(false);
+  const appRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
+  const sideRafRef = useRef<number | null>(null);
+  const panelRafRef = useRef<number | null>(null);
+  const sidePendingRef = useRef(0);
+  const panelPendingRef = useRef(0);
   const hubId = useMesh((s) => s.hubId);
   const mode = useMesh((s) => s.mode);
   const view = useMesh((s) => s.narrowView);
@@ -59,6 +69,14 @@ export function AppShell() {
   }, [narrow]);
 
   useModalBack(() => openLightbox(null), lightbox !== null);
+
+  useEffect(
+    () => () => {
+      if (sideRafRef.current !== null) window.cancelAnimationFrame(sideRafRef.current);
+      if (panelRafRef.current !== null) window.cancelAnimationFrame(panelRafRef.current);
+    },
+    [],
+  );
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -90,10 +108,22 @@ export function AppShell() {
     sign: 1,
     get: () => usePrefs.getState().sideWidth,
     apply: (w) => {
-      const next = clamp(Math.round(w), SIZE.side.min, SIZE.side.max);
-      document.documentElement.style.setProperty("--side-w", `${next}px`);
+      sidePendingRef.current = clamp(Math.round(w), SIZE.side.min, SIZE.side.max);
+      if (sideRafRef.current !== null) return;
+      sideRafRef.current = window.requestAnimationFrame(() => {
+        sideRafRef.current = null;
+        appRef.current?.style.setProperty("--side-w", `${sidePendingRef.current}px`);
+      });
     },
-    commit: (w) => setPrefs({ sideWidth: clamp(Math.round(w), SIZE.side.min, SIZE.side.max) }),
+    commit: (w) => {
+      if (sideRafRef.current !== null) {
+        window.cancelAnimationFrame(sideRafRef.current);
+        sideRafRef.current = null;
+      }
+      const next = clamp(Math.round(w), SIZE.side.min, SIZE.side.max);
+      appRef.current?.style.removeProperty("--side-w");
+      setPrefs({ sideWidth: next });
+    },
   });
   const dragPanel = useDragSize({
     axis: "x",
@@ -105,24 +135,37 @@ export function AppShell() {
     apply: (w) => {
       const sideW = sideCollapsed ? 0 : usePrefs.getState().sideWidth;
       const max = Math.max(SIZE.panel.min, window.innerWidth - sideW - 300);
-      const next = clamp(Math.round(w), SIZE.panel.min, max);
-      document.documentElement.style.setProperty("--panel-w", `${next}px`);
+      panelPendingRef.current = clamp(Math.round(w), SIZE.panel.min, max);
+      if (panelRafRef.current !== null) return;
+      panelRafRef.current = window.requestAnimationFrame(() => {
+        panelRafRef.current = null;
+        appRef.current?.style.setProperty("--panel-w", `${panelPendingRef.current}px`);
+      });
     },
     commit: (w) => {
+      if (panelRafRef.current !== null) {
+        window.cancelAnimationFrame(panelRafRef.current);
+        panelRafRef.current = null;
+      }
       const sideW = sideCollapsed ? 0 : usePrefs.getState().sideWidth;
       const max = Math.max(SIZE.panel.min, window.innerWidth - sideW - 300);
-      setPrefs({ panelWidth: clamp(Math.round(w), SIZE.panel.min, max) });
+      const next = clamp(Math.round(w), SIZE.panel.min, max);
+      appRef.current?.style.removeProperty("--panel-w");
+      setPrefs({ panelWidth: next });
     },
   });
 
   const modalOpen = dialog !== null || lightbox !== null;
   const panelLayoutOpen = !narrow && mode === "chat" && panelOpen;
-  const panelShown = !modalOpen && (narrow ? view === "panel" : panelLayoutOpen);
-  const sideShown = !modalOpen && (narrow ? view === "list" : !sideCollapsed);
+  const panelMount = narrow ? view === "panel" : panelLayoutOpen;
+  const panelShown = !modalOpen && panelMount;
+  const sideActive = narrow ? view === "list" : !sideCollapsed;
+  const sideShown = !modalOpen && sideActive;
   const mainShown = !modalOpen && (!narrow || view === "chat");
 
   return (
     <div
+      ref={appRef}
       className={styles.app}
       data-narrow={narrow || undefined}
       data-view={narrow ? view : undefined}
@@ -131,7 +174,7 @@ export function AppShell() {
     >
       <aside className={styles.side} inert={!sideShown}>
         <div className={styles.sideIn}>
-          <Sidebar narrow={narrow} onCollapse={() => setCollapsed(true)} />
+          <Sidebar narrow={narrow} active={sideShown} onCollapse={() => setCollapsed(true)} />
         </div>
         <div
           className={styles.sideDrag}
@@ -150,12 +193,14 @@ export function AppShell() {
                 useMesh.setState({ mode: "chat", settingsPage: null, narrowView: "list" })
               }
             >
-              <SettingsView
-                key={hubId ?? "none"}
-                narrow={narrow}
-                collapsed={sideCollapsed}
-                onExpand={() => setCollapsed(false)}
-              />
+              <Suspense fallback={null}>
+                <SettingsView
+                  key={hubId ?? "none"}
+                  narrow={narrow}
+                  collapsed={sideCollapsed}
+                  onExpand={() => setCollapsed(false)}
+                />
+              </Suspense>
             </ErrorBoundary>
           ) : (
             <ChatView
@@ -175,7 +220,11 @@ export function AppShell() {
         />
         <div className={styles.panelIn}>
           <ErrorBoundary onReset={() => setNarrowView("chat")}>
-            <Workspace narrow={narrow} />
+            {panelMount ? (
+              <Suspense fallback={null}>
+                <Workspace narrow={narrow} />
+              </Suspense>
+            ) : null}
           </ErrorBoundary>
         </div>
       </aside>

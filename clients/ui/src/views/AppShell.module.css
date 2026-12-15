@@ -13,15 +13,21 @@
 }
 
 .side {
-  position: relative;
-  flex: none;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 6;
   width: var(--side-w);
   overflow: hidden;
   border-right: 1px solid var(--color-line);
   background: var(--color-bg-side);
+  contain: layout paint style;
+  transform: translateX(0);
+  visibility: visible;
   transition:
-    width 0.3s var(--ease-spring),
-    border-color 0.24s var(--ease-spring);
+    transform 0.26s var(--ease-spring),
+    visibility 0s;
 }
 
 .sideIn {
@@ -30,8 +36,12 @@
 }
 
 .app[data-collapsed] .side {
-  width: 0;
   border-right-color: transparent;
+  transform: translateX(-100%);
+  visibility: hidden;
+  transition:
+    transform 0.26s var(--ease-spring),
+    visibility 0s linear 0.26s;
 }
 
 .sideDrag {
@@ -72,7 +82,17 @@
   flex: 1;
   flex-direction: column;
   min-width: 0;
+  margin-left: var(--side-w);
+  margin-right: 0;
   background: var(--color-bg);
+}
+
+.app[data-collapsed] .main {
+  margin-left: 0;
+}
+
+.app[data-panel] .main {
+  margin-right: var(--panel-open-w);
 }
 
 .stageEnter {
@@ -92,37 +112,43 @@
 }
 
 .panel {
-  position: relative;
-  flex: none;
-  width: 0;
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 6;
+  width: var(--panel-open-w);
   overflow: hidden;
   border-left: 1px solid transparent;
   background: var(--color-bg);
+  contain: layout paint style;
+  transform: translateX(100%);
+  visibility: hidden;
   transition:
-    width 0.3s var(--ease-spring),
-    border-color 0.24s var(--ease-spring);
+    transform 0.26s var(--ease-spring),
+    visibility 0s linear 0.26s;
 }
 
 .app[data-panel] .panel {
-  width: var(--panel-open-w);
   border-left-color: var(--color-line);
+  transform: translateX(0);
+  visibility: visible;
+  transition:
+    transform 0.26s var(--ease-spring),
+    visibility 0s;
 }
 
 .panelIn {
-  /* 外层宽度动画仅负责裁切，内部从挂载起就按展开后的真实宽度排版。 */
+  /* 外层合成位移仅负责滑入滑出，内部始终按真实展开宽度排版，避免逐帧重排。 */
   width: calc(var(--panel-open-w) - 1px);
   min-width: 280px;
   height: 100%;
   opacity: 0;
-  transform: translateX(12px);
-  transition:
-    opacity 0.24s var(--ease-spring),
-    transform 0.3s var(--ease-spring);
+  transition: opacity 0.2s var(--ease-spring);
 }
 
 .app[data-panel] .panelIn {
   opacity: 1;
-  transform: none;
 }
 
 .panelDrag {
@@ -171,9 +197,13 @@
   z-index: 1;
   width: auto;
   border: 0;
+  contain: layout paint style;
+  transform: none;
+  visibility: visible;
   transition:
     transform 0.34s var(--ease-spring),
-    opacity 0.3s var(--ease-spring);
+    opacity 0.3s var(--ease-spring),
+    visibility 0s;
 }
 
 .app[data-narrow] .sideIn,
@@ -193,17 +223,38 @@
   inset: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
     env(safe-area-inset-left);
   z-index: 2;
-  transition: transform 0.34s var(--ease-spring);
+  margin: 0;
+  contain: layout paint style;
+  visibility: visible;
+  transition:
+    transform 0.34s var(--ease-spring),
+    visibility 0s;
 }
 
 .app[data-view="list"] .main {
   transform: translateX(100%);
+  visibility: hidden;
+  transition:
+    transform 0.34s var(--ease-spring),
+    visibility 0s linear 0.34s;
+}
+
+.app[data-view="panel"] .main {
+  visibility: hidden;
+  transition:
+    transform 0.34s var(--ease-spring),
+    visibility 0s linear 0.34s;
 }
 
 .app[data-narrow]:not([data-view="list"]) .side {
   transform: translateX(-24%);
   opacity: 0;
   pointer-events: none;
+  visibility: hidden;
+  transition:
+    transform 0.34s var(--ease-spring),
+    opacity 0.3s var(--ease-spring),
+    visibility 0s linear 0.34s;
 }
 
 .app[data-narrow] .panel {
@@ -213,10 +264,18 @@
   z-index: 3;
   width: auto;
   border: 0;
+  contain: layout paint style;
   transform: translateX(100%);
-  transition: transform 0.34s var(--ease-spring);
+  visibility: hidden;
+  transition:
+    transform 0.34s var(--ease-spring),
+    visibility 0s linear 0.34s;
 }
 
 .app[data-view="panel"] .panel {
   transform: none;
+  visibility: visible;
+  transition:
+    transform 0.34s var(--ease-spring),
+    visibility 0s;
 }

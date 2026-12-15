@@ -9,11 +9,12 @@ import { capabilities } from "../../state/connection";
 import { useMesh } from "../../state/store";
 import { openDialog, openSettings } from "../../state/ui";
 import { isActiveTopSession, SessionList, type SessionViewFilter } from "./SessionList";
-import { SessionRow } from "./SessionRow";
+import { SessionRow, SidebarActiveCtx } from "./SessionRow";
 import { HubMenu, InboxMenu } from "./SidebarMenus";
 import styles from "./Sidebar.module.css";
 
-export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
+export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: () => void }) {
+  const sideActive = props.active ?? true;
   const [query, setQuery] = useState("");
   const [viewFilter, setViewFilter] = useState<SessionViewFilter>("project");
   const [archOpen, setArchOpen] = useState(false);
@@ -60,145 +61,151 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
   const canScan = capabilities().canScanQr;
 
   return (
-    <div className={styles.side}>
-      <div className={styles.top}>
-        <HubMenu />
-        <span className={styles.spacer} />
-        {props.narrow ? (
-          <>
-            {canScan ? (
-              <IconButton
-                title="扫码添加 Hub"
-                onClick={() => openDialog({ kind: "addHub", scan: true })}
-              >
-                <Icon name="scan" size={16} />
+    <SidebarActiveCtx.Provider value={sideActive}>
+      <div className={styles.side}>
+        <div className={styles.top}>
+          <HubMenu />
+          <span className={styles.spacer} />
+          {props.narrow ? (
+            <>
+              {canScan ? (
+                <IconButton
+                  title="扫码添加 Hub"
+                  onClick={() => openDialog({ kind: "addHub", scan: true })}
+                >
+                  <Icon name="scan" size={16} />
+                </IconButton>
+              ) : null}
+              <IconButton title="设置" onClick={() => openSettings()}>
+                <Icon name="gear" size={16} />
+              </IconButton>
+            </>
+          ) : (
+            <IconButton title="收起侧栏" onClick={props.onCollapse}>
+              <Icon name="sidebar" size={15} />
+            </IconButton>
+          )}
+        </div>
+
+        <div className={styles.actions}>
+          <button
+            type="button"
+            className={styles.newBtn}
+            disabled={!online}
+            onClick={() => openNewChat()}
+          >
+            <Icon name="compose" size={14} />
+            新建会话
+          </button>
+          <label className={styles.search}>
+            <Icon name="search" size={14} />
+            <input
+              value={query}
+              placeholder="搜索会话"
+              autoComplete="off"
+              onChange={(e) => setQuery(e.target.value)}
+              onCompositionStart={ime.onCompositionStart}
+              onCompositionEnd={ime.onCompositionEnd}
+              onKeyDown={(e) => {
+                if (ime.shouldIgnoreKeyDown(e)) return;
+                if (e.key === "Escape" && query) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setQuery("");
+                }
+              }}
+            />
+            {query ? (
+              <IconButton size="row" title="清空搜索" onClick={() => setQuery("")}>
+                <Icon name="x" size={13} />
               </IconButton>
             ) : null}
-            <IconButton title="设置" onClick={() => openSettings()}>
+          </label>
+          <InboxMenu />
+        </div>
+
+        {!query.trim() && topCount > 0 ? (
+          <div className={styles.filterWrap}>
+            <Segmented
+              value={viewFilter}
+              onChange={setViewFilter}
+              options={[
+                ["project", "项目"],
+                ["active", activeCount > 0 ? `活跃 ${activeCount}` : "活跃"],
+                ["recent", "最近"],
+              ]}
+            />
+          </div>
+        ) : null}
+
+        <div className={styles.list}>
+          <SessionList query={query} filter={viewFilter} narrow={props.narrow} />
+        </div>
+
+        {archived.length > 0 && !query.trim() ? (
+          <div className={styles.arch}>
+            <button
+              type="button"
+              className={styles.archHead}
+              onClick={() => setArchOpen((v) => !v)}
+            >
+              <Icon name={archOpen ? "chevD" : "chevR"} size={13} />
+              已归档
+              <span className={styles.archCount}>{archived.length}</span>
+            </button>
+            {archOpen
+              ? archived.map((s) => {
+                  const count = kidsByParent.get(s.id) ?? 0;
+                  return (
+                    <SessionRow
+                      key={s.id}
+                      session={s}
+                      active={!props.narrow && s.id === activeId}
+                      unread={false}
+                      pinned={false}
+                      runStartedAt={null}
+                      note={count > 0 ? `含 ${count} 条归档协作` : undefined}
+                      actionsDisabled={!online}
+                      onSelect={handleSelect}
+                      onArchive={handleRestore}
+                    />
+                  );
+                })
+              : null}
+          </div>
+        ) : null}
+
+        {props.narrow ? null : (
+          <div className={styles.foot}>
+            <button
+              type="button"
+              className={settingsOpen ? `${styles.footBtn} ${styles.footOn}` : styles.footBtn}
+              onClick={() => openSettings()}
+            >
               <Icon name="gear" size={16} />
-            </IconButton>
-          </>
-        ) : (
-          <IconButton title="收起侧栏" onClick={props.onCollapse}>
-            <Icon name="sidebar" size={15} />
-          </IconButton>
+              设置
+            </button>
+            <button
+              type="button"
+              className={styles.procBtn}
+              disabled={!online}
+              title={
+                online
+                  ? aliveCount > 0
+                    ? `${aliveCount} 个后台进程，点击管理`
+                    : "管理后台进程"
+                  : `${aliveCount} 个后台进程`
+              }
+              onClick={() => {
+                if (online) openSettings("host");
+              }}
+            >
+              <StatusDot tone={aliveCount > 0 ? "online" : "offline"} />
+              <span>{aliveCount} 进程</span>
+            </button>
+          </div>
         )}
       </div>
-
-      <div className={styles.actions}>
-        <button
-          type="button"
-          className={styles.newBtn}
-          disabled={!online}
-          onClick={() => openNewChat()}
-        >
-          <Icon name="compose" size={14} />
-          新建会话
-        </button>
-        <label className={styles.search}>
-          <Icon name="search" size={14} />
-          <input
-            value={query}
-            placeholder="搜索会话"
-            autoComplete="off"
-            onChange={(e) => setQuery(e.target.value)}
-            onCompositionStart={ime.onCompositionStart}
-            onCompositionEnd={ime.onCompositionEnd}
-            onKeyDown={(e) => {
-              if (ime.shouldIgnoreKeyDown(e)) return;
-              if (e.key === "Escape" && query) {
-                e.preventDefault();
-                e.stopPropagation();
-                setQuery("");
-              }
-            }}
-          />
-          {query ? (
-            <IconButton size="row" title="清空搜索" onClick={() => setQuery("")}>
-              <Icon name="x" size={13} />
-            </IconButton>
-          ) : null}
-        </label>
-        <InboxMenu />
-      </div>
-
-      {!query.trim() && topCount > 0 ? (
-        <div className={styles.filterWrap}>
-          <Segmented
-            value={viewFilter}
-            onChange={setViewFilter}
-            options={[
-              ["project", "项目"],
-              ["active", activeCount > 0 ? `活跃 ${activeCount}` : "活跃"],
-              ["recent", "最近"],
-            ]}
-          />
-        </div>
-      ) : null}
-
-      <div className={styles.list}>
-        <SessionList query={query} filter={viewFilter} narrow={props.narrow} />
-      </div>
-
-      {archived.length > 0 && !query.trim() ? (
-        <div className={styles.arch}>
-          <button type="button" className={styles.archHead} onClick={() => setArchOpen((v) => !v)}>
-            <Icon name={archOpen ? "chevD" : "chevR"} size={13} />
-            已归档
-            <span className={styles.archCount}>{archived.length}</span>
-          </button>
-          {archOpen
-            ? archived.map((s) => {
-                const count = kidsByParent.get(s.id) ?? 0;
-                return (
-                  <SessionRow
-                    key={s.id}
-                    session={s}
-                    active={!props.narrow && s.id === activeId}
-                    unread={false}
-                    pinned={false}
-                    runStartedAt={null}
-                    note={count > 0 ? `含 ${count} 条归档协作` : undefined}
-                    actionsDisabled={!online}
-                    onSelect={handleSelect}
-                    onArchive={handleRestore}
-                  />
-                );
-              })
-            : null}
-        </div>
-      ) : null}
-
-      {props.narrow ? null : (
-        <div className={styles.foot}>
-          <button
-            type="button"
-            className={settingsOpen ? `${styles.footBtn} ${styles.footOn}` : styles.footBtn}
-            onClick={() => openSettings()}
-          >
-            <Icon name="gear" size={16} />
-            设置
-          </button>
-          <button
-            type="button"
-            className={styles.procBtn}
-            disabled={!online}
-            title={
-              online
-                ? aliveCount > 0
-                  ? `${aliveCount} 个后台进程，点击管理`
-                  : "管理后台进程"
-                : `${aliveCount} 个后台进程`
-            }
-            onClick={() => {
-              if (online) openSettings("host");
-            }}
-          >
-            <StatusDot tone={aliveCount > 0 ? "online" : "offline"} />
-            <span>{aliveCount} 进程</span>
-          </button>
-        </div>
-      )}
-    </div>
+    </SidebarActiveCtx.Provider>
   );
 }

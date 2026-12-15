@@ -10,7 +10,10 @@ async function boot(scenario?: MockScenario) {
   await bridge.pairHub("ma1-mock-first");
   await bridge.connect(MOCK_HUB_ID);
   const events: EventEnvelope[] = [];
-  bridge.subscribe((ev) => ev.kind === "envelope" && events.push(ev.envelope));
+  bridge.subscribe((ev) => {
+    if (ev.kind === "envelope_batch") events.push(...ev.envelopes);
+    else if (ev.kind === "envelope") events.push(ev.envelope);
+  });
   const call = (cmd: Command) => bridge.invoke(MOCK_HUB_ID, cmd);
   const fail = (cmd: Command, code: string) => expect(call(cmd)).rejects.toMatchObject({ code });
   const detail = async (id: string, before_seq: number | null = null) => {
@@ -52,6 +55,15 @@ describe("mockCollab 显式协作模拟场景", () => {
     window.history.replaceState({}, "", "/?scenario=collaboration");
     const { call, fail, detail, turnEvs, events } = await boot();
     const d = await detail(COLLAB_PARENT_ID);
+    expect(await call({ type: "get_collab_snapshot", parent_id: COLLAB_PARENT_ID })).toEqual({
+      type: "collab_snapshot",
+      collab: d.collab,
+    });
+    expect(await call({ type: "list_pending" })).toEqual({
+      type: "pending",
+      approvals: [],
+      questions: [],
+    });
     const turns = d.collab?.flatMap((x) => x.turns) ?? [];
     expect([d.collab?.length, turns.length, d.session.unread]).toEqual([4, 8, true]);
     expect(turns.every((t) => t.summary === null && t.error === null)).toBe(true);

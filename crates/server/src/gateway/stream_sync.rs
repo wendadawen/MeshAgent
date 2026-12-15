@@ -7,7 +7,7 @@ use mesh_protocol::{
     ClientFrame, ErrorCode, ErrorPayload, Event, EventEnvelope, RpcResult, ServerFrame,
 };
 use mesh_transport::Channel;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::gateway::AppState;
 use crate::gateway::auth::{AuthService, Principal};
@@ -200,6 +200,7 @@ type OutboundItem = (ServerFrame, Option<oneshot::Sender<bool>>);
 pub(super) struct OutboundWriter {
     control_tx: mpsc::Sender<OutboundItem>,
     data_tx: mpsc::Sender<OutboundItem>,
+    frames_tx: watch::Sender<Option<Arc<WebFrames>>>,
     heartbeat_ack: Arc<StdMutex<Option<i64>>>,
     heartbeat_notify: Arc<tokio::sync::Notify>,
     terminal_tx: Arc<StdMutex<Option<oneshot::Sender<Terminal>>>>,
@@ -216,6 +217,7 @@ impl OutboundWriter {
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAP);
         let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE_CAP);
         let (terminal_tx, terminal_rx) = oneshot::channel();
+        let (frames_tx, frames_rx) = watch::channel(None);
         let heartbeat_ack = Arc::new(StdMutex::new(None));
         let heartbeat_notify = Arc::new(tokio::sync::Notify::new());
         let handle = tokio::spawn(run_writer(
@@ -225,15 +227,22 @@ impl OutboundWriter {
             Arc::clone(&heartbeat_ack),
             Arc::clone(&heartbeat_notify),
             terminal_rx,
+            frames_rx,
         ));
         let writer = Self {
             control_tx,
             data_tx,
+            frames_tx,
             heartbeat_ack,
             heartbeat_notify,
             terminal_tx: Arc::new(StdMutex::new(Some(terminal_tx))),
         };
         (writer, handle)
+    }
+
+    /// 仅在实时阶段开放画面槽；写任务空闲时才从槽里取最新帧，绝不挤占可靠数据队列。
+    pub(super) fn set_frames(&self, frames: Option<Arc<WebFrames>>) {
+        self.frames_tx.send_replace(frames);
     }
 
     pub(super) async fn send_and_wait(&self, control: bool, frame: ServerFrame) -> bool {
@@ -310,7 +319,9 @@ async fn run_writer(
     heartbeat_ack: Arc<StdMutex<Option<i64>>>,
     heartbeat_notify: Arc<tokio::sync::Notify>,
     mut terminal_rx: oneshot::Receiver<Terminal>,
+    mut frames_rx: watch::Receiver<Option<Arc<WebFrames>>>,
 ) {
+    let mut frames: Option<Arc<WebFrames>> = None;
     let mut terminal_closed = false;
     let mut prefer_data = false;
     loop {
@@ -360,7 +371,17 @@ async fn run_writer(
                 Some(item) = control_rx.recv() => item,
                 _ = notified => continue,
                 Some(item) = data_rx.recv() => item,
-                else => break,
+                changed = frames_rx.changed() => {
+                    if changed.is_err() { break; }
+                    frames = frames_rx.borrow_and_update().clone();
+                    continue;
+                }
+                envelope = async {
+                    match &frames {
+                        Some(slots) => slots.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => (ServerFrame::Event { envelope }, None),
             }
         };
         let ok = send_frame(channel.as_ref(), frame).await;

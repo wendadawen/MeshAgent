@@ -6,8 +6,6 @@
 //    并将 `\(...\)`（含跨行与邻接 `$` 保护）规范化为行内显式 `$$...$$`；
 // 4. L2 AST 安全校验：区分显式公式与单 `$`，防 Shell `$$`、代码模板 `${var}`、金额区间与裸中文散文误触发 KaTeX。
 
-import katex from "katex";
-
 interface MdastPosition {
   start?: { offset?: number };
   end?: { offset?: number };
@@ -216,20 +214,48 @@ function isLikelyProseOrCode(expr: string, explicit: boolean): boolean {
 const LATEX_VALID_CACHE = new Map<string, boolean>();
 const LATEX_CACHE_LIMIT = 512;
 
+/**
+ * 轻量词法/结构校验：替代同步 `katex.renderToString`，消除流式半截公式异常风暴与合法公式双遍渲染。
+ * 校验项：括号 `{}` 配对、无末尾悬挂反斜杠、无裸露未转义 `%` / 独立 `&`、无未花括号包裹的双下标/上标。
+ */
+function passesLightweightLatexCheck(expr: string): boolean {
+  let braceDepth = 0;
+  let envDepth = 0;
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr.charCodeAt(i);
+    if (ch === 92) {
+      // 末尾悬挂反斜杠（流式未闭合控制序列）
+      if (i + 1 >= expr.length) return false;
+      if (expr.startsWith("\\begin{", i)) envDepth += 1;
+      else if (expr.startsWith("\\end{", i)) {
+        envDepth -= 1;
+        if (envDepth < 0) return false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === 123) braceDepth += 1;
+    else if (ch === 125) {
+      braceDepth -= 1;
+      if (braceDepth < 0) return false;
+    } else if (ch === 37) {
+      // 未转义 `%` 在 LaTeX 中会注释掉后续内容
+      return false;
+    } else if (ch === 38 && envDepth === 0) {
+      // 非 `\begin{...}` 环境内的裸 `&` 会触发 KaTeX 对齐报错
+      return false;
+    } else if ((ch === 95 || ch === 94) && i + 1 < expr.length) {
+      const next = expr.charCodeAt(i + 1);
+      if (next === ch) return false;
+    }
+  }
+  return braceDepth === 0 && envDepth === 0;
+}
+
 function isValidInlineLatex(expr: string): boolean {
   const cached = LATEX_VALID_CACHE.get(expr);
   if (cached !== undefined) return cached;
-  let valid = false;
-  try {
-    katex.renderToString(expr, {
-      displayMode: false,
-      throwOnError: true,
-      strict: false,
-    });
-    valid = true;
-  } catch {
-    valid = false;
-  }
+  const valid = passesLightweightLatexCheck(expr);
   if (LATEX_VALID_CACHE.size >= LATEX_CACHE_LIMIT) {
     const oldest = LATEX_VALID_CACHE.keys().next().value;
     if (oldest !== undefined) LATEX_VALID_CACHE.delete(oldest);

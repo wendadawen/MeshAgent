@@ -499,7 +499,7 @@ describe("client 状态与桥接终审回归", () => {
       onInvoke: (_id, cmd) =>
         cmd.type === "get_collab_turn_events"
           ? evReq.promise
-          : cmd.type === "get_session" && cmd.session_id === "p1"
+          : cmd.type === "get_collab_snapshot" && cmd.parent_id === "p1"
             ? (snapN += 1) === 1
               ? snap1.promise
               : snap2.promise
@@ -542,19 +542,26 @@ describe("client 状态与桥接终审回归", () => {
     ingest([env(30, "p1", { type: "collab_turn_updated", turn: t2 })]);
     useMesh.setState({ collabDirty: { p1: true } });
     const pSnap2 = refreshCollabIfDirty("p1");
-    snap2.resolve(
-      detailOf(
-        parent,
-        [],
-        [
-          { ...child1, turns: [{ ...t1, status: "done", end_seq: 20 }, t2] },
-          { ...child1, child_id: "c2", title: "子2", turns: [] },
-        ],
-      ),
-    );
-    await pSnap2;
-    snap1.resolve(detailOf(parent, [], [child1]));
-    await pSnap1;
+    expect(pSnap2).toBe(pSnap1);
+    expect(snapN).toBe(1);
+    snap1.resolve({
+      type: "collab_snapshot",
+      collab: [child1, { ...child1, child_id: "obsolete" }],
+    });
+    await waitFor(() => expect(snapN).toBe(2));
+    expect(useMesh.getState().collabs.p1?.[0]?.turns.map((t) => t.turn_id)).toEqual([
+      "ct-1",
+      "ct-2",
+    ]);
+    snap2.resolve({
+      type: "collab_snapshot",
+      collab: [
+        { ...child1, turns: [{ ...t1, status: "done", end_seq: 20 }, t2] },
+        { ...child1, child_id: "c2", title: "子2", turns: [] },
+      ],
+    });
+    await Promise.all([pSnap1, pSnap2]);
+    expect(snapN).toBe(2);
     expect(useMesh.getState().collabs.p1?.map((c) => c.child_id)).toEqual(["c1", "c2"]);
     expect(useMesh.getState().collabs.p1?.[0]?.turns.map((t) => t.turn_id)).toEqual([
       "ct-1",

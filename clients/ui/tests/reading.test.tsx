@@ -171,8 +171,22 @@ class FakeResizeObserver {
   unobserve() {}
   disconnect() {}
   static flush() {
-    for (const inst of FakeResizeObserver.instances) {
-      inst.cb([], inst as unknown as ResizeObserver);
+    const pending: FrameRequestCallback[] = [];
+    const origRaf = window.requestAnimationFrame;
+    window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      pending.push(cb);
+      return pending.length;
+    };
+    try {
+      for (const inst of FakeResizeObserver.instances) {
+        inst.cb([], inst as unknown as ResizeObserver);
+      }
+      while (pending.length > 0) {
+        const next = pending.shift();
+        next?.(0);
+      }
+    } finally {
+      window.requestAnimationFrame = origRaf;
     }
   }
 }

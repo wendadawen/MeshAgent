@@ -65,6 +65,7 @@ export interface NotifyTarget {
 export type BridgeEvent =
   | { kind: "state_changed"; hubId: string; connection: HubConnectionState }
   | { kind: "envelope"; hubId: string; envelope: EventEnvelope }
+  | { kind: "envelope_batch"; hubId: string; envelopes: EventEnvelope[] }
   | { kind: "stream_lagged" }
   | { kind: "update_changed"; update: UpdateState }
   | { kind: "notification_clicked"; target: NotifyTarget };

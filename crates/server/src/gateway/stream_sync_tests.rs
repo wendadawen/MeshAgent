@@ -157,3 +157,55 @@ async fn ephemeral_forwarder_and_lagged_control_channel_recover_owned_failures()
     assert!(frames.forward_control(&fail, |_| true));
     assert!(frames.failures(None).is_empty());
 }
+
+#[tokio::test]
+async fn writer_drains_reliable_data_before_taking_only_the_latest_preview() {
+    use crate::gateway::tests::{TestChannel, next_frame};
+    let (channel, _, mut out) = TestChannel::pair(None, None);
+    let (writer, task) = OutboundWriter::spawn(Arc::from(channel));
+    let slots = Arc::new(WebFrames::default());
+    writer.set_frames(Some(slots.clone()));
+    let image = |n: u32| {
+        mk_env(
+            0,
+            Some("s"),
+            Event::WebScreencastFrame {
+                tab_id: "tab".into(),
+                target_url: String::new(),
+                title: String::new(),
+                image_base64: n.to_string(),
+                width: 800,
+                height: 600,
+            },
+        )
+    };
+    for n in 1..=100 {
+        slots.publish_test_frame(image(n));
+    }
+    let reliable = ServerFrame::Event {
+        envelope: mk_env(
+            42,
+            Some("s"),
+            Event::TextDelta {
+                text: "正文".into(),
+            },
+        ),
+    };
+    assert!(matches!(
+        writer.try_send_data(reliable.clone()),
+        SendState::Sent
+    ));
+    assert_eq!(next_frame(&mut out).await, reliable);
+    assert_eq!(
+        next_frame(&mut out).await,
+        ServerFrame::Event {
+            envelope: image(100)
+        }
+    );
+    drop(writer);
+    tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out.try_recv().is_err());
+}

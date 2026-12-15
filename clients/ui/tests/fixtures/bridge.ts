@@ -123,6 +123,10 @@ export function defaultHubReply(command: Command, ctx: DefaultReplyContext = {})
       return { type: "links", links: ctx.links ?? [] };
     case "list_external_mcps":
       return { type: "external_mcps", servers: [] };
+    case "list_pending":
+      return { type: "pending", approvals: [], questions: [] };
+    case "get_collab_snapshot":
+      return { type: "collab_snapshot", collab: [] };
     case "list_processes":
       return { type: "processes", processes: [] };
     case "probe_provider_quotas":

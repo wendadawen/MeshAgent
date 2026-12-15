@@ -92,3 +92,19 @@ impl WebFrames {
         true
     }
 }
+
+#[cfg(test)]
+impl WebFrames {
+    /// 在内存测试里模拟同一附着代际连续上报 CDP 画面。
+    pub(crate) fn publish_test_frame(&self, frame: EventEnvelope) {
+        if self
+            .slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            self.attach(1, "tab");
+        }
+        self.publish(1, frame);
+    }
+}

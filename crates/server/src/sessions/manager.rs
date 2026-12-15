@@ -184,6 +184,27 @@ impl SessionManager {
         Ok(sessions)
     }
 
+    /// 只在活跃会话中保存待决请求。先释放全局表锁，再逐一读取快照，包含已结束轮次的异步提问。
+    pub async fn list_pending(&self) -> (Vec<ApprovalRequest>, Vec<QuestionRequest>) {
+        let lives: Vec<_> = self.lives.lock().await.values().cloned().collect();
+        let mut approvals = Vec::new();
+        let mut questions = Vec::new();
+        for live in lives {
+            let state = live.inner.lock().await;
+            if !state.session.archived {
+                approvals.extend_from_slice(&state.pending);
+                questions.extend(
+                    state
+                        .pending_questions
+                        .iter()
+                        .filter(|q| !q.awaiting_parent)
+                        .cloned(),
+                );
+            }
+        }
+        (approvals, questions)
+    }
+
     pub async fn get_session_detail(
         &self,
         session_id: &str,
@@ -238,9 +259,9 @@ impl SessionManager {
                 && !raw.iter().any(|env| is_page_boundary(&env.event))
                 && let Some(oldest_seq) = raw.first().map(|e| e.seq)
             {
-                let step = (MAX_HISTORY_PAGE_LIMIT as usize)
-                    .saturating_sub(raw.len())
-                    .min(page_limit as usize) as u32;
+                // 物理读至少 64 条，按原逻辑页大小选取包含最近边界的那一组，避免 limit=1 逐条查库。
+                let step = (MAX_HISTORY_PAGE_LIMIT - raw.len() as u32)
+                    .min(page_limit * 64_u32.div_ceil(page_limit));
                 let mut older = self
                     .engine
                     .store
@@ -258,6 +279,18 @@ impl SessionManager {
                 if older.is_empty() {
                     has_more = false;
                     break;
+                }
+                if step > page_limit
+                    && let Some(distance) = older
+                        .iter()
+                        .rev()
+                        .position(|env| is_page_boundary(&env.event))
+                {
+                    let keep = (distance as u32 + 1).next_multiple_of(page_limit) as usize;
+                    if keep < older.len() {
+                        older.drain(..older.len() - keep);
+                        has_more = true;
+                    }
                 }
                 older.append(&mut raw);
                 raw = older;

@@ -36,10 +36,11 @@ export const Flow = memo(function Flow(props: {
   bottomSpacerRef: RefObject<HTMLDivElement | null>;
   matchedKeys?: ReadonlySet<string>;
   activeMatchKey?: string | null;
+  active?: boolean;
 }) {
   const { session, entries, range } = props;
   const models = useModels(session.provider);
-  const now = useNow(60_000);
+  const now = useNow(props.active === false ? null : 60_000);
   // 唤醒卡展开态挂在虚拟窗口外，滚出 overscan 再回来不会把高度打回折叠态。
   const [openWakes, setOpenWakes] = useState<ReadonlySet<string>>(() => new Set());
   const toggleWake = useCallback((key: string) => {

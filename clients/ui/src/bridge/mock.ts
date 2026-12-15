@@ -24,7 +24,7 @@ import {
   seedEvents,
   turnDoneEvent,
 } from "./mockData";
-import { MOCK_HUB_ID as HUB, createMockHub, mockError } from "./mockHub";
+import { MOCK_HUB_ID as HUB, createMockHub, mockError, mockPending } from "./mockHub";
 import { createMockWorkspaceHandler } from "./mockWorkspace";
 
 type PendingEvent = Extract<Event, { type: "approval_requested" | "question_requested" }>;
@@ -78,7 +78,7 @@ export function createMockBridge(
     seq += 1;
     const envelope = { seq, ts: Date.now(), session_id: sid, event };
     history.push(envelope);
-    emit({ kind: "envelope", hubId: HUB, envelope });
+    emit({ kind: "envelope_batch", hubId: HUB, envelopes: [envelope] });
     return seq;
   };
   const pushEphemeral = (sid: string | null, event: Event) =>
@@ -288,6 +288,11 @@ export function createMockBridge(
         return { type: "providers", providers: PROVIDERS };
       case "list_sessions":
         return { type: "sessions", sessions: sessions.map((s) => ({ ...s })) };
+      case "list_pending":
+        return mockPending(runs, (id) => find(id)?.archived ?? true);
+      case "get_collab_snapshot":
+        if (need(command.parent_id).parent_id) throw mockError("invalid_input");
+        return { type: "collab_snapshot", collab: ext?.listCollab?.(command.parent_id) ?? [] };
       case "get_session": {
         const s = need(command.session_id);
         const pending = runs.get(s.id)?.pending;

@@ -236,6 +236,7 @@ function scrollGeometry() {
         observers.add(notify);
       }
       observe() {}
+      unobserve() {}
       disconnect() {
         observers.delete(this.notify);
       }

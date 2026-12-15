@@ -19,6 +19,7 @@ import type { HubDraftCache, NewChatDraft } from "./drafts";
 import { titleOf } from "./format";
 import { EMPTY_MODEL_PREFS } from "./modelPrefs";
 import { foldEvents } from "./timeline";
+import { SessionBatch } from "./sessionIndex";
 import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
 import type {
   ActiveNotificationTarget,
@@ -350,30 +351,15 @@ function buildAlertTarget(
   };
 }
 
-/** 主会话仍有未发出队列项，或有未归档、未独立的直属协作仍在执行或等人处理。 */
-function hasPendingParentWork(
-  sessions: readonly Session[],
-  queues: Record<string, QueuedMessage[]>,
-  sessionId: string,
-): boolean {
-  if ((queues[sessionId]?.length ?? 0) > 0) return true;
-  return sessions.some(
-    (x) =>
-      x.parent_id === sessionId &&
-      !x.archived &&
-      (x.status === "running" || x.status === "waiting_approval"),
-  );
-}
-
 /** 未实测的水位事件不覆盖已用量，且只在上限为正时更新上限，避免闪成 0/0。 */
 function applyContextWatermark(
   session: Session,
   ev: { used: number; limit: number; measured?: boolean },
 ): Session {
-  if (ev.measured === false) {
-    return ev.limit > 0 ? { ...session, context_limit: ev.limit } : session;
-  }
-  return { ...session, context_used: ev.used, context_limit: ev.limit };
+  const used = ev.measured === false ? session.context_used : ev.used;
+  const limit = ev.measured === false && ev.limit <= 0 ? session.context_limit : ev.limit;
+  if (used === session.context_used && limit === session.context_limit) return session;
+  return { ...session, context_used: used, context_limit: limit };
 }
 
 /** 把一批实时事件合并进仓库，返回其中值得提醒用户的动静。 */
@@ -390,8 +376,8 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
   }
   if (regular.length === 0) return alerts;
   useMesh.setState((s) => {
+    const batchSessions = new SessionBatch(s.sessions);
     let {
-      sessions,
       queues,
       runStartedAt,
       timelines,
@@ -409,7 +395,7 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       ids: { turnId?: string; requestId?: string },
     ) => {
       alerts.push({
-        title: titleOf(sessions.find((x) => x.id === sid)),
+        title: titleOf(batchSessions.get(sid)),
         kind,
         error,
         away: !isViewingSession(s, sid),
@@ -421,10 +407,9 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       const ev = env.event;
       const sid = env.session_id;
       if (ev.type === "session_updated") {
-        if (!sessions.some((x) => x.id === ev.session.id)) {
+        if (batchSessions.upsert(ev.session)) {
           recordLocalSessionCreated(ev.session.id);
         }
-        sessions = upsertFreshSession(sessions, ev.session);
         const patched = patchCollabOnSessionUpdated(
           collabs,
           timelines,
@@ -442,7 +427,14 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       if (ev.type === "collab_turn_updated") {
         if (sid) loadingBuffers.get(sid)?.events.push(env);
         const updated = applyCollabTurnUpdated(
-          { hubId: s.hubId, sessions, collabs, collabDirty, collabTurnEvents },
+          {
+            hubId: s.hubId,
+            sessions: batchSessions.sessions,
+            collabs,
+            collabDirty,
+            collabTurnEvents,
+            findSession: batchSessions.get,
+          },
           sid,
           ev.turn,
         );
@@ -462,7 +454,8 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       if (ev.type === "queue_updated") {
         queues = { ...queues, [sid]: ev.queue };
       } else if (ev.type === "context_updated") {
-        sessions = sessions.map((x) => (x.id === sid ? applyContextWatermark(x, ev) : x));
+        const session = batchSessions.get(sid);
+        if (session) batchSessions.upsert(applyContextWatermark(session, ev));
       } else if (ev.type === "turn_started") {
         runStartedAt = { ...runStartedAt, [sid]: env.ts };
       } else if (ev.type === "turn_finished") {
@@ -471,8 +464,8 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         pendingVersion += 1;
         if (
           !ev.interrupted &&
-          !isCollabChild(sessions, collabs, sid) &&
-          (!ev.ok || !hasPendingParentWork(sessions, queues, sid))
+          !isCollabChild(batchSessions.sessions, collabs, sid, batchSessions.get) &&
+          (!ev.ok || (!queues[sid]?.length && !batchSessions.hasBusyChild(sid)))
         ) {
           pushAlert(sid, ev.ok ? "done" : "failed", ev.error, { turnId: ev.turn_id });
         }
@@ -505,6 +498,19 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       if (timelines === s.timelines) timelines = { ...timelines };
       timelines[id] = next;
     }
+    const sessions = batchSessions.finish();
+    if (
+      sessions === s.sessions &&
+      queues === s.queues &&
+      runStartedAt === s.runStartedAt &&
+      timelines === s.timelines &&
+      collabs === s.collabs &&
+      collabDirty === s.collabDirty &&
+      collabTurnEvents === s.collabTurnEvents &&
+      lastSeq === s.lastSeq &&
+      pendingVersion === s.pendingVersion
+    )
+      return s;
     return {
       sessions,
       queues,

@@ -1,6 +1,6 @@
 // 助手回答：按发生顺序渲染思考、正文、工具、审批与提问，末尾是回合页脚。
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { ApprovalCard, QuestionCard } from "../../components/DecisionCards";
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
@@ -295,6 +295,17 @@ const LiveMarkdown = memo(function LiveMarkdown(props: {
   );
 });
 
+const LIVE_THINK_WINDOW_CHARS = 4000;
+
+function tailWindow(text: string): string {
+  if (text.length <= LIVE_THINK_WINDOW_CHARS) return text;
+  let start = text.length - LIVE_THINK_WINDOW_CHARS;
+  const code = text.charCodeAt(start);
+  // 跳过低代理项，避免截取尾部时切碎 Emoji。
+  if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+  return `…${text.slice(start)}`;
+}
+
 const Thinking = memo(function Thinking(props: { text: string; live: boolean }) {
   const [open, setOpen] = useState(false);
   const shown = useSmoothText(props.text, props.live);
@@ -302,13 +313,7 @@ const Thinking = memo(function Thinking(props: { text: string; live: boolean }) 
     () => (props.live ? 0 : props.text.replace(/\s/g, "").length),
     [props.live, props.text],
   );
-  const box = useRef<HTMLDivElement>(null);
-  const stickBottomRef = useRef(true);
-  useEffect(() => {
-    if (props.live && stickBottomRef.current && box.current) {
-      box.current.scrollTop = box.current.scrollHeight;
-    }
-  }, [shown, props.live]);
+  const liveTail = useMemo(() => (props.live ? tailWindow(shown) : ""), [props.live, shown]);
 
   if (props.live) {
     return (
@@ -317,15 +322,10 @@ const Thinking = memo(function Thinking(props: { text: string; live: boolean }) 
           <Icon name="spark" size={14} className={styles.thinkSpin} />
           <span className={styles.shimmer}>思考中…</span>
         </div>
-        <div
-          className={`${styles.thinkBody} ${styles.thinkLive}`}
-          ref={box}
-          onScroll={(e) => {
-            const el = e.currentTarget;
-            stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
-          }}
-        >
-          {shown}
+        <div className={styles.thinkLiveWrap}>
+          <div className={`${styles.thinkBody} ${styles.thinkLive}`}>
+            <div>{liveTail}</div>
+          </div>
         </div>
       </div>
     );

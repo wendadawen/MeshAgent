@@ -33,7 +33,7 @@ export type Reply = { "type": "ok" } | { "type": "hub_settings" } & HubSettings 
 /**
  * 当前目录可浏览但不能用于新建会话时，给出原因。
  */
-selection_error?: string, } | { "type": "sessions", sessions: Array<Session>, } | { "type": "session" } & Session | { "type": "session_detail", session: Session, events: Array<EventEnvelope>, 
+selection_error?: string, } | { "type": "sessions", sessions: Array<Session>, } | { "type": "session" } & Session | { "type": "pending", approvals: Array<ApprovalRequest>, questions: Array<QuestionRequest>, } | { "type": "collab_snapshot", collab: Array<CollabChild>, } | { "type": "session_detail", session: Session, events: Array<EventEnvelope>, 
 /**
  * 是否还有更早的历史事件可继续向前翻页。
  */

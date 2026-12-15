@@ -22,7 +22,7 @@ export const EMPTY_COLLAB: CollabChild[] = [];
 export const EMPTY_TURN_EVENTS: EventEnvelope[] = [];
 
 let reqSeq = 0;
-const refreshReqByParent = new Map<string, number>();
+export { refreshCollabIfDirty } from "./collabRefresh";
 
 /** 唯一协作轮次归属键：严格绑定 Hub、父会话、子会话与轮次号。 */
 export function collabTurnKey(hubId: string, parentId: string, childId: string, turnId: string) {
@@ -131,6 +131,7 @@ export function applyCollabTurnUpdated(
   state: {
     hubId: string | null;
     sessions: readonly Session[];
+    findSession?: (id: string) => Session | undefined;
     collabs: Record<string, CollabChild[]>;
     collabDirty: Record<string, true>;
     collabTurnEvents: Record<string, CollabTurnEventsState>;
@@ -144,8 +145,10 @@ export function applyCollabTurnUpdated(
   const idx = list?.findIndex((c) => c.child_id === childId) ?? -1;
   let child = idx !== -1 ? list![idx]! : null;
   if (!child) {
-    const s = state.sessions.find((x) => x.id === childId && x.parent_id === parentId);
-    if (!s) {
+    const s = state.findSession
+      ? state.findSession(childId)
+      : state.sessions.find((x) => x.id === childId);
+    if (!s || s.parent_id !== parentId) {
       return state.collabDirty[parentId]
         ? state
         : { ...state, collabDirty: { ...state.collabDirty, [parentId]: true as const } };
@@ -296,8 +299,9 @@ export function isCollabChild(
   sessions: readonly Session[],
   collabs: Record<string, CollabChild[]>,
   sessionId: string,
+  findSession?: (id: string) => Session | undefined,
 ): boolean {
-  const found = sessions.find((x) => x.id === sessionId);
+  const found = findSession ? findSession(sessionId) : sessions.find((x) => x.id === sessionId);
   return found
     ? Boolean(found.parent_id)
     : Object.values(collabs).some((list) => list.some((c) => c.child_id === sessionId));
@@ -377,65 +381,6 @@ export function canInterruptChild(parent: Session, child: CollabChild): boolean 
   if (parent.archived || parent.parent_id !== null || child.archived) return false;
   const state = childState(child);
   return state === "running" || state === "waiting";
-}
-
-/** 仅在重连或脏状态时有限补取一次协作快照（limit=1），绝不覆盖草稿或时间线。 */
-export async function refreshCollabIfDirty(parentId: string, expectedEpoch?: number) {
-  const epoch = expectedEpoch ?? currentHubEpoch();
-  const state = useMesh.getState();
-  const hubId = state.hubId;
-  if (
-    !hubId ||
-    !isHubEpoch(epoch) ||
-    state.connection.state !== "connected" ||
-    !state.collabDirty[parentId]
-  ) {
-    return;
-  }
-  const reqKey = `${epoch}:${parentId}`;
-  const reqId = (reqSeq += 1);
-  refreshReqByParent.set(reqKey, reqId);
-  useMesh.setState((s) => {
-    const { [parentId]: _removed, ...rest } = s.collabDirty;
-    return { collabDirty: rest };
-  });
-  try {
-    const reply = await invoke({
-      type: "get_session",
-      session_id: parentId,
-      before_seq: null,
-      limit: 1,
-    });
-    if (
-      !isHubEpoch(epoch) ||
-      useMesh.getState().hubId !== hubId ||
-      refreshReqByParent.get(reqKey) !== reqId
-    )
-      return;
-    if (reply.type !== "session_detail" || reply.session.parent_id !== null) return;
-    useMesh.setState((s) => {
-      const next = commitCollabSnapshot(
-        s.hubId,
-        s.collabs[parentId],
-        reply.collab ?? [],
-        s.collabTurnEvents,
-      );
-      return {
-        collabs: { ...s.collabs, [parentId]: next.collab },
-        collabTurnEvents: next.collabTurnEvents,
-      };
-    });
-  } catch {
-    if (
-      isHubEpoch(epoch) &&
-      useMesh.getState().hubId === hubId &&
-      refreshReqByParent.get(reqKey) === reqId
-    ) {
-      useMesh.setState((s) => ({ collabDirty: { ...s.collabDirty, [parentId]: true } }));
-    }
-  } finally {
-    if (refreshReqByParent.get(reqKey) === reqId) refreshReqByParent.delete(reqKey);
-  }
 }
 
 /** 展开轮次时按 Hub+父子+轮次只读拉取过程事件（绝不消费 handled_at 或触发命令）。 */

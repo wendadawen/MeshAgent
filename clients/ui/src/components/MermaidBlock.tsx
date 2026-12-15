@@ -45,6 +45,31 @@ function currentMermaidTheme(): "dark" | "neutral" {
   return document.documentElement.dataset.theme === "dark" ? "dark" : "neutral";
 }
 
+// 模块级单例 MutationObserver：N 张图表共享同一个全局 data-theme 监听，避免重复订阅。
+let themeObserver: MutationObserver | null = null;
+const themeListeners = new Set<(theme: "dark" | "neutral") => void>();
+
+function subscribeMermaidTheme(listener: (theme: "dark" | "neutral") => void): () => void {
+  themeListeners.add(listener);
+  if (!themeObserver && typeof MutationObserver !== "undefined") {
+    themeObserver = new MutationObserver(() => {
+      const next = currentMermaidTheme();
+      themeListeners.forEach((fn) => fn(next));
+    });
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+  }
+  return () => {
+    themeListeners.delete(listener);
+    if (themeListeners.size === 0 && themeObserver) {
+      themeObserver.disconnect();
+      themeObserver = null;
+    }
+  };
+}
+
 const SVG_DROP_TAGS = new Set(["script", "foreignobject", "iframe", "object", "embed"]);
 
 function sanitizeSvgTree(root: Element) {
@@ -136,15 +161,8 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
   const [svgMarkup, setSvgMarkup] = useState<string | null>(null);
   const { copied, copy } = useCopyFeedback(onCopy);
 
-  // 跟随应用亮暗主题自动重绘图表。
-  useEffect(() => {
-    const observer = new MutationObserver(() => setTheme(currentMermaidTheme()));
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-theme"],
-    });
-    return () => observer.disconnect();
-  }, []);
+  // 跟随应用亮暗主题自动重绘图表（共享模块级单例 observer）。
+  useEffect(() => subscribeMermaidTheme(setTheme), []);
 
   // 流式输出完成后懒加载 mermaid 并渲染 SVG；语法未闭合或非法时平滑回落源码。
   useEffect(() => {

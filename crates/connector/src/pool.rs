@@ -31,6 +31,7 @@ struct HubSlot {
 pub struct HubPool {
     dialer: Arc<dyn Dialer>,
     events_tx: broadcast::Sender<HubEvent>,
+    pub(crate) frames: Arc<crate::frames::FrameSlots>,
     hubs: StdMutex<HashMap<String, HubSlot>>,
     /// 跨重连/重建保留的 `hub_id -> (last_seq, synced)` 续传游标，仅在显式 disconnect 时清除。
     cursors: Arc<StdMutex<HashMap<String, (u64, bool)>>>,
@@ -56,6 +57,7 @@ impl HubPool {
         Self {
             dialer,
             events_tx,
+            frames: Arc::default(),
             hubs: StdMutex::new(HashMap::new()),
             cursors: Arc::new(StdMutex::new(HashMap::new())),
             active_gens: Arc::new(StdMutex::new(HashMap::new())),
@@ -198,6 +200,7 @@ impl HubPool {
             config: config.clone(),
             dialer: Arc::clone(&self.dialer),
             events_tx: self.events_tx.clone(),
+            frames: Arc::clone(&self.frames),
             cursors: Arc::clone(&self.cursors),
             active_gens: Arc::clone(&self.active_gens),
             conn_gen,
@@ -274,7 +277,7 @@ impl HubPool {
         }
     }
 
-    /// 订阅全部 Hub 的实时事件与连接状态变更。
+    /// 订阅全部 Hub 的可靠事件和连接状态；高频网页画面仅由桥接转发器消费。
     pub fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
         self.events_tx.subscribe()
     }
@@ -295,6 +298,7 @@ impl HubPool {
                 let _ = slot.join.await;
             }
         }
+        self.frames.disconnect(hub_id);
         // 旧任务不再写游标后才清除；新槽位必须等本 Hub 生命周期锁释放后才能注册。
         if clear_cursor {
             lock(&self.cursors).remove(hub_id);

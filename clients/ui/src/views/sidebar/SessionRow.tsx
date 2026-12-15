@@ -1,6 +1,6 @@
 // 侧栏会话行：仅展示顶层主会话，主选择按钮与右侧操作按钮平行无嵌套。
 
-import { memo, useCallback, useRef, useState } from "react";
+import { createContext, memo, useCallback, useContext, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton, StatusDot, type DotTone } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
@@ -31,8 +31,12 @@ const TONE_TITLE: Partial<Record<DotTone, string>> = {
   error: "执行失败",
 };
 
+/** 侧栏可见性上下文：离屏或收起时冻结 RowTime 与 InboxPopover 定时器。 */
+export const SidebarActiveCtx = createContext(true);
+
 function RowTime(props: { running: boolean; runStartedAt: number | null; updatedAt: number }) {
-  const now = useNow(props.running ? 1000 : 30_000);
+  const active = useContext(SidebarActiveCtx);
+  const now = useNow(active ? (props.running ? 1000 : 30_000) : null);
   return props.running ? (
     <span className={`${styles.time} ${styles.timeRun}`}>
       {tick(now - (props.runStartedAt ?? now))}

@@ -175,12 +175,15 @@ function avoidSplitSurrogate(text: string, index: number): number {
   return code >= 0xd800 && code <= 0xdbff ? index + 1 : index;
 }
 
-/** 流式回复时按帧平滑追赶新增文本；挂载时直接展示已有内容，持续流式批次下不取消在途 rAF。 */
+const SMOOTH_MIN_FRAME_MS = 33;
+
+/** 流式回复时按帧限流（≤ ~30fps）平滑追赶新增文本；挂载时直接展示已有内容，持续流式批次下不取消在途 rAF。 */
 export function useSmoothText(target: string, live: boolean): string {
   const [shown, setShown] = useState(() => target.length);
   const shownRef = useRef(shown);
   const targetRef = useRef(target);
   const rafRef = useRef<number | null>(null);
+  const lastFrameAtRef = useRef<number | null>(null);
   targetRef.current = target;
   shownRef.current = shown;
 
@@ -190,6 +193,7 @@ export function useSmoothText(target: string, live: boolean): string {
         window.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
+      lastFrameAtRef.current = null;
       if (shownRef.current !== target.length) {
         shownRef.current = target.length;
         setShown(target.length);
@@ -202,8 +206,13 @@ export function useSmoothText(target: string, live: boolean): string {
       return;
     }
     if (shownRef.current === target.length || rafRef.current !== null) return;
-    const step = () => {
+    const step = (ts: number) => {
       rafRef.current = null;
+      if (lastFrameAtRef.current !== null && ts - lastFrameAtRef.current < SMOOTH_MIN_FRAME_MS) {
+        rafRef.current = window.requestAnimationFrame(step);
+        return;
+      }
+      lastFrameAtRef.current = ts;
       const latest = targetRef.current;
       const cur = shownRef.current;
       if (cur >= latest.length) {
@@ -211,15 +220,18 @@ export function useSmoothText(target: string, live: boolean): string {
           shownRef.current = latest.length;
           setShown(latest.length);
         }
+        lastFrameAtRef.current = null;
         return;
       }
       const backlog = latest.length - cur;
-      const nextRaw = Math.min(latest.length, cur + Math.max(4, Math.ceil(backlog / 6)));
+      const nextRaw = Math.min(latest.length, cur + Math.max(8, Math.ceil(backlog / 4)));
       const next = avoidSplitSurrogate(latest, nextRaw);
       shownRef.current = next;
       setShown(next);
       if (next < targetRef.current.length) {
         rafRef.current = window.requestAnimationFrame(step);
+      } else {
+        lastFrameAtRef.current = null;
       }
     };
     rafRef.current = window.requestAnimationFrame(step);
@@ -231,6 +243,7 @@ export function useSmoothText(target: string, live: boolean): string {
         window.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
+      lastFrameAtRef.current = null;
     },
     [],
   );

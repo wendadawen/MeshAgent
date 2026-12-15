@@ -1,5 +1,6 @@
 //! 桌面端与移动端共用的桥接契约、异步无阻塞 Hub 操作门面与连接事件转发循环。
 
+mod batch;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -30,6 +31,11 @@ pub enum BridgeEventDto {
     Envelope {
         hub_id: String,
         envelope: EventEnvelope,
+    },
+    #[serde(rename_all = "camelCase")]
+    EnvelopeBatch {
+        hub_id: String,
+        envelopes: Vec<EventEnvelope>,
     },
     #[serde(rename_all = "camelCase")]
     NotificationClicked {
@@ -182,7 +188,7 @@ pub async fn run_event_forwarder<F>(pool: Arc<HubPool>, hubs: Arc<FileHubStore>,
 where
     F: FnMut(BridgeEventDto) + Send,
 {
-    let mut rx = pool.subscribe();
+    let mut input = batch::BridgeInput::new(pool.subscribe());
     let mut synced_names: HashMap<String, String> = HashMap::new();
     let mut active_hubs: HashSet<String> = HashSet::new();
     // 串行有界写盘队列，避免多次改名在阻塞池乱序覆盖；仅在落盘成功后才记录已同步名称。
@@ -233,6 +239,7 @@ where
             }
         }
         let event = tokio::select! {
+            biased;
             ack = ack_rx.recv() => {
                 if let Some((id, name)) = ack
                     && active_hubs.contains(&id)
@@ -241,7 +248,7 @@ where
                 }
                 continue;
             }
-            ev = rx.recv() => match ev {
+            ev = input.recv() => match ev {
                 Ok(event) => event,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "桥接事件流滞后，通知前端重载并重推连接快照");
@@ -275,6 +282,10 @@ where
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             },
+            (hub_id, envelope) = pool.frames.recv() => {
+                emit(BridgeEventDto::Envelope { hub_id, envelope });
+                continue;
+            }
         };
         match event {
             HubEvent::StateChanged { hub_id, state } => {
@@ -287,7 +298,7 @@ where
                 );
             }
             HubEvent::Envelope { hub_id, envelope } => {
-                emit(BridgeEventDto::Envelope { hub_id, envelope });
+                emit(input.batch(hub_id, envelope).await);
             }
         }
     }

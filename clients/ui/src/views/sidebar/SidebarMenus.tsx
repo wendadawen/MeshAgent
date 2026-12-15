@@ -1,6 +1,6 @@
 // 侧栏顶部的两个弹层入口：Hub 切换与全局「待处理」。
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button, StatusDot, type DotTone } from "../../components/controls";
 import { MenuItem, MenuSep, MenuTitle, Popover } from "../../components/overlays";
@@ -13,6 +13,7 @@ import { useMesh } from "../../state/store";
 import type { PendingItem } from "../../state/types";
 import { openDialog } from "../../state/ui";
 import { useDismiss, useNow } from "../hooks";
+import { SidebarActiveCtx } from "./SessionRow";
 import ibxStyles from "./SidebarMenus.module.css";
 import styles from "./Sidebar.module.css";
 
@@ -95,13 +96,20 @@ export function InboxMenu() {
   const online = useMesh((s) => s.connection.state === "connected");
   const sessions = useMesh((s) => s.sessions);
   const pendingVersion = useMesh((s) => s.pendingVersion);
-  const waiting = sessions.filter((s) => s.status === "waiting_approval" && !s.archived);
-  const version = `${hubId ?? ""}|${pendingVersion}|${waiting.map((s) => `${s.id}:${s.updated_at}`).join("|")}`;
+  const waitingVersion = useMemo(() => {
+    const ids: string[] = [];
+    for (const s of sessions) {
+      if (s.status === "waiting_approval" && !s.archived) ids.push(s.id);
+    }
+    return ids.join(",");
+  }, [sessions]);
+  const hasWaiting = waitingVersion.length > 0;
+  const version = `${hubId ?? ""}|${pendingVersion}|${waitingVersion}`;
   const close = useCallback(() => setOpen(false), []);
   useDismiss(ref, open, close);
 
   useEffect(() => {
-    if (waiting.length === 0) {
+    if (!hasWaiting) {
       setItems([]);
       setOpen(false);
       return;
@@ -116,7 +124,7 @@ export function InboxMenu() {
     return () => {
       stale = true;
     };
-  }, [version, waiting.length, online]);
+  }, [version, hasWaiting, online]);
 
   if (items.length === 0) return null;
   return (
@@ -151,7 +159,8 @@ function InboxPopover(props: {
   onOpen: (sessionId: string) => void;
 }) {
   const sessions = useMesh((s) => s.sessions);
-  const now = useNow(20_000);
+  const active = useContext(SidebarActiveCtx);
+  const now = useNow(active ? 20_000 : null);
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   const busyRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);

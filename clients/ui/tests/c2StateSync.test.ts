@@ -316,12 +316,42 @@ it("新单厂商回包先抵达时，旧全量只更新其余厂商", async () =
     expect.arrayContaining([quota("codex", "新"), quota("claude", "保留")]),
   );
 });
-it("待决汇总只拉运行中、等待中和已知异步未决的会话", async () => {
-  const ids: string[] = [];
+it("待决汇总一次获取运行中、等待中和异步未决项，不再分会话读取历史", async () => {
+  const calls: Command[] = [];
   connect({
     invoke: async (_, cmd) => {
-      if (cmd.type === "get_session") ids.push(cmd.session_id);
-      return { type: "ok" };
+      calls.push(cmd);
+      return {
+        type: "pending",
+        approvals: [
+          {
+            id: "a1",
+            session_id: "w",
+            created_at: 10,
+            tool_name: "工具",
+            summary: "确认",
+            detail: null,
+          },
+        ],
+        questions: [
+          {
+            id: "q1",
+            session_id: "s",
+            created_at: 11,
+            items: [],
+            deferred: true,
+            awaiting_parent: false,
+          },
+          {
+            id: "q2",
+            session_id: "r",
+            created_at: 12,
+            items: [],
+            deferred: false,
+            awaiting_parent: true,
+          },
+        ],
+      };
     },
   });
   const sample = (id: string) => makeSession({ id, title: id, model: "m", provider: "codex" });
@@ -335,8 +365,11 @@ it("待决汇总只拉运行中、等待中和已知异步未决的会话", asyn
     ],
     timelines: { s: foldEvents([start, question(4, true), end]) },
   });
-  await loadPending();
-  expect(ids).toEqual(["r", "w", "s"]);
+  expect((await loadPending()).map((item) => [item.sessionId, item.id])).toEqual([
+    ["s", "q1"],
+    ["w", "a1"],
+  ]);
+  expect(calls).toEqual([{ type: "list_pending" }]);
 });
 it("授权修改从刚读取的 Hub 快照重建，不带回旧表中已撤销的授权", async () => {
   const settings = testHubSettings("Hub", { delegated_models: { claude: ["远端"] } });

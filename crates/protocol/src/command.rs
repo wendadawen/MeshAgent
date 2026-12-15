@@ -118,6 +118,10 @@ pub enum Command {
         #[serde(flatten)]
         selection: ModelSelection,
     },
+    /// 当前 Hub 全部未归档会话中等待真人处理的请求，不读取历史或统计。
+    ListPending,
+    /// 仅查询父会话的协作概况，不读取正文，也不消费回执。
+    GetCollabSnapshot { parent_id: String },
     /// 获取单个会话详情与分段历史事件流（`before_seq` 为空取最新一段，`limit` 控制每页事件上限）。
     GetSession {
         session_id: String,
@@ -361,6 +365,13 @@ pub enum Reply {
         sessions: Vec<Session>,
     },
     Session(Box<Session>),
+    Pending {
+        approvals: Vec<ApprovalRequest>,
+        questions: Vec<QuestionRequest>,
+    },
+    CollabSnapshot {
+        collab: Vec<CollabChild>,
+    },
     SessionDetail {
         session: Box<Session>,
         events: Vec<EventEnvelope>,
@@ -452,6 +463,34 @@ pub enum Reply {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn lightweight_queries_have_no_history_or_telemetry() -> Result<(), serde_json::Error> {
+        for (value, expected) in [
+            (Command::ListPending, json!({"type":"list_pending"})),
+            (
+                Command::GetCollabSnapshot {
+                    parent_id: "p".into(),
+                },
+                json!({"type":"get_collab_snapshot","parent_id":"p"}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&value)?, expected);
+            assert_eq!(serde_json::from_value::<Command>(expected)?, value);
+        }
+        for reply in [
+            Reply::Pending {
+                approvals: vec![],
+                questions: vec![],
+            },
+            Reply::CollabSnapshot { collab: vec![] },
+        ] {
+            let json = serde_json::to_value(&reply)?;
+            assert!(json.get("events").is_none() && json.get("stats").is_none());
+            assert_eq!(serde_json::from_value::<Reply>(json)?, reply);
+        }
+        Ok(())
+    }
 
     #[test]
     fn quota_keeps_official_balance_without_local_usage_or_cost() {

@@ -375,9 +375,9 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     const invokeSpy = vi.spyOn(bridge, "invoke").mockImplementation(async (hubId, cmd) => {
       const reply = await rawInvoke(hubId, cmd);
       if (
-        cmd.type === "get_session" &&
-        cmd.session_id === COLLAB_PARENT_ID &&
-        reply.type === "session_detail"
+        cmd.type === "get_collab_snapshot" &&
+        cmd.parent_id === COLLAB_PARENT_ID &&
+        reply.type === "collab_snapshot"
       ) {
         return {
           ...reply,
@@ -484,10 +484,8 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     await waitFor(() => expect(useMesh.getState().collabs[COLLAB_PARENT_ID]).toHaveLength(5));
     expect(invokeSpy).toHaveBeenCalledTimes(1);
     expect(invokeSpy).toHaveBeenCalledWith(MOCK_HUB_ID, {
-      type: "get_session",
-      session_id: COLLAB_PARENT_ID,
-      before_seq: null,
-      limit: 1,
+      type: "get_collab_snapshot",
+      parent_id: COLLAB_PARENT_ID,
     });
     expect(useMesh.getState().drafts[COLLAB_PARENT_ID]?.text).toBe("正在编辑的草稿");
     expect(useMesh.getState().timelines[COLLAB_PARENT_ID]).toBe(timelineBefore);

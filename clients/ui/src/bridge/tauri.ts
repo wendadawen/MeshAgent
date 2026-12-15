@@ -193,9 +193,9 @@ export function createTauriBridge(): ClientBridge {
         if (!active) return;
         if (event.payload.kind === "stream_lagged") {
           void reconcileKeepAlive();
-        } else {
-          if (event.payload.kind === "state_changed") bumpHubStateRev(event.payload.hubId);
-          keepAlive.onEvent(event.payload);
+        } else if (event.payload.kind === "state_changed") {
+          bumpHubStateRev(event.payload.hubId);
+          keepAlive.onState(event.payload.hubId, event.payload.connection);
         }
         listener(event.payload);
       })

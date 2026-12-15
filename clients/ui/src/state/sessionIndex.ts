@@ -1,0 +1,124 @@
+// 仅给已发布、不可变的列表建索引，批内草稿不进入缓存。
+import { shallow } from "zustand/vanilla/shallow";
+import type { Session, ProviderKind } from "./types";
+
+const positions = new WeakMap<readonly Session[], ReadonlyMap<string, number>>();
+function sessionPositions(sessions: readonly Session[]) {
+  let index = positions.get(sessions);
+  if (!index) {
+    const built = new Map<string, number>();
+    sessions.forEach((s, i) => built.set(s.id, i));
+    positions.set(sessions, built);
+    index = built;
+  }
+  return index;
+}
+
+export function sessionById(sessions: readonly Session[], id: string | null) {
+  if (!id) return undefined;
+  const index = sessionPositions(sessions).get(id);
+  return index === undefined ? undefined : sessions[index];
+}
+
+function groupSessions(sessions: readonly Session[]) {
+  const waitingParents = new Set<string>();
+  const busyParents = new Set<string>();
+  const children = new Map<string, string[]>();
+  const top: Session[] = [];
+  for (const item of sessions) {
+    if (item.archived) continue;
+    if (!item.parent_id) {
+      top.push(item);
+      continue;
+    }
+    const ids = children.get(item.parent_id);
+    if (ids) ids.push(item.id);
+    else children.set(item.parent_id, [item.id]);
+    if (item.status === "waiting_approval") waitingParents.add(item.parent_id);
+    if (busyParent(item)) busyParents.add(item.parent_id);
+  }
+  for (const ids of children.values()) ids.sort();
+  return { top, children, waitingParents, busyParents };
+}
+const groups = new WeakMap<readonly Session[], ReturnType<typeof groupSessions>>();
+export function sessionGroups(sessions: readonly Session[]) {
+  let index = groups.get(sessions);
+  if (!index) {
+    index = groupSessions(sessions);
+    groups.set(sessions, index);
+  }
+  return index;
+}
+
+function busyParent(s: Session) {
+  return !s.archived && (s.status === "running" || s.status === "waiting_approval")
+    ? s.parent_id
+    : null;
+}
+
+function sameSession(a: Session, b: Session) {
+  if (a === b) return true;
+  if (a.updated_at !== b.updated_at) return false;
+  for (const key of Object.keys(a) as (keyof Session)[]) {
+    if (key !== "agent_models" && a[key] !== b[key]) return false;
+  }
+  // agent_models 是唯一嵌套字段；反序列化后即使值未变也会换引用。
+  if (a.agent_models === b.agent_models) return true;
+  const keys = Object.keys(a.agent_models ?? {}) as ProviderKind[];
+  return (
+    keys.length === Object.keys(b.agent_models ?? {}).length &&
+    keys.every((key) => shallow(a.agent_models?.[key], b.agent_models?.[key]))
+  );
+}
+
+/** 按事件顺序维护局部快照；只在首次写入时复制数组，排序延迟到提交。 */
+export class SessionBatch {
+  private added?: Map<string, number>;
+  private busyCounts?: Map<string, number>;
+  private ordered = true;
+  private list: Session[];
+  constructor(private readonly base: Session[]) {
+    this.list = base;
+  }
+  get sessions() {
+    return this.list;
+  }
+  get = (id: string) => {
+    const pos = this.added?.get(id) ?? sessionPositions(this.base).get(id);
+    return pos === undefined ? undefined : this.list[pos];
+  };
+  private count(s: Session, delta: number) {
+    const id = busyParent(s);
+    if (id && this.busyCounts) this.busyCounts.set(id, (this.busyCounts.get(id) ?? 0) + delta);
+  }
+  hasBusyChild(id: string) {
+    if (!this.busyCounts) {
+      this.busyCounts = new Map();
+      for (const s of this.list) this.count(s, 1);
+    }
+    return (this.busyCounts.get(id) ?? 0) > 0;
+  }
+  upsert(incoming: Session) {
+    const pos = this.added?.get(incoming.id) ?? sessionPositions(this.base).get(incoming.id);
+    const old = pos === undefined ? undefined : this.list[pos];
+    if (old && (old.updated_at > incoming.updated_at || sameSession(old, incoming))) return false;
+    if (this.list === this.base) this.list = this.base.slice();
+    if (this.busyCounts) {
+      if (old) this.count(old, -1);
+      this.count(incoming, 1);
+    }
+    if (!old || old.updated_at !== incoming.updated_at) this.ordered = false;
+    if (pos === undefined) {
+      (this.added ??= new Map()).set(incoming.id, this.list.length);
+      this.list.push(incoming);
+      return true;
+    }
+    this.list[pos] = incoming;
+    return false;
+  }
+  finish() {
+    if (!this.ordered) this.list.sort((a, b) => b.updated_at - a.updated_at);
+    else if (this.list !== this.base) positions.set(this.list, sessionPositions(this.base));
+    return this.list;
+  }
+}
