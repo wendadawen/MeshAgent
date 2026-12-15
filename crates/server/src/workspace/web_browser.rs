@@ -12,6 +12,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::workspace::private_fs::ensure_real_dir;
 use crate::workspace::traits::WorkspaceError;
+use crate::workspace::web_browser_lock::{
+    CHROMIUM_PROFILE_IN_USE_CODE, reclaim_stale_profile_lock,
+};
 use crate::workspace::web_http::{
     HTTP_TIMEOUT, PROBE_TIMEOUT, cdp_http_request, normalize_loopback_ws_url, percent_encode_query,
     validate_cdp_navigate_url, validate_target_id,
@@ -82,7 +85,7 @@ pub(super) async fn probe_cdp_port(port: u16) -> bool {
 }
 
 /// 向已确认归属的无头 Chrome 发送优雅退出指令（调用方通过子进程句柄确认真实退出）。
-async fn request_browser_close(port: u16) {
+pub(super) async fn request_browser_close(port: u16) {
     if let Some(info) = probe_cdp_info(port).await
         && info.is_headless
         && let Some(raw_ws) = info.browser_ws_url
@@ -131,15 +134,42 @@ async fn launch_browser_in_profile(profile_dir: &Path) -> Result<ManagedBrowser,
                 .into(),
         )
     })?;
-    let port = pick_ephemeral_port()?;
-    let mut child = spawn_chrome_on_port(&bin, profile_dir, port)?;
+    match boot_browser_once(&bin, profile_dir).await {
+        Ok(browser) => Ok(browser),
+        Err(BootFailure::ProfileInUse) => {
+            if reclaim_stale_profile_lock(profile_dir).await {
+                match boot_browser_once(&bin, profile_dir).await {
+                    Ok(browser) => return Ok(browser),
+                    Err(BootFailure::ProfileInUse) => {}
+                    Err(BootFailure::Other(err)) => return Err(err),
+                }
+            }
+            Err(WorkspaceError::Io(
+                "宿主机隔离浏览器配置目录正被占用（exit 21），请关闭残留无头 Chrome 后重试".into(),
+            ))
+        }
+        Err(BootFailure::Other(err)) => Err(err),
+    }
+}
+
+enum BootFailure {
+    ProfileInUse,
+    Other(WorkspaceError),
+}
+
+async fn boot_browser_once(bin: &Path, profile_dir: &Path) -> Result<ManagedBrowser, BootFailure> {
+    let port = pick_ephemeral_port().map_err(BootFailure::Other)?;
+    let mut child = spawn_chrome_on_port(bin, profile_dir, port).map_err(BootFailure::Other)?;
 
     let deadline = tokio::time::Instant::now() + BROWSER_BOOT_TIMEOUT;
     while tokio::time::Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(WorkspaceError::Io(format!(
+            if status.code() == Some(CHROMIUM_PROFILE_IN_USE_CODE) {
+                return Err(BootFailure::ProfileInUse);
+            }
+            return Err(BootFailure::Other(WorkspaceError::Io(format!(
                 "宿主机浏览器启动后立即退出（状态: {status}）"
-            )));
+            ))));
         }
         if probe_cdp_port(port).await {
             return Ok(ManagedBrowser { port, child });
@@ -148,9 +178,9 @@ async fn launch_browser_in_profile(profile_dir: &Path) -> Result<ManagedBrowser,
     }
 
     mesh_execution::terminate(&mut child).await;
-    Err(WorkspaceError::Io(format!(
+    Err(BootFailure::Other(WorkspaceError::Io(format!(
         "等待宿主机浏览器在端口 {port} 就绪超时"
-    )))
+    ))))
 }
 
 fn spawn_chrome_on_port(

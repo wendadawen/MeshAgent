@@ -17,6 +17,7 @@ pub mod proc_tree;
 pub mod traits;
 pub mod web;
 mod web_browser;
+mod web_browser_lock;
 mod web_cdp;
 mod web_http;
 pub mod web_proxy;

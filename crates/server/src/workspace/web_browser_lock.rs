@@ -1,0 +1,287 @@
+//! 隔离浏览器 `SingletonLock` 孤儿进程与残留锁文件自愈：
+//! 仅当锁指向已死亡进程，或严格核实为同 `browser-profile` 目录下的无头隔离浏览器主进程时才执行清理，
+//! 绝不误伤用户日常 Chrome 或无关进程。
+
+use std::path::Path;
+
+#[cfg(unix)]
+use std::time::Duration;
+
+#[cfg(unix)]
+use tokio::process::Command;
+
+#[cfg(unix)]
+use crate::workspace::web_browser::request_browser_close;
+
+/// Chromium `RESULT_CODE_PROFILE_IN_USE`：配置目录被另一进程或残留 `SingletonLock` 占用。
+pub(super) const CHROMIUM_PROFILE_IN_USE_CODE: i32 = 21;
+
+#[cfg(unix)]
+const PS_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const TERM_WAIT: Duration = Duration::from_millis(2500);
+#[cfg(unix)]
+const KILL_WAIT: Duration = Duration::from_secs(1);
+#[cfg(unix)]
+const POLL_STEP: Duration = Duration::from_millis(80);
+#[cfg(unix)]
+const SINGLETON_FILES: [&str; 3] = ["SingletonLock", "SingletonCookie", "SingletonSocket"];
+
+/// 从 Chromium `SingletonLock` 软链目标（`<hostname>-<pid>`）提取有效进程号（拒绝 0/1）。
+#[cfg(any(unix, test))]
+fn parse_singleton_lock_pid(target: &str) -> Option<u32> {
+    let (host, pid_str) = target.trim().rsplit_once('-')?;
+    if host.is_empty() || pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let pid: u32 = pid_str.parse().ok()?;
+    (pid > 1).then_some(pid)
+}
+
+/// 精确核实命令行属于「无头模式 + 指向同一 `profile_dir` + 非子 Helper 进程」的隔离浏览器主进程。
+#[cfg(any(unix, test))]
+fn is_owned_headless_browser(cmdline: &str, profile_dir: &Path, canon_dir: Option<&Path>) -> bool {
+    let has_headless = cmdline
+        .split_whitespace()
+        .any(|tok| tok == "--headless" || tok.starts_with("--headless="));
+    if !has_headless {
+        return false;
+    }
+    if cmdline
+        .split_whitespace()
+        .any(|tok| tok.starts_with("--type="))
+    {
+        return false;
+    }
+    let matches_dir = |dir: &Path| -> bool {
+        let needle = format!("--user-data-dir={}", dir.to_string_lossy());
+        cmdline.match_indices(&needle).any(|(start, _)| {
+            let before_ok =
+                start == 0 || cmdline[..start].ends_with(|c: char| c.is_ascii_whitespace());
+            let end = start + needle.len();
+            let after_ok = end == cmdline.len()
+                || cmdline[end..].starts_with(|c: char| c.is_ascii_whitespace());
+            before_ok && after_ok
+        })
+    };
+    matches_dir(profile_dir) || canon_dir.is_some_and(matches_dir)
+}
+
+/// 从命令行提取 `--remote-debugging-port=<port>`，用于优先走 CDP 优雅关闭。
+#[cfg(any(unix, test))]
+fn parse_debug_port(cmdline: &str) -> Option<u16> {
+    cmdline.split_whitespace().find_map(|tok| {
+        let port: u16 = tok.strip_prefix("--remote-debugging-port=")?.parse().ok()?;
+        (port > 0).then_some(port)
+    })
+}
+
+/// 尝试自愈被旧版孤儿无头浏览器或残留 `Singleton*` 锁占用的配置目录；返回是否已清理并值得重试。
+#[cfg(unix)]
+pub(super) async fn reclaim_stale_profile_lock(profile_dir: &Path) -> bool {
+    let lock_path = profile_dir.join("SingletonLock");
+    let target = match tokio::fs::read_link(&lock_path).await {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(_) => return remove_singleton_files(profile_dir).await,
+    };
+    let Some(pid) = parse_singleton_lock_pid(&target) else {
+        tracing::warn!(
+            target = %target,
+            "无法解析浏览器 SingletonLock 进程号，跳过自动清理"
+        );
+        return false;
+    };
+
+    let Some(cmdline) = read_process_cmdline(pid).await else {
+        // 锁指向的进程已不在，安全清除陈旧锁文件。
+        tracing::info!(pid, profile = %profile_dir.display(), "清理已退出孤儿浏览器残留 SingletonLock");
+        return remove_singleton_files(profile_dir).await;
+    };
+
+    let canon_dir = tokio::fs::canonicalize(profile_dir).await.ok();
+    if !is_owned_headless_browser(&cmdline, profile_dir, canon_dir.as_deref()) {
+        tracing::warn!(
+            pid,
+            profile = %profile_dir.display(),
+            "SingletonLock 指向非隔离无头浏览器进程，拒绝自动终止"
+        );
+        return false;
+    }
+
+    tracing::warn!(
+        pid,
+        profile = %profile_dir.display(),
+        "发现旧版孤儿隔离浏览器占用配置目录，正在优雅回收"
+    );
+    if let Some(port) = parse_debug_port(&cmdline) {
+        request_browser_close(port).await;
+        if wait_process_exit(pid, Duration::from_millis(1200)).await {
+            let _ = remove_singleton_files(profile_dir).await;
+            return true;
+        }
+    }
+
+    send_signal(pid, "-TERM").await;
+    if !wait_process_exit(pid, TERM_WAIT).await {
+        send_signal(pid, "-KILL").await;
+        if !wait_process_exit(pid, KILL_WAIT).await {
+            tracing::warn!(pid, "等待孤儿隔离浏览器退出超时");
+            return false;
+        }
+    }
+    let _ = remove_singleton_files(profile_dir).await;
+    true
+}
+
+#[cfg(not(unix))]
+pub(super) async fn reclaim_stale_profile_lock(_profile_dir: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
+async fn read_process_cmdline(pid: u32) -> Option<String> {
+    let output = tokio::time::timeout(
+        PS_TIMEOUT,
+        Command::new("ps")
+            .args(["-ww", "-p", &pid.to_string(), "-o", "args="])
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!line.is_empty()).then_some(line)
+}
+
+#[cfg(unix)]
+async fn send_signal(pid: u32, signal: &str) {
+    let _ = tokio::time::timeout(
+        PS_TIMEOUT,
+        Command::new("kill")
+            .args([signal, &pid.to_string()])
+            .status(),
+    )
+    .await;
+}
+
+#[cfg(unix)]
+async fn process_alive(pid: u32) -> bool {
+    matches!(
+        tokio::time::timeout(
+            PS_TIMEOUT,
+            Command::new("kill").args(["-0", &pid.to_string()]).status(),
+        )
+        .await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
+#[cfg(unix)]
+async fn wait_process_exit(pid: u32, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if !process_alive(pid).await {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(POLL_STEP).await;
+    }
+}
+
+#[cfg(unix)]
+async fn remove_singleton_files(profile_dir: &Path) -> bool {
+    let mut removed_any = false;
+    for name in SINGLETON_FILES {
+        let path = profile_dir.join(name);
+        if tokio::fs::symlink_metadata(&path).await.is_ok()
+            && tokio::fs::remove_file(&path).await.is_ok()
+        {
+            removed_any = true;
+        }
+    }
+    removed_any
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_singleton_lock_pid_strictly() {
+        assert_eq!(
+            parse_singleton_lock_pid("MacBook-Pro-2.local-97962"),
+            Some(97962)
+        );
+        assert_eq!(parse_singleton_lock_pid("host-42"), Some(42));
+        assert_eq!(parse_singleton_lock_pid("host-1"), None);
+        assert_eq!(parse_singleton_lock_pid("host-0"), None);
+        assert_eq!(parse_singleton_lock_pid("-999"), None);
+        assert_eq!(parse_singleton_lock_pid("host-abc"), None);
+    }
+
+    #[test]
+    fn matches_only_owned_headless_root_browser_for_exact_profile_dir() {
+        let dir = Path::new("/Users/alice/my data/.meshagent/v4/browser-profile");
+        let canon = Path::new("/private/Users/alice/my data/.meshagent/v4/browser-profile");
+
+        let owned = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless=new --disable-gpu --remote-debugging-port=9222 --user-data-dir=/Users/alice/my data/.meshagent/v4/browser-profile --no-first-run";
+        assert!(is_owned_headless_browser(owned, dir, Some(canon)));
+        assert_eq!(parse_debug_port(owned), Some(9222));
+
+        let owned_canon = "/opt/chromium --headless --user-data-dir=/private/Users/alice/my data/.meshagent/v4/browser-profile";
+        assert!(is_owned_headless_browser(owned_canon, dir, Some(canon)));
+        assert_eq!(parse_debug_port(owned_canon), None);
+
+        // 用户日常 GUI Chrome（无 --headless）绝不能匹配。
+        let gui_chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/Users/alice/my data/.meshagent/v4/browser-profile";
+        assert!(!is_owned_headless_browser(gui_chrome, dir, Some(canon)));
+
+        // 子渲染进程（带 --type=renderer）绝不能当作主进程。
+        let renderer = "/Applications/Google Chrome Helper --type=renderer --headless=new --user-data-dir=/Users/alice/my data/.meshagent/v4/browser-profile";
+        assert!(!is_owned_headless_browser(renderer, dir, Some(canon)));
+
+        // 目录前缀碰撞（browser-profile-2）绝不能误匹配。
+        let sibling = "/opt/chromium --headless=new --user-data-dir=/Users/alice/my data/.meshagent/v4/browser-profile-2";
+        assert!(!is_owned_headless_browser(sibling, dir, Some(canon)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reclaims_stale_singleton_symlinks_when_pid_is_dead()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("mesh-lock-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        std::os::unix::fs::symlink("localhost-99999999", dir.join("SingletonLock"))?;
+        std::os::unix::fs::symlink("cookie", dir.join("SingletonCookie"))?;
+        std::os::unix::fs::symlink("/tmp/missing.sock", dir.join("SingletonSocket"))?;
+
+        assert!(reclaim_stale_profile_lock(&dir).await);
+        assert!(std::fs::symlink_metadata(dir.join("SingletonLock")).is_err());
+        assert!(std::fs::symlink_metadata(dir.join("SingletonCookie")).is_err());
+        assert!(std::fs::symlink_metadata(dir.join("SingletonSocket")).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refuses_to_kill_live_unrelated_process_referenced_by_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("mesh-lock-live-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let my_pid = std::process::id();
+        std::os::unix::fs::symlink(format!("localhost-{my_pid}"), dir.join("SingletonLock"))?;
+
+        assert!(!reclaim_stale_profile_lock(&dir).await);
+        assert!(std::fs::symlink_metadata(dir.join("SingletonLock")).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}
