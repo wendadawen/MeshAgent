@@ -31,7 +31,8 @@ impl SessionEnd {
             ErrorCode::Storage
             | ErrorCode::Timeout
             | ErrorCode::Transport
-            | ErrorCode::SessionBusy => Self::Lost(error.detail),
+            | ErrorCode::SessionBusy
+            | ErrorCode::RateLimited => Self::Lost(error.detail),
             _ => Self::Rejected(error),
         }
     }

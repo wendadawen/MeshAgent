@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
-import { reportError } from "../../state/errors";
+import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../state/concurrency";
+import { reportError, toError } from "../../state/errors";
 import { memorySize, titleOf } from "../../state/format";
 import { useTaskOwnerIds } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -44,6 +45,14 @@ function bgStatusMeta(task: BgTaskInfo): {
 type Task = BgTaskInfo & { owner: string; key: string };
 const taskKey = (owner: string, id: string) => `${owner}\0${id}`;
 const procKeyOf = (pid: number) => `proc:${pid}`;
+
+function sortTasks(items: Task[]): Task[] {
+  return items.sort(
+    (a, b) =>
+      Number(b.status === "running") - Number(a.status === "running") ||
+      b.started_at - a.started_at,
+  );
+}
 
 /** 外壳按 Hub、会话与连接态设 key，切换时由 React 卸载重挂，天然丢弃跨作用域局部状态。 */
 export function TasksTab(props: { session: Session; active?: boolean }) {
@@ -90,10 +99,15 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   const now = useNow(active && runningBgCount > 0 ? 1000 : null);
 
   const mountedRef = useRef(true);
-  const seqRef = useRef({ tasks: 0, tree: 0 });
+  const ownersRef = useRef(owners);
+  ownersRef.current = owners;
+  const snapshotRef = useRef<Task[]>([]);
+  const seqRef = useRef({ tasks: 0, tree: 0, ownerGen: 0 });
+  const ownerGenRef = useRef(new Map<string, number>());
   const liveRef = useRef({
     confirmArmed,
     refresh: async () => undefined as void,
+    refreshOwner: async (_owner: string) => undefined as void,
     refreshTree: async () => undefined as void,
   });
   liveRef.current.confirmArmed = confirmArmed;
@@ -105,47 +119,110 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
     [disarmConfirm],
   );
 
+  const syncTaskUi = useCallback(
+    (items: Task[]) => {
+      setOpenLogKey((key) => (key && items.some((item) => item.key === key) ? key : null));
+      disarmMissing(
+        "bg:",
+        items.some((t) => t.status === "running" && `bg:${t.key}` === liveRef.current.confirmArmed),
+      );
+    },
+    [disarmMissing],
+  );
+
   useEffect(() => {
     mountedRef.current = true;
+    const ownerGen = ownerGenRef.current;
     return () => {
       mountedRef.current = false;
       seqRef.current.tasks += 1;
       seqRef.current.tree += 1;
+      ownerGen.clear();
     };
   }, []);
 
   const refresh = useCallback(async () => {
     if (!connected) return;
     const seq = (seqRef.current.tasks += 1);
+    const targetOwners = [...owners];
+    const gen = (seqRef.current.ownerGen += 1);
+    for (const owner of targetOwners) ownerGenRef.current.set(owner, gen);
     setLoading(true);
     try {
-      const groups = await Promise.allSettled(
-        owners.map(async (owner) => {
-          const tasks = await listBgTasks(owner);
-          return tasks.map((task) => ({ ...task, owner, key: taskKey(owner, task.id) }));
-        }),
+      const fetched = new Map<string, Task[]>();
+      const errors: unknown[] = [];
+      const seenErr = new Set<string>();
+      // 限制多子会话并发扇出，避免一次性触发服务端单连接在途并发上限。
+      await runWithConcurrency(
+        targetOwners,
+        RPC_FANOUT_CONCURRENCY,
+        async (owner) => {
+          if (ownerGenRef.current.get(owner) !== gen) return;
+          try {
+            const tasks = await listBgTasks(owner);
+            fetched.set(
+              owner,
+              tasks.map((task) => ({ ...task, owner, key: taskKey(owner, task.id) })),
+            );
+          } catch (err) {
+            const parsed = toError(err);
+            const sig = `${parsed.code}\0${parsed.detail}`;
+            if (!seenErr.has(sig)) {
+              seenErr.add(sig);
+              errors.push(err);
+            }
+          }
+        },
+        () => mountedRef.current && seqRef.current.tasks === seq,
       );
       if (!mountedRef.current || seqRef.current.tasks !== seq) return;
-      const items: Task[] = [];
-      for (const g of groups) {
-        if (g.status === "fulfilled") items.push(...g.value);
-        else reportError(g.reason);
+      for (const err of errors) reportError(err);
+      const prev = snapshotRef.current;
+      const next: Task[] = [];
+      for (const owner of targetOwners) {
+        if (ownerGenRef.current.get(owner) === gen && fetched.has(owner)) {
+          next.push(...(fetched.get(owner) ?? []));
+        } else {
+          next.push(...prev.filter((t) => t.owner === owner));
+        }
       }
-      items.sort(
-        (a, b) =>
-          Number(b.status === "running") - Number(a.status === "running") ||
-          b.started_at - a.started_at,
-      );
-      setTaskSnapshot(items);
-      setOpenLogKey((key) => (key && items.some((item) => item.key === key) ? key : null));
-      disarmMissing(
-        "bg:",
-        items.some((t) => t.status === "running" && `bg:${t.key}` === liveRef.current.confirmArmed),
-      );
+      const merged = sortTasks(next);
+      snapshotRef.current = merged;
+      setTaskSnapshot(merged);
+      syncTaskUi(merged);
     } finally {
       if (mountedRef.current && seqRef.current.tasks === seq) setLoading(false);
     }
-  }, [connected, owners, disarmMissing]);
+  }, [connected, owners, syncTaskUi]);
+
+  /** 增量刷新单个会话的后台任务：响应 `bg_tasks_changed` 时仅发 1 次 RPC，避免全组重拉。 */
+  const refreshOwner = useCallback(
+    async (owner: string) => {
+      if (!connected) return;
+      const gen = (seqRef.current.ownerGen += 1);
+      ownerGenRef.current.set(owner, gen);
+      try {
+        const tasks = await listBgTasks(owner);
+        if (
+          !mountedRef.current ||
+          ownerGenRef.current.get(owner) !== gen ||
+          !ownersRef.current.includes(owner)
+        )
+          return;
+        const fresh = tasks.map((task) => ({ ...task, owner, key: taskKey(owner, task.id) }));
+        const merged = sortTasks([
+          ...snapshotRef.current.filter((t) => t.owner !== owner),
+          ...fresh,
+        ]);
+        snapshotRef.current = merged;
+        setTaskSnapshot(merged);
+        syncTaskUi(merged);
+      } catch (err) {
+        if (mountedRef.current && ownerGenRef.current.get(owner) === gen) reportError(err);
+      }
+    },
+    [connected, syncTaskUi],
+  );
 
   const refreshTree = useCallback(async () => {
     if (!treeOpen || !connected) return;
@@ -167,6 +244,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   }, [session.id, connected, treeOpen, disarmMissing]);
 
   liveRef.current.refresh = refresh;
+  liveRef.current.refreshOwner = refreshOwner;
   liveRef.current.refreshTree = refreshTree;
 
   useEffect(() => {
@@ -182,13 +260,13 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
         owners.includes(env.session_id) &&
         env.event.type === "bg_tasks_changed"
       )
-        void refresh();
+        void refreshOwner(env.session_id);
     });
     return () => {
       off();
       seqRef.current.tasks += 1;
     };
-  }, [connected, owners, refresh]);
+  }, [connected, owners, refresh, refreshOwner]);
 
   const runAction = async (
     key: string,
@@ -229,7 +307,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
     void runAction(
       `bg:${task.key}`,
       () => stopBgTask(task.owner, task.id),
-      () => liveRef.current.refresh(),
+      () => liveRef.current.refreshOwner(task.owner),
     );
 
   const killProc = (pid: number) =>

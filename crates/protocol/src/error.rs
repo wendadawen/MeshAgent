@@ -31,6 +31,8 @@ pub enum ErrorCode {
     SessionArchived,
     /// 会话正在执行，暂不能进行该操作。
     SessionBusy,
+    /// 请求过于频繁或在途并发过多，请稍后重试。
+    RateLimited,
     /// 会话当前没有正在执行的轮次。
     SessionIdle,
     /// 目录或文件不存在。

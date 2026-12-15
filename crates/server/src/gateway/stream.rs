@@ -24,7 +24,7 @@ const UNAUTH_MAX_FRAME_BYTES: usize = 16 * 1024;
 /// 已认证连接读空闲超时（远大于 20s/30s 心跳周期，清理僵尸半开连接）。
 const CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// 单条连接允许同时在途的 RPC 请求上限，防止慢请求阻塞心跳/推流或打爆任务池。
-const MAX_INFLIGHT_RPCS: usize = 32;
+const MAX_INFLIGHT_RPCS: usize = 64;
 
 struct Handshake {
     principal: Option<Principal>,
@@ -430,7 +430,7 @@ fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
         ClientFrame::Request { id, command } => {
             let Ok(permit) = Arc::clone(&conn.inflight).try_acquire_owned() else {
                 let result = RpcResult::Err(ErrorPayload::new(
-                    ErrorCode::SessionBusy,
+                    ErrorCode::RateLimited,
                     "在途并发请求过多，请稍后重试",
                 ));
                 return !matches!(

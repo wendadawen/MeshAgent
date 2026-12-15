@@ -70,3 +70,50 @@ async fn consecutive_ephemeral_events_do_not_need_a_persistent_wakeup()
     tokio::time::timeout(std::time::Duration::from_secs(3), task).await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn inflight_limit_rejects_with_rate_limited_instead_of_session_busy()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::{Connection, handle_client};
+    use crate::gateway::stream_sync::OutboundWriter;
+    use mesh_protocol::{ClientFrame, Command, RpcResult};
+    use tokio::sync::{Semaphore, watch};
+
+    let (_dir, state) = test_app_state().await?;
+    let (ch, _incoming, mut out) = TestChannel::pair(None, None);
+    let channel: Arc<dyn mesh_transport::Channel> = Arc::from(ch);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (writer, writer_task) = OutboundWriter::spawn(Arc::clone(&channel));
+    let conn = Connection {
+        conn_id: uuid::Uuid::new_v4(),
+        channel: &channel,
+        writer: &writer,
+        peer: "127.0.0.1:0",
+        state: &state,
+        principal: None,
+        cancel_rx,
+        inflight: Arc::new(Semaphore::new(0)),
+    };
+
+    assert!(handle_client(
+        &conn,
+        ClientFrame::Request {
+            id: 99,
+            command: Command::ListPending,
+        },
+    ));
+    let frame = next_frame(&mut out).await;
+    assert!(matches!(
+        frame,
+        ServerFrame::Response {
+            id: 99,
+            result: RpcResult::Err(err)
+        } if err.code == ErrorCode::RateLimited
+    ));
+    let _ = cancel_tx.send(true);
+    writer.abort();
+    drop(conn);
+    drop(writer);
+    let _ = writer_task.await;
+    Ok(())
+}

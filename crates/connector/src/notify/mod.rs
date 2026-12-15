@@ -380,6 +380,7 @@ fn error_text(code: mesh_protocol::ErrorCode) -> &'static str {
         ErrorCode::NotFound => "内容不存在或已被删除",
         ErrorCode::SessionArchived => "会话已归档",
         ErrorCode::SessionBusy => "会话正在生成，请稍后再试",
+        ErrorCode::RateLimited => "请求过于频繁，请稍后重试",
         ErrorCode::SessionIdle => "当前没有正在生成的回答",
         ErrorCode::PathNotFound => "目录或文件不存在",
         ErrorCode::ProviderUnavailable => "Agent 暂时不可用",

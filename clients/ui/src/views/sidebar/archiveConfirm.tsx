@@ -3,6 +3,7 @@
 import { createPortal } from "react-dom";
 import { Button } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
+import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../state/concurrency";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
@@ -39,19 +40,24 @@ export async function buildArchivePlan(
   let bgCheckFailed = false;
   if (useMesh.getState().connection.state === "connected") {
     const bgIds = [...initial.live.map((s) => s.id), ...initial.kids.map((k) => k.id)];
-    const results = await Promise.allSettled(bgIds.map((id) => listBgTasks(id)));
+    await runWithConcurrency(
+      bgIds,
+      RPC_FANOUT_CONCURRENCY,
+      async (id) => {
+        try {
+          const tasks = await listBgTasks(id);
+          for (const t of tasks) {
+            if (t.status !== "running") continue;
+            if (t.kind === "timer") runningTimers += 1;
+            else runningCommands += 1;
+          }
+        } catch {
+          bgCheckFailed = true;
+        }
+      },
+      () => isHubEpoch(epoch),
+    );
     if (!isHubEpoch(epoch)) return null;
-    for (const res of results) {
-      if (res.status === "rejected") {
-        bgCheckFailed = true;
-        continue;
-      }
-      for (const t of res.value) {
-        if (t.status !== "running") continue;
-        if (t.kind === "timer") runningTimers += 1;
-        else runningCommands += 1;
-      }
-    }
   }
 
   const latest = snapshot();

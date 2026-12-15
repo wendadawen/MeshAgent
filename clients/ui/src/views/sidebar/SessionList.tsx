@@ -5,6 +5,7 @@ import { Icon } from "../../components/Icon";
 import { Button, IconButton, StatusDot } from "../../components/controls";
 import { archive, openNewChat, pin, selectSession } from "../../state/actions";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
+import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../state/concurrency";
 import { baseName, titleOf, VENDOR_NAME } from "../../state/format";
 import { sessionById, sessionGroups } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -138,7 +139,15 @@ export function SessionList(props: {
     busyParents: busyCollabParents,
   } = sessionGroups(sessions);
 
-  const archiveIds = (ids: string[]) => void Promise.allSettled(ids.map((id) => archive(id, true)));
+  const archiveIds = (ids: string[]) => {
+    const epoch = currentHubEpoch();
+    void runWithConcurrency(
+      ids,
+      RPC_FANOUT_CONCURRENCY,
+      (id) => archive(id, true),
+      () => isHubEpoch(epoch),
+    );
+  };
 
   const requestArchive = useCallback(async (targets: Session[], title: string) => {
     if (checkingArchiveRef.current || useMesh.getState().connection.state !== "connected") return;

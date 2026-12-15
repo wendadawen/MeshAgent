@@ -14,6 +14,7 @@ const TEXT: Record<ErrorCode, string> = {
   not_found: "内容不存在或已被删除",
   session_archived: "会话已归档",
   session_busy: "会话正在生成，请稍后再试",
+  rate_limited: "请求过于频繁，请稍后重试",
   session_idle: "当前没有正在生成的回答",
   path_not_found: "目录或文件不存在",
   provider_unavailable: "Agent 暂时不可用",
