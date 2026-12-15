@@ -365,3 +365,19 @@ jobs:
           test -s "${MANIFEST}.sig"
           ls -lh "$SIGNED" "$MANIFEST" "${MANIFEST}.sig"
           gh release upload "$TAG" "$SIGNED" "$MANIFEST" "${MANIFEST}.sig" --clobber
+
+  verify-release:
+    name: 发版产物自动验货（链接可达与内置公钥验签）
+    needs: [prepare, release-macos, release-wss-relay, release-android]
+    if: always() && needs.prepare.outputs.mode == 'release' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 校验全部更新清单、下载链接与真实公钥签名
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/verify-release.mjs "${{ needs.prepare.outputs.tag }}" "${{ github.repository }}"

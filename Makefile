@@ -20,7 +20,7 @@ RELEASE_CARGO_ENV := $(if $(RELEASE_WRAPPER),RUSTC_WRAPPER="$(RELEASE_WRAPPER)",
 
 CORE_EXCLUDE := --exclude mesh-desktop --exclude mesh-mobile
 
-.PHONY: help install dev build release fmt test test-ui test-hub test-sessions gc clean
+.PHONY: help install dev build release ship release-verify relay-status relay-upgrade relay-harden fmt test test-ui test-hub test-sessions gc clean
 
 help:
 	@echo ""
@@ -30,6 +30,11 @@ help:
 	@echo "  make dev              编译后台并开发模式启动桌面端"
 	@echo "  make build            本地打包桌面应用 MeshAgent.app（内嵌后台）"
 	@echo "  make release          正式发版打包（UPLOAD=1 时本机签封直传 GitHub Releases）"
+	@echo "  make ship             一键发版（验收 -> 打标推送；LOCAL_MAC=1 时本机先传 Mac 包免排队）"
+	@echo "  make release-verify   发版验货（校验 Release 产物齐全、链接可达、公钥验签通过）"
+	@echo "  make relay-status     一键查看云端中继健康状态、连接数与日志"
+	@echo "  make relay-upgrade    安全热更新云端中继（需传 HOST=user@host TAG=vX.Y.Z）"
+	@echo "  make relay-harden     给云端中继配置崩溃自启与日志自动清理（需传 HOST=user@host）"
 	@echo "  make fmt              格式化全部后端与前端代码"
 	@echo "  make test-ui          前端格式、类型与行为测试（开发自检）"
 	@echo "  make test-hub         主机流程快检（纯模拟 Agent、跨片小文件）"
@@ -103,6 +108,35 @@ release:
 			echo "已直传 GitHub Releases $$tag（云端发版将自动跳过 Mac 打包）"; \
 		fi
 	@echo "发版产物目录：$(TARGET_DIR)/release/bundle/"
+
+# 一键发版：先全量验收并校验工作区干净与版本号一致，可选本机先传 Mac 包，最后打标推送触发全平台发版
+ship:
+	@set -e; \
+		ver="$$(node -p "require('./clients/desktop/src-tauri/tauri.conf.json').version")"; \
+		tag="$${TAG:-v$$ver}"; \
+		test "$$tag" = "v$$ver" || { echo "错误：TAG=$$tag 与当前版本 v$$ver 不一致" >&2; exit 1; }; \
+		test -z "$$(git status --porcelain)" || { echo "错误：工作区有未提交改动，请先提交再发版" >&2; exit 1; }; \
+		$(MAKE) test; \
+		if [ "$(LOCAL_MAC)" = "1" ]; then UPLOAD=1 $(MAKE) release; fi; \
+		git tag -f "$$tag"; \
+		git push origin main "$$tag"; \
+		echo "已推送 $$tag，云端正在构建并自动验货！"
+
+# 校验指定版本的 GitHub Release 产物完整性、下载可达性与内置公钥验签
+release-verify:
+	@ver="$$(node -p "require('./clients/desktop/src-tauri/tauri.conf.json').version")"; \
+		node "$(ROOT_DIR)/scripts/verify-release.mjs" "$${TAG:-v$$ver}"
+
+# 云端中继统一运维入口（通过 HOST=user@host 或本地环境变量 MESH_RELAY_HOST 传入，绝不硬编码进仓库）
+relay-status:
+	@bash "$(ROOT_DIR)/scripts/relay-ops.sh" status $(if $(HOST),--host "$(HOST)",)
+
+relay-upgrade:
+	@ver="$$(node -p "require('./clients/desktop/src-tauri/tauri.conf.json').version")"; \
+		bash "$(ROOT_DIR)/scripts/relay-ops.sh" upgrade $(if $(HOST),--host "$(HOST)",) --tag "$${TAG:-v$$ver}"
+
+relay-harden:
+	@bash "$(ROOT_DIR)/scripts/relay-ops.sh" harden $(if $(HOST),--host "$(HOST)",)
 
 fmt:
 	cargo fmt --all

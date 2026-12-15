@@ -232,6 +232,9 @@ impl BackgroundTaskManager {
             };
             mgr.finish_and_notify(ctx, TaskEnd::from_command(outcome, notify_on_finish))
                 .await;
+            // 确保唤醒闸门先于 cancel_rx 释放，使 `cancel.closed()` 成为强引用完全回收的可靠同步点。
+            drop(wake_gate);
+            drop(cancel_rx);
         });
 
         Ok(info)
@@ -313,6 +316,9 @@ impl BackgroundTaskManager {
             };
             mgr.finish_and_notify(ctx, TaskEnd::from_timer(outcome))
                 .await;
+            // 确保唤醒闸门先于 cancel_rx 释放，使 `cancel.closed()` 成为强引用完全回收的可靠同步点。
+            drop(wake_gate);
+            drop(cancel_rx);
         });
     }
 

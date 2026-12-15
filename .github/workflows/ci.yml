@@ -107,3 +107,20 @@ jobs:
           mkdir -p clients/ui/dist
           cargo clippy -p mesh-mobile --all-targets -- -D warnings
           cargo test -p mesh-mobile --lib --bins --tests
+
+  macos-desktop-check:
+    name: macOS 桌面端原生代码检查与集成测试
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: 编译后台并校验 macOS 桌面端
+        run: |
+          mkdir -p clients/ui/dist
+          cargo build -p mesh-server
+          cargo clippy -p mesh-desktop --all-targets -- -D warnings
+          cargo test -p mesh-desktop --lib --bins --tests
