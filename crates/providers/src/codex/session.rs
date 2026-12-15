@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, PermissionMode};
+use mesh_protocol::{ApprovalDecision, ErrorCode, PermissionMode};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::debug;
@@ -15,8 +15,9 @@ use crate::codex::conn::{CodexState, LiveCodex};
 use crate::codex::map::{approval_policy, approval_reply, build_turn_input, sandbox_policy};
 use crate::codex::stream::CodexTurnStream;
 use crate::codex::usage::CodexUsageTracker;
-use crate::process::redact_mcp_secrets;
-use crate::session_kit::{ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, trim_non_empty};
+use crate::session_kit::{
+    ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, redacted_error, trim_non_empty,
+};
 use crate::traits::{
     DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
 };
@@ -89,8 +90,7 @@ impl DriverSession for CodexSession {
             if let Err(err) = start_turn(&state, turn_gen, &input).await {
                 let cancelled = state.flags.is_cancelled();
                 let error = (!cancelled).then(|| {
-                    let detail = redact_mcp_secrets(&err.to_string(), &state.mcp_servers);
-                    ErrorPayload::new(ErrorCode::TurnFailed, detail)
+                    redacted_error(ErrorCode::TurnFailed, &err.to_string(), &state.mcp_servers)
                 });
                 state.finish_turn(turn_gen, false, cancelled, error).await;
             }
@@ -263,15 +263,8 @@ async fn run_compact(state: Arc<CodexState>, turn_gen: u64) {
         Err(err) => (ErrorCode::ProviderUnavailable, err),
     };
     if state.flags.running(turn_gen) {
-        let detail = redact_mcp_secrets(&err.to_string(), &state.mcp_servers);
-        state
-            .finish_turn(
-                turn_gen,
-                false,
-                false,
-                Some(ErrorPayload::new(code, detail)),
-            )
-            .await;
+        let error = redacted_error(code, &err.to_string(), &state.mcp_servers);
+        state.finish_turn(turn_gen, false, false, Some(error)).await;
     }
 }
 

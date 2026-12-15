@@ -2,7 +2,9 @@
 
 use super::*;
 use mesh_protocol::Reply;
+use mesh_transport::TransportError;
 use std::sync::atomic::Ordering;
+use tokio::sync::Mutex;
 
 pub(super) struct TempDir {
     path: PathBuf,
@@ -55,15 +57,14 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
         data_dir: data_dir.display().to_string(),
         log_path: data_dir.join("server.log").display().to_string(),
     };
-    let discovery = Discovery {
-        path: data_dir.join("server.json"),
-        ws_url: "ws://127.0.0.1:0".into(),
-        listen_addr: "127.0.0.1:0".into(),
-        node_id: meta.node_id.clone(),
-        pub_key: auth.pub_key_base64(),
-        pid: std::process::id(),
-        write_lock: Mutex::new(()),
-    };
+    let discovery = Discovery::new(
+        data_dir.join("server.json"),
+        "ws://127.0.0.1:0".into(),
+        "127.0.0.1:0".into(),
+        meta.node_id.clone(),
+        auth.pub_key_base64(),
+        std::process::id(),
+    );
     let bg_tasks = BackgroundTaskManager::new(ephemeral_tx.clone(), data_dir.clone());
     let bg_mcp = BgMcpServer::start(Arc::clone(&bg_tasks), data_dir.clone()).await?;
     let dir = TempDir {

@@ -27,6 +27,19 @@ use crate::updater::UpdaterState;
 
 const MAIN_WINDOW: &str = "main";
 
+/// 主窗口销毁或刷新重载时复位前端通知就绪态并回收未完成的流式保存任务。
+fn reset_main_window_session(app: &AppHandle) {
+    if let Some(state) = app.try_state::<DesktopState>() {
+        state.notify.mark_not_ready();
+    }
+    if let Some(saves) = app.try_state::<file_saves::FileSaves>() {
+        let saves = saves.inner().clone();
+        tauri::async_runtime::spawn(async move {
+            saves.abort_all().await;
+        });
+    }
+}
+
 /// 启动 MeshAgent 桌面应用。
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -66,15 +79,7 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if window.label() == MAIN_WINDOW && matches!(event, tauri::WindowEvent::Destroyed) {
-                if let Some(state) = window.app_handle().try_state::<DesktopState>() {
-                    state.notify.mark_not_ready();
-                }
-                if let Some(saves) = window.app_handle().try_state::<file_saves::FileSaves>() {
-                    let saves = saves.inner().clone();
-                    tauri::async_runtime::spawn(async move {
-                        saves.abort_all().await;
-                    });
-                }
+                reset_main_window_session(window.app_handle());
             }
             #[cfg(target_os = "macos")]
             handle_macos_window_event(window, event);
@@ -85,15 +90,7 @@ pub fn run() {
             if webview.label() == MAIN_WINDOW
                 && payload.event() == tauri::webview::PageLoadEvent::Started
             {
-                if let Some(state) = webview.try_state::<DesktopState>() {
-                    state.notify.mark_not_ready();
-                }
-                if let Some(saves) = webview.try_state::<file_saves::FileSaves>() {
-                    let saves = saves.inner().clone();
-                    tauri::async_runtime::spawn(async move {
-                        saves.abort_all().await;
-                    });
-                }
+                reset_main_window_session(webview.app_handle());
             }
         })
         .invoke_handler(tauri::generate_handler![

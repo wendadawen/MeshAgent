@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, PermissionMode, TurnUsage};
+use mesh_protocol::{ApprovalDecision, ErrorCode, PermissionMode, TurnUsage};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::debug;
@@ -15,8 +15,9 @@ use crate::acp::conn::{AcpState, DesiredModel};
 use crate::acp::map::{build_prompt_blocks_with_runtime, parse_prompt_usage, permission_outcome};
 use crate::acp::models::AcpModel;
 use crate::acp::prompt::ActivePrompt;
-use crate::process::redact_mcp_secrets;
-use crate::session_kit::{ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, trim_non_empty};
+use crate::session_kit::{
+    ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, redacted_error, trim_non_empty,
+};
 use crate::traits::{
     DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
 };
@@ -216,12 +217,9 @@ async fn run_turn(state: Arc<AcpState>, input: TurnInput, turn_gen: u64, cancel_
             (false, true, None, usage)
         }
         Ok((_, usage)) => {
-            let error = prompt.and_then(ActivePrompt::finish).map(|frame| {
-                ErrorPayload::new(
-                    frame.code,
-                    redact_mcp_secrets(frame.detail.trim(), &state.mcp_servers),
-                )
-            });
+            let error = prompt
+                .and_then(ActivePrompt::finish)
+                .map(|frame| redacted_error(frame.code, frame.detail.trim(), &state.mcp_servers));
             (error.is_none(), false, error, usage)
         }
         Err(_) if state.flags.is_cancelled() => (false, true, None, None),
@@ -234,18 +232,14 @@ async fn run_turn(state: Arc<AcpState>, input: TurnInput, turn_gen: u64, cancel_
                 }
             };
             let error = if let Some(frame) = prompt.and_then(ActivePrompt::take_error_frame) {
-                ErrorPayload::new(
-                    frame.code,
-                    redact_mcp_secrets(frame.detail.trim(), &state.mcp_servers),
-                )
+                redacted_error(frame.code, frame.detail.trim(), &state.mcp_servers)
             } else {
                 let code = if conn_closed {
                     ErrorCode::AgentConnection
                 } else {
                     ErrorCode::TurnFailed
                 };
-                let detail = redact_mcp_secrets(&err.to_string(), &state.mcp_servers);
-                ErrorPayload::new(code, detail)
+                redacted_error(code, &err.to_string(), &state.mcp_servers)
             };
             (false, false, Some(error), None)
         }

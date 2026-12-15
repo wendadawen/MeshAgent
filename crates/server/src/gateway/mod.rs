@@ -1,6 +1,7 @@
 //! 客户端网络入口层：承接传输连接、鉴权配对、指令分发与实时事件推送。
 
 pub mod auth;
+mod discovery;
 mod errors;
 mod idempotency;
 mod mcp;
@@ -8,19 +9,20 @@ pub mod router;
 pub(crate) mod settings;
 pub mod stream;
 mod stream_sync;
+mod supervisor;
 pub(crate) mod workspace;
 
+pub(crate) use self::discovery::{Discovery, DiscoveryFile, remove_discovery_if_owned};
 use self::idempotency::IdempotencyCache;
-use std::path::{Path, PathBuf};
+use self::supervisor::{accept_loop, local_connect_addr, relay_supervisor};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{EventEnvelope, ServerInfo};
 use mesh_providers::ProviderRegistry;
-use mesh_transport::{
-    LanListener, Listener, NoiseKeypair, TransportError, WssListener, detect_lan_addrs, lan_url,
-};
-use tokio::sync::{Mutex, Notify, Semaphore, broadcast, oneshot, watch};
+use mesh_transport::{LanListener, Listener, detect_lan_addrs, lan_url};
+use tokio::sync::{Notify, Semaphore, broadcast, oneshot, watch};
 
 use crate::gateway::auth::AuthService;
 use crate::gateway::settings::SettingsService;
@@ -160,66 +162,6 @@ impl AppState {
     }
 }
 
-/// 服务发现文件 `server.json`：桌面端据此找到并连接本机 Hub。
-pub(crate) struct Discovery {
-    path: PathBuf,
-    ws_url: String,
-    listen_addr: String,
-    node_id: String,
-    pub_key: String,
-    pid: u32,
-    write_lock: Mutex<()>,
-}
-
-impl Discovery {
-    pub(crate) async fn write(&self, name: &str) -> Result<(), ServerError> {
-        let _guard = self.write_lock.lock().await;
-        let value = serde_json::json!({
-            "ws_url": &self.ws_url,
-            "listen_addr": &self.listen_addr,
-            "node_id": &self.node_id,
-            "node_name": name,
-            "pub_key": &self.pub_key,
-            "pid": self.pid,
-        });
-        let bytes = serde_json::to_vec_pretty(&value)
-            .map_err(|err| ServerError::Runtime(err.to_string()))?;
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::storage::secrets::write_private_atomic(&path, &bytes)
-        })
-        .await
-        .map_err(|err| ServerError::Runtime(err.to_string()))?
-        .map_err(|err| ServerError::Runtime(err.to_string()))
-    }
-}
-
-struct DiscoveryFile {
-    path: PathBuf,
-    pid: u32,
-    done: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl Drop for DiscoveryFile {
-    fn drop(&mut self) {
-        if !self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            remove_discovery_if_owned(&self.path, self.pid);
-        }
-    }
-}
-
-/// 仅当 `server.json` 中的 `pid` 仍属于本进程时才清理，防止旧实例误删新实例的发现文件。
-pub(crate) fn remove_discovery_if_owned(path: &Path, pid: u32) {
-    let owned = std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|val| val.get("pid").and_then(serde_json::Value::as_u64))
-        .is_none_or(|recorded| recorded == u64::from(pid));
-    if owned {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
 /// 唤醒已逾期定时器之前，先复位遗留忙碌状态并装配用户设置，避免误排队或重置刚开始的系统回合。
 pub(crate) async fn prepare_sessions(
     store: Arc<dyn Store>,
@@ -306,15 +248,14 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         .await?;
     let pid = std::process::id();
     let discovery_path = data_dir.join("server.json");
-    let discovery = Discovery {
-        path: discovery_path.clone(),
-        ws_url: ws_url.clone(),
-        listen_addr: listen_addr.clone(),
-        node_id: info.node_id.clone(),
-        pub_key: pub_key.clone(),
+    let discovery = Discovery::new(
+        discovery_path.clone(),
+        ws_url.clone(),
+        listen_addr.clone(),
+        info.node_id.clone(),
+        pub_key.clone(),
         pid,
-        write_lock: Mutex::new(()),
-    };
+    );
     discovery.write(&current.name).await?;
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -396,130 +337,6 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
     })
 }
 
-/// 若监听在通配地址（`0.0.0.0:port` / `[::]:port`），本机服务发现写入 `127.0.0.1:port` 兼容 Windows 与 macOS。
-fn local_connect_addr(listen_addr: &str) -> String {
-    match listen_addr.parse::<std::net::SocketAddr>() {
-        Ok(sock) if sock.ip().is_unspecified() => format!("127.0.0.1:{}", sock.port()),
-        _ => listen_addr.to_owned(),
-    }
-}
-
-/// 监听 Hub 设置中的 `relay_url` 变更，按需启停、指数退避重试或重建 WSS 中继监听。
-async fn relay_supervisor(
-    mut relay_rx: watch::Receiver<Option<String>>,
-    node_id: String,
-    keypair: NoiseKeypair,
-    state: Arc<AppState>,
-    mut stop_rx: watch::Receiver<bool>,
-) {
-    const MAX_BACKOFF_SECS: u64 = 30;
-    let mut backoff_secs: u64 = 1;
-    let mut last_url: Option<String> = None;
-    loop {
-        if *stop_rx.borrow() {
-            break;
-        }
-        let current_url = relay_rx.borrow_and_update().clone();
-        if current_url != last_url {
-            last_url = current_url.clone();
-            backoff_secs = 1;
-        }
-        let Some(url) = current_url else {
-            tokio::select! {
-                _ = stop_rx.changed() => break,
-                res = relay_rx.changed() => if res.is_err() { break; },
-            }
-            continue;
-        };
-
-        let listener = match WssListener::connect(&url, node_id.clone(), Arc::new(keypair.clone()))
-        {
-            Ok(l) => l,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    retry_secs = backoff_secs,
-                    "启动 WSS 中继监听失败，稍后指数退避重试"
-                );
-                let delay = Duration::from_secs(backoff_secs);
-                backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
-                tokio::select! {
-                    _ = stop_rx.changed() => break,
-                    res = relay_rx.changed() => if res.is_err() { break; },
-                    _ = tokio::time::sleep(delay) => {}
-                }
-                continue;
-            }
-        };
-
-        let mut closed_unexpectedly = false;
-        loop {
-            tokio::select! {
-                _ = stop_rx.changed() => return,
-                res = relay_rx.changed() => {
-                    if res.is_err() {
-                        return;
-                    }
-                    break;
-                }
-                open = accept_next(&listener, &state) => {
-                    if !open {
-                        closed_unexpectedly = true;
-                        break;
-                    }
-                    backoff_secs = 1;
-                }
-            }
-        }
-        if closed_unexpectedly {
-            let delay = Duration::from_secs(backoff_secs);
-            backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
-            tracing::warn!(
-                retry_secs = delay.as_secs(),
-                "WSS 中继监听通道已关闭，稍后重建"
-            );
-            tokio::select! {
-                _ = stop_rx.changed() => break,
-                res = relay_rx.changed() => if res.is_err() { break; },
-                _ = tokio::time::sleep(delay) => {}
-            }
-        }
-    }
-}
-
-async fn accept_loop(
-    listener: &dyn Listener,
-    shutdown: oneshot::Receiver<()>,
-    state: Arc<AppState>,
-) {
-    tokio::pin!(shutdown);
-    loop {
-        tokio::select! {
-            _ = shutdown.as_mut() => break,
-            open = accept_next(listener, &state) => if !open { break; },
-        }
-    }
-}
-
-/// 两种监听共用接入与退避逻辑；停机或切换中继可随时取消正在等待的重试。
-async fn accept_next(listener: &dyn Listener, state: &Arc<AppState>) -> bool {
-    let mut delay = Duration::from_millis(50);
-    loop {
-        match listener.accept().await {
-            Ok(channel) => {
-                tokio::spawn(stream::handle_connection(channel, Arc::clone(state)));
-                return true;
-            }
-            Err(TransportError::Closed) => return false,
-            Err(err) => {
-                tracing::warn!("接入暂遇错误，稍后重试: {err}");
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(Duration::from_secs(1));
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests;
 
@@ -545,37 +362,5 @@ async fn stop_notification_waits_for_reply_completion() -> Result<(), Box<dyn st
     })
     .await?;
     assert!(sent && ordered);
-    Ok(())
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn discovery_write_persists_valid_private_json_atomically()
--> Result<(), Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!("mesh-discovery-{}", uuid::Uuid::new_v4()));
-    let path = dir.join("server.json");
-    let discovery = Discovery {
-        path: path.clone(),
-        ws_url: "ws://127.0.0.1:39771".into(),
-        listen_addr: "127.0.0.1:39771".into(),
-        node_id: "node-1".into(),
-        pub_key: "pub-1".into(),
-        pid: std::process::id(),
-        write_lock: Mutex::new(()),
-    };
-    discovery.write("演示主机").await?;
-    let raw = std::fs::read_to_string(&path)?;
-    let val: serde_json::Value = serde_json::from_str(&raw)?;
-    assert_eq!(val["node_name"], "演示主机");
-    assert_eq!(val["pid"], std::process::id());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(
-            std::fs::metadata(&path)?.permissions().mode() & 0o777,
-            0o600
-        );
-    }
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

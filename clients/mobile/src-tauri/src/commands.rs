@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use mesh_connector::notify::{NotifyEngine, NotifyPrefs, NotifyTarget};
-use mesh_connector::{ConnectionState, HubClient, HubEntry, HubNetworkPatch};
+use mesh_connector::{HubClient, HubConnectionStateDto, HubEntry, HubNetworkPatch};
 use mesh_protocol::{Command, ErrorPayload, Reply};
 use tauri::State;
 
@@ -80,7 +80,7 @@ pub async fn mesh_disconnect(state: State<'_, MobileState>, hub_id: String) -> C
 pub async fn mesh_hub_state(
     state: State<'_, MobileState>,
     hub_id: String,
-) -> CommandResult<ConnectionState> {
+) -> CommandResult<HubConnectionStateDto> {
     Ok(state.client.hub_state(&hub_id).await)
 }
 

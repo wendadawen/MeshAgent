@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, PermissionMode};
+use mesh_protocol::{ApprovalDecision, ErrorCode, PermissionMode};
 use serde_json::json;
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
@@ -17,8 +17,9 @@ use crate::claude::control::{
 };
 use crate::claude::map::ClaudeTurnParser;
 use crate::claude::quota::ClaudeQuotaCache;
-use crate::process::redact_mcp_secrets;
-use crate::session_kit::{ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, trim_non_empty};
+use crate::session_kit::{
+    ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, redacted_error, trim_non_empty,
+};
 use crate::traits::{
     DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
 };
@@ -109,8 +110,11 @@ impl DriverSession for ClaudeSession {
                     if state.flags.is_cancelled() {
                         state.finish_turn(turn_gen, false, true, None, None).await;
                     } else {
-                        let detail = redact_mcp_secrets(&err.to_string(), &state.mcp_servers);
-                        let error = ErrorPayload::new(ErrorCode::ProviderUnavailable, detail);
+                        let error = redacted_error(
+                            ErrorCode::ProviderUnavailable,
+                            &err.to_string(),
+                            &state.mcp_servers,
+                        );
                         state
                             .finish_turn(turn_gen, false, false, Some(error), None)
                             .await;
@@ -145,8 +149,7 @@ impl DriverSession for ClaudeSession {
             if let Err(err) = result {
                 let cancelled = state.flags.is_cancelled();
                 let error = (!cancelled).then(|| {
-                    let detail = redact_mcp_secrets(&err.to_string(), &state.mcp_servers);
-                    ErrorPayload::new(ErrorCode::TurnFailed, detail)
+                    redacted_error(ErrorCode::TurnFailed, &err.to_string(), &state.mcp_servers)
                 });
                 state
                     .finish_turn(turn_gen, false, cancelled, error, None)

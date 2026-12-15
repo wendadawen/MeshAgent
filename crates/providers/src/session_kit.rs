@@ -29,6 +29,15 @@ pub(crate) fn trim_non_empty(raw: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// 构造经 MCP 密钥脱敏的协议错误载荷（供各 CLI 驱动统一收口，防止漏脱敏）。
+pub(crate) fn redacted_error(
+    code: ErrorCode,
+    detail: &str,
+    mcp_servers: &[ExternalMcpServer],
+) -> ErrorPayload {
+    ErrorPayload::new(code, redact_mcp_secrets(detail, mcp_servers))
+}
+
 /// 构造未安装或不可用 CLI 的标准 `ProviderInfo`。
 pub(crate) fn unavailable_provider_info(
     kind: ProviderKind,
