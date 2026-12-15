@@ -320,6 +320,7 @@
     align-items: flex-end;
     padding: calc(12px + env(safe-area-inset-top, 0px)) 12px
       calc(12px + env(safe-area-inset-bottom, 0px));
+    backdrop-filter: none;
   }
 
   .toasts {

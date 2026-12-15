@@ -298,7 +298,17 @@
 }
 
 .dot-waiting {
+  position: relative;
   background: var(--color-warn);
+}
+
+.dot-waiting::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: var(--color-warn);
+  pointer-events: none;
   animation: pulse 1.4s ease-out infinite;
 }
 
@@ -326,10 +336,12 @@
 
 @keyframes pulse {
   0% {
-    box-shadow: 0 0 0 0 var(--color-warn-ring);
+    opacity: 0.65;
+    transform: scale(1);
   }
   100% {
-    box-shadow: 0 0 0 6px transparent;
+    opacity: 0;
+    transform: scale(2.4);
   }
 }
 

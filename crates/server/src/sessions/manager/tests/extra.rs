@@ -557,7 +557,7 @@ async fn mcp_dirty_marked_while_busy_detaches_driver_once_turn_finishes() -> Tes
 
 #[tokio::test]
 async fn history_byte_budget_returns_latest_tail_and_cursor_keeps_every_event() -> TestResult {
-    use crate::sessions::manager::{HISTORY_PAGE_BYTES, trim_history_bytes};
+    use crate::sessions::manager::HISTORY_PAGE_BYTES;
     use crate::storage::Store;
     let h = harness().await?;
     let session = h
@@ -590,8 +590,9 @@ async fn history_byte_budget_returns_latest_tail_and_cursor_keeps_every_event() 
     assert!(!previous.has_more && previous.events.last().map(|e| e.seq) == Some(seqs[0]));
     // 即使单个事件也超预算，仍必须保留它并让游标能推进。
     page.events.insert(0, previous.events[0].clone());
-    assert!(trim_history_bytes(&mut page.events, 1)? && page.events.len() == 1);
-    assert!(page.events[0].seq == seqs[1] && !trim_history_bytes(&mut page.events, 1)?);
+    let (tail, trimmed) = h.store.finish_history_page(page.events, 1).await?;
+    assert!(trimmed && tail.len() == 1 && tail[0].seq == seqs[1]);
+    assert!(!h.store.finish_history_page(tail, 1).await?.1);
     let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }

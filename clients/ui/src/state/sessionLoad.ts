@@ -4,7 +4,8 @@ import type { EventEnvelope } from "../protocol";
 import { applyCollabTurnUpdated, commitCollabSnapshot } from "./collaboration";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { errorText, reportError, toError, unexpected } from "./errors";
-import { loadingBuffers, useMesh, type LoadingBuffer } from "./store";
+import { loadingBuffers, resumeVisibleTimeline, useMesh, type LoadingBuffer } from "./store";
+import { touchTimeline, trackPage, pruneTimelines } from "./timelineCache";
 import {
   EMPTY_TIMELINE,
   foldEvents,
@@ -14,27 +15,8 @@ import {
 } from "./timeline";
 import type { Timeline } from "./types";
 
-const MAX_CACHED_TIMELINES = 24;
 const MAX_STALE_RETRIES = 2;
 const pageRequests = new Map<string, symbol>();
-
-function pruneTimelines(
-  timelines: Record<string, Timeline>,
-  keepIds: readonly (string | null | undefined)[],
-): Record<string, Timeline> {
-  const keys = Object.keys(timelines);
-  if (keys.length <= MAX_CACHED_TIMELINES) return timelines;
-  const keep = new Set(keepIds.filter((id): id is string => Boolean(id)));
-  const next: Record<string, Timeline> = { ...timelines };
-  let excess = keys.length - MAX_CACHED_TIMELINES;
-  for (const key of keys) {
-    if (excess <= 0) break;
-    if (keep.has(key)) continue;
-    delete next[key];
-    excess -= 1;
-  }
-  return next;
-}
 
 function setSessionLoadError(sessionId: string, message: string) {
   useMesh.setState((s) => ({
@@ -62,6 +44,8 @@ export function retryLoadSession(sessionId: string): Promise<void> {
 /** 首次打开会话时拉取最新一段历史；加载期间到达的实时事件先缓存再按序补上。 */
 export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise<void> {
   const epoch = currentHubEpoch();
+  touchTimeline(sessionId);
+  if (useMesh.getState().activeId === sessionId) resumeVisibleTimeline();
   const s0 = useMesh.getState();
   if (!s0.hubId || s0.timelines[sessionId]?.loaded || loadingBuffers.has(sessionId)) return;
   const buffer: LoadingBuffer = { events: [], stale: false };
@@ -105,9 +89,12 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
         loadEarlierFailed: false,
       };
       useMesh.setState((s) => {
-        // 将最新访问的会话移至对象尾端，实现轻量 LRU 淘汰。
-        const { [sessionId]: _old, ...rest } = s.timelines;
-        const merged = pruneTimelines({ ...rest, [sessionId]: timeline }, [s.activeId, sessionId]);
+        trackPage(sessionId, detail.events, true);
+        trackPage(
+          sessionId,
+          buffer.events.filter((e) => e.seq > base.lastSeq),
+        );
+        const merged = pruneTimelines({ ...s.timelines, [sessionId]: timeline }, s.activeId);
         const { [sessionId]: _errCleared, ...restErrors } = s.sessionLoadErrors;
         const sessions =
           !hasLiveSession && s.sessions.some((x) => x.id === detail.session.id)
@@ -208,13 +195,13 @@ export async function loadEarlier(sessionId: string) {
   let failed = false;
   try {
     const detail = await invoke({
-      type: "get_session",
+      type: "get_session_history",
       session_id: sessionId,
       before_seq: beforeSeq,
       limit: null,
     });
     if (!ownsPage()) return;
-    if (detail.type !== "session_detail") {
+    if (detail.type !== "session_history_page" && detail.type !== "session_detail") {
       failed = true;
       throw unexpected(detail);
     }
@@ -222,12 +209,12 @@ export async function loadEarlier(sessionId: string) {
       const latest = s.timelines[sessionId];
       if (!latest || !latest.loadingMore || latest.firstSeq !== beforeSeq) return s;
       applied = true;
-      return {
-        timelines: {
-          ...s.timelines,
-          [sessionId]: prependOlderEvents(detail.events, detail.has_more, latest),
-        },
-      };
+      const next = prependOlderEvents(detail.events, detail.has_more, latest);
+      trackPage(
+        sessionId,
+        detail.events.filter((e) => e.seq < beforeSeq),
+      );
+      return { timelines: pruneTimelines({ ...s.timelines, [sessionId]: next }, s.activeId) };
     });
   } catch (err) {
     failed = true;

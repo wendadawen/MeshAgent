@@ -20,6 +20,7 @@ import { parseSafeHttpUrl } from "./format";
 import {
   applyHubName,
   clearLinkIdentity,
+  clearHubFlights,
   clearQuotaThrottle,
   probeQuotasSilent,
   refreshHub,
@@ -36,6 +37,7 @@ import {
   EMPTY_LIVE_STATE,
   ingest,
   loadingBuffers,
+  resumeVisibleTimeline,
   toast,
   useMesh,
 } from "./store";
@@ -68,6 +70,7 @@ export function updateHubNetwork(hubId: string, patch: HubNetworkPatch): Promise
 const resetHubEpoch = () => {
   drainPendingBatch("discard");
   clearCollabRefreshes();
+  clearHubFlights();
   const epoch = rpc.bumpHubEpoch();
   clearQuotaThrottle();
   return epoch;
@@ -77,6 +80,7 @@ const resetHubEpoch = () => {
 const reconnectSameHubEpoch = () => {
   drainPendingBatch("sync_only");
   clearCollabRefreshes();
+  clearHubFlights();
   const epoch = rpc.bumpHubEpoch();
   clearQuotaThrottle();
   return epoch;
@@ -238,8 +242,12 @@ export function startConnection(b: ClientBridge): () => void {
     }
   });
   const offBack = b.onBackRequest(dispatchBack);
+  const narrow = window.matchMedia?.("(max-width: 959px)");
+  narrow?.addEventListener?.("change", resumeVisibleTimeline);
+  document.addEventListener("visibilitychange", resumeVisibleTimeline);
   const offResume = b.onHostResume(() => {
     if (!rpc.isGeneration(gen)) return;
+    resumeVisibleTimeline();
     const { hubId, connection } = useMesh.getState();
     if (!hubId) return;
     const shouldWake =
@@ -261,6 +269,8 @@ export function startConnection(b: ClientBridge): () => void {
   void initUpdater(b);
   return () => {
     offPrefs();
+    narrow?.removeEventListener?.("change", resumeVisibleTimeline);
+    document.removeEventListener("visibilitychange", resumeVisibleTimeline);
     offBack();
     offResume();
     off();
@@ -472,6 +482,7 @@ export async function removeHub(hubId: string) {
 function invalidateLiveState(options: { resetSessions?: boolean; nextLastSeq?: number } = {}) {
   drainPendingBatch("discard");
   clearCollabRefreshes();
+  if (options.resetSessions) clearHubFlights();
   loadingBuffers.clear();
   if (options.resetSessions) clearSessionMergeState();
   useMesh.setState((s) => ({
@@ -487,6 +498,7 @@ function onConnection(next: HubConnectionState) {
   if (next.state !== "connected" || prev !== "connected") clearLinkIdentity();
   useMesh.setState({ connection: next });
   if (next.state !== "connected") {
+    if (prev === "connected") clearHubFlights();
     if (next.state === "disconnected" && next.reason !== null) {
       notifyNav.clearNotificationTargetForEpoch(currentHubEpoch());
     }
@@ -523,7 +535,7 @@ function onStreamLagged() {
   if (!hubId) return;
   announceAlerts(rpc.getBridge(), alertBatch.flushCatchup(hubId));
   invalidateLiveState();
-  void refreshHub();
+  void refreshHub(true);
 }
 
 // 连接模块持有通信桥单例，热更新替换会清空通信桥导致界面卡在假离线，开发模式下直接整页刷新。

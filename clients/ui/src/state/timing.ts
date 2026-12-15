@@ -67,6 +67,7 @@ export function recordStreamTiming(
   ts: number,
   visibleDelta: string,
   hasNonWhitespace: boolean,
+  owned?: StreamSample[],
 ): Pick<TurnEntry, "genMs" | "genEstTokens" | "lastStreamAt" | "streamSamples" | "timing"> {
   const prev = turn.timing ?? EMPTY_TIMING;
   if (!visibleDelta || (prev.firstOutputAt === null && !hasNonWhitespace)) {
@@ -84,7 +85,8 @@ export function recordStreamTiming(
   const prior = turn.streamSamples;
   let from = 0;
   while (from < prior.length && prior[from]!.ts < ts - SPEED_WINDOW_MS) from++;
-  const samples: StreamSample[] = prior.slice(from);
+  const samples = prior === owned ? prior : prior.slice(from);
+  if (samples === prior && from) samples.splice(0, from);
   if (est > 0) samples.push({ ts, tokens: est });
   const isFirst = prev.firstOutputAt === null;
   return {

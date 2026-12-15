@@ -303,6 +303,7 @@
 .time {
   min-width: 30px;
   font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
   color: var(--color-text-4);
   text-align: right;
   white-space: nowrap;

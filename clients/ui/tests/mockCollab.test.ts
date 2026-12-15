@@ -69,6 +69,14 @@ describe("mockCollab 显式协作模拟场景", () => {
     expect(turns.every((t) => t.summary === null && t.error === null)).toBe(true);
     expect(new Set(turns.map((t) => t.status))).toEqual(new Set(["done", "error", "running"]));
     expect(d.events.filter((e) => e.event.type === "user_message")).toHaveLength(1);
+    const older = await call({
+      type: "get_session_history",
+      session_id: COLLAB_PARENT_ID,
+      before_seq: 999,
+      limit: 2,
+    });
+    expect(older.type).toBe("session_history_page");
+    expect(Object.keys(older).sort()).toEqual(["events", "has_more", "type"]);
     expect((await detail(COLLAB_PARENT_ID, 999)).collab).toEqual([]);
     expect((await detail("s-collab-1")).collab).toEqual([]);
 

@@ -88,24 +88,23 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     if (wrapRef.current) wrapRef.current.scrollTop = 0;
   }, [filePath]);
 
-  // 监测滚动容器可视高度与滚动位置（rAF 节流，避免高频触发 React 重渲染）。
+  // 监测滚动容器可视高度（ResizeObserver 不重复读行高；行高仅在文件切换/挂载时采一次）。
   useLayoutEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
-    const measure = () => {
-      const ch = el.clientHeight;
-      setViewHeight(ch);
-      const firstLine = el.querySelector<HTMLElement>("[data-code-line]");
-      if (firstLine) {
-        const h = firstLine.getBoundingClientRect().height;
-        if (h >= 12 && h <= 64) {
-          setRowHeight((prev) => (Math.abs(prev - h) < 0.01 ? prev : h));
-        }
+    setViewHeight(el.clientHeight);
+    const firstLine = el.querySelector<HTMLElement>("[data-code-line]");
+    if (firstLine) {
+      const h = firstLine.getBoundingClientRect().height;
+      if (h >= 12 && h <= 64) {
+        setRowHeight((prev) => (Math.abs(prev - h) < 0.01 ? prev : h));
       }
-    };
-    measure();
+    }
     if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(measure);
+    const ro = new ResizeObserver(() => {
+      const ch = el.clientHeight;
+      setViewHeight((prev) => (prev === ch ? prev : ch));
+    });
     ro.observe(el);
     return () => ro.disconnect();
   }, [filePath, lines.length]);
@@ -167,9 +166,16 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
       return line || " ";
     }
     const cached = highlightCache.get(idx);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      highlightCache.delete(idx);
+      highlightCache.set(idx, cached);
+      return cached;
+    }
     const rendered = highlightLine(line, lang);
-    if (highlightCache.size >= MAX_HIGHLIGHT_CACHE) highlightCache.clear();
+    if (highlightCache.size >= MAX_HIGHLIGHT_CACHE) {
+      const oldest = highlightCache.keys().next().value;
+      if (oldest !== undefined) highlightCache.delete(oldest);
+    }
     highlightCache.set(idx, rendered);
     return rendered;
   };
@@ -186,16 +192,19 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
         : isSearchMatch
           ? `${styles.codeLine} ${styles.codeLineMatch}`
           : styles.codeLine;
+    const lineRef =
+      no === targetLine && isSearchActive
+        ? (el: HTMLDivElement | null) => {
+            hitLineRef.current = el;
+            searchHitRef.current = el;
+          }
+        : no === targetLine
+          ? hitLineRef
+          : isSearchActive
+            ? searchHitRef
+            : undefined;
     rows.push(
-      <div
-        key={no}
-        data-code-line={no}
-        ref={(el) => {
-          if (no === targetLine) hitLineRef.current = el;
-          if (isSearchActive) searchHitRef.current = el;
-        }}
-        className={lineCls}
-      >
+      <div key={no} data-code-line={no} ref={lineRef} className={lineCls}>
         <span className={styles.lineNo}>{no}</span>
         <span className={styles.lineText}>{renderLine(i)}</span>
       </div>,

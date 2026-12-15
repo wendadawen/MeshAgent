@@ -66,6 +66,13 @@ const Panel = memo(
       setCreatingWeb(false);
     }, [hubId, rootOwnerId, session.id]);
 
+    const scopeKey = `${hubId ?? ""}\0${session.id}`;
+    const visitedScopeRef = useRef<string>(scopeKey);
+    const visitedRef = useRef<Set<string>>(new Set());
+    if (visitedScopeRef.current !== scopeKey) {
+      visitedScopeRef.current = scopeKey;
+      visitedRef.current = new Set();
+    }
     const fixed: [string, string][] = [
       ["files", "文件"],
       ...(session.cwd ? [["git", "Git"] as [string, string]] : []),
@@ -73,6 +80,8 @@ const Panel = memo(
     ];
     const tab = panel.tab === "git" && !session.cwd ? "files" : panel.tab;
     const dynamic = panel.tabs.find((t) => t.id === tab);
+    if (!dynamic) visitedRef.current.add(tab);
+    const visited = visitedRef.current;
 
     useEffect(() => {
       activeDynRef.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
@@ -296,17 +305,30 @@ const Panel = memo(
           )}
         </div>
         <div className={styles.body}>
-          <div key={dynamic ? "web" : tab} className={styles.tabPane}>
-            {dynamic ? (
+          {visited.has("files") ? (
+            <div hidden={Boolean(dynamic) || tab !== "files"} className={styles.tabPane}>
+              <FilesTab key={session.id} session={session} active={!dynamic && tab === "files"} />
+            </div>
+          ) : null}
+          {session.cwd && visited.has("git") ? (
+            <div hidden={Boolean(dynamic) || tab !== "git"} className={styles.tabPane}>
+              <GitTab
+                key={`${hubId ?? ""}\0${session.id}`}
+                session={session}
+                active={!dynamic && tab === "git"}
+              />
+            </div>
+          ) : null}
+          {visited.has("tasks") ? (
+            <div hidden={Boolean(dynamic) || tab !== "tasks"} className={styles.tabPane}>
+              <TasksTab key={session.id} session={session} active={!dynamic && tab === "tasks"} />
+            </div>
+          ) : null}
+          {dynamic ? (
+            <div key="web" className={styles.tabPane}>
               <WebTab key={session.id} session={session} tab={dynamic} />
-            ) : tab === "git" ? (
-              <GitTab key={`${hubId ?? ""}\0${session.id}`} session={session} />
-            ) : tab === "tasks" ? (
-              <TasksTab key={session.id} session={session} />
-            ) : (
-              <FilesTab key={session.id} session={session} />
-            )}
-          </div>
+            </div>
+          ) : null}
         </div>
       </div>
     );

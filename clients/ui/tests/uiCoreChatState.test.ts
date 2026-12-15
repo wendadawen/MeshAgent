@@ -266,7 +266,7 @@ describe("UI state 核心缺陷回归", () => {
     let reads = 0;
     const collabD = deferred<Reply>();
     const h = makeHarness({ "hub-a": [s1] }, (_id, cmd) => {
-      if (cmd.type === "get_session" && cmd.before_seq === 10)
+      if (cmd.type === "get_session_history" && cmd.before_seq === 10)
         return ++reads === 1 ? earlierD.promise : nextPage.promise;
       if (cmd.type === "get_collab_turn_events") return collabD.promise;
       return undefined;
@@ -292,26 +292,14 @@ describe("UI state 核心缺陷回归", () => {
 
     // 相同游标的新请求先到达，旧代际的 finally 不能误清新请求。
     const nextRead = loadEarlier("s1");
-    earlierD.resolve({
-      type: "session_detail",
-      session: s1,
-      events: [],
-      has_more: false,
-      queue: [],
-      pending_approvals: [],
-      pending_questions: [],
-    });
+    earlierD.resolve({ type: "session_history_page", events: [], has_more: false });
     collabD.resolve({ type: "collab_turn_events", events: [], has_more: false });
     await Promise.all([pEarlier, pCollab]);
     expect(useMesh.getState().timelines.s1?.loadingMore).toBe(true);
     nextPage.resolve({
-      type: "session_detail",
-      session: s1,
+      type: "session_history_page",
       events: [env(5, "s1", { type: "user_message", text: "更早", images: [] })],
       has_more: false,
-      queue: [],
-      pending_approvals: [],
-      pending_questions: [],
     });
     await nextRead;
     expect(useMesh.getState().timelines.s1?.firstSeq).toBe(5);

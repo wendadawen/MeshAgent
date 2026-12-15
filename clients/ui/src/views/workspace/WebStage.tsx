@@ -76,6 +76,8 @@ export function WebStage(props: WebStageProps) {
   const pendingFrameRef = useRef<StageFrame | null>(null);
   const zoomRef = useRef<StageZoomState>(IDENTITY_ZOOM);
   const frameSizeRef = useRef(DEFAULT_FRAME_SIZE);
+  const appliedFrameVarsRef = useRef({ w: 0, h: 0 });
+  const resizeRafRef = useRef<number | null>(null);
 
   const activeDragRef = useRef<ActiveDrag | null>(null);
   const lastMoveAtRef = useRef(0);
@@ -89,25 +91,37 @@ export function WebStage(props: WebStageProps) {
   const lastTapAtRef = useRef(0);
   const [zoomPercent, setZoomPercent] = useState(100);
 
-  const drawFrame = useCallback(() => {
-    const canvas = canvasRef.current;
-    const frame = latestImgRef.current;
-    if (!canvas || !frame) return;
-    canvas.style.setProperty("--frame-w", String(Math.max(1, frame.width)));
-    canvas.style.setProperty("--frame-h", String(Math.max(1, frame.height)));
-    const zoom = paintStageCanvas(canvas, frame.img, zoomRef.current);
-    if (!zoom) return;
-    frameSizeRef.current = { width: frame.width, height: frame.height };
-    zoomRef.current = zoom;
-    if (!paintedRef.current) {
-      paintedRef.current = true;
-      setPhase("ready");
-      onFirstPaint?.();
-    }
-  }, [onFirstPaint]);
+  const drawFrame = useCallback(
+    (interactive = false) => {
+      const canvas = canvasRef.current;
+      const frame = latestImgRef.current;
+      if (!canvas || !frame) return;
+      const w = Math.max(1, frame.width);
+      const h = Math.max(1, frame.height);
+      // 仅在帧尺寸真实变化时写入 CSS 变量，避免每帧无谓样式脏标记触发强制回流。
+      const prevDims = appliedFrameVarsRef.current;
+      if (prevDims.w !== w || prevDims.h !== h) {
+        prevDims.w = w;
+        prevDims.h = h;
+        canvas.style.setProperty("--frame-w", String(w));
+        canvas.style.setProperty("--frame-h", String(h));
+      }
+      const zoom = paintStageCanvas(canvas, frame.img, zoomRef.current, { interactive });
+      if (!zoom) return;
+      frameSizeRef.current = { width: frame.width, height: frame.height };
+      zoomRef.current = zoom;
+      if (!paintedRef.current) {
+        paintedRef.current = true;
+        setPhase("ready");
+        onFirstPaint?.();
+      }
+    },
+    [onFirstPaint],
+  );
 
   const resetZoom = useCallback(() => {
     zoomRef.current = IDENTITY_ZOOM;
+    appliedFrameVarsRef.current = { w: 0, h: 0 };
     setZoomPercent(100);
     drawFrame();
   }, [drawFrame]);
@@ -141,6 +155,7 @@ export function WebStage(props: WebStageProps) {
     lastMoveAtRef.current = 0;
     lastTapAtRef.current = 0;
     zoomRef.current = IDENTITY_ZOOM;
+    appliedFrameVarsRef.current = { w: 0, h: 0 };
     setZoomPercent(100);
     imeComposingRef.current = false;
     const ime = imeInputRef.current;
@@ -215,15 +230,27 @@ export function WebStage(props: WebStageProps) {
     };
   }, [frameSinkRef, pumpDecode, resetInteractionState]);
 
-  // 画布首次挂载或面板拖拽调宽时即时重绘最新解码帧，避免首帧竞态与拉伸发虚。
+  // 画布首次挂载或面板拖拽调宽时 rAF 合并重绘最新解码帧，避免首帧竞态与连帧回流。
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     drawFrame();
     if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => drawFrame());
+    const ro = new ResizeObserver(() => {
+      if (resizeRafRef.current !== null) return;
+      resizeRafRef.current = window.requestAnimationFrame(() => {
+        resizeRafRef.current = null;
+        drawFrame(true);
+      });
+    });
     ro.observe(canvas);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      if (resizeRafRef.current !== null) {
+        window.cancelAnimationFrame(resizeRafRef.current);
+        resizeRafRef.current = null;
+      }
+    };
   }, [scopeKey, hasImage, drawFrame]);
 
   // 非被动 60Hz rAF 合并滚轮 + 移动端双指缩放/平移/单指滚页与点击手势（依赖 hasFrame 而非帧内容，绝不丢帧）。

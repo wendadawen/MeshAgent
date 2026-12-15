@@ -5,6 +5,10 @@
   min-height: 0;
 }
 
+.root[hidden] {
+  display: none;
+}
+
 .fullscreen {
   position: fixed;
   inset: 0;
@@ -52,11 +56,46 @@
   align-items: center;
   width: 100%;
   min-height: 28px;
-  padding: 0 8px;
+  padding: 0 8px 0 calc(8px + var(--tree-d, 0) * 12px);
   border-radius: var(--radius-sm);
   text-align: left;
   font-size: var(--fs-sm);
   color: var(--color-text);
+  background-image: repeating-linear-gradient(
+    to right,
+    transparent 0,
+    transparent 11px,
+    var(--color-line) 11px,
+    var(--color-line) 12px
+  );
+  background-repeat: no-repeat;
+  background-position: 8px 0;
+  background-size: calc(var(--tree-d, 0) * 12px) 100%;
+}
+
+.row[data-depth="1"] {
+  --tree-d: 1;
+}
+.row[data-depth="2"] {
+  --tree-d: 2;
+}
+.row[data-depth="3"] {
+  --tree-d: 3;
+}
+.row[data-depth="4"] {
+  --tree-d: 4;
+}
+.row[data-depth="5"] {
+  --tree-d: 5;
+}
+.row[data-depth="6"] {
+  --tree-d: 6;
+}
+.row[data-depth="7"] {
+  --tree-d: 7;
+}
+.row[data-depth="8"] {
+  --tree-d: 8;
 }
 
 .refBtn {
@@ -116,23 +155,6 @@
 
 .row[data-git] .name {
   color: var(--git-fg, inherit);
-}
-
-.guide {
-  position: relative;
-  flex: none;
-  width: 12px;
-  align-self: stretch;
-}
-
-.guide::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 6px;
-  width: 1px;
-  background: var(--color-line);
 }
 
 .caret {

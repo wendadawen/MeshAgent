@@ -88,6 +88,7 @@ export const TurnView = memo(function TurnView(props: {
   searching?: boolean;
   isChild?: boolean;
   sessionProvider?: ProviderKind;
+  active?: boolean;
 }) {
   const { turn } = props;
   // 列表场景由 Flow 统一传入 isChild，避免 200+ 历史回合在每次按键/状态更新时各自扫描 sessions。
@@ -190,6 +191,7 @@ export const TurnView = memo(function TurnView(props: {
         sessionProvider={props.sessionProvider}
         turn={turn}
         isLast={props.isLast}
+        active={props.active}
       />
     </article>
   );

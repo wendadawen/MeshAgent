@@ -69,7 +69,7 @@ describe("FilesTab Git 状态、筛选与单文件 Diff 预览", () => {
     const appRow = screen.getByText("app.ts").closest("button");
     expect(appRow?.getAttribute("data-git")).toBe("M");
     expect(appRow?.querySelector('[class*="gitBadge"]')?.textContent).toBe("M");
-    expect(appRow?.querySelectorAll('[class*="guide"]')).toHaveLength(1);
+    expect(appRow?.getAttribute("data-depth")).toBe("1");
 
     // 点击「折叠全部目录」立即收起已展开子树。
     fireEvent.click(screen.getByTitle("折叠全部目录"));

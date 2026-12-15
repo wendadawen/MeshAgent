@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use mesh_protocol::{Event, ImageAttachment};
+use mesh_protocol::{Event, EventEnvelope, ImageAttachment};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, SqliteConnection};
 use tracing::{info, warn};
@@ -160,6 +160,68 @@ pub(super) fn hydrate_event(attachments_dir: Option<&Path>, event: &mut Event) {
     });
 }
 
+/// 直接统计 JSON 编码字节，不为内联图片再分配一份缓冲。至少保留最新事件以便游标推进。
+fn trim_history_bytes(
+    dir: Option<&Path>,
+    events: &mut Vec<EventEnvelope>,
+    budget: usize,
+) -> Result<bool, StoreError> {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut bytes = Counter(2); // 数组方括号
+    for (idx, event) in events.iter().enumerate().rev() {
+        let newest = idx + 1 == events.len();
+        bytes.0 += usize::from(!newest);
+        serde_json::to_writer(&mut bytes, event)
+            .map_err(|err| StoreError::Codec(format!("历史事件编码失败：{err}")))?;
+        if let Some(dir) = dir
+            && let Event::UserMessage { images, .. } | Event::UserSteered { images, .. } =
+                &event.event
+        {
+            for image in images {
+                let Some(digest) = image.data_base64.strip_prefix(BLOB_REF_PREFIX) else {
+                    continue;
+                };
+                // Base64 只含无需 JSON 转义的 ASCII，缺图与 hydrate_slice 一样按空串处理。
+                let len = blob_path(dir, digest)
+                    .and_then(|p| fs::metadata(p).ok())
+                    .map_or(0, |m| m.len().div_ceil(3).saturating_mul(4));
+                bytes.0 = bytes
+                    .0
+                    .saturating_sub(image.data_base64.len())
+                    .saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+            }
+        }
+        if bytes.0 > budget {
+            let cut = idx + usize::from(!newest);
+            events.drain(..cut);
+            return Ok(cut > 0);
+        }
+    }
+    Ok(false)
+}
+
+/// 已按逻辑回合截取候选页，只有最终需要下发的事件才回读图片。
+pub(super) fn finish_history(
+    dir: Option<&Path>,
+    mut events: Vec<EventEnvelope>,
+    budget: usize,
+) -> Result<(Vec<EventEnvelope>, bool), StoreError> {
+    let trimmed = trim_history_bytes(dir, &mut events, budget)?;
+    for env in &mut events {
+        hydrate_event(dir, &mut env.event);
+    }
+    Ok((events, trimmed))
+}
+
 /// 每批迁移的事件数；批间提交并持久化进度，避免超大库一次性占用长事务与内存。
 const MIGRATE_BATCH_SIZE: i64 = 200;
 
@@ -257,6 +319,61 @@ mod tests {
     use super::*;
     use crate::storage::SqliteStore;
     use crate::storage::traits::Store;
+
+    #[tokio::test]
+    async fn history_preflights_blob_lengths_before_reading_any_image()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("mesh-page-test-{}", uuid::Uuid::new_v4()));
+        let store = SqliteStore::open(&dir).await?;
+        let mut original = Vec::new();
+        for n in [1025, 1026, 1027] {
+            let img = ImageAttachment {
+                name: "图".into(),
+                mime_type: "image/png".into(),
+                data_base64: STANDARD.encode(vec![2; n]),
+            };
+            original.push(
+                store
+                    .append_event(
+                        Some("s"),
+                        Event::UserMessage {
+                            text: "含引号\"".into(),
+                            images: vec![img],
+                        },
+                    )
+                    .await?,
+            );
+        }
+        let mut candidates = store.history_candidates("s", None, 4).await?;
+        assert!(
+            candidates
+                .iter()
+                .all(|e| event_has_image(&e.event, |i| i.data_base64.starts_with(BLOB_REF_PREFIX)))
+        );
+        let budget = serde_json::to_vec(&original[1..])?.len();
+        assert!(trim_history_bytes(
+            Some(&dir.join("attachments")),
+            &mut candidates,
+            budget
+        )?);
+        assert_eq!(candidates.len(), 2);
+        assert!(
+            candidates
+                .iter()
+                .all(|e| event_has_image(&e.event, |i| i.data_base64.starts_with(BLOB_REF_PREFIX)))
+        );
+        let (page, more) = store
+            .finish_history_page(store.history_candidates("s", None, 4).await?, budget)
+            .await?;
+        assert!(more);
+        assert_eq!(page, &original[1..]);
+        let (smaller, more) = store.finish_history_page(candidates, budget - 1).await?;
+        assert!(more);
+        assert_eq!(smaller, &original[2..]);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn externalizes_new_images_and_hydrates_on_read_and_migrates_legacy_rows()

@@ -24,6 +24,22 @@ pub(super) async fn snapshot(state: &AppState, parent_id: &str) -> RpcResult {
     }
 }
 
+pub(super) async fn get_session_history(
+    state: &AppState,
+    session_id: &str,
+    before_seq: u64,
+    limit: Option<u32>,
+) -> RpcResult {
+    match state
+        .sessions
+        .get_session_history(session_id, before_seq, limit)
+        .await
+    {
+        Ok((events, has_more)) => ok(Reply::SessionHistoryPage { events, has_more }),
+        Err(error) => fail(error),
+    }
+}
+
 pub(super) async fn get_session(
     state: &AppState,
     session_id: &str,

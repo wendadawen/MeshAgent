@@ -1,7 +1,6 @@
 // 工作区「Git」标签页（只读增强）：本地/远程分支筛选、未提交改动直看 Diff、提交搜索、拓扑提交图与按文件查看单次提交 Diff。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { DiffLines } from "../../components/DiffLines";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Tag } from "../../components/controls";
 import { SearchableSelect } from "../../components/SearchableSelect";
@@ -9,7 +8,6 @@ import { registerBackHandler } from "../../state/back";
 import { reportError } from "../../state/errors";
 import { relAgo } from "../../state/format";
 import type { GitCommitDetail, GitStatusFile, Session } from "../../state/types";
-import { copyText, insertToComposer } from "../../state/ui";
 import {
   loadGitCommit,
   loadGitDiff,
@@ -17,12 +15,15 @@ import {
   type GitGraphResult,
 } from "../../state/workspace";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
-import { toast, useMesh } from "../../state/store";
+import { useMesh } from "../../state/store";
 import { useNow } from "../hooks";
 import { FilterInput } from "./FilterInput";
-import { filterDiffByFile, layoutGitGraph } from "./gitGraph";
+import { GitCommitDetailPane, GitDirtyDiffPane } from "./GitCommitDetail";
+import { layoutGitGraph } from "./gitGraph";
 import { CommitRail } from "./gitRail";
 import styles from "./GitTab.module.css";
+
+const EMPTY_REFS: readonly string[] = [];
 
 function branchTrackMeta(b: { ahead: number; behind: number }): string | undefined {
   const track = [b.ahead > 0 ? `↑${b.ahead}` : "", b.behind > 0 ? `↓${b.behind}` : ""]
@@ -31,10 +32,10 @@ function branchTrackMeta(b: { ahead: number; behind: number }): string | undefin
   return track || undefined;
 }
 
-export function GitTab(props: { session: Session }) {
-  const { session } = props;
+export function GitTab(props: { session: Session; active?: boolean }) {
+  const { session, active = true } = props;
   const connected = useMesh((s) => s.connection.state === "connected");
-  const now = useNow(60_000);
+  const now = useNow(active ? 60_000 : null);
   const [graph, setGraph] = useState<GitGraphResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [selectedBranch, setSelectedBranch] = useState("");
@@ -158,51 +159,54 @@ export function GitTab(props: { session: Session }) {
   };
 
   // 整次提交被截断时，点击具体文件按单文件单独拉取其 256 KB Diff，避免被前排大文件挤掉。
-  const selectDetailFile = (path: string | null) => {
-    const next = path !== null && detailFile === path ? null : path;
-    setDetailFile(next);
-    const seq = (fileDiffReqRef.current += 1);
-    setDetailFileErr(null);
-    if (!next || !detail || !detail.truncated || detailFileDiffs[next]) {
-      setLoadingFileDiff(false);
-      return;
-    }
-    const commitSeq = detailReqRef.current;
-    const sha = detail.sha;
-    setLoadingFileDiff(true);
-    void (async () => {
-      try {
-        const res = await loadGitCommit(session.id, sha, next);
-        if (
-          mountedRef.current &&
-          fileDiffReqRef.current === seq &&
-          detailReqRef.current === commitSeq
-        ) {
-          setDetailFileDiffs((prev) => ({
-            ...prev,
-            [next]: { diff: res.diff, truncated: res.truncated },
-          }));
-        }
-      } catch (err) {
-        if (
-          mountedRef.current &&
-          fileDiffReqRef.current === seq &&
-          detailReqRef.current === commitSeq
-        ) {
-          reportError(err);
-          setDetailFileErr("加载该文件 Diff 失败，可再次点击重试");
-        }
-      } finally {
-        if (
-          mountedRef.current &&
-          fileDiffReqRef.current === seq &&
-          detailReqRef.current === commitSeq
-        ) {
-          setLoadingFileDiff(false);
-        }
+  const selectDetailFile = useCallback(
+    (path: string | null) => {
+      const next = path !== null && detailFile === path ? null : path;
+      setDetailFile(next);
+      const seq = (fileDiffReqRef.current += 1);
+      setDetailFileErr(null);
+      if (!next || !detail || !detail.truncated || detailFileDiffs[next]) {
+        setLoadingFileDiff(false);
+        return;
       }
-    })();
-  };
+      const commitSeq = detailReqRef.current;
+      const sha = detail.sha;
+      setLoadingFileDiff(true);
+      void (async () => {
+        try {
+          const res = await loadGitCommit(session.id, sha, next);
+          if (
+            mountedRef.current &&
+            fileDiffReqRef.current === seq &&
+            detailReqRef.current === commitSeq
+          ) {
+            setDetailFileDiffs((prev) => ({
+              ...prev,
+              [next]: { diff: res.diff, truncated: res.truncated },
+            }));
+          }
+        } catch (err) {
+          if (
+            mountedRef.current &&
+            fileDiffReqRef.current === seq &&
+            detailReqRef.current === commitSeq
+          ) {
+            reportError(err);
+            setDetailFileErr("加载该文件 Diff 失败，可再次点击重试");
+          }
+        } finally {
+          if (
+            mountedRef.current &&
+            fileDiffReqRef.current === seq &&
+            detailReqRef.current === commitSeq
+          ) {
+            setLoadingFileDiff(false);
+          }
+        }
+      })();
+    },
+    [detail, detailFile, detailFileDiffs, session.id],
+  );
 
   const openDirtyDiff = async (file: GitStatusFile | null) => {
     const seq = (detailReqRef.current += 1);
@@ -259,7 +263,7 @@ export function GitTab(props: { session: Session }) {
   }, [graph?.branches]);
 
   useEffect(() => {
-    if (!dirtyDiff && !detail) return;
+    if (!active || (!dirtyDiff && !detail)) return;
     return registerBackHandler(() => {
       if (dirtyDiff) {
         closeDirtyDiff();
@@ -271,7 +275,7 @@ export function GitTab(props: { session: Session }) {
       }
       return false;
     });
-  }, [dirtyDiff, detail, closeDirtyDiff, closeDetail]);
+  }, [active, dirtyDiff, detail, closeDirtyDiff, closeDetail]);
 
   const dirtyCount = graph?.dirty_files.length ?? 0;
   useEffect(() => {
@@ -285,261 +289,161 @@ export function GitTab(props: { session: Session }) {
     return files.filter((f) => f.path.toLowerCase().includes(dirtyKeyword));
   }, [graph?.dirty_files, dirtyKeyword]);
 
-  const detailFileKeyword = detailFileFilter.trim().toLowerCase();
-  const visibleDetailFiles = useMemo(() => {
-    const files = detail?.files ?? [];
-    if (!detailFileKeyword) return files;
-    return files.filter((f) => f.path.toLowerCase().includes(detailFileKeyword));
-  }, [detail?.files, detailFileKeyword]);
-
   const rows = useMemo(() => layoutGitGraph(graph?.commits ?? []), [graph?.commits]);
-
-  if (dirtyDiff) {
-    return (
-      <div className={styles.root}>
-        <div className={styles.header}>
-          <IconButton title="返回" onClick={closeDirtyDiff}>
-            <Icon name="back" size={14} />
-          </IconButton>
-          <span className={styles.detailTitle}>{dirtyDiff.title}</span>
-          {dirtyDiff.path ? (
-            <Button
-              size="xs"
-              onClick={() => {
-                insertToComposer(session.id, dirtyDiff.path!);
-                toast(`已插入引用 ${dirtyDiff.path}`);
-              }}
-            >
-              引用
-            </Button>
-          ) : null}
-        </div>
-        <div className={styles.detailBody}>
-          {dirtyDiff.truncated ? <div className={styles.sectionLabel}>前 256 KB</div> : null}
-          {dirtyDiff.diff ? (
-            <DiffLines diff={dirtyDiff.diff} />
-          ) : (
-            <div className={styles.empty}>无文本差异</div>
-          )}
-        </div>
-      </div>
-    );
-  }
-
-  if (detail) {
-    const useRemoteFile = Boolean(detailFile && detail.truncated);
-    const remoteFile = useRemoteFile && detailFile ? detailFileDiffs[detailFile] : undefined;
-    const shownDiff = useRemoteFile
-      ? (remoteFile?.diff ?? null)
-      : filterDiffByFile(detail.diff, detailFile);
-    const shownTruncated = useRemoteFile ? Boolean(remoteFile?.truncated) : detail.truncated;
-    return (
-      <div className={styles.root}>
-        <div className={styles.header}>
-          <IconButton title="返回" onClick={closeDetail}>
-            <Icon name="back" size={14} />
-          </IconButton>
-          <button
-            type="button"
-            className={styles.detailSha}
-            title="复制完整 SHA"
-            onClick={() => copyText(detail.sha, "已复制 SHA")}
-          >
-            {detail.sha.slice(0, 8)}
-          </button>
-          <span className={styles.detailMeta}>
-            {detail.author} · {relAgo(detail.timestamp, now)}
-          </span>
-        </div>
-        <div className={styles.detailBody}>
-          <div className={styles.detailMsg}>{detail.message}</div>
-          {graph?.commits
-            .find((c) => c.sha === detail.sha)
-            ?.refs.map((ref) => (
-              <span key={ref} className={styles.detailRef}>
-                {ref}
-              </span>
-            ))}
-          <div className={styles.sectionLabel}>
-            变更文件 ({detail.files.length})
-            {detailFile ? (
-              <button
-                type="button"
-                className={styles.clearFilter}
-                onClick={() => selectDetailFile(null)}
-              >
-                查看全部
-              </button>
-            ) : null}
-          </div>
-          {detail.files.length >= 6 ? (
-            <FilterInput
-              variant="compact"
-              className={styles.inlineFilter}
-              value={detailFileFilter}
-              placeholder="筛选变更文件…"
-              clearLabel="清空文件筛选"
-              onChange={setDetailFileFilter}
-            />
-          ) : null}
-          <div className={styles.fileList}>
-            {visibleDetailFiles.map((f) => (
-              <button
-                key={f.path}
-                type="button"
-                className={
-                  detailFile === f.path ? `${styles.fileRow} ${styles.fileRowOn}` : styles.fileRow
-                }
-                onClick={() => selectDetailFile(f.path)}
-              >
-                <span className={styles.fileStatus} data-st={f.status}>
-                  {f.status}
-                </span>
-                <span className={styles.filePath}>{f.path}</span>
-                <span className={styles.fileStat}>
-                  +{f.additions} -{f.deletions}
-                </span>
-              </button>
-            ))}
-          </div>
-          <div className={styles.sectionLabel}>Diff{shownTruncated ? "（前 256 KB）" : ""}</div>
-          {useRemoteFile && loadingFileDiff && !remoteFile ? (
-            <div className={styles.empty}>正在加载文件 Diff…</div>
-          ) : useRemoteFile && detailFileErr && !remoteFile ? (
-            <div className={styles.empty}>{detailFileErr}</div>
-          ) : shownDiff === null ? (
-            <div className={styles.empty}>未找到该文件的文本差异</div>
-          ) : shownDiff ? (
-            <DiffLines diff={shownDiff} />
-          ) : (
-            <div className={styles.empty}>无文本差异</div>
-          )}
-        </div>
-      </div>
-    );
-  }
+  const detailRefs = useMemo(
+    () =>
+      detail ? (graph?.commits.find((c) => c.sha === detail.sha)?.refs ?? EMPTY_REFS) : EMPTY_REFS,
+    [detail, graph?.commits],
+  );
+  const showingSub = Boolean(dirtyDiff || detail);
 
   return (
-    <div className={styles.root}>
-      <div className={styles.header}>
-        <div className={styles.branchSelect}>
-          <SearchableSelect
-            value={selectedBranch}
-            groups={branchGroups}
-            icon="branch"
-            wide
-            searchPlaceholder="搜索分支…"
-            emptyText="没有匹配的分支"
-            onChange={(v) => {
-              detailReqRef.current += 1;
-              setLoadingDetail(false);
-              setSelectedBranch(v);
-              setLimit(80);
-            }}
-          />
-        </div>
-        {graph && graph.dirty_files.length > 0 ? (
-          <button
-            type="button"
-            className={dirtyOpen ? `${styles.dirtyChip} ${styles.dirtyChipOn}` : styles.dirtyChip}
-            onClick={() => setDirtyOpen((v) => !v)}
-          >
-            {graph.dirty_files.length} 项未提交
-          </button>
-        ) : null}
-        <IconButton title="刷新" onClick={() => void reload(selectedBranch, searchText, limit)}>
-          <Icon name="refresh" size={14} />
-        </IconButton>
-      </div>
-
-      <FilterInput
-        variant="bar"
-        value={searchText}
-        placeholder="搜索提交信息或 SHA…"
-        clearLabel="清空"
-        onChange={setSearchText}
-      />
-
-      <div className={styles.list}>
-        {dirtyOpen && graph && graph.dirty_files.length > 0 ? (
-          <div className={styles.dirtyBox}>
-            <div className={styles.dirtyHead}>
-              <span>未提交改动 ({graph.dirty_files.length})</span>
-              <Button size="xs" onClick={() => void openDirtyDiff(null)}>
-                全部 Diff
-              </Button>
-            </div>
-            {graph.dirty_files.length >= 6 ? (
-              <FilterInput
-                variant="compact"
-                className={styles.inlineFilter}
-                value={dirtyFilter}
-                placeholder="筛选未提交文件…"
-                clearLabel="清空未提交文件筛选"
-                onChange={setDirtyFilter}
-              />
-            ) : null}
-            {visibleDirtyFiles.map((f, i) => (
-              <button
-                key={`${f.path}-${f.staged ? "s" : "u"}-${i}`}
-                type="button"
-                className={styles.fileRow}
-                onClick={() => void openDirtyDiff(f)}
-              >
-                <span className={styles.fileStatus} data-st={f.status}>
-                  {f.status}
-                </span>
-                <span className={styles.filePath}>{f.path}</span>
-                {f.staged ? <Tag accent>暂存</Tag> : null}
-              </button>
-            ))}
+    <>
+      {dirtyDiff ? (
+        <GitDirtyDiffPane
+          sessionId={session.id}
+          title={dirtyDiff.title}
+          path={dirtyDiff.path}
+          diff={dirtyDiff.diff}
+          truncated={dirtyDiff.truncated}
+          onClose={closeDirtyDiff}
+        />
+      ) : detail ? (
+        <GitCommitDetailPane
+          detail={detail}
+          refs={detailRefs}
+          now={now}
+          detailFile={detailFile}
+          detailFileFilter={detailFileFilter}
+          detailFileDiffs={detailFileDiffs}
+          loadingFileDiff={loadingFileDiff}
+          detailFileErr={detailFileErr}
+          onClose={closeDetail}
+          onSelectFile={selectDetailFile}
+          onFileFilterChange={setDetailFileFilter}
+        />
+      ) : null}
+      <div hidden={showingSub} className={styles.root}>
+        <div className={styles.header}>
+          <div className={styles.branchSelect}>
+            <SearchableSelect
+              value={selectedBranch}
+              groups={branchGroups}
+              icon="branch"
+              wide
+              searchPlaceholder="搜索分支…"
+              emptyText="没有匹配的分支"
+              onChange={(v) => {
+                detailReqRef.current += 1;
+                setLoadingDetail(false);
+                setSelectedBranch(v);
+                setLimit(80);
+              }}
+            />
           </div>
-        ) : null}
+          {graph && graph.dirty_files.length > 0 ? (
+            <button
+              type="button"
+              className={dirtyOpen ? `${styles.dirtyChip} ${styles.dirtyChipOn}` : styles.dirtyChip}
+              onClick={() => setDirtyOpen((v) => !v)}
+            >
+              {graph.dirty_files.length} 项未提交
+            </button>
+          ) : null}
+          <IconButton title="刷新" onClick={() => void reload(selectedBranch, searchText, limit)}>
+            <Icon name="refresh" size={14} />
+          </IconButton>
+        </div>
 
-        {loadingDetail ? <div className={styles.empty}>正在加载…</div> : null}
-        {loading && !graph ? (
-          <div className={styles.empty}>正在读取 Git…</div>
-        ) : rows.length === 0 ? (
-          <div className={styles.empty}>暂无提交记录</div>
-        ) : (
-          <>
-            {rows.map((row) => {
-              const { commit } = row;
-              const age = relAgo(commit.timestamp, now);
-              const summary = [commit.short_sha, commit.author, age].join(" · ");
-              return (
-                <button
-                  key={commit.sha}
-                  type="button"
-                  className={styles.commitRow}
-                  title={[commit.message, summary, ...commit.refs].join("\n")}
-                  onClick={() => void openCommit(commit.sha)}
-                >
-                  <CommitRail row={row} />
-                  <span className={styles.commitText}>{commit.message}</span>
-                  {commit.refs.length > 0 && (
-                    <span className={styles.refPill} title={commit.refs.join(" · ")}>
-                      <Icon name="branch" size={12} />
-                      <span>{commit.refs[0]}</span>
-                      {commit.refs.length > 1 && <span>+{commit.refs.length - 1}</span>}
-                    </span>
-                  )}
-                  <span className={styles.commitMeta}>
-                    {commit.author} · {age}
-                  </span>
-                </button>
-              );
-            })}
-            {rows.length >= limit && limit < 200 ? (
-              <div className={styles.moreBar}>
-                <Button size="xs" onClick={() => setLimit((n) => Math.min(200, n + 60))}>
-                  加载更多
+        <FilterInput
+          variant="bar"
+          value={searchText}
+          placeholder="搜索提交信息或 SHA…"
+          clearLabel="清空"
+          onChange={setSearchText}
+        />
+
+        <div className={styles.list}>
+          {dirtyOpen && graph && graph.dirty_files.length > 0 ? (
+            <div className={styles.dirtyBox}>
+              <div className={styles.dirtyHead}>
+                <span>未提交改动 ({graph.dirty_files.length})</span>
+                <Button size="xs" onClick={() => void openDirtyDiff(null)}>
+                  全部 Diff
                 </Button>
               </div>
-            ) : null}
-          </>
-        )}
+              {graph.dirty_files.length >= 6 ? (
+                <FilterInput
+                  variant="compact"
+                  className={styles.inlineFilter}
+                  value={dirtyFilter}
+                  placeholder="筛选未提交文件…"
+                  clearLabel="清空未提交文件筛选"
+                  onChange={setDirtyFilter}
+                />
+              ) : null}
+              {visibleDirtyFiles.map((f, i) => (
+                <button
+                  key={`${f.path}-${f.staged ? "s" : "u"}-${i}`}
+                  type="button"
+                  className={styles.fileRow}
+                  onClick={() => void openDirtyDiff(f)}
+                >
+                  <span className={styles.fileStatus} data-st={f.status}>
+                    {f.status}
+                  </span>
+                  <span className={styles.filePath}>{f.path}</span>
+                  {f.staged ? <Tag accent>暂存</Tag> : null}
+                </button>
+              ))}
+            </div>
+          ) : null}
+
+          {loadingDetail ? <div className={styles.empty}>正在加载…</div> : null}
+          {loading && !graph ? (
+            <div className={styles.empty}>正在读取 Git…</div>
+          ) : rows.length === 0 ? (
+            <div className={styles.empty}>暂无提交记录</div>
+          ) : (
+            <>
+              {rows.map((row) => {
+                const { commit } = row;
+                const age = relAgo(commit.timestamp, now);
+                const summary = [commit.short_sha, commit.author, age].join(" · ");
+                return (
+                  <button
+                    key={commit.sha}
+                    type="button"
+                    className={styles.commitRow}
+                    title={[commit.message, summary, ...commit.refs].join("\n")}
+                    onClick={() => void openCommit(commit.sha)}
+                  >
+                    <CommitRail row={row} />
+                    <span className={styles.commitText}>{commit.message}</span>
+                    {commit.refs.length > 0 && (
+                      <span className={styles.refPill} title={commit.refs.join(" · ")}>
+                        <Icon name="branch" size={12} />
+                        <span>{commit.refs[0]}</span>
+                        {commit.refs.length > 1 && <span>+{commit.refs.length - 1}</span>}
+                      </span>
+                    )}
+                    <span className={styles.commitMeta}>
+                      {commit.author} · {age}
+                    </span>
+                  </button>
+                );
+              })}
+              {rows.length >= limit && limit < 200 ? (
+                <div className={styles.moreBar}>
+                  <Button size="xs" onClick={() => setLimit((n) => Math.min(200, n + 60))}>
+                    加载更多
+                  </Button>
+                </div>
+              ) : null}
+            </>
+          )}
+        </div>
       </div>
-    </div>
+    </>
   );
 }

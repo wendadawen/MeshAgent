@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
 import type { GitCommitInfo } from "../src/protocol";
@@ -61,9 +61,12 @@ it("列表以单行标题为主，分支经过其他提交时不断线，点击�
   const merge = screen.getByRole("button", { name: /提交 merge/ });
   expect(merge.querySelectorAll("circle")).toHaveLength(2);
   fireEvent.click(topic);
-  expect(await screen.findByText("主题分支完整说明")).toBeTruthy();
+  const detailMsg = await screen.findByText("主题分支完整说明");
   expect(open).toHaveBeenCalledWith("git-view", "topic");
-  expect(screen.getByText(/测试作者/)).toBeTruthy();
+  const detailRoot = detailMsg.closest('[class*="root"]');
+  expect(detailRoot).toBeTruthy();
+  expect(detailRoot?.hasAttribute("hidden")).toBe(false);
+  expect(within(detailRoot as HTMLElement).getByText(/测试作者/)).toBeTruthy();
 });
 
 it("主线直通，支线颜色跨行保持到共同父节点", () => {

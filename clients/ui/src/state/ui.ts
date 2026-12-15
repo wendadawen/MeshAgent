@@ -19,6 +19,20 @@ export function setDraft(sessionId: string, draft: Draft) {
   useMesh.setState((s) => ({ drafts: { ...s.drafts, [sessionId]: next } }));
 }
 
+/** 仅同步草稿文本（值未变化时返回原引用，避免无意义的全局订阅扇出）。 */
+export function syncDraftText(sessionId: string, text: string) {
+  useMesh.setState((s) => {
+    const cur = s.drafts[sessionId];
+    if ((cur?.text ?? "") === text) return s;
+    return {
+      drafts: {
+        ...s.drafts,
+        [sessionId]: { text, images: cur?.images ?? EMPTY_DRAFT.images },
+      },
+    };
+  });
+}
+
 export function prependDraftForHub(
   hubId: string | null,
   sessionId: string,

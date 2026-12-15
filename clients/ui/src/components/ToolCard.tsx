@@ -7,7 +7,8 @@ import styles from "./ToolCard.module.css";
 const PREVIEW_CHARS = 2000;
 const PREVIEW_CMD_CHARS = 2000;
 const EXPAND_STEP_CHARS = 20_000;
-const COLORIZE_MAX_CHARS = 50_000;
+const COLORIZE_MAX_CHARS = 20_000;
+const COLORIZE_MAX_LINES = 400;
 const MAX_RENDER_CHARS = 200_000;
 /** 折叠顶栏单行摘要上限：避免超长单行命令（如 base64 上传脚本）触发 macOS WebKit ellipsis 布局溢出变空白。 */
 const HEAD_SUMMARY_CHARS = 240;
@@ -257,9 +258,11 @@ export const ToolGroup = memo(function ToolGroup(props: {
   );
 });
 
-/** diff 增删行与 ok / passed / FAILED / error 关键词着色。 */
-function colorize(text: string): ReactNode[] {
-  return text.split("\n").flatMap((line, i) => {
+/** diff 增删行与 ok / passed / FAILED / error 关键词着色（超长行/超多行回退纯文本防阻塞）。 */
+function colorize(text: string): ReactNode[] | string {
+  const lines = text.split("\n");
+  if (lines.length > COLORIZE_MAX_LINES) return text;
+  return lines.flatMap((line, i) => {
     const br = i === 0 ? [] : ["\n"];
     if (/^\+(?!\+)/.test(line))
       return [

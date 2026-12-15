@@ -278,7 +278,7 @@ describe("对话与输入核心交互回归", () => {
       },
       getHubState: async () => testConnectedState("hub-a", "Hub A"),
       invoke: async (_hubId, cmd: Command): Promise<Reply> => {
-        if (cmd.type === "get_session" && cmd.before_seq !== null) {
+        if (cmd.type === "get_session_history") {
           earlierCalls += 1;
           if (failFirst) {
             failFirst = false;

@@ -45,6 +45,10 @@ impl ChildSessionCache {
         let Some(sid) = envelope.session_id.as_deref() else {
             return false;
         };
+        self.is_child(state, sid).await
+    }
+
+    async fn is_child(&mut self, state: &AppState, sid: &str) -> bool {
         if let Some(&is_child) = self.entries.get(sid) {
             return is_child;
         }
@@ -410,73 +414,51 @@ async fn visible_latest_seq_with_budget(
     raw_latest_seq: u64,
     budget: usize,
 ) -> Result<u64, StoreError> {
-    let mut before_seq = match raw_latest_seq {
-        0 => return Ok(0),
-        raw if raw < i64::MAX as u64 => Some(raw + 1),
-        _ => None,
-    };
-    loop {
+    let mut through = raw_latest_seq;
+    while through > 0 {
         let page = state
             .store
-            .list_recent_events(before_seq, VISIBLE_SEQ_SCAN_PAGE)
+            .recent_event_headers(through, VISIBLE_SEQ_SCAN_PAGE)
             .await?;
-        let Some(lowest) = page.last().map(|env| env.seq) else {
-            return Ok(0);
+        let Some((lowest, _, _)) = page.last() else {
+            break;
         };
-        for envelope in page {
-            let seq = envelope.seq;
-            if !child_cache.should_skip_for_link(state, &envelope).await
+        through = lowest.saturating_sub(1);
+        for (seq, sid, kind) in page {
+            // 先用轻量事件头过滤子会话的正文；只对可能可见的单件做兼容解码、附件恢复和预算校验。
+            if matches!(
+                kind.as_str(),
+                "text_delta"
+                    | "thinking_delta"
+                    | "stream_rollback"
+                    | "tool_started"
+                    | "tool_finished"
+                    | "user_message"
+                    | "user_steered"
+            ) && let Some(id) = sid
+                && child_cache.is_child(state, &id).await
+            {
+                continue;
+            }
+            let before = (seq < i64::MAX as u64).then_some(seq + 1);
+            let Some(envelope) = state.store.list_recent_events(before, 1).await?.pop() else {
+                return Ok(0);
+            };
+            if envelope.seq == seq
+                && !child_cache.should_skip_for_link(state, &envelope).await
                 && fit_frame(ServerFrame::Event { envelope }, budget, false)
                     .is_ok_and(|out| out.is_some())
             {
                 return Ok(seq);
             }
         }
-        if lowest <= 1 {
-            return Ok(0);
-        }
-        before_seq = Some(lowest);
     }
+    Ok(0)
 }
 
-/// 单批次交错补齐（每步最多 `CATCHUP_CHUNK_LIMIT` 条），不阻塞入站心跳、紧急指令与撤销。
-pub(super) async fn catch_up_step(
-    writer: &OutboundWriter,
-    state: &AppState,
-    child_cache: &mut ChildSessionCache,
-    cursor: u64,
-) -> (u64, bool, bool) {
-    let batch = match state
-        .store
-        .list_events_since(cursor, CATCHUP_CHUNK_LIMIT)
-        .await
-    {
-        Ok(batch) => batch,
-        Err(err) => {
-            tracing::warn!("补齐事件失败，断开连接以待客户端续传: {err}");
-            return (cursor, false, true);
-        }
-    };
-    // 查询期间仍可被心跳或控制事件抢占。首帧入队后不再 await，防止取消时丢失游标。
-    let mut next_cursor = cursor;
-    let exhausted = (batch.len() as u32) < CATCHUP_CHUNK_LIMIT;
-    let mut ready = Vec::with_capacity(batch.len());
-    for envelope in batch {
-        let seq = envelope.seq;
-        if !child_cache.should_skip_for_link(state, &envelope).await {
-            ready.push((next_cursor, envelope));
-        }
-        next_cursor = seq;
-    }
-    for (before, envelope) in ready {
-        match writer.try_send_data(ServerFrame::Event { envelope }) {
-            SendState::Sent => {}
-            SendState::Full => return (before, true, false),
-            SendState::Closed => return (before, false, true),
-        }
-    }
-    (next_cursor, true, exhausted)
-}
+#[path = "catchup.rs"]
+mod catchup;
+pub(super) use catchup::CatchupPage;
 
 /// 只关心本连接。广播滞后时以持久化记录为准，避免漏掉对本机的撤销。
 pub(super) async fn wait_revoked(

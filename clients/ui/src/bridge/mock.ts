@@ -24,7 +24,13 @@ import {
   seedEvents,
   turnDoneEvent,
 } from "./mockData";
-import { MOCK_HUB_ID as HUB, createMockHub, mockError, mockPending } from "./mockHub";
+import {
+  MOCK_HUB_ID as HUB,
+  createMockHub,
+  mockError,
+  mockPending,
+  mockHistoryPage,
+} from "./mockHub";
 import { createMockWorkspaceHandler } from "./mockWorkspace";
 
 type PendingEvent = Extract<Event, { type: "approval_requested" | "question_requested" }>;
@@ -293,20 +299,21 @@ export function createMockBridge(
       case "get_collab_snapshot":
         if (need(command.parent_id).parent_id) throw mockError("invalid_input");
         return { type: "collab_snapshot", collab: ext?.listCollab?.(command.parent_id) ?? [] };
+      case "get_session_history":
+        need(command.session_id);
+        return {
+          type: "session_history_page",
+          ...mockHistoryPage(history, command.session_id, command.before_seq, command.limit ?? 300),
+        };
       case "get_session": {
         const s = need(command.session_id);
         const pending = runs.get(s.id)?.pending;
         const before = command.before_seq;
-        const limit = command.limit ?? 300;
-        const matched = history.filter(
-          (e) => e.session_id === s.id && (before === null || e.seq < before),
-        );
-        const hasMore = matched.length > limit;
+        const page = mockHistoryPage(history, s.id, before, command.limit ?? 300);
         return {
           type: "session_detail",
           session: { ...s },
-          events: hasMore ? matched.slice(-limit) : matched,
-          has_more: hasMore,
+          ...page,
           queue: [...(queues.get(s.id) ?? [])],
           pending_approvals: pending?.type === "approval_requested" ? [pending.request] : [],
           pending_questions: pending?.type === "question_requested" ? [pending.request] : [],
@@ -536,6 +543,10 @@ export function createMockBridge(
 
   const noop = async () => undefined;
   const okTrue = async () => true;
+  const setConn = async (v: boolean) => {
+    connected = v;
+    emit({ kind: "state_changed", hubId: HUB, connection: state() });
+  };
 
   return {
     capabilities: {
@@ -552,14 +563,8 @@ export function createMockBridge(
     pairHub: async (code) => hub.pairHub(code),
     removeHub: async (hubId) => ((connected = false), hub.removeHub(hubId)),
     updateHubNetwork: async (hubId, patchNet) => hub.updateHubNetwork(hubId, patchNet),
-    connect: async () => (
-      (connected = true),
-      emit({ kind: "state_changed", hubId: HUB, connection: state() })
-    ),
-    disconnect: async () => (
-      (connected = false),
-      emit({ kind: "state_changed", hubId: HUB, connection: state() })
-    ),
+    connect: () => setConn(true),
+    disconnect: () => setConn(false),
     getHubState: async () => state(),
     invoke: async (_hubId, command) => {
       if (state().state !== "connected") throw mockError("disconnected");

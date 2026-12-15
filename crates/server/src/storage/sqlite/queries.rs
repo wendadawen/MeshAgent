@@ -103,14 +103,18 @@ pub(super) async fn save_session_switch_events(
 pub(super) async fn list_session_telemetry_events(
     pool: &SqlitePool,
     session_id: &str,
+    after_seq: u64,
+    through_seq: u64,
 ) -> Result<Vec<EventEnvelope>, StoreError> {
     let rows: Vec<EventRow> = sqlx::query_as(
         "SELECT seq, ts, session_id, payload_json FROM events \
          WHERE session_id = ?1 \
-           AND event_type IN ('turn_finished', 'context_updated', 'agent_switched') \
+           AND seq > ?2 AND seq <= ?3 AND event_type IN ('turn_finished', 'context_updated', 'agent_switched') \
          ORDER BY +seq ASC",
     )
     .bind(session_id)
+    .bind(super::codec::as_i64(after_seq,"after_seq")?)
+    .bind(super::codec::as_i64(through_seq,"through_seq")?)
     .fetch_all(pool)
     .await
     .map_err(query_err)?;
@@ -173,4 +177,24 @@ pub(super) async fn reset_busy_sessions(
     close_running_turns(&mut tx, None, now).await?;
     tx.commit().await.map_err(query_err)?;
     Ok(ids)
+}
+
+pub(super) async fn recent_event_headers(
+    pool: &SqlitePool,
+    through: u64,
+    limit: u32,
+) -> Result<Vec<(u64, Option<String>, String)>, StoreError> {
+    let rows: Vec<(i64, Option<String>, String)> = sqlx::query_as(
+        "SELECT seq, session_id, event_type FROM events WHERE seq <= ? \
+         AND event_type NOT IN ('session_cleared','native_agents_updated','child_archive_failed') \
+         ORDER BY seq DESC LIMIT ?",
+    )
+    .bind(super::codec::as_i64(through, "through")?)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(query_err)?;
+    rows.into_iter()
+        .map(|(seq, sid, kind)| Ok((super::codec::as_u64(seq, "seq")?, sid, kind)))
+        .collect()
 }

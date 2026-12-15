@@ -231,6 +231,11 @@ pub(crate) async fn dispatch(
             before_seq,
             limit,
         } => collab::get_session(state, &session_id, before_seq, limit).await,
+        Command::GetSessionHistory {
+            session_id,
+            before_seq,
+            limit,
+        } => collab::get_session_history(state, &session_id, before_seq, limit).await,
         Command::SendMessage {
             session_id,
             text,

@@ -1,6 +1,6 @@
 // 对话顶栏：返回 / 展开侧栏、可改名标题、路径、单一上下文与额度入口胶囊、搜索与工作区开关。
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { IconButton, ProgressBar } from "../../components/controls";
@@ -28,125 +28,140 @@ export function contextPercent(session: Session): number | null {
     : null;
 }
 
-export function TopBar(props: {
-  session: Session;
-  narrow: boolean;
-  collapsed: boolean;
-  onExpand: () => void;
-  searchOpen?: boolean;
-  onToggleSearch?: () => void;
-}) {
-  const { session } = props;
-  const [infoOpen, setInfoOpen] = useState(false);
-  const [editingTitle, setEditingTitle] = useState(false);
-  const [cancelTitleTick, setCancelTitleTick] = useState(0);
-  const infoRef = useRef<HTMLDivElement>(null);
-  const panelOpen = useMesh((s) => s.panels[session.id]?.open ?? false);
-  const quotas = useMesh((s) => s.quotas);
-  const closeInfo = useCallback(() => setInfoOpen(false), []);
-  useDismiss(infoRef, infoOpen, closeInfo);
+export const TopBar = memo(
+  function TopBar(props: {
+    session: Session;
+    narrow: boolean;
+    collapsed: boolean;
+    onExpand: () => void;
+    searchOpen?: boolean;
+    onToggleSearch?: () => void;
+  }) {
+    const { session } = props;
+    const [infoOpen, setInfoOpen] = useState(false);
+    const [editingTitle, setEditingTitle] = useState(false);
+    const [cancelTitleTick, setCancelTitleTick] = useState(0);
+    const infoRef = useRef<HTMLDivElement>(null);
+    const panelOpen = useMesh((s) => s.panels[session.id]?.open ?? false);
+    const quotas = useMesh((s) => s.quotas);
+    const closeInfo = useCallback(() => setInfoOpen(false), []);
+    useDismiss(infoRef, infoOpen, closeInfo);
 
-  useEffect(() => {
-    if (!editingTitle) return;
-    return registerBackHandler(() => {
-      setCancelTitleTick((n) => n + 1);
-      return true;
-    });
-  }, [editingTitle]);
-  const now = useNow(60_000);
-  const ctx = contextText(session);
-  const pct = contextPercent(session);
-  const quota = resolveSessionQuota(quotas, session.provider, session.model);
-  const quotaReset = quota ? formatResetIn(quota.resetsAt, now) : null;
-  const quotaDepletedWithAlt = Boolean(quota && quota.remaining === 0 && quota.hasOtherAvailable);
-  const quotaDotTone =
-    quota && quota.remaining <= 5
-      ? styles.quotaDotErr
-      : quota && quota.remaining <= 20
-        ? styles.quotaDotWarn
-        : null;
-  const quotaNote = quota
-    ? quotaDepletedWithAlt
-      ? `${VENDOR_NAME[session.provider]} · ${quota.shortTag} 已用尽 · 其他可用`
-      : quota.remaining === 0
-        ? `${VENDOR_NAME[session.provider]} · ${quota.shortTag} 已用尽${quotaReset ? ` · ${quotaReset}` : ""}`
-        : `${VENDOR_NAME[session.provider]} · ${quota.shortTag} 剩余 ${quota.remaining}%${quotaReset ? ` · ${quotaReset}` : ""}`
-    : "";
-  const ctxTitle = quotaNote ? `上下文 ${ctx} · ${quotaNote}` : `上下文 ${ctx}`;
+    useEffect(() => {
+      if (!editingTitle) return;
+      return registerBackHandler(() => {
+        setCancelTitleTick((n) => n + 1);
+        return true;
+      });
+    }, [editingTitle]);
+    const now = useNow(60_000);
+    const ctx = contextText(session);
+    const pct = contextPercent(session);
+    const quota = resolveSessionQuota(quotas, session.provider, session.model);
+    const quotaReset = quota ? formatResetIn(quota.resetsAt, now) : null;
+    const quotaDepletedWithAlt = Boolean(quota && quota.remaining === 0 && quota.hasOtherAvailable);
+    const quotaDotTone =
+      quota && quota.remaining <= 5
+        ? styles.quotaDotErr
+        : quota && quota.remaining <= 20
+          ? styles.quotaDotWarn
+          : null;
+    const quotaNote = quota
+      ? quotaDepletedWithAlt
+        ? `${VENDOR_NAME[session.provider]} · ${quota.shortTag} 已用尽 · 其他可用`
+        : quota.remaining === 0
+          ? `${VENDOR_NAME[session.provider]} · ${quota.shortTag} 已用尽${quotaReset ? ` · ${quotaReset}` : ""}`
+          : `${VENDOR_NAME[session.provider]} · ${quota.shortTag} 剩余 ${quota.remaining}%${quotaReset ? ` · ${quotaReset}` : ""}`
+      : "";
+    const ctxTitle = quotaNote ? `上下文 ${ctx} · ${quotaNote}` : `上下文 ${ctx}`;
 
-  return (
-    <header className={styles.top}>
-      {props.narrow ? (
-        <IconButton title="返回" onClick={() => setNarrowView("list")}>
-          <Icon name="back" />
-        </IconButton>
-      ) : props.collapsed ? (
-        <IconButton title="展开侧栏" onClick={props.onExpand}>
-          <Icon name="sidebar" />
-        </IconButton>
-      ) : null}
+    return (
+      <header className={styles.top}>
+        {props.narrow ? (
+          <IconButton title="返回" onClick={() => setNarrowView("list")}>
+            <Icon name="back" />
+          </IconButton>
+        ) : props.collapsed ? (
+          <IconButton title="展开侧栏" onClick={props.onExpand}>
+            <Icon name="sidebar" />
+          </IconButton>
+        ) : null}
 
-      <div className={styles.titleWrap}>
-        <EditableText
-          value={titleOf(session)}
-          onCommit={(next) => void rename(session.id, next)}
-          className={styles.title}
-          inputClassName={styles.titleInput}
-          cancelTick={cancelTitleTick}
-          onEditingChange={setEditingTitle}
-        />
-        {session.cwd ? (
+        <div className={styles.titleWrap}>
+          <EditableText
+            value={titleOf(session)}
+            onCommit={(next) => void rename(session.id, next)}
+            className={styles.title}
+            inputClassName={styles.titleInput}
+            cancelTick={cancelTitleTick}
+            onEditingChange={setEditingTitle}
+          />
+          {session.cwd ? (
+            <button
+              type="button"
+              className={styles.path}
+              title={session.cwd}
+              onClick={() => copyText(session.cwd!, "已复制路径")}
+            >
+              {tailPath(session.cwd, 3)}
+            </button>
+          ) : null}
+        </div>
+
+        <div className={styles.anchor} ref={infoRef}>
           <button
             type="button"
-            className={styles.path}
-            title={session.cwd}
-            onClick={() => copyText(session.cwd!, "已复制路径")}
+            className={infoOpen ? `${styles.ctx} ${styles.ctxOn}` : styles.ctx}
+            title={ctxTitle}
+            aria-label={`会话与额度，${ctxTitle}`}
+            aria-expanded={infoOpen}
+            onClick={() => setInfoOpen((v) => !v)}
           >
-            {tailPath(session.cwd, 3)}
+            {pct === null ? null : (
+              <span className={styles.ctxBar}>
+                <ProgressBar percent={pct} variant="thin" warnAt={70} />
+              </span>
+            )}
+            <span>{props.narrow && pct !== null ? `${Math.round(pct)}%` : ctx}</span>
+            {quotaDotTone ? (
+              <span className={`${styles.quotaDot} ${quotaDotTone}`} aria-hidden="true" />
+            ) : null}
           </button>
-        ) : null}
-      </div>
-
-      <div className={styles.anchor} ref={infoRef}>
-        <button
-          type="button"
-          className={infoOpen ? `${styles.ctx} ${styles.ctxOn}` : styles.ctx}
-          title={ctxTitle}
-          aria-label={`会话与额度，${ctxTitle}`}
-          aria-expanded={infoOpen}
-          onClick={() => setInfoOpen((v) => !v)}
-        >
-          {pct === null ? null : (
-            <span className={styles.ctxBar}>
-              <ProgressBar percent={pct} variant="thin" warnAt={70} />
-            </span>
-          )}
-          <span>{props.narrow && pct !== null ? `${Math.round(pct)}%` : ctx}</span>
-          {quotaDotTone ? (
-            <span className={`${styles.quotaDot} ${quotaDotTone}`} aria-hidden="true" />
+          {infoOpen ? (
+            <Popover placement="below-end" className={styles.info}>
+              <SessionInfo session={session} onClose={closeInfo} />
+            </Popover>
           ) : null}
-        </button>
-        {infoOpen ? (
-          <Popover placement="below-end" className={styles.info}>
-            <SessionInfo session={session} onClose={closeInfo} />
-          </Popover>
-        ) : null}
-      </div>
+        </div>
 
-      {props.onToggleSearch ? (
-        <IconButton
-          title="搜索当前会话"
-          active={Boolean(props.searchOpen)}
-          onClick={props.onToggleSearch}
-        >
-          <Icon name="search" size={15} />
-        </IconButton>
-      ) : null}
-      {props.narrow || !panelOpen ? (
-        <IconButton title="展开工作区" onClick={() => togglePanel(session.id, props.narrow)}>
-          <Icon name="panelR" />
-        </IconButton>
-      ) : null}
-    </header>
-  );
-}
+        {props.onToggleSearch ? (
+          <IconButton
+            title="搜索当前会话"
+            active={Boolean(props.searchOpen)}
+            onClick={props.onToggleSearch}
+          >
+            <Icon name="search" size={15} />
+          </IconButton>
+        ) : null}
+        {props.narrow || !panelOpen ? (
+          <IconButton title="展开工作区" onClick={() => togglePanel(session.id, props.narrow)}>
+            <Icon name="panelR" />
+          </IconButton>
+        ) : null}
+      </header>
+    );
+  },
+  (prev, next) =>
+    prev.narrow === next.narrow &&
+    prev.collapsed === next.collapsed &&
+    prev.searchOpen === next.searchOpen &&
+    prev.onExpand === next.onExpand &&
+    prev.onToggleSearch === next.onToggleSearch &&
+    prev.session.id === next.session.id &&
+    prev.session.title === next.session.title &&
+    prev.session.cwd === next.session.cwd &&
+    prev.session.provider === next.session.provider &&
+    prev.session.model === next.session.model &&
+    prev.session.context_used === next.session.context_used &&
+    prev.session.context_limit === next.session.context_limit,
+);

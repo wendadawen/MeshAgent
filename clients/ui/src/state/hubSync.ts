@@ -137,113 +137,120 @@ export function clearLinkIdentity(seq = nextSyncSeq()) {
   useMesh.setState({ currentLink: null, links: [], externalMcps: [] });
 }
 
-async function syncLinksAndMcps(epoch: number) {
+type ReadScope = HubScope | "sessions";
+interface Flight {
+  dirty: boolean;
+  recovery: boolean;
+  task: Promise<void>;
+}
+const flights = new Map<string, Flight>();
+
+/** 真正断线、漏帧、切 Hub 是读取屏障。旧请求即使成功，也不能认领新连接的状态。 */
+export function clearHubFlights() {
+  flights.clear();
+}
+
+async function readScope(scope: ReadScope, epoch: number, current: () => boolean) {
   const seq = nextSyncSeq();
-  let linksReply: Reply;
-  let mcpsReply: Reply;
+  if (scope === "sessions") {
+    const listToken = captureSessionListToken();
+    notifyNav.markSessionsLoading(epoch);
+    try {
+      const reply = await invoke({ type: "list_sessions", include_archived: true, query: null });
+      if (!current() || !claimSyncSeq("sessions", seq)) return;
+      if (reply.type !== "sessions") return;
+      restoreSessionList(reply.sessions, listToken);
+      const opened = notifyNav.applyNotificationOnSessionsReady(
+        useMesh.getState().hubId,
+        epoch,
+        isHubEpoch,
+      );
+      if (opened && useMesh.getState().collabDirty[opened])
+        void refreshCollabIfDirty(opened, epoch);
+    } finally {
+      if (current()) notifyNav.finishSessionsLoading(epoch);
+    }
+    return;
+  }
+  if (scope === "settings") {
+    const reply = await invoke({ type: "get_hub_settings" });
+    if (current() && reply.type === "hub_settings")
+      applyHubSettingsReply(useMesh.getState().hubId, reply, true, seq);
+    return;
+  }
+  if (scope === "providers") {
+    const reply = await invoke({ type: "list_providers", force_refresh: false });
+    if (current() && reply.type === "providers" && claimSyncSeq(scope, seq))
+      useMesh.setState({ providers: reply.providers });
+    return;
+  }
   try {
-    [linksReply, mcpsReply] = await Promise.all([
-      invoke({ type: "list_links" }),
-      invoke({ type: "list_external_mcps" }),
-    ]);
+    const reply = await invoke(
+      scope === "links" ? { type: "list_links" } : { type: "list_external_mcps" },
+    );
+    if (!current() || !claimSyncSeq(scope, seq)) return;
+    if (reply.type === "links") {
+      const cur = useMesh.getState().currentLink;
+      useMesh.setState({
+        links: reply.links,
+        currentLink: cur ? (reply.links.find((item) => item.id === cur.id) ?? cur) : cur,
+      });
+    } else if (reply.type === "external_mcps") useMesh.setState({ externalMcps: reply.servers });
   } catch (err) {
-    if (isHubEpoch(epoch) && toError(err).code === "unauthorized") clearLinkIdentity(seq);
+    if (current() && seq >= appliedSync[scope] && toError(err).code === "unauthorized")
+      clearLinkIdentity();
     throw err;
   }
-  if (!isHubEpoch(epoch) || !claimSyncSeq("links", seq)) return;
-  const cur = useMesh.getState().currentLink;
-  const nextCurrent =
-    linksReply.type === "links" && cur
-      ? (linksReply.links.find((item) => item.id === cur.id) ?? cur)
-      : cur;
-  useMesh.setState({
-    ...(linksReply.type === "links" ? { links: linksReply.links, currentLink: nextCurrent } : {}),
-    ...(mcpsReply.type === "external_mcps" && claimSyncSeq("mcps", seq)
-      ? { externalMcps: mcpsReply.servers }
-      : {}),
-  });
 }
 
-/** 收到 Hub 控制面变更广播后按域轻量同步，并按代际号与单调序号防串台乱序。 */
+function requestScope(
+  scope: ReadScope,
+  epoch: number,
+  trigger: "initial" | "recovery" | "invalidate",
+): Promise<void> {
+  if (!isHubEpoch(epoch)) return Promise.resolve();
+  const key = `${epoch}:${scope}`;
+  const existing = flights.get(key);
+  // 首次漏帧使先前的读取失效；同一轮恢复期间再漏帧只标脏，不能反复并发拉全量快照。
+  if (existing && (trigger !== "recovery" || existing.recovery)) {
+    if (trigger !== "initial") existing.dirty = true;
+    return existing.task;
+  }
+  const slot: Flight = { dirty: false, recovery: trigger === "recovery", task: Promise.resolve() };
+  flights.set(key, slot);
+  const current = () => isHubEpoch(epoch) && flights.get(key) === slot;
+  slot.task = (async () => {
+    try {
+      // 每次请求在途期间的任意多次失效只产生一个尾刷；尾刷期间再有新变更也不会丢失。
+      do {
+        slot.dirty = false;
+        try {
+          await readScope(scope, epoch, () => current() && !slot.dirty);
+        } catch (err) {
+          if (current() && !slot.dirty) throw err;
+        }
+      } while (current() && slot.dirty);
+    } finally {
+      if (flights.get(key) === slot) flights.delete(key);
+    }
+  })();
+  return slot.task;
+}
+
+/** links 失效也刷新 MCP，使用同一 scope 集合消除同批双发。 */
 export async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
-  const tasks: Promise<unknown>[] = [];
-  if (scopes.has("links")) tasks.push(syncLinksAndMcps(epoch));
-  if (scopes.has("settings")) {
-    const seq = nextSyncSeq();
-    tasks.push(
-      invoke({ type: "get_hub_settings" }).then((reply) => {
-        if (isHubEpoch(epoch) && reply.type === "hub_settings") {
-          applyHubSettingsReply(useMesh.getState().hubId, reply, true, seq);
-        }
-      }),
-    );
-  }
-  if (scopes.has("providers")) {
-    const seq = nextSyncSeq();
-    tasks.push(
-      invoke({ type: "list_providers", force_refresh: false }).then((reply) => {
-        if (isHubEpoch(epoch) && reply.type === "providers" && claimSyncSeq("providers", seq)) {
-          useMesh.setState({ providers: reply.providers });
-        }
-      }),
-    );
-  }
-  if (scopes.has("mcps")) {
-    const seq = nextSyncSeq();
-    tasks.push(
-      invoke({ type: "list_external_mcps" }).then((reply) => {
-        if (isHubEpoch(epoch) && reply.type === "external_mcps" && claimSyncSeq("mcps", seq)) {
-          useMesh.setState({ externalMcps: reply.servers });
-        }
-      }),
-    );
-  }
-  await Promise.allSettled(tasks);
+  const needed = new Set(scopes);
+  if (scopes.has("links")) needed.add("mcps");
+  await Promise.allSettled([...needed].map((scope) => requestScope(scope, epoch, "invalidate")));
 }
 
-/** 连上 Hub 后并发拉取会话、厂商、设置与 Link 身份；全部写入按代际号与单调序号守卫。 */
-export async function refreshHub() {
+export async function refreshHub(recovery = false) {
   const epoch = currentHubEpoch();
-  const sessSeq = nextSyncSeq();
-  const listToken = captureSessionListToken();
-  const provSeq = nextSyncSeq();
-  const setSeq = nextSyncSeq();
-  notifyNav.markSessionsLoading(epoch);
-  const results = await Promise.allSettled([
-    invoke({ type: "list_sessions", include_archived: true, query: null })
-      .then((reply) => {
-        if (!isHubEpoch(epoch) || !claimSyncSeq("sessions", sessSeq)) return;
-        if (reply.type !== "sessions") {
-          notifyNav.finishSessionsLoading(epoch);
-          return;
-        }
-        restoreSessionList(reply.sessions, listToken);
-        const opened = notifyNav.applyNotificationOnSessionsReady(
-          useMesh.getState().hubId,
-          epoch,
-          isHubEpoch,
-        );
-        if (opened && useMesh.getState().collabDirty[opened]) {
-          void refreshCollabIfDirty(opened, epoch);
-        }
-      })
-      .catch((err) => {
-        notifyNav.finishSessionsLoading(epoch);
-        throw err;
-      }),
-    invoke({ type: "list_providers", force_refresh: false }).then((reply) => {
-      if (isHubEpoch(epoch) && reply.type === "providers" && claimSyncSeq("providers", provSeq)) {
-        useMesh.setState({ providers: reply.providers });
-      }
-    }),
-    invoke({ type: "get_hub_settings" }).then((reply) => {
-      if (isHubEpoch(epoch) && reply.type === "hub_settings") {
-        applyHubSettingsReply(useMesh.getState().hubId, reply, true, setSeq);
-      }
-    }),
-    syncLinksAndMcps(epoch),
-  ]);
-  if (!isHubEpoch(epoch)) return;
+  const scopes: ReadScope[] = ["sessions", "providers", "settings", "links", "mcps"];
+  const results = await Promise.allSettled(
+    scopes.map((scope) => requestScope(scope, epoch, recovery ? "recovery" : "initial")),
+  );
+  if (!isHubEpoch(epoch) || useMesh.getState().connection.state !== "connected") return;
   const failed = results.find((r) => r.status === "rejected");
   if (failed?.status === "rejected") reportError(failed.reason);
   void probeQuotasSilent(epoch);

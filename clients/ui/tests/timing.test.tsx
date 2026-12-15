@@ -542,3 +542,27 @@ describe("turn timing", () => {
     expect(screen.getByRole("region", { name: "本轮性能详情" }).textContent).toContain("前 64 步");
   });
 });
+
+it("同一批连续吐字只修改私有数组，滚动时间窗和逐条消费等价", () => {
+  const base = foldEvents([
+    env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
+    env(2, 1200, { type: "text_delta", text: "首字" }),
+  ]);
+  const original = base.entries[0];
+  if (original?.kind !== "turn") throw new Error("缺少回合");
+  Object.freeze(original.parts);
+  Object.freeze(original.streamSamples);
+  const deltas = Array.from({ length: 120 }, (_, i) =>
+    env(i + 3, 1250 + i * 45, { type: i % 2 ? "text_delta" : "thinking_delta", text: "片段🚀" }),
+  );
+  const batch = foldEvents(deltas, base);
+  const sequential = deltas.reduce((tl, item) => foldEvents([item], tl), base);
+  expect(batch).toEqual(sequential);
+  expect(original.parts).toMatchObject([{ text: "首字" }]);
+  expect(original.streamSamples).toHaveLength(1);
+  const turn = batch.entries[0];
+  if (turn?.kind !== "turn") throw new Error("缺少增量回合");
+  expect(turn.parts).not.toBe(original.parts);
+  expect(turn.streamSamples).not.toBe(original.streamSamples);
+  expect(turn.timing?.streamChunks).toBe(121);
+});

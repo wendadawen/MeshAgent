@@ -46,16 +46,23 @@ const taskKey = (owner: string, id: string) => `${owner}\0${id}`;
 const procKeyOf = (pid: number) => `proc:${pid}`;
 
 /** 外壳按 Hub、会话与连接态设 key，切换时由 React 卸载重挂，天然丢弃跨作用域局部状态。 */
-export function TasksTab(props: { session: Session }) {
+export function TasksTab(props: { session: Session; active?: boolean }) {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
   const scopeKey = `${hubId ?? ""}\0${props.session.id}\0${connected ? "1" : "0"}`;
-  return <TasksPane key={scopeKey} session={props.session} connected={connected} />;
+  return (
+    <TasksPane
+      key={scopeKey}
+      session={props.session}
+      connected={connected}
+      active={props.active ?? true}
+    />
+  );
 }
 
 /** 主会话只汇总直接子会话。所有后续日志与取消仍发往任务的原始会话。 */
-function TasksPane(props: { session: Session; connected: boolean }) {
-  const { session, connected } = props;
+function TasksPane(props: { session: Session; connected: boolean; active: boolean }) {
+  const { session, connected, active } = props;
   const owners = useTaskOwnerIds(session.id);
   const sessions = useMesh((s) => s.sessions);
   const [taskSnapshot, setTaskSnapshot] = useState<Task[]>([]);
@@ -80,7 +87,7 @@ function TasksPane(props: { session: Session; connected: boolean }) {
   }, [taskSnapshot, owners]);
 
   const runningBgCount = bgTasks.filter((t) => t.status === "running").length;
-  const now = useNow(runningBgCount > 0 ? 1000 : null);
+  const now = useNow(active && runningBgCount > 0 ? 1000 : null);
 
   const mountedRef = useRef(true);
   const seqRef = useRef({ tasks: 0, tree: 0 });

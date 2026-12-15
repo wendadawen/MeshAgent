@@ -144,10 +144,17 @@ async fn events_are_strictly_monotonic() -> Result<(), StoreError> {
             },
         )
         .await?;
-    let telemetry = store.list_session_telemetry_events("s1").await?;
+    let telemetry = store
+        .list_session_telemetry_events("s1", 0, i64::MAX as u64)
+        .await?;
     assert_eq!(telemetry.len(), 1);
     assert_eq!(telemetry[0].seq, turn.seq);
-    assert!(store.list_session_telemetry_events("s2").await?.is_empty());
+    assert!(
+        store
+            .list_session_telemetry_events("s2", 0, i64::MAX as u64)
+            .await?
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -483,7 +490,9 @@ async fn switch_profiles_legacy_event_compat_and_batched_resume_commit() -> Resu
                 && request.items[0].prompt == "继续吗"
                 && request.items[0].options.len() == 1
     )));
-    let telemetry = store.list_session_telemetry_events("s1").await?;
+    let telemetry = store
+        .list_session_telemetry_events("s1", 0, i64::MAX as u64)
+        .await?;
     assert!(telemetry.iter().any(|env| matches!(
         &env.event,
         Event::ContextUpdated {

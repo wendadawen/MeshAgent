@@ -1,16 +1,18 @@
 // 左侧栏：Hub、新建会话、搜索、待处理、会话列表、已归档抽屉与设置入口。
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, Segmented, StatusDot } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { archive, openNewChat, selectSession } from "../../state/actions";
 import { capabilities } from "../../state/connection";
+import { sessionGroups } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { openDialog, openSettings } from "../../state/ui";
 import { isActiveTopSession, SessionList, type SessionViewFilter } from "./SessionList";
 import { SessionRow, SidebarActiveCtx } from "./SessionRow";
 import { HubMenu, InboxMenu } from "./SidebarMenus";
+import { SidebarVirtualList } from "./SidebarVirtualList";
 import styles from "./Sidebar.module.css";
 
 export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: () => void }) {
@@ -18,6 +20,8 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
   const [query, setQuery] = useState("");
   const [viewFilter, setViewFilter] = useState<SessionViewFilter>("project");
   const [archOpen, setArchOpen] = useState(false);
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const archScrollRef = useRef<HTMLDivElement | null>(null);
   const ime = useCompositionGuard();
   const hubId = useMesh((s) => s.hubId);
   const sessions = useMesh((s) => s.sessions);
@@ -33,26 +37,28 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
   const handleRestore = useCallback((sessionId: string) => {
     void archive(sessionId, false);
   }, []);
-  const aliveCount = useMemo(() => sessions.filter((x) => x.process_alive).length, [sessions]);
-  const { archived, kidsByParent, topCount, activeCount } = useMemo(() => {
+  const { aliveCount, archived, kidsByParent, topCount, activeCount } = useMemo(() => {
+    const { top, busyParents } = sessionGroups(sessions);
     const kids = new Map<string, number>();
-    const busyParents = new Set<string>();
+    const arch: typeof sessions = [];
+    let alive = 0;
     for (const s of sessions) {
-      if (s.parent_id && s.archived) kids.set(s.parent_id, (kids.get(s.parent_id) ?? 0) + 1);
-      if (
-        s.parent_id &&
-        !s.archived &&
-        (s.status === "running" || s.status === "waiting_approval")
-      ) {
-        busyParents.add(s.parent_id);
+      if (s.process_alive) alive += 1;
+      if (s.archived) {
+        if (s.parent_id) kids.set(s.parent_id, (kids.get(s.parent_id) ?? 0) + 1);
+        else arch.push(s);
       }
     }
-    const liveTop = sessions.filter((x) => !x.archived && !x.parent_id);
+    let active = 0;
+    for (const s of top) {
+      if (isActiveTopSession(s, busyParents)) active += 1;
+    }
     return {
-      archived: sessions.filter((x) => x.archived && !x.parent_id),
+      aliveCount: alive,
+      archived: arch,
       kidsByParent: kids,
-      topCount: liveTop.length,
-      activeCount: sessions.filter((x) => isActiveTopSession(x, busyParents)).length,
+      topCount: top.length,
+      activeCount: active,
     };
   }, [sessions]);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
@@ -138,12 +144,17 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
           </div>
         ) : null}
 
-        <div className={styles.list}>
-          <SessionList query={query} filter={viewFilter} narrow={props.narrow} />
+        <div ref={listScrollRef} className={styles.list}>
+          <SessionList
+            query={query}
+            filter={viewFilter}
+            narrow={props.narrow}
+            scrollRef={listScrollRef}
+          />
         </div>
 
         {archived.length > 0 && !query.trim() ? (
-          <div className={styles.arch}>
+          <div ref={archScrollRef} className={styles.arch}>
             <button
               type="button"
               className={styles.archHead}
@@ -153,8 +164,12 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
               已归档
               <span className={styles.archCount}>{archived.length}</span>
             </button>
-            {archOpen
-              ? archived.map((s) => {
+            {archOpen ? (
+              <SidebarVirtualList
+                items={archived}
+                rowHeight={34}
+                scrollRef={archScrollRef}
+                renderItem={(s) => {
                   const count = kidsByParent.get(s.id) ?? 0;
                   return (
                     <SessionRow
@@ -170,8 +185,9 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
                       onArchive={handleRestore}
                     />
                   );
-                })
-              : null}
+                }}
+              />
+            ) : null}
           </div>
         ) : null}
 

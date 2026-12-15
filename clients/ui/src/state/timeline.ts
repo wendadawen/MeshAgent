@@ -61,7 +61,24 @@ export function seedSessionStats(tl: Timeline, stats: SessionStats | undefined):
   };
 }
 
+// 只有协作回放页登记缓存。普通折叠和跨页拼接的可变草稿绝不跨调用复用。
+const collabPages = new WeakMap<EventEnvelope[], Timeline>();
+export function cacheCollabPage(
+  events: EventEnvelope[],
+  previous: EventEnvelope[],
+  extra: EventEnvelope[],
+) {
+  const base = previous.length ? foldEvents(previous) : EMPTY_TIMELINE;
+  collabPages.set(events, foldEvents(extra, base));
+}
+interface StreamDraft {
+  parts?: Part[];
+  samples?: TurnEntry["streamSamples"];
+}
 export function foldEvents(events: EventEnvelope[], base: Timeline = EMPTY_TIMELINE): Timeline {
+  const hit = base === EMPTY_TIMELINE ? collabPages.get(events) : undefined;
+  if (hit) return hit;
+  const stream: StreamDraft = {};
   let draft = base;
   for (const env of events) {
     if (env.seq <= draft.lastSeq) continue;
@@ -76,7 +93,7 @@ export function foldEvents(events: EventEnvelope[], base: Timeline = EMPTY_TIMEL
     )
       draft.entries = base.entries.slice();
     draft.lastSeq = env.seq;
-    draft = reduceEvent(draft, env);
+    draft = reduceEvent(draft, env, stream);
   }
   return draft;
 }
@@ -191,7 +208,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
   return foldEvents([env], tl);
 }
 
-function reduceEvent(t: Timeline, env: EventEnvelope): Timeline {
+function reduceEvent(t: Timeline, env: EventEnvelope, stream: StreamDraft): Timeline {
   const ev = env.event;
   switch (ev.type) {
     case "user_message": {
@@ -230,9 +247,9 @@ function reduceEvent(t: Timeline, env: EventEnvelope): Timeline {
       return push(c, turn);
     }
     case "thinking_delta":
-      return withOpenStream(t, env, "think", ev.text);
+      return withOpenStream(t, env, "think", ev.text, stream);
     case "text_delta":
-      return withOpenStream(t, env, "text", ev.text);
+      return withOpenStream(t, env, "text", ev.text, stream);
     case "stream_rollback":
       return withOpenTurn(t, env, (turn) =>
         rollbackTurn(turn, ev.channel === "thinking" ? "think" : "text", ev.chars),
@@ -433,10 +450,20 @@ function withOpenStream(
   env: EventEnvelope,
   kind: "think" | "text",
   text: string,
+  draft: StreamDraft,
 ): Timeline {
   return withOpenTurn(t, env, (turn) => {
-    const { visibleDelta, hasNonWhitespace, parts } = appendStream(turn.parts, kind, text, env.seq);
-    const stream = recordStreamTiming(turn, env.ts, visibleDelta, hasNonWhitespace);
+    const { visibleDelta, hasNonWhitespace, parts } = appendStream(
+      turn.parts,
+      kind,
+      text,
+      env.seq,
+      draft.parts,
+    );
+    draft.parts = parts;
+    const stream = recordStreamTiming(turn, env.ts, visibleDelta, hasNonWhitespace, draft.samples);
+    // 空白块可以原样返回旧样本；仅新分配的数组可认领为私有。
+    if (turn.streamSamples !== stream.streamSamples) draft.samples = stream.streamSamples;
     return { ...turn, parts, ...stream };
   });
 }

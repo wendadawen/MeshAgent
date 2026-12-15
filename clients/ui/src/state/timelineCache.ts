@@ -1,0 +1,187 @@
+// 仅缓存同一 Hub 的已加载时间线。挂起正文不参与提醒和控制状态的第二次结算。
+import type { EventEnvelope } from "../protocol";
+import { foldEvents } from "./timeline";
+import type { Timeline } from "./types";
+
+const MAX_CACHED = 24;
+const MAX_EVENTS = 24_000;
+const MAX_BYTES = 48 * 1024 * 1024;
+const MAX_PENDING = 256;
+const MAX_PENDING_BYTES = 512 * 1024;
+
+type Timelines = Record<string, Timeline>;
+interface Usage {
+  count: number;
+  bytes: number;
+  pending: EventEnvelope[];
+  pendingBytes: number;
+  stale: boolean;
+}
+const recent = new Map<string, Usage>();
+
+/** 保守估算字符串与事件对象开销；不重新序列化图片或扫描历史。 */
+function estimate(env: EventEnvelope) {
+  const e = env.event;
+  let chars = 0;
+  switch (e.type) {
+    case "user_message":
+    case "user_steered":
+      chars = e.text.length;
+      for (const image of e.images) chars += image.data_base64.length;
+      break;
+    case "text_delta":
+    case "thinking_delta":
+      chars = e.text.length;
+      break;
+    case "tool_started":
+      chars = e.input_summary.length;
+      break;
+    case "tool_finished":
+      chars = e.output_summary.length + (e.input_summary?.length ?? 0);
+      break;
+    case "approval_requested":
+      chars = e.request.summary.length + (e.request.detail?.length ?? 0);
+      break;
+    case "question_requested":
+      for (const item of e.request.items) chars += item.prompt.length;
+      break;
+    case "question_resolved":
+      chars = e.answer.length;
+      break;
+    case "turn_finished":
+      chars = e.error?.detail?.length ?? 0;
+      break;
+    case "queue_updated":
+      for (const q of e.queue) {
+        chars += q.text.length;
+        for (const image of q.images) chars += image.data_base64.length;
+      }
+      break;
+    case "session_updated":
+      chars = 512 + e.session.title.length + (e.session.cwd?.length ?? 0);
+      break;
+    default:
+      break;
+  }
+  return 192 + 2 * chars;
+}
+
+function usage(id: string) {
+  let entry = recent.get(id);
+  if (!entry) {
+    entry = { count: 0, bytes: 0, pending: [], pendingBytes: 0, stale: false };
+    recent.set(id, entry);
+  }
+  return entry;
+}
+
+export function touchTimeline(id: string) {
+  const value = recent.get(id);
+  if (value) {
+    recent.delete(id);
+    recent.set(id, value);
+  }
+}
+
+export function forgetTimelines(next?: Timelines) {
+  if (!next) {
+    recent.clear();
+    return;
+  }
+  for (const id of recent.keys()) if (!next[id]) recent.delete(id);
+}
+
+export function trackPage(id: string, events: EventEnvelope[], reset = false) {
+  if (reset) recent.delete(id);
+  const entry = usage(id);
+  entry.count += events.length;
+  for (const env of events) entry.bytes += estimate(env);
+}
+
+/** 任何路径切换活跃会话（包括通知）时都按访问顺序淘汰，活跃会话始终保留。 */
+export function pruneTimelines(timelines: Timelines, activeId: string | null): Timelines {
+  let count = 0,
+    bytes = 0;
+  for (const item of recent.values()) {
+    count += item.count + item.pending.length;
+    bytes += item.bytes + item.pendingBytes;
+  }
+  let next = timelines;
+  for (const [id, item] of recent) {
+    if (recent.size <= MAX_CACHED && count <= MAX_EVENTS && bytes <= MAX_BYTES) break;
+    if (id === activeId) continue;
+    count -= item.count + item.pending.length;
+    bytes -= item.bytes + item.pendingBytes;
+    recent.delete(id);
+    if (next === timelines) next = { ...timelines };
+    delete next[id];
+  }
+  return next;
+}
+
+export function resumeTimeline(id: string, tl: Timeline): Timeline {
+  const entry = recent.get(id);
+  if (!entry) return tl;
+  // 超限后拒绝在有缺口的时间线上继续推进游标，保留原快照直至首页重载完成。
+  if (entry.stale) return tl.loaded ? { ...tl, loaded: false, loadingMore: false } : tl;
+  if (!entry.pending.length) return tl;
+  const next = foldEvents(entry.pending, tl);
+  entry.count += entry.pending.length;
+  entry.bytes += entry.pendingBytes;
+  entry.pending = [];
+  entry.pendingBytes = 0;
+  return next;
+}
+
+/** 审批/提问卡片属于同步控制状态。只结算纯控制段，不越过待折叠的正文推进游标。 */
+function decision(env: EventEnvelope) {
+  const type = env.event.type;
+  return (
+    type === "approval_requested" ||
+    type === "approval_resolved" ||
+    type === "question_requested" ||
+    type === "question_resolved" ||
+    type === "request_escalated"
+  );
+}
+function controlOnly(env: EventEnvelope) {
+  const type = env.event.type;
+  return (
+    type === "turn_started" ||
+    type === "session_updated" ||
+    type === "queue_updated" ||
+    decision(env)
+  );
+}
+
+export function applyTimelineBatch(
+  id: string,
+  tl: Timeline,
+  events: EventEnvelope[],
+  visible: boolean,
+): Timeline {
+  const entry = usage(id);
+  if (visible) {
+    const base = resumeTimeline(id, tl);
+    if (entry.stale) return base;
+    const next = foldEvents(events, base);
+    if (next !== base) trackPage(id, events);
+    return next;
+  }
+  if (entry.stale) return tl;
+  for (const env of events) {
+    if (env.seq <= (entry.pending.at(-1)?.seq ?? tl.lastSeq)) continue;
+    const bytes = estimate(env);
+    if (entry.pending.length >= MAX_PENDING || entry.pendingBytes + bytes > MAX_PENDING_BYTES) {
+      entry.pending = [];
+      entry.pendingBytes = 0;
+      entry.stale = true;
+      break;
+    }
+    entry.pendingBytes += bytes;
+    entry.pending.push(env);
+  }
+  if (!entry.stale && events.some(decision) && entry.pending.every(controlOnly))
+    return resumeTimeline(id, tl);
+  return tl;
+}

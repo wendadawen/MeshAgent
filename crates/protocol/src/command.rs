@@ -131,6 +131,14 @@ pub enum Command {
         #[serde(default)]
         limit: Option<u32>,
     },
+    /// 向前翻页读取轻量历史事件片段，仅返回事件与 `has_more`。
+    GetSessionHistory {
+        session_id: String,
+        #[ts(type = "number")]
+        before_seq: u64,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
     /// 发送消息；忙时 `steer = true` 请求原生插话，明确不支持时排队，绝不中断当前轮。
     SendMessage {
         session_id: String,
@@ -371,6 +379,11 @@ pub enum Reply {
     },
     CollabSnapshot {
         collab: Vec<CollabChild>,
+    },
+    /// 向前翻页只发送事件与游标终止标记，不带实时状态或全量统计。
+    SessionHistoryPage {
+        events: Vec<EventEnvelope>,
+        has_more: bool,
     },
     SessionDetail {
         session: Box<Session>,

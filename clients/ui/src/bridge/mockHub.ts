@@ -3,6 +3,7 @@
 import type {
   Command,
   Event,
+  EventEnvelope,
   ErrorCode,
   ErrorPayload,
   ExternalMcpServer,
@@ -306,4 +307,20 @@ export function mockPending(
       reply.questions.push(pending.request);
   }
   return reply;
+}
+
+/** 同一 get_session 请求依靠游标区分首屏详情与轻量历史页。 */
+export function mockHistoryPage(
+  history: EventEnvelope[],
+  sessionId: string,
+  before: number | null,
+  limit: number,
+) {
+  const matched = history.filter(
+    (e) => e.session_id === sessionId && (before === null || e.seq < before),
+  );
+  return {
+    events: matched.length > limit ? matched.slice(-limit) : matched,
+    has_more: matched.length > limit,
+  };
 }

@@ -436,11 +436,14 @@ impl_fail_append_store! {
     async fn close_and_handle_parent_collab_turns(&self, a: &str, b: i64) -> Result<(), crate::storage::StoreError>;
     async fn list_events_since(&self, a: u64, b: u32) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
     async fn list_recent_events(&self, a: Option<u64>, b: u32) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
+    async fn recent_event_headers(&self, a:u64,b:u32)->Result<Vec<(u64,Option<String>,String)>, crate::storage::StoreError>;
+    async fn history_candidates(&self, a: &str, b: Option<u64>, c: u32) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
+    async fn finish_history_page(&self, a:Vec<EventEnvelope>,b:usize)->Result<(Vec<EventEnvelope>,bool),crate::storage::StoreError>;
     async fn list_session_events_before(&self, a: &str, b: Option<u64>, c: u32) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
     async fn list_session_events_range(&self, a: &str, b: Option<u64>, c: Option<u64>, d: u32) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
     async fn list_session_events_range_by_types(&self, a: &str, b: Option<u64>, c: Option<u64>, d: &[&str], e: u32) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
     async fn latest_seq(&self) -> Result<u64, crate::storage::StoreError>;
-    async fn list_session_telemetry_events(&self, a: &str) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
+    async fn list_session_telemetry_events(&self, a: &str,b:u64,c:u64) -> Result<Vec<EventEnvelope>, crate::storage::StoreError>;
     async fn save_link(&self, a: &crate::storage::StoredLink) -> Result<(), crate::storage::StoreError>;
     async fn get_link(&self, a: &str) -> Result<Option<mesh_protocol::LinkInfo>, crate::storage::StoreError>;
     async fn find_link_by_token_hash(&self, a: &str) -> Result<Option<crate::storage::StoredLink>, crate::storage::StoreError>;

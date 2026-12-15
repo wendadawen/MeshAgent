@@ -428,3 +428,93 @@ async fn small_history_pages_do_not_expose_overscanned_turns()
     assert!(previous.has_more);
     Ok(())
 }
+
+#[tokio::test]
+async fn stats_cache_uses_only_missing_ranges_and_never_counts_overlap_twice()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::storage::Store;
+    use mesh_protocol::{ContextResetKind, StreamChannel, TurnUsage};
+    let h = harness().await?;
+    let session = h
+        .manager
+        .create_session(extra::mock_params(None, None, None))
+        .await?;
+    let done = |id: &str| Event::TurnFinished {
+        turn_id: id.into(),
+        ok: true,
+        interrupted: false,
+        error: None,
+        duration_ms: 1,
+        wait_ms: 0,
+        model: None,
+        provider: None,
+        usage: Some(TurnUsage {
+            total_tokens: 7,
+            ..Default::default()
+        }),
+    };
+    let user = || Event::UserMessage {
+        text: "开始".into(),
+        images: vec![],
+    };
+    let mut all = h
+        .store
+        .save_session_events(&session, vec![user(), done("t1"), user(), done("t2")])
+        .await?;
+    let load = || h.manager.get_session_detail(&session.id, None, Some(1));
+    let (first, second) = tokio::join!(load(), load());
+    let first = first?.stats.ok_or("缺少统计")?;
+    assert_eq!(first.turn_count, 2);
+    assert_eq!(second?.stats.as_ref(), Some(&first));
+    let reads = || h.manager.stats.gap_reads.load(Ordering::Relaxed);
+    assert_eq!(reads(), 1);
+    let appended = h
+        .store
+        .save_session_events(
+            &session,
+            vec![
+                Event::ContextUpdated {
+                    used: 120,
+                    limit: 1000,
+                    measured: Some(true),
+                    reset: None,
+                },
+                Event::StreamRollback {
+                    channel: StreamChannel::Text,
+                    chars: 1,
+                },
+                Event::ContextUpdated {
+                    used: 15,
+                    limit: 1000,
+                    measured: Some(true),
+                    reset: Some(ContextResetKind::Compact),
+                },
+                done("t3"),
+            ],
+        )
+        .await?;
+    all.extend(appended);
+    let extended = load().await?.stats.ok_or("缺少增量统计")?;
+    assert_eq!(reads(), 1, "页内增量不能再读遥测表");
+    assert_eq!(extended.context_compactions, Some(1));
+    assert_eq!(extended.context_peak, Some(120));
+    assert_eq!(extended.total_usage.total_tokens, 21);
+    all.extend(
+        h.store
+            .save_session_events(&session, vec![user(), done("t4"), user(), done("t5")])
+            .await?,
+    );
+    let last = load().await?.stats.ok_or("缺少跨页统计")?;
+    assert_eq!(reads(), 2);
+    let mut rebuilt = mesh_protocol::SessionStats::default();
+    crate::sessions::telemetry::extend_session_stats(&mut rebuilt, &all);
+    assert_eq!(last, rebuilt);
+    assert_eq!(last.turn_count, 5);
+    assert_eq!(last.total_usage.total_tokens, 35);
+    let _ = h
+        .manager
+        .get_session_history(&session.id, last.as_of_seq, Some(1))
+        .await?;
+    assert_eq!(reads(), 2, "向前翻页不能重算统计");
+    Ok(())
+}

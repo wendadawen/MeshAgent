@@ -14,8 +14,8 @@ use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
 use crate::gateway::router;
 use crate::gateway::stream_sync::{
-    ChildSessionCache, OutboundWriter, SendState, catch_up_step, control_events, read_hello,
-    reject, request_id, visible_latest_seq, wait_revoked,
+    CatchupPage, ChildSessionCache, OutboundWriter, SendState, control_events, read_hello, reject,
+    request_id, visible_latest_seq, wait_revoked,
 };
 
 /// 未认证连接最长存活时长与单帧大小上限（仅用于单次兑换配对码）。
@@ -253,6 +253,7 @@ async fn run_loop(
     let mut controls = std::collections::VecDeque::new();
     let mut prefer_sync = false;
     let mut frames_enabled = false;
+    let mut catchup = CatchupPage::default();
 
     loop {
         if *shutdown_rx.borrow() {
@@ -372,7 +373,7 @@ async fn run_loop(
                     event => controls.extend(control_events(&frames, event)),
                 }
             }
-            (cursor, alive, done) = catch_up_step(writer, state, &mut child_cache, sync.last_sent),
+            (cursor, alive, done) = catchup.step(writer, state, &mut child_cache, sync.last_sent),
                 if catching_up && can_send_data => {
                 prefer_sync = false;
                 if !alive {
@@ -383,6 +384,7 @@ async fn run_loop(
                     if let Some(raw) = sync.initial_raw_seq.take() {
                         sync.last_sent = sync.last_sent.max(raw);
                     }
+                    catchup = CatchupPage::default();
                     sync.catchup_until = None;
                 }
             }

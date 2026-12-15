@@ -1,6 +1,5 @@
 // 工作区「文件」标签页：VS Code 风格目录树（Git 状态着色/冒泡、忽略置灰、单子目录合并、隐藏文件切换、缩进引导线与路径引用）。
 
-import { FileIcon } from "@react-symbols/icons/utils";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
@@ -22,6 +21,7 @@ import {
   runWithConcurrency,
 } from "./filesTreeHelpers";
 import { FilterInput } from "./FilterInput";
+import { useSymbolIcons } from "./symbolIcons";
 import styles from "./FilesTab.module.css";
 
 interface PreviewEntry {
@@ -39,15 +39,22 @@ const MAX_COMPACT_EXPAND_HOPS = 5;
 const REFRESH_CONCURRENCY = 4;
 
 /** 外壳按 Hub 与会话设 key，切换时由 React 卸载重挂，天然丢弃跨作用域预览与在途请求。 */
-export function FilesTab(props: { session: Session }) {
+export function FilesTab(props: { session: Session; active?: boolean }) {
   const hubId = useMesh((s) => s.hubId);
   return (
-    <FilesPane key={`${hubId ?? ""}\0${props.session.id}`} session={props.session} hubId={hubId} />
+    <FilesPane
+      key={`${hubId ?? ""}\0${props.session.id}`}
+      session={props.session}
+      hubId={hubId}
+      active={props.active ?? true}
+    />
   );
 }
 
-function FilesPane(props: { session: Session; hubId: string | null }) {
-  const { session, hubId } = props;
+function FilesPane(props: { session: Session; hubId: string | null; active: boolean }) {
+  const { session, hubId, active } = props;
+  const icons = useSymbolIcons();
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
   const connected = useMesh((s) => s.connection.state === "connected");
   const [tree, setTree] = useState<Record<string, FileEntry[]>>({});
   const treeRef = useRef(tree);
@@ -344,136 +351,148 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
     setPreview(prev);
   };
 
-  const filter = { dirtyOnly, showHidden };
+  const filter = useMemo(() => ({ dirtyOnly, showHidden }), [dirtyOnly, showHidden]);
 
-  if (preview) {
-    return (
-      <FilePreviewPane
-        key={`${preview.file.path}:${preview.line ?? 0}:${preview.endLine ?? 0}`}
-        sessionId={session.id}
-        file={preview.file}
-        highlightLine={preview.line}
-        highlightEndLine={preview.endLine}
-        gitStatus={preview.gitStatus}
-        gitPath={preview.gitPath}
-        gitStaged={preview.gitStaged}
-        canStepBack={history.length > 0}
-        onBack={handlePreviewBack}
-        onRefresh={() =>
-          void openFile(preview.file.path, {
-            line: preview.line,
-            endLine: preview.endLine,
-            keepHistory: true,
-          })
-        }
-      />
-    );
-  }
+  const handleOpenEntry = useCallback(
+    (entry: FileEntry) => {
+      void openFile(entry.path, { entry });
+    },
+    [openFile],
+  );
 
   return (
-    <div className={styles.root}>
-      <div className={styles.toolbar}>
-        <FilterInput
-          grow
-          value={query}
-          placeholder="搜索文件或内容…"
-          clearLabel="清空搜索"
-          onChange={setQuery}
-        />
-        {session.cwd ? (
-          <IconButton
-            active={dirtyOnly}
-            aria-pressed={dirtyOnly}
-            title={dirtyOnly ? "显示全部文件" : "仅看 Git 改动"}
-            onClick={() => {
-              const next = !dirtyOnly;
-              setDirtyOnly(next);
-              if (next) void expandDirtyDirs();
-              else seqRef.current.dirty += 1;
-            }}
-          >
-            <Icon name="branch" size={14} />
-          </IconButton>
-        ) : null}
-        <IconButton
-          active={!showHidden}
-          aria-pressed={!showHidden}
-          title={showHidden ? "隐藏点文件" : "显示隐藏文件"}
-          onClick={() => setShowHidden((v) => !v)}
-        >
-          <Icon name={showHidden ? "eye" : "eyeOff"} size={14} />
-        </IconButton>
-        {hasExpanded && !matches ? (
-          <IconButton
-            title="折叠全部目录"
-            onClick={() => {
-              seqRef.current.dirty += 1;
-              seqRef.current.chain += 1;
-              setExpanded({});
-            }}
-          >
-            <Icon name="collapseAll" size={14} />
-          </IconButton>
-        ) : null}
-        <EditorOpenMenu sessionId={session.id} />
-        <IconButton title="刷新目录" onClick={refreshOpenDirs}>
-          <Icon name="refresh" size={14} />
-        </IconButton>
-      </div>
-
-      <div className={styles.list}>
-        {loadingFile ? <div className={styles.empty}>正在读取文件…</div> : null}
-        {searching ? (
-          <div className={styles.empty}>正在搜索…</div>
-        ) : matches ? (
-          matches.length === 0 ? (
-            <div className={styles.empty}>未找到匹配项</div>
-          ) : (
-            matches.map((m, i) => {
-              const known = findTreeEntry(tree, m.path);
-              return (
-                <button
-                  key={`${m.path}-${m.line ?? 0}-${i}`}
-                  type="button"
-                  className={styles.matchRow}
-                  onClick={() => void openFile(m.path, { line: m.line ?? undefined, entry: known })}
-                >
-                  <span className={styles.matchPath}>
-                    <span className={styles.fileIco}>
-                      <FileIcon
-                        fileName={m.path.split("/").pop() ?? m.path}
-                        autoAssign
-                        width={14}
-                        height={14}
-                      />
-                    </span>
-                    <span className={styles.matchPathText}>
-                      {m.path}
-                      {m.line ? `:L${m.line}` : ""}
-                    </span>
-                    {known?.git_status ? (
-                      <span className={styles.gitBadge} data-git={known.git_status}>
-                        {known.git_status}
-                      </span>
-                    ) : null}
-                  </span>
-                  {m.preview ? <span className={styles.matchPreview}>{m.preview}</span> : null}
-                </button>
-              );
+    <>
+      {preview ? (
+        <FilePreviewPane
+          key={`${preview.file.path}:${preview.line ?? 0}:${preview.endLine ?? 0}`}
+          sessionId={session.id}
+          file={preview.file}
+          highlightLine={preview.line}
+          highlightEndLine={preview.endLine}
+          gitStatus={preview.gitStatus}
+          gitPath={preview.gitPath}
+          gitStaged={preview.gitStaged}
+          canStepBack={history.length > 0}
+          active={active}
+          onBack={handlePreviewBack}
+          onRefresh={() =>
+            void openFile(preview.file.path, {
+              line: preview.line,
+              endLine: preview.endLine,
+              keepHistory: true,
             })
-          )
-        ) : (
-          <FileTree
-            tree={tree}
-            expanded={expanded}
-            loadingDir={loadingDir}
-            filter={filter}
-            onToggle={toggleDirChain}
-            onOpen={(entry) => void openFile(entry.path, { entry })}
-            onInsert={handleInsertRef}
+          }
+        />
+      ) : null}
+      <div hidden={Boolean(preview)} className={styles.root}>
+        <div className={styles.toolbar}>
+          <FilterInput
+            grow
+            value={query}
+            placeholder="搜索文件或内容…"
+            clearLabel="清空搜索"
+            onChange={setQuery}
           />
-        )}
+          {session.cwd ? (
+            <IconButton
+              active={dirtyOnly}
+              aria-pressed={dirtyOnly}
+              title={dirtyOnly ? "显示全部文件" : "仅看 Git 改动"}
+              onClick={() => {
+                const next = !dirtyOnly;
+                setDirtyOnly(next);
+                if (next) void expandDirtyDirs();
+                else seqRef.current.dirty += 1;
+              }}
+            >
+              <Icon name="branch" size={14} />
+            </IconButton>
+          ) : null}
+          <IconButton
+            active={!showHidden}
+            aria-pressed={!showHidden}
+            title={showHidden ? "隐藏点文件" : "显示隐藏文件"}
+            onClick={() => setShowHidden((v) => !v)}
+          >
+            <Icon name={showHidden ? "eye" : "eyeOff"} size={14} />
+          </IconButton>
+          {hasExpanded && !matches ? (
+            <IconButton
+              title="折叠全部目录"
+              onClick={() => {
+                seqRef.current.dirty += 1;
+                seqRef.current.chain += 1;
+                setExpanded({});
+              }}
+            >
+              <Icon name="collapseAll" size={14} />
+            </IconButton>
+          ) : null}
+          {!preview ? <EditorOpenMenu sessionId={session.id} /> : null}
+          <IconButton title="刷新目录" onClick={refreshOpenDirs}>
+            <Icon name="refresh" size={14} />
+          </IconButton>
+        </div>
+
+        <div ref={listScrollRef} className={styles.list}>
+          {loadingFile ? <div className={styles.empty}>正在读取文件…</div> : null}
+          {searching ? (
+            <div className={styles.empty}>正在搜索…</div>
+          ) : matches ? (
+            matches.length === 0 ? (
+              <div className={styles.empty}>未找到匹配项</div>
+            ) : (
+              matches.map((m, i) => {
+                const known = findTreeEntry(tree, m.path);
+                return (
+                  <button
+                    key={`${m.path}-${m.line ?? 0}-${i}`}
+                    type="button"
+                    className={styles.matchRow}
+                    onClick={() =>
+                      void openFile(m.path, { line: m.line ?? undefined, entry: known })
+                    }
+                  >
+                    <span className={styles.matchPath}>
+                      <span className={styles.fileIco}>
+                        {icons ? (
+                          <icons.FileIcon
+                            fileName={m.path.split("/").pop() ?? m.path}
+                            autoAssign
+                            width={14}
+                            height={14}
+                          />
+                        ) : null}
+                      </span>
+                      <span className={styles.matchPathText}>
+                        {m.path}
+                        {m.line ? `:L${m.line}` : ""}
+                      </span>
+                      {known?.git_status ? (
+                        <span className={styles.gitBadge} data-git={known.git_status}>
+                          {known.git_status}
+                        </span>
+                      ) : null}
+                    </span>
+                    {m.preview ? <span className={styles.matchPreview}>{m.preview}</span> : null}
+                  </button>
+                );
+              })
+            )
+          ) : (
+            <FileTree
+              tree={tree}
+              expanded={expanded}
+              loadingDir={loadingDir}
+              filter={filter}
+              scrollRef={listScrollRef}
+              onToggle={toggleDirChain}
+              onOpen={handleOpenEntry}
+              onInsert={handleInsertRef}
+            />
+          )}
+        </div>
       </div>
-    </div>
+    </>
   );
 }

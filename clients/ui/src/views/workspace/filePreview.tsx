@@ -36,10 +36,18 @@ export function FilePreviewPane(props: {
   gitPath?: string;
   gitStaged?: boolean;
   canStepBack?: boolean;
+  active?: boolean;
   onBack: () => void;
   onRefresh: () => void;
 }) {
-  const { file, sessionId, highlightLine: targetLine, highlightEndLine, gitStatus } = props;
+  const {
+    file,
+    sessionId,
+    highlightLine: targetLine,
+    highlightEndLine,
+    gitStatus,
+    active = true,
+  } = props;
   const ext = fileExt(file.path);
   const isHtml = (ext === "html" || ext === "htm") && !file.binary;
   const isMarkdown = (ext === "md" || ext === "markdown" || ext === "mdx") && !file.binary;
@@ -82,6 +90,7 @@ export function FilePreviewPane(props: {
   }, []);
 
   useEffect(() => {
+    if (!active) return;
     return registerBackHandler(() => {
       if (searchOpen) {
         closeSearch();
@@ -94,10 +103,10 @@ export function FilePreviewPane(props: {
       onBackRef.current();
       return true;
     });
-  }, [fullscreen, searchOpen, closeSearch]);
+  }, [active, fullscreen, searchOpen, closeSearch]);
 
   useEffect(() => {
-    if (!fullscreen) return;
+    if (!fullscreen || !active) return;
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && !e.shiftKey && !e.altKey) {
         if (
@@ -124,7 +133,7 @@ export function FilePreviewPane(props: {
       offEscape();
       window.removeEventListener("keydown", onKey);
     };
-  }, [fullscreen, searchOpen, file.binary, closeSearch]);
+  }, [fullscreen, active, searchOpen, file.binary, closeSearch]);
 
   const pdfUrl = usePreviewUrl(isPdf && !inlinePdf ? file.data_base64 : null, "application/pdf");
   const svgBlobUrl = usePreviewUrl(hasSvgInline ? file.content : null, "image/svg+xml");

@@ -99,8 +99,9 @@ function ActiveChatView(props: {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
-  // 仅在搜索栏展开时订阅时间线条目，避免流式输出期间每帧触发整个对话外壳（TopBar/Composer/Collaboration）重渲染。
+  // 仅在搜索栏展开时订阅时间线条目，并用 useDeferredValue 延后流式重扫，避免每帧阻塞主线程。
   const searchEntries = useMesh((s) => (searchOpen ? s.timelines[session.id]?.entries : undefined));
+  const deferredEntries = useDeferredValue(searchEntries);
   const deferredQuery = useDeferredValue(searchQuery);
   const prevMatchRef = useRef<{ keys: string[]; set: ReadonlySet<string> }>({
     keys: [],
@@ -109,7 +110,7 @@ function ActiveChatView(props: {
 
   const { matchedKeys, matchedSet } = useMemo(() => {
     const nextKeys =
-      searchOpen && searchEntries ? findMatchingEntryKeys(searchEntries, deferredQuery) : [];
+      searchOpen && deferredEntries ? findMatchingEntryKeys(deferredEntries, deferredQuery) : [];
     const prev = prevMatchRef.current;
     if (
       prev.keys.length === nextKeys.length &&
@@ -120,7 +121,7 @@ function ActiveChatView(props: {
     const nextSet = nextKeys.length > 0 ? new Set(nextKeys) : EMPTY_MATCHED_SET;
     prevMatchRef.current = { keys: nextKeys, set: nextSet };
     return { matchedKeys: nextKeys, matchedSet: nextSet };
-  }, [searchOpen, searchEntries, deferredQuery]);
+  }, [searchOpen, deferredEntries, deferredQuery]);
   const safeIdx = matchedKeys.length > 0 ? Math.min(activeIdx, matchedKeys.length - 1) : 0;
   const activeMatchKey = matchedKeys[safeIdx] ?? null;
 
@@ -300,48 +301,50 @@ function ChatScroll(props: {
 
   return (
     <div
-      className={styles.scroll}
-      ref={scroll}
-      onScroll={onScroll}
+      className={styles.chatBody}
       onPointerDownCapture={read}
       onKeyDownCapture={onReadKey}
       onInputCapture={read}
     >
-      <div className={styles.column}>
-        <div className={styles.flow} ref={flow}>
-          <Flow
-            session={props.session}
-            entries={timeline.entries}
-            loaded={timeline.loaded}
-            loadError={loadError}
-            onRetryLoad={onRetryLoad}
-            loadingMore={timeline.loadingMore}
-            loadEarlierFailed={timeline.loadEarlierFailed}
-            onRetryLoadEarlier={onLoadEarlier}
-            range={range}
-            topSpacerRef={topSpacerRef}
-            bottomSpacerRef={bottomSpacerRef}
-            matchedKeys={props.matchedKeys}
-            activeMatchKey={props.activeMatchKey}
-            active={pageActive}
-          />
-          {!props.session.parent_id ? <Collaboration session={props.session} /> : null}
-        </div>
-        <div className={styles.dock} ref={dock}>
-          <div className={styles.dockIn}>
-            {away ? (
-              <button
-                type="button"
-                className={fresh ? `${styles.jump} ${styles.jumpNew}` : styles.jump}
-                aria-label={fresh ? "查看新消息" : "回到底部"}
-                onClick={jump}
-              >
-                <Icon name="down" size={14} />
-                {fresh ? "新消息" : null}
-              </button>
-            ) : null}
-            <Composer session={props.session} onSent={followIfSticky} />
+      <div className={styles.scrollArea}>
+        <div className={styles.scroll} ref={scroll} onScroll={onScroll}>
+          <div className={styles.column}>
+            <div className={styles.flow} ref={flow}>
+              <Flow
+                session={props.session}
+                entries={timeline.entries}
+                loaded={timeline.loaded}
+                loadError={loadError}
+                onRetryLoad={onRetryLoad}
+                loadingMore={timeline.loadingMore}
+                loadEarlierFailed={timeline.loadEarlierFailed}
+                onRetryLoadEarlier={onLoadEarlier}
+                range={range}
+                topSpacerRef={topSpacerRef}
+                bottomSpacerRef={bottomSpacerRef}
+                matchedKeys={props.matchedKeys}
+                activeMatchKey={props.activeMatchKey}
+                active={pageActive}
+              />
+              {!props.session.parent_id ? <Collaboration session={props.session} /> : null}
+            </div>
           </div>
+        </div>
+      </div>
+      <div className={styles.dock} ref={dock}>
+        <div className={styles.dockIn}>
+          {away ? (
+            <button
+              type="button"
+              className={fresh ? `${styles.jump} ${styles.jumpNew}` : styles.jump}
+              aria-label={fresh ? "查看新消息" : "回到底部"}
+              onClick={jump}
+            >
+              <Icon name="down" size={14} />
+              {fresh ? "新消息" : null}
+            </button>
+          ) : null}
+          <Composer session={props.session} onSent={followIfSticky} />
         </div>
       </div>
     </div>

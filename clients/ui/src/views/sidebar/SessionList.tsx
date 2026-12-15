@@ -1,16 +1,18 @@
 // 侧栏会话列表：仅按顶层主会话组织，搜索归并协作记录到原主会话，归档前整体确认活跃工作。
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, StatusDot } from "../../components/controls";
 import { archive, openNewChat, pin, selectSession } from "../../state/actions";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { baseName, titleOf, VENDOR_NAME } from "../../state/format";
+import { sessionById, sessionGroups } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { useConfirmAction } from "../hooks";
 import { ArchiveConfirmDialog, buildArchivePlan, type ArchivePlan } from "./archiveConfirm";
 import { SessionRow } from "./SessionRow";
+import { SidebarVirtualList } from "./SidebarVirtualList";
 import styles from "./Sidebar.module.css";
 
 const PREVIEW = 3;
@@ -90,7 +92,14 @@ function searchMainSessions(sessions: Session[], q: string): { session: Session;
   return hits;
 }
 
-export function SessionList(props: { query: string; filter?: SessionViewFilter; narrow: boolean }) {
+export function SessionList(props: {
+  query: string;
+  filter?: SessionViewFilter;
+  narrow: boolean;
+  scrollRef?: RefObject<HTMLDivElement | null>;
+}) {
+  const fallbackScrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = props.scrollRef ?? fallbackScrollRef;
   const filter = props.filter ?? "project";
   const hubId = useMesh((s) => s.hubId);
   const online = useMesh((s) => s.connection.state === "connected");
@@ -123,20 +132,11 @@ export function SessionList(props: { query: string; filter?: SessionViewFilter; 
     disarm();
   }, [hubId, disarm]);
 
-  const { waitingCollabParents, busyCollabParents } = useMemo(() => {
-    const waiting = new Set<string>();
-    const busy = new Set<string>();
-    for (const s of sessions) {
-      if (!s.parent_id || s.archived) continue;
-      if (s.status === "waiting_approval") {
-        waiting.add(s.parent_id);
-        busy.add(s.parent_id);
-      } else if (s.status === "running") {
-        busy.add(s.parent_id);
-      }
-    }
-    return { waitingCollabParents: waiting, busyCollabParents: busy };
-  }, [sessions]);
+  const {
+    top,
+    waitingParents: waitingCollabParents,
+    busyParents: busyCollabParents,
+  } = sessionGroups(sessions);
 
   const archiveIds = (ids: string[]) => void Promise.allSettled(ids.map((id) => archive(id, true)));
 
@@ -170,15 +170,17 @@ export function SessionList(props: { query: string; filter?: SessionViewFilter; 
   }, []);
 
   const handlePin = useCallback((sessionId: string) => {
-    const target = useMesh.getState().sessions.find((item) => item.id === sessionId);
-    if (!target || useMesh.getState().connection.state !== "connected") return;
+    const state = useMesh.getState();
+    const target = sessionById(state.sessions, sessionId);
+    if (!target || state.connection.state !== "connected") return;
     void pin(sessionId, target.pinned_at === null);
   }, []);
 
   const handleArchive = useCallback(
     (sessionId: string) => {
-      const target = useMesh.getState().sessions.find((item) => item.id === sessionId);
-      if (!target || useMesh.getState().connection.state !== "connected") return;
+      const state = useMesh.getState();
+      const target = sessionById(state.sessions, sessionId);
+      if (!target || state.connection.state !== "connected") return;
       if (target.archived) void archive(sessionId, false);
       else void requestArchive([target], titleOf(target));
     },
@@ -202,14 +204,16 @@ export function SessionList(props: { query: string; filter?: SessionViewFilter; 
     />
   );
 
-  const { top, pins, groups } = useMemo(() => {
-    const nextTop = sessions.filter((s) => !s.parent_id && !s.archived);
-    const nextPins = nextTop
-      .filter((s) => s.pinned_at !== null)
-      .sort((a, b) => (b.pinned_at ?? 0) - (a.pinned_at ?? 0));
-    const nextGroups = groupByDir(nextTop.filter((s) => s.pinned_at === null));
-    return { top: nextTop, pins: nextPins, groups: nextGroups };
-  }, [sessions]);
+  const { pins, groups } = useMemo(() => {
+    const nextPins: Session[] = [];
+    const rest: Session[] = [];
+    for (const s of top) {
+      if (s.pinned_at !== null) nextPins.push(s);
+      else rest.push(s);
+    }
+    nextPins.sort((a, b) => (b.pinned_at ?? 0) - (a.pinned_at ?? 0));
+    return { pins: nextPins, groups: groupByDir(rest) };
+  }, [top]);
 
   const modal = pendingArchive ? (
     <ArchiveConfirmDialog
@@ -220,13 +224,37 @@ export function SessionList(props: { query: string; filter?: SessionViewFilter; 
   ) : null;
 
   const q = props.query.trim().toLowerCase();
+  const hits = useMemo(() => (q ? searchMainSessions(sessions, q) : []), [q, sessions]);
+  const needsHuman = useCallback(
+    (s: Session) => s.status === "waiting_approval" || waitingCollabParents.has(s.id),
+    [waitingCollabParents],
+  );
+  const activeSessions = useMemo(() => {
+    if (q || filter !== "active") return [];
+    return top
+      .filter((s) => isActiveTopSession(s, busyCollabParents))
+      .sort((a, b) => {
+        const rank = (s: Session) =>
+          needsHuman(s) ? 0 : s.status === "running" || busyCollabParents.has(s.id) ? 1 : 2;
+        return rank(a) - rank(b) || b.updated_at - a.updated_at;
+      });
+  }, [q, filter, top, busyCollabParents, needsHuman]);
+  const recentRest = useMemo(() => {
+    if (q || filter !== "recent") return [];
+    return top.filter((s) => s.pinned_at === null).sort((a, b) => b.updated_at - a.updated_at);
+  }, [q, filter, top]);
+
   if (q) {
-    const hits = searchMainSessions(sessions, q);
     return (
       <>
         <div className={styles.sec}>搜索结果</div>
         {hits.length ? (
-          hits.map((h) => row(h.session, h.note))
+          <SidebarVirtualList
+            items={hits}
+            rowHeight={46}
+            scrollRef={scrollRef}
+            renderItem={(h) => row(h.session, h.note)}
+          />
         ) : (
           <div className={styles.empty}>没有匹配的会话</div>
         )}
@@ -244,22 +272,17 @@ export function SessionList(props: { query: string; filter?: SessionViewFilter; 
     );
   }
 
-  const needsHuman = (s: Session) =>
-    s.status === "waiting_approval" || waitingCollabParents.has(s.id);
-
   if (filter === "active") {
-    const activeSessions = top
-      .filter((s) => isActiveTopSession(s, busyCollabParents))
-      .sort((a, b) => {
-        const rank = (s: Session) =>
-          needsHuman(s) ? 0 : s.status === "running" || busyCollabParents.has(s.id) ? 1 : 2;
-        return rank(a) - rank(b) || b.updated_at - a.updated_at;
-      });
     return (
       <>
         <div className={styles.sec}>活跃会话</div>
         {activeSessions.length ? (
-          activeSessions.map((s) => row(s, s.cwd ? baseName(s.cwd) : "无项目"))
+          <SidebarVirtualList
+            items={activeSessions}
+            rowHeight={46}
+            scrollRef={scrollRef}
+            renderItem={(s) => row(s, s.cwd ? baseName(s.cwd) : "无项目")}
+          />
         ) : (
           <div className={styles.empty}>当前没有进行中或未读会话</div>
         )}
@@ -269,15 +292,17 @@ export function SessionList(props: { query: string; filter?: SessionViewFilter; 
   }
 
   if (filter === "recent") {
-    const recentRest = top
-      .filter((s) => s.pinned_at === null)
-      .sort((a, b) => b.updated_at - a.updated_at);
     return (
       <>
         {pins.length ? <div className={styles.sec}>置顶</div> : null}
         {pins.map((s) => row(s, s.cwd ? baseName(s.cwd) : undefined))}
         {recentRest.length ? <div className={styles.sec}>最近活跃</div> : null}
-        {recentRest.map((s) => row(s, s.cwd ? baseName(s.cwd) : undefined))}
+        <SidebarVirtualList
+          items={recentRest}
+          rowHeight={46}
+          scrollRef={scrollRef}
+          renderItem={(s) => row(s, s.cwd ? baseName(s.cwd) : undefined)}
+        />
         {modal}
       </>
     );

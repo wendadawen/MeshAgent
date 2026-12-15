@@ -274,15 +274,27 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
         (c_det.title.as_str(), c_det.model.as_str()),
         ("原分析子", "mock-fast")
     );
-    let (_, _, older) = get_detail(
+    let before = parent_evs.last().ok_or("父会话缺少首页事件")?.seq;
+    let older = rpc(
         &pool,
         hub,
-        &parent_id,
-        parent_evs.last().map(|e| e.seq),
-        Some(10),
+        Command::GetSessionHistory {
+            session_id: parent_id.clone(),
+            before_seq: before,
+            limit: Some(10),
+        },
     )
     .await?;
-    assert!(older.is_empty(), "向前翻页不应携带 collab");
+    assert!(
+        matches!(older,Reply::SessionHistoryPage{events,..} if events.iter().all(|e| e.seq<before)),
+        "向前翻页应只携带游标前的历史，不应携带 collab"
+    );
+    let (_, _, legacy_older_collab) =
+        get_detail(&pool, hub, &parent_id, Some(before), Some(10)).await?;
+    assert!(
+        legacy_older_collab.is_empty(),
+        "兼容旧版 GetSession(before_seq) 翻页也不应携带 collab"
+    );
     let (_, _, child_view) = get_detail(&pool, hub, &child_detach, None, Some(20)).await?;
     assert!(child_view.is_empty(), "子会话不应携带 collab");
 

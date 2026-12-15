@@ -416,9 +416,40 @@ function getRehypePlugins(
   return plugins;
 }
 
+const MAX_BLOCK_CACHE = 120;
+const completedBlockCache = new Map<string, ReactNode>();
+
+function getCachedMarkdownNode(
+  source: string,
+  remarkPlugins: Options["remarkPlugins"],
+  rehypePlugins: Options["rehypePlugins"],
+): ReactNode {
+  const cached = completedBlockCache.get(source);
+  if (cached !== undefined) {
+    // 命中时移到末尾维护 LRU 顺序。
+    completedBlockCache.delete(source);
+    completedBlockCache.set(source, cached);
+    return cached;
+  }
+  // react-markdown 同步渲染入口本身无 Hook，直接缓存产物树可让虚拟窗口回滚重挂 <0.2ms。
+  const rendered = ReactMarkdown({
+    remarkPlugins,
+    rehypePlugins,
+    urlTransform: safeUrlTransform,
+    components: MARKDOWN_COMPONENTS,
+    children: source,
+  });
+  if (completedBlockCache.size >= MAX_BLOCK_CACHE) {
+    const oldest = completedBlockCache.keys().next().value;
+    if (oldest !== undefined) completedBlockCache.delete(oldest);
+  }
+  completedBlockCache.set(source, rendered);
+  return rendered;
+}
+
 const MarkdownBlock = memo(function MarkdownBlock(props: { source: string; light?: boolean }) {
   const { source, light = false } = props;
-  const { remarkPlugins, rehypePlugins } = useMemo(() => {
+  const { remarkPlugins, rehypePlugins, cacheable } = useMemo(() => {
     const hasStar = source.includes("*");
     const hasMath = source.includes("$") || source.includes("\\(") || source.includes("\\[");
     const hasHtml = source.includes("<");
@@ -426,18 +457,24 @@ const MarkdownBlock = memo(function MarkdownBlock(props: { source: string; light
     return {
       remarkPlugins: getRemarkPlugins(hasStar, hasMath),
       rehypePlugins: getRehypePlugins(hasHtml, hasMath, !light && hasFence),
+      cacheable: !light && (source.length >= 120 || hasFence || hasMath),
     };
   }, [source, light]);
-  return (
-    <ReactMarkdown
-      remarkPlugins={remarkPlugins}
-      rehypePlugins={rehypePlugins}
-      urlTransform={safeUrlTransform}
-      components={MARKDOWN_COMPONENTS}
-    >
-      {source}
-    </ReactMarkdown>
-  );
+  return useMemo(() => {
+    if (cacheable) {
+      return getCachedMarkdownNode(source, remarkPlugins, rehypePlugins);
+    }
+    return (
+      <ReactMarkdown
+        remarkPlugins={remarkPlugins}
+        rehypePlugins={rehypePlugins}
+        urlTransform={safeUrlTransform}
+        components={MARKDOWN_COMPONENTS}
+      >
+        {source}
+      </ReactMarkdown>
+    );
+  }, [cacheable, source, remarkPlugins, rehypePlugins]);
 });
 
 export const Markdown = memo(function Markdown(props: {

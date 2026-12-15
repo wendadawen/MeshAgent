@@ -96,6 +96,10 @@ pub trait Store: Send + Sync {
             .await
     }
     async fn get_session(&self, session_id: &str) -> Result<Option<Session>, StoreError>;
+    /// 翻页仅校验会话是否存在，无需构造完整会话快照。
+    async fn session_exists(&self, session_id: &str) -> Result<bool, StoreError> {
+        Ok(self.get_session(session_id).await?.is_some())
+    }
     async fn list_sessions(
         &self,
         include_archived: bool,
@@ -177,6 +181,25 @@ pub trait Store: Send + Sync {
         before_seq: Option<u64>,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError>;
+    /// 倒序查询事件头（不读正文或附件），仅用于握手筛选候选水位。
+    async fn recent_event_headers(
+        &self,
+        through: u64,
+        limit: u32,
+    ) -> Result<Vec<(u64, Option<String>, String)>, StoreError>;
+    /// 历史候选页；内部可能仍含外置附件引用，必须经 finish_history_page 后才能下发。
+    async fn history_candidates(
+        &self,
+        session_id: &str,
+        before_seq: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError>;
+    /// 按恢复后的大小裁掉过旧事件，再装载剩余附件。布尔值表示页首被裁掉。
+    async fn finish_history_page(
+        &self,
+        events: Vec<EventEnvelope>,
+        budget: usize,
+    ) -> Result<(Vec<EventEnvelope>, bool), StoreError>;
     /// 按游标向前分页查询单个会话的历史事件流（`before_seq = None` 取最新，返回升序结果）。
     async fn list_session_events_before(
         &self,
@@ -207,6 +230,8 @@ pub trait Store: Send + Sync {
     async fn list_session_telemetry_events(
         &self,
         session_id: &str,
+        after_seq: u64,
+        through_seq: u64,
     ) -> Result<Vec<EventEnvelope>, StoreError>;
     /// 已配对 Link 与凭证管理。
     async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError>;

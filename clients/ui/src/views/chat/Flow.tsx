@@ -117,6 +117,7 @@ export const Flow = memo(function Flow(props: {
               searching={isMatch}
               wakeOpen={openWakes.has(entry.key)}
               onToggleWake={toggleWake}
+              active={props.active}
             />
           </div>
         );
@@ -137,6 +138,7 @@ const EntryView = memo(function EntryView(props: {
   searching: boolean;
   wakeOpen: boolean;
   onToggleWake: (key: string) => void;
+  active?: boolean;
 }) {
   const { entry } = props;
   switch (entry.kind) {
@@ -159,6 +161,7 @@ const EntryView = memo(function EntryView(props: {
           turn={entry}
           isLast={props.isLast}
           searching={props.searching}
+          active={props.active}
         />
       );
     case "note":

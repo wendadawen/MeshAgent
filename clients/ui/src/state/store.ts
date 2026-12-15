@@ -18,7 +18,13 @@ import {
 import type { HubDraftCache, NewChatDraft } from "./drafts";
 import { titleOf } from "./format";
 import { EMPTY_MODEL_PREFS } from "./modelPrefs";
-import { foldEvents } from "./timeline";
+import {
+  applyTimelineBatch,
+  forgetTimelines,
+  pruneTimelines,
+  resumeTimeline,
+  touchTimeline,
+} from "./timelineCache";
 import { SessionBatch } from "./sessionIndex";
 import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
 import type {
@@ -331,6 +337,31 @@ export function isViewingSession(
   return true;
 }
 
+/** 窄屏列表返回、通知跳转和宿主恢复都可能绕过 selectSession。 */
+export function resumeVisibleTimeline() {
+  const s = useMesh.getState();
+  const id = s.activeId;
+  if (!id || !isViewingSession(s, id)) return;
+  const tl = s.timelines[id];
+  if (!tl) return;
+  touchTimeline(id);
+  const next = resumeTimeline(id, tl);
+  const timelines = pruneTimelines(next === tl ? s.timelines : { ...s.timelines, [id]: next }, id);
+  if (timelines !== s.timelines) useMesh.setState({ timelines });
+}
+
+useMesh.subscribe((s, prev) => {
+  if (s.hubId !== prev.hubId) forgetTimelines();
+  else if (s.timelines !== prev.timelines) forgetTimelines(s.timelines);
+  if (
+    s.activeId !== prev.activeId ||
+    s.narrowView !== prev.narrowView ||
+    s.mode !== prev.mode ||
+    s.notificationTarget !== prev.notificationTarget
+  )
+    resumeVisibleTimeline();
+});
+
 function buildAlertTarget(
   hubId: string | null,
   sessionId: string,
@@ -493,11 +524,12 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
     for (const [id, events] of bySession) {
       const tl = timelines[id];
       if (!tl) continue;
-      const next = foldEvents(events, tl);
+      const next = applyTimelineBatch(id, tl, events, isViewingSession(s, id));
       if (next === tl) continue;
       if (timelines === s.timelines) timelines = { ...timelines };
       timelines[id] = next;
     }
+    if (bySession.size) timelines = pruneTimelines(timelines, s.activeId);
     const sessions = batchSessions.finish();
     if (
       sessions === s.sessions &&

@@ -72,6 +72,33 @@
   text-align: center;
 }
 
+.chatBody {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.scrollArea {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.scrollArea::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 28px;
+  background: linear-gradient(to bottom, transparent, var(--color-bg));
+  pointer-events: none;
+}
+
 .scroll {
   flex: 1;
   min-height: 0;
@@ -95,22 +122,15 @@
   width: 100%;
   max-width: var(--read-w);
   margin: 0 auto;
-  padding: 20px 28px 8px;
+  padding: 20px 28px 16px;
 }
 
 .dock {
-  position: sticky;
-  bottom: 0;
+  position: relative;
   z-index: var(--z-dock);
+  flex: none;
   padding: 0 20px 14px;
-}
-
-.dock::before {
-  content: "";
-  position: absolute;
-  inset: -28px 0 0;
-  background: linear-gradient(to bottom, transparent, var(--color-bg) 28px);
-  pointer-events: none;
+  background: var(--color-bg);
 }
 
 .dockIn {

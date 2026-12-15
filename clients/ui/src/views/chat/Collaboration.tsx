@@ -39,6 +39,8 @@ const STATE_VIEW: Record<
   interrupted: ["已中断", "warn"],
 };
 
+const EMPTY_OPEN_TURNS: Readonly<Record<string, boolean>> = {};
+
 export const Collaboration = memo(function Collaboration({ session }: { session: Session }) {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
@@ -47,7 +49,9 @@ export const Collaboration = memo(function Collaboration({ session }: { session:
   const [open, setOpen] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [openChild, setOpenChild] = useState<Record<string, boolean>>({});
-  const [openTurn, setOpenTurn] = useState<Record<string, boolean>>({});
+  const [openTurnsByChild, setOpenTurnsByChild] = useState<Record<string, Record<string, boolean>>>(
+    {},
+  );
   const [busyStop, setBusyStop] = useState(false);
   const [stoppingChild, setStoppingChild] = useState<Record<string, boolean>>({});
   const busyStopRef = useRef(false);
@@ -77,8 +81,14 @@ export const Collaboration = memo(function Collaboration({ session }: { session:
     setOpenChild((m) => ({ ...m, [childId]: !m[childId] }));
   }, []);
 
-  const handleToggleTurn = useCallback((turnKey: string) => {
-    setOpenTurn((m) => ({ ...m, [turnKey]: !m[turnKey] }));
+  const handleToggleTurn = useCallback((childId: string, turnId: string) => {
+    setOpenTurnsByChild((prev) => {
+      const childMap = prev[childId];
+      return {
+        ...prev,
+        [childId]: { ...childMap, [turnId]: !childMap?.[turnId] },
+      };
+    });
   }, []);
 
   const handleStopChild = useCallback((childId: string) => {
@@ -131,7 +141,7 @@ export const Collaboration = memo(function Collaboration({ session }: { session:
           parent={session}
           child={child}
           open={Boolean(openChild[child.child_id])}
-          openTurn={openTurn}
+          openTurns={openTurnsByChild[child.child_id] ?? EMPTY_OPEN_TURNS}
           connected={connected}
           stopping={Boolean(stoppingChild[child.child_id])}
           onToggleChild={handleToggleChild}
@@ -228,11 +238,11 @@ const ChildRow = memo(function ChildRow(props: {
   parent: Session;
   child: CollabChild;
   open: boolean;
-  openTurn: Record<string, boolean>;
+  openTurns: Readonly<Record<string, boolean>>;
   connected: boolean;
   stopping: boolean;
   onToggleChild: (childId: string) => void;
-  onToggleTurn: (turnKey: string) => void;
+  onToggleTurn: (childId: string, turnId: string) => void;
   onStopChild: (childId: string) => void;
 }) {
   const { child, parent } = props;
@@ -286,23 +296,19 @@ const ChildRow = memo(function ChildRow(props: {
           <div className={styles.emptyNote}>暂无分轮记录</div>
         ) : (
           <ul className={styles.rounds} aria-label={`${child.title || "协作"}轮次列表`}>
-            {child.turns.map((turn) => {
-              const uiKey = `${child.child_id}:${turn.turn_id}`;
-              return (
-                <TurnRow
-                  key={turn.turn_id}
-                  uiKey={uiKey}
-                  hubId={props.hubId}
-                  parentId={parent.id}
-                  child={child}
-                  turn={turn}
-                  open={Boolean(props.openTurn[uiKey])}
-                  connected={props.connected}
-                  snapshot={child.archived || parent.archived}
-                  onToggleTurn={props.onToggleTurn}
-                />
-              );
-            })}
+            {child.turns.map((turn) => (
+              <TurnRow
+                key={turn.turn_id}
+                hubId={props.hubId}
+                parentId={parent.id}
+                child={child}
+                turn={turn}
+                open={Boolean(props.openTurns[turn.turn_id])}
+                connected={props.connected}
+                snapshot={child.archived || parent.archived}
+                onToggleTurn={props.onToggleTurn}
+              />
+            ))}
           </ul>
         )
       ) : null}
@@ -311,7 +317,6 @@ const ChildRow = memo(function ChildRow(props: {
 });
 
 const TurnRow = memo(function TurnRow(props: {
-  uiKey: string;
   hubId: string | null;
   parentId: string;
   child: CollabChild;
@@ -319,9 +324,9 @@ const TurnRow = memo(function TurnRow(props: {
   open: boolean;
   connected: boolean;
   snapshot: boolean;
-  onToggleTurn: (turnKey: string) => void;
+  onToggleTurn: (childId: string, turnId: string) => void;
 }) {
-  const { uiKey, hubId, parentId, child, turn } = props;
+  const { hubId, parentId, child, turn } = props;
   const key = hubId ? collabTurnKey(hubId, parentId, child.child_id, turn.turn_id) : null;
   const state = useMesh((s) => (key ? s.collabTurnEvents[key] : undefined));
   const [statusText, statusCls] = STATE_VIEW[turn.status];
@@ -359,7 +364,7 @@ const TurnRow = memo(function TurnRow(props: {
         type="button"
         className={styles.turnToggle}
         aria-expanded={props.open}
-        onClick={() => props.onToggleTurn(uiKey)}
+        onClick={() => props.onToggleTurn(child.child_id, turn.turn_id)}
       >
         <span className={styles.chev}>
           <Icon name={props.open ? "chevD" : "chevR"} size={11} />

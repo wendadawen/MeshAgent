@@ -17,11 +17,12 @@ mod codec;
 mod collab;
 mod legacy;
 mod links;
+mod pages;
 mod queries;
+use pages::ReadOrder;
 
 use codec::{
-    EventRow, SESSION_COLS, SessionRow, as_i64, as_u64, decode_envelopes, decode_session_rows,
-    like_pattern, query_err,
+    SESSION_COLS, SessionRow, as_i64, as_u64, decode_session_rows, like_pattern, query_err,
 };
 
 /// 基于 SQLite 的存储实现。
@@ -31,91 +32,6 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-    /// 退役事件在 LIMIT 前排除；可选按 `event_types` 白名单精确过滤。未知或损坏行按原始序号推进游标并补足页长，防止同步误判到底。
-    async fn event_page(
-        &self,
-        session_id: Option<&str>,
-        mut start: i64,
-        mut end: i64,
-        backwards: bool,
-        event_types: Option<&[&str]>,
-        limit: u32,
-    ) -> Result<Vec<EventEnvelope>, StoreError> {
-        if limit == 0 || event_types.is_some_and(<[&str]>::is_empty) {
-            return Ok(Vec::new());
-        }
-        let scope = if session_id.is_some() {
-            "AND session_id = ?"
-        } else {
-            ""
-        };
-        let type_filter = match event_types {
-            Some(types) => {
-                let placeholders = vec!["?"; types.len()].join(", ");
-                format!("AND event_type IN ({placeholders})")
-            }
-            None => "AND event_type NOT IN ('session_cleared', 'native_agents_updated', 'child_archive_failed')".to_owned(),
-        };
-        let order = if backwards { "DESC" } else { "ASC" };
-        let sql = format!(
-            "SELECT seq, ts, session_id, payload_json FROM events \
-             WHERE seq BETWEEN ? AND ? {scope} {type_filter} \
-             ORDER BY seq {order} LIMIT ?"
-        );
-        let mut page = Vec::new();
-        while start <= end && page.len() < limit as usize {
-            let remaining = limit as usize - page.len();
-            let mut query = sqlx::query_as::<_, EventRow>(&sql).bind(start).bind(end);
-            if let Some(id) = session_id {
-                query = query.bind(id);
-            }
-            if let Some(types) = event_types {
-                for ty in types {
-                    query = query.bind(*ty);
-                }
-            }
-            let rows = query
-                .bind(remaining as i64)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(query_err)?;
-            let last = rows.last().map(|row| row.seq);
-            let exhausted = rows.len() < remaining;
-            page.extend(decode_envelopes(rows, self.attachments_dir.as_deref())?);
-            if exhausted {
-                break;
-            }
-            match last {
-                Some(seq) if backwards => end = seq - 1,
-                Some(seq) if seq < end => start = seq + 1,
-                _ => break,
-            }
-        }
-        Ok(page)
-    }
-
-    async fn session_events_range(
-        &self,
-        session_id: &str,
-        start_seq: Option<u64>,
-        end_seq: Option<u64>,
-        event_types: Option<&[&str]>,
-        limit: u32,
-    ) -> Result<Vec<EventEnvelope>, StoreError> {
-        if limit == 0
-            || event_types.is_some_and(<[&str]>::is_empty)
-            || start_seq
-                .zip(end_seq)
-                .is_some_and(|(start, end)| start > end)
-        {
-            return Ok(Vec::new());
-        }
-        let start = as_i64(start_seq.unwrap_or(0), "start_seq")?;
-        let end = codec::opt_i64(end_seq, "end_seq")?.unwrap_or(i64::MAX);
-        self.event_page(Some(session_id), start, end, false, event_types, limit)
-            .await
-    }
-
     /// 打开数据目录下的 `mesh.db`，核验 v4 版本或对空库原子建表，成功后开启 WAL 并收紧文件权限（`0o700`/`0o600`）。
     pub async fn open(data_dir: &Path) -> Result<Self, StoreError> {
         let db_path = data_dir.join("mesh.db");
@@ -279,6 +195,14 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn session_exists(&self, session_id: &str) -> Result<bool, StoreError> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?)")
+            .bind(session_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(query_err)
+    }
+
     async fn get_session(&self, session_id: &str) -> Result<Option<Session>, StoreError> {
         let sql = format!("SELECT {SESSION_COLS} FROM sessions WHERE id = ?");
         let row: Option<SessionRow> = sqlx::query_as(&sql)
@@ -411,7 +335,7 @@ impl Store for SqliteStore {
         let Some(start) = as_i64(since_seq, "since_seq")?.checked_add(1) else {
             return Ok(Vec::new());
         };
-        self.event_page(None, start, i64::MAX, false, None, limit)
+        self.event_page(None, start, i64::MAX, ReadOrder::Asc, None, limit)
             .await
     }
 
@@ -424,7 +348,50 @@ impl Store for SqliteStore {
             Some(cursor) => as_i64(cursor, "before_seq")? - 1,
             None => i64::MAX,
         };
-        self.event_page(None, 0, end, true, None, limit).await
+        self.event_page(None, 0, end, ReadOrder::Desc, None, limit)
+            .await
+    }
+
+    async fn recent_event_headers(
+        &self,
+        through: u64,
+        limit: u32,
+    ) -> Result<Vec<(u64, Option<String>, String)>, StoreError> {
+        queries::recent_event_headers(&self.pool, through, limit).await
+    }
+
+    async fn history_candidates(
+        &self,
+        session_id: &str,
+        before_seq: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let end = codec::opt_i64(before_seq, "before_seq")?.map_or(i64::MAX, |seq| seq - 1);
+        let mut page = self
+            .event_page(
+                Some(session_id),
+                0,
+                end,
+                ReadOrder::HistoryCandidates,
+                None,
+                limit,
+            )
+            .await?;
+        page.reverse();
+        Ok(page)
+    }
+
+    async fn finish_history_page(
+        &self,
+        events: Vec<EventEnvelope>,
+        budget: usize,
+    ) -> Result<(Vec<EventEnvelope>, bool), StoreError> {
+        let dir = self.attachments_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            attachments::finish_history(dir.as_deref(), events, budget)
+        })
+        .await
+        .map_err(|e| StoreError::Query(format!("恢复历史图片失败：{e}")))?
     }
 
     async fn list_session_events_before(
@@ -438,7 +405,7 @@ impl Store for SqliteStore {
             None => i64::MAX,
         };
         let mut page = self
-            .event_page(Some(session_id), 0, end, true, None, limit)
+            .event_page(Some(session_id), 0, end, ReadOrder::Desc, None, limit)
             .await?;
         page.reverse();
         Ok(page)
@@ -478,8 +445,10 @@ impl Store for SqliteStore {
     async fn list_session_telemetry_events(
         &self,
         session_id: &str,
+        after_seq: u64,
+        through_seq: u64,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        queries::list_session_telemetry_events(&self.pool, session_id).await
+        queries::list_session_telemetry_events(&self.pool, session_id, after_seq, through_seq).await
     }
 
     async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError> {

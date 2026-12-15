@@ -27,6 +27,7 @@ import { clearNotificationTarget } from "./notificationTarget";
 import { resolveLastChoice, usePrefs } from "./prefs";
 import { isStatusBusy } from "./selectors";
 import { ensureLoaded, loadEarlier, retryLoadSession } from "./sessionLoad";
+import { touchTimeline } from "./timelineCache";
 import { recordLocalSessionCreated, toast, upsertFreshSession, useMesh } from "./store";
 import type { Draft, QueuedMessage } from "./types";
 
@@ -95,6 +96,7 @@ export async function markSessionRead(sessionId: string) {
 }
 
 export function selectSession(sessionId: string) {
+  touchTimeline(sessionId);
   clearNotificationTarget();
   useMesh.setState((s) => ({
     ...stashCurrentNewChat(s),

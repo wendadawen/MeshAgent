@@ -5,6 +5,7 @@ import { errorText, reportError, toError, unexpected } from "./errors";
 import { currentHubEpoch, invoke, isHubEpoch } from "./rpc";
 import { isStatusBusy } from "./selectors";
 import { useMesh } from "./store";
+import { cacheCollabPage } from "./timeline";
 
 export interface CollabTurnEventsState {
   events: EventEnvelope[];
@@ -436,16 +437,20 @@ export async function loadCollabTurnEvents(
     useMesh.setState((s) => {
       const cur = s.collabTurnEvents[key];
       if (cur?.reqId !== reqId) return s;
-      const bySeq = new Map<number, EventEnvelope>();
-      for (const e of options.more ? cur.events : []) bySeq.set(e.seq, e);
-      for (const e of owned) bySeq.set(e.seq, e);
-      const events = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+      const previous = options.more ? cur.events : EMPTY_TURN_EVENTS;
+      const cursor = previous.at(-1)?.seq ?? 0;
+      // Hub 按序返回增量；仅在新页自身乱序时做局部排序。重复游标不重放。
+      if (owned.some((e, i) => i > 0 && e.seq < owned[i - 1]!.seq))
+        owned.sort((a, b) => a.seq - b.seq);
+      const extra = owned.filter((e, i) => e.seq > cursor && e.seq !== owned[i - 1]?.seq);
+      const events = extra.length ? previous.concat(extra) : previous;
+      if (extra.length) cacheCollabPage(events, previous, extra);
       return {
         collabTurnEvents: {
           ...s.collabTurnEvents,
           [key]: {
             events,
-            hasMore: reply.has_more,
+            hasMore: reply.has_more && extra.length > 0,
             loading: false,
             loaded: !cur.stale,
             error: null,

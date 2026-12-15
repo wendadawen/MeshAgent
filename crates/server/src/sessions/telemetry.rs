@@ -162,17 +162,15 @@ pub(super) async fn on_context(
     live.persist_snapshot(engine, rev, &session, event).await
 }
 
-/// 累计实际观测与明确的边界事件。
-pub(super) fn build_session_stats(events: &[EventEnvelope], page_last_seq: u64) -> SessionStats {
-    let mut stats = SessionStats {
-        as_of_seq: page_last_seq,
-        ..SessionStats::default()
-    };
-    let mut peak = 0;
-    let mut compactions: u32 = 0;
-
+/// 累计实际观测与明确的边界事件。重叠的首页、回放和重复调用均按严格递增的序号去重。
+pub(super) fn extend_session_stats(stats: &mut SessionStats, events: &[EventEnvelope]) {
+    let mut peak = stats.context_peak.unwrap_or_default();
+    let mut compactions = stats.context_compactions.unwrap_or_default();
     for env in events {
-        stats.as_of_seq = stats.as_of_seq.max(env.seq);
+        if env.seq <= stats.as_of_seq {
+            continue;
+        }
+        stats.as_of_seq = env.seq;
         let (used, limit, measured, reset) = match &env.event {
             Event::TurnFinished { usage, .. } => {
                 stats.turn_count = stats.turn_count.saturating_add(1);
@@ -212,6 +210,13 @@ pub(super) fn build_session_stats(events: &[EventEnvelope], page_last_seq: u64) 
 
     stats.context_peak = Some(peak);
     stats.context_compactions = Some(compactions);
+}
+
+#[cfg(test)]
+fn build_session_stats(events: &[EventEnvelope], page_last_seq: u64) -> SessionStats {
+    let mut stats = SessionStats::default();
+    extend_session_stats(&mut stats, events);
+    stats.as_of_seq = stats.as_of_seq.max(page_last_seq);
     stats
 }
 

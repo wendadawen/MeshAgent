@@ -54,14 +54,20 @@ export function assistantReplyText(text: string, streaming: boolean): string {
 /** 只缓存已越过控制前缀的块；回滚和翻页合并会换块，自动重新解析。 */
 const visibleBodies = new WeakSet<Part>();
 
-/** 每块只复制一次 parts；普通正文一旦可见，后续只扫描本次增量。 */
-export function appendStream(parts: Part[], kind: "text" | "think", text: string, seq: number) {
+/** 连续增量复用本批私有的 parts；普通正文一旦可见，后续只扫描本次增量。 */
+export function appendStream(
+  parts: Part[],
+  kind: "text" | "think",
+  text: string,
+  seq: number,
+  owned?: Part[],
+) {
   const last = parts.at(-1);
   const previous = last?.kind === kind ? last : undefined;
   const raw = previous?.text ?? "";
   const combined = raw + text;
   const part: Part = { kind, id: previous?.id ?? `${kind}${seq}`, text: combined };
-  const next = parts.slice();
+  const next = parts === owned ? parts : parts.slice();
   if (previous) next[next.length - 1] = part;
   else next.push(part);
   let visibleDelta = text;

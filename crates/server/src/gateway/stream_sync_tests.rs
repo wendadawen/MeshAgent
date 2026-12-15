@@ -97,7 +97,9 @@ async fn child_session_heavy_body_events_are_skipped_while_control_and_top_level
 
     let s = &state.store;
     let vis = s.append_event(Some(&parent.id), delta("ok")).await.unwrap();
-    let _ = s.append_event(Some(&child.id), delta("h")).await.unwrap();
+    // 隐藏子会话正文跨越多个头部扫描页，不能推进 Link 的可见水位。
+    let hidden = vec![delta(&"h".repeat(4096)); VISIBLE_SEQ_SCAN_PAGE as usize + 3];
+    s.save_session_events(&child, hidden).await.unwrap();
     let big = delta(&"x".repeat(512));
     let huge = s.append_event(Some(&parent.id), big).await.unwrap();
     let got = visible_latest_seq_with_budget(&state, &mut cache, huge.seq, 256)

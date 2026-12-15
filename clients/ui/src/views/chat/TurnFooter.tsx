@@ -42,15 +42,19 @@ export const TurnFooter = memo(function TurnFooter(props: {
   sessionProvider?: ProviderKind;
   turn: TurnEntry;
   isLast: boolean;
+  active?: boolean;
 }) {
   const { turn } = props;
   const live = turn.state === "live";
-  // 完成超 1 小时的历史回合无需每 20s 轮询刷新；进行中每秒刷新，近 1 小时内每 20s 刷新相对时间。
-  const tickMs = live
-    ? 1000
-    : turn.finishedAt !== null && Date.now() - turn.finishedAt < 3_600_000
-      ? 20_000
-      : null;
+  // 完成超 1 小时的历史回合无需每 20s 轮询刷新；离屏/不可见时冻结时钟。
+  const tickMs =
+    props.active === false
+      ? null
+      : live
+        ? 1000
+        : turn.finishedAt !== null && Date.now() - turn.finishedAt < 3_600_000
+          ? 20_000
+          : null;
   const now = useNow(tickMs);
   const [detailOpen, setDetailOpen] = useState(false);
   const [retrying, setRetrying] = useState(false);

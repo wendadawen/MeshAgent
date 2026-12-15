@@ -99,34 +99,24 @@
   }
 }
 
-/* 自动增高：隐藏的镜像元素撑开高度，输入框与它重叠在同一网格格子里。 */
+/* 自动增高：rAF 测算 scrollHeight 写入局部 --ta-h，消除 attr() 双份排版镜像。 */
 .grow {
-  display: grid;
-}
-
-.grow::after,
-.grow > textarea {
-  grid-area: 1 / 1 / 2 / 2;
-  min-height: max(calc(var(--lh-input) + 17px), var(--input-min));
-  max-height: max(calc(var(--lh-input) * 8 + 17px), var(--input-min));
-  padding: 13px 16px 4px;
-  font-size: var(--fs-body);
-  line-height: var(--lh-input);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.grow::after {
-  content: attr(data-value) " ";
-  overflow: hidden;
-  visibility: hidden;
+  display: block;
 }
 
 .grow > textarea {
   display: block;
   width: 100%;
+  height: var(--ta-h, auto);
+  min-height: max(calc(var(--lh-input) + 17px), var(--input-min));
+  max-height: max(calc(var(--lh-input) * 8 + 17px), var(--input-min));
+  padding: 13px 16px 4px;
   overflow-y: auto;
   resize: none;
+  font-size: var(--fs-body);
+  line-height: var(--lh-input);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .grow > textarea::placeholder {
@@ -437,7 +427,6 @@
     display: none;
   }
 
-  .grow::after,
   .grow > textarea {
     min-height: calc(var(--lh-input) + 14px);
     max-height: min(calc(var(--lh-input) * 6 + 14px), 30dvh);

@@ -297,10 +297,13 @@ export function paintStageCanvas(
   canvas: HTMLCanvasElement,
   img: HTMLImageElement,
   zoom: StageZoomState,
+  opts?: { interactive?: boolean },
 ): StageZoomState | null {
   const rect = canvas.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return null;
-  const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 2));
+  const mobile = typeof window !== "undefined" && window.innerWidth < 960;
+  const maxDpr = opts?.interactive || mobile ? 2 : 3;
+  const dpr = Math.min(maxDpr, Math.max(1, window.devicePixelRatio || 2));
   const targetW = Math.max(1, Math.round(rect.width * dpr));
   const targetH = Math.max(1, Math.round(rect.height * dpr));
   if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -313,7 +316,7 @@ export function paintStageCanvas(
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, targetW, targetH);
   ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = "high";
+  ctx.imageSmoothingQuality = opts?.interactive ? "low" : mobile ? "medium" : "high";
   ctx.setTransform(
     clamped.scale * dpr,
     0,

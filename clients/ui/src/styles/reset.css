@@ -21,7 +21,6 @@ body {
   line-height: var(--lh);
   color: var(--color-text);
   background: var(--color-bg);
-  font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
 }
 
