@@ -1,6 +1,60 @@
-// Markdown 流式增量分块与跨块风险探测：O(L) 扫描 `<details>`，支持已定稿前缀缓存复用。
+// Markdown 流式增量分块与跨块风险探测：O(L) 扫描 `<details>`、围栏与块级公式，支持已定稿前缀缓存复用。
 
 import { matchFenceOpen, normalizeMathDelimiters } from "./remarkSafeMath";
+
+type MathBlockState = "none" | "dollar" | "bracket";
+
+const DOLLAR_FENCE_RE = /^[ \t]*(?:>[ \t]?)*[ \t]*\$\$[ \t]*$/;
+
+function countPrecedingBackslashes(line: string, pos: number): number {
+  let count = 0;
+  for (let i = pos - 1; i >= 0 && line.charCodeAt(i) === 92; i -= 1) count += 1;
+  return count;
+}
+
+/** 扫描单行在非行内代码区域的块级公式开闭状态（兼容 `$$`、引用内 `> $$` 与跨行 `\[...\]`）。 */
+function advanceMathBlockState(clean: string, state: MathBlockState): MathBlockState {
+  if (state === "dollar") return DOLLAR_FENCE_RE.test(clean) ? "none" : "dollar";
+  if (state === "none" && DOLLAR_FENCE_RE.test(clean)) return "dollar";
+  if (!clean.includes("\\[") && !clean.includes("\\]")) return state;
+
+  let cur: MathBlockState = state;
+  const len = clean.length;
+  let i = 0;
+  while (i < len) {
+    const ch = clean.charCodeAt(i);
+    // 块外跳过行内代码反引号，避免把 `` `\[` `` 误判为跨行公式起始。
+    if (cur === "none" && ch === 96) {
+      let ticks = 1;
+      while (i + ticks < len && clean.charCodeAt(i + ticks) === 96) ticks += 1;
+      const opener = "`".repeat(ticks);
+      let close = clean.indexOf(opener, i + ticks);
+      while (close !== -1) {
+        const prevTick = close > 0 && clean.charCodeAt(close - 1) === 96;
+        const nextTick = close + ticks < len && clean.charCodeAt(close + ticks) === 96;
+        if (!prevTick && !nextTick) break;
+        close = clean.indexOf(opener, close + 1);
+      }
+      i = close !== -1 ? close + ticks : i + ticks;
+      continue;
+    }
+    if (ch === 92 && i + 1 < len && countPrecedingBackslashes(clean, i) % 2 === 0) {
+      const next = clean.charCodeAt(i + 1);
+      if (cur === "none" && next === 91) {
+        cur = "bracket";
+        i += 2;
+        continue;
+      }
+      if (cur === "bracket" && next === 93) {
+        cur = "none";
+        i += 2;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return cur;
+}
 
 /** O(L) 统计一行里真实的 `<details>` 开闭次数（无 `<` 时快路径直接返回，零 `line.slice(i)` 分配）。 */
 export function scanDetailsDepth(line: string, depth: number): number {
@@ -53,35 +107,41 @@ export function hasCrossBlockDefinitions(source: string): boolean {
   return source.includes("]:") && CROSS_BLOCK_DEF_RE.test(source);
 }
 
-/** 扫描从 startOffset 开始的文本并切分为独立块（最后一块可能仍在生长）。 */
+/** 扫描文本并按顶层空行切分为独立块（完整保护围栏代码块、`$$`/`\[...\]` 块级公式与 `<details>` 折叠块）。 */
 function scanBlocksFrom(raw: string): string[] {
   const lines = raw.split("\n");
   const blocks: string[] = [];
   let buf: string[] = [];
   let fenceCloseRe: RegExp | null = null;
-  let inMathBlock = false;
+  let mathBlock: MathBlockState = "none";
   let detailsDepth = 0;
 
   for (const line of lines) {
+    const clean = line.replace(/\r$/, "");
     if (fenceCloseRe) {
       buf.push(line);
-      if (fenceCloseRe.test(line)) fenceCloseRe = null;
+      if (fenceCloseRe.test(clean)) fenceCloseRe = null;
       continue;
     }
-    const closeRe = matchFenceOpen(line);
+    if (mathBlock !== "none") {
+      buf.push(line);
+      mathBlock = advanceMathBlockState(clean, mathBlock);
+      continue;
+    }
+    const closeRe = matchFenceOpen(clean);
     if (closeRe) {
       fenceCloseRe = closeRe;
       buf.push(line);
       continue;
     }
-    if (/^[ \t]*\$\$[ \t]*$/.test(line)) {
-      inMathBlock = !inMathBlock;
+    mathBlock = advanceMathBlockState(clean, mathBlock);
+    if (mathBlock !== "none") {
       buf.push(line);
       continue;
     }
-    detailsDepth = scanDetailsDepth(line, detailsDepth);
+    detailsDepth = scanDetailsDepth(clean, detailsDepth);
 
-    if (!inMathBlock && detailsDepth === 0 && line.trim() === "") {
+    if (detailsDepth === 0 && clean.trim() === "") {
       if (buf.length > 0) {
         blocks.push(buf.join("\n"));
         buf = [];
@@ -94,7 +154,7 @@ function scanBlocksFrom(raw: string): string[] {
   return blocks.length > 0 ? blocks : [raw];
 }
 
-/** 流式分块器：按顶层空行切分独立块（保护围栏代码块、`$$` 公式块与 `<details>` 折叠块）。 */
+/** 流式分块器：按顶层空行切分独立块（保护围栏代码块、`$$`/`\[...\]` 公式块与 `<details>` 折叠块）。 */
 export function splitStreamingBlocks(source: string): string[] {
   return scanBlocksFrom(source);
 }
@@ -142,41 +202,49 @@ export function updateStreamingBlocks(cache: StreamingBlockCache, rawText: strin
     return cache.blocks;
   }
 
-  // 在未定稿尾段内切出新的已定稿块；保留至少最后 1 个块为可变尾块，防换行后继续追加导致误定稿。
+  // 仅当空行后已出现换行符（idx < lines.length - 1）才确认切块，避免流式分片以单个 `\n` 结尾时误把未闭合公式/表格劈裂定稿。
   const lines = tailSlice.split("\n");
   const newlyStable: string[] = [];
   let buf: string[] = [];
   let fenceCloseRe: RegExp | null = null;
-  let inMathBlock = false;
+  let mathBlock: MathBlockState = "none";
   let detailsDepth = 0;
   let cursor = 0;
   let newStableRelOffset = 0;
 
   for (let idx = 0; idx < lines.length; idx += 1) {
     const line = lines[idx] ?? "";
-    const lineEnd = cursor + line.length + (idx < lines.length - 1 ? 1 : 0);
+    const clean = line.replace(/\r$/, "");
+    const hasNewline = idx < lines.length - 1;
+    const lineEnd = cursor + line.length + (hasNewline ? 1 : 0);
     if (fenceCloseRe) {
       buf.push(line);
-      if (fenceCloseRe.test(line)) fenceCloseRe = null;
+      if (fenceCloseRe.test(clean)) fenceCloseRe = null;
       cursor = lineEnd;
       continue;
     }
-    const closeRe = matchFenceOpen(line);
+    if (mathBlock !== "none") {
+      buf.push(line);
+      mathBlock = advanceMathBlockState(clean, mathBlock);
+      cursor = lineEnd;
+      continue;
+    }
+    const closeRe = matchFenceOpen(clean);
     if (closeRe) {
       fenceCloseRe = closeRe;
       buf.push(line);
       cursor = lineEnd;
       continue;
     }
-    if (/^[ \t]*\$\$[ \t]*$/.test(line)) {
-      inMathBlock = !inMathBlock;
+    mathBlock = advanceMathBlockState(clean, mathBlock);
+    if (mathBlock !== "none") {
       buf.push(line);
       cursor = lineEnd;
       continue;
     }
-    detailsDepth = scanDetailsDepth(line, detailsDepth);
+    detailsDepth = scanDetailsDepth(clean, detailsDepth);
 
-    if (!inMathBlock && detailsDepth === 0 && line.trim() === "") {
+    if (hasNewline && detailsDepth === 0 && clean.trim() === "") {
       if (buf.length > 0) {
         newlyStable.push(normalizeMathDelimiters(buf.join("\n")));
         buf = [];
