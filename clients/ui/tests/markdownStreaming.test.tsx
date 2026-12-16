@@ -99,4 +99,29 @@ describe("Markdown 流式分块与跨行公式", () => {
     expect(view.container.querySelector("table")).not.toBeNull();
     expect(view.container.querySelectorAll("tbody tr")).toHaveLength(2);
   });
+
+  it("逐字打字机平滑吐字（命中任意字符与单换行边界）时，表格与跨行公式分块结果与整篇完全一致", () => {
+    const doc = [
+      "## 三、多级 KV Cache 存储架构",
+      "",
+      "| 层级 | 定位 | 关键机制与工程边界 |",
+      "| :--- | :--- | :--- |",
+      "| **L1 HBM + L2 本机 DRAM** | 热层 | 异步预取（`40.5 → 12.3 ms`），在途并发先限 `2～4`。 |",
+      "| **L3 本地 SSD + L4 独立 NitroFS** | 冷层 | NitroFS 需 `FLUSH/SET_READY` 发布后才可读。 |",
+      "| **Option：公共前缀 Pinning** | 可选加速 | Top-K 公共模板预热并常驻各机 HBM。 |",
+      "",
+      "\\[",
+      "y = \\frac{a + b}{c}",
+      "\\]",
+      "",
+      "- **为什么选 P2P**：省流量且解耦。",
+    ].join("\n");
+
+    const expected = splitStreamingBlocks(doc).map((b) => normalizeMathDelimiters(b));
+    const cache = createStreamingBlockCache();
+    for (let len = 1; len <= doc.length; len += 1) {
+      updateStreamingBlocks(cache, doc.slice(0, len));
+    }
+    expect(cache.blocks).toEqual(expected);
+  });
 });
