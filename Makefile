@@ -46,6 +46,8 @@ dev:
 
 ifeq ($(shell uname -s),Darwin)
 build release: export APPLE_SIGNING_IDENTITY ?= -
+# 与 Tauri 默认 macOS 最低系统版本保持一致，避免 sidecar 与桌面壳因部署目标不同把 ring 等底层依赖重复编译两遍
+build release: export MACOSX_DEPLOYMENT_TARGET ?= 10.13
 release: export CI ?= true
 VERIFY_APP = codesign --verify --deep --strict "$(TARGET_DIR)/release/bundle/macos/MeshAgent.app"
 endif
@@ -79,7 +81,7 @@ release:
 	$(VERIFY_APP)
 	@echo "发版产物目录：$(TARGET_DIR)/release/bundle/"
 
-# 一键发版：先全量验收并校验工作区干净与版本号一致，再打标推送触发云端全平台发版与自动验货
+# 一键发版：全量验收 -> 推 main 并在 main 上下文触发 Release（共享热缓存并由云端自动打 v* 标签）
 ship:
 	@set -e; \
 		ver="$(VERSION)"; \
@@ -87,10 +89,11 @@ ship:
 		tag="$${TAG:-v$$ver}"; \
 		test "$$tag" = "v$$ver" || { echo "错误：TAG=$$tag 与当前版本 v$$ver 不一致" >&2; exit 1; }; \
 		test -z "$$(git status --porcelain)" || { echo "错误：工作区有未提交改动，请先提交再发版" >&2; exit 1; }; \
+		command -v gh >/dev/null 2>&1 || { echo "错误：未安装 gh CLI，无法在 main 上下文触发带缓存的云端发版" >&2; exit 1; }; \
 		$(MAKE) test; \
-		git tag -f "$$tag"; \
-		git push origin main "$$tag"; \
-		echo "已推送 $$tag，云端正在构建并自动验货！"
+		git push origin main; \
+		gh workflow run release.yml --ref main; \
+		echo "已推送 main 并在 main 共享缓存上下文触发 $$tag 发版，云端将自动打标、打包并验货！"
 
 fmt:
 	cargo fmt --all

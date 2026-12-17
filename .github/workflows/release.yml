@@ -1,4 +1,4 @@
-# GitHub Actions 正式发版流水线（仅在推送 v* 标签或手动触发时运行：macOS + Android + Linux 中继）
+# GitHub Actions 正式发版流水线（推荐由 make ship 在 main 分支触发以复用并刷新共享热缓存，也兼容手动推送 v* 标签）
 
 name: Release
 
@@ -72,7 +72,7 @@ jobs:
           need_android="true"
           [ "$FORCE_ANDROID" != "true" ] && has_asset "MeshAgent-${tag}-android-arm64.apk" && need_android="false"
           if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --title "MeshAgent $tag" --generate-notes
+            gh release create "$tag" --target "${GITHUB_SHA}" --title "MeshAgent $tag" --generate-notes
           fi
 
           {
@@ -94,7 +94,7 @@ jobs:
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-macos-v2
+          shared-key: release-macos-v3
           add-job-id-key: false
       - uses: actions/setup-node@v4
         with:
