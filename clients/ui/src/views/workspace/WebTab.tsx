@@ -61,7 +61,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
   const [urlInput, setUrlInput] = useState("");
   const [showKeyboard, setShowKeyboard] = useState(false);
   const [textInput, setTextInput] = useState("");
-  const [embedPreview, setEmbedPreview] = useState(false);
+  const [embedPreview, setEmbedPreview] = useState(true);
   const nativeMode = canUseNativeWindow && !embedPreview;
 
   const stageRef = useRef<HTMLDivElement | null>(null);

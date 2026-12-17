@@ -13,24 +13,13 @@ use crate::workspace::web_http::{
     HTTP_TIMEOUT, normalize_loopback_ws_url, validate_cdp_navigate_url,
 };
 
-/// 判断当前宿主机是否应以真实可见桌面窗口启动托管 Chrome（带 GPU 加速与完整浏览器手感）。
-/// 无图形界面的服务器、CI 或显式设置 `MESHAGENT_CHROME_HEADLESS=1` 时自动回退无头模式。
+/// 默认以纯无头后台 Chrome（`--headless=new`）运行，不额外弹出桌面窗口、绝不抢占用户窗口焦点；
+/// 仅当显式设置 `MESHAGENT_CHROME_HEADED=1` 时才开启可见窗口（排查专用）。
 pub(super) fn should_launch_headed() -> bool {
     if env_flag("MESHAGENT_CHROME_HEADLESS") {
         return false;
     }
-    if env_flag("MESHAGENT_CHROME_HEADED") {
-        return true;
-    }
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        true
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-    }
+    env_flag("MESHAGENT_CHROME_HEADED")
 }
 
 fn env_flag(name: &str) -> bool {
@@ -337,4 +326,16 @@ pub(super) async fn page_renders(ws_url: &str, reset_blank: bool, timeout: Durat
     .ok()
     .flatten()
     .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_launch_headed;
+
+    #[test]
+    fn defaults_to_headless_without_extra_desktop_window() {
+        if std::env::var_os("MESHAGENT_CHROME_HEADED").is_none() {
+            assert!(!should_launch_headed());
+        }
+    }
 }

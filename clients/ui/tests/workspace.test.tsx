@@ -365,7 +365,7 @@ describe("工作区套件、提问卡片与服务日志", () => {
     expect(container.textContent).not.toContain('"]');
   });
 
-  it("桌面同机有头 Chrome 默认走真窗口控制模式（不挤压视口），支持前进/后退与一键切面板内预览", async () => {
+  it("桌面同机默认直接在面板内展示网页（不抢窗口），有头模式下支持手动切换外置 Chrome 窗口", async () => {
     const session = useMesh.getState().sessions[0]!;
     const rawInvoke = bridge!.invoke.bind(bridge);
     const invokeSpy = vi.spyOn(bridge!, "invoke").mockImplementation(async (hubId, cmd) => {
@@ -384,55 +384,6 @@ describe("工作区套件、提问卡片与服务日志", () => {
         h.hubId === s.hubId ? { ...h, lanUrls: ["ws://127.0.0.1:19876/ws"] } : h,
       ),
     }));
-    togglePanel(session.id, false);
-    const view = render(<Workspace narrow={false} />);
-
-    fireEvent.click(view.getByTitle("新建网页标签"));
-    await view.findByText("切到 Chrome 窗口");
-    // 点开标签页不主动弹窗抢焦点，也不自动发 web_cdp_attach 挤压真 Chrome 视口。
-    expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_browser_focus")).toBe(false);
-    expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_cdp_attach")).toBe(false);
-
-    // 只有用户主动点击「切到 Chrome 窗口」时才唤起真实 Chrome 窗口。
-    fireEvent.click(view.getByText("切到 Chrome 窗口"));
-    await waitFor(() => {
-      expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_browser_focus")).toBe(true);
-    });
-
-    // 地址栏与后退/前进按钮均直达 web_browser_focus。
-    const addr = view.getByPlaceholderText("输入网址后按回车…") as HTMLInputElement;
-    fireEvent.focus(addr);
-    fireEvent.change(addr, { target: { value: "cn.aliyun.com" } });
-    fireEvent.keyDown(addr, { key: "Enter" });
-    await waitFor(() => {
-      expect(
-        invokeSpy.mock.calls.some(
-          ([, cmd]) =>
-            cmd.type === "web_browser_focus" &&
-            cmd.action?.kind === "goto" &&
-            cmd.action.url === "https://cn.aliyun.com",
-        ),
-      ).toBe(true);
-    });
-
-    fireEvent.click(view.getByTitle("后退"));
-    await waitFor(() => {
-      expect(
-        invokeSpy.mock.calls.some(
-          ([, cmd]) => cmd.type === "web_browser_focus" && cmd.action?.kind === "back",
-        ),
-      ).toBe(true);
-    });
-    fireEvent.click(view.getByTitle("前进"));
-    await waitFor(() => {
-      expect(
-        invokeSpy.mock.calls.some(
-          ([, cmd]) => cmd.type === "web_browser_focus" && cmd.action?.kind === "forward",
-        ),
-      ).toBe(true);
-    });
-
-    // 切进「在面板内预览」必须真正建立帧监听、接收首帧并消除“等待画面…”，再点「切到 Chrome 窗口」立即断开。
     vi.stubGlobal(
       "Image",
       class {
@@ -441,13 +392,18 @@ describe("工作区套件、提问卡片与服务日志", () => {
         }
       },
     );
-    fireEvent.click(view.getByText("在面板内预览"));
+    togglePanel(session.id, false);
+    const view = render(<Workspace narrow={false} />);
+
+    // 默认直接走面板内推流预览，不弹窗抢焦点、不先展示外置窗口卡片。
+    fireEvent.click(view.getByTitle("新建网页标签"));
     let attachedTabId = "";
     await waitFor(() => {
       const hit = invokeSpy.mock.calls.find(([, cmd]) => cmd.type === "web_cdp_attach");
       expect(hit).toBeTruthy();
       if (hit && hit[1].type === "web_cdp_attach") attachedTabId = hit[1].tab_id;
     });
+    expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_browser_focus")).toBe(false);
     expect(view.queryByText("等待画面…")).toBeTruthy();
     act(() => {
       emitWorkspaceEvent({
@@ -468,11 +424,57 @@ describe("工作区套件、提问卡片与服务日志", () => {
     await waitFor(() => {
       expect(view.queryByText("等待画面…")).toBeNull();
     });
+
+    // 仅当有头模式且用户主动点击「切到 Chrome 窗口」时，才断开面板内推流并允许外置窗口控制。
     fireEvent.click(view.getByTitle("切到 Chrome 窗口"));
     await waitFor(() => {
       expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_cdp_detach")).toBe(true);
     });
     await view.findByText("在面板内预览");
+    fireEvent.click(view.getByText("切到 Chrome 窗口"));
+    await waitFor(() => {
+      expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_browser_focus")).toBe(true);
+    });
+
+    // 外置窗口模式下，地址栏与后退/前进按钮均直达 web_browser_focus。
+    const addr = view.getByPlaceholderText("输入网址后按回车…") as HTMLInputElement;
+    fireEvent.focus(addr);
+    fireEvent.change(addr, { target: { value: "cn.aliyun.com" } });
+    fireEvent.keyDown(addr, { key: "Enter" });
+    await waitFor(() => {
+      expect(
+        invokeSpy.mock.calls.some(
+          ([, cmd]) =>
+            cmd.type === "web_browser_focus" &&
+            cmd.action?.kind === "goto" &&
+            cmd.action.url === "https://cn.aliyun.com",
+        ),
+      ).toBe(true);
+    });
+    fireEvent.click(view.getByTitle("后退"));
+    await waitFor(() => {
+      expect(
+        invokeSpy.mock.calls.some(
+          ([, cmd]) => cmd.type === "web_browser_focus" && cmd.action?.kind === "back",
+        ),
+      ).toBe(true);
+    });
+    fireEvent.click(view.getByTitle("前进"));
+    await waitFor(() => {
+      expect(
+        invokeSpy.mock.calls.some(
+          ([, cmd]) => cmd.type === "web_browser_focus" && cmd.action?.kind === "forward",
+        ),
+      ).toBe(true);
+    });
+
+    // 切回「在面板内预览」立即恢复面板推流。
+    fireEvent.click(view.getByText("在面板内预览"));
+    await waitFor(() => {
+      expect(
+        invokeSpy.mock.calls.filter(([, cmd]) => cmd.type === "web_cdp_attach").length,
+      ).toBeGreaterThanOrEqual(2);
+    });
     vi.unstubAllGlobals();
   });
 });
