@@ -2354,7 +2354,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-connector"
-version = "0.7.14"
+version = "0.7.15"
 dependencies = [
  "async-trait",
  "mesh-protocol",
@@ -2368,7 +2368,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-desktop"
-version = "0.7.14"
+version = "0.7.15"
 dependencies = [
  "base64 0.22.1",
  "mac-usernotifications",
@@ -2390,7 +2390,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-e2e"
-version = "0.7.14"
+version = "0.7.15"
 dependencies = [
  "base64 0.22.1",
  "mesh-connector",
@@ -2406,7 +2406,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-execution"
-version = "0.7.14"
+version = "0.7.15"
 dependencies = [
  "nix 0.28.0",
  "tokio",
@@ -2414,7 +2414,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-mobile"
-version = "0.7.14"
+version = "0.7.15"
 dependencies = [
  "mesh-connector",
  "mesh-protocol",
@@ -2431,7 +2431,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-protocol"
-version = "0.7.14"
+version = "0.7.15"
 dependencies = [
  "serde",
  "serde_json",
@@ -2440,7 +2440,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-providers"
-version = "0.7.14"
+version = "0.7.15"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2456,7 +2456,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-server"
-version = "0.7.14"
+version = "0.7.15"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2482,7 +2482,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-transport"
-version = "0.7.14"
+version = "0.7.15"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2504,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-updater"
-version = "0.7.14"
+version = "0.7.15"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -2524,7 +2524,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-wss-relay"
-version = "0.7.14"
+version = "0.7.15"
 dependencies = [
  "futures-util",
  "mesh-transport",
