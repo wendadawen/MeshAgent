@@ -107,11 +107,26 @@ impl TabOwnership {
         self.snapshot.browser.as_deref()
     }
 
+    #[cfg(test)]
     pub(super) fn pending_restore(&self) -> Vec<(String, OwnedTab)> {
         self.snapshot
             .tabs
             .iter()
             .filter(|(_, tab)| tab.restore_pending)
+            .map(|(id, tab)| (id.clone(), tab.clone()))
+            .collect()
+    }
+
+    /// 仅返回当前根会话名下待恢复的历史标签，避免打开一个网页时把所有旧会话网页全部唤醒吃爆内存。
+    pub(super) fn pending_restore_for(&self, owner_id: &str) -> Vec<(String, OwnedTab)> {
+        let owner = owner_id.trim();
+        if owner.is_empty() {
+            return Vec::new();
+        }
+        self.snapshot
+            .tabs
+            .iter()
+            .filter(|(_, tab)| tab.restore_pending && tab.owner_id == owner)
             .map(|(id, tab)| (id.clone(), tab.clone()))
             .collect()
     }

@@ -35,6 +35,13 @@ export const ICONS = {
   up: <path d="M12 19V5.5M6.5 11L12 5.5 17.5 11" />,
   down: <path d="M12 5v13.5M6.5 13L12 18.5 17.5 13" />,
   back: <path d="M19 12H5.5M11 6l-6 6 6 6" />,
+  forward: <path d="M5 12h13.5M13 6l6 6-6 6" />,
+  external: (
+    <>
+      <path d="M14 4h6v6M10 14L20 4" />
+      <path d="M19 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5" />
+    </>
+  ),
   stop: <rect x="7" y="7" width="10" height="10" rx="2" />,
   queue: <path d="M4 6.5h12M4 12h12M4 17.5h7M18 14.5v6M15 17.5h6" />,
   inter: (

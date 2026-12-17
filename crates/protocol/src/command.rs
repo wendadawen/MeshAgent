@@ -296,6 +296,15 @@ pub enum Command {
     },
     /// 关闭 Hub 宿主机浏览器中的指定标签页。
     WebCdpCloseTab { port: u16, target_id: String },
+    /// 在宿主机真实浏览器窗口中聚焦指定标签页（可选同时执行地址栏导航、后退、前进或刷新）。
+    WebBrowserFocus {
+        port: u16,
+        target_id: String,
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        action: Option<WebCdpNavAction>,
+    },
     /// 附着指定 CDP 页面并开启按需 screencast 推流（支持动态视口与高分屏缩放）。
     WebCdpAttach {
         session_id: String,

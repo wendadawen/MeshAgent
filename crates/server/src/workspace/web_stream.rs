@@ -18,6 +18,7 @@ use crate::workspace::web_cdp::{
     capture_screenshot_hi_res_params, capture_screenshot_jpeg_params, cdp_input_messages,
     device_metrics_params, merge_input, screencast_params,
 };
+use crate::workspace::web_window::history_target_entry;
 
 const MAX_PENDING_EVALS: usize = 32;
 const MAX_CDP_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -25,8 +26,10 @@ const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const SHOT_GRACE: Duration = Duration::from_millis(1500);
 /// 交互或页面变动静止后补发一帧高分 WebP 的防抖窗口（避开连续滚动/输入停顿，杜绝滚到一半触发截屏卡顿）。
 const HI_RES_REFINE_DELAY: Duration = Duration::from_millis(220);
-/// 持续动画/加载页上两次高分 WebP 补帧的最小间隔，避免连拍阻塞 Chrome 合成器与 WebView 主线程。
-const MIN_ANIM_REFINE_INTERVAL: Duration = Duration::from_millis(1800);
+/// 持续动画/加载页上两次高分 WebP 补帧的最小间隔，兼顾清晰度与合成器负担。
+const MIN_ANIM_REFINE_INTERVAL: Duration = Duration::from_millis(650);
+/// 高分 WebP 刚落地后的短保护窗：屏蔽上一轮运动迟到的旧 screencast 帧，超时后真实页面变化立即放行不冻屏。
+const HI_RES_HOLD_WINDOW: Duration = Duration::from_millis(350);
 /// 运动态 screencast 最小推帧间隔（≤ 20 fps），防止 60fps 大图连发把 Tauri WebView IPC 队列打爆。
 const MIN_STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 /// 用户交互后的高速运动窗口：窗口内直接推轻量 screencast 保证跟手，高分 WebP 落地后锁定防迟到帧回糊。
@@ -46,6 +49,8 @@ pub(super) enum CdpLoopExit {
 pub(super) enum CdpNav {
     Goto(String),
     Reload,
+    Back,
+    Forward,
 }
 
 pub(super) enum CdpControl {
@@ -136,11 +141,14 @@ where
         );
     };
     let mut nav_seq = 0_u64;
-    let mut pending_shot = Some(PendingShot::new(next_id + 4, 0, nav_seq));
+    let mut pending_shot = Some(PendingShot::new(next_id + 5, 0, nav_seq));
     let mut peeked_ctrl: Option<CdpControl> = None;
     let mut pending_evals: HashMap<u64, oneshot::Sender<Result<String, WorkspaceError>>> =
         HashMap::new();
+    let mut pending_history: HashMap<u64, i64> = HashMap::new();
     let mut has_hi_res = false;
+    let mut hi_res_at: Option<Instant> = None;
+    let mut last_hover_at: Option<Instant> = None;
     let mut motion_seq: u64 = 0;
     let mut hi_res_motion_seq: u64 = 0;
     let mut consecutive_shot_errors: u8 = 0;
@@ -154,22 +162,26 @@ where
     let mut refine_deadline: Option<Instant> = None;
     let init_msgs = [
         send_cmd(next_id, "Page.enable", json!({})),
-        // 多标签页下必须先置顶激活目标页，否则 headless Chrome 处于 visibility:hidden 会阻塞鼠标/滚轮输入并停推 screencast。
-        send_cmd(next_id + 1, "Page.bringToFront", json!({})),
+        // 拦截原生拖放，彻底杜绝模拟拖动触发 macOS CoreDrag/keyThief 锁死整台宿主机键鼠。
         send_cmd(
-            next_id + 2,
+            next_id + 1,
+            "Input.setInterceptDrags",
+            json!({ "enabled": true }),
+        ),
+        send_cmd(next_id + 2, "Page.bringToFront", json!({})),
+        send_cmd(
+            next_id + 3,
             "Emulation.setDeviceMetricsOverride",
             device_metrics_params(vp),
         ),
-        send_cmd(next_id + 3, "Page.startScreencast", screencast_params(vp)),
-        // 首帧直接抓高分屏 WebP（按真实 DPR 清晰渲染且体积比 PNG 小 5~8 倍）。
+        send_cmd(next_id + 4, "Page.startScreencast", screencast_params(vp)),
         send_cmd(
-            next_id + 4,
+            next_id + 5,
             "Page.captureScreenshot",
             capture_screenshot_hi_res_params(),
         ),
     ];
-    next_id += 5;
+    next_id += 6;
     for msg in init_msgs {
         if ctrl_rx.is_closed() {
             return CdpLoopExit::Normal;
@@ -271,7 +283,9 @@ where
                         if ctrl_rx.is_closed() { break; }
                         let now = Instant::now();
                         let is_hover = matches!(ev, WebCdpInputEvent::MouseMove { buttons: 0, .. });
-                        if !is_hover {
+                        if is_hover {
+                            last_hover_at = Some(now);
+                        } else {
                             // 普通悬停不能延长低分辨率推流窗口；实际画面变动由 screencast 触发高清补帧。
                             motion_seq = motion_seq.saturating_add(1);
                             last_motion_at = Some(now);
@@ -343,6 +357,14 @@ where
                         let (method, params) = match act {
                             CdpNav::Goto(url) => ("Page.navigate", json!({ "url": url })),
                             CdpNav::Reload => ("Page.reload", json!({})),
+                            CdpNav::Back => {
+                                pending_history.insert(next_id, -1);
+                                ("Page.getNavigationHistory", json!({}))
+                            }
+                            CdpNav::Forward => {
+                                pending_history.insert(next_id, 1);
+                                ("Page.getNavigationHistory", json!({}))
+                            }
                         };
                         let msg = send_cmd(next_id, method, params);
                         next_id += 1;
@@ -367,6 +389,18 @@ where
                 let Ok(mut val) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
+                if let Some(id) = val.get("id").and_then(Value::as_u64)
+                    && let Some(delta) = pending_history.remove(&id)
+                {
+                    if let Some(entry_id) = history_target_entry(&val, delta) {
+                        let msg = send_cmd(next_id, "Page.navigateToHistoryEntry", json!({ "entryId": entry_id }));
+                        next_id += 1;
+                        if !send_ws_timed(&mut sink, msg).await {
+                            return CdpLoopExit::Disconnected;
+                        }
+                    }
+                    continue;
+                }
                 if let Some(id) = val.get("id").and_then(Value::as_u64)
                     && let Some(reply) = pending_evals.remove(&id)
                 {
@@ -427,9 +461,11 @@ where
                             continue;
                         }
                         if data.len() <= MAX_CDP_FRAME_BYTES {
+                            let settled_at = Instant::now();
                             has_hi_res = true;
+                            hi_res_at = Some(settled_at);
                             hi_res_motion_seq = motion_seq;
-                            last_frame_at = Some(Instant::now());
+                            last_frame_at = Some(settled_at);
                             emit(data, &cur_url, vp.width, vp.height);
                         } else {
                             refine_deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
@@ -440,6 +476,10 @@ where
                     continue;
                 }
                 let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "Input.dragIntercepted" {
+                    // 静默吞掉已拦截的原生拖放事件，彻底杜绝触发宿主机 OS 级拖拽死锁。
+                    continue;
+                }
                 if method == "Page.frameNavigated" {
                     let is_subframe = val
                         .pointer("/params/frame/parentId")
@@ -486,8 +526,16 @@ where
                         .is_some_and(|t| now.saturating_duration_since(t) < ACTIVE_MOTION_WINDOW)
                         && motion_seq > hi_res_motion_seq;
                     if has_hi_res && !in_motion {
-                        // 当前交互后已锁定高清帧，不再拿迟到的 screencast 帧覆盖回糊，交由 refine 刷新。
-                        continue;
+                        let hold = hi_res_at
+                            .is_some_and(|t| now.saturating_duration_since(t) < HI_RES_HOLD_WINDOW);
+                        let hover_grace = last_hover_at
+                            .is_some_and(|t| now.saturating_duration_since(t) < MIN_ANIM_REFINE_INTERVAL);
+                        if hold || hover_grace || pending_shot.is_some() {
+                            // 高分帧刚落地、悬停微变或高清补拍在途时保留清晰帧，避免回糊闪烁。
+                            continue;
+                        }
+                        // 超出短保护窗后页面主动发来新帧（弹窗/倒计时/动画），立刻放行不再冻屏。
+                        has_hi_res = false;
                     }
                     if last_stream_emit_at
                         .is_some_and(|t| now.saturating_duration_since(t) < MIN_STREAM_FRAME_INTERVAL)

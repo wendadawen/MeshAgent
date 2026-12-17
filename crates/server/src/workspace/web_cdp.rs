@@ -242,7 +242,7 @@ pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Val
             json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": delta_x, "deltaY": delta_y }),
         )],
         WebCdpInputEvent::Key { key } => {
-            let (code, vk, text) = map_cdp_key(&key);
+            let (code, vk, text, modifiers) = map_cdp_key(&key);
             let mut down = json!({
                 "type": "keyDown",
                 "key": key,
@@ -250,21 +250,26 @@ pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Val
                 "windowsVirtualKeyCode": vk,
                 "nativeVirtualKeyCode": vk,
             });
+            if modifiers != 0 {
+                down["modifiers"] = json!(modifiers);
+            }
             if let Some(t) = text {
-                down["text"] = Value::String(t.to_owned());
+                down["text"] = Value::String(t.clone());
+                down["unmodifiedText"] = Value::String(t);
+            }
+            let mut up = json!({
+                "type": "keyUp",
+                "key": key,
+                "code": code,
+                "windowsVirtualKeyCode": vk,
+                "nativeVirtualKeyCode": vk,
+            });
+            if modifiers != 0 {
+                up["modifiers"] = json!(modifiers);
             }
             vec![
                 ("Input.dispatchKeyEvent", down),
-                (
-                    "Input.dispatchKeyEvent",
-                    json!({
-                        "type": "keyUp",
-                        "key": key,
-                        "code": code,
-                        "windowsVirtualKeyCode": vk,
-                        "nativeVirtualKeyCode": vk,
-                    }),
-                ),
+                ("Input.dispatchKeyEvent", up),
             ]
         }
         WebCdpInputEvent::Shortcut { key, modifiers } => {
@@ -355,28 +360,109 @@ fn map_cdp_shortcut(key: &str, modifiers: u8) -> (String, u32, Vec<&'static str>
             return (format!("Digit{ch}"), u32::from(ch as u8), commands);
         }
     }
-    let (code, vk, _) = map_cdp_key(key);
-    (code.to_owned(), vk, commands)
+    let (code, vk, _, _) = map_cdp_key(key);
+    (code, vk, commands)
 }
 
-fn map_cdp_key(key: &str) -> (&str, u32, Option<&str>) {
-    match key {
-        "Enter" => ("Enter", 13, Some("\r")),
-        "Backspace" => ("Backspace", 8, None),
-        "Tab" => ("Tab", 9, Some("\t")),
-        "Escape" => ("Escape", 27, None),
-        " " => ("Space", 32, Some(" ")),
-        "PageUp" => ("PageUp", 33, None),
-        "PageDown" => ("PageDown", 34, None),
-        "End" => ("End", 35, None),
-        "Home" => ("Home", 36, None),
-        "ArrowLeft" => ("ArrowLeft", 37, None),
-        "ArrowUp" => ("ArrowUp", 38, None),
-        "ArrowRight" => ("ArrowRight", 39, None),
-        "ArrowDown" => ("ArrowDown", 40, None),
-        "Delete" => ("Delete", 46, None),
-        _ => (key, 0, None),
+fn map_cdp_key(key: &str) -> (String, u32, Option<String>, u8) {
+    let special = match key {
+        "Enter" => Some(("Enter", 13, Some("\r"))),
+        "Backspace" => Some(("Backspace", 8, None)),
+        "Tab" => Some(("Tab", 9, Some("\t"))),
+        "Escape" => Some(("Escape", 27, None)),
+        " " => Some(("Space", 32, Some(" "))),
+        "PageUp" => Some(("PageUp", 33, None)),
+        "PageDown" => Some(("PageDown", 34, None)),
+        "End" => Some(("End", 35, None)),
+        "Home" => Some(("Home", 36, None)),
+        "ArrowLeft" => Some(("ArrowLeft", 37, None)),
+        "ArrowUp" => Some(("ArrowUp", 38, None)),
+        "ArrowRight" => Some(("ArrowRight", 39, None)),
+        "ArrowDown" => Some(("ArrowDown", 40, None)),
+        "Delete" => Some(("Delete", 46, None)),
+        _ => None,
+    };
+    if let Some((code, vk, text)) = special {
+        return (code.to_owned(), vk, text.map(str::to_owned), 0);
     }
+    let mut chars = key.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next())
+        && ch.is_ascii_graphic()
+    {
+        if ch.is_ascii_lowercase() {
+            let up = ch.to_ascii_uppercase();
+            return (
+                format!("Key{up}"),
+                u32::from(up as u8),
+                Some(key.to_owned()),
+                0,
+            );
+        }
+        if ch.is_ascii_uppercase() {
+            return (
+                format!("Key{ch}"),
+                u32::from(ch as u8),
+                Some(key.to_owned()),
+                8,
+            );
+        }
+        if ch.is_ascii_digit() {
+            return (
+                format!("Digit{ch}"),
+                u32::from(ch as u8),
+                Some(key.to_owned()),
+                0,
+            );
+        }
+        if let Some((code, vk, shift)) = map_ascii_symbol(ch) {
+            return (
+                code.to_owned(),
+                vk,
+                Some(key.to_owned()),
+                if shift { 8 } else { 0 },
+            );
+        }
+        return (String::new(), u32::from(ch as u8), Some(key.to_owned()), 0);
+    }
+    (key.to_owned(), 0, None, 0)
+}
+
+fn map_ascii_symbol(ch: char) -> Option<(&'static str, u32, bool)> {
+    Some(match ch {
+        '!' => ("Digit1", 49, true),
+        '@' => ("Digit2", 50, true),
+        '#' => ("Digit3", 51, true),
+        '$' => ("Digit4", 52, true),
+        '%' => ("Digit5", 53, true),
+        '^' => ("Digit6", 54, true),
+        '&' => ("Digit7", 55, true),
+        '*' => ("Digit8", 56, true),
+        '(' => ("Digit9", 57, true),
+        ')' => ("Digit0", 48, true),
+        '-' => ("Minus", 189, false),
+        '_' => ("Minus", 189, true),
+        '=' => ("Equal", 187, false),
+        '+' => ("Equal", 187, true),
+        '[' => ("BracketLeft", 219, false),
+        '{' => ("BracketLeft", 219, true),
+        ']' => ("BracketRight", 221, false),
+        '}' => ("BracketRight", 221, true),
+        '\\' => ("Backslash", 220, false),
+        '|' => ("Backslash", 220, true),
+        ';' => ("Semicolon", 186, false),
+        ':' => ("Semicolon", 186, true),
+        '\'' => ("Quote", 222, false),
+        '"' => ("Quote", 222, true),
+        '`' => ("Backquote", 192, false),
+        '~' => ("Backquote", 192, true),
+        ',' => ("Comma", 188, false),
+        '<' => ("Comma", 188, true),
+        '.' => ("Period", 190, false),
+        '>' => ("Period", 190, true),
+        '/' => ("Slash", 191, false),
+        '?' => ("Slash", 191, true),
+        _ => return None,
+    })
 }
 
 pub(super) fn parse_cdp_target(item: &Value) -> Option<CdpTargetInfo> {
@@ -463,5 +549,33 @@ mod tests {
             modifiers: 4 | 8,
         });
         assert_eq!(redo[0].1["commands"], json!(["redo"]));
+    }
+
+    #[test]
+    fn printable_ascii_keys_emit_real_key_down_and_up_with_shift_and_vk() {
+        let lower = cdp_input_messages(WebCdpInputEvent::Key { key: "a".into() });
+        assert_eq!(lower.len(), 2);
+        assert_eq!(lower[0].1["code"], "KeyA");
+        assert_eq!(lower[0].1["windowsVirtualKeyCode"], 65);
+        assert_eq!(lower[0].1["text"], "a");
+        assert_eq!(lower[0].1["unmodifiedText"], "a");
+        assert!(lower[0].1.get("modifiers").is_none());
+
+        let upper = cdp_input_messages(WebCdpInputEvent::Key { key: "A".into() });
+        assert_eq!(upper[0].1["code"], "KeyA");
+        assert_eq!(upper[0].1["modifiers"], 8);
+        assert_eq!(upper[0].1["text"], "A");
+        assert_eq!(upper[1].1["modifiers"], 8);
+
+        let at = cdp_input_messages(WebCdpInputEvent::Key { key: "@".into() });
+        assert_eq!(at[0].1["code"], "Digit2");
+        assert_eq!(at[0].1["windowsVirtualKeyCode"], 50);
+        assert_eq!(at[0].1["modifiers"], 8);
+        assert_eq!(at[0].1["text"], "@");
+
+        let digit = cdp_input_messages(WebCdpInputEvent::Key { key: "7".into() });
+        assert_eq!(digit[0].1["code"], "Digit7");
+        assert_eq!(digit[0].1["windowsVirtualKeyCode"], 55);
+        assert_eq!(digit[0].1["text"], "7");
     }
 }

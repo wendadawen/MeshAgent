@@ -279,6 +279,25 @@ pub(crate) async fn dispatch(state: &AppState, conn_id: uuid::Uuid, command: Com
                 Err(err) => fail(err),
             }
         }
+        Command::WebBrowserFocus {
+            port,
+            target_id,
+            session_id,
+            action,
+        } => {
+            let owner = match session_owner_id(state, &session_id).await {
+                Ok(o) => o,
+                Err(err) => return fail(err),
+            };
+            match state
+                .web_preview
+                .focus_browser_tab(port, &target_id, &owner, action)
+                .await
+            {
+                Ok(()) => ok(Reply::Ok),
+                Err(err) => fail(err),
+            }
+        }
         Command::WebCdpAttach {
             session_id,
             tab_id,

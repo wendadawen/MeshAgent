@@ -6,8 +6,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use chrono::Utc;
-use futures_util::{SinkExt, StreamExt};
-use mesh_protocol::{CdpTargetInfo, Event, EventEnvelope, WebBrowserInfo};
+use futures_util::StreamExt;
+use mesh_protocol::{CdpTargetInfo, Event, EventEnvelope, WebBrowserInfo, WebCdpNavAction};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
@@ -16,11 +16,14 @@ use tokio_tungstenite::tungstenite::{Message, http::Uri};
 use super::{CdpSocket, WebPreviewManager, connect_cdp_socket};
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_browser::{
-    cdp_close_tab, cdp_create_tab, launch_managed_browser, probe_cdp_port,
+    ManagedBrowser, cdp_close_tab, cdp_create_tab, launch_managed_browser, probe_cdp_port,
 };
 use crate::workspace::web_cdp::parse_cdp_target;
-use crate::workspace::web_http::{HTTP_TIMEOUT, cdp_http_get, normalize_loopback_ws_url};
+use crate::workspace::web_http::{
+    HTTP_TIMEOUT, cdp_http_get, normalize_loopback_ws_url, validate_target_id,
+};
 use crate::workspace::web_tabs::TabOwnership;
+use crate::workspace::web_window::{cdp_call_buffered, cdp_call_once, focus_page_in_window};
 
 const RECOVER_COOLDOWN_MS: u64 = 15_000;
 const RENDER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -49,10 +52,11 @@ impl WebPreviewManager {
     pub async fn ensure_browser(&self, owner_id: &str) -> Result<WebBrowserInfo, WorkspaceError> {
         let owner_id = require_owner_id(owner_id)?;
         let mut guard = self.browser.lock().await;
-        let port = if let Some(browser) = guard.as_mut()
+        let (port, headed) = if let Some(browser) = guard.as_mut()
             && browser.is_running()
         {
             let port = browser.port;
+            let headed = browser.headed;
             if !probe_cdp_port(port).await {
                 drop(guard);
                 self.recover_unhealthy_browser(owner_id, port, "").await;
@@ -60,16 +64,21 @@ impl WebPreviewManager {
                     "浏览器正在恢复，请重试连接".into(),
                 ));
             }
-            port
+            (port, headed)
         } else {
             guard.take();
             let launched = launch_managed_browser(&self.data_dir).await?;
             let port = launched.port;
+            let headed = launched.headed;
             *guard = Some(launched);
-            port
+            (port, headed)
         };
         let targets = self.activate_browser(port, owner_id).await?;
-        Ok(WebBrowserInfo { port, targets })
+        Ok(WebBrowserInfo {
+            port,
+            targets,
+            headed,
+        })
     }
 
     /// 由持有浏览器锁的调用方执行，保证并发连接与自动恢复只创建一次旧标签。
@@ -84,7 +93,7 @@ impl WebPreviewManager {
             let mut owners = self.tab_owners.lock().await;
             owners.select_browser(&endpoint, &live);
             owners
-                .pending_restore()
+                .pending_restore_for(owner_id)
                 .into_iter()
                 .map(|(id, tab)| {
                     let generation = owners.generation(&tab.owner_id);
@@ -183,6 +192,44 @@ impl WebPreviewManager {
         cdp_close_tab(port, target_id).await?;
         if let Some(owner) = self.tab_owners.lock().await.remove(target_id) {
             self.notify_targets_changed(&owner, None);
+        }
+        Ok(())
+    }
+
+    /// 在宿主机真实 Chrome 窗口中聚焦归属当前会话的标签页，可选顺带执行导航动作。
+    pub async fn focus_browser_tab(
+        &self,
+        port: u16,
+        target_id: &str,
+        owner_id: &str,
+        action: Option<WebCdpNavAction>,
+    ) -> Result<(), WorkspaceError> {
+        let owner_id = require_owner_id(owner_id)?;
+        let safe_id = validate_target_id(target_id)?;
+        let (page_ws, browser_ws, chrome_pid) = {
+            let guard = self.browser.lock().await;
+            self.check_instance(port).await?;
+            if self.tab_owners.lock().await.owner_of(safe_id) != Some(owner_id) {
+                return Err(WorkspaceError::InvalidPath(
+                    "该网页标签不属于当前会话，无法操作".into(),
+                ));
+            }
+            let live = self.raw_cdp_targets(port).await?;
+            let target = live
+                .into_iter()
+                .find(|t| t.id == safe_id)
+                .ok_or_else(|| WorkspaceError::BrowserConnection("网页标签已关闭".into()))?;
+            let bws = self.browser_endpoint(port).await.ok();
+            let pid = guard
+                .as_ref()
+                .filter(|b| b.headed)
+                .and_then(ManagedBrowser::pid);
+            (target.ws_url, bws, pid)
+        };
+        let navigated = action.is_some();
+        focus_page_in_window(browser_ws.as_deref(), safe_id, &page_ws, action, chrome_pid).await?;
+        if navigated {
+            self.notify_targets_changed(owner_id, Some(safe_id.to_owned()));
         }
         Ok(())
     }
@@ -370,7 +417,7 @@ impl WebPreviewManager {
         }
         let mut ws = connect_cdp_socket(endpoint).await?;
         let mut initial_events = Vec::new();
-        cdp_call(
+        cdp_call_buffered(
             &mut ws,
             1,
             "Target.setDiscoverTargets",
@@ -413,13 +460,12 @@ async fn page_renders(ws_url: &str, reset_blank: bool) -> bool {
         };
         let mut id = 1_u64;
         if reset_blank {
-            let Ok(res) = cdp_call(
+            let Ok(res) = cdp_call_once(
                 &mut ws,
                 id,
                 "Page.navigate",
                 json!({ "url": "about:blank" }),
                 RENDER_PROBE_TIMEOUT,
-                None,
             )
             .await
             else {
@@ -430,13 +476,12 @@ async fn page_renders(ws_url: &str, reset_blank: bool) -> bool {
             }
             id += 1;
         }
-        cdp_call(
+        cdp_call_once(
             &mut ws,
             id,
             "Page.captureScreenshot",
             json!({"format": "jpeg", "quality": 30, "captureBeyondViewport": false}),
             RENDER_PROBE_TIMEOUT,
-            None,
         )
         .await
         .ok()
@@ -449,47 +494,6 @@ async fn page_renders(ws_url: &str, reset_blank: bool) -> bool {
     })
     .await
     .unwrap_or(false)
-}
-
-async fn cdp_call(
-    ws: &mut CdpSocket,
-    id: u64,
-    method: &str,
-    params: Value,
-    timeout: Duration,
-    mut buffered: Option<&mut Vec<Value>>,
-) -> Result<Value, WorkspaceError> {
-    tokio::time::timeout(timeout, async {
-        let req = Message::Text(
-            json!({ "id": id, "method": method, "params": params })
-                .to_string()
-                .into(),
-        );
-        ws.send(req)
-            .await
-            .map_err(|err| WorkspaceError::BrowserConnection(err.to_string()))?;
-        while let Some(Ok(message)) = ws.next().await {
-            if let Message::Text(text) = message
-                && let Ok(payload) = serde_json::from_str::<Value>(&text)
-            {
-                if payload.get("id").and_then(Value::as_u64) == Some(id) {
-                    return if let Some(err) = payload.get("error") {
-                        Err(WorkspaceError::BrowserConnection(err.to_string()))
-                    } else {
-                        Ok(payload)
-                    };
-                }
-                if let Some(events) = buffered.as_deref_mut()
-                    && payload.get("method").is_some()
-                {
-                    events.push(payload);
-                }
-            }
-        }
-        Err(WorkspaceError::BrowserConnection("浏览器连接已关闭".into()))
-    })
-    .await
-    .map_err(|_| WorkspaceError::BrowserConnection("浏览器指令超时".into()))?
 }
 
 struct MonitorEvents {

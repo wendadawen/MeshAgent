@@ -19,18 +19,24 @@ use crate::workspace::web_http::{
     HTTP_TIMEOUT, PROBE_TIMEOUT, cdp_http_request, normalize_loopback_ws_url, percent_encode_query,
     validate_cdp_navigate_url, validate_target_id,
 };
+use crate::workspace::web_window::{activate_os_pid, capture_frontmost_pid, should_launch_headed};
 
 const BROWSER_BOOT_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// 由 Hub 唯一拉起并精确持有句柄的隔离无头浏览器进程。
+/// 由 Hub 唯一拉起并精确持有句柄的隔离浏览器进程（桌面宿主机优先有头真窗口，无界面环境自动无头）。
 pub(super) struct ManagedBrowser {
     pub(super) port: u16,
+    pub(super) headed: bool,
     child: Child,
 }
 
 impl ManagedBrowser {
     pub(super) fn is_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub(super) fn pid(&self) -> Option<u32> {
+        self.child.id()
     }
 
     pub(super) async fn shutdown(&mut self) -> bool {
@@ -52,13 +58,8 @@ impl ManagedBrowser {
     }
 }
 
-pub(super) struct CdpBrowserProbe {
-    pub(super) is_headless: bool,
-    pub(super) browser_ws_url: Option<String>,
-}
-
-/// 探测指定回环端口的 CDP 版本元数据。
-pub(super) async fn probe_cdp_info(port: u16) -> Option<CdpBrowserProbe> {
+/// 探测指定回环端口的 CDP 浏览器级 WebSocket 调试地址。
+pub(super) async fn probe_cdp_browser_ws(port: u16) -> Option<String> {
     let (status, bytes) = cdp_http_request("GET", port, "/json/version", PROBE_TIMEOUT)
         .await
         .ok()?;
@@ -66,29 +67,19 @@ pub(super) async fn probe_cdp_info(port: u16) -> Option<CdpBrowserProbe> {
         return None;
     }
     let val: Value = serde_json::from_slice(&bytes).ok()?;
-    let name = val.get("Browser").and_then(Value::as_str).unwrap_or("");
-    let ua = val.get("User-Agent").and_then(Value::as_str).unwrap_or("");
-    let is_headless = ua.contains("HeadlessChrome") || name.contains("HeadlessChrome");
-    let browser_ws_url = val
-        .get("webSocketDebuggerUrl")
+    val.get("webSocketDebuggerUrl")
         .and_then(Value::as_str)
-        .map(str::to_owned);
-    Some(CdpBrowserProbe {
-        is_headless,
-        browser_ws_url,
-    })
+        .map(str::to_owned)
 }
 
 /// 探测指定回环端口是否存在活跃 CDP 浏览器。
 pub(super) async fn probe_cdp_port(port: u16) -> bool {
-    probe_cdp_info(port).await.is_some()
+    probe_cdp_browser_ws(port).await.is_some()
 }
 
-/// 向已确认归属的无头 Chrome 发送优雅退出指令（调用方通过子进程句柄确认真实退出）。
+/// 向已确认归属的托管隔离 Chrome 发送优雅退出指令（确保 Cookie/登录态落盘后由句柄确认真实退出）。
 pub(super) async fn request_browser_close(port: u16) {
-    if let Some(info) = probe_cdp_info(port).await
-        && info.is_headless
-        && let Some(raw_ws) = info.browser_ws_url
+    if let Some(raw_ws) = probe_cdp_browser_ws(port).await
         && let Ok(ws_url) = normalize_loopback_ws_url(&raw_ws)
         && let Ok(Ok((mut ws, _))) =
             tokio::time::timeout(HTTP_TIMEOUT, tokio_tungstenite::connect_async(&ws_url)).await
@@ -112,10 +103,10 @@ pub(super) async fn launch_managed_browser(
     let profile_dir = data_dir.join("browser-profile");
     ensure_real_dir(&profile_dir, true)
         .map_err(|err| WorkspaceError::Io(format!("创建浏览器配置目录失败: {err}")))?;
-    launch_browser_in_profile(&profile_dir).await
+    launch_browser_in_profile(&profile_dir, should_launch_headed()).await
 }
 
-/// 仅用于真机集成测试：在独立临时配置目录与随机端口拉起隔离 Chrome。
+/// 仅用于真机集成测试：在独立临时配置目录与随机端口拉起隔离无头 Chrome。
 #[cfg(test)]
 pub(super) async fn launch_isolated_test_browser(
     data_dir: &Path,
@@ -124,28 +115,31 @@ pub(super) async fn launch_isolated_test_browser(
     tokio::fs::create_dir_all(&profile_dir)
         .await
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-    launch_browser_in_profile(&profile_dir).await
+    launch_browser_in_profile(&profile_dir, false).await
 }
 
-async fn launch_browser_in_profile(profile_dir: &Path) -> Result<ManagedBrowser, WorkspaceError> {
+async fn launch_browser_in_profile(
+    profile_dir: &Path,
+    headed: bool,
+) -> Result<ManagedBrowser, WorkspaceError> {
     let bin = find_chrome_binary().ok_or_else(|| {
         WorkspaceError::NotFound(
             "未在 Hub 机器上找到 Chrome / Chromium / Edge，请安装 Chrome 后重试（或设置 MESHAGENT_CHROME_BIN）"
                 .into(),
         )
     })?;
-    match boot_browser_once(&bin, profile_dir).await {
+    match boot_browser_once(&bin, profile_dir, headed).await {
         Ok(browser) => Ok(browser),
         Err(BootFailure::ProfileInUse) => {
             if reclaim_stale_profile_lock(profile_dir).await {
-                match boot_browser_once(&bin, profile_dir).await {
+                match boot_browser_once(&bin, profile_dir, headed).await {
                     Ok(browser) => return Ok(browser),
                     Err(BootFailure::ProfileInUse) => {}
                     Err(BootFailure::Other(err)) => return Err(err),
                 }
             }
             Err(WorkspaceError::Io(
-                "宿主机隔离浏览器配置目录正被占用（exit 21），请关闭残留无头 Chrome 后重试".into(),
+                "宿主机隔离浏览器配置目录正被占用（exit 21），请关闭残留浏览器后重试".into(),
             ))
         }
         Err(BootFailure::Other(err)) => Err(err),
@@ -157,9 +151,20 @@ enum BootFailure {
     Other(WorkspaceError),
 }
 
-async fn boot_browser_once(bin: &Path, profile_dir: &Path) -> Result<ManagedBrowser, BootFailure> {
+async fn boot_browser_once(
+    bin: &Path,
+    profile_dir: &Path,
+    headed: bool,
+) -> Result<ManagedBrowser, BootFailure> {
     let port = pick_ephemeral_port().map_err(BootFailure::Other)?;
-    let mut child = spawn_chrome_on_port(bin, profile_dir, port).map_err(BootFailure::Other)?;
+    // 后台/AI 冷启动有头 Chrome 时记录原前台应用，就绪后立即归还焦点，避免突然弹窗打断用户打字。
+    let prev_front = if headed {
+        capture_frontmost_pid().await
+    } else {
+        None
+    };
+    let mut child =
+        spawn_chrome_on_port(bin, profile_dir, port, headed).map_err(BootFailure::Other)?;
 
     let deadline = tokio::time::Instant::now() + BROWSER_BOOT_TIMEOUT;
     while tokio::time::Instant::now() < deadline {
@@ -172,7 +177,16 @@ async fn boot_browser_once(bin: &Path, profile_dir: &Path) -> Result<ManagedBrow
             ))));
         }
         if probe_cdp_port(port).await {
-            return Ok(ManagedBrowser { port, child });
+            if let Some(prev) = prev_front
+                && child.id() != Some(prev)
+            {
+                activate_os_pid(prev).await;
+            }
+            return Ok(ManagedBrowser {
+                port,
+                headed,
+                child,
+            });
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
@@ -187,20 +201,33 @@ fn spawn_chrome_on_port(
     bin: &Path,
     profile_dir: &Path,
     port: u16,
+    headed: bool,
 ) -> Result<Child, WorkspaceError> {
     let mut cmd = Command::new(bin);
+    if headed {
+        // 桌面真窗口模式：启用完整 GPU 硬件加速与原版浏览器 UA，同时保持遮挡时仍可后台推流/自动化。
+        cmd.args([
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--window-size=1280,860",
+        ]);
+    } else {
+        // 无界面环境回退无头模式，禁用 GPU 避免休眠唤醒后 headless GPU 进程永久 -32603。
+        cmd.args([
+            "--headless=new",
+            "--disable-gpu",
+            "--force-device-scale-factor=2",
+            "--window-size=1280,800",
+        ]);
+    }
     cmd.args([
-        "--headless=new",
-        // 避免 macOS 休眠唤醒后 headless GPU 进程崩溃导致 Page.captureScreenshot 永久 -32603 Internal error。
-        "--disable-gpu",
+        "--disable-blink-features=AutomationControlled",
         "--remote-debugging-address=127.0.0.1",
         &format!("--remote-debugging-port={port}"),
         &format!("--user-data-dir={}", profile_dir.display()),
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-networking",
-        "--force-device-scale-factor=2",
-        "--window-size=1280,800",
         "about:blank",
     ])
     .stdin(Stdio::null())

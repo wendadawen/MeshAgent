@@ -54,15 +54,21 @@ const Panel = memo(
     const panelRef = useRef(panel);
     panelRef.current = panel;
     const knownPortRef = useRef<number | null>(null);
+    const knownHeadedRef = useRef<boolean | undefined>(undefined);
     const scopeRef = useRef({ hubId, sessionId: session.id });
     scopeRef.current = { hubId, sessionId: session.id };
     const [creatingWeb, setCreatingWeb] = useState(false);
 
     const livePort = panel.tabs.find((t) => t.cdpPort)?.cdpPort;
     if (livePort) knownPortRef.current = livePort;
+    const liveHeaded = panel.tabs.find((t) => t.cdpHeaded !== undefined)?.cdpHeaded;
+    if (liveHeaded !== undefined) knownHeadedRef.current = liveHeaded;
 
     useEffect(() => {
       knownPortRef.current = panelRef.current.tabs.find((t) => t.cdpPort)?.cdpPort ?? null;
+      knownHeadedRef.current = panelRef.current.tabs.find(
+        (t) => t.cdpHeaded !== undefined,
+      )?.cdpHeaded;
       setCreatingWeb(false);
     }, [hubId, rootOwnerId, session.id]);
 
@@ -108,6 +114,7 @@ const Panel = memo(
           const knownPort = cur.tabs.find((t) => t.cdpPort)?.cdpPort ?? knownPortRef.current;
           let port: number;
           let targets: CdpTargetInfo[];
+          let headed: boolean | undefined;
           if (knownPort) {
             try {
               port = knownPort;
@@ -118,17 +125,27 @@ const Panel = memo(
               const info = await ensureWebBrowser(session.id);
               port = info.port;
               targets = info.targets;
+              headed = Boolean(info.headed);
             }
           } else {
             if (!followId) return;
             const info = await ensureWebBrowser(session.id);
             port = info.port;
             targets = info.targets;
+            headed = Boolean(info.headed);
           }
           if (!hubOk()) return;
           knownPortRef.current = port;
+          if (headed !== undefined) knownHeadedRef.current = headed;
           const viewingWeb = panelRef.current.tabs.some((t) => t.id === panelRef.current.tab);
-          syncWebTabs(session.id, port, targets, viewingWeb ? followId : null, syncGen);
+          syncWebTabs(
+            session.id,
+            port,
+            targets,
+            viewingWeb ? followId : null,
+            syncGen,
+            headed ?? knownHeadedRef.current,
+          );
         } catch {
           // 瞬态刷新失败不打断用户当前页面
         } finally {
@@ -181,20 +198,23 @@ const Panel = memo(
           const info = await ensureWebBrowser(expectedSession);
           if (!stillSame()) return;
           knownPortRef.current = info.port;
+          const headed = Boolean(info.headed);
+          knownHeadedRef.current = headed;
           const visibleTargets = info.targets.filter(
             (t) => !isWebTargetClosing(expectedSession, t.id),
           );
           if (visibleTargets.length > 0) {
             const active = visibleTargets[visibleTargets.length - 1]!;
-            syncWebTabs(expectedSession, info.port, visibleTargets, active.id);
+            syncWebTabs(expectedSession, info.port, visibleTargets, active.id, undefined, headed);
           } else {
             const created = await createWebTab(info.port, expectedSession, null);
             if (!stillSame()) return;
-            syncWebTabs(expectedSession, info.port, [created], created.id);
+            syncWebTabs(expectedSession, info.port, [created], created.id, undefined, headed);
           }
           return;
         }
         let port = existingPort;
+        let headed: boolean | undefined;
         let created: CdpTargetInfo;
         try {
           created = await createWebTab(port, expectedSession, null);
@@ -202,10 +222,12 @@ const Panel = memo(
           const info = await ensureWebBrowser(expectedSession);
           if (!stillSame()) return;
           port = info.port;
+          headed = Boolean(info.headed);
           created = await createWebTab(port, expectedSession, null);
         }
         if (!stillSame()) return;
         knownPortRef.current = port;
+        if (headed !== undefined) knownHeadedRef.current = headed;
         const listGen = getWebSyncGen(expectedSession);
         const liveTargets = await listCdpTargets(port, expectedSession).catch(() => null);
         if (!stillSame()) return;
@@ -221,7 +243,14 @@ const Panel = memo(
         const merged = visibleTargets.some((t) => t.id === created.id)
           ? visibleTargets
           : [...visibleTargets, created];
-        syncWebTabs(expectedSession, port, merged, created.id);
+        syncWebTabs(
+          expectedSession,
+          port,
+          merged,
+          created.id,
+          undefined,
+          headed ?? knownHeadedRef.current,
+        );
       } catch (err) {
         if (stillSame()) reportError(err);
       } finally {

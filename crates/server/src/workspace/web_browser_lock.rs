@@ -38,13 +38,17 @@ fn parse_singleton_lock_pid(target: &str) -> Option<u32> {
     (pid > 1).then_some(pid)
 }
 
-/// 精确核实命令行属于「无头模式 + 指向同一 `profile_dir` + 非子 Helper 进程」的隔离浏览器主进程。
+/// 精确核实命令行属于「托管隔离模式（无头或本机回环调试） + 指向同一 `profile_dir` + 非子 Helper 进程」的主进程。
 #[cfg(any(unix, test))]
-fn is_owned_headless_browser(cmdline: &str, profile_dir: &Path, canon_dir: Option<&Path>) -> bool {
+fn is_owned_managed_browser(cmdline: &str, profile_dir: &Path, canon_dir: Option<&Path>) -> bool {
     let has_headless = cmdline
         .split_whitespace()
         .any(|tok| tok == "--headless" || tok.starts_with("--headless="));
-    if !has_headless {
+    let has_loopback_cdp = cmdline
+        .split_whitespace()
+        .any(|tok| tok == "--remote-debugging-address=127.0.0.1")
+        && parse_debug_port(cmdline).is_some();
+    if !has_headless && !has_loopback_cdp {
         return false;
     }
     if cmdline
@@ -99,11 +103,11 @@ pub(super) async fn reclaim_stale_profile_lock(profile_dir: &Path) -> bool {
     };
 
     let canon_dir = tokio::fs::canonicalize(profile_dir).await.ok();
-    if !is_owned_headless_browser(&cmdline, profile_dir, canon_dir.as_deref()) {
+    if !is_owned_managed_browser(&cmdline, profile_dir, canon_dir.as_deref()) {
         tracing::warn!(
             pid,
             profile = %profile_dir.display(),
-            "SingletonLock 指向非隔离无头浏览器进程，拒绝自动终止"
+            "SingletonLock 指向非托管隔离浏览器进程，拒绝自动终止"
         );
         return false;
     }
@@ -225,29 +229,33 @@ mod tests {
     }
 
     #[test]
-    fn matches_only_owned_headless_root_browser_for_exact_profile_dir() {
+    fn matches_only_owned_managed_root_browser_for_exact_profile_dir() {
         let dir = Path::new("/Users/alice/my data/.meshagent/v4/browser-profile");
         let canon = Path::new("/private/Users/alice/my data/.meshagent/v4/browser-profile");
 
         let owned = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless=new --disable-gpu --remote-debugging-port=9222 --user-data-dir=/Users/alice/my data/.meshagent/v4/browser-profile --no-first-run";
-        assert!(is_owned_headless_browser(owned, dir, Some(canon)));
+        assert!(is_owned_managed_browser(owned, dir, Some(canon)));
         assert_eq!(parse_debug_port(owned), Some(9222));
 
+        let owned_headed = "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing --remote-debugging-address=127.0.0.1 --remote-debugging-port=51234 --user-data-dir=/Users/alice/my data/.meshagent/v4/browser-profile --no-first-run";
+        assert!(is_owned_managed_browser(owned_headed, dir, Some(canon)));
+        assert_eq!(parse_debug_port(owned_headed), Some(51234));
+
         let owned_canon = "/opt/chromium --headless --user-data-dir=/private/Users/alice/my data/.meshagent/v4/browser-profile";
-        assert!(is_owned_headless_browser(owned_canon, dir, Some(canon)));
+        assert!(is_owned_managed_browser(owned_canon, dir, Some(canon)));
         assert_eq!(parse_debug_port(owned_canon), None);
 
-        // 用户日常 GUI Chrome（无 --headless）绝不能匹配。
+        // 用户日常 GUI Chrome（无 --headless 且无本机回环 CDP 调试参数）绝不能匹配。
         let gui_chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/Users/alice/my data/.meshagent/v4/browser-profile";
-        assert!(!is_owned_headless_browser(gui_chrome, dir, Some(canon)));
+        assert!(!is_owned_managed_browser(gui_chrome, dir, Some(canon)));
 
         // 子渲染进程（带 --type=renderer）绝不能当作主进程。
         let renderer = "/Applications/Google Chrome Helper --type=renderer --headless=new --user-data-dir=/Users/alice/my data/.meshagent/v4/browser-profile";
-        assert!(!is_owned_headless_browser(renderer, dir, Some(canon)));
+        assert!(!is_owned_managed_browser(renderer, dir, Some(canon)));
 
         // 目录前缀碰撞（browser-profile-2）绝不能误匹配。
         let sibling = "/opt/chromium --headless=new --user-data-dir=/Users/alice/my data/.meshagent/v4/browser-profile-2";
-        assert!(!is_owned_headless_browser(sibling, dir, Some(canon)));
+        assert!(!is_owned_managed_browser(sibling, dir, Some(canon)));
     }
 
     #[cfg(unix)]

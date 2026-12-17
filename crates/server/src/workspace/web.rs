@@ -561,6 +561,8 @@ impl WebPreviewManager {
         let nav = match action {
             WebCdpNavAction::Goto { url } => CdpNav::Goto(validate_cdp_navigate_url(&url)?),
             WebCdpNavAction::Reload => CdpNav::Reload,
+            WebCdpNavAction::Back => CdpNav::Back,
+            WebCdpNavAction::Forward => CdpNav::Forward,
         };
         self.cdp_ctrl(tab_id, CdpControl::Navigate(nav)).await
     }

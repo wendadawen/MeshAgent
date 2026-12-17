@@ -68,6 +68,7 @@ export function WebStage(props: WebStageProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imeInputRef = useRef<HTMLInputElement | null>(null);
   const imeComposingRef = useRef(false);
+  const lastImePosRef = useRef<{ x: number; y: number } | null>(null);
   const latestImgRef = useRef<{ img: HTMLImageElement; width: number; height: number } | null>(
     null,
   );
@@ -173,6 +174,7 @@ export function WebStage(props: WebStageProps) {
     }
     setZoomPercent(100);
     imeComposingRef.current = false;
+    lastImePosRef.current = null;
     const ime = imeInputRef.current;
     if (ime) {
       ime.value = "";
@@ -296,9 +298,18 @@ export function WebStage(props: WebStageProps) {
     if (!ime) return;
     const maxX = Math.max(8, window.innerWidth - 24);
     const maxY = Math.max(8, window.innerHeight - 24);
-    ime.style.setProperty("--ime-x", `${Math.max(8, Math.min(maxX, Math.round(clientX)))}px`);
-    ime.style.setProperty("--ime-y", `${Math.max(8, Math.min(maxY, Math.round(clientY)))}px`);
-    ime.focus({ preventScroll: true });
+    const nextX = Math.max(8, Math.min(maxX, Math.round(clientX)));
+    const nextY = Math.max(8, Math.min(maxY, Math.round(clientY)));
+    const prev = lastImePosRef.current;
+    if (!prev || Math.hypot(nextX - prev.x, nextY - prev.y) > 8) {
+      lastImePosRef.current = { x: nextX, y: nextY };
+      ime.style.setProperty("--ime-x", `${nextX}px`);
+      ime.style.setProperty("--ime-y", `${nextY}px`);
+    }
+    // 已聚焦时不再反复 focus，避免 macOS 每次点击画布触发输入法 ViewBridge 重连风暴。
+    if (document.activeElement !== ime) {
+      ime.focus({ preventScroll: true });
+    }
   };
 
   const pointAt = (el: HTMLElement, x: number, y: number) =>
@@ -441,11 +452,18 @@ export function WebStage(props: WebStageProps) {
     const text = e.target.value;
     e.target.value = "";
     const id = attachedTabRef.current;
-    if (id && text) sendInput(id, { kind: "text", text });
+    if (!id || !text) return;
+    // 单个可打印 ASCII 走真实键盘事件（让密码框/验证码/风控脚本收到完整 keydown+keyup），同时完全不干扰中文输入法起词。
+    if (text.length === 1 && text >= " " && text <= "~") {
+      sendInput(id, { kind: "key", key: text });
+      return;
+    }
+    sendInput(id, { kind: "text", text });
   };
 
   const handleImeCompositionEnd = (e: React.CompositionEvent<HTMLInputElement>) => {
     imeComposingRef.current = false;
+    lastImePosRef.current = null;
     const text = e.currentTarget.value;
     e.currentTarget.value = "";
     const id = attachedTabRef.current;

@@ -362,4 +362,79 @@ describe("工作区套件、提问卡片与服务日志", () => {
     expect(container.textContent).toContain("foo");
     expect(container.textContent).not.toContain('"]');
   });
+
+  it("桌面同机有头 Chrome 默认走真窗口控制模式（不挤压视口），支持前进/后退与一键切面板内预览", async () => {
+    const session = useMesh.getState().sessions[0]!;
+    const rawInvoke = bridge!.invoke.bind(bridge);
+    const invokeSpy = vi.spyOn(bridge!, "invoke").mockImplementation(async (hubId, cmd) => {
+      if (cmd.type === "web_browser_ensure") {
+        const res = await rawInvoke(hubId, cmd);
+        if (res.type === "web_browser") return { ...res, headed: true };
+        return res;
+      }
+      return rawInvoke(hubId, cmd);
+    });
+    // 标记当前 Hub 为本机回环同机 Hub
+    useMesh.setState((s) => ({
+      activeId: session.id,
+      mode: "chat",
+      hubs: s.hubs.map((h) =>
+        h.hubId === s.hubId ? { ...h, lanUrls: ["ws://127.0.0.1:19876/ws"] } : h,
+      ),
+    }));
+    togglePanel(session.id, false);
+    const view = render(<Workspace narrow={false} />);
+
+    fireEvent.click(view.getByTitle("新建网页标签"));
+    await view.findByText("切到 Chrome 窗口");
+    await waitFor(() => {
+      expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_browser_focus")).toBe(true);
+    });
+    // 真窗口模式不自动发 web_cdp_attach，避免挤压真 Chrome 窗口视口。
+    expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_cdp_attach")).toBe(false);
+
+    // 地址栏与后退/前进按钮均直达 web_browser_focus。
+    const addr = view.getByPlaceholderText("输入网址后按回车…") as HTMLInputElement;
+    fireEvent.focus(addr);
+    fireEvent.change(addr, { target: { value: "cn.aliyun.com" } });
+    fireEvent.keyDown(addr, { key: "Enter" });
+    await waitFor(() => {
+      expect(
+        invokeSpy.mock.calls.some(
+          ([, cmd]) =>
+            cmd.type === "web_browser_focus" &&
+            cmd.action?.kind === "goto" &&
+            cmd.action.url === "https://cn.aliyun.com",
+        ),
+      ).toBe(true);
+    });
+
+    fireEvent.click(view.getByTitle("后退"));
+    await waitFor(() => {
+      expect(
+        invokeSpy.mock.calls.some(
+          ([, cmd]) => cmd.type === "web_browser_focus" && cmd.action?.kind === "back",
+        ),
+      ).toBe(true);
+    });
+    fireEvent.click(view.getByTitle("前进"));
+    await waitFor(() => {
+      expect(
+        invokeSpy.mock.calls.some(
+          ([, cmd]) => cmd.type === "web_browser_focus" && cmd.action?.kind === "forward",
+        ),
+      ).toBe(true);
+    });
+
+    // 切进「在面板内预览」才附着 CDP 实况流，再点「切到 Chrome 窗口」立即断开并归还真窗口。
+    fireEvent.click(view.getByText("在面板内预览"));
+    await waitFor(() => {
+      expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_cdp_attach")).toBe(true);
+    });
+    fireEvent.click(view.getByTitle("切到 Chrome 窗口"));
+    await waitFor(() => {
+      expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_cdp_detach")).toBe(true);
+    });
+    await view.findByText("在面板内预览");
+  });
 });

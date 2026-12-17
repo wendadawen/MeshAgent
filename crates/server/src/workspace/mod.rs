@@ -23,6 +23,7 @@ mod web_http;
 pub mod web_proxy;
 mod web_stream;
 mod web_tabs;
+mod web_window;
 
 pub use bg_mcp::{BG_MCP_NAME, BgMcpServer, is_safe_bg_tool, run_bg_mcp};
 pub use bg_tasks::{BackgroundTaskManager, BgWakeNotice};

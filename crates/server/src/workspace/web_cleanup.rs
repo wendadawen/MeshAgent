@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use super::{WebPreviewManager, detach_matching};
-use crate::workspace::web_browser::{cdp_close_tab, probe_cdp_info};
+use crate::workspace::web_browser::{cdp_close_tab, probe_cdp_browser_ws};
 use crate::workspace::web_http::{PROBE_TIMEOUT, cdp_http_request, normalize_loopback_ws_url};
 use tokio_tungstenite::tungstenite::http::Uri;
 
@@ -82,9 +82,8 @@ impl WebPreviewManager {
             if ids.is_empty() {
                 return;
             }
-            let Some(actual) = probe_cdp_info(port)
+            let Some(actual) = probe_cdp_browser_ws(port)
                 .await
-                .and_then(|info| info.browser_ws_url)
                 .and_then(|url| normalize_loopback_ws_url(&url).ok())
                 .filter(|url| browser_endpoint_port(url) == Some(port))
             else {

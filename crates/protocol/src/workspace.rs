@@ -152,12 +152,16 @@ pub struct SessionProcessEntry {
     pub is_root: bool,
 }
 
-/// Hub 宿主机真实浏览器实况状态（自动发现已有调试浏览器或按需拉起本机 Chrome）。
+/// Hub 宿主机真实浏览器实况状态（按需拉起隔离 Chrome，并标记是否具备本机可见窗口）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 pub struct WebBrowserInfo {
     pub port: u16,
     pub targets: Vec<CdpTargetInfo>,
+    /// 宿主机浏览器是否以真实可见桌面窗口运行（桌面端同机连接时可直接唤起原生 Chrome 窗口操作）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub headed: bool,
 }
 
 /// Hub 本机 CDP 浏览器可附着页面目标。
@@ -222,6 +226,8 @@ pub enum WebCdpInputEvent {
 pub enum WebCdpNavAction {
     Goto { url: String },
     Reload,
+    Back,
+    Forward,
 }
 
 /// 托管后台任务类型（后台命令或定时唤醒）。

@@ -324,6 +324,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         tabOwners.delete(command.target_id);
         mockTabs = mockTabs.filter((t) => t.id !== command.target_id);
         return { type: "ok" };
+      case "web_browser_focus":
       case "web_cdp_attach":
       case "web_cdp_resize":
       case "web_cdp_detach":

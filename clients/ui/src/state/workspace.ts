@@ -164,6 +164,20 @@ export async function createWebTab(
 export const closeCdpTab = (port: number, targetId: string) =>
   callOk({ type: "web_cdp_close_tab", port, target_id: targetId });
 
+export const focusBrowserTab = (
+  port: number,
+  targetId: string,
+  sessionId: string,
+  action?: WebCdpNavAction,
+) =>
+  callOk({
+    type: "web_browser_focus",
+    port,
+    target_id: targetId,
+    session_id: sessionId,
+    ...(action ? { action } : {}),
+  });
+
 export const attachCdp = (
   sessionId: string,
   tabId: string,

@@ -3,15 +3,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
-import { capabilities } from "../../state/connection";
+import { capabilities, isOnThisMachine } from "../../state/connection";
 import { errorLine, reportError, toError } from "../../state/errors";
 import { useMesh } from "../../state/store";
-import type { CdpTargetInfo, PanelTabItem, Session } from "../../state/types";
+import type { CdpTargetInfo, PanelTabItem, Session, WebCdpNavAction } from "../../state/types";
 import { getWebSyncGen, syncWebTabs } from "../../state/ui";
 import {
   attachCdp,
   detachCdp,
   ensureWebBrowser,
+  focusBrowserTab,
   listCdpTargets,
   navigateCdp,
   onWorkspaceEvent,
@@ -46,22 +47,29 @@ function isHubOnline(hubId: string | null): boolean {
 export function WebTab(props: { session: Session; tab: PanelTabItem }) {
   const { session, tab } = props;
   const hubId = useMesh((s) => s.hubId);
+  const activeHub = useMesh((s) => s.hubs.find((h) => h.hubId === s.hubId));
   const connected = useMesh((s) => s.connection.state === "connected");
   const target = tab.cdpTarget ?? null;
   const port = tab.cdpPort ?? null;
   const rootOwnerId = session.parent_id ?? session.id;
   const hasHardwareKeyboard = capabilities().hasHardwareKeyboard;
+  const canUseNativeWindow = Boolean(
+    hasHardwareKeyboard && isOnThisMachine(activeHub) && tab.cdpHeaded && port && target,
+  );
 
   const [error, setError] = useState<string | null>(null);
   const [urlInput, setUrlInput] = useState("");
   const [showKeyboard, setShowKeyboard] = useState(false);
   const [textInput, setTextInput] = useState("");
+  const [embedPreview, setEmbedPreview] = useState(false);
+  const nativeMode = canUseNativeWindow && !embedPreview;
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const frameSinkRef = useRef<StageFrameSink | null>(null);
   const frameSizeRef = useRef({ width: 1280, height: 800 });
   const urlEditingRef = useRef(false);
   const attachedTabRef = useRef<string | null>(null);
+  const lastAutoFocusedRef = useRef<string | null>(null);
   const pendingNavRef = useRef<{ targetId: string; url: string } | null>(null);
   const metaRef = useRef<WebAttachMeta>(emptyAttachMeta());
   const lifeRef = useRef({
@@ -129,7 +137,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
       const info = await ensureWebBrowser(scope.sessionId).catch(() => null);
       if (info && scope.isCurrent()) {
         liveRef.current.port = info.port;
-        syncWebTabs(scope.sessionId, info.port, info.targets, null, syncGen);
+        syncWebTabs(scope.sessionId, info.port, info.targets, null, syncGen, Boolean(info.headed));
       }
     }
   }, [captureScope]);
@@ -248,15 +256,64 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     };
   }, []);
 
-  // 会话、Hub、连接态或选定页面变化时清理旧画面与连接，再按当前目标附着。
+  // 会话、Hub、连接态或选定页面变化时清理旧画面与连接；桌面同机真窗口模式下跳过内嵌推流，避免挤压真实 Chrome 视口。
   useEffect(() => {
-    if (!hubId || !connected) {
+    if (!hubId || !connected || nativeMode) {
       resetScope();
       return;
     }
     if (liveRef.current.target) void connectTarget(liveRef.current.target);
     return () => resetScope();
-  }, [hubId, connected, session.id, target?.id, target?.ws_url, connectTarget, resetScope]);
+  }, [
+    hubId,
+    connected,
+    nativeMode,
+    session.id,
+    target?.id,
+    target?.ws_url,
+    connectTarget,
+    resetScope,
+  ]);
+
+  const openNativeWindow = useCallback(
+    async (action?: WebCdpNavAction) => {
+      const scope = captureScope();
+      const curTarget = liveRef.current.target;
+      const curPort = liveRef.current.port;
+      if (!scope || !curTarget || !curPort) return;
+      try {
+        await focusBrowserTab(curPort, curTarget.id, scope.sessionId, action);
+        if (action && scope.isCurrent()) {
+          scheduleScopedTimer(lifeRef.current.timers, scope, () => void refreshTargets(), 500);
+        }
+      } catch (err) {
+        if (!scope.isCurrent()) return;
+        if (toError(err).code === "browser_connection") void refreshTargets();
+        else reportError(err);
+      }
+    },
+    [captureScope, refreshTargets],
+  );
+
+  // 桌面同机真窗口模式：每个新切入的标签页自动把真实 Chrome 窗口切到前台一次，之后不抢焦点。
+  useEffect(() => {
+    if (!hubId || !connected || !nativeMode || !port || !target?.id) {
+      lastAutoFocusedRef.current = null;
+      return;
+    }
+    const key = `${hubId}:${session.id}:${target.id}`;
+    if (lastAutoFocusedRef.current === key) return;
+    lastAutoFocusedRef.current = key;
+    void openNativeWindow();
+  }, [hubId, connected, nativeMode, port, session.id, target?.id, openNativeWindow]);
+
+  // 用户在真实 Chrome 窗口跳转完切回 MeshAgent 时，自动同步当前网址与标签标题。
+  useEffect(() => {
+    if (!hubId || !connected || !nativeMode) return;
+    const onFocus = () => void refreshTargets();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [hubId, connected, nativeMode, refreshTargets]);
 
   useEffect(() => {
     if (!connected) {
@@ -270,7 +327,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
 
   // 订阅实时画面帧，切会话/切 Hub/断线时立即解绑旧监听并丢弃迟到事件。
   useEffect(() => {
-    if (!hubId || !connected) return;
+    if (!hubId || !connected || nativeMode) return;
     return onWorkspaceEvent((env) => {
       const scope = captureScope();
       if (!scope || scope.hubId !== hubId) return;
@@ -328,10 +385,10 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
   }, [hubId, connected, session.id, rootOwnerId, captureScope, connectTarget, refreshTargets]);
 
   useEffect(() => {
-    if (!hubId || !connected || !target?.id) return;
+    if (!hubId || !connected || nativeMode || !target?.id) return;
     void syncViewport();
     return observeElementResize(stageRef.current, () => void syncViewport());
-  }, [hubId, connected, target?.id, syncViewport]);
+  }, [hubId, connected, nativeMode, target?.id, syncViewport]);
 
   const goToUrl = async () => {
     const scope = captureScope();
@@ -340,6 +397,10 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     const url = normalizeWebUrl(urlInput);
     if (!url) return;
     setUrlInput(url);
+    if (nativeMode) {
+      await openNativeWindow({ kind: "goto", url });
+      return;
+    }
     try {
       const id = attachedTabRef.current;
       if (id) {
@@ -356,25 +417,31 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     }
   };
 
-  const reloadingRef = useRef(false);
-  const reloadCurrentPage = async () => {
-    if (reloadingRef.current) return;
+  const navBusyRef = useRef(false);
+  const runNavAction = async (
+    action: Extract<WebCdpNavAction, { kind: "back" | "forward" | "reload" }>,
+  ) => {
+    if (navBusyRef.current) return;
     const scope = captureScope();
     if (!scope || !target) return;
-    reloadingRef.current = true;
+    navBusyRef.current = true;
     try {
+      if (nativeMode) {
+        await openNativeWindow(action);
+        return;
+      }
       const id =
         attachedTabRef.current ??
         (metaRef.current.pendingTabId ? null : await connectTarget(target));
       if (!id || !scope.isCurrent() || attachedTabRef.current !== id) return;
-      await navigateCdp(id, { kind: "reload" });
+      await navigateCdp(id, action);
       if (scope.isCurrent()) {
         scheduleScopedTimer(lifeRef.current.timers, scope, () => void refreshTargets(), 600);
       }
     } catch (err) {
       if (scope.isCurrent()) reportError(err);
     } finally {
-      reloadingRef.current = false;
+      navBusyRef.current = false;
     }
   };
 
@@ -392,6 +459,20 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
   return (
     <div className={styles.root}>
       <div className={styles.navBar}>
+        <IconButton
+          title="后退"
+          disabled={!connected || !target}
+          onClick={() => void runNavAction({ kind: "back" })}
+        >
+          <Icon name="back" size={14} />
+        </IconButton>
+        <IconButton
+          title="前进"
+          disabled={!connected || !target}
+          onClick={() => void runNavAction({ kind: "forward" })}
+        >
+          <Icon name="forward" size={14} />
+        </IconButton>
         <WebAddressForm
           value={urlInput}
           disabled={!connected}
@@ -404,10 +485,19 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
         <IconButton
           title="刷新"
           disabled={!connected || !target}
-          onClick={() => void reloadCurrentPage()}
+          onClick={() => void runNavAction({ kind: "reload" })}
         >
           <Icon name="refresh" size={14} />
         </IconButton>
+        {canUseNativeWindow && embedPreview ? (
+          <IconButton
+            title="切到 Chrome 窗口"
+            disabled={!connected || !target}
+            onClick={() => setEmbedPreview(false)}
+          >
+            <Icon name="external" size={14} />
+          </IconButton>
+        ) : null}
         {hasHardwareKeyboard ? null : (
           <IconButton
             title="输入键盘"
@@ -421,29 +511,58 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
       </div>
 
       <div className={styles.stageShell}>
-        <WebStage
-          stageRef={stageRef}
-          attachedTabRef={attachedTabRef}
-          onFirstPaint={markFrameReceived}
-          onFrameDecoded={markFrameReceived}
-          frameSinkRef={frameSinkRef}
-          scopeKey={stageScopeKey}
-          emptyText={emptyText}
-        />
-        {connected && error ? (
-          <div className={`${styles.errorWrap} ${styles.stageError}`} role="alert">
-            <div className={styles.errorText}>{error}</div>
-            <Button
-              size="sm"
-              variant="primary"
-              onClick={() => {
-                if (target) void connectTarget(target);
-              }}
-            >
-              重试连接
-            </Button>
+        {nativeMode && target ? (
+          <div className={styles.nativeCard}>
+            <div className={styles.nativeIcon}>
+              <Icon name="globe" size={22} />
+            </div>
+            <div className={styles.nativeTitle}>{tab.title}</div>
+            <div className={styles.nativeUrl}>
+              {isBlankBrowserUrl(target.url)
+                ? "在上方地址栏输入网址，或直接切到 Chrome 窗口浏览"
+                : target.url}
+            </div>
+            <div className={styles.nativeHint}>
+              正在本机专属 Chrome 窗口中以原生画质运行，登录状态与 AI 实时共享。
+            </div>
+            <div className={styles.nativeActions}>
+              <Button size="sm" variant="primary" onClick={() => void openNativeWindow()}>
+                <Icon name="external" size={13} />
+                切到 Chrome 窗口
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => setEmbedPreview(true)}>
+                <Icon name="eye" size={13} />
+                在面板内预览
+              </Button>
+            </div>
           </div>
-        ) : null}
+        ) : (
+          <>
+            <WebStage
+              stageRef={stageRef}
+              attachedTabRef={attachedTabRef}
+              onFirstPaint={markFrameReceived}
+              onFrameDecoded={markFrameReceived}
+              frameSinkRef={frameSinkRef}
+              scopeKey={stageScopeKey}
+              emptyText={emptyText}
+            />
+            {connected && error ? (
+              <div className={`${styles.errorWrap} ${styles.stageError}`} role="alert">
+                <div className={styles.errorText}>{error}</div>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={() => {
+                    if (target) void connectTarget(target);
+                  }}
+                >
+                  重试连接
+                </Button>
+              </div>
+            ) : null}
+          </>
+        )}
       </div>
 
       {!hasHardwareKeyboard && connected && showKeyboard ? (

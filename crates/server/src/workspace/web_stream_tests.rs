@@ -467,3 +467,81 @@ async fn abandoned_eval_releases_its_slot_before_next_request() {
     .await
     .unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn init_enables_drag_interception_supports_back_forward_and_unfreezes_dynamic_updates() {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let (hub, browser) = duplex(16 * 1024);
+        let ws = WebSocketStream::from_raw_socket(hub, Role::Client, None).await;
+        let mut browser = WebSocketStream::from_raw_socket(browser, Role::Server, None).await;
+        let (ctrl, ctrl_rx) = mpsc::channel(8);
+        let rx = mailbox();
+        let task = tokio::spawn(run_cdp_loop(
+            ws,
+            ctrl_rx,
+            rx.clone(),
+            1,
+            "session".into(),
+            "tab".into(),
+            CdpViewport::from_request(1280, 800, Some(2), Some(false)),
+        ));
+
+        // 1. 初始化必须打开 Input.setInterceptDrags，杜绝触发 macOS CoreDrag 死锁。
+        let drag_cmd = next_command(&mut browser, "Input.setInterceptDrags").await;
+        assert_eq!(drag_cmd["params"]["enabled"], true);
+
+        let shot = next_command(&mut browser, "Page.captureScreenshot").await;
+        send_json(
+            &mut browser,
+            json!({"id": shot["id"], "result": {"data": "settled-webp"}}),
+        )
+        .await;
+        assert_eq!(next_image(&rx).await, "settled-webp");
+
+        // 2. 被拦截的原生拖拽事件应静默吸收，不中断实况流。
+        send_json(
+            &mut browser,
+            json!({"method": "Input.dragIntercepted", "params": {"data": {}}}),
+        )
+        .await;
+
+        // 3. 超过短保护窗后的真实动态更新（弹窗/二维码刷新/倒计时）应立即放行，不再冻屏 1.8s。
+        tokio::time::advance(HI_RES_HOLD_WINDOW + Duration::from_millis(20)).await;
+        screencast(&mut browser, 7, "popup-live-jpeg").await;
+        assert_eq!(next_image(&rx).await, "popup-live-jpeg");
+
+        // 4. 后退与前进走原生 Page.getNavigationHistory -> Page.navigateToHistoryEntry。
+        ctrl.send(CdpControl::Navigate(CdpNav::Back)).await.unwrap();
+        let hist_back = next_command(&mut browser, "Page.getNavigationHistory").await;
+        send_json(
+            &mut browser,
+            json!({
+                "id": hist_back["id"],
+                "result": { "currentIndex": 1, "entries": [{"id": 10}, {"id": 20}, {"id": 30}] }
+            }),
+        )
+        .await;
+        let nav_back = next_command(&mut browser, "Page.navigateToHistoryEntry").await;
+        assert_eq!(nav_back["params"]["entryId"], 10);
+
+        ctrl.send(CdpControl::Navigate(CdpNav::Forward))
+            .await
+            .unwrap();
+        let hist_fwd = next_command(&mut browser, "Page.getNavigationHistory").await;
+        send_json(
+            &mut browser,
+            json!({
+                "id": hist_fwd["id"],
+                "result": { "currentIndex": 1, "entries": [{"id": 10}, {"id": 20}, {"id": 30}] }
+            }),
+        )
+        .await;
+        let nav_fwd = next_command(&mut browser, "Page.navigateToHistoryEntry").await;
+        assert_eq!(nav_fwd["params"]["entryId"], 30);
+
+        drop(ctrl);
+        assert!(matches!(task.await.unwrap(), CdpLoopExit::Normal));
+    })
+    .await
+    .unwrap();
+}

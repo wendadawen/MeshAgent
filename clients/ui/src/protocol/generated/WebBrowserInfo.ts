@@ -2,6 +2,10 @@
 import type { CdpTargetInfo } from "./CdpTargetInfo";
 
 /**
- * Hub 宿主机真实浏览器实况状态（自动发现已有调试浏览器或按需拉起本机 Chrome）。
+ * Hub 宿主机真实浏览器实况状态（按需拉起隔离 Chrome，并标记是否具备本机可见窗口）。
  */
-export type WebBrowserInfo = { port: number, targets: Array<CdpTargetInfo>, };
+export type WebBrowserInfo = { port: number, targets: Array<CdpTargetInfo>, 
+/**
+ * 宿主机浏览器是否以真实可见桌面窗口运行（桌面端同机连接时可直接唤起原生 Chrome 窗口操作）。
+ */
+headed?: boolean, };

@@ -422,3 +422,131 @@ async fn monitor_attributes_opener_popups_including_initial_discover_and_ignores
     .await
     .map_err(|e| e.to_string())?
 }
+
+#[tokio::test]
+async fn activate_browser_restores_only_current_owner_and_focus_enforces_ownership()
+-> Result<(), String> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let browser_url = format!("ws://127.0.0.1:{port}/devtools/browser/lazy-restore");
+        let version = json!({ "webSocketDebuggerUrl": browser_url }).to_string();
+        let pages: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let opened_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let page_methods: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+        let (p_srv, u_srv, m_srv) = (
+            Arc::clone(&pages),
+            Arc::clone(&opened_urls),
+            Arc::clone(&page_methods),
+        );
+        let server = tokio::spawn(async move {
+            let seq = AtomicUsize::new(0);
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut socket, _)) = accepted else { break };
+                        let version = version.clone();
+                        let (pages, opened_urls, page_methods) =
+                            (Arc::clone(&p_srv), Arc::clone(&u_srv), Arc::clone(&m_srv));
+                        let next = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        tokio::spawn(async move {
+                            let mut peek = [0u8; 512];
+                            let Ok(n) = socket.peek(&mut peek).await else { return };
+                            let head = String::from_utf8_lossy(&peek[..n]).into_owned();
+                            if head.to_ascii_lowercase().contains("upgrade: websocket") {
+                                let is_page = head.contains("/devtools/page/");
+                                if let Ok(mut ws) = tokio_tungstenite::accept_async(socket).await {
+                                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                                        if let Ok(cmd) = serde_json::from_str::<Value>(&text)
+                                            && let Some(id) = cmd.get("id").and_then(Value::as_u64)
+                                        {
+                                            let method = cmd["method"].as_str().unwrap_or("");
+                                            if is_page {
+                                                page_methods.lock().await.push(method.to_owned());
+                                            }
+                                            let res = if method == "Browser.getWindowForTarget" {
+                                                json!({"windowId": 7, "bounds": {"windowState": "normal"}})
+                                            } else {
+                                                json!({})
+                                            };
+                                            let _ = ws.send(Message::Text(json!({ "id": id, "result": res }).to_string().into())).await;
+                                        }
+                                    }
+                                }
+                                return;
+                            }
+                            let req = read_req(&mut socket).await;
+                            let first = req.lines().next().unwrap_or("");
+                            let body = if first.starts_with("GET /json/version ") {
+                                version
+                            } else if first.starts_with("GET /json/list ") {
+                                Value::Array(pages.lock().await.clone()).to_string()
+                            } else if first.starts_with("PUT /json/new") || first.starts_with("GET /json/new") {
+                                let url = first.split_whitespace().nth(1).unwrap_or("").to_owned();
+                                opened_urls.lock().await.push(url.clone());
+                                let id = format!("t-restored-{next}");
+                                let item = json!({
+                                    "id": id, "type": "page", "title": "Restored", "url": url,
+                                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/{id}"),
+                                });
+                                pages.lock().await.push(item.clone());
+                                item.to_string()
+                            } else {
+                                "{}".into()
+                            };
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("mesh-web-lazy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        let (tx, _) = broadcast::channel(16);
+        let manager = WebPreviewManager::new(dir.clone(), tx);
+        {
+            let mut owners = manager.tab_owners.lock().await;
+            owners.select_browser("ws://127.0.0.1:9999/devtools/browser/old", &[]);
+            owners.register("old-a", "root-a", Some("https://a.example/"));
+            owners.register("old-b", "root-b", Some("https://b.example/"));
+        }
+
+        // 仅激活 root-a：只能恢复 root-a 的历史页，绝不偷偷唤醒 root-b 的旧页面。
+        let a_tabs = manager.activate_browser(port, "root-a").await.map_err(|e| e.to_string())?;
+        assert_eq!(a_tabs.len(), 1);
+        assert_eq!(opened_urls.lock().await.len(), 1);
+        assert_eq!(manager.tab_owners.lock().await.pending_restore_for("root-b").len(), 1);
+
+        // focus_browser_tab 拒绝越权会话，对合法会话清理视口覆写、置顶并跳转。
+        let tid = a_tabs[0].id.clone();
+        assert!(manager.focus_browser_tab(port, &tid, "root-b", None).await.is_err());
+        manager
+            .focus_browser_tab(
+                port,
+                &tid,
+                "root-a",
+                Some(WebCdpNavAction::Goto { url: "https://cn.aliyun.com/".into() }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let methods = page_methods.lock().await.clone();
+        assert!(methods.contains(&"Emulation.clearDeviceMetricsOverride".to_owned()));
+        assert!(methods.contains(&"Page.bringToFront".to_owned()));
+        assert!(methods.contains(&"Page.navigate".to_owned()));
+
+        manager.monitor.lock().await.take();
+        let _ = stop_tx.send(());
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    })
+    .await
+    .map_err(|_| "测试超时".to_owned())?
+}
