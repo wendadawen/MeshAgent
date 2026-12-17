@@ -69,7 +69,6 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
   const frameSizeRef = useRef({ width: 1280, height: 800 });
   const urlEditingRef = useRef(false);
   const attachedTabRef = useRef<string | null>(null);
-  const lastAutoFocusedRef = useRef<string | null>(null);
   const pendingNavRef = useRef<{ targetId: string; url: string } | null>(null);
   const metaRef = useRef<WebAttachMeta>(emptyAttachMeta());
   const lifeRef = useRef({
@@ -255,76 +254,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     };
   }, []);
 
-  // 会话、Hub、连接态或选定页面变化时清理旧画面与连接；桌面同机真窗口模式下跳过内嵌推流，避免挤压真实 Chrome 视口。
-  useEffect(() => {
-    if (!hubId || !connected || nativeMode) {
-      resetScope();
-      return;
-    }
-    if (liveRef.current.target) void connectTarget(liveRef.current.target);
-    return () => resetScope();
-  }, [
-    hubId,
-    connected,
-    nativeMode,
-    session.id,
-    target?.id,
-    target?.ws_url,
-    connectTarget,
-    resetScope,
-  ]);
-
-  const openNativeWindow = useCallback(
-    async (action?: WebCdpNavAction) => {
-      const scope = captureScope();
-      const curTarget = liveRef.current.target;
-      const curPort = liveRef.current.port;
-      if (!scope || !curTarget || !curPort) return;
-      try {
-        await focusBrowserTab(curPort, curTarget.id, scope.sessionId, action);
-        if (action && scope.isCurrent()) {
-          scheduleScopedTimer(lifeRef.current.timers, scope, () => void refreshTargets(), 500);
-        }
-      } catch (err) {
-        if (!scope.isCurrent()) return;
-        if (toError(err).code === "browser_connection") void refreshTargets();
-        else reportError(err);
-      }
-    },
-    [captureScope, refreshTargets],
-  );
-
-  // 桌面同机真窗口模式：每个新切入的标签页自动把真实 Chrome 窗口切到前台一次，之后不抢焦点。
-  useEffect(() => {
-    if (!hubId || !connected || !nativeMode || !port || !target?.id) {
-      lastAutoFocusedRef.current = null;
-      return;
-    }
-    const key = `${hubId}:${session.id}:${target.id}`;
-    if (lastAutoFocusedRef.current === key) return;
-    lastAutoFocusedRef.current = key;
-    void openNativeWindow();
-  }, [hubId, connected, nativeMode, port, session.id, target?.id, openNativeWindow]);
-
-  // 用户在真实 Chrome 窗口跳转完切回 MeshAgent 时，自动同步当前网址与标签标题。
-  useEffect(() => {
-    if (!hubId || !connected || !nativeMode) return;
-    const onFocus = () => void refreshTargets();
-    window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
-  }, [hubId, connected, nativeMode, refreshTargets]);
-
-  useEffect(() => {
-    if (!connected) {
-      setUrlInput("");
-      return;
-    }
-    if (!urlEditingRef.current && target?.url && !isBlankBrowserUrl(target.url)) {
-      setUrlInput(target.url);
-    }
-  }, [connected, target]);
-
-  // 订阅实时画面帧，切会话/切 Hub/断线时立即解绑旧监听并丢弃迟到事件。
+  // 订阅实时画面帧，声明在 connectTarget 之前并依赖 nativeMode，保证切入面板内预览时先建监听再建流。
   useEffect(() => {
     if (!hubId || !connected || nativeMode) return;
     return onWorkspaceEvent((env) => {
@@ -384,7 +314,73 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
         }
       }
     });
-  }, [hubId, connected, session.id, rootOwnerId, captureScope, connectTarget, refreshTargets]);
+  }, [
+    hubId,
+    connected,
+    nativeMode,
+    session.id,
+    rootOwnerId,
+    captureScope,
+    connectTarget,
+    refreshTargets,
+  ]);
+
+  // 会话、Hub、连接态或选定页面变化时清理旧画面与连接；桌面同机真窗口模式下跳过内嵌推流，避免挤压真实 Chrome 视口。
+  useEffect(() => {
+    if (!hubId || !connected || nativeMode) {
+      resetScope();
+      return;
+    }
+    if (liveRef.current.target) void connectTarget(liveRef.current.target);
+    return () => resetScope();
+  }, [
+    hubId,
+    connected,
+    nativeMode,
+    session.id,
+    target?.id,
+    target?.ws_url,
+    connectTarget,
+    resetScope,
+  ]);
+
+  const openNativeWindow = useCallback(
+    async (action?: WebCdpNavAction) => {
+      const scope = captureScope();
+      const curTarget = liveRef.current.target;
+      const curPort = liveRef.current.port;
+      if (!scope || !curTarget || !curPort) return;
+      try {
+        await focusBrowserTab(curPort, curTarget.id, scope.sessionId, action);
+        if (action && scope.isCurrent()) {
+          scheduleScopedTimer(lifeRef.current.timers, scope, () => void refreshTargets(), 500);
+        }
+      } catch (err) {
+        if (!scope.isCurrent()) return;
+        if (toError(err).code === "browser_connection") void refreshTargets();
+        else reportError(err);
+      }
+    },
+    [captureScope, refreshTargets],
+  );
+
+  // 用户在真实 Chrome 窗口跳转完切回 MeshAgent 时，自动同步当前网址与标签标题。
+  useEffect(() => {
+    if (!hubId || !connected || !nativeMode) return;
+    const onFocus = () => void refreshTargets();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [hubId, connected, nativeMode, refreshTargets]);
+
+  useEffect(() => {
+    if (!connected) {
+      setUrlInput("");
+      return;
+    }
+    if (!urlEditingRef.current) {
+      setUrlInput(target?.url && !isBlankBrowserUrl(target.url) ? target.url : "");
+    }
+  }, [connected, target]);
 
   useEffect(() => {
     if (!hubId || !connected || nativeMode || !target?.id) return;

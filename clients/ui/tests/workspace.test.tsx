@@ -389,11 +389,15 @@ describe("工作区套件、提问卡片与服务日志", () => {
 
     fireEvent.click(view.getByTitle("新建网页标签"));
     await view.findByText("切到 Chrome 窗口");
+    // 点开标签页不主动弹窗抢焦点，也不自动发 web_cdp_attach 挤压真 Chrome 视口。
+    expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_browser_focus")).toBe(false);
+    expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_cdp_attach")).toBe(false);
+
+    // 只有用户主动点击「切到 Chrome 窗口」时才唤起真实 Chrome 窗口。
+    fireEvent.click(view.getByText("切到 Chrome 窗口"));
     await waitFor(() => {
       expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_browser_focus")).toBe(true);
     });
-    // 真窗口模式不自动发 web_cdp_attach，避免挤压真 Chrome 窗口视口。
-    expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_cdp_attach")).toBe(false);
 
     // 地址栏与后退/前进按钮均直达 web_browser_focus。
     const addr = view.getByPlaceholderText("输入网址后按回车…") as HTMLInputElement;
@@ -428,15 +432,47 @@ describe("工作区套件、提问卡片与服务日志", () => {
       ).toBe(true);
     });
 
-    // 切进「在面板内预览」才附着 CDP 实况流，再点「切到 Chrome 窗口」立即断开并归还真窗口。
+    // 切进「在面板内预览」必须真正建立帧监听、接收首帧并消除“等待画面…”，再点「切到 Chrome 窗口」立即断开。
+    vi.stubGlobal(
+      "Image",
+      class {
+        decode() {
+          return Promise.resolve();
+        }
+      },
+    );
     fireEvent.click(view.getByText("在面板内预览"));
+    let attachedTabId = "";
     await waitFor(() => {
-      expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_cdp_attach")).toBe(true);
+      const hit = invokeSpy.mock.calls.find(([, cmd]) => cmd.type === "web_cdp_attach");
+      expect(hit).toBeTruthy();
+      if (hit && hit[1].type === "web_cdp_attach") attachedTabId = hit[1].tab_id;
+    });
+    expect(view.queryByText("等待画面…")).toBeTruthy();
+    act(() => {
+      emitWorkspaceEvent({
+        seq: 0,
+        ts: Date.now(),
+        session_id: session.id,
+        event: {
+          type: "web_screencast_frame",
+          tab_id: attachedTabId,
+          target_url: "https://cn.aliyun.com/",
+          title: "阿里云",
+          image_base64: "iVBORw0KGgo=",
+          width: 1280,
+          height: 800,
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(view.queryByText("等待画面…")).toBeNull();
     });
     fireEvent.click(view.getByTitle("切到 Chrome 窗口"));
     await waitFor(() => {
       expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_cdp_detach")).toBe(true);
     });
     await view.findByText("在面板内预览");
+    vi.unstubAllGlobals();
   });
 });
