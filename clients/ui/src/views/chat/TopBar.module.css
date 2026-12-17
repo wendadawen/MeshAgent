@@ -120,9 +120,19 @@
   background: var(--color-err);
 }
 
+.collabDotActive {
+  background: var(--color-accent);
+}
+
 .info {
   width: min(348px, calc(100vw - 16px));
   padding: 10px 14px 12px;
+}
+
+.collabPop {
+  width: min(440px, calc(100vw - 16px));
+  padding: 0;
+  overflow: hidden;
 }
 
 .uh {

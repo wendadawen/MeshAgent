@@ -1,17 +1,20 @@
 // 对话顶栏：返回 / 展开侧栏、可改名标题、路径、单一上下文与额度入口胶囊、搜索与工作区开关。
 
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { IconButton, ProgressBar } from "../../components/controls";
 import { Popover } from "../../components/overlays";
-import { rename } from "../../state/actions";
+import { rename, selectSession } from "../../state/actions";
 import { registerBackHandler } from "../../state/back";
+import { EMPTY_COLLAB, summarizeCollab } from "../../state/collaboration";
 import { formatResetIn, limit, tailPath, titleOf, tokens, VENDOR_NAME } from "../../state/format";
+import { useSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { copyText, setNarrowView, togglePanel } from "../../state/ui";
 import { useDismiss, useNow } from "../hooks";
+import { CollaborationPopover } from "./Collaboration";
 import { resolveSessionQuota } from "./QuotaPopover";
 import { SessionInfo } from "./SessionInfo";
 import styles from "./TopBar.module.css";
@@ -39,13 +42,39 @@ export const TopBar = memo(
   }) {
     const { session } = props;
     const [infoOpen, setInfoOpen] = useState(false);
+    const [collabOpen, setCollabOpen] = useState(false);
     const [editingTitle, setEditingTitle] = useState(false);
     const [cancelTitleTick, setCancelTitleTick] = useState(0);
     const infoRef = useRef<HTMLDivElement>(null);
+    const collabRef = useRef<HTMLDivElement>(null);
     const panelOpen = useMesh((s) => s.panels[session.id]?.open ?? false);
     const quotas = useMesh((s) => s.quotas);
+    const parent = useSession(session.parent_id);
+    const collabChildren = useMesh((s) =>
+      !session.parent_id ? (s.collabs[session.id] ?? EMPTY_COLLAB) : EMPTY_COLLAB,
+    );
+    const sessionChildCount = useMesh((s) =>
+      !session.parent_id
+        ? s.sessions.reduce((n, x) => n + (x.parent_id === session.id ? 1 : 0), 0)
+        : 0,
+    );
+    const childCount = Math.max(collabChildren.length, sessionChildCount);
+    const collabStats = useMemo(() => summarizeCollab(collabChildren), [collabChildren]);
+    const collabDotTone =
+      collabStats.waiting > 0
+        ? styles.quotaDotWarn
+        : collabStats.running > 0 || collabStats.preparing > 0
+          ? styles.collabDotActive
+          : null;
     const closeInfo = useCallback(() => setInfoOpen(false), []);
+    const closeCollab = useCallback(() => setCollabOpen(false), []);
     useDismiss(infoRef, infoOpen, closeInfo);
+    useDismiss(collabRef, collabOpen, closeCollab);
+
+    useEffect(() => {
+      setInfoOpen(false);
+      setCollabOpen(false);
+    }, [session.id]);
 
     useEffect(() => {
       if (!editingTitle) return;
@@ -108,6 +137,44 @@ export const TopBar = memo(
           ) : null}
         </div>
 
+        {session.parent_id ? (
+          <button
+            type="button"
+            className={styles.ctx}
+            title={parent ? `返回主会话：${titleOf(parent)}` : "返回主会话"}
+            aria-label="返回主会话"
+            onClick={() => selectSession(session.parent_id!)}
+          >
+            <Icon name="back" size={12} />
+            <span>{props.narrow ? "主会话" : "返回主会话"}</span>
+          </button>
+        ) : childCount > 0 ? (
+          <div className={styles.anchor} ref={collabRef}>
+            <button
+              type="button"
+              className={collabOpen ? `${styles.ctx} ${styles.ctxOn}` : styles.ctx}
+              title={`查看子会话（${childCount}）`}
+              aria-label={`子会话（${childCount}）`}
+              aria-expanded={collabOpen}
+              onClick={() => {
+                setInfoOpen(false);
+                setCollabOpen((v) => !v);
+              }}
+            >
+              <Icon name="branch" size={12} />
+              <span>{props.narrow ? `${childCount}` : `子会话 ${childCount}`}</span>
+              {collabDotTone ? (
+                <span className={`${styles.quotaDot} ${collabDotTone}`} aria-hidden="true" />
+              ) : null}
+            </button>
+            {collabOpen ? (
+              <Popover placement="below-end" className={styles.collabPop}>
+                <CollaborationPopover session={session} onClose={closeCollab} />
+              </Popover>
+            ) : null}
+          </div>
+        ) : null}
+
         <div className={styles.anchor} ref={infoRef}>
           <button
             type="button"
@@ -115,7 +182,10 @@ export const TopBar = memo(
             title={ctxTitle}
             aria-label={`会话与额度，${ctxTitle}`}
             aria-expanded={infoOpen}
-            onClick={() => setInfoOpen((v) => !v)}
+            onClick={() => {
+              setCollabOpen(false);
+              setInfoOpen((v) => !v);
+            }}
           >
             {pct === null ? null : (
               <span className={styles.ctxBar}>
@@ -158,6 +228,8 @@ export const TopBar = memo(
     prev.onExpand === next.onExpand &&
     prev.onToggleSearch === next.onToggleSearch &&
     prev.session.id === next.session.id &&
+    prev.session.parent_id === next.session.parent_id &&
+    prev.session.archived === next.session.archived &&
     prev.session.title === next.session.title &&
     prev.session.cwd === next.session.cwd &&
     prev.session.provider === next.session.provider &&

@@ -5,7 +5,7 @@ import { Icon, VendorMark } from "../../components/Icon";
 import { useKeyedLock, useSubmitLock } from "../../components/asyncHooks";
 import { Button, IconButton, Tag } from "../../components/controls";
 import type { CollabChild, CollabTurn, CollabTurnStatus } from "../../protocol";
-import { interrupt, interruptAll } from "../../state/actions";
+import { interrupt, interruptAll, selectSession } from "../../state/actions";
 import {
   canInterruptAll,
   canInterruptChild,
@@ -42,12 +42,16 @@ const STATE_VIEW: Record<
 
 const EMPTY_OPEN_TURNS: Readonly<Record<string, boolean>> = {};
 
-export const Collaboration = memo(function Collaboration({ session }: { session: Session }) {
+/** 协作列表交互态（主对话底部卡片与顶栏弹层共用）：脏快照刷新、展开态、停止锁与跳转。 */
+function useCollabListState(
+  session: Session,
+  children: readonly CollabChild[],
+  onAfterOpenChild?: () => void,
+) {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
   const dirty = useMesh((s) => Boolean(s.collabDirty[session.id]));
-  const children = useMesh((s) => s.collabs[session.id] ?? EMPTY_COLLAB);
-  const [open, setOpen] = useState(false);
+  const sessions = useMesh((s) => s.sessions);
   const [showHistory, setShowHistory] = useState(false);
   const [openChild, setOpenChild] = useState<Record<string, boolean>>({});
   const [openTurnsByChild, setOpenTurnsByChild] = useState<Record<string, Record<string, boolean>>>(
@@ -61,52 +65,34 @@ export const Collaboration = memo(function Collaboration({ session }: { session:
   }, [connected, dirty, session.id, session.parent_id]);
 
   const { active, history } = useMemo(() => partitionCollabChildren(children), [children]);
+  const sessionIds = useMemo(() => new Set(sessions.map((s) => s.id)), [sessions]);
   const hasActiveBatch = active.length > 0;
-  const stats = useMemo(
-    () => summarizeCollab(hasActiveBatch ? active : children),
-    [hasActiveBatch, active, children],
-  );
   const canStopAll = canInterruptAll(session, children);
 
   const handleToggleChild = useCallback((childId: string) => {
     setOpenChild((m) => ({ ...m, [childId]: !m[childId] }));
   }, []);
-
   const handleToggleTurn = useCallback((childId: string, turnId: string) => {
-    setOpenTurnsByChild((prev) => {
-      const childMap = prev[childId];
-      return {
-        ...prev,
-        [childId]: { ...childMap, [turnId]: !childMap?.[turnId] },
-      };
-    });
+    setOpenTurnsByChild((prev) => ({
+      ...prev,
+      [childId]: { ...prev[childId], [turnId]: !prev[childId]?.[turnId] },
+    }));
   }, []);
-
   const handleStopChild = useCallback(
     (childId: string) => runStopChild(childId, () => interrupt(childId)),
     [runStopChild],
   );
-
   const handleStopAll = useCallback(
     () => runStopAll(() => interruptAll(session.id)),
     [runStopAll, session.id],
   );
-
-  if (
-    session.parent_id ||
-    children.length === 0 ||
-    (!session.archived && !open && isCollabAllSettledAndHandled(children))
-  ) {
-    return null;
-  }
-
-  const primaryList = hasActiveBatch ? active : history;
-  const busyHint =
-    stats.running > 0 && stats.waiting > 0
-      ? `${stats.running} 项运行中 · ${stats.waiting} 项待处理`
-      : stats.waiting > 0
-        ? `${stats.waiting} 项待处理`
-        : `${stats.running} 项运行中`;
+  const handleOpenChild = useCallback(
+    (childId: string) => {
+      onAfterOpenChild?.();
+      selectSession(childId);
+    },
+    [onAfterOpenChild],
+  );
 
   const renderChildList = (list: CollabChild[], label: string) => (
     <ul className={styles.list} aria-label={label}>
@@ -120,13 +106,54 @@ export const Collaboration = memo(function Collaboration({ session }: { session:
           openTurns={openTurnsByChild[child.child_id] ?? EMPTY_OPEN_TURNS}
           connected={connected}
           stopping={stoppingChild.has(child.child_id)}
+          canOpen={sessionIds.has(child.child_id)}
           onToggleChild={handleToggleChild}
           onToggleTurn={handleToggleTurn}
           onStopChild={handleStopChild}
+          onOpenChild={handleOpenChild}
         />
       ))}
     </ul>
   );
+
+  return {
+    connected,
+    active,
+    history,
+    hasActiveBatch,
+    canStopAll,
+    busyStop,
+    showHistory,
+    setShowHistory,
+    handleStopAll,
+    renderChildList,
+  };
+}
+
+export const Collaboration = memo(function Collaboration({ session }: { session: Session }) {
+  const children = useMesh((s) => s.collabs[session.id] ?? EMPTY_COLLAB);
+  const [open, setOpen] = useState(false);
+  const ctrl = useCollabListState(session, children);
+  const stats = useMemo(
+    () => summarizeCollab(ctrl.hasActiveBatch ? ctrl.active : children),
+    [ctrl.hasActiveBatch, ctrl.active, children],
+  );
+
+  if (
+    session.parent_id ||
+    children.length === 0 ||
+    (!session.archived && !open && isCollabAllSettledAndHandled(children))
+  ) {
+    return null;
+  }
+
+  const primaryList = ctrl.hasActiveBatch ? ctrl.active : ctrl.history;
+  const busyHint =
+    stats.running > 0 && stats.waiting > 0
+      ? `${stats.running} 项运行中 · ${stats.waiting} 项待处理`
+      : stats.waiting > 0
+        ? `${stats.waiting} 项待处理`
+        : `${stats.running} 项运行中`;
 
   return (
     <section className={styles.panel} aria-label="协作会话">
@@ -158,8 +185,8 @@ export const Collaboration = memo(function Collaboration({ session }: { session:
             {stats.interrupted > 0 ? (
               <span className={styles.muted}>· 已中断 {stats.interrupted}</span>
             ) : null}
-            {hasActiveBatch && history.length > 0 ? (
-              <span className={styles.muted}>· 历史 {history.length}</span>
+            {ctrl.hasActiveBatch && ctrl.history.length > 0 ? (
+              <span className={styles.muted}>· 历史 {ctrl.history.length}</span>
             ) : null}
           </span>
         </button>
@@ -167,15 +194,15 @@ export const Collaboration = memo(function Collaboration({ session }: { session:
 
       {open ? (
         <div className={styles.drawer}>
-          {canStopAll ? (
+          {ctrl.canStopAll ? (
             <div className={styles.toolbar}>
               <span className={styles.toolbarHint}>{busyHint}</span>
               <button
                 type="button"
                 className={styles.stopAllBtn}
-                disabled={!connected || busyStop}
+                disabled={!ctrl.connected || ctrl.busyStop}
                 title="停止主会话及全部运行中的协作"
-                onClick={handleStopAll}
+                onClick={ctrl.handleStopAll}
               >
                 <Icon name="stop" size={11} />
                 停止全部
@@ -184,28 +211,106 @@ export const Collaboration = memo(function Collaboration({ session }: { session:
           ) : null}
 
           <div className={styles.scrollBody}>
-            {renderChildList(primaryList, "协作项列表")}
+            {ctrl.renderChildList(primaryList, "协作项列表")}
 
-            {hasActiveBatch && history.length > 0 ? (
+            {ctrl.hasActiveBatch && ctrl.history.length > 0 ? (
               <div className={styles.historyBlock}>
                 <button
                   type="button"
                   className={styles.historyToggle}
-                  aria-expanded={showHistory}
-                  onClick={() => setShowHistory((v) => !v)}
+                  aria-expanded={ctrl.showHistory}
+                  onClick={() => ctrl.setShowHistory((v) => !v)}
                 >
                   <span className={styles.chev}>
-                    <Icon name={showHistory ? "chevD" : "chevR"} size={12} />
+                    <Icon name={ctrl.showHistory ? "chevD" : "chevR"} size={12} />
                   </span>
-                  <span>历史协作（{history.length}）</span>
+                  <span>历史协作（{ctrl.history.length}）</span>
                 </button>
-                {showHistory ? renderChildList(history, "历史协作列表") : null}
+                {ctrl.showHistory ? ctrl.renderChildList(ctrl.history, "历史协作列表") : null}
               </div>
             ) : null}
           </div>
         </div>
       ) : null}
     </section>
+  );
+});
+
+/** 顶栏常驻子会话弹层：始终可浏览当前主会话全部活跃与历史子会话，支持按轮回放与进入完整对话。 */
+export const CollaborationPopover = memo(function CollaborationPopover(props: {
+  session: Session;
+  onClose?: () => void;
+}) {
+  const { session, onClose } = props;
+  const storedCollab = useMesh((s) => s.collabs[session.id]);
+  const sessions = useMesh((s) => s.sessions);
+
+  // 若协作快照尚未落盘但会话列表已有直属子会话，先以基础元数据兜底展示避免空窗。
+  const children = useMemo<readonly CollabChild[]>(() => {
+    if (storedCollab && storedCollab.length > 0) return storedCollab;
+    const direct = sessions.filter((s) => s.parent_id === session.id);
+    if (direct.length === 0) return EMPTY_COLLAB;
+    return direct.map((s) => ({
+      child_id: s.id,
+      title: s.title,
+      provider: s.provider,
+      model: s.model,
+      status: s.status,
+      archived: s.archived,
+      turns: [],
+    }));
+  }, [storedCollab, sessions, session.id]);
+
+  const ctrl = useCollabListState(session, children, onClose);
+  const primaryList = ctrl.hasActiveBatch ? ctrl.active : ctrl.history;
+  const stats = useMemo(() => summarizeCollab(children), [children]);
+
+  return (
+    <div className={styles.popoverWrap} aria-label="子会话弹层">
+      <div className={styles.popoverHead}>
+        <span className={styles.popoverTitle}>
+          子会话
+          <span className={styles.ratio}>
+            {stats.done}/{stats.total}
+          </span>
+        </span>
+        {ctrl.canStopAll ? (
+          <button
+            type="button"
+            className={styles.stopAllBtn}
+            disabled={!ctrl.connected || ctrl.busyStop}
+            title="停止主会话及全部运行中的协作"
+            onClick={ctrl.handleStopAll}
+          >
+            <Icon name="stop" size={11} />
+            停止全部
+          </button>
+        ) : null}
+      </div>
+      <div className={styles.popoverBody}>
+        {primaryList.length === 0 ? (
+          <div className={styles.emptyNote}>暂无子会话</div>
+        ) : (
+          ctrl.renderChildList(primaryList, "子会话列表")
+        )}
+        {ctrl.hasActiveBatch && ctrl.history.length > 0 ? (
+          <div className={styles.historyBlock}>
+            <button
+              type="button"
+              className={styles.historyToggle}
+              aria-expanded={ctrl.showHistory}
+              onClick={() => ctrl.setShowHistory((v) => !v)}
+            >
+              <span className={styles.chev}>
+                <Icon name={ctrl.showHistory ? "chevD" : "chevR"} size={12} />
+              </span>
+              <span>历史子会话（{ctrl.history.length}）</span>
+            </button>
+            {ctrl.showHistory ? ctrl.renderChildList(ctrl.history, "历史子会话列表") : null}
+          </div>
+        ) : null}
+      </div>
+    </div>
   );
 });
 
@@ -217,9 +322,11 @@ const ChildRow = memo(function ChildRow(props: {
   openTurns: Readonly<Record<string, boolean>>;
   connected: boolean;
   stopping: boolean;
+  canOpen: boolean;
   onToggleChild: (childId: string) => void;
   onToggleTurn: (childId: string, turnId: string) => void;
   onStopChild: (childId: string) => void;
+  onOpenChild: (childId: string) => void;
 }) {
   const { child, parent } = props;
   const models = useModels(child.provider);
@@ -253,6 +360,17 @@ const ChildRow = memo(function ChildRow(props: {
             {child.archived ? <Tag>已归档</Tag> : null}
           </span>
         </button>
+        {props.canOpen ? (
+          <IconButton
+            size="sm"
+            className={styles.childActionBtn}
+            aria-label="打开子会话完整对话"
+            title="打开子会话完整对话"
+            onClick={() => props.onOpenChild(child.child_id)}
+          >
+            <Icon name="external" size={12} />
+          </IconButton>
+        ) : null}
         {canStop ? (
           <IconButton
             size="sm"

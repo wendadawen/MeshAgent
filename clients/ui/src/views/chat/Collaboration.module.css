@@ -151,10 +151,46 @@
   transition: background 0.12s var(--ease);
 }
 
+.childActionBtn,
 .childStopBtn {
   flex: none;
-  margin-right: 6px;
+  margin-right: 4px;
   color: var(--color-text-3);
+}
+
+.childStopBtn {
+  margin-right: 6px;
+}
+
+.popoverWrap {
+  font-size: var(--fs-ui);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-2);
+}
+
+.popoverHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 10px 6px 12px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-surface-sub);
+}
+
+.popoverTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-sm);
+  font-weight: 560;
+  color: var(--color-text);
+}
+
+.popoverBody {
+  max-height: min(62vh, 480px);
+  overflow-y: auto;
 }
 
 .historyBlock {

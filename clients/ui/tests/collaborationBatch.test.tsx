@@ -296,4 +296,57 @@ describe("协作批次聚焦、历史收纳与单项停止", () => {
     pushStatus("running");
     await waitFor(() => expect(turnCalls).toHaveLength(4));
   });
+
+  it("全部子会话结清隐藏底部卡片后，主会话顶栏常驻入口仍可查看历史子会话、进入完整对话并一键返回主会话", async () => {
+    useMesh.setState({ collabs: {}, collabDirty: {}, collabTurnEvents: {}, timelines: {} });
+    const bridge = createCollabMockBridge("collaboration");
+    stopBoot = connection.startConnection(bridge);
+    await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
+    await act(async () => {
+      useMesh.setState({
+        activeId: COLLAB_PARENT_ID,
+        mode: "chat",
+        narrowView: "chat",
+        newChat: null,
+        timelines: {},
+      });
+      await ensureLoaded(COLLAB_PARENT_ID);
+    });
+    // 模拟全部子会话都已跑完且主会话已处理完毕：底部协作卡片应自动收起，不占聊天区。
+    act(() => {
+      useMesh.setState((s) => ({
+        collabs: {
+          ...s.collabs,
+          [COLLAB_PARENT_ID]: (s.collabs[COLLAB_PARENT_ID] ?? []).map((child) => ({
+            ...child,
+            status: "idle",
+            turns: child.turns.map((turn) => ({
+              ...turn,
+              status: "done",
+              handled_at: turn.handled_at ?? 9999,
+            })),
+          })),
+        },
+      }));
+    });
+
+    render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
+    expect(screen.queryByRole("region", { name: "协作会话" })).toBeNull();
+
+    // 主会话顶栏常驻「子会话（4）」入口必须可见，点开即可看到全部跑过的子会话并展开回放。
+    const topBtn = screen.getByRole("button", { name: "子会话（4）" });
+    fireEvent.click(topBtn);
+    const pop = screen.getByRole("list", { name: "子会话列表" });
+    const row = pop.querySelector('[data-collab-child="s-collab-1"]');
+    if (!(row instanceof HTMLElement)) throw new Error("顶栏子会话弹层缺少已完成子会话 s-collab-1");
+    fireEvent.click(within(row).getByRole("button", { name: /协议核对/ }));
+    expect(within(row).getByRole("button", { name: /第 1 轮/ })).toBeTruthy();
+
+    // 点击「打开子会话完整对话」直接切入该子会话，顶栏立刻出现「返回主会话」按钮，点击一键返回主会话。
+    fireEvent.click(within(row).getByRole("button", { name: "打开子会话完整对话" }));
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("s-collab-1"));
+    const backBtn = await screen.findByRole("button", { name: "返回主会话" });
+    fireEvent.click(backBtn);
+    await waitFor(() => expect(useMesh.getState().activeId).toBe(COLLAB_PARENT_ID));
+  });
 });
