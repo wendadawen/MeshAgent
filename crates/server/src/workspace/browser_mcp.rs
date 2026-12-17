@@ -1,42 +1,31 @@
 //! `mesh-server browser-mcp` 轻量外部 MCP 透传进程：
 //!
-//! - 不内置任何浏览器自动化引擎，完全透传给标准外部 `@playwright/mcp@latest`；
-//! - 强制使用 Hub 签发的会话隔离回环 `--cdp-endpoint`，由 Hub 独占拉起隔离 Chrome for Testing / Chromium 并按根会话隔离标签页。
+//! - 不内置任何浏览器自动化引擎，透传给标准外部 `@playwright/mcp`；
+//! - 若本机 `~/.npm/_npx` 已缓存 `@playwright/mcp/cli.js`，直接用 `node` 启动，免去常驻 ~94MB 的 `npm exec` 包装进程；
+//! - 强制使用 Hub 签发的回环 `--cdp-endpoint`，按需唤醒宿主机单一托管 Chrome。
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
-use tokio_tungstenite::tungstenite::http::Uri;
+use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio_tungstenite::tungstenite::http::Uri;
 
 /// 启动默认共享浏览器 MCP 透明桥接进程（stdin/stdout 对接 Agent CLI，下游对接 `@playwright/mcp`）。
-///
-/// 强制要求传入 Hub 签发的回环 `--cdp-endpoint` 代理地址，拒绝无代理端口探测与非本机地址。
 pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), String> {
     let endpoint = validate_cdp_endpoint(cdp_endpoint)?;
     let enriched_path = mesh_execution::tool_search_path().unwrap_or_default();
-    let npx = find_npx_binary(&enriched_path)
-        .ok_or_else(|| "未找到 npx（请安装 Node.js 以启用默认浏览器 MCP）".to_owned())?;
-
     let output_dir = data_dir.join("browser-output");
     let _ = tokio::fs::create_dir_all(&output_dir).await;
-    let mut cmd = Command::new(&npx);
-    cmd.args([
-        "-y",
-        "@playwright/mcp@latest",
-        "--cdp-endpoint",
-        endpoint,
-        "--output-dir",
-    ])
-    .arg(output_dir)
-    .env("PATH", &enriched_path)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .kill_on_drop(true);
+
+    let mut cmd = build_playwright_command(&enriched_path, endpoint, &output_dir)?;
+    cmd.env("PATH", &enriched_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
 
@@ -65,7 +54,6 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), 
         }
     };
     tokio::pin!(output);
-    // 任一端断开都关闭子进程输入。仅排空尚未完成的输出，避免再次轮询已完成的 future。
     let (result, drained) = tokio::select! {
         r = forward_stdin(child_stdin) => (r, false),
         r = &mut output => (r, true),
@@ -78,8 +66,60 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), 
     result.map_err(|err| format!("浏览器 MCP 转发失败: {err}"))
 }
 
+fn build_playwright_command(
+    enriched_path: &OsString,
+    endpoint: &str,
+    output_dir: &Path,
+) -> Result<Command, String> {
+    if let Some(node) = find_binary(enriched_path, &["node.exe", "node"])
+        && let Some(cli_js) = find_cached_playwright_cli()
+    {
+        let mut cmd = Command::new(node);
+        cmd.arg(cli_js)
+            .args(["--cdp-endpoint", endpoint, "--output-dir"])
+            .arg(output_dir);
+        return Ok(cmd);
+    }
+    let npx = find_binary(enriched_path, &["npx.cmd", "npx.exe", "npx"])
+        .ok_or_else(|| "未找到 npx（请安装 Node.js 以启用默认浏览器 MCP）".to_owned())?;
+    let mut cmd = Command::new(npx);
+    cmd.args([
+        "-y",
+        "@playwright/mcp@latest",
+        "--cdp-endpoint",
+        endpoint,
+        "--output-dir",
+    ])
+    .arg(output_dir);
+    Ok(cmd)
+}
+
+fn find_cached_playwright_cli() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    find_cached_playwright_cli_in(&home.join(".npm/_npx"))
+}
+
+fn find_cached_playwright_cli_in(npx_root: &Path) -> Option<PathBuf> {
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    let entries = std::fs::read_dir(npx_root).ok()?;
+    for entry in entries.flatten() {
+        let cli = entry.path().join("node_modules/@playwright/mcp/cli.js");
+        if !cli.is_file() {
+            continue;
+        }
+        let mtime = std::fs::metadata(&cli)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+            best = Some((mtime, cli));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
 async fn forward_stdin(mut child_stdin: tokio::process::ChildStdin) -> std::io::Result<()> {
-    // stdin 的阻塞读无法取消；独立线程不占用 Tokio 关停时必须等待的阻塞池。
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
     std::thread::Builder::new().spawn(move || {
         use std::io::Read;
@@ -121,14 +161,13 @@ fn validate_cdp_endpoint(cdp_endpoint: &str) -> Result<&str, String> {
     Ok(endpoint)
 }
 
-fn find_npx_binary(enriched_path: &OsString) -> Option<PathBuf> {
-    #[cfg(windows)]
-    let names = ["npx.cmd", "npx.exe", "npx"];
-    #[cfg(not(windows))]
-    let names = ["npx"];
-
+fn find_binary(enriched_path: &OsString, names: &[&str]) -> Option<PathBuf> {
     for dir in std::env::split_paths(enriched_path) {
         for name in names {
+            #[cfg(not(windows))]
+            if name.ends_with(".exe") || name.ends_with(".cmd") {
+                continue;
+            }
             let candidate = dir.join(name);
             if candidate.is_file() {
                 return Some(candidate);
@@ -161,5 +200,15 @@ mod tests {
             validate_cdp_endpoint("http://127.0.0.1:41234/tok").ok(),
             Some("http://127.0.0.1:41234/tok")
         );
+    }
+
+    #[test]
+    fn finds_cached_playwright_cli_under_npx_cache() {
+        let dir = std::env::temp_dir().join(format!("mesh-bmcp-{}", uuid::Uuid::new_v4()));
+        let cli = dir.join("abc123/node_modules/@playwright/mcp/cli.js");
+        std::fs::create_dir_all(cli.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&cli, "// stub").expect("write");
+        assert_eq!(find_cached_playwright_cli_in(&dir), Some(cli));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

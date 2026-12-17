@@ -183,7 +183,7 @@ describe("网页视口恢复", () => {
       if (command.type === "web_cdp_attach" && ++attempts === 1) {
         throw { code: "browser_connection", detail: "HTTP 500" };
       }
-      if (command.type === "web_cdp_targets") refresh();
+      if (command.type === "web_browser_status") refresh();
       return invoke(hubId, command);
     });
     stopConnection = startConnection(bridge);

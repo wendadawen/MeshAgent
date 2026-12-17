@@ -1,160 +1,174 @@
-use super::*;
+//! CDP 附着竞态安全、连接回收与透明代理令牌鉴权单元测试。
+
 use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use uuid::Uuid;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, oneshot};
+use tokio_tungstenite::tungstenite::Message;
 
-async fn fixture() -> (WebPreviewManager, TcpListener, u16, String) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let dir = std::env::temp_dir().join(format!("mesh-web-race-{}", Uuid::new_v4()));
-    let manager = WebPreviewManager::new(dir, broadcast::channel(8).0);
-    let endpoint = format!("ws://127.0.0.1:{port}/devtools/browser/test");
-    manager.last_port.store(port, Ordering::Relaxed);
-    manager
-        .tab_owners
-        .lock()
+use super::WebPreviewManager;
+use crate::workspace::web_browser::ManagedBrowser;
+use crate::workspace::web_cdp::CdpViewport;
+use crate::workspace::web_proxy::WebCdpProxy;
+
+async fn mock_cdp_port(
+    page_id: &str,
+) -> (
+    ManagedBrowser,
+    u16,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let (ws_tx, ws_rx) = tokio::sync::mpsc::unbounded_channel();
+    let pid = page_id.to_owned();
+    let child = tokio::process::Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn");
+    let browser = ManagedBrowser::for_test(port, false, child);
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let pid = pid.clone();
+            let ws_tx = ws_tx.clone();
+            tokio::spawn(async move {
+                let mut peek = [0u8; 512];
+                let n = socket.peek(&mut peek).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&peek[..n]).into_owned();
+                if head.to_ascii_lowercase().contains("upgrade: websocket") {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(socket).await else {
+                        return;
+                    };
+                    let _ = ws_tx.send(());
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+                        let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(1);
+                        let _ = ws
+                            .send(Message::Text(
+                                json!({"id": id, "result": {}}).to_string().into(),
+                            ))
+                            .await;
+                    }
+                    return;
+                }
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let first = head.lines().next().unwrap_or("");
+                let body = if first.contains("/json/version") {
+                    json!({"webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/b1")}).to_string()
+                } else {
+                    json!([{
+                        "id": pid,
+                        "type": "page",
+                        "title": "Test",
+                        "url": "https://example.com",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/{pid}")
+                    }])
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (browser, port, ws_rx)
+}
+
+#[tokio::test]
+async fn newest_attach_wins_and_stale_detach_preserves_stream() {
+    let dir = std::env::temp_dir().join(format!("mesh-web-res-{}", uuid::Uuid::new_v4()));
+    let (tx, _) = broadcast::channel(16);
+    let mgr = WebPreviewManager::new(dir.clone(), tx);
+    let (browser, port, _ws_rx) = mock_cdp_port("t-1").await;
+    mgr.attach_managed_for_test(browser).await;
+    mgr.ensure_browser().await.expect("ensure");
+
+    let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/t-1");
+    let vp = CdpViewport::from_request(1280, 800, Some(2), Some(false));
+    let conn1 = uuid::Uuid::new_v4();
+    let conn2 = uuid::Uuid::new_v4();
+
+    mgr.cdp_attach(conn1, "s1", "tab-1", &ws_url, vp)
         .await
-        .select_browser(&endpoint, &[]);
-    (manager, listener, port, endpoint)
+        .expect("attach 1");
+    mgr.cdp_attach(conn2, "s1", "tab-1", &ws_url, vp)
+        .await
+        .expect("attach 2 supersedes 1");
+
+    // 旧连接断开只回收旧流，不得误断新连接接管的流。
+    mgr.detach_for_conn(conn1).await;
+    assert!(mgr.cdp_resize("tab-1", vp).await.is_ok());
+
+    mgr.detach_for_conn(conn2).await;
+    assert!(mgr.cdp_resize("tab-1", vp).await.is_err());
+
+    mgr.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
-async fn newest_attach_wins_and_stale_detach_or_failed_handshake_preserves_stream() {
-    tokio::time::timeout(Duration::from_secs(4), async {
-        let (mgr, listener, port, _) = fixture().await;
-        let url = format!("ws://127.0.0.1:{port}/devtools/page/tab");
-        mgr.tab_owners.lock().await.register("tab", "root", None);
-        let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
-        let vp = CdpViewport::from_request(800, 600, None, None);
-        let attach = |conn| mgr.cdp_attach(conn, "root", "root", "stream", &url, vp);
-        let first = attach(old);
-        tokio::pin!(first);
-        let _stalled = tokio::select! {
-            socket = listener.accept() => socket.unwrap(),
-            _ = &mut first => panic!("握手尚未放行"),
-        };
-        let (result, _live) = tokio::join!(attach(new), async {
-            let (socket, _) = listener.accept().await.unwrap();
-            tokio_tungstenite::accept_async(socket).await.unwrap()
-        });
-        result.unwrap();
-        assert!(first.await.is_err());
-        mgr.cdp_detach_for_conn(old, "stream").await;
-        assert!(mgr.cdp_resize("stream", vp).await.is_ok());
+async fn cdp_proxy_enforces_token_and_rewrites_loopback_ws_url() {
+    let dir = std::env::temp_dir().join(format!("mesh-web-proxy-{}", uuid::Uuid::new_v4()));
+    let (tx, _) = broadcast::channel(16);
+    let mgr = WebPreviewManager::new(dir.clone(), tx);
+    let (browser, _port, _ws_rx) = mock_cdp_port("t-p1").await;
+    mgr.attach_managed_for_test(browser).await;
 
-        let pending = attach(old);
-        tokio::pin!(pending);
-        let _other = tokio::select! {
-            socket = listener.accept() => socket.unwrap(),
-            _ = &mut pending => panic!("握手尚未放行"),
-        };
-        mgr.cdp_detach_for_conn(old, "stream").await;
-        assert!(pending.await.is_err());
-        assert!(mgr.cdp_resize("stream", vp).await.is_ok());
-        drop(listener);
-        assert!(attach(old).await.is_err());
-        assert_eq!(mgr.cdp_tabs.lock().await["stream"].conn_id, new);
-        assert!(mgr.cdp_resize("stream", vp).await.is_ok());
-        mgr.cdp_detach_for_conn(new, "stream").await;
-        assert!(mgr.cdp_tabs.lock().await.is_empty());
-        std::fs::remove_dir_all(&mgr.data_dir).unwrap();
-    })
-    .await
-    .unwrap();
-}
+    let proxy = WebCdpProxy::start(mgr.clone()).await.expect("start proxy");
+    let ep = proxy.endpoint_for_owner("root-1");
+    let parsed: tokio_tungstenite::tungstenite::http::Uri = ep.parse().expect("uri");
+    let proxy_port = parsed.port_u16().expect("port");
+    let token = parsed.path().trim_matches('/');
 
-async fn request(listener: &TcpListener, path: &str) -> TcpStream {
-    let (mut socket, _) = listener.accept().await.unwrap();
-    let mut header = Vec::new();
-    while !header.ends_with(b"\r\n\r\n") {
-        header.push(socket.read_u8().await.unwrap());
-    }
-    let req = String::from_utf8(header).unwrap();
-    assert!(
-        req.split_whitespace().nth(1).unwrap().starts_with(path),
-        "{req}"
-    );
-    socket
-}
+    // 非法令牌必须返回 403。
+    let mut bad = TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .expect("connect");
+    bad.write_all(b"GET /wrong-token/json/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .expect("write");
+    let mut resp = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), bad.read_to_string(&mut resp)).await;
+    assert!(resp.starts_with("HTTP/1.1 403"), "got: {resp}");
 
-async fn respond(listener: &TcpListener, path: &str, status: u16, body: &str) {
-    reply(request(listener, path).await, status, body).await;
-}
+    // 合法令牌返回代理重写后的页面清单，绝不泄露真实 Chrome 端口。
+    let mut ok = TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .expect("connect");
+    let req = format!("GET /{token}/json/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    ok.write_all(req.as_bytes()).await.expect("write");
+    let mut ok_resp = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), ok.read_to_string(&mut ok_resp)).await;
+    assert!(ok_resp.starts_with("HTTP/1.1 200"), "got: {ok_resp}");
+    assert!(ok_resp.contains(&format!(
+        "ws://127.0.0.1:{proxy_port}/{token}/devtools/page/t-p1"
+    )));
 
-async fn reply(mut socket: TcpStream, status: u16, body: &str) {
-    let response = format!(
-        "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    socket.write_all(response.as_bytes()).await.unwrap();
-}
+    // 吊销令牌后立即可拒绝。
+    let (done_tx, done_rx) = oneshot::channel();
+    proxy.revoke_owner("root-1");
+    let mut revoked = TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .expect("connect");
+    revoked.write_all(req.as_bytes()).await.expect("write");
+    let mut rev_resp = String::new();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        revoked.read_to_string(&mut rev_resp),
+    )
+    .await;
+    let _ = done_tx.send(rev_resp.starts_with("HTTP/1.1 403"));
+    assert!(done_rx.await.expect("done"));
 
-#[tokio::test]
-async fn archive_during_create_invalidates_owner_and_retries_failed_close() {
-    tokio::time::timeout(Duration::from_secs(4), async {
-        let (mgr, listener, port, endpoint) = fixture().await;
-        let version = serde_json::json!({"webSocketDebuggerUrl": endpoint}).to_string();
-        let target = serde_json::json!({
-            "id":"late", "type":"page", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/late")
-        }).to_string();
-        let server = async {
-            respond(&listener, "/json/version", 200, &version).await;
-            let new_page = request(&listener, "/json/new").await;
-            // 创建流程已持有浏览器锁；归档必须先撤权，不能等待该锁。
-            mgr.close_tabs_for_owner("root").await;
-            reply(new_page, 200, &target).await;
-            respond(&listener, "/json/version", 200, &version).await;
-            respond(&listener, "/json/close/late", 500, "").await;
-            respond(&listener, "/json/list", 200, r#"[{"id":"late"}]"#).await;
-            assert_eq!(TabOwnership::load(&mgr.data_dir).closing_ids(None), ["late"]);
-            respond(&listener, "/json/version", 200, &version).await;
-            respond(&listener, "/json/close/late", 200, "Target is closing").await;
-        };
-        let (result, ()) = tokio::join!(mgr.cdp_new_tab(port, Some("https://example.test"), "root"), server);
-        assert!(result.is_err());
-        let book = TabOwnership::load(&mgr.data_dir);
-        assert_eq!(book.owner_of("late"), None);
-        assert!(book.pending_restore().is_empty());
-        assert!(book.closing_ids(None).is_empty());
-        std::fs::remove_dir_all(&mgr.data_dir).unwrap();
-    }).await.unwrap();
-}
-
-#[tokio::test]
-async fn unconfirmed_close_survives_restart_until_disappearance() {
-    tokio::time::timeout(Duration::from_secs(4), async {
-        let (mgr, listener, _, endpoint) = fixture().await;
-        let version = serde_json::json!({"webSocketDebuggerUrl": endpoint}).to_string();
-        mgr.tab_owners
-            .lock()
-            .await
-            .register("old", "root", Some("https://a.test"));
-        let server = async {
-            for _ in 0..3 {
-                respond(&listener, "/json/version", 503, "").await;
-            }
-        };
-        tokio::join!(mgr.close_tabs_for_owner("root"), server);
-        let restored = WebPreviewManager::new(mgr.data_dir.clone(), broadcast::channel(8).0);
-        let owners = restored.tab_owners.lock().await;
-        assert_eq!(owners.closing_ids(None), ["old"]);
-        assert!(owners.owner_of("old").is_none());
-        assert!(owners.pending_restore().is_empty());
-        drop(owners);
-        let server = async {
-            respond(&listener, "/json/version", 200, &version).await;
-            respond(&listener, "/json/close/old", 404, "").await;
-            respond(&listener, "/json/list", 200, "[]").await;
-        };
-        tokio::join!(restored.close_tabs_for_owner("root"), server);
-        assert!(
-            TabOwnership::load(&mgr.data_dir)
-                .closing_ids(None)
-                .is_empty()
-        );
-        std::fs::remove_dir_all(&mgr.data_dir).unwrap();
-    })
-    .await
-    .unwrap();
+    proxy.shutdown_handle().notify_waiters();
+    mgr.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

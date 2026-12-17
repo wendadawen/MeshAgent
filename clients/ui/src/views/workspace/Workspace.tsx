@@ -22,8 +22,10 @@ import {
 } from "../../state/ui";
 import {
   closeCdpTab,
+  closeWebBrowser,
   createWebTab,
   ensureWebBrowser,
+  getWebBrowserStatus,
   listCdpTargets,
   onWorkspaceEvent,
 } from "../../state/workspace";
@@ -93,8 +95,9 @@ const Panel = memo(
       activeDynRef.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     }, [tab]);
 
-    // 订阅根会话 Chrome 页面变更事件：仅同步已有真实标签，绝不在空标签时自动补建空白页。
+    // 以宿主机 Chrome 为唯一真源：首载、切会话与收到变更广播时只读同步，绝不隐式启动浏览器。
     useEffect(() => {
+      if (!connected) return;
       let alive = true;
       let inFlight = false;
       let pendingFollow: string | null | undefined;
@@ -110,41 +113,20 @@ const Panel = memo(
         inFlight = true;
         const syncGen = getWebSyncGen(session.id);
         try {
-          const cur = panelRef.current;
-          const knownPort = cur.tabs.find((t) => t.cdpPort)?.cdpPort ?? knownPortRef.current;
-          let port: number;
-          let targets: CdpTargetInfo[];
-          let headed: boolean | undefined;
-          if (knownPort) {
-            try {
-              port = knownPort;
-              targets = await listCdpTargets(knownPort, session.id);
-            } catch {
-              if (!followId) return;
-              // 浏览器自愈重启后可能更换端口，且确实存在新活跃目标时才重新发现。
-              const info = await ensureWebBrowser(session.id);
-              port = info.port;
-              targets = info.targets;
-              headed = Boolean(info.headed);
-            }
-          } else {
-            if (!followId) return;
-            const info = await ensureWebBrowser(session.id);
-            port = info.port;
-            targets = info.targets;
-            headed = Boolean(info.headed);
-          }
+          const info = await getWebBrowserStatus();
           if (!hubOk()) return;
-          knownPortRef.current = port;
-          if (headed !== undefined) knownHeadedRef.current = headed;
+          const port = info.port > 0 ? info.port : 0;
+          knownPortRef.current = port > 0 ? port : null;
+          const headed = port > 0 ? Boolean(info.headed) : undefined;
+          knownHeadedRef.current = headed;
           const viewingWeb = panelRef.current.tabs.some((t) => t.id === panelRef.current.tab);
           syncWebTabs(
             session.id,
             port,
-            targets,
+            info.targets,
             viewingWeb ? followId : null,
             syncGen,
-            headed ?? knownHeadedRef.current,
+            headed,
           );
         } catch {
           // 瞬态刷新失败不打断用户当前页面
@@ -158,8 +140,12 @@ const Panel = memo(
         }
       };
 
+      void syncFromHub(null);
       const off = onWorkspaceEvent((env) => {
-        if (env.event.type === "web_targets_changed" && env.event.owner_id === rootOwnerId) {
+        if (
+          env.event.type === "web_targets_changed" &&
+          (!env.event.owner_id || env.event.owner_id === rootOwnerId)
+        ) {
           void syncFromHub(env.event.active_target_id);
         }
       });
@@ -167,7 +153,20 @@ const Panel = memo(
         alive = false;
         off();
       };
-    }, [rootOwnerId, session.id, hubId]);
+    }, [rootOwnerId, session.id, hubId, connected]);
+
+    const handleCloseBrowser = async () => {
+      if (!connected) return;
+      bumpWebSyncGen(session.id);
+      knownPortRef.current = null;
+      knownHeadedRef.current = undefined;
+      syncWebTabs(session.id, 0, []);
+      try {
+        await closeWebBrowser();
+      } catch (err) {
+        reportError(err);
+      }
+    };
 
     const handleCloseTab = (item: PanelTabItem) => {
       if (item.cdpPort) knownPortRef.current = item.cdpPort;
@@ -325,6 +324,15 @@ const Panel = memo(
               >
                 <Icon name="plus" size={14} />
               </IconButton>
+              {panel.tabs.length > 0 ? (
+                <IconButton
+                  title="关闭全部网页并退出浏览器"
+                  disabled={!connected}
+                  onClick={() => void handleCloseBrowser()}
+                >
+                  <Icon name="power" size={13} />
+                </IconButton>
+              ) : null}
             </div>
           </div>
           {props.narrow ? null : (

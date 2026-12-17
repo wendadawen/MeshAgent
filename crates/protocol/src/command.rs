@@ -284,17 +284,21 @@ pub enum Command {
     BgTaskStop { session_id: String, task_id: String },
     /// 读取 Hub 服务日志尾部内容（桌面端与手机端通用排障）。
     ReadServerLog { tail_lines: Option<u32> },
-    /// 确保 Hub 宿主机真实浏览器已就绪（按根会话隔离标签页列表，同时共享登录态）。
+    /// 查询 Hub 宿主机托管浏览器当前状态与全部存活页面（只读，绝不自动启动浏览器）。
+    WebBrowserStatus,
+    /// 优雅关闭 Hub 宿主机托管浏览器并释放全部网页标签与后台内存（登录态落盘保留）。
+    WebBrowserClose,
+    /// 确保 Hub 宿主机托管浏览器已就绪并返回当前全部存活页面（按需拉起，共享登录态）。
     WebBrowserEnsure { session_id: String },
-    /// 列出 Hub 本机 CDP 调试端口上归属指定根会话的浏览器标签页。
+    /// 列出 Hub 本机 CDP 调试端口上当前全部存活的浏览器标签页。
     WebCdpTargets { port: u16, session_id: String },
-    /// 在 Hub 宿主机浏览器中新建标签页并归属至指定根会话（网址为空则打开空白页）。
+    /// 在 Hub 宿主机浏览器中新建标签页（网址为空则打开空白页）。
     WebCdpNewTab {
         port: u16,
         url: Option<String>,
         session_id: String,
     },
-    /// 关闭 Hub 宿主机浏览器中的指定标签页。
+    /// 关闭 Hub 宿主机浏览器中的指定标签页（最后一个页面关闭后自动退出浏览器）。
     WebCdpCloseTab { port: u16, target_id: String },
     /// 在宿主机真实浏览器窗口中聚焦指定标签页（可选同时执行地址栏导航、后退、前进或刷新）。
     WebBrowserFocus {

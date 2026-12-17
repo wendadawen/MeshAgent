@@ -203,7 +203,7 @@ describe("工作区套件、提问卡片与服务日志", () => {
     );
   });
 
-  it("Workspace 顶栏按根会话隔离网页标签：切换顶层会话互不串台且同步 Agent 新开页面", async () => {
+  it("Workspace 顶栏以单一 Chrome 为真源：切换会话 1:1 看见全部存活网页、支持一键退出浏览器并同步新开页面", async () => {
     const sessions = useMesh.getState().sessions;
     const rootA = sessions[0]!;
     const rootB = sessions.find((s) => s.id !== rootA.id && !s.parent_id && !s.archived)!;
@@ -214,25 +214,19 @@ describe("工作区套件、提问卡片与服务日志", () => {
     fireEvent.click(view.getByTitle("新建网页标签"));
     await view.findByText("MeshAgent Preview");
 
-    // 切到另一顶层会话 rootB：看不到 rootA 的 MeshAgent Preview，不自动创建空白页，点 + 才开专属页。
+    // 切到另一顶层会话 rootB：1:1 实时看到同一台托管 Chrome 当前开着的网页，彻底不隐藏僵尸页。
     act(() => {
       useMesh.setState({ activeId: rootB.id, mode: "chat" });
       togglePanel(rootB.id, false);
     });
-    expect(view.queryByText("MeshAgent Preview")).toBeNull();
-    expect(view.queryByText("新标签页")).toBeNull();
+    await view.findByText("MeshAgent Preview");
+
+    // 在 rootB 点 + 新开第二个标签页，两个页面并排显示。
     fireEvent.click(view.getByTitle("新建网页标签"));
     await view.findByText("新标签页");
-    expect(view.queryByText("MeshAgent Preview")).toBeNull();
+    expect(view.getByText("MeshAgent Preview")).toBeTruthy();
 
-    // 切回 rootA：依然只看到 rootA 自己的标签页
-    act(() => {
-      useMesh.setState({ activeId: rootA.id, mode: "chat" });
-    });
-    await view.findByText("MeshAgent Preview");
-    expect(view.queryByText("新标签页")).toBeNull();
-
-    // 模拟本会话 Agent 在 Hub 侧通过 MCP 新开页面（触发 web_targets_changed），顶栏自动同步显示
+    // 模拟 Agent 通过 MCP 在 Hub 侧新开页面（广播全局 web_targets_changed），顶栏自动同步显示。
     const hubId = useMesh.getState().hubId!;
     await bridge!.invoke(hubId, {
       type: "web_cdp_new_tab",
@@ -241,6 +235,14 @@ describe("工作区套件、提问卡片与服务日志", () => {
       session_id: rootA.id,
     });
     await view.findByText("https://docs.example.com/");
+
+    // 点击「关闭全部网页并退出浏览器」一键清场，所有标签立即清空并切回文件页。
+    fireEvent.click(view.getByTitle("关闭全部网页并退出浏览器"));
+    await waitFor(() => {
+      expect(view.queryByText("MeshAgent Preview")).toBeNull();
+      expect(view.queryByText("https://docs.example.com/")).toBeNull();
+      expect(useMesh.getState().panels[rootB.id]?.tabs).toEqual([]);
+    });
   });
 
   it("HubServicePage 可打开服务日志并查看内容", async () => {
@@ -367,9 +369,9 @@ describe("工作区套件、提问卡片与服务日志", () => {
     const session = useMesh.getState().sessions[0]!;
     const rawInvoke = bridge!.invoke.bind(bridge);
     const invokeSpy = vi.spyOn(bridge!, "invoke").mockImplementation(async (hubId, cmd) => {
-      if (cmd.type === "web_browser_ensure") {
+      if (cmd.type === "web_browser_ensure" || cmd.type === "web_browser_status") {
         const res = await rawInvoke(hubId, cmd);
-        if (res.type === "web_browser") return { ...res, headed: true };
+        if (res.type === "web_browser" && res.port > 0) return { ...res, headed: true };
         return res;
       }
       return rawInvoke(hubId, cmd);

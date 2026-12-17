@@ -10,10 +10,10 @@ import type { CdpTargetInfo, PanelTabItem, Session, WebCdpNavAction } from "../.
 import { getWebSyncGen, syncWebTabs } from "../../state/ui";
 import {
   attachCdp,
+  closeWebBrowser,
   detachCdp,
-  ensureWebBrowser,
   focusBrowserTab,
-  listCdpTargets,
+  getWebBrowserStatus,
   navigateCdp,
   onWorkspaceEvent,
   resizeCdp,
@@ -126,20 +126,19 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
 
   const refreshTargets = useCallback(async () => {
     const scope = captureScope();
-    const livePort = liveRef.current.port;
-    if (!scope || !livePort) return;
+    if (!scope) return;
     const syncGen = getWebSyncGen(scope.sessionId);
-    try {
-      const next = await listCdpTargets(livePort, scope.sessionId);
-      if (scope.isCurrent()) syncWebTabs(scope.sessionId, livePort, next, null, syncGen);
-    } catch {
-      if (!scope.isCurrent() || !liveRef.current.target) return;
-      const info = await ensureWebBrowser(scope.sessionId).catch(() => null);
-      if (info && scope.isCurrent()) {
-        liveRef.current.port = info.port;
-        syncWebTabs(scope.sessionId, info.port, info.targets, null, syncGen, Boolean(info.headed));
-      }
-    }
+    const info = await getWebBrowserStatus().catch(() => null);
+    if (!info || !scope.isCurrent()) return;
+    liveRef.current.port = info.port > 0 ? info.port : null;
+    syncWebTabs(
+      scope.sessionId,
+      info.port,
+      info.targets,
+      null,
+      syncGen,
+      info.port > 0 ? Boolean(info.headed) : undefined,
+    );
   }, [captureScope]);
 
   const syncViewport = useCallback(async () => {
@@ -332,7 +331,10 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
       const scope = captureScope();
       if (!scope || scope.hubId !== hubId) return;
       const event = env.event;
-      if (event.type === "web_targets_changed" && event.owner_id === rootOwnerId) {
+      if (
+        event.type === "web_targets_changed" &&
+        (!event.owner_id || event.owner_id === rootOwnerId)
+      ) {
         const curTarget = liveRef.current.target;
         const canReattach =
           curTarget &&
@@ -533,6 +535,14 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
               <Button size="sm" variant="ghost" onClick={() => setEmbedPreview(true)}>
                 <Icon name="eye" size={13} />
                 在面板内预览
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => void closeWebBrowser().catch(reportError)}
+              >
+                <Icon name="power" size={13} />
+                退出浏览器
               </Button>
             </div>
           </div>

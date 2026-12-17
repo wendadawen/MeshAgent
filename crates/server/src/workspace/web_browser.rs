@@ -31,6 +31,15 @@ pub(super) struct ManagedBrowser {
 }
 
 impl ManagedBrowser {
+    #[cfg(test)]
+    pub(super) fn for_test(port: u16, headed: bool, child: Child) -> Self {
+        Self {
+            port,
+            headed,
+            child,
+        }
+    }
+
     pub(super) fn is_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
@@ -222,6 +231,11 @@ fn spawn_chrome_on_port(
     }
     cmd.args([
         "--disable-blink-features=AutomationControlled",
+        "--disable-features=OptimizationGuideModelDownloading,OptimizationHintsFetching,OptimizationTargetPrediction,OptimizationHints,MediaRouter,Translate",
+        "--disable-component-update",
+        "--disable-sync",
+        "--metrics-recording-only",
+        "--no-service-autorun",
         "--remote-debugging-address=127.0.0.1",
         &format!("--remote-debugging-port={port}"),
         &format!("--user-data-dir={}", profile_dir.display()),
@@ -481,6 +495,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mesh-chrome-smoke-{}", uuid::Uuid::new_v4()));
         let (tx, _rx) = broadcast::channel(32);
         let mgr = WebPreviewManager::new(dir.clone(), tx);
+        let before = mgr.browser_status().await;
+        assert_eq!(before.port, 0);
+        assert!(before.targets.is_empty());
 
         let browser = launch_isolated_test_browser(&dir)
             .await
@@ -490,35 +507,22 @@ mod tests {
         assert!(!dir.join("browser-profile").exists());
         mgr.attach_managed_for_test(browser).await;
 
-        let info = mgr.ensure_browser("s1").await.expect("ensure_browser");
+        let info = mgr.ensure_browser().await.expect("ensure_browser");
         assert_eq!(info.port, isolated_port);
         assert!(!dir.join("browser-profile").exists());
 
         let first = match info.targets.first().cloned() {
             Some(target) => target,
             None => mgr
-                .cdp_new_tab(isolated_port, None, "s1")
+                .cdp_new_tab(isolated_port, None)
                 .await
                 .expect("first tab"),
         };
         let ws_prefix = format!("ws://127.0.0.1:{isolated_port}/devtools/page/");
         assert!(first.ws_url.starts_with(&ws_prefix));
         let vp = crate::workspace::CdpViewport::from_request(1280, 800, Some(2), Some(false));
-        assert!(
-            mgr.cdp_attach(
-                uuid::Uuid::nil(),
-                "s2",
-                "s2",
-                "t-foreign",
-                &first.ws_url,
-                vp
-            )
-            .await
-            .is_err(),
-            "其他会话不得接管 s1 归属的标签"
-        );
         let frames = mgr.web_frames(uuid::Uuid::nil()).await;
-        mgr.cdp_attach(uuid::Uuid::nil(), "s1", "s1", "t1", &first.ws_url, vp)
+        mgr.cdp_attach(uuid::Uuid::nil(), "s1", "t1", &first.ws_url, vp)
             .await
             .expect("cdp_attach");
 
@@ -543,13 +547,10 @@ mod tests {
         .expect("must receive first JPEG frame within 5s");
         assert!(frame.0 > 100 && frame.1 > 0 && frame.2 > 0);
 
-        let created = mgr
-            .cdp_new_tab(isolated_port, None, "s1")
-            .await
-            .expect("new tab");
+        let created = mgr.cdp_new_tab(isolated_port, None).await.expect("new tab");
         assert!(created.ws_url.starts_with(&ws_prefix));
         let targets_after_create = mgr
-            .cdp_targets(isolated_port, "s1")
+            .cdp_targets(isolated_port)
             .await
             .expect("targets after create");
         assert!(targets_after_create.iter().any(|t| t.id == created.id));
@@ -557,12 +558,15 @@ mod tests {
             .await
             .expect("close tab");
         let targets_after_close = mgr
-            .cdp_targets(isolated_port, "s1")
+            .cdp_targets(isolated_port)
             .await
             .expect("targets after close");
         assert!(!targets_after_close.iter().any(|t| t.id == created.id));
 
-        mgr.shutdown_all().await;
+        mgr.close_browser().await;
+        let after = mgr.browser_status().await;
+        assert_eq!(after.port, 0);
+        assert!(after.targets.is_empty());
         assert!(
             !probe_cdp_port(isolated_port).await,
             "隔离测试 Chrome 关闭后不应继续监听回环调试端口"

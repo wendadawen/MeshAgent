@@ -296,3 +296,45 @@ pub(super) async fn focus_page_in_window(
     }
     Ok(())
 }
+
+/// 探测指定 CDP 页面是否仍具备基本渲染能力（用于区分单页加载慢与整个浏览器失去渲染能力）。
+pub(super) async fn page_renders(ws_url: &str, reset_blank: bool, timeout: Duration) -> bool {
+    tokio::time::timeout(timeout, async {
+        let safe_url = normalize_loopback_ws_url(ws_url).ok()?;
+        let (mut ws, _) = tokio_tungstenite::connect_async(&safe_url).await.ok()?;
+        let mut id = 1_u64;
+        if reset_blank {
+            let res = cdp_call_once(
+                &mut ws,
+                id,
+                "Page.navigate",
+                json!({ "url": "about:blank" }),
+                timeout,
+            )
+            .await
+            .ok()?;
+            if res.pointer("/result/errorText").is_some() {
+                return Some(false);
+            }
+            id += 1;
+        }
+        let res = cdp_call_once(
+            &mut ws,
+            id,
+            "Page.captureScreenshot",
+            json!({"format": "jpeg", "quality": 30, "captureBeyondViewport": false}),
+            timeout,
+        )
+        .await
+        .ok()?;
+        Some(
+            res.pointer("/result/data")
+                .and_then(Value::as_str)
+                .is_some_and(|d| !d.is_empty()),
+        )
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}

@@ -21,14 +21,11 @@ async fn session_root_dir(state: &AppState, session_id: &str) -> Result<PathBuf,
         .map_err(ErrorPayload::from)
 }
 
-/// 解析会话对应的根会话归属 ID（父会话及其子会话共享同一标签归属，拒绝空会话或已归档会话）。
-async fn session_owner_id(state: &AppState, session_id: &str) -> Result<String, ErrorPayload> {
+/// 校验发起网页操作的会话仍处于活跃未归档态，阻止已归档会话的迟到刷新触碰托管浏览器。
+async fn require_active_session(state: &AppState, session_id: &str) -> Result<(), ErrorPayload> {
     let sid = session_id.trim();
     if sid.is_empty() {
-        return Err(ErrorPayload::new(
-            ErrorCode::InvalidInput,
-            "缺少网页标签归属会话",
-        ));
+        return Err(ErrorPayload::new(ErrorCode::InvalidInput, "缺少关联会话"));
     }
     let session = state
         .sessions
@@ -38,10 +35,10 @@ async fn session_owner_id(state: &AppState, session_id: &str) -> Result<String, 
     if session.archived {
         return Err(ErrorCode::SessionArchived.into());
     }
-    Ok(session.parent_id.unwrap_or(session.id))
+    Ok(())
 }
 
-/// 根会话归档时统一释放其及直属子会话关联的共享浏览器标签、托管后台任务与 `bg-tokens` 凭据。
+/// 根会话归档时释放该会话及其子会话的托管后台任务、凭据与在途网页推流。
 pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str, committed: bool) {
     // 子项级联或协作轮次收尾可能在父会话已提交后报错，以数据库为准。
     if !committed {
@@ -55,13 +52,14 @@ pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str, comm
         }
     }
     state.bg_mcp.revoke_session(session_id);
-    tokio::join!(state.web_preview.close_tabs_for_owner(session_id), async {
+    tokio::join!(state.web_preview.detach_for_session(session_id), async {
         state.bg_tasks.stop_for_session(session_id).await;
         match state.store.list_child_sessions(session_id, true).await {
             Ok(children) => {
                 for child in children {
                     state.bg_mcp.revoke_session(&child.id);
                     state.bg_tasks.stop_for_session(&child.id).await;
+                    state.web_preview.detach_for_session(&child.id).await;
                 }
             }
             Err(err) => tracing::warn!(session_id, %err, "归档后查询子会话资源失败"),
@@ -235,22 +233,27 @@ pub(crate) async fn dispatch(state: &AppState, conn_id: uuid::Uuid, command: Com
                 Err(err) => fail(err),
             }
         }
+        Command::WebBrowserStatus => {
+            ok(Reply::WebBrowser(state.web_preview.browser_status().await))
+        }
+        Command::WebBrowserClose => {
+            state.web_preview.close_browser().await;
+            ok(Reply::Ok)
+        }
         Command::WebBrowserEnsure { session_id } => {
-            let owner = match session_owner_id(state, &session_id).await {
-                Ok(o) => o,
-                Err(err) => return fail(err),
-            };
-            match state.web_preview.ensure_browser(&owner).await {
+            if let Err(err) = require_active_session(state, &session_id).await {
+                return fail(err);
+            }
+            match state.web_preview.ensure_browser().await {
                 Ok(info) => ok(Reply::WebBrowser(info)),
                 Err(err) => fail(err),
             }
         }
         Command::WebCdpTargets { port, session_id } => {
-            let owner = match session_owner_id(state, &session_id).await {
-                Ok(o) => o,
-                Err(err) => return fail(err),
-            };
-            match state.web_preview.cdp_targets(port, &owner).await {
+            if let Err(err) = require_active_session(state, &session_id).await {
+                return fail(err);
+            }
+            match state.web_preview.cdp_targets(port).await {
                 Ok(targets) => ok(Reply::WebCdpTargets { targets }),
                 Err(err) => fail(err),
             }
@@ -260,15 +263,10 @@ pub(crate) async fn dispatch(state: &AppState, conn_id: uuid::Uuid, command: Com
             url,
             session_id,
         } => {
-            let owner = match session_owner_id(state, &session_id).await {
-                Ok(o) => o,
-                Err(err) => return fail(err),
-            };
-            match state
-                .web_preview
-                .cdp_new_tab(port, url.as_deref(), &owner)
-                .await
-            {
+            if let Err(err) = require_active_session(state, &session_id).await {
+                return fail(err);
+            }
+            match state.web_preview.cdp_new_tab(port, url.as_deref()).await {
                 Ok(target) => ok(Reply::WebCdpTarget(target)),
                 Err(err) => fail(err),
             }
@@ -285,13 +283,12 @@ pub(crate) async fn dispatch(state: &AppState, conn_id: uuid::Uuid, command: Com
             session_id,
             action,
         } => {
-            let owner = match session_owner_id(state, &session_id).await {
-                Ok(o) => o,
-                Err(err) => return fail(err),
-            };
+            if let Err(err) = require_active_session(state, &session_id).await {
+                return fail(err);
+            }
             match state
                 .web_preview
-                .focus_browser_tab(port, &target_id, &owner, action)
+                .focus_browser_tab(port, &target_id, action)
                 .await
             {
                 Ok(()) => ok(Reply::Ok),
@@ -307,10 +304,9 @@ pub(crate) async fn dispatch(state: &AppState, conn_id: uuid::Uuid, command: Com
             device_scale_factor,
             mobile,
         } => {
-            let owner = match session_owner_id(state, &session_id).await {
-                Ok(o) => o,
-                Err(err) => return fail(err),
-            };
+            if let Err(err) = require_active_session(state, &session_id).await {
+                return fail(err);
+            }
             let viewport = crate::workspace::CdpViewport::from_request(
                 max_width,
                 max_height,
@@ -319,7 +315,7 @@ pub(crate) async fn dispatch(state: &AppState, conn_id: uuid::Uuid, command: Com
             );
             match state
                 .web_preview
-                .cdp_attach(conn_id, &session_id, &owner, &tab_id, &ws_url, viewport)
+                .cdp_attach(conn_id, &session_id, &tab_id, &ws_url, viewport)
                 .await
             {
                 Ok(()) => ok(Reply::Ok),

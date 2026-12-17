@@ -1,6 +1,7 @@
-//! 网页标签后端：Hub 独占托管的隔离 Chrome 浏览器实况（按需拉起 + 多标签页 + CDP screencast 无锁共控）。
+//! 网页标签后端：Hub 独占托管的单一隔离 Chrome 浏览器实况（Chrome 为唯一真源 + 零标签/空闲自动退出）。
 //!
-//! 严格安全边界：CDP 调试端口严格限定本机回环；零内置浏览器内核，由 Hub 独占拉起隔离 Chrome for Testing / Chromium 并按根会话隔离。
+//! 严格安全边界：CDP 调试端口严格限定本机回环；零内置浏览器内核，由 Hub 独占拉起隔离 Chrome for Testing / Chromium，
+//! 登录态保存在独立 `browser-profile`，退出时优雅落盘，彻底不囤积跨重启旧标签。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -10,7 +11,7 @@ use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use chrono::Utc;
 use mesh_protocol::{Event, EventEnvelope, WebCdpInputEvent, WebCdpNavAction};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -23,17 +24,23 @@ use crate::workspace::web_http::{
 };
 pub(crate) use crate::workspace::web_stream::WebFrames;
 use crate::workspace::web_stream::{CdpControl, CdpLoopExit, CdpNav, run_cdp_loop};
-use crate::workspace::web_tabs::TabOwnership;
 
 const MAX_CDP_PER_SESSION: usize = 4;
 const MAX_CDP_GLOBAL: usize = 16;
+/// 最后一个网页关闭后等待几秒再自动退出 Chrome，避免连续切换或新建标签时误退出。
+pub(super) const DEFAULT_ZERO_TAB_GRACE_MS: u64 = 5_000;
+/// 托管浏览器完全无操作（无推流、无网页操作、无 AI 工具流量）超过 15 分钟自动优雅退出释放内存。
+pub(super) const DEFAULT_IDLE_SHUTDOWN_MS: u64 = 15 * 60 * 1000;
+
 type CdpSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[path = "web_lifecycle.rs"]
 mod lifecycle;
 use lifecycle::BrowserMonitor;
-#[path = "web_cleanup.rs"]
-mod cleanup;
+
+pub(super) fn now_millis() -> u64 {
+    Utc::now().timestamp_millis().max(0) as u64
+}
 
 async fn connect_cdp_socket(url: &str) -> Result<CdpSocket, WorkspaceError> {
     let mut config = WebSocketConfig::default();
@@ -52,7 +59,8 @@ async fn connect_cdp_socket(url: &str) -> Result<CdpSocket, WorkspaceError> {
 struct PendingAttach {
     generation: u64,
     conn_id: uuid::Uuid,
-    owner: String,
+    session_id: String,
+    target_id: String,
     cancel: oneshot::Sender<()>,
 }
 
@@ -60,7 +68,7 @@ struct CdpSessionHandle {
     conn_id: uuid::Uuid,
     generation: u64,
     session_id: String,
-    owner_id: String,
+    target_id: String,
     ctrl_tx: mpsc::Sender<CdpControl>,
     frames: Arc<WebFrames>,
 }
@@ -101,145 +109,135 @@ fn check_cdp_limits(
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ProxyTargetDecision {
-    OwnedPage { claimed: bool },
-    UnownedPage,
-    NonPage,
-    Reject,
-}
-
-/// 宿主机浏览器与 CDP 实况推流管理器。
+/// 宿主机单一托管浏览器与 CDP 实况推流管理器（Chrome 实时页面为唯一真源）。
 #[derive(Clone)]
 pub struct WebPreviewManager {
     data_dir: PathBuf,
     browser: Arc<Mutex<Option<ManagedBrowser>>>,
     monitor: Arc<Mutex<Option<BrowserMonitor>>>,
+    browser_endpoint: Arc<Mutex<Option<String>>>,
     last_port: Arc<AtomicU16>,
     cdp_tabs: Arc<Mutex<HashMap<String, CdpSessionHandle>>>,
     pending: Arc<Mutex<HashMap<String, PendingAttach>>>,
     frames: Arc<Mutex<HashMap<uuid::Uuid, Arc<WebFrames>>>>,
-    tab_owners: Arc<Mutex<TabOwnership>>,
     next_gen: Arc<AtomicU64>,
     last_recover_ms: Arc<AtomicU64>,
+    last_activity_ms: Arc<AtomicU64>,
+    zero_tab_since_ms: Arc<AtomicU64>,
+    zero_tab_grace_ms: Arc<AtomicU64>,
+    idle_shutdown_ms: Arc<AtomicU64>,
+    reaper_wake: Arc<Notify>,
     ephemeral_tx: broadcast::Sender<EventEnvelope>,
 }
 
 impl WebPreviewManager {
     pub fn new(data_dir: PathBuf, ephemeral_tx: broadcast::Sender<EventEnvelope>) -> Self {
-        let owners = TabOwnership::load(&data_dir);
+        // 自动清理历史遗留的旧版标签快照文件，彻底杜绝陈年旧页跨重启复活。
+        let _ = std::fs::remove_file(data_dir.join("runtime/web-tabs.json"));
         Self {
             data_dir,
-            monitor: Arc::new(Mutex::new(None)),
             browser: Arc::new(Mutex::new(None)),
+            monitor: Arc::new(Mutex::new(None)),
+            browser_endpoint: Arc::new(Mutex::new(None)),
             last_port: Arc::new(AtomicU16::new(0)),
             cdp_tabs: Arc::new(Mutex::new(HashMap::new())),
             pending: Arc::default(),
             frames: Arc::default(),
-            tab_owners: Arc::new(Mutex::new(owners)),
             next_gen: Arc::new(AtomicU64::new(1)),
             last_recover_ms: Arc::new(AtomicU64::new(0)),
+            last_activity_ms: Arc::new(AtomicU64::new(now_millis())),
+            zero_tab_since_ms: Arc::new(AtomicU64::new(0)),
+            zero_tab_grace_ms: Arc::new(AtomicU64::new(DEFAULT_ZERO_TAB_GRACE_MS)),
+            idle_shutdown_ms: Arc::new(AtomicU64::new(DEFAULT_IDLE_SHUTDOWN_MS)),
+            reaper_wake: Arc::new(Notify::new()),
             ephemeral_tx,
         }
     }
 
-    /// 向前端广播指定根会话的标签页变更（驱动右侧「网页」实时刷新并跟进 Agent 正在操作的页面）。
-    pub(super) fn notify_targets_changed(&self, owner_id: &str, active_target_id: Option<String>) {
+    /// 刷新浏览器最近活跃时间，避免用户或 AI 正在操作时被空闲回收。
+    pub(super) fn touch_activity(&self) {
+        self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+    }
+
+    /// 向全部已连接客户端广播托管浏览器标签页变更（`owner_id` 为空表示全局共享浏览器广播）。
+    pub(super) fn notify_targets_changed(&self, active_target_id: Option<String>) {
         let _ = self.ephemeral_tx.send(EventEnvelope {
             seq: 0,
             ts: Utc::now().timestamp_millis(),
-            session_id: Some(owner_id.to_owned()),
+            session_id: None,
             event: Event::WebTargetsChanged {
-                owner_id: owner_id.to_owned(),
+                owner_id: String::new(),
                 active_target_id,
             },
         });
     }
 
-    pub(super) async fn proxy_owner_of(&self, target_id: &str) -> Option<String> {
-        self.tab_owners
-            .lock()
-            .await
-            .owner_of(target_id)
-            .map(str::to_owned)
+    pub(super) async fn has_attached_streams(&self) -> bool {
+        !self.cdp_tabs.lock().await.is_empty()
     }
 
+    pub(super) async fn clear_all_streams(&self) {
+        let mut tabs = self.cdp_tabs.lock().await;
+        tabs.clear();
+        self.pending.lock().await.clear();
+    }
+
+    /// 页面在 Chrome 中被关闭时立即断开对应实况推流，防止继续推空帧或触发错误弹窗。
+    pub(super) async fn detach_target_streams(&self, target_id: &str) {
+        let mut tabs = self.cdp_tabs.lock().await;
+        self.pending
+            .lock()
+            .await
+            .retain(|_, req| req.target_id != target_id);
+        detach_matching(&mut tabs, |h| h.target_id == target_id);
+    }
+
+    /// 会话归档时仅回收该会话持有的实况推流，不误杀用户在浏览器里正在看的其他页面。
+    pub async fn detach_for_session(&self, session_id: &str) {
+        let mut tabs = self.cdp_tabs.lock().await;
+        self.pending
+            .lock()
+            .await
+            .retain(|_, req| req.session_id != session_id);
+        detach_matching(&mut tabs, |h| h.session_id == session_id);
+    }
+
+    /// 仅用于测试：自定义零标签宽限与空闲回收阈值，无需真实等待数分钟。
     #[cfg(test)]
-    pub(super) async fn proxy_register_target(&self, target_id: &str, owner_id: &str) -> bool {
-        self.tab_owners
-            .lock()
-            .await
-            .register_if_unowned(target_id, owner_id, None)
+    pub(super) fn set_auto_shutdown_delays_for_test(&self, zero_tab_ms: u64, idle_ms: u64) {
+        self.zero_tab_grace_ms.store(zero_tab_ms, Ordering::Relaxed);
+        self.idle_shutdown_ms.store(idle_ms, Ordering::Relaxed);
+        self.reaper_wake.notify_one();
     }
 
-    pub(super) async fn proxy_remove_target(&self, target_id: &str, owner_id: &str) -> bool {
-        let mut owners = self.tab_owners.lock().await;
-        owners.owner_of(target_id) == Some(owner_id) && owners.remove(target_id).is_some()
-    }
-
-    pub(super) async fn proxy_classify_target(
-        &self,
-        owner_id: &str,
-        ttype: &str,
-        tid: &str,
-        opener: Option<&str>,
-        opener_frame: Option<&str>,
-        url: Option<&str>,
-    ) -> ProxyTargetDecision {
-        let mut owners = self.tab_owners.lock().await;
-        if ttype.is_empty() || ttype == "page" {
-            let (owned, claimed) =
-                owners.claim_proxy_page(tid, opener, opener_frame, owner_id, url);
-            if owned {
-                return ProxyTargetDecision::OwnedPage { claimed };
-            }
-            let unowned = !tid.is_empty()
-                && opener.is_none_or(str::is_empty)
-                && opener_frame.is_none_or(str::is_empty)
-                && owners.owner_of(tid).is_none();
-            return if unowned {
-                ProxyTargetDecision::UnownedPage
-            } else {
-                ProxyTargetDecision::Reject
-            };
-        }
-        let mut matched_owner = false;
-        for id in [Some(tid), opener, opener_frame].into_iter().flatten() {
-            if !id.is_empty()
-                && let Some(o) = owners.owner_of(id)
-            {
-                if o != owner_id {
-                    return ProxyTargetDecision::Reject;
-                }
-                matched_owner = true;
-            }
-        }
-        // 非页面目标（worker / OOP iframe）仅在明确归属本会话或属于 browser 根节点时放行，避免跨会话泄露。
-        if matched_owner || ttype == "browser" {
-            ProxyTargetDecision::NonPage
-        } else {
-            ProxyTargetDecision::Reject
-        }
-    }
-
-    /// 仅用于真机集成测试：绑定指定隔离 Chrome 端口，避免触碰宿主机正在使用的 9222 浏览器。
+    /// 仅用于真机集成测试：绑定指定隔离 Chrome 实例，避免触碰宿主机日常浏览器。
     #[cfg(test)]
     pub(super) async fn attach_managed_for_test(&self, browser: ManagedBrowser) {
         self.last_port.store(browser.port, Ordering::Relaxed);
         *self.browser.lock().await = Some(browser);
     }
 
-    /// Hub 退出时优雅关闭由 MeshAgent 托管拉起的浏览器子进程。
-    pub async fn shutdown_all(&self) {
-        let mut tabs = self.cdp_tabs.lock().await;
-        tabs.clear();
-        self.pending.lock().await.clear();
-        drop(tabs);
-        self.frames.lock().await.clear();
-        if let Some(mut b) = self.browser.lock().await.take() {
+    /// 一键优雅退出托管浏览器（落盘 Cookie、释放全部内存与 Dock 图标，并通知全部客户端清空标签栏）。
+    pub async fn close_browser(&self) {
+        self.clear_all_streams().await;
+        let managed = {
+            let mut guard = self.browser.lock().await;
+            self.last_port.store(0, Ordering::Relaxed);
+            self.zero_tab_since_ms.store(0, Ordering::Relaxed);
+            *self.browser_endpoint.lock().await = None;
+            guard.take()
+        };
+        if let Some(mut b) = managed {
             b.shutdown().await;
         }
         self.monitor.lock().await.take();
+        self.notify_targets_changed(None);
+    }
+
+    /// Hub 退出时优雅关闭托管浏览器并清空所有连接帧槽。
+    pub async fn shutdown_all(&self) {
+        self.close_browser().await;
+        self.frames.lock().await.clear();
     }
 
     fn parse_page_target(endpoint: &Uri) -> Result<(u16, String), WorkspaceError> {
@@ -258,77 +256,38 @@ impl WebPreviewManager {
         Ok((port, target_id))
     }
 
-    fn verify_attach_owner_locked(
-        &self,
-        owners: &TabOwnership,
-        owner_id: &str,
-        port: u16,
-        target_id: &str,
-    ) -> Result<(), WorkspaceError> {
-        if owner_id.trim().is_empty() {
-            return Err(WorkspaceError::InvalidPath("缺少网页标签归属会话".into()));
-        }
+    fn verify_port(&self, port: u16) -> Result<(), WorkspaceError> {
         if self.last_port.load(Ordering::Relaxed) != port {
             return Err(WorkspaceError::BrowserConnection(
                 "浏览器实例已变更，请重新连接".into(),
             ));
         }
-        if owners.owner_of(target_id) != Some(owner_id) {
-            return Err(WorkspaceError::InvalidPath(
-                "该网页标签不属于当前会话，无法接管".into(),
-            ));
-        }
         Ok(())
-    }
-
-    async fn verify_attach_owner(
-        &self,
-        owner_id: &str,
-        port: u16,
-        target_id: &str,
-    ) -> Result<(), WorkspaceError> {
-        let owners = self.tab_owners.lock().await;
-        self.verify_attach_owner_locked(&owners, owner_id, port, target_id)
-    }
-
-    async fn recover_failed_attach(&self, owner_id: &str, port: u16, target_id: &str) {
-        // 替换握手失败不重启仍在推流的浏览器；存量流若确实断开，会自行触发恢复。
-        if !self
-            .cdp_tabs
-            .lock()
-            .await
-            .values()
-            .any(|h| h.owner_id == owner_id)
-        {
-            self.recover_unhealthy_browser(owner_id, port, target_id)
-                .await;
-        }
     }
 
     async fn connect_target_socket(
         &self,
-        owner_id: &str,
         safe_ws: &str,
         endpoint: &Uri,
     ) -> Result<(CdpSocket, u16, String), WorkspaceError> {
         let (port, target_id) = Self::parse_page_target(endpoint)?;
-        self.verify_attach_owner(owner_id, port, &target_id).await?;
+        self.verify_port(port)?;
         let first_error = match connect_cdp_socket(safe_ws).await {
             Ok(socket) => return Ok((socket, port, target_id)),
             Err(err) => err,
         };
-        // 归档或手动关闭可能已在首连失败期间移除归属，避免继续拉取清单、广播变更或触发恢复。
-        self.verify_attach_owner(owner_id, port, &target_id).await?;
-        // Chrome 的页面调试连接可能在载入或恢复时暂时拒绝，先从当前会话的真实页面清单重新确认目标。
-        let live = match self.cdp_targets(port, owner_id).await {
+        self.verify_port(port)?;
+        let live = match self.cdp_targets(port).await {
             Ok(targets) => targets,
             Err(_) => {
-                self.recover_failed_attach(owner_id, port, &target_id).await;
+                if !self.has_attached_streams().await {
+                    self.recover_unhealthy_browser(port, &target_id).await;
+                }
                 return Err(first_error);
             }
         };
         let Some(target) = live.iter().find(|item| item.id == target_id) else {
-            self.notify_targets_changed(owner_id, None);
+            self.notify_targets_changed(None);
             return Err(WorkspaceError::BrowserConnection(
                 "网页标签已关闭或浏览器已重启，请重新连接".into(),
             ));
@@ -344,39 +303,34 @@ impl WebPreviewManager {
         match connect_cdp_socket(&current_ws).await {
             Ok(socket) => Ok((socket, port, target_id)),
             Err(err) => {
-                self.recover_failed_attach(owner_id, port, &target_id).await;
+                if !self.has_attached_streams().await {
+                    self.recover_unhealthy_browser(port, &target_id).await;
+                }
                 Err(err)
             }
         }
     }
 
-    /// 附着指定 CDP 页面并开启按需高清 screencast 推流（自动按客户端视口重排并带代际防竞争清理）。
+    /// 附着指定 CDP 页面并开启按需高清 screencast 推流（主要供手机远程或面板内嵌预览使用）。
     pub async fn cdp_attach(
         &self,
         conn_id: uuid::Uuid,
         session_id: &str,
-        owner_id: &str,
         tab_id: &str,
         ws_url: &str,
         viewport: CdpViewport,
     ) -> Result<(), WorkspaceError> {
+        self.touch_activity();
         let safe_ws = normalize_loopback_ws_url(ws_url)?;
         let endpoint = safe_ws
             .parse::<Uri>()
             .map_err(|_| WorkspaceError::InvalidPath("浏览器调试地址无效".into()))?;
+        let (_, req_target_id) = Self::parse_page_target(&endpoint)?;
         let (cancel, mut cancelled) = oneshot::channel();
-        // 锁序统一为归属、实况、在途请求；网络握手期间不持锁、不拆原流。
         let generation = {
             let map = self.cdp_tabs.lock().await;
             let mut pending = self.pending.lock().await;
             pending.retain(|_, req| !req.cancel.is_closed());
-            if map.get(tab_id).is_some_and(|h| h.owner_id != owner_id)
-                || pending.get(tab_id).is_some_and(|req| req.owner != owner_id)
-            {
-                return Err(WorkspaceError::InvalidPath(
-                    "该网页标签不属于当前会话，无法接管".into(),
-                ));
-            }
             check_cdp_limits(&map, session_id, tab_id)?;
             let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
             pending.insert(
@@ -384,7 +338,8 @@ impl WebPreviewManager {
                 PendingAttach {
                     generation,
                     conn_id,
-                    owner: owner_id.to_owned(),
+                    session_id: session_id.to_owned(),
+                    target_id: req_target_id,
                     cancel,
                 },
             );
@@ -393,11 +348,10 @@ impl WebPreviewManager {
         let superseded = || WorkspaceError::BrowserConnection("网页附着请求已取消或被接管".into());
         let result = tokio::select! {
             _ = &mut cancelled => return Err(superseded()),
-            result = self.connect_target_socket(owner_id, &safe_ws, &endpoint) => result,
+            result = self.connect_target_socket(&safe_ws, &endpoint) => result,
         };
         let (ctrl_tx, ctrl_rx) = mpsc::channel(128);
         let (frames, ws_stream, port, target_id) = {
-            let owners = self.tab_owners.lock().await;
             let mut map = self.cdp_tabs.lock().await;
             let mut pending = self.pending.lock().await;
             if !pending
@@ -408,7 +362,7 @@ impl WebPreviewManager {
             }
             pending.remove(tab_id);
             let (ws_stream, port, target_id) = result?;
-            self.verify_attach_owner_locked(&owners, owner_id, port, &target_id)?;
+            self.verify_port(port)?;
             check_cdp_limits(&map, session_id, tab_id)?;
             let frames = self.web_frames(conn_id).await;
             frames.attach(generation, tab_id);
@@ -418,7 +372,7 @@ impl WebPreviewManager {
                     conn_id,
                     generation,
                     session_id: session_id.to_owned(),
-                    owner_id: owner_id.to_owned(),
+                    target_id: target_id.clone(),
                     ctrl_tx,
                     frames: frames.clone(),
                 },
@@ -429,7 +383,6 @@ impl WebPreviewManager {
         let mgr = self.clone();
         let tabs = Arc::clone(&self.cdp_tabs);
         let sid = session_id.to_owned();
-        let oid = owner_id.to_owned();
         let tid = tab_id.to_owned();
 
         tokio::spawn(async move {
@@ -444,14 +397,12 @@ impl WebPreviewManager {
             )
             .await;
             {
-                let owners = mgr.tab_owners.lock().await;
                 let mut map = tabs.lock().await;
                 if !map.get(&tid).is_some_and(|h| h.generation == generation) {
                     return;
                 }
                 map.remove(&tid);
                 if matches!(exit, CdpLoopExit::Normal)
-                    || owners.owner_of(&target_id) != Some(oid.as_str())
                     || mgr.last_port.load(Ordering::Relaxed) != port
                 {
                     return;
@@ -473,14 +424,14 @@ impl WebPreviewManager {
                 let _ = mgr.ephemeral_tx.send(failure);
             }
             if matches!(exit, CdpLoopExit::FrameUnavailable) || !probe_cdp_port(port).await {
-                mgr.recover_unhealthy_browser(&oid, port, &target_id).await;
+                mgr.recover_unhealthy_browser(port, &target_id).await;
             }
         });
         Ok(())
     }
 
-    // 发送端由句柄独占，删除句柄即可关闭通道，队列已满时也无需排队发送 Detach。
     async fn cdp_ctrl(&self, tab_id: &str, control: CdpControl) -> Result<(), WorkspaceError> {
+        self.touch_activity();
         let map = self.cdp_tabs.lock().await;
         let handle = map
             .get(tab_id)
@@ -529,11 +480,6 @@ impl WebPreviewManager {
         }
     }
 
-    #[cfg(test)]
-    pub(super) async fn cdp_detach(&self, tab_id: &str) {
-        self.cdp_detach_for_conn(uuid::Uuid::nil(), tab_id).await;
-    }
-
     pub async fn cdp_input(
         &self,
         tab_id: &str,
@@ -567,10 +513,6 @@ impl WebPreviewManager {
         self.cdp_ctrl(tab_id, CdpControl::Navigate(nav)).await
     }
 }
-
-#[cfg(test)]
-#[path = "web_connection_tests.rs"]
-mod connection_tests;
 
 #[cfg(test)]
 #[path = "web_resilience_tests.rs"]

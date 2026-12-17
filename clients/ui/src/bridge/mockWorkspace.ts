@@ -71,19 +71,9 @@ function encodeUtf8Base64(text: string): string {
 export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
   const procKilled = new Set<number>();
   const bgStopped = new Set<string>();
-  const tabOwners = new Map<string, string>();
+  let browserRunning = false;
   let tabSeq = 1;
-  let mockTabs: CdpTargetInfo[] = [
-    mkTab("tab-1", "MeshAgent Preview", "https://github.com/wendadawen/MeshAgent"),
-  ];
-
-  const resolveOwner = (sid: string | null | undefined): string | null => {
-    if (!sid) return null;
-    const sess = deps.find(sid);
-    return sess?.parent_id ?? sess?.id ?? sid;
-  };
-  const tabsForOwner = (owner: string | null) =>
-    owner ? mockTabs.filter((t) => tabOwners.get(t.id) === owner) : mockTabs;
+  let mockTabs: CdpTargetInfo[] = [];
 
   function listDir(rel: string): FileEntry[] {
     const prefix = rel ? `${rel}/` : "";
@@ -281,26 +271,34 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           truncated: false,
           size_bytes: 68,
         };
+      case "web_browser_status":
+        return {
+          type: "web_browser",
+          port: browserRunning ? 9222 : 0,
+          targets: browserRunning ? mockTabs : [],
+        };
+      case "web_browser_close":
+        browserRunning = false;
+        mockTabs = [];
+        deps.pushEphemeral(null, {
+          type: "web_targets_changed",
+          owner_id: "",
+          active_target_id: null,
+        });
+        return { type: "ok" };
       case "web_browser_ensure": {
-        const owner = resolveOwner(command.session_id);
-        let targets = tabsForOwner(owner);
-        if (owner && targets.length === 0) {
-          const tab =
-            mockTabs.find((t) => !tabOwners.has(t.id)) ??
-            (() => {
-              tabSeq += 1;
-              const created = mkTab(`tab-${tabSeq}`, "新标签页", "about:blank");
-              mockTabs = [...mockTabs, created];
-              return created;
-            })();
-          tabOwners.set(tab.id, owner);
-          targets = [tab];
+        browserRunning = true;
+        if (mockTabs.length === 0) {
+          mockTabs = [
+            mkTab("tab-1", "MeshAgent Preview", "https://github.com/wendadawen/MeshAgent"),
+          ];
         }
-        return { type: "web_browser", port: 9222, targets };
+        return { type: "web_browser", port: 9222, targets: mockTabs };
       }
       case "web_cdp_targets":
-        return { type: "web_cdp_targets", targets: tabsForOwner(resolveOwner(command.session_id)) };
+        return { type: "web_cdp_targets", targets: browserRunning ? mockTabs : [] };
       case "web_cdp_new_tab": {
+        browserRunning = true;
         tabSeq += 1;
         const created = mkTab(
           `tab-${tabSeq}`,
@@ -309,20 +307,21 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           command.port,
         );
         mockTabs = [...mockTabs, created];
-        const owner = resolveOwner(command.session_id);
-        if (owner) {
-          tabOwners.set(created.id, owner);
-          deps.pushEphemeral(owner, {
-            type: "web_targets_changed",
-            owner_id: owner,
-            active_target_id: created.id,
-          });
-        }
+        deps.pushEphemeral(null, {
+          type: "web_targets_changed",
+          owner_id: "",
+          active_target_id: created.id,
+        });
         return { type: "web_cdp_target", ...created };
       }
       case "web_cdp_close_tab":
-        tabOwners.delete(command.target_id);
         mockTabs = mockTabs.filter((t) => t.id !== command.target_id);
+        if (mockTabs.length === 0) browserRunning = false;
+        deps.pushEphemeral(null, {
+          type: "web_targets_changed",
+          owner_id: "",
+          active_target_id: null,
+        });
         return { type: "ok" };
       case "web_browser_focus":
       case "web_cdp_attach":

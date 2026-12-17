@@ -227,6 +227,60 @@ pub(super) fn percent_encode_query(raw: &str) -> String {
     out
 }
 
+/// 查询指定回环 CDP 端口的 `/json/version` 元数据。
+pub(super) async fn cdp_version_json(port: u16) -> Result<serde_json::Value, WorkspaceError> {
+    let (status, bytes) = cdp_http_get(port, "/json/version").await?;
+    if status >= 400 {
+        return Err(WorkspaceError::Io(format!(
+            "CDP /json/version 返回状态码 {status}"
+        )));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|err| WorkspaceError::Io(format!("解析 CDP 版本信息失败: {err}")))
+}
+
+/// 校验并提取指定回环 CDP 端口的浏览器级调试 WebSocket 地址。
+pub(super) async fn cdp_browser_endpoint(port: u16) -> Result<String, WorkspaceError> {
+    let version = cdp_version_json(port).await?;
+    let raw = version
+        .get("webSocketDebuggerUrl")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| WorkspaceError::BrowserConnection("浏览器未返回调试实例地址".into()))?;
+    let endpoint = normalize_loopback_ws_url(raw)?;
+    if endpoint
+        .parse::<tokio_tungstenite::tungstenite::http::Uri>()
+        .is_ok_and(|uri| {
+            uri.port_u16() == Some(port) && uri.path().starts_with("/devtools/browser/")
+        })
+    {
+        return Ok(endpoint);
+    }
+    Err(WorkspaceError::BrowserConnection(
+        "浏览器调试实例地址无效".into(),
+    ))
+}
+
+/// 查询指定回环 CDP 端口上当前全部存活的页面目标清单。
+pub(super) async fn cdp_list_targets(
+    port: u16,
+) -> Result<Vec<mesh_protocol::CdpTargetInfo>, WorkspaceError> {
+    if port == 0 {
+        return Err(WorkspaceError::InvalidPath("CDP 端口必须大于 0".into()));
+    }
+    let (status, bytes) = cdp_http_get(port, "/json/list").await?;
+    if status >= 400 {
+        return Err(WorkspaceError::Io(format!(
+            "CDP 端口 {port} 返回状态码 {status}"
+        )));
+    }
+    let list: Vec<serde_json::Value> = serde_json::from_slice(&bytes)
+        .map_err(|err| WorkspaceError::Io(format!("解析 CDP 页面列表失败: {err}")))?;
+    Ok(list
+        .iter()
+        .filter_map(crate::workspace::web_cdp::parse_cdp_target)
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

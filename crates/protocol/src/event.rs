@@ -189,7 +189,7 @@ pub enum Event {
     },
     /// 网页实况流异常退出，客户端应提供明确的连接恢复入口。
     WebPreviewFailed { tab_id: String, detail: String },
-    /// 指定根会话（父会话及子会话共用）的浏览器标签页列表发生变化（`seq = 0` 瞬态帧，驱动前端自动同步并跟随 Agent 操作页）。
+    /// Hub 托管浏览器的真实标签页列表发生变化（`seq = 0` 瞬态帧，`owner_id` 为空表示全局广播，驱动前端 1:1 实时同步）。
     WebTargetsChanged {
         owner_id: String,
         #[serde(default)]

@@ -136,6 +136,13 @@ export async function readBgTaskLog(
 export const stopBgTask = (sessionId: string, taskId: string) =>
   callOk({ type: "bg_task_stop", session_id: sessionId, task_id: taskId });
 
+export async function getWebBrowserStatus(): Promise<WebBrowserInfo> {
+  const { type: _, ...info } = await call({ type: "web_browser_status" }, "web_browser");
+  return info;
+}
+
+export const closeWebBrowser = () => callOk({ type: "web_browser_close" });
+
 export async function ensureWebBrowser(sessionId: string): Promise<WebBrowserInfo> {
   const { type: _, ...info } = await call(
     { type: "web_browser_ensure", session_id: sessionId },
