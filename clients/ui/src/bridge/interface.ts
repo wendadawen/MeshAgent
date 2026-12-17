@@ -197,6 +197,10 @@ export interface ClientBridge {
   saveFile?(input: SaveFileInput): Promise<string>;
   /** 通过宿主原生剪贴板写入纯文本（解决 Android WebView 拒绝 Clipboard API 的问题）。 */
   writeClipboard?(text: string): Promise<boolean>;
+  /** 向原生隔离预览协议注册一次性 HTML 文档，返回独立源预览 URL 与句柄 ID。 */
+  registerHtmlPreview?(html: string): Promise<HtmlPreviewHandle>;
+  /** 释放不再使用的原生 HTML 预览句柄，及时回收内存。 */
+  revokeHtmlPreview?(id: string): Promise<void>;
   /** 获取当前更新状态。 */
   getUpdateState(): Promise<UpdateState>;
   /** 检查是否有新版本。 */
@@ -207,4 +211,10 @@ export interface ClientBridge {
   getUpdateConfig(): Promise<UpdateConfig>;
   /** 保存更新加速与自动检查配置。 */
   setUpdateConfig(input: SetUpdateConfigInput): Promise<UpdateConfig>;
+}
+
+/** 原生隔离 HTML 预览协议返回的一次性句柄。 */
+export interface HtmlPreviewHandle {
+  id: string;
+  url: string;
 }

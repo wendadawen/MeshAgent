@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mesh_connector::{
-    BRIDGE_EVENT_NAME, ConnectionProfile, FileHubStore, HubClient, HubPool, run_event_forwarder,
+    BRIDGE_EVENT_NAME, ConnectionProfile, FileHubStore, HTML_PREVIEW_CSP, HTML_PREVIEW_SCHEME,
+    HtmlPreviewStore, HubClient, HubPool, run_event_forwarder,
 };
 use tauri::{AppHandle, Emitter, Manager};
 use tracing_subscriber::EnvFilter;
@@ -40,6 +41,42 @@ fn reset_main_window_session(app: &AppHandle) {
     }
 }
 
+/// 为独立 `meshpreview://` 协议构造带断网沙箱 CSP 的响应，避免 HTML 文件预览继承主窗口禁止内联脚本的策略。
+fn build_html_preview_response(
+    store: &HtmlPreviewStore,
+    request: &tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    use tauri::http::{Method, Response, StatusCode, header};
+
+    if request.method() != Method::GET && request.method() != Method::HEAD {
+        return Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(b"Method Not Allowed".to_vec())
+            .unwrap_or_else(|_| Response::new(Vec::new()));
+    }
+    let Some(bytes) = store.get(request.uri().path()) else {
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(b"Preview Not Found".to_vec())
+            .unwrap_or_else(|_| Response::new(Vec::new()));
+    };
+    let body = if request.method() == Method::HEAD {
+        Vec::new()
+    } else {
+        bytes
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CONTENT_SECURITY_POLICY, HTML_PREVIEW_CSP)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(body)
+        .unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
 /// 启动 MeshAgent 桌面应用。
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -48,8 +85,13 @@ pub fn run() {
         )
         .try_init();
     let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
+    let html_preview = Arc::new(HtmlPreviewStore::new());
+    let protocol_preview = Arc::clone(&html_preview);
 
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default()
+        .register_uri_scheme_protocol(HTML_PREVIEW_SCHEME, move |_ctx, request| {
+            build_html_preview_response(&protocol_preview, &request)
+        });
     #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_notification::init());
     let app = builder
@@ -68,6 +110,7 @@ pub fn run() {
                 notify,
                 notifier,
             });
+            app.manage(Arc::clone(&html_preview));
             app.manage(UpdaterState::default());
             app.manage(file_saves::FileSaves::default());
             let forward_app = app.handle().clone();
@@ -111,6 +154,8 @@ pub fn run() {
             commands::mesh_take_pending_notification,
             commands::mesh_open_external,
             commands::mesh_open_local_path,
+            commands::mesh_register_html_preview,
+            commands::mesh_revoke_html_preview,
             editor::mesh_open_workspace_editor,
             file_saves::mesh_begin_save_file,
             file_saves::mesh_write_save_file_chunk,

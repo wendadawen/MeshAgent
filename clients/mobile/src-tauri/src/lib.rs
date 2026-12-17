@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use mesh_connector::notify::{NotifyEngine, run_notify_consumer};
 use mesh_connector::{
-    BRIDGE_EVENT_NAME, BridgeEventDto, ConnectionProfile, FileHubStore, HubClient, HubPool,
-    run_event_forwarder,
+    BRIDGE_EVENT_NAME, BridgeEventDto, ConnectionProfile, FileHubStore, HTML_PREVIEW_CSP,
+    HTML_PREVIEW_SCHEME, HtmlPreviewStore, HubClient, HubPool, run_event_forwarder,
 };
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
@@ -83,6 +83,42 @@ fn spawn_network_wake_listener(
     }))
 }
 
+/// 为独立 `meshpreview://` 协议构造带断网沙箱 CSP 的响应，避免 HTML 文件预览继承主窗口禁止内联脚本的策略。
+fn build_html_preview_response(
+    store: &HtmlPreviewStore,
+    request: &tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    use tauri::http::{Method, Response, StatusCode, header};
+
+    if request.method() != Method::GET && request.method() != Method::HEAD {
+        return Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(b"Method Not Allowed".to_vec())
+            .unwrap_or_else(|_| Response::new(Vec::new()));
+    }
+    let Some(bytes) = store.get(request.uri().path()) else {
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(b"Preview Not Found".to_vec())
+            .unwrap_or_else(|_| Response::new(Vec::new()));
+    };
+    let body = if request.method() == Method::HEAD {
+        Vec::new()
+    } else {
+        bytes
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CONTENT_SECURITY_POLICY, HTML_PREVIEW_CSP)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(body)
+        .unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
 /// 启动 MeshAgent 移动端应用（Android / iOS 统一入口）。
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -92,8 +128,13 @@ pub fn run() {
         )
         .try_init();
     let pool = Arc::new(HubPool::default_client(ConnectionProfile::Mobile));
+    let html_preview = Arc::new(HtmlPreviewStore::new());
+    let protocol_preview = Arc::clone(&html_preview);
 
     let app = tauri::Builder::default()
+        .register_uri_scheme_protocol(HTML_PREVIEW_SCHEME, move |_ctx, request| {
+            build_html_preview_response(&protocol_preview, &request)
+        })
         .plugin(tauri_plugin_notification::init())
         .setup(move |app| {
             let data_dir = app.path().app_data_dir()?;
@@ -107,6 +148,7 @@ pub fn run() {
                 client: HubClient::new(Arc::clone(&pool), Arc::clone(&hubs)),
                 notifier: Arc::clone(&notifier),
             });
+            app.manage(Arc::clone(&html_preview));
             app.manage(UpdaterState::default());
             register_notification_action_listener(
                 app.handle().clone(),
@@ -164,6 +206,8 @@ pub fn run() {
             commands::mesh_send_command,
             commands::mesh_sync_notify_prefs,
             commands::mesh_take_pending_notification,
+            commands::mesh_register_html_preview,
+            commands::mesh_revoke_html_preview,
             updater::mesh_update_state,
             updater::mesh_update_check,
             updater::mesh_update_install,

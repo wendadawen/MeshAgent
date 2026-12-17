@@ -15,7 +15,7 @@ import { formatBytes } from "../../state/format";
 import { handleMarkdownLink, isAbsoluteFilePath } from "../../state/linkRouter";
 import type { FileContent } from "../../state/types";
 import { copyText, insertToComposer, openLightbox, writeClipboard } from "../../state/ui";
-import { useMarkdownImages, usePreviewUrl } from "./usePreviewAssets";
+import { useHtmlPreviewUrl, useMarkdownImages, usePreviewUrl } from "./usePreviewAssets";
 import { useDismiss } from "../hooks";
 import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FileDiffView } from "./FileDiffView";
@@ -137,10 +137,9 @@ export function FilePreviewPane(props: {
 
   const pdfUrl = usePreviewUrl(isPdf && !inlinePdf ? file.data_base64 : null, "application/pdf");
   const svgBlobUrl = usePreviewUrl(hasSvgInline ? file.content : null, "image/svg+xml");
-  // 使用独立 Blob URL 保留 WKWebView 页内锚点跳转，截断内容不创建预览。
-  const htmlBlobUrl = usePreviewUrl(
+  // 原生端走独立隔离协议（保留内联脚本绘图且不放松主应用 CSP），纯网页自动回落 UTF-8 Blob URL；截断内容不创建预览。
+  const htmlPreviewUrl = useHtmlPreviewUrl(
     isHtml && !file.truncated && viewMode === "preview" ? file.content : null,
-    "text/html;charset=utf-8",
   );
 
   const displayedSource = useMemo(() => {
@@ -396,10 +395,10 @@ export function FilePreviewPane(props: {
       ) : isHtml && viewMode === "preview" ? (
         file.truncated ? (
           <div className={styles.empty}>HTML 已截断，无法安全预览完整页面，请下载原文件</div>
-        ) : htmlBlobUrl ? (
+        ) : htmlPreviewUrl ? (
           <iframe
             title={file.path}
-            src={htmlBlobUrl}
+            src={htmlPreviewUrl}
             sandbox="allow-scripts"
             className={styles.docFrame}
           />

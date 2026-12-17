@@ -391,4 +391,88 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     expect(revokeUrl).toHaveBeenCalledWith("blob:html-preview-3");
     expect(revokeUrl).toHaveBeenCalledTimes(3);
   });
+
+  it("原生宿主支持隔离预览协议时优先注册 meshpreview URL，切换源码、更新内容与卸载均按句柄释放", async () => {
+    stopBoot?.();
+    let seq = 0;
+    const registerHtmlPreview = vi.fn(async (_html: string) => {
+      seq += 1;
+      return { id: `preview-${seq}`, url: `meshpreview://localhost/preview-${seq}` };
+    });
+    const revokeHtmlPreview = vi.fn(async (_id: string) => undefined);
+    const nativeBridge = {
+      ...createMockBridge(),
+      registerHtmlPreview,
+      revokeHtmlPreview,
+    };
+    stopBoot = startConnection(nativeBridge);
+    await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
+
+    const createUrl = vi.spyOn(URL, "createObjectURL");
+    const htmlV1 = makeFile("docs/diagram.html", "<!doctype html><script>render()</script>");
+    const view = render(
+      <FilePreviewPane
+        sessionId={baseSession.id}
+        file={htmlV1}
+        onBack={() => {}}
+        onRefresh={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(view.container.querySelector("iframe")?.getAttribute("src")).toBe(
+        "meshpreview://localhost/preview-1",
+      );
+    });
+    expect(view.container.querySelector("iframe")?.getAttribute("sandbox")).toBe("allow-scripts");
+    expect(registerHtmlPreview).toHaveBeenCalledWith(htmlV1.content);
+    expect(createUrl).not.toHaveBeenCalled();
+
+    // 切到源码模式：释放句柄 1
+    fireEvent.click(view.getByRole("button", { name: "源码" }));
+    await waitFor(() => expect(revokeHtmlPreview).toHaveBeenCalledWith("preview-1"));
+
+    // 切回预览并更新内容：先注册句柄 2，更新后释放句柄 2 并注册句柄 3
+    fireEvent.click(view.getByRole("button", { name: "预览" }));
+    await waitFor(() => {
+      expect(view.container.querySelector("iframe")?.getAttribute("src")).toBe(
+        "meshpreview://localhost/preview-2",
+      );
+    });
+
+    const htmlV2 = makeFile("docs/diagram.html", "<!doctype html><svg></svg>");
+    view.rerender(
+      <FilePreviewPane
+        sessionId={baseSession.id}
+        file={htmlV2}
+        onBack={() => {}}
+        onRefresh={() => {}}
+      />,
+    );
+    await waitFor(() => {
+      expect(revokeHtmlPreview).toHaveBeenCalledWith("preview-2");
+      expect(view.container.querySelector("iframe")?.getAttribute("src")).toBe(
+        "meshpreview://localhost/preview-3",
+      );
+    });
+
+    // 异步注册尚未返回即卸载：迟到返回必须立即回收，不泄露句柄
+    const pending = deferred<{ id: string; url: string }>();
+    registerHtmlPreview.mockReturnValueOnce(pending.promise);
+    view.rerender(
+      <FilePreviewPane
+        sessionId={baseSession.id}
+        file={makeFile("docs/diagram.html", "<!doctype html><p>v3</p>")}
+        onBack={() => {}}
+        onRefresh={() => {}}
+      />,
+    );
+    await waitFor(() => expect(revokeHtmlPreview).toHaveBeenCalledWith("preview-3"));
+    view.unmount();
+    await act(async () => {
+      pending.resolve({ id: "preview-late", url: "meshpreview://localhost/preview-late" });
+      await pending.promise;
+    });
+    await waitFor(() => expect(revokeHtmlPreview).toHaveBeenCalledWith("preview-late"));
+  });
 });

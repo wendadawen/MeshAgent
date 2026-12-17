@@ -47,9 +47,11 @@ let drainPendingBatch: (mode?: BatchDrainMode) => void = () => undefined;
 
 export const isOnThisMachine = localHub.isOnThisMachine;
 export {
+  canNativeHtmlPreview,
   canOpenLocalPath,
   canOpenWorkspaceEditor,
   capabilities,
+  createNativeHtmlPreview,
   currentHubEpoch,
   currentHubGen,
   invoke,

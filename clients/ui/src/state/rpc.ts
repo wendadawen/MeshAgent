@@ -124,6 +124,26 @@ export const saveNativeFile = (input: SaveFileInput): Promise<string | null> =>
 export const writeNativeClipboard = (text: string): Promise<boolean | null> =>
   bridge?.writeClipboard ? bridge.writeClipboard(text) : Promise.resolve(null);
 
+export const canNativeHtmlPreview = () => Boolean(bridge?.registerHtmlPreview);
+
+/** 向宿主隔离 HTML 预览协议注册一次性文档，返回预览地址与幂等释放函数。 */
+export async function createNativeHtmlPreview(
+  html: string,
+): Promise<{ url: string; release: () => void } | null> {
+  const current = bridge;
+  if (!current?.registerHtmlPreview) return null;
+  const handle = await current.registerHtmlPreview(html);
+  let released = false;
+  return {
+    url: handle.url,
+    release: () => {
+      if (released) return;
+      released = true;
+      void current.revokeHtmlPreview?.(handle.id).catch(() => undefined);
+    },
+  };
+}
+
 /** 使用系统默认浏览器打开外部 HTTP(S) 链接（阻断控制字符、内嵌凭证与无效主机名）。 */
 export function openExternalUrl(url: string) {
   const u = parseSafeHttpUrl(url);

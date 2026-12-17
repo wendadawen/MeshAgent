@@ -25,6 +25,7 @@ import type {
   BridgeEvent,
   ClientBridge,
   HostPlatform,
+  HtmlPreviewHandle,
   HubConnectionState,
   HubEntry,
   HubNetworkPatch,
@@ -269,6 +270,9 @@ export function createTauriBridge(): ClientBridge {
           writeClipboard: (text: string) => Promise.resolve(copyAndroidText(text)),
         }
       : {}),
+    registerHtmlPreview: (html: string) =>
+      invoke<HtmlPreviewHandle>("mesh_register_html_preview", { html }),
+    revokeHtmlPreview: (id: string) => invoke<void>("mesh_revoke_html_preview", { id }),
     getUpdateState: () => invoke<UpdateState>("mesh_update_state"),
     async checkUpdate(): Promise<UpdateState> {
       await listenerReady;

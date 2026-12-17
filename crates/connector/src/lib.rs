@@ -5,6 +5,7 @@
 pub mod bridge;
 pub mod conn;
 mod frames;
+pub mod html_preview;
 pub mod notify;
 pub mod pool;
 pub mod store;
@@ -14,6 +15,9 @@ pub use bridge::{
     BRIDGE_EVENT_NAME, BridgeEventDto, HubClient, HubConnectionStateDto, run_event_forwarder,
 };
 pub use conn::ConnectionProfile;
+pub use html_preview::{
+    HTML_PREVIEW_CSP, HTML_PREVIEW_SCHEME, HtmlPreviewHandle, HtmlPreviewStore, parse_preview_id,
+};
 pub use pool::HubPool;
 pub use store::FileHubStore;
 pub use traits::{

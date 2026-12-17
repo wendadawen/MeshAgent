@@ -5,7 +5,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mesh_connector::{HubClient, HubConnectionStateDto, HubEntry, HubNetworkPatch};
+use mesh_connector::{
+    HtmlPreviewHandle, HtmlPreviewStore, HubClient, HubConnectionStateDto, HubEntry,
+    HubNetworkPatch,
+};
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply};
 use tauri::State;
 use url::Url;
@@ -278,6 +281,23 @@ pub async fn mesh_open_local_path(
         c
     };
     spawn_detached(cmd, "打开系统文件管理器失败")
+}
+
+/// 登记本地 HTML 预览文档并返回隔离协议 URL（与主窗口严格 CSP 解耦，允许单文件 HTML 内联脚本）。
+#[tauri::command]
+pub fn mesh_register_html_preview(
+    state: State<'_, Arc<HtmlPreviewStore>>,
+    html: String,
+) -> CommandResult<HtmlPreviewHandle> {
+    state
+        .register(html)
+        .map_err(|detail| ErrorPayload::new(ErrorCode::InvalidInput, detail))
+}
+
+/// 注销不再使用的本地 HTML 预览文档，释放内存。
+#[tauri::command]
+pub fn mesh_revoke_html_preview(state: State<'_, Arc<HtmlPreviewStore>>, id: String) {
+    state.revoke(&id);
 }
 
 #[cfg(test)]

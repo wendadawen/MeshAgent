@@ -16,6 +16,14 @@ use crate::workspace::web_browser::request_browser_close;
 /// Chromium `RESULT_CODE_PROFILE_IN_USE`：配置目录被另一进程或残留 `SingletonLock` 占用。
 pub(super) const CHROMIUM_PROFILE_IN_USE_CODE: i32 = 21;
 
+/// 旧版 Chromium 标签会话恢复文件名（新版集中在 `Default/Sessions/` 目录）。
+const LEGACY_SESSION_FILES: [&str; 4] = [
+    "Current Session",
+    "Current Tabs",
+    "Last Session",
+    "Last Tabs",
+];
+
 #[cfg(unix)]
 const PS_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
@@ -211,6 +219,51 @@ async fn remove_singleton_files(profile_dir: &Path) -> bool {
     removed_any
 }
 
+/// 判断配置目录 `SingletonLock` 是否正指向仍在存活的进程，避免在运行期误触其会话文件。
+#[cfg(unix)]
+pub(super) async fn has_live_profile_lock(profile_dir: &Path) -> bool {
+    let lock_path = profile_dir.join("SingletonLock");
+    let Ok(target) = tokio::fs::read_link(&lock_path).await else {
+        return false;
+    };
+    let Some(pid) = parse_singleton_lock_pid(&target.to_string_lossy()) else {
+        return false;
+    };
+    process_alive(pid).await
+}
+
+#[cfg(not(unix))]
+pub(super) async fn has_live_profile_lock(_profile_dir: &Path) -> bool {
+    false
+}
+
+/// 清理 Chromium 标签恢复快照（`Default/Sessions` 与旧版 `Current/Last Session|Tabs`），
+/// 彻底杜绝 macOS/Chromium 重启时恢复历史标签并叠加新 `about:blank` 导致「新标签页」雪球式累积；
+/// 严格保留 `Cookies`、`Local Storage`、`IndexedDB`、`Preferences` 等登录态，且绝不跟随符号链接。
+pub(super) async fn clear_session_restore_state(profile_dir: &Path) {
+    let default_dir = profile_dir.join("Default");
+    let Ok(meta) = tokio::fs::symlink_metadata(&default_dir).await else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    let sessions_dir = default_dir.join("Sessions");
+    if let Ok(smeta) = tokio::fs::symlink_metadata(&sessions_dir).await
+        && smeta.file_type().is_dir()
+    {
+        let _ = tokio::fs::remove_dir_all(&sessions_dir).await;
+    }
+    for name in LEGACY_SESSION_FILES {
+        let path = default_dir.join(name);
+        if let Ok(fmeta) = tokio::fs::symlink_metadata(&path).await
+            && fmeta.file_type().is_file()
+        {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +341,47 @@ mod tests {
 
         assert!(!reclaim_stale_profile_lock(&dir).await);
         assert!(std::fs::symlink_metadata(dir.join("SingletonLock")).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clears_chromium_session_restore_without_touching_cookies_or_symlinks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir =
+            std::env::temp_dir().join(format!("mesh-sessions-clean-{}", uuid::Uuid::new_v4()));
+        let default_dir = dir.join("Default");
+        let sessions_dir = default_dir.join("Sessions");
+        std::fs::create_dir_all(&sessions_dir)?;
+        std::fs::write(sessions_dir.join("Session_1"), b"tabs")?;
+        std::fs::write(sessions_dir.join("Tabs_1"), b"tabs")?;
+        for name in LEGACY_SESSION_FILES {
+            std::fs::write(default_dir.join(name), b"legacy")?;
+        }
+        std::fs::write(default_dir.join("Cookies"), b"login-cookie")?;
+        std::fs::write(default_dir.join("Preferences"), b"{}")?;
+
+        clear_session_restore_state(&dir).await;
+
+        assert!(!sessions_dir.exists());
+        for name in LEGACY_SESSION_FILES {
+            assert!(!default_dir.join(name).exists());
+        }
+        assert_eq!(std::fs::read(default_dir.join("Cookies"))?, b"login-cookie");
+        assert_eq!(std::fs::read(default_dir.join("Preferences"))?, b"{}");
+
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside-target");
+            std::fs::create_dir_all(&outside)?;
+            std::fs::write(outside.join("keep.txt"), b"keep")?;
+            std::os::unix::fs::symlink(&outside, &sessions_dir)?;
+
+            clear_session_restore_state(&dir).await;
+
+            assert!(outside.join("keep.txt").is_file());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

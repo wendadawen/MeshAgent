@@ -13,7 +13,8 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::workspace::private_fs::ensure_real_dir;
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_browser_lock::{
-    CHROMIUM_PROFILE_IN_USE_CODE, reclaim_stale_profile_lock,
+    CHROMIUM_PROFILE_IN_USE_CODE, clear_session_restore_state, has_live_profile_lock,
+    reclaim_stale_profile_lock,
 };
 use crate::workspace::web_http::{
     HTTP_TIMEOUT, PROBE_TIMEOUT, cdp_http_request, normalize_loopback_ws_url, percent_encode_query,
@@ -137,10 +138,14 @@ async fn launch_browser_in_profile(
                 .into(),
         )
     })?;
+    if !has_live_profile_lock(profile_dir).await {
+        clear_session_restore_state(profile_dir).await;
+    }
     match boot_browser_once(&bin, profile_dir, headed).await {
         Ok(browser) => Ok(browser),
         Err(BootFailure::ProfileInUse) => {
             if reclaim_stale_profile_lock(profile_dir).await {
+                clear_session_restore_state(profile_dir).await;
                 match boot_browser_once(&bin, profile_dir, headed).await {
                     Ok(browser) => return Ok(browser),
                     Err(BootFailure::ProfileInUse) => {}
@@ -241,6 +246,7 @@ fn spawn_chrome_on_port(
         &format!("--user-data-dir={}", profile_dir.display()),
         "--no-first-run",
         "--no-default-browser-check",
+        "--disable-session-crashed-bubble",
         "--disable-background-networking",
         "about:blank",
     ])

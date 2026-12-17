@@ -1,7 +1,12 @@
-// 文件预览资源：按内容管理 Blob 生命周期，按预览作用域隔离 Markdown 插图缓存。
+// 文件预览资源：按内容管理 Blob 与原生隔离 HTML 预览生命周期，按预览作用域隔离 Markdown 插图缓存。
 import { useEffect, useMemo, useState } from "react";
 import { base64ToBytes } from "../../state/bytes";
-import { currentHubEpoch, isHubEpoch } from "../../state/connection";
+import {
+  canNativeHtmlPreview,
+  createNativeHtmlPreview,
+  currentHubEpoch,
+  isHubEpoch,
+} from "../../state/connection";
 import { resolveWorkspaceImageRef } from "../../state/linkRouter";
 import { useMesh } from "../../state/store";
 import { readWorkspaceFile } from "../../state/workspace";
@@ -22,6 +27,66 @@ export function usePreviewUrl(content: string | null | undefined, type: string) 
       setUrl(null);
     }
   }, [content, type]);
+  return url;
+}
+
+/** 为独立 HTML 预览生成隔离 URL：桌面/移动端优先走独立源 `meshpreview` 协议，纯网页与测试环境同步回落 UTF-8 Blob URL。 */
+export function useHtmlPreviewUrl(html: string | null | undefined): string | null {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (html == null) {
+      setUrl(null);
+      return;
+    }
+    if (!canNativeHtmlPreview()) {
+      try {
+        const blobUrl = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+        setUrl(blobUrl);
+        return () => URL.revokeObjectURL(blobUrl);
+      } catch {
+        setUrl(null);
+        return;
+      }
+    }
+    let disposed = false;
+    let release: (() => void) | null = null;
+    setUrl(null);
+    const fallbackBlob = () => {
+      try {
+        const blobUrl = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+        if (disposed) {
+          URL.revokeObjectURL(blobUrl);
+          return;
+        }
+        release = () => URL.revokeObjectURL(blobUrl);
+        setUrl(blobUrl);
+      } catch {
+        if (!disposed) setUrl(null);
+      }
+    };
+    void createNativeHtmlPreview(html).then(
+      (native) => {
+        if (disposed) {
+          native?.release();
+          return;
+        }
+        if (native) {
+          release = native.release;
+          setUrl(native.url);
+        } else {
+          fallbackBlob();
+        }
+      },
+      () => {
+        if (!disposed) fallbackBlob();
+      },
+    );
+    return () => {
+      disposed = true;
+      release?.();
+      release = null;
+    };
+  }, [html]);
   return url;
 }
 
