@@ -80,6 +80,7 @@ pub(super) fn launch(
     binary: &Path,
     data_dir: &Path,
     bind_addr: Option<&str>,
+    app_version: Option<&str>,
 ) -> Result<Child, String> {
     // mesh-server 自身负责写入并按上限轮转 server.log，父进程不重复打开重定向，避免双写与轮转后 inode 泄漏。
     let mut cmd = Command::new(binary);
@@ -87,6 +88,9 @@ pub(super) fn launch(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(version) = app_version.map(str::trim).filter(|v| !v.is_empty()) {
+        cmd.env("MESHAGENT_APP_VERSION", version);
+    }
     if let Some(addr) = bind_addr {
         cmd.args(["--bind", addr]);
     }

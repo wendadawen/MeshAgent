@@ -193,12 +193,29 @@ function checkRustHygiene() {
   }
 }
 
-// 5. 校验全仓版本号与共享安全配置单一真源（唯一版本号位于根 Cargo.toml，禁止子配置重复手写）
+// 5. 校验全仓版本号与共享安全配置单一真源（唯一发版版本号位于根 Cargo.toml 的 [workspace.metadata.meshagent]）
 function checkSingleSourceConfigs() {
   const rootCargo = fs.readFileSync(path.join(ROOT, "Cargo.toml"), "utf8");
-  const base = rootCargo.match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1];
-  if (!base || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(base)) {
-    fail("version-sync", `根 Cargo.toml 缺少合法的 [workspace.package].version（当前: ${base ?? "缺失"}）`);
+  const sectionMatch = (name) => {
+    const escaped = name.replaceAll(".", "\\.");
+    const m = rootCargo.match(new RegExp(`^\\[${escaped}\\][\\s\\S]*?(?=^\\[|(?![\\s\\S]))`, "m"));
+    return m?.[0] ?? "";
+  };
+  const releaseVer = sectionMatch("workspace.metadata.meshagent").match(
+    /^\s*version\s*=\s*"([^"]+)"/m,
+  )?.[1];
+  if (!releaseVer || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(releaseVer)) {
+    fail(
+      "version-sync",
+      `根 Cargo.toml 缺少合法的 [workspace.metadata.meshagent].version（当前: ${releaseVer ?? "缺失"}）`,
+    );
+  }
+  const crateVer = sectionMatch("workspace.package").match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1];
+  if (crateVer !== "0.1.0") {
+    fail(
+      "version-sync",
+      `根 Cargo.toml 的 [workspace.package].version 必须固定为 "0.1.0" 以避免改发版号触发全仓重编（当前: ${crateVer ?? "缺失"}）`,
+    );
   }
   const memberManifests = [
     "crates/protocol/Cargo.toml",

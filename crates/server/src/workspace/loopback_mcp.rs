@@ -277,7 +277,7 @@ pub fn initialize_result(server_name: &str, instructions: &str) -> Value {
         "capabilities": { "tools": {} },
         "serverInfo": {
             "name": server_name,
-            "version": env!("CARGO_PKG_VERSION")
+            "version": crate::server_version()
         },
         "instructions": instructions
     })

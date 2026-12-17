@@ -300,3 +300,107 @@ pub async fn run_bg_mcp(addr: &str, token: &str) -> Result<(), String> {
 pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), String> {
     workspace::browser_mcp::run_browser_mcp(data_dir, cdp_endpoint).await
 }
+
+/// 运行期解析服务端对外汇报的应用版本号（与内部 crate 固定版本解耦，避免改发版号触发全仓重编）。
+/// 优先级：`MESHAGENT_APP_VERSION` 环境变量 -> 同应用包 `../Info.plist` -> 源码仓根 `Cargo.toml` -> 编译期兜底。
+pub fn server_version() -> String {
+    if let Ok(raw) = std::env::var("MESHAGENT_APP_VERSION") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(plist_path) = exe
+            .parent()
+            .and_then(Path::parent)
+            .map(|contents| contents.join("Info.plist"))
+        && let Ok(plist) = std::fs::read_to_string(plist_path)
+        && let Some(ver) = parse_plist_short_version(&plist)
+    {
+        return ver;
+    }
+    if let Some(root_cargo) = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(|root| root.join("Cargo.toml"))
+        && let Ok(manifest) = std::fs::read_to_string(root_cargo)
+        && let Some(ver) = parse_workspace_release_version(&manifest)
+    {
+        return ver;
+    }
+    env!("CARGO_PKG_VERSION").to_owned()
+}
+
+fn parse_plist_short_version(plist: &str) -> Option<String> {
+    let after_key = plist.split_once("<key>CFBundleShortVersionString</key>")?.1;
+    let after_open = after_key.split_once("<string>")?.1;
+    let value = after_open.split_once("</string>")?.0.trim();
+    (!value.is_empty() && !value.contains('<')).then(|| value.to_owned())
+}
+
+fn parse_workspace_release_version(manifest: &str) -> Option<String> {
+    let mut in_section = false;
+    for raw_line in manifest.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') {
+            in_section = line == "[workspace.metadata.meshagent]";
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("version") {
+            let rest = rest.trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let quoted = after_eq.trim();
+                if let Some(inner) = quoted.strip_prefix('"')
+                    && let Some((ver, _)) = inner.split_once('"')
+                {
+                    let ver = ver.trim();
+                    if !ver.is_empty() {
+                        return Some(ver.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::{parse_plist_short_version, parse_workspace_release_version};
+
+    #[test]
+    fn parses_macos_info_plist_short_version() {
+        let xml = r#"
+<dict>
+  <key>CFBundleName</key>
+  <string>MeshAgent</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.7.16</string>
+</dict>
+"#;
+        assert_eq!(parse_plist_short_version(xml).as_deref(), Some("0.7.16"));
+        assert_eq!(parse_plist_short_version("<dict></dict>"), None);
+    }
+
+    #[test]
+    fn parses_workspace_metadata_release_version() {
+        let toml = r#"
+[workspace.package]
+version = "0.1.0"
+
+[workspace.metadata.meshagent]
+version = "0.7.16"
+
+[workspace.dependencies]
+version = "9.9.9"
+"#;
+        assert_eq!(
+            parse_workspace_release_version(toml).as_deref(),
+            Some("0.7.16")
+        );
+    }
+}

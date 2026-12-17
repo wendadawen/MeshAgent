@@ -30,13 +30,16 @@ default-members = [
 ]
 
 # 所有子模块共用的基础元信息
+# 内部 crate 版本固定为 0.1.0（不随发版递增），避免改发版号让全工作区 Rust 编译缓存失效。
 [workspace.package]
-version = "0.7.15"
+version = "0.1.0"
 edition = "2024"
 license = "PolyForm-Noncommercial-1.0.0"
-repository = "https://github.com/wendadawen/MeshAgent"
-homepage = "https://github.com/wendadawen/MeshAgent"
 rust-version = "1.88"
+
+# 全仓唯一的对外发版版本号真源（发版只需改这一行）
+[workspace.metadata.meshagent]
+version = "0.7.15"
 
 # 全仓库禁止使用 unsafe 代码
 [workspace.lints.rust]
@@ -58,7 +61,7 @@ chrono = { version = "0.4", features = ["serde"] } # 时间处理
 futures-util = "0.3"         # 异步流工具
 hex = "0.4"                  # 十六进制编解码
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] } # 纯 Rust TLS（显式锁定 ring 后端，避免无默认 provider 时崩溃）
-serde = { version = "1", features = ["derive"] }   # 结构体序列化
+serde = { version = "1", features = ["derive", "rc"] } # 结构体序列化（对齐 tauri 特性集合，避免 server 与桌面壳把 mesh-protocol 重复编译两遍）
 serde_json = "1"             # JSON 读写
 sha2 = "0.10"                # SHA-256 哈希计算
 snow = "0.9"                 # Noise 端到端加密协议（纯 Rust 实现）

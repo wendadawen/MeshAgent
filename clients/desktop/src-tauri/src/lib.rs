@@ -21,7 +21,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tracing_subscriber::EnvFilter;
 
 use crate::commands::DesktopState;
-use crate::local_hub::LocalHub;
+use crate::local_hub::{LocalHub, LocalHubOptions};
 use crate::notify::{DesktopNotifier, NotificationRelay};
 use crate::updater::UpdaterState;
 
@@ -61,7 +61,10 @@ pub fn run() {
                 DesktopNotifier::init(app.handle(), Arc::clone(&hubs), Arc::clone(&notify));
             app.manage(DesktopState {
                 client: HubClient::new(Arc::clone(&pool), Arc::clone(&hubs)),
-                local_hub: LocalHub::new(),
+                local_hub: LocalHub::with_options(LocalHubOptions {
+                    app_version: Some(app.package_info().version.to_string()),
+                    ..Default::default()
+                }),
                 notify,
                 notifier,
             });

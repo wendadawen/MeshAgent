@@ -33,6 +33,8 @@ pub struct LocalHubOptions {
     pub data_dir: Option<PathBuf>,
     pub bind_addr: Option<String>,
     pub server_bin: Option<PathBuf>,
+    /// 桌面端应用版本号（透传给托管 `mesh-server`，避免改发版号重编后台二进制）。
+    pub app_version: Option<String>,
     /// 优雅停止等待超时（默认 `GRACEFUL_STOP_TIMEOUT`，集成测试可注入短超时加速 SIGKILL 升级验证）。
     pub graceful_stop_timeout: Option<Duration>,
 }
@@ -175,7 +177,12 @@ impl LocalHub {
                 Some(path) => path.clone(),
                 None => proc::locate_server()?,
             };
-            let child = proc::launch(&binary, &dir, self.options.bind_addr.as_deref())?;
+            let child = proc::launch(
+                &binary,
+                &dir,
+                self.options.bind_addr.as_deref(),
+                self.options.app_version.as_deref(),
+            )?;
             *lock_child(&self.child)? = Some(child);
             tracing::info!(path = %binary.display(), "已启动同机 Hub");
         }

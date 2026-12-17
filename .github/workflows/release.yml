@@ -53,8 +53,8 @@ jobs:
           FORCE_RELAY: ${{ inputs.force_relay }}
           FORCE_ANDROID: ${{ inputs.force_android }}
         run: |
-          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
-          test -n "$version" || { echo "无法从根 Cargo.toml 读取版本号"; exit 1; }
+          version=$(sed -n '/^\[workspace\.metadata\.meshagent\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' Cargo.toml | head -n 1)
+          test -n "$version" || { echo "无法从根 Cargo.toml 读取 [workspace.metadata.meshagent].version"; exit 1; }
 
           if [ "$REF_TYPE" = "tag" ]; then
             tag="$REF_NAME"
@@ -91,11 +91,35 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - run: rustup show active-toolchain
-      - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-macos-v3
-          add-job-id-key: false
+          fetch-depth: 0
+      - name: 还原源码 Git 提交时间戳以命中工作区增量缓存
+        run: |
+          python3 -c '
+          import os, subprocess
+          out = subprocess.check_output(["git", "-c", "core.quotepath=false", "log", "-m", "--first-parent", "--pretty=format:__TS__%ct", "--name-only"], text=True)
+          seen, ts = set(), None
+          for line in out.splitlines():
+              if line.startswith("__TS__"): ts = int(line[6:])
+              elif line and line not in seen and ts is not None:
+                  seen.add(line)
+                  if os.path.isfile(line) and not os.path.islink(line): os.utime(line, (ts, ts))
+          '
+      - run: rustup show active-toolchain
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-reg-mac-v2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-reg-mac-v2-
+      - uses: actions/cache@v4
+        with:
+          path: target/release
+          key: target-mac-v4-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/**/src/**', 'clients/desktop/src-tauri/src/**', 'clients/desktop/src-tauri/build.rs', 'crates/*/Cargo.toml', 'clients/desktop/src-tauri/Cargo.toml') }}
+          restore-keys: |
+            target-mac-v4-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
       - uses: actions/setup-node@v4
         with:
           node-version-file: clients/package.json
@@ -136,6 +160,7 @@ jobs:
           test "${#files[@]}" -eq 4
           ls -lh "${files[@]}"
           gh release upload "$TAG" "${files[@]}" --clobber
+          rm -rf target/release/bundle target/release/incremental target/bundle-bin
 
   release-wss-relay:
     name: 打包发布 Linux WSS 中继
@@ -145,11 +170,37 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: rustup target add x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-wss-relay-v2
-          add-job-id-key: false
+          fetch-depth: 0
+      - name: 还原源码 Git 提交时间戳以命中工作区增量缓存
+        run: |
+          python3 -c '
+          import os, subprocess
+          out = subprocess.check_output(["git", "-c", "core.quotepath=false", "log", "-m", "--first-parent", "--pretty=format:__TS__%ct", "--name-only"], text=True)
+          seen, ts = set(), None
+          for line in out.splitlines():
+              if line.startswith("__TS__"): ts = int(line[6:])
+              elif line and line not in seen and ts is not None:
+                  seen.add(line)
+                  if os.path.isfile(line) and not os.path.islink(line): os.utime(line, (ts, ts))
+          '
+      - run: rustup target add x86_64-unknown-linux-musl
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-reg-relay-v2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-reg-relay-v2-
+      - uses: actions/cache@v4
+        with:
+          path: |
+            target/x86_64-unknown-linux-musl/release
+            target/release
+          key: target-relay-v3-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/transport/**/src/**', 'crates/transport/Cargo.toml', 'crates/transport/wss-relay/Cargo.toml') }}
+          restore-keys: |
+            target-relay-v3-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
       - name: 编译静态二进制并上传
         env:
           GH_TOKEN: ${{ github.token }}
@@ -168,6 +219,7 @@ jobs:
           tar -C target/x86_64-unknown-linux-musl/release -czf "${out_dir}/${tarball}" mesh-wss-relay
           (cd "$out_dir" && sha256sum "$tarball" > "${tarball}.sha256")
           gh release upload "$TAG" "${out_dir}/${tarball}" "${out_dir}/${tarball}.sha256" --clobber
+          rm -rf target/release/bundle target/x86_64-unknown-linux-musl/release/incremental target/release/incremental
 
   release-android:
     name: 打包发布 Android APK
@@ -177,6 +229,20 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 还原源码 Git 提交时间戳以命中工作区增量缓存
+        run: |
+          python3 -c '
+          import os, subprocess
+          out = subprocess.check_output(["git", "-c", "core.quotepath=false", "log", "-m", "--first-parent", "--pretty=format:__TS__%ct", "--name-only"], text=True)
+          seen, ts = set(), None
+          for line in out.splitlines():
+              if line.startswith("__TS__"): ts = int(line[6:])
+              elif line and line not in seen and ts is not None:
+                  seen.add(line)
+                  if os.path.isfile(line) and not os.path.islink(line): os.utime(line, (ts, ts))
+          '
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -184,35 +250,56 @@ jobs:
       - name: 配置 Android SDK 与 NDK
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR=$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
           missing=()
           [ -d "$SDK_ROOT/platform-tools" ] || missing+=("platform-tools")
           [ -d "$SDK_ROOT/platforms/android-34" ] || missing+=("platforms;android-34")
           [ -d "$SDK_ROOT/build-tools/34.0.0" ] || missing+=("build-tools;34.0.0")
-          [ -d "$SDK_ROOT/ndk/26.3.11579264" ] || missing+=("ndk;26.3.11579264")
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            missing+=("ndk;27.3.13750724")
+            NDK_DIR="$SDK_ROOT/ndk/27.3.13750724"
+          fi
           if [ "${#missing[@]}" -gt 0 ]; then
             SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f | head -n 1)
             yes | "$SDKMANAGER" --licenses > /dev/null || true
             "$SDKMANAGER" "${missing[@]}"
           fi
+          echo "使用 Android NDK: $NDK_DIR"
           {
             echo "ANDROID_HOME=$SDK_ROOT"
             echo "ANDROID_SDK_ROOT=$SDK_ROOT"
-            echo "NDK_HOME=$SDK_ROOT/ndk/26.3.11579264"
+            echo "NDK_HOME=$NDK_DIR"
           } >> "$GITHUB_ENV"
       - run: rustup target add aarch64-linux-android
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
         with:
-          shared-key: android-arm64-v4
-          add-job-id-key: false
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-reg-android-v2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-reg-android-v2-
+      - uses: actions/cache@v4
+        with:
+          path: |
+            target/aarch64-linux-android/release
+            target/release
+            clients/mobile/src-tauri/gen/android
+          key: target-android-v5-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/protocol/src/**', 'crates/transport/src/**', 'crates/connector/src/**', 'crates/updater/src/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/icons/**', 'clients/mobile/android-src/**', 'clients/mobile/scripts/patch-android-manifest.mjs', 'crates/protocol/Cargo.toml', 'crates/transport/Cargo.toml', 'crates/connector/Cargo.toml', 'crates/updater/Cargo.toml', 'clients/mobile/src-tauri/Cargo.toml') }}
+          restore-keys: |
+            target-android-v5-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
       - uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ runner.os }}-android-gradle-v5-${{ hashFiles('clients/package-lock.json', 'Cargo.lock', 'clients/mobile/scripts/patch-android-manifest.mjs') }}
+          key: ${{ runner.os }}-android-gradle-v6-${{ hashFiles('Cargo.lock', 'clients/mobile/scripts/patch-android-manifest.mjs', 'clients/mobile/android-src/**') }}
           restore-keys: |
+            ${{ runner.os }}-android-gradle-v6-
             ${{ runner.os }}-android-gradle-v5-
-            ${{ runner.os }}-android-gradle-v4-
       - uses: actions/setup-node@v4
         with:
           node-version-file: clients/package.json
@@ -239,23 +326,43 @@ jobs:
           mkdir -p "$HOME/.gradle/init.d"
           cp clients/mobile/scripts/maven-mirrors.gradle "$HOME/.gradle/init.d/maven-mirrors.gradle"
           cat <<'EOF' > "$HOME/.gradle/gradle.properties"
+          org.gradle.caching=true
+          org.gradle.parallel=true
+          org.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8
           org.gradle.internal.http.connectionTimeout=60000
           org.gradle.internal.http.socketTimeout=60000
           org.gradle.internal.repository.max.retries=5
           org.gradle.internal.repository.initial.backoff=2000
           org.gradle.workers.max=4
           EOF
-          npm --prefix clients/mobile run android:init -- --ci --config "{\"version\":\"$VERSION\"}"
-          node clients/mobile/scripts/patch-android-manifest.mjs
-          npm --prefix clients/mobile run android:icons
+
+          # 并发构建前端与准备 Android 原生工程；仅当缓存未命中或配置/图标变化时重新 init（跳过 3 个无用架构）与生成图标
+          GEN_DIR="clients/mobile/src-tauri/gen/android"
+          CONF_HASH=$(sha256sum clients/mobile/src-tauri/tauri.conf.json clients/mobile/src-tauri/icons/* | sha256sum | awk '{print $1}')
+          (
+            if [ ! -f "$GEN_DIR/app/build.gradle.kts" ] || [ "$(cat "$GEN_DIR/.mesh-init-stamp" 2>/dev/null || true)" != "$CONF_HASH" ]; then
+              rm -rf "$GEN_DIR"
+              npm --prefix clients/mobile run android:init -- --ci --skip-targets-install --config "{\"version\":\"$VERSION\"}"
+              npm --prefix clients/mobile run android:icons
+              printf '%s\n' "$CONF_HASH" > "$GEN_DIR/.mesh-init-stamp"
+            fi
+            node clients/mobile/scripts/patch-android-manifest.mjs
+          ) & p1=$!
+          npm --prefix clients/ui run build & p2=$!
+          s=0; wait "$p1" || s=1; wait "$p2" || s=1; [ "$s" -eq 0 ] || exit "$s"
+
           for attempt in 1 2; do
-            if npm --prefix clients/mobile run android:build -- --target aarch64 --config "{\"version\":\"$VERSION\"}"; then
+            if npm --prefix clients/mobile run android:build -- --target aarch64 --config "{\"version\":\"$VERSION\",\"build\":{\"beforeBuildCommand\":\"\"}}"; then
               break
             fi
             [ "$attempt" -eq 2 ] && exit 1
             echo "Android Gradle 构建首次失败，15 秒后重试一次..."
             sleep 15
           done
+          grep -Fxq "tauri.android.versionName=$VERSION" "$GEN_DIR/app/tauri.properties" || {
+            echo "::error::Android tauri.properties 版本号未同步为 $VERSION"
+            exit 1
+          }
 
           BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
           RAW_APK=$(find clients/mobile/src-tauri/gen/android/app/build/outputs/apk/universal/release -name "*.apk" 2>/dev/null | sort | head -n 1)
@@ -292,3 +399,4 @@ jobs:
           test -s "${MANIFEST}.sig"
           ls -lh "$SIGNED" "$MANIFEST" "${MANIFEST}.sig"
           gh release upload "$TAG" "$SIGNED" "$MANIFEST" "${MANIFEST}.sig" --clobber
+          rm -rf "$GEN_DIR/app/build" "$GEN_DIR/build" "$GEN_DIR/app/src/main/assets" "$GEN_DIR/app/src/main/jniLibs" target/aarch64-linux-android/release/incremental target/release/incremental

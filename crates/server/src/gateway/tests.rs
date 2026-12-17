@@ -52,7 +52,7 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let meta = ServerMeta {
         node_id: auth.node_id().to_owned(),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
+        version: crate::server_version(),
         platform: std::env::consts::OS.to_owned(),
         data_dir: data_dir.display().to_string(),
         log_path: data_dir.join("server.log").display().to_string(),

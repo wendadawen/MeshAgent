@@ -4,19 +4,37 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+// 内容未变时不重写文件，保留原有 mtime 以便 Gradle 与 Cargo 复用增量缓存。
+function writeTextIfChanged(filePath, content) {
+  if (existsSync(filePath) && readFileSync(filePath, "utf8") === content) {
+    return;
+  }
+  writeFileSync(filePath, content);
+}
+
+function copyFileIfChanged(srcPath, destPath) {
+  if (existsSync(destPath) && readFileSync(destPath).equals(readFileSync(srcPath))) {
+    return;
+  }
+  copyFileSync(srcPath, destPath);
+}
+
 const BRIDGE_START = "// MESHAGENT_ANDROID_BRIDGES";
 const BRIDGE_END = "// MESHAGENT_ANDROID_BRIDGES_END";
 const SKIP_DUP_RUST_START = "// MESHAGENT_SKIP_DUP_RUST";
 const SKIP_DUP_RUST_END = "// MESHAGENT_SKIP_DUP_RUST_END";
+const RELEASE_MINIFY_EXPR = 'providers.environmentVariable("MESH_ANDROID_MINIFY").orNull == "1"';
 
-// tauri android build 会在调用 Gradle 前先编译并软链 libmesh_mobile_lib.so，随后 Gradle 的
-// rustBuild*Release 又会触发 android-studio-script 完整重编一遍（tauri#15910）。
-// 仅在显式开启环境变量且 arm64 .so 已就绪时跳过第二次重编，不影响 Android Studio 直接构建。
+// 1. tauri android build 在调用 Gradle 前已编译并软链 libmesh_mobile_lib.so，跳过 Gradle 二次重编（tauri#15910）。
+// 2. CI 正式打包时跳过耗时的 lintVital 静态分析（不改变 APK 产物字节，节省约 25-35s）。
 const SKIP_DUP_RUST_BLOCK = `${SKIP_DUP_RUST_START}
-if (providers.environmentVariable("MESH_SKIP_GRADLE_RUST_BUILD").orNull == "1" &&
-    layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libmesh_mobile_lib.so").asFile.exists()
-) {
-    tasks.matching { it.name.startsWith("rustBuild") && it.name.endsWith("Release") }.configureEach {
+if (providers.environmentVariable("MESH_SKIP_GRADLE_RUST_BUILD").orNull == "1") {
+    if (layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libmesh_mobile_lib.so").asFile.exists()) {
+        tasks.matching { it.name.startsWith("rustBuild") && it.name.endsWith("Release") }.configureEach {
+            enabled = false
+        }
+    }
+    tasks.matching { it.name.contains("lintVital", ignoreCase = true) }.configureEach {
         enabled = false
     }
 }
@@ -283,16 +301,23 @@ export function patchMainActivityKt(rawSource) {
 }
 
 export function patchBuildGradleKts(rawSource) {
-  const startIdx = rawSource.indexOf(SKIP_DUP_RUST_START);
-  const endIdx = rawSource.indexOf(SKIP_DUP_RUST_END);
+  // 业务逻辑全部在 Rust 与 WebView 中，默认关闭 R8 全量字节码裁剪（节省约 40-50s），需要时可通过 MESH_ANDROID_MINIFY=1 开启。
+  let source = rawSource
+    .replace(
+      /optimization\s*\{\s*enable\s*=\s*true\s*\}/,
+      `optimization {\n               enable = ${RELEASE_MINIFY_EXPR}\n            }`,
+    )
+    .replace(/\bisMinifyEnabled\s*=\s*true\b/, `isMinifyEnabled = ${RELEASE_MINIFY_EXPR}`);
+  const startIdx = source.indexOf(SKIP_DUP_RUST_START);
+  const endIdx = source.indexOf(SKIP_DUP_RUST_END);
   if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
     return (
-      rawSource.slice(0, startIdx) +
+      source.slice(0, startIdx) +
       SKIP_DUP_RUST_BLOCK +
-      rawSource.slice(endIdx + SKIP_DUP_RUST_END.length)
+      source.slice(endIdx + SKIP_DUP_RUST_END.length)
     );
   }
-  const trimmed = rawSource.replace(/\s*$/, "");
+  const trimmed = source.replace(/\s*$/, "");
   return `${trimmed}\n\n${SKIP_DUP_RUST_BLOCK}\n`;
 }
 
@@ -303,15 +328,15 @@ export function applyAndroidPatches(androidGenRoot, opts = {}) {
   if (!existsSync(manifestPath)) {
     throw new Error(`patch-android-manifest: 找不到 ${manifestPath}`);
   }
-  writeFileSync(manifestPath, patchManifestXml(readFileSync(manifestPath, "utf8")));
+  writeTextIfChanged(manifestPath, patchManifestXml(readFileSync(manifestPath, "utf8")));
 
   const xmlDir = path.join(mainDir, "res", "xml");
   mkdirSync(xmlDir, { recursive: true });
-  copyFileSync(path.join(srcDir, "apk_update_paths.xml"), path.join(xmlDir, "apk_update_paths.xml"));
+  copyFileIfChanged(path.join(srcDir, "apk_update_paths.xml"), path.join(xmlDir, "apk_update_paths.xml"));
 
   const drawableDir = path.join(mainDir, "res", "drawable");
   mkdirSync(drawableDir, { recursive: true });
-  copyFileSync(
+  copyFileIfChanged(
     path.join(srcDir, "ic_stat_meshagent.xml"),
     path.join(drawableDir, "ic_stat_meshagent.xml"),
   );
@@ -324,18 +349,18 @@ export function applyAndroidPatches(androidGenRoot, opts = {}) {
     "KeepAliveService.kt",
     "ApkUpdater.kt",
   ]) {
-    copyFileSync(path.join(srcDir, name), path.join(pkgDir, name));
+    copyFileIfChanged(path.join(srcDir, name), path.join(pkgDir, name));
   }
 
   const mainActivityPath = path.join(pkgDir, "MainActivity.kt");
   if (!existsSync(mainActivityPath)) {
     throw new Error(`patch-android-manifest: 找不到 ${mainActivityPath}`);
   }
-  writeFileSync(mainActivityPath, patchMainActivityKt(readFileSync(mainActivityPath, "utf8")));
+  writeTextIfChanged(mainActivityPath, patchMainActivityKt(readFileSync(mainActivityPath, "utf8")));
 
   const buildGradlePath = path.join(androidGenRoot, "app", "build.gradle.kts");
   if (existsSync(buildGradlePath)) {
-    writeFileSync(buildGradlePath, patchBuildGradleKts(readFileSync(buildGradlePath, "utf8")));
+    writeTextIfChanged(buildGradlePath, patchBuildGradleKts(readFileSync(buildGradlePath, "utf8")));
   }
   return { manifestPath, mainActivityPath, buildGradlePath, pkgDir, xmlDir };
 }

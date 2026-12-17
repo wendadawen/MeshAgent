@@ -196,13 +196,35 @@ test("Android 原生保活、剪贴板与恢复安装源码满足关键不变量
   );
 });
 
-test("patchBuildGradleKts 注入去重复 Rust 编译守卫且幂等", () => {
-  const sample = 'plugins {\n    id("com.android.application")\n    id("rust")\n}\n';
-  const once = patchBuildGradleKts(sample);
+test("patchBuildGradleKts 注入去重复 Rust 编译、跳过 lintVital 与按需 R8 开关且幂等", () => {
+  const sampleTauri213 = `plugins {
+    id("com.android.application")
+    id("rust")
+}
+android {
+    buildTypes {
+        getByName("release") {
+            optimization {
+               enable = true
+            }
+        }
+    }
+}
+`;
+  const once = patchBuildGradleKts(sampleTauri213);
   assert.match(once, /MESH_SKIP_GRADLE_RUST_BUILD/);
   assert.match(once, /libmesh_mobile_lib\.so/);
+  assert.match(once, /lintVital/);
+  assert.match(once, /MESH_ANDROID_MINIFY/);
+  assert.doesNotMatch(once, /enable = true/);
   assert.match(once, /providers\.environmentVariable/);
   assert.match(once, /enabled = false/);
   assert.doesNotMatch(once, /onlyIf/);
   assert.equal(patchBuildGradleKts(once), once);
+
+  const sampleLegacyAgp = 'android { buildTypes { getByName("release") { isMinifyEnabled = true } } }\n';
+  const legacyOnce = patchBuildGradleKts(sampleLegacyAgp);
+  assert.match(legacyOnce, /isMinifyEnabled = providers\.environmentVariable\("MESH_ANDROID_MINIFY"\)\.orNull == "1"/);
+  assert.doesNotMatch(legacyOnce, /isMinifyEnabled = true/);
+  assert.equal(patchBuildGradleKts(legacyOnce), legacyOnce);
 });

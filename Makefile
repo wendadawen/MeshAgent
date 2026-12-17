@@ -9,7 +9,7 @@ TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),$(ROOT_DIR)/target)
 BUNDLE_BIN := $(TARGET_DIR)/bundle-bin/mesh-server
 
 HOST = $(shell rustc --print host-tuple)
-VERSION = $(shell sed -n 's/^version = "\([^"]*\)"/\1/p' "$(ROOT_DIR)/Cargo.toml" | head -n 1)
+VERSION = $(shell sed -n '/^\[workspace\.metadata\.meshagent\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' "$(ROOT_DIR)/Cargo.toml" | head -n 1)
 GC_DAYS ?= 7
 
 # 本机若安装了 sccache，则在正式 Release 编译（CARGO_INCREMENTAL=0）时自动复用跨目录/跨清理缓存
@@ -42,7 +42,7 @@ install:
 
 dev:
 	cargo build -p mesh-server
-	npm --prefix clients/desktop run dev
+	MESHAGENT_APP_VERSION="$(VERSION)" npm --prefix clients/desktop run dev -- --config '{"version":"$(VERSION)"}'
 
 ifeq ($(shell uname -s),Darwin)
 build release: export APPLE_SIGNING_IDENTITY ?= -

@@ -104,7 +104,7 @@ async fn handshake(
             ServerInfo {
                 node_id: String::new(),
                 name: String::new(),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
+                version: state.meta.version.clone(),
                 platform: String::new(),
                 data_dir: String::new(),
                 log_path: String::new(),
