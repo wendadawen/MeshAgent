@@ -6,7 +6,9 @@ mod editor;
 mod file_saves;
 pub mod local_hub;
 pub mod notify;
+mod quit_guard;
 pub mod updater;
+mod window_state;
 
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
@@ -92,12 +94,25 @@ pub fn run() {
         .register_uri_scheme_protocol(HTML_PREVIEW_SCHEME, move |_ctx, request| {
             build_html_preview_response(&protocol_preview, &request)
         });
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_menu_event(quit_guard::handle_macos_menu_event);
     #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_notification::init());
     let app = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
-            let hubs = Arc::new(FileHubStore::in_app_dir(&app.path().app_data_dir()?));
+            let app_data_dir = app.path().app_data_dir()?;
+            let hubs = Arc::new(FileHubStore::in_app_dir(&app_data_dir));
+            let window_state = window_state::WindowStateManager::in_app_dir(&app_data_dir);
+            if let Some(main_win) = app.get_webview_window(MAIN_WINDOW) {
+                window_state.restore(&main_win);
+            }
+            app.manage(window_state);
+            #[cfg(target_os = "macos")]
+            {
+                let quit_guard = quit_guard::install_macos_quit_menu(app.handle())?;
+                app.manage(quit_guard);
+            }
             let notify = Arc::new(NotificationRelay::default());
             let notifier =
                 DesktopNotifier::init(app.handle(), Arc::clone(&hubs), Arc::clone(&notify));
@@ -124,8 +139,16 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == MAIN_WINDOW && matches!(event, tauri::WindowEvent::Destroyed) {
-                reset_main_window_session(window.app_handle());
+            if window.label() == MAIN_WINDOW {
+                if matches!(event, tauri::WindowEvent::Destroyed) {
+                    reset_main_window_session(window.app_handle());
+                }
+                if let Some(ws) = window
+                    .app_handle()
+                    .try_state::<Arc<window_state::WindowStateManager>>()
+                {
+                    ws.handle_event(window, event);
+                }
             }
             #[cfg(target_os = "macos")]
             handle_macos_window_event(window, event);
@@ -170,17 +193,31 @@ pub fn run() {
         .build(tauri::generate_context!());
 
     match app {
-        Ok(app) => app.run(|handle, event| {
+        Ok(app) => app.run(|handle, event| match event {
+            tauri::RunEvent::ExitRequested { code, .. } => {
+                #[cfg(target_os = "macos")]
+                if let Some(guard) = handle.try_state::<Arc<quit_guard::QuitGuardState>>() {
+                    let _ = guard.allow_exit_requested(code);
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = code;
+                if let Some(ws) = handle.try_state::<Arc<window_state::WindowStateManager>>() {
+                    ws.flush_now();
+                }
+            }
+            tauri::RunEvent::Exit => {
+                if let Some(ws) = handle.try_state::<Arc<window_state::WindowStateManager>>() {
+                    ws.flush_now();
+                }
+            }
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen {
+            tauri::RunEvent::Reopen {
                 has_visible_windows: false,
                 ..
-            } = event
-            {
+            } => {
                 let _ = reveal_main_window(handle);
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (handle, event);
+            _ => {}
         }),
         Err(err) => tracing::error!("MeshAgent 桌面端启动失败: {err}"),
     }
@@ -208,6 +245,12 @@ fn handle_macos_window_event(window: &tauri::Window, event: &tauri::WindowEvent)
     match event {
         tauri::WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
+            if let Some(ws) = window
+                .app_handle()
+                .try_state::<Arc<window_state::WindowStateManager>>()
+            {
+                ws.flush_now();
+            }
             if window.is_fullscreen().unwrap_or(false) {
                 let already_waiting = HIDE_AFTER_FULLSCREEN.swap(true, Ordering::SeqCst);
                 LAST_RESIZE_MS.store(now_millis(), Ordering::SeqCst);
@@ -273,6 +316,9 @@ pub(crate) fn reveal_main_window(handle: &AppHandle) -> bool {
     };
     match tauri::WebviewWindowBuilder::from_config(handle, &config).and_then(|b| b.build()) {
         Ok(window) => {
+            if let Some(ws) = handle.try_state::<Arc<window_state::WindowStateManager>>() {
+                ws.restore(&window);
+            }
             let _ = window.show();
             let _ = window.set_focus();
         }

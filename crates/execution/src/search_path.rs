@@ -7,7 +7,13 @@ use std::time::{Duration, Instant};
 const SEARCH_PATH_CACHE_TTL: Duration = Duration::from_secs(60);
 
 struct CachedPath {
-    key: (bool, Option<OsString>, Option<OsString>),
+    key: (
+        bool,
+        Option<OsString>,
+        Option<OsString>,
+        Option<OsString>,
+        Option<OsString>,
+    ),
     value: Option<OsString>,
     at: Instant,
 }
@@ -39,7 +45,15 @@ fn search_path(prefer_local: bool) -> Option<OsString> {
     static CACHE: OnceLock<Mutex<Vec<CachedPath>>> = OnceLock::new();
     let home = current_home();
     let base = std::env::var_os("PATH");
-    let key = (prefer_local, base.clone(), home.clone());
+    let mise_data_dir = std::env::var_os("MISE_DATA_DIR");
+    let asdf_data_dir = std::env::var_os("ASDF_DATA_DIR");
+    let key = (
+        prefer_local,
+        base.clone(),
+        home.clone(),
+        mise_data_dir.clone(),
+        asdf_data_dir.clone(),
+    );
     let now = Instant::now();
     let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(guard) = cache.lock()
@@ -50,7 +64,14 @@ fn search_path(prefer_local: bool) -> Option<OsString> {
         return hit.value.clone();
     }
     let home_path = home.as_deref().map(PathBuf::from);
-    let value = augment_path(base.as_deref(), home_path.as_deref(), prefer_local).or(base);
+    let value = augment_path_with_env(
+        base.as_deref(),
+        home_path.as_deref(),
+        mise_data_dir.as_deref(),
+        asdf_data_dir.as_deref(),
+        prefer_local,
+    )
+    .or(base);
     if let Ok(mut guard) = cache.lock() {
         guard.retain(|e| {
             e.key != key && now.saturating_duration_since(e.at) < SEARCH_PATH_CACHE_TTL
@@ -64,7 +85,18 @@ fn search_path(prefer_local: bool) -> Option<OsString> {
     value
 }
 
+#[cfg(test)]
 fn augment_path(base: Option<&OsStr>, home: Option<&Path>, prefer_local: bool) -> Option<OsString> {
+    augment_path_with_env(base, home, None, None, prefer_local)
+}
+
+fn augment_path_with_env(
+    base: Option<&OsStr>,
+    home: Option<&Path>,
+    mise_data_dir: Option<&OsStr>,
+    asdf_data_dir: Option<&OsStr>,
+    prefer_local: bool,
+) -> Option<OsString> {
     let mut parts = Vec::new();
     let home = home.filter(|p| p.is_absolute());
     let local = home.map(|h| h.join(".local/bin"));
@@ -101,10 +133,8 @@ fn augment_path(base: Option<&OsStr>, home: Option<&Path>, prefer_local: bool) -
             add(dir);
         }
     }
-    if let Some(home) = home {
-        for dir in collect_extra_bin_dirs(home) {
-            add(dir);
-        }
+    for dir in collect_extra_bin_dirs_with_env(home, mise_data_dir, asdf_data_dir) {
+        add(dir);
     }
     if parts.is_empty() {
         None
@@ -113,26 +143,62 @@ fn augment_path(base: Option<&OsStr>, home: Option<&Path>, prefer_local: bool) -
     }
 }
 
-/// 收集桌面端图形启动时常缺失的 CLI 安装目录（nvm、npm、volta、fnm、cargo 等）。
+/// 解析工具版本管理器的 shims 目录（优先尊重绝对路径环境变量，否则回退到 HOME 下默认目录）。
+fn resolve_shims_dir(
+    data_dir_env: Option<&OsStr>,
+    home: Option<&Path>,
+    default_data_rel: &str,
+) -> Option<PathBuf> {
+    let data_dir = data_dir_env
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.map(|h| h.join(default_data_rel)))?;
+    Some(data_dir.join("shims"))
+}
+
+/// 收集桌面端图形启动时常缺失的 CLI 安装目录（cargo、bun、npm、volta、fnm、nvm、mise、asdf 等）。
+#[cfg(test)]
 fn collect_extra_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    collect_extra_bin_dirs_with_env(Some(home), None, None)
+}
+
+fn collect_extra_bin_dirs_with_env(
+    home: Option<&Path>,
+    mise_data_dir: Option<&OsStr>,
+    asdf_data_dir: Option<&OsStr>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    for rel in [
-        ".cargo/bin",
-        ".bun/bin",
-        ".npm-global/bin",
-        ".volta/bin",
-        ".fnm/current/bin",
-        ".nvm/current/bin",
-    ] {
-        let candidate = home.join(rel);
+    let mut push_if_dir = |candidate: PathBuf| {
         if candidate.is_dir() && !dirs.contains(&candidate) {
             dirs.push(candidate);
         }
+    };
+    if let Some(home) = home {
+        for rel in [
+            ".cargo/bin",
+            ".bun/bin",
+            ".npm-global/bin",
+            ".volta/bin",
+            ".fnm/current/bin",
+            ".nvm/current/bin",
+        ] {
+            push_if_dir(home.join(rel));
+        }
     }
-    if let Some(nvm_bin) = latest_nvm_node_bin(home)
-        && !dirs.contains(&nvm_bin)
+    // 版本管理器 shims（尊重 MISE_DATA_DIR / ASDF_DATA_DIR，并优先于 nvm 旧目录兜底）。
+    for (env_val, default_rel) in [
+        (mise_data_dir, ".local/share/mise"),
+        (asdf_data_dir, ".asdf"),
+    ] {
+        if let Some(shims) = resolve_shims_dir(env_val, home, default_rel) {
+            push_if_dir(shims);
+        }
+    }
+    if let Some(home) = home
+        && let Some(nvm_bin) = latest_nvm_node_bin(home)
     {
-        dirs.push(nvm_bin);
+        push_if_dir(nvm_bin);
     }
     dirs
 }
@@ -234,5 +300,96 @@ mod tests {
             assert!(dirs.contains(&PathBuf::from("/usr/bin")));
             assert!(dirs.contains(&PathBuf::from("/bin")));
         }
+    }
+
+    #[test]
+    fn collect_extra_bin_dirs_includes_default_mise_and_asdf_shims_before_nvm_fallback() {
+        let dir =
+            std::env::temp_dir().join(format!("mesh-path-shims-default-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mise_shims = dir.join(".local/share/mise/shims");
+        let asdf_shims = dir.join(".asdf/shims");
+        let nvm_bin = dir.join(".nvm/versions/node/v22.14.0/bin");
+        assert!(std::fs::create_dir_all(&mise_shims).is_ok());
+        assert!(std::fs::create_dir_all(&asdf_shims).is_ok());
+        assert!(std::fs::create_dir_all(&nvm_bin).is_ok());
+
+        let found = collect_extra_bin_dirs(&dir);
+        let mise_pos = found.iter().position(|p| p == &mise_shims);
+        let asdf_pos = found.iter().position(|p| p == &asdf_shims);
+        let nvm_pos = found.iter().position(|p| p == &nvm_bin);
+        assert!(mise_pos.is_some());
+        assert!(asdf_pos.is_some());
+        assert!(nvm_pos.is_some());
+        assert!(mise_pos < asdf_pos && asdf_pos < nvm_pos);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mise_and_asdf_data_dir_env_override_defaults_and_deduplicate() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("mesh-path-shims-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let default_mise = home.join(".local/share/mise/shims");
+        let default_asdf = home.join(".asdf/shims");
+        let custom_mise = root.join("custom-mise");
+        let custom_mise_shims = custom_mise.join("shims");
+        let custom_asdf = root.join("custom-asdf");
+        let custom_asdf_shims = custom_asdf.join("shims");
+        for p in [
+            &default_mise,
+            &default_asdf,
+            &custom_mise_shims,
+            &custom_asdf_shims,
+        ] {
+            std::fs::create_dir_all(p)?;
+        }
+
+        // 自定义绝对路径覆盖默认目录，且相对路径/空值回退默认目录。
+        let found = collect_extra_bin_dirs_with_env(
+            Some(&home),
+            Some(custom_mise.as_os_str()),
+            Some(custom_asdf.as_os_str()),
+        );
+        assert!(found.contains(&custom_mise_shims));
+        assert!(found.contains(&custom_asdf_shims));
+        assert!(!found.contains(&default_mise));
+        assert!(!found.contains(&default_asdf));
+
+        let fallback = collect_extra_bin_dirs_with_env(
+            Some(&home),
+            Some(OsStr::new("relative/mise")),
+            Some(OsStr::new("")),
+        );
+        assert!(fallback.contains(&default_mise));
+        assert!(fallback.contains(&default_asdf));
+
+        // 已在 PATH 中存在的 shims 保持原优先级且不重复追加。
+        let pinned = root.join("pinned");
+        let base = std::env::join_paths([&custom_mise_shims, &pinned, &custom_mise_shims])
+            .map_err(std::io::Error::other)?;
+        let merged = augment_path_with_env(
+            Some(&base),
+            Some(&home),
+            Some(custom_mise.as_os_str()),
+            Some(custom_asdf.as_os_str()),
+            false,
+        )
+        .ok_or_else(|| std::io::Error::other("缺少合并后 PATH"))?;
+        let dirs: Vec<_> = std::env::split_paths(&merged).collect();
+        assert_eq!(dirs.first(), Some(&custom_mise_shims));
+        assert_eq!(dirs.iter().filter(|d| *d == &custom_mise_shims).count(), 1);
+        assert_eq!(dirs.iter().filter(|d| *d == &custom_asdf_shims).count(), 1);
+
+        // 无 HOME 时仍可通过绝对路径 MISE_DATA_DIR/ASDF_DATA_DIR 补齐。
+        let no_home = collect_extra_bin_dirs_with_env(
+            None,
+            Some(custom_mise.as_os_str()),
+            Some(custom_asdf.as_os_str()),
+        );
+        assert_eq!(no_home, vec![custom_mise_shims, custom_asdf_shims]);
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
     }
 }
