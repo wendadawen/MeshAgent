@@ -4,7 +4,9 @@ use crate::json_util::str_field;
 use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, ExternalMcpServer};
 use serde_json::{Value, json};
 
+use crate::claude::dynamic::build_launch_settings_json;
 use crate::claude::map::summarize_input;
+use crate::claude::result_class::classify_error_code;
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
 use crate::question::{ParsedQuestionSet, decode_answers_by_key, parse_question_or_prompt};
 use crate::traits::TurnInput;
@@ -201,14 +203,19 @@ pub(crate) fn encode_mcp_config(servers: &[ExternalMcpServer]) -> Option<String>
     serde_json::to_string(&json!({ "mcpServers": map })).ok()
 }
 
-pub(crate) fn build_claude_args(
-    resume_id: Option<&str>,
-    model: &str,
-    effort: Option<&str>,
-    mcp_config_path: Option<&str>,
-    auto_compact_tokens: Option<&str>,
-    system_prompt: Option<&str>,
-) -> Vec<String> {
+/// 启动 Claude Code 常驻进程所需的命令行参数上下文。
+pub(crate) struct ClaudeLaunchArgs<'a> {
+    pub resume_id: Option<&'a str>,
+    pub model: &'a str,
+    pub effort: Option<&'a str>,
+    pub mcp_config_path: Option<&'a str>,
+    pub auto_compact_tokens: Option<&'a str>,
+    pub system_prompt: Option<&'a str>,
+    pub fast: bool,
+    pub thinking: bool,
+}
+
+pub(crate) fn build_claude_args_with_options(opts: &ClaudeLaunchArgs<'_>) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
         "--input-format=stream-json".to_string(),
@@ -220,55 +227,69 @@ pub(crate) fn build_claude_args(
         "--permission-prompt-tool=stdio".to_string(),
         "--permission-mode".to_string(),
         "default".to_string(),
-        // 显式关闭 Bash 沙箱，避免用户本机配置开启后与其余三家行为不一致。
+        // 显式关闭 Bash 沙箱，避免用户本机配置开启后与其余三家行为不一致，并按需合并 fastMode / alwaysThinkingEnabled。
         "--settings".to_string(),
-        r#"{"sandbox":{"enabled":false}}"#.to_string(),
+        build_launch_settings_json(opts.fast, opts.thinking),
     ];
-    if let Some(limit) = auto_compact_tokens.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(limit) = opts
+        .auto_compact_tokens
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         args.push("--autocompact".to_string());
         args.push(limit.to_string());
     }
-    if let Some(id) = resume_id.filter(|id| !id.is_empty()) {
+    if let Some(id) = opts.resume_id.filter(|id| !id.is_empty()) {
         args.push("--resume".to_string());
         args.push(id.to_string());
     }
-    if !model.trim().is_empty() && model != "default" {
+    if !opts.model.trim().is_empty() && opts.model != "default" {
         args.push("--model".to_string());
-        args.push(model.trim().to_string());
+        args.push(opts.model.trim().to_string());
     }
-    if let Some(eff) = effort.filter(|e| !e.trim().is_empty()) {
+    if let Some(eff) = opts.effort.filter(|e| !e.trim().is_empty()) {
         args.push("--effort".to_string());
         args.push(eff.trim().to_string());
     }
-    if let Some(mcp_path) = mcp_config_path.filter(|p| !p.is_empty()) {
+    if let Some(mcp_path) = opts.mcp_config_path.filter(|p| !p.is_empty()) {
         args.push("--mcp-config".to_string());
         args.push(mcp_path.to_string());
     }
-    if let Some(prompt) = system_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(prompt) = opts.system_prompt.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--append-system-prompt".to_string());
         args.push(prompt.to_string());
     }
     args
 }
 
+#[cfg(test)]
+pub(crate) fn build_claude_args(
+    resume_id: Option<&str>,
+    model: &str,
+    effort: Option<&str>,
+    mcp_config_path: Option<&str>,
+    auto_compact_tokens: Option<&str>,
+    system_prompt: Option<&str>,
+) -> Vec<String> {
+    build_claude_args_with_options(&ClaudeLaunchArgs {
+        resume_id,
+        model,
+        effort,
+        mcp_config_path,
+        auto_compact_tokens,
+        system_prompt,
+        fast: false,
+        thinking: false,
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn result_error(detail: String) -> ErrorPayload {
-    let lower = detail.to_ascii_lowercase();
-    let connection = lower.starts_with("api error:")
-        && [
-            "stream error",
-            "unexpected eof",
-            "connection closed",
-            "connection reset",
-            "proxy_error",
-            "network error",
-        ]
-        .iter()
-        .any(|reason| lower.contains(reason));
-    let code = if connection {
-        ErrorCode::AgentConnection
-    } else {
-        ErrorCode::TurnFailed
-    };
+    result_error_with_code(detail, None)
+}
+
+pub(crate) fn result_error_with_code(detail: String, code: Option<ErrorCode>) -> ErrorPayload {
+    let code = code.unwrap_or_else(|| classify_error_code(&detail));
     ErrorPayload::new(code, detail)
 }
 
@@ -280,8 +301,9 @@ use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, ProviderError};
 use mesh_protocol::PermissionMode;
 
-/// 常驻进程退出时唤醒控制请求的错误前缀，`resume_session_missing` 据此识别进程退出类失败。
+/// 常驻进程退出或握手前 `result` 帧报错前缀，`resume_session_missing` 据此识别会话缺失类失败。
 pub(super) const EXIT_REASON_PREFIX: &str = "Claude 常驻进程";
+pub(super) const RESULT_ERROR_PREFIX: &str = "Claude 续聊结果错误";
 
 pub(super) fn exit_reason(state: &ClaudeState, raw_stderr: &str) -> String {
     let stderr = redact_mcp_secrets(raw_stderr, &state.mcp_servers);
@@ -292,14 +314,14 @@ pub(super) fn exit_reason(state: &ClaudeState, raw_stderr: &str) -> String {
     }
 }
 
-/// 判定握手失败是否明确源于旧 `--resume` 会话已不存在（进程退出且 stderr 带会话缺失特征）。
+/// 判定握手失败是否明确源于旧 `--resume` 会话已不存在（进程退出 stderr 或握手期 `result` 帧带会话缺失特征）。
 /// 超时、通道瞬断与启动 I/O 失败均不属于此类，必须保留原 `external_id` 上抛。
 pub(super) fn resume_session_missing(err: &ProviderError) -> bool {
     let ProviderError::Process(detail) = err else {
         return false;
     };
     let lowered = detail.to_lowercase();
-    detail.starts_with(EXIT_REASON_PREFIX)
+    (detail.starts_with(EXIT_REASON_PREFIX) || detail.starts_with(RESULT_ERROR_PREFIX))
         && ["no conversation found", "session not found"]
             .iter()
             .any(|marker| lowered.contains(marker))

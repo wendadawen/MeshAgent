@@ -7,6 +7,7 @@ use std::time::Instant;
 use mesh_protocol::{MAX_TURN_INFERENCES, TurnInference, TurnUsage};
 use serde_json::Value;
 
+use crate::claude::result_class::{ResultClassification, classify_result};
 use crate::claude::stream::{ActiveStream, TextOutput, is_abandoned_stop, message_id};
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
 use crate::traits::DriverEvent;
@@ -30,6 +31,10 @@ pub(crate) struct ClaudeTurnParser {
     active_stream: Option<ActiveStream>,
     inferences: Vec<TurnInference>,
     model: Option<String>,
+    compacting: bool,
+    compaction_emitted: bool,
+    last_compact_uuid: Option<String>,
+    last_result_meta: ResultClassification,
 }
 
 impl ClaudeTurnParser {
@@ -44,6 +49,15 @@ impl ClaudeTurnParser {
         self.last_session_id = None;
     }
 
+    pub(crate) fn take_result_meta(&mut self) -> ResultClassification {
+        std::mem::take(&mut self.last_result_meta)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_compacting(&self) -> bool {
+        self.compacting
+    }
+
     pub(crate) fn reset_turn(&mut self) {
         self.output = TextOutput::default();
         self.started_tools.clear();
@@ -53,6 +67,9 @@ impl ClaudeTurnParser {
         self.active_stream = None;
         self.inferences.clear();
         self.model = None;
+        self.compacting = false;
+        self.compaction_emitted = false;
+        self.last_result_meta = ResultClassification::default();
     }
 
     fn abort_active_or_unconfirmed(&mut self) -> Vec<DriverEvent> {
@@ -89,10 +106,34 @@ impl ClaudeTurnParser {
     fn on_system(&mut self, msg: &Value) -> Vec<DriverEvent> {
         match str_field(msg, "subtype").unwrap_or("") {
             "api_retry" => return self.abort_active_or_unconfirmed(),
+            "status" => {
+                if str_field(msg, "status") == Some("compacting") {
+                    if !self.compacting {
+                        self.compacting = true;
+                        self.compaction_emitted = false;
+                    }
+                } else {
+                    self.compacting = false;
+                }
+                return Vec::new();
+            }
             "compact_boundary" => {
                 self.last_context_used = None;
                 self.active_stream = None;
                 self.unconfirmed_draft = None;
+                self.compacting = false;
+                let uuid = str_field(msg, "uuid").filter(|s| !s.is_empty());
+                let is_dup = match uuid {
+                    Some(id) => self.last_compact_uuid.as_deref() == Some(id),
+                    None => self.compaction_emitted,
+                };
+                if is_dup {
+                    return Vec::new();
+                }
+                self.compaction_emitted = true;
+                if let Some(id) = uuid {
+                    self.last_compact_uuid = Some(id.to_owned());
+                }
                 return vec![DriverEvent::ContextCompacted];
             }
             "init" => {}
@@ -387,28 +428,13 @@ impl ClaudeTurnParser {
                 None => DriverEvent::ContextWindow { limit },
             });
         }
-        let is_err = msg.get("is_error").and_then(Value::as_bool) == Some(true)
-            || str_field(msg, "subtype").is_some_and(|s| s == "error" || s.starts_with("error_"));
-        let text = str_field(msg, "result")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                is_err.then(|| {
-                    msg.get("errors")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .collect::<Vec<_>>()
-                                .join("；")
-                        })
-                        .filter(|s| !s.is_empty())
-                })?
-            });
+        let cls = classify_result(msg);
+        let is_err = cls.is_error;
+        let interrupted = cls.interrupted;
+        let text = cls.message.clone();
+        self.last_result_meta = cls;
         if !is_err
+            && !interrupted
             && !self.output.emitted
             && let Some(ref body) = text
             && self.last_committed_text.as_deref().map(str::trim) != Some(body.as_str())
@@ -416,7 +442,9 @@ impl ClaudeTurnParser {
             self.output.record(None);
             out.push(DriverEvent::TextDelta { text: body.clone() });
         }
-        let finish = if is_err {
+        let finish = if interrupted {
+            (false, None, usage)
+        } else if is_err {
             (false, text, usage)
         } else {
             (true, None, usage)

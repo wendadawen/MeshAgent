@@ -88,7 +88,15 @@ async fn warmup_reconciles_wire_model_before_activation() {
         .await
         .expect("预热期间切模型");
     let mut lines = BufReader::new(sr).lines();
-    let install = state.install_channel(Arc::clone(&ch), activate, "sonnet", None, None);
+    let install = state.install_channel(LaunchedChannel {
+        channel: Arc::clone(&ch),
+        activate_tx: activate,
+        model: "sonnet".into(),
+        effort: None,
+        fast: false,
+        thinking: false,
+        reset_reason: None,
+    });
     let peer = async {
         let frame = read_frame(&mut lines).await;
         assert_eq!(frame["request"]["subtype"], "set_model");
@@ -115,7 +123,15 @@ async fn changed_warmup_effort_discards_unactivated_process_for_restart() {
         .await
         .expect("切换强度");
     let installed = state
-        .install_channel(Arc::clone(&ch), activate, "sonnet", None, None)
+        .install_channel(LaunchedChannel {
+            channel: Arc::clone(&ch),
+            activate_tx: activate,
+            model: "sonnet".into(),
+            effort: None,
+            fast: false,
+            thinking: false,
+            reset_reason: None,
+        })
         .await
         .expect("重启");
     assert!(installed.is_none());

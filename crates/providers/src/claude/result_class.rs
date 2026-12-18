@@ -1,0 +1,200 @@
+//! Claude Code `result` 终态分类：拦截 `subtype: "success"` 下的伪成功错误、限流与打断。
+
+use mesh_protocol::ErrorCode;
+use serde_json::Value;
+
+use crate::json_util::str_field;
+
+/// 单个 `result` 事件的结构化分类结论。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct ResultClassification {
+    pub is_error: bool,
+    pub interrupted: bool,
+    pub error_code: Option<ErrorCode>,
+    pub message: Option<String>,
+}
+
+/// 过滤 Claude CLI 内部 `[ede_diagnostic]` 遥测前缀条目，仅返回面向用户的错误文案。
+pub(super) fn extract_user_facing_errors(msg: &Value) -> Option<String> {
+    let arr = msg.get("errors")?.as_array()?;
+    let joined = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("[ede_diagnostic]"))
+        .collect::<Vec<_>>()
+        .join("；");
+    (!joined.is_empty()).then_some(joined)
+}
+
+fn is_rate_limit_text(lower: &str) -> bool {
+    [
+        "429",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "usage limit",
+        "limit reached",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn is_connection_text(lower: &str) -> bool {
+    [
+        "stream error",
+        "unexpected eof",
+        "connection closed",
+        "connection reset",
+        "proxy_error",
+        "network error",
+        "overloaded",
+        "529",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+/// 按错误文案细分为 `RateLimited`、`AgentConnection` 或 `TurnFailed`。
+pub(super) fn classify_error_code(detail: &str) -> ErrorCode {
+    let lower = detail.to_ascii_lowercase();
+    if is_rate_limit_text(&lower) {
+        return ErrorCode::RateLimited;
+    }
+    if lower.starts_with("api error:") && is_connection_text(&lower)
+        || lower.contains("overloaded_error")
+        || lower.contains("status 529")
+    {
+        return ErrorCode::AgentConnection;
+    }
+    ErrorCode::TurnFailed
+}
+
+/// 完整解析 `result` 终态：识别 `api_error_status`、`terminal_reason`、`is_error` 与 `subtype`。
+pub(super) fn classify_result(msg: &Value) -> ResultClassification {
+    let terminal_reason = str_field(msg, "terminal_reason").unwrap_or("").trim();
+    if matches!(terminal_reason, "aborted_tools" | "aborted_streaming") {
+        return ResultClassification {
+            is_error: false,
+            interrupted: true,
+            error_code: None,
+            message: None,
+        };
+    }
+
+    let result_text = str_field(msg, "result")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let user_errors = extract_user_facing_errors(msg);
+    let failure_hint = result_text.clone().or(user_errors);
+
+    if let Some(status) = msg.get("api_error_status").and_then(Value::as_u64) {
+        if status == 429 {
+            return ResultClassification {
+                is_error: true,
+                interrupted: false,
+                error_code: Some(ErrorCode::RateLimited),
+                message: Some(failure_hint.unwrap_or_else(|| {
+                    "请求过于频繁或已触发速率限制 (HTTP 429)，请稍后重试。".into()
+                })),
+            };
+        }
+        if status == 529 || status >= 500 {
+            let msg_text = failure_hint.unwrap_or_else(|| {
+                if status == 529 {
+                    "Claude 上游服务过载 (HTTP 529)，请稍后重试。".into()
+                } else {
+                    format!("Claude API 服务异常 (HTTP {status})，请稍后重试。")
+                }
+            });
+            return ResultClassification {
+                is_error: true,
+                interrupted: false,
+                error_code: Some(ErrorCode::AgentConnection),
+                message: Some(msg_text),
+            };
+        }
+    }
+
+    let terminal_err = match terminal_reason {
+        "prompt_too_long" => Some((
+            ErrorCode::TurnFailed,
+            "上下文已超出模型窗口限制，请执行 /compact 或新建会话。".to_owned(),
+        )),
+        "blocking_limit" => {
+            if let Some(ref hint) = failure_hint
+                && is_rate_limit_text(&hint.to_ascii_lowercase())
+            {
+                Some((ErrorCode::RateLimited, hint.clone()))
+            } else {
+                Some((
+                    ErrorCode::TurnFailed,
+                    "上下文已触及阻塞上限，请执行 /compact 或新建会话。".to_owned(),
+                ))
+            }
+        }
+        "rapid_refill_breaker" => Some((
+            ErrorCode::TurnFailed,
+            "压缩后上下文增长过快，已中止本轮，请新建会话或精简输入。".to_owned(),
+        )),
+        "budget_exhausted" => Some((ErrorCode::TurnFailed, "本轮 token 预算已耗尽。".to_owned())),
+        "malformed_tool_use_exhausted" => Some((
+            ErrorCode::TurnFailed,
+            "模型连续生成无效工具调用，已中止本轮。".to_owned(),
+        )),
+        "structured_output_retry_exhausted" => Some((
+            ErrorCode::TurnFailed,
+            "无法生成符合要求的结构化输出。".to_owned(),
+        )),
+        "tool_deferred_unavailable" => Some((
+            ErrorCode::TurnFailed,
+            "延迟工具已不可用，无法继续执行。".to_owned(),
+        )),
+        "turn_setup_failed" => Some((ErrorCode::TurnFailed, "本轮初始化失败。".to_owned())),
+        "image_error" => Some((ErrorCode::TurnFailed, "会话中的图片无法处理。".to_owned())),
+        "model_error" => Some((
+            ErrorCode::TurnFailed,
+            failure_hint
+                .clone()
+                .unwrap_or_else(|| "模型返回错误。".into()),
+        )),
+        "api_error" => {
+            let text = failure_hint
+                .clone()
+                .unwrap_or_else(|| "连续 API 错误，已中止本轮。".into());
+            Some((classify_error_code(&text), text))
+        }
+        _ => None,
+    };
+    if let Some((code, message)) = terminal_err {
+        return ResultClassification {
+            is_error: true,
+            interrupted: false,
+            error_code: Some(code),
+            message: Some(message),
+        };
+    }
+
+    let is_err = msg.get("is_error").and_then(Value::as_bool) == Some(true)
+        || str_field(msg, "subtype").is_some_and(|s| s == "error" || s.starts_with("error_"));
+    if is_err {
+        let code = failure_hint
+            .as_deref()
+            .map(classify_error_code)
+            .unwrap_or(ErrorCode::TurnFailed);
+        return ResultClassification {
+            is_error: true,
+            interrupted: false,
+            error_code: Some(code),
+            message: failure_hint,
+        };
+    }
+
+    ResultClassification {
+        is_error: false,
+        interrupted: false,
+        error_code: None,
+        message: result_text,
+    }
+}

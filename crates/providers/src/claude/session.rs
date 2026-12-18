@@ -15,7 +15,9 @@ use crate::claude::conn::{ClaudeModelState, ClaudeState};
 use crate::claude::control::{
     build_control_request, build_permission_response, build_question_response, build_user_frame,
 };
+use crate::claude::dynamic::{can_apply_flag_settings_live, is_flag_settings_unsupported};
 use crate::claude::map::ClaudeTurnParser;
+use crate::claude::probe::ClaudeInitCache;
 use crate::claude::quota::ClaudeQuotaCache;
 use crate::session_kit::{
     ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, redacted_error, trim_non_empty,
@@ -33,6 +35,7 @@ impl ClaudeSession {
         bin: PathBuf,
         spec: SessionLaunchSpec,
         quota_cache: Arc<ClaudeQuotaCache>,
+        init_cache: Arc<ClaudeInitCache>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
         let external_id = trim_non_empty(spec.external_id.as_deref());
         let (events, rx) = mpsc::unbounded_channel();
@@ -62,7 +65,11 @@ impl ClaudeSession {
                 model: spec.model,
                 context_tier: spec.context_tier,
                 effort: spec.effort,
+                fast: spec.fast,
+                thinking: spec.thinking,
                 applied_effort: None,
+                applied_fast: false,
+                applied_thinking: None,
                 applied_model: String::new(),
             }),
             permission: Mutex::new(spec.permission),
@@ -73,6 +80,7 @@ impl ClaudeSession {
             control_waiters: std::sync::Mutex::new(HashMap::new()),
             parser: Mutex::new(ClaudeTurnParser::new(parser_ext_id)),
             quota_cache,
+            init_cache,
             flags: TurnFlags::default(),
             sent_turn: Mutex::new(0),
         });
@@ -216,8 +224,8 @@ impl DriverSession for ClaudeSession {
         &self,
         model: &str,
         effort: Option<&str>,
-        _fast: bool,
-        _thinking: bool,
+        fast: bool,
+        thinking: bool,
         context_tier: Option<&str>,
     ) -> Result<(), ProviderError> {
         let next_effort = effort.map(str::to_string);
@@ -227,17 +235,53 @@ impl DriverSession for ClaudeSession {
         if !self.state.flags.is_active()
             && let Some(ch) = self.state.channel.get_alive().await
         {
-            if m.applied_effort != next_effort {
-                // 强度只能随重启生效，空闲时立即回收，活跃轮留到下一轮开始时重启。
+            let can_live = can_apply_flag_settings_live(
+                m.applied_effort.as_deref(),
+                next_effort.as_deref(),
+                m.applied_thinking,
+                thinking,
+            );
+            if !can_live {
+                // 清空 effort 或切换 thinking 只能随重启生效，空闲时立即回收，活跃轮留到下一轮重启。
                 self.state.channel.shutdown().await;
-            } else if m.applied_model != wire_model {
-                self.state.apply_model(&ch, &wire_model).await?;
-                m.applied_model = wire_model;
+            } else {
+                if m.applied_model != wire_model {
+                    if let Err(err) = self.state.apply_model(&ch, &wire_model).await {
+                        m.applied_model.clear();
+                        return Err(err);
+                    }
+                    m.applied_model = wire_model;
+                }
+                if m.applied_effort != next_effort || m.applied_fast != fast {
+                    match self
+                        .state
+                        .apply_flag_settings(&ch, next_effort.as_deref(), fast)
+                        .await
+                    {
+                        Ok(()) => {
+                            m.applied_effort = next_effort.clone();
+                            m.applied_fast = fast;
+                        }
+                        Err(err) if is_flag_settings_unsupported(&err) => {
+                            // 旧版 CLI 不支持 apply_flag_settings，优雅回收进程待下一轮按启动参数重启。
+                            m.applied_effort = None;
+                            m.applied_fast = false;
+                            m.applied_model.clear();
+                            self.state.channel.shutdown().await;
+                        }
+                        Err(err) => {
+                            m.applied_effort = None;
+                            return Err(err);
+                        }
+                    }
+                }
             }
         }
         m.model = model.to_string();
         m.context_tier = next_tier;
         m.effort = next_effort;
+        m.fast = fast;
+        m.thinking = thinking;
         Ok(())
     }
 

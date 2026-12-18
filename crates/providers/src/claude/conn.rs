@@ -16,18 +16,19 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
 
 use crate::claude::control::{
-    build_claude_args, build_control_request, build_permission_response, encode_mcp_config,
-    exit_reason, handle_control_request, reject_control_request, resolve_control_response,
-    result_error, resume_session_missing,
+    ClaudeLaunchArgs, build_claude_args_with_options, build_control_request,
+    build_permission_response, encode_mcp_config, exit_reason, resume_session_missing,
+};
+use crate::claude::dynamic::{
+    apply_resume_mcp_env, build_flag_settings_request, can_apply_flag_settings_live,
+    is_flag_settings_unsupported,
 };
 use crate::claude::map::ClaudeTurnParser;
+use crate::claude::probe::ClaudeInitCache;
+use crate::claude::pump::pump_claude;
 use crate::claude::quota::ClaudeQuotaCache;
-use crate::json_util::str_field;
 use crate::process::PrivateTempFile;
-use crate::session_kit::{
-    ConnClosed, ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, emit_turn_finished,
-    on_conn_closed,
-};
+use crate::session_kit::{ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, emit_turn_finished};
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, ProviderError};
 
@@ -44,14 +45,29 @@ pub(super) struct PendingQuestion {
     pub input: Value,
 }
 
-/// 收拢当前目标模型/窗口/强度及存活进程已应用的 `--effort`，避免四把碎片锁并发错位。
+/// 收拢当前目标模型/窗口/强度/快速档/思考模式及存活进程已应用态，避免多把碎片锁并发错位。
+#[derive(Default)]
 pub(super) struct ClaudeModelState {
     pub model: String,
     pub context_tier: Option<String>,
     pub effort: Option<String>,
-    /// 当前存活进程实际启动时使用的 `--effort`，用于检测运行中修改强度后在下一轮自动重启生效。
+    pub fast: bool,
+    pub thinking: bool,
     pub applied_effort: Option<String>,
+    pub applied_fast: bool,
+    pub applied_thinking: Option<bool>,
     pub applied_model: String,
+}
+
+/// 待安装的新拉起常驻通道及其启动快照参数。
+pub(super) struct LaunchedChannel {
+    pub channel: Arc<NdjsonChannel>,
+    pub activate_tx: oneshot::Sender<()>,
+    pub model: String,
+    pub effort: Option<String>,
+    pub fast: bool,
+    pub thinking: bool,
+    pub reset_reason: Option<String>,
 }
 
 type ControlWaiter = (usize, oneshot::Sender<Result<Value, ProviderError>>);
@@ -75,6 +91,7 @@ pub(super) struct ClaudeState {
     pub control_waiters: SyncMutex<HashMap<String, ControlWaiter>>,
     pub parser: Mutex<ClaudeTurnParser>,
     pub quota_cache: Arc<ClaudeQuotaCache>,
+    pub init_cache: Arc<ClaudeInitCache>,
     pub flags: TurnFlags,
     /// 最近已发送输入的轮号；开轮、写入与收尾串行，采集基线期间不接收旧轮结果。
     pub sent_turn: Mutex<u64>,
@@ -87,22 +104,30 @@ impl ClaudeState {
         let _ready = self.ready_gate.lock().await;
         loop {
             self.flags.ensure_running()?;
-            let (desired_model, desired_effort, action) = {
+            let (desired_model, desired_effort, desired_fast, desired_thinking, action) = {
                 let m = self.model_state.lock().await;
                 let target = super::claude_wire_model(&m.model, m.context_tier.as_deref());
                 let action = if let Some(existing) = self.channel.get_alive().await {
-                    if m.applied_effort == m.effort {
-                        if m.applied_model == target {
-                            return Ok(existing);
-                        }
-                        Some((existing, false))
-                    } else {
+                    let can_live = can_apply_flag_settings_live(
+                        m.applied_effort.as_deref(),
+                        m.effort.as_deref(),
+                        m.applied_thinking,
+                        m.thinking,
+                    );
+                    if !can_live {
                         Some((existing, true))
+                    } else if m.applied_model == target
+                        && m.applied_effort == m.effort
+                        && m.applied_fast == m.fast
+                    {
+                        return Ok(existing);
+                    } else {
+                        Some((existing, false))
                     }
                 } else {
                     None
                 };
-                (target, m.effort.clone(), action)
+                (target, m.effort.clone(), m.fast, m.thinking, action)
             };
             // 在锁外执行控制请求与进程回收，避免慢 I/O 堵塞并发 `set_model` / `interrupt`。
             if let Some((existing, restart)) = action {
@@ -113,12 +138,24 @@ impl ClaudeState {
                         .clear_if(|cur| Arc::ptr_eq(cur, &existing))
                         .await;
                 } else {
-                    self.apply_model(&existing, &desired_model).await?;
-                    let mut m = self.model_state.lock().await;
-                    m.applied_model = desired_model.clone();
-                    let next_target = super::claude_wire_model(&m.model, m.context_tier.as_deref());
-                    if m.applied_effort == m.effort && next_target == m.applied_model {
-                        return Ok(existing);
+                    if let Err(err) = self
+                        .reconcile_live_selection(
+                            &existing,
+                            &desired_model,
+                            desired_effort.as_deref(),
+                            desired_fast,
+                        )
+                        .await
+                    {
+                        if is_flag_settings_unsupported(&err) {
+                            existing.shutdown().await;
+                            let _ = self
+                                .channel
+                                .clear_if(|cur| Arc::ptr_eq(cur, &existing))
+                                .await;
+                            continue;
+                        }
+                        return Err(err);
                     }
                     continue;
                 }
@@ -130,6 +167,8 @@ impl ClaudeState {
                     saved_id.as_deref(),
                     &desired_model,
                     desired_effort.as_deref(),
+                    desired_fast,
+                    desired_thinking,
                 )
                 .await
             {
@@ -139,26 +178,80 @@ impl ClaudeState {
                         && !self.flags.is_stopped()
                         && resume_session_missing(&err) =>
                 {
-                    // 仅当旧 `--resume` 会话明确不存在时才先确认回退新建成功，再清 external_id 并触发重建交接。
                     reset_reason = Some(format!("Claude 续聊失败，已自动回退新建会话: {err}"));
-                    self.spawn_and_init(None, &desired_model, desired_effort.as_deref())
-                        .await?
+                    self.spawn_and_init(
+                        None,
+                        &desired_model,
+                        desired_effort.as_deref(),
+                        desired_fast,
+                        desired_thinking,
+                    )
+                    .await?
                 }
                 Err(err) => return Err(err),
             };
             if let Some(live) = self
-                .install_channel(
+                .install_channel(LaunchedChannel {
                     channel,
                     activate_tx,
-                    &desired_model,
-                    desired_effort,
+                    model: desired_model,
+                    effort: desired_effort,
+                    fast: desired_fast,
+                    thinking: desired_thinking,
                     reset_reason,
-                )
+                })
                 .await?
             {
                 return Ok(live);
             }
         }
+    }
+
+    pub(super) async fn reconcile_live_selection(
+        &self,
+        channel: &Arc<NdjsonChannel>,
+        target_model: &str,
+        target_effort: Option<&str>,
+        target_fast: bool,
+    ) -> Result<(), ProviderError> {
+        let (need_model, need_flags) = {
+            let m = self.model_state.lock().await;
+            (
+                m.applied_model != target_model,
+                m.applied_effort.as_deref() != target_effort || m.applied_fast != target_fast,
+            )
+        };
+        if need_model {
+            if let Err(err) = self.apply_model(channel, target_model).await {
+                self.model_state.lock().await.applied_model.clear();
+                return Err(err);
+            }
+            self.model_state.lock().await.applied_model = target_model.to_owned();
+        }
+        if need_flags {
+            if let Err(err) = self
+                .apply_flag_settings(channel, target_effort, target_fast)
+                .await
+            {
+                self.model_state.lock().await.applied_effort = None;
+                return Err(err);
+            }
+            let mut m = self.model_state.lock().await;
+            m.applied_effort = target_effort.map(str::to_owned);
+            m.applied_fast = target_fast;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn apply_flag_settings(
+        &self,
+        channel: &Arc<NdjsonChannel>,
+        effort: Option<&str>,
+        fast: bool,
+    ) -> Result<(), ProviderError> {
+        let req = build_flag_settings_request(effort, fast);
+        self.send_control(channel, req).await?;
+        Ok(())
     }
 
     pub(super) async fn apply_model(
@@ -174,23 +267,30 @@ impl ClaudeState {
 
     async fn install_channel(
         &self,
-        channel: Arc<NdjsonChannel>,
-        activate_tx: oneshot::Sender<()>,
-        launched_model: &str,
-        launched_effort: Option<String>,
-        reset_reason: Option<String>,
+        launched: LaunchedChannel,
     ) -> Result<Option<Arc<NdjsonChannel>>, ProviderError> {
-        let mut applied_model = launched_model.to_owned();
+        let LaunchedChannel {
+            channel,
+            activate_tx,
+            model: mut applied_model,
+            effort: launched_effort,
+            fast: mut applied_fast,
+            thinking: launched_thinking,
+            reset_reason,
+        } = launched;
         loop {
-            let need_model = {
+            let (need_model, need_fast) = {
                 let m = self.model_state.lock().await;
-                if m.effort != launched_effort {
+                if m.effort != launched_effort || m.thinking != launched_thinking {
                     drop(m);
                     channel.shutdown().await;
                     return Ok(None);
                 }
                 let target = super::claude_wire_model(&m.model, m.context_tier.as_deref());
-                (target != applied_model).then_some(target)
+                (
+                    (target != applied_model).then_some(target),
+                    (m.fast != applied_fast).then_some(m.fast),
+                )
             };
             if let Some(target) = need_model {
                 if let Err(err) = self.apply_model(&channel, &target).await {
@@ -200,20 +300,36 @@ impl ClaudeState {
                 applied_model = target;
                 continue;
             }
+            if let Some(next_fast) = need_fast {
+                if let Err(err) = self
+                    .apply_flag_settings(&channel, launched_effort.as_deref(), next_fast)
+                    .await
+                {
+                    channel.shutdown().await;
+                    if is_flag_settings_unsupported(&err) {
+                        return Ok(None);
+                    }
+                    return Err(err);
+                }
+                applied_fast = next_fast;
+                continue;
+            }
             let mut m = self.model_state.lock().await;
-            if m.effort != launched_effort {
+            if m.effort != launched_effort || m.thinking != launched_thinking {
                 drop(m);
                 channel.shutdown().await;
                 return Ok(None);
             }
             let target = super::claude_wire_model(&m.model, m.context_tier.as_deref());
-            if target != applied_model {
+            if target != applied_model || m.fast != applied_fast {
                 continue;
             }
             self.channel
                 .install(Arc::clone(&channel), &self.flags)
                 .await?;
             m.applied_effort = launched_effort;
+            m.applied_fast = applied_fast;
+            m.applied_thinking = Some(launched_thinking);
             m.applied_model = applied_model;
             break;
         }
@@ -234,8 +350,9 @@ impl ClaudeState {
         resume_id: Option<&str>,
         model: &str,
         effort: Option<&str>,
+        fast: bool,
+        thinking: bool,
     ) -> Result<(Arc<NdjsonChannel>, oneshot::Sender<()>), ProviderError> {
-        // 将 MCP 配置（含环境变量凭据）写入 0o600 私有临时文件，避免经 CLI `argv` 泄露给本机 `ps`。
         let mcp_file = match encode_mcp_config(&self.mcp_servers) {
             Some(json) => Some(PrivateTempFile::create(
                 "meshagent-claude-mcp",
@@ -247,15 +364,23 @@ impl ClaudeState {
         let mcp_path = mcp_file
             .as_ref()
             .map(|f| f.path().to_string_lossy().into_owned());
-        let args = build_claude_args(
+        let args = build_claude_args_with_options(&ClaudeLaunchArgs {
             resume_id,
             model,
             effort,
-            mcp_path.as_deref(),
-            self.auto_compact_tokens.as_deref(),
-            self.system_prompt.as_deref(),
+            mcp_config_path: mcp_path.as_deref(),
+            auto_compact_tokens: self.auto_compact_tokens.as_deref(),
+            system_prompt: self.system_prompt.as_deref(),
+            fast,
+            thinking,
+        });
+        let mut env = self.env.clone();
+        apply_resume_mcp_env(
+            &mut env,
+            resume_id.is_some_and(|id| !id.is_empty()),
+            !self.mcp_servers.is_empty(),
         );
-        let (channel, rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &self.env)?;
+        let (channel, rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &env)?;
         let channel = Arc::new(channel);
         let (activate_tx, activate_rx) = oneshot::channel();
         let state_loop = Arc::clone(self);
@@ -263,12 +388,18 @@ impl ClaudeState {
         tokio::spawn(async move {
             pump_claude(state_loop, ch_loop, rx, activate_rx, mcp_file).await;
         });
-        if let Err(err) = self
+        let init_resp = match self
             .send_control(&channel, json!({ "subtype": "initialize" }))
             .await
         {
-            channel.shutdown().await;
-            return Err(err);
+            Ok(resp) => resp,
+            Err(err) => {
+                channel.shutdown().await;
+                return Err(err);
+            }
+        };
+        if self.init_cache.record_session_init(&self.bin, &init_resp) {
+            self.quota_cache.clear();
         }
         Ok((channel, activate_tx))
     }
@@ -370,160 +501,10 @@ impl ClaudeState {
     }
 }
 
-async fn pump_claude(
-    state: Arc<ClaudeState>,
-    channel: Arc<NdjsonChannel>,
-    mut rx: mpsc::Receiver<Value>,
-    mut activate_rx: oneshot::Receiver<()>,
-    _mcp_file: Option<PrivateTempFile>,
-) {
-    let mut activated = false;
-    let mut pending_init: Option<Value> = None;
-    loop {
-        let next = if activated {
-            rx.recv().await
-        } else {
-            tokio::select! {
-                biased;
-                res = &mut activate_rx => {
-                    if res.is_ok() {
-                        activated = true;
-                        if let Some(init_msg) = pending_init.take()
-                            && !handle_inbound_message(&state, &channel, &init_msg).await
-                        {
-                            break;
-                        }
-                        continue;
-                    }
-                    // 握手任务被取消，立即回收进程并释放临时 MCP 文件。
-                    channel.shutdown().await;
-                    break;
-                }
-                msg = rx.recv() => msg,
-            }
-        };
-        let Some(msg) = next else {
-            break;
-        };
-        if !activated {
-            match str_field(&msg, "type") {
-                Some("control_response") => resolve_control_response(&state, &channel, &msg).await,
-                Some("system") if str_field(&msg, "subtype") == Some("init") => {
-                    pending_init = Some(msg);
-                }
-                Some("control_request") => reject_control_request(&channel, &msg).await,
-                _ => {}
-            }
-            continue;
-        }
-        if !handle_inbound_message(&state, &channel, &msg).await {
-            break;
-        }
-    }
-
-    let raw_stderr = channel.stderr_snapshot().await;
-    wake_control_waiters(&state, &channel, &raw_stderr);
-    on_conn_closed(
-        &state.channel,
-        |cur| Arc::ptr_eq(cur, &channel),
-        ConnClosed {
-            driver: "Claude",
-            stderr: &raw_stderr,
-            mcp_servers: &state.mcp_servers,
-            flags: &state.flags,
-            events: &state.events,
-        },
-        |turn_gen, cancelled, error| state.finish_turn(turn_gen, false, cancelled, error, None),
-    )
-    .await;
-}
-
-/// 仅唤醒归属退出通道的控制请求，杜绝旧通道退出误杀新通道正在进行的 initialize 握手。
-fn wake_control_waiters(state: &ClaudeState, channel: &Arc<NdjsonChannel>, raw_stderr: &str) {
-    let owner_ptr = Arc::as_ptr(channel) as usize;
-    let reason = exit_reason(state, raw_stderr);
-    let mut waiters = state
-        .control_waiters
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let mut to_wake = Vec::new();
-    let taken = std::mem::take(&mut *waiters);
-    for (k, (ptr, tx)) in taken {
-        if ptr == owner_ptr {
-            to_wake.push(tx);
-        } else {
-            waiters.insert(k, (ptr, tx));
-        }
-    }
-    drop(waiters);
-    for waiter in to_wake {
-        let _ = waiter.send(Err(ProviderError::Process(reason.clone())));
-    }
-}
-
-async fn handle_inbound_message(
-    state: &ClaudeState,
-    channel: &Arc<NdjsonChannel>,
-    msg: &Value,
-) -> bool {
-    let msg_type = str_field(msg, "type");
-    if msg_type == Some("control_response") {
-        resolve_control_response(state, channel, msg).await;
-        return true;
-    }
-    if !state.channel.is_current(channel).await {
-        if msg_type == Some("control_request") {
-            reject_control_request(channel, msg).await;
-        }
-        return true;
-    }
-    if msg_type == Some("control_request") {
-        handle_control_request(state, channel, msg).await;
-        return true;
-    }
-    if msg.get("rate_limits").is_some() || msg.get("rate_limit_info").is_some() {
-        state.quota_cache.record_msg(msg);
-    }
-    let turn_gen = state.flags.current();
-    let cancelled = state.flags.is_cancelled() || state.flags.is_stopped();
-    let is_init = msg_type == Some("system") && str_field(msg, "subtype") == Some("init");
-    if !is_init
-        && (turn_gen.is_none()
-            || (cancelled && msg_type != Some("result"))
-            || Some(*state.sent_turn.lock().await) != turn_gen
-            || state.flags.current() != turn_gen)
-    {
-        return true;
-    }
-    let (events, finish) = state.parser.lock().await.push(msg);
-    if !cancelled || is_init {
-        for event in events {
-            if let DriverEvent::ExternalId { external_id } = &event {
-                *state.external_id.lock().await = Some(external_id.clone());
-            }
-            if matches!(event, DriverEvent::ToolStarted { .. })
-                && state.flags.is_active_uncancelled()
-            {
-                channel.observe_tool_start().await;
-            }
-            if state.events.send(event).is_err() {
-                channel.shutdown().await;
-                return false;
-            }
-        }
-    }
-    if let (Some(turn_gen), Some((ok, err, usage))) = (turn_gen, finish) {
-        let cancelled = state.flags.is_cancelled() || state.flags.is_stopped();
-        let error = err.filter(|_| !cancelled).map(result_error);
-        state
-            .finish_turn(turn_gen, ok && !cancelled, cancelled, error, usage)
-            .await;
-    }
-    true
-}
-
 #[cfg(test)]
-pub(super) use crate::claude::control::EXIT_REASON_PREFIX;
+pub(super) use crate::claude::control::{EXIT_REASON_PREFIX, build_claude_args, result_error};
+#[cfg(test)]
+pub(super) use crate::claude::pump::handle_inbound_message;
 
 #[cfg(test)]
 #[path = "conn_tests.rs"]

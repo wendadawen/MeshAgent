@@ -9,6 +9,7 @@ use mesh_protocol::QuotaBucket;
 use serde_json::Value;
 
 use crate::claude::find_claude_bin;
+use crate::claude::probe::{ClaudeInitCache, run_lightweight_probe};
 use crate::process::run_short;
 use crate::quota::{
     logged_out_quota, normalize_epoch_ms, now_epoch_ms, quota_bucket, transient_quota_failure,
@@ -17,17 +18,27 @@ use crate::quota::{
 use crate::traits::ProviderQuotaSnapshot;
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+const USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 归属于 `ClaudeDriver` 实例的流式限额缓存（零全局静态态，多实例与单测完全隔离）。
 #[derive(Default)]
 pub(super) struct ClaudeQuotaCache {
     buckets: Mutex<Vec<QuotaBucket>>,
+    overage_name: Mutex<Option<String>>,
 }
 
 impl ClaudeQuotaCache {
-    /// 按窗口标签增量合并更新（收到单窗口 `rate_limit_event` 时保留其余窗口，不整表抹除）。
-    pub(super) fn record_msg(&self, msg: &Value) {
-        let incoming = parse_claude_rate_limits(msg);
+    /// 记录 `get_usage` 探测到的模型超额桶展示名，供流式 `seven_day_overage_included` 对齐同一行。
+    pub(super) fn set_overage_name(&self, name: Option<String>) {
+        if let Some(name) = name.filter(|s| !s.trim().is_empty())
+            && let Ok(mut guard) = self.overage_name.lock()
+        {
+            *guard = Some(name);
+        }
+    }
+
+    /// 合并外部来源（如官方 `get_usage` 控制回包）解析出的结构化额度桶。
+    pub(super) fn record_buckets(&self, incoming: Vec<QuotaBucket>) {
         if incoming.is_empty() {
             return;
         }
@@ -46,6 +57,23 @@ impl ClaudeQuotaCache {
         }
     }
 
+    /// 清空全部缓存额度桶与模型超额桶名称（明确登出或切换账号时调用）。
+    pub(super) fn clear(&self) {
+        if let Ok(mut guard) = self.buckets.lock() {
+            guard.clear();
+        }
+        if let Ok(mut name) = self.overage_name.lock() {
+            *name = None;
+        }
+    }
+
+    /// 按窗口标签增量合并更新（收到单窗口 `rate_limit_event` 时保留其余窗口，不整表抹除）。
+    pub(super) fn record_msg(&self, msg: &Value) {
+        let overage = self.overage_name.lock().ok().and_then(|g| g.clone());
+        let incoming = parse_claude_rate_limits_with_overage(msg, overage.as_deref());
+        self.record_buckets(incoming);
+    }
+
     /// 读取有效窗口快照：未登录时清空不返回；已超过 `resets_at` 的陈旧窗口自动淘汰。
     pub(super) fn snapshot(&self, logged_in: bool) -> Vec<QuotaBucket> {
         let Ok(mut guard) = self.buckets.lock() else {
@@ -61,18 +89,54 @@ impl ClaudeQuotaCache {
     }
 }
 
-pub(super) async fn probe_claude_quota(cache: &ClaudeQuotaCache) -> ProviderQuotaSnapshot {
+pub(super) async fn probe_claude_quota(
+    cache: &ClaudeQuotaCache,
+    init_cache: &ClaudeInitCache,
+) -> ProviderQuotaSnapshot {
     let Ok(bin) = find_claude_bin() else {
         return logged_out_quota();
     };
     let auth_probe = run_short(&bin, &["auth", "status", "--json"], STATUS_TIMEOUT).await;
-    apply_auth_probe(
+    let mut snapshot = apply_auth_probe(
         cache,
         auth_probe
             .as_ref()
             .ok()
             .map(|out| (out.success, out.stdout.as_str())),
-    )
+    );
+    if snapshot.confirmed_logged_out {
+        init_cache.clear();
+        cache.clear();
+        return snapshot;
+    }
+    if !snapshot.logged_in {
+        return snapshot;
+    }
+    // 优先复用近期 `initialize + get_usage` 探针缓存；缺失或旧版无响应时平滑回退到被动流缓存。
+    let cached = init_cache.get(&bin, true);
+    let probe_snap = match cached {
+        Some(snap) => Some(snap),
+        None => match run_lightweight_probe(&bin, USAGE_PROBE_TIMEOUT).await {
+            Ok(snap) => {
+                if init_cache.store(snap.clone()) {
+                    cache.clear();
+                }
+                Some(snap)
+            }
+            Err(_) => None,
+        },
+    };
+    if let Some(snap) = probe_snap {
+        if snap.usage_ok {
+            cache.set_overage_name(snap.overage_name);
+            cache.record_buckets(snap.usage_buckets);
+        }
+        if snapshot.plan_label.is_none() {
+            snapshot.plan_label = snap.account.and_then(|a| a.subscription_type);
+        }
+        snapshot.buckets = cache.snapshot(true);
+    }
+    snapshot
 }
 
 fn apply_auth_probe(
@@ -137,7 +201,15 @@ const CLAUDE_WINDOW_META: &[(&str, &str, u64, &str)] = &[
     ("seven_day_opus", "opus", 10_080, "7 天 (Opus)"),
 ];
 
+#[cfg(test)]
 pub(super) fn parse_claude_rate_limits(msg: &Value) -> Vec<QuotaBucket> {
+    parse_claude_rate_limits_with_overage(msg, None)
+}
+
+pub(super) fn parse_claude_rate_limits_with_overage(
+    msg: &Value,
+    overage_name: Option<&str>,
+) -> Vec<QuotaBucket> {
     let mut buckets = Vec::new();
     // 形态 1：`{ "rate_limits": { "five_hour": {...}, "seven_day": {...}, ... } }`
     if let Some(rl) = msg.get("rate_limits").filter(|v| v.is_object()) {
@@ -157,6 +229,27 @@ pub(super) fn parse_claude_rate_limits(msg: &Value) -> Vec<QuotaBucket> {
             .get("rateLimitType")
             .and_then(Value::as_str)
             .unwrap_or("");
+        if raw_type == "seven_day_overage_included"
+            && let Some(name) = overage_name.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let slug: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let id = format!("seven_day_{}", slug.trim_matches('_'));
+            if let Some(bucket) =
+                parse_window(&id, slug.trim_matches('_'), Some(10_080), name, info)
+            {
+                buckets.push(bucket);
+            }
+            return buckets;
+        }
         let (id, scope, mins, label) = CLAUDE_WINDOW_META
             .iter()
             .copied()

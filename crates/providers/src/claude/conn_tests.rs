@@ -33,10 +33,8 @@ fn test_state(
         external_id: Mutex::new(ext.clone()),
         model_state: Mutex::new(ClaudeModelState {
             model: "sonnet".into(),
-            context_tier: None,
-            effort: None,
-            applied_effort: None,
             applied_model: "sonnet".into(),
+            ..Default::default()
         }),
         permission: Mutex::new(permission),
         channel: ConnSlot::default(),
@@ -46,6 +44,7 @@ fn test_state(
         control_waiters: std::sync::Mutex::new(HashMap::new()),
         parser: Mutex::new(ClaudeTurnParser::new(ext)),
         quota_cache: Arc::new(ClaudeQuotaCache::default()),
+        init_cache: Arc::new(ClaudeInitCache::default()),
         flags: TurnFlags::default(),
         sent_turn: Mutex::new(0),
     });
@@ -550,13 +549,15 @@ async fn handshake_failure_stays_isolated_and_reset_precedes_new_external_id() {
     )
     .await;
     state
-        .install_channel(
-            Arc::clone(&ok_ch),
-            ok_act_tx,
-            "sonnet",
-            None,
-            Some("回退新建".into()),
-        )
+        .install_channel(LaunchedChannel {
+            channel: Arc::clone(&ok_ch),
+            activate_tx: ok_act_tx,
+            model: "sonnet".into(),
+            effort: None,
+            fast: false,
+            thinking: false,
+            reset_reason: Some("回退新建".into()),
+        })
         .await
         .expect("安装新通道应成功");
 

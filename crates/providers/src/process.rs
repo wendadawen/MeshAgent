@@ -15,7 +15,21 @@ const CAPTURE_LIMIT: usize = 256 * 1024;
 pub(crate) const TOOL_PAYLOAD_GUARD_CHARS: usize = 64 * 1024;
 
 /// 需要清理的嵌套会话标记变量（避免子进程误判已处于嵌套 CLI 内）；账号、凭据与代理配置交由宿主机 CLI 自行管理。
-const STRIPPED_ENV_KEYS: &[&str] = &["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"];
+const STRIPPED_ENV_KEYS: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_HOST_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_DESKTOP_APP_VERSION",
+    "CLAUDE_EFFORT",
+    "CLAUDE_PID",
+    "CLAUDE_AGENT_SDK_VERSION",
+];
 
 /// 禁止受管 CLI 子进程在后台静默自更新或发出非必要遥测流量（避免拖慢首字）。
 const QUIET_CLI_ENV: &[(&str, &str)] = &[
@@ -400,16 +414,20 @@ mod tests {
                 )
             })
             .collect();
-        assert!(envs.iter().any(|(k, v)| k == "CLAUDECODE" && v.is_none()));
-        assert!(
-            envs.iter()
-                .any(|(k, v)| k == "CLAUDE_CODE_ENTRYPOINT" && v.is_none())
-        );
-        assert!(
-            !envs
-                .iter()
-                .any(|(k, _)| matches!(k.as_str(), "OPENAI_API_KEY" | "ANTHROPIC_BASE_URL"))
-        );
+        for key in STRIPPED_ENV_KEYS {
+            assert!(
+                envs.iter().any(|(k, v)| k == key && v.is_none()),
+                "必须清理嵌套会话环境变量: {key}"
+            );
+        }
+        assert!(!envs.iter().any(|(k, _)| matches!(
+            k.as_str(),
+            "OPENAI_API_KEY"
+                | "ANTHROPIC_BASE_URL"
+                | "ANTHROPIC_API_KEY"
+                | "ANTHROPIC_AUTH_TOKEN"
+                | "CLAUDE_CONFIG_DIR"
+        )));
         assert!(
             envs.iter()
                 .any(|(k, v)| k == "DO_NOT_TRACK" && v.as_deref() == Some("1"))
