@@ -30,6 +30,56 @@ export function usePreviewUrl(content: string | null | undefined, type: string) 
   return url;
 }
 
+export interface HtmlPreviewResource {
+  url: string;
+  native: boolean;
+  release: () => void;
+}
+
+/** 同步构造 UTF-8 HTML Blob 预览资源（纯网页与测试环境零延迟回落）。 */
+export function createBlobHtmlPreview(html: string): HtmlPreviewResource | null {
+  try {
+    const blobUrl = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+    let released = false;
+    return {
+      url: blobUrl,
+      native: false,
+      release: () => {
+        if (released) return;
+        released = true;
+        URL.revokeObjectURL(blobUrl);
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 申请一份隔离 HTML 预览资源：原生端优先走 `meshpreview://` 协议，失败或纯网页自动回落 UTF-8 Blob URL。 */
+export async function acquireHtmlPreview(html: string): Promise<HtmlPreviewResource | null> {
+  if (!canNativeHtmlPreview()) {
+    return createBlobHtmlPreview(html);
+  }
+  try {
+    const native = await createNativeHtmlPreview(html);
+    if (native) {
+      let released = false;
+      return {
+        url: native.url,
+        native: true,
+        release: () => {
+          if (released) return;
+          released = true;
+          native.release();
+        },
+      };
+    }
+  } catch {
+    // 原生协议注册失败时安全回落 UTF-8 Blob URL。
+  }
+  return createBlobHtmlPreview(html);
+}
+
 /** 为独立 HTML 预览生成隔离 URL：桌面/移动端优先走独立源 `meshpreview` 协议，纯网页与测试环境同步回落 UTF-8 Blob URL。 */
 export function useHtmlPreviewUrl(html: string | null | undefined): string | null {
   const [url, setUrl] = useState<string | null>(null);
@@ -39,48 +89,25 @@ export function useHtmlPreviewUrl(html: string | null | undefined): string | nul
       return;
     }
     if (!canNativeHtmlPreview()) {
-      try {
-        const blobUrl = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
-        setUrl(blobUrl);
-        return () => URL.revokeObjectURL(blobUrl);
-      } catch {
-        setUrl(null);
-        return;
-      }
+      const resource = createBlobHtmlPreview(html);
+      setUrl(resource?.url ?? null);
+      return () => resource?.release();
     }
     let disposed = false;
     let release: (() => void) | null = null;
     setUrl(null);
-    const fallbackBlob = () => {
-      try {
-        const blobUrl = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
-        if (disposed) {
-          URL.revokeObjectURL(blobUrl);
-          return;
-        }
-        release = () => URL.revokeObjectURL(blobUrl);
-        setUrl(blobUrl);
-      } catch {
-        if (!disposed) setUrl(null);
+    void acquireHtmlPreview(html).then((resource) => {
+      if (disposed) {
+        resource?.release();
+        return;
       }
-    };
-    void createNativeHtmlPreview(html).then(
-      (native) => {
-        if (disposed) {
-          native?.release();
-          return;
-        }
-        if (native) {
-          release = native.release;
-          setUrl(native.url);
-        } else {
-          fallbackBlob();
-        }
-      },
-      () => {
-        if (!disposed) fallbackBlob();
-      },
-    );
+      if (resource) {
+        release = resource.release;
+        setUrl(resource.url);
+      } else {
+        setUrl(null);
+      }
+    });
     return () => {
       disposed = true;
       release?.();

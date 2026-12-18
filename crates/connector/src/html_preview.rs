@@ -19,6 +19,71 @@ pub const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inlin
 
 const MAX_ENTRIES: usize = 16;
 const MAX_HTML_BYTES: usize = 10 * 1024 * 1024;
+const BRIDGE_MARKER: &str = "data-mesh-preview-bridge";
+
+/// 注入到 `meshpreview://` 沙箱 HTML 文档内的轻量桥接脚本：
+/// - 同步主应用深浅色 `data-theme` 与 `color-scheme`（零特异性 `:where(...)` 不覆盖文档自有背景）
+/// - 上报并恢复滚动位置，配合宿主双缓冲零白屏热重载
+/// - 拦截外链（`http:`/`https:` 交宿主确认）与危险协议（`javascript:`/`vbscript:`/`data:`/`blob:` 彻底阻断）
+pub const HTML_PREVIEW_BRIDGE_SCRIPT: &str = concat!(
+    r##"<style data-mesh-preview-theme>:where(html[data-theme="dark"]){color-scheme:dark;background:#141518;color:#e4e4e7}:where(html[data-theme="light"]){color-scheme:light}</style>"##,
+    r##"<script data-mesh-preview-bridge>(function(){"use strict";"##,
+    r##"var p=window.parent,raf=0,lastX=-1,lastY=-1;"##,
+    r##"var DANGER=/^(javascript|vbscript|data|blob):/i;"##,
+    r##"var EXT=/^https?:/i;"##,
+    r##"function clean(v){return String(v||"").replace(/[\u0000-\u001f\u007f]/g,"").trim();}"##,
+    r##"function applyTheme(t){if(t!=="dark"&&t!=="light")return;var d=document.documentElement;d.setAttribute("data-theme",t);d.style.colorScheme=t;}"##,
+    r##"function post(m){try{if(p&&p!==window)p.postMessage(m,"*");}catch(_){}}"##,
+    r##"function reportScroll(){raf=0;var x=window.scrollX||0,y=window.scrollY||0;if(x===lastX&&y===lastY)return;lastX=x;lastY=y;post({type:"mesh-preview-scroll",x:x,y:y});}"##,
+    r##"window.addEventListener("scroll",function(){if(!raf)raf=window.requestAnimationFrame(reportScroll);},{passive:true});"##,
+    r##"window.addEventListener("message",function(e){if(e.source!==p)return;var d=e.data;if(!d||typeof d!=="object")return;"##,
+    r##"if(d.type==="mesh-preview-theme"){applyTheme(d.theme);}"##,
+    r##"else if(d.type==="mesh-preview-restore-scroll"){var x=Number(d.x),y=Number(d.y);if(isFinite(x)&&isFinite(y)){try{window.scrollTo({left:x,top:y,behavior:"auto"});}catch(_){window.scrollTo(x,y);}window.requestAnimationFrame(function(){try{window.scrollTo({left:x,top:y,behavior:"auto"});}catch(_){window.scrollTo(x,y);}lastX=window.scrollX||0;lastY=window.scrollY||0;post({type:"mesh-preview-scroll-restored"});});}}"##,
+    r##"});"##,
+    r##"document.addEventListener("click",function(e){var t=e.target;if(!t||typeof t.closest!=="function")return;var a=t.closest("a[href]");if(!a)return;var raw=clean(a.getAttribute("href"));if(!raw||raw.charAt(0)==="#")return;if(DANGER.test(raw)){e.preventDefault();e.stopPropagation();post({type:"mesh-preview-blocked-link",href:raw});return;}if(EXT.test(raw)){e.preventDefault();e.stopPropagation();post({type:"mesh-preview-external-link",href:raw});}},true);"##,
+    r##"try{var origOpen=window.open;window.open=function(url){var raw=clean(url);if(DANGER.test(raw)){post({type:"mesh-preview-blocked-link",href:raw});return null;}if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});return null;}if(typeof origOpen==="function")return origOpen.apply(window,arguments);return null;};}catch(_){}"##,
+    r##"try{var h=location.hash||"";var m=h.match(/^#mesh-theme=(dark|light)$/);if(m){applyTheme(m[1]);if(history&&history.replaceState)history.replaceState(null,"",location.pathname+location.search);}}catch(_){}"##,
+    r##"})();</script>"##,
+);
+
+/// 将轻量预览桥接脚本幂等地注入 HTML 文档（严格保留开头的 `<!doctype ...>` 避免触发怪异模式）。
+pub fn inject_preview_bridge(html: &str) -> String {
+    if html.contains(BRIDGE_MARKER) {
+        return html.to_string();
+    }
+    let lower = html.to_ascii_lowercase();
+    if let Some(pos) = lower.find("</head>") {
+        let mut out = String::with_capacity(html.len() + HTML_PREVIEW_BRIDGE_SCRIPT.len());
+        out.push_str(&html[..pos]);
+        out.push_str(HTML_PREVIEW_BRIDGE_SCRIPT);
+        out.push_str(&html[pos..]);
+        return out;
+    }
+    if let Some(pos) = lower.find("<head")
+        && let Some(end_rel) = lower[pos..].find('>')
+    {
+        let insert_at = pos + end_rel + 1;
+        let mut out = String::with_capacity(html.len() + HTML_PREVIEW_BRIDGE_SCRIPT.len());
+        out.push_str(&html[..insert_at]);
+        out.push_str(HTML_PREVIEW_BRIDGE_SCRIPT);
+        out.push_str(&html[insert_at..]);
+        return out;
+    }
+    if let Some(pos) = lower.find("<!doctype")
+        && let Some(end_rel) = lower[pos..].find('>')
+    {
+        let insert_at = pos + end_rel + 1;
+        let mut out = String::with_capacity(html.len() + HTML_PREVIEW_BRIDGE_SCRIPT.len());
+        out.push_str(&html[..insert_at]);
+        out.push_str(HTML_PREVIEW_BRIDGE_SCRIPT);
+        out.push_str(&html[insert_at..]);
+        return out;
+    }
+    let mut out = String::with_capacity(html.len() + HTML_PREVIEW_BRIDGE_SCRIPT.len());
+    out.push_str(HTML_PREVIEW_BRIDGE_SCRIPT);
+    out.push_str(html);
+    out
+}
 
 /// 注册成功后的预览句柄。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -60,10 +125,10 @@ impl HtmlPreviewStore {
 
     /// 登记一份 HTML 文档并返回当前平台对应的隔离预览 URL。
     pub fn register(&self, html: String) -> Result<HtmlPreviewHandle, String> {
-        let bytes = html.into_bytes();
-        if bytes.len() > MAX_HTML_BYTES {
+        if html.len() > MAX_HTML_BYTES {
             return Err("HTML 预览内容超过安全大小上限".into());
         }
+        let bytes = inject_preview_bridge(&html).into_bytes();
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
         let mut hasher = RandomState::new().build_hasher();
         hasher.write_u64(self.salt);
@@ -140,12 +205,51 @@ mod tests {
         let store = HtmlPreviewStore::new();
         let handle = store.register("<h1>ok</h1>".into()).expect("register");
         assert!(handle.url.ends_with(&format!("/{}", handle.id)));
-        assert_eq!(
-            store.get(&format!("/{}", handle.id)).as_deref(),
-            Some(b"<h1>ok</h1>".as_slice())
-        );
+        let raw = store.get(&format!("/{}", handle.id)).expect("stored html");
+        let text = String::from_utf8(raw).expect("utf8");
+        assert!(text.contains("<h1>ok</h1>"));
+        assert!(text.contains(BRIDGE_MARKER));
+        assert!(text.contains("data-mesh-preview-theme"));
         store.revoke(&handle.id);
         assert!(store.get(&handle.id).is_none());
+    }
+
+    #[test]
+    fn inject_bridge_preserves_doctype_and_head_and_is_idempotent() {
+        let with_head = "<!DOCTYPE html><html><HEAD><title>T</title></HEAD><body>hi</body></html>";
+        let injected = inject_preview_bridge(with_head);
+        assert!(injected.starts_with("<!DOCTYPE html>"));
+        let head_close = injected
+            .to_ascii_lowercase()
+            .find("</head>")
+            .expect("head close");
+        let marker_pos = injected.find(BRIDGE_MARKER).expect("marker");
+        assert!(marker_pos < head_close);
+        assert_eq!(inject_preview_bridge(&injected), injected);
+
+        let doctype_only = "<!doctype html><h1>plain</h1>";
+        let injected_plain = inject_preview_bridge(doctype_only);
+        assert!(injected_plain.starts_with("<!doctype html>"));
+        assert!(injected_plain.contains(BRIDGE_MARKER));
+        assert!(injected_plain.ends_with("<h1>plain</h1>"));
+
+        let fragment = "<p>中文报告 🚀</p>";
+        let injected_frag = inject_preview_bridge(fragment);
+        assert!(injected_frag.contains(BRIDGE_MARKER));
+        assert!(injected_frag.ends_with("<p>中文报告 🚀</p>"));
+    }
+
+    #[test]
+    fn bridge_script_and_csp_enforce_offline_sandbox_and_link_gate() {
+        assert!(HTML_PREVIEW_CSP.contains("connect-src 'none'"));
+        assert!(HTML_PREVIEW_CSP.contains("form-action 'none'"));
+        assert!(HTML_PREVIEW_CSP.contains("base-uri 'none'"));
+        assert!(HTML_PREVIEW_CSP.contains("object-src 'none'"));
+        assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-external-link"));
+        assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-blocked-link"));
+        assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("javascript|vbscript|data|blob"));
+        assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-theme"));
+        assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-restore-scroll"));
     }
 
     #[test]

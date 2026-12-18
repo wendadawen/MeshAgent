@@ -10,6 +10,7 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type Options } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
@@ -422,11 +423,12 @@ const MarkdownBlock = memo(function MarkdownBlock(props: { source: string; light
 export const Markdown = memo(function Markdown(props: {
   text: string;
   streaming?: boolean;
+  containerRef?: RefObject<HTMLDivElement | null>;
   onOpenLink?: (url: string) => void;
   onResolveImage?: (src: string) => Promise<string | null>;
   onCopy?: (text: string) => Promise<boolean>;
 }) {
-  const { onOpenLink, onResolveImage, onCopy, streaming = false } = props;
+  const { onOpenLink, onResolveImage, onCopy, streaming = false, containerRef } = props;
   const blockCacheRef = useRef(createStreamingBlockCache());
   const stickyBlocksRef = useRef<string[] | null>(null);
 
@@ -457,7 +459,10 @@ export const Markdown = memo(function Markdown(props: {
 
   return (
     <MarkdownCtx.Provider value={runtime}>
-      <div className={streaming ? `${styles.md} ${styles.streaming}` : styles.md}>
+      <div
+        ref={containerRef}
+        className={streaming ? `${styles.md} ${styles.streaming}` : styles.md}
+      >
         {blocks && blocks.length > 1 ? (
           blocks.map((block, idx) => (
             <MarkdownBlock

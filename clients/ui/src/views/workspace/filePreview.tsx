@@ -2,6 +2,7 @@
 
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
+import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Markdown } from "../../components/Markdown";
 import { Button, IconButton } from "../../components/controls";
 import { isNativeImeEvent } from "../../components/keys";
@@ -9,19 +10,22 @@ import { MenuItem, Popover, registerEscapeHandler } from "../../components/overl
 import { registerBackHandler } from "../../state/back";
 import { loadCanvasData } from "../../state/canvas";
 import { toast, useMesh } from "../../state/store";
-import { capabilities } from "../../state/connection";
+import { capabilities, openExternalUrl } from "../../state/connection";
 import { downloadWorkspaceFile } from "../../state/downloads";
 import { formatBytes } from "../../state/format";
 import { handleMarkdownLink, isAbsoluteFilePath } from "../../state/linkRouter";
 import type { FileContent } from "../../state/types";
 import { copyText, insertToComposer, openLightbox, writeClipboard } from "../../state/ui";
-import { useHtmlPreviewUrl, useMarkdownImages, usePreviewUrl } from "./usePreviewAssets";
+import { useMarkdownImages, usePreviewUrl } from "./usePreviewAssets";
 import { useDismiss } from "../hooks";
 import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FileDiffView } from "./FileDiffView";
 import { FileSearchBar, findMatchingLineNumbers } from "./FileSearchBar";
 import { EXT_LANG, fileExt, fileName, parseDelimited } from "./filePreviewHelpers";
 import { formatFileMention } from "./filesTreeHelpers";
+import { HtmlDoubleBuffer } from "./HtmlDoubleBuffer";
+import { ImageZoomView } from "./ImageZoomView";
+import { applyMarkdownSearchHighlight, clearMarkdownSearchHighlight } from "./markdownHighlight";
 import { VirtualCodeLines } from "./VirtualCodeLines";
 import styles from "./FilesTab.module.css";
 
@@ -77,16 +81,22 @@ export function FilePreviewPane(props: {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeHitIdx, setActiveHitIdx] = useState(0);
+  const [mdSearchTotal, setMdSearchTotal] = useState(0);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const mdRootRef = useRef<HTMLDivElement | null>(null);
   const moreRef = useRef<HTMLDivElement | null>(null);
   const resolveMdImage = useMarkdownImages(hubId, sessionId, file.path, refreshTick);
   const closeMore = useCallback(() => setMoreOpen(false), []);
   useDismiss(moreRef, moreOpen, closeMore);
+  const isMdPreview = isMarkdown && viewMode === "preview";
 
   const onBackRef = useRef(props.onBack);
   onBackRef.current = props.onBack;
   const closeSearch = useCallback(() => {
     setSearchOpen(false);
     setSearchQuery("");
+    setMdSearchTotal(0);
+    clearMarkdownSearchHighlight(mdRootRef.current);
   }, []);
 
   useEffect(() => {
@@ -106,7 +116,7 @@ export function FilePreviewPane(props: {
   }, [active, fullscreen, searchOpen, closeSearch]);
 
   useEffect(() => {
-    if (!fullscreen || !active) return;
+    if (!active) return;
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && !e.shiftKey && !e.altKey) {
         if (
@@ -116,31 +126,35 @@ export function FilePreviewPane(props: {
           document.querySelector('[role="dialog"]')
         )
           return;
+        // 非全屏仅在预览容器内（或 Markdown 渲染态）接管 Cmd/Ctrl+F，避免误抢其他面板快捷键。
+        if (!fullscreen && !isMdPreview && !rootRef.current?.contains(e.target as Node | null)) {
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
-        setViewMode("source");
+        if (!isMdPreview && viewMode !== "source") {
+          setViewMode("source");
+        }
         setSearchOpen(true);
         return;
       }
     };
-    const offEscape = registerEscapeHandler(() => {
-      if (searchOpen) closeSearch();
-      else setFullscreen(false);
-      return true;
-    }, 0);
+    const offEscape = fullscreen
+      ? registerEscapeHandler(() => {
+          if (searchOpen) closeSearch();
+          else setFullscreen(false);
+          return true;
+        }, 0)
+      : null;
     window.addEventListener("keydown", onKey);
     return () => {
-      offEscape();
+      offEscape?.();
       window.removeEventListener("keydown", onKey);
     };
-  }, [fullscreen, active, searchOpen, file.binary, closeSearch]);
+  }, [fullscreen, active, searchOpen, file.binary, isMdPreview, viewMode, closeSearch]);
 
   const pdfUrl = usePreviewUrl(isPdf && !inlinePdf ? file.data_base64 : null, "application/pdf");
   const svgBlobUrl = usePreviewUrl(hasSvgInline ? file.content : null, "image/svg+xml");
-  // 原生端走独立隔离协议（保留内联脚本绘图且不放松主应用 CSP），纯网页自动回落 UTF-8 Blob URL；截断内容不创建预览。
-  const htmlPreviewUrl = useHtmlPreviewUrl(
-    isHtml && !file.truncated && viewMode === "preview" ? file.content : null,
-  );
 
   const displayedSource = useMemo(() => {
     if (!isJson || !prettyJson || file.binary) return file.content;
@@ -157,16 +171,33 @@ export function FilePreviewPane(props: {
     [file.binary, displayedSource],
   );
   const matchedLineNos = useMemo(
-    () => (searchOpen && !file.binary ? findMatchingLineNumbers(lines, searchQuery) : []),
-    [searchOpen, file.binary, lines, searchQuery],
+    () =>
+      searchOpen && !file.binary && !isMdPreview ? findMatchingLineNumbers(lines, searchQuery) : [],
+    [searchOpen, file.binary, isMdPreview, lines, searchQuery],
   );
   const matchedLineSet = useMemo(() => new Set(matchedLineNos), [matchedLineNos]);
   const safeHitIdx = matchedLineNos.length > 0 ? activeHitIdx % matchedLineNos.length : 0;
   const activeSearchLine = matchedLineNos[safeHitIdx] ?? null;
+  const safeMdHitIdx = mdSearchTotal > 0 ? activeHitIdx % mdSearchTotal : 0;
 
   useEffect(() => {
     setActiveHitIdx(0);
   }, [searchQuery]);
+
+  // Markdown 渲染态原地搜索高亮（零 DOM 撕裂、不踢回源码）。
+  useEffect(() => {
+    if (!isMdPreview || !searchOpen) {
+      setMdSearchTotal(0);
+      clearMarkdownSearchHighlight(mdRootRef.current);
+      return;
+    }
+    const result = applyMarkdownSearchHighlight(mdRootRef.current, searchQuery, activeHitIdx);
+    setMdSearchTotal(result.total);
+  }, [isMdPreview, searchOpen, searchQuery, activeHitIdx, file.content]);
+
+  useEffect(() => {
+    return () => clearMarkdownSearchHighlight(mdRootRef.current);
+  }, []);
 
   const tableRows = useMemo(
     () =>
@@ -202,8 +233,13 @@ export function FilePreviewPane(props: {
     [sessionId, canvasPath],
   );
 
+  const handleCopyPreviewLink = useCallback((url: string) => {
+    copyText(url, "已复制链接");
+  }, []);
+
   return (
     <div
+      ref={rootRef}
       className={fullscreen ? `${styles.root} ${styles.fullscreen}` : styles.root}
       data-fullscreen-overlay={fullscreen || undefined}
     >
@@ -269,9 +305,9 @@ export function FilePreviewPane(props: {
             active={searchOpen}
             onClick={() => {
               if (searchOpen) {
-                setSearchOpen(false);
+                closeSearch();
               } else {
-                if (viewMode !== "source") setViewMode("source");
+                if (!isMdPreview && viewMode !== "source") setViewMode("source");
                 setSearchOpen(true);
               }
             }}
@@ -336,17 +372,37 @@ export function FilePreviewPane(props: {
       </div>
 
       {searchOpen && !file.binary ? (
-        <FileSearchBar
-          query={searchQuery}
-          onQueryChange={setSearchQuery}
-          total={matchedLineNos.length}
-          activeIndex={safeHitIdx}
-          onPrev={() =>
-            setActiveHitIdx((i) => (i - 1 + matchedLineNos.length) % matchedLineNos.length)
-          }
-          onNext={() => setActiveHitIdx((i) => (i + 1) % matchedLineNos.length)}
-          onClose={closeSearch}
-        />
+        isMdPreview ? (
+          <InlineSearchBar
+            query={searchQuery}
+            total={mdSearchTotal}
+            activeIndex={safeMdHitIdx}
+            placeholder="在文件内查找…"
+            inputAriaLabel="在渲染正文内查找"
+            barAriaLabel="Markdown 渲染态搜索"
+            variant="boxed"
+            clearable
+            prevTitle="上一处（Shift+Enter）"
+            nextTitle="下一处（Enter）"
+            closeTitle="关闭搜索（Esc）"
+            onChange={setSearchQuery}
+            onPrev={() => setActiveHitIdx((i) => (i - 1 + mdSearchTotal) % mdSearchTotal)}
+            onNext={() => setActiveHitIdx((i) => (i + 1) % mdSearchTotal)}
+            onClose={closeSearch}
+          />
+        ) : (
+          <FileSearchBar
+            query={searchQuery}
+            onQueryChange={setSearchQuery}
+            total={matchedLineNos.length}
+            activeIndex={safeHitIdx}
+            onPrev={() =>
+              setActiveHitIdx((i) => (i - 1 + matchedLineNos.length) % matchedLineNos.length)
+            }
+            onNext={() => setActiveHitIdx((i) => (i + 1) % matchedLineNos.length)}
+            onClose={closeSearch}
+          />
+        )
       ) : null}
 
       {canDiff && viewMode === "diff" ? (
@@ -363,14 +419,18 @@ export function FilePreviewPane(props: {
       ) : isPdf && pdfUrl ? (
         <iframe title={file.path} src={pdfUrl} className={styles.docFrame} />
       ) : isImage && imgSrc ? (
-        <div className={styles.imageStage}>
-          <button type="button" className={styles.imageBtn} onClick={() => openLightbox(imgSrc)}>
-            <img src={imgSrc} alt={file.path} className={styles.imagePreview} />
-          </button>
-          <span className={styles.imageMeta}>
-            {file.mime_type} · {formatBytes(file.size)}
-          </span>
-        </div>
+        <ImageZoomView
+          src={imgSrc}
+          alt={file.path}
+          meta={`${file.mime_type} · ${formatBytes(file.size)}`}
+          classNames={{
+            stage: styles.imageStage,
+            img: styles.imagePreview,
+            meta: styles.imageMeta,
+            lightboxBtn: styles.imageBtn,
+          }}
+          onOpenLightbox={() => openLightbox(imgSrc)}
+        />
       ) : file.binary ? (
         <div className={styles.empty}>
           {file.mime_type && file.truncated
@@ -395,19 +455,18 @@ export function FilePreviewPane(props: {
       ) : isHtml && viewMode === "preview" ? (
         file.truncated ? (
           <div className={styles.empty}>HTML 已截断，无法安全预览完整页面，请下载原文件</div>
-        ) : htmlPreviewUrl ? (
-          <iframe
-            title={file.path}
-            src={htmlPreviewUrl}
-            sandbox="allow-scripts"
-            className={styles.docFrame}
-          />
         ) : (
-          <div className={styles.empty}>正在加载 HTML…</div>
+          <HtmlDoubleBuffer
+            title={file.path}
+            html={file.content}
+            onOpenExternal={openExternalUrl}
+            onCopyLink={handleCopyPreviewLink}
+          />
         )
       ) : isMarkdown && viewMode === "preview" ? (
         <div className={styles.mdWrap}>
           <Markdown
+            containerRef={mdRootRef}
             text={file.content}
             onOpenLink={openMdLink}
             onResolveImage={resolveMdImage}
@@ -416,16 +475,18 @@ export function FilePreviewPane(props: {
         </div>
       ) : isSvg && viewMode === "preview" ? (
         imgSrc ? (
-          <div className={styles.imageStage}>
-            <button
-              type="button"
-              className={styles.imageBtn}
-              onClick={() => openLightbox(svgInlineHref ?? imgSrc)}
-            >
-              <img src={imgSrc} alt={file.path} className={styles.imagePreview} />
-            </button>
-            <span className={styles.imageMeta}>SVG · {formatBytes(file.size)}</span>
-          </div>
+          <ImageZoomView
+            src={imgSrc}
+            alt={file.path}
+            meta={`SVG · ${formatBytes(file.size)}`}
+            classNames={{
+              stage: styles.imageStage,
+              img: styles.imagePreview,
+              meta: styles.imageMeta,
+              lightboxBtn: styles.imageBtn,
+            }}
+            onOpenLightbox={() => openLightbox(svgInlineHref ?? imgSrc)}
+          />
         ) : (
           <div className={styles.empty}>正在加载 SVG…</div>
         )

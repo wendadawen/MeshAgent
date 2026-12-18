@@ -1,3 +1,5 @@
+/* PDF.js 离线预览：保留离屏画布双缓冲，补齐透明可选文本层、跨页关键词搜索高亮与目录大纲抽屉。 */
+
 .root {
   display: flex;
   flex: 1;
@@ -12,6 +14,7 @@
   align-items: center;
   gap: 4px;
   flex-wrap: wrap;
+  padding: 2px 6px;
   border-bottom: 1px solid var(--color-line);
   color: var(--color-text-2);
   font-size: var(--fs-sm);
@@ -21,22 +24,146 @@
   transform: rotate(180deg);
 }
 
+.body {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.outline {
+  width: 220px;
+  max-width: 55%;
+  flex: none;
+  overflow: auto;
+  border-right: 1px solid var(--color-line);
+  background: var(--color-surface);
+  padding: var(--space-2) 0;
+}
+
+.outlineTitle {
+  padding: var(--space-1) var(--space-3) var(--space-2);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  color: var(--color-text-3);
+  border-bottom: 1px solid var(--color-line);
+}
+
+.outlineItem {
+  display: block;
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  text-align: left;
+  font-size: var(--fs-xs);
+  color: var(--color-text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .outlineItem:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+}
+
+.outlineL0 {
+  padding-left: var(--space-3);
+}
+
+.outlineL1 {
+  padding-left: var(--space-5);
+}
+
+.outlineL2 {
+  padding-left: var(--space-7);
+}
+
+.outlineL3 {
+  padding-left: var(--space-8);
+}
+
 .scroll {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   overflow: auto;
   scrollbar-gutter: stable;
   background: var(--color-surface-sub);
 }
 
+.pageStage {
+  position: relative;
+  width: var(--pdf-width, 100%);
+  margin: 0 auto;
+}
+
+.pageStage[hidden] {
+  display: none;
+}
+
 .page {
   display: block;
-  width: var(--pdf-width, 100%);
+  width: 100%;
   height: auto;
 }
 
-.page[hidden] {
-  display: none;
+/* 透明可选文本层：精准贴合 canvas，支持直接拖选复制 PDF 正文与页内搜索命中高亮。 */
+.textLayer {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  letter-spacing: normal;
+  word-spacing: normal;
+  text-align: initial;
+  text-size-adjust: none;
+  transform-origin: 0 0;
+  z-index: 1;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor, 1) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.textLayer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  user-select: text;
+}
+
+.textLayer > :not(:global(.markedContent)),
+.textLayer :global(.markedContent) span:not(:global(.markedContent)) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+
+.textLayer :global(.markedContent) {
+  display: contents;
+}
+
+.textLayer ::selection {
+  background: var(--color-accent-soft);
+}
+
+.textHit {
+  background: var(--color-warn-soft);
+  border-radius: var(--radius-xs);
+}
+
+.textHitActive {
+  background: var(--color-warn-ring);
+  outline: 1px solid var(--color-warn);
+  border-radius: var(--radius-xs);
 }
 
 .message {

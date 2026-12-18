@@ -369,7 +369,7 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
       expect(frame?.getAttribute("sandbox")).toBe("allow-scripts");
     });
 
-    // 内容更新：释放旧 URL 并生成新 URL
+    // 内容更新：后台预载帧完成 load 并经过 2 帧 rAF 切屏后释放旧 URL
     const htmlV2 = makeFile("docs/report.html", "<h1>第二版报告</h1>");
     view.rerender(
       <FilePreviewPane
@@ -379,6 +379,16 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
         onRefresh={() => {}}
       />,
     );
+    await waitFor(() => {
+      expect(
+        view.container.querySelector('iframe[data-buffer-role="standby"]')?.getAttribute("src"),
+      ).toBe("blob:html-preview-3");
+    });
+    const standbyBlob = view.container.querySelector('iframe[data-buffer-role="standby"]')!;
+    fireEvent.load(standbyBlob);
+    await act(async () => {
+      await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+    });
     await waitFor(() => {
       expect(revokeUrl).toHaveBeenCalledWith("blob:html-preview-2");
       expect(view.container.querySelector("iframe")?.getAttribute("src")).toBe(
@@ -450,13 +460,22 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
       />,
     );
     await waitFor(() => {
+      expect(
+        view.container.querySelector('iframe[data-buffer-role="standby"]')?.getAttribute("src"),
+      ).toBe("meshpreview://localhost/preview-3");
+    });
+    fireEvent.load(view.container.querySelector('iframe[data-buffer-role="standby"]')!);
+    await act(async () => {
+      await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+    });
+    await waitFor(() => {
       expect(revokeHtmlPreview).toHaveBeenCalledWith("preview-2");
       expect(view.container.querySelector("iframe")?.getAttribute("src")).toBe(
         "meshpreview://localhost/preview-3",
       );
     });
 
-    // 异步注册尚未返回即卸载：迟到返回必须立即回收，不泄露句柄
+    // 双缓冲保活：异步注册 v3 尚未返回时旧帧 preview-3 保持可见不闪白；卸载后立即释放 preview-3，迟到句柄同样立即回收。
     const pending = deferred<{ id: string; url: string }>();
     registerHtmlPreview.mockReturnValueOnce(pending.promise);
     view.rerender(
@@ -467,8 +486,9 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
         onRefresh={() => {}}
       />,
     );
-    await waitFor(() => expect(revokeHtmlPreview).toHaveBeenCalledWith("preview-3"));
+    expect(revokeHtmlPreview).not.toHaveBeenCalledWith("preview-3");
     view.unmount();
+    await waitFor(() => expect(revokeHtmlPreview).toHaveBeenCalledWith("preview-3"));
     await act(async () => {
       pending.resolve({ id: "preview-late", url: "meshpreview://localhost/preview-late" });
       await pending.promise;

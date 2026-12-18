@@ -1,0 +1,82 @@
+/* HTML 双缓冲预览层：前台可见、后台预载帧透明不可交互，外链安全确认条悬浮底部。 */
+
+.root {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--color-surface);
+}
+
+.stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.frame {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: var(--color-surface);
+}
+
+.active {
+  z-index: 2;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.standby {
+  z-index: 1;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.empty {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  color: var(--color-text-3);
+  font-size: var(--fs-sm);
+}
+
+.banner {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--color-line);
+  background: var(--color-surface-sub);
+  color: var(--color-text-2);
+  font-size: var(--fs-xs);
+}
+
+.bannerWarn {
+  border-top-color: var(--color-warn-ring);
+  background: var(--color-warn-soft);
+  color: var(--color-warn-fg);
+}
+
+.bannerText {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+}
+
+.bannerActions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+}

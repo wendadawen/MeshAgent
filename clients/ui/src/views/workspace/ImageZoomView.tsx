@@ -1,0 +1,316 @@
+// 图片内联缩放与平移视图：支持 Ctrl/Cmd+滚轮、双指捏合（25%–500%）、放大拖拽与双击切换适应窗口 / 实际尺寸。
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Icon } from "../../components/Icon";
+import { Button, IconButton } from "../../components/controls";
+import styles from "./ImageZoomView.module.css";
+
+export const MIN_IMAGE_ZOOM = 0.25;
+export const MAX_IMAGE_ZOOM = 5;
+const ZOOM_STEP = 0.25;
+
+/** 将缩放比率钳制在安全区间 [25%, 500%] 内并保留两位小数。 */
+export function clampImageZoom(scale: number): number {
+  if (!Number.isFinite(scale)) return 1;
+  return Math.round(Math.min(MAX_IMAGE_ZOOM, Math.max(MIN_IMAGE_ZOOM, scale)) * 100) / 100;
+}
+
+/** 将平移偏移限制在容器与当前缩放倍率的合理边界内，防止图片被拖出视野。 */
+export function clampImagePan(
+  pan: { x: number; y: number },
+  scale: number,
+  viewport: { width: number; height: number },
+): { x: number; y: number } {
+  const maxX = Math.max(viewport.width * 0.5, viewport.width * scale * 0.75);
+  const maxY = Math.max(viewport.height * 0.5, viewport.height * scale * 0.75);
+  return {
+    x: Math.min(maxX, Math.max(-maxX, pan.x)),
+    y: Math.min(maxY, Math.max(-maxY, pan.y)),
+  };
+}
+
+interface PointerPoint {
+  x: number;
+  y: number;
+}
+
+function pointerDistance(a: PointerPoint, b: PointerPoint): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+export function ImageZoomView(props: {
+  src: string;
+  alt: string;
+  meta: string;
+  classNames?: {
+    stage?: string;
+    img?: string;
+    meta?: string;
+    lightboxBtn?: string;
+  };
+  onOpenLightbox?: () => void;
+}) {
+  const { src, alt, meta, classNames, onOpenLightbox } = props;
+  const [mode, setMode] = useState<"fit" | "actual">("fit");
+  const [scale, setScale] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [panning, setPanning] = useState(false);
+
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
+  const scaleRef = useRef(1);
+  const modeRef = useRef<"fit" | "actual">("fit");
+  const panRef = useRef({ x: 0, y: 0 });
+  const pointersRef = useRef<Map<number, PointerPoint>>(new Map());
+  const pinchRef = useRef<{ startDist: number; startScale: number } | null>(null);
+  const dragRef = useRef<{ startX: number; startY: number; baseX: number; baseY: number } | null>(
+    null,
+  );
+
+  scaleRef.current = scale;
+  modeRef.current = mode;
+  panRef.current = pan;
+
+  // 切换图片资源时重置到适应窗口模式。
+  useEffect(() => {
+    setMode("fit");
+    setScale(1);
+    setPan({ x: 0, y: 0 });
+  }, [src]);
+
+  // 通过直接 DOM ref 应用动态缩放与平移，避免在 JSX 中使用内联样式对象。
+  useEffect(() => {
+    const img = imgRef.current;
+    if (!img) return;
+    if (mode === "fit" && scale === 1 && pan.x === 0 && pan.y === 0) {
+      img.style.transform = "";
+      return;
+    }
+    img.style.transform = `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`;
+  }, [mode, scale, pan]);
+
+  const applyZoom = useCallback((nextScale: number, nextMode: "fit" | "actual" = "actual") => {
+    const clamped = clampImageZoom(nextScale);
+    setMode(nextMode);
+    setScale(clamped);
+    if (nextMode === "fit" && clamped === 1) {
+      setPan({ x: 0, y: 0 });
+      return;
+    }
+    const vp = viewportRef.current;
+    if (vp) {
+      setPan((prev) =>
+        clampImagePan(prev, clamped, {
+          width: vp.clientWidth || 600,
+          height: vp.clientHeight || 400,
+        }),
+      );
+    }
+  }, []);
+
+  const resetFit = useCallback(() => {
+    setMode("fit");
+    setScale(1);
+    setPan({ x: 0, y: 0 });
+  }, []);
+
+  const setActual = useCallback(() => {
+    setMode("actual");
+    setScale(1);
+    setPan({ x: 0, y: 0 });
+  }, []);
+
+  const toggleFitActual = useCallback(() => {
+    if (modeRef.current === "fit" && scaleRef.current === 1) {
+      setActual();
+    } else {
+      resetFit();
+    }
+  }, [resetFit, setActual]);
+
+  // 绑定非被动 wheel 监听：仅拦截 Ctrl/Cmd + 滚轮（含触控板双指捏合），不劫持整页滚动。
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+      applyZoom(scaleRef.current * factor, modeRef.current);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [applyZoom]);
+
+  const canPan = mode === "actual" || scale > 1;
+
+  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    const target = e.currentTarget;
+    target.setPointerCapture?.(e.pointerId);
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointersRef.current.size === 2) {
+      const pts = [...pointersRef.current.values()];
+      const a = pts[0];
+      const b = pts[1];
+      if (a && b) {
+        const dist = pointerDistance(a, b);
+        if (dist > 0) {
+          pinchRef.current = { startDist: dist, startScale: scaleRef.current };
+          dragRef.current = null;
+          setPanning(false);
+        }
+      }
+      return;
+    }
+
+    if (pointersRef.current.size === 1 && canPan) {
+      dragRef.current = {
+        startX: e.clientX,
+        startY: e.clientY,
+        baseX: panRef.current.x,
+        baseY: panRef.current.y,
+      };
+      setPanning(true);
+    }
+  };
+
+  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!pointersRef.current.has(e.pointerId)) return;
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointersRef.current.size >= 2 && pinchRef.current) {
+      const pts = [...pointersRef.current.values()];
+      const a = pts[0];
+      const b = pts[1];
+      if (a && b) {
+        const dist = pointerDistance(a, b);
+        const ratio = dist / pinchRef.current.startDist;
+        applyZoom(pinchRef.current.startScale * ratio, "actual");
+      }
+      return;
+    }
+
+    if (dragRef.current) {
+      const dx = e.clientX - dragRef.current.startX;
+      const dy = e.clientY - dragRef.current.startY;
+      const vp = viewportRef.current;
+      const next = clampImagePan(
+        { x: dragRef.current.baseX + dx, y: dragRef.current.baseY + dy },
+        scaleRef.current,
+        {
+          width: vp?.clientWidth || 600,
+          height: vp?.clientHeight || 400,
+        },
+      );
+      setPan(next);
+    }
+  };
+
+  const releasePointer = (e: React.PointerEvent<HTMLDivElement>) => {
+    pointersRef.current.delete(e.pointerId);
+    if (pointersRef.current.size < 2) {
+      pinchRef.current = null;
+    }
+    if (pointersRef.current.size === 0) {
+      dragRef.current = null;
+      setPanning(false);
+    }
+  };
+
+  const zoomPercent = Math.round(scale * 100);
+  const viewportCls = [
+    classNames?.stage ?? "",
+    styles.viewport,
+    canPan ? styles.viewportPan : "",
+    panning ? styles.viewportPanning : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  return (
+    <div className={styles.root}>
+      <div
+        ref={viewportRef}
+        className={viewportCls}
+        data-zoom-mode={mode}
+        data-zoom-percent={zoomPercent}
+        onDoubleClick={toggleFitActual}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={releasePointer}
+        onPointerCancel={releasePointer}
+      >
+        <img
+          ref={imgRef}
+          src={src}
+          alt={alt}
+          draggable={false}
+          className={[
+            classNames?.img ?? "",
+            styles.img,
+            mode === "fit" ? styles.imgFit : styles.imgActual,
+          ]
+            .filter(Boolean)
+            .join(" ")}
+        />
+      </div>
+
+      <div className={styles.toolbar} role="toolbar" aria-label="图片缩放工具栏">
+        <span
+          className={classNames?.meta ? `${classNames.meta} ${styles.meta}` : styles.meta}
+          title={meta}
+        >
+          {meta}
+        </span>
+        <span className={styles.divider} aria-hidden="true" />
+        <Button
+          size="xs"
+          aria-label="缩小图片"
+          disabled={scale <= MIN_IMAGE_ZOOM}
+          onClick={() => applyZoom(scale - ZOOM_STEP, mode)}
+        >
+          −
+        </Button>
+        <Button
+          size="xs"
+          className={styles.ratio}
+          title="双击或点击切换适应窗口 / 实际尺寸"
+          onClick={toggleFitActual}
+        >
+          {zoomPercent}%
+        </Button>
+        <Button
+          size="xs"
+          aria-label="放大图片"
+          disabled={scale >= MAX_IMAGE_ZOOM}
+          onClick={() => applyZoom(scale + ZOOM_STEP, mode)}
+        >
+          +
+        </Button>
+        <Button size="xs" variant={mode === "fit" ? "primary" : "ghost"} onClick={resetFit}>
+          适应
+        </Button>
+        <Button
+          size="xs"
+          variant={mode === "actual" && scale === 1 ? "primary" : "ghost"}
+          onClick={setActual}
+        >
+          100%
+        </Button>
+        {onOpenLightbox ? (
+          <IconButton
+            size="sm"
+            className={classNames?.lightboxBtn}
+            title="全屏查看图片"
+            onClick={onOpenLightbox}
+          >
+            <Icon name="maximize" size={13} />
+          </IconButton>
+        ) : null}
+      </div>
+    </div>
+  );
+}

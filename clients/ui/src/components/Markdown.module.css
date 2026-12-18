@@ -428,3 +428,20 @@
     opacity: 0.55;
   }
 }
+
+/* 渲染态原地搜索高亮（标准 CSS Custom Highlight API + 旧内核元素级安全回落）。 */
+::highlight(mesh-search) {
+  background-color: var(--color-warn-soft);
+  color: var(--color-text);
+}
+
+::highlight(mesh-search-active) {
+  background-color: var(--color-warn);
+  color: var(--color-on-accent);
+}
+
+.md [data-md-search-active="true"] {
+  outline: 1px solid var(--color-warn-ring);
+  background: var(--color-warn-soft);
+  border-radius: var(--radius-xs);
+}
