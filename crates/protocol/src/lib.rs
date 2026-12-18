@@ -32,7 +32,8 @@ pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 pub use workspace::{
     BgTaskInfo, BgTaskKind, BgTaskStatus, CdpTargetInfo, FileChunk, FileContent, FileEntry,
     FileSearchMatch, GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile,
-    SessionProcessEntry, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
+    SessionProcessEntry, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebControlHolder,
+    WebControlState, WebDialogKind, WebFileChooserMode, WebPointerAction, WebSelectOption,
 };
 
 #[cfg(test)]
@@ -50,7 +51,8 @@ mod ts_export {
         ProviderKind, ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage,
         QuotaBucket, Reply, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo,
         SessionStats, SessionStatus, StreamChannel, TurnInference, TurnKind, TurnUsage,
-        WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
+        WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebControlHolder, WebControlState,
+        WebDialogKind, WebFileChooserMode, WebPointerAction, WebSelectOption,
     };
 
     #[test]
@@ -119,6 +121,12 @@ mod ts_export {
             CdpTargetInfo::export_all_to(&out_dir),
             WebCdpInputEvent::export_all_to(&out_dir),
             WebCdpNavAction::export_all_to(&out_dir),
+            WebControlHolder::export_all_to(&out_dir),
+            WebControlState::export_all_to(&out_dir),
+            WebPointerAction::export_all_to(&out_dir),
+            WebDialogKind::export_all_to(&out_dir),
+            WebSelectOption::export_all_to(&out_dir),
+            WebFileChooserMode::export_all_to(&out_dir),
         ];
 
         for result in results {

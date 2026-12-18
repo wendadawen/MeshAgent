@@ -20,7 +20,11 @@ import {
 } from "../../state/workspace";
 import { WebAddressForm } from "./WebAddressForm";
 import { WebKeyboardBar } from "./WebKeyboardBar";
+import { WebNativeCard } from "./WebNativeCard";
+import { WebControlBanner, WebOverlayDialogs } from "./WebOverlayDialogs";
+import type { AiCursorPulse } from "./webFrameDecoder";
 import { WebStage } from "./WebStage";
+import { useWebOverlays } from "./useWebOverlays";
 import {
   clearTimerList,
   computeWebViewport,
@@ -66,11 +70,21 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const frameSinkRef = useRef<StageFrameSink | null>(null);
+  const agentPointerSinkRef = useRef<((pulse: AiCursorPulse) => void) | null>(null);
   const frameSizeRef = useRef({ width: 1280, height: 800 });
   const urlEditingRef = useRef(false);
   const attachedTabRef = useRef<string | null>(null);
   const pendingNavRef = useRef<{ targetId: string; url: string } | null>(null);
   const metaRef = useRef<WebAttachMeta>(emptyAttachMeta());
+  const overlays = useWebOverlays({
+    sessionId: session.id,
+    rootOwnerId,
+    connected,
+    hubId,
+    attachedTabRef,
+    targetId: target?.id ?? null,
+    agentPointerSinkRef,
+  });
   const lifeRef = useRef({
     scopeSeq: 0,
     attachSeq: 0,
@@ -261,6 +275,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
       const scope = captureScope();
       if (!scope || scope.hubId !== hubId) return;
       const event = env.event;
+      if (overlays.handleOverlayEvent(env)) return;
       if (
         event.type === "web_targets_changed" &&
         (!event.owner_id || event.owner_id === rootOwnerId)
@@ -305,6 +320,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
         src: dataUrlForFrame(event.image_base64),
         width: nextWidth,
         height: nextHeight,
+        ...(event.frame_id !== undefined ? { frameId: event.frame_id } : {}),
       });
       if (event.target_url && event.target_url !== "about:blank") {
         if (!urlEditingRef.current) setUrlInput(event.target_url);
@@ -323,6 +339,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     captureScope,
     connectTarget,
     refreshTargets,
+    overlays.handleOverlayEvent,
   ]);
 
   // 会话、Hub、连接态或选定页面变化时清理旧画面与连接；桌面同机真窗口模式下跳过内嵌推流，避免挤压真实 Chrome 视口。
@@ -424,18 +441,14 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     if (!scope || !target) return;
     navBusyRef.current = true;
     try {
-      if (nativeMode) {
-        await openNativeWindow(action);
-        return;
-      }
+      if (nativeMode) return void (await openNativeWindow(action));
       const id =
         attachedTabRef.current ??
         (metaRef.current.pendingTabId ? null : await connectTarget(target));
       if (!id || !scope.isCurrent() || attachedTabRef.current !== id) return;
       await navigateCdp(id, action);
-      if (scope.isCurrent()) {
+      if (scope.isCurrent())
         scheduleScopedTimer(lifeRef.current.timers, scope, () => void refreshTargets(), 600);
-      }
     } catch (err) {
       if (scope.isCurrent()) reportError(err);
     } finally {
@@ -496,6 +509,14 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
             <Icon name="external" size={14} />
           </IconButton>
         ) : null}
+        <Button
+          size="sm"
+          variant={overlays.controlHolder === "human" ? "primary" : "ghost"}
+          disabled={!connected || !target}
+          onClick={() => void overlays.toggleControl()}
+        >
+          {overlays.controlHolder === "human" ? "交还 AI" : "我来接管"}
+        </Button>
         {hasHardwareKeyboard ? null : (
           <IconButton
             title="输入键盘"
@@ -508,50 +529,42 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
         )}
       </div>
 
+      <WebControlBanner
+        visible={connected}
+        holder={overlays.controlHolder}
+        onRelease={() => void overlays.toggleControl()}
+      />
+
       <div className={styles.stageShell}>
         {nativeMode && target ? (
-          <div className={styles.nativeCard}>
-            <div className={styles.nativeIcon}>
-              <Icon name="globe" size={22} />
-            </div>
-            <div className={styles.nativeTitle}>{tab.title}</div>
-            <div className={styles.nativeUrl}>
-              {isBlankBrowserUrl(target.url)
-                ? "在上方地址栏输入网址，或直接切到 Chrome 窗口浏览"
-                : target.url}
-            </div>
-            <div className={styles.nativeHint}>
-              正在本机专属 Chrome 窗口中以原生画质运行，登录状态与 AI 实时共享。
-            </div>
-            <div className={styles.nativeActions}>
-              <Button size="sm" variant="primary" onClick={() => void openNativeWindow()}>
-                <Icon name="external" size={13} />
-                切到 Chrome 窗口
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => setEmbedPreview(true)}>
-                <Icon name="eye" size={13} />
-                在面板内预览
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => void closeWebBrowser().catch(reportError)}
-              >
-                <Icon name="power" size={13} />
-                退出浏览器
-              </Button>
-            </div>
-          </div>
+          <WebNativeCard
+            title={tab.title}
+            url={target.url}
+            onFocusWindow={() => void openNativeWindow()}
+            onEmbedPreview={() => setEmbedPreview(true)}
+            onCloseBrowser={() => void closeWebBrowser().catch(reportError)}
+          />
         ) : (
           <>
             <WebStage
               stageRef={stageRef}
               attachedTabRef={attachedTabRef}
+              agentPointerSinkRef={agentPointerSinkRef}
               onFirstPaint={markFrameReceived}
               onFrameDecoded={markFrameReceived}
               frameSinkRef={frameSinkRef}
               scopeKey={stageScopeKey}
               emptyText={emptyText}
+            />
+            <WebOverlayDialogs
+              dialog={overlays.dialog}
+              selectMenu={overlays.selectMenu}
+              fileChooser={overlays.fileChooser}
+              onRespondDialog={overlays.respondDialog}
+              onSubmitSelect={overlays.submitSelect}
+              onCloseSelect={overlays.closeSelect}
+              onSubmitFiles={overlays.submitFiles}
+              onCancelFiles={overlays.cancelFiles}
             />
             {connected && error ? (
               <div className={`${styles.errorWrap} ${styles.stageError}`} role="alert">

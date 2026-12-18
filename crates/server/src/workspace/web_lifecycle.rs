@@ -45,14 +45,6 @@ fn empty_browser_info() -> WebBrowserInfo {
     }
 }
 
-fn is_blank_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    trimmed.is_empty()
-        || trimmed == "about:blank"
-        || trimmed.starts_with("chrome://newtab")
-        || trimmed.starts_with("edge://newtab")
-}
-
 impl WebPreviewManager {
     /// 只读查询托管浏览器当前状态与全部存活页面；浏览器未运行时直接返回空清单，绝不触发冷启动。
     pub async fn browser_status(&self) -> WebBrowserInfo {
@@ -144,20 +136,49 @@ impl WebPreviewManager {
         port: u16,
         url: Option<&str>,
     ) -> Result<CdpTargetInfo, WorkspaceError> {
+        self.cdp_new_tab_for_session(port, url, "").await
+    }
+
+    /// 为指定会话打开或复用标签页，并在超出单会话/全局标签配额时自动回收最久未用的空闲非当前标签。
+    pub async fn cdp_new_tab_for_session(
+        &self,
+        port: u16,
+        url: Option<&str>,
+        owner_session_id: &str,
+    ) -> Result<CdpTargetInfo, WorkspaceError> {
         self.touch_activity();
         self.zero_tab_since_ms.store(0, Ordering::Relaxed);
         let _guard = self.browser.lock().await;
         self.check_instance(port).await?;
-        // 仅当浏览器刚刚冷启动且当前唯一页面就是空白页、用户又点新建空白页时直接复用，避免出现两个空白标签。
-        if url.is_none()
-            && let Ok(live) = self.raw_cdp_targets(port).await
-            && live.len() == 1
-            && is_blank_url(&live[0].url)
-        {
-            self.notify_targets_changed(Some(live[0].id.clone()));
-            return Ok(live[0].clone());
+        let now = now_millis();
+        if let Ok(live) = self.raw_cdp_targets(port).await {
+            let active: HashSet<String> = self
+                .cdp_tabs
+                .lock()
+                .await
+                .values()
+                .map(|h| h.target_id.clone())
+                .collect();
+            let (reused, evict_ids) = self.quota.lock().await.cdp_new_tab_quota_prepare(
+                owner_session_id,
+                &live,
+                &active,
+                url.is_none(),
+                now,
+            );
+            if let Some(target) = reused {
+                self.notify_targets_changed(Some(target.id.clone()));
+                return Ok(target);
+            }
+            for eid in evict_ids {
+                let _ = cdp_close_tab(port, &eid).await;
+            }
         }
         let target = open_target(port, url).await?;
+        self.quota
+            .lock()
+            .await
+            .record_tab(&target.id, owner_session_id, now);
         self.zero_tab_since_ms.store(0, Ordering::Relaxed);
         self.notify_targets_changed(Some(target.id.clone()));
         Ok(target)

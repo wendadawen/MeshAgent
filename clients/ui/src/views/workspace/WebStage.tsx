@@ -12,8 +12,15 @@ import {
 import { isComposing } from "../../components/keys";
 import { reportError } from "../../state/errors";
 import { copyAsyncText } from "../../state/ui";
-import { extractCdpSelection, sendCdpInput } from "../../state/workspace";
+import { ackCdpFrame, extractCdpSelection, sendCdpInput } from "../../state/workspace";
 import type { WebCdpInputEvent } from "../../protocol";
+import {
+  type AiCursorPulse,
+  type DecodedStageImage,
+  decodeStageFrame,
+  disposeStageImage,
+  paintAiCursorPulse,
+} from "./webFrameDecoder";
 import { bindStageGestures } from "./webStageGestures";
 import {
   clearStageCanvas,
@@ -34,6 +41,7 @@ interface WebStageProps {
   stageRef: RefObject<HTMLDivElement | null>;
   attachedTabRef: RefObject<string | null>;
   frameSinkRef: RefObject<StageFrameSink | null>;
+  agentPointerSinkRef?: RefObject<((pulse: AiCursorPulse) => void) | null>;
   onFirstPaint?: () => void;
   onFrameDecoded?: () => void;
   scopeKey?: string;
@@ -56,6 +64,7 @@ export function WebStage(props: WebStageProps) {
     stageRef,
     attachedTabRef,
     frameSinkRef,
+    agentPointerSinkRef,
     onFirstPaint,
     onFrameDecoded,
     scopeKey = "",
@@ -69,9 +78,9 @@ export function WebStage(props: WebStageProps) {
   const imeInputRef = useRef<HTMLInputElement | null>(null);
   const imeComposingRef = useRef(false);
   const lastImePosRef = useRef<{ x: number; y: number } | null>(null);
-  const latestImgRef = useRef<{ img: HTMLImageElement; width: number; height: number } | null>(
-    null,
-  );
+  const latestImgRef = useRef<DecodedStageImage | null>(null);
+  const cursorPulseRef = useRef<AiCursorPulse | null>(null);
+  const cursorRafRef = useRef<number | null>(null);
   const scopeSeqRef = useRef(0);
   const decodingRef = useRef(false);
   const pendingFrameRef = useRef<StageFrame | null>(null);
@@ -109,13 +118,24 @@ export function WebStage(props: WebStageProps) {
         canvas.style.setProperty("--frame-w", String(w));
         canvas.style.setProperty("--frame-h", String(h));
       }
-      const zoom = paintStageCanvas(canvas, frame.img, zoomRef.current, {
+      const zoom = paintStageCanvas(canvas, frame.source, zoomRef.current, {
         interactive,
         cachedSize: canvasSizeRef.current,
       });
       if (!zoom) return;
       frameSizeRef.current = { width: frame.width, height: frame.height };
       zoomRef.current = zoom;
+      if (cursorPulseRef.current) {
+        const rect = canvasSizeRef.current ?? canvas.getBoundingClientRect();
+        const active = paintAiCursorPulse(
+          canvas,
+          cursorPulseRef.current,
+          rect,
+          frameSizeRef.current,
+          performance.now(),
+        );
+        if (!active) cursorPulseRef.current = null;
+      }
       if (!paintedRef.current) {
         paintedRef.current = true;
         setPhase("ready");
@@ -159,7 +179,13 @@ export function WebStage(props: WebStageProps) {
     setPhase("empty");
     decodingRef.current = false;
     pendingFrameRef.current = null;
+    disposeStageImage(latestImgRef.current);
     latestImgRef.current = null;
+    cursorPulseRef.current = null;
+    if (cursorRafRef.current !== null) {
+      window.cancelAnimationFrame(cursorRafRef.current);
+      cursorRafRef.current = null;
+    }
     activeDragRef.current = null;
     inputQueue.clear();
     lastClickRef.current = null;
@@ -190,13 +216,19 @@ export function WebStage(props: WebStageProps) {
       scopeSeqRef.current += 1;
       decodingRef.current = false;
       pendingFrameRef.current = null;
+      disposeStageImage(latestImgRef.current);
       latestImgRef.current = null;
+      cursorPulseRef.current = null;
+      if (cursorRafRef.current !== null) {
+        window.cancelAnimationFrame(cursorRafRef.current);
+        cursorRafRef.current = null;
+      }
       activeDragRef.current = null;
       inputQueue.clear();
     };
   }, [scopeKey, resetInteractionState, inputQueue]);
 
-  // 单槽背压合并解码：同一时刻最多 1 个在途 decode，新到帧覆写待解码槽，解码完成立即上屏再继续消费最新帧。
+  // 单槽背压离屏解码（createImageBitmap 优先 + 及时 close 释放位图内存；不支持时平滑回落 Image）。
   const pumpDecode = useCallback(() => {
     if (decodingRef.current) return;
     const next = pendingFrameRef.current;
@@ -204,34 +236,50 @@ export function WebStage(props: WebStageProps) {
     pendingFrameRef.current = null;
     decodingRef.current = true;
     const myScope = scopeSeqRef.current;
-    const img = new Image();
-    img.decoding = "async";
-    let settled = false;
-    const finish = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
-      if (scopeSeqRef.current !== myScope) return;
+    void decodeStageFrame(next).then((decoded) => {
+      if (scopeSeqRef.current !== myScope) {
+        disposeStageImage(decoded);
+        return;
+      }
       decodingRef.current = false;
-      if (ok) {
-        latestImgRef.current = { img, width: next.width, height: next.height };
+      if (decoded) {
+        disposeStageImage(latestImgRef.current);
+        latestImgRef.current = decoded;
         onFrameDecoded?.();
+        const tabId = attachedTabRef.current;
+        if (tabId && next.frameId !== undefined) {
+          void ackCdpFrame(tabId, next.frameId).catch(() => undefined);
+        }
         if (canvasRef.current) drawFrame();
         else setPhase("decoded");
       }
       if (pendingFrameRef.current) pumpDecode();
+    });
+  }, [attachedTabRef, drawFrame, onFrameDecoded]);
+
+  useEffect(() => {
+    if (!agentPointerSinkRef) return;
+    const tick = () => {
+      cursorRafRef.current = null;
+      drawFrame();
+      if (cursorPulseRef.current) {
+        cursorRafRef.current = window.requestAnimationFrame(tick);
+      }
     };
-    if (typeof img.decode === "function") {
-      img.src = next.src;
-      void img.decode().then(
-        () => finish(true),
-        () => finish(img.complete && img.naturalWidth > 0),
-      );
-    } else {
-      img.onload = () => finish(true);
-      img.onerror = () => finish(false);
-      img.src = next.src;
-    }
-  }, [drawFrame, onFrameDecoded]);
+    agentPointerSinkRef.current = (pulse) => {
+      cursorPulseRef.current = pulse;
+      if (cursorRafRef.current === null && canvasRef.current) {
+        cursorRafRef.current = window.requestAnimationFrame(tick);
+      }
+    };
+    return () => {
+      agentPointerSinkRef.current = null;
+      if (cursorRafRef.current !== null) {
+        window.cancelAnimationFrame(cursorRafRef.current);
+        cursorRafRef.current = null;
+      }
+    };
+  }, [agentPointerSinkRef, drawFrame]);
 
   useEffect(() => {
     frameSinkRef.current = (frame) => {

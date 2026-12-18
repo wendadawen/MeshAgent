@@ -13,6 +13,7 @@ export interface StageFrame {
   src: string;
   width: number;
   height: number;
+  frameId?: number;
 }
 
 export type StageFrameSink = (frame: StageFrame | null) => void;
@@ -295,7 +296,7 @@ export function clearStageCanvas(canvas: HTMLCanvasElement | null) {
 
 export function paintStageCanvas(
   canvas: HTMLCanvasElement,
-  img: HTMLImageElement,
+  img: CanvasImageSource,
   zoom: StageZoomState,
   opts?: { interactive?: boolean; cachedSize?: { width: number; height: number } | null },
 ): StageZoomState | null {

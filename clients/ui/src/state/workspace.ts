@@ -17,6 +17,8 @@ import type {
   WebCdpInputEvent,
   WebCdpNavAction,
 } from "../protocol";
+import type { WebControlHolder } from "../protocol/generated/WebControlHolder";
+import type { WebControlState } from "../protocol/generated/WebControlState";
 import { invoke } from "./connection";
 import { expectReply } from "./rpc";
 export { onWorkspaceEvent } from "./workspaceEvents";
@@ -232,6 +234,53 @@ export const navigateCdp = (tabId: string, action: WebCdpNavAction) =>
 export async function extractCdpSelection(tabId: string): Promise<string> {
   return (await call({ type: "web_cdp_extract_selection", tab_id: tabId }, "web_cdp_text")).text;
 }
+
+export async function getWebControl(sessionId: string): Promise<WebControlState> {
+  const { type: _, ...state } = await call(
+    { type: "web_control_get", session_id: sessionId },
+    "web_control",
+  );
+  return state;
+}
+
+export async function setWebControl(
+  sessionId: string,
+  holder: WebControlHolder,
+): Promise<WebControlState> {
+  const { type: _, ...state } = await call(
+    { type: "web_control_set", session_id: sessionId, holder },
+    "web_control",
+  );
+  return state;
+}
+
+export const ackCdpFrame = (tabId: string, frameId: number) =>
+  callOk({ type: "web_cdp_frame_ack", tab_id: tabId, frame_id: frameId });
+
+export const handleCdpDialog = (tabId: string, accept: boolean, promptText?: string) =>
+  callOk({
+    type: "web_cdp_handle_dialog",
+    tab_id: tabId,
+    accept,
+    ...(promptText !== undefined ? { prompt_text: promptText } : {}),
+  });
+
+export const selectCdpOption = (tabId: string, selectorId: string, indices: number[]) =>
+  callOk({ type: "web_cdp_select_option", tab_id: tabId, selector_id: selectorId, indices });
+
+export const setCdpFileInput = (
+  tabId: string,
+  sessionId: string,
+  backendNodeId: number,
+  paths: string[],
+) =>
+  callOk({
+    type: "web_cdp_set_file_input",
+    tab_id: tabId,
+    session_id: sessionId,
+    backend_node_id: backendNodeId,
+    paths,
+  });
 
 export async function readServerLog(
   tailLines = 400,

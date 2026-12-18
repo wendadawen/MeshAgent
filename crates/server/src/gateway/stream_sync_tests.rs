@@ -121,6 +121,7 @@ async fn ephemeral_forwarder_and_lagged_control_channel_recover_owned_failures()
             image_base64: "s".into(),
             width: 800,
             height: 600,
+            frame_id: None,
         },
     );
     assert!(control_events(&frames, Ok(screen)).is_empty());
@@ -178,6 +179,7 @@ async fn writer_drains_reliable_data_before_taking_only_the_latest_preview() {
                 image_base64: n.to_string(),
                 width: 800,
                 height: 600,
+                frame_id: None,
             },
         )
     };

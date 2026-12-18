@@ -160,6 +160,11 @@ pub(super) fn event_type_name(event: &Event) -> Option<&'static str> {
         Event::ContextUpdated { .. } => "context_updated",
         Event::TurnFinished { .. } => "turn_finished",
         Event::WebScreencastFrame { .. }
+        | Event::WebControlChanged { .. }
+        | Event::WebAgentPointer { .. }
+        | Event::WebDialogOpening { .. }
+        | Event::WebSelectMenu { .. }
+        | Event::WebFileChooser { .. }
         | Event::WebPreviewFailed { .. }
         | Event::WebTargetsChanged { .. }
         | Event::BgTasksChanged => return None,

@@ -1,0 +1,322 @@
+// Phase 5-D1 网页实况升级单测：人机控制锁切换、弹窗/<select>/文件选择代理、离屏解码回落与 AI 光标波纹。
+
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createMockBridge } from "../src/bridge/mock";
+import type { CdpTargetInfo, Command } from "../src/protocol";
+import { startConnection } from "../src/state/connection";
+import { useMesh } from "../src/state/store";
+import type { Session } from "../src/state/types";
+import { syncWebTabs } from "../src/state/ui";
+import { emitWorkspaceEvent } from "../src/state/workspaceEvents";
+import {
+  AI_CURSOR_DURATION_MS,
+  decodeStageFrame,
+  disposeStageImage,
+  paintAiCursorPulse,
+} from "../src/views/workspace/webFrameDecoder";
+import { WebTab } from "../src/views/workspace/WebTab";
+import * as viewport from "../src/views/workspace/webViewport";
+
+function makeTarget(id: string, title: string, url: string): CdpTargetInfo {
+  return { id, title, url, ws_url: `ws://127.0.0.1:9222/devtools/page/${id}` };
+}
+
+function BoundWebTab(props: { session: Session }) {
+  const tabs = useMesh((s) => s.panels[props.session.id]?.tabs);
+  const activeId = useMesh((s) => s.panels[props.session.id]?.tab);
+  const tab = tabs?.find((t) => t.id === activeId) ?? tabs?.[0];
+  return tab ? <WebTab session={props.session} tab={tab} /> : null;
+}
+
+describe("Phase 5-D1 网页实况控制锁、无头代理浮层、离屏解码与 AI 光标", () => {
+  let stopConnection: (() => void) | null = null;
+  let bridge: ReturnType<typeof createMockBridge>;
+  let session: Session;
+  let cmds: Command[] = [];
+  let attachedTabId = "";
+
+  beforeEach(async () => {
+    cmds = [];
+    attachedTabId = "";
+    vi.stubGlobal(
+      "Image",
+      class {
+        complete = true;
+        naturalWidth = 10;
+        decode() {
+          return Promise.resolve();
+        }
+      },
+    );
+    vi.spyOn(viewport, "paintStageCanvas").mockImplementation((_canvas, _img, zoom) => zoom);
+    vi.spyOn(viewport, "clearStageCanvas").mockImplementation(() => undefined);
+    useMesh.setState({ panels: {}, mode: "chat", toasts: [] });
+    bridge = createMockBridge();
+    const rawInvoke = bridge.invoke.bind(bridge);
+    vi.spyOn(bridge, "invoke").mockImplementation(async (hubId, command) => {
+      cmds.push(command);
+      if (command.type === "web_cdp_attach") attachedTabId = command.tab_id;
+      return rawInvoke(hubId, command);
+    });
+    stopConnection = startConnection(bridge);
+    await waitFor(() => {
+      expect(useMesh.getState().connection.state).toBe("connected");
+      expect(useMesh.getState().sessions.length).toBeGreaterThan(0);
+    });
+    session = useMesh.getState().sessions[0]!;
+  });
+
+  afterEach(() => {
+    cleanup();
+    stopConnection?.();
+    stopConnection = null;
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("显式切换「我来接管 / 交还 AI」并显示状态横幅", async () => {
+    const target = makeTarget("page-lock", "控制锁测试页", "https://example.com");
+    syncWebTabs(session.id, 9222, [target], target.id);
+    const view = render(<BoundWebTab session={session} />);
+    await waitFor(() => expect(attachedTabId).not.toBe(""));
+
+    const takeBtn = await view.findByRole("button", { name: "我来接管" });
+    fireEvent.click(takeBtn);
+
+    await waitFor(() => {
+      expect(cmds).toContainEqual({
+        type: "web_control_set",
+        session_id: session.id,
+        holder: "human",
+      });
+    });
+    expect((await view.findByRole("status")).textContent).toContain("AI 写操作已暂停");
+
+    fireEvent.click(await view.findByRole("button", { name: "交还 AI" }));
+    await waitFor(() => {
+      expect(cmds).toContainEqual({
+        type: "web_control_set",
+        session_id: session.id,
+        holder: "ai",
+      });
+    });
+  });
+
+  it("代理无头 JS prompt/confirm 弹窗并回传结果", async () => {
+    const target = makeTarget("page-dlg", "弹窗页", "https://example.com");
+    syncWebTabs(session.id, 9222, [target], target.id);
+    const view = render(<BoundWebTab session={session} />);
+    await waitFor(() => expect(attachedTabId).not.toBe(""));
+
+    act(() => {
+      emitWorkspaceEvent({
+        seq: 0,
+        ts: Date.now(),
+        session_id: session.id,
+        event: {
+          type: "web_dialog_opening",
+          tab_id: attachedTabId,
+          dialog_type: "prompt",
+          message: "请输入新标题",
+          default_prompt: "旧标题",
+          url: target.url,
+        },
+      });
+    });
+
+    const input = await view.findByLabelText("弹窗输入内容");
+    fireEvent.change(input, { target: { value: "新标题" } });
+    fireEvent.click(view.getByRole("button", { name: "确定" }));
+    await waitFor(() => {
+      expect(cmds).toContainEqual({
+        type: "web_cdp_handle_dialog",
+        tab_id: attachedTabId,
+        accept: true,
+        prompt_text: "新标题",
+      });
+    });
+
+    act(() => {
+      emitWorkspaceEvent({
+        seq: 0,
+        ts: Date.now(),
+        session_id: session.id,
+        event: {
+          type: "web_dialog_opening",
+          tab_id: attachedTabId,
+          dialog_type: "confirm",
+          message: "确认删除？",
+          url: target.url,
+        },
+      });
+    });
+    fireEvent.click(await view.findByRole("button", { name: "取消" }));
+    await waitFor(() => {
+      expect(cmds).toContainEqual({
+        type: "web_cdp_handle_dialog",
+        tab_id: attachedTabId,
+        accept: false,
+      });
+    });
+  });
+
+  it("代理无头 <select> 下拉选择与文件选择器回填", async () => {
+    const target = makeTarget("page-sel", "表单页", "https://example.com");
+    syncWebTabs(session.id, 9222, [target], target.id);
+    const view = render(<BoundWebTab session={session} />);
+    await waitFor(() => expect(attachedTabId).not.toBe(""));
+
+    act(() => {
+      emitWorkspaceEvent({
+        seq: 0,
+        ts: Date.now(),
+        session_id: session.id,
+        event: {
+          type: "web_select_menu",
+          tab_id: attachedTabId,
+          selector_id: "mesh-sel-9",
+          x: 100,
+          y: 200,
+          multiple: false,
+          options: [
+            { label: "北京", value: "bj", index: 0, selected: true, disabled: false },
+            { label: "上海", value: "sh", index: 1, selected: false, disabled: false },
+          ],
+        },
+      });
+    });
+    fireEvent.click(await view.findByRole("option", { name: "上海" }));
+    await waitFor(() => {
+      expect(cmds).toContainEqual({
+        type: "web_cdp_select_option",
+        tab_id: attachedTabId,
+        selector_id: "mesh-sel-9",
+        indices: [1],
+      });
+    });
+
+    act(() => {
+      emitWorkspaceEvent({
+        seq: 0,
+        ts: Date.now(),
+        session_id: session.id,
+        event: {
+          type: "web_file_chooser",
+          tab_id: attachedTabId,
+          backend_node_id: 77,
+          mode: "single",
+          accept: [".png"],
+        },
+      });
+    });
+    fireEvent.change(await view.findByLabelText("上传文件路径"), {
+      target: { value: "docs/demo.png" },
+    });
+    fireEvent.click(view.getByRole("button", { name: "提交文件" }));
+    await waitFor(() => {
+      expect(cmds).toContainEqual({
+        type: "web_cdp_set_file_input",
+        tab_id: attachedTabId,
+        session_id: session.id,
+        backend_node_id: 77,
+        paths: ["docs/demo.png"],
+      });
+    });
+  });
+
+  it("解码帧携带 frame_id 时自动回传 web_cdp_frame_ack 并支持 createImageBitmap / Image 回落", async () => {
+    const closeSpy = vi.fn();
+    const createBitmapSpy = vi.fn().mockResolvedValue({ close: closeSpy });
+    vi.stubGlobal("createImageBitmap", createBitmapSpy);
+
+    const decoded = await decodeStageFrame({
+      src: "data:image/png;base64,iVBORw0KGgo=",
+      width: 800,
+      height: 600,
+      frameId: 11,
+    });
+    expect(createBitmapSpy).toHaveBeenCalledTimes(1);
+    expect(decoded).not.toBeNull();
+    disposeStageImage(decoded);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    // 移除 createImageBitmap 后应平滑回落 Image。
+    vi.stubGlobal("createImageBitmap", undefined);
+    const fallback = await decodeStageFrame({
+      src: "data:image/png;base64,iVBORw0KGgo=",
+      width: 640,
+      height: 480,
+    });
+    expect(fallback).not.toBeNull();
+
+    const target = makeTarget("page-ack", "帧确认页", "https://example.com");
+    syncWebTabs(session.id, 9222, [target], target.id);
+    render(<BoundWebTab session={session} />);
+    await waitFor(() => expect(attachedTabId).not.toBe(""));
+    act(() => {
+      emitWorkspaceEvent({
+        seq: 0,
+        ts: Date.now(),
+        session_id: session.id,
+        event: {
+          type: "web_screencast_frame",
+          tab_id: attachedTabId,
+          target_url: target.url,
+          title: "",
+          image_base64: "iVBORw0KGgo=",
+          width: 800,
+          height: 600,
+          frame_id: 19,
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(cmds).toContainEqual({
+        type: "web_cdp_frame_ack",
+        tab_id: attachedTabId,
+        frame_id: 19,
+      });
+    });
+  });
+
+  it("paintAiCursorPulse 仅在 160ms 窗口内绘制波纹并自动停用", () => {
+    const ctx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      arc: vi.fn(),
+      stroke: vi.fn(),
+      fill: vi.fn(),
+      globalAlpha: 1,
+      strokeStyle: "",
+      fillStyle: "",
+      lineWidth: 1,
+    };
+    const canvas = document.createElement("canvas");
+    vi.spyOn(canvas, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+    const pulse = { x: 200, y: 100, action: "click" as const, startedAt: 1000 };
+
+    expect(
+      paintAiCursorPulse(
+        canvas,
+        pulse,
+        { width: 400, height: 200 },
+        { width: 800, height: 400 },
+        1080,
+      ),
+    ).toBe(true);
+    expect(ctx.stroke).toHaveBeenCalledTimes(1);
+    expect(ctx.fill).toHaveBeenCalledTimes(1);
+
+    expect(
+      paintAiCursorPulse(
+        canvas,
+        pulse,
+        { width: 400, height: 200 },
+        { width: 800, height: 400 },
+        1000 + AI_CURSOR_DURATION_MS + 1,
+      ),
+    ).toBe(false);
+  });
+});

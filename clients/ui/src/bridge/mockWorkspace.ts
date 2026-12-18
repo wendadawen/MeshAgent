@@ -73,6 +73,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
   let browserRunning = false;
   let tabSeq = 1;
   let mockTabs: CdpTargetInfo[] = [];
+  const mockControl = new Map<string, "ai" | "human">();
 
   function listDir(rel: string): FileEntry[] {
     const prefix = rel ? `${rel}/` : "";
@@ -331,6 +332,31 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         return { type: "ok" };
       case "web_cdp_extract_selection":
         return { type: "web_cdp_text", text: "MeshAgent Preview" };
+      case "web_control_get":
+        return {
+          type: "web_control",
+          session_id: command.session_id,
+          holder: mockControl.get(command.session_id) ?? "ai",
+          updated_at: Date.now(),
+        };
+      case "web_control_set": {
+        mockControl.set(command.session_id, command.holder);
+        const state = {
+          session_id: command.session_id,
+          holder: command.holder,
+          updated_at: Date.now(),
+          ...(command.holder === "human"
+            ? { reason: "用户正在亲自操作网页，请等待交还控制权后再继续写操作" }
+            : {}),
+        };
+        deps.pushEphemeral(command.session_id, { type: "web_control_changed", state });
+        return { type: "web_control", ...state };
+      }
+      case "web_cdp_frame_ack":
+      case "web_cdp_handle_dialog":
+      case "web_cdp_select_option":
+      case "web_cdp_set_file_input":
+        return { type: "ok" };
       default:
         return null;
     }

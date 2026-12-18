@@ -24,6 +24,9 @@ use uuid::Uuid;
 use crate::workspace::loopback_mcp::arm_shutdown;
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web::WebPreviewManager;
+use crate::workspace::web_control::{
+    extract_agent_pointer, human_lock_error_response, is_cdp_write_method,
+};
 use crate::workspace::web_stream::send_ws_timed;
 
 #[path = "web_proxy_handshake.rs"]
@@ -190,8 +193,9 @@ async fn handle_http(proxy: Arc<WebCdpProxy>, mut stream: TcpStream, req: &str) 
 }
 
 async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
-    let mut target_path: Option<String> = None;
+    let mut target_info: Option<(String, String)> = None;
     let mut cfg = WebSocketConfig::default();
+    // tokio-tungstenite 默认不启用 permessage-deflate，避免对已压缩 JPEG/WebP 帧做无效二次压缩膨胀。
     cfg.max_message_size = Some(16 << 20);
     cfg.max_frame_size = Some(16 << 20);
     let accept = tokio_tungstenite::accept_hdr_async_with_config(
@@ -205,21 +209,22 @@ async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
             if !rest.starts_with("devtools/browser/") && !rest.starts_with("devtools/page/") {
                 return Err(ws_err(StatusCode::NOT_FOUND, "unsupported cdp path"));
             }
-            if proxy.resolve_token(token).is_none() {
+            let Some(owner_id) = proxy.resolve_token(token) else {
                 return Err(ws_err(StatusCode::FORBIDDEN, "forbidden"));
-            }
-            target_path = Some(rest.to_owned());
+            };
+            target_info = Some((owner_id, rest.to_owned()));
             Ok(resp)
         },
         Some(cfg),
     )
     .await;
-    let (Ok(client_ws), Some(rest)) = (accept, target_path) else {
+    let (Ok(client_ws), Some((owner_id, rest))) = (accept, target_info) else {
         return;
     };
     let Ok(info) = proxy.web.ensure_browser().await else {
         return;
     };
+    let page_target_id = rest.strip_prefix("devtools/page/").unwrap_or("").to_owned();
     let up_url = format!("ws://127.0.0.1:{}/{rest}", info.port);
     let Ok(Ok((up_ws, _))) = timeout(
         WRITE_TIMEOUT,
@@ -232,12 +237,36 @@ async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
 
     let (mut c_sink, mut c_rx) = client_ws.split();
     let (mut u_sink, mut u_rx) = up_ws.split();
+    let mut last_pointer_at: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
             msg = c_rx.next() => match msg {
                 Some(Ok(m)) => {
                     proxy.web.touch_activity();
                     let closing = matches!(m, Message::Close(_));
+                    if let Message::Text(ref txt) = m
+                        && let Ok(val) = serde_json::from_str::<Value>(txt)
+                        && let Some(method) = val.get("method").and_then(Value::as_str)
+                    {
+                        if proxy.web.is_human_locked(&owner_id) && is_cdp_write_method(method) {
+                            let err = human_lock_error_response(val.get("id"), val.get("sessionId"));
+                            if !send_ws_timed(&mut c_sink, Message::Text(err.to_string().into())).await {
+                                break;
+                            }
+                            continue;
+                        }
+                        if let Some(params) = val.get("params")
+                            && let Some((x, y, action)) = extract_agent_pointer(method, params)
+                        {
+                            let now = tokio::time::Instant::now();
+                            let throttle = matches!(action, mesh_protocol::WebPointerAction::Move)
+                                && last_pointer_at.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(80));
+                            if !throttle {
+                                last_pointer_at = Some(now);
+                                proxy.web.notify_agent_pointer(&owner_id, &page_target_id, x, y, action);
+                            }
+                        }
+                    }
                     if !send_ws_timed(&mut u_sink, m).await || closing {
                         break;
                     }

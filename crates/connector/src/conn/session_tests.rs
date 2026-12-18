@@ -90,6 +90,7 @@ fn abandoned_attach_releases_its_ticket_but_not_a_newer_attach() {
             image_base64: "frame".into(),
             width: 10,
             height: 10,
+            frame_id: None,
         },
     };
     let (old, old_rx) = oneshot::channel();

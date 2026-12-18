@@ -395,6 +395,7 @@ async fn frame_slots_overwrite_per_tab_and_drop_detached_generations() {
                     image_base64: data.into(),
                     width: 800,
                     height: 600,
+                    frame_id: None,
                 },
             },
         )

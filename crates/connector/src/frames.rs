@@ -150,6 +150,7 @@ mod tests {
                 image_base64: n.to_string(),
                 width: 100,
                 height: 100,
+                frame_id: None,
             },
         }
     }

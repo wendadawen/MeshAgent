@@ -4,40 +4,36 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
-use mesh_protocol::{Event, EventEnvelope, WebCdpInputEvent};
+use mesh_protocol::WebCdpInputEvent;
+#[cfg(test)]
+use mesh_protocol::{Event, EventEnvelope};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_cdp::{
-    CdpViewport, EXTRACT_SELECTION_EXPR, MAX_HI_RES_WEBP_B64_BYTES,
-    capture_screenshot_hi_res_params, capture_screenshot_jpeg_params, cdp_input_messages,
-    device_metrics_params, merge_input, screencast_params,
+    CdpViewport, MAX_HI_RES_WEBP_B64_BYTES, capture_screenshot_hi_res_params,
+    capture_screenshot_jpeg_params, cdp_input_messages, device_metrics_params, merge_input,
+    screencast_params_with_quality,
 };
+use crate::workspace::web_control::{AdaptiveFrameWindow, FrameDedup};
 use crate::workspace::web_window::history_target_entry;
 
+#[cfg(test)]
 const MAX_PENDING_EVALS: usize = 32;
+#[cfg(test)]
+const MIN_STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_CDP_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const SHOT_GRACE: Duration = Duration::from_millis(1500);
-/// 交互或页面变动静止后补发一帧高分 WebP 的防抖窗口（避开连续滚动/输入停顿，杜绝滚到一半触发截屏卡顿）。
 const HI_RES_REFINE_DELAY: Duration = Duration::from_millis(220);
-/// 持续动画/加载页上两次高分 WebP 补帧的最小间隔，兼顾清晰度与合成器负担。
 const MIN_ANIM_REFINE_INTERVAL: Duration = Duration::from_millis(650);
-/// 高分 WebP 刚落地后的短保护窗：屏蔽上一轮运动迟到的旧 screencast 帧，超时后真实页面变化立即放行不冻屏。
 const HI_RES_HOLD_WINDOW: Duration = Duration::from_millis(350);
-/// 运动态 screencast 最小推帧间隔（≤ 20 fps），防止 60fps 大图连发把 Tauri WebView IPC 队列打爆。
-const MIN_STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(50);
-/// 用户交互后的高速运动窗口：窗口内直接推轻量 screencast 保证跟手，高分 WebP 落地后锁定防迟到帧回糊。
 const ACTIVE_MOTION_WINDOW: Duration = Duration::from_millis(450);
-/// 节流 `Page.bringToFront` 的最小间隔，避免每次按键/滚动都触发额外的标签激活往返。
 const BRING_TO_FRONT_INTERVAL: Duration = Duration::from_secs(3);
-
-/// 首帧截屏无任何响应时的合成器卡死判定超时（超过即触发无界面 Chrome 自愈重启）。
 const FIRST_FRAME_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) enum CdpLoopExit {
@@ -60,35 +56,30 @@ pub(super) enum CdpControl {
     ExtractSelection {
         reply: oneshot::Sender<Result<String, WorkspaceError>>,
     },
+    FrameAck {
+        frame_id: u64,
+    },
+    HandleDialog {
+        accept: bool,
+        prompt_text: Option<String>,
+    },
+    SelectOption {
+        selector_id: String,
+        indices: Vec<u32>,
+    },
+    SetFileInput {
+        backend_node_id: u64,
+        paths: Vec<String>,
+    },
 }
 
+#[path = "web_stream_ext.rs"]
+mod ext;
 #[path = "web_frames.rs"]
 mod frames;
+pub(in crate::workspace) use ext::CdpLoopCtx;
+use ext::PendingShot;
 pub(crate) use frames::WebFrames;
-
-struct PendingShot {
-    id: u64,
-    sent_at: Instant,
-    hi_res: bool,
-    motion_seq: u64,
-    nav_seq: u64,
-}
-
-impl PendingShot {
-    fn is_current(&self, motion_seq: u64, nav_seq: u64) -> bool {
-        self.motion_seq == motion_seq && self.nav_seq == nav_seq
-    }
-
-    fn new(id: u64, motion_seq: u64, nav_seq: u64) -> Self {
-        Self {
-            id,
-            sent_at: Instant::now(),
-            hi_res: true,
-            motion_seq,
-            nav_seq,
-        }
-    }
-}
 
 pub(super) async fn send_ws_timed(
     sink: &mut (impl futures_util::Sink<Message> + Unpin),
@@ -100,46 +91,56 @@ pub(super) async fn send_ws_timed(
     )
 }
 
+#[cfg(test)]
 pub(super) async fn run_cdp_loop<S>(
     ws: tokio_tungstenite::WebSocketStream<S>,
-    mut ctrl_rx: mpsc::Receiver<CdpControl>,
+    ctrl_rx: mpsc::Receiver<CdpControl>,
     frames: Arc<WebFrames>,
     generation: u64,
     session_id: String,
     tab_id: String,
-    mut vp: CdpViewport,
+    viewport: CdpViewport,
 ) -> CdpLoopExit
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    run_cdp_loop_with_ctx(
+        ws,
+        ctrl_rx,
+        frames,
+        CdpLoopCtx {
+            generation,
+            session_id,
+            tab_id,
+            viewport,
+            ephemeral_tx: None,
+        },
+    )
+    .await
+}
+
+pub(super) async fn run_cdp_loop_with_ctx<S>(
+    ws: tokio_tungstenite::WebSocketStream<S>,
+    mut ctrl_rx: mpsc::Receiver<CdpControl>,
+    frames: Arc<WebFrames>,
+    ctx: CdpLoopCtx,
+) -> CdpLoopExit
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let generation = ctx.generation;
+    let session_id = ctx.session_id.clone();
+    let tab_id = ctx.tab_id.clone();
+    let mut vp = ctx.viewport;
+    let ephemeral_tx: Option<broadcast::Sender<mesh_protocol::EventEnvelope>> =
+        ctx.ephemeral_tx.clone();
     let (mut sink, mut stream) = ws.split();
     let mut next_id: u64 = 1;
-    let send_cmd = |id: u64, method: &str, params: Value| {
-        Message::Text(
-            json!({ "id": id, "method": method, "params": params })
-                .to_string()
-                .into(),
-        )
-    };
-
-    let emit = |data: String, url: &str, width, height| {
-        frames.publish(
-            generation,
-            EventEnvelope {
-                seq: 0,
-                ts: Utc::now().timestamp_millis(),
-                session_id: Some(session_id.clone()),
-                event: Event::WebScreencastFrame {
-                    tab_id: tab_id.clone(),
-                    target_url: url.to_owned(),
-                    title: String::new(),
-                    image_base64: data,
-                    width,
-                    height,
-                },
-            },
-        );
-    };
+    let send_cmd = ext::cdp_msg;
+    let mut frame_window = AdaptiveFrameWindow::default();
+    let mut dedup = FrameDedup::default();
+    let mut next_frame_id: u64 = 1;
+    let mut pending_selects: HashMap<u64, ext::SelectProbeEntry> = HashMap::new();
     let mut nav_seq = 0_u64;
     let mut pending_shot = Some(PendingShot::new(next_id + 5, 0, nav_seq));
     let mut peeked_ctrl: Option<CdpControl> = None;
@@ -162,7 +163,6 @@ where
     let mut refine_deadline: Option<Instant> = None;
     let init_msgs = [
         send_cmd(next_id, "Page.enable", json!({})),
-        // 拦截原生拖放，彻底杜绝模拟拖动触发 macOS CoreDrag/keyThief 锁死整台宿主机键鼠。
         send_cmd(
             next_id + 1,
             "Input.setInterceptDrags",
@@ -174,7 +174,11 @@ where
             "Emulation.setDeviceMetricsOverride",
             device_metrics_params(vp),
         ),
-        send_cmd(next_id + 4, "Page.startScreencast", screencast_params(vp)),
+        send_cmd(
+            next_id + 4,
+            "Page.startScreencast",
+            screencast_params_with_quality(vp, frame_window.target_jpeg_quality()),
+        ),
         send_cmd(
             next_id + 5,
             "Page.captureScreenshot",
@@ -182,7 +186,15 @@ where
         ),
     ];
     next_id += 6;
-    for msg in init_msgs {
+    let extra_msgs = if ephemeral_tx.is_some() {
+        Some(ext::extra_init_msgs(&mut next_id))
+    } else {
+        None
+    };
+    for msg in init_msgs
+        .into_iter()
+        .chain(extra_msgs.into_iter().flatten())
+    {
         if ctrl_rx.is_closed() {
             return CdpLoopExit::Normal;
         }
@@ -244,12 +256,24 @@ where
                 if ctrl_rx.is_closed() { break; }
                 match ctrl {
                     None => break,
-                    Some(CdpControl::Resize(next_vp)) => {
+                    Some(other_ctrl) => match ext::translate_ext_control(other_ctrl, &mut next_id, &mut frame_window, Instant::now()) {
+                        Ok(Some((msg, restart_quality))) => {
+                            if !send_ws_timed(&mut sink, msg).await { return CdpLoopExit::Disconnected; }
+                            if let Some(q) = restart_quality {
+                                let start = send_cmd(next_id, "Page.startScreencast", screencast_params_with_quality(vp, q));
+                                next_id += 1;
+                                if !send_ws_timed(&mut sink, start).await { return CdpLoopExit::Disconnected; }
+                            }
+                            continue;
+                        }
+                        Ok(None) => continue,
+                        Err(CdpControl::Resize(next_vp)) => {
                         if next_vp == vp {
                             continue;
                         }
                         vp = next_vp;
                         frames.invalidate(generation);
+                        dedup.reset();
                         has_hi_res = false;
                         last_stream_emit_at = None;
                         motion_seq = motion_seq.saturating_add(1);
@@ -261,7 +285,7 @@ where
                         let resize_msgs = [
                             send_cmd(next_id, "Page.bringToFront", json!({})),
                             send_cmd(next_id + 1, "Emulation.setDeviceMetricsOverride", device_metrics_params(vp)),
-                            send_cmd(next_id + 2, "Page.startScreencast", screencast_params(vp)),
+                            send_cmd(next_id + 2, "Page.startScreencast", screencast_params_with_quality(vp, frame_window.target_jpeg_quality())),
                             send_cmd(shot_id, "Page.captureScreenshot", capture_screenshot_hi_res_params()),
                         ];
                         next_id += 4;
@@ -271,7 +295,7 @@ where
                             }
                         }
                     }
-                    Some(CdpControl::Input(mut ev)) => {
+                    Err(CdpControl::Input(mut ev)) => {
                         // 合并通道中已积压的相邻滚轮与指针移动，消除快滑时的输入排队延迟。
                         while let Ok(next) = ctrl_rx.try_recv() {
                             if let CdpControl::Input(input) = &next && merge_input(&mut ev, input) {
@@ -301,6 +325,9 @@ where
                                 return CdpLoopExit::Disconnected;
                             }
                         }
+                        let select_probe = ephemeral_tx.as_ref().and_then(|_| {
+                            ext::maybe_probe_select_on_click(&ev, &mut next_id, &mut pending_selects)
+                        });
                         for (method, params) in cdp_input_messages(ev) {
                             if ctrl_rx.is_closed() { break; }
                             let msg = send_cmd(next_id, method, params);
@@ -309,38 +336,24 @@ where
                                 return CdpLoopExit::Disconnected;
                             }
                         }
-                    }
-                    Some(CdpControl::ExtractSelection { reply }) => {
-                        pending_evals.retain(|_, sender| !sender.is_closed());
-                        if reply.is_closed() { continue; }
-                        if pending_evals.len() >= MAX_PENDING_EVALS {
-                            let _ = reply.send(Err(WorkspaceError::Io("提取页面文本请求过多".into())));
-                            continue;
-                        }
-                        let eval_id = next_id;
-                        next_id += 1;
-                        pending_evals.insert(eval_id, reply);
-                        let msg = send_cmd(
-                            eval_id,
-                            "Runtime.evaluate",
-                            json!({
-                                "expression": EXTRACT_SELECTION_EXPR,
-                                "returnByValue": true,
-                            }),
-                        );
-                        if !send_ws_timed(&mut sink, msg).await {
-                            if let Some(tx) = pending_evals.remove(&eval_id) {
-                                let _ = tx.send(Err(WorkspaceError::Io("CDP 连接已断开".into())));
-                            }
+                        if let Some(probe) = select_probe && !send_ws_timed(&mut sink, probe).await {
                             return CdpLoopExit::Disconnected;
                         }
                     }
-                    Some(CdpControl::Navigate(act)) => {
+                    Err(CdpControl::ExtractSelection { reply }) => {
+                        let eval_id = next_id;
+                        next_id += 1;
+                        if !ext::dispatch_extract_selection(eval_id, reply, &mut pending_evals, &mut sink).await {
+                            return CdpLoopExit::Disconnected;
+                        }
+                    }
+                    Err(CdpControl::Navigate(act)) => {
                         let now = Instant::now();
                         if last_frame_at.is_none() {
                             first_frame_deadline = now + FIRST_FRAME_STALL_TIMEOUT;
                         }
                         frames.invalidate(generation);
+                        dedup.reset();
                         has_hi_res = false;
                         last_stream_emit_at = None;
                         motion_seq = motion_seq.saturating_add(1);
@@ -350,28 +363,15 @@ where
                         refine_deadline = Some(now + HI_RES_REFINE_DELAY);
                         let front = send_cmd(next_id, "Page.bringToFront", json!({}));
                         next_id += 1;
-                        if !send_ws_timed(&mut sink, front).await {
-                            return CdpLoopExit::Disconnected;
-                        }
+                        if !send_ws_timed(&mut sink, front).await { return CdpLoopExit::Disconnected; }
                         if ctrl_rx.is_closed() { break; }
-                        let (method, params) = match act {
-                            CdpNav::Goto(url) => ("Page.navigate", json!({ "url": url })),
-                            CdpNav::Reload => ("Page.reload", json!({})),
-                            CdpNav::Back => {
-                                pending_history.insert(next_id, -1);
-                                ("Page.getNavigationHistory", json!({}))
-                            }
-                            CdpNav::Forward => {
-                                pending_history.insert(next_id, 1);
-                                ("Page.getNavigationHistory", json!({}))
-                            }
-                        };
+                        let (method, params) = ext::build_nav_command(act, next_id, &mut pending_history);
                         let msg = send_cmd(next_id, method, params);
                         next_id += 1;
-                        if !send_ws_timed(&mut sink, msg).await {
-                            return CdpLoopExit::Disconnected;
-                        }
+                        if !send_ws_timed(&mut sink, msg).await { return CdpLoopExit::Disconnected; }
                     }
+                    Err(_) => continue,
+                    },
                 }
             }
             frame = stream.next() => {
@@ -466,13 +466,21 @@ where
                             hi_res_at = Some(settled_at);
                             hi_res_motion_seq = motion_seq;
                             last_frame_at = Some(settled_at);
-                            emit(data, &cur_url, vp.width, vp.height);
+                            dedup.reset();
+                            let fid = ephemeral_tx.as_ref().map(|_| ext::register_stream_emit(&mut frame_window, &mut next_frame_id, settled_at));
+                            ext::publish_frame(&frames, &ctx, &mut dedup, ext::FramePayload { data, url: &cur_url, width: vp.width, height: vp.height, frame_id: fid });
                         } else {
                             refine_deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
                         }
                     } else {
                         refine_deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
                     }
+                    continue;
+                }
+                if let Some(ref tx) = ephemeral_tx
+                    && let Some(ev) = ext::handle_ext_cdp_message(&val, &tab_id, &mut pending_selects)
+                {
+                    ext::emit_overlay_event(tx, &session_id, ev);
                     continue;
                 }
                 let method = val.get("method").and_then(Value::as_str).unwrap_or("");
@@ -538,25 +546,22 @@ where
                         has_hi_res = false;
                     }
                     if last_stream_emit_at
-                        .is_some_and(|t| now.saturating_duration_since(t) < MIN_STREAM_FRAME_INTERVAL)
+                        .is_some_and(|t| now.saturating_duration_since(t) < frame_window.min_frame_interval())
                     {
+                        continue;
+                    }
+                    if ephemeral_tx.is_some() && !frame_window.can_send(now) {
                         continue;
                     }
                     if let Some(Value::String(data)) = params.get_mut("data").map(Value::take)
                         && data.len() <= MAX_CDP_FRAME_BYTES
                     {
-                        let width = params
-                            .pointer("/metadata/deviceWidth")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(vp.width as u64) as u32;
-                        let height = params
-                            .pointer("/metadata/deviceHeight")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(vp.height as u64) as u32;
+                        let (width, height) = ext::parse_screencast_dims(params, vp.width, vp.height);
                         last_frame_at = Some(now);
                         last_stream_emit_at = Some(now);
                         consecutive_shot_errors = 0;
-                        emit(data, &cur_url, width, height);
+                        let fid = ephemeral_tx.as_ref().map(|_| ext::register_stream_emit(&mut frame_window, &mut next_frame_id, now));
+                        ext::publish_frame(&frames, &ctx, &mut dedup, ext::FramePayload { data, url: &cur_url, width, height, frame_id: fid });
                     }
                 }
             }
@@ -566,20 +571,9 @@ where
         drop(peeked_ctrl);
         drop(ctrl_rx);
         drop(pending_evals);
-        let _ = send_ws_timed(
-            &mut sink,
-            send_cmd(next_id, "Page.stopScreencast", json!({})),
-        )
-        .await;
-        let _ = send_ws_timed(
-            &mut sink,
-            send_cmd(
-                next_id + 1,
-                "Emulation.clearDeviceMetricsOverride",
-                json!({}),
-            ),
-        )
-        .await;
+        for msg in ext::run_cdp_loop_shutdown_msgs(next_id) {
+            let _ = send_ws_timed(&mut sink, msg).await;
+        }
         return CdpLoopExit::Normal;
     }
     CdpLoopExit::Disconnected

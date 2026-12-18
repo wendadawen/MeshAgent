@@ -116,7 +116,7 @@ describe("P1-D3: WebStage 单槽背压合并防连续帧冻结", () => {
     vi.stubGlobal("Image", FakeImage);
     const painted: string[] = [];
     vi.spyOn(webViewport, "paintStageCanvas").mockImplementation((_canvas, img, zoom) => {
-      painted.push(img.src);
+      if (img instanceof FakeImage) painted.push(img.src);
       return zoom;
     });
     vi.spyOn(webViewport, "clearStageCanvas").mockImplementation(() => undefined);

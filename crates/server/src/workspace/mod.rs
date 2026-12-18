@@ -20,6 +20,8 @@ pub mod web;
 mod web_browser;
 mod web_browser_lock;
 mod web_cdp;
+pub mod web_control;
+pub mod web_dialog;
 mod web_http;
 pub mod web_proxy;
 mod web_stream;

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use crate::workspace::web_http::normalize_loopback_ws_url;
 
 /// 实时运动推流 JPEG 质量（平衡跟手流畅度与带宽，比 95 质量小 4~6 倍）。
+#[cfg(test)]
 pub(super) const CDP_STREAM_JPEG_QUALITY: u8 = 64;
 /// 静止高分补帧 WebP 质量（保持 Retina 锐度同时比无损 PNG 小 5~8 倍、编解码快数倍）。
 pub(super) const CDP_REFINE_WEBP_QUALITY: u8 = 86;
@@ -70,16 +71,22 @@ pub(super) fn device_metrics_params(vp: CdpViewport) -> Value {
     })
 }
 
-/// 构造 `Page.startScreencast` 参数（轻量高帧率 JPEG 推流，保障滚动与拖拽跟手）。
-pub(super) fn screencast_params(vp: CdpViewport) -> Value {
+/// 构造 `Page.startScreencast` 参数（轻量高帧率 JPEG 推流，支持按链路 RTT 动态调整质量）。
+pub(super) fn screencast_params_with_quality(vp: CdpViewport, quality: u8) -> Value {
     let (max_w, max_h) = vp.screencast_pixels();
     json!({
         "format": "jpeg",
-        "quality": CDP_STREAM_JPEG_QUALITY,
+        "quality": quality.clamp(30, 90),
         "maxWidth": max_w,
         "maxHeight": max_h,
         "everyNthFrame": 2,
     })
+}
+
+/// 构造 `Page.startScreencast` 参数（默认质量）。
+#[cfg(test)]
+pub(super) fn screencast_params(vp: CdpViewport) -> Value {
+    screencast_params_with_quality(vp, CDP_STREAM_JPEG_QUALITY)
 }
 
 pub(super) fn capture_screenshot_hi_res_params() -> Value {

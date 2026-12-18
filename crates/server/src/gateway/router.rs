@@ -2,6 +2,7 @@
 
 mod collab;
 mod model_prefs;
+mod web;
 
 use mesh_protocol::{
     Command, ErrorCode, ErrorPayload, Event, HubScope, HubSettings, Reply, RpcResult,
@@ -437,7 +438,10 @@ pub(crate) async fn dispatch(
                 Err(err) => fail(ErrorPayload::new(ErrorCode::Workspace, err.to_string())),
             }
         }
-        other => workspace::dispatch(state, conn_id, other).await,
+        other => match web::dispatch_if_web(state, other).await {
+            Ok(result) => result,
+            Err(cmd) => workspace::dispatch(state, conn_id, *cmd).await,
+        },
     }
 }
 

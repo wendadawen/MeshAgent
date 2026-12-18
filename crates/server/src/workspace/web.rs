@@ -19,11 +19,14 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_browser::{ManagedBrowser, probe_cdp_port};
 use crate::workspace::web_cdp::CdpViewport;
+use crate::workspace::web_control::{SessionTabQuota, WebControlRegistry};
 use crate::workspace::web_http::{
     HTTP_TIMEOUT, normalize_loopback_ws_url, validate_cdp_navigate_url, validate_target_id,
 };
 pub(crate) use crate::workspace::web_stream::WebFrames;
-use crate::workspace::web_stream::{CdpControl, CdpLoopExit, CdpNav, run_cdp_loop};
+use crate::workspace::web_stream::{
+    CdpControl, CdpLoopCtx, CdpLoopExit, CdpNav, run_cdp_loop_with_ctx,
+};
 
 const MAX_CDP_PER_SESSION: usize = 4;
 const MAX_CDP_GLOBAL: usize = 16;
@@ -127,6 +130,8 @@ pub struct WebPreviewManager {
     zero_tab_grace_ms: Arc<AtomicU64>,
     idle_shutdown_ms: Arc<AtomicU64>,
     reaper_wake: Arc<Notify>,
+    controls: WebControlRegistry,
+    quota: Arc<Mutex<SessionTabQuota>>,
     ephemeral_tx: broadcast::Sender<EventEnvelope>,
 }
 
@@ -150,6 +155,8 @@ impl WebPreviewManager {
             zero_tab_grace_ms: Arc::new(AtomicU64::new(DEFAULT_ZERO_TAB_GRACE_MS)),
             idle_shutdown_ms: Arc::new(AtomicU64::new(DEFAULT_IDLE_SHUTDOWN_MS)),
             reaper_wake: Arc::new(Notify::new()),
+            controls: WebControlRegistry::default(),
+            quota: Arc::default(),
             ephemeral_tx,
         }
     }
@@ -192,8 +199,9 @@ impl WebPreviewManager {
         detach_matching(&mut tabs, |h| h.target_id == target_id);
     }
 
-    /// 会话归档时仅回收该会话持有的实况推流，不误杀用户在浏览器里正在看的其他页面。
+    /// 会话归档时仅回收该会话持有的实况推流与控制权锁，不误杀用户在浏览器里正在看的其他页面。
     pub async fn detach_for_session(&self, session_id: &str) {
+        self.controls.remove(session_id);
         let mut tabs = self.cdp_tabs.lock().await;
         self.pending
             .lock()
@@ -385,15 +393,19 @@ impl WebPreviewManager {
         let sid = session_id.to_owned();
         let tid = tab_id.to_owned();
 
+        let tx = self.ephemeral_tx.clone();
         tokio::spawn(async move {
-            let exit = run_cdp_loop(
+            let exit = run_cdp_loop_with_ctx(
                 ws_stream,
                 ctrl_rx,
                 frames.clone(),
-                generation,
-                sid.clone(),
-                tid.clone(),
-                viewport,
+                CdpLoopCtx {
+                    generation,
+                    session_id: sid.clone(),
+                    tab_id: tid.clone(),
+                    viewport,
+                    ephemeral_tx: Some(tx),
+                },
             )
             .await;
             {
@@ -513,6 +525,9 @@ impl WebPreviewManager {
         self.cdp_ctrl(tab_id, CdpControl::Navigate(nav)).await
     }
 }
+
+#[path = "web_ops.rs"]
+mod ops;
 
 #[cfg(test)]
 #[path = "web_resilience_tests.rs"]

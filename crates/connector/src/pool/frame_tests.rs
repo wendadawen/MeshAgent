@@ -19,6 +19,7 @@ fn image(n: usize) -> ServerFrame {
         image_base64: n.to_string(),
         width: 1,
         height: 1,
+        frame_id: None,
     })
 }
 async fn reply_after(ch: &dyn Channel, frames: Vec<ServerFrame>) {
