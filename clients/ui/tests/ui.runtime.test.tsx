@@ -33,15 +33,15 @@ const SAMPLE_HUB: HubEntry = testHub("hub-1", "主力 Mac", {
 
 const SAMPLE_PROVIDERS: ProviderInfo[] = [
   {
-    kind: "cursor",
-    label: "Cursor",
+    kind: "agy",
+    label: "Antigravity",
     protocol: "ACP",
     available: true,
     version: "1.0.0",
     default_model: "claude-4",
     native_steer: false,
     native_compact: false,
-    auto_compact: { mode: "cloud_managed" },
+    auto_compact: { mode: "fixed_default", default_label: "~512K" },
     models: [
       {
         id: "claude-4",
@@ -167,8 +167,8 @@ describe("核心页面与状态机运行时防回归", () => {
     const { bridge } = makeFakeBridge();
     const stop = startConnection(bridge);
     try {
-      const { unmount } = render(<AgentDetail kind="cursor" onBack={() => undefined} />);
-      expect(screen.getAllByText("Cursor").length).toBeGreaterThanOrEqual(1);
+      const { unmount } = render(<AgentDetail kind="agy" onBack={() => undefined} />);
+      expect(screen.getAllByText("Antigravity").length).toBeGreaterThanOrEqual(1);
       expect(screen.getByText("Claude 4")).toBeTruthy();
       unmount();
 
@@ -331,7 +331,7 @@ describe("核心页面与状态机运行时防回归", () => {
             duration_ms: 10,
             wait_ms: 0,
             model: "claude-4",
-            provider: "cursor",
+            provider: "agy",
             usage: null,
           },
         },
@@ -347,7 +347,7 @@ describe("核心页面与状态机运行时防回归", () => {
           seq: 40,
           ts: 0,
           session_id: "s1",
-          event: { type: "agent_switched", to_provider: "cursor", to_model: "claude-4" },
+          event: { type: "agent_switched", to_provider: "agy", to_model: "claude-4" },
         },
       ],
       false,
@@ -429,7 +429,7 @@ describe("核心页面与状态机运行时防回归", () => {
             error: null,
             retry: null,
             compactFrom: null,
-            provider: "cursor",
+            provider: "agy",
             model: "claude-4",
             usage: {
               input_tokens: 16200,
@@ -484,7 +484,7 @@ describe("核心页面与状态机运行时防回归", () => {
         duration_ms: 7100,
         wait_ms: 0,
         model: "claude-4",
-        provider: "cursor",
+        provider: "agy",
         usage: {
           input_tokens: 100,
           output_tokens: 50,

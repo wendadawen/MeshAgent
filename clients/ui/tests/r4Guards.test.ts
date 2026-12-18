@@ -51,7 +51,13 @@ describe("第 4 轮前端守卫", () => {
       hubId: "hub",
       hubs: [hub("ws://192.168.1.8:39771/ws")],
       sessions: [
-        makeSession({ id: "s1", title: "测试", provider: "cursor", model: "grok", cwd: "/proj" }),
+        makeSession({
+          id: "s1",
+          title: "测试",
+          provider: "agy",
+          model: "gemini-4-neon",
+          cwd: "/proj",
+        }),
       ],
       panels: {},
       toasts: [],

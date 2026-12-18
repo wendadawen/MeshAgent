@@ -153,7 +153,7 @@ mod tests {
         assert!(
             service
                 .record_model_pref(
-                    ProviderKind::Cursor,
+                    ProviderKind::Agy,
                     ModelPref {
                         model: "   ".into(),
                         effort: None,

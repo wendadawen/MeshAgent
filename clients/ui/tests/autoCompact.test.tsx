@@ -84,18 +84,13 @@ describe("自动压缩百分比设置", () => {
     );
   });
 
-  it("Claude 原生透传百分比，Cursor 与 Agy 不提供虚假输入框或开关", async () => {
+  it("Claude 原生透传百分比，Agy 不提供虚假输入框或开关", async () => {
     const { rerender } = render(<AgentDetail kind="claude" onBack={() => {}} />);
     expect(screen.queryByText(/按当前模型上下文窗口换算为 token 阈值/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "85%" }));
     await waitFor(() =>
       expect(hubActions.setProviderAutoCompact).toHaveBeenCalledWith("claude", "85%"),
     );
-
-    rerender(<AgentDetail kind="cursor" onBack={() => {}} />);
-    expect(screen.getByText("云端托管")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
-    expect(screen.queryByRole("textbox")).toBeNull();
 
     rerender(<AgentDetail kind="agy" onBack={() => {}} />);
     expect(screen.getByText("默认 · ~512K")).toBeTruthy();

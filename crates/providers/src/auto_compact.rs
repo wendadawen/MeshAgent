@@ -9,7 +9,6 @@ const MAX_AUTO_COMPACT_TOKENS: u64 = 100_000_000;
 /// 返回各厂商的自动压缩能力规格（驱动探测、服务端校验与前端界面共享同一事实源）。
 pub fn auto_compact_spec(provider: ProviderKind) -> AutoCompactSpec {
     match provider {
-        ProviderKind::Cursor => AutoCompactSpec::CloudManaged,
         ProviderKind::Agy => AutoCompactSpec::FixedDefault {
             default_label: "~512K".into(),
         },
@@ -41,7 +40,6 @@ pub fn normalize_auto_compact(provider: ProviderKind, raw: &str) -> Result<Optio
         return Ok(None);
     }
     match provider {
-        ProviderKind::Cursor => Err("Cursor 由云端管理上下文，不支持自定义自动压缩阈值".into()),
         ProviderKind::Agy => Err(
             "Antigravity ACP 模式暂不支持自定义自动压缩阈值（上游 CLI 仅在交互式终端生效）".into(),
         ),
@@ -83,7 +81,7 @@ fn normalize_configurable(
 /// - Claude 原生支持百分比、`"off"` 与绝对 token，直接透传；
 /// - Codex：`"off"` 与合法绝对 token 保留透传；整数百分比仅在窗口可靠（`context_limit >= 1K`）
 ///   时换算为 token 阈值，窗口未知时返回 `None`（使用原生默认，不写入猜测阈值）；
-/// - Cursor / Agy 不支持自定义覆盖，始终返回 `None`。
+/// - Agy 不支持自定义覆盖，始终返回 `None`。
 pub fn resolve_launch_auto_compact(
     provider: ProviderKind,
     policy: Option<&str>,
@@ -91,7 +89,7 @@ pub fn resolve_launch_auto_compact(
 ) -> Option<String> {
     let trimmed = policy.map(str::trim).filter(|s| !s.is_empty())?;
     match provider {
-        ProviderKind::Cursor | ProviderKind::Agy => None,
+        ProviderKind::Agy => None,
         ProviderKind::Claude | ProviderKind::Mock => Some(trimmed.to_owned()),
         ProviderKind::Codex => {
             if trimmed.eq_ignore_ascii_case("off") {
@@ -236,8 +234,6 @@ mod tests {
         assert!(normalize_auto_compact(ProviderKind::Codex, "101%").is_err());
         assert!(normalize_auto_compact(ProviderKind::Codex, "85.5%").is_err());
         assert!(normalize_auto_compact(ProviderKind::Codex, "500").is_err());
-
-        assert!(normalize_auto_compact(ProviderKind::Cursor, "90%").is_err());
     }
 
     #[test]
@@ -278,11 +274,7 @@ mod tests {
             resolve_launch_auto_compact(ProviderKind::Codex, Some("900K"), 0),
             Some("900000".into())
         );
-        // Cursor / Agy 不伪造覆盖。
-        assert_eq!(
-            resolve_launch_auto_compact(ProviderKind::Cursor, Some("85%"), 200_000),
-            None
-        );
+        // Agy 不伪造覆盖。
         assert_eq!(
             resolve_launch_auto_compact(ProviderKind::Agy, Some("85%"), 512_000),
             None

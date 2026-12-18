@@ -69,7 +69,7 @@ const prov = (
     context_tiers: [],
     default_context_tier: null,
   })),
-  auto_compact: { mode: "cloud_managed" },
+  auto_compact: { mode: "fixed_default", default_label: "~512K" },
 });
 
 const fixture = (
@@ -222,13 +222,13 @@ it("默认不授权且与 enabled_models 独立；改其他设置不丢授权；
 it("展示并允许撤销失效、未安装与未探测模型，探测失败不静默丢授权", async () => {
   const hubA = fixture(
     "hub-a",
-    { delegated_models: { codex: ["gpt-5.4", "legacy-1"], cursor: ["sonnet-4"], claude: ["c-4"] } },
+    { delegated_models: { codex: ["gpt-5.4", "legacy-1"], agy: ["sonnet-4"], claude: ["c-4"] } },
     [
       prov("codex", true, [
         ["gpt-5.4", "GPT-5.4"],
         ["o3", "o3"],
       ]),
-      prov("cursor", false, []),
+      prov("agy", false, []),
     ],
   );
   const { bridge } = makeBridge({ "hub-a": hubA });
@@ -247,14 +247,14 @@ it("展示并允许撤销失效、未安装与未探测模型，探测失败不�
     await screen.findByText("协作允许模型（已选 5）");
     expect(hubA.settings.delegated_models).toEqual({
       codex: ["gpt-5.4", "legacy-1", "o3"],
-      cursor: ["sonnet-4"],
+      agy: ["sonnet-4"],
       claude: ["c-4"],
     });
 
     // 逐个撤销失效、未安装、未探测项。
     fireEvent.click(screen.getByRole("button", { name: "撤销 Codex legacy-1" }));
     await screen.findByText("协作允许模型（已选 4）");
-    fireEvent.click(screen.getByRole("button", { name: "撤销 Cursor sonnet-4" }));
+    fireEvent.click(screen.getByRole("button", { name: "撤销 Antigravity sonnet-4" }));
     await screen.findByText("协作允许模型（已选 3）");
     fireEvent.click(screen.getByRole("button", { name: "撤销 Claude Code c-4" }));
     await screen.findByText("协作允许模型（已选 2）");

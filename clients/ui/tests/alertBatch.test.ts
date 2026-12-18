@@ -29,7 +29,7 @@ const SAMPLE_APPROVAL: ApprovalRequest = (() => {
 })();
 
 const BASE_TS = 1_700_000_000_000;
-const SESSION_BASE = { provider: "cursor", model: "grok-4.7" } as const;
+const SESSION_BASE = { provider: "agy", model: "gemini-4-neon" } as const;
 const testSession = (id: string, title: string, at: number, extra?: Partial<Session>) =>
   makeSession({ id, title, ...SESSION_BASE, created_at: at - 1_000, updated_at: at, ...extra });
 

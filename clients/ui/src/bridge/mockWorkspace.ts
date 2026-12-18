@@ -49,7 +49,6 @@ const SAMPLE_COMMITS: GitCommitInfo[] = [
 ];
 
 const CLI_CMD: Record<string, string> = {
-  cursor: "agent acp",
   codex: "codex app-server",
   agy: "agy acp",
 };

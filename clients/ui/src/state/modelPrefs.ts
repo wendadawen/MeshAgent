@@ -18,7 +18,7 @@ export type AgentModelSelection = ModelSelection & { provider: ProviderKind };
 
 export const EMPTY_MODEL_PREFS: ModelPrefs = { by_provider: {} };
 
-const VALID_PROVIDERS = new Set<ProviderKind>(["cursor", "mock", "codex", "claude", "agy"]);
+const VALID_PROVIDERS = new Set<ProviderKind>(["mock", "codex", "claude", "agy"]);
 
 function isProviderKind(value: unknown): value is ProviderKind {
   return typeof value === "string" && VALID_PROVIDERS.has(value as ProviderKind);

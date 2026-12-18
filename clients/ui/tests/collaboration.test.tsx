@@ -270,7 +270,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
 
   it("切主机与切会话时过期回包不串台", async () => {
     await bootCollab();
-    await act(async () => ensureLoaded("s-cursor"));
+    await act(async () => ensureLoaded("s-agy"));
     const firstChild = useMesh.getState().collabs[COLLAB_PARENT_ID]?.[0];
     if (!firstChild) throw new Error("缺少模拟协作子项");
     const sameChild: CollabChild = {
@@ -278,16 +278,16 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
       title: "B项",
       turns: firstChild.turns
         .slice(0, 1)
-        .map((t) => ({ ...t, parent_id: "s-cursor", handled_at: null })),
+        .map((t) => ({ ...t, parent_id: "s-agy", handled_at: null })),
     };
-    useMesh.setState((s) => ({ collabs: { ...s.collabs, "s-cursor": [sameChild] } }));
+    useMesh.setState((s) => ({ collabs: { ...s.collabs, "s-agy": [sameChild] } }));
 
     const slowA = deferred<Reply>();
     vi.spyOn(rpc, "invoke").mockImplementation((cmd) => {
       if (cmd.type === "get_collab_turn_events" && cmd.parent_id === COLLAB_PARENT_ID) {
         return slowA.promise;
       }
-      if (cmd.type === "get_collab_turn_events" && cmd.parent_id === "s-cursor") {
+      if (cmd.type === "get_collab_turn_events" && cmd.parent_id === "s-agy") {
         return Promise.resolve({
           type: "collab_turn_events",
           has_more: false,
@@ -307,7 +307,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     fireEvent.click(screen.getByRole("button", { name: /协议核对/ }));
     fireEvent.click(screen.getByRole("button", { name: /第 1 轮/ }));
 
-    act(() => useMesh.setState({ activeId: "s-cursor" }));
+    act(() => useMesh.setState({ activeId: "s-agy" }));
     fireEvent.click(
       within(screen.getByRole("region", { name: "协作会话" })).getByRole("button", {
         name: /协作/,
@@ -466,7 +466,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
       }),
     ]);
     expect(human.map((a) => a.kind)).toEqual(["approval", "question"]);
-    expect(ingest([env(seq + 9, "s-cursor", turnDone("solo-t1"))]).map((a) => a.kind)).toEqual([
+    expect(ingest([env(seq + 9, "s-agy", turnDone("solo-t1"))]).map((a) => a.kind)).toEqual([
       "done",
     ]);
 

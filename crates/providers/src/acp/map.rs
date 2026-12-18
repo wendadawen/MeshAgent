@@ -24,11 +24,6 @@ const ACP_BRIEF_KEYS: &[&str] = &[
     "error",
 ];
 
-/// Cursor 把本机钩子执行（如 `hookAdditionalContexts`）也报成工具调用，并非模型行为，统一过滤。
-pub(super) fn is_hook_tool(update: &Value) -> bool {
-    str_field(update, "kind").is_some_and(|k| k.starts_with("hook"))
-}
-
 /// 解析后的 ACP 工具权限审批请求。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedPermission {
@@ -47,12 +42,10 @@ pub(crate) enum AcpSystemPromptMode {
     StandardAppend,
     /// Antigravity 扩展 `_meta.antigravity.systemPrompt.append`。
     AntigravityAppend,
-    /// 服务端尚未开放系统层接口（如当前 Cursor），由驱动在新线程首轮 `session/prompt` 尾部附带独立文本块。
-    PromptFallback,
 }
 
-/// 从 ACP `initialize` 响应解析服务端支持的系统提示词注入方式。
-pub(crate) fn detect_system_prompt_mode(init_result: &Value) -> AcpSystemPromptMode {
+/// 从 ACP `initialize` 响应解析服务端支持的系统提示词注入方式；不支持时返回 `None`。
+pub(crate) fn detect_system_prompt_mode(init_result: &Value) -> Option<AcpSystemPromptMode> {
     let caps = init_result.get("agentCapabilities");
     let has_standard = caps
         .and_then(|c| {
@@ -61,24 +54,24 @@ pub(crate) fn detect_system_prompt_mode(init_result: &Value) -> AcpSystemPromptM
         })
         .is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
     if has_standard {
-        return AcpSystemPromptMode::StandardAppend;
+        return Some(AcpSystemPromptMode::StandardAppend);
     }
     let has_antigravity = caps
         .and_then(|c| c.pointer("/_meta/antigravity/systemPrompt/append"))
         .and_then(Value::as_bool)
         == Some(true);
-    if has_antigravity {
-        return AcpSystemPromptMode::AntigravityAppend;
-    }
-    AcpSystemPromptMode::PromptFallback
+    has_antigravity.then_some(AcpSystemPromptMode::AntigravityAppend)
 }
 
 /// 按协商模式将系统提示词附加到 ACP `session/new` 或 `session/load` 参数中。
 pub(crate) fn attach_session_system_prompt(
     params: &mut Value,
-    mode: AcpSystemPromptMode,
+    mode: Option<AcpSystemPromptMode>,
     system_prompt: Option<&str>,
 ) {
+    let Some(mode) = mode else {
+        return;
+    };
     let Some(prompt) = system_prompt.map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
@@ -104,16 +97,12 @@ pub(crate) fn attach_session_system_prompt(
                 );
             }
         }
-        AcpSystemPromptMode::PromptFallback => {}
     }
 }
 
-/// 构造 ACP `session/prompt` 内容块，并在回退模式下于末尾附加独立 `<meshagent_runtime>` 文本块。
-pub(crate) fn build_prompt_blocks_with_runtime(
-    input: &TurnInput,
-    runtime_prompt: Option<&str>,
-) -> Value {
-    let mut blocks = Vec::with_capacity(2 + input.images.len());
+/// 构造 ACP `session/prompt` 内容块。
+pub(crate) fn build_prompt_blocks(input: &TurnInput) -> Value {
+    let mut blocks = Vec::with_capacity(1 + input.images.len());
     if !input.text.is_empty() {
         blocks.push(json!({ "type": "text", "text": input.text }));
     }
@@ -126,12 +115,6 @@ pub(crate) fn build_prompt_blocks_with_runtime(
     }
     if blocks.is_empty() {
         blocks.push(json!({ "type": "text", "text": "" }));
-    }
-    if let Some(prompt) = runtime_prompt.map(str::trim).filter(|s| !s.is_empty()) {
-        blocks.push(json!({
-            "type": "text",
-            "text": format!("<meshagent_runtime>\n{prompt}\n</meshagent_runtime>"),
-        }));
     }
     Value::Array(blocks)
 }
@@ -171,7 +154,7 @@ pub(crate) fn parse_prompt_usage(result: &Value) -> Option<TurnUsage> {
         .and_then(Value::as_u64);
     let cached_total = cache_read_tokens.saturating_add(cache_creation_tokens);
     // Agy 等 ACP 驱动将 `inputTokens` 上报为未命中缓存的纯增量输入（`raw_input + cached + output == total`），
-    // 需还原为协议约定的总输入口径（缓存字段作为 `input_tokens` 子集）；Cursor 等已含缓存口径则保持不变。
+    // 需还原为协议约定的总输入口径（缓存字段作为 `input_tokens` 子集）；已含缓存口径的驱动则保持不变。
     let input_tokens = if cached_total > 0
         && explicit_total
             == Some(
@@ -337,9 +320,6 @@ fn extract_tool_input_summary(update: &Value) -> Option<String> {
 }
 
 fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
-    if is_hook_tool(update) {
-        return Vec::new();
-    }
     let call_id = str_field(update, "toolCallId")
         .unwrap_or("call")
         .to_string();
@@ -355,9 +335,6 @@ fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
 }
 
 fn map_tool_update(update: &Value, tool_already_started: bool) -> Vec<DriverEvent> {
-    if is_hook_tool(update) {
-        return Vec::new();
-    }
     let ok = match str_field(update, "status").unwrap_or("") {
         "completed" => true,
         "failed" | "cancelled" | "error" => false,

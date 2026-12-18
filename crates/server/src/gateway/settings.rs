@@ -376,10 +376,10 @@ mod tests {
 
         let mut models = BTreeMap::new();
         models.insert(
-            ProviderKind::Cursor,
+            ProviderKind::Agy,
             vec![
-                " grok-4.7 ".into(),
-                "grok-4.7".into(),
+                " gemini-4-neon ".into(),
+                "gemini-4-neon".into(),
                 "claude-opus-5".into(),
             ],
         );
@@ -407,8 +407,11 @@ mod tests {
             Some("wss://relay.example.com")
         );
         assert_eq!(
-            updated.enabled_models.get(&ProviderKind::Cursor),
-            Some(&vec!["grok-4.7".to_string(), "claude-opus-5".to_string()])
+            updated.enabled_models.get(&ProviderKind::Agy),
+            Some(&vec![
+                "gemini-4-neon".to_string(),
+                "claude-opus-5".to_string()
+            ])
         );
         assert!(
             updated.delegated_models.is_empty(),
@@ -451,10 +454,6 @@ mod tests {
                 auto_compact: Some(BTreeMap::from([(ProviderKind::Agy, "off".into())])),
                 ..Default::default()
             },
-            SettingsPatch {
-                auto_compact: Some(BTreeMap::from([(ProviderKind::Cursor, "85%".into())])),
-                ..Default::default()
-            },
         ] {
             assert!(service.update(invalid).await.is_err());
         }
@@ -493,7 +492,7 @@ mod tests {
                         ProviderKind::Codex,
                         vec![" gpt-5.4 ".into(), "gpt-5.4".into(), "  ".into()],
                     ),
-                    (ProviderKind::Cursor, vec![" ".into()]),
+                    (ProviderKind::Agy, vec![" ".into()]),
                 ])),
                 ..Default::default()
             })

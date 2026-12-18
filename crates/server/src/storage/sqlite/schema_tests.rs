@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use mesh_protocol::{CollabTurn, CollabTurnStatus, Event, ExternalMcpServer, LinkInfo};
 use sqlx::sqlite::SqliteJournalMode;
 
-use super::codec::{SCHEMA, SCHEMA_VERSION, init_schema_with};
+use super::codec::{SCHEMA, SCHEMA_VERSION, codec_err, init_schema_with};
 use super::tests::sample_session;
 use super::*;
 
@@ -443,5 +443,129 @@ async fn rejects_v4_db_missing_required_columns_without_modification() -> Result
     let after =
         std::fs::read(dir.0.join("mesh.db")).map_err(|e| StoreError::Query(e.to_string()))?;
     assert_eq!(before, after, "缺列拒绝后不得改写数据库文件");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cleans_legacy_cursor_sessions_events_collab_and_meta_idempotently()
+-> Result<(), StoreError> {
+    let dir = TempDir::new("v4-cursor-cleanup")?;
+    let mut stmts: Vec<&str> = SCHEMA.to_vec();
+    stmts.extend([
+        "PRAGMA user_version = 4",
+        // Cursor 主会话与其子会话（非 Cursor）、非 Cursor 主会话与其 Cursor 子会话、以及纯 Codex/Claude/Agy 会话。
+        "INSERT INTO sessions (id, title, provider, model, cwd, permission, status, archived, created_at, updated_at, agent_profiles_json) VALUES \
+         ('cur-root', '旧 Cursor', 'cursor', 'grok-4.7', '/p', 'auto', 'idle', 0, 1, 10, NULL), \
+         ('cur-desc', 'Cursor 子孙', 'codex', 'gpt-5.4', '/p', 'auto', 'idle', 0, 2, 11, NULL), \
+         ('codex-keep', 'Codex 主', 'codex', 'gpt-5.4', '/p', 'auto', 'idle', 0, 3, 12, '[{\"provider\":\"cursor\",\"model\":\"grok-4.7\"},{\"provider\":\"claude\",\"model\":\"sonnet\"}]'), \
+         ('cur-child', 'Cursor 子', 'cursor', 'composer-2.5', '/p', 'auto', 'idle', 0, 4, 13, NULL), \
+         ('claude-keep', 'Claude 单', 'claude', 'sonnet', '/p', 'auto', 'idle', 0, 5, 14, '[{\"provider\":\"cursor\",\"model\":\"grok-4.7\"}]'), \
+         ('agy-keep', 'Agy 单', 'agy', 'gemini-4-neon', '/p', 'auto', 'idle', 0, 6, 15, NULL)",
+        "UPDATE sessions SET parent_id = 'cur-root' WHERE id = 'cur-desc'",
+        "UPDATE sessions SET parent_id = 'codex-keep' WHERE id = 'cur-child'",
+        "INSERT INTO collab_turns (turn_id, parent_id, child_id, round, status, created_at) VALUES \
+         ('t-cur-root', 'cur-root', 'cur-desc', 1, 'done', 1), \
+         ('t-cur-child', 'codex-keep', 'cur-child', 1, 'done', 2), \
+         ('t-keep', 'codex-keep', 'claude-keep', 1, 'done', 3)",
+        "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES \
+         (1, 'cur-root', 'user_message', '{\"type\":\"user_message\",\"text\":\"drop\",\"images\":[]}'), \
+         (2, 'cur-desc', 'user_message', '{\"type\":\"user_message\",\"text\":\"drop-desc\",\"images\":[]}'), \
+         (3, 'cur-child', 'user_message', '{\"type\":\"user_message\",\"text\":\"drop-child\",\"images\":[]}'), \
+         (4, 'codex-keep', 'user_message', '{\"type\":\"user_message\",\"text\":\"keep\",\"images\":[]}'), \
+         (5, 'codex-keep', 'agent_switched', '{\"type\":\"agent_switched\",\"to_provider\":\"cursor\",\"to_model\":\"grok-4.7\"}'), \
+         (6, 'codex-keep', 'turn_finished', '{\"type\":\"turn_finished\",\"turn_id\":\"t1\",\"ok\":true,\"error\":null,\"provider\":\"cursor\"}'), \
+         (7, 'claude-keep', 'session_updated', '{\"type\":\"session_updated\",\"session\":{\"id\":\"claude-keep\",\"title\":\"Claude 单\",\"provider\":\"claude\",\"model\":\"sonnet\",\"agent_models\":{\"cursor\":{\"model\":\"grok-4.7\"},\"claude\":{\"model\":\"sonnet\"}},\"cwd\":\"/p\",\"permission\":\"auto\",\"status\":\"idle\",\"external_id\":null,\"parent_id\":null,\"archived\":false,\"context_used\":null,\"context_limit\":0,\"created_at\":5,\"updated_at\":14}}'), \
+         (8, 'agy-keep', 'user_message', '{\"type\":\"user_message\",\"text\":\"keep-agy\",\"images\":[]}')",
+        "INSERT INTO meta (key, value) VALUES \
+         ('enabled_models', '{\"cursor\":[\"grok-4.7\"],\"codex\":[\"gpt-5.4\"]}'), \
+         ('delegated_models', '{\"cursor\":[\"grok-4.7\"],\"claude\":[\"sonnet\"]}'), \
+         ('hub_auto_compact', '{\"cursor\":\"85%\",\"codex\":\"900K\"}'), \
+         ('model_prefs', '{\"last_provider\":\"cursor\",\"by_provider\":{\"cursor\":{\"model\":\"grok-4.7\"},\"agy\":{\"model\":\"gemini-4-neon\"}}}')",
+    ]);
+    let _ = seed_raw_db(&dir.0, false, &stmts).await?;
+
+    let store = SqliteStore::open(&dir.0).await?;
+    let mut ids: Vec<String> = store
+        .list_sessions(true, None)
+        .await?
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    ids.sort();
+    assert_eq!(ids, vec!["agy-keep", "claude-keep", "codex-keep"]);
+
+    let codex_profiles = store.get_agent_profiles("codex-keep").await?;
+    assert_eq!(codex_profiles.len(), 1);
+    assert_eq!(
+        codex_profiles[0].provider,
+        mesh_protocol::ProviderKind::Claude
+    );
+    assert!(store.get_agent_profiles("claude-keep").await?.is_empty());
+
+    let codex_events = store
+        .list_session_events_before("codex-keep", None, 20)
+        .await?;
+    assert_eq!(codex_events.len(), 2);
+    assert!(codex_events.iter().any(|e| matches!(
+        &e.event,
+        mesh_protocol::Event::TurnFinished { provider: None, .. }
+    )));
+    let claude_events = store
+        .list_session_events_before("claude-keep", None, 20)
+        .await?;
+    assert_eq!(claude_events.len(), 1);
+    assert!(matches!(
+        &claude_events[0].event,
+        mesh_protocol::Event::SessionUpdated { session }
+            if session.agent_models.len() == 1
+                && session.agent_models.contains_key(&mesh_protocol::ProviderKind::Claude)
+    ));
+    let agy_events = store
+        .list_session_events_before("agy-keep", None, 20)
+        .await?;
+    assert_eq!(agy_events.len(), 1);
+
+    let turns: Vec<String> =
+        sqlx::query_scalar("SELECT turn_id FROM collab_turns ORDER BY turn_id")
+            .fetch_all(&store.pool)
+            .await
+            .map_err(query_err)?;
+    assert_eq!(turns, vec!["t-keep"]);
+    let raw_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events WHERE session_id IN ('cur-root', 'cur-desc', 'cur-child')",
+    )
+    .fetch_one(&store.pool)
+    .await
+    .map_err(query_err)?;
+    assert_eq!(raw_events, 0);
+
+    assert_eq!(
+        store.get_meta("enabled_models").await?.as_deref(),
+        Some(r#"{"codex":["gpt-5.4"]}"#)
+    );
+    assert_eq!(
+        store.get_meta("delegated_models").await?.as_deref(),
+        Some(r#"{"claude":["sonnet"]}"#)
+    );
+    assert_eq!(
+        store.get_meta("hub_auto_compact").await?.as_deref(),
+        Some(r#"{"codex":"900K"}"#)
+    );
+    let prefs: serde_json::Value = serde_json::from_str(
+        store
+            .get_meta("model_prefs")
+            .await?
+            .as_deref()
+            .unwrap_or("{}"),
+    )
+    .map_err(codec_err)?;
+    assert!(prefs.get("last_provider").is_none());
+    assert!(prefs["by_provider"].get("cursor").is_none());
+    assert_eq!(prefs["by_provider"]["agy"]["model"], "gemini-4-neon");
+    drop(store);
+
+    // 二次打开保持幂等且不报错。
+    let reopened = SqliteStore::open(&dir.0).await?;
+    assert_eq!(reopened.list_sessions(true, None).await?.len(), 3);
     Ok(())
 }

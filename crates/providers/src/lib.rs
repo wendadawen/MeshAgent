@@ -3,8 +3,8 @@
 //! 内部四层清晰分离（单向无环）：
 //! - `process` / `quota` / `question` / `session_kit`：OS 子进程探测、环境整理与公共会话原语；
 //! - `stdio`：双向 NDJSON 与 JSON-RPC 2.0 通道；
-//! - `acp`：标准 ACP 常驻会话引擎（Cursor / Antigravity 共用）；
-//! - `cursor` / `agy` / `codex` / `claude` / `mock`：各厂商薄适配实现。
+//! - `acp`：标准 ACP 常驻会话引擎（Antigravity 等标准 ACP CLI 共用）；
+//! - `agy` / `codex` / `claude` / `mock`：各厂商薄适配实现。
 //!
 //! 上层仅依赖根部重导出接口与 `auto_compact`。
 
@@ -13,7 +13,6 @@ mod agy;
 pub mod auto_compact;
 mod claude;
 mod codex;
-mod cursor;
 mod json_util;
 mod mock;
 pub(crate) mod process;
@@ -28,7 +27,6 @@ pub use agy::AgyDriver;
 pub use auto_compact::{auto_compact_spec, normalize_auto_compact, resolve_launch_auto_compact};
 pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
-pub use cursor::CursorDriver;
 pub use mock::MockDriver;
 pub use registry::ProviderRegistry;
 pub use traits::{

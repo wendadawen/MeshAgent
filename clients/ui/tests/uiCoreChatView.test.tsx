@@ -157,7 +157,7 @@ describe("对话与输入核心交互回归", () => {
     await mockBridge.connect(MOCK_HUB_ID);
     await mockBridge.invoke(MOCK_HUB_ID, {
       type: "send_message",
-      session_id: "s-cursor",
+      session_id: "s-agy",
       text: "第一条占忙",
       images: [],
       steer: false,
@@ -165,7 +165,7 @@ describe("对话与输入核心交互回归", () => {
     });
     const queuedReply = await mockBridge.invoke(MOCK_HUB_ID, {
       type: "send_message",
-      session_id: "s-cursor",
+      session_id: "s-agy",
       text: "第二条排队带图",
       images: [FULL_IMG],
       steer: false,
@@ -175,7 +175,7 @@ describe("对话与输入核心交互回归", () => {
     const queueId = queuedReply.type === "message_accepted" ? queuedReply.queue_id! : "";
     const cancelled = await mockBridge.invoke(MOCK_HUB_ID, {
       type: "cancel_queued_message",
-      session_id: "s-cursor",
+      session_id: "s-agy",
       queue_id: queueId,
     });
     expect(cancelled).toEqual({

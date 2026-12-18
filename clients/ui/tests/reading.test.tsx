@@ -11,8 +11,8 @@ import { AppShell } from "../src/views/AppShell";
 const session = makeSession({
   id: "s1",
   title: "读消息",
-  provider: "cursor",
-  model: "grok",
+  provider: "agy",
+  model: "gemini-4-neon",
   unread: true,
 });
 function reply(done: boolean) {
@@ -299,8 +299,18 @@ it("跳底途中被滚轮、按键或手动上滚打断后不再强拉回底；�
 it("切换会话不沿用上个会话滚动位置；略超一屏已完成答复保留开头，流式会话直达底部", () => {
   FakeResizeObserver.instances = [];
   vi.stubGlobal("ResizeObserver", FakeResizeObserver);
-  const s2 = makeSession({ id: "s2", title: "已完成长答复", provider: "cursor", model: "grok" });
-  const s3 = makeSession({ id: "s3", title: "流式执行中", provider: "cursor", model: "grok" });
+  const s2 = makeSession({
+    id: "s2",
+    title: "已完成长答复",
+    provider: "agy",
+    model: "gemini-4-neon",
+  });
+  const s3 = makeSession({
+    id: "s3",
+    title: "流式执行中",
+    provider: "agy",
+    model: "gemini-4-neon",
+  });
   const size = vi
     .spyOn(HTMLElement.prototype, "getBoundingClientRect")
     .mockImplementation(function (this: HTMLElement) {

@@ -139,10 +139,10 @@ mod tests {
     #[test]
     fn parameters_are_not_preselected_variants() {
         assert!(!available(&response(
-            "grok-4.7[reasoning_effort=high,fast=true]"
+            "gemini-4-neon[reasoning_effort=high,fast=true]"
         )));
         assert!(!available(&json!({})));
-        let reply = response("grok-4.7");
+        let reply = response("gemini-4-neon");
         assert!(available(&reply));
         assert_eq!(
             selection(&reply, &["reasoning_effort"], "low", false).ok(),

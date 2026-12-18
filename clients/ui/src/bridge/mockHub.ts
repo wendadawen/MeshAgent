@@ -47,8 +47,7 @@ function cleanCompact(raw: HubSettings["auto_compact"]): HubSettings["auto_compa
       out[key] = value;
       continue;
     }
-    if (key === "cursor" || key === "agy")
-      throw mockError("invalid_input", "该厂商不支持自定义自动压缩阈值");
+    if (key === "agy") throw mockError("invalid_input", "该厂商不支持自定义自动压缩阈值");
     if (value.toLowerCase() === "off") {
       out[key] = "off";
       continue;

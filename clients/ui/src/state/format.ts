@@ -10,7 +10,6 @@ export function titleOf(session: Pick<Session, "title"> | null | undefined): str
 }
 
 export const VENDOR_NAME: Record<ProviderKind, string> = {
-  cursor: "Cursor",
   agy: "Antigravity",
   codex: "Codex",
   claude: "Claude Code",

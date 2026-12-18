@@ -259,7 +259,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
                         ProviderKind::Mock,
                         vec![" mock-fast ".into(), "mock-fast".into(), "".into()],
                     ),
-                    (ProviderKind::Cursor, vec!["  ".into()]),
+                    (ProviderKind::Agy, vec!["  ".into()]),
                 ])),
                 auto_compact: None,
                 browser_mcp_enabled: None,

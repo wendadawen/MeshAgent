@@ -265,19 +265,6 @@ function AutoCompactSection(props: {
     setSaving(false);
   }, [hubId, props.kind, ime.reset]);
 
-  if (props.spec.mode === "cloud_managed") {
-    return (
-      <>
-        <Group title="上下文自动压缩" />
-        <Card>
-          <Row label="触发阈值">
-            <Value tone="off">云端托管</Value>
-          </Row>
-        </Card>
-      </>
-    );
-  }
-
   if (props.spec.mode === "fixed_default") {
     return (
       <>

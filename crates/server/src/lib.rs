@@ -16,9 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mesh_protocol::ServerInfo;
-use mesh_providers::{
-    AgyDriver, ClaudeDriver, CodexDriver, CursorDriver, MockDriver, ProviderRegistry,
-};
+use mesh_providers::{AgyDriver, ClaudeDriver, CodexDriver, MockDriver, ProviderRegistry};
 use thiserror::Error;
 use tokio::sync::{Notify, oneshot};
 
@@ -160,7 +158,6 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         Arc::new(LocalGitOps::with_data_dir(config.data_dir.clone()));
     let mut providers = ProviderRegistry::new();
     if config.drivers != DriverSet::MockOnly {
-        providers.register(Arc::new(CursorDriver::new()));
         providers.register(Arc::new(CodexDriver::new()));
         providers.register(Arc::new(ClaudeDriver::new()));
         providers.register(Arc::new(AgyDriver::new()));

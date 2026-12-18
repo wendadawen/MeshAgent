@@ -1,7 +1,7 @@
 //! 双向 JSON-RPC 2.0 客户端（架在 `NdjsonChannel` 之上）。
 //!
 //! 同时支持：客户端请求/响应、服务端单向通知、以及服务端反向请求（如权限审批）回包，
-//! 供 ACP（Cursor / Antigravity）与 Codex `app-server` 共同复用。
+//! 供 ACP（Antigravity 等标准 ACP CLI）与 Codex `app-server` 共同复用。
 
 use std::collections::HashMap;
 use std::path::Path;

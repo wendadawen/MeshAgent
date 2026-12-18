@@ -61,7 +61,7 @@ pub(crate) fn default_resolve_model(
 }
 
 /// 从探测返回的括号参数化模型 ID 中提取 `context=...` 上下文窗口档位（如 `"256k"` / `"300k"` / `"1m"`）。
-pub(crate) fn extract_context_tier(model_id: &str) -> Option<String> {
+fn extract_context_tier(model_id: &str) -> Option<String> {
     let open = model_id.find('[')?;
     let close_rel = model_id[open + 1..].find(']')?;
     let inner = &model_id[open + 1..open + 1 + close_rel];
@@ -80,7 +80,7 @@ pub(crate) fn extract_context_tier(model_id: &str) -> Option<String> {
 }
 
 /// 提取模型 ID 去除 `[...]` 后的规范化主干名（小写）。
-pub(crate) fn model_stem(model_id: &str) -> String {
+fn model_stem(model_id: &str) -> String {
     model_id
         .split('[')
         .next()
@@ -149,13 +149,9 @@ fn find_matching_available<'a>(
         }
     }
     let base = strip_effort_suffix(&req_lower);
-    let alias = base.strip_prefix("cursor-");
     let stem_matches = |m: &AcpModel| {
         let stem = model_stem(&m.id);
-        stem == req_lower
-            || matches_model_stem(base, &stem)
-            || alias.is_some_and(|a| m.name.eq_ignore_ascii_case(a))
-            || m.name.eq_ignore_ascii_case(base)
+        stem == req_lower || matches_model_stem(base, &stem) || m.name.eq_ignore_ascii_case(base)
     };
     if let Some(tier) = tier_lower
         && let Some(found) = available
@@ -203,10 +199,8 @@ fn collect_model_entries(items: Option<&Vec<Value>>, id_keys: &[&str]) -> Vec<Ac
         .collect()
 }
 
-pub(crate) fn matches_model_stem(id: &str, stem: &str) -> bool {
-    id == stem
-        || id.strip_prefix("cursor-") == Some(stem)
-        || (id == "auto" && stem.starts_with("auto"))
+fn matches_model_stem(id: &str, stem: &str) -> bool {
+    id == stem || (id == "auto" && stem.starts_with("auto"))
 }
 
 const EFFORTS: &[&str] = &[

@@ -150,13 +150,6 @@ describe("ChatView & Sidebar core interactions", () => {
           buckets: [
             mk({ label: "Gemini · 5 小时", remaining_percent: 84, resets_at: future }),
             mk({ label: "Claude / GPT · 5 小时", detail: "受周额度限制，暂不适用" }),
-          ],
-        },
-        {
-          provider: "cursor",
-          logged_in: true,
-          plan_label: "Team",
-          buckets: [
             mk({
               label: "本账期套餐",
               remaining_percent: 24,

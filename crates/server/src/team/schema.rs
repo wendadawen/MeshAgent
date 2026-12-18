@@ -72,7 +72,7 @@ pub(super) fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["provider", "model", "task"],
                 "properties": {
-                    "provider": { "type": "string", "description": "Authorized provider id (e.g. codex, claude, cursor, agy)." },
+                    "provider": { "type": "string", "description": "Authorized provider id (e.g. codex, claude, agy)." },
                     "model": { "type": "string", "description": "Authorized model id from mesh_team_list_models." },
                     "task": { "type": "string", "description": "Complete task context and goal for the child session." },
                     "title": { "type": "string", "description": "Short collaboration title (optional)." },

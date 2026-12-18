@@ -18,8 +18,6 @@ fn default_true() -> bool {
 #[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
-    /// Cursor CLI（`agent acp`）。
-    Cursor,
     /// 确定性模拟驱动（用于真实进程自动化测试）。
     Mock,
     /// Codex CLI（`codex app-server --stdio`）。
@@ -34,7 +32,6 @@ impl ProviderKind {
     /// 返回稳定的厂商短标识，用于日志与数据库存储。
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Cursor => "cursor",
             Self::Mock => "mock",
             Self::Codex => "codex",
             Self::Claude => "claude",
@@ -121,8 +118,6 @@ pub enum AutoCompactSpec {
     },
     /// 当前驱动协议暂不支持覆盖自动压缩阈值（如 `agy acp`）。
     FixedDefault { default_label: String },
-    /// 由云端托管上下文（如 Cursor）。
-    CloudManaged,
 }
 
 /// 厂商驱动运行态探测信息。

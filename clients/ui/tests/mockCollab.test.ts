@@ -50,7 +50,7 @@ describe("mockCollab 显式协作模拟场景", () => {
   it("默认 mock 纯净，?scenario=collaboration 生成 4 项 8 轮且回看/已读守约", async () => {
     const def = await boot();
     expect((await def.list()).every((s) => s.id !== COLLAB_PARENT_ID && !s.parent_id)).toBe(true);
-    expect((await def.detail("s-cursor")).collab).toEqual([]);
+    expect((await def.detail("s-agy")).collab).toEqual([]);
 
     window.history.replaceState({}, "", "/?scenario=collaboration");
     const { call, fail, detail, turnEvs, events } = await boot();
@@ -129,7 +129,7 @@ describe("mockCollab 显式协作模拟场景", () => {
       [
         {
           type: "get_collab_turn_events",
-          parent_id: "s-cursor",
+          parent_id: "s-agy",
           child_id: "s-collab-1",
           turn_id: "ct-1-1",
         },

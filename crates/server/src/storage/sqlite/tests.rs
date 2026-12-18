@@ -11,8 +11,8 @@ pub(super) fn sample_session(
     Session {
         id: id.to_owned(),
         title: title.to_owned(),
-        provider: ProviderKind::Cursor,
-        model: "grok-4.7".to_owned(),
+        provider: ProviderKind::Agy,
+        model: "gemini-4-neon".to_owned(),
         effort: Some("medium".to_owned()),
         fast: false,
         thinking: false,
@@ -72,7 +72,7 @@ async fn session_crud_search_and_archive() -> Result<(), StoreError> {
     let Some(loaded) = loaded else {
         return Err(StoreError::Query("missing s1".into()));
     };
-    assert_eq!(loaded.provider, ProviderKind::Cursor);
+    assert_eq!(loaded.provider, ProviderKind::Agy);
     assert_eq!(loaded.permission, PermissionMode::Ask);
     assert_eq!(loaded.context_used, Some(12));
     assert!(store.get_session("missing").await?.is_none());
@@ -139,7 +139,7 @@ async fn events_are_strictly_monotonic() -> Result<(), StoreError> {
                 duration_ms: 100,
                 wait_ms: 0,
                 model: None,
-                provider: Some(ProviderKind::Cursor),
+                provider: Some(ProviderKind::Agy),
                 usage: None,
             },
         )
@@ -429,13 +429,13 @@ async fn switch_profiles_legacy_event_compat_and_batched_resume_commit() -> Resu
 
     // 1. 原子落盘 Agent 线程档案与切换事件，并验证旧库含 `through_seq` 的 JSON 兼容解码。
     let profile = AgentProfile {
-        provider: ProviderKind::Cursor,
-        model: "grok-4.7".into(),
+        provider: ProviderKind::Agy,
+        model: "gemini-4-neon".into(),
         effort: Some("medium".into()),
         fast: false,
         thinking: false,
         context_tier: Some("256k".into()),
-        external_id: Some("ext-cursor-1".into()),
+        external_id: Some("ext-agy-1".into()),
     };
     s.provider = ProviderKind::Claude;
     s.model = "claude-sonnet".into();

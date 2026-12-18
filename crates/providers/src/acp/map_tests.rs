@@ -27,15 +27,7 @@ fn resolves_family_plus_effort_to_acp_model_id() {
         Some("grok-4.7")
     );
     assert_eq!(
-        default_resolve_model(
-            "cursor-grok-4.6",
-            Some("medium"),
-            false,
-            false,
-            None,
-            &models
-        )
-        .as_deref(),
+        default_resolve_model("grok-4.6", Some("medium"), false, false, None, &models).as_deref(),
         Some("grok-4.6[effort=high,fast=true]")
     );
     let multi_ctx = vec![
@@ -135,11 +127,6 @@ fn maps_acp_session_updates_and_permission_requests() {
     }));
     assert!(matches!(thought.as_slice(), [DriverEvent::ThinkingDelta { text }] if text == "思路"));
 
-    let hook = map_session_update(&json!({
-        "update": { "sessionUpdate": "tool_call", "toolCallId": "h1", "kind": "hookAdditionalContexts", "title": "" }
-    }));
-    assert!(hook.is_empty());
-
     let done = map_session_update(&json!({
         "update": { "sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed", "rawOutput": { "stdout": "Cargo.toml\n" } }
     }));
@@ -199,7 +186,7 @@ fn maps_acp_session_updates_and_permission_requests() {
 }
 
 #[test]
-fn extracts_output_field_and_synthesizes_orphan_tool_started_while_filtering_hooks() {
+fn extracts_output_field_and_synthesizes_orphan_tool_started() {
     // 1. rawOutput 含 `{"exit_code":-1,"output":"..."}` 必须抽出 output 正文，不能裸露原始 JSON。
     let orphan = map_session_update_with_state(
         &json!({
@@ -226,22 +213,7 @@ fn extracts_output_field_and_synthesizes_orphan_tool_started_while_filtering_hoo
             if call_id == "c-orphan" && output_summary == "The tool's output was truncated."
     ));
 
-    // 2. tool_call_update 中的 hook 必须被忽略，不产生空白孤儿卡片。
-    let hook = map_session_update_with_state(
-        &json!({
-            "update": {
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "h1",
-                "kind": "hookAdditionalContexts",
-                "status": "completed",
-                "rawOutput": { "output": "ignored" }
-            }
-        }),
-        false,
-    );
-    assert!(hook.is_empty());
-
-    // 3. ACP mcpServers 映射正确转换 env 数组。
+    // 2. ACP mcpServers 映射正确转换 env 数组。
     let mapped = map_mcp_servers(&[mesh_protocol::ExternalMcpServer {
         name: "browser".into(),
         command: "npx".into(),
@@ -262,12 +234,12 @@ fn detects_and_attaches_acp_system_prompt_modes() {
     });
     assert_eq!(
         detect_system_prompt_mode(&agy_init),
-        AcpSystemPromptMode::AntigravityAppend
+        Some(AcpSystemPromptMode::AntigravityAppend)
     );
     let mut agy_params = json!({ "cwd": "/repo", "mcpServers": [] });
     attach_session_system_prompt(
         &mut agy_params,
-        AcpSystemPromptMode::AntigravityAppend,
+        Some(AcpSystemPromptMode::AntigravityAppend),
         Some("mesh rule"),
     );
     assert_eq!(
@@ -280,12 +252,12 @@ fn detects_and_attaches_acp_system_prompt_modes() {
     });
     assert_eq!(
         detect_system_prompt_mode(&std_init),
-        AcpSystemPromptMode::StandardAppend
+        Some(AcpSystemPromptMode::StandardAppend)
     );
     let mut std_params = json!({ "cwd": "/repo", "mcpServers": [] });
     attach_session_system_prompt(
         &mut std_params,
-        AcpSystemPromptMode::StandardAppend,
+        Some(AcpSystemPromptMode::StandardAppend),
         Some("mesh rule"),
     );
     assert_eq!(
@@ -297,24 +269,15 @@ fn detects_and_attaches_acp_system_prompt_modes() {
         Some(&json!("mesh rule"))
     );
 
-    let cursor_init = json!({ "agentCapabilities": { "sessionCapabilities": { "list": {} } } });
-    assert_eq!(
-        detect_system_prompt_mode(&cursor_init),
-        AcpSystemPromptMode::PromptFallback
-    );
-    let mut cur_params = json!({ "cwd": "/repo", "mcpServers": [] });
-    attach_session_system_prompt(
-        &mut cur_params,
-        AcpSystemPromptMode::PromptFallback,
-        Some("mesh rule"),
-    );
-    assert!(cur_params.get("systemPrompt").is_none());
-    assert!(cur_params.get("_meta").is_none());
+    let unsupported_init =
+        json!({ "agentCapabilities": { "sessionCapabilities": { "list": {} } } });
+    assert_eq!(detect_system_prompt_mode(&unsupported_init), None);
+    let mut plain_params = json!({ "cwd": "/repo", "mcpServers": [] });
+    attach_session_system_prompt(&mut plain_params, None, Some("mesh rule"));
+    assert!(plain_params.get("systemPrompt").is_none());
+    assert!(plain_params.get("_meta").is_none());
 
-    let blocks = build_prompt_blocks_with_runtime(&TurnInput::text("hello"), Some("mesh rule"));
+    let blocks = build_prompt_blocks(&TurnInput::text("hello"));
+    assert_eq!(blocks.as_array().map(Vec::len), Some(1));
     assert_eq!(blocks[0]["text"], "hello");
-    assert_eq!(
-        blocks[1]["text"],
-        "<meshagent_runtime>\nmesh rule\n</meshagent_runtime>"
-    );
 }

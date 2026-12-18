@@ -1,6 +1,6 @@
 //! 标准 ACP（Agent Client Protocol）常驻会话引擎。
 //!
-//! Cursor (`agent acp`)、Antigravity (`agy acp`) 等标准 ACP CLI 只需实现极薄的
+//! Antigravity (`agy acp`) 等标准 ACP CLI 只需实现极薄的
 //! `AcpAdapter` 即可复用非泛型常驻热进程、流式推流、图片输入、交互审批、打断与断线自愈。
 
 pub(crate) mod conn;
@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mesh_protocol::{ErrorCode, ProviderInfo, ProviderKind};
+use mesh_protocol::{ProviderInfo, ProviderKind};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::traits::{
@@ -28,7 +28,7 @@ pub(crate) use models::AcpModel;
 pub(crate) trait AcpAdapter: Send + Sync + 'static {
     /// 厂商标识。
     fn kind(&self) -> ProviderKind;
-    /// 是否协商参数化模型选择（Cursor 原生支持分项 `configOptions`）。
+    /// 是否优先使用标准 ACP `configOptions`（`session/set_config_option`）进行参数化模型选择。
     fn parameterized_picker(&self) -> bool {
         false
     }
@@ -40,10 +40,6 @@ pub(crate) trait AcpAdapter: Send + Sync + 'static {
     }
     /// 返回常驻 ACP 启动命令（可执行文件路径与参数）。
     fn launch_command(&self) -> Result<(PathBuf, Vec<String>), ProviderError>;
-    /// 部分 CLI 用最后一帧助手消息报告错误，而非返回 JSON-RPC 异常。
-    fn terminal_error(&self, _chunk: &str) -> Option<ErrorCode> {
-        None
-    }
     /// 是否支持原生 `/compact` 斜杠压缩指令（如 `agy acp`）；不支持时明确返回不支持。
     fn native_compact(&self) -> bool {
         false

@@ -360,8 +360,8 @@ describe("client 状态与桥接终审回归", () => {
       ...settingsOf("Hub A", {
         idle_minutes: 25,
         model_prefs: {
-          last_provider: "cursor",
-          by_provider: { cursor: { model: "grok-4.7", fast: false, thinking: false } },
+          last_provider: "agy",
+          by_provider: { agy: { model: "gemini-4-neon", fast: false, thinking: false } },
         },
       }),
     });

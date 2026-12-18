@@ -14,12 +14,12 @@ struct StubAdapter;
 #[async_trait]
 impl AcpAdapter for StubAdapter {
     fn kind(&self) -> ProviderKind {
-        ProviderKind::Cursor
+        ProviderKind::Agy
     }
 
     async fn probe(&self) -> (ProviderInfo, Vec<AcpModel>) {
         (
-            unavailable_provider_info(ProviderKind::Cursor, "Stub", "ACP"),
+            unavailable_provider_info(ProviderKind::Agy, "Stub", "ACP"),
             Vec::new(),
         )
     }

@@ -176,7 +176,7 @@ describe("跨端模型偏好与本机隔离", () => {
       if (hubId === "hub-a" && holdA) await new Promise<void>((r) => (releaseSlowA = r));
     });
 
-    // Link A 在 hub-a 显式提交：新建 Claude、换 Agent 到 Cursor、改模。
+    // Link A 在 hub-a 显式提交：新建 Claude、换 Agent 到 Codex、改模。
     const stopA = startConnection(bridge);
     try {
       await waitFor(() => expect(useMesh.getState().hubId).toBe("hub-a"));
@@ -199,14 +199,14 @@ describe("跨端模型偏好与本机隔离", () => {
       const sid = useMesh.getState().sessions[0]!.id;
       await switchSessionAgent({
         sessionId: sid,
-        provider: "cursor",
-        model: "composer-2.5",
-        effort: null,
-        fast: true,
+        provider: "codex",
+        model: "gpt-5.6-mini",
+        effort: "medium",
+        fast: false,
         thinking: false,
         contextTier: null,
       });
-      await setModel(sid, "grok-4.7", "xhigh", true, false, "256k");
+      await setModel(sid, "gpt-5.6-sol", "xhigh", false, false, null);
       expect(usePrefs.getState().lastByHub["hub-a"]).toEqual({
         permission: "ask",
         dir: "/Users/me/code/MeshAgent",
@@ -224,7 +224,7 @@ describe("跨端模型偏好与本机隔离", () => {
     });
     const stopB = startConnection(bridge);
     try {
-      await waitFor(() => expect(useMesh.getState().modelPrefs.last_provider).toBe("cursor"));
+      await waitFor(() => expect(useMesh.getState().modelPrefs.last_provider).toBe("codex"));
       const { unmount } = render(
         <NewChat
           draft={{ key: "b-draft", dir: null, noDir: true }}
@@ -233,8 +233,8 @@ describe("跨端模型偏好与本机隔离", () => {
           onExpand={() => {}}
         />,
       );
-      expect(screen.getByText("Grok 4.7")).toBeTruthy();
-      fireEvent.click(screen.getByRole("button", { name: /Grok 4\.7/ }));
+      expect(screen.getByText("GPT-5.6 Sol")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: /GPT-5\.6 Sol/ }));
       fireEvent.click(screen.getByRole("tab", { name: "Claude Code" }));
       expect(screen.getByRole("radio", { name: "1M" }).getAttribute("aria-checked")).toBe("true");
       expect(screen.getByRole("radio", { name: "max" }).getAttribute("aria-checked")).toBe("true");
@@ -264,14 +264,13 @@ describe("跨端模型偏好与本机隔离", () => {
 
   it("仅浏览不提交；远端偏好更新不覆盖新建手选草稿与草稿正文", async () => {
     const hubA = await makeHub("hub-a", "主力 Mac", {
-      last_provider: "cursor",
+      last_provider: "agy",
       by_provider: {
-        cursor: {
-          model: "grok-4.7",
+        agy: {
+          model: "gemini-4-neon",
           effort: "high",
           fast: false,
           thinking: false,
-          context_tier: "256k",
         },
         codex: { model: "gpt-5.6-mini", effort: "high", fast: false, thinking: false },
       },
@@ -279,15 +278,15 @@ describe("跨端模型偏好与本机隔离", () => {
     const { bridge, commands, emitSettings } = makeMultiHubBridge([hubA]);
     const stop = startConnection(bridge);
     try {
-      await waitFor(() => expect(useMesh.getState().modelPrefs.last_provider).toBe("cursor"));
+      await waitFor(() => expect(useMesh.getState().modelPrefs.last_provider).toBe("agy"));
       openNewChat({ noDir: true });
       const view = render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
 
       const before = commands.length;
-      fireEvent.click(screen.getByRole("button", { name: /Grok 4\.7/ }));
+      fireEvent.click(screen.getByRole("button", { name: /Gemini 4 Neon/ }));
       fireEvent.click(screen.getByRole("tab", { name: "Codex" }));
       expect(commands.slice(before)).toEqual([]);
-      expect(useMesh.getState().modelPrefs.last_provider).toBe("cursor");
+      expect(useMesh.getState().modelPrefs.last_provider).toBe("agy");
 
       fireEvent.click(screen.getByRole("button", { name: "使用此模型" }));
       fireEvent.change(screen.getByRole("textbox"), { target: { value: "保留我的草稿" } });
@@ -327,8 +326,8 @@ describe("跨端模型偏好与本机隔离", () => {
     const existing = makeSession({
       id: "s-keep",
       title: "已有会话",
-      provider: "cursor",
-      model: "grok-4.7",
+      provider: "agy",
+      model: "gemini-4-neon",
       effort: "low",
       agent_models: {
         claude: {
@@ -349,7 +348,7 @@ describe("跨端模型偏好与本机隔离", () => {
       modelPrefs: {
         last_provider: "claude",
         by_provider: {
-          cursor: { model: "composer-2.5", fast: true, thinking: false },
+          agy: { model: "gemini-4-neon", fast: false, thinking: false },
           claude: {
             model: "sonnet",
             effort: "low",
@@ -374,11 +373,11 @@ describe("跨端模型偏好与本机隔离", () => {
   it("模型下线、参数失效与旧 Hub 缺省安全回落默认档位", async () => {
     const offline = resolveNewChatChoice(
       PROVIDERS,
-      { cursor: ["grok-4.7"] },
+      { agy: ["gemini-4-neon"] },
       {
-        last_provider: "cursor",
+        last_provider: "agy",
         by_provider: {
-          cursor: {
+          agy: {
             model: "retired",
             effort: "ultra",
             fast: true,
@@ -390,12 +389,12 @@ describe("跨端模型偏好与本机隔离", () => {
       null,
     );
     expect(offline?.choice).toEqual({
-      provider: "cursor",
-      model: "grok-4.7",
-      effort: "medium",
+      provider: "agy",
+      model: "gemini-4-neon",
+      effort: "high",
       fast: false,
       thinking: false,
-      context_tier: "256k",
+      context_tier: null,
     });
 
     const badParams = resolveNewChatChoice(

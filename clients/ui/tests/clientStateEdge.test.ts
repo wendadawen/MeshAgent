@@ -73,7 +73,7 @@ describe("client 队列、归档、草稿与更新边界回归", () => {
     await expect(
       mockBridge.invoke(MOCK_HUB_ID, {
         type: "cancel_queued_message",
-        session_id: "s-cursor",
+        session_id: "s-agy",
         queue_id: "missing-q",
       }),
     ).rejects.toMatchObject({ code: "not_found" });

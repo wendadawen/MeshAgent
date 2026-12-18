@@ -342,12 +342,6 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
           buckets: [mkBucket("5 小时", 78), mkBucket("7 天", 36)],
         },
         {
-          provider: "cursor",
-          logged_in: true,
-          plan_label: "Pro",
-          buckets: [mkBucket("本账期套餐", 0), mkBucket("按量上限", 75)],
-        },
-        {
           provider: "agy",
           logged_in: true,
           plan_label: "Antigravity",
@@ -385,20 +379,6 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     expect(zeroBtn).not.toBeNull();
     expect(zeroBtn?.getAttribute("title")).toContain("已用尽 · 其他可用");
     view2.unmount();
-
-    // 3. Cursor 套餐归零但按量上限有 75% 时，匹配按量 75%
-    const cursorSession = makeSession({
-      id: "s-cur",
-      title: "Cursor",
-      provider: "cursor",
-      model: "grok-4.7",
-    });
-    const view3 = render(
-      <TopBar session={cursorSession} narrow={false} collapsed={false} onExpand={() => {}} />,
-    );
-    const curBtn = view3.container.querySelector('button[aria-label^="会话与额度"]');
-    expect(curBtn?.getAttribute("title")).toContain("按量 剩余 75%");
-    view3.unmount();
   });
 
   it("SessionList 仅按主会话组织，不再渲染子会话树、展开按钮或批量清理已完成子会话菜单", () => {

@@ -67,15 +67,6 @@ function pickProviderPrimaryBucket(
     const matched = official.filter((b) => matchesAgyModelPool(model, b.label));
     if (matched.length > 0) return pickMinRemaining(matched);
   }
-  if (provider === "cursor") {
-    const plan = official.find((b) => b.label.includes("套餐") || b.label.includes("账期"));
-    const onDemand = official.find((b) => b.label.includes("按量"));
-    if (plan) {
-      if ((plan.remaining_percent ?? 0) > 0) return plan;
-      if (onDemand && (onDemand.remaining_percent ?? 0) > 0) return onDemand;
-      return plan;
-    }
-  }
   return pickMinRemaining(official);
 }
 

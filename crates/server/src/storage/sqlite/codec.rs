@@ -379,6 +379,7 @@ pub(super) async fn init_schema_with(
     // 先只读检查，拒绝旧库或未知版本时不开启写事务、不改写原文件。
     if matches!(inspect_schema(conn).await?, SchemaState::ReadyV4) {
         legacy::cleanup_legacy_v4_artifacts(conn).await?;
+        legacy::cleanup_cursor_artifacts(conn).await?;
         return Ok(());
     }
 
@@ -392,6 +393,7 @@ pub(super) async fn init_schema_with(
             .await
             .map_err(|err| StoreError::Init(err.to_string()))?;
         legacy::cleanup_legacy_v4_artifacts(conn).await?;
+        legacy::cleanup_cursor_artifacts(conn).await?;
         return Ok(());
     }
     for stmt in stmts {

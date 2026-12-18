@@ -237,12 +237,6 @@ export const ICONS = {
 export type IconName = keyof typeof ICONS;
 
 export const VENDOR_GLYPHS: Record<ProviderKind, ReactNode> = {
-  cursor: (
-    <>
-      <path d="M12 2.6l8.1 4.7v9.4L12 21.4l-8.1-4.7V7.3z" />
-      <path d="M4.2 7.4L12 12l7.8-4.6M12 12v9.1" />
-    </>
-  ),
   agy: (
     <>
       <path d="M4 19.5L12 4.2l8 15.3" />

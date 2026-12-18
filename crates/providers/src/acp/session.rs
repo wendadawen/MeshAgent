@@ -12,7 +12,7 @@ use tracing::debug;
 
 use crate::acp::AcpAdapter;
 use crate::acp::conn::{AcpState, DesiredModel};
-use crate::acp::map::{build_prompt_blocks_with_runtime, parse_prompt_usage, permission_outcome};
+use crate::acp::map::{build_prompt_blocks, parse_prompt_usage, permission_outcome};
 use crate::acp::models::AcpModel;
 use crate::acp::prompt::ActivePrompt;
 use crate::session_kit::{
@@ -119,12 +119,9 @@ impl DriverSession for AcpSession {
             return Ok(());
         };
         {
-            let mut active = self.state.active_prompt.lock().await;
+            let _active = self.state.active_prompt.lock().await;
             if self.state.flags.current() != Some(turn_gen) {
                 return Ok(());
-            }
-            if let Some(prompt) = active.as_mut() {
-                prompt.discard_error_frame();
             }
         }
         self.state.cancel_pending_approvals().await;
@@ -217,10 +214,10 @@ async fn run_turn(state: Arc<AcpState>, input: TurnInput, turn_gen: u64, cancel_
             (false, true, None, usage)
         }
         Ok((_, usage)) => {
-            let error = prompt
-                .and_then(ActivePrompt::finish)
-                .map(|frame| redacted_error(frame.code, frame.detail.trim(), &state.mcp_servers));
-            (error.is_none(), false, error, usage)
+            if let Some(p) = prompt {
+                p.finish();
+            }
+            (true, false, None, usage)
         }
         Err(_) if state.flags.is_cancelled() => (false, true, None, None),
         Err(err) => {
@@ -231,22 +228,15 @@ async fn run_turn(state: Arc<AcpState>, input: TurnInput, turn_gen: u64, cancel_
                         && state.conn.get_alive().await.is_none()
                 }
             };
-            let error = if let Some(frame) = prompt.and_then(ActivePrompt::take_error_frame) {
-                redacted_error(frame.code, frame.detail.trim(), &state.mcp_servers)
+            let code = if conn_closed {
+                ErrorCode::AgentConnection
             } else {
-                let code = if conn_closed {
-                    ErrorCode::AgentConnection
-                } else {
-                    ErrorCode::TurnFailed
-                };
-                redacted_error(code, &err.to_string(), &state.mcp_servers)
+                ErrorCode::TurnFailed
             };
+            let error = redacted_error(code, &err.to_string(), &state.mcp_servers);
             (false, false, Some(error), None)
         }
     };
-    if ok && let Some(live) = state.conn.get().await {
-        *live.pending_runtime_prompt.lock().await = None;
-    }
     // 若本轮在 Ask 模式下批准过 `allow_always`，或轮中从 Auto 切回 Ask，必须在释放 turn_active 前关闭连接清除永久放行缓存。
     state.reset_allow_always_conn().await;
     state.finish_turn(turn_gen, ok, interrupted, error, usage);
@@ -276,7 +266,6 @@ async fn execute_turn(
         state.events.clone(),
     ));
 
-    let runtime_prompt = live.pending_runtime_prompt.lock().await.clone();
     if !state.flags.running(turn_gen) {
         return Ok(("cancelled".into(), None));
     }
@@ -284,7 +273,7 @@ async fn execute_turn(
         "session/prompt",
         json!({
             "sessionId": live.session_id,
-            "prompt": build_prompt_blocks_with_runtime(input, runtime_prompt.as_deref()),
+            "prompt": build_prompt_blocks(input),
         }),
         None,
     );

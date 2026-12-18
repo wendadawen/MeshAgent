@@ -22,8 +22,8 @@ describe("linkRouter", () => {
         makeSession({
           id: "s1",
           title: "测试",
-          provider: "cursor",
-          model: "grok-4.7",
+          provider: "agy",
+          model: "gemini-4-neon",
           cwd: "/Users/me/code/demo-app",
         }),
       ],

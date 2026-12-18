@@ -1,4 +1,4 @@
-//! 跨厂商结构化提问解析与多题回答映射（供 Codex / Claude / Agy / Cursor 复用，零 I/O）。
+//! 跨厂商结构化提问解析与多题回答映射（供 Codex / Claude / Agy 复用，零 I/O）。
 
 use mesh_protocol::{QuestionItem, QuestionOption};
 use serde_json::Value;
@@ -42,7 +42,7 @@ pub(crate) fn parse_question_or_prompt(
     })
 }
 
-/// 从结构化 `questions` JSON 数组解析单题或多题提问（兼容 Codex 同步/异步、Claude、Cursor/Agy）。
+/// 从结构化 `questions` JSON 数组解析单题或多题提问（兼容 Codex 同步/异步、Claude、Agy）。
 pub(crate) fn parse_structured_questions(raw_questions: &[Value]) -> Option<ParsedQuestionSet> {
     let mut items = Vec::new();
     let mut keys = Vec::new();

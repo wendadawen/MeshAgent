@@ -380,7 +380,7 @@ it("授权修改从刚读取的 Hub 快照重建，不带回旧表中已撤销�
       return { type: "hub_settings", ...settings };
     },
   });
-  useMesh.setState({ delegatedModels: { cursor: ["已撤销"] } });
+  useMesh.setState({ delegatedModels: { agy: ["已撤销"] } });
   expect(await toggleDelegatedModel("codex", "m")).toBe(true);
   expect(submitted).toEqual({ claude: ["远端"], codex: ["m"] });
 });
@@ -493,7 +493,7 @@ it("Mock 可恢复真实待决，拒绝错号和错类型，按开轮模型和�
 });
 it("Mock 压缩边界、配置校验、K/M 规范化和 UTF-8 文件大小对齐", async () => {
   const call = await bootMock();
-  const session_id = "s-cursor";
+  const session_id = "s-agy";
   const patch = {
     type: "update_hub_settings",
     name: null,

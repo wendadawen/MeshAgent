@@ -3,4 +3,4 @@
 /**
  * 支持的 Agent 厂商标识。
  */
-export type ProviderKind = "cursor" | "mock" | "codex" | "claude" | "agy";
+export type ProviderKind = "mock" | "codex" | "claude" | "agy";

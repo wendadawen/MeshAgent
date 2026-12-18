@@ -162,11 +162,23 @@ it("支持原生插话的 Agent 在忙时输入单钮提交走 steer，不支持
   );
 
   vi.mocked(connection.invoke).mockClear();
-  const runningCursor = { ...session, provider: "cursor" as const, status: "running" as const };
+  const runningNoSteer = { ...session, provider: "mock" as const, status: "running" as const };
+  useMesh.setState({
+    providers: [
+      ...PROVIDERS,
+      {
+        ...PROVIDERS[0]!,
+        kind: "mock",
+        label: "Mock",
+        native_steer: false,
+        native_compact: false,
+      },
+    ],
+  });
   view.rerender(
     <>
-      <Composer session={runningCursor} />
-      <SessionInfo session={runningCursor} />
+      <Composer session={runningNoSteer} />
+      <SessionInfo session={runningNoSteer} />
     </>,
   );
   // 空输入显示单停止按钮；输入后显示单排队按钮，且不展示伪造的插话或压缩能力。

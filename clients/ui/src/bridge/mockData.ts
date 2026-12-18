@@ -95,27 +95,6 @@ const mkModel = (id: string, label: string, extra?: Partial<ModelInfo>): ModelIn
 
 export const PROVIDERS: ProviderInfo[] = [
   {
-    kind: "cursor",
-    native_steer: false,
-    native_compact: false,
-    label: "Cursor CLI",
-    protocol: "ACP",
-    available: true,
-    version: "2026.12.04-3564be9",
-    default_model: "grok-4.7",
-    auto_compact: { mode: "cloud_managed" },
-    models: [
-      mkModel("grok-4.7", "Grok 4.7", {
-        efforts: STD_EFFORTS,
-        default_effort: "medium",
-        supports_fast: true,
-        context_tiers: ["256k"],
-        default_context_tier: "256k",
-      }),
-      mkModel("composer-2.5", "Composer 2.5", { supports_fast: true }),
-    ],
-  },
-  {
     kind: "agy",
     native_steer: false,
     native_compact: true,
@@ -220,10 +199,11 @@ export function initialSessions(): Session[] {
   const ago = (min: number) => Date.now() - min * 60_000;
   return [
     makeSession({
-      id: "s-cursor",
+      id: "s-agy",
       title: "梳理 CLI 配置",
-      provider: "cursor",
-      model: "grok-4.7",
+      provider: "agy",
+      model: "gemini-4-neon",
+      effort: "high",
       context_used: 24_800,
       updated_at: ago(2),
     }),
@@ -265,7 +245,7 @@ export function initialSessions(): Session[] {
 }
 
 const CITATION_REPLY =
-  '配置文件在这里：\n\n```1:7:/Users/me/.cursor/cli-config.json\n{\n  "permissions": { "allow": ["Shell(ls)"] }\n}\n```\n\n- `permissions.allow` 控制无需确认的命令\n- 改完后**重启会话**生效';
+  '配置文件在这里：\n\n```1:7:/Users/me/.gemini/config/settings.json\n{\n  "permissions": { "allow": ["ls"] }\n}\n```\n\n- `permissions.allow` 控制无需确认的命令\n- 改完后**重启会话**生效';
 
 /** 每个会话的示例历史事件。 */
 export function seedEvents(): { sessionId: string; event: Event }[] {
@@ -295,19 +275,19 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
     { type: "tool_finished", call_id: id, ok, output_summary: output },
   ];
 
-  add("s-cursor", [
+  add("s-agy", [
     { type: "user_message", text: "cli 的权限配置在哪里？", images: [] },
     { type: "turn_started", turn_id: "c1", kind: "chat" },
-    { type: "thinking_delta", text: "先读取 Cursor CLI 的配置文件，确认权限字段的位置。" },
+    { type: "thinking_delta", text: "先读取 Antigravity CLI 的配置文件，确认权限字段的位置。" },
     ...tool(
       "c1-read",
       "read",
-      "Read /Users/me/.cursor/cli-config.json",
+      "Read /Users/me/.gemini/config/settings.json",
       true,
-      '{\n  "permissions": { "allow": ["Shell(ls)"] }\n}',
+      '{\n  "permissions": { "allow": ["ls"] }\n}',
     ),
     { type: "text_delta", text: CITATION_REPLY },
-    done("c1", 12_400, "grok-4.7 · medium"),
+    done("c1", 12_400, "gemini-4-neon · high"),
   ]);
 
   const appr: Event[] = [

@@ -13,8 +13,8 @@ import type { Reply } from "../src/protocol";
 const previous = makeSession({
   id: "old",
   title: "另一个任务",
-  provider: "cursor",
-  model: "grok-4.7",
+  provider: "agy",
+  model: "gemini-4-neon",
 });
 const created = { ...previous, id: "new", title: "" };
 const input = {

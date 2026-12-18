@@ -43,8 +43,6 @@ pub(super) struct LiveConn {
     available_models: Vec<AcpModel>,
     parameterized: bool,
     applied_model: Mutex<Option<DesiredModel>>,
-    /// 仅在服务端未开放原生 systemPrompt 且本次新建原生线程时有值，首轮成功后清空。
-    pub pending_runtime_prompt: Mutex<Option<String>>,
     /// 记录本连接是否曾向 ACP 回复过 `allow_always`；在 `Ask` 模式下需重启该连接清除永久放行缓存。
     pub used_allow_always: AtomicBool,
 }
@@ -72,7 +70,6 @@ impl LiveConn {
             available_models: Vec::new(),
             parameterized: false,
             applied_model: Mutex::new(None),
-            pending_runtime_prompt: Mutex::new(None),
             used_allow_always: AtomicBool::new(false),
         }
     }
@@ -146,17 +143,12 @@ impl AcpState {
         let cwd_text = utf8_path(&self.cwd)?;
         let saved_id = self.external_id.lock().await.clone();
         let supports_parameters = self.adapter.parameterized_picker();
-        let capabilities = if supports_parameters {
-            json!({"_meta":{"parameterizedModelPicker": true}})
-        } else {
-            json!({})
-        };
         let (rpc, init, guard) = JsonRpcClient::launch_with_init(
             &bin,
             &args,
             &self.cwd,
             &[],
-            json!({ "protocolVersion": 1, "clientCapabilities": capabilities }),
+            json!({ "protocolVersion": 1, "clientCapabilities": {} }),
             INIT_TIMEOUT,
             |rpc, inbound_rx| {
                 tokio::spawn(pump_inbound(Arc::clone(self), rpc, inbound_rx));
@@ -175,8 +167,8 @@ impl AcpState {
             self.system_prompt.as_deref(),
         )
         .await;
-        let (session_id, session_res, reset_reason, is_new_session) = match opened {
-            Ok(quad) => quad,
+        let (session_id, session_res, reset_reason) = match opened {
+            Ok(triple) => triple,
             Err(err) => {
                 rpc.shutdown().await;
                 guard.disarm();
@@ -196,17 +188,12 @@ impl AcpState {
                 self.cached_models.lock().await.clone()
             }
         };
-        let pending_runtime_prompt = (prompt_mode == AcpSystemPromptMode::PromptFallback
-            && is_new_session)
-            .then(|| self.system_prompt.clone())
-            .flatten();
         let live = Arc::new(LiveConn {
             rpc: Arc::clone(&rpc),
             session_id: session_id.clone(),
             available_models,
             parameterized: supports_parameters && super::parameters::available(&session_res),
             applied_model: Mutex::new(None),
-            pending_runtime_prompt: Mutex::new(pending_runtime_prompt),
             used_allow_always: AtomicBool::new(false),
         });
         if let Err(err) = self.sync_model(&live).await {
@@ -297,9 +284,9 @@ async fn open_or_load_session(
     saved_id: Option<String>,
     cwd: &str,
     mcp_json: &Value,
-    prompt_mode: AcpSystemPromptMode,
+    prompt_mode: Option<AcpSystemPromptMode>,
     system_prompt: Option<&str>,
-) -> Result<(String, Value, Option<String>, bool), ProviderError> {
+) -> Result<(String, Value, Option<String>), ProviderError> {
     let mut reset_reason = None;
     if let Some(existing_id) = saved_id {
         let mut params = json!({ "sessionId": existing_id, "cwd": cwd, "mcpServers": mcp_json });
@@ -316,7 +303,7 @@ async fn open_or_load_session(
                         "ACP 续聊返回了不同的会话编号，已拒绝继续".into(),
                     ));
                 }
-                return Ok((existing_id, res, None, false));
+                return Ok((existing_id, res, None));
             }
             Err(RpcFailure::Remote(err)) if !rpc.is_closed() => {
                 warn!("ACP session/load 失败，回退新建会话: {err}");
@@ -336,7 +323,7 @@ async fn open_or_load_session(
         .filter(|id| !id.is_empty())
         .ok_or_else(|| ProviderError::Process("ACP session/new 未返回 sessionId".into()))?
         .to_string();
-    Ok((sid, res, reset_reason, true))
+    Ok((sid, res, reset_reason))
 }
 
 pub(super) async fn pump_inbound(
@@ -351,26 +338,19 @@ pub(super) async fn pump_inbound(
                     && let Some(prompt) = state.active_prompt.lock().await.as_mut()
                     && prompt.owns(&rpc, &params)
                 {
-                    prompt.update(state.adapter.as_ref(), &params).await;
+                    prompt.update(&params).await;
                 }
             }
             RpcInbound::Request { id, method, params }
                 if method == "session/request_permission" =>
             {
                 let cancelled = state.flags.is_cancelled();
-                let owned = {
-                    let mut guard = state.active_prompt.lock().await;
-                    match guard.as_mut() {
-                        Some(p) if p.owns(&rpc, &params) => {
-                            if !cancelled {
-                                // 本会话继续发起工具权限审批，说明此前暂存的候选错误文本并非断流尾帧。
-                                p.flush_error_frame();
-                            }
-                            true
-                        }
-                        _ => false,
-                    }
-                };
+                let owned = state
+                    .active_prompt
+                    .lock()
+                    .await
+                    .as_ref()
+                    .is_some_and(|p| p.owns(&rpc, &params));
                 if owned && !cancelled {
                     handle_permission(&state, &rpc, id, &params).await;
                 } else {
@@ -393,7 +373,7 @@ pub(super) async fn pump_inbound(
                     flags: &state.flags,
                     events: &state.events,
                 };
-                // ACP 回合由 `run_turn` 独占收尾（保留断流错误帧并区分 `AgentConnection`），
+                // ACP 回合由 `run_turn` 独占收尾（区分 `AgentConnection`），
                 // 此处绝不代结 `turn_gen`，避免旧连接延迟关闭误杀下一轮 `ensure_ready` 中的新回合。
                 let owned = on_conn_closed(
                     &state.conn,

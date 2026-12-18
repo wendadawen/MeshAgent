@@ -1,7 +1,11 @@
 // 协作模拟测试夹具：提供 4 项 8 轮主子协作数据与回放/归档/停止全部契约模拟。
 
 import type { ClientBridge } from "../../src/bridge/interface";
-import { createMockBridge, type MockBridgeContext, type MockBridgeExtension } from "../../src/bridge/mock";
+import {
+  createMockBridge,
+  type MockBridgeContext,
+  type MockBridgeExtension,
+} from "../../src/bridge/mock";
 import { makeSession } from "../../src/bridge/mockData";
 import { mockError } from "../../src/bridge/mockHub";
 import type { CollabChild, CollabTurn, Command, Event, Reply, Session } from "../../src/protocol";
@@ -32,12 +36,15 @@ const fin = (id: string, s: Session, ok: boolean, interrupted = false, detail?: 
 
 const SEEDS = [
   ["协议核对", "claude", "sonnet", "idle", "done", true, "快照与分页边界已核对。"],
-  ["手机视口", "cursor", "grok-4.7", "idle", "done", false, "窄屏展开与停止不遮挡输入区。"],
+  ["手机视口", "agy", "gemini-4-neon", "idle", "done", false, "窄屏展开与停止不遮挡输入区。"],
   ["桌面焦点", "agy", "gemini-4-neon", "error", "error", false, "切回主会话后焦点未恢复。"],
   ["归档压测", "codex", "gpt-5.6-mini", "running", "running", false, "正在复核断连与归档边界..."],
 ] as const;
 
-export function createMockCollab(ctx: MockBridgeContext, scenario: MockScenario): MockBridgeExtension {
+export function createMockCollab(
+  ctx: MockBridgeContext,
+  scenario: MockScenario,
+): MockBridgeExtension {
   const turns: CollabTurn[] = [];
   const find = (id: string) => ctx.sessions.find((s) => s.id === id);
   const need = (id: string) => {
@@ -64,7 +71,10 @@ export function createMockCollab(ctx: MockBridgeContext, scenario: MockScenario)
     const end =
       st === "running"
         ? null
-        : ctx.push(s.id, fin(tid, s, st === "done", false, st === "error" ? "焦点回归校验失败" : undefined));
+        : ctx.push(
+            s.id,
+            fin(tid, s, st === "done", false, st === "error" ? "焦点回归校验失败" : undefined),
+          );
     turns.push({
       turn_id: tid,
       parent_id: COLLAB_PARENT_ID,
@@ -138,7 +148,8 @@ export function createMockCollab(ctx: MockBridgeContext, scenario: MockScenario)
     const hadRun = ctx.stop(s.id);
     if (!hadRun && !isBusy(s)) return false;
     if (!hadRun) {
-      const open = pid && turns.find((t) => t.parent_id === pid && t.child_id === s.id && t.end_seq === null);
+      const open =
+        pid && turns.find((t) => t.parent_id === pid && t.child_id === s.id && t.end_seq === null);
       if (open) closeTurns(pid, s.id, ctx.push(s.id, fin(open.turn_id, s, false, true)));
       ctx.patch(s.id, { status: "idle", unread: false });
     }
@@ -174,7 +185,10 @@ export function createMockCollab(ctx: MockBridgeContext, scenario: MockScenario)
           throw mockError("invalid_input", "目标会话不是顶层主会话");
         if (need(cmd.child_id).parent_id !== cmd.parent_id) throw mockError("not_found");
         const turn = turns.find(
-          (t) => t.parent_id === cmd.parent_id && t.child_id === cmd.child_id && t.turn_id === cmd.turn_id,
+          (t) =>
+            t.parent_id === cmd.parent_id &&
+            t.child_id === cmd.child_id &&
+            t.turn_id === cmd.turn_id,
         );
         if (!turn) throw mockError("not_found");
         const min = Math.max(turn.start_seq ?? 0, cmd.after_seq != null ? cmd.after_seq + 1 : 0);
@@ -187,7 +201,11 @@ export function createMockCollab(ctx: MockBridgeContext, scenario: MockScenario)
             (turn.end_seq === null || e.seq <= turn.end_seq),
         );
         const limit = Math.min(499, Math.max(1, cmd.limit ?? 200));
-        return { type: "collab_turn_events", events: evs.slice(0, limit), has_more: evs.length > limit };
+        return {
+          type: "collab_turn_events",
+          events: evs.slice(0, limit),
+          has_more: evs.length > limit,
+        };
       }
       case "interrupt_session":
       case "interrupt_session_all": {
@@ -211,7 +229,10 @@ export function createMockCollab(ctx: MockBridgeContext, scenario: MockScenario)
             unread: false,
             ...(cmd.archived ? { pinned_at: null } : {}),
           };
-          for (const t of [s, ...ctx.sessions.filter((c) => c.parent_id === s.id && c.archived !== cmd.archived)]) {
+          for (const t of [
+            s,
+            ...ctx.sessions.filter((c) => c.parent_id === s.id && c.archived !== cmd.archived),
+          ]) {
             if (cmd.archived) stopOne(t, t.parent_id);
             ctx.patch(t.id, p);
           }

@@ -249,7 +249,7 @@ mod tests {
         let include_models = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut reg = ProviderRegistry::new();
         reg.register(Arc::new(CountingDriver {
-            kind: ProviderKind::Cursor,
+            kind: ProviderKind::Agy,
             calls: Arc::clone(&calls),
             include_models: Arc::clone(&include_models),
         }));
@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         // probe_one 与 probe_all 共享同一份缓存
-        let single = reg.probe_one(ProviderKind::Cursor).await;
+        let single = reg.probe_one(ProviderKind::Agy).await;
         assert_eq!(
             single.as_ref().and_then(|p| p.version.as_deref()),
             Some("v2")
