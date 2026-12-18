@@ -161,6 +161,13 @@ impl ConnIo {
         self.sent_hb_seq.load(Ordering::Acquire)
     }
 
+    /// 立即中止读写任务而不等待网络层 `close()` 超时（用于半开旧连接被替代连接接管）。
+    pub(super) fn abort_tasks(&mut self) {
+        if let Some(tasks) = self.tasks.take() {
+            drop(tasks);
+        }
+    }
+
     pub(super) async fn shutdown(mut self, end: &SessionEnd, pending: Pending, hub_id: &str) {
         if let Some(mut tasks) = self.tasks.take() {
             // 仅主动关闭允许有界排空。异常退出先取消写任务并等待其析构，不能在报错后继续发送旧命令。

@@ -1,12 +1,17 @@
 //! 单连接定时与关闭行为回归。
 
 use std::sync::atomic::AtomicU64;
+use std::time::{Duration, SystemTime};
 
-use mesh_protocol::Event;
-use tokio::sync::oneshot;
+use mesh_protocol::{Event, EventEnvelope};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
-use super::super::io::{ConnIo, ConnTasks, OutboundRpc, Pending};
+use super::super::beat::{reap_abandoned, resumed};
+use super::super::io::{ConnIo, ConnTasks, OutboundHeartbeat, OutboundRpc, Pending};
 use super::*;
+use crate::frames::FrameSlots;
+use crate::traits::ConnectorError;
 
 #[test]
 fn normal_idle_wait_does_not_trigger_a_second_heartbeat() {

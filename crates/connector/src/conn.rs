@@ -1,9 +1,14 @@
-//! 单条 Hub 长连接：局域网优先、强心跳、退避重连与 `since_seq` 续传。
+//! 单条 Hub 长连接：局域网优先、强心跳、抖动退避重连、唤醒竞速替换、`since_seq` 续传与中继→局域网回切。
 
+mod backoff;
+mod beat;
 mod io;
 pub(crate) mod pair;
+mod probe;
 mod routes;
 mod session;
+mod steady;
+mod switchback;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -17,6 +22,9 @@ use tokio::time::Instant;
 
 use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubEvent};
 
+use self::backoff::{grow_backoff, jitter_backoff, random_sample};
+use self::switchback::SwitchbackState;
+
 /// 默认桌面端心跳发送间隔。超过超时仍无下行帧则视为假死。
 pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 /// 默认单次 RPC 请求超时时间。
@@ -27,6 +35,22 @@ pub(crate) const MIN_HEALTHY_DURATION: Duration = Duration::from_secs(10);
 pub(crate) const REWAKE_DEBOUNCE: Duration = Duration::from_millis(400);
 /// 连续切网唤醒最多允许打断拨号/握手的次数，超限后放行当前拨号跑完，防止高频切网活锁。
 pub(crate) const MAX_CONSECUTIVE_REWAKES: u8 = 2;
+/// 切前台/切网唤醒探活后无下行帧即启动后台并行竞速替代连接的等待窗口。
+pub(crate) const PROBE_RACE_DELAY: Duration = Duration::from_millis(250);
+/// 有在途 RPC 且持续静默达到该时长时主动发起一次轻探活。
+pub(crate) const INFLIGHT_SILENT_CHECK: Duration = Duration::from_secs(2);
+/// 在途静默主动探活的最小间隔节流，防止长耗时请求期间形成探活风暴。
+pub(crate) const INFLIGHT_PROBE_COOLDOWN: Duration = Duration::from_secs(5);
+/// 重连退避上限（配合 ±25% 随机抖动，抑制断网恢复惊群与移动端后台耗电）。
+pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// 稳态中继→局域网探优基础周期。
+pub(crate) const SWITCHBACK_INTERVAL: Duration = Duration::from_secs(60);
+/// 成功回切局域网后的防乒乓冷却时长。
+pub(crate) const SWITCHBACK_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+/// 连续探优失败时的最大退避上限。
+pub(crate) const SWITCHBACK_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+/// 局域网探优单次拨号与握手超时。
+pub(crate) const SWITCHBACK_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 客户端运行形态预设：将桌面端与移动端的心跳/超时策略收敛为单一抽象，避免向外暴露零散时序参数。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -44,6 +68,9 @@ pub(crate) struct ConnTiming {
     pub heartbeat_interval: Duration,
     pub heartbeat_timeout: Duration,
     pub probe_timeout: Duration,
+    pub probe_race_delay: Duration,
+    pub inflight_silent_check: Duration,
+    pub inflight_probe_cooldown: Duration,
     pub request_timeout: Duration,
     pub handshake_timeout: Duration,
     pub connect_wait: Duration,
@@ -51,6 +78,10 @@ pub(crate) struct ConnTiming {
     pub backoff_max: Duration,
     pub min_healthy_duration: Duration,
     pub rewake_debounce: Duration,
+    pub switchback_interval: Duration,
+    pub switchback_cooldown: Duration,
+    pub switchback_backoff_max: Duration,
+    pub switchback_probe_timeout: Duration,
 }
 
 impl ConnTiming {
@@ -73,13 +104,20 @@ impl Default for ConnTiming {
             heartbeat_interval: HEARTBEAT_INTERVAL,
             heartbeat_timeout: HEARTBEAT_INTERVAL,
             probe_timeout: Duration::from_secs(4),
+            probe_race_delay: PROBE_RACE_DELAY,
+            inflight_silent_check: INFLIGHT_SILENT_CHECK,
+            inflight_probe_cooldown: INFLIGHT_PROBE_COOLDOWN,
             request_timeout: REQUEST_TIMEOUT,
             handshake_timeout: Duration::from_secs(10),
             connect_wait: Duration::from_secs(14),
             backoff_initial: Duration::from_millis(200),
-            backoff_max: Duration::from_secs(5),
+            backoff_max: BACKOFF_MAX,
             min_healthy_duration: MIN_HEALTHY_DURATION,
             rewake_debounce: REWAKE_DEBOUNCE,
+            switchback_interval: SWITCHBACK_INTERVAL,
+            switchback_cooldown: SWITCHBACK_COOLDOWN,
+            switchback_backoff_max: SWITCHBACK_BACKOFF_MAX,
+            switchback_probe_timeout: SWITCHBACK_PROBE_TIMEOUT,
         }
     }
 }
@@ -132,8 +170,16 @@ struct ConnMachine {
     synced: bool,
     attempt: u32,
     backoff: Duration,
+    /// 跨单次会话持久化的「中继 → 局域网」回切冷却与失败退避状态。
+    switchback: SwitchbackState,
     /// 握手成功后递增，和连接状态一起发布。
     session_seq: u64,
+}
+
+enum BackoffOutcome {
+    Elapsed,
+    Woke,
+    Cancelled,
 }
 
 pub(crate) fn spawn_conn(
@@ -159,6 +205,7 @@ pub(crate) fn spawn_conn(
             synced,
             attempt: 0,
             backoff,
+            switchback: SwitchbackState::default(),
             session_seq: 0,
         };
         machine.run().await;
@@ -184,8 +231,10 @@ impl ConnMachine {
                         "拨号或握手期间收到切网唤醒，立即中止旧链路并重新拨号"
                     );
                     self.fail_queued();
-                    self.last_rewake = Some(Instant::now());
+                    let now = Instant::now();
+                    self.last_rewake = Some(now);
                     self.consecutive_rewakes = self.consecutive_rewakes.saturating_add(1);
+                    self.switchback.on_wake(now);
                 }
                 SessionEnd::Rejected(error) => {
                     tracing::debug!(hub = %self.args.config.hub_id, %error, "Hub 拒绝连接，停止重连");
@@ -201,10 +250,19 @@ impl ConnMachine {
                     self.publish(ConnectionState::Reconnecting {
                         attempt: self.attempt,
                     });
-                    if self.wait_backoff().await.is_err() {
-                        break;
+                    match self.wait_backoff().await {
+                        BackoffOutcome::Cancelled => break,
+                        BackoffOutcome::Elapsed => {
+                            self.backoff = grow_backoff(self.backoff, self.args.timing.backoff_max);
+                        }
+                        BackoffOutcome::Woke => {
+                            // 切网/前台唤醒立即清零退避并重置探优失败退避，立刻重连。
+                            self.backoff = self.args.timing.backoff_initial;
+                            self.last_rewake = None;
+                            self.consecutive_rewakes = 0;
+                            self.switchback.on_wake(Instant::now());
+                        }
                     }
-                    self.backoff = grow_backoff(self.backoff, self.args.timing.backoff_max);
                 }
             }
         }
@@ -248,24 +306,25 @@ impl ConnMachine {
         }
     }
 
-    async fn wait_backoff(&mut self) -> Result<(), ()> {
+    async fn wait_backoff(&mut self) -> BackoffOutcome {
         let mut cancel_rx = self.cancel_rx.clone();
-        let sleep = tokio::time::sleep(self.backoff);
+        let delay = jitter_backoff(self.backoff, self.args.timing.backoff_max, random_sample());
+        let sleep = tokio::time::sleep(delay);
         tokio::pin!(sleep);
         loop {
             tokio::select! {
                 biased;
-                _ = until_cancelled(&mut cancel_rx) => return Err(()),
+                _ = until_cancelled(&mut cancel_rx) => return BackoffOutcome::Cancelled,
                 rpc = self.rpc_rx.recv() => match rpc {
                     Some(rpc) => {
                         let _ = rpc
                             .reply_tx
                             .send(Err(ConnectorError::Disconnected(self.hub_id().to_owned())));
                     }
-                    None => return Err(()),
+                    None => return BackoffOutcome::Cancelled,
                 },
-                _ = wait_wake(&mut self.wake_rx) => return Ok(()),
-                _ = &mut sleep => return Ok(()),
+                _ = wait_wake(&mut self.wake_rx) => return BackoffOutcome::Woke,
+                _ = &mut sleep => return BackoffOutcome::Elapsed,
             }
         }
     }
@@ -299,13 +358,6 @@ async fn wait_rewake(wake_rx: &mut watch::Receiver<u64>, ready_at: Option<Instan
     let _ = wake_rx.borrow_and_update();
 }
 
-fn grow_backoff(current: Duration, max: Duration) -> Duration {
-    match current.checked_mul(2) {
-        Some(next) => next.min(max),
-        None => max,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,10 +368,16 @@ mod tests {
         assert_eq!(mobile.heartbeat_interval, Duration::from_secs(12));
         assert_eq!(mobile.heartbeat_timeout, Duration::from_secs(15));
         assert_eq!(mobile.probe_timeout, Duration::from_secs(5));
+        assert_eq!(mobile.probe_race_delay, Duration::from_millis(250));
+        assert_eq!(mobile.inflight_silent_check, Duration::from_secs(2));
+        assert_eq!(mobile.backoff_max, Duration::from_secs(30));
 
         let desktop = ConnTiming::for_profile(ConnectionProfile::Desktop);
         assert_eq!(desktop.heartbeat_interval, Duration::from_secs(15));
         assert_eq!(desktop.heartbeat_timeout, Duration::from_secs(15));
         assert_eq!(desktop.probe_timeout, Duration::from_secs(4));
+        assert_eq!(desktop.probe_race_delay, Duration::from_millis(250));
+        assert_eq!(desktop.inflight_silent_check, Duration::from_secs(2));
+        assert_eq!(desktop.backoff_max, Duration::from_secs(30));
     }
 }

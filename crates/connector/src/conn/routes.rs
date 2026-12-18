@@ -22,22 +22,26 @@ pub(super) enum DialError {
     Transient(String),
 }
 
+pub(super) fn build_lan_endpoints(cfg: &HubConfig) -> Vec<Endpoint> {
+    if cfg.network_mode == NetworkMode::RelayOnly {
+        return Vec::new();
+    }
+    cfg.lan_urls
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|url| Endpoint::LanWs {
+            url: url.to_owned(),
+            expected_pub_key: cfg.hub_pub_key.clone(),
+        })
+        .collect()
+}
+
 pub(super) fn build_endpoints(cfg: &HubConfig) -> Vec<(ConnectionVia, Vec<Endpoint>)> {
     let mut groups = Vec::new();
-    if cfg.network_mode != NetworkMode::RelayOnly {
-        let lan: Vec<Endpoint> = cfg
-            .lan_urls
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(|url| Endpoint::LanWs {
-                url: url.to_owned(),
-                expected_pub_key: cfg.hub_pub_key.clone(),
-            })
-            .collect();
-        if !lan.is_empty() {
-            groups.push((ConnectionVia::Lan, lan));
-        }
+    let lan = build_lan_endpoints(cfg);
+    if !lan.is_empty() {
+        groups.push((ConnectionVia::Lan, lan));
     }
     if cfg.network_mode != NetworkMode::LanOnly
         && let Some(url) = cfg
@@ -56,6 +60,58 @@ pub(super) fn build_endpoints(cfg: &HubConfig) -> Vec<(ConnectionVia, Vec<Endpoi
         ));
     }
     groups
+}
+
+/// 仅并发探测局域网直连候选（供稳态「中继 → 局域网」后台探优使用，绝不拨中继）。
+pub(super) async fn dial_lan_candidates(
+    dialer: &Arc<dyn Dialer>,
+    config: &HubConfig,
+    timeout: Duration,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> Result<(Box<dyn Channel>, ConnectionVia), DialError> {
+    if config.network_mode != NetworkMode::Auto {
+        return Err(DialError::NoEndpoints);
+    }
+    let endpoints = build_lan_endpoints(config);
+    if endpoints.is_empty() {
+        return Err(DialError::NoEndpoints);
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    for endpoint in endpoints {
+        let dialer = Arc::clone(dialer);
+        tasks.spawn(async move { dialer.connect(&endpoint).await });
+    }
+    let deadline = Instant::now() + timeout;
+    let mut cancel_owned = cancel_rx.cloned();
+    let mut last_error = String::from("局域网探优超时");
+    while !tasks.is_empty() {
+        let wait_cancel = async {
+            match cancel_owned.as_mut() {
+                Some(rx) => until_cancelled(rx).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = wait_cancel => {
+                tasks.abort_all();
+                return Err(DialError::Cancelled);
+            }
+            _ = sleep_until(deadline) => {
+                tasks.abort_all();
+                break;
+            }
+            Some(joined) = tasks.join_next() => match joined {
+                Ok(Ok(channel)) => {
+                    tasks.abort_all();
+                    return Ok((channel, ConnectionVia::Lan));
+                }
+                Ok(Err(err)) => last_error = err.to_string(),
+                Err(_) => {}
+            },
+        }
+    }
+    Err(DialError::Transient(last_error))
 }
 
 /// 按链路类型错峰并发竞速拨号（配对兑换与常驻连接共用），区分中继/局域网公钥失配与瞬态断网。
