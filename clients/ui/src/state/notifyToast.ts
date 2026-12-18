@@ -1,0 +1,179 @@
+// 聚焦窗口应用内可点击跳转 Toast 分流与过期自动撤回：
+// 维护稳定的 dedup tag 注册表，点击复用 notificationTarget 直达目标会话与锚点，
+// 在进入目标会话、审批/提问解决或会话归档时精准撤回对应 Toast。
+
+import type { NotifyTarget } from "../bridge/interface";
+import type { EventEnvelope } from "../protocol";
+import { cleanId } from "./format";
+import { dismissToast, toast, useMesh } from "./store";
+import type { Alert } from "./types";
+
+const MAX_NOTIFY_TOASTS = 3;
+const DONE_TOAST_MS = 8000;
+
+interface TrackedNotifyToast {
+  key: string;
+  toastId: number;
+  hubId: string;
+  sessionId: string;
+  kind: Alert["kind"];
+  requestId?: string;
+  turnId?: string;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+export type NotifyToastNavigator = (target: NotifyTarget) => void;
+
+let navigator: NotifyToastNavigator | null = null;
+const tracked = new Map<string, TrackedNotifyToast>();
+
+export function setNotifyToastNavigator(fn: NotifyToastNavigator | null) {
+  navigator = fn;
+}
+
+/** 仅在连接层已挂载应用内路由时才把通知转为可点击 Toast，避免无路由时出现无效跳转按钮。 */
+export function hasNotifyToastNavigator(): boolean {
+  return navigator !== null;
+}
+
+function buildToastKey(target: NotifyTarget): string | null {
+  const hubId = cleanId(target.hubId);
+  const sessionId = cleanId(target.sessionId);
+  if (!hubId || !sessionId) return null;
+  if (target.kind === "approval" || target.kind === "question") {
+    const reqId = cleanId(target.requestId);
+    return reqId
+      ? `req:${hubId}\0${sessionId}\0${reqId}`
+      : `kind:${hubId}\0${sessionId}\0${target.kind}`;
+  }
+  const turnId = cleanId(target.turnId);
+  return turnId
+    ? `turn:${hubId}\0${sessionId}\0${turnId}`
+    : `kind:${hubId}\0${sessionId}\0${target.kind}`;
+}
+
+function removeEntry(key: string) {
+  const entry = tracked.get(key);
+  if (!entry) return;
+  tracked.delete(key);
+  if (entry.timer) clearTimeout(entry.timer);
+  dismissToast(entry.toastId);
+}
+
+function syncTracked() {
+  const alive = new Set(useMesh.getState().toasts.map((t) => t.id));
+  for (const [key, entry] of Array.from(tracked.entries())) {
+    if (!alive.has(entry.toastId)) {
+      if (entry.timer) clearTimeout(entry.timer);
+      tracked.delete(key);
+    }
+  }
+}
+
+function pruneOverflow() {
+  syncTracked();
+  while (tracked.size > MAX_NOTIFY_TOASTS) {
+    const oldest = tracked.keys().next().value;
+    if (oldest === undefined) break;
+    removeEntry(oldest);
+  }
+}
+
+/** 发出带「前往查看」跳转动作的应用内通知 Toast，同键自动去重替换。 */
+export function showNotifyToast(alert: Alert, bodyText: string): number | null {
+  const target = alert.target;
+  if (!target) return null;
+  const hubId = cleanId(target.hubId);
+  const sessionId = cleanId(target.sessionId);
+  const key = buildToastKey(target);
+  if (!hubId || !sessionId || !key) return null;
+
+  // 若同 dedup key 已存在通知条，先撤回旧条再发新条避免重复堆叠。
+  removeEntry(key);
+
+  const label = `${alert.title} · ${bodyText}`;
+  const icon = alert.kind === "failed" || alert.kind === "approval" ? "alert" : "check";
+  const tone = alert.kind === "failed" ? "error" : "info";
+  const toastId = toast(label, icon, "", tone, {
+    label: "前往查看",
+    onClick: () => {
+      removeEntry(key);
+      navigator?.(target);
+    },
+  });
+
+  const entry: TrackedNotifyToast = {
+    key,
+    toastId,
+    hubId,
+    sessionId,
+    kind: target.kind,
+    ...(target.requestId ? { requestId: target.requestId } : {}),
+    ...(target.turnId ? { turnId: target.turnId } : {}),
+  };
+  if (alert.kind === "done" || alert.kind === "failed") {
+    entry.timer = setTimeout(() => removeEntry(key), DONE_TOAST_MS);
+  }
+  tracked.set(key, entry);
+  pruneOverflow();
+  return toastId;
+}
+
+/** 用户进入目标会话时自动撤回该会话下的所有过期应用内通知 Toast。 */
+export function dismissNotifyToastsForSession(hubId: string | null, sessionId: string | null) {
+  const cleanHub = cleanId(hubId);
+  const cleanSid = cleanId(sessionId);
+  if (!cleanHub || !cleanSid) return;
+  for (const [key, entry] of Array.from(tracked.entries())) {
+    if (entry.hubId === cleanHub && entry.sessionId === cleanSid) removeEntry(key);
+  }
+}
+
+/** 审批或提问已解决时精准撤回对应 requestId 的应用内通知 Toast。 */
+export function dismissNotifyToastForRequest(
+  hubId: string | null,
+  sessionId: string | null,
+  requestId: string | null | undefined,
+) {
+  const cleanHub = cleanId(hubId);
+  const cleanSid = cleanId(sessionId);
+  const cleanReq = cleanId(requestId);
+  if (!cleanHub || !cleanSid || !cleanReq) return;
+  const key = `req:${cleanHub}\0${cleanSid}\0${cleanReq}`;
+  removeEntry(key);
+}
+
+/** 批量检查实时事件，自动撤回已解决审批/提问或已归档会话的通知 Toast。 */
+export function dismissNotifyToastsForBatch(hubId: string | null, batch: EventEnvelope[]) {
+  const cleanHub = cleanId(hubId);
+  if (!cleanHub || batch.length === 0 || tracked.size === 0) return;
+  for (const env of batch) {
+    const ev = env.event;
+    if (ev.type === "approval_resolved") {
+      dismissNotifyToastForRequest(cleanHub, env.session_id, ev.approval_id);
+    } else if (ev.type === "question_resolved") {
+      dismissNotifyToastForRequest(cleanHub, env.session_id, ev.question_id);
+    } else if (ev.type === "session_updated" && ev.session.archived) {
+      dismissNotifyToastsForSession(cleanHub, ev.session.id);
+    }
+  }
+}
+
+/** 切换或移除 Hub 时清理归属该 Hub 的全部通知 Toast。 */
+export function dismissNotifyToastsForHub(hubId: string | null) {
+  const cleanHub = cleanId(hubId);
+  if (!cleanHub) return;
+  for (const [key, entry] of Array.from(tracked.entries())) {
+    if (entry.hubId === cleanHub) removeEntry(key);
+  }
+}
+
+export function clearAllNotifyToasts() {
+  for (const key of Array.from(tracked.keys())) removeEntry(key);
+}
+
+/** 仅供单测检查当前活跃通知 Toast key 集合（同时剔除已被外部手动关闭的条目）。 */
+export function activeNotifyToastKeys(): string[] {
+  syncTracked();
+  return Array.from(tracked.keys());
+}

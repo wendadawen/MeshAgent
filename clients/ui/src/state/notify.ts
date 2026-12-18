@@ -4,6 +4,11 @@ import type { ClientBridge } from "../bridge/interface";
 import { errorText, fail, reportError } from "./errors";
 import { NARROW_MEDIA_QUERY } from "./format";
 import { usePrefs } from "./prefs";
+import {
+  dismissNotifyToastsForSession,
+  hasNotifyToastNavigator,
+  showNotifyToast,
+} from "./notifyToast";
 import { isViewingSession, useMesh } from "./store";
 import type { Alert } from "./types";
 
@@ -98,7 +103,35 @@ export function bindActiveSessionSync(bridge: ClientBridge): () => void {
   };
 }
 
-/** 按本 Link 的通知开关决定是否弹系统原生通知与提示音（单通道提醒，避免与应用内 Toast 重复打扰）。 */
+/** 监听前台聚焦与会话切换：用户进入目标会话或窗口重新聚焦到该会话时自动撤回其过期应用内 Toast。 */
+export function bindNotifyToastCleanup(): () => void {
+  const flush = () => {
+    const s = useMesh.getState();
+    if (!s.hubId || !s.activeId || !isViewingSession(s, s.activeId)) return;
+    if (typeof document.hasFocus === "function" && !document.hasFocus()) return;
+    dismissNotifyToastsForSession(s.hubId, s.activeId);
+  };
+  const offStore = useMesh.subscribe((state, prev) => {
+    if (
+      state.hubId !== prev.hubId ||
+      state.activeId !== prev.activeId ||
+      state.mode !== prev.mode ||
+      state.narrowView !== prev.narrowView
+    ) {
+      flush();
+    }
+  });
+  if (typeof document !== "undefined") document.addEventListener("visibilitychange", flush);
+  if (typeof window !== "undefined") window.addEventListener("focus", flush);
+  flush();
+  return () => {
+    offStore();
+    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", flush);
+    if (typeof window !== "undefined") window.removeEventListener("focus", flush);
+  };
+}
+
+/** 按本 Link 的通知开关决定是否弹应用内可点击 Toast、系统原生通知与提示音（单通道提醒，避免重复打扰）。 */
 export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
   if (alerts.length === 0) return;
   // 移动端由 Rust 原生层直接消费连接事件并发送系统通知，前端仅保留提示音避免重复弹出。
@@ -116,11 +149,14 @@ export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
       alert.kind === "failed"
         ? `出错：${errorText(alert.error ?? fail("turn_failed"))}`
         : ALERT_TEXT[alert.kind];
-    // 窗口失焦/后台或用户位于其他会话/页面时统一走系统原生通知，避免正盯着当前对话时重复打扰。
-    const unfocused =
+    // 窗口聚焦时其它会话的提醒改为应用内可点击跳转 Toast；窗口失焦/后台才发系统原生通知。
+    const focused =
       typeof document !== "undefined" &&
-      (document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus()));
-    if (native && (alert.away || unfocused)) {
+      !document.hidden &&
+      (typeof document.hasFocus === "function" ? document.hasFocus() : true);
+    if (focused && alert.away && alert.target && hasNotifyToastNavigator()) {
+      showNotifyToast(alert, text);
+    } else if (native && (alert.away || !focused)) {
       const sendNotify = alert.target
         ? native.notify(alert.title, text, alert.target)
         : native.notify(alert.title, text);

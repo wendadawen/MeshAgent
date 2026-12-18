@@ -24,6 +24,8 @@ import {
 import { fail, reportError, toError, unexpected } from "./errors";
 import { rememberModelPref, toModelPref } from "./modelPrefs";
 import { clearNotificationTarget } from "./notificationTarget";
+import { dismissNotifyToastsForSession } from "./notifyToast";
+import { scheduleShellCacheWrite } from "./offlineCache";
 import { resolveLastChoice, usePrefs } from "./prefs";
 import {
   awaitQuietReconnectAfterDisconnect,
@@ -133,6 +135,8 @@ export async function markSessionRead(sessionId: string) {
 export function selectSession(sessionId: string) {
   touchTimeline(sessionId);
   clearNotificationTarget();
+  const prev = useMesh.getState();
+  dismissNotifyToastsForSession(prev.hubId, sessionId);
   useMesh.setState((s) => ({
     ...stashCurrentNewChat(s),
     activeId: sessionId,
@@ -140,6 +144,8 @@ export function selectSession(sessionId: string) {
     mode: "chat",
     narrowView: "chat",
   }));
+  const next = useMesh.getState();
+  if (next.sessions.length > 0) scheduleShellCacheWrite(next.hubId, next.sessions, sessionId);
   void markSessionRead(sessionId);
   void ensureLoaded(sessionId);
   void refreshCollabIfDirty(sessionId);

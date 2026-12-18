@@ -101,6 +101,8 @@ export interface HubScopedState {
   } | null;
   /** 待对话视图消费的一次性通知定位目标（消费、切会话、切 Hub 或用户主动操作后清空）。 */
   notificationTarget: ActiveNotificationTarget | null;
+  /** 漏帧恢复或重连刷新期间为 true（保留旧画面原地展示，不清空闪白）。 */
+  liveRefreshing: boolean;
   lastSeq: number;
 }
 
@@ -184,6 +186,7 @@ export function createEmptyHubState(): HubScopedState {
     composerInsert: null,
     fileOpenRequest: null,
     notificationTarget: null,
+    liveRefreshing: false,
     lastSeq: 0,
   };
 }

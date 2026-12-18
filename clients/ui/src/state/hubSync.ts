@@ -6,6 +6,7 @@ import { reportError, toError } from "./errors";
 import { normalizeRelayUrl } from "./format";
 import { normalizeModelPrefs } from "./modelPrefs";
 import * as notifyNav from "./notificationTarget";
+import { readShellCache, readTimelineCache, scheduleShellCacheWrite } from "./offlineCache";
 import { currentHubEpoch, invoke, isHubEpoch, updateHubNetwork } from "./rpc";
 import { captureSessionListToken, restoreSessionList, useMesh } from "./store";
 
@@ -165,6 +166,37 @@ function markScopeSynced(scope: ReadScope, epoch: number) {
   syncedScopes.add(scope);
 }
 
+/** 判断指定代际下是否已完成至少一次线上会话列表同步（用于防止旧离线缓存覆写线上真源）。 */
+export function isSessionsScopeSynced(epoch: number): boolean {
+  return syncedEpoch === epoch && syncedScopes.has("sessions");
+}
+
+/** 异步水合本地离线缓存（会话列表壳 + 最近活跃对话快照），绝不用旧缓存覆盖已到达的线上真源。 */
+export async function hydrateHubOffline(hubId: string, epoch: number) {
+  const shell = await readShellCache(hubId);
+  if (!shell || !isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return;
+  let pickedActiveId: string | null = null;
+  useMesh.setState((s) => {
+    if (s.hubId !== hubId || isSessionsScopeSynced(epoch) || s.sessions.length > 0) {
+      return s;
+    }
+    const candidate = shell.lastActiveId;
+    const validActive =
+      candidate && shell.sessions.some((item) => item.id === candidate) ? candidate : null;
+    const activeId = s.activeId ?? (s.newChat || s.notificationTarget ? null : validActive);
+    pickedActiveId = activeId;
+    return { sessions: shell.sessions, ...(activeId ? { activeId } : {}) };
+  });
+  const targetSid = pickedActiveId ?? shell.lastActiveId;
+  if (!targetSid) return;
+  const tlSnap = await readTimelineCache(hubId, targetSid);
+  if (!tlSnap || !isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return;
+  useMesh.setState((s) => {
+    if (s.hubId !== hubId || s.timelines[targetSid]) return s;
+    return { timelines: { ...s.timelines, [targetSid]: tlSnap.timeline } };
+  });
+}
+
 /** 真正断线、漏帧、切 Hub 是读取屏障。`resetSynced=false` 仅用于同 Hub 闪断重连，保留已由 `since_seq` 续传覆盖的基线标记。 */
 export function clearHubFlights(resetSynced = true) {
   flights.clear();
@@ -185,6 +217,8 @@ async function readScope(scope: ReadScope, epoch: number, current: () => boolean
       if (reply.type !== "sessions") return;
       restoreSessionList(reply.sessions, listToken);
       markScopeSynced("sessions", epoch);
+      const st = useMesh.getState();
+      scheduleShellCacheWrite(st.hubId, st.sessions, st.activeId);
       const opened = notifyNav.applyNotificationOnSessionsReady(
         useMesh.getState().hubId,
         epoch,
@@ -293,6 +327,9 @@ export async function refreshHub(recovery = false, options?: { skipSynced?: bool
     scopes.map((scope) => requestScope(scope, epoch, recovery ? "recovery" : "initial")),
   );
   if (!isHubEpoch(epoch) || useMesh.getState().connection.state !== "connected") return;
+  if (recovery && useMesh.getState().liveRefreshing) {
+    useMesh.setState({ liveRefreshing: false });
+  }
   const failed = results.find((r) => r.status === "rejected");
   if (failed?.status === "rejected") reportError(failed.reason);
   void probeQuotasSilent(epoch);

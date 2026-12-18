@@ -4,6 +4,7 @@ import type { EventEnvelope } from "../protocol";
 import { applyCollabTurnUpdated, commitCollabSnapshot } from "./collaboration";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { errorText, reportError, toError, unexpected } from "./errors";
+import { readTimelineCache, scheduleTimelineCacheWrite } from "./offlineCache";
 import { expectReply } from "./rpc";
 import { loadingBuffers, resumeVisibleTimeline, useMesh, type LoadingBuffer } from "./store";
 import { touchTimeline, trackPage, pruneTimelines } from "./timelineCache";
@@ -49,6 +50,17 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
   if (useMesh.getState().activeId === sessionId) resumeVisibleTimeline();
   const s0 = useMesh.getState();
   if (!s0.hubId || s0.timelines[sessionId]?.loaded || loadingBuffers.has(sessionId)) return;
+  const targetHubId = s0.hubId;
+  if (!s0.timelines[sessionId]) {
+    // 切换至尚未加载的会话时异步水合离线快照，仅在尚未到达线上真源时填充避免覆盖新数据。
+    void readTimelineCache(targetHubId, sessionId).then((snap) => {
+      if (!snap || !isHubEpoch(epoch)) return;
+      useMesh.setState((s) => {
+        if (s.hubId !== targetHubId || s.timelines[sessionId]) return s;
+        return { timelines: { ...s.timelines, [sessionId]: snap.timeline } };
+      });
+    });
+  }
   const buffer: LoadingBuffer = { events: [], stale: false };
   loadingBuffers.set(sessionId, buffer);
   if (s0.sessionLoadErrors[sessionId]) clearSessionLoadError(sessionId);
@@ -106,12 +118,15 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
               )
             : s.sessions;
         const queues = hasLiveQueue ? s.queues : { ...s.queues, [sessionId]: detail.queue };
+        const liveRefreshing =
+          s.liveRefreshing && s.activeId === sessionId ? false : s.liveRefreshing;
         if (detail.session.parent_id || detail.collab === undefined) {
           return {
             sessions,
             timelines: merged,
             sessionLoadErrors: restErrors,
             queues,
+            liveRefreshing,
           };
         }
         const { [sessionId]: _dirty, ...restDirty } = s.collabDirty;
@@ -140,9 +155,11 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
           timelines: merged,
           sessionLoadErrors: restErrors,
           queues,
+          liveRefreshing,
           ...next,
         };
       });
+      scheduleTimelineCacheWrite(targetHubId, sessionId, timeline);
     }
   } catch (err) {
     if (isHubEpoch(epoch) && loadingBuffers.get(sessionId) === buffer) {

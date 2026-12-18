@@ -377,6 +377,8 @@ describe("connection.ts 批处理集成与主机切换防串台", () => {
   });
 
   it("同批请求+解决不发通知但不丢 ingest 原始事件不改已读；重连补齐静默旧完成且子审批定位不受影响", async () => {
+    // 模拟后台未聚焦窗口以验证系统原生通知与点击回跳路径（聚焦态分流到可点击应用内 Toast 由专属用例覆盖）。
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
     const hub: HubEntry = {
       hubId: "hub-1",
       name: "主力机",
