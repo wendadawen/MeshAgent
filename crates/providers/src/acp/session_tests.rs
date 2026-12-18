@@ -72,8 +72,10 @@ async fn setup_unpumped(
         conn: ConnSlot::default(),
         ready_gate: Mutex::new(()),
         approvals: PendingMap::default(),
+        questions: PendingMap::default(),
         flags: TurnFlags::default(),
         active_prompt: Mutex::new(None),
+        active_steer: Mutex::new(None),
     });
     state
         .conn

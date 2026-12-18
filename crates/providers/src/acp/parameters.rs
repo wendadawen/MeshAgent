@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 pub(super) fn available(session: &Value) -> bool {
-    option(session, &["model"]).is_some_and(|m| {
+    option_by(session, &["model"], &["model"]).is_some_and(|m| {
         m["options"].as_array().is_some_and(|items| {
             !items.is_empty()
                 && items
@@ -16,11 +16,17 @@ pub(super) fn available(session: &Value) -> bool {
 }
 
 fn option<'a>(reply: &'a Value, names: &[&str]) -> Option<&'a Value> {
-    reply
-        .get("configOptions")?
-        .as_array()?
-        .iter()
-        .find(|c| c["id"].as_str().is_some_and(|k| names.contains(&k)))
+    option_by(reply, names, &[])
+}
+
+fn option_by<'a>(reply: &'a Value, ids: &[&str], categories: &[&str]) -> Option<&'a Value> {
+    reply.get("configOptions")?.as_array()?.iter().find(|c| {
+        c["id"].as_str().is_some_and(|k| ids.contains(&k))
+            || (!categories.is_empty()
+                && c["category"]
+                    .as_str()
+                    .is_some_and(|cat| categories.contains(&cat)))
+    })
 }
 
 fn confirmed(reply: &Value, key: &str, value: &str) -> Result<(), ProviderError> {
@@ -47,14 +53,15 @@ async fn set(live: &LiveConn, key: &str, value: &str) -> Result<Value, ProviderE
     Ok(reply)
 }
 
-/// 有些 CLI 用 thinking 代表布尔开关，有些只提供 reasoning_effort；不要为不存在的开关构造新值。
-fn selection<'a>(
+/// 有些 CLI 用 thinking 代表布尔开关，有些只提供 reasoning_effort 或 category=thought_level；不要为不存在的开关构造新值。
+fn selection_by<'a>(
     reply: &'a Value,
     names: &[&str],
+    categories: &[&str],
     value: &str,
     optional: bool,
 ) -> Result<Option<(&'a str, &'a str)>, ProviderError> {
-    let Some(item) = option(reply, names) else {
+    let Some(item) = option_by(reply, names, categories) else {
         return if optional {
             Ok(None)
         } else {
@@ -81,6 +88,16 @@ fn selection<'a>(
     Ok(Some((key, selected)))
 }
 
+#[cfg(test)]
+fn selection<'a>(
+    reply: &'a Value,
+    names: &[&str],
+    value: &str,
+    optional: bool,
+) -> Result<Option<(&'a str, &'a str)>, ProviderError> {
+    selection_by(reply, names, &[], value, optional)
+}
+
 pub(super) async fn apply(
     live: &LiveConn,
     model: &str,
@@ -88,20 +105,29 @@ pub(super) async fn apply(
 ) -> Result<(), ProviderError> {
     let mut reply = set(live, "model", model).await?;
     let mut expected = Vec::new();
-    for (names, value, optional) in [
-        (&["context"][..], desired.context_tier.as_deref(), false),
+    for (names, categories, value, optional) in [
         (
-            &["reasoning_effort", "effort", "reasoning", "thought_level"][..],
-            desired.effort.as_deref(),
+            &["context"][..],
+            &[][..],
+            desired.context_tier.as_deref(),
             false,
         ),
         (
+            &["reasoning_effort", "effort", "reasoning", "thought_level"][..],
+            &["thought_level"][..],
+            desired.effort.as_deref(),
+            // 兼容旧版 agy 等未暴露 thought_level 配置项的服务端。
+            true,
+        ),
+        (
             &["thinking"][..],
+            &[][..],
             Some(if desired.thinking { "true" } else { "false" }),
             !desired.thinking,
         ),
         (
             &["fast"][..],
+            &[][..],
             Some(if desired.fast { "true" } else { "false" }),
             !desired.fast,
         ),
@@ -109,7 +135,7 @@ pub(super) async fn apply(
         let Some(value) = value.filter(|v| !v.is_empty()) else {
             continue;
         };
-        let Some((key, choice)) = selection(&reply, names, value, optional)? else {
+        let Some((key, choice)) = selection_by(&reply, names, categories, value, optional)? else {
             continue;
         };
         let pair = (key.to_owned(), choice.to_owned());

@@ -8,7 +8,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use super::map::map_session_update_with_state;
+use super::map::{is_forwarded_child_tool_update, map_session_update_with_state};
 use crate::question::{parse_numbered_question_text, parse_structured_questions};
 use crate::stdio::jsonrpc::JsonRpcClient;
 use crate::traits::DriverEvent;
@@ -53,6 +53,9 @@ impl ActivePrompt {
     }
 
     pub(super) async fn update(&mut self, params: &Value) {
+        if is_forwarded_child_tool_update(params) {
+            return;
+        }
         let Some(update) = params.get("update") else {
             return;
         };

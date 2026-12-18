@@ -1,21 +1,31 @@
 //! Antigravity (`agy`) CLI 驱动适配：直接复用标准 ACP 常驻会话引擎（`agy acp`）。
 
+mod probe_cache;
 mod quota;
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind};
+use mesh_protocol::{ExternalMcpServer, ModelInfo, ProviderInfo, ProviderKind};
+use serde_json::{Value, json};
 
+use crate::acp::map::version_at_least;
 use crate::acp::models::{sort_efforts, split_effort};
 use crate::acp::{AcpAdapter, AcpModel, define_acp_driver};
-use crate::process::{find_binary, probe_cli_version, run_short, strip_noise};
+use crate::agy::probe_cache::{
+    BinaryFingerprint, CachedProbe, ProbeCache, agy_launch_env, run_agy_short,
+};
+use crate::process::{find_binary, strip_noise, truncate_chars};
 use crate::session_kit::unavailable_provider_info;
 use crate::traits::{ProviderError, ProviderQuotaSnapshot};
 
-const PROBE_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_CMD_TIMEOUT: Duration = Duration::from_secs(30);
 const CANDIDATES: &[&str] = &["agy"];
+/// `agy >= 1.5.0` 支持运行中直接发送新的 `session/prompt` 做原生插话。
+const NATIVE_STEER_MIN_VERSION: (u32, u32, u32) = (1, 5, 0);
+/// `agy >= 1.5.26` 默认懒加载客户端 MCP，需通过 `_meta.antigravity.eagerMcpServers` 直出工具。
+const EAGER_MCP_MIN_VERSION: (u32, u32, u32) = (1, 5, 26);
 
 define_acp_driver!(
     "Antigravity 厂商驱动（内部委托给标准 ACP 常驻引擎）。",
@@ -35,6 +45,10 @@ impl AcpAdapter for AgyAdapter {
         ProviderKind::Agy
     }
 
+    fn parameterized_picker(&self) -> bool {
+        true
+    }
+
     async fn probe(&self) -> (ProviderInfo, Vec<AcpModel>) {
         probe_agy_cli().await
     }
@@ -49,9 +63,52 @@ impl AcpAdapter for AgyAdapter {
         Ok((bin, vec!["acp".to_string()]))
     }
 
+    fn launch_env(&self) -> Vec<(String, String)> {
+        agy_launch_env()
+    }
+
+    fn session_meta(
+        &self,
+        init_result: &Value,
+        mcp_servers: &[ExternalMcpServer],
+    ) -> Option<Value> {
+        build_agy_session_meta(init_result, mcp_servers)
+    }
+
+    fn supports_native_steer(&self, init_result: &Value) -> bool {
+        let version = init_result
+            .pointer("/agentInfo/version")
+            .and_then(Value::as_str);
+        version_at_least(version, NATIVE_STEER_MIN_VERSION)
+    }
+
     fn native_compact(&self) -> bool {
         true
     }
+}
+
+pub(crate) fn build_agy_session_meta(
+    init_result: &Value,
+    mcp_servers: &[ExternalMcpServer],
+) -> Option<Value> {
+    if mcp_servers.is_empty() {
+        return None;
+    }
+    let version = init_result
+        .pointer("/agentInfo/version")
+        .and_then(Value::as_str);
+    if !version_at_least(version, EAGER_MCP_MIN_VERSION) {
+        return None;
+    }
+    let names: Vec<&str> = mcp_servers
+        .iter()
+        .map(|s| s.name.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    Some(json!({ "antigravity": { "eagerMcpServers": names } }))
 }
 
 async fn probe_agy_cli() -> (ProviderInfo, Vec<AcpModel>) {
@@ -61,32 +118,62 @@ async fn probe_agy_cli() -> (ProviderInfo, Vec<AcpModel>) {
             Vec::new(),
         );
     };
-    let (version, models_res) = tokio::join!(
-        probe_cli_version(&bin, PROBE_CMD_TIMEOUT),
-        run_short(&bin, &["models"], PROBE_CMD_TIMEOUT),
-    );
-    let (models, raw_models) = match models_res {
-        Ok(out) if out.success => parse_agy_models_output(&out.stdout),
-        _ => (Vec::new(), Vec::new()),
+    let cached = if let Some(fp) = BinaryFingerprint::from_path(&bin) {
+        ProbeCache::global()
+            .get_or_probe_with(&fp, Instant::now(), || probe_agy_uncached(bin.clone()))
+            .await
+    } else {
+        probe_agy_uncached(bin).await
     };
-    let default_model = models.first().map(|m| m.id.clone());
+    let default_model = cached.models.first().map(|m| m.id.clone());
+    let native_steer = version_at_least(cached.version.as_deref(), NATIVE_STEER_MIN_VERSION);
     (
         ProviderInfo {
             kind: ProviderKind::Agy,
             label: "Antigravity CLI".into(),
             protocol: "ACP".into(),
             available: true,
-            version,
+            version: cached.version,
             default_model,
-            models,
-            native_steer: false,
+            models: cached.models,
+            native_steer,
             native_compact: true,
             auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Agy),
             stale: None,
             checked_at: None,
         },
-        raw_models,
+        cached.raw_models,
     )
+}
+
+async fn probe_agy_uncached(bin: PathBuf) -> CachedProbe {
+    let (version_res, models_res) = tokio::join!(
+        run_agy_short(&bin, &["--version"], PROBE_CMD_TIMEOUT),
+        run_agy_short(&bin, &["models"], PROBE_CMD_TIMEOUT),
+    );
+    let version = match version_res {
+        Ok(out) if out.success => {
+            first_line(&out.stdout, 120).or_else(|| first_line(&out.stderr, 120))
+        }
+        _ => None,
+    };
+    let (models, raw_models) = match models_res {
+        Ok(out) if out.success => parse_agy_models_output(&out.stdout),
+        _ => (Vec::new(), Vec::new()),
+    };
+    CachedProbe {
+        version,
+        models,
+        raw_models,
+    }
+}
+
+fn first_line(raw: &str, max_chars: usize) -> Option<String> {
+    strip_noise(raw)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| truncate_chars(line, max_chars))
 }
 
 /// 单遍解析 `agy models` 制表符输出，同时生成聚合模型族与原始 ACP 模型清单。

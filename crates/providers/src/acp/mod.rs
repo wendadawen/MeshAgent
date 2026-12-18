@@ -4,22 +4,30 @@
 //! `AcpAdapter` 即可复用非泛型常驻热进程、流式推流、图片输入、交互审批、打断与断线自愈。
 
 pub(crate) mod conn;
+pub(crate) mod elicitation;
 pub(crate) mod map;
 pub(crate) mod models;
 mod parameters;
 mod prompt;
+mod question_flow;
 pub(crate) mod session;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mesh_protocol::{ProviderInfo, ProviderKind};
+use mesh_protocol::{ExternalMcpServer, ProviderInfo, ProviderKind};
+use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::traits::{
     DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionLaunchSpec,
 };
+
+#[cfg(test)]
+mod elicitation_tests;
+#[cfg(test)]
+mod upgrade_tests;
 
 pub(crate) use models::AcpModel;
 
@@ -40,6 +48,22 @@ pub(crate) trait AcpAdapter: Send + Sync + 'static {
     }
     /// 返回常驻 ACP 启动命令（可执行文件路径与参数）。
     fn launch_command(&self) -> Result<(PathBuf, Vec<String>), ProviderError>;
+    /// 返回拉起常驻 ACP 子进程时附加的环境变量。
+    fn launch_env(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// 生成附加到 `session/new` / `session/load` / `session/resume` 的厂商扩展 `_meta`。
+    fn session_meta(
+        &self,
+        _init_result: &Value,
+        _mcp_servers: &[ExternalMcpServer],
+    ) -> Option<Value> {
+        None
+    }
+    /// 判断本次握手连接是否支持运行中直接追加 `session/prompt` 原生插话。
+    fn supports_native_steer(&self, _init_result: &Value) -> bool {
+        false
+    }
     /// 是否支持原生 `/compact` 斜杠压缩指令（如 `agy acp`）；不支持时明确返回不支持。
     fn native_compact(&self) -> bool {
         false

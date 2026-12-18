@@ -1,0 +1,213 @@
+//! ACP 同步提问专项单测：`session/elicitation` 自然序 `q1..q10` + `qN_other` 折叠、`interaction_*` 路由与回包。
+
+use std::sync::Arc;
+
+use mesh_protocol::PermissionMode;
+use serde_json::json;
+
+use crate::acp::elicitation::{
+    ElicitationEnvelope, encode_interaction_outcome, is_interaction_permission,
+    parse_elicitation_request, parse_interaction_question,
+};
+use crate::acp::map::client_capabilities;
+use crate::acp::prompt::ActivePrompt;
+use crate::acp::upgrade_tests::{recv_event, recv_json, send_json, setup_pair};
+use crate::traits::{DriverEvent, DriverSession};
+
+#[test]
+fn elicitation_sorts_q1_to_q10_naturally_and_folds_other_fields() {
+    let mut props = serde_json::Map::new();
+    for key in ["q1", "q10", "q2", "q3", "q9"] {
+        props.insert(
+            key.into(),
+            json!({
+                "type": "string",
+                "title": format!("Question {key}"),
+                "oneOf": [
+                    { "const": "1", "title": "Alpha" },
+                    { "const": "2", "title": "Beta" }
+                ]
+            }),
+        );
+        props.insert(
+            format!("{key}_other"),
+            json!({ "type": "string", "title": "Other" }),
+        );
+    }
+    props.insert(
+        "q2".into(),
+        json!({
+            "type": "array",
+            "title": "Question q2",
+            "items": {
+                "anyOf": [
+                    { "const": "1", "title": "OptA" },
+                    { "const": "2", "title": "OptB" }
+                ]
+            }
+        }),
+    );
+
+    let params = json!({
+        "sessionId": "sid-1",
+        "mode": "form",
+        "message": "5 questions",
+        "requestedSchema": {
+            "type": "object",
+            "properties": serde_json::Value::Object(props),
+            "required": ["q1"]
+        }
+    });
+    let parsed = parse_elicitation_request(&params, ElicitationEnvelope::LegacyNested)
+        .expect("parsed elicitation");
+    let ids: Vec<&str> = parsed.items.iter().map(|it| it.id.as_str()).collect();
+    assert_eq!(ids, vec!["q1", "q2", "q3", "q9", "q10"]);
+    assert!(parsed.items[1].multi_select);
+
+    let answer = "1. Alpha\n2. OptA、custom note\n3. typed custom\n4. Beta、extra\n5. 未选";
+    let reply = parsed.encode_response(answer);
+    assert_eq!(
+        reply,
+        json!({
+            "action": {
+                "action": "accept",
+                "content": {
+                    "q1": "1",
+                    "q2": ["1"],
+                    "q2_other": "custom note",
+                    "q3_other": "typed custom",
+                    "q9": "2",
+                    "q9_other": "extra"
+                }
+            }
+        })
+    );
+    assert_eq!(
+        parsed.encode_response(""),
+        json!({ "action": { "action": "cancel" } })
+    );
+
+    let flat = parse_elicitation_request(&params, ElicitationEnvelope::Flat).expect("flat");
+    assert_eq!(flat.encode_response(""), json!({ "action": "cancel" }));
+}
+
+#[tokio::test]
+async fn elicitation_and_interaction_roundtrip_via_respond_question() {
+    let caps = client_capabilities();
+    assert_eq!(caps.pointer("/elicitation/form"), Some(&json!({})));
+    assert!(caps.pointer("/fs/writeTextFile").is_none());
+
+    // 1. session/elicitation 端到端回包
+    let (session, state, mut rx, mut lines, mut sw, rpc) =
+        setup_pair(PermissionMode::Auto, false).await;
+    *state.active_prompt.lock().await = Some(ActivePrompt::new(
+        Arc::clone(&rpc),
+        "sid-1".into(),
+        state.events.clone(),
+    ));
+    send_json(
+        &mut sw,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "session/elicitation",
+            "params": {
+                "sessionId": "sid-1",
+                "mode": "form",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "q1": {
+                            "type": "string",
+                            "title": "Pick mode",
+                            "oneOf": [{ "const": "1", "title": "Fast" }, { "const": "2", "title": "Safe" }]
+                        },
+                        "q1_other": { "type": "string", "title": "Other" }
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    let qid = match recv_event(&mut rx).await {
+        DriverEvent::QuestionRequested {
+            question_id,
+            items,
+            deferred,
+        } => {
+            assert!(!deferred);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].prompt, "Pick mode");
+            question_id
+        }
+        other => panic!("expected QuestionRequested, got {other:?}"),
+    };
+    session
+        .respond_question(&qid, "Safe")
+        .await
+        .expect("respond elicitation");
+    let reply = recv_json(&mut lines).await;
+    assert_eq!(
+        reply,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "result": { "action": { "action": "accept", "content": { "q1": "2" } } }
+        })
+    );
+
+    // 2. Auto 模式下 interaction_* 仍路由为提问，绝不自动放行或转审批卡
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "sid-1",
+            "toolCall": {
+                "toolCallId": "interaction_abc123",
+                "title": "Which label?"
+            },
+            "options": [
+                { "optionId": " opt:1 ", "name": "Verified", "kind": "allow_once" },
+                { "optionId": "2", "name": "Rejected", "kind": "reject_once" }
+            ]
+        }
+    });
+    assert!(is_interaction_permission(&req["params"]));
+    send_json(&mut sw, &req).await;
+    let qid2 = match recv_event(&mut rx).await {
+        DriverEvent::QuestionRequested {
+            question_id,
+            items,
+            deferred,
+        } => {
+            assert!(!deferred);
+            assert_eq!(items[0].prompt, "Which label?");
+            question_id
+        }
+        other => panic!("expected interaction QuestionRequested, got {other:?}"),
+    };
+    session
+        .respond_question(&qid2, "Verified")
+        .await
+        .expect("respond interaction");
+    let reply2 = recv_json(&mut lines).await;
+    assert_eq!(
+        reply2,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "result": { "outcome": { "outcome": "selected", "optionId": " opt:1 " } }
+        })
+    );
+
+    let parsed_inter = parse_interaction_question(&req["params"]).expect("inter");
+    assert_eq!(
+        encode_interaction_outcome(&parsed_inter.options, " opt:1 "),
+        json!({ "outcome": { "outcome": "selected", "optionId": " opt:1 " } })
+    );
+    assert_eq!(
+        encode_interaction_outcome(&parsed_inter.options, "  "),
+        json!({ "outcome": { "outcome": "cancelled" } })
+    );
+}

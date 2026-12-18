@@ -11,18 +11,114 @@ use crate::traits::{DriverEvent, TurnInput};
 const ACP_BRIEF_KEYS: &[&str] = &[
     "stdout",
     "output",
+    "combinedOutput",
+    "combined_output",
     "command",
+    "CommandLine",
+    "command_line",
+    "commandLine",
     "query",
     "pattern",
     "url",
     "file_path",
     "filePath",
+    "TargetFile",
+    "AbsolutePath",
     "path",
     "content",
     "message",
     "stderr",
     "error",
 ];
+
+/// 客户端在 `initialize` 中声明的能力（开启表单 `elicitation`，绝不声明 `fs.writeTextFile`）。
+pub(crate) fn client_capabilities() -> Value {
+    json!({ "elicitation": { "form": {} } })
+}
+
+/// 从 `initialize` 回包检测服务端是否声明支持 `session/resume`。
+pub(crate) fn detect_resume_capability(init_result: &Value) -> bool {
+    init_result
+        .get("agentCapabilities")
+        .and_then(|c| {
+            c.pointer("/sessionCapabilities/resume")
+                .or_else(|| c.pointer("/session_capabilities/resume"))
+        })
+        .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+}
+
+/// 解析 `X.Y.Z` 语义版本号（兼容 `v1.5.26`、`agy_acp_server_1.5.26` 等前缀）。
+pub(crate) fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("agy_acp_server_")
+        .or_else(|| trimmed.strip_prefix('v'))
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let start = stripped.find(|c: char| c.is_ascii_digit())?;
+    let mut parts = stripped[start..].split(|c: char| !c.is_ascii_digit());
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+/// 判断版本字符串是否达到指定最低版本。
+pub(crate) fn version_at_least(raw: Option<&str>, min: (u32, u32, u32)) -> bool {
+    raw.and_then(parse_semver).is_some_and(|v| v >= min)
+}
+
+/// 判断 `session/update` 是否为子代理转发到父会话流的内部工具事件（`<childUuid>:<toolCallId>`）。
+pub(crate) fn is_forwarded_child_tool_update(params: &Value) -> bool {
+    let Some(update) = params.get("update") else {
+        return false;
+    };
+    if !matches!(
+        str_field(update, "sessionUpdate"),
+        Some("tool_call" | "tool_call_update" | "tool_call_content_chunk")
+    ) {
+        return false;
+    }
+    let Some(call_id) = str_field(update, "toolCallId") else {
+        return false;
+    };
+    let Some((prefix, suffix)) = call_id.split_once(':') else {
+        return false;
+    };
+    if suffix.trim().is_empty() || uuid::Uuid::parse_str(prefix).is_err() {
+        return false;
+    }
+    let session_id = str_field(params, "sessionId").map(str::trim).unwrap_or("");
+    !prefix.eq_ignore_ascii_case(session_id)
+}
+
+/// 将额外 `_meta` 对象深度合并至会话请求参数中，避免覆盖既有扩展字段。
+pub(crate) fn merge_session_meta(params: &mut Value, extra_meta: &Value) {
+    let (Some(obj), Some(extra)) = (params.as_object_mut(), extra_meta.as_object()) else {
+        return;
+    };
+    let meta = obj.entry("_meta".to_string()).or_insert_with(|| json!({}));
+    merge_json_objects(meta, extra);
+}
+
+fn merge_json_objects(target: &mut Value, src: &serde_json::Map<String, Value>) {
+    let Some(dst) = target.as_object_mut() else {
+        *target = Value::Object(src.clone());
+        return;
+    };
+    for (k, v) in src {
+        if let (Some(dst_val), Some(src_obj)) = (dst.get_mut(k), v.as_object())
+            && dst_val.is_object()
+        {
+            merge_json_objects(dst_val, src_obj);
+        } else {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+}
 
 /// 解析后的 ACP 工具权限审批请求。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,27 +171,23 @@ pub(crate) fn attach_session_system_prompt(
     let Some(prompt) = system_prompt.map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
-    let Some(obj) = params.as_object_mut() else {
-        return;
-    };
     match mode {
         AcpSystemPromptMode::StandardAppend => {
-            obj.insert(
-                "systemPrompt".into(),
-                json!({
-                    "mode": "append",
-                    "content": [{ "type": "text", "text": prompt }],
-                }),
-            );
-        }
-        AcpSystemPromptMode::AntigravityAppend => {
-            let meta = obj.entry("_meta".to_string()).or_insert_with(|| json!({}));
-            if let Some(meta_obj) = meta.as_object_mut() {
-                meta_obj.insert(
-                    "antigravity".into(),
-                    json!({ "systemPrompt": { "append": prompt } }),
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert(
+                    "systemPrompt".into(),
+                    json!({
+                        "mode": "append",
+                        "content": [{ "type": "text", "text": prompt }],
+                    }),
                 );
             }
+        }
+        AcpSystemPromptMode::AntigravityAppend => {
+            merge_session_meta(
+                params,
+                &json!({ "antigravity": { "systemPrompt": { "append": prompt } } }),
+            );
         }
     }
 }
@@ -335,8 +427,13 @@ fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
 }
 
 fn map_tool_update(update: &Value, tool_already_started: bool) -> Vec<DriverEvent> {
+    let exit_code = update
+        .get("rawOutput")
+        .and_then(|out| out.get("exitCode").or_else(|| out.get("exit_code")))
+        .and_then(Value::as_i64);
     let ok = match str_field(update, "status").unwrap_or("") {
-        "completed" => true,
+        // agy run_command 在非零退出码时仍可能上报 completed，必须以 exitCode 为准判败。
+        "completed" => exit_code.is_none_or(|code| code == 0),
         "failed" | "cancelled" | "error" => false,
         _ => return Vec::new(),
     };

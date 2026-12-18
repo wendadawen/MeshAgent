@@ -1,24 +1,62 @@
 //! Antigravity (`agy`) 官方额度探测：完全基于 `agy usage --json` 原生结构化输出。
 
-use std::time::Duration;
+use std::future::Future;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use chrono::DateTime;
 use serde_json::Value;
+use tokio::sync::Mutex;
 
 use crate::agy::find_agy_bin;
-use crate::process::run_short;
+use crate::agy::probe_cache::run_agy_short;
 use crate::quota::{
     fraction_to_remaining, logged_out_quota, now_epoch_ms, quota_bucket, transient_quota_failure,
 };
 use crate::traits::ProviderQuotaSnapshot;
 
-const QUOTA_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const QUOTA_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const QUOTA_THROTTLE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct QuotaCache {
+    last: Mutex<Option<(Instant, ProviderQuotaSnapshot)>>,
+}
+
+impl QuotaCache {
+    fn global() -> &'static Self {
+        static INSTANCE: OnceLock<QuotaCache> = OnceLock::new();
+        INSTANCE.get_or_init(QuotaCache::default)
+    }
+
+    async fn get_or_fetch_with<F, Fut>(&self, now: Instant, fetch: F) -> ProviderQuotaSnapshot
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = ProviderQuotaSnapshot>,
+    {
+        let mut guard = self.last.lock().await;
+        if let Some((fetched_at, snap)) = guard.as_ref()
+            && now.saturating_duration_since(*fetched_at) < QUOTA_THROTTLE_TTL
+        {
+            return snap.clone();
+        }
+        let fresh = fetch().await;
+        *guard = Some((now, fresh.clone()));
+        fresh
+    }
+}
 
 pub(super) async fn probe_agy_quota() -> ProviderQuotaSnapshot {
+    QuotaCache::global()
+        .get_or_fetch_with(Instant::now(), fetch_agy_quota)
+        .await
+}
+
+async fn fetch_agy_quota() -> ProviderQuotaSnapshot {
     let Some(bin) = find_agy_bin() else {
         return logged_out_quota();
     };
-    let Ok(out) = run_short(&bin, &["usage", "--json"], QUOTA_TIMEOUT).await else {
+    let Ok(out) = run_agy_short(&bin, &["usage", "--json"], QUOTA_TIMEOUT).await else {
         return transient_quota_failure();
     };
     if !out.success {
@@ -76,11 +114,13 @@ pub(super) fn parse_agy_usage_json(raw: &str) -> Option<ProviderQuotaSnapshot> {
                     .and_then(Value::as_f64)
                     .map(fraction_to_remaining)
             };
+            // 未触碰过的额度桶会上报 Unix Epoch（<= 0），置空避免前端显示 1970 年重置时间。
             let resets_at = item
                 .get("reset_time")
                 .and_then(Value::as_str)
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.timestamp_millis());
+                .map(|dt| dt.timestamp_millis())
+                .filter(|&ms| ms > 0);
             let detail = disabled.then(|| "受周额度限制，暂不适用".to_owned());
             buckets.push(quota_bucket(
                 bucket_id,
@@ -200,5 +240,83 @@ mod tests {
         assert_eq!(snap.buckets[3].id.as_deref(), Some("claude_gpt_5h"));
         assert_eq!(snap.buckets[3].remaining_percent, None);
         assert!(snap.buckets[3].detail.is_some());
+    }
+
+    #[test]
+    fn filters_epoch_and_negative_reset_times() {
+        let sample = r#"{
+          "status": "SUCCESS",
+          "command": {
+            "data": {
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    { "window": "5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z" },
+                    { "window": "weekly", "remaining_fraction": 0.9, "reset_time": "1969-12-31T23:59:59Z" },
+                    { "window": "5h", "remaining_fraction": 0.5, "reset_time": "2026-12-13T03:34:41Z" }
+                  ]
+                }
+              ]
+            }
+          }
+        }"#;
+        let snap = parse_agy_usage_json(sample).expect("parse usage");
+        assert_eq!(snap.buckets.len(), 3);
+        assert_eq!(snap.buckets[0].resets_at, None);
+        assert_eq!(snap.buckets[1].resets_at, None);
+        assert!(snap.buckets[2].resets_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn throttles_quota_fetches_for_five_minutes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = QuotaCache::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let t0 = Instant::now();
+
+        let make_snap = |label: &str| ProviderQuotaSnapshot {
+            logged_in: true,
+            plan_label: Some(label.into()),
+            ..Default::default()
+        };
+
+        let first = {
+            let calls = Arc::clone(&calls);
+            cache
+                .get_or_fetch_with(t0, || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    make_snap("first")
+                })
+                .await
+        };
+        assert_eq!(first.plan_label.as_deref(), Some("first"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let second = {
+            let calls = Arc::clone(&calls);
+            cache
+                .get_or_fetch_with(t0 + Duration::from_secs(299), || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    make_snap("second")
+                })
+                .await
+        };
+        assert_eq!(second.plan_label.as_deref(), Some("first"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let third = {
+            let calls = Arc::clone(&calls);
+            cache
+                .get_or_fetch_with(t0 + Duration::from_secs(300), || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    make_snap("third")
+                })
+                .await
+        };
+        assert_eq!(third.plan_label.as_deref(), Some("third"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
