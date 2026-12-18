@@ -35,6 +35,14 @@ pub(crate) fn map_tool_started(params: &Value) -> Vec<DriverEvent> {
 }
 
 pub(crate) fn map_tool_completed(params: &Value) -> Vec<DriverEvent> {
+    map_tool_completed_with_output(params, None)
+}
+
+/// 映射工具完成帧；若为 `commandExecution` 且帧内缺省 `aggregatedOutput`，回退使用流式累计输出。
+pub(crate) fn map_tool_completed_with_output(
+    params: &Value,
+    buffered_output: Option<String>,
+) -> Vec<DriverEvent> {
     let Some(item) = params.get("item") else {
         return Vec::new();
     };
@@ -62,6 +70,7 @@ pub(crate) fn map_tool_completed(params: &Value) -> Vec<DriverEvent> {
         "webSearch" => web_search_output(item),
         "fileChange" => file_change_output(item),
         "mcpToolCall" => mcp_tool_output(item),
+        "commandExecution" => generic_tool_output(item).or(buffered_output),
         _ => generic_tool_output(item),
     };
     let output_summary = raw_output

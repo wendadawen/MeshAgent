@@ -6,6 +6,7 @@ use mesh_protocol::StreamChannel;
 use serde_json::Value;
 
 use super::map::{TextCompletion, map_agent_message_completed};
+use super::output_buf::CommandOutputBuffer;
 use crate::traits::DriverEvent;
 
 /// 超限不再保留副本，仍记录准确字符数，尾部可用完整快照替换。
@@ -52,6 +53,8 @@ pub(crate) struct CodexTurnStream {
     closed_text_ids: HashSet<String>,
     closed_thinking_ids: HashSet<String>,
     started_tools: HashSet<String>,
+    command_outputs: CommandOutputBuffer,
+    reset_emitted: bool,
 }
 
 impl CodexTurnStream {
@@ -98,6 +101,15 @@ impl CodexTurnStream {
                     .map(|text| self.on_delta(StreamChannel::Thinking, params, text.to_owned()))
                     .unwrap_or_default(),
             ),
+            "item/commandExecution/outputDelta" => {
+                if let (Some(id), Some(delta)) = (
+                    non_empty_id(params.get("itemId").or_else(|| params.get("item_id"))),
+                    params.get("delta").and_then(Value::as_str),
+                ) {
+                    self.command_outputs.append(id, delta);
+                }
+                Some(Vec::new())
+            }
             _ => None,
         }
     }
@@ -156,6 +168,25 @@ impl CodexTurnStream {
             StreamChannel::Thinking => DriverEvent::ThinkingDelta { text },
         });
         out
+    }
+
+    /// 取出完成命令对应的流式输出缓冲（用于 `aggregatedOutput` 缺失时回填）。
+    pub(super) fn take_command_output(&mut self, params: &Value) -> Option<String> {
+        let item = params.get("item")?;
+        if item.get("type").and_then(Value::as_str) != Some("commandExecution") {
+            return None;
+        }
+        let id = non_empty_id(item.get("id"))?;
+        self.command_outputs.take(id)
+    }
+
+    /// 标记本轮已发出 `SessionReset`，避免 `error` 与 `turn/completed` 重复触发。
+    pub(super) fn claim_reset_emitted(&mut self) -> bool {
+        if self.reset_emitted {
+            return false;
+        }
+        self.reset_emitted = true;
+        true
     }
 
     pub(super) fn completion_events(&mut self, params: &Value) -> Vec<DriverEvent> {

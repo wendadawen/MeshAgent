@@ -5,15 +5,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use mesh_protocol::{ApprovalDecision, ErrorPayload, ExternalMcpServer, PermissionMode};
+use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, ExternalMcpServer, PermissionMode};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
 
+use crate::codex::elicitation::{
+    CodexApprovalKind, mcp_elicitation_cancel_reply, parse_mcp_elicitation_request,
+    parse_permissions_request, reply_for_cancel, reply_for_decision,
+};
 use crate::codex::launch::build_codex_launch;
 use crate::codex::map::{
-    approval_cancel_reply, approval_policy, approval_reply, build_thread_params,
-    parse_approval_request, parse_user_question,
+    approval_policy, build_thread_params, parse_approval_request, parse_user_question,
 };
 use crate::codex::stream::CodexTurnStream;
 use crate::codex::usage::CodexUsageTracker;
@@ -31,6 +34,7 @@ const THREAD_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) struct PendingApproval {
     pub rpc: Arc<JsonRpcClient>,
     pub rpc_id: Value,
+    pub kind: CodexApprovalKind,
 }
 
 pub(super) struct PendingQuestion {
@@ -68,6 +72,7 @@ pub(super) struct CodexState {
     pub external_id: Mutex<Option<String>>,
     pub model: Mutex<String>,
     pub effort: Mutex<Option<String>>,
+    pub fast: Mutex<bool>,
     pub permission: Mutex<PermissionMode>,
     pub conn: ConnSlot<LiveCodex>,
     /// 串行化初始化握手，绝不持 `conn` 锁跨越 20-50 秒启动，确保 `stop()`/`process_status()` 即时响应。
@@ -112,6 +117,7 @@ impl CodexState {
         let _ = rpc.notify("initialized", json!({})).await;
 
         let model = self.model.lock().await.clone();
+        let fast = *self.fast.lock().await;
         let policy = approval_policy(*self.permission.lock().await);
         let saved_id = self.external_id.lock().await.clone();
         let (thread_id, reset_reason) = match open_or_resume_thread(
@@ -121,6 +127,7 @@ impl CodexState {
             &model,
             policy,
             self.system_prompt.as_deref(),
+            fast,
         )
         .await
         {
@@ -183,13 +190,55 @@ impl CodexState {
         for item in approvals {
             let _ = item
                 .rpc
-                .reply_ok(item.rpc_id, approval_cancel_reply())
+                .reply_ok(item.rpc_id, reply_for_cancel(&item.kind))
                 .await;
         }
         for q in questions {
             let _ = q.rpc.reply_ok(q.rpc_id, json!({ "answers": {} })).await;
         }
     }
+
+    /// 清理失效的 `thread_id` 并按需发出一次 `SessionReset`（防 `error` 与 `turn/completed` 重复触发）。
+    pub(super) async fn clear_thread_and_emit_reset(&self, reason: String) {
+        *self.external_id.lock().await = None;
+        if self.turn_stream.lock().await.claim_reset_emitted() {
+            let _ = self.events.send(DriverEvent::SessionReset { reason });
+        }
+    }
+
+    /// 卸载指向已失效/已损坏线程的活跃连接句柄，确保下一轮自动新建健康线程。
+    pub(super) async fn detach_stale_conn(&self, rpc: &Arc<JsonRpcClient>) {
+        if self.conn.clear_if(|cur| Arc::ptr_eq(&cur.rpc, rpc)).await {
+            rpc.shutdown().await;
+        }
+    }
+}
+
+/// 收到 `thread/closed` 通知时优雅清理线程状态、收口在途轮次并通知会话层重置。
+pub(super) async fn handle_thread_closed(state: &CodexState, rpc: &Arc<JsonRpcClient>) {
+    let detached = state.conn.clear_if(|cur| Arc::ptr_eq(&cur.rpc, rpc)).await;
+    if !detached {
+        return;
+    }
+    let reason = "Codex 线程已被服务端关闭，已重置以便下轮重建".to_string();
+    *state.external_id.lock().await = None;
+    let emit_reset = state.turn_stream.lock().await.claim_reset_emitted();
+    if emit_reset {
+        let _ = state.events.send(DriverEvent::SessionReset { reason });
+    }
+    if let Some(turn_gen) = state.flags.current() {
+        let err = ErrorPayload::new(
+            ErrorCode::AgentConnection,
+            "Codex 线程已关闭，本轮已结束，请重新发送消息",
+        );
+        state.finish_turn(turn_gen, false, false, Some(err)).await;
+    } else {
+        state.usage_tracker.lock().await.reset_thread();
+        state.turn_stream.lock().await.reset();
+        let pending = state.take_pending().await;
+        CodexState::reply_cancelled(pending).await;
+    }
+    rpc.shutdown().await;
 }
 
 async fn open_or_resume_thread(
@@ -199,6 +248,7 @@ async fn open_or_resume_thread(
     model: &str,
     policy: &str,
     developer_instructions: Option<&str>,
+    fast: bool,
 ) -> Result<(String, Option<String>), ProviderError> {
     let mut reset_reason = None;
     if let Some(existing_id) = saved_id {
@@ -208,6 +258,7 @@ async fn open_or_resume_thread(
             model,
             policy,
             developer_instructions,
+            fast,
         );
         match rpc
             .call_detailed("thread/resume", params, Some(THREAD_TIMEOUT))
@@ -228,7 +279,7 @@ async fn open_or_resume_thread(
             Err(err) => return Err(err.into()),
         }
     }
-    let params = build_thread_params(None, cwd, model, policy, developer_instructions);
+    let params = build_thread_params(None, cwd, model, policy, developer_instructions, fast);
     let res = rpc
         .call("thread/start", params, Some(THREAD_TIMEOUT))
         .await?;
@@ -315,21 +366,60 @@ pub(super) async fn handle_server_request(
         });
         return;
     }
+    if method == "mcpServer/elicitation/request" {
+        let (parsed, can_accept) = parse_mcp_elicitation_request(params);
+        if !can_accept {
+            warn!("Codex MCP Elicitation 无法自动交互，返回 cancel");
+            let _ = rpc.reply_ok(rpc_id, mcp_elicitation_cancel_reply()).await;
+            return;
+        }
+        let kind = CodexApprovalKind::McpElicitation {
+            payload: params.clone(),
+        };
+        dispatch_approval(state, rpc, rpc_id, parsed, kind, active).await;
+        return;
+    }
+    if method == "item/permissions/requestApproval" {
+        let (parsed, requested) = parse_permissions_request(params);
+        let kind = CodexApprovalKind::Permissions { requested };
+        dispatch_approval(state, rpc, rpc_id, parsed, kind, active).await;
+        return;
+    }
     let Some(parsed) = parse_approval_request(method, params) else {
         let _ = rpc
             .reply_error(rpc_id, -32601, &format!("客户端未实现方法: {method}"))
             .await;
         return;
     };
+    dispatch_approval(
+        state,
+        rpc,
+        rpc_id,
+        parsed,
+        CodexApprovalKind::Standard,
+        active,
+    )
+    .await;
+}
+
+async fn dispatch_approval(
+    state: &CodexState,
+    rpc: &Arc<JsonRpcClient>,
+    rpc_id: Value,
+    parsed: crate::codex::map::ParsedCodexApproval,
+    kind: CodexApprovalKind,
+    active: impl FnOnce() -> bool,
+) {
     if *state.permission.lock().await == PermissionMode::Auto {
         let reply = if active() {
-            approval_reply(ApprovalDecision::Allow)
+            reply_for_decision(&kind, ApprovalDecision::Allow)
         } else {
-            approval_cancel_reply()
+            reply_for_cancel(&kind)
         };
         let _ = rpc.reply_ok(rpc_id, reply).await;
         return;
     }
+    let cancel_reply = reply_for_cancel(&kind);
     let Some(approval_id) = state
         .approvals
         .insert_if(
@@ -337,11 +427,12 @@ pub(super) async fn handle_server_request(
             PendingApproval {
                 rpc: Arc::clone(rpc),
                 rpc_id: rpc_id.clone(),
+                kind,
             },
         )
         .await
     else {
-        let _ = rpc.reply_ok(rpc_id, approval_cancel_reply()).await;
+        let _ = rpc.reply_ok(rpc_id, cancel_reply).await;
         return;
     };
     let _ = state.events.send(DriverEvent::ApprovalRequested {

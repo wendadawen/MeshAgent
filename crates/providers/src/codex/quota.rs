@@ -1,10 +1,14 @@
-//! OpenAI Codex 官方额度探测：先检查 `codex login status`，再经 `codex app-server --stdio`
-//! 调用官方 JSON-RPC `account/read` 与 `account/rateLimits/read`。
+//! OpenAI Codex 官方额度探测与实时推送缓存：
+//! - 先检查 `codex login status`；若为纯 API Key 登录态或自定义代理路由则干净跳过额度探测；
+//! - 经 `codex app-server --stdio` 并发调用 `account/read`、`config/read` 与 `account/rateLimits/read`；
+//! - 解析 `rateLimitsByLimitId` 优先取 `limitId == "codex"`，实时响应 `planType` 优先于本地缓存；
+//! - 消费会话中推送的 `account/rateLimits/updated` 增量刷新进程内缓存，减少冗余探活。
 
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use mesh_protocol::QuotaBucket;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::codex::{find_codex_bin, with_probe_rpc};
 use crate::process::run_short;
@@ -17,6 +21,85 @@ use crate::traits::ProviderQuotaSnapshot;
 const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 const RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+/// 进程内实时额度缓存有效期：有效期内免冷启 `app-server` 重复探活。
+const LIVE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+const FIVE_HOUR_MINS: u64 = 5 * 60;
+const SEVEN_DAY_MINS: u64 = 7 * 24 * 60;
+const THIRTY_DAY_MINS: u64 = 30 * 24 * 60;
+
+#[derive(Debug, Clone)]
+struct RateLimitCache {
+    merged_raw: Value,
+    snapshot: ProviderQuotaSnapshot,
+    updated_at: Instant,
+}
+
+fn cache_slot() -> &'static Mutex<Option<RateLimitCache>> {
+    static CACHE: OnceLock<Mutex<Option<RateLimitCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// 合并并缓存来自 `account/rateLimits/updated` 的实时推送（局部字段更新，忽略非 `codex` 子限额）。
+pub(super) fn observe_rate_limits_updated(params: &Value) -> bool {
+    let Some(incoming) = select_codex_limit_snapshot(params) else {
+        return false;
+    };
+    let Ok(mut guard) = cache_slot().lock() else {
+        return false;
+    };
+    let merged = match guard.as_ref() {
+        Some(prev) => merge_rate_limit_values(&prev.merged_raw, incoming),
+        None => incoming.clone(),
+    };
+    let (plan, buckets) = parse_codex_rate_limits(&merged);
+    if buckets.is_empty() && plan.is_none() {
+        return false;
+    }
+    let prev_plan = guard.as_ref().and_then(|c| c.snapshot.plan_label.clone());
+    let snapshot = ProviderQuotaSnapshot {
+        logged_in: true,
+        plan_label: plan.or(prev_plan),
+        buckets,
+        checked_at: Some(now_epoch_ms()),
+        stale: None,
+        transient_failure: false,
+        confirmed_logged_out: false,
+    };
+    *guard = Some(RateLimitCache {
+        merged_raw: merged,
+        snapshot,
+        updated_at: Instant::now(),
+    });
+    true
+}
+
+/// 读取有效期内的实时额度缓存快照。
+pub(super) fn cached_quota_snapshot(max_age: Duration) -> Option<ProviderQuotaSnapshot> {
+    let guard = cache_slot().lock().ok()?;
+    let cached = guard.as_ref()?;
+    (cached.updated_at.elapsed() <= max_age).then(|| cached.snapshot.clone())
+}
+
+fn store_fresh_cache(raw: &Value, snapshot: &ProviderQuotaSnapshot) {
+    if snapshot.buckets.is_empty() && snapshot.plan_label.is_none() {
+        return;
+    }
+    if let Ok(mut guard) = cache_slot().lock() {
+        *guard = Some(RateLimitCache {
+            merged_raw: raw.clone(),
+            snapshot: snapshot.clone(),
+            updated_at: Instant::now(),
+        });
+    }
+}
+
+#[cfg(test)]
+pub(super) fn clear_rate_limit_cache_for_test() {
+    if let Ok(mut guard) = cache_slot().lock() {
+        *guard = None;
+    }
+}
 
 pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
     let Ok(bin) = find_codex_bin() else {
@@ -28,11 +111,19 @@ pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
             if combined.contains("not logged in") {
                 return logged_out_quota();
             }
+            if is_api_key_login_status(&combined) {
+                return api_key_skip_snapshot();
+            }
             if !out.success {
                 return transient_quota_failure();
             }
         }
         Err(_) => return transient_quota_failure(),
+    }
+
+    // 刚收到会话内 `account/rateLimits/updated` 实时推送时，直接复用最新缓存避免冷起 `app-server`。
+    if let Some(cached) = cached_quota_snapshot(LIVE_CACHE_TTL) {
+        return cached;
     }
 
     with_probe_rpc(&bin, PROBE_TIMEOUT, async |rpc| {
@@ -45,25 +136,33 @@ pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
             transient_failure: false,
             confirmed_logged_out: false,
         };
-        let (acct, limits) = tokio::join!(
+        let (acct, limits, cfg) = tokio::join!(
             rpc.call(
                 "account/read",
                 json!({ "refreshToken": false }),
                 Some(RPC_TIMEOUT),
             ),
             rpc.call("account/rateLimits/read", json!({}), Some(RPC_TIMEOUT)),
+            rpc.call("config/read", json!({}), Some(RPC_TIMEOUT)),
         );
+        if should_skip_quota_probe(acct.as_ref().ok(), cfg.as_ref().ok()) {
+            return api_key_skip_snapshot();
+        }
         let acct_ok = acct.is_ok();
         let limits_ok = limits.is_ok();
-        if let Ok(acct) = acct {
-            snap.plan_label = parse_codex_plan(&acct);
-        }
-        if let Ok(limits) = limits {
-            let (plan, buckets) = parse_codex_rate_limits(&limits);
-            if snap.plan_label.is_none() {
-                snap.plan_label = plan;
-            }
-            snap.buckets = buckets;
+        let acct_plan = acct.as_ref().ok().and_then(parse_codex_plan);
+        let (limits_plan, buckets) = limits
+            .as_ref()
+            .ok()
+            .map(parse_codex_rate_limits)
+            .unwrap_or((None, Vec::new()));
+        // 套餐标签优先取 `account/rateLimits/read` 实时后端响应，缺省再回退本地 `account/read`。
+        snap.plan_label = pick_preferred_plan_label(limits_plan, acct_plan);
+        snap.buckets = buckets;
+        if let Ok(raw_limits) = limits.as_ref()
+            && let Some(selected) = select_codex_limit_snapshot(raw_limits)
+        {
+            store_fresh_cache(selected, &snap);
         }
         if !acct_ok && !limits_ok {
             return ProviderQuotaSnapshot {
@@ -83,41 +182,150 @@ pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
     })
 }
 
+/// 优先返回实时额度响应的套餐名，排除空值与 `Unknown` 占位。
+pub(super) fn pick_preferred_plan_label(
+    live_limits_plan: Option<String>,
+    account_plan: Option<String>,
+) -> Option<String> {
+    let valid = |p: String| (!p.is_empty() && !p.eq_ignore_ascii_case("unknown")).then_some(p);
+    live_limits_plan
+        .and_then(valid)
+        .or_else(|| account_plan.and_then(valid))
+}
+
+/// 判断是否应跳过官方订阅配额探测（纯 `OPENAI_API_KEY` 登录态或自定义非 OpenAI `base_url`）。
+pub(super) fn should_skip_quota_probe(acct: Option<&Value>, cfg: Option<&Value>) -> bool {
+    if let Some(acct) = acct {
+        let acct_type = acct
+            .pointer("/account/type")
+            .or_else(|| acct.get("authMode"))
+            .or_else(|| acct.get("type"))
+            .and_then(Value::as_str);
+        if acct_type
+            .is_some_and(|t| t.eq_ignore_ascii_case("apiKey") || t.eq_ignore_ascii_case("api_key"))
+        {
+            return true;
+        }
+    }
+    if let Some(cfg) = cfg {
+        let base_url = cfg
+            .pointer("/config/base_url")
+            .or_else(|| cfg.get("base_url"))
+            .or_else(|| cfg.pointer("/config/model_providers/openai/base_url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(url) = base_url {
+            let lower = url.to_ascii_lowercase();
+            let is_official = lower.starts_with("https://api.openai.com")
+                || lower.starts_with("https://chatgpt.com");
+            if !is_official {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn is_api_key_login_status(lower_output: &str) -> bool {
+    (lower_output.contains("using an api key")
+        || lower_output.contains("using api key")
+        || lower_output.contains("logged in using openai_api_key"))
+        && !lower_output.contains("chatgpt")
+}
+
+fn api_key_skip_snapshot() -> ProviderQuotaSnapshot {
+    ProviderQuotaSnapshot {
+        logged_in: true,
+        plan_label: Some("API Key".into()),
+        buckets: Vec::new(),
+        checked_at: Some(now_epoch_ms()),
+        stale: None,
+        transient_failure: false,
+        confirmed_logged_out: false,
+    }
+}
+
 pub(super) fn parse_codex_plan(acct: &Value) -> Option<String> {
     let raw = acct
         .pointer("/account/planType")
         .or_else(|| acct.get("planType"))
         .and_then(Value::as_str)?
         .trim();
-    if raw.is_empty() {
+    if raw.is_empty() || raw.eq_ignore_ascii_case("unknown") {
         return None;
     }
     Some(format_plan_name(raw))
 }
 
-pub(super) fn parse_codex_rate_limits(res: &Value) -> (Option<String>, Vec<QuotaBucket>) {
-    let root = res.get("rateLimits").unwrap_or(res);
-    let plan = root
-        .get("planType")
+/// 优先从 `rateLimitsByLimitId.codex` 选取主限额，兼容旧版单一 `rateLimits` 或扁平对象；
+/// 若选中的对象带有非 `"codex"` 的 `limitId`，则视为模型专属子限额直接忽略。
+pub(super) fn select_codex_limit_snapshot(res: &Value) -> Option<&Value> {
+    if let Some(by_id) = res.get("rateLimitsByLimitId").and_then(Value::as_object) {
+        if let Some(codex) = by_id.get("codex").filter(|v| v.is_object()) {
+            return Some(codex);
+        }
+        if !res.get("rateLimits").is_some_and(Value::is_object) {
+            return None;
+        }
+    }
+    let selected = res
+        .get("rateLimits")
+        .filter(|v| v.is_object())
+        .or_else(|| res.is_object().then_some(res))?;
+    if let Some(limit_id) = selected
+        .get("limitId")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(format_plan_name);
+        && limit_id != "codex"
+    {
+        return None;
+    }
+    Some(selected)
+}
+
+pub(super) fn parse_codex_rate_limits(res: &Value) -> (Option<String>, Vec<QuotaBucket>) {
+    let Some(root) = select_codex_limit_snapshot(res) else {
+        return (None, Vec::new());
+    };
+    let raw_plan = root
+        .get("planType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"));
+    let is_monthly_plan =
+        raw_plan.is_some_and(|p| p.eq_ignore_ascii_case("free") || p.eq_ignore_ascii_case("go"));
+    let plan = raw_plan.map(format_plan_name);
+
     let mut buckets = Vec::new();
-    for (field, fallback_label) in [("primary", "5 小时"), ("secondary", "7 天")] {
+    let defaults = [
+        (
+            "primary",
+            if is_monthly_plan {
+                THIRTY_DAY_MINS
+            } else {
+                FIVE_HOUR_MINS
+            },
+        ),
+        ("secondary", SEVEN_DAY_MINS),
+    ];
+    for (field, default_mins) in defaults {
         let Some(win) = root.get(field).filter(|v| v.is_object()) else {
             continue;
         };
-        let window_mins = win.get("windowDurationMins").and_then(Value::as_u64);
+        let window_mins = win
+            .get("windowDurationMins")
+            .and_then(Value::as_u64)
+            .filter(|&m| m > 0)
+            .unwrap_or(default_mins);
         let id = match window_mins {
-            Some(300) => "five_hour".to_owned(),
-            Some(10_080) => "seven_day".to_owned(),
-            Some(mins) => format!("window_{mins}m"),
-            None => field.to_owned(),
+            FIVE_HOUR_MINS => "five_hour".to_owned(),
+            SEVEN_DAY_MINS => "seven_day".to_owned(),
+            THIRTY_DAY_MINS => "monthly".to_owned(),
+            mins => format!("window_{mins}m"),
         };
-        let label = window_mins
-            .map(format_window_mins)
-            .unwrap_or_else(|| fallback_label.to_owned());
+        let label = format_window_mins(window_mins);
         let remaining_percent = win
             .get("usedPercent")
             .and_then(Value::as_f64)
@@ -129,7 +337,7 @@ pub(super) fn parse_codex_rate_limits(res: &Value) -> (Option<String>, Vec<Quota
         buckets.push(quota_bucket(
             id,
             "global",
-            window_mins,
+            Some(window_mins),
             label,
             remaining_percent,
             resets_at,
@@ -139,18 +347,45 @@ pub(super) fn parse_codex_rate_limits(res: &Value) -> (Option<String>, Vec<Quota
     (plan, buckets)
 }
 
+/// 合并局部字段更新，保留上一份快照中未被本次推送覆盖的字段。
+fn merge_rate_limit_values(previous: &Value, incoming: &Value) -> Value {
+    let mut out = previous.as_object().cloned().unwrap_or_else(Map::new);
+    if let Some(inc) = incoming.as_object() {
+        for (k, v) in inc {
+            if !v.is_null() {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
 fn format_plan_name(raw: &str) -> String {
-    let mut chars = raw.chars();
-    match chars.next() {
-        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-        None => String::new(),
+    match raw.to_ascii_lowercase().as_str() {
+        "free" => "Free".into(),
+        "go" => "Go".into(),
+        "plus" => "Plus".into(),
+        "pro" => "Pro".into(),
+        "prolite" => "Pro Lite".into(),
+        "promax" => "Pro Max".into(),
+        "team" => "Team".into(),
+        "business" => "Business".into(),
+        "enterprise" => "Enterprise".into(),
+        "edu" => "Edu".into(),
+        _ => {
+            let mut chars = raw.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
     }
 }
 
 fn format_window_mins(mins: u64) -> String {
-    if mins == 300 {
+    if mins == FIVE_HOUR_MINS {
         "5 小时".into()
-    } else if mins == 10_080 {
+    } else if mins == SEVEN_DAY_MINS {
         "7 天".into()
     } else if mins >= 1_440 && mins.is_multiple_of(1_440) {
         format!("{} 天", mins / 1_440)

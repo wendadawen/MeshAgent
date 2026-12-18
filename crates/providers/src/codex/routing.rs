@@ -1,9 +1,11 @@
 //! 同一 app-server 可能同时上报多个原生线程。正文、完成、审批都必须属于本连接的本轮。
 use std::sync::{Arc, atomic::Ordering};
 
-use super::map::{map_notification, parse_turn_completed};
+use super::error_map::{parse_error_notification, parse_turn_completed_classified};
+use super::map::map_notification;
+use super::tools::map_tool_completed_with_output;
 use crate::traits::DriverEvent;
-use mesh_protocol::{ErrorCode, ErrorPayload};
+use mesh_protocol::ErrorPayload;
 use serde_json::Value;
 use std::collections::VecDeque;
 
@@ -29,7 +31,10 @@ pub(super) async fn owns(
     }
     let mut current = state.active_turn_id.lock().await;
     let Some(id) = native_id(method, params) else {
-        return false;
+        // `mcpServer/elicitation/request` 可能省略 `turnId`，此时归属当前线程的活跃轮次。
+        return method == "mcpServer/elicitation/request"
+            && params.get("turnId").is_none_or(Value::is_null)
+            && current.is_some();
     };
     // 手动压缩的启动回执没有 turn.id，只能从同线程的压缩开始事件（或直达的完成帧）取得。
     if current.is_none()
@@ -86,15 +91,31 @@ async fn deliver(
         state.usage_tracker.lock().await.observe_turn(&params);
     }
     if method == "turn/completed" {
-        let (ok, interrupted, err) = parse_turn_completed(&params);
+        let (ok, interrupted, classified) = parse_turn_completed_classified(&params);
         let cancelled = state.flags.is_cancelled() || interrupted;
-        let error = err
+        let should_reset = !cancelled && classified.as_ref().is_some_and(|c| c.reset_thread);
+        let reset_reason = should_reset
+            .then(|| classified.as_ref().map(|c| c.detail.clone()))
+            .flatten();
+        let error = classified
             .filter(|_| !cancelled)
-            .map(|detail| ErrorPayload::new(ErrorCode::TurnFailed, detail));
+            .map(|c| ErrorPayload::new(c.code, c.detail));
+        if let Some(reason) = reset_reason {
+            state.clear_thread_and_emit_reset(reason).await;
+        }
         state
             .finish_turn(turn_gen, ok && !cancelled, cancelled, error)
             .await;
+        if should_reset {
+            state.detach_stale_conn(rpc).await;
+        }
         return;
+    }
+    if method == "error"
+        && let Some(classified) = parse_error_notification(&params)
+        && classified.reset_thread
+    {
+        state.clear_thread_and_emit_reset(classified.detail).await;
     }
     if matches!(method.as_str(), "item/started" | "item/completed")
         && params.pointer("/item/type").and_then(Value::as_str) == Some("contextCompaction")
@@ -131,11 +152,16 @@ async fn deliver(
         return;
     }
     if method == "item/completed" {
-        let events = state.turn_stream.lock().await.completion_events(&params);
+        let (events, buffered_output) = {
+            let mut stream = state.turn_stream.lock().await;
+            let events = stream.completion_events(&params);
+            let output = stream.take_command_output(&params);
+            (events, output)
+        };
         for event in events {
             let _ = state.events.send(event);
         }
-        for event in map_notification(&method, &params) {
+        for event in map_tool_completed_with_output(&params, buffered_output) {
             let _ = state.events.send(event);
         }
         return;
@@ -245,8 +271,17 @@ pub(super) async fn route_notification(
     method: String,
     params: Value,
 ) {
+    // 账号级实时额度推送不绑定特定线程，直接刷新进程内缓存。
+    if method == "account/rateLimits/updated" {
+        super::quota::observe_rate_limits_updated(&params);
+        return;
+    }
     let turn_gen = state.flags.current();
     if !same_thread(state, rpc, &params).await {
+        return;
+    }
+    if method == "thread/closed" {
+        super::conn::handle_thread_closed(state, rpc).await;
         return;
     }
     {
@@ -271,6 +306,15 @@ pub(super) async fn route_request(
     method: String,
     params: Value,
 ) {
+    if method == "mcpServer/elicitation/request"
+        && !super::elicitation::parse_mcp_elicitation_request(&params).1
+    {
+        tracing::warn!("Codex MCP Elicitation 无法自动交互，直接返回 cancel");
+        let _ = rpc
+            .reply_ok(id, super::elicitation::mcp_elicitation_cancel_reply())
+            .await;
+        return;
+    }
     let turn_gen = state.flags.current();
     if same_thread(state, rpc, &params).await {
         let mut gate = state.start_gate.lock().await;

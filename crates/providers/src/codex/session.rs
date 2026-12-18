@@ -12,7 +12,8 @@ use tokio::sync::{Mutex, mpsc};
 use tracing::debug;
 
 use crate::codex::conn::{CodexState, LiveCodex};
-use crate::codex::map::{approval_policy, approval_reply, build_turn_input, sandbox_policy};
+use crate::codex::elicitation::reply_for_decision;
+use crate::codex::map::{approval_policy, build_turn_input, sandbox_policy};
 use crate::codex::stream::CodexTurnStream;
 use crate::codex::usage::CodexUsageTracker;
 use crate::session_kit::{
@@ -46,6 +47,7 @@ impl CodexSession {
             external_id: Mutex::new(trim_non_empty(spec.external_id.as_deref())),
             model: Mutex::new(spec.model),
             effort: Mutex::new(spec.effort),
+            fast: Mutex::new(spec.fast),
             permission: Mutex::new(spec.permission),
             conn: ConnSlot::default(),
             ready_gate: Mutex::new(()),
@@ -78,6 +80,22 @@ impl CodexSession {
         self.state.turn_stream.lock().await.reset();
         self.state.usage_tracker.lock().await.begin_turn();
         Ok(turn_gen)
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_state_for_test(state: Arc<CodexState>) -> Self {
+        Self { state }
+    }
+
+    #[cfg(test)]
+    pub(super) fn state(&self) -> &Arc<CodexState> {
+        &self.state
+    }
+
+    #[cfg(test)]
+    pub(super) async fn begin_turn_for_test(&self, turn_id: &str) {
+        let _ = self.begin_turn_state(false).await;
+        *self.state.active_turn_id.lock().await = Some(turn_id.to_owned());
     }
 }
 
@@ -149,7 +167,7 @@ impl DriverSession for CodexSession {
             .await?;
         pending
             .rpc
-            .reply_ok(pending.rpc_id, approval_reply(decision))
+            .reply_ok(pending.rpc_id, reply_for_decision(&pending.kind, decision))
             .await
     }
 
@@ -197,12 +215,31 @@ impl DriverSession for CodexSession {
         &self,
         model: &str,
         effort: Option<&str>,
-        _fast: bool,
+        fast: bool,
         _thinking: bool,
         _context_tier: Option<&str>,
     ) -> Result<(), ProviderError> {
         *self.state.model.lock().await = model.to_string();
         *self.state.effort.lock().await = effort.map(str::to_string);
+        let prev_fast = {
+            let mut guard = self.state.fast.lock().await;
+            let prev = *guard;
+            *guard = fast;
+            prev
+        };
+        if prev_fast != fast
+            && let Some(live) = self.state.conn.get_alive().await
+        {
+            let service_tier = if fast { "fast" } else { "default" };
+            let _ = live
+                .rpc
+                .call(
+                    "thread/settings/update",
+                    json!({ "threadId": live.thread_id, "serviceTier": service_tier }),
+                    Some(Duration::from_secs(3)),
+                )
+                .await;
+        }
         Ok(())
     }
 
@@ -283,6 +320,7 @@ async fn start_turn(
     }
     let model = state.model.lock().await.clone();
     let effort = state.effort.lock().await.clone();
+    let fast = *state.fast.lock().await;
     let policy = approval_policy(*state.permission.lock().await);
     let mut params = json!({
         "threadId": live.thread_id,
@@ -295,6 +333,9 @@ async fn start_turn(
     }
     if let Some(eff) = effort.filter(|e| !e.trim().is_empty()) {
         params["effort"] = Value::String(eff);
+    }
+    if fast {
+        params["serviceTier"] = Value::String("fast".to_string());
     }
     // 允许入站泵在等待回执期间继续消费，避免通知填满有界通道后堵住回执。
     {

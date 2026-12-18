@@ -26,6 +26,7 @@ impl CodexState {
             external_id: Mutex::new(None),
             model: Mutex::new("default".into()),
             effort: Mutex::new(None),
+            fast: Mutex::new(false),
             permission: Mutex::new(PermissionMode::Auto),
             conn: ConnSlot::default(),
             ready_gate: Mutex::new(()),

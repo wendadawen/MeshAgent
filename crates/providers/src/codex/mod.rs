@@ -1,8 +1,11 @@
 //! OpenAI Codex CLI 驱动适配：基于常驻 `codex app-server --stdio` 双向 JSON-RPC。
 
 mod conn;
+mod elicitation;
+mod error_map;
 mod launch;
 mod map;
+mod output_buf;
 mod quota;
 mod routing;
 mod session;
@@ -10,6 +13,14 @@ mod stream;
 mod tools;
 mod usage;
 
+#[cfg(test)]
+#[path = "protocol_extra_tests.rs"]
+mod protocol_extra_tests;
+#[cfg(test)]
+#[path = "protocol_tests.rs"]
+mod protocol_tests;
+
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -27,6 +38,7 @@ use crate::traits::{
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_MODEL_LIST_PAGES: usize = 10;
 const CANDIDATES: &[&str] = &["codex"];
 
 /// Codex 厂商驱动。
@@ -120,11 +132,45 @@ async fn probe_codex_cli() -> ProviderInfo {
 
 async fn probe_codex_models(bin: &Path) -> Vec<ModelInfo> {
     with_probe_rpc(bin, PROBE_TIMEOUT, async |rpc| {
-        match rpc.call("model/list", json!({}), Some(PROBE_TIMEOUT)).await {
-            Ok(res) => map::parse_model_list(&res),
-            Err(_) => Vec::new(),
-        }
+        fetch_all_codex_models(rpc, PROBE_TIMEOUT).await
     })
     .await
     .unwrap_or_default()
+}
+
+/// 按 `nextCursor` 循环翻页拉齐 Codex 模型目录（上限 10 页，遇重复游标即中止防死循环）。
+pub(super) async fn fetch_all_codex_models(
+    rpc: &JsonRpcClient,
+    timeout: Duration,
+) -> Vec<ModelInfo> {
+    let mut models: Vec<ModelInfo> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut visited_cursors: HashSet<String> = HashSet::new();
+    let mut cursor: Option<String> = None;
+
+    for _ in 0..MAX_MODEL_LIST_PAGES {
+        let params = match cursor.as_deref() {
+            Some(c) => json!({ "cursor": c }),
+            None => json!({}),
+        };
+        let Ok(res) = rpc.call("model/list", params, Some(timeout)).await else {
+            break;
+        };
+        for model in map::parse_model_list(&res) {
+            if seen_ids.insert(model.id.clone()) {
+                models.push(model);
+            }
+        }
+        let next = res
+            .get("nextCursor")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        match next {
+            Some(c) if visited_cursors.insert(c.clone()) => cursor = Some(c),
+            _ => break,
+        }
+    }
+    models
 }

@@ -1,7 +1,7 @@
 //! Codex `app-server` 协议消息到标准 `DriverEvent` 的纯映射函数（零 I/O，可单测）。
 
 use crate::json_util::{join_content_text, str_field};
-use mesh_protocol::{ApprovalDecision, ModelInfo, PermissionMode};
+use mesh_protocol::{ModelInfo, PermissionMode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -54,13 +54,14 @@ pub(crate) fn is_valid_env_key(key: &str) -> bool {
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// 构造 Codex `thread/start` 或 `thread/resume` 请求参数（携带可选 `developerInstructions`）。
+/// 构造 Codex `thread/start` 或 `thread/resume` 请求参数（携带可选 `developerInstructions` 与 `serviceTier`）。
 pub(crate) fn build_thread_params(
     resume_id: Option<&str>,
     cwd: &str,
     model: &str,
     policy: &str,
     developer_instructions: Option<&str>,
+    fast: bool,
 ) -> Value {
     let mut params = match resume_id {
         Some(existing_id) => json!({
@@ -79,6 +80,9 @@ pub(crate) fn build_thread_params(
     };
     if !model.trim().is_empty() && model != "default" {
         params["model"] = Value::String(model.to_string());
+    }
+    if fast {
+        params["serviceTier"] = Value::String("fast".to_string());
     }
     if let Some(instructions) = developer_instructions
         .map(str::trim)
@@ -153,13 +157,14 @@ pub(crate) fn parse_model_list(result: &Value) -> Vec<ModelInfo> {
                     .any(|m| m.as_str().is_some_and(|s| s.eq_ignore_ascii_case("image")))
             })
             .unwrap_or(true);
+        let supports_fast = item_supports_fast(item);
         if !models.iter().any(|m: &ModelInfo| m.id == id) {
             models.push(ModelInfo {
                 id: id.to_string(),
                 label: label.to_string(),
                 efforts,
                 default_effort,
-                supports_fast: false,
+                supports_fast,
                 supports_thinking: false,
                 default_thinking: false,
                 supports_image,
@@ -171,6 +176,19 @@ pub(crate) fn parse_model_list(result: &Value) -> Vec<ModelInfo> {
     models
 }
 
+/// 识别 `serviceTiers` 或 `additionalSpeedTiers` 中包含 `"fast"` / `"priority"` 的加速档模型。
+fn item_supports_fast(item: &Value) -> bool {
+    let is_fast = |v: &Value| {
+        v.as_str()
+            .or_else(|| str_field(v, "id"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("fast") || s.eq_ignore_ascii_case("priority"))
+    };
+    ["serviceTiers", "additionalSpeedTiers"]
+        .into_iter()
+        .filter_map(|key| item.get(key).and_then(Value::as_array))
+        .any(|arr| arr.iter().any(is_fast))
+}
+
 pub(crate) fn map_notification(method: &str, params: &Value) -> Vec<DriverEvent> {
     match method {
         "item/started" => map_tool_started(params),
@@ -180,21 +198,10 @@ pub(crate) fn map_notification(method: &str, params: &Value) -> Vec<DriverEvent>
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_turn_completed(params: &Value) -> (bool, bool, Option<String>) {
-    let turn = params.get("turn").unwrap_or(params);
-    let status = str_field(turn, "status").unwrap_or("completed");
-    match status {
-        "completed" => (true, false, None),
-        "interrupted" | "cancelled" => (false, true, None),
-        _ => {
-            let err = turn
-                .get("error")
-                .and_then(|e| str_field(e, "message").or_else(|| e.as_str()))
-                .filter(|msg| !msg.is_empty())
-                .map(str::to_string);
-            (false, false, err)
-        }
-    }
+    let (ok, interrupted, err) = super::error_map::parse_turn_completed_classified(params);
+    (ok, interrupted, err.map(|e| e.detail))
 }
 
 pub(crate) fn parse_approval_request(method: &str, params: &Value) -> Option<ParsedCodexApproval> {
@@ -295,17 +302,6 @@ fn extract_agent_message_text(item: &Value) -> Option<String> {
     }
     let items = item.get("content")?.as_array()?;
     join_content_text(items.iter().filter_map(|block| str_field(block, "text")))
-}
-
-pub(crate) fn approval_reply(decision: ApprovalDecision) -> Value {
-    match decision {
-        ApprovalDecision::Allow => json!({ "decision": "accept" }),
-        ApprovalDecision::Deny => json!({ "decision": "decline" }),
-    }
-}
-
-pub(crate) fn approval_cancel_reply() -> Value {
-    json!({ "decision": "cancel" })
 }
 
 fn map_token_usage(params: &Value) -> Option<DriverEvent> {
@@ -429,17 +425,25 @@ mod tests {
 
     #[test]
     fn builds_codex_thread_params_with_developer_instructions() {
-        let start = build_thread_params(None, "/repo", "gpt-5", "never", Some("mesh rule"));
+        let start = build_thread_params(None, "/repo", "gpt-5", "never", Some("mesh rule"), true);
         assert_eq!(start["cwd"], "/repo");
         assert_eq!(start["model"], "gpt-5");
+        assert_eq!(start["serviceTier"], "fast");
         assert_eq!(start["developerInstructions"], "mesh rule");
         assert!(start.get("threadId").is_none());
 
-        let resume =
-            build_thread_params(Some("thr-1"), "/repo", "default", "untrusted", Some("  "));
+        let resume = build_thread_params(
+            Some("thr-1"),
+            "/repo",
+            "default",
+            "untrusted",
+            Some("  "),
+            false,
+        );
         assert_eq!(resume["threadId"], "thr-1");
         assert_eq!(resume["excludeTurns"], true);
         assert!(resume.get("model").is_none());
+        assert!(resume.get("serviceTier").is_none());
         assert!(resume.get("developerInstructions").is_none());
     }
 }
