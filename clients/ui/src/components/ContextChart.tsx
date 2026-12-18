@@ -8,6 +8,10 @@ interface ContextChartProps {
   points: readonly ContextSample[];
   peak: number;
   compactions: number;
+  /** 模型上下文上限（与 autoCompactThreshold 配合决定是否叠加压缩红线）。 */
+  limit?: number;
+  /** 已知且小于 limit 的自动压缩触发水位 token 数。 */
+  autoCompactThreshold?: number | null;
 }
 
 const VIEW_W = 280;
@@ -54,14 +58,32 @@ export const ContextChart = memo(function ContextChart({
   points,
   peak,
   compactions,
+  limit = 0,
+  autoCompactThreshold = null,
 }: ContextChartProps) {
   const gradId = useId();
   const [selectedSeq, setSelectedSeq] = useState<number | null>(null);
   if (points.length === 0) return null;
 
-  const scale = Math.max(peak, 1000);
-  const step = 10 ** (Math.floor(Math.log10(scale)) - 1);
-  const yMax = Math.ceil(scale / step) * step;
+  const effectiveLimit = limit > 0 ? limit : (points[points.length - 1]?.limit ?? 0);
+  const validThreshold =
+    autoCompactThreshold != null &&
+    autoCompactThreshold > 0 &&
+    effectiveLimit > 0 &&
+    autoCompactThreshold < effectiveLimit
+      ? autoCompactThreshold
+      : null;
+  // 仅在曲线已逼近红线（≥ 55%）时抬高纵轴囊括红线，防止小会话曲线被压成贴底直线。
+  const rawScale =
+    validThreshold !== null && peak >= validThreshold * 0.55
+      ? Math.max(peak, validThreshold * 1.05, 1000)
+      : Math.max(peak, 1000);
+  const step = 10 ** (Math.floor(Math.log10(rawScale)) - 1);
+  const yMax = Math.ceil(rawScale / step) * step;
+  const thresholdY =
+    validThreshold !== null && validThreshold <= yMax
+      ? PAD_T + (1 - Math.min(1, validThreshold / yMax)) * (BASELINE_Y - PAD_T)
+      : null;
   const start = points[0]!.ts;
   const end = points[points.length - 1]!.ts;
   const span = Math.max(1, points.length - 1);
@@ -91,6 +113,9 @@ export const ContextChart = memo(function ContextChart({
         <span className={styles.title}>上下文变化</span>
         <span className={styles.stats}>
           {peak > 0 ? <span>峰值 {formatCompactTokens(peak)}</span> : null}
+          {validThreshold !== null && thresholdY === null ? (
+            <span className={styles.thresholdHint}>压缩 {formatCompactTokens(validThreshold)}</span>
+          ) : null}
           {compactions > 0 ? (
             <span className={styles.compactBadge}>压缩 {compactions} 次</span>
           ) : null}
@@ -121,6 +146,25 @@ export const ContextChart = memo(function ContextChart({
           {[PAD_T, (PAD_T + BASELINE_Y) / 2, BASELINE_Y].map((y) => (
             <line key={y} x1={PAD_L} y1={y} x2={VIEW_W - PAD_R} y2={y} className={styles.grid} />
           ))}
+          {thresholdY !== null && validThreshold !== null ? (
+            <g>
+              <line
+                x1={PAD_L}
+                y1={thresholdY}
+                x2={VIEW_W - PAD_R}
+                y2={thresholdY}
+                className={styles.thresholdLine}
+              />
+              <text
+                x={VIEW_W - PAD_R}
+                y={Math.max(PAD_T + 7, thresholdY - 3)}
+                textAnchor="end"
+                className={styles.thresholdText}
+              >
+                压缩 {formatCompactTokens(validThreshold)}
+              </text>
+            </g>
+          ) : null}
 
           {pathsFor(coords).map((segment) => {
             const first = segment[0]!;

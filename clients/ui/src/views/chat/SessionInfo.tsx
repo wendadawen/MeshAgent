@@ -150,6 +150,8 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
             points={timelineStats.contextHistory}
             peak={timelineStats.contextPeak}
             compactions={timelineStats.contextCompactions}
+            limit={session.context_limit}
+            autoCompactThreshold={session.auto_compact_threshold ?? null}
           />
         ) : null}
         {hasUsage ? (

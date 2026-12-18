@@ -36,6 +36,18 @@ fn clean_model_pref(pref: ModelPref) -> Option<ModelPref> {
     })
 }
 
+/// 清洗模型 ID 映射（去首尾空白、去重并移除空数组厂商键）。
+pub(super) fn clean_model_id_map(
+    raw: BTreeMap<ProviderKind, Vec<String>>,
+) -> BTreeMap<ProviderKind, Vec<String>> {
+    raw.into_iter()
+        .filter_map(|(provider, ids)| {
+            let cleaned = crate::sessions::clean_model_ids(ids);
+            (!cleaned.is_empty()).then_some((provider, cleaned))
+        })
+        .collect()
+}
+
 fn clean_model_prefs(raw: ModelPrefs) -> ModelPrefs {
     let by_provider: BTreeMap<ProviderKind, ModelPref> = raw
         .by_provider
@@ -48,7 +60,29 @@ fn clean_model_prefs(raw: ModelPrefs) -> ModelPrefs {
     ModelPrefs {
         last_provider,
         by_provider,
+        hidden_models: clean_model_id_map(raw.hidden_models),
+        pinned_models: clean_model_id_map(raw.pinned_models),
     }
+}
+
+/// 若补丁修改了隐藏/置顶列表，则更新 `model_prefs` 并返回序列化 JSON 供调用方随 `set_meta_batch` 原子落盘。
+pub(super) fn apply_visibility_patch(
+    next: &mut ModelPrefs,
+    hidden_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
+    pinned_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
+) -> Result<Option<String>, SettingsError> {
+    if hidden_models.is_none() && pinned_models.is_none() {
+        return Ok(None);
+    }
+    if let Some(map) = hidden_models {
+        next.hidden_models = clean_model_id_map(map);
+    }
+    if let Some(map) = pinned_models {
+        next.pinned_models = clean_model_id_map(map);
+    }
+    serde_json::to_string(next)
+        .map(Some)
+        .map_err(|err| SettingsError::Invalid(format!("模型偏好序列化失败: {err}")))
 }
 
 impl SettingsService {
@@ -190,16 +224,76 @@ mod tests {
                     },
                 ),
             ]),
+            hidden_models: BTreeMap::new(),
+            pinned_models: BTreeMap::new(),
         };
         assert_eq!(after_update.model_prefs, expected);
         assert_eq!(
-            SettingsService::load(store, "Hub".into())
+            SettingsService::load(Arc::clone(&store), "Hub".into())
                 .await
                 .map_err(|err| err.to_string())?
                 .get()
                 .await
                 .model_prefs,
             expected
+        );
+
+        // 隐藏黑名单与置顶列表支持清洗、落盘，且后续 record_model_pref 绝不覆盖它们。
+        let vis_updated = service
+            .update(super::super::SettingsPatch {
+                hidden_models: Some(BTreeMap::from([
+                    (
+                        ProviderKind::Claude,
+                        vec![" haiku ".into(), "haiku".into(), "".into()],
+                    ),
+                    (ProviderKind::Agy, vec!["   ".into()]),
+                ])),
+                pinned_models: Some(BTreeMap::from([(
+                    ProviderKind::Claude,
+                    vec!["sonnet".into(), " opus ".into(), "sonnet".into()],
+                )])),
+                ..Default::default()
+            })
+            .await
+            .map_err(|err| err.to_string())?
+            .settings;
+        assert_eq!(
+            vis_updated.model_prefs.hidden_models,
+            BTreeMap::from([(ProviderKind::Claude, vec!["haiku".to_owned()])])
+        );
+        assert_eq!(
+            vis_updated.model_prefs.pinned_models,
+            BTreeMap::from([(
+                ProviderKind::Claude,
+                vec!["sonnet".to_owned(), "opus".to_owned()]
+            )])
+        );
+        let _ = service
+            .record_model_pref(
+                ProviderKind::Claude,
+                ModelPref {
+                    model: "opus".into(),
+                    effort: None,
+                    fast: false,
+                    thinking: false,
+                    context_tier: None,
+                },
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        let reloaded = SettingsService::load(store, "Hub".into())
+            .await
+            .map_err(|err| err.to_string())?
+            .get()
+            .await
+            .model_prefs;
+        assert_eq!(
+            reloaded.hidden_models.get(&ProviderKind::Claude),
+            Some(&vec!["haiku".to_owned()])
+        );
+        assert_eq!(
+            reloaded.pinned_models.get(&ProviderKind::Claude),
+            Some(&vec!["sonnet".to_owned(), "opus".to_owned()])
         );
         Ok(())
     }

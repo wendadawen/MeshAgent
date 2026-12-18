@@ -6,20 +6,21 @@ import { useMountedRef } from "../../components/asyncHooks";
 import { Button, IconButton, Tag, TextInput } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import * as conn from "../../state/connection";
-import { tokens, version, VENDOR_NAME } from "../../state/format";
+import { clock, tokens, version, VENDOR_NAME } from "../../state/format";
 import {
   clearDelegatedModels,
   refreshProviders,
   setProviderAutoCompact,
   setProviderEnabledModels,
   toggleDelegatedModel,
+  togglePinnedModel,
   toggleProviderModel,
 } from "../../state/hubActions";
 import { filterVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { AutoCompactSpec, ProviderKind } from "../../state/types";
 import { Delegation } from "./Delegation";
-import { Card, EmptyRow, Group, ModelCheckRow, Row, Value } from "./parts";
+import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import agentStyles from "./AgentPages.module.css";
 import styles from "./Settings.module.css";
 
@@ -28,6 +29,7 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const providers = useMesh((s) => s.providers);
   const enabledModels = useMesh((s) => s.enabledModels);
+  const modelPrefs = useMesh((s) => s.modelPrefs);
   const delegatedModels = useMesh((s) => s.delegatedModels);
   const [delegationBusy, runDelegation] = useAgentAction(online && idleMinutes !== null);
 
@@ -37,11 +39,22 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
         {providers.length === 0 ? <EmptyRow>正在读取 Agent 信息…</EmptyRow> : null}
         {providers.map((p) => {
           const custom = enabledModels[p.kind];
-          const enabledCount = filterVisibleModels(p.models, custom).length;
-          const modelSummary =
-            custom === undefined
-              ? `${p.models.length} 个模型`
-              : `已启用 ${enabledCount}/${p.models.length} 个模型`;
+          const hidden = modelPrefs.hidden_models?.[p.kind];
+          const pinned = modelPrefs.pinned_models?.[p.kind];
+          const enabledCount = filterVisibleModels(p.models, custom, undefined, {
+            hiddenIds: hidden,
+            pinnedIds: pinned,
+          }).length;
+          const hasFilter = hidden !== undefined || custom !== undefined;
+          const modelSummary = !hasFilter
+            ? `${p.models.length} 个模型`
+            : `已显示 ${enabledCount}/${p.models.length} 个模型`;
+          const pinnedSummary = pinned && pinned.length > 0 ? ` · 置顶 ${pinned.length}` : "";
+          const staleSummary = p.stale
+            ? p.checked_at
+              ? ` · 上次 ${clock(p.checked_at)}`
+              : " · 上次同步"
+            : "";
           return (
             <Row
               key={p.kind}
@@ -53,10 +66,18 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
                   {p.protocol ? <Tag>{p.protocol}</Tag> : null}
                 </>
               }
-              sub={p.available ? `${version(p.version)} · ${modelSummary}` : "未检测到 CLI"}
+              sub={
+                p.available
+                  ? `${version(p.version)} · ${modelSummary}${pinnedSummary}${staleSummary}`
+                  : p.stale
+                    ? "探测超时 · 待重试"
+                    : "未检测到 CLI"
+              }
               mono
             >
-              <Value tone={p.available ? "ok" : "off"}>{p.available ? "可用" : "未安装"}</Value>
+              <Value tone={p.available ? "ok" : "off"}>
+                {p.available ? "可用" : p.stale ? "待重试" : "未安装"}
+              </Value>
               <Icon name="chevR" size={14} className={styles.rowIco} />
             </Row>
           );
@@ -109,6 +130,7 @@ function useAgentAction(enabled: boolean) {
 export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () => void }) {
   const provider = useMesh((s) => s.providers.find((p) => p.kind === props.kind) ?? null);
   const enabledMap = useMesh((s) => s.enabledModels);
+  const modelPrefs = useMesh((s) => s.modelPrefs);
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const online = useMesh((s) => s.connection.state === "connected");
   const canEdit = online && idleMinutes !== null;
@@ -120,14 +142,29 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
   if (!provider) return null;
 
   const custom = enabledMap[provider.kind];
-  const isEnabled = (id: string) => custom === undefined || custom.includes(id);
+  const hidden = modelPrefs.hidden_models?.[provider.kind];
+  const pinned = modelPrefs.pinned_models?.[provider.kind] ?? [];
+  const isEnabled = (id: string) =>
+    hidden !== undefined ? !hidden.includes(id) : custom === undefined || custom.includes(id);
+  const isPinned = (id: string) => pinned.includes(id);
+  const hasHiddenFilter =
+    hidden !== undefined ? hidden.some((id) => allIds.includes(id)) : custom !== undefined;
   const enabledCount = allIds.filter(isEnabled).length;
   const keyword = query.trim().toLowerCase();
+  const pinnedOrder = new Map(pinned.map((id, idx) => [id, idx]));
+  const ordered = [...provider.models].sort((a, b) => {
+    const pa = pinnedOrder.get(a.id);
+    const pb = pinnedOrder.get(b.id);
+    if (pa !== undefined && pb !== undefined) return pa - pb;
+    if (pa !== undefined) return -1;
+    if (pb !== undefined) return 1;
+    return 0;
+  });
   const filtered = keyword
-    ? provider.models.filter(
+    ? ordered.filter(
         (m) => m.label.toLowerCase().includes(keyword) || m.id.toLowerCase().includes(keyword),
       )
-    : provider.models;
+    : ordered;
 
   return (
     <>
@@ -157,9 +194,9 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
               <>
                 <Button
                   size="xs"
-                  disabled={!canEdit || modelBusy || custom === undefined}
+                  disabled={!canEdit || modelBusy || !hasHiddenFilter}
                   onClick={() =>
-                    void runModelEdit(() => setProviderEnabledModels(provider.kind, null))
+                    void runModelEdit(() => setProviderEnabledModels(provider.kind, null, allIds))
                   }
                 >
                   全选
@@ -168,7 +205,7 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
                   size="xs"
                   disabled={!canEdit || modelBusy || enabledCount === 0}
                   onClick={() =>
-                    void runModelEdit(() => setProviderEnabledModels(provider.kind, []))
+                    void runModelEdit(() => setProviderEnabledModels(provider.kind, [], allIds))
                   }
                 >
                   清空
@@ -197,18 +234,62 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
               {filtered.length === 0 ? (
                 <EmptyRow>没有匹配的模型</EmptyRow>
               ) : (
-                filtered.map((m) => (
-                  <ModelCheckRow
-                    key={m.id}
-                    label={m.label}
-                    checked={isEnabled(m.id)}
-                    disabled={!canEdit || modelBusy}
-                    extra={m.supports_image ? null : <Tag>不收图片</Tag>}
-                    onToggle={() =>
-                      void runModelEdit(() => toggleProviderModel(provider.kind, m.id, allIds))
-                    }
-                  />
-                ))
+                filtered.map((m) => {
+                  const checked = isEnabled(m.id);
+                  const pinnedNow = isPinned(m.id);
+                  return (
+                    <div
+                      key={m.id}
+                      className={
+                        checked
+                          ? agentStyles.modelRow
+                          : `${agentStyles.modelRow} ${agentStyles.modelRowOff}`
+                      }
+                    >
+                      <button
+                        type="button"
+                        role="checkbox"
+                        aria-checked={checked}
+                        disabled={!canEdit || modelBusy}
+                        className={agentStyles.modelCheck}
+                        onClick={() =>
+                          void runModelEdit(() => toggleProviderModel(provider.kind, m.id, allIds))
+                        }
+                      >
+                        <span
+                          className={
+                            checked
+                              ? `${agentStyles.modelBox} ${agentStyles.modelBoxOn}`
+                              : agentStyles.modelBox
+                          }
+                        >
+                          {checked ? <Icon name="check" size={12} /> : null}
+                        </span>
+                        <span className={agentStyles.modelName}>{m.label}</span>
+                        {m.supports_image ? null : <Tag>不收图片</Tag>}
+                      </button>
+                      {checked ? (
+                        <button
+                          type="button"
+                          disabled={!canEdit || modelBusy}
+                          aria-label={pinnedNow ? `取消置顶 ${m.label}` : `置顶 ${m.label}`}
+                          aria-pressed={pinnedNow}
+                          title={pinnedNow ? "取消置顶" : "置顶常用"}
+                          className={
+                            pinnedNow
+                              ? `${agentStyles.pinBtn} ${agentStyles.pinBtnOn}`
+                              : agentStyles.pinBtn
+                          }
+                          onClick={() =>
+                            void runModelEdit(() => togglePinnedModel(provider.kind, m.id))
+                          }
+                        >
+                          <Icon name="pin" size={12} />
+                        </button>
+                      ) : null}
+                    </div>
+                  );
+                })
               )}
             </div>
           </>

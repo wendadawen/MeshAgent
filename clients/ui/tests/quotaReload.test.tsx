@@ -7,7 +7,7 @@ import bucketStyles from "../src/components/QuotaBuckets.module.css";
 import type { ProviderQuota } from "../src/protocol";
 import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
-import { QuotaPopover } from "../src/views/chat/QuotaPopover";
+import { isBurnPaceFast, QuotaPopover, resolveSessionQuota } from "../src/views/chat/QuotaPopover";
 import { UsagePage } from "../src/views/settings/UsagePage";
 
 const connected = {
@@ -118,5 +118,71 @@ describe("额度补拉与告警阈值", () => {
       />,
     );
     expect(zero.getByText("剩余 5%").className).toBe(bucketStyles.pctZero);
+  });
+
+  it("按结构化 scope/id 归类额度池并克制提示消耗偏快与 stale 状态", () => {
+    const now = 1_700_000_000_000;
+    const windowMins = 300;
+    const windowMs = windowMins * 60_000;
+    // 即使 label 不含任何厂商关键字，也能按 scope 精确匹配模型池。
+    const quotas: ProviderQuota[] = [
+      {
+        provider: "agy",
+        logged_in: true,
+        plan_label: "Antigravity",
+        checked_at: now - 60_000,
+        stale: true,
+        buckets: [
+          {
+            id: "claude_gpt_7d",
+            scope: "claude_gpt",
+            window_duration_mins: 10_080,
+            label: "Pool A",
+            remaining_percent: 0,
+            resets_at: now + 3_600_000,
+          },
+          {
+            id: "gemini_5h",
+            scope: "gemini",
+            window_duration_mins: windowMins,
+            label: "Pool B",
+            remaining_percent: 40,
+            resets_at: now + windowMs * 0.7, // 过了 30% 时间却消耗了 60%
+          },
+        ],
+      },
+      {
+        provider: "codex",
+        logged_in: false,
+        plan_label: null,
+        stale: true,
+        buckets: [],
+      },
+    ];
+
+    const summary = resolveSessionQuota(quotas, "agy", "gemini-4-neon");
+    expect(summary?.remaining).toBe(40);
+    expect(summary?.shortTag).toBe("Gemini");
+    expect(isBurnPaceFast(quotas[0]!.buckets[1]!, now)).toBe(true);
+    // 窗口刚开始 2% 不误报偏快。
+    expect(
+      isBurnPaceFast(
+        {
+          id: "five_hour",
+          scope: "global",
+          window_duration_mins: windowMins,
+          label: "5 小时",
+          remaining_percent: 80,
+          resets_at: now + windowMs * 0.98,
+        },
+        now,
+      ),
+    ).toBe(false);
+
+    useMesh.setState({ quotas, connection: connected });
+    render(<QuotaPopover currentProvider="agy" currentModel="gemini-4-neon" />);
+    expect(screen.getByText(/上次/)).toBeTruthy();
+    expect(screen.getByText("同步失败，暂未获取")).toBeTruthy();
+    expect(screen.queryByText("未登录")).toBeNull();
   });
 });

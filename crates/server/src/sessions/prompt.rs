@@ -70,6 +70,7 @@ mod tests {
             agent_models: Default::default(),
             context_used: None,
             context_limit: 0,
+            auto_compact_threshold: None,
             process_alive: false,
             unread: false,
             pinned_at: None,
@@ -117,5 +118,32 @@ mod tests {
         assert!(!prompt.contains("mesh_team"));
         assert!(prompt.contains("mesh_bg_run"));
         assert!(!prompt.contains("Mobile-friendly updates"));
+    }
+
+    #[test]
+    fn system_prompt_stays_within_byte_budget() {
+        // 实测上限护栏：防止后续迭代静默往系统提示词塞入长文本吃光上下文窗口。
+        // 当前主会话全挂载实测 701 字节，子会话全挂载实测 328 字节，仅留极少紧凑余量。
+        const MAIN_FULL_PROMPT_BYTE_BUDGET: usize = 768;
+        const CHILD_FULL_PROMPT_BYTE_BUDGET: usize = 384;
+
+        let all_mcps = [mcp(MCP_TEAM), mcp(MCP_BG), mcp(MCP_BROWSER)];
+        let main_prompt = build_system_prompt(&dummy_session(None), &all_mcps);
+        let child_prompt = build_system_prompt(&dummy_session(Some("parent-1")), &all_mcps);
+
+        assert!(
+            main_prompt.len() <= MAIN_FULL_PROMPT_BYTE_BUDGET,
+            "主会话 system_prompt 字节数膨胀: {} > {}",
+            main_prompt.len(),
+            MAIN_FULL_PROMPT_BYTE_BUDGET
+        );
+        assert!(
+            child_prompt.len() <= CHILD_FULL_PROMPT_BYTE_BUDGET,
+            "子会话 system_prompt 字节数膨胀: {} > {}",
+            child_prompt.len(),
+            CHILD_FULL_PROMPT_BYTE_BUDGET
+        );
+        assert!(!main_prompt.contains("\n\n"));
+        assert!(!child_prompt.contains("\n\n"));
     }
 }

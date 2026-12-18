@@ -3,15 +3,19 @@
 import { VendorMark } from "../../components/Icon";
 import { QuotaBuckets } from "../../components/QuotaBuckets";
 import { Button, Tag } from "../../components/controls";
-import { formatResetIn, VENDOR_NAME } from "../../state/format";
+import { clock, formatResetIn, VENDOR_NAME } from "../../state/format";
 import { useMesh } from "../../state/store";
 import type { ProviderQuota } from "../../state/types";
+import { isBurnPaceFast } from "../chat/QuotaPopover";
 import { useQuotaLoader } from "../chat/useQuotaLoader";
 import { useNow } from "../hooks";
 import { Card, EmptyRow, Group, Value } from "./parts";
 import styles from "./UsagePage.module.css";
 
 function emptyHint(q: ProviderQuota): string {
+  if (q.stale && !q.logged_in) {
+    return q.checked_at ? `同步失败 · 上次同步 ${clock(q.checked_at)}` : "同步失败，稍后重试";
+  }
   if (!q.logged_in) return "未登录";
   if (q.provider === "claude") return "首轮对话后同步";
   return "暂无官方额度";
@@ -51,7 +55,15 @@ export function UsagePage() {
                     {q.plan_label ? <Tag>{q.plan_label}</Tag> : null}
                   </span>
                   <Value tone={q.logged_in ? "ok" : "off"}>
-                    {q.logged_in ? "已登录" : "未登录"}
+                    {q.stale && q.logged_in
+                      ? q.checked_at
+                        ? `上次同步 ${clock(q.checked_at)}`
+                        : "上次同步"
+                      : q.stale
+                        ? "同步失败"
+                        : q.logged_in
+                          ? "已登录"
+                          : "未登录"}
                   </Value>
                 </div>
                 {official.length > 0 ? (
@@ -60,11 +72,12 @@ export function UsagePage() {
                     zeroAt={0}
                     lowAt={20}
                     items={official.map((b, idx) => ({
-                      key: `${b.label}-${idx}`,
+                      key: b.id ?? `${b.label}-${idx}`,
                       label: b.label,
                       remainingPercent: b.remaining_percent,
                       resetText: formatResetIn(b.resets_at, now),
                       detail: b.detail ?? null,
+                      paceWarn: isBurnPaceFast(b, now),
                     }))}
                   />
                 ) : (

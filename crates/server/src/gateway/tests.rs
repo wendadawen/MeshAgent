@@ -143,6 +143,8 @@ async fn archive_revokes_parent_and_child_bg_tokens_and_settings_sync_cache() ->
             relay_url: None,
             auto_compact: None,
             browser_mcp_enabled: Some(false),
+            hidden_models: None,
+            pinned_models: None,
         },
     )
     .await;

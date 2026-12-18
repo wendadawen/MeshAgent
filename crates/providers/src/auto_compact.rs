@@ -5,6 +5,7 @@ use mesh_protocol::{AutoCompactSpec, ProviderKind};
 const MIN_AUTO_COMPACT_TOKENS: u64 = 1_000;
 const MIN_CLAUDE_AUTO_COMPACT_TOKENS: u64 = 100_000;
 const MAX_AUTO_COMPACT_TOKENS: u64 = 100_000_000;
+const AGY_DEFAULT_AUTO_COMPACT_TOKENS: u64 = 512_000;
 
 /// 返回各厂商的自动压缩能力规格（驱动探测、服务端校验与前端界面共享同一事实源）。
 pub fn auto_compact_spec(provider: ProviderKind) -> AutoCompactSpec {
@@ -104,6 +105,39 @@ pub fn resolve_launch_auto_compact(
             parse_token_count(trimmed, MIN_AUTO_COMPACT_TOKENS).map(|n| n.to_string())
         }
     }
+}
+
+/// 根据厂商、用户配置策略与当前已确认的上下文窗口上限，推算自动压缩触发水位 token 数。
+/// 仅当阈值明确已知且严格小于 `context_limit` 时返回 `Some(tokens)`；`"off"` 或窗口未知时返回 `None`。
+pub fn auto_compact_threshold(
+    provider: ProviderKind,
+    policy: Option<&str>,
+    context_limit: u64,
+) -> Option<u64> {
+    if context_limit == 0 {
+        return None;
+    }
+    if provider == ProviderKind::Agy {
+        return (AGY_DEFAULT_AUTO_COMPACT_TOKENS < context_limit)
+            .then_some(AGY_DEFAULT_AUTO_COMPACT_TOKENS);
+    }
+    let trimmed = policy.map(str::trim).filter(|s| !s.is_empty())?;
+    if trimmed.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    let min_tokens = match provider {
+        ProviderKind::Claude => MIN_CLAUDE_AUTO_COMPACT_TOKENS,
+        ProviderKind::Codex | ProviderKind::Mock => MIN_AUTO_COMPACT_TOKENS,
+        ProviderKind::Agy => return None,
+    };
+    let tokens = if let Some(pct) = parse_percent(trimmed) {
+        percent_to_tokens(context_limit, pct)?
+    } else if trimmed.ends_with('%') {
+        return None;
+    } else {
+        parse_token_count(trimmed, min_tokens)?
+    };
+    (tokens < context_limit).then_some(tokens)
 }
 
 /// Claude 启动自动压缩策略解析结果（由 `auto_compact` 统一拆解，驱动不再二次解析字符串）。
@@ -326,5 +360,42 @@ mod tests {
                 "应拒绝非法值 {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn computes_auto_compact_threshold_only_when_known_and_below_limit() {
+        assert_eq!(
+            auto_compact_threshold(ProviderKind::Agy, None, 1_048_576),
+            Some(512_000)
+        );
+        assert_eq!(
+            auto_compact_threshold(ProviderKind::Agy, None, 512_000),
+            None
+        );
+        assert_eq!(auto_compact_threshold(ProviderKind::Agy, None, 0), None);
+        assert_eq!(
+            auto_compact_threshold(ProviderKind::Claude, None, 1_000_000),
+            None
+        );
+        assert_eq!(
+            auto_compact_threshold(ProviderKind::Claude, Some("off"), 1_000_000),
+            None
+        );
+        assert_eq!(
+            auto_compact_threshold(ProviderKind::Claude, Some("85%"), 1_000_000),
+            Some(850_000)
+        );
+        assert_eq!(
+            auto_compact_threshold(ProviderKind::Claude, Some("100%"), 1_000_000),
+            None
+        );
+        assert_eq!(
+            auto_compact_threshold(ProviderKind::Codex, Some("900K"), 1_000_000),
+            Some(900_000)
+        );
+        assert_eq!(
+            auto_compact_threshold(ProviderKind::Codex, Some("900K"), 258_400),
+            None
+        );
     }
 }

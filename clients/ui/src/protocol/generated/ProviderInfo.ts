@@ -18,4 +18,12 @@ available: boolean, version: string | null, models: Array<ModelInfo>, default_mo
 /**
  * 该厂商的自动压缩能力规格。
  */
-auto_compact: AutoCompactSpec, native_steer: boolean, native_compact: boolean, };
+auto_compact: AutoCompactSpec, native_steer: boolean, native_compact: boolean, 
+/**
+ * 当前快照是否来自瞬态失败或冷启磁盘保底的旧缓存（`true` 时界面克制提示「上次同步」）。
+ */
+stale?: boolean, 
+/**
+ * 上次成功探测的 Unix 毫秒时间戳。
+ */
+checked_at?: number, };

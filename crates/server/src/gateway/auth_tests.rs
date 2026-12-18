@@ -147,6 +147,8 @@ async fn unpaired_and_revoked_connections_cannot_dispatch_commands() -> Result<(
         relay_url: None,
         auto_compact: None,
         browser_mcp_enabled: None,
+        hidden_models: None,
+        pinned_models: None,
     };
     for caller in [&a, &b] {
         for cmd in [
@@ -278,6 +280,7 @@ fn seed_session(
         pinned_at: None,
         context_used: None,
         context_limit: 0,
+        auto_compact_threshold: None,
         process_alive: false,
         created_at: 10,
         updated_at: 20,

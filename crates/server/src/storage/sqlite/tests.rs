@@ -28,6 +28,7 @@ pub(super) fn sample_session(
         pinned_at: None,
         context_used: Some(12),
         context_limit: 0,
+        auto_compact_threshold: None,
         process_alive: false,
         created_at: 1,
         updated_at,

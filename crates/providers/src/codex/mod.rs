@@ -113,6 +113,8 @@ async fn probe_codex_cli() -> ProviderInfo {
         native_steer: true,
         native_compact: true,
         auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Codex),
+        stale: None,
+        checked_at: None,
     }
 }
 

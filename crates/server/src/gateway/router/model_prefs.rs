@@ -137,6 +137,8 @@ mod tests {
                     context_tier: None,
                 },
             )]),
+            hidden_models: BTreeMap::new(),
+            pinned_models: BTreeMap::new(),
         };
         assert_eq!(settings.get().await.model_prefs, expected);
 

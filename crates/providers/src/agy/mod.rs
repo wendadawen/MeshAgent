@@ -82,6 +82,8 @@ async fn probe_agy_cli() -> (ProviderInfo, Vec<AcpModel>) {
             native_steer: false,
             native_compact: true,
             auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Agy),
+            stale: None,
+            checked_at: None,
         },
         raw_models,
     )

@@ -141,6 +141,14 @@ pub struct ProviderInfo {
     pub native_steer: bool,
     #[serde(default)]
     pub native_compact: bool,
+    /// 当前快照是否来自瞬态失败或冷启磁盘保底的旧缓存（`true` 时界面克制提示「上次同步」）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub stale: Option<bool>,
+    /// 上次成功探测的 Unix 毫秒时间戳。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(type = "number", optional))]
+    pub checked_at: Option<i64>,
 }
 
 /// 统一会话实体（普通会话与父/子会话共用同一数据结构）。
@@ -191,6 +199,10 @@ pub struct Session {
     #[serde(default)]
     #[cfg_attr(test, ts(type = "number"))]
     pub context_limit: u64,
+    /// 权威推算的自动压缩触发水位 token 数（仅已知且小于 `context_limit` 时非空，纯运行态不落盘）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(type = "number", optional))]
+    pub auto_compact_threshold: Option<u64>,
     /// 当前会话在 Hub 后台是否持有存活的常驻 CLI 子进程（纯运行态，不落盘）。
     #[serde(default)]
     pub process_alive: bool,
@@ -444,6 +456,18 @@ pub struct HubSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 pub struct QuotaBucket {
+    /// 稳定桶标识（如 `five_hour`、`seven_day`、`gemini_5h`），供界面结构化识别与去重。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub id: Option<String>,
+    /// 归属作用域（`global` 或模型池标识如 `gemini`、`claude_gpt`、`sonnet`、`opus`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub scope: Option<String>,
+    /// 额度窗口总时长（分钟），用于计算消耗节奏。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(type = "number", optional))]
+    pub window_duration_mins: Option<u64>,
     pub label: String,
     pub remaining_percent: Option<u8>,
     #[cfg_attr(test, ts(type = "number | null"))]
@@ -462,6 +486,14 @@ pub struct ProviderQuota {
     pub logged_in: bool,
     pub plan_label: Option<String>,
     pub buckets: Vec<QuotaBucket>,
+    /// 上次成功探测的 Unix 毫秒时间戳。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(type = "number", optional))]
+    pub checked_at: Option<i64>,
+    /// 当前快照是否来自瞬态失败或冷启磁盘保底的旧缓存（`true` 时界面克制提示「上次同步」）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub stale: Option<bool>,
 }
 
 /// 用户挂载的外部 MCP 服务配置（所有会话通用，如浏览器控制等外围工具）。

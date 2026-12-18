@@ -9,6 +9,8 @@ export interface QuotaBucketItem {
   remainingPercent: number | null;
   resetText: string | null;
   detail?: string | null;
+  /** 消耗速率明显快于窗口时间推进时淡显「偏快」。 */
+  paceWarn?: boolean;
 }
 
 function pctClass(rem: number, zeroAt: number, lowAt: number): string | undefined {
@@ -40,6 +42,9 @@ export function QuotaBuckets(props: {
                   ) : (
                     <span className={styles.na}>暂不适用</span>
                   )}
+                  {item.paceWarn && rem !== null && rem > 0 ? (
+                    <span className={styles.paceWarn}>偏快</span>
+                  ) : null}
                   {item.resetText ? <span className={styles.na}>{item.resetText}</span> : null}
                 </span>
               </div>
@@ -65,6 +70,7 @@ export function QuotaBuckets(props: {
                 {item.label}
               </span>
               <span className={styles.compactMeta}>
+                {item.paceWarn && rem > 0 ? <span className={styles.paceWarn}>偏快</span> : null}
                 <span className={pctClass(rem, props.zeroAt, props.lowAt)}>剩余 {rem}%</span>
               </span>
             </div>

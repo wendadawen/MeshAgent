@@ -197,6 +197,14 @@ pub struct ProviderQuotaSnapshot {
     pub logged_in: bool,
     pub plan_label: Option<String>,
     pub buckets: Vec<QuotaBucket>,
+    /// 上次成功探测的 Unix 毫秒时间戳。
+    pub checked_at: Option<i64>,
+    /// 当前快照是否来自瞬态失败或冷启磁盘保底的旧缓存。
+    pub stale: Option<bool>,
+    /// 本次探测是否遭遇超时/瞬态失败（注册表据此保旧标 `stale`，不向协议透传）。
+    pub transient_failure: bool,
+    /// 本次探测是否明确确认未登录或未安装 CLI（注册表据此清除旧缓存，不向协议透传）。
+    pub confirmed_logged_out: bool,
 }
 
 /// 会话驱动抽象，每个 Agent 厂商实现此接口接入对话流程。

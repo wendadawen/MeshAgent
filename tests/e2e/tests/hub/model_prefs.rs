@@ -156,6 +156,8 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
         ModelPrefs {
             last_provider: Some(ProviderKind::Mock),
             by_provider: BTreeMap::from([(ProviderKind::Mock, p_pro_high)]),
+            hidden_models: BTreeMap::new(),
+            pinned_models: BTreeMap::new(),
         }
     );
     let inspect_store = SqliteStore::open(data1.path())
@@ -312,6 +314,8 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
             name: Some("Hub-Renamed".into()),
             idle_minutes: Some(30),
             enabled_models: None,
+            hidden_models: None,
+            pinned_models: None,
             delegated_models: Some(BTreeMap::from([(
                 ProviderKind::Mock,
                 vec!["mock-pro".into()],
@@ -345,6 +349,8 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
         ModelPrefs {
             last_provider: Some(ProviderKind::Mock),
             by_provider: BTreeMap::from([(ProviderKind::Mock, p_final)]),
+            hidden_models: BTreeMap::new(),
+            pinned_models: BTreeMap::new(),
         }
     );
     let _ = pool_r.disconnect("r").await;

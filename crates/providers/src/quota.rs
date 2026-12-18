@@ -2,6 +2,29 @@
 
 use mesh_protocol::QuotaBucket;
 
+use crate::traits::ProviderQuotaSnapshot;
+
+/// 返回当前 Unix 毫秒时间戳。
+pub(crate) fn now_epoch_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// 构造瞬态失败信号（注册表据此保留上次有效额度并标记 `stale`）。
+pub(crate) fn transient_quota_failure() -> ProviderQuotaSnapshot {
+    ProviderQuotaSnapshot {
+        transient_failure: true,
+        ..ProviderQuotaSnapshot::default()
+    }
+}
+
+/// 构造明确未登录或未安装 CLI 信号（注册表据此清除旧缓存）。
+pub(crate) fn logged_out_quota() -> ProviderQuotaSnapshot {
+    ProviderQuotaSnapshot {
+        confirmed_logged_out: true,
+        ..ProviderQuotaSnapshot::default()
+    }
+}
+
 /// 将已用百分比（0..=100）换算为整数剩余百分比。
 pub(crate) fn used_to_remaining(used_pct: f64) -> u8 {
     (100.0 - used_pct).round().clamp(0.0, 100.0) as u8
@@ -21,14 +44,20 @@ pub(crate) fn normalize_epoch_ms(ts: i64) -> i64 {
     }
 }
 
-/// 构造官方实时额度桶。
+/// 构造带稳定结构化元信息的官方实时额度桶。
 pub(crate) fn quota_bucket(
+    id: impl Into<String>,
+    scope: impl Into<String>,
+    window_duration_mins: Option<u64>,
     label: impl Into<String>,
     remaining_percent: Option<u8>,
     resets_at: Option<i64>,
     detail: Option<String>,
 ) -> QuotaBucket {
     QuotaBucket {
+        id: Some(id.into()),
+        scope: Some(scope.into()),
+        window_duration_mins,
         label: label.into(),
         remaining_percent,
         resets_at,

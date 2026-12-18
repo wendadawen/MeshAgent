@@ -184,7 +184,15 @@ export function createMockHub(
             ? cleanCompact(command.auto_compact)
             : settings.auto_compact,
           browser_mcp_enabled: command.browser_mcp_enabled ?? settings.browser_mcp_enabled,
-          model_prefs: settings.model_prefs,
+          model_prefs: {
+            ...(settings.model_prefs ?? { by_provider: {} }),
+            ...(command.hidden_models !== undefined
+              ? { hidden_models: cleanModels(command.hidden_models) }
+              : {}),
+            ...(command.pinned_models !== undefined
+              ? { pinned_models: cleanModels(command.pinned_models) }
+              : {}),
+          },
         };
         return { type: "hub_settings", ...settings };
       }

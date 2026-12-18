@@ -5,4 +5,12 @@ import type { QuotaBucket } from "./QuotaBucket";
 /**
  * 单个厂商的本机登录态、套餐与多桶额度快照。
  */
-export type ProviderQuota = { provider: ProviderKind, logged_in: boolean, plan_label: string | null, buckets: Array<QuotaBucket>, };
+export type ProviderQuota = { provider: ProviderKind, logged_in: boolean, plan_label: string | null, buckets: Array<QuotaBucket>, 
+/**
+ * 上次成功探测的 Unix 毫秒时间戳。
+ */
+checked_at?: number, 
+/**
+ * 当前快照是否来自瞬态失败或冷启磁盘保底的旧缓存（`true` 时界面克制提示「上次同步」）。
+ */
+stale?: boolean, };

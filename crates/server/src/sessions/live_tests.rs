@@ -34,6 +34,7 @@ fn sample_session() -> Session {
         external_id: None,
         context_used: None,
         context_limit: 0,
+        auto_compact_threshold: None,
         process_alive: true,
     }
 }

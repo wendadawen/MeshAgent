@@ -24,14 +24,47 @@ function isProviderKind(value: unknown): value is ProviderKind {
   return typeof value === "string" && VALID_PROVIDERS.has(value as ProviderKind);
 }
 
-/** 按用户自定义勾选过滤模型；未自定义时返回全部，并可强制保留当前会话正在使用的模型。 */
+export interface ModelVisibility {
+  hiddenIds?: string[];
+  pinnedIds?: string[];
+}
+
+/**
+ * 过滤并排序可见模型：
+ * - 若该厂商已配置 `hiddenIds`，按黑名单排除（厂商新发模型默认自动可见，不再被旧白名单藏死）；
+ * - 否则回退兼容旧版 `enabledIds` 白名单；
+ * - 始终保留 `alwaysKeepId`（老会话已选中的隐藏模型仍可见不报错）；
+ * - 最后按 `pinnedIds` 顺序将常用模型稳定置顶。
+ */
 export function filterVisibleModels(
   models: ModelInfo[],
   enabledIds: string[] | undefined,
   alwaysKeepId?: string | null,
+  visibility?: ModelVisibility,
 ): ModelInfo[] {
-  if (enabledIds === undefined) return models;
-  return models.filter((m) => enabledIds.includes(m.id) || (alwaysKeepId && m.id === alwaysKeepId));
+  const hiddenIds = visibility?.hiddenIds;
+  const filtered =
+    hiddenIds !== undefined
+      ? models.filter(
+          (m) => !hiddenIds.includes(m.id) || (alwaysKeepId != null && m.id === alwaysKeepId),
+        )
+      : enabledIds !== undefined
+        ? models.filter(
+            (m) => enabledIds.includes(m.id) || (alwaysKeepId != null && m.id === alwaysKeepId),
+          )
+        : models;
+
+  const pinnedIds = visibility?.pinnedIds;
+  if (!pinnedIds || pinnedIds.length === 0) return filtered;
+  const order = new Map(pinnedIds.map((id, idx) => [id, idx]));
+  return [...filtered].sort((a, b) => {
+    const pa = order.get(a.id);
+    const pb = order.get(b.id);
+    if (pa !== undefined && pb !== undefined) return pa - pb;
+    if (pa !== undefined) return -1;
+    if (pb !== undefined) return 1;
+    return 0;
+  });
 }
 
 /** 按目标模型实际能力裁剪并回落参数，避免模型下线或能力变更后残留非法选项。 */
@@ -64,6 +97,21 @@ export function cleanModelPref(raw: Partial<ModelPref> | null | undefined): Mode
   };
 }
 
+function cleanIdMap(
+  raw: Partial<Record<ProviderKind, string[]>> | null | undefined,
+): Partial<Record<ProviderKind, string[]>> {
+  const out: Partial<Record<ProviderKind, string[]>> = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [key, ids] of Object.entries(raw)) {
+    if (!isProviderKind(key) || !Array.isArray(ids)) continue;
+    const deduped = [
+      ...new Set(ids.map((id) => (typeof id === "string" ? id.trim() : "")).filter(Boolean)),
+    ];
+    if (deduped.length > 0) out[key] = deduped;
+  }
+  return out;
+}
+
 /** 规范化来自 Hub 的模型偏好；兼容旧 Hub 缺省字段。 */
 export function normalizeModelPrefs(raw: ModelPrefs | null | undefined): ModelPrefs {
   if (!raw || typeof raw !== "object") return EMPTY_MODEL_PREFS;
@@ -79,9 +127,14 @@ export function normalizeModelPrefs(raw: ModelPrefs | null | undefined): ModelPr
     isProviderKind(raw.last_provider) && byProvider[raw.last_provider]
       ? raw.last_provider
       : undefined;
-  return lastProvider
-    ? { last_provider: lastProvider, by_provider: byProvider }
-    : { by_provider: byProvider };
+  const hiddenModels = cleanIdMap(raw.hidden_models);
+  const pinnedModels = cleanIdMap(raw.pinned_models);
+  return {
+    ...(lastProvider ? { last_provider: lastProvider } : {}),
+    by_provider: byProvider,
+    ...(Object.keys(hiddenModels).length > 0 ? { hidden_models: hiddenModels } : {}),
+    ...(Object.keys(pinnedModels).length > 0 ? { pinned_models: pinnedModels } : {}),
+  };
 }
 
 export function toModelPref(input: {
@@ -108,6 +161,7 @@ export function rememberModelPref(
   const cleaned = cleanModelPref(pref);
   if (!cleaned) return current;
   return {
+    ...current,
     last_provider: provider,
     by_provider: {
       ...current.by_provider,
@@ -163,7 +217,13 @@ export function resolveNewChatChoice(
 ): { choice: AgentModelSelection; model: ModelInfo } | null {
   const choices = providers
     .filter((p) => p.available)
-    .map((p) => ({ provider: p, models: filterVisibleModels(p.models, enabledModels[p.kind]) }))
+    .map((p) => ({
+      provider: p,
+      models: filterVisibleModels(p.models, enabledModels[p.kind], undefined, {
+        hiddenIds: modelPrefs.hidden_models?.[p.kind],
+        pinnedIds: modelPrefs.pinned_models?.[p.kind],
+      }),
+    }))
     .filter((c) => c.models.length > 0);
   const preferred = selected?.provider ?? modelPrefs.last_provider;
   const available = choices.find((c) => c.provider.kind === preferred) ?? choices[0];

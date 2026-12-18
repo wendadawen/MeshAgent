@@ -115,6 +115,8 @@ async fn probe_claude_cli() -> ProviderInfo {
         native_steer: false,
         native_compact: true,
         auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Claude),
+        stale: None,
+        checked_at: None,
     }
 }
 

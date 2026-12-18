@@ -209,6 +209,8 @@ impl SessionDriver for ScriptDriver {
             native_steer: false,
             native_compact: false,
             auto_compact: mesh_providers::auto_compact::auto_compact_spec(self.kind),
+            stale: None,
+            checked_at: None,
         }
     }
 

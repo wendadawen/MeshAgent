@@ -95,7 +95,10 @@ export function ModelMenu({
       return;
     }
     const info = providers.find((entry) => entry.kind === provider);
-    const available = filterVisibleModels(info?.models ?? [], enabledModels[provider]);
+    const available = filterVisibleModels(info?.models ?? [], enabledModels[provider], undefined, {
+      hiddenIds: modelPrefs.hidden_models?.[provider],
+      pinnedIds: modelPrefs.pinned_models?.[provider],
+    });
     const saved = session.agent_models?.[provider];
     const pref = saved ?? modelPrefs.by_provider[provider];
     const prior = pref ? prefToSelection(pref) : undefined;
@@ -142,7 +145,10 @@ export function ModelMenu({
               disabled={
                 submitting ||
                 (p.models.length > 0 &&
-                  !filterVisibleModels(p.models, enabledModels[p.kind]).length &&
+                  !filterVisibleModels(p.models, enabledModels[p.kind], undefined, {
+                    hiddenIds: modelPrefs.hidden_models?.[p.kind],
+                    pinnedIds: modelPrefs.pinned_models?.[p.kind],
+                  }).length &&
                   p.kind !== session.provider)
               }
               onClick={() => chooseAgent(p.kind)}

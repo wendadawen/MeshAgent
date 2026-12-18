@@ -75,6 +75,8 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
             name: None,
             idle_minutes: None,
             enabled_models: None,
+            hidden_models: None,
+            pinned_models: None,
             delegated_models: None,
             relay_url: Some(relay_with_token),
             auto_compact: None,

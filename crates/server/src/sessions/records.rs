@@ -105,6 +105,7 @@ impl SessionManager {
             pinned_at: None,
             context_used: None,
             context_limit: 0,
+            auto_compact_threshold: None,
             process_alive: false,
             created_at: now,
             updated_at: now,

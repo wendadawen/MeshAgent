@@ -3,4 +3,16 @@
 /**
  * 厂商官方额度桶：百分比、重置时间及余额说明均由厂商提供。
  */
-export type QuotaBucket = { label: string, remaining_percent: number | null, resets_at: number | null, detail?: string, };
+export type QuotaBucket = { 
+/**
+ * 稳定桶标识（如 `five_hour`、`seven_day`、`gemini_5h`），供界面结构化识别与去重。
+ */
+id?: string, 
+/**
+ * 归属作用域（`global` 或模型池标识如 `gemini`、`claude_gpt`、`sonnet`、`opus`）。
+ */
+scope?: string, 
+/**
+ * 额度窗口总时长（分钟），用于计算消耗节奏。
+ */
+window_duration_mins?: number, label: string, remaining_percent: number | null, resets_at: number | null, detail?: string, };

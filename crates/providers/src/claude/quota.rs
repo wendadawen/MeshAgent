@@ -10,7 +10,10 @@ use serde_json::Value;
 
 use crate::claude::find_claude_bin;
 use crate::process::run_short;
-use crate::quota::{normalize_epoch_ms, quota_bucket, used_to_remaining};
+use crate::quota::{
+    logged_out_quota, normalize_epoch_ms, now_epoch_ms, quota_bucket, transient_quota_failure,
+    used_to_remaining,
+};
 use crate::traits::ProviderQuotaSnapshot;
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -32,7 +35,10 @@ impl ClaudeQuotaCache {
             return;
         };
         for item in incoming {
-            if let Some(existing) = guard.iter_mut().find(|b| b.label == item.label) {
+            if let Some(existing) = guard.iter_mut().find(|b| {
+                (item.id.is_some() && b.id == item.id)
+                    || (item.id.is_none() && b.label == item.label)
+            }) {
                 *existing = item;
             } else {
                 guard.push(item);
@@ -57,7 +63,7 @@ impl ClaudeQuotaCache {
 
 pub(super) async fn probe_claude_quota(cache: &ClaudeQuotaCache) -> ProviderQuotaSnapshot {
     let Ok(bin) = find_claude_bin() else {
-        return ProviderQuotaSnapshot::default();
+        return logged_out_quota();
     };
     let auth_probe = run_short(&bin, &["auth", "status", "--json"], STATUS_TIMEOUT).await;
     apply_auth_probe(
@@ -84,17 +90,21 @@ fn apply_auth_probe(
         // 探测超时或瞬态失败时不清空已缓存的官方限额窗口。
         None => (false, None, false),
     };
-    let buckets = if clear_on_logout {
-        cache.snapshot(false)
-    } else if logged_in {
-        cache.snapshot(true)
-    } else {
-        Vec::new()
-    };
+    if clear_on_logout {
+        let _ = cache.snapshot(false);
+        return logged_out_quota();
+    }
+    if !logged_in {
+        return transient_quota_failure();
+    }
     ProviderQuotaSnapshot {
-        logged_in,
+        logged_in: true,
         plan_label,
-        buckets,
+        buckets: cache.snapshot(true),
+        checked_at: Some(now_epoch_ms()),
+        stale: None,
+        transient_failure: false,
+        confirmed_logged_out: false,
     }
 }
 
@@ -120,18 +130,20 @@ pub(super) fn parse_auth_status(raw: &str) -> Option<(bool, Option<String>)> {
     Some((true, plan))
 }
 
+const CLAUDE_WINDOW_META: &[(&str, &str, u64, &str)] = &[
+    ("five_hour", "global", 300, "5 小时"),
+    ("seven_day", "global", 10_080, "7 天"),
+    ("seven_day_sonnet", "sonnet", 10_080, "7 天 (Sonnet)"),
+    ("seven_day_opus", "opus", 10_080, "7 天 (Opus)"),
+];
+
 pub(super) fn parse_claude_rate_limits(msg: &Value) -> Vec<QuotaBucket> {
     let mut buckets = Vec::new();
     // 形态 1：`{ "rate_limits": { "five_hour": {...}, "seven_day": {...}, ... } }`
     if let Some(rl) = msg.get("rate_limits").filter(|v| v.is_object()) {
-        for (key, label) in [
-            ("five_hour", "5 小时"),
-            ("seven_day", "7 天"),
-            ("seven_day_sonnet", "7 天 (Sonnet)"),
-            ("seven_day_opus", "7 天 (Opus)"),
-        ] {
-            if let Some(win) = rl.get(key)
-                && let Some(bucket) = parse_window(label, win)
+        for &(id, scope, mins, label) in CLAUDE_WINDOW_META {
+            if let Some(win) = rl.get(id)
+                && let Some(bucket) = parse_window(id, scope, Some(mins), label, win)
             {
                 buckets.push(bucket);
             }
@@ -141,25 +153,37 @@ pub(super) fn parse_claude_rate_limits(msg: &Value) -> Vec<QuotaBucket> {
     if buckets.is_empty()
         && let Some(info) = msg.get("rate_limit_info").filter(|v| v.is_object())
     {
-        let label = match info
+        let raw_type = info
             .get("rateLimitType")
             .and_then(Value::as_str)
-            .unwrap_or("")
-        {
-            "five_hour" => "5 小时",
-            "seven_day" => "7 天",
-            "seven_day_sonnet" => "7 天 (Sonnet)",
-            "seven_day_opus" => "7 天 (Opus)",
-            _ => "速率窗口",
-        };
-        if let Some(bucket) = parse_window(label, info) {
+            .unwrap_or("");
+        let (id, scope, mins, label) = CLAUDE_WINDOW_META
+            .iter()
+            .copied()
+            .find(|(key, ..)| *key == raw_type)
+            .map(|(key, sc, m, lb)| (key, sc, Some(m), lb))
+            .unwrap_or_else(|| {
+                let fallback_id = if raw_type.is_empty() {
+                    "rate_window"
+                } else {
+                    raw_type
+                };
+                (fallback_id, "global", None, "速率窗口")
+            });
+        if let Some(bucket) = parse_window(id, scope, mins, label, info) {
             buckets.push(bucket);
         }
     }
     buckets
 }
 
-fn parse_window(label: &str, win: &Value) -> Option<QuotaBucket> {
+fn parse_window(
+    id: &str,
+    scope: &str,
+    window_duration_mins: Option<u64>,
+    label: &str,
+    win: &Value,
+) -> Option<QuotaBucket> {
     let used_pct = if let Some(pct) = win.get("used_percentage").and_then(Value::as_f64) {
         pct
     } else {
@@ -172,7 +196,15 @@ fn parse_window(label: &str, win: &Value) -> Option<QuotaBucket> {
         .or_else(|| win.get("resetsAt"))
         .and_then(Value::as_i64)
         .map(normalize_epoch_ms);
-    Some(quota_bucket(label, remaining_percent, resets_at, None))
+    Some(quota_bucket(
+        id,
+        scope,
+        window_duration_mins,
+        label,
+        remaining_percent,
+        resets_at,
+        None,
+    ))
 }
 
 #[cfg(test)]
@@ -202,9 +234,14 @@ mod tests {
             }
         }));
         assert_eq!(buckets.len(), 2);
+        assert_eq!(buckets[0].id.as_deref(), Some("five_hour"));
+        assert_eq!(buckets[0].scope.as_deref(), Some("global"));
+        assert_eq!(buckets[0].window_duration_mins, Some(300));
         assert_eq!(buckets[0].label, "5 小时");
         assert_eq!(buckets[0].remaining_percent, Some(77));
         assert_eq!(buckets[0].resets_at, Some(1_738_425_600_000));
+        assert_eq!(buckets[1].id.as_deref(), Some("seven_day"));
+        assert_eq!(buckets[1].window_duration_mins, Some(10_080));
         assert_eq!(buckets[1].remaining_percent, Some(59));
     }
 
@@ -225,9 +262,11 @@ mod tests {
             "rate_limit_info": { "rateLimitType": "seven_day_opus", "utilization": 0.7, "resetsAt": future_sec }
         }));
 
-        // JSON 解析失败绝不误清有效缓存。
+        // JSON 解析失败绝不误清有效缓存，并向注册表上报瞬态失败。
         let malformed = apply_auth_probe(&cache, Some((true, "warning: updating cli")));
         assert!(!malformed.logged_in);
+        assert!(malformed.transient_failure);
+        assert!(!malformed.confirmed_logged_out);
         assert!(malformed.buckets.is_empty());
 
         let logged = apply_auth_probe(
@@ -236,23 +275,25 @@ mod tests {
         );
         assert!(logged.logged_in);
         assert_eq!(logged.plan_label.as_deref(), Some("Max"));
-        let labels: Vec<(&str, Option<u8>)> = logged
+        let labels: Vec<(&str, Option<&str>, Option<u8>)> = logged
             .buckets
             .iter()
-            .map(|b| (b.label.as_str(), b.remaining_percent))
+            .map(|b| (b.label.as_str(), b.scope.as_deref(), b.remaining_percent))
             .collect();
         assert_eq!(
             labels,
             vec![
-                ("7 天", Some(80)),
-                ("7 天 (Sonnet)", Some(60)),
-                ("7 天 (Opus)", Some(30)),
+                ("7 天", Some("global"), Some(80)),
+                ("7 天 (Sonnet)", Some("sonnet"), Some(60)),
+                ("7 天 (Opus)", Some("opus"), Some(30)),
             ]
         );
 
         // 即使命令返回非零退出码，只要 JSON 明确声明 loggedIn: false，必须清空缓存。
         let logged_out = apply_auth_probe(&cache, Some((false, r#"{"loggedIn":false}"#)));
         assert!(!logged_out.logged_in);
+        assert!(logged_out.confirmed_logged_out);
+        assert!(!logged_out.transient_failure);
         assert!(logged_out.buckets.is_empty());
         assert!(cache.snapshot(true).is_empty());
     }

@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 
 use crate::codex::{find_codex_bin, with_probe_rpc};
 use crate::process::run_short;
-use crate::quota::{normalize_epoch_ms, quota_bucket, used_to_remaining};
+use crate::quota::{
+    logged_out_quota, normalize_epoch_ms, now_epoch_ms, quota_bucket, transient_quota_failure,
+    used_to_remaining,
+};
 use crate::traits::ProviderQuotaSnapshot;
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -17,17 +20,19 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 
 pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
     let Ok(bin) = find_codex_bin() else {
-        return ProviderQuotaSnapshot::default();
+        return logged_out_quota();
     };
-    let logged_in = match run_short(&bin, &["login", "status"], STATUS_TIMEOUT).await {
+    match run_short(&bin, &["login", "status"], STATUS_TIMEOUT).await {
         Ok(out) => {
             let combined = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
-            out.success && !combined.contains("not logged in")
+            if combined.contains("not logged in") {
+                return logged_out_quota();
+            }
+            if !out.success {
+                return transient_quota_failure();
+            }
         }
-        Err(_) => false,
-    };
-    if !logged_in {
-        return ProviderQuotaSnapshot::default();
+        Err(_) => return transient_quota_failure(),
     }
 
     with_probe_rpc(&bin, PROBE_TIMEOUT, async |rpc| {
@@ -35,6 +40,10 @@ pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
             logged_in: true,
             plan_label: None,
             buckets: Vec::new(),
+            checked_at: Some(now_epoch_ms()),
+            stale: None,
+            transient_failure: false,
+            confirmed_logged_out: false,
         };
         let (acct, limits) = tokio::join!(
             rpc.call(
@@ -44,6 +53,8 @@ pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
             ),
             rpc.call("account/rateLimits/read", json!({}), Some(RPC_TIMEOUT)),
         );
+        let acct_ok = acct.is_ok();
+        let limits_ok = limits.is_ok();
         if let Ok(acct) = acct {
             snap.plan_label = parse_codex_plan(&acct);
         }
@@ -54,13 +65,21 @@ pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
             }
             snap.buckets = buckets;
         }
+        if !acct_ok && !limits_ok {
+            return ProviderQuotaSnapshot {
+                logged_in: true,
+                transient_failure: true,
+                checked_at: None,
+                ..snap
+            };
+        }
         snap
     })
     .await
     .unwrap_or(ProviderQuotaSnapshot {
         logged_in: true,
-        plan_label: None,
-        buckets: Vec::new(),
+        transient_failure: true,
+        ..ProviderQuotaSnapshot::default()
     })
 }
 
@@ -89,9 +108,14 @@ pub(super) fn parse_codex_rate_limits(res: &Value) -> (Option<String>, Vec<Quota
         let Some(win) = root.get(field).filter(|v| v.is_object()) else {
             continue;
         };
-        let label = win
-            .get("windowDurationMins")
-            .and_then(Value::as_u64)
+        let window_mins = win.get("windowDurationMins").and_then(Value::as_u64);
+        let id = match window_mins {
+            Some(300) => "five_hour".to_owned(),
+            Some(10_080) => "seven_day".to_owned(),
+            Some(mins) => format!("window_{mins}m"),
+            None => field.to_owned(),
+        };
+        let label = window_mins
             .map(format_window_mins)
             .unwrap_or_else(|| fallback_label.to_owned());
         let remaining_percent = win
@@ -102,7 +126,15 @@ pub(super) fn parse_codex_rate_limits(res: &Value) -> (Option<String>, Vec<Quota
             .get("resetsAt")
             .and_then(Value::as_i64)
             .map(normalize_epoch_ms);
-        buckets.push(quota_bucket(label, remaining_percent, resets_at, None));
+        buckets.push(quota_bucket(
+            id,
+            "global",
+            window_mins,
+            label,
+            remaining_percent,
+            resets_at,
+            None,
+        ));
     }
     (plan, buckets)
 }
@@ -145,9 +177,14 @@ mod tests {
         let (plan, buckets) = parse_codex_rate_limits(&sample);
         assert_eq!(plan.as_deref(), Some("Plus"));
         assert_eq!(buckets.len(), 2);
+        assert_eq!(buckets[0].id.as_deref(), Some("five_hour"));
+        assert_eq!(buckets[0].scope.as_deref(), Some("global"));
+        assert_eq!(buckets[0].window_duration_mins, Some(300));
         assert_eq!(buckets[0].label, "5 小时");
         assert_eq!(buckets[0].remaining_percent, Some(78));
         assert_eq!(buckets[0].resets_at, Some(1_765_000_000_000));
+        assert_eq!(buckets[1].id.as_deref(), Some("seven_day"));
+        assert_eq!(buckets[1].window_duration_mins, Some(10_080));
         assert_eq!(buckets[1].label, "7 天");
         assert_eq!(buckets[1].remaining_percent, Some(36));
     }

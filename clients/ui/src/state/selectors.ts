@@ -94,9 +94,11 @@ export function useVisibleModels(
 ): ModelInfo[] {
   const models = useModels(kind);
   const enabledIds = useMesh((s) => (kind ? s.enabledModels[kind] : undefined));
+  const hiddenIds = useMesh((s) => (kind ? s.modelPrefs.hidden_models?.[kind] : undefined));
+  const pinnedIds = useMesh((s) => (kind ? s.modelPrefs.pinned_models?.[kind] : undefined));
   return useMemo(
-    () => filterVisibleModels(models, enabledIds, alwaysKeepId),
-    [models, enabledIds, alwaysKeepId],
+    () => filterVisibleModels(models, enabledIds, alwaysKeepId, { hiddenIds, pinnedIds }),
+    [models, enabledIds, hiddenIds, pinnedIds, alwaysKeepId],
   );
 }
 

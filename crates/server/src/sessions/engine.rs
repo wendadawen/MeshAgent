@@ -93,6 +93,11 @@ impl Engine {
         self.resolved_auto_compact_for(session.provider, session.context_limit)
             .await
     }
+
+    pub(super) async fn enrich_session(&self, session: &mut Session) {
+        let policies = self.auto_compact.read().await;
+        crate::sessions::telemetry::apply_auto_compact_threshold(session, &policies);
+    }
 }
 
 pub(super) fn now_ms() -> i64 {
@@ -148,11 +153,13 @@ impl LiveSession {
             }
             return Ok(());
         }
+        let mut enriched = session.clone();
+        engine.enrich_session(&mut enriched).await;
         let _guard = engine.publish_lock.lock().await;
         let mut events = Vec::with_capacity(2);
         events.extend(event);
         events.push(Event::SessionUpdated {
-            session: Box::new(session.clone()),
+            session: Box::new(enriched),
         });
         let saved = engine
             .store
@@ -185,11 +192,13 @@ pub(super) async fn publish(
 
 /// 广播最新的会话元数据快照事件。
 async fn publish_session(engine: &Engine, session: &Session) -> Result<(), SessionError> {
+    let mut enriched = session.clone();
+    engine.enrich_session(&mut enriched).await;
     publish(
         engine,
         Some(&session.id),
         Event::SessionUpdated {
-            session: Box::new(session.clone()),
+            session: Box::new(enriched),
         },
     )
     .await?;

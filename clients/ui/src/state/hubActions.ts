@@ -114,6 +114,8 @@ interface HubSettingsPatch {
   idleMinutes?: number;
   enabledModels?: Partial<Record<ProviderKind, string[]>>;
   delegatedModels?: Partial<Record<ProviderKind, string[]>>;
+  hiddenModels?: Partial<Record<ProviderKind, string[]>>;
+  pinnedModels?: Partial<Record<ProviderKind, string[]>>;
   autoCompact?: Partial<Record<ProviderKind, string>>;
   browserMcpEnabled?: boolean;
   relayUrl?: string;
@@ -157,6 +159,12 @@ async function submitHubSettings(patch: HubSettingsPatch): Promise<boolean> {
         ...(patch.autoCompact !== undefined ? { auto_compact: patch.autoCompact } : {}),
         ...(patch.browserMcpEnabled !== undefined
           ? { browser_mcp_enabled: patch.browserMcpEnabled }
+          : {}),
+        ...(patch.hiddenModels !== undefined
+          ? { hidden_models: normalizeDelegatedModels(patch.hiddenModels) }
+          : {}),
+        ...(patch.pinnedModels !== undefined
+          ? { pinned_models: normalizeDelegatedModels(patch.pinnedModels) }
           : {}),
       });
       if (reply.type !== "hub_settings") return false;
@@ -233,34 +241,83 @@ export async function refreshQuotas(provider?: ProviderKind, silent = false) {
   );
 }
 
-/** 切换单个厂商下某个模型在 Hub 上是否对外显示（设置未拉取前禁止盲写）。 */
+/** 切换单个厂商下某个模型是否可见（写入 `hidden_models` 黑名单并平滑迁移旧白名单，新发旗舰默认可见）。 */
 export async function toggleProviderModel(
   provider: ProviderKind,
   modelId: string,
   allIds: string[],
 ): Promise<void> {
-  await editSettings(({ enabledModels: curMap }) => {
-    const current = curMap[provider] ?? allIds;
-    const nextList = current.includes(modelId)
-      ? current.filter((id) => id !== modelId)
-      : [...current, modelId];
-    const nextMap: Partial<Record<ProviderKind, string[]>> = { ...curMap };
-    if (allIds.every((id) => nextList.includes(id))) delete nextMap[provider];
-    else nextMap[provider] = nextList;
-    return { enabledModels: nextMap };
+  await editSettings(({ enabledModels: curEnabled, modelPrefs }) => {
+    const curHidden = modelPrefs.hidden_models?.[provider];
+    const baseHidden =
+      curHidden !== undefined
+        ? curHidden
+        : curEnabled[provider] !== undefined
+          ? allIds.filter((id) => !curEnabled[provider]?.includes(id))
+          : [];
+    const hiding = !baseHidden.includes(modelId);
+    const nextList = hiding ? [...baseHidden, modelId] : baseHidden.filter((id) => id !== modelId);
+    const nextHidden: Partial<Record<ProviderKind, string[]>> = {
+      ...(modelPrefs.hidden_models ?? {}),
+    };
+    if (nextList.length > 0) nextHidden[provider] = nextList;
+    else delete nextHidden[provider];
+
+    const nextEnabled: Partial<Record<ProviderKind, string[]>> = { ...curEnabled };
+    delete nextEnabled[provider];
+
+    const nextPinned: Partial<Record<ProviderKind, string[]>> = {
+      ...(modelPrefs.pinned_models ?? {}),
+    };
+    if (hiding && nextPinned[provider]?.includes(modelId)) {
+      const rest = nextPinned[provider]!.filter((id) => id !== modelId);
+      if (rest.length > 0) nextPinned[provider] = rest;
+      else delete nextPinned[provider];
+    }
+    return { enabledModels: nextEnabled, hiddenModels: nextHidden, pinnedModels: nextPinned };
   });
 }
 
-/** 批量设置单个厂商在 Hub 上启用的模型（传 null 表示恢复全部启用；设置未拉取前禁止盲写）。 */
+/** 批量设置单个厂商模型可见性（传 `null` 恢复全部显示；传 `[]` 将当前已知模型加入黑名单，未来新旗舰仍默认可见）。 */
 export async function setProviderEnabledModels(
   provider: ProviderKind,
   ids: string[] | null,
+  allIds?: string[],
 ): Promise<void> {
-  await editSettings(({ enabledModels }) => {
-    const nextMap: Partial<Record<ProviderKind, string[]>> = { ...enabledModels };
-    if (ids === null) delete nextMap[provider];
-    else nextMap[provider] = ids;
-    return { enabledModels: nextMap };
+  await editSettings(({ enabledModels, modelPrefs }) => {
+    const nextEnabled: Partial<Record<ProviderKind, string[]>> = { ...enabledModels };
+    delete nextEnabled[provider];
+    const nextHidden: Partial<Record<ProviderKind, string[]>> = {
+      ...(modelPrefs.hidden_models ?? {}),
+    };
+    if (ids === null) {
+      delete nextHidden[provider];
+    } else if (ids.length === 0 && allIds && allIds.length > 0) {
+      nextHidden[provider] = [...new Set(allIds)];
+    } else if (allIds && allIds.length > 0) {
+      const hidden = allIds.filter((id) => !ids.includes(id));
+      if (hidden.length > 0) nextHidden[provider] = hidden;
+      else delete nextHidden[provider];
+    } else {
+      nextEnabled[provider] = ids;
+    }
+    return { enabledModels: nextEnabled, hiddenModels: nextHidden };
+  });
+}
+
+/** 切换单个常用模型的置顶状态（按置顶顺序排在最前）。 */
+export function togglePinnedModel(provider: ProviderKind, modelId: string): Promise<boolean> {
+  const id = modelId.trim();
+  if (!id) return Promise.resolve(false);
+  return editSettings(({ modelPrefs }) => {
+    const nextPinned: Partial<Record<ProviderKind, string[]>> = {
+      ...(modelPrefs.pinned_models ?? {}),
+    };
+    const list = nextPinned[provider] ?? [];
+    const rest = list.includes(id) ? list.filter((item) => item !== id) : [...list, id];
+    if (rest.length > 0) nextPinned[provider] = rest;
+    else delete nextPinned[provider];
+    return { pinnedModels: nextPinned };
   });
 }
 

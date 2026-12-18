@@ -260,6 +260,7 @@ impl SessionRow {
             pinned_at: self.pinned_at,
             context_used: opt_u64(self.context_used, "context_used")?,
             context_limit: as_u64(self.context_limit, "context_limit")?,
+            auto_compact_threshold: None,
             process_alive: false,
             created_at: self.created_at,
             updated_at: self.updated_at,

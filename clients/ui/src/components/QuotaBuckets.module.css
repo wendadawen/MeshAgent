@@ -108,3 +108,14 @@
   font-size: var(--fs-xs);
   color: var(--color-text-3);
 }
+
+.paceWarn {
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  background: var(--color-warn-soft);
+  font-family: var(--font-sans);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  color: var(--color-warn);
+  white-space: nowrap;
+}

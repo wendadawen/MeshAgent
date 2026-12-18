@@ -156,7 +156,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
     let fs = Arc::new(LocalFileSystem::with_data_dir(config.data_dir.clone()));
     let git: Arc<dyn workspace::GitOps> =
         Arc::new(LocalGitOps::with_data_dir(config.data_dir.clone()));
-    let mut providers = ProviderRegistry::new();
+    let mut providers = ProviderRegistry::with_cache_dir(config.data_dir.clone());
     if config.drivers != DriverSet::MockOnly {
         providers.register(Arc::new(CodexDriver::new()));
         providers.register(Arc::new(ClaudeDriver::new()));
@@ -166,6 +166,9 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         providers.register(Arc::new(MockDriver::new()));
     }
     let providers = Arc::new(providers);
+    if config.drivers != DriverSet::MockOnly {
+        providers.spawn_background_refresh();
+    }
     let sessions = Arc::new(SessionManager::new(
         Arc::clone(&store) as Arc<dyn storage::Store>,
         Arc::clone(&providers),

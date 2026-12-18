@@ -19,12 +19,15 @@ pub(crate) mod process;
 pub(crate) mod question;
 pub(crate) mod quota;
 mod registry;
+mod registry_cache;
 pub(crate) mod session_kit;
 pub(crate) mod stdio;
 pub(crate) mod traits;
 
 pub use agy::AgyDriver;
-pub use auto_compact::{auto_compact_spec, normalize_auto_compact, resolve_launch_auto_compact};
+pub use auto_compact::{
+    auto_compact_spec, auto_compact_threshold, normalize_auto_compact, resolve_launch_auto_compact,
+};
 pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
 pub use mock::MockDriver;

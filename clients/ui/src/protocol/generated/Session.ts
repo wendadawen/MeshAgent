@@ -57,6 +57,10 @@ context_used: number | null,
  */
 context_limit: number, 
 /**
+ * 权威推算的自动压缩触发水位 token 数（仅已知且小于 `context_limit` 时非空，纯运行态不落盘）。
+ */
+auto_compact_threshold?: number, 
+/**
  * 当前会话在 Hub 后台是否持有存活的常驻 CLI 子进程（纯运行态，不落盘）。
  */
 process_alive: boolean, created_at: number, updated_at: number, };

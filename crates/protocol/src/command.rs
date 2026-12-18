@@ -71,6 +71,14 @@ pub enum Command {
         #[serde(default)]
         #[cfg_attr(test, ts(optional))]
         browser_mcp_enabled: Option<bool>,
+        /// 更新各厂商隐藏模型黑名单（省略保持不变；显式传空表清空全部隐藏）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        hidden_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
+        /// 更新各厂商置顶模型列表（省略保持不变；显式传空表清空全部置顶）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        pinned_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
     },
     /// 生成一次性 Link 配对码，配对后各端平等（拒绝附带未知字段）。
     #[serde(deserialize_with = "reject_extra_fields")]
@@ -524,6 +532,9 @@ mod tests {
     #[test]
     fn quota_keeps_official_balance_without_local_usage_or_cost() {
         let bucket = crate::QuotaBucket {
+            id: None,
+            scope: None,
+            window_duration_mins: None,
             label: "本账期".into(),
             remaining_percent: None,
             resets_at: Some(1234),

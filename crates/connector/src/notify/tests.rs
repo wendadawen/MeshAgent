@@ -27,6 +27,7 @@ pub(super) fn session(id: &str, title: &str, parent_id: Option<&str>) -> Session
         pinned_at: None,
         context_used: None,
         context_limit: 0,
+        auto_compact_threshold: None,
         process_alive: false,
         created_at: 0,
         updated_at: 0,

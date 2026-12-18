@@ -242,6 +242,8 @@ impl SessionDriver for FakeDriver {
             // 与真实驱动一致：Mock 支持原生压缩，其余假厂商模拟不支持的一侧。
             native_compact: self.kind == ProviderKind::Mock,
             auto_compact: mesh_providers::auto_compact::auto_compact_spec(self.kind),
+            stale: None,
+            checked_at: None,
         }
     }
 

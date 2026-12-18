@@ -13,4 +13,12 @@ last_provider?: ProviderKind,
 /**
  * 各 Agent 最近一次显式确认的模型参数。
  */
-by_provider: { [key in ProviderKind]?: ModelPref }, };
+by_provider: { [key in ProviderKind]?: ModelPref }, 
+/**
+ * 各 Agent 被用户显式隐藏的模型 ID 黑名单（厂商新发模型默认可见，不会被旧白名单藏死）。
+ */
+hidden_models?: { [key in ProviderKind]?: Array<string> }, 
+/**
+ * 各 Agent 被用户置顶的常用模型 ID 列表（按置顶顺序排在最前）。
+ */
+pinned_models?: { [key in ProviderKind]?: Array<string> }, };

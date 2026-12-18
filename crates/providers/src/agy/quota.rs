@@ -7,27 +7,36 @@ use serde_json::Value;
 
 use crate::agy::find_agy_bin;
 use crate::process::run_short;
-use crate::quota::{fraction_to_remaining, quota_bucket};
+use crate::quota::{
+    fraction_to_remaining, logged_out_quota, now_epoch_ms, quota_bucket, transient_quota_failure,
+};
 use crate::traits::ProviderQuotaSnapshot;
 
 const QUOTA_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) async fn probe_agy_quota() -> ProviderQuotaSnapshot {
     let Some(bin) = find_agy_bin() else {
-        return ProviderQuotaSnapshot::default();
+        return logged_out_quota();
     };
     let Ok(out) = run_short(&bin, &["usage", "--json"], QUOTA_TIMEOUT).await else {
-        return ProviderQuotaSnapshot::default();
+        return transient_quota_failure();
     };
     if !out.success {
-        return ProviderQuotaSnapshot::default();
+        let combined = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
+        if combined.contains("not logged in") || combined.contains("unauthenticated") {
+            return logged_out_quota();
+        }
+        return transient_quota_failure();
     }
-    parse_agy_usage_json(&out.stdout).unwrap_or_default()
+    parse_agy_usage_json(&out.stdout).unwrap_or_else(transient_quota_failure)
 }
 
 pub(super) fn parse_agy_usage_json(raw: &str) -> Option<ProviderQuotaSnapshot> {
     let val: Value = serde_json::from_str(raw.trim()).ok()?;
     let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+    if status.eq_ignore_ascii_case("UNAUTHENTICATED") {
+        return Some(logged_out_quota());
+    }
     if !status.eq_ignore_ascii_case("SUCCESS") {
         return None;
     }
@@ -36,19 +45,25 @@ pub(super) fn parse_agy_usage_json(raw: &str) -> Option<ProviderQuotaSnapshot> {
         .and_then(Value::as_array)?;
     let mut buckets = Vec::new();
     for group in groups {
-        let group_name = short_group_name(group.get("name").and_then(Value::as_str).unwrap_or(""));
+        let raw_group = group.get("name").and_then(Value::as_str).unwrap_or("");
+        let (scope, group_name) = normalize_group(raw_group);
         let Some(items) = group.get("buckets").and_then(Value::as_array) else {
             continue;
         };
         for item in items {
-            let window = short_window_name(
+            let (window_key, window_mins, window_label) = normalize_window(
                 item.get("window").and_then(Value::as_str),
                 item.get("name").and_then(Value::as_str),
             );
-            let label = if group_name.is_empty() {
-                window.to_owned()
+            let bucket_id = if scope == "global" {
+                window_key.to_owned()
             } else {
-                format!("{group_name} · {window}")
+                format!("{scope}_{window_key}")
+            };
+            let label = if group_name.is_empty() {
+                window_label.to_owned()
+            } else {
+                format!("{group_name} · {window_label}")
             };
             let disabled = item
                 .get("disabled")
@@ -67,39 +82,69 @@ pub(super) fn parse_agy_usage_json(raw: &str) -> Option<ProviderQuotaSnapshot> {
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.timestamp_millis());
             let detail = disabled.then(|| "受周额度限制，暂不适用".to_owned());
-            buckets.push(quota_bucket(label, remaining_percent, resets_at, detail));
+            buckets.push(quota_bucket(
+                bucket_id,
+                scope.clone(),
+                window_mins,
+                label,
+                remaining_percent,
+                resets_at,
+                detail,
+            ));
         }
     }
     Some(ProviderQuotaSnapshot {
         logged_in: true,
         plan_label: Some("Antigravity".into()),
         buckets,
+        checked_at: Some(now_epoch_ms()),
+        stale: None,
+        transient_failure: false,
+        confirmed_logged_out: false,
     })
 }
 
-fn short_group_name(raw: &str) -> &str {
+fn normalize_group(raw: &str) -> (String, String) {
     let lower = raw.to_ascii_lowercase();
     if lower.contains("gemini") {
-        "Gemini"
+        ("gemini".into(), "Gemini".into())
     } else if lower.contains("claude") || lower.contains("gpt") {
-        "Claude / GPT"
+        ("claude_gpt".into(), "Claude / GPT".into())
     } else {
-        raw.trim()
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            ("global".into(), String::new())
+        } else {
+            let slug: String = trimmed
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            (slug.trim_matches('_').to_owned(), trimmed.to_owned())
+        }
     }
 }
 
-fn short_window_name(window: Option<&str>, name: Option<&str>) -> &'static str {
+fn normalize_window(
+    window: Option<&str>,
+    name: Option<&str>,
+) -> (&'static str, Option<u64>, &'static str) {
     match window.unwrap_or("").to_ascii_lowercase().as_str() {
-        "5h" => "5 小时",
-        "weekly" | "7d" => "7 天",
+        "5h" => ("5h", Some(300), "5 小时"),
+        "weekly" | "7d" => ("7d", Some(10_080), "7 天"),
         _ => {
             let n = name.unwrap_or("").to_ascii_lowercase();
             if n.contains("five") || n.contains("5") {
-                "5 小时"
+                ("5h", Some(300), "5 小时")
             } else if n.contains("week") {
-                "7 天"
+                ("7d", Some(10_080), "7 天")
             } else {
-                "窗口"
+                ("window", None, "窗口")
             }
         }
     }
@@ -138,13 +183,21 @@ mod tests {
         let snap = parse_agy_usage_json(sample).expect("parse agy usage");
         assert!(snap.logged_in);
         assert_eq!(snap.buckets.len(), 4);
+        assert_eq!(snap.buckets[0].id.as_deref(), Some("gemini_7d"));
+        assert_eq!(snap.buckets[0].scope.as_deref(), Some("gemini"));
+        assert_eq!(snap.buckets[0].window_duration_mins, Some(10_080));
         assert_eq!(snap.buckets[0].label, "Gemini · 7 天");
         assert_eq!(snap.buckets[0].remaining_percent, Some(73));
         assert!(snap.buckets[0].resets_at.is_some());
+        assert_eq!(snap.buckets[1].id.as_deref(), Some("gemini_5h"));
+        assert_eq!(snap.buckets[1].window_duration_mins, Some(300));
         assert_eq!(snap.buckets[1].label, "Gemini · 5 小时");
         assert_eq!(snap.buckets[1].remaining_percent, Some(84));
+        assert_eq!(snap.buckets[2].id.as_deref(), Some("claude_gpt_7d"));
+        assert_eq!(snap.buckets[2].scope.as_deref(), Some("claude_gpt"));
         assert_eq!(snap.buckets[2].label, "Claude / GPT · 7 天");
         assert_eq!(snap.buckets[2].remaining_percent, Some(0));
+        assert_eq!(snap.buckets[3].id.as_deref(), Some("claude_gpt_5h"));
         assert_eq!(snap.buckets[3].remaining_percent, None);
         assert!(snap.buckets[3].detail.is_some());
     }

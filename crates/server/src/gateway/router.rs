@@ -52,6 +52,8 @@ pub(crate) async fn dispatch(
             relay_url,
             auto_compact,
             browser_mcp_enabled,
+            hidden_models,
+            pinned_models,
         } => {
             let patch = settings::SettingsPatch {
                 name,
@@ -61,6 +63,8 @@ pub(crate) async fn dispatch(
                 relay_url,
                 auto_compact,
                 browser_mcp_enabled,
+                hidden_models,
+                pinned_models,
             };
             // 一旦开始落盘，断连也不能中断后续发布或提前释放更新锁。
             let detached = Arc::clone(state);
@@ -151,6 +155,8 @@ pub(crate) async fn dispatch(
                     logged_in: snap.logged_in,
                     plan_label: snap.plan_label,
                     buckets: snap.buckets,
+                    checked_at: snap.checked_at,
+                    stale: snap.stale,
                 })
                 .collect();
             ok(Reply::Quotas { quotas })
@@ -163,7 +169,10 @@ pub(crate) async fn dispatch(
             .list_sessions(include_archived, query.as_deref())
             .await
         {
-            Ok(sessions) => ok(Reply::Sessions { sessions }),
+            Ok(mut sessions) => {
+                enrich_sessions(state, &mut sessions).await;
+                ok(Reply::Sessions { sessions })
+            }
             Err(error) => fail(error),
         },
         Command::CreateSession {
@@ -192,8 +201,9 @@ pub(crate) async fn dispatch(
                     })
                     .await
                 {
-                    Ok(session) => {
+                    Ok(mut session) => {
                         model_prefs::remember_session_model(&detached, &session).await;
+                        enrich_session(&detached, &mut session).await;
                         ok(Reply::Session(Box::new(session)))
                     }
                     Err(error) => fail(error),
@@ -218,8 +228,9 @@ pub(crate) async fn dispatch(
             })
             .await
         {
-            Ok(session) => {
+            Ok(mut session) => {
                 model_prefs::remember_session_model(state, &session).await;
+                enrich_session(state, &mut session).await;
                 ok(Reply::Session(Box::new(session)))
             }
             Err(error) => fail(error),
@@ -333,8 +344,9 @@ pub(crate) async fn dispatch(
             .set_model(&session_id, &model, effort, fast, thinking, context_tier)
             .await
         {
-            Ok(session) => {
+            Ok(mut session) => {
                 model_prefs::remember_session_model(state, &session).await;
+                enrich_session(state, &mut session).await;
                 ok(Reply::Session(Box::new(session)))
             }
             Err(error) => fail(error),
@@ -342,19 +354,29 @@ pub(crate) async fn dispatch(
         Command::SetSessionPermission {
             session_id,
             permission,
-        } => session_reply(state.sessions.set_permission(&session_id, permission).await),
+        } => {
+            session_reply(
+                state,
+                state.sessions.set_permission(&session_id, permission).await,
+            )
+            .await
+        }
         Command::RenameSession { session_id, title } => {
-            session_reply(state.sessions.rename_session(&session_id, &title).await)
+            session_reply(
+                state,
+                state.sessions.rename_session(&session_id, &title).await,
+            )
+            .await
         }
         Command::ArchiveSession {
             session_id,
             archived,
         } => join_detached(spawn_archive(Arc::clone(state), session_id, archived)).await,
         Command::PinSession { session_id, pinned } => {
-            session_reply(state.sessions.pin_session(&session_id, pinned).await)
+            session_reply(state, state.sessions.pin_session(&session_id, pinned).await).await
         }
         Command::MarkSessionRead { session_id } => {
-            session_reply(state.sessions.mark_session_read(&session_id).await)
+            session_reply(state, state.sessions.mark_session_read(&session_id).await).await
         }
         Command::CompactSession { session_id } => {
             let detached = Arc::clone(state);
@@ -367,10 +389,10 @@ pub(crate) async fn dispatch(
             processes: state.sessions.list_processes().await,
         }),
         Command::WakeSession { session_id } => {
-            session_reply(state.sessions.wake_session(&session_id).await)
+            session_reply(state, state.sessions.wake_session(&session_id).await).await
         }
         Command::SleepSession { session_id } => {
-            session_reply(state.sessions.sleep_session(&session_id).await)
+            session_reply(state, state.sessions.sleep_session(&session_id).await).await
         }
         Command::ListExternalMcps => list_external_mcps_reply(state).await,
         Command::SaveExternalMcp { server } => {
@@ -432,7 +454,7 @@ pub(super) fn spawn_archive(
         if archived {
             workspace::cleanup_if_archived(&state, &session_id, result.is_ok()).await;
         }
-        session_reply(result)
+        session_reply(&state, result).await
     })
 }
 
@@ -487,10 +509,39 @@ fn idem_key(raw: Option<&str>, prefix: &str) -> Option<String> {
         .map(|k| format!("{prefix}:{k}"))
 }
 
-fn session_reply(
+pub(super) async fn enrich_session(state: &AppState, session: &mut mesh_protocol::Session) {
+    let settings = state.settings.get().await;
+    let policy = settings
+        .auto_compact
+        .get(&session.provider)
+        .map(String::as_str);
+    session.auto_compact_threshold =
+        mesh_providers::auto_compact_threshold(session.provider, policy, session.context_limit);
+}
+
+async fn enrich_sessions(state: &AppState, sessions: &mut [mesh_protocol::Session]) {
+    let settings = state.settings.get().await;
+    for session in sessions {
+        let policy = settings
+            .auto_compact
+            .get(&session.provider)
+            .map(String::as_str);
+        session.auto_compact_threshold =
+            mesh_providers::auto_compact_threshold(session.provider, policy, session.context_limit);
+    }
+}
+
+async fn session_reply(
+    state: &AppState,
     result: Result<mesh_protocol::Session, crate::sessions::SessionError>,
 ) -> RpcResult {
-    result.map_or_else(fail, |session| ok(Reply::Session(Box::new(session))))
+    match result {
+        Ok(mut session) => {
+            enrich_session(state, &mut session).await;
+            ok(Reply::Session(Box::new(session)))
+        }
+        Err(error) => fail(error),
+    }
 }
 
 async fn list_external_mcps_reply(state: &AppState) -> RpcResult {

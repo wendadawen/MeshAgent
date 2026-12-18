@@ -55,6 +55,8 @@ pub(crate) struct SettingsPatch {
     pub relay_url: Option<String>,
     pub auto_compact: Option<BTreeMap<ProviderKind, String>>,
     pub browser_mcp_enabled: Option<bool>,
+    pub hidden_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
+    pub pinned_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
 }
 
 struct UpdateOutcome {
@@ -186,6 +188,11 @@ impl SettingsService {
         if let Some(enabled) = patch.browser_mcp_enabled {
             next.browser_mcp_enabled = enabled;
         }
+        let encoded_model_prefs = model_prefs::apply_visibility_patch(
+            &mut next.model_prefs,
+            patch.hidden_models,
+            patch.pinned_models,
+        )?;
         let changed_auto_compact = diff_auto_compact(&prev.auto_compact, &next.auto_compact);
         let browser_mcp_changed = prev.browser_mcp_enabled != next.browser_mcp_enabled;
         let idle_str = next.idle_minutes.to_string();
@@ -197,17 +204,19 @@ impl SettingsService {
             .map_err(|err| SettingsError::Invalid(format!("自动压缩策略序列化失败: {err}")))?;
         let relay_str = next.relay_url.as_deref().unwrap_or("");
         let browser_str = if next.browser_mcp_enabled { "1" } else { "0" };
-        self.store
-            .set_meta_batch(&[
-                (NAME_KEY, &next.name),
-                (IDLE_KEY, &idle_str),
-                (ENABLED_MODELS_KEY, &encoded_models),
-                (DELEGATED_MODELS_KEY, &encoded_delegated),
-                (RELAY_URL_KEY, relay_str),
-                (AUTO_COMPACT_KEY, &encoded_auto_compact),
-                (BROWSER_MCP_KEY, browser_str),
-            ])
-            .await?;
+        let mut batch = vec![
+            (NAME_KEY, next.name.as_str()),
+            (IDLE_KEY, idle_str.as_str()),
+            (ENABLED_MODELS_KEY, encoded_models.as_str()),
+            (DELEGATED_MODELS_KEY, encoded_delegated.as_str()),
+            (RELAY_URL_KEY, relay_str),
+            (AUTO_COMPACT_KEY, encoded_auto_compact.as_str()),
+            (BROWSER_MCP_KEY, browser_str),
+        ];
+        if let Some(ref encoded) = encoded_model_prefs {
+            batch.push((model_prefs::MODEL_PREFS_KEY, encoded.as_str()));
+        }
+        self.store.set_meta_batch(&batch).await?;
         let relay_changed = {
             let mut current = self.current.write().await;
             let changed = current.relay_url != next.relay_url;

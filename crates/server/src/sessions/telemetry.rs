@@ -118,6 +118,16 @@ pub(super) fn context_boundary(reset: ContextResetKind) -> Event {
     }
 }
 
+/// 为下发给前端的会话快照填充权威推算的 `auto_compact_threshold`（纯运行态，不落盘）。
+pub(super) fn apply_auto_compact_threshold(
+    session: &mut Session,
+    policies: &std::collections::BTreeMap<ProviderKind, String>,
+) {
+    let policy = policies.get(&session.provider).map(String::as_str);
+    session.auto_compact_threshold =
+        mesh_providers::auto_compact_threshold(session.provider, policy, session.context_limit);
+}
+
 /// 窗口规格、水位测量与边界各自独立；缺失水位时不产生数值采样。
 pub(super) async fn on_context(
     engine: &Engine,
@@ -449,6 +459,7 @@ mod tests {
                 external_id: None,
                 context_used: pre_used,
                 context_limit: 1_048_576,
+                auto_compact_threshold: None,
                 parent_id: None,
                 created_at: 1,
                 updated_at: 1,

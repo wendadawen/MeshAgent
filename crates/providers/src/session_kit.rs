@@ -55,6 +55,8 @@ pub(crate) fn unavailable_provider_info(
         native_steer: false,
         native_compact: false,
         auto_compact: auto_compact_spec(kind),
+        stale: None,
+        checked_at: None,
     }
 }
 
