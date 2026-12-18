@@ -9,10 +9,11 @@ import { rename, selectSession } from "../../state/actions";
 import { registerBackHandler } from "../../state/back";
 import { EMPTY_COLLAB, summarizeCollab } from "../../state/collaboration";
 import { formatResetIn, limit, tailPath, titleOf, tokens, VENDOR_NAME } from "../../state/format";
-import { useSession } from "../../state/selectors";
+import { usePrefs } from "../../state/prefs";
+import { useSession, useTriageSummary } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
-import { copyText, setNarrowView, togglePanel } from "../../state/ui";
+import { copyText, setNarrowView, togglePanel, togglePanelMaximized } from "../../state/ui";
 import { useDismiss, useNow } from "../hooks";
 import { CollaborationPopover } from "./Collaboration";
 import { resolveSessionQuota } from "./QuotaPopover";
@@ -48,6 +49,8 @@ export const TopBar = memo(
     const infoRef = useRef<HTMLDivElement>(null);
     const collabRef = useRef<HTMLDivElement>(null);
     const panelOpen = useMesh((s) => s.panels[session.id]?.open ?? false);
+    const panelMaximized = usePrefs((s) => s.panelMaximized);
+    const triage = useTriageSummary(session.id);
     const quotas = useMesh((s) => s.quotas);
     const parent = useSession(session.parent_id);
     const collabChildren = useMesh((s) =>
@@ -104,6 +107,13 @@ export const TopBar = memo(
       : "";
     const ctxTitle = quotaNote ? `上下文 ${ctx} · ${quotaNote}` : `上下文 ${ctx}`;
 
+    const triageCls =
+      triage.topLevel === "waiting"
+        ? `${styles.triagePill} ${styles.triageWait}`
+        : triage.topLevel === "error"
+          ? `${styles.triagePill} ${styles.triageErr}`
+          : `${styles.triagePill} ${styles.triageUnread}`;
+
     return (
       <header className={styles.top}>
         {props.narrow ? (
@@ -114,6 +124,19 @@ export const TopBar = memo(
           <IconButton title="展开侧栏" onClick={props.onExpand}>
             <Icon name="sidebar" />
           </IconButton>
+        ) : null}
+
+        {triage.count > 0 && triage.next ? (
+          <button
+            type="button"
+            className={triageCls}
+            title={`跳到下一待处理：${titleOf(triage.next.session)}`}
+            aria-label={`待处理 ${triage.count}，跳到下一待处理会话`}
+            onClick={() => selectSession(triage.next!.session.id)}
+          >
+            <span className={styles.triageDot} aria-hidden="true" />
+            <span>{props.narrow ? triage.count : `待处理 ${triage.count}`}</span>
+          </button>
         ) : null}
 
         <div className={styles.titleWrap}>
@@ -211,6 +234,15 @@ export const TopBar = memo(
             onClick={props.onToggleSearch}
           >
             <Icon name="search" size={15} />
+          </IconButton>
+        ) : null}
+        {!props.narrow && panelOpen ? (
+          <IconButton
+            title={panelMaximized ? "还原工作区" : "最大化工作区"}
+            active={panelMaximized}
+            onClick={() => togglePanelMaximized(session.id)}
+          >
+            <Icon name={panelMaximized ? "collapseAll" : "maximize"} size={14} />
           </IconButton>
         ) : null}
         {props.narrow || !panelOpen ? (

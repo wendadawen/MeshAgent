@@ -1,0 +1,252 @@
+/* 侧栏会话行样式：独立拆分以控制单文件体量，包含视觉退让层级与微角标。 */
+
+.row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  margin: 1px 0;
+  padding: 0 6px 0 22px;
+  border-radius: var(--radius-md);
+  transition:
+    background 0.16s var(--ease-spring),
+    color 0.16s var(--ease-spring),
+    opacity 0.16s var(--ease-spring);
+}
+
+.rowMain {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  height: 100%;
+  text-align: left;
+}
+
+.rowOn {
+  background: var(--color-active);
+}
+
+.rowSub {
+  height: auto;
+  padding-block: var(--space-2);
+}
+
+/* 视觉退让分级：空闲与运行中适度退暗，待审批/未读失败/未读完成清晰前推。 */
+.attIdle .title {
+  color: var(--color-text-3);
+}
+
+.attIdle.rowOn .title {
+  color: var(--color-text);
+  font-weight: 500;
+}
+
+.attRunning .title {
+  color: var(--color-text-2);
+}
+
+.attRunning.rowOn .title {
+  color: var(--color-text);
+}
+
+.attUnread .title {
+  color: var(--color-text);
+  font-weight: 600;
+}
+
+.attError {
+  background: var(--color-err-soft);
+}
+
+.attError .title {
+  color: var(--color-err-fg);
+  font-weight: 600;
+}
+
+.attWaiting {
+  background: var(--color-warn-soft);
+}
+
+.attWaiting .title {
+  color: var(--color-warn-fg);
+  font-weight: 600;
+}
+
+.titleBox {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.title {
+  overflow: hidden;
+  font-size: var(--fs-md);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.note {
+  overflow: hidden;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meta {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.childBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--radius-full);
+  background: var(--color-surface-sub);
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  color: var(--color-text-3);
+}
+
+.childBadgeBusy {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.childBadgeWait {
+  background: var(--color-warn-soft);
+  color: var(--color-warn-fg);
+  font-weight: 600;
+}
+
+.vendorWrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.aliveBadge {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 5px;
+  height: 5px;
+  border-radius: var(--radius-full);
+  background: var(--color-ok);
+  box-shadow: 0 0 0 1.5px var(--color-surface);
+}
+
+.time {
+  min-width: 30px;
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-4);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.timeRun {
+  font-family: var(--font-mono);
+  color: var(--color-accent);
+}
+
+.acts {
+  display: none;
+  flex: none;
+  gap: 1px;
+}
+
+.moreWrap {
+  position: relative;
+  display: none;
+  flex: none;
+}
+
+.pinOn {
+  color: var(--color-accent);
+}
+
+@media (min-width: 960px) and (hover: hover) and (pointer: fine) {
+  .row:hover .meta,
+  .row[data-menu-open] .meta {
+    display: none;
+  }
+
+  .row:hover .acts,
+  .row[data-menu-open] .acts {
+    display: flex;
+  }
+
+  .row[data-menu-open] .moreWrap {
+    display: inline-flex;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .row:hover {
+    background: var(--color-hover);
+  }
+  .row:hover .title {
+    color: var(--color-text);
+  }
+  .attWaiting:hover {
+    background: var(--color-warn-soft);
+    box-shadow: inset 0 0 0 1px var(--color-warn-ring);
+  }
+  .attWaiting:hover .title {
+    color: var(--color-warn-fg);
+  }
+  .attError:hover {
+    background: var(--color-err-soft);
+  }
+  .attError:hover .title {
+    color: var(--color-err-fg);
+  }
+  .rowOn:hover {
+    background: var(--color-active);
+  }
+  .pinOn:hover {
+    color: var(--color-accent);
+  }
+}
+
+@media (max-width: 959px), (hover: none), (pointer: coarse) {
+  .row .moreWrap {
+    display: inline-flex;
+  }
+}
+
+@media (max-width: 959px) {
+  .moreWrap > button {
+    width: 32px;
+    height: 32px;
+    border-radius: var(--radius-md);
+  }
+  .row {
+    height: auto;
+    min-height: 40px;
+    gap: 4px;
+    padding: 0 4px 0 14px;
+  }
+  .rowMain {
+    gap: 8px;
+    padding-block: 6px;
+  }
+  .title {
+    font-size: var(--fs-md);
+  }
+  .time {
+    color: var(--color-text-3);
+  }
+}

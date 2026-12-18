@@ -105,6 +105,50 @@
   display: flex;
 }
 
+.triagePill {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  height: 26px;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-full);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transition: opacity 0.14s var(--ease-spring);
+}
+
+.triageDot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: currentColor;
+}
+
+.triageWait {
+  background: var(--color-warn-soft);
+  color: var(--color-warn-fg);
+}
+
+.triageErr {
+  background: var(--color-err-soft);
+  color: var(--color-err-fg);
+}
+
+.triageUnread {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .triagePill:hover {
+    opacity: 0.86;
+  }
+}
+
 .quotaDot {
   flex: none;
   width: 6px;
@@ -233,10 +277,15 @@
     gap: 0;
   }
   .top > button,
-  .ctx {
+  .ctx,
+  .triagePill {
     min-inline-size: var(--touch-target);
     min-block-size: var(--touch-target);
     justify-content: center;
+  }
+  .triagePill {
+    min-inline-size: 36px;
+    padding-inline: var(--space-2);
   }
   .ctx {
     background: transparent;

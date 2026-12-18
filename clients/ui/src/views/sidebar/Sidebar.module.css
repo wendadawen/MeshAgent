@@ -155,6 +155,14 @@
   overflow-y: auto;
 }
 
+.listWrap {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
 .sec {
   padding: 14px 10px 4px;
   font-size: var(--fs-2xs);
@@ -197,6 +205,20 @@
   white-space: nowrap;
 }
 
+.groupCount {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--radius-full);
+  background: var(--color-surface-sub);
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-3);
+}
+
 .groupActs {
   display: inline-flex;
   flex: none;
@@ -220,128 +242,6 @@
   text-align: left;
 }
 
-.row {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  margin: 1px 0;
-  padding: 0 6px 0 22px;
-  border-radius: var(--radius-md);
-  transition:
-    background 0.16s var(--ease-spring),
-    color 0.16s var(--ease-spring);
-}
-
-.rowMain {
-  display: flex;
-  flex: 1;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-  height: 100%;
-  text-align: left;
-}
-
-.rowOn {
-  background: var(--color-active);
-}
-
-.rowSub {
-  height: auto;
-  padding-block: var(--space-2);
-}
-
-.titleBox {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.title {
-  overflow: hidden;
-  font-size: var(--fs-md);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.note {
-  overflow: hidden;
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.meta {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 7px;
-}
-
-.vendorWrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.aliveBadge {
-  position: absolute;
-  right: -2px;
-  bottom: -2px;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--color-ok);
-  box-shadow: 0 0 0 1.5px var(--color-surface);
-}
-
-.time {
-  min-width: 30px;
-  font-size: var(--fs-2xs);
-  font-variant-numeric: tabular-nums;
-  color: var(--color-text-4);
-  text-align: right;
-  white-space: nowrap;
-}
-
-.timeRun {
-  font-family: var(--font-mono);
-  color: var(--color-accent);
-}
-
-.acts {
-  display: none;
-  flex: none;
-  gap: 1px;
-}
-
-.moreWrap {
-  position: relative;
-  display: none;
-  flex: none;
-}
-
-@media (min-width: 960px) and (hover: hover) and (pointer: fine) {
-  .row:hover .meta,
-  .row[data-menu-open] .meta {
-    display: none;
-  }
-
-  .row:hover .acts,
-  .row[data-menu-open] .acts {
-    display: flex;
-  }
-
-  .row[data-menu-open] .moreWrap {
-    display: inline-flex;
-  }
-}
-
 .confirmBody {
   display: flex;
   flex-direction: column;
@@ -360,10 +260,6 @@
 .confirmNote {
   font-size: var(--fs-sm);
   color: var(--color-text-3);
-}
-
-.pinOn {
-  color: var(--color-accent);
 }
 
 .arch {
@@ -435,8 +331,7 @@
 @media (hover: hover) and (pointer: fine) {
   .host:hover,
   .search:hover,
-  .group:hover,
-  .row:hover {
+  .group:hover {
     background: var(--color-hover);
   }
   .newBtn:hover,
@@ -446,14 +341,8 @@
     background: var(--color-hover);
     color: var(--color-text);
   }
-  .rowOn:hover {
-    background: var(--color-active);
-  }
   .group:hover .groupAct {
     opacity: 1;
-  }
-  .pinOn:hover {
-    color: var(--color-accent);
   }
   .archHead:hover {
     background: var(--color-hover);
@@ -466,10 +355,6 @@
 }
 
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
-  .row .moreWrap {
-    display: inline-flex;
-  }
-
   .groupAct {
     opacity: 1;
   }
@@ -529,7 +414,7 @@
     grid-column: 1 / -1;
   }
   .list {
-    padding: 0 10px 10px;
+    padding: 0 10px calc(76px + env(safe-area-inset-bottom, 0px));
   }
   .sec {
     padding: 10px 8px 4px;
@@ -537,31 +422,16 @@
   .group {
     padding: 0 4px 0 8px;
   }
-  .moreWrap > button,
   .groupAct {
     width: 32px;
     height: 32px;
     border-radius: var(--radius-md);
   }
-  .row {
-    height: auto;
-    min-height: 40px;
-    gap: 4px;
-    padding: 0 4px 0 14px;
-  }
-  .rowMain {
-    gap: 8px;
-    padding-block: 6px;
-  }
   .more {
     height: 34px;
     padding-left: 32px;
   }
-  .title,
   .search input {
     font-size: var(--fs-md);
-  }
-  .time {
-    color: var(--color-text-3);
   }
 }

@@ -134,6 +134,10 @@
   }
 }
 
+.sheetHandle {
+  display: none;
+}
+
 .dlgHead {
   display: flex;
   flex: none;
@@ -325,5 +329,56 @@
 
   .toasts {
     top: calc(54px + env(safe-area-inset-top, 0px));
+  }
+}
+
+@media (max-width: 720px) {
+  .ovl {
+    align-items: flex-end;
+    justify-content: stretch;
+    padding: calc(var(--space-6) + env(safe-area-inset-top, 0px)) 0 0;
+  }
+
+  .dlg,
+  .dlgNarrow {
+    width: 100%;
+    max-width: 100%;
+    max-height: 92vh;
+    border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
+    animation: sheet-in 0.24s var(--ease-spring);
+  }
+
+  .sheetHandle {
+    display: block;
+    flex: none;
+    align-self: center;
+    width: 36px;
+    height: 4px;
+    margin-top: var(--space-3);
+    border-radius: var(--radius-full);
+    background: var(--color-line-strong);
+  }
+
+  .dlgHead {
+    padding: var(--space-3) var(--space-5) var(--space-1);
+  }
+
+  .dlgBody {
+    padding: var(--space-1) var(--space-5) var(--space-3);
+  }
+
+  .dlgBody:last-child {
+    padding-bottom: calc(var(--space-5) + env(safe-area-inset-bottom, 0px));
+  }
+
+  .dlgFoot {
+    padding: var(--space-3) var(--space-5) calc(var(--space-4) + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+@keyframes sheet-in {
+  from {
+    opacity: 0.92;
+    transform: translateY(100%);
   }
 }

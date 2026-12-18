@@ -7,6 +7,7 @@ import type { PermissionMode } from "./types";
 
 export type ThemePref = "system" | "light" | "dark";
 export type SendKey = "enter" | "mod";
+export type SidebarFilterPref = "project" | "active" | "recent";
 
 export interface NotifyPrefs {
   approval: boolean;
@@ -26,7 +27,11 @@ interface Prefs {
   fontScale: number;
   sendKey: SendKey;
   sideWidth: number;
+  sideCollapsed: boolean;
   panelWidth: number;
+  panelExpanded: boolean;
+  panelMaximized: boolean;
+  sidebarFilter: SidebarFilterPref;
   inputMin: number;
   /** 上次选中的 Hub 编号（重启后自动回到该 Hub）。 */
   lastHubId: string | null;
@@ -101,10 +106,17 @@ function mergePersistedPrefs(persisted: unknown, current: Prefs): Prefs {
       typeof raw.sideWidth === "number" && Number.isFinite(raw.sideWidth)
         ? raw.sideWidth
         : current.sideWidth,
+    sideCollapsed: typeof raw.sideCollapsed === "boolean" ? raw.sideCollapsed : false,
     panelWidth:
       typeof raw.panelWidth === "number" && Number.isFinite(raw.panelWidth)
         ? raw.panelWidth
         : current.panelWidth,
+    panelExpanded: typeof raw.panelExpanded === "boolean" ? raw.panelExpanded : false,
+    panelMaximized: typeof raw.panelMaximized === "boolean" ? raw.panelMaximized : false,
+    sidebarFilter:
+      raw.sidebarFilter === "active" || raw.sidebarFilter === "recent"
+        ? raw.sidebarFilter
+        : "project",
     inputMin:
       typeof raw.inputMin === "number" && Number.isFinite(raw.inputMin)
         ? raw.inputMin
@@ -123,7 +135,11 @@ export const usePrefs = create<Prefs>()(
       fontScale: 1,
       sendKey: "enter",
       sideWidth: SIZE.side.def,
+      sideCollapsed: false,
       panelWidth: SIZE.panel.def,
+      panelExpanded: false,
+      panelMaximized: false,
+      sidebarFilter: "project",
       inputMin: 0,
       lastHubId: null,
       notify: { ...DEFAULT_NOTIFY },

@@ -1,20 +1,30 @@
 // 侧栏会话列表：仅按顶层主会话组织，搜索归并协作记录到原主会话，归档前整体确认活跃工作。
 
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { Icon } from "../../components/Icon";
 import { useMountedRef } from "../../components/asyncHooks";
-import { Button, IconButton, StatusDot } from "../../components/controls";
-import { archive, openNewChat, pin, selectSession } from "../../state/actions";
+import { Button, IconButton, StatusDot, type DotTone } from "../../components/controls";
+import { archive, ensureLoaded, openNewChat, pin, selectSession } from "../../state/actions";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../state/concurrency";
 import { baseName, titleOf, VENDOR_NAME } from "../../state/format";
 import { isInteractive } from "../../state/reconnectGrace";
 import { sessionById, sessionGroups } from "../../state/selectors";
 import { useMesh } from "../../state/store";
+import { attentionOf } from "../../state/triage";
 import type { Session } from "../../state/types";
 import { useConfirmAction } from "../hooks";
 import { ArchiveConfirmDialog, buildArchivePlan, type ArchivePlan } from "./archiveConfirm";
 import { SessionRow } from "./SessionRow";
+import { createSidebarShiftGuard } from "./shiftGuard";
 import { SidebarVirtualList } from "./SidebarVirtualList";
 import styles from "./Sidebar.module.css";
 
@@ -66,7 +76,10 @@ function matchesQuery(s: Session, q: string): boolean {
 }
 
 /** 搜索同时检索主会话及其协作记录（含旧归档），结果统一收敛到原主会话。 */
-function searchMainSessions(sessions: Session[], q: string): { session: Session; note?: string }[] {
+export function searchMainSessions(
+  sessions: Session[],
+  q: string,
+): { session: Session; note?: string }[] {
   const topIds = new Set(sessions.filter((s) => !s.parent_id).map((s) => s.id));
   const kidHitsByParent = new Map<string, Session[]>();
   for (const s of sessions) {
@@ -118,6 +131,8 @@ export function SessionList(props: {
   );
   const mountedRef = useMountedRef();
   const checkSeqRef = useRef(0);
+  const shiftGuardRef = useRef(createSidebarShiftGuard());
+  const userLayoutChangeRef = useRef(false);
   const { armed, trigger, disarm } = useConfirmAction();
 
   useEffect(() => {
@@ -125,14 +140,60 @@ export function SessionList(props: {
     checkingArchiveRef.current = false;
     setCheckingArchive(false);
     setPendingArchive(null);
+    shiftGuardRef.current.reset();
     disarm();
   }, [hubId, disarm]);
 
+  const markUserLayoutChange = useCallback(() => {
+    userLayoutChangeRef.current = true;
+    shiftGuardRef.current.clearLocks();
+  }, []);
+
+  useEffect(() => {
+    markUserLayoutChange();
+  }, [filter, props.query, markUserLayoutChange]);
+
   const {
     top,
+    children: childrenByParent,
     waitingParents: waitingCollabParents,
     busyParents: busyCollabParents,
   } = sessionGroups(sessions);
+
+  const busyChildCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of sessions) {
+      if (s.archived || !s.parent_id) continue;
+      if (s.status === "running" || s.status === "waiting_approval") {
+        counts.set(s.parent_id, (counts.get(s.parent_id) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [sessions]);
+
+  const handlePrefetch = useCallback((sessionId: string) => {
+    if (useMesh.getState().connection.state !== "connected") return;
+    void ensureLoaded(sessionId);
+  }, []);
+
+  const handleRowClickGuard = useCallback(
+    (sessionId: string, detail: number) =>
+      shiftGuardRef.current.shouldBlockClick(sessionId, detail),
+    [],
+  );
+
+  useLayoutEffect(() => {
+    const container = scrollRef.current;
+    if (!container) return;
+    const nodes = container.querySelectorAll<HTMLElement>("[data-session-id]");
+    const entries = Array.from(nodes, (el) => ({
+      id: el.dataset.sessionId ?? "",
+      top: el.getBoundingClientRect().top,
+    })).filter((item) => item.id);
+    const userInitiated = userLayoutChangeRef.current;
+    userLayoutChangeRef.current = false;
+    shiftGuardRef.current.record(entries, userInitiated);
+  });
 
   const archiveIds = (ids: string[]) => {
     const epoch = currentHubEpoch();
@@ -173,22 +234,27 @@ export function SessionList(props: {
     selectSession(sessionId);
   }, []);
 
-  const handlePin = useCallback((sessionId: string) => {
-    const state = useMesh.getState();
-    const target = sessionById(state.sessions, sessionId);
-    if (!target || state.connection.state !== "connected") return;
-    void pin(sessionId, target.pinned_at === null);
-  }, []);
+  const handlePin = useCallback(
+    (sessionId: string) => {
+      const state = useMesh.getState();
+      const target = sessionById(state.sessions, sessionId);
+      if (!target || state.connection.state !== "connected") return;
+      markUserLayoutChange();
+      void pin(sessionId, target.pinned_at === null);
+    },
+    [markUserLayoutChange],
+  );
 
   const handleArchive = useCallback(
     (sessionId: string) => {
       const state = useMesh.getState();
       const target = sessionById(state.sessions, sessionId);
       if (!target || state.connection.state !== "connected") return;
+      markUserLayoutChange();
       if (target.archived) void archive(sessionId, false);
       else void requestArchive([target], titleOf(target));
     },
-    [requestArchive],
+    [requestArchive, markUserLayoutChange],
   );
 
   const row = (s: Session, note?: string) => (
@@ -200,11 +266,15 @@ export function SessionList(props: {
       pinned={s.pinned_at !== null}
       runStartedAt={runStartedAt[s.id] ?? null}
       waitingCollab={!s.archived && waitingCollabParents.has(s.id)}
+      childCount={s.archived ? 0 : (childrenByParent.get(s.id)?.length ?? 0)}
+      busyChildCount={s.archived ? 0 : (busyChildCounts.get(s.id) ?? 0)}
       note={note}
       actionsDisabled={!online || checkingArchive}
       onSelect={handleSelect}
       onPin={handlePin}
       onArchive={handleArchive}
+      onPrefetch={handlePrefetch}
+      onRowClickGuard={handleRowClickGuard}
     />
   );
 
@@ -320,13 +390,45 @@ export function SessionList(props: {
       {groups.map((g) => {
         const isClosed = Boolean(closed[g.key]);
         const isExpanded = Boolean(expanded[g.key]);
+        const mustKeep = (s: Session) =>
+          needsHuman(s) ||
+          s.status === "running" ||
+          busyCollabParents.has(s.id) ||
+          s.unread ||
+          s.id === activeId;
         const shown = isExpanded
           ? g.sessions
-          : g.sessions.filter((s, idx) => idx < PREVIEW || needsHuman(s));
+          : g.sessions.filter((s, idx) => idx < PREVIEW || mustKeep(s));
         const hasToggle = isExpanded
           ? g.sessions.length > PREVIEW
           : shown.length < g.sessions.length;
-        const waiting = isClosed && g.sessions.some(needsHuman);
+        const groupAttention = (() => {
+          if (!isClosed) return { tone: null as DotTone | null, count: 0 };
+          let hasWait = false;
+          let hasErr = false;
+          let hasUnread = false;
+          let hasRun = false;
+          let count = 0;
+          for (const s of g.sessions) {
+            const att = attentionOf(s, waitingCollabParents.has(s.id), busyCollabParents.has(s.id));
+            if (att === "idle") continue;
+            count += 1;
+            if (att === "waiting") hasWait = true;
+            else if (att === "error") hasErr = true;
+            else if (att === "unread") hasUnread = true;
+            else if (att === "running") hasRun = true;
+          }
+          const tone: DotTone | null = hasWait
+            ? "waiting"
+            : hasErr
+              ? "error"
+              : hasUnread
+                ? "unread"
+                : hasRun
+                  ? "running"
+                  : null;
+          return { tone, count };
+        })();
         return (
           <div key={g.key}>
             <div
@@ -335,18 +437,27 @@ export function SessionList(props: {
               aria-expanded={!isClosed}
               className={styles.group}
               title={g.dir ?? undefined}
-              onClick={() => setClosed((m) => ({ ...m, [g.key]: !isClosed }))}
+              onClick={() => {
+                markUserLayoutChange();
+                setClosed((m) => ({ ...m, [g.key]: !isClosed }));
+              }}
               onKeyDown={(e) => {
                 if (e.target !== e.currentTarget) return;
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
+                  markUserLayoutChange();
                   setClosed((m) => ({ ...m, [g.key]: !isClosed }));
                 }
               }}
             >
               <Icon name={isClosed ? "folder" : "chevD"} size={15} className={styles.groupIco} />
               <span className={styles.groupName}>{g.name}</span>
-              {waiting ? <StatusDot tone="waiting" /> : null}
+              {groupAttention.tone ? (
+                <span className={styles.groupCount}>
+                  <StatusDot tone={groupAttention.tone} />
+                  <span>{groupAttention.count}</span>
+                </span>
+              ) : null}
               <span className={styles.groupActs} onClick={(e) => e.stopPropagation()}>
                 {armed === g.key ? (
                   <Button
@@ -386,9 +497,12 @@ export function SessionList(props: {
                   <button
                     type="button"
                     className={styles.more}
-                    onClick={() => setExpanded((m) => ({ ...m, [g.key]: !isExpanded }))}
+                    onClick={() => {
+                      markUserLayoutChange();
+                      setExpanded((m) => ({ ...m, [g.key]: !isExpanded }));
+                    }}
                   >
-                    {isExpanded ? "收起" : "更多"}
+                    {isExpanded ? "收起" : `更多 (${g.sessions.length - shown.length})`}
                   </button>
                 ) : null}
               </>

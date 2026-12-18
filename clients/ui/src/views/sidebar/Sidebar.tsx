@@ -6,12 +6,14 @@ import { IconButton, Segmented, StatusDot } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { archive, openNewChat, selectSession } from "../../state/actions";
 import { capabilities } from "../../state/connection";
+import { usePrefs } from "../../state/prefs";
 import { isInteractive } from "../../state/reconnectGrace";
 import { sessionGroups } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { openDialog, openSettings } from "../../state/ui";
 import { isActiveTopSession, SessionList, type SessionViewFilter } from "./SessionList";
 import { SessionRow, SidebarActiveCtx } from "./SessionRow";
+import { SidebarFab } from "./SidebarFab";
 import { HubMenu, InboxMenu } from "./SidebarMenus";
 import { SidebarVirtualList } from "./SidebarVirtualList";
 import styles from "./Sidebar.module.css";
@@ -19,7 +21,10 @@ import styles from "./Sidebar.module.css";
 export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: () => void }) {
   const sideActive = props.active ?? true;
   const [query, setQuery] = useState("");
-  const [viewFilter, setViewFilter] = useState<SessionViewFilter>("project");
+  const viewFilter = usePrefs((s) => s.sidebarFilter);
+  const setViewFilter = useCallback((next: SessionViewFilter) => {
+    usePrefs.getState().set({ sidebarFilter: next });
+  }, []);
   const [archOpen, setArchOpen] = useState(false);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const archScrollRef = useRef<HTMLDivElement | null>(null);
@@ -145,13 +150,22 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
           </div>
         ) : null}
 
-        <div ref={listScrollRef} className={styles.list}>
-          <SessionList
-            query={query}
-            filter={viewFilter}
-            narrow={props.narrow}
-            scrollRef={listScrollRef}
-          />
+        <div className={styles.listWrap}>
+          <div ref={listScrollRef} className={styles.list}>
+            <SessionList
+              query={query}
+              filter={viewFilter}
+              narrow={props.narrow}
+              scrollRef={listScrollRef}
+            />
+          </div>
+          {props.narrow ? (
+            <SidebarFab
+              scrollRef={listScrollRef}
+              disabled={!online}
+              onClick={() => openNewChat()}
+            />
+          ) : null}
         </div>
 
         {archived.length > 0 && !query.trim() ? (

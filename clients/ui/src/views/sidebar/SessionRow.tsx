@@ -1,13 +1,24 @@
-// 侧栏会话行：仅展示顶层主会话，主选择按钮与右侧操作按钮平行无嵌套。
+// 侧栏会话行：仅展示顶层主会话，支持视觉退让分级、微角标与桌面悬停 150ms 预加载。
 
-import { createContext, memo, useCallback, useContext, useRef, useState } from "react";
+import { createContext, memo, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton, StatusDot, type DotTone } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
 import { fullTime, relShort, tick, titleOf, VENDOR_NAME } from "../../state/format";
+import { attentionOf, type SessionAttention } from "../../state/triage";
 import type { Session } from "../../state/types";
 import { useDismiss, useNow } from "../hooks";
-import styles from "./Sidebar.module.css";
+import styles from "./SessionRow.module.css";
+
+const HOVER_PREFETCH_MS = 150;
+
+function canHoverPrefetch(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(hover: hover) and (pointer: fine)").matches
+  );
+}
 
 /** 左侧状态点仅反映会话对话状态，不再混入后台热进程存活呼吸灯以免产生“仍在运行”的误解。 */
 export function toneOf(session: Session, unread: boolean): DotTone {
@@ -29,6 +40,14 @@ const TONE_TITLE: Partial<Record<DotTone, string>> = {
   unread: "已完成 · 未读",
   waiting: "等待审批或回答",
   error: "执行失败",
+};
+
+const ATTENTION_CLASS: Record<SessionAttention, string | undefined> = {
+  waiting: styles.attWaiting,
+  error: styles.attError,
+  unread: styles.attUnread,
+  running: styles.attRunning,
+  idle: styles.attIdle,
 };
 
 /** 侧栏可见性上下文：离屏或收起时冻结 RowTime 与 InboxPopover 定时器。 */
@@ -55,40 +74,112 @@ export const SessionRow = memo(function SessionRow(props: {
   pinned: boolean;
   runStartedAt: number | null;
   waitingCollab?: boolean;
+  childCount?: number;
+  busyChildCount?: number;
   note?: string;
   actionsDisabled?: boolean;
   onSelect: (sessionId: string) => void;
   onPin?: (sessionId: string) => void;
   onArchive?: (sessionId: string) => void;
+  onPrefetch?: (sessionId: string) => void;
+  onRowClickGuard?: (sessionId: string, detail: number) => boolean;
 }) {
-  const { session } = props;
-  const tone: DotTone = props.waitingCollab ? "waiting" : toneOf(session, props.unread);
+  const { session, onPrefetch } = props;
+  const waitingCollab = Boolean(props.waitingCollab);
+  const busyChildCount = props.busyChildCount ?? 0;
+  const childCount = props.childCount ?? 0;
+  const tone: DotTone = waitingCollab ? "waiting" : toneOf(session, props.unread);
+  const attention: SessionAttention = attentionOf(
+    { ...session, unread: props.unread },
+    waitingCollab,
+    busyChildCount > 0,
+  );
   const toneTitle =
-    props.waitingCollab && session.status !== "waiting_approval"
+    waitingCollab && session.status !== "waiting_approval"
       ? "协作等待审批或回答"
       : TONE_TITLE[tone];
   const [menuOpen, setMenuOpen] = useState(false);
   const moreRef = useRef<HTMLSpanElement>(null);
+  const prefetchTimerRef = useRef<number | null>(null);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
   useDismiss(moreRef, menuOpen, closeMenu);
+
+  const clearPrefetch = useCallback(() => {
+    if (prefetchTimerRef.current !== null) {
+      window.clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearPrefetch, [clearPrefetch]);
+
+  const schedulePrefetch = useCallback(() => {
+    if (!onPrefetch || session.archived || !canHoverPrefetch()) return;
+    clearPrefetch();
+    prefetchTimerRef.current = window.setTimeout(() => {
+      prefetchTimerRef.current = null;
+      onPrefetch(session.id);
+    }, HOVER_PREFETCH_MS);
+  }, [onPrefetch, session.archived, session.id, clearPrefetch]);
+
   const running = session.status === "running" && props.runStartedAt !== null;
   const canPin = !session.archived && Boolean(props.onPin);
   const canArchive = Boolean(props.onArchive);
   const hasActions = canPin || canArchive;
   const actsDisabled = Boolean(props.actionsDisabled);
-  const cls = [styles.row, props.note ? styles.rowSub : "", props.active ? styles.rowOn : ""]
+  const cls = [
+    styles.row,
+    ATTENTION_CLASS[attention],
+    props.note ? styles.rowSub : "",
+    props.active ? styles.rowOn : "",
+  ]
     .filter(Boolean)
     .join(" ");
 
+  const childBadgeCls = waitingCollab
+    ? `${styles.childBadge} ${styles.childBadgeWait}`
+    : busyChildCount > 0
+      ? `${styles.childBadge} ${styles.childBadgeBusy}`
+      : styles.childBadge;
+  const childBadgeTitle = waitingCollab
+    ? `${childCount} 个协作 · 等待审批`
+    : busyChildCount > 0
+      ? `${childCount} 个协作 · ${busyChildCount} 进行中`
+      : `${childCount} 个协作`;
+
   return (
-    <div className={cls} title={session.title} data-menu-open={menuOpen ? "true" : undefined}>
-      <button type="button" className={styles.rowMain} onClick={() => props.onSelect(session.id)}>
+    <div
+      className={cls}
+      title={session.title}
+      data-session-id={session.id}
+      data-attention={attention}
+      data-menu-open={menuOpen ? "true" : undefined}
+      onPointerEnter={schedulePrefetch}
+      onPointerLeave={clearPrefetch}
+    >
+      <button
+        type="button"
+        className={styles.rowMain}
+        onClick={(e) => {
+          if (props.onRowClickGuard?.(session.id, e.detail)) {
+            e.preventDefault();
+            return;
+          }
+          props.onSelect(session.id);
+        }}
+      >
         <StatusDot tone={tone} title={toneTitle} />
         <span className={styles.titleBox}>
           <span className={styles.title}>{titleOf(session)}</span>
           {props.note ? <span className={styles.note}>{props.note}</span> : null}
         </span>
         <span className={styles.meta}>
+          {childCount > 0 ? (
+            <span className={childBadgeCls} title={childBadgeTitle} aria-label={childBadgeTitle}>
+              <Icon name="branch" size={10} />
+              <span>{childCount}</span>
+            </span>
+          ) : null}
           <span
             className={styles.vendorWrap}
             title={

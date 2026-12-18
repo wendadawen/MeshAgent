@@ -1,0 +1,62 @@
+/* 移动端侧栏新建会话悬浮按钮（FAB）：下滚平滑缩圆为纯图标，回顶或停顿后展开。 */
+
+.fab {
+  position: absolute;
+  right: var(--space-4);
+  bottom: calc(var(--space-4) + env(safe-area-inset-bottom, 0px));
+  z-index: var(--z-dock);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  height: 48px;
+  min-width: 48px;
+  padding: 0 var(--space-5);
+  border-radius: var(--radius-full);
+  background: var(--color-accent-bg);
+  color: var(--color-on-accent);
+  box-shadow: var(--shadow-float), var(--shadow-primary);
+  font-size: var(--fs-ui);
+  font-weight: 600;
+  white-space: nowrap;
+  transition:
+    padding 0.22s var(--ease-spring),
+    gap 0.22s var(--ease-spring),
+    opacity 0.16s var(--ease-spring),
+    transform 0.16s var(--ease-spring);
+}
+
+.fab:active:not(:disabled) {
+  transform: scale(0.96);
+  box-shadow: var(--shadow-primary-pressed);
+}
+
+.fab:disabled {
+  opacity: 0.45;
+}
+
+.fabCompact {
+  gap: 0;
+  padding: 0;
+  width: 48px;
+}
+
+.label {
+  max-width: 64px;
+  overflow: hidden;
+  opacity: 1;
+  transition:
+    max-width 0.22s var(--ease-spring),
+    opacity 0.16s var(--ease-spring);
+}
+
+.fabCompact .label {
+  max-width: 0;
+  opacity: 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .fab:hover:not(:disabled) {
+    background: var(--color-accent-hover);
+  }
+}

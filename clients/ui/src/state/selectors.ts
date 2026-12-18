@@ -9,6 +9,15 @@ import { filterVisibleModels } from "./modelPrefs";
 import { useMesh } from "./store";
 import { sessionById, sessionGroups } from "./sessionIndex";
 export { sessionById, sessionGroups };
+export {
+  attentionOf,
+  computeTriageQueue,
+  getNextTriageSession,
+  useTriageSummary,
+  type SessionAttention,
+  type TriageItem,
+  type TriageLevel,
+} from "./triage";
 import { EMPTY_TIMELINE } from "./timeline";
 import { useUpdater } from "./updater";
 import {

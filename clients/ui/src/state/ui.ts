@@ -2,6 +2,7 @@
 
 import { EMPTY_DRAFT, prependHubDraft, type NewChatDraft } from "./drafts";
 import { isNarrowViewport } from "./format";
+import { usePrefs } from "./prefs";
 import { writeNativeClipboard } from "./rpc";
 import { toast, useMesh, type Dialog } from "./store";
 import type { CdpTargetInfo, Draft, NarrowView, PanelState, PanelTab, PanelTabItem } from "./types";
@@ -82,7 +83,28 @@ export function togglePanel(sessionId: string, narrow: boolean) {
     setNarrowView("panel");
     return;
   }
-  updatePanel(sessionId, (p) => ({ ...p, open: !p.open }));
+  const prevOpen = useMesh.getState().panels[sessionId]?.open ?? DEFAULT_PANEL.open;
+  const nextOpen = !prevOpen;
+  updatePanel(sessionId, (p) => ({ ...p, open: nextOpen }));
+  usePrefs
+    .getState()
+    .set(nextOpen ? { panelExpanded: true } : { panelExpanded: false, panelMaximized: false });
+}
+
+/** 切换桌面端右侧工作区最大化；若尚未展开则自动展开并最大化。 */
+export function togglePanelMaximized(sessionId: string) {
+  const prevOpen = useMesh.getState().panels[sessionId]?.open ?? DEFAULT_PANEL.open;
+  const prefs = usePrefs.getState();
+  if (!prevOpen) {
+    updatePanel(sessionId, (p) => ({ ...p, open: true }));
+    prefs.set({ panelExpanded: true, panelMaximized: true });
+    return;
+  }
+  prefs.set({ panelMaximized: !prefs.panelMaximized });
+}
+
+export function setPanelMaximized(next: boolean) {
+  usePrefs.getState().set({ panelMaximized: next });
 }
 
 export function selectTab(sessionId: string, tab: PanelTab) {

@@ -244,6 +244,7 @@ export function Dialog(props: {
         aria-modal="true"
         aria-label={props.title}
       >
+        <span className={styles.sheetHandle} aria-hidden="true" />
         <div className={styles.dlgHead}>
           <div className={styles.dlgTitle}>{props.title}</div>
           <button type="button" className={styles.dlgClose} aria-label="关闭" onClick={onClose}>
