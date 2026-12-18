@@ -1,13 +1,12 @@
-// 消息流：时间分隔、用户消息、助手回答、注记与错误；没有消息时显示空会话页。
+// 消息流：时间分隔、用户消息、助手回答、注记与错误；没有消息时显示极简空白会话页。
 
-import { memo, useCallback, useState, type RefObject } from "react";
+import { memo, useCallback, useMemo, useState, type RefObject } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button } from "../../components/controls";
 import { errorLine } from "../../state/errors";
 import { dayLabel, modelLabel, tailPath, VENDOR_NAME } from "../../state/format";
 import { useModels } from "../../state/selectors";
 import type { Entry, ModelInfo, ProviderKind, Session, SwitchNoteMeta } from "../../state/types";
-import { fillComposer } from "../../state/ui";
 import { useNow } from "../hooks";
 import { UserMessage } from "./UserMessage";
 import { TurnView } from "./TurnView";
@@ -15,12 +14,6 @@ import type { ChatWindowRange } from "./chatWindow";
 import styles from "./Flow.module.css";
 
 const DIVIDER_GAP = 30 * 60_000;
-const SUGGESTIONS = [
-  "梳理项目目录结构与模块职责",
-  "运行测试并定位失败用例",
-  "检查最近改动的回归风险",
-  "为核心模块补充单元测试",
-];
 
 export const Flow = memo(function Flow(props: {
   session: Session;
@@ -51,6 +44,18 @@ export const Flow = memo(function Flow(props: {
       return next;
     });
   }, []);
+  const prevTurnMeta = useMemo(() => {
+    const map = new Map<string, { model: string | null; provider: ProviderKind | null }>();
+    let lastModel: string | null = null;
+    let lastProvider: ProviderKind | null = null;
+    for (const entry of entries) {
+      if (entry.kind !== "turn") continue;
+      map.set(entry.key, { model: lastModel, provider: lastProvider });
+      if (entry.model) lastModel = entry.model;
+      if (entry.provider) lastProvider = entry.provider;
+    }
+    return map;
+  }, [entries]);
   const isChild = Boolean(session.parent_id);
   if (entries.length === 0) {
     if (props.loaded) return <EmptyChat session={session} models={models} />;
@@ -96,6 +101,7 @@ export const Flow = memo(function Flow(props: {
         const divider = !prev || entry.ts - prev.ts >= DIVIDER_GAP;
         const isMatch = Boolean(props.matchedKeys?.has(entry.key));
         const isActiveMatch = props.activeMatchKey === entry.key;
+        const prevTurn = entry.kind === "turn" ? prevTurnMeta.get(entry.key) : undefined;
         return (
           <div
             key={entry.key}
@@ -111,6 +117,8 @@ export const Flow = memo(function Flow(props: {
             <EntryView
               sessionId={session.id}
               sessionProvider={session.provider}
+              prevModel={prevTurn?.model ?? null}
+              prevProvider={prevTurn?.provider ?? null}
               isChild={isChild}
               entry={entry}
               isLast={i === last}
@@ -132,6 +140,8 @@ export const Flow = memo(function Flow(props: {
 const EntryView = memo(function EntryView(props: {
   sessionId: string;
   sessionProvider: ProviderKind;
+  prevModel: string | null;
+  prevProvider: ProviderKind | null;
   isChild: boolean;
   entry: Entry;
   isLast: boolean;
@@ -157,6 +167,8 @@ const EntryView = memo(function EntryView(props: {
         <TurnView
           sessionId={props.sessionId}
           sessionProvider={props.sessionProvider}
+          prevModel={props.prevModel}
+          prevProvider={props.prevProvider}
           isChild={props.isChild}
           turn={entry}
           isLast={props.isLast}
@@ -185,34 +197,30 @@ function NoteRow(props: { text: string; switched?: SwitchNoteMeta }) {
 
 function EmptyChat(props: { session: Session; models: ModelInfo[] }) {
   const { session } = props;
+  const modelText = modelLabel(
+    props.models,
+    session.model,
+    session.effort,
+    session.fast,
+    session.thinking,
+    session.context_tier,
+  );
   return (
     <div className={styles.empty}>
       <VendorMark kind={session.provider} size="hero" />
       <h2>{VENDOR_NAME[session.provider]}</h2>
       <div className={styles.emptyMeta}>
-        {session.cwd ? (
-          <span title={session.cwd}>{tailPath(session.cwd)}</span>
-        ) : (
-          <span>无项目</span>
-        )}
-        <span>
-          {modelLabel(
-            props.models,
-            session.model,
-            session.effort,
-            session.fast,
-            session.thinking,
-            session.context_tier,
-          )}
+        <span title={session.cwd ?? undefined}>
+          {session.cwd ? tailPath(session.cwd) : "无项目"}
+        </span>
+        <span aria-hidden="true" className={styles.metaDot}>
+          ·
+        </span>
+        <span>{modelText}</span>
+        <span aria-hidden="true" className={styles.metaDot}>
+          ·
         </span>
         <span>{session.permission === "ask" ? "需审批" : "全自动"}</span>
-      </div>
-      <div className={styles.sugg}>
-        {SUGGESTIONS.map((text) => (
-          <button key={text} type="button" onClick={() => fillComposer(session.id, text)}>
-            {text}
-          </button>
-        ))}
       </div>
     </div>
   );

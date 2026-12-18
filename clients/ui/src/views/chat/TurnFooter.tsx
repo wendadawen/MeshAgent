@@ -1,46 +1,26 @@
-// 回合页脚：Mac 与手机端严格单行极简呈现耗时、速率与复制，点击展开清爽性能详情。
+// 回合页脚：极简降噪呈现复制与耗时，历史回合桌面端悬停显现，性能详情与跨模型切换按需呈现。
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { send } from "../../state/actions";
 import { errorLine, errorText } from "../../state/errors";
-import {
-  compactDuration,
-  describeModel,
-  formatTokRate,
-  fullTime,
-  relAgo,
-  tick,
-} from "../../state/format";
+import { compactDuration, describeModel, fullTime, relAgo, tick } from "../../state/format";
 import { useModels } from "../../state/selectors";
 import { isInteractive } from "../../state/reconnectGrace";
 import { useMesh } from "../../state/store";
-import {
-  assistantReplyText,
-  calcFinishedTokRate,
-  calcLiveTokRate,
-} from "../../state/timelineHelpers";
-import { calcTurnTiming, formatTtft } from "../../state/timing";
+import { assistantReplyText } from "../../state/timelineHelpers";
 import type { ProviderKind, TurnEntry } from "../../state/types";
 import { copyText } from "../../state/ui";
 import { useNow } from "../hooks";
 import styles from "./Flow.module.css";
 import { TurnTiming, TurnTimingTrigger } from "./TurnTiming";
 
-function liveTokRate(turn: TurnEntry, now: number): string | null {
-  const rate = calcLiveTokRate(turn, now);
-  return rate !== null ? formatTokRate(rate, true) : null;
-}
-
-function finishedTokRate(turn: TurnEntry): string | null {
-  const result = calcFinishedTokRate(turn);
-  return result ? formatTokRate(result.rate, result.estimated) : null;
-}
-
 export const TurnFooter = memo(function TurnFooter(props: {
   sessionId: string;
   sessionProvider?: ProviderKind;
+  prevModel?: string | null;
+  prevProvider?: ProviderKind | null;
   turn: TurnEntry;
   isLast: boolean;
   active?: boolean;
@@ -84,6 +64,12 @@ export const TurnFooter = memo(function TurnFooter(props: {
     () => (turn.model ? describeModel(models, turn.model) : null),
     [models, turn.model],
   );
+  // 仅在跨模型或跨厂商切换的回合标注模型名，避免每轮重复刷屏。
+  const modelChanged = Boolean(
+    turn.model &&
+    ((props.prevModel && props.prevModel !== turn.model) ||
+      (props.prevProvider && turn.provider && props.prevProvider !== turn.provider)),
+  );
   const hasCopyText = useMemo(
     () =>
       !live &&
@@ -97,7 +83,6 @@ export const TurnFooter = memo(function TurnFooter(props: {
       .join("\n\n");
     if (text) copyText(text);
   }, [turn.parts]);
-  const finRate = useMemo(() => (live ? null : finishedTokRate(turn)), [live, turn]);
 
   if (live) {
     const waiting = turn.parts.find(
@@ -124,17 +109,12 @@ export const TurnFooter = memo(function TurnFooter(props: {
           : ms,
       0,
     );
-    const liveRate = liveTokRate(turn, now);
-    const liveTtft = calcTurnTiming(turn).ttft;
-    const liveTtftText = liveTtft.value !== null ? `TTFT ${formatTtft(liveTtft)}` : null;
     return (
       <div className={styles.footWrap}>
         <div className={`${styles.foot} ${styles.footLive}`}>
           <span className={styles.footLiveText}>
             <Icon name="spin" size={12} spin className={styles.run} />
             {tick(now - turn.ts - waited)}
-            {liveTtftText ? ` · ${liveTtftText}` : ""}
-            {liveRate ? ` · ${liveRate}` : ""}
           </span>
         </div>
       </div>
@@ -145,32 +125,33 @@ export const TurnFooter = memo(function TurnFooter(props: {
   const fin = turn.finishedAt;
   const ago = relAgo(fin, now);
   const dur = compactDuration(turn.durationMs);
+  const quiet = !props.isLast && turn.state === "done";
   const copy = hasCopyText ? (
-    <IconButton
-      size="sm"
-      className={`${styles.footCopy} ${styles.x}`}
-      title="复制回答"
-      onClick={onCopyReply}
-    >
+    <IconButton size="sm" className={styles.footCopy} title="复制回答" onClick={onCopyReply}>
       <Icon name="copy" size={13} />
     </IconButton>
   ) : null;
 
   const renderSummaryFooter = (summaryText: string) => (
     <div className={styles.footWrap}>
-      <div className={styles.foot}>
+      <div
+        className={
+          quiet ? `${styles.foot} ${styles.footQuiet}` : `${styles.foot} ${styles.footLatest}`
+        }
+        data-open={detailOpen ? "true" : undefined}
+      >
+        {copy}
         <TurnTimingTrigger
           summary={summaryText}
           open={detailOpen}
           title={fullTime(fin)}
           onToggle={() => setDetailOpen((v) => !v)}
         />
-        {modelText ? (
+        {modelChanged && modelText ? (
           <span className={styles.footModel} title={modelText}>
             {modelText}
           </span>
         ) : null}
-        {copy}
       </div>
       {detailOpen ? <TurnTiming turn={turn} modelLabel={modelText} /> : null}
     </div>
@@ -239,12 +220,12 @@ export const TurnFooter = memo(function TurnFooter(props: {
         {disconnected && turn.error?.detail ? (
           <details className={styles.errorDetail}>
             <summary>连接详情</summary>
-            <div>{turn.error.detail}</div>
+            <div className={styles.errorDetailBody}>{turn.error.detail}</div>
           </details>
         ) : null}
       </div>
     );
   }
 
-  return renderSummaryFooter(finRate ? `${ago} · ${dur} · ${finRate}` : `${ago} · ${dur}`);
+  return renderSummaryFooter(`${ago} · ${dur}`);
 });

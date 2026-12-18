@@ -1,38 +1,45 @@
+/* Markdown 富文本排版：Editorial 无框横线表格、8+ 色语法高亮与柔和流式光标。 */
+
 .md {
   min-width: 0;
+  color: var(--color-text-prose);
   overflow-wrap: anywhere;
 }
 
 .md > * + * {
-  margin-top: 0.75em;
+  margin-top: 0.78em;
 }
 
 .md h1 {
   font-size: var(--fs-xl);
-  font-weight: 650;
+  font-weight: 600;
   line-height: 1.35;
-  letter-spacing: -0.02em;
+  letter-spacing: var(--ls-display);
+  color: var(--color-text);
 }
 
 .md h2 {
   font-size: var(--fs-lg);
-  font-weight: 620;
+  font-weight: 600;
   line-height: 1.4;
+  letter-spacing: var(--ls-tight);
+  color: var(--color-text);
 }
 
 .md h3,
 .md h4 {
   font-size: var(--fs-body);
-  font-weight: 620;
+  font-weight: 600;
+  color: var(--color-text);
 }
 
 .md > h2 {
-  margin-top: 1.3em;
+  margin-top: 1.35em;
 }
 
 .md > h3,
 .md > h4 {
-  margin-top: 1.1em;
+  margin-top: 1.15em;
 }
 
 .md > :first-child {
@@ -57,12 +64,14 @@
 }
 
 .md strong {
-  font-weight: 620;
+  font-weight: 600;
+  color: var(--color-text);
 }
 
 .md a {
   color: var(--color-accent);
   text-decoration: none;
+  text-underline-offset: 2px;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -72,23 +81,26 @@
 }
 
 .md blockquote {
-  padding: 1px 0 1px 14px;
-  border-left: 2px solid var(--color-line-strong);
+  padding: 2px 0 2px 14px;
+  border-left: 2px solid color-mix(in srgb, currentColor 28%, transparent);
   color: var(--color-text-2);
 }
 
 .md :not(pre) > code {
-  padding: 1.5px 5px;
-  border-radius: 5px;
-  background: var(--color-surface-sub);
+  padding: 1px 5px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--color-text) 6%, transparent);
   font-size: 0.88em;
-  word-break: break-all;
+  overflow-wrap: anywhere;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 
 .codeLink {
   display: inline;
   padding: 0;
-  color: var(--color-accent);
+  color: inherit;
   font: inherit;
   text-align: left;
   vertical-align: baseline;
@@ -96,27 +108,35 @@
 }
 
 .codeLink > code {
-  padding: 1.5px 5px;
-  border-radius: 5px;
-  background: var(--color-accent-soft);
-  color: var(--color-accent);
+  padding: 1px 5px;
+  border: 0;
+  border-bottom: 1px dotted var(--color-line-strong);
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--color-text) 5%, transparent);
+  color: var(--color-text);
   font-size: 0.88em;
-  word-break: break-all;
-  transition: background 0.12s var(--ease);
+  overflow-wrap: anywhere;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  transition:
+    background 0.14s var(--ease),
+    color 0.14s var(--ease),
+    border-color 0.14s var(--ease);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .codeLink:hover > code {
-    text-decoration: underline;
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+    border-bottom-color: var(--color-accent);
   }
 }
 
+/* Editorial 无框表格：去外框、去竖线、去灰表头，首尾列与正文左右齐平。 */
 .tableWrap {
   max-width: 100%;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
-  border: 1px solid var(--color-line);
-  border-radius: var(--radius-md);
 }
 
 /* 重置正文根节点继承的断词规则，保证宽表格按真实内容列宽撑开并触发横向滚动，绝不压成单字竖排。 */
@@ -129,8 +149,7 @@
 
 .md th,
 .md td {
-  padding: 6px 12px;
-  border-right: 1px solid var(--color-line);
+  padding: var(--space-3) var(--space-5) var(--space-3) 0;
   border-bottom: 1px solid var(--color-line);
   text-align: left;
   vertical-align: top;
@@ -140,7 +159,7 @@
 
 .md th:last-child,
 .md td:last-child {
-  border-right: 0;
+  padding-right: 0;
 }
 
 .md tr:last-child td {
@@ -148,8 +167,10 @@
 }
 
 .md th {
-  background: var(--color-surface-sub);
+  border-bottom-color: var(--color-line-strong);
+  background: transparent;
   font-weight: 600;
+  color: var(--color-text);
   white-space: nowrap;
 }
 
@@ -170,7 +191,7 @@
 }
 
 .md details {
-  padding: 8px 12px;
+  padding: var(--space-3) var(--space-4);
   border: 1px solid var(--color-line);
   border-radius: var(--radius-md);
   background: var(--color-surface-sub);
@@ -183,15 +204,15 @@
 }
 
 .md details[open] > summary {
-  margin-bottom: 8px;
-  padding-bottom: 6px;
+  margin-bottom: var(--space-3);
+  padding-bottom: var(--space-2);
   border-bottom: 1px solid var(--color-line);
 }
 
 .md :global(.katex-display) {
   max-width: 100%;
   margin: 0.6em 0;
-  padding: 4px 0;
+  padding: var(--space-1) 0;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
 }
@@ -213,8 +234,8 @@
 .cbHead {
   display: flex;
   align-items: center;
-  height: 32px;
-  padding: 0 6px 0 12px;
+  min-height: 30px;
+  padding: var(--space-1) var(--space-2) 0 var(--space-4);
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   color: var(--color-text-3);
@@ -226,32 +247,65 @@
   white-space: nowrap;
 }
 
-.cbCopy {
+.cbActions {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 2px;
+  flex: none;
+  margin-left: auto;
+}
+
+.cbAct {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
   flex: none;
   height: 24px;
-  margin-left: auto;
-  padding: 0 8px;
+  padding: 0 var(--space-2);
   border-radius: var(--radius-sm);
   font-size: var(--fs-2xs);
   color: var(--color-text-3);
+  transition:
+    background 0.14s var(--ease),
+    color 0.14s var(--ease);
+}
+
+.cbActOn {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.cbAct:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--color-accent-ring);
+}
+
+.cbIco {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .cbCopy:hover {
+  .cbAct:hover {
     background: var(--color-hover);
     color: var(--color-text);
+  }
+
+  .cbActOn:hover {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
   }
 }
 
 .cbDone {
-  color: var(--color-ok);
+  color: var(--color-ok-fg);
 }
 
 .pre {
-  padding: 2px 14px 13px;
+  padding: var(--space-1) var(--space-4) var(--space-4);
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
   font-size: var(--fs-code);
@@ -261,41 +315,116 @@
   color: var(--color-text);
 }
 
+.preWrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* 8+ 语法色阶：严格复用 tokens.css 中的 --syn-* 与语义前景色令牌。 */
 .pre :global(.hljs-keyword),
-.pre :global(.hljs-built_in),
-.pre :global(.hljs-literal),
-.pre :global(.hljs-type),
-.pre :global(.hljs-number) {
-  color: var(--vendor-agy);
+.pre :global(.hljs-selector-tag),
+.pre :global(.hljs-meta .hljs-keyword) {
+  color: var(--syn-keyword);
 }
 
 .pre :global(.hljs-string),
 .pre :global(.hljs-regexp),
-.pre :global(.hljs-addition) {
-  color: var(--vendor-codex);
+.pre :global(.hljs-template-tag) {
+  color: var(--syn-string);
+}
+
+.pre :global(.hljs-title),
+.pre :global(.hljs-title.function_),
+.pre :global(.hljs-section) {
+  color: var(--syn-fn);
+}
+
+.pre :global(.hljs-number),
+.pre :global(.hljs-literal),
+.pre :global(.hljs-symbol),
+.pre :global(.hljs-bullet) {
+  color: var(--syn-num);
+}
+
+.pre :global(.hljs-type),
+.pre :global(.hljs-built_in),
+.pre :global(.hljs-class .hljs-title),
+.pre :global(.hljs-title.class_),
+.pre :global(.hljs-selector-class),
+.pre :global(.hljs-tag) {
+  color: var(--syn-type);
+}
+
+.pre :global(.hljs-attr),
+.pre :global(.hljs-attribute),
+.pre :global(.hljs-property),
+.pre :global(.hljs-name) {
+  color: var(--color-warn-fg);
 }
 
 .pre :global(.hljs-comment),
 .pre :global(.hljs-quote),
 .pre :global(.hljs-meta) {
-  color: var(--color-text-3);
+  color: var(--syn-comment);
+}
+
+.pre :global(.hljs-operator),
+.pre :global(.hljs-punctuation) {
+  color: var(--color-text-2);
+}
+
+.pre :global(.hljs-addition) {
+  color: var(--color-ok-fg);
 }
 
 .pre :global(.hljs-deletion) {
-  color: var(--color-err);
+  color: var(--color-err-fg);
+}
+
+/* 流式新块柔和浮现与极细 2px 呼吸竖线光标，移除刺眼 7px 蓝方块。 */
+.streaming > * {
+  transition: opacity 280ms var(--ease);
+}
+
+@starting-style {
+  .streaming > * {
+    opacity: 0;
+  }
 }
 
 .streaming > :last-child::after {
   content: "";
   display: inline-block;
-  width: 7px;
-  height: 1.05em;
+  width: 2px;
+  height: 1em;
   margin-left: 3px;
   vertical-align: -2px;
-  border-radius: 1.5px;
-  background: var(--color-accent);
+  border-radius: 1px;
+  background: var(--color-text-3);
+  animation: md-caret 1s ease-in-out infinite;
 }
 
 .streaming > div:last-child::after {
   display: none;
+}
+
+@keyframes md-caret {
+  0%,
+  100% {
+    opacity: 0.75;
+  }
+  50% {
+    opacity: 0.2;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .streaming > * {
+    transition: none;
+  }
+
+  .streaming > :last-child::after {
+    animation: none;
+    opacity: 0.55;
+  }
 }

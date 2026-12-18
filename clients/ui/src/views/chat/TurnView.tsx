@@ -1,6 +1,6 @@
-// 助手回答：按发生顺序渲染思考、正文、工具、审批与提问，末尾是回合页脚。
+// 助手回答：按发生顺序渲染思考、正文、工具、审批与提问，末尾是极简回合页脚。
 
-import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApprovalCard, QuestionCard } from "../../components/DecisionCards";
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
@@ -20,6 +20,18 @@ import styles from "./Flow.module.css";
 type RenderBlock =
   | { kind: "part"; part: Part; isTail: boolean }
   | { kind: "tool_group"; key: string; items: ToolPart[]; isTail: boolean };
+
+type FadeState = "none" | "top" | "bottom" | "both";
+
+function computeFade(el: HTMLElement): FadeState {
+  const overflow = el.scrollHeight > el.clientHeight + 2;
+  if (!overflow) return "none";
+  const atTop = el.scrollTop <= 2;
+  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
+  if (atTop && !atBottom) return "bottom";
+  if (!atTop && atBottom) return "top";
+  return atTop && atBottom ? "none" : "both";
+}
 
 /** 将相邻且数量 ≥ 2 的连续工具调用聚合成一组，保留与思考/正文/审批的精确交错顺序。 */
 function groupParts(parts: Part[]): RenderBlock[] {
@@ -88,6 +100,8 @@ export const TurnView = memo(function TurnView(props: {
   searching?: boolean;
   isChild?: boolean;
   sessionProvider?: ProviderKind;
+  prevModel?: string | null;
+  prevProvider?: ProviderKind | null;
   active?: boolean;
 }) {
   const { turn } = props;
@@ -100,6 +114,9 @@ export const TurnView = memo(function TurnView(props: {
   const isChild = props.isChild ?? storeIsChild;
   const live = turn.state === "live";
   const [expanded, setExpanded] = useState(false);
+  const stepsScrollRef = useRef<HTMLDivElement>(null);
+  const [stepsFade, setStepsFade] = useState<FadeState>("none");
+
   // 只折叠已有正式答复的成功轮次，保留失败现场，不能把待处理卡片藏进过程里。
   const tail = turn.parts.at(-1);
   const answered =
@@ -110,39 +127,60 @@ export const TurnView = memo(function TurnView(props: {
     answered &&
     turn.parts.some((part) => part !== tail && part.kind !== "steer") &&
     !turn.parts.some(pending);
-  const showSteps = !foldable || expanded || props.searching;
+  const showSteps = !foldable || expanded || Boolean(props.searching);
   const tools = useMemo(
     () => (foldable ? turn.parts.filter((p): p is ToolPart => p.kind === "tool") : []),
     [foldable, turn.parts],
   );
   const summary = useMemo(() => (tools.length ? toolSummary(tools) : null), [tools]);
-  // 已按整轮展开时直接还原每个工具，不再要求用户点第二层分组；复用未变更工具组引用保住 ToolGroup memo。
+
+  const stepParts = useMemo(
+    () =>
+      foldable && showSteps
+        ? turn.parts.filter((part) => part !== tail && part.kind !== "steer")
+        : [],
+    [foldable, showSteps, turn.parts, tail],
+  );
+  const visibleParts = useMemo(
+    () =>
+      foldable ? turn.parts.filter((part) => part === tail || part.kind === "steer") : turn.parts,
+    [foldable, turn.parts, tail],
+  );
+
+  // 复用未变更工具组引用保住 ToolGroup memo。
   const prevBlocksRef = useRef<RenderBlock[]>([]);
   const blocks = useMemo<RenderBlock[]>(() => {
     const next: RenderBlock[] = foldable
-      ? (showSteps
-          ? turn.parts
-          : turn.parts.filter((part) => part === tail || part.kind === "steer")
-        ).map((part) => ({
+      ? visibleParts.map((part) => ({
           kind: "part",
           part,
           isTail: part === tail,
         }))
-      : groupParts(turn.parts);
+      : groupParts(visibleParts);
     const stabilized = reuseUnchangedToolGroups(prevBlocksRef.current, next);
     prevBlocksRef.current = stabilized;
     return stabilized;
-  }, [foldable, showSteps, turn.parts, tail]);
+  }, [foldable, visibleParts, tail]);
+
+  useLayoutEffect(() => {
+    const el = stepsScrollRef.current;
+    if (!expanded || !el) {
+      setStepsFade("none");
+      return;
+    }
+    setStepsFade(computeFade(el));
+  }, [expanded, stepParts.length]);
+
+  const onStepsScroll = useCallback(() => {
+    if (stepsScrollRef.current) setStepsFade(computeFade(stepsScrollRef.current));
+  }, []);
+
   return (
     <article className={styles.turn} data-turn-id={turn.turnId || undefined}>
       {turn.parts.length === 0 && live ? (
         <div className={styles.waiting}>
-          <span className={styles.dots}>
-            <i />
-            <i />
-            <i />
-          </span>
-          等待回复…
+          <Icon name="spark" size={14} className={styles.thinkSpin} />
+          <span className={styles.shimmer}>等待回复…</span>
         </div>
       ) : null}
       {foldable && !props.searching ? (
@@ -155,12 +193,26 @@ export const TurnView = memo(function TurnView(props: {
             .join(" · ")}
           onClick={() => setExpanded((v) => !v)}
         >
-          <Icon name={expanded ? "chevD" : "chevR"} size={14} />
+          <Icon name={expanded ? "chevD" : "chevR"} size={13} />
           <span>{expanded ? "收起执行过程" : (summary?.title ?? "查看执行过程")}</span>
           {summary && !expanded ? (
             <span className={styles.stepsMeta}>{summary.breakdown}</span>
           ) : null}
         </button>
+      ) : null}
+      {foldable && showSteps && stepParts.length > 0 ? (
+        <div
+          ref={stepsScrollRef}
+          className={props.searching ? styles.stepsBodySearch : styles.stepsBody}
+          data-fade={props.searching ? "none" : stepsFade}
+          onScroll={props.searching ? undefined : onStepsScroll}
+        >
+          {stepParts.map((part) => (
+            <div key={part.id} className={styles.stepItem}>
+              <PartView sessionId={props.sessionId} isChild={isChild} part={part} live={false} />
+            </div>
+          ))}
+        </div>
       ) : null}
       {blocks.map((block) =>
         block.kind === "tool_group" ? (
@@ -189,6 +241,8 @@ export const TurnView = memo(function TurnView(props: {
       <TurnFooter
         sessionId={props.sessionId}
         sessionProvider={props.sessionProvider}
+        prevModel={props.prevModel}
+        prevProvider={props.prevProvider}
         turn={turn}
         isLast={props.isLast}
         active={props.active}
@@ -293,7 +347,7 @@ const LiveMarkdown = memo(function LiveMarkdown(props: {
   );
 });
 
-const LIVE_THINK_WINDOW_CHARS = 4000;
+const LIVE_THINK_WINDOW_CHARS = 1800;
 
 function tailWindow(text: string): string {
   if (text.length <= LIVE_THINK_WINDOW_CHARS) return text;
@@ -307,34 +361,45 @@ function tailWindow(text: string): string {
 const Thinking = memo(function Thinking(props: { text: string; live: boolean }) {
   const [open, setOpen] = useState(false);
   const shown = useSmoothText(props.text, props.live);
-  const charCount = useMemo(
-    () => (props.live ? 0 : props.text.replace(/\s/g, "").length),
-    [props.live, props.text],
-  );
   const liveTail = useMemo(() => (props.live ? tailWindow(shown) : ""), [props.live, shown]);
 
   if (props.live) {
     return (
       <div>
         <div className={styles.thinkHead}>
-          <Icon name="spark" size={14} className={styles.thinkSpin} />
+          <Icon name="spark" size={13} className={styles.thinkSpin} />
           <span className={styles.shimmer}>思考中…</span>
         </div>
-        <div className={styles.thinkLiveWrap}>
-          <div className={`${styles.thinkBody} ${styles.thinkLive}`}>
-            <div>{liveTail}</div>
+        {liveTail ? (
+          <div className={styles.thinkLiveWrap}>
+            <div className={`${styles.thinkBody} ${styles.thinkLive}`}>
+              <div className={styles.thinkMd}>
+                <Markdown text={liveTail} onCopy={writeClipboard} />
+              </div>
+            </div>
           </div>
-        </div>
+        ) : null}
       </div>
     );
   }
   return (
     <div className={open ? styles.thinkOpen : undefined}>
-      <button type="button" className={styles.thinkHead} onClick={() => setOpen((v) => !v)}>
+      <button
+        type="button"
+        className={styles.thinkHead}
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
         <Icon name="chevR" size={12} className={styles.chev} />
-        思考过程 · 约 {charCount} 字
+        思考过程
       </button>
-      {open ? <div className={styles.thinkBody}>{props.text}</div> : null}
+      {open ? (
+        <div className={styles.thinkBody}>
+          <div className={styles.thinkMd}>
+            <Markdown text={props.text} onCopy={writeClipboard} />
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 });

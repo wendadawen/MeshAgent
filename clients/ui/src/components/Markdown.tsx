@@ -18,37 +18,25 @@ import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
-import { Icon } from "./Icon";
 import {
   createStreamingBlockCache,
   hasCrossBlockDefinitions,
   splitStreamingBlocks,
   updateStreamingBlocks,
 } from "./markdownBlocks";
-import { MermaidBlock, useCopyFeedback } from "./MermaidBlock";
+import {
+  CodeBlock,
+  InPreCtx,
+  MarkdownCtx,
+  type HastNode,
+  type MarkdownRuntime,
+} from "./MarkdownCodeBlock";
 import { remarkCjkEmphasis } from "./remarkCjkEmphasis";
 import { normalizeMathDelimiters, remarkSafeMath } from "./remarkSafeMath";
 import styles from "./Markdown.module.css";
 
 export { splitStreamingBlocks };
 
-interface HastNode {
-  type: string;
-  value?: string;
-  tagName?: string;
-  properties?: { className?: unknown; href?: unknown };
-  children?: HastNode[];
-}
-
-interface MarkdownRuntime {
-  streaming: boolean;
-  onOpenLink?: (url: string) => void;
-  onResolveImage?: (src: string) => Promise<string | null>;
-  onCopy?: (text: string) => Promise<boolean>;
-}
-
-const MarkdownCtx = createContext<MarkdownRuntime>({ streaming: false });
-const InPreCtx = createContext(false);
 const InLinkCtx = createContext(false);
 
 // 完整路径（含 `/`）或附带显式行号时允许的工作区文件扩展名。
@@ -118,52 +106,6 @@ export function looksLikeWorkspaceFileRef(raw: string): boolean {
   if (!hasValidFileStem(base)) return false;
   if (hasLineSuffix) return PATH_FILE_EXT_RE.test(base);
   return BARE_SAFE_EXT_RE.test(base) || BARE_COMPOUND_EXT_RE.test(base);
-}
-
-function textOf(node: HastNode | undefined): string {
-  if (!node) return "";
-  if (node.type === "text") return node.value ?? "";
-  return (node.children ?? []).map(textOf).join("");
-}
-
-function langOf(node: HastNode | undefined): string {
-  const code = node?.children?.find((c) => c.tagName === "code");
-  const classes = Array.isArray(code?.properties?.className) ? code.properties.className : [];
-  const lang = classes.find((c): c is string => typeof c === "string" && c.startsWith("language-"));
-  return lang ? lang.slice("language-".length) : "text";
-}
-
-function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
-  const { streaming, onCopy } = useContext(MarkdownCtx);
-  const { copied, copy } = useCopyFeedback(onCopy);
-
-  const lang = langOf(props.node);
-
-  if (lang.toLowerCase() === "mermaid") {
-    const raw = textOf(props.node).replace(/\n$/, "");
-    return <MermaidBlock code={raw} streaming={streaming} onCopy={onCopy} />;
-  }
-
-  // 仅在点击复制时遍历 AST 提取代码原文，避免每次渲染重复遍历高亮节点。
-  const onClickCopy = () => copy(textOf(props.node).replace(/\n$/, ""));
-  return (
-    <div className={styles.cb}>
-      <div className={styles.cbHead}>
-        <span className={styles.cbLang}>{lang}</span>
-        <button
-          type="button"
-          className={copied ? `${styles.cbCopy} ${styles.cbDone}` : styles.cbCopy}
-          onClick={onClickCopy}
-        >
-          <Icon name={copied ? "check" : "copy"} size={13} />
-          {copied ? "已复制" : "复制"}
-        </button>
-      </div>
-      <pre className={styles.pre}>
-        <InPreCtx.Provider value={true}>{props.children}</InPreCtx.Provider>
-      </pre>
-    </div>
-  );
 }
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/g;

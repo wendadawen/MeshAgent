@@ -181,7 +181,7 @@ describe("核心页面与状态机运行时防回归", () => {
         />,
       );
       expect(screen.getByText("新建会话")).toBeTruthy();
-      expect(screen.getByText("Claude 4")).toBeTruthy();
+      expect(screen.getByRole("button", { name: /Claude 4/ })).toBeTruthy();
     } finally {
       stop();
     }
@@ -446,11 +446,12 @@ describe("核心页面与状态机运行时防回归", () => {
           }}
         />,
       );
-      expect(container.textContent).toContain("410 tok/s");
+      expect(container.textContent).not.toContain("tok/s");
       expect(container.textContent).not.toContain("输入（含");
       const trigger = container.querySelector('button[aria-label^="性能详情"]');
       expect(trigger).not.toBeNull();
       if (trigger) fireEvent.click(trigger);
+      expect(container.textContent).toContain("410 tok/s");
       expect(container.textContent).toContain("16.2k");
       expect(container.textContent).toContain("820");
       expect(container.textContent).toContain("读 12.8k · 写 900");
@@ -502,6 +503,8 @@ describe("核心页面与状态机运行时防回归", () => {
       const { container } = render(<TurnView sessionId="s1" turn={turn} isLast />);
       expect(container.textContent).toContain("已执行 2 项操作");
       expect(container.textContent).toContain("读取 ×1 · 终端 ×1");
+      expect(container.textContent).not.toContain("29 tok/s");
+      fireEvent.click(screen.getByRole("button", { name: /性能详情/ }));
       expect(container.textContent).toContain("29 tok/s");
       // 默认折叠，点击展开全部工具
       expect(container.textContent).not.toContain("a.ts");

@@ -205,7 +205,9 @@ describe("turn timing", () => {
     ]);
     expect(calcTurnTiming(singleStep).ttft).toMatchObject({ value: 1000, estimated: false });
     const { container } = render(<TurnFooter sessionId="s1" turn={singleStep} isLast />);
-    expect(container.textContent).toContain("100 tok/s");
+    expect(container.textContent).not.toContain("100 tok/s");
+    fireEvent.click(screen.getByRole("button", { name: /性能详情/ }));
+    expect(screen.getByRole("region", { name: "本轮性能详情" }).textContent).toContain("100 tok/s");
 
     // 原生逐次推理完整含 stream_ms 时，整轮 TPS 直接汇总各步纯解码耗时（剔除所有步 prefill 与工具）
     cleanup();
@@ -243,7 +245,9 @@ describe("turn timing", () => {
       ),
     ]);
     const multiView = render(<TurnFooter sessionId="s1" turn={claudeMulti} isLast />);
-    expect(multiView.container.textContent).toContain("50 tok/s");
+    expect(multiView.container.textContent).not.toContain("50 tok/s");
+    fireEvent.click(screen.getByRole("button", { name: /性能详情/ }));
+    expect(screen.getByRole("region", { name: "本轮性能详情" }).textContent).toContain("50 tok/s");
   });
 
   it("处理空输出、控制前缀与单块缓冲", () => {
@@ -327,7 +331,8 @@ describe("turn timing", () => {
         isLast
       />,
     );
-    expect(container.textContent).toContain("TTFT 450ms");
+    expect(container.textContent).not.toContain("TTFT");
+    expect(container.textContent).toMatch(/\d+:\d{2}/);
   });
 
   it("累计 TurnUsage 时只汇总令牌、不拼接逐次推理明细", () => {
@@ -440,12 +445,13 @@ describe("turn timing", () => {
     render(<TurnFooter sessionId="s1" turn={turn} isLast />);
     const btn = screen.getByRole("button", { name: /性能详情/ });
     expect(btn.textContent).toContain("1s");
-    // 第 4 步缺 stream_ms 时退回整轮口径：duration_ms(1200) - ttft(500) = 700ms，300 / 0.7s ≈ 429 tok/s
-    expect(btn.textContent).toContain("429 tok/s");
+    // 折叠页脚保持极简，不常驻 tok/s 噪点；展开详情后核对第 4 步缺 stream_ms 的整轮口径。
+    expect(btn.textContent).not.toContain("tok/s");
     expect(screen.queryByRole("table", { name: "逐次推理明细" })).toBeNull();
 
     fireEvent.click(btn);
     const region = screen.getByRole("region", { name: "本轮性能详情" });
+    expect(region.textContent).toContain("429 tok/s");
     const table = screen.getByRole("table", { name: "逐次推理明细" });
     const rows = within(table).getAllByRole("row").slice(1);
     expect(rows).toHaveLength(4);
@@ -495,9 +501,11 @@ describe("turn timing", () => {
     ]);
     render(<TurnFooter sessionId="s1" turn={singleNative} isLast />);
     const singleBtn = screen.getByRole("button", { name: /性能详情/ });
-    expect(singleBtn.textContent).toContain("42 tok/s");
-    expect(singleBtn.textContent).not.toContain("~42 tok/s");
+    expect(singleBtn.textContent).not.toContain("tok/s");
     fireEvent.click(singleBtn);
+    const singleRegion = screen.getByRole("region", { name: "本轮性能详情" });
+    expect(singleRegion.textContent).toContain("42 tok/s");
+    expect(singleRegion.textContent).not.toContain("~42 tok/s");
     const singleTable = screen.getByRole("table", { name: "逐次推理明细" });
     expect(singleTable.textContent).toContain("42 tok/s");
     expect(singleTable.textContent).not.toContain("~42 tok/s");

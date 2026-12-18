@@ -1,7 +1,15 @@
-// 工具调用卡：折叠时一行（状态、类别、命令、耗时），展开为终端风格的命令与输出。
+// 工具调用行与分组：无框轻行 + 左侧 1.5px 导轨线 + 限高渐隐滚动组，展开为简洁终端输出。
 
-import { memo, useMemo, useState, type ReactNode } from "react";
-import { Icon } from "./Icon";
+import {
+  memo,
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { Icon, type IconName } from "./Icon";
 import styles from "./ToolCard.module.css";
 
 const PREVIEW_CHARS = 2000;
@@ -23,19 +31,30 @@ function clipHeadSummary(text: string): string {
   return `${flat.slice(0, HEAD_SUMMARY_CHARS)}…`;
 }
 
-/** 各家驱动的工具名归一为五类展示。 */
-const KINDS: { match: RegExp; label: string; prompt: string }[] = [
-  { match: /^(shell|execute|bash|terminal|command)$/i, label: "终端", prompt: "$" },
-  { match: /^(read|view|cat|ls)$/i, label: "读取", prompt: "›" },
-  { match: /^(edit|write|multiedit|notebookedit|delete|move|patch)$/i, label: "编辑", prompt: "±" },
-  { match: /^(search|grep|glob|websearch|find)$/i, label: "搜索", prompt: "⌕" },
-  { match: /(fetch|browser|playwright|navigate)/i, label: "浏览器", prompt: "◎" },
+/** 各家驱动的工具名归一为五类展示与语义图标。 */
+const KINDS: { match: RegExp; label: string; prompt: string; icon: IconName }[] = [
+  { match: /^(shell|execute|bash|terminal|command)$/i, label: "终端", prompt: "$", icon: "cpu" },
+  { match: /^(read|view|cat|ls)$/i, label: "读取", prompt: "›", icon: "folder" },
+  {
+    match: /^(edit|write|multiedit|notebookedit|delete|move|patch)$/i,
+    label: "编辑",
+    prompt: "±",
+    icon: "compose",
+  },
+  { match: /^(search|grep|glob|websearch|find)$/i, label: "搜索", prompt: "⌕", icon: "search" },
+  { match: /(fetch|browser|playwright|navigate)/i, label: "浏览器", prompt: "◎", icon: "globe" },
 ];
 
 function kindOf(name: string) {
   const trimmed = name.trim();
-  if (!trimmed) return { label: "工具", prompt: "›" };
-  return KINDS.find((k) => k.match.test(trimmed)) ?? { label: trimmed, prompt: "›" };
+  if (!trimmed) return { label: "工具", prompt: "›", icon: "info" as IconName };
+  return (
+    KINDS.find((k) => k.match.test(trimmed)) ?? {
+      label: trimmed,
+      prompt: "›",
+      icon: "info" as IconName,
+    }
+  );
 }
 
 /** 去掉各家标题里与类别重复的英文动词、反引号与 `zsh -lc '…' / "…"` 外壳，只留命令本身。 */
@@ -67,6 +86,18 @@ function firstNonEmptyLine(text: string): string {
   return "";
 }
 
+type FadeState = "none" | "top" | "bottom" | "both";
+
+function computeFade(el: HTMLElement): FadeState {
+  const overflow = el.scrollHeight > el.clientHeight + 2;
+  if (!overflow) return "none";
+  const atTop = el.scrollTop <= 2;
+  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
+  if (atTop && !atBottom) return "bottom";
+  if (!atTop && atBottom) return "top";
+  return atTop && atBottom ? "none" : "both";
+}
+
 export const ToolCard = memo(function ToolCard(props: {
   name: string;
   input: string;
@@ -77,6 +108,7 @@ export const ToolCard = memo(function ToolCard(props: {
   const [open, setOpen] = useState(false);
   const [shownLimit, setShownLimit] = useState(PREVIEW_CHARS);
   const [fullCmd, setFullCmd] = useState(false);
+  const [copied, setCopied] = useState(false);
   const kind = useMemo(() => kindOf(props.name), [props.name]);
   const command = useMemo(() => commandOf(props.input), [props.input]);
   const output = props.output ?? "";
@@ -100,13 +132,26 @@ export const ToolCard = memo(function ToolCard(props: {
     if (!shown) return "无输出";
     return tooLargeToColorize ? shown : colorize(shown);
   }, [open, props.ok, shown, tooLargeToColorize]);
+
+  const onCopyOut = useCallback(() => {
+    const payload = output || command;
+    if (!payload || typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
+    void navigator.clipboard.writeText(payload).then(
+      () => {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1400);
+      },
+      () => undefined,
+    );
+  }, [output, command]);
+
   const status =
     props.ok === null ? (
-      <Icon name="spin" size={14} spin className={styles.run} />
+      <Icon name="spin" size={13} spin className={styles.run} />
     ) : props.ok ? (
-      <Icon name="check" size={14} className={styles.ok} />
+      <Icon name={kind.icon} size={13} className={styles.kindIco} />
     ) : (
-      <Icon name="x" size={14} className={styles.err} />
+      <Icon name="x" size={13} className={styles.err} />
     );
 
   return (
@@ -117,14 +162,32 @@ export const ToolCard = memo(function ToolCard(props: {
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
       >
-        {status}
-        <span className={styles.kind}>{kind.label}</span>
+        <span className={styles.icoSlot}>{status}</span>
+        <span className={props.ok === false ? `${styles.kind} ${styles.err}` : styles.kind}>
+          {kind.label}
+        </span>
         <span className={styles.cmd}>{headSummary}</span>
         {props.duration ? <span className={styles.dur}>{props.duration}</span> : null}
-        <Icon name="chevR" size={13} className={styles.chev} />
+        <Icon name="chevR" size={12} className={styles.chev} />
       </button>
       {open ? (
         <div className={styles.term}>
+          <div className={styles.termBar}>
+            <span className={styles.termTitle}>
+              {command ? `${kind.prompt} ${kind.label}` : kind.label}
+            </span>
+            {output || command ? (
+              <button
+                type="button"
+                className={copied ? `${styles.copyBtn} ${styles.ok}` : styles.copyBtn}
+                title={copied ? "已复制" : "复制输出"}
+                aria-label={copied ? "已复制" : "复制输出"}
+                onClick={onCopyOut}
+              >
+                <Icon name={copied ? "check" : "copy"} size={12} />
+              </button>
+            ) : null}
+          </div>
           {command ? (
             <div className={styles.line}>
               <span className={styles.prompt}>{kind.prompt}</span>
@@ -196,7 +259,7 @@ export function toolSummary(items: readonly { name: string; ok: boolean | null }
   return { runningCount, failedCount, title, breakdown };
 }
 
-/** 连续多条工具调用自动聚合卡片：已完成时一律默认折叠为一行摘要（含失败项不做自动展开），运行中仅显露最近两条。 */
+/** 连续多条工具调用无框聚合：左侧 1.5px 导轨线串联，展开态限高并带边缘渐隐滚动遮罩。 */
 export const ToolGroup = memo(function ToolGroup(props: {
   items: ToolGroupItem[];
   totalDuration: string | null;
@@ -204,6 +267,8 @@ export const ToolGroup = memo(function ToolGroup(props: {
 }) {
   const { items, live } = props;
   const [expanded, setExpanded] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [fade, setFade] = useState<FadeState>("none");
 
   const { runningCount, failedCount, title, breakdown } = useMemo(
     () => toolSummary(items),
@@ -212,13 +277,26 @@ export const ToolGroup = memo(function ToolGroup(props: {
   const preview = !expanded && (runningCount > 0 || live) ? items.slice(-2) : [];
   const visible = expanded ? items : preview;
 
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!expanded || !el) {
+      setFade("none");
+      return;
+    }
+    setFade(computeFade(el));
+  }, [expanded, visible.length]);
+
+  const onScroll = useCallback(() => {
+    if (scrollRef.current) setFade(computeFade(scrollRef.current));
+  }, []);
+
   const status =
     runningCount > 0 ? (
-      <Icon name="spin" size={14} spin className={styles.run} />
+      <Icon name="spin" size={13} spin className={styles.run} />
     ) : failedCount > 0 ? (
-      <Icon name="x" size={14} className={styles.err} />
+      <Icon name="x" size={13} className={styles.err} />
     ) : (
-      <Icon name="check" size={14} className={styles.ok} />
+      <Icon name="check" size={13} className={styles.ok} />
     );
 
   return (
@@ -229,14 +307,19 @@ export const ToolGroup = memo(function ToolGroup(props: {
         aria-expanded={expanded}
         onClick={() => setExpanded((v) => !v)}
       >
-        {status}
-        <span className={styles.kind}>{title}</span>
+        <span className={styles.icoSlot}>{status}</span>
+        <span className={styles.groupTitle}>{title}</span>
         <span className={styles.summary}>{breakdown}</span>
         {props.totalDuration ? <span className={styles.dur}>{props.totalDuration}</span> : null}
-        <Icon name="chevR" size={13} className={styles.chev} />
+        <Icon name="chevR" size={12} className={styles.chev} />
       </button>
       {visible.length > 0 ? (
-        <div className={styles.groupBody}>
+        <div
+          ref={scrollRef}
+          className={expanded ? `${styles.groupBody} ${styles.groupScroll}` : styles.groupBody}
+          data-fade={expanded ? fade : "none"}
+          onScroll={expanded ? onScroll : undefined}
+        >
           {!expanded && items.length > visible.length ? (
             <button type="button" className={styles.groupHint} onClick={() => setExpanded(true)}>
               已折叠前 {items.length - visible.length} 项，点击展开全部

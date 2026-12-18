@@ -233,7 +233,7 @@ describe("跨端模型偏好与本机隔离", () => {
           onExpand={() => {}}
         />,
       );
-      expect(screen.getByText("GPT-5.6 Sol")).toBeTruthy();
+      expect(screen.getByRole("button", { name: /GPT-5\.6 Sol/ })).toBeTruthy();
       fireEvent.click(screen.getByRole("button", { name: /GPT-5\.6 Sol/ }));
       fireEvent.click(screen.getByRole("tab", { name: "Claude Code" }));
       expect(screen.getByRole("radio", { name: "1M" }).getAttribute("aria-checked")).toBe("true");
@@ -307,7 +307,9 @@ describe("跨端模型偏好与本机隔离", () => {
       act(() => emitSettings("hub-a"));
       await waitFor(() => expect(useMesh.getState().modelPrefs.last_provider).toBe("claude"));
 
-      expect(screen.getByText("GPT-5.6 Mini")).toBeTruthy();
+      expect(
+        screen.getAllByRole("button", { name: /GPT-5\.6 Mini/ }).length,
+      ).toBeGreaterThanOrEqual(1);
       const draftKey = useMesh.getState().newChat?.key;
       view.unmount();
       const active = useMesh.getState().sessions[0]!;
@@ -315,7 +317,9 @@ describe("跨端模型偏好与本机隔离", () => {
       openNewChat();
       expect(useMesh.getState().newChat?.key).toBe(draftKey);
       render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
-      expect(screen.getByText("GPT-5.6 Mini")).toBeTruthy();
+      expect(
+        screen.getAllByRole("button", { name: /GPT-5\.6 Mini/ }).length,
+      ).toBeGreaterThanOrEqual(1);
       expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("保留我的草稿");
     } finally {
       stop();
