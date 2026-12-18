@@ -23,3 +23,39 @@
   background: var(--color-accent-soft);
   color: var(--color-accent);
 }
+
+.stack {
+  flex-direction: column;
+  gap: 6px;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.notes {
+  width: 100%;
+  max-width: var(--read-w);
+  max-height: 160px;
+  padding: 6px 10px;
+  overflow: auto;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  color: var(--color-text-2);
+  font-size: var(--fs-2xs);
+  line-height: 1.5;
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.confirmNote {
+  color: var(--color-warn);
+  font-weight: 500;
+}

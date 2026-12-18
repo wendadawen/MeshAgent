@@ -16,7 +16,9 @@ import { useMesh } from "../../state/store";
 import type { ExternalMcpServer } from "../../state/types";
 import {
   checkForUpdates,
+  countActiveSessions,
   installUpdate,
+  isInstallNotAppliedError,
   saveUpdateConfig,
   useUpdater,
   type UpdateMirrorMode,
@@ -342,17 +344,34 @@ export function McpPage() {
 
 export function AboutPage() {
   const connection = useMesh((s) => s.connection);
+  const sessions = useMesh((s) => s.sessions);
   const supported = useUpdater((s) => s.supported);
   const update = useUpdater((s) => s.state);
   const config = useUpdater((s) => s.config);
   const installing = useUpdater((s) => s.installing);
   const [customDraft, setCustomDraft] = useState<string | null>(null);
+  const [notesExpanded, setNotesExpanded] = useState(false);
+  const [confirmRestart, setConfirmRestart] = useState(false);
   const customUrl = customDraft ?? config.customUrl;
   const mirrorLock = useSubmitLock();
+  const activeCount = countActiveSessions(sessions);
 
   useEffect(() => {
     setCustomDraft(null);
   }, [config.mode]);
+
+  useEffect(() => {
+    if (activeCount === 0 || (update.status !== "ready" && update.status !== "available")) {
+      setConfirmRestart(false);
+    }
+  }, [activeCount, update.status]);
+
+  const targetVersion =
+    update.status === "ready" || update.status === "available" ? update.version : "";
+
+  useEffect(() => {
+    setNotesExpanded(false);
+  }, [targetVersion]);
 
   const appVer = update.current
     ? `v${update.current}`
@@ -368,16 +387,35 @@ export function AboutPage() {
         return `${appVer} · 已是最新版本`;
       case "available":
         return `${appVer} · 发现新版本 v${update.version}`;
+      case "ready":
+        return `${appVer} · v${update.version} 已就绪，重启即可生效`;
       case "downloading":
         return `正在下载 v${update.version}（${update.percent}%）`;
       case "installing":
         return `正在准备安装 v${update.version}…`;
       case "error":
-        return `${appVer} · 检查失败：${update.message}`;
+        return isInstallNotAppliedError(update)
+          ? `${appVer} · ${update.message}`
+          : `${appVer} · 检查失败：${update.message}`;
       default:
         return appVer;
     }
   })();
+
+  const releaseNotes =
+    (update.status === "ready" || update.status === "available") && update.notes?.trim()
+      ? update.notes.trim()
+      : null;
+  const longNotes =
+    releaseNotes !== null && (releaseNotes.length > 140 || releaseNotes.split("\n").length > 3);
+  const requestInstall = () => {
+    if (activeCount > 0) {
+      setConfirmRestart(true);
+      return;
+    }
+    setConfirmRestart(false);
+    void installUpdate();
+  };
 
   const busy =
     update.status === "checking" ||
@@ -404,14 +442,9 @@ export function AboutPage() {
       <Card>
         <Row label="MeshAgent" sub={statusText} mono={update.status === "idle"}>
           {supported ? (
-            update.status === "available" ? (
-              <Button
-                size="sm"
-                variant="primary"
-                disabled={installing}
-                onClick={() => void installUpdate()}
-              >
-                {installing ? "准备中…" : "立即更新"}
+            update.status === "ready" || update.status === "available" ? (
+              <Button size="sm" variant="primary" disabled={installing} onClick={requestInstall}>
+                {installing ? "准备中…" : update.status === "ready" ? "立即重启更新" : "立即更新"}
               </Button>
             ) : (
               <Button size="sm" disabled={busy} onClick={() => void checkForUpdates()}>
@@ -422,6 +455,45 @@ export function AboutPage() {
             <Value tone="off">不支持应用内更新</Value>
           )}
         </Row>
+        {confirmRestart && activeCount > 0 ? (
+          <div className={styles.row}>
+            <span className={moreStyles.updateWarn}>
+              当前有 {activeCount} 个会话正在运行，重启将中断当前轮次
+            </span>
+            <span className={styles.spacer} />
+            <Button size="xs" onClick={() => setConfirmRestart(false)}>
+              稍后
+            </Button>
+            <Button
+              size="xs"
+              variant="primary"
+              disabled={installing}
+              onClick={() => {
+                setConfirmRestart(false);
+                void installUpdate();
+              }}
+            >
+              {installing ? "准备中…" : "确认重启更新"}
+            </Button>
+          </div>
+        ) : null}
+        {releaseNotes ? (
+          <div className={moreStyles.updateNotes}>
+            <div className={moreStyles.updateNotesHead}>
+              <span>更新说明</span>
+              {longNotes ? (
+                <Button size="xs" onClick={() => setNotesExpanded((v) => !v)}>
+                  {notesExpanded ? "收起日志" : "展开日志"}
+                </Button>
+              ) : null}
+            </div>
+            <div
+              className={`${moreStyles.updateNotesBody}${longNotes && !notesExpanded ? ` ${moreStyles.updateNotesClamp}` : ""}`}
+            >
+              {releaseNotes}
+            </div>
+          </div>
+        ) : null}
         {supported ? (
           <Row label="启动时自动检查更新">
             <Switch

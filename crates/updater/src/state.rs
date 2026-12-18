@@ -101,6 +101,10 @@ impl<P> UpdaterCore<P> {
     pub fn take_pending(&self) -> Option<P> {
         lock_unpoisoned(&self.pending).take()
     }
+
+    pub fn with_pending<R>(&self, f: impl FnOnce(Option<&P>) -> R) -> R {
+        f(lock_unpoisoned(&self.pending).as_ref())
+    }
 }
 
 /// 读取应用数据目录中的更新配置，目录或文件缺失时回落默认值。

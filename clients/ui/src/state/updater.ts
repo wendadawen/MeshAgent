@@ -12,12 +12,29 @@ export type { UpdateMirrorMode };
 import { reportError } from "./errors";
 import { toast } from "./store";
 
+export type UpdaterViewState =
+  UpdateState | { status: "ready"; current: string; version: string; notes: string | null };
+
 interface UpdaterStore {
   supported: boolean;
-  state: UpdateState;
+  state: UpdaterViewState;
   config: UpdateConfig;
   dismissedVersion: string | null;
   installing: boolean;
+}
+
+const ACTIVE_SESSION_STATUSES = new Set(["running", "waiting_approval", "waiting_question"]);
+
+/** 统计当前处于运行或等待交互状态的未归档会话数，用于重启更新前提醒。 */
+export function countActiveSessions(
+  sessions: readonly { status: string; archived?: boolean }[],
+): number {
+  return sessions.filter((s) => !s.archived && ACTIVE_SESSION_STATUSES.has(s.status)).length;
+}
+
+/** 识别「上次更新未生效」（如只读 DMG）防循环提示，避免被静默检查逻辑吞掉。 */
+export function isInstallNotAppliedError(state: UpdaterViewState): boolean {
+  return state.status === "error" && state.message.includes("未生效");
 }
 
 const DEFAULT_CONFIG: UpdateConfig = {
@@ -43,10 +60,10 @@ export const useUpdater = create<UpdaterStore>(() => ({
   installing: false,
 }));
 
-export function onUpdateEvent(update: UpdateState) {
+export function onUpdateEvent(update: UpdaterViewState) {
   eventSeq += 1;
-  // 静默启动检查失败时不覆盖成错误横幅，仅在用户手动检查或发现新版本时展示。
-  if (silentCheckRunning && update.status === "error") {
+  // 静默启动检查失败时不覆盖成错误横幅，但保留防循环「未生效」提示。
+  if (silentCheckRunning && update.status === "error" && !isInstallNotAppliedError(update)) {
     useUpdater.setState({ state: { status: "idle", current: update.current } });
     return;
   }
@@ -89,12 +106,14 @@ export async function initUpdater(bridge: ClientBridge) {
     await configQueue;
     if (activeBridge !== bridge || seq !== checkSeq) return;
     if (eventSeq === seenEvents) useUpdater.setState({ state });
-    if (supported && useUpdater.getState().config.autoCheck) {
+    const latestState: UpdaterViewState = useUpdater.getState().state;
+    const skipAutoCheck = latestState.status === "ready" || isInstallNotAppliedError(latestState);
+    if (supported && useUpdater.getState().config.autoCheck && !skipAutoCheck) {
       silentCheckRunning = true;
       try {
-        const next = await bridge.checkUpdate();
+        const next: UpdaterViewState = await bridge.checkUpdate();
         if (activeBridge !== bridge || seq !== checkSeq) return;
-        if (next.status === "error") {
+        if (next.status === "error" && !isInstallNotAppliedError(next)) {
           useUpdater.setState({ state: { status: "idle", current: next.current } });
         } else {
           useUpdater.setState({ state: next });

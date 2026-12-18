@@ -127,6 +127,7 @@ pub fn run() {
             });
             app.manage(Arc::clone(&html_preview));
             app.manage(UpdaterState::default());
+            updater::start_background_scheduler(app.handle().clone());
             app.manage(file_saves::FileSaves::default());
             let forward_app = app.handle().clone();
             tauri::async_runtime::spawn(run_event_forwarder(
@@ -142,6 +143,9 @@ pub fn run() {
             if window.label() == MAIN_WINDOW {
                 if matches!(event, tauri::WindowEvent::Destroyed) {
                     reset_main_window_session(window.app_handle());
+                }
+                if matches!(event, tauri::WindowEvent::Focused(true)) {
+                    updater::notify_window_resumed(window.app_handle());
                 }
                 if let Some(ws) = window
                     .app_handle()
@@ -215,6 +219,7 @@ pub fn run() {
                 has_visible_windows: false,
                 ..
             } => {
+                updater::notify_window_resumed(handle);
                 let _ = reveal_main_window(handle);
             }
             _ => {}

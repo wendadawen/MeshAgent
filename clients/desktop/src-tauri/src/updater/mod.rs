@@ -1,15 +1,19 @@
 //! 桌面端应用内自动更新薄适配层：复用 `mesh-updater` 状态机、操作互斥锁、配置与资产白名单，
 //! 此处仅保留 `tauri-plugin-updater` 下载安装与托管 Hub 停机重启。
 
+mod schedule;
+
 use std::time::Duration;
 
 use mesh_connector::BRIDGE_EVENT_NAME;
 use mesh_protocol::{ErrorCode, ErrorPayload};
 use mesh_updater::{
-    SetUpdateConfigInput, UpdateStateDto, UpdaterConfigDto, UpdaterCore, apply_config_in_dir,
-    apply_mirror_prefix, build_check_attempts, build_download_attempts,
-    is_allowed_endpoint_download, load_config_in_dir, read_config_dto, system_proxy_url,
+    SetUpdateConfigInput, UpdateStateDto, UpdaterConfig, UpdaterConfigDto, UpdaterCore,
+    apply_config_in_dir, apply_mirror_prefix, build_check_attempts, build_download_attempts,
+    is_allowed_endpoint_download, load_config_in_dir, now_unix_ms, read_config_dto,
+    record_install_attempt_in_dir, system_proxy_url,
 };
+pub use schedule::{notify_window_resumed, start_background_scheduler};
 use tauri::{AppHandle, Emitter, Manager, State, Url};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
@@ -21,12 +25,23 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 pub struct PendingUpdate {
     update: Update,
     winning_prefix: Option<String>,
+    ready_bytes: Option<Vec<u8>>,
+}
+
+impl PendingUpdate {
+    pub(crate) fn is_ready_for(&self, version: &str) -> bool {
+        self.ready_bytes.is_some() && self.update.version == version
+    }
 }
 
 /// 桌面端更新状态容器（直接别名 `mesh_updater::UpdaterCore`）。
 pub type UpdaterState = UpdaterCore<PendingUpdate>;
 
-fn publish(app: &AppHandle, state: &UpdaterState, next: UpdateStateDto) -> UpdateStateDto {
+pub(crate) fn publish(
+    app: &AppHandle,
+    state: &UpdaterState,
+    next: UpdateStateDto,
+) -> UpdateStateDto {
     state.publish(next, |event| {
         let _ = app.emit(BRIDGE_EVENT_NAME, event);
     })
@@ -45,7 +60,7 @@ fn fail(
     ErrorPayload::new(code, message)
 }
 
-fn configured_endpoints(app: &AppHandle) -> Vec<Url> {
+pub(crate) fn configured_endpoints(app: &AppHandle) -> Vec<Url> {
     app.config()
         .plugins
         .0
@@ -62,13 +77,79 @@ fn configured_endpoints(app: &AppHandle) -> Vec<Url> {
         .unwrap_or_default()
 }
 
-fn is_configured(app: &AppHandle) -> bool {
+pub(crate) fn is_configured(app: &AppHandle) -> bool {
     app.config().plugins.0.get("updater").is_some_and(|cfg| {
         cfg.get("pubkey")
             .and_then(|v| v.as_str())
             .is_some_and(|k| !k.is_empty())
             && !configured_endpoints(app).is_empty()
     })
+}
+
+pub(crate) async fn check_sources(
+    app: &AppHandle,
+    base_endpoints: &[Url],
+    cfg: &UpdaterConfig,
+    proxy: Option<&Url>,
+) -> Result<(Option<Update>, Option<String>), String> {
+    let mut last_error: Option<String> = None;
+    for (prefix, use_proxy) in build_check_attempts(cfg, proxy.is_some()) {
+        let active_proxy = use_proxy.then_some(proxy).flatten();
+        match try_check_source(app, base_endpoints, prefix.as_deref(), active_proxy).await {
+            Ok(found) => return Ok((found, prefix)),
+            Err(err) => {
+                tracing::debug!(prefix = ?prefix, error = %err, "检查更新尝试失败");
+                last_error = Some(err);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "无法连接到更新服务".into()))
+}
+
+pub(crate) async fn download_update_bytes(
+    update: &mut Update,
+    winning_prefix: Option<&str>,
+    cfg: &UpdaterConfig,
+    proxy: Option<&Url>,
+    mut emit_progress: impl FnMut(u64),
+) -> Result<Vec<u8>, String> {
+    let original_url = update.download_url.clone();
+    let candidates = build_download_attempts(winning_prefix, cfg, proxy.is_some(), &original_url);
+    let mut last_error: Option<String> = None;
+    for (url, _prefix, use_proxy) in candidates {
+        update.download_url = url;
+        update.proxy = use_proxy.then_some(proxy).flatten().cloned();
+        update.no_proxy = update.proxy.is_none();
+        emit_progress(0);
+        let (mut downloaded, mut last_percent) = (0_u64, 0_u64);
+        match update
+            .download(
+                |chunk, total| {
+                    downloaded = downloaded.saturating_add(chunk as u64);
+                    if let Some(total) = total.filter(|t| *t > 0) {
+                        let percent = downloaded
+                            .saturating_mul(100)
+                            .checked_div(total)
+                            .unwrap_or(100)
+                            .min(100);
+                        if percent != last_percent {
+                            last_percent = percent;
+                            emit_progress(percent);
+                        }
+                    }
+                },
+                || {},
+            )
+            .await
+        {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => {
+                tracing::warn!(error = %err, "更新包下载尝试失败，切换下一个地址");
+                last_error = Some(err.to_string());
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "下载更新包失败".into()))
 }
 
 async fn try_check_source(
@@ -164,35 +245,21 @@ pub async fn mesh_update_check(
     let cfg = load_config_in_dir(dir.as_deref()).await;
     let proxy = system_proxy_url();
     let base_endpoints = configured_endpoints(&app);
-    let mut checked: Option<(Option<Update>, Option<String>)> = None;
-    let mut last_error: Option<String> = None;
-
-    for (prefix, use_proxy) in build_check_attempts(&cfg, proxy.is_some()) {
-        let active_proxy = use_proxy.then_some(proxy.as_ref()).flatten();
-        match try_check_source(&app, &base_endpoints, prefix.as_deref(), active_proxy).await {
-            Ok(found) => {
-                checked = Some((found, prefix));
-                break;
-            }
-            Err(err) => {
-                tracing::debug!(prefix = ?prefix, error = %err, "检查更新尝试失败");
-                last_error = Some(err);
-            }
+    let checked = check_sources(&app, &base_endpoints, &cfg, proxy.as_ref()).await;
+    let (maybe_update, winning_prefix) = match checked {
+        Ok(res) => res,
+        Err(raw) => {
+            let message = if raw.contains("Could not fetch a valid release JSON") {
+                "未获取到更新清单（仓库尚未发布正式版本，或网络不可达）".into()
+            } else {
+                raw
+            };
+            return Ok(publish(
+                &app,
+                &state,
+                UpdateStateDto::Error { current, message },
+            ));
         }
-    }
-
-    let Some((maybe_update, winning_prefix)) = checked else {
-        let raw = last_error.unwrap_or_else(|| "无法连接到更新服务".into());
-        let message = if raw.contains("Could not fetch a valid release JSON") {
-            "未获取到更新清单（仓库尚未发布正式版本，或网络不可达）".into()
-        } else {
-            raw
-        };
-        return Ok(publish(
-            &app,
-            &state,
-            UpdateStateDto::Error { current, message },
-        ));
     };
     let Some(update) = maybe_update else {
         state.set_pending(None);
@@ -201,9 +268,22 @@ pub async fn mesh_update_check(
 
     let version = update.version.clone();
     let notes = update.body.clone().filter(|s| !s.trim().is_empty());
+    // 同版本已在后台静默预下载就绪时，保留缓存字节并直接回到 Ready 态。
+    if state.with_pending(|p| p.is_some_and(|item| item.is_ready_for(&version))) {
+        return Ok(publish(
+            &app,
+            &state,
+            UpdateStateDto::Ready {
+                current,
+                version,
+                notes,
+            },
+        ));
+    }
     state.set_pending(Some(PendingUpdate {
         update,
         winning_prefix,
+        ready_bytes: None,
     }));
     Ok(publish(
         &app,
@@ -229,6 +309,7 @@ pub async fn mesh_update_install(
     let Some(PendingUpdate {
         mut update,
         winning_prefix,
+        ready_bytes,
     }) = state.take_pending()
     else {
         return Err(ErrorPayload::new(
@@ -252,76 +333,51 @@ pub async fn mesh_update_install(
     let cfg = load_config_in_dir(dir.as_deref()).await;
     let proxy = system_proxy_url();
     let original_url = update.download_url.clone();
-    let candidates = build_download_attempts(
-        winning_prefix.as_deref(),
-        &cfg,
-        proxy.is_some(),
-        &original_url,
-    );
-    let emit_progress = |percent| {
-        publish(
-            &app,
-            &state,
-            UpdateStateDto::Downloading {
-                current: current.clone(),
-                version: version.clone(),
-                percent,
-            },
-        );
-    };
-
-    let mut downloaded_bytes: Option<Vec<u8>> = None;
-    let mut last_error: Option<String> = None;
-    for (url, _prefix, use_proxy) in candidates {
-        update.download_url = url;
-        update.proxy = use_proxy.then_some(proxy.as_ref()).flatten().cloned();
-        update.no_proxy = update.proxy.is_none();
-        emit_progress(0);
-        let (mut downloaded, mut last_percent) = (0_u64, 0_u64);
-        match update
-            .download(
-                |chunk, total| {
-                    downloaded = downloaded.saturating_add(chunk as u64);
-                    if let Some(total) = total.filter(|t| *t > 0) {
-                        let percent = downloaded
-                            .saturating_mul(100)
-                            .checked_div(total)
-                            .unwrap_or(100)
-                            .min(100);
-                        if percent != last_percent {
-                            last_percent = percent;
-                            emit_progress(percent);
-                        }
-                    }
-                },
-                || {},
-            )
-            .await
-        {
-            Ok(bytes) => {
-                downloaded_bytes = Some(bytes);
-                break;
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "更新包下载尝试失败，切换下一个地址");
-                last_error = Some(err.to_string());
-            }
-        }
-    }
-
-    let restore = |mut u: Update| {
+    let restore = |mut u: Update, cached: Option<Vec<u8>>| {
         u.download_url = original_url.clone();
         state.set_pending(Some(PendingUpdate {
             update: u,
             winning_prefix: winning_prefix.clone(),
+            ready_bytes: cached,
         }));
     };
-    let Some(bytes) = downloaded_bytes else {
-        restore(update);
-        let msg = last_error.unwrap_or_else(|| "下载更新包失败".into());
-        return Err(fail(&app, &state, current, ErrorCode::Transport, msg));
+    let bytes = match ready_bytes {
+        Some(cached) => cached,
+        None => {
+            let emit_progress = |percent| {
+                publish(
+                    &app,
+                    &state,
+                    UpdateStateDto::Downloading {
+                        current: current.clone(),
+                        version: version.clone(),
+                        percent,
+                    },
+                );
+            };
+            match download_update_bytes(
+                &mut update,
+                winning_prefix.as_deref(),
+                &cfg,
+                proxy.as_ref(),
+                emit_progress,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(msg) => {
+                    restore(update, None);
+                    return Err(fail(&app, &state, current, ErrorCode::Transport, msg));
+                }
+            }
+        }
     };
 
+    if let Err(err) =
+        record_install_attempt_in_dir(dir.as_deref(), &current, &version, now_unix_ms()).await
+    {
+        tracing::warn!(error = %err, "写入更新安装记录失败，继续执行安装");
+    }
     publish(
         &app,
         &state,
@@ -335,13 +391,14 @@ pub async fn mesh_update_install(
     let mut gate = Some(desktop.local_hub.enter_update_gate());
     #[cfg(not(windows))]
     let gate = Some(desktop.local_hub.enter_update_gate());
+    let install_bytes = bytes.clone();
     #[cfg(windows)]
     let (restored_update, installed) = {
         let stopped = desktop.local_hub.stop_embedded_for_update().await;
         install_on_windows(
             stopped,
             update,
-            |u| install_blocking(u, bytes),
+            |u| install_blocking(u, install_bytes),
             || {
                 gate.take();
             },
@@ -351,13 +408,14 @@ pub async fn mesh_update_install(
     };
     #[cfg(not(windows))]
     let (restored_update, installed) = {
-        let (returned, res) = install_blocking(update, bytes).await;
+        let (returned, res) = install_blocking(update, install_bytes).await;
         (returned, res.map_err(|err| format!("安装更新失败: {err}")))
     };
     if let Err(message) = installed {
         drop(gate);
         if let Some(u) = restored_update {
-            restore(u);
+            let keep_cache = !message.to_ascii_lowercase().contains("signature");
+            restore(u, keep_cache.then_some(bytes));
         }
         return Err(fail(&app, &state, current, ErrorCode::Storage, message));
     }
