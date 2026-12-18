@@ -119,67 +119,6 @@ pub(crate) async fn dispatch(state: &AppState, conn_id: uuid::Uuid, command: Com
                 Err(err) => fail(err),
             }
         }
-        Command::WorkspaceGitGraph {
-            session_id,
-            limit,
-            branch,
-            search,
-        } => {
-            let root = match session_root_dir(state, &session_id).await {
-                Ok(dir) => dir,
-                Err(err) => return fail(err),
-            };
-            match state
-                .git
-                .git_graph(
-                    &root,
-                    limit.unwrap_or(80),
-                    branch.as_deref(),
-                    search.as_deref(),
-                )
-                .await
-            {
-                Ok(data) => ok(Reply::WorkspaceGitGraph {
-                    current_branch: data.current_branch,
-                    dirty_files: data.dirty_files,
-                    branches: data.branches,
-                    commits: data.commits,
-                }),
-                Err(err) => fail(err),
-            }
-        }
-        Command::WorkspaceGitDiff {
-            session_id,
-            path,
-            staged,
-        } => {
-            let root = match session_root_dir(state, &session_id).await {
-                Ok(dir) => dir,
-                Err(err) => return fail(err),
-            };
-            match state.git.git_diff(&root, path.as_deref(), staged).await {
-                Ok((diff, truncated)) => ok(Reply::WorkspaceGitDiff { diff, truncated }),
-                Err(err) => fail(err),
-            }
-        }
-        Command::WorkspaceGitCommit {
-            session_id,
-            sha,
-            path,
-        } => {
-            let root = match session_root_dir(state, &session_id).await {
-                Ok(dir) => dir,
-                Err(err) => return fail(err),
-            };
-            match state
-                .git
-                .git_commit_detail(&root, &sha, path.as_deref())
-                .await
-            {
-                Ok(detail) => ok(Reply::WorkspaceGitCommit(detail)),
-                Err(err) => fail(err),
-            }
-        }
         Command::SessionProcessTree { session_id } => {
             if let Err(err) = state.sessions.get_session(&session_id).await {
                 return fail(err);

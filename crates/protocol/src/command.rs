@@ -15,9 +15,10 @@ use crate::model::{
     ProviderQuota, QuestionRequest, QueuedMessage, Session, SessionProcessInfo, SessionStats,
 };
 use crate::workspace::{
-    BgTaskInfo, CdpTargetInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
-    GitCommitDetail, GitCommitInfo, GitStatusFile, SessionProcessEntry, WebBrowserInfo,
-    WebCdpInputEvent, WebCdpNavAction, WebControlHolder, WebControlState,
+    BgTaskInfo, CdpTargetInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchDiff,
+    GitBranchInfo, GitCommitDetail, GitCommitInfo, GitStatusFile, SessionProcessEntry,
+    WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebControlHolder, WebControlState,
+    WorktreeInfo,
 };
 
 /// 拒绝单元指令附带未知字段，避免非法参数被静默忽略。
@@ -271,15 +272,50 @@ pub enum Command {
         path: Option<String>,
         #[serde(default)]
         staged: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+        ignore_whitespace: bool,
     },
-    /// 查询单次 Git 提交的改动文件与有界 diff（传入 `path` 时仅拉取该单文件的 diff，避免被同提交大文件截断连累）。
+    /// 查询单次 Git 提交的改动文件与有界 diff（传入 `path` 时仅拉取单文件 diff）。
     WorkspaceGitCommit {
         session_id: String,
         sha: String,
         #[serde(default)]
         #[cfg_attr(test, ts(optional))]
         path: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+        ignore_whitespace: bool,
     },
+    /// 查询当前分支相对默认/指定基线分支（`merge-base...HEAD`）的总改动文件清单与有界 diff。
+    WorkspaceGitBranchDiff {
+        session_id: String,
+        #[serde(default)]
+        base_ref: Option<String>,
+        #[serde(default)]
+        #[cfg_attr(test, ts(optional))]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+        ignore_whitespace: bool,
+    },
+    /// 列出当前仓库关联的全部 Git Worktree（含托管标记、脏状态与活跃会话引用数）。
+    WorkspaceWorktreeList { session_id: String },
+    /// 在安全受管目录按需创建独立 Git Worktree（可选绑定当前空闲会话 cwd）。
+    WorkspaceWorktreeCreate {
+        session_id: String,
+        #[serde(default)]
+        branch_name: Option<String>,
+        #[serde(default)]
+        base_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+        bind_session: bool,
+    },
+    /// 安全删除指定受管 Worktree（仅无未提交改动且无其他活跃会话引用时允许）。
+    WorkspaceWorktreeRemove { session_id: String, path: String },
+    /// 清理无未提交改动且无活跃会话引用的孤儿托管 Worktree。
+    WorkspaceWorktreePrune { session_id: String },
     /// 查询当前会话的真实操作系统进程树（Agent CLI 及其派生子进程）。
     SessionProcessTree { session_id: String },
     /// 优雅终止当前会话进程树中的指定派生子进程（禁止终止根进程）。
@@ -495,6 +531,12 @@ pub enum Reply {
         current_branch: Option<String>,
         #[serde(default)]
         dirty_files: Vec<GitStatusFile>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+        dirty_dirs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        repo_root: Option<String>,
         branches: Vec<GitBranchInfo>,
         commits: Vec<GitCommitInfo>,
     },
@@ -503,6 +545,21 @@ pub enum Reply {
         truncated: bool,
     },
     WorkspaceGitCommit(GitCommitDetail),
+    WorkspaceGitBranchDiff(GitBranchDiff),
+    WorkspaceWorktrees {
+        worktrees: Vec<WorktreeInfo>,
+    },
+    WorkspaceWorktreeCreated(WorktreeInfo),
+    WorkspaceWorktreeRemoved {
+        removed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        reason: Option<String>,
+    },
+    WorkspaceWorktreePruned {
+        removed: Vec<String>,
+        skipped: Vec<String>,
+    },
     SessionProcessTree {
         processes: Vec<SessionProcessEntry>,
     },

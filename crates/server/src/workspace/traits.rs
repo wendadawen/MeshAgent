@@ -4,8 +4,8 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use mesh_protocol::{
-    DirEntryInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
-    GitCommitDetail, GitCommitInfo, GitStatusFile,
+    DirEntryInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchDiff, GitBranchInfo,
+    GitCommitDetail, GitCommitInfo, GitStatusFile, WorktreeInfo,
 };
 use thiserror::Error;
 
@@ -34,11 +34,13 @@ pub struct DirListing {
     pub entries: Vec<DirEntryInfo>,
 }
 
-/// 工作区 Git 提交图汇总数据（含本地/远程分支、未提交文件列表与拓扑提交图）。
+/// 工作区 Git 提交图汇总数据（含本地/远程分支、未提交文件列表、脏祖先目录、仓库根与拓扑提交图）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitGraphData {
     pub current_branch: Option<String>,
     pub dirty_files: Vec<GitStatusFile>,
+    pub dirty_dirs: Vec<String>,
+    pub repo_root: Option<String>,
     pub branches: Vec<GitBranchInfo>,
     pub commits: Vec<GitCommitInfo>,
 }
@@ -93,6 +95,7 @@ pub trait GitOps: Send + Sync {
         dir: &Path,
         path: Option<&str>,
         staged: bool,
+        ignore_whitespace: bool,
     ) -> Result<(String, bool), WorkspaceError>;
 
     /// 读取单次提交的改动文件列表与有界 diff 原文（传入 `path` 时仅按该单文件拉取 diff）。
@@ -101,5 +104,45 @@ pub trait GitOps: Send + Sync {
         dir: &Path,
         sha: &str,
         path: Option<&str>,
+        ignore_whitespace: bool,
     ) -> Result<GitCommitDetail, WorkspaceError>;
+
+    /// 读取当前分支相对默认/指定基线分支（`merge-base...HEAD`）的总改动文件清单与有界 diff。
+    async fn git_branch_diff(
+        &self,
+        dir: &Path,
+        base_ref: Option<&str>,
+        path: Option<&str>,
+        ignore_whitespace: bool,
+    ) -> Result<GitBranchDiff, WorkspaceError>;
+
+    /// 列出当前仓库关联的全部 Git Worktree。
+    async fn list_worktrees(
+        &self,
+        dir: &Path,
+        active_session_cwds: &[String],
+    ) -> Result<Vec<WorktreeInfo>, WorkspaceError>;
+
+    /// 在受管目录按需创建隔离 Git Worktree。
+    async fn create_worktree(
+        &self,
+        dir: &Path,
+        branch_name: Option<&str>,
+        base_ref: Option<&str>,
+    ) -> Result<WorktreeInfo, WorkspaceError>;
+
+    /// 安全删除指定受管 Worktree（拒删脏工作树、主工作树、非受管目录与被会话引用的工作树）。
+    async fn remove_worktree(
+        &self,
+        dir: &Path,
+        path: &str,
+        active_session_cwds: &[String],
+    ) -> Result<(bool, Option<String>), WorkspaceError>;
+
+    /// 清理无未提交改动且无活跃会话引用的孤儿托管 Worktree。
+    async fn prune_worktrees(
+        &self,
+        dir: &Path,
+        active_session_cwds: &[String],
+    ) -> Result<(Vec<String>, Vec<String>), WorkspaceError>;
 }

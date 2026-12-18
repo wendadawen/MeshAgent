@@ -1,0 +1,410 @@
+//! 按需会话级 Git Worktree 管理：统一收口至 `<main_repo>/.meshagent-worktrees/<slug>` 受管目录，
+//! 严格校验路径边界与脏改动拒删保护，绝不触碰用户手建目录或未提交代码。
+
+use std::path::{Path, PathBuf};
+
+use mesh_protocol::WorktreeInfo;
+
+use super::git::{resolve_repo_root, run_git_io, run_git_stdout as run_git};
+use super::git_graph::validate_ref_name;
+use super::traits::WorkspaceError;
+
+const MANAGED_DIR_NAME: &str = ".meshagent-worktrees";
+const WORKTREE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 解析主仓库工作区根目录（即使传入的是某个 linked worktree，也返回主仓库路径）。
+async fn resolve_main_repo_root(dir: &Path) -> Result<PathBuf, WorkspaceError> {
+    let Some(repo_root) = resolve_repo_root(dir).await? else {
+        return Err(WorkspaceError::Git("当前目录不是 Git 仓库".into()));
+    };
+    let out = run_git(&repo_root, &["worktree", "list", "--porcelain"]).await?;
+    for line in out.lines() {
+        if let Some(wt) = line.strip_prefix("worktree ") {
+            let trimmed = wt.trim();
+            if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                return Ok(std::fs::canonicalize(&path).unwrap_or(path));
+            }
+        }
+    }
+    Ok(std::fs::canonicalize(&repo_root).unwrap_or(repo_root))
+}
+
+/// 将受管目录写入 `<git-common-dir>/info/exclude`（幂等），避免污染仓库 `.gitignore` 与 `git status`。
+async fn ensure_excluded(main_repo: &Path) {
+    let Ok(out) = run_git(main_repo, &["rev-parse", "--git-common-dir"]).await else {
+        return;
+    };
+    let raw = out.trim();
+    if raw.is_empty() {
+        return;
+    }
+    let common_dir = {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            p
+        } else {
+            main_repo.join(p)
+        }
+    };
+    let exclude_path = common_dir.join("info").join("exclude");
+    let entry = format!("{MANAGED_DIR_NAME}/");
+    let current = tokio::fs::read_to_string(&exclude_path)
+        .await
+        .unwrap_or_default();
+    if current
+        .lines()
+        .any(|l| l.trim() == entry || l.trim() == MANAGED_DIR_NAME)
+    {
+        return;
+    }
+    if let Some(parent) = exclude_path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    let mut updated = current;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(&entry);
+    updated.push('\n');
+    let _ = tokio::fs::write(&exclude_path, updated).await;
+}
+
+/// 校验并规范化分支名，同时生成安全的扁平目录 slug（阻断 `..` 与路径穿越）。
+fn sanitize_branch_and_slug(raw: Option<&str>) -> Result<(String, String), WorkspaceError> {
+    let candidate = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => name.to_owned(),
+        None => {
+            let short = uuid::Uuid::new_v4().simple().to_string();
+            format!("wt-{}", &short[..8])
+        }
+    };
+    let validated = validate_ref_name(&candidate)?;
+    if validated.starts_with('/')
+        || validated.ends_with('/')
+        || validated.ends_with(".lock")
+        || validated.contains('\\')
+        || validated.contains(':')
+        || validated.contains('~')
+        || validated.contains('^')
+        || validated.contains('?')
+        || validated.contains('*')
+        || validated.contains('[')
+        || !validated
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
+    {
+        return Err(WorkspaceError::InvalidPath(format!(
+            "分支名包含不支持的字符: {candidate}"
+        )));
+    }
+    let slug: String = validated
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slug = slug.trim_matches('-').to_owned();
+    if slug.is_empty() || slug == "." || slug == ".." {
+        return Err(WorkspaceError::InvalidPath(format!(
+            "无效的 Worktree 目录名: {candidate}"
+        )));
+    }
+    Ok((validated.to_owned(), slug))
+}
+
+/// 判断规范化路径是否严格位于受管 Worktree 根目录之内。
+pub(super) fn is_inside_managed_dir(managed_dir: &Path, candidate: &Path) -> bool {
+    let Ok(canon_managed) = std::fs::canonicalize(managed_dir) else {
+        return false;
+    };
+    let Ok(canon_cand) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    canon_cand != canon_managed && canon_cand.starts_with(&canon_managed)
+}
+
+fn count_active_sessions(wt_path: &Path, active_session_cwds: &[String]) -> u32 {
+    let canon_wt = std::fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
+    active_session_cwds
+        .iter()
+        .filter(|cwd| {
+            let p = Path::new(cwd.as_str());
+            let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            canon == canon_wt || canon.starts_with(&canon_wt)
+        })
+        .count() as u32
+}
+
+async fn is_worktree_dirty(wt_path: &Path) -> bool {
+    // 显式传入 status.showUntrackedFiles=normal，避免全局 git config 隐蔽未跟踪文件。
+    let Ok(out) = run_git_io(
+        wt_path,
+        &[
+            "-c",
+            "status.showUntrackedFiles=normal",
+            "status",
+            "--porcelain",
+        ],
+        None,
+        WORKTREE_TIMEOUT,
+    )
+    .await
+    else {
+        // 读取状态失败时按脏处理，宁可拒删也绝不误删。
+        return true;
+    };
+    !out.ok || !out.stdout.trim().is_empty()
+}
+
+struct ParsedWorktree {
+    path: PathBuf,
+    head_sha: Option<String>,
+    branch: Option<String>,
+}
+
+fn parse_worktree_list(stdout: &str) -> Vec<ParsedWorktree> {
+    let mut items = Vec::new();
+    let mut cur: Option<ParsedWorktree> = None;
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            if let Some(item) = cur.take() {
+                items.push(item);
+            }
+            continue;
+        }
+        if let Some(raw_path) = line.strip_prefix("worktree ") {
+            if let Some(item) = cur.take() {
+                items.push(item);
+            }
+            cur = Some(ParsedWorktree {
+                path: PathBuf::from(raw_path.trim()),
+                head_sha: None,
+                branch: None,
+            });
+        } else if let Some(sha) = line.strip_prefix("HEAD ") {
+            if let Some(item) = cur.as_mut() {
+                let s = sha.trim();
+                if !s.is_empty() {
+                    item.head_sha = Some(s.chars().take(12).collect());
+                }
+            }
+        } else if let Some(branch_ref) = line.strip_prefix("branch ")
+            && let Some(item) = cur.as_mut()
+        {
+            let b = branch_ref.trim();
+            item.branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_owned());
+        }
+    }
+    if let Some(item) = cur {
+        items.push(item);
+    }
+    items
+}
+
+/// 列出当前仓库关联的全部 Worktree（含托管标记、脏状态与活跃会话引用数）。
+pub(super) async fn list_worktrees(
+    dir: &Path,
+    active_session_cwds: &[String],
+) -> Result<Vec<WorktreeInfo>, WorkspaceError> {
+    let main_repo = resolve_main_repo_root(dir).await?;
+    let managed_dir = main_repo.join(MANAGED_DIR_NAME);
+    let out = run_git(&main_repo, &["worktree", "list", "--porcelain"]).await?;
+    let parsed = parse_worktree_list(&out);
+    let mut results = Vec::with_capacity(parsed.len());
+    for (idx, item) in parsed.into_iter().enumerate() {
+        let canon = std::fs::canonicalize(&item.path).unwrap_or_else(|_| item.path.clone());
+        let is_main = idx == 0 || canon == main_repo;
+        let is_managed = !is_main && is_inside_managed_dir(&managed_dir, &canon);
+        let dirty = if canon.is_dir() {
+            is_worktree_dirty(&canon).await
+        } else {
+            false
+        };
+        let active_sessions = count_active_sessions(&canon, active_session_cwds);
+        results.push(WorktreeInfo {
+            path: canon.to_string_lossy().into_owned(),
+            branch: item.branch,
+            head_sha: item.head_sha,
+            is_main,
+            is_managed,
+            dirty,
+            active_sessions,
+        });
+    }
+    Ok(results)
+}
+
+/// 在受管目录 `<main_repo>/.meshagent-worktrees/<slug>` 按需创建独立 Worktree 与新分支。
+pub(super) async fn create_worktree(
+    dir: &Path,
+    branch_name: Option<&str>,
+    base_ref: Option<&str>,
+) -> Result<WorktreeInfo, WorkspaceError> {
+    let main_repo = resolve_main_repo_root(dir).await?;
+    let (branch, slug) = sanitize_branch_and_slug(branch_name)?;
+    let start_ref = match base_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => validate_ref_name(b)?.to_owned(),
+        None => "HEAD".to_owned(),
+    };
+    let managed_dir = main_repo.join(MANAGED_DIR_NAME);
+    tokio::fs::create_dir_all(&managed_dir)
+        .await
+        .map_err(|err| WorkspaceError::Io(format!("创建 Worktree 托管目录失败: {err}")))?;
+    let canon_managed = tokio::fs::canonicalize(&managed_dir)
+        .await
+        .map_err(|err| WorkspaceError::Io(format!("规范化 Worktree 托管目录失败: {err}")))?;
+    if !canon_managed.starts_with(&main_repo) {
+        return Err(WorkspaceError::InvalidPath(
+            "Worktree 托管目录越出仓库根目录".into(),
+        ));
+    }
+    ensure_excluded(&main_repo).await;
+
+    let target = canon_managed.join(&slug);
+    if target.exists() {
+        return Err(WorkspaceError::InvalidPath(format!(
+            "Worktree 目标目录已存在: {slug}"
+        )));
+    }
+    let target_str = target
+        .to_str()
+        .ok_or_else(|| WorkspaceError::InvalidPath("Worktree 路径不是 UTF-8".into()))?;
+    let out = run_git_io(
+        &main_repo,
+        &["worktree", "add", "-b", &branch, target_str, &start_ref],
+        None,
+        WORKTREE_TIMEOUT,
+    )
+    .await?;
+    if !out.ok {
+        let msg = out.stderr.trim();
+        return Err(WorkspaceError::Git(if msg.is_empty() {
+            "创建 Worktree 失败".into()
+        } else {
+            msg.to_owned()
+        }));
+    }
+    let canon_target = std::fs::canonicalize(&target).unwrap_or(target);
+    let head_sha = run_git(&canon_target, &["rev-parse", "--short=12", "HEAD"])
+        .await
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    Ok(WorktreeInfo {
+        path: canon_target.to_string_lossy().into_owned(),
+        branch: Some(branch),
+        head_sha,
+        is_main: false,
+        is_managed: true,
+        dirty: false,
+        active_sessions: 0,
+    })
+}
+
+/// 安全删除指定受管 Worktree（严禁删除主工作树、非受管目录、有活跃会话引用或含未提交改动的工作树）。
+pub(super) async fn remove_worktree(
+    dir: &Path,
+    path: &str,
+    active_session_cwds: &[String],
+) -> Result<(bool, Option<String>), WorkspaceError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(WorkspaceError::InvalidPath("Worktree 路径不能为空".into()));
+    }
+    let main_repo = resolve_main_repo_root(dir).await?;
+    let managed_dir = main_repo.join(MANAGED_DIR_NAME);
+    let target = PathBuf::from(trimmed);
+    let canon_target = std::fs::canonicalize(&target)
+        .map_err(|_| WorkspaceError::NotFound(format!("Worktree 不存在: {trimmed}")))?;
+
+    if canon_target == main_repo {
+        return Ok((false, Some("禁止删除主工作区目录".into())));
+    }
+    if !is_inside_managed_dir(&managed_dir, &canon_target) {
+        return Err(WorkspaceError::InvalidPath(
+            "仅允许清理 MeshAgent 托管目录内的 Worktree".into(),
+        ));
+    }
+    let list_out = run_git(&main_repo, &["worktree", "list", "--porcelain"]).await?;
+    let registered = parse_worktree_list(&list_out)
+        .into_iter()
+        .any(|item| std::fs::canonicalize(&item.path).unwrap_or(item.path) == canon_target);
+    if !registered {
+        return Ok((false, Some("目标路径不是已登记的 Git Worktree".into())));
+    }
+    let active_count = count_active_sessions(&canon_target, active_session_cwds);
+    if active_count > 0 {
+        return Ok((
+            false,
+            Some(format!(
+                "仍有 {active_count} 个未归档会话正在使用该 Worktree"
+            )),
+        ));
+    }
+    if is_worktree_dirty(&canon_target).await {
+        return Ok((
+            false,
+            Some("该 Worktree 存在未提交改动或未跟踪文件，已拒绝删除以保护代码".into()),
+        ));
+    }
+    let target_str = canon_target
+        .to_str()
+        .ok_or_else(|| WorkspaceError::InvalidPath("Worktree 路径不是 UTF-8".into()))?;
+    let out = run_git_io(
+        &main_repo,
+        &["worktree", "remove", target_str],
+        None,
+        WORKTREE_TIMEOUT,
+    )
+    .await?;
+    if !out.ok {
+        return Ok((false, Some(out.stderr.trim().to_owned())));
+    }
+    let _ = run_git(&main_repo, &["worktree", "prune"]).await;
+    Ok((true, None))
+}
+
+/// 批量清理所有「受管 + 干净 + 无活跃会话引用」的孤儿 Worktree。
+pub(super) async fn prune_worktrees(
+    dir: &Path,
+    active_session_cwds: &[String],
+) -> Result<(Vec<String>, Vec<String>), WorkspaceError> {
+    let main_repo = resolve_main_repo_root(dir).await?;
+    let all = list_worktrees(&main_repo, active_session_cwds).await?;
+    let mut removed = Vec::new();
+    let mut skipped = Vec::new();
+    for wt in all {
+        if wt.is_main || !wt.is_managed {
+            continue;
+        }
+        if wt.active_sessions > 0 {
+            skipped.push(format!(
+                "{}（{} 个会话使用中）",
+                wt.path, wt.active_sessions
+            ));
+            continue;
+        }
+        if wt.dirty {
+            skipped.push(format!("{}（有未提交改动）", wt.path));
+            continue;
+        }
+        match remove_worktree(&main_repo, &wt.path, active_session_cwds).await {
+            Ok((true, _)) => removed.push(wt.path),
+            Ok((false, reason)) => {
+                skipped.push(format!("{}（{}）", wt.path, reason.unwrap_or_default()))
+            }
+            Err(err) => skipped.push(format!("{}（{err}）", wt.path)),
+        }
+    }
+    let _ = run_git(&main_repo, &["worktree", "prune"]).await;
+    Ok((removed, skipped))
+}
+
+#[cfg(test)]
+#[path = "worktree_tests.rs"]
+mod tests;

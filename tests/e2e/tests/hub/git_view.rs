@@ -235,6 +235,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
                 session_id: sid.clone(),
                 path: Some(entry.path.clone()),
                 staged: entry.staged,
+                ignore_whitespace: false,
             },
         )
         .await?
@@ -261,6 +262,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             session_id: sid.clone(),
             path: None,
             staged: false,
+            ignore_whitespace: false,
         },
     )
     .await?
@@ -277,6 +279,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             session_id: sid.clone(),
             path: Some("stable.txt".into()),
             staged: false,
+            ignore_whitespace: false,
         },
     )
     .await?;
@@ -297,6 +300,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
                     session_id: sid.clone(),
                     path: Some(sensitive.into()),
                     staged: false,
+                    ignore_whitespace: false,
                 },
             )
             .await;
@@ -322,6 +326,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             session_id: sid.clone(),
             sha: head.sha.clone(),
             path: None,
+            ignore_whitespace: false,
         },
     )
     .await?
@@ -345,6 +350,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             session_id: sid.clone(),
             sha: head.sha.clone(),
             path: Some("子目录 app/中文 说明.txt".into()),
+            ignore_whitespace: false,
         },
     )
     .await?
@@ -371,6 +377,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
                 session_id: sid,
                 sha: head.sha.clone(),
                 path: Some(".env".into()),
+                ignore_whitespace: false,
             },
         )
         .await;
@@ -415,6 +422,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             session_id: non_git_sid,
             path: Some("note.txt".into()),
             staged: false,
+            ignore_whitespace: false,
         },
     )
     .await?

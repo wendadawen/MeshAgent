@@ -94,7 +94,7 @@ async fn git_graph_and_commit_detail_work_on_real_repo() -> Result<(), Workspace
     assert!(!graph.branches.is_empty());
     assert_eq!(graph.dirty_files.len(), 1);
     assert_eq!(graph.dirty_files[0].path, "dirty.txt");
-    let (dirty_diff, _) = ops.git_diff(&root, Some("dirty.txt"), false).await?;
+    let (dirty_diff, _) = ops.git_diff(&root, Some("dirty.txt"), false, false).await?;
     assert!(dirty_diff.contains("+untracked"));
     assert!(graph.commits.len() >= 2);
     let head = graph
@@ -118,7 +118,7 @@ async fn git_graph_and_commit_detail_work_on_real_repo() -> Result<(), Workspace
             .len(),
         1
     );
-    let detail = ops.git_commit_detail(&root, &head.sha, None).await?;
+    let detail = ops.git_commit_detail(&root, &head.sha, None, false).await?;
     assert_eq!(detail.sha, head.sha);
     assert!(
         detail
@@ -285,28 +285,28 @@ async fn load_git_diff_blocks_symlink_bypasses_and_reads_special_filenames() {
     std::fs::write(repo.join(":draft.md"), "d2\n").expect("改 :draft.md");
 
     assert!(matches!(
-        git_graph::load_git_diff(&repo, &data, Some(".env"), false).await,
+        git_graph::load_git_diff(&repo, &data, Some(".env"), false, false).await,
         Err(WorkspaceError::FileAccessDenied(_))
     ));
     assert!(matches!(
-        git_graph::load_git_diff(&repo, &data, Some("a/link"), false).await,
+        git_graph::load_git_diff(&repo, &data, Some("a/link"), false, false).await,
         Err(WorkspaceError::FileAccessDenied(_))
     ));
-    let (all_diff, _) = git_graph::load_git_diff(&repo, &data, None, false)
+    let (all_diff, _) = git_graph::load_git_diff(&repo, &data, None, false, false)
         .await
         .expect("读取全仓 diff");
     assert!(!all_diff.contains("committed_top"));
     assert!(!all_diff.contains("committed_sub"));
 
-    let (v_diff, _) = git_graph::load_git_diff(&repo, &data, Some("docs/v1..v2.md"), false)
+    let (v_diff, _) = git_graph::load_git_diff(&repo, &data, Some("docs/v1..v2.md"), false, false)
         .await
         .expect("读取 docs/v1..v2.md");
     assert!(v_diff.contains("+v2"));
-    let (dash_diff, _) = git_graph::load_git_diff(&repo, &data, Some("-notes.txt"), false)
+    let (dash_diff, _) = git_graph::load_git_diff(&repo, &data, Some("-notes.txt"), false, false)
         .await
         .expect("读取 -notes.txt");
     assert!(dash_diff.contains("+n2"));
-    let (colon_diff, _) = git_graph::load_git_diff(&repo, &data, Some(":draft.md"), false)
+    let (colon_diff, _) = git_graph::load_git_diff(&repo, &data, Some(":draft.md"), false, false)
         .await
         .expect("读取 :draft.md");
     assert!(colon_diff.contains("+d2"));
@@ -356,7 +356,7 @@ async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_sensit
         .ok_or_else(|| WorkspaceError::Git("missing head".into()))?;
 
     // 整次提交被前排大 HTML 截断在 256 KB，尾部小文件不在整包 diff 中。
-    let whole = ops.git_commit_detail(&root, &head.sha, None).await?;
+    let whole = ops.git_commit_detail(&root, &head.sha, None, false).await?;
     assert!(whole.truncated);
     assert!(whole.files.iter().any(|f| f.path == "z_中文日志.md"));
     assert!(whole.files.iter().all(|f| f.path != ".env"));
@@ -364,20 +364,21 @@ async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_sensit
 
     // 按单文件拉取时，直接得到该文件的完整未截断 diff；敏感路径依然拦截。
     let tail = ops
-        .git_commit_detail(&root, &head.sha, Some("z_中文日志.md"))
+        .git_commit_detail(&root, &head.sha, Some("z_中文日志.md"), false)
         .await?;
     assert!(!tail.truncated);
     assert!(tail.diff.contains("+第一行"));
     assert!(tail.diff.contains("+第二行"));
 
     let big = ops
-        .git_commit_detail(&root, &head.sha, Some("a_huge.html"))
+        .git_commit_detail(&root, &head.sha, Some("a_huge.html"), false)
         .await?;
     assert!(big.truncated);
     assert!(!big.diff.is_empty());
 
     assert!(matches!(
-        ops.git_commit_detail(&root, &head.sha, Some(".env")).await,
+        ops.git_commit_detail(&root, &head.sha, Some(".env"), false)
+            .await,
         Err(WorkspaceError::FileAccessDenied(_))
     ));
 

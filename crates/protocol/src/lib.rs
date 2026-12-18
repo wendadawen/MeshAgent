@@ -31,9 +31,10 @@ pub use model::{
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 pub use workspace::{
     BgTaskInfo, BgTaskKind, BgTaskStatus, CdpTargetInfo, FileChunk, FileContent, FileEntry,
-    FileSearchMatch, GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile,
-    SessionProcessEntry, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebControlHolder,
-    WebControlState, WebDialogKind, WebFileChooserMode, WebPointerAction, WebSelectOption,
+    FileSearchMatch, GitBranchDiff, GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange,
+    GitStatusFile, SessionProcessEntry, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
+    WebControlHolder, WebControlState, WebDialogKind, WebFileChooserMode, WebPointerAction,
+    WebSelectOption, WorktreeInfo,
 };
 
 #[cfg(test)]
@@ -45,14 +46,15 @@ mod ts_export {
         ApprovalDecision, ApprovalRequest, AutoCompactSpec, BgTaskInfo, BgTaskKind, BgTaskStatus,
         CdpTargetInfo, CollabChild, CollabTurn, CollabTurnStatus, Command, ContextResetKind,
         ContextSample, DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload, Event, EventEnvelope,
-        ExternalMcpServer, FileContent, FileEntry, FileSearchMatch, GitBranchInfo, GitCommitDetail,
-        GitCommitInfo, GitFileChange, GitStatusFile, HubScope, HubSettings, ImageAttachment,
-        LinkInfo, ModelInfo, ModelPref, ModelPrefs, ModelSelection, PermissionMode, ProviderInfo,
-        ProviderKind, ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage,
-        QuotaBucket, Reply, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo,
-        SessionStats, SessionStatus, StreamChannel, TurnInference, TurnKind, TurnUsage,
-        WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebControlHolder, WebControlState,
-        WebDialogKind, WebFileChooserMode, WebPointerAction, WebSelectOption,
+        ExternalMcpServer, FileContent, FileEntry, FileSearchMatch, GitBranchDiff, GitBranchInfo,
+        GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile, HubScope, HubSettings,
+        ImageAttachment, LinkInfo, ModelInfo, ModelPref, ModelPrefs, ModelSelection,
+        PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionItem, QuestionOption,
+        QuestionRequest, QueuedMessage, QuotaBucket, Reply, ServerInfo, Session,
+        SessionProcessEntry, SessionProcessInfo, SessionStats, SessionStatus, StreamChannel,
+        TurnInference, TurnKind, TurnUsage, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
+        WebControlHolder, WebControlState, WebDialogKind, WebFileChooserMode, WebPointerAction,
+        WebSelectOption, WorktreeInfo,
     };
 
     #[test]
@@ -112,10 +114,12 @@ mod ts_export {
             FileContent::export_all_to(&out_dir),
             FileSearchMatch::export_all_to(&out_dir),
             GitBranchInfo::export_all_to(&out_dir),
+            GitBranchDiff::export_all_to(&out_dir),
             GitCommitInfo::export_all_to(&out_dir),
             GitFileChange::export_all_to(&out_dir),
             GitStatusFile::export_all_to(&out_dir),
             GitCommitDetail::export_all_to(&out_dir),
+            WorktreeInfo::export_all_to(&out_dir),
             SessionProcessEntry::export_all_to(&out_dir),
             WebBrowserInfo::export_all_to(&out_dir),
             CdpTargetInfo::export_all_to(&out_dir),

@@ -138,6 +138,34 @@ pub struct GitCommitDetail {
     pub truncated: bool,
 }
 
+/// 当前分支相对基线分支（`merge-base...HEAD`）的总改动文件清单与有界 diff。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+pub struct GitBranchDiff {
+    pub current_branch: Option<String>,
+    pub base_ref: Option<String>,
+    pub files: Vec<GitFileChange>,
+    pub diff: String,
+    pub truncated: bool,
+    /// 无法计算对比时的友好说明（如游离 HEAD、未找到基线分支或无差异）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub note: Option<String>,
+}
+
+/// 按需创建的会话级 Git Worktree 信息（仅托管于仓库专用安全子目录）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+pub struct WorktreeInfo {
+    pub path: String,
+    pub branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub is_main: bool,
+    pub is_managed: bool,
+    pub dirty: bool,
+    pub active_sessions: u32,
+}
+
 /// 当前会话的进程树节点。CPU 占用以 0.1% 为单位；is_root 标识不可由子进程按钮终止的 Agent 主进程。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]

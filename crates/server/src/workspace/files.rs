@@ -1,6 +1,5 @@
 //! 本机目录选择与工作区只读文件浏览、预览及搜索（严格路径沙箱禁越界）。
 
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
@@ -10,24 +9,11 @@ use crate::workspace::external_files;
 use crate::workspace::files_git;
 use crate::workspace::traits::{DirListing, FileSystem, WorkspaceError};
 
-use super::file_content::{is_probably_binary, read_file_chunk, read_file_content};
+use super::file_content::{read_file_chunk, read_file_content};
+use super::file_search;
 
-const MAX_SEARCH_MATCHES: usize = 120;
-const MAX_SEARCH_FILE_BYTES: u64 = 512 * 1024;
-const MAX_WALK_FILES: usize = 6_000;
-const MAX_WALK_ENTRIES: usize = 24_000;
-const MAX_PREVIEW_CHARS: usize = 200;
-
-const IGNORED_DIRS: &[&str] = &[
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    ".next",
-    ".nuxt",
-    ".venv",
-    "__pycache__",
-];
+#[cfg(test)]
+use file_search::{MAX_SEARCH_FILE_BYTES, MAX_SEARCH_MATCHES};
 
 /// 本机文件系统实现。
 #[derive(Debug, Clone)]
@@ -288,112 +274,10 @@ impl FileSystem for LocalFileSystem {
         }
         let (canon_root, _) = resolve_jailed_path(root, None).await?;
         let data_dir = self.data_dir.clone();
-        tokio::task::spawn_blocking(move || search_blocking(&canon_root, &data_dir, &needle))
+        file_search::search_workspace(canon_root, data_dir, needle)
             .await
             .map_err(|err| WorkspaceError::Io(err.to_string()))
     }
-}
-
-fn search_blocking(root: &Path, data_dir: &Path, needle: &str) -> Vec<FileSearchMatch> {
-    let mut name_matches = Vec::new();
-    let mut content_matches = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    let mut visited = 0usize;
-    let mut remaining = MAX_WALK_ENTRIES;
-    let policy = external_files::PathPolicy::new(data_dir);
-
-    while let Some(dir) = stack.pop() {
-        if name_matches.len() >= MAX_SEARCH_MATCHES || visited >= MAX_WALK_FILES || remaining == 0 {
-            break;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        // 预算覆盖目录、跳过项和读取错误，在收集排序前限流。
-        let mut children: Vec<PathBuf> = entries
-            .take(remaining)
-            .inspect(|_| remaining -= 1)
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .collect();
-        children.sort();
-        for path in children {
-            if name_matches.len() >= MAX_SEARCH_MATCHES || visited >= MAX_WALK_FILES {
-                break;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name == ".git" {
-                continue;
-            }
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                if !IGNORED_DIRS.contains(&name) {
-                    stack.push(path);
-                }
-                continue;
-            }
-            if !meta.is_file() {
-                continue;
-            }
-            // 硬拦截敏感凭据/密钥文件，杜绝经工作区全文检索（WorkspaceSearchFiles）外泄 .env / *.key / auth.json 等。
-            if policy.is_sensitive(&path) {
-                continue;
-            }
-            visited += 1;
-            let Some(rel) = path.strip_prefix(root).ok().and_then(to_slash_path) else {
-                continue;
-            };
-            if rel.to_lowercase().contains(needle) {
-                name_matches.push(FileSearchMatch {
-                    path: rel.clone(),
-                    line: None,
-                    preview: None,
-                });
-            }
-            let content_cap = MAX_SEARCH_MATCHES.saturating_sub(name_matches.len());
-            if content_matches.len() >= content_cap || meta.len() > MAX_SEARCH_FILE_BYTES {
-                continue;
-            }
-            let Ok(file) = std::fs::File::open(&path) else {
-                continue;
-            };
-            let mut bytes = Vec::new();
-            if !file.metadata().is_ok_and(|m| m.is_file())
-                || file
-                    .take(MAX_SEARCH_FILE_BYTES + 1)
-                    .read_to_end(&mut bytes)
-                    .is_err()
-                || bytes.len() as u64 > MAX_SEARCH_FILE_BYTES
-                || is_probably_binary(&bytes)
-            {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&bytes);
-            for (idx, line) in text.lines().enumerate() {
-                if line.to_lowercase().contains(needle) {
-                    let trimmed = line.trim();
-                    let preview: String = trimmed.chars().take(MAX_PREVIEW_CHARS).collect();
-                    content_matches.push(FileSearchMatch {
-                        path: rel.clone(),
-                        line: Some((idx + 1) as u32),
-                        preview: Some(preview),
-                    });
-                    if content_matches.len() >= content_cap {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    name_matches.extend(content_matches);
-    name_matches.truncate(MAX_SEARCH_MATCHES);
-    name_matches
 }
 
 #[cfg(test)]

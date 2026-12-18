@@ -3,6 +3,8 @@
 mod collab;
 mod model_prefs;
 mod web;
+#[path = "router/workspace.rs"]
+mod workspace_routes;
 
 use mesh_protocol::{
     Command, ErrorCode, ErrorPayload, Event, HubScope, HubSettings, Reply, RpcResult,
@@ -13,7 +15,6 @@ use std::sync::Arc;
 use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
 use crate::gateway::idempotency::IdempotencyCache;
-use crate::gateway::mcp::validate_and_normalize_mcp;
 use crate::gateway::settings;
 use crate::gateway::workspace;
 use crate::sessions::{CreateSessionParams, SwitchAgentParams};
@@ -395,52 +396,18 @@ pub(crate) async fn dispatch(
         Command::SleepSession { session_id } => {
             session_reply(state, state.sessions.sleep_session(&session_id).await).await
         }
-        Command::ListExternalMcps => list_external_mcps_reply(state).await,
-        Command::SaveExternalMcp { server } => {
-            let normalized = match validate_and_normalize_mcp(server) {
-                Ok(item) => item,
-                Err(error) => return fail(error),
-            };
-            if let Err(error) = state.store.save_external_mcp(&normalized).await {
-                return fail(error);
-            }
-            after_mcp_change(state).await
-        }
-        Command::DeleteExternalMcp { name } => {
-            let trimmed = name.trim();
-            match state.store.delete_external_mcp(trimmed).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    return fail(ErrorPayload::new(
-                        ErrorCode::NotFound,
-                        format!("外部 MCP 不存在: {trimmed}"),
-                    ));
-                }
-                Err(error) => return fail(error),
-            }
-            after_mcp_change(state).await
-        }
-        Command::ReadServerLog { tail_lines } => {
-            let dir = std::path::PathBuf::from(&state.meta.data_dir);
-            let lines = tail_lines.unwrap_or(400);
-            match tokio::task::spawn_blocking(move || {
-                crate::logging::read_server_log_tail(&dir, lines)
-            })
-            .await
-            {
-                Ok(Ok((path, content, truncated, size_bytes))) => ok(Reply::ServerLog {
-                    path,
-                    content,
-                    truncated,
-                    size_bytes,
-                }),
-                Ok(Err(err)) => fail(ErrorPayload::new(ErrorCode::Workspace, err)),
-                Err(err) => fail(ErrorPayload::new(ErrorCode::Workspace, err.to_string())),
-            }
+        Command::ReadServerLog { .. }
+        | Command::ListExternalMcps
+        | Command::SaveExternalMcp { .. }
+        | Command::DeleteExternalMcp { .. } => {
+            workspace_routes::dispatch_misc(state, command).await
         }
         other => match web::dispatch_if_web(state, other).await {
             Ok(result) => result,
-            Err(cmd) => workspace::dispatch(state, conn_id, *cmd).await,
+            Err(cmd) => match workspace_routes::dispatch_if_git_or_worktree(state, *cmd).await {
+                Ok(result) => result,
+                Err(cmd) => workspace::dispatch(state, conn_id, *cmd).await,
+            },
         },
     }
 }
@@ -548,19 +515,6 @@ async fn session_reply(
     }
 }
 
-async fn list_external_mcps_reply(state: &AppState) -> RpcResult {
-    match state.store.list_external_mcps().await {
-        Ok(servers) => ok(Reply::ExternalMcps { servers }),
-        Err(error) => fail(error),
-    }
-}
-
-async fn after_mcp_change(state: &AppState) -> RpcResult {
-    state.sessions.mark_all_mcp_dirty().await;
-    notify_hub(state, HubScope::Mcps).await;
-    list_external_mcps_reply(state).await
-}
-
 fn ack(result: Result<(), crate::sessions::SessionError>) -> RpcResult {
     result.map_or_else(fail, |()| ok(Reply::Ok))
 }
@@ -573,7 +527,7 @@ pub(crate) fn fail(error: impl Into<ErrorPayload>) -> RpcResult {
     RpcResult::Err(error.into())
 }
 
-async fn notify_hub(state: &AppState, scope: HubScope) {
+pub(super) async fn notify_hub(state: &AppState, scope: HubScope) {
     if let Err(err) = state
         .sessions
         .publish_global(Event::HubInvalidated { scope })

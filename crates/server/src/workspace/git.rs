@@ -5,12 +5,12 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mesh_protocol::GitCommitDetail;
+use mesh_protocol::{GitBranchDiff, GitCommitDetail, WorktreeInfo};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-use crate::workspace::git_graph;
 use crate::workspace::traits::{GitGraphData, GitOps, WorkspaceError};
+use crate::workspace::{git_branch_diff, git_graph, worktree};
 
 const STDOUT_LIMIT: usize = 2 * 1024 * 1024;
 const STDERR_LIMIT: usize = 64 * 1024;
@@ -56,8 +56,9 @@ impl GitOps for LocalGitOps {
         dir: &Path,
         path: Option<&str>,
         staged: bool,
+        ignore_whitespace: bool,
     ) -> Result<(String, bool), WorkspaceError> {
-        git_graph::load_git_diff(dir, &self.data_dir, path, staged).await
+        git_graph::load_git_diff(dir, &self.data_dir, path, staged, ignore_whitespace).await
     }
 
     async fn git_commit_detail(
@@ -65,8 +66,60 @@ impl GitOps for LocalGitOps {
         dir: &Path,
         sha: &str,
         path: Option<&str>,
+        ignore_whitespace: bool,
     ) -> Result<GitCommitDetail, WorkspaceError> {
-        git_graph::load_git_commit_detail(dir, &self.data_dir, sha, path).await
+        git_graph::load_git_commit_detail(dir, &self.data_dir, sha, path, ignore_whitespace).await
+    }
+
+    async fn git_branch_diff(
+        &self,
+        dir: &Path,
+        base_ref: Option<&str>,
+        path: Option<&str>,
+        ignore_whitespace: bool,
+    ) -> Result<GitBranchDiff, WorkspaceError> {
+        git_branch_diff::load_git_branch_diff(
+            dir,
+            &self.data_dir,
+            base_ref,
+            path,
+            ignore_whitespace,
+        )
+        .await
+    }
+
+    async fn list_worktrees(
+        &self,
+        dir: &Path,
+        active_session_cwds: &[String],
+    ) -> Result<Vec<WorktreeInfo>, WorkspaceError> {
+        worktree::list_worktrees(dir, active_session_cwds).await
+    }
+
+    async fn create_worktree(
+        &self,
+        dir: &Path,
+        branch_name: Option<&str>,
+        base_ref: Option<&str>,
+    ) -> Result<WorktreeInfo, WorkspaceError> {
+        worktree::create_worktree(dir, branch_name, base_ref).await
+    }
+
+    async fn remove_worktree(
+        &self,
+        dir: &Path,
+        path: &str,
+        active_session_cwds: &[String],
+    ) -> Result<(bool, Option<String>), WorkspaceError> {
+        worktree::remove_worktree(dir, path, active_session_cwds).await
+    }
+
+    async fn prune_worktrees(
+        &self,
+        dir: &Path,
+        active_session_cwds: &[String],
+    ) -> Result<(Vec<String>, Vec<String>), WorkspaceError> {
+        worktree::prune_worktrees(dir, active_session_cwds).await
     }
 }
 

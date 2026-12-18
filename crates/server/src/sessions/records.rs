@@ -341,6 +341,31 @@ impl SessionManager {
     }
 
     /// 置顶或取消置顶顶层未归档会话；不修改 `updated_at`，保持相对活跃时间真实准确。
+    /// 仅允许在空闲/出错态将顶层未归档会话的工作目录绑定至指定路径（如按需创建的隔离 Worktree）。
+    pub async fn set_session_cwd(
+        &self,
+        session_id: &str,
+        cwd: String,
+    ) -> Result<Session, SessionError> {
+        let _ = self.sleep_session(session_id).await;
+        self.try_mutate(session_id, true, move |session| {
+            if session.parent_id.is_some() {
+                return Err(SessionError::InvalidInput(
+                    "子会话不能单独切换工作目录".into(),
+                ));
+            }
+            if session.archived {
+                return Err(SessionError::Archived);
+            }
+            if crate::sessions::live::is_busy(session.status) {
+                return Err(SessionError::Busy);
+            }
+            session.cwd = Some(cwd);
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn pin_session(
         &self,
         session_id: &str,

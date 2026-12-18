@@ -32,7 +32,7 @@ fn validate_sha(sha: &str) -> Result<&str, WorkspaceError> {
     Ok(trimmed)
 }
 
-fn validate_ref_name(name: &str) -> Result<&str, WorkspaceError> {
+pub(super) fn validate_ref_name(name: &str) -> Result<&str, WorkspaceError> {
     let trimmed = name.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('-')
@@ -45,7 +45,7 @@ fn validate_ref_name(name: &str) -> Result<&str, WorkspaceError> {
     Ok(trimmed)
 }
 
-fn truncate_diff(raw: String) -> (String, bool) {
+pub(super) fn truncate_diff(raw: String) -> (String, bool) {
     if raw.len() > MAX_DIFF_BYTES {
         let mut end = MAX_DIFF_BYTES;
         while end > 0 && !raw.is_char_boundary(end) {
@@ -153,10 +153,14 @@ pub(super) async fn load_git_graph(
         run_git(&repo_root, &arg_refs),
     );
     let status_out = status_res?;
+    let canon_repo = std::fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
+    let repo_root_str = Some(canon_repo.to_string_lossy().into_owned());
     let dirty_files = with_repo_paths(&repo_root, data_dir, move |paths| {
         parse_status_files_z(&status_out, paths)
     })
     .await?;
+    let dirty_dirs =
+        super::git_branch_diff::collect_session_dirty_dirs(&canon_repo, dir, &dirty_files);
     let branch_out = match branch_res {
         Ok(out) => out,
         Err(err) => {
@@ -203,6 +207,8 @@ pub(super) async fn load_git_graph(
             return Ok(GitGraphData {
                 current_branch,
                 dirty_files,
+                dirty_dirs,
+                repo_root: repo_root_str,
                 branches,
                 commits: Vec::new(),
             });
@@ -246,6 +252,8 @@ pub(super) async fn load_git_graph(
     Ok(GitGraphData {
         current_branch,
         dirty_files,
+        dirty_dirs,
+        repo_root: repo_root_str,
         branches,
         commits,
     })
@@ -297,7 +305,11 @@ fn parse_commits(log_out: &str) -> Vec<GitCommitInfo> {
     commits
 }
 
-async fn check_diff_path(repo: &Path, data: &Path, path: &str) -> Result<(), WorkspaceError> {
+pub(super) async fn check_diff_path(
+    repo: &Path,
+    data: &Path,
+    path: &str,
+) -> Result<(), WorkspaceError> {
     let path = path.to_owned();
     if with_repo_paths(repo, data, move |paths| paths.sensitive(&path)).await? {
         return Err(WorkspaceError::FileAccessDenied(
@@ -324,6 +336,7 @@ pub(super) async fn load_git_diff(
     data_dir: &Path,
     path: Option<&str>,
     staged: bool,
+    ignore_whitespace: bool,
 ) -> Result<(String, bool), WorkspaceError> {
     let clean_path = path
         .filter(|s| !s.is_empty())
@@ -345,6 +358,9 @@ pub(super) async fn load_git_diff(
     ];
     if staged {
         args.push("--cached");
+    }
+    if ignore_whitespace {
+        args.push("-w");
     }
     if let Some(p) = clean_path {
         args.push("--");
@@ -416,6 +432,7 @@ pub(super) async fn load_git_commit_detail(
     data_dir: &Path,
     sha: &str,
     path: Option<&str>,
+    ignore_whitespace: bool,
 ) -> Result<GitCommitDetail, WorkspaceError> {
     let sha = validate_sha(sha)?;
     let clean_path = path
@@ -427,17 +444,18 @@ pub(super) async fn load_git_commit_detail(
     };
     if let Some(p) = clean_path {
         check_diff_path(&repo_root, data_dir, p).await?;
-        let diff_args = [
+        let mut diff_args = vec![
             "--literal-pathspecs",
             "show",
             "--format=",
             "--patch",
             "--no-ext-diff",
             "--no-textconv",
-            sha,
-            "--",
-            p,
         ];
+        if ignore_whitespace {
+            diff_args.push("-w");
+        }
+        diff_args.extend([sha, "--", p]);
         let (raw_diff, diff_capped) = run_git_bounded(&repo_root, &diff_args).await?;
         let (diff, truncated) = filtered_diff(&repo_root, data_dir, raw_diff).await?;
         return Ok(GitCommitDetail {
@@ -453,14 +471,17 @@ pub(super) async fn load_git_commit_detail(
     let meta_args = ["show", "-s", "--format=%H%x1f%an%x1f%at%x1f%B", sha];
     let status_args = ["show", "--name-status", "-z", "--format=", sha];
     let numstat_args = ["show", "--numstat", "-z", "--format=", sha];
-    let diff_args = [
+    let mut diff_args = vec![
         "show",
         "--format=",
         "--patch",
         "--no-ext-diff",
         "--no-textconv",
-        sha,
     ];
+    if ignore_whitespace {
+        diff_args.push("-w");
+    }
+    diff_args.push(sha);
     let (meta_res, status_res, numstat_res, diff_res) = tokio::join!(
         run_git(&repo_root, &meta_args),
         run_git_bounded(&repo_root, &status_args),
