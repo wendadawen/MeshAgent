@@ -61,7 +61,7 @@ async fn restores_model_and_native_thread_directly_across_restart() -> Result<()
     })
     .await?;
 
-    // 切回原 Agent：直接恢复保存的模型参数与原生线程标识，不拼装或注入跨 Agent 交接正文。
+    // 切回原 Agent：恢复保存的模型参数与原生线程标识，并仅注入离开期间其他 Agent 的增量摘要。
     let restored = h
         .manager
         .switch_session_agent(switch(id, ProviderKind::Mock))
@@ -93,7 +93,18 @@ async fn restores_model_and_native_thread_directly_across_restart() -> Result<()
     })
     .await?;
     let log = h.log.lock().await;
-    assert_eq!(log.last().map(String::as_str), Some("NEXT-A"));
+    let last_prompt = log.last().map(String::as_str).unwrap_or_default();
+    assert!(
+        last_prompt.starts_with("[本会话已切回当前 Agent")
+            && last_prompt.contains("[用户消息]\nNEW-B-CHANGE")
+            && last_prompt.ends_with("[用户最新消息]\nNEXT-A"),
+        "切回 A 应注入 B 的增量上下文，实际收到: {last_prompt}"
+    );
+    // FakeDriver 会原样回显输入，确认 A 自身旧轮次不是作为独立历史消息被重复拉回（仅可能出现在 B 的回显正文里）。
+    assert!(
+        last_prompt.find("NEW-B-CHANGE") < last_prompt.find("OLD-A-ANCHOR"),
+        "切回 A 必须以 B 的增量轮次开头，而非重放 A 自身旧轮次: {last_prompt}"
+    );
     drop(log);
     assert_eq!(
         h.opens.lock().await.last(),
@@ -227,7 +238,7 @@ async fn switch_detaches_slow_driver_async_and_sends_direct_followup() -> Result
         .map_err(|_| "后台未异步调用旧驱动 stop()".to_owned())?;
     stop_release.notify_one();
 
-    // 下一条消息直接送达新 Agent，不拼接交接上下文。
+    // 下一条消息注入轻量增量交接上下文送达新 Agent（且不修改落盘原文、不写 handoff-raw.md）。
     manager
         .send_message(id, "FOLLOWUP-PROMPT", Vec::new(), false)
         .await
@@ -237,7 +248,11 @@ async fn switch_detaches_slow_driver_async_and_sends_direct_followup() -> Result
     })
     .await?;
     let prompts = log.lock().await;
-    assert_eq!(prompts.last().map(String::as_str), Some("FOLLOWUP-PROMPT"));
+    let last_prompt = prompts.last().map(String::as_str).unwrap_or_default();
+    assert!(
+        last_prompt.contains("FIRST-TURN") && last_prompt.ends_with("FOLLOWUP-PROMPT"),
+        "新切入 Agent 应收到上一 Agent 的交接摘要，实际收到: {last_prompt}"
+    );
     drop(prompts);
 
     manager.shutdown_all().await;

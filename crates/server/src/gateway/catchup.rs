@@ -1,5 +1,8 @@
 //! 连接私有的补齐页。允许查询和归属检查被抢占，实际出队与推进游标之间没有 await。
-use super::{AppState, CATCHUP_CHUNK_LIMIT, ChildSessionCache, OutboundWriter};
+use super::{
+    AppState, CATCHUP_CHUNK_LIMIT, CatchupBudget, ChildSessionCache, OutboundWriter,
+    build_resync_events,
+};
 use crate::storage::StoreError;
 use futures_util::future::BoxFuture;
 use mesh_protocol::{EventEnvelope, ServerFrame};
@@ -11,19 +14,76 @@ pub(in crate::gateway) struct CatchupPage<'a> {
     // select! 被心跳等分支抢占后，从同一查询恢复；避免重复读页及遗留附件阻塞任务。
     loading: Option<BoxFuture<'a, Result<Vec<EventEnvelope>, StoreError>>>,
     rows: VecDeque<(EventEnvelope, Option<bool>)>,
+    resync_pending: VecDeque<EventEnvelope>,
+    resync_target: Option<u64>,
+    force_resync: bool,
+    budget: CatchupBudget,
     exhausted: bool,
     #[cfg(test)]
     reads: usize,
+    #[cfg(test)]
+    fell_back: bool,
 }
 
 impl<'a> CatchupPage<'a> {
+    /// 标记需要直接退回轻量快照重同步（例如客户端携带了超前于服务端的 `since_seq`）。
+    pub(in crate::gateway) fn schedule_resync(&mut self, target_seq: u64) {
+        self.rows.clear();
+        self.loading = None;
+        self.force_resync = true;
+        self.resync_target = Some(target_seq);
+        self.exhausted = true;
+    }
+
+    /// 是否仍有未完成的快照重同步帧待下发。
+    pub(in crate::gateway) fn has_pending_resync(&self) -> bool {
+        self.force_resync || !self.resync_pending.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(in crate::gateway) fn with_budget(budget: CatchupBudget) -> Self {
+        Self {
+            budget,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(test)]
     pub(in crate::gateway) async fn step(
         &mut self,
         writer: &OutboundWriter,
         state: &'a AppState,
         child_cache: &mut ChildSessionCache,
-        mut cursor: u64,
+        cursor: u64,
     ) -> (u64, bool, bool) {
+        self.step_to(writer, state, child_cache, cursor, None).await
+    }
+
+    pub(in crate::gateway) async fn step_to(
+        &mut self,
+        writer: &OutboundWriter,
+        state: &'a AppState,
+        child_cache: &mut ChildSessionCache,
+        mut cursor: u64,
+        target_seq: Option<u64>,
+    ) -> (u64, bool, bool) {
+        if self.force_resync {
+            let target = self
+                .resync_target
+                .or(target_seq)
+                .unwrap_or(cursor)
+                .max(cursor);
+            self.force_resync = false;
+            self.resync_target = Some(target);
+            self.resync_pending = build_resync_events(state, target).await.into();
+            #[cfg(test)]
+            {
+                self.fell_back = true;
+            }
+        }
+        if !self.resync_pending.is_empty() {
+            return self.drain_resync(writer, cursor);
+        }
         if self.rows.is_empty() {
             let query = self
                 .loading
@@ -49,7 +109,27 @@ impl<'a> CatchupPage<'a> {
                 *skip = Some(child_cache.should_skip_for_link(state, env).await);
             }
         }
-        while let Some((_, skip)) = self.rows.front() {
+        while let Some((env, skip)) = self.rows.front() {
+            if *skip != Some(true) && !self.budget.try_consume(env) {
+                let target = match target_seq {
+                    Some(t) => t.max(cursor),
+                    None => state.store.latest_seq().await.unwrap_or(cursor).max(cursor),
+                };
+                tracing::info!(
+                    cursor,
+                    target,
+                    "断线补齐超出条数或体积上限，优雅退回快照重同步"
+                );
+                self.rows.clear();
+                self.exhausted = true;
+                self.resync_target = Some(target);
+                self.resync_pending = build_resync_events(state, target).await.into();
+                #[cfg(test)]
+                {
+                    self.fell_back = true;
+                }
+                return self.drain_resync(writer, cursor);
+            }
             let permit = if *skip == Some(true) {
                 None
             } else {
@@ -68,6 +148,21 @@ impl<'a> CatchupPage<'a> {
             }
         }
         (cursor, true, self.exhausted)
+    }
+
+    fn drain_resync(&mut self, writer: &OutboundWriter, cursor: u64) -> (u64, bool, bool) {
+        while !self.resync_pending.is_empty() {
+            let permit = match writer.data_tx.try_reserve() {
+                Ok(permit) => permit,
+                Err(TrySendError::Full(_)) => return (cursor, true, false),
+                Err(TrySendError::Closed(_)) => return (cursor, false, true),
+            };
+            if let Some(envelope) = self.resync_pending.pop_front() {
+                permit.send((ServerFrame::Event { envelope }, None));
+            }
+        }
+        let next = self.resync_target.take().unwrap_or(cursor).max(cursor);
+        (next, true, true)
     }
 }
 

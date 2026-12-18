@@ -19,6 +19,10 @@ pub(in crate::sessions) async fn try_steer(
     text: &str,
     images: &[ImageAttachment],
 ) -> Result<bool, SessionError> {
+    // 忙态斜杠命令（如 /compact、/clear 或自定义命令）绝不走轮内插话，一律排入等待队列。
+    if text.trim_start().starts_with('/') {
+        return Ok(false);
+    }
     let (session_id, turn_id, driver) = {
         let state = live.inner.lock().await;
         if state.session.status != SessionStatus::Running

@@ -437,6 +437,7 @@ async fn switch_profiles_legacy_event_compat_and_batched_resume_commit() -> Resu
         thinking: false,
         context_tier: Some("256k".into()),
         external_id: Some("ext-agy-1".into()),
+        last_seq: 12,
     };
     s.provider = ProviderKind::Claude;
     s.model = "claude-sonnet".into();
@@ -463,6 +464,7 @@ async fn switch_profiles_legacy_event_compat_and_batched_resume_commit() -> Resu
     let legacy_profiles = store.get_agent_profiles("s1").await?;
     assert_eq!(legacy_profiles.len(), 1);
     assert_eq!(legacy_profiles[0].external_id.as_deref(), Some("ext-old"));
+    assert_eq!(legacy_profiles[0].last_seq, 0);
 
     // 2. 存量 v4 库中遗留的 session_cleared、context_updated(reset=clear) 与旧版单题 question_requested 均无损兼容解码。
     sqlx::query(

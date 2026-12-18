@@ -45,6 +45,9 @@ pub struct AgentProfile {
     pub context_tier: Option<String>,
     #[serde(default)]
     pub external_id: Option<String>,
+    /// 该 Agent 最近一次离开或已注入交接摘要时看到的全局事件序号（老库缺省为 0）。
+    #[serde(default)]
+    pub last_seq: u64,
 }
 
 impl AgentProfile {
@@ -72,6 +75,15 @@ pub trait Store: Send + Sync {
     async fn save_session(&self, session: &Session) -> Result<(), StoreError>;
     /// 读取会话内保存的各 Agent 模型参数与原生线程标识。
     async fn get_agent_profiles(&self, session_id: &str) -> Result<Vec<AgentProfile>, StoreError>;
+    /// 仅更新会话内保存的各 Agent 线程档案（供交接摘要注入后幂等推进 `last_seq`，不覆盖并发更新的会话快照）。
+    async fn save_agent_profiles(
+        &self,
+        session_id: &str,
+        profiles: &[AgentProfile],
+    ) -> Result<(), StoreError> {
+        let _ = (session_id, profiles);
+        Ok(())
+    }
     /// 原子写入会话快照、各 Agent 线程档案与切换事件，避免重启看到缺半的切换状态。
     async fn save_session_switch_events(
         &self,

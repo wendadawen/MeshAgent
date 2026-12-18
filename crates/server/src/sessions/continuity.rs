@@ -10,7 +10,7 @@ const MAX_SCAN_EVENTS: u32 = 256;
 const MAX_RECOVERY_BYTES: usize = 32 * 1024;
 const MAX_TOOL_OUTPUT_BYTES: usize = 2048;
 
-fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+pub(super) fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
     }
@@ -21,7 +21,7 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-fn truncate_to_chars(buf: &mut String, max_chars: usize) {
+pub(super) fn truncate_to_chars(buf: &mut String, max_chars: usize) {
     if let Some((idx, _)) = buf.char_indices().nth(max_chars) {
         buf.truncate(idx);
     }
@@ -122,7 +122,7 @@ pub(super) async fn recover_disconnected_turn(
 }
 
 /// 用户对话轮次沿用「用户最新消息」；系统唤醒等非用户来源使用中性标签，避免把唤醒文本冒充用户输入。
-fn latest_label(kind: TurnKind) -> &'static str {
+pub(super) fn latest_label(kind: TurnKind) -> &'static str {
     if kind == TurnKind::Chat {
         "[用户最新消息]"
     } else {

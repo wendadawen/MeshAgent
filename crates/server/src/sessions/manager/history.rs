@@ -165,12 +165,16 @@ impl SessionManager {
         } else {
             None
         };
-        let (events, trimmed) = self
+        let (mut events, trimmed) = self
             .engine
             .store
             .finish_history_page(raw, HISTORY_PAGE_BYTES)
             .await
             .map_err(engine::map_store)?;
+        // 若字节裁剪切在旧回合中间，对齐到最近完整回合边界；若最新单回合已超预算则保留已裁剪尾部。
+        if trimmed && events.len() > 1 {
+            align_page_to_boundary(&mut events);
+        }
         Ok((events, has_more || trimmed, stats))
     }
 }

@@ -13,6 +13,7 @@ use crate::sessions::SessionError;
 use crate::sessions::collab::{CollabDispatch, CollabFinish, publish_turn_finished};
 use crate::sessions::continuity;
 use crate::sessions::engine::Engine;
+use crate::sessions::handoff;
 use crate::sessions::live::{FinishedTurn, LiveSession, provider_err};
 use crate::sessions::telemetry::context_boundary;
 
@@ -236,8 +237,26 @@ async fn deliver(
     } = turn;
     let text = match user_msg_seq {
         Some(seq) => {
-            let session_id = live.inner.lock().await.session.id.clone();
-            continuity::recover_disconnected_turn(engine, &session_id, seq, kind, &input.text).await
+            let (session_id, provider) = {
+                let state = live.inner.lock().await;
+                (state.session.id.clone(), state.session.provider)
+            };
+            let recovered =
+                continuity::recover_disconnected_turn(engine, &session_id, seq, kind, &input.text)
+                    .await;
+            if recovered != input.text {
+                recovered
+            } else {
+                handoff::inject_cross_agent_handoff(
+                    engine,
+                    &session_id,
+                    provider,
+                    seq,
+                    kind,
+                    &input.text,
+                )
+                .await
+            }
         }
         None => input.text,
     };

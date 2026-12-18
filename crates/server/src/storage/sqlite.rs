@@ -164,6 +164,14 @@ impl Store for SqliteStore {
         queries::get_agent_profiles(&self.pool, session_id).await
     }
 
+    async fn save_agent_profiles(
+        &self,
+        session_id: &str,
+        profiles: &[AgentProfile],
+    ) -> Result<(), StoreError> {
+        queries::save_agent_profiles(&self.pool, session_id, profiles).await
+    }
+
     async fn save_session_switch_events(
         &self,
         session: &Session,

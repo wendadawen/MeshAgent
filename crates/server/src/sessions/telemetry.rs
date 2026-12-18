@@ -21,6 +21,8 @@ pub(super) struct ActiveTurn {
     pub dispatched: bool,
     /// 本轮是否正处于冷启动后台预热阶段（尚未发往底层驱动），用于区分正常冷启动打断与驱动异常丢失。
     pub cold_launching: bool,
+    /// 本轮是否已发出第一段优雅打断信号；再次触发停止时直接升级为 Force Stop 强停解锁。
+    pub interrupting: bool,
     /// 本轮启动时冻结的模型标签与厂商，避免运行中热切模型污染当前回合记账。
     pub model_label: String,
     pub provider: ProviderKind,
@@ -46,6 +48,7 @@ impl ActiveTurn {
             kind,
             dispatched,
             cold_launching,
+            interrupting: false,
             model_label: engine::format_model_label(session),
             provider: session.provider,
             reset_context_on_finish: false,

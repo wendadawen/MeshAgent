@@ -31,8 +31,8 @@ const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// 会话历史单页默认拉取事件上限，保证长会话首屏秒开，支持向前翻页补齐更早历史。
 const DEFAULT_HISTORY_PAGE_LIMIT: u32 = 300;
 const MAX_HISTORY_PAGE_LIMIT: u32 = 2000;
-/// 为会话元数据、队列和协议封装预留帧空间。
-const HISTORY_PAGE_BYTES: usize = 16 * 1024 * 1024;
+/// 首屏历史快照字节预算（2 MiB，兼顾移动端弱网首屏速度与多图/超宽工具输出场景）。
+const HISTORY_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// 会话详情：元数据、当前页历史事件、是否还有更早历史、内存队列与待处理审批/提问。
 #[derive(Debug, Clone)]

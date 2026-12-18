@@ -119,11 +119,19 @@ async fn handshake(
             last_sent: since,
             catchup_until: Some(visible_seq),
             initial_raw_seq: Some(raw_seq),
+            force_resync: false,
+        },
+        (true, Some(since)) if since > raw_seq => SyncCursor {
+            last_sent: raw_seq,
+            catchup_until: Some(visible_seq),
+            initial_raw_seq: Some(raw_seq),
+            force_resync: true,
         },
         (true, _) => SyncCursor {
             last_sent: raw_seq,
             catchup_until: None,
             initial_raw_seq: None,
+            force_resync: false,
         },
         (false, _) => SyncCursor::default(),
     };
@@ -210,6 +218,7 @@ struct SyncCursor {
     last_sent: u64,
     catchup_until: Option<u64>,
     initial_raw_seq: Option<u64>,
+    force_resync: bool,
 }
 
 struct Connection<'a> {
@@ -254,6 +263,10 @@ async fn run_loop(
     let mut prefer_sync = false;
     let mut frames_enabled = false;
     let mut catchup = CatchupPage::default();
+    if sync.force_resync {
+        catchup.schedule_resync(sync.catchup_until.unwrap_or(sync.last_sent));
+        sync.force_resync = false;
+    }
 
     loop {
         if *shutdown_rx.borrow() {
@@ -261,9 +274,10 @@ async fn run_loop(
             break;
         }
         let can_send_data = writer.has_data_capacity();
-        let catching_up = sync
-            .catchup_until
-            .is_some_and(|target| sync.last_sent < target);
+        let catching_up = catchup.has_pending_resync()
+            || sync
+                .catchup_until
+                .is_some_and(|target| sync.last_sent < target);
         // 只在持久流确有可处理事件时让行，否则连续的瞬态通知会卡到下一条聊天事件才发送。
         let allow_controls = !prefer_sync
             || (!catching_up && events.as_ref().is_none_or(broadcast::Receiver::is_empty));
@@ -376,7 +390,13 @@ async fn run_loop(
                     event => controls.extend(control_events(&frames, event)),
                 }
             }
-            (cursor, alive, done) = catchup.step(writer, state, &mut child_cache, sync.last_sent),
+            (cursor, alive, done) = catchup.step_to(
+                writer,
+                state,
+                &mut child_cache,
+                sync.last_sent,
+                sync.catchup_until,
+            ),
                 if catching_up && can_send_data => {
                 prefer_sync = false;
                 if !alive {

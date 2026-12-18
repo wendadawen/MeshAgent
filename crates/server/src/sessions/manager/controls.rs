@@ -100,6 +100,12 @@ impl SessionManager {
             .and_then(|profile| profile.external_id.clone());
         let resumed = target_external_id.is_some();
 
+        let outgoing_last_seq = self
+            .engine
+            .store
+            .latest_seq()
+            .await
+            .map_err(engine::map_store)?;
         profiles.retain(|profile| profile.provider != prev.provider);
         profiles.push(AgentProfile {
             provider: prev.provider,
@@ -109,6 +115,7 @@ impl SessionManager {
             thinking: prev.thinking,
             context_tier: prev.context_tier.clone(),
             external_id: prev.external_id.clone(),
+            last_seq: outgoing_last_seq,
         });
 
         let mut updated = prev.clone();
@@ -436,7 +443,7 @@ async fn control_locked(
     live: &Arc<LiveSession>,
     ctl: Control<'_>,
 ) -> Result<(), SessionError> {
-    let (session_id, driver, turn_id, prev_gate) = {
+    let (session_id, driver, turn_id, prev_gate, already_interrupting) = {
         let state = live.inner.lock().await;
         if state.session.archived {
             return Err(SessionError::Archived);
@@ -444,15 +451,21 @@ async fn control_locked(
         if !is_busy(state.session.status) {
             return Err(SessionError::Idle);
         }
-        if state.driver.is_none() && !state.cold_launching() {
+        let already_interrupting = state
+            .current_turn
+            .as_ref()
+            .is_some_and(|turn| turn.interrupting);
+        let cold_launching = state.cold_launching();
+        if !already_interrupting && state.driver.is_none() && !cold_launching {
             return Err(SessionError::Provider("没有活跃的驱动会话".into()));
         }
         (
             state.session.id.clone(),
             // 尚未投递的冷启动没有可打断的驱动，直接本地收尾，后台按 turn_id 放弃旧轮次。
-            state.driver.clone().filter(|_| !state.cold_launching()),
+            state.driver.clone().filter(|_| !cold_launching),
             state.turn_id().map(str::to_owned),
             state.gate,
+            already_interrupting,
         )
     };
     let newly_paused = match ctl {
@@ -463,9 +476,26 @@ async fn control_locked(
             .map_err(engine::map_store)?,
         _ => false,
     };
+    // 二段 Force Stop：首段优雅打断后底层 CLI 仍无响应时，直接分离强杀驱动并强制收尾解锁会话。
+    if matches!(ctl, Control::Stop { .. }) && already_interrupting {
+        live.inner.lock().await.gate = QueueGate::Held;
+        let _ = live.detach_driver_async().await;
+        tracing::warn!(
+            session_id,
+            ?turn_id,
+            "二段 Force Stop：强制分离挂死驱动并收尾回合"
+        );
+        return on_turn_finished(engine, live, false, true, None, None).await;
+    }
     let mut promoted_from: Option<(String, usize)> = None;
     match ctl {
-        Control::Stop { .. } => live.inner.lock().await.gate = QueueGate::Held,
+        Control::Stop { .. } => {
+            let mut state = live.inner.lock().await;
+            state.gate = QueueGate::Held;
+            if let Some(turn) = state.current_turn.as_mut() {
+                turn.interrupting = true;
+            }
+        }
         Control::Promote(queue_id) => {
             live.edit_queue(engine, |state| {
                 let pos = state
@@ -490,6 +520,11 @@ async fn control_locked(
         let mut state = live.inner.lock().await;
         if state.turn_id() == turn_id.as_deref() {
             state.gate = prev_gate;
+            if matches!(ctl, Control::Stop { .. })
+                && let Some(turn) = state.current_turn.as_mut()
+            {
+                turn.interrupting = false;
+            }
         }
         drop(state);
         if let Some((qid, orig_pos)) = promoted_from {

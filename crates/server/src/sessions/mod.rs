@@ -5,6 +5,7 @@ mod collab;
 mod continuity;
 mod engine;
 mod error;
+mod handoff;
 mod live;
 pub mod manager;
 mod orchestration;
@@ -16,6 +17,9 @@ mod queue_state;
 mod records;
 mod telemetry;
 mod turn;
+
+#[cfg(test)]
+mod flow_tests;
 
 pub use collab::{
     CollabTurnOutput, DELEGATED_MODELS_KEY, PendingCollabQuestion, PendingCollabTurn,

@@ -30,6 +30,25 @@ pub(super) async fn get_agent_profiles(
         .unwrap_or_default())
 }
 
+/// 仅更新会话的 `agent_profiles_json` 字段（用于跨 Agent 交接后推进 `last_seq` 而不覆盖并发会话状态）。
+pub(super) async fn save_agent_profiles(
+    pool: &SqlitePool,
+    session_id: &str,
+    profiles: &[AgentProfile],
+) -> Result<(), StoreError> {
+    let profiles_json = (!profiles.is_empty())
+        .then(|| serde_json::to_string(profiles))
+        .transpose()
+        .map_err(codec_err)?;
+    sqlx::query("UPDATE sessions SET agent_profiles_json = ? WHERE id = ?")
+        .bind(profiles_json)
+        .bind(session_id)
+        .execute(pool)
+        .await
+        .map_err(query_err)?;
+    Ok(())
+}
+
 enum SessionTxExtra {
     None,
     AgentProfiles(Option<String>),
