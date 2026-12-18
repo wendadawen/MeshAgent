@@ -313,7 +313,7 @@ export function checkTauriCommandContract(root, fail) {
     "mesh_open_local_path", "mesh_open_workspace_editor", "mesh_begin_save_file",
     "mesh_write_save_file_chunk", "mesh_finish_save_file", "mesh_abort_save_file",
   ]);
-  const mobileOnly = new Set(["mesh_sync_notify_prefs"]);
+  const mobileOnly = new Set(["mesh_sync_notify_prefs", "mesh_set_active_session"]);
   for (const [label, cmds, excluded] of [
     ["desktop", desktopCmds, mobileOnly],
     ["mobile", mobileCmds, desktopOnly],

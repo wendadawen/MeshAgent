@@ -252,6 +252,7 @@ describe("通知点击定位与跨主机导航", () => {
     expect(tauriInvokeMock).toHaveBeenLastCalledWith("mesh_take_pending_notification");
     tauriInvokeMock.mockClear();
     await macBridge.syncNotifyPrefs({ done: true, failed: true, approval: true });
+    await macBridge.syncActiveSession?.({ hubId: "hub-mac", sessionId: "s-1" });
     expect(tauriInvokeMock).not.toHaveBeenCalled();
 
     tauriInvokeMock.mockClear();
@@ -274,6 +275,16 @@ describe("通知点击定位与跨主机导航", () => {
       done: true,
       failed: false,
       approval: true,
+    });
+    await androidBridge.syncActiveSession?.({ hubId: "hub-mob", sessionId: "s-2" });
+    expect(tauriInvokeMock).toHaveBeenLastCalledWith("mesh_set_active_session", {
+      hubId: "hub-mob",
+      sessionId: "s-2",
+    });
+    await androidBridge.syncActiveSession?.(null);
+    expect(tauriInvokeMock).toHaveBeenLastCalledWith("mesh_set_active_session", {
+      hubId: null,
+      sessionId: null,
     });
     await androidBridge.takePendingNotification?.();
     expect(tauriInvokeMock).toHaveBeenCalledWith("mesh_take_pending_notification");

@@ -243,6 +243,13 @@ export function createTauriBridge(): ClientBridge {
             approval: prefs.approval,
           })
         : Promise.resolve(),
+    syncActiveSession: (target) =>
+      isMobile
+        ? invoke("mesh_set_active_session", {
+            hubId: target?.hubId ?? null,
+            sessionId: target?.sessionId ?? null,
+          })
+        : Promise.resolve(),
     isIgnoringBatteryOptimizations: () => Promise.resolve(isAndroidIgnoringBatteryOptimizations()),
     requestIgnoreBatteryOptimizations: () => {
       requestAndroidIgnoreBatteryOptimizations();

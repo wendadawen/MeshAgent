@@ -11,6 +11,9 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 use crate::workspace::bg_tasks::BackgroundTaskManager;
+use crate::workspace::bg_tasks::guard::{
+    DEFAULT_MCP_OUTPUT_MAX_BYTES, IdempotencyCache, truncate_utf8_tail, with_next_hint,
+};
 use crate::workspace::loopback_mcp::{
     BridgeResponse, StdioBridgeConfig, TokenBook, run_stdio_mcp_bridge, serve_loopback_rpc,
     sweep_orphan_tokens,
@@ -45,6 +48,8 @@ pub struct BgMcpServer {
     rpc_addr: SocketAddr,
     /// 会话令牌簿，元数据为该会话当前工作目录。
     tokens: StdMutex<TokenBook<PathBuf>>,
+    /// 异步写工具短期幂等去重缓存（5 分钟 LRU）。
+    dedup: IdempotencyCache,
     shutdown: Arc<Notify>,
 }
 
@@ -75,6 +80,7 @@ impl BgMcpServer {
             data_dir,
             rpc_addr,
             tokens: StdMutex::new(TokenBook::default()),
+            dedup: IdempotencyCache::default(),
             shutdown,
         });
         let srv = Arc::clone(&server);
@@ -164,6 +170,12 @@ impl BgMcpServer {
     ) -> Result<String, String> {
         match tool {
             "mesh_bg_run" => {
+                let req_id = optional_req_id(args);
+                if let Some(id) = req_id
+                    && let Some(cached) = self.dedup.get(sid, tool, id)
+                {
+                    return serde_json::to_string_pretty(&cached).map_err(|e| e.to_string());
+                }
                 let cmd = args
                     .get("command")
                     .and_then(Value::as_str)
@@ -180,9 +192,20 @@ impl BgMcpServer {
                     .spawn_command(sid, cwd, name, cmd, notify)
                     .await
                     .map_err(|e| e.to_string())?;
-                serde_json::to_string_pretty(&info).map_err(|e| e.to_string())
+                let payload =
+                    with_next_hint(serde_json::to_value(&info).map_err(|e| e.to_string())?);
+                if let Some(id) = req_id {
+                    self.dedup.insert(sid, tool, id, payload.clone());
+                }
+                serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
             }
             "mesh_bg_timer" => {
+                let req_id = optional_req_id(args);
+                if let Some(id) = req_id
+                    && let Some(cached) = self.dedup.get(sid, tool, id)
+                {
+                    return serde_json::to_string_pretty(&cached).map_err(|e| e.to_string());
+                }
                 let delay_secs = args
                     .get("delay_secs")
                     .and_then(Value::as_u64)
@@ -199,7 +222,12 @@ impl BgMcpServer {
                     .schedule_timer(sid, name, delay_secs, prompt)
                     .await
                     .map_err(|e| e.to_string())?;
-                serde_json::to_string_pretty(&info).map_err(|e| e.to_string())
+                let payload =
+                    with_next_hint(serde_json::to_value(&info).map_err(|e| e.to_string())?);
+                if let Some(id) = req_id {
+                    self.dedup.insert(sid, tool, id, payload.clone());
+                }
+                serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
             }
             "mesh_bg_list" => {
                 let tasks = self.bg.list(sid).await;
@@ -216,14 +244,20 @@ impl BgMcpServer {
                     .and_then(Value::as_u64)
                     .map(|n| n as usize)
                     .unwrap_or(8_000);
-                let (log, truncated) = self
+                let max_bytes = args
+                    .get("max_bytes")
+                    .and_then(Value::as_u64)
+                    .map(|n| (n as usize).clamp(1, DEFAULT_MCP_OUTPUT_MAX_BYTES))
+                    .unwrap_or(DEFAULT_MCP_OUTPUT_MAX_BYTES);
+                let (raw_log, char_truncated) = self
                     .bg
                     .read_log(sid, task_id, tail_chars)
                     .await
                     .map_err(|e| e.to_string())?;
+                let (log, byte_truncated) = truncate_utf8_tail(&raw_log, max_bytes);
                 serde_json::to_string_pretty(&json!({
                     "task_id": task_id,
-                    "truncated": truncated,
+                    "truncated": char_truncated || byte_truncated,
                     "log": log,
                 }))
                 .map_err(|e| e.to_string())
@@ -272,6 +306,13 @@ pub async fn run_bg_mcp(addr: &str, token: &str) -> Result<(), String> {
     .await
 }
 
+fn optional_req_id(args: &Value) -> Option<&str> {
+    args.get("client_request_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn tool_definitions() -> Value {
     json!([
         {
@@ -282,7 +323,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "command": { "type": "string", "description": "Shell command to run in background." },
                     "name": { "type": "string", "description": "Short task label shown in the Tasks panel." },
-                    "notify_on_finish": { "type": "boolean", "description": "Wake this session automatically when finished (default true)." }
+                    "notify_on_finish": { "type": "boolean", "description": "Wake this session automatically when finished (default true)." },
+                    "client_request_id": { "type": "string", "description": "Optional idempotency key deduplicated for 5 minutes." }
                 },
                 "required": ["command"]
             }
@@ -295,7 +337,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "delay_secs": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "Delay in seconds." },
                     "prompt": { "type": "string", "description": "Wakeup instruction delivered when the timer fires." },
-                    "name": { "type": "string", "description": "Short timer label shown in the Tasks panel." }
+                    "name": { "type": "string", "description": "Short timer label shown in the Tasks panel." },
+                    "client_request_id": { "type": "string", "description": "Optional idempotency key deduplicated for 5 minutes." }
                 },
                 "required": ["delay_secs", "prompt"]
             }
@@ -312,7 +355,8 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "task_id": { "type": "string", "description": "Background task id." },
-                    "tail_chars": { "type": "integer", "description": "Trailing character count (default 8000)." }
+                    "tail_chars": { "type": "integer", "description": "Trailing character count (default 8000)." },
+                    "max_bytes": { "type": "integer", "minimum": 1, "description": "Optional UTF-8 byte cap (default and max 24576)." }
                 },
                 "required": ["task_id"]
             }
@@ -435,6 +479,67 @@ mod tests {
         }
         assert!(!token_b.exists(), "停机后必须清理剩余令牌文件");
 
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn timer_returns_next_hint_deduplicates_and_logs_cap_utf8_bytes() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("mesh-bg-guard-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (tx, _) = broadcast::channel(8);
+        let bg = BackgroundTaskManager::new(tx, dir.clone());
+        let srv = BgMcpServer::start(Arc::clone(&bg), dir.clone()).await?;
+
+        let timer_args = json!({
+            "delay_secs": 300,
+            "prompt": "稍后检查",
+            "client_request_id": "tmr-req-1",
+        });
+        let first: Value = serde_json::from_str(
+            &srv.call_tool("sess-1", dir.clone(), "mesh_bg_timer", &timer_args)
+                .await?,
+        )
+        .map_err(|e| e.to_string())?;
+        let task_id = first["id"].as_str().ok_or("缺少 id")?.to_owned();
+        assert!(
+            first["next"]
+                .as_str()
+                .is_some_and(|s| s.contains("Do not poll")),
+            "mesh_bg_timer 应附带防轮询 next 指令"
+        );
+
+        let dup: Value = serde_json::from_str(
+            &srv.call_tool("sess-1", dir.clone(), "mesh_bg_timer", &timer_args)
+                .await?,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(dup["id"], task_id);
+        assert_eq!(dup["deduplicated"], true);
+        assert_eq!(bg.list("sess-1").await.len(), 1);
+
+        // 直接写入中文日志验证 mesh_bg_logs 的 UTF-8 字节末尾截断（零外部进程）。
+        bg.append_log_for_test("sess-1", &task_id, &"你好世界".repeat(10))
+            .await?;
+        let logs: Value = serde_json::from_str(
+            &srv.call_tool(
+                "sess-1",
+                dir.clone(),
+                "mesh_bg_logs",
+                &json!({ "task_id": task_id, "max_bytes": 14 }),
+            )
+            .await?,
+        )
+        .map_err(|e| e.to_string())?;
+        let log_text = logs["log"].as_str().ok_or("缺少 log")?;
+        assert!(log_text.len() <= 14);
+        assert_eq!(logs["truncated"], true);
+
+        srv.shutdown_handle().notify_waiters();
+        let _ = bg.stop("sess-1", &task_id).await;
+        bg.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

@@ -17,6 +17,7 @@ pub(super) use crate::workspace::bg_tasks::retention::{
 };
 use crate::workspace::bg_tasks::store::{MAX_PERSISTED_LOG_BYTES, PersistedTask};
 use crate::workspace::bg_util::{LogBuf, clean_name, format_elapsed, short_task_id};
+use crate::workspace::keep_awake::{KeepAwake, KeepAwakeGuard};
 use crate::workspace::traits::WorkspaceError;
 
 pub(super) const MAX_RUNNING_PER_SESSION: usize = 16;
@@ -32,6 +33,8 @@ pub(super) struct TaskState {
     pub(super) wake_pending: Option<String>,
     // 停机仅让驱动退出；持久态和保留策略仍按 Running 处理。
     shutdown_exit: bool,
+    // 运行期间持有防休眠租约；进入终态、停机或析构时自动释放。
+    awake_guard: Option<KeepAwakeGuard>,
 }
 
 pub(super) struct ManagedTask {
@@ -80,6 +83,7 @@ impl ManagedTask {
                 log: LogBuf::default(),
                 wake_pending: None,
                 shutdown_exit: false,
+                awake_guard: Some(KeepAwake::global().acquire()),
             }),
             cancel,
         });
@@ -111,6 +115,8 @@ impl ManagedTask {
                 log,
                 wake_pending: record.wake_pending,
                 shutdown_exit: false,
+                awake_guard: (record.status == BgTaskStatus::Running)
+                    .then(|| KeepAwake::global().acquire()),
             }),
             cancel,
         });
@@ -146,6 +152,7 @@ impl ManagedTask {
     pub(super) fn mark_shutdown(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.shutdown_exit = guard.status == BgTaskStatus::Running;
+        let _ = guard.awake_guard.take();
     }
 
     pub(super) fn pending(&self) -> Option<String> {
@@ -193,6 +200,7 @@ impl ManagedTask {
         guard.shutdown_exit = false;
         guard.exit_code = exit_code;
         guard.finished_at = Some(finished_at);
+        let _ = guard.awake_guard.take();
         if let Some(line) = note {
             guard.log.append_line(line);
         }

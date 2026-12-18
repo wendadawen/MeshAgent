@@ -12,9 +12,12 @@ use mesh_connector::{
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply};
 use tauri::State;
 
+use crate::notify::ActiveSessionTracker;
+
 pub struct MobileState {
     pub client: HubClient,
     pub notifier: Arc<NotifyEngine>,
+    pub active_session: Arc<ActiveSessionTracker>,
 }
 
 type CommandResult<T> = Result<T, ErrorPayload>;
@@ -53,6 +56,7 @@ pub async fn mesh_pair_hub(
 
 #[tauri::command]
 pub async fn mesh_remove_hub(state: State<'_, MobileState>, hub_id: String) -> CommandResult<()> {
+    state.active_session.clear_hub(&hub_id);
     state.notifier.clear_hub(&hub_id);
     let res = state.client.remove_hub(&hub_id).await;
     // 停机窗口期间连接任务仍可能吐出残留事件并回填通知状态，移除完成后再清一次彻底兜底。
@@ -117,6 +121,18 @@ pub fn mesh_sync_notify_prefs(
         failed,
         approval,
     });
+}
+
+/// 同步移动端前台当前正查看的 `(hub_id, session_id)`，用于静默同会话系统通知弹窗。
+#[tauri::command]
+pub fn mesh_set_active_session(
+    state: State<'_, MobileState>,
+    hub_id: Option<String>,
+    session_id: Option<String>,
+) {
+    state
+        .active_session
+        .set(hub_id.as_deref(), session_id.as_deref());
 }
 
 /// 登记本地 HTML 预览文档并返回隔离协议 URL（与主窗口严格 CSP 解耦，允许单文件 HTML 内联脚本）。

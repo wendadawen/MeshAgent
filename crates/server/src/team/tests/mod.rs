@@ -1,4 +1,5 @@
 mod collab_flow;
+mod guardrails;
 mod hardening;
 mod question_lifecycle;
 mod receipts;

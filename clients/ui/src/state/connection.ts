@@ -22,7 +22,7 @@ import {
 } from "./hubSync";
 import * as localHub from "./localHub";
 import * as notifyNav from "./notificationTarget";
-import { announceAlerts, bindNotifyPrefs } from "./notify";
+import { announceAlerts, bindActiveSessionSync, bindNotifyPrefs } from "./notify";
 import { usePrefs } from "./prefs";
 import { clearReconnectGrace, transitionReconnectGrace } from "./reconnectGrace";
 import * as rpc from "./rpc";
@@ -196,6 +196,7 @@ export function startConnection(b: ClientBridge): () => void {
     if (shouldWake) void b.connect(hubId).catch(() => undefined);
   });
   const offPrefs = bindNotifyPrefs(b);
+  const offActiveSession = bindActiveSessionSync(b);
   useMesh.setState({
     sessions: [],
     sessionLoadErrors: {},
@@ -207,6 +208,7 @@ export function startConnection(b: ClientBridge): () => void {
   void bootstrap(b, gen);
   void initUpdater(b);
   return () => {
+    offActiveSession();
     offPrefs();
     narrow?.removeEventListener?.("change", resumeVisibleTimeline);
     document.removeEventListener("visibilitychange", resumeVisibleTimeline);

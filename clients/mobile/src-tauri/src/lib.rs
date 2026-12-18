@@ -144,9 +144,11 @@ pub fn run() {
                 tracing::warn!("启动移动端原生切网唤醒监听失败: {err}");
             }
             let notifier = Arc::new(NotifyEngine::new());
+            let active_session = Arc::new(notify::ActiveSessionTracker::default());
             app.manage(MobileState {
                 client: HubClient::new(Arc::clone(&pool), Arc::clone(&hubs)),
                 notifier: Arc::clone(&notifier),
+                active_session: Arc::clone(&active_session),
             });
             app.manage(Arc::clone(&html_preview));
             app.manage(UpdaterState::default());
@@ -168,11 +170,18 @@ pub fn run() {
 
             let notify_app = app.handle().clone();
             let notify_engine = Arc::clone(&notifier);
+            let notify_active = Arc::clone(&active_session);
             tauri::async_runtime::spawn(run_notify_consumer(
                 Arc::clone(&pool),
                 Arc::clone(&notifier),
                 move |payload, context| {
-                    notify::deliver(notify_app.clone(), Arc::clone(&notify_engine), payload, context)
+                    notify::deliver(
+                        notify_app.clone(),
+                        Arc::clone(&notify_engine),
+                        Arc::clone(&notify_active),
+                        payload,
+                        context,
+                    )
                 },
             ));
             Ok(())
@@ -181,6 +190,7 @@ pub fn run() {
             if matches!(event, tauri::WindowEvent::Destroyed)
                 && let Some(state) = window.app_handle().try_state::<MobileState>()
             {
+                state.active_session.clear();
                 state.notifier.mark_not_ready();
             }
         })
@@ -188,6 +198,7 @@ pub fn run() {
             if payload.event() == tauri::webview::PageLoadEvent::Started
                 && let Some(state) = webview.try_state::<MobileState>()
             {
+                state.active_session.clear();
                 state.notifier.mark_not_ready();
                 #[cfg(target_os = "android")]
                 let _ = webview.eval(
@@ -205,6 +216,7 @@ pub fn run() {
             commands::mesh_hub_state,
             commands::mesh_send_command,
             commands::mesh_sync_notify_prefs,
+            commands::mesh_set_active_session,
             commands::mesh_take_pending_notification,
             commands::mesh_register_html_preview,
             commands::mesh_revoke_html_preview,

@@ -4,12 +4,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
-use mesh_protocol::{CollabTurnStatus, ModelInfo, ProviderKind, Session};
+use mesh_protocol::{CollabTurnStatus, ModelInfo, PermissionMode, ProviderKind, Session};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::sessions::{CreateChildParams, SessionError, normalize_model_options};
 use crate::team::{TeamCoordinator, compact_inline};
+use crate::workspace::bg_tasks::guard::{
+    DEFAULT_MCP_OUTPUT_MAX_BYTES, truncate_utf8_prefix, with_next_hint,
+};
 
 const DEFAULT_TITLE_CHARS: usize = 24;
 /// `mesh_team_list_children` 每个子会话最多返回的最近轮次数（更早的只计入 `total_turns`）。
@@ -176,6 +179,13 @@ async fn handle_spawn_child(
             .map_err(|_| format!("不支持的厂商标识: {provider_str}"))?;
     let model = required_str(args, "model")?;
     let task = required_str(args, "task")?;
+    let permission = resolve_child_permission(parent.permission, optional_str(args, "permission"))?;
+    let req_id = optional_str(args, "client_request_id");
+    if let Some(id) = req_id
+        && let Some(cached) = coord.dedup.get(&parent.id, "mesh_team_spawn_child", id)
+    {
+        return Ok(cached);
+    }
 
     let allowed = authorized_models(coord).await?;
     let model_info = allowed
@@ -241,7 +251,7 @@ async fn handle_spawn_child(
             thinking,
             context_tier,
             cwd,
-            permission: parent.permission,
+            permission,
         })
         .await
         .map_err(|err| err.to_string())?;
@@ -269,7 +279,7 @@ async fn handle_spawn_child(
         }
     };
 
-    Ok(json!({
+    let payload = with_next_hint(json!({
         "status": "dispatched",
         "child_id": child.id,
         "turn_id": turn.turn_id,
@@ -278,7 +288,14 @@ async fn handle_spawn_child(
         "provider": child.provider,
         "model": child.model,
         "cwd": child.cwd,
-    }))
+        "permission": child.permission,
+    }));
+    if let Some(id) = req_id {
+        coord
+            .dedup
+            .insert(&parent.id, "mesh_team_spawn_child", id, payload.clone());
+    }
+    Ok(payload)
 }
 
 async fn handle_send_to_child(
@@ -293,12 +310,12 @@ async fn handle_send_to_child(
         .dispatch_collab_turn(&parent.id, child_id, Uuid::new_v4(), message)
         .await
         .map_err(map_dispatch_error)?;
-    Ok(json!({
+    Ok(with_next_hint(json!({
         "status": "dispatched",
         "child_id": turn.child_id,
         "turn_id": turn.turn_id,
         "round": turn.round,
-    }))
+    })))
 }
 
 async fn handle_read_child(
@@ -312,11 +329,17 @@ async fn handle_read_child(
         .get("max_chars")
         .and_then(Value::as_u64)
         .map(|n| n as usize);
+    let max_bytes = args
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, DEFAULT_MCP_OUTPUT_MAX_BYTES))
+        .unwrap_or(DEFAULT_MCP_OUTPUT_MAX_BYTES);
     let output = coord
         .sessions
         .read_collab_turn(&parent.id, child_id, turn_id, max_chars)
         .await
         .map_err(|err| err.to_string())?;
+    let (bounded_text, byte_truncated) = truncate_utf8_prefix(&output.text, max_bytes);
 
     let mut handled = output.turn.handled_at.is_some();
     if !handled && output.turn.status != CollabTurnStatus::Running {
@@ -348,8 +371,8 @@ async fn handle_read_child(
         "round": output.turn.round,
         "status": output.turn.status,
         "handled": handled,
-        "text": output.text,
-        "truncated": output.truncated,
+        "text": bounded_text,
+        "truncated": output.truncated || byte_truncated,
         "error": output.error,
         "pending_questions": pending_questions,
     }))
@@ -415,6 +438,28 @@ fn map_dispatch_error(err: SessionError) -> String {
         }
         other => other.to_string(),
     }
+}
+
+fn resolve_child_permission(
+    parent: PermissionMode,
+    requested: Option<&str>,
+) -> Result<PermissionMode, String> {
+    let Some(raw) = requested else {
+        return Ok(parent);
+    };
+    let mode = match raw.to_ascii_lowercase().as_str() {
+        "ask" => PermissionMode::Ask,
+        "auto" => PermissionMode::Auto,
+        other => {
+            return Err(format!(
+                "不支持的 permission: {other}（仅允许 auto 或 ask）"
+            ));
+        }
+    };
+    if parent == PermissionMode::Ask && mode == PermissionMode::Auto {
+        return Err("子会话权限不能高于父会话（当前父会话为 ask，仅允许创建 ask 子会话）".into());
+    }
+    Ok(mode)
 }
 
 fn default_child_title(task: &str) -> String {

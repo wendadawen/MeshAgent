@@ -11,6 +11,7 @@ mod files_git;
 pub mod git;
 mod git_diff_filter;
 pub mod git_graph;
+pub mod keep_awake;
 pub mod loopback_mcp;
 pub mod private_fs;
 pub mod proc_tree;

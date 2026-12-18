@@ -80,7 +80,9 @@ pub(super) fn tool_definitions() -> Value {
                     "effort": { "type": "string", "description": "Reasoning effort (optional, validated against model capabilities)." },
                     "fast": { "type": "boolean", "description": "Enable fast mode (optional)." },
                     "thinking": { "type": "boolean", "description": "Enable thinking mode (optional)." },
-                    "context_tier": { "type": "string", "description": "Context window tier (optional)." }
+                    "context_tier": { "type": "string", "description": "Context window tier (optional)." },
+                    "permission": { "type": "string", "enum": ["auto", "ask"], "description": "Optional permission ceiling (must be equal to or stricter than parent; ask cannot escalate to auto)." },
+                    "client_request_id": { "type": "string", "description": "Optional idempotency key deduplicated for 5 minutes." }
                 }
             },
             "annotations": annotations(false, false, false)
@@ -107,7 +109,8 @@ pub(super) fn tool_definitions() -> Value {
                 "properties": {
                     "child_id": { "type": "string" },
                     "turn_id": { "type": "string", "description": "Specific turn id (optional, defaults to latest)." },
-                    "max_chars": { "type": "integer", "minimum": 1, "description": "Maximum characters to return (optional)." }
+                    "max_chars": { "type": "integer", "minimum": 1, "description": "Maximum characters to return (optional)." },
+                    "max_bytes": { "type": "integer", "minimum": 1, "description": "Optional UTF-8 byte cap (default and max 24576)." }
                 }
             },
             "annotations": annotations(false, false, true)

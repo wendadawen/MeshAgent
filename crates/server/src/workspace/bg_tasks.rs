@@ -15,6 +15,7 @@ use crate::workspace::traits::WorkspaceError;
 
 mod clock;
 mod delivery;
+pub mod guard;
 mod recovery;
 mod retention;
 mod store;
@@ -349,6 +350,25 @@ impl BackgroundTaskManager {
         Ok(guard.log.text_and_truncated(max_chars.clamp(256, 65_536)))
     }
 
+    #[cfg(test)]
+    pub(super) async fn append_log_for_test(
+        &self,
+        session_id: &str,
+        task_id: &str,
+        line: &str,
+    ) -> Result<(), String> {
+        let task = self
+            .find_task(session_id, task_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        task.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .log
+            .append_line(line);
+        Ok(())
+    }
+
     pub async fn stop(
         &self,
         session_id: &str,
@@ -544,6 +564,7 @@ impl BackgroundTaskManager {
         if let Err(err) = tokio::task::spawn_blocking(move || store.close_writes()).await {
             tracing::warn!(%err, "后台任务快照停机等待失败");
         }
+        crate::workspace::keep_awake::KeepAwake::global().flush_if_idle();
     }
 }
 

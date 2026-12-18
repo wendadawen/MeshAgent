@@ -176,6 +176,8 @@ export interface ClientBridge {
   takePendingNotification?(): Promise<NotifyTarget | null>;
   /** 将用户通知开关同步到原生宿主（供后台直接发送系统通知时判定）。 */
   syncNotifyPrefs(prefs: NotifySyncPrefs): Promise<void>;
+  /** 同步移动端前台正在直视的会话 `(hubId, sessionId)`，切后台或非聊天视图时传 `null`。 */
+  syncActiveSession?(target: { hubId: string; sessionId: string } | null): Promise<void>;
   /** 查询当前应用是否已豁免系统电池优化（不支持平台返回 true）。 */
   isIgnoringBatteryOptimizations(): Promise<boolean>;
   /** 引导用户跳转系统设置豁免当前应用的电池优化。 */

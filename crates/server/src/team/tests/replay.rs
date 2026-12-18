@@ -63,6 +63,7 @@ async fn make_manual_harness() -> Result<ManualHarness, String> {
         escalation_timeout: Duration::from_secs(30),
         notified_questions: Mutex::new(HashSet::new()),
         inflight_spawns: std::sync::Mutex::new(std::collections::HashMap::new()),
+        dedup: crate::workspace::bg_tasks::guard::IdempotencyCache::default(),
         shutdown: Arc::new(Notify::new()),
     });
     sessions

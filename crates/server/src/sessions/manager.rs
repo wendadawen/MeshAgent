@@ -1,9 +1,9 @@
 //! 统一会话引擎：生命周期、排队插话、审批、打断与事件广播。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use mesh_protocol::{
@@ -21,6 +21,7 @@ use crate::sessions::queue_state::{QueueGate, queue_snapshot};
 mod history;
 use crate::sessions::turn::{TurnSpec, enqueue, launch_turn};
 use crate::storage::Store;
+use crate::workspace::keep_awake::{KeepAwake, KeepAwakeGuard};
 
 pub use controls::SwitchAgentParams;
 
@@ -51,6 +52,7 @@ pub struct SessionManager {
     pub(super) lives: Arc<Mutex<HashMap<String, Arc<LiveSession>>>>,
     pub(super) archive_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     idle_minutes: Arc<AtomicU32>,
+    awake_sessions: Arc<StdMutex<HashMap<String, KeepAwakeGuard>>>,
     stats: history::StatsCache,
 }
 
@@ -72,16 +74,23 @@ impl SessionManager {
         };
         let lives = Arc::new(Mutex::new(HashMap::new()));
         let idle_minutes = Arc::new(AtomicU32::new(DEFAULT_IDLE_MINUTES));
+        let awake_sessions = Arc::new(StdMutex::new(HashMap::new()));
         spawn_idle_reaper(
             Arc::downgrade(&lives),
             engine.clone(),
             Arc::clone(&idle_minutes),
+        );
+        spawn_keep_awake_watcher(
+            Arc::downgrade(&lives),
+            engine.events.subscribe(),
+            Arc::downgrade(&awake_sessions),
         );
         Self {
             engine,
             lives,
             archive_locks: Mutex::new(HashMap::new()),
             idle_minutes,
+            awake_sessions,
             stats: history::StatsCache::default(),
         }
     }
@@ -142,6 +151,11 @@ impl SessionManager {
         if drained.is_err() {
             tracing::warn!("优雅关闭会话驱动超时（3 秒），剩余子进程交由进程树回收兜底");
         }
+        self.awake_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        KeepAwake::global().flush_if_idle();
     }
 
     /// 订阅全局带序号实时事件流。
@@ -374,6 +388,64 @@ impl SessionManager {
     pub(crate) async fn reap_idle_drivers(&self, min_idle: Duration) -> usize {
         sweep_idle(&self.lives, &self.engine, min_idle).await
     }
+}
+
+fn spawn_keep_awake_watcher(
+    lives: Weak<Mutex<HashMap<String, Arc<LiveSession>>>>,
+    mut rx: broadcast::Receiver<EventEnvelope>,
+    awake_sessions: Weak<StdMutex<HashMap<String, KeepAwakeGuard>>>,
+) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(env) => {
+                    let Event::SessionUpdated { session } = env.event else {
+                        continue;
+                    };
+                    let Some(map_arc) = awake_sessions.upgrade() else {
+                        break;
+                    };
+                    let mut map = map_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    if !session.archived && is_busy(session.status) {
+                        map.entry(session.id)
+                            .or_insert_with(|| KeepAwake::global().acquire());
+                    } else {
+                        map.remove(&session.id);
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let (Some(lives_arc), Some(map_arc)) =
+                        (lives.upgrade(), awake_sessions.upgrade())
+                    else {
+                        break;
+                    };
+                    let snapshot: Vec<(String, Arc<LiveSession>)> = lives_arc
+                        .lock()
+                        .await
+                        .iter()
+                        .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                        .collect();
+                    let mut active_ids = HashSet::new();
+                    for (id, live) in snapshot {
+                        let st = live.inner.lock().await;
+                        if !st.session.archived && is_busy(st.session.status) {
+                            active_ids.insert(id);
+                        }
+                    }
+                    let mut map = map_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    map.retain(|id, _| active_ids.contains(id));
+                    for id in active_ids {
+                        map.entry(id)
+                            .or_insert_with(|| KeepAwake::global().acquire());
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
 }
 
 fn spawn_idle_reaper(

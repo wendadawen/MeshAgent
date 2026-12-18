@@ -2,7 +2,9 @@
 
 import type { ClientBridge } from "../bridge/interface";
 import { errorText, fail, reportError } from "./errors";
+import { NARROW_MEDIA_QUERY } from "./format";
 import { usePrefs } from "./prefs";
+import { isViewingSession, useMesh } from "./store";
 import type { Alert } from "./types";
 
 const ALERT_TEXT: Record<Exclude<Alert["kind"], "failed">, string> = {
@@ -24,6 +26,76 @@ export function bindNotifyPrefs(bridge: ClientBridge): () => void {
   return usePrefs.subscribe((state, prev) => {
     if (state.notify !== prev.notify) push();
   });
+}
+
+/** 同步移动端前台当前正直视的 `(hubId, sessionId)` 到原生通知层，切会话/切页/退后台时自动更新或清空。 */
+export function bindActiveSessionSync(bridge: ClientBridge): () => void {
+  if (!bridge.capabilities.nativeBackgroundNotify || !bridge.syncActiveSession) {
+    return () => undefined;
+  }
+  const sync = bridge.syncActiveSession;
+  let lastKey: string | null = null;
+  let hiddenByPage = false;
+
+  const push = (forceNull = false) => {
+    const s = useMesh.getState();
+    const target =
+      !forceNull && !hiddenByPage && s.hubId && s.activeId && isViewingSession(s, s.activeId)
+        ? { hubId: s.hubId, sessionId: s.activeId }
+        : null;
+    const key = target ? `${target.hubId}\0${target.sessionId}` : "";
+    if (lastKey === key) return;
+    lastKey = key;
+    void sync(target).catch(() => undefined);
+  };
+
+  const onVisibility = () => push();
+  const onPageHide = () => {
+    hiddenByPage = true;
+    push(true);
+  };
+  const onPageShow = () => {
+    hiddenByPage = false;
+    push();
+  };
+  const narrow =
+    typeof window !== "undefined" ? window.matchMedia?.(NARROW_MEDIA_QUERY) : undefined;
+  push();
+
+  const offStore = useMesh.subscribe((state, prev) => {
+    if (
+      state.hubId !== prev.hubId ||
+      state.activeId !== prev.activeId ||
+      state.mode !== prev.mode ||
+      state.narrowView !== prev.narrowView
+    ) {
+      push();
+    }
+  });
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibility);
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
+  }
+  narrow?.addEventListener?.("change", onVisibility);
+
+  return () => {
+    offStore();
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibility);
+    }
+    if (typeof window !== "undefined") {
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
+    }
+    narrow?.removeEventListener?.("change", onVisibility);
+    if (lastKey !== "") {
+      lastKey = "";
+      void sync(null).catch(() => undefined);
+    }
+  };
 }
 
 /** 按本 Link 的通知开关决定是否弹系统原生通知与提示音（单通道提醒，避免与应用内 Toast 重复打扰）。 */

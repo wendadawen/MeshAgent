@@ -19,6 +19,7 @@ use tokio::sync::{Mutex, Notify};
 
 use crate::ServerError;
 use crate::sessions::{ExtraMcpProvider, SessionManager, ToolAutoApproveChecker};
+use crate::workspace::bg_tasks::guard::IdempotencyCache;
 use crate::workspace::loopback_mcp::{
     BridgeRequest, BridgeResponse, StdioBridgeConfig, TokenBook, arm_shutdown,
     run_stdio_mcp_bridge, serve_loopback_rpc, sweep_orphan_tokens,
@@ -60,6 +61,8 @@ pub struct TeamCoordinator {
     notified_questions: Mutex<HashSet<QuestionKey>>,
     /// 记录按父会话维度正在创建/首轮派发中的 `child_id`，与活跃运行子会话去重合并后防止并发 spawn 击穿上限。
     inflight_spawns: StdMutex<HashMap<String, HashSet<String>>>,
+    /// `mesh_team_spawn_child` 短期幂等去重缓存（5 分钟 LRU）。
+    dedup: IdempotencyCache,
     shutdown: Arc<Notify>,
 }
 
@@ -142,6 +145,7 @@ impl TeamCoordinator {
             escalation_timeout,
             notified_questions: Mutex::new(HashSet::new()),
             inflight_spawns: StdMutex::new(HashMap::new()),
+            dedup: IdempotencyCache::default(),
             shutdown: Arc::new(Notify::new()),
         });
 
