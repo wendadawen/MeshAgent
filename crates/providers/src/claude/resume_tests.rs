@@ -38,10 +38,11 @@ fn fake_claude(on_resume: &str) -> (PathBuf, PathBuf) {
         r#"#!/bin/sh
 printf '%s\n' "$*" >> "{log_str}"
 case "$*" in *--resume*) {on_resume};; esac
-read line
-id=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+IFS= read -r line
+id=${{line#*\"request_id\":\"}}
+id=${{id%%\"*}}
 printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s"}}}}\n' "$id"
-cat >/dev/null
+while IFS= read -r _; do :; done
 "#
     );
     std::fs::write(&bin, script).expect("写入伪 claude");
@@ -88,7 +89,7 @@ async fn missing_resume_session_falls_back_to_fresh_and_resets_external_id() {
 
 #[tokio::test]
 async fn initialize_timeout_keeps_native_external_id() {
-    let (bin, log) = fake_claude("read line; cat >/dev/null");
+    let (bin, log) = fake_claude("while IFS= read -r _; do :; done");
     let (state, mut events) = state_with_bin(bin);
 
     let Err(err) = state.ensure_channel().await else {
