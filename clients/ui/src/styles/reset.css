@@ -24,6 +24,16 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+h1,
+h2,
+h3 {
+  letter-spacing: var(--ls-tight);
+}
+
+h1 {
+  letter-spacing: var(--ls-display);
+}
+
 button,
 input,
 textarea,
@@ -33,6 +43,21 @@ select {
   background: none;
   border: 0;
   outline: 0;
+}
+
+/* 统一内嵌键盘焦点环，避免清除默认 outline 后全站无焦点反馈，且不被 overflow: hidden 裁切。 */
+button:focus-visible,
+a:focus-visible,
+select:focus-visible,
+summary:focus-visible,
+[role="button"]:focus-visible,
+[role="tab"]:focus-visible,
+[role="menuitem"]:focus-visible,
+[role="option"]:focus-visible,
+[role="radio"]:focus-visible,
+[role="switch"]:focus-visible {
+  outline: 2px solid var(--color-accent-ring);
+  outline-offset: -2px;
 }
 
 button {
@@ -53,6 +78,14 @@ code,
 pre,
 kbd {
   font-family: var(--font-mono);
+}
+
+/* 主题切换瞬间屏蔽全局过渡，避免各组件异步变色产生灰闪拖影。 */
+.theme-switching,
+.theme-switching *,
+.theme-switching *::before,
+.theme-switching *::after {
+  transition: none !important;
 }
 
 /* 拖动调整尺寸期间禁止选中文字，光标保持拖动样式。 */

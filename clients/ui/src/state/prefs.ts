@@ -154,13 +154,41 @@ export function useApplyPrefs() {
 
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
+    let raf1: number | null = null;
+    let raf2: number | null = null;
+    const clearSwitchTimers = () => {
+      if (raf1 !== null) window.cancelAnimationFrame(raf1);
+      if (raf2 !== null) window.cancelAnimationFrame(raf2);
+      raf1 = null;
+      raf2 = null;
+    };
     const apply = () => {
-      document.documentElement.dataset.theme =
-        theme === "system" ? (media.matches ? "dark" : "light") : theme;
+      const next = theme === "system" ? (media.matches ? "dark" : "light") : theme;
+      const root = document.documentElement;
+      const prev = root.dataset.theme;
+      if (prev && prev !== next) {
+        clearSwitchTimers();
+        root.classList.add("theme-switching");
+        root.dataset.theme = next;
+        // 双 rAF 确保新主题色在新一帧完成绘制后再恢复过渡，避免全屏灰闪。
+        raf1 = window.requestAnimationFrame(() => {
+          raf1 = null;
+          raf2 = window.requestAnimationFrame(() => {
+            raf2 = null;
+            root.classList.remove("theme-switching");
+          });
+        });
+      } else {
+        root.dataset.theme = next;
+      }
     };
     apply();
     media.addEventListener("change", apply);
-    return () => media.removeEventListener("change", apply);
+    return () => {
+      media.removeEventListener("change", apply);
+      clearSwitchTimers();
+      document.documentElement.classList.remove("theme-switching");
+    };
   }, [theme]);
 
   useEffect(() => {

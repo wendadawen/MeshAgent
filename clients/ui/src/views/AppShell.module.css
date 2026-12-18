@@ -12,6 +12,22 @@
   --panel-open-w: max(280px, min(var(--panel-w), calc(100vw - 300px)));
 }
 
+/* 仅 macOS 桌面融顶栏模式下预留红绿灯避让高度与顶部拖拽区，三栏顶线对齐且不影响移动端安全区。 */
+.macDragBar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: var(--z-drag);
+  height: var(--macos-titlebar-h);
+}
+
+.app[data-platform="macos"]:not([data-narrow]) .sideIn,
+.app[data-platform="macos"]:not([data-narrow]) .main,
+.app[data-platform="macos"]:not([data-narrow]) .panelIn {
+  padding-top: var(--macos-titlebar-h);
+}
+
 .side {
   position: absolute;
   top: 0;

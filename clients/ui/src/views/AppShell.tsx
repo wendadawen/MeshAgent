@@ -156,6 +156,8 @@ export function AppShell() {
   });
 
   const modalOpen = dialog !== null || lightbox !== null;
+  const platform = capabilities().platform;
+  const isMacDesktop = !narrow && platform === "macos";
   const panelLayoutOpen = !narrow && mode === "chat" && panelOpen;
   const panelMount = narrow ? view === "panel" : panelLayoutOpen;
   const panelShown = !modalOpen && panelMount;
@@ -167,11 +169,15 @@ export function AppShell() {
     <div
       ref={appRef}
       className={styles.app}
+      data-platform={platform}
       data-narrow={narrow || undefined}
       data-view={narrow ? view : undefined}
       data-collapsed={sideCollapsed || undefined}
       data-panel={panelLayoutOpen || undefined}
     >
+      {isMacDesktop ? (
+        <div className={styles.macDragBar} data-tauri-drag-region aria-hidden="true" />
+      ) : null}
       <aside className={styles.side} inert={!sideShown}>
         <div className={styles.sideIn}>
           <Sidebar narrow={narrow} active={sideShown} onCollapse={() => setCollapsed(true)} />
