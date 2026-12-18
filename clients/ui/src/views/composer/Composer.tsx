@@ -21,7 +21,13 @@ import { isInteractive } from "../../state/reconnectGrace";
 import { isBusy, useModels, useQueue } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Draft, PermissionMode, Session } from "../../state/types";
-import { clearComposerInsert, draftOf, setDraft } from "../../state/ui";
+import {
+  clearComposerInsert,
+  draftOf,
+  FILE_MENTION_DRAG_MIME,
+  insertToComposer,
+  setDraft,
+} from "../../state/ui";
 import { clamp, useDismiss, useDragSize } from "../hooks";
 import { Attachments, QueueBar } from "./ComposerParts";
 import { ComposerActions, useActionCooldown } from "./ComposerActions";
@@ -351,6 +357,11 @@ export const Composer = memo(
       e.preventDefault();
       setDropping(false);
       if (archived) return;
+      const mention = e.dataTransfer.getData(FILE_MENTION_DRAG_MIME);
+      if (mention) {
+        insertToComposer(sid, mention);
+        return;
+      }
       addImages(Array.from(e.dataTransfer.files));
     };
     const dragHeight = useDragSize({
@@ -407,7 +418,10 @@ export const Composer = memo(
           className={boxClass}
           data-empty={!hasInput}
           onDragOver={(e) => {
-            if (e.dataTransfer.types.includes("Files")) {
+            if (
+              e.dataTransfer.types.includes("Files") ||
+              e.dataTransfer.types.includes(FILE_MENTION_DRAG_MIME)
+            ) {
               e.preventDefault();
               setDropping(true);
             }

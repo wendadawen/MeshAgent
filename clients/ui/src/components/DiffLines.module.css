@@ -1,43 +1,188 @@
-.pre {
+.root {
   margin: 0;
-  padding: 8px 0;
-  overflow-x: auto;
-  border-radius: var(--radius-md);
-  background: var(--color-surface-sub);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   line-height: 1.5;
   font-variant-ligatures: none;
-  --diff-pad-x: 8px;
 }
 
 .pane {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  border-radius: 0;
+  padding: 6px;
   background: var(--color-surface);
   font-size: var(--fs-xs);
   line-height: 1.55;
-  --diff-pad-x: 10px;
 }
 
-.line {
+.toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 4px;
+  font-family: var(--font-sans);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.toolbarMeta {
+  font-variant-numeric: tabular-nums;
+}
+
+.toolbarBtn {
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  font-size: var(--fs-2xs);
+  color: var(--color-accent);
+}
+
+.fileSection {
+  overflow: hidden;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sub);
+  box-shadow: 0 0 0 1px var(--color-line);
+}
+
+.fileHeader {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  background: var(--color-surface);
+  border-bottom: 1px solid var(--color-line);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+}
+
+.fileToggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  color: var(--color-text);
+}
+
+.fileName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 560;
+}
+
+.fileStats {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.statAdd {
+  color: var(--color-ok-fg);
+}
+
+.statDel {
+  color: var(--color-err-fg);
+}
+
+.fileActionBtn {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  font-family: var(--font-sans);
+  font-size: var(--fs-2xs);
+  color: var(--color-accent);
+}
+
+.fileBody {
+  overflow-x: auto;
+  padding: 4px 0;
+}
+
+.row {
+  display: flex;
+  align-items: stretch;
   min-width: max-content;
-  padding: 0 var(--diff-pad-x);
   color: var(--color-text-2);
+}
+
+.gutter,
+.gutterBtn {
+  display: inline-flex;
+  flex: none;
+  align-items: stretch;
+  gap: 2px;
+  padding: 0 6px 0 4px;
+  border-right: 1px solid var(--color-line);
+  color: var(--color-text-4);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  background: transparent;
+}
+
+.gutterBtn {
+  cursor: pointer;
+}
+
+.lineNo {
+  display: inline-block;
+  min-width: 3ch;
+  text-align: right;
+}
+
+.code {
+  flex: 1;
+  white-space: pre;
+  padding: 0 8px;
 }
 
 .add {
   background: var(--color-ok-soft);
-  color: var(--color-ok);
+  color: var(--color-ok-fg);
 }
 
 .del {
   background: var(--color-err-soft);
-  color: var(--color-err);
+  color: var(--color-err-fg);
 }
 
 .hunk {
+  background: var(--color-accent-soft);
   color: var(--color-accent);
+}
+
+.meta {
+  color: var(--color-text-4);
+}
+
+.selectableRow {
+  cursor: pointer;
+}
+
+.selectedRow {
+  background: var(--color-accent-soft);
+  box-shadow: inset 2px 0 0 var(--color-accent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .toolbarBtn:hover,
+  .fileActionBtn:hover {
+    background: var(--color-hover);
+  }
+
+  .fileToggle:hover {
+    color: var(--color-accent);
+  }
+
+  .gutterBtn:hover {
+    background: var(--color-hover);
+    color: var(--color-accent);
+  }
 }

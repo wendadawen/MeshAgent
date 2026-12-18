@@ -1,0 +1,163 @@
+// 纯展示 Diff 文件折叠区块：含文件头（+added/-removed 统计、折叠/展开、跳原文件）与旧/新双栏行号及选行回调。
+
+import { memo, type MouseEvent } from "react";
+import { Icon } from "./Icon";
+import type { DiffFileBlock, ParsedDiffLine } from "./diffParser";
+import styles from "./DiffLines.module.css";
+
+export interface DiffLineClickInfo {
+  filePath: string;
+  line: number;
+  oldLine: number | null;
+  newLine: number | null;
+  text: string;
+  shiftKey: boolean;
+}
+
+export interface DiffSelectedRange {
+  filePath: string;
+  startLine: number;
+  endLine: number;
+}
+
+function rowClass(line: ParsedDiffLine, selected: boolean, selectable: boolean): string {
+  const parts = [styles.row];
+  if (line.kind === "add") parts.push(styles.add);
+  else if (line.kind === "del") parts.push(styles.del);
+  else if (line.kind === "hunk") parts.push(styles.hunk);
+  else if (line.kind === "meta") parts.push(styles.meta);
+  if (selectable && line.targetLine !== null) parts.push(styles.selectableRow);
+  if (selected) parts.push(styles.selectedRow);
+  return parts.join(" ");
+}
+
+function isLineSelected(
+  filePath: string,
+  line: ParsedDiffLine,
+  selectedRange: DiffSelectedRange | null | undefined,
+): boolean {
+  if (!selectedRange || selectedRange.filePath !== filePath || line.targetLine === null) {
+    return false;
+  }
+  const s = Math.min(selectedRange.startLine, selectedRange.endLine);
+  const e = Math.max(selectedRange.startLine, selectedRange.endLine);
+  return line.targetLine >= s && line.targetLine <= e;
+}
+
+export const DiffRow = memo(function DiffRow(props: {
+  filePath: string;
+  line: ParsedDiffLine;
+  selectable: boolean;
+  selected: boolean;
+  onLineClick?: (info: DiffLineClickInfo) => void;
+}) {
+  const { filePath, line, selectable, selected, onLineClick } = props;
+  const clickable = selectable && line.targetLine !== null && Boolean(onLineClick);
+  const handleClick = (e: MouseEvent<HTMLButtonElement>) => {
+    if (!clickable || line.targetLine === null || !onLineClick) return;
+    onLineClick({
+      filePath,
+      line: line.targetLine,
+      oldLine: line.oldLine,
+      newLine: line.newLine,
+      text: line.text,
+      shiftKey: e.shiftKey,
+    });
+  };
+
+  return (
+    <div
+      className={rowClass(line, selected, clickable)}
+      data-diff-kind={line.kind}
+      data-selected={selected ? "true" : undefined}
+    >
+      {clickable ? (
+        <button
+          type="button"
+          className={styles.gutterBtn}
+          aria-label={`选择第 ${line.targetLine} 行`}
+          onClick={handleClick}
+        >
+          <span className={styles.lineNo}>{line.oldLine ?? ""}</span>
+          <span className={styles.lineNo}>{line.newLine ?? ""}</span>
+        </button>
+      ) : (
+        <span className={styles.gutter} aria-hidden="true">
+          <span className={styles.lineNo}>{line.oldLine ?? ""}</span>
+          <span className={styles.lineNo}>{line.newLine ?? ""}</span>
+        </span>
+      )}
+      <span className={styles.code}>{line.text || " "}</span>
+    </div>
+  );
+});
+
+export const DiffFileSection = memo(function DiffFileSection(props: {
+  block: DiffFileBlock;
+  collapsed: boolean;
+  showHeader: boolean;
+  selectable: boolean;
+  selectedRange?: DiffSelectedRange | null;
+  onToggle: (key: string) => void;
+  onLineClick?: (info: DiffLineClickInfo) => void;
+  onOpenFile?: (path: string) => void;
+}) {
+  const {
+    block,
+    collapsed,
+    showHeader,
+    selectable,
+    selectedRange,
+    onToggle,
+    onLineClick,
+    onOpenFile,
+  } = props;
+
+  return (
+    <section className={styles.fileSection} data-diff-file={block.path}>
+      {showHeader ? (
+        <div className={styles.fileHeader}>
+          <button
+            type="button"
+            className={styles.fileToggle}
+            aria-expanded={!collapsed}
+            onClick={() => onToggle(block.key)}
+          >
+            <Icon name={collapsed ? "chevR" : "chevD"} size={12} />
+            <span className={styles.fileName} title={block.path}>
+              {block.path}
+            </span>
+          </button>
+          <span className={styles.fileStats}>
+            {block.added > 0 ? <span className={styles.statAdd}>+{block.added}</span> : null}
+            {block.removed > 0 ? <span className={styles.statDel}>-{block.removed}</span> : null}
+          </span>
+          {onOpenFile && block.path && !block.path.startsWith("patch-") ? (
+            <button
+              type="button"
+              className={styles.fileActionBtn}
+              title="在文件面板打开完整源码"
+              onClick={() => onOpenFile(block.path)}
+            >
+              打开文件
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      {!collapsed ? (
+        <div className={styles.fileBody}>
+          {block.lines.map((line, idx) => (
+            <DiffRow
+              key={idx}
+              filePath={block.path}
+              line={line}
+              selectable={selectable}
+              selected={isLineSelected(block.path, line, selectedRange)}
+              onLineClick={onLineClick}
+            />
+          ))}
+        </div>
+      ) : null}
+    </section>
+  );
+});

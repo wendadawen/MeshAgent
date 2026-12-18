@@ -332,6 +332,8 @@ export async function copyAsyncText(load: Promise<string>, message = "已复制"
   return copyText(await text, message);
 }
 
+export const FILE_MENTION_DRAG_MIME = "application/x-mesh-file-mention";
+
 let insertTick = 0;
 
 /** 将文件行号等引用片段插入指定会话输入框，并唤醒聚焦。 */

@@ -1,15 +1,18 @@
-// Git 提交详情与未提交差异视图：从 GitTab 拆分以守住单文件 ≤ 600 行，并对单文件 diff 筛选做 useMemo 缓存。
+// Git 提交详情、分支总改动与未提交差异视图：支持忽略空白（-w）、选行引用、批量批注回流与一键跳原文件预览。
 
-import { memo, useMemo } from "react";
-import { DiffLines } from "../../components/DiffLines";
+import { memo, useCallback, useMemo, useState } from "react";
+import { DiffLines, type DiffLineClickInfo } from "../../components/DiffLines";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { relAgo } from "../../state/format";
+import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
 import { toast } from "../../state/store";
 import type { GitCommitDetail as GitCommitDetailData } from "../../state/types";
-import { copyText, insertToComposer } from "../../state/ui";
+import { copyText, insertToComposer, openWorkspaceFile } from "../../state/ui";
+import { formatFileMention } from "./filesTreeHelpers";
 import { FilterInput } from "./FilterInput";
 import { filterDiffByFile } from "./gitGraph";
+import { ReviewBatchDock, ReviewSelectionBar } from "./ReviewQuoteBar";
 import styles from "./GitTab.module.css";
 
 export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
@@ -18,8 +21,23 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
   path: string | null;
   diff: string;
   truncated: boolean;
+  ignoreWhitespace: boolean;
+  onToggleIgnoreWhitespace: () => void;
   onClose: () => void;
+  note?: string | null;
 }) {
+  const { sessionId, path, diff, truncated, ignoreWhitespace } = props;
+  const [selection, setSelection] = useState<LineSelection | null>(null);
+
+  const handleLineClick = useCallback((info: DiffLineClickInfo) => {
+    setSelection((prev) => nextLineSelection(prev, info.filePath, info.line, info.shiftKey));
+  }, []);
+
+  const handleOpenFile = useCallback(
+    (targetPath: string) => openWorkspaceFile(sessionId, targetPath),
+    [sessionId],
+  );
+
   return (
     <div className={styles.root}>
       <div className={styles.header}>
@@ -27,31 +45,72 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
           <Icon name="back" size={14} />
         </IconButton>
         <span className={styles.detailTitle}>{props.title}</span>
-        {props.path ? (
-          <Button
-            size="xs"
-            onClick={() => {
-              insertToComposer(props.sessionId, props.path!);
-              toast(`已插入引用 ${props.path}`);
-            }}
-          >
-            引用
-          </Button>
+        <Button
+          size="xs"
+          variant={ignoreWhitespace ? "primary" : "ghost"}
+          aria-pressed={ignoreWhitespace}
+          onClick={props.onToggleIgnoreWhitespace}
+        >
+          -w
+        </Button>
+        {path ? (
+          <>
+            <Button size="xs" onClick={() => openWorkspaceFile(sessionId, path)}>
+              打开文件
+            </Button>
+            <Button
+              size="xs"
+              onClick={() => {
+                const mention = formatFileMention(path);
+                insertToComposer(sessionId, mention);
+                toast(`已插入引用 ${mention}`, "check");
+              }}
+            >
+              引用
+            </Button>
+          </>
         ) : null}
       </div>
+      {selection ? (
+        <ReviewSelectionBar
+          sessionId={sessionId}
+          selection={selection}
+          onClear={() => setSelection(null)}
+        />
+      ) : null}
       <div className={styles.detailBody}>
-        {props.truncated ? <div className={styles.sectionLabel}>前 256 KB</div> : null}
-        {props.diff ? (
-          <DiffLines diff={props.diff} />
-        ) : (
-          <div className={styles.empty}>无文本差异</div>
-        )}
+        {truncated ? <div className={styles.sectionLabel}>前 256 KB</div> : null}
+        {props.note ? <div className={styles.empty}>{props.note}</div> : null}
+        {diff ? (
+          <DiffLines
+            diff={diff}
+            filePath={path ?? ""}
+            selectable
+            selectedRange={
+              selection
+                ? {
+                    filePath: selection.path,
+                    startLine: selection.startLine,
+                    endLine: selection.endLine,
+                  }
+                : null
+            }
+            onLineClick={handleLineClick}
+            onOpenFile={handleOpenFile}
+          />
+        ) : !props.note ? (
+          <div className={styles.empty}>
+            {ignoreWhitespace ? "忽略空白后无文本差异" : "无文本差异"}
+          </div>
+        ) : null}
       </div>
+      <ReviewBatchDock sessionId={sessionId} />
     </div>
   );
 });
 
 export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
+  sessionId: string;
   detail: GitCommitDetailData;
   refs: readonly string[];
   now: number;
@@ -60,11 +119,14 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
   detailFileDiffs: Record<string, { diff: string; truncated: boolean }>;
   loadingFileDiff: boolean;
   detailFileErr: string | null;
+  ignoreWhitespace: boolean;
+  onToggleIgnoreWhitespace: () => void;
   onClose: () => void;
   onSelectFile: (path: string | null) => void;
   onFileFilterChange: (value: string) => void;
 }) {
   const {
+    sessionId,
     detail,
     refs,
     now,
@@ -73,7 +135,9 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
     detailFileDiffs,
     loadingFileDiff,
     detailFileErr,
+    ignoreWhitespace,
   } = props;
+  const [selection, setSelection] = useState<LineSelection | null>(null);
 
   const detailFileKeyword = detailFileFilter.trim().toLowerCase();
   const visibleDetailFiles = useMemo(() => {
@@ -89,6 +153,15 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
   );
   const shownDiff = useRemoteFile ? (remoteFile?.diff ?? null) : filteredDiff;
   const shownTruncated = useRemoteFile ? Boolean(remoteFile?.truncated) : detail.truncated;
+
+  const handleLineClick = useCallback((info: DiffLineClickInfo) => {
+    setSelection((prev) => nextLineSelection(prev, info.filePath, info.line, info.shiftKey));
+  }, []);
+
+  const handleOpenFile = useCallback(
+    (targetPath: string) => openWorkspaceFile(sessionId, targetPath),
+    [sessionId],
+  );
 
   return (
     <div className={styles.root}>
@@ -107,7 +180,22 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
         <span className={styles.detailMeta}>
           {detail.author} · {relAgo(detail.timestamp, now)}
         </span>
+        <Button
+          size="xs"
+          variant={ignoreWhitespace ? "primary" : "ghost"}
+          aria-pressed={ignoreWhitespace}
+          onClick={props.onToggleIgnoreWhitespace}
+        >
+          -w
+        </Button>
       </div>
+      {selection ? (
+        <ReviewSelectionBar
+          sessionId={sessionId}
+          selection={selection}
+          onClear={() => setSelection(null)}
+        />
+      ) : null}
       <div className={styles.detailBody}>
         <div className={styles.detailMsg}>{detail.message}</div>
         {refs.map((ref) => (
@@ -139,22 +227,39 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
         ) : null}
         <div className={styles.fileList}>
           {visibleDetailFiles.map((f) => (
-            <button
-              key={f.path}
-              type="button"
-              className={
-                detailFile === f.path ? `${styles.fileRow} ${styles.fileRowOn}` : styles.fileRow
-              }
-              onClick={() => props.onSelectFile(f.path)}
-            >
-              <span className={styles.fileStatus} data-st={f.status}>
-                {f.status}
-              </span>
-              <span className={styles.filePath}>{f.path}</span>
-              <span className={styles.fileStat}>
-                +{f.additions} -{f.deletions}
-              </span>
-            </button>
+            <div key={f.path} className={styles.fileRowWrap}>
+              <button
+                type="button"
+                className={
+                  detailFile === f.path ? `${styles.fileRow} ${styles.fileRowOn}` : styles.fileRow
+                }
+                onClick={() => props.onSelectFile(f.path)}
+              >
+                <span className={styles.fileStatus} data-st={f.status}>
+                  {f.status}
+                </span>
+                <span className={styles.filePath}>{f.path}</span>
+                <span className={styles.fileStat}>
+                  +{f.additions} -{f.deletions}
+                </span>
+              </button>
+              <IconButton
+                title="在文件面板打开"
+                onClick={() => openWorkspaceFile(sessionId, f.path)}
+              >
+                <Icon name="external" size={12} />
+              </IconButton>
+              <IconButton
+                title="引用文件路径"
+                onClick={() => {
+                  const mention = formatFileMention(f.path);
+                  insertToComposer(sessionId, mention);
+                  toast(`已插入引用 ${mention}`, "check");
+                }}
+              >
+                <Icon name="inter" size={12} />
+              </IconButton>
+            </div>
           ))}
         </div>
         <div className={styles.sectionLabel}>Diff{shownTruncated ? "（前 256 KB）" : ""}</div>
@@ -165,11 +270,29 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
         ) : shownDiff === null ? (
           <div className={styles.empty}>未找到该文件的文本差异</div>
         ) : shownDiff ? (
-          <DiffLines diff={shownDiff} />
+          <DiffLines
+            diff={shownDiff}
+            filePath={detailFile ?? ""}
+            selectable
+            selectedRange={
+              selection
+                ? {
+                    filePath: selection.path,
+                    startLine: selection.startLine,
+                    endLine: selection.endLine,
+                  }
+                : null
+            }
+            onLineClick={handleLineClick}
+            onOpenFile={handleOpenFile}
+          />
         ) : (
-          <div className={styles.empty}>无文本差异</div>
+          <div className={styles.empty}>
+            {ignoreWhitespace ? "忽略空白后无文本差异" : "无文本差异"}
+          </div>
         )}
       </div>
+      <ReviewBatchDock sessionId={sessionId} />
     </div>
   );
 });

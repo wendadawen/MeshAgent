@@ -1,0 +1,124 @@
+.selectionBar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-accent-soft);
+}
+
+.selectionHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rangeTag {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  color: var(--color-accent);
+}
+
+.hint {
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.noteRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.noteInput {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-line-strong);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--fs-xs);
+}
+
+.noteInput:focus-visible {
+  outline: none;
+  border-color: var(--color-accent);
+}
+
+.dock {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--color-line);
+  background: var(--color-surface-sub);
+}
+
+.dockHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dockToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-xs);
+  font-weight: 560;
+  color: var(--color-text);
+}
+
+.dockList {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.dockItem {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--color-surface);
+  font-size: var(--fs-2xs);
+}
+
+.dockItemLoc {
+  flex: none;
+  font-family: var(--font-mono);
+  color: var(--color-accent);
+}
+
+.dockItemNote {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-2);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .dockToggle:hover {
+    color: var(--color-accent);
+  }
+}

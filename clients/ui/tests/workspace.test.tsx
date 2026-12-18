@@ -60,7 +60,7 @@ describe("工作区套件、提问卡片与服务日志", () => {
     expect(queryByTitle("README.md:L1")).toBeNull();
     expect(queryByRole("button", { name: "1" })).toBeNull();
     const line1 = container.querySelector('[class*="lineNo"]');
-    expect(line1?.tagName).toBe("SPAN");
+    expect(line1?.tagName).toBe("BUTTON");
     expect(line1?.textContent).toBe("1");
     fireEvent.click(line1!);
     expect(useMesh.getState().composerInsert).toBeNull();
@@ -73,7 +73,7 @@ describe("工作区套件、提问卡片与服务日志", () => {
     fireEvent.click(await findByText("crates/server/src/lib.rs"));
     await findByText('+println!("updated");');
     fireEvent.click(await findByText("引用"));
-    expect(useMesh.getState().composerInsert?.text).toBe("crates/server/src/lib.rs");
+    expect(useMesh.getState().composerInsert?.text).toBe("@crates/server/src/lib.rs");
   });
 
   it("TasksTab 展示会话进程树单行摘要，点击展开完整命令并可两步确认终止派生子进程", async () => {

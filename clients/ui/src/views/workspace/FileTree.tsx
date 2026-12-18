@@ -1,12 +1,14 @@
 // 已加载的目录树展示：扁平化节点 + 单 CSS 变量缩进引导线 + 超过 80 行固定行高虚拟滚动，文件图标按需懒加载。
 
-import { useMemo, type RefObject } from "react";
+import { useMemo, type DragEvent, type MouseEvent, type RefObject } from "react";
 import { Icon } from "../../components/Icon";
 import { useVirtualWindow } from "../../components/useVirtualWindow";
 import { formatBytes } from "../../state/format";
 import type { FileEntry } from "../../state/types";
+import { FILE_MENTION_DRAG_MIME } from "../../state/ui";
 import {
   filterVisibleEntries,
+  formatFileMention,
   gitStatusTitle,
   resolveCompactFolderChain,
   type FileTreeFilter,
@@ -104,8 +106,30 @@ export function FileTree(props: {
   onToggle: (chain: FileEntry[], ancestors: Set<string>) => void;
   onOpen: (entry: FileEntry) => void;
   onInsert: (path: string) => void;
+  onContextMenu?: (entry: FileEntry, x: number, y: number) => void;
 }) {
-  const { tree, expanded, loadingDir, filter, scrollRef, onToggle, onOpen, onInsert } = props;
+  const {
+    tree,
+    expanded,
+    loadingDir,
+    filter,
+    scrollRef,
+    onToggle,
+    onOpen,
+    onInsert,
+    onContextMenu,
+  } = props;
+  const handleDragStart = (e: DragEvent<HTMLElement>, entryPath: string) => {
+    const mention = formatFileMention(entryPath);
+    e.dataTransfer.setData(FILE_MENTION_DRAG_MIME, mention);
+    e.dataTransfer.setData("text/plain", mention);
+    e.dataTransfer.effectAllowed = "copy";
+  };
+  const handleCtx = (e: MouseEvent<HTMLElement>, entry: FileEntry) => {
+    if (!onContextMenu) return;
+    e.preventDefault();
+    onContextMenu(entry, e.clientX, e.clientY);
+  };
   const icons = useSymbolIcons();
   const rootEntries = tree[""];
   const nodes = useMemo(
@@ -139,15 +163,18 @@ export function FileTree(props: {
         if (node.kind === "dir") {
           const { compact, open, busy, statusTitle, depth, ancestors } = node;
           return (
-            <div key={node.key}>
+            <div key={node.key} className={styles.rowWrap}>
               <button
                 type="button"
                 className={styles.row}
+                draggable
                 data-depth={depth > 0 ? depth : undefined}
                 data-git={compact.gitStatus || undefined}
                 data-ignored={compact.gitIgnored ? "true" : undefined}
                 title={statusTitle ? `${compact.tail.path} · ${statusTitle}` : compact.tail.path}
                 onClick={() => onToggle(compact.chain, ancestors)}
+                onDragStart={(e) => handleDragStart(e, compact.tail.path)}
+                onContextMenu={(e) => handleCtx(e, compact.tail)}
               >
                 <span className={styles.caret}>
                   <Icon name={open ? "chevD" : "chevR"} size={12} />
@@ -174,6 +201,15 @@ export function FileTree(props: {
                   />
                 ) : null}
               </button>
+              <button
+                type="button"
+                className={styles.refBtn}
+                title="引用目录到输入框"
+                aria-label={`引用目录 ${compact.tail.path}`}
+                onClick={() => onInsert(compact.tail.path)}
+              >
+                <Icon name="inter" size={11} />
+              </button>
             </div>
           );
         }
@@ -184,11 +220,14 @@ export function FileTree(props: {
             <button
               type="button"
               className={styles.row}
+              draggable
               data-depth={depth > 0 ? depth : undefined}
               data-git={entry.git_status || undefined}
               data-ignored={entry.git_ignored ? "true" : undefined}
               title={statusTitle ? `${entry.path} · ${statusTitle}` : entry.path}
               onClick={() => onOpen(entry)}
+              onDragStart={(e) => handleDragStart(e, entry.path)}
+              onContextMenu={(e) => handleCtx(e, entry)}
             >
               <span className={styles.caret} />
               <span className={styles.fileIco}>

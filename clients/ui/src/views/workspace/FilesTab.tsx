@@ -8,9 +8,15 @@ import { reportError, toError } from "../../state/errors";
 import { FileTree } from "./FileTree";
 import { toast, useMesh } from "../../state/store";
 import type { FileContent, FileEntry, FileSearchMatch, Session } from "../../state/types";
-import { clearFileOpenRequest, insertToComposer } from "../../state/ui";
-import { listWorkspaceFiles, readWorkspaceFile, searchWorkspaceFiles } from "../../state/workspace";
+import { copyText, clearFileOpenRequest, insertToComposer } from "../../state/ui";
+import {
+  listWorkspaceFiles,
+  loadGitGraph,
+  readWorkspaceFile,
+  searchWorkspaceFiles,
+} from "../../state/workspace";
 import { EditorOpenMenu } from "./EditorOpenMenu";
+import { FileContextMenu, type FileContextMenuState } from "./FileContextMenu";
 import { FilePreviewPane } from "./filePreview";
 import {
   filterVisibleEntries,
@@ -31,6 +37,7 @@ interface PreviewEntry {
   gitStatus?: string;
   gitPath?: string;
   gitStaged?: boolean;
+  initialDiff?: boolean;
 }
 
 const MAX_DIRTY_AUTO_DEPTH = 4;
@@ -71,6 +78,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   const [preview, setPreview] = useState<PreviewEntry | null>(null);
   const [history, setHistory] = useState<PreviewEntry[]>([]);
   const [loadingFile, setLoadingFile] = useState(false);
+  const [ctxMenu, setCtxMenu] = useState<FileContextMenuState | null>(null);
   const mountedRef = useRef(true);
   const dirReqRef = useRef<Map<string, number>>(new Map());
   const seqRef = useRef({ file: 0, search: 0, dirty: 0, chain: 0, refresh: 0 });
@@ -163,10 +171,48 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
     if (wasBusy && !isSessionBusy && connected) refreshOpenDirs();
   }, [isSessionBusy, connected, refreshOpenDirs]);
 
-  // 开启「仅看改动」时按有界深度自动展开含改动的文件夹，仅在确认或真实拉取子项后再标记展开。
+  // 开启「仅看改动」时优先直接消费后端 dirty_dirs 一次性展开全部嵌套脏目录（零 4 层上限）；非 Git 目录回落有界 BFS。
   const expandDirtyDirs = useCallback(async () => {
     const epoch = currentHubEpoch();
     const runSeq = (seqRef.current.dirty += 1);
+    try {
+      const graph = await loadGitGraph(session.id, 1, null, null);
+      if (!isAlive(epoch) || seqRef.current.dirty !== runSeq) return;
+      const rootEntries = treeRef.current[""];
+      const topDirtySet = rootEntries
+        ? new Set(rootEntries.filter((e) => e.is_dir && e.git_status).map((e) => e.path))
+        : null;
+      const dirtyDirs = (graph.dirty_dirs ?? []).filter((dir) => {
+        if (!topDirtySet) return true;
+        const top = dir.split("/")[0] ?? dir;
+        return topDirtySet.has(top);
+      });
+      if (dirtyDirs.length > 0 && (!topDirtySet || dirtyDirs.length >= topDirtySet.size)) {
+        const ordered = [...dirtyDirs].sort(
+          (a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b),
+        );
+        await runWithConcurrency(
+          ordered,
+          REFRESH_CONCURRENCY,
+          async (dir) => {
+            if (!treeRef.current[dir]) await loadDir(dir, { silentMissing: true });
+          },
+          () => isAlive(epoch) && seqRef.current.dirty === runSeq,
+        );
+        if (isAlive(epoch) && seqRef.current.dirty === runSeq) {
+          setExpanded((prev) => {
+            const missing = ordered.filter((p) => !prev[p]);
+            if (missing.length === 0) return prev;
+            const next = { ...prev };
+            for (const p of missing) next[p] = true;
+            return next;
+          });
+        }
+        return;
+      }
+    } catch {
+      // 非 Git 仓库时静默回退至有界 BFS
+    }
     let fetched = 0;
     const queue: Array<{ dir: string; depth: number }> = [{ dir: "", depth: 0 }];
     const visited = new Set<string>([""]);
@@ -204,7 +250,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
         return next;
       });
     }
-  }, [isAlive, loadDir]);
+  }, [isAlive, loadDir, session.id]);
 
   useEffect(() => {
     const q = query.trim();
@@ -295,6 +341,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
         pushHistory?: boolean;
         keepHistory?: boolean;
         entry?: FileEntry;
+        initialDiff?: boolean;
       },
     ) => {
       const epoch = currentHubEpoch();
@@ -318,6 +365,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
             gitStatus: meta ? meta.git_status : samePrev?.gitStatus,
             gitPath: meta ? meta.git_path : samePrev?.gitPath,
             gitStaged: meta ? meta.git_staged : samePrev?.gitStaged,
+            initialDiff: opts?.initialDiff,
           });
         }
       } catch (err) {
@@ -372,6 +420,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
           gitStatus={preview.gitStatus}
           gitPath={preview.gitPath}
           gitStaged={preview.gitStaged}
+          initialDiff={preview.initialDiff}
           canStepBack={history.length > 0}
           active={active}
           onBack={handlePreviewBack}
@@ -489,9 +538,19 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
               onToggle={toggleDirChain}
               onOpen={handleOpenEntry}
               onInsert={handleInsertRef}
+              onContextMenu={(entry, x, y) => setCtxMenu({ entry, x, y })}
             />
           )}
         </div>
+        {ctxMenu ? (
+          <FileContextMenu
+            menu={ctxMenu}
+            onClose={() => setCtxMenu(null)}
+            onCopyPath={(p) => void copyText(p, "已复制相对路径")}
+            onInsertRef={handleInsertRef}
+            onViewDiff={(entry) => void openFile(entry.path, { entry, initialDiff: true })}
+          />
+        ) : null}
       </div>
     </>
   );

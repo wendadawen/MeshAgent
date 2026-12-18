@@ -1,7 +1,18 @@
 // 大文件源码虚拟滚动渲染器：仅挂载视口及缓冲行，并对可见行按需语法高亮，保持万行大文件零卡顿。
 
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
 import { highlightLine, MAX_HIGHLIGHT_CHARS, MAX_LINE_HIGHLIGHT_LEN } from "./filePreviewHelpers";
+import { ReviewBatchDock, ReviewSelectionBar } from "./ReviewQuoteBar";
 import styles from "./FilesTab.module.css";
 
 const VIRTUAL_THRESHOLD = 200;
@@ -47,6 +58,7 @@ export function computeLineWindow(
 }
 
 export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
+  sessionId?: string;
   filePath: string;
   lines: readonly string[];
   sourceLength: number;
@@ -58,6 +70,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
   searchJumpKey: number;
 }) {
   const {
+    sessionId,
     filePath,
     lines,
     sourceLength,
@@ -68,6 +81,17 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     activeSearchLine,
     searchJumpKey,
   } = props;
+  const [selection, setSelection] = useState<LineSelection | null>(null);
+  useEffect(() => {
+    setSelection(null);
+  }, [filePath]);
+  const handleSelectLine = useCallback(
+    (lineNo: number, shiftKey: boolean) => {
+      if (!sessionId) return;
+      setSelection((prev) => nextLineSelection(prev, filePath, lineNo, shiftKey));
+    },
+    [sessionId, filePath],
+  );
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const topSpacerRef = useRef<HTMLDivElement | null>(null);
   const bottomSpacerRef = useRef<HTMLDivElement | null>(null);
@@ -186,8 +210,14 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     const isSearchActive = activeSearchLine === no;
     const isSearchMatch = matchedLineSet.has(no);
     const isTargetHit = Boolean(targetLine && no >= targetLine && no <= endLine);
+    const isSelected = Boolean(
+      selection &&
+      selection.path === filePath &&
+      no >= selection.startLine &&
+      no <= selection.endLine,
+    );
     const lineCls =
-      isSearchActive || isTargetHit
+      isSelected || isSearchActive || isTargetHit
         ? `${styles.codeLine} ${styles.codeLineHit}`
         : isSearchMatch
           ? `${styles.codeLine} ${styles.codeLineMatch}`
@@ -204,18 +234,45 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
             ? searchHitRef
             : undefined;
     rows.push(
-      <div key={no} data-code-line={no} ref={lineRef} className={lineCls}>
-        <span className={styles.lineNo}>{no}</span>
+      <div
+        key={no}
+        data-code-line={no}
+        data-selected={isSelected ? "true" : undefined}
+        ref={lineRef}
+        className={lineCls}
+      >
+        {sessionId ? (
+          <button
+            type="button"
+            className={styles.lineNo}
+            aria-label={`选择第 ${no} 行`}
+            onClick={(e) => handleSelectLine(no, e.shiftKey)}
+          >
+            {no}
+          </button>
+        ) : (
+          <span className={styles.lineNo}>{no}</span>
+        )}
         <span className={styles.lineText}>{renderLine(i)}</span>
       </div>,
     );
   }
 
   return (
-    <div className={styles.codeWrap} ref={wrapRef}>
-      {win.topPx > 0 ? <div ref={topSpacerRef} className={styles.virtualSpacer} /> : null}
-      {rows}
-      {win.bottomPx > 0 ? <div ref={bottomSpacerRef} className={styles.virtualSpacer} /> : null}
-    </div>
+    <>
+      {sessionId && selection ? (
+        <ReviewSelectionBar
+          sessionId={sessionId}
+          selection={selection}
+          onClear={() => setSelection(null)}
+        />
+      ) : null}
+      <div className={styles.codeWrap} ref={wrapRef}>
+        {win.topPx > 0 ? <div ref={topSpacerRef} className={styles.virtualSpacer} /> : null}
+        {rows}
+        {win.bottomPx > 0 ? <div ref={bottomSpacerRef} className={styles.virtualSpacer} /> : null}
+      </div>
+      {sessionId ? <ReviewBatchDock sessionId={sessionId} /> : null}
+    </>
   );
 });

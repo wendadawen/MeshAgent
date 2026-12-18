@@ -39,6 +39,7 @@ export function FilePreviewPane(props: {
   gitStatus?: string;
   gitPath?: string;
   gitStaged?: boolean;
+  initialDiff?: boolean;
   canStepBack?: boolean;
   active?: boolean;
   onBack: () => void;
@@ -72,7 +73,7 @@ export function FilePreviewPane(props: {
   const canDiff = Boolean(gitStatus && !file.binary && !isAbsoluteFilePath(file.path));
 
   const [viewMode, setViewMode] = useState<"preview" | "source" | "diff">(
-    hasRichPreview && !targetLine ? "preview" : "source",
+    props.initialDiff && canDiff ? "diff" : hasRichPreview && !targetLine ? "preview" : "source",
   );
   const [refreshTick, setRefreshTick] = useState(0);
   const [prettyJson, setPrettyJson] = useState(false);
@@ -513,6 +514,7 @@ export function FilePreviewPane(props: {
         </div>
       ) : (
         <VirtualCodeLines
+          sessionId={isAbsoluteFilePath(file.path) ? undefined : sessionId}
           filePath={file.path}
           lines={lines}
           sourceLength={displayedSource.length}

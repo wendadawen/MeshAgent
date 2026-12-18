@@ -297,6 +297,64 @@
   color: var(--color-text-3);
 }
 
+.fileRowWrap {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.fileRowWrap .fileRow {
+  flex: 1;
+  min-width: 0;
+}
+
+.modeBar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-surface-sub);
+}
+
+.modeBtn {
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-2);
+}
+
+.modeBtnOn {
+  background: var(--color-surface);
+  color: var(--color-accent);
+  font-weight: 600;
+  box-shadow: 0 0 0 1px var(--color-line-strong);
+}
+
+.modeSpacer {
+  flex: 1;
+}
+
+.concurrentBanner {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 10px 2px;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  background: var(--color-warn-soft);
+  border: 1px solid var(--color-warn-ring);
+  font-size: var(--fs-2xs);
+  color: var(--color-warn-fg);
+}
+
+.concurrentText {
+  flex: 1;
+  min-width: 0;
+}
+
 .moreBar {
   display: flex;
   justify-content: center;

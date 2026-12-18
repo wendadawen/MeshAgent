@@ -170,6 +170,8 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           type: "workspace_git_graph",
           current_branch: "main",
           dirty_files: [{ path: "crates/server/src/lib.rs", status: "M", staged: false }],
+          dirty_dirs: ["crates", "crates/server", "crates/server/src"],
+          repo_root: "/workspace/meshagent",
           branches: [
             { name: "main", current: true, remote: false, ahead: 1, behind: 0 },
             { name: "origin/main", current: false, remote: true, ahead: 0, behind: 0 },
@@ -177,6 +179,46 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           commits,
         };
       }
+      case "workspace_git_branch_diff": {
+        return {
+          type: "workspace_git_branch_diff",
+          current_branch: "feat/demo",
+          base_ref: command.base_ref ?? "main",
+          files: [{ status: "M", path: "crates/server/src/lib.rs", additions: 2, deletions: 1 }],
+          diff: `diff --git a/crates/server/src/lib.rs b/crates/server/src/lib.rs\n--- a/crates/server/src/lib.rs\n+++ b/crates/server/src/lib.rs\n@@ -1,3 +1,4 @@\n //! Hub 核心服务端入口。\n-println!("old");\n+println!("new");\n+println!("branch");\n`,
+          truncated: false,
+        };
+      }
+      case "workspace_worktree_list":
+        return {
+          type: "workspace_worktrees",
+          worktrees: [
+            {
+              path: "/workspace/meshagent",
+              branch: "main",
+              head_sha: "a1b2c3d4e5f6",
+              is_main: true,
+              is_managed: false,
+              dirty: true,
+              active_sessions: 1,
+            },
+          ],
+        };
+      case "workspace_worktree_create":
+        return {
+          type: "workspace_worktree_created",
+          path: `/workspace/meshagent/.meshagent-worktrees/${(command.branch_name ?? "wt-demo").replaceAll("/", "-")}`,
+          branch: command.branch_name ?? "wt-demo",
+          head_sha: "a1b2c3d4e5f6",
+          is_main: false,
+          is_managed: true,
+          dirty: false,
+          active_sessions: command.bind_session ? 1 : 0,
+        };
+      case "workspace_worktree_remove":
+        return { type: "workspace_worktree_removed", removed: true };
+      case "workspace_worktree_prune":
+        return { type: "workspace_worktree_pruned", removed: [], skipped: [] };
       case "workspace_git_diff": {
         const file = command.path ?? "crates/server/src/lib.rs";
         return {
