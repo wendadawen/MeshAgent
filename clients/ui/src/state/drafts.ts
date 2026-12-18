@@ -71,7 +71,7 @@ function pruneDrafts(drafts: Record<string, Draft>): Record<string, Draft> {
   return next;
 }
 
-export function dropHubDrafts(
+function removeHubCache(
   hubDrafts: Record<string, HubDraftCache>,
   hubId: string,
 ): Record<string, HubDraftCache> {
@@ -80,13 +80,22 @@ export function dropHubDrafts(
   return rest;
 }
 
+/** 显式移除已配对 Hub 的草稿缓存并同步清理对应 localStorage 分桶，防重绑复活旧草稿。 */
+export function dropHubDrafts(
+  hubDrafts: Record<string, HubDraftCache>,
+  hubId: string,
+): Record<string, HubDraftCache> {
+  clearPersistedDraftsForHub(hubId);
+  return removeHubCache(hubDrafts, hubId);
+}
+
 function setHubCache(
   hubDrafts: Record<string, HubDraftCache>,
   hubId: string,
   cache: HubDraftCache,
 ): Record<string, HubDraftCache> {
   return Object.keys(cache.drafts).length === 0 && !cache.newChat
-    ? dropHubDrafts(hubDrafts, hubId)
+    ? removeHubCache(hubDrafts, hubId)
     : { ...hubDrafts, [hubId]: cache };
 }
 
@@ -318,4 +327,141 @@ export function prependHubDraft(
   return patchTargetHub(s, targetHubId, (drafts) => ({
     drafts: { ...drafts, [sessionId]: mergeDrafts(draft, drafts[sessionId], maxImages) },
   }));
+}
+
+// ── 按 Hub 分桶的草稿文本持久化（仅存文字、有容量/条目上限与异常兜底，防刷新丢失与跨 Hub 串草稿）──
+
+const DRAFTS_STORAGE_KEY = "meshagent:drafts:v1";
+const MAX_PERSISTED_HUBS = 10;
+const MAX_PERSISTED_SESSIONS_PER_HUB = 30;
+const MAX_PERSISTED_TEXT_CHARS = 64_000;
+const MAX_PERSISTED_TOTAL_CHARS = 400_000;
+
+interface PersistedDraftEntry {
+  text: string;
+  updatedAt: number;
+}
+
+type PersistedHubBuckets = Record<string, Record<string, PersistedDraftEntry>>;
+
+function readPersistedBuckets(): PersistedHubBuckets {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(DRAFTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: PersistedHubBuckets = {};
+    for (const [hub, sessions] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!sessions || typeof sessions !== "object") continue;
+      const bucket: Record<string, PersistedDraftEntry> = {};
+      for (const [sid, entry] of Object.entries(sessions as Record<string, unknown>)) {
+        if (!entry || typeof entry !== "object") continue;
+        const e = entry as Record<string, unknown>;
+        if (typeof e.text === "string" && e.text.length > 0) {
+          bucket[sid] = {
+            text: e.text.slice(0, MAX_PERSISTED_TEXT_CHARS),
+            updatedAt: typeof e.updatedAt === "number" ? e.updatedAt : 0,
+          };
+        }
+      }
+      if (Object.keys(bucket).length > 0) out[hub] = bucket;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function pruneBuckets(buckets: PersistedHubBuckets): PersistedHubBuckets {
+  // 1) 每个 Hub 限制最多条目数，优先淘汰最久未更新的草稿。
+  const hubStats: Array<{ hub: string; latest: number }> = [];
+  for (const [hub, sessions] of Object.entries(buckets)) {
+    const entries = Object.entries(sessions).sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+    const kept = entries.slice(0, MAX_PERSISTED_SESSIONS_PER_HUB);
+    if (kept.length === 0) {
+      delete buckets[hub];
+      continue;
+    }
+    buckets[hub] = Object.fromEntries(kept);
+    hubStats.push({ hub, latest: kept[0]?.[1].updatedAt ?? 0 });
+  }
+  // 2) 限制最多 Hub 分桶数。
+  if (hubStats.length > MAX_PERSISTED_HUBS) {
+    hubStats.sort((a, b) => b.latest - a.latest);
+    for (const drop of hubStats.slice(MAX_PERSISTED_HUBS)) {
+      delete buckets[drop.hub];
+    }
+  }
+  // 3) 总字符预算封顶，超额时按全局时间从旧到新剔除。
+  let total = 0;
+  const all: Array<{ hub: string; sid: string; updatedAt: number; len: number }> = [];
+  for (const [hub, sessions] of Object.entries(buckets)) {
+    for (const [sid, entry] of Object.entries(sessions)) {
+      total += entry.text.length;
+      all.push({ hub, sid, updatedAt: entry.updatedAt, len: entry.text.length });
+    }
+  }
+  if (total > MAX_PERSISTED_TOTAL_CHARS) {
+    all.sort((a, b) => a.updatedAt - b.updatedAt);
+    for (const item of all) {
+      if (total <= MAX_PERSISTED_TOTAL_CHARS) break;
+      const bucket = buckets[item.hub];
+      if (!bucket) continue;
+      delete bucket[item.sid];
+      total -= item.len;
+      if (Object.keys(bucket).length === 0) delete buckets[item.hub];
+    }
+  }
+  return buckets;
+}
+
+function writePersistedBuckets(buckets: PersistedHubBuckets): void {
+  if (typeof window === "undefined") return;
+  try {
+    const pruned = pruneBuckets(buckets);
+    if (Object.keys(pruned).length === 0) {
+      window.localStorage.removeItem(DRAFTS_STORAGE_KEY);
+      return;
+    }
+    window.localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(pruned));
+  } catch {
+    // 浏览器配额超限或隐私模式禁写时静默降级为纯内存态。
+  }
+}
+
+/** 按 Hub 持久化单条会话文字草稿；空文本会自动清理对应条目。 */
+export function persistHubDraft(hubId: string | null, sessionId: string, text: string): void {
+  if (!hubId || !sessionId) return;
+  const buckets = readPersistedBuckets();
+  if (!text) {
+    const bucket = buckets[hubId];
+    if (!bucket || !(sessionId in bucket)) return;
+    delete bucket[sessionId];
+    if (Object.keys(bucket).length === 0) delete buckets[hubId];
+    writePersistedBuckets(buckets);
+    return;
+  }
+  const bucket = buckets[hubId] ?? {};
+  bucket[sessionId] = {
+    text: text.slice(0, MAX_PERSISTED_TEXT_CHARS),
+    updatedAt: Date.now(),
+  };
+  buckets[hubId] = bucket;
+  writePersistedBuckets(buckets);
+}
+
+/** 读取指定 Hub + 会话的已持久化文字草稿（缺失或异常返回空串）。 */
+export function loadPersistedHubDraft(hubId: string | null, sessionId: string): string {
+  if (!hubId || !sessionId) return "";
+  return readPersistedBuckets()[hubId]?.[sessionId]?.text ?? "";
+}
+
+/** 清理指定 Hub 的全部持久化草稿分桶。 */
+export function clearPersistedDraftsForHub(hubId: string): void {
+  if (!hubId) return;
+  const buckets = readPersistedBuckets();
+  if (!(hubId in buckets)) return;
+  delete buckets[hubId];
+  writePersistedBuckets(buckets);
 }

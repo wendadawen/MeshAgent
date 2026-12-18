@@ -20,7 +20,7 @@ import {
   summarizeCollab,
   type ChildState,
 } from "../../state/collaboration";
-import { modelLabel } from "../../state/format";
+import { compactDuration, modelLabel } from "../../state/format";
 import { useModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { foldEvents } from "../../state/timeline";
@@ -41,6 +41,42 @@ const STATE_VIEW: Record<
 };
 
 const EMPTY_OPEN_TURNS: Readonly<Record<string, boolean>> = {};
+
+/** 仅当存在运行中/等待中/准备中子会话时每秒刷新一次时钟，空闲时零定时器开销。 */
+function useLiveNow(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [active]);
+  return now;
+}
+
+/** 计算子会话展示耗时：活跃轮次显示实时运行时长，已结束显示末轮耗时。 */
+function childElapsedLabel(child: CollabChild, state: ChildState, now: number): string | null {
+  const lastTurn = child.turns.at(-1);
+  if (!lastTurn) return null;
+  if (state === "running" || state === "waiting" || state === "preparing") {
+    const start = lastTurn.created_at;
+    return start > 0 ? compactDuration(Math.max(0, now - start)) : null;
+  }
+  if (lastTurn.finished_at && lastTurn.finished_at >= lastTurn.created_at) {
+    return compactDuration(lastTurn.finished_at - lastTurn.created_at);
+  }
+  return null;
+}
+
+/** 提取子会话单行进展摘要或错误信息（优先暴露错误）。 */
+function childPreview(child: CollabChild): { text: string; isError: boolean } | null {
+  const lastTurn = child.turns.at(-1);
+  const err = lastTurn?.error?.trim();
+  if (err) return { text: err, isError: true };
+  const summary = lastTurn?.summary?.trim();
+  if (summary) return { text: summary, isError: false };
+  return null;
+}
 
 /** 协作列表交互态（主对话底部卡片与顶栏弹层共用）：脏快照刷新、展开态、停止锁与跳转。 */
 function useCollabListState(
@@ -67,6 +103,15 @@ function useCollabListState(
   const { active, history } = useMemo(() => partitionCollabChildren(children), [children]);
   const sessionIds = useMemo(() => new Set(sessions.map((s) => s.id)), [sessions]);
   const hasActiveBatch = active.length > 0;
+  const hasLiveChild = useMemo(
+    () =>
+      active.some((c) => {
+        const st = childState(c);
+        return st === "running" || st === "waiting" || st === "preparing";
+      }),
+    [active],
+  );
+  const liveNow = useLiveNow(hasLiveChild);
   const canStopAll = canInterruptAll(session, children);
 
   const handleToggleChild = useCallback((childId: string) => {
@@ -107,6 +152,7 @@ function useCollabListState(
           connected={connected}
           stopping={stoppingChild.has(child.child_id)}
           canOpen={sessionIds.has(child.child_id)}
+          liveNow={liveNow}
           onToggleChild={handleToggleChild}
           onToggleTurn={handleToggleTurn}
           onStopChild={handleStopChild}
@@ -323,6 +369,7 @@ const ChildRow = memo(function ChildRow(props: {
   connected: boolean;
   stopping: boolean;
   canOpen: boolean;
+  liveNow: number;
   onToggleChild: (childId: string) => void;
   onToggleTurn: (childId: string, turnId: string) => void;
   onStopChild: (childId: string) => void;
@@ -330,13 +377,16 @@ const ChildRow = memo(function ChildRow(props: {
 }) {
   const { child, parent } = props;
   const models = useModels(child.provider);
-  const [badgeText, badgeCls] = STATE_VIEW[childState(child)];
+  const state = childState(child);
+  const [badgeText, badgeCls] = STATE_VIEW[state];
   const modelText = modelLabel(models, child.model, null, false);
   const titleText = child.title || "未命名协作";
+  const elapsed = childElapsedLabel(child, state, props.liveNow);
+  const preview = childPreview(child);
   const canStop = canInterruptChild(parent, child);
 
   return (
-    <li className={styles.item} data-collab-child={child.child_id}>
+    <li className={styles.item} data-collab-child={child.child_id} data-child-state={state}>
       <div className={styles.childRowHead}>
         <button
           type="button"
@@ -350,6 +400,7 @@ const ChildRow = memo(function ChildRow(props: {
             </span>
             <VendorMark kind={child.provider} size="mark" />
             <span className={styles.name}>{titleText}</span>
+            {elapsed ? <span className={styles.elapsed}>{elapsed}</span> : null}
             <span className={`${styles.badge} ${styles[badgeCls]}`}>{badgeText}</span>
           </span>
           <span className={styles.childSub}>
@@ -359,6 +410,18 @@ const ChildRow = memo(function ChildRow(props: {
             ) : null}
             {child.archived ? <Tag>已归档</Tag> : null}
           </span>
+          {preview ? (
+            <span
+              className={
+                preview.isError
+                  ? `${styles.childPreview} ${styles.childPreviewErr}`
+                  : styles.childPreview
+              }
+              title={preview.text}
+            >
+              {preview.text}
+            </span>
+          ) : null}
         </button>
         {props.canOpen ? (
           <IconButton

@@ -12,6 +12,7 @@ import type { ImageAttachment, Reply } from "../src/protocol";
 const session = makeSession({ id: "s1", title: "输入测试", provider: "codex", model: "mock" });
 
 beforeEach(() => {
+  window.localStorage.clear();
   usePrefs.setState({ sendKey: "enter" });
   useMesh.setState({
     hubId: "hub-a",
@@ -113,9 +114,9 @@ it("输入舱始终仅展示单个动作按钮：忙且空白显示停止，输�
     session_id: session.id,
   });
 
-  // 输入内容后切换为单个主动作按钮（无双按钮并排）。
+  // 输入内容后停止键保持常驻，与插话按钮并排。
   fireEvent.change(input, { target: { value: "还在写，先别发" } });
-  expect(screen.queryByRole("button", { name: "停止当前执行" })).toBeNull();
+  expect(screen.getByRole("button", { name: "停止当前执行" })).toBeTruthy();
   expect(screen.getByRole("button", { name: "插话" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: "加入排队" })).toBeNull();
 });
@@ -186,7 +187,7 @@ it("支持原生插话的 Agent 在忙时输入单钮提交走 steer，不支持
   expect(screen.queryByRole("button", { name: "插话" })).toBeNull();
   expect(screen.queryByRole("button", { name: "压缩上下文" })).toBeNull();
   fireEvent.change(screen.getByRole("textbox"), { target: { value: "下一条任务" } });
-  expect(screen.queryByRole("button", { name: "停止当前执行" })).toBeNull();
+  expect(screen.getByRole("button", { name: "停止当前执行" })).toBeTruthy();
   vi.mocked(connection.invoke).mockClear();
   fireEvent.click(screen.getByRole("button", { name: "加入排队" }));
   await waitFor(() =>
@@ -423,7 +424,7 @@ it("图片附件上限放宽至 20 张且受 20 MB 总大小保护，超限时�
   vi.spyOn(ComposerParts, "readImage").mockImplementation(async (f, mime) => ({
     name: f.name,
     mime_type: mime || "image/png",
-    data_base64: "QUFB",
+    data_base64: btoa(f.name),
   }));
   useMesh.setState({ toasts: [] });
   render(<Composer session={session} />);
@@ -465,7 +466,7 @@ it("并行粘贴按会话串行合并，后一批基于最新草稿校验张数�
   const small = (file: File, mime?: string): ImageAttachment => ({
     name: file.name,
     mime_type: mime || "image/png",
-    data_base64: "QUFB",
+    data_base64: btoa(file.name),
   });
   vi.spyOn(ComposerParts, "readImage").mockImplementation(
     (file, mime) =>
@@ -496,9 +497,11 @@ it("并行粘贴按会话串行合并，后一批基于最新草稿校验张数�
   const big = "A".repeat((mb6 * 4) / 3);
   pending.length = 0;
   vi.spyOn(ComposerParts, "readImage").mockImplementation(
-    () =>
+    (file) =>
       new Promise((resolve) => {
-        pending.push(() => resolve({ name: "big.png", mime_type: "image/png", data_base64: big }));
+        pending.push(() =>
+          resolve({ name: file.name, mime_type: "image/png", data_base64: `${file.name}${big}` }),
+        );
       }),
   );
   act(() => useMesh.setState({ drafts: {}, toasts: [] }));

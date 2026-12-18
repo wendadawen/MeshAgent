@@ -3,6 +3,7 @@
 // 并在 200ms 停顿、IME 结束、失焦、发送前与切会话时同步到全局 store，根治打字“慢半拍”。
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { loadPersistedHubDraft, persistHubDraft } from "../../state/drafts";
 import { useMesh } from "../../state/store";
 import type { Draft } from "../../state/types";
 import { syncDraftText } from "../../state/ui";
@@ -96,6 +97,7 @@ export function useComposerDraft(opts: {
       dirtyRef.current = false;
       if (useMesh.getState().hubId !== expectedHub) return;
       syncDraftText(targetSid, nextText);
+      persistHubDraft(expectedHub, targetSid, nextText);
       lastSyncedStoreRef.current = useMesh.getState().drafts[targetSid];
     },
     [sid, hubId, clearDraftTimer],
@@ -125,12 +127,22 @@ export function useComposerDraft(opts: {
     [sid, hubId, scheduleResize, flushText, clearDraftTimer],
   );
 
-  // 首次挂载确保原生 textarea 载入初始草稿文本。
+  // 首次挂载确保原生 textarea 载入初始草稿文本；若内存为空则尝试从按 Hub 分桶缓存恢复。
   useLayoutEffect(() => {
+    const scope = prevScopeRef.current;
+    if (!textRef.current && scope.hubId) {
+      const restored = loadPersistedHubDraft(scope.hubId, scope.sid);
+      if (restored) {
+        syncDraftText(scope.sid, restored);
+        lastSyncedStoreRef.current = useMesh.getState().drafts[scope.sid];
+        applyDomText(restored, false);
+        return;
+      }
+    }
     const el = inputRef.current;
     if (el && el.value !== textRef.current) el.value = textRef.current;
     scheduleResize(false);
-  }, [inputRef, scheduleResize]);
+  }, [inputRef, scheduleResize, applyDomText]);
 
   // 切会话/Hub 时先将同 Hub 的待写文本刷回旧会话，再把新会话草稿写入原生 textarea。
   useLayoutEffect(() => {
@@ -141,13 +153,21 @@ export function useComposerDraft(opts: {
       dirtyRef.current = false;
       if (useMesh.getState().hubId === prev.hubId) {
         syncDraftText(prev.sid, textRef.current);
+        persistHubDraft(prev.hubId, prev.sid, textRef.current);
       }
     } else {
       clearDraftTimer();
       dirtyRef.current = false;
     }
     prevScopeRef.current = { sid, hubId };
-    const fresh = useMesh.getState().drafts[sid];
+    let fresh = useMesh.getState().drafts[sid];
+    if (!fresh?.text && hubId) {
+      const restored = loadPersistedHubDraft(hubId, sid);
+      if (restored) {
+        syncDraftText(sid, restored);
+        fresh = useMesh.getState().drafts[sid];
+      }
+    }
     lastSyncedStoreRef.current = fresh;
     // 切会话时强制允许收缩高度，避免短多行草稿切到长单行草稿后残留多余空白。
     applyDomText(fresh?.text ?? "", true);
@@ -160,6 +180,10 @@ export function useComposerDraft(opts: {
     const prevSynced = lastSyncedStoreRef.current?.text ?? "";
     const storeText = storeDraft?.text ?? "";
     const localText = textRef.current;
+    // 发送后 store 从非空被清空时同步清理持久化草稿，防止刷新后幽灵复活。
+    if (prevSynced.length > 0 && storeText.length === 0) {
+      persistHubDraft(hubId, sid, "");
+    }
     // 异步发送失败触发 prependHubDraft 时，若本地仍有 200ms 内未落库的输入，保留前置回填并拼接本地尾巴。
     if (dirtyRef.current && prevSynced.trim().length > 0 && storeText.endsWith(`\n${prevSynced}`)) {
       const prefix = storeText.slice(0, storeText.length - prevSynced.length);
@@ -199,6 +223,7 @@ export function useComposerDraft(opts: {
         const scope = prevScopeRef.current;
         if (useMesh.getState().hubId === scope.hubId) {
           syncDraftText(scope.sid, textRef.current);
+          persistHubDraft(scope.hubId, scope.sid, textRef.current);
         }
       } else {
         clearDraftTimer();

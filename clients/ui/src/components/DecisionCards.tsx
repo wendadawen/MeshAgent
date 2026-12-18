@@ -1,12 +1,44 @@
-// 回答里需要人决策的卡片：审批卡（警示色）与提问卡（强调色）。
+// 回答里需要人决策的卡片：审批卡（警示色）与提问卡（强调色），纯展示组件。
 
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ApprovalDecision, DecisionActor, QuestionItem, QuestionOption } from "../protocol";
 import { useSubmitLock } from "./asyncHooks";
 import { Button } from "./controls";
+import { DecisionCommandPreview } from "./DecisionCommandPreview";
 import { Icon } from "./Icon";
-import { isPlainEnter, useCompositionGuard } from "./keys";
+import { isNativeImeEvent, isPlainEnter, useCompositionGuard } from "./keys";
+import { QuestionStepper, type QuestionDraftState } from "./QuestionStepper";
 import styles from "./DecisionCards.module.css";
+
+const EMPTY_DRAFT: QuestionDraftState = {
+  step: 0,
+  picked: {},
+  customs: {},
+  singleDraft: "",
+};
+
+function isEditableEl(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+function SourceBadge(props: { sourceTitle?: string | null; onOpenSource?: () => void }) {
+  if (!props.sourceTitle) return null;
+  if (props.onOpenSource) {
+    return (
+      <button
+        type="button"
+        className={styles.sourceBtn}
+        title={`打开子会话：${props.sourceTitle}`}
+        onClick={props.onOpenSource}
+      >
+        子会话 · {props.sourceTitle}
+      </button>
+    );
+  }
+  return <span className={styles.source}>子会话 · {props.sourceTitle}</span>;
+}
 
 export function ApprovalCard(props: {
   tool: string;
@@ -16,18 +48,43 @@ export function ApprovalCard(props: {
   by: DecisionActor;
   isChild?: boolean;
   cancelled: boolean;
+  sourceTitle?: string | null;
+  onOpenSource?: () => void;
+  docked?: boolean;
+  onCollapse?: () => void;
   onDecide: (decision: ApprovalDecision) => void | Promise<unknown>;
 }) {
   const { busy: submitting, run } = useSubmitLock();
   const pending = props.decision === null && !props.cancelled;
   const by = props.by === "parent_session" ? "父会话" : props.isChild ? "人工" : "";
+  const cls = [
+    styles.card,
+    pending ? styles.warn : styles.settled,
+    props.docked ? styles.docked : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
   return (
-    <div className={pending ? `${styles.card} ${styles.warn}` : `${styles.card} ${styles.settled}`}>
+    <div className={cls} data-decision-card="approval" data-docked={props.docked || undefined}>
       <div className={styles.head}>
         <Icon name="alert" size={15} className={pending ? styles.icoWarn : styles.icoMuted} />
         <b>{pending ? "需要审批" : "审批"}</b>
         <span className={styles.chip}>{props.tool}</span>
-        {pending ? null : props.cancelled ? (
+        <SourceBadge sourceTitle={props.sourceTitle} onOpenSource={props.onOpenSource} />
+        {pending ? (
+          props.onCollapse ? (
+            <button
+              type="button"
+              className={styles.collapseBtn}
+              aria-label="收起待处理卡片"
+              title="收起"
+              onClick={props.onCollapse}
+            >
+              <Icon name="chevD" size={14} />
+            </button>
+          ) : null
+        ) : props.cancelled ? (
           <span className={styles.state}>已取消</span>
         ) : props.decision === "allow" ? (
           <span className={`${styles.state} ${styles.allowed}`}>
@@ -41,10 +98,14 @@ export function ApprovalCard(props: {
           </span>
         )}
       </div>
-      {props.command ? <pre className={styles.cmd}>{props.command}</pre> : null}
+      {props.command ? (
+        <DecisionCommandPreview command={props.command} compact={props.docked} />
+      ) : null}
       {props.reason ? <div className={styles.reason}>{props.reason}</div> : null}
       {pending ? (
-        <div className={styles.actions}>
+        <div
+          className={props.docked ? `${styles.actions} ${styles.actionsDocked}` : styles.actions}
+        >
           <Button
             variant="primary"
             size="sm"
@@ -72,13 +133,32 @@ export function QuestionCard(props: {
   isChild?: boolean;
   awaitingParent?: boolean;
   cancelled: boolean;
+  sourceTitle?: string | null;
+  onOpenSource?: () => void;
+  docked?: boolean;
+  onCollapse?: () => void;
+  draft?: QuestionDraftState;
+  onDraftChange?: (patch: Partial<QuestionDraftState>) => void;
+  autoAdvanceMs?: number;
+  enableHotkeys?: boolean;
   onAnswer: (answer: string) => void | Promise<unknown>;
 }) {
   const { busy: submitting, run } = useSubmitLock();
   const ime = useCompositionGuard();
-  const [draft, setDraft] = useState("");
-  const [picked, setPicked] = useState<Record<string, string[]>>({});
-  const [customs, setCustoms] = useState<Record<string, string>>({});
+  const [localDraft, setLocalDraft] = useState<QuestionDraftState>(EMPTY_DRAFT);
+  const draft = props.draft ?? localDraft;
+  const updateDraft = useCallback(
+    (patch: Partial<QuestionDraftState>) => {
+      if (props.onDraftChange) {
+        props.onDraftChange(patch);
+      } else {
+        setLocalDraft((prev) => ({ ...prev, ...patch }));
+      }
+    },
+    [props.onDraftChange],
+  );
+  const cardRef = useRef<HTMLDivElement>(null);
+  const [inputFocused, setInputFocused] = useState(false);
   const pending = props.answer === null && !props.cancelled;
 
   const items: QuestionItem[] =
@@ -100,56 +180,46 @@ export function QuestionCard(props: {
     props.prompt ||
     "";
   const multiMode = items.length > 1 || Boolean(items[0]?.multi_select);
+  const firstItem = items[0];
 
-  const submitSingle = () => {
-    const text = draft.trim();
+  const submitSingle = useCallback(() => {
+    const text = draft.singleDraft.trim();
     if (text && !submitting) run(() => props.onAnswer(text));
-  };
+  }, [draft.singleDraft, submitting, run, props]);
 
-  const toggleOption = (item: QuestionItem, optionId: string) => {
-    setPicked((prev) => {
-      const cur = prev[item.id] ?? [];
-      if (item.multi_select) {
-        const next = cur.includes(optionId)
-          ? cur.filter((x) => x !== optionId)
-          : [...cur, optionId];
-        return { ...prev, [item.id]: next };
+  // 单题单选同样支持数字键 1–9 快速直选（自定义框聚焦时需配合 Alt/Ctrl，绝不劫持外部输入框）。
+  useEffect(() => {
+    if (!pending || multiMode || !firstItem || props.enableHotkeys === false || submitting) return;
+    if (firstItem.options.length === 0) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isNativeImeEvent(e)) return;
+      const num = Number(e.key);
+      if (!Number.isInteger(num) || num < 1 || num > 9) return;
+      const option = firstItem.options[num - 1];
+      if (!option) return;
+      const target = e.target;
+      const inEditable = isEditableEl(target);
+      const insideCard =
+        target instanceof Node && cardRef.current ? cardRef.current.contains(target) : false;
+      if (inEditable) {
+        if (!insideCard || (!e.altKey && !e.ctrlKey) || e.metaKey) return;
+      } else if (e.metaKey || e.ctrlKey || e.altKey) {
+        return;
       }
-      return { ...prev, [item.id]: cur[0] === optionId ? [] : [optionId] };
-    });
-  };
-
-  const buildAnswerFor = (item: QuestionItem): string => {
-    const selIds = picked[item.id] ?? [];
-    const sel = selIds
-      .map((id) => item.options.find((o) => o.id === id)?.label)
-      .filter((label): label is string => Boolean(label));
-    const extra = (customs[item.id] ?? "").trim();
-    const parts = extra ? [...sel, extra] : sel;
-    return parts.join("、");
-  };
-
-  const hasMultiAnswer = items.some((it) => buildAnswerFor(it).length > 0);
-
-  const submitMulti = () => {
-    if (!hasMultiAnswer || submitting) return;
-    if (items.length === 1) {
-      const only = items[0];
-      if (!only) return;
-      const ans = buildAnswerFor(only);
-      if (ans) run(() => props.onAnswer(ans));
-      return;
-    }
-    const lines = items.map((it, idx) => `${idx + 1}. ${buildAnswerFor(it) || "未选"}`);
-    run(() => props.onAnswer(lines.join("\n")));
-  };
+      e.preventDefault();
+      run(() => props.onAnswer(option.label));
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pending, multiMode, firstItem, props, submitting, run]);
 
   if (!pending) {
     return (
-      <div className={`${styles.card} ${styles.settled}`}>
+      <div className={`${styles.card} ${styles.settled}`} data-decision-card="question">
         <div className={styles.head}>
           <Icon name="help" size={15} className={styles.icoMuted} />
           <b>{props.cancelled ? "提问已取消" : "提问"}</b>
+          <SourceBadge sourceTitle={props.sourceTitle} onOpenSource={props.onOpenSource} />
           {!props.cancelled && props.by === "parent_session" ? (
             <span className={styles.chip}>父会话已回答</span>
           ) : !props.cancelled && props.isChild ? (
@@ -167,27 +237,53 @@ export function QuestionCard(props: {
     );
   }
 
+  const cls = [styles.card, styles.ask, props.docked ? styles.docked : ""]
+    .filter(Boolean)
+    .join(" ");
+  const hintPrefix = inputFocused ? "⌥" : "";
+
   return (
-    <div className={`${styles.card} ${styles.ask}`}>
+    <div
+      ref={cardRef}
+      className={cls}
+      data-decision-card="question"
+      data-docked={props.docked || undefined}
+    >
       <div className={styles.head}>
         <Icon name="help" size={15} className={styles.icoAccent} />
         <b>{props.awaitingParent ? "等待父会话回答" : "需要你回答"}</b>
+        <SourceBadge sourceTitle={props.sourceTitle} onOpenSource={props.onOpenSource} />
         {props.awaitingParent ? <span className={styles.state}>也可直接人工回答</span> : null}
+        {props.onCollapse ? (
+          <button
+            type="button"
+            className={props.awaitingParent ? styles.collapseBtnInline : styles.collapseBtn}
+            aria-label="收起待处理卡片"
+            title="收起"
+            onClick={props.onCollapse}
+          >
+            <Icon name="chevD" size={14} />
+          </button>
+        ) : null}
       </div>
       {!multiMode ? (
         <>
-          <div className={styles.question}>{items[0]?.prompt ?? summaryPrompt}</div>
-          {(items[0]?.options.length ?? 0) > 0 ? (
+          <div className={styles.question}>{firstItem?.prompt ?? summaryPrompt}</div>
+          {(firstItem?.options.length ?? 0) > 0 ? (
             <div className={styles.options}>
-              {(items[0]?.options ?? []).map((o) => (
+              {(firstItem?.options ?? []).map((o, idx) => (
                 <button
                   key={o.id}
                   type="button"
                   disabled={submitting}
+                  aria-label={o.label}
                   className={styles.option}
                   onClick={() => run(() => props.onAnswer(o.label))}
                 >
-                  {o.label}
+                  <span className={styles.optLabel}>{o.label}</span>
+                  {idx < 9 ? (
+                    <kbd className={styles.kbd} aria-hidden="true">{`${hintPrefix}${idx + 1}`}</kbd>
+                  ) : null}
                 </button>
               ))}
             </div>
@@ -195,10 +291,12 @@ export function QuestionCard(props: {
           <div className={styles.custom}>
             <input
               className={styles.input}
-              value={draft}
+              value={draft.singleDraft}
               disabled={submitting}
               placeholder="其他回答"
-              onChange={(e) => setDraft(e.target.value)}
+              onFocus={() => setInputFocused(true)}
+              onBlur={() => setInputFocused(false)}
+              onChange={(e) => updateDraft({ singleDraft: e.target.value })}
               onCompositionStart={ime.onCompositionStart}
               onCompositionEnd={ime.onCompositionEnd}
               onKeyDown={(e) => {
@@ -209,65 +307,25 @@ export function QuestionCard(props: {
                 }
               }}
             />
-            <Button size="sm" disabled={submitting || !draft.trim()} onClick={submitSingle}>
+            <Button
+              size="sm"
+              disabled={submitting || !draft.singleDraft.trim()}
+              onClick={submitSingle}
+            >
               回答
             </Button>
           </div>
         </>
       ) : (
-        <div className={styles.multiList}>
-          {items.map((item, idx) => {
-            const sel = picked[item.id] ?? [];
-            return (
-              <div key={item.id} className={styles.multiItem}>
-                <div className={styles.question}>
-                  {items.length > 1 ? `${idx + 1}. ` : ""}
-                  {item.prompt}
-                  {item.multi_select ? <span className={styles.multiTag}>多选</span> : null}
-                </div>
-                {item.options.length > 0 ? (
-                  <div className={styles.options}>
-                    {item.options.map((o) => {
-                      const on = sel.includes(o.id);
-                      return (
-                        <button
-                          key={o.id}
-                          type="button"
-                          disabled={submitting}
-                          aria-pressed={on}
-                          className={on ? `${styles.option} ${styles.optionOn}` : styles.option}
-                          onClick={() => toggleOption(item, o.id)}
-                        >
-                          <span className={styles.optCheck}>
-                            {on ? <Icon name="check" size={12} /> : null}
-                          </span>
-                          <span>{o.label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : null}
-                <input
-                  className={`${styles.input} ${styles.multiInput}`}
-                  value={customs[item.id] ?? ""}
-                  disabled={submitting}
-                  placeholder="补充说明"
-                  onChange={(e) => setCustoms((prev) => ({ ...prev, [item.id]: e.target.value }))}
-                />
-              </div>
-            );
-          })}
-          <div className={styles.actions}>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={submitting || !hasMultiAnswer}
-              onClick={submitMulti}
-            >
-              提交回答
-            </Button>
-          </div>
-        </div>
+        <QuestionStepper
+          items={items}
+          draft={draft}
+          onDraftChange={updateDraft}
+          submitting={submitting}
+          autoAdvanceMs={props.autoAdvanceMs}
+          enableHotkeys={props.enableHotkeys}
+          onSubmit={(text) => run(() => props.onAnswer(text))}
+        />
       )}
     </div>
   );

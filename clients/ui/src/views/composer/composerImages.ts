@@ -17,6 +17,31 @@ function imageByteSize(img: ImageAttachment): number {
   return Math.max(0, Math.floor((len * 3) / 4) - pad);
 }
 
+/** 计算图片内容指纹（MIME + base64 长度 + 首尾全量与中段采样的双哈希），用于粘贴/拖拽去重。 */
+export function imageFingerprint(img: ImageAttachment): string {
+  const data = img.data_base64;
+  const len = data.length;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  const mix = (idx: number) => {
+    const code = data.charCodeAt(idx);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= code + idx;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  };
+  if (len <= 262_144) {
+    for (let i = 0; i < len; i += 1) mix(i);
+  } else {
+    const edge = 256;
+    for (let i = 0; i < edge; i += 1) mix(i);
+    const step = Math.ceil((len - edge * 2) / 65_536);
+    for (let i = edge; i < len - edge; i += step) mix(i);
+    for (let i = len - edge; i < len; i += 1) mix(i);
+  }
+  return `${img.mime_type}:${len}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
+
 /** 同一会话的粘贴/选图串行合并，后一批基于队列中已写入的最新草稿校验张数与总大小。 */
 const imageAddQueue = new Map<string, Promise<void>>();
 
@@ -31,6 +56,34 @@ function enqueueImageAdd(sessionId: string, task: () => Promise<void>): void {
   void settled.finally(() => {
     if (imageAddQueue.get(sessionId) === settled) imageAddQueue.delete(sessionId);
   });
+}
+
+/** 处理混合剪贴板（富文本/文字 + 图片）：保留纯文本插入光标处并附加图片，防误吞文字。 */
+export function insertClipboardTextAndImages(opts: {
+  clipboardData: DataTransfer;
+  target: HTMLTextAreaElement;
+  onText: (value: string) => void;
+  onFiles: (files: File[]) => void;
+  preventDefault: () => void;
+}): void {
+  const files = Array.from(opts.clipboardData.files);
+  if (!files.some((f) => resolveImageMime(f).kind !== "ignore")) return;
+  const plainText =
+    typeof opts.clipboardData.getData === "function"
+      ? opts.clipboardData.getData("text/plain")
+      : "";
+  opts.preventDefault();
+  if (plainText) {
+    const { target } = opts;
+    const start = target.selectionStart ?? target.value.length;
+    const end = target.selectionEnd ?? start;
+    const nextVal = target.value.slice(0, start) + plainText + target.value.slice(end);
+    target.value = nextVal;
+    const nextCursor = start + plainText.length;
+    target.setSelectionRange(nextCursor, nextCursor);
+    opts.onText(nextVal);
+  }
+  opts.onFiles(files);
 }
 
 export function addComposerImages(opts: {
@@ -89,22 +142,35 @@ export function addComposerImages(opts: {
       return;
     }
     const latest = draftOf(sessionId);
+    const seenFingerprints = new Set(latest.images.map(imageFingerprint));
     let latestBytes = latest.images.reduce((sum, img) => sum + imageByteSize(img), 0);
     const merged = [...latest.images];
     let latestOverflow = false;
+    let duplicateCount = 0;
     for (const img of added) {
+      const fp = imageFingerprint(img);
+      if (seenFingerprints.has(fp)) {
+        duplicateCount += 1;
+        continue;
+      }
       if (merged.length >= MAX_IMAGES) break;
       const size = imageByteSize(img);
       if (latestBytes + size > MAX_TOTAL_IMAGE_BYTES) {
         latestOverflow = true;
         continue;
       }
+      seenFingerprints.add(fp);
       latestBytes += size;
       merged.push(img);
+    }
+    if (duplicateCount > 0) {
+      toast(`已跳过 ${duplicateCount} 张重复图片`, "alert");
     }
     if (latestOverflow && !totalExceeded) {
       toast("图片总大小不能超过 20 MB", "alert");
     }
-    setDraft(sessionId, { ...latest, images: merged });
+    if (merged.length !== latest.images.length) {
+      setDraft(sessionId, { ...latest, images: merged });
+    }
   });
 }

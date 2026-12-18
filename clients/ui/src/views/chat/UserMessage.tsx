@@ -13,6 +13,22 @@ import type { Draft } from "../../state/types";
 import { copyText, openLightbox } from "../../state/ui";
 import styles from "./Flow.module.css";
 import wakeStyles from "./SystemWake.module.css";
+import msgStyles from "./UserMessage.module.css";
+
+const LONG_MSG_CHARS = 600;
+const LONG_MSG_LINES = 10;
+
+function isLongUserText(text: string): boolean {
+  if (text.length > LONG_MSG_CHARS) return true;
+  let breaks = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) {
+      breaks += 1;
+      if (breaks >= LONG_MSG_LINES) return true;
+    }
+  }
+  return false;
+}
 
 const WAKE_TONE_CLASS: Record<SystemWakeTone, string | undefined> = {
   ok: wakeStyles.ok,
@@ -36,10 +52,13 @@ export const UserMessage = memo(function UserMessage({
   wakeOpen?: boolean;
   onToggleWake?: (key: string) => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
   const wake = useMemo(
     () => (!steer && entry.images.length === 0 ? parseSystemWakeMessage(entry.text) : null),
     [steer, entry.images.length, entry.text],
   );
+  const foldable = useMemo(() => isLongUserText(entry.text), [entry.text]);
+  const collapsed = foldable && !expanded && !searching;
   if (wake) {
     return (
       <SystemWakeCard
@@ -53,11 +72,44 @@ export const UserMessage = memo(function UserMessage({
       />
     );
   }
+  const toggleExpand = (event: MouseEvent<HTMLButtonElement>) => {
+    if (collapsed) {
+      event.currentTarget.dispatchEvent(
+        new CustomEvent(CHAT_RELEASE_STICK_EVENT, { bubbles: true }),
+      );
+    }
+    setExpanded((v) => !v);
+  };
   return (
     <div className={styles.user}>
       {steer ? <span className={styles.steer}>插话</span> : null}
       <ImageAttachments images={entry.images} onOpen={openLightbox} />
-      {entry.text ? <div className={styles.bubble}>{entry.text}</div> : null}
+      {entry.text ? (
+        foldable ? (
+          <div className={msgStyles.bubbleWrap} data-user-long={collapsed ? "collapsed" : "open"}>
+            <div
+              className={
+                collapsed
+                  ? `${styles.bubble} ${msgStyles.bubbleFull} ${msgStyles.collapsed}`
+                  : `${styles.bubble} ${msgStyles.bubbleFull}`
+              }
+            >
+              {entry.text}
+            </div>
+            <button
+              type="button"
+              className={msgStyles.toggle}
+              aria-expanded={!collapsed}
+              onClick={toggleExpand}
+            >
+              <Icon name={collapsed ? "chevD" : "chevR"} size={12} />
+              {collapsed ? "展开全部" : "收起"}
+            </button>
+          </div>
+        ) : (
+          <div className={styles.bubble}>{entry.text}</div>
+        )
+      ) : null}
       <div className={styles.umeta}>
         <span title={fullTime(entry.ts)}>{clock(entry.ts)}</span>
         {entry.text ? (

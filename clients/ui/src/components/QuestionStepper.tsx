@@ -1,0 +1,264 @@
+// 多题提问 1/N 步进向导：单选 200ms 自动翻下一页（末题留给确认）、数字键 1–9 直选（纯展示）。
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { QuestionItem } from "../protocol";
+import { Button } from "./controls";
+import { Icon } from "./Icon";
+import { isNativeImeEvent, isPlainEnter } from "./keys";
+import styles from "./QuestionStepper.module.css";
+
+/** 与 state/questionDrafts.ts 结构一致的局部草稿接口，保持 components 层零跨层依赖。 */
+export interface QuestionDraftState {
+  step: number;
+  picked: Record<string, string[]>;
+  customs: Record<string, string>;
+  singleDraft: string;
+}
+
+export const DEFAULT_AUTO_ADVANCE_MS = 200;
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+function buildItemAnswer(item: QuestionItem, draft: QuestionDraftState): string {
+  const selIds = draft.picked[item.id] ?? [];
+  const sel = selIds
+    .map((id) => item.options.find((o) => o.id === id)?.label)
+    .filter((label): label is string => Boolean(label));
+  const extra = (draft.customs[item.id] ?? "").trim();
+  const parts = extra ? [...sel, extra] : sel;
+  return parts.join("、");
+}
+
+export function QuestionStepper(props: {
+  items: QuestionItem[];
+  draft: QuestionDraftState;
+  onDraftChange: (patch: Partial<QuestionDraftState>) => void;
+  submitting: boolean;
+  onSubmit: (answer: string) => void;
+  autoAdvanceMs?: number;
+  /** 仅当为当前活跃待处理卡（如停靠或独立挂载）时绑定数字快捷键 1–9。 */
+  enableHotkeys?: boolean;
+}) {
+  const { items, draft, onDraftChange, submitting, onSubmit, enableHotkeys = true } = props;
+  const autoAdvanceMs = props.autoAdvanceMs ?? DEFAULT_AUTO_ADVANCE_MS;
+  const total = items.length;
+  const safeStep = Math.min(Math.max(0, draft.step), Math.max(0, total - 1));
+  const item = items[safeStep];
+  const advanceTimerRef = useRef<number | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [customFocused, setCustomFocused] = useState(false);
+
+  const clearAdvanceTimer = useCallback(() => {
+    if (advanceTimerRef.current !== null) {
+      window.clearTimeout(advanceTimerRef.current);
+      advanceTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearAdvanceTimer, [clearAdvanceTimer]);
+
+  const goStep = useCallback(
+    (nextStep: number) => {
+      clearAdvanceTimer();
+      const clamped = Math.min(Math.max(0, nextStep), Math.max(0, total - 1));
+      if (clamped !== safeStep) onDraftChange({ step: clamped });
+    },
+    [clearAdvanceTimer, total, safeStep, onDraftChange],
+  );
+
+  const selectOption = useCallback(
+    (targetItem: QuestionItem, optionId: string) => {
+      if (submitting) return;
+      clearAdvanceTimer();
+      const cur = draft.picked[targetItem.id] ?? [];
+      if (targetItem.multi_select) {
+        const nextIds = cur.includes(optionId)
+          ? cur.filter((x) => x !== optionId)
+          : [...cur, optionId];
+        onDraftChange({ picked: { ...draft.picked, [targetItem.id]: nextIds } });
+        return;
+      }
+      // 单选选中后保留已有补充文字（不默默清空手打内容）。
+      const nextIds = [optionId];
+      onDraftChange({ picked: { ...draft.picked, [targetItem.id]: nextIds } });
+      // 非末题时 200ms 自动翻下一页；末题绝不自动提交，留给用户确认。
+      if (safeStep < total - 1) {
+        advanceTimerRef.current = window.setTimeout(() => {
+          advanceTimerRef.current = null;
+          onDraftChange({ step: safeStep + 1 });
+        }, autoAdvanceMs);
+      }
+    },
+    [submitting, clearAdvanceTimer, draft.picked, onDraftChange, safeStep, total, autoAdvanceMs],
+  );
+
+  const hasAnyAnswer = items.some((it) => buildItemAnswer(it, draft).length > 0);
+  const currentAnswered = item ? buildItemAnswer(item, draft).length > 0 : false;
+  const isLast = safeStep >= total - 1;
+
+  const submitAll = useCallback(() => {
+    if (!hasAnyAnswer || submitting) return;
+    clearAdvanceTimer();
+    if (total === 1 && items[0]) {
+      const only = buildItemAnswer(items[0], draft);
+      if (only) onSubmit(only);
+      return;
+    }
+    const lines = items.map((it, idx) => `${idx + 1}. ${buildItemAnswer(it, draft) || "未选"}`);
+    onSubmit(lines.join("\n"));
+  }, [hasAnyAnswer, submitting, clearAdvanceTimer, total, items, draft, onSubmit]);
+
+  useEffect(() => {
+    if (!enableHotkeys || !item || submitting) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isNativeImeEvent(e)) return;
+      const num = Number(e.key);
+      if (!Number.isInteger(num) || num < 1 || num > 9) return;
+      const option = item.options[num - 1];
+      if (!option) return;
+      const target = e.target;
+      const inEditable = isEditableTarget(target);
+      const insideCard =
+        target instanceof Node && rootRef.current ? rootRef.current.contains(target) : false;
+      // 焦点在卡片外输入舱时绝不劫持数字键；焦点在卡片内自定义输入框时需配合 Alt/Ctrl。
+      if (inEditable) {
+        if (!insideCard || (!e.altKey && !e.ctrlKey) || e.metaKey) return;
+      } else if (e.metaKey || e.ctrlKey || e.altKey) {
+        return;
+      }
+      e.preventDefault();
+      selectOption(item, option.id);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [enableHotkeys, item, submitting, selectOption]);
+
+  if (!item) return null;
+  const sel = draft.picked[item.id] ?? [];
+  const hintPrefix = customFocused ? "⌥" : "";
+
+  return (
+    <div ref={rootRef} className={styles.wrap} data-question-stepper="true">
+      {total > 1 ? (
+        <div className={styles.stepperHead}>
+          <span className={styles.counter} aria-live="polite">
+            {safeStep + 1} / {total}
+          </span>
+          <div className={styles.dots} role="tablist" aria-label="问题进度">
+            {items.map((it, idx) => {
+              const answered = buildItemAnswer(it, draft).length > 0;
+              const cls = [
+                styles.dot,
+                idx === safeStep ? styles.dotActive : "",
+                answered ? styles.dotDone : "",
+              ]
+                .filter(Boolean)
+                .join(" ");
+              return (
+                <button
+                  key={it.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={idx === safeStep}
+                  aria-label={`第 ${idx + 1} 题`}
+                  className={cls}
+                  onClick={() => goStep(idx)}
+                />
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      <div className={styles.question}>
+        {item.prompt}
+        {item.multi_select ? <span className={styles.multiTag}>多选</span> : null}
+      </div>
+
+      {item.options.length > 0 ? (
+        <div className={styles.options}>
+          {item.options.map((o, idx) => {
+            const on = sel.includes(o.id);
+            const hotkey = idx < 9 ? `${hintPrefix}${idx + 1}` : null;
+            return (
+              <button
+                key={o.id}
+                type="button"
+                disabled={submitting}
+                aria-label={o.label}
+                aria-pressed={on}
+                className={on ? `${styles.option} ${styles.optionOn}` : styles.option}
+                onClick={() => selectOption(item, o.id)}
+              >
+                <span className={item.multi_select ? styles.optCheck : styles.optRadio}>
+                  {on ? <Icon name="check" size={11} /> : null}
+                </span>
+                <span className={styles.optLabel}>{o.label}</span>
+                {hotkey ? (
+                  <kbd className={styles.kbd} aria-hidden="true">
+                    {hotkey}
+                  </kbd>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+
+      <input
+        className={styles.input}
+        value={draft.customs[item.id] ?? ""}
+        disabled={submitting}
+        placeholder="补充说明（可选）"
+        onFocus={() => setCustomFocused(true)}
+        onBlur={() => setCustomFocused(false)}
+        onChange={(e) => {
+          clearAdvanceTimer();
+          onDraftChange({ customs: { ...draft.customs, [item.id]: e.target.value } });
+        }}
+        onKeyDown={(e) => {
+          if (isPlainEnter(e) && isLast && hasAnyAnswer) {
+            e.preventDefault();
+            submitAll();
+          }
+        }}
+      />
+
+      <div className={styles.footer}>
+        {total > 1 ? (
+          <Button
+            size="sm"
+            disabled={submitting || safeStep === 0}
+            onClick={() => goStep(safeStep - 1)}
+          >
+            上一题
+          </Button>
+        ) : null}
+        <span className={styles.spacer} />
+        {!isLast ? (
+          <Button
+            size="sm"
+            variant={currentAnswered ? "primary" : undefined}
+            disabled={submitting}
+            onClick={() => goStep(safeStep + 1)}
+          >
+            下一题
+          </Button>
+        ) : (
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={submitting || !hasAnyAnswer}
+            onClick={submitAll}
+          >
+            提交回答
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}

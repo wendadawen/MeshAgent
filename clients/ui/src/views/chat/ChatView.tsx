@@ -28,6 +28,7 @@ import { setNarrowView } from "../../state/ui";
 import { Composer } from "../composer/Composer";
 import { ChatSearchBar, findMatchingEntryKeys } from "./ChatSearchBar";
 import { Collaboration } from "./Collaboration";
+import { DecisionDock } from "./DecisionDock";
 import { Flow } from "./Flow";
 import { NewChat } from "./NewChat";
 import { TopBar } from "./TopBar";
@@ -344,6 +345,7 @@ function ChatScroll(props: {
               {fresh ? "新消息" : null}
             </button>
           ) : null}
+          <DecisionDock session={props.session} />
           <Composer session={props.session} onSent={followIfSticky} />
         </div>
       </div>

@@ -1,0 +1,158 @@
+.dock {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+  animation: dock-in 0.16s var(--ease);
+}
+
+@keyframes dock-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+.switcher {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-1);
+}
+
+.switcherTitle {
+  flex: none;
+  font-size: var(--fs-2xs);
+  font-weight: 560;
+  color: var(--color-text-3);
+}
+
+.tabs {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  gap: var(--space-1);
+  overflow-x: auto;
+}
+
+.tab {
+  flex: none;
+  max-width: 180px;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-sub);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tabOn {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-weight: 560;
+}
+
+.pill {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 36px;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-lg);
+  background: var(--color-accent-soft);
+  box-shadow:
+    inset 3px 0 0 var(--color-accent),
+    0 0 0 1px var(--color-line);
+  font-size: var(--fs-sm);
+  color: var(--color-accent);
+  text-align: left;
+}
+
+.pillWarn {
+  background: var(--color-warn-soft);
+  box-shadow:
+    inset 3px 0 0 var(--color-warn),
+    0 0 0 1px var(--color-line);
+  color: var(--color-warn-fg);
+}
+
+.pillText {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pillSource {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-2);
+}
+
+.pillAction {
+  margin-left: auto;
+  font-size: var(--fs-xs);
+  color: var(--color-text-3);
+  white-space: nowrap;
+}
+
+/* 消息流内留下的紧凑停靠占位条，避免与底部 DecisionDock 重复渲染两份待决卡。 */
+.pendingAnchor {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sub);
+  box-shadow: inset 2px 0 0 var(--color-accent);
+  font-size: var(--fs-xs);
+  color: var(--color-text-2);
+}
+
+.pendingAnchorWarn {
+  background: var(--color-warn-soft);
+  box-shadow: inset 2px 0 0 var(--color-warn);
+  color: var(--color-warn-fg);
+}
+
+.pendingAnchorText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .tab:hover {
+    background: var(--color-active);
+    color: var(--color-text);
+  }
+
+  .tabOn:hover {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
+
+  .pill:hover {
+    box-shadow:
+      inset 3px 0 0 var(--color-accent),
+      0 0 0 1px var(--color-accent-ring);
+  }
+
+  .pillWarn:hover {
+    box-shadow:
+      inset 3px 0 0 var(--color-warn),
+      0 0 0 1px var(--color-warn-ring);
+  }
+}
+
+@media (max-width: 959px) {
+  .pill {
+    min-height: var(--touch-target);
+  }
+}

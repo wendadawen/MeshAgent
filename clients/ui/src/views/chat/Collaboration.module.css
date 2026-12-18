@@ -261,6 +261,30 @@
   white-space: nowrap;
 }
 
+.elapsed {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.childPreview {
+  display: block;
+  min-width: 0;
+  padding-left: 18px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.childPreviewErr {
+  color: var(--color-err-fg);
+}
+
 .active {
   color: var(--color-accent);
 }

@@ -15,6 +15,7 @@ import { writeClipboard } from "../../state/ui";
 import { useSmoothText } from "../hooks";
 import { UserMessage } from "./UserMessage";
 import { TurnFooter } from "./TurnFooter";
+import dockStyles from "./DecisionDock.module.css";
 import styles from "./Flow.module.css";
 
 type RenderBlock =
@@ -305,6 +306,16 @@ const PartView = memo(function PartView(props: {
         />
       );
     case "approval":
+      if (part.decision === null && !part.cancelled) {
+        return (
+          <div className={`${dockStyles.pendingAnchor} ${dockStyles.pendingAnchorWarn}`}>
+            <Icon name="alert" size={13} />
+            <span className={dockStyles.pendingAnchorText}>
+              待审批 · {part.tool}（已停靠在输入舱上方）
+            </span>
+          </div>
+        );
+      }
       return (
         <ApprovalCard
           tool={part.tool}
@@ -318,6 +329,17 @@ const PartView = memo(function PartView(props: {
         />
       );
     case "question":
+      if (part.answer === null && !part.cancelled) {
+        const promptPreview = part.items[0]?.prompt.trim() || "待回答问题";
+        return (
+          <div className={dockStyles.pendingAnchor}>
+            <Icon name="help" size={13} />
+            <span className={dockStyles.pendingAnchorText}>
+              待回答 · {promptPreview}（已停靠在输入舱上方）
+            </span>
+          </div>
+        );
+      }
       return (
         <QuestionCard
           items={part.items}

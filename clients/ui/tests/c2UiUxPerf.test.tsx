@@ -27,6 +27,7 @@ import { ChatSearchBar, findMatchingEntryKeys } from "../src/views/chat/ChatSear
 import { ChatView } from "../src/views/chat/ChatView";
 import { SessionInfo } from "../src/views/chat/SessionInfo";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
+import { DecisionDock } from "../src/views/chat/DecisionDock";
 import { TurnView } from "../src/views/chat/TurnView";
 import { Composer } from "../src/views/composer/Composer";
 import { ModelMenu } from "../src/views/composer/ModelMenu";
@@ -145,29 +146,23 @@ describe("P0/P1 对话与浮层核心修复", () => {
       ],
     });
 
-    render(<TurnView sessionId="s1" turn={turn} isLast isChild={false} sessionProvider="codex" />);
+    const s1 = makeSession({ id: "s1", title: "s1", provider: "codex", model: "m1", status: "waiting_approval" });
+    useMesh.setState({ sessions: [s1], timelines: { s1: { ...EMPTY_TIMELINE, entries: [turn], loaded: true } } });
+    render(<><TurnView sessionId="s1" turn={turn} isLast isChild={false} sessionProvider="codex" /><DecisionDock session={s1} /></>);
 
     const allowBtn = screen.getByRole("button", { name: "允许执行" }) as HTMLButtonElement;
-    const optBtn = screen.getByRole("button", { name: "方案A" }) as HTMLButtonElement;
     fireEvent.click(allowBtn);
     fireEvent.click(allowBtn);
-    fireEvent.click(optBtn);
-    fireEvent.click(optBtn);
-
     expect(decideSpy).toHaveBeenCalledTimes(1);
-    expect(answerSpy).toHaveBeenCalledTimes(1);
     expect(allowBtn.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("tab", { name: /提问 2/ }));
+    const optBtn = screen.getByRole("button", { name: "方案A" }) as HTMLButtonElement;
+    fireEvent.click(optBtn);
+    fireEvent.click(optBtn);
+    expect(answerSpy).toHaveBeenCalledTimes(1);
     expect(optBtn.disabled).toBe(true);
-
-    await act(async () => {
-      decideGate.resolve();
-      answerGate.resolve();
-      await Promise.resolve();
-    });
-    await waitFor(() => {
-      expect(allowBtn.disabled).toBe(false);
-      expect(optBtn.disabled).toBe(false);
-    });
+    await act(async () => { decideGate.resolve(); answerGate.resolve(); await Promise.resolve(); });
+    await waitFor(() => expect(optBtn.disabled).toBe(false));
   });
 
   it("TurnFooter 忽略已取消的审批/提问，并在离线时禁用错误重试", () => {

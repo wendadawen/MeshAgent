@@ -341,6 +341,7 @@ describe("工作区套件、提问卡片与服务日志", () => {
       />,
     );
     fireEvent.click(getByText("Caddy"));
+    fireEvent.click(getByText("下一题"));
     fireEvent.click(getByText("Relay"));
     fireEvent.click(getByText("Docs"));
     fireEvent.click(getByText("提交回答"));
