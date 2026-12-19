@@ -258,9 +258,14 @@ class AndroidHostBridge(
         }
     }
 
-    fun beginSaveFile(rawName: String?, rawMime: String?): String {
+    fun currentSavesGeneration(): Long = synchronized(savesLock) { savesGeneration }
+
+    fun beginSaveFile(rawName: String?, rawMime: String?, expectedEpoch: Long): String {
         val epoch = synchronized(savesLock) {
             if (destroyed) return "err:页面已关闭"
+            if (savesGeneration != expectedEpoch) {
+                return "err:页面已重载，下载任务已取消"
+            }
             if (pendingSaves.size >= MAX_PENDING_SAVES) {
                 return "err:同时进行的下载任务过多，请稍后重试"
             }

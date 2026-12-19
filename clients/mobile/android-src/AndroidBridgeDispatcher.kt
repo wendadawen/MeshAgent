@@ -74,11 +74,14 @@ class AndroidBridgeDispatcher(
                 host.abortAllSaveFiles()
                 true
             }
-            "beginSaveFile" -> runAsync(id, replyProxy) {
-                host.beginSaveFile(
-                    optStringOrNull(args, "fileName"),
-                    optStringOrNull(args, "mimeType"),
-                )
+            "beginSaveFile" -> {
+                // 在入队 ioExecutor 前同步捕获世代号，防止重载触发的 abortAllSaveFiles 超车后仍泄漏新槽位。
+                val expectedEpoch = host.currentSavesGeneration()
+                val fileName = optStringOrNull(args, "fileName")
+                val mimeType = optStringOrNull(args, "mimeType")
+                runAsync(id, replyProxy) {
+                    host.beginSaveFile(fileName, mimeType, expectedEpoch)
+                }
             }
             "writeSaveFileChunk" -> runAsync(id, replyProxy) {
                 host.writeSaveFileChunk(

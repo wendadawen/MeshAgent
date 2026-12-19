@@ -43,7 +43,6 @@ class KeepAliveService : Service() {
         private const val DEFAULT_TEXT = "已保持后台连接"
         private const val NETWORK_DEBOUNCE_MS = 350L
         private const val NET_WAKE_SOCK_NAME = "net-wake.sock"
-        private const val NET_WAKE_TIMEOUT_MS = 1_500
         private const val NET_WAKE_MISSING_RETRY_MS = 500L
 
         private val mainHandler = Handler(Looper.getMainLooper())
@@ -101,7 +100,6 @@ class KeepAliveService : Service() {
                 }
                 try {
                     LocalSocket(LocalSocket.SOCKET_STREAM).use { sock ->
-                        sock.soTimeout = NET_WAKE_TIMEOUT_MS
                         sock.connect(
                             LocalSocketAddress(
                                 sockFile.absolutePath,

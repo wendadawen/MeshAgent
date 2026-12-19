@@ -27,9 +27,11 @@ use cache::{
     CachedUpdateFile, check_install_location_writable, read_verified_update_cache,
     remove_cache_file, update_cache_dir, write_update_cache,
 };
+#[cfg(windows)]
+use install::install_on_windows;
 use install::{install_blocking, probe_check_attempts, should_keep_cache_after_install_error};
 #[cfg(windows)]
-use install::{install_on_windows, restore_install_record_in_dir};
+use mesh_updater::restore_install_record_in_dir;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);

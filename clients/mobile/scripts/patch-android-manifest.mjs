@@ -95,6 +95,7 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
     private var meshUpdater: ApkUpdater? = null
     private var meshHost: AndroidHostBridge? = null
     private var meshBridgeDispatcher: AndroidBridgeDispatcher? = null
+    private var meshBackCallback: OnBackPressedCallback? = null
     private var meshWebView: WebView? = null
     private var meshWebViewCreated = false
     private var meshPluginsReady = false
@@ -116,7 +117,23 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
         }
     }
 
+    private fun removeBridgeListener(target: WebView?) {
+        if (target != null && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            try {
+                WebViewCompat.removeWebMessageListener(target, "MeshAndroidBridge")
+            } catch (_: Exception) {
+                // WebView 正在销毁或监听未绑定时安全忽略
+            }
+        }
+    }
+
     override fun onWebViewCreate(webView: WebView) {
+        removeBridgeListener(meshWebView)
+        if (meshWebView !== webView) {
+            removeBridgeListener(webView)
+        }
+        meshBackCallback?.remove()
+        meshBackCallback = null
         meshBridgeDispatcher?.destroy()
         meshUpdater?.destroy()
         meshHost?.destroy()
@@ -177,7 +194,7 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
         fitPageToVisibleArea()
         host.ensureNotificationPermission()
         host.startNetworkMonitor()
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+        val backCallback = object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 webView.evaluateJavascript(
                     "(function(){try{return Boolean(window.__meshHandleBack&&window.__meshHandleBack())}catch(e){return false}})()",
@@ -187,7 +204,9 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
                     }
                 }
             }
-        })
+        }
+        meshBackCallback = backCallback
+        onBackPressedDispatcher.addCallback(this, backCallback)
     }
 
     // 强制覆写 LocalNotficationObject 仅留通知整数 ID，防止导出 Activity 的任意 Intent 注入伪造 extra 或敏感内容。
@@ -239,6 +258,9 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
     }
 
     override fun onDestroy() {
+        removeBridgeListener(meshWebView)
+        meshBackCallback?.remove()
+        meshBackCallback = null
         meshBridgeDispatcher?.destroy()
         meshUpdater?.destroy()
         meshHost?.destroy()

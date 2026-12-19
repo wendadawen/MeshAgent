@@ -1,17 +1,7 @@
 //! 桌面端更新安装包落地执行、安装失败缓存/记录回滚与 Windows 停服恢复编排。
 
-#[cfg(any(windows, test))]
-use std::io::Write;
-#[cfg(any(windows, test))]
-use std::path::Path;
-
 use mesh_updater::should_probe_next_after_non_newer;
-#[cfg(any(windows, test))]
-use mesh_updater::{InstallRecord, clear_install_record_in_dir};
 use tauri_plugin_updater::Update;
-
-#[cfg(any(windows, test))]
-const INSTALL_RECORD_FILE_NAME: &str = "updater-install-record.json";
 
 /// 逐源探测更新清单：镜像源若返回旧版缓存（`Ok(None)`），按 `should_probe_next_after_non_newer` 继续探测后续源与直连，防止陈旧镜像冻结更新。
 pub(super) async fn probe_check_attempts<T, F, Fut>(
@@ -56,34 +46,6 @@ pub(super) fn should_keep_cache_after_install_error(message: &str) -> bool {
         || message.contains("已取消")
         || lower.contains("cancel")
         || lower.contains("aborted")
-}
-
-/// Windows 安装失败时仅回滚本轮尝试计数，恢复安装前的历史 `InstallRecord`，绝不抹掉上一轮假成功留下的防循环计数。
-#[cfg(any(windows, test))]
-pub(super) async fn restore_install_record_in_dir(
-    app_data_dir: Option<&Path>,
-    previous: Option<&InstallRecord>,
-) {
-    let Some(prev) = previous else {
-        clear_install_record_in_dir(app_data_dir).await;
-        return;
-    };
-    let Some(dir) = app_data_dir else {
-        return;
-    };
-    let dir = dir.to_path_buf();
-    let record = prev.clone();
-    let _ = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        std::fs::create_dir_all(&dir)?;
-        let bytes = serde_json::to_vec(&record).map_err(std::io::Error::other)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-        tmp.write_all(&bytes)?;
-        tmp.flush()?;
-        tmp.persist(dir.join(INSTALL_RECORD_FILE_NAME))
-            .map_err(|err| err.error)?;
-        Ok(())
-    })
-    .await;
 }
 
 pub(super) async fn install_blocking(
@@ -134,11 +96,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        install_on_windows, probe_check_attempts, restore_install_record_in_dir,
-        should_keep_cache_after_install_error,
+    use super::{install_on_windows, probe_check_attempts, should_keep_cache_after_install_error};
+    use mesh_updater::{
+        load_install_record_in_dir, record_install_attempt_in_dir, restore_install_record_in_dir,
     };
-    use mesh_updater::{load_install_record_in_dir, record_install_attempt_in_dir};
 
     #[tokio::test]
     async fn stale_mirror_non_newer_probes_next_source_until_direct() -> Result<(), String> {

@@ -227,7 +227,9 @@ pub fn run() {
                     state.active_session.set_resumed(true);
                 }
                 tauri::WindowEvent::Destroyed => {
-                    state.active_session.set_resumed(false);
+                    // Android 非配置变更销毁后，保活重建新 Activity 时 tao 会吞掉首次 Resumed；
+                    // 此处对齐 Default 将 resumed 置回 true，仅靠 focused=false 与 clear() 防止无焦点误静默。
+                    state.active_session.set_resumed(true);
                     state.active_session.set_focused(false);
                     state.active_session.clear();
                     state.notifier.mark_not_ready();

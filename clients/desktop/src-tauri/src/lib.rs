@@ -243,6 +243,11 @@ fn try_commit_fullscreen_hide(expected_gen: u64) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+fn should_wait_fullscreen_hide(in_fullscreen: bool, hide_in_flight: bool) -> bool {
+    in_fullscreen || hide_in_flight
+}
+
+#[cfg(target_os = "macos")]
 fn handle_macos_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     if window.label() != MAIN_WINDOW {
         return;
@@ -256,10 +261,15 @@ fn handle_macos_window_event(window: &tauri::Window, event: &tauri::WindowEvent)
             {
                 ws.flush_now();
             }
-            if window.is_fullscreen().unwrap_or(false) {
+            let in_fullscreen = window.is_fullscreen().unwrap_or(false);
+            let hide_in_flight = HIDE_AFTER_FULLSCREEN.load(Ordering::SeqCst);
+            // 退出全屏动画期间 tao 已同步清空 is_fullscreen，若仅判 in_fullscreen 会二次关窗落入立即 hide() 触发黑屏 Space。
+            if should_wait_fullscreen_hide(in_fullscreen, hide_in_flight) {
                 let already_waiting = HIDE_AFTER_FULLSCREEN.swap(true, Ordering::SeqCst);
                 LAST_RESIZE_MS.store(monotonic_millis(), Ordering::SeqCst);
-                let _ = window.set_fullscreen(false);
+                if in_fullscreen {
+                    let _ = window.set_fullscreen(false);
+                }
                 if !already_waiting {
                     let generation = HIDE_GENERATION
                         .fetch_add(1, Ordering::SeqCst)
@@ -367,5 +377,13 @@ mod tests {
         assert!(!try_commit_fullscreen_hide(gen1));
         assert!(try_commit_fullscreen_hide(gen2));
         assert!(!HIDE_AFTER_FULLSCREEN.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn second_close_during_fullscreen_exit_stays_in_wait_branch() {
+        assert!(should_wait_fullscreen_hide(true, false));
+        assert!(should_wait_fullscreen_hide(false, true));
+        assert!(should_wait_fullscreen_hide(true, true));
+        assert!(!should_wait_fullscreen_hide(false, false));
     }
 }

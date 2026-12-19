@@ -141,6 +141,19 @@ class MainActivity : TauriActivity() {
   assert.doesNotMatch(upgraded, /private var legacy = true/);
   assert.match(upgraded, /@Volatile private var meshPluginLoadedOnce = false/);
   assert.match(upgraded, /ApkUpdater\(this, webView\)/);
+  assert.match(upgraded, /private fun removeBridgeListener\(target: WebView\?\)/);
+  assert.match(
+    upgraded,
+    /WebViewCompat\.removeWebMessageListener\(target, "MeshAndroidBridge"\)/,
+  );
+  assert.match(
+    upgraded,
+    /override fun onWebViewCreate\(webView: WebView\)[\s\S]+removeBridgeListener\(meshWebView\)[\s\S]+meshBackCallback\?\.remove\(\)/,
+  );
+  assert.match(
+    upgraded,
+    /override fun onDestroy\(\)[\s\S]+removeBridgeListener\(meshWebView\)[\s\S]+meshBackCallback\?\.remove\(\)/,
+  );
   assert.equal(patchMainActivityKt(upgraded), upgraded);
 });
 
@@ -176,8 +189,8 @@ test("Android 原生保活、剪贴板与恢复安装源码满足关键不变量
   assert.match(keepAlive, /removeCallbacks\(pendingNetworkResume\)/);
   assert.match(keepAlive, /postDelayed\(pendingNetworkResume/);
   assert.match(keepAlive, /NET_WAKE_SOCK_NAME = "net-wake\.sock"/);
-  assert.match(keepAlive, /NET_WAKE_TIMEOUT_MS/);
-  assert.match(keepAlive, /sock\.soTimeout = NET_WAKE_TIMEOUT_MS/);
+  assert.doesNotMatch(keepAlive, /NET_WAKE_TIMEOUT_MS/);
+  assert.doesNotMatch(keepAlive, /soTimeout\s*=[\s\S]*?sock\.connect\(/);
   assert.match(keepAlive, /isDaemon = true/);
   assert.match(keepAlive, /signalNativeNetworkWake/);
   assert.match(keepAlive, /LocalSocket\(LocalSocket\.SOCKET_STREAM\)/);
@@ -203,6 +216,11 @@ test("Android 原生保活、剪贴板与恢复安装源码满足关键不变量
   assert.match(hostBridge, /private val savesLock = Any\(\)/);
   assert.match(hostBridge, /val ioLock: Any = Any\(\)/);
   assert.match(hostBridge, /isDaemon = true/);
+  assert.match(hostBridge, /fun currentSavesGeneration\(\): Long/);
+  assert.match(
+    hostBridge,
+    /fun beginSaveFile\(rawName: String\?, rawMime: String\?, expectedEpoch: Long\): String[\s\S]+savesGeneration != expectedEpoch/,
+  );
   assert.match(hostBridge, /fun abortAllSaveFiles\(\)/);
   assert.match(
     hostBridge,
@@ -236,6 +254,10 @@ test("Android 原生保活、剪贴板与恢复安装源码满足关键不变量
   assert.match(dispatcher, /JavaScriptReplyProxy/);
   assert.match(dispatcher, /isDaemon = true/);
   assert.match(dispatcher, /"abortAllSaveFiles"/);
+  assert.match(
+    dispatcher,
+    /val expectedEpoch = host\.currentSavesGeneration\(\)[\s\S]+runAsync\(id, replyProxy\)[\s\S]+host\.beginSaveFile\(fileName, mimeType, expectedEpoch\)/,
+  );
   assert.match(dispatcher, /"installLocalApk"/);
 
   const apkUpdater = readAndroidSrc("ApkUpdater.kt");

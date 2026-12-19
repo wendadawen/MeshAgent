@@ -306,9 +306,14 @@ impl WindowStateManager {
         });
     }
 
-    /// 响应窗口移动或缩放事件，记录最新普通窗口几何状态并唤醒防抖落盘循环。
+    /// 响应窗口移动、缩放或 DPI 变化事件，记录最新普通窗口几何状态并唤醒防抖落盘循环。
     pub fn handle_event(self: &Arc<Self>, window: &Window, event: &WindowEvent) {
-        if !matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
+        if !matches!(
+            event,
+            WindowEvent::Moved(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+        ) {
             return;
         }
         if !self.restored.load(Ordering::SeqCst) {
@@ -337,28 +342,48 @@ impl WindowStateManager {
                 if guard.should_ignore_non_maximized(now) {
                     return;
                 }
-                let (pos, size) = match event {
-                    WindowEvent::Moved(pos) => {
-                        let Ok(size) = window.inner_size() else {
-                            return;
-                        };
-                        (*pos, size)
-                    }
-                    WindowEvent::Resized(size) => {
+                let (pos, size, scale) = match space {
+                    // macOS 下 outer_position/inner_size/scale_factor 均源自 NSWindow::backingScaleFactor，
+                    // 同帧同步读取可严格抵消跨屏 DPI 切换瞬间的倍率错配，避免混用队列旧事件值。
+                    CoordSpace::Logical => {
                         let Ok(pos) = window.outer_position() else {
                             return;
                         };
-                        (pos, *size)
+                        let Ok(size) = window.inner_size() else {
+                            return;
+                        };
+                        let scale = window.scale_factor().unwrap_or(1.0);
+                        (pos, size, scale)
                     }
-                    _ => return,
+                    CoordSpace::Physical => {
+                        let (pos, size) = match event {
+                            WindowEvent::Moved(pos) => {
+                                let Ok(size) = window.inner_size() else {
+                                    return;
+                                };
+                                (*pos, size)
+                            }
+                            WindowEvent::Resized(size) => {
+                                let Ok(pos) = window.outer_position() else {
+                                    return;
+                                };
+                                (pos, *size)
+                            }
+                            WindowEvent::ScaleFactorChanged { .. } => {
+                                let Ok(pos) = window.outer_position() else {
+                                    return;
+                                };
+                                let Ok(size) = window.inner_size() else {
+                                    return;
+                                };
+                                (pos, size)
+                            }
+                            _ => return,
+                        };
+                        let scale = window.scale_factor().unwrap_or(1.0);
+                        (pos, size, scale)
+                    }
                 };
-                let scale = window
-                    .current_monitor()
-                    .ok()
-                    .flatten()
-                    .map(|m| m.scale_factor())
-                    .or_else(|| window.scale_factor().ok())
-                    .unwrap_or(1.0);
                 let Some(next_bounds) = compute_event_bounds(pos, size, scale, space) else {
                     return;
                 };

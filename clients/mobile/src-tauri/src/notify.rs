@@ -310,4 +310,31 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn recreate_after_destroy_without_first_resumed_restores_suppression_on_focus() {
+        let active = ActiveSessionTracker::default();
+        active.set(Some("hub-1"), Some("sess-a"));
+        // 模拟 WindowEvent::Destroyed：保留 resumed=true，同时清空 focused 与会话。
+        active.set_resumed(true);
+        active.set_focused(false);
+        active.clear();
+        assert!(
+            !active.is_active(
+                NotifyTarget::new("hub-1", Some("sess-a"), NotifyTargetKind::Done, None, None)
+                    .as_ref()
+            ),
+            "销毁后无焦点且会话已清空，不得误静默通知"
+        );
+        // 模拟保活重建 Activity 后 tao 吞掉首次 Resumed，仅收到 Focused(true) 与前端重报会话。
+        active.set_focused(true);
+        active.set(Some("hub-1"), Some("sess-a"));
+        assert!(
+            active.is_active(
+                NotifyTarget::new("hub-1", Some("sess-a"), NotifyTargetKind::Done, None, None)
+                    .as_ref()
+            ),
+            "销毁后重建无首次 Resumed 仅收 Focused(true) 应恢复前台静默"
+        );
+    }
 }
