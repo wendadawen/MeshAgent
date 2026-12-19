@@ -98,6 +98,8 @@ async fn late_compact_failure_cannot_finish_new_turn() {
         .expect("旧任务退出")
         .expect("正常退出");
     session.state.finish_turn(first, false, false, None).await;
+    let live = session.state.conn.get().await.expect("连接");
+    assert!(!live.rpc.is_closed(), "远端明确拒绝压缩不得关停连接");
     assert!(session.state.flags.running(next));
     assert!(events.try_recv().is_err());
 }
@@ -160,7 +162,16 @@ async fn interrupt_during_turn_start_roundtrip_finishes_on_interrupt_error() {
 }
 
 async fn begin_active_turn(session: &CodexSession) {
-    session.begin_turn_state(false).await.expect("开始轮次");
+    let turn_gen = session.begin_turn_state(false).await.expect("开始轮次");
+    let live = session.state.conn.get().await.expect("连接");
+    assert!(
+        session
+            .state
+            .conn
+            .bind_turn(&live, &session.state.flags, turn_gen)
+            .await
+            .is_some()
+    );
     *session.state.active_turn_id.lock().await = Some("turn-1".into());
 }
 
@@ -263,7 +274,16 @@ async fn start_drains_more_than_channel_capacity_then_replays_only_bound_turn() 
 #[tokio::test]
 async fn bound_compact_uses_native_interrupt() {
     let (session, mut events, mut peer) = setup().await;
-    session.begin_turn_state(true).await.unwrap();
+    let turn_gen = session.begin_turn_state(true).await.unwrap();
+    let live = session.state.conn.get().await.expect("连接");
+    assert!(
+        session
+            .state
+            .conn
+            .bind_turn(&live, &session.state.flags, turn_gen)
+            .await
+            .is_some()
+    );
     *session.state.active_turn_id.lock().await = Some("compact".into());
     let answer = async {
         let req = receive(&mut peer).await;
@@ -395,4 +415,64 @@ async fn compact_cancelled_right_before_bind_turn_finishes_as_interrupted() {
     ));
     assert!(!session.state.flags.is_active());
     assert!(!session.state.compacting.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn compact_local_failure_shuts_down_orphan_connection() {
+    let (session, mut events, mut peer) = setup().await;
+    let live = session.state.conn.get().await.expect("连接");
+    let turn_gen = session.begin_turn_state(true).await.expect("开始压缩");
+    let task = tokio::spawn({
+        let state = Arc::clone(&session.state);
+        let live = Arc::clone(&live);
+        async move { run_compact_with_live(&state, turn_gen, live).await }
+    });
+    let req = receive(&mut peer).await;
+    assert_eq!(req["method"], "thread/compact/start");
+    // 关闭对端触发本地断链（RpcFailure::Local），必须关停连接防孤儿压缩残留。
+    drop(peer);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("压缩退出")
+        .expect("无 panic");
+    assert!(live.rpc.is_closed(), "本地失败后必须关停孤儿压缩连接");
+    let mut saw_finish = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(ev, DriverEvent::TurnFinished { ok: false, .. }) {
+            saw_finish = true;
+        }
+    }
+    assert!(saw_finish);
+}
+
+#[tokio::test]
+async fn compact_ok_after_interrupt_shuts_down_orphan_connection() {
+    let (session, mut events, mut peer) = setup().await;
+    let live = session.state.conn.get().await.expect("连接");
+    let first = session.begin_turn_state(true).await.expect("开始压缩");
+    let task = tokio::spawn({
+        let state = Arc::clone(&session.state);
+        let live = Arc::clone(&live);
+        async move { run_compact_with_live(&state, first, live).await }
+    });
+    let req = receive(&mut peer).await;
+    assert_eq!(req["method"], "thread/compact/start");
+    session.interrupt().await.expect("打断");
+    assert!(matches!(
+        events.try_recv(),
+        Ok(DriverEvent::TurnFinished {
+            interrupted: true,
+            ..
+        })
+    ));
+    let ok = json!({ "jsonrpc": "2.0", "id": req["id"], "result": {} });
+    peer.get_mut()
+        .write_all(format!("{ok}\n").as_bytes())
+        .await
+        .expect("回发 ok");
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("压缩退出")
+        .expect("无 panic");
+    assert!(live.rpc.is_closed(), "取消后收到 Ok 回执必须关停连接");
 }

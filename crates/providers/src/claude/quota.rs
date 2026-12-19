@@ -23,12 +23,19 @@ use crate::traits::ProviderQuotaSnapshot;
 /// 严格小于 `ProviderRegistry::QUOTA_PROBE_TIMEOUT`（12s）：状态检查 3s + 轻量探针余量共 <= 10s。
 const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 const QUOTA_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// 流式限额缓存新鲜窗：与注册表探测周期一致（60s），超时回退保留 `stale: Some(true)` 不覆写磁盘新快照。
+const STREAM_FRESH_WINDOW_MS: i64 = 60_000;
+/// 无 `resets_at` 额度桶的兜底最大存活期（5 分钟），避免缺少重置时间的桶永不过期。
+const NO_RESET_BUCKET_TTL_MS: i64 = 5 * 60 * 1000;
+
+struct CachedBucket {
+    bucket: QuotaBucket,
+    updated_at: i64,
+}
 
 #[derive(Default)]
 struct CachedQuotaState {
-    buckets: Vec<QuotaBucket>,
-    /// 最近一次写入非空额度桶的真实毫秒时间戳，供 `get_usage` 失败时如实回填 `checked_at`（绝不伪造 `now`）。
-    updated_at: Option<i64>,
+    buckets: Vec<CachedBucket>,
 }
 
 /// 归属于 `ClaudeDriver` 实例的流式限额缓存（零全局静态态，多实例与单测完全隔离）。
@@ -46,7 +53,7 @@ impl ClaudeQuotaCache {
         }
     }
 
-    /// 合并外部来源（如官方 `get_usage` 控制回包）解析出的结构化额度桶，并记录真实写入时间。
+    /// 合并外部来源（如官方 `get_usage` 控制回包）解析出的结构化额度桶，并按桶记录真实写入时间。
     pub(super) fn record_buckets(&self, incoming: Vec<QuotaBucket>) {
         if incoming.is_empty() {
             return;
@@ -54,24 +61,27 @@ impl ClaudeQuotaCache {
         let Ok(mut guard) = self.state.lock() else {
             return;
         };
+        let now_ms = now_epoch_ms();
         for item in incoming {
-            if let Some(existing) = guard.buckets.iter_mut().find(|b| {
-                (item.id.is_some() && b.id == item.id)
-                    || (item.id.is_none() && b.label == item.label)
+            if let Some(existing) = guard.buckets.iter_mut().find(|entry| {
+                (item.id.is_some() && entry.bucket.id == item.id)
+                    || (item.id.is_none() && entry.bucket.label == item.label)
             }) {
-                *existing = item;
+                existing.bucket = item;
+                existing.updated_at = now_ms;
             } else {
-                guard.buckets.push(item);
+                guard.buckets.push(CachedBucket {
+                    bucket: item,
+                    updated_at: now_ms,
+                });
             }
         }
-        guard.updated_at = Some(now_epoch_ms());
     }
 
-    /// 清空全部缓存额度桶、更新时间与模型超额桶名称（明确登出或切换账号时调用）。
+    /// 清空全部缓存额度桶与模型超额桶名称（明确登出或切换账号时调用）。
     pub(super) fn clear(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.buckets.clear();
-            guard.updated_at = None;
         }
         if let Ok(mut name) = self.overage_name.lock() {
             *name = None;
@@ -85,7 +95,7 @@ impl ClaudeQuotaCache {
         self.record_buckets(incoming);
     }
 
-    /// 读取有效窗口快照及其最近真实更新时间：未登录时清空；已超过 `resets_at` 的陈旧窗口自动淘汰。
+    /// 读取有效窗口快照及最旧有效桶的真实更新时间：未登录时清空；超 `resets_at` 或兜底 TTL 自动淘汰。
     pub(super) fn snapshot_with_timestamp(
         &self,
         logged_in: bool,
@@ -95,17 +105,20 @@ impl ClaudeQuotaCache {
         };
         if !logged_in {
             guard.buckets.clear();
-            guard.updated_at = None;
             return (Vec::new(), None);
         }
         let now_ms = now_epoch_ms();
-        guard
+        guard.buckets.retain(|entry| match entry.bucket.resets_at {
+            Some(ts) => ts > now_ms,
+            None => now_ms.saturating_sub(entry.updated_at) < NO_RESET_BUCKET_TTL_MS,
+        });
+        let oldest = guard.buckets.iter().map(|entry| entry.updated_at).min();
+        let buckets = guard
             .buckets
-            .retain(|b| b.resets_at.is_none_or(|ts| ts > now_ms));
-        if guard.buckets.is_empty() {
-            guard.updated_at = None;
-        }
-        (guard.buckets.clone(), guard.updated_at)
+            .iter()
+            .map(|entry| entry.bucket.clone())
+            .collect();
+        (buckets, oldest)
     }
 
     /// 读取有效窗口快照：未登录时清空不返回；已超过 `resets_at` 的陈旧窗口自动淘汰。
@@ -180,6 +193,8 @@ fn finalize_quota_after_probe(
         if let Some(ts) = updated_at.filter(|_| !snapshot.buckets.is_empty()) {
             snapshot.checked_at = Some(ts);
             snapshot.transient_failure = false;
+            snapshot.stale =
+                (now_epoch_ms().saturating_sub(ts) > STREAM_FRESH_WINDOW_MS).then_some(true);
         } else {
             snapshot.transient_failure = true;
             snapshot.checked_at = None;
@@ -331,224 +346,5 @@ fn parse_window(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn parses_auth_status_and_stream_rate_limits() {
-        let (logged_in, plan) = parse_auth_status(
-            r#"{"loggedIn":true,"authMethod":"oauth_token","configDirectory":"/tmp/.claude"}"#,
-        )
-        .expect("有效登录 JSON");
-        assert!(logged_in);
-        assert_eq!(plan.as_deref(), Some("Claude 订阅"));
-        assert_eq!(
-            parse_auth_status(r#"{"loggedIn":false}"#),
-            Some((false, None))
-        );
-        assert_eq!(parse_auth_status("not json"), None);
-        assert_eq!(parse_auth_status(r#"{"authMethod":"oauth_token"}"#), None);
-
-        let buckets = parse_claude_rate_limits(&json!({
-            "rate_limits": {
-                "five_hour": { "used_percentage": 23.5, "resets_at": 1738425600 },
-                "seven_day": { "used_percentage": 41.2, "resets_at": 1738857600 }
-            }
-        }));
-        assert_eq!(buckets.len(), 2);
-        assert_eq!(buckets[0].id.as_deref(), Some("five_hour"));
-        assert_eq!(buckets[0].scope.as_deref(), Some("global"));
-        assert_eq!(buckets[0].window_duration_mins, Some(300));
-        assert_eq!(buckets[0].label, "5 小时");
-        assert_eq!(buckets[0].remaining_percent, Some(77));
-        assert_eq!(buckets[0].resets_at, Some(1_738_425_600_000));
-        assert_eq!(buckets[1].id.as_deref(), Some("seven_day"));
-        assert_eq!(buckets[1].window_duration_mins, Some(10_080));
-        assert_eq!(buckets[1].remaining_percent, Some(59));
-    }
-
-    #[test]
-    fn auth_probe_clears_cache_only_on_explicit_logout_and_keeps_model_buckets() {
-        let future_sec = chrono::Utc::now().timestamp() + 3600;
-        let cache = ClaudeQuotaCache::default();
-        cache.record_msg(&json!({
-            "type": "rate_limit_event",
-            "rate_limit_info": { "rateLimitType": "seven_day", "utilization": 0.2, "resetsAt": future_sec }
-        }));
-        cache.record_msg(&json!({
-            "type": "rate_limit_event",
-            "rate_limit_info": { "rateLimitType": "seven_day_sonnet", "utilization": 0.4, "resetsAt": future_sec }
-        }));
-        cache.record_msg(&json!({
-            "type": "rate_limit_event",
-            "rate_limit_info": { "rateLimitType": "seven_day_opus", "utilization": 0.7, "resetsAt": future_sec }
-        }));
-
-        // JSON 解析失败绝不误清有效缓存，并向注册表上报瞬态失败。
-        let malformed = apply_auth_probe(&cache, Some((true, "warning: updating cli")));
-        assert!(!malformed.logged_in);
-        assert!(malformed.transient_failure);
-        assert!(!malformed.confirmed_logged_out);
-        assert!(malformed.buckets.is_empty());
-
-        let logged = apply_auth_probe(
-            &cache,
-            Some((true, r#"{"loggedIn":true,"subscriptionType":"Max"}"#)),
-        );
-        assert!(logged.logged_in);
-        assert_eq!(logged.plan_label.as_deref(), Some("Max"));
-        let labels: Vec<(&str, Option<&str>, Option<u8>)> = logged
-            .buckets
-            .iter()
-            .map(|b| (b.label.as_str(), b.scope.as_deref(), b.remaining_percent))
-            .collect();
-        assert_eq!(
-            labels,
-            vec![
-                ("7 天", Some("global"), Some(80)),
-                ("7 天 (Sonnet)", Some("sonnet"), Some(60)),
-                ("7 天 (Opus)", Some("opus"), Some(30)),
-            ]
-        );
-
-        // 即使命令返回非零退出码，只要 JSON 明确声明 loggedIn: false，必须清空缓存。
-        let logged_out = apply_auth_probe(&cache, Some((false, r#"{"loggedIn":false}"#)));
-        assert!(!logged_out.logged_in);
-        assert!(logged_out.confirmed_logged_out);
-        assert!(!logged_out.transient_failure);
-        assert!(logged_out.buckets.is_empty());
-        assert!(cache.snapshot(true).is_empty());
-    }
-
-    #[test]
-    fn overage_slug_deduplicates_with_get_usage_and_clears_on_none() {
-        let future_sec = chrono::Utc::now().timestamp() + 3600;
-        let cache = ClaudeQuotaCache::default();
-        cache.set_overage_name(Some("Sonnet 4.5 (Beta)".into()));
-        let (usage_buckets, overage) = crate::claude::usage::parse_get_usage_response(&json!({
-            "subtype": "success",
-            "response": {
-                "rate_limits": {
-                    "model_scoped": [
-                        { "display_name": "Sonnet 4.5 (Beta)", "utilization": 20.0, "resets_at": future_sec }
-                    ]
-                }
-            }
-        }));
-        assert_eq!(overage.as_deref(), Some("Sonnet 4.5 (Beta)"));
-        cache.record_buckets(usage_buckets);
-        cache.record_msg(&json!({
-            "type": "rate_limit_event",
-            "rate_limit_info": {
-                "rateLimitType": "seven_day_overage_included",
-                "utilization": 0.4,
-                "resetsAt": future_sec
-            }
-        }));
-        let buckets = cache.snapshot(true);
-        assert_eq!(buckets.len(), 1);
-        assert_eq!(buckets[0].id.as_deref(), Some("seven_day_sonnet_4_5_beta"));
-        assert_eq!(buckets[0].remaining_percent, Some(60));
-
-        // 传入 None 必须清空旧 overage_name。
-        cache.set_overage_name(None);
-        let after_clear = parse_claude_rate_limits_with_overage(
-            &json!({
-                "type": "rate_limit_event",
-                "rate_limit_info": { "rateLimitType": "seven_day_overage_included", "utilization": 0.5 }
-            }),
-            cache
-                .overage_name
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .as_deref(),
-        );
-        assert_eq!(
-            after_clear[0].id.as_deref(),
-            Some("seven_day_overage_included")
-        );
-    }
-
-    #[test]
-    fn probe_failure_without_fresh_buckets_returns_transient_failure_and_filters_invalid_util() {
-        let cache = ClaudeQuotaCache::default();
-        let init_cache = ClaudeInitCache::default();
-        let base = ProviderQuotaSnapshot {
-            logged_in: true,
-            plan_label: Some("Pro".into()),
-            buckets: Vec::new(),
-            checked_at: Some(12345),
-            stale: None,
-            transient_failure: false,
-            confirmed_logged_out: false,
-        };
-
-        // 轻探针失败且无进程内新鲜桶 -> 必须返回 transient_failure: true 保旧磁盘缓存。
-        let failed = finalize_quota_after_probe(base.clone(), &cache, &init_cache, None);
-        assert!(failed.transient_failure);
-        assert!(failed.checked_at.is_none());
-
-        // 轻探针失败但进程内有未过期的实时流额度桶 -> 保留桶并回填真实 `updated_at`（不伪造 `base.checked_at`），且保持非瞬态失败。
-        cache.record_msg(&json!({
-            "type": "rate_limit_event",
-            "rate_limit_info": {
-                "rateLimitType": "five_hour",
-                "utilization": 0.25,
-                "resetsAt": (now_epoch_ms() / 1000) + 3600
-            }
-        }));
-        {
-            cache.state.lock().expect("state").updated_at = Some(77_777);
-        }
-        let fallback_stream = finalize_quota_after_probe(base.clone(), &cache, &init_cache, None);
-        assert_eq!(fallback_stream.buckets.len(), 1);
-        assert!(!fallback_stream.transient_failure);
-        assert_eq!(fallback_stream.checked_at, Some(77_777));
-        assert!(fallback_stream.logged_in);
-
-        // 缓存桶全部过期后探针仍失败 -> 退回 transient_failure: true 且 checked_at 为 None。
-        cache.clear();
-        cache.record_msg(&json!({
-            "type": "rate_limit_event",
-            "rate_limit_info": {
-                "rateLimitType": "five_hour",
-                "utilization": 0.25,
-                "resetsAt": (now_epoch_ms() / 1000) - 60
-            }
-        }));
-        let expired = finalize_quota_after_probe(base.clone(), &cache, &init_cache, None);
-        assert!(expired.buckets.is_empty());
-        assert!(expired.transient_failure);
-        assert!(expired.checked_at.is_none());
-        cache.clear();
-
-        // `get_usage` 明确返回 `rate_limits_available: false` -> 非瞬态失败。
-        let confirmed_none = finalize_quota_after_probe(
-            base,
-            &cache,
-            &init_cache,
-            Some(ProbeSnapshot {
-                version: None,
-                models: Vec::new(),
-                account: None,
-                usage_buckets: Vec::new(),
-                overage_name: None,
-                usage_ok: false,
-                usage_confirmed_unavailable: true,
-            }),
-        );
-        assert!(!confirmed_none.transient_failure);
-        assert!(confirmed_none.buckets.is_empty());
-
-        // 负数利用率必须被过滤，不产生脏桶。
-        let invalid = parse_claude_rate_limits(&json!({
-            "rate_limits": {
-                "five_hour": { "used_percentage": -5.0 },
-                "seven_day": { "utilization": -0.2 }
-            }
-        }));
-        assert!(invalid.is_empty());
-    }
-}
+#[path = "quota_tests.rs"]
+mod tests;

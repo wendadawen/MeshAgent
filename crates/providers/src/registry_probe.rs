@@ -22,8 +22,25 @@ pub(super) fn apply_model_probe(
     let now_ms = now_epoch_ms();
     if is_stale {
         let info = match probed {
-            Ok(info) => info,
+            Ok(mut info) => {
+                if !info.available || info.models.is_empty() {
+                    if let Some(prev) = cache.get(&kind) {
+                        let mut out = prev.info.clone();
+                        out.stale = Some(true);
+                        out.checked_at = Some(prev.checked_at);
+                        return (out, false);
+                    }
+                    info.stale = Some(true);
+                }
+                info
+            }
             Err(_) => {
+                if let Some(prev) = cache.get(&kind) {
+                    let mut out = prev.info.clone();
+                    out.stale = Some(true);
+                    out.checked_at = Some(prev.checked_at);
+                    return (out, false);
+                }
                 let (label, protocol) = driver.display_meta();
                 let mut info = crate::session_kit::unavailable_provider_info(kind, label, protocol);
                 info.stale = Some(true);
@@ -91,11 +108,21 @@ pub(super) fn apply_quota_probe(
     let now_ms = now_epoch_ms();
     if is_stale {
         let snap = match probed {
-            Ok(snap) => snap,
-            Err(_) => ProviderQuotaSnapshot {
+            Ok(mut snap) => {
+                if snap.transient_failure {
+                    if let Some(prev) = stale_quota_from_cache(cache, kind) {
+                        return (prev, false);
+                    }
+                    snap.stale = Some(true);
+                }
+                snap.transient_failure = false;
+                snap.confirmed_logged_out = false;
+                snap
+            }
+            Err(_) => stale_quota_from_cache(cache, kind).unwrap_or(ProviderQuotaSnapshot {
                 stale: Some(true),
                 ..ProviderQuotaSnapshot::default()
-            },
+            }),
         };
         return (snap, false);
     }
@@ -113,6 +140,22 @@ pub(super) fn apply_quota_probe(
         Ok(snap) if snap.transient_failure => preserve_quota_on_failure(cache, kind),
         Err(_) => preserve_quota_on_failure(cache, kind),
         Ok(mut snap) if snap.logged_in => {
+            if snap.stale == Some(true) {
+                // 流式回退已超新鲜窗：不覆盖更新的磁盘/内存快照，也不触发落盘。
+                if let Some(prev) = cache.get(&kind)
+                    && snap.checked_at.is_none_or(|ts| prev.checked_at >= ts)
+                {
+                    let mut out = prev.snapshot.clone();
+                    out.stale = Some(true);
+                    out.checked_at = Some(prev.checked_at);
+                    out.transient_failure = false;
+                    out.confirmed_logged_out = false;
+                    return (out, false);
+                }
+                snap.transient_failure = false;
+                snap.confirmed_logged_out = false;
+                return (snap, false);
+            }
             let checked_at = snap.checked_at.unwrap_or(now_ms);
             snap.checked_at = Some(checked_at);
             snap.stale = None;
@@ -139,6 +182,19 @@ pub(super) fn apply_quota_probe(
     }
 }
 
+fn stale_quota_from_cache(
+    cache: &HashMap<ProviderKind, CachedQuota>,
+    kind: ProviderKind,
+) -> Option<ProviderQuotaSnapshot> {
+    let prev = cache.get(&kind)?;
+    let mut out = prev.snapshot.clone();
+    out.stale = Some(true);
+    out.checked_at = Some(prev.checked_at);
+    out.transient_failure = false;
+    out.confirmed_logged_out = false;
+    Some(out)
+}
+
 fn preserve_quota_on_failure(
     guard: &mut HashMap<ProviderKind, CachedQuota>,
     kind: ProviderKind,
@@ -161,4 +217,117 @@ fn preserve_quota_on_failure(
         },
         false,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionLaunchSpec};
+    use async_trait::async_trait;
+    use mesh_protocol::ModelInfo;
+    use tokio::sync::mpsc;
+
+    struct StubDriver;
+
+    #[async_trait]
+    impl SessionDriver for StubDriver {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Codex
+        }
+        fn display_meta(&self) -> (&'static str, &'static str) {
+            ("Codex", "jsonrpc")
+        }
+        async fn probe(&self) -> ProviderInfo {
+            let mut info =
+                crate::session_kit::unavailable_provider_info(ProviderKind::Codex, "Codex", "rpc");
+            info.available = true;
+            info.version = Some("v-fresh".into());
+            info.models = vec![ModelInfo {
+                id: "m".into(),
+                label: "M".into(),
+                efforts: Vec::new(),
+                default_effort: None,
+                supports_fast: false,
+                supports_thinking: false,
+                default_thinking: false,
+                supports_image: false,
+                context_tiers: Vec::new(),
+                default_context_tier: None,
+            }];
+            info
+        }
+        async fn open(
+            &self,
+            _spec: SessionLaunchSpec,
+        ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError>
+        {
+            Err(ProviderError::Unsupported("stub".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_transient_failures_return_stale_readonly_and_clear_flags() {
+        let mut mcache = HashMap::new();
+        let driver = StubDriver;
+        let fresh_m = driver.probe().await;
+        let (_, persist_m) = apply_model_probe(
+            &mut mcache,
+            ProviderKind::Codex,
+            &driver,
+            Ok(fresh_m),
+            false,
+        );
+        assert!(persist_m);
+
+        let mut empty_m = driver.probe().await;
+        empty_m.models.clear();
+        let (stale_m, stale_pm) =
+            apply_model_probe(&mut mcache, ProviderKind::Codex, &driver, Ok(empty_m), true);
+        assert!(!stale_pm);
+        assert_eq!(stale_m.stale, Some(true));
+        assert_eq!(stale_m.version.as_deref(), Some("v-fresh"));
+
+        let mut qcache = HashMap::new();
+        let fresh_q = ProviderQuotaSnapshot {
+            logged_in: true,
+            plan_label: Some("fresh".into()),
+            ..Default::default()
+        };
+        let (_, persist_q) = apply_quota_probe(&mut qcache, ProviderKind::Agy, Ok(fresh_q), false);
+        assert!(persist_q);
+
+        // 过期瞬态失败只读返回 stale: Some(true) 且清零内部控制字段，不修改缓存。
+        let transient_q = ProviderQuotaSnapshot {
+            transient_failure: true,
+            confirmed_logged_out: true,
+            ..Default::default()
+        };
+        let (res_t, persist_t) =
+            apply_quota_probe(&mut qcache, ProviderKind::Agy, Ok(transient_q), true);
+        assert!(!persist_t);
+        assert_eq!(res_t.stale, Some(true));
+        assert_eq!(res_t.plan_label.as_deref(), Some("fresh"));
+        assert!(!res_t.transient_failure);
+        assert!(!res_t.confirmed_logged_out);
+        assert_eq!(
+            qcache
+                .get(&ProviderKind::Agy)
+                .and_then(|e| e.snapshot.stale),
+            None
+        );
+
+        // 超新鲜窗流式回退不得覆盖更新的磁盘/内存快照或触发落盘。
+        let older_stale_q = ProviderQuotaSnapshot {
+            logged_in: true,
+            plan_label: Some("older-stream".into()),
+            checked_at: Some(100),
+            stale: Some(true),
+            ..Default::default()
+        };
+        let (res_old, persist_old) =
+            apply_quota_probe(&mut qcache, ProviderKind::Agy, Ok(older_stale_q), false);
+        assert!(!persist_old);
+        assert_eq!(res_old.stale, Some(true));
+        assert_eq!(res_old.plan_label.as_deref(), Some("fresh"));
+    }
 }

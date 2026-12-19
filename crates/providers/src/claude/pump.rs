@@ -153,7 +153,7 @@ pub(super) async fn handle_inbound_message(
         return true;
     };
     if msg_type == Some("control_request") {
-        handle_control_request(state, channel, msg).await;
+        handle_control_request(state, channel, conn_gen, msg).await;
         return true;
     }
     if msg.get("rate_limits").is_some() || msg.get("rate_limit_info").is_some() {

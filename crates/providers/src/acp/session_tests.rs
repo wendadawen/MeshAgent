@@ -562,3 +562,29 @@ async fn set_model_back_to_default_restores_remote_default_and_clears_applied() 
     r2.expect("切回默认模型");
     let _ = (&mut srv_in, &mut srv_out);
 }
+
+#[tokio::test]
+async fn next_steered_waiter_cancels_and_shuts_down_on_grace_timeout() {
+    let (session, _rx, _srv_in, _srv_out) = setup_session(PermissionMode::Auto).await;
+    let (client_io, _server_io) = tokio::io::duplex(1024);
+    let (cr, cw) = tokio::io::split(client_io);
+    let (ch, raw_rx) = crate::stdio::ndjson::NdjsonChannel::from_streams(cw, cr);
+    let (rpc, _inbound) = crate::stdio::jsonrpc::JsonRpcClient::new(ch, raw_rx);
+    let turn_gen = session.state.flags.try_begin_turn().expect("begin turn");
+    let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
+    let (_tx_pending, rx_pending) = oneshot::channel();
+    steer_tx.send(rx_pending).expect("send pending");
+    assert_eq!(session.state.flags.mark_cancelled(), Some(turn_gen));
+    let mut usage = None;
+    let next = next_steered_waiter(
+        &session.state,
+        &rpc,
+        turn_gen,
+        Duration::from_millis(20),
+        &mut steer_rx,
+        &mut usage,
+    )
+    .await;
+    assert!(matches!(next, SteerNext::Cancelled));
+    assert!(rpc.is_closed(), "cancel_grace 超时后必须关停连接");
+}

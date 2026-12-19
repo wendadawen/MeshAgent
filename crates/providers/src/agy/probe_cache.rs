@@ -78,8 +78,10 @@ impl CachedProbe {
 
 #[derive(Default)]
 struct CacheInner {
-    /// 单调递增代号：`clear()` 与进入实际探测分支均递增，防止并发交错的旧探测覆写缓存或冷却表。
-    epoch: u64,
+    /// 仅在 `clear()` 时递增，隔离跨强制刷新的旧探测回写。
+    clear_epoch: u64,
+    /// 按指纹维护的单调探测代号，避免不同指纹并发探测彼此误作废。
+    probe_epochs: HashMap<BinaryFingerprint, u64>,
     entries: HashMap<BinaryFingerprint, (Instant, CachedProbe)>,
     failures: HashMap<BinaryFingerprint, Instant>,
 }
@@ -94,7 +96,8 @@ impl ProbeCache {
     /// 清空全部指纹缓存与失败冷却（供强制刷新穿透）。
     pub(super) async fn clear(&self) {
         let mut guard = self.inner.lock().await;
-        guard.epoch = guard.epoch.wrapping_add(1);
+        guard.clear_epoch = guard.clear_epoch.wrapping_add(1);
+        guard.probe_epochs.clear();
         guard.entries.clear();
         guard.failures.clear();
     }
@@ -126,7 +129,7 @@ impl ProbeCache {
         Fut: Future<Output = CachedProbe>,
     {
         let before = now_fn();
-        let epoch = {
+        let (clear_epoch, probe_epoch) = {
             let mut guard = self.inner.lock().await;
             prune_expired(&mut guard, before);
             if let Some((_, cached)) = guard.entries.get(fingerprint) {
@@ -135,13 +138,17 @@ impl ProbeCache {
             if guard.failures.contains_key(fingerprint) {
                 return CachedProbe::default();
             }
-            guard.epoch = guard.epoch.wrapping_add(1);
-            guard.epoch
+            let clear_epoch = guard.clear_epoch;
+            let slot = guard.probe_epochs.entry(fingerprint.clone()).or_insert(0);
+            *slot = slot.wrapping_add(1);
+            (clear_epoch, *slot)
         };
         let result = probe_fn().await;
         let finished_at = now_fn();
         let mut guard = self.inner.lock().await;
-        if guard.epoch != epoch {
+        if guard.clear_epoch != clear_epoch
+            || guard.probe_epochs.get(fingerprint).copied() != Some(probe_epoch)
+        {
             return result;
         }
         prune_expired(&mut guard, finished_at);
@@ -150,7 +157,7 @@ impl ProbeCache {
             guard
                 .entries
                 .insert(fingerprint.clone(), (finished_at, result.clone()));
-        } else {
+        } else if !guard.entries.contains_key(fingerprint) {
             guard.failures.insert(fingerprint.clone(), finished_at);
         }
         result
@@ -466,6 +473,58 @@ mod tests {
         assert!(
             !inner.failures.contains_key(&fp),
             "并发旧探测失败不得污染新探测后的失败冷却表"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_probes_for_distinct_fingerprints_do_not_cancel_each_other() {
+        let cache = Arc::new(ProbeCache::default());
+        let fp_a = BinaryFingerprint::new_for_test(PathBuf::from("/bin/agy-a"), 10, 10);
+        let fp_b = BinaryFingerprint::new_for_test(PathBuf::from("/bin/agy-b"), 20, 20);
+        let a_started = Arc::new(tokio::sync::Notify::new());
+        let a_release = Arc::new(tokio::sync::Notify::new());
+
+        let task_a = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            let fp_a = fp_a.clone();
+            let a_started = Arc::clone(&a_started);
+            let a_release = Arc::clone(&a_release);
+            async move {
+                cache
+                    .get_or_probe(&fp_a, move || async move {
+                        a_started.notify_one();
+                        a_release.notified().await;
+                        usable_probe("1.0.0")
+                    })
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), a_started.notified())
+            .await
+            .expect("A 启动");
+        let res_b = cache
+            .get_or_probe(&fp_b, || async { usable_probe("2.0.0") })
+            .await;
+        assert_eq!(res_b.version.as_deref(), Some("2.0.0"));
+        a_release.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_a)
+            .await
+            .expect("A 完成")
+            .expect("无 panic");
+        let inner = cache.inner.lock().await;
+        assert_eq!(
+            inner
+                .entries
+                .get(&fp_a)
+                .and_then(|(_, v)| v.version.as_deref()),
+            Some("1.0.0")
+        );
+        assert_eq!(
+            inner
+                .entries
+                .get(&fp_b)
+                .and_then(|(_, v)| v.version.as_deref()),
+            Some("2.0.0")
         );
     }
 }

@@ -450,10 +450,23 @@ async fn execute_turn(
             }
         };
         merge_turn_usage(&mut total_usage, parse_prompt_usage(&res));
-        // 锁内只摘队列项，锁外等待写帧结果并跳过写失败的 None 占位。
-        if let Some(waiter) = next_steered_waiter(state, &mut steer_rx).await {
-            current_waiter = waiter;
-            continue;
+        // 锁内只摘队列项，锁外等待写帧结果并响应取消/超时。
+        match next_steered_waiter(
+            state,
+            &live.rpc,
+            turn_gen,
+            cancel_grace,
+            &mut steer_rx,
+            &mut total_usage,
+        )
+        .await
+        {
+            SteerNext::Waiter(waiter) => {
+                current_waiter = waiter;
+                continue;
+            }
+            SteerNext::Cancelled => return Ok(("cancelled".into(), total_usage)),
+            SteerNext::None => {}
         }
         let reason = res
             .get("stopReason")
@@ -490,12 +503,22 @@ fn merge_turn_usage(acc: &mut Option<TurnUsage>, next: Option<TurnUsage>) {
     }
 }
 
+enum SteerNext {
+    Waiter(crate::stdio::jsonrpc::RpcResponseWaiter),
+    None,
+    Cancelled,
+}
+
 async fn next_steered_waiter(
     state: &AcpState,
+    rpc: &crate::stdio::jsonrpc::JsonRpcClient,
+    turn_gen: u64,
+    cancel_grace: Duration,
     steer_rx: &mut mpsc::UnboundedReceiver<
         oneshot::Receiver<Option<crate::stdio::jsonrpc::RpcResponseWaiter>>,
     >,
-) -> Option<crate::stdio::jsonrpc::RpcResponseWaiter> {
+    total_usage: &mut Option<TurnUsage>,
+) -> SteerNext {
     loop {
         let pending_rx = {
             let mut guard = state.active_steer.lock().await;
@@ -507,9 +530,40 @@ async fn next_steered_waiter(
                 }
             }
         };
-        let rx = pending_rx?;
-        if let Ok(Some(waiter)) = rx.await {
-            return Some(waiter);
+        let Some(mut rx) = pending_rx else {
+            return SteerNext::None;
+        };
+        tokio::select! {
+            res = &mut rx => {
+                if let Ok(Some(waiter)) = res {
+                    return SteerNext::Waiter(waiter);
+                }
+            }
+            _ = state.flags.wait_cancelled(turn_gen) => {
+                state.active_steer.lock().await.take();
+                let deadline = tokio::time::Instant::now() + cancel_grace;
+                let Ok(ready) = tokio::time::timeout_at(deadline, &mut rx).await else {
+                    rpc.shutdown().await;
+                    return SteerNext::Cancelled;
+                };
+                if let Ok(Some(waiter)) = ready {
+                    let Ok(res) = tokio::time::timeout_at(deadline, waiter.wait()).await else {
+                        rpc.shutdown().await;
+                        return SteerNext::Cancelled;
+                    };
+                    if let Ok(val) = res {
+                        merge_turn_usage(total_usage, parse_prompt_usage(&val));
+                    }
+                }
+                if !drain_steered_prompts(steer_rx, deadline, total_usage).await {
+                    rpc.shutdown().await;
+                    return SteerNext::Cancelled;
+                }
+                if !rpc.is_closed() {
+                    let _ = rpc.flush_inbound().await;
+                }
+                return SteerNext::Cancelled;
+            }
         }
     }
 }

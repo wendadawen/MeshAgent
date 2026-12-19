@@ -392,15 +392,33 @@ pub(super) async fn reject_control_request(channel: &Arc<NdjsonChannel>, msg: &V
     }
 }
 
+async fn active_control_turn(state: &ClaudeState, conn_gen: u64) -> Option<u64> {
+    let sent_turn = *state.sent_turn.lock().await;
+    state
+        .flags
+        .current_and_cancelled_for_conn(conn_gen)
+        .filter(|(g, cancelled)| sent_turn == *g && !cancelled && !state.flags.is_stopped())
+        .map(|(g, _)| g)
+}
+
+fn is_turn_active_for_conn(state: &ClaudeState, conn_gen: u64, turn_gen: u64) -> bool {
+    state
+        .flags
+        .current_and_cancelled_for_conn(conn_gen)
+        .is_some_and(|(g, cancelled)| g == turn_gen && !cancelled)
+        && !state.flags.is_stopped()
+}
+
 pub(super) async fn handle_control_request(
     state: &ClaudeState,
     channel: &Arc<NdjsonChannel>,
+    conn_gen: u64,
     msg: &Value,
 ) {
-    if !state.flags.is_active_uncancelled() {
+    let Some(turn_gen) = active_control_turn(state, conn_gen).await else {
         reject_control_request(channel, msg).await;
         return;
-    }
+    };
     if let Some(parsed_q) = parse_control_question(msg) {
         let pending = PendingQuestion {
             channel: Arc::clone(channel),
@@ -410,7 +428,10 @@ pub(super) async fn handle_control_request(
         };
         let Some(question_id) = state
             .questions
-            .insert_if(|| state.flags.is_active_uncancelled(), pending)
+            .insert_if(
+                || is_turn_active_for_conn(state, conn_gen, turn_gen),
+                pending,
+            )
             .await
         else {
             reject_control_request(channel, msg).await;
@@ -428,7 +449,7 @@ pub(super) async fn handle_control_request(
         return;
     };
     if *state.permission.lock().await == PermissionMode::Auto {
-        if !state.flags.is_active_uncancelled() {
+        if !is_turn_active_for_conn(state, conn_gen, turn_gen) {
             reject_control_request(channel, msg).await;
             return;
         }
@@ -448,7 +469,10 @@ pub(super) async fn handle_control_request(
     };
     let Some(approval_id) = state
         .approvals
-        .insert_if(|| state.flags.is_active_uncancelled(), pending)
+        .insert_if(
+            || is_turn_active_for_conn(state, conn_gen, turn_gen),
+            pending,
+        )
         .await
     else {
         reject_control_request(channel, msg).await;

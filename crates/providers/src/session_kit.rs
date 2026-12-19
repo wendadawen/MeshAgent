@@ -343,27 +343,22 @@ pub(crate) trait LiveProcess: Send + Sync {
     fn pid(&self) -> Option<u32>;
     fn shutdown(&self) -> impl Future<Output = ()> + Send;
 }
-
 impl LiveProcess for NdjsonChannel {
     fn is_closed(&self) -> bool {
         NdjsonChannel::is_closed(self)
     }
-
     fn pid(&self) -> Option<u32> {
         NdjsonChannel::pid(self)
     }
-
     fn shutdown(&self) -> impl Future<Output = ()> + Send {
         NdjsonChannel::shutdown(self)
     }
 }
-
 struct SlotInner<T> {
     conn: Option<Arc<T>>,
     /// 单调递增的连接安装代号，用于判定延迟收尾是否已被更新连接取代。
     generation: u64,
 }
-
 impl<T> Default for SlotInner<T> {
     fn default() -> Self {
         Self {
@@ -372,24 +367,20 @@ impl<T> Default for SlotInner<T> {
         }
     }
 }
-
-/// 从 `ConnSlot` 摘出的连接及其安装代号，交由 `shutdown_detached` 在锁外安全停机并按代号广播离线。
+/// 从 `ConnSlot` 摘出的连接及其安装代号，交由 `shutdown_detached` 在锁外停机并按代号广播离线。
 pub(crate) struct DetachedConn<T> {
     conn: Arc<T>,
     generation: u64,
 }
-
 impl<T> DetachedConn<T> {
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
 }
-
 /// 常驻连接槽位：封装判活、PID 查询、旧连接归属比对与代号隔离的安全停机。
 pub(crate) struct ConnSlot<T> {
     inner: Mutex<SlotInner<T>>,
 }
-
 impl<T> Default for ConnSlot<T> {
     fn default() -> Self {
         Self {
@@ -411,6 +402,17 @@ impl<T: LiveProcess> ConnSlot<T> {
             .as_ref()
             .filter(|conn| !conn.is_closed())
             .cloned()
+    }
+
+    /// 持槽锁原子核对连接存活且绑定指定活跃轮次 `turn_gen`，防 `warm_up()` 替换连接后把打断发错目标。
+    pub(crate) async fn get_alive_for_turn(
+        &self,
+        flags: &TurnFlags,
+        turn_gen: u64,
+    ) -> Option<Arc<T>> {
+        let guard = self.inner.lock().await;
+        let conn = guard.conn.as_ref().filter(|conn| !conn.is_closed())?;
+        (flags.current_for_conn(guard.generation) == Some(turn_gen)).then(|| Arc::clone(conn))
     }
 
     /// 先摘槽并释放槽锁，再等待进程回收，期间 `get_alive` / `is_current` 不被阻塞。

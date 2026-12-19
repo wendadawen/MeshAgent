@@ -415,3 +415,65 @@ fn distinguishes_api_connection_loss_from_other_turn_errors() {
         ErrorCode::TurnFailed
     );
 }
+
+#[tokio::test]
+async fn control_request_rejects_mismatched_conn_or_sent_turn_and_allows_current() {
+    let (state, mut events) = test_state(PermissionMode::Ask, None);
+    let (old_ch, _old_in, old_sr, _old_sw) = duplex_channel(4096);
+    let (new_ch, _new_in, new_sr, _new_sw) = duplex_channel(4096);
+    let mut old_lines = BufReader::new(old_sr).lines();
+    let mut new_lines = BufReader::new(new_sr).lines();
+    state.channel.set(Arc::clone(&new_ch)).await;
+    let t1 = state.flags.try_begin_turn().expect("begin T1");
+    assert!(
+        state
+            .channel
+            .bind_turn(&new_ch, &state.flags, t1)
+            .await
+            .is_some()
+    );
+    let approval_req = json!({
+        "type": "control_request",
+        "request_id": "req-cross",
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "input": { "command": "ls" }
+        }
+    });
+    // 1. sent_turn 尚未对齐当前轮号：必须拒绝且不得弹出审批。
+    handle_inbound_message(&state, &new_ch, &approval_req).await;
+    let reply = read_frame(&mut new_lines).await;
+    assert_eq!(reply["response"]["response"]["behavior"], "deny");
+    assert!(state.approvals.is_empty().await);
+    assert!(events.try_recv().is_err());
+
+    // 2. 非当前槽位连接：必须拒绝且不得弹出审批。
+    *state.sent_turn.lock().await = t1;
+    handle_inbound_message(&state, &old_ch, &approval_req).await;
+    let old_reply = read_frame(&mut old_lines).await;
+    assert_eq!(old_reply["response"]["response"]["behavior"], "deny");
+    assert!(state.approvals.is_empty().await);
+
+    // 3. 槽位代号被更新且未重绑（conn_gen != owner_conn_gen）：必须拒绝。
+    state.channel.set(Arc::clone(&old_ch)).await;
+    handle_inbound_message(&state, &old_ch, &approval_req).await;
+    let mismatch_reply = read_frame(&mut old_lines).await;
+    assert_eq!(mismatch_reply["response"]["response"]["behavior"], "deny");
+    assert!(state.approvals.is_empty().await);
+
+    // 4. 正常绑定 + sent_turn 对齐 + 未取消：应挂起审批并广播事件。
+    assert!(
+        state
+            .channel
+            .bind_turn(&old_ch, &state.flags, t1)
+            .await
+            .is_some()
+    );
+    handle_inbound_message(&state, &old_ch, &approval_req).await;
+    assert!(!state.approvals.is_empty().await);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(DriverEvent::ApprovalRequested { .. })
+    ));
+}

@@ -21,8 +21,12 @@ pub(super) const QUOTA_THROTTLE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct QuotaCacheInner {
-    /// 单调递增代号：`clear()` 与进入实际探测分支均递增，防止并发交错的旧额度覆写新缓存。
-    epoch: u64,
+    /// 仅在 `clear()` 时递增，隔离跨强制刷新的旧额度回写。
+    clear_epoch: u64,
+    /// 每次发起真实探测时递增。
+    fetch_epoch: u64,
+    /// 当前缓存态对应的发起代号；瞬态失败不推进，避免吞掉并发的明确登出。
+    last_epoch: u64,
     last: Option<(Instant, ProviderQuotaSnapshot)>,
 }
 
@@ -36,8 +40,9 @@ impl AgyQuotaCache {
     /// 清空额度节流缓存（供强制刷新穿透）。
     pub(super) async fn clear(&self) {
         let mut guard = self.inner.lock().await;
-        guard.epoch = guard.epoch.wrapping_add(1);
+        guard.clear_epoch = guard.clear_epoch.wrapping_add(1);
         guard.last = None;
+        guard.last_epoch = 0;
     }
 
     async fn get_or_fetch_with_clock<C, F, Fut>(&self, now_fn: C, fetch: F) -> ProviderQuotaSnapshot
@@ -47,26 +52,28 @@ impl AgyQuotaCache {
         Fut: Future<Output = ProviderQuotaSnapshot>,
     {
         let before = now_fn();
-        let epoch = {
+        let (clear_epoch, my_epoch) = {
             let mut guard = self.inner.lock().await;
             if let Some((fetched_at, snap)) = guard.last.as_ref()
                 && before.saturating_duration_since(*fetched_at) < QUOTA_THROTTLE_TTL
             {
                 return snap.clone();
             }
-            guard.epoch = guard.epoch.wrapping_add(1);
-            guard.epoch
+            guard.fetch_epoch = guard.fetch_epoch.wrapping_add(1);
+            (guard.clear_epoch, guard.fetch_epoch)
         };
         let fresh = fetch().await;
         let finished_at = now_fn();
         let mut guard = self.inner.lock().await;
-        if guard.epoch != epoch {
+        if guard.clear_epoch != clear_epoch || my_epoch < guard.last_epoch {
             return fresh;
         }
         if fresh.confirmed_logged_out {
             guard.last = None;
+            guard.last_epoch = my_epoch;
         } else if fresh.logged_in && !fresh.transient_failure {
             guard.last = Some((finished_at, fresh.clone()));
+            guard.last_epoch = my_epoch;
         }
         fresh
     }
@@ -510,6 +517,56 @@ mod tests {
                 .as_ref()
                 .and_then(|(_, s)| s.plan_label.as_deref()),
             Some("fresh-b")
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmed_logout_not_swallowed_by_concurrent_transient_failure() {
+        let cache = std::sync::Arc::new(AgyQuotaCache::default());
+        let t0 = Instant::now();
+        let _ = cache
+            .get_or_fetch_with(t0, || async {
+                ProviderQuotaSnapshot {
+                    logged_in: true,
+                    plan_label: Some("old-login".into()),
+                    ..Default::default()
+                }
+            })
+            .await;
+
+        let a_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let a_release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let expired = t0 + Duration::from_secs(61);
+        let task_a = tokio::spawn({
+            let cache = std::sync::Arc::clone(&cache);
+            let a_started = std::sync::Arc::clone(&a_started);
+            let a_release = std::sync::Arc::clone(&a_release);
+            async move {
+                cache
+                    .get_or_fetch_with(expired, move || async move {
+                        a_started.notify_one();
+                        a_release.notified().await;
+                        logged_out_quota()
+                    })
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), a_started.notified())
+            .await
+            .expect("A 启动");
+        let b = cache
+            .get_or_fetch_with(expired, || async { transient_quota_failure() })
+            .await;
+        assert!(b.transient_failure);
+        a_release.notify_one();
+        let a = tokio::time::timeout(Duration::from_secs(2), task_a)
+            .await
+            .expect("A 完成")
+            .expect("无 panic");
+        assert!(a.confirmed_logged_out);
+        assert!(
+            cache.inner.lock().await.last.is_none(),
+            "并发瞬态失败不得吞掉明确的 confirmed_logged_out"
         );
     }
 }

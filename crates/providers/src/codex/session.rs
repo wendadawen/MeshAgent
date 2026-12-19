@@ -217,9 +217,13 @@ impl DriverSession for CodexSession {
             )
         };
         CodexState::reply_cancelled(pending).await;
-        if let (Some(turn_id), Some(live)) = (turn_id, self.state.conn.get_alive().await)
-            && self.state.flags.current() == Some(turn_gen)
-        {
+        if let (Some(turn_id), Some(live)) = (
+            turn_id,
+            self.state
+                .conn
+                .get_alive_for_turn(&self.state.flags, turn_gen)
+                .await,
+        ) {
             interrupt_live_turn(&self.state, &live, turn_gen, &turn_id).await;
         } else if compacting {
             self.state.finish_turn(turn_gen, false, true, None).await;
@@ -335,16 +339,29 @@ async fn run_compact_with_live(state: &Arc<CodexState>, turn_gen: u64, live: Arc
         .await;
         return;
     }
-    if let Err(err) = live
+    match live
         .rpc
-        .call(
+        .call_detailed(
             "thread/compact/start",
             json!({ "threadId": live.thread_id }),
             Some(TURN_START_TIMEOUT),
         )
         .await
     {
-        finish_compact_error(state, turn_gen, ErrorCode::TurnFailed, err).await;
+        Ok(_) => {
+            // 回包到达时压缩轮次已取消或被新轮替代，关停连接防止孤儿压缩任务污染后续回合。
+            if !state.flags.running(turn_gen) {
+                live.rpc.shutdown().await;
+                finish_cancelled_compact(state, turn_gen).await;
+            }
+        }
+        Err(err) => {
+            // 本地超时或断链不确定服务端是否已启动压缩，必须关停连接；远端明确拒绝保留连接存活。
+            if matches!(err, crate::stdio::jsonrpc::RpcFailure::Local(_)) {
+                live.rpc.shutdown().await;
+            }
+            finish_compact_error(state, turn_gen, ErrorCode::TurnFailed, err.into()).await;
+        }
     }
 }
 

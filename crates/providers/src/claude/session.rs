@@ -241,8 +241,11 @@ impl DriverSession for ClaudeSession {
         }
         drop(sent);
         self.state.cancel_pending_requests(true).await;
-        if let Some(ch) = self.state.channel.get_alive().await
-            && self.state.flags.current() == Some(turn_gen)
+        if let Some(ch) = self
+            .state
+            .channel
+            .get_alive_for_turn(&self.state.flags, turn_gen)
+            .await
         {
             let frame = build_control_request(
                 &Uuid::new_v4().to_string(),

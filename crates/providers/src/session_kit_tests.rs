@@ -288,3 +288,32 @@ async fn bind_turn_is_atomic_with_detach_and_rejects_cancelled_turn() {
     assert_eq!(flags.mark_cancelled(), Some(t2));
     assert_eq!(slot.bind_turn(&conn2, &flags, t2).await, None);
 }
+
+#[tokio::test]
+async fn get_alive_for_turn_rejects_replaced_connection() {
+    let slot = ConnSlot::default();
+    let flags = TurnFlags::default();
+    let conn1 = SlowConn::new();
+    slot.install(Arc::clone(&conn1), &flags)
+        .await
+        .expect("安装 conn1");
+    let t1 = flags.try_begin_turn().expect("begin T1");
+    assert!(slot.bind_turn(&conn1, &flags, t1).await.is_some());
+    let hit = slot
+        .get_alive_for_turn(&flags, t1)
+        .await
+        .expect("同连接同轮次应命中");
+    assert!(Arc::ptr_eq(&hit, &conn1));
+
+    // warm_up 装入 conn2 后，旧轮 t1 仍绑定 conn1 代号，get_alive_for_turn 必须返回 None。
+    conn1.release.notify_one();
+    let conn2 = SlowConn::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        slot.install(Arc::clone(&conn2), &flags),
+    )
+    .await
+    .expect("安装 conn2 不得超时")
+    .expect("安装 conn2");
+    assert!(slot.get_alive_for_turn(&flags, t1).await.is_none());
+}
