@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tauri::window::Color;
 use tauri::{
-    LogicalPosition, LogicalSize, Manager, Monitor, PhysicalPosition, PhysicalSize, WebviewWindow,
-    Window, WindowEvent,
+    LogicalPosition, LogicalSize, Manager, Monitor, PhysicalPosition, PhysicalSize, Theme,
+    WebviewWindow, Window, WindowEvent,
 };
 use tokio::sync::Notify;
 
@@ -120,6 +121,62 @@ fn read_frame_insets(window: &WebviewWindow, space: CoordSpace) -> FrameInsets {
     }
 }
 
+/// 根据窗口当前位置与尺寸及缩放因子构造普通窗口几何状态（优先直接消费事件携带值，降低异构 DPI 混帧）。
+fn compute_event_bounds(
+    pos: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    scale: f64,
+    space: CoordSpace,
+) -> Option<WindowBounds> {
+    let (x, y, width, height) = match space {
+        CoordSpace::Logical => {
+            let safe_scale = safe_scale_factor(scale);
+            let lp = pos.to_logical::<f64>(safe_scale);
+            let ls = size.to_logical::<f64>(safe_scale);
+            (
+                lp.x.round() as i32,
+                lp.y.round() as i32,
+                ls.width.round().max(0.0) as u32,
+                ls.height.round().max(0.0) as u32,
+            )
+        }
+        CoordSpace::Physical => (pos.x, pos.y, size.width, size.height),
+    };
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(WindowBounds {
+        x,
+        y,
+        width,
+        height,
+        maximized: false,
+        space,
+    })
+}
+
+fn apply_window_bounds(window: &WebviewWindow, bounds: WindowBounds, space: CoordSpace) {
+    match space {
+        CoordSpace::Logical => {
+            let _ = window.set_position(LogicalPosition::new(bounds.x, bounds.y));
+            let _ = window.set_size(LogicalSize::new(bounds.width, bounds.height));
+        }
+        CoordSpace::Physical => {
+            let _ = window.set_position(PhysicalPosition::new(bounds.x, bounds.y));
+            let _ = window.set_size(PhysicalSize::new(bounds.width, bounds.height));
+        }
+    }
+}
+
+/// 同步系统深浅色对应的主画布底色，降低窗口冷启动首帧闪白。
+fn apply_theme_background(window: &WebviewWindow) {
+    let color = match window.theme().ok() {
+        Some(Theme::Dark) => Color(0x14, 0x15, 0x18, 0xff),
+        _ => Color(0xfc, 0xfc, 0xfc, 0xff),
+    };
+    let _ = window.set_background_color(Some(color));
+}
+
 #[derive(Default)]
 struct StateInner {
     latest: Option<WindowBounds>,
@@ -162,8 +219,12 @@ impl WindowStateManager {
         })
     }
 
-    /// 恢复主窗口几何尺寸与位置（冷启动或窗口重建后调用），先设位置再设尺寸并在落稳后显示窗口。
+    /// 恢复主窗口几何尺寸与位置（冷启动或窗口重建后调用）：
+    /// 1. 先同步匹配主题的背景色降低首帧闪白；
+    /// 2. 在隐藏态设置目标位置与尺寸，跨屏触发外框/DPI 变化时以目标屏真实外框复核一次；
+    /// 3. 显示窗口后再按需 `maximize()`，避免部分平台隐藏态最大化忽略普通尺寸或提前显窗。
     pub fn restore(&self, window: &WebviewWindow) {
+        apply_theme_background(window);
         let space = CoordSpace::current();
         let monitors: Vec<WorkArea> = window
             .available_monitors()
@@ -178,33 +239,43 @@ impl WindowStateManager {
             .as_ref()
             .map(|m| monitor_to_work_area(m, space));
         let constraints = constraints_from_window(window);
-        let frame = read_frame_insets(window, space);
+        let initial_frame = read_frame_insets(window, space);
         let saved = load_window_state(&self.path, space);
-        let resolved = resolve_window_bounds(saved, &monitors, primary, constraints, frame, space);
+        let mut resolved =
+            resolve_window_bounds(saved, &monitors, primary, constraints, initial_frame, space);
         if let Some(bounds) = resolved {
-            match space {
-                CoordSpace::Logical => {
-                    let _ = window.set_position(LogicalPosition::new(bounds.x, bounds.y));
-                    let _ = window.set_size(LogicalSize::new(bounds.width, bounds.height));
-                }
-                CoordSpace::Physical => {
-                    let _ = window.set_position(PhysicalPosition::new(bounds.x, bounds.y));
-                    let _ = window.set_size(PhysicalSize::new(bounds.width, bounds.height));
-                }
-            }
-            if bounds.maximized {
-                let _ = window.maximize();
-            }
-            if let Ok(mut guard) = self.inner.lock() {
-                guard.latest = Some(bounds);
-                guard.maximized = bounds.maximized;
-                guard.dirty = false;
-                guard.maximize_grace_until = bounds
-                    .maximized
-                    .then(|| Instant::now() + MAXIMIZE_RESTORE_GRACE);
+            apply_window_bounds(window, bounds, space);
+            // 跨屏移动到目标显示器后，重新读取目标屏外框厚度；若与初始屏不同则重算并复核位置与尺寸。
+            let target_frame = read_frame_insets(window, space);
+            if target_frame != initial_frame
+                && let Some(refined) = resolve_window_bounds(
+                    saved,
+                    &monitors,
+                    primary,
+                    constraints,
+                    target_frame,
+                    space,
+                )
+            {
+                apply_window_bounds(window, refined, space);
+                resolved = Some(refined);
             }
         }
+        let should_maximize = resolved.is_some_and(|b| b.maximized);
+        if let Some(bounds) = resolved
+            && let Ok(mut guard) = self.inner.lock()
+        {
+            guard.latest = Some(bounds);
+            guard.maximized = bounds.maximized;
+            guard.dirty = false;
+            guard.maximize_grace_until = bounds
+                .maximized
+                .then(|| Instant::now() + MAXIMIZE_RESTORE_GRACE);
+        }
         let _ = window.show();
+        if should_maximize {
+            let _ = window.maximize();
+        }
         self.restored.store(true, Ordering::SeqCst);
     }
 
@@ -266,35 +337,33 @@ impl WindowStateManager {
                 if guard.should_ignore_non_maximized(now) {
                     return;
                 }
-                let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else {
-                    return;
-                };
-                let (x, y, width, height) = match space {
-                    CoordSpace::Logical => {
-                        let scale = safe_scale_factor(window.scale_factor().unwrap_or(1.0));
-                        let lp = pos.to_logical::<f64>(scale);
-                        let ls = size.to_logical::<f64>(scale);
-                        (
-                            lp.x.round() as i32,
-                            lp.y.round() as i32,
-                            ls.width.round().max(0.0) as u32,
-                            ls.height.round().max(0.0) as u32,
-                        )
+                let (pos, size) = match event {
+                    WindowEvent::Moved(pos) => {
+                        let Ok(size) = window.inner_size() else {
+                            return;
+                        };
+                        (*pos, size)
                     }
-                    CoordSpace::Physical => (pos.x, pos.y, size.width, size.height),
+                    WindowEvent::Resized(size) => {
+                        let Ok(pos) = window.outer_position() else {
+                            return;
+                        };
+                        (pos, *size)
+                    }
+                    _ => return,
                 };
-                if width == 0 || height == 0 {
+                let scale = window
+                    .current_monitor()
+                    .ok()
+                    .flatten()
+                    .map(|m| m.scale_factor())
+                    .or_else(|| window.scale_factor().ok())
+                    .unwrap_or(1.0);
+                let Some(next_bounds) = compute_event_bounds(pos, size, scale, space) else {
                     return;
-                }
+                };
                 guard.maximized = false;
-                guard.latest = Some(WindowBounds {
-                    x,
-                    y,
-                    width,
-                    height,
-                    maximized: false,
-                    space,
-                });
+                guard.latest = Some(next_bounds);
             }
             guard.dirty = true;
             true
@@ -327,6 +396,53 @@ impl WindowStateManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_event_bounds_scales_logical_and_filters_zero_size() {
+        let logical = compute_event_bounds(
+            PhysicalPosition::new(200, 100),
+            PhysicalSize::new(2000, 1400),
+            2.0,
+            CoordSpace::Logical,
+        );
+        assert_eq!(
+            logical,
+            Some(WindowBounds {
+                x: 100,
+                y: 50,
+                width: 1000,
+                height: 700,
+                maximized: false,
+                space: CoordSpace::Logical,
+            })
+        );
+        let physical = compute_event_bounds(
+            PhysicalPosition::new(200, 100),
+            PhysicalSize::new(1200, 800),
+            1.5,
+            CoordSpace::Physical,
+        );
+        assert_eq!(
+            physical,
+            Some(WindowBounds {
+                x: 200,
+                y: 100,
+                width: 1200,
+                height: 800,
+                maximized: false,
+                space: CoordSpace::Physical,
+            })
+        );
+        assert_eq!(
+            compute_event_bounds(
+                PhysicalPosition::new(0, 0),
+                PhysicalSize::new(0, 800),
+                1.0,
+                CoordSpace::Physical,
+            ),
+            None
+        );
+    }
 
     #[test]
     fn maximize_grace_suppresses_queued_non_maximized_events() {

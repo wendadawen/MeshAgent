@@ -3,7 +3,6 @@
 //! 后台静默任务支持被用户手动检查/安装即时抢占取消，绝不长期持锁吞掉手动操作；
 //! 静默检查失败不推进节流时间戳，静默预下载落盘缓存目录而非堆内存常驻。
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -17,8 +16,8 @@ use tauri::{AppHandle, Manager};
 use tokio::sync::{Notify, watch};
 
 use super::cache::{
-    check_install_location_writable, cleanup_stale_update_cache, remove_cache_file,
-    update_cache_dir, write_update_cache,
+    CachedUpdateFile, check_install_location_writable, cleanup_stale_update_cache,
+    remove_cache_file, update_cache_dir, write_update_cache,
 };
 use super::{
     PendingUpdate, UpdaterState, check_sources, configured_endpoints, download_update_bytes,
@@ -139,11 +138,11 @@ pub(crate) fn apply_prefetch_result(
     current: String,
     version: String,
     notes: Option<String>,
-    result: Result<PathBuf, String>,
-) -> (Option<PathBuf>, Option<UpdateStateDto>) {
+    result: Result<CachedUpdateFile, String>,
+) -> (Option<CachedUpdateFile>, Option<UpdateStateDto>) {
     match result {
-        Ok(path) => (
-            Some(path),
+        Ok(cached) => (
+            Some(cached),
             Some(UpdateStateDto::Ready {
                 current,
                 version,
@@ -233,7 +232,7 @@ async fn inspect_install_record_on_startup(app: &AppHandle) {
 }
 
 async fn run_silent_check_and_prefetch(app: &AppHandle, handle: &SchedulerHandle) {
-    if !is_configured(app) {
+    if !is_configured() {
         return;
     }
     let dir = app.path().app_data_dir().ok();
@@ -254,7 +253,7 @@ async fn run_silent_check_and_prefetch(app: &AppHandle, handle: &SchedulerHandle
 
     let current = app.package_info().version.to_string();
     let proxy = system_proxy_url();
-    let base_endpoints = configured_endpoints(app);
+    let base_endpoints = configured_endpoints();
     let checked = tokio::select! {
         biased;
         _ = cancel_rx.changed() => return,
@@ -324,16 +323,16 @@ async fn run_silent_check_and_prefetch(app: &AppHandle, handle: &SchedulerHandle
                 tracing::warn!(version = %version, error = %err, "后台静默预下载失败，静默退回等待下次重试");
             }
             let (ready_file, maybe_state) = apply_prefetch_result(current, version, notes, result);
-            if let Some(path) = ready_file {
+            if let Some(cached) = ready_file {
                 if let Some(old) = state.take_pending()
-                    && old.ready_file.as_ref() != Some(&path)
+                    && old.ready_file.as_ref().map(|c| &c.path) != Some(&cached.path)
                 {
                     remove_cache_file(old.ready_file);
                 }
                 state.set_pending(Some(PendingUpdate {
                     update,
                     winning_prefix,
-                    ready_file: Some(path),
+                    ready_file: Some(cached),
                 }));
                 if let Some(next_state) = maybe_state {
                     publish(app, &state, next_state);
@@ -360,7 +359,11 @@ mod tests {
         match decide_silent_action(Some(&record), "0.7.0", "v0.8.0", false, t0 + 1_000) {
             SilentAction::Suppress { message } => {
                 assert!(message.contains("0.8.0"));
-                assert!(message.contains("只读磁盘映像"));
+                if cfg!(target_os = "macos") {
+                    assert!(message.contains("只读磁盘映像"));
+                } else {
+                    assert!(message.contains("安装目录写权限"));
+                }
             }
             other => panic!("expected Suppress, got {other:?}"),
         }
@@ -396,7 +399,10 @@ mod tests {
 
     #[test]
     fn prefetch_result_transitions_to_ready_or_stays_silent_on_error() {
-        let pkg = PathBuf::from("/tmp/mesh-update-0.8.0.bin");
+        let pkg = CachedUpdateFile {
+            path: std::path::PathBuf::from("/tmp/mesh-update-0.8.0.bin"),
+            sha256: [7_u8; 32],
+        };
         let (path, state) = apply_prefetch_result(
             "0.7.0".into(),
             "0.8.0".into(),

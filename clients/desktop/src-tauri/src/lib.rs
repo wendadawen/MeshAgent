@@ -11,13 +11,15 @@ mod window_state;
 
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
+use std::sync::OnceLock;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use mesh_connector::{
-    BRIDGE_EVENT_NAME, ConnectionProfile, FileHubStore, HTML_PREVIEW_CSP, HTML_PREVIEW_SCHEME,
-    HtmlPreviewStore, HubClient, HubPool, run_event_forwarder,
+    BRIDGE_EVENT_NAME, ConnectionProfile, FileHubStore, HTML_PREVIEW_SCHEME, HtmlPreviewStore,
+    HubClient, HubPool, build_http_preview_response, run_event_forwarder,
 };
 use tauri::{AppHandle, Emitter, Manager};
 use tracing_subscriber::EnvFilter;
@@ -42,39 +44,29 @@ fn reset_main_window_session(app: &AppHandle) {
     }
 }
 
-/// 为独立 `meshpreview://` 协议构造带断网沙箱 CSP 的响应，避免 HTML 文件预览继承主窗口禁止内联脚本的策略。
+/// 将共享 `mesh_connector::build_http_preview_response` 结果映射为 Tauri HTTP 响应。
 fn build_html_preview_response(
     store: &HtmlPreviewStore,
     request: &tauri::http::Request<Vec<u8>>,
 ) -> tauri::http::Response<Vec<u8>> {
-    use tauri::http::{Method, Response, StatusCode, header};
+    use tauri::http::{Response, StatusCode, header};
 
-    if request.method() != Method::GET && request.method() != Method::HEAD {
-        return Response::builder()
-            .status(StatusCode::METHOD_NOT_ALLOWED)
-            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(b"Method Not Allowed".to_vec())
-            .unwrap_or_else(|_| Response::new(Vec::new()));
+    let res = build_http_preview_response(store, request.method().as_str(), request.uri().path());
+    let status = StatusCode::from_u16(res.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, res.content_type);
+    if let Some(csp) = res.csp {
+        builder = builder.header(header::CONTENT_SECURITY_POLICY, csp);
     }
-    let Some(bytes) = store.get(request.uri().path()) else {
-        return Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(b"Preview Not Found".to_vec())
-            .unwrap_or_else(|_| Response::new(Vec::new()));
-    };
-    let body = if request.method() == Method::HEAD {
-        Vec::new()
-    } else {
-        bytes
-    };
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .header(header::CONTENT_SECURITY_POLICY, HTML_PREVIEW_CSP)
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(body)
+    if let Some(cache) = res.cache_control {
+        builder = builder.header(header::CACHE_CONTROL, cache);
+    }
+    if let Some(nosniff) = res.x_content_type_options {
+        builder = builder.header(header::X_CONTENT_TYPE_OPTIONS, nosniff);
+    }
+    builder
+        .body(res.body)
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
@@ -96,7 +88,11 @@ pub fn run() {
     #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_notification::init());
     let app = builder
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(
+            tauri_plugin_updater::Builder::new()
+                .pubkey(mesh_updater::EMBEDDED_PUBKEY)
+                .build(),
+        )
         .setup(move |app| {
             let app_data_dir = app.path().app_data_dir()?;
             let hubs = Arc::new(FileHubStore::in_app_dir(&app_data_dir));
@@ -219,13 +215,31 @@ pub fn run() {
 #[cfg(target_os = "macos")]
 static HIDE_AFTER_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
+static HIDE_GENERATION: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
 static LAST_RESIZE_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 #[cfg(target_os = "macos")]
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+fn monotonic_millis() -> u64 {
+    let origin = MONOTONIC_EPOCH.get_or_init(Instant::now);
+    u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// 取消尚未执行的退出全屏后延迟隐藏任务并推进世代号，防止旧任务在主窗口重新打开后再将其藏掉。
+#[cfg(target_os = "macos")]
+fn cancel_pending_fullscreen_hide() -> u64 {
+    HIDE_AFTER_FULLSCREEN.store(false, Ordering::SeqCst);
+    HIDE_GENERATION
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1)
+}
+
+#[cfg(target_os = "macos")]
+fn try_commit_fullscreen_hide(expected_gen: u64) -> bool {
+    HIDE_GENERATION.load(Ordering::SeqCst) == expected_gen
+        && HIDE_AFTER_FULLSCREEN.swap(false, Ordering::SeqCst)
 }
 
 #[cfg(target_os = "macos")]
@@ -244,9 +258,12 @@ fn handle_macos_window_event(window: &tauri::Window, event: &tauri::WindowEvent)
             }
             if window.is_fullscreen().unwrap_or(false) {
                 let already_waiting = HIDE_AFTER_FULLSCREEN.swap(true, Ordering::SeqCst);
-                LAST_RESIZE_MS.store(now_millis(), Ordering::SeqCst);
+                LAST_RESIZE_MS.store(monotonic_millis(), Ordering::SeqCst);
                 let _ = window.set_fullscreen(false);
                 if !already_waiting {
+                    let generation = HIDE_GENERATION
+                        .fetch_add(1, Ordering::SeqCst)
+                        .wrapping_add(1);
                     let win = window.clone();
                     tauri::async_runtime::spawn(async move {
                         let started = Instant::now();
@@ -256,30 +273,35 @@ fn handle_macos_window_event(window: &tauri::Window, event: &tauri::WindowEvent)
                         let settle_quiet_ms: u64 = 220;
                         let mut tick = tokio::time::interval(Duration::from_millis(60));
                         tick.tick().await;
-                        while HIDE_AFTER_FULLSCREEN.load(Ordering::SeqCst) {
+                        while HIDE_AFTER_FULLSCREEN.load(Ordering::SeqCst)
+                            && HIDE_GENERATION.load(Ordering::SeqCst) == generation
+                        {
                             tick.tick().await;
                             let elapsed = started.elapsed();
                             if elapsed < min_wait {
                                 continue;
                             }
-                            let quiet_ms =
-                                now_millis().saturating_sub(LAST_RESIZE_MS.load(Ordering::SeqCst));
+                            let quiet_ms = monotonic_millis()
+                                .saturating_sub(LAST_RESIZE_MS.load(Ordering::SeqCst));
                             if quiet_ms >= settle_quiet_ms || elapsed >= max_wait {
-                                if HIDE_AFTER_FULLSCREEN.swap(false, Ordering::SeqCst) {
-                                    let _ = win.hide();
-                                }
+                                let win_for_hide = win.clone();
+                                let _ = win.run_on_main_thread(move || {
+                                    if try_commit_fullscreen_hide(generation) {
+                                        let _ = win_for_hide.hide();
+                                    }
+                                });
                                 return;
                             }
                         }
                     });
                 }
             } else {
-                HIDE_AFTER_FULLSCREEN.store(false, Ordering::SeqCst);
+                let _ = cancel_pending_fullscreen_hide();
                 let _ = window.hide();
             }
         }
         tauri::WindowEvent::Resized(_) if HIDE_AFTER_FULLSCREEN.load(Ordering::SeqCst) => {
-            LAST_RESIZE_MS.store(now_millis(), Ordering::SeqCst);
+            LAST_RESIZE_MS.store(monotonic_millis(), Ordering::SeqCst);
         }
         _ => {}
     }
@@ -288,7 +310,7 @@ fn handle_macos_window_event(window: &tauri::Window, event: &tauri::WindowEvent)
 /// 重新显示并激活主窗口；若窗口已被销毁则按配置重建。返回主窗口原本是否存活。
 pub(crate) fn reveal_main_window(handle: &AppHandle) -> bool {
     #[cfg(target_os = "macos")]
-    HIDE_AFTER_FULLSCREEN.store(false, Ordering::SeqCst);
+    let _ = cancel_pending_fullscreen_hide();
     if let Some(window) = handle.get_webview_window(MAIN_WINDOW) {
         let _ = window.unminimize();
         let _ = window.show();
@@ -316,4 +338,34 @@ pub(crate) fn reveal_main_window(handle: &AppHandle) -> bool {
         Err(err) => tracing::error!("重建主窗口失败: {err}"),
     }
     false
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_hide_generation_blocks_stale_hide_after_reveal() {
+        let first = monotonic_millis();
+        let second = monotonic_millis();
+        assert!(second >= first);
+
+        HIDE_AFTER_FULLSCREEN.store(true, Ordering::SeqCst);
+        let gen1 = HIDE_GENERATION
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        // 模拟用户重新唤起主窗口：取消并推进世代号。
+        let _ = cancel_pending_fullscreen_hide();
+        // 旧异步任务到期提交必须被拒绝。
+        assert!(!try_commit_fullscreen_hide(gen1));
+
+        // 即使再次发起新一轮全屏隐藏，上一轮世代号仍不得生效。
+        HIDE_AFTER_FULLSCREEN.store(true, Ordering::SeqCst);
+        let gen2 = HIDE_GENERATION
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        assert!(!try_commit_fullscreen_hide(gen1));
+        assert!(try_commit_fullscreen_hide(gen2));
+        assert!(!HIDE_AFTER_FULLSCREEN.load(Ordering::SeqCst));
+    }
 }

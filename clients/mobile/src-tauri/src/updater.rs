@@ -9,9 +9,9 @@ use std::path::PathBuf;
 use mesh_connector::BRIDGE_EVENT_NAME;
 use mesh_protocol::{ErrorCode, ErrorPayload};
 use mesh_updater::{
-    EMBEDDED_PUBKEY, SetUpdateConfigInput, UpdateStateDto, UpdaterConfigDto, UpdaterCore,
-    VerifiedAndroidRelease, apply_config_in_dir, check_android_update, cleanup_stale_apks,
-    download_verified_apk, github_repo, load_config_in_dir, read_config_dto,
+    EMBEDDED_PUBKEY, SetUpdateConfigInput, UPDATES_CACHE_DIR, UpdateStateDto, UpdaterConfigDto,
+    UpdaterCore, VerifiedAndroidRelease, apply_config_in_dir, check_android_update,
+    cleanup_stale_apks, download_verified_apk, github_repo, load_config_in_dir, read_config_dto,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -28,7 +28,7 @@ fn apk_cache_dir(app: &AppHandle) -> Option<PathBuf> {
     app.path()
         .app_cache_dir()
         .ok()
-        .map(|dir| dir.join("updates"))
+        .map(|dir| dir.join(UPDATES_CACHE_DIR))
 }
 
 /// 启动时异步清理过期的 `.part` 与旧版 APK 缓存。

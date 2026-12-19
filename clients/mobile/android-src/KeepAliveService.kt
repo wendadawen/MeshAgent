@@ -43,9 +43,13 @@ class KeepAliveService : Service() {
         private const val DEFAULT_TEXT = "已保持后台连接"
         private const val NETWORK_DEBOUNCE_MS = 350L
         private const val NET_WAKE_SOCK_NAME = "net-wake.sock"
+        private const val NET_WAKE_TIMEOUT_MS = 1_500
+        private const val NET_WAKE_MISSING_RETRY_MS = 500L
 
         private val mainHandler = Handler(Looper.getMainLooper())
-        private val networkWakeExecutor = Executors.newSingleThreadExecutor()
+        private val networkWakeExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "mesh-net-wake").apply { isDaemon = true }
+        }
         @Volatile private var stateGeneration = 0L
         @Volatile private var desiredRunning = false
         @Volatile private var running = false
@@ -81,16 +85,23 @@ class KeepAliveService : Service() {
             mainHandler.postDelayed(pendingNetworkResume, NETWORK_DEBOUNCE_MS)
         }
 
-        private fun signalNativeNetworkWake() {
+        private fun signalNativeNetworkWake(retryIfMissing: Boolean = true) {
             val ctx = appContext ?: return
             networkWakeExecutor.execute {
                 val sockFile = File(ctx.cacheDir, NET_WAKE_SOCK_NAME)
                 if (!sockFile.exists()) {
                     Log.w(TAG, "原生切网唤醒套接字不存在: ${sockFile.absolutePath}")
+                    if (retryIfMissing) {
+                        mainHandler.postDelayed(
+                            { signalNativeNetworkWake(retryIfMissing = false) },
+                            NET_WAKE_MISSING_RETRY_MS,
+                        )
+                    }
                     return@execute
                 }
                 try {
                     LocalSocket(LocalSocket.SOCKET_STREAM).use { sock ->
+                        sock.soTimeout = NET_WAKE_TIMEOUT_MS
                         sock.connect(
                             LocalSocketAddress(
                                 sockFile.absolutePath,
@@ -382,6 +393,8 @@ internal object DefaultNetworkMonitor {
                 callback = cb
             } catch (_: Exception) {
                 callback = null
+                lastNetworkHandle = null
+                lastTransportMask = 0
             }
         }
     }

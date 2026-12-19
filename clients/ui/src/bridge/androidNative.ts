@@ -1,49 +1,171 @@
-// Android 原生 WebView 桥接适配：仅由 `bridge/tauri.ts` 内部使用，界面层与状态层严禁直接感知。
+// Android 原生 WebMessage 单通道桥接适配：仅由 `bridge/tauri.ts` 内部使用，界面层与状态层严禁直接感知。
+// 底层经 `WebViewCompat.addWebMessageListener("MeshAndroidBridge", allowedOrigins)` 严格锁定主帧与可信 origin，
+// 彻底隔绝 `<iframe sandbox="allow-scripts">` 预览页的跨源访问。
 
 import type { HubConnectionState, SaveFileInput } from "./interface";
 
-interface AndroidNativeInstaller {
-  installLocalApk(filePath: string): string;
+export interface AndroidWebMessageEvent {
+  data: unknown;
 }
 
-interface AndroidNativeHost {
-  requestCameraPermission(): void;
-  startKeepAlive?(title: string, text: string): void;
-  stopKeepAlive?(): void;
-  openExternal?(url: string): boolean;
-  deviceModel?(): string;
-  isIgnoringBatteryOptimizations?(): boolean;
-  requestIgnoreBatteryOptimizations?(): boolean;
-  copyText?(text: string): boolean;
-  beginSaveFile?(fileName: string, mimeType: string): string;
-  writeSaveFileChunk?(token: string, base64Chunk: string): string;
-  finishSaveFile?(token: string): string;
-  abortSaveFile?(token: string): void;
+export interface AndroidWebMessageBridge {
+  postMessage(message: string): void;
+  addEventListener?: (type: "message", listener: (event: AndroidWebMessageEvent) => void) => void;
+  removeEventListener?: (
+    type: "message",
+    listener: (event: AndroidWebMessageEvent) => void,
+  ) => void;
+  onmessage?: ((event: AndroidWebMessageEvent) => void) | null;
 }
 
 interface AndroidBridgeWindow extends Window {
-  MeshAndroidUpdater?: AndroidNativeInstaller;
-  MeshAndroidHost?: AndroidNativeHost;
+  MeshAndroidBridge?: AndroidWebMessageBridge;
   __meshCameraPermissionResult?: (granted: boolean) => void;
   __meshHandleBack?: () => boolean;
 }
+
+interface PendingBridgeRequest {
+  resolve: (value: unknown) => void;
+  reject: (reason: unknown) => void;
+  timer: number;
+}
+
+const DEFAULT_BRIDGE_TIMEOUT_MS = 15_000;
+const HEAVY_BRIDGE_TIMEOUT_MS = 30_000;
+
+let nextRequestId = 0;
+let attachedBridge: AndroidWebMessageBridge | null = null;
+const pendingRequests = new Map<number, PendingBridgeRequest>();
 
 function win(): AndroidBridgeWindow {
   return window as AndroidBridgeWindow;
 }
 
+function hasAndroidBridge(): boolean {
+  return typeof win().MeshAndroidBridge?.postMessage === "function";
+}
+
+function rejectAllPending(detail: string): void {
+  for (const [id, entry] of pendingRequests) {
+    window.clearTimeout(entry.timer);
+    pendingRequests.delete(id);
+    entry.reject({ code: "transport", detail });
+  }
+}
+
+function handleBridgeMessage(event: AndroidWebMessageEvent): void {
+  let parsed: unknown = event.data;
+  if (typeof parsed === "string") {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return;
+    }
+  }
+  if (!parsed || typeof parsed !== "object") return;
+  const record = parsed as Record<string, unknown>;
+  const id = record.id;
+  if (typeof id !== "number" || !Number.isFinite(id) || id <= 0) return;
+  const entry = pendingRequests.get(id);
+  if (!entry) return;
+  window.clearTimeout(entry.timer);
+  pendingRequests.delete(id);
+  if (record.ok === true) {
+    entry.resolve(record.value);
+    return;
+  }
+  const detail =
+    typeof record.error === "string" && record.error.trim()
+      ? record.error.trim()
+      : "Android 原生桥接调用失败";
+  entry.reject({ code: "storage", detail });
+}
+
+function detachCurrentBridge(): void {
+  if (!attachedBridge) return;
+  if (typeof attachedBridge.removeEventListener === "function") {
+    attachedBridge.removeEventListener("message", handleBridgeMessage);
+  } else if (attachedBridge.onmessage === handleBridgeMessage) {
+    attachedBridge.onmessage = null;
+  }
+  attachedBridge = null;
+  rejectAllPending("Android 原生桥接已断开");
+}
+
+function ensureAttachedBridge(): AndroidWebMessageBridge | null {
+  const bridge = win().MeshAndroidBridge;
+  if (!bridge || typeof bridge.postMessage !== "function") {
+    detachCurrentBridge();
+    return null;
+  }
+  if (attachedBridge !== bridge) {
+    detachCurrentBridge();
+    if (typeof bridge.addEventListener === "function") {
+      bridge.addEventListener("message", handleBridgeMessage);
+    } else {
+      bridge.onmessage = handleBridgeMessage;
+    }
+    attachedBridge = bridge;
+  }
+  return bridge;
+}
+
+function postBridgeNotice(method: string, args: Record<string, unknown> = {}): boolean {
+  const bridge = win().MeshAndroidBridge;
+  if (!bridge || typeof bridge.postMessage !== "function") return false;
+  try {
+    bridge.postMessage(JSON.stringify({ id: 0, method, args }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function callBridge<T>(
+  method: string,
+  args: Record<string, unknown> = {},
+  timeoutMs = DEFAULT_BRIDGE_TIMEOUT_MS,
+): Promise<T> {
+  const bridge = ensureAttachedBridge();
+  if (!bridge) {
+    return Promise.reject({ code: "unsupported", detail: "当前宿主未提供 Android 原生桥接" });
+  }
+  const id = ++nextRequestId;
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      if (!pendingRequests.delete(id)) return;
+      reject({ code: "timeout", detail: `Android 原生桥接调用超时（${method}）` });
+    }, timeoutMs);
+    pendingRequests.set(id, {
+      resolve: (value) => resolve(value as T),
+      reject,
+      timer,
+    });
+    try {
+      bridge.postMessage(JSON.stringify({ id, method, args }));
+    } catch (err) {
+      window.clearTimeout(timer);
+      pendingRequests.delete(id);
+      reject({
+        code: "transport",
+        detail: err instanceof Error ? err.message : "发送原生桥接消息失败",
+      });
+    }
+  });
+}
+
 /** 当前宿主是否提供 Android 本地 APK 安装器（供 Rust 更新引擎下载验签后拉起系统安装）。 */
 export function hasAndroidApkInstaller(): boolean {
-  return typeof win().MeshAndroidUpdater?.installLocalApk === "function";
+  return hasAndroidBridge();
 }
 
 /** 调起 Android 极简原生安装器校验包名/证书并拉起系统安装；需先授权未知来源时返回提示文案，出错时抛出标准 ErrorPayload。 */
-export function installAndroidLocalApk(filePath: string): string | null {
-  const installer = win().MeshAndroidUpdater;
-  if (!installer?.installLocalApk) {
+export async function installAndroidLocalApk(filePath: string): Promise<string | null> {
+  if (!hasAndroidBridge()) {
     throw { code: "unsupported", detail: "当前宿主未提供 APK 安装能力" };
   }
-  const res = installer.installLocalApk(filePath)?.trim();
+  const raw = await callBridge<unknown>("installLocalApk", { filePath }, HEAVY_BRIDGE_TIMEOUT_MS);
+  const res = typeof raw === "string" ? raw.trim() : "";
   if (!res) return null;
   if (res.startsWith("permission:")) {
     return res.slice("permission:".length).trim() || "请在系统设置中允许安装应用";
@@ -60,8 +182,7 @@ export interface AndroidKeepAliveTracker {
 
 /** 当前宿主是否提供 Android 前台保活控制能力。 */
 export function hasAndroidKeepAlive(): boolean {
-  const host = win().MeshAndroidHost;
-  return Boolean(host?.startKeepAlive && host?.stopKeepAlive);
+  return hasAndroidBridge();
 }
 
 /** 根据连接状态事件与主动断连/移除同步 Android 前台保活服务；取消对空表和 lastNotice 的停服短路抑制，避免 Activity 重建后留下僵尸前台服务。 */
@@ -69,12 +190,11 @@ export function createAndroidKeepAliveTracker(): AndroidKeepAliveTracker {
   const connectedHubs = new Map<string, string>();
   let lastNotice: string | null = null;
   const sync = (forceStop = false) => {
-    const host = win().MeshAndroidHost;
-    if (!host?.startKeepAlive || !host.stopKeepAlive) return;
+    if (!hasAndroidBridge()) return;
     if (connectedHubs.size === 0) {
       if (forceStop || lastNotice !== null) {
         lastNotice = null;
-        host.stopKeepAlive();
+        postBridgeNotice("stopKeepAlive");
       }
       return;
     }
@@ -83,7 +203,7 @@ export function createAndroidKeepAliveTracker(): AndroidKeepAliveTracker {
       names.length === 1 ? `已连接 ${names[0]}` : `已连接 ${names[0]} 等 ${names.length} 台 Hub`;
     if (text === lastNotice) return;
     lastNotice = text;
-    host.startKeepAlive("MeshAgent", text);
+    postBridgeNotice("startKeepAlive", { title: "MeshAgent", text });
   };
   const onState = (hubId: string, connection: HubConnectionState) => {
     if (connection.state === "connected") {
@@ -115,10 +235,16 @@ export function createAndroidKeepAliveTracker(): AndroidKeepAliveTracker {
   };
 }
 
-/** 读取 Android 设备型号作为配对默认 Link 名称，非 Android 宿主返回 null。 */
-export function getAndroidDeviceModel(): string | null {
-  const raw = win().MeshAndroidHost?.deviceModel?.()?.trim();
-  return raw ? raw : null;
+/** 异步读取 Android 设备型号作为配对默认 Link 名称，非 Android 宿主或查询失败返回 null。 */
+export async function getAndroidDeviceModel(): Promise<string | null> {
+  if (!hasAndroidBridge()) return null;
+  try {
+    const raw = await callBridge<unknown>("deviceModel");
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    return trimmed ? trimmed : null;
+  } catch {
+    return null;
+  }
 }
 
 /** 对接 Android 原生返回手势/按键回调，将全局窗口桥接严格收口在 bridge 层内。 */
@@ -131,61 +257,66 @@ export function registerAndroidBackHandler(handler: () => boolean): () => void {
 }
 
 /** 通过 Android 原生 Intent 打开外部 HTTP(S) 链接；非 Android 宿主返回 false。 */
-export function openAndroidExternal(url: string): boolean {
-  const host = win().MeshAndroidHost;
-  return host?.openExternal ? host.openExternal(url) : false;
+export async function openAndroidExternal(url: string): Promise<boolean> {
+  if (!hasAndroidBridge()) return false;
+  try {
+    return Boolean(await callBridge<unknown>("openExternal", { url }));
+  } catch {
+    return false;
+  }
 }
 
 /** 查询 Android 宿主是否支持电池优化检测与引导。 */
 export function hasAndroidBatteryOptControl(): boolean {
-  const host = win().MeshAndroidHost;
-  return Boolean(host?.isIgnoringBatteryOptimizations && host?.requestIgnoreBatteryOptimizations);
+  return hasAndroidBridge();
 }
 
 /** 查询当前应用是否已豁免 Android 电池优化；非 Android 宿主默认返回 true。 */
-export function isAndroidIgnoringBatteryOptimizations(): boolean {
-  const host = win().MeshAndroidHost;
-  return host?.isIgnoringBatteryOptimizations
-    ? Boolean(host.isIgnoringBatteryOptimizations())
-    : true;
+export async function isAndroidIgnoringBatteryOptimizations(): Promise<boolean> {
+  if (!hasAndroidBridge()) return true;
+  try {
+    return Boolean(await callBridge<unknown>("isIgnoringBatteryOptimizations"));
+  } catch {
+    return true;
+  }
 }
 
 /** 跳转 Android 系统电池优化设置页引导放行后台运行。 */
 export function requestAndroidIgnoreBatteryOptimizations(): void {
-  win().MeshAndroidHost?.requestIgnoreBatteryOptimizations?.();
+  postBridgeNotice("requestIgnoreBatteryOptimizations");
 }
 
 /** 当前宿主是否提供 Android 原生剪贴板写入桥接。 */
 export function hasAndroidClipboard(): boolean {
-  return typeof win().MeshAndroidHost?.copyText === "function";
+  return hasAndroidBridge();
 }
 
 /** 通过 Android 原生 ClipboardManager 写入文本（不受 WebView 手势超时或非 HTTPS 限制）。 */
-export function copyAndroidText(text: string): boolean {
-  const host = win().MeshAndroidHost;
-  return host?.copyText ? Boolean(host.copyText(text)) : false;
+export async function copyAndroidText(text: string): Promise<boolean> {
+  if (!hasAndroidBridge()) return false;
+  try {
+    return Boolean(await callBridge<unknown>("copyText", { text }));
+  } catch {
+    return false;
+  }
 }
 
 /** 当前宿主是否提供 Android 原生下载目录写入桥接。 */
 export function hasAndroidFileSaver(): boolean {
-  const host = win().MeshAndroidHost;
-  return Boolean(
-    host?.beginSaveFile && host?.writeSaveFileChunk && host?.finishSaveFile && host?.abortSaveFile,
-  );
+  return hasAndroidBridge();
 }
 
 /** 分片将 Base64 文件流式写入 Android 系统「下载」（MediaStore.Downloads），规避 WebView 忽略 blob `<a download>` 的限制。 */
 export async function saveAndroidFile(input: SaveFileInput): Promise<string> {
-  const host = win().MeshAndroidHost;
-  if (
-    !host?.beginSaveFile ||
-    !host?.writeSaveFileChunk ||
-    !host?.finishSaveFile ||
-    !host?.abortSaveFile
-  ) {
+  if (!hasAndroidBridge()) {
     throw { code: "unsupported", detail: "当前宿主未提供原生文件保存能力" };
   }
-  const started = host.beginSaveFile(input.fileName, input.mimeType) ?? "";
+  const startedRaw = await callBridge<unknown>(
+    "beginSaveFile",
+    { fileName: input.fileName, mimeType: input.mimeType },
+    HEAVY_BRIDGE_TIMEOUT_MS,
+  );
+  const started = typeof startedRaw === "string" ? startedRaw : "";
   if (!started.startsWith("ok:")) {
     const detail = started.startsWith("err:") ? started.slice(4) : started || "创建下载文件失败";
     throw { code: "storage", detail };
@@ -193,31 +324,32 @@ export async function saveAndroidFile(input: SaveFileInput): Promise<string> {
   const token = started.slice(3);
   try {
     for await (const chunk of input.chunks) {
-      const err = host.writeSaveFileChunk(token, chunk)?.trim();
+      const writeRaw = await callBridge<unknown>(
+        "writeSaveFileChunk",
+        { token, base64Chunk: chunk },
+        HEAVY_BRIDGE_TIMEOUT_MS,
+      );
+      const err = typeof writeRaw === "string" ? writeRaw.trim() : "";
       if (err) {
         throw { code: "storage", detail: err };
       }
     }
-    const done = host.finishSaveFile(token) ?? "";
+    const doneRaw = await callBridge<unknown>("finishSaveFile", { token }, HEAVY_BRIDGE_TIMEOUT_MS);
+    const done = typeof doneRaw === "string" ? doneRaw : "";
     if (!done.startsWith("ok:")) {
       const detail = done.startsWith("err:") ? done.slice(4) : done || "保存文件失败";
       throw { code: "storage", detail };
     }
     return done.slice(3) || input.fileName;
   } catch (err) {
-    try {
-      host.abortSaveFile(token);
-    } catch {
-      // 忽略清理异常，保留原始保存错误
-    }
+    postBridgeNotice("abortSaveFile", { token });
     throw err;
   }
 }
 
 /** 通过 Android 原生桥申请相机动态权限，非 Android 宿主直接返回 true；超时按拒绝处理并清理回调。 */
 export function requestAndroidCamera(): Promise<boolean> {
-  const host = win().MeshAndroidHost;
-  if (!host) return Promise.resolve(true);
+  if (!hasAndroidBridge()) return Promise.resolve(true);
   return new Promise((resolve) => {
     let settled = false;
     const finish = (granted: boolean) => {
@@ -229,8 +361,10 @@ export function requestAndroidCamera(): Promise<boolean> {
       }
       resolve(granted);
     };
-    const timer = window.setTimeout(() => finish(false), 30_000);
+    const timer = window.setTimeout(() => finish(false), HEAVY_BRIDGE_TIMEOUT_MS);
     win().__meshCameraPermissionResult = finish;
-    host.requestCameraPermission();
+    if (!postBridgeNotice("requestCameraPermission")) {
+      finish(false);
+    }
   });
 }

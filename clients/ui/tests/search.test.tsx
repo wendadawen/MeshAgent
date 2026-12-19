@@ -305,28 +305,43 @@ describe("搜索与筛选能力", () => {
 
   it("Android 原生分片保存桥与 downloadFile 能将文件写入系统下载并弹成功提示", async () => {
     const chunks: string[] = [];
-    const finishSpy = vi.fn(() => "ok:report.md");
+    const finishSpy = vi.fn((_token: string) => "ok:report.md");
     const abortSpy = vi.fn();
+    const listeners = new Set<(event: { data: unknown }) => void>();
     const w = window as unknown as {
-      MeshAndroidHost?: {
-        requestCameraPermission: () => void;
-        beginSaveFile: (name: string, mime: string) => string;
-        writeSaveFileChunk: (token: string, chunk: string) => string;
-        finishSaveFile: (token: string) => string;
-        abortSaveFile: (token: string) => void;
+      MeshAndroidBridge?: {
+        postMessage: (raw: string) => void;
+        addEventListener: (type: "message", fn: (event: { data: unknown }) => void) => void;
+        removeEventListener: (type: "message", fn: (event: { data: unknown }) => void) => void;
       };
     };
-    w.MeshAndroidHost = {
-      requestCameraPermission: () => {},
-      beginSaveFile: () => "ok:tok-1",
-      writeSaveFileChunk: (_tok, chunk) => {
-        // 每片长度必须为 4 的倍数，保证原生 Base64.decode 不会截断出错
-        expect(chunk.length % 4).toBe(0);
-        chunks.push(chunk);
-        return "";
+    const reply = (id: number, value: unknown) => {
+      const payload = JSON.stringify({ id, ok: true, value });
+      for (const fn of listeners) fn({ data: payload });
+    };
+    w.MeshAndroidBridge = {
+      addEventListener: (_type, fn) => listeners.add(fn),
+      removeEventListener: (_type, fn) => listeners.delete(fn),
+      postMessage: (raw: string) => {
+        const msg = JSON.parse(raw) as {
+          id: number;
+          method: string;
+          args: Record<string, string>;
+        };
+        if (msg.method === "beginSaveFile") {
+          reply(msg.id, "ok:tok-1");
+        } else if (msg.method === "writeSaveFileChunk") {
+          const chunk = msg.args.base64Chunk ?? "";
+          // 每片长度必须为 4 的倍数，保证原生 Base64.decode 不会截断出错
+          expect(chunk.length % 4).toBe(0);
+          chunks.push(chunk);
+          reply(msg.id, "");
+        } else if (msg.method === "finishSaveFile") {
+          reply(msg.id, finishSpy(msg.args.token ?? ""));
+        } else if (msg.method === "abortSaveFile") {
+          abortSpy(msg.args.token);
+        }
       },
-      finishSaveFile: finishSpy,
-      abortSaveFile: abortSpy,
     };
     try {
       // 超过 512KB 分片阈值以验证多分片写入
@@ -345,7 +360,7 @@ describe("搜索与筛选能力", () => {
       expect(finishSpy).toHaveBeenCalledWith("tok-1");
       expect(abortSpy).not.toHaveBeenCalled();
     } finally {
-      delete w.MeshAndroidHost;
+      delete w.MeshAndroidBridge;
     }
 
     // 验证 bridge.saveFile 接通 downloadFile 后会弹出保存成功提示

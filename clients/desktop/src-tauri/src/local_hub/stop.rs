@@ -46,32 +46,138 @@ pub(super) fn terminate_pid_gracefully(pid: u32, expected_canon: &Path, timeout:
         return;
     }
     #[cfg(unix)]
+    terminate_pid_with(
+        PidTerminateOps {
+            matches: || process_matches_canonical(pid, expected_canon),
+            send_graceful: || send_unix_signal(pid, "-TERM"),
+            wait_exit: || wait_pid_exit(pid, timeout),
+            is_alive: || is_pid_alive(pid),
+            send_force: || {
+                let _ = send_unix_signal(pid, "-KILL");
+                let _ = wait_pid_exit(pid, KILL_EXIT_WAIT);
+            },
+        },
+        false,
+    );
+    #[cfg(windows)]
+    terminate_pid_with(
+        PidTerminateOps {
+            matches: || process_matches_canonical(pid, expected_canon),
+            send_graceful: || send_windows_taskkill(pid, false),
+            wait_exit: || wait_pid_exit(pid, timeout),
+            is_alive: || is_pid_alive(pid),
+            send_force: || {
+                let _ = send_windows_taskkill(pid, true);
+                let _ = wait_pid_exit(pid, KILL_EXIT_WAIT);
+            },
+        },
+        true,
+    );
+}
+
+struct PidTerminateOps<M, G, W, A, F> {
+    matches: M,
+    send_graceful: G,
+    wait_exit: W,
+    is_alive: A,
+    send_force: F,
+}
+
+fn terminate_pid_with<M, G, W, A, F>(
+    mut ops: PidTerminateOps<M, G, W, A, F>,
+    escalate_on_graceful_fail: bool,
+) where
+    M: FnMut() -> bool,
+    G: FnMut() -> bool,
+    W: FnMut() -> bool,
+    A: FnMut() -> bool,
+    F: FnMut(),
+{
+    // 首次发优雅停机信号前必须重验可执行文件路径，防止等待安装期间 PID 已被复用到无关进程。
+    if !(ops.matches)() {
+        return;
+    }
+    let graceful_sent = (ops.send_graceful)();
+    if graceful_sent {
+        if (ops.wait_exit)() {
+            return;
+        }
+    } else if !escalate_on_graceful_fail {
+        return;
+    }
+    if !(ops.is_alive)() {
+        return;
+    }
+    // 超时升级强杀前再次核验可执行文件路径，防止等待期间 PID 已被系统复用到无关进程。
+    if (ops.matches)() {
+        (ops.send_force)();
+    }
+}
+
+/// 核验指定存活 PID 是否确为本机 `mesh-server`（支持显式二进制路径比对或按文件名校验）。
+pub(super) fn process_matches_server(
+    pid: u32,
+    expected_bin: Option<&Path>,
+    expected_name: &str,
+) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    let expected_canon = expected_bin.and_then(|bin| std::fs::canonicalize(bin).ok());
+    let observed_paths = process_executable_candidates(pid);
+    if let Some(ref canon) = expected_canon {
+        return observed_paths
+            .iter()
+            .any(|path| paths_match_canonical(path, canon));
+    }
+    observed_paths
+        .iter()
+        .any(|path| observed_matches_file_name(path, expected_name))
+}
+
+fn process_executable_candidates(pid: u32) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "macos")]
     {
-        if !send_unix_signal(pid, "-TERM") {
-            return;
+        if let Some(path) = macos_lsof_executable(pid) {
+            out.push(path);
         }
-        if wait_pid_exit(pid, timeout) {
-            return;
+        if let Some(path) = macos_ps_comm(pid) {
+            out.push(path);
         }
-        // 超时升级 SIGKILL 前再次核验可执行文件路径，防止等待期间 PID 已被系统复用到无关进程。
-        if process_matches_canonical(pid, expected_canon) {
-            let _ = send_unix_signal(pid, "-KILL");
-            let _ = wait_pid_exit(pid, KILL_EXIT_WAIT);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(path) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+            out.push(path);
         }
     }
     #[cfg(windows)]
     {
-        if send_windows_taskkill(pid, false) && wait_pid_exit(pid, timeout) {
-            return;
+        if let Some(path) = windows_process_executable(pid) {
+            out.push(path);
         }
-        if !is_pid_alive(pid) {
-            return;
-        }
-        // 超时升级强杀前再次核验可执行文件路径，防止等待期间 PID 已被系统复用到无关进程。
-        if process_matches_canonical(pid, expected_canon) {
-            let _ = send_windows_taskkill(pid, true);
-            let _ = wait_pid_exit(pid, KILL_EXIT_WAIT);
-        }
+    }
+    out
+}
+
+fn observed_matches_file_name(observed: &Path, expected_name: &str) -> bool {
+    let cleaned = if cfg!(all(unix, not(target_os = "macos"))) {
+        observed
+            .to_str()
+            .and_then(|s| s.strip_suffix(" (deleted)"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| observed.to_path_buf())
+    } else {
+        observed.to_path_buf()
+    };
+    let Some(name) = cleaned.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case(expected_name)
+    } else {
+        name == expected_name
     }
 }
 
@@ -80,34 +186,9 @@ pub(super) fn process_matches_canonical(pid: u32, expected_canon: &Path) -> bool
     if pid <= 1 || pid == std::process::id() {
         return false;
     }
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(path) = macos_lsof_executable(pid)
-            && paths_match_canonical(&path, expected_canon)
-        {
-            return true;
-        }
-        if let Some(path) = macos_ps_comm(pid)
-            && paths_match_canonical(&path, expected_canon)
-        {
-            return true;
-        }
-        false
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let Ok(path) = std::fs::read_link(format!("/proc/{pid}/exe")) else {
-            return false;
-        };
-        paths_match_canonical(&path, expected_canon)
-    }
-    #[cfg(windows)]
-    {
-        let Some(path) = windows_process_executable(pid) else {
-            return false;
-        };
-        paths_match_canonical(&path, expected_canon)
-    }
+    process_executable_candidates(pid)
+        .iter()
+        .any(|path| paths_match_canonical(path, expected_canon))
 }
 
 fn wait_child_exit(child: &mut Child, timeout: Duration) -> bool {
@@ -390,8 +471,39 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        equal_paths, parse_lsof_txt_path, parse_tasklist_pid_alive, paths_match_executable_inner,
+        PidTerminateOps, equal_paths, parse_lsof_txt_path, parse_tasklist_pid_alive,
+        paths_match_executable_inner, terminate_pid_with,
     };
+
+    #[test]
+    fn terminate_pid_skips_initial_and_force_signals_when_executable_mismatch() {
+        let run = |first: bool, second: bool, escalate: bool| -> (usize, usize) {
+            let (mut checks, mut graceful, mut force) = (0, 0, 0);
+            terminate_pid_with(
+                PidTerminateOps {
+                    matches: || {
+                        checks += 1;
+                        if checks == 1 { first } else { second }
+                    },
+                    send_graceful: || {
+                        graceful += 1;
+                        true
+                    },
+                    wait_exit: || false,
+                    is_alive: || true,
+                    send_force: || force += 1,
+                },
+                escalate,
+            );
+            (graceful, force)
+        };
+        // 首次核验即不匹配（PID 已复用）：不发初始信号也不升级强杀。
+        assert_eq!(run(false, false, true), (0, 0));
+        // 首次匹配发优雅信号，超时后重验不匹配：不升级强杀。
+        assert_eq!(run(true, false, false), (1, 0));
+        // 两次核验均匹配且超时仍存活：升级强杀。
+        assert_eq!(run(true, true, false), (1, 1));
+    }
 
     #[test]
     fn parses_tasklist_csv_pid_liveness_across_locales() {

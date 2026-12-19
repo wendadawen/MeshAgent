@@ -21,6 +21,7 @@ mesh-protocol = { path = "../../../crates/protocol" }   # 通信协议
 mesh-updater = { path = "../../../crates/updater", default-features = false } # 共享更新路由与配置引擎
 serde.workspace = true                                  # 序列化支持
 serde_json.workspace = true                             # JSON 读写
+sha2.workspace = true                                   # 预下载更新包 SHA-256 完整性校验
 tauri = { version = "2", features = [] }                # 桌面窗口框架
 tauri-plugin-updater = "2"                              # 应用内自动更新与签名校验
 tempfile.workspace = true                               # 下载暂存与无覆盖发布

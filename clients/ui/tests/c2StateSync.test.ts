@@ -408,7 +408,13 @@ it("监听就绪前的连接已被取消，不得迟发旧 connect", async () =>
 });
 it("多 Hub 保活对账等待慢连接期间不能复活已断开的快照", async () => {
   const host = { startKeepAlive: vi.fn(), stopKeepAlive: vi.fn() };
-  vi.stubGlobal("MeshAndroidHost", host);
+  vi.stubGlobal("MeshAndroidBridge", {
+    postMessage(raw: string) {
+      const msg = JSON.parse(raw) as { method: string; args?: { title?: string; text?: string } };
+      if (msg.method === "startKeepAlive") host.startKeepAlive(msg.args?.title, msg.args?.text);
+      else if (msg.method === "stopKeepAlive") host.stopKeepAlive();
+    },
+  });
   const slow = gate<HubConnectionState>();
   const queried = gate<void>();
   let emit!: (event: { payload: BridgeEvent }) => void;

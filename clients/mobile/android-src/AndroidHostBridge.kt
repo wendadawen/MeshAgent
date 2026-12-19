@@ -18,7 +18,6 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Base64
 import android.util.Log
-import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
 import android.webkit.WebView
 import androidx.core.app.ActivityCompat
@@ -34,8 +33,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Android 宿主权限桥接：向 WebView 暴露相机与通知动态权限申请。
- * 挂载为 `window.MeshAndroidHost`，仅由前端 `bridge/tauri.ts` 调用。
+ * Android 宿主原生能力桥接：仅由 `AndroidBridgeDispatcher` 经源锁定 `WebViewCompat.addWebMessageListener`
+ * 通道调用，严禁经 `addJavascriptInterface` 暴露给任意 iframe。
  */
 class AndroidHostBridge(
     private val activity: Activity,
@@ -47,8 +46,12 @@ class AndroidHostBridge(
         private const val REQ_NOTIFICATIONS = 4102
         private const val MAX_SAVE_CHUNK_CHARS = 512 * 1024
         private const val MAX_PENDING_SAVES = 8
+        private const val MAX_NAME_BYTES = 240
+        private const val MAX_EXT_BYTES = 32
         private const val COPY_TIMEOUT_MS = 500L
-        private val saveCleanup = Executors.newSingleThreadExecutor()
+        private val saveCleanup = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "mesh-save-cleanup").apply { isDaemon = true }
+        }
         private val SAFE_MIME_REGEX = Regex("^[a-z0-9.+-]+/[a-z0-9.+-]+$")
     }
 
@@ -94,7 +97,6 @@ class AndroidHostBridge(
         }
     }
 
-    @JavascriptInterface
     fun requestCameraPermission() {
         val granted = ContextCompat.checkSelfPermission(
             activity,
@@ -115,7 +117,6 @@ class AndroidHostBridge(
         }
     }
 
-    @JavascriptInterface
     fun startKeepAlive(title: String?, text: String?) {
         val cleanText = text?.trim().orEmpty()
         if (cleanText.isEmpty()) {
@@ -129,18 +130,15 @@ class AndroidHostBridge(
         )
     }
 
-    @JavascriptInterface
     fun stopKeepAlive() {
         KeepAliveService.stop(activity)
     }
 
-    @JavascriptInterface
     fun deviceModel(): String {
         val model = Build.MODEL?.trim().orEmpty()
         return model.take(32)
     }
 
-    @JavascriptInterface
     fun isIgnoringBatteryOptimizations(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
         val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
@@ -148,7 +146,6 @@ class AndroidHostBridge(
     }
 
     @SuppressLint("BatteryLife")
-    @JavascriptInterface
     fun requestIgnoreBatteryOptimizations(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
         if (activity.isFinishing || activity.isDestroyed) return false
@@ -175,7 +172,6 @@ class AndroidHostBridge(
         }
     }
 
-    @JavascriptInterface
     fun openExternal(url: String?): Boolean {
         val clean = url?.trim().orEmpty()
         val lower = clean.lowercase(Locale.ROOT)
@@ -183,11 +179,13 @@ class AndroidHostBridge(
         if (clean.any { it.isISOControl() }) return false
         val parsed = Uri.parse(clean)
         val scheme = parsed.scheme?.lowercase(Locale.ROOT)
+        val host = parsed.host
         if (scheme != "https" && scheme != "http") return false
         if (parsed.userInfo != null
             || !parsed.encodedUserInfo.isNullOrEmpty()
             || parsed.authority?.contains('@') == true
-            || parsed.host.isNullOrBlank()
+            || host.isNullOrBlank()
+            || host.any { it.isWhitespace() }
         ) {
             return false
         }
@@ -204,7 +202,6 @@ class AndroidHostBridge(
         }
     }
 
-    @JavascriptInterface
     fun copyText(text: String?): Boolean {
         val value = text ?: return false
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -261,7 +258,6 @@ class AndroidHostBridge(
         }
     }
 
-    @JavascriptInterface
     fun beginSaveFile(rawName: String?, rawMime: String?): String {
         val epoch = synchronized(savesLock) {
             if (destroyed) return "err:页面已关闭"
@@ -334,7 +330,6 @@ class AndroidHostBridge(
         }
     }
 
-    @JavascriptInterface
     fun writeSaveFileChunk(token: String?, base64Chunk: String?): String {
         val key = token?.trim().orEmpty()
         val entry = synchronized(savesLock) { pendingSaves[key] } ?: return "下载会话不存在或已结束"
@@ -366,7 +361,6 @@ class AndroidHostBridge(
         return ""
     }
 
-    @JavascriptInterface
     fun finishSaveFile(token: String?): String {
         val key = token?.trim().orEmpty()
         val entry = synchronized(savesLock) { pendingSaves.remove(key) }
@@ -419,7 +413,6 @@ class AndroidHostBridge(
         }
     }
 
-    @JavascriptInterface
     fun abortSaveFile(token: String?) {
         val key = token?.trim().orEmpty()
         val entry = synchronized(savesLock) { pendingSaves.remove(key) } ?: return
@@ -427,7 +420,6 @@ class AndroidHostBridge(
     }
 
     /** 取消并清理全部未完成下载（递增世代号防在途创建竞态，用于 WebView 刷新、重建或销毁）。 */
-    @JavascriptInterface
     fun abortAllSaveFiles() {
         val drained = synchronized(savesLock) {
             savesGeneration += 1
@@ -478,11 +470,34 @@ class AndroidHostBridge(
         }
     }
 
-    private fun takeCodePoints(text: String, maxCodePoints: Int): String {
-        if (maxCodePoints <= 0 || text.isEmpty()) return ""
-        val count = text.codePointCount(0, text.length)
-        if (count <= maxCodePoints) return text
-        return text.substring(0, text.offsetByCodePoints(0, maxCodePoints))
+    private fun utf8ByteLen(codePoint: Int): Int = when {
+        codePoint <= 0x7F -> 1
+        codePoint <= 0x7FF -> 2
+        codePoint <= 0xFFFF -> 3
+        else -> 4
+    }
+
+    /** 按 UTF-8 字节上限截断并严格对齐码点边界（不拆代理对，与桌面端 `file_saves.rs` 一致）。 */
+    private fun truncateUtf8(text: String, maxBytes: Int): String {
+        if (maxBytes <= 0 || text.isEmpty()) return ""
+        var bytes = 0
+        var offset = 0
+        while (offset < text.length) {
+            val cp = text.codePointAt(offset)
+            val cpBytes = utf8ByteLen(cp)
+            if (bytes + cpBytes > maxBytes) break
+            bytes += cpBytes
+            offset += Character.charCount(cp)
+        }
+        return text.substring(0, offset)
+    }
+
+    private fun isWindowsReservedDevice(stem: String): Boolean {
+        val upper = stem.trimEnd(' ').uppercase(Locale.ROOT)
+        if (upper in setOf("CON", "PRN", "AUX", "NUL")) return true
+        return upper.length == 4
+            && (upper.startsWith("COM") || upper.startsWith("LPT"))
+            && upper[3] in '1'..'9'
     }
 
     private fun sanitizeFileName(raw: String?): String {
@@ -498,15 +513,20 @@ class AndroidHostBridge(
             }
         }.trim { it == '.' || it.isWhitespace() }
         if (cleaned.isEmpty()) return "download"
-        if (cleaned.codePointCount(0, cleaned.length) <= 120) return cleaned
-        val dot = cleaned.lastIndexOf('.')
-        if (dot in 1 until cleaned.length - 1) {
-            val ext = takeCodePoints(cleaned.substring(dot), 16)
-            val extCp = ext.codePointCount(0, ext.length)
-            val stem = takeCodePoints(cleaned.substring(0, dot), (120 - extCp).coerceAtLeast(1))
-            return "$stem$ext"
+        val firstPart = cleaned.substringBefore('.')
+        val safe = if (isWindowsReservedDevice(firstPart)) "_$cleaned" else cleaned
+        if (safe.toByteArray(Charsets.UTF_8).size <= MAX_NAME_BYTES) return safe
+        val dot = safe.lastIndexOf('.')
+        if (dot in 1 until safe.length - 1) {
+            val ext = truncateUtf8(safe.substring(dot), MAX_EXT_BYTES)
+            val extBytes = ext.toByteArray(Charsets.UTF_8).size
+            val stem = truncateUtf8(safe.substring(0, dot), (MAX_NAME_BYTES - extBytes).coerceAtLeast(1))
+            val combined = "$stem$ext".trim { it == '.' || it.isWhitespace() }
+            return combined.ifEmpty { "download" }
         }
-        return takeCodePoints(cleaned, 120)
+        return truncateUtf8(safe, MAX_NAME_BYTES)
+            .trimEnd { it == '.' || it.isWhitespace() }
+            .ifEmpty { "download" }
     }
 
     private fun publishLocalFileNoOverwrite(part: File, dir: File, name: String): File {

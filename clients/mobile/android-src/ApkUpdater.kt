@@ -9,7 +9,6 @@ import android.os.Build
 import android.os.Looper
 import android.provider.Settings
 import android.util.Log
-import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.widget.Toast
 import androidx.core.content.FileProvider
@@ -34,6 +33,7 @@ class ApkUpdater(
 ) {
     companion object {
         private const val TAG = "MeshApkUpdater"
+        private const val UPDATES_CACHE_DIR = "updates"
     }
 
     private val prefs by lazy {
@@ -55,7 +55,6 @@ class ApkUpdater(
 
     private fun loadPendingApk(): String? = prefs.getString("pending_apk_path", null)
 
-    @JavascriptInterface
     fun installLocalApk(filePath: String?): String {
         val raw = filePath?.trim().orEmpty()
         if (raw.isEmpty()) return "安装包路径为空"
@@ -131,7 +130,7 @@ class ApkUpdater(
     }
 
     private fun resolveAllowedApk(rawPath: String): File {
-        val allowedDir = File(activity.cacheDir, "updates").canonicalFile
+        val allowedDir = File(activity.cacheDir, UPDATES_CACHE_DIR).canonicalFile
         val target = File(rawPath).canonicalFile
         val prefix = allowedDir.path + File.separator
         if (!target.path.startsWith(prefix)
@@ -228,6 +227,7 @@ class ApkUpdater(
         val completed = try {
             latch.await(5, TimeUnit.SECONDS)
         } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
             false
         }
         return if (completed) error.get() else "调起系统安装器超时"
@@ -269,6 +269,7 @@ class ApkUpdater(
         return try {
             latch.await(5, TimeUnit.SECONDS) && opened.get()
         } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
             false
         }
     }

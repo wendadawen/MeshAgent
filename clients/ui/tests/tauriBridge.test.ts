@@ -1,6 +1,7 @@
 // Tauri 通信桥冷启动监听就绪守卫（P1-E2）与主动断连/移除 Hub 同步 Android 保活（P1-E3）回归测试。
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AndroidWebMessageBridge } from "../src/bridge/androidNative";
 import type { BridgeEvent, UpdateState } from "../src/bridge/interface";
 
 const tauriMocks = vi.hoisted(() => ({
@@ -26,14 +27,24 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-interface MockAndroidHost {
-  requestCameraPermission: ReturnType<typeof vi.fn>;
-  startKeepAlive: ReturnType<typeof vi.fn>;
-  stopKeepAlive: ReturnType<typeof vi.fn>;
+interface TestAndroidWindow extends Window {
+  MeshAndroidBridge?: AndroidWebMessageBridge;
 }
 
-interface TestAndroidWindow extends Window {
-  MeshAndroidHost?: MockAndroidHost;
+function createKeepAliveMockBridge() {
+  const startKeepAlive = vi.fn();
+  const stopKeepAlive = vi.fn();
+  const bridge: AndroidWebMessageBridge = {
+    postMessage(raw: string) {
+      const msg = JSON.parse(raw) as { method: string; args?: { title?: string; text?: string } };
+      if (msg.method === "startKeepAlive") {
+        startKeepAlive(msg.args?.title, msg.args?.text);
+      } else if (msg.method === "stopKeepAlive") {
+        stopKeepAlive();
+      }
+    },
+  };
+  return { bridge, startKeepAlive, stopKeepAlive };
 }
 
 describe("tauri bridge 监听守卫与 Android 保活同步", () => {
@@ -42,11 +53,11 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
   beforeEach(() => {
     tauriMocks.invoke.mockReset();
     tauriMocks.listen.mockReset();
-    delete win.MeshAndroidHost;
+    delete win.MeshAndroidBridge;
   });
 
   afterEach(() => {
-    delete win.MeshAndroidHost;
+    delete win.MeshAndroidBridge;
     vi.restoreAllMocks();
   });
 
@@ -84,13 +95,8 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
   });
 
   it("主动 disconnect 与 removeHub 立即同步更新 Android 前台保活并在集合为空时停服", async () => {
-    const startKeepAlive = vi.fn();
-    const stopKeepAlive = vi.fn();
-    win.MeshAndroidHost = {
-      requestCameraPermission: vi.fn(),
-      startKeepAlive,
-      stopKeepAlive,
-    };
+    const { bridge: androidBridge, startKeepAlive, stopKeepAlive } = createKeepAliveMockBridge();
+    win.MeshAndroidBridge = androidBridge;
 
     let emitEvent: ((ev: { payload: BridgeEvent }) => void) | null = null;
     tauriMocks.listen.mockImplementation(
@@ -151,13 +157,8 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
   });
 
   it("初始化、getHubState 与 stream_lagged 对账时同步刷新 Android 保活并清理 Activity 重建遗留服务", async () => {
-    const startKeepAlive = vi.fn();
-    const stopKeepAlive = vi.fn();
-    win.MeshAndroidHost = {
-      requestCameraPermission: vi.fn(),
-      startKeepAlive,
-      stopKeepAlive,
-    };
+    const { bridge: androidBridge, startKeepAlive, stopKeepAlive } = createKeepAliveMockBridge();
+    win.MeshAndroidBridge = androidBridge;
 
     let emitEvent: ((ev: { payload: BridgeEvent }) => void) | null = null;
     tauriMocks.listen.mockImplementation(

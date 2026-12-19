@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use mesh_connector::notify::{NotifyEngine, run_notify_consumer};
 use mesh_connector::{
-    BRIDGE_EVENT_NAME, BridgeEventDto, ConnectionProfile, FileHubStore, HTML_PREVIEW_CSP,
-    HTML_PREVIEW_SCHEME, HtmlPreviewStore, HubClient, HubPool, run_event_forwarder,
+    BRIDGE_EVENT_NAME, BridgeEventDto, ConnectionProfile, FileHubStore, HTML_PREVIEW_SCHEME,
+    HtmlPreviewStore, HubClient, HubPool, build_http_preview_response, run_event_forwarder,
 };
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
@@ -53,6 +53,19 @@ fn register_notification_action_listener(
 
 #[cfg(unix)]
 const NET_WAKE_SOCK_NAME: &str = "net-wake.sock";
+#[cfg(unix)]
+const NET_WAKE_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// 判断 Unix `accept()` 报错是否属于不可恢复的监听描述符致命错误。
+#[cfg(unix)]
+fn is_fatal_accept_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::InvalidInput
+            | std::io::ErrorKind::Unsupported
+            | std::io::ErrorKind::BrokenPipe
+    ) || matches!(err.raw_os_error(), Some(9 | 22 | 38 | 88))
+}
 
 /// 在应用私有缓存目录建立仅本进程可访问的 Unix 域唤醒套接字：
 /// Android 后台/息屏或 Activity 销毁导致 WebView JS 冻结时，原生网络监听仍可直接唤醒 `HubPool`。
@@ -73,49 +86,57 @@ fn spawn_network_wake_listener(
     std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
     std_listener.set_nonblocking(true)?;
     Ok(tauri::async_runtime::spawn(async move {
-        let Ok(listener) = tokio::net::UnixListener::from_std(std_listener) else {
-            return;
+        let listener = match tokio::net::UnixListener::from_std(std_listener) {
+            Ok(listener) => listener,
+            Err(err) => {
+                tracing::warn!("转换移动端切网唤醒监听失败: {err}");
+                let _ = std::fs::remove_file(&sock_path);
+                return;
+            }
         };
-        while let Ok((stream, _)) = listener.accept().await {
-            drop(stream);
-            pool.wake_active();
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    drop(stream);
+                    pool.wake_active();
+                }
+                Err(err) if is_fatal_accept_error(&err) => {
+                    tracing::error!("移动端切网唤醒监听遭遇致命错误，停止监听: {err}");
+                    let _ = std::fs::remove_file(&sock_path);
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!("移动端切网唤醒监听 accept 瞬时失败，稍后重试: {err}");
+                    tokio::time::sleep(NET_WAKE_RETRY_BACKOFF).await;
+                }
+            }
         }
     }))
 }
 
-/// 为独立 `meshpreview://` 协议构造带断网沙箱 CSP 的响应，避免 HTML 文件预览继承主窗口禁止内联脚本的策略。
+/// 将共享 `mesh_connector::build_http_preview_response` 结果映射为 Tauri HTTP 响应。
 fn build_html_preview_response(
     store: &HtmlPreviewStore,
     request: &tauri::http::Request<Vec<u8>>,
 ) -> tauri::http::Response<Vec<u8>> {
-    use tauri::http::{Method, Response, StatusCode, header};
+    use tauri::http::{Response, StatusCode, header};
 
-    if request.method() != Method::GET && request.method() != Method::HEAD {
-        return Response::builder()
-            .status(StatusCode::METHOD_NOT_ALLOWED)
-            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(b"Method Not Allowed".to_vec())
-            .unwrap_or_else(|_| Response::new(Vec::new()));
+    let res = build_http_preview_response(store, request.method().as_str(), request.uri().path());
+    let status = StatusCode::from_u16(res.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, res.content_type);
+    if let Some(csp) = res.csp {
+        builder = builder.header(header::CONTENT_SECURITY_POLICY, csp);
     }
-    let Some(bytes) = store.get(request.uri().path()) else {
-        return Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(b"Preview Not Found".to_vec())
-            .unwrap_or_else(|_| Response::new(Vec::new()));
-    };
-    let body = if request.method() == Method::HEAD {
-        Vec::new()
-    } else {
-        bytes
-    };
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .header(header::CONTENT_SECURITY_POLICY, HTML_PREVIEW_CSP)
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(body)
+    if let Some(cache) = res.cache_control {
+        builder = builder.header(header::CACHE_CONTROL, cache);
+    }
+    if let Some(nosniff) = res.x_content_type_options {
+        builder = builder.header(header::X_CONTENT_TYPE_OPTIONS, nosniff);
+    }
+    builder
+        .body(res.body)
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
@@ -195,18 +216,19 @@ pub fn run() {
             };
             match event {
                 tauri::WindowEvent::Focused(focused) => {
-                    state.active_session.set_foreground_focused(*focused);
+                    state.active_session.set_focused(*focused);
                 }
                 #[cfg(mobile)]
                 tauri::WindowEvent::Suspended => {
-                    state.active_session.set_foreground_focused(false);
+                    state.active_session.set_resumed(false);
                 }
                 #[cfg(mobile)]
                 tauri::WindowEvent::Resumed => {
-                    state.active_session.set_foreground_focused(true);
+                    state.active_session.set_resumed(true);
                 }
                 tauri::WindowEvent::Destroyed => {
-                    state.active_session.set_foreground_focused(false);
+                    state.active_session.set_resumed(false);
+                    state.active_session.set_focused(false);
                     state.active_session.clear();
                     state.notifier.mark_not_ready();
                 }
@@ -221,7 +243,7 @@ pub fn run() {
                 state.notifier.mark_not_ready();
                 #[cfg(target_os = "android")]
                 let _ = webview.eval(
-                    "try{window.MeshAndroidHost&&window.MeshAndroidHost.abortAllSaveFiles&&window.MeshAndroidHost.abortAllSaveFiles()}catch(e){}",
+                    r#"try{window.MeshAndroidBridge&&window.MeshAndroidBridge.postMessage&&window.MeshAndroidBridge.postMessage('{"id":0,"method":"abortAllSaveFiles","args":{}}')}catch(e){}"#,
                 );
             }
         })

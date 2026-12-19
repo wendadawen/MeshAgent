@@ -5,18 +5,18 @@ mod cache;
 mod install;
 mod schedule;
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use mesh_connector::BRIDGE_EVENT_NAME;
 use mesh_protocol::{ErrorCode, ErrorPayload};
 #[cfg(windows)]
-use mesh_updater::clear_install_record_in_dir;
+use mesh_updater::load_install_record_in_dir;
 use mesh_updater::{
-    SetUpdateConfigInput, UpdateStateDto, UpdaterConfig, UpdaterConfigDto, UpdaterCore,
-    apply_config_in_dir, apply_mirror_prefix, build_check_attempts, build_download_attempts,
-    is_allowed_endpoint_download, load_config_in_dir, now_unix_ms, read_config_dto,
-    record_install_attempt_in_dir, system_proxy_url,
+    EMBEDDED_PUBKEY, SetUpdateConfigInput, UpdateStateDto, UpdaterConfig, UpdaterConfigDto,
+    UpdaterCore, apply_config_in_dir, apply_mirror_prefix, build_check_attempts,
+    build_download_attempts, desktop_default_endpoint, download_progress_pct,
+    is_allowed_endpoint_download, is_same_version, load_config_in_dir, now_unix_ms,
+    read_config_dto, record_install_attempt_in_dir, system_proxy_url,
 };
 pub use schedule::{notify_window_resumed, start_background_scheduler};
 use tauri::{AppHandle, Emitter, Manager, State, Url};
@@ -24,11 +24,12 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::commands::DesktopState;
 use cache::{
-    check_install_location_writable, remove_cache_file, update_cache_dir, write_update_cache,
+    CachedUpdateFile, check_install_location_writable, read_verified_update_cache,
+    remove_cache_file, update_cache_dir, write_update_cache,
 };
-use install::install_blocking;
+use install::{install_blocking, probe_check_attempts, should_keep_cache_after_install_error};
 #[cfg(windows)]
-use install::install_on_windows;
+use install::{install_on_windows, restore_install_record_in_dir};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
@@ -36,17 +37,18 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 pub struct PendingUpdate {
     update: Update,
     winning_prefix: Option<String>,
-    /// 已预下载落盘的更新包路径（避免整包常驻堆内存与安装时 `clone()`）。
-    ready_file: Option<PathBuf>,
+    /// 已预下载落盘并带 SHA-256 摘要的更新包句柄（避免整包常驻堆内存与读回坏包）。
+    ready_file: Option<CachedUpdateFile>,
 }
 
 impl PendingUpdate {
     pub(crate) fn is_ready_for(&self, version: &str) -> bool {
-        self.update.version == version && self.ready_file.as_ref().is_some_and(|p| p.is_file())
+        is_same_version(&self.update.version, version)
+            && self.ready_file.as_ref().is_some_and(|c| c.path.is_file())
     }
 
     fn ready_summary(&self) -> Option<(String, Option<String>)> {
-        if self.ready_file.as_ref().is_some_and(|p| p.is_file()) {
+        if self.ready_file.as_ref().is_some_and(|c| c.path.is_file()) {
             let notes = self.update.body.clone().filter(|s| !s.trim().is_empty());
             Some((self.update.version.clone(), notes))
         } else {
@@ -81,30 +83,13 @@ fn fail(
     ErrorPayload::new(code, message)
 }
 
-pub(crate) fn configured_endpoints(app: &AppHandle) -> Vec<Url> {
-    app.config()
-        .plugins
-        .0
-        .get("updater")
-        .and_then(|cfg| cfg.get("endpoints"))
-        .and_then(|v| v.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|v| v.as_str())
-                .filter_map(|s| Url::parse(s).ok())
-                .collect()
-        })
-        .unwrap_or_default()
+/// 从 `mesh-updater` 单一真源读取桌面端默认更新清单地址（支持 `MESHAGENT_GITHUB_REPO` 构建期覆盖）。
+pub(crate) fn configured_endpoints() -> Vec<Url> {
+    desktop_default_endpoint().ok().into_iter().collect()
 }
 
-pub(crate) fn is_configured(app: &AppHandle) -> bool {
-    app.config().plugins.0.get("updater").is_some_and(|cfg| {
-        cfg.get("pubkey")
-            .and_then(|v| v.as_str())
-            .is_some_and(|k| !k.is_empty())
-            && !configured_endpoints(app).is_empty()
-    })
+pub(crate) fn is_configured() -> bool {
+    !EMBEDDED_PUBKEY.is_empty() && !configured_endpoints().is_empty()
 }
 
 pub(crate) async fn check_sources(
@@ -113,18 +98,12 @@ pub(crate) async fn check_sources(
     cfg: &UpdaterConfig,
     proxy: Option<&Url>,
 ) -> Result<(Option<Update>, Option<String>), String> {
-    let mut last_error: Option<String> = None;
-    for (prefix, use_proxy) in build_check_attempts(cfg, proxy.is_some()) {
+    let attempts = build_check_attempts(cfg, proxy.is_some());
+    probe_check_attempts(attempts, |prefix, use_proxy| async move {
         let active_proxy = use_proxy.then_some(proxy).flatten();
-        match try_check_source(app, base_endpoints, prefix.as_deref(), active_proxy).await {
-            Ok(found) => return Ok((found, prefix)),
-            Err(err) => {
-                tracing::debug!(prefix = ?prefix, error = %err, "检查更新尝试失败");
-                last_error = Some(err);
-            }
-        }
-    }
-    Err(last_error.unwrap_or_else(|| "无法连接到更新服务".into()))
+        try_check_source(app, base_endpoints, prefix.as_deref(), active_proxy).await
+    })
+    .await
 }
 
 pub(crate) async fn download_update_bytes(
@@ -147,16 +126,11 @@ pub(crate) async fn download_update_bytes(
             .download(
                 |chunk, total| {
                     downloaded = downloaded.saturating_add(chunk as u64);
-                    if let Some(total) = total.filter(|t| *t > 0) {
-                        let percent = downloaded
-                            .saturating_mul(100)
-                            .checked_div(total)
-                            .unwrap_or(100)
-                            .min(100);
-                        if percent != last_percent {
-                            last_percent = percent;
-                            emit_progress(percent);
-                        }
+                    if let Some(percent) = total.and_then(|t| download_progress_pct(downloaded, t))
+                        && percent != last_percent
+                    {
+                        last_percent = percent;
+                        emit_progress(percent);
                     }
                 },
                 || {},
@@ -179,7 +153,10 @@ async fn try_check_source(
     prefix: Option<&str>,
     proxy: Option<&Url>,
 ) -> Result<Option<Update>, String> {
-    let mut builder = app.updater_builder().timeout(DOWNLOAD_TIMEOUT);
+    let mut builder = app
+        .updater_builder()
+        .pubkey(EMBEDDED_PUBKEY)
+        .timeout(DOWNLOAD_TIMEOUT);
     // 无论镜像还是直连回落，未显式传代理时一律关闭代理，确保故障系统代理能真正被绕过。
     builder = match proxy {
         Some(url) => builder.proxy(url.clone()),
@@ -241,7 +218,7 @@ pub async fn mesh_update_check(
     state: State<'_, UpdaterState>,
 ) -> Result<UpdateStateDto, ErrorPayload> {
     let current = app.package_info().version.to_string();
-    if !is_configured(&app) {
+    if !is_configured() {
         return Ok(publish(
             &app,
             &state,
@@ -268,7 +245,7 @@ pub async fn mesh_update_check(
     let dir = app.path().app_data_dir().ok();
     let cfg = load_config_in_dir(dir.as_deref()).await;
     let proxy = system_proxy_url();
-    let base_endpoints = configured_endpoints(&app);
+    let base_endpoints = configured_endpoints();
     let checked = check_sources(&app, &base_endpoints, &cfg, proxy.as_ref()).await;
     let (maybe_update, winning_prefix) = match checked {
         Ok(res) => {
@@ -363,7 +340,7 @@ pub async fn mesh_update_install(
         ));
     };
     let original_url = update.download_url.clone();
-    let restore = |mut u: Update, cached: Option<PathBuf>| {
+    let restore = |mut u: Update, cached: Option<CachedUpdateFile>| {
         u.download_url = original_url.clone();
         state.set_pending(Some(PendingUpdate {
             update: u,
@@ -375,7 +352,7 @@ pub async fn mesh_update_install(
         restore(update, ready_file);
         return Err(fail(&app, &state, current, ErrorCode::Storage, msg));
     }
-    let base_endpoints = configured_endpoints(&app);
+    let base_endpoints = configured_endpoints();
     if !is_allowed_endpoint_download(&base_endpoints, &update.download_url) {
         remove_cache_file(ready_file);
         return Err(fail(
@@ -440,6 +417,7 @@ pub async fn mesh_update_install(
             stopped,
             update,
             |u| async move {
+                let prev_record = load_install_record_in_dir(record_dir.as_deref()).await;
                 if let Err(err) = record_install_attempt_in_dir(
                     record_dir.as_deref(),
                     &current_ver,
@@ -452,7 +430,8 @@ pub async fn mesh_update_install(
                 }
                 let (returned, res) = install_blocking(u, bytes).await;
                 if res.is_err() {
-                    clear_install_record_in_dir(record_dir.as_deref()).await;
+                    restore_install_record_in_dir(record_dir.as_deref(), prev_record.as_ref())
+                        .await;
                 }
                 (returned, res)
             },
@@ -470,8 +449,7 @@ pub async fn mesh_update_install(
     };
     if let Err(message) = installed {
         drop(gate);
-        let keep_cache = !message.to_ascii_lowercase().contains("signature");
-        if !keep_cache {
+        if !should_keep_cache_after_install_error(&message) {
             remove_cache_file(ready_file.take());
         }
         if let Some(u) = restored_update {
@@ -510,12 +488,12 @@ struct DownloadContext<'a> {
 async fn load_or_download_bytes(
     ctx: DownloadContext<'_>,
     update: &mut Update,
-    ready_file: &mut Option<PathBuf>,
+    ready_file: &mut Option<CachedUpdateFile>,
 ) -> Result<Vec<u8>, String> {
-    if let Some(path) = ready_file.as_ref() {
-        let path_clone = path.clone();
-        match tokio::task::spawn_blocking(move || std::fs::read(&path_clone)).await {
-            Ok(Ok(bytes)) if !bytes.is_empty() => return Ok(bytes),
+    if let Some(cached) = ready_file.as_ref() {
+        let cached_clone = cached.clone();
+        match tokio::task::spawn_blocking(move || read_verified_update_cache(&cached_clone)).await {
+            Ok(Some(bytes)) => return Ok(bytes),
             _ => {
                 remove_cache_file(ready_file.take());
             }
@@ -545,8 +523,26 @@ async fn load_or_download_bytes(
     })
     .await
     .map_err(|err| format!("写入更新缓存任务异常: {err}"))?;
-    if let Some(path) = saved {
-        *ready_file = Some(path);
+    if let Some(cached) = saved {
+        *ready_file = Some(cached);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tauri_conf_pubkey_matches_shared_updater_single_source() -> Result<(), String> {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../../tauri.conf.json"))
+            .map_err(|e| e.to_string())?;
+        let pubkey = conf["plugins"]["updater"]["pubkey"]
+            .as_str()
+            .ok_or("tauri.conf.json 缺少 plugins.updater.pubkey")?;
+        assert_eq!(pubkey, EMBEDDED_PUBKEY);
+        assert!(conf["plugins"]["updater"].get("endpoints").is_none());
+        assert!(is_configured());
+        Ok(())
+    }
 }

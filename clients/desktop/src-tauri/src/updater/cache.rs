@@ -5,18 +5,29 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
+use mesh_updater::UPDATES_CACHE_DIR;
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
 
-const CACHE_SUBDIR: &str = "updates";
+use super::UpdaterState;
+
 const EROFS_RAW_CODE: i32 = 30;
 
-/// 构造某版本更新包在缓存目录中的落盘路径。
+/// 已落盘并记录 SHA-256 摘要的预下载更新包。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CachedUpdateFile {
+    pub(crate) path: PathBuf,
+    pub(crate) sha256: [u8; 32],
+}
+
+/// 构造某版本更新包在缓存目录中的落盘路径（复用 `mesh_updater::UPDATES_CACHE_DIR` 单一真源）。
 pub(crate) fn update_cache_dir(app: &AppHandle) -> Option<PathBuf> {
     app.path()
         .app_cache_dir()
         .ok()
-        .map(|dir| dir.join(CACHE_SUBDIR))
+        .map(|dir| dir.join(UPDATES_CACHE_DIR))
 }
 
 fn sanitize_version(version: &str) -> String {
@@ -37,45 +48,93 @@ fn sanitize_version(version: &str) -> String {
     }
 }
 
-/// 将更新包字节原子写入缓存目录，返回落盘路径。
+/// 将更新包字节原子写入缓存目录并记录 SHA-256 摘要，返回落盘句柄。
 pub(crate) fn write_update_cache(
     cache_dir: &Path,
     version: &str,
     bytes: &[u8],
-) -> std::io::Result<PathBuf> {
+) -> std::io::Result<CachedUpdateFile> {
     std::fs::create_dir_all(cache_dir)?;
     let target = cache_dir.join(format!("mesh-update-{}.bin", sanitize_version(version)));
+    let sha256: [u8; 32] = Sha256::digest(bytes).into();
     let mut tmp = tempfile::NamedTempFile::new_in(cache_dir)?;
     tmp.write_all(bytes)?;
     tmp.flush()?;
     tmp.persist(&target).map_err(|err| err.error)?;
-    Ok(target)
+    Ok(CachedUpdateFile {
+        path: target,
+        sha256,
+    })
 }
 
-/// 启动时清理历史遗留的缓存更新包，避免磁盘无限膨胀。
+/// 读取已落盘缓存并强制核验 SHA-256；文件损坏或摘要不匹配时立即删盘并返回 `None`。
+pub(crate) fn read_verified_update_cache(cached: &CachedUpdateFile) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(&cached.path).ok()?;
+    if bytes.is_empty() {
+        let _ = std::fs::remove_file(&cached.path);
+        return None;
+    }
+    let actual: [u8; 32] = Sha256::digest(&bytes).into();
+    if actual != cached.sha256 {
+        tracing::warn!(path = %cached.path.display(), "更新缓存文件 SHA-256 校验失败，已清理重下");
+        let _ = std::fs::remove_file(&cached.path);
+        return None;
+    }
+    Some(bytes)
+}
+
+/// 启动时清理历史遗留的缓存更新包：在操作锁保护下仅删除启动前既有且非当前在途缓存文件，避免误删冷启动并发新写入的包。
 pub(crate) fn cleanup_stale_update_cache(app: &AppHandle) {
     let Some(dir) = update_cache_dir(app) else {
         return;
     };
-    tauri::async_runtime::spawn_blocking(move || {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+    let cutoff = SystemTime::now();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(state) = app.try_state::<UpdaterState>() else {
             return;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                let _ = std::fs::remove_file(path);
-            }
-        }
+        let Some(_op_guard) = state.try_lock_operation() else {
+            return;
+        };
+        let keep_path = state.with_pending(|pending| {
+            pending.and_then(|item| item.ready_file.as_ref().map(|c| c.path.clone()))
+        });
+        let _ = tokio::task::spawn_blocking(move || {
+            cleanup_stale_files_in_dir(&dir, keep_path.as_deref(), cutoff);
+        })
+        .await;
     });
 }
 
-/// 异步删除指定缓存文件（忽略缺失或清理失败）。
-pub(crate) fn remove_cache_file(path: Option<PathBuf>) {
-    let Some(path) = path else {
+fn cleanup_stale_files_in_dir(dir: &Path, keep_path: Option<&Path>, cutoff: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let _ = std::fs::remove_file(path);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if keep_path.is_some_and(|keep| keep == path) {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|mtime| mtime <= cutoff);
+        if is_stale {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// 删除指定缓存文件（忽略缺失或清理失败）。
+pub(crate) fn remove_cache_file(cached: Option<CachedUpdateFile>) {
+    let Some(cached) = cached else {
+        return;
+    };
+    let _ = std::fs::remove_file(cached.path);
 }
 
 /// 检测当前应用是否位于不可原地更新的只读卷（macOS DMG 只读镜像或 App Translocation）。
@@ -140,13 +199,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn write_cache_and_sanitize_version() -> std::io::Result<()> {
+    fn write_cache_verifies_sha256_and_evicts_corrupted_file() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = write_update_cache(dir.path(), "v0.8.0/rc+1", b"payload")?;
-        assert!(path.starts_with(dir.path()));
-        assert_eq!(std::fs::read(&path)?, b"payload");
-        remove_cache_file(Some(path.clone()));
-        assert!(!path.exists());
+        let cached = write_update_cache(dir.path(), "v0.8.0/rc+1", b"payload")?;
+        assert!(cached.path.starts_with(dir.path()));
+        assert_eq!(
+            read_verified_update_cache(&cached),
+            Some(b"payload".to_vec())
+        );
+
+        // 磁盘缓存遭篡改或截断时必须校验失败并删除坏文件。
+        std::fs::write(&cached.path, b"corrupted")?;
+        assert_eq!(read_verified_update_cache(&cached), None);
+        assert!(!cached.path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_stale_files_keeps_active_and_newer_files() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let stale = dir.path().join("mesh-update-0.7.0.bin");
+        let active = dir.path().join("mesh-update-0.8.0.bin");
+        std::fs::write(&stale, b"old")?;
+        std::fs::write(&active, b"active")?;
+        let cutoff = SystemTime::now() + std::time::Duration::from_secs(60);
+
+        cleanup_stale_files_in_dir(dir.path(), Some(&active), cutoff);
+        assert!(!stale.exists(), "过期文件应被清理");
+        assert!(active.exists(), "当前在途缓存必须保留");
+
+        // 新于 cutoff 的文件不得被误删。
+        let fresh = dir.path().join("mesh-update-0.9.0.bin");
+        std::fs::write(&fresh, b"fresh")?;
+        let past_cutoff = SystemTime::UNIX_EPOCH;
+        cleanup_stale_files_in_dir(dir.path(), None, past_cutoff);
+        assert!(fresh.exists(), "启动后新写入缓存不得被误删");
         Ok(())
     }
 

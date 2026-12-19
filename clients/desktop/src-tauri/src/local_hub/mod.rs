@@ -5,7 +5,7 @@
 mod proc;
 mod stop;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +37,8 @@ pub struct LocalHubOptions {
     pub app_version: Option<String>,
     /// 优雅停止等待超时（默认 `GRACEFUL_STOP_TIMEOUT`，集成测试可注入短超时加速 SIGKILL 升级验证）。
     pub graceful_stop_timeout: Option<Duration>,
+    /// 停旧后等待监听端口释放的超时（默认 `PORT_RELEASE_WAIT`，测试可注入短超时）。
+    pub port_release_timeout: Option<Duration>,
 }
 
 /// 更新安装前预解析出的内嵌 Hub 停服计划（避免磁盘覆盖安装包后再反查可执行路径失败）。
@@ -119,7 +121,7 @@ impl LocalHub {
                 pairing_code: None,
             };
         };
-        let running = proc::is_ready(&dir).await;
+        let running = self.is_ready(&dir).await;
         let pairing_code = if running {
             proc::read_pairing_code(&dir).await
         } else {
@@ -142,7 +144,7 @@ impl LocalHub {
             return Err("正在安装更新，暂不启动同机 Hub".into());
         }
         let dir = self.data_dir()?;
-        if proc::is_ready(&dir).await {
+        if self.is_ready(&dir).await {
             return Ok(());
         }
         tokio::fs::create_dir_all(&dir)
@@ -154,7 +156,7 @@ impl LocalHub {
         if !self.need_spawn()? {
             let wait_exit_until = tokio::time::Instant::now() + Duration::from_secs(2);
             while tokio::time::Instant::now() < wait_exit_until {
-                if proc::is_ready(&dir).await {
+                if self.is_ready(&dir).await {
                     return Ok(());
                 }
                 if self.reap_exited()?.is_some() {
@@ -163,7 +165,7 @@ impl LocalHub {
                 poll.tick().await;
             }
             if !self.need_spawn()? {
-                if proc::is_ready(&dir).await {
+                if self.is_ready(&dir).await {
                     return Ok(());
                 }
                 self.stop_managed_async().await;
@@ -173,11 +175,23 @@ impl LocalHub {
         if self.need_spawn()? {
             // 仅确认旧进程已完全退出且服务不可达时，才清理陈旧的 server.json；
             // 若等待期间外部 Hub 已就绪，则直接复用，不再重复拉起。
-            if proc::is_ready(&dir).await {
+            if self.is_ready(&dir).await {
                 return Ok(());
             }
             if self.updating.load(Ordering::Acquire) {
                 return Err("正在安装更新，暂不启动同机 Hub".into());
+            }
+            // 停旧启新前先确认旧监听端口已彻底释放，避免静默删掉 server.json 后被残留端口顶死。
+            let stale_target = proc::read_server(&dir)
+                .await
+                .map(|meta| proc::tcp_target(&meta))
+                .unwrap_or_default();
+            if !stale_target.is_empty()
+                && !proc::wait_port_released(&stale_target, self.port_release_timeout()).await
+            {
+                return Err(format!(
+                    "同机 Hub 监听端口（{stale_target}）仍被占用，请稍后重试"
+                ));
             }
             let _ = tokio::fs::remove_file(dir.join("server.json")).await;
             let binary = match &self.options.server_bin {
@@ -196,7 +210,7 @@ impl LocalHub {
 
         let deadline = tokio::time::Instant::now() + READY_WAIT;
         while tokio::time::Instant::now() < deadline {
-            if proc::is_ready(&dir).await {
+            if self.is_ready(&dir).await {
                 return Ok(());
             }
             if let Some(status) = self.reap_exited()? {
@@ -212,6 +226,12 @@ impl LocalHub {
         self.options
             .graceful_stop_timeout
             .unwrap_or(GRACEFUL_STOP_TIMEOUT)
+    }
+
+    fn port_release_timeout(&self) -> Duration {
+        self.options
+            .port_release_timeout
+            .unwrap_or(PORT_RELEASE_WAIT)
     }
 
     /// 优雅停止由本桌面端拉起的托管 `mesh-server` 子进程（Unix 先发 `SIGTERM` 等待退出，超时再升级 `SIGKILL`）。
@@ -304,9 +324,40 @@ impl LocalHub {
         }
         let stopped = stop_res?;
         if stopped {
-            proc::wait_port_released(&plan.target, PORT_RELEASE_WAIT).await;
+            let target = if plan.target.is_empty() {
+                match self.data_dir() {
+                    Ok(dir) => proc::read_server(&dir)
+                        .await
+                        .map(|meta| proc::tcp_target(&meta))
+                        .unwrap_or_default(),
+                    Err(_) => String::new(),
+                }
+            } else {
+                plan.target
+            };
+            if !target.is_empty()
+                && !proc::wait_port_released(&target, self.port_release_timeout()).await
+            {
+                return Err(format!("内嵌 Hub 端口（{target}）未在超时内释放"));
+            }
         }
         Ok(stopped)
+    }
+
+    async fn is_ready(&self, dir: &Path) -> bool {
+        proc::is_ready(dir, self.options.server_bin.as_deref(), self.managed_pid()).await
+    }
+
+    fn managed_pid(&self) -> Option<u32> {
+        let mut guard = self.child.lock().ok()?;
+        let child = guard.as_mut()?;
+        match child.try_wait() {
+            Ok(None) => Some(child.id()),
+            Ok(Some(_)) | Err(_) => {
+                *guard = None;
+                None
+            }
+        }
     }
 
     fn take_managed_child(&self) -> Option<Child> {
@@ -399,6 +450,36 @@ mod tests {
         committed.commit();
         assert!(hub.is_updating());
         assert!(hub.start().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_fails_explicitly_when_stale_port_stays_occupied() -> Result<(), String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|err| err.to_string())?;
+        let addr = listener.local_addr().map_err(|err| err.to_string())?;
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let stale =
+            format!(r#"{{"ws_url":"ws://{addr}/ws","listen_addr":"{addr}","pid":99999999}}"#);
+        std::fs::write(dir.path().join("server.json"), stale).map_err(|err| err.to_string())?;
+
+        let hub = LocalHub::with_options(LocalHubOptions {
+            data_dir: Some(dir.path().to_owned()),
+            server_bin: Some(dir.path().join("missing-server")),
+            port_release_timeout: Some(Duration::from_millis(80)),
+            ..Default::default()
+        });
+        let err = hub
+            .start()
+            .await
+            .expect_err("旧端口仍被占用时必须返回明确端口占用错误");
+        assert!(err.contains("占用"), "unexpected error: {err}");
+        assert!(
+            dir.path().join("server.json").exists(),
+            "端口未释放前不得误删 server.json"
+        );
+        drop(listener);
         Ok(())
     }
 }

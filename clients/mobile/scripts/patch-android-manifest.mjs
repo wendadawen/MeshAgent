@@ -1,6 +1,12 @@
 // 在 `tauri android init` 生成原生工程后，注入权限、安全区、返回键、扫码与自动更新桥接。
 
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -13,7 +19,10 @@ function writeTextIfChanged(filePath, content) {
 }
 
 function copyFileIfChanged(srcPath, destPath) {
-  if (existsSync(destPath) && readFileSync(destPath).equals(readFileSync(srcPath))) {
+  if (
+    existsSync(destPath) &&
+    readFileSync(destPath).equals(readFileSync(srcPath))
+  ) {
     return;
   }
   copyFileSync(srcPath, destPath);
@@ -23,7 +32,8 @@ const BRIDGE_START = "// MESHAGENT_ANDROID_BRIDGES";
 const BRIDGE_END = "// MESHAGENT_ANDROID_BRIDGES_END";
 const SKIP_DUP_RUST_START = "// MESHAGENT_SKIP_DUP_RUST";
 const SKIP_DUP_RUST_END = "// MESHAGENT_SKIP_DUP_RUST_END";
-const RELEASE_MINIFY_EXPR = 'providers.environmentVariable("MESH_ANDROID_MINIFY").orNull == "1"';
+const RELEASE_MINIFY_EXPR =
+  'providers.environmentVariable("MESH_ANDROID_MINIFY").orNull == "1"';
 
 // 1. tauri android build 在调用 Gradle 前已编译并软链 libmesh_mobile_lib.so，按 ABI 精确跳过 Gradle 二次重编（tauri#15910）。
 // 2. CI 正式打包时跳过耗时的 lintVital 静态分析（不改变 APK 产物字节，节省约 25-35s）。
@@ -84,6 +94,7 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
 
     private var meshUpdater: ApkUpdater? = null
     private var meshHost: AndroidHostBridge? = null
+    private var meshBridgeDispatcher: AndroidBridgeDispatcher? = null
     private var meshWebView: WebView? = null
     private var meshWebViewCreated = false
     private var meshPluginsReady = false
@@ -106,16 +117,38 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
     }
 
     override fun onWebViewCreate(webView: WebView) {
+        meshBridgeDispatcher?.destroy()
         meshUpdater?.destroy()
         meshHost?.destroy()
         meshWebView = webView
         meshWebViewCreated = true
         val updater = ApkUpdater(this, webView)
         val host = AndroidHostBridge(this, webView)
+        val dispatcher = AndroidBridgeDispatcher(webView, host, updater)
         meshUpdater = updater
         meshHost = host
-        webView.addJavascriptInterface(updater, "MeshAndroidUpdater")
-        webView.addJavascriptInterface(host, "MeshAndroidHost")
+        meshBridgeDispatcher = dispatcher
+        // 仅经源锁定 WebMessageListener 暴露单通道原生桥；不支持时 fail-closed，绝不降级回全局对象注入。
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            val allowedOrigins = mutableSetOf("http://tauri.localhost", "https://tauri.localhost")
+            if (BuildConfig.DEBUG) {
+                allowedOrigins.add("http://localhost:1420")
+                allowedOrigins.add("http://127.0.0.1:1420")
+            }
+            WebViewCompat.addWebMessageListener(
+                webView,
+                "MeshAndroidBridge",
+                allowedOrigins,
+            ) { _, message, _, isMainFrame, replyProxy ->
+                if (!isMainFrame) return@addWebMessageListener
+                val payload = try {
+                    message.data
+                } catch (_: IllegalStateException) {
+                    null
+                }
+                dispatcher.handleMessage(payload, replyProxy)
+            }
+        }
         val launchIntent = intent
         val hasLaunchTap = captureNotificationIntent(launchIntent)
         super.onWebViewCreate(webView)
@@ -206,8 +239,10 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
     }
 
     override fun onDestroy() {
+        meshBridgeDispatcher?.destroy()
         meshUpdater?.destroy()
         meshHost?.destroy()
+        meshBridgeDispatcher = null
         meshUpdater = null
         meshHost = null
         meshWebView = null
@@ -230,18 +265,27 @@ function upsertActivityAttr(tag, attr, value) {
 export function patchManifestXml(rawXml) {
   let xml = rawXml;
   if (!xml.includes("<application") || !xml.includes("</application>")) {
-    throw new Error("patch-android-manifest: AndroidManifest.xml 缺少 <application> 标签");
+    throw new Error(
+      "patch-android-manifest: AndroidManifest.xml 缺少 <application> 标签",
+    );
   }
   const additions = REQUIRED_PERMISSIONS.filter((line) => !xml.includes(line));
   if (additions.length > 0) {
     const inserted = additions.map((line) => `    ${line}`).join("\n");
     xml = xml.replace("<application", `${inserted}\n    <application`);
   }
-  xml = xml.replace(/<activity\b[^>]*android:name="\.MainActivity"[^>]*>/s, (tag) => {
-    let next = upsertActivityAttr(tag, "android:windowSoftInputMode", "adjustResize");
-    next = upsertActivityAttr(next, "android:launchMode", "singleTop");
-    return next;
-  });
+  xml = xml.replace(
+    /<activity\b[^>]*android:name="\.MainActivity"[^>]*>/s,
+    (tag) => {
+      let next = upsertActivityAttr(
+        tag,
+        "android:windowSoftInputMode",
+        "adjustResize",
+      );
+      next = upsertActivityAttr(next, "android:launchMode", "singleTop");
+      return next;
+    },
+  );
   const appComponents = [];
   if (!xml.includes('android:name=".ApkUpdateFileProvider"')) {
     appComponents.push(FILE_PROVIDER_XML);
@@ -250,7 +294,10 @@ export function patchManifestXml(rawXml) {
     appComponents.push(KEEP_ALIVE_SERVICE_XML);
   }
   if (appComponents.length > 0) {
-    xml = xml.replace("</application>", `${appComponents.join("\n")}\n    </application>`);
+    xml = xml.replace(
+      "</application>",
+      `${appComponents.join("\n")}\n    </application>`,
+    );
   }
   return xml;
 }
@@ -268,7 +315,9 @@ export function patchMainActivityKt(rawSource) {
       MAIN_ACTIVITY_BRIDGES +
       source.slice(endIdx + BRIDGE_END.length);
   } else if (hasStart || hasEnd) {
-    throw new Error("patch-android-manifest: MainActivity.kt 桥接块标记不完整或缩进不匹配");
+    throw new Error(
+      "patch-android-manifest: MainActivity.kt 桥接块标记不完整或缩进不匹配",
+    );
   }
   for (const importLine of [
     "import android.content.Intent",
@@ -277,11 +326,15 @@ export function patchMainActivityKt(rawSource) {
     "import androidx.activity.OnBackPressedCallback",
     "import androidx.core.view.ViewCompat",
     "import androidx.core.view.WindowInsetsCompat",
+    "import androidx.webkit.WebViewCompat",
+    "import androidx.webkit.WebViewFeature",
   ]) {
     if (!source.includes(importLine)) {
       const pkgMatch = source.match(/^package\s+[^\r\n]+/m);
       if (!pkgMatch) {
-        throw new Error("patch-android-manifest: MainActivity.kt 缺少 package 声明");
+        throw new Error(
+          "patch-android-manifest: MainActivity.kt 缺少 package 声明",
+        );
       }
       const insertAt = pkgMatch.index + pkgMatch[0].length;
       source = `${source.slice(0, insertAt)}\n${importLine}${source.slice(insertAt)}`;
@@ -290,9 +343,13 @@ export function patchMainActivityKt(rawSource) {
   if (source.includes(BRIDGE_START)) {
     return source;
   }
-  const classMatch = source.match(/class\s+MainActivity\s*:\s*TauriActivity\(\s*\)/);
+  const classMatch = source.match(
+    /class\s+MainActivity\s*:\s*TauriActivity\(\s*\)/,
+  );
   if (!classMatch) {
-    throw new Error("patch-android-manifest: MainActivity.kt 缺少 MainActivity 类定义");
+    throw new Error(
+      "patch-android-manifest: MainActivity.kt 缺少 MainActivity 类定义",
+    );
   }
   const afterHeader = classMatch.index + classMatch[0].length;
   const rest = source.slice(afterHeader);
@@ -305,7 +362,8 @@ export function patchMainActivityKt(rawSource) {
     throw new Error("patch-android-manifest: MainActivity.kt 大括号不匹配");
   }
   const beforeClose = source.slice(0, closeIdx).replace(/[ \t]*$/, "");
-  const sep = beforeClose.endsWith("{") || !beforeClose.endsWith("\n") ? "\n" : "";
+  const sep =
+    beforeClose.endsWith("{") || !beforeClose.endsWith("\n") ? "\n" : "";
   return `${beforeClose}${sep}${MAIN_ACTIVITY_BRIDGES}\n${source.slice(closeIdx)}`;
 }
 
@@ -325,24 +383,33 @@ export function patchBuildGradleKts(rawSource) {
     );
   }
   if (startIdx !== -1 || endIdx !== -1) {
-    throw new Error("patch-android-manifest: build.gradle.kts 跳过重复编译块标记不完整");
+    throw new Error(
+      "patch-android-manifest: build.gradle.kts 跳过重复编译块标记不完整",
+    );
   }
   const trimmed = source.replace(/\s*$/, "");
   return `${trimmed}\n\n${SKIP_DUP_RUST_BLOCK}\n`;
 }
 
 export function applyAndroidPatches(androidGenRoot, opts = {}) {
-  const srcDir = opts.srcDir ?? fileURLToPath(new URL("../android-src", import.meta.url));
+  const srcDir =
+    opts.srcDir ?? fileURLToPath(new URL("../android-src", import.meta.url));
   const mainDir = path.join(androidGenRoot, "app", "src", "main");
   const manifestPath = path.join(mainDir, "AndroidManifest.xml");
   if (!existsSync(manifestPath)) {
     throw new Error(`patch-android-manifest: 找不到 ${manifestPath}`);
   }
-  writeTextIfChanged(manifestPath, patchManifestXml(readFileSync(manifestPath, "utf8")));
+  writeTextIfChanged(
+    manifestPath,
+    patchManifestXml(readFileSync(manifestPath, "utf8")),
+  );
 
   const xmlDir = path.join(mainDir, "res", "xml");
   mkdirSync(xmlDir, { recursive: true });
-  copyFileIfChanged(path.join(srcDir, "apk_update_paths.xml"), path.join(xmlDir, "apk_update_paths.xml"));
+  copyFileIfChanged(
+    path.join(srcDir, "apk_update_paths.xml"),
+    path.join(xmlDir, "apk_update_paths.xml"),
+  );
 
   const drawableDir = path.join(mainDir, "res", "drawable");
   mkdirSync(drawableDir, { recursive: true });
@@ -355,6 +422,7 @@ export function applyAndroidPatches(androidGenRoot, opts = {}) {
   mkdirSync(pkgDir, { recursive: true });
   for (const name of [
     "ApkUpdateFileProvider.kt",
+    "AndroidBridgeDispatcher.kt",
     "AndroidHostBridge.kt",
     "KeepAliveService.kt",
     "ApkUpdater.kt",
@@ -366,18 +434,32 @@ export function applyAndroidPatches(androidGenRoot, opts = {}) {
   if (!existsSync(mainActivityPath)) {
     throw new Error(`patch-android-manifest: 找不到 ${mainActivityPath}`);
   }
-  writeTextIfChanged(mainActivityPath, patchMainActivityKt(readFileSync(mainActivityPath, "utf8")));
+  writeTextIfChanged(
+    mainActivityPath,
+    patchMainActivityKt(readFileSync(mainActivityPath, "utf8")),
+  );
 
   const buildGradlePath = path.join(androidGenRoot, "app", "build.gradle.kts");
   if (existsSync(buildGradlePath)) {
-    writeTextIfChanged(buildGradlePath, patchBuildGradleKts(readFileSync(buildGradlePath, "utf8")));
+    writeTextIfChanged(
+      buildGradlePath,
+      patchBuildGradleKts(readFileSync(buildGradlePath, "utf8")),
+    );
   }
   return { manifestPath, mainActivityPath, buildGradlePath, pkgDir, xmlDir };
 }
 
-const isCli = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isCli =
+  process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isCli) {
-  const androidGenRoot = fileURLToPath(new URL("../src-tauri/gen/android", import.meta.url));
+  const androidGenRoot = fileURLToPath(
+    new URL("../src-tauri/gen/android", import.meta.url),
+  );
   const res = applyAndroidPatches(androidGenRoot);
-  console.log("patch-android-manifest: 已更新", res.manifestPath, "与", res.mainActivityPath);
+  console.log(
+    "patch-android-manifest: 已更新",
+    res.manifestPath,
+    "与",
+    res.mainActivityPath,
+  );
 }

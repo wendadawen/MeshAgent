@@ -158,8 +158,8 @@ export function createTauriBridge(): ClientBridge {
       hasHardwareKeyboard: !isMobile,
     },
     listHubs: () => invoke<HubEntry[]>("mesh_list_hubs"),
-    pairHub: (code) => {
-      const deviceName = getAndroidDeviceModel();
+    async pairHub(code: string): Promise<HubEntry> {
+      const deviceName = await getAndroidDeviceModel();
       return invoke<HubEntry>("mesh_pair_hub", deviceName ? { code, deviceName } : { code });
     },
     removeHub: (hubId: string) =>
@@ -250,18 +250,20 @@ export function createTauriBridge(): ClientBridge {
             sessionId: target?.sessionId ?? null,
           })
         : Promise.resolve(),
-    isIgnoringBatteryOptimizations: () => Promise.resolve(isAndroidIgnoringBatteryOptimizations()),
+    isIgnoringBatteryOptimizations: () => isAndroidIgnoringBatteryOptimizations(),
     requestIgnoreBatteryOptimizations: () => {
       requestAndroidIgnoreBatteryOptimizations();
       return Promise.resolve();
     },
     requestCamera: () => requestAndroidCamera(),
-    openExternal: (url: string) =>
-      openAndroidExternal(url)
-        ? Promise.resolve()
-        : isMobile
-          ? Promise.resolve(void window.open(url, "_blank", "noopener,noreferrer"))
-          : invoke("mesh_open_external", { url }),
+    async openExternal(url: string): Promise<void> {
+      if (await openAndroidExternal(url)) return;
+      if (isMobile) {
+        window.open(url, "_blank", "noopener,noreferrer");
+        return;
+      }
+      await invoke("mesh_open_external", { url });
+    },
     ...(isMobile
       ? hasAndroidFileSaver()
         ? { saveFile: saveAndroidFile }
@@ -274,7 +276,7 @@ export function createTauriBridge(): ClientBridge {
         }),
     ...(hasAndroidClipboard()
       ? {
-          writeClipboard: (text: string) => Promise.resolve(copyAndroidText(text)),
+          writeClipboard: (text: string) => copyAndroidText(text),
         }
       : {}),
     registerHtmlPreview: (html: string) =>
@@ -288,7 +290,7 @@ export function createTauriBridge(): ClientBridge {
     async installUpdate(): Promise<string | void> {
       const localApk = await invoke<string | null>("mesh_update_install");
       if (typeof localApk === "string" && localApk.trim()) {
-        const notice = installAndroidLocalApk(localApk);
+        const notice = await installAndroidLocalApk(localApk);
         if (notice) return notice;
       }
     },

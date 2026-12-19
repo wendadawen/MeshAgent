@@ -40,16 +40,30 @@ pub(super) fn default_data_dir() -> Result<PathBuf, String> {
     Err("未找到 HOME 或 USERPROFILE，无法定位数据目录".into())
 }
 
-/// 服务发现文件存在、记录的 PID 仍存活（若有）且监听端口可连通，才算 Hub 正在运行。
-pub(super) async fn is_ready(dir: &Path) -> bool {
+/// 服务发现文件存在、记录的 PID 仍存活且确为本进程托管子进程或目标 `mesh-server`、并且监听端口可连通，才算 Hub 正在运行。
+pub(super) async fn is_ready(
+    dir: &Path,
+    expected_server_bin: Option<&Path>,
+    managed_pid: Option<u32>,
+) -> bool {
     let Some(meta) = read_server(dir).await else {
         return false;
     };
     if let Some(pid) = meta.pid {
-        let alive = tokio::task::spawn_blocking(move || super::stop::is_pid_alive(pid))
-            .await
-            .unwrap_or(false);
-        if !alive {
+        let expected = expected_server_bin.map(Path::to_path_buf);
+        let is_managed = managed_pid == Some(pid);
+        let valid_proc = tokio::task::spawn_blocking(move || {
+            super::stop::is_pid_alive(pid)
+                && (is_managed
+                    || super::stop::process_matches_server(
+                        pid,
+                        expected.as_deref(),
+                        server_file_name(),
+                    ))
+        })
+        .await
+        .unwrap_or(false);
+        if !valid_proc {
             return false;
         }
     }
@@ -151,15 +165,19 @@ async fn probe_tcp(addr: &str) -> bool {
     )
 }
 
-/// 等待目标监听端口停止接受连接（确保更新重启后新版 `mesh-server` 可顺利绑定同一端口）。
-pub(super) async fn wait_port_released(addr: &str, timeout: Duration) {
+/// 等待目标监听端口停止接受连接（确保更新或重启后新版 `mesh-server` 可顺利绑定同一端口）。
+/// 返回 `true` 表示端口已释放，`false` 表示超时仍被占用。
+pub(super) async fn wait_port_released(addr: &str, timeout: Duration) -> bool {
     if addr.is_empty() {
-        return;
+        return true;
     }
     let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
+    loop {
         if !probe_tcp(addr).await {
-            return;
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
         }
         tokio::time::sleep(PORT_POLL_STEP).await;
     }
@@ -252,8 +270,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn is_ready_rejects_stale_server_json_with_dead_pid_on_reused_port() -> Result<(), String>
-    {
+    async fn is_ready_rejects_stale_and_unrelated_alive_pid_and_waits_port_release()
+    -> Result<(), String> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| e.to_string())?;
@@ -261,20 +279,36 @@ mod tests {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let server_json = dir.path().join("server.json");
 
-        // 模拟崩溃残留 server.json 且端口被无关服务占用（PID 不存在）-> 绝不误判为 running。
+        // 1. 模拟崩溃残留 server.json 且端口被无关服务占用（PID 不存在）-> 绝不误判为 running。
         let stale =
             format!(r#"{{"ws_url":"ws://{addr}/ws","listen_addr":"{addr}","pid":99999999}}"#);
         std::fs::write(&server_json, stale).map_err(|e| e.to_string())?;
-        assert!(!super::is_ready(dir.path()).await);
+        assert!(!super::is_ready(dir.path(), None, None).await);
 
-        // 存活 PID + 端口可连 -> 判定就绪。
+        // 2. PID 存活且端口可连，但进程可执行文件不是 mesh-server（复用假 PID）-> 必须拒绝。
         let alive = format!(
             r#"{{"ws_url":"ws://{addr}/ws","listen_addr":"{addr}","pid":{}}}"#,
             std::process::id()
         );
         std::fs::write(&server_json, alive).map_err(|e| e.to_string())?;
-        assert!(super::is_ready(dir.path()).await);
+        assert!(!super::is_ready(dir.path(), None, None).await);
+
+        // 3. 存活 PID 且可执行路径与目标二进制一致 + 端口可连 -> 判定就绪；或属于本进程直接托管的存活子进程 PID -> 判定就绪。
+        let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        assert!(super::is_ready(dir.path(), Some(&current_exe), None).await);
+        assert!(super::is_ready(dir.path(), None, Some(std::process::id())).await);
+
+        // 4. 端口持续占用时 wait_port_released 超时返回 false，释放后返回 true。
+        let addr_str = addr.to_string();
+        assert!(
+            !super::wait_port_released(&addr_str, std::time::Duration::from_millis(80)).await,
+            "端口仍被监听时必须返回 false"
+        );
         drop(listener);
+        assert!(
+            super::wait_port_released(&addr_str, std::time::Duration::from_secs(1)).await,
+            "监听释放后应返回 true"
+        );
         Ok(())
     }
 }
