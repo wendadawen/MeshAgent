@@ -9,12 +9,12 @@ use std::sync::{Arc, Mutex};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use mesh_protocol::{Event, EventEnvelope, ImageAttachment};
-use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use tracing::warn;
 
-use crate::storage::secrets::{ensure_private_dir, io_err, write_private_atomic_io};
+use crate::fs_util::{ensure_private_dir, write_private_atomic_mkdir};
 use crate::storage::sqlite::codec::{codec_err, event_type_name, query_err};
+use crate::storage::sqlite::fs_err;
 use crate::storage::traits::StoreError;
 
 const BLOB_REF_PREFIX: &str = "mesh-blob:sha256:";
@@ -32,11 +32,11 @@ pub(super) struct BlobTracker(Arc<Mutex<BlobTrackerState>>);
 
 impl BlobTracker {
     pub(super) fn commit_gen(&self) -> u64 {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).commit_gen
+        crate::util::lock_unpoisoned(&self.0).commit_gen
     }
 
     fn acquire(&self, digest: String) -> BlobRefGuard {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = crate::util::lock_unpoisoned(&self.0);
         *state.in_flight.entry(digest.clone()).or_insert(0) += 1;
         BlobRefGuard {
             tracker: self.clone(),
@@ -53,7 +53,7 @@ pub(super) struct BlobRefGuard {
 
 impl Drop for BlobRefGuard {
     fn drop(&mut self) {
-        let mut state = self.tracker.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = crate::util::lock_unpoisoned(&self.tracker.0);
         state.commit_gen = state.commit_gen.wrapping_add(1);
         if let Some(count) = state.in_flight.get_mut(&self.digest) {
             if *count <= 1 {
@@ -73,7 +73,7 @@ fn remove_blob_if_inactive(
     path: &Path,
     seen_gen: u64,
 ) -> Result<bool, std::io::Error> {
-    let state = tracker.0.lock().unwrap_or_else(|e| e.into_inner());
+    let state = crate::util::lock_unpoisoned(&tracker.0);
     if state.commit_gen != seen_gen || state.in_flight.get(digest).copied().unwrap_or(0) > 0 {
         return Ok(false);
     }
@@ -119,7 +119,7 @@ fn store_blob(
     attachments_dir: &Path,
     raw: &[u8],
 ) -> Result<(String, Option<PathBuf>, BlobRefGuard), StoreError> {
-    let hex_digest = hex::encode(Sha256::digest(raw));
+    let hex_digest = crate::util::sha256_hex(raw);
     let Some(path) = blob_path(attachments_dir, &hex_digest) else {
         return Err(StoreError::Query("生成附件摘要路径失败".into()));
     };
@@ -129,14 +129,14 @@ fn store_blob(
     if path.is_file() {
         return Ok((blob_ref, None, guard));
     }
-    ensure_private_dir(attachments_dir)?;
+    ensure_private_dir(attachments_dir).map_err(fs_err)?;
     // 若与启动期空桶回收等路径并发撞上 NotFound，允许重试一次重建桶目录。
-    let write_res = match write_private_atomic_io(&path, raw) {
+    let write_res = match write_private_atomic_mkdir(&path, raw) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if path.is_file() {
                 return Ok((blob_ref, None, guard));
             }
-            write_private_atomic_io(&path, raw)
+            write_private_atomic_mkdir(&path, raw)
         }
         other => other,
     };
@@ -144,7 +144,7 @@ fn store_blob(
         if path.is_file() {
             return Ok((blob_ref, None, guard));
         }
-        return Err(io_err(err));
+        return Err(fs_err(err));
     }
     Ok((blob_ref, Some(path), guard))
 }

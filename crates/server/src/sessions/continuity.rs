@@ -30,16 +30,7 @@ pub(super) struct DisconnectedTail {
     pub switch_boundary: Option<(u64, ProviderKind)>,
 }
 
-pub(super) fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
+pub(super) use crate::util::truncate_utf8;
 
 fn truncate_to_chars(buf: &mut String, max_chars: usize) {
     if let Some((idx, _)) = buf.char_indices().nth(max_chars) {

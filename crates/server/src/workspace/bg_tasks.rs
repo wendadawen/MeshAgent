@@ -39,12 +39,7 @@ async fn wait_commands(tasks: &[Arc<ManagedTask>]) {
     let wait = async {
         for task in tasks {
             if task.kind == BgTaskKind::Command
-                && task
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .pid
-                    .is_some()
+                && crate::util::lock_unpoisoned(&task.state).pid.is_some()
             {
                 task.cancel.closed().await;
             }
@@ -120,17 +115,11 @@ impl BackgroundTaskManager {
 
     /// 取消归档会话时解除后台任务封禁。
     pub fn reopen_session(&self, session_id: &str) {
-        self.closed_sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(session_id);
+        crate::util::lock_unpoisoned(&self.closed_sessions).remove(session_id);
     }
 
     pub(crate) fn is_session_closed(&self, session_id: &str) -> bool {
-        self.closed_sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(session_id)
+        crate::util::lock_unpoisoned(&self.closed_sessions).contains(session_id)
     }
 
     /// 启动恢复：仅恢复有效未归档会话的持久化命令与定时器，并清理失效快照。
@@ -140,7 +129,7 @@ impl BackgroundTaskManager {
 
     /// 注入任务完工唤醒回调（由 `lib.rs` 装配到 `SessionManager::send_system_message`）。
     pub fn set_wake_callback(&self, cb: BgWakeCallback) {
-        let mut guard = self.on_wake.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = crate::util::lock_unpoisoned(&self.on_wake);
         *guard = Some(cb);
     }
 
@@ -350,7 +339,7 @@ impl BackgroundTaskManager {
         max_chars: usize,
     ) -> Result<(String, bool), WorkspaceError> {
         let task = self.find_task(session_id, task_id).await?;
-        let guard = task.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = crate::util::lock_unpoisoned(&task.state);
         Ok(guard.log.text_and_truncated(max_chars.clamp(256, 65_536)))
     }
 
@@ -365,9 +354,7 @@ impl BackgroundTaskManager {
             .find_task(session_id, task_id)
             .await
             .map_err(|e| e.to_string())?;
-        task.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        crate::util::lock_unpoisoned(&task.state)
             .log
             .append_line(line);
         Ok(())
@@ -451,10 +438,7 @@ impl BackgroundTaskManager {
         let mut commands = Vec::new();
         let pending_gate = {
             let _io_guard = io_lock.lock().await;
-            self.closed_sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(session_id.to_owned());
+            crate::util::lock_unpoisoned(&self.closed_sessions).insert(session_id.to_owned());
             let removed_gate =
                 take_and_cancel_session(&self.tasks, session_id, &mut commands).await;
             let wake_gate = removed_gate.or_else(|| self.wake_gates.get_existing(session_id));

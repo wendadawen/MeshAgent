@@ -15,7 +15,6 @@ mod git_diff_filter;
 pub mod git_graph;
 pub mod keep_awake;
 pub mod loopback_mcp;
-pub mod private_fs;
 pub mod proc_tree;
 pub mod traits;
 pub mod web;
@@ -27,6 +26,8 @@ pub mod web_dialog;
 mod web_http;
 pub mod web_proxy;
 mod web_stream;
+#[cfg(test)]
+mod web_test_support;
 mod web_window;
 pub mod worktree;
 

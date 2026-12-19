@@ -1,7 +1,6 @@
 //! 核心回归 E2E：显式 `StreamResync` 闭环、Worktree 归档回收与脏目录保护、WebControl 与受控文件上传安全校验。
 
 use std::path::Path;
-use std::process::Command as StdCommand;
 use std::time::Duration;
 
 use crate::common::*;
@@ -12,36 +11,6 @@ use mesh_protocol::{
 };
 use mesh_transport::{Channel, Dialer, Endpoint, MeshDialer};
 use tokio::time::timeout;
-
-fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let mut cmd = StdCommand::new("git");
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_PREFIX",
-    ] {
-        cmd.env_remove(key);
-    }
-    let output = cmd
-        .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false"])
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .map_err(|err| format!("执行 git {} 失败: {err}", args.join(" ")))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {} 失败: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
 
 async fn send_wire(ch: &dyn Channel, frame: &ClientFrame) -> Result<(), String> {
     let bytes = serde_json::to_vec(frame).map_err(|e| e.to_string())?;

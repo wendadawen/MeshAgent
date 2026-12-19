@@ -14,12 +14,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio_tungstenite::tungstenite::http::Uri;
 
-use crate::workspace::private_fs::{
+use crate::fs_util::{
     ensure_real_dir, ensure_runtime_subdir, remove_verified_file, write_private_atomic,
 };
 
 const PLAYWRIGHT_MCP_VERSION: &str = "0.0.87";
-const PLAYWRIGHT_MCP_PACKAGE: &str = "@playwright/mcp@0.0.87";
 const BROWSER_MCP_CONFIG_PREFIX: &str = "pw-";
 pub(crate) const BROWSER_TOKEN_FILE_ENV: &str = "MESH_BROWSER_CDP_TOKEN_FILE";
 pub(crate) const BROWSER_TOKEN_ENV: &str = "MESH_BROWSER_CDP_TOKEN";
@@ -133,14 +132,14 @@ fn build_playwright_command(
     }
     let npx = find_binary(enriched_path, &["npx.cmd", "npx.exe", "npx"])
         .ok_or_else(|| "未找到 npx（请安装 Node.js 以启用默认浏览器 MCP）".to_owned())?;
+    let package = format!("@playwright/mcp@{PLAYWRIGHT_MCP_VERSION}");
     let mut cmd = Command::new(npx);
-    cmd.args(["-y", PLAYWRIGHT_MCP_PACKAGE, "--config"])
-        .arg(config_path);
+    cmd.args(["-y", &package, "--config"]).arg(config_path);
     Ok(cmd)
 }
 
 fn find_cached_playwright_cli() -> Option<PathBuf> {
-    let home = crate::workspace::external_files::home_dir().ok()?;
+    let home = crate::util::home_dir()?;
     find_cached_playwright_cli_in(&home.join(".npm/_npx"))
 }
 

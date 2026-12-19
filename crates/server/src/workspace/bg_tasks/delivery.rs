@@ -140,11 +140,7 @@ impl BackgroundTaskManager {
             {
                 return true;
             }
-            let cb = self
-                .on_wake
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let cb = crate::util::lock_unpoisoned(&self.on_wake).clone();
             let mut stopping = self.stopping.subscribe();
             let result = match cb {
                 Some(cb) => tokio::select! {
@@ -192,10 +188,7 @@ impl BackgroundTaskManager {
             return false;
         }
         let mut guard = self.tasks.lock().await;
-        task.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .wake_pending = None;
+        crate::util::lock_unpoisoned(&task.state).wake_pending = None;
         prune_finished_locked(&mut guard, sid, None);
         tracing::debug!(session_id = sid, task_id = %task.id, "唤醒投递已确认并落盘");
         true

@@ -112,9 +112,7 @@ impl Engine {
     }
 }
 
-pub(super) fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
-}
+pub(super) use crate::util::now_ms;
 
 pub(super) fn map_store(err: StoreError) -> SessionError {
     SessionError::Storage(err.to_string())
@@ -254,7 +252,7 @@ async fn publish_session(engine: &Engine, session: &Session) -> Result<(), Sessi
     Ok(())
 }
 
-/// 拼装可读的模型参数标签（如 `grok-4.7 · 256k · medium · fast`），记录于回合页脚。
+/// 拼装可读的模型参数标签（如 `gpt-5 · 256k · medium · fast`），记录于回合页脚。
 pub(super) fn format_model_label(session: &Session) -> String {
     let mut label = session.model.clone();
     if let Some(tier) = session.context_tier.as_deref().filter(|s| !s.is_empty()) {

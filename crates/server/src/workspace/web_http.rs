@@ -331,8 +331,8 @@ mod tests {
             Some("ws://[::1]:9222/devtools/page/1".to_owned())
         );
         assert_eq!(
-            validate_cdp_navigate_url("github.com/wendadawen").ok(),
-            Some("https://github.com/wendadawen".to_owned())
+            validate_cdp_navigate_url("github.com/example").ok(),
+            Some("https://github.com/example".to_owned())
         );
         assert_eq!(
             validate_cdp_navigate_url("localhost:5173").ok(),

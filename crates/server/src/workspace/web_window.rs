@@ -1,4 +1,6 @@
 //! 宿主机真 Chrome 窗口模式判定、标签前置激活与历史前进/后退 CDP 辅助。
+//!
+//! 其中基于 `osascript` 的窗口前置激活与隐藏仅 macOS 生效，其他平台降级为 no-op。
 
 use std::time::Duration;
 

@@ -83,12 +83,6 @@ pub(super) fn screencast_params_with_quality(vp: CdpViewport, quality: u8) -> Va
     })
 }
 
-/// 构造 `Page.startScreencast` 参数（默认质量）。
-#[cfg(test)]
-pub(super) fn screencast_params(vp: CdpViewport) -> Value {
-    screencast_params_with_quality(vp, CDP_STREAM_JPEG_QUALITY)
-}
-
 pub(super) fn capture_screenshot_hi_res_params() -> Value {
     json!({
         "format": "webp",
@@ -511,7 +505,7 @@ mod tests {
         assert_eq!(vp.dpr, 2);
         assert!(vp.mobile);
         assert_eq!(vp.screencast_pixels(), (780, 960));
-        let sc = screencast_params(vp);
+        let sc = screencast_params_with_quality(vp, CDP_STREAM_JPEG_QUALITY);
         assert_eq!(sc["quality"], CDP_STREAM_JPEG_QUALITY);
         assert_eq!(sc["maxWidth"], 780);
         assert_eq!(sc["maxHeight"], 960);

@@ -455,17 +455,11 @@ async fn archive_waits_for_inflight_wake_outside_tasks_lock() -> Result<(), Stri
                 .is_ok(),
             "唤醒回调执行期间全局任务表锁必须处于释放状态"
         );
-        if let Some(tx) = entered_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(tx) = crate::util::lock_unpoisoned(&entered_tx).take() {
             let _ = tx.send(());
         }
-        let _ = release_rx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .recv_timeout(Duration::from_secs(2));
-        order_cb
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push("wake_done");
+        let _ = crate::util::lock_unpoisoned(&release_rx).recv_timeout(Duration::from_secs(2));
+        crate::util::lock_unpoisoned(&order_cb).push("wake_done");
         Box::pin(std::future::ready(Ok(())))
     }));
 
@@ -493,13 +487,10 @@ async fn archive_waits_for_inflight_wake_outside_tasks_lock() -> Result<(), Stri
     tokio::time::timeout(Duration::from_secs(2), archive_fut)
         .await
         .map_err(|_| "等待归档完成超时".to_owned())?;
-    order
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push("archive_done");
+    crate::util::lock_unpoisoned(&order).push("archive_done");
     wait_task_exit(&task).await?;
 
-    let recorded = order.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let recorded = crate::util::lock_unpoisoned(&order).clone();
     assert_eq!(recorded, vec!["wake_done", "archive_done"]);
     Ok(())
 }

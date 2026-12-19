@@ -77,9 +77,8 @@ pub(super) fn idem_key(raw: Option<&str>, prefix: &str) -> Result<Option<String>
 }
 
 pub(super) fn idem_fingerprint<T: serde::Serialize>(value: &T) -> String {
-    use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(value).unwrap_or_default();
-    hex::encode(Sha256::digest(bytes))
+    crate::util::sha256_hex(&bytes)
 }
 
 pub(super) enum ReserveOutcome {
@@ -163,7 +162,7 @@ impl IdempotencyCache {
     ) -> Result<Reservation, ReserveOutcome> {
         while let Some(k) = &key {
             let mut waiter = {
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let mut inner = crate::util::lock_unpoisoned(&self.inner);
                 inner.prune_expired();
                 match inner.entries.get(k) {
                     Some(Entry::Completed {
@@ -231,7 +230,7 @@ impl Reservation {
         let bytes = serde_json::to_vec(reply)
             .map(|v| v.len())
             .unwrap_or(MAX_SINGLE_ENTRY_BYTES + 1);
-        let mut inner = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = crate::util::lock_unpoisoned(&self.cache.inner);
         inner.prune_expired();
         if bytes > MAX_SINGLE_ENTRY_BYTES {
             if let Some(Entry::InFlight { tx, .. }) = inner.entries.remove(&key) {
@@ -270,10 +269,7 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         if let Some(key) = &self.key {
-            self.cache
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            crate::util::lock_unpoisoned(&self.cache.inner)
                 .entries
                 .remove(key);
         }

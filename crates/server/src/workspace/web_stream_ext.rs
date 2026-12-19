@@ -424,7 +424,7 @@ pub(super) fn run_cdp_loop_shutdown_msgs(
     ]
 }
 
-const MAX_PENDING_EVALS: usize = 32;
+pub(super) const MAX_PENDING_EVALS: usize = 32;
 
 pub(super) async fn dispatch_extract_selection(
     eval_id: u64,

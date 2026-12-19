@@ -226,3 +226,34 @@ pub fn queue_without(env: &EventEnvelope, session_id: &str, queue_id: &str) -> b
     env.session_id.as_deref() == Some(session_id)
         && matches!(&env.event, Event::QueueUpdated { queue } if queue.iter().all(|item| item.id != queue_id))
 }
+
+/// 在隔离 Git 环境变量下执行 `git -C <dir> <args...>`，供 hub E2E 用例复用。
+pub fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("git");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ] {
+        cmd.env_remove(key);
+    }
+    let output = cmd
+        .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false"])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|err| format!("执行 git {} 失败: {err}", args.join(" ")))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} 失败: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}

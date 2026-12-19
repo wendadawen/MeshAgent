@@ -5,7 +5,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::{broadcast, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -13,6 +13,7 @@ use super::WebPreviewManager;
 use crate::workspace::web_browser::ManagedBrowser;
 use crate::workspace::web_cdp::CdpViewport;
 use crate::workspace::web_proxy::WebCdpProxy;
+use crate::workspace::web_test_support::{mock_cdp_server, write_json};
 
 async fn mock_cdp_port(
     page_id: &str,
@@ -21,44 +22,28 @@ async fn mock_cdp_port(
     u16,
     tokio::sync::mpsc::UnboundedReceiver<()>,
 ) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let port = listener.local_addr().expect("addr").port();
     let (ws_tx, ws_rx) = tokio::sync::mpsc::unbounded_channel();
     let pid = page_id.to_owned();
-    let child = tokio::process::Command::new("sleep")
-        .arg("60")
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn");
-    let browser = ManagedBrowser::for_test(port, false, child);
-
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let pid = pid.clone();
+    let (browser, port) = mock_cdp_server(
+        false,
+        move |mut ws, _port| {
             let ws_tx = ws_tx.clone();
-            tokio::spawn(async move {
-                let mut peek = [0u8; 512];
-                let n = socket.peek(&mut peek).await.unwrap_or(0);
-                let head = String::from_utf8_lossy(&peek[..n]).into_owned();
-                if head.to_ascii_lowercase().contains("upgrade: websocket") {
-                    let Ok(mut ws) = tokio_tungstenite::accept_async(socket).await else {
-                        return;
-                    };
-                    let _ = ws_tx.send(());
-                    while let Some(Ok(Message::Text(text))) = ws.next().await {
-                        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-                        let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(1);
-                        let _ = ws
-                            .send(Message::Text(
-                                json!({"id": id, "result": {}}).to_string().into(),
-                            ))
-                            .await;
-                    }
-                    return;
+            async move {
+                let _ = ws_tx.send(());
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+                    let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(1);
+                    let _ = ws
+                        .send(Message::Text(
+                            json!({"id": id, "result": {}}).to_string().into(),
+                        ))
+                        .await;
                 }
-                let mut buf = [0u8; 1024];
-                let _ = socket.read(&mut buf).await;
-                let first = head.lines().next().unwrap_or("");
+            }
+        },
+        move |mut socket, first, port| {
+            let pid = pid.clone();
+            async move {
                 let body = if first.contains("/json/version") {
                     json!({"webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/b1")}).to_string()
                 } else {
@@ -71,14 +56,11 @@ async fn mock_cdp_port(
                     }])
                     .to_string()
                 };
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = socket.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
+                write_json(&mut socket, &body).await;
+            }
+        },
+    )
+    .await;
     (browser, port, ws_rx)
 }
 

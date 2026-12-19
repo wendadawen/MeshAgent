@@ -364,9 +364,9 @@ mod tests {
         hidden_models.insert(
             ProviderKind::Agy,
             vec![
-                " gemini-4-neon ".into(),
-                "gemini-4-neon".into(),
-                "claude-opus-5".into(),
+                " gemini-2.5-pro ".into(),
+                "gemini-2.5-pro".into(),
+                "claude-sonnet-4".into(),
             ],
         );
         let mut auto_compact = BTreeMap::new();
@@ -395,8 +395,8 @@ mod tests {
         assert_eq!(
             updated.model_prefs.hidden_models.get(&ProviderKind::Agy),
             Some(&vec![
-                "gemini-4-neon".to_string(),
-                "claude-opus-5".to_string()
+                "gemini-2.5-pro".to_string(),
+                "claude-sonnet-4".to_string()
             ])
         );
         assert!(

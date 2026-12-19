@@ -39,14 +39,8 @@ pub fn validate_request_id(raw: Option<&str>) -> Result<Option<&str>, String> {
 
 /// 按完整 UTF-8 字符边界截取前缀，返回 `(子串, 是否发生截断)`。
 pub fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> (&str, bool) {
-    if text.len() <= max_bytes {
-        return (text, false);
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&text[..end], true)
+    let prefix = crate::util::truncate_utf8(text, max_bytes);
+    (prefix, prefix.len() < text.len())
 }
 
 /// 按完整 UTF-8 字符边界截取末尾，返回 `(子串, 是否发生截断)`。
@@ -172,7 +166,7 @@ impl IdempotencyGuard {
     /// 写入成功结果并唤醒同键并发等待者。
     pub fn complete(mut self, value: Value) {
         let Some(key) = self.key.take() else { return };
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = crate::util::lock_unpoisoned(&self.state);
         let tx = st.in_flight.remove(&key);
         st.insert_completed(
             key,
@@ -191,9 +185,7 @@ impl IdempotencyGuard {
 impl Drop for IdempotencyGuard {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            crate::util::lock_unpoisoned(&self.state)
                 .in_flight
                 .remove(&key);
         }
@@ -246,7 +238,7 @@ impl IdempotencyCache {
         );
         loop {
             let mut waiter = {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = crate::util::lock_unpoisoned(&self.state);
                 if let Some(hit) = st.get_completed(&key, Instant::now()) {
                     return Err(hit);
                 }
@@ -279,7 +271,7 @@ impl IdempotencyCache {
 
     /// 清理指定会话的已完成去重缓存（会话归档/令牌吊销时调用）。
     pub fn remove_session(&self, session_id: &str) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = crate::util::lock_unpoisoned(&self.state);
         let mut retained_bytes = 0usize;
         st.entries.retain(|entry| {
             let keep = entry.key.0 != session_id;
@@ -293,7 +285,7 @@ impl IdempotencyCache {
 
     /// 清空全部缓存（服务停机时调用）。
     pub fn clear(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = crate::util::lock_unpoisoned(&self.state);
         st.entries.clear();
         st.total_bytes = 0;
     }
@@ -311,10 +303,7 @@ impl IdempotencyCache {
             tool.to_owned(),
             request_id.to_owned(),
         );
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_completed(&key, now)
+        crate::util::lock_unpoisoned(&self.state).get_completed(&key, now)
     }
 
     #[cfg(test)]
@@ -331,10 +320,14 @@ impl IdempotencyCache {
             tool.to_owned(),
             request_id.to_owned(),
         );
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert_completed(key, value, self.ttl, self.max_entries, self.max_bytes, now);
+        crate::util::lock_unpoisoned(&self.state).insert_completed(
+            key,
+            value,
+            self.ttl,
+            self.max_entries,
+            self.max_bytes,
+            now,
+        );
     }
 }
 

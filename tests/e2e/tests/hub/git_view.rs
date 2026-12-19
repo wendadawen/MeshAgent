@@ -1,41 +1,10 @@
 //! 通过真实 Hub RPC 与临时合成 Git 仓库，验证仓库子目录项目的只读 Git 状态、同名/中文/空格路径差异一致性与敏感路径拦截。
 
 use std::path::Path;
-use std::process::Command as StdCommand;
 
 use crate::common::*;
 use mesh_connector::ConnectorError;
 use mesh_protocol::{Command, ErrorCode, GitStatusFile, Reply};
-
-fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let mut cmd = StdCommand::new("git");
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_PREFIX",
-    ] {
-        cmd.env_remove(key);
-    }
-    let output = cmd
-        .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false"])
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .map_err(|err| format!("执行 git {} 失败: {err}", args.join(" ")))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {} 失败: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
 
 fn write_file(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {

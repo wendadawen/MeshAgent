@@ -9,8 +9,12 @@ use mesh_protocol::{CollabTurn, Event, EventEnvelope, ExternalMcpServer, LinkInf
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous};
 
-use crate::storage::secrets::{ensure_private_dir, precreate_private_file, tighten_private_file};
+use crate::fs_util::{ensure_private_dir, precreate_private_file, tighten_private_file};
 use crate::storage::traits::{AgentProfile, Store, StoreError, StoredLink};
+
+fn fs_err(err: impl std::fmt::Display) -> StoreError {
+    StoreError::Query(format!("私有文件读写失败: {err}"))
+}
 
 mod attachments;
 mod codec;
@@ -30,6 +34,8 @@ pub struct SqliteStore {
     pool: SqlitePool,
     attachments_dir: Option<PathBuf>,
     blob_tracker: attachments::BlobTracker,
+    #[cfg(test)]
+    fail_append_event: std::sync::atomic::AtomicBool,
 }
 
 impl SqliteStore {
@@ -38,8 +44,8 @@ impl SqliteStore {
         let db_path = data_dir.join("mesh.db");
         let existed = db_path.exists();
         if !existed {
-            ensure_private_dir(data_dir)?;
-            precreate_private_file(&db_path)?;
+            ensure_private_dir(data_dir).map_err(fs_err)?;
+            precreate_private_file(&db_path).map_err(fs_err)?;
         }
         let options = SqliteConnectOptions::new()
             .filename(&db_path)
@@ -51,10 +57,10 @@ impl SqliteStore {
             .pragma("mmap_size", "268435456");
         let attachments_dir = data_dir.join("attachments");
         let store = Self::connect(options, false, Some(attachments_dir)).await?;
-        ensure_private_dir(data_dir)?;
-        tighten_private_file(&db_path)?;
-        tighten_private_file(&data_dir.join("mesh.db-wal"))?;
-        tighten_private_file(&data_dir.join("mesh.db-shm"))?;
+        ensure_private_dir(data_dir).map_err(fs_err)?;
+        tighten_private_file(&db_path).map_err(fs_err)?;
+        tighten_private_file(&data_dir.join("mesh.db-wal")).map_err(fs_err)?;
+        tighten_private_file(&data_dir.join("mesh.db-shm")).map_err(fs_err)?;
         // 启动时自动清理上次异常崩溃或事务回滚可能遗留的孤儿图片附件。
         if let Err(err) = store.prune_orphan_attachments().await {
             tracing::warn!("启动清理孤儿图片附件失败: {err}");
@@ -96,7 +102,15 @@ impl SqliteStore {
             pool,
             attachments_dir,
             blob_tracker: attachments::BlobTracker::default(),
+            #[cfg(test)]
+            fail_append_event: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_append_event_for_test(&self, fail: bool) {
+        self.fail_append_event
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
     async fn prepare_pool(pool: &SqlitePool, memory: bool) -> Result<(), StoreError> {
@@ -335,6 +349,13 @@ impl Store for SqliteStore {
         session_id: Option<&str>,
         event: Event,
     ) -> Result<EventEnvelope, StoreError> {
+        #[cfg(test)]
+        if self
+            .fail_append_event
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Query("模拟 TurnFinished 写盘失败".into()));
+        }
         codec::write_event(
             &self.pool,
             &self.blob_tracker,

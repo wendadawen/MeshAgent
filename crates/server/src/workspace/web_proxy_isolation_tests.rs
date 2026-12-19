@@ -6,13 +6,12 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::workspace::web::WebPreviewManager;
-use crate::workspace::web_browser::ManagedBrowser;
 use crate::workspace::web_proxy::WebCdpProxy;
+use crate::workspace::web_test_support::{mock_cdp_server, write_json};
 
 async fn recv_json(
     ws: &mut tokio_tungstenite::WebSocketStream<
@@ -41,150 +40,130 @@ async fn send_and_recv(
 
 #[tokio::test]
 async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolation() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    let child = tokio::process::Command::new("sleep")
-        .arg("60")
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn");
-    let browser = ManagedBrowser::for_test(port, false, child);
     let upstream_log: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let log_srv = Arc::clone(&upstream_log);
 
     // 模拟上游浏览器：覆盖 Playwright 握手、waitingForDebugger 释放、openerId 弹窗继承与复合 id 响应。
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
+    let (browser, _port) = mock_cdp_server(
+        false,
+        move |mut ws, _port| {
             let log_conn = Arc::clone(&log_srv);
-            tokio::spawn(async move {
-                let mut peek = [0u8; 512];
-                let n = socket.peek(&mut peek).await.unwrap_or(0);
-                let head = String::from_utf8_lossy(&peek[..n]).into_owned();
-                if head.to_ascii_lowercase().contains("upgrade: websocket") {
-                    let Ok(mut ws) = tokio_tungstenite::accept_async(socket).await else {
-                        return;
-                    };
-                    while let Some(Ok(Message::Text(text))) = ws.next().await {
-                        let v: Value = serde_json::from_str(&text).unwrap_or_default();
-                        log_conn.lock().expect("log").push(v.clone());
-                        let id = v.get("id").cloned().unwrap_or(json!(0));
-                        match v.get("method").and_then(Value::as_str) {
-                            Some("Target.setAutoAttach") => {
-                                // 先回复 setAutoAttach，再推送他会话 waitingForDebugger 与自有 openerId 弹窗。
-                                for ev in [
-                                    json!({"id": id, "result": {}}),
-                                    json!({
-                                        "method": "Target.attachedToTarget",
-                                        "params": {
-                                            "sessionId": "sid-b-wait",
-                                            "targetInfo": {"targetId": "t-b", "type": "page"},
-                                            "waitingForDebugger": true
+            async move {
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let v: Value = serde_json::from_str(&text).unwrap_or_default();
+                    log_conn.lock().expect("log").push(v.clone());
+                    let id = v.get("id").cloned().unwrap_or(json!(0));
+                    match v.get("method").and_then(Value::as_str) {
+                        Some("Target.setAutoAttach") => {
+                            // 先回复 setAutoAttach，再推送他会话 waitingForDebugger 与自有 openerId 弹窗。
+                            for ev in [
+                                json!({"id": id, "result": {}}),
+                                json!({
+                                    "method": "Target.attachedToTarget",
+                                    "params": {
+                                        "sessionId": "sid-b-wait",
+                                        "targetInfo": {"targetId": "t-b", "type": "page"},
+                                        "waitingForDebugger": true
+                                    }
+                                }),
+                                json!({
+                                    "method": "Target.targetCreated",
+                                    "params": {
+                                        "targetInfo": {
+                                            "targetId": "t-popup",
+                                            "type": "page",
+                                            "openerId": "t-a"
                                         }
-                                    }),
+                                    }
+                                }),
+                                json!({
+                                    "method": "Target.attachedToTarget",
+                                    "params": {
+                                        "sessionId": "sid-popup",
+                                        "targetInfo": {
+                                            "targetId": "t-popup",
+                                            "type": "page",
+                                            "openerId": "t-a"
+                                        },
+                                        "waitingForDebugger": true
+                                    }
+                                }),
+                            ] {
+                                let _ = ws.send(Message::Text(ev.to_string().into())).await;
+                            }
+                        }
+                        Some("Target.getTargets") => {
+                            let _ = ws
+                                .send(Message::Text(
                                     json!({
-                                        "method": "Target.targetCreated",
-                                        "params": {
-                                            "targetInfo": {
-                                                "targetId": "t-popup",
-                                                "type": "page",
-                                                "openerId": "t-a"
-                                            }
+                                        "id": id,
+                                        "result": {
+                                            "targetInfos": [
+                                                {"targetId": "t-a", "type": "page", "url": "https://a.example"},
+                                                {"targetId": "t-b", "type": "page", "url": "https://b.example"}
+                                            ]
                                         }
-                                    }),
-                                    json!({
-                                        "method": "Target.attachedToTarget",
-                                        "params": {
-                                            "sessionId": "sid-popup",
-                                            "targetInfo": {
-                                                "targetId": "t-popup",
-                                                "type": "page",
-                                                "openerId": "t-a"
-                                            },
-                                            "waitingForDebugger": true
-                                        }
-                                    }),
-                                ] {
-                                    let _ = ws.send(Message::Text(ev.to_string().into())).await;
-                                }
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                        }
+                        Some("Target.createTarget") => {
+                            // 插入同 id 的已附着页内响应，验证复合键不会误删根连接 pending_create_ids。
+                            for ev in [
+                                json!({"id": id, "sessionId": "sid-popup", "result": {"fromPage": true}}),
+                                json!({"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "t-b"}}}),
+                                json!({"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": "t-b"}}}),
+                                json!({"method": "Target.attachedToTarget", "params": {"sessionId": "sid-b", "targetInfo": {"targetId": "t-b"}}}),
+                                json!({"method": "Target.attachedToTarget", "params": {"sessionId": "sid-unowned", "targetInfo": {"targetId": "t-user"}}}),
+                                json!({"method": "Target.targetDestroyed", "params": {"targetId": "t-b"}}),
+                                json!({"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "t-a"}}}),
+                                json!({"id": id, "result": {"targetId": "t-new"}}),
+                            ] {
+                                let _ = ws.send(Message::Text(ev.to_string().into())).await;
                             }
-                            Some("Target.getTargets") => {
-                                let _ = ws
-                                    .send(Message::Text(
-                                        json!({
-                                            "id": id,
-                                            "result": {
-                                                "targetInfos": [
-                                                    {"targetId": "t-a", "type": "page", "url": "https://a.example"},
-                                                    {"targetId": "t-b", "type": "page", "url": "https://b.example"}
-                                                ]
-                                            }
-                                        })
-                                        .to_string()
-                                        .into(),
-                                    ))
-                                    .await;
+                        }
+                        _ => {
+                            let mut reply = json!({"id": id, "result": {}});
+                            if let Some(sid) = v.get("sessionId") {
+                                reply["sessionId"] = sid.clone();
                             }
-                            Some("Target.createTarget") => {
-                                // 插入同 id 的已附着页内响应，验证复合键不会误删根连接 pending_create_ids。
-                                for ev in [
-                                    json!({"id": id, "sessionId": "sid-popup", "result": {"fromPage": true}}),
-                                    json!({"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "t-b"}}}),
-                                    json!({"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": "t-b"}}}),
-                                    json!({"method": "Target.attachedToTarget", "params": {"sessionId": "sid-b", "targetInfo": {"targetId": "t-b"}}}),
-                                    json!({"method": "Target.attachedToTarget", "params": {"sessionId": "sid-unowned", "targetInfo": {"targetId": "t-user"}}}),
-                                    json!({"method": "Target.targetDestroyed", "params": {"targetId": "t-b"}}),
-                                    json!({"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "t-a"}}}),
-                                    json!({"id": id, "result": {"targetId": "t-new"}}),
-                                ] {
-                                    let _ = ws.send(Message::Text(ev.to_string().into())).await;
-                                }
-                            }
-                            _ => {
-                                let mut reply = json!({"id": id, "result": {}});
-                                if let Some(sid) = v.get("sessionId") {
-                                    reply["sessionId"] = sid.clone();
-                                }
-                                let _ = ws.send(Message::Text(reply.to_string().into())).await;
-                            }
+                            let _ = ws.send(Message::Text(reply.to_string().into())).await;
                         }
                     }
-                    return;
                 }
-                let mut buf = [0u8; 1024];
-                let _ = socket.read(&mut buf).await;
-                let first = head.lines().next().unwrap_or("");
-                let body = if first.contains("/json/version") {
-                    json!({
-                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/b-iso")
-                    })
-                    .to_string()
-                } else {
-                    json!([
-                        {
-                            "id": "t-a",
-                            "type": "page",
-                            "title": "A",
-                            "url": "https://a.example",
-                            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/t-a")
-                        },
-                        {
-                            "id": "t-b",
-                            "type": "page",
-                            "title": "B",
-                            "url": "https://b.example",
-                            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/t-b")
-                        }
-                    ])
-                    .to_string()
-                };
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = socket.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
+            }
+        },
+        move |mut socket, first, port| async move {
+            let body = if first.contains("/json/version") {
+                json!({
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/b-iso")
+                })
+                .to_string()
+            } else {
+                json!([
+                    {
+                        "id": "t-a",
+                        "type": "page",
+                        "title": "A",
+                        "url": "https://a.example",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/t-a")
+                    },
+                    {
+                        "id": "t-b",
+                        "type": "page",
+                        "title": "B",
+                        "url": "https://b.example",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/t-b")
+                    }
+                ])
+                .to_string()
+            };
+            write_json(&mut socket, &body).await;
+        },
+    )
+    .await;
 
     let dir = std::env::temp_dir().join(format!("mesh-web-iso-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("mkdir");
@@ -260,8 +239,7 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
     let canonical_out =
         std::fs::canonicalize(dir.join("browser-output")).expect("canonical browser-output");
     let expected_owner_dir = {
-        use sha2::{Digest, Sha256};
-        let digest = hex::encode(Sha256::digest(b"sess-a"));
+        let digest = crate::util::sha256_hex(b"sess-a");
         canonical_out
             .join(&digest[..16])
             .to_string_lossy()

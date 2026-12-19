@@ -118,34 +118,6 @@ pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str) {
 /// 分发全部工作区指令（目录、文件、Git、Worktree、进程树与后台任务）。
 pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
     match command {
-        Command::ListDirs { path } => {
-            let listing = match state.fs.list_dirs(path.as_deref()).await {
-                Ok(listing) => listing,
-                Err(error) => return fail(error),
-            };
-            let selection_error = state
-                .sessions
-                .validate_project_dir(&listing.current)
-                .await
-                .err()
-                .map(|error| ErrorPayload::from(error).detail);
-            ok(Reply::Dirs {
-                current: listing.current,
-                parent: listing.parent,
-                entries: listing.entries,
-                selection_error,
-            })
-        }
-        Command::WorkspaceListFiles { session_id, path } => {
-            let root = match session_root_dir(state, &session_id).await {
-                Ok(dir) => dir,
-                Err(err) => return fail(err),
-            };
-            match state.fs.list_files(&root, path.as_deref()).await {
-                Ok(entries) => ok(Reply::WorkspaceFiles { entries }),
-                Err(err) => fail(err),
-            }
-        }
         Command::WorkspaceReadFile { session_id, path } => {
             read_workspace_file_scoped(state, &session_id, &path).await
         }
@@ -157,15 +129,39 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
         } => {
             read_workspace_file_chunk(state, &session_id, &path, offset, revision.as_deref()).await
         }
+        other => match dispatch_inner(state, other).await {
+            Ok(reply) => ok(reply),
+            Err(err) => fail(err),
+        },
+    }
+}
+
+async fn dispatch_inner(state: &AppState, command: Command) -> Result<Reply, ErrorPayload> {
+    match command {
+        Command::ListDirs { path } => {
+            let listing = state.fs.list_dirs(path.as_deref()).await?;
+            let selection_error = state
+                .sessions
+                .validate_project_dir(&listing.current)
+                .await
+                .err()
+                .map(|error| ErrorPayload::from(error).detail);
+            Ok(Reply::Dirs {
+                current: listing.current,
+                parent: listing.parent,
+                entries: listing.entries,
+                selection_error,
+            })
+        }
+        Command::WorkspaceListFiles { session_id, path } => {
+            let root = session_root_dir(state, &session_id).await?;
+            let entries = state.fs.list_files(&root, path.as_deref()).await?;
+            Ok(Reply::WorkspaceFiles { entries })
+        }
         Command::WorkspaceSearchFiles { session_id, query } => {
-            let root = match session_root_dir(state, &session_id).await {
-                Ok(dir) => dir,
-                Err(err) => return fail(err),
-            };
-            match state.fs.search_files(&root, &query).await {
-                Ok(matches) => ok(Reply::WorkspaceSearch { matches }),
-                Err(err) => fail(err),
-            }
+            let root = session_root_dir(state, &session_id).await?;
+            let matches = state.fs.search_files(&root, &query).await?;
+            Ok(Reply::WorkspaceSearch { matches })
         }
         Command::WorkspaceGitGraph {
             session_id,
@@ -173,11 +169,8 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             branch,
             search,
         } => {
-            let root = match session_root_dir(state, &session_id).await {
-                Ok(dir) => dir,
-                Err(err) => return fail(err),
-            };
-            match state
+            let root = session_root_dir(state, &session_id).await?;
+            let data = state
                 .git
                 .git_graph(
                     &root,
@@ -185,18 +178,15 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
                     branch.as_deref(),
                     search.as_deref(),
                 )
-                .await
-            {
-                Ok(data) => ok(Reply::WorkspaceGitGraph {
-                    current_branch: data.current_branch,
-                    dirty_files: data.dirty_files,
-                    dirty_dirs: data.dirty_dirs,
-                    repo_root: data.repo_root,
-                    branches: data.branches,
-                    commits: data.commits,
-                }),
-                Err(err) => fail(err),
-            }
+                .await?;
+            Ok(Reply::WorkspaceGitGraph {
+                current_branch: data.current_branch,
+                dirty_files: data.dirty_files,
+                dirty_dirs: data.dirty_dirs,
+                repo_root: data.repo_root,
+                branches: data.branches,
+                commits: data.commits,
+            })
         }
         Command::WorkspaceGitDiff {
             session_id,
@@ -204,18 +194,12 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             staged,
             ignore_whitespace,
         } => {
-            let root = match session_root_dir(state, &session_id).await {
-                Ok(dir) => dir,
-                Err(err) => return fail(err),
-            };
-            match state
+            let root = session_root_dir(state, &session_id).await?;
+            let (diff, truncated) = state
                 .git
                 .git_diff(&root, path.as_deref(), staged, ignore_whitespace)
-                .await
-            {
-                Ok((diff, truncated)) => ok(Reply::WorkspaceGitDiff { diff, truncated }),
-                Err(err) => fail(err),
-            }
+                .await?;
+            Ok(Reply::WorkspaceGitDiff { diff, truncated })
         }
         Command::WorkspaceGitCommit {
             session_id,
@@ -223,18 +207,12 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             path,
             ignore_whitespace,
         } => {
-            let root = match session_root_dir(state, &session_id).await {
-                Ok(dir) => dir,
-                Err(err) => return fail(err),
-            };
-            match state
+            let root = session_root_dir(state, &session_id).await?;
+            let detail = state
                 .git
                 .git_commit_detail(&root, &sha, path.as_deref(), ignore_whitespace)
-                .await
-            {
-                Ok(detail) => ok(Reply::WorkspaceGitCommit(detail)),
-                Err(err) => fail(err),
-            }
+                .await?;
+            Ok(Reply::WorkspaceGitCommit(detail))
         }
         Command::WorkspaceGitBranchDiff {
             session_id,
@@ -242,11 +220,8 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             path,
             ignore_whitespace,
         } => {
-            let root = match session_root_dir(state, &session_id).await {
-                Ok(dir) => dir,
-                Err(err) => return fail(err),
-            };
-            match state
+            let root = session_root_dir(state, &session_id).await?;
+            let detail = state
                 .git
                 .git_branch_diff(
                     &root,
@@ -254,25 +229,14 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
                     path.as_deref(),
                     ignore_whitespace,
                 )
-                .await
-            {
-                Ok(detail) => ok(Reply::WorkspaceGitBranchDiff(detail)),
-                Err(err) => fail(err),
-            }
+                .await?;
+            Ok(Reply::WorkspaceGitBranchDiff(detail))
         }
         Command::WorkspaceWorktreeList { session_id } => {
-            let root = match session_root_dir(state, &session_id).await {
-                Ok(dir) => dir,
-                Err(err) => return fail(err),
-            };
-            let cwds = match active_session_cwds(state).await {
-                Ok(cwds) => cwds,
-                Err(err) => return fail(err),
-            };
-            match state.git.list_worktrees(&root, &cwds).await {
-                Ok(worktrees) => ok(Reply::WorkspaceWorktrees { worktrees }),
-                Err(err) => fail(err),
-            }
+            let root = session_root_dir(state, &session_id).await?;
+            let cwds = active_session_cwds(state).await?;
+            let worktrees = state.git.list_worktrees(&root, &cwds).await?;
+            Ok(Reply::WorkspaceWorktrees { worktrees })
         }
         Command::WorkspaceWorktreeCreate {
             session_id,
@@ -281,15 +245,12 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             bind_session,
         } => {
             if bind_session {
-                let session = match state.sessions.get_session(&session_id).await {
-                    Ok(s) => s,
-                    Err(err) => return fail(err),
-                };
+                let session = state.sessions.get_session(&session_id).await?;
                 if session.archived {
-                    return fail(ErrorCode::SessionArchived);
+                    return Err(ErrorCode::SessionArchived.into());
                 }
                 if session.parent_id.is_some() {
-                    return fail(ErrorPayload::new(
+                    return Err(ErrorPayload::new(
                         ErrorCode::InvalidInput,
                         "子会话不能单独绑定隔离 Worktree",
                     ));
@@ -299,24 +260,17 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
                     mesh_protocol::SessionStatus::Running
                         | mesh_protocol::SessionStatus::WaitingApproval
                 ) {
-                    return fail(ErrorPayload::new(
+                    return Err(ErrorPayload::new(
                         ErrorCode::SessionBusy,
                         "会话运行中暂不能切换工作目录，请等待当前轮次结束",
                     ));
                 }
             }
-            let root = match session_root_dir(state, &session_id).await {
-                Ok(dir) => dir,
-                Err(err) => return fail(err),
-            };
-            let mut info = match state
+            let root = session_root_dir(state, &session_id).await?;
+            let mut info = state
                 .git
                 .create_worktree(&root, branch_name.as_deref(), base_ref.as_deref())
-                .await
-            {
-                Ok(info) => info,
-                Err(err) => return fail(err),
-            };
+                .await?;
             if bind_session {
                 if let Err(err) = state
                     .sessions
@@ -331,94 +285,65 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
                             "绑定 Worktree 失败后回滚删除失败: {rollback_err}"
                         );
                     }
-                    return fail(err);
+                    return Err(err.into());
                 }
                 info.active_sessions = info.active_sessions.saturating_add(1);
             }
-            ok(Reply::WorkspaceWorktreeCreated(info))
+            Ok(Reply::WorkspaceWorktreeCreated(info))
         }
         Command::WorkspaceWorktreeRemove { session_id, path } => {
-            let root = match session_root_dir(state, &session_id).await {
-                Ok(dir) => dir,
-                Err(err) => return fail(err),
-            };
-            let cwds = match active_session_cwds(state).await {
-                Ok(cwds) => cwds,
-                Err(err) => return fail(err),
-            };
-            match state.git.remove_worktree(&root, &path, &cwds).await {
-                Ok((removed, reason)) => ok(Reply::WorkspaceWorktreeRemoved { removed, reason }),
-                Err(err) => fail(err),
-            }
+            let root = session_root_dir(state, &session_id).await?;
+            let cwds = active_session_cwds(state).await?;
+            let (removed, reason) = state.git.remove_worktree(&root, &path, &cwds).await?;
+            Ok(Reply::WorkspaceWorktreeRemoved { removed, reason })
         }
         Command::WorkspaceWorktreePrune { session_id } => {
-            let root = match session_root_dir(state, &session_id).await {
-                Ok(dir) => dir,
-                Err(err) => return fail(err),
-            };
-            let cwds = match active_session_cwds(state).await {
-                Ok(cwds) => cwds,
-                Err(err) => return fail(err),
-            };
-            match state.git.prune_worktrees(&root, &cwds).await {
-                Ok((removed, skipped)) => ok(Reply::WorkspaceWorktreePruned { removed, skipped }),
-                Err(err) => fail(err),
-            }
+            let root = session_root_dir(state, &session_id).await?;
+            let cwds = active_session_cwds(state).await?;
+            let (removed, skipped) = state.git.prune_worktrees(&root, &cwds).await?;
+            Ok(Reply::WorkspaceWorktreePruned { removed, skipped })
         }
         Command::SessionProcessTree { session_id } => {
-            if let Err(err) = state.sessions.get_session(&session_id).await {
-                return fail(err);
-            }
+            state.sessions.get_session(&session_id).await?;
             let agent_pid = state.sessions.agent_pid(&session_id).await;
             let processes = proc_tree::list_session_processes(agent_pid).await;
-            ok(Reply::SessionProcessTree { processes })
+            Ok(Reply::SessionProcessTree { processes })
         }
         Command::KillSessionProcess { session_id, pid } => {
-            if let Err(err) = state.sessions.get_session(&session_id).await {
-                return fail(err);
-            }
+            state.sessions.get_session(&session_id).await?;
             let agent_pid = state.sessions.agent_pid(&session_id).await;
-            match proc_tree::kill_session_child_process(agent_pid, pid).await {
-                Ok(()) => ok(Reply::Ok),
-                Err(err) => fail(err),
-            }
+            proc_tree::kill_session_child_process(agent_pid, pid).await?;
+            Ok(Reply::Ok)
         }
         Command::BgTaskList { session_id } => {
-            if let Err(err) = state.sessions.get_session(&session_id).await {
-                return fail(err);
-            }
+            state.sessions.get_session(&session_id).await?;
             let tasks = state.bg_tasks.list(&session_id).await;
-            ok(Reply::BgTasks { tasks })
+            Ok(Reply::BgTasks { tasks })
         }
         Command::BgTaskLog {
             session_id,
             task_id,
         } => {
-            if let Err(err) = state.sessions.get_session(&session_id).await {
-                return fail(err);
-            }
-            match state.bg_tasks.read_log(&session_id, &task_id, 16_384).await {
-                Ok((log, truncated)) => ok(Reply::BgTaskLog {
-                    task_id,
-                    log,
-                    truncated,
-                }),
-                Err(err) => fail(err),
-            }
+            state.sessions.get_session(&session_id).await?;
+            let (log, truncated) = state
+                .bg_tasks
+                .read_log(&session_id, &task_id, 16_384)
+                .await?;
+            Ok(Reply::BgTaskLog {
+                task_id,
+                log,
+                truncated,
+            })
         }
         Command::BgTaskStop {
             session_id,
             task_id,
         } => {
-            if let Err(err) = state.sessions.get_session(&session_id).await {
-                return fail(err);
-            }
-            match state.bg_tasks.stop(&session_id, &task_id).await {
-                Ok(_) => ok(Reply::Ok),
-                Err(err) => fail(err),
-            }
+            state.sessions.get_session(&session_id).await?;
+            state.bg_tasks.stop(&session_id, &task_id).await?;
+            Ok(Reply::Ok)
         }
-        _ => fail(ErrorPayload::new(ErrorCode::InvalidInput, "未知工作区指令")),
+        _ => Err(ErrorPayload::new(ErrorCode::InvalidInput, "未知工作区指令")),
     }
 }
 

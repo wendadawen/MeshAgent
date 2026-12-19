@@ -9,6 +9,7 @@ use mesh_protocol::ExternalMcpServer;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
+use crate::fs_util::ensure_runtime_subdir;
 use crate::workspace::bg_tasks::BackgroundTaskManager;
 use crate::workspace::bg_tasks::guard::{
     DEFAULT_MCP_OUTPUT_MAX_BYTES, IdempotencyCache, truncate_utf8_tail, validate_request_id,
@@ -18,7 +19,6 @@ use crate::workspace::loopback_mcp::{
     BridgeResponse, StdioBridgeConfig, TokenBook, run_stdio_mcp_bridge, serve_loopback_rpc,
     sweep_orphan_tokens,
 };
-use crate::workspace::private_fs::ensure_runtime_subdir;
 
 /// 内置后台任务 MCP 保留名称。
 pub const BG_MCP_NAME: &str = "mesh_bg";
@@ -127,19 +127,13 @@ impl BgMcpServer {
 
     /// 吊销并回收指定会话的私有令牌文件与幂等缓存（供会话归档清理调用）。
     pub fn revoke_session(&self, session_id: &str) {
-        self.tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .revoke(session_id);
+        crate::util::lock_unpoisoned(&self.tokens).revoke(session_id);
         self.dedup.remove_session(session_id);
     }
 
     /// 停机或析构时回收全部由本实例签发的私有令牌文件与幂等缓存。
     pub fn cleanup_all_tokens(&self) {
-        self.tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .revoke_all();
+        crate::util::lock_unpoisoned(&self.tokens).revoke_all();
         self.dedup.clear();
     }
 
@@ -148,14 +142,11 @@ impl BgMcpServer {
             return None;
         }
         let dir = ensure_runtime_subdir(&self.data_dir, Some("bg-tokens")).ok()?;
-        self.tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .ensure(session_id, &dir, "", cwd)
+        crate::util::lock_unpoisoned(&self.tokens).ensure(session_id, &dir, "", cwd)
     }
 
     fn resolve_session(&self, token: &str) -> Option<(String, PathBuf)> {
-        let book = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        let book = crate::util::lock_unpoisoned(&self.tokens);
         book.resolve(token)
             .map(|(sid, cwd)| (sid.to_owned(), cwd.clone()))
     }

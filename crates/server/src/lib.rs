@@ -5,11 +5,13 @@
 //! - 核心：`sessions`（仅依赖 `storage` 与 `providers` 抽象接口）；
 //! - 上层：`gateway` 与 `team`（互不调用，仅向下组装）。
 
+pub mod fs_util;
 pub mod gateway;
 pub mod logging;
 pub mod sessions;
 pub mod storage;
 pub mod team;
+pub(crate) mod util;
 pub mod workspace;
 
 use std::path::{Path, PathBuf};
@@ -20,10 +22,10 @@ use mesh_providers::{AgyDriver, ClaudeDriver, CodexDriver, MockDriver, ProviderR
 use thiserror::Error;
 use tokio::sync::{Notify, oneshot};
 
+use crate::fs_util::{DataDirLock, acquire_data_dir_lock};
 use crate::gateway::{GatewayConfig, GatewayDeps};
 use crate::sessions::{SessionError, SessionManager};
 use crate::storage::SqliteStore;
-use crate::storage::secrets::{DataDirLock, acquire_data_dir_lock};
 use crate::team::TeamCoordinator;
 use crate::workspace::{
     BackgroundTaskManager, BgMcpServer, LocalFileSystem, LocalGitOps, WebCdpProxy,

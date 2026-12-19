@@ -275,7 +275,7 @@ impl OutboundWriter {
         if self.control_tx.is_closed() {
             return false;
         }
-        *self.heartbeat_ack.lock().unwrap_or_else(|e| e.into_inner()) = Some(ts);
+        *crate::util::lock_unpoisoned(&self.heartbeat_ack) = Some(ts);
         self.heartbeat_notify.notify_one();
         true
     }
@@ -313,10 +313,7 @@ impl OutboundWriter {
     }
 
     fn take_terminal(&self) -> Option<oneshot::Sender<Terminal>> {
-        self.terminal_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+        crate::util::lock_unpoisoned(&self.terminal_tx).take()
     }
 
     /// 以最高优先级插队写出 `Rejected` 后终止写任务，保证撤销通知不被在途写取消置毒。
@@ -348,10 +345,7 @@ async fn run_writer(
     let mut terminal_closed = false;
     let mut prefer_data = false;
     loop {
-        let pending_hb = heartbeat_ack
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let pending_hb = crate::util::lock_unpoisoned(&heartbeat_ack).take();
         let (frame, done) = if let Some(ts) = pending_hb {
             if let Ok(term) = terminal_rx.try_recv() {
                 match term {
@@ -366,7 +360,7 @@ async fn run_writer(
             }
             // 心跳与数据轮流让出，防止连续心跳饿死响应与事件帧；回填仅在槽仍空时放回，绝不覆盖更新的探活时间戳。
             if prefer_data && let Ok(item) = data_rx.try_recv() {
-                let mut slot = heartbeat_ack.lock().unwrap_or_else(|e| e.into_inner());
+                let mut slot = crate::util::lock_unpoisoned(&heartbeat_ack);
                 if slot.is_none() {
                     *slot = Some(ts);
                 }

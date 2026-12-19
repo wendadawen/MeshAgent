@@ -12,7 +12,7 @@ pub(super) fn sample_session(
         id: id.to_owned(),
         title: title.to_owned(),
         provider: ProviderKind::Agy,
-        model: "gemini-4-neon".to_owned(),
+        model: "gemini-2.5-pro".to_owned(),
         effort: Some("medium".to_owned()),
         fast: false,
         thinking: false,
@@ -415,7 +415,7 @@ async fn switch_profiles_and_batched_resume_commit() -> Result<(), StoreError> {
     // 1. 原子落盘 Agent 线程档案与切换事件。
     let profile = AgentProfile {
         provider: ProviderKind::Agy,
-        model: "gemini-4-neon".into(),
+        model: "gemini-2.5-pro".into(),
         effort: Some("medium".into()),
         fast: false,
         thinking: false,

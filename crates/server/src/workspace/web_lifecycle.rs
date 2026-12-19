@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use mesh_protocol::{CdpTargetInfo, WebBrowserInfo};
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::task::JoinHandle;
 
 use super::{CdpSocket, WebPreviewManager, connect_cdp_socket, now_millis};
@@ -14,9 +14,7 @@ use crate::workspace::web_browser::{
     cdp_close_tab, cdp_create_tab, launch_managed_browser, probe_cdp_port,
 };
 use crate::workspace::web_cdp::parse_cdp_target;
-use crate::workspace::web_http::{
-    HTTP_TIMEOUT, cdp_browser_endpoint, cdp_list_targets, cdp_version_json,
-};
+use crate::workspace::web_http::{HTTP_TIMEOUT, cdp_browser_endpoint, cdp_list_targets};
 use crate::workspace::web_window::{cdp_call_buffered, page_renders};
 
 #[path = "web_monitor.rs"]
@@ -55,7 +53,7 @@ impl WebPreviewManager {
                     (browser.port, browser.headed)
                 } else {
                     guard.take();
-                    self.reset_browser_meta().await;
+                    self.reset_browser_meta();
                     return empty_browser_info();
                 }
             } else {
@@ -65,7 +63,7 @@ impl WebPreviewManager {
         if !probe_cdp_port(port).await {
             return empty_browser_info();
         }
-        let Ok(targets) = self.raw_cdp_targets(port).await else {
+        let Ok(targets) = cdp_list_targets(port).await else {
             return empty_browser_info();
         };
         self.sync_zero_tab_state(targets.is_empty());
@@ -112,13 +110,10 @@ impl WebPreviewManager {
         &self,
         port: u16,
     ) -> Result<Vec<CdpTargetInfo>, WorkspaceError> {
-        let endpoint = self.browser_endpoint_for_port(port).await?;
-        let live = self.raw_cdp_targets(port).await?;
+        let endpoint = cdp_browser_endpoint(port).await?;
+        let live = cdp_list_targets(port).await?;
         self.last_port.store(port, Ordering::Relaxed);
-        *self
-            .browser_endpoint
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(endpoint.clone());
+        *crate::util::lock_unpoisoned(&self.browser_endpoint) = Some(endpoint.clone());
         self.sync_zero_tab_state(live.is_empty());
         if let Err(err) = self.ensure_monitor(&endpoint).await {
             tracing::warn!(port, "监听 Chrome 标签事件失败: {err}");
@@ -129,7 +124,7 @@ impl WebPreviewManager {
     pub async fn cdp_targets(&self, port: u16) -> Result<Vec<CdpTargetInfo>, WorkspaceError> {
         let _guard = self.browser.lock().await;
         self.check_instance(port).await?;
-        let live = self.raw_cdp_targets(port).await?;
+        let live = cdp_list_targets(port).await?;
         self.sync_zero_tab_state(live.is_empty());
         Ok(live)
     }
@@ -175,21 +170,18 @@ impl WebPreviewManager {
         if port == 0 {
             return;
         }
-        let Ok(live) = self.raw_cdp_targets(port).await else {
+        let Ok(live) = cdp_list_targets(port).await else {
             return;
         };
         let protected = self.protected_target_ids(&live).await;
         let evict_ids = {
-            let mut quota = self.quota.lock().unwrap_or_else(|e| e.into_inner());
+            let mut quota = crate::util::lock_unpoisoned(&self.quota);
             quota.prune_missing(&live);
             quota.eviction_candidates_for_add(owner_session_id, &live, &protected, 1)
         };
         for eid in evict_ids {
             if cdp_close_tab(port, &eid).await.is_ok() {
-                self.quota
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove_tab(&eid);
+                crate::util::lock_unpoisoned(&self.quota).remove_tab(&eid);
             }
         }
     }
@@ -206,12 +198,9 @@ impl WebPreviewManager {
         let _guard = self.browser.lock().await;
         self.check_instance(port).await?;
         let now = now_millis();
-        if let Ok(live) = self.raw_cdp_targets(port).await {
+        if let Ok(live) = cdp_list_targets(port).await {
             let protected = self.protected_target_ids(&live).await;
-            let (reused, evict_ids) = self
-                .quota
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            let (reused, evict_ids) = crate::util::lock_unpoisoned(&self.quota)
                 .cdp_new_tab_quota_prepare(owner_session_id, &live, &protected, url.is_none(), now);
             if let Some(target) = reused {
                 self.notify_targets_changed(Some(target.id.clone()));
@@ -219,31 +208,22 @@ impl WebPreviewManager {
             }
             for eid in evict_ids {
                 if cdp_close_tab(port, &eid).await.is_ok() {
-                    self.quota
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove_tab(&eid);
+                    crate::util::lock_unpoisoned(&self.quota).remove_tab(&eid);
                 }
             }
         }
         let target = open_target(port, url).await?;
-        self.quota
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_tab(&target.id, owner_session_id, now);
+        crate::util::lock_unpoisoned(&self.quota).record_tab(&target.id, owner_session_id, now);
         self.zero_tab_since_ms.store(0, Ordering::Relaxed);
         self.notify_targets_changed(Some(target.id.clone()));
         Ok(target)
     }
 
-    async fn reset_browser_meta(&self) {
+    fn reset_browser_meta(&self) {
         self.last_port.store(0, Ordering::Relaxed);
         self.zero_tab_since_ms.store(0, Ordering::Relaxed);
-        *self
-            .browser_endpoint
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        self.quota.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *crate::util::lock_unpoisoned(&self.browser_endpoint) = None;
+        crate::util::lock_unpoisoned(&self.quota).clear();
     }
 
     fn sync_zero_tab_state(&self, empty: bool) {
@@ -266,15 +246,11 @@ impl WebPreviewManager {
     async fn handle_browser_exited(&self, endpoint: &str) {
         let should_clear = {
             let mut guard = self.browser.lock().await;
-            let same = self
-                .browser_endpoint
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_deref()
-                == Some(endpoint);
+            let same =
+                crate::util::lock_unpoisoned(&self.browser_endpoint).as_deref() == Some(endpoint);
             if same {
                 guard.take();
-                self.reset_browser_meta().await;
+                self.reset_browser_meta();
             }
             same
         };
@@ -304,30 +280,24 @@ impl WebPreviewManager {
 
         let managed = {
             let mut guard = self.browser.lock().await;
-            if self
-                .browser_endpoint
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_deref()
-                != Some(endpoint)
-            {
+            if crate::util::lock_unpoisoned(&self.browser_endpoint).as_deref() != Some(endpoint) {
                 return true;
             }
             let Some(browser) = guard.as_mut() else {
-                self.reset_browser_meta().await;
+                self.reset_browser_meta();
                 return true;
             };
             let port = browser.port;
             if !browser.is_running() {
                 guard.take();
-                self.reset_browser_meta().await;
+                self.reset_browser_meta();
                 self.clear_all_streams().await;
                 self.notify_targets_changed(None);
                 return true;
             }
             // 在持锁下二次核实实时页面数，避免与并发 cdp_new_tab 竞争误杀。
             if zero_due {
-                match self.raw_cdp_targets(port).await {
+                match cdp_list_targets(port).await {
                     Ok(live) if !live.is_empty() => {
                         self.zero_tab_since_ms.store(0, Ordering::Relaxed);
                         return false;
@@ -340,7 +310,7 @@ impl WebPreviewManager {
             {
                 return false;
             }
-            self.reset_browser_meta().await;
+            self.reset_browser_meta();
             guard.take()
         };
 
@@ -359,11 +329,7 @@ impl WebPreviewManager {
     pub(super) async fn check_instance(&self, port: u16) -> Result<(), WorkspaceError> {
         if port > 0 && self.last_port.load(Ordering::Relaxed) == port {
             let endpoint = cdp_browser_endpoint(port).await?;
-            if self
-                .browser_endpoint
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_deref()
+            if crate::util::lock_unpoisoned(&self.browser_endpoint).as_deref()
                 == Some(endpoint.as_str())
             {
                 return Ok(());
@@ -372,27 +338,6 @@ impl WebPreviewManager {
         Err(WorkspaceError::BrowserConnection(
             "浏览器实例已变更，请重新连接".into(),
         ))
-    }
-
-    pub(super) async fn browser_endpoint_for_port(
-        &self,
-        port: u16,
-    ) -> Result<String, WorkspaceError> {
-        cdp_browser_endpoint(port).await
-    }
-
-    pub(in crate::workspace) async fn browser_version_json(
-        &self,
-        port: u16,
-    ) -> Result<Value, WorkspaceError> {
-        cdp_version_json(port).await
-    }
-
-    pub(super) async fn raw_cdp_targets(
-        &self,
-        port: u16,
-    ) -> Result<Vec<CdpTargetInfo>, WorkspaceError> {
-        cdp_list_targets(port).await
     }
 
     /// 先判定单页故障，确认托管浏览器失去整体渲染能力后才重启子进程并通知客户端刷新。
@@ -410,7 +355,7 @@ impl WebPreviewManager {
         }
         self.last_recover_ms.store(now_ms, Ordering::Relaxed);
 
-        if let Ok(targets) = self.raw_cdp_targets(port).await {
+        if let Ok(targets) = cdp_list_targets(port).await {
             if let Some(target) = targets
                 .iter()
                 .find(|t| t.id == failed_target && t.url == "about:blank")
@@ -450,7 +395,7 @@ impl WebPreviewManager {
         let launched = match launch_managed_browser(&self.data_dir).await {
             Ok(launched) => launched,
             Err(err) => {
-                self.reset_browser_meta().await;
+                self.reset_browser_meta();
                 self.notify_targets_changed(None);
                 tracing::error!("托管浏览器恢复失败: {err}");
                 return;

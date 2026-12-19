@@ -24,17 +24,10 @@ fn make_mgr(tag: &str) -> (PathBuf, WebPreviewManager) {
 
 #[test]
 fn forbidden_methods_block_shared_network_cookie_and_cache_ops() {
-    for method in [
-        "Network.getAllCookies",
-        "Network.getCookies",
-        "Network.setCookie",
-        "Network.setCookies",
-        "Network.deleteCookies",
-        "Network.clearBrowserCookies",
-        "Network.clearBrowserCache",
-    ] {
+    for method in super::policy::FORBIDDEN_METHODS {
         assert!(is_globally_forbidden_method(method), "应禁止 {method}");
     }
+    assert!(is_globally_forbidden_method("Storage.getCookies"));
 }
 
 #[test]

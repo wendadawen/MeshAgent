@@ -202,10 +202,7 @@ impl WebPreviewManager {
     /// 会话归档时回收该会话持有的实况推流、控制权锁与标签配额账本。
     pub async fn detach_for_session(&self, session_id: &str) {
         self.controls.remove(session_id);
-        self.quota
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove_session(session_id);
+        crate::util::lock_unpoisoned(&self.quota).remove_session(session_id);
         let mut tabs = self.cdp_tabs.lock().await;
         self.pending
             .lock()
@@ -238,11 +235,8 @@ impl WebPreviewManager {
             let mut guard = self.browser.lock().await;
             self.last_port.store(0, Ordering::Relaxed);
             self.zero_tab_since_ms.store(0, Ordering::Relaxed);
-            *self
-                .browser_endpoint
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            self.quota.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            *crate::util::lock_unpoisoned(&self.browser_endpoint) = None;
+            crate::util::lock_unpoisoned(&self.quota).clear();
             let _ = self.monitor.lock().await.take();
             guard.take()
         };
@@ -403,10 +397,7 @@ impl WebPreviewManager {
             );
             (frames, ws_stream, port, target_id)
         };
-        self.quota
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .touch_tab(&target_id, now_millis());
+        crate::util::lock_unpoisoned(&self.quota).touch_tab(&target_id, now_millis());
 
         let mgr = self.clone();
         let tabs = Arc::clone(&self.cdp_tabs);
@@ -513,10 +504,7 @@ impl WebPreviewManager {
             touch_lru.then(|| handle.target_id.clone())
         };
         if let Some(tid) = target_id {
-            self.quota
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .touch_tab(&tid, now_millis());
+            crate::util::lock_unpoisoned(&self.quota).touch_tab(&tid, now_millis());
         }
         Ok(())
     }

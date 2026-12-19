@@ -113,18 +113,7 @@ async fn load_raw_delegated_models(
     }
 }
 
-pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let trimmed = text.trim();
-    let mut out = String::new();
-    for (idx, ch) in trimmed.chars().enumerate() {
-        if idx >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    out
-}
+pub(super) use crate::util::truncate_chars;
 
 /// 在单把 `publish_lock` 内落盘 `TurnFinished`、先回写协作终态再广播事件，杜绝订阅方先看到完成事件却读到 `Running`。
 pub(super) async fn publish_turn_finished(

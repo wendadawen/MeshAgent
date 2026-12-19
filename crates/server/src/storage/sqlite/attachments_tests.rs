@@ -219,7 +219,7 @@ async fn commit_gen_blocks_toctou_and_isolates_store_instances()
     let att1 = dir1.join("attachments");
     let att2 = dir2.join("attachments");
     let raw = vec![0x89, b'P', b'N', b'G', 11, 22, 33, 44, 55, 66];
-    let digest = hex::encode(Sha256::digest(&raw));
+    let digest = crate::util::sha256_hex(&raw);
     let b64 = STANDARD.encode(&raw);
     let make_event = || Event::UserMessage {
         text: "toctou".into(),
@@ -273,8 +273,8 @@ async fn commit_gen_blocks_toctou_and_isolates_store_instances()
     // 3. externalize_for_storage 中途失败走 cleanup_unreferenced_blobs：未入库的首图自动清理，不裸删已入库活图。
     let img_ok = vec![0x89, b'P', b'N', b'G', 1, 3, 5, 7, 9, 11];
     let img_fail = vec![0x89, b'P', b'N', b'G', 2, 4, 6, 8, 10, 12];
-    let ok_digest = hex::encode(Sha256::digest(&img_ok));
-    let fail_digest = hex::encode(Sha256::digest(&img_fail));
+    let ok_digest = crate::util::sha256_hex(&img_ok);
+    let fail_digest = crate::util::sha256_hex(&img_fail);
     // 用普通文件占住 img_fail 的两字符分桶目录，确定性触发第二张图落盘失败。
     fs::create_dir_all(&att2)?;
     fs::write(att2.join(&fail_digest[..2]), b"blocker")?;

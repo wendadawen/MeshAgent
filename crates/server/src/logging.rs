@@ -19,7 +19,7 @@ struct FileSink {
 
 impl FileSink {
     fn open(dir: &Path) -> Self {
-        let _ = crate::storage::secrets::ensure_private_dir(dir);
+        let _ = crate::fs_util::ensure_private_dir(dir);
         let path = dir.join("server.log");
         let backup = dir.join("server.log.1");
         let (file, written) = open_append(&path).unwrap_or_default();

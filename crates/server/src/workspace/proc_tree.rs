@@ -96,7 +96,7 @@ mod tests {
 
     #[test]
     fn parses_ps_rows_with_spaces_in_command() {
-        let sample = "1234 1 1234 1.5 20480 02:15 Sat Dec 5 13:34:05 2026 node /Users/me/My App/server.js --port 3000\n1235 1234 1234 12.4 4096 00:10 Sat Dec 5 13:35:00 2026 cargo test --lib\n";
+        let sample = "1234 1 1234 1.5 20480 02:15 Sat Dec 5 13:34:05 2026 node /work/user/My App/server.js --port 3000\n1235 1234 1234 12.4 4096 00:10 Sat Dec 5 13:35:00 2026 cargo test --lib\n";
         let parsed = parse_process_snapshot(sample);
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].pid, 1234);

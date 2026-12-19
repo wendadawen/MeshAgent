@@ -21,8 +21,6 @@ use crate::workspace::web_cdp::{
 use crate::workspace::web_window::history_target_entry;
 
 #[cfg(test)]
-const MAX_PENDING_EVALS: usize = 32;
-#[cfg(test)]
 const MIN_STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_CDP_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -87,34 +85,6 @@ pub(super) async fn send_ws_timed(
         tokio::time::timeout(WS_SEND_TIMEOUT, sink.send(msg)).await,
         Ok(Ok(()))
     )
-}
-
-#[cfg(test)]
-pub(super) async fn run_cdp_loop<S>(
-    ws: tokio_tungstenite::WebSocketStream<S>,
-    ctrl_rx: mpsc::Receiver<CdpControl>,
-    frames: Arc<WebFrames>,
-    generation: u64,
-    session_id: String,
-    tab_id: String,
-    viewport: CdpViewport,
-) -> CdpLoopExit
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    run_cdp_loop_with_ctx(
-        ws,
-        ctrl_rx,
-        frames,
-        CdpLoopCtx {
-            generation,
-            session_id,
-            tab_id,
-            viewport,
-            ephemeral_tx: None,
-        },
-    )
-    .await
 }
 
 pub(super) async fn run_cdp_loop_with_ctx<S>(

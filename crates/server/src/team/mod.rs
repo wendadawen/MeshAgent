@@ -21,13 +21,13 @@ use mesh_protocol::{ExternalMcpServer, Session};
 use tokio::sync::{Mutex, Notify};
 
 use crate::ServerError;
+use crate::fs_util::ensure_runtime_subdir;
 use crate::sessions::{ExtraMcpProvider, SessionManager, ToolAutoApproveChecker};
 use crate::team::dedup::SpawnDedup;
 use crate::workspace::loopback_mcp::{
     BridgeRequest, BridgeResponse, StdioBridgeConfig, TokenBook, arm_shutdown,
     run_stdio_mcp_bridge, serve_loopback_rpc, sweep_orphan_tokens,
 };
-use crate::workspace::private_fs::ensure_runtime_subdir;
 
 /// 内置协作 MCP 保留名称（复用会话层唯一真源，禁止外部 MCP 冲突）。
 pub use crate::sessions::TEAM_MCP_NAME;
@@ -42,11 +42,7 @@ pub(super) type QuestionKey = (String, String, i64);
 
 pub(super) fn compact_inline(text: &str, max_chars: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out: String = flat.chars().take(max_chars).collect();
-    if flat.chars().count() > max_chars {
-        out.push('…');
-    }
-    out
+    crate::util::truncate_chars(&flat, max_chars)
 }
 
 #[derive(Default)]
@@ -93,11 +89,7 @@ pub(super) struct SpawnReservation {
 
 impl Drop for SpawnReservation {
     fn drop(&mut self) {
-        let mut guard = self
-            .coord
-            .inflight_spawns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = crate::util::lock_unpoisoned(&self.coord.inflight_spawns);
         if let Some(set) = guard.get_mut(&self.parent_id) {
             set.remove(&self.child_id);
             if set.is_empty() {
@@ -221,18 +213,11 @@ impl TeamCoordinator {
 
     /// 注入子会话归档清理回调（由 `lib.rs` 装配，不触碰父会话的 `web_proxy` 与 worktree）。
     pub fn set_child_archive_cleanup(&self, cleanup: ChildArchiveCleanupFn) {
-        *self
-            .on_child_archived
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(cleanup);
+        *crate::util::lock_unpoisoned(&self.on_child_archived) = Some(cleanup);
     }
 
     pub(super) async fn cleanup_archived_child(&self, child_id: &str) {
-        let cb = self
-            .on_child_archived
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let cb = crate::util::lock_unpoisoned(&self.on_child_archived).clone();
         if let Some(cb) = cb {
             cb(child_id.to_owned()).await;
         }
@@ -301,7 +286,7 @@ impl TeamCoordinator {
 
     /// 在持有令牌簿锁期间原子更新授权标志；关闭全局授权时吊销全部已签发协作令牌。
     fn apply_delegation_flag(&self, enabled: bool) {
-        let mut tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tokens = crate::util::lock_unpoisoned(&self.tokens);
         self.delegation_enabled.store(enabled, Ordering::SeqCst);
         if !enabled {
             tokens.book.revoke_all();
@@ -363,9 +348,7 @@ impl TeamCoordinator {
 
     /// 返回当前已签发令牌的父会话 ID 快照（供事件滞后恢复差集清理残留凭据文件）。
     pub(super) fn issued_token_parents(&self) -> Vec<String> {
-        self.tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        crate::util::lock_unpoisoned(&self.tokens)
             .issued_parents
             .iter()
             .cloned()
@@ -383,7 +366,7 @@ impl TeamCoordinator {
 
     /// 停机或析构时回收全部由本实例签发的私有令牌文件。
     pub fn cleanup_all_tokens(&self) {
-        let mut tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tokens = crate::util::lock_unpoisoned(&self.tokens);
         tokens.book.revoke_all();
         tokens.issued_parents.clear();
     }
@@ -399,10 +382,7 @@ impl TeamCoordinator {
             .running_child_ids(parent_id)
             .await
             .map_err(|err| err.to_string())?;
-        let mut inflight = self
-            .inflight_spawns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut inflight = crate::util::lock_unpoisoned(&self.inflight_spawns);
         let entry = inflight.entry(parent_id.to_owned()).or_default();
         let active_count = entry
             .iter()

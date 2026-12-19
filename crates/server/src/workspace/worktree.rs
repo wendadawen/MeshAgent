@@ -59,7 +59,7 @@ async fn ensure_excluded(main_repo: &Path) {
             ));
         }
         let info_dir = common_dir.join("info");
-        crate::workspace::private_fs::ensure_real_dir(&info_dir, false)?;
+        crate::fs_util::ensure_real_dir(&info_dir, false)?;
         let exclude_path = info_dir.join("exclude");
         let current = match std::fs::symlink_metadata(&exclude_path) {
             Ok(meta) => {

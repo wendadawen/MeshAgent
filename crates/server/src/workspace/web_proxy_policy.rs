@@ -3,12 +3,11 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
-use crate::workspace::private_fs::ensure_real_dir;
+use crate::fs_util::ensure_real_dir;
 
 /// 在浏览器级与页面级连接均永久禁止的危险/越权 CDP 方法。
-const FORBIDDEN_METHODS: &[&str] = &[
+pub(super) const FORBIDDEN_METHODS: &[&str] = &[
     "Target.exposeDevToolsProtocol",
     "Target.sendMessageToTarget",
     "Target.attachToBrowserTarget",
@@ -105,7 +104,7 @@ pub(super) fn owner_download_subdir(
     ensure_real_dir(&output_dir, true).map_err(|_| "安全限制：浏览器下载输出目录无效")?;
     let canonical_root =
         std::fs::canonicalize(&output_dir).map_err(|_| "安全限制：无法解析浏览器下载输出目录")?;
-    let digest = hex::encode(Sha256::digest(owner_id.as_bytes()));
+    let digest = crate::util::sha256_hex(owner_id.as_bytes());
     let owner_dir = canonical_root.join(&digest[..16]);
     ensure_real_dir(&owner_dir, true).map_err(|_| "安全限制：会话下载子目录无效")?;
     let canonical_owner =

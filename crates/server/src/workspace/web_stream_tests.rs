@@ -59,23 +59,46 @@ async fn screencast(ws: &mut WebSocketStream<DuplexStream>, session: i32, data: 
     next_command(ws, "Page.screencastFrameAck").await;
 }
 
+async fn spawn_loop_harness(
+    buf_size: usize,
+    ctrl_cap: usize,
+    frames: Arc<WebFrames>,
+    viewport: CdpViewport,
+) -> (
+    WebSocketStream<DuplexStream>,
+    mpsc::Sender<CdpControl>,
+    tokio::task::JoinHandle<CdpLoopExit>,
+) {
+    let (hub, browser) = duplex(buf_size);
+    let ws = WebSocketStream::from_raw_socket(hub, Role::Client, None).await;
+    let browser = WebSocketStream::from_raw_socket(browser, Role::Server, None).await;
+    let (ctrl, ctrl_rx) = mpsc::channel(ctrl_cap);
+    let task = tokio::spawn(run_cdp_loop_with_ctx(
+        ws,
+        ctrl_rx,
+        frames,
+        CdpLoopCtx {
+            generation: 1,
+            session_id: "session".into(),
+            tab_id: "tab".into(),
+            viewport,
+            ephemeral_tx: None,
+        },
+    ));
+    (browser, ctrl, task)
+}
+
 #[tokio::test(start_paused = true)]
 async fn hover_preserves_high_resolution_and_drag_keeps_live_stream() {
     tokio::time::timeout(Duration::from_secs(4), async {
-        let (hub, browser) = duplex(16 * 1024);
-        let ws = WebSocketStream::from_raw_socket(hub, Role::Client, None).await;
-        let mut browser = WebSocketStream::from_raw_socket(browser, Role::Server, None).await;
-        let (ctrl, ctrl_rx) = mpsc::channel(8);
         let rx = mailbox();
-        let task = tokio::spawn(run_cdp_loop(
-            ws,
-            ctrl_rx,
+        let (mut browser, ctrl, task) = spawn_loop_harness(
+            16 * 1024,
+            8,
             rx.clone(),
-            1,
-            "session".into(),
-            "tab".into(),
             CdpViewport::from_request(800, 600, Some(2), Some(false)),
-        ));
+        )
+        .await;
         let shot = next_command(&mut browser, "Page.captureScreenshot").await;
         // 首帧高清截图仍在等待时，真实悬停变化也必须安排补拍。
         move_pointer(&ctrl, &mut browser, 10, 0).await;
@@ -133,20 +156,14 @@ async fn hover_preserves_high_resolution_and_drag_keeps_live_stream() {
 #[tokio::test(start_paused = true)]
 async fn first_frame_stall_is_detected_during_input() {
     tokio::time::timeout(FIRST_FRAME_STALL_TIMEOUT + Duration::from_secs(2), async {
-        let (hub, browser) = duplex(16 * 1024);
-        let ws = WebSocketStream::from_raw_socket(hub, Role::Client, None).await;
-        let mut browser = WebSocketStream::from_raw_socket(browser, Role::Server, None).await;
-        let (ctrl, ctrl_rx) = mpsc::channel(8);
         let rx = mailbox();
-        let task = tokio::spawn(run_cdp_loop(
-            ws,
-            ctrl_rx,
+        let (mut browser, ctrl, task) = spawn_loop_harness(
+            16 * 1024,
+            8,
             rx.clone(),
-            1,
-            "session".into(),
-            "tab".into(),
             CdpViewport::from_request(800, 600, Some(2), Some(false)),
-        ));
+        )
+        .await;
         next_command(&mut browser, "Page.captureScreenshot").await;
         // 先在截止前确认拖动仍被处理；拖动触发的补帧不能重置首帧超时。
         let started = tokio::time::Instant::now();
@@ -163,20 +180,14 @@ async fn first_frame_stall_is_detected_during_input() {
 #[tokio::test(start_paused = true)]
 async fn transient_first_screenshot_failure_recovers_without_closing_stream() {
     tokio::time::timeout(Duration::from_secs(3), async {
-        let (hub, browser) = duplex(16 * 1024);
-        let ws = WebSocketStream::from_raw_socket(hub, Role::Client, None).await;
-        let mut browser = WebSocketStream::from_raw_socket(browser, Role::Server, None).await;
-        let (ctrl, ctrl_rx) = mpsc::channel(8);
         let rx = mailbox();
-        let task = tokio::spawn(run_cdp_loop(
-            ws,
-            ctrl_rx,
+        let (mut browser, ctrl, task) = spawn_loop_harness(
+            16 * 1024,
+            8,
             rx.clone(),
-            1,
-            "session".into(),
-            "tab".into(),
             CdpViewport::from_request(800, 600, Some(2), Some(false)),
-        ));
+        )
+        .await;
         let shot = next_command(&mut browser, "Page.captureScreenshot").await;
         send_json(&mut browser, json!({"id":shot["id"],"error":{"code":-32000,"message":"Unable to capture screenshot"}})).await;
         let retry = next_command(&mut browser, "Page.captureScreenshot").await;
@@ -190,20 +201,14 @@ async fn transient_first_screenshot_failure_recovers_without_closing_stream() {
 #[tokio::test(start_paused = true)]
 async fn trailing_screencast_never_overwrites_hi_res_webp_after_scroll_settles() {
     tokio::time::timeout(Duration::from_secs(4), async {
-        let (hub, browser) = duplex(16 * 1024);
-        let ws = WebSocketStream::from_raw_socket(hub, Role::Client, None).await;
-        let mut browser = WebSocketStream::from_raw_socket(browser, Role::Server, None).await;
-        let (ctrl, ctrl_rx) = mpsc::channel(8);
         let rx = mailbox();
-        let task = tokio::spawn(run_cdp_loop(
-            ws,
-            ctrl_rx,
+        let (mut browser, ctrl, task) = spawn_loop_harness(
+            16 * 1024,
+            8,
             rx.clone(),
-            1,
-            "session".into(),
-            "tab".into(),
             CdpViewport::from_request(1280, 800, Some(2), Some(false)),
-        ));
+        )
+        .await;
         let init_shot = next_command(&mut browser, "Page.captureScreenshot").await;
         send_json(
             &mut browser,
@@ -247,20 +252,14 @@ async fn trailing_screencast_never_overwrites_hi_res_webp_after_scroll_settles()
 #[tokio::test(start_paused = true)]
 async fn late_shots_after_drag_and_main_navigation_are_discarded() {
     tokio::time::timeout(Duration::from_secs(4), async {
-        let (hub, browser) = duplex(16 * 1024);
-        let ws = WebSocketStream::from_raw_socket(hub, Role::Client, None).await;
-        let mut browser = WebSocketStream::from_raw_socket(browser, Role::Server, None).await;
-        let (ctrl, ctrl_rx) = mpsc::channel(8);
         let rx = mailbox();
-        let task = tokio::spawn(run_cdp_loop(
-            ws,
-            ctrl_rx,
+        let (mut browser, ctrl, task) = spawn_loop_harness(
+            16 * 1024,
+            8,
             rx.clone(),
-            1,
-            "session".into(),
-            "tab".into(),
             CdpViewport::from_request(800, 600, Some(2), Some(false)),
-        ));
+        )
+        .await;
         let init = next_command(&mut browser, "Page.captureScreenshot").await;
         move_pointer(&ctrl, &mut browser, 30, 1).await;
         screencast(&mut browser, 1, "live").await;
@@ -300,20 +299,14 @@ async fn late_shots_after_drag_and_main_navigation_are_discarded() {
 #[tokio::test(start_paused = true)]
 async fn main_navigation_discards_queued_frame_and_resets_stream_cooldown() {
     tokio::time::timeout(Duration::from_secs(2), async {
-        let (hub, browser) = duplex(16 * 1024);
-        let ws = WebSocketStream::from_raw_socket(hub, Role::Client, None).await;
-        let mut browser = WebSocketStream::from_raw_socket(browser, Role::Server, None).await;
-        let (ctrl, ctrl_rx) = mpsc::channel(8);
         let rx = mailbox();
-        let task = tokio::spawn(run_cdp_loop(
-            ws,
-            ctrl_rx,
+        let (mut browser, ctrl, task) = spawn_loop_harness(
+            16 * 1024,
+            8,
             rx.clone(),
-            1,
-            "session".into(),
-            "tab".into(),
             CdpViewport::from_request(800, 600, Some(2), None),
-        ));
+        )
+        .await;
         next_command(&mut browser, "Page.captureScreenshot").await;
         screencast(&mut browser, 1, "old").await;
         let at = Instant::now();
@@ -343,19 +336,13 @@ async fn main_navigation_discards_queued_frame_and_resets_stream_cooldown() {
 #[tokio::test(start_paused = true)]
 async fn closing_a_full_control_channel_discards_buffered_input_and_navigation() {
     tokio::time::timeout(Duration::from_secs(1), async {
-        let (hub, browser) = duplex(16 * 1024);
-        let ws = WebSocketStream::from_raw_socket(hub, Role::Client, None).await;
-        let mut browser = WebSocketStream::from_raw_socket(browser, Role::Server, None).await;
-        let (ctrl, ctrl_rx) = mpsc::channel(2);
-        let task = tokio::spawn(run_cdp_loop(
-            ws,
-            ctrl_rx,
+        let (mut browser, ctrl, task) = spawn_loop_harness(
+            16 * 1024,
+            2,
             mailbox(),
-            1,
-            "session".into(),
-            "tab".into(),
             CdpViewport::from_request(800, 600, Some(2), Some(false)),
-        ));
+        )
+        .await;
         next_command(&mut browser, "Page.captureScreenshot").await;
         ctrl.try_send(CdpControl::Input(WebCdpInputEvent::MouseMove {
             x: 11,
@@ -418,28 +405,21 @@ async fn frame_slots_overwrite_per_tab_and_drop_detached_generations() {
 
 #[tokio::test]
 async fn abandoned_eval_releases_its_slot_before_next_request() {
-    use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
     tokio::time::timeout(Duration::from_secs(3), async {
-        let (a, b) = tokio::io::duplex(65536);
-        let client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
-        let mut browser = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
-        let (tx, rx) = mpsc::channel(64);
-        let worker = tokio::spawn(run_cdp_loop(
-            client,
-            rx,
+        let (mut browser, tx, worker) = spawn_loop_harness(
+            65536,
+            64,
             Arc::default(),
-            1,
-            "s".into(),
-            "tab".into(),
             CdpViewport::from_request(800, 600, None, None),
-        ));
+        )
+        .await;
         let request = || {
             let (reply, recv) = oneshot::channel();
             tx.try_send(CdpControl::ExtractSelection { reply }).unwrap();
             recv
         };
         let mut held = Vec::new();
-        for _ in 0..MAX_PENDING_EVALS {
+        for _ in 0..ext::MAX_PENDING_EVALS {
             held.push(request());
         }
         assert!(request().await.unwrap().is_err());
@@ -452,7 +432,7 @@ async fn abandoned_eval_releases_its_slot_before_next_request() {
                 continue;
             }
             evals += 1;
-            if evals > MAX_PENDING_EVALS {
+            if evals > ext::MAX_PENDING_EVALS {
                 let response = json!({"id": msg["id"], "result":{"result":{"value":"ok"}}});
                 browser
                     .send(Message::Text(response.to_string().into()))
@@ -472,21 +452,14 @@ async fn abandoned_eval_releases_its_slot_before_next_request() {
 #[tokio::test(start_paused = true)]
 async fn init_enables_drag_interception_supports_back_forward_and_unfreezes_dynamic_updates() {
     tokio::time::timeout(Duration::from_secs(4), async {
-        let (hub, browser) = duplex(16 * 1024);
-        let ws = WebSocketStream::from_raw_socket(hub, Role::Client, None).await;
-        let mut browser = WebSocketStream::from_raw_socket(browser, Role::Server, None).await;
-        let (ctrl, ctrl_rx) = mpsc::channel(8);
         let rx = mailbox();
-        let task = tokio::spawn(run_cdp_loop(
-            ws,
-            ctrl_rx,
+        let (mut browser, ctrl, task) = spawn_loop_harness(
+            16 * 1024,
+            8,
             rx.clone(),
-            1,
-            "session".into(),
-            "tab".into(),
             CdpViewport::from_request(1280, 800, Some(2), Some(false)),
-        ));
-
+        )
+        .await;
         // 1. 初始化必须打开 Input.setInterceptDrags，杜绝触发 macOS CoreDrag 死锁。
         let drag_cmd = next_command(&mut browser, "Input.setInterceptDrags").await;
         assert_eq!(drag_cmd["params"]["enabled"], true);

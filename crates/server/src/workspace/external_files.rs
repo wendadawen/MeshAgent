@@ -30,17 +30,7 @@ pub fn expand_tilde_path(raw: &str) -> Result<PathBuf, WorkspaceError> {
 }
 
 pub(super) fn home_dir() -> Result<PathBuf, WorkspaceError> {
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return Ok(PathBuf::from(home));
-    }
-    if let Ok(home) = std::env::var("USERPROFILE")
-        && !home.trim().is_empty()
-    {
-        return Ok(PathBuf::from(home));
-    }
-    Err(WorkspaceError::InvalidPath("无法确定用户主目录".into()))
+    crate::util::home_dir().ok_or_else(|| WorkspaceError::InvalidPath("无法确定用户主目录".into()))
 }
 
 fn to_slash_string(path: &Path) -> String {

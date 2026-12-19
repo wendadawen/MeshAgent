@@ -89,17 +89,11 @@ async fn stop_for_session_cleans_persist_during_wake_drain_and_serializes_archiv
     let order_cb = Arc::clone(&order);
 
     mgr.set_wake_callback(Arc::new(move |_| {
-        if let Some(tx) = entered_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(tx) = crate::util::lock_unpoisoned(&entered_tx).take() {
             let _ = tx.send(());
         }
-        let _ = release_rx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .recv_timeout(Duration::from_secs(2));
-        order_cb
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push("wake_done");
+        let _ = crate::util::lock_unpoisoned(&release_rx).recv_timeout(Duration::from_secs(2));
+        crate::util::lock_unpoisoned(&order_cb).push("wake_done");
         Box::pin(std::future::ready(Ok(())))
     }));
 
@@ -148,13 +142,10 @@ async fn stop_for_session_cleans_persist_during_wake_drain_and_serializes_archiv
     })
     .await
     .map_err(|_| "等待双归档完成超时".to_owned())?;
-    order
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push("archive_done");
+    crate::util::lock_unpoisoned(&order).push("archive_done");
     wait_task_exit(&first_task).await?;
 
-    let recorded = order.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let recorded = crate::util::lock_unpoisoned(&order).clone();
     assert_eq!(recorded, vec!["wake_done", "archive_done"]);
     assert!(mgr.list("s1").await.is_empty());
     assert!(!data_dir.path().join("runtime/bg-tasks/s1.json").exists());

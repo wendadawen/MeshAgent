@@ -125,7 +125,7 @@ impl ManagedTask {
     }
 
     pub(super) fn to_persisted(&self) -> PersistedTask {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = crate::util::lock_unpoisoned(&self.state);
         let (log, log_truncated) = guard.log.persisted_tail(MAX_PERSISTED_LOG_BYTES);
         PersistedTask {
             id: self.id.clone(),
@@ -146,26 +146,24 @@ impl ManagedTask {
     }
 
     pub(super) fn is_running(&self) -> bool {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = crate::util::lock_unpoisoned(&self.state);
         guard.status == BgTaskStatus::Running && !guard.shutdown_exit
     }
 
     pub(super) fn mark_shutdown(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = crate::util::lock_unpoisoned(&self.state);
         guard.shutdown_exit = guard.status == BgTaskStatus::Running;
         let _ = guard.awake_guard.take();
     }
 
     pub(super) fn pending(&self) -> Option<String> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        crate::util::lock_unpoisoned(&self.state)
             .wake_pending
             .clone()
     }
 
     pub(super) fn retention_key(&self) -> Retention {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = crate::util::lock_unpoisoned(&self.state);
         retention(
             guard.status,
             self.started_at,
@@ -192,7 +190,7 @@ impl ManagedTask {
         note: Option<&str>,
         wake_pending: Option<String>,
     ) -> bool {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = crate::util::lock_unpoisoned(&self.state);
         if guard.status != BgTaskStatus::Running {
             return false;
         }
@@ -218,12 +216,12 @@ impl ManagedTask {
     }
 
     pub(super) fn tail_log(&self, max_chars: usize) -> String {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = crate::util::lock_unpoisoned(&self.state);
         guard.log.text_and_truncated(max_chars).0
     }
 
     pub(super) fn snapshot(&self) -> BgTaskInfo {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = crate::util::lock_unpoisoned(&self.state);
         BgTaskInfo {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -288,7 +286,7 @@ pub(super) struct SessionLockMap {
 
 impl SessionLockMap {
     pub(super) fn get_or_create(&self, session_id: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut locks = crate::util::lock_unpoisoned(&self.locks);
         locks.retain(|_, weak| weak.strong_count() > 0);
         if let Some(existing) = locks.get(session_id).and_then(Weak::upgrade) {
             return existing;
@@ -299,9 +297,7 @@ impl SessionLockMap {
     }
 
     pub(super) fn get_existing(&self, session_id: &str) -> Option<Arc<Mutex<()>>> {
-        self.locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        crate::util::lock_unpoisoned(&self.locks)
             .get(session_id)
             .and_then(Weak::upgrade)
     }
@@ -436,7 +432,7 @@ pub(super) fn spawn_log_pump<R: AsyncRead + Unpin + Send + 'static>(
             if n == 0 {
                 break;
             }
-            let mut guard = task.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = crate::util::lock_unpoisoned(&task.state);
             guard.log.append(&buf[..n]);
         }
     })

@@ -1,15 +1,16 @@
-//! Mac Hub 轻量防休眠守卫：按活跃引用计数拉起/释放 `/usr/bin/caffeinate -i -w <hub_pid>`。
+//! Hub 轻量防休眠守卫（**仅 macOS 生效**，其他平台自动降级为 no-op）。
 //!
 //! 位于 `workspace` 底座，零跨层依赖；`sessions` 与 `bg_tasks` 各自持有 RAII 租约守卫：
-//! - 活跃计数 `0 -> >0` 时立即启动防休眠锁（`-w <pid>` 确保 Hub 异常退出时系统自动回收，零泄漏）；
-//! - 活跃计数归零后保留 60 秒释放宽限期，避免任务/回合衔接间隙机器进入休眠；
-//! - 宽限期内再次进入活跃态则取消释放且不重启子进程；
-//! - Hub 关闭或守卫析构时立即回收；非 macOS 平台平滑降级为 no-op。
+//! - macOS 下按活跃引用计数拉起/释放 `/usr/bin/caffeinate -i -w <hub_pid>`（异常退出时系统自动回收，零泄漏）；
+//! - 活跃计数归零后保留 60 秒释放宽限期，宽限期内再次进入活跃态则取消释放且不重启子进程；
+//! - Hub 关闭或守卫析构时立即回收。
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
+
+use crate::util::lock_unpoisoned;
 
 /// 活跃计数归零后的默认释放宽限期（60 秒）。
 pub const DEFAULT_RELEASE_GRACE: Duration = Duration::from_secs(60);
@@ -35,6 +36,16 @@ struct Inner {
     release_task: Option<JoinHandle<()>>,
 }
 
+impl Inner {
+    fn cancel_release(&mut self) -> u64 {
+        self.release_gen = self.release_gen.wrapping_add(1);
+        if let Some(task) = self.release_task.take() {
+            task.abort();
+        }
+        self.release_gen
+    }
+}
+
 /// 进程级轻量防休眠守卫。
 pub struct KeepAwake {
     inner: Arc<Mutex<Inner>>,
@@ -55,17 +66,7 @@ impl Drop for KeepAwakeGuard {
 
 impl Drop for KeepAwake {
     fn drop(&mut self) {
-        let handle = {
-            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            state.release_gen = state.release_gen.wrapping_add(1);
-            if let Some(task) = state.release_task.take() {
-                task.abort();
-            }
-            state.held.take()
-        };
-        if let Some(h) = handle {
-            h.release();
-        }
+        self.reclaim(true);
     }
 }
 
@@ -95,12 +96,9 @@ impl KeepAwake {
     /// 子进程派生与清理均在锁外执行，且位于 Tokio 运行时时卸载到 `spawn_blocking`。
     pub fn acquire(self: &Arc<Self>) -> KeepAwakeGuard {
         let (stale, need_spawn) = {
-            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = lock_unpoisoned(&self.inner);
             state.active = state.active.saturating_add(1);
-            state.release_gen = state.release_gen.wrapping_add(1);
-            if let Some(task) = state.release_task.take() {
-                task.abort();
-            }
+            state.cancel_release();
             let dead = state.held.as_mut().is_some_and(|handle| !handle.is_alive());
             let stale = if dead { state.held.take() } else { None };
             let need_spawn = state.held.is_none() && !state.spawning;
@@ -128,15 +126,16 @@ impl KeepAwake {
 
     /// 若当前无活跃租约，立即取消宽限期并释放底层防休眠句柄（供 Hub 停机收尾调用）。
     pub fn flush_if_idle(&self) {
+        self.reclaim(false);
+    }
+
+    fn reclaim(&self, force: bool) {
         let handle = {
-            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if state.active > 0 {
+            let mut state = lock_unpoisoned(&self.inner);
+            if !force && state.active > 0 {
                 return;
             }
-            state.release_gen = state.release_gen.wrapping_add(1);
-            if let Some(task) = state.release_task.take() {
-                task.abort();
-            }
+            state.cancel_release();
             state.held.take()
         };
         if let Some(h) = handle {
@@ -147,31 +146,23 @@ impl KeepAwake {
     /// 当前活跃计数（用于诊断与单测断言）。
     #[cfg(test)]
     pub(crate) fn active_count(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).active
+        lock_unpoisoned(&self.inner).active
     }
 
     /// 当前是否持有底层防休眠锁（用于诊断与单测断言）。
     #[cfg(test)]
     pub(crate) fn is_holding(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .held
-            .is_some()
+        lock_unpoisoned(&self.inner).held.is_some()
     }
 
     fn release_one(&self) {
         let immediate = {
-            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = lock_unpoisoned(&self.inner);
             state.active = state.active.saturating_sub(1);
             if state.active > 0 || state.held.is_none() {
                 return;
             }
-            state.release_gen = state.release_gen.wrapping_add(1);
-            let release_gen = state.release_gen;
-            if let Some(old) = state.release_task.take() {
-                old.abort();
-            }
+            let release_gen = state.cancel_release();
             if self.grace.is_zero() {
                 state.held.take()
             } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -181,7 +172,7 @@ impl KeepAwake {
                 state.release_task = Some(rt.spawn(async move {
                     tokio::time::sleep_until(deadline).await;
                     let handle = {
-                        let mut locked = inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut locked = lock_unpoisoned(&inner);
                         if locked.active == 0 && locked.release_gen == release_gen {
                             locked.release_task = None;
                             locked.held.take()
@@ -223,7 +214,7 @@ impl SpawningResetGuard {
 impl Drop for SpawningResetGuard {
     fn drop(&mut self) {
         if !self.disarmed {
-            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = crate::util::lock_unpoisoned(&self.inner);
             state.spawning = false;
         }
     }
@@ -232,7 +223,7 @@ impl Drop for SpawningResetGuard {
 fn complete_spawn(mut guard: SpawningResetGuard, spawner: &AwakeSpawner) {
     let spawned = spawner();
     let extra = {
-        let mut state = guard.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = crate::util::lock_unpoisoned(&guard.inner);
         state.spawning = false;
         guard.disarmed = true;
         if state.active > 0 && state.held.is_none() {

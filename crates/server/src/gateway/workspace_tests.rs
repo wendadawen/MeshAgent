@@ -12,7 +12,7 @@ async fn mentioned_texts_reassemble_streaming_deltas_and_ignore_user_messages() 
         .append_event(
             Some("s1"),
             Event::UserMessage {
-                text: "请帮我看 /Users/me/private/injected.txt".into(),
+                text: "请帮我看 /work/user/private/injected.txt".into(),
                 images: Vec::new(),
             },
         )
@@ -23,7 +23,7 @@ async fn mentioned_texts_reassemble_streaming_deltas_and_ignore_user_messages() 
         .append_event(
             Some("s1"),
             Event::TextDelta {
-                text: "分析完成，见 /Users/me/code/".into(),
+                text: "分析完成，见 /work/user/code/".into(),
             },
         )
         .await
@@ -57,7 +57,7 @@ async fn mentioned_texts_reassemble_streaming_deltas_and_ignore_user_messages() 
             Event::ToolFinished {
                 call_id: "t1".into(),
                 ok: true,
-                input_summary: Some("/Users/me/code/demo-app/tool_verified.md".into()),
+                input_summary: Some("/work/user/code/demo-app/tool_verified.md".into()),
                 output_summary: "done".into(),
             },
         )
@@ -66,12 +66,12 @@ async fn mentioned_texts_reassemble_streaming_deltas_and_ignore_user_messages() 
 
     let ids = ["s1".to_owned()];
     for path in [
-        "/Users/me/code/demo-app/triage_report.md",
-        "/Users/me/code/demo-app/tool_verified.md",
+        "/work/user/code/demo-app/triage_report.md",
+        "/work/user/code/demo-app/tool_verified.md",
     ] {
         assert!(agent_path_mentioned(&store, &ids, Path::new(path)).await);
     }
-    let injected = "/Users/me/private/injected.txt";
+    let injected = "/work/user/private/injected.txt";
     assert!(!agent_path_mentioned(&store, &ids, Path::new(injected)).await);
     Ok(())
 }

@@ -13,9 +13,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use mesh_protocol::{BgTaskKind, BgTaskStatus};
 use serde::{Deserialize, Serialize};
 
-use crate::workspace::private_fs::{
-    ensure_runtime_subdir, remove_verified_file, write_private_atomic,
-};
+use crate::fs_util::{ensure_runtime_subdir, remove_verified_file, write_private_atomic};
 
 pub(super) const SNAPSHOT_VERSION: u32 = 1;
 pub(super) const MAX_PERSISTED_LOG_BYTES: usize = 64 * 1024;
@@ -76,7 +74,7 @@ struct WritePermit(Arc<WriteBarrier>);
 
 impl WriteBarrier {
     fn enter(self: &Arc<Self>) -> io::Result<WritePermit> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = crate::util::lock_unpoisoned(&self.state);
         if state.closed {
             return Err(io::Error::other("后台快照存储已停止写入"));
         }
@@ -85,7 +83,7 @@ impl WriteBarrier {
     }
 
     fn close(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = crate::util::lock_unpoisoned(&self.state);
         state.closed = true;
         while state.active > 0 {
             state = self.drained.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -95,7 +93,7 @@ impl WriteBarrier {
 
 impl Drop for WritePermit {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = crate::util::lock_unpoisoned(&self.0.state);
         state.active -= 1;
         if state.active == 0 {
             self.0.drained.notify_all();

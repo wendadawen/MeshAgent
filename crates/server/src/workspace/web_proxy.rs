@@ -20,9 +20,9 @@ use tokio_tungstenite::tungstenite::{
     protocol::WebSocketConfig,
 };
 
+use crate::fs_util::ensure_runtime_subdir;
 use crate::workspace::browser_mcp::{BROWSER_TOKEN_FILE_ENV, sweep_orphan_configs};
 use crate::workspace::loopback_mcp::{TokenBook, arm_shutdown, sweep_orphan_tokens};
-use crate::workspace::private_fs::ensure_runtime_subdir;
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web::WebPreviewManager;
 use crate::workspace::web_control::extract_agent_pointer;
@@ -107,15 +107,12 @@ impl WebCdpProxy {
 
     /// 停机时回收全部浏览器代理令牌文件。
     pub fn cleanup_all_tokens(&self) {
-        self.tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .revoke_all();
+        crate::util::lock_unpoisoned(&self.tokens).revoke_all();
     }
 
     /// 为指定会话签发或复用回环 `--cdp-endpoint` 地址（供测试与直连调试使用）。
     pub fn endpoint_for_owner(&self, owner_id: &str) -> String {
-        let mut book = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        let mut book = crate::util::lock_unpoisoned(&self.tokens);
         let tok = book.ensure_in_memory_with(owner_id, || watch::channel(false).0);
         format!("http://127.0.0.1:{}/{tok}", self.addr.port())
     }
@@ -125,13 +122,12 @@ impl WebCdpProxy {
         let command = std::env::current_exe().ok()?.to_string_lossy().into_owned();
         let data = data_dir.to_string_lossy();
         let token_dir = ensure_runtime_subdir(data_dir, Some("browser-tokens")).ok()?;
-        let token_file = self
-            .tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .ensure_file_with(owner_id, &token_dir, BROWSER_TOKEN_PREFIX, || {
-                watch::channel(false).0
-            })?;
+        let token_file = crate::util::lock_unpoisoned(&self.tokens).ensure_file_with(
+            owner_id,
+            &token_dir,
+            BROWSER_TOKEN_PREFIX,
+            || watch::channel(false).0,
+        )?;
         let base_ep = format!("http://127.0.0.1:{}", self.addr.port());
         let args = [
             "browser-mcp",
@@ -155,18 +151,14 @@ impl WebCdpProxy {
 
     /// 归档根会话时吊销其 CDP 代理令牌并即时踢断该会话全部活跃 WebSocket 连接。
     pub fn revoke_owner(&self, owner_id: &str) {
-        let cancel = self
-            .tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .revoke_returning_meta(owner_id);
+        let cancel = crate::util::lock_unpoisoned(&self.tokens).revoke_returning_meta(owner_id);
         if let Some(tx) = cancel {
             tx.send_replace(true);
         }
     }
 
     fn resolve_token(&self, token: &str) -> Option<(String, watch::Receiver<bool>)> {
-        let book = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        let book = crate::util::lock_unpoisoned(&self.tokens);
         book.resolve(token)
             .map(|(owner, tx)| (owner.to_owned(), tx.subscribe()))
     }
@@ -190,7 +182,7 @@ async fn handle_http(proxy: Arc<WebCdpProxy>, mut stream: TcpStream, req: &str) 
             Some((owner_id, _)) => match proxy.web.ensure_browser().await {
                 Err(e) => (502, json!({"error": e.to_string()})),
                 Ok(info) if rest.trim_end_matches('/') == "json/version" => {
-                    match proxy.web.browser_version_json(info.port).await {
+                    match crate::workspace::web_http::cdp_version_json(info.port).await {
                         Err(e) => (502, json!({"error": e.to_string()})),
                         Ok(mut ver) => {
                             if let Some(p) = ver

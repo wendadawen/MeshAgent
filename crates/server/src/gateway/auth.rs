@@ -8,15 +8,15 @@ use std::time::{Duration, Instant};
 
 use mesh_protocol::LinkInfo;
 use mesh_transport::{NoiseKeypair, PairingPayload, sanitize_relay_url_for_pairing};
-use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, broadcast};
 use uuid::Uuid;
 
 use crate::ServerError;
-use crate::storage::secrets::{ensure_private_dir, tighten_private_file, write_private_atomic};
+use crate::fs_util::{ensure_private_dir, tighten_private_file, write_private_atomic_mkdir};
 use crate::storage::{Store, StoreError, StoredLink};
+use crate::util::{now_ms, random_token, sha256_hex};
 
 const PAIRING_TTL_SECS: i64 = 600;
 const PAIRING_LIMIT: usize = 16;
@@ -85,7 +85,7 @@ pub struct AuthService {
 impl AuthService {
     /// 读取或创建 `node_id` 与持久化 Curve25519 静态密钥对（私钥独立落盘于 `secrets/noise.key`，`0o600`）。
     pub async fn open(store: Arc<dyn Store>, data_dir: &Path) -> Result<Self, ServerError> {
-        ensure_private_dir(data_dir).map_err(store_err)?;
+        ensure_private_dir(data_dir).map_err(fs_err)?;
         let node_id = match store.get_meta("node_id").await.map_err(store_err)? {
             Some(id) if !id.is_empty() => id,
             _ => {
@@ -138,7 +138,7 @@ impl AuthService {
             .issue(hub_name, lan_addrs, relay_url, i64::MAX)
             .await
             .map_err(|err| ServerError::Runtime(err.to_string()))?;
-        write_private_atomic(&self.first_code_path, code.as_bytes()).map_err(store_err)?;
+        write_private_atomic_mkdir(&self.first_code_path, code.as_bytes()).map_err(fs_err)?;
         tracing::info!(
             path = %self.first_code_path.display(),
             "Hub 还没有任何 Link，已生成首次配对码"
@@ -441,6 +441,10 @@ fn valid_name(name: &str) -> Result<String, AuthError> {
     Ok(name.to_owned())
 }
 
+fn fs_err(err: std::io::Error) -> ServerError {
+    ServerError::Storage(format!("私有文件读写失败: {err}"))
+}
+
 fn store_err(err: StoreError) -> ServerError {
     ServerError::Storage(err.to_string())
 }
@@ -449,16 +453,8 @@ fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
-}
-
-fn random_token() -> String {
-    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
-}
-
 fn token_hash(token: &str) -> String {
-    hex::encode(Sha256::digest(token.as_bytes()))
+    sha256_hex(token.as_bytes())
 }
 
 fn ct_eq(left: &str, right: &str) -> bool {
@@ -497,14 +493,14 @@ fn prune_auth_failures(buckets: &mut HashMap<String, VecDeque<Instant>>, now: In
 fn load_or_create_keypair(key_path: &Path) -> Result<NoiseKeypair, ServerError> {
     match std::fs::read_to_string(key_path) {
         Ok(raw) if !raw.trim().is_empty() => {
-            tighten_private_file(key_path).map_err(store_err)?;
+            tighten_private_file(key_path).map_err(fs_err)?;
             NoiseKeypair::from_private_base64(&raw)
                 .map_err(|err| ServerError::Runtime(err.to_string()))
         }
         Ok(_) => Err(ServerError::Runtime("Hub Noise 私钥文件为空".into())),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let kp = NoiseKeypair::generate().map_err(|e| ServerError::Runtime(e.to_string()))?;
-            write_private_atomic(key_path, kp.private_base64().as_bytes()).map_err(store_err)?;
+            write_private_atomic_mkdir(key_path, kp.private_base64().as_bytes()).map_err(fs_err)?;
             Ok(kp)
         }
         Err(err) => Err(ServerError::Runtime(err.to_string())),

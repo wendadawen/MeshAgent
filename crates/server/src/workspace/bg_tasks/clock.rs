@@ -8,7 +8,7 @@ pub(super) const MAX_TIMER_SEGMENT: Duration = Duration::from_secs(30);
 /// 当前墙钟毫秒时间戳。
 #[cfg(not(test))]
 pub(super) fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    crate::util::now_ms()
 }
 
 /// 测试下以首次调用时的墙钟为锚点，叠加 tokio 时钟位移，使暂停时间的单测可确定性推进。

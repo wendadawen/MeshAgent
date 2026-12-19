@@ -169,7 +169,7 @@ impl SpawnDedupGuard {
     /// 写入成功结果并唤醒同键并发等待者；若所属会话在途期间已被吊销，直接丢弃陈旧回写。
     pub(super) fn complete(mut self, payload: Value) {
         let Some(key) = self.key.take() else { return };
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = crate::util::lock_unpoisoned(&self.state);
         let matches_live = st
             .in_flight
             .get(&key)
@@ -194,7 +194,7 @@ impl SpawnDedupGuard {
 impl Drop for SpawnDedupGuard {
     fn drop(&mut self) {
         let Some(key) = self.key.take() else { return };
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = crate::util::lock_unpoisoned(&self.state);
         if st
             .in_flight
             .get(&key)
@@ -241,7 +241,7 @@ impl SpawnDedup {
         let fp = fingerprint_digest(fingerprint);
         loop {
             let mut waiter = {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = crate::util::lock_unpoisoned(&self.state);
                 if let Some(hit) = st.get_completed(&key, &fp, Instant::now())? {
                     return Ok(Err(hit));
                 }
@@ -287,7 +287,7 @@ impl SpawnDedup {
 
     /// 清理指定会话的已完成去重缓存，并吊销该会话全部在途占位以阻断陈旧回写。
     pub(super) fn remove_session(&self, parent_id: &str) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = crate::util::lock_unpoisoned(&self.state);
         let mut retained_bytes = 0usize;
         st.entries.retain(|entry| {
             let keep = entry.key.0 != parent_id;

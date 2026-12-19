@@ -53,7 +53,7 @@ impl Discovery {
             .map_err(|err| ServerError::Runtime(err.to_string()))?;
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
-            crate::storage::secrets::write_private_atomic(&path, &bytes)
+            crate::fs_util::write_private_atomic_mkdir(&path, &bytes)
         })
         .await
         .map_err(|err| ServerError::Runtime(err.to_string()))?

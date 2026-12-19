@@ -15,7 +15,9 @@ use super::{WebPreviewManager, now_millis};
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_browser::{ManagedBrowser, cdp_close_tab};
 use crate::workspace::web_cdp::CdpViewport;
-use crate::workspace::web_http::{validate_cdp_navigate_url, validate_target_id};
+use crate::workspace::web_http::{
+    cdp_browser_endpoint, cdp_list_targets, validate_cdp_navigate_url, validate_target_id,
+};
 use crate::workspace::web_stream::{CdpControl, CdpNav};
 use crate::workspace::web_window::focus_page_in_window;
 
@@ -25,11 +27,7 @@ impl WebPreviewManager {
     }
 
     pub(in crate::workspace) fn current_browser_ws_path(&self) -> Option<String> {
-        let ep = self
-            .browser_endpoint
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()?;
+        let ep = crate::util::lock_unpoisoned(&self.browser_endpoint).clone()?;
         let idx = ep.find("/devtools/")?;
         Some(ep[idx + 1..].trim_end_matches('/').to_owned())
     }
@@ -43,11 +41,7 @@ impl WebPreviewManager {
         if owner_id.is_empty() {
             return false;
         }
-        self.quota
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .owner_of(target_id)
-            == Some(owner_id)
+        crate::util::lock_unpoisoned(&self.quota).owner_of(target_id) == Some(owner_id)
     }
 
     /// 若 `opener_id` 归属 `owner_id` 且 `target_id` 尚未归属其他会话，则继承登记归属（用于弹窗/`window.open`）。
@@ -60,7 +54,7 @@ impl WebPreviewManager {
         if target_id.is_empty() || opener_id.is_empty() || owner_id.is_empty() {
             return false;
         }
-        let mut quota = self.quota.lock().unwrap_or_else(|e| e.into_inner());
+        let mut quota = crate::util::lock_unpoisoned(&self.quota);
         if quota.owner_of(opener_id) != Some(owner_id) {
             return false;
         }
@@ -83,7 +77,7 @@ impl WebPreviewManager {
         if owner_id.is_empty() {
             return Err(WorkspaceError::InvalidPath("缺少关联会话".into()));
         }
-        let mut quota = self.quota.lock().unwrap_or_else(|e| e.into_inner());
+        let mut quota = crate::util::lock_unpoisoned(&self.quota);
         match quota.owner_of(target_id) {
             Some(existing) if !existing.is_empty() && existing != owner_id => Err(
                 WorkspaceError::InvalidPath("安全限制：无权操作其他会话的浏览器标签".into()),
@@ -101,7 +95,7 @@ impl WebPreviewManager {
         if owner_id.is_empty() {
             return false;
         }
-        let quota = self.quota.lock().unwrap_or_else(|e| e.into_inner());
+        let quota = crate::util::lock_unpoisoned(&self.quota);
         match quota.owner_of(target_id) {
             Some(existing) if !existing.is_empty() => existing == owner_id,
             _ => true,
@@ -121,12 +115,12 @@ impl WebPreviewManager {
         let managed = {
             let mut guard = self.browser.lock().await;
             if let Some(browser) = guard.as_ref() {
-                let live_opt = self.raw_cdp_targets(browser.port).await.ok();
-                let mut quota = self.quota.lock().unwrap_or_else(|e| e.into_inner());
+                let live_opt = cdp_list_targets(browser.port).await.ok();
+                let mut quota = crate::util::lock_unpoisoned(&self.quota);
                 if let Some(live) = live_opt {
                     quota.prune_missing(&live);
                 }
-                // raw_cdp_targets 瞬时失败且浏览器仍在运行时，按未裁剪的账本保守拒关。
+                // cdp_list_targets 瞬时失败且浏览器仍在运行时，按未裁剪的账本保守拒关。
                 if quota.has_other_owner_tabs(owner_id) {
                     return Err(WorkspaceError::InvalidPath(
                         "安全限制：其他活跃会话仍持有打开的网页标签，禁止关闭共享浏览器".into(),
@@ -135,11 +129,8 @@ impl WebPreviewManager {
             }
             self.last_port.store(0, Ordering::Relaxed);
             self.zero_tab_since_ms.store(0, Ordering::Relaxed);
-            *self
-                .browser_endpoint
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            self.quota.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            *crate::util::lock_unpoisoned(&self.browser_endpoint) = None;
+            crate::util::lock_unpoisoned(&self.quota).clear();
             let _ = self.monitor.lock().await.take();
             guard.take()
         };
@@ -186,35 +177,9 @@ impl WebPreviewManager {
         }
         cdp_close_tab(port, safe_id).await?;
         self.detach_target_streams(safe_id).await;
-        self.quota
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove_tab(safe_id);
+        crate::util::lock_unpoisoned(&self.quota).remove_tab(safe_id);
         self.notify_targets_changed(None);
-        if self
-            .raw_cdp_targets(port)
-            .await
-            .is_ok_and(|live| live.is_empty())
-        {
-            self.arm_zero_tab_timer();
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub async fn cdp_close_tab(&self, port: u16, target_id: &str) -> Result<(), WorkspaceError> {
-        let safe_id = validate_target_id(target_id)?;
-        let _guard = self.browser.lock().await;
-        self.check_instance(port).await?;
-        cdp_close_tab(port, safe_id).await?;
-        self.detach_target_streams(safe_id).await;
-        self.quota
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove_tab(safe_id);
-        self.notify_targets_changed(None);
-        if self
-            .raw_cdp_targets(port)
+        if cdp_list_targets(port)
             .await
             .is_ok_and(|live| live.is_empty())
         {
@@ -237,22 +202,19 @@ impl WebPreviewManager {
             let guard = self.browser.lock().await;
             self.check_instance(port).await?;
             self.verify_or_claim_target_owner(safe_id, owner_id)?;
-            let live = self.raw_cdp_targets(port).await?;
+            let live = cdp_list_targets(port).await?;
             let target = live
                 .into_iter()
                 .find(|t| t.id == safe_id)
                 .ok_or_else(|| WorkspaceError::BrowserConnection("网页标签已关闭".into()))?;
-            let bws = self.browser_endpoint_for_port(port).await.ok();
+            let bws = cdp_browser_endpoint(port).await.ok();
             let pid = guard
                 .as_ref()
                 .filter(|b| b.headed)
                 .and_then(ManagedBrowser::pid);
             (target.ws_url, bws, pid)
         };
-        self.quota
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .touch_tab(safe_id, now_millis());
+        crate::util::lock_unpoisoned(&self.quota).touch_tab(safe_id, now_millis());
         let navigated = action.is_some();
         focus_page_in_window(browser_ws.as_deref(), safe_id, &page_ws, action, chrome_pid).await?;
         if navigated {
@@ -291,11 +253,7 @@ impl WebPreviewManager {
         if !self.controls.has_any_human_lock() {
             return false;
         }
-        if let Some(owner) = self
-            .quota
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .owner_of(target_id)
+        if let Some(owner) = crate::util::lock_unpoisoned(&self.quota).owner_of(target_id)
             && self.controls.is_human_locked(owner)
         {
             return true;
@@ -316,10 +274,7 @@ impl WebPreviewManager {
 
     /// AI 经 CDP 代理创建新页面后登记归属与最近使用时间。
     pub(in crate::workspace) fn record_ai_tab_owner(&self, target_id: &str, owner_id: &str) {
-        self.quota
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_tab(target_id, owner_id, now_millis());
+        crate::util::lock_unpoisoned(&self.quota).record_tab(target_id, owner_id, now_millis());
     }
 
     pub(in crate::workspace) fn notify_agent_pointer(

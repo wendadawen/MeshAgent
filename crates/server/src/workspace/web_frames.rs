@@ -14,26 +14,17 @@ pub(crate) struct WebFrames {
 
 impl WebFrames {
     pub(in crate::workspace) fn attach(&self, generation: u64, tab_id: &str) {
-        self.failures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(tab_id);
-        self.slots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back((generation, None));
+        crate::util::lock_unpoisoned(&self.failures).remove(tab_id);
+        crate::util::lock_unpoisoned(&self.slots).push_back((generation, None));
     }
 
     pub(in crate::workspace) fn detach(&self, generation: u64) {
-        self.slots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(id, _)| *id != generation);
+        crate::util::lock_unpoisoned(&self.slots).retain(|(id, _)| *id != generation);
     }
 
     /// 页面导航或视口重排时，撤回尚未交给网关的上一张画面，但不影响同连接的其他标签。
     pub(super) fn invalidate(&self, generation: u64) {
-        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slots = crate::util::lock_unpoisoned(&self.slots);
         if let Some((_, image)) = slots.iter_mut().find(|(id, _)| *id == generation) {
             *image = None;
         }
@@ -41,7 +32,7 @@ impl WebFrames {
 
     /// 写入当前代际的最新帧；若覆盖了尚未消费的旧帧，返回其 `frame_id` 以便调用方立即注销在途占位。
     pub(super) fn publish(&self, generation: u64, frame: EventEnvelope) -> Option<u64> {
-        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slots = crate::util::lock_unpoisoned(&self.slots);
         let (_, slot) = slots.iter_mut().find(|(id, _)| *id == generation)?;
         let replaced = slot.replace(frame);
         self.ready.notify_one();
@@ -52,7 +43,7 @@ impl WebFrames {
     }
 
     pub(super) fn take(&self) -> Option<EventEnvelope> {
-        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slots = crate::util::lock_unpoisoned(&self.slots);
         let pos = slots.iter().position(|(_, slot)| slot.is_some())?;
         let (id, frame) = slots.remove(pos)?;
         slots.push_back((id, None));
@@ -70,14 +61,11 @@ impl WebFrames {
 
     // 失败通知仍走瞬态控制通道，保留到本连接消费，以便 Lagged 时补发。
     pub(crate) fn remember_failure(&self, tab: String, event: EventEnvelope) {
-        self.failures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(tab, event);
+        crate::util::lock_unpoisoned(&self.failures).insert(tab, event);
     }
 
     pub(crate) fn failures(&self, tab: Option<&str>) -> Vec<EventEnvelope> {
-        let failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        let failures = crate::util::lock_unpoisoned(&self.failures);
         match tab {
             Some(id) => failures.get(id).cloned().into_iter().collect(),
             None => failures.values().cloned().collect(),
@@ -93,7 +81,7 @@ impl WebFrames {
         let Event::WebPreviewFailed { tab_id, .. } = &event.event else {
             return send(event.clone());
         };
-        let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut failures = crate::util::lock_unpoisoned(&self.failures);
         let Some(current) = failures.get(tab_id) else {
             return true;
         };
@@ -109,12 +97,7 @@ impl WebFrames {
 impl WebFrames {
     /// 在内存测试里模拟同一附着代际连续上报 CDP 画面。
     pub(crate) fn publish_test_frame(&self, frame: EventEnvelope) {
-        if self
-            .slots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-        {
+        if crate::util::lock_unpoisoned(&self.slots).is_empty() {
             self.attach(1, "tab");
         }
         self.publish(1, frame);

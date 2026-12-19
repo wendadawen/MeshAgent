@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::workspace::private_fs::ensure_real_dir;
+use crate::fs_util::ensure_real_dir;
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_browser_lock::{
     CHROMIUM_PROFILE_IN_USE_CODE, clear_session_restore_state, has_live_profile_lock,
@@ -395,7 +395,7 @@ fn find_chrome_binary() -> Option<PathBuf> {
                 return Some(p);
             }
         }
-        if let Ok(home) = crate::workspace::external_files::home_dir()
+        if let Some(home) = crate::util::home_dir()
             && let Some(cached) = find_cached_macos_chromium(&home)
         {
             return Some(cached);
@@ -560,7 +560,7 @@ mod tests {
             .await
             .expect("targets after create");
         assert!(targets_after_create.iter().any(|t| t.id == created.id));
-        mgr.cdp_close_tab(isolated_port, &created.id)
+        cdp_close_tab(isolated_port, &created.id)
             .await
             .expect("close tab");
         let targets_after_close = mgr

@@ -223,7 +223,7 @@ fn session_tab_quota_reuses_blank_and_evicts_lru_idle_tabs() {
         quota.record_tab(&id, "sess-a", (i as u64 + 1) * 100);
     }
     let active = HashSet::from(["t-0".to_owned()]);
-    let evict = quota.eviction_candidates("sess-a", &live, &active);
+    let evict = quota.eviction_candidates_for_add("sess-a", &live, &active, 0);
     assert_eq!(evict, vec!["t-1".to_owned(), "t-2".to_owned()]);
 
     // 配额恰好满（len == MAX_TABS_PER_SESSION）时准备新建 1 个标签必须先腾出 1 槽，且遵守真 LRU。

@@ -151,10 +151,7 @@ impl SessionManager {
         if drained.is_err() {
             tracing::warn!("优雅关闭会话驱动超时（3 秒），剩余子进程交由进程树回收兜底");
         }
-        self.awake_sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        crate::util::lock_unpoisoned(&self.awake_sessions).clear();
         KeepAwake::global().flush_if_idle();
     }
 
@@ -412,7 +409,7 @@ fn spawn_keep_awake_watcher(
                     let Some(map_arc) = awake_sessions.upgrade() else {
                         break;
                     };
-                    let mut map = map_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut map = crate::util::lock_unpoisoned(&map_arc);
                     if !session.archived && is_busy(session.status) {
                         map.entry(session.id)
                             .or_insert_with(|| KeepAwake::global().acquire());
@@ -439,7 +436,7 @@ fn spawn_keep_awake_watcher(
                             active_ids.insert(id);
                         }
                     }
-                    let mut map = map_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut map = crate::util::lock_unpoisoned(&map_arc);
                     map.retain(|id, _| active_ids.contains(id));
                     for id in active_ids {
                         map.entry(id)

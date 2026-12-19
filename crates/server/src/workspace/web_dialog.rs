@@ -206,7 +206,7 @@ fn has_git_dir_component(path: &Path) -> bool {
 }
 
 fn validate_paths_with_policy(
-    workspace_root: Option<&Path>,
+    workspace_root: &Path,
     data_dir: &Path,
     raw_paths: &[String],
 ) -> Result<Vec<String>, WorkspaceError> {
@@ -218,13 +218,9 @@ fn validate_paths_with_policy(
             "单次最多上传 {MAX_UPLOAD_FILES} 个文件"
         )));
     }
-    let root_canon = match workspace_root {
-        Some(root) => Some(
-            root.canonicalize()
-                .map_err(|e| WorkspaceError::InvalidPath(format!("工作区目录无效: {e}")))?,
-        ),
-        None => None,
-    };
+    let root_canon = workspace_root
+        .canonicalize()
+        .map_err(|e| WorkspaceError::InvalidPath(format!("工作区目录无效: {e}")))?;
     let policy = PathPolicy::new(data_dir);
     let mut resolved = Vec::with_capacity(raw_paths.len());
     for raw in raw_paths {
@@ -235,12 +231,8 @@ fn validate_paths_with_policy(
         let candidate = Path::new(trimmed);
         let joined: PathBuf = if candidate.is_absolute() {
             candidate.to_path_buf()
-        } else if let Some(root) = root_canon.as_deref() {
-            root.join(candidate)
         } else {
-            return Err(WorkspaceError::InvalidPath(
-                "上传文件路径必须是绝对路径".into(),
-            ));
+            root_canon.join(candidate)
         };
         if joined.to_str().is_none()
             || has_git_dir_component(&joined)
@@ -263,9 +255,7 @@ fn validate_paths_with_policy(
                 "安全限制：禁止上传敏感凭据或 .git 内部文件".into(),
             ));
         }
-        if let Some(root) = root_canon.as_deref()
-            && !canon.starts_with(root)
-        {
+        if !canon.starts_with(&root_canon) {
             return Err(WorkspaceError::InvalidPath(
                 "安全限制：仅允许上传工作区目录内的文件".into(),
             ));
@@ -287,7 +277,7 @@ pub async fn validate_file_input_paths_async(
     raw_paths: Vec<String>,
 ) -> Result<Vec<String>, WorkspaceError> {
     tokio::task::spawn_blocking(move || {
-        validate_paths_with_policy(Some(&workspace_root), &data_dir, &raw_paths)
+        validate_paths_with_policy(&workspace_root, &data_dir, &raw_paths)
     })
     .await
     .map_err(|err| WorkspaceError::Io(format!("文件上传路径校验任务异常: {err}")))?

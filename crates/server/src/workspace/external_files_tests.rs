@@ -54,24 +54,24 @@ fn sensitive_path_blocks_credentials_and_hub_internals() {
         &data_dir
     ));
     assert!(is_sensitive_path(
-        Path::new("/Users/me/project/.env"),
+        Path::new("/work/user/project/.env"),
         &data_dir
     ));
     assert!(!is_sensitive_path(
-        Path::new("/Users/me/project/.env.example"),
+        Path::new("/work/user/project/.env.example"),
         &data_dir
     ));
     assert!(is_sensitive_path(
-        Path::new("/Users/me/project/.env.production"),
+        Path::new("/work/user/project/.env.production"),
         &data_dir
     ));
     assert!(is_sensitive_path(
-        Path::new("/Users/me/.codex/auth.json"),
+        Path::new("/work/user/.codex/auth.json"),
         &data_dir
     ));
     assert!(is_sensitive_path(Path::new("/etc/passwd"), &data_dir));
     assert!(!is_sensitive_path(
-        Path::new("/Users/me/code/demo-app/report.md"),
+        Path::new("/work/user/code/demo-app/report.md"),
         &data_dir
     ));
     // 用户常见项目与文档目录（Documents/Desktop/Downloads）不属于敏感凭据黑名单，但其中的 .env/私钥仍须硬拦截。
@@ -136,34 +136,34 @@ fn encoded_file_uri_matches_only_the_complete_path() {
 #[test]
 fn session_mention_enforces_exact_boundary_and_same_dir_image_only() {
     let texts = vec![
-        "分析完成，详见 [报告](file:///Users/me/notes/sub/triage.md) 与 /Users/me/code/demo-app/core.py".to_owned(),
+        "分析完成，详见 [报告](file:///work/user/notes/sub/triage.md) 与 /work/user/code/demo-app/core.py".to_owned(),
     ];
     assert!(is_path_mentioned_in_texts(
-        Path::new("/Users/me/code/demo-app/core.py"),
-        "/Users/me/code/demo-app/core.py",
+        Path::new("/work/user/code/demo-app/core.py"),
+        "/work/user/code/demo-app/core.py",
         &texts
     ));
     // 前缀子串不可误命中
     assert!(!is_path_mentioned_in_texts(
-        Path::new("/Users/me/code/demo-app/core"),
-        "/Users/me/code/demo-app/core",
+        Path::new("/work/user/code/demo-app/core"),
+        "/work/user/code/demo-app/core",
         &texts
     ));
     // 精确同目录插图放行
     assert!(is_path_mentioned_in_texts(
-        Path::new("/Users/me/notes/sub/chart.png"),
-        "/Users/me/notes/sub/chart.png",
+        Path::new("/work/user/notes/sub/chart.png"),
+        "/work/user/notes/sub/chart.png",
         &texts
     ));
     // 祖先目录图片绝不可放行
     assert!(!is_path_mentioned_in_texts(
-        Path::new("/Users/me/notes/secret.png"),
-        "/Users/me/notes/secret.png",
+        Path::new("/work/user/notes/secret.png"),
+        "/work/user/notes/secret.png",
         &texts
     ));
     assert!(!is_path_mentioned_in_texts(
-        Path::new("/Users/me/notes/sub/secret.txt"),
-        "/Users/me/notes/sub/secret.txt",
+        Path::new("/work/user/notes/sub/secret.txt"),
+        "/work/user/notes/sub/secret.txt",
         &texts
     ));
 }

@@ -19,7 +19,7 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::workspace::private_fs::{remove_verified_file, write_private_atomic};
+use crate::fs_util::{remove_verified_file, write_private_atomic};
 
 const MAX_REQ_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESP_BYTES: usize = 4 * 1024 * 1024;
@@ -192,8 +192,7 @@ impl<Meta> TokenBook<Meta> {
 }
 
 fn token_file_name(prefix: &str, key: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = hex::encode(Sha256::digest(key.as_bytes()));
+    let digest = crate::util::sha256_hex(key.as_bytes());
     format!("{prefix}{}.token", &digest[..32])
 }
 

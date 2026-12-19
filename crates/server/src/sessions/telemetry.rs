@@ -298,7 +298,7 @@ mod tests {
                 error: None,
                 duration_ms: 100,
                 wait_ms: 0,
-                model: Some("gemini-4-neon".into()),
+                model: Some("gemini-2.5-pro".into()),
                 provider: None,
                 usage: Some(TurnUsage {
                     input_tokens: input,
@@ -319,7 +319,7 @@ mod tests {
                 2,
                 Event::AgentSwitched {
                     to_provider: mesh_protocol::ProviderKind::Agy,
-                    to_model: "gemini-4-neon".into(),
+                    to_model: "gemini-2.5-pro".into(),
                     resumed: Some(false),
                 },
             ),
@@ -450,7 +450,7 @@ mod tests {
                 id: "s-compact".into(),
                 title: "压缩测试".into(),
                 provider: mesh_protocol::ProviderKind::Agy,
-                model: "gemini-4-neon".into(),
+                model: "gemini-2.5-pro".into(),
                 effort: None,
                 fast: false,
                 thinking: false,

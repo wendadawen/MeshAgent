@@ -99,11 +99,7 @@ impl MonitorRunner {
                 let Some(id) = params.get("targetId").and_then(Value::as_str) else {
                     return;
                 };
-                self.mgr
-                    .quota
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove_tab(id);
+                crate::util::lock_unpoisoned(&self.mgr.quota).remove_tab(id);
                 if self.live_pages.remove(id) {
                     self.mgr.detach_target_streams(id).await;
                     self.mgr.notify_targets_changed(None);

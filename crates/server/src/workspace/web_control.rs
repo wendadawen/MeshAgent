@@ -198,7 +198,7 @@ pub struct WebControlRegistry {
 
 impl WebControlRegistry {
     pub fn get(&self, session_id: &str) -> WebControlState {
-        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let map = crate::util::lock_unpoisoned(&self.inner);
         map.get(session_id)
             .cloned()
             .unwrap_or_else(|| WebControlState {
@@ -220,35 +220,25 @@ impl WebControlRegistry {
             updated_at: Utc::now().timestamp_millis(),
             reason,
         };
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(session_id.to_owned(), state.clone());
+        crate::util::lock_unpoisoned(&self.inner).insert(session_id.to_owned(), state.clone());
         state
     }
 
     pub fn is_human_locked(&self, session_id: &str) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        crate::util::lock_unpoisoned(&self.inner)
             .get(session_id)
             .is_some_and(|s| s.holder == WebControlHolder::Human)
     }
 
     /// 是否存在任意会话当前持有人机控制权锁（用于跨会话保护 `Browser.close` 等全局写操作）。
     pub fn has_any_human_lock(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        crate::util::lock_unpoisoned(&self.inner)
             .values()
             .any(|s| s.holder == WebControlHolder::Human)
     }
 
     pub fn remove(&self, session_id: &str) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(session_id);
+        crate::util::lock_unpoisoned(&self.inner).remove(session_id);
     }
 }
 
@@ -450,15 +440,6 @@ impl SessionTabQuota {
         let evict_ids =
             self.eviction_candidates_for_add(owner_session_id, live_targets, active_target_ids, 1);
         (None, evict_ids)
-    }
-
-    pub fn eviction_candidates(
-        &self,
-        owner_session_id: &str,
-        live_targets: &[CdpTargetInfo],
-        active_target_ids: &HashSet<String>,
-    ) -> Vec<String> {
-        self.eviction_candidates_for_add(owner_session_id, live_targets, active_target_ids, 0)
     }
 
     pub fn eviction_candidates_for_add(
