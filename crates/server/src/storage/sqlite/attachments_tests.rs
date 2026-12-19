@@ -265,6 +265,10 @@ async fn commit_gen_blocks_toctou_and_isolates_store_instances()
     drop(orphan2);
     cleanup_unreferenced_blobs(&store2.pool, &store2.blob_tracker, &created2).await;
     assert!(!path2.exists(), "独立实例的孤儿清理不应被其他实例阻塞");
+    assert!(
+        path2.parent().is_some_and(Path::is_dir),
+        "运行期回滚清理不应删除分桶目录，避免并发 ENOENT"
+    );
 
     // 3. externalize_for_storage 中途失败走 cleanup_unreferenced_blobs：未入库的首图自动清理，不裸删已入库活图。
     let img_ok = vec![0x89, b'P', b'N', b'G', 1, 3, 5, 7, 9, 11];

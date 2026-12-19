@@ -64,80 +64,94 @@ mod ts_export {
             .join("../../clients/ui/src/protocol/generated");
         let _ = std::fs::create_dir_all(&out_dir);
 
-        let results = [
-            ProviderKind::export_all_to(&out_dir),
-            PermissionMode::export_all_to(&out_dir),
-            SessionStatus::export_all_to(&out_dir),
-            ModelInfo::export_all_to(&out_dir),
-            ModelSelection::export_all_to(&out_dir),
-            ModelPref::export_all_to(&out_dir),
-            ModelPrefs::export_all_to(&out_dir),
-            AutoCompactSpec::export_all_to(&out_dir),
-            ProviderInfo::export_all_to(&out_dir),
-            Session::export_all_to(&out_dir),
-            SessionProcessInfo::export_all_to(&out_dir),
-            ContextResetKind::export_all_to(&out_dir),
-            ContextSample::export_all_to(&out_dir),
-            SessionStats::export_all_to(&out_dir),
-            ImageAttachment::export_all_to(&out_dir),
-            QueuedMessage::export_all_to(&out_dir),
-            DecisionActor::export_all_to(&out_dir),
-            ApprovalDecision::export_all_to(&out_dir),
-            ApprovalRequest::export_all_to(&out_dir),
-            QuestionOption::export_all_to(&out_dir),
-            QuestionItem::export_all_to(&out_dir),
-            QuestionRequest::export_all_to(&out_dir),
-            TurnInference::export_all_to(&out_dir),
-            TurnUsage::export_all_to(&out_dir),
-            DirEntryInfo::export_all_to(&out_dir),
-            LinkInfo::export_all_to(&out_dir),
-            ServerInfo::export_all_to(&out_dir),
-            HubSettings::export_all_to(&out_dir),
-            CollabTurnStatus::export_all_to(&out_dir),
-            CollabTurn::export_all_to(&out_dir),
-            CollabChild::export_all_to(&out_dir),
-            QuotaBucket::export_all_to(&out_dir),
-            ProviderQuota::export_all_to(&out_dir),
-            ExternalMcpServer::export_all_to(&out_dir),
-            ErrorCode::export_all_to(&out_dir),
-            ErrorPayload::export_all_to(&out_dir),
-            Command::export_all_to(&out_dir),
-            Reply::export_all_to(&out_dir),
-            BgTaskKind::export_all_to(&out_dir),
-            BgTaskStatus::export_all_to(&out_dir),
-            BgTaskInfo::export_all_to(&out_dir),
-            EventEnvelope::export_all_to(&out_dir),
-            HubScope::export_all_to(&out_dir),
-            TurnKind::export_all_to(&out_dir),
-            StreamChannel::export_all_to(&out_dir),
-            Event::export_all_to(&out_dir),
-            FileEntry::export_all_to(&out_dir),
-            FileChunk::export_all_to(&out_dir),
-            FileContent::export_all_to(&out_dir),
-            FileSearchMatch::export_all_to(&out_dir),
-            GitBranchInfo::export_all_to(&out_dir),
-            GitBranchDiff::export_all_to(&out_dir),
-            GitCommitInfo::export_all_to(&out_dir),
-            GitFileChange::export_all_to(&out_dir),
-            GitStatusFile::export_all_to(&out_dir),
-            GitCommitDetail::export_all_to(&out_dir),
-            WorktreeInfo::export_all_to(&out_dir),
-            SessionProcessEntry::export_all_to(&out_dir),
-            WebBrowserInfo::export_all_to(&out_dir),
-            CdpTargetInfo::export_all_to(&out_dir),
-            WebCdpInputEvent::export_all_to(&out_dir),
-            WebCdpNavAction::export_all_to(&out_dir),
-            WebControlHolder::export_all_to(&out_dir),
-            WebControlState::export_all_to(&out_dir),
-            WebPointerAction::export_all_to(&out_dir),
-            WebDialogKind::export_all_to(&out_dir),
-            WebSelectOption::export_all_to(&out_dir),
-            WebFileChooserMode::export_all_to(&out_dir),
-        ];
-
-        for result in results {
-            assert!(result.is_ok(), "导出 TypeScript 类型失败: {result:?}");
+        let mut expected = std::collections::BTreeSet::from(["errorMessages.ts".to_owned()]);
+        macro_rules! export_types {
+            ($($ty:ty),+ $(,)?) => {
+                $(
+                    let result = <$ty as TS>::export_all_to(&out_dir);
+                    assert!(
+                        result.is_ok(),
+                        "导出 TypeScript 类型 {} 失败: {result:?}",
+                        stringify!($ty)
+                    );
+                    let file_name = <$ty as TS>::output_path()
+                        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                        .unwrap_or_else(|| format!("{}.ts", stringify!($ty)));
+                    expected.insert(file_name);
+                )+
+            };
         }
+
+        export_types!(
+            ProviderKind,
+            PermissionMode,
+            SessionStatus,
+            ModelInfo,
+            ModelSelection,
+            ModelPref,
+            ModelPrefs,
+            AutoCompactSpec,
+            ProviderInfo,
+            Session,
+            SessionProcessInfo,
+            ContextResetKind,
+            ContextSample,
+            SessionStats,
+            ImageAttachment,
+            QueuedMessage,
+            DecisionActor,
+            ApprovalDecision,
+            ApprovalRequest,
+            QuestionOption,
+            QuestionItem,
+            QuestionRequest,
+            TurnInference,
+            TurnUsage,
+            DirEntryInfo,
+            LinkInfo,
+            ServerInfo,
+            HubSettings,
+            CollabTurnStatus,
+            CollabTurn,
+            CollabChild,
+            QuotaBucket,
+            ProviderQuota,
+            ExternalMcpServer,
+            ErrorCode,
+            ErrorPayload,
+            Command,
+            Reply,
+            BgTaskKind,
+            BgTaskStatus,
+            BgTaskInfo,
+            EventEnvelope,
+            HubScope,
+            TurnKind,
+            StreamChannel,
+            Event,
+            FileEntry,
+            FileChunk,
+            FileContent,
+            FileSearchMatch,
+            GitBranchInfo,
+            GitBranchDiff,
+            GitCommitInfo,
+            GitFileChange,
+            GitStatusFile,
+            GitCommitDetail,
+            WorktreeInfo,
+            SessionProcessEntry,
+            WebBrowserInfo,
+            CdpTargetInfo,
+            WebCdpInputEvent,
+            WebCdpNavAction,
+            WebControlHolder,
+            WebControlState,
+            WebPointerAction,
+            WebDialogKind,
+            WebSelectOption,
+            WebFileChooserMode,
+        );
 
         // 同步导出 ErrorCode 用户文案表，消除前后端双写。
         let mut messages = String::from(
@@ -158,5 +172,22 @@ mod ts_export {
             std::fs::write(&tmp, &messages).expect("写出 errorMessages.ts 临时文件失败");
             std::fs::rename(&tmp, &target).expect("原子替换 errorMessages.ts 失败");
         }
+
+        // 断言 generated 目录无本次清单外的残留幽灵文件。
+        let mut extras = Vec::new();
+        for entry in std::fs::read_dir(&out_dir).expect("读取生成目录失败") {
+            let entry = entry.expect("读取目录项失败");
+            if entry.path().extension().and_then(|e| e.to_str()) == Some("ts") {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !expected.contains(&name) {
+                    extras.push(name);
+                }
+            }
+        }
+        extras.sort();
+        assert!(
+            extras.is_empty(),
+            "generated 目录存在未声明的幽灵 TypeScript 文件: {extras:?}"
+        );
     }
 }

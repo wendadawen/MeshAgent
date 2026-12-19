@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use tracing::warn;
 
-use crate::storage::secrets::{ensure_private_dir, write_private_atomic};
+use crate::storage::secrets::{ensure_private_dir, io_err, write_private_atomic_io};
 use crate::storage::sqlite::codec::{codec_err, event_type_name, query_err};
 use crate::storage::traits::StoreError;
 
@@ -130,11 +130,21 @@ fn store_blob(
         return Ok((blob_ref, None, guard));
     }
     ensure_private_dir(attachments_dir)?;
-    if let Err(err) = write_private_atomic(&path, raw) {
+    // 若与启动期空桶回收等路径并发撞上 NotFound，允许重试一次重建桶目录。
+    let write_res = match write_private_atomic_io(&path, raw) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if path.is_file() {
+                return Ok((blob_ref, None, guard));
+            }
+            write_private_atomic_io(&path, raw)
+        }
+        other => other,
+    };
+    if let Err(err) = write_res {
         if path.is_file() {
             return Ok((blob_ref, None, guard));
         }
-        return Err(err);
+        return Err(io_err(err));
     }
     Ok((blob_ref, Some(path), guard))
 }
@@ -316,12 +326,7 @@ pub(super) async fn cleanup_unreferenced_blobs(
     let _ = tokio::task::spawn_blocking(move || {
         for (digest, path) in to_remove {
             match remove_blob_if_inactive(&tracker_bg, &digest, &path, seen_gen) {
-                Ok(true) => {
-                    if let Some(parent) = path.parent() {
-                        let _ = fs::remove_dir(parent);
-                    }
-                }
-                Ok(false) => {}
+                Ok(true) | Ok(false) => {}
                 Err(err) => warn!(path = %path.display(), "回滚清理外置附件失败: {err}"),
             }
         }

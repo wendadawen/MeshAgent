@@ -457,3 +457,22 @@ async fn driver_disables_use_git_config_single_source_and_fail_closed()
     let _ = std::fs::remove_dir_all(&base);
     Ok(())
 }
+
+#[test]
+fn stripped_git_env_and_kv_prefix_cover_override_vars() {
+    for key in [
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PAGER",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+    ] {
+        assert!(STRIPPED_GIT_ENV.contains(&key), "缺少环境变量清理: {key}");
+    }
+    assert!(is_git_config_kv_env("GIT_CONFIG_KEY_0"));
+    assert!(is_git_config_kv_env("GIT_CONFIG_VALUE_12"));
+    assert!(is_git_config_kv_env("git_config_key_0"));
+    assert!(!is_git_config_kv_env("GIT_CONFIG_GLOBAL"));
+    assert!(!is_git_config_kv_env("PATH"));
+}

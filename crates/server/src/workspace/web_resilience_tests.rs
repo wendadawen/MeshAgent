@@ -243,7 +243,7 @@ async fn cdp_proxy_enforces_isolation_human_lock_url_filter_and_bounds() {
         (
             6,
             json!({"id": 6, "method": "Target.createTarget", "params": {"url": "file:///etc/passwd"}}),
-            "human_control_locked",
+            "invalid_navigate_url",
         ),
     ] {
         ws_b.send(Message::Text(payload.to_string().into()))

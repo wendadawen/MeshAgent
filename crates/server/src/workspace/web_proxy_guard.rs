@@ -1,19 +1,25 @@
 //! 回环 CDP 代理的指令鉴权、人机锁拦截、URL/下载目录校验与会话映射追踪。
 
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::{Value, json};
 
-use crate::workspace::private_fs::ensure_real_dir;
 use crate::workspace::web::WebPreviewManager;
 use crate::workspace::web_control::{human_lock_error_response, is_cdp_write_method};
 use crate::workspace::web_http::validate_cdp_navigate_url;
 
+#[path = "web_proxy_policy.rs"]
+mod policy;
+use policy::{
+    cdp_id_key, has_top_level_session_id, is_browser_global_allowed_method,
+    is_globally_forbidden_method, is_owner_isolated_browser_global_method, is_reserved_client_id,
+    is_target_scoped_method, sanitize_download_behavior,
+};
+
 pub(super) const MAX_TRACKED_CDP_SESSIONS: usize = 256;
 pub(super) const MAX_PENDING_CREATE_IDS: usize = 64;
-const INTERNAL_ID_BASE: i64 = 2_000_000_000;
-const INTERNAL_ID_MAX: i64 = 2_147_000_000;
+const INTERNAL_ID_BASE: i64 = -1_000_000_000;
+const INTERNAL_ID_MIN: i64 = -2_000_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResolvedTarget<'a> {
@@ -27,6 +33,7 @@ pub(super) struct ProxyGuardState {
     pub(super) session_targets: HashMap<String, String>,
     pub(super) pending_create_ids: HashSet<(String, String)>,
     internal_request_ids: HashSet<i64>,
+    internal_request_order: VecDeque<i64>,
     next_internal_id: i64,
 }
 
@@ -36,22 +43,35 @@ impl ProxyGuardState {
             session_targets: HashMap::new(),
             pending_create_ids: HashSet::new(),
             internal_request_ids: HashSet::new(),
+            internal_request_order: VecDeque::new(),
             next_internal_id: INTERNAL_ID_BASE,
         }
     }
 
     fn alloc_internal_id(&mut self) -> i64 {
         let id = self.next_internal_id;
-        self.next_internal_id = if self.next_internal_id >= INTERNAL_ID_MAX {
+        self.next_internal_id = if self.next_internal_id <= INTERNAL_ID_MIN {
             INTERNAL_ID_BASE
         } else {
-            self.next_internal_id + 1
+            self.next_internal_id - 1
         };
-        if self.internal_request_ids.len() >= MAX_TRACKED_CDP_SESSIONS {
-            self.internal_request_ids.clear();
+        while self.internal_request_order.len() >= MAX_TRACKED_CDP_SESSIONS {
+            if let Some(oldest) = self.internal_request_order.pop_front() {
+                self.internal_request_ids.remove(&oldest);
+            }
         }
+        self.internal_request_order.push_back(id);
         self.internal_request_ids.insert(id);
         id
+    }
+
+    fn take_internal_id(&mut self, id: i64) -> bool {
+        if self.internal_request_ids.remove(&id) {
+            self.internal_request_order.retain(|&entry| entry != id);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -83,110 +103,6 @@ pub(super) enum UpstreamAction {
     DropAndSendUpstream(Vec<Value>),
 }
 
-/// 在浏览器级与页面级连接均永久禁止的危险/越权 CDP 方法。
-const FORBIDDEN_METHODS: &[&str] = &[
-    "Target.exposeDevToolsProtocol",
-    "Target.sendMessageToTarget",
-    "Target.attachToBrowserTarget",
-    "Target.createBrowserContext",
-    "Target.disposeBrowserContext",
-    "Page.setDownloadBehavior",
-    "Network.getAllCookies",
-    "Browser.close",
-    "Browser.crash",
-    "Browser.crashGpuProcess",
-    "Browser.grantPermissions",
-    "Browser.setPermission",
-    "Browser.getWindowForTarget",
-    "Browser.setWindowBounds",
-];
-
-/// `BrowserGlobal` 域默认拒绝白名单：仅放行 `@playwright/mcp` 必需且受代理约束的方法。
-const BROWSER_GLOBAL_METHODS: &[&str] = &[
-    "Browser.getVersion",
-    "Browser.setDownloadBehavior",
-    "Target.setAutoAttach",
-    "Target.setDiscoverTargets",
-    "Target.getTargets",
-    "Target.createTarget",
-];
-
-/// 浏览器级 WS 上需要携带目标标识并核验归属的 `Target.*` 白名单。
-const TARGET_SCOPED_METHODS: &[&str] = &[
-    "Target.attachToTarget",
-    "Target.detachFromTarget",
-    "Target.closeTarget",
-    "Target.activateTarget",
-    "Target.getTargetInfo",
-];
-
-fn is_globally_forbidden_method(method: &str) -> bool {
-    method.starts_with("Storage.") || FORBIDDEN_METHODS.contains(&method)
-}
-
-fn is_browser_global_allowed_method(method: &str) -> bool {
-    BROWSER_GLOBAL_METHODS.contains(&method)
-}
-
-fn is_target_scoped_method(method: &str) -> bool {
-    TARGET_SCOPED_METHODS.contains(&method)
-}
-
-/// 以 `(sessionId, id)` 复合键索引请求响应，防止 flattened 模式下页内响应误删根连接 `pending_create_ids`。
-fn cdp_id_key(val: &Value) -> Option<(String, String)> {
-    let id = val.get("id").filter(|v| !v.is_null())?;
-    let sid = val.get("sessionId").and_then(Value::as_str).unwrap_or("");
-    Some((sid.to_owned(), serde_json::to_string(id).ok()?))
-}
-
-fn has_top_level_session_id(val: &Value) -> bool {
-    val.get("sessionId").is_some_and(|v| !v.is_null())
-}
-
-/// 校验并收口 `Browser.setDownloadBehavior` 参数，强制将下载目录约束在 Hub 私有 `<data_dir>/browser-output` 内。
-fn sanitize_download_behavior(data_dir: &Path, val: &mut Value) -> Result<(), &'static str> {
-    let Some(params) = val.get_mut("params").and_then(Value::as_object_mut) else {
-        return Err("安全限制：Browser.setDownloadBehavior 缺少合法参数对象");
-    };
-    let Some(behavior) = params.get("behavior").and_then(Value::as_str) else {
-        return Err("安全限制：Browser.setDownloadBehavior 缺少 behavior 参数");
-    };
-    match behavior {
-        "deny" | "default" => {
-            params.remove("downloadPath");
-            Ok(())
-        }
-        "allow" | "allowAndName" => {
-            ensure_real_dir(data_dir, false).map_err(|_| "安全限制：浏览器数据目录无效")?;
-            let output_dir = data_dir.join("browser-output");
-            ensure_real_dir(&output_dir, true).map_err(|_| "安全限制：浏览器下载输出目录无效")?;
-            let canonical_root = std::fs::canonicalize(&output_dir)
-                .map_err(|_| "安全限制：无法解析浏览器下载输出目录")?;
-            let safe_path = params
-                .get("downloadPath")
-                .and_then(Value::as_str)
-                .filter(|raw| !raw.trim().is_empty())
-                .and_then(|raw| validate_sub_download_dir(&canonical_root, Path::new(raw)))
-                .unwrap_or(canonical_root);
-            params.insert(
-                "downloadPath".to_owned(),
-                Value::String(safe_path.to_string_lossy().into_owned()),
-            );
-            Ok(())
-        }
-        _ => Err("安全限制：不支持的浏览器下载行为"),
-    }
-}
-
-fn validate_sub_download_dir(canonical_root: &Path, candidate: &Path) -> Option<PathBuf> {
-    let meta = std::fs::symlink_metadata(candidate).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return None;
-    }
-    let resolved = std::fs::canonicalize(candidate).ok()?;
-    resolved.starts_with(canonical_root).then_some(resolved)
-}
-
 pub(super) async fn inspect_client_cdp_command(
     web: &WebPreviewManager,
     owner_id: &str,
@@ -203,6 +119,15 @@ pub(super) async fn inspect_client_cdp_command(
             reason,
         ))
     };
+
+    // 0. 拒绝客户端使用保留负值请求 id，防止与代理内部控制帧碰撞。
+    if is_reserved_client_id(val) {
+        return deny(
+            val,
+            "安全限制：CDP 请求 id 禁止使用保留负值区间",
+            "invalid_cdp_message",
+        );
+    }
 
     // 1. 页面级 WS 硬边界：禁止顶层 sessionId 多路复用与任意 Target.*/Browser.* 调用。
     if !page_target_id.is_empty() {
@@ -279,20 +204,27 @@ pub(super) async fn inspect_client_cdp_command(
 
     // 5. 逐方法参数校验、改写与配额登记。
     match method {
-        "Target.setAutoAttach"
-            if val.pointer("/params/flatten").and_then(Value::as_bool) != Some(true) =>
-        {
-            return deny(
-                val,
-                "安全限制：Target.setAutoAttach 仅允许 flatten=true 模式",
-                "browser_method_denied",
-            );
+        "Target.setAutoAttach" => {
+            if val.pointer("/params/flatten").and_then(Value::as_bool) != Some(true) {
+                return deny(
+                    val,
+                    "安全限制：Target.setAutoAttach 仅允许 flatten=true 模式",
+                    "browser_method_denied",
+                );
+            }
+            // BrowserGlobal 级强制关闭 waitForDebuggerOnStart，避免跨会话暂停/提前唤醒新页。
+            if matches!(resolved, ResolvedTarget::BrowserGlobal)
+                && let Some(params) = val.get_mut("params").and_then(Value::as_object_mut)
+            {
+                params.insert("waitForDebuggerOnStart".to_owned(), Value::Bool(false));
+            }
         }
         "Browser.setDownloadBehavior" => {
             let data_dir = web.data_dir().to_path_buf();
+            let owner = owner_id.to_owned();
             let mut cloned = val.clone();
             let sanitized = tokio::task::spawn_blocking(move || {
-                sanitize_download_behavior(&data_dir, &mut cloned).map(|()| cloned)
+                sanitize_download_behavior(&data_dir, &owner, &mut cloned).map(|()| cloned)
             })
             .await;
             match sanitized {
@@ -332,6 +264,13 @@ pub(super) async fn inspect_client_cdp_command(
             }
         }
         "Target.createTarget" => {
+            let Some(req_id) = cdp_id_key(val) else {
+                return deny(
+                    val,
+                    "安全限制：Target.createTarget 必须携带非空请求 id",
+                    "invalid_cdp_message",
+                );
+            };
             if let Some(url) = val.pointer("/params/url").and_then(Value::as_str) {
                 let trimmed = url.trim();
                 if !trimmed.is_empty()
@@ -353,9 +292,7 @@ pub(super) async fn inspect_client_cdp_command(
                 );
             }
             web.enforce_ai_tab_quota(owner_id).await;
-            if let Some(req_id) = cdp_id_key(val) {
-                guard.pending_create_ids.insert(req_id);
-            }
+            guard.pending_create_ids.insert(req_id);
         }
         _ => {}
     }
@@ -434,7 +371,9 @@ async fn should_block_for_human_lock(
         return false;
     }
     match resolved {
-        ResolvedTarget::UnknownSession | ResolvedTarget::BrowserGlobal => true,
+        ResolvedTarget::UnknownSession => true,
+        // 仅在他会话持锁时拦截影响全局状态的 BrowserGlobal 方法，放行按 owner_id 隔离的 Target.* 握手与开页。
+        ResolvedTarget::BrowserGlobal => !is_owner_isolated_browser_global_method(method),
         ResolvedTarget::Target(tid) => {
             method == "Browser.close" || web.is_target_human_locked(tid).await
         }
@@ -468,6 +407,23 @@ fn ensure_owned_or_inherited(web: &WebPreviewManager, owner_id: &str, target_inf
             .is_some_and(|opener| web.try_inherit_tab_owner(tid, opener, owner_id))
 }
 
+/// 丢弃 `Target.attachedToTarget`；若目标处于调试暂停态，补发释放与解绑指令防止永久挂死。
+fn drop_attached_target(val: &Value, sid: &str, guard: &mut ProxyGuardState) -> UpstreamAction {
+    if val
+        .pointer("/params/waitingForDebugger")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        let run_id = guard.alloc_internal_id();
+        let detach_id = guard.alloc_internal_id();
+        return UpstreamAction::DropAndSendUpstream(vec![
+            json!({"id": run_id, "sessionId": sid, "method": "Runtime.runIfWaitingForDebugger", "params": {}}),
+            json!({"id": detach_id, "method": "Target.detachFromTarget", "params": {"sessionId": sid}}),
+        ]);
+    }
+    UpstreamAction::Drop
+}
+
 pub(super) fn filter_upstream_cdp_message(
     web: &WebPreviewManager,
     owner_id: &str,
@@ -477,7 +433,7 @@ pub(super) fn filter_upstream_cdp_message(
     // 吞掉代理内部代发控制帧（如 Runtime.runIfWaitingForDebugger / Target.detachFromTarget）的响应。
     if val.get("method").is_none()
         && let Some(id) = val.get("id").and_then(Value::as_i64)
-        && guard.internal_request_ids.remove(&id)
+        && guard.take_internal_id(id)
     {
         return UpstreamAction::Drop;
     }
@@ -551,18 +507,19 @@ fn filter_attached_to_target(
         return UpstreamAction::Drop;
     };
     let Some(info) = val.pointer("/params/targetInfo") else {
-        return UpstreamAction::Drop;
+        return drop_attached_target(val, sid, guard);
     };
     let Some(tid) = info
         .get("targetId")
         .and_then(Value::as_str)
         .filter(|t| !t.is_empty())
     else {
-        return UpstreamAction::Drop;
+        return drop_attached_target(val, sid, guard);
     };
     let target_type = info.get("type").and_then(Value::as_str).unwrap_or("");
+    // 严格白名单：仅允许自有父页附着同页 iframe/worker，阻断共享 service_worker/shared_worker/tab 等。
     let mapped_tid = if let Some(parent_sid) = val.get("sessionId").and_then(Value::as_str)
-        && target_type != "page"
+        && matches!(target_type, "iframe" | "worker")
         && let Some(parent_tid) = guard.session_targets.get(parent_sid)
         && web.is_target_strictly_owned_by(parent_tid, owner_id)
     {
@@ -570,20 +527,7 @@ fn filter_attached_to_target(
     } else if ensure_owned_or_inherited(web, owner_id, info) {
         tid.to_owned()
     } else {
-        // 非本会话目标被 autoAttach 命中：若处于 waitingForDebugger 必须立即释放再解绑，防止挂死他会话新页。
-        if val
-            .pointer("/params/waitingForDebugger")
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
-            let run_id = guard.alloc_internal_id();
-            let detach_id = guard.alloc_internal_id();
-            return UpstreamAction::DropAndSendUpstream(vec![
-                json!({"id": run_id, "sessionId": sid, "method": "Runtime.runIfWaitingForDebugger", "params": {}}),
-                json!({"id": detach_id, "method": "Target.detachFromTarget", "params": {"sessionId": sid}}),
-            ]);
-        }
-        return UpstreamAction::Drop;
+        return drop_attached_target(val, sid, guard);
     };
     if guard.session_targets.len() >= MAX_TRACKED_CDP_SESSIONS {
         guard
@@ -594,6 +538,10 @@ fn filter_attached_to_target(
         guard.session_targets.insert(sid.to_owned(), mapped_tid);
         UpstreamAction::Forward
     } else {
-        UpstreamAction::Drop
+        drop_attached_target(val, sid, guard)
     }
 }
+
+#[cfg(test)]
+#[path = "web_proxy_guard_tests.rs"]
+mod guard_tests;

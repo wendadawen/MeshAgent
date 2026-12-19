@@ -16,7 +16,7 @@ const STDOUT_LIMIT: usize = 2 * 1024 * 1024;
 const STDERR_LIMIT: usize = 64 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 需要清理的 Git 仓库覆写环境变量，防止宿主机环境劫持 `-C <dir>` 目标仓库。
+/// 需要清理的 Git 仓库与外部命令覆写环境变量，防止宿主机环境劫持 `-C <dir>` 目标仓库或绕过 `-c` 禁用项。
 const STRIPPED_GIT_ENV: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -25,7 +25,22 @@ const STRIPPED_GIT_ENV: &[&str] = &[
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_PREFIX",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PAGER",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
 ];
+
+fn is_git_config_kv_env(name: &str) -> bool {
+    ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"]
+        .iter()
+        .any(|prefix| {
+            name.get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
+}
 
 /// 基于本机 `git` CLI 的只读查询实现。
 #[derive(Debug, Clone)]
@@ -245,6 +260,11 @@ fn null_device() -> &'static str {
 fn configure_isolated_git_env(cmd: &mut Command) {
     for key in STRIPPED_GIT_ENV {
         cmd.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(is_git_config_kv_env) {
+            cmd.env_remove(&key);
+        }
     }
     let null_dev = null_device();
     cmd.env("GIT_TERMINAL_PROMPT", "0")

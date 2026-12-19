@@ -242,7 +242,7 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
     assert_eq!(popup_attached["params"]["sessionId"], "sid-popup");
     assert!(mgr.is_target_strictly_owned_by("t-popup", "sess-a"));
 
-    // 2. Browser.setDownloadBehavior 放行但强制改写 downloadPath 至 <data_dir>/browser-output。
+    // 2. Browser.setDownloadBehavior 放行但强制改写 downloadPath 至按 owner_id 派生的私有子目录。
     let dl_resp = send_and_recv(
         &mut ws_a,
         json!({
@@ -255,13 +255,28 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
     assert_eq!(dl_resp["id"], 101);
     assert!(dl_resp.get("result").is_some(), "dl_resp: {dl_resp}");
 
-    // 核实上游收到针对 sid-b-wait 的 Runtime.runIfWaitingForDebugger + Target.detachFromTarget 及改写后的下载目录。
-    let canonical_out = std::fs::canonicalize(dir.join("browser-output"))
-        .expect("canonical browser-output")
-        .to_string_lossy()
-        .into_owned();
+    // 核实上游收到针对 sid-b-wait 的 Runtime.runIfWaitingForDebugger + Target.detachFromTarget、
+    // waitForDebuggerOnStart=false 以及按 owner_id 隔离后的下载目录。
+    let canonical_out =
+        std::fs::canonicalize(dir.join("browser-output")).expect("canonical browser-output");
+    let expected_owner_dir = {
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(Sha256::digest(b"sess-a"));
+        canonical_out
+            .join(&digest[..16])
+            .to_string_lossy()
+            .into_owned()
+    };
     {
         let log = upstream_log.lock().expect("log");
+        let auto_fwd = log
+            .iter()
+            .find(|m| m["method"] == "Target.setAutoAttach")
+            .expect("forwarded setAutoAttach");
+        assert_eq!(
+            auto_fwd["params"]["waitForDebuggerOnStart"], false,
+            "BrowserGlobal setAutoAttach 必须强制关闭 waitForDebuggerOnStart: {auto_fwd}"
+        );
         assert!(
             log.iter().any(|m| {
                 m["method"] == "Runtime.runIfWaitingForDebugger" && m["sessionId"] == "sid-b-wait"
@@ -278,7 +293,7 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
             .iter()
             .find(|m| m["method"] == "Browser.setDownloadBehavior")
             .expect("forwarded download behavior");
-        assert_eq!(dl_fwd["params"]["downloadPath"], canonical_out);
+        assert_eq!(dl_fwd["params"]["downloadPath"], expected_owner_dir);
     }
 
     // 3. 浏览器级 WS 危险/非白名单方法与非法 JSON 帧必须全部拒绝。
@@ -311,6 +326,20 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
         (10, "Browser.grantPermissions", json!({"permissions": []})),
         (11, "Target.createBrowserContext", json!({})),
         (12, "Target.attachToBrowserTarget", json!({})),
+        (
+            13,
+            "Network.getCookies",
+            json!({"urls": ["https://b.example"]}),
+        ),
+        (
+            14,
+            "Network.setCookie",
+            json!({"name": "k", "value": "v", "url": "https://b.example"}),
+        ),
+        (15, "Network.setCookies", json!({"cookies": []})),
+        (16, "Network.deleteCookies", json!({"name": "k"})),
+        (17, "Network.clearBrowserCookies", json!({})),
+        (18, "Network.clearBrowserCache", json!({})),
     ] {
         let val = send_and_recv(
             &mut ws_a,
@@ -388,6 +417,30 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
         ),
         (
             json!({"id": 35, "method": "Network.getAllCookies", "params": {}}),
+            "browser_method_denied",
+        ),
+        (
+            json!({"id": 38, "method": "Network.getCookies", "params": {"urls": ["https://b.example"]}}),
+            "browser_method_denied",
+        ),
+        (
+            json!({"id": 39, "method": "Network.setCookie", "params": {"name": "a", "value": "b", "url": "https://b.example"}}),
+            "browser_method_denied",
+        ),
+        (
+            json!({"id": 40, "method": "Network.setCookies", "params": {"cookies": []}}),
+            "browser_method_denied",
+        ),
+        (
+            json!({"id": 41, "method": "Network.deleteCookies", "params": {"name": "a"}}),
+            "browser_method_denied",
+        ),
+        (
+            json!({"id": 42, "method": "Network.clearBrowserCookies", "params": {}}),
+            "browser_method_denied",
+        ),
+        (
+            json!({"id": 43, "method": "Network.clearBrowserCache", "params": {}}),
             "browser_method_denied",
         ),
         (

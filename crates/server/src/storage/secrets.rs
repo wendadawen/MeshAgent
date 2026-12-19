@@ -57,15 +57,20 @@ pub(crate) fn acquire_data_dir_lock(data_dir: &Path) -> Result<DataDirLock, Stri
     }
 }
 
-/// 创建目录并强制收紧为仅本机用户可访问（Unix `0o700`），失败直接报错。
-pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), StoreError> {
-    std::fs::create_dir_all(dir).map_err(io_err)?;
+/// 创建目录并强制收紧为仅本机用户可访问（Unix `0o700`），保留原始 `io::ErrorKind`。
+fn ensure_private_dir_io(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(io_err)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// 创建目录并强制收紧为仅本机用户可访问（Unix `0o700`），失败直接报错。
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), StoreError> {
+    ensure_private_dir_io(dir).map_err(io_err)
 }
 
 /// 若文件存在则将其权限收紧为 `0o600`（用于 `mesh.db` / `-wal` / `-shm` / `noise.key` 等敏感落盘文件）。
@@ -106,10 +111,10 @@ pub(crate) fn precreate_private_file(path: &Path) -> Result<(), StoreError> {
     }
 }
 
-/// 以仅本机用户可读写的权限原子落盘（唯一临时文件 + 显式 `0o600` + `sync_all` + `rename` + 父目录 fsync）。
-pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+/// 以仅本机用户可读写的权限原子落盘（保留 `io::ErrorKind`，供并发遇 `NotFound` 重试）。
+pub(crate) fn write_private_atomic_io(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
-        ensure_private_dir(dir)?;
+        ensure_private_dir_io(dir)?;
     }
     let file_name = path
         .file_name()
@@ -135,11 +140,11 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), Stor
     });
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp);
-        return Err(io_err(err));
+        return Err(err);
     }
     if let Err(err) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(io_err(err));
+        return Err(err);
     }
     #[cfg(unix)]
     if let Some(dir) = path.parent()
@@ -150,7 +155,12 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), Stor
     Ok(())
 }
 
-fn io_err(err: impl std::fmt::Display) -> StoreError {
+/// 以仅本机用户可读写的权限原子落盘（唯一临时文件 + 显式 `0o600` + `sync_all` + `rename` + 父目录 fsync）。
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    write_private_atomic_io(path, bytes).map_err(io_err)
+}
+
+pub(crate) fn io_err(err: impl std::fmt::Display) -> StoreError {
     StoreError::Query(format!("私有文件读写失败: {err}"))
 }
 
