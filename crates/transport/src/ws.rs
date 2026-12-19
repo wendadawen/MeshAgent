@@ -6,7 +6,7 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -26,7 +26,9 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::Data;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
-use crate::shared::{LimitedStream, WS_WRITE_TIMEOUT, configure_tcp_keepalive, send_fragmented};
+use crate::shared::{
+    LimitedStream, WS_WRITE_TIMEOUT, configure_tcp_keepalive, send_fragmented_with_progress,
+};
 use crate::traits::{Channel, TransportError};
 
 /// 握手与鉴权完成前的底层读入字节上限（足敷 TLS 证书链 + HTTP 升级 + Noise XX + Hello）。
@@ -194,6 +196,8 @@ pub(crate) struct WsChannel<S> {
     closed_tx: watch::Sender<bool>,
     read_budget: Arc<AtomicUsize>,
     on_unlock: Option<UnlockCallback>,
+    created_at: Instant,
+    last_write_us: Arc<AtomicU64>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> WsChannel<S> {
@@ -211,6 +215,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsChannel<S> {
             closed_tx: watch::Sender::new(false),
             read_budget,
             on_unlock,
+            created_at: Instant::now(),
+            last_write_us: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -273,10 +279,22 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Channel for WsChannel<S> {
             closed_tx: &self.closed_tx,
             armed: true,
         };
+        let created_at = self.created_at;
+        let last_write_us = Arc::clone(&self.last_write_us);
         tokio::select! {
             biased;
             _ = closed_rx.changed() => return Err(TransportError::Closed),
-            result = send_fragmented(&mut *writer, payload.into(), Data::Binary) => {
+            result = send_fragmented_with_progress(
+                &mut *writer,
+                payload.into(),
+                Data::Binary,
+                || {
+                    let us = u64::try_from(created_at.elapsed().as_micros())
+                        .unwrap_or(u64::MAX)
+                        .max(1);
+                    last_write_us.store(us, Ordering::Release);
+                },
+            ) => {
                 result.map_err(map_ws)?;
             }
         }
@@ -352,6 +370,11 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Channel for WsChannel<S> {
         }
         self.read_budget.store(usize::MAX, Ordering::Release);
         Ok(())
+    }
+
+    fn last_write_progress(&self) -> Option<Instant> {
+        let us = self.last_write_us.load(Ordering::Acquire);
+        (us > 0).then(|| self.created_at + Duration::from_micros(us))
     }
 }
 

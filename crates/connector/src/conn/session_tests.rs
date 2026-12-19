@@ -8,7 +8,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::super::beat::{reap_abandoned, resumed};
-use super::super::io::{ConnIo, ConnTasks, OutboundHeartbeat, OutboundRpc, Pending, PendingWaiter};
+use super::super::io::{
+    ConnIo, ConnTasks, HeartbeatSlot, OutboundHeartbeat, OutboundRpc, Pending, PendingWaiter,
+};
 use super::*;
 use crate::frames::FrameSlots;
 use crate::traits::ConnectorError;
@@ -27,7 +29,7 @@ fn normal_idle_wait_does_not_trigger_a_second_heartbeat() {
 #[tokio::test]
 async fn lost_session_discards_writer_backlog_instead_of_draining_it() {
     let (_, incoming) = mpsc::channel(1);
-    let (heartbeat_tx, _hb_rx) = mpsc::channel(2);
+    let heartbeat = Arc::new(HeartbeatSlot::default());
     let (outgoing, mut queue) = mpsc::channel::<OutboundRpc>(2);
     let (sent, mut received) = mpsc::channel(2);
     let writer = tokio::spawn(async move {
@@ -37,9 +39,14 @@ async fn lost_session_discards_writer_backlog_instead_of_draining_it() {
     });
     let io = ConnIo {
         incoming,
-        heartbeat_tx,
+        heartbeat,
         outgoing,
+        base: Instant::now(),
+        channel: None,
         sent_hb_seq: Arc::new(AtomicU64::new(0)),
+        sent_hb_at_us: Arc::new(AtomicU64::new(0)),
+        write_started_us: Arc::new(AtomicU64::new(0)),
+        last_write_progress_us: Arc::new(AtomicU64::new(0)),
         frame_gen: Arc::new(AtomicU64::new(0)),
         tasks: Some(ConnTasks {
             reader: tokio::spawn(std::future::pending()),
@@ -198,8 +205,8 @@ async fn writer_skips_expired_rpc_and_prioritizes_heartbeat() {
             deadline: Instant::now() + Duration::from_secs(5),
         })
         .expect("新鲜帧入队");
-    io.heartbeat_tx
-        .try_send(OutboundHeartbeat {
+    io.heartbeat
+        .push(OutboundHeartbeat {
             seq: 1,
             payload: b"hb".to_vec(),
         })
@@ -221,7 +228,7 @@ async fn writer_skips_expired_rpc_and_prioritizes_heartbeat() {
             .as_deref(),
         Some(&b"fresh"[..])
     );
-    assert_eq!(io.sent_hb_seq(), 1);
+    assert!(io.hb_sent_at(1).is_some());
     io.shutdown(&SessionEnd::Cancelled, Pending::new(), "h")
         .await;
 }

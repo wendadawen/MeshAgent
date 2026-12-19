@@ -1,13 +1,13 @@
-//! 单条连接的异步读写任务管理：心跳优先通道、RPC 超时前跳过写入与异常断连即时止损。
+//! 单条连接的异步读写任务管理：最新覆盖心跳槽、写进展追踪、RPC 超时前跳过写入与异常断连即时止损。
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use mesh_protocol::{Event, ServerFrame};
 use mesh_transport::Channel;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -18,8 +18,6 @@ use super::SessionEnd;
 
 /// 单连接最大同时在途 RPC 数量上限，防超时后堆积泄漏。
 pub(super) const MAX_PENDING_RPCS: usize = 256;
-/// 独立心跳通道容量：心跳只占少量槽位，永不被业务 RPC 队列堵死。
-const HEARTBEAT_QUEUE_CAP: usize = 4;
 
 pub(super) struct PendingWaiter {
     pub(super) reply_tx: oneshot::Sender<Result<mesh_protocol::Reply, ConnectorError>>,
@@ -33,9 +31,58 @@ pub(super) enum Incoming {
     Preview(u64),
 }
 
+pub(super) struct IncomingItem {
+    pub(super) received_at: Instant,
+    pub(super) kind: Incoming,
+}
+
 pub(super) struct OutboundHeartbeat {
     pub(super) seq: u64,
     pub(super) payload: Vec<u8>,
+}
+
+/// 单槽最新覆盖式心跳通道：慢上传期间叠加唤醒只保留最新心跳，永不因容量满误断健康链路。
+#[derive(Default)]
+pub(super) struct HeartbeatSlot {
+    pending: StdMutex<Option<OutboundHeartbeat>>,
+    closed: AtomicBool,
+    notify: Notify,
+}
+
+impl HeartbeatSlot {
+    pub(super) fn push(&self, item: OutboundHeartbeat) -> Result<(), SessionEnd> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(SessionEnd::Lost("发送通道已关闭".into()));
+        }
+        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(item);
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    async fn recv(&self) -> Option<OutboundHeartbeat> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(item) = self
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                return Some(item);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            notified.await;
+        }
+    }
 }
 
 pub(super) struct OutboundRpc {
@@ -55,25 +102,44 @@ impl Drop for ConnTasks {
     }
 }
 
+fn elapsed_us(base: Instant) -> u64 {
+    u64::try_from(base.elapsed().as_micros())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
 pub(super) struct ConnIo {
-    pub(super) incoming: mpsc::Receiver<Result<Incoming, SessionEnd>>,
-    pub(super) heartbeat_tx: mpsc::Sender<OutboundHeartbeat>,
+    pub(super) incoming: mpsc::Receiver<Result<IncomingItem, SessionEnd>>,
+    pub(super) heartbeat: Arc<HeartbeatSlot>,
     pub(super) outgoing: mpsc::Sender<OutboundRpc>,
+    pub(super) base: Instant,
+    pub(super) channel: Option<Arc<dyn Channel>>,
     pub(super) sent_hb_seq: Arc<AtomicU64>,
+    pub(super) sent_hb_at_us: Arc<AtomicU64>,
+    pub(super) write_started_us: Arc<AtomicU64>,
+    pub(super) last_write_progress_us: Arc<AtomicU64>,
     pub(super) frame_gen: Arc<AtomicU64>,
     pub(super) tasks: Option<ConnTasks>,
 }
 
 impl ConnIo {
     pub(super) fn start(channel: Box<dyn Channel>, frames: Arc<FrameSlots>, hub: String) -> Self {
+        let base = Instant::now();
         let channel: Arc<dyn Channel> = Arc::from(channel);
         let reader_ch = Arc::clone(&channel);
-        let writer_ch = channel;
+        let writer_ch = Arc::clone(&channel);
         let (in_tx, incoming) = mpsc::channel(64);
-        let (heartbeat_tx, mut hb_rx) = mpsc::channel::<OutboundHeartbeat>(HEARTBEAT_QUEUE_CAP);
+        let heartbeat = Arc::new(HeartbeatSlot::default());
+        let hb_writer = Arc::clone(&heartbeat);
         let (outgoing, mut out_rx) = mpsc::channel::<OutboundRpc>(MAX_PENDING_RPCS);
         let sent_hb_seq = Arc::new(AtomicU64::new(0));
+        let sent_hb_at_us = Arc::new(AtomicU64::new(0));
+        let write_started_us = Arc::new(AtomicU64::new(0));
+        let last_write_progress_us = Arc::new(AtomicU64::new(0));
         let sent_hb_writer = Arc::clone(&sent_hb_seq);
+        let sent_hb_at_writer = Arc::clone(&sent_hb_at_us);
+        let write_started_writer = Arc::clone(&write_started_us);
+        let progress_writer = Arc::clone(&last_write_progress_us);
         // 新建连接在握手晋升前默认不具备写 FrameSlots 权限，杜绝未晋升或排空期旧连接污染画面槽。
         let frame_gen = Arc::new(AtomicU64::new(0));
         let frame_gen_reader = Arc::clone(&frame_gen);
@@ -82,29 +148,36 @@ impl ConnIo {
             loop {
                 let item = match reader_ch.recv().await {
                     Ok(Some(bytes)) => {
+                        let received_at = Instant::now();
                         let conn_gen = frame_gen_reader.load(Ordering::Acquire);
-                        decode_server(&bytes).map(|frame| match frame {
-                            ServerFrame::Event { envelope }
-                                if matches!(envelope.event, Event::WebScreencastFrame { .. }) =>
-                            {
-                                frames
-                                    .offer_for_conn(&hub, conn_gen, envelope)
-                                    .map(Incoming::Preview)
-                            }
-                            frame => {
-                                if let ServerFrame::Event { envelope } = &frame {
-                                    match &envelope.event {
-                                        Event::WebPreviewFailed { tab_id, .. } => {
-                                            frames.detach_for_conn(&hub, conn_gen, tab_id)
-                                        }
-                                        Event::WebTargetsChanged { owner_id, .. } => {
-                                            frames.invalidate_for_conn(&hub, conn_gen, owner_id)
-                                        }
-                                        _ => {}
-                                    }
+                        decode_server(&bytes).map(|frame| {
+                            let kind = match frame {
+                                ServerFrame::Event { envelope }
+                                    if matches!(
+                                        envelope.event,
+                                        Event::WebScreencastFrame { .. }
+                                    ) =>
+                                {
+                                    frames
+                                        .offer_for_conn(&hub, conn_gen, envelope)
+                                        .map(Incoming::Preview)
                                 }
-                                Some(Incoming::Wire(Box::new(frame)))
-                            }
+                                frame => {
+                                    if let ServerFrame::Event { envelope } = &frame {
+                                        match &envelope.event {
+                                            Event::WebPreviewFailed { tab_id, .. } => {
+                                                frames.detach_for_conn(&hub, conn_gen, tab_id)
+                                            }
+                                            Event::WebTargetsChanged { owner_id, .. } => {
+                                                frames.invalidate_for_conn(&hub, conn_gen, owner_id)
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    Some(Incoming::Wire(Box::new(frame)))
+                                }
+                            };
+                            kind.map(|kind| IncomingItem { received_at, kind })
                         })
                     }
                     Ok(None) => Err(SessionEnd::Lost("连接已关闭".into())),
@@ -126,7 +199,7 @@ impl ConnIo {
             while !(hb_closed && out_closed) {
                 let next = tokio::select! {
                     biased;
-                    hb = hb_rx.recv(), if !hb_closed => match hb {
+                    hb = hb_writer.recv(), if !hb_closed => match hb {
                         Some(item) => Some((item.payload, Some(item.seq))),
                         None => {
                             hb_closed = true;
@@ -151,21 +224,35 @@ impl ConnIo {
                 let Some((payload, hb_seq)) = next else {
                     continue;
                 };
-                if writer_ch.send(payload).await.is_err() {
+                write_started_writer.store(elapsed_us(base), Ordering::Release);
+                let send_res = writer_ch.send(payload).await;
+                write_started_writer.store(0, Ordering::Release);
+                if send_res.is_err() {
                     break;
                 }
+                let now_us = elapsed_us(base);
+                progress_writer.store(now_us, Ordering::Release);
                 if let Some(seq) = hb_seq {
+                    // 先落时间戳再发布 seq，确保读端观测到 sent_hb_seq >= seq 时 sent_hb_at 已可见。
+                    sent_hb_at_writer.store(now_us, Ordering::Release);
                     sent_hb_writer.store(seq, Ordering::Release);
                 }
             }
+            write_started_writer.store(0, Ordering::Release);
+            hb_writer.close();
             let _ = writer_ch.close().await;
         });
 
         Self {
             incoming,
-            heartbeat_tx,
+            heartbeat,
             outgoing,
+            base,
+            channel: Some(channel),
             sent_hb_seq,
+            sent_hb_at_us,
+            write_started_us,
+            last_write_progress_us,
             frame_gen,
             tasks: Some(ConnTasks { reader, writer }),
         }
@@ -179,12 +266,37 @@ impl ConnIo {
         self.frame_gen.store(0, Ordering::Release);
     }
 
-    pub(super) fn sent_hb_seq(&self) -> u64 {
-        self.sent_hb_seq.load(Ordering::Acquire)
+    /// 若写任务正在执行底层 `send()`，返回该次写入的起始单调时间戳。
+    pub(super) fn write_started_at(&self) -> Option<Instant> {
+        let us = self.write_started_us.load(Ordering::Acquire);
+        (us > 0).then(|| self.base + Duration::from_micros(us))
+    }
+
+    /// 若 `seq` 号心跳已实际写上底层连接，返回其精确单调上线时刻。
+    pub(super) fn hb_sent_at(&self, seq: u64) -> Option<Instant> {
+        if self.sent_hb_seq.load(Ordering::Acquire) < seq {
+            return None;
+        }
+        let us = self.sent_hb_at_us.load(Ordering::Acquire);
+        (us > 0).then(|| self.base + Duration::from_micros(us))
+    }
+
+    /// 返回最近一次底层分片或完整帧写推进的单调时间戳。
+    pub(super) fn last_write_progress(&self) -> Option<Instant> {
+        let frame_progress = {
+            let us = self.last_write_progress_us.load(Ordering::Acquire);
+            (us > 0).then(|| self.base + Duration::from_micros(us))
+        };
+        let chunk_progress = self.channel.as_ref().and_then(|c| c.last_write_progress());
+        match (frame_progress, chunk_progress) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// 立即中止读写任务而不等待网络层 `close()` 超时（用于半开旧连接被替代连接接管）。
     pub(super) fn abort_tasks(&mut self) {
+        self.heartbeat.close();
         if let Some(tasks) = self.tasks.take() {
             drop(tasks);
         }
@@ -196,7 +308,7 @@ impl ConnIo {
             if !matches!(end, SessionEnd::Cancelled) {
                 tasks.writer.abort();
             }
-            drop(self.heartbeat_tx);
+            self.heartbeat.close();
             drop(self.outgoing);
             if tokio::time::timeout(Duration::from_secs(1), &mut tasks.writer)
                 .await

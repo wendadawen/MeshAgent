@@ -178,7 +178,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for LimitedStream<S> {
 
 /// 单帧（含刷出）无进展超时与整条消息的绝对上限。
 pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-pub(crate) const WS_MESSAGE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const WS_MESSAGE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 按 64 KiB 分片。每帧真正刷出后才续期，避免只向本地缓冲区排队也被当成进展。
 pub async fn send_fragmented<S, E>(sink: &mut S, bytes: Bytes, first: Data) -> Result<(), E>
@@ -186,19 +186,44 @@ where
     S: SinkExt<Message, Error = E> + Unpin,
     E: From<io::Error>,
 {
-    send_with_limits(sink, bytes, first, WS_WRITE_TIMEOUT, WS_MESSAGE_TIMEOUT).await
+    send_fragmented_with_progress(sink, bytes, first, || {}).await
 }
 
-async fn send_with_limits<S, E>(
+/// 按 64 KiB 分片发送，并在每片真正刷出后回调 `on_progress` 报告底层写进展。
+pub async fn send_fragmented_with_progress<S, E, F>(
+    sink: &mut S,
+    bytes: Bytes,
+    first: Data,
+    on_progress: F,
+) -> Result<(), E>
+where
+    S: SinkExt<Message, Error = E> + Unpin,
+    E: From<io::Error>,
+    F: FnMut(),
+{
+    send_with_limits(
+        sink,
+        bytes,
+        first,
+        WS_WRITE_TIMEOUT,
+        WS_MESSAGE_TIMEOUT,
+        on_progress,
+    )
+    .await
+}
+
+async fn send_with_limits<S, E, F>(
     sink: &mut S,
     mut bytes: Bytes,
     mut opcode: Data,
     step: Duration,
     total: Duration,
+    mut on_progress: F,
 ) -> Result<(), E>
 where
     S: SinkExt<Message, Error = E> + Unpin,
     E: From<io::Error>,
+    F: FnMut(),
 {
     let deadline = Instant::now() + total;
     // 空消息也要发送一个 FIN 帧。
@@ -216,6 +241,7 @@ where
                 };
                 io::Error::new(io::ErrorKind::TimedOut, reason)
             })??;
+        on_progress();
         if bytes.is_empty() {
             return Ok(());
         }
@@ -289,6 +315,7 @@ mod tests {
             Data::Binary,
             step,
             Duration::from_secs(3),
+            || {},
         )
         .await
         .expect("持续推进的分片不应超时");
@@ -299,6 +326,7 @@ mod tests {
             Data::Binary,
             step,
             Duration::from_millis(150),
+            || {},
         )
         .await
         .expect_err("持续推进也有总上限");
@@ -319,6 +347,7 @@ mod tests {
                 Data::Binary,
                 Duration::from_millis(10),
                 WS_MESSAGE_TIMEOUT,
+                || {},
             ),
         )
         .await

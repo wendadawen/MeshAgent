@@ -12,7 +12,7 @@ use tokio::time::Instant;
 use crate::traits::{ConnectionState, ConnectionVia, ConnectorError, NetworkMode};
 
 use super::beat::{Beat, disarm_probe_race, send_rpc};
-use super::io::{ConnIo, Incoming, Pending};
+use super::io::{ConnIo, Incoming, IncomingItem, Pending};
 use super::probe::ReplacementTask;
 use super::routes::{DialError, dial_candidates};
 use super::{ConnMachine, MAX_CONSECUTIVE_REWAKES, SessionEnd, until_cancelled, wait_rewake};
@@ -37,6 +37,14 @@ pub(super) struct LiveView {
     pub(super) latency_ms: Option<u64>,
     pub(super) via: ConnectionVia,
     pub(super) link: Option<LinkInfo>,
+}
+
+pub(super) struct InboundContext<'a> {
+    pub(super) io: &'a ConnIo,
+    pub(super) beat: &'a mut Beat,
+    pub(super) replacement: &'a mut Option<ReplacementTask>,
+    pub(super) received_at: Instant,
+    pub(super) allow_disarm: bool,
 }
 
 impl ConnMachine {
@@ -128,7 +136,7 @@ impl ConnMachine {
             _ = wait_rewake(&mut self.wake_rx, rewake_ready_at), if allow_rewake => Err(SessionEnd::Rewake),
             _ = tokio::time::sleep_until(deadline) => Err(SessionEnd::Lost("握手超时".into())),
             incoming = io.incoming.recv() => match incoming {
-                Some(Ok(Incoming::Wire(frame))) => match *frame {
+                Some(Ok(IncomingItem { kind: Incoming::Wire(frame), .. })) => match *frame {
                     ServerFrame::Welcome {
                         server,
                         latest_seq,
@@ -152,7 +160,7 @@ impl ConnMachine {
                     ServerFrame::Rejected { error } => Err(SessionEnd::from_rejection(error)),
                     _ => Err(SessionEnd::Lost("握手响应无效".into())),
                 },
-                Some(Ok(Incoming::Preview(_))) => Err(SessionEnd::Lost("握手响应无效".into())),
+                Some(Ok(IncomingItem { kind: Incoming::Preview(_), .. })) => Err(SessionEnd::Lost("握手响应无效".into())),
                 Some(Err(end)) => Err(end),
                 None => Err(SessionEnd::Lost("读通道已关闭".into())),
             },
@@ -186,27 +194,30 @@ impl ConnMachine {
         frame: ServerFrame,
         view: &mut LiveView,
         pending: &mut Pending,
-        beat: &mut Beat,
-        replacement: &mut Option<ReplacementTask>,
+        ctx: InboundContext<'_>,
     ) -> Result<(), SessionEnd> {
         match frame {
             ServerFrame::HeartbeatAck { ts } => {
-                let matched_sent_at = match beat {
+                let matched_sent_at = match ctx.beat {
                     Beat::WaitAck {
                         expected_ts,
+                        hb_seq,
                         sent_at,
                         ..
-                    } if ts == *expected_ts => Some(*sent_at),
+                    } if ts == *expected_ts => Some(ctx.io.hb_sent_at(*hb_seq).unwrap_or(*sent_at)),
                     Beat::Probe {
-                        token_ts, sent_at, ..
-                    } if ts == *token_ts => Some(*sent_at),
+                        token_ts,
+                        hb_seq,
+                        sent_at,
+                        ..
+                    } if ts == *token_ts => Some(ctx.io.hb_sent_at(*hb_seq).unwrap_or(*sent_at)),
                     _ => None,
                 };
                 if let Some(sent_at) = matched_sent_at {
-                    *replacement = None;
+                    *ctx.replacement = None;
                     view.latency_ms =
                         Some(u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX));
-                    *beat = Beat::Idle {
+                    *ctx.beat = Beat::Idle {
                         next: Instant::now() + self.args.timing.heartbeat_interval,
                     };
                     self.publish_connected(view);
@@ -214,9 +225,9 @@ impl ConnMachine {
                 Ok(())
             }
             ServerFrame::Response { id, result } => {
-                disarm_probe_race(beat, replacement);
-                if matches!(beat, Beat::WaitAck { .. }) {
-                    *beat = Beat::Idle {
+                disarm_probe_race(ctx.beat, ctx.replacement, ctx.received_at, ctx.allow_disarm);
+                if ctx.allow_disarm && matches!(ctx.beat, Beat::WaitAck { .. }) {
+                    *ctx.beat = Beat::Idle {
                         next: Instant::now() + self.args.timing.heartbeat_interval,
                     };
                 }
@@ -233,9 +244,9 @@ impl ConnMachine {
                 Ok(())
             }
             ServerFrame::Event { envelope } => {
-                disarm_probe_race(beat, replacement);
-                if matches!(beat, Beat::WaitAck { .. }) {
-                    *beat = Beat::Idle {
+                disarm_probe_race(ctx.beat, ctx.replacement, ctx.received_at, ctx.allow_disarm);
+                if ctx.allow_disarm && matches!(ctx.beat, Beat::WaitAck { .. }) {
+                    *ctx.beat = Beat::Idle {
                         next: Instant::now() + self.args.timing.heartbeat_interval,
                     };
                 }
@@ -243,9 +254,9 @@ impl ConnMachine {
                 Ok(())
             }
             ServerFrame::StreamResync { latest_seq } => {
-                disarm_probe_race(beat, replacement);
-                if matches!(beat, Beat::WaitAck { .. }) {
-                    *beat = Beat::Idle {
+                disarm_probe_race(ctx.beat, ctx.replacement, ctx.received_at, ctx.allow_disarm);
+                if ctx.allow_disarm && matches!(ctx.beat, Beat::WaitAck { .. }) {
+                    *ctx.beat = Beat::Idle {
                         next: Instant::now() + self.args.timing.heartbeat_interval,
                     };
                 }

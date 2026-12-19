@@ -24,8 +24,10 @@ pub struct FileHubStore {
 impl FileHubStore {
     /// 新一代 Link 不导入旧 Hub 配对。文件名只在连接层定义一次。
     pub fn in_app_dir(dir: &Path) -> Self {
+        let path = dir.join("hubs-v4.json");
+        cleanup_stale_tmps(&path, false);
         Self {
-            path: dir.join("hubs-v4.json"),
+            path,
             write_lock: Mutex::new(None),
         }
     }
@@ -205,6 +207,36 @@ fn upsert_hub(hubs: &mut Vec<HubConfig>, hub: HubConfig) {
     }
 }
 
+/// 清理异常崩溃遗留的同目录 `.tmp` 临时文件（启动时仅清其他 PID 残留；持锁写入前可清全部陈旧残留）。
+fn cleanup_stale_tmps(path: &Path, include_current_pid: bool) {
+    let (Some(dir), Some(base_name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let my_pid = std::process::id().to_string();
+    let prefix = format!("{base_name}.");
+    let dot_prefix = format!(".{base_name}.");
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".tmp") {
+            continue;
+        }
+        let rest = name
+            .strip_prefix(&prefix)
+            .or_else(|| name.strip_prefix(&dot_prefix));
+        let Some(rest) = rest else {
+            continue;
+        };
+        let pid_part = rest.split('.').next().unwrap_or("");
+        if include_current_pid || pid_part != my_pid {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// 先写唯一 `0o600` 临时文件 + `sync_all` 再原子替换并 fsync 目录，避免异常掉电损坏本地凭证表。
 fn write_private(path: &Path, hubs: &[HubConfig]) -> Result<(), ConnectorError> {
     if let Some(dir) = path.parent() {
@@ -216,6 +248,7 @@ fn write_private(path: &Path, hubs: &[HubConfig]) -> Result<(), ConnectorError> 
                 .map_err(store_err)?;
         }
     }
+    cleanup_stale_tmps(path, true);
     let bytes = serde_json::to_vec_pretty(hubs).map_err(store_err)?;
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

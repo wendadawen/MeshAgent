@@ -396,3 +396,182 @@ fn catchup_bounds_deferred_and_pending_and_never_displays_diagnostics() {
         vec![note("MeshAgent", "出错：Agent 进程意外退出")]
     );
 }
+
+#[test]
+fn stream_resync_clears_stale_catchup_and_single_reconcile_keeps_tool_name() {
+    use super::tests::approval;
+    use mesh_protocol::{ApprovalRequest, QuestionRequest};
+
+    let n = NotifyEngine::new();
+    n.observe_reply(
+        "h1",
+        &Reply::Session(Box::new(session("s1", "发布任务", None))),
+    );
+    n.on_connected("h1", 20);
+    // 补齐窗口内见到过旧审批，随后发生重同步：必须清空旧 catchup_pending，不得产生幽灵通知。
+    assert!(
+        send(
+            &n,
+            "h1",
+            10,
+            Some("s1"),
+            approval("a-stale", "s1", "Bash", None)
+        )
+        .is_empty()
+    );
+    n.on_stream_resync("h1", 25);
+    assert!(n.drain_catchups().is_empty());
+    assert!(n.reconcile_pending("h1", &[], &[]).is_none());
+
+    // 仅 1 条真实待决审批时保留真实 tool_name 与会话标题，并记录去重避免后续重复弹。
+    let req = ApprovalRequest {
+        id: "a-live".into(),
+        session_id: "s1".into(),
+        tool_name: "Bash".into(),
+        summary: "执行命令".into(),
+        detail: Some("cargo test".into()),
+        created_at: 1,
+    };
+    let single = n
+        .reconcile_pending("h1", std::slice::from_ref(&req), &[])
+        .expect("应产出单条详细通知");
+    assert_eq!(single.title, "发布任务");
+    assert_eq!(single.body, "等待审批：Bash");
+    assert_eq!(
+        single.target.as_ref().and_then(|t| t.request_id.as_deref()),
+        Some("a-live")
+    );
+    assert!(n.reconcile_pending("h1", &[req], &[]).is_none());
+
+    // 多条待决时聚合为单条 Hub 摘要。
+    let q1 = QuestionRequest {
+        id: "q1".into(),
+        session_id: "s1".into(),
+        items: Vec::new(),
+        awaiting_parent: false,
+        deferred: false,
+        created_at: 2,
+    };
+    let q2 = QuestionRequest {
+        id: "q2".into(),
+        ..q1.clone()
+    };
+    let multi = n
+        .reconcile_pending("h1", &[], &[q1, q2])
+        .expect("多条待决应产出汇总");
+    assert_eq!(multi.title, "MeshAgent");
+    assert_eq!(multi.body, "有 2 条待处理的审批或提问");
+}
+
+#[tokio::test]
+async fn stream_lagged_reconcile_runs_async_without_blocking_other_hubs_and_drops_stale_gen() {
+    use mesh_protocol::{ApprovalRequest, Command};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    use crate::conn::ConnectionProfile;
+    use crate::pool::HubPool;
+
+    let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
+    let mut lag_rpc_rx = pool.set_test_slot_with_rpc("h-lag", connected(10));
+    pool.set_test_slot_state("h-fast", connected(1));
+    let engine = Arc::new(NotifyEngine::new());
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(run_notify_consumer(
+        Arc::clone(&pool),
+        Arc::clone(&engine),
+        move |payload, _| {
+            let _ = seen_tx.send(payload);
+            std::future::ready(())
+        },
+    ));
+    tokio::task::yield_now().await;
+
+    pool.send_test_state("h-lag", connected(10));
+    pool.send_test_state("h-fast", connected(1));
+    pool.send_test_stream_lagged("h-lag", 20);
+    // 先拿到第 1 轮 ListPending 请求但不立即回复，模拟 5s 慢查询。
+    let first_rpc = tokio::time::timeout(std::time::Duration::from_secs(1), lag_rpc_rx.recv())
+        .await
+        .expect("应发起第 1 轮异步 ListPending")
+        .expect("rpc");
+    assert!(matches!(first_rpc.command, Command::ListPending));
+
+    // 另一台 Hub 的实时事件必须立刻被消费投递，绝不被 h-lag 的慢 ListPending 阻塞。
+    pool.send_test_envelope(
+        "h-fast",
+        2,
+        Some("s-fast"),
+        finish("t-fast", true, false, None),
+    );
+    let got = tokio::time::timeout(std::time::Duration::from_secs(1), seen_rx.recv())
+        .await
+        .expect("异步对账不应阻塞其他 Hub 事件")
+        .expect("应收到实时完工通知");
+    assert_eq!(got.body, "已完成");
+
+    // 触发第 2 轮 StreamLagged 推进代号，随后故意先回复过期第 1 轮结果：必须被代号守卫丢弃。
+    pool.send_test_stream_lagged("h-lag", 30);
+    let second_rpc = tokio::time::timeout(std::time::Duration::from_secs(1), lag_rpc_rx.recv())
+        .await
+        .expect("应发起第 2 轮异步 ListPending")
+        .expect("rpc");
+    let _ = first_rpc.reply_tx.send(Ok(Reply::Pending {
+        approvals: vec![ApprovalRequest {
+            id: "a-stale".into(),
+            session_id: "s1".into(),
+            tool_name: "StaleTool".into(),
+            summary: String::new(),
+            detail: None,
+            created_at: 1,
+        }],
+        questions: Vec::new(),
+    }));
+    let _ = second_rpc.reply_tx.send(Ok(Reply::Pending {
+        approvals: vec![ApprovalRequest {
+            id: "a-fresh".into(),
+            session_id: "s1".into(),
+            tool_name: "FreshTool".into(),
+            summary: String::new(),
+            detail: None,
+            created_at: 2,
+        }],
+        questions: Vec::new(),
+    }));
+    let fresh = tokio::time::timeout(std::time::Duration::from_secs(1), seen_rx.recv())
+        .await
+        .expect("应收到新代号对账通知")
+        .expect("通知");
+    assert_eq!(fresh.body, "等待审批：FreshTool");
+
+    // RecvError::Lagged 同样共用异步 ListPending 路径找回缺口内待决请求。
+    pool.broadcast_test_lag("h-lag");
+    let lag_rpc = tokio::time::timeout(std::time::Duration::from_secs(1), lag_rpc_rx.recv())
+        .await
+        .expect("RecvError::Lagged 应触发异步 ListPending")
+        .expect("rpc");
+    let _ = lag_rpc.reply_tx.send(Ok(Reply::Pending {
+        approvals: vec![ApprovalRequest {
+            id: "a-lagged".into(),
+            session_id: "s1".into(),
+            tool_name: "LagTool".into(),
+            summary: String::new(),
+            detail: None,
+            created_at: 3,
+        }],
+        questions: Vec::new(),
+    }));
+    let lagged = tokio::time::timeout(std::time::Duration::from_secs(1), seen_rx.recv())
+        .await
+        .expect("应收到 Lagged 补拉通知")
+        .expect("通知");
+    assert_eq!(lagged.body, "等待审批：LagTool");
+
+    pool.remove_test_slot("h-lag");
+    pool.remove_test_slot("h-fast");
+    drop(pool);
+    tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("消费者应正常退出")
+        .expect("消费者无 panic");
+}

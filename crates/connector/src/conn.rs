@@ -143,6 +143,7 @@ pub(crate) struct ConnArgs {
     pub timing: ConnTiming,
 }
 
+#[derive(Debug)]
 enum SessionEnd {
     Cancelled,
     /// 拨号或握手期间收到切网/显式重连唤醒，立刻中止旧链路等待并重新拨号（不累加退避）。

@@ -9,11 +9,13 @@ mod session_cache;
 mod state;
 mod target;
 
-use std::collections::{BTreeMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 use mesh_protocol::{ApprovalRequest, Command, Event, EventEnvelope, QuestionRequest, Reply};
 use serde::Deserialize;
+use tokio::task::JoinSet;
 
 use crate::pool::HubPool;
 use crate::traits::{ConnectionState, HubEvent};
@@ -245,7 +247,7 @@ impl NotifyEngine {
         out
     }
 
-    /// 服务端显式要求重同步时对齐游标（清库倒退时复位状态）并关闭旧补齐窗口。
+    /// 服务端显式要求重同步时对齐游标（清库倒退时复位状态）并彻底清空旧补齐暂存，避免对账失败产生幽灵通知。
     pub fn on_stream_resync(&self, hub_id: &str, latest_seq: u64) {
         let mut hubs = lock_unpoisoned(&self.hubs);
         let state = hubs.entry(hub_id.to_owned()).or_default();
@@ -254,9 +256,10 @@ impl NotifyEngine {
         }
         state.last_seen_seq = latest_seq;
         state.catchup_until = None;
+        state.clear_catchup_pending();
     }
 
-    /// 重同步拉取 `ListPending` 快照后对账未决审批与提问并产出单条汇总通知。
+    /// 重同步拉取 `ListPending` 快照后对账未决审批与提问：单条保留真实工具名与标题，多条合并为摘要。
     pub fn reconcile_pending(
         &self,
         hub_id: &str,
@@ -266,23 +269,7 @@ impl NotifyEngine {
         let prefs = *lock_unpoisoned(&self.prefs);
         let mut hubs = lock_unpoisoned(&self.hubs);
         let state = hubs.entry(hub_id.to_owned()).or_default();
-        for request in approvals {
-            state.track_catchup_event(
-                Some(&request.session_id),
-                &Event::ApprovalRequested {
-                    request: request.clone(),
-                },
-            );
-        }
-        for request in questions {
-            state.track_catchup_event(
-                Some(&request.session_id),
-                &Event::QuestionRequested {
-                    request: request.clone(),
-                },
-            );
-        }
-        state.finish_catchup(hub_id, prefs)
+        state.reconcile_pending(hub_id, prefs, approvals, questions)
     }
 
     fn degrade_resolved_request(&self, mut target: NotifyTarget) -> NotifyTarget {
@@ -346,6 +333,50 @@ pub fn reconcile_connection_states(
     *connected_hubs = next_connected;
 }
 
+type PendingReconcileResult = Option<(String, u64, Vec<ApprovalRequest>, Vec<QuestionRequest>)>;
+
+fn bump_reconcile_gen(gens: &mut HashMap<String, u64>, hub_id: &str) -> u64 {
+    let entry = gens.entry(hub_id.to_owned()).or_insert(0);
+    *entry = entry.wrapping_add(1).max(1);
+    *entry
+}
+
+fn spawn_pending_reconcile(
+    tasks: &mut JoinSet<PendingReconcileResult>,
+    gens: &mut HashMap<String, u64>,
+    owner: &Weak<HubPool>,
+    hub_id: String,
+) {
+    let epoch = bump_reconcile_gen(gens, &hub_id);
+    let Some(pool) = owner.upgrade() else {
+        return;
+    };
+    tasks.spawn(async move {
+        let fetched = tokio::time::timeout(
+            Duration::from_secs(5),
+            pool.send_command(&hub_id, Command::ListPending),
+        )
+        .await;
+        // 查询完毕立刻释放强引用，避免拖延连接池关闭。
+        drop(pool);
+        match fetched {
+            Ok(Ok(Reply::Pending {
+                approvals,
+                questions,
+            })) => Some((hub_id, epoch, approvals, questions)),
+            Ok(Ok(_)) => None,
+            Ok(Err(err)) => {
+                tracing::debug!(hub = %hub_id, "重同步拉取待决对账失败: {err}");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(hub = %hub_id, "重同步拉取待决对账超时");
+                None
+            }
+        }
+    });
+}
+
 /// 独立的原生通知消费者循环：订阅 `HubPool` 并经由 `NotifyEngine` 产出通知载荷交由平台层展示。
 pub async fn run_notify_consumer<F, Fut>(
     pool: Arc<HubPool>,
@@ -359,27 +390,59 @@ pub async fn run_notify_consumer<F, Fut>(
     let owner = Arc::downgrade(&pool);
     drop(pool);
     let mut connected_hubs: HashSet<String> = HashSet::new();
+    let mut reconcile_gens: HashMap<String, u64> = HashMap::new();
+    let mut reconcile_tasks: JoinSet<PendingReconcileResult> = JoinSet::new();
     loop {
-        let event = match rx.recv().await {
-            Ok(event) => event,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                tracing::warn!(
-                    skipped,
-                    "原生通知事件流滞后，先重建订阅边界并按快照对账连接态，再投递补齐汇总"
-                );
-                let Some(pool) = owner.upgrade() else { break };
-                rx = pool.subscribe();
-                let snapshots = pool.snapshot_states();
-                reconcile_connection_states(&mut connected_hubs, &engine, &snapshots);
-                for payload in engine.drain_catchups() {
-                    deliver(payload, "补齐汇总通知发送失败").await;
+        let event = tokio::select! {
+            biased;
+            Some(done) = reconcile_tasks.join_next(), if !reconcile_tasks.is_empty() => {
+                if let Ok(Some((hub_id, epoch, approvals, questions))) = done
+                    && reconcile_gens.get(&hub_id).copied() == Some(epoch)
+                    && connected_hubs.contains(&hub_id)
+                    && let Some(payload) = engine.reconcile_pending(&hub_id, &approvals, &questions)
+                {
+                    deliver(payload, "重同步待决对账通知发送失败").await;
                 }
                 continue;
             }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            ev = rx.recv() => match ev {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        skipped,
+                        "原生通知事件流滞后，先重建订阅边界并按快照对账连接态，再异步对账待决请求"
+                    );
+                    let Some(pool) = owner.upgrade() else { break };
+                    rx = pool.subscribe();
+                    let snapshots = pool.snapshot_states();
+                    drop(pool);
+                    let prev_connected = connected_hubs.clone();
+                    reconcile_connection_states(&mut connected_hubs, &engine, &snapshots);
+                    for vanished in prev_connected.difference(&connected_hubs) {
+                        bump_reconcile_gen(&mut reconcile_gens, vanished);
+                    }
+                    for payload in engine.drain_catchups() {
+                        deliver(payload, "补齐汇总通知发送失败").await;
+                    }
+                    // 与 StreamLagged 共用同一异步 ListPending 对账路径，找回滞后缺口内丢失的待决审批/提问。
+                    for hub_id in connected_hubs.iter().cloned() {
+                        spawn_pending_reconcile(
+                            &mut reconcile_tasks,
+                            &mut reconcile_gens,
+                            &owner,
+                            hub_id,
+                        );
+                    }
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
         };
         match event {
             HubEvent::StateChanged { hub_id, state } => {
+                if !matches!(state, ConnectionState::Connected { .. }) {
+                    bump_reconcile_gen(&mut reconcile_gens, &hub_id);
+                }
                 apply_connection_state(&mut connected_hubs, &engine, &hub_id, &state);
             }
             HubEvent::Envelope { hub_id, envelope } => {
@@ -389,42 +452,11 @@ pub async fn run_notify_consumer<F, Fut>(
             }
             HubEvent::StreamLagged { hub_id, latest_seq } => {
                 engine.on_stream_resync(&hub_id, latest_seq);
-                let pending = if let Some(pool) = owner.upgrade() {
-                    match tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        pool.send_command(&hub_id, Command::ListPending),
-                    )
-                    .await
-                    {
-                        Ok(Ok(Reply::Pending {
-                            approvals,
-                            questions,
-                        })) => Some((approvals, questions)),
-                        Ok(Ok(_)) => None,
-                        Ok(Err(err)) => {
-                            tracing::debug!(hub = %hub_id, "重同步拉取待决对账失败: {err}");
-                            None
-                        }
-                        Err(_) => {
-                            tracing::debug!(hub = %hub_id, "重同步拉取待决对账超时");
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                let payload = match pending {
-                    Some((approvals, questions)) => {
-                        engine.reconcile_pending(&hub_id, &approvals, &questions)
-                    }
-                    None => engine.reconcile_pending(&hub_id, &[], &[]),
-                };
-                if let Some(payload) = payload {
-                    deliver(payload, "重同步待决对账通知发送失败").await;
-                }
+                spawn_pending_reconcile(&mut reconcile_tasks, &mut reconcile_gens, &owner, hub_id);
             }
         }
     }
+    reconcile_tasks.abort_all();
 }
 
 fn effective_session_id<'a>(envelope_sid: Option<&'a str>, event: &'a Event) -> Option<&'a str> {

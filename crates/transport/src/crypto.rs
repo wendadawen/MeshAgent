@@ -428,6 +428,10 @@ impl Channel for EncryptedChannel {
     async fn unlock_large_frames(&self) -> Result<(), TransportError> {
         self.inner.unlock_large_frames().await
     }
+
+    fn last_write_progress(&self) -> Option<tokio::time::Instant> {
+        self.inner.last_write_progress()
+    }
 }
 
 #[path = "crypto_handshake.rs"]

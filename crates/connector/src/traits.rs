@@ -134,7 +134,9 @@ impl From<&HubConfig> for HubEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubNetworkPatch {
+    #[serde(default)]
     pub network_mode: Option<NetworkMode>,
+    #[serde(default)]
     pub relay_url: Option<String>,
 }
 

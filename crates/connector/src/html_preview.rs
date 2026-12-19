@@ -3,6 +3,9 @@
 //! 通过 Tauri 独立自定义协议 `meshpreview://` 提供响应，避免 `blob:` iframe 继承主窗口的严格 CSP
 //! 导致单文件 HTML 报表中的内联 `<script>` 被静默拦截；同时附带独立断网沙箱 CSP，主窗口安全边界零降级。
 
+#[path = "html_preview_lexer.rs"]
+mod lexer;
+
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
@@ -25,7 +28,10 @@ const BRIDGE_MARKER: &str = "data-mesh-preview-bridge";
 /// 注入到 `meshpreview://` 沙箱 HTML 文档内的轻量桥接脚本：
 /// - 同步主应用深浅色 `data-theme` 与 `color-scheme`（零特异性 `:where(...)` 不覆盖文档自有背景）
 /// - 上报并恢复滚动位置，配合宿主双缓冲零白屏热重载
-/// - 白名单拦截导航（仅放行 `#` 页内锚点；`http://`/`https://` 交宿主确认；其余全部含 `//`、`<area>`、SVG `xlink:href` 彻底阻断）
+/// - 白名单拦截 `click` 与中键 `auxclick` 导航（仅放行 `#` 页内锚点；`http://`/`https://` 交宿主确认；其余全部含 `//`、`<area>`、SVG `xlink:href` 彻底阻断）
+/// - 以不可写不可配置的 `Object.defineProperty` 锁定 `window.open`
+/// - 说明：预览 iframe 运行于 `sandbox="allow-scripts"` 不透明源，无法指定精确 `targetOrigin`，
+///   因而使用 `postMessage(m, "*")`；但响应头强制 `frame-ancestors 'self'`，外泄面仅限于本应用宿主窗口。
 pub const HTML_PREVIEW_BRIDGE_SCRIPT: &str = concat!(
     r##"<style data-mesh-preview-theme>:where(html[data-theme="dark"]){color-scheme:dark;background:#141518;color:#e4e4e7}:where(html[data-theme="light"]){color-scheme:light}</style>"##,
     r##"<script data-mesh-preview-bridge>(function(){"use strict";"##,
@@ -41,174 +47,115 @@ pub const HTML_PREVIEW_BRIDGE_SCRIPT: &str = concat!(
     r##"else if(d.type==="mesh-preview-restore-scroll"){var x=Number(d.x),y=Number(d.y);if(isFinite(x)&&isFinite(y)){try{window.scrollTo({left:x,top:y,behavior:"auto"});}catch(_){window.scrollTo(x,y);}window.requestAnimationFrame(function(){try{window.scrollTo({left:x,top:y,behavior:"auto"});}catch(_){window.scrollTo(x,y);}lastX=window.scrollX||0;lastY=window.scrollY||0;post({type:"mesh-preview-scroll-restored"});});}}"##,
     r##"});"##,
     r##"function readHref(el){var v=el.getAttribute("href");if(v!==null)return v;v=el.getAttribute("xlink:href");if(v!==null)return v;return typeof el.getAttributeNS==="function"?el.getAttributeNS("http://www.w3.org/1999/xlink","href"):null;}"##,
-    r##"document.addEventListener("click",function(e){var el=e.target;if(el&&el.nodeType!==1)el=el.parentElement;if(!el||typeof el.closest!=="function")return;var a=el.closest("a,area");if(!a)return;var rawAttr=readHref(a);if(rawAttr===null)return;var raw=clean(rawAttr);if(raw.charAt(0)==="#")return;e.preventDefault();e.stopPropagation();if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}},true);"##,
-    r##"try{window.open=function(url){var raw=clean(url);if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}return null;};}catch(_){}"##,
+    r##"function interceptNav(e){var el=e.target;if(el&&el.nodeType!==1)el=el.parentElement;if(!el||typeof el.closest!=="function")return;var a=el.closest("a,area");if(!a)return;var rawAttr=readHref(a);if(rawAttr===null)return;var raw=clean(rawAttr);if(raw.charAt(0)==="#")return;e.preventDefault();e.stopPropagation();if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}}"##,
+    r##"document.addEventListener("click",interceptNav,true);"##,
+    r##"document.addEventListener("auxclick",interceptNav,true);"##,
+    r##"var openGuard=function(url){var raw=clean(url);if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}return null;};"##,
+    r##"try{Object.defineProperty(window,"open",{value:openGuard,writable:false,configurable:false});}catch(_){try{window.open=openGuard;}catch(__){}}"##,
     r##"try{var h=location.hash||"";var m=h.match(/^#mesh-theme=(dark|light)$/);if(m){applyTheme(m[1]);}}catch(_){}"##,
     r##"})();</script>"##,
 );
 
-/// 将轻量预览桥接脚本注入 HTML 文档（调用方保证仅注册注入一次；严格跳过注释、原始文本标签与属性值，保留开头 `<!doctype ...>`）。
+/// 跨端共用的 `meshpreview://` 协议响应纯数据描述（桌面端与移动端直接映射为 `tauri::http::Response`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HtmlPreviewResponse {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub csp: Option<&'static str>,
+    pub cache_control: Option<&'static str>,
+    pub x_content_type_options: Option<&'static str>,
+    pub body: Vec<u8>,
+}
+
+/// 按 HTTP 方法与请求路径/URL 构造统一的 `meshpreview://` 响应（桌面端与移动端共用单一真源）。
+pub fn build_http_preview_response(
+    store: &HtmlPreviewStore,
+    method: &str,
+    path_or_url: &str,
+) -> HtmlPreviewResponse {
+    let is_get = method.eq_ignore_ascii_case("GET");
+    let is_head = method.eq_ignore_ascii_case("HEAD");
+    if !is_get && !is_head {
+        return HtmlPreviewResponse {
+            status: 405,
+            content_type: "text/plain; charset=utf-8",
+            csp: None,
+            cache_control: Some("no-store"),
+            x_content_type_options: Some("nosniff"),
+            body: b"Method Not Allowed".to_vec(),
+        };
+    }
+    let path = extract_preview_path(path_or_url);
+    let Some(bytes) = store.get(path) else {
+        return HtmlPreviewResponse {
+            status: 404,
+            content_type: "text/plain; charset=utf-8",
+            csp: None,
+            cache_control: Some("no-store"),
+            x_content_type_options: Some("nosniff"),
+            body: b"Preview Not Found".to_vec(),
+        };
+    };
+    HtmlPreviewResponse {
+        status: 200,
+        content_type: "text/html; charset=utf-8",
+        csp: Some(HTML_PREVIEW_CSP),
+        cache_control: Some("no-store"),
+        x_content_type_options: Some("nosniff"),
+        body: if is_head { Vec::new() } else { bytes },
+    }
+}
+
+fn extract_preview_path(raw: &str) -> &str {
+    let without_frag = raw.split('#').next().unwrap_or(raw);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    if let Some(after_scheme) = without_query
+        .find("://")
+        .map(|idx| &without_query[idx + 3..])
+    {
+        after_scheme
+            .find('/')
+            .map_or("", |slash| &after_scheme[slash..])
+    } else {
+        without_query
+    }
+}
+
+/// 将轻量预览桥接脚本注入 HTML 文档并剔除 `<meta http-equiv="refresh">` 自动跳转。
+///
+/// 严格按 HTML5 词法规则跳过注释、假注释、原始文本标签（含 `<script>` 双重转义态）与 `<template>`，
+/// 保留开头 `<!doctype ...>` 与 `<html ...>` 属性。
 pub fn inject_preview_bridge(html: &str) -> String {
-    let insert_at = find_bridge_insert_pos(html);
+    let scan = lexer::scan_html(html);
+    let insert_at = scan.insert_at;
     let mut out = String::with_capacity(html.len() + HTML_PREVIEW_BRIDGE_SCRIPT.len());
-    out.push_str(&html[..insert_at]);
-    out.push_str(HTML_PREVIEW_BRIDGE_SCRIPT);
-    out.push_str(&html[insert_at..]);
+    let mut cursor = 0usize;
+    let mut inserted = false;
+
+    for range in scan.strip_ranges {
+        if !inserted && insert_at <= range.start {
+            out.push_str(&html[cursor..insert_at]);
+            out.push_str(HTML_PREVIEW_BRIDGE_SCRIPT);
+            out.push_str(&html[insert_at..range.start]);
+            inserted = true;
+        } else {
+            out.push_str(&html[cursor..range.start]);
+            if !inserted && insert_at <= range.end {
+                out.push_str(HTML_PREVIEW_BRIDGE_SCRIPT);
+                inserted = true;
+            }
+        }
+        cursor = range.end;
+    }
+
+    if !inserted {
+        out.push_str(&html[cursor..insert_at]);
+        out.push_str(HTML_PREVIEW_BRIDGE_SCRIPT);
+        out.push_str(&html[insert_at..]);
+    } else {
+        out.push_str(&html[cursor..]);
+    }
     out
-}
-
-/// 最小 HTML 词法扫描：定位首个真实 `<head(?:\s|>)` 起始标签之后（回落到 `<!doctype ...>` 之后或文档开头）。
-fn find_bridge_insert_pos(html: &str) -> usize {
-    let b = html.as_bytes();
-    let mut i = 0;
-    let mut doctype_end: Option<usize> = None;
-
-    while i < b.len() {
-        let Some(rel_lt) = b[i..].iter().position(|&c| c == b'<') else {
-            break;
-        };
-        i += rel_lt;
-
-        if b[i..].starts_with(b"<!--") {
-            match find_subslice(&b[i + 4..], b"-->") {
-                Some(rel) => {
-                    i += 4 + rel + 3;
-                    continue;
-                }
-                None => break,
-            }
-        }
-        if b[i..].starts_with(b"<![CDATA[") {
-            match find_subslice(&b[i + 9..], b"]]>") {
-                Some(rel) => {
-                    i += 9 + rel + 3;
-                    continue;
-                }
-                None => break,
-            }
-        }
-        if starts_with_ignore_ascii_case(&b[i..], b"<!doctype")
-            && b.get(i + 9)
-                .is_none_or(|c| c.is_ascii_whitespace() || *c == b'>')
-        {
-            match find_tag_end(b, i + 9) {
-                Some(end_gt) => {
-                    if doctype_end.is_none() {
-                        doctype_end = Some(end_gt + 1);
-                    }
-                    i = end_gt + 1;
-                    continue;
-                }
-                None => break,
-            }
-        }
-        if matches!(b.get(i + 1), Some(b'!' | b'?')) {
-            match find_tag_end(b, i + 2) {
-                Some(end_gt) => {
-                    i = end_gt + 1;
-                    continue;
-                }
-                None => break,
-            }
-        }
-        if b.get(i + 1) == Some(&b'/') {
-            match find_tag_end(b, i + 2) {
-                Some(end_gt) => {
-                    i = end_gt + 1;
-                    continue;
-                }
-                None => break,
-            }
-        }
-
-        let name_start = i + 1;
-        if !b.get(name_start).is_some_and(u8::is_ascii_alphabetic) {
-            i += 1;
-            continue;
-        }
-        let mut name_end = name_start + 1;
-        while name_end < b.len()
-            && !matches!(
-                b[name_end],
-                b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c'
-            )
-        {
-            name_end += 1;
-        }
-        let Some(tag_end) = find_tag_end(b, name_end) else {
-            break;
-        };
-        let tag_name = &b[name_start..name_end];
-        let boundary_ok = b
-            .get(name_end)
-            .is_some_and(|c| *c == b'>' || c.is_ascii_whitespace());
-
-        if tag_name.eq_ignore_ascii_case(b"head") && boundary_ok {
-            return tag_end + 1;
-        }
-        if tag_name.eq_ignore_ascii_case(b"body") && boundary_ok {
-            break;
-        }
-        i = tag_end + 1;
-        if tag_name.eq_ignore_ascii_case(b"script") {
-            i = skip_raw_text(b, i, b"script");
-        } else if tag_name.eq_ignore_ascii_case(b"style") {
-            i = skip_raw_text(b, i, b"style");
-        } else if tag_name.eq_ignore_ascii_case(b"textarea") {
-            i = skip_raw_text(b, i, b"textarea");
-        } else if tag_name.eq_ignore_ascii_case(b"title") {
-            i = skip_raw_text(b, i, b"title");
-        }
-    }
-
-    doctype_end.unwrap_or(0)
-}
-
-fn find_tag_end(bytes: &[u8], mut i: usize) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let c = bytes[i];
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == b'"' || c == b'\'' => quote = Some(c),
-            None if c == b'>' => return Some(i),
-            None => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn skip_raw_text(bytes: &[u8], mut i: usize, close_name: &[u8]) -> usize {
-    while i < bytes.len() {
-        let Some(rel_lt) = bytes[i..].iter().position(|&c| c == b'<') else {
-            return bytes.len();
-        };
-        i += rel_lt;
-        if bytes.get(i + 1) == Some(&b'/') {
-            let start = i + 2;
-            let end = start + close_name.len();
-            if end <= bytes.len()
-                && bytes[start..end].eq_ignore_ascii_case(close_name)
-                && bytes
-                    .get(end)
-                    .is_some_and(|c| *c == b'>' || *c == b'/' || c.is_ascii_whitespace())
-            {
-                return find_tag_end(bytes, end).map_or(bytes.len(), |gt| gt + 1);
-            }
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn starts_with_ignore_ascii_case(bytes: &[u8], prefix: &[u8]) -> bool {
-    bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
 /// 注册成功后的预览句柄。
@@ -323,99 +270,5 @@ pub fn preview_url_for_id(id: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn register_get_and_revoke_roundtrip() {
-        let store = HtmlPreviewStore::new();
-        let handle = store.register("<h1>ok</h1>".into()).expect("register");
-        assert!(handle.url.ends_with(&format!("/{}", handle.id)));
-        let raw = store.get(&format!("/{}", handle.id)).expect("stored html");
-        let text = String::from_utf8(raw).expect("utf8");
-        assert!(text.contains("<h1>ok</h1>"));
-        assert!(text.contains(BRIDGE_MARKER));
-        assert!(text.contains("data-mesh-preview-theme"));
-        store.revoke(&handle.id);
-        assert!(store.get(&handle.id).is_none());
-    }
-
-    #[test]
-    fn inject_bridge_uses_lexer_and_resists_bypass_and_attribute_truncation() {
-        let with_head = r#"<!DOCTYPE html><html><HEAD data-x="a>b"><title>T</title></HEAD><body>hi</body></html>"#;
-        let injected = inject_preview_bridge(with_head);
-        assert!(injected.starts_with(r#"<!DOCTYPE html><html><HEAD data-x="a>b">"#));
-        let after_head = r#"<!DOCTYPE html><html><HEAD data-x="a>b">"#.len();
-        assert!(injected[after_head..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
-        assert!(injected.ends_with("<title>T</title></HEAD><body>hi</body></html>"));
-
-        // 不可被 HTML 注释或正文中伪造的 BRIDGE_MARKER 绕过
-        let spoofed = format!("<!-- {BRIDGE_MARKER} --><p>payload</p>");
-        let injected_spoofed = inject_preview_bridge(&spoofed);
-        assert!(injected_spoofed.starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
-        assert!(injected_spoofed.ends_with(&spoofed));
-
-        // 绝不误伤 <header>、注释、<script>、<style>、<textarea> 或属性值中的 "<head>"
-        let tricky = concat!(
-            r#"<!doctype html>"#,
-            r#"<!-- <head> fake -->"#,
-            r#"<header data-x="a>b">顶部</header>"#,
-            r#"<script>var s = "<head><title>";</script>"#,
-            r#"<style>/* <head> */</style>"#,
-            r#"<textarea><head></textarea>"#,
-            r#"<div title="<head>">ok</div>"#,
-        );
-        let injected_tricky = inject_preview_bridge(tricky);
-        assert!(injected_tricky.starts_with("<!doctype html>"));
-        let after_dt = "<!doctype html>".len();
-        assert!(injected_tricky[after_dt..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
-        assert!(injected_tricky.ends_with(&tricky[after_dt..]));
-
-        let fragment = "<p>中文报告 🚀</p>";
-        let injected_frag = inject_preview_bridge(fragment);
-        assert!(injected_frag.starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
-        assert!(injected_frag.ends_with(fragment));
-    }
-
-    #[test]
-    fn bridge_script_and_csp_enforce_offline_sandbox_and_link_whitelist() {
-        assert!(HTML_PREVIEW_CSP.contains("connect-src 'none'"));
-        assert!(HTML_PREVIEW_CSP.contains("child-src 'none'"));
-        assert!(HTML_PREVIEW_CSP.contains("worker-src 'none'"));
-        assert!(HTML_PREVIEW_CSP.contains("form-action 'none'"));
-        assert!(HTML_PREVIEW_CSP.contains("base-uri 'none'"));
-        assert!(HTML_PREVIEW_CSP.contains("object-src 'none'"));
-        assert!(HTML_PREVIEW_CSP.contains("frame-ancestors 'self'"));
-        assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-external-link"));
-        assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-blocked-link"));
-        assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("closest(\"a,area\")"));
-        assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("xlink:href"));
-        assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("charAt(0)===\"#\""));
-        assert!(!HTML_PREVIEW_BRIDGE_SCRIPT.contains("replaceState"));
-        assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-theme"));
-        assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-restore-scroll"));
-    }
-
-    #[test]
-    fn evicts_oldest_when_exceeding_capacity() {
-        let store = HtmlPreviewStore::new();
-        let mut handles = Vec::new();
-        for i in 0..=MAX_ENTRIES {
-            handles.push(store.register(format!("<p>{i}</p>")).expect("register"));
-        }
-        assert!(store.get(&handles[0].id).is_none());
-        assert!(store.get(&handles[MAX_ENTRIES].id).is_some());
-    }
-
-    #[test]
-    fn rejects_invalid_ids_and_oversize_html() {
-        assert_eq!(parse_preview_id(""), None);
-        assert_eq!(parse_preview_id("/../etc/passwd"), None);
-        assert_eq!(parse_preview_id("/abc/def"), None);
-        assert_eq!(parse_preview_id("/1-deadbeef"), Some("1-deadbeef"));
-
-        let store = HtmlPreviewStore::new();
-        let huge = "a".repeat(MAX_HTML_BYTES + 1);
-        assert!(store.register(huge).is_err());
-    }
-}
+#[path = "html_preview_tests.rs"]
+mod tests;

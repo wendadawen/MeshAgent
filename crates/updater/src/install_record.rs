@@ -12,7 +12,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::util::{compare_semver, parse_semver, save_json_atomic, strip_v_prefix};
+use crate::util::{
+    cleanup_stale_tmps, compare_semver, parse_semver, save_json_atomic, strip_v_prefix,
+};
 
 /// 安装记录文件名（存放于应用配置目录）。
 pub(crate) const INSTALL_RECORD_FILE_NAME: &str = "updater-install-record.json";
@@ -56,10 +58,16 @@ pub fn now_unix_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// 构造防循环抑制时展示给用户的中文提示文案。
+/// 构造防循环抑制时展示给用户的中文提示文案（按平台区分 macOS 与其他桌面平台引导）。
 pub fn format_suppressed_message(target_version: &str) -> String {
     let ver = strip_v_prefix(target_version);
-    format!("检测到上次更新至 v{ver} 未生效，请检查应用是否位于只读磁盘映像或手动拖入应用程序目录")
+    if cfg!(target_os = "macos") {
+        format!(
+            "检测到上次更新至 v{ver} 未生效，请检查应用是否位于只读磁盘映像或手动拖入应用程序目录"
+        )
+    } else {
+        format!("检测到上次更新至 v{ver} 未生效，请检查安装目录写权限或手动覆盖安装")
+    }
 }
 
 /// 零依赖判断 `InstallRecord` 是否满足抑制条件（纯函数，便于跨端与单测复用）。
@@ -98,6 +106,7 @@ pub async fn load_install_record_in_dir(app_data_dir: Option<&Path>) -> Option<I
 
 /// 读取指定路径的安装记录；损坏或含非法 SemVer 的文件会被删除自愈。
 pub(crate) async fn load_install_record(path: &Path) -> Option<InstallRecord> {
+    cleanup_stale_tmps(path).await;
     let bytes = tokio::fs::read(path).await.ok()?;
     match serde_json::from_slice::<InstallRecord>(&bytes) {
         Ok(record) if parse_semver(&record.target_version).is_ok() && record.attempts > 0 => {
@@ -244,7 +253,11 @@ mod tests {
             InstallRecordOutcome::Suppressed { record, message } => {
                 assert_eq!(record.attempts, 2);
                 assert!(message.contains("0.8.0"));
-                assert!(message.contains("只读磁盘映像"));
+                if cfg!(target_os = "macos") {
+                    assert!(message.contains("只读磁盘映像"));
+                } else {
+                    assert!(message.contains("安装目录写权限"));
+                }
                 assert!(is_version_suppressed(
                     &record,
                     "0.7.0",

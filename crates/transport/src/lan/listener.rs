@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore, mpsc};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::http::header::ORIGIN;
@@ -101,11 +101,19 @@ async fn accept_tcp_loop(
 ) {
     let handshakes = Arc::new(Semaphore::new(MAX_INFLIGHT_HANDSHAKES));
     let per_ip: Arc<StdMutex<HashMap<IpAddr, usize>>> = Arc::new(StdMutex::new(HashMap::new()));
+    // 托管所有在途预认证握手任务，监听器释放或通道关闭时立即统一取消，消除 6s 残留。
+    let mut tasks = JoinSet::new();
     loop {
-        if tx.is_closed() {
-            break;
-        }
-        let (stream, peer) = accept_tcp(&listener).await;
+        let accept = accept_tcp(&listener);
+        tokio::pin!(accept);
+        let (stream, peer) = loop {
+            tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                pair = &mut accept => break pair,
+            }
+        };
         let Some(ip_permit) = try_enter_ip(&per_ip, peer.ip()) else {
             tracing::warn!(%peer, "单 IP 局域网并发握手已达上限，已拒绝新连接");
             continue;
@@ -116,7 +124,7 @@ async fn accept_tcp_loop(
         };
         let tx = tx.clone();
         let keypair = Arc::clone(&keypair);
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let _permit = permit;
             upgrade_and_enqueue(stream, peer.to_string(), keypair, ip_permit, tx).await;
         });

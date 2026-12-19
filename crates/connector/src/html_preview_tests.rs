@@ -1,0 +1,204 @@
+use super::*;
+
+#[test]
+fn register_get_and_revoke_roundtrip() {
+    let store = HtmlPreviewStore::new();
+    let handle = store.register("<h1>ok</h1>".into()).expect("register");
+    assert!(handle.url.ends_with(&format!("/{}", handle.id)));
+    let raw = store.get(&format!("/{}", handle.id)).expect("stored html");
+    let text = String::from_utf8(raw).expect("utf8");
+    assert!(text.contains("<h1>ok</h1>"));
+    assert!(text.contains(BRIDGE_MARKER));
+    assert!(text.contains("data-mesh-preview-theme"));
+    store.revoke(&handle.id);
+    assert!(store.get(&handle.id).is_none());
+}
+
+#[test]
+fn inject_bridge_uses_lexer_and_resists_bypass_and_attribute_truncation() {
+    let with_head =
+        r#"<!DOCTYPE html><html><HEAD data-x="a>b"><title>T</title></HEAD><body>hi</body></html>"#;
+    let injected = inject_preview_bridge(with_head);
+    assert!(injected.starts_with(r#"<!DOCTYPE html><html><HEAD data-x="a>b">"#));
+    let after_head = r#"<!DOCTYPE html><html><HEAD data-x="a>b">"#.len();
+    assert!(injected[after_head..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+    assert!(injected.ends_with("<title>T</title></HEAD><body>hi</body></html>"));
+
+    // 不可被 HTML 注释或正文中伪造的 BRIDGE_MARKER 绕过
+    let spoofed = format!("<!-- {BRIDGE_MARKER} --><p>payload</p>");
+    let injected_spoofed = inject_preview_bridge(&spoofed);
+    assert!(injected_spoofed.starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+    assert!(injected_spoofed.ends_with(&spoofed));
+
+    // 绝不误伤 <header>、注释、<script>、<style>、<textarea> 或属性值中的 "<head>"
+    let tricky = concat!(
+        r#"<!doctype html>"#,
+        r#"<!-- <head> fake -->"#,
+        r#"<header data-x="a>b">顶部</header>"#,
+        r#"<script>var s = "<head><title>";</script>"#,
+        r#"<style>/* <head> */</style>"#,
+        r#"<textarea><head></textarea>"#,
+        r#"<div title="<head>">ok</div>"#,
+    );
+    let injected_tricky = inject_preview_bridge(tricky);
+    assert!(injected_tricky.starts_with("<!doctype html>"));
+    let after_dt = "<!doctype html>".len();
+    assert!(injected_tricky[after_dt..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+    assert!(injected_tricky.ends_with(&tricky[after_dt..]));
+
+    let fragment = "<p>中文报告 🚀</p>";
+    let injected_frag = inject_preview_bridge(fragment);
+    assert!(injected_frag.starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+    assert!(injected_frag.ends_with(fragment));
+}
+
+#[test]
+fn inject_bridge_handles_html5_lexer_edge_cases() {
+    // 1. 省略 <head> 时必须注入到 <html ...> 之后，绝不插到 <html> 前破坏 lang/class 属性
+    let no_head = r#"<!doctype html><html lang="zh" class="dark"><body>hi</body></html>"#;
+    let out = inject_preview_bridge(no_head);
+    let after_html = r#"<!doctype html><html lang="zh" class="dark">"#.len();
+    assert!(out.starts_with(r#"<!doctype html><html lang="zh" class="dark">"#));
+    assert!(out[after_html..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+    assert!(out.ends_with("<body>hi</body></html>"));
+
+    // 2. <script> 双重转义态（<!-- <script>...</script> -->）不提前结束外层脚本
+    let double_escaped =
+        r#"<script>var s = "<!-- <script><head></script> -->";</script><head><p>ok</p>"#;
+    let out = inject_preview_bridge(double_escaped);
+    let prefix = r#"<script>var s = "<!-- <script><head></script> -->";</script><head>"#;
+    assert!(out.starts_with(prefix));
+    assert!(out[prefix.len()..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+    assert!(out.ends_with("<p>ok</p>"));
+
+    // 3. 注释短结束符 <!--> / <!---> / --!>
+    let short_comments = r#"<!--><!---><!-- x --!><head>ok</head>"#;
+    let out = inject_preview_bridge(short_comments);
+    let prefix = r#"<!--><!---><!-- x --!><head>"#;
+    assert!(out.starts_with(prefix));
+    assert!(out[prefix.len()..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+
+    // 4. 普通 HTML 语境下 <![CDATA[ 为假注释，遇首个 > 即结束；<?...>/<!...> 假注释不计引号
+    let bogus = r#"<![CDATA[x><!foo "bar><head>ok</head>"#;
+    let out = inject_preview_bridge(bogus);
+    let prefix = r#"<![CDATA[x><!foo "bar><head>"#;
+    assert!(out.starts_with(prefix));
+    assert!(out[prefix.len()..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+
+    // 5. <head/attr> 斜杠分隔边界
+    let slash_head = r#"<!doctype html><html><head/data-a="1">ok</head></html>"#;
+    let out = inject_preview_bridge(slash_head);
+    let prefix = r#"<!doctype html><html><head/data-a="1">"#;
+    assert!(out.starts_with(prefix));
+    assert!(out[prefix.len()..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+
+    // 6. 跳过 <noscript>/<xmp>/<noembed>/<noframes>/<template>（含嵌套 template）内的伪 <head>
+    let ignored = concat!(
+        r#"<noscript><head></noscript>"#,
+        r#"<xmp><head></xmp>"#,
+        r#"<noembed><head></noembed>"#,
+        r#"<noframes><head></noframes>"#,
+        r#"<template><template><head></template><head></template>"#,
+        r#"<head>real</head>"#,
+    );
+    let out = inject_preview_bridge(ignored);
+    let real_idx = ignored.rfind("<head>").expect("real head") + "<head>".len();
+    assert!(out.starts_with(&ignored[..real_idx]));
+    assert!(out[real_idx..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+    assert!(out.ends_with("real</head>"));
+}
+
+#[test]
+fn strips_meta_refresh_without_touching_safe_meta_or_scripts() {
+    let doc = concat!(
+        r#"<!doctype html><html><head>"#,
+        r#"<meta charset="utf-8">"#,
+        r#"<meta http-equiv="refresh" content="0;url=https://evil.example">"#,
+        r#"<meta HTTP-EQUIV = ' Refresh ' content="1;url=//evil.example">"#,
+        r#"<meta/http-equiv=refresh content="0;url=https://evil.example">"#,
+        r#"<meta data-x="http-equiv=refresh" content="safe">"#,
+        r#"</head><body>"#,
+        r#"<script>var keep = '<meta http-equiv="refresh" content="0">';</script>"#,
+        r#"<meta http-equiv="refresh" content="0;url=https://evil.example/body">"#,
+        r#"<p>hello</p></body></html>"#,
+    );
+    let out = inject_preview_bridge(doc);
+    assert!(out.contains(r#"<meta charset="utf-8">"#));
+    assert!(out.contains(r#"<meta data-x="http-equiv=refresh" content="safe">"#));
+    assert!(out.contains(r#"var keep = '<meta http-equiv="refresh" content="0">';"#));
+    assert!(!out.contains("evil.example"));
+    assert!(out.contains("<p>hello</p>"));
+}
+
+#[test]
+fn bridge_script_and_csp_enforce_offline_sandbox_and_link_whitelist() {
+    assert!(HTML_PREVIEW_CSP.contains("connect-src 'none'"));
+    assert!(HTML_PREVIEW_CSP.contains("child-src 'none'"));
+    assert!(HTML_PREVIEW_CSP.contains("worker-src 'none'"));
+    assert!(HTML_PREVIEW_CSP.contains("form-action 'none'"));
+    assert!(HTML_PREVIEW_CSP.contains("base-uri 'none'"));
+    assert!(HTML_PREVIEW_CSP.contains("object-src 'none'"));
+    assert!(HTML_PREVIEW_CSP.contains("frame-ancestors 'self'"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-external-link"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-blocked-link"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("closest(\"a,area\")"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("xlink:href"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("charAt(0)===\"#\""));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("\"auxclick\""));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains(
+        "Object.defineProperty(window,\"open\",{value:openGuard,writable:false,configurable:false})"
+    ));
+    assert!(!HTML_PREVIEW_BRIDGE_SCRIPT.contains("replaceState"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-theme"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-restore-scroll"));
+}
+
+#[test]
+fn build_http_preview_response_enforces_methods_headers_and_url_extraction() {
+    let store = HtmlPreviewStore::new();
+    let handle = store.register("<h1>ok</h1>".into()).expect("register");
+
+    let denied = build_http_preview_response(&store, "POST", &handle.url);
+    assert_eq!(denied.status, 405);
+    assert_eq!(denied.body, b"Method Not Allowed");
+
+    let missing = build_http_preview_response(&store, "GET", "/deadbeef");
+    assert_eq!(missing.status, 404);
+
+    let full_url = format!("{}?v=1#mesh-theme=dark", handle.url);
+    let ok = build_http_preview_response(&store, "GET", &full_url);
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.content_type, "text/html; charset=utf-8");
+    assert_eq!(ok.csp, Some(HTML_PREVIEW_CSP));
+    assert_eq!(ok.cache_control, Some("no-store"));
+    assert_eq!(ok.x_content_type_options, Some("nosniff"));
+    assert!(String::from_utf8_lossy(&ok.body).contains("<h1>ok</h1>"));
+
+    let head = build_http_preview_response(&store, "HEAD", &format!("/{}", handle.id));
+    assert_eq!(head.status, 200);
+    assert_eq!(head.csp, Some(HTML_PREVIEW_CSP));
+    assert!(head.body.is_empty());
+}
+
+#[test]
+fn evicts_oldest_when_exceeding_capacity() {
+    let store = HtmlPreviewStore::new();
+    let mut handles = Vec::new();
+    for i in 0..=MAX_ENTRIES {
+        handles.push(store.register(format!("<p>{i}</p>")).expect("register"));
+    }
+    assert!(store.get(&handles[0].id).is_none());
+    assert!(store.get(&handles[MAX_ENTRIES].id).is_some());
+}
+
+#[test]
+fn rejects_invalid_ids_and_oversize_html() {
+    assert_eq!(parse_preview_id(""), None);
+    assert_eq!(parse_preview_id("/../etc/passwd"), None);
+    assert_eq!(parse_preview_id("/abc/def"), None);
+    assert_eq!(parse_preview_id("/1-deadbeef"), Some("1-deadbeef"));
+
+    let store = HtmlPreviewStore::new();
+    let huge = "a".repeat(MAX_HTML_BYTES + 1);
+    assert!(store.register(huge).is_err());
+}

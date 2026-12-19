@@ -1,4 +1,4 @@
-//! 更新引擎公共基础工具：SemVer 2.0.0 单一真源解析比较与原子 JSON 落盘。
+//! 更新引擎公共基础工具：SemVer 2.0.0 单一真源解析比较、进度计算与原子持久化 JSON 落盘。
 
 use std::cmp::Ordering;
 use std::path::Path;
@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use semver::Version;
 use serde::Serialize;
+use tokio::io::AsyncWriteExt as _;
 
 /// 剥离首尾空白及可选单层 `v`/`V` 前缀。
 pub(crate) fn strip_v_prefix(raw: &str) -> &str {
@@ -29,6 +30,19 @@ pub(crate) fn compare_semver(a: &str, b: &str) -> Option<Ordering> {
     Some(va.cmp_precedence(&vb))
 }
 
+/// 判断两个版本号按 SemVer 2.0.0 优先级是否相等（桌面端与移动端共用，忽略 `v` 前缀与 `+build` 元数据）。
+pub fn is_same_version(a: &str, b: &str) -> bool {
+    compare_semver(a, b).is_some_and(Ordering::is_eq)
+}
+
+/// 计算下载进度百分比（`0..=100`）；未知总大小（`total == 0`）时返回 `None`。
+pub fn download_progress_pct(downloaded: u64, total: u64) -> Option<u64> {
+    downloaded
+        .saturating_mul(100)
+        .checked_div(total)
+        .map(|v| v.min(100))
+}
+
 /// 判断远端版本是否严格高于当前版本。
 #[cfg(any(feature = "android", test))]
 pub(crate) fn is_newer_version(current: &str, remote: &str) -> Result<bool, String> {
@@ -37,7 +51,34 @@ pub(crate) fn is_newer_version(current: &str, remote: &str) -> Result<bool, Stri
     Ok(rem.cmp_precedence(&cur).is_gt())
 }
 
-/// 原子写盘 JSON 文件（先写同目录进程唯一临时文件再 `rename` 替换，失败自动清理临时文件）。
+/// 清理崩溃进程遗留的同目录 `.{name}.{pid}.{seq}.tmp` 残留（保留当前进程在途写入，防并发互删）。
+pub(crate) async fn cleanup_stale_tmps(path: &Path) {
+    let (Some(parent), Some(base_name)) =
+        (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return;
+    };
+    let Ok(mut entries) = tokio::fs::read_dir(parent).await else {
+        return;
+    };
+    let my_pid = std::process::id().to_string();
+    let prefix = format!(".{base_name}.");
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        let pid_part = rest.split('.').next().unwrap_or("");
+        if pid_part != my_pid {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
+}
+
+/// 原子写盘 JSON 文件（`create_new` + `sync_all` + `rename` + 父目录 `sync_all` + 清理陈旧 `.tmp`）。
 pub(crate) async fn save_json_atomic<T: Serialize>(
     path: &Path,
     value: &T,
@@ -49,6 +90,7 @@ pub(crate) async fn save_json_atomic<T: Serialize>(
             .await
             .map_err(|err| format!("创建{label}目录失败: {err}"))?;
     }
+    cleanup_stale_tmps(path).await;
     let body =
         serde_json::to_string_pretty(value).map_err(|err| format!("序列化{label}失败: {err}"))?;
     let seq = SAVE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
@@ -57,13 +99,33 @@ pub(crate) async fn save_json_atomic<T: Serialize>(
         .and_then(|n| n.to_str())
         .unwrap_or("updater.json");
     let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    if let Err(err) = tokio::fs::write(&tmp, body).await {
+    let write_res = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .await?;
+        file.write_all(body.as_bytes()).await?;
+        file.sync_all().await
+    }
+    .await;
+    if let Err(err) = write_res {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(format!("写入临时{label}失败: {err}"));
     }
     if let Err(err) = tokio::fs::rename(&tmp, path).await {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(format!("保存{label}失败: {err}"));
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir = parent.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        })
+        .await;
     }
     Ok(())
 }
@@ -111,7 +173,33 @@ mod tests {
             Some(Ordering::Less)
         );
         assert_eq!(compare_semver("v1.0.0", "1.0.0"), Some(Ordering::Equal));
+        assert!(is_same_version("v1.0.0+1", "1.0.0+2"));
+        assert!(!is_same_version("1.0.0", "1.0.1"));
         assert!(is_newer_version("0.3.14-beta.1", "0.3.14").unwrap());
         assert!(!is_newer_version("1.2.3+build.1", "1.2.3+build.2").unwrap());
+        assert_eq!(download_progress_pct(50, 0), None);
+        assert_eq!(download_progress_pct(50, 200), Some(25));
+        assert_eq!(download_progress_pct(300, 200), Some(100));
+    }
+
+    #[tokio::test]
+    async fn save_json_atomic_cleans_stale_other_pid_tmp_and_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "mesh-updater-util-atomic-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let target = dir.join("updater.json");
+        let stale = dir.join(".updater.json.0.99.tmp");
+        tokio::fs::write(&stale, b"stale").await.unwrap();
+        save_json_atomic(&target, &serde_json::json!({"ok": true}), "测试")
+            .await
+            .unwrap();
+        assert!(!stale.exists(), "其他进程残留的 .tmp 必须自动清理");
+        assert!(target.exists());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::util::save_json_atomic;
+use crate::util::{cleanup_stale_tmps, save_json_atomic};
 
 /// 内置国内 GitHub Release 加速镜像（安装包与清单强制验签，镜像仅转发字节流）。
 pub const BUILTIN_MIRRORS: &[&str] = &["https://ghfast.top/", "https://gh-proxy.org/"];
@@ -171,17 +171,25 @@ pub fn github_repo_from_endpoint(endpoint: &Url) -> Option<String> {
 }
 
 /// 校验更新清单返回的下载地址是否严格归属已配置端点的官方 GitHub 发布仓库（含 `latest/download`）。
+///
+/// 若 `endpoints` 为空或不包含合法 GitHub Releases 仓库地址，直接返回 `false` 拒绝放行。
 pub fn is_allowed_endpoint_download(endpoints: &[Url], download_url: &Url) -> bool {
-    let mut repos: Vec<String> = endpoints
+    let repos: Vec<String> = endpoints
         .iter()
         .filter_map(github_repo_from_endpoint)
         .collect();
     if repos.is_empty() {
-        repos.push(crate::github_repo().to_owned());
+        return false;
     }
     repos
         .iter()
         .any(|repo| is_allowed_repo_release_url(repo, download_url, true))
+}
+
+/// 第三方镜像可能缓存旧版有效签名清单：返回非更新版本（`<= current`）时必须继续探测后续源或直连，
+/// 仅当官方直连源（`prefix.is_none()`）也确认无更新或全部源结束后才判定已最新（桌面端与移动端共用）。
+pub fn should_probe_next_after_non_newer(prefix: Option<&str>) -> bool {
+    prefix.is_some()
 }
 
 /// 仅对 GitHub 域名拼上加速镜像前缀，其余地址保持不变。
@@ -208,15 +216,19 @@ fn build_route_attempts(
             attempts.push(item);
         }
     };
-    if cfg.mode != MirrorMode::Direct {
-        if cfg.mode == MirrorMode::Custom
-            && let Some(custom) = normalize_mirror_prefix(&cfg.custom_url)
-        {
-            push((Some(custom), false));
+    match cfg.mode {
+        MirrorMode::Auto => {
+            for mirror in BUILTIN_MIRRORS {
+                push((Some((*mirror).to_owned()), false));
+            }
         }
-        for mirror in BUILTIN_MIRRORS {
-            push((Some((*mirror).to_owned()), false));
+        MirrorMode::Custom => {
+            // 自定义镜像模式严格只走用户配置的镜像与直连兜底，绝不静默请求第三方内置公共镜像。
+            if let Some(custom) = normalize_mirror_prefix(&cfg.custom_url) {
+                push((Some(custom), false));
+            }
         }
+        MirrorMode::Direct => {}
     }
     if has_proxy {
         push((None, true));
@@ -291,6 +303,7 @@ pub fn system_proxy_url() -> Option<Url> {
 }
 
 pub async fn load_config(path: &Path) -> UpdaterConfig {
+    cleanup_stale_tmps(path).await;
     let Ok(bytes) = tokio::fs::read(path).await else {
         return UpdaterConfig::default();
     };
@@ -457,6 +470,36 @@ mod tests {
             &upper_host
         ));
         assert!(is_allowed_endpoint_download(&endpoints, &upper_host));
+        // 空端点或无效端点必须显式拒绝，绝不静默回落放行默认仓库。
+        assert!(!is_allowed_endpoint_download(&[], &tagged));
+        let non_gh = vec![Url::parse("https://example.com/latest.json").unwrap()];
+        assert!(!is_allowed_endpoint_download(&non_gh, &tagged));
+    }
+
+    #[test]
+    fn custom_mode_never_falls_back_to_builtin_mirrors_and_probe_policy_matches() {
+        let cfg = UpdaterConfig {
+            mode: MirrorMode::Custom,
+            custom_url: "https://my-mirror.example.com".into(),
+            auto_check: true,
+        };
+        assert_eq!(
+            build_check_attempts(&cfg, true),
+            vec![
+                (Some("https://my-mirror.example.com/".into()), false),
+                (None, true),
+                (None, false),
+            ]
+        );
+        assert!(should_probe_next_after_non_newer(Some(
+            "https://ghfast.top/"
+        )));
+        assert!(!should_probe_next_after_non_newer(None));
+        let ep = crate::desktop_default_endpoint().expect("默认端点有效");
+        assert_eq!(
+            github_repo_from_endpoint(&ep).as_deref(),
+            Some(crate::github_repo())
+        );
     }
 
     #[tokio::test]

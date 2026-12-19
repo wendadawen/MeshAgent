@@ -6,6 +6,8 @@ async fn cleanup_compares_apks_without_build_metadata() {
     let same = dir.join("MeshAgent-1.2.3+build.2.apk");
     let newer = dir.join("MeshAgent-1.2.4-rc.1+build.1.apk");
     let part = dir.join("MeshAgent-1.2.4.apk.part");
+    let other_pid_part = dir.join("MeshAgent-1.2.4.0.1.apk.part");
+    let active_part = dir.join(format!("MeshAgent-1.2.4.{}.1.apk.part", std::process::id()));
     let unrelated = dir.join("keep-me.txt");
     tokio::fs::create_dir(&dir).await.expect("创建测试目录");
     tokio::fs::write(&same, b"same")
@@ -16,13 +18,24 @@ async fn cleanup_compares_apks_without_build_metadata() {
         .expect("写入新版本安装包");
     tokio::fs::write(&part, b"part")
         .await
-        .expect("写入临时分片");
+        .expect("写入旧格式临时分片");
+    tokio::fs::write(&other_pid_part, b"other")
+        .await
+        .expect("写入他进程临时分片");
+    tokio::fs::write(&active_part, b"active")
+        .await
+        .expect("写入本进程在途分片");
     tokio::fs::write(&unrelated, b"note")
         .await
         .expect("写入无关文件");
     cleanup_stale_apks(&dir, "1.2.3+build.1").await;
     assert!(!same.exists(), "仅构建号更高的同版本安装包应清理");
-    assert!(!part.exists(), "未完成的 .part 文件应清理");
+    assert!(!part.exists(), "旧格式未完成 .part 文件应清理");
+    assert!(!other_pid_part.exists(), "其他进程残留 .part 文件应清理");
+    assert!(
+        active_part.exists(),
+        "本进程唯一命名在途 .part 不得被并发互删"
+    );
     assert!(newer.exists(), "更高版本的预发布包应保留");
     assert!(unrelated.exists(), "非安装包无关文件不应被清理");
     tokio::fs::remove_dir_all(dir).await.expect("清理测试目录");
@@ -136,10 +149,11 @@ async fn failed_rename_removes_verified_part() {
     .expect("本机下载超时");
     assert!(result.expect_err("应落盘失败").contains("落盘安装包失败"));
     assert!(target.is_dir(), "不能误删原目标");
-    assert!(
-        !dir.join("MeshAgent-1.2.4.apk.part").exists(),
-        "不能残留临时安装包"
-    );
+    let mut entries = tokio::fs::read_dir(&dir).await.expect("列出目录");
+    while let Some(entry) = entries.next_entry().await.expect("读取项") {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(!name.ends_with(".part"), "不能残留临时安装包: {name}");
+    }
     tokio::fs::remove_dir_all(dir).await.expect("清理测试目录");
 }
 

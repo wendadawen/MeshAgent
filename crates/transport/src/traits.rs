@@ -56,6 +56,10 @@ pub trait Channel: Send + Sync {
     async fn unlock_large_frames(&self) -> Result<(), TransportError> {
         Ok(())
     }
+    /// 返回底层最近一次分片写推进的单调时间戳（不支持分片追踪的模拟通道返回 `None`）。
+    fn last_write_progress(&self) -> Option<tokio::time::Instant> {
+        None
+    }
 }
 
 /// 服务端连接监听器。

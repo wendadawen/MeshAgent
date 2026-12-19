@@ -9,13 +9,13 @@ use mesh_protocol::{
 use mesh_transport::Dialer;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::Instant;
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::frames::FrameSlots;
 use crate::traits::{ConnectorError, HubConfig};
 
-use super::beat::send_rpc;
-use super::io::{ConnIo, Incoming, Pending};
+use super::beat::{reap_abandoned, send_rpc};
+use super::io::{ConnIo, Incoming, IncomingItem, Pending};
 use super::routes::{DialError, dial_candidates, dial_lan_candidates};
 use super::session::LiveView;
 use super::{SessionEnd, until_cancelled};
@@ -124,7 +124,7 @@ async fn dial_and_handshake(
         _ = until_cancelled(&mut cancel_rx) => Err(ReplacementErr::Transient("已取消".into())),
         _ = tokio::time::sleep_until(deadline) => Err(ReplacementErr::Transient("握手超时".into())),
         incoming = io.incoming.recv() => match incoming {
-            Some(Ok(Incoming::Wire(frame))) => match *frame {
+            Some(Ok(IncomingItem { kind: Incoming::Wire(frame), .. })) => match *frame {
                 ServerFrame::Welcome {
                     server,
                     latest_seq,
@@ -161,7 +161,7 @@ async fn dial_and_handshake(
                 }
                 _ => Err(ReplacementErr::Transient("握手响应无效".into())),
             },
-            Some(Ok(Incoming::Preview(_))) => Err(ReplacementErr::Transient("握手响应无效".into())),
+            Some(Ok(IncomingItem { kind: Incoming::Preview(_), .. })) => Err(ReplacementErr::Transient("握手响应无效".into())),
             Some(Err(SessionEnd::Lost(msg))) => Err(ReplacementErr::Transient(msg)),
             Some(Err(SessionEnd::Rejected(err))) if !args.lan_only => {
                 Err(ReplacementErr::Rejected(err))
@@ -202,7 +202,7 @@ pub(super) fn retire_dead_conn(
 }
 
 /// 健康的旧连接被新连接接管：立即停用其帧槽写入权限；若无在途 RPC 立即后台优雅关闭；
-/// 若仍有在途 RPC，则有界排空旧连接 `ServerFrame::Response` 后再关闭，绝不触碰 `FrameSlots` 帧票据。
+/// 若仍有在途 RPC，则有界排空旧连接 `ServerFrame::Response` 并定期回收已超时放弃的等待者，绝不触碰 `FrameSlots` 帧票据。
 pub(super) fn spawn_drain_healthy_conn(
     drain_tasks: &mut JoinSet<()>,
     mut old_io: ConnIo,
@@ -212,6 +212,7 @@ pub(super) fn spawn_drain_healthy_conn(
     drain_timeout: Duration,
 ) {
     old_io.deactivate_frames();
+    reap_abandoned(&mut old_pending, &frames, &hub_id);
     if old_pending.is_empty() {
         drain_tasks.spawn(async move {
             old_io
@@ -222,15 +223,24 @@ pub(super) fn spawn_drain_healthy_conn(
     }
 
     drain_tasks.spawn(async move {
-        let deadline = Instant::now() + drain_timeout;
+        let now = Instant::now();
+        let deadline = now + drain_timeout;
+        let reap_step = drain_timeout
+            .min(Duration::from_millis(200))
+            .max(Duration::from_millis(20));
+        let mut reap_ticker = interval_at(now + reap_step, reap_step);
+        reap_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         while !old_pending.is_empty() {
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(deadline) => break,
+                _ = reap_ticker.tick() => {
+                    reap_abandoned(&mut old_pending, &frames, &hub_id);
+                }
                 incoming = old_io.incoming.recv() => match incoming {
                     // 旧连接已停用帧槽写入，排空期仅转发在途 RPC 响应，严禁释放/干扰新连接帧票据。
-                    Some(Ok(Incoming::Preview(_))) => {}
-                    Some(Ok(Incoming::Wire(frame))) => {
+                    Some(Ok(IncomingItem { kind: Incoming::Preview(_), .. })) => {}
+                    Some(Ok(IncomingItem { kind: Incoming::Wire(frame), .. })) => {
                         if let ServerFrame::Response { id, result } = *frame
                             && let Some(waiter) = old_pending.remove(&id)
                         {
@@ -248,6 +258,7 @@ pub(super) fn spawn_drain_healthy_conn(
                 },
             }
         }
+        reap_abandoned(&mut old_pending, &frames, &hub_id);
         let end = if old_pending.is_empty() {
             SessionEnd::Cancelled
         } else {

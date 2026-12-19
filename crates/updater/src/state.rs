@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use serde::Serialize;
 
 use crate::mirror::{
-    UpdaterConfig, UpdaterConfigDto, load_config, normalize_mirror_prefix, save_config,
+    MirrorMode, UpdaterConfig, UpdaterConfigDto, load_config, normalize_mirror_prefix, save_config,
 };
 use crate::{SetUpdateConfigInput, UpdateStateDto};
 
@@ -126,6 +126,11 @@ pub async fn apply_config_in_dir(
     input: SetUpdateConfigInput,
 ) -> Result<UpdaterConfigDto, ConfigError> {
     let custom_url = if input.custom_url.trim().is_empty() {
+        if input.mode == MirrorMode::Custom {
+            return Err(ConfigError::InvalidMirror(
+                "自定义镜像模式必须填写以 https:// 开头的有效网址",
+            ));
+        }
         String::new()
     } else {
         normalize_mirror_prefix(&input.custom_url).ok_or(ConfigError::InvalidMirror(
@@ -206,6 +211,16 @@ mod tests {
         )
         .await;
         assert!(matches!(bad, Err(ConfigError::InvalidMirror(_))));
+        let empty_custom = apply_config_in_dir(
+            Some(&dir),
+            SetUpdateConfigInput {
+                mode: MirrorMode::Custom,
+                custom_url: "   ".into(),
+                auto_check: true,
+            },
+        )
+        .await;
+        assert!(matches!(empty_custom, Err(ConfigError::InvalidMirror(_))));
         assert!(matches!(
             apply_config_in_dir(
                 None,

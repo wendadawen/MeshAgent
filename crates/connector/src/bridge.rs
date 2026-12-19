@@ -2,11 +2,13 @@
 
 mod batch;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, EventEnvelope, Reply};
 use serde::Serialize;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::notify::NotifyTarget;
@@ -42,10 +44,61 @@ pub enum BridgeEventDto {
         envelopes: Vec<EventEnvelope>,
     },
     #[serde(rename_all = "camelCase")]
-    NotificationClicked {
-        target: NotifyTarget,
+    NotificationClicked { target: NotifyTarget },
+    #[serde(rename_all = "camelCase")]
+    StreamLagged {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hub_id: Option<String>,
     },
-    StreamLagged,
+}
+
+/// 按 `hub_id` 合并覆盖的改名写盘队列：连续改名或慢盘期间只保留各 Hub 最新名称，永不因满队列静默丢弃。
+#[derive(Default)]
+struct NameSyncQueue {
+    pending: StdMutex<HashMap<String, String>>,
+    closed: AtomicBool,
+    notify: Notify,
+}
+
+impl NameSyncQueue {
+    fn push(&self, hub_id: String, name: String) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(hub_id, name);
+        self.notify.notify_one();
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    async fn pop(&self) -> Option<(String, String)> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let next = {
+                let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                guard
+                    .keys()
+                    .next()
+                    .cloned()
+                    .and_then(|key| guard.remove(&key).map(|name| (key, name)))
+            };
+            if let Some(item) = next {
+                return Some(item);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            notified.await;
+        }
+    }
 }
 
 /// 桌面端与移动端共享的 Hub 操作门面：所有本地文件读写与 fsync 统一下放到 `spawn_blocking`，绝不阻塞异步事件循环。
@@ -199,12 +252,13 @@ where
     drop(pool);
     let mut synced_names: HashMap<String, String> = HashMap::new();
     let mut active_hubs: HashSet<String> = HashSet::new();
-    // 串行有界写盘队列，避免多次改名在阻塞池乱序覆盖；仅在落盘成功后才记录已同步名称。
-    let (sync_tx, mut sync_rx) = tokio::sync::mpsc::channel::<(String, String)>(64);
+    // 按 hub_id 合并覆盖的串行写盘队列，连续改名绝不丢弃最新名称；仅在落盘成功后才记录已同步名称。
+    let sync_queue = Arc::new(NameSyncQueue::default());
+    let sync_worker_queue = Arc::clone(&sync_queue);
     let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<(String, String)>(64);
     let sync_store = Arc::clone(&hubs);
     let sync_worker = tokio::spawn(async move {
-        while let Some((id, name)) = sync_rx.recv().await {
+        while let Some((id, name)) = sync_worker_queue.pop().await {
             let store = Arc::clone(&sync_store);
             let id_save = id.clone();
             let name_save = name.clone();
@@ -233,7 +287,7 @@ where
         if let ConnectionState::Connected { ref server, .. } = state
             && synced_names.get(&hub_id).map(String::as_str) != Some(server.name.as_str())
         {
-            let _ = sync_tx.try_send((hub_id.clone(), server.name.clone()));
+            sync_queue.push(hub_id.clone(), server.name.clone());
         }
         emit(BridgeEventDto::StateChanged {
             hub_id,
@@ -273,7 +327,7 @@ where
                     let Some(pool) = owner.upgrade() else { break };
                     // 先建立新的广播接收边界再拍快照，杜绝快照前积压的旧 Connected(旧seq) 晚到覆写新快照触发误清空。
                     input = batch::BridgeInput::new(pool.subscribe());
-                    emit(BridgeEventDto::StreamLagged);
+                    emit(BridgeEventDto::StreamLagged { hub_id: None });
                     let snapshots = pool.snapshot_states();
                     let live_ids: HashSet<&str> = snapshots.iter().map(|(id, _)| id.as_str()).collect();
                     let vanished: Vec<String> = active_hubs
@@ -326,225 +380,17 @@ where
             HubEvent::Envelope { hub_id, envelope } => {
                 emit(input.batch(hub_id, envelope).await);
             }
-            HubEvent::StreamLagged { .. } => {
-                emit(BridgeEventDto::StreamLagged);
+            HubEvent::StreamLagged { hub_id, .. } => {
+                emit(BridgeEventDto::StreamLagged {
+                    hub_id: Some(hub_id),
+                });
             }
         }
     }
-    drop(sync_tx);
+    sync_queue.close();
     let _ = sync_worker.await;
 }
 
 #[cfg(test)]
-mod tests {
-    use mesh_protocol::ServerInfo;
-    use serde_json::json;
-
-    use crate::conn::ConnectionProfile;
-    use crate::notify::NotifyTargetKind;
-    use crate::traits::{ConnectionVia, HubConfig, NetworkMode};
-
-    use super::*;
-
-    #[test]
-    fn bridge_event_and_connection_state_wire_schemas_match_frontend_contract()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let target = NotifyTarget {
-            hub_id: "hub-1".into(),
-            session_id: Some("sess-9".into()),
-            kind: NotifyTargetKind::Done,
-            turn_id: Some("turn-3".into()),
-            request_id: None,
-        };
-        assert_eq!(
-            serde_json::to_value(BridgeEventDto::NotificationClicked { target })?,
-            json!({
-                "kind": "notification_clicked",
-                "target": { "hubId": "hub-1", "sessionId": "sess-9", "kind": "done", "turnId": "turn-3" }
-            })
-        );
-        let summary = NotifyTarget::hub_summary("hub-2", NotifyTargetKind::Approval)
-            .ok_or("missing summary")?;
-        assert_eq!(
-            serde_json::to_value(BridgeEventDto::NotificationClicked { target: summary })?,
-            json!({
-                "kind": "notification_clicked",
-                "target": { "hubId": "hub-2", "kind": "approval" }
-            })
-        );
-
-        let connected = ConnectionState::Connected {
-            server: ServerInfo {
-                node_id: "hub-1".into(),
-                name: "Mac".into(),
-                version: "0.6.5".into(),
-                platform: "macos".into(),
-                data_dir: "/tmp".into(),
-                log_path: "/tmp/s.log".into(),
-            },
-            link: None,
-            latest_seq: 42,
-            latency_ms: Some(12),
-            via: ConnectionVia::Lan,
-        };
-        let val = serde_json::to_value(&connected)?;
-        assert_eq!(val["state"], "connected");
-        assert_eq!(val["latestSeq"], 42);
-        assert_eq!(val["latencyMs"], 12);
-        assert_eq!(val["via"], "lan");
-        assert_eq!(
-            serde_json::to_value(ConnectionState::Disconnected { reason: None })?,
-            json!({ "state": "disconnected", "reason": null })
-        );
-        assert_eq!(
-            serde_json::to_value(ConnectionState::Connecting)?,
-            json!({ "state": "connecting" })
-        );
-        assert_eq!(
-            serde_json::to_value(ConnectionState::Reconnecting { attempt: 3 })?,
-            json!({ "state": "reconnecting", "attempt": 3 })
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn hub_client_runs_store_operations_and_pin_checks_async()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!(
-            "mesh-connector-bridge-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        let store = Arc::new(FileHubStore::in_app_dir(&dir));
-        store.save(&HubConfig {
-            hub_id: "h1".into(),
-            name: "Mac".into(),
-            lan_urls: vec!["ws://127.0.0.1:1/ws".into()],
-            relay_url: None,
-            hub_pub_key: Some("pk-1".into()),
-            token: Some("tok-1".into()),
-            network_mode: NetworkMode::Auto,
-        })?;
-        let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
-        let client = HubClient::new(pool, Arc::clone(&store));
-
-        let hubs = client.list_hubs().await?;
-        assert_eq!(hubs.len(), 1);
-        assert_eq!(hubs[0].hub_id, "h1");
-        assert!(store.has_hub("h1"));
-        assert!(!store.has_hub("missing"));
-        assert!(client.has_pinned_hub("h1", "pk-1").await?);
-        assert!(!client.has_pinned_hub("h1", "pk-other").await?);
-
-        let updated = client
-            .update_hub_network(
-                "h1",
-                HubNetworkPatch {
-                    network_mode: Some(NetworkMode::LanOnly),
-                    relay_url: None,
-                },
-            )
-            .await?;
-        assert_eq!(updated.network_mode, NetworkMode::LanOnly);
-
-        client.remove_hub("h1").await?;
-        assert!(client.list_hubs().await?.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn run_event_forwarder_replays_snapshots_and_vanished_hubs_after_lag()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use tokio::sync::mpsc;
-
-        let dir = std::env::temp_dir().join(format!(
-            "mesh-connector-lag-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        let store = Arc::new(FileHubStore::in_app_dir(&dir));
-        let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
-        let connected = |id: &str, name: &str| ConnectionState::Connected {
-            server: ServerInfo {
-                node_id: id.into(),
-                name: name.into(),
-                version: "0.7.5".into(),
-                platform: "macos".into(),
-                data_dir: "/tmp".into(),
-                log_path: "/tmp/s.log".into(),
-            },
-            link: None,
-            latest_seq: 9,
-            latency_ms: Some(2),
-            via: ConnectionVia::Lan,
-        };
-        pool.set_test_slot_state("hub-live", connected("hub-live", "在线主机"));
-        pool.set_test_slot_state("hub-gone", connected("hub-gone", "已删主机"));
-
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
-        let forward_pool = Arc::clone(&pool);
-        let forward_store = Arc::clone(&store);
-        let task = tokio::spawn(async move {
-            run_event_forwarder(forward_pool, forward_store, move |ev| {
-                let _ = out_tx.send(ev);
-            })
-            .await;
-        });
-
-        // 让 forwarder 订阅就绪并消费初始 hub-gone 上线事件（记入 active_hubs）。
-        tokio::task::yield_now().await;
-        pool.send_test_state("hub-gone", connected("hub-gone", "已删主机"));
-        let first = tokio::time::timeout(std::time::Duration::from_secs(2), out_rx.recv())
-            .await?
-            .ok_or("未收到初始状态事件")?;
-        assert!(matches!(
-            first,
-            BridgeEventDto::StateChanged { ref hub_id, .. } if hub_id == "hub-gone"
-        ));
-
-        // 同一轮同步移槽并灌满广播通道，必然让 forwarder 收到真实 RecvError::Lagged。
-        pool.remove_test_slot("hub-gone");
-        pool.broadcast_test_lag("hub-live");
-
-        let mut saw_lag = false;
-        let mut live_replayed = false;
-        let mut gone_replayed = false;
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while let Some(ev) = out_rx.recv().await {
-                match ev {
-                    BridgeEventDto::StreamLagged => saw_lag = true,
-                    BridgeEventDto::StateChanged {
-                        hub_id,
-                        connection: ConnectionState::Connected { latest_seq: 9, .. },
-                    } if saw_lag && hub_id == "hub-live" => live_replayed = true,
-                    BridgeEventDto::StateChanged {
-                        hub_id,
-                        connection: ConnectionState::Disconnected { reason: None },
-                    } if saw_lag && hub_id == "hub-gone" => gone_replayed = true,
-                    _ => {}
-                }
-                if saw_lag && live_replayed && gone_replayed {
-                    break;
-                }
-            }
-        })
-        .await?;
-        assert!(saw_lag, "滞后后必须发出 StreamLagged");
-        assert!(live_replayed, "StreamLagged 后必须重推在线 Hub 的最新快照");
-        assert!(
-            gone_replayed,
-            "StreamLagged 后必须为已消失 Hub 补发 Disconnected"
-        );
-
-        pool.remove_test_slot("hub-live");
-        drop(pool);
-        tokio::time::timeout(Duration::from_secs(2), task).await??;
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-}
+#[path = "bridge/tests.rs"]
+mod tests;

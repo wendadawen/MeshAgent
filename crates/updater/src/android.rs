@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -14,8 +15,10 @@ use url::Url;
 
 use crate::mirror::{
     UpdaterConfig, apply_mirror_prefix, build_check_attempts, build_download_attempts,
-    has_unsafe_path_str, is_allowed_release_asset, is_github_host, system_proxy_url,
+    has_unsafe_path_str, is_allowed_release_asset, is_github_host,
+    should_probe_next_after_non_newer, system_proxy_url,
 };
+use crate::util::download_progress_pct;
 use crate::verify::{
     AndroidManifest, is_newer_version, is_valid_sha256_hex, parse_semver, verify_minisign,
 };
@@ -150,12 +153,6 @@ pub async fn check_android_update(
     Err(last_error.unwrap_or_else(|| "无法连接到更新服务".into()))
 }
 
-/// 第三方镜像可能缓存旧版有效签名清单：返回 `<= current` 时必须继续探测直连或后续源，
-/// 仅当官方直连源（`prefix.is_none()`）也确认无更新或全部源结束后才判定已最新。
-fn should_probe_next_after_non_newer(prefix: Option<&str>) -> bool {
-    prefix.is_some()
-}
-
 /// 下载并流式校验 APK SHA-256，返回已落盘可安装的本地 APK 路径。
 pub async fn download_verified_apk<F>(
     release: &VerifiedAndroidRelease,
@@ -167,6 +164,7 @@ pub async fn download_verified_apk<F>(
 where
     F: FnMut(u64),
 {
+    static PART_SEQ: AtomicU64 = AtomicU64::new(1);
     tokio::fs::create_dir_all(dest_dir)
         .await
         .map_err(|err| format!("创建更新缓存目录失败: {err}"))?;
@@ -181,7 +179,12 @@ where
         let _ = tokio::fs::remove_file(&final_path).await;
     }
 
-    let part_path = dest_dir.join(format!("MeshAgent-{}.apk.part", release.version));
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let part_path = dest_dir.join(format!(
+        "MeshAgent-{}.{}.{seq}.apk.part",
+        release.version,
+        std::process::id()
+    ));
     let proxy = system_proxy_url();
     let attempts = build_download_attempts(
         release.winning_prefix.as_deref(),
@@ -237,17 +240,21 @@ where
     Err(last_error.unwrap_or_else(|| "下载安装包失败".into()))
 }
 
-/// 清理未完成的 `.part` 临时文件以及版本号不高于当前已装版本的旧 APK。
+/// 清理其他进程残留/旧版固定名的 `.part` 临时文件以及版本号不高于当前已装版本的旧 APK。
+/// 保留当前进程正在写入的唯一 `.{pid}.{seq}.apk.part` 文件，避免并发下载互删。
 pub async fn cleanup_stale_apks(dest_dir: &Path, current_version: &str) {
     let Ok(mut entries) = tokio::fs::read_dir(dest_dir).await else {
         return;
     };
     let cur = parse_semver(current_version).ok();
+    let my_pid = std::process::id().to_string();
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
         if name.ends_with(".part") {
-            let _ = tokio::fs::remove_file(&path).await;
+            if is_stale_part_file(&name, &my_pid) {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
             continue;
         }
         let Some(ver) = name
@@ -265,6 +272,29 @@ pub async fn cleanup_stale_apks(dest_dir: &Path, current_version: &str) {
             let _ = tokio::fs::remove_file(&path).await;
         }
     }
+}
+
+/// 判定 `.part` 临时包是否属于陈旧残留：形如 `MeshAgent-{ver}.{pid}.{seq}.apk.part` 且 PID 等于本进程时保留。
+fn is_stale_part_file(name: &str, my_pid: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".apk.part") else {
+        return true;
+    };
+    let mut parts = stem.rsplitn(3, '.');
+    let Some(seq) = parts.next() else {
+        return true;
+    };
+    let Some(pid) = parts.next() else {
+        return true;
+    };
+    let Some(prefix) = parts.next() else {
+        return true;
+    };
+    let looks_unique = prefix.starts_with("MeshAgent-")
+        && !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && !seq.is_empty()
+        && seq.bytes().all(|b| b.is_ascii_digit());
+    !(looks_unique && pid == my_pid)
 }
 
 fn decide_redirect(
@@ -431,10 +461,7 @@ where
         file.write_all(&chunk)
             .await
             .map_err(|err| format!("写入临时安装包失败: {err}"))?;
-        if let Some(pct) = downloaded
-            .saturating_mul(100)
-            .checked_div(total)
-            .map(|v| v.min(100))
+        if let Some(pct) = download_progress_pct(downloaded, total)
             && pct != last_percent
         {
             last_percent = pct;

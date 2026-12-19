@@ -420,6 +420,48 @@ impl HubPool {
         });
     }
 
+    pub(crate) fn set_test_slot_with_rpc(
+        &self,
+        hub_id: &str,
+        state: ConnectionState,
+    ) -> mpsc::Receiver<PendingRpc> {
+        let mut hubs = lock(&self.hubs);
+        let (cancel_tx, _) = watch::channel(false);
+        let (wake_tx, _) = watch::channel(0u64);
+        let (_state_tx, state_rx) = watch::channel((state, 1));
+        let (rpc_tx, rpc_rx) = mpsc::channel(8);
+        let join = tokio::spawn(std::future::pending::<()>());
+        if let Some(old) = hubs.insert(
+            hub_id.to_owned(),
+            HubSlot {
+                config: HubConfig {
+                    hub_id: hub_id.to_owned(),
+                    name: hub_id.to_owned(),
+                    lan_urls: Vec::new(),
+                    relay_url: None,
+                    hub_pub_key: None,
+                    token: None,
+                    network_mode: Default::default(),
+                },
+                cancel_tx,
+                wake_tx,
+                state_rx,
+                rpc_tx,
+                join,
+            },
+        ) {
+            old.join.abort();
+        }
+        rpc_rx
+    }
+
+    pub(crate) fn send_test_stream_lagged(&self, hub_id: &str, latest_seq: u64) {
+        let _ = self.events_tx.send(HubEvent::StreamLagged {
+            hub_id: hub_id.to_owned(),
+            latest_seq,
+        });
+    }
+
     pub(crate) fn broadcast_test_lag(&self, hub_id: &str) {
         for idx in 0..(EVENTS_BROADCAST_CAP + 16) {
             let _ = self.events_tx.send(HubEvent::Envelope {
