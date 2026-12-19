@@ -11,11 +11,10 @@ use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
 use crate::auto_compact::{ClaudeAutoCompact, parse_claude_launch_auto_compact};
-use crate::claude::conn::{ClaudeModelState, ClaudeState};
+use crate::claude::conn::{ClaudeModelState, ClaudeState, ReconcileOutcome};
 use crate::claude::control::{
     build_control_request, build_permission_response, build_question_response, build_user_frame,
 };
-use crate::claude::dynamic::{can_apply_flag_settings_live, is_flag_settings_unsupported};
 use crate::claude::map::ClaudeTurnParser;
 use crate::claude::probe::ClaudeInitCache;
 use crate::claude::quota::ClaudeQuotaCache;
@@ -63,12 +62,12 @@ impl ClaudeSession {
             external_id: Mutex::new(external_id),
             model_state: Mutex::new(ClaudeModelState {
                 model: spec.model,
-                context_tier: spec.context_tier,
-                effort: spec.effort,
+                context_tier: trim_non_empty(spec.context_tier.as_deref()),
+                effort: trim_non_empty(spec.effort.as_deref()),
                 fast: spec.fast,
                 thinking: spec.thinking,
                 applied_effort: None,
-                applied_fast: false,
+                applied_fast: None,
                 applied_thinking: None,
                 applied_model: String::new(),
             }),
@@ -228,55 +227,29 @@ impl DriverSession for ClaudeSession {
         thinking: bool,
         context_tier: Option<&str>,
     ) -> Result<(), ProviderError> {
-        let next_effort = effort.map(str::to_string);
-        let next_tier = context_tier.map(str::to_string);
+        let next_effort = trim_non_empty(effort);
+        let next_tier = trim_non_empty(context_tier);
         let wire_model = super::claude_wire_model(model, next_tier.as_deref());
-        let mut m = self.state.model_state.lock().await;
+        // 与 `ensure_channel` 共用 `ready_gate` 串行化，绝不持 `model_state` 锁跨 I/O，也不会斩杀并发启动的轮次。
+        let _ready = self.state.ready_gate.lock().await;
         if !self.state.flags.is_active()
             && let Some(ch) = self.state.channel.get_alive().await
+            && matches!(
+                self.state
+                    .reconcile_live_selection(
+                        &ch,
+                        &wire_model,
+                        next_effort.as_deref(),
+                        fast,
+                        thinking,
+                    )
+                    .await?,
+                ReconcileOutcome::NeedsRestart
+            )
         {
-            let can_live = can_apply_flag_settings_live(
-                m.applied_effort.as_deref(),
-                next_effort.as_deref(),
-                m.applied_thinking,
-                thinking,
-            );
-            if !can_live {
-                // 清空 effort 或切换 thinking 只能随重启生效，空闲时立即回收，活跃轮留到下一轮重启。
-                self.state.channel.shutdown().await;
-            } else {
-                if m.applied_model != wire_model {
-                    if let Err(err) = self.state.apply_model(&ch, &wire_model).await {
-                        m.applied_model.clear();
-                        return Err(err);
-                    }
-                    m.applied_model = wire_model;
-                }
-                if m.applied_effort != next_effort || m.applied_fast != fast {
-                    match self
-                        .state
-                        .apply_flag_settings(&ch, next_effort.as_deref(), fast)
-                        .await
-                    {
-                        Ok(()) => {
-                            m.applied_effort = next_effort.clone();
-                            m.applied_fast = fast;
-                        }
-                        Err(err) if is_flag_settings_unsupported(&err) => {
-                            // 旧版 CLI 不支持 apply_flag_settings，优雅回收进程待下一轮按启动参数重启。
-                            m.applied_effort = None;
-                            m.applied_fast = false;
-                            m.applied_model.clear();
-                            self.state.channel.shutdown().await;
-                        }
-                        Err(err) => {
-                            m.applied_effort = None;
-                            return Err(err);
-                        }
-                    }
-                }
-            }
+            self.state.detach_channel_and_reset_applied(&ch).await;
         }
+        let mut m = self.state.model_state.lock().await;
         m.model = model.to_string();
         m.context_tier = next_tier;
         m.effort = next_effort;

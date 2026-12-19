@@ -1,6 +1,7 @@
 //! Codex 连接层单元测试。
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use mesh_protocol::PermissionMode;
@@ -8,6 +9,7 @@ use serde_json::json;
 use tokio::sync::{Mutex, mpsc};
 
 use super::CodexState;
+use crate::codex::quota::CodexQuotaCache;
 use crate::codex::stream::CodexTurnStream;
 use crate::codex::usage::CodexUsageTracker;
 use crate::session_kit::{ConnSlot, PendingMap, TurnFlags};
@@ -36,6 +38,7 @@ impl CodexState {
             start_gate: Mutex::new(None),
             usage_tracker: Mutex::new(CodexUsageTracker::default()),
             turn_stream: Mutex::new(CodexTurnStream::default()),
+            quota_cache: Arc::new(CodexQuotaCache::default()),
             flags: TurnFlags::default(),
             compacting: AtomicBool::new(false),
         };

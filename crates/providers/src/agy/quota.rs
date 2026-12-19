@@ -1,7 +1,6 @@
 //! Antigravity (`agy`) 官方额度探测：完全基于 `agy usage --json` 原生结构化输出。
 
 use std::future::Future;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use chrono::DateTime;
@@ -9,45 +8,50 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::agy::find_agy_bin;
-use crate::agy::probe_cache::run_agy_short;
+use crate::process::run_short;
 use crate::quota::{
-    fraction_to_remaining, logged_out_quota, now_epoch_ms, quota_bucket, transient_quota_failure,
+    fraction_to_remaining, logged_out_quota, now_epoch_ms, quota_bucket, slugify,
+    transient_quota_failure,
 };
 use crate::traits::ProviderQuotaSnapshot;
 
-pub(super) const QUOTA_TIMEOUT: Duration = Duration::from_secs(30);
-pub(super) const QUOTA_THROTTLE_TTL: Duration = Duration::from_secs(300);
+/// 内层超时严格小于 `ProviderRegistry::QUOTA_PROBE_TIMEOUT`（12s），避免外层强杀截断回收。
+pub(super) const QUOTA_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const QUOTA_THROTTLE_TTL: Duration = Duration::from_secs(60);
 
+/// 实例级额度节流缓存（挂在 `AgyAdapter` 上，零全局静态态；严禁缓存失败或未登录态）。
 #[derive(Default)]
-struct QuotaCache {
+pub(super) struct AgyQuotaCache {
     last: Mutex<Option<(Instant, ProviderQuotaSnapshot)>>,
 }
 
-impl QuotaCache {
-    fn global() -> &'static Self {
-        static INSTANCE: OnceLock<QuotaCache> = OnceLock::new();
-        INSTANCE.get_or_init(QuotaCache::default)
-    }
-
+impl AgyQuotaCache {
     async fn get_or_fetch_with<F, Fut>(&self, now: Instant, fetch: F) -> ProviderQuotaSnapshot
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = ProviderQuotaSnapshot>,
     {
-        let mut guard = self.last.lock().await;
-        if let Some((fetched_at, snap)) = guard.as_ref()
-            && now.saturating_duration_since(*fetched_at) < QUOTA_THROTTLE_TTL
         {
-            return snap.clone();
+            let guard = self.last.lock().await;
+            if let Some((fetched_at, snap)) = guard.as_ref()
+                && now.saturating_duration_since(*fetched_at) < QUOTA_THROTTLE_TTL
+            {
+                return snap.clone();
+            }
         }
         let fresh = fetch().await;
-        *guard = Some((now, fresh.clone()));
+        let mut guard = self.last.lock().await;
+        if fresh.confirmed_logged_out {
+            *guard = None;
+        } else if fresh.logged_in && !fresh.transient_failure {
+            *guard = Some((now, fresh.clone()));
+        }
         fresh
     }
 }
 
-pub(super) async fn probe_agy_quota() -> ProviderQuotaSnapshot {
-    QuotaCache::global()
+pub(super) async fn probe_agy_quota(cache: &AgyQuotaCache) -> ProviderQuotaSnapshot {
+    cache
         .get_or_fetch_with(Instant::now(), fetch_agy_quota)
         .await
 }
@@ -56,7 +60,7 @@ async fn fetch_agy_quota() -> ProviderQuotaSnapshot {
     let Some(bin) = find_agy_bin() else {
         return logged_out_quota();
     };
-    let Ok(out) = run_agy_short(&bin, &["usage", "--json"], QUOTA_TIMEOUT).await else {
+    let Ok(out) = run_short(&bin, &["usage", "--json"], QUOTA_TIMEOUT).await else {
         return transient_quota_failure();
     };
     if !out.success {
@@ -155,17 +159,13 @@ fn normalize_group(raw: &str) -> (String, String) {
         if trimmed.is_empty() {
             ("global".into(), String::new())
         } else {
-            let slug: String = trimmed
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() {
-                        c.to_ascii_lowercase()
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            (slug.trim_matches('_').to_owned(), trimmed.to_owned())
+            let slug = slugify(trimmed);
+            let scope = if slug.is_empty() {
+                "global".into()
+            } else {
+                slug
+            };
+            (scope, trimmed.to_owned())
         }
     }
 }
@@ -269,11 +269,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn throttles_quota_fetches_for_five_minutes() {
+    async fn throttles_valid_quota_and_never_caches_failures_or_logout() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let cache = QuotaCache::default();
+        let cache = AgyQuotaCache::default();
         let calls = Arc::new(AtomicUsize::new(0));
         let t0 = Instant::now();
 
@@ -283,40 +283,80 @@ mod tests {
             ..Default::default()
         };
 
-        let first = {
+        // 瞬态失败绝不写入缓存。
+        let transient = {
             let calls = Arc::clone(&calls);
             cache
                 .get_or_fetch_with(t0, || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    transient_quota_failure()
+                })
+                .await
+        };
+        assert!(transient.transient_failure);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 确认未登录绝不写入缓存。
+        let logged_out = {
+            let calls = Arc::clone(&calls);
+            cache
+                .get_or_fetch_with(t0 + Duration::from_secs(1), || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    logged_out_quota()
+                })
+                .await
+        };
+        assert!(logged_out.confirmed_logged_out);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 有效快照写入缓存并在 TTL 内命中。
+        let first = {
+            let calls = Arc::clone(&calls);
+            cache
+                .get_or_fetch_with(t0 + Duration::from_secs(2), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     make_snap("first")
                 })
                 .await
         };
         assert_eq!(first.plan_label.as_deref(), Some("first"));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
 
         let second = {
             let calls = Arc::clone(&calls);
             cache
-                .get_or_fetch_with(t0 + Duration::from_secs(299), || async move {
+                .get_or_fetch_with(t0 + Duration::from_secs(61), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     make_snap("second")
                 })
                 .await
         };
         assert_eq!(second.plan_label.as_deref(), Some("first"));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // TTL 到期后若明确登出，清空旧缓存且后续调用继续重探。
+        let out_after_ttl = {
+            let calls = Arc::clone(&calls);
+            cache
+                .get_or_fetch_with(t0 + Duration::from_secs(62), || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    logged_out_quota()
+                })
+                .await
+        };
+        assert!(out_after_ttl.confirmed_logged_out);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
 
         let third = {
             let calls = Arc::clone(&calls);
             cache
-                .get_or_fetch_with(t0 + Duration::from_secs(300), || async move {
+                .get_or_fetch_with(t0 + Duration::from_secs(63), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     make_snap("third")
                 })
                 .await
         };
         assert_eq!(third.plan_label.as_deref(), Some("third"));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
 }

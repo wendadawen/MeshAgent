@@ -31,6 +31,13 @@ pub async fn terminate_with_turn(child: &mut Child, before: Option<&Children>) {
         {
             children.reap().await;
         }
+    } else if let Some(before) = before {
+        // 根进程已由 `wait`/`try_wait` 回收（`child.id() == None`）时，绝不按裸 PID 盲杀进程组，
+        // 仅基于 `before` 构造退化快照复核身份后回收已脱离后代。
+        let fallback = before.for_exited_root();
+        if !fallback.is_empty() {
+            fallback.reap().await;
+        }
     }
     let _ = child.start_kill();
     let _ = timeout(Duration::from_secs(2), child.wait()).await;
@@ -198,16 +205,21 @@ mod snapshot {
             }
             // 根进程已不可见时，以基线常驻与本轮观测成员的并集（空 baseline）兜底，交由 reap_plan 复核。
             let before = before.filter(|b| b.root.pid == pid)?;
-            let mut members = before.members.clone();
-            if let Ok(observed) = before.observed.lock() {
+            Some(before.for_exited_root())
+        }
+
+        /// 根进程已退出或被 `wait` 回收时，以基线常驻与本轮已观测成员并集（空 baseline）构造退化回收快照。
+        pub(super) fn for_exited_root(&self) -> Self {
+            let mut members = self.members.clone();
+            if let Ok(observed) = self.observed.lock() {
                 members.extend(observed.iter().cloned());
             }
-            Some(Self {
-                root: before.root.clone(),
+            Self {
+                root: self.root.clone(),
                 members,
                 baseline: HashSet::new(),
                 observed: Mutex::default(),
-            })
+            }
         }
 
         /// 同一基线上多次观察取并集，保留已脱离但身份仍匹配的本轮后代。
@@ -499,6 +511,11 @@ mod snapshot {
             let fallback =
                 Children::shutdown_snapshot(100, 10, &exited, Some(&before)).expect("退化停机");
             assert_eq!(fallback.reap_plan(10, &exited), vec![101, 102]);
+            // `child.id() == None` 时直接从 `before.for_exited_root()` 构造退化快照，同样可回收脱离后代。
+            assert_eq!(
+                before.for_exited_root().reap_plan(10, &exited),
+                vec![101, 102]
+            );
         }
     }
 }

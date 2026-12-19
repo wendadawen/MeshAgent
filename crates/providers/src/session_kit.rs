@@ -359,6 +359,42 @@ impl<T: LiveProcess> ConnSlot<T> {
         }
     }
 
+    /// 命中谓词时摘除并返回连接句柄（锁外由调用方回收），未命中返回 `None`。
+    pub(crate) async fn take_if(&self, pred: impl FnOnce(&Arc<T>) -> bool) -> Option<Arc<T>> {
+        let mut guard = self.inner.lock().await;
+        if guard.as_ref().is_some_and(pred) {
+            guard.take()
+        } else {
+            None
+        }
+    }
+
+    /// 主动摘槽并关停常驻进程；若确有连接被摘除且会话未停止，统一广播 `ProcessStateChanged { alive: false }`。
+    pub(crate) async fn detach_if_and_shutdown(
+        &self,
+        pred: impl FnOnce(&Arc<T>) -> bool,
+        events: &mpsc::UnboundedSender<DriverEvent>,
+        flags: &TurnFlags,
+    ) -> bool {
+        let Some(conn) = self.take_if(pred).await else {
+            return false;
+        };
+        Self::shutdown_detached(conn, events, flags).await;
+        true
+    }
+
+    /// 回收已摘除的常驻连接，并在会话未停止时统一广播进程离线，杜绝主动摘槽漏发 `alive: false`。
+    pub(crate) async fn shutdown_detached(
+        conn: Arc<T>,
+        events: &mpsc::UnboundedSender<DriverEvent>,
+        flags: &TurnFlags,
+    ) {
+        conn.shutdown().await;
+        if !flags.is_stopped() {
+            let _ = events.send(DriverEvent::ProcessStateChanged { alive: false });
+        }
+    }
+
     pub(crate) async fn is_current(&self, target: &Arc<T>) -> bool {
         self.inner
             .lock()

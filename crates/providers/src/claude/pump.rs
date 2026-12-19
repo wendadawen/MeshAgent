@@ -185,7 +185,7 @@ pub(super) async fn handle_inbound_message(
         let cancelled = state.flags.is_cancelled() || state.flags.is_stopped() || meta.interrupted;
         let error = err
             .filter(|_| !cancelled)
-            .map(|detail| result_error_with_code(detail, meta.error_code));
+            .map(|detail| result_error_with_code(&detail, meta.error_code, &state.mcp_servers));
         state
             .finish_turn(turn_gen, ok && !cancelled, cancelled, error, usage)
             .await;

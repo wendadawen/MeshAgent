@@ -205,7 +205,9 @@ fn is_corrupted_history(
     info_code.is_some_and(code_match)
         || nested_code.is_some_and(code_match)
         || lower_msg.contains("invalid_encrypted_content")
-        || lower_msg.contains("encrypted content")
+        || lower_msg.contains("invalid encrypted content")
+        || lower_msg.contains("decrypt encrypted content")
+        || lower_msg.contains("corrupted encrypted content")
         || lower_msg.contains("corrupted thread")
         || lower_msg.contains("corrupt thread")
 }

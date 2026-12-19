@@ -34,17 +34,28 @@ impl From<RpcFailure> for ProviderError {
 
 type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, RpcFailure>>>>>;
 
-// 锁内只增删条目，不跨 await；调用方中止 future 也能同步清除等待项。
-struct PendingCall<'a> {
-    map: &'a PendingMap,
+/// 已写入管道、等待远端 JSON-RPC 响应的句柄；`Drop` 时自动从 `pending` 表清理。
+pub(crate) struct RpcResponseWaiter {
+    pending: PendingMap,
     key: String,
+    rx: oneshot::Receiver<Result<Value, RpcFailure>>,
 }
-impl Drop for PendingCall<'_> {
+
+impl Drop for RpcResponseWaiter {
     fn drop(&mut self) {
-        self.map
+        self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.key);
+    }
+}
+
+impl RpcResponseWaiter {
+    /// 等待远端回执（不限时，由调用方按需叠加 `timeout`）。
+    pub(crate) async fn wait(mut self) -> Result<Value, RpcFailure> {
+        (&mut self.rx).await.map_err(|_| {
+            RpcFailure::Local(ProviderError::Process("JSON-RPC 等待响应时通道断开".into()))
+        })?
     }
 }
 
@@ -293,40 +304,52 @@ impl JsonRpcClient {
             .map_err(Into::into)
     }
 
+    /// 同步注册等待项并写帧到管道，写成功才返回响应句柄（供 ACP 原生插话确认写管道成功后再返回）。
+    pub(crate) async fn start_call(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<RpcResponseWaiter, ProviderError> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let key = format!("n:{id}");
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_closed() {
+                return Err(ProviderError::Process("JSON-RPC 通道已关闭".into()));
+            }
+            guard.insert(key.clone(), tx);
+        }
+        let waiter = RpcResponseWaiter {
+            pending: Arc::clone(&self.pending),
+            key,
+            rx,
+        };
+        let frame = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
+        self.channel.send(&frame).await?;
+        Ok(waiter)
+    }
+
     pub(crate) async fn call_detailed(
         &self,
         method: &str,
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, RpcFailure> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let pending = PendingCall {
-            map: &self.pending,
-            key: format!("n:{id}"),
-        };
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if self.is_closed() {
-                return Err(RpcFailure::Local(ProviderError::Process(
-                    "JSON-RPC 通道已关闭".into(),
-                )));
-            }
-            guard.insert(pending.key.clone(), tx);
+        let waiter = self
+            .start_call(method, params)
+            .await
+            .map_err(RpcFailure::Local)?;
+        match timeout {
+            Some(limit) => tokio::time::timeout(limit, waiter.wait())
+                .await
+                .map_err(|_| {
+                    RpcFailure::Local(ProviderError::Process(format!(
+                        "JSON-RPC 调用 `{method}` 超时"
+                    )))
+                })?,
+            None => waiter.wait().await,
         }
-        let frame = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
-        self.channel.send(&frame).await.map_err(RpcFailure::Local)?;
-        let received = match timeout {
-            Some(limit) => tokio::time::timeout(limit, rx).await.map_err(|_| {
-                RpcFailure::Local(ProviderError::Process(format!(
-                    "JSON-RPC 调用 `{method}` 超时"
-                )))
-            })?,
-            None => rx.await,
-        };
-        received.map_err(|_| {
-            RpcFailure::Local(ProviderError::Process("JSON-RPC 等待响应时通道断开".into()))
-        })?
     }
 
     /// 发送单向 JSON-RPC 通知（无 `id`）。

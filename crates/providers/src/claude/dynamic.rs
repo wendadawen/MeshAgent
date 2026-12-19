@@ -196,10 +196,10 @@ pub(super) fn parse_initialize_models(init: &Value) -> Vec<ModelInfo> {
             (vec!["200k".into(), "1m".into()], Some("200k".into()))
         } else if has_1m {
             (vec!["200k".into(), "1m".into()], Some("1m".into()))
-        } else if !is_haiku && supports_effort {
-            (vec!["200k".into(), "1m".into()], Some("200k".into()))
         } else if ctx_window > 0 && ctx_window < CONTEXT_WINDOW_1M_THRESHOLD {
             (vec!["200k".into()], Some("200k".into()))
+        } else if !is_haiku && supports_effort {
+            (vec!["200k".into(), "1m".into()], Some("200k".into()))
         } else {
             (Vec::new(), None)
         };
@@ -239,18 +239,22 @@ pub(super) fn can_apply_flag_settings_live(
 }
 
 /// 判定控制通道返回错误是否表示 CLI 不支持 `apply_flag_settings`，以便优雅降级为重启进程。
+/// 仅用于 `apply_flag_settings` 自身失败，严禁匹配裸 `"unknown"` 以免误伤其他业务错误。
 pub(super) fn is_flag_settings_unsupported(err: &ProviderError) -> bool {
     let ProviderError::Process(detail) = err else {
         return false;
     };
     let lower = detail.to_ascii_lowercase();
     [
-        "unknown",
-        "unsupported",
-        "not supported",
-        "unrecognized",
+        "unknown control subtype",
+        "unknown subtype",
+        "unsupported control subtype",
+        "unsupported subtype",
+        "unrecognized subtype",
+        "unrecognized control",
         "invalid subtype",
         "apply_flag_settings",
+        "not supported",
     ]
     .iter()
     .any(|marker| lower.contains(marker))
@@ -321,4 +325,26 @@ pub(super) fn has_managed_mcp_config() -> bool {
 /// 存在企业受管 `managed-mcp.json` 时，Claude Code 会拒绝 `--strict-mcp-config` 并在 init 前退出。
 pub(super) fn should_use_strict_mcp_config(managed_mcp_exists: bool) -> bool {
     !managed_mcp_exists
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_200k_context_window_is_not_overridden_with_1m_tier() {
+        let init = json!({
+            "models": [{
+                "value": "custom-sonnet",
+                "displayName": "Custom 200K",
+                "contextWindow": 200_000,
+                "supportsEffort": true,
+                "supportedEffortLevels": ["low", "high"]
+            }]
+        });
+        let models = parse_initialize_models(&init);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].context_tiers, vec!["200k"]);
+        assert_eq!(models[0].default_context_tier.as_deref(), Some("200k"));
+    }
 }

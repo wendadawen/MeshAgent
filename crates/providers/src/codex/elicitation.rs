@@ -17,8 +17,8 @@ pub(crate) enum CodexApprovalKind {
     Standard,
     /// 动态权限申请 `item/permissions/requestApproval`。
     Permissions { requested: Value },
-    /// MCP Elicitation `mcpServer/elicitation/request`。
-    McpElicitation { payload: Value },
+    /// MCP Elicitation `mcpServer/elicitation/request`（单次解析后直接缓存 `accept` 响应载荷）。
+    McpElicitation { accept_reply: Value },
 }
 
 /// 根据审批种类与用户决策生成对应的 JSON-RPC 响应。
@@ -38,8 +38,8 @@ pub(crate) fn reply_for_decision(kind: &CodexApprovalKind, decision: ApprovalDec
                 "scope": "turn",
             }),
         },
-        CodexApprovalKind::McpElicitation { payload } => match decision {
-            ApprovalDecision::Allow => build_mcp_elicitation_accept_reply(payload),
+        CodexApprovalKind::McpElicitation { accept_reply } => match decision {
+            ApprovalDecision::Allow => accept_reply.clone(),
             // 严禁返回 "decline"，防止 Codex 内置插件将其落盘为整条会话永久拒绝。
             ApprovalDecision::Deny => mcp_elicitation_cancel_reply(),
         },
@@ -84,9 +84,11 @@ pub(crate) fn parse_permissions_request(params: &Value) -> (ParsedCodexApproval,
     )
 }
 
-/// 解析 `mcpServer/elicitation/request`，返回审批展示信息与是否可安全构造 `accept` 回包。
-/// 返回 `false` 时（如 `mode == "url"` 或含无默认值的必填字段），调用方必须直接回 `{"action": "cancel"}`。
-pub(crate) fn parse_mcp_elicitation_request(params: &Value) -> (ParsedCodexApproval, bool) {
+/// 解析 `mcpServer/elicitation/request`，单次构造审批展示信息与可接受时的 `accept` 回包载荷。
+/// 返回的 `Option<Value>` 为 `None` 时（如 `mode == "url"` 或含无默认值必填字段），调用方必须直接回 `{"action": "cancel"}`。
+pub(crate) fn parse_mcp_elicitation_request(
+    params: &Value,
+) -> (ParsedCodexApproval, Option<Value>) {
     let app_name = extract_elicitation_app_name(params);
     let raw_msg = str_field(params, "message")
         .map(str::trim)
@@ -101,17 +103,16 @@ pub(crate) fn parse_mcp_elicitation_request(params: &Value) -> (ParsedCodexAppro
     } else {
         None
     };
-    let can_accept = build_mcp_elicitation_accept_reply(params)
-        .get("action")
-        .and_then(Value::as_str)
-        == Some("accept");
+    let reply = build_mcp_elicitation_accept_reply(params);
+    let accept_reply =
+        (reply.get("action").and_then(Value::as_str) == Some("accept")).then_some(reply);
     (
         ParsedCodexApproval {
             tool_name: "mcp".into(),
             summary: truncate_chars(&summary, TOOL_PAYLOAD_GUARD_CHARS),
             detail,
         },
-        can_accept,
+        accept_reply,
     )
 }
 

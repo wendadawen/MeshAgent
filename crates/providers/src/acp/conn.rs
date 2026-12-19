@@ -24,12 +24,12 @@ use crate::acp::prompt::ActivePrompt;
 use crate::acp::question_flow::{
     PendingQuestion, cancel_pending_questions, handle_elicitation, handle_interaction_question,
 };
-use crate::process::utf8_path;
+use crate::process::{redact_mcp_secrets, utf8_path};
 use crate::session_kit::{
     ConnClosed, ConnSlot, LiveProcess, PendingMap, TurnFlags, emit_turn_finished, on_conn_closed,
     publish_external_id,
 };
-use crate::stdio::jsonrpc::{JsonRpcClient, RpcFailure, RpcInbound};
+use crate::stdio::jsonrpc::{JsonRpcClient, RpcFailure, RpcInbound, RpcResponseWaiter};
 use crate::traits::{DriverEvent, ProviderError};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -47,7 +47,7 @@ pub(super) struct PendingApproval {
 pub(super) struct SteerHandle {
     pub rpc: Arc<JsonRpcClient>,
     pub session_id: String,
-    pub tx: mpsc::UnboundedSender<oneshot::Receiver<Result<Value, ProviderError>>>,
+    pub tx: mpsc::UnboundedSender<oneshot::Receiver<Option<RpcResponseWaiter>>>,
 }
 
 pub(super) struct LiveConn {
@@ -94,9 +94,6 @@ impl LiveConn {
 pub(super) struct DesiredModel {
     pub model: String,
     pub effort: Option<String>,
-    pub fast: bool,
-    pub thinking: bool,
-    pub context_tier: Option<String>,
 }
 
 pub(super) struct AcpState {
@@ -122,15 +119,16 @@ pub(super) struct AcpState {
 }
 
 impl AcpState {
-    /// 若当前处于 `Ask` 模式且存活连接曾放行过 `allow_always`，立即关闭该连接清除永久放行缓存。
+    /// 若当前处于 `Ask` 模式且存活连接曾放行过 `allow_always`，立即关闭该连接清除永久放行缓存并广播 `alive: false`。
     /// 调用方须自行确保当前时机允许关闭连接（如 `set_permission` 在空闲态调用，或 `run_turn` 轮末 / `execute_turn` 轮首调用）。
     pub(super) async fn reset_allow_always_conn(&self) {
         if *self.permission.lock().await == PermissionMode::Ask
             && let Some(live) = self.conn.get().await
             && live.used_allow_always.swap(false, Ordering::SeqCst)
         {
-            let _ = self.conn.clear_if(|cur| Arc::ptr_eq(cur, &live)).await;
-            live.shutdown().await;
+            self.conn
+                .detach_if_and_shutdown(|cur| Arc::ptr_eq(cur, &live), &self.events, &self.flags)
+                .await;
         }
     }
 
@@ -160,7 +158,6 @@ impl AcpState {
         let launch_env = self.adapter.launch_env();
         let cwd_text = utf8_path(&self.cwd)?;
         let saved_id = self.external_id.lock().await.clone();
-        let supports_parameters = self.adapter.parameterized_picker();
         let (rpc, init, guard) = JsonRpcClient::launch_with_init(
             &bin,
             &args,
@@ -217,7 +214,7 @@ impl AcpState {
             rpc: Arc::clone(&rpc),
             session_id: session_id.clone(),
             available_models,
-            parameterized: supports_parameters && super::parameters::available(&session_res),
+            parameterized: super::parameters::available(&session_res),
             native_steer,
             applied_model: Mutex::new(None),
             used_allow_always: AtomicBool::new(false),
@@ -233,6 +230,7 @@ impl AcpState {
         guard.disarm();
 
         if let Some(reason) = reset_reason {
+            let reason = redact_mcp_secrets(&reason, &self.mcp_servers);
             let _ = self.events.send(DriverEvent::SessionReset { reason });
         }
         publish_external_id(&self.external_id, &self.events, session_id).await;
@@ -243,7 +241,7 @@ impl AcpState {
     }
 
     pub(super) async fn sync_model(&self, live: &LiveConn) -> Result<(), ProviderError> {
-        let desired = self.desired_model.lock().await;
+        let desired = self.desired_model.lock().await.clone();
         self.sync_model_to(live, &desired).await
     }
 
@@ -263,9 +261,6 @@ impl AcpState {
         let resolved = default_resolve_model(
             req_trimmed,
             desired.effort.as_deref(),
-            desired.fast,
-            desired.thinking,
-            desired.context_tier.as_deref(),
             &live.available_models,
         )
         .or_else(|| {

@@ -29,7 +29,8 @@ use crate::traits::{
     SessionLaunchSpec,
 };
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 内层总预算严格小于 `ProviderRegistry::MODEL_PROBE_TIMEOUT`（15s），与轻量探针及版本回退共享单一 deadline。
+const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(12);
 const CANDIDATES: &[&str] = &["claude"];
 
 /// Claude Code 厂商驱动。
@@ -44,36 +45,34 @@ impl ClaudeDriver {
         Self::default()
     }
 
-    /// 获取动态探测到的模型列表（优先使用有效缓存与轻量 `initialize` 探针，失败时回退到静态保底表）。
+    /// 通过轻量 `initialize` 探针动态获取模型列表；瞬态失败返回空列表交由 `ProviderRegistry` 保旧标 `stale`。
     async fn detect_models(&self, bin: &std::path::Path) -> (Option<String>, Vec<ModelInfo>) {
-        if let Some(snap) = self.init_cache.get(bin, false)
-            && !snap.models.is_empty()
-        {
-            return (snap.version, snap.models);
-        }
-        if let Ok(snap) = run_lightweight_probe(bin, PROBE_TIMEOUT).await {
-            if self.init_cache.store(snap.clone()) {
-                self.quota_cache.clear();
+        let deadline = tokio::time::Instant::now() + PROBE_TOTAL_TIMEOUT;
+        let (version, models) = match run_lightweight_probe(bin, PROBE_TOTAL_TIMEOUT).await {
+            Ok(snap) => {
+                if self.init_cache.record_account(snap.account.as_ref()) {
+                    self.quota_cache.clear();
+                }
+                if snap.usage_ok {
+                    self.quota_cache.set_overage_name(snap.overage_name);
+                    self.quota_cache.record_buckets(snap.usage_buckets);
+                }
+                (snap.version, snap.models)
             }
-            if snap.usage_ok {
-                self.quota_cache.set_overage_name(snap.overage_name.clone());
-                self.quota_cache.record_buckets(snap.usage_buckets.clone());
+            Err(_) => (None, Vec::new()),
+        };
+        let version = match version {
+            Some(v) => Some(v),
+            None => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    None
+                } else {
+                    probe_cli_version(bin, remaining).await
+                }
             }
-            if !snap.models.is_empty() {
-                let version = match snap.version {
-                    Some(v) => Some(v),
-                    None => probe_cli_version(bin, PROBE_TIMEOUT).await,
-                };
-                return (version, snap.models);
-            }
-            let version = match snap.version {
-                Some(v) => Some(v),
-                None => probe_cli_version(bin, PROBE_TIMEOUT).await,
-            };
-            return (version, fallback_claude_models());
-        }
-        let version = probe_cli_version(bin, PROBE_TIMEOUT).await;
-        (version, fallback_claude_models())
+        };
+        (version, models)
     }
 }
 
@@ -131,41 +130,6 @@ impl SessionDriver for ClaudeDriver {
 fn find_claude_bin() -> Result<PathBuf, ProviderError> {
     find_binary(Some("MESHAGENT_CLAUDE_BIN"), CANDIDATES)
         .ok_or_else(|| ProviderError::Unavailable("未找到 Claude Code CLI (`claude`)".into()))
-}
-
-fn claude_model(id: &str, label: &str, configurable: bool) -> ModelInfo {
-    ModelInfo {
-        id: id.into(),
-        label: label.into(),
-        efforts: if configurable {
-            ["low", "medium", "high", "xhigh", "max"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect()
-        } else {
-            Vec::new()
-        },
-        default_effort: configurable.then(|| "high".into()),
-        supports_fast: false,
-        supports_thinking: false,
-        default_thinking: false,
-        supports_image: true,
-        context_tiers: if configurable {
-            vec!["200k".into(), "1m".into()]
-        } else {
-            Vec::new()
-        },
-        default_context_tier: configurable.then(|| "200k".into()),
-    }
-}
-
-fn fallback_claude_models() -> Vec<ModelInfo> {
-    vec![
-        claude_model("sonnet", "Claude Sonnet", true),
-        claude_model("opus", "Claude Opus", true),
-        claude_model("fable", "Claude Fable", true),
-        claude_model("haiku", "Claude Haiku", false),
-    ]
 }
 
 /// 将基础模型 ID 与上下文窗口档位组合为 Claude CLI 接受的线缆模型名（如 `sonnet` / `sonnet[1m]`）。

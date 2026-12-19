@@ -1,4 +1,4 @@
-//! ACP 模型清单解析与映射：支持扁平后缀变体与参数化模型族匹配。
+//! ACP 模型清单解析与映射：支持 `family + effort` 变体精确与族前缀匹配。
 
 use crate::json_util::str_field;
 use serde_json::Value;
@@ -38,55 +38,15 @@ pub(crate) fn parse_available_models(result: &Value) -> Vec<AcpModel> {
     models
 }
 
-/// 将「模型族 + 推理强度 + 快速档 + 思考模式 + 上下文窗口档位」映射到 ACP 服务端声明的真实 `modelId`。
+/// 将「模型族 + 推理强度」映射到 ACP 服务端声明的真实 `modelId`。
 pub(crate) fn default_resolve_model(
     requested: &str,
     effort: Option<&str>,
-    fast: bool,
-    thinking: bool,
-    context_tier: Option<&str>,
     available: &[AcpModel],
 ) -> Option<String> {
     let effort_lower = normalize_token(effort);
-    let tier_lower = normalize_token(context_tier);
-    find_matching_available(
-        requested,
-        effort_lower.as_deref(),
-        fast,
-        thinking,
-        tier_lower.as_deref(),
-        available,
-    )
-    .map(|found| found.id.clone())
-}
-
-/// 从探测返回的括号参数化模型 ID 中提取 `context=...` 上下文窗口档位（如 `"256k"` / `"300k"` / `"1m"`）。
-fn extract_context_tier(model_id: &str) -> Option<String> {
-    let open = model_id.find('[')?;
-    let close_rel = model_id[open + 1..].find(']')?;
-    let inner = &model_id[open + 1..open + 1 + close_rel];
-    for raw in inner.split(',') {
-        let Some((k, v)) = raw.split_once('=') else {
-            continue;
-        };
-        if k.trim().eq_ignore_ascii_case("context") {
-            let val = v.trim().to_ascii_lowercase();
-            if !val.is_empty() {
-                return Some(val);
-            }
-        }
-    }
-    None
-}
-
-/// 提取模型 ID 去除 `[...]` 后的规范化主干名（小写）。
-fn model_stem(model_id: &str) -> String {
-    model_id
-        .split('[')
-        .next()
-        .unwrap_or(model_id)
-        .trim()
-        .to_ascii_lowercase()
+    find_matching_available(requested, effort_lower.as_deref(), available)
+        .map(|found| found.id.clone())
 }
 
 fn normalize_token(raw: Option<&str>) -> Option<String> {
@@ -98,9 +58,6 @@ fn normalize_token(raw: Option<&str>) -> Option<String> {
 fn find_matching_available<'a>(
     requested: &str,
     effort_lower: Option<&str>,
-    fast: bool,
-    thinking: bool,
-    tier_lower: Option<&str>,
     available: &'a [AcpModel],
 ) -> Option<&'a AcpModel> {
     let req = requested.trim();
@@ -109,73 +66,30 @@ fn find_matching_available<'a>(
     }
     let req_lower = req.to_ascii_lowercase();
     let mut candidates = Vec::new();
-    if thinking {
-        if let Some(eff) = effort_lower {
-            if fast {
-                candidates.push(format!("{req_lower}-thinking-{eff}-fast"));
-                candidates.push(format!("{req_lower}-{eff}-thinking-fast"));
-            }
-            candidates.push(format!("{req_lower}-thinking-{eff}"));
-            candidates.push(format!("{req_lower}-{eff}-thinking"));
-        }
-        if fast {
-            candidates.push(format!("{req_lower}-thinking-fast"));
-        }
-        candidates.push(format!("{req_lower}-thinking"));
-    }
     if let Some(eff) = effort_lower {
-        if fast {
-            candidates.push(format!("{req_lower}-{eff}-fast"));
-        }
         candidates.push(format!("{req_lower}-{eff}"));
-    }
-    if fast {
-        candidates.push(format!("{req_lower}-fast"));
     }
     candidates.push(req_lower.clone());
     for cand in &candidates {
-        if let Some(tier) = tier_lower
-            && let Some(found) = available.iter().find(|m| {
-                (model_stem(&m.id).eq_ignore_ascii_case(cand) || m.name.eq_ignore_ascii_case(cand))
-                    && extract_context_tier(&m.id).as_deref() == Some(tier)
-            })
+        if let Some(found) = available
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(cand) || m.name.eq_ignore_ascii_case(cand))
         {
             return Some(found);
         }
-        if let Some(found) = available.iter().find(|m| {
-            model_stem(&m.id).eq_ignore_ascii_case(cand) || m.name.eq_ignore_ascii_case(cand)
-        }) {
-            return Some(found);
-        }
     }
-    let base = strip_effort_suffix(&req_lower);
-    let stem_matches = |m: &AcpModel| {
-        let stem = model_stem(&m.id);
-        stem == req_lower || matches_model_stem(base, &stem) || m.name.eq_ignore_ascii_case(base)
-    };
-    if let Some(tier) = tier_lower
-        && let Some(found) = available
-            .iter()
-            .find(|m| stem_matches(m) && extract_context_tier(&m.id).as_deref() == Some(tier))
-    {
-        return Some(found);
-    }
-    if let Some(found) = available.iter().find(|m| stem_matches(m)) {
+    let base = split_effort(&req_lower).0;
+    if let Some(found) = available.iter().find(|m| {
+        m.id.eq_ignore_ascii_case(&req_lower)
+            || m.id.eq_ignore_ascii_case(base)
+            || m.name.eq_ignore_ascii_case(base)
+    }) {
         return Some(found);
     }
     let boundary_prefix = format!("{base}-");
-    if let Some(tier) = tier_lower
-        && let Some(found) = available.iter().find(|m| {
-            let stem = model_stem(&m.id);
-            (stem == base || stem.starts_with(&boundary_prefix))
-                && extract_context_tier(&m.id).as_deref() == Some(tier)
-        })
-    {
-        return Some(found);
-    }
     available.iter().find(|m| {
-        let stem = model_stem(&m.id);
-        stem == base || stem.starts_with(&boundary_prefix)
+        let lower = m.id.to_ascii_lowercase();
+        lower == base || lower.starts_with(&boundary_prefix)
     })
 }
 
@@ -197,10 +111,6 @@ fn collect_model_entries(items: Option<&Vec<Value>>, id_keys: &[&str]) -> Vec<Ac
             })
         })
         .collect()
-}
-
-fn matches_model_stem(id: &str, stem: &str) -> bool {
-    id == stem || (id == "auto" && stem.starts_with("auto"))
 }
 
 const EFFORTS: &[&str] = &[
@@ -228,11 +138,4 @@ pub(crate) fn split_effort(id: &str) -> (&str, Option<&'static str>) {
         }
     }
     (id, None)
-}
-
-fn strip_effort_suffix(name: &str) -> &str {
-    name.strip_suffix("-fast")
-        .or_else(|| name.strip_suffix("-thinking"))
-        .filter(|base| !base.is_empty())
-        .unwrap_or_else(|| split_effort(name).0)
 }

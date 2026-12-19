@@ -1,7 +1,7 @@
 //! Phase 3-B2 升级专项单元测试（零外部重进程、零固定 `sleep`）。
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ use crate::claude::dynamic::{
     should_use_strict_mcp_config,
 };
 use crate::claude::map::ClaudeTurnParser;
-use crate::claude::probe::{ClaudeInitCache, ProbeSnapshot, build_probe_args, build_probe_env};
+use crate::claude::probe::{ClaudeInitCache, build_probe_args, build_probe_env};
 use crate::claude::pump::pump_claude;
 use crate::claude::quota::{ClaudeQuotaCache, parse_claude_rate_limits_with_overage};
 use crate::claude::result_class::{classify_result, extract_user_facing_errors};
@@ -44,6 +44,7 @@ fn make_session_state() -> (Arc<ClaudeState>, mpsc::UnboundedReceiver<DriverEven
             model: "sonnet".into(),
             effort: Some("high".into()),
             applied_effort: Some("high".into()),
+            applied_fast: Some(false),
             applied_thinking: Some(false),
             applied_model: "sonnet".into(),
             ..Default::default()
@@ -177,38 +178,24 @@ fn parses_initialize_models_capabilities_and_gateway_entries() {
 #[test]
 fn init_cache_detects_account_switch_and_clears_on_logout() {
     let cache = ClaudeInitCache::default();
-    let bin = Path::new("/usr/bin/claude");
     let acc1 = json!({
         "claude_code_version": "2.1.341",
         "account": { "email": "a@example.com", "workspaceId": "w1" },
         "models": [{ "value": "sonnet", "displayName": "Sonnet" }]
     });
-    assert!(!cache.record_session_init(bin, &acc1));
-    assert!(cache.get(bin, false).is_some());
-    assert!(cache.get(bin, true).is_none());
+    assert!(!cache.record_session_init(&acc1));
+    assert!(!cache.record_account(extract_init_account(&acc1).as_ref()));
 
     let acc2 = json!({
         "claude_code_version": "2.1.341",
         "account": { "email": "b@example.com", "workspaceId": "w2" },
         "models": [{ "value": "opus", "displayName": "Opus" }]
     });
-    assert!(cache.record_session_init(bin, &acc2));
-
-    let snap = ProbeSnapshot {
-        bin: bin.to_path_buf(),
-        version: Some("2.1.341".into()),
-        models: Vec::new(),
-        account: extract_init_account(&acc2),
-        usage_buckets: Vec::new(),
-        overage_name: None,
-        usage_ok: true,
-        checked_at: std::time::Instant::now(),
-    };
-    assert!(!cache.store(snap));
-    assert!(cache.get(bin, true).is_some());
+    assert!(cache.record_session_init(&acc2));
+    assert!(!cache.record_account(extract_init_account(&acc2).as_ref()));
 
     cache.clear();
-    assert!(cache.get(bin, false).is_none());
+    assert!(!cache.record_session_init(&acc1));
 }
 
 #[test]
@@ -264,13 +251,16 @@ fn live_flag_settings_helpers_cover_restart_boundaries() {
         "Unknown control subtype: apply_flag_settings".into()
     )));
     assert!(!is_flag_settings_unsupported(&ProviderError::Process(
+        "Unknown model: claude-foo".into()
+    )));
+    assert!(!is_flag_settings_unsupported(&ProviderError::Process(
         "channel timeout".into()
     )));
 }
 
 #[tokio::test]
 async fn set_model_hot_applies_effort_and_fast_without_restarting_process() {
-    let (state, _events) = make_session_state();
+    let (state, mut events) = make_session_state();
     let (ch, inbound, server_in, mut server_out) = duplex_pair();
     state.channel.set(Arc::clone(&ch)).await;
     let (activate, activated) = oneshot::channel();
@@ -311,15 +301,24 @@ async fn set_model_hot_applies_effort_and_fast_without_restarting_process() {
 
     let m = state.model_state.lock().await;
     assert_eq!(m.applied_effort.as_deref(), Some("medium"));
-    assert!(m.applied_fast);
+    assert_eq!(m.applied_fast, Some(true));
     drop(m);
 
-    // 清空 effort 回用户默认时必须优雅关闭进程以待重启。
+    // 清空 effort（含纯空白 effort 规范化）时必须优雅关闭进程、清空已应用态并广播 alive: false。
     session
-        .set_model("sonnet", None, false, false, None)
+        .set_model("sonnet", Some("   "), false, false, None)
         .await
         .expect("清空 effort 触发重启");
     assert!(ch.is_closed());
+    assert!(matches!(
+        events.try_recv(),
+        Ok(DriverEvent::ProcessStateChanged { alive: false })
+    ));
+    let m = state.model_state.lock().await;
+    assert!(m.effort.is_none());
+    assert!(m.applied_model.is_empty());
+    assert_eq!(m.applied_fast, None);
+    drop(m);
     let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
 }
 

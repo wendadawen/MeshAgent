@@ -17,7 +17,7 @@ pub(crate) struct ParsedCodexApproval {
     pub detail: Option<String>,
 }
 
-/// 与其余三家一致：不进 Codex 的 OS 沙箱，以本机用户权限运行，仅靠权限档位把关。
+/// 与其余驱动一致：不进 Codex 的 OS 沙箱，以本机用户权限运行，仅靠权限档位把关。
 pub(crate) const SANDBOX_MODE: &str = "danger-full-access";
 
 pub(crate) fn sandbox_policy() -> Value {

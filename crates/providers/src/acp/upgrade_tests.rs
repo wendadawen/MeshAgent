@@ -81,9 +81,6 @@ pub(super) async fn setup_pair(
         desired_model: Mutex::new(DesiredModel {
             model: "default".into(),
             effort: None,
-            fast: false,
-            thinking: false,
-            context_tier: None,
         }),
         known_models: Mutex::new(Vec::new()),
         permission: Mutex::new(permission),
@@ -212,9 +209,6 @@ async fn thought_level_and_eager_mcp_servers_work_with_version_gates() {
     let desired = DesiredModel {
         model: "gemini-3.8-flash".into(),
         effort: Some("high".into()),
-        fast: false,
-        thinking: false,
-        context_tier: None,
     };
     parameters::apply(&live, "gemini-3.8-flash", &desired)
         .await
@@ -366,20 +360,42 @@ async fn native_steer_and_session_resume_priority() {
 
     send_json(
         &mut sw,
-        &json!({ "jsonrpc": "2.0", "id": first_req["id"], "result": { "stopReason": "end_turn" } }),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": first_req["id"],
+            "result": {
+                "stopReason": "end_turn",
+                "usage": { "inputTokens": 100, "outputTokens": 20, "totalTokens": 120 }
+            }
+        }),
     )
     .await;
     assert!(rx.try_recv().is_err());
 
     send_json(
         &mut sw,
-        &json!({ "jsonrpc": "2.0", "id": steer_req["id"], "result": { "stopReason": "end_turn" } }),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": steer_req["id"],
+            "result": {
+                "stopReason": "end_turn",
+                "usage": { "inputTokens": 50, "outputTokens": 30, "totalTokens": 80 }
+            }
+        }),
     )
     .await;
-    assert!(matches!(
-        recv_event(&mut rx).await,
-        DriverEvent::TurnFinished { ok: true, .. }
-    ));
+    match recv_event(&mut rx).await {
+        DriverEvent::TurnFinished {
+            ok: true,
+            usage: Some(u),
+            ..
+        } => {
+            assert_eq!(u.input_tokens, 150);
+            assert_eq!(u.output_tokens, 50);
+            assert_eq!(u.total_tokens, 200);
+        }
+        other => panic!("expected TurnFinished with accumulated usage, got {other:?}"),
+    }
 
     assert!(detect_resume_capability(&json!({
         "agentCapabilities": { "sessionCapabilities": { "resume": {} } }
@@ -427,4 +443,47 @@ async fn native_steer_and_session_resume_priority() {
     assert_eq!(sid, "sid-old");
     assert!(reset.is_none());
     srv.await.expect("srv ok");
+}
+
+#[tokio::test]
+async fn interrupt_shuts_down_conn_when_steered_prompt_hangs_past_cancel_grace() {
+    let (mut session, _state, mut rx, mut lines, mut sw, rpc) =
+        setup_pair(PermissionMode::Auto, true).await;
+    session.set_cancel_grace_for_test(Duration::from_millis(50));
+    session
+        .send_turn(TurnInput::text("main"))
+        .await
+        .expect("send main");
+    let first_req = recv_json(&mut lines).await;
+    session
+        .steer(&TurnInput::text("steered"))
+        .await
+        .expect("steer ok");
+    let steer_req = recv_json(&mut lines).await;
+    assert_eq!(steer_req["method"], "session/prompt");
+
+    // 触发打断：立即回复主 prompt，但故意保持连接打开且不回复 steer_req，验证超宽限期后主动关停连接。
+    session.interrupt().await.expect("interrupt");
+    let cancel_notif = recv_json(&mut lines).await;
+    assert_eq!(cancel_notif["method"], "session/cancel");
+    send_json(
+        &mut sw,
+        &json!({ "jsonrpc": "2.0", "id": first_req["id"], "result": { "stopReason": "cancelled" } }),
+    )
+    .await;
+    let mut got_finish = false;
+    for _ in 0..3 {
+        match recv_event(&mut rx).await {
+            DriverEvent::TurnFinished {
+                interrupted: true, ..
+            } => {
+                got_finish = true;
+                break;
+            }
+            DriverEvent::ProcessStateChanged { alive: false } => {}
+            other => panic!("意外事件: {other:?}"),
+        }
+    }
+    assert!(got_finish);
+    assert!(rpc.is_closed(), "悬挂插话超时后必须主动关闭连接");
 }

@@ -64,7 +64,7 @@ fn elicitation_sorts_q1_to_q10_naturally_and_folds_other_fields() {
     assert_eq!(ids, vec!["q1", "q2", "q3", "q9", "q10"]);
     assert!(parsed.items[1].multi_select);
 
-    let answer = "1. Alpha\n2. OptA、custom note\n3. typed custom\n4. Beta、extra\n5. 未选";
+    let answer = "1. Alpha\n2. OptA、custom note\n3. typed custom\n4. Beta、extra\n5.";
     let reply = parsed.encode_response(answer);
     assert_eq!(
         reply,
@@ -82,6 +82,9 @@ fn elicitation_sorts_q1_to_q10_naturally_and_folds_other_fields() {
             }
         })
     );
+    // 省略可选第 5 题行同样视作跳过，不得把整段回答误填进第 5 题。
+    let omitted = "1. Alpha\n2. OptA、custom note\n3. typed custom\n4. Beta、extra";
+    assert_eq!(parsed.encode_response(omitted), reply);
     assert_eq!(
         parsed.encode_response(""),
         json!({ "action": { "action": "cancel" } })

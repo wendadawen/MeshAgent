@@ -4,7 +4,7 @@
 //! - 解析 `rateLimitsByLimitId` 优先取 `limitId == "codex"`，实时响应 `planType` 优先于本地缓存；
 //! - 消费会话中推送的 `account/rateLimits/updated` 增量刷新进程内缓存，减少冗余探活。
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use mesh_protocol::QuotaBucket;
@@ -18,6 +18,7 @@ use crate::quota::{
 };
 use crate::traits::ProviderQuotaSnapshot;
 
+/// 内层预算严格小于 `ProviderRegistry::QUOTA_PROBE_TIMEOUT`（12s）：状态 3s + RPC 探测 6s <= 9s。
 const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 const RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -35,83 +36,89 @@ struct RateLimitCache {
     updated_at: Instant,
 }
 
-fn cache_slot() -> &'static Mutex<Option<RateLimitCache>> {
-    static CACHE: OnceLock<Mutex<Option<RateLimitCache>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
+/// 归属于 `CodexDriver` 实例的实时额度缓存（零全局静态态，登出/切 API Key 时显式清空）。
+#[derive(Default)]
+pub(super) struct CodexQuotaCache {
+    slot: Mutex<Option<RateLimitCache>>,
 }
 
-/// 合并并缓存来自 `account/rateLimits/updated` 的实时推送（局部字段更新，忽略非 `codex` 子限额）。
-pub(super) fn observe_rate_limits_updated(params: &Value) -> bool {
-    let Some(incoming) = select_codex_limit_snapshot(params) else {
-        return false;
-    };
-    let Ok(mut guard) = cache_slot().lock() else {
-        return false;
-    };
-    let merged = match guard.as_ref() {
-        Some(prev) => merge_rate_limit_values(&prev.merged_raw, incoming),
-        None => incoming.clone(),
-    };
-    let (plan, buckets) = parse_codex_rate_limits(&merged);
-    if buckets.is_empty() && plan.is_none() {
-        return false;
-    }
-    let prev_plan = guard.as_ref().and_then(|c| c.snapshot.plan_label.clone());
-    let snapshot = ProviderQuotaSnapshot {
-        logged_in: true,
-        plan_label: plan.or(prev_plan),
-        buckets,
-        checked_at: Some(now_epoch_ms()),
-        stale: None,
-        transient_failure: false,
-        confirmed_logged_out: false,
-    };
-    *guard = Some(RateLimitCache {
-        merged_raw: merged,
-        snapshot,
-        updated_at: Instant::now(),
-    });
-    true
-}
-
-/// 读取有效期内的实时额度缓存快照。
-pub(super) fn cached_quota_snapshot(max_age: Duration) -> Option<ProviderQuotaSnapshot> {
-    let guard = cache_slot().lock().ok()?;
-    let cached = guard.as_ref()?;
-    (cached.updated_at.elapsed() <= max_age).then(|| cached.snapshot.clone())
-}
-
-fn store_fresh_cache(raw: &Value, snapshot: &ProviderQuotaSnapshot) {
-    if snapshot.buckets.is_empty() && snapshot.plan_label.is_none() {
-        return;
-    }
-    if let Ok(mut guard) = cache_slot().lock() {
+impl CodexQuotaCache {
+    /// 合并并缓存来自 `account/rateLimits/updated` 的实时推送（局部字段更新，忽略非 `codex` 子限额）。
+    pub(super) fn observe_rate_limits_updated(&self, params: &Value) -> bool {
+        let Some(incoming) = select_codex_limit_snapshot(params) else {
+            return false;
+        };
+        let Ok(mut guard) = self.slot.lock() else {
+            return false;
+        };
+        let merged = match guard.as_ref() {
+            Some(prev) => merge_rate_limit_values(&prev.merged_raw, incoming),
+            None => incoming.clone(),
+        };
+        let (plan, buckets) = parse_codex_rate_limits(&merged);
+        if buckets.is_empty() && plan.is_none() {
+            return false;
+        }
+        let prev_plan = guard.as_ref().and_then(|c| c.snapshot.plan_label.clone());
+        let snapshot = ProviderQuotaSnapshot {
+            logged_in: true,
+            plan_label: plan.or(prev_plan),
+            buckets,
+            checked_at: Some(now_epoch_ms()),
+            stale: None,
+            transient_failure: false,
+            confirmed_logged_out: false,
+        };
         *guard = Some(RateLimitCache {
-            merged_raw: raw.clone(),
-            snapshot: snapshot.clone(),
+            merged_raw: merged,
+            snapshot,
             updated_at: Instant::now(),
         });
+        true
+    }
+
+    /// 读取有效期内的实时额度缓存快照。
+    pub(super) fn cached_snapshot(&self, max_age: Duration) -> Option<ProviderQuotaSnapshot> {
+        let guard = self.slot.lock().ok()?;
+        let cached = guard.as_ref()?;
+        (cached.updated_at.elapsed() <= max_age).then(|| cached.snapshot.clone())
+    }
+
+    fn store_fresh(&self, raw: &Value, snapshot: &ProviderQuotaSnapshot) {
+        if snapshot.buckets.is_empty() && snapshot.plan_label.is_none() {
+            return;
+        }
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = Some(RateLimitCache {
+                merged_raw: raw.clone(),
+                snapshot: snapshot.clone(),
+                updated_at: Instant::now(),
+            });
+        }
+    }
+
+    /// 显式清空实时额度缓存（明确登出、切至 API Key 或卸载 CLI 时调用，杜绝跨账号串数据）。
+    pub(super) fn clear(&self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
     }
 }
 
-#[cfg(test)]
-pub(super) fn clear_rate_limit_cache_for_test() {
-    if let Ok(mut guard) = cache_slot().lock() {
-        *guard = None;
-    }
-}
-
-pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
+pub(super) async fn probe_codex_quota(cache: &CodexQuotaCache) -> ProviderQuotaSnapshot {
     let Ok(bin) = find_codex_bin() else {
+        cache.clear();
         return logged_out_quota();
     };
     match run_short(&bin, &["login", "status"], STATUS_TIMEOUT).await {
         Ok(out) => {
             let combined = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
             if combined.contains("not logged in") {
+                cache.clear();
                 return logged_out_quota();
             }
             if is_api_key_login_status(&combined) {
+                cache.clear();
                 return api_key_skip_snapshot();
             }
             if !out.success {
@@ -122,7 +129,7 @@ pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
     }
 
     // 刚收到会话内 `account/rateLimits/updated` 实时推送时，直接复用最新缓存避免冷起 `app-server`。
-    if let Some(cached) = cached_quota_snapshot(LIVE_CACHE_TTL) {
+    if let Some(cached) = cache.cached_snapshot(LIVE_CACHE_TTL) {
         return cached;
     }
 
@@ -146,6 +153,7 @@ pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
             rpc.call("config/read", json!({}), Some(RPC_TIMEOUT)),
         );
         if should_skip_quota_probe(acct.as_ref().ok(), cfg.as_ref().ok()) {
+            cache.clear();
             return api_key_skip_snapshot();
         }
         let acct_ok = acct.is_ok();
@@ -162,7 +170,7 @@ pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
         if let Ok(raw_limits) = limits.as_ref()
             && let Some(selected) = select_codex_limit_snapshot(raw_limits)
         {
-            store_fresh_cache(selected, &snap);
+            cache.store_fresh(selected, &snap);
         }
         if !acct_ok && !limits_ok {
             return ProviderQuotaSnapshot {

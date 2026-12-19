@@ -63,9 +63,6 @@ async fn setup_unpumped(
         desired_model: Mutex::new(DesiredModel {
             model: "default".into(),
             effort: None,
-            fast: false,
-            thinking: false,
-            context_tier: None,
         }),
         known_models: Mutex::new(Vec::new()),
         permission: Mutex::new(permission),
@@ -176,6 +173,10 @@ async fn ask_mode_allow_always_resets_conn_on_turn_finish() {
     finish_prompt(&mut srv_out, &prompt_req["id"]).await;
     assert!(matches!(
         recv_event(&mut rx).await,
+        DriverEvent::ProcessStateChanged { alive: false }
+    ));
+    assert!(matches!(
+        recv_event(&mut rx).await,
         DriverEvent::TurnFinished { ok: true, .. }
     ));
     assert!(
@@ -207,6 +208,10 @@ async fn auto_allow_always_switched_to_ask_mid_turn_resets_conn_in_run_turn() {
     assert!(session.process_status().await.alive);
 
     finish_prompt(&mut srv_out, &prompt_req["id"]).await;
+    assert!(matches!(
+        recv_event(&mut rx).await,
+        DriverEvent::ProcessStateChanged { alive: false }
+    ));
     assert!(matches!(
         recv_event(&mut rx).await,
         DriverEvent::TurnFinished { ok: true, .. }
@@ -417,9 +422,6 @@ async fn set_model_failure_keeps_previous_desired_model_and_next_turn_succeeds()
         DesiredModel {
             model: "good-model".into(),
             effort: Some("medium".into()),
-            fast: false,
-            thinking: true,
-            context_tier: None,
         }
     );
 
@@ -452,7 +454,9 @@ async fn turn_started_during_model_change_waits_for_confirmed_model() {
     let server = async {
         let request = recv_json(&mut lines).await;
         assert_eq!(request["method"], "session/set_model");
-        assert!(session.state.desired_model.try_lock().is_err());
+        // RPC 期间 `desired_model` 锁必须已释放，由 `ready_gate` 串行化等待确认。
+        assert!(session.state.desired_model.try_lock().is_ok());
+        assert!(session.state.ready_gate.try_lock().is_err());
         session.send_turn(TurnInput::text("继续")).await.unwrap();
         send_json(&mut out, &json!({"id":request["id"],"result":{}})).await;
         let prompt = recv_json(&mut lines).await;

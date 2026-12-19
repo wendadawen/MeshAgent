@@ -27,7 +27,7 @@ use crate::claude::map::ClaudeTurnParser;
 use crate::claude::probe::ClaudeInitCache;
 use crate::claude::pump::pump_claude;
 use crate::claude::quota::ClaudeQuotaCache;
-use crate::process::PrivateTempFile;
+use crate::process::{PrivateTempFile, redact_mcp_secrets};
 use crate::session_kit::{ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, emit_turn_finished};
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, ProviderError};
@@ -54,9 +54,24 @@ pub(super) struct ClaudeModelState {
     pub fast: bool,
     pub thinking: bool,
     pub applied_effort: Option<String>,
-    pub applied_fast: bool,
+    pub applied_fast: Option<bool>,
     pub applied_thinking: Option<bool>,
     pub applied_model: String,
+}
+
+impl ClaudeModelState {
+    pub(super) fn clear_applied(&mut self) {
+        self.applied_effort = None;
+        self.applied_fast = None;
+        self.applied_thinking = None;
+        self.applied_model.clear();
+    }
+}
+
+/// 在线同步模型与控制参数的结果：`NeedsRestart` 表示需回收常驻进程待下轮按启动参数重建。
+pub(super) enum ReconcileOutcome {
+    Applied,
+    NeedsRestart,
 }
 
 /// 待安装的新拉起常驻通道及其启动快照参数。
@@ -98,66 +113,55 @@ pub(super) struct ClaudeState {
 }
 
 impl ClaudeState {
+    /// 主动摘槽回收常驻通道、广播 `alive: false` 并清空已应用模型态。
+    pub(super) async fn detach_channel_and_reset_applied(&self, ch: &Arc<NdjsonChannel>) {
+        self.channel
+            .detach_if_and_shutdown(|cur| Arc::ptr_eq(cur, ch), &self.events, &self.flags)
+            .await;
+        self.model_state.lock().await.clear_applied();
+    }
+
     pub(super) async fn ensure_channel(
         self: &Arc<Self>,
     ) -> Result<Arc<NdjsonChannel>, ProviderError> {
         let _ready = self.ready_gate.lock().await;
         loop {
             self.flags.ensure_running()?;
-            let (desired_model, desired_effort, desired_fast, desired_thinking, action) = {
+            let (desired_model, desired_effort, desired_fast, desired_thinking, existing) = {
                 let m = self.model_state.lock().await;
                 let target = super::claude_wire_model(&m.model, m.context_tier.as_deref());
-                let action = if let Some(existing) = self.channel.get_alive().await {
-                    let can_live = can_apply_flag_settings_live(
+                let existing = self.channel.get_alive().await;
+                if let Some(ref ch) = existing
+                    && can_apply_flag_settings_live(
                         m.applied_effort.as_deref(),
                         m.effort.as_deref(),
                         m.applied_thinking,
                         m.thinking,
-                    );
-                    if !can_live {
-                        Some((existing, true))
-                    } else if m.applied_model == target
-                        && m.applied_effort == m.effort
-                        && m.applied_fast == m.fast
-                    {
-                        return Ok(existing);
-                    } else {
-                        Some((existing, false))
-                    }
-                } else {
-                    None
-                };
-                (target, m.effort.clone(), m.fast, m.thinking, action)
+                    )
+                    && m.applied_model == target
+                    && m.applied_effort == m.effort
+                    && m.applied_fast == Some(m.fast)
+                {
+                    return Ok(Arc::clone(ch));
+                }
+                (target, m.effort.clone(), m.fast, m.thinking, existing)
             };
             // 在锁外执行控制请求与进程回收，避免慢 I/O 堵塞并发 `set_model` / `interrupt`。
-            if let Some((existing, restart)) = action {
-                if restart {
-                    existing.shutdown().await;
-                    let _ = self
-                        .channel
-                        .clear_if(|cur| Arc::ptr_eq(cur, &existing))
-                        .await;
-                } else {
-                    if let Err(err) = self
-                        .reconcile_live_selection(
-                            &existing,
-                            &desired_model,
-                            desired_effort.as_deref(),
-                            desired_fast,
-                        )
-                        .await
-                    {
-                        if is_flag_settings_unsupported(&err) {
-                            existing.shutdown().await;
-                            let _ = self
-                                .channel
-                                .clear_if(|cur| Arc::ptr_eq(cur, &existing))
-                                .await;
-                            continue;
-                        }
-                        return Err(err);
+            if let Some(existing) = existing {
+                match self
+                    .reconcile_live_selection(
+                        &existing,
+                        &desired_model,
+                        desired_effort.as_deref(),
+                        desired_fast,
+                        desired_thinking,
+                    )
+                    .await?
+                {
+                    ReconcileOutcome::Applied => continue,
+                    ReconcileOutcome::NeedsRestart => {
+                        self.detach_channel_and_reset_applied(&existing).await;
                     }
-                    continue;
                 }
             }
             let saved_id = self.external_id.lock().await.clone();
@@ -207,20 +211,33 @@ impl ClaudeState {
         }
     }
 
+    /// 锁外同步在线通道的模型与 `apply_flag_settings` 参数（由 `ready_gate` 串行保护）。
+    /// `is_flag_settings_unsupported` 仅作用于 `apply_flag_settings` 失败，绝不误伤 `set_model` 错误。
     pub(super) async fn reconcile_live_selection(
         &self,
         channel: &Arc<NdjsonChannel>,
         target_model: &str,
         target_effort: Option<&str>,
         target_fast: bool,
-    ) -> Result<(), ProviderError> {
-        let (need_model, need_flags) = {
+        target_thinking: bool,
+    ) -> Result<ReconcileOutcome, ProviderError> {
+        let (can_live, need_model, need_flags) = {
             let m = self.model_state.lock().await;
+            let can_live = can_apply_flag_settings_live(
+                m.applied_effort.as_deref(),
+                target_effort,
+                m.applied_thinking,
+                target_thinking,
+            );
             (
+                can_live,
                 m.applied_model != target_model,
-                m.applied_effort.as_deref() != target_effort || m.applied_fast != target_fast,
+                m.applied_effort.as_deref() != target_effort || m.applied_fast != Some(target_fast),
             )
         };
+        if !can_live {
+            return Ok(ReconcileOutcome::NeedsRestart);
+        }
         if need_model {
             if let Err(err) = self.apply_model(channel, target_model).await {
                 self.model_state.lock().await.applied_model.clear();
@@ -229,18 +246,27 @@ impl ClaudeState {
             self.model_state.lock().await.applied_model = target_model.to_owned();
         }
         if need_flags {
-            if let Err(err) = self
+            match self
                 .apply_flag_settings(channel, target_effort, target_fast)
                 .await
             {
-                self.model_state.lock().await.applied_effort = None;
-                return Err(err);
+                Ok(()) => {
+                    let mut m = self.model_state.lock().await;
+                    m.applied_effort = target_effort.map(str::to_owned);
+                    m.applied_fast = Some(target_fast);
+                }
+                Err(err) if is_flag_settings_unsupported(&err) => {
+                    return Ok(ReconcileOutcome::NeedsRestart);
+                }
+                Err(err) => {
+                    let mut m = self.model_state.lock().await;
+                    m.applied_effort = None;
+                    m.applied_fast = None;
+                    return Err(err);
+                }
             }
-            let mut m = self.model_state.lock().await;
-            m.applied_effort = target_effort.map(str::to_owned);
-            m.applied_fast = target_fast;
         }
-        Ok(())
+        Ok(ReconcileOutcome::Applied)
     }
 
     pub(super) async fn apply_flag_settings(
@@ -328,7 +354,7 @@ impl ClaudeState {
                 .install(Arc::clone(&channel), &self.flags)
                 .await?;
             m.applied_effort = launched_effort;
-            m.applied_fast = applied_fast;
+            m.applied_fast = Some(applied_fast);
             m.applied_thinking = Some(launched_thinking);
             m.applied_model = applied_model;
             break;
@@ -336,6 +362,7 @@ impl ClaudeState {
         if let Some(reason) = reset_reason {
             *self.external_id.lock().await = None;
             self.parser.lock().await.clear_session_id();
+            let reason = redact_mcp_secrets(&reason, &self.mcp_servers);
             let _ = self.events.send(DriverEvent::SessionReset { reason });
         }
         let _ = activate_tx.send(());
@@ -398,7 +425,7 @@ impl ClaudeState {
                 return Err(err);
             }
         };
-        if self.init_cache.record_session_init(&self.bin, &init_resp) {
+        if self.init_cache.record_session_init(&init_resp) {
             self.quota_cache.clear();
         }
         Ok((channel, activate_tx))

@@ -14,6 +14,7 @@ use tracing::debug;
 use crate::codex::conn::{CodexState, LiveCodex};
 use crate::codex::elicitation::reply_for_decision;
 use crate::codex::map::{approval_policy, build_turn_input, sandbox_policy};
+use crate::codex::quota::CodexQuotaCache;
 use crate::codex::stream::CodexTurnStream;
 use crate::codex::usage::CodexUsageTracker;
 use crate::session_kit::{
@@ -33,6 +34,7 @@ impl CodexSession {
     pub(crate) fn open(
         bin: PathBuf,
         spec: SessionLaunchSpec,
+        quota_cache: Arc<CodexQuotaCache>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
         let (events, rx) = mpsc::unbounded_channel();
         let auto_compact_tokens =
@@ -57,6 +59,7 @@ impl CodexSession {
             start_gate: Mutex::new(None),
             usage_tracker: Mutex::new(CodexUsageTracker::default()),
             turn_stream: Mutex::new(CodexTurnStream::default()),
+            quota_cache,
             flags: TurnFlags::default(),
             compacting: AtomicBool::new(false),
         });
@@ -231,14 +234,19 @@ impl DriverSession for CodexSession {
             && let Some(live) = self.state.conn.get_alive().await
         {
             let service_tier = if fast { "fast" } else { "default" };
-            let _ = live
+            if let Err(err) = live
                 .rpc
                 .call(
                     "thread/settings/update",
                     json!({ "threadId": live.thread_id, "serviceTier": service_tier }),
                     Some(Duration::from_secs(3)),
                 )
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    "Codex thread/settings/update(serviceTier={service_tier}) 失败，将在下轮 turn/start 显式兜底: {err}"
+                );
+            }
         }
         Ok(())
     }
@@ -334,9 +342,7 @@ async fn start_turn(
     if let Some(eff) = effort.filter(|e| !e.trim().is_empty()) {
         params["effort"] = Value::String(eff);
     }
-    if fast {
-        params["serviceTier"] = Value::String("fast".to_string());
-    }
+    params["serviceTier"] = Value::String(if fast { "fast" } else { "default" }.to_string());
     // 允许入站泵在等待回执期间继续消费，避免通知填满有界通道后堵住回执。
     {
         let mut gate = state.start_gate.lock().await;

@@ -10,8 +10,7 @@ use super::map::{build_thread_params, parse_model_list};
 use super::output_buf::{CommandOutputBuffer, MAX_COMMAND_OUTPUT_BYTES};
 use super::protocol_tests::{recv_event, recv_frame, send_frame, setup_duplex};
 use super::quota::{
-    cached_quota_snapshot, clear_rate_limit_cache_for_test, is_api_key_login_status,
-    observe_rate_limits_updated, parse_codex_rate_limits, pick_preferred_plan_label,
+    CodexQuotaCache, is_api_key_login_status, parse_codex_rate_limits, pick_preferred_plan_label,
     should_skip_quota_probe,
 };
 use crate::stdio::jsonrpc::JsonRpcClient;
@@ -92,8 +91,8 @@ fn quota_fixes_limit_id_plan_priority_monthly_window_and_api_key_skip() {
 
 #[tokio::test]
 async fn rate_limits_updated_merges_partials_and_refreshes_cache_without_thread_id() {
-    clear_rate_limit_cache_for_test();
-    assert!(observe_rate_limits_updated(&json!({
+    let cache = CodexQuotaCache::default();
+    assert!(cache.observe_rate_limits_updated(&json!({
         "rateLimits": {
             "limitId": "codex",
             "planType": "plus",
@@ -101,20 +100,26 @@ async fn rate_limits_updated_merges_partials_and_refreshes_cache_without_thread_
             "secondary": { "usedPercent": 50.0, "windowDurationMins": 10080 }
         }
     })));
-    assert!(!observe_rate_limits_updated(&json!({
+    assert!(!cache.observe_rate_limits_updated(&json!({
         "rateLimits": { "limitId": "other-model", "primary": { "usedPercent": 99.0 } }
     })));
-    assert!(observe_rate_limits_updated(&json!({
+    assert!(cache.observe_rate_limits_updated(&json!({
         "rateLimits": { "primary": { "usedPercent": 60.0, "windowDurationMins": 300 } }
     })));
-    let snap = cached_quota_snapshot(Duration::from_secs(60)).expect("应命中缓存");
+    let snap = cache
+        .cached_snapshot(Duration::from_secs(60))
+        .expect("应命中缓存");
     assert_eq!(snap.plan_label.as_deref(), Some("Plus"));
     assert_eq!(snap.buckets.len(), 2);
     assert_eq!(snap.buckets[0].remaining_percent, Some(40));
     assert_eq!(snap.buckets[1].remaining_percent, Some(50));
 
-    // 通过双向流验证不带 threadId 的 account/rateLimits/updated 通知可实时覆盖缓存。
-    let (_session, _events, mut peer) = setup_duplex().await;
+    // 清空缓存后不得残留旧账号数据。
+    cache.clear();
+    assert!(cache.cached_snapshot(Duration::from_secs(60)).is_none());
+
+    // 通过双向流验证不带 threadId 的 account/rateLimits/updated 通知可实时覆盖所属会话驱动的缓存。
+    let (session, _events, mut peer) = setup_duplex().await;
     send_frame(
         &mut peer,
         json!({
@@ -137,10 +142,13 @@ async fn rate_limits_updated_merges_partials_and_refreshes_cache_without_thread_
     .await;
     assert_eq!(recv_frame(&mut peer).await["id"], 999);
 
-    let snap = cached_quota_snapshot(Duration::from_secs(60)).expect("应刷新进程内缓存");
+    let snap = session
+        .state()
+        .quota_cache
+        .cached_snapshot(Duration::from_secs(60))
+        .expect("应刷新实例级额度缓存");
     assert_eq!(snap.plan_label.as_deref(), Some("Pro"));
     assert_eq!(snap.buckets[0].remaining_percent, Some(85));
-    clear_rate_limit_cache_for_test();
 }
 
 #[tokio::test]

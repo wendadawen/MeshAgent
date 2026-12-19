@@ -10,7 +10,7 @@ use crate::acp::map::cancelled_outcome;
 use crate::json_util::str_field;
 use crate::question::decode_answers_by_key;
 
-/// ACP 提问回包信封格式（区分旧版 `session/elicitation` 嵌套格式与新版 `elicitation/create` 扁平格式）。
+/// ACP 上游提问回包信封格式（上游 ACP 草案 `session/elicitation` 与正式规范 `elicitation/create` 并存）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ElicitationEnvelope {
     /// `session/elicitation` 与 `_session/elicitation`：`{ "action": { "action": "...", ... } }`。
@@ -267,8 +267,7 @@ impl ParsedElicitation {
                 .copied()
                 .map(str::trim)
                 .unwrap_or("");
-            let is_skipped = raw.is_empty() || (self.fields.len() > 1 && raw == "未选");
-            if is_skipped {
+            if raw.is_empty() {
                 if field.required || field.other_required {
                     return elicitation_cancel_response(self.envelope);
                 }

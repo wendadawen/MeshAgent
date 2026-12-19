@@ -44,6 +44,25 @@ pub(crate) fn normalize_epoch_ms(ts: i64) -> i64 {
     }
 }
 
+/// 将展示名称规范化为小写下划线标识符（折叠连续非 ASCII 字母数字，供各厂商额度桶 ID 去重共用）。
+pub(crate) fn slugify(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_underscore = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
 /// 构造带稳定结构化元信息的官方实时额度桶。
 pub(crate) fn quota_bucket(
     id: impl Into<String>,

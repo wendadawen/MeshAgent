@@ -1,9 +1,9 @@
-//! Claude Code 轻量零发帖探针：单次启动同时走 `initialize` 与可选 `get_usage(skipBehaviors=true)`。
-//! 绝不向 Anthropic 发 LLM 请求，绝不触碰系统钥匙串，失败时平滑降级到静态模型列表与既有被动额度缓存。
+//! Claude Code 轻量零发帖探针：单次启动共享总 deadline 执行 `initialize` 与可选 `get_usage(skipBehaviors=true)`。
+//! 绝不向 Anthropic 发 LLM 请求，绝不触碰系统钥匙串，不维持跨探测的私有 TTL 模型/额度缓存（统一收口至 `ProviderRegistry`）。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mesh_protocol::{ModelInfo, QuotaBucket};
 use serde_json::{Value, json};
@@ -20,103 +20,29 @@ use crate::json_util::str_field;
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::ProviderError;
 
-const CACHE_TTL: Duration = Duration::from_secs(300);
-const USAGE_TIMEOUT: Duration = Duration::from_secs(4);
+const INIT_STEP_CAP: Duration = Duration::from_secs(8);
+const USAGE_STEP_CAP: Duration = Duration::from_secs(3);
 
-/// 单次轻量探测的结果快照。
+/// 单次轻量探测的即时结果快照（仅交由当次调用方消费，不缓存陈旧 `usage_buckets` 回灌实时流）。
 #[derive(Debug, Clone)]
 pub(super) struct ProbeSnapshot {
-    pub bin: PathBuf,
     pub version: Option<String>,
     pub models: Vec<ModelInfo>,
     pub account: Option<InitAccount>,
     pub usage_buckets: Vec<QuotaBucket>,
     pub overage_name: Option<String>,
     pub usage_ok: bool,
-    pub checked_at: Instant,
 }
 
-/// 归属于 `ClaudeDriver` 实例的 `initialize` 能力与额度探测缓存。
+/// 归属于 `ClaudeDriver` 实例的账号切换跟踪器（检测换号/登出以清理旧额度缓存）。
 #[derive(Default)]
 pub(super) struct ClaudeInitCache {
-    cached: Mutex<Option<ProbeSnapshot>>,
     last_account_key: Mutex<Option<String>>,
 }
 
 impl ClaudeInitCache {
-    /// 读取仍在有效期内的缓存（`require_usage` 为 true 时仅当上次 `get_usage` 成功才命中）。
-    pub(super) fn get(&self, bin: &Path, require_usage: bool) -> Option<ProbeSnapshot> {
-        let guard = self.cached.lock().ok()?;
-        let snap = guard.as_ref()?;
-        if snap.bin != bin || snap.checked_at.elapsed() >= CACHE_TTL {
-            return None;
-        }
-        if require_usage && !snap.usage_ok {
-            return None;
-        }
-        Some(snap.clone())
-    }
-
-    /// 写入新探测快照；若检测到账号切换返回 `true`（调用方据此清理旧额度缓存）。
-    pub(super) fn store(&self, snap: ProbeSnapshot) -> bool {
-        let switched = self.update_account(snap.account.as_ref());
-        if let Ok(mut guard) = self.cached.lock() {
-            *guard = Some(snap);
-        }
-        switched
-    }
-
-    /// 在真实会话 `spawn_and_init` 成功握手后增量更新模型与账号缓存，无需额外再起探针进程。
-    pub(super) fn record_session_init(&self, bin: &Path, init: &Value) -> bool {
-        let models = parse_initialize_models(init);
-        let account = extract_init_account(init);
-        let version = extract_init_version(init);
-        let switched = self.update_account(account.as_ref());
-        if models.is_empty() && version.is_none() {
-            return switched;
-        }
-        if let Ok(mut guard) = self.cached.lock() {
-            let preserve_usage = !switched
-                && guard
-                    .as_ref()
-                    .is_some_and(|prev| prev.bin == bin && prev.usage_ok);
-            let (usage_buckets, overage_name, usage_ok) = if preserve_usage {
-                guard
-                    .as_ref()
-                    .map(|p| (p.usage_buckets.clone(), p.overage_name.clone(), true))
-                    .unwrap_or_default()
-            } else {
-                (Vec::new(), None, false)
-            };
-            *guard = Some(ProbeSnapshot {
-                bin: bin.to_path_buf(),
-                version: version.or_else(|| guard.as_ref().and_then(|p| p.version.clone())),
-                models: if models.is_empty() {
-                    guard.as_ref().map(|p| p.models.clone()).unwrap_or_default()
-                } else {
-                    models
-                },
-                account: account.or_else(|| guard.as_ref().and_then(|p| p.account.clone())),
-                usage_buckets,
-                overage_name,
-                usage_ok,
-                checked_at: Instant::now(),
-            });
-        }
-        switched
-    }
-
-    /// 明确登出时清空缓存。
-    pub(super) fn clear(&self) {
-        if let Ok(mut guard) = self.cached.lock() {
-            *guard = None;
-        }
-        if let Ok(mut key) = self.last_account_key.lock() {
-            *key = None;
-        }
-    }
-
-    fn update_account(&self, account: Option<&InitAccount>) -> bool {
+    /// 记录最新探测或会话握手返回的账号标识；检测到账号切换时返回 `true`。
+    pub(super) fn record_account(&self, account: Option<&InitAccount>) -> bool {
         let Some(next_key) = account.and_then(InitAccount::identity_key) else {
             return false;
         };
@@ -126,6 +52,19 @@ impl ClaudeInitCache {
         let switched = guard.as_deref().is_some_and(|prev| prev != next_key);
         *guard = Some(next_key);
         switched
+    }
+
+    /// 在真实会话 `spawn_and_init` 成功握手后核对是否切换了账号。
+    pub(super) fn record_session_init(&self, init: &Value) -> bool {
+        let account = extract_init_account(init);
+        self.record_account(account.as_ref())
+    }
+
+    /// 明确登出时清空账号记录。
+    pub(super) fn clear(&self) {
+        if let Ok(mut key) = self.last_account_key.lock() {
+            *key = None;
+        }
     }
 }
 
@@ -161,12 +100,11 @@ async fn send_probe_request(
     channel: &NdjsonChannel,
     rx: &mut mpsc::Receiver<Value>,
     request: Value,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<Value, ProviderError> {
     let req_id = Uuid::new_v4().to_string();
     let frame = build_control_request(&req_id, request);
     channel.send(&frame).await?;
-    let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let msg = tokio::time::timeout_at(deadline, rx.recv())
             .await
@@ -193,27 +131,57 @@ async fn send_probe_request(
     }
 }
 
-/// 启动一次性轻量 `stream-json` 子进程执行 `initialize` 与可选 `get_usage(skipBehaviors=true)`。
+/// 探针子进程取消护栏：外层取消丢弃 Future 时仍触发后台回收，不泄漏临时 CLI 进程。
+struct ProbeGuard(Option<NdjsonChannel>);
+
+impl ProbeGuard {
+    async fn shutdown(mut self) {
+        if let Some(ch) = self.0.take() {
+            ch.shutdown().await;
+        }
+    }
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if let Some(ch) = self.0.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move { ch.shutdown().await });
+            } else {
+                ch.abort_sync();
+            }
+        }
+    }
+}
+
+/// 启动一次性轻量 `stream-json` 子进程，在单一总 `timeout` 内执行 `initialize` 与可选 `get_usage(skipBehaviors=true)`。
 pub(super) async fn run_lightweight_probe(
     bin: &Path,
     timeout: Duration,
 ) -> Result<ProbeSnapshot, ProviderError> {
     let args = build_probe_args(has_managed_mcp_config());
     let env = build_probe_env();
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+    // 统一在系统临时目录启动探针，避免误加载宿主当前目录的 `.claude/` 项目配置。
+    let cwd = std::env::temp_dir();
+    let total_deadline = tokio::time::Instant::now() + timeout;
     let (channel, mut rx) = NdjsonChannel::spawn(bin, &args, &cwd, &env)?;
+    let guard = ProbeGuard(Some(channel));
+    let Some(ch) = guard.0.as_ref() else {
+        return Err(ProviderError::Process("Claude 探针通道初始化失败".into()));
+    };
 
-    let init_res = send_probe_request(
-        &channel,
+    let init_deadline = total_deadline.min(tokio::time::Instant::now() + INIT_STEP_CAP);
+    let init = match send_probe_request(
+        ch,
         &mut rx,
         json!({ "subtype": "initialize" }),
-        timeout,
+        init_deadline,
     )
-    .await;
-    let init = match init_res {
+    .await
+    {
         Ok(resp) => resp,
         Err(err) => {
-            channel.shutdown().await;
+            guard.shutdown().await;
             return Err(err);
         }
     };
@@ -222,15 +190,21 @@ pub(super) async fn run_lightweight_probe(
     let models = parse_initialize_models(&init);
     let account = extract_init_account(&init);
 
-    // 单独短超时拉取官方限额，`skipBehaviors: true` 防止扫描数 GB 本地记录卡死；旧版 CLI 失败时静默降级。
-    let usage_res = send_probe_request(
-        &channel,
-        &mut rx,
-        json!({ "subtype": "get_usage", "skipBehaviors": true }),
-        USAGE_TIMEOUT.min(timeout),
-    )
-    .await;
-    channel.shutdown().await;
+    // 共享同一总 deadline，单独短超时拉取官方限额；`skipBehaviors: true` 防止扫描数 GB 本地记录卡死。
+    let remaining = total_deadline.saturating_duration_since(tokio::time::Instant::now());
+    let usage_res = if !remaining.is_zero() {
+        let usage_deadline = tokio::time::Instant::now() + remaining.min(USAGE_STEP_CAP);
+        send_probe_request(
+            ch,
+            &mut rx,
+            json!({ "subtype": "get_usage", "skipBehaviors": true }),
+            usage_deadline,
+        )
+        .await
+    } else {
+        Err(ProviderError::Process("Claude 探针剩余时间不足".into()))
+    };
+    guard.shutdown().await;
 
     let (usage_buckets, overage_name, usage_ok) = match usage_res {
         Ok(resp) => {
@@ -242,13 +216,11 @@ pub(super) async fn run_lightweight_probe(
     };
 
     Ok(ProbeSnapshot {
-        bin: bin.to_path_buf(),
         version,
         models,
         account,
         usage_buckets,
         overage_name,
         usage_ok,
-        checked_at: Instant::now(),
     })
 }

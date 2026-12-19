@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::claude::dynamic::unwrap_control_payload;
 use crate::json_util::str_field;
-use crate::quota::{normalize_epoch_ms, quota_bucket, used_to_remaining};
+use crate::quota::{normalize_epoch_ms, quota_bucket, slugify, used_to_remaining};
 
 const FIVE_HOUR_MINS: u64 = 300;
 const WEEK_MINS: u64 = 10_080;
@@ -24,24 +24,6 @@ fn parse_reset_timestamp(val: Option<&Value>) -> Option<i64> {
         }
     }
     None
-}
-
-fn slugify(name: &str) -> String {
-    let mut out = String::new();
-    let mut prev_underscore = false;
-    for ch in name.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_underscore = false;
-        } else if !prev_underscore && !out.is_empty() {
-            out.push('_');
-            prev_underscore = true;
-        }
-    }
-    while out.ends_with('_') {
-        out.pop();
-    }
-    out
 }
 
 fn percent_from_ratio(used: f64, limit: f64) -> Option<f64> {

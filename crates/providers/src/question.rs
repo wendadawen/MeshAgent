@@ -191,11 +191,15 @@ pub(crate) fn decode_answers_by_key(keys: &[String], raw_answer: &str) -> Vec<(S
     }
     let mut out = Vec::with_capacity(keys.len());
     for (i, key) in keys.iter().enumerate() {
-        let ans = numbered
-            .iter()
-            .find(|(num, _)| *num == i + 1)
-            .map(|(_, text)| text.clone())
-            .unwrap_or_else(|| trimmed.to_owned());
+        let ans = if numbered.is_empty() {
+            trimmed.to_owned()
+        } else {
+            numbered
+                .iter()
+                .find(|(num, _)| *num == i + 1)
+                .map(|(_, text)| text.clone())
+                .unwrap_or_default()
+        };
         out.push((key.clone(), ans));
     }
     out

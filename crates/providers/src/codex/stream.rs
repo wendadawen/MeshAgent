@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use mesh_protocol::StreamChannel;
 use serde_json::Value;
 
+use super::error_map::ClassifiedCodexError;
 use super::map::{TextCompletion, map_agent_message_completed};
 use super::output_buf::CommandOutputBuffer;
 use crate::traits::DriverEvent;
@@ -55,11 +56,28 @@ pub(crate) struct CodexTurnStream {
     started_tools: HashSet<String>,
     command_outputs: CommandOutputBuffer,
     reset_emitted: bool,
+    last_error: Option<ClassifiedCodexError>,
 }
 
 impl CodexTurnStream {
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// 记录本轮非重试 `error` 通知的结构化归类（保留已触发的 `reset_thread` 标记，供 `turn/completed` 闭环）。
+    pub(crate) fn record_error(&mut self, mut err: ClassifiedCodexError) {
+        if self
+            .last_error
+            .as_ref()
+            .is_some_and(|prev| prev.reset_thread)
+        {
+            err.reset_thread = true;
+        }
+        self.last_error = Some(err);
+    }
+
+    pub(crate) fn take_last_error(&mut self) -> Option<ClassifiedCodexError> {
+        self.last_error.take()
     }
 
     fn closed_ids(&mut self, channel: StreamChannel) -> &mut HashSet<String> {

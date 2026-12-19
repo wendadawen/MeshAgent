@@ -179,18 +179,112 @@ async fn invalid_encrypted_content_resets_thread_once_and_detaches_conn() {
             ..
         }
     ));
+    assert!(matches!(
+        recv_event(&mut events).await,
+        DriverEvent::ProcessStateChanged { alive: false }
+    ));
     assert!(session.state().external_id.lock().await.is_none());
     assert!(session.state().conn.get().await.is_none());
     assert!(events.try_recv().is_err());
 }
 
+#[tokio::test]
+async fn error_reset_flag_persists_into_generic_turn_completed_and_redacts_secrets() {
+    let (mut state, mut events) = CodexState::for_test();
+    state.mcp_servers.push(mesh_protocol::ExternalMcpServer {
+        name: "secret-mcp".into(),
+        command: "npx".into(),
+        args: Vec::new(),
+        env: vec![("API_TOKEN".into(), "super-secret-xyz".into())],
+    });
+    let state = Arc::new(state);
+    let (client_io, server_io) = tokio::io::duplex(8192);
+    let (cr, cw) = tokio::io::split(client_io);
+    let (ch, raw_rx) = NdjsonChannel::from_streams(cw, cr);
+    let (rpc, inbound_rx) = JsonRpcClient::new(ch, raw_rx);
+    let rpc = Arc::new(rpc);
+    state
+        .conn
+        .set(Arc::new(LiveCodex {
+            rpc: Arc::clone(&rpc),
+            thread_id: "thr-1".into(),
+        }))
+        .await;
+    *state.external_id.lock().await = Some("thr-1".into());
+    tokio::spawn(pump_inbound(
+        Arc::clone(&state),
+        Arc::clone(&rpc),
+        inbound_rx,
+    ));
+    let session = CodexSession::from_state_for_test(state);
+    let mut peer = BufReader::new(server_io);
+    session.begin_turn_for_test("turn-bad2").await;
+
+    // 1. 先收到带坏历史标记与密钥回显的 error 通知。
+    send_frame(
+        &mut peer,
+        json!({
+            "method": "error",
+            "params": {
+                "threadId": "thr-1",
+                "turnId": "turn-bad2",
+                "willRetry": false,
+                "error": { "message": "invalid_encrypted_content token=super-secret-xyz" }
+            }
+        }),
+    )
+    .await;
+    // 2. 随后 turn/completed 仅返回泛化错误，仍须沿用 reset_thread 拆链并脱敏。
+    send_frame(
+        &mut peer,
+        json!({
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thr-1",
+                "turn": {
+                    "id": "turn-bad2",
+                    "status": "failed",
+                    "error": { "message": "generic failed super-secret-xyz" }
+                }
+            }
+        }),
+    )
+    .await;
+
+    match recv_event(&mut events).await {
+        DriverEvent::SessionReset { reason } => {
+            assert!(!reason.contains("super-secret-xyz"));
+            assert!(reason.contains("***"));
+        }
+        other => panic!("期望脱敏后的 SessionReset，实际 {other:?}"),
+    }
+    match recv_event(&mut events).await {
+        DriverEvent::TurnFinished {
+            ok: false,
+            error: Some(err),
+            ..
+        } => {
+            assert!(!err.detail.contains("super-secret-xyz"));
+            assert!(err.detail.contains("***"));
+        }
+        other => panic!("期望脱敏后的 TurnFinished，实际 {other:?}"),
+    }
+    assert!(matches!(
+        recv_event(&mut events).await,
+        DriverEvent::ProcessStateChanged { alive: false }
+    ));
+    assert!(session.state().conn.get().await.is_none());
+}
+
 #[test]
 fn elicitation_never_returns_decline_and_permissions_maps_correctly() {
     let url_req = json!({ "mode": "url", "serverName": "browser", "url": "https://example.com" });
-    let (parsed, can_accept) = parse_mcp_elicitation_request(&url_req);
-    assert!(!can_accept);
+    let (parsed, accept_reply) = parse_mcp_elicitation_request(&url_req);
+    assert!(accept_reply.is_none());
     assert_eq!(parsed.tool_name, "mcp");
-    let kind = CodexApprovalKind::McpElicitation { payload: url_req };
+    let kind = CodexApprovalKind::McpElicitation {
+        accept_reply: json!({ "action": "cancel" }),
+    };
     assert_eq!(
         reply_for_decision(&kind, ApprovalDecision::Allow),
         json!({ "action": "cancel" })
@@ -210,7 +304,7 @@ fn elicitation_never_returns_decline_and_permissions_maps_correctly() {
             "required": ["token"]
         }
     });
-    assert!(!parse_mcp_elicitation_request(&required_missing).1);
+    assert!(parse_mcp_elicitation_request(&required_missing).1.is_none());
 
     let confirm_req = json!({
         "mode": "form",
@@ -223,12 +317,10 @@ fn elicitation_never_returns_decline_and_permissions_maps_correctly() {
             "required": ["choice"]
         }
     });
-    let (parsed_confirm, can_accept_confirm) = parse_mcp_elicitation_request(&confirm_req);
-    assert!(can_accept_confirm);
+    let (parsed_confirm, accept_reply) = parse_mcp_elicitation_request(&confirm_req);
+    let accept_reply = accept_reply.expect("应可构造 accept 回包");
     assert!(parsed_confirm.summary.starts_with("GitHub:"));
-    let confirm_kind = CodexApprovalKind::McpElicitation {
-        payload: confirm_req,
-    };
+    let confirm_kind = CodexApprovalKind::McpElicitation { accept_reply };
     assert_eq!(
         reply_for_decision(&confirm_kind, ApprovalDecision::Allow),
         json!({ "action": "accept", "content": { "choice": "once" } })

@@ -1,4 +1,4 @@
-//! 参数化 ACP 模型选择。先选择模型族，再按回执中的可用值逐项设置；不能以 RPC 成功代替档位确认。
+//! 参数化 ACP 模型选择（标准 `configOptions`）：先选择模型，再按回执中的可用推理档位确认生效。
 use super::conn::{DesiredModel, LiveConn};
 use crate::traits::ProviderError;
 use serde_json::{Value, json};
@@ -7,10 +7,7 @@ use std::time::Duration;
 pub(super) fn available(session: &Value) -> bool {
     option_by(session, &["model"], &["model"]).is_some_and(|m| {
         m["options"].as_array().is_some_and(|items| {
-            !items.is_empty()
-                && items
-                    .iter()
-                    .all(|o| o["value"].as_str().is_some_and(|s| !s.contains('[')))
+            !items.is_empty() && items.iter().all(|o| o["value"].as_str().is_some())
         })
     })
 }
@@ -44,7 +41,9 @@ async fn set(live: &LiveConn, key: &str, value: &str) -> Result<Value, ProviderE
         .call(
             "session/set_config_option",
             json!({
-                "sessionId":live.session_id,"configId":key,"value":value,
+                "sessionId": live.session_id,
+                "configId": key,
+                "value": value,
             }),
             Some(Duration::from_secs(15)),
         )
@@ -53,7 +52,6 @@ async fn set(live: &LiveConn, key: &str, value: &str) -> Result<Value, ProviderE
     Ok(reply)
 }
 
-/// 有些 CLI 用 thinking 代表布尔开关，有些只提供 reasoning_effort 或 category=thought_level；不要为不存在的开关构造新值。
 fn selection_by<'a>(
     reply: &'a Value,
     names: &[&str],
@@ -88,65 +86,31 @@ fn selection_by<'a>(
     Ok(Some((key, selected)))
 }
 
-#[cfg(test)]
-fn selection<'a>(
-    reply: &'a Value,
-    names: &[&str],
-    value: &str,
-    optional: bool,
-) -> Result<Option<(&'a str, &'a str)>, ProviderError> {
-    selection_by(reply, names, &[], value, optional)
-}
-
 pub(super) async fn apply(
     live: &LiveConn,
     model: &str,
     desired: &DesiredModel,
 ) -> Result<(), ProviderError> {
     let mut reply = set(live, "model", model).await?;
-    let mut expected = Vec::new();
-    for (names, categories, value, optional) in [
-        (
-            &["context"][..],
-            &[][..],
-            desired.context_tier.as_deref(),
-            false,
-        ),
-        (
-            &["reasoning_effort", "effort", "reasoning", "thought_level"][..],
-            &["thought_level"][..],
-            desired.effort.as_deref(),
+    let mut expected = None;
+    if let Some(value) = desired.effort.as_deref().filter(|v| !v.is_empty())
+        && let Some((key, choice)) = selection_by(
+            &reply,
+            &["reasoning_effort", "effort", "reasoning", "thought_level"],
+            &["thought_level"],
+            value,
             // 兼容旧版 agy 等未暴露 thought_level 配置项的服务端。
             true,
-        ),
-        (
-            &["thinking"][..],
-            &[][..],
-            Some(if desired.thinking { "true" } else { "false" }),
-            !desired.thinking,
-        ),
-        (
-            &["fast"][..],
-            &[][..],
-            Some(if desired.fast { "true" } else { "false" }),
-            !desired.fast,
-        ),
-    ] {
-        let Some(value) = value.filter(|v| !v.is_empty()) else {
-            continue;
-        };
-        let Some((key, choice)) = selection_by(&reply, names, categories, value, optional)? else {
-            continue;
-        };
+        )?
+    {
         let pair = (key.to_owned(), choice.to_owned());
         if confirmed(&reply, key, choice).is_err() {
             reply = set(live, key, choice).await?;
         }
-        expected.push(pair);
+        expected = Some(pair);
     }
-    // 选项可能互相影响，最终回执必须仍满足所有先前的选择。
     confirmed(&reply, "model", model)?;
-    for (id, value) in expected {
+    if let Some((id, value)) = expected {
         confirmed(&reply, &id, &value)?;
     }
     Ok(())
@@ -155,32 +119,32 @@ pub(super) async fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn response(model: &str) -> Value {
-        json!({ "configOptions":[
-            {"id":"model","options":[{"value":model}],"currentValue":model},
-            {"id":"reasoning_effort","currentValue":"high","options":[{"value":"low"},{"value":"high"}]},
-            {"id":"fast","currentValue":"true","options":[{"value":"true"},{"value":"false"}]}
+        json!({ "configOptions": [
+            { "id": "model", "options": [{ "value": model }], "currentValue": model },
+            { "id": "thought_level", "category": "thought_level", "currentValue": "high", "options": [{ "value": "low" }, { "value": "high" }] }
         ]})
     }
+
     #[test]
-    fn parameters_are_not_preselected_variants() {
-        assert!(!available(&response(
-            "gemini-4-neon[reasoning_effort=high,fast=true]"
-        )));
+    fn validates_config_options_and_thought_level() {
         assert!(!available(&json!({})));
         let reply = response("gemini-4-neon");
         assert!(available(&reply));
         assert_eq!(
-            selection(&reply, &["reasoning_effort"], "low", false).ok(),
-            Some(Some(("reasoning_effort", "low")))
+            selection_by(
+                &reply,
+                &["reasoning_effort"],
+                &["thought_level"],
+                "low",
+                true
+            )
+            .ok(),
+            Some(Some(("thought_level", "low")))
         );
-        assert!(confirmed(&reply, "reasoning_effort", "low").is_err());
-        assert!(confirmed(&reply, "fast", "false").is_err());
-        assert!(selection(&reply, &["reasoning_effort"], "medium", false).is_err());
-        assert!(selection(&reply, &["thinking"], "true", false).is_err());
-        assert_eq!(
-            selection(&reply, &["thinking"], "false", true).ok(),
-            Some(None)
-        );
+        assert!(confirmed(&reply, "thought_level", "low").is_err());
+        assert!(confirmed(&reply, "thought_level", "high").is_ok());
+        assert!(selection_by(&reply, &["thought_level"], &[], "medium", false).is_err());
     }
 }

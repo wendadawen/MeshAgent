@@ -18,9 +18,10 @@ use crate::codex::launch::build_codex_launch;
 use crate::codex::map::{
     approval_policy, build_thread_params, parse_approval_request, parse_user_question,
 };
+use crate::codex::quota::CodexQuotaCache;
 use crate::codex::stream::CodexTurnStream;
 use crate::codex::usage::CodexUsageTracker;
-use crate::process::utf8_path;
+use crate::process::{redact_mcp_secrets, utf8_path};
 use crate::session_kit::{
     ConnClosed, ConnSlot, LiveProcess, PendingMap, TurnFlags, emit_turn_finished, on_conn_closed,
     publish_external_id,
@@ -83,6 +84,7 @@ pub(super) struct CodexState {
     pub start_gate: Mutex<Option<super::routing::EarlyNotifications>>,
     pub usage_tracker: Mutex<CodexUsageTracker>,
     pub turn_stream: Mutex<CodexTurnStream>,
+    pub quota_cache: Arc<CodexQuotaCache>,
     pub flags: TurnFlags,
     /// 是否正在执行显式手动压缩（`/compact`），用于捕获无 `turn.id` 回执的首条压缩事件。
     pub compacting: AtomicBool,
@@ -148,6 +150,7 @@ impl CodexState {
         self.usage_tracker.lock().await.reset_thread();
 
         if let Some(reason) = reset_reason {
+            let reason = redact_mcp_secrets(&reason, &self.mcp_servers);
             let _ = self.events.send(DriverEvent::SessionReset { reason });
         }
         publish_external_id(&self.external_id, &self.events, thread_id).await;
@@ -198,28 +201,28 @@ impl CodexState {
         }
     }
 
-    /// 清理失效的 `thread_id` 并按需发出一次 `SessionReset`（防 `error` 与 `turn/completed` 重复触发）。
+    /// 清理失效的 `thread_id` 并按需发出一次脱敏后的 `SessionReset`（防 `error` 与 `turn/completed` 重复触发）。
     pub(super) async fn clear_thread_and_emit_reset(&self, reason: String) {
         *self.external_id.lock().await = None;
         if self.turn_stream.lock().await.claim_reset_emitted() {
+            let reason = redact_mcp_secrets(&reason, &self.mcp_servers);
             let _ = self.events.send(DriverEvent::SessionReset { reason });
         }
     }
 
-    /// 卸载指向已失效/已损坏线程的活跃连接句柄，确保下一轮自动新建健康线程。
+    /// 卸载指向已失效/已损坏线程的活跃连接句柄，回收进程并统一广播 `alive: false`。
     pub(super) async fn detach_stale_conn(&self, rpc: &Arc<JsonRpcClient>) {
-        if self.conn.clear_if(|cur| Arc::ptr_eq(&cur.rpc, rpc)).await {
-            rpc.shutdown().await;
-        }
+        self.conn
+            .detach_if_and_shutdown(|cur| Arc::ptr_eq(&cur.rpc, rpc), &self.events, &self.flags)
+            .await;
     }
 }
 
-/// 收到 `thread/closed` 通知时优雅清理线程状态、收口在途轮次并通知会话层重置。
+/// 收到 `thread/closed` 通知时优雅清理线程状态、收口在途轮次、回收进程并通知会话层重置。
 pub(super) async fn handle_thread_closed(state: &CodexState, rpc: &Arc<JsonRpcClient>) {
-    let detached = state.conn.clear_if(|cur| Arc::ptr_eq(&cur.rpc, rpc)).await;
-    if !detached {
+    let Some(live) = state.conn.take_if(|cur| Arc::ptr_eq(&cur.rpc, rpc)).await else {
         return;
-    }
+    };
     let reason = "Codex 线程已被服务端关闭，已重置以便下轮重建".to_string();
     *state.external_id.lock().await = None;
     let emit_reset = state.turn_stream.lock().await.claim_reset_emitted();
@@ -238,7 +241,7 @@ pub(super) async fn handle_thread_closed(state: &CodexState, rpc: &Arc<JsonRpcCl
         let pending = state.take_pending().await;
         CodexState::reply_cancelled(pending).await;
     }
-    rpc.shutdown().await;
+    ConnSlot::shutdown_detached(live, &state.events, &state.flags).await;
 }
 
 async fn open_or_resume_thread(
@@ -367,15 +370,13 @@ pub(super) async fn handle_server_request(
         return;
     }
     if method == "mcpServer/elicitation/request" {
-        let (parsed, can_accept) = parse_mcp_elicitation_request(params);
-        if !can_accept {
+        let (parsed, accept_reply) = parse_mcp_elicitation_request(params);
+        let Some(accept_reply) = accept_reply else {
             warn!("Codex MCP Elicitation 无法自动交互，返回 cancel");
             let _ = rpc.reply_ok(rpc_id, mcp_elicitation_cancel_reply()).await;
             return;
-        }
-        let kind = CodexApprovalKind::McpElicitation {
-            payload: params.clone(),
         };
+        let kind = CodexApprovalKind::McpElicitation { accept_reply };
         dispatch_approval(state, rpc, rpc_id, parsed, kind, active).await;
         return;
     }

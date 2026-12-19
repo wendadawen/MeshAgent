@@ -12,13 +12,14 @@ use crate::claude::find_claude_bin;
 use crate::claude::probe::{ClaudeInitCache, run_lightweight_probe};
 use crate::process::run_short;
 use crate::quota::{
-    logged_out_quota, normalize_epoch_ms, now_epoch_ms, quota_bucket, transient_quota_failure,
-    used_to_remaining,
+    logged_out_quota, normalize_epoch_ms, now_epoch_ms, quota_bucket, slugify,
+    transient_quota_failure, used_to_remaining,
 };
 use crate::traits::ProviderQuotaSnapshot;
 
-const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
-const USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 严格小于 `ProviderRegistry::QUOTA_PROBE_TIMEOUT`（12s）：状态检查 3s + 轻量探针余量共 <= 10s。
+const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
+const QUOTA_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 归属于 `ClaudeDriver` 实例的流式限额缓存（零全局静态态，多实例与单测完全隔离）。
 #[derive(Default)]
@@ -28,12 +29,10 @@ pub(super) struct ClaudeQuotaCache {
 }
 
 impl ClaudeQuotaCache {
-    /// 记录 `get_usage` 探测到的模型超额桶展示名，供流式 `seven_day_overage_included` 对齐同一行。
+    /// 记录或清空 `get_usage` 探测到的模型超额桶展示名，供流式 `seven_day_overage_included` 对齐同一行。
     pub(super) fn set_overage_name(&self, name: Option<String>) {
-        if let Some(name) = name.filter(|s| !s.trim().is_empty())
-            && let Ok(mut guard) = self.overage_name.lock()
-        {
-            *guard = Some(name);
+        if let Ok(mut guard) = self.overage_name.lock() {
+            *guard = name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         }
     }
 
@@ -96,6 +95,7 @@ pub(super) async fn probe_claude_quota(
     let Ok(bin) = find_claude_bin() else {
         return logged_out_quota();
     };
+    let deadline = tokio::time::Instant::now() + QUOTA_TOTAL_TIMEOUT;
     let auth_probe = run_short(&bin, &["auth", "status", "--json"], STATUS_TIMEOUT).await;
     let mut snapshot = apply_auth_probe(
         cache,
@@ -112,21 +112,14 @@ pub(super) async fn probe_claude_quota(
     if !snapshot.logged_in {
         return snapshot;
     }
-    // 优先复用近期 `initialize + get_usage` 探针缓存；缺失或旧版无响应时平滑回退到被动流缓存。
-    let cached = init_cache.get(&bin, true);
-    let probe_snap = match cached {
-        Some(snap) => Some(snap),
-        None => match run_lightweight_probe(&bin, USAGE_PROBE_TIMEOUT).await {
-            Ok(snap) => {
-                if init_cache.store(snap.clone()) {
-                    cache.clear();
-                }
-                Some(snap)
-            }
-            Err(_) => None,
-        },
-    };
-    if let Some(snap) = probe_snap {
+    // 仅从本次新鲜探针写入额度桶（不回灌陈旧缓存覆盖实时流数据）；失败或超时平滑回退既有流缓存。
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if !remaining.is_zero()
+        && let Ok(snap) = run_lightweight_probe(&bin, remaining).await
+    {
+        if init_cache.record_account(snap.account.as_ref()) {
+            cache.clear();
+        }
         if snap.usage_ok {
             cache.set_overage_name(snap.overage_name);
             cache.record_buckets(snap.usage_buckets);
@@ -232,20 +225,14 @@ pub(super) fn parse_claude_rate_limits_with_overage(
         if raw_type == "seven_day_overage_included"
             && let Some(name) = overage_name.map(str::trim).filter(|s| !s.is_empty())
         {
-            let slug: String = name
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() {
-                        c.to_ascii_lowercase()
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            let id = format!("seven_day_{}", slug.trim_matches('_'));
-            if let Some(bucket) =
-                parse_window(&id, slug.trim_matches('_'), Some(10_080), name, info)
-            {
+            let slug = slugify(name);
+            let id = if slug.is_empty() {
+                "seven_day_scoped".to_owned()
+            } else {
+                format!("seven_day_{slug}")
+            };
+            let scope = if slug.is_empty() { "scoped" } else { &slug };
+            if let Some(bucket) = parse_window(&id, scope, Some(10_080), name, info) {
                 buckets.push(bucket);
             }
             return buckets;
@@ -389,5 +376,55 @@ mod tests {
         assert!(!logged_out.transient_failure);
         assert!(logged_out.buckets.is_empty());
         assert!(cache.snapshot(true).is_empty());
+    }
+
+    #[test]
+    fn overage_slug_deduplicates_with_get_usage_and_clears_on_none() {
+        let future_sec = chrono::Utc::now().timestamp() + 3600;
+        let cache = ClaudeQuotaCache::default();
+        cache.set_overage_name(Some("Sonnet 4.5 (Beta)".into()));
+        let (usage_buckets, overage) = crate::claude::usage::parse_get_usage_response(&json!({
+            "subtype": "success",
+            "response": {
+                "rate_limits": {
+                    "model_scoped": [
+                        { "display_name": "Sonnet 4.5 (Beta)", "utilization": 20.0, "resets_at": future_sec }
+                    ]
+                }
+            }
+        }));
+        assert_eq!(overage.as_deref(), Some("Sonnet 4.5 (Beta)"));
+        cache.record_buckets(usage_buckets);
+        cache.record_msg(&json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "rateLimitType": "seven_day_overage_included",
+                "utilization": 0.4,
+                "resetsAt": future_sec
+            }
+        }));
+        let buckets = cache.snapshot(true);
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].id.as_deref(), Some("seven_day_sonnet_4_5_beta"));
+        assert_eq!(buckets[0].remaining_percent, Some(60));
+
+        // 传入 None 必须清空旧 overage_name。
+        cache.set_overage_name(None);
+        let after_clear = parse_claude_rate_limits_with_overage(
+            &json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": { "rateLimitType": "seven_day_overage_included", "utilization": 0.5 }
+            }),
+            cache
+                .overage_name
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .as_deref(),
+        );
+        assert_eq!(
+            after_clear[0].id.as_deref(),
+            Some("seven_day_overage_included")
+        );
     }
 }

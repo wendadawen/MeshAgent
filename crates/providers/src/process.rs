@@ -34,6 +34,7 @@ const STRIPPED_ENV_KEYS: &[&str] = &[
 /// 禁止受管 CLI 子进程在后台静默自更新或发出非必要遥测流量（避免拖慢首字）。
 const QUIET_CLI_ENV: &[(&str, &str)] = &[
     ("DISABLE_AUTOUPDATER", "1"),
+    ("AGY_CLI_DISABLE_AUTO_UPDATE", "true"),
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
     ("DO_NOT_TRACK", "1"),
 ];
@@ -99,7 +100,7 @@ pub(crate) fn configure_command(cmd: &mut Command, extra_env: &[(String, String)
     }
 }
 
-/// 探测 CLI 版本号（四家厂商共用）。
+/// 探测 CLI 版本号（各 CLI 驱动共用）。
 pub(crate) async fn probe_cli_version(bin: &Path, time_limit: Duration) -> Option<String> {
     match run_short(bin, &["--version"], time_limit).await {
         Ok(out) if out.success => first_non_empty_line(&out.stdout, 120)
@@ -108,31 +109,62 @@ pub(crate) async fn probe_cli_version(bin: &Path, time_limit: Duration) -> Optio
     }
 }
 
-/// 执行带超时的短命令（如 `--version` / `models` 探测），独立进程组隔离且整体受超时约束。
+/// 短命令子进程取消回收护栏：外层超时或 Future 被提前 `drop` 时仍回收整棵子进程树。
+struct ShortChildGuard {
+    child: Option<Child>,
+    children: Option<mesh_execution::Children>,
+}
+
+impl ShortChildGuard {
+    fn new(child: Child) -> Self {
+        Self {
+            child: Some(child),
+            children: None,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.child = None;
+        self.children = None;
+    }
+
+    async fn terminate(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let children = self.children.take();
+            mesh_execution::terminate_with_turn(&mut child, children.as_ref()).await;
+        }
+    }
+}
+
+impl Drop for ShortChildGuard {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let children = self.children.take();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                mesh_execution::terminate_with_turn(&mut child, children.as_ref()).await;
+            });
+        } else {
+            if let Some(pid) = child.id().filter(|p| *p > 1 && *p <= i32::MAX as u32) {
+                mesh_execution::kill_process_group_now(pid);
+            }
+            let _ = child.start_kill();
+        }
+    }
+}
+
+/// 执行带超时的短命令（如 `--version` / `models` / `auth status`），独立进程组隔离，
+/// 内联 `try_join!` 读流并在超时或外层取消时完整回收整棵子进程树。
 pub(crate) async fn run_short(
     bin: &Path,
     args: &[&str],
     time_limit: Duration,
 ) -> Result<CommandOutput, ProviderError> {
-    run_short_with_stdin(bin, args, None, time_limit).await
-}
-
-/// 执行带超时与可选有界 stdin 投喂的短命令（独立进程组、`kill_on_drop`、`CAPTURE_LIMIT` 上限）。
-pub(crate) async fn run_short_with_stdin(
-    bin: &Path,
-    args: &[&str],
-    stdin_payload: Option<&[u8]>,
-    time_limit: Duration,
-) -> Result<CommandOutput, ProviderError> {
-    use tokio::io::AsyncWriteExt;
-
     let mut cmd = mesh_execution::agent_command(bin, Path::new("."));
     cmd.args(args)
-        .stdin(if stdin_payload.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure_command(&mut cmd, &[]);
@@ -140,40 +172,33 @@ pub(crate) async fn run_short_with_stdin(
         .spawn()
         .map_err(|err| ProviderError::Process(format!("启动 {} 失败: {err}", bin.display())))?;
     let pid = child.id();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let mut guard = ShortChildGuard::new(child);
+
     let deadline = tokio::time::Instant::now() + time_limit;
-    let children = tokio::time::timeout_at(deadline, mesh_execution::Children::capture(pid))
+    guard.children = tokio::time::timeout_at(deadline, mesh_execution::Children::capture(pid))
         .await
         .ok()
         .flatten();
-    let mut out_task = tokio::spawn(read_optional(child.stdout.take(), CAPTURE_LIMIT));
-    let mut err_task = tokio::spawn(read_optional(child.stderr.take(), CAPTURE_LIMIT));
-    let input = child.stdin.take().zip(stdin_payload.map(<[u8]>::to_vec));
-    let mut write_task = tokio::spawn(async move {
-        if let Some((mut pipe, bytes)) = input {
-            pipe.write_all(&bytes).await?;
-            pipe.shutdown().await?;
-        }
-        Ok::<_, std::io::Error>(())
-    });
+
     let wait_all = async {
-        (&mut write_task).await??;
-        let status = child.wait().await?;
-        let out = (&mut out_task).await??;
-        let err = (&mut err_task).await??;
-        Ok::<_, std::io::Error>((status, out, err))
+        let Some(child_ref) = guard.child.as_mut() else {
+            return Err(std::io::Error::other("短命令子进程句柄丢失"));
+        };
+        tokio::try_join!(
+            child_ref.wait(),
+            read_optional(stdout_pipe, CAPTURE_LIMIT),
+            read_optional(stderr_pipe, CAPTURE_LIMIT),
+        )
     };
     let (status, stdout, stderr) = match tokio::time::timeout_at(deadline, wait_all).await {
-        Ok(Ok(triple)) => triple,
+        Ok(Ok(triple)) => {
+            guard.disarm();
+            triple
+        }
         failure => {
-            write_task.abort();
-            out_task.abort();
-            err_task.abort();
-            if child.id().is_some() {
-                mesh_execution::terminate_with_turn(&mut child, children.as_ref()).await;
-            } else if let Some(children) = children {
-                // 根进程已 wait 回收，不可再按裸 PID 盲杀进程组（防 PID 复用误杀），仅回收已验明的后代快照。
-                children.reap().await;
-            }
+            guard.terminate().await;
             let detail = match failure {
                 Ok(Err(err)) => format!("等待 {} 失败: {err}", bin.display()),
                 _ => format!("执行 {} 超时", bin.display()),
@@ -431,6 +456,10 @@ mod tests {
         assert!(
             envs.iter()
                 .any(|(k, v)| k == "DO_NOT_TRACK" && v.as_deref() == Some("1"))
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "AGY_CLI_DISABLE_AUTO_UPDATE" && v.as_deref() == Some("true"))
         );
         assert!(
             envs.iter()

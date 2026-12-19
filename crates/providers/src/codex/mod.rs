@@ -22,6 +22,7 @@ mod protocol_tests;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -29,6 +30,7 @@ use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind};
 use serde_json::json;
 use tokio::sync::mpsc;
 
+use crate::codex::quota::CodexQuotaCache;
 use crate::process::{find_binary, probe_cli_version};
 use crate::session_kit::unavailable_provider_info;
 use crate::stdio::jsonrpc::JsonRpcClient;
@@ -43,11 +45,13 @@ const CANDIDATES: &[&str] = &["codex"];
 
 /// Codex 厂商驱动。
 #[derive(Default)]
-pub struct CodexDriver;
+pub struct CodexDriver {
+    quota_cache: Arc<CodexQuotaCache>,
+}
 
 impl CodexDriver {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 }
 
@@ -62,7 +66,7 @@ impl SessionDriver for CodexDriver {
     }
 
     async fn probe_quota(&self) -> ProviderQuotaSnapshot {
-        quota::probe_codex_quota().await
+        quota::probe_codex_quota(&self.quota_cache).await
     }
 
     async fn open(
@@ -70,7 +74,7 @@ impl SessionDriver for CodexDriver {
         spec: SessionLaunchSpec,
     ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
         let bin = find_codex_bin()?;
-        let (handle, rx) = session::CodexSession::open(bin, spec)?;
+        let (handle, rx) = session::CodexSession::open(bin, spec, Arc::clone(&self.quota_cache))?;
         Ok((Box::new(handle), rx))
     }
 }

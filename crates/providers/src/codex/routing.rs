@@ -4,8 +4,9 @@ use std::sync::{Arc, atomic::Ordering};
 use super::error_map::{parse_error_notification, parse_turn_completed_classified};
 use super::map::map_notification;
 use super::tools::map_tool_completed_with_output;
+use crate::session_kit::redacted_error;
 use crate::traits::DriverEvent;
-use mesh_protocol::ErrorPayload;
+use mesh_protocol::ErrorCode;
 use serde_json::Value;
 use std::collections::VecDeque;
 
@@ -91,15 +92,29 @@ async fn deliver(
         state.usage_tracker.lock().await.observe_turn(&params);
     }
     if method == "turn/completed" {
-        let (ok, interrupted, classified) = parse_turn_completed_classified(&params);
+        let (ok, interrupted, completed_err) = parse_turn_completed_classified(&params);
+        let prior_err = state.turn_stream.lock().await.take_last_error();
         let cancelled = state.flags.is_cancelled() || interrupted;
-        let should_reset = !cancelled && classified.as_ref().is_some_and(|c| c.reset_thread);
+        let should_reset = !cancelled
+            && (completed_err.as_ref().is_some_and(|c| c.reset_thread)
+                || prior_err.as_ref().is_some_and(|c| c.reset_thread));
+        let classified = match (completed_err, prior_err) {
+            (Some(c), Some(p))
+                if c.code == ErrorCode::TurnFailed && p.code != ErrorCode::TurnFailed =>
+            {
+                Some(p)
+            }
+            (Some(c), Some(p)) if !c.reset_thread && p.reset_thread => Some(p),
+            (Some(c), _) => Some(c),
+            (None, Some(p)) if !ok => Some(p),
+            (None, _) => None,
+        };
         let reset_reason = should_reset
             .then(|| classified.as_ref().map(|c| c.detail.clone()))
             .flatten();
         let error = classified
             .filter(|_| !cancelled)
-            .map(|c| ErrorPayload::new(c.code, c.detail));
+            .map(|c| redacted_error(c.code, &c.detail, &state.mcp_servers));
         if let Some(reason) = reset_reason {
             state.clear_thread_and_emit_reset(reason).await;
         }
@@ -113,9 +128,12 @@ async fn deliver(
     }
     if method == "error"
         && let Some(classified) = parse_error_notification(&params)
-        && classified.reset_thread
     {
-        state.clear_thread_and_emit_reset(classified.detail).await;
+        let reset_detail = classified.reset_thread.then(|| classified.detail.clone());
+        state.turn_stream.lock().await.record_error(classified);
+        if let Some(detail) = reset_detail {
+            state.clear_thread_and_emit_reset(detail).await;
+        }
     }
     if matches!(method.as_str(), "item/started" | "item/completed")
         && params.pointer("/item/type").and_then(Value::as_str) == Some("contextCompaction")
@@ -271,9 +289,9 @@ pub(super) async fn route_notification(
     method: String,
     params: Value,
 ) {
-    // 账号级实时额度推送不绑定特定线程，直接刷新进程内缓存。
+    // 账号级实时额度推送不绑定特定线程，直接刷新所属驱动实例的额度缓存。
     if method == "account/rateLimits/updated" {
-        super::quota::observe_rate_limits_updated(&params);
+        state.quota_cache.observe_rate_limits_updated(&params);
         return;
     }
     let turn_gen = state.flags.current();
@@ -306,19 +324,11 @@ pub(super) async fn route_request(
     method: String,
     params: Value,
 ) {
-    if method == "mcpServer/elicitation/request"
-        && !super::elicitation::parse_mcp_elicitation_request(&params).1
-    {
-        tracing::warn!("Codex MCP Elicitation 无法自动交互，直接返回 cancel");
-        let _ = rpc
-            .reply_ok(id, super::elicitation::mcp_elicitation_cancel_reply())
-            .await;
-        return;
-    }
     let turn_gen = state.flags.current();
     if same_thread(state, rpc, &params).await {
         let mut gate = state.start_gate.lock().await;
         if turn_gen != state.flags.current() {
+            drop(gate);
             let _ = rpc.reply_error(id, -32602, "请求不属于当前会话轮次").await;
             return;
         }

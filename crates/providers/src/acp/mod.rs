@@ -36,10 +36,6 @@ pub(crate) use models::AcpModel;
 pub(crate) trait AcpAdapter: Send + Sync + 'static {
     /// 厂商标识。
     fn kind(&self) -> ProviderKind;
-    /// 是否优先使用标准 ACP `configOptions`（`session/set_config_option`）进行参数化模型选择。
-    fn parameterized_picker(&self) -> bool {
-        false
-    }
     /// 探测本机 CLI 可用状态、版本号与可选模型族列表，同时返回原始 ACP 模型清单供冷恢复回退缓存。
     async fn probe(&self) -> (ProviderInfo, Vec<AcpModel>);
     /// 探测本机官方额度快照（默认空快照，各 ACP 厂商按需覆盖）。
@@ -64,13 +60,9 @@ pub(crate) trait AcpAdapter: Send + Sync + 'static {
     fn supports_native_steer(&self, _init_result: &Value) -> bool {
         false
     }
-    /// 是否支持原生 `/compact` 斜杠压缩指令（如 `agy acp`）；不支持时明确返回不支持。
-    fn native_compact(&self) -> bool {
-        false
-    }
 }
 
-/// 非泛型通用 ACP `SessionDriver`，统一托管原始模型缓存，避免多厂商重复单态化整套引擎。
+/// 非泛型通用 ACP `SessionDriver`，统一托管原始模型缓存。
 pub(crate) struct AcpDriver {
     adapter: Arc<dyn AcpAdapter>,
     raw_models: Arc<Mutex<Vec<AcpModel>>>,
@@ -113,53 +105,3 @@ impl AcpDriver {
         Ok((Box::new(handle), rx))
     }
 }
-
-/// 为具体 ACP 厂商声明极薄对外驱动类型，避免在各厂商模块复制 `impl SessionDriver` 转发样板。
-macro_rules! define_acp_driver {
-    ($doc:literal, $name:ident, $adapter:expr) => {
-        #[doc = $doc]
-        pub struct $name(crate::acp::AcpDriver);
-
-        impl $name {
-            pub fn new() -> Self {
-                Self(crate::acp::AcpDriver::from_adapter($adapter))
-            }
-        }
-
-        impl Default for $name {
-            fn default() -> Self {
-                Self::new()
-            }
-        }
-
-        #[async_trait::async_trait]
-        impl crate::traits::SessionDriver for $name {
-            fn kind(&self) -> mesh_protocol::ProviderKind {
-                self.0.kind()
-            }
-
-            async fn probe(&self) -> mesh_protocol::ProviderInfo {
-                self.0.probe().await
-            }
-
-            async fn probe_quota(&self) -> crate::traits::ProviderQuotaSnapshot {
-                self.0.probe_quota().await
-            }
-
-            async fn open(
-                &self,
-                spec: crate::traits::SessionLaunchSpec,
-            ) -> Result<
-                (
-                    Box<dyn crate::traits::DriverSession>,
-                    tokio::sync::mpsc::UnboundedReceiver<crate::traits::DriverEvent>,
-                ),
-                crate::traits::ProviderError,
-            > {
-                self.0.open(spec).await
-            }
-        }
-    };
-}
-
-pub(crate) use define_acp_driver;

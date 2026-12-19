@@ -34,6 +34,7 @@ fn test_state(
         model_state: Mutex::new(ClaudeModelState {
             model: "sonnet".into(),
             applied_model: "sonnet".into(),
+            applied_fast: Some(false),
             ..Default::default()
         }),
         permission: Mutex::new(permission),

@@ -9,48 +9,25 @@ fn resolves_family_plus_effort_to_acp_model_id() {
             name: "Gemini 4 Neon (High)".into(),
         },
         AcpModel {
-            id: "grok-4.7".into(),
-            name: "Grok 4.7".into(),
+            id: "gemini-4-neon-medium".into(),
+            name: "Gemini 4 Neon (Medium)".into(),
         },
         AcpModel {
-            id: "grok-4.6[effort=high,fast=true]".into(),
-            name: "grok-4.6".into(),
+            id: "claude-opus-5-high".into(),
+            name: "Claude Opus 5 (High)".into(),
         },
     ];
     assert_eq!(
-        default_resolve_model("gemini-4-neon", Some("high"), false, false, None, &models)
-            .as_deref(),
+        default_resolve_model("gemini-4-neon", Some("high"), &models).as_deref(),
         Some("gemini-4-neon-high")
     );
     assert_eq!(
-        default_resolve_model("grok-4.7", Some("medium"), false, false, None, &models).as_deref(),
-        Some("grok-4.7")
+        default_resolve_model("gemini-4-neon", Some("low"), &models).as_deref(),
+        Some("gemini-4-neon-high")
     );
     assert_eq!(
-        default_resolve_model("grok-4.6", Some("medium"), false, false, None, &models).as_deref(),
-        Some("grok-4.6[effort=high,fast=true]")
-    );
-    let multi_ctx = vec![
-        AcpModel {
-            id: "grok-4.7[context=256k,reasoning_effort=high,fast=true]".into(),
-            name: "grok-4.7".into(),
-        },
-        AcpModel {
-            id: "grok-4.7[context=500k,reasoning_effort=high,fast=true]".into(),
-            name: "grok-4.7".into(),
-        },
-    ];
-    assert_eq!(
-        default_resolve_model(
-            "grok-4.7",
-            Some("high"),
-            true,
-            false,
-            Some("500k"),
-            &multi_ctx
-        )
-        .as_deref(),
-        Some("grok-4.7[context=500k,reasoning_effort=high,fast=true]")
+        default_resolve_model("claude-opus-5", Some("high"), &models).as_deref(),
+        Some("claude-opus-5-high")
     );
     // 禁止反向包含跨型号错路由：缺失 neon 变体不得静默落到不含 neon 的模型
     let carbon = vec![AcpModel {
@@ -58,65 +35,8 @@ fn resolves_family_plus_effort_to_acp_model_id() {
         name: "Gemini Pro Orchestrator".into(),
     }];
     assert_eq!(
-        default_resolve_model(
-            "gemini-pro-orchestrator-neon",
-            None,
-            false,
-            false,
-            None,
-            &carbon
-        ),
+        default_resolve_model("gemini-pro-orchestrator-neon", None, &carbon),
         None
-    );
-    let thinking_models = vec![
-        AcpModel {
-            id: "claude-opus-5-high".into(),
-            name: "Claude Opus 5 1M".into(),
-        },
-        AcpModel {
-            id: "claude-opus-5-thinking-high-fast".into(),
-            name: "Claude Opus 5 1M Thinking Fast".into(),
-        },
-        AcpModel {
-            id: "claude-4.6-opus-max-thinking".into(),
-            name: "Claude Opus 4.6 1M Max Thinking".into(),
-        },
-    ];
-    assert_eq!(
-        default_resolve_model(
-            "claude-opus-5",
-            Some("high"),
-            true,
-            true,
-            None,
-            &thinking_models
-        )
-        .as_deref(),
-        Some("claude-opus-5-thinking-high-fast")
-    );
-    assert_eq!(
-        default_resolve_model(
-            "claude-opus-5",
-            Some("high"),
-            false,
-            false,
-            None,
-            &thinking_models
-        )
-        .as_deref(),
-        Some("claude-opus-5-high")
-    );
-    assert_eq!(
-        default_resolve_model(
-            "claude-4.6-opus",
-            Some("max"),
-            false,
-            true,
-            None,
-            &thinking_models
-        )
-        .as_deref(),
-        Some("claude-4.6-opus-max-thinking")
     );
 }
 

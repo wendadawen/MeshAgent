@@ -227,7 +227,7 @@ pub(crate) fn build_claude_args_with_options(opts: &ClaudeLaunchArgs<'_>) -> Vec
         "--permission-prompt-tool=stdio".to_string(),
         "--permission-mode".to_string(),
         "default".to_string(),
-        // 显式关闭 Bash 沙箱，避免用户本机配置开启后与其余三家行为不一致，并按需合并 fastMode / alwaysThinkingEnabled。
+        // 显式关闭 Bash 沙箱，避免用户本机配置开启后与其余驱动行为不一致，并按需合并 fastMode / alwaysThinkingEnabled。
         "--settings".to_string(),
         build_launch_settings_json(opts.fast, opts.thinking),
     ];
@@ -285,12 +285,16 @@ pub(crate) fn build_claude_args(
 
 #[cfg(test)]
 pub(crate) fn result_error(detail: String) -> ErrorPayload {
-    result_error_with_code(detail, None)
+    result_error_with_code(&detail, None, &[])
 }
 
-pub(crate) fn result_error_with_code(detail: String, code: Option<ErrorCode>) -> ErrorPayload {
-    let code = code.unwrap_or_else(|| classify_error_code(&detail));
-    ErrorPayload::new(code, detail)
+pub(crate) fn result_error_with_code(
+    detail: &str,
+    code: Option<ErrorCode>,
+    mcp_servers: &[ExternalMcpServer],
+) -> ErrorPayload {
+    let code = code.unwrap_or_else(|| classify_error_code(detail));
+    crate::session_kit::redacted_error(code, detail, mcp_servers)
 }
 
 use std::sync::Arc;

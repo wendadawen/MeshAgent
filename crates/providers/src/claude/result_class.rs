@@ -29,7 +29,12 @@ pub(super) fn extract_user_facing_errors(msg: &Value) -> Option<String> {
 
 fn is_rate_limit_text(lower: &str) -> bool {
     [
-        "429",
+        "http 429",
+        "status 429",
+        "status: 429",
+        "error 429",
+        "(429)",
+        "code 429",
         "rate limit",
         "rate_limit",
         "too many requests",
@@ -196,5 +201,26 @@ pub(super) fn classify_result(msg: &Value) -> ResultClassification {
         interrupted: false,
         error_code: None,
         message: result_text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_429_number_is_not_misclassified_as_rate_limited() {
+        assert_eq!(
+            classify_error_code("panic at line 429 in main.rs"),
+            ErrorCode::TurnFailed
+        );
+        assert_eq!(
+            classify_error_code("HTTP 429: too many requests"),
+            ErrorCode::RateLimited
+        );
+        assert_eq!(
+            classify_error_code("API returned status 429"),
+            ErrorCode::RateLimited
+        );
     }
 }
