@@ -6,11 +6,13 @@ use std::sync::Arc;
 use mesh_protocol::BgTaskStatus;
 
 use super::store::{PersistedTask, SNAPSHOT_VERSION, SessionSnapshot};
-use super::task::{MAX_FINISHED_PER_SESSION, ManagedTask, SessionTasks};
+use super::task::{
+    MAX_FINISHED_PER_SESSION, MAX_PENDING_WAKE_PER_SESSION, ManagedTask, SessionTasks,
+};
 
 pub(super) enum Retention {
     Running(i64),
-    Pending,
+    Pending(i64),
     Finished(i64),
 }
 
@@ -23,7 +25,7 @@ pub(super) fn retention(
     if status == BgTaskStatus::Running {
         Retention::Running(started)
     } else if pending {
-        Retention::Pending
+        Retention::Pending(finished.unwrap_or(started))
     } else {
         Retention::Finished(finished.unwrap_or(started))
     }
@@ -31,6 +33,7 @@ pub(super) fn retention(
 
 /// 按 `(时间, 位置)` 裁剪超额记录并保持剩余项原有相对顺序。
 /// - 运行中任务默认全保留；指定 `max_running` 时按开始时刻保留最新项。
+/// - 未确认唤醒最多保留最近 `MAX_PENDING_WAKE_PER_SESSION` 项，防止回调异常时无限积压。
 /// - 已结束任务按完成时刻（缺省回退开始时刻）保留最近 `max_finished` 项。
 pub(super) fn retain_recent<T>(
     items: &mut Vec<T>,
@@ -39,21 +42,20 @@ pub(super) fn retain_recent<T>(
     mut key_of: impl FnMut(&T) -> Retention,
 ) {
     let mut running = Vec::new();
+    let mut pending = Vec::new();
     let mut finished = Vec::new();
     let mut keep = vec![false; items.len()];
-    let mut history_slots = max_finished;
     for (idx, item) in items.iter().enumerate() {
         match key_of(item) {
             Retention::Running(ts) => running.push((ts, idx)),
+            Retention::Pending(ts) => pending.push((ts, idx)),
             Retention::Finished(ts) => finished.push((ts, idx)),
-            // 未获确认的唤醒不是可丢弃的历史，即使积压超过常规历史配额也须保留。
-            Retention::Pending => {
-                keep[idx] = true;
-                history_slots = history_slots.saturating_sub(1);
-            }
         }
     }
+    let kept_pending = pending.len().min(MAX_PENDING_WAKE_PER_SESSION);
+    let history_slots = max_finished.saturating_sub(kept_pending);
     mark_recent(&mut keep, running, max_running);
+    mark_recent(&mut keep, pending, Some(MAX_PENDING_WAKE_PER_SESSION));
     mark_recent(&mut keep, finished, Some(history_slots));
     let mut mask = keep.into_iter();
     items.retain(|_| mask.next().unwrap_or(false));

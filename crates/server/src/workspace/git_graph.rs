@@ -46,12 +46,10 @@ pub(super) fn validate_ref_name(name: &str) -> Result<&str, WorkspaceError> {
 }
 
 pub(super) fn truncate_diff(raw: String) -> (String, bool) {
-    if raw.len() > MAX_DIFF_BYTES {
-        let mut end = MAX_DIFF_BYTES;
-        while end > 0 && !raw.is_char_boundary(end) {
-            end -= 1;
-        }
-        (raw[..end].to_owned(), true)
+    let (prefix, cut) =
+        crate::workspace::bg_tasks::guard::truncate_utf8_prefix(&raw, MAX_DIFF_BYTES);
+    if cut {
+        (prefix.to_owned(), true)
     } else {
         (raw, false)
     }

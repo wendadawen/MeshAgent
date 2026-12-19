@@ -56,6 +56,7 @@ impl AdaptiveFrameWindow {
         self.window
     }
 
+    #[cfg(test)]
     pub fn last_rtt_ms(&self) -> Option<u64> {
         self.last_rtt_ms
     }
@@ -105,12 +106,28 @@ impl AdaptiveFrameWindow {
         self.in_flight.push_back((frame_id, now));
     }
 
+    /// 累积确认：移除 `id <= frame_id` 的全部在途记录，避免单槽覆盖跳帧后旧 ID 残留触发 2s 假死。
     pub fn on_ack(&mut self, frame_id: u64, now: Instant) -> Option<u64> {
-        let pos = self.in_flight.iter().position(|(id, _)| *id == frame_id)?;
-        let (_, sent_at) = self.in_flight.remove(pos)?;
-        let rtt_ms = now.saturating_duration_since(sent_at).as_millis() as u64;
-        self.record_rtt_ms(rtt_ms);
-        Some(rtt_ms)
+        let mut acked_rtt = None;
+        while let Some(&(id, sent_at)) = self.in_flight.front() {
+            if id > frame_id {
+                break;
+            }
+            self.in_flight.pop_front();
+            if id == frame_id {
+                let rtt_ms = now.saturating_duration_since(sent_at).as_millis() as u64;
+                self.record_rtt_ms(rtt_ms);
+                acked_rtt = Some(rtt_ms);
+            }
+        }
+        acked_rtt
+    }
+
+    /// 当未送达帧在单槽缓冲区被更新帧覆盖时立即撤销其在途占位，避免 2s 超时误判弱网。
+    pub fn cancel_in_flight(&mut self, frame_id: u64) {
+        if let Some(pos) = self.in_flight.iter().position(|(id, _)| *id == frame_id) {
+            self.in_flight.remove(pos);
+        }
     }
 
     /// 直接喂入一次 RTT 采样（毫秒），便于根据真实往返时间扩窗或缩窗。
@@ -218,6 +235,15 @@ impl WebControlRegistry {
             .is_some_and(|s| s.holder == WebControlHolder::Human)
     }
 
+    /// 是否存在任意会话当前持有人机控制权锁（用于跨会话保护 `Browser.close` 等全局写操作）。
+    pub fn has_any_human_lock(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|s| s.holder == WebControlHolder::Human)
+    }
+
     pub fn remove(&self, session_id: &str) {
         self.inner
             .lock()
@@ -226,31 +252,60 @@ impl WebControlRegistry {
     }
 }
 
-/// 判定某条 CDP 方法是否属于会干扰用户操作页面的写指令。
-/// 只读观察能力（截图、DOM/Accessibility 快照、读取文本/控制台等）一律放行。
+/// 严格只读 CDP 方法白名单：人工接管期间仅放行明确无副作用的观察/订阅方法；
+/// `Runtime.evaluate` / `Runtime.callFunctionOn` / `Target.sendMessageToTarget` /
+/// Cookie/Storage 写操作及 `Browser.close` 等一律拒绝。
+pub fn is_cdp_readonly_method(method: &str) -> bool {
+    matches!(
+        method,
+        "Page.enable"
+            | "Page.captureScreenshot"
+            | "Page.getFrameTree"
+            | "Page.getNavigationHistory"
+            | "Page.getLayoutMetrics"
+            | "Page.getResourceTree"
+            | "Page.getResourceContent"
+            | "DOM.enable"
+            | "DOM.getDocument"
+            | "DOM.describeNode"
+            | "DOM.getOuterHTML"
+            | "DOM.getBoxModel"
+            | "DOM.getContentQuads"
+            | "DOM.querySelector"
+            | "DOM.querySelectorAll"
+            | "DOM.getAttributes"
+            | "DOM.resolveNode"
+            | "DOM.requestChildNodes"
+            | "Accessibility.enable"
+            | "Accessibility.getFullAXTree"
+            | "Accessibility.getPartialAXTree"
+            | "Accessibility.getRootAXNode"
+            | "Accessibility.getChildAXNodes"
+            | "Accessibility.queryAXTree"
+            | "Target.getTargets"
+            | "Target.getTargetInfo"
+            | "Target.attachToTarget"
+            | "Target.detachFromTarget"
+            | "Target.setDiscoverTargets"
+            | "Target.setAutoAttach"
+            | "Runtime.enable"
+            | "Runtime.getProperties"
+            | "Runtime.releaseObject"
+            | "Runtime.releaseObjectGroup"
+            | "Console.enable"
+            | "Log.enable"
+            | "Network.enable"
+            | "Network.getResponseBody"
+            | "Browser.getVersion"
+            | "CSS.enable"
+            | "CSS.getComputedStyleForNode"
+            | "CSS.getMatchedStylesForNode"
+    )
+}
+
+/// 判定某条 CDP 方法在人工接管期间是否必须被拦截（默认拒绝，仅放行只读白名单）。
 pub fn is_cdp_write_method(method: &str) -> bool {
-    method.starts_with("Input.")
-        || matches!(
-            method,
-            "Page.navigate"
-                | "Page.navigateToHistoryEntry"
-                | "Page.reload"
-                | "Page.stopLoading"
-                | "Page.close"
-                | "Page.setDocumentContent"
-                | "Page.handleJavaScriptDialog"
-                | "DOM.setFileInputFiles"
-                | "DOM.setNodeValue"
-                | "DOM.setAttributeValue"
-                | "DOM.setAttributesAsText"
-                | "DOM.removeNode"
-                | "DOM.removeAttribute"
-                | "Target.createTarget"
-                | "Target.closeTarget"
-                | "Emulation.setDeviceMetricsOverride"
-                | "Emulation.setTouchEmulationEnabled"
-                | "Browser.close"
-        )
+    !is_cdp_readonly_method(method)
 }
 
 /// 构造返回给被锁拦截的 MCP/CDP 代理客户端的结构化错误帧。
@@ -344,6 +399,17 @@ impl SessionTabQuota {
         self.tabs.remove(target_id);
     }
 
+    /// 会话归档时清理该会话在配额账本中的所有登记记录。
+    pub fn remove_session(&mut self, owner_session_id: &str) {
+        self.tabs
+            .retain(|_, meta| meta.owner_session_id != owner_session_id);
+    }
+
+    /// 浏览器退出或重置时清空全部配额账本。
+    pub fn clear(&mut self) {
+        self.tabs.clear();
+    }
+
     pub fn owner_of(&self, target_id: &str) -> Option<&str> {
         self.tabs
             .get(target_id)
@@ -372,7 +438,8 @@ impl SessionTabQuota {
             .cloned()
     }
 
-    /// 若超出单会话或全局标签配额上限，返回最久未用且当前未被附着的待回收目标 ID 列表。
+    /// 打开新标签前检查配额：若可复用空白页则直接返回；否则按 `(len + 1) - MAX` 计算待回收最久未用空闲标签。
+    /// 调用方须在 `cdp_close_tab` 成功后调用 `remove_tab`，避免关页失败导致账本提前丢失。
     pub(crate) fn cdp_new_tab_quota_prepare(
         &mut self,
         owner_session_id: &str,
@@ -388,10 +455,8 @@ impl SessionTabQuota {
             self.touch_tab(&reused.id, now_ms);
             return (Some(reused), Vec::new());
         }
-        let evict_ids = self.eviction_candidates(owner_session_id, live_targets, active_target_ids);
-        for eid in &evict_ids {
-            self.remove_tab(eid);
-        }
+        let evict_ids =
+            self.eviction_candidates_for_add(owner_session_id, live_targets, active_target_ids, 1);
         (None, evict_ids)
     }
 
@@ -400,6 +465,16 @@ impl SessionTabQuota {
         owner_session_id: &str,
         live_targets: &[CdpTargetInfo],
         active_target_ids: &HashSet<String>,
+    ) -> Vec<String> {
+        self.eviction_candidates_for_add(owner_session_id, live_targets, active_target_ids, 0)
+    }
+
+    pub fn eviction_candidates_for_add(
+        &self,
+        owner_session_id: &str,
+        live_targets: &[CdpTargetInfo],
+        active_target_ids: &HashSet<String>,
+        incoming: usize,
     ) -> Vec<String> {
         let session_tabs: Vec<&CdpTargetInfo> = live_targets
             .iter()
@@ -410,7 +485,10 @@ impl SessionTabQuota {
             })
             .collect();
         let mut to_evict = Vec::new();
-        let session_over = session_tabs.len().saturating_sub(MAX_TABS_PER_SESSION);
+        let session_over = session_tabs
+            .len()
+            .saturating_add(incoming)
+            .saturating_sub(MAX_TABS_PER_SESSION);
         if session_over > 0 {
             let mut candidates: Vec<(&str, u64)> = session_tabs
                 .iter()
@@ -426,7 +504,9 @@ impl SessionTabQuota {
             }
         }
         let remaining_global = live_targets.len().saturating_sub(to_evict.len());
-        let global_over = remaining_global.saturating_sub(MAX_TABS_GLOBAL);
+        let global_over = remaining_global
+            .saturating_add(incoming)
+            .saturating_sub(MAX_TABS_GLOBAL);
         if global_over > 0 {
             let mut candidates: Vec<(&str, u64)> = live_targets
                 .iter()

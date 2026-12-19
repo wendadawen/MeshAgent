@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use chrono::Utc;
-use mesh_protocol::{Event, EventEnvelope, WebCdpInputEvent, WebCdpNavAction};
+use mesh_protocol::{Event, EventEnvelope};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify, broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::http::Uri;
@@ -20,13 +20,9 @@ use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_browser::{ManagedBrowser, probe_cdp_port};
 use crate::workspace::web_cdp::CdpViewport;
 use crate::workspace::web_control::{SessionTabQuota, WebControlRegistry};
-use crate::workspace::web_http::{
-    HTTP_TIMEOUT, normalize_loopback_ws_url, validate_cdp_navigate_url, validate_target_id,
-};
+use crate::workspace::web_http::{HTTP_TIMEOUT, normalize_loopback_ws_url, validate_target_id};
 pub(crate) use crate::workspace::web_stream::WebFrames;
-use crate::workspace::web_stream::{
-    CdpControl, CdpLoopCtx, CdpLoopExit, CdpNav, run_cdp_loop_with_ctx,
-};
+use crate::workspace::web_stream::{CdpControl, CdpLoopCtx, CdpLoopExit, run_cdp_loop_with_ctx};
 
 const MAX_CDP_PER_SESSION: usize = 4;
 const MAX_CDP_GLOBAL: usize = 16;
@@ -137,8 +133,6 @@ pub struct WebPreviewManager {
 
 impl WebPreviewManager {
     pub fn new(data_dir: PathBuf, ephemeral_tx: broadcast::Sender<EventEnvelope>) -> Self {
-        // 自动清理历史遗留的旧版标签快照文件，彻底杜绝陈年旧页跨重启复活。
-        let _ = std::fs::remove_file(data_dir.join("runtime/web-tabs.json"));
         Self {
             data_dir,
             browser: Arc::new(Mutex::new(None)),
@@ -199,9 +193,10 @@ impl WebPreviewManager {
         detach_matching(&mut tabs, |h| h.target_id == target_id);
     }
 
-    /// 会话归档时仅回收该会话持有的实况推流与控制权锁，不误杀用户在浏览器里正在看的其他页面。
+    /// 会话归档时回收该会话持有的实况推流、控制权锁与标签配额账本。
     pub async fn detach_for_session(&self, session_id: &str) {
         self.controls.remove(session_id);
+        self.quota.lock().await.remove_session(session_id);
         let mut tabs = self.cdp_tabs.lock().await;
         self.pending
             .lock()
@@ -228,6 +223,7 @@ impl WebPreviewManager {
     /// 一键优雅退出托管浏览器（落盘 Cookie、释放全部内存与 Dock 图标，并通知全部客户端清空标签栏）。
     pub async fn close_browser(&self) {
         self.clear_all_streams().await;
+        self.quota.lock().await.clear();
         let managed = {
             let mut guard = self.browser.lock().await;
             self.last_port.store(0, Ordering::Relaxed);
@@ -387,6 +383,7 @@ impl WebPreviewManager {
             );
             (frames, ws_stream, port, target_id)
         };
+        self.quota.lock().await.touch_tab(&target_id, now_millis());
 
         let mgr = self.clone();
         let tabs = Arc::clone(&self.cdp_tabs);
@@ -442,25 +439,36 @@ impl WebPreviewManager {
         Ok(())
     }
 
-    async fn cdp_ctrl(&self, tab_id: &str, control: CdpControl) -> Result<(), WorkspaceError> {
-        self.touch_activity();
-        let map = self.cdp_tabs.lock().await;
-        let handle = map
-            .get(tab_id)
-            .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?;
-        handle
-            .ctrl_tx
-            .try_send(control)
-            .map_err(|_| WorkspaceError::Io("CDP 指令队列繁忙或已断开".into()))
-    }
-
-    /// 动态调整已附着 CDP 页面的逻辑视口与缩放比（无需重新附着，静态页同步重绘）。
-    pub async fn cdp_resize(
+    pub(super) async fn cdp_ctrl(
         &self,
         tab_id: &str,
-        viewport: CdpViewport,
+        caller: Option<(uuid::Uuid, &str)>,
+        control: CdpControl,
     ) -> Result<(), WorkspaceError> {
-        self.cdp_ctrl(tab_id, CdpControl::Resize(viewport)).await
+        self.touch_activity();
+        let target_id = {
+            let map = self.cdp_tabs.lock().await;
+            let handle = map
+                .get(tab_id)
+                .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?;
+            if let Some((conn_id, session_id)) = caller
+                && (handle.conn_id != conn_id || handle.session_id != session_id)
+            {
+                return Err(WorkspaceError::InvalidPath(
+                    "安全限制：无权操作其他会话或连接的浏览器标签".into(),
+                ));
+            }
+            let touch_lru = matches!(control, CdpControl::Navigate(_));
+            handle
+                .ctrl_tx
+                .try_send(control)
+                .map_err(|_| WorkspaceError::Io("CDP 指令队列繁忙或已断开".into()))?;
+            touch_lru.then(|| handle.target_id.clone())
+        };
+        if let Some(tid) = target_id {
+            self.quota.lock().await.touch_tab(&tid, now_millis());
+        }
+        Ok(())
     }
 
     pub(crate) async fn web_frames(&self, conn_id: uuid::Uuid) -> Arc<WebFrames> {
@@ -490,39 +498,6 @@ impl WebPreviewManager {
         if map.get(tab_id).is_some_and(|h| h.conn_id == conn_id) {
             map.remove(tab_id);
         }
-    }
-
-    pub async fn cdp_input(
-        &self,
-        tab_id: &str,
-        input: WebCdpInputEvent,
-    ) -> Result<(), WorkspaceError> {
-        self.cdp_ctrl(tab_id, CdpControl::Input(input)).await
-    }
-
-    /// 提取已附着 CDP 页面的当前选中文本（供快捷键复制与剪切）。
-    pub async fn cdp_extract_selection(&self, tab_id: &str) -> Result<String, WorkspaceError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.cdp_ctrl(tab_id, CdpControl::ExtractSelection { reply: reply_tx })
-            .await?;
-        tokio::time::timeout(std::time::Duration::from_secs(5), reply_rx)
-            .await
-            .map_err(|_| WorkspaceError::Io("提取页面选中文本超时".into()))?
-            .map_err(|_| WorkspaceError::Io("CDP 实况流已断开".into()))?
-    }
-
-    pub async fn cdp_navigate(
-        &self,
-        tab_id: &str,
-        action: WebCdpNavAction,
-    ) -> Result<(), WorkspaceError> {
-        let nav = match action {
-            WebCdpNavAction::Goto { url } => CdpNav::Goto(validate_cdp_navigate_url(&url)?),
-            WebCdpNavAction::Reload => CdpNav::Reload,
-            WebCdpNavAction::Back => CdpNav::Back,
-            WebCdpNavAction::Forward => CdpNav::Forward,
-        };
-        self.cdp_ctrl(tab_id, CdpControl::Navigate(nav)).await
     }
 }
 

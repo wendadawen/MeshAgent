@@ -35,20 +35,20 @@ fn env_flag(name: &str) -> bool {
 pub(super) async fn capture_frontmost_pid() -> Option<u32> {
     #[cfg(target_os = "macos")]
     {
-        let out = tokio::time::timeout(
-            Duration::from_millis(1200),
-            tokio::process::Command::new("osascript")
-                .args([
-                    "-l",
-                    "JavaScript",
-                    "-e",
-                    "ObjC.import('AppKit'); $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier",
-                ])
-                .output(),
-        )
-        .await
-        .ok()?
-        .ok()?;
+        let mut cmd = tokio::process::Command::new("osascript");
+        cmd.args([
+            "-l",
+            "JavaScript",
+            "-e",
+            "ObjC.import('AppKit'); $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+        let out = tokio::time::timeout(Duration::from_millis(1200), cmd.output())
+            .await
+            .ok()?
+            .ok()?;
         if !out.status.success() {
             return None;
         }
@@ -67,13 +67,12 @@ pub(super) async fn activate_os_pid(pid: u32) {
         let script = format!(
             "ObjC.import('AppKit'); var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier({pid}); if (app) {{ try {{ app.unhide; }} catch (e) {{}} app.activateWithOptions(3); }}"
         );
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::process::Command::new("osascript")
-                .args(["-l", "JavaScript", "-e", &script])
-                .output(),
-        )
-        .await;
+        let mut cmd = tokio::process::Command::new("osascript");
+        cmd.args(["-l", "JavaScript", "-e", &script])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await;
     }
     #[cfg(not(target_os = "macos"))]
     {

@@ -435,7 +435,7 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
     let snap_dir = data.path().join("runtime").join("bg-tasks");
     let canon_snap = std::fs::canonicalize(snap_dir.join(format!("{s_active}.json")))
         .map_err(|e| format!("解析快照路径失败: {e}"))?;
-    assert!(external_files::is_sensitive_path(&canon_snap, data.path()));
+    assert!(external_files::PathPolicy::new(data.path()).is_sensitive(&canon_snap));
     rewind_timer_fire_at(data.path(), &s_active, &overdue_tmr.id, 120_000)?;
     rewind_timer_fire_at(data.path(), &s_archived, &archived_tmr.id, 120_000)?;
 

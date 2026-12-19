@@ -95,9 +95,7 @@ fn build_playwright_command(
 }
 
 fn find_cached_playwright_cli() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)?;
+    let home = crate::workspace::external_files::home_dir().ok()?;
     find_cached_playwright_cli_in(&home.join(".npm/_npx"))
 }
 
@@ -150,10 +148,12 @@ fn validate_cdp_endpoint(cdp_endpoint: &str) -> Result<&str, String> {
         return Err("缺少 Hub 签发的 --cdp-endpoint 回环代理地址".to_owned());
     }
     let uri = endpoint.parse::<Uri>().map_err(|_| "无效的 CDP 代理地址")?;
+    let authority = uri
+        .authority()
+        .map(|a| a.as_str())
+        .ok_or_else(|| "需要带有效端口和路径的本机回环 HTTP 代理地址".to_owned())?;
     if uri.scheme_str() != Some("http")
-        || !matches!(uri.host(), Some("127.0.0.1" | "localhost" | "[::1]"))
-        || uri.authority().is_none_or(|a| a.as_str().contains('@'))
-        || uri.port_u16().is_none_or(|port| port == 0)
+        || crate::workspace::web_http::parse_loopback_authority(authority).is_err()
         || uri.path().trim_matches('/').is_empty()
     {
         return Err("需要带有效端口和路径的本机回环 HTTP 代理地址".into());

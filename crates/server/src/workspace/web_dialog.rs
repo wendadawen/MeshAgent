@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use mesh_protocol::{Event, WebDialogKind, WebFileChooserMode, WebSelectOption};
 use serde_json::{Value, json};
 
+use crate::workspace::external_files::PathPolicy;
 use crate::workspace::traits::WorkspaceError;
 
 /// 单次文件选择允许回填的最大文件数量。
@@ -180,9 +181,20 @@ pub fn build_apply_select_expr(selector_id: &str, indices: &[u32]) -> String {
     )
 }
 
-/// 严格校验待上传文件路径：必须在会话工作区根目录内，禁止穿越与越权符号链接。
-pub fn validate_file_input_paths(
-    workspace_root: &Path,
+fn has_git_dir_component(path: &Path) -> bool {
+    path.components().any(|c| {
+        let seg = c.as_os_str();
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            seg.eq_ignore_ascii_case(".git")
+        } else {
+            seg == ".git"
+        }
+    })
+}
+
+fn validate_paths_with_policy(
+    workspace_root: Option<&Path>,
+    data_dir: &Path,
     raw_paths: &[String],
 ) -> Result<Vec<String>, WorkspaceError> {
     if raw_paths.is_empty() {
@@ -193,9 +205,14 @@ pub fn validate_file_input_paths(
             "单次最多上传 {MAX_UPLOAD_FILES} 个文件"
         )));
     }
-    let root_canon = workspace_root
-        .canonicalize()
-        .map_err(|e| WorkspaceError::InvalidPath(format!("工作区目录无效: {e}")))?;
+    let root_canon = match workspace_root {
+        Some(root) => Some(
+            root.canonicalize()
+                .map_err(|e| WorkspaceError::InvalidPath(format!("工作区目录无效: {e}")))?,
+        ),
+        None => None,
+    };
+    let policy = PathPolicy::new(data_dir);
     let mut resolved = Vec::with_capacity(raw_paths.len());
     for raw in raw_paths {
         let trimmed = raw.trim();
@@ -205,13 +222,37 @@ pub fn validate_file_input_paths(
         let candidate = Path::new(trimmed);
         let joined: PathBuf = if candidate.is_absolute() {
             candidate.to_path_buf()
+        } else if let Some(root) = root_canon.as_deref() {
+            root.join(candidate)
         } else {
-            root_canon.join(candidate)
+            return Err(WorkspaceError::InvalidPath(
+                "上传文件路径必须是绝对路径".into(),
+            ));
         };
+        if joined.to_str().is_none()
+            || has_git_dir_component(&joined)
+            || policy.is_sensitive(&joined)
+        {
+            return Err(WorkspaceError::InvalidPath(
+                "安全限制：禁止上传敏感凭据、.git 内部或非法路径文件".into(),
+            ));
+        }
         let canon = joined
             .canonicalize()
             .map_err(|_| WorkspaceError::InvalidPath(format!("文件不存在或无法访问: {trimmed}")))?;
-        if !canon.starts_with(&root_canon) {
+        let Some(canon_str) = canon.to_str() else {
+            return Err(WorkspaceError::InvalidPath(
+                "安全限制：拒绝非 UTF-8 文件路径".into(),
+            ));
+        };
+        if has_git_dir_component(&canon) || policy.is_sensitive(&canon) {
+            return Err(WorkspaceError::InvalidPath(
+                "安全限制：禁止上传敏感凭据或 .git 内部文件".into(),
+            ));
+        }
+        if let Some(root) = root_canon.as_deref()
+            && !canon.starts_with(root)
+        {
             return Err(WorkspaceError::InvalidPath(
                 "安全限制：仅允许上传工作区目录内的文件".into(),
             ));
@@ -221,7 +262,39 @@ pub fn validate_file_input_paths(
                 "路径不是普通文件: {trimmed}"
             )));
         }
-        resolved.push(canon.to_string_lossy().into_owned());
+        resolved.push(canon_str.to_owned());
     }
     Ok(resolved)
+}
+
+/// 严格校验待上传文件路径（同步入口，供既有同步路由调用）：
+/// 必须在会话工作区根目录内，同时拦截敏感凭据、`.git/` 路径段与非 UTF-8 路径。
+pub fn validate_file_input_paths(
+    workspace_root: &Path,
+    raw_paths: &[String],
+) -> Result<Vec<String>, WorkspaceError> {
+    validate_paths_with_policy(Some(workspace_root), Path::new(""), raw_paths)
+}
+
+/// 异步校验待上传文件路径（卸载 `canonicalize` 至阻塞池，并接入含 `data_dir` 的完整 `PathPolicy`）。
+pub async fn validate_file_input_paths_async(
+    workspace_root: PathBuf,
+    data_dir: PathBuf,
+    raw_paths: Vec<String>,
+) -> Result<Vec<String>, WorkspaceError> {
+    tokio::task::spawn_blocking(move || {
+        validate_paths_with_policy(Some(&workspace_root), &data_dir, &raw_paths)
+    })
+    .await
+    .map_err(|err| WorkspaceError::Io(format!("文件上传路径校验任务异常: {err}")))?
+}
+
+/// 异步按 `data_dir` 敏感策略复检已规范化上传路径，阻止 Hub 私有目录与凭据文件经文件选择器外泄。
+pub(crate) async fn validate_upload_paths_against_policy(
+    data_dir: PathBuf,
+    raw_paths: Vec<String>,
+) -> Result<Vec<String>, WorkspaceError> {
+    tokio::task::spawn_blocking(move || validate_paths_with_policy(None, &data_dir, &raw_paths))
+        .await
+        .map_err(|err| WorkspaceError::Io(format!("文件上传安全复检任务异常: {err}")))?
 }

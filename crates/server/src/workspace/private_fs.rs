@@ -1,6 +1,6 @@
 //! 受保护私有文件原子读写原语：拒绝软链穿透、强制 `0700` 目录与 `0600` 原子替换落盘。
 //!
-//! 供 `bg_tasks`、`bg_mcp`、`web_tabs` 以及上层 `team` 令牌管理复用，避免各模块重复手写原子写逻辑。
+//! 供 `bg_tasks`、`bg_mcp` 以及上层 `team` 令牌管理复用，避免各模块重复手写原子写逻辑。
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};

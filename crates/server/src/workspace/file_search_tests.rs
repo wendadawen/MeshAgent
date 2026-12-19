@@ -103,3 +103,86 @@ async fn non_git_search_respects_local_gitignore_fallback() -> TestRes {
     let _ = std::fs::remove_dir_all(&root);
     Ok(())
 }
+
+#[test]
+fn fuzzy_score_handles_expanding_unicode_case_without_panic() {
+    // U+0130 ('İ') 小写后字节长度从 2 扩为 3（"i\u{307}"），且字符数从 1 扩为 2。
+    let path = "src/İstan/İndexApp.tsx";
+    assert!(fuzzy_score(path, "indexapp").is_some());
+    assert!(fuzzy_score(path, "zzz").is_none());
+    assert!(fuzzy_score(path, "app").is_some());
+    assert!(fuzzy_score(path, "tsx").is_some());
+    assert!(fuzzy_score("İ/İ/AppFile.rs", "appfile").is_some());
+    assert!(fuzzy_score("İdir/Myİtem.rs", "tem").is_some());
+    assert!(fuzzy_score("İdir/foo_bar.rs", "bar").is_some());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn search_blocks_intermediate_symlink_directory_escape() -> TestRes {
+    use std::os::unix::fs::symlink;
+
+    let outside = std::env::temp_dir().join(format!("mesh-fuzzy-out-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("mesh-fuzzy-sym-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&outside)?;
+    std::fs::create_dir_all(&root)?;
+    std::fs::write(outside.join("leak.txt"), "SUPER_SECRET_TOKEN_XYZ\n")?;
+    std::fs::write(root.join("safe.txt"), "hello world\n")?;
+    symlink(&outside, root.join("linked_dir"))?;
+
+    // 非 Git 遍历与直接构造带中间软链候选路径均应被 canonicalize 边界拦截。
+    let fs = LocalFileSystem::with_data_dir(PathBuf::new());
+    let hits = fs.search_files(&root, "super_secret_token_xyz").await?;
+    assert!(hits.is_empty(), "中间目录软链越界文件不应出现在搜索结果中");
+
+    let canon_root = std::fs::canonicalize(&root)?;
+    let policy = crate::workspace::external_files::PathPolicy::new(std::path::Path::new(""));
+    let direct = super::rank_and_search(
+        &canon_root,
+        &policy,
+        vec!["linked_dir/leak.txt".to_owned(), "safe.txt".to_owned()],
+        "super_secret_token_xyz",
+    );
+    assert!(direct.is_empty(), "rank_and_search 必须拦截中间目录软链");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_git_subdir_anchored_gitignore_and_git_bracket_dir() -> TestRes {
+    // 1) 非 Git 子目录 `.gitignore` 锚定规则
+    let plain = std::env::temp_dir().join(format!("mesh-fuzzy-subign-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(plain.join("sub/nested"))?;
+    std::fs::write(
+        plain.join("sub/.gitignore"),
+        "/only_here.txt\nnested/drop.txt\n",
+    )?;
+    std::fs::write(plain.join("only_here.txt"), "root keep\n")?;
+    std::fs::write(plain.join("sub/only_here.txt"), "sub drop\n")?;
+    std::fs::write(plain.join("sub/nested/only_here.txt"), "nested keep\n")?;
+    std::fs::write(plain.join("sub/nested/drop.txt"), "nested drop\n")?;
+
+    let fs = LocalFileSystem::with_data_dir(PathBuf::new());
+    let hits = fs.search_files(&plain, "only_here").await?;
+    let paths: Vec<&str> = hits.iter().map(|m| m.path.as_str()).collect();
+    assert!(paths.contains(&"only_here.txt"));
+    assert!(paths.contains(&"sub/nested/only_here.txt"));
+    assert!(!paths.contains(&"sub/only_here.txt"));
+    let drop_hits = fs.search_files(&plain, "drop.txt").await?;
+    assert!(drop_hits.iter().all(|m| m.path != "sub/nested/drop.txt"));
+    let _ = std::fs::remove_dir_all(&plain);
+
+    // 2) Git 含通配符字符目录 `[id]` 走 --literal-pathspecs
+    let repo = std::env::temp_dir().join(format!("mesh-fuzzy-bracket-{}", uuid::Uuid::new_v4()));
+    let sub = repo.join("routes/[id]");
+    std::fs::create_dir_all(&sub)?;
+    run_git_sync(&repo, &["init"]);
+    std::fs::write(sub.join("page.tsx"), "export default function Page() {}\n")?;
+    run_git_sync(&repo, &["add", "."]);
+    let hits = fs.search_files(&sub, "page.tsx").await?;
+    assert!(hits.iter().any(|m| m.path == "page.tsx"));
+    let _ = std::fs::remove_dir_all(&repo);
+    Ok(())
+}

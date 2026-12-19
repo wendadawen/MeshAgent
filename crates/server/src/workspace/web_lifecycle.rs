@@ -2,13 +2,11 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use futures_util::StreamExt;
 use mesh_protocol::{CdpTargetInfo, WebBrowserInfo, WebCdpNavAction};
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::Message;
 
 use super::{CdpSocket, WebPreviewManager, connect_cdp_socket, now_millis};
 use crate::workspace::traits::WorkspaceError;
@@ -21,10 +19,12 @@ use crate::workspace::web_http::{
 };
 use crate::workspace::web_window::{cdp_call_buffered, focus_page_in_window, page_renders};
 
+#[path = "web_monitor.rs"]
+mod monitor;
+use monitor::MonitorRunner;
+
 const RECOVER_COOLDOWN_MS: u64 = 15_000;
 const RENDER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const INFO_NOTIFY_DEBOUNCE: Duration = Duration::from_millis(250);
-const REAPER_MAX_SLEEP_MS: u64 = 30_000;
 
 pub(super) struct BrowserMonitor {
     endpoint: String,
@@ -139,6 +139,47 @@ impl WebPreviewManager {
         self.cdp_new_tab_for_session(port, url, "").await
     }
 
+    /// 汇总当前所有已附着及正在附着中的目标标签 ID，避免配额回收误关活跃标签。
+    async fn active_target_ids(&self) -> HashSet<String> {
+        let mut active: HashSet<String> = self
+            .cdp_tabs
+            .lock()
+            .await
+            .values()
+            .map(|h| h.target_id.clone())
+            .collect();
+        active.extend(
+            self.pending
+                .lock()
+                .await
+                .values()
+                .map(|p| p.target_id.clone()),
+        );
+        active
+    }
+
+    /// 供 CDP 代理在 AI 发起 `Target.createTarget` 前执行单会话与全局配额回收。
+    pub(in crate::workspace) async fn enforce_ai_tab_quota(&self, owner_session_id: &str) {
+        let port = self.last_port.load(Ordering::Relaxed);
+        if port == 0 {
+            return;
+        }
+        let Ok(live) = self.raw_cdp_targets(port).await else {
+            return;
+        };
+        let active = self.active_target_ids().await;
+        let evict_ids = {
+            let mut quota = self.quota.lock().await;
+            quota.prune_missing(&live);
+            quota.eviction_candidates_for_add(owner_session_id, &live, &active, 1)
+        };
+        for eid in evict_ids {
+            if cdp_close_tab(port, &eid).await.is_ok() {
+                self.quota.lock().await.remove_tab(&eid);
+            }
+        }
+    }
+
     /// 为指定会话打开或复用标签页，并在超出单会话/全局标签配额时自动回收最久未用的空闲非当前标签。
     pub async fn cdp_new_tab_for_session(
         &self,
@@ -152,13 +193,7 @@ impl WebPreviewManager {
         self.check_instance(port).await?;
         let now = now_millis();
         if let Ok(live) = self.raw_cdp_targets(port).await {
-            let active: HashSet<String> = self
-                .cdp_tabs
-                .lock()
-                .await
-                .values()
-                .map(|h| h.target_id.clone())
-                .collect();
+            let active = self.active_target_ids().await;
             let (reused, evict_ids) = self.quota.lock().await.cdp_new_tab_quota_prepare(
                 owner_session_id,
                 &live,
@@ -171,7 +206,9 @@ impl WebPreviewManager {
                 return Ok(target);
             }
             for eid in evict_ids {
-                let _ = cdp_close_tab(port, &eid).await;
+                if cdp_close_tab(port, &eid).await.is_ok() {
+                    self.quota.lock().await.remove_tab(&eid);
+                }
             }
         }
         let target = open_target(port, url).await?;
@@ -190,6 +227,7 @@ impl WebPreviewManager {
         self.check_instance(port).await?;
         self.detach_target_streams(safe_id).await;
         cdp_close_tab(port, safe_id).await?;
+        self.quota.lock().await.remove_tab(safe_id);
         self.notify_targets_changed(None);
         if self
             .raw_cdp_targets(port)
@@ -225,6 +263,7 @@ impl WebPreviewManager {
                 .and_then(ManagedBrowser::pid);
             (target.ws_url, bws, pid)
         };
+        self.quota.lock().await.touch_tab(safe_id, now_millis());
         let navigated = action.is_some();
         focus_page_in_window(browser_ws.as_deref(), safe_id, &page_ws, action, chrome_pid).await?;
         if navigated {
@@ -237,6 +276,7 @@ impl WebPreviewManager {
         self.last_port.store(0, Ordering::Relaxed);
         self.zero_tab_since_ms.store(0, Ordering::Relaxed);
         *self.browser_endpoint.lock().await = None;
+        self.quota.lock().await.clear();
     }
 
     fn sync_zero_tab_state(&self, empty: bool) {
@@ -483,115 +523,6 @@ async fn open_target(port: u16, url: Option<&str>) -> Result<CdpTargetInfo, Work
     let item = cdp_create_tab(port, url).await?;
     parse_cdp_target(&item)
         .ok_or_else(|| WorkspaceError::Io("新建标签页未返回有效的 CDP 调试地址".into()))
-}
-
-struct MonitorRunner {
-    endpoint: String,
-    mgr: WebPreviewManager,
-    live_pages: HashSet<String>,
-    last_info_notify: Option<Instant>,
-}
-
-impl MonitorRunner {
-    fn next_reaper_sleep(&self) -> Duration {
-        let zero_since = self.mgr.zero_tab_since_ms.load(Ordering::Relaxed);
-        let zero_grace = self.mgr.zero_tab_grace_ms.load(Ordering::Relaxed);
-        let idle_limit = self.mgr.idle_shutdown_ms.load(Ordering::Relaxed);
-        let mut ms = REAPER_MAX_SLEEP_MS;
-        if zero_since > 0 {
-            let elapsed = now_millis().saturating_sub(zero_since);
-            ms = ms.min(zero_grace.saturating_sub(elapsed).max(25));
-        }
-        if idle_limit > 0 {
-            let elapsed =
-                now_millis().saturating_sub(self.mgr.last_activity_ms.load(Ordering::Relaxed));
-            ms = ms.min(idle_limit.saturating_sub(elapsed).max(25));
-        }
-        Duration::from_millis(ms)
-    }
-
-    async fn run(mut self, mut ws: CdpSocket) {
-        loop {
-            let sleep_for = self.next_reaper_sleep();
-            tokio::select! {
-                msg = ws.next() => match msg {
-                    Some(Ok(Message::Text(text))) => {
-                        if let Ok(event) = serde_json::from_str::<Value>(&text) {
-                            self.handle_event(&event, false).await;
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
-                        self.mgr.handle_browser_exited(&self.endpoint).await;
-                        break;
-                    }
-                    Some(Ok(_)) => {}
-                },
-                _ = self.mgr.reaper_wake.notified() => {
-                    if self.mgr.maybe_auto_shutdown(&self.endpoint).await { break; }
-                }
-                _ = tokio::time::sleep(sleep_for) => {
-                    if self.mgr.maybe_auto_shutdown(&self.endpoint).await { break; }
-                }
-            }
-        }
-    }
-
-    async fn handle_event(&mut self, event: &Value, initial: bool) {
-        let (Some(method), Some(params)) = (
-            event.get("method").and_then(Value::as_str),
-            event.get("params"),
-        ) else {
-            return;
-        };
-        match method {
-            "Target.targetCreated" | "Target.targetInfoChanged" => {
-                let Some(id) = page_target_id(params) else {
-                    return;
-                };
-                self.live_pages.insert(id.to_owned());
-                self.mgr.zero_tab_since_ms.store(0, Ordering::Relaxed);
-                if initial {
-                    return;
-                }
-                self.mgr.touch_activity();
-                if method == "Target.targetCreated" {
-                    self.mgr.notify_targets_changed(Some(id.to_owned()));
-                } else {
-                    let now = Instant::now();
-                    if self
-                        .last_info_notify
-                        .is_none_or(|t| now.duration_since(t) >= INFO_NOTIFY_DEBOUNCE)
-                    {
-                        self.last_info_notify = Some(now);
-                        self.mgr.notify_targets_changed(None);
-                    }
-                }
-            }
-            "Target.targetDestroyed" => {
-                let Some(id) = params.get("targetId").and_then(Value::as_str) else {
-                    return;
-                };
-                if self.live_pages.remove(id) {
-                    self.mgr.detach_target_streams(id).await;
-                    self.mgr.notify_targets_changed(None);
-                    if self.live_pages.is_empty() {
-                        self.mgr.arm_zero_tab_timer();
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn page_target_id(params: &Value) -> Option<&str> {
-    let target = params
-        .get("targetInfo")
-        .filter(|t| t.get("type").and_then(Value::as_str) == Some("page"))?;
-    target
-        .get("targetId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
 }
 
 #[cfg(test)]

@@ -120,7 +120,7 @@ fn is_sensitive_session_internal(path: &Path, data: &Path) -> bool {
 }
 
 /// 同一批目录、搜索或 Git 查询共用已核实的策略根；构造时需要访问文件系统。
-pub(crate) struct PathPolicy {
+pub struct PathPolicy {
     data: Option<PathBuf>,
     private_dirs: Vec<PathBuf>,
     private_files: Vec<PathBuf>,
@@ -128,7 +128,7 @@ pub(crate) struct PathPolicy {
 }
 
 impl PathPolicy {
-    pub(crate) fn new(data_dir: &Path) -> Self {
+    pub fn new(data_dir: &Path) -> Self {
         let data = (!data_dir.as_os_str().is_empty())
             .then(|| std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_owned()));
         let home = home_dir()
@@ -160,7 +160,7 @@ impl PathPolicy {
             .any(|root| path_starts_with_safe(path, root))
     }
 
-    pub(crate) fn is_sensitive(&self, canon_path: &Path) -> bool {
+    pub fn is_sensitive(&self, canon_path: &Path) -> bool {
         if canon_path.to_str().is_none() {
             return true;
         }
@@ -248,7 +248,8 @@ impl PathPolicy {
     }
 }
 
-pub fn is_sensitive_path(path: &Path, data_dir: &Path) -> bool {
+#[cfg(test)]
+pub(crate) fn is_sensitive_path(path: &Path, data_dir: &Path) -> bool {
     PathPolicy::new(data_dir).is_sensitive(path)
 }
 
@@ -364,17 +365,7 @@ fn candidate_path_needles(canon_path: &Path, raw_path: &str, home: Option<&Path>
     }
     let paths = out.clone();
     for path in paths {
-        let encoded: String = path
-            .bytes()
-            .map(|b| {
-                if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.' | b'~' | b':')
-                {
-                    char::from(b).to_string()
-                } else {
-                    format!("%{b:02X}")
-                }
-            })
-            .collect();
+        let encoded = crate::workspace::web_http::percent_encode(&path, b"/:");
         push_unique(&mut out, encoded.clone());
         if is_absolute_path_str(&path) && !path.starts_with('~') {
             let slash = if path.starts_with('/') { "" } else { "/" };
@@ -463,7 +454,12 @@ impl MentionPaths {
     }
 }
 
-pub fn is_path_mentioned_in_texts(canon_path: &Path, raw_path: &str, texts: &[String]) -> bool {
+#[cfg(test)]
+pub(crate) fn is_path_mentioned_in_texts(
+    canon_path: &Path,
+    raw_path: &str,
+    texts: &[String],
+) -> bool {
     MentionPaths::new(canon_path, raw_path).matches(texts)
 }
 

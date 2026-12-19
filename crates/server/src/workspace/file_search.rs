@@ -28,20 +28,32 @@ const IGNORED_DIRS: &[&str] = &[
     "__pycache__",
 ];
 
+/// 将原始文本拆分为小写字符串与逐字符对齐的 `(小写字符, 原始字符)` 表，避免变长大小写转换引发跨串字节偏移越界。
+fn build_lower_aligned(raw: &str) -> (String, Vec<(char, char)>) {
+    let mut lower = String::with_capacity(raw.len());
+    let mut pairs = Vec::with_capacity(raw.len());
+    for orig in raw.chars() {
+        for lc in orig.to_lowercase() {
+            lower.push(lc);
+            pairs.push((lc, orig));
+        }
+    }
+    (lower, pairs)
+}
+
 /// 计算查询串对相对路径的模糊匹配得分（越大越靠前；`None` 表示未命中）。
 /// 支持完整子串加权与跨段子序列匹配（如 `gittab` 命中 `GitTab.tsx`）。
 pub(super) fn fuzzy_score(rel_path: &str, needle_lower: &str) -> Option<i32> {
     if needle_lower.is_empty() {
         return None;
     }
-    let path_lower = rel_path.to_lowercase();
-    let base_start = rel_path.rfind('/').map_or(0, |i| i + 1);
-    let base_lower = &path_lower[base_start..];
-    let base_raw = &rel_path[base_start..];
     let needle_chars: Vec<char> = needle_lower.chars().collect();
     if needle_chars.is_empty() {
         return None;
     }
+    let base_raw = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let (path_lower, path_pairs) = build_lower_aligned(rel_path);
+    let (base_lower, base_pairs) = build_lower_aligned(base_raw);
 
     let length_penalty = (rel_path.len().min(200) as i32) / 2;
     let base_penalty = base_lower.len().min(100) as i32;
@@ -53,49 +65,52 @@ pub(super) fn fuzzy_score(rel_path: &str, needle_lower: &str) -> Option<i32> {
         return Some(8_000 - base_penalty * 2 - length_penalty);
     }
     if let Some(pos) = base_lower.find(needle_lower) {
-        let boundary = is_word_boundary(base_raw, pos);
-        return Some(6_000 + if boundary { 400 } else { 0 } - (pos as i32) * 3 - length_penalty);
+        let char_pos = base_lower[..pos].chars().count();
+        let boundary = is_word_boundary(&base_pairs, char_pos);
+        return Some(
+            6_000 + if boundary { 400 } else { 0 } - (char_pos as i32) * 3 - length_penalty,
+        );
     }
     if let Some(pos) = path_lower.find(needle_lower) {
-        let boundary = is_word_boundary(rel_path, pos);
-        return Some(4_500 + if boundary { 300 } else { 0 } - (pos as i32) * 2 - length_penalty);
+        let char_pos = path_lower[..pos].chars().count();
+        let boundary = is_word_boundary(&path_pairs, char_pos);
+        return Some(
+            4_500 + if boundary { 300 } else { 0 } - (char_pos as i32) * 2 - length_penalty,
+        );
     }
-    if let Some(score) = subsequence_score(base_raw, base_lower, &needle_chars) {
+    if let Some(score) = subsequence_score(&base_pairs, &needle_chars) {
         return Some(2_500 + score - length_penalty);
     }
-    subsequence_score(rel_path, &path_lower, &needle_chars)
-        .map(|score| 1_000 + score - length_penalty)
+    subsequence_score(&path_pairs, &needle_chars).map(|score| 1_000 + score - length_penalty)
 }
 
-fn is_word_boundary(raw: &str, byte_idx: usize) -> bool {
-    if byte_idx == 0 {
+fn is_word_boundary(pairs: &[(char, char)], char_idx: usize) -> bool {
+    if char_idx == 0 {
         return true;
     }
-    let prev = raw[..byte_idx].chars().next_back();
-    let cur = raw[byte_idx..].chars().next();
+    let prev = pairs.get(char_idx - 1).map(|&(_, orig)| orig);
+    let cur = pairs.get(char_idx).map(|&(_, orig)| orig);
     matches!(prev, Some('/' | '_' | '-' | '.' | ' '))
         || matches!((prev, cur), (Some(p), Some(c)) if p.is_ascii_lowercase() && c.is_ascii_uppercase())
 }
 
-fn subsequence_score(raw: &str, lower: &str, needle: &[char]) -> Option<i32> {
+fn subsequence_score(pairs: &[(char, char)], needle: &[char]) -> Option<i32> {
     let mut ni = 0usize;
     let mut score = 0i32;
     let mut last_match: Option<usize> = None;
     let mut prev_char: Option<char> = None;
-    let raw_chars: Vec<char> = raw.chars().collect();
-    for (ci, ch) in lower.chars().enumerate() {
+    for (ci, &(lc, orig)) in pairs.iter().enumerate() {
         if ni >= needle.len() {
             break;
         }
-        if ch == needle[ni] {
+        if lc == needle[ni] {
             score += 10;
             if last_match == Some(ci.saturating_sub(1)) {
                 score += 16;
             }
-            let raw_ch = raw_chars.get(ci).copied();
             if ci == 0
                 || matches!(prev_char, Some('/' | '_' | '-' | '.' | ' '))
-                || matches!((prev_char, raw_ch), (Some(p), Some(c)) if p.is_ascii_lowercase() && c.is_ascii_uppercase())
+                || matches!(prev_char, Some(p) if p.is_ascii_lowercase() && orig.is_ascii_uppercase())
             {
                 score += 14;
             }
@@ -106,7 +121,7 @@ fn subsequence_score(raw: &str, lower: &str, needle: &[char]) -> Option<i32> {
             last_match = Some(ci);
             ni += 1;
         }
-        prev_char = raw_chars.get(ci).copied();
+        prev_char = Some(orig);
     }
     (ni == needle.len()).then_some(score)
 }
@@ -119,6 +134,8 @@ struct SimpleIgnore {
 
 #[derive(Clone)]
 struct IgnoreRule {
+    /// 规则所在 `.gitignore` 相对搜索根目录的前缀（根目录为空字符串）。
+    base_rel: String,
     negated: bool,
     dir_only: bool,
     anchored: bool,
@@ -126,11 +143,16 @@ struct IgnoreRule {
 }
 
 impl SimpleIgnore {
-    fn with_dir(&self, dir: &Path) -> Self {
+    fn with_dir(&self, root: &Path, dir: &Path) -> Self {
         let path = dir.join(".gitignore");
         let Ok(text) = std::fs::read_to_string(path) else {
             return self.clone();
         };
+        let base_rel = dir
+            .strip_prefix(root)
+            .ok()
+            .and_then(to_slash_path)
+            .unwrap_or_default();
         let mut next = self.clone();
         for line in text.lines() {
             let trimmed = line.trim();
@@ -149,6 +171,7 @@ impl SimpleIgnore {
                 continue;
             }
             next.rules.push(IgnoreRule {
+                base_rel: base_rel.clone(),
                 negated,
                 dir_only,
                 anchored,
@@ -160,14 +183,23 @@ impl SimpleIgnore {
 
     fn is_ignored(&self, rel: &str, name: &str, is_dir: bool) -> bool {
         let mut ignored = false;
+        let normalized = rel.trim_start_matches("./");
         for rule in &self.rules {
             if rule.dir_only && !is_dir {
                 continue;
             }
-            let target = if rule.anchored { rel } else { name };
-            if glob_match(&rule.pattern, target)
-                || (rule.anchored && glob_match(&rule.pattern, rel.trim_start_matches("./")))
+            let scoped_rel = if rule.base_rel.is_empty() {
+                normalized
+            } else if let Some(rest) = normalized
+                .strip_prefix(rule.base_rel.as_str())
+                .and_then(|s| s.strip_prefix('/'))
             {
+                rest
+            } else {
+                continue;
+            };
+            let target = if rule.anchored { scoped_rel } else { name };
+            if glob_match(&rule.pattern, target) {
                 ignored = !rule.negated;
             }
         }
@@ -234,6 +266,7 @@ async fn list_git_files(canon_root: &Path) -> Option<Vec<String>> {
         .ok()
         .and_then(to_slash_path)?;
     let mut args = vec![
+        "--literal-pathspecs",
         "ls-files",
         "-z",
         "--cached",
@@ -283,7 +316,7 @@ fn walk_non_git_files(root: &Path, policy: &external_files::PathPolicy) -> Vec<S
         if out.len() >= MAX_WALK_FILES || remaining == 0 {
             break;
         }
-        let ignore = parent_ignore.with_dir(&dir);
+        let ignore = parent_ignore.with_dir(root, &dir);
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -349,10 +382,23 @@ fn rank_and_search(
         if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
             continue;
         }
+        // 逐项规范化并复检边界与敏感规则，阻断中间目录软链越出工作区根目录。
+        let Ok(canon) = std::fs::canonicalize(&abs) else {
+            continue;
+        };
+        if !canon.starts_with(root) || policy.is_sensitive(&canon) {
+            continue;
+        }
+        let Ok(canon_meta) = std::fs::metadata(&canon) else {
+            continue;
+        };
+        if !canon_meta.is_file() {
+            continue;
+        }
         if let Some(score) = fuzzy_score(&rel, needle) {
             scored_names.push((score, rel.clone()));
         }
-        safe_files.push((rel, abs, sym_meta.len()));
+        safe_files.push((rel, canon, canon_meta.len()));
     }
 
     scored_names.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));

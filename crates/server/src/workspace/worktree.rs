@@ -117,25 +117,62 @@ fn sanitize_branch_and_slug(raw: Option<&str>) -> Result<(String, String), Works
     Ok((validated.to_owned(), slug))
 }
 
-/// 判断规范化路径是否严格位于受管 Worktree 根目录之内。
-pub(super) fn is_inside_managed_dir(managed_dir: &Path, candidate: &Path) -> bool {
-    let Ok(canon_managed) = std::fs::canonicalize(managed_dir) else {
+/// 判断规范化路径是否严格位于受管 Worktree 根目录（`<main_repo>/.meshagent-worktrees`）的直接子目录内。
+/// 显式拒绝 `.meshagent-worktrees` 为软链，阻断外部手建 Worktree 被误标为受管目录。
+pub(super) fn is_inside_managed_dir(main_repo: &Path, candidate: &Path) -> bool {
+    let managed_dir = main_repo.join(MANAGED_DIR_NAME);
+    let Ok(managed_meta) = std::fs::symlink_metadata(&managed_dir) else {
         return false;
     };
+    if managed_meta.file_type().is_symlink() || !managed_meta.is_dir() {
+        return false;
+    }
+    let Ok(canon_main) = std::fs::canonicalize(main_repo) else {
+        return false;
+    };
+    let Ok(canon_managed) = std::fs::canonicalize(&managed_dir) else {
+        return false;
+    };
+    if canon_managed != canon_main.join(MANAGED_DIR_NAME) {
+        return false;
+    }
+    let Ok(cand_meta) = std::fs::symlink_metadata(candidate) else {
+        return false;
+    };
+    if cand_meta.file_type().is_symlink() {
+        return false;
+    }
     let Ok(canon_cand) = std::fs::canonicalize(candidate) else {
         return false;
     };
-    canon_cand != canon_managed && canon_cand.starts_with(&canon_managed)
+    canon_cand != canon_managed
+        && canon_cand.starts_with(&canon_managed)
+        && canon_cand.parent() == Some(canon_managed.as_path())
 }
 
-fn count_active_sessions(wt_path: &Path, active_session_cwds: &[String]) -> u32 {
+fn count_active_sessions(
+    wt_path: &Path,
+    excluded_subtree: Option<&Path>,
+    active_session_cwds: &[String],
+) -> u32 {
     let canon_wt = std::fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
+    let canon_excluded =
+        excluded_subtree.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
     active_session_cwds
         .iter()
         .filter(|cwd| {
             let p = Path::new(cwd.as_str());
             let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            canon == canon_wt || canon.starts_with(&canon_wt)
+            let in_wt = canon == canon_wt || canon.starts_with(&canon_wt);
+            if !in_wt {
+                return false;
+            }
+            if let Some(excluded) = &canon_excluded
+                && (canon == *excluded || canon.starts_with(excluded))
+            {
+                return false;
+            }
+            true
         })
         .count() as u32
 }
@@ -219,13 +256,14 @@ pub(super) async fn list_worktrees(
     for (idx, item) in parsed.into_iter().enumerate() {
         let canon = std::fs::canonicalize(&item.path).unwrap_or_else(|_| item.path.clone());
         let is_main = idx == 0 || canon == main_repo;
-        let is_managed = !is_main && is_inside_managed_dir(&managed_dir, &canon);
+        let is_managed = !is_main && is_inside_managed_dir(&main_repo, &item.path);
         let dirty = if canon.is_dir() {
             is_worktree_dirty(&canon).await
         } else {
             false
         };
-        let active_sessions = count_active_sessions(&canon, active_session_cwds);
+        let excluded = is_main.then_some(managed_dir.as_path());
+        let active_sessions = count_active_sessions(&canon, excluded, active_session_cwds);
         results.push(WorktreeInfo {
             path: canon.to_string_lossy().into_owned(),
             branch: item.branch,
@@ -252,13 +290,20 @@ pub(super) async fn create_worktree(
         None => "HEAD".to_owned(),
     };
     let managed_dir = main_repo.join(MANAGED_DIR_NAME);
+    if let Ok(meta) = tokio::fs::symlink_metadata(&managed_dir).await
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(WorkspaceError::InvalidPath(
+            "Worktree 托管目录不可为软链接或非目录".into(),
+        ));
+    }
     tokio::fs::create_dir_all(&managed_dir)
         .await
         .map_err(|err| WorkspaceError::Io(format!("创建 Worktree 托管目录失败: {err}")))?;
     let canon_managed = tokio::fs::canonicalize(&managed_dir)
         .await
         .map_err(|err| WorkspaceError::Io(format!("规范化 Worktree 托管目录失败: {err}")))?;
-    if !canon_managed.starts_with(&main_repo) {
+    if canon_managed != main_repo.join(MANAGED_DIR_NAME) {
         return Err(WorkspaceError::InvalidPath(
             "Worktree 托管目录越出仓库根目录".into(),
         ));
@@ -317,7 +362,6 @@ pub(super) async fn remove_worktree(
         return Err(WorkspaceError::InvalidPath("Worktree 路径不能为空".into()));
     }
     let main_repo = resolve_main_repo_root(dir).await?;
-    let managed_dir = main_repo.join(MANAGED_DIR_NAME);
     let target = PathBuf::from(trimmed);
     let canon_target = std::fs::canonicalize(&target)
         .map_err(|_| WorkspaceError::NotFound(format!("Worktree 不存在: {trimmed}")))?;
@@ -325,7 +369,7 @@ pub(super) async fn remove_worktree(
     if canon_target == main_repo {
         return Ok((false, Some("禁止删除主工作区目录".into())));
     }
-    if !is_inside_managed_dir(&managed_dir, &canon_target) {
+    if !is_inside_managed_dir(&main_repo, &target) {
         return Err(WorkspaceError::InvalidPath(
             "仅允许清理 MeshAgent 托管目录内的 Worktree".into(),
         ));
@@ -337,7 +381,7 @@ pub(super) async fn remove_worktree(
     if !registered {
         return Ok((false, Some("目标路径不是已登记的 Git Worktree".into())));
     }
-    let active_count = count_active_sessions(&canon_target, active_session_cwds);
+    let active_count = count_active_sessions(&canon_target, None, active_session_cwds);
     if active_count > 0 {
         return Ok((
             false,
@@ -403,6 +447,29 @@ pub(super) async fn prune_worktrees(
     }
     let _ = run_git(&main_repo, &["worktree", "prune"]).await;
     Ok((removed, skipped))
+}
+
+/// 供会话归档收尾调用：若归档会话的 `cwd` 位于受管 Worktree 目录内且干净、无其他活跃会话引用，则安全回收。
+pub async fn cleanup_archived_worktree(
+    cwd: &Path,
+    active_session_cwds: &[String],
+) -> Result<(bool, Option<String>), WorkspaceError> {
+    let has_managed_segment = cwd
+        .components()
+        .any(|c| c.as_os_str() == std::ffi::OsStr::new(MANAGED_DIR_NAME));
+    if !has_managed_segment || !cwd.exists() {
+        return Ok((false, None));
+    }
+    let Ok(main_repo) = resolve_main_repo_root(cwd).await else {
+        return Ok((false, None));
+    };
+    if !is_inside_managed_dir(&main_repo, cwd) {
+        return Ok((false, None));
+    }
+    let Some(path_str) = cwd.to_str() else {
+        return Ok((false, None));
+    };
+    remove_worktree(&main_repo, path_str, active_session_cwds).await
 }
 
 #[cfg(test)]

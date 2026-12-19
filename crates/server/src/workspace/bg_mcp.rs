@@ -12,7 +12,8 @@ use tokio::sync::Notify;
 
 use crate::workspace::bg_tasks::BackgroundTaskManager;
 use crate::workspace::bg_tasks::guard::{
-    DEFAULT_MCP_OUTPUT_MAX_BYTES, IdempotencyCache, truncate_utf8_tail, with_next_hint,
+    DEFAULT_MCP_OUTPUT_MAX_BYTES, IdempotencyCache, truncate_utf8_tail, validate_request_id,
+    with_next_hint,
 };
 use crate::workspace::loopback_mcp::{
     BridgeResponse, StdioBridgeConfig, TokenBook, run_stdio_mcp_bridge, serve_loopback_rpc,
@@ -48,9 +49,8 @@ pub struct BgMcpServer {
     rpc_addr: SocketAddr,
     /// 会话令牌簿，元数据为该会话当前工作目录。
     tokens: StdMutex<TokenBook<PathBuf>>,
-    /// 异步写工具短期幂等去重缓存（5 分钟 LRU）。
+    /// 异步写工具短期幂等去重缓存（5 分钟 LRU，支持并发占位与总字节上限）。
     dedup: IdempotencyCache,
-    shutdown: Arc<Notify>,
 }
 
 impl BgMcpServer {
@@ -70,7 +70,6 @@ impl BgMcpServer {
                 .await
                 .map_err(|err| format!("清扫后台任务遗留令牌失败: {err}"))?;
         }
-        let shutdown = bg.shutdown_handle();
         let mut stopping = bg.subscribe_shutdown();
         let stop = async move {
             let _ = stopping.wait_for(|&stopped| stopped).await;
@@ -81,7 +80,6 @@ impl BgMcpServer {
             rpc_addr,
             tokens: StdMutex::new(TokenBook::default()),
             dedup: IdempotencyCache::default(),
-            shutdown,
         });
         let srv = Arc::clone(&server);
         tokio::spawn(async move {
@@ -128,20 +126,22 @@ impl BgMcpServer {
         })
     }
 
-    /// 吊销并回收指定会话的私有令牌文件（供会话归档清理调用）。
+    /// 吊销并回收指定会话的私有令牌文件与幂等缓存（供会话归档清理调用）。
     pub fn revoke_session(&self, session_id: &str) {
         self.tokens
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .revoke(session_id);
+        self.dedup.remove_session(session_id);
     }
 
-    /// 停机或析构时回收全部由本实例签发的私有令牌文件。
+    /// 停机或析构时回收全部由本实例签发的私有令牌文件与幂等缓存。
     pub fn cleanup_all_tokens(&self) {
         self.tokens
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .revoke_all();
+        self.dedup.clear();
     }
 
     fn ensure_cred(&self, session_id: &str, cwd: PathBuf) -> Option<PathBuf> {
@@ -170,12 +170,17 @@ impl BgMcpServer {
     ) -> Result<String, String> {
         match tool {
             "mesh_bg_run" => {
-                let req_id = optional_req_id(args);
-                if let Some(id) = req_id
-                    && let Some(cached) = self.dedup.get(sid, tool, id)
-                {
-                    return serde_json::to_string_pretty(&cached).map_err(|e| e.to_string());
-                }
+                let req_id = optional_req_id(args)?;
+                let guard = match req_id {
+                    Some(id) => match self.dedup.reserve(sid, tool, id).await {
+                        Ok(g) => Some(g),
+                        Err(cached) => {
+                            return serde_json::to_string_pretty(&cached)
+                                .map_err(|e| e.to_string());
+                        }
+                    },
+                    None => None,
+                };
                 let cmd = args
                     .get("command")
                     .and_then(Value::as_str)
@@ -194,18 +199,23 @@ impl BgMcpServer {
                     .map_err(|e| e.to_string())?;
                 let payload =
                     with_next_hint(serde_json::to_value(&info).map_err(|e| e.to_string())?);
-                if let Some(id) = req_id {
-                    self.dedup.insert(sid, tool, id, payload.clone());
+                if let Some(g) = guard {
+                    g.complete(payload.clone());
                 }
                 serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
             }
             "mesh_bg_timer" => {
-                let req_id = optional_req_id(args);
-                if let Some(id) = req_id
-                    && let Some(cached) = self.dedup.get(sid, tool, id)
-                {
-                    return serde_json::to_string_pretty(&cached).map_err(|e| e.to_string());
-                }
+                let req_id = optional_req_id(args)?;
+                let guard = match req_id {
+                    Some(id) => match self.dedup.reserve(sid, tool, id).await {
+                        Ok(g) => Some(g),
+                        Err(cached) => {
+                            return serde_json::to_string_pretty(&cached)
+                                .map_err(|e| e.to_string());
+                        }
+                    },
+                    None => None,
+                };
                 let delay_secs = args
                     .get("delay_secs")
                     .and_then(Value::as_u64)
@@ -224,8 +234,8 @@ impl BgMcpServer {
                     .map_err(|e| e.to_string())?;
                 let payload =
                     with_next_hint(serde_json::to_value(&info).map_err(|e| e.to_string())?);
-                if let Some(id) = req_id {
-                    self.dedup.insert(sid, tool, id, payload.clone());
+                if let Some(g) = guard {
+                    g.complete(payload.clone());
                 }
                 serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
             }
@@ -279,8 +289,9 @@ impl BgMcpServer {
         }
     }
 
+    /// 惰性返回停机通知适配器（仅在外部测试/兼容调用时按需创建，不在 `start` 时空跑转发协程）。
     pub fn shutdown_handle(&self) -> Arc<Notify> {
-        Arc::clone(&self.shutdown)
+        self.bg.shutdown_handle()
     }
 }
 
@@ -306,11 +317,8 @@ pub async fn run_bg_mcp(addr: &str, token: &str) -> Result<(), String> {
     .await
 }
 
-fn optional_req_id(args: &Value) -> Option<&str> {
-    args.get("client_request_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+fn optional_req_id(args: &Value) -> Result<Option<&str>, String> {
+    validate_request_id(args.get("client_request_id").and_then(Value::as_str))
 }
 
 fn tool_definitions() -> Value {

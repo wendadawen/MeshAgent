@@ -108,3 +108,57 @@ async fn restart_reaps_stale_group_only_when_identity_matches() -> Result<(), St
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn runtime_exited_leader_reaps_orphan_grandchild_holding_stdout() -> Result<(), String> {
+    let data = TestDir::new("runtime-orphan");
+    let mut h = RecoveryHarness::open(data.path());
+    // 子 shell 启动孙子进程 `/bin/sleep 30` 后立即退出，孙子进程仍继承 stdout 管道。
+    let info = h
+        .mgr
+        .spawn_command(
+            "s1",
+            data.path().to_path_buf(),
+            Some("orphan".into()),
+            "/bin/sleep 30 & echo $!".into(),
+            true,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let leader_pid = info.pid.ok_or("缺少组长 PID")?;
+
+    // 等待后台任务收尾并触发完工唤醒（drain_log_pumps 500ms 超时后应清理同 PGID 孙子进程）。
+    tokio::time::timeout(Duration::from_secs(5), h.wake_rx.recv())
+        .await
+        .map_err(|_| "等待孤儿孙子进程任务收尾超时".to_owned())?
+        .ok_or("唤醒通道提前关闭")?;
+
+    let (log, _) = h
+        .mgr
+        .read_log("s1", &info.id, 1024)
+        .await
+        .map_err(|e| e.to_string())?;
+    let grandchild_pid: u32 = log
+        .trim()
+        .parse()
+        .map_err(|e| format!("无法解析孙子进程 PID ({log:?}): {e}"))?;
+
+    // 确认整个进程组及孙子进程已被系统回收（给内核极短调度窗口完成 SIGKILL 回收）。
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let rows = mesh_execution::snapshot_processes()
+                .await
+                .unwrap_or_default();
+            let alive = rows
+                .iter()
+                .any(|r| r.pgid == leader_pid || r.pid == grandchild_pid);
+            if !alive {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| format!("孙子进程 {grandchild_pid} (pgid={leader_pid}) 未被回收"))?;
+    Ok(())
+}

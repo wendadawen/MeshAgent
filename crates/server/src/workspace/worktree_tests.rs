@@ -113,6 +113,8 @@ async fn create_list_protect_dirty_and_prune_managed_worktrees() -> TestRes {
             .iter()
             .any(|w| w.path == wt_dirty.path && w.dirty && w.active_sessions == 1)
     );
+    // 主仓库活跃会话计数不得重复计入 `.meshagent-worktrees/` 子树中的会话。
+    assert!(listed.iter().any(|w| w.is_main && w.active_sessions == 0));
 
     // 4) Prune 自动清理干净孤儿 Worktree，跳过脏 Worktree
     let (removed, skipped) = prune_worktrees(&canon_repo, &[]).await?;
@@ -121,11 +123,53 @@ async fn create_list_protect_dirty_and_prune_managed_worktrees() -> TestRes {
     assert!(!Path::new(&wt_clean.path).exists());
     assert!(Path::new(&wt_dirty.path).exists());
 
+    // 5) cleanup_archived_worktree 仅回收干净受管 Worktree，脏目录与主仓库安全跳过
+    let wt_arch = create_worktree(&canon_repo, Some("wt/arch"), None).await?;
+    let (arch_removed, _) = super::cleanup_archived_worktree(Path::new(&wt_arch.path), &[]).await?;
+    assert!(arch_removed);
+    assert!(!Path::new(&wt_arch.path).exists());
+    let (dirty_removed, _) =
+        super::cleanup_archived_worktree(Path::new(&wt_dirty.path), &[]).await?;
+    assert!(!dirty_removed);
+    let (main_removed, _) = super::cleanup_archived_worktree(&canon_repo, &[]).await?;
+    assert!(!main_removed);
+
     // 清理测试脏目录
     git(
         &canon_repo,
         &["worktree", "remove", "--force", &wt_dirty.path],
     );
     let _ = std::fs::remove_dir_all(&repo);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn is_inside_managed_dir_rejects_symlink_and_nested_subdir() -> TestRes {
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!("mesh-wt-sym-{}", uuid::Uuid::new_v4()));
+    let external = std::env::temp_dir().join(format!("mesh-wt-ext-{}", uuid::Uuid::new_v4()));
+    let repo_sym = root.join("repo_sym");
+    let repo_real = root.join("repo_real");
+    std::fs::create_dir_all(&repo_sym)?;
+    std::fs::create_dir_all(external.join("user-wt"))?;
+    symlink(&external, repo_sym.join(".meshagent-worktrees"))?;
+
+    // 托管目录为指向外部的软链时必须拒绝
+    assert!(!super::is_inside_managed_dir(
+        &repo_sym,
+        &external.join("user-wt")
+    ));
+
+    // 正常受管目录仅接受直接子目录，拒绝更深层嵌套子目录
+    let direct = repo_real.join(".meshagent-worktrees/wt-1");
+    let nested = direct.join("sub");
+    std::fs::create_dir_all(&nested)?;
+    assert!(super::is_inside_managed_dir(&repo_real, &direct));
+    assert!(!super::is_inside_managed_dir(&repo_real, &nested));
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&external);
     Ok(())
 }

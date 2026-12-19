@@ -1,6 +1,7 @@
-//! 极简回环 CDP 代理：带令牌校验并按需拉起 Hub 托管隔离 Chrome，透明透传 `@playwright/mcp` 流量并刷新活跃时间。
+//! 极简回环 CDP 代理：复用常量时间令牌簿与并发连接上限，按需拉起 Hub 托管隔离 Chrome，
+//! 支持按会话即时踢断吊销连接、严格人机控制权锁拦截、AI 光标精确归属与新建标签配额纳管。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -11,7 +12,7 @@ use mesh_protocol::ExternalMcpServer;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{
     Message,
@@ -19,9 +20,8 @@ use tokio_tungstenite::tungstenite::{
     http::StatusCode,
     protocol::WebSocketConfig,
 };
-use uuid::Uuid;
 
-use crate::workspace::loopback_mcp::arm_shutdown;
+use crate::workspace::loopback_mcp::{TokenBook, arm_shutdown};
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web::WebPreviewManager;
 use crate::workspace::web_control::{
@@ -36,15 +36,16 @@ use handshake::{PrefixedStream, accept_loop, handle_conn};
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HTTP_REQ_BYTES: usize = 8192;
-
-#[derive(Default)]
-struct TokenBook(HashMap<String, String>, HashMap<String, String>);
+const MAX_CONCURRENT_CONNS: usize = 64;
+const MAX_TRACKED_CDP_SESSIONS: usize = 256;
+const MAX_PENDING_CREATE_IDS: usize = 64;
 
 /// Hub 托管的回环 CDP 代理（仅监听本机回环、按需唤醒浏览器、透明双向转发）。
 pub struct WebCdpProxy {
     addr: SocketAddr,
     web: WebPreviewManager,
-    tokens: StdMutex<TokenBook>,
+    /// 复用 `loopback_mcp::TokenBook` 常量时间比对，元数据为按 `owner_id` 隔离的吊销通知通道。
+    tokens: StdMutex<TokenBook<watch::Sender<bool>>>,
     shutdown: Arc<Notify>,
 }
 
@@ -65,15 +66,21 @@ impl WebCdpProxy {
         });
         let p = Arc::clone(&proxy);
         let stop = arm_shutdown(&shutdown);
+        let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
         tokio::spawn(async move {
             let (running, _) = watch::channel(());
             accept_loop(
                 stop,
                 || listener.accept(),
                 |(stream, _)| {
+                    let Ok(permit) = Arc::clone(&limiter).try_acquire_owned() else {
+                        drop(stream);
+                        return;
+                    };
                     let conn = handle_conn(Arc::clone(&p), stream);
                     let mut stop = running.subscribe();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         tokio::select! { _ = stop.changed() => {}, _ = conn => {} }
                     });
                 },
@@ -90,12 +97,7 @@ impl WebCdpProxy {
     /// 为指定会话签发或复用回环 `--cdp-endpoint` 地址。
     pub fn endpoint_for_owner(&self, owner_id: &str) -> String {
         let mut book = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-        let tok = book.0.get(owner_id).cloned().unwrap_or_else(|| {
-            let tok = Uuid::new_v4().simple().to_string();
-            book.0.insert(owner_id.to_owned(), tok.clone());
-            book.1.insert(tok.clone(), owner_id.to_owned());
-            tok
-        });
+        let tok = book.ensure_in_memory_with(owner_id, || watch::channel(false).0);
         format!("http://127.0.0.1:{}/{tok}", self.addr.port())
     }
 
@@ -115,17 +117,22 @@ impl WebCdpProxy {
         })
     }
 
-    /// 归档根会话时吊销其 CDP 代理令牌，防止令牌表无限增长。
+    /// 归档根会话时吊销其 CDP 代理令牌并即时踢断该会话全部活跃 WebSocket 连接。
     pub fn revoke_owner(&self, owner_id: &str) {
-        let mut book = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tok) = book.0.remove(owner_id) {
-            book.1.remove(&tok);
+        let cancel = self
+            .tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revoke_returning_meta(owner_id);
+        if let Some(tx) = cancel {
+            tx.send_replace(true);
         }
     }
 
-    fn resolve_token(&self, token: &str) -> Option<String> {
+    fn resolve_token(&self, token: &str) -> Option<(String, watch::Receiver<bool>)> {
         let book = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-        book.1.get(token).cloned()
+        book.resolve(token)
+            .map(|(owner, tx)| (owner.to_owned(), tx.subscribe()))
     }
 }
 
@@ -193,7 +200,7 @@ async fn handle_http(proxy: Arc<WebCdpProxy>, mut stream: TcpStream, req: &str) 
 }
 
 async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
-    let mut target_info: Option<(String, String)> = None;
+    let mut target_info: Option<(String, watch::Receiver<bool>, String)> = None;
     let mut cfg = WebSocketConfig::default();
     // tokio-tungstenite 默认不启用 permessage-deflate，避免对已压缩 JPEG/WebP 帧做无效二次压缩膨胀。
     cfg.max_message_size = Some(16 << 20);
@@ -209,18 +216,21 @@ async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
             if !rest.starts_with("devtools/browser/") && !rest.starts_with("devtools/page/") {
                 return Err(ws_err(StatusCode::NOT_FOUND, "unsupported cdp path"));
             }
-            let Some(owner_id) = proxy.resolve_token(token) else {
+            let Some((owner_id, revoked_rx)) = proxy.resolve_token(token) else {
                 return Err(ws_err(StatusCode::FORBIDDEN, "forbidden"));
             };
-            target_info = Some((owner_id, rest.to_owned()));
+            target_info = Some((owner_id, revoked_rx, rest.to_owned()));
             Ok(resp)
         },
         Some(cfg),
     )
     .await;
-    let (Ok(client_ws), Some((owner_id, rest))) = (accept, target_info) else {
+    let (Ok(client_ws), Some((owner_id, mut revoked_rx, rest))) = (accept, target_info) else {
         return;
     };
+    if *revoked_rx.borrow() {
+        return;
+    }
     let Ok(info) = proxy.web.ensure_browser().await else {
         return;
     };
@@ -238,8 +248,15 @@ async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
     let (mut c_sink, mut c_rx) = client_ws.split();
     let (mut u_sink, mut u_rx) = up_ws.split();
     let mut last_pointer_at: Option<tokio::time::Instant> = None;
+    let mut session_targets: HashMap<String, String> = HashMap::new();
+    let mut pending_create_ids: HashSet<u64> = HashSet::new();
     loop {
         tokio::select! {
+            biased;
+            _ = wait_revoked(&mut revoked_rx) => {
+                let _ = send_ws_timed(&mut c_sink, Message::Close(None)).await;
+                break;
+            }
             msg = c_rx.next() => match msg {
                 Some(Ok(m)) => {
                     proxy.web.touch_activity();
@@ -248,12 +265,22 @@ async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
                         && let Ok(val) = serde_json::from_str::<Value>(txt)
                         && let Some(method) = val.get("method").and_then(Value::as_str)
                     {
-                        if proxy.web.is_human_locked(&owner_id) && is_cdp_write_method(method) {
+                        let target_id = resolve_cdp_target_id(&val, &session_targets, &page_target_id);
+                        if should_block_for_human_lock(&proxy.web, &owner_id, method, target_id).await {
                             let err = human_lock_error_response(val.get("id"), val.get("sessionId"));
                             if !send_ws_timed(&mut c_sink, Message::Text(err.to_string().into())).await {
                                 break;
                             }
                             continue;
+                        }
+                        if method == "Target.createTarget" {
+                            proxy.web.enforce_ai_tab_quota(&owner_id).await;
+                            if let Some(req_id) = val.get("id").and_then(Value::as_u64) {
+                                if pending_create_ids.len() >= MAX_PENDING_CREATE_IDS {
+                                    pending_create_ids.clear();
+                                }
+                                pending_create_ids.insert(req_id);
+                            }
                         }
                         if let Some(params) = val.get("params")
                             && let Some((x, y, action)) = extract_agent_pointer(method, params)
@@ -263,7 +290,7 @@ async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
                                 && last_pointer_at.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(80));
                             if !throttle {
                                 last_pointer_at = Some(now);
-                                proxy.web.notify_agent_pointer(&owner_id, &page_target_id, x, y, action);
+                                proxy.web.notify_agent_pointer(&owner_id, target_id, x, y, action);
                             }
                         }
                     }
@@ -275,6 +302,18 @@ async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
             },
             msg = u_rx.next() => match msg {
                 Some(Ok(m)) => {
+                    if let Message::Text(ref txt) = m
+                        && let Ok(val) = serde_json::from_str::<Value>(txt)
+                    {
+                        track_upstream_cdp_events(
+                            &proxy.web,
+                            &owner_id,
+                            &val,
+                            &mut session_targets,
+                            &mut pending_create_ids,
+                        )
+                        .await;
+                    }
                     let closing = matches!(m, Message::Close(_));
                     if !send_ws_timed(&mut c_sink, m).await || closing {
                         break;
@@ -284,6 +323,94 @@ async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
             },
         }
     }
+}
+
+fn resolve_cdp_target_id<'a>(
+    val: &'a Value,
+    session_targets: &'a HashMap<String, String>,
+    page_target_id: &'a str,
+) -> &'a str {
+    if let Some(sid) = val.get("sessionId").and_then(Value::as_str)
+        && let Some(tid) = session_targets.get(sid)
+    {
+        return tid.as_str();
+    }
+    if let Some(tid) = val.pointer("/params/targetId").and_then(Value::as_str)
+        && !tid.is_empty()
+    {
+        return tid;
+    }
+    page_target_id
+}
+
+async fn should_block_for_human_lock(
+    web: &WebPreviewManager,
+    owner_id: &str,
+    method: &str,
+    target_id: &str,
+) -> bool {
+    if !is_cdp_write_method(method) {
+        return false;
+    }
+    if web.is_human_locked(owner_id) {
+        return true;
+    }
+    if !web.has_any_human_lock() {
+        return false;
+    }
+    // 任意会话持有人机锁时，跨会话禁止关闭浏览器或向无明确目标的全局写域下发指令。
+    if method == "Browser.close" || (target_id.is_empty() && method != "Target.createTarget") {
+        return true;
+    }
+    if !target_id.is_empty() && web.is_target_human_locked(target_id).await {
+        return true;
+    }
+    false
+}
+
+async fn track_upstream_cdp_events(
+    web: &WebPreviewManager,
+    owner_id: &str,
+    val: &Value,
+    session_targets: &mut HashMap<String, String>,
+    pending_create_ids: &mut HashSet<u64>,
+) {
+    if let Some(id) = val.get("id").and_then(Value::as_u64)
+        && pending_create_ids.remove(&id)
+        && let Some(tid) = val.pointer("/result/targetId").and_then(Value::as_str)
+        && !tid.is_empty()
+    {
+        web.record_ai_tab_owner(tid, owner_id).await;
+    }
+    let Some(method) = val.get("method").and_then(Value::as_str) else {
+        return;
+    };
+    match method {
+        "Target.attachedToTarget" => {
+            if let Some(sid) = val.pointer("/params/sessionId").and_then(Value::as_str)
+                && let Some(tid) = val
+                    .pointer("/params/targetInfo/targetId")
+                    .and_then(Value::as_str)
+                && !sid.is_empty()
+                && !tid.is_empty()
+            {
+                if session_targets.len() >= MAX_TRACKED_CDP_SESSIONS {
+                    session_targets.clear();
+                }
+                session_targets.insert(sid.to_owned(), tid.to_owned());
+            }
+        }
+        "Target.detachedFromTarget" => {
+            if let Some(sid) = val.pointer("/params/sessionId").and_then(Value::as_str) {
+                session_targets.remove(sid);
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn wait_revoked(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&revoked| revoked).await;
 }
 
 fn ws_err(status: StatusCode, msg: &str) -> ErrorResponse {

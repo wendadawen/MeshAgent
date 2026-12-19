@@ -17,6 +17,7 @@ use super::{
 use crate::workspace::web_dialog::{
     build_apply_select_expr, handle_js_dialog_params, parse_file_chooser_intercepted,
     parse_js_dialog_opening, parse_select_probe_result, validate_file_input_paths,
+    validate_file_input_paths_async,
 };
 
 fn target(id: &str, url: &str) -> CdpTargetInfo {
@@ -67,6 +68,18 @@ async fn adaptive_frame_window_scales_with_rtt_and_expires_lost_acks() {
     tokio::time::advance(Duration::from_secs(3)).await;
     assert!(win.can_send(Instant::now()));
     assert_eq!(win.in_flight_len(), 0);
+
+    // 累积 ACK：确认较新帧自动清理之前跳过的旧帧；cancel_in_flight 即时撤销被覆盖帧占位。
+    let mut win2 = AdaptiveFrameWindow::new(4);
+    let t0 = Instant::now();
+    win2.on_send(10, t0);
+    win2.on_send(11, t0);
+    win2.on_send(12, t0);
+    win2.cancel_in_flight(11);
+    assert_eq!(win2.in_flight_len(), 2);
+    tokio::time::advance(Duration::from_millis(15)).await;
+    assert_eq!(win2.on_ack(12, Instant::now()), Some(15));
+    assert_eq!(win2.in_flight_len(), 0);
 }
 
 #[test]
@@ -89,6 +102,7 @@ fn control_registry_locks_writes_and_allows_reads() {
     assert_eq!(locked.holder, WebControlHolder::Human);
     assert!(reg.is_human_locked("s1"));
     assert!(!reg.is_human_locked("s2"));
+    assert!(reg.has_any_human_lock());
 
     for write_method in [
         "Input.dispatchMouseEvent",
@@ -100,23 +114,34 @@ fn control_registry_locks_writes_and_allows_reads() {
         "DOM.setFileInputFiles",
         "Target.createTarget",
         "Target.closeTarget",
+        "Target.sendMessageToTarget",
+        "Runtime.evaluate",
+        "Runtime.callFunctionOn",
+        "Network.setCookie",
+        "Storage.clearDataForOrigin",
+        "DOMStorage.setDOMStorageItem",
+        "Browser.close",
     ] {
         assert!(
             is_cdp_write_method(write_method),
-            "应拦截写操作 {write_method}"
+            "人工锁期间必须拦截写/执行方法 {write_method}"
         );
     }
     for read_method in [
+        "Page.enable",
         "Page.captureScreenshot",
         "Accessibility.getFullAXTree",
         "DOM.getDocument",
-        "Runtime.evaluate",
+        "DOM.describeNode",
+        "Target.getTargets",
+        "Target.attachToTarget",
+        "Runtime.enable",
         "Page.getNavigationHistory",
         "Console.enable",
     ] {
         assert!(
             !is_cdp_write_method(read_method),
-            "应放行只读操作 {read_method}"
+            "人工锁期间应放行严格只读白名单方法 {read_method}"
         );
     }
 
@@ -130,6 +155,7 @@ fn control_registry_locks_writes_and_allows_reads() {
     let unlocked = reg.set("s1", WebControlHolder::Ai);
     assert_eq!(unlocked.holder, WebControlHolder::Ai);
     assert!(!reg.is_human_locked("s1"));
+    assert!(!reg.has_any_human_lock());
     reg.remove("s1");
     assert_eq!(reg.get("s1").updated_at, 0);
 }
@@ -187,6 +213,25 @@ fn session_tab_quota_reuses_blank_and_evicts_lru_idle_tabs() {
     let active = HashSet::from(["t-0".to_owned()]);
     let evict = quota.eviction_candidates("sess-a", &live, &active);
     assert_eq!(evict, vec!["t-1".to_owned(), "t-2".to_owned()]);
+
+    // 配额恰好满（len == MAX_TABS_PER_SESSION）时准备新建 1 个标签必须先腾出 1 槽，且遵守真 LRU。
+    let mut q2 = SessionTabQuota::default();
+    let mut exact = Vec::new();
+    for i in 0..MAX_TABS_PER_SESSION {
+        let id = format!("e-{i}");
+        exact.push(target(&id, "https://example.com"));
+        q2.record_tab(&id, "sess-b", (i as u64 + 1) * 100);
+    }
+    // 触摸最早创建的 e-0 后，最久未用应变为 e-1。
+    q2.touch_tab("e-0", 99_999);
+    let (reused_none, evict_one) =
+        q2.cdp_new_tab_quota_prepare("sess-b", &exact, &HashSet::new(), false, 100_000);
+    assert!(reused_none.is_none());
+    assert_eq!(evict_one, vec!["e-1".to_owned()]);
+    // 未实际关页前不得提前删除账本。
+    assert_eq!(q2.owner_of("e-1"), Some("sess-b"));
+    q2.remove_session("sess-b");
+    assert!(q2.owner_of("e-0").is_none());
 }
 
 #[test]
@@ -262,6 +307,41 @@ fn cdp_dialog_select_and_file_chooser_helpers_roundtrip_and_confine_paths() {
     assert!(validate_file_input_paths(&root, &["docs".into()]).is_err());
     assert!(validate_file_input_paths(&root, &[]).is_err());
 
+    // 敏感凭据与 `.git/` 内部文件即便在工作区内也必须被拦截。
+    std::fs::write(root.join(".env"), "SECRET=1").unwrap();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git/config"), "[core]").unwrap();
+    assert!(validate_file_input_paths(&root, &[".env".into()]).is_err());
+    assert!(validate_file_input_paths(&root, &[".git/config".into()]).is_err());
+
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[tokio::test]
+async fn validate_file_input_paths_async_blocks_data_dir_secrets() {
+    let root = std::env::temp_dir().join(format!("mesh-web-upload-async-{}", uuid::Uuid::new_v4()));
+    let secrets = root.join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    let tok = secrets.join("hub.token");
+    let ok = root.join("ok.txt");
+    std::fs::write(&tok, "secret").unwrap();
+    std::fs::write(&ok, "ok").unwrap();
+
+    // 当工作区与 data_dir 重合时，异步校验必须接入 PathPolicy 拦截 secrets 目录。
+    assert!(
+        validate_file_input_paths_async(
+            root.clone(),
+            root.clone(),
+            vec!["secrets/hub.token".into()],
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        validate_file_input_paths_async(root.clone(), root.clone(), vec!["ok.txt".into()])
+            .await
+            .is_ok()
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

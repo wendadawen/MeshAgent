@@ -220,10 +220,10 @@ impl BackgroundTaskManager {
             if !task::drain_log_pumps([out_pump, err_pump]).await
                 && matches!(outcome, CommandOutcome::Exited(_))
                 && let Some(pid) = pid
-                && let Some(expected) = task_run.pid_start.as_deref()
-                && mesh_execution::start_identity(pid).await.as_deref() == Some(expected)
+                && task::has_live_process_group(pid).await
             {
-                // 排空等待后先核验启动标识再清理残留进程组，避免 PID 复用误杀无关进程。
+                // 组长进程已被 child.wait() 回收，但未退出的孙子进程仍保有同 PGID；
+                // POSIX 内核在进程组存活期间不复用该 PGID，核实存在同组存活进程后再强清。
                 mesh_execution::kill_process_group_now(pid);
             }
             let ctx = TaskCtx {

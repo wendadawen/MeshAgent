@@ -66,12 +66,12 @@ pub fn arm_shutdown(notify: &Arc<Notify>) -> impl Future<Output = ()> + Send + U
 /// 令牌簿条目。
 struct TokenEntry<Meta> {
     value: String,
-    file: PathBuf,
+    file: Option<PathBuf>,
     meta: Meta,
 }
 
-/// 按键（父会话/会话编号）隔离的环回鉴权令牌簿：签发时原子落盘 `0600` 私有文件，
-/// 吊销与停机时回收文件；`Meta` 为令牌绑定的额外上下文（如会话工作目录）。
+/// 按键（父会话/会话编号）隔离的环回鉴权令牌簿：支持落盘 `0600` 私有文件或纯内存签发，
+/// 统一采用常量时间比对，吊销与停机时自动回收凭据文件。
 pub struct TokenBook<Meta> {
     entries: HashMap<String, TokenEntry<Meta>>,
 }
@@ -88,10 +88,11 @@ impl<Meta> TokenBook<Meta> {
     /// 为 `key` 签发或复用令牌，落盘到 `dir/<prefix><key>.token` 并刷新绑定元数据；写盘失败返回 `None`。
     pub fn ensure(&mut self, key: &str, dir: &Path, prefix: &str, meta: Meta) -> Option<PathBuf> {
         if let Some(entry) = self.entries.get_mut(key)
-            && write_private_atomic(&entry.file, entry.value.as_bytes()).is_ok()
+            && let Some(file) = entry.file.as_ref()
+            && write_private_atomic(file, entry.value.as_bytes()).is_ok()
         {
             entry.meta = meta;
-            return Some(entry.file.clone());
+            return Some(file.clone());
         }
         let value = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let safe_key: String = key
@@ -110,11 +111,28 @@ impl<Meta> TokenBook<Meta> {
             key.to_owned(),
             TokenEntry {
                 value,
-                file: file.clone(),
+                file: Some(file.clone()),
                 meta,
             },
         );
         Some(file)
+    }
+
+    /// 为 `key` 签发或复用纯内存令牌（不落盘）；仅首次创建时调用 `make_meta` 生成绑定元数据。
+    pub fn ensure_in_memory_with(&mut self, key: &str, make_meta: impl FnOnce() -> Meta) -> String {
+        if let Some(entry) = self.entries.get(key) {
+            return entry.value.clone();
+        }
+        let value = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        self.entries.insert(
+            key.to_owned(),
+            TokenEntry {
+                value: value.clone(),
+                file: None,
+                meta: make_meta(),
+            },
+        );
+        value
     }
 
     /// 常量时间比对并反查令牌绑定的键与元数据（遍历全部条目，不按命中位置短路）。
@@ -128,17 +146,26 @@ impl<Meta> TokenBook<Meta> {
         matched
     }
 
+    /// 吊销单个键的令牌，回收凭据文件并返回绑定的元数据（便于通知取消通道）。
+    pub fn revoke_returning_meta(&mut self, key: &str) -> Option<Meta> {
+        let entry = self.entries.remove(key)?;
+        if let Some(file) = &entry.file {
+            remove_token_file(file);
+        }
+        Some(entry.meta)
+    }
+
     /// 吊销单个键的令牌并删除凭据文件。
     pub fn revoke(&mut self, key: &str) {
-        if let Some(entry) = self.entries.remove(key) {
-            remove_token_file(&entry.file);
-        }
+        let _ = self.revoke_returning_meta(key);
     }
 
     /// 吊销全部令牌并回收凭据文件。
     pub fn revoke_all(&mut self) {
         for (_, entry) in self.entries.drain() {
-            remove_token_file(&entry.file);
+            if let Some(file) = &entry.file {
+                remove_token_file(file);
+            }
         }
     }
 
@@ -186,8 +213,15 @@ pub async fn serve_loopback_rpc<F, Fut>(
             _ = &mut shutdown => break,
             res = listener.accept() => res,
         };
-        let Ok((stream, _)) = accepted else {
-            continue;
+        let (stream, _) = match accepted {
+            Ok(pair) => pair,
+            Err(err) => {
+                warn!("环回 RPC accept 失败，50ms 后重试: {err}");
+                tokio::select! {
+                    _ = &mut shutdown => break,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                }
+            }
         };
         let Ok(permit) = Arc::clone(&limiter).try_acquire_owned() else {
             drop(stream);

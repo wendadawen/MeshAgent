@@ -152,20 +152,10 @@ async fn mock_managed_browser(
 }
 
 #[tokio::test]
-async fn new_removes_legacy_web_tabs_json_and_status_never_spawns_chrome() {
+async fn browser_status_when_stopped_never_spawns_chrome() {
     let dir = std::env::temp_dir().join(format!("mesh-web-clean-{}", uuid::Uuid::new_v4()));
-    let runtime = dir.join("runtime");
-    std::fs::create_dir_all(&runtime).expect("mkdir");
-    let legacy = runtime.join("web-tabs.json");
-    std::fs::write(
-        &legacy,
-        r#"{"tabs":{"old":{"owner_id":"s1","url":"https://a.com"}}}"#,
-    )
-    .expect("write legacy");
-
     let (tx, _) = broadcast::channel(8);
     let mgr = WebPreviewManager::new(dir.clone(), tx);
-    assert!(!legacy.exists(), "启动时应自动清除旧版 web-tabs.json");
 
     let status = mgr.browser_status().await;
     assert_eq!(status.port, 0);

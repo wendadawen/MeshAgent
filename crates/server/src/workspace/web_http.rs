@@ -84,7 +84,7 @@ pub(super) fn validate_target_id(id: &str) -> Result<&str, WorkspaceError> {
     Ok(trimmed)
 }
 
-fn parse_loopback_authority(authority: &str) -> Result<(String, u16), WorkspaceError> {
+pub(super) fn parse_loopback_authority(authority: &str) -> Result<(String, u16), WorkspaceError> {
     if authority.is_empty() || authority.contains('@') || has_forbidden_ctrl_or_ws(authority) {
         return Err(WorkspaceError::InvalidPath(
             "安全限制：不允许包含凭据或非法主机格式".into(),
@@ -212,19 +212,24 @@ pub(super) async fn cdp_http_request(
     Ok((status, body))
 }
 
-pub(super) fn percent_encode_query(raw: &str) -> String {
+/// 统一百分比编码：保留 RFC 3986 非保留字符及调用方指定的额外安全字节（如路径 `/`、` :`）。
+pub(super) fn percent_encode(raw: &str, extra_safe: &[u8]) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => {
-                out.push_str(&format!("%{b:02X}"));
-            }
+        if b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~')
+            || extra_safe.contains(&b)
+        {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
         }
     }
     out
+}
+
+pub(super) fn percent_encode_query(raw: &str) -> String {
+    percent_encode(raw, &[])
 }
 
 /// 查询指定回环 CDP 端口的 `/json/version` 元数据。

@@ -322,17 +322,16 @@ fn encode_snapshot(snapshot: &SessionSnapshot) -> io::Result<Vec<u8>> {
         let budget = remaining / (count - i);
         let mut start = 0;
         let mut used = size;
+        let mut tail = original.as_str();
         while used > budget {
             start += (original.len() - start).div_ceil(2);
-            while !original.is_char_boundary(start) {
-                start += 1;
-            }
-            used = serde_json::to_vec(&original[start..])
-                .map_err(io::Error::other)?
-                .len()
-                - 2;
+            let (slice, _) =
+                super::guard::truncate_utf8_tail(original, original.len().saturating_sub(start));
+            tail = slice;
+            start = original.len() - tail.len();
+            used = serde_json::to_vec(tail).map_err(io::Error::other)?.len() - 2;
         }
-        record.log.push_str(&original[start..]);
+        record.log.push_str(tail);
         record.log_truncated |= start > 0;
         remaining -= used;
     }

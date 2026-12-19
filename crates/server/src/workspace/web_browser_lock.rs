@@ -5,8 +5,12 @@
 use std::path::Path;
 
 #[cfg(unix)]
+use std::process::Stdio;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
+use mesh_execution::ProcessSignal;
 #[cfg(unix)]
 use tokio::process::Command;
 
@@ -133,9 +137,9 @@ pub(super) async fn reclaim_stale_profile_lock(profile_dir: &Path) -> bool {
         }
     }
 
-    send_signal(pid, "-TERM").await;
+    let _ = mesh_execution::kill_pid(pid, ProcessSignal::Term);
     if !wait_process_exit(pid, TERM_WAIT).await {
-        send_signal(pid, "-KILL").await;
+        let _ = mesh_execution::kill_pid(pid, ProcessSignal::Kill);
         if !wait_process_exit(pid, KILL_WAIT).await {
             tracing::warn!(pid, "等待孤儿隔离浏览器退出超时");
             return false;
@@ -152,15 +156,15 @@ pub(super) async fn reclaim_stale_profile_lock(_profile_dir: &Path) -> bool {
 
 #[cfg(unix)]
 async fn read_process_cmdline(pid: u32) -> Option<String> {
-    let output = tokio::time::timeout(
-        PS_TIMEOUT,
-        Command::new("ps")
-            .args(["-ww", "-p", &pid.to_string(), "-o", "args="])
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let mut cmd = Command::new("/bin/ps");
+    cmd.args(["-ww", "-p", &pid.to_string(), "-o", "args="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(PS_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -169,26 +173,8 @@ async fn read_process_cmdline(pid: u32) -> Option<String> {
 }
 
 #[cfg(unix)]
-async fn send_signal(pid: u32, signal: &str) {
-    let _ = tokio::time::timeout(
-        PS_TIMEOUT,
-        Command::new("kill")
-            .args([signal, &pid.to_string()])
-            .status(),
-    )
-    .await;
-}
-
-#[cfg(unix)]
 async fn process_alive(pid: u32) -> bool {
-    matches!(
-        tokio::time::timeout(
-            PS_TIMEOUT,
-            Command::new("kill").args(["-0", &pid.to_string()]).status(),
-        )
-        .await,
-        Ok(Ok(status)) if status.success()
-    )
+    mesh_execution::process_identity(pid).await.is_some()
 }
 
 #[cfg(unix)]

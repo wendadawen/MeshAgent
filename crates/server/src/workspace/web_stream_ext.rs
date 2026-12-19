@@ -61,19 +61,52 @@ pub(super) struct FramePayload<'a> {
     pub(super) url: &'a str,
     pub(super) width: u32,
     pub(super) height: u32,
-    pub(super) frame_id: Option<u64>,
 }
 
-pub(super) fn publish_frame(
+/// 推流循环内的去重、自适应帧窗与画质状态集合（避免散落状态与过长参数列表）。
+pub(super) struct FrameStreamState {
+    pub(super) window: AdaptiveFrameWindow,
+    pub(super) applied_quality: u8,
+    pub(super) dedup: FrameDedup,
+    pub(super) next_frame_id: u64,
+    pub(super) track_window: bool,
+}
+
+impl FrameStreamState {
+    pub(super) fn new(track_window: bool) -> Self {
+        let window = AdaptiveFrameWindow::default();
+        let applied_quality = window.target_jpeg_quality();
+        Self {
+            window,
+            applied_quality,
+            dedup: FrameDedup::default(),
+            next_frame_id: 1,
+            track_window,
+        }
+    }
+
+    pub(super) fn reset_for_transition(&mut self) {
+        self.window.reset_in_flight();
+        self.dedup.reset();
+    }
+}
+
+/// 先做帧内容去重，再登记自适应在途帧窗并发布至单槽缓冲；
+/// 若覆盖了尚未取走的旧帧，立即撤销旧 `frame_id` 占位，避免触发 2s 假死与伪 RTT 缩窗。
+pub(super) fn publish_stream_frame(
     frames: &WebFrames,
     ctx: &CdpLoopCtx,
-    dedup: &mut FrameDedup,
+    state: &mut FrameStreamState,
+    now: Instant,
     payload: FramePayload<'_>,
-) {
-    if dedup.is_duplicate(&payload.data) {
-        return;
+) -> bool {
+    if state.dedup.is_duplicate(&payload.data) {
+        return false;
     }
-    frames.publish(
+    let frame_id = state
+        .track_window
+        .then(|| register_stream_emit(&mut state.window, &mut state.next_frame_id, now));
+    let overwritten = frames.publish(
         ctx.generation,
         EventEnvelope {
             seq: 0,
@@ -86,10 +119,14 @@ pub(super) fn publish_frame(
                 image_base64: payload.data,
                 width: payload.width,
                 height: payload.height,
-                frame_id: payload.frame_id,
+                frame_id,
             },
         },
     );
+    if let Some(dropped_fid) = overwritten {
+        state.window.cancel_in_flight(dropped_fid);
+    }
+    true
 }
 
 /// 生成单条 CDP JSON-RPC 文本帧。
@@ -154,27 +191,47 @@ pub(super) fn maybe_probe_select_on_click(
     ))
 }
 
+/// 检测当前目标 JPEG 质量是否与已应用质量档位不同；变化时返回重启 screencast 所需的指令对。
+pub(super) fn maybe_sync_quality(
+    window: &AdaptiveFrameWindow,
+    applied_quality: &mut u8,
+    vp: CdpViewport,
+    next_id: &mut u64,
+) -> Option<[tokio_tungstenite::tungstenite::Message; 2]> {
+    let next_q = window.target_jpeg_quality();
+    if next_q == *applied_quality {
+        return None;
+    }
+    *applied_quality = next_q;
+    let stop_id = *next_id;
+    let start_id = *next_id + 1;
+    *next_id += 2;
+    Some([
+        cdp_msg(stop_id, "Page.stopScreencast", json!({})),
+        cdp_msg(
+            start_id,
+            "Page.startScreencast",
+            crate::workspace::web_cdp::screencast_params_with_quality(vp, next_q),
+        ),
+    ])
+}
+
 /// 把扩展控制指令翻译为 CDP 消息；非扩展指令原样返回 `Err(ctrl)` 交回主循环处理。
 pub(super) fn translate_ext_control(
     ctrl: CdpControl,
     next_id: &mut u64,
-    window: &mut AdaptiveFrameWindow,
+    state: &mut FrameStreamState,
+    vp: CdpViewport,
     now: tokio::time::Instant,
-) -> Result<Option<(tokio_tungstenite::tungstenite::Message, Option<u8>)>, CdpControl> {
+) -> Result<Vec<tokio_tungstenite::tungstenite::Message>, CdpControl> {
     match ctrl {
         CdpControl::FrameAck { frame_id } => {
-            let prev_q = window.target_jpeg_quality();
-            window.on_ack(frame_id, now);
-            let next_q = window.target_jpeg_quality();
-            if (prev_q as i16 - next_q as i16).abs() >= 10 {
-                let id = *next_id;
-                *next_id += 1;
-                return Ok(Some((
-                    cdp_msg(id, "Page.stopScreencast", json!({})),
-                    Some(next_q),
-                )));
-            }
-            Ok(None)
+            state.window.on_ack(frame_id, now);
+            Ok(
+                maybe_sync_quality(&state.window, &mut state.applied_quality, vp, next_id)
+                    .map(|pair| pair.into_iter().collect())
+                    .unwrap_or_default(),
+            )
         }
         CdpControl::HandleDialog {
             accept,
@@ -182,14 +239,11 @@ pub(super) fn translate_ext_control(
         } => {
             let id = *next_id;
             *next_id += 1;
-            Ok(Some((
-                cdp_msg(
-                    id,
-                    "Page.handleJavaScriptDialog",
-                    handle_js_dialog_params(accept, prompt_text.as_deref()),
-                ),
-                None,
-            )))
+            Ok(vec![cdp_msg(
+                id,
+                "Page.handleJavaScriptDialog",
+                handle_js_dialog_params(accept, prompt_text.as_deref()),
+            )])
         }
         CdpControl::SelectOption {
             selector_id,
@@ -198,14 +252,11 @@ pub(super) fn translate_ext_control(
             let id = *next_id;
             *next_id += 1;
             let expr = build_apply_select_expr(&selector_id, &indices);
-            Ok(Some((
-                cdp_msg(
-                    id,
-                    "Runtime.evaluate",
-                    json!({ "expression": expr, "returnByValue": true }),
-                ),
-                None,
-            )))
+            Ok(vec![cdp_msg(
+                id,
+                "Runtime.evaluate",
+                json!({ "expression": expr, "returnByValue": true }),
+            )])
         }
         CdpControl::SetFileInput {
             backend_node_id,
@@ -213,14 +264,11 @@ pub(super) fn translate_ext_control(
         } => {
             let id = *next_id;
             *next_id += 1;
-            Ok(Some((
-                cdp_msg(
-                    id,
-                    "DOM.setFileInputFiles",
-                    set_file_input_files_params(backend_node_id, &paths),
-                ),
-                None,
-            )))
+            Ok(vec![cdp_msg(
+                id,
+                "DOM.setFileInputFiles",
+                set_file_input_files_params(backend_node_id, &paths),
+            )])
         }
         other => Err(other),
     }
@@ -246,8 +294,98 @@ pub(super) fn handle_ext_cdp_message(
     }
 }
 
+/// 生成附着初始化所需的 CDP 指令队列（含可选无头拦截指令），并返回首张高分截图 ID。
+pub(super) fn build_init_msgs(
+    next_id: &mut u64,
+    vp: CdpViewport,
+    quality: u8,
+    enable_overlay: bool,
+) -> (Vec<tokio_tungstenite::tungstenite::Message>, u64) {
+    use crate::workspace::web_cdp::{
+        capture_screenshot_hi_res_params, device_metrics_params, screencast_params_with_quality,
+    };
+    let shot_id = *next_id + 5;
+    let mut msgs = vec![
+        cdp_msg(*next_id, "Page.enable", json!({})),
+        cdp_msg(
+            *next_id + 1,
+            "Input.setInterceptDrags",
+            json!({ "enabled": true }),
+        ),
+        cdp_msg(*next_id + 2, "Page.bringToFront", json!({})),
+        cdp_msg(
+            *next_id + 3,
+            "Emulation.setDeviceMetricsOverride",
+            device_metrics_params(vp),
+        ),
+        cdp_msg(
+            *next_id + 4,
+            "Page.startScreencast",
+            screencast_params_with_quality(vp, quality),
+        ),
+        cdp_msg(
+            shot_id,
+            "Page.captureScreenshot",
+            capture_screenshot_hi_res_params(),
+        ),
+    ];
+    *next_id += 6;
+    if enable_overlay {
+        msgs.extend(extra_init_msgs(next_id));
+    }
+    (msgs, shot_id)
+}
+
+/// 生成视口重排所需的 CDP 指令队列，并返回补拍高分截图 ID。
+pub(super) fn build_resize_msgs(
+    next_id: &mut u64,
+    vp: CdpViewport,
+    quality: u8,
+) -> ([tokio_tungstenite::tungstenite::Message; 4], u64) {
+    use crate::workspace::web_cdp::{
+        capture_screenshot_hi_res_params, device_metrics_params, screencast_params_with_quality,
+    };
+    let shot_id = *next_id + 3;
+    let msgs = [
+        cdp_msg(*next_id, "Page.bringToFront", json!({})),
+        cdp_msg(
+            *next_id + 1,
+            "Emulation.setDeviceMetricsOverride",
+            device_metrics_params(vp),
+        ),
+        cdp_msg(
+            *next_id + 2,
+            "Page.startScreencast",
+            screencast_params_with_quality(vp, quality),
+        ),
+        cdp_msg(
+            shot_id,
+            "Page.captureScreenshot",
+            capture_screenshot_hi_res_params(),
+        ),
+    ];
+    *next_id += 4;
+    (msgs, shot_id)
+}
+
+pub(super) fn complete_eval_reply(
+    val: &Value,
+    reply: oneshot::Sender<Result<String, WorkspaceError>>,
+) {
+    if val.get("error").is_some() || val.pointer("/result/exceptionDetails").is_some() {
+        let _ = reply.send(Err(WorkspaceError::Io("提取页面文本失败".into())));
+    } else {
+        let extracted = val
+            .pointer("/result/result/value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let _ = reply.send(Ok(extracted));
+    }
+}
+
 /// 生成附着初始化所需的额外无头拦截指令（DOM 与文件选择器拦截）。
-pub(super) fn extra_init_msgs(next_id: &mut u64) -> [tokio_tungstenite::tungstenite::Message; 2] {
+fn extra_init_msgs(next_id: &mut u64) -> [tokio_tungstenite::tungstenite::Message; 2] {
     let dom_id = *next_id;
     let file_id = *next_id + 1;
     *next_id += 2;
@@ -318,6 +456,8 @@ pub(super) async fn dispatch_extract_selection(
     true
 }
 
+const MAX_PENDING_HISTORY: usize = 16;
+
 pub(super) fn build_nav_command(
     act: crate::workspace::web_stream::CdpNav,
     next_id: u64,
@@ -328,10 +468,16 @@ pub(super) fn build_nav_command(
         CdpNav::Goto(url) => ("Page.navigate", json!({ "url": url })),
         CdpNav::Reload => ("Page.reload", json!({})),
         CdpNav::Back => {
+            if pending_history.len() >= MAX_PENDING_HISTORY {
+                pending_history.clear();
+            }
             pending_history.insert(next_id, -1);
             ("Page.getNavigationHistory", json!({}))
         }
         CdpNav::Forward => {
+            if pending_history.len() >= MAX_PENDING_HISTORY {
+                pending_history.clear();
+            }
             pending_history.insert(next_id, 1);
             ("Page.getNavigationHistory", json!({}))
         }

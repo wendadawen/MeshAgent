@@ -107,9 +107,129 @@ async fn newest_attach_wins_and_stale_detach_preserves_stream() {
     mgr.detach_for_conn(conn1).await;
     assert!(mgr.cdp_resize("tab-1", vp).await.is_ok());
 
+    // 归属校验：仅允许持有该标签的连接与会话操作，跨连接/跨会话一律拒绝。
+    assert!(mgr.cdp_resize_owned(conn2, "s1", "tab-1", vp).await.is_ok());
+    assert!(
+        mgr.cdp_resize_owned(conn1, "s1", "tab-1", vp)
+            .await
+            .is_err()
+    );
+    assert!(
+        mgr.cdp_resize_owned(conn2, "s2", "tab-1", vp)
+            .await
+            .is_err()
+    );
+
     mgr.detach_for_conn(conn2).await;
     assert!(mgr.cdp_resize("tab-1", vp).await.is_err());
 
+    mgr.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cdp_proxy_revokes_active_ws_and_enforces_cross_session_human_lock() {
+    use mesh_protocol::WebControlHolder;
+
+    let dir = std::env::temp_dir().join(format!("mesh-web-lockws-{}", uuid::Uuid::new_v4()));
+    let (tx, _) = broadcast::channel(16);
+    let mgr = WebPreviewManager::new(dir.clone(), tx);
+    let (browser, _port, _ws_rx) = mock_cdp_port("t-lock").await;
+    mgr.attach_managed_for_test(browser).await;
+    mgr.ensure_browser().await.expect("ensure");
+
+    let proxy = WebCdpProxy::start(mgr.clone()).await.expect("start proxy");
+    let ep_a = proxy.endpoint_for_owner("sess-a");
+    let ep_b = proxy.endpoint_for_owner("sess-b");
+    let uri_a: tokio_tungstenite::tungstenite::http::Uri = ep_a.parse().expect("uri a");
+    let uri_b: tokio_tungstenite::tungstenite::http::Uri = ep_b.parse().expect("uri b");
+    let port = uri_a.port_u16().expect("port");
+    let tok_a = uri_a.path().trim_matches('/');
+    let tok_b = uri_b.path().trim_matches('/');
+
+    // 登记 t-lock 归属 sess-a，并开启 sess-a 人机锁。
+    mgr.record_ai_tab_owner("t-lock", "sess-a").await;
+    mgr.set_control("sess-a", WebControlHolder::Human);
+
+    let (mut ws_a, _) = tokio_tungstenite::connect_async(format!(
+        "ws://127.0.0.1:{port}/{tok_a}/devtools/page/t-lock"
+    ))
+    .await
+    .expect("ws a");
+    let (mut ws_b, _) = tokio_tungstenite::connect_async(format!(
+        "ws://127.0.0.1:{port}/{tok_b}/devtools/page/t-lock"
+    ))
+    .await
+    .expect("ws b");
+
+    // 1) 同会话锁期间拦截 Runtime.evaluate，放行 Page.captureScreenshot。
+    ws_a.send(Message::Text(
+        json!({"id": 1, "method": "Runtime.evaluate", "params": {"expression": "1+1"}})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send eval");
+    let r1 = tokio::time::timeout(Duration::from_secs(2), ws_a.next())
+        .await
+        .expect("timeout")
+        .expect("msg")
+        .expect("ok");
+    let v1: serde_json::Value = serde_json::from_str(&r1.into_text().expect("txt")).expect("json");
+    assert_eq!(v1["error"]["data"]["reason"], "human_control_locked");
+
+    ws_a.send(Message::Text(
+        json!({"id": 2, "method": "Page.captureScreenshot", "params": {}})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send shot");
+    let r2 = tokio::time::timeout(Duration::from_secs(2), ws_a.next())
+        .await
+        .expect("timeout")
+        .expect("msg")
+        .expect("ok");
+    let v2: serde_json::Value = serde_json::from_str(&r2.into_text().expect("txt")).expect("json");
+    assert!(v2.get("result").is_some(), "只读截图应放行: {v2}");
+
+    // 2) 跨会话 sess-b 尝试关闭浏览器或写入 sess-a 被锁定的标签均被拦截。
+    for (id, method) in [(3, "Browser.close"), (4, "Page.navigate")] {
+        ws_b.send(Message::Text(
+            json!({"id": id, "method": method, "params": {}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("send b");
+        let resp = tokio::time::timeout(Duration::from_secs(2), ws_b.next())
+            .await
+            .expect("timeout")
+            .expect("msg")
+            .expect("ok");
+        let val: serde_json::Value =
+            serde_json::from_str(&resp.into_text().expect("txt")).expect("json");
+        assert_eq!(
+            val["error"]["data"]["reason"], "human_control_locked",
+            "跨会话必须拦截 {method}"
+        );
+    }
+
+    // 3) revoke_owner 必须即时踢断活跃 WS 连接。
+    proxy.revoke_owner("sess-a");
+    let closed = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(item) = ws_a.next().await {
+            if matches!(item, Ok(Message::Close(_)) | Err(_)) {
+                return true;
+            }
+        }
+        true
+    })
+    .await
+    .expect("revoke 必须即时断开活跃 WS");
+    assert!(closed);
+
+    proxy.shutdown_handle().notify_waiters();
     mgr.shutdown_all().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -16,6 +16,11 @@ pub const DEFAULT_RELEASE_GRACE: Duration = Duration::from_secs(60);
 
 /// 单个底层系统防休眠句柄（释放时必须同步回收，避免僵尸进程）。
 pub trait AwakeHandle: Send {
+    /// 非阻塞探测底层防休眠进程是否仍然存活；已提前退出时返回 `false` 以便回收重建。
+    fn is_alive(&mut self) -> bool {
+        true
+    }
+
     fn release(self: Box<Self>);
 }
 
@@ -25,6 +30,7 @@ pub type AwakeSpawner = Arc<dyn Fn() -> Option<Box<dyn AwakeHandle>> + Send + Sy
 struct Inner {
     active: usize,
     held: Option<Box<dyn AwakeHandle>>,
+    spawning: bool,
     release_gen: u64,
     release_task: Option<JoinHandle<()>>,
 }
@@ -70,6 +76,7 @@ impl KeepAwake {
             inner: Arc::new(Mutex::new(Inner {
                 active: 0,
                 held: None,
+                spawning: false,
                 release_gen: 0,
                 release_task: None,
             })),
@@ -85,15 +92,34 @@ impl KeepAwake {
     }
 
     /// 获取一份活跃租约守卫；释放该守卫时自动递减计数。
+    /// 子进程派生与清理均在锁外执行，且位于 Tokio 运行时时卸载到 `spawn_blocking`。
     pub fn acquire(self: &Arc<Self>) -> KeepAwakeGuard {
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        state.active = state.active.saturating_add(1);
-        state.release_gen = state.release_gen.wrapping_add(1);
-        if let Some(task) = state.release_task.take() {
-            task.abort();
+        let (stale, need_spawn) = {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.active = state.active.saturating_add(1);
+            state.release_gen = state.release_gen.wrapping_add(1);
+            if let Some(task) = state.release_task.take() {
+                task.abort();
+            }
+            let dead = state.held.as_mut().is_some_and(|handle| !handle.is_alive());
+            let stale = if dead { state.held.take() } else { None };
+            let need_spawn = state.held.is_none() && !state.spawning;
+            if need_spawn {
+                state.spawning = true;
+            }
+            (stale, need_spawn)
+        };
+        if let Some(h) = stale {
+            release_off_runtime(h);
         }
-        if state.held.is_none() {
-            state.held = (self.spawner)();
+        if need_spawn {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let inner = Arc::clone(&self.inner);
+                let spawner = Arc::clone(&self.spawner);
+                rt.spawn_blocking(move || complete_spawn(&inner, &spawner));
+            } else {
+                complete_spawn(&self.inner, &self.spawner);
+            }
         }
         KeepAwakeGuard {
             owner: Arc::clone(self),
@@ -164,7 +190,7 @@ impl KeepAwake {
                         }
                     };
                     if let Some(h) = handle {
-                        h.release();
+                        let _ = tokio::task::spawn_blocking(move || h.release()).await;
                     }
                 }));
                 None
@@ -174,8 +200,33 @@ impl KeepAwake {
             }
         };
         if let Some(h) = immediate {
-            h.release();
+            release_off_runtime(h);
         }
+    }
+}
+
+fn complete_spawn(inner: &Mutex<Inner>, spawner: &AwakeSpawner) {
+    let spawned = spawner();
+    let extra = {
+        let mut state = inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.spawning = false;
+        if state.active > 0 && state.held.is_none() {
+            state.held = spawned;
+            None
+        } else {
+            spawned
+        }
+    };
+    if let Some(h) = extra {
+        h.release();
+    }
+}
+
+fn release_off_runtime(handle: Box<dyn AwakeHandle>) {
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn_blocking(move || handle.release());
+    } else {
+        handle.release();
     }
 }
 
@@ -199,6 +250,19 @@ mod platform {
     }
 
     impl AwakeHandle for CaffeinateHandle {
+        fn is_alive(&mut self) -> bool {
+            let Some(child) = self.child.as_mut() else {
+                return false;
+            };
+            match child.try_wait() {
+                Ok(None) => true,
+                Ok(Some(_)) | Err(_) => {
+                    self.child = None;
+                    false
+                }
+            }
+        }
+
         fn release(mut self: Box<Self>) {
             self.stop();
         }
@@ -248,130 +312,180 @@ use self::platform::default_spawner;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::mpsc;
 
     struct MockHandle {
+        alive: Arc<AtomicBool>,
         releases: Arc<AtomicUsize>,
         released_tx: mpsc::UnboundedSender<()>,
     }
 
     impl AwakeHandle for MockHandle {
+        fn is_alive(&mut self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+
         fn release(self: Box<Self>) {
             self.releases.fetch_add(1, Ordering::SeqCst);
             let _ = self.released_tx.send(());
         }
     }
 
-    fn mock_keep_awake(
-        grace: Duration,
-    ) -> (
-        Arc<KeepAwake>,
-        Arc<AtomicUsize>,
-        Arc<AtomicUsize>,
-        mpsc::UnboundedReceiver<()>,
-    ) {
+    struct MockKit {
+        ka: Arc<KeepAwake>,
+        spawns: Arc<AtomicUsize>,
+        releases: Arc<AtomicUsize>,
+        alive: Arc<AtomicBool>,
+        spawned_rx: mpsc::UnboundedReceiver<()>,
+        released_rx: mpsc::UnboundedReceiver<()>,
+    }
+
+    fn mock_keep_awake(grace: Duration) -> MockKit {
         let spawns = Arc::new(AtomicUsize::new(0));
         let releases = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = mpsc::unbounded_channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let (stx, spawned_rx) = mpsc::unbounded_channel();
+        let (rtx, released_rx) = mpsc::unbounded_channel();
         let sp = Arc::clone(&spawns);
         let rl = Arc::clone(&releases);
+        let al = Arc::clone(&alive);
         let ka = KeepAwake::with_spawner(
             Arc::new(move || {
+                al.store(true, Ordering::SeqCst);
                 sp.fetch_add(1, Ordering::SeqCst);
+                let _ = stx.send(());
                 Some(Box::new(MockHandle {
+                    alive: Arc::clone(&al),
                     releases: Arc::clone(&rl),
-                    released_tx: tx.clone(),
+                    released_tx: rtx.clone(),
                 }))
             }),
             grace,
         );
-        (ka, spawns, releases, rx)
+        MockKit {
+            ka,
+            spawns,
+            releases,
+            alive,
+            spawned_rx,
+            released_rx,
+        }
+    }
+
+    async fn wait_holding(kit: &mut MockKit) {
+        let _ = kit.spawned_rx.recv().await;
+        while !kit.ka.is_holding() {
+            tokio::task::yield_now().await;
+        }
     }
 
     #[tokio::test(start_paused = true)]
     async fn zero_to_one_starts_and_grace_expiry_releases() {
-        let (ka, spawns, releases, mut rx) = mock_keep_awake(Duration::from_secs(60));
-        let g1 = ka.acquire();
-        let g2 = ka.acquire();
-        assert_eq!(spawns.load(Ordering::SeqCst), 1);
-        assert_eq!(releases.load(Ordering::SeqCst), 0);
-        assert_eq!(ka.active_count(), 2);
-        assert!(ka.is_holding());
+        let mut kit = mock_keep_awake(Duration::from_secs(60));
+        let g1 = kit.ka.acquire();
+        let g2 = kit.ka.acquire();
+        wait_holding(&mut kit).await;
+        assert_eq!(kit.spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(kit.releases.load(Ordering::SeqCst), 0);
+        assert_eq!(kit.ka.active_count(), 2);
+        assert!(kit.ka.is_holding());
 
         drop(g1);
-        assert_eq!(ka.active_count(), 1);
-        assert_eq!(releases.load(Ordering::SeqCst), 0);
+        assert_eq!(kit.ka.active_count(), 1);
+        assert_eq!(kit.releases.load(Ordering::SeqCst), 0);
 
         drop(g2);
-        assert_eq!(ka.active_count(), 0);
-        assert!(ka.is_holding());
-        assert_eq!(releases.load(Ordering::SeqCst), 0);
+        assert_eq!(kit.ka.active_count(), 0);
+        assert!(kit.ka.is_holding());
+        assert_eq!(kit.releases.load(Ordering::SeqCst), 0);
 
         // 宽限期内尚未释放。
         tokio::time::advance(Duration::from_secs(59)).await;
         tokio::task::yield_now().await;
-        assert_eq!(releases.load(Ordering::SeqCst), 0);
+        assert_eq!(kit.releases.load(Ordering::SeqCst), 0);
 
-        // 宽限到期自动释放。
+        // 宽限到期自动在阻塞池释放。
         tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::task::yield_now().await;
-        assert!(rx.try_recv().is_ok());
-        assert_eq!(releases.load(Ordering::SeqCst), 1);
-        assert!(!ka.is_holding());
+        assert!(kit.released_rx.recv().await.is_some());
+        assert_eq!(kit.releases.load(Ordering::SeqCst), 1);
+        assert!(!kit.ka.is_holding());
     }
 
     #[tokio::test(start_paused = true)]
     async fn reacquire_within_grace_cancels_release_without_respawn() {
-        let (ka, spawns, releases, mut rx) = mock_keep_awake(Duration::from_secs(60));
-        let g1 = ka.acquire();
-        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        let mut kit = mock_keep_awake(Duration::from_secs(60));
+        let g1 = kit.ka.acquire();
+        wait_holding(&mut kit).await;
+        assert_eq!(kit.spawns.load(Ordering::SeqCst), 1);
         drop(g1);
 
         tokio::time::advance(Duration::from_secs(30)).await;
         tokio::task::yield_now().await;
-        assert_eq!(releases.load(Ordering::SeqCst), 0);
+        assert_eq!(kit.releases.load(Ordering::SeqCst), 0);
 
-        let g2 = ka.acquire();
-        assert_eq!(spawns.load(Ordering::SeqCst), 1);
-        assert!(ka.is_holding());
+        let g2 = kit.ka.acquire();
+        assert_eq!(kit.spawns.load(Ordering::SeqCst), 1);
+        assert!(kit.ka.is_holding());
 
         // 即使越过原先的到期时间也不释放。
         tokio::time::advance(Duration::from_secs(90)).await;
         tokio::task::yield_now().await;
-        assert_eq!(releases.load(Ordering::SeqCst), 0);
-        assert!(rx.try_recv().is_err());
+        assert_eq!(kit.releases.load(Ordering::SeqCst), 0);
+        assert!(kit.released_rx.try_recv().is_err());
 
         drop(g2);
         tokio::time::advance(Duration::from_secs(61)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(releases.load(Ordering::SeqCst), 1);
-        assert!(!ka.is_holding());
+        assert!(kit.released_rx.recv().await.is_some());
+        assert_eq!(kit.releases.load(Ordering::SeqCst), 1);
+        assert!(!kit.ka.is_holding());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dead_handle_is_reclaimed_and_respawned_on_next_acquire() {
+        let mut kit = mock_keep_awake(Duration::from_secs(60));
+        let g1 = kit.ka.acquire();
+        wait_holding(&mut kit).await;
+        assert_eq!(kit.spawns.load(Ordering::SeqCst), 1);
+
+        // 模拟底层 caffeinate 子进程被外部杀死。
+        kit.alive.store(false, Ordering::SeqCst);
+        let g2 = kit.ka.acquire();
+        assert!(kit.released_rx.recv().await.is_some());
+        wait_holding(&mut kit).await;
+        assert_eq!(kit.spawns.load(Ordering::SeqCst), 2);
+        assert_eq!(kit.releases.load(Ordering::SeqCst), 1);
+
+        drop(g1);
+        drop(g2);
+        kit.ka.flush_if_idle();
+        assert_eq!(kit.releases.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(start_paused = true)]
     async fn flush_if_idle_and_drop_reclaim_immediately() {
-        let (ka, spawns, releases, mut rx) = mock_keep_awake(Duration::from_secs(60));
-        let g = ka.acquire();
-        ka.flush_if_idle();
-        assert!(ka.is_holding());
-        assert_eq!(releases.load(Ordering::SeqCst), 0);
+        let mut kit = mock_keep_awake(Duration::from_secs(60));
+        let g = kit.ka.acquire();
+        wait_holding(&mut kit).await;
+        kit.ka.flush_if_idle();
+        assert!(kit.ka.is_holding());
+        assert_eq!(kit.releases.load(Ordering::SeqCst), 0);
 
         drop(g);
-        ka.flush_if_idle();
-        assert_eq!(releases.load(Ordering::SeqCst), 1);
-        assert!(!ka.is_holding());
-        assert!(rx.try_recv().is_ok());
+        kit.ka.flush_if_idle();
+        assert_eq!(kit.releases.load(Ordering::SeqCst), 1);
+        assert!(!kit.ka.is_holding());
+        assert!(kit.released_rx.try_recv().is_ok());
 
-        // Drop 即使在宽限中（甚至仍有租约）也会立刻回收底层句柄。
-        let (ka2, spawns2, releases2, mut rx2) = mock_keep_awake(Duration::from_secs(60));
-        let g2 = ka2.acquire();
+        // Drop 即使在宽限中也会立刻回收底层句柄。
+        let mut kit2 = mock_keep_awake(Duration::from_secs(60));
+        let g2 = kit2.ka.acquire();
+        wait_holding(&mut kit2).await;
         drop(g2);
-        assert_eq!(spawns2.load(Ordering::SeqCst), 1);
-        assert_eq!(releases2.load(Ordering::SeqCst), 0);
-        drop(ka2);
-        assert_eq!(releases2.load(Ordering::SeqCst), 1);
-        assert!(rx2.try_recv().is_ok());
-        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(kit2.spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(kit2.releases.load(Ordering::SeqCst), 0);
+        drop(kit2.ka);
+        assert_eq!(kit2.releases.load(Ordering::SeqCst), 1);
+        assert!(kit2.released_rx.try_recv().is_ok());
     }
 }

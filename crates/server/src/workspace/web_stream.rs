@@ -16,10 +16,8 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_cdp::{
     CdpViewport, MAX_HI_RES_WEBP_B64_BYTES, capture_screenshot_hi_res_params,
-    capture_screenshot_jpeg_params, cdp_input_messages, device_metrics_params, merge_input,
-    screencast_params_with_quality,
+    capture_screenshot_jpeg_params, cdp_input_messages, merge_input,
 };
-use crate::workspace::web_control::{AdaptiveFrameWindow, FrameDedup};
 use crate::workspace::web_window::history_target_entry;
 
 #[cfg(test)]
@@ -137,12 +135,16 @@ where
     let (mut sink, mut stream) = ws.split();
     let mut next_id: u64 = 1;
     let send_cmd = ext::cdp_msg;
-    let mut frame_window = AdaptiveFrameWindow::default();
-    let mut dedup = FrameDedup::default();
-    let mut next_frame_id: u64 = 1;
+    let mut stream_state = ext::FrameStreamState::new(ephemeral_tx.is_some());
     let mut pending_selects: HashMap<u64, ext::SelectProbeEntry> = HashMap::new();
     let mut nav_seq = 0_u64;
-    let mut pending_shot = Some(PendingShot::new(next_id + 5, 0, nav_seq));
+    let (init_msgs, init_shot_id) = ext::build_init_msgs(
+        &mut next_id,
+        vp,
+        stream_state.applied_quality,
+        ephemeral_tx.is_some(),
+    );
+    let mut pending_shot = Some(PendingShot::new(init_shot_id, 0, nav_seq));
     let mut peeked_ctrl: Option<CdpControl> = None;
     let mut pending_evals: HashMap<u64, oneshot::Sender<Result<String, WorkspaceError>>> =
         HashMap::new();
@@ -161,40 +163,7 @@ where
     let mut last_refine_sent_at: Option<Instant> = None;
     let mut first_frame_deadline = Instant::now() + FIRST_FRAME_STALL_TIMEOUT;
     let mut refine_deadline: Option<Instant> = None;
-    let init_msgs = [
-        send_cmd(next_id, "Page.enable", json!({})),
-        send_cmd(
-            next_id + 1,
-            "Input.setInterceptDrags",
-            json!({ "enabled": true }),
-        ),
-        send_cmd(next_id + 2, "Page.bringToFront", json!({})),
-        send_cmd(
-            next_id + 3,
-            "Emulation.setDeviceMetricsOverride",
-            device_metrics_params(vp),
-        ),
-        send_cmd(
-            next_id + 4,
-            "Page.startScreencast",
-            screencast_params_with_quality(vp, frame_window.target_jpeg_quality()),
-        ),
-        send_cmd(
-            next_id + 5,
-            "Page.captureScreenshot",
-            capture_screenshot_hi_res_params(),
-        ),
-    ];
-    next_id += 6;
-    let extra_msgs = if ephemeral_tx.is_some() {
-        Some(ext::extra_init_msgs(&mut next_id))
-    } else {
-        None
-    };
-    for msg in init_msgs
-        .into_iter()
-        .chain(extra_msgs.into_iter().flatten())
-    {
+    for msg in init_msgs {
         if ctrl_rx.is_closed() {
             return CdpLoopExit::Normal;
         }
@@ -256,39 +225,38 @@ where
                 if ctrl_rx.is_closed() { break; }
                 match ctrl {
                     None => break,
-                    Some(other_ctrl) => match ext::translate_ext_control(other_ctrl, &mut next_id, &mut frame_window, Instant::now()) {
-                        Ok(Some((msg, restart_quality))) => {
-                            if !send_ws_timed(&mut sink, msg).await { return CdpLoopExit::Disconnected; }
-                            if let Some(q) = restart_quality {
-                                let start = send_cmd(next_id, "Page.startScreencast", screencast_params_with_quality(vp, q));
-                                next_id += 1;
-                                if !send_ws_timed(&mut sink, start).await { return CdpLoopExit::Disconnected; }
+                    Some(other_ctrl) => match ext::translate_ext_control(
+                        other_ctrl,
+                        &mut next_id,
+                        &mut stream_state,
+                        vp,
+                        Instant::now(),
+                    ) {
+                        Ok(msgs) => {
+                            for msg in msgs {
+                                if !send_ws_timed(&mut sink, msg).await {
+                                    return CdpLoopExit::Disconnected;
+                                }
                             }
                             continue;
                         }
-                        Ok(None) => continue,
                         Err(CdpControl::Resize(next_vp)) => {
                         if next_vp == vp {
                             continue;
                         }
                         vp = next_vp;
                         frames.invalidate(generation);
-                        dedup.reset();
+                        stream_state.reset_for_transition();
                         has_hi_res = false;
                         last_stream_emit_at = None;
                         motion_seq = motion_seq.saturating_add(1);
                         refine_deadline = None;
                         last_front_at = Some(Instant::now());
-                        let shot_id = next_id + 3;
                         nav_seq += 1;
+                        stream_state.applied_quality = stream_state.window.target_jpeg_quality();
+                        let (resize_msgs, shot_id) =
+                            ext::build_resize_msgs(&mut next_id, vp, stream_state.applied_quality);
                         pending_shot = Some(PendingShot::new(shot_id, motion_seq, nav_seq));
-                        let resize_msgs = [
-                            send_cmd(next_id, "Page.bringToFront", json!({})),
-                            send_cmd(next_id + 1, "Emulation.setDeviceMetricsOverride", device_metrics_params(vp)),
-                            send_cmd(next_id + 2, "Page.startScreencast", screencast_params_with_quality(vp, frame_window.target_jpeg_quality())),
-                            send_cmd(shot_id, "Page.captureScreenshot", capture_screenshot_hi_res_params()),
-                        ];
-                        next_id += 4;
                         for msg in resize_msgs {
                             if !send_ws_timed(&mut sink, msg).await {
                                 return CdpLoopExit::Disconnected;
@@ -353,7 +321,8 @@ where
                             first_frame_deadline = now + FIRST_FRAME_STALL_TIMEOUT;
                         }
                         frames.invalidate(generation);
-                        dedup.reset();
+                        stream_state.reset_for_transition();
+                        pending_selects.clear();
                         has_hi_res = false;
                         last_stream_emit_at = None;
                         motion_seq = motion_seq.saturating_add(1);
@@ -404,16 +373,7 @@ where
                 if let Some(id) = val.get("id").and_then(Value::as_u64)
                     && let Some(reply) = pending_evals.remove(&id)
                 {
-                    if val.get("error").is_some() || val.pointer("/result/exceptionDetails").is_some() {
-                        let _ = reply.send(Err(WorkspaceError::Io("提取页面文本失败".into())));
-                    } else {
-                        let extracted = val
-                            .pointer("/result/result/value")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        let _ = reply.send(Ok(extracted));
-                    }
+                    ext::complete_eval_reply(&val, reply);
                     continue;
                 }
                 if let Some(shot) = pending_shot.take_if(|s| val.get("id").and_then(Value::as_u64) == Some(s.id)) {
@@ -466,9 +426,19 @@ where
                             hi_res_at = Some(settled_at);
                             hi_res_motion_seq = motion_seq;
                             last_frame_at = Some(settled_at);
-                            dedup.reset();
-                            let fid = ephemeral_tx.as_ref().map(|_| ext::register_stream_emit(&mut frame_window, &mut next_frame_id, settled_at));
-                            ext::publish_frame(&frames, &ctx, &mut dedup, ext::FramePayload { data, url: &cur_url, width: vp.width, height: vp.height, frame_id: fid });
+                            stream_state.dedup.reset();
+                            ext::publish_stream_frame(
+                                &frames,
+                                &ctx,
+                                &mut stream_state,
+                                settled_at,
+                                ext::FramePayload {
+                                    data,
+                                    url: &cur_url,
+                                    width: vp.width,
+                                    height: vp.height,
+                                },
+                            );
                         } else {
                             refine_deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
                         }
@@ -495,6 +465,8 @@ where
                         .is_some();
                     if !is_subframe {
                         frames.invalidate(generation);
+                        stream_state.window.reset_in_flight();
+                        pending_selects.clear();
                         last_stream_emit_at = None;
                         nav_seq += 1;
                         cur_url = val.pointer("/params/frame/url").and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -545,23 +517,44 @@ where
                         // 超出短保护窗后页面主动发来新帧（弹窗/倒计时/动画），立刻放行不再冻屏。
                         has_hi_res = false;
                     }
-                    if last_stream_emit_at
-                        .is_some_and(|t| now.saturating_duration_since(t) < frame_window.min_frame_interval())
-                    {
+                    if last_stream_emit_at.is_some_and(|t| {
+                        now.saturating_duration_since(t) < stream_state.window.min_frame_interval()
+                    }) {
                         continue;
                     }
-                    if ephemeral_tx.is_some() && !frame_window.can_send(now) {
-                        continue;
+                    if ephemeral_tx.is_some() {
+                        let allowed = stream_state.window.can_send(now);
+                        if let Some(restart_msgs) = ext::maybe_sync_quality(
+                            &stream_state.window,
+                            &mut stream_state.applied_quality,
+                            vp,
+                            &mut next_id,
+                        ) {
+                            for msg in restart_msgs {
+                                if !send_ws_timed(&mut sink, msg).await {
+                                    return CdpLoopExit::Disconnected;
+                                }
+                            }
+                        }
+                        if !allowed {
+                            continue;
+                        }
                     }
                     if let Some(Value::String(data)) = params.get_mut("data").map(Value::take)
                         && data.len() <= MAX_CDP_FRAME_BYTES
                     {
                         let (width, height) = ext::parse_screencast_dims(params, vp.width, vp.height);
                         last_frame_at = Some(now);
-                        last_stream_emit_at = Some(now);
                         consecutive_shot_errors = 0;
-                        let fid = ephemeral_tx.as_ref().map(|_| ext::register_stream_emit(&mut frame_window, &mut next_frame_id, now));
-                        ext::publish_frame(&frames, &ctx, &mut dedup, ext::FramePayload { data, url: &cur_url, width, height, frame_id: fid });
+                        if ext::publish_stream_frame(
+                            &frames,
+                            &ctx,
+                            &mut stream_state,
+                            now,
+                            ext::FramePayload { data, url: &cur_url, width, height },
+                        ) {
+                            last_stream_emit_at = Some(now);
+                        }
                     }
                 }
             }

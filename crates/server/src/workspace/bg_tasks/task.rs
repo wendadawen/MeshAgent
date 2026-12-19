@@ -22,6 +22,7 @@ use crate::workspace::traits::WorkspaceError;
 
 pub(super) const MAX_RUNNING_PER_SESSION: usize = 16;
 pub(super) const MAX_FINISHED_PER_SESSION: usize = 20;
+pub(super) const MAX_PENDING_WAKE_PER_SESSION: usize = 32;
 const WAKE_TAIL_CHARS: usize = 3_000;
 
 pub(super) struct TaskState {
@@ -343,13 +344,23 @@ pub(super) fn check_capacity_locked(
     tasks: &HashMap<String, SessionTasks>,
     session_id: &str,
 ) -> Result<(), WorkspaceError> {
-    let running = tasks
-        .get(session_id)
-        .map(|bucket| bucket.items.iter().filter(|t| t.is_running()).count())
-        .unwrap_or(0);
+    let Some(bucket) = tasks.get(session_id) else {
+        return Ok(());
+    };
+    let running = bucket.items.iter().filter(|t| t.is_running()).count();
     if running >= MAX_RUNNING_PER_SESSION {
         return Err(WorkspaceError::InvalidPath(format!(
             "单会话最多同时运行 {MAX_RUNNING_PER_SESSION} 个后台任务"
+        )));
+    }
+    let pending_wake = bucket
+        .items
+        .iter()
+        .filter(|t| !t.is_running() && t.pending().is_some())
+        .count();
+    if pending_wake >= MAX_PENDING_WAKE_PER_SESSION {
+        return Err(WorkspaceError::InvalidPath(format!(
+            "单会话待投递唤醒积压已达上限（{MAX_PENDING_WAKE_PER_SESSION}）"
         )));
     }
     Ok(())
@@ -448,4 +459,11 @@ pub(super) async fn drain_log_pumps(mut pumps: [Option<JoinHandle<()>>; 2]) -> b
         let _ = handle.await;
     }
     drained
+}
+
+/// 核实指定进程组内是否仍有存活成员（用于组长已退出但孤儿孙子进程仍持有管道时的安全回收）。
+pub(super) async fn has_live_process_group(pgid: u32) -> bool {
+    mesh_execution::snapshot_processes()
+        .await
+        .is_some_and(|rows| rows.iter().any(|row| row.pgid == pgid))
 }

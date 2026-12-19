@@ -39,11 +39,15 @@ impl WebFrames {
         }
     }
 
-    pub(super) fn publish(&self, generation: u64, frame: EventEnvelope) {
+    /// 写入当前代际的最新帧；若覆盖了尚未消费的旧帧，返回其 `frame_id` 以便调用方立即注销在途占位。
+    pub(super) fn publish(&self, generation: u64, frame: EventEnvelope) -> Option<u64> {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, slot)) = slots.iter_mut().find(|(id, _)| *id == generation) {
-            *slot = Some(frame);
-            self.ready.notify_one();
+        let (_, slot) = slots.iter_mut().find(|(id, _)| *id == generation)?;
+        let replaced = slot.replace(frame);
+        self.ready.notify_one();
+        match replaced.map(|ev| ev.event) {
+            Some(Event::WebScreencastFrame { frame_id, .. }) => frame_id,
+            _ => None,
         }
     }
 
