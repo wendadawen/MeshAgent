@@ -73,8 +73,8 @@
   flex: 1;
   min-width: 0;
   overflow: hidden;
-  font-size: var(--fs-xs);
-  color: var(--color-text-4);
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -84,7 +84,7 @@
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   font-variant-numeric: tabular-nums;
-  color: var(--color-text-4);
+  color: var(--color-text-3);
 }
 
 .chev {
@@ -144,7 +144,7 @@
 
 .termTitle {
   font-size: var(--fs-2xs);
-  color: var(--color-text-4);
+  color: var(--color-text-3);
 }
 
 .copyBtn {
@@ -242,8 +242,8 @@
   align-self: flex-start;
   padding: 2px var(--space-2);
   border-radius: var(--radius-xs);
-  font-size: var(--fs-xs);
-  color: var(--color-text-4);
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -252,9 +252,20 @@
   }
 }
 
-@media (max-width: 959px), (pointer: coarse) {
+@media (max-width: 959px) {
   .head {
     min-height: 36px;
+  }
+}
+
+@media (pointer: coarse) {
+  .head {
+    min-height: var(--touch-target);
+  }
+
+  .copyBtn {
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
   }
 }
 

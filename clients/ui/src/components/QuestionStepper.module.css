@@ -109,8 +109,8 @@
 
 .optionOn .optCheck,
 .optionOn .optRadio {
-  background: var(--color-accent);
-  box-shadow: 0 0 0 1px var(--color-accent);
+  background: var(--color-accent-bg);
+  box-shadow: 0 0 0 1px var(--color-accent-bg);
   color: var(--color-on-accent);
 }
 
@@ -173,5 +173,29 @@
 
   .option {
     min-height: var(--touch-target);
+  }
+}
+
+@media (pointer: coarse) {
+  .dot {
+    position: relative;
+  }
+
+  .dot::before {
+    content: "";
+    position: absolute;
+    inset: 50% auto auto 50%;
+    width: var(--touch-target);
+    height: var(--touch-target);
+    transform: translate(-50%, -50%);
+  }
+
+  .option {
+    min-height: var(--touch-target);
+  }
+
+  .input {
+    min-height: var(--touch-target);
+    font-size: var(--fs-input-touch);
   }
 }

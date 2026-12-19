@@ -9,6 +9,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { useCopyFeedback } from "./asyncHooks";
 import { Icon, type IconName } from "./Icon";
 import styles from "./ToolCard.module.css";
 
@@ -104,11 +105,13 @@ export const ToolCard = memo(function ToolCard(props: {
   output: string | null;
   ok: boolean | null;
   duration: string | null;
+  onCopy?: (text: string) => Promise<boolean>;
+  onToggle?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [shownLimit, setShownLimit] = useState(PREVIEW_CHARS);
   const [fullCmd, setFullCmd] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback(props.onCopy);
   const kind = useMemo(() => kindOf(props.name), [props.name]);
   const command = useMemo(() => commandOf(props.input), [props.input]);
   const output = props.output ?? "";
@@ -135,15 +138,8 @@ export const ToolCard = memo(function ToolCard(props: {
 
   const onCopyOut = useCallback(() => {
     const payload = output || command;
-    if (!payload || typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
-    void navigator.clipboard.writeText(payload).then(
-      () => {
-        setCopied(true);
-        window.setTimeout(() => setCopied(false), 1400);
-      },
-      () => undefined,
-    );
-  }, [output, command]);
+    if (payload) copy(payload);
+  }, [output, command, copy]);
 
   const status =
     props.ok === null ? (
@@ -160,7 +156,10 @@ export const ToolCard = memo(function ToolCard(props: {
         type="button"
         className={styles.head}
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => {
+          setOpen((v) => !v);
+          props.onToggle?.();
+        }}
       >
         <span className={styles.icoSlot}>{status}</span>
         <span className={props.ok === false ? `${styles.kind} ${styles.err}` : styles.kind}>
@@ -217,7 +216,7 @@ export const ToolCard = memo(function ToolCard(props: {
                   ? `展开全部 · ${output.length} 字`
                   : `继续展开 · 已显示 ${capLimit} / ${output.length} 字`
                 : hitHardCap
-                  ? `收起（已达预览上限 ${MAX_RENDER_CHARS} / ${output.length} 字）`
+                  ? `收起 · 已达预览上限 ${MAX_RENDER_CHARS} / ${output.length} 字`
                   : "收起"}
             </button>
           ) : null}
@@ -264,8 +263,9 @@ export const ToolGroup = memo(function ToolGroup(props: {
   items: ToolGroupItem[];
   totalDuration: string | null;
   live: boolean;
+  onCopy?: (text: string) => Promise<boolean>;
 }) {
-  const { items, live } = props;
+  const { items, live, onCopy } = props;
   const [expanded, setExpanded] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [fade, setFade] = useState<FadeState>("none");
@@ -277,18 +277,25 @@ export const ToolGroup = memo(function ToolGroup(props: {
   const preview = !expanded && (runningCount > 0 || live) ? items.slice(-2) : [];
   const visible = expanded ? items : preview;
 
-  useLayoutEffect(() => {
+  const updateFade = useCallback(() => {
     const el = scrollRef.current;
-    if (!expanded || !el) {
-      setFade("none");
-      return;
-    }
-    setFade(computeFade(el));
-  }, [expanded, visible.length]);
+    setFade(expanded && el ? computeFade(el) : "none");
+  }, [expanded]);
 
-  const onScroll = useCallback(() => {
-    if (scrollRef.current) setFade(computeFade(scrollRef.current));
-  }, []);
+  useLayoutEffect(() => {
+    updateFade();
+    const el = scrollRef.current;
+    if (!expanded || !el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(updateFade);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [expanded, visible.length, updateFade]);
+
+  const onChildToggle = useCallback(() => {
+    window.requestAnimationFrame(updateFade);
+  }, [updateFade]);
+
+  const onScroll = updateFade;
 
   const status =
     runningCount > 0 ? (
@@ -333,6 +340,8 @@ export const ToolGroup = memo(function ToolGroup(props: {
               output={item.output}
               ok={item.ok}
               duration={item.duration}
+              onCopy={onCopy}
+              onToggle={expanded ? onChildToggle : undefined}
             />
           ))}
         </div>

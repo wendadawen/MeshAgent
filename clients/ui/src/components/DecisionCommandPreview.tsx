@@ -1,6 +1,6 @@
 // 审批命令预览：超长命令头尾双段截断、高亮不可见/控制字符与高危片段（纯展示组件）。
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Icon } from "./Icon";
 import styles from "./DecisionCommandPreview.module.css";
 
@@ -151,6 +151,9 @@ function renderSegments(segments: Segment[], keyPrefix: string) {
 export function DecisionCommandPreview(props: { command: string; compact?: boolean }) {
   const { command, compact } = props;
   const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    setExpanded(false);
+  }, [command]);
   const split = useMemo(() => splitHeadTailCommand(command), [command]);
   const hasInvisible = useMemo(() => INVISIBLE_CHAR_RE.test(command), [command]);
   const hasDanger = useMemo(() => DANGER_CHECK_RE.test(command), [command]);

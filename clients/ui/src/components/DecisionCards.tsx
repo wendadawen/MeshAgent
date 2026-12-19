@@ -6,7 +6,14 @@ import { useSubmitLock } from "./asyncHooks";
 import { Button } from "./controls";
 import { DecisionCommandPreview } from "./DecisionCommandPreview";
 import { Icon } from "./Icon";
-import { isNativeImeEvent, isPlainEnter, useCompositionGuard } from "./keys";
+import {
+  hasBlockingOverlay,
+  isEditableTarget,
+  isNativeImeEvent,
+  isPlainEnter,
+  parseDigitHotkey,
+  useCompositionGuard,
+} from "./keys";
 import { QuestionStepper, type QuestionDraftState } from "./QuestionStepper";
 import styles from "./DecisionCards.module.css";
 
@@ -16,12 +23,6 @@ const EMPTY_DRAFT: QuestionDraftState = {
   customs: {},
   singleDraft: "",
 };
-
-function isEditableEl(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
-}
 
 function SourceBadge(props: { sourceTitle?: string | null; onOpenSource?: () => void }) {
   if (!props.sourceTitle) return null;
@@ -182,23 +183,25 @@ export function QuestionCard(props: {
   const multiMode = items.length > 1 || Boolean(items[0]?.multi_select);
   const firstItem = items[0];
 
+  const { onAnswer, enableHotkeys } = props;
+
   const submitSingle = useCallback(() => {
     const text = draft.singleDraft.trim();
-    if (text && !submitting) run(() => props.onAnswer(text));
-  }, [draft.singleDraft, submitting, run, props]);
+    if (text && !submitting) run(() => onAnswer(text));
+  }, [draft.singleDraft, submitting, run, onAnswer]);
 
-  // 单题单选同样支持数字键 1–9 快速直选（自定义框聚焦时需配合 Alt/Ctrl，绝不劫持外部输入框）。
+  // 单题单选同样支持数字键 1–9 快速直选（自定义框聚焦时需配合 Alt/Ctrl，绝不劫持外部输入框与顶层浮层）。
   useEffect(() => {
-    if (!pending || multiMode || !firstItem || props.enableHotkeys === false || submitting) return;
+    if (!pending || multiMode || !firstItem || enableHotkeys === false || submitting) return;
     if (firstItem.options.length === 0) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || isNativeImeEvent(e)) return;
-      const num = Number(e.key);
-      if (!Number.isInteger(num) || num < 1 || num > 9) return;
+      if (e.defaultPrevented || isNativeImeEvent(e) || hasBlockingOverlay(cardRef.current)) return;
+      const num = parseDigitHotkey(e);
+      if (num === null) return;
       const option = firstItem.options[num - 1];
       if (!option) return;
       const target = e.target;
-      const inEditable = isEditableEl(target);
+      const inEditable = isEditableTarget(target);
       const insideCard =
         target instanceof Node && cardRef.current ? cardRef.current.contains(target) : false;
       if (inEditable) {
@@ -207,11 +210,11 @@ export function QuestionCard(props: {
         return;
       }
       e.preventDefault();
-      run(() => props.onAnswer(option.label));
+      run(() => onAnswer(option.label));
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [pending, multiMode, firstItem, props, submitting, run]);
+  }, [pending, multiMode, firstItem, enableHotkeys, submitting, run, onAnswer]);
 
   if (!pending) {
     return (

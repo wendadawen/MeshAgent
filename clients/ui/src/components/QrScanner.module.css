@@ -109,3 +109,10 @@
   color: var(--color-text-2);
   font-size: var(--fs-sm);
 }
+
+@media (pointer: coarse) {
+  .closeBtn {
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+  }
+}

@@ -2,8 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./Icon";
-import { isNativeImeEvent, useCompositionGuard } from "./keys";
-import { MenuTitle, Popover, suppressNextClick } from "./overlays";
+import { useCompositionGuard } from "./keys";
+import { MenuTitle, Popover, registerEscapeHandler, suppressNextClick } from "./overlays";
 import styles from "./SearchableSelect.module.css";
 
 interface SelectOption {
@@ -47,6 +47,7 @@ export function SearchableSelect(props: {
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -87,19 +88,16 @@ export function SearchableSelect(props: {
       suppressNextClick(e);
       setOpen(false);
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !isNativeImeEvent(e)) {
-        e.preventDefault();
-        e.stopPropagation();
-        setOpen(false);
-      }
-    };
+    const offEscape = registerEscapeHandler(() => {
+      setOpen(false);
+      triggerRef.current?.focus({ preventScroll: true });
+      return true;
+    }, 2);
     document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("keydown", onKeyDown, true);
     return () => {
       window.cancelAnimationFrame(raf);
+      offEscape();
       document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open]);
 
@@ -116,11 +114,19 @@ export function SearchableSelect(props: {
 
   const commit = (val: string) => {
     setOpen(false);
+    triggerRef.current?.focus({ preventScroll: true });
     if (val !== value) onChange?.(val);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (ime.shouldIgnoreKeyDown(e)) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+      triggerRef.current?.focus({ preventScroll: true });
+      return;
+    }
     if (e.key === "Tab") {
       setOpen(false);
       return;
@@ -148,6 +154,7 @@ export function SearchableSelect(props: {
   return (
     <div ref={wrapRef} className={wide ? `${styles.wrap} ${styles.wrapWide}` : styles.wrap}>
       <button
+        ref={triggerRef}
         type="button"
         className={open ? `${styles.trigger} ${styles.triggerOpen}` : styles.trigger}
         disabled={disabled}

@@ -1,4 +1,4 @@
-// 1.5px 线性图标的路径数据（24×24 网格）与四家厂商图形。
+// 1.5px 线性图标的路径数据（24×24 网格）与三家真实 CLI 厂商图形（含测试用 Mock）。
 
 import type { ReactNode } from "react";
 import type { ProviderKind } from "../protocol";
@@ -232,6 +232,7 @@ export const ICONS = {
       <path d="M6.4 6.9C4 8.7 2.5 12 2.5 12s3.5 6 9.5 6c1.5 0 2.8-.3 4-.9" />
     </>
   ),
+  wrap: <path d="M4 7h16M4 12h12a3 3 0 1 1 0 6h-3M15 16l-2 2 2 2M4 17h5" />,
 } satisfies Record<string, ReactNode>;
 
 export type IconName = keyof typeof ICONS;

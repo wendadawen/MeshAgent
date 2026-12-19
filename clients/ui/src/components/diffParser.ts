@@ -18,6 +18,8 @@ export interface DiffFileBlock {
   removed: number;
   lines: ParsedDiffLine[];
   hasFileHeader: boolean;
+  /** 无原始文件路径时生成的合成块名（如 patch-1），不作为可打开文件。 */
+  synthetic: boolean;
 }
 
 const HUNK_RE = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/;
@@ -31,7 +33,10 @@ function stripPrefix(raw: string): string {
 }
 
 function finalizeBlock(block: DiffFileBlock, fallbackIdx: number): DiffFileBlock {
-  if (!block.path) block.path = `patch-${fallbackIdx + 1}`;
+  if (!block.path) {
+    block.path = `patch-${fallbackIdx + 1}`;
+    block.synthetic = true;
+  }
   if (!block.key) block.key = `${block.path}#${fallbackIdx}`;
   return block;
 }
@@ -55,6 +60,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
         removed: 0,
         lines: [],
         hasFileHeader: hasHeader,
+        synthetic: false,
       };
     } else if (!current.path && path) {
       current.path = path;
@@ -75,6 +81,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
         removed: 0,
         lines: [],
         hasFileHeader: true,
+        synthetic: false,
       };
       inHunk = false;
       oldNo = 0;

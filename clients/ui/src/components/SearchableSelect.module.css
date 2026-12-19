@@ -171,3 +171,20 @@
     color: var(--color-text);
   }
 }
+
+@media (pointer: coarse) {
+  .trigger,
+  .opt {
+    min-height: var(--touch-target);
+  }
+
+  .searchRow input {
+    min-height: var(--touch-target);
+    font-size: var(--fs-input-touch);
+  }
+
+  .clearBtn {
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+  }
+}

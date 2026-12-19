@@ -92,6 +92,44 @@ export const DiffRow = memo(function DiffRow(props: {
   );
 });
 
+export const DiffFileHeader = memo(function DiffFileHeader(props: {
+  block: DiffFileBlock;
+  collapsed: boolean;
+  onToggle: (key: string) => void;
+  onOpenFile?: (path: string) => void;
+}) {
+  const { block, collapsed, onToggle, onOpenFile } = props;
+  return (
+    <div className={styles.fileHeader}>
+      <button
+        type="button"
+        className={styles.fileToggle}
+        aria-expanded={!collapsed}
+        onClick={() => onToggle(block.key)}
+      >
+        <Icon name={collapsed ? "chevR" : "chevD"} size={12} />
+        <span className={styles.fileName} title={block.path}>
+          {block.path}
+        </span>
+      </button>
+      <span className={styles.fileStats}>
+        {block.added > 0 ? <span className={styles.statAdd}>+{block.added}</span> : null}
+        {block.removed > 0 ? <span className={styles.statDel}>-{block.removed}</span> : null}
+      </span>
+      {onOpenFile && block.path && !block.synthetic ? (
+        <button
+          type="button"
+          className={styles.fileActionBtn}
+          title="在文件面板打开完整源码"
+          onClick={() => onOpenFile(block.path)}
+        >
+          打开文件
+        </button>
+      ) : null}
+    </div>
+  );
+});
+
 export const DiffFileSection = memo(function DiffFileSection(props: {
   block: DiffFileBlock;
   collapsed: boolean;
@@ -116,33 +154,12 @@ export const DiffFileSection = memo(function DiffFileSection(props: {
   return (
     <section className={styles.fileSection} data-diff-file={block.path}>
       {showHeader ? (
-        <div className={styles.fileHeader}>
-          <button
-            type="button"
-            className={styles.fileToggle}
-            aria-expanded={!collapsed}
-            onClick={() => onToggle(block.key)}
-          >
-            <Icon name={collapsed ? "chevR" : "chevD"} size={12} />
-            <span className={styles.fileName} title={block.path}>
-              {block.path}
-            </span>
-          </button>
-          <span className={styles.fileStats}>
-            {block.added > 0 ? <span className={styles.statAdd}>+{block.added}</span> : null}
-            {block.removed > 0 ? <span className={styles.statDel}>-{block.removed}</span> : null}
-          </span>
-          {onOpenFile && block.path && !block.path.startsWith("patch-") ? (
-            <button
-              type="button"
-              className={styles.fileActionBtn}
-              title="在文件面板打开完整源码"
-              onClick={() => onOpenFile(block.path)}
-            >
-              打开文件
-            </button>
-          ) : null}
-        </div>
+        <DiffFileHeader
+          block={block}
+          collapsed={collapsed}
+          onToggle={onToggle}
+          onOpenFile={onOpenFile}
+        />
       ) : null}
       {!collapsed ? (
         <div className={styles.fileBody}>

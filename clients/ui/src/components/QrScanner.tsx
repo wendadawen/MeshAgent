@@ -4,6 +4,7 @@ import jsQR from "jsqr";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "./controls";
 import { Icon } from "./Icon";
+import { registerEscapeHandler } from "./overlays";
 import styles from "./QrScanner.module.css";
 
 export function QrScanner(props: {
@@ -15,10 +16,26 @@ export function QrScanner(props: {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const onScannedRef = useRef(props.onScanned);
   const prepareRef = useRef(props.prepareCamera);
+  const onCloseRef = useRef(props.onClose);
   onScannedRef.current = props.onScanned;
   prepareRef.current = props.prepareCamera;
+  onCloseRef.current = props.onClose;
   const [hint, setHint] = useState("对准配对二维码");
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const prevFocus = document.activeElement;
+    const offEscape = registerEscapeHandler(() => {
+      onCloseRef.current();
+      return true;
+    }, 3);
+    return () => {
+      offEscape();
+      if (prevFocus instanceof HTMLElement && prevFocus.isConnected) {
+        prevFocus.focus({ preventScroll: true });
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;

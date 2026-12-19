@@ -4,7 +4,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { QuestionItem } from "../protocol";
 import { Button } from "./controls";
 import { Icon } from "./Icon";
-import { isNativeImeEvent, isPlainEnter } from "./keys";
+import {
+  hasBlockingOverlay,
+  isEditableTarget,
+  isNativeImeEvent,
+  isPlainEnter,
+  parseDigitHotkey,
+  useCompositionGuard,
+} from "./keys";
 import styles from "./QuestionStepper.module.css";
 
 /** 与 state/questionDrafts.ts 结构一致的局部草稿接口，保持 components 层零跨层依赖。 */
@@ -16,12 +23,6 @@ export interface QuestionDraftState {
 }
 
 export const DEFAULT_AUTO_ADVANCE_MS = 200;
-
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
-}
 
 function buildItemAnswer(item: QuestionItem, draft: QuestionDraftState): string {
   const selIds = draft.picked[item.id] ?? [];
@@ -51,6 +52,7 @@ export function QuestionStepper(props: {
   const advanceTimerRef = useRef<number | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const [customFocused, setCustomFocused] = useState(false);
+  const ime = useCompositionGuard();
 
   const clearAdvanceTimer = useCallback(() => {
     if (advanceTimerRef.current !== null) {
@@ -115,9 +117,9 @@ export function QuestionStepper(props: {
   useEffect(() => {
     if (!enableHotkeys || !item || submitting) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || isNativeImeEvent(e)) return;
-      const num = Number(e.key);
-      if (!Number.isInteger(num) || num < 1 || num > 9) return;
+      if (e.defaultPrevented || isNativeImeEvent(e) || hasBlockingOverlay(rootRef.current)) return;
+      const num = parseDigitHotkey(e);
+      if (num === null) return;
       const option = item.options[num - 1];
       if (!option) return;
       const target = e.target;
@@ -213,14 +215,17 @@ export function QuestionStepper(props: {
         className={styles.input}
         value={draft.customs[item.id] ?? ""}
         disabled={submitting}
-        placeholder="补充说明（可选）"
+        placeholder="补充说明"
         onFocus={() => setCustomFocused(true)}
         onBlur={() => setCustomFocused(false)}
         onChange={(e) => {
           clearAdvanceTimer();
           onDraftChange({ customs: { ...draft.customs, [item.id]: e.target.value } });
         }}
+        onCompositionStart={ime.onCompositionStart}
+        onCompositionEnd={ime.onCompositionEnd}
         onKeyDown={(e) => {
+          if (ime.shouldIgnoreKeyDown(e)) return;
           if (isPlainEnter(e) && isLast && hasAnyAnswer) {
             e.preventDefault();
             submitAll();

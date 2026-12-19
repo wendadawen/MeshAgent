@@ -1,8 +1,9 @@
 // Markdown 代码块与运行时上下文：支持语言展示、自动换行切换、一键复制与 Mermaid 图表分流。
 
 import { createContext, useContext, useState, type ReactNode } from "react";
+import { useCopyFeedback } from "./asyncHooks";
 import { Icon } from "./Icon";
-import { MermaidBlock, useCopyFeedback } from "./MermaidBlock";
+import { MermaidBlock } from "./MermaidBlock";
 import styles from "./Markdown.module.css";
 
 export interface HastNode {
@@ -36,14 +37,6 @@ function langOf(node: HastNode | undefined): string {
   return lang ? lang.slice("language-".length) : "";
 }
 
-function WrapGlyph() {
-  return (
-    <svg viewBox="0 0 24 24" width={13} height={13} aria-hidden="true" className={styles.cbIco}>
-      <path d="M4 7h16M4 12h12a3 3 0 1 1 0 6h-3M15 16l-2 2 2 2M4 17h5" />
-    </svg>
-  );
-}
-
 export function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
   const { streaming, onCopy } = useContext(MarkdownCtx);
   const { copied, copy } = useCopyFeedback(onCopy);
@@ -72,7 +65,7 @@ export function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
             title={wrap ? "取消自动换行" : "自动换行"}
             onClick={() => setWrap((v) => !v)}
           >
-            <WrapGlyph />
+            <Icon name="wrap" size={13} />
             <span>换行</span>
           </button>
           <button

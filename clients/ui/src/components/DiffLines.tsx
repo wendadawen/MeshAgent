@@ -2,6 +2,7 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  DiffFileHeader,
   DiffFileSection,
   DiffRow,
   type DiffLineClickInfo,
@@ -17,6 +18,14 @@ const VIRTUAL_THRESHOLD = 200;
 const OVERSCAN_LINES = 40;
 const PANE_ROW_H = 19;
 const CARD_ROW_H = 17;
+
+/** 按根字号倍率 `--fz` 计算虚拟滚动行高，避免放大字号时视窗漂移裁切。 */
+function readFontScale(): number {
+  if (typeof document === "undefined" || typeof window === "undefined") return 1;
+  const raw = window.getComputedStyle(document.documentElement).getPropertyValue("--fz").trim();
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.min(3, Math.max(0.5, parsed)) : 1;
+}
 
 function findScrollContainer(el: HTMLElement, selfScroll: boolean): HTMLElement {
   if (selfScroll) return el;
@@ -86,10 +95,18 @@ export const DiffLines = memo(function DiffLines(props: {
     setCollapsedMap(next);
   }, [allCollapsed, blocks]);
 
-  // 单文件超长 patch 保持虚拟滚动，避免 256 KB（5000+ 行）首屏卡顿。
+  // 单文件超长 patch 保持虚拟滚动，行高随 `--fz` 动态缩放防放大字号错位。
   const singleBlock = blocks.length === 1 ? blocks[0]! : null;
   const virtualCandidateLines = singleBlock ? singleBlock.lines : [];
-  const rowHeight = variant === "pane" ? PANE_ROW_H : CARD_ROW_H;
+  const [fontScale, setFontScale] = useState(readFontScale);
+  useEffect(() => {
+    if (typeof MutationObserver === "undefined" || typeof document === "undefined") return;
+    const sync = () => setFontScale(readFontScale());
+    const mo = new MutationObserver(sync);
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ["style"] });
+    return () => mo.disconnect();
+  }, []);
+  const rowHeight = Math.round((variant === "pane" ? PANE_ROW_H : CARD_ROW_H) * fontScale);
   const rootRef = useRef<HTMLPreElement | null>(null);
   const { virtualized, start, end, topPx, bottomPx, topSpacerRef, bottomSpacerRef } =
     useVirtualWindow({
@@ -133,42 +150,21 @@ export const DiffLines = memo(function DiffLines(props: {
     }
     return (
       <pre ref={rootRef} className={cls}>
-        {showFileHeaders ? (
-          <div className={styles.fileHeader}>
-            <button
-              type="button"
-              className={styles.fileToggle}
-              aria-expanded={true}
-              onClick={() => toggleFile(singleBlock.key)}
-            >
-              <span className={styles.fileName} title={singleBlock.path}>
-                {singleBlock.path}
-              </span>
-            </button>
-            <span className={styles.fileStats}>
-              {singleBlock.added > 0 ? (
-                <span className={styles.statAdd}>+{singleBlock.added}</span>
-              ) : null}
-              {singleBlock.removed > 0 ? (
-                <span className={styles.statDel}>-{singleBlock.removed}</span>
-              ) : null}
-            </span>
-            {onOpenFile && singleBlock.path && !singleBlock.path.startsWith("patch-") ? (
-              <button
-                type="button"
-                className={styles.fileActionBtn}
-                onClick={() => onOpenFile(singleBlock.path)}
-              >
-                打开文件
-              </button>
-            ) : null}
+        <section className={styles.fileSection} data-diff-file={singleBlock.path}>
+          {showFileHeaders ? (
+            <DiffFileHeader
+              block={singleBlock}
+              collapsed={false}
+              onToggle={toggleFile}
+              onOpenFile={onOpenFile}
+            />
+          ) : null}
+          <div className={styles.fileBody}>
+            {topPx > 0 ? <div ref={topSpacerRef} aria-hidden="true" /> : null}
+            {rows}
+            {bottomPx > 0 ? <div ref={bottomSpacerRef} aria-hidden="true" /> : null}
           </div>
-        ) : null}
-        <div className={styles.fileBody}>
-          {topPx > 0 ? <div ref={topSpacerRef} aria-hidden="true" /> : null}
-          {rows}
-          {bottomPx > 0 ? <div ref={bottomSpacerRef} aria-hidden="true" /> : null}
-        </div>
+        </section>
       </pre>
     );
   }

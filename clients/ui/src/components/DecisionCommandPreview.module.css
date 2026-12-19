@@ -38,7 +38,7 @@
   background: var(--color-surface);
   box-shadow: 0 0 0 1px var(--color-line);
   font-family: var(--font-mono);
-  font-size: var(--fs-code);
+  font-size: var(--fs-ui);
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-all;

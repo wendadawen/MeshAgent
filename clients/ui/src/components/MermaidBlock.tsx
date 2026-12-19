@@ -1,8 +1,11 @@
 // Mermaid 流程图与图表渲染块：按需懒加载 mermaid，流式输出期间平滑显示源码，完成后渲染 SVG 并支持源码切换。
 
 import { memo, useEffect, useId, useRef, useState } from "react";
+import { useCopyFeedback } from "./asyncHooks";
 import { Icon } from "./Icon";
 import styles from "./MermaidBlock.module.css";
+
+export { useCopyFeedback };
 
 interface MermaidApi {
   initialize(config: {
@@ -115,38 +118,6 @@ function withTimeout<T>(task: Promise<T>, ms: number): Promise<T> {
       },
     );
   });
-}
-
-/** 统一的复制 + 1600ms 成功回执 Hook（供代码块与 Mermaid 图表块共用）。 */
-export function useCopyFeedback(onCopy?: (text: string) => Promise<boolean>) {
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef(0);
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      window.clearTimeout(timerRef.current);
-    };
-  }, []);
-  const copy = (text: string) => {
-    const task = onCopy
-      ? onCopy(text)
-      : navigator.clipboard?.writeText(text).then(
-          () => true,
-          () => false,
-        );
-    void task?.then(
-      (ok) => {
-        if (!ok || !mountedRef.current) return;
-        setCopied(true);
-        window.clearTimeout(timerRef.current);
-        timerRef.current = window.setTimeout(() => setCopied(false), 1600);
-      },
-      () => undefined,
-    );
-  };
-  return { copied, copy };
 }
 
 export const MermaidBlock = memo(function MermaidBlock(props: {

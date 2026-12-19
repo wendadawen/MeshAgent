@@ -176,6 +176,15 @@ export function MenuSep() {
   return <div className={styles.sep} />;
 }
 
+const FOCUSABLE_SELECTOR =
+  'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+function restoreFocus(el: Element | null) {
+  if (el instanceof HTMLElement && el.isConnected) {
+    el.focus({ preventScroll: true });
+  }
+}
+
 export function MenuItem(props: {
   icon?: IconName;
   label: ReactNode;
@@ -187,6 +196,7 @@ export function MenuItem(props: {
   return (
     <button
       type="button"
+      role={props.checked !== undefined ? "menuitemcheckbox" : "menuitem"}
       className={styles.mi}
       disabled={props.disabled}
       aria-checked={props.checked}
@@ -212,17 +222,48 @@ export function Dialog(props: {
   children: ReactNode;
 }) {
   const { onClose } = props;
+  const dialogRef = useRef<HTMLDivElement>(null);
   const backdropDownRef = useRef(false);
   const close = useRef(onClose);
   close.current = onClose;
-  useEffect(
-    () =>
-      registerEscapeHandler(() => {
-        close.current();
-        return true;
-      }, 1),
-    [],
-  );
+  useEffect(() => {
+    const prevFocus = document.activeElement;
+    const dlg = dialogRef.current;
+    if (dlg && !dlg.contains(prevFocus)) {
+      dlg.focus({ preventScroll: true });
+    }
+    const offEscape = registerEscapeHandler(() => {
+      close.current();
+      return true;
+    }, 1);
+    return () => {
+      offEscape();
+      restoreFocus(prevFocus);
+    };
+  }, []);
+  const onDialogKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== "Tab") return;
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    const nodes = Array.from(dlg.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+    if (nodes.length === 0) {
+      e.preventDefault();
+      dlg.focus({ preventScroll: true });
+      return;
+    }
+    const first = nodes[0]!;
+    const last = nodes[nodes.length - 1]!;
+    const active = document.activeElement;
+    if (e.shiftKey) {
+      if (active === first || !dlg.contains(active) || active === dlg) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (active === last || !dlg.contains(active)) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
   return (
     <div
       className={styles.ovl}
@@ -239,10 +280,13 @@ export function Dialog(props: {
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className={cx(styles.dlg, props.narrow && styles.dlgNarrow)}
         role="dialog"
         aria-modal="true"
         aria-label={props.title}
+        onKeyDown={onDialogKeyDown}
       >
         <span className={styles.sheetHandle} aria-hidden="true" />
         <div className={styles.dlgHead}>
@@ -300,7 +344,8 @@ export function Toasts(props: {
               <Button size="xs" onClick={t.action.onClick}>
                 {t.action.label}
               </Button>
-            ) : interactive ? (
+            ) : null}
+            {interactive ? (
               <button
                 type="button"
                 className={styles.toastClose}
@@ -319,17 +364,19 @@ export function Toasts(props: {
 
 export function Lightbox(props: { src: string; onClose: () => void; onDownload?: () => void }) {
   const { onClose, onDownload } = props;
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || isNativeImeEvent(e)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation();
-      onClose();
+    const prevFocus = document.activeElement;
+    const offEscape = registerEscapeHandler(() => {
+      closeRef.current();
+      return true;
+    }, 3);
+    return () => {
+      offEscape();
+      restoreFocus(prevFocus);
     };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [onClose]);
+  }, []);
   return (
     <div
       className={styles.lightbox}

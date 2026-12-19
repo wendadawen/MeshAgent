@@ -46,7 +46,7 @@
 }
 
 .icoWarn {
-  color: var(--color-warn);
+  color: var(--color-warn-fg);
 }
 
 .icoAccent {
@@ -239,5 +239,22 @@
     width: 100%;
     min-height: var(--touch-target);
     justify-content: center;
+  }
+}
+
+@media (pointer: coarse) {
+  .collapseBtn,
+  .collapseBtnInline {
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+  }
+
+  .option {
+    min-height: var(--touch-target);
+  }
+
+  .input {
+    min-height: var(--touch-target);
+    font-size: var(--fs-input-touch);
   }
 }

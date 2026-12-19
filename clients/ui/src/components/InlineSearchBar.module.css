@@ -88,3 +88,18 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+
+@media (pointer: coarse) {
+  .boxed {
+    min-height: var(--touch-target);
+  }
+
+  .input {
+    font-size: var(--fs-input-touch);
+  }
+
+  .clear {
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+  }
+}

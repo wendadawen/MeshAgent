@@ -47,7 +47,7 @@
   width: 100%;
   min-height: 32px;
   padding: 0 10px;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   font-size: var(--fs-ui);
   text-align: left;
   white-space: nowrap;
@@ -97,7 +97,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px;
+  padding: var(--space-7);
   background: var(--color-scrim);
   backdrop-filter: blur(4px);
   animation: fade 0.22s var(--ease-spring);
@@ -115,7 +115,7 @@
   width: 600px;
   max-width: 100%;
   max-height: 100%;
-  border-radius: 16px;
+  border-radius: var(--radius-2xl);
   background: var(--color-surface);
   box-shadow:
     var(--shadow-pop),
@@ -156,7 +156,7 @@
   place-items: center;
   width: 28px;
   height: 28px;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   color: var(--color-text-3);
 }
 
@@ -220,7 +220,7 @@
 }
 
 .toastError .toastIco {
-  color: var(--color-err);
+  color: var(--color-err-fg);
 }
 
 .toastSticky {
@@ -296,7 +296,7 @@
 .lightbox img {
   max-width: 100%;
   max-height: 100%;
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   box-shadow: var(--shadow-pop);
 }
 
@@ -380,5 +380,24 @@
   from {
     opacity: 0.92;
     transform: translateY(100%);
+  }
+}
+
+@media (pointer: coarse) {
+  .mi {
+    min-height: var(--touch-target);
+  }
+
+  .dlgClose,
+  .lbBtn {
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+  }
+
+  .toastClose {
+    position: relative;
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+    margin: -8px -10px -8px 0;
   }
 }

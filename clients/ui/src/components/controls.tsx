@@ -219,8 +219,9 @@ export const ImageAttachments = memo(function ImageAttachments(props: {
   return (
     <div className={cls}>
       {props.images.map((img, i) => {
-        const src = `data:${img.mime_type};base64,${img.data_base64}`;
-        if (props.onOpen) {
+        const hasData = img.data_base64.trim().length > 0;
+        const src = hasData ? `data:${img.mime_type};base64,${img.data_base64}` : "";
+        if (props.onOpen && hasData) {
           return (
             <button
               key={`${img.name}${i}`}
@@ -235,8 +236,14 @@ export const ImageAttachments = memo(function ImageAttachments(props: {
           );
         }
         return (
-          <div key={`${img.name}${i}`} className={styles.att}>
-            <img className={styles.attThumb} src={src} loading="lazy" decoding="async" alt="" />
+          <div key={`${img.name}${i}`} className={styles.att} title={img.name}>
+            {hasData ? (
+              <img className={styles.attThumb} src={src} loading="lazy" decoding="async" alt="" />
+            ) : (
+              <span className={styles.attPlaceholder} aria-hidden="true">
+                <Icon name="image" size={14} />
+              </span>
+            )}
             <span className={styles.attName}>{img.name}</span>
             {props.onRemove ? (
               <button

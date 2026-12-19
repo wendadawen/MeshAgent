@@ -84,12 +84,12 @@
 
 .pctLow {
   font-weight: 600;
-  color: var(--color-warn);
+  color: var(--color-warn-fg);
 }
 
 .pctZero {
   font-weight: 600;
-  color: var(--color-err);
+  color: var(--color-err-fg);
 }
 
 .na {
@@ -100,12 +100,12 @@
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   line-height: 1.3;
-  color: var(--color-text-4);
+  color: var(--color-text-3);
   text-align: right;
 }
 
 .detail {
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-3);
 }
 
@@ -116,6 +116,6 @@
   font-family: var(--font-sans);
   font-size: var(--fs-2xs);
   font-weight: 500;
-  color: var(--color-warn);
+  color: var(--color-warn-fg);
   white-space: nowrap;
 }

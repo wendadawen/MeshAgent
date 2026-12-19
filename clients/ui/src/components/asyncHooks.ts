@@ -83,3 +83,65 @@ export function useKeyedLock() {
 
   return { busyKeys, run };
 }
+
+/** 受限 WebView 下无 Clipboard API 时的隐藏 textarea 复制回退。 */
+function copyViaTextarea(text: string): boolean {
+  if (typeof document === "undefined") return false;
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    area.style.pointerEvents = "none";
+    document.body.appendChild(area);
+    area.focus();
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+/** 统一的复制 + 1600ms 成功回执 Hook（供代码块、Mermaid 与 ToolCard 共用，自动清理定时器与卸载态）。 */
+export function useCopyFeedback(onCopy?: (text: string) => Promise<boolean>) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef(0);
+  const mountedRef = useMountedRef();
+
+  useEffect(() => {
+    return () => {
+      window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const copy = useCallback(
+    (text: string) => {
+      if (!text) return;
+      const task: Promise<boolean> = onCopy
+        ? onCopy(text)
+        : navigator.clipboard?.writeText
+          ? navigator.clipboard.writeText(text).then(
+              () => true,
+              () => copyViaTextarea(text),
+            )
+          : Promise.resolve(copyViaTextarea(text));
+      void task.then(
+        (ok) => {
+          if (!ok || !mountedRef.current) return;
+          setCopied(true);
+          window.clearTimeout(timerRef.current);
+          timerRef.current = window.setTimeout(() => {
+            if (mountedRef.current) setCopied(false);
+          }, 1600);
+        },
+        () => undefined,
+      );
+    },
+    [onCopy, mountedRef],
+  );
+
+  return { copied, copy };
+}

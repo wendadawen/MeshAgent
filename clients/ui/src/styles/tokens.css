@@ -9,15 +9,15 @@
   --font-mono:
     "SF Mono", "JetBrains Mono", Menlo, Consolas, "DejaVu Mono", "Liberation Mono", monospace;
 
-  /* 整像素字阶（保留原有令牌名确保全仓零破坏迁移）。 */
+  /* 整像素字阶（--fs-xs / --fs-md 为视图层现有别名，统一指向标准字阶）。 */
   --fs-2xs: calc(11px * var(--fz));
-  --fs-xs: calc(12px * var(--fz));
   --fs-sm: calc(12px * var(--fz));
+  --fs-xs: var(--fs-sm);
   --fs-ui: calc(13px * var(--fz));
-  --fs-md: calc(13px * var(--fz));
+  --fs-md: var(--fs-ui);
   --fs-body: calc(14px * var(--fz));
-  --fs-code: calc(13px * var(--fz));
   --fs-lg: calc(16px * var(--fz));
+  --fs-input-touch: max(16px, var(--fs-lg));
   --fs-xl: calc(20px * var(--fz));
   --fs-2xl: calc(24px * var(--fz));
   --lh: 1.65;
@@ -50,7 +50,6 @@
   --input-min: 0px;
   --top-h: 48px;
   --macos-titlebar-h: 32px;
-  --macos-traffic-inset: 78px;
   --touch-target: 44px;
   --read-w: 780px;
 
@@ -71,7 +70,6 @@
   --color-surface-sub: #f2f2f5;
   --color-surface: #ffffff;
   --color-surface-hover: #f4f4f6;
-  --color-side-selected: #ffffff;
   --color-hover: rgba(15, 15, 20, 0.045);
   --color-active: rgba(15, 15, 20, 0.075);
 
@@ -79,8 +77,7 @@
   --color-text-prose: #27272a;
   --color-text-2: #4b4c54;
   --color-text-3: #646670;
-  --color-text-4: #7e808a;
-  --color-control-icon: var(--color-text-3);
+  --color-text-4: #6b6d77;
 
   --color-line: rgba(15, 15, 20, 0.08);
   --color-line-strong: rgba(15, 15, 20, 0.14);
@@ -112,6 +109,8 @@
   --color-err: #e5484d;
   --color-err-fg: #c22026;
   --color-err-soft: rgba(229, 72, 77, 0.09);
+  --color-search-active-bg: var(--color-warn-fg);
+  --color-search-active-fg: var(--color-on-accent);
 
   /* 独立代码高亮语义令牌（供 Markdown 与代码预览复用）。 */
   --syn-keyword: #7c3aed;
@@ -140,15 +139,12 @@
   --vendor-mock: #7b61ff;
 
   /* 光学阴影与 1px 边缘厚度（零渐变硬件质感）。 */
-  --edge-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.72);
   --shadow-1: 0 1px 2px rgba(15, 15, 20, 0.05);
   --shadow-control: 0 1px 2px rgba(15, 15, 20, 0.05), inset 0 -1px 0 rgba(15, 15, 20, 0.04);
   --shadow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 1px 2px rgba(10, 108, 240, 0.24);
   --shadow-primary-pressed: inset 0 1px 2px rgba(0, 0, 0, 0.2);
-  --shadow-composer: 0 1px 2px rgba(15, 15, 20, 0.05), 0 8px 24px -12px rgba(15, 15, 20, 0.09);
   --shadow-float: 0 1px 2px rgba(15, 15, 20, 0.04), 0 6px 24px -6px rgba(15, 15, 20, 0.12);
   --shadow-pop: 0 2px 6px rgba(15, 15, 20, 0.06), 0 16px 40px -8px rgba(15, 15, 20, 0.16);
-  --shadow-popover: var(--shadow-pop);
   --shadow-knob: 0 1px 3px rgba(15, 15, 20, 0.22);
 }
 
@@ -161,15 +157,14 @@
   --color-surface-sub: #1a1c20;
   --color-surface: #22242a;
   --color-surface-hover: #292c34;
-  --color-side-selected: rgba(255, 255, 255, 0.09);
   --color-hover: rgba(255, 255, 255, 0.055);
   --color-active: rgba(255, 255, 255, 0.095);
 
   --color-text: #eceef2;
   --color-text-prose: #dcdfe6;
   --color-text-2: #b2b6c0;
-  --color-text-3: #8c919c;
-  --color-text-4: #787d88;
+  --color-text-3: #959aa6;
+  --color-text-4: #868c99;
 
   --color-line: rgba(255, 255, 255, 0.08);
   --color-line-strong: rgba(255, 255, 255, 0.14);
@@ -198,6 +193,8 @@
   --color-err: #f2555a;
   --color-err-fg: #f87171;
   --color-err-soft: rgba(242, 85, 90, 0.14);
+  --color-search-active-bg: var(--color-warn-fg);
+  --color-search-active-fg: var(--color-bg);
 
   --syn-keyword: #c4b5fd;
   --syn-string: #6ee7b7;
@@ -219,17 +216,14 @@
   --vendor-mock: #a590ff;
 
   /* 暗色 1px 顶部受光边缘 + 贴地深投影，避免暗底发灰平贴。 */
-  --edge-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.06);
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.05);
   --shadow-control: 0 1px 2px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.06);
   --shadow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 1px 2px rgba(0, 0, 0, 0.35);
   --shadow-primary-pressed: inset 0 1px 2px rgba(0, 0, 0, 0.32);
-  --shadow-composer: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 14px 32px -16px rgba(0, 0, 0, 0.72);
   --shadow-float: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 8px 28px -6px rgba(0, 0, 0, 0.56);
   --shadow-pop:
     inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 2px 8px rgba(0, 0, 0, 0.4),
     0 18px 44px -8px rgba(0, 0, 0, 0.68);
-  --shadow-popover: var(--shadow-pop);
   --shadow-knob: 0 1px 3px rgba(0, 0, 0, 0.45);
 }
 
