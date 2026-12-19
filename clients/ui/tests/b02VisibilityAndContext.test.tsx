@@ -38,7 +38,7 @@ describe("B0-2 黑名单可见性与置顶", () => {
   ];
 
   it("hidden_models 黑名单让新发旗舰默认可见，且保留当前会话模型与置顶顺序", () => {
-    const visibleWithCurrent = filterVisibleModels(models, ["old-1"], "old-1", {
+    const visibleWithCurrent = filterVisibleModels(models, "old-1", {
       hiddenIds: ["old-1"],
       pinnedIds: ["fav-3", "new-flagship"],
     });
@@ -49,16 +49,11 @@ describe("B0-2 黑名单可见性与置顶", () => {
       "mid-2",
     ]);
 
-    const visibleWithoutCurrent = filterVisibleModels(models, ["old-1"], undefined, {
+    const visibleWithoutCurrent = filterVisibleModels(models, undefined, {
       hiddenIds: ["old-1"],
       pinnedIds: ["fav-3"],
     });
     expect(visibleWithoutCurrent.map((m) => m.id)).toEqual(["fav-3", "mid-2", "new-flagship"]);
-  });
-
-  it("无 hidden_models 时兼容旧 enabled_models 白名单", () => {
-    const visible = filterVisibleModels(models, ["old-1", "mid-2"], "fav-3");
-    expect(visible.map((m) => m.id)).toEqual(["old-1", "mid-2", "fav-3"]);
   });
 
   it("resolveNewChatChoice 直接感知 modelPrefs 中的黑名单与置顶", () => {
@@ -70,7 +65,12 @@ describe("B0-2 黑名单可见性与置顶", () => {
       version: "1.0",
       models,
       default_model: "old-1",
-      auto_compact: { mode: "configurable", supports_off: true, supports_percent: true, presets: [] },
+      auto_compact: {
+        mode: "configurable",
+        supports_off: true,
+        supports_percent: true,
+        presets: [],
+      },
       native_steer: false,
       native_compact: true,
     };
@@ -79,7 +79,7 @@ describe("B0-2 黑名单可见性与置顶", () => {
       hidden_models: { claude: ["old-1", "mid-2"] },
       pinned_models: { claude: ["fav-3"] },
     });
-    const resolved = resolveNewChatChoice([provider], { claude: ["old-1"] }, prefs, null);
+    const resolved = resolveNewChatChoice([provider], prefs, null);
     expect(resolved?.model.id).toBe("fav-3");
   });
 });

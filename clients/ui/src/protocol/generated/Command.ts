@@ -11,7 +11,7 @@ import type { WebControlHolder } from "./WebControlHolder";
 /**
  * Link 向 Hub 发起的所有操作指令。
  */
-export type Command = { "type": "stop_hub" } | { "type": "get_hub_settings" } | { "type": "update_hub_settings", name: string | null, idle_minutes: number | null, enabled_models: { [key in ProviderKind]?: Array<string> } | null, 
+export type Command = { "type": "stop_hub" } | { "type": "get_hub_settings" } | { "type": "update_hub_settings", name: string | null, idle_minutes: number | null, 
 /**
  * 更新全局允许主 Agent 调度的模型清单（省略保持不变；显式传空集合清空授权）。
  */

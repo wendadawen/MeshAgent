@@ -329,7 +329,7 @@ async fn handshake_rpc_heartbeat_resume_and_dedup() {
                     // 仅首次握手后允许一次 latency_ms=None 的 Connected，事件本身不应重复触发。
                     state_changes_during_events += 1;
                 }
-                HubEvent::StateChanged { .. } => {}
+                HubEvent::StateChanged { .. } | HubEvent::StreamLagged { .. } => {}
             }
         }
     })

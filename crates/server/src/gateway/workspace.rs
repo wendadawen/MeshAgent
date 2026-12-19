@@ -1,12 +1,12 @@
-//! 工作区 RPC 分发：将文件浏览、Git 视图、进程树观测与宿主机浏览器实况路由至 `workspace` 底座。
+//! 统一工作区 RPC 分发：文件浏览、Git 视图、Worktree 管理、进程树观测与托管后台任务。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, RpcResult};
 
 use crate::gateway::AppState;
 use crate::gateway::router::{fail, ok};
-use crate::workspace::proc_tree;
+use crate::workspace::{proc_tree, worktree};
 
 #[path = "workspace_files.rs"]
 mod files;
@@ -21,43 +21,40 @@ async fn session_root_dir(state: &AppState, session_id: &str) -> Result<PathBuf,
         .map_err(ErrorPayload::from)
 }
 
-/// 校验发起网页操作的会话仍处于活跃未归档态，阻止已归档会话的迟到刷新触碰托管浏览器。
-async fn require_active_session(state: &AppState, session_id: &str) -> Result<(), ErrorPayload> {
-    let sid = session_id.trim();
-    if sid.is_empty() {
-        return Err(ErrorPayload::new(ErrorCode::InvalidInput, "缺少关联会话"));
-    }
-    let session = state
+async fn active_session_cwds(state: &AppState) -> Vec<String> {
+    state
         .sessions
-        .get_session(sid)
+        .list_sessions(false, None)
         .await
-        .map_err(ErrorPayload::from)?;
-    if session.archived {
-        return Err(ErrorCode::SessionArchived.into());
-    }
-    Ok(())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|s| s.cwd)
+        .collect()
 }
 
-/// 根会话归档时释放该会话及其子会话的托管后台任务、凭据与在途网页推流。
+/// 根会话归档时释放托管后台任务、凭据、CDP 代理归属、在途网页推流与干净的受管 Worktree。
 pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str, committed: bool) {
-    // 子项级联或协作轮次收尾可能在父会话已提交后报错，以数据库为准。
-    if !committed {
-        match state.store.get_session(session_id).await {
-            Ok(Some(session)) if session.archived => {}
-            Err(err) => {
-                tracing::warn!(session_id, %err, "核实归档提交状态失败");
-                return;
-            }
-            _ => return,
+    let archived_session = match state.store.get_session(session_id).await {
+        Ok(Some(session)) if session.archived => Some(session),
+        Ok(_) if committed => None,
+        Err(err) => {
+            tracing::warn!(session_id, %err, "核实归档提交状态失败");
+            return;
         }
-    }
+        _ => return,
+    };
     state.bg_mcp.revoke_session(session_id);
+    if let Some(proxy) = &state.web_proxy {
+        proxy.revoke_owner(session_id);
+    }
+    state.clear_web_tab_owners_for_session(session_id);
     tokio::join!(state.web_preview.detach_for_session(session_id), async {
         state.bg_tasks.stop_for_session(session_id).await;
         match state.store.list_child_sessions(session_id, true).await {
             Ok(children) => {
                 for child in children {
                     state.bg_mcp.revoke_session(&child.id);
+                    state.clear_web_tab_owners_for_session(&child.id);
                     state.bg_tasks.stop_for_session(&child.id).await;
                     state.web_preview.detach_for_session(&child.id).await;
                 }
@@ -65,10 +62,21 @@ pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str, comm
             Err(err) => tracing::warn!(session_id, %err, "归档后查询子会话资源失败"),
         }
     });
+    if let Some(session) = archived_session
+        && session.parent_id.is_none()
+        && let Some(cwd) = session.cwd.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        let active_cwds = active_session_cwds(state).await;
+        match worktree::cleanup_archived_worktree(Path::new(cwd), &active_cwds).await {
+            Ok((true, _)) => tracing::info!(session_id, cwd, "已安全回收归档会话的受管 Worktree"),
+            Ok((false, _)) => {}
+            Err(err) => tracing::warn!(session_id, cwd, "回收归档会话受管 Worktree 失败: {err}"),
+        }
+    }
 }
 
-/// 分发全部工作区指令。
-pub(crate) async fn dispatch(state: &AppState, conn_id: uuid::Uuid, command: Command) -> RpcResult {
+/// 分发全部工作区指令（目录、文件、Git、Worktree、进程树与后台任务）。
+pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
     match command {
         Command::ListDirs { path } => {
             let listing = match state.fs.list_dirs(path.as_deref()).await {
@@ -116,6 +124,187 @@ pub(crate) async fn dispatch(state: &AppState, conn_id: uuid::Uuid, command: Com
             };
             match state.fs.search_files(&root, &query).await {
                 Ok(matches) => ok(Reply::WorkspaceSearch { matches }),
+                Err(err) => fail(err),
+            }
+        }
+        Command::WorkspaceGitGraph {
+            session_id,
+            limit,
+            branch,
+            search,
+        } => {
+            let root = match session_root_dir(state, &session_id).await {
+                Ok(dir) => dir,
+                Err(err) => return fail(err),
+            };
+            match state
+                .git
+                .git_graph(
+                    &root,
+                    limit.unwrap_or(80),
+                    branch.as_deref(),
+                    search.as_deref(),
+                )
+                .await
+            {
+                Ok(data) => ok(Reply::WorkspaceGitGraph {
+                    current_branch: data.current_branch,
+                    dirty_files: data.dirty_files,
+                    dirty_dirs: data.dirty_dirs,
+                    repo_root: data.repo_root,
+                    branches: data.branches,
+                    commits: data.commits,
+                }),
+                Err(err) => fail(err),
+            }
+        }
+        Command::WorkspaceGitDiff {
+            session_id,
+            path,
+            staged,
+            ignore_whitespace,
+        } => {
+            let root = match session_root_dir(state, &session_id).await {
+                Ok(dir) => dir,
+                Err(err) => return fail(err),
+            };
+            match state
+                .git
+                .git_diff(&root, path.as_deref(), staged, ignore_whitespace)
+                .await
+            {
+                Ok((diff, truncated)) => ok(Reply::WorkspaceGitDiff { diff, truncated }),
+                Err(err) => fail(err),
+            }
+        }
+        Command::WorkspaceGitCommit {
+            session_id,
+            sha,
+            path,
+            ignore_whitespace,
+        } => {
+            let root = match session_root_dir(state, &session_id).await {
+                Ok(dir) => dir,
+                Err(err) => return fail(err),
+            };
+            match state
+                .git
+                .git_commit_detail(&root, &sha, path.as_deref(), ignore_whitespace)
+                .await
+            {
+                Ok(detail) => ok(Reply::WorkspaceGitCommit(detail)),
+                Err(err) => fail(err),
+            }
+        }
+        Command::WorkspaceGitBranchDiff {
+            session_id,
+            base_ref,
+            path,
+            ignore_whitespace,
+        } => {
+            let root = match session_root_dir(state, &session_id).await {
+                Ok(dir) => dir,
+                Err(err) => return fail(err),
+            };
+            match state
+                .git
+                .git_branch_diff(
+                    &root,
+                    base_ref.as_deref(),
+                    path.as_deref(),
+                    ignore_whitespace,
+                )
+                .await
+            {
+                Ok(detail) => ok(Reply::WorkspaceGitBranchDiff(detail)),
+                Err(err) => fail(err),
+            }
+        }
+        Command::WorkspaceWorktreeList { session_id } => {
+            let root = match session_root_dir(state, &session_id).await {
+                Ok(dir) => dir,
+                Err(err) => return fail(err),
+            };
+            let cwds = active_session_cwds(state).await;
+            match state.git.list_worktrees(&root, &cwds).await {
+                Ok(worktrees) => ok(Reply::WorkspaceWorktrees { worktrees }),
+                Err(err) => fail(err),
+            }
+        }
+        Command::WorkspaceWorktreeCreate {
+            session_id,
+            branch_name,
+            base_ref,
+            bind_session,
+        } => {
+            if bind_session {
+                let session = match state.sessions.get_session(&session_id).await {
+                    Ok(s) => s,
+                    Err(err) => return fail(err),
+                };
+                if session.archived {
+                    return fail(ErrorCode::SessionArchived);
+                }
+                if session.parent_id.is_some() {
+                    return fail(ErrorPayload::new(
+                        ErrorCode::InvalidInput,
+                        "子会话不能单独绑定隔离 Worktree",
+                    ));
+                }
+                if matches!(
+                    session.status,
+                    mesh_protocol::SessionStatus::Running
+                        | mesh_protocol::SessionStatus::WaitingApproval
+                ) {
+                    return fail(ErrorPayload::new(
+                        ErrorCode::SessionBusy,
+                        "会话运行中暂不能切换工作目录，请等待当前轮次结束",
+                    ));
+                }
+            }
+            let root = match session_root_dir(state, &session_id).await {
+                Ok(dir) => dir,
+                Err(err) => return fail(err),
+            };
+            let mut info = match state
+                .git
+                .create_worktree(&root, branch_name.as_deref(), base_ref.as_deref())
+                .await
+            {
+                Ok(info) => info,
+                Err(err) => return fail(err),
+            };
+            if bind_session {
+                if let Err(err) = state
+                    .sessions
+                    .set_session_cwd(&session_id, info.path.clone())
+                    .await
+                {
+                    return fail(err);
+                }
+                info.active_sessions = info.active_sessions.saturating_add(1);
+            }
+            ok(Reply::WorkspaceWorktreeCreated(info))
+        }
+        Command::WorkspaceWorktreeRemove { session_id, path } => {
+            let root = match session_root_dir(state, &session_id).await {
+                Ok(dir) => dir,
+                Err(err) => return fail(err),
+            };
+            let cwds = active_session_cwds(state).await;
+            match state.git.remove_worktree(&root, &path, &cwds).await {
+                Ok((removed, reason)) => ok(Reply::WorkspaceWorktreeRemoved { removed, reason }),
+                Err(err) => fail(err),
+            }
+        }
+        Command::WorkspaceWorktreePrune { session_id } => {
+            let root = match session_root_dir(state, &session_id).await {
+                Ok(dir) => dir,
+                Err(err) => return fail(err),
+            };
+            let cwds = active_session_cwds(state).await;
+            match state.git.prune_worktrees(&root, &cwds).await {
+                Ok((removed, skipped)) => ok(Reply::WorkspaceWorktreePruned { removed, skipped }),
                 Err(err) => fail(err),
             }
         }
@@ -169,138 +358,6 @@ pub(crate) async fn dispatch(state: &AppState, conn_id: uuid::Uuid, command: Com
             }
             match state.bg_tasks.stop(&session_id, &task_id).await {
                 Ok(_) => ok(Reply::Ok),
-                Err(err) => fail(err),
-            }
-        }
-        Command::WebBrowserStatus => {
-            ok(Reply::WebBrowser(state.web_preview.browser_status().await))
-        }
-        Command::WebBrowserClose => {
-            state.web_preview.close_browser().await;
-            ok(Reply::Ok)
-        }
-        Command::WebBrowserEnsure { session_id } => {
-            if let Err(err) = require_active_session(state, &session_id).await {
-                return fail(err);
-            }
-            match state.web_preview.ensure_browser().await {
-                Ok(info) => ok(Reply::WebBrowser(info)),
-                Err(err) => fail(err),
-            }
-        }
-        Command::WebCdpTargets { port, session_id } => {
-            if let Err(err) = require_active_session(state, &session_id).await {
-                return fail(err);
-            }
-            match state.web_preview.cdp_targets(port).await {
-                Ok(targets) => ok(Reply::WebCdpTargets { targets }),
-                Err(err) => fail(err),
-            }
-        }
-        Command::WebCdpNewTab {
-            port,
-            url,
-            session_id,
-        } => {
-            if let Err(err) = require_active_session(state, &session_id).await {
-                return fail(err);
-            }
-            match state.web_preview.cdp_new_tab(port, url.as_deref()).await {
-                Ok(target) => ok(Reply::WebCdpTarget(target)),
-                Err(err) => fail(err),
-            }
-        }
-        Command::WebCdpCloseTab { port, target_id } => {
-            match state.web_preview.cdp_close_tab(port, &target_id).await {
-                Ok(()) => ok(Reply::Ok),
-                Err(err) => fail(err),
-            }
-        }
-        Command::WebBrowserFocus {
-            port,
-            target_id,
-            session_id,
-            action,
-        } => {
-            if let Err(err) = require_active_session(state, &session_id).await {
-                return fail(err);
-            }
-            match state
-                .web_preview
-                .focus_browser_tab(port, &target_id, action)
-                .await
-            {
-                Ok(()) => ok(Reply::Ok),
-                Err(err) => fail(err),
-            }
-        }
-        Command::WebCdpAttach {
-            session_id,
-            tab_id,
-            ws_url,
-            max_width,
-            max_height,
-            device_scale_factor,
-            mobile,
-        } => {
-            if let Err(err) = require_active_session(state, &session_id).await {
-                return fail(err);
-            }
-            let viewport = crate::workspace::CdpViewport::from_request(
-                max_width,
-                max_height,
-                device_scale_factor,
-                mobile,
-            );
-            match state
-                .web_preview
-                .cdp_attach(conn_id, &session_id, &tab_id, &ws_url, viewport)
-                .await
-            {
-                Ok(()) => ok(Reply::Ok),
-                Err(err) => fail(err),
-            }
-        }
-        Command::WebCdpResize {
-            tab_id,
-            width,
-            height,
-            device_scale_factor,
-            mobile,
-        } => {
-            let viewport = crate::workspace::CdpViewport::from_request(
-                width,
-                height,
-                device_scale_factor,
-                mobile,
-            );
-            match state.web_preview.cdp_resize(&tab_id, viewport).await {
-                Ok(()) => ok(Reply::Ok),
-                Err(err) => fail(err),
-            }
-        }
-        Command::WebCdpDetach { tab_id } => {
-            state
-                .web_preview
-                .cdp_detach_for_conn(conn_id, &tab_id)
-                .await;
-            ok(Reply::Ok)
-        }
-        Command::WebCdpInput { tab_id, input } => {
-            match state.web_preview.cdp_input(&tab_id, input).await {
-                Ok(()) => ok(Reply::Ok),
-                Err(err) => fail(err),
-            }
-        }
-        Command::WebCdpNavigate { tab_id, action } => {
-            match state.web_preview.cdp_navigate(&tab_id, action).await {
-                Ok(()) => ok(Reply::Ok),
-                Err(err) => fail(err),
-            }
-        }
-        Command::WebCdpExtractSelection { tab_id } => {
-            match state.web_preview.cdp_extract_selection(&tab_id).await {
-                Ok(text) => ok(Reply::WebCdpText { text }),
                 Err(err) => fail(err),
             }
         }

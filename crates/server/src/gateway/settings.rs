@@ -1,4 +1,4 @@
-//! Hub 可调设置（名称、空闲休眠、启用/派工模型、自动压缩、内置浏览器 MCP 与中继）：落盘到 meta 表，修改后即时生效。
+//! Hub 可调设置（名称、空闲休眠、派工模型、模型偏好、自动压缩、内置浏览器 MCP 与中继）：落盘到 meta 表，修改后即时生效。
 
 mod model_prefs;
 
@@ -19,7 +19,6 @@ use crate::storage::{Store, StoreError};
 
 const NAME_KEY: &str = "hub_name";
 const IDLE_KEY: &str = "idle_minutes";
-const ENABLED_MODELS_KEY: &str = "enabled_models";
 const RELAY_URL_KEY: &str = "hub_relay_url";
 const AUTO_COMPACT_KEY: &str = "hub_auto_compact";
 const BROWSER_MCP_KEY: &str = "browser_mcp_enabled";
@@ -50,7 +49,6 @@ pub(crate) enum SettingsError {
 pub(crate) struct SettingsPatch {
     pub name: Option<String>,
     pub idle_minutes: Option<u32>,
-    pub enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
     pub delegated_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
     pub relay_url: Option<String>,
     pub auto_compact: Option<BTreeMap<ProviderKind, String>>,
@@ -85,11 +83,6 @@ impl SettingsService {
             .await?
             .and_then(|value| value.parse().ok())
             .unwrap_or(DEFAULT_IDLE_MINUTES);
-        let enabled_models = store
-            .get_meta(ENABLED_MODELS_KEY)
-            .await?
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
         let delegated_models = store
             .get_meta(DELEGATED_MODELS_KEY)
             .await?
@@ -122,7 +115,6 @@ impl SettingsService {
             current: RwLock::new(HubSettings {
                 name,
                 idle_minutes,
-                enabled_models,
                 delegated_models,
                 relay_url,
                 auto_compact,
@@ -155,9 +147,6 @@ impl SettingsService {
                 return Err(SettingsError::Invalid("空闲休眠最长 24 小时".into()));
             }
             next.idle_minutes = minutes;
-        }
-        if let Some(map) = patch.enabled_models {
-            next.enabled_models = clean_enabled_models(map);
         }
         if let Some(map) = patch.delegated_models {
             next.delegated_models = clean_delegated_models(map);
@@ -196,8 +185,6 @@ impl SettingsService {
         let changed_auto_compact = diff_auto_compact(&prev.auto_compact, &next.auto_compact);
         let browser_mcp_changed = prev.browser_mcp_enabled != next.browser_mcp_enabled;
         let idle_str = next.idle_minutes.to_string();
-        let encoded_models = serde_json::to_string(&next.enabled_models)
-            .map_err(|err| SettingsError::Invalid(format!("模型列表序列化失败: {err}")))?;
         let encoded_delegated = serde_json::to_string(&next.delegated_models)
             .map_err(|err| SettingsError::Invalid(format!("派工授权列表序列化失败: {err}")))?;
         let encoded_auto_compact = serde_json::to_string(&next.auto_compact)
@@ -207,7 +194,6 @@ impl SettingsService {
         let mut batch = vec![
             (NAME_KEY, next.name.as_str()),
             (IDLE_KEY, idle_str.as_str()),
-            (ENABLED_MODELS_KEY, encoded_models.as_str()),
             (DELEGATED_MODELS_KEY, encoded_delegated.as_str()),
             (RELAY_URL_KEY, relay_str),
             (AUTO_COMPACT_KEY, encoded_auto_compact.as_str()),
@@ -232,15 +218,6 @@ impl SettingsService {
             browser_mcp_changed,
         })
     }
-}
-
-/// 去除模型 ID 首尾空白与重复项，保持原有顺序（空列表保留，用于区分“显式清空”与“未配置”）。
-fn clean_enabled_models(
-    raw: BTreeMap<ProviderKind, Vec<String>>,
-) -> BTreeMap<ProviderKind, Vec<String>> {
-    raw.into_iter()
-        .map(|(provider, ids)| (provider, crate::sessions::clean_model_ids(ids)))
-        .collect()
 }
 
 /// 初次装配与运行时发布使用同一组轻量缓存。
@@ -383,8 +360,8 @@ mod tests {
         assert!(initial.delegated_models.is_empty());
         assert!(initial.browser_mcp_enabled);
 
-        let mut models = BTreeMap::new();
-        models.insert(
+        let mut hidden_models = BTreeMap::new();
+        hidden_models.insert(
             ProviderKind::Agy,
             vec![
                 " gemini-4-neon ".into(),
@@ -399,7 +376,7 @@ mod tests {
             .update(SettingsPatch {
                 name: Some("  工作站 ".into()),
                 idle_minutes: Some(0),
-                enabled_models: Some(models),
+                hidden_models: Some(hidden_models),
                 relay_url: Some("wss://relay.example.com".into()),
                 auto_compact: Some(auto_compact),
                 browser_mcp_enabled: Some(false),
@@ -416,7 +393,7 @@ mod tests {
             Some("wss://relay.example.com")
         );
         assert_eq!(
-            updated.enabled_models.get(&ProviderKind::Agy),
+            updated.model_prefs.hidden_models.get(&ProviderKind::Agy),
             Some(&vec![
                 "gemini-4-neon".to_string(),
                 "claude-opus-5".to_string()
@@ -424,7 +401,7 @@ mod tests {
         );
         assert!(
             updated.delegated_models.is_empty(),
-            "更新其他设置和 enabled_models 时绝不能静默授予 delegated_models"
+            "更新其他设置时绝不能静默授予 delegated_models"
         );
         assert_eq!(
             updated
@@ -477,23 +454,15 @@ mod tests {
     async fn delegated_models_isolated_persisted_and_revoked()
     -> Result<(), Box<dyn std::error::Error>> {
         let store = memory_store().await?;
-        // 模拟旧库已有 enabled_models 且 delegated_models 损坏或缺失：必须默认空（全拒绝）。
         store
-            .set_meta_batch(&[
-                (ENABLED_MODELS_KEY, r#"{"claude":["sonnet"]}"#),
-                (DELEGATED_MODELS_KEY, "{invalid-json"),
-            ])
+            .set_meta(DELEGATED_MODELS_KEY, "{invalid-json")
             .await?;
 
         let service = SettingsService::load(Arc::clone(&store), "Hub".into()).await?;
         let initial = service.get().await;
-        assert_eq!(
-            initial.enabled_models.get(&ProviderKind::Claude),
-            Some(&vec!["sonnet".to_string()])
-        );
         assert!(initial.delegated_models.is_empty());
 
-        // 显式写入派工授权：清洗空白/重复/空厂商桶，且不影响 enabled_models。
+        // 显式写入派工授权：清洗空白/重复/空厂商桶。
         let granted = service
             .update(SettingsPatch {
                 delegated_models: Some(BTreeMap::from([
@@ -511,14 +480,13 @@ mod tests {
             granted.delegated_models,
             BTreeMap::from([(ProviderKind::Codex, vec!["gpt-5.4".to_string()])])
         );
-        assert_eq!(granted.enabled_models, initial.enabled_models);
 
         // 更新其他字段（delegated_models = None）不能重置既有授权。
         let after_other = service
             .update(SettingsPatch {
                 name: Some("新名称".into()),
                 idle_minutes: Some(30),
-                enabled_models: Some(BTreeMap::from([(
+                hidden_models: Some(BTreeMap::from([(
                     ProviderKind::Claude,
                     vec!["opus".into()],
                 )])),
@@ -528,7 +496,7 @@ mod tests {
             .settings;
         assert_eq!(after_other.delegated_models, granted.delegated_models);
         assert_eq!(
-            after_other.enabled_models,
+            after_other.model_prefs.hidden_models,
             BTreeMap::from([(ProviderKind::Claude, vec!["opus".to_string()])])
         );
 
@@ -555,7 +523,7 @@ mod tests {
         let reloaded = SettingsService::load(Arc::clone(&store), "Hub".into()).await?;
         assert_eq!(reloaded.get().await, after_other);
 
-        // 显式传空集合可撤销全部派工授权，且不影响 enabled_models。
+        // 显式传空集合可撤销全部派工授权，且不影响 hidden_models。
         let revoked = reloaded
             .update(SettingsPatch {
                 delegated_models: Some(BTreeMap::new()),
@@ -564,13 +532,16 @@ mod tests {
             .await?
             .settings;
         assert!(revoked.delegated_models.is_empty());
-        assert_eq!(revoked.enabled_models, after_other.enabled_models);
+        assert_eq!(
+            revoked.model_prefs.hidden_models,
+            after_other.model_prefs.hidden_models
+        );
 
         let after_revoke = SettingsService::load(store, "Hub".into()).await?;
         assert!(after_revoke.get().await.delegated_models.is_empty());
         assert_eq!(
-            after_revoke.get().await.enabled_models,
-            after_other.enabled_models
+            after_revoke.get().await.model_prefs.hidden_models,
+            after_other.model_prefs.hidden_models
         );
         Ok(())
     }

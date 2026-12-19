@@ -118,7 +118,6 @@ describe("P1-D8a & P1-D8b: AgentDetail 就绪门控与 NetworkPage 脱敏清草�
       connection: makeConnected("h1"),
       idleMinutes: null,
       providers: PROVIDERS,
-      enabledModels: {},
       autoCompact: {},
     });
 
@@ -379,7 +378,6 @@ it("同 Hub 重连后旧请求收尾只释放各自按钮，不覆盖编辑内�
     connection: makeConnected("h1"),
     idleMinutes: 30,
     providers: PROVIDERS,
-    enabledModels: {},
     autoCompact: {},
   });
   const model = deferred<void>();

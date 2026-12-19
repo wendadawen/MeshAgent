@@ -3,6 +3,7 @@
 //! 位于服务端上层，与 `gateway` 互不依赖，仅向下调用 `sessions` 与 `workspace` 公共底座。
 //! 协作派工仅认 Hub 全局独立授权（`delegated_models`），待决子提问以 `sessions` 内存活跃态为唯一真源。
 
+mod dedup;
 mod events;
 mod schema;
 mod tools;
@@ -19,15 +20,15 @@ use tokio::sync::{Mutex, Notify};
 
 use crate::ServerError;
 use crate::sessions::{ExtraMcpProvider, SessionManager, ToolAutoApproveChecker};
-use crate::workspace::bg_tasks::guard::IdempotencyCache;
+use crate::team::dedup::SpawnDedup;
 use crate::workspace::loopback_mcp::{
     BridgeRequest, BridgeResponse, StdioBridgeConfig, TokenBook, arm_shutdown,
     run_stdio_mcp_bridge, serve_loopback_rpc, sweep_orphan_tokens,
 };
 use crate::workspace::private_fs::ensure_runtime_subdir;
 
-/// 内置协作 MCP 保留名称（禁止外部 MCP 冲突）。
-pub const TEAM_MCP_NAME: &str = "mesh_team";
+/// 内置协作 MCP 保留名称（复用会话层唯一真源，禁止外部 MCP 冲突）。
+pub use crate::sessions::TEAM_MCP_NAME;
 /// 子会话待父会话回答提问的默认超时时长（90 秒无响应自动上报给人）。
 pub const DEFAULT_ESCALATION_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -61,8 +62,8 @@ pub struct TeamCoordinator {
     notified_questions: Mutex<HashSet<QuestionKey>>,
     /// 记录按父会话维度正在创建/首轮派发中的 `child_id`，与活跃运行子会话去重合并后防止并发 spawn 击穿上限。
     inflight_spawns: StdMutex<HashMap<String, HashSet<String>>>,
-    /// `mesh_team_spawn_child` 短期幂等去重缓存（5 分钟 LRU）。
-    dedup: IdempotencyCache,
+    /// `mesh_team_spawn_child` 短期幂等去重缓存（原子占位 + 参数指纹校验，5 分钟 LRU）。
+    dedup: SpawnDedup,
     shutdown: Arc<Notify>,
 }
 
@@ -145,7 +146,7 @@ impl TeamCoordinator {
             escalation_timeout,
             notified_questions: Mutex::new(HashSet::new()),
             inflight_spawns: StdMutex::new(HashMap::new()),
-            dedup: IdempotencyCache::default(),
+            dedup: SpawnDedup::default(),
             shutdown: Arc::new(Notify::new()),
         });
 
@@ -316,8 +317,9 @@ impl TeamCoordinator {
             .map(|(parent_id, _)| parent_id.to_owned())
     }
 
-    /// 父会话归档时立即吊销其独立令牌并删除磁盘凭据文件。
+    /// 父会话归档时立即吊销其独立令牌、清理去重缓存并删除磁盘凭据文件。
     pub(super) fn revoke_session_token(&self, parent_id: &str) {
+        self.dedup.remove_session(parent_id);
         if let Ok(mut book) = self.tokens.lock() {
             book.revoke(parent_id);
         }
@@ -383,6 +385,14 @@ impl TeamCoordinator {
             .lock()
             .await
             .retain(|(cid, rid, _)| cid != child_id || rid != request_id);
+    }
+
+    /// 广播滞后恢复时对照当前活跃待决提问裁剪已结束的过期键，避免只增不减。
+    pub(super) async fn retain_notified_questions(&self, active: &HashSet<QuestionKey>) {
+        self.notified_questions
+            .lock()
+            .await
+            .retain(|key| active.contains(key));
     }
 
     /// 供内部测试或协作桥接直接调用工具入口。

@@ -40,7 +40,6 @@ beforeEach(() => {
   useMesh.setState({
     connection: testConnectedState("hub-1", "Hub"),
     providers: PROVIDERS,
-    enabledModels: {},
     sessions: [session],
   });
 });

@@ -460,8 +460,11 @@ pub(super) async fn on_turn_finished(
     error: Option<ErrorPayload>,
     usage: Option<TurnUsage>,
 ) -> Result<(), SessionError> {
-    if commit_turn(engine, live, ok, interrupted, error, usage).await? {
-        settle_after_turn(engine, live).await?;
+    if commit_turn(engine, live, ok, interrupted, error, usage).await?
+        && let Err(err) = settle_after_turn(engine, live).await
+    {
+        // 本轮已提交成功，后续队列收尾失败仅记日志，不得覆盖强停或回合终态提交结果。
+        tracing::warn!("回合收尾后处理队列失败: {err}");
     }
     Ok(())
 }

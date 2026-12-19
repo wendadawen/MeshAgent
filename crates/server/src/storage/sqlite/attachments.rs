@@ -1,5 +1,5 @@
 //! 会话图片附件外置存储：将 `events.payload_json` 中的 base64 图片按 SHA-256 落盘至 `<data_dir>/attachments/`，
-//! 数据库内仅保留紧凑引用，兼顾读取旧库内联 base64 的完全向后兼容与一次性存量瘦身迁移。
+//! 数据库内仅保留紧凑引用。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,17 +8,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use mesh_protocol::{Event, EventEnvelope, ImageAttachment};
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, SqliteConnection};
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::storage::secrets::{ensure_private_dir, write_private_atomic};
-use crate::storage::sqlite::codec::{codec_err, query_err};
+use crate::storage::sqlite::codec::codec_err;
 use crate::storage::traits::StoreError;
 
 const BLOB_REF_PREFIX: &str = "mesh-blob:sha256:";
-const MIGRATED_META_KEY: &str = "attachments_migrated_v1";
-/// 迁移进度游标：已处理完毕的最大事件 `seq`。
-const MIGRATE_CURSOR_META_KEY: &str = "attachments_migrate_cursor_v1";
 
 fn blob_path(attachments_dir: &Path, hex_digest: &str) -> Option<PathBuf> {
     if hex_digest.len() != 64
@@ -245,104 +241,6 @@ pub(super) fn finish_history(
     Ok((events, trimmed))
 }
 
-/// 每批迁移的事件数；批间提交并持久化进度，避免超大库一次性占用长事务与内存。
-const MIGRATE_BATCH_SIZE: i64 = 200;
-
-async fn read_meta(conn: &mut SqliteConnection, key: &str) -> Result<Option<String>, StoreError> {
-    sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
-        .bind(key)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(query_err)
-}
-
-/// 首次打开存量磁盘库时将旧内联图片事件分批迁移为外置文件引用（复用初始化单连接，不额外占用连接池 FD）。
-/// 每批在独立事务内提交并把已处理的最大 `seq` 写入 `meta` 游标，中断后从游标继续；全部完成后写完成标记并清除游标。
-pub(super) async fn migrate_inline_images_once(
-    conn: &mut SqliteConnection,
-    attachments_dir: &Path,
-) -> Result<usize, StoreError> {
-    if read_meta(conn, MIGRATED_META_KEY).await?.as_deref() == Some("1") {
-        return Ok(0);
-    }
-    let mut cursor: i64 = read_meta(conn, MIGRATE_CURSOR_META_KEY)
-        .await?
-        .and_then(|text| text.parse().ok())
-        .unwrap_or(0);
-    let mut migrated = 0;
-    loop {
-        let rows: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT seq, payload_json FROM events \
-             WHERE seq > ? AND event_type IN ('user_message', 'user_steered', 'queue_updated') \
-               AND length(payload_json) > 512 \
-             ORDER BY seq ASC LIMIT ?",
-        )
-        .bind(cursor)
-        .bind(MIGRATE_BATCH_SIZE)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(query_err)?;
-        let last = rows.last().map(|row| row.0);
-        let dir = attachments_dir.to_owned();
-        let updates = tokio::task::spawn_blocking(move || {
-            let mut updates: Vec<(i64, String)> = Vec::new();
-            for (seq, payload) in rows {
-                let Ok(event) = serde_json::from_str::<Event>(&payload) else {
-                    continue;
-                };
-                if let Some(slim) = externalize_for_storage(&dir, &event)? {
-                    updates.push((seq, serde_json::to_string(&slim).map_err(codec_err)?));
-                }
-            }
-            Ok::<_, StoreError>(updates)
-        })
-        .await
-        .map_err(|err| StoreError::Query(format!("迁移图片附件失败：{err}")))??;
-        let mut tx = conn
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(query_err)?;
-        for (seq, encoded) in &updates {
-            sqlx::query("UPDATE events SET payload_json = ? WHERE seq = ?")
-                .bind(encoded)
-                .bind(seq)
-                .execute(&mut *tx)
-                .await
-                .map_err(query_err)?;
-        }
-        let (key, value) = match last {
-            Some(seq) => (MIGRATE_CURSOR_META_KEY, seq.to_string()),
-            None => (MIGRATED_META_KEY, "1".to_owned()),
-        };
-        sqlx::query(
-            "INSERT INTO meta (key, value) VALUES (?, ?) \
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        )
-        .bind(key)
-        .bind(value)
-        .execute(&mut *tx)
-        .await
-        .map_err(query_err)?;
-        if last.is_none() {
-            sqlx::query("DELETE FROM meta WHERE key = ?")
-                .bind(MIGRATE_CURSOR_META_KEY)
-                .execute(&mut *tx)
-                .await
-                .map_err(query_err)?;
-        }
-        tx.commit().await.map_err(query_err)?;
-        migrated += updates.len();
-        match last {
-            Some(seq) => cursor = seq,
-            None => break,
-        }
-    }
-    if migrated > 0 {
-        info!(migrated_events = migrated, "已完成存量内联图片外置迁移");
-    }
-    Ok(migrated)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,8 +308,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn externalizes_new_images_and_hydrates_on_read_and_migrates_legacy_rows()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn externalizes_new_images_and_hydrates_on_read() -> Result<(), Box<dyn std::error::Error>>
+    {
         let dir = std::env::temp_dir().join(format!("mesh-att-test-{}", uuid::Uuid::new_v4()));
         let store = SqliteStore::open(&dir).await?;
         let raw_bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4, 5, 6, 7, 8];
@@ -451,107 +349,6 @@ mod tests {
             Event::UserMessage { images, .. } => assert_eq!(images[0].data_base64, b64),
             other => panic!("unexpected loaded event: {other:?}"),
         }
-
-        // 模拟旧库内联 base64 行：重置迁移标记、写回内联大串，再重新打开验证自动迁移。
-        let big_b64 = STANDARD.encode(vec![42u8; 1024]);
-        let inline_json = serde_json::to_string(&Event::UserMessage {
-            text: "旧图".into(),
-            images: vec![ImageAttachment {
-                name: "old.png".into(),
-                mime_type: "image/png".into(),
-                data_base64: big_b64.clone(),
-            }],
-        })?;
-        sqlx::query("INSERT INTO events (ts, session_id, event_type, payload_json) VALUES (1, 's1', 'user_message', ?)")
-            .bind(&inline_json)
-            .execute(&store.pool)
-            .await?;
-        sqlx::query("DELETE FROM meta WHERE key = ?")
-            .bind(MIGRATED_META_KEY)
-            .execute(&store.pool)
-            .await?;
-        drop(store);
-
-        let reopened = SqliteStore::open(&dir).await?;
-        let after = reopened.list_session_events_before("s1", None, 10).await?;
-        assert_eq!(after.len(), 2);
-        match &after[1].event {
-            Event::UserMessage { images, .. } => assert_eq!(images[0].data_base64, big_b64),
-            other => panic!("unexpected migrated event: {other:?}"),
-        }
-        let migrated_raw: String =
-            sqlx::query_scalar("SELECT payload_json FROM events ORDER BY seq DESC LIMIT 1")
-                .fetch_one(&reopened.pool)
-                .await?;
-        assert!(migrated_raw.contains(BLOB_REF_PREFIX));
-        assert!(!migrated_raw.contains(&big_b64));
-
-        let _ = fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
-    async fn insert_inline_rows(
-        store: &SqliteStore,
-        count: usize,
-    ) -> Result<Vec<i64>, sqlx::Error> {
-        let inline = serde_json::to_string(&Event::UserMessage {
-            text: "旧图".into(),
-            images: vec![ImageAttachment {
-                name: "old.png".into(),
-                mime_type: "image/png".into(),
-                data_base64: STANDARD.encode(vec![7u8; 1024]),
-            }],
-        })
-        .unwrap_or_default();
-        let mut seqs = Vec::new();
-        for _ in 0..count {
-            let res = sqlx::query(
-                "INSERT INTO events (ts, session_id, event_type, payload_json) \
-                 VALUES (1, 's1', 'user_message', ?)",
-            )
-            .bind(&inline)
-            .execute(&store.pool)
-            .await?;
-            seqs.push(res.last_insert_rowid());
-        }
-        Ok(seqs)
-    }
-
-    async fn inline_remaining(store: &SqliteStore) -> Result<i64, sqlx::Error> {
-        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE payload_json NOT LIKE '%mesh-blob:%'")
-            .fetch_one(&store.pool)
-            .await
-    }
-
-    #[tokio::test]
-    async fn migration_runs_in_batches_and_resumes_from_persisted_cursor()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!("mesh-att-batch-{}", uuid::Uuid::new_v4()));
-        let store = SqliteStore::open(&dir).await?;
-        let total = MIGRATE_BATCH_SIZE as usize * 2 + 5;
-        let seqs = insert_inline_rows(&store, total).await?;
-        sqlx::query("DELETE FROM meta WHERE key = ?")
-            .bind(MIGRATED_META_KEY)
-            .execute(&store.pool)
-            .await?;
-
-        // 模拟上次迁移在前 3 行之后中断：游标之前的行不应再被处理。
-        let cursor = seqs[2];
-        sqlx::query("INSERT INTO meta (key, value) VALUES (?, ?)")
-            .bind(MIGRATE_CURSOR_META_KEY)
-            .bind(cursor.to_string())
-            .execute(&store.pool)
-            .await?;
-        let mut conn = store.pool.acquire().await?;
-        let migrated = migrate_inline_images_once(&mut conn, &dir.join("attachments")).await?;
-        drop(conn);
-        assert_eq!(migrated, total - 3);
-        assert_eq!(inline_remaining(&store).await?, 3);
-        assert_eq!(
-            store.get_meta(MIGRATED_META_KEY).await?.as_deref(),
-            Some("1")
-        );
-        assert_eq!(store.get_meta(MIGRATE_CURSOR_META_KEY).await?, None);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

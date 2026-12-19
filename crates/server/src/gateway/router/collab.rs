@@ -62,10 +62,8 @@ pub(super) async fn get_session(
     } else {
         Vec::new()
     };
-    let mut session = detail.session;
-    super::enrich_session(state, &mut session).await;
     ok(Reply::SessionDetail {
-        session: Box::new(session),
+        session: Box::new(detail.session),
         events: detail.events,
         has_more: detail.has_more,
         queue: detail.queue,

@@ -15,8 +15,9 @@ pub(crate) mod workspace;
 pub(crate) use self::discovery::{Discovery, DiscoveryFile, remove_discovery_if_owned};
 use self::idempotency::IdempotencyCache;
 use self::supervisor::{accept_loop, local_connect_addr, relay_supervisor};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use mesh_protocol::{EventEnvelope, ServerInfo};
@@ -28,7 +29,9 @@ use crate::gateway::auth::AuthService;
 use crate::gateway::settings::SettingsService;
 use crate::sessions::SessionManager;
 use crate::storage::Store;
-use crate::workspace::{BackgroundTaskManager, BgMcpServer, FileSystem, GitOps, WebPreviewManager};
+use crate::workspace::{
+    BackgroundTaskManager, BgMcpServer, FileSystem, GitOps, WebCdpProxy, WebPreviewManager,
+};
 use crate::{ServerError, ServerHandle};
 
 /// 网关启动配置。
@@ -48,6 +51,7 @@ pub struct GatewayDeps {
     pub sessions: Arc<SessionManager>,
     pub ephemeral_tx: broadcast::Sender<EventEnvelope>,
     pub web_preview: WebPreviewManager,
+    pub web_proxy: Option<Arc<WebCdpProxy>>,
     pub bg_tasks: Arc<BackgroundTaskManager>,
     pub bg_mcp: Arc<BgMcpServer>,
     /// 停机时需一并广播关闭的后台组件通知句柄（总控、后台任务、CDP 代理等）。
@@ -110,6 +114,9 @@ pub(crate) struct AppState {
     pub fs: Arc<dyn FileSystem>,
     pub git: Arc<dyn GitOps>,
     pub web_preview: WebPreviewManager,
+    pub web_proxy: Option<Arc<WebCdpProxy>>,
+    /// 已附着 CDP 标签的连接与会话归属表 `(conn_id, tab_id) -> session_id`，供 `cdp_*_owned` 鉴权。
+    pub web_tab_owners: StdMutex<HashMap<(uuid::Uuid, String), String>>,
     pub bg_tasks: Arc<BackgroundTaskManager>,
     pub bg_mcp: Arc<BgMcpServer>,
     pub ephemeral_tx: broadcast::Sender<EventEnvelope>,
@@ -160,6 +167,42 @@ impl AppState {
     pub fn lan_addrs(&self) -> Vec<String> {
         detect_lan_addrs(&self.listen_addr)
     }
+
+    pub fn record_web_tab_owner(&self, conn_id: uuid::Uuid, tab_id: &str, session_id: &str) {
+        self.web_tab_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((conn_id, tab_id.to_owned()), session_id.to_owned());
+    }
+
+    pub fn web_tab_owner(&self, conn_id: uuid::Uuid, tab_id: &str) -> Option<String> {
+        self.web_tab_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(conn_id, tab_id.to_owned()))
+            .cloned()
+    }
+
+    pub fn remove_web_tab_owner(&self, conn_id: uuid::Uuid, tab_id: &str) {
+        self.web_tab_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(conn_id, tab_id.to_owned()));
+    }
+
+    pub fn clear_web_tab_owners_for_conn(&self, conn_id: uuid::Uuid) {
+        self.web_tab_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(cid, _), _| *cid != conn_id);
+    }
+
+    pub fn clear_web_tab_owners_for_session(&self, session_id: &str) {
+        self.web_tab_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, sid| sid != session_id);
+    }
 }
 
 /// 唤醒已逾期定时器之前，先复位遗留忙碌状态并装配用户设置，避免误排队或重置刚开始的系统回合。
@@ -201,6 +244,7 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         sessions,
         ephemeral_tx,
         web_preview,
+        web_proxy,
         bg_tasks,
         bg_mcp,
         shutdown_notifiers,
@@ -268,6 +312,8 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         fs,
         git,
         web_preview,
+        web_proxy,
+        web_tab_owners: StdMutex::new(HashMap::new()),
         bg_tasks,
         bg_mcp,
         ephemeral_tx,

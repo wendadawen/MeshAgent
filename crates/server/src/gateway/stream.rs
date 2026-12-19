@@ -202,6 +202,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     // 等全部附着请求退出后回收，避免并发提交把已断开连接的流重新插入。
     cancel_tx.closed().await;
     state.web_preview.detach_for_conn(conn_id).await;
+    state.clear_web_tab_owners_for_conn(conn_id);
     drop(writer);
     let mut writer_task = writer_task;
     if tokio::time::timeout(Duration::from_secs(2), &mut writer_task)

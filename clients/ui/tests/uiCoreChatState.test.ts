@@ -204,7 +204,6 @@ describe("UI state 核心缺陷回归", () => {
   it("P1-D8：hubActions 整表设置写操作按 epoch 串行排队，并发跨厂商修改互不覆盖", async () => {
     let serverSettings = testHubSettings("Hub A", {
       idle_minutes: 30,
-      enabled_models: {},
       delegated_models: {},
       auto_compact: {},
     });
@@ -223,23 +222,29 @@ describe("UI state 核心缺陷回归", () => {
     stopConn = startConnection(h.bridge);
     await waitFor(() => expect(useMesh.getState().idleMinutes).toBe(30));
 
-    const p1 = setProviderEnabledModels("claude", ["sonnet"]);
-    const p2 = setProviderEnabledModels("codex", ["gpt-5"]);
+    const p1 = setProviderEnabledModels("claude", ["sonnet"], ["sonnet", "haiku"]);
+    const p2 = setProviderEnabledModels("codex", ["gpt-5"], ["gpt-5", "o3"]);
     const p3 = setProviderAutoCompact("claude", "85%");
     const p4 = toggleDelegatedModel("codex", "gpt-5");
 
     // 串行排队：未完成第 1 次写之前，不会并发发出第 2 次写。
     await Promise.resolve();
     expect(payloads).toHaveLength(1);
-    expect(payloads[0]?.enabled_models).toEqual({ claude: ["sonnet"] });
-    serverSettings = { ...serverSettings, enabled_models: { claude: ["sonnet"] } };
+    expect(payloads[0]?.hidden_models).toEqual({ claude: ["haiku"] });
+    serverSettings = {
+      ...serverSettings,
+      model_prefs: { ...serverSettings.model_prefs, hidden_models: { claude: ["haiku"] } },
+    };
     gates[0]!.resolve({ type: "hub_settings", ...serverSettings });
 
     await waitFor(() => expect(payloads).toHaveLength(2));
-    expect(payloads[1]?.enabled_models).toEqual({ claude: ["sonnet"], codex: ["gpt-5"] });
+    expect(payloads[1]?.hidden_models).toEqual({ claude: ["haiku"], codex: ["o3"] });
     serverSettings = {
       ...serverSettings,
-      enabled_models: { claude: ["sonnet"], codex: ["gpt-5"] },
+      model_prefs: {
+        ...serverSettings.model_prefs,
+        hidden_models: { claude: ["haiku"], codex: ["o3"] },
+      },
     };
     gates[1]!.resolve({ type: "hub_settings", ...serverSettings });
 
@@ -254,7 +259,10 @@ describe("UI state 核心缺陷回归", () => {
     gates[3]!.resolve({ type: "hub_settings", ...serverSettings });
 
     await Promise.all([p1, p2, p3, p4]);
-    expect(useMesh.getState().enabledModels).toEqual({ claude: ["sonnet"], codex: ["gpt-5"] });
+    expect(useMesh.getState().modelPrefs.hidden_models).toEqual({
+      claude: ["haiku"],
+      codex: ["o3"],
+    });
     expect(useMesh.getState().autoCompact).toEqual({ claude: "85%" });
     expect(useMesh.getState().delegatedModels).toEqual({ codex: ["gpt-5"] });
   });

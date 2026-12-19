@@ -12,7 +12,7 @@ mod target;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use mesh_protocol::{Event, EventEnvelope, Reply};
+use mesh_protocol::{ApprovalRequest, Command, Event, EventEnvelope, QuestionRequest, Reply};
 use serde::Deserialize;
 
 use crate::pool::HubPool;
@@ -245,6 +245,46 @@ impl NotifyEngine {
         out
     }
 
+    /// 服务端显式要求重同步时对齐游标（清库倒退时复位状态）并关闭旧补齐窗口。
+    pub fn on_stream_resync(&self, hub_id: &str, latest_seq: u64) {
+        let mut hubs = lock_unpoisoned(&self.hubs);
+        let state = hubs.entry(hub_id.to_owned()).or_default();
+        if state.last_seen_seq > latest_seq {
+            *state = HubNotifyState::default();
+        }
+        state.last_seen_seq = latest_seq;
+        state.catchup_until = None;
+    }
+
+    /// 重同步拉取 `ListPending` 快照后对账未决审批与提问并产出单条汇总通知。
+    pub fn reconcile_pending(
+        &self,
+        hub_id: &str,
+        approvals: &[ApprovalRequest],
+        questions: &[QuestionRequest],
+    ) -> Option<NotificationPayload> {
+        let prefs = *lock_unpoisoned(&self.prefs);
+        let mut hubs = lock_unpoisoned(&self.hubs);
+        let state = hubs.entry(hub_id.to_owned()).or_default();
+        for request in approvals {
+            state.track_catchup_event(
+                Some(&request.session_id),
+                &Event::ApprovalRequested {
+                    request: request.clone(),
+                },
+            );
+        }
+        for request in questions {
+            state.track_catchup_event(
+                Some(&request.session_id),
+                &Event::QuestionRequested {
+                    request: request.clone(),
+                },
+            );
+        }
+        state.finish_catchup(hub_id, prefs)
+    }
+
     fn degrade_resolved_request(&self, mut target: NotifyTarget) -> NotifyTarget {
         if !matches!(
             target.kind,
@@ -345,6 +385,42 @@ pub async fn run_notify_consumer<F, Fut>(
             HubEvent::Envelope { hub_id, envelope } => {
                 for payload in engine.process_envelope(&hub_id, &envelope) {
                     deliver(payload, "原生系统通知发送失败").await;
+                }
+            }
+            HubEvent::StreamLagged { hub_id, latest_seq } => {
+                engine.on_stream_resync(&hub_id, latest_seq);
+                let pending = if let Some(pool) = owner.upgrade() {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        pool.send_command(&hub_id, Command::ListPending),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Reply::Pending {
+                            approvals,
+                            questions,
+                        })) => Some((approvals, questions)),
+                        Ok(Ok(_)) => None,
+                        Ok(Err(err)) => {
+                            tracing::debug!(hub = %hub_id, "重同步拉取待决对账失败: {err}");
+                            None
+                        }
+                        Err(_) => {
+                            tracing::debug!(hub = %hub_id, "重同步拉取待决对账超时");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let payload = match pending {
+                    Some((approvals, questions)) => {
+                        engine.reconcile_pending(&hub_id, &approvals, &questions)
+                    }
+                    None => engine.reconcile_pending(&hub_id, &[], &[]),
+                };
+                if let Some(payload) = payload {
+                    deliver(payload, "重同步待决对账通知发送失败").await;
                 }
             }
         }

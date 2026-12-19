@@ -55,8 +55,6 @@ pub enum Command {
         name: Option<String>,
         #[serde(default)]
         idle_minutes: Option<u32>,
-        #[serde(default)]
-        enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
         /// 更新全局允许主 Agent 调度的模型清单（省略保持不变；显式传空集合清空授权）。
         #[serde(default)]
         #[cfg_attr(test, ts(optional))]
@@ -161,7 +159,7 @@ pub enum Command {
         #[cfg_attr(test, ts(optional))]
         idempotency_key: Option<String>,
     },
-    /// 仅在空闲时将排队中的一条消息移出并发送，忙时保留原队列。
+    /// 立即发送排队中的指定消息：空闲态直接发送；忙态打断当前轮次，收尾后立刻启动。
     PromoteQueuedMessage {
         session_id: String,
         queue_id: String,

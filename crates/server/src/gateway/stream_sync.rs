@@ -23,33 +23,15 @@ const DATA_QUEUE_CAP: usize = 64;
 
 #[path = "stream_filter.rs"]
 mod stream_filter;
-pub(super) use stream_filter::{
-    CatchupBudget, FocusFilter, build_resync_events, is_stream_delta_event,
-};
+pub(super) use stream_filter::CatchupBudget;
 
-/// 单连接级子会话归属缓存与聚焦会话流控过滤器：
-/// - 全局流仅推送子会话的状态、审批、提问与协作进度，不广播其海量正文与工具输出；
-/// - 当 Link 显式设置聚焦会话或订阅集合时，过滤非聚焦顶层会话的高频流式正文增量。
+/// 单连接级子会话归属缓存：全局流仅推送子会话的状态、审批、提问与协作进度，不广播其海量正文与工具输出。
 #[derive(Default)]
 pub(super) struct ChildSessionCache {
     entries: HashMap<String, bool>,
-    focus: FocusFilter,
 }
 
 impl ChildSessionCache {
-    #[cfg(test)]
-    pub(super) fn set_focused(&mut self, session_id: Option<String>) {
-        self.focus.set_focused(session_id);
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_subscribed(
-        &mut self,
-        session_ids: Option<std::collections::HashSet<String>>,
-    ) {
-        self.focus.set_subscribed(session_ids);
-    }
-
     pub(super) async fn should_skip_for_link(
         &mut self,
         state: &AppState,
@@ -62,12 +44,7 @@ impl ChildSessionCache {
         let Some(sid) = envelope.session_id.as_deref() else {
             return false;
         };
-        if is_heavy_session_body_event(&envelope.event) && self.is_child(state, sid).await {
-            return true;
-        }
-        self.focus.is_active()
-            && is_stream_delta_event(&envelope.event)
-            && !self.focus.allows_delta(sid)
+        is_heavy_session_body_event(&envelope.event) && self.is_child(state, sid).await
     }
 
     async fn is_child(&mut self, state: &AppState, sid: &str) -> bool {

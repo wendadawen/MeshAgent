@@ -89,16 +89,19 @@ impl Running {
         Ok(Self::new(handle, token))
     }
 
-    /// 同一数据目录重启并沿用已配对的凭证。若数据库句柄尚未释放，让出调度后重试，直到超时。
+    /// 同一数据目录重启并沿用已配对的凭证。若数据库句柄尚未释放，按短节拍退让重试直到超时。
     pub async fn restart(data_dir: &Path, token: String) -> Result<Self, String> {
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            tick.tick().await;
             match start_server(server_config(data_dir)).await {
                 Ok(handle) => return Ok(Self::new(handle, token)),
                 Err(err) if Instant::now() >= deadline => {
                     return Err(format!("重启服务失败: {err}"));
                 }
-                Err(_) => tokio::task::yield_now().await,
+                Err(_) => {}
             }
         }
     }

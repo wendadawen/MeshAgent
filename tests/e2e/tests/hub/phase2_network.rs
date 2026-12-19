@@ -74,7 +74,6 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
         Command::UpdateHubSettings {
             name: None,
             idle_minutes: None,
-            enabled_models: None,
             hidden_models: None,
             pinned_models: None,
             delegated_models: None,
@@ -115,13 +114,15 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
     relay_only_payload.lan_addrs = vec![dead_addr.to_string()];
     let relay_only_code = relay_only_payload.encode().map_err(|e| e.to_string())?;
 
-    // 等待 Hub 控制通道连上中继（重试配对直到连通，最长 5 秒，无固定 sleep）
+    // 等待 Hub 控制通道连上中继（按节拍重试配对直到连通，最长 5 秒，避免无节流自旋）
     let mobile_pool = HubPool::new(Arc::clone(&dialer));
     let mobile_cfg = timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            match mobile_pool.pair(&relay_only_code, "测试手机").await {
-                Ok(cfg) => return cfg,
-                Err(_) => tokio::task::yield_now().await,
+            tick.tick().await;
+            if let Ok(cfg) = mobile_pool.pair(&relay_only_code, "测试手机").await {
+                return cfg;
             }
         }
     })

@@ -501,6 +501,16 @@ impl LiveSession {
     pub(super) async fn detach_driver_async(&self) -> Option<SessionSnapshot> {
         self.detach_driver(false).await
     }
+
+    /// 先在有界短超时内等待旧驱动退出，超时则交由已派生的后台任务继续兜底收尾。
+    pub(super) async fn detach_driver_bounded(&self, timeout: Duration) -> Option<SessionSnapshot> {
+        let (driver, snapshot) = self.inner.lock().await.take_driver();
+        if let Some(driver) = driver {
+            let handle = tokio::spawn(stop_driver(driver));
+            let _ = tokio::time::timeout(timeout, handle).await;
+        }
+        snapshot
+    }
 }
 
 fn launch_obsolete(state: &LiveState, expected: &Session, start_gen: u64) -> bool {

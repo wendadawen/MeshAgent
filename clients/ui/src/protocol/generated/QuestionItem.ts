@@ -2,6 +2,6 @@
 import type { QuestionOption } from "./QuestionOption";
 
 /**
- * 单个结构化子问题（支持单选、多选或自由补充，供四家 CLI 统一呈现）。
+ * 单个结构化子问题（支持单选、多选或自由补充，供各家 CLI 统一呈现）。
  */
 export type QuestionItem = { id: string, prompt: string, options: Array<QuestionOption>, multi_select: boolean, };

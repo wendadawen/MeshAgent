@@ -404,11 +404,13 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
         .await
         .map_err(|e| e.to_string())?;
     let wait_marker = Instant::now() + EVENT_TIMEOUT;
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     while !run_marker.is_file() {
         if Instant::now() >= wait_marker {
             return Err("等待长跑命令写入标记超时".into());
         }
-        tokio::task::yield_now().await;
+        tick.tick().await;
     }
 
     let cancelled_tmr = pre

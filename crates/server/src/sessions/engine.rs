@@ -98,6 +98,18 @@ impl Engine {
         let policies = self.auto_compact.read().await;
         crate::sessions::telemetry::apply_auto_compact_threshold(session, &policies);
     }
+
+    pub(super) async fn enrich(&self, mut session: Session) -> Session {
+        self.enrich_session(&mut session).await;
+        session
+    }
+
+    pub(super) async fn enrich_sessions(&self, sessions: &mut [Session]) {
+        let policies = self.auto_compact.read().await;
+        for session in sessions {
+            crate::sessions::telemetry::apply_auto_compact_threshold(session, &policies);
+        }
+    }
 }
 
 pub(super) fn now_ms() -> i64 {

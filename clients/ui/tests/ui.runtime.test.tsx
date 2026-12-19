@@ -151,7 +151,6 @@ beforeEach(() => {
     quotas: [],
     processes: [],
     sessions: [],
-    enabledModels: {},
     autoCompact: {},
     modelPrefs: { by_provider: {} },
   });

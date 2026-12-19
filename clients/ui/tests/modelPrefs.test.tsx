@@ -32,7 +32,6 @@ interface HubNode {
   entry: HubEntry;
   mock: ClientBridge;
   modelPrefs: ModelPrefs;
-  omitModelPrefs?: boolean;
 }
 
 async function makeHub(
@@ -103,10 +102,6 @@ function makeMultiHubBridge(nodes: HubNode[], onGetSettings?: (hubId: string) =>
         await onGetSettings?.(hubId);
         const reply = await n.mock.invoke(MOCK_HUB_ID, command);
         if (reply.type !== "hub_settings") return reply;
-        if (n.omitModelPrefs) {
-          const { model_prefs: _omit, ...legacy } = reply;
-          return { ...legacy, name: n.entry.name };
-        }
         return { ...reply, name: n.entry.name, model_prefs: n.modelPrefs };
       }
       const reply = await n.mock.invoke(MOCK_HUB_ID, command);
@@ -149,7 +144,6 @@ beforeEach(() => {
     newChat: null,
     mode: "chat",
     drafts: {},
-    enabledModels: {},
     modelPrefs: EMPTY_MODEL_PREFS,
     currentLink: null,
   });
@@ -347,7 +341,6 @@ describe("跨端模型偏好与本机隔离", () => {
       hubId: "hub-a",
       connection: testConnectedState("hub-a", "Hub A"),
       providers: PROVIDERS,
-      enabledModels: {},
       sessions: [existing],
       modelPrefs: {
         last_provider: "claude",
@@ -377,7 +370,6 @@ describe("跨端模型偏好与本机隔离", () => {
   it("模型下线、参数失效与旧 Hub 缺省安全回落默认档位", async () => {
     const offline = resolveNewChatChoice(
       PROVIDERS,
-      { agy: ["gemini-4-neon"] },
       {
         last_provider: "agy",
         by_provider: {
@@ -389,6 +381,7 @@ describe("跨端模型偏好与本机隔离", () => {
             context_tier: "999m",
           },
         },
+        hidden_models: { agy: ["claude-opus-5"] },
       },
       null,
     );
@@ -403,7 +396,6 @@ describe("跨端模型偏好与本机隔离", () => {
 
     const badParams = resolveNewChatChoice(
       PROVIDERS,
-      {},
       {
         last_provider: "codex",
         by_provider: {
@@ -427,12 +419,11 @@ describe("跨端模型偏好与本机隔离", () => {
       context_tier: null,
     });
 
-    const legacy = await makeHub("hub-old", "旧版 Hub");
-    legacy.omitModelPrefs = true;
-    const { bridge } = makeMultiHubBridge([legacy]);
+    const fresh = await makeHub("hub-fresh", "空偏好 Hub");
+    const { bridge } = makeMultiHubBridge([fresh]);
     const stop = startConnection(bridge);
     try {
-      await waitFor(() => expect(useMesh.getState().hubId).toBe("hub-old"));
+      await waitFor(() => expect(useMesh.getState().hubId).toBe("hub-fresh"));
       await waitFor(() => expect(useMesh.getState().providers.length).toBeGreaterThan(0));
       expect(useMesh.getState().modelPrefs).toEqual(EMPTY_MODEL_PREFS);
     } finally {

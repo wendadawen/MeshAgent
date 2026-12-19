@@ -15,11 +15,7 @@ name: string,
  */
 idle_minutes: number, 
 /**
- * 各厂商自定义启用的模型 ID 列表（未包含某个厂商键表示该厂商全部启用）。
- */
-enabled_models: { [key in ProviderKind]?: Array<string> }, 
-/**
- * 全局允许主 Agent 调度的模型清单（默认空表示全部拒绝，与 `enabled_models` 独立）。
+ * 全局允许主 Agent 调度的模型清单（默认空表示全部拒绝）。
  */
 delegated_models: { [key in ProviderKind]?: Array<string> }, 
 /**
@@ -37,4 +33,4 @@ browser_mcp_enabled: boolean,
 /**
  * 按 Agent 记住的用户最近显式提交模型偏好（跨端同步，不含权限、目录、密钥或草稿）。
  */
-model_prefs?: ModelPrefs, };
+model_prefs: ModelPrefs, };

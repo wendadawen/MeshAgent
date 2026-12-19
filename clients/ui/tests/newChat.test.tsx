@@ -32,7 +32,6 @@ beforeEach(() => {
     hubId: "hub",
     sessions: [previous],
     providers: PROVIDERS,
-    enabledModels: {},
     modelPrefs: EMPTY_MODEL_PREFS,
     activeId: previous.id,
     newChat: null,

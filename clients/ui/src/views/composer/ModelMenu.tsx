@@ -39,7 +39,6 @@ export function ModelMenu({
   onClose?: () => void;
 }) {
   const providers = useMesh((s) => s.providers);
-  const enabledModels = useMesh((s) => s.enabledModels);
   const modelPrefs = useMesh((s) => s.modelPrefs);
   const connected = useMesh((s) => s.connection.state === "connected");
   const offlineLock = !onChoose && !connected;
@@ -95,7 +94,7 @@ export function ModelMenu({
       return;
     }
     const info = providers.find((entry) => entry.kind === provider);
-    const available = filterVisibleModels(info?.models ?? [], enabledModels[provider], undefined, {
+    const available = filterVisibleModels(info?.models ?? [], undefined, {
       hiddenIds: modelPrefs.hidden_models?.[provider],
       pinnedIds: modelPrefs.pinned_models?.[provider],
     });
@@ -145,7 +144,7 @@ export function ModelMenu({
               disabled={
                 submitting ||
                 (p.models.length > 0 &&
-                  !filterVisibleModels(p.models, enabledModels[p.kind], undefined, {
+                  !filterVisibleModels(p.models, undefined, {
                     hiddenIds: modelPrefs.hidden_models?.[p.kind],
                     pinnedIds: modelPrefs.pinned_models?.[p.kind],
                   }).length &&

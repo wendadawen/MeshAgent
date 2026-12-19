@@ -45,7 +45,6 @@ it("离线时可在本机直接修改中继地址（剥离口令）并立即按�
       type: "update_hub_settings",
       name: null,
       idle_minutes: null,
-      enabled_models: null,
       relay_url: "wss://relay.example.com?token=secret",
     });
     render(<NetworkPage />);

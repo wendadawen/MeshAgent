@@ -5,10 +5,12 @@
 
 use mesh_protocol::{ExternalMcpServer, Session};
 
-/// 提示词按名称识别的内置 MCP（`sessions` 不得反向依赖 `team`/`workspace`，名称在此唯一声明，须与其注入名保持一致）。
-const MCP_TEAM: &str = "mesh_team";
-const MCP_BG: &str = "mesh_bg";
-const MCP_BROWSER: &str = "browser";
+use crate::workspace::BG_MCP_NAME;
+
+/// 内置协作 MCP 唯一真源名称（由 `team` 与 `gateway` 共同复用，杜绝多处硬编码）。
+pub const TEAM_MCP_NAME: &str = "mesh_team";
+/// 内置隔离浏览器 MCP 唯一真源名称。
+pub const BROWSER_MCP_NAME: &str = "browser";
 
 const HEADER_MAIN: &str = "You are running inside MeshAgent (synced across desktop and mobile).";
 const HEADER_CHILD: &str = "You are a MeshAgent child session delegated by a parent session. Focus on the assigned task and return a clear, concise summary.";
@@ -27,9 +29,9 @@ fn has_mcp(servers: &[ExternalMcpServer], name: &str) -> bool {
 /// 按当前会话角色与实际挂载的 MCP 列表生成精简英文工作台提示词。
 pub(super) fn build_system_prompt(session: &Session, mcp_servers: &[ExternalMcpServer]) -> String {
     let is_child = session.parent_id.is_some();
-    let has_team = !is_child && has_mcp(mcp_servers, MCP_TEAM);
-    let has_bg = has_mcp(mcp_servers, MCP_BG);
-    let has_browser = has_mcp(mcp_servers, MCP_BROWSER);
+    let has_team = !is_child && has_mcp(mcp_servers, TEAM_MCP_NAME);
+    let has_bg = has_mcp(mcp_servers, BG_MCP_NAME);
+    let has_browser = has_mcp(mcp_servers, BROWSER_MCP_NAME);
 
     let mut lines = Vec::with_capacity(5);
     lines.push(if is_child { HEADER_CHILD } else { HEADER_MAIN });
@@ -94,7 +96,7 @@ mod tests {
     fn main_session_includes_only_mounted_mcp_rules() {
         let full = build_system_prompt(
             &dummy_session(None),
-            &[mcp(MCP_TEAM), mcp(MCP_BG), mcp("Browser")],
+            &[mcp(TEAM_MCP_NAME), mcp(BG_MCP_NAME), mcp("Browser")],
         );
         assert!(full.contains("MeshAgent (synced across desktop and mobile)"));
         assert!(full.contains("mesh_team_spawn_child"));
@@ -102,7 +104,7 @@ mod tests {
         assert!(full.contains("browser MCP"));
         assert!(full.contains("Mobile-friendly updates"));
 
-        let no_team = build_system_prompt(&dummy_session(None), &[mcp(MCP_BG)]);
+        let no_team = build_system_prompt(&dummy_session(None), &[mcp(BG_MCP_NAME)]);
         assert!(!no_team.contains("mesh_team"));
         assert!(no_team.contains("mesh_bg_run"));
         assert!(!no_team.contains("browser MCP"));
@@ -112,7 +114,7 @@ mod tests {
     fn child_session_uses_child_header_and_never_mentions_mesh_team() {
         let prompt = build_system_prompt(
             &dummy_session(Some("parent-1")),
-            &[mcp(MCP_TEAM), mcp(MCP_BG)],
+            &[mcp(TEAM_MCP_NAME), mcp(BG_MCP_NAME)],
         );
         assert!(prompt.contains("MeshAgent child session"));
         assert!(!prompt.contains("mesh_team"));
@@ -127,7 +129,7 @@ mod tests {
         const MAIN_FULL_PROMPT_BYTE_BUDGET: usize = 768;
         const CHILD_FULL_PROMPT_BYTE_BUDGET: usize = 384;
 
-        let all_mcps = [mcp(MCP_TEAM), mcp(MCP_BG), mcp(MCP_BROWSER)];
+        let all_mcps = [mcp(TEAM_MCP_NAME), mcp(BG_MCP_NAME), mcp(BROWSER_MCP_NAME)];
         let main_prompt = build_system_prompt(&dummy_session(None), &all_mcps);
         let child_prompt = build_system_prompt(&dummy_session(Some("parent-1")), &all_mcps);
 

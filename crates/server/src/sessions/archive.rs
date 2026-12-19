@@ -33,7 +33,10 @@ impl SessionManager {
         };
         drop(archive_lock);
         self.prune_archive_lock(session_id).await;
-        result
+        match result {
+            Ok(session) => Ok(self.engine.enrich(session).await),
+            Err(err) => Err(err),
+        }
     }
 
     /// 受限入口：校验子会话确属 `parent_id` 后单独归档该直属子会话（供派工失败时回收孤儿子会话），

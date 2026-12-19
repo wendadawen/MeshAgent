@@ -51,47 +51,15 @@ fn quota_keeps_official_balance_without_local_usage_or_cost() {
 }
 
 #[test]
-fn retired_controls_cannot_be_dispatched_by_a_link() {
-    for action in [
-        "session_usage_ranking",
-        "clear_session",
-        "sleep_idle_sessions",
-        "terminal_list",
-        "terminal_create",
-        "terminal_write",
-        "terminal_resize",
-        "terminal_close",
-        "terminal_snapshot",
-        "workspace_set_file_shared",
-        "set_session_roster",
-        "grant_history",
-        "detach_session",
-        "web_download_list",
-        "web_download_read",
-        "web_download_remove",
-    ] {
-        let frame = json!({"type":action,"session_id":"test","approval_id":"ap-1","source_session_id":"src-1","download_id":"dl-1","offset":0,"terminal_id":"example","cols":80,"rows":24,"data_base64":"dGVzdA==","path":"/tmp/example.txt","shared":true,"roster":{"rows":[],"silent_wake_minutes":5}});
-        assert!(
-            serde_json::from_value::<Command>(frame).is_err(),
-            "仍能调用 {action}"
-        );
-    }
-    for action in ["wake_session", "sleep_session", "compact_session"] {
-        assert!(
-            serde_json::from_value::<Command>(json!({"type": action, "session_id":"test"})).is_ok()
-        );
-    }
-}
-
-#[test]
-fn pairing_has_no_level_and_rejects_retired_role_commands() {
+fn create_pairing_code_rejects_extra_fields() -> Result<(), serde_json::Error> {
     let plain = json!({"type": "create_pairing_code"});
-    let cmd: Command = serde_json::from_value(plain.clone()).unwrap();
-    assert_eq!(serde_json::to_value(cmd).unwrap(), plain);
-    for level in ["write", "admin"] {
-        let msg = json!({"type": "update_link_level", "link_id": "a", "level": level});
-        assert!(serde_json::from_value::<Command>(msg).is_err());
-    }
+    let cmd: Command = serde_json::from_value(plain.clone())?;
+    assert_eq!(serde_json::to_value(cmd)?, plain);
+    assert!(
+        serde_json::from_value::<Command>(json!({"type": "create_pairing_code", "extra": 1}))
+            .is_err()
+    );
+    Ok(())
 }
 
 #[test]

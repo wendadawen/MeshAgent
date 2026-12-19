@@ -142,7 +142,6 @@ async fn unpaired_and_revoked_connections_cannot_dispatch_commands() -> Result<(
     let update = Command::UpdateHubSettings {
         name: None,
         idle_minutes: None,
-        enabled_models: None,
         delegated_models: Some(std::collections::BTreeMap::new()),
         relay_url: None,
         auto_compact: None,

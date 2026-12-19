@@ -219,7 +219,8 @@ async fn launch(
     Ok(Launched { collab: saved })
 }
 
-/// 送交驱动前为落盘了 `UserMessage` 的轮次补入断流续接上下文，使系统轮次不会耗掉未完成请求的边界。
+/// 送交驱动前为落盘了 `UserMessage` 的轮次补入跨 Agent 交接与断流续接上下文；
+/// 跨 Agent 交接游标仅在 `driver.send_turn()` 返回 `Ok(())` 后推进，避免失败或首轮断流丢失上下文。
 async fn deliver(
     engine: &Engine,
     live: &LiveSession,
@@ -235,37 +236,59 @@ async fn deliver(
         input,
         ..
     } = turn;
-    let text = match user_msg_seq {
+    let (text, handoff_commit) = match user_msg_seq {
         Some(seq) => {
-            let (session_id, provider) = {
+            let (session_id, provider, has_native_thread) = {
                 let state = live.inner.lock().await;
-                (state.session.id.clone(), state.session.provider)
-            };
-            let recovered =
-                continuity::recover_disconnected_turn(engine, &session_id, seq, kind, &input.text)
-                    .await;
-            if recovered != input.text {
-                recovered
-            } else {
-                handoff::inject_cross_agent_handoff(
-                    engine,
-                    &session_id,
-                    provider,
-                    seq,
-                    kind,
-                    &input.text,
+                (
+                    state.session.id.clone(),
+                    state.session.provider,
+                    state.session.external_id.is_some(),
                 )
-                .await
+            };
+            let disconnected =
+                continuity::recover_disconnected_tail(engine, &session_id, seq).await;
+            let switch_boundary = disconnected.as_ref().and_then(|d| d.switch_boundary);
+            let (handoff_section, commit) = handoff::prepare_cross_agent_handoff(
+                engine,
+                &session_id,
+                provider,
+                seq,
+                has_native_thread,
+                switch_boundary,
+            )
+            .await;
+            let mut sections = Vec::with_capacity(2);
+            if let Some(section) = handoff_section {
+                sections.push(section);
             }
+            if let Some(tail) = disconnected {
+                sections.push(tail.section);
+            }
+            let composed = if sections.is_empty() {
+                input.text
+            } else {
+                format!(
+                    "{}\n\n{}\n{}",
+                    sections.join("\n\n"),
+                    continuity::latest_label(kind),
+                    input.text
+                )
+            };
+            (composed, commit)
         }
-        None => input.text,
+        None => (input.text, None),
     };
     driver
         .send_turn(TurnInput {
             text,
             images: input.images,
         })
-        .await
+        .await?;
+    if let Some(commit) = handoff_commit {
+        commit.commit(engine).await;
+    }
+    Ok(())
 }
 
 /// 冷启动后台流程：预热驱动后在 `action` 锁内投递；期间被打断（轮次已变）则放弃投递。

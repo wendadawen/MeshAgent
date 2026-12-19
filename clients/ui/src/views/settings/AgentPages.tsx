@@ -28,7 +28,6 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
   const online = useMesh((s) => s.connection.state === "connected");
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const providers = useMesh((s) => s.providers);
-  const enabledModels = useMesh((s) => s.enabledModels);
   const modelPrefs = useMesh((s) => s.modelPrefs);
   const delegatedModels = useMesh((s) => s.delegatedModels);
   const [delegationBusy, runDelegation] = useAgentAction(online && idleMinutes !== null);
@@ -38,14 +37,15 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
       <Card>
         {providers.length === 0 ? <EmptyRow>正在读取 Agent 信息…</EmptyRow> : null}
         {providers.map((p) => {
-          const custom = enabledModels[p.kind];
           const hidden = modelPrefs.hidden_models?.[p.kind];
           const pinned = modelPrefs.pinned_models?.[p.kind];
-          const enabledCount = filterVisibleModels(p.models, custom, undefined, {
+          const enabledCount = filterVisibleModels(p.models, undefined, {
             hiddenIds: hidden,
             pinnedIds: pinned,
           }).length;
-          const hasFilter = hidden !== undefined || custom !== undefined;
+          const hasFilter = Boolean(
+            hidden && hidden.some((id) => p.models.some((m) => m.id === id)),
+          );
           const modelSummary = !hasFilter
             ? `${p.models.length} 个模型`
             : `已显示 ${enabledCount}/${p.models.length} 个模型`;
@@ -129,7 +129,6 @@ function useAgentAction(enabled: boolean) {
 
 export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () => void }) {
   const provider = useMesh((s) => s.providers.find((p) => p.kind === props.kind) ?? null);
-  const enabledMap = useMesh((s) => s.enabledModels);
   const modelPrefs = useMesh((s) => s.modelPrefs);
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const online = useMesh((s) => s.connection.state === "connected");
@@ -141,14 +140,11 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
   const allIds = useMemo(() => provider?.models.map((m) => m.id) ?? [], [provider]);
   if (!provider) return null;
 
-  const custom = enabledMap[provider.kind];
-  const hidden = modelPrefs.hidden_models?.[provider.kind];
+  const hidden = modelPrefs.hidden_models?.[provider.kind] ?? [];
   const pinned = modelPrefs.pinned_models?.[provider.kind] ?? [];
-  const isEnabled = (id: string) =>
-    hidden !== undefined ? !hidden.includes(id) : custom === undefined || custom.includes(id);
+  const isEnabled = (id: string) => !hidden.includes(id);
   const isPinned = (id: string) => pinned.includes(id);
-  const hasHiddenFilter =
-    hidden !== undefined ? hidden.some((id) => allIds.includes(id)) : custom !== undefined;
+  const hasHiddenFilter = hidden.some((id) => allIds.includes(id));
   const enabledCount = allIds.filter(isEnabled).length;
   const keyword = query.trim().toLowerCase();
   const pinnedOrder = new Map(pinned.map((id, idx) => [id, idx]));
@@ -253,7 +249,7 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
                         disabled={!canEdit || modelBusy}
                         className={agentStyles.modelCheck}
                         onClick={() =>
-                          void runModelEdit(() => toggleProviderModel(provider.kind, m.id, allIds))
+                          void runModelEdit(() => toggleProviderModel(provider.kind, m.id))
                         }
                       >
                         <span

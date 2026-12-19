@@ -15,7 +15,6 @@ use crate::storage::traits::{AgentProfile, Store, StoreError, StoredLink};
 mod attachments;
 mod codec;
 mod collab;
-mod legacy;
 mod links;
 mod pages;
 mod queries;
@@ -76,7 +75,7 @@ impl SqliteStore {
             .connect_with(options)
             .await
             .map_err(|err| StoreError::Init(err.to_string()))?;
-        if let Err(err) = Self::prepare_pool(&pool, memory, attachments_dir.as_deref()).await {
+        if let Err(err) = Self::prepare_pool(&pool, memory).await {
             pool.close().await;
             return Err(err);
         }
@@ -86,11 +85,7 @@ impl SqliteStore {
         })
     }
 
-    async fn prepare_pool(
-        pool: &SqlitePool,
-        memory: bool,
-        attachments_dir: Option<&Path>,
-    ) -> Result<(), StoreError> {
+    async fn prepare_pool(pool: &SqlitePool, memory: bool) -> Result<(), StoreError> {
         let mut conn = pool
             .acquire()
             .await
@@ -111,9 +106,6 @@ impl SqliteStore {
                         "无法启用 SQLite WAL 日志模式（当前为 {applied}）"
                     )));
                 }
-            }
-            if let Some(dir) = attachments_dir {
-                attachments::migrate_inline_images_once(&mut conn, dir).await?;
             }
         }
         Ok(())

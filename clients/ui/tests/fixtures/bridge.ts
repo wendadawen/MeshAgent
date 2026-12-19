@@ -92,7 +92,6 @@ export function testHubSettings(name: string, patch?: Partial<HubSettings>): Hub
   return {
     name,
     idle_minutes: 15,
-    enabled_models: {},
     delegated_models: {},
     auto_compact: {},
     browser_mcp_enabled: true,

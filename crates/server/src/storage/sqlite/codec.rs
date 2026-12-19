@@ -6,7 +6,6 @@ use serde::de::DeserializeOwned;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Connection, Executor, FromRow, Row, Sqlite, SqliteConnection};
 
-use super::legacy::{self, LegacyEvent, decode_legacy_event, is_empty_question};
 pub(super) use super::rows::{EventRow, LinkInfoRow, LinkRow, SessionRow};
 use crate::storage::traits::{AgentProfile, StoreError};
 
@@ -283,22 +282,7 @@ impl EventRow {
     }
 
     fn into_envelope(self) -> Result<Option<EventEnvelope>, StoreError> {
-        // 空题目的 `question_requested` 与解码失败一并交给旧格式兼容分支；兼容失败时保留原解析结果。
-        let parsed = serde_json::from_str::<Event>(&self.payload_json);
-        let mut event = match parsed {
-            Ok(ev) if !is_empty_question(&ev) => ev,
-            fallback => match decode_legacy_event(&self.payload_json)? {
-                LegacyEvent::Skip => return Ok(None),
-                LegacyEvent::Mapped(ev) => ev,
-                LegacyEvent::Unknown => fallback.map_err(codec_err)?,
-            },
-        };
-        // 旧队列快照也只回放图片元数据，避免补齐时重新加载大图并撑破帧上限。
-        if let Event::QueueUpdated { queue } = &mut event {
-            for image in queue.iter_mut().flat_map(|item| &mut item.images) {
-                image.data_base64 = String::new();
-            }
-        }
+        let event = serde_json::from_str::<Event>(&self.payload_json).map_err(codec_err)?;
         Ok(Some(EventEnvelope {
             seq: as_u64(self.seq, "seq")?,
             ts: self.ts,
@@ -384,8 +368,6 @@ pub(super) async fn init_schema_with(
 ) -> Result<(), StoreError> {
     // 先只读检查，拒绝旧库或未知版本时不开启写事务、不改写原文件。
     if matches!(inspect_schema(conn).await?, SchemaState::ReadyV4) {
-        legacy::cleanup_legacy_v4_artifacts(conn).await?;
-        legacy::cleanup_cursor_artifacts(conn).await?;
         return Ok(());
     }
 
@@ -398,8 +380,6 @@ pub(super) async fn init_schema_with(
         tx.commit()
             .await
             .map_err(|err| StoreError::Init(err.to_string()))?;
-        legacy::cleanup_legacy_v4_artifacts(conn).await?;
-        legacy::cleanup_cursor_artifacts(conn).await?;
         return Ok(());
     }
     for stmt in stmts {

@@ -21,7 +21,6 @@ export function NewChat(props: {
   onExpand: () => void;
 }) {
   const providers = useMesh((s) => s.providers);
-  const enabled = useMesh((s) => s.enabledModels);
   const modelPrefs = useMesh((s) => s.modelPrefs);
   const [last] = useState(() => {
     const prefs = usePrefs.getState();
@@ -50,7 +49,7 @@ export function NewChat(props: {
     }, 2);
   }, [pickerOpen]);
 
-  const resolved = resolveNewChatChoice(providers, enabled, modelPrefs, selected ?? null);
+  const resolved = resolveNewChatChoice(providers, modelPrefs, selected ?? null);
   const choice = resolved?.choice ?? null;
   const mode = permission ?? last.permission;
   const projectLabel = noDir ? "选择项目" : dir ? baseName(dir) : "选择项目";

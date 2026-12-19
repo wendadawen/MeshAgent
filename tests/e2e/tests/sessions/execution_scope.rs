@@ -146,11 +146,13 @@ async fn reap_cleans_detached_and_late_descendants_without_touching_baseline_or_
     let _ = before.since().await.ok_or("工具采样失败")?;
     orphan.write_all(b"DP").await?;
     timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             if orphan.read_u8().await? == b'Y' {
                 return Result::Ok(());
             }
-            tokio::task::yield_now().await;
+            tick.tick().await;
             orphan.write_all(b"P").await?;
         }
     })

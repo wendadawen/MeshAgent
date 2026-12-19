@@ -31,7 +31,7 @@ impl SqliteStore {
                 let placeholders = vec!["?"; types.len()].join(", ");
                 format!("AND event_type IN ({placeholders})")
             }
-            None => "AND event_type NOT IN ('session_cleared', 'native_agents_updated', 'child_archive_failed')".to_owned(),
+            None => String::new(),
         };
         let backwards = !matches!(order, ReadOrder::Asc);
         let dir = if matches!(order, ReadOrder::HistoryCandidates) {

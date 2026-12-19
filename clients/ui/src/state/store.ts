@@ -52,9 +52,7 @@ import type {
 export interface HubScopedState {
   /** Hub 空闲休眠分钟数（0 表示不休眠），连上并拉取设置前为 null。 */
   idleMinutes: number | null;
-  /** Hub 上各厂商自定义启用的模型 ID 表（未包含某厂商键表示该厂商全部启用）。 */
-  enabledModels: Partial<Record<ProviderKind, string[]>>;
-  /** Hub 上全局允许主 Agent 调度的模型 ID 表（默认空表示全部拒绝，与 enabledModels 独立）。 */
+  /** Hub 上全局允许主 Agent 调度的模型 ID 表（默认空表示全部拒绝）。 */
   delegatedModels: Partial<Record<ProviderKind, string[]>>;
   /** Hub 上各厂商自定义的自动压缩策略（未包含某厂商键表示沿用 CLI 默认值）。 */
   autoCompact: Partial<Record<ProviderKind, string>>;
@@ -167,7 +165,6 @@ export function createEmptyHubState(): HubScopedState {
   return {
     ...EMPTY_LIVE_STATE,
     idleMinutes: null,
-    enabledModels: {},
     delegatedModels: {},
     autoCompact: {},
     browserMcpEnabled: true,
@@ -488,7 +485,7 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       if (!sid) continue;
       loadingBuffers.get(sid)?.events.push(env);
       const tl = timelines[sid];
-      if (tl) {
+      if (tl?.loaded) {
         const pending = bySession.get(sid);
         if (pending) pending.push(env);
         else bySession.set(sid, [env]);

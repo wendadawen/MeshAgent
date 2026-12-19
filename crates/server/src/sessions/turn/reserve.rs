@@ -15,7 +15,6 @@ use crate::sessions::collab::{CollabDispatch, publish_collab_turn_locked};
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::queue_state::QueueGate;
-use crate::sessions::records::title_from_message;
 use crate::sessions::telemetry::ActiveTurn;
 
 async fn rollback_reserved_turn(live: &LiveSession, prev_session: &Session, prev_gate: QueueGate) {
@@ -196,4 +195,17 @@ pub(super) async fn reserve_turn(
         collab: saved_collab,
         user_msg_seq,
     })
+}
+
+/// 未命名会话首条消息发出时自动取消息开头作为标题（最多 18 字符）。
+fn title_from_message(text: &str, images: &[ImageAttachment]) -> Option<String> {
+    const AUTO_TITLE_CHARS: usize = 18;
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let source = if collapsed.is_empty() {
+        images.first().map(|img| img.name.trim().to_owned())?
+    } else {
+        collapsed
+    };
+    let title: String = source.chars().take(AUTO_TITLE_CHARS).collect();
+    (!title.is_empty()).then_some(title)
 }

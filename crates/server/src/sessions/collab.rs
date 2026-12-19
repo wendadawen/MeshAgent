@@ -283,7 +283,7 @@ impl SessionManager {
         Ok(!load_raw_delegated_models(&self.engine).await?.is_empty())
     }
 
-    /// 查询独立全局派工授权与当前可用厂商模型的交集（默认空 = 全拒绝，绝不继承 `enabled_models`）。
+    /// 查询独立全局派工授权与当前可用厂商模型的交集（默认空 = 全拒绝）。
     pub async fn delegated_models(
         &self,
     ) -> Result<BTreeMap<ProviderKind, Vec<ModelInfo>>, SessionError> {

@@ -197,6 +197,7 @@ impl SessionManager {
                 *session = live.inner.lock().await.session.clone();
             }
         }
+        self.engine.enrich_sessions(&mut sessions).await;
         Ok(sessions)
     }
 
@@ -241,6 +242,7 @@ impl SessionManager {
             (session, Vec::new(), Vec::new(), Vec::new())
         };
         let (raw, has_more, stats) = self.history_page(&session.id, before_seq, limit).await?;
+        let session = self.engine.enrich(session).await;
         Ok(SessionDetail {
             session,
             events: raw,

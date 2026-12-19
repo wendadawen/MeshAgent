@@ -67,7 +67,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::{Command, HubSettings};
+    use crate::Command;
 
     #[test]
     fn collab_turn_status_serializes_as_snake_case() -> Result<(), serde_json::Error> {
@@ -127,25 +127,7 @@ mod tests {
     }
 
     #[test]
-    fn hub_settings_delegated_models_defaults_empty_and_isolated() -> Result<(), serde_json::Error>
-    {
-        let legacy_json = r#"{
-            "name": "MacBook",
-            "idle_minutes": 15,
-            "enabled_models": {"claude": ["sonnet"]},
-            "relay_url": null,
-            "auto_compact": {}
-        }"#;
-        let settings: HubSettings = serde_json::from_str(legacy_json)?;
-        assert_eq!(
-            settings.enabled_models.get(&ProviderKind::Claude),
-            Some(&vec!["sonnet".to_string()])
-        );
-        assert!(
-            settings.delegated_models.is_empty(),
-            "旧配置缺少 delegated_models 时必须默认为空，绝不继承 enabled_models"
-        );
-
+    fn update_hub_settings_delegated_models_patch_semantics() -> Result<(), serde_json::Error> {
         let omitted: Command =
             serde_json::from_str(r#"{"type":"update_hub_settings","name":"A"}"#)?;
         assert!(matches!(
@@ -180,8 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn collab_commands_and_replies_roundtrip_with_optional_compat() -> Result<(), serde_json::Error>
-    {
+    fn collab_commands_and_replies_roundtrip() -> Result<(), serde_json::Error> {
         use crate::{Event, EventEnvelope, Reply};
 
         let stop_all: Command =
@@ -244,30 +225,6 @@ mod tests {
                 has_more: false,
             }
         );
-
-        let legacy_detail_json = r#"{
-            "type": "session_detail",
-            "session": {
-                "id": "p1",
-                "title": "主会话",
-                "provider": "mock",
-                "model": "mock-a",
-                "cwd": null,
-                "permission": "ask",
-                "status": "idle",
-                "external_id": null,
-                "archived": false,
-                "created_at": 1,
-                "updated_at": 2
-            },
-            "events": [],
-            "queue": [],
-            "pending_approvals": []
-        }"#;
-        let detail: Reply = serde_json::from_str(legacy_detail_json)?;
-        assert!(matches!(detail, Reply::SessionDetail { ref collab, .. } if collab.is_empty()));
-        let serialized_empty = serde_json::to_value(&detail)?;
-        assert!(serialized_empty.get("collab").is_none());
         Ok(())
     }
 }

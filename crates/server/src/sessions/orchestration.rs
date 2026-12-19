@@ -59,10 +59,12 @@ impl SessionManager {
 
     /// 获取单个会话的最新快照（优先取内存活跃态）。
     pub async fn get_session(&self, session_id: &str) -> Result<Session, SessionError> {
-        if let Some(live) = self.lives.lock().await.get(session_id).cloned() {
-            return Ok(live.inner.lock().await.session.clone());
-        }
-        self.stored_session(session_id).await
+        let session = if let Some(live) = self.lives.lock().await.get(session_id).cloned() {
+            live.inner.lock().await.session.clone()
+        } else {
+            self.stored_session(session_id).await?
+        };
+        Ok(self.engine.enrich(session).await)
     }
 
     /// 列出父会话当前处于运行中或等待审批（非终态）的未归档子会话 ID（优先取内存实时状态）。
@@ -169,7 +171,7 @@ impl SessionManager {
             updated_at: now,
         };
         engine::persist_and_publish(&self.engine, &session).await?;
-        Ok(session)
+        Ok(self.engine.enrich(session).await)
     }
 
     /// 由 Hub 自动向父会话发送系统唤醒消息（忙碌时写入专用系统队列保持 `TurnKind::System`，空闲时立即执行）。

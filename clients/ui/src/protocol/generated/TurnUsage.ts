@@ -6,11 +6,11 @@ import type { TurnInference } from "./TurnInference";
  */
 export type TurnUsage = { input_tokens: number, output_tokens: number, total_tokens: number, 
 /**
- * 命中提示词缓存的输入 token 数（`input_tokens` 的子集，历史记录默认 0）。
+ * 命中提示词缓存的输入 token 数（`input_tokens` 的子集）。
  */
 cache_read_tokens: number, 
 /**
- * 新写入提示词缓存的输入 token 数（主要为 Claude 上报，`input_tokens` 的子集，默认 0）。
+ * 新写入提示词缓存的输入 token 数（主要为 Claude 上报，`input_tokens` 的子集）。
  */
 cache_creation_tokens: number, 
 /**

@@ -135,13 +135,26 @@ async fn handle_session_updated(coord: &Arc<TeamCoordinator>, s: Session) {
     }
 }
 
-/// 事件滞后后以存储真源补挂：先刷新全局派工授权，再补唤醒待决提问并补扫终态未处理协作轮次。
+/// 事件滞后后以存储真源补挂：先刷新全局派工授权，裁剪过期提问去重键，再补唤醒待决提问并补扫终态未处理协作轮次。
 pub(super) async fn recover_after_lag(coord: &Arc<TeamCoordinator>) {
     if !coord.refresh_delegation().await {
+        coord.retain_notified_questions(&HashSet::new()).await;
         escalate_pending_questions(coord, None).await;
         return;
     }
-    for item in coord.sessions.list_collab_pending_questions(None).await {
+    let pending = coord.sessions.list_collab_pending_questions(None).await;
+    let active_keys: HashSet<_> = pending
+        .iter()
+        .map(|item| {
+            (
+                item.child_id.clone(),
+                item.request_id.clone(),
+                item.created_at,
+            )
+        })
+        .collect();
+    coord.retain_notified_questions(&active_keys).await;
+    for item in pending {
         try_wake_question(coord, &item).await;
     }
     if let Ok(sessions) = coord.sessions.list_sessions(false, None).await {

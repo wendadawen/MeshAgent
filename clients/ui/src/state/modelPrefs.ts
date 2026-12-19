@@ -31,28 +31,22 @@ export interface ModelVisibility {
 
 /**
  * 过滤并排序可见模型：
- * - 若该厂商已配置 `hiddenIds`，按黑名单排除（厂商新发模型默认自动可见，不再被旧白名单藏死）；
- * - 否则回退兼容旧版 `enabledIds` 白名单；
+ * - 按 `hiddenIds` 黑名单排除（厂商新发模型默认自动可见）；
  * - 始终保留 `alwaysKeepId`（老会话已选中的隐藏模型仍可见不报错）；
  * - 最后按 `pinnedIds` 顺序将常用模型稳定置顶。
  */
 export function filterVisibleModels(
   models: ModelInfo[],
-  enabledIds: string[] | undefined,
   alwaysKeepId?: string | null,
   visibility?: ModelVisibility,
 ): ModelInfo[] {
   const hiddenIds = visibility?.hiddenIds;
   const filtered =
-    hiddenIds !== undefined
+    hiddenIds && hiddenIds.length > 0
       ? models.filter(
           (m) => !hiddenIds.includes(m.id) || (alwaysKeepId != null && m.id === alwaysKeepId),
         )
-      : enabledIds !== undefined
-        ? models.filter(
-            (m) => enabledIds.includes(m.id) || (alwaysKeepId != null && m.id === alwaysKeepId),
-          )
-        : models;
+      : models;
 
   const pinnedIds = visibility?.pinnedIds;
   if (!pinnedIds || pinnedIds.length === 0) return filtered;
@@ -211,7 +205,6 @@ export function resolveProviderModel(
 /** 计算新建会话当前展示的 Agent 与模型：优先本草稿手选，其次当前 Hub 对应 Agent 偏好，最后回落默认。 */
 export function resolveNewChatChoice(
   providers: ProviderInfo[],
-  enabledModels: Partial<Record<ProviderKind, string[]>>,
   modelPrefs: ModelPrefs,
   selected: AgentModelSelection | null,
 ): { choice: AgentModelSelection; model: ModelInfo } | null {
@@ -219,7 +212,7 @@ export function resolveNewChatChoice(
     .filter((p) => p.available)
     .map((p) => ({
       provider: p,
-      models: filterVisibleModels(p.models, enabledModels[p.kind], undefined, {
+      models: filterVisibleModels(p.models, undefined, {
         hiddenIds: modelPrefs.hidden_models?.[p.kind],
         pinnedIds: modelPrefs.pinned_models?.[p.kind],
       }),

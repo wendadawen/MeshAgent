@@ -1,14 +1,34 @@
-//! 同厂商断流限域续聊：仅在上一轮非用户打断失败（如连接中断、进程异常退出、建连失败）时，
-//! 从本会话持久化事件流中提取最后一次成功/打断/切换之后的未确认请求与已执行工具结果，
-//! 拼入本轮发送给底层驱动的输入中，不跨会话、不跨 Agent，也不落盘修改原始用户消息。
+//! 同厂商断流限域续聊与共用事件流摘要渲染：
+//! 仅在上一轮非用户打断失败（如连接中断、进程异常退出）时提取未确认请求与已执行工具结果，
+//! 并向 `handoff` 共享同一套有界 UTF-8 事件流摘要渲染实现。
 
-use mesh_protocol::{ErrorCode, Event, EventEnvelope, StreamChannel, TurnKind};
+use mesh_protocol::{ErrorCode, Event, EventEnvelope, ProviderKind, StreamChannel, TurnKind};
 
 use crate::sessions::engine::Engine;
 
 const MAX_SCAN_EVENTS: u32 = 256;
 const MAX_RECOVERY_BYTES: usize = 32 * 1024;
+const MAX_TOOL_INPUT_BYTES: usize = 256;
 const MAX_TOOL_OUTPUT_BYTES: usize = 2048;
+
+/// 事件流摘要渲染配置（断流续聊与跨 Agent 交接共享同一渲染引擎）。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SummaryRenderOptions {
+    pub max_bytes: usize,
+    pub max_tool_input_bytes: usize,
+    pub max_tool_output_bytes: usize,
+    pub reply_label: &'static str,
+    pub user_label: &'static str,
+    pub tool_call_label: &'static str,
+    pub tool_result_label: &'static str,
+    pub trim_user_text: bool,
+}
+
+/// 断流续聊提取结果：保留尾部正文以及边界处是否为跨 Agent 切换（用于首轮断流时保留交接上下文）。
+pub(super) struct DisconnectedTail {
+    pub section: String,
+    pub switch_boundary: Option<(u64, ProviderKind)>,
+}
 
 pub(super) fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
@@ -21,36 +41,128 @@ pub(super) fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-pub(super) fn truncate_to_chars(buf: &mut String, max_chars: usize) {
+fn truncate_to_chars(buf: &mut String, max_chars: usize) {
     if let Some((idx, _)) = buf.char_indices().nth(max_chars) {
         buf.truncate(idx);
     }
 }
 
-fn push_bounded(buf: &mut String, line: &str) {
-    let remaining = MAX_RECOVERY_BYTES.saturating_sub(buf.len());
+fn push_bounded(buf: &mut String, line: &str, max_bytes: usize) {
+    let remaining = max_bytes.saturating_sub(buf.len());
     if remaining == 0 {
         return;
     }
     if !buf.is_empty() && remaining > 1 {
         buf.push('\n');
     }
-    let remaining = MAX_RECOVERY_BYTES.saturating_sub(buf.len());
+    let remaining = max_bytes.saturating_sub(buf.len());
     if remaining > 0 {
         buf.push_str(truncate_utf8(line, remaining));
     }
 }
 
-/// 若本会话在 `before_seq` 之前存在未确认的异常失败轮次，则拼出带断流续聊上下文的提示词；
-/// 正常完成、用户主动打断或刚切换 Agent 后的新一轮直接原样返回 `latest_text`。
-/// 所有落盘 `UserMessage` 的轮次（含系统唤醒）都必须走这里，否则先跑的唤醒轮会耗掉未完成请求的边界。
-pub(super) async fn recover_disconnected_turn(
+/// 将一段持久化事件渲染为有界 UTF-8 简洁摘要（正确处理 `StreamRollback` 草稿撤回）。
+pub(super) fn render_event_summary<'a>(
+    events: impl IntoIterator<Item = &'a EventEnvelope>,
+    opts: SummaryRenderOptions,
+) -> String {
+    let mut body = String::new();
+    let mut reply = String::new();
+    let mut reply_chars = 0usize;
+    let reply_cap = opts.max_bytes / 2;
+    let flush_reply = |body: &mut String, reply: &mut String, chars: &mut usize| {
+        let trimmed = reply.trim();
+        if !trimmed.is_empty() {
+            push_bounded(
+                body,
+                &format!("{}\n{trimmed}", opts.reply_label),
+                opts.max_bytes,
+            );
+        }
+        reply.clear();
+        *chars = 0;
+    };
+
+    for env in events {
+        match &env.event {
+            Event::TextDelta { text } => {
+                reply_chars = reply_chars.saturating_add(text.chars().count());
+                if reply.len() < reply_cap {
+                    let room = reply_cap.saturating_sub(reply.len());
+                    reply.push_str(truncate_utf8(text, room));
+                }
+            }
+            Event::StreamRollback {
+                channel: StreamChannel::Text,
+                chars,
+            } => {
+                let drop_chars = usize::try_from(*chars).unwrap_or(usize::MAX);
+                reply_chars = reply_chars.saturating_sub(drop_chars);
+                truncate_to_chars(&mut reply, reply_chars);
+            }
+            Event::UserMessage { text, .. } | Event::UserSteered { text, .. } => {
+                flush_reply(&mut body, &mut reply, &mut reply_chars);
+                let shown = if opts.trim_user_text {
+                    text.trim()
+                } else {
+                    text.as_str()
+                };
+                if !text.trim().is_empty() {
+                    push_bounded(
+                        &mut body,
+                        &format!("{}\n{shown}", opts.user_label),
+                        opts.max_bytes,
+                    );
+                }
+            }
+            Event::ToolStarted {
+                name,
+                input_summary,
+                ..
+            } => {
+                flush_reply(&mut body, &mut reply, &mut reply_chars);
+                let input = if opts.trim_user_text {
+                    input_summary.trim()
+                } else {
+                    input_summary.as_str()
+                };
+                push_bounded(
+                    &mut body,
+                    &format!(
+                        "{} {name}: {}",
+                        opts.tool_call_label,
+                        truncate_utf8(input, opts.max_tool_input_bytes)
+                    ),
+                    opts.max_bytes,
+                );
+            }
+            Event::ToolFinished {
+                ok, output_summary, ..
+            } => {
+                flush_reply(&mut body, &mut reply, &mut reply_chars);
+                let status = if *ok { "成功" } else { "失败" };
+                let out = truncate_utf8(output_summary.trim(), opts.max_tool_output_bytes);
+                if !out.is_empty() {
+                    push_bounded(
+                        &mut body,
+                        &format!("{}({status})]\n{out}", opts.tool_result_label),
+                        opts.max_bytes,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    flush_reply(&mut body, &mut reply, &mut reply_chars);
+    body
+}
+
+/// 提取本会话在 `before_seq` 之前未确认的断流尾部段落（不含 `[用户最新消息]`）。
+pub(super) async fn recover_disconnected_tail(
     engine: &Engine,
     session_id: &str,
     before_seq: u64,
-    kind: TurnKind,
-    latest_text: &str,
-) -> String {
+) -> Option<DisconnectedTail> {
     let events = match engine
         .store
         .list_session_events_before(session_id, Some(before_seq), MAX_SCAN_EVENTS)
@@ -59,11 +171,11 @@ pub(super) async fn recover_disconnected_turn(
         Ok(events) => events,
         Err(err) => {
             tracing::warn!(session_id, "读取断流续聊历史失败，按原消息直接发送: {err}");
-            return latest_text.to_owned();
+            return None;
         }
     };
     if events.is_empty() {
-        return latest_text.to_owned();
+        return None;
     }
 
     let boundary = events.iter().rposition(|env| match &env.event {
@@ -87,6 +199,10 @@ pub(super) async fn recover_disconnected_turn(
         }),
         _ => false,
     });
+    let switch_boundary = boundary.and_then(|idx| match &events[idx].event {
+        Event::AgentSwitched { to_provider, .. } => Some((events[idx].seq, *to_provider)),
+        _ => None,
+    });
     let tail = match boundary {
         Some(idx) => &events[idx + 1..],
         None => &events[..],
@@ -107,18 +223,20 @@ pub(super) async fn recover_disconnected_turn(
         .iter()
         .any(|env| matches!(env.event, Event::UserMessage { .. }));
     if !has_disconnect || !has_user_request {
-        return latest_text.to_owned();
+        return None;
     }
 
     let body = render_disconnected_tail(tail);
     if body.is_empty() {
-        return latest_text.to_owned();
+        return None;
     }
 
-    format!(
-        "[本会话上一轮因连接或进程异常未完成，以下为仅限本会话的未确认请求与已产生记录；已完成操作请勿重复执行]\n{body}\n\n{}\n{latest_text}",
-        latest_label(kind)
-    )
+    Some(DisconnectedTail {
+        section: format!(
+            "[本会话上一轮因连接或进程异常未完成，以下为仅限本会话的未确认请求与已产生记录；已完成操作请勿重复执行]\n{body}"
+        ),
+        switch_boundary,
+    })
 }
 
 /// 用户对话轮次沿用「用户最新消息」；系统唤醒等非用户来源使用中性标签，避免把唤醒文本冒充用户输入。
@@ -131,67 +249,19 @@ pub(super) fn latest_label(kind: TurnKind) -> &'static str {
 }
 
 fn render_disconnected_tail(tail: &[EventEnvelope]) -> String {
-    let mut body = String::new();
-    let mut partial_reply = String::new();
-    let mut partial_total_chars = 0usize;
-    let flush_reply = |body: &mut String, reply: &mut String, total_chars: &mut usize| {
-        let trimmed = reply.trim();
-        if !trimmed.is_empty() {
-            push_bounded(body, &format!("[已输出部分回复]\n{trimmed}"));
-        }
-        reply.clear();
-        *total_chars = 0;
-    };
-
-    for env in tail {
-        match &env.event {
-            Event::TextDelta { text } => {
-                partial_total_chars = partial_total_chars.saturating_add(text.chars().count());
-                if partial_reply.len() < MAX_RECOVERY_BYTES / 2 {
-                    let room = (MAX_RECOVERY_BYTES / 2).saturating_sub(partial_reply.len());
-                    partial_reply.push_str(truncate_utf8(text, room));
-                }
-            }
-            Event::StreamRollback {
-                channel: StreamChannel::Text,
-                chars,
-            } => {
-                let drop_chars = usize::try_from(*chars).unwrap_or(usize::MAX);
-                partial_total_chars = partial_total_chars.saturating_sub(drop_chars);
-                truncate_to_chars(&mut partial_reply, partial_total_chars);
-            }
-            Event::UserMessage { text, .. } | Event::UserSteered { text, .. } => {
-                flush_reply(&mut body, &mut partial_reply, &mut partial_total_chars);
-                if !text.trim().is_empty() {
-                    push_bounded(&mut body, &format!("[用户未完成请求]\n{text}"));
-                }
-            }
-            Event::ToolStarted {
-                name,
-                input_summary,
-                ..
-            } => {
-                flush_reply(&mut body, &mut partial_reply, &mut partial_total_chars);
-                push_bounded(
-                    &mut body,
-                    &format!("[已调用工具] {name}: {}", truncate_utf8(input_summary, 256)),
-                );
-            }
-            Event::ToolFinished {
-                ok, output_summary, ..
-            } => {
-                flush_reply(&mut body, &mut partial_reply, &mut partial_total_chars);
-                let status = if *ok { "成功" } else { "失败" };
-                let out = truncate_utf8(output_summary.trim(), MAX_TOOL_OUTPUT_BYTES);
-                if !out.is_empty() {
-                    push_bounded(&mut body, &format!("[已执行工具结果({status})]\n{out}"));
-                }
-            }
-            _ => {}
-        }
-    }
-    flush_reply(&mut body, &mut partial_reply, &mut partial_total_chars);
-    body
+    render_event_summary(
+        tail,
+        SummaryRenderOptions {
+            max_bytes: MAX_RECOVERY_BYTES,
+            max_tool_input_bytes: MAX_TOOL_INPUT_BYTES,
+            max_tool_output_bytes: MAX_TOOL_OUTPUT_BYTES,
+            reply_label: "[已输出部分回复]",
+            user_label: "[用户未完成请求]",
+            tool_call_label: "[已调用工具]",
+            tool_result_label: "[已执行工具结果",
+            trim_user_text: false,
+        },
+    )
 }
 
 #[cfg(test)]

@@ -1,10 +1,9 @@
 //! 后台常驻 CLI 子进程观测与启停：查询 PID / 进程树内存 / 闲置时长，支持手动唤醒与休眠。
 
-use std::collections::{HashMap, VecDeque};
-use std::time::Duration;
+use std::collections::{HashMap, HashSet, VecDeque};
 
+use mesh_execution::{ProcessSnapshot, snapshot_processes};
 use mesh_protocol::{Session, SessionProcessInfo};
-use tokio::process::Command;
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::now_ms;
@@ -101,7 +100,7 @@ impl SessionManager {
         };
         live.persist_snapshot(&self.engine, rev, &session, None)
             .await?;
-        Ok(session)
+        Ok(self.engine.enrich(session).await)
     }
 
     /// 手动休眠单个会话的空闲后台 CLI 子进程（运行中、待审批或活跃排队时拒绝）。
@@ -112,103 +111,69 @@ impl SessionManager {
             return Err(SessionError::Busy);
         }
         live.detach_if_idle_locked(&self.engine, None).await;
-        Ok(live.inner.lock().await.session.clone())
+        let session = live.inner.lock().await.session.clone();
+        Ok(self.engine.enrich(session).await)
     }
 }
 
-/// 一次 `ps` 采样汇总目标 PID 及其所有子孙进程的常驻内存总和（字节）。
+/// 复用 `mesh_execution::snapshot_processes` 单次采样，汇总目标 PID 及其所有子孙进程的常驻内存总和（字节）。
 async fn snapshot_rss_map(pids: &[u32]) -> HashMap<u32, u64> {
     if pids.is_empty() {
         return HashMap::new();
     }
-    let output = match tokio::time::timeout(
-        Duration::from_secs(3),
-        Command::new("ps")
-            .args(["-axo", "pid=,ppid=,rss="])
-            .output(),
-    )
-    .await
-    {
-        Ok(Ok(out)) if out.status.success() => out.stdout,
-        _ => return HashMap::new(),
+    let Some(rows) = snapshot_processes().await else {
+        return HashMap::new();
     };
-    let text = String::from_utf8_lossy(&output);
-    let table = PsTable::parse(&text);
+    collect_rss_by_root(pids, &rows)
+}
+
+fn collect_rss_by_root(pids: &[u32], rows: &[ProcessSnapshot]) -> HashMap<u32, u64> {
+    let mut mem_by_pid: HashMap<u32, u64> = HashMap::with_capacity(rows.len());
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for row in rows {
+        mem_by_pid.insert(row.pid, row.memory_bytes);
+        children.entry(row.ppid).or_default().push(row.pid);
+    }
     let mut map = HashMap::with_capacity(pids.len());
-    for &pid in pids {
-        if let Some(bytes) = table.tree_rss_bytes(pid) {
-            map.insert(pid, bytes);
+    for &root in pids {
+        if !mem_by_pid.contains_key(&root) {
+            continue;
         }
-    }
-    map
-}
-
-struct PsTable {
-    rss_kb: HashMap<u32, u64>,
-    children: HashMap<u32, Vec<u32>>,
-}
-
-impl PsTable {
-    /// 单次解析 `ps -axo pid=,ppid=,rss=` 输出，避免多进程查询时重复 O(P×N) 扫描。
-    fn parse(ps_output: &str) -> Self {
-        let mut rss_kb: HashMap<u32, u64> = HashMap::new();
-        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-        for line in ps_output.lines() {
-            let mut parts = line.split_whitespace();
-            let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
-                continue;
-            };
-            let Some(ppid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
-                continue;
-            };
-            let Some(kb) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
-                continue;
-            };
-            rss_kb.insert(pid, kb);
-            children.entry(ppid).or_default().push(pid);
-        }
-        Self { rss_kb, children }
-    }
-
-    fn tree_rss_bytes(&self, root_pid: u32) -> Option<u64> {
-        if !self.rss_kb.contains_key(&root_pid) {
-            return None;
-        }
-        let mut visited = std::collections::HashSet::new();
-        let mut total_kb = 0u64;
-        let mut queue = VecDeque::from([root_pid]);
+        let mut visited = HashSet::new();
+        let mut total = 0u64;
+        let mut queue = VecDeque::from([root]);
         while let Some(pid) = queue.pop_front() {
             if !visited.insert(pid) {
                 continue;
             }
-            if let Some(&kb) = self.rss_kb.get(&pid) {
-                total_kb = total_kb.saturating_add(kb);
-                if let Some(kids) = self.children.get(&pid) {
+            if let Some(&bytes) = mem_by_pid.get(&pid) {
+                total = total.saturating_add(bytes);
+                if let Some(kids) = children.get(&pid) {
                     queue.extend(kids.iter().copied());
                 }
             }
         }
-        Some(total_kb.saturating_mul(1024))
+        map.insert(root, total);
     }
+    map
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mesh_execution::parse_process_snapshot;
 
     #[test]
     fn sums_rss_for_root_and_descendant_processes() {
         let sample = "\
-            100    1   10240\n\
-            200  100   40960\n\
-            201  200    2048\n\
-            300    1   99999\n";
-        let table = PsTable::parse(sample);
-        assert_eq!(
-            table.tree_rss_bytes(100),
-            Some((10240 + 40960 + 2048) * 1024)
-        );
-        assert_eq!(table.tree_rss_bytes(300), Some(99999 * 1024));
-        assert_eq!(table.tree_rss_bytes(999), None);
+            100 1 100 0 10240 00:01 Sat Dec 5 13:34:05 2026 root\n\
+            200 100 100 0 40960 00:01 Sat Dec 5 13:34:05 2026 child\n\
+            201 200 100 0 2048 00:01 Sat Dec 5 13:34:05 2026 leaf\n\
+            300 1 300 0 99999 00:01 Sat Dec 5 13:34:05 2026 other\n";
+        let rows = parse_process_snapshot(sample);
+        let map = collect_rss_by_root(&[100, 300, 999], &rows);
+        assert_eq!(map.get(&100), Some(&((10240 + 40960 + 2048) * 1024)));
+        assert_eq!(map.get(&300), Some(&(99999 * 1024)));
+        assert_eq!(map.get(&999), None);
     }
 }

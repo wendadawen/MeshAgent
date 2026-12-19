@@ -65,7 +65,6 @@ export function applyHubSettingsReply(
   const applyPrefs = reqSeq === undefined || claimSyncSeq("modelPrefs", reqSeq);
   useMesh.setState((s) => ({
     idleMinutes: reply.idle_minutes,
-    enabledModels: reply.enabled_models,
     delegatedModels: reply.delegated_models ?? {},
     autoCompact: reply.auto_compact ?? {},
     browserMcpEnabled: reply.browser_mcp_enabled ?? true,
@@ -327,8 +326,12 @@ export async function refreshHub(recovery = false, options?: { skipSynced?: bool
     scopes.map((scope) => requestScope(scope, epoch, recovery ? "recovery" : "initial")),
   );
   if (!isHubEpoch(epoch) || useMesh.getState().connection.state !== "connected") return;
-  if (recovery && useMesh.getState().liveRefreshing) {
-    useMesh.setState({ liveRefreshing: false });
+  if (recovery) {
+    const cur = useMesh.getState();
+    const activeLoaded = !cur.activeId || cur.timelines[cur.activeId]?.loaded === true;
+    if (cur.liveRefreshing && activeLoaded) {
+      useMesh.setState({ liveRefreshing: false });
+    }
   }
   const failed = results.find((r) => r.status === "rejected");
   if (failed?.status === "rejected") reportError(failed.reason);

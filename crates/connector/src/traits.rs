@@ -174,4 +174,6 @@ pub enum HubEvent {
         hub_id: String,
         envelope: EventEnvelope,
     },
+    /// 服务端显式下发重同步信号（补齐超预算或游标越界），水位已对齐至 `latest_seq`。
+    StreamLagged { hub_id: String, latest_seq: u64 },
 }

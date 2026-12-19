@@ -1,6 +1,7 @@
 //! 会话控制原语：切换 Agent、排队提升、普通停止、停止全部与协作自动继续暂停/恢复。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use mesh_protocol::{Event, ModelSelection, ProviderKind, Session, SessionStatus};
 
@@ -92,7 +93,7 @@ impl SessionManager {
             && prev.thinking == thinking
             && prev.context_tier == context_tier
         {
-            return Ok(prev);
+            return Ok(self.engine.enrich(prev).await);
         }
 
         let target_external_id = saved
@@ -169,7 +170,7 @@ impl SessionManager {
         for envelope in events {
             let _ = self.engine.events.send(envelope);
         }
-        Ok(updated)
+        Ok(self.engine.enrich(updated).await)
     }
 
     /// 立即发送指定排队消息：空闲态直接拉起发送；忙态先打断当前轮次，收尾后立刻启动该消息。
@@ -437,7 +438,12 @@ enum Control<'a> {
     Promote(&'a str),
 }
 
-/// 统一的打断控制入口：先确立队列闸门，再打断驱动；打断失败时回滚闸门与暂停标记。
+/// 单次优雅打断超时：超期后保留 `interrupting = true`，便于再次点击直接触发二段 Force Stop。
+const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(3);
+/// 二段 Force Stop 等待旧进程退出的短超时，避免与后续新进程争抢原生线程或无限卡死。
+const FORCE_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// 统一的打断控制入口：先确立队列闸门，再打断驱动；打断失败或超时保留 `interrupting` 以便二段强停。
 async fn control_locked(
     engine: &Engine,
     live: &Arc<LiveSession>,
@@ -476,10 +482,15 @@ async fn control_locked(
             .map_err(engine::map_store)?,
         _ => false,
     };
-    // 二段 Force Stop：首段优雅打断后底层 CLI 仍无响应时，直接分离强杀驱动并强制收尾解锁会话。
+    // 二段 Force Stop：首段优雅打断后底层 CLI 仍无响应时，先短超时停旧驱动再后台兜底，并强制收尾解锁会话。
     if matches!(ctl, Control::Stop { .. }) && already_interrupting {
-        live.inner.lock().await.gate = QueueGate::Held;
-        let _ = live.detach_driver_async().await;
+        {
+            let mut state = live.inner.lock().await;
+            if !state.queue.is_empty() {
+                state.gate = QueueGate::Held;
+            }
+        }
+        let _ = live.detach_driver_bounded(FORCE_STOP_WAIT_TIMEOUT).await;
         tracing::warn!(
             session_id,
             ?turn_id,
@@ -491,7 +502,9 @@ async fn control_locked(
     match ctl {
         Control::Stop { .. } => {
             let mut state = live.inner.lock().await;
-            state.gate = QueueGate::Held;
+            if !state.queue.is_empty() {
+                state.gate = QueueGate::Held;
+            }
             if let Some(turn) = state.current_turn.as_mut() {
                 turn.interrupting = true;
             }
@@ -507,6 +520,9 @@ async fn control_locked(
                     state.queue.push_front(item);
                 }
                 state.gate = QueueGate::Promoting;
+                if let Some(turn) = state.current_turn.as_mut() {
+                    turn.interrupting = true;
+                }
                 promoted_from = Some((queue_id.to_owned(), pos));
                 Ok(())
             })
@@ -516,17 +532,21 @@ async fn control_locked(
     let Some(driver) = driver else {
         return on_turn_finished(engine, live, false, true, None, None).await;
     };
-    if let Err(err) = driver.interrupt().await {
-        let mut state = live.inner.lock().await;
-        if state.turn_id() == turn_id.as_deref() {
-            state.gate = prev_gate;
-            if matches!(ctl, Control::Stop { .. })
-                && let Some(turn) = state.current_turn.as_mut()
-            {
-                turn.interrupting = false;
+    let interrupt_res = match tokio::time::timeout(INTERRUPT_TIMEOUT, driver.interrupt()).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(provider_err(err)),
+        Err(_) => Err(SessionError::Provider(
+            "打断当前轮次超时，请再次点击停止以强制终止".into(),
+        )),
+    };
+    if let Err(err) = interrupt_res {
+        // 保留 `turn.interrupting = true` 不回滚，使下一次停止可直接升级为二段 Force Stop。
+        {
+            let mut state = live.inner.lock().await;
+            if state.turn_id() == turn_id.as_deref() {
+                state.gate = prev_gate;
             }
         }
-        drop(state);
         if let Some((qid, orig_pos)) = promoted_from {
             let _ = live
                 .edit_queue(engine, |state| {
@@ -547,7 +567,7 @@ async fn control_locked(
                 .set_auto_continue_paused(&session_id, false)
                 .await;
         }
-        return Err(provider_err(err));
+        return Err(err);
     }
     Ok(())
 }

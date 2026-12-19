@@ -210,7 +210,6 @@ pub(super) async fn recent_event_headers(
 ) -> Result<Vec<(u64, Option<String>, String)>, StoreError> {
     let rows: Vec<(i64, Option<String>, String)> = sqlx::query_as(
         "SELECT seq, session_id, event_type FROM events WHERE seq <= ? \
-         AND event_type NOT IN ('session_cleared','native_agents_updated','child_archive_failed') \
          ORDER BY seq DESC LIMIT ?",
     )
     .bind(super::codec::as_i64(through, "through")?)

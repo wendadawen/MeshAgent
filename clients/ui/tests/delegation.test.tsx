@@ -80,7 +80,6 @@ const fixture = (
   entry: testHub(hubId, settings.name ?? hubId, { lanUrls: ["ws://127.0.0.1:39771/ws"] }),
   settings: testHubSettings(settings.name ?? hubId, {
     idle_minutes: 30,
-    enabled_models: { codex: ["gpt-5.4"] },
     relay_url: "wss://relay.example.com",
     auto_compact: { claude: "85%" },
     ...settings,
@@ -131,7 +130,6 @@ function makeBridge(
           ...h.settings,
           name: cmd.name ?? h.settings.name,
           idle_minutes: cmd.idle_minutes ?? h.settings.idle_minutes,
-          enabled_models: cmd.enabled_models ?? h.settings.enabled_models,
           delegated_models: cmd.delegated_models ?? h.settings.delegated_models,
           relay_url: cmd.relay_url !== null ? cmd.relay_url || null : h.settings.relay_url,
           auto_compact: cmd.auto_compact ?? h.settings.auto_compact,
@@ -152,7 +150,7 @@ function makeBridge(
   return { bridge, updates, pushEvent };
 }
 
-it("默认不授权且与 enabled_models 独立；改其他设置不丢授权；撤到空发 {} 并同步他端撤权", async () => {
+it("默认不授权且与模型显示独立；改其他设置不丢授权；撤到空发 {} 并同步他端撤权", async () => {
   const hubA = fixture("hub-a", {}, [
     prov("codex", true, [
       ["gpt-5.4", "GPT-5.4"],
@@ -181,7 +179,6 @@ it("默认不授权且与 enabled_models 独立；改其他设置不丢授权；
     await screen.findByText("协作允许模型（已选 1）");
     expect(updates[0]?.cmd).toMatchObject({
       delegated_models: { codex: ["gpt-5.4"] },
-      enabled_models: null,
       idle_minutes: null,
       relay_url: null,
     });

@@ -119,7 +119,6 @@ export function createMockHub(
   let settings: HubSettings = {
     name: LINK_NAME,
     idle_minutes: 15,
-    enabled_models: {},
     delegated_models: {},
     relay_url: null,
     auto_compact: {},
@@ -171,9 +170,6 @@ export function createMockHub(
         settings = {
           name,
           idle_minutes: minutes,
-          enabled_models: command.enabled_models
-            ? cleanModels(command.enabled_models, true)
-            : settings.enabled_models,
           delegated_models:
             command.delegated_models != null
               ? cleanModels(command.delegated_models)

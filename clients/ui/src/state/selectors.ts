@@ -102,12 +102,11 @@ export function useVisibleModels(
   alwaysKeepId?: string | null,
 ): ModelInfo[] {
   const models = useModels(kind);
-  const enabledIds = useMesh((s) => (kind ? s.enabledModels[kind] : undefined));
   const hiddenIds = useMesh((s) => (kind ? s.modelPrefs.hidden_models?.[kind] : undefined));
   const pinnedIds = useMesh((s) => (kind ? s.modelPrefs.pinned_models?.[kind] : undefined));
   return useMemo(
-    () => filterVisibleModels(models, enabledIds, alwaysKeepId, { hiddenIds, pinnedIds }),
-    [models, enabledIds, hiddenIds, pinnedIds, alwaysKeepId],
+    () => filterVisibleModels(models, alwaysKeepId, { hiddenIds, pinnedIds }),
+    [models, hiddenIds, pinnedIds, alwaysKeepId],
   );
 }
 

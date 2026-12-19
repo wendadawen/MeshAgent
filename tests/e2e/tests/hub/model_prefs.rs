@@ -313,9 +313,14 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
         Command::UpdateHubSettings {
             name: Some("Hub-Renamed".into()),
             idle_minutes: Some(30),
-            enabled_models: None,
-            hidden_models: None,
-            pinned_models: None,
+            hidden_models: Some(BTreeMap::from([(
+                ProviderKind::Mock,
+                vec!["mock-pro".into()],
+            )])),
+            pinned_models: Some(BTreeMap::from([(
+                ProviderKind::Mock,
+                vec!["mock-fast".into()],
+            )])),
             delegated_models: Some(BTreeMap::from([(
                 ProviderKind::Mock,
                 vec!["mock-pro".into()],
@@ -327,12 +332,15 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
     )
     .await?;
     wait_settings(&mut events_b).await?;
+    let prefs_b = prefs(&pool_b, "b").await?;
+    assert_eq!(prefs_b.by_provider.get(&ProviderKind::Mock), Some(&p_final));
     assert_eq!(
-        prefs(&pool_b, "b")
-            .await?
-            .by_provider
-            .get(&ProviderKind::Mock),
-        Some(&p_final)
+        prefs_b.hidden_models.get(&ProviderKind::Mock),
+        Some(&vec!["mock-pro".to_owned()])
+    );
+    assert_eq!(
+        prefs_b.pinned_models.get(&ProviderKind::Mock),
+        Some(&vec!["mock-fast".to_owned()])
     );
 
     // 6. 重启 Hub 1 持久化保留；Hub 2 严格隔离。
@@ -349,8 +357,8 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
         ModelPrefs {
             last_provider: Some(ProviderKind::Mock),
             by_provider: BTreeMap::from([(ProviderKind::Mock, p_final)]),
-            hidden_models: BTreeMap::new(),
-            pinned_models: BTreeMap::new(),
+            hidden_models: BTreeMap::from([(ProviderKind::Mock, vec!["mock-pro".into()])]),
+            pinned_models: BTreeMap::from([(ProviderKind::Mock, vec!["mock-fast".into()])]),
         }
     );
     let _ = pool_r.disconnect("r").await;

@@ -29,4 +29,5 @@ pub use engine::{ExtraMcpProvider, ToolAutoApproveChecker};
 pub use error::SessionError;
 pub use manager::{DEFAULT_IDLE_MINUTES, SessionDetail, SessionManager, SwitchAgentParams};
 pub use orchestration::CreateChildParams;
+pub use prompt::{BROWSER_MCP_NAME, TEAM_MCP_NAME};
 pub use records::{CreateParams as CreateSessionParams, normalize_model_options};

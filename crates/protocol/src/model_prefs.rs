@@ -53,7 +53,7 @@ pub struct ModelPrefs {
     /// 各 Agent 最近一次显式确认的模型参数。
     #[serde(default)]
     pub by_provider: BTreeMap<ProviderKind, ModelPref>,
-    /// 各 Agent 被用户显式隐藏的模型 ID 黑名单（厂商新发模型默认可见，不会被旧白名单藏死）。
+    /// 各 Agent 被用户显式隐藏的模型 ID 黑名单（厂商新发模型默认可见）。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[cfg_attr(test, ts(as = "Option<BTreeMap<ProviderKind, Vec<String>>>", optional))]
     pub hidden_models: BTreeMap<ProviderKind, Vec<String>>,
@@ -66,7 +66,6 @@ pub struct ModelPrefs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::HubSettings;
 
     #[test]
     fn model_prefs_roundtrip_and_optional_omission() -> Result<(), serde_json::Error> {
@@ -107,41 +106,6 @@ mod tests {
         assert!(!empty_raw.contains("hidden_models"));
         assert!(!empty_raw.contains("pinned_models"));
         assert_eq!(serde_json::from_str::<ModelPrefs>("{}")?, empty);
-        Ok(())
-    }
-
-    #[test]
-    fn legacy_hub_settings_without_model_prefs_defaults_empty() -> Result<(), serde_json::Error> {
-        let legacy_json = r#"{
-            "name": "MacBook",
-            "idle_minutes": 15,
-            "enabled_models": {"claude": ["sonnet"]},
-            "delegated_models": {},
-            "relay_url": null,
-            "auto_compact": {}
-        }"#;
-        let settings: HubSettings = serde_json::from_str(legacy_json)?;
-        assert_eq!(settings.model_prefs, ModelPrefs::default());
-        assert_eq!(settings.model_prefs.last_provider, None);
-        assert!(settings.model_prefs.by_provider.is_empty());
-
-        let legacy_pref: ModelPref = serde_json::from_str(
-            r#"{"model":"sonnet","permission":"auto","dir":"/tmp","drafts":"x"}"#,
-        )?;
-        assert_eq!(
-            legacy_pref,
-            ModelPref {
-                model: "sonnet".into(),
-                effort: None,
-                fast: false,
-                thinking: false,
-                context_tier: None,
-            }
-        );
-        let serialized = serde_json::to_string(&legacy_pref)?;
-        for forbidden in ["permission", "dir", "drafts"] {
-            assert!(!serialized.contains(forbidden));
-        }
         Ok(())
     }
 }

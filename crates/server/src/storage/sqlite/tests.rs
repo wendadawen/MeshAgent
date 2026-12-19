@@ -356,26 +356,10 @@ async fn event_queries_paginate_strictly_across_all_scopes() -> Result<(), Store
 }
 
 #[tokio::test]
-async fn retired_and_corrupt_events_never_shorten_or_break_pages() -> Result<(), StoreError> {
+async fn unknown_and_corrupt_events_never_shorten_or_break_pages() -> Result<(), StoreError> {
     for (kind, payload) in [
-        ("session_cleared", r#"{"type":"session_cleared"}"#),
-        // 即使载荷本身能解码，也应在 SQL 端按已退役类型剔除。
-        (
-            "session_cleared",
-            r#"{"type":"text_delta","text":"已退役"}"#,
-        ),
-        (
-            "native_agents_updated",
-            r#"{"type":"native_agents_updated"}"#,
-        ),
-        (
-            "child_archive_failed",
-            r#"{"type":"child_archive_failed","child_id":"c1","title":"旧子","detail":"err"}"#,
-        ),
         ("unknown_future_event", r#"{"type":"unknown_future_event"}"#),
         ("text_delta", "损坏的 JSON"),
-        // 历史索引与载荷类型不一致时，解码器仍应跳过退役事件。
-        ("legacy", r#"{"type":"native_agents_updated"}"#),
     ] {
         let store = SqliteStore::open_in_memory().await?;
         let first = store
@@ -420,15 +404,15 @@ async fn retired_and_corrupt_events_never_shorten_or_break_pages() -> Result<(),
 }
 
 #[tokio::test]
-async fn switch_profiles_legacy_event_compat_and_batched_resume_commit() -> Result<(), StoreError> {
-    use mesh_protocol::{ContextResetKind, TurnKind};
+async fn switch_profiles_and_batched_resume_commit() -> Result<(), StoreError> {
+    use mesh_protocol::TurnKind;
 
     let store = SqliteStore::open_in_memory().await?;
-    let mut s = sample_session("s1", "切换与兼容测试", "/tmp", 10, false);
+    let mut s = sample_session("s1", "切换与提交测试", "/tmp", 10, false);
     store.save_session(&s).await?;
     assert!(store.get_agent_profiles("s1").await?.is_empty());
 
-    // 1. 原子落盘 Agent 线程档案与切换事件，并验证旧库含 `through_seq` 的 JSON 兼容解码。
+    // 1. 原子落盘 Agent 线程档案与切换事件。
     let profile = AgentProfile {
         provider: ProviderKind::Agy,
         model: "gemini-4-neon".into(),
@@ -455,57 +439,7 @@ async fn switch_profiles_legacy_event_compat_and_batched_resume_commit() -> Resu
     assert_eq!(switch_evs.len(), 1);
     assert_eq!(store.get_agent_profiles("s1").await?, vec![profile]);
 
-    // 模拟旧库残留带 `through_seq` 字段的 agent_profiles_json，仍可无损解码。
-    sqlx::query("UPDATE sessions SET agent_profiles_json = ? WHERE id = 's1'")
-        .bind(r#"[{"provider":"mock","model":"m1","external_id":"ext-old","through_seq":42}]"#)
-        .execute(&store.pool)
-        .await
-        .map_err(query_err)?;
-    let legacy_profiles = store.get_agent_profiles("s1").await?;
-    assert_eq!(legacy_profiles.len(), 1);
-    assert_eq!(legacy_profiles[0].external_id.as_deref(), Some("ext-old"));
-    assert_eq!(legacy_profiles[0].last_seq, 0);
-
-    // 2. 存量 v4 库中遗留的 session_cleared、context_updated(reset=clear) 与旧版单题 question_requested 均无损兼容解码。
-    sqlx::query(
-        "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES \
-         (100, 's1', 'session_cleared', '{\"type\":\"session_cleared\"}'), \
-         (101, 's1', 'context_updated', '{\"type\":\"context_updated\",\"used\":0,\"limit\":0,\"measured\":false,\"reset\":\"clear\"}'), \
-         (102, 's1', 'question_requested', '{\"type\":\"question_requested\",\"request\":{\"id\":\"q-old\",\"session_id\":\"s1\",\"prompt\":\"继续吗\",\"options\":[{\"id\":\"y\",\"label\":\"是\"}],\"created_at\":102}}')",
-    )
-    .execute(&store.pool)
-    .await
-    .map_err(query_err)?;
-    let decoded = store.list_session_events_before("s1", None, 10).await?;
-    assert_eq!(decoded.len(), 3);
-    assert!(decoded.iter().any(|env| matches!(
-        &env.event,
-        Event::ContextUpdated {
-            reset: Some(ContextResetKind::Switch),
-            ..
-        }
-    )));
-    assert!(decoded.iter().any(|env| matches!(
-        &env.event,
-        Event::QuestionRequested { request }
-            if request.id == "q-old"
-                && request.items.len() == 1
-                && request.items[0].prompt == "继续吗"
-                && request.items[0].options.len() == 1
-    )));
-    let mut telemetry = Vec::new();
-    store
-        .scan_session_telemetry_events("s1", 0, i64::MAX as u64, &mut |e| telemetry.push(e))
-        .await?;
-    assert!(telemetry.iter().any(|env| matches!(
-        &env.event,
-        Event::ContextUpdated {
-            reset: Some(ContextResetKind::Switch),
-            ..
-        }
-    )));
-
-    // 3. 单语句原子暂停翻转与合批落盘：clear_auto_continue_paused=false 保留暂停，为 true 同事务清除。
+    // 2. 单语句原子暂停翻转与合批落盘：clear_auto_continue_paused=false 保留暂停，为 true 同事务清除。
     assert!(store.try_pause_auto_continue("s1").await?);
     assert!(!store.try_pause_auto_continue("s1").await?);
     s.status = SessionStatus::Running;
@@ -544,32 +478,5 @@ async fn switch_profiles_legacy_event_compat_and_batched_resume_commit() -> Resu
     assert_eq!(cleared.len(), 3);
     assert!(cleared[0].seq < cleared[1].seq && cleared[1].seq < cleared[2].seq);
     assert!(!store.is_auto_continue_paused("s1").await?);
-    Ok(())
-}
-
-#[tokio::test]
-async fn replay_of_old_queue_rows_also_omits_inline_images() -> Result<(), StoreError> {
-    let store = SqliteStore::open_in_memory().await?;
-    let mut item = mesh_protocol::QueuedMessage {
-        id: "q".into(),
-        text: "历史排队".into(),
-        queued_at: 1,
-        images: vec![mesh_protocol::ImageAttachment {
-            name: "原图.png".into(),
-            mime_type: "image/png".into(),
-            data_base64: "YWJj".into(),
-        }],
-    };
-    store
-        .append_event(
-            Some("s1"),
-            Event::QueueUpdated {
-                queue: vec![item.clone()],
-            },
-        )
-        .await?;
-    item.images[0].data_base64.clear();
-    let replay = store.list_events_since(0, 1).await?;
-    assert_eq!(replay[0].event, Event::QueueUpdated { queue: vec![item] });
     Ok(())
 }

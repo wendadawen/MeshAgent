@@ -61,34 +61,12 @@ async fn resolve_file(
     } else {
         resolve_relative_in_root(canon_root.as_deref(), raw)?
     };
-    let (policy, canvas) = {
+    let policy = {
         let data = data_dir.to_owned();
-        let project = root.clone();
-        let path = requested.clone();
-        tokio::task::spawn_blocking(move || {
-            let policy = external_files::PathPolicy::new(&data);
-            let canvas = absolute
-                .then(|| external_files::cursor_canvas_artifact(&path, &project))
-                .flatten();
-            (policy, canvas)
-        })
-        .await
-        .map_err(|_| denied())?
+        tokio::task::spawn_blocking(move || external_files::PathPolicy::new(&data))
+            .await
+            .map_err(|_| denied())?
     };
-    // 只允许读取本项目、由会话引用的单个 Cursor 画布及配套数据文件。
-    if let Some((target, source)) = canvas
-        && let Some(source_str) = source.to_str()
-        && target.to_str().is_some()
-        && (data_dir.as_os_str().is_empty()
-            || !target.starts_with(
-                tokio::fs::canonicalize(data_dir)
-                    .await
-                    .unwrap_or_else(|_| data_dir.to_owned()),
-            ))
-        && session_mentions_file(state, session_id, &source, source_str).await
-    {
-        return Ok(ScopedFile::new(target, None));
-    }
     if policy.is_sensitive(&requested) {
         return Err(sensitive());
     }

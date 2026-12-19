@@ -112,7 +112,6 @@ function normalizeDelegatedModels(
 interface HubSettingsPatch {
   name?: string;
   idleMinutes?: number;
-  enabledModels?: Partial<Record<ProviderKind, string[]>>;
   delegatedModels?: Partial<Record<ProviderKind, string[]>>;
   hiddenModels?: Partial<Record<ProviderKind, string[]>>;
   pinnedModels?: Partial<Record<ProviderKind, string[]>>;
@@ -151,7 +150,6 @@ async function submitHubSettings(patch: HubSettingsPatch): Promise<boolean> {
         type: "update_hub_settings",
         name: patch.name ?? null,
         idle_minutes: patch.idleMinutes ?? null,
-        enabled_models: patch.enabledModels ?? null,
         ...(patch.delegatedModels !== undefined
           ? { delegated_models: normalizeDelegatedModels(patch.delegatedModels) }
           : {}),
@@ -241,20 +239,10 @@ export async function refreshQuotas(provider?: ProviderKind, silent = false) {
   );
 }
 
-/** 切换单个厂商下某个模型是否可见（写入 `hidden_models` 黑名单并平滑迁移旧白名单，新发旗舰默认可见）。 */
-export async function toggleProviderModel(
-  provider: ProviderKind,
-  modelId: string,
-  allIds: string[],
-): Promise<void> {
-  await editSettings(({ enabledModels: curEnabled, modelPrefs }) => {
-    const curHidden = modelPrefs.hidden_models?.[provider];
-    const baseHidden =
-      curHidden !== undefined
-        ? curHidden
-        : curEnabled[provider] !== undefined
-          ? allIds.filter((id) => !curEnabled[provider]?.includes(id))
-          : [];
+/** 切换单个厂商下某个模型是否可见（统一写入 `hidden_models` 黑名单，厂商新发模型默认可见）。 */
+export async function toggleProviderModel(provider: ProviderKind, modelId: string): Promise<void> {
+  await editSettings(({ modelPrefs }) => {
+    const baseHidden = modelPrefs.hidden_models?.[provider] ?? [];
     const hiding = !baseHidden.includes(modelId);
     const nextList = hiding ? [...baseHidden, modelId] : baseHidden.filter((id) => id !== modelId);
     const nextHidden: Partial<Record<ProviderKind, string[]>> = {
@@ -262,9 +250,6 @@ export async function toggleProviderModel(
     };
     if (nextList.length > 0) nextHidden[provider] = nextList;
     else delete nextHidden[provider];
-
-    const nextEnabled: Partial<Record<ProviderKind, string[]>> = { ...curEnabled };
-    delete nextEnabled[provider];
 
     const nextPinned: Partial<Record<ProviderKind, string[]>> = {
       ...(modelPrefs.pinned_models ?? {}),
@@ -274,7 +259,7 @@ export async function toggleProviderModel(
       if (rest.length > 0) nextPinned[provider] = rest;
       else delete nextPinned[provider];
     }
-    return { enabledModels: nextEnabled, hiddenModels: nextHidden, pinnedModels: nextPinned };
+    return { hiddenModels: nextHidden, pinnedModels: nextPinned };
   });
 }
 
@@ -282,26 +267,23 @@ export async function toggleProviderModel(
 export async function setProviderEnabledModels(
   provider: ProviderKind,
   ids: string[] | null,
-  allIds?: string[],
+  allIds: string[],
 ): Promise<void> {
-  await editSettings(({ enabledModels, modelPrefs }) => {
-    const nextEnabled: Partial<Record<ProviderKind, string[]>> = { ...enabledModels };
-    delete nextEnabled[provider];
+  await editSettings(({ modelPrefs }) => {
     const nextHidden: Partial<Record<ProviderKind, string[]>> = {
       ...(modelPrefs.hidden_models ?? {}),
     };
     if (ids === null) {
       delete nextHidden[provider];
-    } else if (ids.length === 0 && allIds && allIds.length > 0) {
-      nextHidden[provider] = [...new Set(allIds)];
-    } else if (allIds && allIds.length > 0) {
+    } else if (ids.length === 0) {
+      if (allIds.length > 0) nextHidden[provider] = [...new Set(allIds)];
+      else delete nextHidden[provider];
+    } else {
       const hidden = allIds.filter((id) => !ids.includes(id));
       if (hidden.length > 0) nextHidden[provider] = hidden;
       else delete nextHidden[provider];
-    } else {
-      nextEnabled[provider] = ids;
     }
-    return { enabledModels: nextEnabled, hiddenModels: nextHidden };
+    return { hiddenModels: nextHidden };
   });
 }
 

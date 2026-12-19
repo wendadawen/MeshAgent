@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::sessions::{CreateChildParams, SessionError, normalize_model_options};
 use crate::team::{TeamCoordinator, compact_inline};
 use crate::workspace::bg_tasks::guard::{
-    DEFAULT_MCP_OUTPUT_MAX_BYTES, truncate_utf8_prefix, with_next_hint,
+    DEFAULT_MCP_OUTPUT_MAX_BYTES, truncate_utf8_tail, validate_request_id, with_next_hint,
 };
 
 const DEFAULT_TITLE_CHARS: usize = 24;
@@ -180,13 +180,9 @@ async fn handle_spawn_child(
     let model = required_str(args, "model")?;
     let task = required_str(args, "task")?;
     let permission = resolve_child_permission(parent.permission, optional_str(args, "permission"))?;
-    let req_id = optional_str(args, "client_request_id");
-    if let Some(id) = req_id
-        && let Some(cached) = coord.dedup.get(&parent.id, "mesh_team_spawn_child", id)
-    {
-        return Ok(cached);
-    }
+    let req_id = validate_request_id(optional_str(args, "client_request_id"))?;
 
+    // 先校验全局模型授权，杜绝撤权后经旧 client_request_id 缓存绕过授权。
     let allowed = authorized_models(coord).await?;
     let model_info = allowed
         .get(&provider)
@@ -235,6 +231,29 @@ async fn handle_spawn_child(
     let title = optional_str(args, "title")
         .map(str::to_owned)
         .unwrap_or_else(|| default_child_title(task));
+
+    // 原子占位 + 参数指纹校验：防止并发重试重复建子会话，也防止同键不同参静默返回旧子会话。
+    let dedup_guard = if let Some(id) = req_id {
+        let fingerprint = json!({
+            "provider": provider,
+            "model": model_info.id,
+            "task": task,
+            "cwd": cwd,
+            "permission": permission,
+            "effort": effort,
+            "fast": fast,
+            "thinking": thinking,
+            "context_tier": context_tier,
+            "title": title,
+        })
+        .to_string();
+        match coord.dedup.reserve(&parent.id, id, &fingerprint).await? {
+            Ok(guard) => Some(guard),
+            Err(cached) => return Ok(cached),
+        }
+    } else {
+        None
+    };
 
     let child_id = Uuid::new_v4().to_string();
     let _spawn_slot = coord.reserve_spawn_slot(&parent.id, &child_id).await?;
@@ -290,10 +309,8 @@ async fn handle_spawn_child(
         "cwd": child.cwd,
         "permission": child.permission,
     }));
-    if let Some(id) = req_id {
-        coord
-            .dedup
-            .insert(&parent.id, "mesh_team_spawn_child", id, payload.clone());
+    if let Some(guard) = dedup_guard {
+        guard.complete(payload.clone());
     }
     Ok(payload)
 }
@@ -339,7 +356,8 @@ async fn handle_read_child(
         .read_collab_turn(&parent.id, child_id, turn_id, max_chars)
         .await
         .map_err(|err| err.to_string())?;
-    let (bounded_text, byte_truncated) = truncate_utf8_prefix(&output.text, max_bytes);
+    // 与下层 `TailTextBuf` 一致保留尾部结论，避免超长输出砍掉最终结果。
+    let (bounded_text, byte_truncated) = truncate_utf8_tail(&output.text, max_bytes);
 
     let mut handled = output.turn.handled_at.is_some();
     if !handled && output.turn.status != CollabTurnStatus::Running {

@@ -498,7 +498,6 @@ it("Mock 压缩边界、配置校验、K/M 规范化和 UTF-8 文件大小对齐
     type: "update_hub_settings",
     name: null,
     idle_minutes: null,
-    enabled_models: null,
     relay_url: null,
   } as const;
   await expect(call({ ...patch, auto_compact: { codex: "900K" } })).resolves.toMatchObject({

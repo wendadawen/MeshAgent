@@ -296,7 +296,7 @@ pub struct QuestionOption {
     pub label: String,
 }
 
-/// 单个结构化子问题（支持单选、多选或自由补充，供四家 CLI 统一呈现）。
+/// 单个结构化子问题（支持单选、多选或自由补充，供各家 CLI 统一呈现）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 pub struct QuestionItem {
@@ -431,10 +431,7 @@ pub struct HubSettings {
     pub name: String,
     /// 会话无活动多少分钟后释放常驻 CLI 进程；0 表示不休眠。
     pub idle_minutes: u32,
-    /// 各厂商自定义启用的模型 ID 列表（未包含某个厂商键表示该厂商全部启用）。
-    #[serde(default)]
-    pub enabled_models: BTreeMap<ProviderKind, Vec<String>>,
-    /// 全局允许主 Agent 调度的模型清单（默认空表示全部拒绝，与 `enabled_models` 独立）。
+    /// 全局允许主 Agent 调度的模型清单（默认空表示全部拒绝）。
     #[serde(default)]
     pub delegated_models: BTreeMap<ProviderKind, Vec<String>>,
     /// 远程 WSS 中继服务地址（未填表示仅局域网直连）。
@@ -448,7 +445,6 @@ pub struct HubSettings {
     pub browser_mcp_enabled: bool,
     /// 按 Agent 记住的用户最近显式提交模型偏好（跨端同步，不含权限、目录、密钥或草稿）。
     #[serde(default)]
-    #[cfg_attr(test, ts(as = "Option<ModelPrefs>", optional))]
     pub model_prefs: ModelPrefs,
 }
 

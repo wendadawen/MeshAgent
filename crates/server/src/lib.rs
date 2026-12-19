@@ -258,6 +258,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
             sessions: Arc::clone(&sessions),
             ephemeral_tx,
             web_preview,
+            web_proxy: Some(Arc::clone(&web_proxy)),
             bg_tasks: Arc::clone(&bg_tasks),
             bg_mcp: Arc::clone(&bg_mcp),
             shutdown_notifiers: vec![team.shutdown_handle(), web_proxy.shutdown_handle()],
@@ -291,7 +292,7 @@ pub async fn run_mcp_bridge(addr: &str, token: &str) -> Result<(), String> {
     team::run_mcp_bridge(addr, token).await
 }
 
-/// 供 `mesh-server bg-mcp` 子命令调用的统一入口：向 4 家 Agent 暴露 `mesh_bg` 后台托管与定时唤醒能力。
+/// 供 `mesh-server bg-mcp` 子命令调用的统一入口：向各家 Agent 暴露 `mesh_bg` 后台托管与定时唤醒能力。
 pub async fn run_bg_mcp(addr: &str, token: &str) -> Result<(), String> {
     workspace::run_bg_mcp(addr, token).await
 }

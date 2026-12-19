@@ -30,7 +30,6 @@ beforeEach(() => {
     hubId: "h1",
     idleMinutes: 30,
     providers: PROVIDERS.map((p) => (p.kind === "codex" ? codexWithPercent : p)),
-    enabledModels: {},
     autoCompact: {},
     connection: {
       state: "connected",

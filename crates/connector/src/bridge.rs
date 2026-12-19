@@ -326,6 +326,9 @@ where
             HubEvent::Envelope { hub_id, envelope } => {
                 emit(input.batch(hub_id, envelope).await);
             }
+            HubEvent::StreamLagged { .. } => {
+                emit(BridgeEventDto::StreamLagged);
+            }
         }
     }
     drop(sync_tx);

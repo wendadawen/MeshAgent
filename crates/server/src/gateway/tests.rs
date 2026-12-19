@@ -79,6 +79,8 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
             fs: Arc::new(LocalFileSystem::with_data_dir(data_dir.clone())),
             git: Arc::new(LocalGitOps::with_data_dir(data_dir.clone())),
             web_preview: WebPreviewManager::new(data_dir, ephemeral_tx.clone()),
+            web_proxy: None,
+            web_tab_owners: StdMutex::new(HashMap::new()),
             bg_tasks,
             bg_mcp,
             ephemeral_tx,
@@ -135,7 +137,6 @@ async fn archive_revokes_parent_and_child_bg_tokens_and_settings_sync_cache() ->
         Command::UpdateHubSettings {
             name: None,
             idle_minutes: None,
-            enabled_models: None,
             delegated_models: Some(BTreeMap::from([(
                 ProviderKind::Mock,
                 vec!["mock-fast".into()],
@@ -305,12 +306,11 @@ async fn workspace_file_and_chunk_keep_leading_and_trailing_spaces() {
         offset: 0,
         revision: None,
     };
-    let id = uuid::Uuid::new_v4();
     assert!(
-        matches!(workspace::dispatch(&state, id, read).await, RpcResult::Ok(reply) if matches!(reply.as_ref(), Reply::WorkspaceFile(file) if file.path == path && file.content == "正确"))
+        matches!(workspace::dispatch(&state, read).await, RpcResult::Ok(reply) if matches!(reply.as_ref(), Reply::WorkspaceFile(file) if file.path == path && file.content == "正确"))
     );
     assert!(
-        matches!(workspace::dispatch(&state, id, chunk).await, RpcResult::Ok(reply) if matches!(reply.as_ref(), Reply::FileChunk(file) if file.file_name == path))
+        matches!(workspace::dispatch(&state, chunk).await, RpcResult::Ok(reply) if matches!(reply.as_ref(), Reply::FileChunk(file) if file.file_name == path))
     );
 }
 

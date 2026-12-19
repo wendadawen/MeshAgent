@@ -242,9 +242,44 @@ impl ConnMachine {
                 self.on_event(envelope, view);
                 Ok(())
             }
+            ServerFrame::StreamResync { latest_seq } => {
+                disarm_probe_race(beat, replacement);
+                if matches!(beat, Beat::WaitAck { .. }) {
+                    *beat = Beat::Idle {
+                        next: Instant::now() + self.args.timing.heartbeat_interval,
+                    };
+                }
+                self.on_stream_resync(latest_seq, view);
+                Ok(())
+            }
             ServerFrame::Rejected { error } => Err(SessionEnd::from_rejection(error)),
             ServerFrame::Welcome { .. } => Ok(()),
         }
+    }
+
+    fn on_stream_resync(&mut self, latest_seq: u64, view: &mut LiveView) {
+        self.last_seq = latest_seq;
+        self.synced = true;
+        self.save_cursor();
+        if view.latest_seq != latest_seq {
+            view.latest_seq = latest_seq;
+            self.state_tx.send_modify(|(state, _)| {
+                if let ConnectionState::Connected {
+                    latest_seq: state_seq,
+                    ..
+                } = state
+                {
+                    *state_seq = latest_seq;
+                }
+            });
+        }
+        let _ = self
+            .args
+            .events_tx
+            .send(crate::traits::HubEvent::StreamLagged {
+                hub_id: self.hub_id().to_owned(),
+                latest_seq,
+            });
     }
 
     fn on_event(&mut self, envelope: EventEnvelope, view: &mut LiveView) {

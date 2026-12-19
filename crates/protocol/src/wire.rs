@@ -48,6 +48,8 @@ pub enum ServerFrame {
     Response { id: u64, result: RpcResult },
     /// 实时推送的带序号事件（含重连补齐事件）。
     Event { envelope: EventEnvelope },
+    /// 补齐超预算或客户端游标失配时下发的显式重同步信号，通知客户端推进水位并重拉权威快照。
+    StreamResync { latest_seq: u64 },
     /// 心跳回应。
     HeartbeatAck { ts: i64 },
 }

@@ -68,7 +68,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
     })
     .await?;
 
-    // 2. 全局独立派工授权默认空，与 enabled_models 完全隔离。
+    // 2. 全局独立派工授权默认空，与 hidden_models / pinned_models 完全隔离。
     let Reply::HubSettings(initial_settings) = admin_pool
         .send_command("e2e-p4-admin", Command::GetHubSettings)
         .await
@@ -81,19 +81,21 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
         "全局派工授权默认必须为空"
     );
 
-    let Reply::HubSettings(after_enabled) = admin_pool
+    let Reply::HubSettings(after_visibility) = admin_pool
         .send_command(
             "e2e-p4-admin",
             Command::UpdateHubSettings {
                 name: None,
                 relay_url: None,
                 idle_minutes: None,
-                enabled_models: Some(BTreeMap::from([(
+                hidden_models: Some(BTreeMap::from([(
                     ProviderKind::Mock,
-                    vec!["mock-fast".into(), "mock-pro".into()],
+                    vec!["mock-pro".into()],
                 )])),
-                hidden_models: None,
-                pinned_models: None,
+                pinned_models: Some(BTreeMap::from([(
+                    ProviderKind::Mock,
+                    vec!["mock-fast".into()],
+                )])),
                 delegated_models: None,
                 auto_compact: None,
                 browser_mcp_enabled: None,
@@ -105,8 +107,8 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
         return Err("UpdateHubSettings 未返回 HubSettings".into());
     };
     assert!(
-        after_enabled.delegated_models.is_empty(),
-        "修改 enabled_models 不得隐式开启 delegated_models"
+        after_visibility.delegated_models.is_empty(),
+        "修改 hidden_models / pinned_models 不得隐式开启 delegated_models"
     );
 
     // 3. 未配对连接一律被 Unauthorized 拒绝；第二台真实配对端平等管理外部 MCP 且同样受保留名/自撤保护。
@@ -130,7 +132,6 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
                 name: None,
                 relay_url: None,
                 idle_minutes: None,
-                enabled_models: None,
                 hidden_models: None,
                 pinned_models: None,
                 delegated_models: Some(BTreeMap::from([(
@@ -257,7 +258,6 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
                 name: None,
                 relay_url: None,
                 idle_minutes: None,
-                enabled_models: None,
                 hidden_models: None,
                 pinned_models: None,
                 delegated_models: Some(BTreeMap::from([
@@ -278,7 +278,10 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
     };
     let expected_delegated = BTreeMap::from([(ProviderKind::Mock, vec!["mock-fast".to_owned()])]);
     assert_eq!(granted.delegated_models, expected_delegated);
-    assert_eq!(granted.enabled_models, after_enabled.enabled_models);
+    assert_eq!(
+        granted.model_prefs.hidden_models,
+        after_visibility.model_prefs.hidden_models
+    );
 
     // 修改其它设置不得覆盖既有授权。
     let Reply::HubSettings(after_idle) = rpc(
@@ -288,7 +291,6 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
             name: None,
             relay_url: None,
             idle_minutes: Some(45),
-            enabled_models: None,
             hidden_models: None,
             pinned_models: None,
             delegated_models: None,
@@ -347,7 +349,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
     })
     .await?;
 
-    // 重启 Hub 验证 delegated_models / enabled_models / idle_minutes 持久化，再以显式 {} 清空并确认热进程无死锁卸载。
+    // 重启 Hub 验证 delegated_models / hidden_models / idle_minutes 持久化，再以显式 {} 清空并确认热进程无死锁卸载。
     let _ = admin_pool.disconnect("e2e-p4-admin").await;
     running.shutdown();
 
@@ -365,10 +367,13 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
         return Err("重启后 GetHubSettings 未返回 HubSettings".into());
     };
     assert_eq!(reloaded.delegated_models, expected_delegated);
-    assert_eq!(reloaded.enabled_models, after_enabled.enabled_models);
+    assert_eq!(
+        reloaded.model_prefs.hidden_models,
+        after_visibility.model_prefs.hidden_models
+    );
     assert_eq!(reloaded.idle_minutes, 45);
 
-    // 唤醒会话进程后清空授权，验证热进程无死锁卸载且保留 enabled_models。
+    // 唤醒会话进程后清空授权，验证热进程无死锁卸载且保留 hidden_models。
     rpc(
         &admin_pool2,
         "e2e-p4-admin",
@@ -394,7 +399,6 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
             name: None,
             relay_url: None,
             idle_minutes: None,
-            enabled_models: None,
             hidden_models: None,
             pinned_models: None,
             delegated_models: Some(BTreeMap::new()),
@@ -407,7 +411,10 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
         return Err("清空 delegated_models 失败".into());
     };
     assert!(revoked.delegated_models.is_empty());
-    assert_eq!(revoked.enabled_models, after_enabled.enabled_models);
+    assert_eq!(
+        revoked.model_prefs.hidden_models,
+        after_visibility.model_prefs.hidden_models
+    );
     wait_for_event(&mut admin_events2, EVENT_TIMEOUT, |env| {
         env.session_id.as_deref() == Some(session.id.as_str())
             && matches!(&env.event, Event::SessionUpdated { session: s } if !s.process_alive)

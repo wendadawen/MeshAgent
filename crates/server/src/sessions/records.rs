@@ -111,7 +111,7 @@ impl SessionManager {
             updated_at: now,
         };
         engine::persist_and_publish(&self.engine, &session).await?;
-        Ok(session)
+        Ok(self.engine.enrich(session).await)
     }
 
     pub(super) async fn live_for(
@@ -161,7 +161,7 @@ impl SessionManager {
         };
         live.persist_snapshot(&self.engine, rev, &session, None)
             .await?;
-        Ok(session)
+        Ok(self.engine.enrich(session).await)
     }
 
     #[cfg(test)]
@@ -289,7 +289,8 @@ impl SessionManager {
         }
         live.persist_snapshot(&self.engine, rev, &updated, None)
             .await?;
-        Ok(live.inner.lock().await.session.clone())
+        let session = live.inner.lock().await.session.clone();
+        Ok(self.engine.enrich(session).await)
     }
 
     pub async fn set_permission(
@@ -320,7 +321,7 @@ impl SessionManager {
         };
         live.persist_snapshot(&self.engine, rev, &updated, None)
             .await?;
-        Ok(updated)
+        Ok(self.engine.enrich(updated).await)
     }
 
     pub async fn rename_session(
@@ -340,30 +341,44 @@ impl SessionManager {
         .await
     }
 
-    /// 置顶或取消置顶顶层未归档会话；不修改 `updated_at`，保持相对活跃时间真实准确。
-    /// 仅允许在空闲/出错态将顶层未归档会话的工作目录绑定至指定路径（如按需创建的隔离 Worktree）。
+    /// 单次 `live.action` 锁内校验顶层空闲态与目录后卸载驱动并原子切换 `cwd`（清空旧 `external_id`）。
     pub async fn set_session_cwd(
         &self,
         session_id: &str,
         cwd: String,
     ) -> Result<Session, SessionError> {
-        let _ = self.sleep_session(session_id).await;
-        self.try_mutate(session_id, true, move |session| {
-            if session.parent_id.is_some() {
+        let canonical = self.validate_project_dir(&cwd).await?;
+        let live = self.live_for(session_id).await?;
+        let _action = live.action.lock().await;
+        {
+            let state = live.inner.lock().await;
+            if state.session.parent_id.is_some() {
                 return Err(SessionError::InvalidInput(
                     "子会话不能单独切换工作目录".into(),
                 ));
             }
-            if session.archived {
+            if state.session.archived {
                 return Err(SessionError::Archived);
             }
-            if crate::sessions::live::is_busy(session.status) {
+            if !state.can_detach_driver() {
                 return Err(SessionError::Busy);
             }
-            session.cwd = Some(cwd);
-            Ok(())
-        })
-        .await
+            if state.session.cwd.as_deref() == Some(canonical.as_str()) {
+                return Ok(self.engine.enrich(state.session.clone()).await);
+            }
+        }
+        live.detach_if_idle_locked(&self.engine, None).await;
+        let (rev, updated) = {
+            let mut state = live.inner.lock().await;
+            state.session.cwd = Some(canonical);
+            state.session.external_id = None;
+            state.session.context_used = None;
+            state.session.updated_at = now_ms();
+            state.snapshot()
+        };
+        live.persist_snapshot(&self.engine, rev, &updated, None)
+            .await?;
+        Ok(self.engine.enrich(updated).await)
     }
 
     pub async fn pin_session(
@@ -390,14 +405,16 @@ impl SessionManager {
         let (rev, session) = {
             let mut state = live.inner.lock().await;
             if !state.session.unread {
-                return Ok(state.session.clone());
+                let s = state.session.clone();
+                drop(state);
+                return Ok(self.engine.enrich(s).await);
             }
             state.session.unread = false;
             state.snapshot()
         };
         live.persist_snapshot(&self.engine, rev, &session, None)
             .await?;
-        Ok(session)
+        Ok(self.engine.enrich(session).await)
     }
 
     pub async fn compact_session(&self, session_id: &str) -> Result<(), SessionError> {
@@ -574,20 +591,4 @@ pub(super) fn normalize_model_params(
         .map(|t| t.trim().to_ascii_lowercase())
         .filter(|t| !t.is_empty());
     (cleaned_effort, fast, thinking, cleaned_tier)
-}
-
-/// 未命名会话首条消息发出时自动取消息开头作为标题（最多 18 字符）。
-pub(super) fn title_from_message(
-    text: &str,
-    images: &[mesh_protocol::ImageAttachment],
-) -> Option<String> {
-    const AUTO_TITLE_CHARS: usize = 18;
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let source = if collapsed.is_empty() {
-        images.first().map(|img| img.name.trim().to_owned())?
-    } else {
-        collapsed
-    };
-    let title: String = source.chars().take(AUTO_TITLE_CHARS).collect();
-    (!title.is_empty()).then_some(title)
 }
