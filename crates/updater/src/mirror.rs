@@ -1,4 +1,4 @@
-//! 更新下载路由与地址校验：默认直连 GitHub（优先系统代理，失败回落直连），可选用户主动配置的自定义 HTTPS 镜像。
+//! 更新下载路由与地址校验：自动模式优先内置加速镜像并回落系统代理/直连，也支持纯直连与自定义 HTTPS 镜像。
 
 use std::path::Path;
 
@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::util::{cleanup_stale_tmps, save_json_atomic};
+
+/// 内置 GitHub Release 加速镜像（安装包与清单强制验签，不向 UI 暴露具体域名）。
+const BUILTIN_MIRRORS: &[&str] = &["https://ghfast.top/", "https://gh-proxy.org/"];
 
 /// 允许重写加速与重定向的 GitHub 官方主机白名单。
 pub const GITHUB_HOSTS: &[&str] = &[
@@ -21,6 +24,7 @@ pub const GITHUB_HOSTS: &[&str] = &[
 #[serde(rename_all = "lowercase")]
 pub enum MirrorMode {
     #[default]
+    Auto,
     Direct,
     Custom,
 }
@@ -44,7 +48,7 @@ fn default_auto_check() -> bool {
 impl Default for UpdaterConfig {
     fn default() -> Self {
         Self {
-            mode: MirrorMode::Direct,
+            mode: MirrorMode::Auto,
             custom_url: String::new(),
             auto_check: true,
         }
@@ -211,10 +215,18 @@ fn build_route_attempts(
             attempts.push(item);
         }
     };
-    if cfg.mode == MirrorMode::Custom
-        && let Some(custom) = normalize_mirror_prefix(&cfg.custom_url)
-    {
-        push((Some(custom), false));
+    match cfg.mode {
+        MirrorMode::Auto => {
+            for mirror in BUILTIN_MIRRORS {
+                push((Some((*mirror).to_owned()), false));
+            }
+        }
+        MirrorMode::Custom => {
+            if let Some(custom) = normalize_mirror_prefix(&cfg.custom_url) {
+                push((Some(custom), false));
+            }
+        }
+        MirrorMode::Direct => {}
     }
     if has_proxy {
         push((None, true));
@@ -337,41 +349,45 @@ mod tests {
     }
 
     #[test]
-    fn direct_mode_uses_proxy_then_direct_without_third_party_mirrors() {
+    fn auto_mode_tries_builtin_mirrors_before_proxy_and_direct() {
         let attempts = build_check_attempts(&UpdaterConfig::default(), true);
-        assert_eq!(attempts, vec![(None, true), (None, false)]);
+        assert_eq!(
+            attempts,
+            vec![
+                (Some(BUILTIN_MIRRORS[0].into()), false),
+                (Some(BUILTIN_MIRRORS[1].into()), false),
+                (None, true),
+                (None, false),
+            ]
+        );
     }
 
     #[test]
-    fn download_attempts_prefer_custom_mirror_and_split_proxy_vs_direct() {
+    fn download_attempts_prefer_winning_mirror_and_split_proxy_vs_direct() {
         let orig = Url::parse(
             "https://github.com/wendadawen/MeshAgent/releases/download/v0.2.0/MeshAgent.app.tar.gz",
         )
         .unwrap();
-        let cfg = UpdaterConfig {
-            mode: MirrorMode::Custom,
-            custom_url: "https://mirror.example.com/".into(),
-            auto_check: true,
-        };
-        let attempts =
-            build_download_attempts(Some("https://mirror.example.com/"), &cfg, true, &orig);
-        assert_eq!(attempts.len(), 3);
-        assert!(
-            attempts[0]
-                .0
-                .as_str()
-                .starts_with("https://mirror.example.com/")
+        let attempts = build_download_attempts(
+            Some(BUILTIN_MIRRORS[1]),
+            &UpdaterConfig::default(),
+            true,
+            &orig,
         );
+        assert_eq!(attempts.len(), 4);
+        assert!(attempts[0].0.as_str().starts_with(BUILTIN_MIRRORS[1]));
         assert!(!attempts[0].2);
-        assert_eq!(attempts[1].0, orig);
-        assert!(attempts[1].2);
+        assert!(attempts[1].0.as_str().starts_with(BUILTIN_MIRRORS[0]));
+        assert!(!attempts[1].2);
         assert_eq!(attempts[2].0, orig);
-        assert!(!attempts[2].2);
+        assert!(attempts[2].2);
+        assert_eq!(attempts[3].0, orig);
+        assert!(!attempts[3].2);
     }
 
     #[test]
     fn previous_custom_mirror_cannot_reenter_after_config_change() {
-        for mode in [MirrorMode::Direct, MirrorMode::Custom] {
+        for mode in [MirrorMode::Auto, MirrorMode::Direct, MirrorMode::Custom] {
             let cfg = UpdaterConfig {
                 mode,
                 custom_url: "https://new.example/".into(),

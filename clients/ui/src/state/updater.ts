@@ -34,7 +34,7 @@ export function isInstallNotAppliedError(state: UpdateState): boolean {
 }
 
 const DEFAULT_CONFIG: UpdateConfig = {
-  mode: "direct",
+  mode: "auto",
   customUrl: "",
   autoCheck: true,
 };

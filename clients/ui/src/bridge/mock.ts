@@ -63,7 +63,7 @@ export function createMockBridge(
   let idSeq = 0;
   let connected = false;
   let updateConfig: UpdateConfig = {
-    mode: "direct",
+    mode: "auto",
     customUrl: "",
     autoCheck: true,
   };

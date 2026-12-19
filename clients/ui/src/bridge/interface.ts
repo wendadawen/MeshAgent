@@ -74,7 +74,7 @@ export type BridgeEvent =
   | { kind: "notification_clicked"; target: NotifyTarget };
 
 /** 更新下载加速模式。 */
-export type UpdateMirrorMode = "direct" | "custom";
+export type UpdateMirrorMode = "auto" | "direct" | "custom";
 
 /** 更新配置快照。 */
 export interface UpdateConfig {
