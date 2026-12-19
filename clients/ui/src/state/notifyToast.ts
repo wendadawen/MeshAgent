@@ -26,6 +26,19 @@ export type NotifyToastNavigator = (target: NotifyTarget) => void;
 
 let navigator: NotifyToastNavigator | null = null;
 const tracked = new Map<string, TrackedNotifyToast>();
+const deferredRequests = new Set<string>();
+let offToastSync: (() => void) | null = null;
+
+function ensureToastWatcher() {
+  if (tracked.size > 0 && !offToastSync) {
+    offToastSync = useMesh.subscribe((state, prev) => {
+      if (state.toasts !== prev.toasts) syncTracked();
+    });
+  } else if (tracked.size === 0 && offToastSync) {
+    offToastSync();
+    offToastSync = null;
+  }
+}
 
 export function setNotifyToastNavigator(fn: NotifyToastNavigator | null) {
   navigator = fn;
@@ -58,6 +71,7 @@ function removeEntry(key: string) {
   tracked.delete(key);
   if (entry.timer) clearTimeout(entry.timer);
   dismissToast(entry.toastId);
+  ensureToastWatcher();
 }
 
 function syncTracked() {
@@ -68,6 +82,7 @@ function syncTracked() {
       tracked.delete(key);
     }
   }
+  ensureToastWatcher();
 }
 
 function pruneOverflow() {
@@ -115,6 +130,7 @@ export function showNotifyToast(alert: Alert, bodyText: string): number | null {
     entry.timer = setTimeout(() => removeEntry(key), DONE_TOAST_MS);
   }
   tracked.set(key, entry);
+  ensureToastWatcher();
   pruneOverflow();
   return toastId;
 }
@@ -143,17 +159,53 @@ export function dismissNotifyToastForRequest(
   removeEntry(key);
 }
 
-/** 批量检查实时事件，自动撤回已解决审批/提问或已归档会话的通知 Toast。 */
+function deferredKey(hubId: string, sessionId: string, requestId: string) {
+  return `${hubId}\0${sessionId}\0${requestId}`;
+}
+
+/** 批量检查实时事件，自动撤回已解决审批/提问、已结束回合挂起决策或已归档会话的通知 Toast。 */
 export function dismissNotifyToastsForBatch(hubId: string | null, batch: EventEnvelope[]) {
   const cleanHub = cleanId(hubId);
-  if (!cleanHub || batch.length === 0 || tracked.size === 0) return;
+  if (!cleanHub || batch.length === 0) return;
   for (const env of batch) {
     const ev = env.event;
-    if (ev.type === "approval_resolved") {
+    if (ev.type === "question_requested" && env.session_id) {
+      const reqId = cleanId(ev.request.id);
+      if (reqId && ev.request.deferred) {
+        deferredRequests.add(deferredKey(cleanHub, env.session_id, reqId));
+      }
+    } else if (ev.type === "approval_resolved") {
       dismissNotifyToastForRequest(cleanHub, env.session_id, ev.approval_id);
     } else if (ev.type === "question_resolved") {
+      const cleanSid = cleanId(env.session_id);
+      const cleanReq = cleanId(ev.question_id);
+      if (cleanSid && cleanReq) deferredRequests.delete(deferredKey(cleanHub, cleanSid, cleanReq));
       dismissNotifyToastForRequest(cleanHub, env.session_id, ev.question_id);
+    } else if (ev.type === "turn_finished" && env.session_id) {
+      const cleanSid = cleanId(env.session_id);
+      if (!cleanSid) continue;
+      const keepDeferred = ev.ok && !ev.interrupted;
+      for (const [key, entry] of Array.from(tracked.entries())) {
+        if (entry.hubId !== cleanHub || entry.sessionId !== cleanSid) continue;
+        if (entry.kind === "approval") {
+          removeEntry(key);
+        } else if (entry.kind === "question") {
+          const isDeferred = Boolean(
+            entry.requestId &&
+            deferredRequests.has(deferredKey(cleanHub, cleanSid, entry.requestId)),
+          );
+          if (!keepDeferred || !isDeferred) removeEntry(key);
+        }
+      }
+      if (!keepDeferred) {
+        const prefix = `${cleanHub}\0${cleanSid}\0`;
+        for (const k of Array.from(deferredRequests))
+          if (k.startsWith(prefix)) deferredRequests.delete(k);
+      }
     } else if (ev.type === "session_updated" && ev.session.archived) {
+      const prefix = `${cleanHub}\0${ev.session.id}\0`;
+      for (const k of Array.from(deferredRequests))
+        if (k.startsWith(prefix)) deferredRequests.delete(k);
       dismissNotifyToastsForSession(cleanHub, ev.session.id);
     }
   }
@@ -163,13 +215,18 @@ export function dismissNotifyToastsForBatch(hubId: string | null, batch: EventEn
 export function dismissNotifyToastsForHub(hubId: string | null) {
   const cleanHub = cleanId(hubId);
   if (!cleanHub) return;
+  const prefix = `${cleanHub}\0`;
+  for (const k of Array.from(deferredRequests))
+    if (k.startsWith(prefix)) deferredRequests.delete(k);
   for (const [key, entry] of Array.from(tracked.entries())) {
     if (entry.hubId === cleanHub) removeEntry(key);
   }
 }
 
 export function clearAllNotifyToasts() {
+  deferredRequests.clear();
   for (const key of Array.from(tracked.keys())) removeEntry(key);
+  ensureToastWatcher();
 }
 
 /** 仅供单测检查当前活跃通知 Toast key 集合（同时剔除已被外部手动关闭的条目）。 */

@@ -42,12 +42,11 @@ export function useComposerQueue(opts: {
         try {
           const recalled = await cancelQueued(sid, item.id);
           if (!recalled || !isHubGen(targetHubId, gen)) return;
-          const source = recalled === true ? item : recalled;
-          const images = source.images.filter((img) => img.data_base64.trim().length > 0);
+          const images = recalled.images.filter((img) => img.data_base64.trim().length > 0);
           if (activeScopeRef.current.sid === sid && activeScopeRef.current.hubId === targetHubId) {
             flushText(sid, inputRef.current?.value ?? textRef.current, targetHubId);
           }
-          prependDraftForHub(targetHubId, sid, { text: source.text, images }, MAX_IMAGES);
+          prependDraftForHub(targetHubId, sid, { text: recalled.text, images }, MAX_IMAGES);
           if (isHubEpoch(epoch)) inputRef.current?.focus({ preventScroll: true });
         } finally {
           recallingIdsRef.current.delete(item.id);

@@ -22,17 +22,16 @@ afterEach(() => {
 });
 
 describe("updaterFlow", () => {
-  it("counts running, waiting_approval, and waiting_question while excluding archived sessions", () => {
+  it("counts running and waiting_approval while excluding idle, error, and archived sessions", () => {
     expect(
       countActiveSessions([
         { status: "idle" },
         { status: "running" },
         { status: "waiting_approval" },
-        { status: "waiting_question" },
         { status: "running", archived: true },
         { status: "error" },
       ]),
-    ).toBe(3);
+    ).toBe(2);
   });
 
   it("renders ready banner with short notes and restarts immediately when no active sessions exist", async () => {

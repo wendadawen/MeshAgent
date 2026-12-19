@@ -187,6 +187,7 @@ export async function loadEarlier(sessionId: string) {
   if (
     !targetHubId ||
     !current ||
+    !current.loaded ||
     !current.hasMore ||
     current.loadingMore ||
     current.firstSeq === null

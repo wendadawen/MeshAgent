@@ -1,6 +1,7 @@
-// 行内代码审查批注暂存池：支持在多文件源码与 Diff 间收集多条批注，一键格式化汇总回流至当前会话输入框。
+// 行内代码审查批注暂存池：按 (hubId, sessionId) 分桶隔离收集多条批注，一键格式化汇总回流至当前会话输入框。
 
 import { useSyncExternalStore } from "react";
+import { useMesh } from "./store";
 import { insertToComposer } from "./ui";
 
 export interface ReviewAnnotation {
@@ -21,8 +22,17 @@ export interface LineSelection {
 const EMPTY_LIST: readonly ReviewAnnotation[] = [];
 
 let seq = 0;
-let bySession: Record<string, ReviewAnnotation[]> = {};
+let byBucket: Record<string, ReviewAnnotation[]> = {};
 const listeners = new Set<() => void>();
+
+function resolveHubId(hubId?: string | null): string {
+  const effective = hubId === undefined ? useMesh.getState().hubId : hubId;
+  return effective ?? "";
+}
+
+function bucketKey(sessionId: string, hubId?: string | null): string {
+  return `${resolveHubId(hubId)}\0${sessionId}`;
+}
 
 function emit() {
   for (const fn of listeners) fn();
@@ -54,8 +64,11 @@ export function formatReviewAnnotationsBatch(items: readonly ReviewAnnotation[])
   return `代码审查批注：\n${lines.join("\n")}`;
 }
 
-export function listReviewAnnotations(sessionId: string): readonly ReviewAnnotation[] {
-  return bySession[sessionId] ?? EMPTY_LIST;
+export function listReviewAnnotations(
+  sessionId: string,
+  hubId?: string | null,
+): readonly ReviewAnnotation[] {
+  return byBucket[bucketKey(sessionId, hubId)] ?? EMPTY_LIST;
 }
 
 export function addReviewAnnotation(input: {
@@ -64,6 +77,7 @@ export function addReviewAnnotation(input: {
   startLine: number;
   endLine: number;
   note: string;
+  hubId?: string | null;
 }): ReviewAnnotation | null {
   const cleanNote = input.note.trim();
   if (!cleanNote) return null;
@@ -78,49 +92,71 @@ export function addReviewAnnotation(input: {
     endLine: e,
     note: cleanNote,
   };
-  const prev = bySession[input.sessionId] ?? [];
-  bySession = { ...bySession, [input.sessionId]: [...prev, item] };
+  const key = bucketKey(input.sessionId, input.hubId);
+  const prev = byBucket[key] ?? [];
+  byBucket = { ...byBucket, [key]: [...prev, item] };
   emit();
   return item;
 }
 
-export function removeReviewAnnotation(sessionId: string, id: string) {
-  const prev = bySession[sessionId];
+export function removeReviewAnnotation(sessionId: string, id: string, hubId?: string | null) {
+  const key = bucketKey(sessionId, hubId);
+  const prev = byBucket[key];
   if (!prev) return;
   const next = prev.filter((item) => item.id !== id);
   if (next.length === prev.length) return;
   if (next.length === 0) {
-    const rest = { ...bySession };
-    delete rest[sessionId];
-    bySession = rest;
+    const rest = { ...byBucket };
+    delete rest[key];
+    byBucket = rest;
   } else {
-    bySession = { ...bySession, [sessionId]: next };
+    byBucket = { ...byBucket, [key]: next };
   }
   emit();
 }
 
-export function clearReviewAnnotations(sessionId: string) {
-  if (!bySession[sessionId]) return;
-  const rest = { ...bySession };
-  delete rest[sessionId];
-  bySession = rest;
+export function clearReviewAnnotations(sessionId: string, hubId?: string | null) {
+  const key = bucketKey(sessionId, hubId);
+  if (!byBucket[key]) return;
+  const rest = { ...byBucket };
+  delete rest[key];
+  byBucket = rest;
+  emit();
+}
+
+/** 切换或移除 Hub 时清理归属该 Hub 的全部暂存审查批注，避免跨 Hub 同 sessionId 污染。 */
+export function clearReviewAnnotationsForHub(hubId: string | null) {
+  const prefix = `${hubId ?? ""}\0`;
+  let changed = false;
+  const rest: Record<string, ReviewAnnotation[]> = {};
+  for (const [key, items] of Object.entries(byBucket)) {
+    if (key.startsWith(prefix)) {
+      changed = true;
+    } else {
+      rest[key] = items;
+    }
+  }
+  if (!changed) return;
+  byBucket = rest;
   emit();
 }
 
 /** 将暂存的全部批注格式化插入当前会话输入框并清空暂存池。 */
-export function flushReviewAnnotationsToComposer(sessionId: string): number {
-  const items = bySession[sessionId] ?? [];
+export function flushReviewAnnotationsToComposer(sessionId: string, hubId?: string | null): number {
+  const key = bucketKey(sessionId, hubId);
+  const items = byBucket[key] ?? [];
   if (items.length === 0) return 0;
   const text = formatReviewAnnotationsBatch(items);
   insertToComposer(sessionId, text);
-  clearReviewAnnotations(sessionId);
+  clearReviewAnnotations(sessionId, hubId);
   return items.length;
 }
 
 export function useReviewAnnotations(sessionId: string): readonly ReviewAnnotation[] {
+  const hubId = useMesh((s) => s.hubId);
   return useSyncExternalStore(
     subscribe,
-    () => listReviewAnnotations(sessionId),
+    () => listReviewAnnotations(sessionId, hubId),
     () => EMPTY_LIST,
   );
 }

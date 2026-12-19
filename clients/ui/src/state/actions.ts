@@ -415,24 +415,22 @@ export function sendQueuedNow(sessionId: string, item: QueuedMessage) {
   );
 }
 
-/** 撤回一条排队消息：优先返回服务端下发的完整消息（含原始图片附件），兼容旧版 `ok` 返回 `true`，失败或重复点击返回 `null`。 */
-export function cancelQueued(
-  sessionId: string,
-  queueId: string,
-): Promise<QueuedMessage | true | null> {
+/** 撤回一条排队消息：返回服务端下发的完整消息（含原始图片附件），失败或重复点击返回 `null`。 */
+export function cancelQueued(sessionId: string, queueId: string): Promise<QueuedMessage | null> {
   return withLock(inFlightQueueOps, `${currentHubEpoch()}:${sessionId}:${queueId}`, null, () =>
-    runEpoch<QueuedMessage | true | null>(async () => {
-      const reply = await invokeWithQuietWait(
-        {
-          type: "cancel_queued_message",
-          session_id: sessionId,
-          queue_id: queueId,
-        },
-        true,
+    runEpoch<QueuedMessage | null>(async () => {
+      const reply = expectReply(
+        await invokeWithQuietWait(
+          {
+            type: "cancel_queued_message",
+            session_id: sessionId,
+            queue_id: queueId,
+          },
+          true,
+        ),
+        "queued_message",
       );
-      if (reply.type === "queued_message") return reply.message;
-      if (reply.type === "ok") return true;
-      throw unexpected(reply);
+      return reply.message;
     }, null),
   );
 }
@@ -491,34 +489,25 @@ export function setModel(
   contextTier?: string | null,
 ) {
   return run(async (epoch) => {
-    const prev = useMesh.getState().sessions.find((x) => x.id === sessionId);
-    const reply = await invoke({
-      type: "set_session_model",
-      session_id: sessionId,
-      model,
-      effort,
-      fast,
-      thinking,
-      ...(contextTier !== undefined ? { context_tier: contextTier ?? "" } : {}),
-    });
-    if (reply.type !== "ok" && reply.type !== "session") throw unexpected(reply);
+    const reply = expectReply(
+      await invoke({
+        type: "set_session_model",
+        session_id: sessionId,
+        model,
+        effort,
+        fast,
+        thinking,
+        ...(contextTier !== undefined ? { context_tier: contextTier ?? "" } : {}),
+      }),
+      "session",
+    );
     if (!isHubEpoch(epoch)) return;
-    const nextTier =
-      contextTier !== undefined ? contextTier : prev?.model === model ? prev.context_tier : null;
-    const target = reply.type === "session" ? reply.provider : prev?.provider;
-    const pref =
-      reply.type === "session"
-        ? toModelPref(reply)
-        : toModelPref({ model, effort, fast, thinking, context_tier: nextTier ?? null });
-    if (target && pref) claimSyncSeq("modelPrefs", nextSyncSeq());
     const { type: _type, ...updated } = reply;
+    const pref = toModelPref(updated);
+    if (pref) claimSyncSeq("modelPrefs", nextSyncSeq());
     useMesh.setState((s) => ({
-      ...("id" in updated
-        ? {
-            sessions: upsertFreshSession(s.sessions, updated),
-          }
-        : {}),
-      ...(target && pref ? { modelPrefs: rememberModelPref(s.modelPrefs, target, pref) } : {}),
+      sessions: upsertFreshSession(s.sessions, updated),
+      ...(pref ? { modelPrefs: rememberModelPref(s.modelPrefs, updated.provider, pref) } : {}),
     }));
   });
 }

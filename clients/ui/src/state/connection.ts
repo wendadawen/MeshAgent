@@ -7,7 +7,7 @@ import { alertBatch } from "./alertBatch";
 import { clearCollabRefreshes, refreshCollabIfDirty } from "./collabRefresh";
 import { dispatchBack } from "./back";
 import type { CollabTurnEventsState } from "./collabModel";
-import { dropHubDrafts, switchHubDrafts } from "./drafts";
+import { dropHubDrafts, persistHubDraft, switchHubDrafts } from "./drafts";
 import { reportError } from "./errors";
 import { NARROW_MEDIA_QUERY } from "./format";
 import {
@@ -37,7 +37,9 @@ import {
 } from "./notifyToast";
 import { cancelHubCacheWrites, clearHubOfflineCache } from "./offlineCache";
 import { usePrefs } from "./prefs";
+import { clearQuestionDraftsForHub } from "./questionDrafts";
 import { clearReconnectGrace, transitionReconnectGrace } from "./reconnectGrace";
+import { clearReviewAnnotationsForHub } from "./reviewAnnotations";
 import * as rpc from "./rpc";
 import {
   clearSessionMergeState,
@@ -49,6 +51,7 @@ import {
   toast,
   useMesh,
 } from "./store";
+import { forgetTimelines } from "./timelineCache";
 import type { Timeline } from "./types";
 import { clearWebTargetSyncState } from "./ui";
 import { initUpdater, onUpdateEvent } from "./updater";
@@ -221,6 +224,19 @@ export function startConnection(b: ClientBridge): () => void {
   const offPrefs = bindNotifyPrefs(b);
   const offActiveSession = bindActiveSessionSync(b);
   const offNotifyToast = bindNotifyToastCleanup();
+  const offDraftSync = useMesh.subscribe((state, prev) => {
+    if (
+      !state.hubId ||
+      state.hubId !== prev.hubId ||
+      state.focusTick === prev.focusTick ||
+      state.drafts === prev.drafts
+    ) {
+      return;
+    }
+    for (const [sid, draft] of Object.entries(state.drafts)) {
+      if (prev.drafts[sid] !== draft) persistHubDraft(state.hubId, sid, draft.text);
+    }
+  });
   useMesh.setState({
     sessions: [],
     sessionLoadErrors: {},
@@ -232,6 +248,7 @@ export function startConnection(b: ClientBridge): () => void {
   void bootstrap(b, gen);
   void initUpdater(b);
   return () => {
+    offDraftSync();
     offNotifyToast();
     offActiveSession();
     offPrefs();
@@ -268,7 +285,7 @@ async function bootstrap(b: ClientBridge, gen: number) {
     }
     if (!rpc.isGeneration(gen)) return;
     useMesh.setState({ hubs });
-    const rawCold = await b.takePendingNotification?.().catch(() => null);
+    const rawCold = await b.takePendingNotification().catch(() => null);
     if (!rpc.isGeneration(gen)) return;
     resolvedNotify = true;
     if (
@@ -291,13 +308,16 @@ async function bootstrap(b: ClientBridge, gen: number) {
 /** 原子清空归属当前 Hub 的状态切片（切离主机时保留按 Hub 隔离的内存草稿）。 */
 function clearHubState(prevHubId: string | null, nextHubId: string | null, dropHubId?: string) {
   loadingBuffers.clear();
+  forgetTimelines();
   clearWebTargetSyncState();
   clearSessionMergeState();
   if (prevHubId) {
     alertBatch.leaveHub(prevHubId);
     cancelHubCacheWrites(prevHubId);
     dismissNotifyToastsForHub(prevHubId);
+    clearReviewAnnotationsForHub(prevHubId);
   }
+  if (dropHubId && dropHubId !== prevHubId) clearReviewAnnotationsForHub(dropHubId);
   useMesh.setState((s) => ({
     ...createEmptyHubState(),
     ...(dropHubId
@@ -437,7 +457,10 @@ export async function removeHub(hubId: string) {
   const gen = rpc.currentGeneration();
   notifyNav.clearNotificationTarget(hubId);
   dismissNotifyToastsForHub(hubId);
-  void clearHubOfflineCache(hubId);
+  clearQuestionDraftsForHub(hubId);
+  clearReviewAnnotationsForHub(hubId);
+  usePrefs.getState().clearHubPrefs(hubId);
+  const cacheCleared = clearHubOfflineCache(hubId);
   alertBatch.clearHub(hubId);
   rpc.bumpHubGen(hubId);
   const wasCurrent = useMesh.getState().hubId === hubId;
@@ -453,7 +476,7 @@ export async function removeHub(hubId: string) {
   } else {
     useMesh.setState((s) => ({ hubDrafts: dropHubDrafts(s.hubDrafts, hubId) }));
   }
-  await b.removeHub(hubId);
+  await Promise.all([cacheCleared, b.removeHub(hubId)]);
   if (!rpc.isGeneration(gen)) return;
   const hubs = await b.listHubs();
   if (!rpc.isGeneration(gen)) return;
@@ -467,6 +490,7 @@ function markLiveStateStaleForRecovery() {
   drainPendingBatch("discard");
   clearCollabRefreshes();
   loadingBuffers.clear();
+  forgetTimelines();
   useMesh.setState((s) => {
     const timelines = mapTimelines(s.timelines, (tl) => ({
       ...tl,
@@ -494,6 +518,7 @@ function invalidateLiveState(options: { resetSessions?: boolean; nextLastSeq?: n
   clearCollabRefreshes();
   if (options.resetSessions) clearHubFlights();
   loadingBuffers.clear();
+  forgetTimelines();
   if (options.resetSessions) clearSessionMergeState();
   useMesh.setState((s) => ({
     ...EMPTY_LIVE_STATE,
@@ -552,10 +577,11 @@ function onConnection(next: HubConnectionState) {
   }
 }
 
-/** 桥接广播溢出导致漏帧时，保留当前旧画面原地展示并触发全量对账与重拉，杜绝闪白与永久冻结。 */
+/** 桥接广播溢出导致漏帧时，清理当前 Hub 过期通知 Toast、原地保留旧画面并触发全量对账重拉。 */
 function onStreamLagged() {
   const hubId = useMesh.getState().hubId;
   if (!hubId) return;
+  dismissNotifyToastsForHub(hubId);
   announceAlerts(rpc.getBridge(), alertBatch.flushCatchup(hubId));
   markLiveStateStaleForRecovery();
   void refreshHub(true);

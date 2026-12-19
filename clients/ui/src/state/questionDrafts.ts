@@ -181,6 +181,27 @@ export function clearQuestionDraft(
   emit();
 }
 
+/** 移除 Hub 时清理归属该 Hub 的全部提问草稿。 */
+export function clearQuestionDraftsForHub(hubId: string | null): void {
+  if (!hubId) return;
+  ensureHydrated();
+  let changed = false;
+  for (const key of Array.from(memory.keys())) {
+    try {
+      const parsed: unknown = JSON.parse(key);
+      if (Array.isArray(parsed) && parsed[0] === hubId) {
+        memory.delete(key);
+        changed = true;
+      }
+    } catch {
+      // 忽略异常键
+    }
+  }
+  if (!changed) return;
+  persist();
+  emit();
+}
+
 /** 测试辅助：重置内存与持久化缓存。 */
 export function resetQuestionDraftsForTest(): void {
   memory.clear();

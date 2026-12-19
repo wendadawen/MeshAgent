@@ -1,4 +1,4 @@
-// 浏览器模拟桥：按 Hub 语义模拟四家 Agent 的对话、排队、审批、提问与工作区交互。
+// 浏览器模拟桥：按 Hub 语义模拟三家 Agent（Antigravity、Codex、Claude Code）的对话、排队、审批、提问与工作区交互。
 
 import type {
   CollabChild,
@@ -9,7 +9,13 @@ import type {
   Reply,
   Session,
 } from "../protocol";
-import type { BridgeEvent, ClientBridge, HubConnectionState, UpdateConfig } from "./interface";
+import {
+  registerHostResume,
+  type BridgeEvent,
+  type ClientBridge,
+  type HubConnectionState,
+  type UpdateConfig,
+} from "./interface";
 import {
   mockProcesses,
   DIRS,
@@ -128,13 +134,29 @@ export function createMockBridge(
     switch (command.type) {
       case "list_providers":
         return { type: "providers", providers: PROVIDERS };
-      case "list_sessions":
-        return { type: "sessions", sessions: sessions.map((s) => ({ ...s })) };
+      case "list_sessions": {
+        const query = command.query?.trim().toLowerCase() ?? "";
+        const filtered = sessions.filter((s) => {
+          if (!command.include_archived && s.archived) return false;
+          if (!query) return true;
+          return (
+            s.title.toLowerCase().includes(query) || (s.cwd?.toLowerCase().includes(query) ?? false)
+          );
+        });
+        return { type: "sessions", sessions: filtered.map((s) => ({ ...s })) };
+      }
       case "list_pending":
         return mockPending(runs, (id) => find(id)?.archived ?? true);
       case "get_collab_snapshot":
         if (need(command.parent_id).parent_id) throw mockError("invalid_input");
         return { type: "collab_snapshot", collab: ext?.listCollab?.(command.parent_id) ?? [] };
+      case "get_collab_turn_events":
+        need(command.child_id);
+        return {
+          type: "collab_turn_events",
+          events: history.filter((e) => e.session_id === command.child_id),
+          has_more: false,
+        };
       case "get_session_history":
         need(command.session_id);
         return {
@@ -160,7 +182,7 @@ export function createMockBridge(
         const now = Date.now();
         const s = makeSession({
           id: `s${now}`,
-          title: "",
+          title: command.title ?? "",
           provider: command.provider,
           model: command.model ?? defaultModel(command.provider),
           effort: command.effort,
@@ -268,12 +290,12 @@ export function createMockBridge(
         return { type: "ok" };
       }
       case "set_session_model": {
-        const cur = find(command.session_id);
-        const same = cur?.model === command.model;
+        const cur = need(command.session_id);
+        const same = cur.model === command.model;
         patch(command.session_id, {
           model: command.model,
           effort: command.effort,
-          fast: command.fast ?? cur?.fast ?? false,
+          fast: command.fast ?? cur.fast,
           thinking: command.thinking ?? (same ? cur.thinking : false),
           context_tier:
             command.context_tier !== undefined
@@ -282,7 +304,7 @@ export function createMockBridge(
                 ? cur.context_tier
                 : null,
         });
-        return { type: "ok" };
+        return { type: "session", ...cur };
       }
       case "set_session_permission":
         patch(command.session_id, { permission: command.permission });
@@ -372,8 +394,11 @@ export function createMockBridge(
           selection_error: current === HOME ? "主目录包含 Hub 数据目录" : undefined,
         };
       }
-      default:
-        return workspaceAnswer(command) ?? { type: "ok" };
+      default: {
+        const ws = workspaceAnswer(command);
+        if (ws) return ws;
+        throw mockError("unsupported", command.type);
+      }
     }
   }
 
@@ -408,11 +433,7 @@ export function createMockBridge(
     },
     subscribe: (listener) => (listeners.add(listener), () => listeners.delete(listener)),
     onBackRequest: () => () => undefined,
-    onHostResume: (handler) => {
-      const onVisible = () => document.visibilityState !== "hidden" && handler();
-      document.addEventListener("visibilitychange", onVisible);
-      return () => document.removeEventListener("visibilitychange", onVisible);
-    },
+    onHostResume: (handler) => registerHostResume(handler),
     localHubStatus: async () => hub.localHubStatus(),
     startLocalHub: async () => hub.startLocalHub(),
     notify: noop,

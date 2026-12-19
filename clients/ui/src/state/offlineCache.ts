@@ -5,10 +5,11 @@ import { cleanId } from "./format";
 import type { Entry, ImageAttachment, Part, Session, Timeline, TurnEntry } from "./types";
 
 export const CACHE_DB_NAME = "meshagent-offline-cache";
-export const CACHE_SCHEMA_VERSION = 1;
+export const CACHE_SCHEMA_VERSION = 2;
 
 const SHELL_STORE = "shells";
 const TIMELINE_STORE = "timelines";
+const TIMELINE_META_STORE = "timeline_meta";
 
 const MAX_SESSIONS_IN_SHELL = 200;
 const MAX_TIMELINES_PER_HUB = 16;
@@ -58,15 +59,16 @@ export interface OfflineCacheBackend {
 
 const timelineKey = (hubId: string, sessionId: string) => `${hubId}\0${sessionId}`;
 
+const noop = async () => undefined;
 const NOOP_BACKEND: OfflineCacheBackend = {
   readShell: async () => null,
-  writeShell: async () => undefined,
+  writeShell: noop,
   readTimeline: async () => null,
-  writeTimeline: async () => undefined,
+  writeTimeline: noop,
   listTimelineMeta: async () => [],
-  deleteTimeline: async () => undefined,
-  deleteHub: async () => undefined,
-  clearAll: async () => undefined,
+  deleteTimeline: noop,
+  deleteHub: noop,
+  clearAll: noop,
 };
 
 function requestToPromise<T>(req: IDBRequest<T>): Promise<T> {
@@ -79,8 +81,7 @@ function requestToPromise<T>(req: IDBRequest<T>): Promise<T> {
 function txDone(tx: IDBTransaction): Promise<void> {
   return new Promise((res, rej) => {
     tx.oncomplete = () => res();
-    tx.onerror = () => rej(tx.error ?? new Error("IndexedDB transaction failed"));
-    tx.onabort = () => rej(tx.error ?? new Error("IndexedDB transaction aborted"));
+    tx.onerror = tx.onabort = () => rej(tx.error ?? new Error("IndexedDB transaction failed"));
   });
 }
 
@@ -104,7 +105,9 @@ function openIndexedDb(factory: IDBFactory, name: string, version: number): Prom
       db.createObjectStore(SHELL_STORE, { keyPath: "hubId" });
       const tl = db.createObjectStore(TIMELINE_STORE, { keyPath: "key" });
       tl.createIndex("hubId", "hubId", { unique: false });
-      tl.createIndex("updatedAt", "updatedAt", { unique: false });
+      const meta = db.createObjectStore(TIMELINE_META_STORE, { keyPath: "key" });
+      meta.createIndex("hubId", "hubId", { unique: false });
+      meta.createIndex("updatedAt", "updatedAt", { unique: false });
     };
     req.onsuccess = () => res(req.result);
     req.onerror = () => rej(req.error ?? new Error("IndexedDB open failed"));
@@ -156,46 +159,55 @@ export function createIndexedDbBackend(
       );
       return (val as T | undefined) ?? null;
     });
-  const put = (store: string, val: unknown) =>
+  const rw = (stores: string[], run: (tx: IDBTransaction) => Promise<void> | void) =>
     withDb<void>(undefined, async (db) => {
-      const tx = db.transaction(store, "readwrite");
-      tx.objectStore(store).put(val);
+      const tx = db.transaction(stores, "readwrite");
+      await run(tx);
       await txDone(tx);
     });
 
   return {
     readShell: (hubId) => get<HubShellSnapshot>(SHELL_STORE, hubId),
-    writeShell: (snapshot) => put(SHELL_STORE, snapshot),
+    writeShell: (snapshot) =>
+      rw([SHELL_STORE], (tx) => void tx.objectStore(SHELL_STORE).put(snapshot)),
     readTimeline: (hubId, sid) => get<TimelineSnapshot>(TIMELINE_STORE, timelineKey(hubId, sid)),
-    writeTimeline: (snapshot) => put(TIMELINE_STORE, snapshot),
+    writeTimeline: (s) =>
+      rw([TIMELINE_STORE, TIMELINE_META_STORE], (tx) => {
+        tx.objectStore(TIMELINE_STORE).put(s);
+        tx.objectStore(TIMELINE_META_STORE).put({
+          key: s.key,
+          hubId: s.hubId,
+          sessionId: s.sessionId,
+          updatedAt: s.updatedAt,
+        });
+      }),
     listTimelineMeta: (hubId) =>
       withDb<TimelineSnapshotMeta[]>([], async (db) => {
-        const store = db.transaction(TIMELINE_STORE, "readonly").objectStore(TIMELINE_STORE);
+        const s = db.transaction(TIMELINE_META_STORE, "readonly").objectStore(TIMELINE_META_STORE);
         const rows = (await requestToPromise(
-          hubId ? store.index("hubId").getAll(hubId) : store.getAll(),
-        )) as TimelineSnapshot[];
-        return rows.map(({ key, hubId: h, sessionId, updatedAt }) => ({
-          key,
-          hubId: h,
-          sessionId,
-          updatedAt,
+          hubId ? s.index("hubId").getAll(hubId) : s.getAll(),
+        )) as TimelineSnapshotMeta[];
+        return rows.map((r) => ({
+          key: r.key,
+          hubId: r.hubId,
+          sessionId: r.sessionId,
+          updatedAt: r.updatedAt,
         }));
       }),
     deleteTimeline: (key) =>
-      withDb<void>(undefined, async (db) => {
-        const tx = db.transaction(TIMELINE_STORE, "readwrite");
+      rw([TIMELINE_STORE, TIMELINE_META_STORE], (tx) => {
         tx.objectStore(TIMELINE_STORE).delete(key);
-        await txDone(tx);
+        tx.objectStore(TIMELINE_META_STORE).delete(key);
       }),
     deleteHub: (hubId) =>
-      withDb<void>(undefined, async (db) => {
-        const tx = db.transaction([SHELL_STORE, TIMELINE_STORE], "readwrite");
+      rw([SHELL_STORE, TIMELINE_STORE, TIMELINE_META_STORE], async (tx) => {
         tx.objectStore(SHELL_STORE).delete(hubId);
-        const tlStore = tx.objectStore(TIMELINE_STORE);
-        for (const k of await requestToPromise(tlStore.index("hubId").getAllKeys(hubId))) {
-          tlStore.delete(k);
+        for (const name of [TIMELINE_STORE, TIMELINE_META_STORE]) {
+          const store = tx.objectStore(name);
+          for (const k of await requestToPromise(store.index("hubId").getAllKeys(hubId))) {
+            store.delete(k);
+          }
         }
-        await txDone(tx);
       }),
     clearAll: async () => {
       if (dbPromise) {
@@ -227,14 +239,9 @@ export function createMemoryOfflineCacheBackend(): OfflineCacheBackend & {
     writeTimeline: async (s) => void timelines.set(s.key, clone(s)),
     listTimelineMeta: async (hubId) =>
       Array.from(timelines.values()).flatMap((raw) => {
-        if (!raw || typeof raw !== "object") return [];
-        const r = raw as Partial<TimelineSnapshot>;
-        if (
-          typeof r.key !== "string" ||
-          typeof r.hubId !== "string" ||
-          (hubId && r.hubId !== hubId)
-        )
-          return [];
+        const r = raw && typeof raw === "object" ? (raw as Partial<TimelineSnapshot>) : null;
+        if (!r || typeof r.key !== "string" || typeof r.hubId !== "string") return [];
+        if (hubId && r.hubId !== hubId) return [];
         return [
           {
             key: r.key,
@@ -249,38 +256,51 @@ export function createMemoryOfflineCacheBackend(): OfflineCacheBackend & {
       shells.delete(h);
       for (const k of Array.from(timelines.keys())) if (k.startsWith(`${h}\0`)) timelines.delete(k);
     },
-    clearAll: async () => {
-      shells.clear();
-      timelines.clear();
-    },
+    clearAll: async () => (shells.clear(), timelines.clear()),
   };
 }
 
-let activeBackend: OfflineCacheBackend | null = null;
-const shellTimers = new Map<string, ReturnType<typeof setTimeout>>();
-const pendingShells = new Map<string, () => Promise<void>>();
-const timelineTimers = new Map<string, ReturnType<typeof setTimeout>>();
-const pendingTimelines = new Map<string, () => Promise<void>>();
-
-function backend(): OfflineCacheBackend {
-  if (!activeBackend) activeBackend = createIndexedDbBackend();
-  return activeBackend;
+interface DebouncedWrite {
+  hubId: string;
+  timer: ReturnType<typeof setTimeout>;
+  task: () => Promise<void>;
 }
+
+let activeBackend: OfflineCacheBackend | null = null;
+const pendingWrites = new Map<string, DebouncedWrite>();
+/** 按 Hub 维护写入代际号与在途写集合，阻断删除后异步写回复活已删 Hub。 */
+const hubWriteGen = new Map<string, number>();
+const inFlightWrites = new Map<string, Set<Promise<unknown>>>();
+
+const getHubGen = (hubId: string) => hubWriteGen.get(hubId) ?? 0;
+
+function trackHubWrite(hubId: string, run: (gen: number) => Promise<void>): Promise<void> {
+  const gen = getHubGen(hubId);
+  const bucket = inFlightWrites.get(hubId) ?? new Set<Promise<unknown>>();
+  inFlightWrites.set(hubId, bucket);
+  const task = run(gen).finally(() => {
+    bucket.delete(task);
+    if (bucket.size === 0) inFlightWrites.delete(hubId);
+  });
+  bucket.add(task);
+  return task;
+}
+
+const backend = (): OfflineCacheBackend => (activeBackend ??= createIndexedDbBackend());
 
 export function setOfflineCacheBackend(custom: OfflineCacheBackend | null) {
   cancelAllCacheWrites();
+  hubWriteGen.clear();
   activeBackend = custom;
 }
 
-function truncateText(text: string, limit = MAX_TEXT_CHARS): string {
-  return text.length > limit ? `${text.slice(0, limit)}…` : text;
-}
+const truncateText = (text: string, limit = MAX_TEXT_CHARS) =>
+  text.length > limit ? `${text.slice(0, limit)}…` : text;
 
-function compactImages(images: ImageAttachment[]): ImageAttachment[] {
-  return images.map((img) =>
-    img.data_base64.length > MAX_IMAGE_BASE64_CHARS ? { ...img, data_base64: "" } : img,
+const compactImages = (images: ImageAttachment[]) =>
+  images.filter(
+    (img) => img.data_base64.length > 0 && img.data_base64.length <= MAX_IMAGE_BASE64_CHARS,
   );
-}
 
 function compactPart(part: Part): Part {
   switch (part.kind) {
@@ -303,52 +323,61 @@ function compactPart(part: Part): Part {
 }
 
 function compactEntry(entry: Entry): Entry {
-  if (entry.kind === "user") {
+  if (entry.kind === "user")
     return { ...entry, text: truncateText(entry.text), images: compactImages(entry.images) };
-  }
-  if (entry.kind === "note") {
-    return { ...entry, text: truncateText(entry.text) };
-  }
-  if (entry.kind === "turn") {
-    const turn: TurnEntry = {
-      ...entry,
-      parts: entry.parts.map(compactPart),
-      retry: entry.retry
-        ? { text: truncateText(entry.retry.text), images: compactImages(entry.retry.images) }
-        : null,
-      streamSamples: [],
-    };
-    return turn;
-  }
-  return entry;
+  if (entry.kind === "note") return { ...entry, text: truncateText(entry.text) };
+  if (entry.kind !== "turn") return entry;
+  const turn: TurnEntry = {
+    ...entry,
+    parts: entry.parts.map(compactPart),
+    retry: entry.retry
+      ? { text: truncateText(entry.retry.text), images: compactImages(entry.retry.images) }
+      : null,
+    streamSamples: [],
+  };
+  return turn;
 }
 
 function sliceTimelineTail(entries: Entry[], open: number | null, maxCount: number) {
   if (entries.length <= maxCount) return { entries, open, trimmed: false };
   const drop = entries.length - maxCount;
-  const nextOpen = open !== null && open >= drop ? open - drop : null;
-  return { entries: entries.slice(drop), open: nextOpen, trimmed: true };
+  return {
+    entries: entries.slice(drop),
+    open: open !== null && open >= drop ? open - drop : null,
+    trimmed: true,
+  };
 }
 
-/** 精简时间线以便安全落盘：保留最近 N 条、剥离超大图片与冗长输出、标记 loaded=false 待连上后换真源。 */
+function firstSeqOf(entries: Entry[]): number | null {
+  for (const e of entries) {
+    const seq = Number(/^[a-z]+(\d+)$/.exec(e.key)?.[1] ?? 0);
+    if (Number.isSafeInteger(seq) && seq > 0) return seq;
+  }
+  return null;
+}
+
+/** 精简时间线以便安全落盘：保留最近 N 条、剔除超大图片与冗长输出、裁头时同步更新 firstSeq 并标记 loaded=false。 */
 export function compactTimelineForCache(timeline: Timeline): Timeline | null {
   const compacted = timeline.entries.map(compactEntry);
   let sliced = sliceTimelineTail(compacted, timeline.open, MAX_TIMELINE_ENTRIES);
+  const lastUser = timeline.lastUser
+    ? {
+        text: truncateText(timeline.lastUser.text),
+        images: compactImages(timeline.lastUser.images),
+      }
+    : null;
+  const contextHistory = timeline.contextHistory.slice(-40);
   const build = (): Timeline => ({
     ...timeline,
     entries: sliced.entries,
     open: sliced.open,
+    firstSeq: sliced.trimmed ? firstSeqOf(sliced.entries) : timeline.firstSeq,
     loaded: false,
     loadingMore: false,
     loadEarlierFailed: false,
     hasMore: timeline.hasMore || sliced.trimmed,
-    lastUser: timeline.lastUser
-      ? {
-          text: truncateText(timeline.lastUser.text),
-          images: compactImages(timeline.lastUser.images),
-        }
-      : null,
-    contextHistory: timeline.contextHistory.slice(-40),
+    lastUser,
+    contextHistory,
   });
   let candidate = build();
   // 超出单会话字节预算时从头部逐步裁减旧条目，绝不撑爆移动端存储配额。
@@ -360,7 +389,7 @@ export function compactTimelineForCache(timeline: Timeline): Timeline | null {
       return null;
     }
     if (size <= MAX_SERIALIZED_BYTES) return candidate;
-    const nextCount = Math.max(0, Math.floor(sliced.entries.length / 2));
+    const nextCount = Math.floor(sliced.entries.length / 2);
     if (nextCount === 0) return null;
     sliced = sliceTimelineTail(sliced.entries, sliced.open, nextCount);
     candidate = build();
@@ -369,13 +398,13 @@ export function compactTimelineForCache(timeline: Timeline): Timeline | null {
 }
 
 function isValidShellSnapshot(raw: unknown, hubId: string): raw is HubShellSnapshot {
-  if (!raw || typeof raw !== "object") return false;
-  const rec = raw as Partial<HubShellSnapshot>;
-  return (
-    rec.schemaVersion === CACHE_SCHEMA_VERSION &&
-    rec.hubId === hubId &&
-    Array.isArray(rec.sessions) &&
-    typeof rec.updatedAt === "number"
+  const r = raw && typeof raw === "object" ? (raw as Partial<HubShellSnapshot>) : null;
+  return Boolean(
+    r &&
+    r.schemaVersion === CACHE_SCHEMA_VERSION &&
+    r.hubId === hubId &&
+    Array.isArray(r.sessions) &&
+    typeof r.updatedAt === "number",
   );
 }
 
@@ -384,40 +413,39 @@ function isValidTimelineSnapshot(
   hubId: string,
   sessionId: string,
 ): raw is TimelineSnapshot {
-  if (!raw || typeof raw !== "object") return false;
-  const rec = raw as Partial<TimelineSnapshot>;
-  return (
-    rec.schemaVersion === CACHE_SCHEMA_VERSION &&
-    rec.hubId === hubId &&
-    rec.sessionId === sessionId &&
-    typeof rec.updatedAt === "number" &&
-    Boolean(rec.timeline && typeof rec.timeline === "object" && Array.isArray(rec.timeline.entries))
+  const r = raw && typeof raw === "object" ? (raw as Partial<TimelineSnapshot>) : null;
+  return Boolean(
+    r &&
+    r.schemaVersion === CACHE_SCHEMA_VERSION &&
+    r.hubId === hubId &&
+    r.sessionId === sessionId &&
+    typeof r.updatedAt === "number" &&
+    r.timeline &&
+    typeof r.timeline === "object" &&
+    Array.isArray(r.timeline.entries),
   );
 }
 
 async function evictOverflowTimelines(hubId: string) {
   const store = backend();
-  const hubMeta = (await store.listTimelineMeta(hubId)).sort((a, b) => b.updatedAt - a.updatedAt);
-  for (const stale of hubMeta.slice(MAX_TIMELINES_PER_HUB)) {
-    await store.deleteTimeline(stale.key);
-  }
-  const allMeta = (await store.listTimelineMeta()).sort((a, b) => b.updatedAt - a.updatedAt);
-  for (const stale of allMeta.slice(MAX_TOTAL_TIMELINES)) {
-    await store.deleteTimeline(stale.key);
-  }
+  const all = (await store.listTimelineMeta()).sort((a, b) => b.updatedAt - a.updatedAt);
+  const drop = new Set(
+    all
+      .filter((m) => m.hubId === hubId)
+      .slice(MAX_TIMELINES_PER_HUB)
+      .map((m) => m.key),
+  );
+  for (const stale of all.filter((m) => !drop.has(m.key)).slice(MAX_TOTAL_TIMELINES))
+    drop.add(stale.key);
+  for (const key of drop) await store.deleteTimeline(key);
 }
 
 export async function readShellCache(hubId: string | null): Promise<HubShellSnapshot | null> {
   const cleanHub = cleanId(hubId);
   if (!cleanHub) return null;
-  const store = backend();
-  const raw = await store.readShell(cleanHub);
+  const raw = await backend().readShell(cleanHub);
   if (raw === null) return null;
-  if (!isValidShellSnapshot(raw, cleanHub)) {
-    // 发现 schemaVersion 过期或结构损坏时自动清空重建，避免冷启卡死。
-    await store.clearAll();
-    return null;
-  }
+  if (!isValidShellSnapshot(raw, cleanHub)) return (await backend().clearAll(), null);
   return raw;
 }
 
@@ -428,13 +456,9 @@ export async function readTimelineCache(
   const cleanHub = cleanId(hubId);
   const cleanSid = cleanId(sessionId);
   if (!cleanHub || !cleanSid) return null;
-  const store = backend();
-  const raw = await store.readTimeline(cleanHub, cleanSid);
+  const raw = await backend().readTimeline(cleanHub, cleanSid);
   if (raw === null) return null;
-  if (!isValidTimelineSnapshot(raw, cleanHub, cleanSid)) {
-    await store.clearAll();
-    return null;
-  }
+  if (!isValidTimelineSnapshot(raw, cleanHub, cleanSid)) return (await backend().clearAll(), null);
   return {
     ...raw,
     timeline: { ...raw.timeline, loaded: false, loadingMore: false, loadEarlierFailed: false },
@@ -448,12 +472,15 @@ export async function writeShellCacheNow(
 ): Promise<void> {
   const cleanHub = cleanId(hubId);
   if (!cleanHub) return;
-  await backend().writeShell({
-    schemaVersion: CACHE_SCHEMA_VERSION,
-    hubId: cleanHub,
-    sessions: sessions.slice(0, MAX_SESSIONS_IN_SHELL),
-    lastActiveId: cleanId(lastActiveId) ?? null,
-    updatedAt: Date.now(),
+  await trackHubWrite(cleanHub, async (gen) => {
+    if (getHubGen(cleanHub) !== gen) return;
+    await backend().writeShell({
+      schemaVersion: CACHE_SCHEMA_VERSION,
+      hubId: cleanHub,
+      sessions: sessions.slice(0, MAX_SESSIONS_IN_SHELL),
+      lastActiveId: cleanId(lastActiveId) ?? null,
+      updatedAt: Date.now(),
+    });
   });
 }
 
@@ -467,50 +494,32 @@ export async function writeTimelineCacheNow(
   if (!cleanHub || !cleanSid || !timeline.loaded) return;
   const compact = compactTimelineForCache(timeline);
   if (!compact) return;
-  await backend().writeTimeline({
-    schemaVersion: CACHE_SCHEMA_VERSION,
-    key: timelineKey(cleanHub, cleanSid),
-    hubId: cleanHub,
-    sessionId: cleanSid,
-    timeline: compact,
-    updatedAt: Date.now(),
+  await trackHubWrite(cleanHub, async (gen) => {
+    if (getHubGen(cleanHub) !== gen) return;
+    await backend().writeTimeline({
+      schemaVersion: CACHE_SCHEMA_VERSION,
+      key: timelineKey(cleanHub, cleanSid),
+      hubId: cleanHub,
+      sessionId: cleanSid,
+      timeline: compact,
+      updatedAt: Date.now(),
+    });
+    if (getHubGen(cleanHub) !== gen) return;
+    await evictOverflowTimelines(cleanHub);
   });
-  await evictOverflowTimelines(cleanHub);
 }
 
-function clearTimerMap(timers: Map<string, ReturnType<typeof setTimeout>>, prefix?: string) {
-  for (const [key, timer] of Array.from(timers.entries())) {
-    if (!prefix || key === prefix || key.startsWith(`${prefix}\0`)) {
-      clearTimeout(timer);
-      timers.delete(key);
-    }
-  }
-}
-
-function clearPendingMap(map: Map<string, () => Promise<void>>, prefix?: string) {
-  for (const key of Array.from(map.keys())) {
-    if (!prefix || key === prefix || key.startsWith(`${prefix}\0`)) map.delete(key);
-  }
-}
-
-function scheduleDebounced(
-  timers: Map<string, ReturnType<typeof setTimeout>>,
-  pending: Map<string, () => Promise<void>>,
-  key: string,
-  delayMs: number,
-  task: () => Promise<void>,
-) {
-  const prev = timers.get(key);
-  if (prev) clearTimeout(prev);
-  pending.set(key, task);
-  timers.set(
-    key,
-    setTimeout(() => {
-      timers.delete(key);
-      pending.delete(key);
+function scheduleDebounced(key: string, hubId: string, delayMs: number, task: () => Promise<void>) {
+  const prev = pendingWrites.get(key);
+  if (prev) clearTimeout(prev.timer);
+  pendingWrites.set(key, {
+    hubId,
+    task,
+    timer: setTimeout(() => {
+      pendingWrites.delete(key);
       void task();
     }, delayMs),
-  );
+  });
 }
 
 /** 防抖写入会话列表壳缓存，避免高频实时事件阻塞主线程。 */
@@ -521,7 +530,7 @@ export function scheduleShellCacheWrite(
 ) {
   const cleanHub = cleanId(hubId);
   if (!cleanHub) return;
-  scheduleDebounced(shellTimers, pendingShells, cleanHub, SHELL_WRITE_DEBOUNCE_MS, () =>
+  scheduleDebounced(`shell:${cleanHub}`, cleanHub, SHELL_WRITE_DEBOUNCE_MS, () =>
     writeShellCacheNow(cleanHub, sessions, lastActiveId),
   );
 }
@@ -536,9 +545,8 @@ export function scheduleTimelineCacheWrite(
   const cleanSid = cleanId(sessionId);
   if (!cleanHub || !cleanSid || !timeline.loaded) return;
   scheduleDebounced(
-    timelineTimers,
-    pendingTimelines,
-    timelineKey(cleanHub, cleanSid),
+    `tl:${timelineKey(cleanHub, cleanSid)}`,
+    cleanHub,
     TIMELINE_WRITE_DEBOUNCE_MS,
     () => writeTimelineCacheNow(cleanHub, cleanSid, timeline),
   );
@@ -548,31 +556,34 @@ export function scheduleTimelineCacheWrite(
 export function cancelHubCacheWrites(hubId: string | null) {
   const cleanHub = cleanId(hubId);
   if (!cleanHub) return;
-  clearTimerMap(shellTimers, cleanHub);
-  clearPendingMap(pendingShells, cleanHub);
-  clearTimerMap(timelineTimers, cleanHub);
-  clearPendingMap(pendingTimelines, cleanHub);
+  for (const [key, item] of Array.from(pendingWrites.entries())) {
+    if (item.hubId === cleanHub) {
+      clearTimeout(item.timer);
+      pendingWrites.delete(key);
+    }
+  }
 }
 
 export function cancelAllCacheWrites() {
-  clearTimerMap(shellTimers);
-  clearPendingMap(pendingShells);
-  clearTimerMap(timelineTimers);
-  clearPendingMap(pendingTimelines);
+  for (const item of pendingWrites.values()) clearTimeout(item.timer);
+  pendingWrites.clear();
 }
 
 /** 立即刷空全部在途防抖写入（单测或退出前无需固定 sleep）。 */
 export async function flushOfflineCacheWrites(): Promise<void> {
-  const tasks = [...pendingShells.values(), ...pendingTimelines.values()];
+  const tasks = Array.from(pendingWrites.values(), (v) => v.task);
   cancelAllCacheWrites();
   await Promise.all(tasks.map((fn) => fn()));
 }
 
-/** 清理指定 Hub 的全部持久化离线缓存分桶。 */
+/** 清理指定 Hub 的全部持久化离线缓存分桶，先递增代际并等待在途写入收敛防删除竞态复活。 */
 export async function clearHubOfflineCache(hubId: string | null): Promise<void> {
   const cleanHub = cleanId(hubId);
   if (!cleanHub) return;
+  hubWriteGen.set(cleanHub, getHubGen(cleanHub) + 1);
   cancelHubCacheWrites(cleanHub);
+  const pending = inFlightWrites.get(cleanHub);
+  if (pending?.size) await Promise.allSettled(Array.from(pending));
   await backend().deleteHub(cleanHub);
 }
 

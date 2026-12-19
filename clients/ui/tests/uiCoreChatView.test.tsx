@@ -23,7 +23,7 @@ import { usePrefs } from "../src/state/prefs";
 import { loadingBuffers, restoreSessionList, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import type { TurnEntry } from "../src/state/types";
-import { draftOf } from "../src/state/ui";
+import { draftOf, setDraft } from "../src/state/ui";
 import { ChatView } from "../src/views/chat/ChatView";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
 import { Composer } from "../src/views/composer/Composer";
@@ -101,7 +101,7 @@ describe("对话与输入核心交互回归", () => {
     vi.restoreAllMocks();
   });
 
-  it("P0-1：撤回排队优先使用服务端 queued_message 完整图片，兼容旧 ok 过滤空 base64，mock 返回完整消息", async () => {
+  it("P0-1：撤回排队使用服务端 queued_message 完整图片并过滤空 base64，mock 返回完整消息", async () => {
     const s1 = sess("s1", "图片队列");
     const fullQueued: QueuedMessage = {
       id: "q1",
@@ -109,7 +109,12 @@ describe("对话与输入核心交互回归", () => {
       images: [FULL_IMG],
       queued_at: 10,
     };
-    let mode: "full" | "legacy" = "full";
+    const mixedQueued: QueuedMessage = {
+      id: "q2",
+      text: "过滤占位图",
+      images: [STRIPPED_IMG, FULL_IMG],
+      queued_at: 20,
+    };
     const { bridge, emit } = createTestBridge({
       listHubs: async () => [HUB_A],
       connect: async () => {
@@ -122,7 +127,10 @@ describe("对话与输入核心交互回归", () => {
       getHubState: async () => testConnectedState("hub-a", "Hub A"),
       invoke: async (_hubId, cmd: Command): Promise<Reply> => {
         if (cmd.type === "cancel_queued_message") {
-          return mode === "full" ? { type: "queued_message", message: fullQueued } : { type: "ok" };
+          return {
+            type: "queued_message",
+            message: cmd.queue_id === "q2" ? mixedQueued : fullQueued,
+          };
         }
         return defaultHubReply(cmd, { name: "Hub A", sessions: [s1], providers: PROVIDERS });
       },
@@ -139,17 +147,16 @@ describe("对话与输入核心交互回归", () => {
     await waitFor(() => expect(draftOf("s1")).toEqual({ text: "带图消息", images: [FULL_IMG] }));
     view.unmount();
 
-    // 2. 兼容旧服务端返回 ok：过滤掉空 data_base64 的占位图片，不污染输入框。
-    mode = "legacy";
+    // 2. 服务端返回含空 base64 占位图的 queued_message 时自动过滤空图，不污染输入框。
+    setDraft("s1", { text: "", images: [] });
     useMesh.setState({
-      drafts: {},
       queues: {
-        s1: [{ id: "q2", text: "旧协议文本", images: [STRIPPED_IMG, FULL_IMG], queued_at: 20 }],
+        s1: [mixedQueued],
       },
     });
     render(<Composer session={s1} />);
     fireEvent.click(screen.getByTitle("撤回并编辑"));
-    await waitFor(() => expect(draftOf("s1")).toEqual({ text: "旧协议文本", images: [FULL_IMG] }));
+    await waitFor(() => expect(draftOf("s1")).toEqual({ text: "过滤占位图", images: [FULL_IMG] }));
 
     // 3. mock 桥 cancel_queued_message 返回 queued_message（含完整原图）。
     const mockBridge = createMockBridge();

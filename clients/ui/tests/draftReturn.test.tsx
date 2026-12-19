@@ -205,7 +205,8 @@ describe("draftReturn 草稿往返保护", () => {
     openNewChat({ dir: "/a", noDir: false });
     const keyA = useMesh.getState().newChat!.key;
     setDraft(keyA, { text: "A 新建", images: [IMG_NEW_A] });
-    expect(JSON.stringify(window.localStorage)).not.toContain("A 草稿");
+    // 图片 base64 绝不写入 localStorage，仅文本按 Hub 分桶持久化。
+    expect(JSON.stringify(window.localStorage)).not.toContain(IMG_A.data_base64);
 
     await connectHub("hub-b");
     await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
@@ -239,6 +240,7 @@ describe("draftReturn 草稿往返保护", () => {
     await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
     await removeHub("hub-a");
     await waitFor(() => expect(useMesh.getState().hubId).toBe("hub-b"));
+    expect(JSON.stringify(window.localStorage)).not.toContain("A 草稿");
     expect(draftOf("same-id")).toEqual({ text: "B 新留存", images: [IMG_B] });
 
     await pairHub("hub-a");
@@ -310,7 +312,10 @@ describe("draftReturn 草稿往返保护", () => {
     fireEvent.click(screen.getByTitle("撤回并编辑"));
     await connectHub("hub-b");
     await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
-    cancelD.resolve({ type: "ok" });
+    cancelD.resolve({
+      type: "queued_message",
+      message: { id: "q1", text: "撤回内容", images: [IMG_NEW_A], queued_at: 1 },
+    });
     await Promise.resolve();
     await Promise.resolve();
     expect(draftOf("same-id")).toEqual({ text: "相同文案", images: [] });
@@ -364,7 +369,11 @@ describe("draftReturn 草稿往返保护", () => {
     fireEvent.click(screen.getByTitle("撤回并编辑"));
     await removeHub("hub-a");
     await waitFor(() => expect(useMesh.getState().hubId).toBe("hub-b"));
-    cancelD.resolve({ type: "ok" });
+    expect(JSON.stringify(window.localStorage)).not.toContain("A 草稿");
+    cancelD.resolve({
+      type: "queued_message",
+      message: { id: "q1", text: "撤回内容", images: [IMG_NEW_A], queued_at: 1 },
+    });
     await Promise.resolve();
     await Promise.resolve();
     await pairHub("hub-a");

@@ -1,8 +1,8 @@
 // Android 原生桥接保活追踪器（防 Activity 重建僵尸前台服务）与切网/前台恢复事件监听单测。
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createAndroidKeepAliveTracker, registerHostResume } from "../src/bridge/androidNative";
-import type { HubConnectionState } from "../src/bridge/interface";
+import { createAndroidKeepAliveTracker } from "../src/bridge/androidNative";
+import { registerHostResume, type HubConnectionState } from "../src/bridge/interface";
 
 interface MockAndroidHost {
   requestCameraPermission: ReturnType<typeof vi.fn>;
@@ -54,11 +54,7 @@ describe("androidNative 保活防僵尸停服与切网唤醒", () => {
 
     const tracker = createAndroidKeepAliveTracker();
     // 重建后 connectedHubs 为空且 lastNotice 为 null，显式 disconnected 不可短路抑制。
-    tracker.onEvent({
-      kind: "state_changed",
-      hubId: "hub-zombie",
-      connection: { state: "disconnected", reason: null },
-    });
+    tracker.onState("hub-zombie", { state: "disconnected", reason: null });
     expect(stopKeepAlive).toHaveBeenCalledTimes(1);
 
     // 显式 removeHub 也不因 connectedHubs.delete 返回 false 而短路。

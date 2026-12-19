@@ -1,4 +1,4 @@
-// 浏览器模拟桥的初始数据：四家厂商、示例会话与历史事件。
+// 浏览器模拟桥的初始数据：三家真实 CLI（Antigravity、Codex、Claude Code）、示例会话与历史事件。
 
 import type {
   Reply,

@@ -465,19 +465,18 @@ describe("ChatView & Sidebar core interactions", () => {
     expect(part?.kind === "approval" ? part.by : null).toBe("human");
 
     // 4. 排队消息点击「撤回并编辑」后，服务端撤回成功且文本与图片完整回填至输入框
-    const cancelSpy = vi.spyOn(actionsMod, "cancelQueued").mockResolvedValue(true);
+    const queuedItem = {
+      id: "q1",
+      text: "待修改的排队消息",
+      images: [{ name: "a.png", mime_type: "image/png", data_base64: "AA==" }],
+      queued_at: 100,
+    };
+    const cancelSpy = vi.spyOn(actionsMod, "cancelQueued").mockResolvedValue(queuedItem);
     useMesh.setState({
       activeId: idleAlive.id,
       sessions: [idleAlive],
       queues: {
-        [idleAlive.id]: [
-          {
-            id: "q1",
-            text: "待修改的排队消息",
-            images: [{ name: "a.png", mime_type: "image/png", data_base64: "AA==" }],
-            queued_at: 100,
-          },
-        ],
+        [idleAlive.id]: [queuedItem],
       },
       drafts: { [idleAlive.id]: { text: "原有草稿", images: [] } },
       connection: testConnectedState("hub-1", "Hub"),

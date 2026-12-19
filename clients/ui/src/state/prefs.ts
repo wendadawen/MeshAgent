@@ -39,9 +39,12 @@ interface Prefs {
   last: LastChoice;
   /** 按 Hub 隔离的「上次新建会话选择」，防止多台电脑间目录与账号串台。 */
   lastByHub: Record<string, LastChoice>;
-  set: (patch: Partial<Omit<Prefs, "set" | "setNotify" | "setLastForHub">>) => void;
+  set: (
+    patch: Partial<Omit<Prefs, "set" | "setNotify" | "setLastForHub" | "clearHubPrefs">>,
+  ) => void;
   setNotify: (patch: Partial<NotifyPrefs>) => void;
   setLastForHub: (hubId: string | null, next: LastChoice) => void;
+  clearHubPrefs: (hubId: string) => void;
 }
 
 export const SIZE = {
@@ -152,6 +155,18 @@ export const usePrefs = create<Prefs>()(
           last: next,
           lastByHub: hubId ? { ...s.lastByHub, [hubId]: next } : s.lastByHub,
         })),
+      clearHubPrefs: (hubId) =>
+        set((s) => {
+          const hasLast = hubId in s.lastByHub;
+          const matchHub = s.lastHubId === hubId;
+          if (!hasLast && !matchHub) return s;
+          const nextLastByHub = hasLast ? { ...s.lastByHub } : s.lastByHub;
+          if (hasLast) delete nextLastByHub[hubId];
+          return {
+            ...(hasLast ? { lastByHub: nextLastByHub } : {}),
+            ...(matchHub ? { lastHubId: null } : {}),
+          };
+        }),
     }),
     {
       name: "meshagent.v4.prefs",

@@ -118,8 +118,9 @@ describe("client 队列、归档、草稿与更新边界回归", () => {
     const c1 = cancelQueued("s1", "q1");
     expect(await cancelQueued("s1", "q1")).toBeNull();
     expect(cancelN).toBe(1);
-    cancelD.resolve({ type: "ok" });
-    expect(await c1).toBe(true);
+    const queuedMsg = { id: "q1", text: "待发", images: [], queued_at: 1 };
+    cancelD.resolve({ type: "queued_message", message: queuedMsg });
+    expect(await c1).toEqual(queuedMsg);
 
     useMesh.setState({ queues: { s1: [{ id: "q1", text: "待发", images: [], queued_at: 1 }] } });
     ingest([env(5, "s1", { type: "session_updated", session: { ...s1, archived: true } })]);

@@ -124,6 +124,7 @@ export function pruneTimelines(timelines: Timelines, activeId: string | null): T
 }
 
 export function resumeTimeline(id: string, tl: Timeline): Timeline {
+  if (!tl.loaded) return tl;
   const entry = recent.get(id);
   if (!entry) return tl;
   // 超限后拒绝在有缺口的时间线上继续推进游标，保留原快照直至首页重载完成。
@@ -166,6 +167,7 @@ export function applyTimelineBatch(
   events: EventEnvelope[],
   visible: boolean,
 ): Timeline {
+  if (!tl.loaded) return tl;
   const entry = usage(id);
   if (visible) {
     const base = resumeTimeline(id, tl);

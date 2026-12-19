@@ -1,4 +1,4 @@
-// 仅存本 Link 内存的按 Hub 草稿暂存与新建草稿保护（不落盘、不上传、不跨 Hub 混用）。
+// 按 Hub 隔离的草稿暂存与新建草稿保护（纯文字防抖落盘至 localStorage，不上传、不跨 Hub 混用）。
 
 import type { AgentModelSelection } from "./modelPrefs";
 import type { Draft, PermissionMode } from "./types";
@@ -117,6 +117,7 @@ export function stashCurrentNewChat(
   if (!s.newChat) return {};
   const { key } = s.newChat;
   if (!s.hubId || !hasDraft(s.drafts[key])) {
+    if (s.hubId) persistHubDraft(s.hubId, key, "");
     if (!(key in s.drafts)) return {};
     const { [key]: _empty, ...drafts } = s.drafts;
     return { drafts };
@@ -124,6 +125,7 @@ export function stashCurrentNewChat(
   const prev = s.hubDrafts[s.hubId];
   let drafts = s.drafts;
   if (prev?.newChat && prev.newChat.key !== key && prev.newChat.key in drafts) {
+    persistHubDraft(s.hubId, prev.newChat.key, "");
     const { [prev.newChat.key]: _stale, ...rest } = drafts;
     drafts = rest;
   }
@@ -155,6 +157,9 @@ export function prepareNewChatState(
   }
   const prev = stashCurrentNewChat(s);
   const key = makeKey();
+  if (options.initialDraft && s.hubId) {
+    persistHubDraft(s.hubId, key, options.initialDraft);
+  }
   const drafts = options.initialDraft
     ? { ...(prev.drafts ?? s.drafts), [key]: { text: options.initialDraft, images: [] } }
     : prev.drafts;
@@ -233,6 +238,7 @@ export function clearSentDraft(
 ): DraftPatch {
   return patchTargetHub(s, targetHubId, (drafts, isCurrent) => {
     if (drafts[sessionId] !== expected) return null;
+    persistHubDraft(targetHubId, sessionId, "");
     if (isCurrent) return { drafts: { ...drafts, [sessionId]: { text: "", images: [] } } };
     const { [sessionId]: _done, ...rest } = drafts;
     return { drafts: rest };
@@ -270,17 +276,22 @@ export function commitCreatedNewChatDraft(
     if (keepUnsentDraft && !hasKey) return null;
     const next = { ...drafts };
     delete next[key];
+    persistHubDraft(targetHubId, key, "");
     if (keepUnsentDraft) {
       const unsent = wasCleared
         ? mergeDrafts(sentDraft, latest)
         : hasDraft(latest)
           ? latest
           : sentDraft;
-      next[sessionId] = mergeDrafts(unsent, next[sessionId]);
+      const merged = mergeDrafts(unsent, next[sessionId]);
+      next[sessionId] = merged;
+      persistHubDraft(targetHubId, sessionId, merged.text);
     } else if (latest && latest !== sentDraft) {
       const remaining = wasCleared ? latest : stripSentDraftPrefix(latest, sentDraft);
       if (hasDraft(remaining)) {
-        next[sessionId] = mergeDrafts(remaining, next[sessionId]);
+        const merged = mergeDrafts(remaining, next[sessionId]);
+        next[sessionId] = merged;
+        persistHubDraft(targetHubId, sessionId, merged.text);
       }
     }
     return { drafts: next, clearKey: key };
@@ -296,7 +307,9 @@ export function restoreFailedNewChatDraft(
 ): DraftPatch {
   const key = savedNewChat.key;
   if (s.hubId === targetHubId) {
-    const drafts = { ...s.drafts, [key]: mergeDrafts(draft, s.drafts[key]) };
+    const merged = mergeDrafts(draft, s.drafts[key]);
+    persistHubDraft(targetHubId, key, merged.text);
+    const drafts = { ...s.drafts, [key]: merged };
     if (s.newChat?.key === key || !targetHubId) return { drafts };
     const prev = s.hubDrafts[targetHubId];
     if (prev?.newChat && hasDraft(drafts[prev.newChat.key])) return { drafts };
@@ -310,7 +323,9 @@ export function restoreFailedNewChatDraft(
   }
   if (!targetHubId || !s.hubs.some((h) => h.hubId === targetHubId)) return {};
   const cache = s.hubDrafts[targetHubId];
-  const drafts = { ...(cache?.drafts ?? {}), [key]: mergeDrafts(draft, cache?.drafts[key]) };
+  const merged = mergeDrafts(draft, cache?.drafts[key]);
+  persistHubDraft(targetHubId, key, merged.text);
+  const drafts = { ...(cache?.drafts ?? {}), [key]: merged };
   const newChat =
     cache?.newChat && hasDraft(drafts[cache.newChat.key]) ? cache.newChat : savedNewChat;
   return { hubDrafts: setHubCache(s.hubDrafts, targetHubId, { drafts, newChat }) };
@@ -324,14 +339,17 @@ export function prependHubDraft(
   draft: Draft,
   maxImages?: number,
 ): DraftPatch {
-  return patchTargetHub(s, targetHubId, (drafts) => ({
-    drafts: { ...drafts, [sessionId]: mergeDrafts(draft, drafts[sessionId], maxImages) },
-  }));
+  return patchTargetHub(s, targetHubId, (drafts) => {
+    const merged = mergeDrafts(draft, drafts[sessionId], maxImages);
+    persistHubDraft(targetHubId, sessionId, merged.text);
+    return { drafts: { ...drafts, [sessionId]: merged } };
+  });
 }
 
 // ── 按 Hub 分桶的草稿文本持久化（仅存文字、有容量/条目上限与异常兜底，防刷新丢失与跨 Hub 串草稿）──
 
 const DRAFTS_STORAGE_KEY = "meshagent:drafts:v1";
+const PERSIST_DEBOUNCE_MS = 150;
 const MAX_PERSISTED_HUBS = 10;
 const MAX_PERSISTED_SESSIONS_PER_HUB = 30;
 const MAX_PERSISTED_TEXT_CHARS = 64_000;
@@ -344,11 +362,24 @@ interface PersistedDraftEntry {
 
 type PersistedHubBuckets = Record<string, Record<string, PersistedDraftEntry>>;
 
-function readPersistedBuckets(): PersistedHubBuckets {
-  if (typeof window === "undefined") return {};
+let cachedBuckets: PersistedHubBuckets | null = null;
+let lastRawStorage: string | null = null;
+let lastFlushAt = 0;
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let unloadBound = false;
+
+function safeGetStorage(): string | null {
+  if (typeof window === "undefined") return null;
   try {
-    const raw = window.localStorage.getItem(DRAFTS_STORAGE_KEY);
-    if (!raw) return {};
+    return window.localStorage.getItem(DRAFTS_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function parsePersistedBuckets(raw: string | null): PersistedHubBuckets {
+  if (!raw) return {};
+  try {
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") return {};
     const out: PersistedHubBuckets = {};
@@ -371,6 +402,19 @@ function readPersistedBuckets(): PersistedHubBuckets {
   } catch {
     return {};
   }
+}
+
+function getPersistedBuckets(): PersistedHubBuckets {
+  const raw = safeGetStorage();
+  // 若外部（如测试清理）改写了 localStorage，重新水合镜像避免读到陈旧数据。
+  if (cachedBuckets !== null && raw === lastRawStorage) return cachedBuckets;
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  cachedBuckets = parsePersistedBuckets(raw);
+  lastRawStorage = raw;
+  return cachedBuckets;
 }
 
 function pruneBuckets(buckets: PersistedHubBuckets): PersistedHubBuckets {
@@ -420,26 +464,70 @@ function writePersistedBuckets(buckets: PersistedHubBuckets): void {
   if (typeof window === "undefined") return;
   try {
     const pruned = pruneBuckets(buckets);
+    cachedBuckets = pruned;
+    lastFlushAt = Date.now();
     if (Object.keys(pruned).length === 0) {
       window.localStorage.removeItem(DRAFTS_STORAGE_KEY);
+      lastRawStorage = null;
       return;
     }
-    window.localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(pruned));
+    const serialized = JSON.stringify(pruned);
+    window.localStorage.setItem(DRAFTS_STORAGE_KEY, serialized);
+    lastRawStorage = serialized;
   } catch {
     // 浏览器配额超限或隐私模式禁写时静默降级为纯内存态。
   }
 }
 
-/** 按 Hub 持久化单条会话文字草稿；空文本会自动清理对应条目。 */
+/** 立即刷空防抖合并队列，将最新内存镜像写入 localStorage。 */
+export function flushPersistedDrafts(): void {
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  if (!cachedBuckets) return;
+  if (safeGetStorage() !== lastRawStorage) {
+    cachedBuckets = null;
+    lastRawStorage = safeGetStorage();
+    return;
+  }
+  writePersistedBuckets(cachedBuckets);
+}
+
+function schedulePersistFlush(): void {
+  if (typeof window === "undefined") return;
+  if (!unloadBound) {
+    unloadBound = true;
+    const onUnload = () => flushPersistedDrafts();
+    window.addEventListener("pagehide", onUnload);
+    window.addEventListener("beforeunload", onUnload);
+  }
+  const now = Date.now();
+  // 首写或超过节流间隔时立即前缘落盘，窗口内连写合并为单次尾缘整包序列化。
+  if (
+    persistTimer === null &&
+    (lastRawStorage === null || now - lastFlushAt >= PERSIST_DEBOUNCE_MS)
+  ) {
+    if (cachedBuckets) writePersistedBuckets(cachedBuckets);
+    return;
+  }
+  if (persistTimer !== null) clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    flushPersistedDrafts();
+  }, PERSIST_DEBOUNCE_MS);
+}
+
+/** 按 Hub 持久化单条会话文字草稿（内存镜像立即可读，防抖合并整包落盘）；空文本清理对应条目。 */
 export function persistHubDraft(hubId: string | null, sessionId: string, text: string): void {
   if (!hubId || !sessionId) return;
-  const buckets = readPersistedBuckets();
+  const buckets = getPersistedBuckets();
   if (!text) {
     const bucket = buckets[hubId];
     if (!bucket || !(sessionId in bucket)) return;
     delete bucket[sessionId];
     if (Object.keys(bucket).length === 0) delete buckets[hubId];
-    writePersistedBuckets(buckets);
+    schedulePersistFlush();
     return;
   }
   const bucket = buckets[hubId] ?? {};
@@ -448,19 +536,23 @@ export function persistHubDraft(hubId: string | null, sessionId: string, text: s
     updatedAt: Date.now(),
   };
   buckets[hubId] = bucket;
-  writePersistedBuckets(buckets);
+  schedulePersistFlush();
 }
 
 /** 读取指定 Hub + 会话的已持久化文字草稿（缺失或异常返回空串）。 */
 export function loadPersistedHubDraft(hubId: string | null, sessionId: string): string {
   if (!hubId || !sessionId) return "";
-  return readPersistedBuckets()[hubId]?.[sessionId]?.text ?? "";
+  return getPersistedBuckets()[hubId]?.[sessionId]?.text ?? "";
 }
 
-/** 清理指定 Hub 的全部持久化草稿分桶。 */
+/** 清理指定 Hub 的全部持久化草稿分桶并立即同步落盘，防删除后刷新复活。 */
 export function clearPersistedDraftsForHub(hubId: string): void {
   if (!hubId) return;
-  const buckets = readPersistedBuckets();
+  const buckets = getPersistedBuckets();
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
   if (!(hubId in buckets)) return;
   delete buckets[hubId];
   writePersistedBuckets(buckets);

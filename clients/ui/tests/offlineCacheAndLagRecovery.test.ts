@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HubEntry } from "../src/bridge/interface";
 import { makeSession } from "../src/bridge/mockData";
 import type { Command, EventEnvelope, Reply, Session } from "../src/protocol";
-import { ensureLoaded, selectSession } from "../src/state/actions";
+import { ensureLoaded, loadEarlier, selectSession } from "../src/state/actions";
 import { connectHub, removeHub, startConnection } from "../src/state/connection";
 import { hydrateHubOffline } from "../src/state/hubSync";
 import { announceAlerts } from "../src/state/notify";
@@ -32,6 +32,7 @@ import {
 } from "../src/state/offlineCache";
 import { currentHubEpoch } from "../src/state/rpc";
 import { createEmptyHubState, loadingBuffers, useMesh } from "../src/state/store";
+import { applyTimelineBatch, forgetTimelines, resumeTimeline } from "../src/state/timelineCache";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
 import { createTestBridge, testConnectedState, testHub, testHubSettings } from "./fixtures/bridge";
 
@@ -175,7 +176,7 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
     expect(shell?.sessions.map((x) => x.id)).toEqual(["s1"]);
     expect(shell?.lastActiveId).toBe("s1");
 
-    // 3. 大图与超长文本精简截断，读取后强制 loaded=false
+    // 3. 超大图直接剔除（不留空 src 破图）且保留小图，超长文本截断，读取后强制 loaded=false
     const hugeBase64 = "A".repeat(OFFLINE_CACHE_LIMITS.MAX_IMAGE_BASE64_CHARS + 500);
     const hugeText = "X".repeat(OFFLINE_CACHE_LIMITS.MAX_TEXT_CHARS + 500);
     const tl = {
@@ -184,7 +185,10 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
           env(1, "s1", {
             type: "user_message",
             text: hugeText,
-            images: [{ name: "shot.png", mime_type: "image/png", data_base64: hugeBase64 }],
+            images: [
+              { name: "shot.png", mime_type: "image/png", data_base64: hugeBase64 },
+              { name: "small.png", mime_type: "image/png", data_base64: "QUFB" },
+            ],
           }),
         ],
         EMPTY_TIMELINE,
@@ -197,9 +201,22 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
     expect(userEntry?.kind).toBe("user");
     if (userEntry?.kind === "user") {
       expect(userEntry.text.length).toBeLessThan(hugeText.length);
-      expect(userEntry.images[0]?.data_base64).toBe("");
-      expect(userEntry.images[0]?.name).toBe("shot.png");
+      expect(userEntry.images).toHaveLength(1);
+      expect(userEntry.images[0]?.name).toBe("small.png");
+      expect(userEntry.images[0]?.data_base64).toBe("QUFB");
     }
+
+    // 3b. 裁掉头部旧条目时同步更新 firstSeq，避免上拉翻页错位断层
+    const manyEvents = Array.from(
+      { length: OFFLINE_CACHE_LIMITS.MAX_TIMELINE_ENTRIES + 10 },
+      (_, i) => env(i + 1, "s-trim", { type: "user_message", text: `msg-${i + 1}`, images: [] }),
+    );
+    const trimmed = compactTimelineForCache({
+      ...foldEvents(manyEvents, EMPTY_TIMELINE),
+      loaded: true,
+    });
+    expect(trimmed?.hasMore).toBe(true);
+    expect(trimmed?.firstSeq).toBe(11);
 
     // 4. 有界 LRU 淘汰：超出 MAX_TIMELINES_PER_HUB 自动删最旧会话
     let clock = 1000;
@@ -465,5 +482,114 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
     ]);
     expect(notifySpy).toHaveBeenCalledTimes(1);
     expect(useMesh.getState().toasts).toHaveLength(0);
+  });
+
+  it("loaded=false 禁止合并/翻页，onStreamLagged/turn_finished 撤回 Toast，删 Hub 阻止在途写复活", async () => {
+    forgetTimelines();
+    const unloaded = {
+      ...foldEvents(
+        [env(5, "s-u", { type: "user_message", text: "离线占位", images: [] })],
+        EMPTY_TIMELINE,
+      ),
+      loaded: false,
+      hasMore: true,
+    };
+    const ev6 = env(6, "s-u", { type: "user_message", text: "跳号新消息", images: [] });
+    expect(applyTimelineBatch("s-u", unloaded, [ev6], true)).toBe(unloaded);
+    expect(applyTimelineBatch("s-u", unloaded, [ev6], false)).toBe(unloaded);
+    expect(resumeTimeline("s-u", unloaded)).toBe(unloaded);
+
+    const historySpy = vi.fn();
+    const s1 = sess("s1", "主会话");
+    const s2 = sess("s2", "后台会话");
+    const h = makeHarness({
+      hubs: [HUB_A],
+      sessionsByHub: { "hub-a": [s1, s2] },
+      onInvoke: (_hubId, cmd) => {
+        if (cmd.type === "get_session_history") historySpy();
+        return undefined;
+      },
+    });
+    stopConn = startConnection(h.bridge);
+    await waitFor(() => expect(useMesh.getState().sessions).toHaveLength(2));
+    useMesh.setState({ activeId: "s1", timelines: { s1: unloaded } });
+    await loadEarlier("s1");
+    expect(historySpy).not.toHaveBeenCalled();
+
+    // turn_finished(interrupted) 自动撤回挂起审批 Toast
+    h.emit({
+      kind: "envelope_batch",
+      hubId: "hub-a",
+      envelopes: [
+        env(30, "s2", {
+          type: "approval_requested",
+          request: {
+            id: "ap-turn",
+            session_id: "s2",
+            tool_name: "shell",
+            summary: "rm",
+            detail: null,
+            created_at: 30,
+          },
+        }),
+      ],
+    });
+    expect(activeNotifyToastKeys()).toHaveLength(1);
+    h.emit({
+      kind: "envelope_batch",
+      hubId: "hub-a",
+      envelopes: [
+        env(31, "s2", {
+          type: "turn_finished",
+          turn_id: "t-1",
+          ok: false,
+          interrupted: true,
+          error: null,
+          duration_ms: 10,
+          wait_ms: 0,
+          model: null,
+          provider: "claude",
+          usage: null,
+        }),
+      ],
+    });
+    expect(activeNotifyToastKeys()).toHaveLength(0);
+
+    // onStreamLagged 自动清理当前 Hub 的过期通知 Toast
+    h.emit({
+      kind: "envelope_batch",
+      hubId: "hub-a",
+      envelopes: [
+        env(32, "s2", {
+          type: "approval_requested",
+          request: {
+            id: "ap-lag",
+            session_id: "s2",
+            tool_name: "shell",
+            summary: "ls",
+            detail: null,
+            created_at: 32,
+          },
+        }),
+      ],
+    });
+    expect(activeNotifyToastKeys()).toHaveLength(1);
+    h.emit({ kind: "stream_lagged" });
+    expect(activeNotifyToastKeys()).toHaveLength(0);
+
+    // IndexedDB 在途异步写入遇 clearHubOfflineCache 绝不复活已删 Hub
+    const writeGate = deferred<void>();
+    const slowBackend = createMemoryOfflineCacheBackend();
+    const origWriteShell = slowBackend.writeShell;
+    slowBackend.writeShell = async (snap) => {
+      await writeGate.promise;
+      await origWriteShell(snap);
+    };
+    setOfflineCacheBackend(slowBackend);
+    const inFlight = writeShellCacheNow("hub-race", [s1], "s1");
+    const clearing = clearHubOfflineCache("hub-race");
+    writeGate.resolve();
+    await Promise.all([inFlight, clearing]);
+    expect(await readShellCache("hub-race")).toBeNull();
   });
 });

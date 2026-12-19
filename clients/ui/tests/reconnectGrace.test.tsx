@@ -2,8 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { registerHostResume } from "../src/bridge/androidNative";
-import type { HubConnectionState } from "../src/bridge/interface";
+import { registerHostResume, type HubConnectionState } from "../src/bridge/interface";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import type { Command, Reply } from "../src/protocol";
 import { send } from "../src/state/actions";

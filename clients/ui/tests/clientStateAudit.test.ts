@@ -152,7 +152,6 @@ describe("client 状态与桥接终审回归", () => {
       hubName: "Hub",
       connection: { state: "disconnected", reason: null },
       idleMinutes: null,
-      enabledModels: {},
       delegatedModels: {},
       autoCompact: {},
       modelPrefs: EMPTY_MODEL_PREFS,
@@ -335,7 +334,16 @@ describe("client 状态与桥接终审回归", () => {
             : { type: "sessions", sessions: [{ ...s1, title: "最新标题" }] };
         if (cmd.type === "update_hub_settings")
           return ((updated = true), { type: "hub_settings", ...settingsOf("Hub A") });
-        if (cmd.type === "set_session_model") return { type: "ok" };
+        if (cmd.type === "set_session_model")
+          return {
+            type: "session",
+            ...s1,
+            model: cmd.model,
+            effort: cmd.effort,
+            fast: cmd.fast ?? s1.fast,
+            thinking: cmd.thinking ?? s1.thinking,
+            context_tier: cmd.context_tier ?? s1.context_tier,
+          };
         return undefined;
       },
     });
@@ -343,8 +351,8 @@ describe("client 状态与桥接终审回归", () => {
     await waitFor(() => expect(useMesh.getState().currentLink?.id).toBe(SELF_LINK.id));
 
     expect(useMesh.getState().idleMinutes).toBeNull();
-    await toggleProviderModel("claude", "sonnet", ["sonnet"]);
-    await setProviderEnabledModels("claude", ["sonnet"]);
+    await toggleProviderModel("claude", "sonnet");
+    await setProviderEnabledModels("claude", ["sonnet"], ["sonnet"]);
     expect(await setProviderAutoCompact("claude", "85%")).toBe(false);
     expect(updated).toBe(false);
 

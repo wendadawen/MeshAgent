@@ -121,13 +121,17 @@ export function bindNotifyToastCleanup(): () => void {
       flush();
     }
   });
+  const narrow =
+    typeof window !== "undefined" ? window.matchMedia?.(NARROW_MEDIA_QUERY) : undefined;
   if (typeof document !== "undefined") document.addEventListener("visibilitychange", flush);
   if (typeof window !== "undefined") window.addEventListener("focus", flush);
+  narrow?.addEventListener?.("change", flush);
   flush();
   return () => {
     offStore();
     if (typeof document !== "undefined") document.removeEventListener("visibilitychange", flush);
     if (typeof window !== "undefined") window.removeEventListener("focus", flush);
+    narrow?.removeEventListener?.("change", flush);
   };
 }
 
@@ -149,12 +153,18 @@ export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
       alert.kind === "failed"
         ? `出错：${errorText(alert.error ?? fail("turn_failed"))}`
         : ALERT_TEXT[alert.kind];
-    // 窗口聚焦时其它会话的提醒改为应用内可点击跳转 Toast；窗口失焦/后台才发系统原生通知。
+    // 移动端由 Rust 原生层直发系统通知，不再叠加应用内 Toast；桌面聚焦窗口其它会话走应用内可点击跳转 Toast。
     const focused =
       typeof document !== "undefined" &&
       !document.hidden &&
       (typeof document.hasFocus === "function" ? document.hasFocus() : true);
-    if (focused && alert.away && alert.target && hasNotifyToastNavigator()) {
+    if (
+      !bridge?.capabilities.nativeBackgroundNotify &&
+      focused &&
+      alert.away &&
+      alert.target &&
+      hasNotifyToastNavigator()
+    ) {
       showNotifyToast(alert, text);
     } else if (native && (alert.away || !focused)) {
       const sendNotify = alert.target

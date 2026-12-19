@@ -1,6 +1,6 @@
 // 只存在本 Link 内存里的界面状态操作：输入草稿、右侧工作区、视图切换。
 
-import { EMPTY_DRAFT, prependHubDraft, type NewChatDraft } from "./drafts";
+import { EMPTY_DRAFT, persistHubDraft, prependHubDraft, type NewChatDraft } from "./drafts";
 import { isNarrowViewport } from "./format";
 import { usePrefs } from "./prefs";
 import { writeNativeClipboard } from "./rpc";
@@ -18,7 +18,10 @@ export function updateNewChat(key: string, patch: Partial<Omit<NewChatDraft, "ke
 
 export function setDraft(sessionId: string, draft: Draft) {
   const next: Draft = { text: draft.text, images: draft.images };
-  useMesh.setState((s) => ({ drafts: { ...s.drafts, [sessionId]: next } }));
+  useMesh.setState((s) => {
+    persistHubDraft(s.hubId, sessionId, next.text);
+    return { drafts: { ...s.drafts, [sessionId]: next } };
+  });
 }
 
 /** 仅同步草稿文本（值未变化时返回原引用，避免无意义的全局订阅扇出）。 */
@@ -26,6 +29,7 @@ export function syncDraftText(sessionId: string, text: string) {
   useMesh.setState((s) => {
     const cur = s.drafts[sessionId];
     if ((cur?.text ?? "") === text) return s;
+    persistHubDraft(s.hubId, sessionId, text);
     return {
       drafts: {
         ...s.drafts,

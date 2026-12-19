@@ -96,6 +96,7 @@ export type UpdateState =
   | { status: "available"; current: string; version: string; notes: string | null }
   | { status: "downloading"; current: string; version: string; percent: number }
   | { status: "installing"; current: string; version: string }
+  | { status: "ready"; current: string; version: string; notes: string | null }
   | { status: "error"; current: string; message: string };
 
 /** 同机 Hub 状态（`pairingCode` 仅在该 Hub 还没有任何 Link 时存在）。 */
@@ -173,7 +174,7 @@ export interface ClientBridge {
   /** 弹出系统通知（仅 canNativeNotify 为真且非宿主直发时使用；`target` 可选以兼容普通通知）。 */
   notify(title: string, body: string, target?: NotifyTarget): Promise<void>;
   /** 读取并消费宿主冷启动阶段暂存的单条通知点击定位目标（不支持或无暂存时返回 null）。 */
-  takePendingNotification?(): Promise<NotifyTarget | null>;
+  takePendingNotification(): Promise<NotifyTarget | null>;
   /** 将用户通知开关同步到原生宿主（供后台直接发送系统通知时判定）。 */
   syncNotifyPrefs(prefs: NotifySyncPrefs): Promise<void>;
   /** 同步移动端前台正在直视的会话 `(hubId, sessionId)`，切后台或非聊天视图时传 `null`。 */
@@ -219,4 +220,46 @@ export interface ClientBridge {
 export interface HtmlPreviewHandle {
   id: string;
   url: string;
+}
+
+/** 统一监听前台恢复与原生切网唤醒（visibilitychange 仅前台触发，mesh-host-resume 前后台均生效），前缘立发+300ms 尾缘补调避免吞掉紧随其后的真实切网。 */
+export function registerHostResume(handler: () => void): () => void {
+  const THROTTLE_MS = 300;
+  let lastFired = 0;
+  let trailingTimer = 0;
+  const invoke = () => {
+    lastFired = Date.now();
+    handler();
+  };
+  const fire = () => {
+    const elapsed = Date.now() - lastFired;
+    if (elapsed >= THROTTLE_MS) {
+      if (trailingTimer) {
+        window.clearTimeout(trailingTimer);
+        trailingTimer = 0;
+      }
+      invoke();
+      return;
+    }
+    if (!trailingTimer) {
+      trailingTimer = window.setTimeout(() => {
+        trailingTimer = 0;
+        invoke();
+      }, THROTTLE_MS - elapsed);
+    }
+  };
+  const onVisible = () => {
+    if (document.visibilityState === "hidden") return;
+    fire();
+  };
+  document.addEventListener("visibilitychange", onVisible);
+  window.addEventListener("mesh-host-resume", fire);
+  return () => {
+    if (trailingTimer) {
+      window.clearTimeout(trailingTimer);
+      trailingTimer = 0;
+    }
+    document.removeEventListener("visibilitychange", onVisible);
+    window.removeEventListener("mesh-host-resume", fire);
+  };
 }
