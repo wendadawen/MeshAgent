@@ -6,16 +6,62 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use mesh_protocol::ExternalMcpServer;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::process::redact_mcp_secrets;
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::ProviderError;
 
 const INBOUND_CHANNEL_CAP: usize = 512;
+
+/// 出站错误与日志脱敏回调：用于剥离 MCP 环境变量密钥，防止经 JSON-RPC 错误或 stderr 泄漏。
+pub(crate) type SecretRedactor = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+/// 构造基于 MCP 环境变量表的脱敏回调。
+pub(crate) fn mcp_redactor(servers: &[ExternalMcpServer]) -> Option<SecretRedactor> {
+    let has_secrets = servers
+        .iter()
+        .any(|s| s.env.iter().any(|(_, v)| v.trim().len() >= 4));
+    if !has_secrets {
+        return None;
+    }
+    let servers = servers.to_vec();
+    Some(Arc::new(move |text: &str| {
+        redact_mcp_secrets(text, &servers)
+    }))
+}
+
+fn apply_redactor(redactor: Option<&SecretRedactor>, text: &str) -> String {
+    match redactor {
+        Some(f) => f(text),
+        None => text.to_owned(),
+    }
+}
+
+fn trigger_channel_shutdown(weak: &Weak<NdjsonChannel>) {
+    if let Some(ch) = weak.upgrade() {
+        ch.abort_sync();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { ch.shutdown().await });
+        }
+    }
+}
+
+/// `JsonRpcClient::launch_with_init` 的启动参数聚合结构。
+pub(crate) struct JsonRpcLaunch<'a> {
+    pub bin: &'a Path,
+    pub args: &'a [String],
+    pub cwd: &'a Path,
+    pub env: &'a [(String, String)],
+    pub init_params: Value,
+    pub timeout: Duration,
+    pub redactor: Option<SecretRedactor>,
+}
 
 /// 只有收到结构合法的错误回执才能认定远端拒绝；本地超时、断链均不确定是否已执行。
 #[derive(Debug)]
@@ -106,6 +152,7 @@ pub(crate) struct JsonRpcClient {
     inbound_queue: Arc<Mutex<std::collections::VecDeque<RpcInbound>>>,
     inbound_notify: Arc<tokio::sync::Notify>,
     inbound_dead: Arc<AtomicBool>,
+    inbound_done: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
 }
 
@@ -113,7 +160,16 @@ impl JsonRpcClient {
     /// 包装一个已建立的 `NdjsonChannel`，启动后台分派循环。
     pub(crate) fn new(
         channel: NdjsonChannel,
+        incoming: mpsc::Receiver<Value>,
+    ) -> (Self, mpsc::Receiver<RpcInbound>) {
+        Self::with_redactor(channel, incoming, None)
+    }
+
+    /// 包装 `NdjsonChannel` 并注入脱敏规则，确保错误与 stderr 在离开传输层前即完成脱敏。
+    pub(crate) fn with_redactor(
+        channel: NdjsonChannel,
         mut incoming: mpsc::Receiver<Value>,
+        redactor: Option<SecretRedactor>,
     ) -> (Self, mpsc::Receiver<RpcInbound>) {
         let channel = Arc::new(channel);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
@@ -122,8 +178,10 @@ impl JsonRpcClient {
 
         let pending_loop = Arc::clone(&pending);
         let closed_loop = Arc::clone(&closed);
-        // 仅持有 stderr 句柄而非整条 `Arc<NdjsonChannel>`，避免超时取消丢弃客户端时永久泄漏子进程。
+        // 仅持有弱引用与 stderr 句柄，避免超时取消丢弃客户端时循环强引用泄漏子进程。
         let stderr_loop = channel.stderr_handle();
+        let ch_weak_fwd = Arc::downgrade(&channel);
+        let ch_weak_dispatch = Arc::downgrade(&channel);
 
         // 响应帧直接唤醒 pending（绝不经过 inbound_tx 背压），通知/反向请求经有界内存队列解耦转发，杜绝队头阻塞死锁。
         const MAX_BUFFERED_INBOUND: usize = 4096;
@@ -135,6 +193,7 @@ impl JsonRpcClient {
         let d_fwd = Arc::clone(&done);
         let inbound_dead = Arc::new(AtomicBool::new(false));
         let dead_fwd = Arc::clone(&inbound_dead);
+        let dead_dispatch = Arc::clone(&inbound_dead);
         let inbound_fwd = inbound_tx;
         tokio::spawn(async move {
             loop {
@@ -146,6 +205,7 @@ impl JsonRpcClient {
                     if inbound_fwd.send(event).await.is_err() {
                         dead_fwd.store(true, Ordering::SeqCst);
                         q_fwd.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                        trigger_channel_shutdown(&ch_weak_fwd);
                         break;
                     }
                     continue;
@@ -160,11 +220,21 @@ impl JsonRpcClient {
 
         let queue_client = Arc::clone(&queue);
         let notify_client = Arc::clone(&notify);
+        let done_client = Arc::clone(&done);
 
         tokio::spawn(async move {
             let mut overflowed = false;
+            let mut consumer_dead = false;
             while let Some(msg) = incoming.recv().await {
-                if let Some(event) = dispatch_frame(msg, &pending_loop) {
+                if dead_dispatch.load(Ordering::SeqCst) {
+                    consumer_dead = true;
+                    break;
+                }
+                if let Some(event) = dispatch_frame(msg, &pending_loop, redactor.as_ref()) {
+                    if dead_dispatch.load(Ordering::SeqCst) {
+                        consumer_dead = true;
+                        break;
+                    }
                     let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
                     if q.len() >= MAX_BUFFERED_INBOUND {
                         overflowed = true;
@@ -176,12 +246,18 @@ impl JsonRpcClient {
                 }
             }
             closed_loop.store(true, Ordering::SeqCst);
-            let stderr = {
+            if overflowed || consumer_dead {
+                trigger_channel_shutdown(&ch_weak_dispatch);
+            }
+            let raw_stderr = {
                 let guard = stderr_loop.lock().await;
                 String::from_utf8_lossy(&guard).trim().to_string()
             };
+            let stderr = apply_redactor(redactor.as_ref(), &raw_stderr);
             let reason = if overflowed {
                 "底层常驻进程入站消息积压超限，已断开".to_string()
+            } else if consumer_dead {
+                "底层常驻进程入站消费端已断开".to_string()
             } else if stderr.is_empty() {
                 "底层常驻进程意外退出".to_string()
             } else {
@@ -193,7 +269,7 @@ impl JsonRpcClient {
                     reason.clone(),
                 ))));
             }
-            let close_stderr = if overflowed && stderr.is_empty() {
+            let close_stderr = if (overflowed || consumer_dead) && stderr.is_empty() {
                 reason
             } else {
                 stderr
@@ -215,6 +291,7 @@ impl JsonRpcClient {
             inbound_queue: queue_client,
             inbound_notify: notify_client,
             inbound_dead,
+            inbound_done: done_client,
             closed,
         };
         (client, inbound_rx)
@@ -222,20 +299,19 @@ impl JsonRpcClient {
 
     /// 拉起子进程并完成 `initialize` 握手：spawn -> 启动入站泵 -> 带超时握手，失败即回收子进程。
     pub(crate) async fn launch_with_init(
-        bin: &Path,
-        args: &[String],
-        cwd: &Path,
-        env: &[(String, String)],
-        init_params: Value,
-        timeout: Duration,
+        launch: JsonRpcLaunch<'_>,
         spawn_pump: impl FnOnce(Arc<Self>, mpsc::Receiver<RpcInbound>),
     ) -> Result<(Arc<Self>, Value, ShutdownGuard), ProviderError> {
-        let (channel, raw_rx) = NdjsonChannel::spawn(bin, args, cwd, env)?;
-        let (rpc, inbound_rx) = Self::new(channel, raw_rx);
+        let (channel, raw_rx) =
+            NdjsonChannel::spawn(launch.bin, launch.args, launch.cwd, launch.env)?;
+        let (rpc, inbound_rx) = Self::with_redactor(channel, raw_rx, launch.redactor);
         let rpc = Arc::new(rpc);
         let guard = ShutdownGuard(Some(Arc::clone(&rpc)));
         spawn_pump(Arc::clone(&rpc), inbound_rx);
-        match rpc.call("initialize", init_params, Some(timeout)).await {
+        match rpc
+            .call("initialize", launch.init_params, Some(launch.timeout))
+            .await
+        {
             Ok(init) => Ok((rpc, init, guard)),
             Err(err) => {
                 rpc.shutdown().await;
@@ -254,10 +330,12 @@ impl JsonRpcClient {
         f: impl AsyncFnOnce(&Self) -> Option<T>,
     ) -> Option<T> {
         let (channel, raw_rx) = NdjsonChannel::spawn(bin, args, cwd, &[]).ok()?;
-        let (rpc, inbound) = Self::new(channel, raw_rx);
-        drop(inbound);
+        let (rpc, mut inbound) = Self::new(channel, raw_rx);
+        // 排空探测期间的服务端通知，防止接收端提前关闭触发 `dead_fwd` 误停探测连接。
+        let drain = tokio::spawn(async move { while inbound.recv().await.is_some() {} });
         let out = tokio::time::timeout(timeout, f(&rpc)).await.ok().flatten();
         rpc.shutdown().await;
+        drain.abort();
         out
     }
 
@@ -266,7 +344,8 @@ impl JsonRpcClient {
         let (tx, rx) = oneshot::channel();
         let queued = {
             let mut q = self.inbound_queue.lock().unwrap_or_else(|e| e.into_inner());
-            if self.inbound_dead.load(Ordering::SeqCst) {
+            if self.inbound_dead.load(Ordering::SeqCst) || self.inbound_done.load(Ordering::SeqCst)
+            {
                 false
             } else {
                 q.push_back(RpcInbound::Barrier(tx));
@@ -413,7 +492,11 @@ impl JsonRpcClient {
     }
 }
 
-fn dispatch_frame(msg: Value, pending: &PendingMap) -> Option<RpcInbound> {
+fn dispatch_frame(
+    msg: Value,
+    pending: &PendingMap,
+    redactor: Option<&SecretRedactor>,
+) -> Option<RpcInbound> {
     let has_method = msg.get("method").and_then(Value::as_str).is_some();
     let id = msg.get("id").filter(|val| !val.is_null()).cloned();
 
@@ -441,7 +524,7 @@ fn dispatch_frame(msg: Value, pending: &PendingMap) -> Option<RpcInbound> {
         .unwrap_or_else(|e| e.into_inner())
         .remove(&key)?;
     if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
-        let detail = format_rpc_error(err);
+        let detail = apply_redactor(redactor, &format_rpc_error(err));
         let failure = if err.get("code").and_then(Value::as_i64) == Some(-32601) {
             ProviderError::Unsupported(detail)
         } else {

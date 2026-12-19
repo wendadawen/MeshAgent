@@ -38,6 +38,33 @@ pub(crate) fn parse_available_models(result: &Value) -> Vec<AcpModel> {
     models
 }
 
+/// 从 `session/new` 或 `session/load` 返回结果中提取服务端初始默认模型 ID（若服务端有声明）。
+pub(crate) fn parse_default_model(result: &Value) -> Option<String> {
+    if let Some(id) = result
+        .pointer("/models/currentModelId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(id.to_owned());
+    }
+    let options = result.get("configOptions").and_then(Value::as_array)?;
+    for opt in options {
+        let is_model =
+            str_field(opt, "category") == Some("model") || str_field(opt, "id") == Some("model");
+        if is_model
+            && let Some(cur) = opt
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return Some(cur.to_owned());
+        }
+    }
+    None
+}
+
 /// 将「模型族 + 推理强度」映射到 ACP 服务端声明的真实 `modelId`。
 pub(crate) fn default_resolve_model(
     requested: &str,

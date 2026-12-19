@@ -52,8 +52,11 @@ impl SessionDriver for CountingDriver {
     async fn probe(&self) -> ProviderInfo {
         let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some((entered, release)) = &self.gate {
+            let wait = release.notified();
+            tokio::pin!(wait);
+            wait.as_mut().enable();
             entered.notify_one();
-            release.notified().await;
+            wait.await;
         }
         let available = self.available.load(Ordering::SeqCst);
         let models = if available && self.include_models.load(Ordering::SeqCst) {
@@ -91,8 +94,11 @@ impl SessionDriver for CountingDriver {
     async fn probe_quota(&self) -> ProviderQuotaSnapshot {
         self.quota_calls.fetch_add(1, Ordering::SeqCst);
         if let Some((entered, release)) = &self.quota_gate {
+            let wait = release.notified();
+            tokio::pin!(wait);
+            wait.as_mut().enable();
             entered.notify_one();
-            release.notified().await;
+            wait.await;
         }
         let mode = self
             .quota_mode
@@ -278,6 +284,7 @@ async fn disk_cache_warms_cold_start_and_refreshes_in_background() -> Result<(),
     assert_eq!(first[0].version.as_deref(), Some("v1"));
     let q1 = reg1.probe_quotas(Some(ProviderKind::Agy)).await;
     assert!(q1[0].1.logged_in);
+    reg1.flush_persist_for_test().await;
 
     // 第二实例（模拟 Hub 重启）：驱动挂起时首次读取仍秒出旧快照并标 stale，后台静默刷新完成。
     let m_entered = Arc::new(Notify::new());
@@ -316,20 +323,154 @@ async fn disk_cache_warms_cold_start_and_refreshes_in_background() -> Result<(),
     tokio::time::timeout(Duration::from_secs(2), q_entered.notified())
         .await
         .map_err(|_| "后台未静默刷新额度".to_owned())?;
+
+    // 并发调用在放行前挂载到同一轮后台刷新，放行后立即拿到新鲜数据且不重复拉起探测。
+    let reg2 = Arc::new(reg2);
+    let m_wait = tokio::spawn({
+        let r = Arc::clone(&reg2);
+        async move { r.probe_all().await }
+    });
+    let q_wait = tokio::spawn({
+        let r = Arc::clone(&reg2);
+        async move { r.probe_quotas(Some(ProviderKind::Agy)).await }
+    });
+    tokio::task::yield_now().await;
     m_release.notify_waiters();
     q_release.notify_waiters();
-
-    // 并发合并会等到同一轮后台刷新完成并返回新鲜数据。
-    let refreshed_models = reg2.probe_all().await;
-    let refreshed_quotas = reg2.probe_quotas(Some(ProviderKind::Agy)).await;
-    // 若刚才恰逢后台任务刚移除 inflight 但已更新缓存，均应为非 stale 或已触发刷新。
-    if refreshed_models[0].stale == Some(true) {
-        let (again, _) = reg2.refresh_all().await;
-        assert_eq!(again[0].stale, None);
-    }
+    let refreshed_models = m_wait.await.map_err(|e| e.to_string())?;
+    let refreshed_quotas = q_wait.await.map_err(|e| e.to_string())?;
+    assert_eq!(refreshed_models[0].stale, None);
     assert_eq!(refreshed_quotas[0].1.buckets[0].remaining_percent, Some(45));
     assert_eq!(refreshed_quotas[0].1.stale, None);
+    assert_eq!(d2.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(d2.quota_calls.load(Ordering::SeqCst), 1);
 
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+struct PanickingDriver {
+    kind: ProviderKind,
+    panic_next_model: AtomicBool,
+    panic_next_quota: AtomicBool,
+    invalidated: AtomicUsize,
+}
+
+#[async_trait]
+impl SessionDriver for PanickingDriver {
+    fn kind(&self) -> ProviderKind {
+        self.kind
+    }
+
+    fn display_meta(&self) -> (&'static str, &'static str) {
+        ("Custom Label", "Custom Proto")
+    }
+
+    async fn invalidate_probe_caches(&self) {
+        self.invalidated.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn probe(&self) -> ProviderInfo {
+        if self.panic_next_model.swap(false, Ordering::SeqCst) {
+            panic!("模拟模型探测任务崩溃");
+        }
+        ProviderInfo {
+            kind: self.kind,
+            label: "Custom Label".into(),
+            protocol: "Custom Proto".into(),
+            available: true,
+            version: Some("v-recovered".into()),
+            default_model: Some("m1".into()),
+            models: vec![ModelInfo {
+                id: "m1".into(),
+                label: "M1".into(),
+                efforts: Vec::new(),
+                default_effort: None,
+                supports_fast: false,
+                supports_thinking: false,
+                default_thinking: false,
+                supports_image: false,
+                context_tiers: Vec::new(),
+                default_context_tier: None,
+            }],
+            native_steer: false,
+            native_compact: false,
+            auto_compact: crate::auto_compact::auto_compact_spec(self.kind),
+            stale: None,
+            checked_at: None,
+        }
+    }
+
+    async fn probe_quota(&self) -> ProviderQuotaSnapshot {
+        if self.panic_next_quota.swap(false, Ordering::SeqCst) {
+            panic!("模拟额度探测任务崩溃");
+        }
+        ProviderQuotaSnapshot {
+            logged_in: true,
+            plan_label: Some("Pro".into()),
+            ..Default::default()
+        }
+    }
+
+    async fn open(
+        &self,
+        _spec: SessionLaunchSpec,
+    ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
+        Err(ProviderError::Unsupported("test".into()))
+    }
+}
+
+#[tokio::test]
+async fn panic_in_probe_clears_inflight_guard_preserves_display_meta_and_recovers() {
+    let driver = Arc::new(PanickingDriver {
+        kind: ProviderKind::Agy,
+        panic_next_model: AtomicBool::new(true),
+        panic_next_quota: AtomicBool::new(true),
+        invalidated: AtomicUsize::new(0),
+    });
+    let mut reg = ProviderRegistry::new();
+    reg.register(Arc::clone(&driver) as Arc<dyn SessionDriver>);
+
+    // 首次探测 panic 后，等待者拿到带真实 display_meta 的降级占位，且 RAII 守卫必须移除 inflight。
+    let fallen = reg.probe_one(ProviderKind::Agy).await.expect("厂商存在");
+    assert!(!fallen.available);
+    assert_eq!(fallen.label, "Custom Label");
+    assert_eq!(fallen.protocol, "Custom Proto");
+
+    let q_fallen = reg.probe_quotas(Some(ProviderKind::Agy)).await;
+    assert_eq!(q_fallen[0].1.stale, Some(true));
+
+    // 后续重探绝不能被崩溃遗留的 inflight 锁死，且 refresh_all 须触发驱动缓存失效钩子。
+    let (recovered, _) = reg.refresh_all().await;
+    assert_eq!(driver.invalidated.load(Ordering::SeqCst), 1);
+    assert!(recovered[0].available);
+    assert_eq!(recovered[0].version.as_deref(), Some("v-recovered"));
+
+    let q_recovered = reg.probe_quotas(Some(ProviderKind::Agy)).await;
+    assert!(q_recovered[0].1.logged_in);
+    assert_eq!(q_recovered[0].1.plan_label.as_deref(), Some("Pro"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn disk_cache_file_uses_0600_permissions_on_unix() -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("mesh-reg-perm-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let driver = Arc::new(CountingDriver::basic(ProviderKind::Codex));
+    let mut reg = ProviderRegistry::with_cache_dir(dir.clone());
+    reg.register(driver as Arc<dyn SessionDriver>);
+    let _ = reg.probe_all().await;
+    reg.flush_persist_for_test().await;
+
+    let path = crate::registry_cache::cache_file_path(&dir);
+    let mode = std::fs::metadata(&path)
+        .map_err(|e| e.to_string())?
+        .permissions()
+        .mode()
+        & 0o777;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(mode, 0o600, "磁盘缓存必须限制为 0o600 仅当前用户可读");
     Ok(())
 }

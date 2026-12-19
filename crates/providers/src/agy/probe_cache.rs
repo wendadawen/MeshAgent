@@ -89,7 +89,66 @@ pub(super) struct ProbeCache {
 }
 
 impl ProbeCache {
-    /// 命中未过期指纹缓存直接返回；失败处于 60 秒冷却期内直接返回空；否则锁外执行探测后回写。
+    /// 清空全部指纹缓存与失败冷却（供强制刷新穿透）。
+    pub(super) async fn clear(&self) {
+        let mut guard = self.inner.lock().await;
+        guard.entries.clear();
+        guard.failures.clear();
+    }
+
+    /// 命中未过期指纹缓存直接返回；失败处于 60 秒冷却期内直接返回空；否则锁外执行探测后以完成时刻回写并清理过期条目。
+    pub(super) async fn get_or_probe<F, Fut>(
+        &self,
+        fingerprint: &BinaryFingerprint,
+        probe_fn: F,
+    ) -> CachedProbe
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = CachedProbe>,
+    {
+        self.get_or_probe_with_clock(fingerprint, Instant::now, probe_fn)
+            .await
+    }
+
+    /// 带时钟注入的可测版本：读取前与探测完成后各采一次时钟，避免探测耗时吞噬 TTL。
+    pub(super) async fn get_or_probe_with_clock<C, F, Fut>(
+        &self,
+        fingerprint: &BinaryFingerprint,
+        now_fn: C,
+        probe_fn: F,
+    ) -> CachedProbe
+    where
+        C: Fn() -> Instant,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = CachedProbe>,
+    {
+        let before = now_fn();
+        {
+            let mut guard = self.inner.lock().await;
+            prune_expired(&mut guard, before);
+            if let Some((_, cached)) = guard.entries.get(fingerprint) {
+                return cached.clone();
+            }
+            if guard.failures.contains_key(fingerprint) {
+                return CachedProbe::default();
+            }
+        }
+        let result = probe_fn().await;
+        let finished_at = now_fn();
+        let mut guard = self.inner.lock().await;
+        prune_expired(&mut guard, finished_at);
+        if result.is_usable() {
+            guard.failures.remove(fingerprint);
+            guard
+                .entries
+                .insert(fingerprint.clone(), (finished_at, result.clone()));
+        } else {
+            guard.failures.insert(fingerprint.clone(), finished_at);
+        }
+        result
+    }
+
+    #[cfg(test)]
     pub(super) async fn get_or_probe_with<F, Fut>(
         &self,
         fingerprint: &BinaryFingerprint,
@@ -100,31 +159,18 @@ impl ProbeCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = CachedProbe>,
     {
-        {
-            let guard = self.inner.lock().await;
-            if let Some((cached_at, cached)) = guard.entries.get(fingerprint)
-                && now.saturating_duration_since(*cached_at) < CACHE_TTL
-            {
-                return cached.clone();
-            }
-            if let Some(&failed_at) = guard.failures.get(fingerprint)
-                && now.saturating_duration_since(failed_at) < FAILURE_COOLDOWN
-            {
-                return CachedProbe::default();
-            }
-        }
-        let result = probe_fn().await;
-        let mut guard = self.inner.lock().await;
-        if result.is_usable() {
-            guard.failures.remove(fingerprint);
-            guard
-                .entries
-                .insert(fingerprint.clone(), (now, result.clone()));
-        } else {
-            guard.failures.insert(fingerprint.clone(), now);
-        }
-        result
+        self.get_or_probe_with_clock(fingerprint, || now, probe_fn)
+            .await
     }
+}
+
+fn prune_expired(inner: &mut CacheInner, now: Instant) {
+    inner
+        .entries
+        .retain(|_, (cached_at, _)| now.saturating_duration_since(*cached_at) < CACHE_TTL);
+    inner
+        .failures
+        .retain(|_, failed_at| now.saturating_duration_since(*failed_at) < FAILURE_COOLDOWN);
 }
 
 #[cfg(test)]
@@ -278,5 +324,52 @@ mod tests {
             agy_launch_env(),
             vec![("AGY_CLI_DISABLE_AUTO_UPDATE".to_owned(), "true".to_owned())]
         );
+    }
+
+    #[tokio::test]
+    async fn timestamps_recorded_after_probe_prunes_expired_and_clear_bypasses_cooldown() {
+        let cache = ProbeCache::default();
+        let fp_old = BinaryFingerprint::new_for_test(PathBuf::from("/bin/agy-old"), 1, 1);
+        let fp_new = BinaryFingerprint::new_for_test(PathBuf::from("/bin/agy-new"), 2, 2);
+        let t0 = Instant::now();
+        let clock = Arc::new(std::sync::Mutex::new(t0));
+
+        // 模拟探测耗时 10 秒：写入时间戳应为完成时刻 t0+10s，因此在 t0+65s（距完成仅 55s）仍命中缓存。
+        let c1 = Arc::clone(&clock);
+        let c2 = Arc::clone(&clock);
+        let _ = cache
+            .get_or_probe_with_clock(
+                &fp_old,
+                move || *c1.lock().unwrap(),
+                move || async move {
+                    *c2.lock().unwrap() = t0 + Duration::from_secs(10);
+                    usable_probe("1.5.26")
+                },
+            )
+            .await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hit = {
+            let calls = Arc::clone(&calls);
+            cache
+                .get_or_probe_with(&fp_old, t0 + Duration::from_secs(65), || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    CachedProbe::default()
+                })
+                .await
+        };
+        assert!(hit.is_usable());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 过期后写入新指纹应自动清理旧条目；clear() 应立即穿透失败冷却。
+        let _ = cache
+            .get_or_probe_with(&fp_new, t0 + Duration::from_secs(120), || async {
+                CachedProbe::default()
+            })
+            .await;
+        assert!(!cache.inner.lock().await.entries.contains_key(&fp_old));
+        assert!(cache.inner.lock().await.failures.contains_key(&fp_new));
+        cache.clear().await;
+        assert!(cache.inner.lock().await.failures.is_empty());
     }
 }

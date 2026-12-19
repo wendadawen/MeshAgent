@@ -9,11 +9,14 @@ use mesh_protocol::QuotaBucket;
 use serde_json::Value;
 
 use crate::claude::find_claude_bin;
-use crate::claude::probe::{ClaudeInitCache, run_lightweight_probe};
+use crate::claude::probe::{ClaudeInitCache, ProbeSnapshot, run_lightweight_probe};
+use crate::claude::usage::{
+    CLAUDE_WINDOW_META, parse_valid_utilization, scoped_seven_day_bucket_meta,
+};
 use crate::process::run_short;
 use crate::quota::{
-    logged_out_quota, normalize_epoch_ms, now_epoch_ms, quota_bucket, slugify,
-    transient_quota_failure, used_to_remaining,
+    logged_out_quota, normalize_epoch_ms, now_epoch_ms, quota_bucket, transient_quota_failure,
+    used_to_remaining,
 };
 use crate::traits::ProviderQuotaSnapshot;
 
@@ -93,11 +96,13 @@ pub(super) async fn probe_claude_quota(
     init_cache: &ClaudeInitCache,
 ) -> ProviderQuotaSnapshot {
     let Ok(bin) = find_claude_bin() else {
+        init_cache.clear();
+        cache.clear();
         return logged_out_quota();
     };
     let deadline = tokio::time::Instant::now() + QUOTA_TOTAL_TIMEOUT;
     let auth_probe = run_short(&bin, &["auth", "status", "--json"], STATUS_TIMEOUT).await;
-    let mut snapshot = apply_auth_probe(
+    let snapshot = apply_auth_probe(
         cache,
         auth_probe
             .as_ref()
@@ -112,22 +117,42 @@ pub(super) async fn probe_claude_quota(
     if !snapshot.logged_in {
         return snapshot;
     }
-    // 仅从本次新鲜探针写入额度桶（不回灌陈旧缓存覆盖实时流数据）；失败或超时平滑回退既有流缓存。
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if !remaining.is_zero()
-        && let Ok(snap) = run_lightweight_probe(&bin, remaining).await
-    {
+    let probe = if !remaining.is_zero() {
+        run_lightweight_probe(&bin, remaining).await.ok()
+    } else {
+        None
+    };
+    finalize_quota_after_probe(snapshot, cache, init_cache, probe)
+}
+
+/// 合并轻量探针结果与进程内流式额度缓存；探针失败且无新鲜流桶时标 `transient_failure: true` 保旧磁盘缓存。
+fn finalize_quota_after_probe(
+    mut snapshot: ProviderQuotaSnapshot,
+    cache: &ClaudeQuotaCache,
+    init_cache: &ClaudeInitCache,
+    probe: Option<ProbeSnapshot>,
+) -> ProviderQuotaSnapshot {
+    let mut usage_confirmed = false;
+    if let Some(snap) = probe {
         if init_cache.record_account(snap.account.as_ref()) {
             cache.clear();
         }
         if snap.usage_ok {
             cache.set_overage_name(snap.overage_name);
             cache.record_buckets(snap.usage_buckets);
+            usage_confirmed = true;
+        } else if snap.usage_confirmed_unavailable {
+            usage_confirmed = true;
         }
         if snapshot.plan_label.is_none() {
             snapshot.plan_label = snap.account.and_then(|a| a.subscription_type);
         }
-        snapshot.buckets = cache.snapshot(true);
+    }
+    snapshot.buckets = cache.snapshot(true);
+    if !usage_confirmed && snapshot.buckets.is_empty() {
+        snapshot.transient_failure = true;
+        snapshot.checked_at = None;
     }
     snapshot
 }
@@ -187,13 +212,6 @@ pub(super) fn parse_auth_status(raw: &str) -> Option<(bool, Option<String>)> {
     Some((true, plan))
 }
 
-const CLAUDE_WINDOW_META: &[(&str, &str, u64, &str)] = &[
-    ("five_hour", "global", 300, "5 小时"),
-    ("seven_day", "global", 10_080, "7 天"),
-    ("seven_day_sonnet", "sonnet", 10_080, "7 天 (Sonnet)"),
-    ("seven_day_opus", "opus", 10_080, "7 天 (Opus)"),
-];
-
 #[cfg(test)]
 pub(super) fn parse_claude_rate_limits(msg: &Value) -> Vec<QuotaBucket> {
     parse_claude_rate_limits_with_overage(msg, None)
@@ -225,14 +243,8 @@ pub(super) fn parse_claude_rate_limits_with_overage(
         if raw_type == "seven_day_overage_included"
             && let Some(name) = overage_name.map(str::trim).filter(|s| !s.is_empty())
         {
-            let slug = slugify(name);
-            let id = if slug.is_empty() {
-                "seven_day_scoped".to_owned()
-            } else {
-                format!("seven_day_{slug}")
-            };
-            let scope = if slug.is_empty() { "scoped" } else { &slug };
-            if let Some(bucket) = parse_window(&id, scope, Some(10_080), name, info) {
+            let (id, scope) = scoped_seven_day_bucket_meta(name);
+            if let Some(bucket) = parse_window(&id, &scope, Some(10_080), name, info) {
                 buckets.push(bucket);
             }
             return buckets;
@@ -264,10 +276,10 @@ fn parse_window(
     label: &str,
     win: &Value,
 ) -> Option<QuotaBucket> {
-    let used_pct = if let Some(pct) = win.get("used_percentage").and_then(Value::as_f64) {
+    let used_pct = if let Some(pct) = parse_valid_utilization(win.get("used_percentage")) {
         pct
     } else {
-        let util = win.get("utilization").and_then(Value::as_f64)?;
+        let util = parse_valid_utilization(win.get("utilization"))?;
         if util <= 1.0 { util * 100.0 } else { util }
     };
     let remaining_percent = Some(used_to_remaining(used_pct));
@@ -426,5 +438,52 @@ mod tests {
             after_clear[0].id.as_deref(),
             Some("seven_day_overage_included")
         );
+    }
+
+    #[test]
+    fn probe_failure_without_fresh_buckets_returns_transient_failure_and_filters_invalid_util() {
+        let cache = ClaudeQuotaCache::default();
+        let init_cache = ClaudeInitCache::default();
+        let base = ProviderQuotaSnapshot {
+            logged_in: true,
+            plan_label: Some("Pro".into()),
+            buckets: Vec::new(),
+            checked_at: Some(12345),
+            stale: None,
+            transient_failure: false,
+            confirmed_logged_out: false,
+        };
+
+        // 轻探针失败且无进程内新鲜桶 -> 必须返回 transient_failure: true 保旧磁盘缓存。
+        let failed = finalize_quota_after_probe(base.clone(), &cache, &init_cache, None);
+        assert!(failed.transient_failure);
+        assert!(failed.checked_at.is_none());
+
+        // `get_usage` 明确返回 `rate_limits_available: false` -> 非瞬态失败。
+        let confirmed_none = finalize_quota_after_probe(
+            base,
+            &cache,
+            &init_cache,
+            Some(ProbeSnapshot {
+                version: None,
+                models: Vec::new(),
+                account: None,
+                usage_buckets: Vec::new(),
+                overage_name: None,
+                usage_ok: false,
+                usage_confirmed_unavailable: true,
+            }),
+        );
+        assert!(!confirmed_none.transient_failure);
+        assert!(confirmed_none.buckets.is_empty());
+
+        // 负数利用率必须被过滤，不产生脏桶。
+        let invalid = parse_claude_rate_limits(&json!({
+            "rate_limits": {
+                "five_hour": { "used_percentage": -5.0 },
+                "seven_day": { "utilization": -0.2 }
+            }
+        }));
+        assert!(invalid.is_empty());
     }
 }

@@ -17,6 +17,7 @@ use crate::codex::map::{approval_policy, build_turn_input, sandbox_policy};
 use crate::codex::quota::CodexQuotaCache;
 use crate::codex::stream::CodexTurnStream;
 use crate::codex::usage::CodexUsageTracker;
+use crate::process::redact_mcp_secrets;
 use crate::session_kit::{
     ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, redacted_error, trim_non_empty,
 };
@@ -53,6 +54,7 @@ impl CodexSession {
             permission: Mutex::new(spec.permission),
             conn: ConnSlot::default(),
             ready_gate: Mutex::new(()),
+            settings_gate: Mutex::new(()),
             approvals: PendingMap::default(),
             questions: PendingMap::default(),
             active_turn_id: Mutex::new(None),
@@ -67,7 +69,10 @@ impl CodexSession {
         let warm = Arc::clone(&state);
         tokio::spawn(async move {
             if let Err(err) = warm.ensure_ready().await {
-                debug!("Codex 后台预热未就绪，将在首轮发送时重试: {err}");
+                debug!(
+                    "Codex 后台预热未就绪，将在首轮发送时重试: {}",
+                    redact_mcp_secrets(&err.to_string(), &warm.mcp_servers)
+                );
             }
         });
         Ok((Self { state }, rx))
@@ -230,22 +235,26 @@ impl DriverSession for CodexSession {
             *guard = fast;
             prev
         };
-        if prev_fast != fast
-            && let Some(live) = self.state.conn.get_alive().await
-        {
-            let service_tier = if fast { "fast" } else { "default" };
-            if let Err(err) = live
-                .rpc
-                .call(
-                    "thread/settings/update",
-                    json!({ "threadId": live.thread_id, "serviceTier": service_tier }),
-                    Some(Duration::from_secs(3)),
-                )
-                .await
-            {
-                tracing::warn!(
-                    "Codex thread/settings/update(serviceTier={service_tier}) 失败，将在下轮 turn/start 显式兜底: {err}"
-                );
+        if prev_fast != fast {
+            // 串行发送设置更新并回读最新 `fast`，防止并发快切 `true -> false` 乱序覆盖服务端档位。
+            let _settings = self.state.settings_gate.lock().await;
+            if let Some(live) = self.state.conn.get_alive().await {
+                let latest_fast = *self.state.fast.lock().await;
+                let service_tier = if latest_fast { "fast" } else { "default" };
+                if let Err(err) = live
+                    .rpc
+                    .call(
+                        "thread/settings/update",
+                        json!({ "threadId": live.thread_id, "serviceTier": service_tier }),
+                        Some(Duration::from_secs(3)),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        "Codex thread/settings/update(serviceTier={service_tier}) 失败，将在下轮 turn/start 显式兜底: {}",
+                        redact_mcp_secrets(&err.to_string(), &self.state.mcp_servers)
+                    );
+                }
             }
         }
         Ok(())
@@ -388,6 +397,9 @@ async fn start_turn(
 /// 统一发送原生 `turn/interrupt`：失败或通道已关闭时兜底收尾防卡死，并回收本轮子进程树。
 async fn interrupt_live_turn(state: &CodexState, live: &LiveCodex, turn_gen: u64, turn_id: &str) {
     let children = live.rpc.turn_children().await;
+    if state.flags.current() != Some(turn_gen) {
+        return;
+    }
     let ok = !live.rpc.is_closed()
         && live
             .rpc
@@ -398,11 +410,13 @@ async fn interrupt_live_turn(state: &CodexState, live: &LiveCodex, turn_gen: u64
             )
             .await
             .is_ok();
-    if !ok {
-        state.finish_turn(turn_gen, false, true, None).await;
-    }
-    if let Some(children) = children {
-        children.reap().await;
+    if state.flags.current() == Some(turn_gen) {
+        if let Some(children) = children {
+            children.reap().await;
+        }
+        if !ok {
+            state.finish_turn(turn_gen, false, true, None).await;
+        }
     }
 }
 

@@ -307,3 +307,31 @@ async fn cancelled_turn_answers_reverse_requests_without_publishing_them() {
     assert!(events.try_recv().is_err());
     assert!(session.state.approvals.is_empty().await && session.state.questions.is_empty().await);
 }
+
+#[tokio::test]
+async fn concurrent_set_model_serializes_service_tier_and_converges_on_latest_fast() {
+    let (session, _events, mut peer) = setup().await;
+    let session = Arc::new(session);
+
+    // 先触发 fast=true 并卡在首条 RPC，随后并发切回 fast=false，最终落盘到服务端的值必须为 "default"。
+    let s1 = Arc::clone(&session);
+    let t1 = tokio::spawn(async move { s1.set_model("default", None, true, false, None).await });
+
+    let req1 = receive(&mut peer).await;
+    assert_eq!(req1["method"], "thread/settings/update");
+    assert_eq!(req1["params"]["serviceTier"], "fast");
+
+    let s2 = Arc::clone(&session);
+    let t2 = tokio::spawn(async move { s2.set_model("default", None, false, false, None).await });
+    tokio::task::yield_now().await;
+
+    send(&mut peer, json!({ "id": req1["id"], "result": {} })).await;
+    let req2 = receive(&mut peer).await;
+    assert_eq!(req2["method"], "thread/settings/update");
+    assert_eq!(req2["params"]["serviceTier"], "default");
+    send(&mut peer, json!({ "id": req2["id"], "result": {} })).await;
+
+    t1.await.unwrap().unwrap();
+    t2.await.unwrap().unwrap();
+    assert!(!*session.state.fast.lock().await);
+}

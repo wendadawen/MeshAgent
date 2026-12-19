@@ -4,7 +4,7 @@ mod probe_cache;
 mod quota;
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use mesh_protocol::{ExternalMcpServer, ModelInfo, ProviderInfo, ProviderKind};
@@ -31,6 +31,9 @@ const NATIVE_STEER_MIN_VERSION: (u32, u32, u32) = (1, 5, 0);
 /// `agy >= 1.5.26` 默认懒加载客户端 MCP，需通过 `_meta.antigravity.eagerMcpServers` 直出工具。
 const EAGER_MCP_MIN_VERSION: (u32, u32, u32) = (1, 5, 26);
 
+const AGY_LABEL: &str = "Antigravity CLI";
+const AGY_PROTOCOL: &str = "ACP";
+
 /// Antigravity 厂商驱动（内部委托给标准 ACP 常驻引擎）。
 pub struct AgyDriver(AcpDriver);
 
@@ -50,6 +53,14 @@ impl Default for AgyDriver {
 impl SessionDriver for AgyDriver {
     fn kind(&self) -> ProviderKind {
         self.0.kind()
+    }
+
+    fn display_meta(&self) -> (&'static str, &'static str) {
+        self.0.display_meta()
+    }
+
+    async fn invalidate_probe_caches(&self) {
+        self.0.invalidate_probe_caches().await;
     }
 
     async fn probe(&self) -> ProviderInfo {
@@ -82,6 +93,15 @@ pub(super) fn find_agy_bin() -> Option<PathBuf> {
 impl AcpAdapter for AgyAdapter {
     fn kind(&self) -> ProviderKind {
         ProviderKind::Agy
+    }
+
+    fn display_meta(&self) -> (&'static str, &'static str) {
+        (AGY_LABEL, AGY_PROTOCOL)
+    }
+
+    async fn invalidate_probe_caches(&self) {
+        self.probe_cache.clear().await;
+        self.quota_cache.clear().await;
     }
 
     async fn probe(&self) -> (ProviderInfo, Vec<AcpModel>) {
@@ -145,13 +165,13 @@ pub(crate) fn build_agy_session_meta(
 async fn probe_agy_cli(probe_cache: &ProbeCache) -> (ProviderInfo, Vec<AcpModel>) {
     let Some(bin) = find_agy_bin() else {
         return (
-            unavailable_provider_info(ProviderKind::Agy, "Antigravity CLI", "ACP"),
+            unavailable_provider_info(ProviderKind::Agy, AGY_LABEL, AGY_PROTOCOL),
             Vec::new(),
         );
     };
     let cached = if let Some(fp) = BinaryFingerprint::from_path(&bin) {
         probe_cache
-            .get_or_probe_with(&fp, Instant::now(), || probe_agy_uncached(bin.clone()))
+            .get_or_probe(&fp, || probe_agy_uncached(bin.clone()))
             .await
     } else {
         probe_agy_uncached(bin).await
@@ -161,8 +181,8 @@ async fn probe_agy_cli(probe_cache: &ProbeCache) -> (ProviderInfo, Vec<AcpModel>
     (
         ProviderInfo {
             kind: ProviderKind::Agy,
-            label: "Antigravity CLI".into(),
-            protocol: "ACP".into(),
+            label: AGY_LABEL.into(),
+            protocol: AGY_PROTOCOL.into(),
             available: true,
             version: cached.version,
             default_model,

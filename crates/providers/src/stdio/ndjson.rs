@@ -30,7 +30,7 @@ const WRITER_CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
 type BoxWriter = Box<dyn AsyncWrite + Send + Unpin>;
 
 struct TurnProcesses {
-    before: mesh_execution::Children,
+    before: Arc<mesh_execution::Children>,
     samples: ToolSamples,
 }
 
@@ -265,18 +265,24 @@ impl NdjsonChannel {
             return;
         }
         *turn = before.map(|before| TurnProcesses {
-            before,
+            before: Arc::new(before),
             samples: ToolSamples::default(),
         });
     }
 
     /// 驱动只提供采样时机，进程归属由执行层验证，不接收协议中的 PID；
-    /// 与停机取走基线串行，确保已开始的采样不会在合并后才写入历史观察记录。
+    /// 锁内只取基线句柄并消耗采样配额，锁外执行 `/bin/ps` 采样，不阻塞 `begin_turn`/`turn_children`/`reap_child`。
     pub(crate) async fn observe_tool_start(&self) {
-        if let Some(turn) = self.turn.lock().await.as_mut()
-            && turn.samples.take(Instant::now())
-        {
-            let _ = turn.before.since().await;
+        let before = {
+            let mut guard = self.turn.lock().await;
+            guard.as_mut().and_then(|turn| {
+                turn.samples
+                    .take(Instant::now())
+                    .then(|| Arc::clone(&turn.before))
+            })
+        };
+        if let Some(before) = before {
+            let _ = before.since().await;
         }
     }
 
@@ -389,7 +395,7 @@ async fn reap_child(child: &Mutex<Option<Child>>, turn: &Mutex<Option<TurnProces
     let mut guard = child.lock().await;
     if let Some(child) = guard.as_mut() {
         let turn = turn.lock().await.take();
-        mesh_execution::terminate_with_turn(child, turn.as_ref().map(|t| &t.before)).await;
+        mesh_execution::terminate_with_turn(child, turn.as_ref().map(|t| t.before.as_ref())).await;
         guard.take();
     }
 }

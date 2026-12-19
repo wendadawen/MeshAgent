@@ -26,33 +26,50 @@ pub(super) struct AgyQuotaCache {
 }
 
 impl AgyQuotaCache {
-    async fn get_or_fetch_with<F, Fut>(&self, now: Instant, fetch: F) -> ProviderQuotaSnapshot
+    /// 清空额度节流缓存（供强制刷新穿透）。
+    pub(super) async fn clear(&self) {
+        *self.last.lock().await = None;
+    }
+
+    async fn get_or_fetch_with_clock<C, F, Fut>(&self, now_fn: C, fetch: F) -> ProviderQuotaSnapshot
     where
+        C: Fn() -> Instant,
         F: FnOnce() -> Fut,
         Fut: Future<Output = ProviderQuotaSnapshot>,
     {
+        let before = now_fn();
         {
             let guard = self.last.lock().await;
             if let Some((fetched_at, snap)) = guard.as_ref()
-                && now.saturating_duration_since(*fetched_at) < QUOTA_THROTTLE_TTL
+                && before.saturating_duration_since(*fetched_at) < QUOTA_THROTTLE_TTL
             {
                 return snap.clone();
             }
         }
         let fresh = fetch().await;
+        let finished_at = now_fn();
         let mut guard = self.last.lock().await;
         if fresh.confirmed_logged_out {
             *guard = None;
         } else if fresh.logged_in && !fresh.transient_failure {
-            *guard = Some((now, fresh.clone()));
+            *guard = Some((finished_at, fresh.clone()));
         }
         fresh
+    }
+
+    #[cfg(test)]
+    async fn get_or_fetch_with<F, Fut>(&self, now: Instant, fetch: F) -> ProviderQuotaSnapshot
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = ProviderQuotaSnapshot>,
+    {
+        self.get_or_fetch_with_clock(|| now, fetch).await
     }
 }
 
 pub(super) async fn probe_agy_quota(cache: &AgyQuotaCache) -> ProviderQuotaSnapshot {
     cache
-        .get_or_fetch_with(Instant::now(), fetch_agy_quota)
+        .get_or_fetch_with_clock(Instant::now, fetch_agy_quota)
         .await
 }
 
@@ -358,5 +375,32 @@ mod tests {
         };
         assert_eq!(third.plan_label.as_deref(), Some("third"));
         assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+        // 验证节流时间戳取自 fetch 完成后，且 clear() 立即穿透节流缓存。
+        let clock = Arc::new(std::sync::Mutex::new(t0 + Duration::from_secs(200)));
+        let c1 = Arc::clone(&clock);
+        let c2 = Arc::clone(&clock);
+        let _ = cache
+            .get_or_fetch_with_clock(
+                move || *c1.lock().unwrap(),
+                move || async move {
+                    *c2.lock().unwrap() = t0 + Duration::from_secs(210);
+                    make_snap("after-slow-fetch")
+                },
+            )
+            .await;
+        let cached = cache
+            .get_or_fetch_with(t0 + Duration::from_secs(265), || async {
+                make_snap("should-not-run")
+            })
+            .await;
+        assert_eq!(cached.plan_label.as_deref(), Some("after-slow-fetch"));
+        cache.clear().await;
+        let bypassed = cache
+            .get_or_fetch_with(t0 + Duration::from_secs(266), || async {
+                make_snap("fresh-after-clear")
+            })
+            .await;
+        assert_eq!(bypassed.plan_label.as_deref(), Some("fresh-after-clear"));
     }
 }

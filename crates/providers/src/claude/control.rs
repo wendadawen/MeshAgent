@@ -369,7 +369,8 @@ pub(super) async fn resolve_control_response(
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("Claude 控制指令被拒绝");
-        let _ = waiter.send(Err(ProviderError::Process(detail.to_owned())));
+        let detail = redact_mcp_secrets(detail, &state.mcp_servers);
+        let _ = waiter.send(Err(ProviderError::Process(detail)));
     } else {
         let _ = waiter.send(Ok(resp.clone()));
     }

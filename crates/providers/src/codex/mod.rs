@@ -55,10 +55,17 @@ impl CodexDriver {
     }
 }
 
+const CODEX_LABEL: &str = "Codex CLI";
+const CODEX_PROTOCOL: &str = "JSON-RPC";
+
 #[async_trait]
 impl SessionDriver for CodexDriver {
     fn kind(&self) -> ProviderKind {
         ProviderKind::Codex
+    }
+
+    fn display_meta(&self) -> (&'static str, &'static str) {
+        (CODEX_LABEL, CODEX_PROTOCOL)
     }
 
     async fn probe(&self) -> ProviderInfo {
@@ -111,7 +118,7 @@ pub(super) async fn with_probe_rpc<T>(
 
 async fn probe_codex_cli() -> ProviderInfo {
     let Ok(bin) = find_codex_bin() else {
-        return unavailable_provider_info(ProviderKind::Codex, "Codex CLI", "JSON-RPC");
+        return unavailable_provider_info(ProviderKind::Codex, CODEX_LABEL, CODEX_PROTOCOL);
     };
     let (version, models) = tokio::join!(
         probe_cli_version(&bin, PROBE_TIMEOUT),
@@ -120,8 +127,8 @@ async fn probe_codex_cli() -> ProviderInfo {
     let default_model = models.first().map(|m| m.id.clone());
     ProviderInfo {
         kind: ProviderKind::Codex,
-        label: "Codex CLI".into(),
-        protocol: "JSON-RPC".into(),
+        label: CODEX_LABEL.into(),
+        protocol: CODEX_PROTOCOL.into(),
         available: true,
         version,
         default_model,

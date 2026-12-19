@@ -432,6 +432,7 @@ async fn native_steer_and_session_resume_priority() {
             saved_id: Some("sid-old".into()),
             cwd: "/tmp",
             mcp_json: &json!([]),
+            mcp_servers: &[],
             prompt_mode: None,
             system_prompt: None,
             can_resume: true,

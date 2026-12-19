@@ -19,7 +19,9 @@ use crate::acp::map::{
     detect_resume_capability, detect_system_prompt_mode, map_mcp_servers, merge_session_meta,
     parse_permission_request, permission_outcome,
 };
-use crate::acp::models::{AcpModel, default_resolve_model, parse_available_models};
+use crate::acp::models::{
+    AcpModel, default_resolve_model, parse_available_models, parse_default_model,
+};
 use crate::acp::prompt::ActivePrompt;
 use crate::acp::question_flow::{
     PendingQuestion, cancel_pending_questions, handle_elicitation, handle_interaction_question,
@@ -29,7 +31,9 @@ use crate::session_kit::{
     ConnClosed, ConnSlot, LiveProcess, PendingMap, TurnFlags, emit_turn_finished, on_conn_closed,
     publish_external_id,
 };
-use crate::stdio::jsonrpc::{JsonRpcClient, RpcFailure, RpcInbound, RpcResponseWaiter};
+use crate::stdio::jsonrpc::{
+    JsonRpcClient, JsonRpcLaunch, RpcFailure, RpcInbound, RpcResponseWaiter, mcp_redactor,
+};
 use crate::traits::{DriverEvent, ProviderError};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -45,15 +49,22 @@ pub(super) struct PendingApproval {
 }
 
 pub(super) struct SteerHandle {
+    pub turn_gen: u64,
     pub rpc: Arc<JsonRpcClient>,
     pub session_id: String,
     pub tx: mpsc::UnboundedSender<oneshot::Receiver<Option<RpcResponseWaiter>>>,
+}
+
+pub(super) enum SyncOutcome {
+    Applied,
+    NeedsReconnect,
 }
 
 pub(super) struct LiveConn {
     pub rpc: Arc<JsonRpcClient>,
     pub session_id: String,
     available_models: Vec<AcpModel>,
+    default_model: Option<String>,
     parameterized: bool,
     pub native_steer: bool,
     applied_model: Mutex<Option<DesiredModel>>,
@@ -82,11 +93,17 @@ impl LiveConn {
             rpc,
             session_id,
             available_models: Vec::new(),
+            default_model: None,
             parameterized: false,
             native_steer: false,
             applied_model: Mutex::new(None),
             used_allow_always: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn with_default_model(mut self, model: impl Into<String>) -> Self {
+        self.default_model = Some(model.into());
+        self
     }
 }
 
@@ -119,9 +136,9 @@ pub(super) struct AcpState {
 }
 
 impl AcpState {
-    /// 若当前处于 `Ask` 模式且存活连接曾放行过 `allow_always`，立即关闭该连接清除永久放行缓存并广播 `alive: false`。
-    /// 调用方须自行确保当前时机允许关闭连接（如 `set_permission` 在空闲态调用，或 `run_turn` 轮末 / `execute_turn` 轮首调用）。
+    /// 若当前处于 `Ask` 模式且存活连接曾放行过 `allow_always`，在 `ready_gate` 下关闭该连接清除永久放行缓存。
     pub(super) async fn reset_allow_always_conn(&self) {
+        let _ready = self.ready_gate.lock().await;
         if *self.permission.lock().await == PermissionMode::Ask
             && let Some(live) = self.conn.get().await
             && live.used_allow_always.swap(false, Ordering::SeqCst)
@@ -159,12 +176,18 @@ impl AcpState {
         let cwd_text = utf8_path(&self.cwd)?;
         let saved_id = self.external_id.lock().await.clone();
         let (rpc, init, guard) = JsonRpcClient::launch_with_init(
-            &bin,
-            &args,
-            &self.cwd,
-            &launch_env,
-            json!({ "protocolVersion": 1, "clientCapabilities": client_capabilities() }),
-            INIT_TIMEOUT,
+            JsonRpcLaunch {
+                bin: &bin,
+                args: &args,
+                cwd: &self.cwd,
+                env: &launch_env,
+                init_params: json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": client_capabilities()
+                }),
+                timeout: INIT_TIMEOUT,
+                redactor: mcp_redactor(&self.mcp_servers),
+            },
             |rpc, inbound_rx| {
                 tokio::spawn(pump_inbound(Arc::clone(self), rpc, inbound_rx));
             },
@@ -182,6 +205,7 @@ impl AcpState {
                 saved_id,
                 cwd: &cwd_text,
                 mcp_json: &mcp_json,
+                mcp_servers: &self.mcp_servers,
                 prompt_mode,
                 system_prompt: self.system_prompt.as_deref(),
                 can_resume,
@@ -214,6 +238,7 @@ impl AcpState {
             rpc: Arc::clone(&rpc),
             session_id: session_id.clone(),
             available_models,
+            default_model: parse_default_model(&session_res),
             parameterized: super::parameters::available(&session_res),
             native_steer,
             applied_model: Mutex::new(None),
@@ -240,23 +265,57 @@ impl AcpState {
         Ok(live)
     }
 
-    pub(super) async fn sync_model(&self, live: &LiveConn) -> Result<(), ProviderError> {
+    pub(super) async fn sync_model(&self, live: &LiveConn) -> Result<SyncOutcome, ProviderError> {
         let desired = self.desired_model.lock().await.clone();
         self.sync_model_to(live, &desired).await
+    }
+
+    async fn apply_remote_model(
+        &self,
+        live: &LiveConn,
+        resolved: &str,
+        desired: &DesiredModel,
+    ) -> Result<(), ProviderError> {
+        if live.parameterized {
+            super::parameters::apply(live, resolved, desired).await
+        } else {
+            live.rpc
+                .call(
+                    "session/set_model",
+                    json!({ "sessionId": live.session_id, "modelId": resolved }),
+                    Some(CONTROL_TIMEOUT),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|err| {
+                    ProviderError::Process(redact_mcp_secrets(
+                        &format!("ACP 切换模型 `{resolved}` 失败: {err}"),
+                        &self.mcp_servers,
+                    ))
+                })
+        }
     }
 
     pub(super) async fn sync_model_to(
         &self,
         live: &LiveConn,
         desired: &DesiredModel,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<SyncOutcome, ProviderError> {
         let mut applied = live.applied_model.lock().await;
         if applied.as_ref() == Some(desired) {
-            return Ok(());
+            return Ok(SyncOutcome::Applied);
         }
         let req_trimmed = desired.model.trim();
         if req_trimmed.is_empty() || req_trimmed == "default" {
-            return Ok(());
+            let had_explicit = applied.take().is_some();
+            if !had_explicit {
+                return Ok(SyncOutcome::Applied);
+            }
+            if let Some(default_id) = live.default_model.as_deref() {
+                self.apply_remote_model(live, default_id, desired).await?;
+                return Ok(SyncOutcome::Applied);
+            }
+            return Ok(SyncOutcome::NeedsReconnect);
         }
         let resolved = default_resolve_model(
             req_trimmed,
@@ -275,22 +334,9 @@ impl AcpState {
         };
         // 切换可能只完成部分选项，失败时不能继续信任旧缓存。
         *applied = None;
-        if live.parameterized {
-            super::parameters::apply(live, &resolved, desired).await?;
-        } else {
-            live.rpc
-                .call(
-                    "session/set_model",
-                    json!({ "sessionId": live.session_id, "modelId": resolved }),
-                    Some(CONTROL_TIMEOUT),
-                )
-                .await
-                .map_err(|err| {
-                    ProviderError::Process(format!("ACP 切换模型 `{resolved}` 失败: {err}"))
-                })?;
-        }
+        self.apply_remote_model(live, &resolved, desired).await?;
         *applied = Some(desired.clone());
-        Ok(())
+        Ok(SyncOutcome::Applied)
     }
 
     pub(super) async fn cancel_pending_approvals(&self) {
@@ -316,10 +362,49 @@ pub(super) struct OpenSessionReq<'a> {
     pub saved_id: Option<String>,
     pub cwd: &'a str,
     pub mcp_json: &'a Value,
+    pub mcp_servers: &'a [ExternalMcpServer],
     pub prompt_mode: Option<AcpSystemPromptMode>,
     pub system_prompt: Option<&'a str>,
     pub can_resume: bool,
     pub extra_meta: Option<&'a Value>,
+}
+
+async fn try_existing_session(
+    rpc: &JsonRpcClient,
+    method: &str,
+    existing_id: &str,
+    req: &OpenSessionReq<'_>,
+) -> Result<Result<Value, String>, ProviderError> {
+    let mut params = json!({
+        "sessionId": existing_id,
+        "cwd": req.cwd,
+        "mcpServers": req.mcp_json,
+    });
+    attach_session_context(
+        &mut params,
+        req.prompt_mode,
+        req.system_prompt,
+        req.extra_meta,
+    );
+    match rpc
+        .call_detailed(method, params, Some(SESSION_TIMEOUT))
+        .await
+    {
+        Ok(res) => {
+            if let Some(actual) = res.get("sessionId")
+                && actual.as_str() != Some(existing_id)
+            {
+                return Err(ProviderError::Process(
+                    "ACP 续聊返回了不同的会话编号，已拒绝继续".into(),
+                ));
+            }
+            Ok(Ok(res))
+        }
+        Err(RpcFailure::Remote(err)) if !rpc.is_closed() => {
+            Ok(Err(redact_mcp_secrets(&err.to_string(), req.mcp_servers)))
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 pub(super) async fn open_or_load_session(
@@ -327,69 +412,21 @@ pub(super) async fn open_or_load_session(
     req: OpenSessionReq<'_>,
 ) -> Result<(String, Value, Option<String>), ProviderError> {
     let mut reset_reason = None;
-    if let Some(existing_id) = req.saved_id {
+    if let Some(existing_id) = req.saved_id.as_deref() {
         if req.can_resume {
-            let mut params = json!({
-                "sessionId": existing_id,
-                "cwd": req.cwd,
-                "mcpServers": req.mcp_json,
-            });
-            attach_session_context(
-                &mut params,
-                req.prompt_mode,
-                req.system_prompt,
-                req.extra_meta,
-            );
-            match rpc
-                .call_detailed("session/resume", params, Some(SESSION_TIMEOUT))
-                .await
-            {
-                Ok(res) => {
-                    if let Some(actual) = res.get("sessionId")
-                        && actual.as_str() != Some(existing_id.as_str())
-                    {
-                        return Err(ProviderError::Process(
-                            "ACP 续聊返回了不同的会话编号，已拒绝继续".into(),
-                        ));
-                    }
-                    return Ok((existing_id, res, None));
+            match try_existing_session(rpc, "session/resume", existing_id, &req).await? {
+                Ok(res) => return Ok((existing_id.to_owned(), res, None)),
+                Err(redacted) => {
+                    warn!("ACP session/resume 失败，降级尝试 session/load: {redacted}");
                 }
-                Err(RpcFailure::Remote(err)) if !rpc.is_closed() => {
-                    warn!("ACP session/resume 失败，降级尝试 session/load: {err}");
-                }
-                Err(err) => return Err(err.into()),
             }
         }
-        let mut params = json!({
-            "sessionId": existing_id,
-            "cwd": req.cwd,
-            "mcpServers": req.mcp_json,
-        });
-        attach_session_context(
-            &mut params,
-            req.prompt_mode,
-            req.system_prompt,
-            req.extra_meta,
-        );
-        match rpc
-            .call_detailed("session/load", params, Some(SESSION_TIMEOUT))
-            .await
-        {
-            Ok(res) => {
-                if let Some(actual) = res.get("sessionId")
-                    && actual.as_str() != Some(existing_id.as_str())
-                {
-                    return Err(ProviderError::Process(
-                        "ACP 续聊返回了不同的会话编号，已拒绝继续".into(),
-                    ));
-                }
-                return Ok((existing_id, res, None));
+        match try_existing_session(rpc, "session/load", existing_id, &req).await? {
+            Ok(res) => return Ok((existing_id.to_owned(), res, None)),
+            Err(redacted) => {
+                warn!("ACP session/load 失败，回退新建会话: {redacted}");
+                reset_reason = Some(format!("ACP 续聊失败已重建会话: {redacted}"));
             }
-            Err(RpcFailure::Remote(err)) if !rpc.is_closed() => {
-                warn!("ACP session/load 失败，回退新建会话: {err}");
-                reset_reason = Some(format!("ACP 续聊失败已重建会话: {err}"));
-            }
-            Err(err) => return Err(err.into()),
         }
     }
     let mut params = json!({ "cwd": req.cwd, "mcpServers": req.mcp_json });
@@ -411,6 +448,16 @@ pub(super) async fn open_or_load_session(
     Ok((sid, res, reset_reason))
 }
 
+async fn owns_active_prompt(state: &AcpState, rpc: &Arc<JsonRpcClient>, params: &Value) -> bool {
+    !state.flags.is_cancelled()
+        && state
+            .active_prompt
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|p| p.owns(rpc, params))
+}
+
 pub(super) async fn pump_inbound(
     state: Arc<AcpState>,
     rpc: Arc<JsonRpcClient>,
@@ -429,14 +476,7 @@ pub(super) async fn pump_inbound(
             RpcInbound::Request { id, method, params }
                 if method == "session/request_permission" =>
             {
-                let cancelled = state.flags.is_cancelled();
-                let owned = state
-                    .active_prompt
-                    .lock()
-                    .await
-                    .as_ref()
-                    .is_some_and(|p| p.owns(&rpc, &params));
-                if owned && !cancelled {
+                if owns_active_prompt(&state, &rpc, &params).await {
                     handle_permission(&state, &rpc, id, &params).await;
                 } else {
                     let _ = rpc.reply_ok(id, cancelled_outcome()).await;
@@ -453,14 +493,7 @@ pub(super) async fn pump_inbound(
                 } else {
                     ElicitationEnvelope::LegacyNested
                 };
-                let cancelled = state.flags.is_cancelled();
-                let owned = state
-                    .active_prompt
-                    .lock()
-                    .await
-                    .as_ref()
-                    .is_some_and(|p| p.owns(&rpc, &params));
-                if owned && !cancelled {
+                if owns_active_prompt(&state, &rpc, &params).await {
                     handle_elicitation(&state, &rpc, id, &params, envelope).await;
                 } else {
                     let _ = rpc
@@ -496,6 +529,8 @@ pub(super) async fn pump_inbound(
                 if owned {
                     state.cancel_pending_approvals().await;
                     cancel_pending_questions(&state).await;
+                } else {
+                    rpc.shutdown().await;
                 }
                 break;
             }

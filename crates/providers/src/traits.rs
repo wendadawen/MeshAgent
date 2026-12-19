@@ -212,6 +212,12 @@ pub struct ProviderQuotaSnapshot {
 pub trait SessionDriver: Send + Sync {
     /// 厂商标识。
     fn kind(&self) -> ProviderKind;
+    /// 返回厂商的展示标签与协议名称（单一真源，供超时占位与探测降级复用）。
+    fn display_meta(&self) -> (&'static str, &'static str) {
+        (self.kind().as_str(), "")
+    }
+    /// 强制刷新前清空驱动私有冷却/节流缓存（如 `agy`），默认无操作。
+    async fn invalidate_probe_caches(&self) {}
     /// 探测 Hub 本机 CLI 可用状态、版本号与可选模型族列表。
     async fn probe(&self) -> ProviderInfo;
     /// 探测本机该厂商的登录态、套餐与官方剩余额度（各厂商独立封装在各自的 `quota.rs` 中，失败时安全降级）。

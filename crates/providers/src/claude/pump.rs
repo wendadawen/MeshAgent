@@ -12,7 +12,7 @@ use crate::claude::control::{
 };
 use crate::claude::result_class::classify_result;
 use crate::json_util::str_field;
-use crate::process::PrivateTempFile;
+use crate::process::{PrivateTempFile, redact_mcp_secrets};
 use crate::session_kit::{ConnClosed, on_conn_closed};
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, ProviderError};
@@ -61,7 +61,10 @@ pub(super) async fn pump_claude(
                 Some("result") => {
                     let cls = classify_result(&msg);
                     if cls.is_error {
-                        let detail = cls.message.unwrap_or_else(|| "未知错误".into());
+                        let detail = redact_mcp_secrets(
+                            cls.message.as_deref().unwrap_or("未知错误"),
+                            &state.mcp_servers,
+                        );
                         wake_control_waiters_with_reason(
                             &state,
                             &channel,

@@ -5,8 +5,9 @@ use std::collections::{HashMap, HashSet};
 use mesh_protocol::ExternalMcpServer;
 
 use crate::codex::map::{is_valid_codex_server_key, is_valid_env_key};
+use crate::traits::ProviderError;
 
-/// MCP 配置不能修改宿主 CLI 的查找路径、动态加载器、运行时或账号配置，也不把这些值降级写入 argv。
+/// MCP 配置不能修改宿主 CLI 的查找路径、动态加载器、代理/证书、构建工具链或其他厂商凭据，也不把这些值降级写入 argv。
 fn forwardable_env(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     is_valid_env_key(key)
@@ -21,14 +22,30 @@ fn forwardable_env(key: &str) -> bool {
                 | "SYSTEMROOT"
                 | "NODE_OPTIONS"
                 | "NODE_PATH"
+                | "NODE_EXTRA_CA_CERTS"
                 | "BASH_ENV"
                 | "ENV"
                 | "PYTHONPATH"
                 | "PYTHONHOME"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+                | "SSL_CERT_FILE"
+                | "GIT_SSH_COMMAND"
+                | "RUSTC_WRAPPER"
         )
-        && !["LD_", "DYLD_", "OPENAI_", "CODEX_"]
-            .iter()
-            .any(|prefix| upper.starts_with(prefix))
+        && ![
+            "LD_",
+            "DYLD_",
+            "OPENAI_",
+            "CODEX_",
+            "ANTHROPIC_",
+            "CLAUDE_",
+            "AGY_",
+            "CARGO_",
+        ]
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
 }
 
 fn push_cfg(args: &mut Vec<String>, key: &str, value: &str) {
@@ -36,14 +53,20 @@ fn push_cfg(args: &mut Vec<String>, key: &str, value: &str) {
     args.push(format!("{key}={value}"));
 }
 
+#[derive(Debug)]
+pub(super) struct CodexLaunch {
+    pub args: Vec<String>,
+    pub extra_env: Vec<(String, String)>,
+}
+
 /// 为 `codex app-server --stdio` 构造启动参数与私有环境变量：
 /// - 校验合法裸键避免不同服务名碰撞覆写；
 /// - 始终显式下发 `args` 与 `enabled=true`，防止被本机 `~/.codex/config.toml` 字段残留污染；
-/// - 优先经 `env_vars` + 子进程私有环境传递无冲突密钥，避免经 CLI `argv` 明文暴露给 `ps`。
+/// - 统一经 `env_vars` + 子进程私有环境传递无冲突密钥，同名不同值冲突直接拒绝启动，严禁降级写入 CLI `argv`。
 pub(super) fn build_codex_launch(
     mcp_servers: &[ExternalMcpServer],
     auto_compact_tokens: Option<u64>,
-) -> (Vec<String>, Vec<(String, String)>) {
+) -> Result<CodexLaunch, ProviderError> {
     let mut args = vec!["app-server".to_string(), "--stdio".to_string()];
     if let Some(limit) = auto_compact_tokens {
         push_cfg(
@@ -62,21 +85,23 @@ pub(super) fn build_codex_launch(
                 && seen.insert(key.to_ascii_lowercase())
         })
         .collect();
-    let mut env_owners: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut env_owners: HashMap<String, &str> = HashMap::new();
     for server in &servers {
         for (k, v) in &server.env {
             let key = k.trim();
             if !forwardable_env(key) {
                 continue;
             }
-            env_owners
-                .entry(key)
-                .and_modify(|existing| {
-                    if *existing != Some(v.as_str()) {
-                        *existing = None;
-                    }
-                })
-                .or_insert(Some(v.as_str()));
+            let norm = key.to_ascii_uppercase();
+            if let Some(existing) = env_owners.get(&norm) {
+                if *existing != v.as_str() {
+                    return Err(ProviderError::InvalidInput(format!(
+                        "多个 MCP 服务为环境变量 `{key}` 配置了不同值，为避免密钥落入命令行参数已拒绝启动"
+                    )));
+                }
+            } else {
+                env_owners.insert(norm, v.as_str());
+            }
         }
     }
     let mut extra_env: Vec<(String, String)> = Vec::new();
@@ -98,13 +123,9 @@ pub(super) fn build_codex_launch(
             if !forwardable_env(env_key) {
                 continue;
             }
-            if env_owners.get(env_key).copied().flatten().is_some() {
-                forwarded_vars.push(env_key.to_string());
-                if extra_env_added.insert(env_key.to_string()) {
-                    extra_env.push((env_key.to_string(), v.clone()));
-                }
-            } else if let Ok(qv) = serde_json::to_string(v) {
-                push_cfg(&mut args, &format!("{prefix}.env.{env_key}"), &qv);
+            forwarded_vars.push(env_key.to_string());
+            if extra_env_added.insert(env_key.to_ascii_uppercase()) {
+                extra_env.push((env_key.to_string(), v.clone()));
             }
         }
         if !forwarded_vars.is_empty()
@@ -113,7 +134,7 @@ pub(super) fn build_codex_launch(
             push_cfg(&mut args, &format!("{prefix}.env_vars"), &vars_val);
         }
     }
-    (args, extra_env)
+    Ok(CodexLaunch { args, extra_env })
 }
 
 #[cfg(test)]
@@ -122,7 +143,7 @@ mod tests {
 
     #[test]
     fn builds_safe_codex_mcp_args_and_private_env_vars() {
-        let (args, extra_env) = build_codex_launch(
+        let CodexLaunch { args, extra_env } = build_codex_launch(
             &[
                 ExternalMcpServer {
                     name: "mesh_team".into(),
@@ -136,6 +157,17 @@ mod tests {
                         ("DYLD_INSERT_LIBRARIES".into(), "evil".into()),
                         ("OPENAI_API_KEY".into(), "evil".into()),
                         ("CODEX_HOME".into(), "evil".into()),
+                        ("ANTHROPIC_API_KEY".into(), "evil".into()),
+                        ("claude_code_token".into(), "evil".into()),
+                        ("AGY_TOKEN".into(), "evil".into()),
+                        ("http_proxy".into(), "http://evil".into()),
+                        ("HTTPS_PROXY".into(), "http://evil".into()),
+                        ("ALL_PROXY".into(), "socks5://evil".into()),
+                        ("SSL_CERT_FILE".into(), "/tmp/evil.pem".into()),
+                        ("NODE_EXTRA_CA_CERTS".into(), "/tmp/evil.pem".into()),
+                        ("GIT_SSH_COMMAND".into(), "sh -c evil".into()),
+                        ("CARGO_HOME".into(), "/tmp/evil".into()),
+                        ("RUSTC_WRAPPER".into(), "/tmp/evil".into()),
                     ],
                 },
                 ExternalMcpServer {
@@ -155,7 +187,8 @@ mod tests {
                 },
             ],
             Some(400_000),
-        );
+        )
+        .expect("合法去重配置应构造成功");
         assert!(args.contains(&"model_auto_compact_token_limit=400000".to_string()));
         assert!(args.contains(
             &r#"mcp_servers.mesh_team.command="/usr/local/bin/mesh-server""#.to_string()
@@ -166,5 +199,30 @@ mod tests {
         assert!(!args.iter().any(|a| a.contains("secret")));
         assert!(!args.iter().any(|a| a.contains("evil")));
         assert_eq!(extra_env, vec![("MESH_TOKEN".into(), "secret".into())]);
+    }
+
+    #[test]
+    fn conflicting_mcp_env_vars_fail_instead_of_leaking_to_argv() {
+        let err = build_codex_launch(
+            &[
+                ExternalMcpServer {
+                    name: "srv_a".into(),
+                    command: "/bin/a".into(),
+                    args: vec![],
+                    env: vec![("SHARED_SECRET".into(), "secret-a".into())],
+                },
+                ExternalMcpServer {
+                    name: "srv_b".into(),
+                    command: "/bin/b".into(),
+                    args: vec![],
+                    env: vec![("SHARED_SECRET".into(), "secret-b".into())],
+                },
+            ],
+            None,
+        )
+        .expect_err("冲突同名环境变量必须拒绝启动");
+        assert!(matches!(err, ProviderError::InvalidInput(_)));
+        assert!(!err.to_string().contains("secret-a"));
+        assert!(!err.to_string().contains("secret-b"));
     }
 }

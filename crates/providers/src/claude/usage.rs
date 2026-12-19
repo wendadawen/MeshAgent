@@ -10,6 +10,38 @@ use crate::quota::{normalize_epoch_ms, quota_bucket, slugify, used_to_remaining}
 const FIVE_HOUR_MINS: u64 = 300;
 const WEEK_MINS: u64 = 10_080;
 
+/// Claude 官方限额窗口元信息单一真源（供 `usage.rs` 与 `quota.rs` 共用）。
+pub(super) const CLAUDE_WINDOW_META: &[(&str, &str, u64, &str)] = &[
+    ("five_hour", "global", FIVE_HOUR_MINS, "5 小时"),
+    ("seven_day", "global", WEEK_MINS, "7 天"),
+    ("seven_day_sonnet", "sonnet", WEEK_MINS, "7 天 (Sonnet)"),
+    ("seven_day_opus", "opus", WEEK_MINS, "7 天 (Opus)"),
+];
+
+/// 解析合法非负有限利用率数值，过滤 `NaN` / `±inf` / 负数。
+pub(super) fn parse_valid_utilization(val: Option<&Value>) -> Option<f64> {
+    val.and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// 构造模型专属 7 天窗口的统一 `(id, scope)` 标识。
+pub(super) fn scoped_seven_day_bucket_meta(name: &str) -> (String, String) {
+    let slug = slugify(name);
+    if slug.is_empty() {
+        ("seven_day_scoped".to_owned(), "scoped".to_owned())
+    } else {
+        (format!("seven_day_{slug}"), slug)
+    }
+}
+
+/// 判断 `get_usage` 控制回包是否明确声明账号无限额窗口（`rate_limits_available: false`）。
+pub(super) fn is_rate_limits_unavailable(resp: &Value) -> bool {
+    unwrap_control_payload(resp)
+        .get("rate_limits_available")
+        .and_then(Value::as_bool)
+        == Some(false)
+}
+
 fn parse_reset_timestamp(val: Option<&Value>) -> Option<i64> {
     let val = val?;
     if let Some(ts) = val.as_i64() {
@@ -69,12 +101,8 @@ fn parse_spend_bucket(rate_limits: &Value) -> Option<QuotaBucket> {
             .and_then(Value::as_f64)
             .zip(e.get("monthly_limit").and_then(Value::as_f64))
             .and_then(|(u, l)| percent_from_ratio(u, l));
-        by_ratio.or_else(|| {
-            e.get("utilization")
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .map(|v| v.clamp(0.0, 100.0))
-        })
+        by_ratio
+            .or_else(|| parse_valid_utilization(e.get("utilization")).map(|v| v.clamp(0.0, 100.0)))
     });
     if zero_spend_cap && used_pct.is_none() {
         return Some(quota_bucket(
@@ -115,21 +143,11 @@ pub(super) fn parse_get_usage_response(resp: &Value) -> (Vec<QuotaBucket>, Optio
         return (Vec::new(), None);
     };
     let mut buckets = Vec::new();
-    let fixed: &[(&str, &str, u64, &str)] = &[
-        ("five_hour", "global", FIVE_HOUR_MINS, "5 小时"),
-        ("seven_day", "global", WEEK_MINS, "7 天"),
-        ("seven_day_sonnet", "sonnet", WEEK_MINS, "7 天 (Sonnet)"),
-        ("seven_day_opus", "opus", WEEK_MINS, "7 天 (Opus)"),
-    ];
-    for &(id, scope, mins, label) in fixed {
+    for &(id, scope, mins, label) in CLAUDE_WINDOW_META {
         let Some(win) = rl.get(id).filter(|v| v.is_object()) else {
             continue;
         };
-        let Some(util) = win
-            .get("utilization")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && *v >= 0.0)
-        else {
+        let Some(util) = parse_valid_utilization(win.get("utilization")) else {
             continue;
         };
         let resets_at = parse_reset_timestamp(win.get("resets_at").or_else(|| win.get("resetsAt")));
@@ -152,20 +170,10 @@ pub(super) fn parse_get_usage_response(resp: &Value) -> (Vec<QuotaBucket>, Optio
             else {
                 continue;
             };
-            let Some(util) = entry
-                .get("utilization")
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite() && *v >= 0.0)
-            else {
+            let Some(util) = parse_valid_utilization(entry.get("utilization")) else {
                 continue;
             };
-            let slug = slugify(name);
-            let id = if slug.is_empty() {
-                "seven_day_scoped".to_owned()
-            } else {
-                format!("seven_day_{slug}")
-            };
-            let scope = if slug.is_empty() { "scoped" } else { &slug };
+            let (id, scope) = scoped_seven_day_bucket_meta(name);
             let resets_at =
                 parse_reset_timestamp(entry.get("resets_at").or_else(|| entry.get("resetsAt")));
             buckets.push(quota_bucket(

@@ -125,90 +125,83 @@ impl ClaudeState {
         self: &Arc<Self>,
     ) -> Result<Arc<NdjsonChannel>, ProviderError> {
         let _ready = self.ready_gate.lock().await;
-        loop {
-            self.flags.ensure_running()?;
-            let (desired_model, desired_effort, desired_fast, desired_thinking, existing) = {
-                let m = self.model_state.lock().await;
-                let target = super::claude_wire_model(&m.model, m.context_tier.as_deref());
-                let existing = self.channel.get_alive().await;
-                if let Some(ref ch) = existing
-                    && can_apply_flag_settings_live(
-                        m.applied_effort.as_deref(),
-                        m.effort.as_deref(),
-                        m.applied_thinking,
-                        m.thinking,
-                    )
-                    && m.applied_model == target
-                    && m.applied_effort == m.effort
-                    && m.applied_fast == Some(m.fast)
-                {
-                    return Ok(Arc::clone(ch));
-                }
-                (target, m.effort.clone(), m.fast, m.thinking, existing)
-            };
-            // 在锁外执行控制请求与进程回收，避免慢 I/O 堵塞并发 `set_model` / `interrupt`。
-            if let Some(existing) = existing {
-                match self
-                    .reconcile_live_selection(
-                        &existing,
-                        &desired_model,
-                        desired_effort.as_deref(),
-                        desired_fast,
-                        desired_thinking,
-                    )
-                    .await?
-                {
-                    ReconcileOutcome::Applied => continue,
-                    ReconcileOutcome::NeedsRestart => {
-                        self.detach_channel_and_reset_applied(&existing).await;
-                    }
-                }
+        self.flags.ensure_running()?;
+        let (desired_model, desired_effort, desired_fast, desired_thinking, existing) = {
+            let m = self.model_state.lock().await;
+            let target = super::claude_wire_model(&m.model, m.context_tier.as_deref());
+            let existing = self.channel.get_alive().await;
+            if let Some(ref ch) = existing
+                && can_apply_flag_settings_live(
+                    m.applied_effort.as_deref(),
+                    m.effort.as_deref(),
+                    m.applied_thinking,
+                    m.thinking,
+                )
+                && m.applied_model == target
+                && m.applied_effort == m.effort
+                && m.applied_fast == Some(m.fast)
+            {
+                return Ok(Arc::clone(ch));
             }
-            let saved_id = self.external_id.lock().await.clone();
-            let mut reset_reason = None;
-            let (channel, activate_tx) = match self
-                .spawn_and_init(
-                    saved_id.as_deref(),
+            (target, m.effort.clone(), m.fast, m.thinking, existing)
+        };
+        if let Some(existing) = existing {
+            match self
+                .reconcile_live_selection(
+                    &existing,
                     &desired_model,
                     desired_effort.as_deref(),
                     desired_fast,
                     desired_thinking,
                 )
-                .await
-            {
-                Ok(pair) => pair,
-                Err(err)
-                    if saved_id.is_some()
-                        && !self.flags.is_stopped()
-                        && resume_session_missing(&err) =>
-                {
-                    reset_reason = Some(format!("Claude 续聊失败，已自动回退新建会话: {err}"));
-                    self.spawn_and_init(
-                        None,
-                        &desired_model,
-                        desired_effort.as_deref(),
-                        desired_fast,
-                        desired_thinking,
-                    )
-                    .await?
-                }
-                Err(err) => return Err(err),
-            };
-            if let Some(live) = self
-                .install_channel(LaunchedChannel {
-                    channel,
-                    activate_tx,
-                    model: desired_model,
-                    effort: desired_effort,
-                    fast: desired_fast,
-                    thinking: desired_thinking,
-                    reset_reason,
-                })
                 .await?
             {
-                return Ok(live);
+                ReconcileOutcome::Applied => return Ok(existing),
+                ReconcileOutcome::NeedsRestart => {
+                    self.detach_channel_and_reset_applied(&existing).await;
+                }
             }
         }
+        let saved_id = self.external_id.lock().await.clone();
+        let mut reset_reason = None;
+        let (channel, activate_tx) = match self
+            .spawn_and_init(
+                saved_id.as_deref(),
+                &desired_model,
+                desired_effort.as_deref(),
+                desired_fast,
+                desired_thinking,
+            )
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err)
+                if saved_id.is_some()
+                    && !self.flags.is_stopped()
+                    && resume_session_missing(&err) =>
+            {
+                reset_reason = Some(format!("Claude 续聊失败，已自动回退新建会话: {err}"));
+                self.spawn_and_init(
+                    None,
+                    &desired_model,
+                    desired_effort.as_deref(),
+                    desired_fast,
+                    desired_thinking,
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
+        self.install_channel(LaunchedChannel {
+            channel,
+            activate_tx,
+            model: desired_model,
+            effort: desired_effort,
+            fast: desired_fast,
+            thinking: desired_thinking,
+            reset_reason,
+        })
+        .await
     }
 
     /// 锁外同步在线通道的模型与 `apply_flag_settings` 参数（由 `ready_gate` 串行保护）。
@@ -294,70 +287,25 @@ impl ClaudeState {
     async fn install_channel(
         &self,
         launched: LaunchedChannel,
-    ) -> Result<Option<Arc<NdjsonChannel>>, ProviderError> {
+    ) -> Result<Arc<NdjsonChannel>, ProviderError> {
         let LaunchedChannel {
             channel,
             activate_tx,
-            model: mut applied_model,
-            effort: launched_effort,
-            fast: mut applied_fast,
-            thinking: launched_thinking,
+            model,
+            effort,
+            fast,
+            thinking,
             reset_reason,
         } = launched;
-        loop {
-            let (need_model, need_fast) = {
-                let m = self.model_state.lock().await;
-                if m.effort != launched_effort || m.thinking != launched_thinking {
-                    drop(m);
-                    channel.shutdown().await;
-                    return Ok(None);
-                }
-                let target = super::claude_wire_model(&m.model, m.context_tier.as_deref());
-                (
-                    (target != applied_model).then_some(target),
-                    (m.fast != applied_fast).then_some(m.fast),
-                )
-            };
-            if let Some(target) = need_model {
-                if let Err(err) = self.apply_model(&channel, &target).await {
-                    channel.shutdown().await;
-                    return Err(err);
-                }
-                applied_model = target;
-                continue;
-            }
-            if let Some(next_fast) = need_fast {
-                if let Err(err) = self
-                    .apply_flag_settings(&channel, launched_effort.as_deref(), next_fast)
-                    .await
-                {
-                    channel.shutdown().await;
-                    if is_flag_settings_unsupported(&err) {
-                        return Ok(None);
-                    }
-                    return Err(err);
-                }
-                applied_fast = next_fast;
-                continue;
-            }
+        self.channel
+            .install(Arc::clone(&channel), &self.flags)
+            .await?;
+        {
             let mut m = self.model_state.lock().await;
-            if m.effort != launched_effort || m.thinking != launched_thinking {
-                drop(m);
-                channel.shutdown().await;
-                return Ok(None);
-            }
-            let target = super::claude_wire_model(&m.model, m.context_tier.as_deref());
-            if target != applied_model || m.fast != applied_fast {
-                continue;
-            }
-            self.channel
-                .install(Arc::clone(&channel), &self.flags)
-                .await?;
-            m.applied_effort = launched_effort;
-            m.applied_fast = Some(applied_fast);
-            m.applied_thinking = Some(launched_thinking);
-            m.applied_model = applied_model;
-            break;
+            m.applied_effort = effort;
+            m.applied_fast = Some(fast);
+            m.applied_thinking = Some(thinking);
+            m.applied_model = model;
         }
         if let Some(reason) = reset_reason {
             *self.external_id.lock().await = None;
@@ -369,7 +317,7 @@ impl ClaudeState {
         let _ = self
             .events
             .send(DriverEvent::ProcessStateChanged { alive: true });
-        Ok(Some(channel))
+        Ok(channel)
     }
 
     async fn spawn_and_init(

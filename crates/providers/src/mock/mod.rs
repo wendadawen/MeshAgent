@@ -24,6 +24,10 @@ impl SessionDriver for MockDriver {
         ProviderKind::Mock
     }
 
+    fn display_meta(&self) -> (&'static str, &'static str) {
+        ("Mock (测试)", "Mock")
+    }
+
     async fn probe(&self) -> ProviderInfo {
         ProviderInfo {
             kind: ProviderKind::Mock,

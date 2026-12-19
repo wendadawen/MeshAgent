@@ -115,14 +115,19 @@ async fn deliver(
         let error = classified
             .filter(|_| !cancelled)
             .map(|c| redacted_error(c.code, &c.detail, &state.mcp_servers));
-        if let Some(reason) = reset_reason {
-            state.clear_thread_and_emit_reset(reason).await;
-        }
+        let detached = if should_reset {
+            state.detach_stale_for_reset(rpc, reset_reason).await
+        } else {
+            None
+        };
         state
             .finish_turn(turn_gen, ok && !cancelled, cancelled, error)
             .await;
-        if should_reset {
-            state.detach_stale_conn(rpc).await;
+        if let Some(detached) = detached {
+            state
+                .conn
+                .shutdown_detached(detached, &state.events, &state.flags)
+                .await;
         }
         return;
     }
@@ -238,7 +243,9 @@ impl EarlyNotifications {
         matches!(frame, EarlyFrame::Notification { method, .. } if method == "turn/completed")
     }
 
-    fn push(&mut self, frame: EarlyFrame) {
+    /// 写入早期帧并返回因溢出被驱逐或直接拒收的反向请求 `id` 列表，由调用方锁外回发错误包避免远端挂死。
+    fn push(&mut self, frame: EarlyFrame) -> Vec<Value> {
+        let mut rejected_requests = Vec::new();
         let is_terminal = Self::is_terminal(&frame);
         let size = match &frame {
             EarlyFrame::Notification { method, params } => {
@@ -251,7 +258,10 @@ impl EarlyNotifications {
         };
         // 单帧超限且非终态时直接丢弃，避免清空已缓冲的正常前缀帧。
         if size > MAX_EARLY_BYTES && !is_terminal {
-            return;
+            if let EarlyFrame::Request { id, .. } = frame {
+                rejected_requests.push(id);
+            }
+            return rejected_requests;
         }
         while self.frames.len() >= MAX_EARLY_FRAMES
             || self.bytes.saturating_add(size) > MAX_EARLY_BYTES
@@ -265,21 +275,40 @@ impl EarlyNotifications {
                 .or_else(|| self.frames.iter().position(|(f, _)| !Self::is_terminal(f)));
             let Some(idx) = pos else {
                 if !is_terminal {
-                    return;
+                    if let EarlyFrame::Request { id, .. } = frame {
+                        rejected_requests.push(id);
+                    }
+                    return rejected_requests;
                 }
                 break;
             };
-            let Some((_, removed)) = self.frames.remove(idx) else {
+            let Some((removed_frame, removed)) = self.frames.remove(idx) else {
                 break;
             };
+            if let EarlyFrame::Request { id, .. } = removed_frame {
+                rejected_requests.push(id);
+            }
             self.bytes = self.bytes.saturating_sub(removed);
         }
         if is_terminal && size > MAX_EARLY_BYTES {
-            self.frames.clear();
+            for (removed_frame, _) in self.frames.drain(..) {
+                if let EarlyFrame::Request { id, .. } = removed_frame {
+                    rejected_requests.push(id);
+                }
+            }
             self.bytes = 0;
         }
         self.bytes = self.bytes.saturating_add(size);
         self.frames.push_back((frame, size));
+        rejected_requests
+    }
+}
+
+async fn reply_evicted_requests(rpc: &JsonRpcClient, ids: Vec<Value>) {
+    for id in ids {
+        let _ = rpc
+            .reply_error(id, -32603, "开轮缓冲溢出，已拒绝过载反向请求")
+            .await;
     }
 }
 
@@ -302,18 +331,24 @@ pub(super) async fn route_notification(
         super::conn::handle_thread_closed(state, rpc).await;
         return;
     }
-    {
+    let queued_evicted = {
         let mut gate = state.start_gate.lock().await;
         if turn_gen != state.flags.current() {
             return;
         }
         if let Some(early) = gate.as_mut() {
-            if native_id(&method, &params).is_some() {
-                early.push(EarlyFrame::Notification { method, params });
-            }
+            let evicted = if native_id(&method, &params).is_some() {
+                early.push(EarlyFrame::Notification { method, params })
+            } else {
+                Vec::new()
+            };
+            drop(gate);
+            reply_evicted_requests(rpc, evicted).await;
             return;
         }
-    }
+        false
+    };
+    let _ = queued_evicted;
     deliver(state, rpc, method, params, turn_gen).await;
 }
 
@@ -333,7 +368,9 @@ pub(super) async fn route_request(
             return;
         }
         if let Some(early) = gate.as_mut() {
-            early.push(EarlyFrame::Request { id, method, params });
+            let evicted = early.push(EarlyFrame::Request { id, method, params });
+            drop(gate);
+            reply_evicted_requests(rpc, evicted).await;
             return;
         }
     }

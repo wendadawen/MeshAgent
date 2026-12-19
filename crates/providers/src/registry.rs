@@ -3,14 +3,16 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use mesh_protocol::{ProviderInfo, ProviderKind, ProviderQuota};
+use mesh_protocol::{ProviderInfo, ProviderKind};
 use tokio::sync::{Mutex, watch};
 
 use crate::quota::now_epoch_ms;
 use crate::registry_cache::{
-    DiskProviderCache, cache_file_path, load_disk_cache, write_disk_cache_atomic,
+    CachedProbe, CachedQuota, build_disk_cache, cache_file_path, load_warm_caches,
+    write_disk_cache_atomic,
 };
 use crate::traits::{ProviderQuotaSnapshot, SessionDriver};
 
@@ -19,132 +21,92 @@ const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
 const MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const QUOTA_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 
-#[derive(Clone)]
-struct CachedProbe {
-    at: Instant,
-    checked_at: i64,
-    disk_warm: bool,
-    info: ProviderInfo,
+type InflightMap<T> =
+    Arc<std::sync::Mutex<HashMap<ProviderKind, (u64, watch::Receiver<Option<T>>)>>>;
+
+/// RAII 守卫：确保探测任务退出、取消或 panic 时同步移除对应 `flight_id` 占位，防止永久锁死后续探测。
+struct InflightGuard<T> {
+    map: InflightMap<T>,
+    kind: ProviderKind,
+    id: u64,
 }
 
-#[derive(Clone)]
-struct CachedQuota {
-    checked_at: i64,
-    disk_warm: bool,
-    snapshot: ProviderQuotaSnapshot,
+impl<T> InflightGuard<T> {
+    fn clear(&self) {
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.get(&self.kind).is_some_and(|(id, _)| *id == self.id) {
+            guard.remove(&self.kind);
+        }
+    }
+}
+
+impl<T> Drop for InflightGuard<T> {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 struct RegistryState {
     cache_path: Option<PathBuf>,
     write_lock: Mutex<()>,
+    persist_seq: AtomicU64,
+    persisted_seq: watch::Sender<u64>,
+    next_flight_id: AtomicU64,
     cache: Mutex<HashMap<ProviderKind, CachedProbe>>,
     quota_cache: Mutex<HashMap<ProviderKind, CachedQuota>>,
-    inflight_models: Mutex<HashMap<ProviderKind, watch::Receiver<Option<ProviderInfo>>>>,
-    inflight_quotas: Mutex<HashMap<ProviderKind, watch::Receiver<Option<ProviderQuotaSnapshot>>>>,
+    inflight_models: InflightMap<ProviderInfo>,
+    inflight_quotas: InflightMap<ProviderQuotaSnapshot>,
     last_snapshot: Mutex<Option<Vec<ProviderInfo>>>,
 }
 
 impl RegistryState {
     fn new(cache_dir: Option<PathBuf>) -> Self {
-        let mut models = HashMap::new();
-        let mut quotas = HashMap::new();
         let cache_path = cache_dir.map(|dir| cache_file_path(&dir));
-        if let Some(path) = cache_path.as_deref() {
-            let disk = load_disk_cache(path);
-            let stale_at = Instant::now()
-                .checked_sub(PROBE_CACHE_TTL)
-                .unwrap_or_else(Instant::now);
-            for (kind, (checked_at, mut info)) in disk.providers {
-                if !info.available || info.models.is_empty() {
-                    continue;
-                }
-                info.stale = Some(true);
-                info.checked_at = Some(checked_at);
-                models.insert(
-                    kind,
-                    CachedProbe {
-                        at: stale_at,
-                        checked_at,
-                        disk_warm: true,
-                        info,
-                    },
-                );
-            }
-            for (kind, (checked_at, quota)) in disk.quotas {
-                if !quota.logged_in {
-                    continue;
-                }
-                quotas.insert(
-                    kind,
-                    CachedQuota {
-                        checked_at,
-                        disk_warm: true,
-                        snapshot: ProviderQuotaSnapshot {
-                            logged_in: true,
-                            plan_label: quota.plan_label,
-                            buckets: quota.buckets,
-                            checked_at: Some(checked_at),
-                            stale: Some(true),
-                            transient_failure: false,
-                            confirmed_logged_out: false,
-                        },
-                    },
-                );
-            }
-        }
+        let (models, quotas) = cache_path
+            .as_deref()
+            .map(|path| load_warm_caches(path, PROBE_CACHE_TTL))
+            .unwrap_or_default();
+        let (persisted_seq, _) = watch::channel(0);
         Self {
             cache_path,
             write_lock: Mutex::new(()),
+            persist_seq: AtomicU64::new(0),
+            persisted_seq,
+            next_flight_id: AtomicU64::new(1),
             cache: Mutex::new(models),
             quota_cache: Mutex::new(quotas),
-            inflight_models: Mutex::new(HashMap::new()),
-            inflight_quotas: Mutex::new(HashMap::new()),
+            inflight_models: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            inflight_quotas: Arc::new(std::sync::Mutex::new(HashMap::new())),
             last_snapshot: Mutex::new(None),
         }
     }
 
-    async fn persist_cache(&self) {
+    /// 异步调度串行化磁盘落盘，不阻塞并发探测等待者；同一时刻的多次变更自动合并为最新快照。
+    fn schedule_persist(self: &Arc<Self>) {
+        if self.cache_path.is_none() {
+            return;
+        }
+        let target_seq = self.persist_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            state.persist_cache(target_seq).await;
+        });
+    }
+
+    async fn persist_cache(&self, target_seq: u64) {
         let Some(path) = self.cache_path.clone() else {
             return;
         };
         let _guard = self.write_lock.lock().await;
-        let providers = {
-            let cache = self.cache.lock().await;
-            cache
-                .iter()
-                .filter(|(_, entry)| entry.info.available && !entry.info.models.is_empty())
-                .map(|(kind, entry)| {
-                    let mut info = entry.info.clone();
-                    info.stale = None;
-                    info.checked_at = Some(entry.checked_at);
-                    (*kind, (entry.checked_at, info))
-                })
-                .collect()
+        if *self.persisted_seq.borrow() >= target_seq {
+            return;
+        }
+        let current_seq = self.persist_seq.load(Ordering::SeqCst);
+        let disk = {
+            let models = self.cache.lock().await;
+            let quotas = self.quota_cache.lock().await;
+            build_disk_cache(&models, &quotas)
         };
-        let quotas = {
-            let cache = self.quota_cache.lock().await;
-            cache
-                .iter()
-                .filter(|(_, entry)| entry.snapshot.logged_in)
-                .map(|(kind, entry)| {
-                    (
-                        *kind,
-                        (
-                            entry.checked_at,
-                            ProviderQuota {
-                                provider: *kind,
-                                logged_in: true,
-                                plan_label: entry.snapshot.plan_label.clone(),
-                                buckets: entry.snapshot.buckets.clone(),
-                                checked_at: Some(entry.checked_at),
-                                stale: None,
-                            },
-                        ),
-                    )
-                })
-                .collect()
-        };
-        let disk = DiskProviderCache { providers, quotas };
         let path_for_log = path.clone();
         match tokio::task::spawn_blocking(move || write_disk_cache_atomic(&path, &disk)).await {
             Ok(Ok(())) => {}
@@ -155,6 +117,7 @@ impl RegistryState {
                 tracing::warn!(path = %path_for_log.display(), "厂商缓存落盘任务异常: {err}");
             }
         }
+        self.persisted_seq.send_replace(current_seq);
     }
 }
 
@@ -212,11 +175,19 @@ impl ProviderRegistry {
                 let d_model = Arc::clone(&driver);
                 let kind = *kind;
                 tokio::spawn(async move {
-                    let _ = probe_model_singleflight(Arc::clone(&state), kind, d_model).await;
+                    let _ =
+                        probe_model_singleflight(Arc::clone(&state), kind, d_model, false).await;
                     let _ = probe_quota_singleflight(state, kind, driver).await;
                 });
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn flush_persist_for_test(&self) {
+        let target = self.state.persist_seq.load(Ordering::SeqCst);
+        let mut rx = self.state.persisted_seq.subscribe();
+        let _ = rx.wait_for(|&done| done >= target).await;
     }
 
     /// 并发探测指定或全部已注册厂商的官方登录态、套餐与实时额度（支持并发合并、瞬态保旧与冷启秒出）。
@@ -245,13 +216,16 @@ impl ProviderRegistry {
                 })
             };
             if let Some(cached) = warm {
-                let _ = ensure_quota_flight(Arc::clone(&self.state), kind, driver).await;
+                let _ = ensure_quota_flight(Arc::clone(&self.state), kind, driver);
                 tasks.spawn(async move { (idx, kind, cached) });
                 continue;
             }
-            let state = Arc::clone(&self.state);
+            let rx = ensure_quota_flight(Arc::clone(&self.state), kind, driver);
             tasks.spawn(async move {
-                let snap = probe_quota_singleflight(state, kind, driver).await;
+                let snap = wait_flight(rx).await.unwrap_or(ProviderQuotaSnapshot {
+                    stale: Some(true),
+                    ..ProviderQuotaSnapshot::default()
+                });
                 (idx, kind, snap)
             });
         }
@@ -287,10 +261,10 @@ impl ProviderRegistry {
             }
         };
         if let Some(info) = warm {
-            let _ = ensure_model_flight(Arc::clone(&self.state), kind, driver).await;
+            let _ = ensure_model_flight(Arc::clone(&self.state), kind, driver, false);
             return Some(info);
         }
-        Some(probe_model_singleflight(Arc::clone(&self.state), kind, driver).await)
+        Some(probe_model_singleflight(Arc::clone(&self.state), kind, driver, false).await)
     }
 
     /// 并发探测全部已注册厂商的可用性与模型列表（命中有效缓存或冷启磁盘缓存时立即返回）。
@@ -298,7 +272,7 @@ impl ProviderRegistry {
         self.probe_with_policy(false).await.0
     }
 
-    /// 跳过缓存强制并发重探全部厂商，返回最新列表以及是否相对上次快照发生变化。
+    /// 跳过缓存与驱动私有冷却强制并发重探全部厂商，返回最新列表以及是否相对上次快照发生变化。
     pub async fn refresh_all(&self) -> (Vec<ProviderInfo>, bool) {
         self.probe_with_policy(true).await
     }
@@ -325,16 +299,23 @@ impl ProviderRegistry {
             if let Some((info, disk_warm)) = cached_hits.get(kind) {
                 collected.push((idx, info.clone()));
                 if *disk_warm && let Some(driver) = self.drivers.get(kind).cloned() {
-                    let _ = ensure_model_flight(Arc::clone(&self.state), *kind, driver).await;
+                    let _ = ensure_model_flight(Arc::clone(&self.state), *kind, driver, false);
                 }
                 continue;
             }
             if let Some(driver) = self.drivers.get(kind).cloned() {
-                let state = Arc::clone(&self.state);
+                if force_refresh {
+                    driver.invalidate_probe_caches().await;
+                }
+                let (label, protocol) = driver.display_meta();
+                let rx = ensure_model_flight(Arc::clone(&self.state), *kind, driver, force_refresh);
                 let kind = *kind;
-                tasks.spawn(
-                    async move { (idx, probe_model_singleflight(state, kind, driver).await) },
-                );
+                tasks.spawn(async move {
+                    let info = wait_flight(rx).await.unwrap_or_else(|| {
+                        crate::session_kit::unavailable_provider_info(kind, label, protocol)
+                    });
+                    (idx, info)
+                });
             }
         }
         while let Some(res) = tasks.join_next().await {
@@ -367,26 +348,39 @@ async fn wait_flight<T: Clone>(mut rx: watch::Receiver<Option<T>>) -> Option<T> 
     rx.borrow().clone()
 }
 
-async fn ensure_model_flight(
+fn ensure_model_flight(
     state: Arc<RegistryState>,
     kind: ProviderKind,
     driver: Arc<dyn SessionDriver>,
+    force_new: bool,
 ) -> watch::Receiver<Option<ProviderInfo>> {
-    let mut inflight = state.inflight_models.lock().await;
-    if let Some(existing) = inflight.get(&kind) {
+    let mut inflight = state
+        .inflight_models
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !force_new && let Some((_, existing)) = inflight.get(&kind) {
         return existing.clone();
     }
+    let flight_id = state.next_flight_id.fetch_add(1, Ordering::SeqCst);
     let (tx, rx) = watch::channel(None);
-    inflight.insert(kind, rx.clone());
+    inflight.insert(kind, (flight_id, rx.clone()));
+    drop(inflight);
+    let guard = InflightGuard {
+        map: Arc::clone(&state.inflight_models),
+        kind,
+        id: flight_id,
+    };
     let task_state = Arc::clone(&state);
     tokio::spawn(async move {
+        let _guard = guard;
         let probed = tokio::time::timeout(MODEL_PROBE_TIMEOUT, driver.probe()).await;
-        let (result, should_persist) = apply_model_probe(&task_state, kind, probed).await;
-        if should_persist {
-            task_state.persist_cache().await;
-        }
-        task_state.inflight_models.lock().await.remove(&kind);
+        let (result, should_persist) =
+            apply_model_probe(&task_state, kind, driver.as_ref(), probed).await;
+        _guard.clear();
         let _ = tx.send(Some(result));
+        if should_persist {
+            task_state.schedule_persist();
+        }
     });
     rx
 }
@@ -395,16 +389,19 @@ async fn probe_model_singleflight(
     state: Arc<RegistryState>,
     kind: ProviderKind,
     driver: Arc<dyn SessionDriver>,
+    force_new: bool,
 ) -> ProviderInfo {
-    let rx = ensure_model_flight(state, kind, driver).await;
+    let (label, protocol) = driver.display_meta();
+    let rx = ensure_model_flight(state, kind, driver, force_new);
     wait_flight(rx)
         .await
-        .unwrap_or_else(|| crate::session_kit::unavailable_provider_info(kind, kind.as_str(), ""))
+        .unwrap_or_else(|| crate::session_kit::unavailable_provider_info(kind, label, protocol))
 }
 
 async fn apply_model_probe(
     state: &RegistryState,
     kind: ProviderKind,
+    driver: &dyn SessionDriver,
     probed: Result<ProviderInfo, tokio::time::error::Elapsed>,
 ) -> (ProviderInfo, bool) {
     let now_ms = now_epoch_ms();
@@ -446,8 +443,9 @@ async fn apply_model_probe(
                     info
                 }
                 Err(_) => {
+                    let (label, protocol) = driver.display_meta();
                     let mut info =
-                        crate::session_kit::unavailable_provider_info(kind, kind.as_str(), "");
+                        crate::session_kit::unavailable_provider_info(kind, label, protocol);
                     info.stale = Some(true);
                     info
                 }
@@ -457,26 +455,37 @@ async fn apply_model_probe(
     }
 }
 
-async fn ensure_quota_flight(
+fn ensure_quota_flight(
     state: Arc<RegistryState>,
     kind: ProviderKind,
     driver: Arc<dyn SessionDriver>,
 ) -> watch::Receiver<Option<ProviderQuotaSnapshot>> {
-    let mut inflight = state.inflight_quotas.lock().await;
-    if let Some(existing) = inflight.get(&kind) {
+    let mut inflight = state
+        .inflight_quotas
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((_, existing)) = inflight.get(&kind) {
         return existing.clone();
     }
+    let flight_id = state.next_flight_id.fetch_add(1, Ordering::SeqCst);
     let (tx, rx) = watch::channel(None);
-    inflight.insert(kind, rx.clone());
+    inflight.insert(kind, (flight_id, rx.clone()));
+    drop(inflight);
+    let guard = InflightGuard {
+        map: Arc::clone(&state.inflight_quotas),
+        kind,
+        id: flight_id,
+    };
     let task_state = Arc::clone(&state);
     tokio::spawn(async move {
+        let _guard = guard;
         let probed = tokio::time::timeout(QUOTA_PROBE_TIMEOUT, driver.probe_quota()).await;
         let (result, should_persist) = apply_quota_probe(&task_state, kind, probed).await;
-        if should_persist {
-            task_state.persist_cache().await;
-        }
-        task_state.inflight_quotas.lock().await.remove(&kind);
+        _guard.clear();
         let _ = tx.send(Some(result));
+        if should_persist {
+            task_state.schedule_persist();
+        }
     });
     rx
 }
@@ -486,7 +495,7 @@ async fn probe_quota_singleflight(
     kind: ProviderKind,
     driver: Arc<dyn SessionDriver>,
 ) -> ProviderQuotaSnapshot {
-    let rx = ensure_quota_flight(state, kind, driver).await;
+    let rx = ensure_quota_flight(state, kind, driver);
     wait_flight(rx).await.unwrap_or(ProviderQuotaSnapshot {
         stale: Some(true),
         ..ProviderQuotaSnapshot::default()

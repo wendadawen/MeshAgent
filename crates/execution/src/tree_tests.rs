@@ -1,0 +1,209 @@
+//! `tree` 子进程树回收计划单元测试（整树停机与轮次中断隔离）。
+
+use super::*;
+
+#[test]
+fn shutdown_reaps_verified_detached_tools_and_residents_but_not_reused_pids() {
+    let start = parse("100 10 100 cli\n101 100 101 resident");
+    let before = Children::from_snapshot(100, 10, &start).expect("轮次基线");
+    let observed = parse(
+        "100 10 100 cli\n101 100 101 resident\n102 100 102 tool\n103 100 103 tool\n104 100 104 tool",
+    );
+    before.since_snapshot(10, &observed).expect("工具启动");
+    let stop = parse(
+        "100 10 100 cli\n101 100 101 resident\n102 1 102 tool\n103 1 103 reused\n104 10 104 tool",
+    );
+    let tree = Children::shutdown_snapshot(100, 10, &stop, Some(&before)).expect("停机前快照");
+    let after = parse("101 1 101 resident\n102 1 102 tool\n103 1 103 reused\n104 10 104 tool");
+    assert_eq!(tree.reap_plan(10, &after), vec![101, 102]);
+}
+
+#[test]
+fn observed_orphans_must_keep_their_identity_and_turn() {
+    let baseline = parse("100 10 100 cli\n101 100 100 resident");
+    let before = Children::from_snapshot(100, 10, &baseline).expect("基线");
+    let during = parse(
+        "100 10 100 cli\n101 100 101 resident\n102 100 100 wrapper\n103 102 103 tool\n104 102 104 tool\n105 102 105 tool",
+    );
+    before.since_snapshot(10, &during).expect("工具仍在树内");
+    let after = parse(
+        "100 10 100 cli\n101 100 101 resident\n103 1 103 tool\n104 1 104 reused\n105 1 106 tool\n106 103 103 unknown\n107 10 107 peer\n108 100 108 new",
+    );
+    let got = before.since_snapshot(10, &after).expect("取消");
+    assert_eq!(
+        got.members.iter().map(|p| p.pid).collect::<HashSet<_>>(),
+        HashSet::from([103, 108])
+    );
+    assert!(
+        before
+            .since_snapshot(10, &parse("100 10 100 replacement\n103 1 103 tool"))
+            .is_none()
+    );
+    let next = Children::from_snapshot(100, 10, &after).expect("下一轮");
+    assert!(
+        next.since_snapshot(10, &after)
+            .expect("取消")
+            .members
+            .is_empty()
+    );
+}
+
+#[test]
+fn ancestry_includes_detached_tools_not_peer_jobs_or_reused_pids() {
+    let all = parse(
+        "100 10 100 start0\n101 100 100 start1\n102 101 102 start2\n103 102 102 start3\n104 10 104 start4\n105 104 105 start5\n",
+    );
+    let got = Children::from_snapshot(100, 10, &all).expect("CLI");
+    assert_eq!(
+        got.members.iter().map(|p| p.pid).collect::<HashSet<_>>(),
+        HashSet::from([101, 102, 103])
+    );
+    assert!(Children::from_snapshot(101, 10, &all).is_none());
+    let recycled = parse("102 1 102 other-start");
+    assert!(!got.members.contains(&recycled[&102].1));
+}
+
+#[test]
+fn reap_plan_catches_late_and_regrouped_children_under_root_and_orders_top_down() {
+    let baseline = parse("100 10 100 cli\n101 100 100 resident");
+    let before = Children::from_snapshot(100, 10, &baseline).expect("基线");
+    let during =
+        parse("100 10 100 cli\n101 100 101 resident\n102 100 100 shell\n103 102 103 detached");
+    let turn = before.since_snapshot(10, &during).expect("取消前");
+    // 取消到回收窗口内：102 仍在根树下但已换组并新派生 109；103 已脱离父树但身份未变；101 换组但属基线。
+    let now = parse(
+        "100 10 100 cli\n101 100 101 resident\n102 100 102 shell\n103 1 103 detached\n107 10 107 peer\n109 102 109 late",
+    );
+    let plan = turn.reap_plan(10, &now);
+    assert_eq!(
+        plan.iter().copied().collect::<HashSet<_>>(),
+        HashSet::from([102, 103, 109])
+    );
+    let pos_parent = plan.iter().position(|&pid| pid == 102).expect("父工具");
+    let pos_child = plan.iter().position(|&pid| pid == 109).expect("孙工具");
+    assert!(
+        pos_parent < pos_child,
+        "应先结束父进程再结束子进程: {plan:?}"
+    );
+}
+
+#[test]
+fn reap_plan_orders_detached_chain_parents_before_children() {
+    let baseline = parse("100 10 100 cli");
+    let before = Children::from_snapshot(100, 10, &baseline).expect("基线");
+    let during = parse("100 10 100 cli\n102 100 102 wrap\n103 102 102 mid\n104 103 104 leaf");
+    let turn = before.since_snapshot(10, &during).expect("采样");
+    let detached = parse("100 10 100 cli\n102 1 102 wrap\n103 102 102 mid\n104 103 104 leaf");
+    assert_eq!(turn.reap_plan(10, &detached), vec![102, 103, 104]);
+}
+
+#[test]
+fn same_second_pid_reuse_under_peer_or_replaced_root_is_rejected() {
+    let baseline = parse("100 10 100 cli");
+    let before = Children::from_snapshot(100, 10, &baseline).expect("基线");
+    let during = parse("100 10 100 cli\n103 100 103 tool\n104 100 104 tool\n105 100 105 tool");
+    let turn = before.since_snapshot(10, &during).expect("采样");
+    // 103 被 Hub 直接托管任务同秒复用，104 被另一会话 200 的子进程同秒复用，105 仍为已脱离后代。
+    let peer_reused = parse(
+        "100 10 100 cli\n200 10 200 other_cli\n103 10 103 tool\n104 200 104 tool\n105 1 105 tool",
+    );
+    let second = before.since_snapshot(10, &peer_reused).expect("二次采样");
+    assert_eq!(
+        second.members.iter().map(|p| p.pid).collect::<HashSet<_>>(),
+        HashSet::from([105])
+    );
+    assert_eq!(turn.reap_plan(10, &peer_reused), vec![105]);
+
+    // 根进程被同秒替换后，新根下的 103 与新子进程 110 都不能回收；仅已核实的脱离 105 可回收。
+    let replaced_root =
+        parse("100 10 100 replacement\n103 100 103 tool\n105 1 105 tool\n110 100 110 fresh");
+    assert_eq!(turn.reap_plan(10, &replaced_root), vec![105]);
+}
+
+#[test]
+fn owner_ancestors_and_cycles_are_never_targeted() {
+    // 父链 5 -> 10(owner) -> 100(root)；若异常快照把祖先 5 挂到根子树下，绝不可误伤父进程链。
+    let normal = parse(
+        "5 1 5 terminal\n10 5 10 hub\n100 10 100 cli\n102 100 102 a\n103 102 103 b\n104 103 104 c",
+    );
+    let captured = Children::from_snapshot(100, 10, &normal).expect("快照");
+    assert_eq!(captured.reap_plan(10, &normal), vec![102, 103, 104]);
+
+    // 祖先 5 出现在 root 子树内时被保护，不影响正常后代 104。
+    let ancestor_under_root = parse("5 100 5 terminal\n10 5 10 hub\n100 10 100 cli\n104 100 104 c");
+    assert_eq!(captured.reap_plan(10, &ancestor_under_root), vec![104]);
+
+    // 脱离后的异常父子环 102 <-> 103 不能导致死循环，且不误伤 5/10/100。
+    let cyclic = parse("5 1 5 terminal\n10 5 10 hub\n100 10 100 cli\n102 103 102 a\n103 102 103 b");
+    let plan = captured.reap_plan(10, &cyclic);
+    assert!(!plan.contains(&5) && !plan.contains(&10) && !plan.contains(&100));
+    assert_eq!(
+        plan.into_iter().collect::<HashSet<_>>(),
+        HashSet::from([102, 103])
+    );
+}
+
+#[test]
+fn refresh_merges_sigterm_window_descendants_without_losing_verified_orphans() {
+    let initial = parse("100 10 100 cli\n101 100 100 child\n102 100 102 detached");
+    let mut captured = Children::from_snapshot(100, 10, &initial).expect("初采");
+    let grace = parse(
+        "100 10 100 cli\n101 100 101 child\n102 1 102 detached\n103 100 103 spawned\n104 10 104 peer",
+    );
+    captured.refresh_snapshot(10, &grace);
+    // 随后 100 被 SIGKILL 结束，reap_plan 应同时命中换组的 101、脱离的 102 与宽限期新生的 103，不碰 104。
+    let after_kill =
+        parse("101 1 101 child\n102 1 102 detached\n103 1 103 spawned\n104 10 104 peer");
+    assert_eq!(captured.reap_plan(10, &after_kill), vec![101, 102, 103]);
+}
+
+#[test]
+fn shutdown_snapshot_reaps_detached_baseline_residents_under_same_root() {
+    let start = parse("100 10 100 cli\n101 100 101 mcp\n105 100 105 old_mcp");
+    let before = Children::from_snapshot(100, 10, &start).expect("轮次基线");
+    // 停机前常驻独立进程组 MCP 101 已重挂到 ppid=1，105 已被其他进程复用。
+    let stop = parse("100 10 100 cli\n101 1 101 mcp\n102 100 102 tool\n105 1 105 reused");
+    let tree = Children::shutdown_snapshot(100, 10, &stop, Some(&before)).expect("停机");
+    let after = parse("101 1 101 mcp\n102 1 102 tool\n105 1 105 reused\n109 10 109 peer");
+    assert_eq!(tree.reap_plan(10, &after), vec![101, 102]);
+}
+
+#[test]
+fn shutdown_snapshot_falls_back_when_root_already_exited() {
+    let start = parse("100 10 100 cli\n101 100 101 mcp");
+    let before = Children::from_snapshot(100, 10, &start).expect("轮次基线");
+    let during = parse("100 10 100 cli\n101 100 101 mcp\n102 100 102 tool\n103 100 103 tool");
+    before.since_snapshot(10, &during).expect("记录本轮后代");
+    // 根进程 100 已退出不可见：应合并基线常驻 101 与本轮观测 102，并拒绝复用 PID 103 与同级 104。
+    let exited = parse("101 1 101 mcp\n102 1 102 tool\n103 1 103 reused\n104 10 104 peer");
+    assert!(Children::shutdown_snapshot(999, 10, &exited, Some(&before)).is_none());
+    let fallback = Children::shutdown_snapshot(100, 10, &exited, Some(&before)).expect("退化停机");
+    assert_eq!(fallback.reap_plan(10, &exited), vec![101, 102]);
+    // `child.id() == None` 时直接从 `before.for_exited_root()` 构造退化快照，同样可回收脱离后代。
+    assert_eq!(
+        before.for_exited_root().reap_plan(10, &exited),
+        vec![101, 102]
+    );
+}
+
+#[test]
+fn turn_reap_never_kills_new_turn_direct_children_under_same_root() {
+    let baseline = parse("100 10 100 cli\n101 100 101 resident");
+    let before = Children::from_snapshot(100, 10, &baseline).expect("基线");
+    let during_turn1 = parse("100 10 100 cli\n101 100 101 resident\n102 100 102 old_tool");
+    let turn1 = before.since_snapshot(10, &during_turn1).expect("旧轮采样");
+    // 旧轮结束后，同一根进程 100 立即开启新轮并派生直接子进程 120 与其孙进程 121；
+    // 同时旧轮工具 102 已脱离且派生 103。轮次回收只能清理 102/103，绝不能误杀 120/121。
+    let during_turn2 = parse(
+        "100 10 100 cli\n101 100 101 resident\n102 1 102 old_tool\n103 102 103 old_sub\n120 100 120 new_tool\n121 120 121 new_sub",
+    );
+    assert_eq!(turn1.reap_plan(10, &during_turn2), vec![102, 103]);
+    // 对比整树停机回收：停机时 100 树下全部非基线成员（含 120/121）均须回收。
+    let shutdown =
+        Children::shutdown_snapshot(100, 10, &during_turn2, Some(&before)).expect("停机");
+    let plan = shutdown.reap_plan(10, &during_turn2);
+    assert_eq!(
+        plan.into_iter().collect::<HashSet<_>>(),
+        HashSet::from([101, 102, 103, 120, 121])
+    );
+}

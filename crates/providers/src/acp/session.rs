@@ -11,11 +11,12 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::debug;
 
 use crate::acp::AcpAdapter;
-use crate::acp::conn::{AcpState, DesiredModel, SteerHandle};
+use crate::acp::conn::{AcpState, DesiredModel, SteerHandle, SyncOutcome};
 use crate::acp::map::{build_prompt_blocks, parse_prompt_usage, permission_outcome};
 use crate::acp::models::AcpModel;
 use crate::acp::prompt::ActivePrompt;
 use crate::acp::question_flow::{cancel_pending_questions, respond_pending_question};
+use crate::process::redact_mcp_secrets;
 use crate::session_kit::{
     ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, redacted_error, trim_non_empty,
 };
@@ -62,7 +63,10 @@ impl AcpSession {
         let warm = Arc::clone(&state);
         tokio::spawn(async move {
             if let Err(err) = warm.ensure_ready().await {
-                debug!("ACP 后台预热未就绪，将在首轮发送时重试: {err}");
+                debug!(
+                    "ACP 后台预热未就绪，将在首轮发送时重试: {}",
+                    redact_mcp_secrets(&err.to_string(), &warm.mcp_servers)
+                );
             }
         });
 
@@ -115,11 +119,14 @@ impl DriverSession for AcpSession {
                 "当前没有进行中的轮次可供插话".into(),
             ));
         }
-        let (done_tx, rpc, session_id) = {
+        let (turn_gen, done_tx, rpc, session_id) = {
             let guard = self.state.active_steer.lock().await;
             let Some(handle) = guard.as_ref() else {
                 return Err(ProviderError::Unsupported("当前轮次不接收原生插话".into()));
             };
+            if !self.state.flags.running(handle.turn_gen) {
+                return Err(ProviderError::Unsupported("当前轮次已打断或结束".into()));
+            }
             if !Arc::ptr_eq(&handle.rpc, &live.rpc) || handle.rpc.is_closed() {
                 return Err(ProviderError::Unsupported("当前 ACP 连接已变更".into()));
             }
@@ -128,8 +135,18 @@ impl DriverSession for AcpSession {
             if handle.tx.send(done_rx).is_err() {
                 return Err(ProviderError::Unsupported("当前轮次已结束".into()));
             }
-            (done_tx, Arc::clone(&handle.rpc), handle.session_id.clone())
+            (
+                handle.turn_gen,
+                done_tx,
+                Arc::clone(&handle.rpc),
+                handle.session_id.clone(),
+            )
         };
+        // 写帧前复核轮次仍运行且接收端未关闭，防止与 `interrupt()`/`stop()` 竞态后发出残留 prompt。
+        if !self.state.flags.running(turn_gen) || done_tx.is_closed() {
+            let _ = done_tx.send(None);
+            return Err(ProviderError::Unsupported("当前轮次已打断或结束".into()));
+        }
         let blocks = build_prompt_blocks(input);
         match rpc
             .start_call(
@@ -139,7 +156,12 @@ impl DriverSession for AcpSession {
             .await
         {
             Ok(waiter) => {
-                let _ = done_tx.send(Some(waiter));
+                if done_tx.send(Some(waiter)).is_err() {
+                    rpc.shutdown().await;
+                    return Err(ProviderError::Process(
+                        "ACP 原生插话发送后主轮已退出，已关闭连接防止串轮".into(),
+                    ));
+                }
                 Ok(())
             }
             Err(err) => {
@@ -189,6 +211,7 @@ impl DriverSession for AcpSession {
                 return Ok(());
             }
         }
+        self.state.active_steer.lock().await.take();
         self.state.cancel_pending_approvals().await;
         cancel_pending_questions(&self.state).await;
         if let Some(live) = self.state.conn.get_alive().await
@@ -201,7 +224,9 @@ impl DriverSession for AcpSession {
                     .notify("session/cancel", json!({ "sessionId": live.session_id }))
                     .await;
             }
-            if let Some(children) = children {
+            if self.state.flags.current() == Some(turn_gen)
+                && let Some(children) = children
+            {
                 children.reap().await;
             }
         }
@@ -224,9 +249,19 @@ impl DriverSession for AcpSession {
         let _ready = self.state.ready_gate.lock().await;
         if !self.state.flags.is_active()
             && let Some(live) = self.state.conn.get_alive().await
+            && matches!(
+                self.state.sync_model_to(&live, &next).await?,
+                SyncOutcome::NeedsReconnect
+            )
         {
-            // 先完成远端模型确认，成功后再提交本地目标，避免单次切模型失败毒化后续全部轮次。
-            self.state.sync_model_to(&live, &next).await?;
+            self.state
+                .conn
+                .detach_if_and_shutdown(
+                    |cur| Arc::ptr_eq(cur, &live),
+                    &self.state.events,
+                    &self.state.flags,
+                )
+                .await;
         }
         *self.state.desired_model.lock().await = next;
         Ok(())
@@ -313,11 +348,23 @@ async fn execute_turn(
     cancel_grace: Duration,
 ) -> Result<(String, Option<TurnUsage>), ProviderError> {
     state.reset_allow_always_conn().await;
-    let live = state.ensure_ready().await?;
+    let mut live = state.ensure_ready().await?;
     if state.flags.is_cancelled() {
         return Ok(("cancelled".into(), None));
     }
-    state.sync_model(&live).await?;
+    if matches!(state.sync_model(&live).await?, SyncOutcome::NeedsReconnect) {
+        {
+            let _ready = state.ready_gate.lock().await;
+            state
+                .conn
+                .detach_if_and_shutdown(|cur| Arc::ptr_eq(cur, &live), &state.events, &state.flags)
+                .await;
+        }
+        live = state.ensure_ready().await?;
+        if state.flags.is_cancelled() {
+            return Ok(("cancelled".into(), None));
+        }
+    }
     // 复用常驻连接开始新一轮前，先排空上一轮迟到或空闲期间的入站帧，防止串入本轮。
     live.rpc.flush_inbound().await?;
     live.rpc.begin_turn().await;
@@ -336,6 +383,7 @@ async fn execute_turn(
     let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
     if live.native_steer {
         *state.active_steer.lock().await = Some(SteerHandle {
+            turn_gen,
             rpc: Arc::clone(&live.rpc),
             session_id: live.session_id.clone(),
             tx: steer_tx,

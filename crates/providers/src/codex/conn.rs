@@ -23,10 +23,10 @@ use crate::codex::stream::CodexTurnStream;
 use crate::codex::usage::CodexUsageTracker;
 use crate::process::{redact_mcp_secrets, utf8_path};
 use crate::session_kit::{
-    ConnClosed, ConnSlot, LiveProcess, PendingMap, TurnFlags, emit_turn_finished, on_conn_closed,
-    publish_external_id,
+    ConnClosed, ConnSlot, DetachedConn, LiveProcess, PendingMap, TurnFlags, emit_turn_finished,
+    on_conn_closed, publish_external_id,
 };
-use crate::stdio::jsonrpc::{JsonRpcClient, RpcFailure, RpcInbound};
+use crate::stdio::jsonrpc::{JsonRpcClient, JsonRpcLaunch, RpcFailure, RpcInbound, mcp_redactor};
 use crate::traits::{DriverEvent, ProviderError};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -76,8 +76,10 @@ pub(super) struct CodexState {
     pub fast: Mutex<bool>,
     pub permission: Mutex<PermissionMode>,
     pub conn: ConnSlot<LiveCodex>,
-    /// 串行化初始化握手，绝不持 `conn` 锁跨越 20-50 秒启动，确保 `stop()`/`process_status()` 即时响应。
+    /// 串行化初始化握手与失效摘槽，绝不持 `conn` 锁跨越 20-50 秒启动，确保 `stop()`/`process_status()` 即时响应。
     pub ready_gate: Mutex<()>,
+    /// 串行化 `thread/settings/update` 发送，防止并发切换 `fast` 乱序覆盖服务端档位。
+    pub settings_gate: Mutex<()>,
     pub approvals: PendingMap<PendingApproval>,
     pub questions: PendingMap<PendingQuestion>,
     pub active_turn_id: Mutex<Option<String>>,
@@ -98,19 +100,22 @@ impl CodexState {
             return Ok(existing);
         }
 
-        let (args, extra_env) = build_codex_launch(&self.mcp_servers, self.auto_compact_tokens);
+        let launch = build_codex_launch(&self.mcp_servers, self.auto_compact_tokens)?;
         let cwd_text = utf8_path(&self.cwd)?;
         let init_params = json!({
             "clientInfo": { "name": "meshagent", "version": env!("CARGO_PKG_VERSION") },
             "capabilities": {}
         });
         let (rpc, _, guard) = JsonRpcClient::launch_with_init(
-            &self.bin,
-            &args,
-            &self.cwd,
-            &extra_env,
-            init_params,
-            INIT_TIMEOUT,
+            JsonRpcLaunch {
+                bin: &self.bin,
+                args: &launch.args,
+                cwd: &self.cwd,
+                env: &launch.extra_env,
+                init_params,
+                timeout: INIT_TIMEOUT,
+                redactor: mcp_redactor(&self.mcp_servers),
+            },
             |rpc, inbound_rx| {
                 tokio::spawn(pump_inbound(Arc::clone(self), rpc, inbound_rx));
             },
@@ -124,12 +129,15 @@ impl CodexState {
         let saved_id = self.external_id.lock().await.clone();
         let (thread_id, reset_reason) = match open_or_resume_thread(
             &rpc,
-            saved_id,
-            &cwd_text,
-            &model,
-            policy,
-            self.system_prompt.as_deref(),
-            fast,
+            OpenThreadReq {
+                saved_id,
+                cwd: &cwd_text,
+                model: &model,
+                policy,
+                developer_instructions: self.system_prompt.as_deref(),
+                fast,
+                mcp_servers: &self.mcp_servers,
+            },
         )
         .await
         {
@@ -210,25 +218,30 @@ impl CodexState {
         }
     }
 
-    /// 卸载指向已失效/已损坏线程的活跃连接句柄，回收进程并统一广播 `alive: false`。
-    pub(super) async fn detach_stale_conn(&self, rpc: &Arc<JsonRpcClient>) {
-        self.conn
-            .detach_if_and_shutdown(|cur| Arc::ptr_eq(&cur.rpc, rpc), &self.events, &self.flags)
-            .await;
+    /// 经 `ready_gate` 串行摘下已失效连接并按需清理 `external_id` / 广播一次脱敏 `SessionReset`。
+    /// 必须在 `finish_turn` 之前调用，确保下一轮入口放开时绝不会复用已损坏线程。
+    pub(super) async fn detach_stale_for_reset(
+        &self,
+        rpc: &Arc<JsonRpcClient>,
+        reset_reason: Option<String>,
+    ) -> Option<DetachedConn<LiveCodex>> {
+        let _ready = self.ready_gate.lock().await;
+        let detached = self.conn.take_if(|cur| Arc::ptr_eq(&cur.rpc, rpc)).await?;
+        if let Some(reason) = reset_reason {
+            self.clear_thread_and_emit_reset(reason).await;
+        } else {
+            *self.external_id.lock().await = None;
+        }
+        Some(detached)
     }
 }
 
-/// 收到 `thread/closed` 通知时优雅清理线程状态、收口在途轮次、回收进程并通知会话层重置。
+/// 收到 `thread/closed` 通知时先在 `ready_gate` 下摘槽并确认仍为当前连接，再清 `external_id` / 收口轮次 / 关停旧连接。
 pub(super) async fn handle_thread_closed(state: &CodexState, rpc: &Arc<JsonRpcClient>) {
-    let Some(live) = state.conn.take_if(|cur| Arc::ptr_eq(&cur.rpc, rpc)).await else {
+    let reason = "Codex 线程已被服务端关闭，已重置以便下轮重建".to_string();
+    let Some(detached) = state.detach_stale_for_reset(rpc, Some(reason)).await else {
         return;
     };
-    let reason = "Codex 线程已被服务端关闭，已重置以便下轮重建".to_string();
-    *state.external_id.lock().await = None;
-    let emit_reset = state.turn_stream.lock().await.claim_reset_emitted();
-    if emit_reset {
-        let _ = state.events.send(DriverEvent::SessionReset { reason });
-    }
     if let Some(turn_gen) = state.flags.current() {
         let err = ErrorPayload::new(
             ErrorCode::AgentConnection,
@@ -241,27 +254,35 @@ pub(super) async fn handle_thread_closed(state: &CodexState, rpc: &Arc<JsonRpcCl
         let pending = state.take_pending().await;
         CodexState::reply_cancelled(pending).await;
     }
-    ConnSlot::shutdown_detached(live, &state.events, &state.flags).await;
+    state
+        .conn
+        .shutdown_detached(detached, &state.events, &state.flags)
+        .await;
+}
+
+struct OpenThreadReq<'a> {
+    saved_id: Option<String>,
+    cwd: &'a str,
+    model: &'a str,
+    policy: &'a str,
+    developer_instructions: Option<&'a str>,
+    fast: bool,
+    mcp_servers: &'a [ExternalMcpServer],
 }
 
 async fn open_or_resume_thread(
     rpc: &JsonRpcClient,
-    saved_id: Option<String>,
-    cwd: &str,
-    model: &str,
-    policy: &str,
-    developer_instructions: Option<&str>,
-    fast: bool,
+    req: OpenThreadReq<'_>,
 ) -> Result<(String, Option<String>), ProviderError> {
     let mut reset_reason = None;
-    if let Some(existing_id) = saved_id {
+    if let Some(existing_id) = req.saved_id {
         let params = build_thread_params(
             Some(&existing_id),
-            cwd,
-            model,
-            policy,
-            developer_instructions,
-            fast,
+            req.cwd,
+            req.model,
+            req.policy,
+            req.developer_instructions,
+            req.fast,
         );
         match rpc
             .call_detailed("thread/resume", params, Some(THREAD_TIMEOUT))
@@ -276,13 +297,21 @@ async fn open_or_resume_thread(
                 return Ok((existing_id, None));
             }
             Err(RpcFailure::Remote(err)) if !rpc.is_closed() => {
-                warn!("Codex thread/resume 失败，回退新建会话: {err}");
-                reset_reason = Some(format!("Codex 续聊失败已重建会话: {err}"));
+                let redacted = redact_mcp_secrets(&err.to_string(), req.mcp_servers);
+                warn!("Codex thread/resume 失败，回退新建会话: {redacted}");
+                reset_reason = Some(format!("Codex 续聊失败已重建会话: {redacted}"));
             }
             Err(err) => return Err(err.into()),
         }
     }
-    let params = build_thread_params(None, cwd, model, policy, developer_instructions, fast);
+    let params = build_thread_params(
+        None,
+        req.cwd,
+        req.model,
+        req.policy,
+        req.developer_instructions,
+        req.fast,
+    );
     let res = rpc
         .call("thread/start", params, Some(THREAD_TIMEOUT))
         .await?;
@@ -320,7 +349,7 @@ pub(super) async fn pump_inbound(
                     flags: &state.flags,
                     events: &state.events,
                 };
-                on_conn_closed(
+                let owned = on_conn_closed(
                     &state.conn,
                     |cur| Arc::ptr_eq(&cur.rpc, &rpc),
                     closed,
@@ -329,6 +358,9 @@ pub(super) async fn pump_inbound(
                     },
                 )
                 .await;
+                if !owned {
+                    rpc.shutdown().await;
+                }
                 break;
             }
         }

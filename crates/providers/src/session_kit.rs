@@ -324,28 +324,50 @@ impl LiveProcess for NdjsonChannel {
     }
 }
 
-/// 常驻连接槽位：封装判活、PID 查询、旧连接归属比对与安全停机。
+struct SlotInner<T> {
+    conn: Option<Arc<T>>,
+    /// 单调递增的连接安装代号，用于判定延迟收尾是否已被更新连接取代。
+    generation: u64,
+}
+
+impl<T> Default for SlotInner<T> {
+    fn default() -> Self {
+        Self {
+            conn: None,
+            generation: 0,
+        }
+    }
+}
+
+/// 从 `ConnSlot` 摘出的连接及其安装代号，交由 `shutdown_detached` 在锁外安全停机并按代号广播离线。
+pub(crate) struct DetachedConn<T> {
+    conn: Arc<T>,
+    generation: u64,
+}
+
+/// 常驻连接槽位：封装判活、PID 查询、旧连接归属比对与代号隔离的安全停机。
 pub(crate) struct ConnSlot<T> {
-    inner: Mutex<Option<Arc<T>>>,
+    inner: Mutex<SlotInner<T>>,
 }
 
 impl<T> Default for ConnSlot<T> {
     fn default() -> Self {
         Self {
-            inner: Mutex::new(None),
+            inner: Mutex::new(SlotInner::default()),
         }
     }
 }
 
 impl<T: LiveProcess> ConnSlot<T> {
     pub(crate) async fn get(&self) -> Option<Arc<T>> {
-        self.inner.lock().await.clone()
+        self.inner.lock().await.conn.clone()
     }
 
     pub(crate) async fn get_alive(&self) -> Option<Arc<T>> {
         self.inner
             .lock()
             .await
+            .conn
             .as_ref()
             .filter(|conn| !conn.is_closed())
             .cloned()
@@ -353,44 +375,56 @@ impl<T: LiveProcess> ConnSlot<T> {
 
     /// 先摘槽并释放槽锁，再等待进程回收，期间 `get_alive` / `is_current` 不被阻塞。
     pub(crate) async fn shutdown(&self) {
-        let conn = self.inner.lock().await.take();
+        let conn = self.inner.lock().await.conn.take();
         if let Some(conn) = conn {
             conn.shutdown().await;
         }
     }
 
-    /// 命中谓词时摘除并返回连接句柄（锁外由调用方回收），未命中返回 `None`。
-    pub(crate) async fn take_if(&self, pred: impl FnOnce(&Arc<T>) -> bool) -> Option<Arc<T>> {
+    /// 命中谓词时摘除并返回带代号的连接句柄（锁外由调用方回收），未命中返回 `None`。
+    pub(crate) async fn take_if(
+        &self,
+        pred: impl FnOnce(&Arc<T>) -> bool,
+    ) -> Option<DetachedConn<T>> {
         let mut guard = self.inner.lock().await;
-        if guard.as_ref().is_some_and(pred) {
-            guard.take()
+        if guard.conn.as_ref().is_some_and(pred) {
+            let generation = guard.generation;
+            guard
+                .conn
+                .take()
+                .map(|conn| DetachedConn { conn, generation })
         } else {
             None
         }
     }
 
-    /// 主动摘槽并关停常驻进程；若确有连接被摘除且会话未停止，统一广播 `ProcessStateChanged { alive: false }`。
+    /// 主动摘槽并关停常驻进程；仅当停机完毕后槽位仍为空且无更新连接装入时，广播 `ProcessStateChanged { alive: false }`。
     pub(crate) async fn detach_if_and_shutdown(
         &self,
         pred: impl FnOnce(&Arc<T>) -> bool,
         events: &mpsc::UnboundedSender<DriverEvent>,
         flags: &TurnFlags,
     ) -> bool {
-        let Some(conn) = self.take_if(pred).await else {
+        let Some(detached) = self.take_if(pred).await else {
             return false;
         };
-        Self::shutdown_detached(conn, events, flags).await;
+        self.shutdown_detached(detached, events, flags).await;
         true
     }
 
-    /// 回收已摘除的常驻连接，并在会话未停止时统一广播进程离线，杜绝主动摘槽漏发 `alive: false`。
+    /// 回收已摘除的常驻连接；仅在无新连接取代该代号且会话未停止时广播进程离线，杜绝旧连接覆盖新连接 `alive: true`。
     pub(crate) async fn shutdown_detached(
-        conn: Arc<T>,
+        &self,
+        detached: DetachedConn<T>,
         events: &mpsc::UnboundedSender<DriverEvent>,
         flags: &TurnFlags,
     ) {
-        conn.shutdown().await;
-        if !flags.is_stopped() {
+        detached.conn.shutdown().await;
+        let still_empty = {
+            let guard = self.inner.lock().await;
+            guard.conn.is_none() && guard.generation == detached.generation
+        };
+        if still_empty && !flags.is_stopped() {
             let _ = events.send(DriverEvent::ProcessStateChanged { alive: false });
         }
     }
@@ -399,24 +433,16 @@ impl<T: LiveProcess> ConnSlot<T> {
         self.inner
             .lock()
             .await
+            .conn
             .as_ref()
             .is_some_and(|cur| Arc::ptr_eq(cur, target))
     }
 
-    /// 命中给定条件（如按 `Arc::ptr_eq` 比对连接归属）时清槽并返回 `true`。
-    pub(crate) async fn clear_if(&self, pred: impl FnOnce(&Arc<T>) -> bool) -> bool {
-        let mut guard = self.inner.lock().await;
-        if guard.as_ref().is_some_and(pred) {
-            *guard = None;
-            true
-        } else {
-            false
-        }
-    }
-
     #[cfg(test)]
     pub(crate) async fn set(&self, conn: Arc<T>) {
-        *self.inner.lock().await = Some(conn);
+        let mut guard = self.inner.lock().await;
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.conn = Some(conn);
     }
 
     /// 在未停机前提下安装新连接（若覆盖旧连接则在释放锁后关停旧连接）；若并发收到 `stop()` 则立即关闭新连接并返回错误。
@@ -432,7 +458,8 @@ impl<T: LiveProcess> ConnSlot<T> {
                 conn.shutdown().await;
                 return Err(ProviderError::Process("会话已停止".into()));
             }
-            guard.replace(conn)
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.conn.replace(conn)
         };
         if let Some(old) = replaced {
             old.shutdown().await;
@@ -442,7 +469,7 @@ impl<T: LiveProcess> ConnSlot<T> {
 
     pub(crate) async fn process_status(&self) -> DriverProcessStatus {
         let guard = self.inner.lock().await;
-        match guard.as_ref() {
+        match guard.conn.as_ref() {
             Some(live) if !live.is_closed() => DriverProcessStatus {
                 alive: true,
                 pid: live.pid(),
@@ -464,7 +491,7 @@ pub(crate) struct ConnClosed<'a> {
     pub events: &'a mpsc::UnboundedSender<DriverEvent>,
 }
 
-/// 连接关闭统一收尾：清槽 -> 记录退出日志 -> 以 `AgentExited` 结束在途回合 -> 广播进程离线。
+/// 连接关闭统一收尾：摘槽 -> 记录退出日志 -> 以 `AgentExited` 结束在途回合 -> 关停回收子进程 -> 无更新连接时广播进程离线。
 ///
 /// `is_owner` 判定退出的连接是否仍占据槽位；旧连接退出返回 `false` 且不做任何收尾。
 /// `finish_turn(轮号, 是否被取消, 错误)` 由驱动实现各自的回合收尾（含私有状态清理）。
@@ -478,9 +505,9 @@ where
     T: LiveProcess,
     Fut: Future<Output = ()>,
 {
-    if !slot.clear_if(is_owner).await {
+    let Some(detached) = slot.take_if(is_owner).await else {
         return false;
-    }
+    };
     let (turn_gen, cancelled) = closed.flags.current_and_cancelled();
     let stderr = log_process_exit(
         closed.driver,
@@ -492,81 +519,19 @@ where
         let error = (!cancelled).then(|| ErrorPayload::new(ErrorCode::AgentExited, stderr));
         finish_turn(turn_gen, cancelled, error).await;
     }
-    let _ = closed
-        .events
-        .send(DriverEvent::ProcessStateChanged { alive: false });
+    detached.conn.shutdown().await;
+    let still_empty = {
+        let guard = slot.inner.lock().await;
+        guard.conn.is_none() && guard.generation == detached.generation
+    };
+    if still_empty {
+        let _ = closed
+            .events
+            .send(DriverEvent::ProcessStateChanged { alive: false });
+    }
     true
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn cancellation_wakes_existing_and_late_waiters() {
-        let flags = TurnFlags::default();
-        let generation = flags.try_begin_turn().unwrap();
-        let waiting = flags.wait_cancelled(generation);
-        tokio::pin!(waiting);
-        tokio::select! { biased;
-            _ = &mut waiting => panic!("轮次仍在运行"),
-            _ = std::future::ready(()) => {}
-        }
-        flags.mark_cancelled();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            waiting.await;
-            flags.wait_cancelled(generation).await;
-        })
-        .await
-        .unwrap();
-    }
-
-    struct SlowConn {
-        started: Notify,
-        release: Notify,
-    }
-
-    impl LiveProcess for SlowConn {
-        fn is_closed(&self) -> bool {
-            false
-        }
-
-        fn pid(&self) -> Option<u32> {
-            None
-        }
-
-        async fn shutdown(&self) {
-            self.started.notify_one();
-            self.release.notified().await;
-        }
-    }
-
-    #[tokio::test]
-    async fn shutdown_does_not_hold_slot_lock_while_reaping() {
-        let slot = Arc::new(ConnSlot::default());
-        let conn = Arc::new(SlowConn {
-            started: Notify::new(),
-            release: Notify::new(),
-        });
-        slot.set(Arc::clone(&conn)).await;
-        let task = tokio::spawn({
-            let slot = Arc::clone(&slot);
-            async move { slot.shutdown().await }
-        });
-        conn.started.notified().await;
-
-        let probe = async {
-            assert!(slot.get_alive().await.is_none());
-            assert!(!slot.is_current(&conn).await);
-        };
-        tokio::time::timeout(Duration::from_secs(2), probe)
-            .await
-            .expect("shutdown 期间槽位查询不应被阻塞");
-
-        conn.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), task)
-            .await
-            .expect("shutdown 应在连接释放后返回")
-            .expect("shutdown 任务异常");
-    }
-}
+#[path = "session_kit_tests.rs"]
+mod tests;

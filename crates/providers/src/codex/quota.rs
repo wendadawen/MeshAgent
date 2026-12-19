@@ -134,15 +134,6 @@ pub(super) async fn probe_codex_quota(cache: &CodexQuotaCache) -> ProviderQuotaS
     }
 
     with_probe_rpc(&bin, PROBE_TIMEOUT, async |rpc| {
-        let mut snap = ProviderQuotaSnapshot {
-            logged_in: true,
-            plan_label: None,
-            buckets: Vec::new(),
-            checked_at: Some(now_epoch_ms()),
-            stale: None,
-            transient_failure: false,
-            confirmed_logged_out: false,
-        };
         let (acct, limits, cfg) = tokio::join!(
             rpc.call(
                 "account/read",
@@ -152,35 +143,7 @@ pub(super) async fn probe_codex_quota(cache: &CodexQuotaCache) -> ProviderQuotaS
             rpc.call("account/rateLimits/read", json!({}), Some(RPC_TIMEOUT)),
             rpc.call("config/read", json!({}), Some(RPC_TIMEOUT)),
         );
-        if should_skip_quota_probe(acct.as_ref().ok(), cfg.as_ref().ok()) {
-            cache.clear();
-            return api_key_skip_snapshot();
-        }
-        let acct_ok = acct.is_ok();
-        let limits_ok = limits.is_ok();
-        let acct_plan = acct.as_ref().ok().and_then(parse_codex_plan);
-        let (limits_plan, buckets) = limits
-            .as_ref()
-            .ok()
-            .map(parse_codex_rate_limits)
-            .unwrap_or((None, Vec::new()));
-        // 套餐标签优先取 `account/rateLimits/read` 实时后端响应，缺省再回退本地 `account/read`。
-        snap.plan_label = pick_preferred_plan_label(limits_plan, acct_plan);
-        snap.buckets = buckets;
-        if let Ok(raw_limits) = limits.as_ref()
-            && let Some(selected) = select_codex_limit_snapshot(raw_limits)
-        {
-            cache.store_fresh(selected, &snap);
-        }
-        if !acct_ok && !limits_ok {
-            return ProviderQuotaSnapshot {
-                logged_in: true,
-                transient_failure: true,
-                checked_at: None,
-                ..snap
-            };
-        }
-        snap
+        finalize_codex_rpc_quota(cache, acct.ok(), limits.ok(), cfg.ok())
     })
     .await
     .unwrap_or(ProviderQuotaSnapshot {
@@ -188,6 +151,46 @@ pub(super) async fn probe_codex_quota(cache: &CodexQuotaCache) -> ProviderQuotaS
         transient_failure: true,
         ..ProviderQuotaSnapshot::default()
     })
+}
+
+/// 汇总 `account/read`、`account/rateLimits/read` 与 `config/read` 探测结果。
+/// 只要额度接口本身失败，一律标记 `transient_failure: true`，交由注册表保留旧缓存标 `stale`。
+fn finalize_codex_rpc_quota(
+    cache: &CodexQuotaCache,
+    acct: Option<Value>,
+    limits: Option<Value>,
+    cfg: Option<Value>,
+) -> ProviderQuotaSnapshot {
+    if should_skip_quota_probe(acct.as_ref(), cfg.as_ref()) {
+        cache.clear();
+        return api_key_skip_snapshot();
+    }
+    let acct_plan = acct.as_ref().and_then(parse_codex_plan);
+    let (limits_plan, buckets) = limits
+        .as_ref()
+        .map(parse_codex_rate_limits)
+        .unwrap_or((None, Vec::new()));
+    let snap = ProviderQuotaSnapshot {
+        logged_in: true,
+        plan_label: pick_preferred_plan_label(limits_plan, acct_plan),
+        buckets,
+        checked_at: Some(now_epoch_ms()),
+        stale: None,
+        transient_failure: false,
+        confirmed_logged_out: false,
+    };
+    let Some(raw_limits) = limits.as_ref() else {
+        return ProviderQuotaSnapshot {
+            logged_in: true,
+            transient_failure: true,
+            checked_at: None,
+            ..snap
+        };
+    };
+    if let Some(selected) = select_codex_limit_snapshot(raw_limits) {
+        cache.store_fresh(selected, &snap);
+    }
+    snap
 }
 
 /// 优先返回实时额度响应的套餐名，排除空值与 `Unknown` 占位。
@@ -430,5 +433,23 @@ mod tests {
         assert_eq!(buckets[1].window_duration_mins, Some(10_080));
         assert_eq!(buckets[1].label, "7 天");
         assert_eq!(buckets[1].remaining_percent, Some(36));
+    }
+
+    #[test]
+    fn account_ok_but_rate_limits_failed_returns_transient_failure() {
+        let cache = CodexQuotaCache::default();
+        let snap = finalize_codex_rpc_quota(
+            &cache,
+            Some(json!({ "account": { "type": "chatgpt", "planType": "pro" } })),
+            None,
+            None,
+        );
+        assert!(snap.logged_in);
+        assert!(
+            snap.transient_failure,
+            "额度接口失败必须标 transient_failure，禁止以空桶抹除有效旧缓存"
+        );
+        assert!(snap.checked_at.is_none());
+        assert!(snap.buckets.is_empty());
     }
 }

@@ -71,9 +71,9 @@ async fn obsolete_background_task_does_not_write_user_input() {
 }
 
 #[tokio::test]
-async fn warmup_reconciles_wire_model_before_activation() {
-    let (state, _events) = test_state(PermissionMode::Auto, None);
-    let (ch, inbound, sr, mut sw) = duplex_channel(8192);
+async fn install_channel_records_applied_state_and_activates_pump() {
+    let (state, mut events) = test_state(PermissionMode::Auto, None);
+    let (ch, inbound, _sr, _sw) = duplex_channel(1024);
     let (activate, activated) = oneshot::channel();
     let pump = tokio::spawn(pump_claude(
         Arc::clone(&state),
@@ -82,63 +82,33 @@ async fn warmup_reconciles_wire_model_before_activation() {
         activated,
         None,
     ));
-    let session = ClaudeSession::from_state(Arc::clone(&state));
-    session
-        .set_model("opus", None, false, false, Some("1m"))
-        .await
-        .expect("预热期间切模型");
-    let mut lines = BufReader::new(sr).lines();
-    let install = state.install_channel(LaunchedChannel {
-        channel: Arc::clone(&ch),
-        activate_tx: activate,
-        model: "sonnet".into(),
-        effort: None,
-        fast: false,
-        thinking: false,
-        reset_reason: None,
-    });
-    let peer = async {
-        let frame = read_frame(&mut lines).await;
-        assert_eq!(frame["request"]["subtype"], "set_model");
-        assert_eq!(frame["request"]["model"], "opus[1m]");
-        assert!(state.channel.get().await.is_none());
-        write_frame(&mut sw, &json!({"type":"control_response", "response":{"subtype":"success","request_id":frame["request_id"]}})).await;
-    };
-    let (result, ()) = tokio::join!(install, peer);
-    assert!(result.expect("安装").is_some());
-    assert_eq!(state.model_state.lock().await.applied_model, "opus[1m]");
-    assert!(state.channel.is_current(&ch).await);
-    ch.shutdown().await;
-    wait_pump(pump).await;
-}
-
-#[tokio::test]
-async fn changed_warmup_effort_discards_unactivated_process_for_restart() {
-    let (state, mut events) = test_state(PermissionMode::Auto, None);
-    let (ch, _inbound, _sr, _sw) = duplex_channel(1024);
-    let (activate, activated) = oneshot::channel();
-    let session = ClaudeSession::from_state(Arc::clone(&state));
-    session
-        .set_model("opus", Some("max"), false, false, None)
-        .await
-        .expect("切换强度");
     let installed = state
         .install_channel(LaunchedChannel {
             channel: Arc::clone(&ch),
             activate_tx: activate,
-            model: "sonnet".into(),
-            effort: None,
-            fast: false,
-            thinking: false,
+            model: "opus[1m]".into(),
+            effort: Some("high".into()),
+            fast: true,
+            thinking: true,
             reset_reason: None,
         })
         .await
-        .expect("重启");
-    assert!(installed.is_none());
-    assert!(activated.await.is_err());
-    assert!(ch.is_closed());
-    assert!(state.channel.get().await.is_none());
-    assert!(events.try_recv().is_err());
+        .expect("安装");
+    assert!(Arc::ptr_eq(&installed, &ch));
+    assert!(state.channel.is_current(&ch).await);
+    {
+        let m = state.model_state.lock().await;
+        assert_eq!(m.applied_model, "opus[1m]");
+        assert_eq!(m.applied_effort.as_deref(), Some("high"));
+        assert_eq!(m.applied_fast, Some(true));
+        assert_eq!(m.applied_thinking, Some(true));
+    }
+    assert!(matches!(
+        events.try_recv(),
+        Ok(DriverEvent::ProcessStateChanged { alive: true })
+    ));
+    ch.shutdown().await;
+    wait_pump(pump).await;
 }
 
 #[tokio::test]

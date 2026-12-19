@@ -76,15 +76,22 @@ impl ClaudeDriver {
     }
 }
 
+const CLAUDE_LABEL: &str = "Claude Code";
+const CLAUDE_PROTOCOL: &str = "Stream";
+
 #[async_trait]
 impl SessionDriver for ClaudeDriver {
     fn kind(&self) -> ProviderKind {
         ProviderKind::Claude
     }
 
+    fn display_meta(&self) -> (&'static str, &'static str) {
+        (CLAUDE_LABEL, CLAUDE_PROTOCOL)
+    }
+
     async fn probe(&self) -> ProviderInfo {
         let Ok(bin) = find_claude_bin() else {
-            return unavailable_provider_info(ProviderKind::Claude, "Claude Code", "Stream");
+            return unavailable_provider_info(ProviderKind::Claude, CLAUDE_LABEL, CLAUDE_PROTOCOL);
         };
         let (version, models) = self.detect_models(&bin).await;
         let default_model = models
@@ -94,8 +101,8 @@ impl SessionDriver for ClaudeDriver {
             .map(|m| m.id.clone());
         ProviderInfo {
             kind: ProviderKind::Claude,
-            label: "Claude Code".into(),
-            protocol: "Stream".into(),
+            label: CLAUDE_LABEL.into(),
+            protocol: CLAUDE_PROTOCOL.into(),
             available: true,
             version,
             default_model,

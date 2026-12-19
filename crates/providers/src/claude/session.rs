@@ -18,6 +18,7 @@ use crate::claude::control::{
 use crate::claude::map::ClaudeTurnParser;
 use crate::claude::probe::ClaudeInitCache;
 use crate::claude::quota::ClaudeQuotaCache;
+use crate::process::redact_mcp_secrets;
 use crate::session_kit::{
     ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, redacted_error, trim_non_empty,
 };
@@ -87,7 +88,10 @@ impl ClaudeSession {
         let warm = Arc::clone(&state);
         tokio::spawn(async move {
             if let Err(err) = warm.ensure_channel().await {
-                tracing::debug!("Claude 后台预热未就绪，将在首轮发送时重试: {err}");
+                tracing::debug!(
+                    "Claude 后台预热未就绪，将在首轮发送时重试: {}",
+                    redact_mcp_secrets(&err.to_string(), &warm.mcp_servers)
+                );
             }
         });
         Ok((Self { state }, rx))
@@ -205,14 +209,20 @@ impl DriverSession for ClaudeSession {
         }
         drop(sent);
         self.state.cancel_pending_requests(true).await;
-        if let Some(ch) = self.state.channel.get_alive().await {
+        if let Some(ch) = self.state.channel.get_alive().await
+            && self.state.flags.current() == Some(turn_gen)
+        {
             let frame = build_control_request(
                 &Uuid::new_v4().to_string(),
                 json!({ "subtype": "interrupt" }),
             );
             let children = ch.turn_children().await;
-            let _ = ch.send(&frame).await;
-            if let Some(children) = children {
+            if self.state.flags.current() == Some(turn_gen) {
+                let _ = ch.send(&frame).await;
+            }
+            if self.state.flags.current() == Some(turn_gen)
+                && let Some(children) = children
+            {
                 children.reap().await;
             }
         }

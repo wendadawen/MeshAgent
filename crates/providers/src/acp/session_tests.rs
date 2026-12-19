@@ -471,3 +471,94 @@ async fn turn_started_during_model_change_waits_for_confirmed_model() {
     ));
     assert_eq!(session.state.desired_model.lock().await.model, "next");
 }
+
+#[tokio::test]
+async fn steer_closes_conn_when_main_turn_dropped_waiter_and_blocks_after_cancel() {
+    let (session, _rx, _srv_in, _srv_out) = setup_session(PermissionMode::Auto).await;
+    // 用极小双工缓冲让 `start_call` 写帧时挂起，从而确定性地在写完前丢弃 `done_rx` 触发 `done_tx.send` 失败。
+    let (client_io, server_io) = tokio::io::duplex(16);
+    let (cr, cw) = tokio::io::split(client_io);
+    let (sr, _sw) = tokio::io::split(server_io);
+    let (ch, raw_rx) = crate::stdio::ndjson::NdjsonChannel::from_streams(cw, cr);
+    let (rpc, _inbound) = crate::stdio::jsonrpc::JsonRpcClient::new(ch, raw_rx);
+    let rpc = Arc::new(rpc);
+    let mut live = LiveConn::for_test(Arc::clone(&rpc), "s-steer".into());
+    live.native_steer = true;
+    session.state.conn.set(Arc::new(live)).await;
+    let turn_gen = session.state.flags.try_begin_turn().expect("begin");
+
+    let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
+    *session.state.active_steer.lock().await = Some(SteerHandle {
+        turn_gen,
+        rpc: Arc::clone(&rpc),
+        session_id: "s-steer".into(),
+        tx: steer_tx,
+    });
+    let mut lines = tokio::io::BufReader::new(sr).lines();
+    let steer_input = TurnInput::text("这是一段超过十六字节缓冲的插话正文");
+    let steer_fut = session.steer(&steer_input);
+    let drain_after_drop = async {
+        // 先取走并丢弃 `done_rx`（模拟主轮收尾退出），再排空管道让 `start_call` 写帧返回 `Ok(waiter)`。
+        let done_rx = steer_rx.recv().await.expect("已入队");
+        drop(done_rx);
+        let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+            .await
+            .expect("收到写入帧")
+            .expect("io ok")
+            .expect("line");
+        assert!(line.contains("session/prompt"));
+    };
+    let (res, ()) = tokio::join!(steer_fut, drain_after_drop);
+    assert!(
+        matches!(res, Err(ProviderError::Process(_))),
+        "主轮退出丢弃 waiter 时必须返回 Process 错误: {res:?}"
+    );
+    assert!(rpc.is_closed(), "主轮退出丢失 waiter 必须关停连接防串轮");
+
+    // 场景 2：轮次取消后发起 steer 必须拒绝且绝不写入新的 session/prompt。
+    session.state.flags.mark_cancelled();
+    let err = session
+        .steer(&TurnInput::text("已取消"))
+        .await
+        .expect_err("已取消轮次不可插话");
+    assert!(matches!(err, ProviderError::Unsupported(_)));
+}
+
+#[tokio::test]
+async fn set_model_back_to_default_restores_remote_default_and_clears_applied() {
+    let (session, _rx, mut srv_in, mut srv_out) = setup_session(PermissionMode::Auto).await;
+    let (client_io, server_io) = tokio::io::duplex(8192);
+    let (cr, cw) = tokio::io::split(client_io);
+    let (sr, mut sw) = tokio::io::split(server_io);
+    let (ch, raw_rx) = crate::stdio::ndjson::NdjsonChannel::from_streams(cw, cr);
+    let (rpc, _inbound) = crate::stdio::jsonrpc::JsonRpcClient::new(ch, raw_rx);
+    let rpc = Arc::new(rpc);
+    let live = Arc::new(
+        LiveConn::for_test(Arc::clone(&rpc), "s-def".into()).with_default_model("base-default"),
+    );
+    session.state.conn.set(Arc::clone(&live)).await;
+    let mut lines = tokio::io::BufReader::new(sr).lines();
+
+    // 先切至显式模型，再切回 "default"，必须向远端重设回 "base-default"。
+    let (r1, ()) = tokio::join!(
+        session.set_model("custom-pro", None, false, false, None),
+        async {
+            let req = recv_json(&mut lines).await;
+            assert_eq!(req["params"]["modelId"], "custom-pro");
+            send_json(&mut sw, &json!({"id": req["id"], "result": {}})).await;
+        }
+    );
+    r1.expect("切显式模型");
+
+    let (r2, ()) = tokio::join!(
+        session.set_model("default", None, false, false, None),
+        async {
+            let req = recv_json(&mut lines).await;
+            assert_eq!(req["method"], "session/set_model");
+            assert_eq!(req["params"]["modelId"], "base-default");
+            send_json(&mut sw, &json!({"id": req["id"], "result": {}})).await;
+        }
+    );
+    r2.expect("切回默认模型");
+    let _ = (&mut srv_in, &mut srv_out);
+}

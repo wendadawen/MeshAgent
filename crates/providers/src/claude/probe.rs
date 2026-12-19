@@ -32,6 +32,8 @@ pub(super) struct ProbeSnapshot {
     pub usage_buckets: Vec<QuotaBucket>,
     pub overage_name: Option<String>,
     pub usage_ok: bool,
+    /// `get_usage` 明确返回 `rate_limits_available: false`（如纯 API Key 账号），不视为瞬态失败。
+    pub usage_confirmed_unavailable: bool,
 }
 
 /// 归属于 `ClaudeDriver` 实例的账号切换跟踪器（检测换号/登出以清理旧额度缓存）。
@@ -206,13 +208,17 @@ pub(super) async fn run_lightweight_probe(
     };
     guard.shutdown().await;
 
-    let (usage_buckets, overage_name, usage_ok) = match usage_res {
+    let (usage_buckets, overage_name, usage_ok, usage_confirmed_unavailable) = match usage_res {
         Ok(resp) => {
-            let (buckets, overage) = parse_get_usage_response(&resp);
-            let ok = !buckets.is_empty();
-            (buckets, overage, ok)
+            if crate::claude::usage::is_rate_limits_unavailable(&resp) {
+                (Vec::new(), None, false, true)
+            } else {
+                let (buckets, overage) = parse_get_usage_response(&resp);
+                let ok = !buckets.is_empty();
+                (buckets, overage, ok, false)
+            }
         }
-        Err(_) => (Vec::new(), None, false),
+        Err(_) => (Vec::new(), None, false, false),
     };
 
     Ok(ProbeSnapshot {
@@ -222,5 +228,6 @@ pub(super) async fn run_lightweight_probe(
         usage_buckets,
         overage_name,
         usage_ok,
+        usage_confirmed_unavailable,
     })
 }

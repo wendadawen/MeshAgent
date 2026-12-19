@@ -65,7 +65,7 @@ fn selection_by<'a>(
         } else {
             Err(ProviderError::InvalidInput(format!(
                 "当前模型没有 {} 选项，未发起推理",
-                names[0]
+                names.first().copied().unwrap_or("model")
             )))
         };
     };

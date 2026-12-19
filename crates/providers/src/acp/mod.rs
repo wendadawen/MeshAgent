@@ -36,6 +36,12 @@ pub(crate) use models::AcpModel;
 pub(crate) trait AcpAdapter: Send + Sync + 'static {
     /// 厂商标识。
     fn kind(&self) -> ProviderKind;
+    /// 展示标签与协议名称（单一真源）。
+    fn display_meta(&self) -> (&'static str, &'static str) {
+        (self.kind().as_str(), "ACP")
+    }
+    /// 强制刷新前清空驱动私有冷却/节流缓存。
+    async fn invalidate_probe_caches(&self) {}
     /// 探测本机 CLI 可用状态、版本号与可选模型族列表，同时返回原始 ACP 模型清单供冷恢复回退缓存。
     async fn probe(&self) -> (ProviderInfo, Vec<AcpModel>);
     /// 探测本机官方额度快照（默认空快照，各 ACP 厂商按需覆盖）。
@@ -78,6 +84,14 @@ impl AcpDriver {
 
     pub(crate) fn kind(&self) -> ProviderKind {
         self.adapter.kind()
+    }
+
+    pub(crate) fn display_meta(&self) -> (&'static str, &'static str) {
+        self.adapter.display_meta()
+    }
+
+    pub(crate) async fn invalidate_probe_caches(&self) {
+        self.adapter.invalidate_probe_caches().await;
     }
 
     pub(crate) async fn probe(&self) -> ProviderInfo {

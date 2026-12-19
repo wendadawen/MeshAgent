@@ -253,7 +253,6 @@ pub(super) fn is_flag_settings_unsupported(err: &ProviderError) -> bool {
         "unrecognized subtype",
         "unrecognized control",
         "invalid subtype",
-        "apply_flag_settings",
         "not supported",
     ]
     .iter()
@@ -346,5 +345,18 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].context_tiers, vec!["200k"]);
         assert_eq!(models[0].default_context_tier.as_deref(), Some("200k"));
+    }
+
+    #[test]
+    fn flag_settings_unsupported_ignores_generic_errors_mentioning_method_name() {
+        assert!(!is_flag_settings_unsupported(&ProviderError::Process(
+            "apply_flag_settings request timed out".into()
+        )));
+        assert!(!is_flag_settings_unsupported(&ProviderError::Process(
+            "apply_flag_settings invalid JSON payload".into()
+        )));
+        assert!(is_flag_settings_unsupported(&ProviderError::Process(
+            "unknown control subtype: apply_flag_settings".into()
+        )));
     }
 }
