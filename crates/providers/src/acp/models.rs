@@ -10,117 +10,92 @@ pub(crate) struct AcpModel {
     pub name: String,
 }
 
-/// 从 `session/new` 或 `session/load` 的返回结果中提取可用模型清单。
-pub(crate) fn parse_available_models(result: &Value) -> Vec<AcpModel> {
-    let mut models = collect_model_entries(
+/// 从 `session/new` 或 `session/load` 返回结果中提取传统 `models.availableModels` 清单。
+pub(super) fn parse_legacy_models(result: &Value) -> Vec<AcpModel> {
+    collect_model_entries(
         result
             .get("models")
             .and_then(|v| v.get("availableModels"))
             .and_then(Value::as_array),
         &["modelId", "id"],
-    );
-    if !models.is_empty() {
-        return models;
-    }
-    let Some(options) = result.get("configOptions").and_then(Value::as_array) else {
-        return models;
-    };
-    for opt in options {
-        let is_model =
-            str_field(opt, "category") == Some("model") || str_field(opt, "id") == Some("model");
-        if is_model {
-            models.extend(collect_model_entries(
-                opt.get("options").and_then(Value::as_array),
-                &["value"],
-            ));
-        }
-    }
-    models
+    )
 }
 
-/// 从 `session/new` 或 `session/load` 返回结果中提取服务端初始默认模型 ID（若服务端有声明）。
-pub(crate) fn parse_default_model(result: &Value) -> Option<String> {
-    if let Some(id) = result
+/// 从 `session/new` 或 `session/load` 返回结果中提取传统 `models.currentModelId`（若服务端有声明）。
+pub(super) fn parse_legacy_default_model(result: &Value) -> Option<String> {
+    result
         .pointer("/models/currentModelId")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        return Some(id.to_owned());
-    }
-    let options = result.get("configOptions").and_then(Value::as_array)?;
-    for opt in options {
-        let is_model =
-            str_field(opt, "category") == Some("model") || str_field(opt, "id") == Some("model");
-        if is_model
-            && let Some(cur) = opt
-                .get("currentValue")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            return Some(cur.to_owned());
-        }
-    }
-    None
+        .map(str::to_owned)
 }
 
-/// 将「模型族 + 推理强度」映射到 ACP 服务端声明的真实 `modelId`。
-pub(crate) fn default_resolve_model(
+/// 将「模型族 + 推理强度」解析为 ACP 服务端可接受的模型 ID 及应同步的推理强度。
+///
+/// - 参数化模式（`configOptions`）：模型与推理强度分项下发，优先精确匹配模型族，再回退组合变体；
+///   若请求本身自带 `-effort` 后缀且调用方未显式传 `effort`，回退到基础族时自动保留该推理强度。
+/// - 传统模式（`session/set_model`）：单字段同时承载模型与强度，优先匹配 `{model}-{effort}` 组合变体。
+pub(crate) fn resolve_model(
     requested: &str,
     effort: Option<&str>,
     available: &[AcpModel],
-) -> Option<String> {
-    let effort_lower = normalize_token(effort);
-    find_matching_available(requested, effort_lower.as_deref(), available)
-        .map(|found| found.id.clone())
-}
-
-fn normalize_token(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|e| !e.is_empty())
-        .map(str::to_ascii_lowercase)
-}
-
-fn find_matching_available<'a>(
-    requested: &str,
-    effort_lower: Option<&str>,
-    available: &'a [AcpModel],
-) -> Option<&'a AcpModel> {
+    parameterized: bool,
+) -> Option<(String, Option<String>)> {
     let req = requested.trim();
     if req.is_empty() || available.is_empty() {
         return None;
     }
     let req_lower = req.to_ascii_lowercase();
-    let mut candidates = Vec::new();
-    if let Some(eff) = effort_lower {
-        candidates.push(format!("{req_lower}-{eff}"));
-    }
-    candidates.push(req_lower.clone());
-    for cand in &candidates {
-        if let Some(found) = available
-            .iter()
-            .find(|m| m.id.eq_ignore_ascii_case(cand) || m.name.eq_ignore_ascii_case(cand))
-        {
-            return Some(found);
+    let explicit_effort = effort
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(str::to_owned);
+    let effort_lower = explicit_effort.as_deref().map(str::to_ascii_lowercase);
+    let combined = effort_lower
+        .as_deref()
+        .map(|eff| format!("{req_lower}-{eff}"));
+
+    let exact_candidates: [Option<&str>; 2] = if parameterized {
+        [Some(req_lower.as_str()), combined.as_deref()]
+    } else {
+        [combined.as_deref(), Some(req_lower.as_str())]
+    };
+    for cand in exact_candidates.into_iter().flatten() {
+        if let Some(found) = find_exact(available, cand) {
+            return Some((found.id.clone(), explicit_effort));
         }
     }
-    let base = split_effort(&req_lower).0;
-    if let Some(found) = available.iter().find(|m| {
-        m.id.eq_ignore_ascii_case(&req_lower)
-            || m.id.eq_ignore_ascii_case(base)
-            || m.name.eq_ignore_ascii_case(base)
-    }) {
-        return Some(found);
+
+    let (base, suffix_effort) = split_effort(&req_lower);
+    let effective_effort = explicit_effort.or_else(|| suffix_effort.map(str::to_owned));
+    let base_combined = (base != req_lower)
+        .then(|| effort_lower.as_deref().map(|eff| format!("{base}-{eff}")))
+        .flatten();
+    let base_candidates: [Option<&str>; 2] = if parameterized {
+        [Some(base), base_combined.as_deref()]
+    } else {
+        [base_combined.as_deref(), Some(base)]
+    };
+    for cand in base_candidates.into_iter().flatten() {
+        if let Some(found) = find_exact(available, cand) {
+            return Some((found.id.clone(), effective_effort));
+        }
     }
-    let boundary_prefix = format!("{base}-");
-    available.iter().find(|m| {
-        let lower = m.id.to_ascii_lowercase();
-        lower == base || lower.starts_with(&boundary_prefix)
-    })
+
+    available
+        .iter()
+        .find(|m| split_effort(&m.id.to_ascii_lowercase()).0 == base)
+        .map(|found| (found.id.clone(), effective_effort))
 }
 
-fn collect_model_entries(items: Option<&Vec<Value>>, id_keys: &[&str]) -> Vec<AcpModel> {
+fn find_exact<'a>(available: &'a [AcpModel], needle: &str) -> Option<&'a AcpModel> {
+    available
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(needle) || m.name.eq_ignore_ascii_case(needle))
+}
+
+pub(super) fn collect_model_entries(items: Option<&Vec<Value>>, id_keys: &[&str]) -> Vec<AcpModel> {
     items
         .into_iter()
         .flatten()

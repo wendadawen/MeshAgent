@@ -1,5 +1,5 @@
 use super::*;
-use crate::acp::models::{AcpModel, default_resolve_model};
+use crate::acp::models::{AcpModel, resolve_model};
 
 #[test]
 fn resolves_family_plus_effort_to_acp_model_id() {
@@ -18,24 +18,51 @@ fn resolves_family_plus_effort_to_acp_model_id() {
         },
     ];
     assert_eq!(
-        default_resolve_model("model-alpha", Some("high"), &models).as_deref(),
-        Some("model-alpha-high")
+        resolve_model("model-alpha", Some("high"), &models, false),
+        Some(("model-alpha-high".into(), Some("high".into())))
     );
     assert_eq!(
-        default_resolve_model("model-alpha", Some("low"), &models).as_deref(),
-        Some("model-alpha-high")
+        resolve_model("model-alpha", Some("low"), &models, false),
+        Some(("model-alpha-high".into(), Some("low".into())))
     );
     assert_eq!(
-        default_resolve_model("claude-sonnet-4", Some("high"), &models).as_deref(),
-        Some("claude-sonnet-4-high")
+        resolve_model("claude-sonnet-4", Some("high"), &models, false),
+        Some(("claude-sonnet-4-high".into(), Some("high".into())))
     );
-    // 禁止反向包含跨型号错路由：缺失 v2 变体不得静默落到不含 v2 的模型
+    // 参数化模式优先命中基础族，且携带 -effort 后缀的旧会话值能拆出对应 effort。
+    let param_models = vec![
+        AcpModel {
+            id: "model-alpha".into(),
+            name: "Model Alpha".into(),
+        },
+        AcpModel {
+            id: "model-alpha-max".into(),
+            name: "Model Alpha Max".into(),
+        },
+    ];
+    assert_eq!(
+        resolve_model("model-alpha", Some("max"), &param_models, true),
+        Some(("model-alpha".into(), Some("max".into())))
+    );
+    assert_eq!(
+        resolve_model("model-alpha-xhigh", None, &param_models, true),
+        Some(("model-alpha".into(), Some("xhigh".into())))
+    );
+    // 禁止双向跨型号错路由：缺失 v2 变体不得落到基础版，基础版缺失也不得落到 v2。
     let fallback_models = vec![AcpModel {
         id: "model-orchestrator".into(),
         name: "Model Orchestrator".into(),
     }];
     assert_eq!(
-        default_resolve_model("model-orchestrator-v2", None, &fallback_models),
+        resolve_model("model-orchestrator-v2", None, &fallback_models, false),
+        None
+    );
+    let v2_only = vec![AcpModel {
+        id: "model-orchestrator-v2".into(),
+        name: "Model Orchestrator V2".into(),
+    }];
+    assert_eq!(
+        resolve_model("model-orchestrator", None, &v2_only, false),
         None
     );
 }

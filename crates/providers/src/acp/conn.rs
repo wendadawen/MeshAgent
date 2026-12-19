@@ -16,7 +16,7 @@ use crate::acp::map::{
     detect_resume_capability, detect_system_prompt_mode, map_mcp_servers, merge_session_meta,
 };
 use crate::acp::models::{
-    AcpModel, default_resolve_model, parse_available_models, parse_default_model,
+    AcpModel, parse_legacy_default_model, parse_legacy_models, resolve_model,
 };
 use crate::acp::prompt::ActivePrompt;
 use crate::acp::question_flow::PendingQuestion;
@@ -58,12 +58,53 @@ pub(super) struct LiveConn {
     pub rpc: Arc<JsonRpcClient>,
     pub session_id: String,
     available_models: Vec<AcpModel>,
-    default_model: Option<String>,
-    parameterized: bool,
+    default_model: Option<DesiredModel>,
+    model_config_id: Option<String>,
     pub native_steer: bool,
     applied_model: Mutex<Option<DesiredModel>>,
     /// 记录本连接是否曾向 ACP 回复过 `allow_always`；在 `Ask` 模式下需重启该连接清除永久放行缓存。
     pub used_allow_always: AtomicBool,
+}
+
+impl LiveConn {
+    /// 按 `session/new` / `session/resume` / `session/load` 回包构建连接模型视图：
+    /// 若服务端提供标准 `configOptions` 模型项，则严格以 `configOptions` 为唯一模型与默认档位真源；
+    /// 否则回落到传统 `models.availableModels` 与冷恢复缓存。
+    pub(super) fn from_session_response(
+        rpc: Arc<JsonRpcClient>,
+        session_id: String,
+        session_res: &Value,
+        fallback_legacy_models: Vec<AcpModel>,
+        native_steer: bool,
+    ) -> Self {
+        let (model_config_id, available_models, default_model) = if let Some(cfg) =
+            super::parameters::inspect(session_res)
+        {
+            (Some(cfg.model_config_id), cfg.models, cfg.default_model)
+        } else {
+            let legacy = parse_legacy_models(session_res);
+            let available_models = if !legacy.is_empty() {
+                legacy
+            } else {
+                fallback_legacy_models
+            };
+            let default_model = parse_legacy_default_model(session_res).map(|model| DesiredModel {
+                model,
+                effort: None,
+            });
+            (None, available_models, default_model)
+        };
+        Self {
+            rpc,
+            session_id,
+            available_models,
+            default_model,
+            model_config_id,
+            native_steer,
+            applied_model: Mutex::new(None),
+            used_allow_always: AtomicBool::new(false),
+        }
+    }
 }
 
 impl LiveProcess for LiveConn {
@@ -88,7 +129,7 @@ impl LiveConn {
             session_id,
             available_models: Vec::new(),
             default_model: None,
-            parameterized: false,
+            model_config_id: None,
             native_steer: false,
             applied_model: Mutex::new(None),
             used_allow_always: AtomicBool::new(false),
@@ -96,7 +137,10 @@ impl LiveConn {
     }
 
     pub(super) fn with_default_model(mut self, model: impl Into<String>) -> Self {
-        self.default_model = Some(model.into());
+        self.default_model = Some(DesiredModel {
+            model: model.into(),
+            effort: None,
+        });
         self
     }
 }
@@ -215,10 +259,10 @@ impl AcpState {
             }
         };
 
-        let parsed_models = parse_available_models(&session_res);
-        let available_models = if !parsed_models.is_empty() {
-            *self.known_models.lock().await = parsed_models.clone();
-            parsed_models
+        let legacy_models = parse_legacy_models(&session_res);
+        let fallback_legacy = if !legacy_models.is_empty() {
+            *self.known_models.lock().await = legacy_models.clone();
+            legacy_models
         } else {
             let known = self.known_models.lock().await.clone();
             if !known.is_empty() {
@@ -227,16 +271,13 @@ impl AcpState {
                 self.cached_models.lock().await.clone()
             }
         };
-        let live = Arc::new(LiveConn {
-            rpc: Arc::clone(&rpc),
-            session_id: session_id.clone(),
-            available_models,
-            default_model: parse_default_model(&session_res),
-            parameterized: super::parameters::available(&session_res),
+        let live = Arc::new(LiveConn::from_session_response(
+            Arc::clone(&rpc),
+            session_id.clone(),
+            &session_res,
+            fallback_legacy,
             native_steer,
-            applied_model: Mutex::new(None),
-            used_allow_always: AtomicBool::new(false),
-        });
+        ));
         if let Err(err) = self.sync_model(&live).await {
             rpc.shutdown().await;
             guard.disarm();
@@ -267,10 +308,10 @@ impl AcpState {
         &self,
         live: &LiveConn,
         resolved: &str,
-        desired: &DesiredModel,
+        effort: Option<&str>,
     ) -> Result<(), ProviderError> {
-        if live.parameterized {
-            super::parameters::apply(live, resolved, desired).await
+        if let Some(config_id) = live.model_config_id.as_deref() {
+            super::parameters::apply(live, config_id, resolved, effort).await
         } else {
             live.rpc
                 .call(
@@ -301,33 +342,48 @@ impl AcpState {
         let req_trimmed = desired.model.trim();
         if req_trimmed.is_empty() || req_trimmed == "default" {
             let had_explicit = applied.take().is_some();
-            if !had_explicit {
+            if !had_explicit && desired.effort.is_none() {
                 return Ok(SyncOutcome::Applied);
             }
-            if let Some(default_id) = live.default_model.as_deref() {
-                self.apply_remote_model(live, default_id, desired).await?;
+            if let Some(default_model) = live.default_model.as_ref() {
+                let effort = desired
+                    .effort
+                    .as_deref()
+                    .or(default_model.effort.as_deref());
+                self.apply_remote_model(live, &default_model.model, effort)
+                    .await?;
+                if desired.effort.is_some() {
+                    *applied = Some(desired.clone());
+                }
                 return Ok(SyncOutcome::Applied);
             }
-            return Ok(SyncOutcome::NeedsReconnect);
+            return if had_explicit {
+                Ok(SyncOutcome::NeedsReconnect)
+            } else {
+                Ok(SyncOutcome::Applied)
+            };
         }
-        let resolved = default_resolve_model(
+        let parameterized = live.model_config_id.is_some();
+        let resolved = resolve_model(
             req_trimmed,
             desired.effort.as_deref(),
             &live.available_models,
+            parameterized,
         )
         .or_else(|| {
             live.available_models
                 .is_empty()
-                .then(|| req_trimmed.to_owned())
+                .then(|| (req_trimmed.to_owned(), desired.effort.clone()))
         });
-        let Some(resolved) = resolved else {
+        let Some((resolved, effective_effort)) = resolved else {
             return Err(ProviderError::InvalidInput(format!(
                 "ACP 服务端未提供匹配的模型变体: {req_trimmed}"
             )));
         };
         // 切换可能只完成部分选项，失败时不能继续信任旧缓存。
         *applied = None;
-        self.apply_remote_model(live, &resolved, desired).await?;
+        self.apply_remote_model(live, &resolved, effective_effort.as_deref())
+            .await?;
         *applied = Some(desired.clone());
         Ok(SyncOutcome::Applied)
     }

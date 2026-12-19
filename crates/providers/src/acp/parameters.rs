@@ -1,14 +1,60 @@
 //! 参数化 ACP 模型选择（标准 `configOptions`）：先选择模型，再按回执中的可用推理档位确认生效。
 use super::conn::{DesiredModel, LiveConn};
+use super::models::{AcpModel, collect_model_entries};
 use crate::traits::ProviderError;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-pub(super) fn available(session: &Value) -> bool {
-    option_by(session, &["model"], &["model"]).is_some_and(|m| {
-        m["options"].as_array().is_some_and(|items| {
-            !items.is_empty() && items.iter().all(|o| o["value"].as_str().is_some())
+const MODEL_OPTION_IDS: &[&str] = &["model"];
+const MODEL_OPTION_CATEGORIES: &[&str] = &["model"];
+const EFFORT_OPTION_IDS: &[&str] = &["reasoning_effort", "effort", "reasoning", "thought_level"];
+const EFFORT_OPTION_CATEGORIES: &[&str] = &["thought_level"];
+
+/// 从 `session/new` / `session/resume` / `session/load` 提取出的标准参数化模型配置（单一真源）。
+pub(super) struct ParameterizedConfig {
+    pub model_config_id: String,
+    pub models: Vec<AcpModel>,
+    pub default_model: Option<DesiredModel>,
+}
+
+pub(super) fn inspect(session: &Value) -> Option<ParameterizedConfig> {
+    let model_opt = option_by(session, MODEL_OPTION_IDS, MODEL_OPTION_CATEGORIES)?;
+    let model_config_id = model_opt
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let items = model_opt.get("options").and_then(Value::as_array)?;
+    if items.is_empty()
+        || !items.iter().all(|o| {
+            o.get("value")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
         })
+    {
+        return None;
+    }
+    let models = collect_model_entries(Some(items), &["value"]);
+    let default_effort = option_by(session, EFFORT_OPTION_IDS, EFFORT_OPTION_CATEGORIES)
+        .and_then(|opt| opt.get("currentValue"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let default_model = model_opt
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|model| DesiredModel {
+            model: model.to_owned(),
+            effort: default_effort,
+        });
+    Some(ParameterizedConfig {
+        model_config_id,
+        models,
+        default_model,
     })
 }
 
@@ -88,16 +134,17 @@ fn selection_by<'a>(
 
 pub(super) async fn apply(
     live: &LiveConn,
+    model_config_id: &str,
     model: &str,
-    desired: &DesiredModel,
+    effort: Option<&str>,
 ) -> Result<(), ProviderError> {
-    let mut reply = set(live, "model", model).await?;
+    let mut reply = set(live, model_config_id, model).await?;
     let mut expected = None;
-    if let Some(value) = desired.effort.as_deref().filter(|v| !v.is_empty())
+    if let Some(value) = effort.filter(|v| !v.is_empty())
         && let Some((key, choice)) = selection_by(
             &reply,
-            &["reasoning_effort", "effort", "reasoning", "thought_level"],
-            &["thought_level"],
+            EFFORT_OPTION_IDS,
+            EFFORT_OPTION_CATEGORIES,
             value,
             // 兼容旧版 agy 等未暴露 thought_level 配置项的服务端。
             true,
@@ -109,7 +156,7 @@ pub(super) async fn apply(
         }
         expected = Some(pair);
     }
-    confirmed(&reply, "model", model)?;
+    confirmed(&reply, model_config_id, model)?;
     if let Some((id, value)) = expected {
         confirmed(&reply, &id, &value)?;
     }
@@ -129,9 +176,19 @@ mod tests {
 
     #[test]
     fn validates_config_options_and_thought_level() {
-        assert!(!available(&json!({})));
+        assert!(inspect(&json!({})).is_none());
         let reply = response("model-alpha");
-        assert!(available(&reply));
+        let cfg = inspect(&reply).expect("应提取参数化模型配置");
+        assert_eq!(cfg.model_config_id, "model");
+        assert_eq!(cfg.models.len(), 1);
+        assert_eq!(cfg.models[0].id, "model-alpha");
+        assert_eq!(
+            cfg.default_model,
+            Some(DesiredModel {
+                model: "model-alpha".into(),
+                effort: Some("high".into()),
+            })
+        );
         assert_eq!(
             selection_by(
                 &reply,

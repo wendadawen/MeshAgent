@@ -118,11 +118,7 @@ async fn thought_level_and_eager_mcp_servers_work_with_version_gates() {
         .await;
     });
 
-    let desired = DesiredModel {
-        model: "gemini-2.5-flash".into(),
-        effort: Some("high".into()),
-    };
-    parameters::apply(&live, "gemini-2.5-flash", &desired)
+    parameters::apply(&live, "model", "gemini-2.5-flash", Some("high"))
         .await
         .expect("apply thought_level");
     server_task.await.expect("server ok");
@@ -144,7 +140,7 @@ async fn thought_level_and_eager_mcp_servers_work_with_version_gates() {
             }))
             .await;
     });
-    parameters::apply(&live2, "legacy-model", &desired)
+    parameters::apply(&live2, "model", "legacy-model", Some("high"))
         .await
         .expect("legacy without thought_level should succeed");
     old_task.await.expect("old server ok");
@@ -374,4 +370,136 @@ async fn interrupt_shuts_down_conn_when_steered_prompt_hangs_past_cancel_grace()
     }
     assert!(got_finish);
     assert!(rpc.is_closed(), "悬挂插话超时后必须主动关闭连接");
+}
+
+#[tokio::test]
+async fn dual_models_and_config_options_syncs_parameterized_model_effort_and_default() {
+    let (rpc, _inbound, mut peer) = duplex_rpc(16 * 1024);
+    let (state, _rx) = AcpState::for_test(Arc::new(StubAdapter), PermissionMode::Auto, None);
+    let session_res = json!({
+        "sessionId": "sid-dual",
+        "models": {
+            "currentModelId": "model-alpha-high",
+            "availableModels": [
+                { "modelId": "model-alpha-high", "name": "Model Alpha (High)" },
+                { "modelId": "model-alpha-xhigh", "name": "Model Alpha (XHigh)" },
+                { "modelId": "model-alpha-low", "name": "Model Alpha (Low)" }
+            ]
+        },
+        "configOptions": [
+            {
+                "id": "llm_model",
+                "category": "model",
+                "currentValue": "model-alpha",
+                "options": [
+                    { "value": "model-alpha", "name": "Model Alpha" },
+                    { "value": "model-beta", "name": "Model Beta" }
+                ]
+            },
+            {
+                "id": "thought_level",
+                "category": "thought_level",
+                "currentValue": "high",
+                "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "high", "name": "High" },
+                    { "value": "xhigh", "name": "XHigh" }
+                ]
+            }
+        ]
+    });
+    let live = LiveConn::from_session_response(rpc, "sid-dual".into(), &session_res, vec![], false);
+
+    let cfg_reply = |model: &str, level: &str| {
+        json!({
+            "configOptions": [
+                {
+                    "id": "llm_model",
+                    "category": "model",
+                    "currentValue": model,
+                    "options": [{ "value": "model-alpha" }, { "value": "model-beta" }]
+                },
+                {
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "currentValue": level,
+                    "options": [{ "value": "low" }, { "value": "high" }, { "value": "xhigh" }]
+                }
+            ]
+        })
+    };
+
+    let srv = tokio::spawn(async move {
+        let mut cur_model = "model-alpha".to_string();
+        let mut cur_level = "high".to_string();
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            let req = peer.recv().await;
+            assert_eq!(req["method"], "session/set_config_option");
+            let cid = req["params"]["configId"].as_str().unwrap().to_string();
+            let val = req["params"]["value"].as_str().unwrap().to_string();
+            if cid == "llm_model" {
+                cur_model = val.clone();
+            } else if cid == "thought_level" {
+                cur_level = val.clone();
+            }
+            seen.push((cid, val));
+            peer.send(&json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": cfg_reply(&cur_model, &cur_level),
+            }))
+            .await;
+        }
+        seen
+    });
+
+    // 1. 常规族 + 推理强度：必须发基础模型 ID，绝不能发旧版组合 ID `model-alpha-xhigh`。
+    state
+        .sync_model_to(
+            &live,
+            &DesiredModel {
+                model: "model-alpha".into(),
+                effort: Some("xhigh".into()),
+            },
+        )
+        .await
+        .expect("参数化切 model + effort 应成功");
+
+    // 2. 旧会话遗留组合 ID：映射到基础模型族并保留后缀强度 `low`。
+    state
+        .sync_model_to(
+            &live,
+            &DesiredModel {
+                model: "model-alpha-low".into(),
+                effort: None,
+            },
+        )
+        .await
+        .expect("组合 ID 兼容映射应成功");
+
+    // 3. 切回 default：必须同时恢复服务端初始默认模型与默认 thought_level (`high`)。
+    state
+        .sync_model_to(
+            &live,
+            &DesiredModel {
+                model: "default".into(),
+                effort: None,
+            },
+        )
+        .await
+        .expect("切回 default 应同时恢复默认推理档位");
+
+    let seen = srv.await.expect("srv ok");
+    assert_eq!(
+        seen,
+        vec![
+            ("llm_model".into(), "model-alpha".into()),
+            ("thought_level".into(), "xhigh".into()),
+            ("llm_model".into(), "model-alpha".into()),
+            ("thought_level".into(), "low".into()),
+            ("llm_model".into(), "model-alpha".into()),
+            ("thought_level".into(), "high".into()),
+        ]
+    );
 }
