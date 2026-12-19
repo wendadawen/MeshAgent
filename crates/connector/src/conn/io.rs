@@ -232,19 +232,19 @@ impl ConnIo {
                 }
                 write_started_writer.store(elapsed_us(base), Ordering::Release);
                 let send_res = writer_ch.send(payload).await;
-                write_started_writer.store(0, Ordering::Release);
-                if hb_seq.is_some() {
-                    writing_hb_writer.store(0, Ordering::Release);
-                }
                 if send_res.is_err() {
                     break;
                 }
                 let now_us = elapsed_us(base);
                 progress_writer.store(now_us, Ordering::Release);
                 if let Some(seq) = hb_seq {
-                    // 先落时间戳再发布 seq，确保读端观测到 sent_hb_seq >= seq 时 sent_hb_at 已可见。
+                    // 先落时间戳再发布 seq，最后再清零 writing 标志，消除读端瞬时误判心跳超时的窗口。
                     sent_hb_at_writer.store(now_us, Ordering::Release);
                     sent_hb_writer.store(seq, Ordering::Release);
+                }
+                write_started_writer.store(0, Ordering::Release);
+                if hb_seq.is_some() {
+                    writing_hb_writer.store(0, Ordering::Release);
                 }
             }
             write_started_writer.store(0, Ordering::Release);

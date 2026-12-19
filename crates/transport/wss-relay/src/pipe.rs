@@ -221,9 +221,7 @@ async fn acquire_inflight_budget(
     let units = u32::try_from(bytes.div_ceil(BUDGET_UNIT_BYTES).max(1))
         .unwrap_or(u32::MAX)
         .min(u32::try_from(GLOBAL_INFLIGHT_UNITS).unwrap_or(u32::MAX));
-    if let Ok(permit) = Arc::clone(budget).try_acquire_many_owned(units) {
-        return Ok(Some(permit));
-    }
+    // 直接走异步 FIFO 信号量队列，避免中等消息通过 try_acquire 插队饿死排队中的大消息；
     // 等预算期间不置 `src_read_paused`，并加有界超时：避免无限停读同时屏蔽反向 Ping 探活。
     match timeout(wait_timeout, Arc::clone(budget).acquire_many_owned(units)).await {
         Ok(Ok(permit)) => Ok(Some(permit)),

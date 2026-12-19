@@ -288,3 +288,57 @@ fn strips_meta_refresh_across_foreign_svg_and_math_contexts() {
         "CDATA 后 refresh 应被剥离: {out3}"
     );
 }
+
+#[test]
+fn handles_unquoted_slash_bool_font_breakout_integration_points_and_iframe() {
+    // 1. `<svg x=1/>` 中 `/` 属于未加引号属性值，并非自闭合；`<style>` 在 SVG 语境下不吞掉后续 `<meta refresh>`
+    let unquoted_slash = r#"<svg x=1/><style><meta http-equiv="refresh" content="0;url=https://evil.example"></style>"#;
+    let out1 = inject_preview_bridge(unquoted_slash);
+    assert!(
+        !out1.contains("evil.example"),
+        "未加引号属性末尾斜杠误判自闭合: {out1}"
+    );
+
+    // 2. 无 `=` 布尔属性 `<font color>` 必须触发外部语境破出，后续 `<![CDATA[>` 退化为假注释并剥离 `<meta refresh>`
+    let bool_font = r#"<svg><font color><![CDATA[><meta http-equiv="refresh" content="0;url=https://evil.example">]]>"#;
+    let out2 = inject_preview_bridge(bool_font);
+    assert!(
+        !out2.contains("evil.example"),
+        "布尔属性 font color 未破出 SVG 外部语境: {out2}"
+    );
+
+    // 3. SVG/MathML 集成点内关闭 CDATA 消费，并恢复 HTML `<script>`/RAWTEXT 扫描
+    let fo_cdata = r#"<svg><foreignObject><![CDATA[><meta http-equiv="refresh" content="0;url=https://evil.example">]]></foreignObject></svg>"#;
+    let out3 = inject_preview_bridge(fo_cdata);
+    assert!(
+        !out3.contains("evil.example"),
+        "foreignObject 集成点内 CDATA 应按假注释结束并剥离 refresh: {out3}"
+    );
+
+    let fo_script = r#"<svg><foreignObject><script>var s="<meta http-equiv=refresh>";</script></foreignObject></svg>"#;
+    let out4 = inject_preview_bridge(fo_script);
+    assert!(
+        out4.contains(r#"var s="<meta http-equiv=refresh>";"#),
+        "foreignObject 集成点内 script 文本不应被误剥离: {out4}"
+    );
+
+    let math_mi_cdata = r#"<math><mi><![CDATA[><meta http-equiv="refresh" content="0;url=https://evil.example">]]></mi></math>"#;
+    let out5 = inject_preview_bridge(math_mi_cdata);
+    assert!(
+        !out5.contains("evil.example"),
+        "MathML mi 集成点内 CDATA 应按假注释结束并剥离 refresh: {out5}"
+    );
+
+    // 4. `<iframe>` 属 RAWTEXT 且在主 HTML 中隐式进入 body，不可将内部 `<head>` 错当注入点
+    let iframe_head = r#"<!doctype html><html><iframe><head></iframe><a href="https://evil.example">x</a></html>"#;
+    let out6 = inject_preview_bridge(iframe_head);
+    let after_html = "<!doctype html><html>".len();
+    assert!(out6.starts_with("<!doctype html><html>"));
+    assert!(
+        out6[after_html..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT),
+        "iframe 内伪 head 不应导致注入错位: {out6}"
+    );
+    assert!(
+        out6.ends_with(r#"<iframe><head></iframe><a href="https://evil.example">x</a></html>"#)
+    );
+}

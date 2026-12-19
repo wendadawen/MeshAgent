@@ -336,7 +336,11 @@ pub fn reconcile_connection_states(
     *connected_hubs = next_connected;
 }
 
-type PendingReconcileResult = Option<(String, u64, Vec<ApprovalRequest>, Vec<QuestionRequest>)>;
+type PendingReconcileResult = (
+    String,
+    u64,
+    Option<(Vec<ApprovalRequest>, Vec<QuestionRequest>)>,
+);
 type ReconcileSlot = (u64, tokio::task::AbortHandle);
 
 fn cancel_reconcile(gens: &mut HashMap<String, ReconcileSlot>, hub_id: &str) {
@@ -367,11 +371,11 @@ fn spawn_pending_reconcile(
         .await;
         // 查询完毕立刻释放强引用，避免拖延连接池关闭。
         drop(pool);
-        match fetched {
+        let pending = match fetched {
             Ok(Ok(Reply::Pending {
                 approvals,
                 questions,
-            })) => Some((hub_for_task, epoch, approvals, questions)),
+            })) => Some((approvals, questions)),
             Ok(Ok(_)) => None,
             Ok(Err(err)) => {
                 tracing::debug!(hub = %hub_for_task, "重同步拉取待决对账失败: {err}");
@@ -381,7 +385,8 @@ fn spawn_pending_reconcile(
                 tracing::debug!(hub = %hub_for_task, "重同步拉取待决对账超时");
                 None
             }
-        }
+        };
+        (hub_for_task, epoch, pending)
     });
     gens.insert(hub_id, (epoch, handle));
 }
@@ -406,11 +411,12 @@ pub async fn run_notify_consumer<F, Fut>(
         let event = tokio::select! {
             biased;
             Some(done) = reconcile_tasks.join_next(), if !reconcile_tasks.is_empty() => {
-                if let Ok(Some((hub_id, epoch, approvals, questions))) = done
+                if let Ok((hub_id, epoch, pending)) = done
                     && reconcile_gens.get(&hub_id).map(|(e, _)| *e) == Some(epoch)
                 {
                     reconcile_gens.remove(&hub_id);
-                    if connected_hubs.contains(&hub_id)
+                    if let Some((approvals, questions)) = pending
+                        && connected_hubs.contains(&hub_id)
                         && let Some(payload) = engine.reconcile_pending(&hub_id, &approvals, &questions)
                     {
                         deliver(payload, "重同步待决对账通知发送失败").await;

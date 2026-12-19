@@ -1,16 +1,42 @@
 //! HTML5 极简词法扫描器：定位桥接脚本注入点并识别 `<meta http-equiv="refresh">` 自动跳转标签。
 
+#[path = "html_preview_attrs.rs"]
+mod attrs;
+
 use std::ops::Range;
+
+use attrs::{meta_has_refresh_equiv, visit_attrs};
 
 pub(super) struct HtmlScan {
     pub(super) insert_at: usize,
     pub(super) strip_ranges: Vec<Range<usize>>,
 }
 
+#[derive(Clone, Copy)]
+enum ForeignScope {
+    Svg,
+    Math,
+    Integration(&'static [u8]),
+}
+
+impl ForeignScope {
+    fn is_foreign_content(self) -> bool {
+        matches!(self, Self::Svg | Self::Math)
+    }
+
+    fn matches_close(self, close_name: &[u8]) -> bool {
+        match self {
+            Self::Svg => close_name.eq_ignore_ascii_case(b"svg"),
+            Self::Math => close_name.eq_ignore_ascii_case(b"math"),
+            Self::Integration(tag) => close_name.eq_ignore_ascii_case(tag),
+        }
+    }
+}
+
 /// 单遍 HTML5 词法扫描：
 /// - 正确跳过注释（`<!-->`/`<!--->`/`-->`/`--!>`）、假注释（`<!...>`、`<?...>`）与外部语境 `<![CDATA[...]]>`；
-/// - 跟踪 `<svg>`/`<math>` 外部语境深度（外部语境内不进入 RAWTEXT/script-data，遇 HTML 破出标签即退出）；
-/// - 完整支持 `<script>` 双重转义态（`<!-- <script>...</script> -->`）及 `<style>`/`<textarea>`/`<title>`/`<noscript>`/`<xmp>`/`<noembed>`/`<noframes>`/`<template>`；
+/// - 跟踪 `<svg>`/`<math>` 外部语境及 HTML/MathML 集成点（集成点内关闭 CDATA 并恢复 HTML `script`/RAWTEXT 扫描，外部语境遇破出标签即退出）；
+/// - 完整支持 `<script>` 双重转义态（`<!-- <script>...</script> -->`）及 `<style>`/`<textarea>`/`<title>`/`<noscript>`/`<xmp>`/`<noembed>`/`<noframes>`/`<iframe>`/`<template>`；
 /// - 定位首个 `<head>`（含 `<head/attr>`）之后注入；无 `<head>` 时注入至首个 `<html ...>` 结束位置之后（绝不插到 `<html>` 之前破坏属性）；
 /// - 收集全文所有真实 `<meta http-equiv="refresh">` 标签字节区间以便剔除（支持字符引用解码）。
 pub(super) fn scan_html(html: &str) -> HtmlScan {
@@ -21,7 +47,7 @@ pub(super) fn scan_html(html: &str) -> HtmlScan {
     let mut head_end: Option<usize> = None;
     let mut seen_body = false;
     let mut template_depth = 0usize;
-    let mut foreign_stack: Vec<&'static [u8]> = Vec::new();
+    let mut foreign_stack: Vec<ForeignScope> = Vec::new();
     let mut strip_ranges = Vec::new();
 
     while i < b.len() {
@@ -34,8 +60,11 @@ pub(super) fn scan_html(html: &str) -> HtmlScan {
             i = skip_html_comment(b, i + 4);
             continue;
         }
-        // SVG/MathML 外部语境内的 `<![CDATA[...]]>` 需消费至 `]]>`，不能在首个 `>` 提前结束。
-        if !foreign_stack.is_empty() && b[i..].starts_with(b"<![CDATA[") {
+        let mut in_foreign_content = foreign_stack
+            .last()
+            .is_some_and(|scope| scope.is_foreign_content());
+        // SVG/MathML 外部语境内的 `<![CDATA[...]]>` 需消费至 `]]>`，集成点及 HTML 语境下按假注释处理。
+        if in_foreign_content && b[i..].starts_with(b"<![CDATA[") {
             i = match find_subslice(&b[i + 9..], b"]]>") {
                 Some(rel) => i + 9 + rel + 3,
                 None => b.len(),
@@ -56,7 +85,7 @@ pub(super) fn scan_html(html: &str) -> HtmlScan {
                 None => break,
             }
         }
-        // HTML5 假注释态（`<!...>` 含普通 HTML 语境下的 `<![CDATA[`，以及 `<?...>`）：不解析引号，遇首个 `>` 即结束。
+        // HTML5 假注释态（`<!...>` 含普通 HTML/集成点语境下的 `<![CDATA[`，以及 `<?...>`）：不解析引号，遇首个 `>` 即结束。
         if matches!(b.get(i + 1), Some(b'!' | b'?')) {
             match find_simple_tag_end(b, i + 2) {
                 Some(end_gt) => {
@@ -77,12 +106,9 @@ pub(super) fn scan_html(html: &str) -> HtmlScan {
             if is_tag_boundary(b.get(name_end).copied()) {
                 if close_name.eq_ignore_ascii_case(b"template") {
                     template_depth = template_depth.saturating_sub(1);
-                } else if !foreign_stack.is_empty()
-                    && (close_name.eq_ignore_ascii_case(b"svg")
-                        || close_name.eq_ignore_ascii_case(b"math"))
-                    && let Some(pos) = foreign_stack
-                        .iter()
-                        .rposition(|&tag| close_name.eq_ignore_ascii_case(tag))
+                } else if let Some(pos) = foreign_stack
+                    .iter()
+                    .rposition(|scope| scope.matches_close(close_name))
                 {
                     foreign_stack.truncate(pos);
                 }
@@ -97,52 +123,78 @@ pub(super) fn scan_html(html: &str) -> HtmlScan {
             continue;
         }
         let name_end = scan_tag_name_end(b, name_start);
-        let Some(tag_end) = find_start_tag_end(b, name_end) else {
+        let Some((tag_end, self_closing)) = find_start_tag_end(b, name_end) else {
             break;
         };
         let tag_name = &b[name_start..name_end];
         let attrs = &b[name_end..tag_end];
         let boundary_ok = is_tag_boundary(b.get(name_end).copied());
 
-        if boundary_ok && !foreign_stack.is_empty() && is_foreign_breakout_tag(tag_name, attrs) {
-            foreign_stack.clear();
+        if boundary_ok && in_foreign_content && is_foreign_breakout_tag(tag_name, attrs) {
+            while foreign_stack
+                .last()
+                .is_some_and(|scope| scope.is_foreign_content())
+            {
+                foreign_stack.pop();
+            }
+            in_foreign_content = false;
+        }
+
+        if boundary_ok
+            && let Some(scope) = foreign_stack.last().copied()
+            && let Some(point) = integration_point_tag(scope, tag_name)
+        {
+            if !self_closing {
+                foreign_stack.push(ForeignScope::Integration(point));
+            }
+            i = tag_end + 1;
+            continue;
         }
 
         if boundary_ok && tag_name.eq_ignore_ascii_case(b"svg") {
-            if !is_self_closing(attrs) {
-                foreign_stack.push(b"svg");
+            if !self_closing {
+                foreign_stack.push(ForeignScope::Svg);
             }
             i = tag_end + 1;
             continue;
         }
         if boundary_ok && tag_name.eq_ignore_ascii_case(b"math") {
-            if !is_self_closing(attrs) {
-                foreign_stack.push(b"math");
+            if !self_closing {
+                foreign_stack.push(ForeignScope::Math);
             }
             i = tag_end + 1;
             continue;
         }
 
-        if boundary_ok && tag_name.eq_ignore_ascii_case(b"template") {
+        if boundary_ok && !in_foreign_content && tag_name.eq_ignore_ascii_case(b"template") {
             template_depth += 1;
             i = tag_end + 1;
             continue;
         }
 
         if boundary_ok && template_depth == 0 {
-            if tag_name.eq_ignore_ascii_case(b"html") && html_end.is_none() && !seen_body {
-                html_end = Some(tag_end + 1);
-            } else if tag_name.eq_ignore_ascii_case(b"head") && head_end.is_none() && !seen_body {
-                head_end = Some(tag_end + 1);
-            } else if tag_name.eq_ignore_ascii_case(b"body") {
-                seen_body = true;
-            } else if tag_name.eq_ignore_ascii_case(b"meta") && meta_has_refresh_equiv(attrs) {
+            if foreign_stack.is_empty() {
+                if tag_name.eq_ignore_ascii_case(b"html") && html_end.is_none() && !seen_body {
+                    html_end = Some(tag_end + 1);
+                } else if tag_name.eq_ignore_ascii_case(b"head") && head_end.is_none() && !seen_body
+                {
+                    head_end = Some(tag_end + 1);
+                } else if tag_name.eq_ignore_ascii_case(b"body")
+                    || tag_name.eq_ignore_ascii_case(b"iframe")
+                {
+                    seen_body = true;
+                }
+            }
+            if !in_foreign_content
+                && tag_name.eq_ignore_ascii_case(b"meta")
+                && meta_has_refresh_equiv(attrs)
+            {
                 strip_ranges.push(i..tag_end + 1);
             }
         }
 
         i = tag_end + 1;
-        if !boundary_ok || !foreign_stack.is_empty() {
+        if !boundary_ok || in_foreign_content {
             continue;
         }
         if tag_name.eq_ignore_ascii_case(b"script") {
@@ -157,6 +209,18 @@ pub(super) fn scan_html(html: &str) -> HtmlScan {
         insert_at,
         strip_ranges,
     }
+}
+
+fn integration_point_tag(scope: ForeignScope, tag_name: &[u8]) -> Option<&'static [u8]> {
+    let candidates: &[&[u8]] = match scope {
+        ForeignScope::Svg => &[b"foreignobject", b"desc", b"title"],
+        ForeignScope::Math => &[b"mi", b"mo", b"mn", b"ms", b"mtext"],
+        ForeignScope::Integration(_) => return None,
+    };
+    candidates
+        .iter()
+        .copied()
+        .find(|&t| tag_name.eq_ignore_ascii_case(t))
 }
 
 fn is_html_space(c: u8) -> bool {
@@ -206,6 +270,7 @@ fn is_raw_text_tag(tag_name: &[u8]) -> bool {
         || tag_name.eq_ignore_ascii_case(b"xmp")
         || tag_name.eq_ignore_ascii_case(b"noembed")
         || tag_name.eq_ignore_ascii_case(b"noframes")
+        || tag_name.eq_ignore_ascii_case(b"iframe")
 }
 
 /// HTML5 `<script>` 原始文本扫描（完整支持 `<!-- <script>...</script> -->` 双重转义态）。
@@ -294,10 +359,6 @@ fn find_simple_tag_end(bytes: &[u8], i: usize) -> Option<usize> {
         .map(|rel| i + rel)
 }
 
-fn is_self_closing(attrs: &[u8]) -> bool {
-    trim_ascii_space(attrs).ends_with(b"/")
-}
-
 /// HTML5 §13.2.6.5：外部语境（SVG/MathML）中遇到这些标准 HTML 开始标签会强制破出外部语境。
 fn is_foreign_breakout_tag(tag_name: &[u8], attrs: &[u8]) -> bool {
     const BREAKOUT_TAGS: &[&[u8]] = &[
@@ -367,9 +428,9 @@ fn has_font_breakout_attr(attrs: &[u8]) -> bool {
     found
 }
 
-/// 按 HTML5 属性状态机定位开始标签闭合 `>`：
-/// 仅在 `=` + 可选空白后才开启单/双引号态；属性名或未加引号属性值中的 `"`/`'` 不开启引号态。
-fn find_start_tag_end(bytes: &[u8], mut i: usize) -> Option<usize> {
+/// 按 HTML5 属性状态机定位开始标签闭合 `>` 及是否为真实自闭合标签：
+/// 仅在 `=` + 可选空白后才开启单/双引号态；仅当自闭合态 `/` 紧接 `>` 时返回 `self_closing = true`（未加引号值末尾 `/` 如 `<svg x=1/>` 不算自闭合）。
+fn find_start_tag_end(bytes: &[u8], mut i: usize) -> Option<(usize, bool)> {
     #[derive(Clone, Copy)]
     enum State {
         BeforeAttrName,
@@ -378,34 +439,34 @@ fn find_start_tag_end(bytes: &[u8], mut i: usize) -> Option<usize> {
         BeforeAttrValue,
         QuotedValue(u8),
         UnquotedValue,
+        SelfClosingStartTag,
     }
     let mut state = State::BeforeAttrName;
     while i < bytes.len() {
         let c = bytes[i];
         match state {
-            State::BeforeAttrName => {
-                if c == b'>' {
-                    return Some(i);
-                } else if !is_html_space(c) && c != b'/' {
-                    state = State::AttrName;
-                }
-            }
+            State::BeforeAttrName => match c {
+                b'>' => return Some((i, false)),
+                b'/' => state = State::SelfClosingStartTag,
+                _ if !is_html_space(c) => state = State::AttrName,
+                _ => {}
+            },
             State::AttrName => match c {
-                b'>' => return Some(i),
+                b'>' => return Some((i, false)),
                 b'=' => state = State::BeforeAttrValue,
-                b'/' => state = State::BeforeAttrName,
+                b'/' => state = State::SelfClosingStartTag,
                 _ if is_html_space(c) => state = State::AfterAttrName,
                 _ => {}
             },
             State::AfterAttrName => match c {
-                b'>' => return Some(i),
+                b'>' => return Some((i, false)),
                 b'=' => state = State::BeforeAttrValue,
-                b'/' => state = State::BeforeAttrName,
+                b'/' => state = State::SelfClosingStartTag,
                 _ if !is_html_space(c) => state = State::AttrName,
                 _ => {}
             },
             State::BeforeAttrValue => match c {
-                b'>' => return Some(i),
+                b'>' => return Some((i, false)),
                 b'"' | b'\'' => state = State::QuotedValue(c),
                 _ if !is_html_space(c) => state = State::UnquotedValue,
                 _ => {}
@@ -414,165 +475,21 @@ fn find_start_tag_end(bytes: &[u8], mut i: usize) -> Option<usize> {
             State::QuotedValue(_) => {}
             State::UnquotedValue => {
                 if c == b'>' {
-                    return Some(i);
+                    return Some((i, false));
                 } else if is_html_space(c) {
                     state = State::BeforeAttrName;
                 }
             }
+            State::SelfClosingStartTag => match c {
+                b'>' => return Some((i, true)),
+                b'/' => {}
+                _ if is_html_space(c) => state = State::BeforeAttrName,
+                _ => state = State::AttrName,
+            },
         }
         i += 1;
     }
     None
-}
-
-/// 严格按 HTML 属性语法遍历属性键值对（单一属性解析真源）。
-fn visit_attrs<'a>(attrs: &'a [u8], mut f: impl FnMut(&'a [u8], &'a [u8])) {
-    let mut i = 0usize;
-    while i < attrs.len() {
-        while i < attrs.len() && (is_html_space(attrs[i]) || attrs[i] == b'/') {
-            i += 1;
-        }
-        if i >= attrs.len() {
-            break;
-        }
-        let name_start = i;
-        while i < attrs.len() && !is_html_space(attrs[i]) && !matches!(attrs[i], b'=' | b'/' | b'>')
-        {
-            i += 1;
-        }
-        let name = &attrs[name_start..i];
-        while i < attrs.len() && is_html_space(attrs[i]) {
-            i += 1;
-        }
-        if i >= attrs.len() || attrs[i] != b'=' {
-            continue;
-        }
-        i += 1;
-        while i < attrs.len() && is_html_space(attrs[i]) {
-            i += 1;
-        }
-        if i >= attrs.len() {
-            break;
-        }
-        let value = if matches!(attrs[i], b'"' | b'\'') {
-            let q = attrs[i];
-            i += 1;
-            let val_start = i;
-            while i < attrs.len() && attrs[i] != q {
-                i += 1;
-            }
-            let slice = &attrs[val_start..i];
-            if i < attrs.len() {
-                i += 1;
-            }
-            slice
-        } else {
-            let val_start = i;
-            while i < attrs.len() && !is_html_space(attrs[i]) && attrs[i] != b'>' {
-                i += 1;
-            }
-            &attrs[val_start..i]
-        };
-        f(name, value);
-    }
-}
-
-/// 判断 `<meta ...>` 是否含 `http-equiv="refresh"`（比较前解码字符引用与空白实体）。
-fn meta_has_refresh_equiv(attrs: &[u8]) -> bool {
-    let mut matched = false;
-    visit_attrs(attrs, |name, value| {
-        if !matched && name.eq_ignore_ascii_case(b"http-equiv") {
-            let decoded = decode_html_attr_refs(value);
-            if decoded
-                .trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'))
-                .eq_ignore_ascii_case("refresh")
-            {
-                matched = true;
-            }
-        }
-    });
-    matched
-}
-
-/// 解码 HTML 属性值中的十进制（`&#114;`）、十六进制（`&#x72;`）及空白类字符引用（含省略分号形式）。
-fn decode_html_attr_refs(input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < input.len() {
-        if input[i] != b'&' {
-            out.push(input[i] as char);
-            i += 1;
-            continue;
-        }
-        if let Some((ch, consumed)) = parse_html_char_ref(&input[i..]) {
-            out.push(ch);
-            i += consumed;
-            continue;
-        }
-        out.push('&');
-        i += 1;
-    }
-    out
-}
-
-fn parse_html_char_ref(slice: &[u8]) -> Option<(char, usize)> {
-    if slice.starts_with(b"&#") {
-        let (is_hex, mut idx) = if matches!(slice.get(2), Some(b'x' | b'X')) {
-            (true, 3usize)
-        } else {
-            (false, 2usize)
-        };
-        let digits_start = idx;
-        let mut val: u32 = 0;
-        let radix: u32 = if is_hex { 16 } else { 10 };
-        while idx < slice.len() {
-            let d = if is_hex {
-                (slice[idx] as char).to_digit(16)
-            } else {
-                (slice[idx] as char).to_digit(10)
-            };
-            let Some(digit) = d else { break };
-            val = val.saturating_mul(radix).saturating_add(digit);
-            idx += 1;
-        }
-        if idx == digits_start {
-            return None;
-        }
-        if slice.get(idx) == Some(&b';') {
-            idx += 1;
-        }
-        let ch = if val == 0 {
-            '\u{FFFD}'
-        } else {
-            char::from_u32(val).unwrap_or('\u{FFFD}')
-        };
-        return Some((ch, idx));
-    }
-    if slice.starts_with(b"&Tab;") {
-        return Some(('\t', 5));
-    }
-    if slice.starts_with(b"&NewLine;") {
-        return Some(('\n', 9));
-    }
-    None
-}
-
-fn trim_ascii_space(mut slice: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = slice.split_first() {
-        if is_html_space(first) {
-            slice = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = slice.split_last() {
-        if is_html_space(last) {
-            slice = rest;
-        } else {
-            break;
-        }
-    }
-    slice
 }
 
 fn starts_with_ignore_ascii_case(bytes: &[u8], prefix: &[u8]) -> bool {
