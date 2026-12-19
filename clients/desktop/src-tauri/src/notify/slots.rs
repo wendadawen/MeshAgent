@@ -1,9 +1,11 @@
-//! 每个系统通知 ID 一条串行通道。替换只发取消信号，已提交给系统的发送必须等回执并清理后才能复用 ID。
+//! 每个系统通知 ID 一条串行通道。同会话复用原槽位原地替换，展示总数封顶 5 条；
+//! 替换或撤回只发取消信号，已提交给系统的发送必须等回执并清理后才能复用 ID。
 use super::NotifyTarget;
+use mesh_connector::notify::{MAX_VISIBLE_NOTIFICATIONS, NotifyTargetKind};
 use std::sync::Arc;
 use tokio::sync::{Mutex, oneshot};
 
-const MAX_ACTIVE_NOTIFICATIONS: usize = 64;
+const MAX_ACTIVE_NOTIFICATIONS: usize = MAX_VISIBLE_NOTIFICATIONS;
 
 pub(super) struct Allocation {
     index: usize,
@@ -57,14 +59,17 @@ struct Entry {
 }
 
 impl Entry {
-    /// 直接比较字段，避免 ID 本身含冒号时，不同 Hub 或请求拼出相同的去重键。
+    /// 同 Hub 同会话（或同 Hub 汇总）共用单一槽位，原地替换为最新提醒，避免通知中心堆叠。
     fn matches(&self, target: &NotifyTarget) -> bool {
         self.target.as_ref().is_some_and(|previous| {
-            (target.session_id.is_some() || target.request_id.is_some())
-                && target.hub_id == previous.hub_id
-                && target.session_id == previous.session_id
-                && target.request_id == previous.request_id
+            target.hub_id == previous.hub_id && target.session_id == previous.session_id
         })
+    }
+
+    fn is_informational(&self) -> bool {
+        self.target
+            .as_ref()
+            .is_none_or(|t| matches!(t.kind, NotifyTargetKind::Done | NotifyTargetKind::Failed))
     }
 }
 
@@ -94,10 +99,19 @@ impl NotificationSlots {
                     self.entries.push(Slot::default());
                     self.entries.len() - 1
                 } else {
+                    // 优先淘汰最旧的普通完成/失败通知，尽量保留其他会话尚未处理的审批与提问。
                     self.entries
                         .iter()
                         .enumerate()
+                        .filter(|(_, slot)| {
+                            slot.active.as_ref().is_some_and(Entry::is_informational)
+                        })
                         .min_by_key(|(_, slot)| slot.active.as_ref().map(|entry| entry.generation))
+                        .or_else(|| {
+                            self.entries.iter().enumerate().min_by_key(|(_, slot)| {
+                                slot.active.as_ref().map(|entry| entry.generation)
+                            })
+                        })
                         .map_or(0, |(index, _)| index)
                 }
             });
@@ -131,6 +145,78 @@ impl NotificationSlots {
                 .take_if(|entry| entry.target.as_ref().is_some_and(|t| t.hub_id == hub_id));
         }
     }
+
+    pub(super) fn dismiss_session(&mut self, hub_id: &str, session_id: &str) {
+        for slot in &mut self.entries {
+            slot.active.take_if(|entry| {
+                entry.target.as_ref().is_some_and(|t| {
+                    t.hub_id == hub_id && t.session_id.as_deref() == Some(session_id)
+                })
+            });
+        }
+    }
+
+    pub(super) fn dismiss_request(
+        &mut self,
+        hub_id: &str,
+        session_id: Option<&str>,
+        request_id: &str,
+    ) {
+        let clean = request_id.trim();
+        if clean.is_empty() {
+            return;
+        }
+        for slot in &mut self.entries {
+            slot.active.take_if(|entry| {
+                entry.target.as_ref().is_some_and(|t| {
+                    t.hub_id == hub_id
+                        && matches!(
+                            t.kind,
+                            NotifyTargetKind::Approval | NotifyTargetKind::Question
+                        )
+                        && t.request_id.as_deref() == Some(clean)
+                        && session_id.is_none_or(|sid| t.session_id.as_deref() == Some(sid))
+                })
+            });
+        }
+    }
+
+    pub(super) fn dismiss_session_decisions(
+        &mut self,
+        hub_id: &str,
+        session_id: &str,
+        include_questions: bool,
+    ) {
+        for slot in &mut self.entries {
+            slot.active.take_if(|entry| {
+                entry.target.as_ref().is_some_and(|t| {
+                    t.hub_id == hub_id
+                        && t.session_id.as_deref() == Some(session_id)
+                        && (t.kind == NotifyTargetKind::Approval
+                            || (include_questions && t.kind == NotifyTargetKind::Question))
+                })
+            });
+        }
+    }
+
+    pub(super) fn dismiss_informational(&mut self) {
+        for slot in &mut self.entries {
+            slot.active.take_if(|entry| entry.is_informational());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn has_active_id(&self, id: &str) -> bool {
+        let Some(index) = id
+            .strip_prefix("mesh-notify-")
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            return false;
+        };
+        self.entries
+            .get(index)
+            .is_some_and(|slot| slot.active.is_some())
+    }
 }
 
 #[cfg(test)]
@@ -155,12 +241,12 @@ mod tests {
     }
 
     #[test]
-    fn slots_dedup_same_session_and_separate_distinct_requests() {
+    fn slots_collapse_same_session_and_auto_dismiss_by_request_session_or_focus() {
         let mut slots = NotificationSlots::default();
         let t = target("a:b", "c", None);
         let mut a = slots.allocate(Some(&t));
         let b = slots.allocate(Some(&target("a", "b:c", None)));
-        let replacement = slots.allocate(Some(&t));
+        let mut replacement = slots.allocate(Some(&t));
         assert_ne!(a.index, b.index);
         assert_eq!(a.notification_id(), replacement.notification_id());
         assert!(matches!(
@@ -168,11 +254,38 @@ mod tests {
             Err(oneshot::error::TryRecvError::Closed)
         ));
         assert!(!slots.complete(&a));
-        let r1 = slots.allocate(Some(&target("a:b", "c", Some("req1"))));
-        let r2 = slots.allocate(Some(&target("a:b", "c", Some("req2"))));
-        assert_ne!(r1.index, r2.index);
-        assert_ne!(replacement.index, r1.index);
-        assert!(slots.complete(&replacement));
+
+        // 同会话的不同审批请求一律复用同一槽位原地覆盖，绝不堆叠多条。
+        let mut r1 = slots.allocate(Some(&target("a:b", "c", Some("req1"))));
+        assert_eq!(r1.notification_id(), replacement.notification_id());
+        assert!(matches!(
+            replacement.cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        let mut r2 = slots.allocate(Some(&target("a:b", "c", Some("req2"))));
+        assert_eq!(r2.notification_id(), r1.notification_id());
+        assert!(matches!(
+            r1.cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+
+        // 审批解决按 request_id 精准撤回对应通知；回到前台一键清理普通完成通知但保留审批。
+        slots.dismiss_request("a:b", Some("c"), "req2");
+        assert!(matches!(
+            r2.cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        let mut keep_ap = slots.allocate(Some(&target("a", "s-ap", Some("req-keep"))));
+        slots.dismiss_informational();
+        assert!(matches!(
+            keep_ap.cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        slots.dismiss_session("a", "s-ap");
+        assert!(matches!(
+            keep_ap.cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
     }
 
     #[test]
@@ -195,15 +308,29 @@ mod tests {
     }
 
     #[test]
-    fn slots_evict_lru_and_bound_ids_strictly() {
+    fn slots_evict_informational_before_approvals_and_bound_ids_strictly() {
         let mut slots = NotificationSlots::default();
-        let t = target("hub", "s", None);
-        let first = slots.allocate(Some(&t));
-        for i in 1..MAX_ACTIVE_NOTIFICATIONS {
-            assert_eq!(slots.allocate(None).index, i);
+        let mut ap = slots.allocate(Some(&target("hub", "s-ap", Some("req-1"))));
+        let mut first_done = slots.allocate(Some(&target("hub", "s-done-0", None)));
+        for i in 1..(MAX_ACTIVE_NOTIFICATIONS - 1) {
+            assert_eq!(
+                slots
+                    .allocate(Some(&target("hub", &format!("s-done-{i}"), None)))
+                    .index,
+                i + 1
+            );
         }
-        assert_eq!(slots.allocate(Some(&t)).index, first.index);
-        assert_eq!(slots.allocate(None).index, 1);
+        // 超出 5 条上限时优先淘汰最旧的普通完成通知，保留待处理审批。
+        let overflow = slots.allocate(Some(&target("hub", "s-done-overflow", None)));
+        assert_eq!(overflow.index, first_done.index);
+        assert!(matches!(
+            first_done.cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(matches!(
+            ap.cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]

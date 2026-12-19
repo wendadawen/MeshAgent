@@ -143,6 +143,16 @@ pub fn mesh_notify(
     state.notifier.show(title, body, target);
 }
 
+/// 打开或聚焦指定会话时撤回该会话留在系统通知中心的提醒卡片。
+#[tauri::command]
+pub fn mesh_dismiss_session_notifications(
+    state: State<'_, DesktopState>,
+    hub_id: String,
+    session_id: String,
+) {
+    state.notifier.dismiss_session(&hub_id, &session_id);
+}
+
 #[tauri::command]
 pub async fn mesh_start_local_hub(state: State<'_, DesktopState>) -> CommandResult<()> {
     state

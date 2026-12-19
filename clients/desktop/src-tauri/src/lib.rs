@@ -20,8 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use mesh_connector::{
-    BRIDGE_EVENT_NAME, ConnectionProfile, FileHubStore, HTML_PREVIEW_SCHEME, HtmlPreviewStore,
-    HubClient, HubPool, run_event_forwarder,
+    BRIDGE_EVENT_NAME, BridgeEventDto, ConnectionProfile, FileHubStore, HTML_PREVIEW_SCHEME,
+    HtmlPreviewStore, HubClient, HubPool, run_event_forwarder,
 };
 use tauri::{AppHandle, Emitter, Manager};
 use tracing_subscriber::EnvFilter;
@@ -81,6 +81,7 @@ pub fn run() {
             let notify = Arc::new(NotificationRelay::default());
             let notifier =
                 DesktopNotifier::init(app.handle(), Arc::clone(&hubs), Arc::clone(&notify));
+            let forward_notifier = Arc::clone(&notifier);
             app.manage(DesktopState {
                 client: HubClient::new(Arc::clone(&pool), Arc::clone(&hubs)),
                 local_hub: LocalHub::with_options(LocalHubOptions {
@@ -99,6 +100,15 @@ pub fn run() {
                 Arc::clone(&pool),
                 hubs,
                 move |event| {
+                    match &event {
+                        BridgeEventDto::Envelope { hub_id, envelope } => {
+                            forward_notifier.handle_events(hub_id, std::slice::from_ref(envelope));
+                        }
+                        BridgeEventDto::EnvelopeBatch { hub_id, envelopes } => {
+                            forward_notifier.handle_events(hub_id, envelopes);
+                        }
+                        _ => {}
+                    }
                     let _ = forward_app.emit(BRIDGE_EVENT_NAME, event);
                 },
             ));
@@ -111,6 +121,9 @@ pub fn run() {
                 }
                 if matches!(event, tauri::WindowEvent::Focused(true)) {
                     updater::notify_window_resumed(window.app_handle());
+                    if let Some(state) = window.app_handle().try_state::<DesktopState>() {
+                        state.notifier.dismiss_informational();
+                    }
                 }
                 #[cfg(target_os = "macos")]
                 let skip_window_state = HIDE_AFTER_FULLSCREEN.load(Ordering::SeqCst);
@@ -148,6 +161,7 @@ pub fn run() {
             commands::mesh_local_hub_status,
             commands::mesh_start_local_hub,
             commands::mesh_notify,
+            commands::mesh_dismiss_session_notifications,
             commands::mesh_take_pending_notification,
             commands::mesh_open_external,
             commands::mesh_open_local_path,

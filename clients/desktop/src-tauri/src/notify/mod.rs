@@ -18,6 +18,7 @@ use std::time::Duration;
 use mesh_connector::notify::{EXTRA_TARGET_KEY, TAP_ACTION_ID};
 pub use mesh_connector::notify::{NotificationRelay, NotifyTarget};
 use mesh_connector::{BRIDGE_EVENT_NAME, BridgeEventDto, FileHubStore};
+use mesh_protocol::{Event, EventEnvelope};
 use tauri::{AppHandle, Emitter};
 #[cfg(not(target_os = "macos"))]
 use tauri_plugin_notification::{ActionPerformed, NotificationExt};
@@ -90,6 +91,12 @@ impl DesktopNotifier {
             let boot = Arc::clone(&notifier);
             tauri::async_runtime::spawn(async move {
                 boot.ensure_authorized().await;
+                let delivered = mac_usernotifications::get_delivered_notification_ids().await;
+                for id in delivered {
+                    if id.starts_with("mesh-notify-") && !boot.slots().has_active_id(&id) {
+                        mac_usernotifications::close_delivered(&id).await;
+                    }
+                }
             });
         }
         notifier
@@ -168,6 +175,43 @@ impl DesktopNotifier {
         self.slots().clear_hub(hub_id);
     }
 
+    /// 打开或聚焦指定会话时撤回该会话在通知中心里的未消提醒。
+    pub fn dismiss_session(&self, hub_id: &str, session_id: &str) {
+        self.slots().dismiss_session(hub_id, session_id);
+    }
+
+    /// 主窗口回到前台时清理历史普通完成/失败提醒，保留其他会话尚未处理的审批与提问。
+    pub fn dismiss_informational(&self) {
+        self.slots().dismiss_informational();
+    }
+
+    /// 收到实时事件流时自动撤回已解决的审批/提问、归档会话与结束回合的过期通知。
+    pub fn handle_events(&self, hub_id: &str, events: &[EventEnvelope]) {
+        let mut slots = self.slots();
+        for env in events {
+            let sid = env.session_id.as_deref().filter(|s| !s.trim().is_empty());
+            match &env.event {
+                Event::ApprovalResolved { approval_id, .. } => {
+                    slots.dismiss_request(hub_id, sid, approval_id);
+                }
+                Event::QuestionResolved { question_id, .. } => {
+                    slots.dismiss_request(hub_id, sid, question_id);
+                }
+                Event::SessionUpdated { session } if session.archived => {
+                    slots.dismiss_session(hub_id, &session.id);
+                }
+                Event::TurnFinished {
+                    ok, interrupted, ..
+                } => {
+                    if let Some(session_id) = sid {
+                        slots.dismiss_session_decisions(hub_id, session_id, !*ok || *interrupted);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// 首次请求互斥；不永久记住临时错误或授权状态，用户可在系统设置中随时改权。
     async fn ensure_authorized(&self) -> bool {
         let _guard = self.auth_lock.lock().await;
@@ -234,6 +278,12 @@ impl DesktopNotifier {
     }
 
     pub fn clear_hub(self: &Arc<Self>, _hub_id: &str) {}
+
+    pub fn dismiss_session(&self, _hub_id: &str, _session_id: &str) {}
+
+    pub fn dismiss_informational(&self) {}
+
+    pub fn handle_events(&self, _hub_id: &str, _events: &[EventEnvelope]) {}
 }
 
 /// 解析插件点击动作：仅放行 `"tap"`，且只读 `extra[EXTRA_TARGET_KEY]` 白名单字段。

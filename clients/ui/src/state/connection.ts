@@ -224,7 +224,7 @@ export function startConnection(b: ClientBridge): () => void {
   const offPrefs = bindNotifyPrefs(b);
   const offTheme = bindSystemThemeSync(b);
   const offActiveSession = bindActiveSessionSync(b);
-  const offNotifyToast = bindNotifyToastCleanup();
+  const offNotifyToast = bindNotifyToastCleanup(b);
   useMesh.setState({
     sessions: [],
     sessionLoadErrors: {},

@@ -24,7 +24,8 @@ use self::state::HubNotifyState;
 use self::target::SentTargetRing;
 
 pub use self::target::{
-    EXTRA_TARGET_KEY, NotificationRelay, NotifyTarget, NotifyTargetKind, TAP_ACTION_ID,
+    EXTRA_TARGET_KEY, FIRST_NOTIFICATION_ID, MAX_VISIBLE_NOTIFICATIONS, NotificationRelay,
+    NotifyTarget, NotifyTargetKind, TAP_ACTION_ID,
 };
 
 /// 与前端 `NotifySyncPrefs` 对齐的通知偏好开关。
@@ -95,11 +96,12 @@ impl NotifyEngine {
         }
     }
 
-    /// 移除 Hub 时彻底清理该 Hub 的缓存状态、已发通知目标映射与待认领目标，防止跨 Hub 残留。
-    pub fn clear_hub(&self, hub_id: &str) {
+    /// 移除 Hub 时彻底清理该 Hub 的缓存状态、已发通知目标映射与待认领目标，并返回待从通知栏撤回的旧 ID。
+    pub fn clear_hub(&self, hub_id: &str) -> Vec<i32> {
         lock_unpoisoned(&self.hubs).remove(hub_id);
-        lock_unpoisoned(&self.sent_targets).remove_hub(hub_id);
+        let ids = lock_unpoisoned(&self.sent_targets).remove_hub(hub_id);
         self.relay.clear_hub(hub_id);
+        ids
     }
 
     /// WebView 开始加载、重载或销毁时复位就绪位，确保就绪前到达的通知点击进入单条暂存槽。
@@ -142,14 +144,49 @@ impl NotifyEngine {
         self.relay.stash_failed_emit(target);
     }
 
-    /// 发送带定位目标的系统通知前登记有界映射，返回安全通知 ID。
-    pub fn register_sent_target(&self, target: NotifyTarget) -> i32 {
+    /// 发送带定位目标的系统通知前登记或复用同会话槽位，返回 `(通知 ID, 超限需撤回的旧 ID)`。
+    pub fn register_sent_target(&self, target: NotifyTarget) -> (i32, Vec<i32>) {
         lock_unpoisoned(&self.sent_targets).register(target)
     }
 
     /// 平台发送失败时回收已预登记的通知 ID，避免占用映射表槽位。
     pub fn unregister_sent_target(&self, id: i32) {
         lock_unpoisoned(&self.sent_targets).remove(id);
+    }
+
+    /// 撤回指定会话当前在通知栏展示的通知，返回需取消的 ID 列表。
+    pub fn dismiss_session(&self, hub_id: &str, session_id: &str) -> Vec<i32> {
+        lock_unpoisoned(&self.sent_targets).dismiss_session(hub_id, session_id)
+    }
+
+    /// 撤回全部历史完成/失败提醒（保留其他会话尚未处理的审批与提问），返回需取消的 ID 列表。
+    pub fn dismiss_informational(&self) -> Vec<i32> {
+        lock_unpoisoned(&self.sent_targets).dismiss_informational()
+    }
+
+    /// 根据实时事件计算需同步从系统通知栏撤回的过期通知 ID（已处理审批/提问、归档会话、结束回合）。
+    pub fn dismissals_for_envelope(&self, hub_id: &str, envelope: &EventEnvelope) -> Vec<i32> {
+        let sid = effective_session_id(envelope.session_id.as_deref(), &envelope.event);
+        let mut ring = lock_unpoisoned(&self.sent_targets);
+        match &envelope.event {
+            Event::ApprovalResolved { approval_id, .. } => {
+                ring.dismiss_request(hub_id, sid, approval_id)
+            }
+            Event::QuestionResolved { question_id, .. } => {
+                ring.dismiss_request(hub_id, sid, question_id)
+            }
+            Event::SessionUpdated { session } if session.archived => {
+                ring.dismiss_session(hub_id, &session.id)
+            }
+            Event::TurnFinished {
+                ok, interrupted, ..
+            } => sid
+                .map(|session_id| {
+                    ring.dismiss_session_decisions(hub_id, session_id, !*ok || *interrupted)
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
     }
 
     /// 从常规 RPC 返回中被动缓存会话标题与真实归属（`parent_id`），用于协作降噪与友好标题展示。
@@ -391,14 +428,17 @@ fn spawn_pending_reconcile(
     gens.insert(hub_id, (epoch, handle));
 }
 
-/// 独立的原生通知消费者循环：订阅 `HubPool` 并经由 `NotifyEngine` 产出通知载荷交由平台层展示。
-pub async fn run_notify_consumer<F, Fut>(
+/// 独立的原生通知消费者循环：订阅 `HubPool` 并经由 `NotifyEngine` 产出通知载荷与过期撤回 ID 交由平台层处理。
+pub async fn run_notify_consumer<F, Fut, D, DFut>(
     pool: Arc<HubPool>,
     engine: Arc<NotifyEngine>,
     mut deliver: F,
+    mut dismiss: D,
 ) where
     F: FnMut(NotificationPayload, &'static str) -> Fut + Send,
     Fut: Future<Output = ()> + Send,
+    D: FnMut(Vec<i32>) -> DFut + Send,
+    DFut: Future<Output = ()> + Send,
 {
     let mut rx = pool.subscribe();
     let owner = Arc::downgrade(&pool);
@@ -465,6 +505,10 @@ pub async fn run_notify_consumer<F, Fut>(
                 }
             }
             HubEvent::Envelope { hub_id, envelope } => {
+                let stale_ids = engine.dismissals_for_envelope(&hub_id, &envelope);
+                if !stale_ids.is_empty() {
+                    dismiss(stale_ids).await;
+                }
                 for payload in engine.process_envelope(&hub_id, &envelope) {
                     deliver(payload, "原生系统通知发送失败").await;
                 }

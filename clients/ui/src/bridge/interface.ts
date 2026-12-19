@@ -181,6 +181,8 @@ export interface ClientBridge {
   syncNotifyPrefs(prefs: NotifySyncPrefs): Promise<void>;
   /** 同步移动端前台正在直视的会话 `(hubId, sessionId)`，切后台或非聊天视图时传 `null`。 */
   syncActiveSession?(target: { hubId: string; sessionId: string } | null): Promise<void>;
+  /** 撤回指定会话留在系统通知中心的提醒卡片（仅桌面端可用）。 */
+  dismissSessionNotifications?(hubId: string, sessionId: string): Promise<void>;
   /** 查询当前应用是否已豁免系统电池优化（不支持平台返回 true）。 */
   isIgnoringBatteryOptimizations(): Promise<boolean>;
   /** 引导用户跳转系统设置豁免当前应用的电池优化。 */

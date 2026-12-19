@@ -1,11 +1,15 @@
 //! 移动端系统通知薄适配层：事件决策、去重、补齐汇总与点击状态机均复用 `mesh_connector::notify::NotifyEngine`，
 //! 此处仅封装 `tauri-plugin-notification` 展示与动作点击桥接。
 
-use mesh_connector::notify::{NotificationPayload, NotifyEngine, NotifyTarget};
+use mesh_connector::notify::{
+    FIRST_NOTIFICATION_ID, NotificationPayload, NotifyEngine, NotifyTarget,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::AppHandle;
 use tauri_plugin_notification::{ActionPerformed, ActiveNotification, NotificationExt};
+
+const ALERT_GROUP_ID: &str = "meshagent_alerts";
 
 /// 跟踪移动端前台正在直视的 `(hub_id, session_id)` 与原生窗口生命周期/焦点双态，用于静默同会话系统通知弹窗。
 pub struct ActiveSessionTracker {
@@ -48,9 +52,22 @@ impl ActiveSessionTracker {
         *self.current.lock().unwrap_or_else(|e| e.into_inner()) = next;
     }
 
+    /// 窗口当前是否同时处于前台 `resumed` 且持有焦点 `focused`。
+    pub fn is_foreground(&self) -> bool {
+        self.resumed.load(Ordering::Acquire) && self.focused.load(Ordering::Acquire)
+    }
+
+    /// 返回当前登记的前台会话 `(hub_id, session_id)`。
+    pub fn current(&self) -> Option<(String, String)> {
+        self.current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// 仅当窗口处于前台 `resumed` 且持有焦点 `focused` 时，才静默同 `(hub_id, session_id)` 系统通知。
     pub fn is_active(&self, target: Option<&NotifyTarget>) -> bool {
-        if !self.resumed.load(Ordering::Acquire) || !self.focused.load(Ordering::Acquire) {
+        if !self.is_foreground() {
             return false;
         }
         let Some(target) = target else {
@@ -79,6 +96,54 @@ impl ActiveSessionTracker {
     }
 }
 
+/// 按通知 ID 精准撤回移动端通知栏中的过期提醒；严格只放行 `>= FIRST_NOTIFICATION_ID` 且非空，绝不误伤保活服务通知。
+pub fn cancel_ids(app: &AppHandle, mut ids: Vec<i32>) {
+    ids.retain(|&id| id >= FIRST_NOTIFICATION_ID);
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(err) = app.notification().remove_active(ids) {
+                tracing::debug!("撤回移动端通知失败: {err}");
+            }
+        })
+        .await;
+    });
+}
+
+/// 应用冷启动时清理上一次进程遗留的旧提醒通知（仅清 `id >= FIRST_NOTIFICATION_ID`，绝不触碰前台保活条）。
+pub fn purge_stale_alerts(app: &AppHandle) {
+    #[cfg(mobile)]
+    {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let Ok(active) = app.notification().active() else {
+                    return;
+                };
+                let stale: Vec<i32> = active
+                    .into_iter()
+                    .map(|item| item.id())
+                    .filter(|&id| id >= FIRST_NOTIFICATION_ID)
+                    .collect();
+                if stale.is_empty() {
+                    return;
+                }
+                if let Err(err) = app.notification().remove_active(stale) {
+                    tracing::debug!("清理移动端遗留提醒通知失败: {err}");
+                }
+            })
+            .await;
+        });
+    }
+    #[cfg(not(mobile))]
+    let _ = app;
+}
+
 /// 插件同步等待原生回执。消费者串行等待阻塞池，保持发送顺序且只保留一个在途任务。
 pub async fn deliver(
     app: AppHandle,
@@ -87,9 +152,14 @@ pub async fn deliver(
     payload: NotificationPayload,
     context: &'static str,
 ) {
-    deliver_if_not_active(&engine, &active_session, payload, move |id, payload| {
-        show_notification(&app, id, payload, context)
-    })
+    let cancel_app = app.clone();
+    deliver_if_not_active(
+        &engine,
+        &active_session,
+        payload,
+        move |evicted| cancel_ids(&cancel_app, evicted),
+        move |id, payload| show_notification(&app, id, payload, context),
+    )
     .await;
 }
 
@@ -97,25 +167,33 @@ async fn deliver_if_not_active(
     engine: &NotifyEngine,
     active_session: &ActiveSessionTracker,
     payload: NotificationPayload,
+    on_evict: impl FnOnce(Vec<i32>),
     show: impl FnOnce(Option<i32>, NotificationPayload) -> bool + Send + 'static,
 ) -> bool {
     if active_session.is_active(payload.target.as_ref()) {
         tracing::debug!("命中前台正在查看的会话，已静默移动端系统通知");
         return false;
     }
-    deliver_with(engine, payload, show).await;
+    deliver_with(engine, payload, on_evict, show).await;
     true
 }
 
 async fn deliver_with(
     engine: &NotifyEngine,
     mut payload: NotificationPayload,
+    on_evict: impl FnOnce(Vec<i32>),
     show: impl FnOnce(Option<i32>, NotificationPayload) -> bool + Send + 'static,
 ) {
-    let id = payload
-        .target
-        .take()
-        .map(|target| engine.register_sent_target(target));
+    let (id, evicted) = match payload.target.take() {
+        Some(target) => {
+            let (id, evicted) = engine.register_sent_target(target);
+            (Some(id), evicted)
+        }
+        None => (None, Vec::new()),
+    };
+    if !evicted.is_empty() {
+        on_evict(evicted);
+    }
     let result = tokio::task::spawn_blocking(move || show(id, payload)).await;
     if !matches!(result, Ok(true))
         && let Some(id) = id
@@ -151,6 +229,7 @@ fn show_notification(
         .builder()
         .title(payload.title)
         .body(payload.body)
+        .group(ALERT_GROUP_ID)
         .auto_cancel();
     if let Some(id) = notif_id {
         builder = builder.id(id);
@@ -185,10 +264,15 @@ mod tests {
                 target: Some(target.clone()),
             };
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let deliver = deliver_with(&engine, payload, move |id, payload| {
-                let _ = tx.send((std::thread::current().id(), id, payload.target));
-                success
-            });
+            let deliver = deliver_with(
+                &engine,
+                payload,
+                |_| {},
+                move |id, payload| {
+                    let _ = tx.send((std::thread::current().id(), id, payload.target));
+                    success
+                },
+            );
             tokio::time::timeout(Duration::from_secs(2), deliver).await?;
             let (thread, id, extra) = rx.await?;
             assert_ne!(thread, worker);
@@ -213,7 +297,7 @@ mod tests {
             body: String::new(),
             target: NotifyTarget::new("hub-1", Some("sess-a"), NotifyTargetKind::Done, None, None),
         };
-        let shown = deliver_if_not_active(&engine, &active, same, |_, _| true).await;
+        let shown = deliver_if_not_active(&engine, &active, same, |_| {}, |_, _| true).await;
         assert!(!shown, "同 Hub 同会话前台查看时应静默系统通知");
 
         // 其他会话或跨 Hub 同名会话仍须正常弹出。
@@ -228,14 +312,14 @@ mod tests {
                 Some("ap-1"),
             ),
         };
-        assert!(deliver_if_not_active(&engine, &active, other_sess, |_, _| true).await);
+        assert!(deliver_if_not_active(&engine, &active, other_sess, |_| {}, |_, _| true).await);
 
         let other_hub = NotificationPayload {
             title: "完成".into(),
             body: String::new(),
             target: NotifyTarget::new("hub-2", Some("sess-a"), NotifyTargetKind::Done, None, None),
         };
-        assert!(deliver_if_not_active(&engine, &active, other_hub, |_, _| true).await);
+        assert!(deliver_if_not_active(&engine, &active, other_hub, |_| {}, |_, _| true).await);
 
         // Hub 级汇总通知没有 session_id，不被单会话聚焦静默。
         let summary = NotificationPayload {
@@ -243,7 +327,7 @@ mod tests {
             body: String::new(),
             target: NotifyTarget::hub_summary("hub-1", NotifyTargetKind::Done),
         };
-        assert!(deliver_if_not_active(&engine, &active, summary, |_, _| true).await);
+        assert!(deliver_if_not_active(&engine, &active, summary, |_| {}, |_, _| true).await);
 
         // 切到后台或清空后恢复弹出。
         active.set(None, None);
@@ -252,7 +336,7 @@ mod tests {
             body: String::new(),
             target: NotifyTarget::new("hub-1", Some("sess-a"), NotifyTargetKind::Done, None, None),
         };
-        assert!(deliver_if_not_active(&engine, &active, resumed, |_, _| true).await);
+        assert!(deliver_if_not_active(&engine, &active, resumed, |_| {}, |_, _| true).await);
 
         // clear_hub 仅清除对应 Hub 的聚焦状态。
         active.set(Some("hub-1"), Some("sess-a"));
@@ -280,7 +364,7 @@ mod tests {
             ),
         };
         assert!(
-            deliver_if_not_active(&engine, &active, bg_payload, |_, _| true).await,
+            deliver_if_not_active(&engine, &active, bg_payload, |_| {}, |_, _| true).await,
             "失焦或挂起后不得静默系统通知"
         );
         // 分屏/弹窗场景下 Resumed 晚于 Focused(false) 到达，不得覆盖失焦标记造成假沉默。

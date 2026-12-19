@@ -147,10 +147,12 @@ pub fn run() {
             let notifier = Arc::new(NotifyEngine::new());
             let active_session = Arc::new(notify::ActiveSessionTracker::default());
             app.manage(MobileState {
+                app: app.handle().clone(),
                 client: HubClient::new(Arc::clone(&pool), Arc::clone(&hubs)),
                 notifier: Arc::clone(&notifier),
                 active_session: Arc::clone(&active_session),
             });
+            notify::purge_stale_alerts(app.handle());
             app.manage(Arc::clone(&html_preview));
             app.manage(UpdaterState::default());
             register_notification_action_listener(
@@ -170,6 +172,7 @@ pub fn run() {
             ));
 
             let notify_app = app.handle().clone();
+            let dismiss_app = app.handle().clone();
             let notify_engine = Arc::clone(&notifier);
             let notify_active = Arc::clone(&active_session);
             tauri::async_runtime::spawn(run_notify_consumer(
@@ -184,6 +187,10 @@ pub fn run() {
                         context,
                     )
                 },
+                move |ids| {
+                    notify::cancel_ids(&dismiss_app, ids);
+                    std::future::ready(())
+                },
             ));
             Ok(())
         })
@@ -194,6 +201,13 @@ pub fn run() {
             match event {
                 tauri::WindowEvent::Focused(focused) => {
                     state.active_session.set_focused(*focused);
+                    if *focused && state.active_session.is_foreground() {
+                        let mut ids = state.notifier.dismiss_informational();
+                        if let Some((hub, sid)) = state.active_session.current() {
+                            ids.extend(state.notifier.dismiss_session(&hub, &sid));
+                        }
+                        notify::cancel_ids(window.app_handle(), ids);
+                    }
                 }
                 #[cfg(mobile)]
                 tauri::WindowEvent::Suspended => {
@@ -202,6 +216,13 @@ pub fn run() {
                 #[cfg(mobile)]
                 tauri::WindowEvent::Resumed => {
                     state.active_session.set_resumed(true);
+                    if state.active_session.is_foreground() {
+                        let mut ids = state.notifier.dismiss_informational();
+                        if let Some((hub, sid)) = state.active_session.current() {
+                            ids.extend(state.notifier.dismiss_session(&hub, &sid));
+                        }
+                        notify::cancel_ids(window.app_handle(), ids);
+                    }
                 }
                 tauri::WindowEvent::Destroyed => {
                     // Android 非配置变更销毁后，保活重建新 Activity 时 tao 会吞掉首次 Resumed；
@@ -237,6 +258,7 @@ pub fn run() {
             commands::mesh_send_command,
             commands::mesh_sync_notify_prefs,
             commands::mesh_set_active_session,
+            commands::mesh_dismiss_session_notifications,
             commands::mesh_take_pending_notification,
             commands::mesh_register_html_preview,
             commands::mesh_revoke_html_preview,

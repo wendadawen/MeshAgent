@@ -68,6 +68,7 @@ pub(super) async fn spawn_consumer(
             let _ = seen_tx.send(payload);
             std::future::ready(())
         },
+        |_| std::future::ready(()),
     ));
     tokio::task::yield_now().await;
     (seen_rx, task)

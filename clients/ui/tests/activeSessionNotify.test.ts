@@ -180,12 +180,18 @@ describe("bindActiveSessionSync", () => {
       },
       "等待审批",
     );
+    const dismissNativeSpy = vi.fn(async () => undefined);
     expect(activeNotifyToastKeys()).toHaveLength(1);
-    const offCleanup = bindNotifyToastCleanup();
+    const offCleanup = bindNotifyToastCleanup({
+      ...bridge,
+      dismissSessionNotifications: dismissNativeSpy,
+    });
     expect(activeNotifyToastKeys()).toHaveLength(1);
+    expect(dismissNativeSpy).not.toHaveBeenCalled();
     narrowMatches = false;
     for (const fn of mediaListeners) fn();
     expect(activeNotifyToastKeys()).toHaveLength(0);
+    expect(dismissNativeSpy).toHaveBeenCalledWith("hub-1", "s-1");
     offCleanup();
     setNotifyToastNavigator(null);
     clearAllNotifyToasts();

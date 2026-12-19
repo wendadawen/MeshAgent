@@ -251,6 +251,8 @@ class KeepAliveService : Service() {
                 .setSmallIcon(R.drawable.ic_stat_meshagent)
                 .setContentTitle(title)
                 .setContentText(text)
+                .setGroup(CHANNEL_ID)
+                .setShowWhen(false)
                 .setOngoing(true)
                 .setSilent(true)
                 .setOnlyAlertOnce(true)

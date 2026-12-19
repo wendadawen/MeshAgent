@@ -112,13 +112,14 @@ export function bindActiveSessionSync(bridge: ClientBridge): () => void {
   };
 }
 
-/** 监听前台聚焦与会话切换：用户进入目标会话或窗口重新聚焦到该会话时自动撤回其过期应用内 Toast。 */
-export function bindNotifyToastCleanup(): () => void {
+/** 监听前台聚焦与会话切换：用户进入目标会话或窗口重新聚焦到该会话时自动撤回其过期应用内 Toast 与桌面系统通知。 */
+export function bindNotifyToastCleanup(bridge?: ClientBridge | null): () => void {
   const flush = () => {
     const s = useMesh.getState();
     if (!s.hubId || !s.activeId || !isViewingSession(s, s.activeId)) return;
     if (typeof document.hasFocus === "function" && !document.hasFocus()) return;
     dismissNotifyToastsForSession(s.hubId, s.activeId);
+    void bridge?.dismissSessionNotifications?.(s.hubId, s.activeId).catch(() => undefined);
   };
   flush();
   return subscribeSessionVisibility(flush, flush, { focus: flush });

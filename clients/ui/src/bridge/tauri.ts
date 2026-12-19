@@ -246,6 +246,8 @@ export function createTauriBridge(): ClientBridge {
             sessionId: target?.sessionId ?? null,
           })
         : Promise.resolve(),
+    dismissSessionNotifications: (hubId, sessionId) =>
+      invoke("mesh_dismiss_session_notifications", { hubId, sessionId }),
     isIgnoringBatteryOptimizations: () => isAndroidIgnoringBatteryOptimizations(),
     requestIgnoreBatteryOptimizations: () => {
       requestAndroidIgnoreBatteryOptimizations();

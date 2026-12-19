@@ -14,9 +14,11 @@ pub const EXTRA_TARGET_KEY: &str = "meshTarget";
 pub const TAP_ACTION_ID: &str = "tap";
 
 const MAX_ID_LEN: usize = 256;
-const MAX_SENT_TARGETS: usize = 128;
+const MAX_SENT_TARGETS: usize = 32;
+/// 单个客户端在系统通知栏最多同时保留的提醒卡片数（同会话覆盖，超限先淘汰最旧的普通完成提醒）。
+pub const MAX_VISIBLE_NOTIFICATIONS: usize = 5;
 /// 避开 `0`、`i32::MIN`（插件无通知哨兵）及 Android `KeepAliveService` 固定通知 ID `41001`。
-const FIRST_NOTIFICATION_ID: i32 = 50_000;
+pub const FIRST_NOTIFICATION_ID: i32 = 50_000;
 
 /// 通知定位类型（全小写序列化，与前后端 `NotifyTarget.kind` 契约一致）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,12 +168,22 @@ impl NotificationRelay {
     }
 }
 
-/// 单队列有界 `notification_id -> NotifyTarget` 环形表：弥补 Android `PendingIntent` 未序列化 `extra` 的缺陷，
-/// 且避免外部 Intent 伪造目标；冷杀重启后自然为空并安全退化。
+#[derive(Debug)]
+struct SentEntry {
+    id: i32,
+    target: NotifyTarget,
+    /// 当前是否仍在系统通知栏展示；撤回后置 `false` 不再计入 5 条展示上限，同时短暂保留映射防止指尖点中竞态丢失导航。
+    visible: bool,
+}
+
+/// 单队列有界 `notification_id -> NotifyTarget` 槽位表：
+/// - 同 `(hub_id, session_id)` 复用原通知 ID 原地覆盖，彻底消除同会话堆叠；
+/// - 可见提醒严格封顶 [`MAX_VISIBLE_NOTIFICATIONS`] 条，超限时优先淘汰最旧的普通完成/失败提醒；
+/// - 弥补 Android `PendingIntent` 未序列化 `extra` 的缺陷，冷杀重启后自然为空并安全退化。
 #[derive(Debug)]
 pub(super) struct SentTargetRing {
     next_id: i32,
-    entries: VecDeque<(i32, NotifyTarget)>,
+    entries: VecDeque<SentEntry>,
 }
 
 impl Default for SentTargetRing {
@@ -184,32 +196,164 @@ impl Default for SentTargetRing {
 }
 
 impl SentTargetRing {
-    pub(super) fn register(&mut self, target: NotifyTarget) -> i32 {
+    fn is_informational(kind: NotifyTargetKind) -> bool {
+        matches!(kind, NotifyTargetKind::Done | NotifyTargetKind::Failed)
+    }
+
+    fn visible_count(&self) -> usize {
+        self.entries.iter().filter(|entry| entry.visible).count()
+    }
+
+    /// 登记或原地覆盖一条通知目标，返回 `(应使用的通知 ID, 超限被淘汰需从通知栏撤回的旧 ID 列表)`。
+    pub(super) fn register(&mut self, target: NotifyTarget) -> (i32, Vec<i32>) {
+        if let Some(pos) = self.entries.iter().position(|entry| {
+            entry.visible
+                && entry.target.hub_id == target.hub_id
+                && entry.target.session_id == target.session_id
+        }) && let Some(mut existing) = self.entries.remove(pos)
+        {
+            existing.target = target;
+            existing.visible = true;
+            let reused_id = existing.id;
+            self.entries.push_back(existing);
+            return (reused_id, Vec::new());
+        }
+
         let id = self.next_id;
         self.next_id = if id >= i32::MAX - 1 {
             FIRST_NOTIFICATION_ID
         } else {
             id + 1
         };
-        self.entries.push_back((id, target));
-        while self.entries.len() > MAX_SENT_TARGETS {
-            self.entries.pop_front();
+        self.entries.push_back(SentEntry {
+            id,
+            target,
+            visible: true,
+        });
+
+        let mut evicted = Vec::new();
+        while self.visible_count() > MAX_VISIBLE_NOTIFICATIONS {
+            let victim = self
+                .entries
+                .iter()
+                .position(|entry| entry.visible && Self::is_informational(entry.target.kind))
+                .or_else(|| self.entries.iter().position(|entry| entry.visible));
+            let Some(pos) = victim else { break };
+            if let Some(entry) = self.entries.get_mut(pos) {
+                entry.visible = false;
+                evicted.push(entry.id);
+            }
         }
-        id
+
+        while self.entries.len() > MAX_SENT_TARGETS {
+            if let Some(pos) = self.entries.iter().position(|entry| !entry.visible) {
+                self.entries.remove(pos);
+            } else {
+                self.entries.pop_front();
+            }
+        }
+        (id, evicted)
     }
 
     pub(super) fn take(&mut self, id: i32) -> Option<NotifyTarget> {
-        let pos = self.entries.iter().position(|(k, _)| *k == id)?;
-        self.entries.remove(pos).map(|(_, target)| target)
+        let pos = self.entries.iter().position(|entry| entry.id == id)?;
+        self.entries.remove(pos).map(|entry| entry.target)
     }
 
     pub(super) fn remove(&mut self, id: i32) {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == id) {
+        if let Some(pos) = self.entries.iter().position(|entry| entry.id == id) {
             self.entries.remove(pos);
         }
     }
 
-    pub(super) fn remove_hub(&mut self, hub_id: &str) {
-        self.entries.retain(|(_, target)| target.hub_id != hub_id);
+    /// 移除指定 Hub 的全部点击映射，并返回仍在系统通知栏展示的旧 ID 列表以便同步撤回。
+    pub(super) fn remove_hub(&mut self, hub_id: &str) -> Vec<i32> {
+        let ids = self
+            .entries
+            .iter()
+            .filter(|entry| entry.visible && entry.target.hub_id == hub_id)
+            .map(|entry| entry.id)
+            .collect();
+        self.entries.retain(|entry| entry.target.hub_id != hub_id);
+        ids
+    }
+
+    /// 撤回指定会话当前展示的通知并返回其 ID（保留短时点击映射防指尖竞态）。
+    pub(super) fn dismiss_session(&mut self, hub_id: &str, session_id: &str) -> Vec<i32> {
+        let mut ids = Vec::new();
+        for entry in &mut self.entries {
+            if entry.visible
+                && entry.target.hub_id == hub_id
+                && entry.target.session_id.as_deref() == Some(session_id)
+            {
+                entry.visible = false;
+                ids.push(entry.id);
+            }
+        }
+        ids
+    }
+
+    /// 撤回已解决审批/提问对应的展示通知并返回其 ID。
+    pub(super) fn dismiss_request(
+        &mut self,
+        hub_id: &str,
+        session_id: Option<&str>,
+        request_id: &str,
+    ) -> Vec<i32> {
+        let clean = request_id.trim();
+        if clean.is_empty() {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        for entry in &mut self.entries {
+            if entry.visible
+                && entry.target.hub_id == hub_id
+                && matches!(
+                    entry.target.kind,
+                    NotifyTargetKind::Approval | NotifyTargetKind::Question
+                )
+                && entry.target.request_id.as_deref() == Some(clean)
+                && session_id.is_none_or(|sid| entry.target.session_id.as_deref() == Some(sid))
+            {
+                entry.visible = false;
+                ids.push(entry.id);
+            }
+        }
+        ids
+    }
+
+    /// 回合结束或中断时撤回该会话残留的审批/提问通知。
+    pub(super) fn dismiss_session_decisions(
+        &mut self,
+        hub_id: &str,
+        session_id: &str,
+        include_questions: bool,
+    ) -> Vec<i32> {
+        let mut ids = Vec::new();
+        for entry in &mut self.entries {
+            let match_kind = entry.target.kind == NotifyTargetKind::Approval
+                || (include_questions && entry.target.kind == NotifyTargetKind::Question);
+            if entry.visible
+                && match_kind
+                && entry.target.hub_id == hub_id
+                && entry.target.session_id.as_deref() == Some(session_id)
+            {
+                entry.visible = false;
+                ids.push(entry.id);
+            }
+        }
+        ids
+    }
+
+    /// 应用回到前台时一键撤回全部历史普通完成/失败提醒（保留其他会话尚未处理的审批与提问）。
+    pub(super) fn dismiss_informational(&mut self) -> Vec<i32> {
+        let mut ids = Vec::new();
+        for entry in &mut self.entries {
+            if entry.visible && Self::is_informational(entry.target.kind) {
+                entry.visible = false;
+                ids.push(entry.id);
+            }
+        }
+        ids
     }
 }

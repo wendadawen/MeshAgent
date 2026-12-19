@@ -335,7 +335,7 @@ fn click_resolution_trusts_only_sent_table_and_degrades_resolved_cross_host_and_
         assert!(ap[0].target.is_some());
         return;
     };
-    let ap_id = Some(n.register_sent_target(ap_target));
+    let ap_id = Some(n.register_sent_target(ap_target).0);
 
     // 非 tap 动作一律忽略且不误消费已登记 ID，绝不自动批准或执行。
     assert!(n.resolve_click("dismiss", ap_id, |_| true).is_none());
@@ -368,12 +368,12 @@ fn click_resolution_trusts_only_sent_table_and_degrades_resolved_cross_host_and_
 
     // 跨 Hub：仅按发送表真实 hubId 放行已配对 Hub；已移除 Hub 忽略。
     let cross = tgt("h2", Some("s9"), NotifyTargetKind::Done, Some("t9"), None);
-    let cross_ok_id = Some(n.register_sent_target(cross.clone()));
+    let cross_ok_id = Some(n.register_sent_target(cross.clone()).0);
     assert_eq!(
         n.resolve_click("tap", cross_ok_id, |hub| hub == "h2"),
         Some(cross.clone())
     );
-    let cross_removed_id = Some(n.register_sent_target(cross));
+    let cross_removed_id = Some(n.register_sent_target(cross).0);
     assert!(
         n.resolve_click("tap", cross_removed_id, |hub| hub == "h1")
             .is_none()
@@ -385,20 +385,26 @@ fn pending_and_live_dispatch_are_mutually_exclusive_and_emit_failure_never_stall
     let n = NotifyEngine::new();
 
     // 1. 前端未就绪：点击仅写入 pending（不返回实时 emit），多次点击仅保留最新一条。
-    let first_id = Some(n.register_sent_target(tgt(
-        "h1",
-        Some("s1"),
-        NotifyTargetKind::Done,
-        Some("t1"),
-        None,
-    )));
-    let second_id = Some(n.register_sent_target(tgt(
-        "h1",
-        Some("s2"),
-        NotifyTargetKind::Question,
-        None,
-        Some("q9"),
-    )));
+    let first_id = Some(
+        n.register_sent_target(tgt(
+            "h1",
+            Some("s1"),
+            NotifyTargetKind::Done,
+            Some("t1"),
+            None,
+        ))
+        .0,
+    );
+    let second_id = Some(
+        n.register_sent_target(tgt(
+            "h1",
+            Some("s2"),
+            NotifyTargetKind::Question,
+            None,
+            Some("q9"),
+        ))
+        .0,
+    );
     assert!(n.resolve_click("tap", first_id, |_| true).is_none());
     assert!(n.resolve_click("tap", second_id, |_| true).is_none());
 
@@ -426,7 +432,7 @@ fn pending_and_live_dispatch_are_mutually_exclusive_and_emit_failure_never_stall
 
     // 2. 前端已就绪：点击仅走实时返回，不写入 pending。
     let warm = tgt("h1", Some("s3"), NotifyTargetKind::Done, Some("t3"), None);
-    let warm_id = Some(n.register_sent_target(warm.clone()));
+    let warm_id = Some(n.register_sent_target(warm.clone()).0);
     assert_eq!(
         n.resolve_click("tap", warm_id, |_| true),
         Some(warm.clone())
@@ -436,7 +442,7 @@ fn pending_and_live_dispatch_are_mutually_exclusive_and_emit_failure_never_stall
     // 3. 实时 emit 失败回存兜底，但不卡住后续实时点击，且后续点击会覆盖旧兜底防止双重消费。
     n.stash_failed_emit(warm);
     let next = tgt("h1", Some("s4"), NotifyTargetKind::Done, Some("t4"), None);
-    let next_id = Some(n.register_sent_target(next.clone()));
+    let next_id = Some(n.register_sent_target(next.clone()).0);
     assert_eq!(n.resolve_click("tap", next_id, |_| true), Some(next));
     assert!(n.take_pending().is_none());
 
@@ -447,10 +453,84 @@ fn pending_and_live_dispatch_are_mutually_exclusive_and_emit_failure_never_stall
     assert_eq!(n.take_pending(), Some(failed.clone()));
 
     n.mark_not_ready();
-    let h2_pending_id = Some(n.register_sent_target(failed.clone()));
-    let h2_sent_id = Some(n.register_sent_target(failed));
+    let h2_pending_id = Some(n.register_sent_target(failed.clone()).0);
+    let h2_sent_id = Some(n.register_sent_target(failed).0);
     assert!(n.resolve_click("tap", h2_pending_id, |_| true).is_none());
     n.clear_hub("h2");
     assert!(n.take_pending().is_none());
     assert!(n.resolve_click("tap", h2_sent_id, |_| true).is_none());
+}
+
+#[test]
+fn anti_stacking_reuses_same_session_id_caps_total_and_auto_dismisses() {
+    let n = NotifyEngine::new();
+    assert!(n.take_pending().is_none());
+
+    // 1. 同会话多轮完成/审批一律复用同一通知 ID，避免通知栏堆叠。
+    let (s1_id, evicted) = n.register_sent_target(tgt(
+        "h1",
+        Some("s1"),
+        NotifyTargetKind::Done,
+        Some("t1"),
+        None,
+    ));
+    assert!(evicted.is_empty());
+    let (s1_ap_id, evicted) = n.register_sent_target(tgt(
+        "h1",
+        Some("s1"),
+        NotifyTargetKind::Approval,
+        None,
+        Some("ap-1"),
+    ));
+    assert_eq!(s1_ap_id, s1_id);
+    assert!(evicted.is_empty());
+
+    // 2. 审批解决事件触发对应通知撤回，但短时竞态点击仍能降级跳转至会话。
+    let resolved = env(
+        2,
+        Some("s1"),
+        Event::ApprovalResolved {
+            approval_id: "ap-1".into(),
+            decision: ApprovalDecision::Allow,
+        },
+    );
+    assert_eq!(n.dismissals_for_envelope("h1", &resolved), vec![s1_id]);
+    assert!(n.dismissals_for_envelope("h1", &resolved).is_empty());
+
+    // 3. 超过 5 条展示上限时，优先淘汰最旧的普通完成提醒，保留待处理审批。
+    let (ap_keep, _) = n.register_sent_target(tgt(
+        "h1",
+        Some("s-ap"),
+        NotifyTargetKind::Approval,
+        None,
+        Some("ap-keep"),
+    ));
+    let mut done_ids = Vec::new();
+    for i in 0..4 {
+        let (id, ev) = n.register_sent_target(tgt(
+            "h1",
+            Some(&format!("s-done-{i}")),
+            NotifyTargetKind::Done,
+            Some("t"),
+            None,
+        ));
+        assert!(ev.is_empty());
+        done_ids.push(id);
+    }
+    let (_, evicted_on_sixth) = n.register_sent_target(tgt(
+        "h1",
+        Some("s-done-4"),
+        NotifyTargetKind::Done,
+        Some("t"),
+        None,
+    ));
+    assert_eq!(evicted_on_sixth, vec![done_ids[0]]);
+    assert_ne!(evicted_on_sixth[0], ap_keep);
+
+    // 4. 回到前台一键清理普通完成/失败提醒，未处理审批保持保留直到查看对应会话。
+    let info_dismissed = n.dismiss_informational();
+    assert_eq!(info_dismissed.len(), 4);
+    assert!(!info_dismissed.contains(&ap_keep));
+    assert_eq!(n.dismiss_session("h1", "s-ap"), vec![ap_keep]);
+    assert!(n.dismiss_session("h1", "s-ap").is_empty());
 }
