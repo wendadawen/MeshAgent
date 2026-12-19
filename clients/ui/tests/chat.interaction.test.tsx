@@ -364,7 +364,7 @@ describe("ChatView & Sidebar core interactions", () => {
     expect(tc.container.textContent).toContain("truncated");
     tc.unmount();
 
-    // 2. 侧栏空闲 + 热进程存活：左侧保持静止灰点 idle，右侧厂商图标显示静止绿点角标
+    // 2. 侧栏空闲 + 热进程存活：左侧保持 idle 且不叠加令人误以为活跃的绿点角标
     const idleAlive: Session = {
       ...makeSession("s-alive", "空闲热进程", "codex"),
       process_alive: true,
@@ -382,7 +382,7 @@ describe("ChatView & Sidebar core interactions", () => {
         onArchive={() => {}}
       />,
     );
-    expect(row.container.querySelector('[aria-label="进程常驻"]')).not.toBeNull();
+    expect(row.container.querySelector('[aria-label="进程常驻"]')).toBeNull();
     row.unmount();
 
     // 3. 跨页孤立审批终态在 prependOlderEvents 时无损缝合

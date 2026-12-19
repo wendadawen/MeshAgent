@@ -202,9 +202,14 @@
   color: var(--color-warn);
 }
 
-.chipLabel {
+.chipLabel,
+.chipLabelShort {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.chipLabelShort {
+  display: none;
 }
 
 .send,
@@ -249,40 +254,6 @@
 @media (hover: hover) and (pointer: fine) {
   .stop:hover:not(:disabled) {
     box-shadow: inset 0 0 0 1px var(--color-err);
-  }
-}
-
-.modeChip {
-  position: relative;
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  height: 26px;
-  padding: 0 9px;
-  border-radius: var(--radius-full);
-  background: var(--color-surface-sub);
-  box-shadow: inset 0 0 0 1px var(--color-line);
-  font-size: var(--fs-2xs);
-  font-weight: 500;
-  color: var(--color-text-2);
-  white-space: nowrap;
-}
-
-.modeChipSteer {
-  background: var(--color-accent-soft);
-  box-shadow: inset 0 0 0 1px var(--color-accent-ring);
-  color: var(--color-accent);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .modeChip:hover {
-    background: var(--color-hover);
-    color: var(--color-text);
-  }
-
-  .modeChipSteer:hover {
-    background: var(--color-accent-soft);
-    color: var(--color-accent);
   }
 }
 
@@ -422,14 +393,22 @@
 
   .chip {
     position: relative;
-    height: 30px;
-    min-height: 30px;
-    gap: 5px;
-    padding: 0 10px 0 8px;
-    border-radius: var(--radius-full);
-    background: var(--color-surface-sub);
-    box-shadow: inset 0 0 0 1px var(--color-line);
-    color: var(--color-text);
+    height: 28px;
+    min-height: 28px;
+    gap: 4px;
+    padding: 0 6px;
+    border-radius: var(--radius-md);
+    background: transparent;
+    box-shadow: none;
+    color: var(--color-text-2);
+  }
+
+  .chipLabel {
+    display: none;
+  }
+
+  .chipLabelShort {
+    display: inline;
   }
 
   .chip::before {
@@ -439,11 +418,13 @@
   }
 
   .perm {
-    width: 30px;
-    min-width: 30px;
+    width: 28px;
+    min-width: 28px;
     justify-content: center;
     padding: 0;
-    color: var(--color-text-2);
+    background: transparent;
+    box-shadow: none;
+    color: var(--color-text-3);
   }
 
   .perm.chipAsk {
@@ -460,11 +441,6 @@
     content: "";
     position: absolute;
     inset: -6px -3px;
-  }
-
-  .modeChip {
-    height: 26px;
-    padding: 0 9px;
   }
 
   .grip,

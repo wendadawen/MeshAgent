@@ -23,7 +23,7 @@ import { attentionOf } from "../../state/triage";
 import type { Session } from "../../state/types";
 import { useConfirmAction } from "../hooks";
 import { ArchiveConfirmDialog, buildArchivePlan, type ArchivePlan } from "./archiveConfirm";
-import { MOBILE_ROW_HEIGHT, SessionRow } from "./SessionRow";
+import { SessionRow } from "./SessionRow";
 import { createSidebarShiftGuard } from "./shiftGuard";
 import { SidebarVirtualList } from "./SidebarVirtualList";
 import styles from "./Sidebar.module.css";
@@ -257,11 +257,12 @@ export function SessionList(props: {
     [requestArchive, markUserLayoutChange],
   );
 
-  const row = (s: Session, note?: string) => (
+  const row = (s: Session, note?: string, indented = false) => (
     <SessionRow
       key={s.id}
       session={s}
       narrow={props.narrow}
+      indented={indented}
       active={!props.narrow && s.id === activeId}
       unread={s.unread}
       pinned={s.pinned_at !== null}
@@ -326,7 +327,7 @@ export function SessionList(props: {
         {hits.length ? (
           <SidebarVirtualList
             items={hits}
-            rowHeight={props.narrow ? MOBILE_ROW_HEIGHT : 46}
+            rowHeight={props.narrow ? 48 : 46}
             scrollRef={scrollRef}
             renderItem={(h) => row(h.session, h.note)}
           />
@@ -354,7 +355,7 @@ export function SessionList(props: {
         {activeSessions.length ? (
           <SidebarVirtualList
             items={activeSessions}
-            rowHeight={props.narrow ? MOBILE_ROW_HEIGHT : 46}
+            rowHeight={props.narrow ? 48 : 46}
             scrollRef={scrollRef}
             renderItem={(s) => row(s, s.cwd ? baseName(s.cwd) : "无项目")}
           />
@@ -374,7 +375,7 @@ export function SessionList(props: {
         {recentRest.length ? <div className={styles.sec}>最近活跃</div> : null}
         <SidebarVirtualList
           items={recentRest}
-          rowHeight={props.narrow ? MOBILE_ROW_HEIGHT : 46}
+          rowHeight={props.narrow ? 48 : 46}
           scrollRef={scrollRef}
           renderItem={(s) => row(s, s.cwd ? baseName(s.cwd) : undefined)}
         />
@@ -495,7 +496,7 @@ export function SessionList(props: {
             </div>
             {isClosed ? null : (
               <>
-                {shown.map((s) => row(s))}
+                {shown.map((s) => row(s, undefined, true))}
                 {hasToggle ? (
                   <button
                     type="button"

@@ -80,7 +80,6 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
           {props.narrow ? (
             <>
               <IconButton
-                className={styles.topNewBtn}
                 disabled={!online}
                 title="新建会话"
                 aria-label="新建会话"

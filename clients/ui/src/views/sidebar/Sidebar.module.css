@@ -22,16 +22,6 @@
   padding: 0 8px;
 }
 
-.topNewBtn {
-  background: var(--color-accent-soft);
-  color: var(--color-accent);
-}
-
-.topNewBtn:active:not(:disabled) {
-  background: var(--color-accent-bg);
-  color: var(--color-on-accent);
-}
-
 .host {
   display: flex;
   align-items: center;
@@ -358,10 +348,6 @@
   .group:hover .groupAct {
     opacity: 1;
   }
-  .topNewBtn:hover:not(:disabled) {
-    background: var(--color-accent-bg);
-    color: var(--color-on-accent);
-  }
   .archHead:hover {
     background: var(--color-hover);
     color: var(--color-text-2);
@@ -418,6 +404,8 @@
   .filterWrap > div {
     padding: 3px;
     border-radius: var(--radius-lg);
+    background: var(--color-surface-sub);
+    box-shadow: none;
   }
   .filterWrap button {
     height: 30px;
@@ -430,12 +418,12 @@
     padding-bottom: max(16px, env(safe-area-inset-bottom));
   }
   .sec {
-    padding: 10px 10px 4px;
+    padding: 12px 10px 4px;
     font-size: var(--fs-sm);
   }
   .group {
     height: 32px;
-    margin-top: 4px;
+    margin-top: 8px;
     padding: 0 4px 0 10px;
   }
   .groupAct {

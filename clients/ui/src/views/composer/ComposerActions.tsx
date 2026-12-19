@@ -1,4 +1,4 @@
-// 输入舱右侧动作区：运行中停止键常驻（有字时与插话/排队发送键并列）、500ms 防误连击保护与模式切换胶囊。
+// 输入舱右侧单一动作键：空闲与输入态显示发送键，忙且空白时切换为停止键，带 500ms 防误连击保护。
 
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
@@ -6,18 +6,6 @@ import type { Session } from "../../state/types";
 import styles from "./Composer.module.css";
 
 export const ACTION_GUARD_MS = 500;
-
-/** 按平台格式化插话/排队切换快捷键提示，绝不暴露内部占位词。 */
-export function formatModeToggleHint(sendKey: "enter" | "mod", platform: string): string {
-  const isMac = platform === "macos";
-  return sendKey === "mod"
-    ? isMac
-      ? "⇧⌘Enter"
-      : "Ctrl+Shift+Enter"
-    : isMac
-      ? "⌘Enter"
-      : "Ctrl+Enter";
-}
 
 export function sameComposerSession(a: Session | undefined, b: Session | undefined): boolean {
   if (a === b) return true;
@@ -77,10 +65,7 @@ export const ComposerActions = memo(function ComposerActions(props: {
   stopCooling: boolean;
   sendCooling: boolean;
   steer: boolean;
-  showModeToggle: boolean;
-  toggleHint: string;
   hasKeyboard: boolean;
-  onToggleMode: () => void;
   onStop: () => void;
   onSend: () => void;
 }) {
@@ -94,49 +79,16 @@ export const ComposerActions = memo(function ComposerActions(props: {
     stopCooling,
     sendCooling,
     steer,
-    showModeToggle,
-    toggleHint,
     hasKeyboard,
-    onToggleMode,
     onStop,
     onSend,
   } = props;
 
   const primary = steer ? "插话" : busy ? "加入排队" : "发送";
-  const showStop = busy && !archived;
-  const showSend = !busy || hasInput || archived;
+  const showStop = busy && !archived && !hasInput;
 
   return (
     <div className={styles.actions}>
-      {showModeToggle ? (
-        <button
-          type="button"
-          className={steer ? `${styles.modeChip} ${styles.modeChipSteer}` : styles.modeChip}
-          title={`切换插话/排队（${toggleHint}）`}
-          aria-label={`当前模式：${steer ? "插话" : "排队"}，点击切换`}
-          onMouseDown={(e) => {
-            if (hasKeyboard) e.preventDefault();
-          }}
-          onClick={onToggleMode}
-        >
-          {steer ? "插话" : "排队"}
-        </button>
-      ) : null}
-      {showSend ? (
-        <button
-          type="button"
-          className={styles.send}
-          disabled={!canSend || sending || sendCooling}
-          title={showModeToggle ? `${primary}（${toggleHint} 切换模式）` : primary}
-          aria-label={primary}
-          onMouseDown={(e) => {
-            if (hasKeyboard) e.preventDefault();
-          }}
-          onClick={onSend}
-        >
-          <Icon name={steer ? "inter" : busy ? "queue" : "up"} size={steer || busy ? 14 : 16} />
-        </button>
-      ) : null}
       {showStop ? (
         <button
           type="button"
@@ -151,7 +103,21 @@ export const ComposerActions = memo(function ComposerActions(props: {
         >
           <Icon name="stop" size={12} />
         </button>
-      ) : null}
+      ) : (
+        <button
+          type="button"
+          className={styles.send}
+          disabled={!canSend || sending || sendCooling}
+          title={primary}
+          aria-label={primary}
+          onMouseDown={(e) => {
+            if (hasKeyboard) e.preventDefault();
+          }}
+          onClick={onSend}
+        >
+          <Icon name="up" size={16} />
+        </button>
+      )}
     </div>
   );
 });

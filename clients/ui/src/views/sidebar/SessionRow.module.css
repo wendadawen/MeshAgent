@@ -25,11 +25,6 @@
   text-align: left;
 }
 
-.rowTop,
-.subMeta {
-  display: contents;
-}
-
 .rowOn {
   background: var(--color-active);
 }
@@ -161,35 +156,6 @@
   order: 2;
 }
 
-.vendorLabel,
-.subNote,
-.stateHint {
-  display: none;
-}
-
-.stateRun {
-  color: var(--color-accent);
-}
-
-.stateWarn {
-  color: var(--color-warn-fg);
-}
-
-.stateErr {
-  color: var(--color-err-fg);
-}
-
-.aliveBadge {
-  position: absolute;
-  right: -2px;
-  bottom: -2px;
-  width: 5px;
-  height: 5px;
-  border-radius: var(--radius-full);
-  background: var(--color-ok);
-  box-shadow: 0 0 0 1.5px var(--color-surface);
-}
-
 .time {
   min-width: 30px;
   font-size: var(--fs-2xs);
@@ -288,107 +254,40 @@
     color: var(--color-text-4);
   }
   .row {
-    height: 56px;
-    margin: 0;
+    height: 42px;
+    margin: 1px 0;
     gap: 4px;
     padding: 0 4px 0 10px;
   }
-  .row::after {
-    content: "";
-    position: absolute;
-    right: 10px;
-    bottom: 0;
-    left: 10px;
-    height: 1px;
-    background: var(--color-line);
-    pointer-events: none;
-  }
-  .row:last-child::after,
-  .attWaiting::after,
-  .attError::after {
-    display: none;
+  .rowIndented {
+    padding-left: 24px;
   }
   .rowSub {
-    height: 56px;
-    padding-block: 0;
-  }
-  .rowMain {
-    flex-direction: column;
-    align-items: stretch;
-    justify-content: center;
-    gap: 4px;
-    padding-block: 7px;
-  }
-  .rowTop {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    width: 100%;
-    line-height: 20px;
-  }
-  .subMeta {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    height: 18px;
-  }
-  .titleBox {
-    margin-right: 0;
+    height: auto;
+    min-height: 46px;
+    padding-block: 5px;
   }
   .title {
     font-size: var(--fs-body);
-    line-height: 20px;
+    line-height: 1.35;
   }
   .attIdle .title {
-    color: var(--color-text);
-    font-weight: 450;
+    color: var(--color-text-prose);
+    font-weight: 400;
   }
   .attRunning .title {
     color: var(--color-text);
     font-weight: 500;
   }
-  .timeSlot,
-  .vendorWrap,
-  .childBadge {
-    order: 0;
-  }
-  .timeSlot {
-    margin-left: auto;
+  .attUnread .title {
+    color: var(--color-text);
+    font-weight: 560;
   }
   .time {
-    min-width: auto;
+    min-width: 42px;
     color: var(--color-text-3);
   }
-  .vendorLabel {
-    display: inline;
-    flex: none;
-    font-size: var(--fs-2xs);
-    color: var(--color-text-3);
-    white-space: nowrap;
-  }
-  .subNote {
-    display: inline;
-    flex: 0 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    font-size: var(--fs-2xs);
-    color: var(--color-text-4);
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .subNote::before {
-    content: "·";
-    margin-right: 6px;
-    color: var(--color-text-4);
-  }
-  .stateHint {
-    display: inline-flex;
-    flex: none;
-    align-items: center;
-    font-size: var(--fs-2xs);
-    font-weight: 500;
-    white-space: nowrap;
+  .timeRun {
+    color: var(--color-accent);
   }
 }

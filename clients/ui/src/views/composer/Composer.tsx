@@ -30,12 +30,7 @@ import {
 } from "../../state/ui";
 import { clamp, useDismiss, useDragSize } from "../hooks";
 import { Attachments, QueueBar } from "./ComposerParts";
-import {
-  ComposerActions,
-  formatModeToggleHint,
-  sameComposerSession,
-  useActionCooldown,
-} from "./ComposerActions";
+import { ComposerActions, sameComposerSession, useActionCooldown } from "./ComposerActions";
 import { addComposerImages, insertClipboardTextAndImages } from "./composerImages";
 import {
   applyAtMention,
@@ -123,12 +118,12 @@ export const Composer = memo(
     const canSteer = Boolean(!props.start && nativeSteer && props.session?.status === "running");
     const steer = canSteer && (modeOverride ? modeOverride === "steer" : true);
     const model = models.find((m) => m.id === session.model);
+    const shortModelName = model?.label ?? session.model;
     const imagesOk = model?.supports_image ?? true;
     const hasInput = hasText || draftImages.length > 0;
     const canMention = Boolean(!props.start && !archived && props.session?.cwd);
     const showMention = Boolean(canMention && mention);
     const mentionState = useFileMentionResults(sid, mention, showMention);
-    const toggleHint = formatModeToggleHint(sendKey, capabilities().platform);
 
     const focusInput = useCallback(() => {
       const el = input.current;
@@ -256,11 +251,6 @@ export const Composer = memo(
       void interrupt(sid);
       if (hasKeyboard) focusInput();
     }, [stopCooling, interactive, archived, triggerStopCooldown, sid, hasKeyboard, focusInput]);
-
-    const toggleMode = useCallback(() => {
-      setModeOverride(steer ? "queue" : "steer");
-      if (hasKeyboard) focusInput();
-    }, [steer, hasKeyboard, focusInput]);
 
     const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
       if (e.defaultPrevented) return;
@@ -516,6 +506,7 @@ export const Composer = memo(
                       session.context_tier,
                     )}
                   </span>
+                  <span className={styles.chipLabelShort}>{shortModelName}</span>
                   <Icon name="chevD" size={12} />
                 </button>
                 {modelOpen && !archived ? (
@@ -566,10 +557,7 @@ export const Composer = memo(
               stopCooling={stopCooling}
               sendCooling={sendCooling}
               steer={steer}
-              showModeToggle={canSteer && hasInput}
-              toggleHint={toggleHint}
               hasKeyboard={hasKeyboard}
-              onToggleMode={toggleMode}
               onStop={stopNow}
               onSend={() => {
                 void submit(steer, true);

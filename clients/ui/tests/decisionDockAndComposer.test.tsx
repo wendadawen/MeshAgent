@@ -350,19 +350,15 @@ describe("停靠决策卡与子会话原地审批", () => {
 });
 
 describe("输入舱心流、@提及、剪贴板与 Hub 草稿持久化", () => {
-  it("运行中即使有草稿文字，停止键始终常驻并可触发中断；支持 500ms 防误连击与 Esc 中断", () => {
+  it("运行中空白显示停止键并支持 500ms 防误连击，有草稿时切回单一发送键且仍支持 Esc 中断", () => {
     vi.useFakeTimers();
     const running = makeSession({ id: "r1", status: "running" });
     useMesh.setState({ sessions: [running], activeId: running.id });
     render(<Composer session={running} />);
     const input = screen.getByRole("textbox");
 
-    fireEvent.change(input, { target: { value: "补充一句" } });
-    expect(screen.getByRole("button", { name: "停止当前执行" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "插话" })).toBeTruthy();
-
-    // Esc 触发中断并进入 500ms 冷却。
-    fireEvent.keyDown(input, { key: "Escape" });
+    // 空白时展示唯一停止键，点击触发中断并进入 500ms 冷却。
+    fireEvent.click(screen.getByRole("button", { name: "停止当前执行" }));
     expect(connection.invoke).toHaveBeenCalledTimes(1);
     expect(connection.invoke).toHaveBeenCalledWith({
       type: "interrupt_session",
@@ -374,7 +370,12 @@ describe("输入舱心流、@提及、剪贴板与 Hub 草稿持久化", () => {
     act(() => {
       vi.advanceTimersByTime(ACTION_GUARD_MS + 20);
     });
-    fireEvent.click(screen.getByRole("button", { name: "停止当前执行" }));
+
+    // 输入内容后仅保留单一发送按钮，键盘 Esc 仍可随时触发中断。
+    fireEvent.change(input, { target: { value: "补充一句" } });
+    expect(screen.queryByRole("button", { name: "停止当前执行" })).toBeNull();
+    expect(screen.getByRole("button", { name: "插话" })).toBeTruthy();
+    fireEvent.keyDown(input, { key: "Escape" });
     expect(connection.invoke).toHaveBeenCalledTimes(2);
   });
 

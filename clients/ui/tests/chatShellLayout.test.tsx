@@ -17,7 +17,6 @@ import { resolveSessionQuota } from "../src/views/chat/QuotaPopover";
 import { TopBar } from "../src/views/chat/TopBar";
 import { TurnView } from "../src/views/chat/TurnView";
 import { Composer } from "../src/views/composer/Composer";
-import { formatModeToggleHint } from "../src/views/composer/ComposerActions";
 import { ProcessCard } from "../src/views/settings/ProcessCard";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
 import { testCaps, testConnectedState } from "./fixtures/bridge";
@@ -436,12 +435,7 @@ describe("P1-3 & P2-1/P2-2: SessionInfo 实时同步、原生剪贴板、非 Mac
     expect(summary?.remaining).toBe(10);
   });
 
-  it("快捷键提示按平台展示 ⌘ / Ctrl 不暴露 Mod；ProcessCard 休眠行展示 context_tier", () => {
-    expect(formatModeToggleHint("enter", "macos")).toBe("⌘Enter");
-    expect(formatModeToggleHint("mod", "macos")).toBe("⇧⌘Enter");
-    expect(formatModeToggleHint("enter", "windows")).toBe("Ctrl+Enter");
-    expect(formatModeToggleHint("mod", "linux")).toBe("Ctrl+Shift+Enter");
-
+  it("ProcessCard 休眠行展示 context_tier", () => {
     const sleeping = makeSession({
       id: "s-sleep",
       title: "百万上下文会话",
