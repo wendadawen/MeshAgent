@@ -42,6 +42,7 @@ export interface OfflineCacheBackend {
   writeTimeline(snapshot: TimelineSnapshot): Promise<void>;
   listTimelineMeta(hubId?: string): Promise<TimelineSnapshotMeta[]>;
   deleteTimeline(key: string): Promise<void>;
+  deleteShell(hubId: string): Promise<void>;
   deleteHub(hubId: string): Promise<void>;
   clearAll(): Promise<void>;
 }
@@ -56,6 +57,7 @@ const NOOP_BACKEND: OfflineCacheBackend = {
   writeTimeline: noop,
   listTimelineMeta: async () => [],
   deleteTimeline: noop,
+  deleteShell: noop,
   deleteHub: noop,
   clearAll: noop,
 };
@@ -220,6 +222,10 @@ export function createIndexedDbBackend(
         tx.objectStore(TIMELINE_STORE).delete(key);
         tx.objectStore(TIMELINE_META_STORE).delete(key);
       }),
+    deleteShell: (hubId) =>
+      rw([SHELL_STORE], (tx) => {
+        tx.objectStore(SHELL_STORE).delete(hubId);
+      }),
     deleteHub: (hubId) =>
       rw([SHELL_STORE, TIMELINE_STORE, TIMELINE_META_STORE], async (tx) => {
         tx.objectStore(SHELL_STORE).delete(hubId);
@@ -231,7 +237,6 @@ export function createIndexedDbBackend(
         }
       }),
     clearAll: async () => {
-      await drainAllWritesForClear();
       const prev = dbPromise;
       dbPromise = null;
       disabled = false;
@@ -274,6 +279,7 @@ export function createMemoryOfflineCacheBackend(): OfflineCacheBackend & {
         ];
       }),
     deleteTimeline: async (k) => void timelines.delete(k),
+    deleteShell: async (h) => void shells.delete(h),
     deleteHub: async (h) => {
       shells.delete(h);
       for (const k of Array.from(timelines.keys())) if (k.startsWith(`${h}\0`)) timelines.delete(k);
@@ -293,16 +299,20 @@ const pendingWrites = new Map<string, DebouncedWrite>();
 /** 维护全局与按 Hub 写入代际号及在途写集合，阻断删除/清空后异步写回复活残余数据。 */
 let globalWriteGen = 0;
 const hubWriteGen = new Map<string, number>();
+const hubWriteSeq = new Map<string, number>();
 const inFlightWrites = new Map<string, Set<Promise<unknown>>>();
 
 const getHubGen = (hubId: string) => hubWriteGen.get(hubId) ?? 0;
+const getHubWriteSeq = (hubId: string) => hubWriteSeq.get(hubId) ?? 0;
 
 function trackHubWrite(
   hubId: string,
   run: (isCurrent: () => boolean) => Promise<void>,
+  bumpSeq = true,
 ): Promise<void> {
   const gen = getHubGen(hubId);
   const allGen = globalWriteGen;
+  if (bumpSeq) hubWriteSeq.set(hubId, getHubWriteSeq(hubId) + 1);
   const isCurrent = () => getHubGen(hubId) === gen && globalWriteGen === allGen;
   const bucket = inFlightWrites.get(hubId) ?? new Set<Promise<unknown>>();
   inFlightWrites.set(hubId, bucket);
@@ -334,6 +344,7 @@ export function setOfflineCacheBackend(custom: OfflineCacheBackend | null) {
   globalWriteGen += 1;
   cancelAllCacheWrites();
   hubWriteGen.clear();
+  hubWriteSeq.clear();
   activeBackend = custom;
 }
 
@@ -354,9 +365,29 @@ async function evictOverflowTimelines(hubId: string) {
 export async function readShellCache(hubId: string | null): Promise<HubShellSnapshot | null> {
   const cleanHub = cleanId(hubId);
   if (!cleanHub) return null;
+  const readGen = getHubGen(cleanHub);
+  const readAllGen = globalWriteGen;
+  const readSeq = getHubWriteSeq(cleanHub);
   const raw = await backend().readShell(cleanHub);
   if (raw === null) return null;
-  if (!isValidShellSnapshot(raw, cleanHub)) return (await backend().deleteHub(cleanHub), null);
+  if (!isValidShellSnapshot(raw, cleanHub)) {
+    const canDelete =
+      getHubGen(cleanHub) === readGen &&
+      globalWriteGen === readAllGen &&
+      getHubWriteSeq(cleanHub) === readSeq &&
+      !inFlightWrites.has(cleanHub);
+    if (canDelete) {
+      await trackHubWrite(
+        cleanHub,
+        async (isCurrent) => {
+          if (!isCurrent()) return;
+          await backend().deleteShell(cleanHub);
+        },
+        false,
+      );
+    }
+    return null;
+  }
   return raw;
 }
 
@@ -367,10 +398,27 @@ export async function readTimelineCache(
   const cleanHub = cleanId(hubId);
   const cleanSid = cleanId(sessionId);
   if (!cleanHub || !cleanSid) return null;
+  const readGen = getHubGen(cleanHub);
+  const readAllGen = globalWriteGen;
+  const readSeq = getHubWriteSeq(cleanHub);
   const raw = await backend().readTimeline(cleanHub, cleanSid);
   if (raw === null) return null;
   if (!isValidTimelineSnapshot(raw, cleanHub, cleanSid)) {
-    await backend().deleteTimeline(timelineKey(cleanHub, cleanSid));
+    const canDelete =
+      getHubGen(cleanHub) === readGen &&
+      globalWriteGen === readAllGen &&
+      getHubWriteSeq(cleanHub) === readSeq &&
+      !inFlightWrites.has(cleanHub);
+    if (canDelete) {
+      await trackHubWrite(
+        cleanHub,
+        async (isCurrent) => {
+          if (!isCurrent()) return;
+          await backend().deleteTimeline(timelineKey(cleanHub, cleanSid));
+        },
+        false,
+      );
+    }
     return null;
   }
   return {

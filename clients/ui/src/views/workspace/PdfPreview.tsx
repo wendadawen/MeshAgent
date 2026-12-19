@@ -129,6 +129,8 @@ function applyTextLayerHighlights(
 export default function PdfPreview(props: { base64: string; onDownload: () => void }) {
   const [loaded, setLoaded] = useState<{ data: string; pdf: PDFDocumentProxy } | null>(null);
   const pdf = loaded?.data === props.base64 ? loaded.pdf : null;
+  const pdfRef = useRef<PDFDocumentProxy | null>(null);
+  pdfRef.current = pdf;
   const [page, setPage] = useState(1);
   const [zoom, setZoom] = useState(100);
   const [error, setError] = useState<string | null>(null);
@@ -539,7 +541,7 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
                 onClick={() => {
                   if (!pdf) return;
                   void resolveOutlinePage(pdf, item.dest).then((targetPage) => {
-                    if (targetPage) changePage(targetPage);
+                    if (pdfRef.current === pdf && targetPage) changePage(targetPage);
                   });
                 }}
               >

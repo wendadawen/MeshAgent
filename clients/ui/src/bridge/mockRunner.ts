@@ -33,6 +33,7 @@ interface MockRunnerDeps {
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export function createMockRunner({ find, need, patch, push, queues, setQueue }: MockRunnerDeps) {
+  let queueSeq = 0;
   const runs = new Map<string, MockRun>();
 
   const stop = (sid: string): boolean => {
@@ -179,7 +180,8 @@ export function createMockRunner({ find, need, patch, push, queues, setQueue }: 
       push(sid, { type: "user_steered", turn_id: run.turnId, text, images });
       return { type: "message_accepted", queued: false, queue_id: null };
     }
-    const item = { id: `q${Date.now()}`, text, images, queued_at: Date.now() };
+    queueSeq += 1;
+    const item = { id: `q${Date.now()}-${queueSeq}`, text, images, queued_at: Date.now() };
     setQueue(sid, [...(queues.get(sid) ?? []), item]);
     return { type: "message_accepted", queued: true, queue_id: item.id };
   }

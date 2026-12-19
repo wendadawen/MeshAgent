@@ -13,6 +13,7 @@ import type {
   ServerInfo,
 } from "../protocol";
 import type { HubEntry, HubNetworkPatch, LocalHubStatus } from "./interface";
+import { MOCK_DATA_DIR, MOCK_LOG_PATH } from "./mockData";
 
 /** 模拟桥与真实通信桥一致，失败时以错误载荷拒绝。 */
 export function mockError(code: ErrorCode, detail = ""): ErrorPayload {
@@ -30,13 +31,10 @@ function stripRelayUrl(raw: string): string | null {
   return raw.trim().split("?")[0]?.replace(/\/+$/, "") || null;
 }
 
-function cleanModels(
-  raw: HubSettings["delegated_models"],
-  keepEmpty = false,
-): HubSettings["delegated_models"] {
+function cleanModels(raw: HubSettings["delegated_models"]): HubSettings["delegated_models"] {
   const entries = Object.entries(raw)
     .map(([k, ids]) => [k, [...new Set((ids ?? []).map((id) => id.trim()).filter(Boolean))]])
-    .filter(([, ids]) => keepEmpty || (ids as string[]).length > 0);
+    .filter(([, ids]) => (ids as string[]).length > 0);
   return Object.fromEntries(entries);
 }
 
@@ -268,10 +266,10 @@ export function createMockHub(
     server: () => ({
       node_id: MOCK_HUB_ID,
       name: settings.name,
-      version: "0.8.0",
+      version: "0.0.0-mock",
       platform: "macos",
-      data_dir: "/Users/me/.meshagent/v4",
-      log_path: "/Users/me/.meshagent/v4/server.log",
+      data_dir: MOCK_DATA_DIR,
+      log_path: MOCK_LOG_PATH,
     }),
     currentLink: self,
     listHubs: () => [...saved],

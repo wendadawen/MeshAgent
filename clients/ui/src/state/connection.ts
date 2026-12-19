@@ -222,12 +222,7 @@ export function startConnection(b: ClientBridge): () => void {
   const offActiveSession = bindActiveSessionSync(b);
   const offNotifyToast = bindNotifyToastCleanup();
   const offDraftSync = useMesh.subscribe((state, prev) => {
-    if (
-      !state.hubId ||
-      state.hubId !== prev.hubId ||
-      state.focusTick === prev.focusTick ||
-      state.drafts === prev.drafts
-    ) {
+    if (!state.hubId || state.hubId !== prev.hubId || state.drafts === prev.drafts) {
       return;
     }
     for (const [sid, draft] of Object.entries(state.drafts)) {

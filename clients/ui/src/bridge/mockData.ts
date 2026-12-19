@@ -14,6 +14,8 @@ type TurnUsage = NonNullable<Extract<Event, { type: "turn_finished" }>["usage"]>
 
 export const HOME = "/Users/me";
 export const PROJECT = `${HOME}/code/MeshAgent`;
+export const MOCK_DATA_DIR = `${HOME}/.meshagent/v4`;
+export const MOCK_LOG_PATH = `${MOCK_DATA_DIR}/server.log`;
 
 export const DEMO_USAGE: TurnUsage = {
   input_tokens: 3200,

@@ -257,7 +257,8 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
     mem.timelines.set("hub-a\0old", { bad: true });
     expect(await readShellCache("hub-a")).toBeNull();
     expect(mem.shells.size).toBe(0);
-    expect(mem.timelines.size).toBe(0);
+    // 损坏 shell 快照仅删除 shell 单行，不连坐删除同 Hub 的时间线缓存。
+    expect(mem.timelines.size).toBe(1);
 
     // 写入损坏时间线记录同样自动自愈清空
     mem.timelines.set("hub-a\0bad", {
@@ -268,6 +269,8 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
       updatedAt: 2,
     });
     expect(await readTimelineCache("hub-a", "bad")).toBeNull();
+    expect(mem.timelines.has("hub-a\0bad")).toBe(false);
+    expect(await readTimelineCache("hub-a", "old")).toBeNull();
     expect(mem.timelines.size).toBe(0);
   });
 

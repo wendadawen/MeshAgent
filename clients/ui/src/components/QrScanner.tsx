@@ -2,9 +2,10 @@
 
 import jsQR from "jsqr";
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Button } from "./controls";
 import { Icon } from "./Icon";
-import { registerEscapeHandler } from "./overlays";
+import { registerEscapeHandler, useFocusTrap } from "./overlays";
 import styles from "./QrScanner.module.css";
 
 export function QrScanner(props: {
@@ -12,8 +13,10 @@ export function QrScanner(props: {
   onScanned: (code: string) => void;
   onClose: () => void;
 }) {
+  const dialogRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  useFocusTrap(dialogRef, true);
   const onScannedRef = useRef(props.onScanned);
   const prepareRef = useRef(props.prepareCamera);
   const onCloseRef = useRef(props.onClose);
@@ -24,17 +27,10 @@ export function QrScanner(props: {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const prevFocus = document.activeElement;
-    const offEscape = registerEscapeHandler(() => {
+    return registerEscapeHandler(() => {
       onCloseRef.current();
       return true;
     }, 3);
-    return () => {
-      offEscape();
-      if (prevFocus instanceof HTMLElement && prevFocus.isConnected) {
-        prevFocus.focus({ preventScroll: true });
-      }
-    };
   }, []);
 
   useEffect(() => {
@@ -145,8 +141,15 @@ export function QrScanner(props: {
     };
   }, []);
 
-  return (
-    <div className={styles.overlay} role="dialog" aria-modal="true" aria-label="扫码配对">
+  return createPortal(
+    <div
+      ref={dialogRef}
+      tabIndex={-1}
+      className={styles.overlay}
+      role="dialog"
+      aria-modal="true"
+      aria-label="扫码配对"
+    >
       <div className={styles.topbar}>
         <button
           type="button"
@@ -178,6 +181,7 @@ export function QrScanner(props: {
           </>
         )}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

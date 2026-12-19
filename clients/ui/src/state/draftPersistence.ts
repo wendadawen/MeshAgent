@@ -145,19 +145,19 @@ function writePersistedBuckets(buckets: PersistedHubBuckets): void {
   try {
     const pruned = pruneBuckets(buckets);
     cachedBuckets = pruned;
-    dirtyPersist = false;
-    pendingDeletes.clear();
-    lastFlushAt = Date.now();
     if (Object.keys(pruned).length === 0) {
       window.localStorage.removeItem(DRAFTS_STORAGE_KEY);
       lastRawStorage = null;
-      return;
+    } else {
+      const serialized = JSON.stringify(pruned);
+      window.localStorage.setItem(DRAFTS_STORAGE_KEY, serialized);
+      lastRawStorage = serialized;
     }
-    const serialized = JSON.stringify(pruned);
-    window.localStorage.setItem(DRAFTS_STORAGE_KEY, serialized);
-    lastRawStorage = serialized;
+    dirtyPersist = false;
+    pendingDeletes.clear();
+    lastFlushAt = Date.now();
   } catch {
-    // 浏览器配额超限或隐私模式禁写时静默降级为纯内存态。
+    // 浏览器配额超限或隐私模式禁写时保留 dirtyPersist 与内存镜像，防止下次读取用旧 storage 覆盖丢草稿。
   }
 }
 

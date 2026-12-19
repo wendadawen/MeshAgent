@@ -82,10 +82,16 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
   // 尚未取得当前 Link 身份前不暴露依赖配对身份的 Hub 管理页；仅同机 Hub 已停止时保留「Hub 服务」以支持本机启动。
   const canOpenPage = (p: Page) =>
     !LINK_IDENTITY_PAGES.has(p) || currentLink !== null || (p === "host" && localStopped);
+  const pageAllowed = page === null || canOpenPage(page);
+  useEffect(() => {
+    if (page !== null && !pageAllowed) {
+      setPage(null);
+    }
+  }, [page, pageAllowed]);
   const visibleHubPages = HUB_PAGES.filter(([k]) => canOpenPage(k));
   const rawCurrent: Page = page ?? "general";
   const current: Page = canOpenPage(rawCurrent) ? rawCurrent : "general";
-  const showContent = !props.narrow || page !== null;
+  const showContent = !props.narrow || (page !== null && pageAllowed);
 
   const go = (next: Page) => {
     setPage(next);

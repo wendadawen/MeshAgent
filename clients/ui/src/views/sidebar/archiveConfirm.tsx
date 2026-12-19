@@ -1,6 +1,5 @@
 // 主会话归档前的活跃工作核查与整体确认弹窗：避免一键误停主会话、附属协作或后台任务。
 
-import { createPortal } from "react-dom";
 import { Button } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
 import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../state/concurrency";
@@ -91,7 +90,7 @@ export function ArchiveConfirmDialog(props: {
 }) {
   useModalBack(props.onCancel);
   const { plan } = props;
-  return createPortal(
+  return (
     <Dialog
       title={plan.sessionIds.length > 1 ? `确认归档「${plan.title}」` : "确认归档会话"}
       narrow
@@ -114,7 +113,6 @@ export function ArchiveConfirmDialog(props: {
         </ul>
         <div className={styles.confirmNote}>协作记录随主会话归档，恢复后不重跑任务。</div>
       </div>
-    </Dialog>,
-    document.body,
+    </Dialog>
   );
 }

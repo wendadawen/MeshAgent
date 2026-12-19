@@ -7,11 +7,7 @@ import {
   copyAndroidText,
   createAndroidKeepAliveTracker,
   getAndroidDeviceModel,
-  hasAndroidApkInstaller,
-  hasAndroidBatteryOptControl,
-  hasAndroidClipboard,
-  hasAndroidFileSaver,
-  hasAndroidKeepAlive,
+  hasAndroidBridge,
   installAndroidLocalApk,
   isAndroidIgnoringBatteryOptimizations,
   openAndroidExternal,
@@ -85,7 +81,7 @@ export function createTauriBridge(): ClientBridge {
 
   let reconcileSeq = 0;
   const reconcileKeepAlive = async (): Promise<void> => {
-    if (!hasAndroidKeepAlive()) return;
+    if (!hasAndroidBridge()) return;
     const seq = ++reconcileSeq;
     const startRevs = new Map(hubStateRevs);
     let hubs: HubEntry[];
@@ -151,8 +147,8 @@ export function createTauriBridge(): ClientBridge {
       canStartLocalHub: !isMobile,
       canNativeNotify: true,
       nativeBackgroundNotify: isMobile,
-      canManageBatteryOptimization: hasAndroidBatteryOptControl(),
-      canAutoUpdate: !isMobile || hasAndroidApkInstaller(),
+      canManageBatteryOptimization: hasAndroidBridge(),
+      canAutoUpdate: !isMobile || hasAndroidBridge(),
       canScanQr: isMobile,
       hasHardwareKeyboard: !isMobile,
     },
@@ -256,7 +252,12 @@ export function createTauriBridge(): ClientBridge {
     },
     requestCamera: () => requestAndroidCamera(),
     async openExternal(url: string): Promise<void> {
-      if (await openAndroidExternal(url)) return;
+      if (hasAndroidBridge()) {
+        if (!(await openAndroidExternal(url))) {
+          throw { code: "unsupported", detail: "无法打开外部链接" };
+        }
+        return;
+      }
       if (isMobile) {
         window.open(url, "_blank", "noopener,noreferrer");
         return;
@@ -264,7 +265,7 @@ export function createTauriBridge(): ClientBridge {
       await invoke("mesh_open_external", { url });
     },
     ...(isMobile
-      ? hasAndroidFileSaver()
+      ? hasAndroidBridge()
         ? { saveFile: saveAndroidFile }
         : {}
       : {
@@ -273,7 +274,7 @@ export function createTauriBridge(): ClientBridge {
             invoke("mesh_open_workspace_editor", { hubId, sessionId, editor, relativePath }),
           saveFile: saveDesktopFile,
         }),
-    ...(hasAndroidClipboard()
+    ...(hasAndroidBridge()
       ? {
           writeClipboard: (text: string) => copyAndroidText(text),
         }

@@ -263,7 +263,7 @@ const Panel = memo(
     };
 
     return (
-      <div className={styles.panel} data-workspace-panel="true">
+      <div className={styles.panel}>
         <div className={styles.tabBar}>
           {props.narrow ? (
             <IconButton title="返回" onClick={() => setNarrowView("chat")}>

@@ -23,6 +23,7 @@ import {
   checkZustandSelectors,
   extractCssModuleImports,
   hasInlineStyleAttr,
+  scanTsSource,
 } from "./uiAnalysis.mjs";
 import {
   checkLayerImport,
@@ -345,6 +346,13 @@ for (const [label, tsImpl] of [
       ["@ts-nocheck", `// @ts-nocheck\nexport const x = 1;`, "ts-no-ignore"],
       ["URL 后 @ts-ignore", `const u = "https://a.com"; // @ts-ignore`, "ts-no-ignore"],
       ["块注释 @ts-expect-error", `/* @ts-expect-error */\nexport const x = 1;`, "ts-no-ignore"],
+      ["空块内 @ts-ignore", `function f() { // @ts-ignore\n}`, "ts-no-ignore"],
+      ...(tsImpl
+        ? [
+            ["正则引号后 @ts-ignore", `const re = /["\\r\\n]/; // @ts-ignore\nexport const x = 1;`, "ts-no-ignore"],
+            ["模板插值内 @ts-expect-error", "const s = `a ${/* @ts-expect-error */ 1} b`;", "ts-no-ignore"],
+          ]
+        : []),
     ]) {
       const errs = collect((fail) => checkTsDiscipline(sample, "a.ts", fail, tsImpl));
       assert.ok(errs.some((e) => e.rule === rule), `${label}/${name} 应命中 ${rule}`);
@@ -432,28 +440,45 @@ test("JSX style={...}、CSS Modules :global 剥离与 import * as、views 禁调
   assert.equal(hasInlineStyleAttr(`export const A = () => <div style={{ color: "red" }} />;`, "A.tsx", ts), true);
   assert.equal(hasInlineStyleAttr(`export const A = () => <div className="x">style={{}}</div>;`, "A.tsx", ts), false);
 
-  const cssImports = extractCssModuleImports(
-    `import a from "./A.module.css";\nimport * as b from "./B.module.css";`,
-    "A.tsx",
-    ts,
-  );
-  assert.deepEqual(cssImports, [
-    { ident: "a", spec: "./A.module.css" },
-    { ident: "b", spec: "./B.module.css" },
-  ]);
+  for (const [label, tsImpl] of [
+    ["TS", ts],
+    ["fallback", null],
+  ]) {
+    const cssImports = extractCssModuleImports(
+      `import a from "./A.module.css";\nimport * as b from "./B.module.css";`,
+      "A.tsx",
+      tsImpl,
+    );
+    assert.deepEqual(
+      cssImports,
+      [
+        { ident: "a", spec: "./A.module.css" },
+        { ident: "b", spec: "./B.module.css" },
+      ],
+      label,
+    );
+    for (const badView of [
+      `import { invoke } from "../../state/connection"; invoke("x");`,
+      `import * as api from "../../state/connection"; api.invoke("x");`,
+      `import * as api from "../../state/connection"; api["invoke"]("x");`,
+      `import * as api from "../../state/connection"; api[\`invoke\`]("x");`,
+      `import * as api from "../../state/connection"; const { invoke } = api;`,
+    ]) {
+      const errs = collect((fail) => checkViewsNoDirectInvoke(badView, "clients/ui/src/views/A.tsx", fail, tsImpl));
+      assert.equal(errs.length, 1, `${label}: ${badView}`);
+    }
+  }
+  for (const tsOnlyBad of [
+    `import * as api from "../../state/connection"; const { "invoke": fn } = api; fn("x");`,
+    `import * as api from "../../state/connection"; let invoke; ({ invoke } = api); invoke("x");`,
+  ]) {
+    const errs = collect((fail) => checkViewsNoDirectInvoke(tsOnlyBad, "clients/ui/src/views/A.tsx", fail, ts));
+    assert.equal(errs.length, 1, `TS AST: ${tsOnlyBad}`);
+  }
   const local = extractLocalCssClasses(`.wrap :global(.hljs-keyword) { color: red; }\n.local { display: block; }`);
   assert.equal(local.has("wrap"), true);
   assert.equal(local.has("local"), true);
   assert.equal(local.has("hljs-keyword"), false);
-
-  for (const badView of [
-    `import { invoke } from "../../state/connection"; invoke("x");`,
-    `import * as api from "../../state/connection"; api.invoke("x");`,
-    `import * as api from "../../state/connection"; const { invoke } = api;`,
-  ]) {
-    const errs = collect((fail) => checkViewsNoDirectInvoke(badView, "clients/ui/src/views/A.tsx", fail, ts));
-    assert.equal(errs.length, 1, badView);
-  }
   assert.equal(
     collect((fail) =>
       checkViewsNoDirectInvoke(
@@ -465,4 +490,21 @@ test("JSX style={...}、CSS Modules :global 剥离与 import * as、views 禁调
     ).length,
     0,
   );
+});
+
+test("scanTsSource：正则字面量内引号不吞后续源码，注释保留行号", () => {
+  const sample = [
+    `const re = /["\\r\\n]/;`,
+    `export function ok() {`,
+    `  console.log("debug");`,
+    `  // color #ff0000`,
+    `  return "#123456";`,
+    `}`,
+  ].join("\n");
+  const res = scanTsSource(sample, "sample.tsx", ts);
+  assert.match(res.code, /console\.log\("\s+"\)/);
+  assert.equal(res.code.split("\n").length, sample.split("\n").length);
+  assert.doesNotMatch(res.noComments, /#ff0000/);
+  assert.match(res.noComments, /#123456/);
+  assert.equal(res.comments.length, 1);
 });

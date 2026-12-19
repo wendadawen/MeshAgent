@@ -6,6 +6,8 @@ import path from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { checkFrontendRules, checkTauriCommandContract } from "./frontend.mjs";
+import { scanTsSource } from "./uiAnalysis.mjs";
+import { loadTypeScript } from "./uiImports.mjs";
 import {
   checkRustHygieneSource,
   checkServerLayerSource,
@@ -282,18 +284,19 @@ function extractRustEnumVariants(src, enumName) {
   return variants;
 }
 
-function extractTsBridgeEventKinds(ifaceTs) {
-  const m = ifaceTs.match(/\bexport\s+type\s+BridgeEvent\s*=/);
+function extractTsBridgeEventKinds(ifaceTs, ts = null) {
+  const { noComments } = scanTsSource(ifaceTs, "interface.ts", ts);
+  const m = noComments.match(/\bexport\s+type\s+BridgeEvent\s*=/);
   if (!m) return new Set();
   let i = m.index + m[0].length;
   let depth = 0;
-  while (i < ifaceTs.length) {
-    if (ifaceTs[i] === "{") depth += 1;
-    else if (ifaceTs[i] === "}") depth -= 1;
-    else if (ifaceTs[i] === ";" && depth === 0) break;
+  while (i < noComments.length) {
+    if (noComments[i] === "{") depth += 1;
+    else if (noComments[i] === "}") depth -= 1;
+    else if (noComments[i] === ";" && depth === 0) break;
     i += 1;
   }
-  const block = ifaceTs.slice(m.index + m[0].length, i);
+  const block = noComments.slice(m.index + m[0].length, i);
   return new Set([...block.matchAll(/\bkind\s*:\s*["']([a-z0-9_]+)["']/g)].map((x) => x[1]));
 }
 
@@ -335,7 +338,7 @@ export function checkBridgeIpcContract(root, failFn) {
   // 双向核对 BridgeEvent kind 集合 = BridgeEventDto ∪ UpdateBridgeEvent
   const bridgeKinds = extractRustEnumVariants(bridgeRs, "BridgeEventDto");
   const updaterKinds = extractRustEnumVariants(updaterRs, "UpdateBridgeEvent");
-  const tsKinds = extractTsBridgeEventKinds(ifaceTs);
+  const tsKinds = extractTsBridgeEventKinds(ifaceTs, loadTypeScript(root));
   if (bridgeKinds && updaterKinds && tsKinds.size > 0) {
     const rustKinds = new Set([...bridgeKinds, ...updaterKinds]);
     for (const k of rustKinds) {
@@ -348,6 +351,11 @@ export function checkBridgeIpcContract(root, failFn) {
         failFn("bridge-ipc-sync", `clients/ui/src/bridge/interface.ts BridgeEvent 包含 Rust 侧不存在的 kind "${k}"`);
       }
     }
+  } else {
+    failFn(
+      "bridge-ipc-sync",
+      "无法完整解析 BridgeEventDto / UpdateBridgeEvent 或 TS BridgeEvent kind 集合",
+    );
   }
 }
 
@@ -371,14 +379,14 @@ function checkSingleSourceConfigs() {
   }
   const memberManifests = readWorkspaceMembers().map((m) => `${m}/Cargo.toml`);
   for (const manifest of memberManifests) {
-    const text = fs.readFileSync(path.join(ROOT, manifest), "utf8");
-    if (!/^\s*version\.workspace\s*=\s*true\b/m.test(text)) {
+    const parsed = parseToml(fs.readFileSync(path.join(ROOT, manifest), "utf8"));
+    const pkg = parsed.package;
+    if (typeof pkg?.version === "string") {
+      fail("version-sync", `${manifest} 禁止重复手写硬编码 version 字段`);
+    } else if (pkg?.version?.workspace !== true) {
       fail("version-sync", `${manifest} 必须使用 version.workspace = true 继承根 Cargo.toml 版本`);
     }
-    if (/^\s*version\s*=\s*"/m.test(text)) {
-      fail("version-sync", `${manifest} 禁止重复手写硬编码 version 字段`);
-    }
-    if (!/^\s*rust-version\.workspace\s*=\s*true\b/m.test(text)) {
+    if (pkg?.["rust-version"]?.workspace !== true) {
       fail("version-sync", `${manifest} 必须使用 rust-version.workspace = true 继承根 Cargo.toml MSRV`);
     }
   }
@@ -482,7 +490,7 @@ if (isCli) {
   checkServerLayers();
   checkFileSizes();
   checkRustHygiene();
-  checkFrontendRules(ROOT, walkFiles, rel, fail, stripRustTestSection);
+  checkFrontendRules(ROOT, walkFiles, rel, fail);
   checkTauriCommandContract(ROOT, fail);
   checkSingleSourceConfigs();
   checkKatexAbiConsistency();

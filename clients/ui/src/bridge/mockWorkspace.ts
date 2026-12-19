@@ -11,6 +11,7 @@ import type {
   Session,
   SessionProcessEntry,
 } from "../protocol";
+import { MOCK_LOG_PATH } from "./mockData";
 import { mockError } from "./mockHub";
 
 interface MockWorkspaceDeps {
@@ -70,10 +71,20 @@ function encodeUtf8Base64(text: string): string {
 export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
   const procKilled = new Set<number>();
   const bgStopped = new Set<string>();
-  let browserRunning = false;
   let tabSeq = 1;
-  let mockTabs: CdpTargetInfo[] = [];
+  const mockTabs = new Map<string, CdpTargetInfo[]>();
   const mockControl = new Map<string, "ai" | "human">();
+
+  function requireOwner(sessionId: string): string {
+    const s = deps.find(sessionId);
+    if (!s) throw mockError("not_found");
+    if (s.archived) throw mockError("session_archived");
+    return s.parent_id ?? s.id;
+  }
+
+  function ownerTabs(owner: string): CdpTargetInfo[] {
+    return mockTabs.get(owner) ?? [];
+  }
 
   function listDir(rel: string): FileEntry[] {
     const prefix = rel ? `${rel}/` : "";
@@ -308,39 +319,47 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
       case "read_server_log":
         return {
           type: "server_log",
-          path: "/Users/me/.meshagent/v4/server.log",
+          path: MOCK_LOG_PATH,
           content: "2026-12-08T07:00:00Z INFO mesh_server: MeshAgent Hub 已启动\n",
           truncated: false,
           size_bytes: 68,
         };
-      case "web_browser_status":
+      case "web_browser_status": {
+        const allTargets = [...mockTabs.values()].flat();
         return {
           type: "web_browser",
-          port: browserRunning ? 9222 : 0,
-          targets: browserRunning ? mockTabs : [],
+          port: allTargets.length > 0 ? 9222 : 0,
+          targets: allTargets,
         };
-      case "web_browser_close":
-        browserRunning = false;
-        mockTabs = [];
-        deps.pushEphemeral(null, {
+      }
+      case "web_browser_close": {
+        const owner = requireOwner(command.session_id);
+        mockTabs.delete(owner);
+        deps.pushEphemeral(owner, {
           type: "web_targets_changed",
-          owner_id: "",
+          owner_id: owner,
           active_target_id: null,
         });
         return { type: "ok" };
-      case "web_browser_ensure": {
-        browserRunning = true;
-        if (mockTabs.length === 0) {
-          mockTabs = [
-            mkTab("tab-1", "MeshAgent Preview", "https://github.com/wendadawen/MeshAgent"),
-          ];
-        }
-        return { type: "web_browser", port: 9222, targets: mockTabs };
       }
-      case "web_cdp_targets":
-        return { type: "web_cdp_targets", targets: browserRunning ? mockTabs : [] };
+      case "web_browser_ensure": {
+        const owner = requireOwner(command.session_id);
+        let tabs = ownerTabs(owner);
+        if (tabs.length === 0) {
+          tabSeq += 1;
+          tabs = [
+            mkTab(`tab-${tabSeq}`, "MeshAgent Preview", "https://github.com/wendadawen/MeshAgent"),
+          ];
+          mockTabs.set(owner, tabs);
+        }
+        return { type: "web_browser", port: 9222, targets: tabs };
+      }
+      case "web_cdp_targets": {
+        const owner = requireOwner(command.session_id);
+        return { type: "web_cdp_targets", targets: ownerTabs(owner) };
+      }
       case "web_cdp_new_tab": {
-        browserRunning = true;
+        const owner = requireOwner(command.session_id);
         tabSeq += 1;
         const created = mkTab(
           `tab-${tabSeq}`,
@@ -348,25 +367,31 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           command.url || "about:blank",
           command.port,
         );
-        mockTabs = [...mockTabs, created];
-        deps.pushEphemeral(null, {
+        mockTabs.set(owner, [...ownerTabs(owner), created]);
+        deps.pushEphemeral(owner, {
           type: "web_targets_changed",
-          owner_id: "",
+          owner_id: owner,
           active_target_id: created.id,
         });
         return { type: "web_cdp_target", ...created };
       }
-      case "web_cdp_close_tab":
-        mockTabs = mockTabs.filter((t) => t.id !== command.target_id);
-        if (mockTabs.length === 0) browserRunning = false;
-        deps.pushEphemeral(null, {
+      case "web_cdp_close_tab": {
+        const owner = requireOwner(command.session_id);
+        const remaining = ownerTabs(owner).filter((t) => t.id !== command.target_id);
+        if (remaining.length === 0) mockTabs.delete(owner);
+        else mockTabs.set(owner, remaining);
+        deps.pushEphemeral(owner, {
           type: "web_targets_changed",
-          owner_id: "",
+          owner_id: owner,
           active_target_id: null,
         });
         return { type: "ok" };
+      }
       case "web_browser_focus":
       case "web_cdp_attach":
+      case "web_cdp_set_file_input":
+        requireOwner(command.session_id);
+        return { type: "ok" };
       case "web_cdp_resize":
       case "web_cdp_detach":
       case "web_cdp_input":
@@ -374,30 +399,32 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         return { type: "ok" };
       case "web_cdp_extract_selection":
         return { type: "web_cdp_text", text: "MeshAgent Preview" };
-      case "web_control_get":
+      case "web_control_get": {
+        const owner = requireOwner(command.session_id);
         return {
           type: "web_control",
-          session_id: command.session_id,
-          holder: mockControl.get(command.session_id) ?? "ai",
+          session_id: owner,
+          holder: mockControl.get(owner) ?? "ai",
           updated_at: Date.now(),
         };
+      }
       case "web_control_set": {
-        mockControl.set(command.session_id, command.holder);
+        const owner = requireOwner(command.session_id);
+        mockControl.set(owner, command.holder);
         const state = {
-          session_id: command.session_id,
+          session_id: owner,
           holder: command.holder,
           updated_at: Date.now(),
           ...(command.holder === "human"
             ? { reason: "用户正在亲自操作网页，请等待交还控制权后再继续写操作" }
             : {}),
         };
-        deps.pushEphemeral(command.session_id, { type: "web_control_changed", state });
+        deps.pushEphemeral(owner, { type: "web_control_changed", state });
         return { type: "web_control", ...state };
       }
       case "web_cdp_frame_ack":
       case "web_cdp_handle_dialog":
       case "web_cdp_select_option":
-      case "web_cdp_set_file_input":
         return { type: "ok" };
       default:
         return null;

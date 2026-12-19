@@ -1,10 +1,11 @@
 // 轻量 Mod+K 会话快切弹层：按标题/项目目录模糊筛选，优先展示待处理会话，完整兼容中文输入法。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Icon, VendorMark } from "../../components/Icon";
 import { StatusDot, type DotTone } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
-import { registerEscapeHandler } from "../../components/overlays";
+import { registerEscapeHandler, useFocusTrap } from "../../components/overlays";
 import { selectSession } from "../../state/actions";
 import { baseName, titleOf } from "../../state/format";
 import { sessionGroups } from "../../state/selectors";
@@ -48,6 +49,7 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const switchedRef = useRef(false);
   const listRef = useRef<HTMLDivElement>(null);
@@ -119,6 +121,8 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
     };
   }, [open, finishClose]);
 
+  useFocusTrap(panelRef, open);
+
   useEffect(() => {
     if (!open || !listRef.current) return;
     const el = listRef.current.querySelector<HTMLElement>(`[data-idx="${safeIdx}"]`);
@@ -127,14 +131,21 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
 
   if (!open) return null;
 
-  return (
+  return createPortal(
     <div
       className={styles.ovl}
       onClick={(e) => {
         if (e.target === e.currentTarget) finishClose();
       }}
     >
-      <div className={styles.panel} role="dialog" aria-modal="true" aria-label="快速切换会话">
+      <div
+        ref={panelRef}
+        tabIndex={-1}
+        className={styles.panel}
+        role="dialog"
+        aria-modal="true"
+        aria-label="快速切换会话"
+      >
         <div className={styles.inputWrap}>
           <Icon name="search" size={16} />
           <input
@@ -208,6 +219,7 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

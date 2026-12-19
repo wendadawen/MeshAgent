@@ -406,58 +406,59 @@
   }
 
   .qchip {
-    min-height: 36px;
+    min-height: var(--touch-target);
     padding: 0 4px 0 10px;
   }
 
   .qchip button {
-    width: 32px;
-    height: 32px;
+    width: var(--touch-target);
+    height: var(--touch-target);
   }
 
   .ctl {
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     gap: 4px;
     padding: 4px 8px 6px;
   }
 
   .tools {
-    flex: 1 1 0;
+    flex: 1 1 auto;
+    min-width: 0;
     gap: 2px;
   }
 
   .tools > button {
-    width: 34px;
-    height: 34px;
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
     border-radius: var(--radius-md);
   }
 
   .chip {
-    height: 34px;
-    min-height: 34px;
+    min-height: var(--touch-target);
     gap: 4px;
-    padding: 0 6px;
+    padding: 0 8px;
   }
 
   .perm {
-    width: 32px;
+    min-width: var(--touch-target);
     justify-content: center;
     padding: 0;
   }
 
   .actions {
     flex-wrap: nowrap;
+    margin-inline-start: auto;
     gap: 4px;
   }
 
   .actions > button {
-    height: 34px;
-    min-block-size: 34px;
+    min-height: var(--touch-target);
+    min-block-size: var(--touch-target);
   }
 
   .send,
   .stop {
-    min-inline-size: 34px;
+    min-inline-size: var(--touch-target);
   }
 
   .grip,
@@ -479,7 +480,7 @@
 
   .mrow,
   .mopt {
-    min-height: 38px;
+    min-height: var(--touch-target);
   }
 }
 

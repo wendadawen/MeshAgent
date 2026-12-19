@@ -192,10 +192,9 @@
   .dot::before {
     content: "";
     position: absolute;
-    inset: 50% auto auto 50%;
-    width: var(--touch-target);
+    inset: 50% 0 auto 0;
     height: var(--touch-target);
-    transform: translate(-50%, -50%);
+    transform: translateY(-50%);
   }
 
   .option {

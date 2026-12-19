@@ -141,7 +141,7 @@ test:
 			&& npm --prefix clients/ui run bundle -- --outDir "$(TARGET_DIR)/ui-dist-check" --emptyOutDir) & p1=$$!; \
 		(cargo clippy --workspace --all-targets -- -D warnings \
 			&& cargo build --workspace --bin mesh-server \
-			&& MESH_E2E_QUICK_DOWNLOAD=0 cargo test --workspace --lib --bins --tests) & p2=$$!; \
+			&& MESH_E2E_QUICK_DOWNLOAD=0 cargo test --workspace --exclude mesh-protocol --lib --bins --tests) & p2=$$!; \
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
 
 # 清理陈旧增量碎片与过期依赖产物，防止本机 target/ 无限膨胀

@@ -31,17 +31,22 @@ interface PendingBridgeRequest {
 }
 
 const DEFAULT_BRIDGE_TIMEOUT_MS = 15_000;
+const DEVICE_MODEL_TIMEOUT_MS = 1_500;
 const HEAVY_BRIDGE_TIMEOUT_MS = 30_000;
 
 let nextRequestId = 0;
 let attachedBridge: AndroidWebMessageBridge | null = null;
+let cachedDeviceModel: string | null = null;
+let pendingCameraRequest: Promise<boolean> | null = null;
 const pendingRequests = new Map<number, PendingBridgeRequest>();
+const lateOkHandlers = new Map<number, (value: unknown) => void>();
 
 function win(): AndroidBridgeWindow {
   return window as AndroidBridgeWindow;
 }
 
-function hasAndroidBridge(): boolean {
+/** 当前宿主是否提供统一的 Android 原生 WebMessage 桥接通道。 */
+export function hasAndroidBridge(): boolean {
   return typeof win().MeshAndroidBridge?.postMessage === "function";
 }
 
@@ -66,6 +71,12 @@ function handleBridgeMessage(event: AndroidWebMessageEvent): void {
   const record = parsed as Record<string, unknown>;
   const id = record.id;
   if (typeof id !== "number" || !Number.isFinite(id) || id <= 0) return;
+  const lateOk = lateOkHandlers.get(id);
+  if (lateOk) {
+    lateOkHandlers.delete(id);
+    if (record.ok === true) lateOk(record.value);
+    return;
+  }
   const entry = pendingRequests.get(id);
   if (!entry) return;
   window.clearTimeout(entry.timer);
@@ -89,6 +100,8 @@ function detachCurrentBridge(): void {
     attachedBridge.onmessage = null;
   }
   attachedBridge = null;
+  cachedDeviceModel = null;
+  lateOkHandlers.clear();
   rejectAllPending("Android 原生桥接已断开");
 }
 
@@ -125,6 +138,7 @@ function callBridge<T>(
   method: string,
   args: Record<string, unknown> = {},
   timeoutMs = DEFAULT_BRIDGE_TIMEOUT_MS,
+  onLateOk?: (value: unknown) => void,
 ): Promise<T> {
   const bridge = ensureAttachedBridge();
   if (!bridge) {
@@ -134,6 +148,7 @@ function callBridge<T>(
   return new Promise<T>((resolve, reject) => {
     const timer = window.setTimeout(() => {
       if (!pendingRequests.delete(id)) return;
+      if (onLateOk) lateOkHandlers.set(id, onLateOk);
       reject({ code: "timeout", detail: `Android 原生桥接调用超时（${method}）` });
     }, timeoutMs);
     pendingRequests.set(id, {
@@ -152,11 +167,6 @@ function callBridge<T>(
       });
     }
   });
-}
-
-/** 当前宿主是否提供 Android 本地 APK 安装器（供 Rust 更新引擎下载验签后拉起系统安装）。 */
-export function hasAndroidApkInstaller(): boolean {
-  return hasAndroidBridge();
 }
 
 /** 调起 Android 极简原生安装器校验包名/证书并拉起系统安装；需先授权未知来源时返回提示文案，出错时抛出标准 ErrorPayload。 */
@@ -178,11 +188,6 @@ export interface AndroidKeepAliveTracker {
   removeHub(hubId: string): void;
   hasHub(hubId: string): boolean;
   syncSnapshot(entries: ReadonlyArray<readonly [string, HubConnectionState]>): void;
-}
-
-/** 当前宿主是否提供 Android 前台保活控制能力。 */
-export function hasAndroidKeepAlive(): boolean {
-  return hasAndroidBridge();
 }
 
 /** 根据连接状态事件与主动断连/移除同步 Android 前台保活服务；取消对空表和 lastNotice 的停服短路抑制，避免 Activity 重建后留下僵尸前台服务。 */
@@ -235,13 +240,18 @@ export function createAndroidKeepAliveTracker(): AndroidKeepAliveTracker {
   };
 }
 
-/** 异步读取 Android 设备型号作为配对默认 Link 名称，非 Android 宿主或查询失败返回 null。 */
+/** 异步读取 Android 设备型号作为配对默认 Link 名称，带短超时并缓存非空结果；非 Android 宿主或查询失败返回 null。 */
 export async function getAndroidDeviceModel(): Promise<string | null> {
   if (!hasAndroidBridge()) return null;
+  if (cachedDeviceModel) return cachedDeviceModel;
   try {
-    const raw = await callBridge<unknown>("deviceModel");
+    const raw = await callBridge<unknown>("deviceModel", {}, DEVICE_MODEL_TIMEOUT_MS);
     const trimmed = typeof raw === "string" ? raw.trim() : "";
-    return trimmed ? trimmed : null;
+    if (trimmed) {
+      cachedDeviceModel = trimmed;
+      return trimmed;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -266,11 +276,6 @@ export async function openAndroidExternal(url: string): Promise<boolean> {
   }
 }
 
-/** 查询 Android 宿主是否支持电池优化检测与引导。 */
-export function hasAndroidBatteryOptControl(): boolean {
-  return hasAndroidBridge();
-}
-
 /** 查询当前应用是否已豁免 Android 电池优化；非 Android 宿主默认返回 true。 */
 export async function isAndroidIgnoringBatteryOptimizations(): Promise<boolean> {
   if (!hasAndroidBridge()) return true;
@@ -286,11 +291,6 @@ export function requestAndroidIgnoreBatteryOptimizations(): void {
   postBridgeNotice("requestIgnoreBatteryOptimizations");
 }
 
-/** 当前宿主是否提供 Android 原生剪贴板写入桥接。 */
-export function hasAndroidClipboard(): boolean {
-  return hasAndroidBridge();
-}
-
 /** 通过 Android 原生 ClipboardManager 写入文本（不受 WebView 手势超时或非 HTTPS 限制）。 */
 export async function copyAndroidText(text: string): Promise<boolean> {
   if (!hasAndroidBridge()) return false;
@@ -299,11 +299,6 @@ export async function copyAndroidText(text: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-/** 当前宿主是否提供 Android 原生下载目录写入桥接。 */
-export function hasAndroidFileSaver(): boolean {
-  return hasAndroidBridge();
 }
 
 /** 分片将 Base64 文件流式写入 Android 系统「下载」（MediaStore.Downloads），规避 WebView 忽略 blob `<a download>` 的限制。 */
@@ -315,6 +310,13 @@ export async function saveAndroidFile(input: SaveFileInput): Promise<string> {
     "beginSaveFile",
     { fileName: input.fileName, mimeType: input.mimeType },
     HEAVY_BRIDGE_TIMEOUT_MS,
+    (lateValue) => {
+      const text = typeof lateValue === "string" ? lateValue : "";
+      if (text.startsWith("ok:")) {
+        const lateToken = text.slice(3);
+        if (lateToken) postBridgeNotice("abortSaveFile", { token: lateToken });
+      }
+    },
   );
   const started = typeof startedRaw === "string" ? startedRaw : "";
   if (!started.startsWith("ok:")) {
@@ -347,15 +349,17 @@ export async function saveAndroidFile(input: SaveFileInput): Promise<string> {
   }
 }
 
-/** 通过 Android 原生桥申请相机动态权限，非 Android 宿主直接返回 true；超时按拒绝处理并清理回调。 */
+/** 通过 Android 原生桥申请相机动态权限，并发调用复用在途 Promise；非 Android 宿主直接返回 true。 */
 export function requestAndroidCamera(): Promise<boolean> {
   if (!hasAndroidBridge()) return Promise.resolve(true);
-  return new Promise((resolve) => {
+  if (pendingCameraRequest) return pendingCameraRequest;
+  const req = new Promise<boolean>((resolve) => {
     let settled = false;
     const finish = (granted: boolean) => {
       if (settled) return;
       settled = true;
       window.clearTimeout(timer);
+      if (pendingCameraRequest === req) pendingCameraRequest = null;
       if (win().__meshCameraPermissionResult === finish) {
         delete win().__meshCameraPermissionResult;
       }
@@ -367,4 +371,6 @@ export function requestAndroidCamera(): Promise<boolean> {
       finish(false);
     }
   });
+  pendingCameraRequest = req;
+  return req;
 }

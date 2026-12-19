@@ -142,8 +142,25 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
   });
 
   it("切换会话时清理旧画面、旧地址与迟到回包，且不能误控制上一会话", async () => {
-    const sessA: Session = { ...baseSession, id: "sess-a", title: "会话 A", parent_id: null };
-    const sessB: Session = { ...baseSession, id: "sess-b", title: "会话 B", parent_id: null };
+    const hubId = useMesh.getState().hubId!;
+    const createSess = async (title: string): Promise<Session> => {
+      const reply = await bridge.invoke(hubId, {
+        type: "create_session",
+        provider: "mock",
+        cwd: baseSession.cwd,
+        title,
+        permission: null,
+        model: null,
+        effort: null,
+        fast: false,
+        thinking: false,
+      });
+      if (reply.type !== "session") throw new Error("expected session reply");
+      const { type: _type, ...session } = reply;
+      return session;
+    };
+    const sessA = await createSess("会话 A");
+    const sessB = await createSess("会话 B");
     useMesh.setState({ sessions: [sessA, sessB] });
     const targetA = makeTarget("t-a", "页面 A", "https://a.example.com/");
     const targetB = makeTarget("t-b", "页面 B", "https://b.example.com/");

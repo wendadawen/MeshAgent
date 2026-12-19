@@ -60,6 +60,7 @@ export function createMockBridge(
   const history: EventEnvelope[] = [];
   const queues = new Map<string, QueuedMessage[]>();
   let seq = 0;
+  let idSeq = 0;
   let connected = false;
   let updateConfig: UpdateConfig = {
     mode: "auto",
@@ -180,8 +181,9 @@ export function createMockBridge(
       }
       case "create_session": {
         const now = Date.now();
+        idSeq += 1;
         const s = makeSession({
-          id: `s${now}`,
+          id: `s${now}-${idSeq}`,
           title: command.title ?? "",
           provider: command.provider,
           model: command.model ?? defaultModel(command.provider),
@@ -351,7 +353,8 @@ export function createMockBridge(
       }
       case "compact_session": {
         const sid = command.session_id;
-        const turnId = `k${Date.now()}`;
+        idSeq += 1;
+        const turnId = `k${Date.now()}-${idSeq}`;
         const cur = find(sid);
         const used = Math.round((cur?.context_used ?? 0) * 0.2);
         push(sid, { type: "turn_started", turn_id: turnId, kind: "compact" });

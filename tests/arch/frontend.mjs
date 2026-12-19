@@ -7,13 +7,14 @@ import {
   extractLocalCssClasses,
   stripCssComments,
 } from "./cssAnalysis.mjs";
+import { stripRustTriviaAndLiterals } from "./rust.mjs";
 import {
   checkTsDiscipline,
   checkViewsNoDirectInvoke,
   checkZustandSelectors,
   extractCssModuleImports,
   hasInlineStyleAttr,
-  scanTsLexical,
+  scanTsSource,
 } from "./uiAnalysis.mjs";
 import {
   checkLayerImport,
@@ -92,14 +93,41 @@ export function checkTauriCommandContract(root, fail) {
   }
 
   const extractRegistered = (file) => {
-    const text = fs.readFileSync(file, "utf8").replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
+    const text = stripRustTriviaAndLiterals(fs.readFileSync(file, "utf8"));
     const m = text.match(/tauri::generate_handler!\s*\[([\s\S]*?)\]/);
     if (!m) return new Set();
     return new Set([...m[1].matchAll(/\b(mesh_[a-z0-9_]+)\b/g)].map((x) => x[1]));
   };
 
   const tsText = fs.readFileSync(tauriTs, "utf8");
-  const invoked = new Set([...tsText.matchAll(/\binvoke(?:<[^>]*>)?\(\s*["'](mesh_[a-z0-9_]+)["']/g)].map((x) => x[1]));
+  const ts = loadTypeScript(root);
+  const invoked = new Set();
+  if (ts) {
+    const sf = ts.createSourceFile("tauri.ts", tsText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    const visit = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "invoke" &&
+        node.arguments.length > 0
+      ) {
+        const first = node.arguments[0];
+        if (
+          (ts.isStringLiteral(first) || ts.isNoSubstitutionTemplateLiteral(first)) &&
+          /^mesh_[a-z0-9_]+$/.test(first.text)
+        ) {
+          invoked.add(first.text);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  } else {
+    const { noComments } = scanTsSource(tsText, "tauri.ts", null);
+    for (const [, cmd] of noComments.matchAll(/\binvoke(?:<[^>]*>)?\(\s*["'](mesh_[a-z0-9_]+)["']/g)) {
+      invoked.add(cmd);
+    }
+  }
   const desktopCmds = extractRegistered(desktopLib);
   const mobileCmds = extractRegistered(mobileLib);
   // 除显式平台专属命令外，每条前端调用都必须在两个原生壳分别注册。
@@ -205,7 +233,7 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
     if (r.startsWith("clients/ui/src/protocol/generated/")) continue;
     const content = fs.readFileSync(file, "utf8");
     checkTsDiscipline(content, r, fail, ts);
-    const { code: noComments } = scanTsLexical(content);
+    const { code: stripped, noComments } = scanTsSource(content, r, ts);
 
     const eslintDisables = content.match(/eslint-disable(?:-next-line|-line)?\b/g) ?? [];
     if (eslintDisables.length > 0) {
@@ -214,17 +242,17 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
         `${r} 禁止使用 eslint-disable 抑制规则（发现 ${eslintDisables.length} 处），请修复真实代码问题`,
       );
     }
-    if (/\bconsole\.(?:log|debug|info)\s*\(/.test(noComments)) {
+    if (/\bconsole\.(?:log|debug|info)\s*\(/.test(stripped)) {
       fail("ui-no-console-debug", `${r} 生产代码禁止残留 console.log/debug/info 调试输出`);
     }
-    if (/\bcreateObjectURL\s*\(/.test(noComments) && !/\brevokeObjectURL\s*\(/.test(noComments)) {
+    if (/\bcreateObjectURL\s*\(/.test(stripped) && !/\brevokeObjectURL\s*\(/.test(stripped)) {
       fail("ui-object-url-revoke", `${r} 调用了 createObjectURL 但未配对调用 revokeObjectURL，存在内存泄漏风险`);
     }
 
     if (r.endsWith(".tsx") && hasInlineStyleAttr(content, r, ts)) {
       fail("ui-no-inline-style", `${r} 禁止内联 style 属性，请使用 CSS Modules`);
     }
-    if (r.endsWith(".tsx") && /#[0-9a-fA-F]{3,8}\b/.test(content)) {
+    if (r.endsWith(".tsx") && /#[0-9a-fA-F]{3,8}\b/.test(noComments)) {
       fail("ui-no-hard-color", `${r} 禁止在组件中硬编码色值`);
     }
 
@@ -246,7 +274,7 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
           if (depKey) stateDeps.add(depKey);
         }
       }
-      if (!r.startsWith("clients/ui/src/bridge/") && /\bnew\s+WebSocket\s*\(/.test(noComments)) {
+      if (!r.startsWith("clients/ui/src/bridge/") && /\bnew\s+WebSocket\s*\(/.test(stripped)) {
         fail("ui-layer", `${r} 禁止直接调用原生 WebSocket，必须经由 bridge/interface.ts`);
       }
     }
@@ -268,11 +296,20 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
       const usage = cssUsage.get(cssPath);
       if (usage) usage.imported = true;
       const defined = extractLocalCssClasses(fs.readFileSync(cssPath, "utf8"));
-      const dotRefs = [...content.matchAll(new RegExp(`\\b${ident}\\.([A-Za-z_][A-Za-z0-9_]*)`, "g"))];
-      const bracketRefs = [
-        ...content.matchAll(new RegExp(`\\b${ident}\\[["']([A-Za-z_][A-Za-z0-9_-]*)["']\\]`, "g")),
+      const escapedIdent = ident.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const dotRefs = [
+        ...noComments.matchAll(
+          new RegExp(`(?<![\\w$])${escapedIdent}\\.([A-Za-z_][A-Za-z0-9_]*)`, "g"),
+        ),
       ];
-      if (usage && new RegExp(`\\b${ident}\\[(?![\"'])`).test(content)) usage.dynamic = true;
+      const bracketRefs = [
+        ...noComments.matchAll(
+          new RegExp(`(?<![\\w$])${escapedIdent}\\[["']([A-Za-z_][A-Za-z0-9_-]*)["']\\]`, "g"),
+        ),
+      ];
+      if (usage && new RegExp(`(?<![\\w$])${escapedIdent}\\[(?![\"'])`).test(noComments)) {
+        usage.dynamic = true;
+      }
       for (const [, key] of [...dotRefs, ...bracketRefs]) {
         usage?.keys.add(key);
         if (!defined.has(key)) {

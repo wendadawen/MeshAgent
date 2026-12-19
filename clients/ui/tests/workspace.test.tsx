@@ -203,10 +203,11 @@ describe("工作区套件、提问卡片与服务日志", () => {
     );
   });
 
-  it("Workspace 顶栏以单一 Chrome 为真源：切换会话 1:1 看见全部存活网页、支持一键退出浏览器并同步新开页面", async () => {
+  it("Workspace 网页标签按根会话隔离：支持多标签同步、MCP 新开页面与一键退出当前会话浏览器", async () => {
     const sessions = useMesh.getState().sessions;
     const rootA = sessions[0]!;
     const rootB = sessions.find((s) => s.id !== rootA.id && !s.parent_id && !s.archived)!;
+    const hubId = useMesh.getState().hubId!;
 
     useMesh.setState({ activeId: rootA.id, mode: "chat" });
     togglePanel(rootA.id, false);
@@ -214,20 +215,12 @@ describe("工作区套件、提问卡片与服务日志", () => {
     fireEvent.click(view.getByTitle("新建网页标签"));
     await view.findByText("MeshAgent Preview");
 
-    // 切到另一顶层会话 rootB：1:1 实时看到同一台托管 Chrome 当前开着的网页，彻底不隐藏僵尸页。
-    act(() => {
-      useMesh.setState({ activeId: rootB.id, mode: "chat" });
-      togglePanel(rootB.id, false);
-    });
-    await view.findByText("MeshAgent Preview");
-
-    // 在 rootB 点 + 新开第二个标签页，两个页面并排显示。
+    // 在 rootA 点 + 新开第二个标签页，两个页面并排显示。
     fireEvent.click(view.getByTitle("新建网页标签"));
     await view.findByText("新标签页");
     expect(view.getByText("MeshAgent Preview")).toBeTruthy();
 
-    // 模拟 Agent 通过 MCP 在 Hub 侧新开页面（广播全局 web_targets_changed），顶栏自动同步显示。
-    const hubId = useMesh.getState().hubId!;
+    // 模拟 Agent 通过 MCP 在 rootA 新开页面（广播 web_targets_changed），顶栏自动同步显示。
     await bridge!.invoke(hubId, {
       type: "web_cdp_new_tab",
       port: 9222,
@@ -236,13 +229,30 @@ describe("工作区套件、提问卡片与服务日志", () => {
     });
     await view.findByText("https://docs.example.com/");
 
-    // 点击「关闭全部网页并退出浏览器」一键清场，所有标签立即清空并切回文件页。
+    // rootB 的独立网页标签不受 rootA 关闭浏览器影响。
+    await bridge!.invoke(hubId, {
+      type: "web_cdp_new_tab",
+      port: 9222,
+      url: "https://b.example.com/",
+      session_id: rootB.id,
+    });
+
+    // 点击「关闭全部网页并退出浏览器」仅清空 rootA 标签并切回文件页。
     fireEvent.click(view.getByTitle("关闭全部网页并退出浏览器"));
     await waitFor(() => {
       expect(view.queryByText("MeshAgent Preview")).toBeNull();
       expect(view.queryByText("https://docs.example.com/")).toBeNull();
-      expect(useMesh.getState().panels[rootB.id]?.tabs).toEqual([]);
+      expect(useMesh.getState().panels[rootA.id]?.tabs).toEqual([]);
     });
+    const bTargets = await bridge!.invoke(hubId, {
+      type: "web_cdp_targets",
+      port: 9222,
+      session_id: rootB.id,
+    });
+    expect(bTargets.type).toBe("web_cdp_targets");
+    if (bTargets.type === "web_cdp_targets") {
+      expect(bTargets.targets.map((t) => t.url)).toEqual(["https://b.example.com/"]);
+    }
   });
 
   it("HubServicePage 可打开服务日志并查看内容", async () => {

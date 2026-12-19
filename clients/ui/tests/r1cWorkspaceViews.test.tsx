@@ -160,7 +160,7 @@ describe("P0-1/P0-4/P1-1: Portal 浮层、容器标记与顶栏最大化按钮",
     expect(stageHost.contains(imeInput)).toBe(false);
   });
 
-  it("Workspace 根容器带 data-workspace-panel 且顶栏按平台显示最大化/还原快捷键（无 Mod）", () => {
+  it("Workspace 不重复声明 data-workspace-panel，嵌套预览全屏命中外层 aside 且顶栏按平台显示快捷键", async () => {
     const s1 = mkSession("s1");
     mockMacCaps();
     vi.spyOn(workspace, "getWebBrowserStatus").mockResolvedValue({
@@ -168,20 +168,37 @@ describe("P0-1/P0-4/P1-1: Portal 浮层、容器标记与顶栏最大化按钮",
       headed: false,
       targets: [],
     });
-    vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({ path: "", entries: [] });
+    vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
+      path: "",
+      entries: [{ name: "readme.md", path: "readme.md", is_dir: false, size: 12 }],
+    });
+    vi.spyOn(workspace, "readWorkspaceFile").mockResolvedValue(mkFile("readme.md", "# Title"));
     useMesh.setState({
       sessions: [s1],
       activeId: "s1",
       panels: { s1: { open: true, tab: "files", tabs: [] } },
     });
 
-    const { container } = render(<Workspace narrow={false} />);
-    expect(container.querySelector('[data-workspace-panel="true"]')).toBeTruthy();
+    const { container } = render(
+      <aside data-workspace-panel="true">
+        <Workspace narrow={false} />
+      </aside>,
+    );
+    const panels = container.querySelectorAll('[data-workspace-panel="true"]');
+    expect(panels).toHaveLength(1);
+    const outerAside = panels[0] as HTMLElement;
+
     const maxBtn = screen.getByTitle("最大化工作区（⌘⌥E）");
     expect(maxBtn.title).not.toContain("Mod");
     fireEvent.click(maxBtn);
     expect(usePrefs.getState().panelMaximized).toBe(true);
     expect(screen.getByTitle("还原工作区（⌘⌥E）")).toBeTruthy();
+
+    fireEvent.click(await screen.findByText("readme.md"));
+    fireEvent.click(await screen.findByTitle("全屏阅读"));
+    expect(outerAside.getAttribute("data-fullscreen-child")).toBe("true");
+    fireEvent.click(screen.getByTitle("退出全屏"));
+    expect(outerAside.hasAttribute("data-fullscreen-child")).toBe(false);
   });
 });
 
