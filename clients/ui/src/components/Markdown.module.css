@@ -51,6 +51,18 @@
   padding-left: 1.35em;
 }
 
+@media (max-width: 959px) {
+  .md ul,
+  .md ol {
+    padding-left: 1.15em;
+  }
+
+  .md li ul,
+  .md li ol {
+    padding-left: 1.05em;
+  }
+}
+
 .md li {
   padding-left: 0.2em;
 }
@@ -88,11 +100,11 @@
 
 .md :not(pre) > code {
   padding: 1px 5px;
-  border: 1px solid var(--color-line);
   border-radius: var(--radius-xs);
   background: color-mix(in srgb, var(--color-text) 6%, transparent);
   font-size: 0.88em;
-  overflow-wrap: anywhere;
+  word-break: keep-all;
+  overflow-wrap: break-word;
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
 }

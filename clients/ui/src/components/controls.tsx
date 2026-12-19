@@ -1,15 +1,11 @@
 // 基础控件：按钮、图标按钮、开关、分段选择、下拉选择、输入框、标签、状态点、进度条。
 
-import {
-  Fragment,
-  memo,
-  type ButtonHTMLAttributes,
-  type InputHTMLAttributes,
-  type ReactNode,
-} from "react";
-import type { ImageAttachment } from "../protocol";
+import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode } from "react";
 import { Icon } from "./Icon";
 import styles from "./controls.module.css";
+
+export { ImageAttachments } from "./ImageAttachments";
+export { Select, type SelectGroup, type SelectOption } from "./Select";
 
 const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ");
 
@@ -83,41 +79,6 @@ export function Segmented<T extends string>(props: {
         </button>
       ))}
     </div>
-  );
-}
-
-export function Select(props: {
-  value: string;
-  onChange?: (value: string) => void;
-  groups: { label?: string; options: { value: string; label: string }[] }[];
-  title?: string;
-  wide?: boolean;
-  disabled?: boolean;
-}) {
-  const renderOptions = (opts: { value: string; label: string }[]) =>
-    opts.map((o) => (
-      <option key={o.value} value={o.value}>
-        {o.label}
-      </option>
-    ));
-  return (
-    <select
-      className={cx(styles.sel, props.wide && styles.selWide)}
-      value={props.value}
-      title={props.title}
-      disabled={props.disabled}
-      onChange={(e) => props.onChange?.(e.target.value)}
-    >
-      {props.groups.map((g, i) =>
-        g.label ? (
-          <optgroup key={g.label} label={g.label}>
-            {renderOptions(g.options)}
-          </optgroup>
-        ) : (
-          <Fragment key={`g${i}`}>{renderOptions(g.options)}</Fragment>
-        ),
-      )}
-    </select>
   );
 }
 
@@ -206,58 +167,3 @@ export function ProgressBar(props: {
     </svg>
   );
 }
-
-/** 图片附件缩略条（供消息气泡预览与输入舱待发区共用）。 */
-export const ImageAttachments = memo(function ImageAttachments(props: {
-  images: ImageAttachment[];
-  align?: "end" | "composer";
-  onOpen?: (src: string) => void;
-  onRemove?: (index: number) => void;
-}) {
-  if (props.images.length === 0) return null;
-  const cls = props.align === "composer" ? `${styles.atts} ${styles.attsComposer}` : styles.atts;
-  return (
-    <div className={cls}>
-      {props.images.map((img, i) => {
-        const hasData = img.data_base64.trim().length > 0;
-        const src = hasData ? `data:${img.mime_type};base64,${img.data_base64}` : "";
-        if (props.onOpen && hasData) {
-          return (
-            <button
-              key={`${img.name}${i}`}
-              type="button"
-              className={`${styles.att} ${styles.attZoom}`}
-              title={img.name}
-              onClick={() => props.onOpen?.(src)}
-            >
-              <img className={styles.attThumb} src={src} loading="lazy" decoding="async" alt="" />
-              <span className={styles.attName}>{img.name}</span>
-            </button>
-          );
-        }
-        return (
-          <div key={`${img.name}${i}`} className={styles.att} title={img.name}>
-            {hasData ? (
-              <img className={styles.attThumb} src={src} loading="lazy" decoding="async" alt="" />
-            ) : (
-              <span className={styles.attPlaceholder} aria-hidden="true">
-                <Icon name="image" size={14} />
-              </span>
-            )}
-            <span className={styles.attName}>{img.name}</span>
-            {props.onRemove ? (
-              <button
-                type="button"
-                className={styles.attRemove}
-                aria-label="移除"
-                onClick={() => props.onRemove?.(i)}
-              >
-                <Icon name="x" size={10} />
-              </button>
-            ) : null}
-          </div>
-        );
-      })}
-    </div>
-  );
-});

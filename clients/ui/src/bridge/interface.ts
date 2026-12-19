@@ -202,6 +202,8 @@ export interface ClientBridge {
   saveFile?(input: SaveFileInput): Promise<string>;
   /** 通过宿主原生剪贴板写入纯文本（解决 Android WebView 拒绝 Clipboard API 的问题）。 */
   writeClipboard?(text: string): Promise<boolean>;
+  /** 同步移动宿主系统状态栏与导航栏亮暗外观（不支持的平台省略）。 */
+  setSystemTheme?(dark: boolean): void;
   /** 向原生隔离预览协议注册一次性 HTML 文档，返回独立源预览 URL 与句柄 ID。 */
   registerHtmlPreview?(html: string): Promise<HtmlPreviewHandle>;
   /** 释放不再使用的原生 HTML 预览句柄，及时回收内存。 */

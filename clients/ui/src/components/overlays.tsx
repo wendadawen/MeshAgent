@@ -5,6 +5,7 @@ import {
   useEffect,
   useLayoutEffect,
   useRef,
+  useState,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -78,7 +79,16 @@ export function suppressNextClick(down: PointerEvent) {
       document.addEventListener(
         "click",
         (click) => {
-          if (!click.detail || ("pointerId" in click && click.pointerId !== down.pointerId)) return;
+          // Android WebView 触摸合成的 click 可能携带 pointerId=-1，仅当为其他有效指针时放行。
+          if (
+            !click.detail ||
+            ("pointerId" in click &&
+              typeof click.pointerId === "number" &&
+              click.pointerId >= 0 &&
+              click.pointerId !== down.pointerId)
+          ) {
+            return;
+          }
           cleanup();
           click.preventDefault();
           click.stopImmediatePropagation();
@@ -155,17 +165,55 @@ export function useViewportReposition(targetRef: RefObject<HTMLElement | null>, 
   }, [targetRef, place]);
 }
 
-/** 通过 Portal 挂到 body 顶层并按锚点与可视视口边界自动钳位，兼容移动端软键盘与父容器 overflow 裁切。 */
+const NARROW_SHEET_QUERY = "(max-width: 959px)";
+
+function useNarrowSheet(enabled: boolean): boolean {
+  const [narrow, setNarrow] = useState(
+    () => enabled && typeof window !== "undefined" && window.matchMedia(NARROW_SHEET_QUERY).matches,
+  );
+  useEffect(() => {
+    if (!enabled || typeof window === "undefined") {
+      setNarrow(false);
+      return;
+    }
+    const media = window.matchMedia(NARROW_SHEET_QUERY);
+    setNarrow(media.matches);
+    const onChange = () => setNarrow(media.matches);
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, [enabled]);
+  return narrow;
+}
+
+/** 通过 Portal 挂到 body 顶层并按锚点与可视视口边界自动钳位；开启 `mobileSheet` 时窄屏升级为全宽底部抽屉。 */
 export function Popover(props: {
   placement: "below-start" | "below-end" | "above-start";
+  mobileSheet?: boolean;
+  sheetTitle?: string;
+  onDismiss?: () => void;
   className?: string;
   children: ReactNode;
 }) {
   const anchorRef = useRef<HTMLSpanElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
-  const { placement } = props;
+  const backdropDownRef = useRef(false);
+  const { placement, mobileSheet = false, sheetTitle, onDismiss } = props;
+  const asSheet = useNarrowSheet(mobileSheet);
+
+  useEffect(() => {
+    if (!asSheet) return;
+    // 打开底部抽屉前主动收起输入焦点，避免软键盘回落造成视口跳动与二次弹出感。
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLElement &&
+      (active.tagName === "TEXTAREA" || active.tagName === "INPUT")
+    ) {
+      active.blur();
+    }
+  }, [asSheet]);
 
   const place = useCallback(() => {
+    if (asSheet) return;
     const anchor = anchorRef.current?.parentElement;
     const pop = popRef.current;
     if (!anchor || !pop) return;
@@ -190,9 +238,59 @@ export function Popover(props: {
     pop.style.setProperty("--pop-x", `${Math.round(left)}px`);
     pop.style.setProperty("--pop-y", `${Math.round(top)}px`);
     pop.style.setProperty("--pop-max-h", `${Math.round(maxH)}px`);
-  }, [placement]);
+  }, [asSheet, placement]);
 
   useViewportReposition(popRef, place);
+
+  if (asSheet) {
+    return (
+      <>
+        <span ref={anchorRef} className={styles.popAnchor} aria-hidden="true" />
+        {createPortal(
+          <div
+            data-mesh-popover=""
+            className={styles.popOvl}
+            onPointerDown={(e) => {
+              backdropDownRef.current = e.target === e.currentTarget;
+              if (backdropDownRef.current) e.stopPropagation();
+            }}
+            onPointerCancel={() => {
+              backdropDownRef.current = false;
+            }}
+            onClick={(e) => {
+              const fromBackdrop = backdropDownRef.current;
+              backdropDownRef.current = false;
+              if (fromBackdrop && e.target === e.currentTarget) {
+                e.stopPropagation();
+                onDismiss?.();
+              }
+            }}
+          >
+            <div ref={popRef} className={cx(styles.popSheet, props.className)}>
+              <span className={styles.sheetHandle} aria-hidden="true" />
+              {sheetTitle ? (
+                <div className={styles.popSheetHead}>
+                  <span className={styles.popSheetTitle}>{sheetTitle}</span>
+                  {onDismiss ? (
+                    <button
+                      type="button"
+                      className={styles.dlgClose}
+                      aria-label="关闭"
+                      onClick={onDismiss}
+                    >
+                      <Icon name="x" size={16} />
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+              <div className={styles.popSheetBody}>{props.children}</div>
+            </div>
+          </div>,
+          document.body,
+        )}
+      </>
+    );
+  }
 
   return (
     <>

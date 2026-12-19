@@ -15,6 +15,7 @@ import {
   requestAndroidCamera,
   requestAndroidIgnoreBatteryOptimizations,
   saveAndroidFile,
+  setAndroidSystemTheme,
 } from "./androidNative";
 import {
   BRIDGE_EVENT_CHANNEL,
@@ -277,6 +278,7 @@ export function createTauriBridge(): ClientBridge {
     ...(hasAndroidBridge()
       ? {
           writeClipboard: (text: string) => copyAndroidText(text),
+          setSystemTheme: (dark: boolean) => setAndroidSystemTheme(dark),
         }
       : {}),
     registerHtmlPreview: (html: string) =>

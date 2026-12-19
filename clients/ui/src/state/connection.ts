@@ -41,7 +41,7 @@ import {
   setNotifyToastNavigator,
 } from "./notifyToast";
 import { cancelHubCacheWrites, clearHubOfflineCache } from "./offlineCache";
-import { usePrefs } from "./prefs";
+import { usePrefs, bindSystemThemeSync } from "./prefs";
 import { clearQuestionDraftsForHub } from "./questionDrafts";
 import { clearReconnectGrace, transitionReconnectGrace } from "./reconnectGrace";
 import { clearReviewAnnotationsForHub } from "./reviewAnnotations";
@@ -222,6 +222,7 @@ export function startConnection(b: ClientBridge): () => void {
     if (shouldWake) void b.connect(hubId).catch(() => undefined);
   });
   const offPrefs = bindNotifyPrefs(b);
+  const offTheme = bindSystemThemeSync(b);
   const offActiveSession = bindActiveSessionSync(b);
   const offNotifyToast = bindNotifyToastCleanup();
   useMesh.setState({
@@ -237,6 +238,7 @@ export function startConnection(b: ClientBridge): () => void {
   return () => {
     offNotifyToast();
     offActiveSession();
+    offTheme();
     offPrefs();
     setNotifyToastNavigator(null);
     clearAllNotifyToasts();

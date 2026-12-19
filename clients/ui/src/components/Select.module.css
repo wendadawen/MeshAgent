@@ -1,0 +1,75 @@
+.selWrap {
+  position: relative;
+  display: inline-flex;
+  max-width: 100%;
+}
+
+.sel {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  height: 30px;
+  max-width: 200px;
+  padding: 0 9px 0 11px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  background-clip: padding-box;
+  box-shadow:
+    0 0 0 1px var(--color-line-strong),
+    var(--shadow-control);
+  font-size: var(--fs-sm);
+  color: var(--color-text);
+  cursor: pointer;
+  transition:
+    background-color 0.16s var(--ease-spring),
+    box-shadow 0.16s var(--ease-spring);
+}
+
+.sel:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 1px var(--color-line-strong),
+    inset 0 0 0 2px var(--color-accent-ring);
+}
+
+.sel:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.selWide {
+  flex: 1;
+  min-width: 0;
+  max-width: none;
+}
+
+.selLabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.selChev {
+  flex: none;
+  color: var(--color-text-3);
+}
+
+.selMenu {
+  min-width: 168px;
+}
+
+@media (pointer: coarse) {
+  .sel {
+    position: relative;
+    height: 34px;
+    font-size: var(--fs-body);
+  }
+
+  .sel::before {
+    content: "";
+    position: absolute;
+    inset: -5px -4px;
+  }
+}

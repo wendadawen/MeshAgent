@@ -15,7 +15,7 @@
   --fs-ui: calc(13px * var(--fz));
   --fs-body: calc(14px * var(--fz));
   --fs-lg: calc(16px * var(--fz));
-  --fs-input-touch: max(16px, var(--fs-lg));
+  --fs-input-touch: var(--fs-body);
   --fs-xl: calc(20px * var(--fz));
   --fs-2xl: calc(24px * var(--fz));
   --lh: 1.65;
@@ -69,9 +69,10 @@
   --z-lightbox: 70;
   --z-toast: 80;
 
-  /* 亮色 4 阶表面深度：侧栏 #f7f7f8 → 主画布 #fcfcfc → 次级表面 #f2f2f5 → 浮层/选中行 #ffffff。 */
+  /* 亮色 4 阶表面深度：侧栏 #f7f7f8 → 主画布 #fcfcfc → 分组页底板 #f3f4f6 → 次级表面 #f2f2f5 → 浮层/卡片 #ffffff。 */
   --color-bg-side: #f7f7f8;
   --color-bg: #fcfcfc;
+  --color-bg-grouped: #f3f4f6;
   --color-surface-sub: #f2f2f5;
   --color-surface: #ffffff;
   --color-surface-hover: #f4f4f6;
@@ -156,9 +157,10 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  /* 暗色 4 阶深炭黑表面：侧栏 #0f1012 → 主画布 #141518 → 次级表面 #1a1c20 → 浮层/抬升面 #22242a。 */
+  /* 暗色 4 阶深炭黑表面：侧栏 #0f1012 → 主画布 #141518 → 分组页底板 #0e0f12 → 次级表面 #1a1c20 → 浮层/卡片 #1d1f25。 */
   --color-bg-side: #0f1012;
   --color-bg: #141518;
+  --color-bg-grouped: #0e0f12;
   --color-surface-sub: #1a1c20;
   --color-surface: #22242a;
   --color-surface-hover: #292c34;

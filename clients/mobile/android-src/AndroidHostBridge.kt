@@ -22,6 +22,7 @@ import android.webkit.MimeTypeMap
 import android.webkit.WebView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
@@ -544,6 +545,18 @@ class AndroidHostBridge(
             if (part.renameTo(fallback)) return fallback
             fallback.delete()
             throw java.io.IOException("无法发布下载文件")
+        }
+    }
+
+    fun setSystemTheme(dark: Boolean) {
+        activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+            val window = activity.window ?: return@runOnUiThread
+            val bg = if (dark) 0xFF0F1012.toInt() else 0xFFF7F7F8.toInt()
+            window.decorView.setBackgroundColor(bg)
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.isAppearanceLightStatusBars = !dark
+            controller.isAppearanceLightNavigationBars = !dark
         }
     }
 

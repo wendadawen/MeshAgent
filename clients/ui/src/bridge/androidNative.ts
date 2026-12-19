@@ -351,6 +351,11 @@ export async function saveAndroidFile(input: SaveFileInput): Promise<string> {
   }
 }
 
+/** 同步 Android 顶部状态栏与底部导航栏亮暗外观（图标深浅与底色跟随 App 主题）。 */
+export function setAndroidSystemTheme(dark: boolean): void {
+  postBridgeNotice("setSystemTheme", { dark });
+}
+
 /** 通过 Android 原生桥申请相机动态权限，并发调用复用在途 Promise；非 Android 宿主直接返回 true。 */
 export function requestAndroidCamera(): Promise<boolean> {
   if (!ensureAttachedBridge()) return Promise.resolve(true);

@@ -175,6 +175,32 @@ export const usePrefs = create<Prefs>()(
   ),
 );
 
+/** 将亮暗主题同步给移动宿主系统状态栏与导航栏（不支持的平台直接返回空清理函数）。 */
+export function bindSystemThemeSync(bridge: {
+  setSystemTheme?: (dark: boolean) => void;
+}): () => void {
+  const applyHost = bridge.setSystemTheme;
+  if (!applyHost || typeof window === "undefined") return () => undefined;
+  const media = window.matchMedia?.("(prefers-color-scheme: dark)");
+  let lastDark: boolean | null = null;
+  const sync = () => {
+    const theme = usePrefs.getState().theme;
+    const dark = theme === "system" ? Boolean(media?.matches) : theme === "dark";
+    if (dark === lastDark) return;
+    lastDark = dark;
+    applyHost(dark);
+  };
+  sync();
+  const offStore = usePrefs.subscribe((state, prev) => {
+    if (state.theme !== prev.theme) sync();
+  });
+  media?.addEventListener?.("change", sync);
+  return () => {
+    offStore();
+    media?.removeEventListener?.("change", sync);
+  };
+}
+
 /** 把主题、字号与可拖动尺寸同步到根元素（仅订阅样式字段，避免置顶/切 Hub 触发根组件重绘）。 */
 export function useApplyPrefs() {
   const theme = usePrefs((s) => s.theme);

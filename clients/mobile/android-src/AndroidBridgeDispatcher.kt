@@ -70,6 +70,10 @@ class AndroidBridgeDispatcher(
             "copyText" -> runSync(id, replyProxy) {
                 host.copyText(optStringOrNull(args, "text"))
             }
+            "setSystemTheme" -> runSync(id, replyProxy) {
+                host.setSystemTheme(args?.optBoolean("dark", false) == true)
+                true
+            }
             "abortAllSaveFiles" -> runSync(id, replyProxy) {
                 host.abortAllSaveFiles()
                 true
