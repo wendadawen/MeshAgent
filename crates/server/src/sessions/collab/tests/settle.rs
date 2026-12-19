@@ -1,6 +1,7 @@
 //! 用协作脚本驱动精确复现不同终态，核对队列顺序与入库边界。
 
-use mesh_protocol::{ErrorCode, SessionStatus, TurnKind};
+use mesh_protocol::{ApprovalDecision, ErrorCode, EventEnvelope, SessionStatus, TurnKind};
+use tokio::sync::broadcast;
 
 use super::*;
 use crate::sessions::collab::CollabDispatch;
@@ -8,13 +9,7 @@ use crate::sessions::turn::{LaunchMode, TurnSpec, launch_turn_as};
 
 async fn block(h: &CollabHarness, sid: &str) -> TestResult<broadcast::Receiver<EventEnvelope>> {
     let mut rx = h.manager.subscribe();
-    h.manager
-        .send_message(sid, "[BLOCK]", Vec::new(), false)
-        .await?;
-    wait_event(&mut rx, |env| {
-        matches!(&env.event, Event::ApprovalRequested { .. })
-    })
-    .await?;
+    start_blocked(&h.manager, &mut rx, sid, "[BLOCK]").await?;
     Ok(rx)
 }
 
@@ -338,11 +333,7 @@ async fn read_collab_turn_survives_over_8192_non_text_events_without_losing_tail
 async fn restore_parent_skips_zero_turn_orphan_child_and_archive_owned_child_handles_terminal()
 -> TestResult {
     let h = setup().await?;
-    set_delegated(
-        &h.store,
-        BTreeMap::from([(ProviderKind::Mock, vec!["mock-a".into()])]),
-    )
-    .await?;
+    set_delegated(&h, mock_delegation_map(&["mock-a"])).await?;
     let (parent_id, real_child) = create_parent_and_child(&h, "正常子会话").await?;
     let orphan_child =
         create_child(&h, &parent_id, "孤儿子会话", "mock-a", PermissionMode::Auto).await?;

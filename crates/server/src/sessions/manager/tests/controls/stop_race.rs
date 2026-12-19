@@ -1,30 +1,13 @@
 //! `interrupt_session_all` 与最后子项自然完成重叠的确定性竞态回归测试（复用真实内存 SQLite 与现有夹具）。
 
-use std::collections::BTreeMap;
-
-use mesh_protocol::{CollabTurnStatus, Event, ProviderKind, SessionStatus};
+use mesh_protocol::{CollabTurnStatus, Event, SessionStatus};
 use uuid::Uuid;
 
 use super::super::extra::mock_params;
-use super::{TestResult, question_manager, spawn_child, wait_done, wait_ev};
-use crate::sessions::{PendingCollabTurn, SessionError};
-use crate::storage::SqliteStore;
-
-async fn grant_mock_delegation(store: &SqliteStore) -> TestResult {
-    let delegated = BTreeMap::from([(ProviderKind::Mock, vec!["fake-model".to_owned()])]);
-    store
-        .set_meta("delegated_models", &serde_json::to_string(&delegated)?)
-        .await?;
-    Ok(())
-}
-
-fn format_continue_prompt(tag: &str, items: &[PendingCollabTurn]) -> (String, Vec<String>) {
-    let ids: Vec<String> = items.iter().map(|i| i.turn.turn_id.clone()).collect();
-    (
-        format!("{tag}:{} turns={}", items.len(), ids.join(",")),
-        ids,
-    )
-}
+use super::{TestResult, question_hub, spawn_child, wait_done, wait_ev};
+use crate::sessions::SessionError;
+use crate::sessions::test_support::events::batch_prompt;
+use crate::sessions::test_support::mock_delegation_map;
 
 async fn start_dispatched_ask(
     m: &crate::sessions::SessionManager,
@@ -45,16 +28,18 @@ async fn start_dispatched_ask(
 #[tokio::test]
 async fn stop_all_keeps_pause_and_readable_result_when_last_child_finishes_mid_stop() -> TestResult
 {
-    let (m, store, root, work_dir) = question_manager(None).await?;
-    grant_mock_delegation(&store).await?;
+    let hub = question_hub(None).await?;
+    hub.set_delegated(mock_delegation_map(&["fake-model"]))
+        .await?;
+    let (m, store) = (&hub.manager, &hub.store);
     let mut rx = m.subscribe();
-    let cwd = Some(work_dir.to_string_lossy().into_owned());
+    let cwd = hub.cwd();
 
     let parent = m
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
-    let child = spawn_child(&m, &parent.id, "最后子项", cwd).await?;
-    let tid = start_dispatched_ask(&m, &mut rx, &parent.id, &child).await?;
+    let child = spawn_child(m, &parent.id, "最后子项", cwd).await?;
+    let tid = start_dispatched_ask(m, &mut rx, &parent.id, &child).await?;
     assert_eq!(m.get_session(&parent.id).await?.status, SessionStatus::Idle);
     assert_eq!(
         m.get_session(&child).await?.status,
@@ -69,7 +54,7 @@ async fn stop_all_keeps_pause_and_readable_result_when_last_child_finishes_mid_s
     m.respond_question(&child, "q-1", "子项已完成结果").await?;
     wait_done(&mut rx, &child, false).await?;
     let blocked = m
-        .try_collab_continue_batch(&parent.id, |items| format_continue_prompt("merge", items))
+        .try_collab_continue_batch(&parent.id, |items| batch_prompt("merge", items))
         .await?;
     assert!(blocked.is_empty());
 
@@ -78,7 +63,7 @@ async fn stop_all_keeps_pause_and_readable_result_when_last_child_finishes_mid_s
     assert!(store.is_auto_continue_paused(&parent.id).await?);
     assert_eq!(m.get_session(&parent.id).await?.status, SessionStatus::Idle);
     assert!(
-        m.try_collab_continue_batch(&parent.id, |items| format_continue_prompt("late", items))
+        m.try_collab_continue_batch(&parent.id, |items| batch_prompt("late", items))
             .await?
             .is_empty()
     );
@@ -104,36 +89,37 @@ async fn stop_all_keeps_pause_and_readable_result_when_last_child_finishes_mid_s
     wait_done(&mut rx, &parent.id, false).await?;
     assert!(!store.is_auto_continue_paused(&parent.id).await?);
     let consumed = m
-        .try_collab_continue_batch(&parent.id, |items| format_continue_prompt("resumed", items))
+        .try_collab_continue_batch(&parent.id, |items| batch_prompt("resumed", items))
         .await?;
     assert_eq!(consumed.len(), 1);
     assert_eq!(consumed[0].turn_id, tid.to_string());
     wait_done(&mut rx, &parent.id, false).await?;
     assert!(
-        m.try_collab_continue_batch(&parent.id, |items| format_continue_prompt("again", items))
+        m.try_collab_continue_batch(&parent.id, |items| batch_prompt("again", items))
             .await?
             .is_empty()
     );
 
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn stop_all_natural_finish_preserves_later_user_resume_and_stop() -> TestResult {
-    let (m, store, root, work_dir) = question_manager(None).await?;
-    grant_mock_delegation(&store).await?;
+    let hub = question_hub(None).await?;
+    hub.set_delegated(mock_delegation_map(&["fake-model"]))
+        .await?;
+    let (m, store) = (&hub.manager, &hub.store);
     let mut rx = m.subscribe();
-    let cwd = Some(work_dir.to_string_lossy().into_owned());
+    let cwd = hub.cwd();
 
     let parent = m
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
-    let child = spawn_child(&m, &parent.id, "子项", cwd).await?;
+    let child = spawn_child(m, &parent.id, "子项", cwd).await?;
 
     // 场景 A：阶段一置暂停后，用户发消息恢复且最后子项自然完成 -> 阶段二不覆盖恢复。
-    start_dispatched_ask(&m, &mut rx, &parent.id, &child).await?;
+    start_dispatched_ask(m, &mut rx, &parent.id, &child).await?;
     let prepared = m.prepare_interrupt_all(&parent.id).await?;
     m.send_message(&parent.id, "user-resume", Vec::new(), false)
         .await?;
@@ -146,7 +132,7 @@ async fn stop_all_natural_finish_preserves_later_user_resume_and_stop() -> TestR
     assert!(!store.is_auto_continue_paused(&parent.id).await?);
 
     // 场景 B：阶段一置暂停后，用户先恢复再发起单会话停止，最后子项自然完成 -> 阶段二不覆盖后来的停止。
-    start_dispatched_ask(&m, &mut rx, &parent.id, &child).await?;
+    start_dispatched_ask(m, &mut rx, &parent.id, &child).await?;
     let prepared = m.prepare_interrupt_all(&parent.id).await?;
     m.send_message(&parent.id, "ask", Vec::new(), false).await?;
     wait_ev(&mut rx, &parent.id, |e| {
@@ -163,11 +149,9 @@ async fn stop_all_natural_finish_preserves_later_user_resume_and_stop() -> TestR
     m.finish_interrupt_all(prepared).await?;
     assert!(store.is_auto_continue_paused(&parent.id).await?);
     assert!(
-        m.try_collab_continue_batch(&parent.id, |items| {
-            format_continue_prompt("blocked", items)
-        })
-        .await?
-        .is_empty()
+        m.try_collab_continue_batch(&parent.id, |items| { batch_prompt("blocked", items) })
+            .await?
+            .is_empty()
     );
 
     // 场景 C：阶段一置暂停后，用户通过提升排队消息恢复且最后子项自然完成 -> 阶段二不覆盖恢复。
@@ -185,7 +169,7 @@ async fn stop_all_natural_finish_preserves_later_user_resume_and_stop() -> TestR
     wait_done(&mut rx, &parent.id, true).await?;
     store.set_auto_continue_paused(&parent.id, false).await?;
 
-    start_dispatched_ask(&m, &mut rx, &parent.id, &child).await?;
+    start_dispatched_ask(m, &mut rx, &parent.id, &child).await?;
     let prepared = m.prepare_interrupt_all(&parent.id).await?;
     m.promote_queued_message(&parent.id, &qid).await?;
     wait_done(&mut rx, &parent.id, false).await?;
@@ -197,21 +181,22 @@ async fn stop_all_natural_finish_preserves_later_user_resume_and_stop() -> TestR
     assert!(!store.is_auto_continue_paused(&parent.id).await?);
 
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn stop_all_idle_with_unhandled_result_and_parent_interrupt_failure() -> TestResult {
-    let (m, store, root, work_dir) = question_manager(None).await?;
-    grant_mock_delegation(&store).await?;
+    let hub = question_hub(None).await?;
+    hub.set_delegated(mock_delegation_map(&["fake-model"]))
+        .await?;
+    let (m, store) = (&hub.manager, &hub.store);
     let mut rx = m.subscribe();
-    let cwd = Some(work_dir.to_string_lossy().into_owned());
+    let cwd = hub.cwd();
 
     let parent = m
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
-    let child = spawn_child(&m, &parent.id, "空闲子项", cwd.clone()).await?;
+    let child = spawn_child(m, &parent.id, "空闲子项", cwd.clone()).await?;
     let other = m.create_session(mock_params(cwd, None, None)).await?;
 
     // 制造一条已完成未处理的协作结果，并让无关独立会话保持忙碌。
@@ -268,6 +253,5 @@ async fn stop_all_idle_with_unhandled_result_and_parent_interrupt_failure() -> T
     parent_live.inner.lock().await.driver = saved_driver;
 
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }

@@ -141,7 +141,6 @@ async fn errored_top_level_session_marks_unread_and_clears_on_read_while_interru
     }
 
     h.manager.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&h.data_dir).await;
     Ok(())
 }
 
@@ -201,7 +200,6 @@ async fn send_message_atomically_clears_paused_flag_and_preserves_event_order() 
     assert!(pos_updated < pos_user && pos_user < pos_started);
 
     h.manager.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&h.data_dir).await;
     Ok(())
 }
 
@@ -239,7 +237,6 @@ async fn stale_running_and_unread_snapshots_cannot_overwrite_or_broadcast_after_
     ));
     assert_eq!(h.store.latest_seq().await?, last_seq);
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }
 
@@ -247,7 +244,7 @@ async fn stale_running_and_unread_snapshots_cannot_overwrite_or_broadcast_after_
 async fn failed_turn_reserve_does_not_clobber_concurrent_mark_session_read()
 -> Result<(), Box<dyn std::error::Error>> {
     let h = harness().await?;
-    let m = Arc::new(h.manager);
+    let m = Arc::clone(&h.manager);
     let session = m.create_session(mock_params(None, None, None)).await?;
     let live = m.live_for(&session.id).await?;
     // 预置未读状态并落盘，模拟一轮结束后等待用户阅读。
@@ -303,6 +300,5 @@ async fn failed_turn_reserve_does_not_clobber_concurrent_mark_session_read()
     assert_eq!(db.status, SessionStatus::Idle);
 
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }

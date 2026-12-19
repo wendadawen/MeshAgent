@@ -126,42 +126,23 @@ pub(super) async fn on_question(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sessions::{CreateSessionParams, SessionManager};
-    use crate::storage::SqliteStore;
+    use crate::sessions::test_support::{TestHub, TestResult};
     use mesh_protocol::ProviderKind;
-    use mesh_providers::{MockDriver, ProviderRegistry};
     use std::sync::Arc;
 
-    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-    async fn harness() -> TestResult<(SessionManager, Arc<LiveSession>)> {
-        let mut providers = ProviderRegistry::new();
-        providers.register(Arc::new(MockDriver::new()));
-        let manager = SessionManager::new(
-            Arc::new(SqliteStore::open_in_memory().await?),
-            Arc::new(providers),
-            Default::default(),
-        );
-        let s = manager
-            .create_session(CreateSessionParams {
-                provider: ProviderKind::Mock,
-                model: None,
-                effort: None,
-                fast: false,
-                thinking: false,
-                context_tier: None,
-                cwd: None,
-                title: None,
-                permission: None,
-            })
+    async fn harness() -> TestResult<(TestHub, Arc<LiveSession>)> {
+        let hub = TestHub::with_mock("pump").await?;
+        let s = hub
+            .create_session(ProviderKind::Mock, None, None, None)
             .await?;
-        let live = manager.live_for(&s.id).await?;
-        Ok((manager, live))
+        let live = hub.manager.live_for(&s.id).await?;
+        Ok((hub, live))
     }
 
     #[tokio::test]
     async fn repeated_requests_are_idempotent_and_auto_approval_requires_a_driver() -> TestResult {
-        let (manager, live) = harness().await?;
-        let engine = &manager.engine;
+        let (hub, live) = harness().await?;
+        let engine = &hub.manager.engine;
         live.inner.lock().await.begin_test_turn("t");
         for summary in ["原始", "新参数", "新参数"] {
             on_approval(
@@ -203,7 +184,8 @@ mod tests {
         use crate::sessions::{pump::run_pump, queue_state::QueueGate};
         use mesh_protocol::QueuedMessage;
         use mesh_providers::DriverEvent;
-        let (manager, live) = harness().await?;
+        let (hub, live) = harness().await?;
+        let manager = &hub.manager;
         let generation = {
             let mut state = live.inner.lock().await;
             state.begin_test_turn("t");

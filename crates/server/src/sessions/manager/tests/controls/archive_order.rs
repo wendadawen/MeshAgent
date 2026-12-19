@@ -49,9 +49,9 @@ async fn wait_archived_state(
 async fn concurrent_archive_and_restore_serialize_without_interleaving_or_global_block()
 -> TestResult {
     let h = harness().await?;
-    let m = Arc::new(h.manager);
+    let m = Arc::clone(&h.manager);
     let mut rx = m.subscribe();
-    let cwd = Some(h.dir.to_string_lossy().into_owned());
+    let cwd = h.cwd();
 
     let parent = m
         .create_session(mock_params(cwd.clone(), None, None))
@@ -144,7 +144,6 @@ async fn concurrent_archive_and_restore_serialize_without_interleaving_or_global
     assert!(m.archive_locks.lock().await.is_empty());
 
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }
 
@@ -153,7 +152,7 @@ async fn cascade_child_failure_continues_cleanup_returns_error_and_recovers_on_r
 {
     let h = harness().await?;
     let (m, mut rx) = (&h.manager, h.manager.subscribe());
-    let cwd = Some(h.dir.to_string_lossy().into_owned());
+    let cwd = h.cwd();
 
     let parent = m
         .create_session(mock_params(cwd.clone(), None, None))
@@ -287,7 +286,6 @@ async fn cascade_child_failure_continues_cleanup_returns_error_and_recovers_on_r
     );
 
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }
 
@@ -295,7 +293,7 @@ async fn cascade_child_failure_continues_cleanup_returns_error_and_recovers_on_r
 async fn child_creation_is_capped_per_parent_without_affecting_other_parents() -> TestResult {
     let h = harness().await?;
     let m = &h.manager;
-    let cwd = Some(h.dir.to_string_lossy().into_owned());
+    let cwd = h.cwd();
     let parent = m
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
@@ -323,7 +321,6 @@ async fn child_creation_is_capped_per_parent_without_affecting_other_parents() -
     spawn_child(m, &other.id, "他父首子", cwd).await?;
 
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }
 
@@ -331,7 +328,7 @@ async fn child_creation_is_capped_per_parent_without_affecting_other_parents() -
 async fn child_creation_racing_parent_archive_never_leaves_active_orphan() -> TestResult {
     let h = harness().await?;
     let m = &h.manager;
-    let cwd = Some(h.dir.to_string_lossy().into_owned());
+    let cwd = h.cwd();
     let parent = m
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
@@ -362,7 +359,6 @@ async fn child_creation_racing_parent_archive_never_leaves_active_orphan() -> Te
     ));
 
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }
 
@@ -370,7 +366,7 @@ async fn child_creation_racing_parent_archive_never_leaves_active_orphan() -> Te
 async fn archive_owned_child_closes_only_that_child_and_is_idempotent() -> TestResult {
     let h = harness().await?;
     let (m, mut rx) = (&h.manager, h.manager.subscribe());
-    let cwd = Some(h.dir.to_string_lossy().into_owned());
+    let cwd = h.cwd();
     let parent = m
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
@@ -408,6 +404,5 @@ async fn archive_owned_child_closes_only_that_child_and_is_idempotent() -> TestR
     m.archive_owned_child(&parent.id, &child).await?;
 
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }

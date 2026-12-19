@@ -20,6 +20,8 @@ mod turn;
 
 #[cfg(test)]
 mod flow_tests;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 pub use collab::{
     CollabTurnOutput, DELEGATED_MODELS_KEY, PendingCollabQuestion, PendingCollabTurn,

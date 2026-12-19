@@ -1,21 +1,22 @@
 //! `Event::CollabTurnUpdated` 实时增量、顺序一致、状态脱敏、断线补齐与隔离边界测试。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use mesh_protocol::{
     CollabChild, CollabTurn,
     CollabTurnStatus::{self, Done, Error, Running},
-    Event, EventEnvelope, PermissionMode, ProviderKind, TurnKind,
+    Event, EventEnvelope, PermissionMode, TurnKind,
 };
 use tokio::sync::broadcast::Receiver;
 use uuid::Uuid;
 
 use super::{
-    CollabHarness, TestResult, create_child, create_parent_and_child, set_delegated, setup,
-    wait_event, wait_turn_finished,
+    CollabHarness, TestResult, batch_prompt, create_child, create_parent_and_child, set_delegated,
+    setup, wait_event, wait_turn_finished,
 };
 use crate::sessions::SessionError;
 use crate::sessions::collab::CollabTurnOutput;
+use crate::sessions::test_support::mock_delegation_map;
 
 /// 共享主会话、测试夹具与事件订阅，减少多场景重复样板。
 struct LiveCtx {
@@ -27,11 +28,7 @@ struct LiveCtx {
 impl LiveCtx {
     async fn new(child_title: &str) -> TestResult<(Self, String)> {
         let h = setup().await?;
-        set_delegated(
-            &h.store,
-            BTreeMap::from([(ProviderKind::Mock, vec!["mock-a".into()])]),
-        )
-        .await?;
+        set_delegated(&h, mock_delegation_map(&["mock-a"])).await?;
         let (parent, child) = create_parent_and_child(&h, child_title).await?;
         let rx = h.manager.subscribe();
         Ok((Self { h, parent, rx }, child))
@@ -57,13 +54,18 @@ impl LiveCtx {
         let (mut out, mut prev_seq) = (Vec::new(), 0u64);
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
-                let env = self.rx.recv().await?;
-                assert!(env.seq > prev_seq, "广播序号必须严格递增");
-                prev_seq = env.seq;
-                let matched = pred(&env);
-                out.push(env);
-                if matched {
-                    return Ok::<_, Box<dyn std::error::Error>>(out);
+                match self.rx.recv().await {
+                    Ok(env) => {
+                        assert!(env.seq > prev_seq, "广播序号必须严格递增");
+                        prev_seq = env.seq;
+                        let matched = pred(&env);
+                        out.push(env);
+                        if matched {
+                            return Ok::<_, Box<dyn std::error::Error>>(out);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(err) => return Err(err.into()),
                 }
             }
         })
@@ -147,10 +149,7 @@ impl LiveCtx {
         let merged = self
             .h
             .manager
-            .try_collab_continue_batch(&self.parent, |items| {
-                let ids: Vec<String> = items.iter().map(|i| i.turn.turn_id.clone()).collect();
-                (format!("merged-{}:{}", ids.len(), ids.join(",")), ids)
-            })
+            .try_collab_continue_batch(&self.parent, |items| batch_prompt("merged", items))
             .await?;
         assert_eq!(merged.len(), expected);
         let parent = &self.parent;
@@ -169,10 +168,7 @@ impl LiveCtx {
         assert!(
             self.h
                 .manager
-                .try_collab_continue_batch(&self.parent, |items| {
-                    let ids: Vec<String> = items.iter().map(|i| i.turn.turn_id.clone()).collect();
-                    (format!("no-rewake:{}", ids.join(",")), ids)
-                })
+                .try_collab_continue_batch(&self.parent, |items| batch_prompt("no-rewake", items))
                 .await?
                 .is_empty()
         );

@@ -4,57 +4,19 @@ mod archive_order;
 mod boundary;
 mod stop_race;
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-
 use mesh_protocol::TurnKind;
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use super::extra::mock_params;
 use super::*;
+use crate::sessions::test_support::events::{
+    start_blocked as block_session, wait_session_event as wait_ev, wait_turn_done as wait_done,
+};
+use crate::sessions::test_support::fake_driver::Gate;
 use crate::sessions::{CreateChildParams, SessionError};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-type InterruptGate = (Arc<Notify>, Arc<Notify>);
-
-async fn wait_ev(
-    rx: &mut broadcast::Receiver<EventEnvelope>,
-    sid: &str,
-    mut pred: impl FnMut(&Event) -> bool,
-) -> Result<EventEnvelope, String> {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            match rx.recv().await {
-                Ok(env) if env.session_id.as_deref() == Some(sid) && pred(&env.event) => {
-                    return Ok(env);
-                }
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(err) => return Err(err.to_string()),
-            }
-        }
-    })
-    .await
-    .map_err(|_| format!("等待会话 {sid} 事件超时"))?
-}
-
-async fn wait_done(
-    rx: &mut broadcast::Receiver<EventEnvelope>,
-    sid: &str,
-    interrupted: bool,
-) -> Result<EventEnvelope, String> {
-    wait_ev(rx, sid, |e| {
-        matches!(
-            e,
-            Event::TurnFinished {
-                ok,
-                interrupted: got,
-                ..
-            } if *got == interrupted && (interrupted || *ok)
-        )
-    })
-    .await
-}
 
 async fn spawn_child(
     m: &SessionManager,
@@ -84,8 +46,7 @@ async fn start_blocked(
     rx: &mut broadcast::Receiver<EventEnvelope>,
     sid: &str,
 ) -> TestResult {
-    m.send_message(sid, "block", Vec::new(), false).await?;
-    wait_ev(rx, sid, |e| matches!(e, Event::ApprovalRequested { .. })).await?;
+    block_session(m, rx, sid, "block").await?;
     Ok(())
 }
 
@@ -97,11 +58,8 @@ async fn dispatch_collab_round(
     wait_finish: bool,
 ) -> TestResult {
     let (parent_id, child_id) = pair;
-    m.set_delegated_models(BTreeMap::from([(
-        ProviderKind::Mock,
-        vec!["fake-model".into()],
-    )]))
-    .await;
+    m.set_delegated_models(mock_delegation_map(&["fake-model"]))
+        .await;
     let tid = Uuid::new_v4();
     m.dispatch_collab_turn(parent_id, child_id, tid, text)
         .await?;
@@ -117,30 +75,23 @@ async fn dispatch_collab_round(
     Ok(())
 }
 
-async fn question_manager(
-    gate: Option<InterruptGate>,
-) -> TestResult<(Arc<SessionManager>, Arc<SqliteStore>, PathBuf, PathBuf)> {
-    let root = std::env::temp_dir().join(format!("mesh-ctrl-{}", Uuid::new_v4()));
-    let (data_dir, work_dir) = (root.join("data"), root.join("work"));
-    tokio::fs::create_dir_all(&data_dir).await?;
-    tokio::fs::create_dir_all(&work_dir).await?;
-    let store = Arc::new(SqliteStore::open_in_memory().await?);
-    let mut reg = ProviderRegistry::new();
-    reg.register(Arc::new(FakeDriver {
+async fn question_hub(gate: Option<Gate>) -> TestResult<TestHub> {
+    let driver = Arc::new(FakeDriver::from_config(FakeDriverConfig {
         interrupt_gate: gate,
-        ..FakeDriver::new(ProviderKind::Mock)
+        ..FakeDriverConfig::new(ProviderKind::Mock)
     }));
-    let m = Arc::new(SessionManager::new(store.clone(), Arc::new(reg), data_dir));
-    m.set_extra_mcp_provider(Arc::new(|_, _, _| Vec::new()))
+    let hub = TestHub::with_drivers("ctrl", vec![driver]).await?;
+    hub.manager
+        .set_extra_mcp_provider(Arc::new(|_, _, _| Vec::new()))
         .await;
-    Ok((m, store, root, work_dir))
+    Ok(hub)
 }
 
 #[tokio::test]
 async fn interrupt_pauses_parent_only_and_user_resume_clears_pause() -> TestResult {
     let h = harness().await?;
     let (m, mut rx) = (&h.manager, h.manager.subscribe());
-    let cwd = Some(h.dir.to_string_lossy().into_owned());
+    let cwd = h.cwd();
 
     let parent = m
         .create_session(mock_params(cwd.clone(), None, None))
@@ -205,23 +156,25 @@ async fn interrupt_pauses_parent_only_and_user_resume_clears_pause() -> TestResu
     assert!(!h.store.is_auto_continue_paused(&child).await?);
 
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn interrupt_session_all_pauses_before_children_and_preserves_concurrent_resume() -> TestResult
 {
-    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let (m, store, root, work_dir) =
-        question_manager(Some((Arc::clone(&entered), Arc::clone(&release)))).await?;
+    let (entered, release) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let hub = question_hub(Some((Arc::clone(&entered), Arc::clone(&release)))).await?;
+    let (m, store) = (&hub.manager, &hub.store);
     let mut rx = m.subscribe();
-    let cwd = Some(work_dir.to_string_lossy().into_owned());
+    let cwd = hub.cwd();
 
     let parent = m
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
-    let child = spawn_child(&m, &parent.id, "子1", cwd.clone()).await?;
+    let child = spawn_child(m, &parent.id, "子1", cwd.clone()).await?;
     let independent = m.create_session(mock_params(cwd, None, None)).await?;
 
     // 无忙任务时返回 Idle 且正确回滚暂停；原已暂停时保持暂停不回滚。
@@ -246,7 +199,7 @@ async fn interrupt_session_all_pauses_before_children_and_preserves_concurrent_r
         })
         .await?;
     }
-    let m_bg = Arc::clone(&m);
+    let m_bg = Arc::clone(m);
     let pid = parent.id.clone();
     let stop_task = tokio::spawn(async move { m_bg.interrupt_session_all(&pid).await });
 
@@ -269,7 +222,6 @@ async fn interrupt_session_all_pauses_before_children_and_preserves_concurrent_r
     );
 
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
 
@@ -277,12 +229,12 @@ async fn interrupt_session_all_pauses_before_children_and_preserves_concurrent_r
 async fn archive_and_restore_cascade_attached_children_and_guard_ownership() -> TestResult {
     let h = harness().await?;
     let (m, mut rx) = (&h.manager, h.manager.subscribe());
-    let child_dir = h.dir.join("child-work");
+    let child_dir = h.work_dir.join("child-work");
     tokio::fs::create_dir_all(&child_dir).await?;
     let marker = child_dir.join("keep.txt");
     tokio::fs::write(&marker, "未合并成果").await?;
 
-    let cwd = Some(h.dir.to_string_lossy().into_owned());
+    let cwd = h.cwd();
     let parent = m
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
@@ -331,6 +283,5 @@ async fn archive_and_restore_cascade_attached_children_and_guard_ownership() -> 
     assert_eq!(tokio::fs::read_to_string(&marker).await?, "未合并成果");
 
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }

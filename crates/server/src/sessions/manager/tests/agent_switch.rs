@@ -16,7 +16,7 @@ fn switch(id: &str, provider: ProviderKind) -> SwitchAgentParams {
 
 #[tokio::test]
 async fn restores_model_and_native_thread_directly_across_restart() -> Result<(), String> {
-    let h = harness().await?;
+    let mut h = harness().await?;
     let mut events = h.manager.subscribe();
     let session = h
         .manager
@@ -80,8 +80,7 @@ async fn restores_model_and_native_thread_directly_across_restart() -> Result<()
     );
     assert!(restored.agent_models.contains_key(&ProviderKind::Claude));
 
-    h.manager.shutdown_all().await;
-    let manager = SessionManager::new(h.store.clone(), h.providers.clone(), h.data_dir.clone());
+    let manager = h.restart_manager().await;
     let mut events = manager.subscribe();
     manager
         .send_message(id, "NEXT-A", Vec::new(), false)
@@ -122,13 +121,12 @@ async fn restores_model_and_native_thread_directly_across_restart() -> Result<()
         .map_err(|err| err.to_string())?;
     assert_eq!(back_mock.external_id.as_deref(), Some("ext-1"));
     manager.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&h.data_dir).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn lost_native_thread_resets_cleanly_without_handoff_injection() -> Result<(), String> {
-    let h = harness().await?;
+    let mut h = harness().await?;
     let mut events = h.manager.subscribe();
     let session = h
         .manager
@@ -157,7 +155,7 @@ async fn lost_native_thread_resets_cleanly_without_handoff_injection() -> Result
         .save_session(&missing)
         .await
         .map_err(|err| err.to_string())?;
-    let manager = SessionManager::new(h.store.clone(), h.providers.clone(), h.data_dir.clone());
+    let manager = h.restart_manager().await;
     let mut events = manager.subscribe();
     manager
         .send_message(id, "换回后继续", Vec::new(), false)
@@ -171,35 +169,27 @@ async fn lost_native_thread_resets_cleanly_without_handoff_injection() -> Result
     assert_eq!(log.last().map(String::as_str), Some("换回后继续"));
     drop(log);
     manager.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&h.data_dir).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn switch_detaches_slow_driver_async_and_sends_direct_followup() -> Result<(), String> {
-    let root = std::env::temp_dir().join(format!("mesh-sw-fast-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir_all(&root)
-        .await
-        .map_err(|e| e.to_string())?;
-    let store = Arc::new(
-        SqliteStore::open_in_memory()
-            .await
-            .map_err(|e| e.to_string())?,
-    );
     let stop_called = Arc::new(tokio::sync::Notify::new());
     let stop_release = Arc::new(tokio::sync::Notify::new());
     let log = Arc::new(Mutex::new(Vec::new()));
-    let mut reg = ProviderRegistry::new();
-    reg.register(Arc::new(FakeDriver {
-        log: Arc::clone(&log),
-        stop_gate: Some((Arc::clone(&stop_called), Arc::clone(&stop_release))),
-        ..FakeDriver::new(ProviderKind::Mock)
-    }));
-    reg.register(Arc::new(FakeDriver {
-        log: Arc::clone(&log),
-        ..FakeDriver::new(ProviderKind::Claude)
-    }));
-    let manager = SessionManager::new(store, Arc::new(reg), root.clone());
+    let drivers: Vec<Arc<dyn SessionDriver>> = vec![
+        Arc::new(FakeDriver::from_config(FakeDriverConfig {
+            log: Arc::clone(&log),
+            stop_gate: Some((Arc::clone(&stop_called), Arc::clone(&stop_release))),
+            ..FakeDriverConfig::new(ProviderKind::Mock)
+        })),
+        Arc::new(FakeDriver::from_config(FakeDriverConfig {
+            log: Arc::clone(&log),
+            ..FakeDriverConfig::new(ProviderKind::Claude)
+        })),
+    ];
+    let hub = TestHub::with_drivers("sw-fast", drivers).await?;
+    let manager = &hub.manager;
     let mut events = manager.subscribe();
 
     let session = manager
@@ -226,7 +216,7 @@ async fn switch_detaches_slow_driver_async_and_sends_direct_followup() -> Result
     .map_err(|e| e.to_string())?;
     assert_eq!(switched.provider, ProviderKind::Claude);
     assert!(
-        !root
+        !hub.data_dir
             .join("sessions")
             .join(id)
             .join("handoff-raw.md")
@@ -255,6 +245,5 @@ async fn switch_detaches_slow_driver_async_and_sends_direct_followup() -> Result
     drop(prompts);
 
     manager.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }

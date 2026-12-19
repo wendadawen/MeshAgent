@@ -1,15 +1,16 @@
 //! 子会话异步提问（`deferred: true`，Codex / ACP）父代答与人工接手边界回归。
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use mesh_protocol::{CollabTurnStatus, Event, ProviderKind};
+use mesh_protocol::{CollabTurnStatus, Event};
 use uuid::Uuid;
 
 use super::{
-    TestResult, create_parent_and_child, set_delegated, setup, wait_event, wait_turn_finished,
+    TestResult, batch_prompt, create_parent_and_child, set_delegated, setup, wait_event,
+    wait_turn_finished,
 };
+use crate::sessions::test_support::mock_delegation_map;
 
 #[tokio::test]
 async fn parent_answering_deferred_question_starts_tracked_collab_turn() -> TestResult {
@@ -17,11 +18,7 @@ async fn parent_answering_deferred_question_starts_tracked_collab_turn() -> Test
     h.manager
         .set_extra_mcp_provider(Arc::new(|_, _, _| Vec::new()))
         .await;
-    set_delegated(
-        &h.store,
-        BTreeMap::from([(ProviderKind::Mock, vec!["mock-a".into()])]),
-    )
-    .await?;
+    set_delegated(&h, mock_delegation_map(&["mock-a"])).await?;
     let (parent_id, child_id) = create_parent_and_child(&h, "异步提问子").await?;
     let mut rx = h.manager.subscribe();
 
@@ -225,11 +222,7 @@ async fn human_reply_keeps_deferred_question_when_launch_fails_and_resolves_on_s
     h.manager
         .set_extra_mcp_provider(Arc::new(|_, _, _| Vec::new()))
         .await;
-    set_delegated(
-        &h.store,
-        BTreeMap::from([(ProviderKind::Mock, vec!["mock-a".into()])]),
-    )
-    .await?;
+    set_delegated(&h, mock_delegation_map(&["mock-a"])).await?;
     let (parent_id, child_id) = create_parent_and_child(&h, "提问保留子").await?;
     let mut rx = h.manager.subscribe();
     h.manager
@@ -285,11 +278,7 @@ async fn collab_continue_only_checks_configured_authorization_without_probing_mo
     h.manager
         .set_extra_mcp_provider(Arc::new(|_, _, _| Vec::new()))
         .await;
-    set_delegated(
-        &h.store,
-        BTreeMap::from([(ProviderKind::Mock, vec!["mock-a".into()])]),
-    )
-    .await?;
+    set_delegated(&h, mock_delegation_map(&["mock-a"])).await?;
     let (parent_id, child_id) = create_parent_and_child(&h, "静态授权子").await?;
     let mut rx = h.manager.subscribe();
     let turn_id = Uuid::new_v4();
@@ -299,7 +288,7 @@ async fn collab_continue_only_checks_configured_authorization_without_probing_mo
     wait_turn_finished(&mut rx, &child_id, Some(&turn_id.to_string())).await?;
 
     // 授权清单仅含厂商当前并未列出的模型：静态判断仍视为“已配置授权”，续跑不做 CLI 探测。
-    let ghost = BTreeMap::from([(ProviderKind::Mock, vec!["ghost-model".to_owned()])]);
+    let ghost = mock_delegation_map(&["ghost-model"]);
     h.manager.set_delegated_models(ghost).await;
     assert!(h.manager.has_configured_delegated_models().await?);
     // 厂商可用但未列出该模型：交集为空，且不属于“探测失败”。
@@ -307,10 +296,7 @@ async fn collab_continue_only_checks_configured_authorization_without_probing_mo
     assert!(probed.is_empty() && !probe_failed);
     let consumed = h
         .manager
-        .try_collab_continue_batch(&parent_id, |items| {
-            let ids: Vec<String> = items.iter().map(|i| i.turn.turn_id.clone()).collect();
-            (format!("wake:{}", ids.join(",")), ids)
-        })
+        .try_collab_continue_batch(&parent_id, |items| batch_prompt("wake", items))
         .await?;
     assert_eq!(consumed.len(), 1);
     wait_turn_finished(&mut rx, &parent_id, None).await?;

@@ -6,300 +6,128 @@ mod live;
 mod settle;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
-use async_trait::async_trait;
-use mesh_protocol::{
-    ApprovalDecision, CollabTurnStatus, Event, EventEnvelope, ModelInfo, PermissionMode,
-    ProviderInfo, ProviderKind,
-};
-use mesh_providers::{
-    DriverEvent, DriverSession, ProviderError, ProviderRegistry, SessionDriver, SessionLaunchSpec,
-    TurnInput,
-};
-use tokio::sync::{Mutex, broadcast, mpsc};
+use mesh_protocol::{CollabTurnStatus, Event, PermissionMode, ProviderKind, QuestionItem};
+use mesh_providers::{DriverEvent, ProviderError, SessionDriver};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::sessions::orchestration::CreateChildParams;
-use crate::sessions::{CreateSessionParams, SessionManager};
-use crate::storage::SqliteStore;
+pub(super) use crate::sessions::test_support::TestResult;
+pub(super) use crate::sessions::test_support::events::{
+    batch_prompt, start_blocked, wait_event, wait_turn_finished,
+};
+use crate::sessions::test_support::fake_driver::{
+    FakeDriver, FakeDriverConfig, TurnContext, TurnHook,
+};
+use crate::sessions::test_support::{TestHub, mock_delegation_map};
 
-pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-struct ScriptDriver {
-    kind: ProviderKind,
-    available: bool,
-    models: Vec<String>,
-    fail_open: Arc<AtomicBool>,
-    fail_send: Arc<AtomicBool>,
-    sent: Arc<Mutex<Vec<String>>>,
-}
-
-struct ScriptSession {
-    tx: mpsc::UnboundedSender<DriverEvent>,
-    fail_send: Arc<AtomicBool>,
-    sent: Arc<Mutex<Vec<String>>>,
-    closed_tx: Mutex<Option<mpsc::UnboundedSender<DriverEvent>>>,
-}
-
-#[async_trait]
-impl DriverSession for ScriptSession {
-    async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError> {
-        self.sent.lock().await.push(input.text.clone());
-        if self.fail_send.load(Ordering::SeqCst) || input.text.contains("[LAUNCH_ERR]") {
-            return Err(ProviderError::Process("模拟启动失败".into()));
-        }
-        if input.text == "[BLOCK]" {
-            let _ = self.tx.send(DriverEvent::ApprovalRequested {
-                approval_id: "ap-1".into(),
-                tool_name: "shell".into(),
-                summary: "等待审批".into(),
-                detail: None,
-            });
-            return Ok(());
-        }
-        if input.text == "[DEFERRED_Q]" {
-            let _ = self.tx.send(DriverEvent::QuestionRequested {
-                question_id: "q-def".into(),
-                items: vec![mesh_protocol::QuestionItem {
-                    id: "q1".into(),
-                    prompt: "请确认".into(),
-                    options: Vec::new(),
-                    multi_select: false,
-                }],
-                deferred: true,
-            });
-            let _ = self.tx.send(DriverEvent::TurnFinished {
-                ok: true,
-                interrupted: false,
-                error: None,
-                usage: None,
-            });
-            return Ok(());
-        }
-        if input.text == "[CRASH]" {
-            let _ = self.tx.send(DriverEvent::TextDelta {
-                text: "partial-before-crash".into(),
-            });
-            let _ = self.closed_tx.lock().await.take();
-            return Ok(());
-        }
-        if input.text == "[HOLD]" {
-            let _ = self.tx.send(DriverEvent::TextDelta {
-                text: "before-detach-output".into(),
-            });
-            return Ok(());
-        }
-        if let Some(rest) = input.text.strip_prefix("[LONG:") {
-            let chunk = rest.trim_end_matches(']');
-            for i in 0..10 {
-                let _ = self.tx.send(DriverEvent::TextDelta {
-                    text: format!("{chunk}-{i:02}|"),
-                });
-            }
-            let _ = self.tx.send(DriverEvent::TurnFinished {
-                ok: true,
-                interrupted: false,
-                error: None,
-                usage: None,
-            });
-            return Ok(());
-        }
-        if input.text.contains("[FAIL]") {
-            let _ = self.tx.send(DriverEvent::TurnFinished {
-                ok: false,
-                interrupted: false,
-                error: Some(mesh_protocol::ErrorPayload::new(
-                    mesh_protocol::ErrorCode::TurnFailed,
-                    "子任务执行失败",
-                )),
-                usage: None,
-            });
-            return Ok(());
-        }
-        let _ = self.tx.send(DriverEvent::TextDelta {
-            text: format!("out:{}", input.text),
+fn collab_turn_hook(ctx: &TurnContext<'_>) -> Result<bool, ProviderError> {
+    if ctx.text.contains("[LAUNCH_ERR]") {
+        return Err(ProviderError::Process("模拟启动失败".into()));
+    }
+    if ctx.text == "[BLOCK]" {
+        ctx.emit(DriverEvent::ApprovalRequested {
+            approval_id: "ap-1".into(),
+            tool_name: "shell".into(),
+            summary: "等待审批".into(),
+            detail: None,
         });
-        let _ = self.tx.send(DriverEvent::TurnFinished {
-            ok: true,
-            interrupted: false,
-            error: None,
-            usage: None,
+        return Ok(true);
+    }
+    if ctx.text == "[DEFERRED_Q]" {
+        ctx.emit(DriverEvent::QuestionRequested {
+            question_id: "q-def".into(),
+            items: vec![QuestionItem {
+                id: "q1".into(),
+                prompt: "请确认".into(),
+                options: Vec::new(),
+                multi_select: false,
+            }],
+            deferred: true,
         });
-        Ok(())
+        ctx.finish(true);
+        return Ok(true);
     }
-
-    async fn respond_approval(&self, _: &str, _: ApprovalDecision) -> Result<(), ProviderError> {
-        let _ = self.tx.send(DriverEvent::TurnFinished {
-            ok: true,
-            interrupted: false,
-            error: None,
-            usage: None,
+    if ctx.text == "[CRASH]" {
+        ctx.emit(DriverEvent::TextDelta {
+            text: "partial-before-crash".into(),
         });
-        Ok(())
+        ctx.close();
+        return Ok(true);
     }
-
-    async fn interrupt(&self) -> Result<(), ProviderError> {
-        let _ = self.tx.send(DriverEvent::TurnFinished {
-            ok: false,
-            interrupted: true,
-            error: None,
-            usage: None,
+    if ctx.text == "[HOLD]" {
+        ctx.emit(DriverEvent::TextDelta {
+            text: "before-detach-output".into(),
         });
-        Ok(())
+        return Ok(true);
     }
-
-    async fn set_model(
-        &self,
-        _: &str,
-        _: Option<&str>,
-        _: bool,
-        _: bool,
-        _: Option<&str>,
-    ) -> Result<(), ProviderError> {
-        Ok(())
-    }
-
-    async fn set_permission(&self, _: PermissionMode) -> Result<(), ProviderError> {
-        Ok(())
-    }
-
-    async fn compact(&self) -> Result<(), ProviderError> {
-        Ok(())
-    }
-
-    async fn stop(&self) -> Result<(), ProviderError> {
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl SessionDriver for ScriptDriver {
-    fn kind(&self) -> ProviderKind {
-        self.kind
-    }
-
-    async fn probe(&self) -> ProviderInfo {
-        ProviderInfo {
-            kind: self.kind,
-            label: "Script".into(),
-            protocol: "Mock".into(),
-            available: self.available,
-            version: Some("1".into()),
-            models: self
-                .models
-                .iter()
-                .map(|id| ModelInfo {
-                    id: id.clone(),
-                    label: id.clone(),
-                    efforts: Vec::new(),
-                    default_effort: None,
-                    supports_fast: false,
-                    supports_thinking: false,
-                    default_thinking: false,
-                    supports_image: false,
-                    context_tiers: Vec::new(),
-                    default_context_tier: None,
-                })
-                .collect(),
-            default_model: self.models.first().cloned(),
-            native_steer: false,
-            native_compact: false,
-            auto_compact: mesh_providers::auto_compact::auto_compact_spec(self.kind),
-            stale: None,
-            checked_at: None,
+    if let Some(rest) = ctx.text.strip_prefix("[LONG:") {
+        let chunk = rest.trim_end_matches(']');
+        for i in 0..10 {
+            ctx.emit(DriverEvent::TextDelta {
+                text: format!("{chunk}-{i:02}|"),
+            });
         }
+        ctx.finish(true);
+        return Ok(true);
     }
-
-    async fn open(
-        &self,
-        _spec: SessionLaunchSpec,
-    ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
-        if self.fail_open.load(Ordering::SeqCst) {
-            return Err(ProviderError::Process("模拟拉起驱动失败".into()));
-        }
-        let (tx, rx) = mpsc::unbounded_channel();
-        let (drop_tx, mut drop_rx) = mpsc::unbounded_channel::<DriverEvent>();
-        let fwd_tx = tx.clone();
-        let (real_tx, real_rx) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            let mut rx = rx;
-            loop {
-                tokio::select! {
-                    ev = rx.recv() => {
-                        let Some(ev) = ev else { break; };
-                        if real_tx.send(ev).is_err() { break; }
-                    }
-                    d = drop_rx.recv() => {
-                        if d.is_none() { break; }
-                    }
-                }
-            }
-        });
-        Ok((
-            Box::new(ScriptSession {
-                tx: fwd_tx,
-                fail_send: Arc::clone(&self.fail_send),
-                sent: Arc::clone(&self.sent),
-                closed_tx: Mutex::new(Some(drop_tx)),
-            }),
-            real_rx,
-        ))
+    if ctx.text.contains("[FAIL]") {
+        ctx.finish_err("子任务执行失败");
+        return Ok(true);
     }
+    ctx.emit(DriverEvent::TextDelta {
+        text: format!("out:{}", ctx.text),
+    });
+    ctx.finish(true);
+    Ok(true)
 }
 
 pub(super) struct CollabHarness {
-    pub(super) manager: SessionManager,
-    pub(super) store: Arc<SqliteStore>,
-    pub(super) dir: PathBuf,
-    pub(super) work_dir: PathBuf,
+    pub(super) hub: TestHub,
     pub(super) fail_open: Arc<AtomicBool>,
     pub(super) fail_send: Arc<AtomicBool>,
     pub(super) sent: Arc<Mutex<Vec<String>>>,
 }
 
-impl Drop for CollabHarness {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+impl std::ops::Deref for CollabHarness {
+    type Target = TestHub;
+    fn deref(&self) -> &Self::Target {
+        &self.hub
     }
 }
 
 pub(super) async fn setup() -> TestResult<CollabHarness> {
-    let store = Arc::new(SqliteStore::open_in_memory().await?);
     let fail_open = Arc::new(AtomicBool::new(false));
     let fail_send = Arc::new(AtomicBool::new(false));
     let sent = Arc::new(Mutex::new(Vec::new()));
-    let mut providers = ProviderRegistry::new();
-    providers.register(Arc::new(ScriptDriver {
-        kind: ProviderKind::Mock,
-        available: true,
-        models: vec!["mock-a".into(), "mock-b".into()],
-        fail_open: Arc::clone(&fail_open),
-        fail_send: Arc::clone(&fail_send),
-        sent: Arc::clone(&sent),
-    }));
-    providers.register(Arc::new(ScriptDriver {
-        kind: ProviderKind::Codex,
-        available: false,
-        models: vec!["gpt-5".into()],
-        fail_open: Arc::new(AtomicBool::new(false)),
-        fail_send: Arc::new(AtomicBool::new(false)),
-        sent: Arc::new(Mutex::new(Vec::new())),
-    }));
-    let dir = std::env::temp_dir().join(format!("mesh-collab-test-{}", Uuid::new_v4()));
-    let data_dir = dir.join("data");
-    let work_dir = dir.join("work");
-    tokio::fs::create_dir_all(&data_dir).await?;
-    tokio::fs::create_dir_all(&work_dir).await?;
-    let manager = SessionManager::new(store.clone(), Arc::new(providers), data_dir);
+    let hook: TurnHook = Arc::new(collab_turn_hook);
+    let drivers: Vec<Arc<dyn SessionDriver>> = vec![
+        Arc::new(FakeDriver::from_config(FakeDriverConfig {
+            models: vec!["mock-a".into(), "mock-b".into()],
+            default_effort: None,
+            supports_image: false,
+            native_compact: false,
+            fail_open: Arc::clone(&fail_open),
+            fail_send: Arc::clone(&fail_send),
+            log: Arc::clone(&sent),
+            turn_hook: Some(Arc::clone(&hook)),
+            ..FakeDriverConfig::new(ProviderKind::Mock)
+        })),
+        Arc::new(FakeDriver::from_config(FakeDriverConfig {
+            models: vec!["gpt-5".into()],
+            default_effort: None,
+            supports_image: false,
+            available: Arc::new(AtomicBool::new(false)),
+            native_compact: false,
+            turn_hook: Some(hook),
+            ..FakeDriverConfig::new(ProviderKind::Codex)
+        })),
+    ];
+    let hub = TestHub::with_drivers("collab-test", drivers).await?;
     Ok(CollabHarness {
-        manager,
-        store,
-        dir,
-        work_dir,
+        hub,
         fail_open,
         fail_send,
         sent,
@@ -307,12 +135,10 @@ pub(super) async fn setup() -> TestResult<CollabHarness> {
 }
 
 pub(super) async fn set_delegated(
-    store: &SqliteStore,
+    h: &CollabHarness,
     map: BTreeMap<ProviderKind, Vec<String>>,
 ) -> TestResult {
-    store
-        .set_meta("delegated_models", &serde_json::to_string(&map)?)
-        .await?;
+    h.hub.set_delegated(map).await?;
     Ok(())
 }
 
@@ -321,18 +147,12 @@ pub(super) async fn create_parent_and_child(
     title: &str,
 ) -> TestResult<(String, String)> {
     let parent = h
-        .manager
-        .create_session(CreateSessionParams {
-            provider: ProviderKind::Mock,
-            model: Some("mock-a".into()),
-            effort: None,
-            fast: false,
-            thinking: false,
-            context_tier: None,
-            cwd: Some(h.work_dir.to_string_lossy().into_owned()),
-            title: Some("主会话".into()),
-            permission: Some(PermissionMode::Auto),
-        })
+        .create_session(
+            ProviderKind::Mock,
+            Some("mock-a"),
+            Some("主会话"),
+            Some(PermissionMode::Auto),
+        )
         .await?;
     let child = create_child(h, &parent.id, title, "mock-a", PermissionMode::Auto).await?;
     Ok((parent.id, child))
@@ -345,61 +165,17 @@ pub(super) async fn create_child(
     model: &str,
     permission: PermissionMode,
 ) -> TestResult<String> {
-    let child = h
-        .manager
-        .create_child_session(CreateChildParams {
-            id: Uuid::new_v4().to_string(),
-            parent_id: parent_id.to_owned(),
-            title: title.to_owned(),
-            provider: ProviderKind::Mock,
-            model: model.to_owned(),
-            effort: None,
-            fast: false,
-            thinking: false,
-            context_tier: None,
-            cwd: Some(h.work_dir.to_string_lossy().into_owned()),
-            permission,
-        })
-        .await?;
-    Ok(child.id)
-}
-
-pub(super) async fn wait_event(
-    rx: &mut broadcast::Receiver<EventEnvelope>,
-    mut pred: impl FnMut(&EventEnvelope) -> bool,
-) -> TestResult<EventEnvelope> {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let env = rx.recv().await?;
-            if pred(&env) {
-                return Ok::<_, Box<dyn std::error::Error>>(env);
-            }
-        }
-    })
-    .await?
-}
-
-pub(super) async fn wait_turn_finished(
-    rx: &mut broadcast::Receiver<EventEnvelope>,
-    session_id: &str,
-    turn_id: Option<&str>,
-) -> TestResult<EventEnvelope> {
-    wait_event(rx, |env| {
-        env.session_id.as_deref() == Some(session_id)
-            && matches!(&env.event, Event::TurnFinished { turn_id: tid, .. } if turn_id.is_none_or(|want| tid == want))
-    })
-    .await
+    Ok(h.hub
+        .create_child(parent_id, title, model, permission)
+        .await?
+        .id)
 }
 
 #[tokio::test]
 async fn dispatch_records_exact_turns_excludes_direct_chat_and_cleans_launch_failures() -> TestResult
 {
     let h = setup().await?;
-    set_delegated(
-        &h.store,
-        BTreeMap::from([(ProviderKind::Mock, vec!["mock-a".into()])]),
-    )
-    .await?;
+    set_delegated(&h, mock_delegation_map(&["mock-a"])).await?;
     let (parent_id, child_id) = create_parent_and_child(&h, "研发子").await?;
     let mut rx = h.manager.subscribe();
 

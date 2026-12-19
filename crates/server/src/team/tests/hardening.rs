@@ -3,33 +3,31 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use mesh_protocol::{Event, PermissionMode, ProviderKind};
-use serde_json::{Value, json};
+use mesh_protocol::{PermissionMode, ProviderKind};
+use serde_json::json;
 
-use super::question_lifecycle::{err, system_turn_count, wait_awaiting_question};
-use super::{create_parent, make_harness, set_delegated_models, spawn_mock_child, wait_session_ev};
+use super::{
+    count_system_turns, err, make_harness, wait_question_request, wait_turn_done,
+    wait_turn_finished,
+};
 use crate::sessions::{CreateChildParams, CreateSessionParams, PendingCollabQuestion};
 use crate::team::events::{format_question_wake_prompt, recover_after_lag};
 
-fn mock_models() -> BTreeMap<ProviderKind, Vec<String>> {
-    BTreeMap::from([(ProviderKind::Mock, vec!["mock-fast".to_owned()])])
-}
-
 #[tokio::test]
 async fn list_children_returns_only_recent_turns_with_total() -> Result<(), String> {
-    let (store, sessions, coord, work, base) = make_harness(Duration::from_secs(30)).await?;
-    set_delegated_models(&store, &sessions, &coord, mock_models()).await?;
-    let parent = create_parent(&sessions, &work, "主会话", PermissionMode::Auto).await?;
-    let mut rx = sessions.subscribe();
+    let h = make_harness(Duration::from_secs(30)).await?;
+    h.grant_mock_fast().await?;
+    let parent = h.create_parent("主会话", PermissionMode::Auto).await?;
+    let mut rx = h.manager.subscribe();
 
-    let (child, _) = spawn_mock_child(&coord, &parent.id, "多轮子会话", "首轮").await?;
-    let finished = |ev: &Event| matches!(ev, Event::TurnFinished { .. });
-    wait_session_ev(&mut rx, &child, finished).await?;
+    let (child, _) = h.spawn_mock_child(&parent.id, "多轮子会话", "首轮").await?;
+    wait_turn_finished(&mut rx, &child, None).await?;
     for round in 0..22 {
         let args = json!({ "child_id": child, "message": format!("第 {round} 轮") });
         // 上一轮刚结束时子会话可能还在收尾，短暂重试直至可派发。
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while let Err(reason) = coord
+        while let Err(reason) = h
+            .coord
             .call_tool(&parent.id, "mesh_team_send_to_child", &args)
             .await
         {
@@ -38,82 +36,71 @@ async fn list_children_returns_only_recent_turns_with_total() -> Result<(), Stri
             }
             tokio::task::yield_now().await;
         }
-        wait_session_ev(&mut rx, &child, finished).await?;
+        wait_turn_finished(&mut rx, &child, None).await?;
     }
 
-    let listed: Value = serde_json::from_str(
-        &coord
-            .call_tool(&parent.id, "mesh_team_list_children", &json!({}))
-            .await?,
-    )
-    .map_err(err)?;
+    let listed = h
+        .call_json(&parent.id, "mesh_team_list_children", &json!({}))
+        .await?;
     let entry = &listed["children"][0];
     assert_eq!(entry["total_turns"], 23);
     let turns = entry["turns"].as_array().ok_or("缺少 turns")?;
     assert_eq!(turns.len(), 20, "每个子会话只返回最近 20 轮");
     assert_eq!(turns[0]["round"], 4);
     assert_eq!(turns[19]["round"], 23);
-    coord.shutdown();
-    let _ = std::fs::remove_dir_all(base);
     Ok(())
 }
 
 #[tokio::test]
 async fn lag_recovery_rewakes_pending_question_that_was_never_notified() -> Result<(), String> {
-    let (store, sessions, coord, work, base) = make_harness(Duration::from_secs(30)).await?;
-    set_delegated_models(&store, &sessions, &coord, mock_models()).await?;
-    let parent = create_parent(&sessions, &work, "主会话", PermissionMode::Auto).await?;
-    let mut rx = sessions.subscribe();
+    let h = make_harness(Duration::from_secs(30)).await?;
+    h.grant_mock_fast().await?;
+    let parent = h.create_parent("主会话", PermissionMode::Auto).await?;
+    let mut rx = h.manager.subscribe();
 
-    let (child, _) = spawn_mock_child(&coord, &parent.id, "提问子会话", "[ask_question]").await?;
-    wait_awaiting_question(&mut rx, &child).await?;
+    let (child, _) = h
+        .spawn_mock_child(&parent.id, "提问子会话", "[ask_question]")
+        .await?;
+    wait_question_request(&mut rx, &child, Some(true)).await?;
     // 首次事件驱动的唤醒：父会话跑一轮系统回合。
-    let parent_done = |ev: &Event| matches!(ev, Event::TurnFinished { ok: true, .. });
-    wait_session_ev(&mut rx, &parent.id, parent_done).await?;
-    assert_eq!(system_turn_count(&sessions, &parent.id).await?, 1);
+    wait_turn_done(&mut rx, &parent.id, false).await?;
+    assert_eq!(count_system_turns(&h.manager, &parent.id).await?, 1);
 
     // 模拟事件订阅滞后丢失了通知：清空已唤醒记录，再按存储真源补挂。
-    coord.notified_questions.lock().await.clear();
-    recover_after_lag(&coord).await;
-    wait_session_ev(&mut rx, &parent.id, parent_done).await?;
+    h.coord.notified_questions.lock().await.clear();
+    recover_after_lag(&h.coord).await;
+    wait_turn_done(&mut rx, &parent.id, false).await?;
     assert_eq!(
-        system_turn_count(&sessions, &parent.id).await?,
+        count_system_turns(&h.manager, &parent.id).await?,
         2,
         "滞后补挂应对仍待决的提问重新唤醒父会话"
     );
-    coord.shutdown();
-    let _ = std::fs::remove_dir_all(base);
     Ok(())
 }
 
 #[tokio::test]
 async fn refresh_keeps_previous_state_when_probe_gives_no_result() -> Result<(), String> {
-    let (store, sessions, coord, work, base) = make_harness(Duration::from_secs(30)).await?;
-    set_delegated_models(&store, &sessions, &coord, mock_models()).await?;
-    let parent = create_parent(&sessions, &work, "主会话", PermissionMode::Auto).await?;
-    assert!(!coord.mcp_for_session(&parent).is_empty());
+    let h = make_harness(Duration::from_secs(30)).await?;
+    h.grant_mock_fast().await?;
+    let parent = h.create_parent("主会话", PermissionMode::Auto).await?;
+    assert!(!h.coord.mcp_for_session(&parent).is_empty());
 
     // 授权改为一个未注册驱动的厂商：探测得不到结果，属瞬时失败，必须保留 mesh_team。
     let unprobed = BTreeMap::from([(ProviderKind::Codex, vec!["gpt-x".to_owned()])]);
-    store
-        .set_meta(
-            "delegated_models",
-            &serde_json::to_string(&unprobed).map_err(err)?,
-        )
-        .await
-        .map_err(err)?;
-    assert!(coord.refresh_delegation().await, "探测无结果时不得误拆授权");
-    assert!(!coord.mcp_for_session(&parent).is_empty());
+    h.hub.set_delegated(unprobed).await?;
+    assert!(
+        h.coord.refresh_delegation().await,
+        "探测无结果时不得误拆授权"
+    );
+    assert!(!h.coord.mcp_for_session(&parent).is_empty());
 
     // 真正撤销授权仍应关闭。
-    store
+    h.store
         .set_meta("delegated_models", "{}")
         .await
         .map_err(err)?;
-    assert!(!coord.refresh_delegation().await);
-    assert!(coord.mcp_for_session(&parent).is_empty());
-    coord.shutdown();
-    let _ = std::fs::remove_dir_all(base);
+    assert!(!h.coord.refresh_delegation().await);
+    assert!(h.coord.mcp_for_session(&parent).is_empty());
     Ok(())
 }
 
@@ -144,9 +131,9 @@ fn question_wake_prompt_truncates_long_body_and_preserves_tail_instruction() {
 #[tokio::test]
 async fn spawn_child_resolves_relative_cwd_against_parent_and_stores_canonical()
 -> Result<(), String> {
-    let (store, sessions, coord, work, base) = make_harness(Duration::from_secs(30)).await?;
-    set_delegated_models(&store, &sessions, &coord, mock_models()).await?;
-    let sub = work.join("nested").join("pkg");
+    let h = make_harness(Duration::from_secs(30)).await?;
+    h.grant_mock_fast().await?;
+    let sub = h.work_dir.join("nested").join("pkg");
     tokio::fs::create_dir_all(&sub).await.map_err(err)?;
     let expected_canonical = tokio::fs::canonicalize(&sub)
         .await
@@ -154,10 +141,10 @@ async fn spawn_child_resolves_relative_cwd_against_parent_and_stores_canonical()
         .to_string_lossy()
         .into_owned();
 
-    let parent = create_parent(&sessions, &work, "主会话", PermissionMode::Auto).await?;
-    let mut rx = sessions.subscribe();
-    let raw = coord
-        .call_tool(
+    let parent = h.create_parent("主会话", PermissionMode::Auto).await?;
+    let mut rx = h.manager.subscribe();
+    let parsed = h
+        .call_json(
             &parent.id,
             "mesh_team_spawn_child",
             &json!({
@@ -168,14 +155,11 @@ async fn spawn_child_resolves_relative_cwd_against_parent_and_stores_canonical()
             }),
         )
         .await?;
-    let parsed: Value = serde_json::from_str(&raw).map_err(err)?;
     let child_id = parsed["child_id"].as_str().ok_or("缺少 child_id")?;
-    wait_session_ev(&mut rx, child_id, |ev| {
-        matches!(ev, Event::TurnFinished { .. })
-    })
-    .await?;
+    wait_turn_finished(&mut rx, child_id, None).await?;
     assert_eq!(parsed["cwd"].as_str(), Some(expected_canonical.as_str()));
-    let stored = store
+    let stored = h
+        .store
         .get_session(child_id)
         .await
         .map_err(err)?
@@ -184,7 +168,7 @@ async fn spawn_child_resolves_relative_cwd_against_parent_and_stores_canonical()
 
     // 相对路径逃逸到数据目录必须被拒。
     assert!(
-        coord
+        h.coord
             .call_tool(
                 &parent.id,
                 "mesh_team_spawn_child",
@@ -200,7 +184,8 @@ async fn spawn_child_resolves_relative_cwd_against_parent_and_stores_canonical()
     );
 
     // 无项目父会话传入相对路径必须拒绝，避免相对 Hub 进程工作目录解析。
-    let no_proj = sessions
+    let no_proj = h
+        .manager
         .create_session(CreateSessionParams {
             provider: ProviderKind::Mock,
             model: Some("mock-fast".into()),
@@ -215,7 +200,7 @@ async fn spawn_child_resolves_relative_cwd_against_parent_and_stores_canonical()
         .await
         .map_err(err)?;
     assert!(
-        coord
+        h.coord
             .call_tool(
                 &no_proj.id,
                 "mesh_team_spawn_child",
@@ -229,22 +214,21 @@ async fn spawn_child_resolves_relative_cwd_against_parent_and_stores_canonical()
             .await
             .is_err()
     );
-    coord.shutdown();
-    let _ = std::fs::remove_dir_all(base);
     Ok(())
 }
 
 #[tokio::test]
 async fn spawn_child_allows_over_64_completed_and_caps_concurrent_running_at_16()
 -> Result<(), String> {
-    let (store, sessions, coord, work, base) = make_harness(Duration::from_secs(30)).await?;
-    set_delegated_models(&store, &sessions, &coord, mock_models()).await?;
-    let parent = create_parent(&sessions, &work, "主会话", PermissionMode::Auto).await?;
-    let mut rx = sessions.subscribe();
+    let h = make_harness(Duration::from_secs(30)).await?;
+    h.grant_mock_fast().await?;
+    let parent = h.create_parent("主会话", PermissionMode::Auto).await?;
+    let mut rx = h.manager.subscribe();
 
     // 1. 构造 64 个历史已完成子会话（空闲态 + Done 协作轮次），第 65 次 spawn 必须正常放行。
     for idx in 0..64 {
-        let child = sessions
+        let child = h
+            .manager
             .create_child_session(CreateChildParams {
                 id: uuid::Uuid::new_v4().to_string(),
                 parent_id: parent.id.clone(),
@@ -260,7 +244,7 @@ async fn spawn_child_allows_over_64_completed_and_caps_concurrent_running_at_16(
             })
             .await
             .map_err(err)?;
-        store
+        h.store
             .upsert_collab_turn(&mesh_protocol::CollabTurn {
                 turn_id: format!("hist-{idx}"),
                 parent_id: parent.id.clone(),
@@ -278,50 +262,38 @@ async fn spawn_child_allows_over_64_completed_and_caps_concurrent_running_at_16(
             .await
             .map_err(err)?;
     }
-    let (child65, _) = spawn_mock_child(&coord, &parent.id, "第65子", "正常执行").await?;
-    wait_session_ev(&mut rx, &child65, |ev| {
-        matches!(ev, Event::TurnFinished { .. })
-    })
-    .await?;
+    let (child65, _) = h.spawn_mock_child(&parent.id, "第65子", "正常执行").await?;
+    wait_turn_finished(&mut rx, &child65, None).await?;
 
     // 2. 同时拉起 16 个运行中/待提问（非终态）子会话，第 17 个必须被并发上限拦截，停掉 1 个后恢复可派发。
     let mut running_ids = Vec::new();
     for idx in 0..16 {
-        let (cid, _) = spawn_mock_child(
-            &coord,
-            &parent.id,
-            &format!("并发子{idx}"),
-            "[ask_question]",
-        )
-        .await?;
-        wait_awaiting_question(&mut rx, &cid).await?;
+        let (cid, _) = h
+            .spawn_mock_child(&parent.id, &format!("并发子{idx}"), "[ask_question]")
+            .await?;
+        wait_question_request(&mut rx, &cid, Some(true)).await?;
         running_ids.push(cid);
     }
-    let cap_err = spawn_mock_child(&coord, &parent.id, "第17并发子", "应被拒")
+    let cap_err = h
+        .spawn_mock_child(&parent.id, "第17并发子", "应被拒")
         .await
         .err()
         .ok_or("第 17 个并发运行子会话应被拒绝")?;
     assert!(cap_err.contains("上限"), "应提示并发上限: {cap_err}");
 
-    coord
+    h.coord
         .call_tool(
             &parent.id,
             "mesh_team_stop_child",
             &json!({ "child_id": running_ids[0] }),
         )
         .await?;
-    wait_session_ev(&mut rx, &running_ids[0], |ev| {
-        matches!(ev, Event::TurnFinished { .. })
-    })
-    .await?;
-    let (child17, _) = spawn_mock_child(&coord, &parent.id, "释放后第17子", "释放后放行").await?;
-    wait_session_ev(&mut rx, &child17, |ev| {
-        matches!(ev, Event::TurnFinished { .. })
-    })
-    .await?;
+    wait_turn_finished(&mut rx, &running_ids[0], None).await?;
+    let (child17, _) = h
+        .spawn_mock_child(&parent.id, "释放后第17子", "释放后放行")
+        .await?;
+    wait_turn_finished(&mut rx, &child17, None).await?;
 
-    sessions.shutdown_all().await;
-    coord.shutdown();
-    let _ = std::fs::remove_dir_all(base);
+    h.manager.shutdown_all().await;
     Ok(())
 }

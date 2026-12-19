@@ -12,10 +12,9 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 async fn open_session(h: &Harness) -> TestResult<(String, broadcast::Receiver<EventEnvelope>)> {
     let rx = h.manager.subscribe();
-    let cwd = Some(h.dir.to_string_lossy().into_owned());
     let s = h
         .manager
-        .create_session(mock_params(cwd, None, None))
+        .create_session(mock_params(h.cwd(), None, None))
         .await?;
     Ok((s.id, rx))
 }
@@ -28,10 +27,11 @@ async fn start_blocked(
 ) -> TestResult {
     if system {
         assert!(!m.send_system_message(sid, "block".into()).await?);
+        events::wait_session_event(rx, sid, |e| matches!(e, Event::ApprovalRequested { .. }))
+            .await?;
     } else {
-        m.send_message(sid, "block", Vec::new(), false).await?;
+        events::start_blocked(m, rx, sid, "block").await?;
     }
-    wait_event(rx, |e| matches!(e, Event::ApprovalRequested { .. })).await?;
     Ok(())
 }
 
@@ -129,7 +129,6 @@ async fn user_queue_drains_before_system_queue() -> TestResult {
     );
     assert_eq!(kinds, [TurnKind::Chat, TurnKind::System]);
     assert_state(m, &sid, Some(SessionStatus::Idle), &[]).await?;
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }
 
@@ -169,7 +168,6 @@ async fn interrupt_keeps_user_queue_held_while_system_reminders_survive() -> Tes
         ["block", "timer-after-stop", "user-held", "timer-queued"]
     );
     assert_state(m, &sid, Some(SessionStatus::Idle), &[]).await?;
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }
 
@@ -217,7 +215,6 @@ async fn system_wake_during_healthy_turn_under_held_gate_returns_busy_instead_of
         *h.log.lock().await,
         ["block", "block", "wake-w3", "user-held", "timer-queued"]
     );
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }
 
@@ -254,7 +251,6 @@ async fn system_wake_during_empty_queue_interrupting_window_returns_busy() -> Te
     assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::System]);
     assert_eq!(*h.log.lock().await, ["block", "wake-in-window"]);
 
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }
 
@@ -277,7 +273,6 @@ async fn promote_queued_while_busy_interrupts_and_runs_immediately() -> TestResu
     assert_eq!(h.interrupts.load(Ordering::SeqCst), 1);
     assert_eq!(*h.log.lock().await, ["block", "urgent-now", "follow-up"]);
     assert_state(m, &sid, Some(SessionStatus::Idle), &[]).await?;
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }
 
@@ -326,7 +321,6 @@ async fn queue_previews_strip_images_but_cancel_and_launch_keep_originals() -> T
     })
     .await?;
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }
 
@@ -354,7 +348,6 @@ async fn held_queue_survives_driver_reaping_and_resumes_only_on_user_input() -> 
     collect_turns(&mut rx, false, 2).await?;
     assert_eq!(*h.log.lock().await, ["block", "主动继续", "搁置消息"]);
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }
 
@@ -407,6 +400,5 @@ async fn stopping_cold_turn_with_installed_driver_settles_locally_and_holds_syst
     assert!(state.gate == QueueGate::Open && !state.cold_launching() && state.turn_id().is_none());
     drop(state);
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }

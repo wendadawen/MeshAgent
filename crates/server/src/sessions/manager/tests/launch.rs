@@ -3,31 +3,35 @@
 use tokio::sync::Notify;
 
 use super::extra::mock_params;
-use super::fake_driver::Gate;
 use super::*;
 use crate::sessions::queue_state::QueueGate;
+use crate::sessions::test_support::fake_driver::Gate;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-#[tokio::test]
-async fn model_switch_during_cold_launch_retries_instead_of_failing_the_message() -> TestResult {
-    let root = std::env::temp_dir().join(format!("mesh-launch-{}", uuid::Uuid::new_v4()));
-    let (data_dir, work_dir) = (root.join("data"), root.join("work"));
-    tokio::fs::create_dir_all(&data_dir).await?;
-    tokio::fs::create_dir_all(&work_dir).await?;
-    let (entered, release): Gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+async fn gated_open_hub(
+    tag: &str,
+) -> TestResult<(TestHub, Gate, LaunchLog, Arc<Mutex<Vec<String>>>)> {
+    let gate: Gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let (opens, log) = (LaunchLog::default(), Arc::new(Mutex::new(Vec::new())));
-    let mut registry = ProviderRegistry::new();
-    registry.register(Arc::new(FakeDriver {
+    let driver = Arc::new(FakeDriver::from_config(FakeDriverConfig {
         opens: Arc::clone(&opens),
         log: Arc::clone(&log),
-        open_gate: Some((Arc::clone(&entered), Arc::clone(&release))),
-        ..FakeDriver::new(ProviderKind::Mock)
+        open_gate: Some((Arc::clone(&gate.0), Arc::clone(&gate.1))),
+        ..FakeDriverConfig::new(ProviderKind::Mock)
     }));
-    let store = Arc::new(SqliteStore::open_in_memory().await?);
-    let m = SessionManager::new(store, Arc::new(registry), data_dir);
-    let cwd = Some(work_dir.to_string_lossy().into_owned());
-    let sid = m.create_session(mock_params(cwd, None, None)).await?.id;
+    let hub = TestHub::with_drivers(tag, vec![driver]).await?;
+    Ok((hub, gate, opens, log))
+}
+
+#[tokio::test]
+async fn model_switch_during_cold_launch_retries_instead_of_failing_the_message() -> TestResult {
+    let (hub, (entered, release), opens, log) = gated_open_hub("launch").await?;
+    let m = &hub.manager;
+    let sid = m
+        .create_session(mock_params(hub.cwd(), None, None))
+        .await?
+        .id;
     let mut rx = m.subscribe();
 
     m.send_message(&sid, "冷启动消息", Vec::new(), false)
@@ -47,7 +51,6 @@ async fn model_switch_during_cold_launch_retries_instead_of_failing_the_message(
     assert_eq!(*log.lock().await, ["冷启动消息"]);
     assert_eq!(m.get_session(&sid).await?.status, SessionStatus::Idle);
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
 
@@ -55,7 +58,7 @@ async fn model_switch_during_cold_launch_retries_instead_of_failing_the_message(
 async fn queue_launch_failure_holds_queue_marks_error_and_lets_driver_be_reaped() -> TestResult {
     let h = harness().await?;
     let m = &h.manager;
-    let cwd = Some(h.dir.to_string_lossy().into_owned());
+    let cwd = h.cwd();
     let sid = m.create_session(mock_params(cwd, None, None)).await?.id;
     let mut rx = m.subscribe();
     m.send_message(&sid, "block", Vec::new(), false).await?;
@@ -91,7 +94,7 @@ async fn queue_launch_failure_holds_queue_marks_error_and_lets_driver_be_reaped(
 async fn busy_send_clears_pause_before_queueing() -> TestResult {
     let h = harness().await?;
     let m = &h.manager;
-    let cwd = Some(h.dir.to_string_lossy().into_owned());
+    let cwd = h.cwd();
     let sid = m.create_session(mock_params(cwd, None, None)).await?.id;
     let mut rx = m.subscribe();
     m.send_message(&sid, "block", Vec::new(), false).await?;
@@ -105,23 +108,12 @@ async fn busy_send_clears_pause_before_queueing() -> TestResult {
 
 #[tokio::test]
 async fn cold_stop_bumps_driver_gen_and_cancels_inflight_open_without_retry() -> TestResult {
-    let root = std::env::temp_dir().join(format!("mesh-cold-stop-{}", uuid::Uuid::new_v4()));
-    let (data_dir, work_dir) = (root.join("data"), root.join("work"));
-    tokio::fs::create_dir_all(&data_dir).await?;
-    tokio::fs::create_dir_all(&work_dir).await?;
-    let (entered, release): Gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let (opens, log) = (LaunchLog::default(), Arc::new(Mutex::new(Vec::new())));
-    let mut registry = ProviderRegistry::new();
-    registry.register(Arc::new(FakeDriver {
-        opens: Arc::clone(&opens),
-        log: Arc::clone(&log),
-        open_gate: Some((Arc::clone(&entered), Arc::clone(&release))),
-        ..FakeDriver::new(ProviderKind::Mock)
-    }));
-    let store = Arc::new(SqliteStore::open_in_memory().await?);
-    let m = SessionManager::new(store, Arc::new(registry), data_dir);
-    let cwd = Some(work_dir.to_string_lossy().into_owned());
-    let sid = m.create_session(mock_params(cwd, None, None)).await?.id;
+    let (hub, (entered, release), opens, log) = gated_open_hub("cold-stop").await?;
+    let m = &hub.manager;
+    let sid = m
+        .create_session(mock_params(hub.cwd(), None, None))
+        .await?
+        .id;
     let mut rx = m.subscribe();
 
     m.send_message(&sid, "冷启动待打断", Vec::new(), false)
@@ -151,35 +143,18 @@ async fn cold_stop_bumps_driver_gen_and_cancels_inflight_open_without_retry() ->
     assert!(log.lock().await.is_empty());
 
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn launch_obsolete_retries_on_mcp_dirty_cwd_external_id_and_fails_fast_on_shutdown()
 -> TestResult {
-    let root = std::env::temp_dir().join(format!("mesh-obsolete-{}", uuid::Uuid::new_v4()));
-    let (data_dir, work_dir, work_dir2) = (root.join("data"), root.join("w1"), root.join("w2"));
-    tokio::fs::create_dir_all(&data_dir).await?;
-    tokio::fs::create_dir_all(&work_dir).await?;
+    let (hub, (entered, release), opens, log) = gated_open_hub("obsolete").await?;
+    let work_dir2 = hub.root.join("w2");
     tokio::fs::create_dir_all(&work_dir2).await?;
-    let (entered, release): Gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let (opens, log) = (LaunchLog::default(), Arc::new(Mutex::new(Vec::new())));
-    let mut registry = ProviderRegistry::new();
-    registry.register(Arc::new(FakeDriver {
-        opens: Arc::clone(&opens),
-        log: Arc::clone(&log),
-        open_gate: Some((Arc::clone(&entered), Arc::clone(&release))),
-        ..FakeDriver::new(ProviderKind::Mock)
-    }));
-    let store = Arc::new(SqliteStore::open_in_memory().await?);
-    let m = SessionManager::new(store, Arc::new(registry), data_dir);
+    let m = &hub.manager;
     let sid = m
-        .create_session(mock_params(
-            Some(work_dir.to_string_lossy().into_owned()),
-            None,
-            None,
-        ))
+        .create_session(mock_params(hub.cwd(), None, None))
         .await?
         .id;
     let mut rx = m.subscribe();
@@ -226,6 +201,5 @@ async fn launch_obsolete_retries_on_mcp_dirty_cwd_external_id_and_fails_fast_on_
     assert!(m.driver_of(&sid).await.is_none());
     assert!(log.lock().await.is_empty());
 
-    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }

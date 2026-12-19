@@ -1,98 +1,44 @@
 //! 驱动重复结束与协作重放是两个不同的入口；分别验证历史与主会话唤醒。
 
-use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use mesh_protocol::{CollabTurnStatus, Event, PermissionMode, ProviderKind, TurnKind};
-use mesh_providers::{MockDriver, ProviderRegistry};
-use tokio::sync::{Mutex, Notify};
+use mesh_protocol::{CollabTurnStatus, Event, PermissionMode, TurnKind};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
-use super::question_lifecycle::{ScriptedDriver, err};
-use super::{TeamCoordinator, create_parent, spawn_mock_child, wait_session_ev};
-use crate::sessions::SessionManager;
-use crate::storage::SqliteStore;
+use super::question_lifecycle::scripted_mock_driver;
+use super::{TeamHarness, make_manual_coordinator, wait_event, wait_session_ev, wait_turn_done};
+use crate::sessions::test_support::{TestHub, TestResult};
 use crate::team::events::on_turn_finished;
 
-type ManualHarness = (
-    Arc<SqliteStore>,
-    Arc<SessionManager>,
-    Arc<TeamCoordinator>,
-    Arc<Notify>,
-    PathBuf,
-    PathBuf,
-);
-
-async fn make_manual_harness() -> Result<ManualHarness, String> {
-    let base = std::env::temp_dir().join(format!("mesh-team-replay-{}", Uuid::new_v4()));
-    let (data_dir, work_dir) = (base.join("data"), base.join("work"));
-    tokio::fs::create_dir_all(&data_dir).await.map_err(err)?;
-    tokio::fs::create_dir_all(&work_dir).await.map_err(err)?;
-
-    let store = Arc::new(SqliteStore::open_in_memory().await.map_err(err)?);
+async fn make_manual_harness() -> TestResult<(TeamHarness, Arc<Notify>)> {
     let release = Arc::new(Notify::new());
-    let mut providers = ProviderRegistry::new();
-    providers.register(Arc::new(ScriptedDriver {
-        inner: MockDriver::new(),
-        release: Arc::clone(&release),
-    }));
-    let sessions = Arc::new(SessionManager::new(
-        Arc::clone(&store),
-        Arc::new(providers),
-        data_dir.clone(),
-    ));
-    let encoded = serde_json::to_string(&BTreeMap::from([(
-        ProviderKind::Mock,
-        vec!["mock-fast".to_owned()],
-    )]))
-    .map_err(err)?;
-    store
-        .set_meta("delegated_models", &encoded)
-        .await
-        .map_err(err)?;
-    let coord = Arc::new(TeamCoordinator {
-        sessions: Arc::clone(&sessions),
-        data_dir,
-        rpc_addr: "127.0.0.1:0".parse().map_err(err)?,
-        tokens: std::sync::Mutex::new(crate::team::TeamTokens::default()),
-        delegation_enabled: Arc::new(AtomicBool::new(true)),
-        delegation_refresh: Mutex::new(true),
-        lag_recovery_running: AtomicBool::new(false),
-        lag_recovery_pending: AtomicBool::new(false),
-        escalation_timeout: Duration::from_secs(30),
-        notified_questions: Mutex::new(HashSet::new()),
-        inflight_spawns: std::sync::Mutex::new(std::collections::HashMap::new()),
-        dedup: crate::team::dedup::SpawnDedup::default(),
-        on_child_archived: std::sync::Mutex::new(None),
-        shutdown: Arc::new(Notify::new()),
-    });
-    sessions
-        .set_extra_mcp_provider(coord.extra_mcp_provider())
-        .await;
-    sessions
-        .set_auto_approve_tool(coord.auto_approve_tool_checker())
-        .await;
-    Ok((store, sessions, coord, release, work_dir, base))
+    let hub = TestHub::with_drivers(
+        "team-replay",
+        vec![scripted_mock_driver(Arc::clone(&release))],
+    )
+    .await?;
+    let coord = make_manual_coordinator(&hub, Duration::from_secs(30)).await?;
+    Ok((TeamHarness { hub, coord }, release))
 }
 
 #[tokio::test]
-async fn duplicate_and_late_completions_only_publish_and_wake_once()
--> Result<(), Box<dyn std::error::Error>> {
+async fn duplicate_and_late_completions_only_publish_and_wake_once() -> TestResult {
     // 这里不启动自动消费，手动将同一完成回调交给协作，能明确等待所有重放都处理完毕。
-    let (store, sessions, coord, release, work, base) = make_manual_harness().await?;
-    let parent = create_parent(&sessions, &work, "主会话", PermissionMode::Auto)
-        .await?
-        .id;
-    let mut rx = sessions.subscribe();
-    let (child, first) = spawn_mock_child(&coord, &parent, "协作", "[double_finish]").await?;
+    let (h, release) = make_manual_harness().await?;
+    let parent = h.create_parent("主会话", PermissionMode::Auto).await?.id;
+    let mut rx = h.manager.subscribe();
+    let (child, first) = h
+        .spawn_mock_child(&parent, "协作", "[double_finish]")
+        .await?;
     wait_session_ev(&mut rx, &child, |e| {
         matches!(e, Event::ContextUpdated { used: 123, .. })
     })
     .await?;
-    let child_events = store
+    let child_events = h
+        .store
         .list_session_events_range(&child, None, None, 100)
         .await?;
     let finishes: Vec<_> = child_events
@@ -104,16 +50,14 @@ async fn duplicate_and_late_completions_only_publish_and_wake_once()
         .collect();
     assert_eq!(finishes, [first.as_str()], "不能编造第二个轮次");
 
-    let complete = async |tid: &str| on_turn_finished(&coord, &child, tid, true).await;
+    let complete = async |tid: &str| on_turn_finished(&h.coord, &child, tid, true).await;
     tokio::join!(complete(&first), complete(&first));
-    wait_session_ev(&mut rx, &parent, |e| {
-        matches!(e, Event::TurnFinished { ok: true, .. })
-    })
-    .await?;
+    wait_turn_done(&mut rx, &parent, false).await?;
     complete(&first).await;
 
     // 父会话忙时，第二轮已完成但未消费，第三轮在运行中被归档。
-    let (queued, _) = sessions
+    let (queued, _) = h
+        .manager
         .send_message(&parent, "[ask_question]", vec![], false)
         .await?;
     assert!(!queued);
@@ -122,39 +66,42 @@ async fn duplicate_and_late_completions_only_publish_and_wake_once()
     })
     .await?;
     let second = Uuid::new_v4();
-    sessions
+    h.manager
         .dispatch_collab_turn(&parent, &child, second, "第二轮")
         .await?;
-    wait_session_ev(&mut rx,&child,|e| matches!(e, Event::TurnFinished {turn_id, ok:true,..} if *turn_id == second.to_string())).await?;
+    wait_session_ev(&mut rx, &child, |e| {
+        matches!(e, Event::TurnFinished { turn_id, ok: true, .. } if *turn_id == second.to_string())
+    })
+    .await?;
     complete(&second.to_string()).await;
     assert_eq!(
-        sessions
+        h.manager
             .list_collab_turns(&parent, Some(&child), true)
             .await?
             .len(),
         1
     );
     let third = Uuid::new_v4();
-    sessions
+    h.manager
         .dispatch_collab_turn(&parent, &child, third, "[late_finish_after_stop]")
         .await?;
     wait_session_ev(
         &mut rx,
         &child,
-        |e| matches!(e, Event::TextDelta {text} if text.contains("before-archive-body")),
+        |e| matches!(e, Event::TextDelta { text } if text.contains("before-archive-body")),
     )
     .await?;
-    assert!(sessions.archive_session(&parent, true).await?.archived);
+    assert!(h.manager.archive_session(&parent, true).await?.archived);
     release.notify_one();
     for archived in [true, false] {
         if !archived {
-            assert!(!sessions.archive_session(&parent, false).await?.archived);
+            assert!(!h.manager.archive_session(&parent, false).await?.archived);
         }
         for id in [&first, &second.to_string(), &third.to_string()] {
             complete(id).await;
         }
         assert!(
-            sessions
+            h.manager
                 .list_collab_turns(&parent, Some(&child), true)
                 .await?
                 .is_empty()
@@ -162,14 +109,12 @@ async fn duplicate_and_late_completions_only_publish_and_wake_once()
     }
 
     let fourth = Uuid::new_v4();
-    sessions
+    h.manager
         .dispatch_collab_turn(&parent, &child, fourth, "恢复后的新轮次")
         .await?;
-    wait_session_ev(
-        &mut rx,
-        &child,
-        |e| matches!(e, Event::TurnFinished {turn_id,ok:true,..} if *turn_id == fourth.to_string()),
-    )
+    wait_session_ev(&mut rx, &child, |e| {
+        matches!(e, Event::TurnFinished { turn_id, ok: true, .. } if *turn_id == fourth.to_string())
+    })
     .await?;
     complete(&fourth.to_string()).await;
     wait_session_ev(&mut rx, &parent, |e| {
@@ -182,13 +127,11 @@ async fn duplicate_and_late_completions_only_publish_and_wake_once()
         )
     })
     .await?;
-    wait_session_ev(&mut rx, &parent, |e| {
-        matches!(e, Event::TurnFinished { ok: true, .. })
-    })
-    .await?;
+    wait_turn_done(&mut rx, &parent, false).await?;
     let mut wakes = Vec::new();
     let mut users = Vec::new();
-    for event in store
+    for event in h
+        .store
         .list_session_events_range(&parent, None, None, 200)
         .await?
     {
@@ -205,7 +148,8 @@ async fn duplicate_and_late_completions_only_publish_and_wake_once()
     assert_eq!(users, ["[ask_question]"]);
     assert_eq!(wakes.len(), 2);
     assert!(wakes[0].contains(&first) && wakes[1].contains(&fourth.to_string()));
-    let turns = sessions
+    let turns = h
+        .manager
         .list_collab_turns(&parent, Some(&child), false)
         .await?;
     assert_eq!(turns.len(), 4);
@@ -224,28 +168,29 @@ async fn duplicate_and_late_completions_only_publish_and_wake_once()
             assert!(!wakes[1].contains(&turn.turn_id));
         }
     }
-    let child_events = store
+    let child_events = h
+        .store
         .list_session_events_range(&child, None, None, 200)
         .await?;
-    assert!(!child_events.iter().any(|e| matches!(&e.event, Event::TurnFinished {turn_id,ok:true,..} if turn_id == &third.to_string() || turn_id == "turn")));
-    coord.shutdown();
-    sessions.shutdown_all().await;
-    std::fs::remove_dir_all(base)?;
+    assert!(!child_events.iter().any(|e| {
+        matches!(&e.event, Event::TurnFinished { turn_id, ok: true, .. } if turn_id == &third.to_string() || turn_id == "turn")
+    }));
+    h.manager.shutdown_all().await;
     Ok(())
 }
 
 #[tokio::test]
 async fn recover_after_lag_revokes_archived_parent_tokens_and_coalesces_concurrent_calls()
--> Result<(), Box<dyn std::error::Error>> {
+-> TestResult {
     use crate::team::events::recover_after_lag;
 
-    let (_store, sessions, coord, _release, work, base) = make_manual_harness().await?;
-    let active_parent = create_parent(&sessions, &work, "活跃父", PermissionMode::Auto).await?;
-    let archived_parent = create_parent(&sessions, &work, "归档父", PermissionMode::Auto).await?;
+    let (h, _release) = make_manual_harness().await?;
+    let active_parent = h.create_parent("活跃父", PermissionMode::Auto).await?;
+    let archived_parent = h.create_parent("归档父", PermissionMode::Auto).await?;
 
     // 仅为两父会话签发磁盘令牌文件（不启动事件循环，模拟滞后期间漏收归档事件）。
-    let active_mcps = coord.mcp_for_session(&active_parent);
-    let archived_mcps = coord.mcp_for_session(&archived_parent);
+    let active_mcps = h.coord.mcp_for_session(&active_parent);
+    let archived_mcps = h.coord.mcp_for_session(&archived_parent);
     let token_path = |mcps: &[mesh_protocol::ExternalMcpServer]| -> Option<PathBuf> {
         mcps.first().and_then(|s| {
             s.args
@@ -260,7 +205,7 @@ async fn recover_after_lag_revokes_archived_parent_tokens_and_coalesces_concurre
 
     // 归档其中一个父会话（无事件循环消费 SessionUpdated，模拟事件滞后丢失）。
     assert!(
-        sessions
+        h.manager
             .archive_session(&archived_parent.id, true)
             .await?
             .archived
@@ -269,32 +214,30 @@ async fn recover_after_lag_revokes_archived_parent_tokens_and_coalesces_concurre
 
     // 并发触发多次 recover_after_lag：单飞合并执行，且差集吊销已归档父会话令牌、保留活跃父令牌。
     tokio::join!(
-        recover_after_lag(&coord),
-        recover_after_lag(&coord),
-        recover_after_lag(&coord)
+        recover_after_lag(&h.coord),
+        recover_after_lag(&h.coord),
+        recover_after_lag(&h.coord)
     );
     assert!(
         !archived_file.exists(),
         "滞后恢复应删除已归档父会话的磁盘令牌"
     );
     assert!(active_file.is_file(), "活跃父会话令牌必须保留");
-    assert_eq!(coord.issued_token_parents(), vec![active_parent.id.clone()]);
+    assert_eq!(h.coord.issued_token_parents(), vec![active_parent.id]);
 
-    coord.shutdown();
-    sessions.shutdown_all().await;
-    std::fs::remove_dir_all(base)?;
+    h.manager.shutdown_all().await;
     Ok(())
 }
 
 #[tokio::test]
-async fn spawn_dispatch_failure_archives_child_and_broadcasts_archived_event()
--> Result<(), Box<dyn std::error::Error>> {
-    let (_store, sessions, coord, _release, work, base) = make_manual_harness().await?;
-    let parent = create_parent(&sessions, &work, "父会话", PermissionMode::Auto).await?;
-    let mut rx = sessions.subscribe();
+async fn spawn_dispatch_failure_archives_child_and_broadcasts_archived_event() -> TestResult {
+    let (h, _release) = make_manual_harness().await?;
+    let parent = h.create_parent("父会话", PermissionMode::Auto).await?;
+    let mut rx = h.manager.subscribe();
     // 置位停机屏障令首轮 dispatch_collab_turn 失败，触发 tools.rs 的 archive_owned_child 回收。
-    sessions.shutdown_all().await;
-    let res = coord
+    h.manager.shutdown_all().await;
+    let res = h
+        .coord
         .call_tool(
             &parent.id,
             "mesh_team_spawn_child",
@@ -308,22 +251,17 @@ async fn spawn_dispatch_failure_archives_child_and_broadcasts_archived_event()
     assert!(res.is_err());
 
     // 上层/订阅方应收到该孤儿子会话 archived=true 的 SessionUpdated 广播。
-    let archived_child = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let env = rx.recv().await.map_err(err)?;
-            if let Event::SessionUpdated { session } = env.event
-                && session.parent_id.as_deref() == Some(parent.id.as_str())
-                && session.archived
-            {
-                return Ok::<_, String>(session.id);
-            }
-        }
+    let env = wait_event(&mut rx, |env| {
+        matches!(
+            &env.event,
+            Event::SessionUpdated { session }
+                if session.parent_id.as_deref() == Some(parent.id.as_str()) && session.archived
+        )
     })
-    .await??;
-    assert!(sessions.get_session(&archived_child).await?.archived);
-
-    coord.shutdown();
-    sessions.shutdown_all().await;
-    std::fs::remove_dir_all(base)?;
+    .await?;
+    let Event::SessionUpdated { session } = env.event else {
+        return Err("预期 SessionUpdated".into());
+    };
+    assert!(h.manager.get_session(&session.id).await?.archived);
     Ok(())
 }

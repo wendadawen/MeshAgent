@@ -1,22 +1,19 @@
 //! 协作轮次核心行为回归：4 项 8 轮主动处理 0 次唤醒、未处理合并 1 次、用户直聊边界与大批量提示词防截断。
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_protocol::{CollabTurn, CollabTurnStatus, Event, PermissionMode, ProviderKind, TurnKind};
-use serde_json::{Value, json};
+use mesh_protocol::{CollabTurn, CollabTurnStatus, Event, PermissionMode, TurnKind};
+use serde_json::json;
 
 use super::{
-    count_parent_system_turns, create_parent, make_harness, set_delegated_models, spawn_mock_child,
-    wait_session_ev,
+    TeamHarness, count_parent_system_turns, count_user_messages, err, make_harness,
+    wait_question_request, wait_session_ev, wait_turn_done, wait_turn_ok, with_gated_parent,
 };
 use crate::sessions::PendingCollabTurn;
-use crate::team::TeamCoordinator;
 use crate::team::events::format_collab_continue_batch;
 
 async fn run_four_children_eight_rounds(
-    coord: &Arc<TeamCoordinator>,
+    h: &TeamHarness,
     rx: &mut tokio::sync::broadcast::Receiver<mesh_protocol::EventEnvelope>,
     parent_id: &str,
     read_actively: bool,
@@ -24,61 +21,44 @@ async fn run_four_children_eight_rounds(
     let mut records = Vec::with_capacity(4);
     for idx in 1..=4 {
         let tag1 = format!("c{idx}-r1-payload");
-        let (cid, t1) = spawn_mock_child(coord, parent_id, &format!("子任务{idx}"), &tag1).await?;
-        wait_session_ev(
-            rx,
-            &cid,
-            |ev| matches!(ev, Event::TurnFinished { turn_id, ok: true, .. } if turn_id == &t1),
-        )
-        .await?;
+        let (cid, t1) = h
+            .spawn_mock_child(parent_id, &format!("子任务{idx}"), &tag1)
+            .await?;
+        wait_turn_ok(rx, &cid, &t1).await?;
         if read_actively {
-            let r1: Value = serde_json::from_str(
-                &coord
-                    .call_tool(
-                        parent_id,
-                        "mesh_team_read_child",
-                        &json!({ "child_id": cid, "turn_id": t1 }),
-                    )
-                    .await?,
-            )
-            .map_err(|e| e.to_string())?;
+            let r1 = h
+                .call_json(
+                    parent_id,
+                    "mesh_team_read_child",
+                    &json!({ "child_id": cid, "turn_id": t1 }),
+                )
+                .await?;
             assert_eq!(r1["handled"], true);
             assert!(r1["text"].as_str().unwrap_or("").contains(&tag1));
         }
 
         let tag2 = format!("c{idx}-r2-payload");
-        let sent2: Value = serde_json::from_str(
-            &coord
-                .call_tool(
-                    parent_id,
-                    "mesh_team_send_to_child",
-                    &json!({ "child_id": cid, "message": tag2 }),
-                )
-                .await?,
-        )
-        .map_err(|e| e.to_string())?;
+        let sent2 = h
+            .call_json(
+                parent_id,
+                "mesh_team_send_to_child",
+                &json!({ "child_id": cid, "message": tag2 }),
+            )
+            .await?;
         assert_eq!(sent2["round"], 2);
         let t2 = sent2["turn_id"]
             .as_str()
             .ok_or("缺少第 2 轮 turn_id")?
             .to_owned();
-        wait_session_ev(
-            rx,
-            &cid,
-            |ev| matches!(ev, Event::TurnFinished { turn_id, ok: true, .. } if turn_id == &t2),
-        )
-        .await?;
+        wait_turn_ok(rx, &cid, &t2).await?;
         if read_actively {
-            let r2: Value = serde_json::from_str(
-                &coord
-                    .call_tool(
-                        parent_id,
-                        "mesh_team_read_child",
-                        &json!({ "child_id": cid, "turn_id": t2 }),
-                    )
-                    .await?,
-            )
-            .map_err(|e| e.to_string())?;
+            let r2 = h
+                .call_json(
+                    parent_id,
+                    "mesh_team_read_child",
+                    &json!({ "child_id": cid, "turn_id": t2 }),
+                )
+                .await?;
             assert_eq!(r2["handled"], true);
             assert!(r2["text"].as_str().unwrap_or("").contains(&tag2));
         }
@@ -89,133 +69,62 @@ async fn run_four_children_eight_rounds(
 
 #[tokio::test]
 async fn four_children_eight_rounds_actively_read_triggers_zero_wakeups() -> Result<(), String> {
-    let (store, sessions, coord, work_dir, base) = make_harness(Duration::from_secs(5)).await?;
-    set_delegated_models(
-        &store,
-        &sessions,
-        &coord,
-        BTreeMap::from([(ProviderKind::Mock, vec!["mock-fast".into()])]),
-    )
-    .await?;
-    let mut rx = sessions.subscribe();
-    let parent = create_parent(
-        &sessions,
-        &work_dir,
-        "主动读取4x2父会话",
-        PermissionMode::Auto,
-    )
-    .await?;
+    let h = make_harness(Duration::from_secs(5)).await?;
+    h.grant_mock_fast().await?;
+    let mut rx = h.manager.subscribe();
+    let parent = h
+        .create_parent("主动读取4x2父会话", PermissionMode::Auto)
+        .await?;
 
     // 用可控的提问门控让父会话保持忙碌，期间 4 个子会话各完成 2 轮（共 8 轮），父主动逐轮读取处理。
-    sessions
-        .send_message(&parent.id, "[ask_question]", Vec::new(), false)
-        .await
-        .map_err(|e| e.to_string())?;
-    let gate_ev = wait_session_ev(&mut rx, &parent.id, |ev| {
-        matches!(ev, Event::QuestionRequested { .. })
+    let records = with_gated_parent(&h.manager, &mut rx, &parent.id, "放行完成", async |rx| {
+        run_four_children_eight_rounds(&h, rx, &parent.id, true).await
     })
     .await?;
-    let gate_id = match gate_ev.event {
-        Event::QuestionRequested { request } => request.id,
-        _ => return Err("预期父会话门控提问".into()),
-    };
-
-    let records = run_four_children_eight_rounds(&coord, &mut rx, &parent.id, true).await?;
     assert_eq!(records.len(), 4);
 
     // 放行父会话主轮结束回到空闲：全部 8 轮均已主动处理，不得产生任何自动唤醒或聊天消息注入。
-    sessions
-        .respond_question(&parent.id, &gate_id, "放行完成")
-        .await
-        .map_err(|e| e.to_string())?;
-    wait_session_ev(&mut rx, &parent.id, |ev| {
-        matches!(ev, Event::TurnFinished { ok: true, .. })
-    })
-    .await?;
-
     let sys_turns =
-        count_parent_system_turns(&sessions, &mut rx, &parent.id, "active-read-barrier").await?;
+        count_parent_system_turns(&h.manager, &mut rx, &parent.id, "active-read-barrier").await?;
     assert_eq!(sys_turns, 0, "4 项 8 轮全部主动读取后，父空闲不得再唤醒");
-
-    let detail = sessions
-        .get_session_detail(&parent.id, Some(400))
-        .await
-        .map_err(|e| e.to_string())?;
-    let user_msgs = detail
-        .events
-        .iter()
-        .filter(|e| matches!(e.event, Event::UserMessage { .. }))
-        .count();
     assert_eq!(
-        user_msgs, 2,
+        count_user_messages(&h.manager, &parent.id).await?,
+        2,
         "不应把协作完工写入 UserMessage（仅 2 条真实用户消息）"
     );
-
-    coord.shutdown();
-    let _ = std::fs::remove_dir_all(base);
     Ok(())
 }
 
 #[tokio::test]
 async fn four_children_eight_rounds_unhandled_merges_into_single_continue() -> Result<(), String> {
-    let (store, sessions, coord, work_dir, base) = make_harness(Duration::from_secs(5)).await?;
-    set_delegated_models(
-        &store,
-        &sessions,
-        &coord,
-        BTreeMap::from([(ProviderKind::Mock, vec!["mock-fast".into()])]),
-    )
-    .await?;
-    let mut rx = sessions.subscribe();
-    let parent = create_parent(
-        &sessions,
-        &work_dir,
-        "合并续跑4x2父会话",
-        PermissionMode::Auto,
-    )
-    .await?;
+    let h = make_harness(Duration::from_secs(5)).await?;
+    h.grant_mock_fast().await?;
+    let mut rx = h.manager.subscribe();
+    let parent = h
+        .create_parent("合并续跑4x2父会话", PermissionMode::Auto)
+        .await?;
 
     // 父会话忙碌期间 4 项 8 轮全部完成且未主动读取，不写入 system_queue 或 UserMessage。
-    sessions
-        .send_message(&parent.id, "[ask_question]", Vec::new(), false)
-        .await
-        .map_err(|e| e.to_string())?;
-    let gate_ev = wait_session_ev(&mut rx, &parent.id, |ev| {
-        matches!(ev, Event::QuestionRequested { .. })
+    let records = with_gated_parent(&h.manager, &mut rx, &parent.id, "放行合并", async |rx| {
+        let records = run_four_children_eight_rounds(&h, rx, &parent.id, false).await?;
+        let listed = h
+            .call_json(&parent.id, "mesh_team_list_children", &json!({}))
+            .await?;
+        let children = listed["children"].as_array().ok_or("缺少 children")?;
+        assert_eq!(children.len(), 4);
+        assert_eq!(
+            children
+                .iter()
+                .map(|c| c["unhandled_count"].as_u64().unwrap_or(0))
+                .sum::<u64>(),
+            8,
+            "合并前应统计到 4 项共 8 轮未处理"
+        );
+        Ok(records)
     })
     .await?;
-    let gate_id = match gate_ev.event {
-        Event::QuestionRequested { request } => request.id,
-        _ => return Err("预期父会话门控提问".into()),
-    };
-
-    let records = run_four_children_eight_rounds(&coord, &mut rx, &parent.id, false).await?;
-    let listed: Value = serde_json::from_str(
-        &coord
-            .call_tool(&parent.id, "mesh_team_list_children", &json!({}))
-            .await?,
-    )
-    .map_err(|e| e.to_string())?;
-    let children = listed["children"].as_array().ok_or("缺少 children")?;
-    assert_eq!(children.len(), 4);
-    assert_eq!(
-        children
-            .iter()
-            .map(|c| c["unhandled_count"].as_u64().unwrap_or(0))
-            .sum::<u64>(),
-        8,
-        "合并前应统计到 4 项共 8 轮未处理"
-    );
 
     // 放行父主轮结束后应触发且仅触发 1 次合并系统续跑，告知全部 4 项 8 轮及获取方式。
-    sessions
-        .respond_question(&parent.id, &gate_id, "放行合并")
-        .await
-        .map_err(|e| e.to_string())?;
-    wait_session_ev(&mut rx, &parent.id, |ev| {
-        matches!(ev, Event::TurnFinished { ok: true, .. })
-    })
-    .await?;
     wait_session_ev(&mut rx, &parent.id, |ev| {
         matches!(
             ev,
@@ -247,50 +156,32 @@ async fn four_children_eight_rounds_unhandled_merges_into_single_continue() -> R
 
     // 紧跟一条同步屏障消息：确认总计仅唤醒 1 次，绝不重复注入。
     let sys_turns =
-        count_parent_system_turns(&sessions, &mut rx, &parent.id, "merge-barrier").await?;
+        count_parent_system_turns(&h.manager, &mut rx, &parent.id, "merge-barrier").await?;
     assert_eq!(sys_turns, 1, "4 项 8 轮未处理必须且只能合并续跑 1 次");
-
-    let detail = sessions
-        .get_session_detail(&parent.id, Some(400))
-        .await
-        .map_err(|e| e.to_string())?;
-    let user_msgs = detail
-        .events
-        .iter()
-        .filter(|e| matches!(e.event, Event::UserMessage { .. }))
-        .count();
-    assert_eq!(user_msgs, 2, "协作自动续跑不得写入 UserMessage");
-
-    coord.shutdown();
-    let _ = std::fs::remove_dir_all(base);
+    assert_eq!(
+        count_user_messages(&h.manager, &parent.id).await?,
+        2,
+        "协作自动续跑不得写入 UserMessage"
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn direct_user_chat_isolation() -> Result<(), String> {
-    let (store, sessions, coord, work_dir, base) = make_harness(Duration::from_secs(5)).await?;
-    set_delegated_models(
-        &store,
-        &sessions,
-        &coord,
-        BTreeMap::from([(ProviderKind::Mock, vec!["mock-fast".into()])]),
-    )
-    .await?;
-    let mut rx = sessions.subscribe();
-    let parent =
-        create_parent(&sessions, &work_dir, "直聊隔离父会话", PermissionMode::Auto).await?;
+    let h = make_harness(Duration::from_secs(5)).await?;
+    h.grant_mock_fast().await?;
+    let mut rx = h.manager.subscribe();
+    let parent = h
+        .create_parent("直聊隔离父会话", PermissionMode::Auto)
+        .await?;
 
     // 1. 派发第 1 轮并读取标记已处理。
-    let (child_id, turn1) =
-        spawn_mock_child(&coord, &parent.id, "子隔离", "collab-round-1").await?;
-    wait_session_ev(
-        &mut rx,
-        &child_id,
-        |ev| matches!(ev, Event::TurnFinished { turn_id, ok: true, .. } if turn_id == &turn1),
-    )
-    .await?;
-    // 等自动续跑或主动读完，记录当前父系统续跑数。
-    let _ = coord
+    let (child_id, turn1) = h
+        .spawn_mock_child(&parent.id, "子隔离", "collab-round-1")
+        .await?;
+    wait_turn_ok(&mut rx, &child_id, &turn1).await?;
+    let _ = h
+        .coord
         .call_tool(
             &parent.id,
             "mesh_team_read_child",
@@ -298,31 +189,25 @@ async fn direct_user_chat_isolation() -> Result<(), String> {
         )
         .await?;
     let base_sys =
-        count_parent_system_turns(&sessions, &mut rx, &parent.id, "base-barrier").await?;
+        count_parent_system_turns(&h.manager, &mut rx, &parent.id, "base-barrier").await?;
 
     // 2. 用户直接向子会话发普通对话与提问：不唤醒父会话、不进入 mesh_team_read_child、提问直达人工。
-    sessions
+    h.manager
         .send_message(&child_id, "USER_DIRECT_SECRET", Vec::new(), false)
         .await
-        .map_err(|e| e.to_string())?;
-    wait_session_ev(&mut rx, &child_id, |ev| {
-        matches!(ev, Event::TurnFinished { ok: true, .. })
-    })
-    .await?;
+        .map_err(err)?;
+    wait_turn_done(&mut rx, &child_id, false).await?;
     let after_direct_sys =
-        count_parent_system_turns(&sessions, &mut rx, &parent.id, "direct-barrier").await?;
+        count_parent_system_turns(&h.manager, &mut rx, &parent.id, "direct-barrier").await?;
     assert_eq!(after_direct_sys, base_sys, "用户直聊子会话不得唤醒父会话");
 
-    let read_after_direct: Value = serde_json::from_str(
-        &coord
-            .call_tool(
-                &parent.id,
-                "mesh_team_read_child",
-                &json!({ "child_id": child_id }),
-            )
-            .await?,
-    )
-    .map_err(|e| e.to_string())?;
+    let read_after_direct = h
+        .call_json(
+            &parent.id,
+            "mesh_team_read_child",
+            &json!({ "child_id": child_id }),
+        )
+        .await?;
     assert!(
         !read_after_direct["text"]
             .as_str()
@@ -332,21 +217,14 @@ async fn direct_user_chat_isolation() -> Result<(), String> {
     );
 
     // 用户直聊提问时 awaiting_parent 必须为 false，且运行中父续派明确报忙。
-    sessions
+    h.manager
         .send_message(&child_id, "[ask_question]", Vec::new(), false)
         .await
-        .map_err(|e| e.to_string())?;
-    let dq_ev = wait_session_ev(&mut rx, &child_id, |ev| {
-        matches!(ev, Event::QuestionRequested { .. })
-    })
-    .await?;
-    let dq = match dq_ev.event {
-        Event::QuestionRequested { request } => request,
-        _ => return Err("预期 QuestionRequested".into()),
-    };
+        .map_err(err)?;
+    let dq = wait_question_request(&mut rx, &child_id, None).await?;
     assert!(!dq.awaiting_parent, "用户直聊子会话的提问必须直达人工");
     assert!(
-        coord
+        h.coord
             .call_tool(
                 &parent.id,
                 "mesh_team_send_to_child",
@@ -356,18 +234,13 @@ async fn direct_user_chat_isolation() -> Result<(), String> {
             .is_err(),
         "用户直聊运行中，父续派必须明确拒绝"
     );
-    sessions
+    h.manager
         .respond_question(&child_id, &dq.id, "人工回答直聊")
         .await
-        .map_err(|e| e.to_string())?;
-    wait_session_ev(&mut rx, &child_id, |ev| {
-        matches!(ev, Event::TurnFinished { ok: true, .. })
-    })
-    .await?;
+        .map_err(err)?;
+    wait_turn_done(&mut rx, &child_id, false).await?;
 
-    coord.shutdown();
-    sessions.shutdown_all().await;
-    let _ = std::fs::remove_dir_all(base);
+    h.manager.shutdown_all().await;
     Ok(())
 }
 

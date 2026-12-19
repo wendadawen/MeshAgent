@@ -125,18 +125,13 @@ fn take_next_prefers_promoted_then_user_queue_then_merged_system_wakes() {
 #[tokio::test]
 async fn wake_while_busy_defers_auto_compact_rebuild_until_idle()
 -> Result<(), Box<dyn std::error::Error>> {
-    use crate::sessions::SessionManager;
-    use crate::storage::SqliteStore;
+    use crate::sessions::test_support::TestHub;
     use std::collections::BTreeMap;
-    let root = std::env::temp_dir().join(format!("mesh-live-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir_all(&root).await?;
-    let store = Arc::new(SqliteStore::open_in_memory().await?);
+    let hub = TestHub::with_mock("live").await?;
     let mut s = sample_session();
     s.cwd = None;
-    store.save_session(&s).await?;
-    let mut reg = mesh_providers::ProviderRegistry::new();
-    reg.register(Arc::new(mesh_providers::MockDriver::new()));
-    let manager = SessionManager::new(store, Arc::new(reg), root.clone());
+    hub.store.save_session(&s).await?;
+    let manager = &hub.manager;
     manager.wake_session(&s.id).await?;
     let live = manager.live_for(&s.id).await?;
     let first = {
@@ -169,7 +164,6 @@ async fn wake_while_busy_defers_auto_compact_rebuild_until_idle()
     assert_eq!(st.applied_auto_compact.as_deref(), Some("85%"));
     drop(st);
     manager.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
 
@@ -210,17 +204,12 @@ fn finish_turn_state_clears_stale_watermark_only_when_compaction_actually_happen
 #[tokio::test]
 async fn dirty_driver_is_kept_by_prepare_and_retired_with_offline_snapshot_by_ensure()
 -> Result<(), Box<dyn std::error::Error>> {
-    use crate::sessions::SessionManager;
-    use crate::storage::SqliteStore;
-    let root = std::env::temp_dir().join(format!("mesh-live-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir_all(&root).await?;
-    let store = Arc::new(SqliteStore::open_in_memory().await?);
+    use crate::sessions::test_support::TestHub;
+    let hub = TestHub::with_mock("live").await?;
     let mut s = sample_session();
     s.cwd = None;
-    store.save_session(&s).await?;
-    let mut reg = mesh_providers::ProviderRegistry::new();
-    reg.register(Arc::new(mesh_providers::MockDriver::new()));
-    let manager = SessionManager::new(store, Arc::new(reg), root.clone());
+    hub.store.save_session(&s).await?;
+    let manager = &hub.manager;
     manager.wake_session(&s.id).await?;
     let live = manager.live_for(&s.id).await?;
     let gen_before = {
@@ -247,6 +236,5 @@ async fn dirty_driver_is_kept_by_prepare_and_retired_with_offline_snapshot_by_en
     assert!(offline_seen, "旧驱动退役必须持久化广播 process_alive=false");
     assert!(live.inner.lock().await.driver_gen > gen_before);
     manager.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }

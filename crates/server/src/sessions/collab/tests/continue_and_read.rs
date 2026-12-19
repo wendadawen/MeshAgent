@@ -4,19 +4,53 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use mesh_protocol::{
-    CollabTurnStatus, Event, PermissionMode, ProviderKind, SessionStatus, TurnKind,
+    CollabTurnStatus, Event, EventEnvelope, PermissionMode, ProviderKind, SessionStatus, TurnKind,
 };
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use super::{
-    TestResult, create_child, create_parent_and_child, set_delegated, setup, wait_event,
-    wait_turn_finished,
+    CollabHarness, TestResult, batch_prompt, create_child, create_parent_and_child, set_delegated,
+    setup, start_blocked, wait_event, wait_turn_finished,
 };
-use crate::sessions::{PendingCollabTurn, SessionError};
+use crate::sessions::SessionError;
+use crate::sessions::test_support::events::count_user_messages;
+use crate::sessions::test_support::mock_delegation_map;
 
-fn batch_prompt(tag: &str, items: &[PendingCollabTurn]) -> (String, Vec<String>) {
-    let ids: Vec<String> = items.iter().map(|i| i.turn.turn_id.clone()).collect();
-    (format!("{tag}-{}:{}", ids.len(), ids.join(",")), ids)
+/// 创建主会话与 4 个子会话，将主会话阻塞在审批态后对 4 子会话各派发 2 轮。
+async fn spawn_four_by_two(
+    h: &CollabHarness,
+    rx: &mut broadcast::Receiver<EventEnvelope>,
+    payload: impl Fn(usize, usize) -> String,
+) -> TestResult<(String, Vec<String>, Vec<String>)> {
+    set_delegated(h, mock_delegation_map(&["mock-a"])).await?;
+    let (parent_id, c1) = create_parent_and_child(h, "子1").await?;
+    let mut children = vec![c1];
+    for i in 2..=4 {
+        children.push(
+            create_child(
+                h,
+                &parent_id,
+                &format!("子{i}"),
+                "mock-a",
+                PermissionMode::Auto,
+            )
+            .await?,
+        );
+    }
+    start_blocked(&h.manager, rx, &parent_id, "[BLOCK]").await?;
+    let mut turn_ids = Vec::with_capacity(8);
+    for (idx, cid) in children.iter().enumerate() {
+        for round in 1..=2 {
+            let tid = Uuid::new_v4();
+            h.manager
+                .dispatch_collab_turn(&parent_id, cid, tid, &payload(idx, round))
+                .await?;
+            wait_turn_finished(rx, cid, Some(&tid.to_string())).await?;
+            turn_ids.push(tid.to_string());
+        }
+    }
+    Ok((parent_id, children, turn_ids))
 }
 
 #[tokio::test]
@@ -59,7 +93,7 @@ async fn delegation_defaults_deny_ignores_legacy_roster_and_enabled_models() -> 
 
     // 授权仅返回与可用厂商模型的交集（过滤未知模型和不可用厂商）。
     set_delegated(
-        &h.store,
+        &h,
         BTreeMap::from([
             (
                 ProviderKind::Mock,
@@ -92,7 +126,7 @@ async fn delegation_defaults_deny_ignores_legacy_roster_and_enabled_models() -> 
             .await?
     );
 
-    set_delegated(&h.store, BTreeMap::new()).await?;
+    set_delegated(&h, BTreeMap::new()).await?;
     assert!(h.manager.delegated_models().await?.is_empty());
     assert!(
         !h.manager
@@ -105,11 +139,7 @@ async fn delegation_defaults_deny_ignores_legacy_roster_and_enabled_models() -> 
 #[tokio::test]
 async fn read_is_bounded_readonly_and_running_turn_is_not_consumed() -> TestResult {
     let h = setup().await?;
-    set_delegated(
-        &h.store,
-        BTreeMap::from([(ProviderKind::Mock, vec!["mock-a".into()])]),
-    )
-    .await?;
+    set_delegated(&h, mock_delegation_map(&["mock-a"])).await?;
     let (parent_id, child_id) = create_parent_and_child(&h, "只读子").await?;
     let mut rx = h.manager.subscribe();
 
@@ -169,25 +199,15 @@ async fn read_is_bounded_readonly_and_running_turn_is_not_consumed() -> TestResu
 #[tokio::test]
 async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards() -> TestResult {
     let h = setup().await?;
-    set_delegated(
-        &h.store,
-        BTreeMap::from([(ProviderKind::Mock, vec!["mock-a".into()])]),
-    )
-    .await?;
-    let (parent_id, c1) = create_parent_and_child(&h, "子1").await?;
-    let c2 = create_child(&h, &parent_id, "子2", "mock-a", PermissionMode::Auto).await?;
-    let c3 = create_child(&h, &parent_id, "子3", "mock-a", PermissionMode::Auto).await?;
-    let c4 = create_child(&h, &parent_id, "子4", "mock-a", PermissionMode::Auto).await?;
-    let c_run = create_child(&h, &parent_id, "运行中子", "mock-a", PermissionMode::Auto).await?;
     let mut rx = h.manager.subscribe();
 
-    // 1. 主会话进入阻塞忙态，并压入一条真人排队。
-    h.manager
-        .send_message(&parent_id, "[BLOCK]", Vec::new(), false)
-        .await?;
-    wait_event(&mut rx, |e| {
-        e.session_id.as_deref() == Some(parent_id.as_str())
-            && matches!(e.event, Event::ApprovalRequested { .. })
+    // 1–2. 主会话阻塞忙态，4 个子会话各完成 2 轮（共 8 轮，含成功与失败），压入真人排队并再起 1 个运行中子会话。
+    let (parent_id, _children, all_turn_ids) = spawn_four_by_two(&h, &mut rx, |idx, round| {
+        if idx == 3 && round == 2 {
+            "[FAIL]".to_owned()
+        } else {
+            format!("c{idx}-r{round}")
+        }
     })
     .await?;
     let (queued, qid) = h
@@ -195,24 +215,7 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
         .send_message(&parent_id, "human-queued", Vec::new(), false)
         .await?;
     assert!(queued);
-
-    // 2. 4 个子会话各完成 2 轮（共 8 轮，含成功与失败），另有 1 个仍在运行中。
-    let mut all_turn_ids = Vec::new();
-    for (idx, cid) in [&c1, &c2, &c3, &c4].iter().enumerate() {
-        for round in 1..=2 {
-            let tid = Uuid::new_v4();
-            let payload = if idx == 3 && round == 2 {
-                "[FAIL]".to_owned()
-            } else {
-                format!("c{idx}-r{round}")
-            };
-            h.manager
-                .dispatch_collab_turn(&parent_id, cid, tid, &payload)
-                .await?;
-            wait_turn_finished(&mut rx, cid, Some(&tid.to_string())).await?;
-            all_turn_ids.push(tid.to_string());
-        }
-    }
+    let c_run = create_child(&h, &parent_id, "运行中子", "mock-a", PermissionMode::Auto).await?;
     let t_running = Uuid::new_v4();
     h.manager
         .dispatch_collab_turn(&parent_id, &c_run, t_running, "[HOLD]")
@@ -301,14 +304,7 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
 
     // 5. 4 路并发触发：按父串行后仅起 1 轮 System 合并剩余 6 条终态（不含 Running），
     //    绝不发布 Event::UserMessage，保留主 Agent 实际回复，不进 system_queue。
-    let user_msgs_before = h
-        .manager
-        .get_session_detail(&parent_id, Some(200))
-        .await?
-        .events
-        .iter()
-        .filter(|e| matches!(e.event, Event::UserMessage { .. }))
-        .count();
+    let user_msgs_before = count_user_messages(&h.manager, &parent_id).await?;
     let (r1, r2, r3, r4) = tokio::join!(
         h.manager
             .try_collab_continue_batch(&parent_id, |items| batch_prompt("merged", items)),
@@ -417,37 +413,12 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
 #[tokio::test]
 async fn all_eight_turns_handled_triggers_zero_wakeup_and_bounds_driver_prompt() -> TestResult {
     let h = setup().await?;
-    set_delegated(
-        &h.store,
-        BTreeMap::from([(ProviderKind::Mock, vec!["mock-a".into()])]),
-    )
-    .await?;
-    let (parent_id, c1) = create_parent_and_child(&h, "子1").await?;
-    let c2 = create_child(&h, &parent_id, "子2", "mock-a", PermissionMode::Auto).await?;
-    let c3 = create_child(&h, &parent_id, "子3", "mock-a", PermissionMode::Auto).await?;
-    let c4 = create_child(&h, &parent_id, "子4", "mock-a", PermissionMode::Auto).await?;
     let mut rx = h.manager.subscribe();
 
     // 主会话忙时 4 项各完成 2 轮（共 8 轮，刻意使用相同正文验证去重按 turn_id 而非字符串）。
-    h.manager
-        .send_message(&parent_id, "[BLOCK]", Vec::new(), false)
-        .await?;
-    wait_event(&mut rx, |e| {
-        e.session_id.as_deref() == Some(parent_id.as_str())
-            && matches!(e.event, Event::ApprovalRequested { .. })
-    })
-    .await?;
-    let mut turn_ids = Vec::new();
-    for cid in [&c1, &c2, &c3, &c4] {
-        for _ in 0..2 {
-            let tid = Uuid::new_v4();
-            h.manager
-                .dispatch_collab_turn(&parent_id, cid, tid, "same-payload")
-                .await?;
-            wait_turn_finished(&mut rx, cid, Some(&tid.to_string())).await?;
-            turn_ids.push(tid.to_string());
-        }
-    }
+    let (parent_id, children, turn_ids) =
+        spawn_four_by_two(&h, &mut rx, |_, _| "same-payload".to_owned()).await?;
+    let c1 = &children[0];
     assert_eq!(turn_ids.len(), 8);
     assert_eq!(
         h.manager
@@ -477,11 +448,11 @@ async fn all_eight_turns_handled_triggers_zero_wakeup_and_bounds_driver_prompt()
     let (t9, t10) = (Uuid::new_v4(), Uuid::new_v4());
     for tid in [t9, t10] {
         h.manager
-            .dispatch_collab_turn(&parent_id, &c1, tid, "same-payload")
+            .dispatch_collab_turn(&parent_id, c1, tid, "same-payload")
             .await?;
-        wait_turn_finished(&mut rx, &c1, Some(&tid.to_string())).await?;
+        wait_turn_finished(&mut rx, c1, Some(&tid.to_string())).await?;
     }
-    set_delegated(&h.store, BTreeMap::new()).await?;
+    set_delegated(&h, BTreeMap::new()).await?;
     assert!(
         h.manager
             .try_collab_continue_batch(&parent_id, |items| batch_prompt("revoked", items))
@@ -495,20 +466,8 @@ async fn all_eight_turns_handled_triggers_zero_wakeup_and_bounds_driver_prompt()
             .len(),
         2
     );
-    set_delegated(
-        &h.store,
-        BTreeMap::from([(ProviderKind::Mock, vec!["mock-a".into()])]),
-    )
-    .await?;
-
-    let user_before = h
-        .manager
-        .get_session_detail(&parent_id, Some(200))
-        .await?
-        .events
-        .iter()
-        .filter(|e| matches!(e.event, Event::UserMessage { .. }))
-        .count();
+    set_delegated(&h, mock_delegation_map(&["mock-a"])).await?;
+    let user_before = count_user_messages(&h.manager, &parent_id).await?;
     assert!(
         h.manager
             .try_collab_continue_batch(&parent_id, |items| {
@@ -550,14 +509,7 @@ async fn all_eight_turns_handled_triggers_zero_wakeup_and_bounds_driver_prompt()
         .ok_or("缺少送交驱动的续跑文本")?;
     assert!(delivered.chars().count() <= 16_001);
     assert!(delivered.ends_with('…'));
-    let user_after = h
-        .manager
-        .get_session_detail(&parent_id, Some(200))
-        .await?
-        .events
-        .iter()
-        .filter(|e| matches!(e.event, Event::UserMessage { .. }))
-        .count();
+    let user_after = count_user_messages(&h.manager, &parent_id).await?;
     assert_eq!(user_after, user_before);
     Ok(())
 }

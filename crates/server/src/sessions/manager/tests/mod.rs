@@ -7,101 +7,74 @@ use std::time::Duration;
 use mesh_protocol::{
     ApprovalDecision, Event, EventEnvelope, PermissionMode, ProviderKind, SessionStatus,
 };
-use mesh_providers::ProviderRegistry;
-use tokio::sync::Mutex;
+use mesh_providers::SessionDriver;
+use tokio::sync::{Mutex, broadcast};
 
 use crate::sessions::SessionManager;
 use crate::sessions::records::CreateParams;
-use crate::storage::SqliteStore;
-
-mod fake_driver;
-
-use fake_driver::{FakeDriver, LaunchLog};
+use crate::sessions::test_support::events;
+use crate::sessions::test_support::fake_driver::{FakeDriver, FakeDriverConfig, LaunchLog};
+use crate::sessions::test_support::{TestHub, mock_delegation_map};
 
 struct Harness {
-    manager: SessionManager,
-    store: Arc<SqliteStore>,
-    providers: Arc<ProviderRegistry>,
+    hub: TestHub,
     opens: LaunchLog,
     log: Arc<Mutex<Vec<String>>>,
     interrupts: Arc<AtomicUsize>,
     approvals: Arc<Mutex<Vec<(String, ApprovalDecision)>>>,
-    data_dir: std::path::PathBuf,
-    dir: std::path::PathBuf,
+}
+
+impl std::ops::Deref for Harness {
+    type Target = TestHub;
+    fn deref(&self) -> &Self::Target {
+        &self.hub
+    }
+}
+
+impl std::ops::DerefMut for Harness {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.hub
+    }
 }
 
 async fn harness() -> Result<Harness, String> {
-    let root = std::env::temp_dir().join(format!("mesh-ses-{}", uuid::Uuid::new_v4()));
-    let data_dir = root.join("data");
-    let work_dir = root.join("work");
-    tokio::fs::create_dir_all(&data_dir)
-        .await
-        .map_err(|err| err.to_string())?;
-    tokio::fs::create_dir_all(&work_dir)
-        .await
-        .map_err(|err| err.to_string())?;
-    let log = Arc::new(Mutex::new(Vec::new()));
+    let (opens, log) = (LaunchLog::default(), Arc::new(Mutex::new(Vec::new())));
     let interrupts = Arc::new(AtomicUsize::new(0));
     let approvals = Arc::new(Mutex::new(Vec::new()));
-    let opens = Arc::new(Mutex::new(Vec::new()));
-    let store = Arc::new(
-        SqliteStore::open_in_memory()
-            .await
-            .map_err(|err| err.to_string())?,
-    );
-    let mut registry = ProviderRegistry::new();
-    for kind in [ProviderKind::Mock, ProviderKind::Claude] {
-        registry.register(Arc::new(FakeDriver {
-            opens: Arc::clone(&opens),
-            log: Arc::clone(&log),
-            interrupts: Arc::clone(&interrupts),
-            approvals: Arc::clone(&approvals),
-            ..FakeDriver::new(kind)
-        }));
-    }
-    let providers = Arc::new(registry);
+    let drivers: Vec<Arc<dyn SessionDriver>> = [ProviderKind::Mock, ProviderKind::Claude]
+        .into_iter()
+        .map(|kind| {
+            Arc::new(FakeDriver::from_config(FakeDriverConfig {
+                opens: Arc::clone(&opens),
+                log: Arc::clone(&log),
+                interrupts: Arc::clone(&interrupts),
+                approvals: Arc::clone(&approvals),
+                ..FakeDriverConfig::new(kind)
+            })) as Arc<dyn SessionDriver>
+        })
+        .collect();
+    let hub = TestHub::with_drivers("ses", drivers).await?;
     Ok(Harness {
-        manager: SessionManager::new(store.clone(), providers.clone(), data_dir.clone()),
-        store,
-        providers,
+        hub,
         opens,
         log,
         interrupts,
         approvals,
-        data_dir,
-        dir: work_dir,
     })
 }
 
 async fn wait_event(
-    rx: &mut tokio::sync::broadcast::Receiver<EventEnvelope>,
+    rx: &mut broadcast::Receiver<EventEnvelope>,
     mut pred: impl FnMut(&Event) -> bool,
 ) -> Result<(), String> {
-    let result = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            match rx.recv().await {
-                Ok(envelope) if pred(&envelope.event) => return Ok(()),
-                Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(err) => return Err(err.to_string()),
-            }
-        }
-    })
-    .await;
-    match result {
-        Ok(inner) => inner,
-        Err(_) => Err("等待事件超时".into()),
-    }
+    events::wait_event(rx, |env| pred(&env.event)).await?;
+    Ok(())
 }
 
 #[tokio::test]
 async fn creates_session_and_runs_turn() -> Result<(), String> {
-    let Harness {
-        manager,
-        data_dir,
-        dir,
-        ..
-    } = harness().await?;
+    let h = harness().await?;
+    let manager = &h.manager;
     assert!(
         manager
             .create_session(CreateParams {
@@ -127,7 +100,7 @@ async fn creates_session_and_runs_turn() -> Result<(), String> {
                 fast: false,
                 thinking: false,
                 context_tier: None,
-                cwd: Some(dir.to_string_lossy().into()),
+                cwd: h.cwd(),
                 title: None,
                 permission: None,
             })
@@ -162,7 +135,7 @@ async fn creates_session_and_runs_turn() -> Result<(), String> {
     })
     .await?;
     assert!(
-        data_dir
+        h.data_dir
             .join("sessions")
             .join(&no_proj.id)
             .join("workspace")
@@ -176,14 +149,14 @@ async fn creates_session_and_runs_turn() -> Result<(), String> {
     assert_eq!(detail.session.status, SessionStatus::Idle);
     assert_eq!(detail.session.external_id.as_deref(), Some("ext-1"));
     assert_eq!(detail.session.effort.as_deref(), Some("medium"));
-    let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn untitled_session_takes_first_message_as_title() -> Result<(), String> {
-    let Harness { manager, dir, .. } = harness().await?;
-    let cwd = Some(dir.to_string_lossy().into_owned());
+    let h = harness().await?;
+    let manager = &h.manager;
+    let cwd = h.cwd();
     let mut rx = manager.subscribe();
     let untitled = manager
         .create_session(CreateParams {
@@ -240,19 +213,13 @@ async fn untitled_session_takes_first_message_as_title() -> Result<(), String> {
         .await
         .map_err(|err| err.to_string())?;
     assert_eq!(kept.title, "自定义");
-    let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn queues_steers_and_cancels() -> Result<(), String> {
-    let Harness {
-        manager,
-        log,
-        interrupts,
-        dir,
-        ..
-    } = harness().await?;
+    let h = harness().await?;
+    let (manager, log, interrupts) = (&h.manager, &h.log, &h.interrupts);
     let mut rx = manager.subscribe();
     let session = manager
         .create_session(CreateParams {
@@ -262,7 +229,7 @@ async fn queues_steers_and_cancels() -> Result<(), String> {
             fast: false,
             thinking: false,
             context_tier: None,
-            cwd: Some(dir.to_string_lossy().into_owned()),
+            cwd: h.cwd(),
             title: None,
             permission: Some(PermissionMode::Ask),
         })
@@ -337,7 +304,6 @@ async fn queues_steers_and_cancels() -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     assert!(detail.queue.is_empty());
     assert_eq!(detail.session.status, SessionStatus::Idle);
-    let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
 

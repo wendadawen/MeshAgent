@@ -8,16 +8,17 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::super::extra::mock_params;
-use super::{TestResult, question_manager, spawn_child, start_blocked, wait_done, wait_ev};
+use super::{TestResult, question_hub, spawn_child, start_blocked, wait_done, wait_ev};
+use crate::sessions::test_support::mock_delegation_map;
 use crate::sessions::{CreateChildParams, SessionError};
 
 #[tokio::test]
 async fn interrupt_owned_child_rechecks_ownership_and_isolates_unrelated() -> TestResult {
     let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let (m, store, root, work_dir) =
-        question_manager(Some((Arc::clone(&entered), Arc::clone(&release)))).await?;
+    let hub = question_hub(Some((Arc::clone(&entered), Arc::clone(&release)))).await?;
+    let (m, store) = (&hub.manager, &hub.store);
     let mut rx = m.subscribe();
-    let cwd = Some(work_dir.to_string_lossy().into_owned());
+    let cwd = hub.cwd();
 
     let parent_a = m
         .create_session(mock_params(cwd.clone(), None, None))
@@ -25,7 +26,7 @@ async fn interrupt_owned_child_rechecks_ownership_and_isolates_unrelated() -> Te
     let parent_b = m
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
-    let child_a = spawn_child(&m, &parent_a.id, "A直属子", cwd.clone()).await?;
+    let child_a = spawn_child(m, &parent_a.id, "A直属子", cwd.clone()).await?;
     let independent = m.create_session(mock_params(cwd, None, None)).await?;
 
     for sid in [&child_a, &independent.id] {
@@ -52,7 +53,7 @@ async fn interrupt_owned_child_rechecks_ownership_and_isolates_unrelated() -> Te
     }
 
     // `interrupt_session_all` 仅停直属子会话，不影响无关独立会话。
-    let m_bg = Arc::clone(&m);
+    let m_bg = Arc::clone(m);
     let pid = parent_a.id.clone();
     let stop_all = tokio::spawn(async move { m_bg.interrupt_session_all(&pid).await });
     tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;
@@ -75,15 +76,15 @@ async fn interrupt_owned_child_rechecks_ownership_and_isolates_unrelated() -> Te
     assert!(!store.is_auto_continue_paused(&parent_a.id).await?);
 
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn owned_child_question_and_escalate_recheck_ownership_and_archive() -> TestResult {
-    let (m, _store, root, work_dir) = question_manager(None).await?;
+    let hub = question_hub(None).await?;
+    let m = &hub.manager;
     let mut rx = m.subscribe();
-    let cwd = Some(work_dir.to_string_lossy().into_owned());
+    let cwd = hub.cwd();
 
     let parent_a = m
         .create_session(mock_params(cwd.clone(), None, None))
@@ -91,14 +92,11 @@ async fn owned_child_question_and_escalate_recheck_ownership_and_archive() -> Te
     let parent_b = m
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
-    let child_a = spawn_child(&m, &parent_a.id, "A子", cwd.clone()).await?;
-    let child_b = spawn_child(&m, &parent_b.id, "B子", cwd).await?;
+    let child_a = spawn_child(m, &parent_a.id, "A子", cwd.clone()).await?;
+    let child_b = spawn_child(m, &parent_b.id, "B子", cwd).await?;
 
-    m.set_delegated_models(std::collections::BTreeMap::from([(
-        ProviderKind::Mock,
-        vec!["fake-model".into()],
-    )]))
-    .await;
+    m.set_delegated_models(mock_delegation_map(&["fake-model"]))
+        .await;
     for (pid, cid) in [(&parent_a.id, &child_a), (&parent_b.id, &child_b)] {
         m.dispatch_collab_turn(pid, cid, Uuid::new_v4(), "ask")
             .await?;
@@ -169,7 +167,6 @@ async fn owned_child_question_and_escalate_recheck_ownership_and_archive() -> Te
     ));
 
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
 
@@ -177,15 +174,15 @@ async fn owned_child_question_and_escalate_recheck_ownership_and_archive() -> Te
 async fn archive_forbids_direct_child_and_preserves_legacy_workspace() -> TestResult {
     let h = super::super::harness().await?;
     let (m, mut rx) = (&h.manager, h.manager.subscribe());
-    let cwd = Some(h.dir.to_string_lossy().into_owned());
+    let cwd = h.cwd();
 
     let parent = m
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
     let legacy_child_id = Uuid::new_v4().to_string();
-    let legacy_cwd = h.dir.join("legacy-user-dir");
+    let legacy_cwd = h.work_dir.join("legacy-user-dir");
     let legacy_wt_dir = h
-        .dir
+        .work_dir
         .join("sessions")
         .join(&legacy_child_id)
         .join("worktree");
@@ -278,6 +275,5 @@ async fn archive_forbids_direct_child_and_preserves_legacy_workspace() -> TestRe
     );
 
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }

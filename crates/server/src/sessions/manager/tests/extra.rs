@@ -25,18 +25,13 @@ pub(super) fn mock_params(
 
 #[tokio::test]
 async fn approval_and_interrupt_hold_queue() -> TestResult {
-    let Harness {
-        manager,
-        log,
-        interrupts,
-        approvals,
-        dir,
-        ..
-    } = harness().await?;
+    let h = harness().await?;
+    let (manager, log, interrupts, approvals) = (&h.manager, &h.log, &h.interrupts, &h.approvals);
     let mut rx = manager.subscribe();
-    let cwd = Some(dir.to_string_lossy().into_owned());
-    let session = manager.create_session(mock_params(cwd, None, None)).await?;
-    send_hold(&manager, &mut rx, &session.id, "block").await?;
+    let session = manager
+        .create_session(mock_params(h.cwd(), None, None))
+        .await?;
+    send_hold(manager, &mut rx, &session.id, "block").await?;
     let (queued, queue_id) = manager
         .send_message(&session.id, "later", Vec::new(), false)
         .await?;
@@ -65,7 +60,7 @@ async fn approval_and_interrupt_hold_queue() -> TestResult {
         .await?;
     assert_eq!(removed, detail.queue[0]);
 
-    send_hold(&manager, &mut rx, &session.id, "block").await?;
+    send_hold(manager, &mut rx, &session.id, "block").await?;
     let pending = manager.get_session_detail(&session.id, None).await?;
     assert_eq!(pending.session.status, SessionStatus::WaitingApproval);
     assert_eq!(pending.pending_approvals.len(), 1);
@@ -80,38 +75,34 @@ async fn approval_and_interrupt_hold_queue() -> TestResult {
         approvals.lock().await.clone(),
         vec![("ap-1".into(), ApprovalDecision::Allow)]
     );
-    let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn compact_runs_lifecycle_and_rejects_busy() -> TestResult {
-    let Harness { manager, dir, .. } = harness().await?;
+    let h = harness().await?;
+    let manager = &h.manager;
     let mut rx = manager.subscribe();
-    let cwd = Some(dir.to_string_lossy().into_owned());
-    let session = manager.create_session(mock_params(cwd, None, None)).await?;
+    let session = manager
+        .create_session(mock_params(h.cwd(), None, None))
+        .await?;
     manager.compact_session(&session.id).await?;
     wait_ok(&mut rx).await?;
     let detail = manager.get_session_detail(&session.id, None).await?;
     assert_eq!(detail.session.status, SessionStatus::Idle);
     assert_eq!(detail.session.context_used, Some(32));
 
-    send_hold(&manager, &mut rx, &session.id, "block").await?;
+    send_hold(manager, &mut rx, &session.id, "block").await?;
     assert!(manager.compact_session(&session.id).await.is_err());
 
-    let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn compact_rejects_unsupported_provider_without_fake_failed_turn() -> TestResult {
-    let Harness {
-        manager,
-        dir,
-        opens,
-        ..
-    } = harness().await?;
-    let mut params = mock_params(Some(dir.to_string_lossy().into_owned()), None, None);
+    let h = harness().await?;
+    let (manager, opens) = (&h.manager, &h.opens);
+    let mut params = mock_params(h.cwd(), None, None);
     params.provider = ProviderKind::Claude;
     let session = manager.create_session(params).await?;
     let mut rx = manager.subscribe();
@@ -128,30 +119,28 @@ async fn compact_rejects_unsupported_provider_without_fake_failed_turn() -> Test
     assert!(opens.lock().await.is_empty(), "不支持压缩时不应拉起驱动");
     assert!(rx.try_recv().is_err(), "不应广播任何回合事件");
 
-    let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn archive_and_idle_reap_release_idle_drivers_but_keep_busy() -> TestResult {
-    let Harness {
-        manager, dir, log, ..
-    } = harness().await?;
+    let h = harness().await?;
+    let (manager, log) = (&h.manager, &h.log);
     let mut rx = manager.subscribe();
-    let cwd = Some(dir.to_string_lossy().into_owned());
+    let cwd = h.cwd();
     let idle_s = manager
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
     let busy_s = manager.create_session(mock_params(cwd, None, None)).await?;
 
-    run_ok(&manager, &mut rx, &idle_s.id, "hello").await?;
-    send_hold(&manager, &mut rx, &busy_s.id, "block").await?;
+    run_ok(manager, &mut rx, &idle_s.id, "hello").await?;
+    send_hold(manager, &mut rx, &busy_s.id, "block").await?;
 
     assert_eq!(manager.reap_idle_drivers(Duration::ZERO).await, 1);
     assert!(manager.driver_of(&idle_s.id).await.is_none());
     assert!(manager.driver_of(&busy_s.id).await.is_some());
 
-    run_ok(&manager, &mut rx, &idle_s.id, "again").await?;
+    run_ok(manager, &mut rx, &idle_s.id, "again").await?;
     assert!(manager.driver_of(&idle_s.id).await.is_some());
 
     manager.archive_session(&idle_s.id, true).await?;
@@ -161,18 +150,18 @@ async fn archive_and_idle_reap_release_idle_drivers_but_keep_busy() -> TestResul
     manager.shutdown_all().await;
     assert!(manager.driver_of(&busy_s.id).await.is_none());
 
-    let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn sleep_preserves_thread_and_history_and_rejects_busy() -> TestResult {
-    let Harness { manager, dir, .. } = harness().await?;
+    let h = harness().await?;
+    let manager = &h.manager;
     let mut rx = manager.subscribe();
     let session = manager
         .create_session(mock_params(None, None, None))
         .await?;
-    run_ok(&manager, &mut rx, &session.id, "first").await?;
+    run_ok(manager, &mut rx, &session.id, "first").await?;
     let before = manager.get_session(&session.id).await?;
     assert!(before.external_id.is_some());
     let slept = manager.sleep_session(&session.id).await?;
@@ -186,29 +175,28 @@ async fn sleep_preserves_thread_and_history_and_rejects_busy() -> TestResult {
             .iter()
             .any(|env| matches!(&env.event, Event::UserMessage { text, .. } if text == "first"))
     );
-    send_hold(&manager, &mut rx, &session.id, "block").await?;
+    send_hold(manager, &mut rx, &session.id, "block").await?;
     assert!(manager.sleep_session(&session.id).await.is_err());
     assert!(manager.driver_of(&session.id).await.is_some());
     manager.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn get_session_detail_paginates_on_turn_boundaries() -> TestResult {
-    let Harness { manager, dir, .. } = harness().await?;
+    let h = harness().await?;
+    let manager = &h.manager;
     let mut rx = manager.subscribe();
-    let cwd = Some(dir.to_string_lossy().into_owned());
     let session = manager
         .create_session(mock_params(
-            cwd,
+            h.cwd(),
             Some("分页测试".into()),
             Some(PermissionMode::Auto),
         ))
         .await?;
 
     for prompt in ["第一轮", "第二轮", "第三轮"] {
-        run_ok(&manager, &mut rx, &session.id, prompt).await?;
+        run_ok(manager, &mut rx, &session.id, prompt).await?;
     }
 
     let full = manager.get_session_detail(&session.id, Some(200)).await?;
@@ -241,26 +229,23 @@ async fn get_session_detail_paginates_on_turn_boundaries() -> TestResult {
         full.events.iter().map(|e| e.seq).collect::<Vec<_>>()
     );
     manager.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn switch_agent_is_idempotent_and_sends_direct_turns() -> TestResult {
-    let Harness {
-        manager, log, dir, ..
-    } = harness().await?;
+    let h = harness().await?;
+    let (manager, log) = (&h.manager, &h.log);
     let mut rx = manager.subscribe();
-    let cwd = Some(dir.to_string_lossy().into_owned());
     let session = manager
         .create_session(mock_params(
-            cwd,
+            h.cwd(),
             Some("切号幂等测试".into()),
             Some(PermissionMode::Auto),
         ))
         .await?;
 
-    run_ok(&manager, &mut rx, &session.id, "原始需求：第一轮对话").await?;
+    run_ok(manager, &mut rx, &session.id, "原始需求：第一轮对话").await?;
 
     // 切到不同模型：写入一次 AgentSwitched，重复切换幂等短路
     let switch = || crate::sessions::SwitchAgentParams {
@@ -293,8 +278,8 @@ async fn switch_agent_is_idempotent_and_sends_direct_turns() -> TestResult {
         matches!(e, Event::TurnFinished { ok: false, .. })
     })
     .await?;
-    run_ok(&manager, &mut rx, &session.id, "重试继续").await?;
-    run_ok(&manager, &mut rx, &session.id, "后续正常对话").await?;
+    run_ok(manager, &mut rx, &session.id, "重试继续").await?;
+    run_ok(manager, &mut rx, &session.id, "后续正常对话").await?;
 
     let sent = log.lock().await.clone();
     assert_eq!(
@@ -308,18 +293,17 @@ async fn switch_agent_is_idempotent_and_sends_direct_turns() -> TestResult {
     );
 
     manager.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn pin_session_syncs_without_bumping_updated_at_and_clears_on_archive() -> TestResult {
-    let Harness { manager, dir, .. } = harness().await?;
+    let h = harness().await?;
+    let manager = &h.manager;
     let mut rx = manager.subscribe();
-    let cwd = Some(dir.to_string_lossy().into_owned());
     let session = manager
         .create_session(mock_params(
-            cwd,
+            h.cwd(),
             Some("置顶测试".into()),
             Some(PermissionMode::Auto),
         ))
@@ -354,7 +338,7 @@ async fn pin_session_syncs_without_bumping_updated_at_and_clears_on_archive() ->
     assert!(u.pinned_at.is_none());
 
     // 完成一轮对话自动置 unread=true，跨端 mark_session_read 消除未读且不改 updated_at
-    run_ok(&manager, &mut rx, &session.id, "测一下已读同步").await?;
+    run_ok(manager, &mut rx, &session.id, "测一下已读同步").await?;
     let after_turn = manager.get_session_detail(&session.id, None).await?;
     assert!(after_turn.session.unread);
     let finished_at = after_turn.session.updated_at;
@@ -369,7 +353,6 @@ async fn pin_session_syncs_without_bumping_updated_at_and_clears_on_archive() ->
     .await?;
 
     manager.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
 
@@ -437,8 +420,7 @@ async fn wait_ok(rx: &mut EventRx) -> TestResult {
 }
 
 async fn send_hold(m: &SessionManager, rx: &mut EventRx, sid: &str, text: &str) -> TestResult {
-    m.send_message(sid, text, Vec::new(), false).await?;
-    wait_event(rx, |e| matches!(e, Event::ApprovalRequested { .. })).await?;
+    events::start_blocked(m, rx, sid, text).await?;
     Ok(())
 }
 
@@ -451,21 +433,18 @@ async fn run_ok(m: &SessionManager, rx: &mut EventRx, sid: &str, text: &str) -> 
 async fn codex_auto_compact_percent_lifecycle() -> TestResult {
     use ProviderKind as P;
     use std::collections::BTreeMap;
-    let root = std::env::temp_dir().join(format!("mesh-pct-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir_all(&root).await?;
     let launches = Arc::new(Mutex::new(Vec::new()));
-    let mut reg = ProviderRegistry::new();
-    for kind in [P::Codex, P::Claude] {
-        reg.register(Arc::new(FakeDriver {
-            auto_compacts: Some(Arc::clone(&launches)),
-            ..FakeDriver::new(kind)
-        }));
-    }
-    let m = SessionManager::new(
-        Arc::new(SqliteStore::open_in_memory().await?),
-        Arc::new(reg),
-        root.clone(),
-    );
+    let drivers: Vec<Arc<dyn SessionDriver>> = [P::Codex, P::Claude]
+        .into_iter()
+        .map(|kind| {
+            Arc::new(FakeDriver::from_config(FakeDriverConfig {
+                auto_compacts: Some(Arc::clone(&launches)),
+                ..FakeDriverConfig::new(kind)
+            })) as Arc<dyn SessionDriver>
+        })
+        .collect();
+    let hub = TestHub::with_drivers("pct", drivers).await?;
+    let m = &hub.manager;
     m.set_auto_compact(BTreeMap::from([
         (P::Codex, "85%".into()),
         (P::Claude, "85%".into()),
@@ -478,18 +457,18 @@ async fn codex_auto_compact_percent_lifecycle() -> TestResult {
         ..mock_params(None, None, None)
     };
     let cs = m.create_session(params(P::Claude)).await?;
-    run_ok(&m, &mut rx, &cs.id, "hi").await?;
+    run_ok(m, &mut rx, &cs.id, "hi").await?;
     let s = m.create_session(params(P::Codex)).await?;
-    run_ok(&m, &mut rx, &s.id, "win").await?;
+    run_ok(m, &mut rx, &s.id, "win").await?;
     assert_eq!(m.get_session(&s.id).await?.context_limit, 258_400);
     // 首轮窗口未知走原生默认；次轮已知窗口换算为 219640；第三轮复用不重开。
-    run_ok(&m, &mut rx, &s.id, "next").await?;
-    run_ok(&m, &mut rx, &s.id, "reuse").await?;
+    run_ok(m, &mut rx, &s.id, "next").await?;
+    run_ok(m, &mut rx, &s.id, "reuse").await?;
     // 空闲切模型后清空窗口并卸载旧驱动，新轮不沿用旧阈值。
     let switched = m.set_model(&s.id, "m-b", None, None, None, None).await?;
     assert_eq!(switched.context_limit, 0);
     assert!(m.driver_of(&s.id).await.is_none());
-    send_hold(&m, &mut rx, &s.id, "hold").await?;
+    send_hold(m, &mut rx, &s.id, "hold").await?;
     // 运行中切回 m-a，旧轮收尾上报的 400_000 不得污染新模型窗口。
     m.set_model(&s.id, "m-a", None, None, None, None).await?;
     m.respond_approval(&s.id, "ap-hold", ApprovalDecision::Allow)
@@ -500,7 +479,7 @@ async fn codex_auto_compact_percent_lifecycle() -> TestResult {
     for (val, msg) in [("off", "off-turn"), ("900000", "abs-turn")] {
         m.set_auto_compact(BTreeMap::from([(P::Codex, val.into())]))
             .await;
-        run_ok(&m, &mut rx, &s.id, msg).await?;
+        run_ok(m, &mut rx, &s.id, msg).await?;
     }
     let want = vec![
         (P::Claude, Some("85%".into())),
@@ -512,26 +491,17 @@ async fn codex_auto_compact_percent_lifecycle() -> TestResult {
     ];
     assert_eq!(*launches.lock().await, want);
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn mcp_dirty_marked_while_busy_detaches_driver_once_turn_finishes() -> TestResult {
-    let dir = std::env::temp_dir().join(format!("mesh-mcp-dirty-{}", uuid::Uuid::new_v4()));
-    let (data_dir, work_dir) = (dir.join("data"), dir.join("work"));
-    tokio::fs::create_dir_all(&data_dir).await?;
-    tokio::fs::create_dir_all(&work_dir).await?;
-    let mut providers = ProviderRegistry::new();
-    providers.register(Arc::new(mesh_providers::MockDriver::new()));
-    let manager = SessionManager::new(
-        Arc::new(SqliteStore::open_in_memory().await?),
-        Arc::new(providers),
-        data_dir,
-    );
+    let hub = TestHub::with_mock("mcp-dirty").await?;
+    let manager = &hub.manager;
     let mut rx = manager.subscribe();
-    let cwd = Some(work_dir.to_string_lossy().into_owned());
-    let s = manager.create_session(mock_params(cwd, None, None)).await?;
+    let s = manager
+        .create_session(mock_params(hub.cwd(), None, None))
+        .await?;
     manager
         .send_message(&s.id, "[slow] busy", vec![], false)
         .await?;
@@ -545,7 +515,6 @@ async fn mcp_dirty_marked_while_busy_detaches_driver_once_turn_finishes() -> Tes
     .await?;
     assert!(manager.driver_of(&s.id).await.is_none());
     manager.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
 
@@ -583,6 +552,5 @@ async fn history_byte_budget_returns_latest_tail_and_cursor_keeps_every_event() 
     let (tail, trimmed) = h.store.finish_history_page(page.events, 1).await?;
     assert!(trimmed && tail.len() == 1 && tail[0].seq == seqs[1]);
     assert!(!h.store.finish_history_page(tail, 1).await?.1);
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }
