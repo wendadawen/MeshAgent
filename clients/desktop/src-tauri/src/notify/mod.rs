@@ -18,7 +18,9 @@ use std::time::Duration;
 use mesh_connector::notify::{EXTRA_TARGET_KEY, TAP_ACTION_ID};
 pub use mesh_connector::notify::{NotificationRelay, NotifyTarget};
 use mesh_connector::{BRIDGE_EVENT_NAME, BridgeEventDto, FileHubStore};
-use mesh_protocol::{Event, EventEnvelope};
+#[cfg(target_os = "macos")]
+use mesh_protocol::Event;
+use mesh_protocol::EventEnvelope;
 use tauri::{AppHandle, Emitter};
 #[cfg(not(target_os = "macos"))]
 use tauri_plugin_notification::{ActionPerformed, NotificationExt};
