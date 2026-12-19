@@ -60,15 +60,14 @@ pub(super) async fn reopen_if_active(state: &AppState, session_id: &str) {
 }
 
 /// 根会话归档时释放托管后台任务、凭据、CDP 代理归属、在途网页推流与干净的受管 Worktree。
-pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str, committed: bool) {
+pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str) {
     let archived_session = match state.sessions.get_stored_session(session_id).await {
-        Ok(Some(session)) if session.archived => Some(session),
-        Ok(_) if committed => None,
+        Ok(Some(session)) if session.archived => session,
+        Ok(_) => return,
         Err(err) => {
             tracing::warn!(session_id, %err, "核实归档提交状态失败");
             return;
         }
-        _ => return,
     };
     state.bg_mcp.revoke_session(session_id);
     if let Some(proxy) = &state.web_proxy {
@@ -91,9 +90,11 @@ pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str, comm
             Err(err) => tracing::warn!(session_id, %err, "归档后查询子会话资源失败"),
         }
     });
-    if let Some(session) = archived_session
-        && session.parent_id.is_none()
-        && let Some(cwd) = session.cwd.as_deref().filter(|s| !s.trim().is_empty())
+    if archived_session.parent_id.is_none()
+        && let Some(cwd) = archived_session
+            .cwd
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
     {
         match active_session_cwds(state).await {
             Ok(active_cwds) => {
@@ -470,5 +471,62 @@ mod tests {
         assert!(!state.bg_tasks.is_session_closed("p-reopen"));
         assert!(!state.bg_tasks.is_session_closed("c-ok"));
         assert!(state.bg_tasks.is_session_closed("c-arch"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_archive_unarchive_never_leaves_active_session_closed() {
+        let (_dir, state) = crate::gateway::tests::test_app_state().await.unwrap();
+        let parent = crate::gateway::tests::new_test_session(&state).await;
+        let child = crate::gateway::tests::new_test_child(&state, &parent.id).await;
+        state
+            .store
+            .append_event(
+                Some(&child.id),
+                mesh_protocol::Event::UserMessage {
+                    text: "child history".into(),
+                    images: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+
+        // 并发交替发起多组归档与解档任务，全部按 session_id 原子串行，状态与 bg_tasks 闸门必须始终一致。
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            handles.push(crate::gateway::router::spawn_archive(
+                state.clone(),
+                parent.id.clone(),
+                i % 2 == 0,
+            ));
+        }
+        for h in handles {
+            let _ = h.await.unwrap();
+        }
+        let stored = state.store.get_session(&parent.id).await.unwrap().unwrap();
+        assert_eq!(
+            state.bg_tasks.is_session_closed(&parent.id),
+            stored.archived
+        );
+        assert_eq!(state.bg_tasks.is_session_closed(&child.id), stored.archived);
+
+        // 最终解档后，父子会话均可正常调度后台定时任务，且 cleanup_if_archived 绝不误封活跃会话。
+        let _ = crate::gateway::router::spawn_archive(state.clone(), parent.id.clone(), false)
+            .await
+            .unwrap();
+        cleanup_if_archived(&state, &parent.id).await;
+        assert!(
+            state
+                .bg_tasks
+                .schedule_timer(&parent.id, None, 60, "parent-ok".into())
+                .await
+                .is_ok()
+        );
+        assert!(
+            state
+                .bg_tasks
+                .schedule_timer(&child.id, None, 60, "child-ok".into())
+                .await
+                .is_ok()
+        );
     }
 }

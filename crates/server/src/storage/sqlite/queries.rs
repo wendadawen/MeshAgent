@@ -4,7 +4,9 @@ use futures_util::TryStreamExt;
 use mesh_protocol::{ErrorCode, ErrorPayload, Event, EventEnvelope, Session};
 use sqlx::SqlitePool;
 
-use super::attachments::{PreparedEvent, cleanup_unreferenced_blobs, encode_for_storage};
+use super::attachments::{
+    BlobTracker, PreparedEvent, cleanup_unreferenced_blobs, encode_for_storage,
+};
 use super::codec::{EventRow, codec_err, insert_prepared_event, query_err, write_session};
 use super::collab::close_running_turns;
 use crate::storage::traits::{AgentProfile, StoreError};
@@ -60,6 +62,7 @@ enum SessionTxExtra {
 /// 若预编码中断或事务回滚，立即回收本次新建且未被数据库引用的附件文件。
 async fn write_session_and_events(
     pool: &SqlitePool,
+    tracker: &BlobTracker,
     attachments_dir: Option<&std::path::Path>,
     session: &Session,
     events: Vec<Event>,
@@ -69,7 +72,7 @@ async fn write_session_and_events(
     let mut created_blobs = Vec::new();
     let mut blob_guards = Vec::new();
     for event in events {
-        match encode_for_storage(attachments_dir, event).await {
+        match encode_for_storage(pool, tracker, attachments_dir, event).await {
             Ok(mut prepared) => {
                 created_blobs.extend(prepared.created_blobs.iter().cloned());
                 blob_guards.append(&mut prepared.blob_guards);
@@ -78,7 +81,7 @@ async fn write_session_and_events(
             Err(err) => {
                 drop(blob_guards);
                 drop(prepared_events);
-                cleanup_unreferenced_blobs(pool, &created_blobs).await;
+                cleanup_unreferenced_blobs(pool, tracker, &created_blobs).await;
                 return Err(err);
             }
         }
@@ -123,7 +126,7 @@ async fn write_session_and_events(
     // 事务已提交或已回滚：先释放本事务守卫，再清理无任何其他活跃守卫与已提交引用的孤儿附件。
     drop(blob_guards);
     if tx_res.is_err() {
-        cleanup_unreferenced_blobs(pool, &created_blobs).await;
+        cleanup_unreferenced_blobs(pool, tracker, &created_blobs).await;
     }
     tx_res
 }
@@ -131,6 +134,7 @@ async fn write_session_and_events(
 /// 在单个 `BEGIN IMMEDIATE` 事务内原子写入会话快照、各 Agent 线程档案与切换事件。
 pub(super) async fn save_session_switch_events(
     pool: &SqlitePool,
+    tracker: &BlobTracker,
     attachments_dir: Option<&std::path::Path>,
     session: &Session,
     profiles: &[AgentProfile],
@@ -142,6 +146,7 @@ pub(super) async fn save_session_switch_events(
         .map_err(codec_err)?;
     write_session_and_events(
         pool,
+        tracker,
         attachments_dir,
         session,
         events,
@@ -179,6 +184,7 @@ pub(super) async fn scan_session_telemetry_events(
 /// 在单个 `BEGIN IMMEDIATE` 事务内原子写入会话快照、可选解除自动继续暂停标记并追加多条会话事件。
 pub(super) async fn save_session_events_and_resume(
     pool: &SqlitePool,
+    tracker: &BlobTracker,
     attachments_dir: Option<&std::path::Path>,
     session: &Session,
     events: Vec<Event>,
@@ -189,13 +195,14 @@ pub(super) async fn save_session_events_and_resume(
     } else {
         SessionTxExtra::None
     };
-    write_session_and_events(pool, attachments_dir, session, events, extra).await
+    write_session_and_events(pool, tracker, attachments_dir, session, events, extra).await
 }
 
 /// 启动恢复：在单个 `BEGIN IMMEDIATE` 事务内复位忙碌会话、为每个被复位会话落盘中断收尾事件并闭合运行中协作轮次。
 /// 任一步失败整体回滚，保证“状态已复位但缺收尾事件”的中间态不会落盘；重复调用无忙碌会话时为空操作。
 pub(super) async fn reset_busy_sessions(
     pool: &SqlitePool,
+    tracker: &BlobTracker,
     now: i64,
 ) -> Result<Vec<String>, StoreError> {
     let mut tx = pool
@@ -226,7 +233,7 @@ pub(super) async fn reset_busy_sessions(
             provider: None,
             usage: None,
         };
-        let prepared = encode_for_storage(None, event).await?;
+        let prepared = encode_for_storage(pool, tracker, None, event).await?;
         insert_prepared_event(&mut *tx, Some(id), prepared).await?;
     }
     close_running_turns(&mut tx, None, now).await?;

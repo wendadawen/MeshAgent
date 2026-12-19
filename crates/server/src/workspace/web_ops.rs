@@ -50,6 +50,30 @@ impl WebPreviewManager {
             == Some(owner_id)
     }
 
+    /// 若 `opener_id` 归属 `owner_id` 且 `target_id` 尚未归属其他会话，则继承登记归属（用于弹窗/`window.open`）。
+    pub(in crate::workspace) fn try_inherit_tab_owner(
+        &self,
+        target_id: &str,
+        opener_id: &str,
+        owner_id: &str,
+    ) -> bool {
+        if target_id.is_empty() || opener_id.is_empty() || owner_id.is_empty() {
+            return false;
+        }
+        let mut quota = self.quota.lock().unwrap_or_else(|e| e.into_inner());
+        if quota.owner_of(opener_id) != Some(owner_id) {
+            return false;
+        }
+        match quota.owner_of(target_id) {
+            Some(existing) if existing == owner_id => true,
+            Some(existing) if !existing.is_empty() => false,
+            _ => {
+                quota.record_tab(target_id, owner_id, now_millis());
+                true
+            }
+        }
+    }
+
     /// 核实标签归属权：若已明确归属其他会话则拒绝；无归属的初创空白页允许当前会话认领。
     pub(super) fn verify_or_claim_target_owner(
         &self,

@@ -242,40 +242,19 @@ fn null_device() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
-fn read_regular_text(path: &Path, max_bytes: u64) -> Option<String> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
-        return None;
+fn configure_isolated_git_env(cmd: &mut Command) {
+    for key in STRIPPED_GIT_ENV {
+        cmd.env_remove(key);
     }
-    std::fs::read_to_string(path).ok()
-}
-
-fn is_real_dir(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
-}
-
-fn parse_git_config_value(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(inner) = trimmed.strip_prefix('"') {
-        let mut out = String::new();
-        let mut escaped = false;
-        for ch in inner.chars() {
-            if escaped {
-                out.push(ch);
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                break;
-            } else {
-                out.push(ch);
-            }
-        }
-        return out.trim().to_owned();
-    }
-    let end = trimmed.find(['#', ';']).unwrap_or(trimmed.len());
-    trimmed[..end].trim().to_owned()
+    let null_dev = null_device();
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("GCM_INTERACTIVE", "never")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_dev)
+        .env("LC_ALL", "C");
 }
 
 fn push_filter_disables(
@@ -308,112 +287,121 @@ fn push_diff_disables(
     }
 }
 
-/// 递归扫描仓库本地 `.git/config`、`commondir` 及 `[include]`/`[includeIf]` 引入的配置文件，
-/// 收集全部 `[filter "<name>"]` 与 `[diff "<name>"]` 驱动名并通过 `-c` 显式置空，阻断恶意仓库外部命令执行。
-fn collect_repo_driver_disables(dir: &Path) -> Vec<String> {
-    use std::collections::{HashSet, VecDeque};
-    const MAX_CONFIG_BYTES: u64 = 256 * 1024;
-    const MAX_POINTER_BYTES: u64 = 4096;
-    const MAX_INCLUDE_DEPTH: usize = 8;
-    const MAX_CONFIG_FILES: usize = 64;
-
-    let mut git_dir = None;
-    let mut cur = Some(dir);
-    while let Some(d) = cur {
-        let dot_git = d.join(".git");
-        if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
-            if !meta.file_type().is_symlink() && meta.is_dir() {
-                git_dir = Some(dot_git);
-                break;
-            }
-            if let Some(text) = read_regular_text(&dot_git, MAX_POINTER_BYTES)
-                && let Some(raw) = text.trim().strip_prefix("gitdir:")
-            {
-                let p = PathBuf::from(raw.trim());
-                let resolved = if p.is_absolute() { p } else { d.join(p) };
-                if is_real_dir(&resolved) {
-                    git_dir = Some(resolved);
-                }
-                break;
-            }
-        }
-        cur = d.parent();
-    }
-    let Some(gdir) = git_dir else {
-        return Vec::new();
-    };
-    let mut queue = VecDeque::from([(gdir.join("config"), 0usize)]);
-    if let Some(cd_raw) = read_regular_text(&gdir.join("commondir"), MAX_POINTER_BYTES) {
-        let trimmed = cd_raw.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            let common = if p.is_absolute() { p } else { gdir.join(p) };
-            if is_real_dir(&common) {
-                queue.push_back((common.join("config"), 0));
-            }
-        }
-    }
-
-    let mut visited = HashSet::new();
-    let mut seen_drivers = HashSet::new();
+fn parse_driver_disables(raw: &[u8]) -> Result<Vec<String>, WorkspaceError> {
+    let mut seen = std::collections::HashSet::new();
     let mut args = Vec::new();
-    while let Some((cfg, depth)) = queue.pop_front() {
-        if visited.len() >= MAX_CONFIG_FILES {
-            break;
-        }
-        let key = std::fs::canonicalize(&cfg).unwrap_or_else(|_| cfg.clone());
-        if !visited.insert(key) {
+    for record in raw.split(|&b| b == 0) {
+        if record.is_empty() {
             continue;
         }
-        let Some(content) = read_regular_text(&cfg, MAX_CONFIG_BYTES) else {
-            continue;
-        };
-        let mut cur_section = String::new();
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-                continue;
-            }
-            if let Some(rest) = trimmed.strip_prefix('[')
-                && let Some(close_idx) = rest.find(']')
+        let key_bytes = record.split(|&b| b == b'\n').next().unwrap_or(record);
+        let key = std::str::from_utf8(key_bytes).map_err(|_| {
+            WorkspaceError::Git("仓库包含非 UTF-8 的 Git 驱动配置，已拒绝执行".into())
+        })?;
+        if let Some(rest) = key.strip_prefix("filter.") {
+            if let Some((sub, _)) = rest.rsplit_once('.')
+                && !sub.is_empty()
             {
-                let inner = &rest[..close_idx];
-                let mut parts = inner.splitn(2, char::is_whitespace);
-                let section = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-                let sub = parts.next().unwrap_or("").trim().trim_matches('"').trim();
-                cur_section = section.clone();
-                if sub.is_empty() || sub.contains('\n') || sub.contains('\r') || sub.contains('=') {
-                    continue;
+                if sub.contains(['=', '\n', '\r', '\0']) {
+                    return Err(WorkspaceError::Git(
+                        "仓库包含无法安全禁用的 Git filter 驱动名，已拒绝执行".into(),
+                    ));
                 }
-                if section == "filter" {
-                    push_filter_disables(sub, &mut seen_drivers, &mut args);
-                } else if section == "diff" {
-                    push_diff_disables(sub, &mut seen_drivers, &mut args);
-                }
-                continue;
+                push_filter_disables(sub, &mut seen, &mut args);
             }
-            if depth < MAX_INCLUDE_DEPTH
-                && matches!(cur_section.as_str(), "include" | "includeif")
-                && let Some((k, v)) = trimmed.split_once('=')
-                && k.trim().eq_ignore_ascii_case("path")
-            {
-                let inc_val = parse_git_config_value(v);
-                if inc_val.is_empty() {
-                    continue;
-                }
-                let p = PathBuf::from(&inc_val);
-                let resolved = if p.is_absolute() {
-                    p
-                } else if let Some(parent) = cfg.parent() {
-                    parent.join(p)
-                } else {
-                    continue;
-                };
-                queue.push_back((resolved, depth + 1));
+        } else if let Some(rest) = key.strip_prefix("diff.")
+            && let Some((sub, _)) = rest.rsplit_once('.')
+            && !sub.is_empty()
+        {
+            if sub.contains(['=', '\n', '\r', '\0']) {
+                return Err(WorkspaceError::Git(
+                    "仓库包含无法安全禁用的 Git diff 驱动名，已拒绝执行".into(),
+                ));
             }
+            push_diff_disables(sub, &mut seen, &mut args);
         }
     }
-    args
+    Ok(args)
+}
+
+/// 由 `git config` 作为单一真源在只读隔离环境下枚举仓库生效的全部 `filter.*`/`diff.*` 驱动并置空禁用；
+/// 任何配置损坏、超限、超时或异常退出一律 fail-closed，拒绝执行后续 `git` 命令。
+async fn collect_repo_driver_disables(
+    dir: &Path,
+    timeout: Duration,
+) -> Result<Vec<String>, WorkspaceError> {
+    let mut cmd = Command::new("git");
+    configure_isolated_git_env(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args([
+            "--no-pager",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.pager=cat",
+            "-C",
+        ])
+        .arg(dir)
+        .args([
+            "config",
+            "--includes",
+            "--null",
+            "--get-regexp",
+            r"^(filter|diff)\.",
+        ])
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| WorkspaceError::Git(format!("启动 git config 失败: {err}")))?;
+    let result = tokio::time::timeout(timeout, async {
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::other("缺少标准输出管道"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| std::io::Error::other("缺少错误输出管道"))?;
+        let (out, err, truncated) = read_pipes(stdout, stderr).await?;
+        let status = if truncated {
+            None
+        } else {
+            Some(child.wait().await?)
+        };
+        Ok::<_, std::io::Error>((out, err, truncated, status))
+    })
+    .await;
+    if !matches!(result, Ok(Ok((_, _, false, Some(_))))) {
+        mesh_execution::terminate(&mut child).await;
+    }
+    let (out, err, truncated, status) = result
+        .map_err(|_| WorkspaceError::Git("探测仓库 Git 驱动配置超时".into()))?
+        .map_err(|err| WorkspaceError::Git(format!("探测仓库 Git 驱动配置失败: {err}")))?;
+    if truncated {
+        return Err(WorkspaceError::Git(
+            "仓库 Git 驱动配置输出超过安全上限，已拒绝执行".into(),
+        ));
+    }
+    match status.and_then(|s| s.code()) {
+        Some(0) => parse_driver_disables(&out),
+        Some(1) if out.is_empty() && err.iter().all(u8::is_ascii_whitespace) => Ok(Vec::new()),
+        code => {
+            let detail = String::from_utf8_lossy(&err).trim().to_owned();
+            let reason = if detail.is_empty() {
+                format!("退出码 {code:?}")
+            } else {
+                detail
+            };
+            Err(WorkspaceError::Git(format!(
+                "仓库 Git 配置安全检查失败（已拒绝执行）: {reason}"
+            )))
+        }
+    }
 }
 
 pub(super) async fn run_git_io(
@@ -422,60 +410,50 @@ pub(super) async fn run_git_io(
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<GitOut, WorkspaceError> {
-    let driver_disables = collect_repo_driver_disables(dir);
+    let driver_disables = collect_repo_driver_disables(dir, timeout).await?;
     let mut cmd = Command::new("git");
-    for key in STRIPPED_GIT_ENV {
-        cmd.env_remove(key);
-    }
+    configure_isolated_git_env(&mut cmd);
     let null_dev = null_device();
-    cmd.env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "")
-        .env("GCM_INTERACTIVE", "never")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_ATTR_NOSYSTEM", "1")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", null_dev)
-        .env("LC_ALL", "C")
-        .stdin(if stdin_bytes.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .args([
-            "-c",
-            "core.pager=cat",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.quotepath=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "-c",
-            "diff.noprefix=false",
-            "-c",
-            "diff.external=",
-            "-c",
-            "core.sshCommand=false",
-            "-c",
-            "protocol.ext.allow=never",
-            "-c",
-            "filter.lfs.clean=",
-            "-c",
-            "filter.lfs.smudge=",
-            "-c",
-            "filter.lfs.process=",
-            "-c",
-            &format!("core.attributesFile={null_dev}"),
-            "-c",
-            &format!("core.hooksPath={null_dev}"),
-        ])
-        .args(&driver_disables)
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .kill_on_drop(true);
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .args([
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "core.sshCommand=false",
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "filter.lfs.clean=",
+        "-c",
+        "filter.lfs.smudge=",
+        "-c",
+        "filter.lfs.process=",
+        "-c",
+        &format!("core.attributesFile={null_dev}"),
+        "-c",
+        &format!("core.hooksPath={null_dev}"),
+    ])
+    .args(&driver_disables)
+    .arg("-C")
+    .arg(dir)
+    .args(args)
+    .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
 

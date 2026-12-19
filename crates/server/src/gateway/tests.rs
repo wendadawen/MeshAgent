@@ -96,6 +96,7 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
             shutdown_rx,
             idempotency: Arc::new(IdempotencyCache::new()),
             detached_tasks: Arc::new(DetachedTasks::default()),
+            archive_locks: ArchiveLocks::default(),
         }),
     ))
 }
@@ -245,7 +246,7 @@ async fn archive_cleanup_survives_dropped_caller_and_partial_failure() {
             .schedule_timer(sid, None, 3600, "稍后通知".into())
     };
     schedule().await.unwrap();
-    workspace::cleanup_if_archived(&state, sid, false).await;
+    workspace::cleanup_if_archived(&state, sid).await;
     assert_eq!(
         state.bg_tasks.list(sid).await.len(),
         1,
@@ -280,8 +281,8 @@ async fn archive_cleanup_survives_dropped_caller_and_partial_failure() {
     assert!(schedule().await.is_err());
     state.bg_tasks.reopen_session(sid);
     schedule().await.unwrap();
-    workspace::cleanup_if_archived(&state, sid, false).await;
-    workspace::cleanup_if_archived(&state, sid, false).await;
+    workspace::cleanup_if_archived(&state, sid).await;
+    workspace::cleanup_if_archived(&state, sid).await;
     assert!(state.bg_tasks.list(sid).await.is_empty());
 }
 

@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -19,29 +19,45 @@ use crate::storage::traits::StoreError;
 
 const BLOB_REF_PREFIX: &str = "mesh-blob:sha256:";
 
-/// 进程内活跃附件引用计数表：键为 64 位 SHA-256 十六进制摘要。
-/// 仅在增减计数及“校验计数为 0 并删除文件”的微秒级窗口持锁，严禁持锁执行 SQL。
-static ACTIVE_BLOBS: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Mutex::default);
-
-/// 在途附件 RAII 守卫：从 `store_blob` 检查文件存在前起持有计数，直至事务提交完成（或回滚清扫前释放）。
-pub(super) struct BlobRefGuard {
-    digest: String,
+#[derive(Default)]
+struct BlobTrackerState {
+    in_flight: HashMap<String, usize>,
+    commit_gen: u64,
 }
 
-impl BlobRefGuard {
-    fn acquire(digest: String) -> Self {
-        let mut map = ACTIVE_BLOBS.lock().unwrap_or_else(|e| e.into_inner());
-        *map.entry(digest.clone()).or_insert(0) += 1;
-        Self { digest }
+/// `SqliteStore` 实例私有在途附件追踪器：记录在途引用计数与提交/释放代际 `commit_gen`。
+/// 仅在微秒级内存更新及“校验无在途且代际未变再删文件”窗口持锁，严禁持锁执行 SQL。
+#[derive(Clone, Default)]
+pub(super) struct BlobTracker(Arc<Mutex<BlobTrackerState>>);
+
+impl BlobTracker {
+    pub(super) fn commit_gen(&self) -> u64 {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).commit_gen
     }
+
+    fn acquire(&self, digest: String) -> BlobRefGuard {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *state.in_flight.entry(digest.clone()).or_insert(0) += 1;
+        BlobRefGuard {
+            tracker: self.clone(),
+            digest,
+        }
+    }
+}
+
+/// 在途附件 RAII 守卫：从 `store_blob` 检查文件存在前起持有计数，直至事务提交完成或回滚清理前释放。
+pub(super) struct BlobRefGuard {
+    tracker: BlobTracker,
+    digest: String,
 }
 
 impl Drop for BlobRefGuard {
     fn drop(&mut self) {
-        let mut map = ACTIVE_BLOBS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = map.get_mut(&self.digest) {
+        let mut state = self.tracker.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.commit_gen = state.commit_gen.wrapping_add(1);
+        if let Some(count) = state.in_flight.get_mut(&self.digest) {
             if *count <= 1 {
-                map.remove(&self.digest);
+                state.in_flight.remove(&self.digest);
             } else {
                 *count -= 1;
             }
@@ -49,10 +65,16 @@ impl Drop for BlobRefGuard {
     }
 }
 
-/// 在同一把锁下校验摘要无在途引用后删除磁盘文件，彻底杜绝并发回滚/孤儿清扫误删活图。
-fn remove_blob_if_inactive(digest: &str, path: &Path) -> Result<bool, std::io::Error> {
-    let map = ACTIVE_BLOBS.lock().unwrap_or_else(|e| e.into_inner());
-    if map.get(digest).copied().unwrap_or(0) > 0 {
+/// 在同一把锁下校验 `in_flight == 0 && commit_gen == seen_gen` 后再删除磁盘文件，
+/// 彻底封堵“查库—并发提交—释放守卫—删文件”TOCTOU 竞态。
+fn remove_blob_if_inactive(
+    tracker: &BlobTracker,
+    digest: &str,
+    path: &Path,
+    seen_gen: u64,
+) -> Result<bool, std::io::Error> {
+    let state = tracker.0.lock().unwrap_or_else(|e| e.into_inner());
+    if state.commit_gen != seen_gen || state.in_flight.get(digest).copied().unwrap_or(0) > 0 {
         return Ok(false);
     }
     match fs::remove_file(path) {
@@ -93,6 +115,7 @@ fn blob_path(attachments_dir: &Path, hex_digest: &str) -> Option<PathBuf> {
 }
 
 fn store_blob(
+    tracker: &BlobTracker,
     attachments_dir: &Path,
     raw: &[u8],
 ) -> Result<(String, Option<PathBuf>, BlobRefGuard), StoreError> {
@@ -102,7 +125,7 @@ fn store_blob(
     };
     let blob_ref = format!("{BLOB_REF_PREFIX}{hex_digest}");
     // 必须在检查 path.is_file() 之前登记活跃计数，封堵清理与复用的检查-删除竞态。
-    let guard = BlobRefGuard::acquire(hex_digest);
+    let guard = tracker.acquire(hex_digest);
     if path.is_file() {
         return Ok((blob_ref, None, guard));
     }
@@ -146,6 +169,7 @@ fn visit_event_images_mut<E>(
 }
 
 fn externalize_slice(
+    tracker: &BlobTracker,
     attachments_dir: &Path,
     imgs: &mut [ImageAttachment],
     created: &mut Vec<CreatedBlob>,
@@ -163,7 +187,7 @@ fn externalize_slice(
         if raw.is_empty() {
             continue;
         }
-        let (blob_ref, created_path, guard) = store_blob(attachments_dir, &raw)?;
+        let (blob_ref, created_path, guard) = store_blob(tracker, attachments_dir, &raw)?;
         guards.push(guard);
         if let Some(path) = created_path {
             created.push((blob_ref.clone(), path));
@@ -205,6 +229,8 @@ fn has_inline_image(event: &Event) -> bool {
 
 /// 文件落盘、摘要与大块 Base64 转码在开启 SQLite 写事务前完成，普通文字流不切换线程。
 pub(super) async fn encode_for_storage(
+    pool: &SqlitePool,
+    tracker: &BlobTracker,
     dir: Option<&Path>,
     event: Event,
 ) -> Result<PreparedEvent, StoreError> {
@@ -215,20 +241,32 @@ pub(super) async fn encode_for_storage(
         && has_inline_image(&event)
     {
         let dir = dir.to_owned();
-        return tokio::task::spawn_blocking(move || {
-            let ext = externalize_for_storage(&dir, &event)?;
-            let payload =
-                serde_json::to_string(ext.slim.as_ref().unwrap_or(&event)).map_err(codec_err)?;
-            Ok(PreparedEvent {
-                event,
-                event_type,
-                payload,
-                created_blobs: ext.created_blobs,
-                blob_guards: ext.blob_guards,
-            })
+        let tracker_bg = tracker.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let ext = externalize_for_storage(&tracker_bg, &dir, &event)?;
+            match serde_json::to_string(ext.slim.as_ref().unwrap_or(&event)) {
+                Ok(payload) => Ok(PreparedEvent {
+                    event,
+                    event_type,
+                    payload,
+                    created_blobs: ext.created_blobs,
+                    blob_guards: ext.blob_guards,
+                }),
+                Err(err) => {
+                    drop(ext.blob_guards);
+                    Err((codec_err(err), ext.created_blobs))
+                }
+            }
         })
         .await
         .map_err(|err| StoreError::Query(format!("写入图片附件失败：{err}")))?;
+        return match res {
+            Ok(prepared) => Ok(prepared),
+            Err((err, created)) => {
+                cleanup_unreferenced_blobs(pool, tracker, &created).await;
+                Err(err)
+            }
+        };
     }
     let payload = serde_json::to_string(&event).map_err(codec_err)?;
     Ok(PreparedEvent {
@@ -241,10 +279,16 @@ pub(super) async fn encode_for_storage(
 }
 
 /// 写事务失败回滚后，回收本次新落盘且数据库中无任何已提交引用的附件文件。
-pub(super) async fn cleanup_unreferenced_blobs(pool: &SqlitePool, blobs: &[CreatedBlob]) {
+pub(super) async fn cleanup_unreferenced_blobs(
+    pool: &SqlitePool,
+    tracker: &BlobTracker,
+    blobs: &[CreatedBlob],
+) {
     if blobs.is_empty() {
         return;
     }
+    // 必须在查 SQLite 之前采样代际，若此后有并发事务提交并释放守卫，删文件前将因代际变化而跳过。
+    let seen_gen = tracker.commit_gen();
     let mut seen = HashSet::with_capacity(blobs.len());
     let mut to_remove = Vec::new();
     for (blob_ref, path) in blobs {
@@ -268,9 +312,10 @@ pub(super) async fn cleanup_unreferenced_blobs(pool: &SqlitePool, blobs: &[Creat
     if to_remove.is_empty() {
         return;
     }
+    let tracker_bg = tracker.clone();
     let _ = tokio::task::spawn_blocking(move || {
         for (digest, path) in to_remove {
-            match remove_blob_if_inactive(&digest, &path) {
+            match remove_blob_if_inactive(&tracker_bg, &digest, &path, seen_gen) {
                 Ok(true) => {
                     if let Some(parent) = path.parent() {
                         let _ = fs::remove_dir(parent);
@@ -298,11 +343,13 @@ fn collect_blob_digests(payload: &str, out: &mut HashSet<String>) {
 /// 扫描并删除磁盘中不再被任何已提交事件引用的孤儿附件（跳过软链），返回删除文件数。
 pub(super) async fn prune_orphan_blobs(
     pool: &SqlitePool,
+    tracker: &BlobTracker,
     attachments_dir: &Path,
 ) -> Result<usize, StoreError> {
     if !attachments_dir.exists() {
         return Ok(0);
     }
+    let seen_gen = tracker.commit_gen();
     let payloads: Vec<String> = sqlx::query_scalar(
         "SELECT payload_json FROM events \
          WHERE event_type IN ('user_message', 'user_steered', 'queue_updated') \
@@ -317,12 +364,20 @@ pub(super) async fn prune_orphan_blobs(
         collect_blob_digests(payload, &mut referenced);
     }
     let root = attachments_dir.to_owned();
-    tokio::task::spawn_blocking(move || prune_orphan_blobs_sync(&root, &referenced))
-        .await
-        .map_err(|err| StoreError::Query(format!("清理孤儿附件失败：{err}")))?
+    let tracker_bg = tracker.clone();
+    tokio::task::spawn_blocking(move || {
+        prune_orphan_blobs_sync(&tracker_bg, &root, &referenced, seen_gen)
+    })
+    .await
+    .map_err(|err| StoreError::Query(format!("清理孤儿附件失败：{err}")))?
 }
 
-fn prune_orphan_blobs_sync(root: &Path, referenced: &HashSet<String>) -> Result<usize, StoreError> {
+fn prune_orphan_blobs_sync(
+    tracker: &BlobTracker,
+    root: &Path,
+    referenced: &HashSet<String>,
+    seen_gen: u64,
+) -> Result<usize, StoreError> {
     let mut removed = 0usize;
     let buckets = match fs::read_dir(root) {
         Ok(entries) => entries,
@@ -357,7 +412,7 @@ fn prune_orphan_blobs_sync(root: &Path, referenced: &HashSet<String>) -> Result<
                 continue;
             };
             if !referenced.contains(digest) {
-                match remove_blob_if_inactive(digest, &file_path) {
+                match remove_blob_if_inactive(tracker, digest, &file_path, seen_gen) {
                     Ok(true) => removed += 1,
                     Ok(false) => {}
                     Err(err) => warn!(path = %file_path.display(), "删除孤儿附件失败: {err}"),
@@ -379,8 +434,13 @@ struct ExternalizedEvent {
     blob_guards: Vec<BlobRefGuard>,
 }
 
-/// 落盘前将事件中的内联 base64 图片外置为内容寻址文件，返回精简副本、新建路径与在途引用守卫。
-fn externalize_for_storage(dir: &Path, event: &Event) -> Result<ExternalizedEvent, StoreError> {
+/// 落盘前将事件中的内联 base64 图片外置为内容寻址文件，返回精简副本、新建路径与在途引用守卫；
+/// 中途失败时绝不裸删盘，仅释放守卫并把已新建列表交回异步调用方走 `cleanup_unreferenced_blobs`。
+fn externalize_for_storage(
+    tracker: &BlobTracker,
+    dir: &Path,
+    event: &Event,
+) -> Result<ExternalizedEvent, (StoreError, Vec<CreatedBlob>)> {
     if !has_inline_image(event) {
         return Ok(ExternalizedEvent {
             slim: None,
@@ -392,17 +452,12 @@ fn externalize_for_storage(dir: &Path, event: &Event) -> Result<ExternalizedEven
     let mut created = Vec::new();
     let mut guards = Vec::new();
     let changed = match visit_event_images_mut(&mut cloned, |imgs| {
-        externalize_slice(dir, imgs, &mut created, &mut guards)
+        externalize_slice(tracker, dir, imgs, &mut created, &mut guards)
     }) {
         Ok(changed) => changed,
         Err(err) => {
             drop(guards);
-            for (blob_ref, path) in created {
-                if let Some(digest) = blob_ref.strip_prefix(BLOB_REF_PREFIX) {
-                    let _ = remove_blob_if_inactive(digest, &path);
-                }
-            }
-            return Err(err);
+            return Err((err, created));
         }
     };
     Ok(ExternalizedEvent {

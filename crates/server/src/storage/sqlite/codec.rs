@@ -466,11 +466,13 @@ pub(super) async fn insert_prepared_event<'a>(
 /// 单条事件落盘：先在库外完成附件编码与落盘，再执行 SQL 写入；写入失败立即回收本次新建附件。
 pub(super) async fn write_event(
     pool: &sqlx::SqlitePool,
+    tracker: &super::attachments::BlobTracker,
     attachments_dir: Option<&std::path::Path>,
     session_id: Option<&str>,
     event: Event,
 ) -> Result<EventEnvelope, StoreError> {
-    let mut prepared = super::attachments::encode_for_storage(attachments_dir, event).await?;
+    let mut prepared =
+        super::attachments::encode_for_storage(pool, tracker, attachments_dir, event).await?;
     let created_blobs = prepared.created_blobs.clone();
     let blob_guards = std::mem::take(&mut prepared.blob_guards);
     let res = insert_prepared_event(pool, session_id, prepared).await;
@@ -478,7 +480,7 @@ pub(super) async fn write_event(
     match res {
         Ok(env) => Ok(env),
         Err(err) => {
-            super::attachments::cleanup_unreferenced_blobs(pool, &created_blobs).await;
+            super::attachments::cleanup_unreferenced_blobs(pool, tracker, &created_blobs).await;
             Err(err)
         }
     }

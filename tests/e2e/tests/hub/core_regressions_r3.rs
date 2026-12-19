@@ -10,7 +10,6 @@ use mesh_protocol::{
     Reply, Session, SessionStatus,
 };
 use mesh_server::storage::{SqliteStore, Store};
-use mesh_server::workspace::BackgroundTaskManager;
 use tokio::time::timeout;
 
 use crate::common::*;
@@ -82,7 +81,7 @@ async fn unarchive_parent_reopens_bg_tasks_for_parent_and_child() -> Result<(), 
     )
     .await?;
 
-    // 先归档父会话（级联归档子会话），再取消归档（级联恢复子会话）。
+    // 先归档父会话（级联归档子会话），直接核验真实运行中 Hub 的 bg_tasks 闸门已封禁父子会话。
     let Reply::Session(archived) = rpc(
         &pool,
         "e2e-r3-bg",
@@ -97,6 +96,29 @@ async fn unarchive_parent_reopens_bg_tasks_for_parent_and_child() -> Result<(), 
     };
     assert!(archived.archived);
 
+    let real_bg = running
+        ._server
+        .handle
+        .as_ref()
+        .ok_or("缺少运行中 Hub 句柄")?
+        .bg_tasks()
+        .clone();
+    assert!(
+        real_bg
+            .schedule_timer(parent_id, None, 60, "p-closed".into())
+            .await
+            .is_err(),
+        "归档关闭后真实 Hub 的父会话必须拒绝新建后台任务"
+    );
+    assert!(
+        real_bg
+            .schedule_timer(child_id, None, 60, "c-closed".into())
+            .await
+            .is_err(),
+        "归档关闭后真实 Hub 的子会话必须拒绝新建后台任务"
+    );
+
+    // 取消归档父会话（级联恢复子会话），端到端核验 router -> reopen_if_active 已重开父子闸门。
     let Reply::Session(restored) = rpc(
         &pool,
         "e2e-r3-bg",
@@ -111,38 +133,38 @@ async fn unarchive_parent_reopens_bg_tasks_for_parent_and_child() -> Result<(), 
     };
     assert!(!restored.archived);
 
-    // 验证 BackgroundTaskManager 对称 stop + reopen 语义：父子均可在恢复后重新创建定时器任务。
-    let (ephemeral_tx, _) = tokio::sync::broadcast::channel(8);
-    let bg = BackgroundTaskManager::new(ephemeral_tx, data.path().join("bg-verify"));
-    bg.stop_for_session(parent_id).await;
-    bg.stop_for_session(child_id).await;
     assert!(
-        bg.schedule_timer(parent_id, None, 60, "p".into())
-            .await
-            .is_err(),
-        "归档关闭后父会话必须拒绝新建后台任务"
-    );
-    assert!(
-        bg.schedule_timer(child_id, None, 60, "c".into())
-            .await
-            .is_err(),
-        "归档关闭后子会话必须拒绝新建后台任务"
-    );
-    bg.reopen_session(parent_id);
-    bg.reopen_session(child_id);
-    assert!(
-        bg.schedule_timer(parent_id, None, 60, "p".into())
+        real_bg
+            .schedule_timer(parent_id, None, 60, "p-reopened".into())
             .await
             .is_ok(),
-        "恢复后父会话必须允许新建后台任务"
+        "解档后真实 Hub 的父会话必须允许新建后台任务"
     );
     assert!(
-        bg.schedule_timer(child_id, None, 60, "c".into())
+        real_bg
+            .schedule_timer(child_id, None, 60, "c-reopened".into())
             .await
             .is_ok(),
-        "恢复后子会话必须允许新建后台任务"
+        "解档后真实 Hub 的子会话必须允许新建后台任务"
     );
-    bg.shutdown().await;
+    for sid in [parent_id, child_id] {
+        let Reply::BgTasks { tasks } = rpc(
+            &pool,
+            "e2e-r3-bg",
+            Command::BgTaskList {
+                session_id: sid.into(),
+            },
+        )
+        .await?
+        else {
+            return Err("BgTaskList 返回类型不符".into());
+        };
+        assert_eq!(
+            tasks.len(),
+            1,
+            "解档后 {sid} 应可经真实 Hub 查询到新建后台任务"
+        );
+    }
 
     // 顺手校验超长幂等键在网关层显式返回 InvalidInput。
     let err = pool

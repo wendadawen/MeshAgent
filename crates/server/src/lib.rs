@@ -89,6 +89,11 @@ impl Drop for ServerHandle {
 }
 
 impl ServerHandle {
+    /// 获取当前 Hub 正在运行的后台任务管理器引用（供真实链路集成测试核验任务闸门状态）。
+    pub fn bg_tasks(&self) -> &Arc<BackgroundTaskManager> {
+        &self.bg_shutdown
+    }
+
     /// 等待任意已配对 Link 发出「停止 Hub」请求。
     pub async fn stop_requested(&self) {
         self.stop_request.notified().await;

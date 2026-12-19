@@ -219,8 +219,11 @@ impl SessionManager {
                 return Err(SessionError::Archived);
             }
             if is_busy(state.session.status) {
-                if state.gate == QueueGate::Held {
-                    // 搁置态不会在当前健康系统回合结束后自动出队；显式拒收以便投递方保留待送状态并在空闲后重试。
+                if state.gate == QueueGate::Held
+                    || (state.gate == QueueGate::Open
+                        && state.current_turn.as_ref().is_some_and(|t| t.interrupting))
+                {
+                    // 搁置态或空队列打断收尾窗口都不会在回合结束后自动出队；显式拒收以便投递方保留待送状态并在空闲后重试。
                     return Err(SessionError::Busy);
                 }
                 if state.system_queue.len() >= MAX_SYSTEM_QUEUE

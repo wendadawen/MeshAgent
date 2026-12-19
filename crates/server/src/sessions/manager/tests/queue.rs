@@ -222,6 +222,43 @@ async fn system_wake_during_healthy_turn_under_held_gate_returns_busy_instead_of
 }
 
 #[tokio::test]
+async fn system_wake_during_empty_queue_interrupting_window_returns_busy() -> TestResult {
+    let h = harness().await?;
+    let (m, (sid, mut rx)) = (&h.manager, open_session(&h).await?);
+
+    // 1. 空队列下起一个在途阻塞回合，随后进入“已标记 interrupting 但尚未收到 TurnFinished”的收尾窗口。
+    start_blocked(m, &mut rx, &sid, false).await?;
+    let live = m.live_for(&sid).await?;
+    {
+        let mut state = live.inner.lock().await;
+        assert_eq!(state.gate, QueueGate::Open);
+        assert!(state.queue.is_empty() && state.system_queue.is_empty());
+        state
+            .current_turn
+            .as_mut()
+            .ok_or("缺少在途回合")?
+            .interrupting = true;
+    }
+
+    // 2. 该窗口内到达的系统唤醒必须返回 Busy，绝不压入随后会被切入 Held 的内存队列。
+    assert!(matches!(
+        m.send_system_message(&sid, "wake-in-window".into()).await,
+        Err(crate::sessions::SessionError::Busy)
+    ));
+    assert!(live.inner.lock().await.system_queue.is_empty());
+
+    // 3. 回合完成打断收尾后（空队列保持 Open），重试唤醒立即可正常执行。
+    m.interrupt_session(&sid).await?;
+    assert!(collect_turns(&mut rx, true, 0).await?.is_empty());
+    assert!(!m.send_system_message(&sid, "wake-in-window".into()).await?);
+    assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::System]);
+    assert_eq!(*h.log.lock().await, ["block", "wake-in-window"]);
+
+    let _ = tokio::fs::remove_dir_all(&h.dir).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn promote_queued_while_busy_interrupts_and_runs_immediately() -> TestResult {
     let h = harness().await?;
     let (m, (sid, mut rx)) = (&h.manager, open_session(&h).await?);

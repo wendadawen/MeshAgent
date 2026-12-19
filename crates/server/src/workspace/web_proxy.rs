@@ -1,7 +1,6 @@
 //! 极简回环 CDP 代理：复用常量时间令牌簿与并发连接上限，按需拉起 Hub 托管隔离 Chrome，
 //! 支持按会话即时踢断吊销连接、严格人机控制权锁拦截、AI 光标精确归属与新建标签配额纳管。
 
-use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -35,8 +34,8 @@ mod guard;
 #[path = "web_proxy_handshake.rs"]
 mod handshake;
 use guard::{
-    ResolvedTarget, UpstreamAction, filter_upstream_cdp_message, inspect_client_cdp_command,
-    resolve_cdp_target_id,
+    ProxyGuardState, ResolvedTarget, UpstreamAction, cdp_proxy_error, filter_upstream_cdp_message,
+    inspect_client_cdp_command, resolve_cdp_target_id,
 };
 use handshake::{PrefixedStream, accept_loop, handle_conn};
 
@@ -307,8 +306,7 @@ async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
     let (mut c_sink, mut c_rx) = client_ws.split();
     let (mut u_sink, mut u_rx) = up_ws.split();
     let mut last_pointer_at: Option<tokio::time::Instant> = None;
-    let mut session_targets: HashMap<String, String> = HashMap::new();
-    let mut pending_create_ids: HashSet<String> = HashSet::new();
+    let mut guard = ProxyGuardState::new();
     loop {
         tokio::select! {
             biased;
@@ -320,48 +318,93 @@ async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
                 Some(Ok(m)) => {
                     proxy.web.touch_activity();
                     let closing = matches!(m, Message::Close(_));
-                    if let Message::Text(ref txt) = m
-                        && let Ok(val) = serde_json::from_str::<Value>(txt)
-                        && let Some(method) = val.get("method").and_then(Value::as_str)
-                    {
-                        if let Some(err) = inspect_client_cdp_command(
-                            &proxy.web,
-                            &owner_id,
-                            method,
-                            &val,
-                            &page_target_id,
-                            &mut session_targets,
-                            &mut pending_create_ids,
-                        )
-                        .await
-                        {
+                    let outbound = match m {
+                        Message::Text(ref txt) => {
+                            let parsed = serde_json::from_str::<Value>(txt);
+                            let mut val = match parsed {
+                                Ok(v) if v.is_object() => v,
+                                _ => {
+                                    let err = cdp_proxy_error(
+                                        None,
+                                        None,
+                                        "安全限制：仅允许合法的 CDP JSON 对象指令帧",
+                                        "invalid_cdp_message",
+                                    );
+                                    if !send_ws_timed(&mut c_sink, Message::Text(err.to_string().into())).await {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            };
+                            let Some(method) = val
+                                .get("method")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                            else {
+                                let err = cdp_proxy_error(
+                                    val.get("id"),
+                                    val.get("sessionId"),
+                                    "安全限制：CDP 请求帧缺少合法 method 字段",
+                                    "invalid_cdp_message",
+                                );
+                                if !send_ws_timed(&mut c_sink, Message::Text(err.to_string().into())).await {
+                                    break;
+                                }
+                                continue;
+                            };
+                            if let Some(err) = inspect_client_cdp_command(
+                                &proxy.web,
+                                &owner_id,
+                                &method,
+                                &mut val,
+                                &page_target_id,
+                                &mut guard,
+                            )
+                            .await
+                            {
+                                if !send_ws_timed(&mut c_sink, Message::Text(err.to_string().into())).await {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if let Some(params) = val.get("params")
+                                && let Some((x, y, action)) = extract_agent_pointer(&method, params)
+                            {
+                                let tid = match resolve_cdp_target_id(
+                                    &method,
+                                    &val,
+                                    &guard.session_targets,
+                                    &page_target_id,
+                                ) {
+                                    ResolvedTarget::Target(t) => t,
+                                    _ => "",
+                                };
+                                let now = tokio::time::Instant::now();
+                                let throttle = matches!(action, mesh_protocol::WebPointerAction::Move)
+                                    && last_pointer_at.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(80));
+                                if !throttle {
+                                    last_pointer_at = Some(now);
+                                    proxy.web.notify_agent_pointer(&owner_id, tid, x, y, action);
+                                }
+                            }
+                            // 一律重序列化校验/改写后的 JSON 对象，杜绝原始文本解析器差异绕过。
+                            Message::Text(val.to_string().into())
+                        }
+                        Message::Binary(_) => {
+                            let err = cdp_proxy_error(
+                                None,
+                                None,
+                                "安全限制：禁止向 CDP 代理发送二进制帧",
+                                "invalid_cdp_message",
+                            );
                             if !send_ws_timed(&mut c_sink, Message::Text(err.to_string().into())).await {
                                 break;
                             }
                             continue;
                         }
-                        if let Some(params) = val.get("params")
-                            && let Some((x, y, action)) = extract_agent_pointer(method, params)
-                        {
-                            let tid = match resolve_cdp_target_id(
-                                method,
-                                &val,
-                                &session_targets,
-                                &page_target_id,
-                            ) {
-                                ResolvedTarget::Target(t) => t,
-                                _ => "",
-                            };
-                            let now = tokio::time::Instant::now();
-                            let throttle = matches!(action, mesh_protocol::WebPointerAction::Move)
-                                && last_pointer_at.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(80));
-                            if !throttle {
-                                last_pointer_at = Some(now);
-                                proxy.web.notify_agent_pointer(&owner_id, tid, x, y, action);
-                            }
-                        }
-                    }
-                    if !send_ws_timed(&mut u_sink, m).await || closing {
+                        other => other,
+                    };
+                    if !send_ws_timed(&mut u_sink, outbound).await || closing {
                         break;
                     }
                 }
@@ -376,14 +419,26 @@ async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
                             &proxy.web,
                             &owner_id,
                             val,
-                            &mut session_targets,
-                            &mut pending_create_ids,
+                            &mut guard,
                         ) {
                             UpstreamAction::Forward => Some(m),
                             UpstreamAction::Rewrite(rewritten) => {
                                 Some(Message::Text(rewritten.to_string().into()))
                             }
                             UpstreamAction::Drop => None,
+                            UpstreamAction::DropAndSendUpstream(cmds) => {
+                                let mut failed = false;
+                                for cmd in cmds {
+                                    if !send_ws_timed(&mut u_sink, Message::Text(cmd.to_string().into())).await {
+                                        failed = true;
+                                        break;
+                                    }
+                                }
+                                if failed {
+                                    break;
+                                }
+                                None
+                            }
                         }
                     } else {
                         Some(m)

@@ -137,8 +137,20 @@ async fn rollback_and_prune_skip_blobs_held_by_concurrent_transaction()
     };
 
     // 事务 A 先预编码落盘，事务 B 复用同一份 blob 且尚未提交。
-    let mut prep_a = encode_for_storage(Some(&att_dir), make_event()).await?;
-    let prep_b = encode_for_storage(Some(&att_dir), make_event()).await?;
+    let mut prep_a = encode_for_storage(
+        &store.pool,
+        &store.blob_tracker,
+        Some(&att_dir),
+        make_event(),
+    )
+    .await?;
+    let prep_b = encode_for_storage(
+        &store.pool,
+        &store.blob_tracker,
+        Some(&att_dir),
+        make_event(),
+    )
+    .await?;
     assert_eq!(prep_a.created_blobs.len(), 1);
     assert!(prep_b.created_blobs.is_empty());
     let blob_path = prep_a.created_blobs[0].1.clone();
@@ -147,7 +159,7 @@ async fn rollback_and_prune_skip_blobs_held_by_concurrent_transaction()
     // 事务 A 失败回滚并释放自身守卫，因事务 B 仍持活跃计数，文件绝不可被删除。
     let created_a = std::mem::take(&mut prep_a.created_blobs);
     drop(prep_a);
-    cleanup_unreferenced_blobs(&store.pool, &created_a).await;
+    cleanup_unreferenced_blobs(&store.pool, &store.blob_tracker, &created_a).await;
     assert!(blob_path.is_file(), "活跃事务 B 复用期间回滚 A 误删活图");
 
     // 公开孤儿清理也必须跳过活跃计数 > 0 的摘要。
@@ -176,11 +188,17 @@ async fn rollback_and_prune_skip_blobs_held_by_concurrent_transaction()
             data_base64: STANDARD.encode(&orphan_raw),
         }],
     };
-    let mut prep_orphan = encode_for_storage(Some(&att_dir), orphan_event).await?;
+    let mut prep_orphan = encode_for_storage(
+        &store.pool,
+        &store.blob_tracker,
+        Some(&att_dir),
+        orphan_event,
+    )
+    .await?;
     let orphan_created = std::mem::take(&mut prep_orphan.created_blobs);
     let orphan_path = orphan_created[0].1.clone();
     drop(prep_orphan);
-    cleanup_unreferenced_blobs(&store.pool, &orphan_created).await;
+    cleanup_unreferenced_blobs(&store.pool, &store.blob_tracker, &orphan_created).await;
     assert!(
         !orphan_path.exists(),
         "无活跃引用且未入库的孤儿文件应被回收"
@@ -188,5 +206,106 @@ async fn rollback_and_prune_skip_blobs_held_by_concurrent_transaction()
 
     drop(store);
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn commit_gen_blocks_toctou_and_isolates_store_instances()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir1 = std::env::temp_dir().join(format!("mesh-att-toctou1-{}", uuid::Uuid::new_v4()));
+    let dir2 = std::env::temp_dir().join(format!("mesh-att-toctou2-{}", uuid::Uuid::new_v4()));
+    let store1 = SqliteStore::open(&dir1).await?;
+    let store2 = SqliteStore::open(&dir2).await?;
+    let att1 = dir1.join("attachments");
+    let att2 = dir2.join("attachments");
+    let raw = vec![0x89, b'P', b'N', b'G', 11, 22, 33, 44, 55, 66];
+    let digest = hex::encode(Sha256::digest(&raw));
+    let b64 = STANDARD.encode(&raw);
+    let make_event = || Event::UserMessage {
+        text: "toctou".into(),
+        images: vec![ImageAttachment {
+            name: "live.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: b64.clone(),
+        }],
+    };
+
+    // 1. 复现查库—提交—释放守卫—删文件 TOCTOU：清理方在事务 B 提交前采样 seen_gen，
+    // 随后事务 B 提交并释放守卫使 in_flight 归零，但 commit_gen 已递增，删文件必须跳过。
+    let prep_b = encode_for_storage(
+        &store1.pool,
+        &store1.blob_tracker,
+        Some(&att1),
+        make_event(),
+    )
+    .await?;
+    let live_path = prep_b.created_blobs[0].1.clone();
+    let seen_gen = store1.blob_tracker.commit_gen();
+    let _env =
+        crate::storage::sqlite::codec::insert_prepared_event(&store1.pool, Some("s-t"), prep_b)
+            .await?;
+    // prep_b 已消费并释放守卫，此时 in_flight == 0，但 commit_gen != seen_gen。
+    assert!(
+        !remove_blob_if_inactive(&store1.blob_tracker, &digest, &live_path, seen_gen)?,
+        "代际已推进时绝不可误删并发刚提交的活图"
+    );
+    assert!(live_path.is_file());
+
+    // 2. 多 SqliteStore 实例间 BlobTracker 互相隔离：store1 持在途守卫不得阻塞 store2 清理同摘要孤儿。
+    let _hold_in_store1 = store1.blob_tracker.acquire(digest.clone());
+    let mut orphan2 = encode_for_storage(
+        &store2.pool,
+        &store2.blob_tracker,
+        Some(&att2),
+        make_event(),
+    )
+    .await?;
+    let created2 = std::mem::take(&mut orphan2.created_blobs);
+    let path2 = created2[0].1.clone();
+    drop(orphan2);
+    cleanup_unreferenced_blobs(&store2.pool, &store2.blob_tracker, &created2).await;
+    assert!(!path2.exists(), "独立实例的孤儿清理不应被其他实例阻塞");
+
+    // 3. externalize_for_storage 中途失败走 cleanup_unreferenced_blobs：未入库的首图自动清理，不裸删已入库活图。
+    let img_ok = vec![0x89, b'P', b'N', b'G', 1, 3, 5, 7, 9, 11];
+    let img_fail = vec![0x89, b'P', b'N', b'G', 2, 4, 6, 8, 10, 12];
+    let ok_digest = hex::encode(Sha256::digest(&img_ok));
+    let fail_digest = hex::encode(Sha256::digest(&img_fail));
+    // 用普通文件占住 img_fail 的两字符分桶目录，确定性触发第二张图落盘失败。
+    fs::create_dir_all(&att2)?;
+    fs::write(att2.join(&fail_digest[..2]), b"blocker")?;
+    let partial_event = Event::UserMessage {
+        text: "partial-fail".into(),
+        images: vec![
+            ImageAttachment {
+                name: "ok.png".into(),
+                mime_type: "image/png".into(),
+                data_base64: STANDARD.encode(&img_ok),
+            },
+            ImageAttachment {
+                name: "fail.png".into(),
+                mime_type: "image/png".into(),
+                data_base64: STANDARD.encode(&img_fail),
+            },
+        ],
+    };
+    let err = encode_for_storage(
+        &store2.pool,
+        &store2.blob_tracker,
+        Some(&att2),
+        partial_event,
+    )
+    .await;
+    assert!(err.is_err());
+    assert!(
+        !blob_path(&att2, &ok_digest).unwrap().exists(),
+        "中途失败时未入库的前序新建附件应经 cleanup_unreferenced_blobs 回收"
+    );
+
+    drop(_hold_in_store1);
+    drop(store1);
+    drop(store2);
+    let _ = fs::remove_dir_all(&dir1);
+    let _ = fs::remove_dir_all(&dir2);
     Ok(())
 }

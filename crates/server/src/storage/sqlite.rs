@@ -29,6 +29,7 @@ use codec::{
 pub struct SqliteStore {
     pool: SqlitePool,
     attachments_dir: Option<PathBuf>,
+    blob_tracker: attachments::BlobTracker,
 }
 
 impl SqliteStore {
@@ -66,7 +67,7 @@ impl SqliteStore {
         let Some(dir) = self.attachments_dir.as_deref() else {
             return Ok(0);
         };
-        attachments::prune_orphan_blobs(&self.pool, dir).await
+        attachments::prune_orphan_blobs(&self.pool, &self.blob_tracker, dir).await
     }
 
     /// 单连接内存库，供单元测试快速往返。
@@ -94,6 +95,7 @@ impl SqliteStore {
         Ok(Self {
             pool,
             attachments_dir,
+            blob_tracker: attachments::BlobTracker::default(),
         })
     }
 
@@ -184,6 +186,7 @@ impl Store for SqliteStore {
     ) -> Result<Vec<EventEnvelope>, StoreError> {
         queries::save_session_switch_events(
             &self.pool,
+            &self.blob_tracker,
             self.attachments_dir.as_deref(),
             session,
             profiles,
@@ -200,6 +203,7 @@ impl Store for SqliteStore {
     ) -> Result<Vec<EventEnvelope>, StoreError> {
         queries::save_session_events_and_resume(
             &self.pool,
+            &self.blob_tracker,
             self.attachments_dir.as_deref(),
             session,
             events,
@@ -251,7 +255,7 @@ impl Store for SqliteStore {
     }
 
     async fn reset_busy_sessions(&self, now: i64) -> Result<Vec<String>, StoreError> {
-        queries::reset_busy_sessions(&self.pool, now).await
+        queries::reset_busy_sessions(&self.pool, &self.blob_tracker, now).await
     }
 
     async fn list_child_sessions(
@@ -333,6 +337,7 @@ impl Store for SqliteStore {
     ) -> Result<EventEnvelope, StoreError> {
         codec::write_event(
             &self.pool,
+            &self.blob_tracker,
             self.attachments_dir.as_deref(),
             session_id,
             event,

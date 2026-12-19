@@ -496,7 +496,7 @@ pub(crate) async fn dispatch(
     }
 }
 
-/// 独立任务一经启动即负责提交和清理；连接取消只会丢弃等待结果的句柄。
+/// 独立任务一经启动即负责提交和清理；按会话串行化归档提交与资源收尾/重开，防止并发交错。
 pub(super) fn spawn_archive(
     state: Arc<AppState>,
     session_id: String,
@@ -505,12 +505,19 @@ pub(super) fn spawn_archive(
     let permit = state.detached_tasks.track();
     tokio::spawn(async move {
         let _permit = permit;
-        let result = state.sessions.archive_session(&session_id, archived).await;
-        if archived {
-            workspace::cleanup_if_archived(&state, &session_id, result.is_ok()).await;
-        } else {
-            workspace::reopen_if_active(&state, &session_id).await;
-        }
+        let lock = state.archive_locks.acquire(&session_id).await;
+        let result = {
+            let _guard = lock.lock().await;
+            let res = state.sessions.archive_session(&session_id, archived).await;
+            if archived {
+                workspace::cleanup_if_archived(&state, &session_id).await;
+            } else {
+                workspace::reopen_if_active(&state, &session_id).await;
+            }
+            res
+        };
+        drop(lock);
+        state.archive_locks.prune(&session_id).await;
         session_reply(result)
     })
 }

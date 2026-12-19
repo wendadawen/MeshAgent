@@ -1,9 +1,10 @@
-//! 浏览器级 WS 危险/透传方法拦截、`Target.*` 上游事件过滤与禁用盲认领回归测试。
+//! 浏览器级与页面级 CDP 代理隔离、Playwright 握手兼容、弹窗继承与危险方法封堵回归测试。
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
@@ -13,8 +14,33 @@ use crate::workspace::web::WebPreviewManager;
 use crate::workspace::web_browser::ManagedBrowser;
 use crate::workspace::web_proxy::WebCdpProxy;
 
+async fn recv_json(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Value {
+    let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("timeout")
+        .expect("msg")
+        .expect("ok");
+    serde_json::from_str(&msg.into_text().expect("txt")).expect("json")
+}
+
+async fn send_and_recv(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    payload: Value,
+) -> Value {
+    ws.send(Message::Text(payload.to_string().into()))
+        .await
+        .expect("send");
+    recv_json(ws).await
+}
+
 #[tokio::test]
-async fn browser_ws_blocks_passthrough_methods_and_filters_target_events() {
+async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolation() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
     let child = tokio::process::Command::new("sleep")
@@ -23,10 +49,13 @@ async fn browser_ws_blocks_passthrough_methods_and_filters_target_events() {
         .spawn()
         .expect("spawn");
     let browser = ManagedBrowser::for_test(port, false, child);
+    let upstream_log: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let log_srv = Arc::clone(&upstream_log);
 
-    // 模拟上游浏览器：对 Target.getTargets 返回多会话标签；收到 Target.createTarget 时先发未归属标签事件再返回真实 targetId。
+    // 模拟上游浏览器：覆盖 Playwright 握手、waitingForDebugger 释放、openerId 弹窗继承与复合 id 响应。
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
+            let log_conn = Arc::clone(&log_srv);
             tokio::spawn(async move {
                 let mut peek = [0u8; 512];
                 let n = socket.peek(&mut peek).await.unwrap_or(0);
@@ -36,9 +65,48 @@ async fn browser_ws_blocks_passthrough_methods_and_filters_target_events() {
                         return;
                     };
                     while let Some(Ok(Message::Text(text))) = ws.next().await {
-                        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+                        let v: Value = serde_json::from_str(&text).unwrap_or_default();
+                        log_conn.lock().expect("log").push(v.clone());
                         let id = v.get("id").cloned().unwrap_or(json!(0));
-                        match v.get("method").and_then(|m| m.as_str()) {
+                        match v.get("method").and_then(Value::as_str) {
+                            Some("Target.setAutoAttach") => {
+                                // 先回复 setAutoAttach，再推送他会话 waitingForDebugger 与自有 openerId 弹窗。
+                                for ev in [
+                                    json!({"id": id, "result": {}}),
+                                    json!({
+                                        "method": "Target.attachedToTarget",
+                                        "params": {
+                                            "sessionId": "sid-b-wait",
+                                            "targetInfo": {"targetId": "t-b", "type": "page"},
+                                            "waitingForDebugger": true
+                                        }
+                                    }),
+                                    json!({
+                                        "method": "Target.targetCreated",
+                                        "params": {
+                                            "targetInfo": {
+                                                "targetId": "t-popup",
+                                                "type": "page",
+                                                "openerId": "t-a"
+                                            }
+                                        }
+                                    }),
+                                    json!({
+                                        "method": "Target.attachedToTarget",
+                                        "params": {
+                                            "sessionId": "sid-popup",
+                                            "targetInfo": {
+                                                "targetId": "t-popup",
+                                                "type": "page",
+                                                "openerId": "t-a"
+                                            },
+                                            "waitingForDebugger": true
+                                        }
+                                    }),
+                                ] {
+                                    let _ = ws.send(Message::Text(ev.to_string().into())).await;
+                                }
+                            }
                             Some("Target.getTargets") => {
                                 let _ = ws
                                     .send(Message::Text(
@@ -57,7 +125,9 @@ async fn browser_ws_blocks_passthrough_methods_and_filters_target_events() {
                                     .await;
                             }
                             Some("Target.createTarget") => {
+                                // 插入同 id 的已附着页内响应，验证复合键不会误删根连接 pending_create_ids。
                                 for ev in [
+                                    json!({"id": id, "sessionId": "sid-popup", "result": {"fromPage": true}}),
                                     json!({"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "t-b"}}}),
                                     json!({"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": "t-b"}}}),
                                     json!({"method": "Target.attachedToTarget", "params": {"sessionId": "sid-b", "targetInfo": {"targetId": "t-b"}}}),
@@ -70,11 +140,11 @@ async fn browser_ws_blocks_passthrough_methods_and_filters_target_events() {
                                 }
                             }
                             _ => {
-                                let _ = ws
-                                    .send(Message::Text(
-                                        json!({"id": id, "result": {}}).to_string().into(),
-                                    ))
-                                    .await;
+                                let mut reply = json!({"id": id, "result": {}});
+                                if let Some(sid) = v.get("sessionId") {
+                                    reply["sessionId"] = sid.clone();
+                                }
+                                let _ = ws.send(Message::Text(reply.to_string().into())).await;
                             }
                         }
                     }
@@ -117,6 +187,7 @@ async fn browser_ws_blocks_passthrough_methods_and_filters_target_events() {
     });
 
     let dir = std::env::temp_dir().join(format!("mesh-web-iso-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
     let (tx, _) = broadcast::channel(16);
     let mgr = WebPreviewManager::new(dir.clone(), tx);
     mgr.attach_managed_for_test(browser).await;
@@ -128,7 +199,8 @@ async fn browser_ws_blocks_passthrough_methods_and_filters_target_events() {
     let parsed: tokio_tungstenite::tungstenite::http::Uri = ep_a.parse().expect("uri");
     let pport = parsed.port_u16().expect("port");
     let tok_a = parsed.path().trim_matches('/');
-    // 先访问 /json/version 登记 current_browser_ws_path，模拟真实客户端建立浏览器级 WS 的完整流程。
+
+    // 先访问 /json/version 登记 current_browser_ws_path。
     let mut ver_sock = tokio::net::TcpStream::connect(("127.0.0.1", pport))
         .await
         .expect("connect ver");
@@ -151,7 +223,65 @@ async fn browser_ws_blocks_passthrough_methods_and_filters_target_events() {
     .await
     .expect("ws a");
 
-    // 1. 危险/透传方法（含未上锁时的 Browser.close）必须全部被代理直接拒绝。
+    // 1. Playwright 握手：Target.setAutoAttach(flatten:true) 放行，释放他会话 waitingForDebugger，继承 openerId 弹窗。
+    let auto_resp = send_and_recv(
+        &mut ws_a,
+        json!({
+            "id": 100,
+            "method": "Target.setAutoAttach",
+            "params": {"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}
+        }),
+    )
+    .await;
+    assert_eq!(auto_resp["id"], 100);
+    let popup_created = recv_json(&mut ws_a).await;
+    assert_eq!(popup_created["method"], "Target.targetCreated");
+    assert_eq!(popup_created["params"]["targetInfo"]["targetId"], "t-popup");
+    let popup_attached = recv_json(&mut ws_a).await;
+    assert_eq!(popup_attached["method"], "Target.attachedToTarget");
+    assert_eq!(popup_attached["params"]["sessionId"], "sid-popup");
+    assert!(mgr.is_target_strictly_owned_by("t-popup", "sess-a"));
+
+    // 2. Browser.setDownloadBehavior 放行但强制改写 downloadPath 至 <data_dir>/browser-output。
+    let dl_resp = send_and_recv(
+        &mut ws_a,
+        json!({
+            "id": 101,
+            "method": "Browser.setDownloadBehavior",
+            "params": {"behavior": "allowAndName", "downloadPath": "/etc/evil"}
+        }),
+    )
+    .await;
+    assert_eq!(dl_resp["id"], 101);
+    assert!(dl_resp.get("result").is_some(), "dl_resp: {dl_resp}");
+
+    // 核实上游收到针对 sid-b-wait 的 Runtime.runIfWaitingForDebugger + Target.detachFromTarget 及改写后的下载目录。
+    let canonical_out = std::fs::canonicalize(dir.join("browser-output"))
+        .expect("canonical browser-output")
+        .to_string_lossy()
+        .into_owned();
+    {
+        let log = upstream_log.lock().expect("log");
+        assert!(
+            log.iter().any(|m| {
+                m["method"] == "Runtime.runIfWaitingForDebugger" && m["sessionId"] == "sid-b-wait"
+            }),
+            "必须释放非本会话 waitingForDebugger: {log:?}"
+        );
+        assert!(
+            log.iter().any(|m| {
+                m["method"] == "Target.detachFromTarget" && m["params"]["sessionId"] == "sid-b-wait"
+            }),
+            "必须解绑非本会话自动附着: {log:?}"
+        );
+        let dl_fwd = log
+            .iter()
+            .find(|m| m["method"] == "Browser.setDownloadBehavior")
+            .expect("forwarded download behavior");
+        assert_eq!(dl_fwd["params"]["downloadPath"], canonical_out);
+    }
+
+    // 3. 浏览器级 WS 危险/非白名单方法与非法 JSON 帧必须全部拒绝。
     for (id, method, params) in [
         (
             1,
@@ -170,84 +300,111 @@ async fn browser_ws_blocks_passthrough_methods_and_filters_target_events() {
         ),
         (
             4,
-            "Browser.setDownloadBehavior",
-            json!({"behavior": "allow"}),
+            "Target.exposeDevToolsProtocol",
+            json!({"targetId": "t-a"}),
         ),
         (5, "Browser.close", json!({})),
+        (6, "Browser.crash", json!({})),
+        (7, "Browser.crashGpuProcess", json!({})),
+        (8, "Storage.getCookies", json!({})),
+        (9, "Fetch.enable", json!({})),
+        (10, "Browser.grantPermissions", json!({"permissions": []})),
+        (11, "Target.createBrowserContext", json!({})),
+        (12, "Target.attachToBrowserTarget", json!({})),
     ] {
-        ws_a.send(Message::Text(
-            json!({"id": id, "method": method, "params": params})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .expect("send");
-        let resp = tokio::time::timeout(Duration::from_secs(2), ws_a.next())
-            .await
-            .expect("timeout")
-            .expect("msg")
-            .expect("ok");
-        let val: serde_json::Value =
-            serde_json::from_str(&resp.into_text().expect("txt")).expect("json");
+        let val = send_and_recv(
+            &mut ws_a,
+            json!({"id": id, "method": method, "params": params}),
+        )
+        .await;
         assert_eq!(
             val["error"]["data"]["reason"], "browser_method_denied",
             "{method}: {val}"
         );
     }
-
-    // 2. Target.getTargets 响应必须仅保留本会话拥有的标签。
-    ws_a.send(Message::Text(
-        json!({"id": 10, "method": "Target.getTargets", "params": {}})
-            .to_string()
-            .into(),
-    ))
-    .await
-    .expect("send getTargets");
-    let r10 = tokio::time::timeout(Duration::from_secs(2), ws_a.next())
+    ws_a.send(Message::Text("not-json".into()))
         .await
-        .expect("timeout")
-        .expect("msg")
-        .expect("ok");
-    let v10: serde_json::Value =
-        serde_json::from_str(&r10.into_text().expect("txt")).expect("json");
+        .expect("send bad json");
+    let bad_json = recv_json(&mut ws_a).await;
+    assert_eq!(bad_json["error"]["data"]["reason"], "invalid_cdp_message");
+
+    // 4. Target.getTargets 仅保留本会话拥有的标签。
+    let v10 = send_and_recv(
+        &mut ws_a,
+        json!({"id": 20, "method": "Target.getTargets", "params": {}}),
+    )
+    .await;
     let infos = v10["result"]["targetInfos"]
         .as_array()
         .expect("targetInfos");
     assert_eq!(infos.len(), 1);
     assert_eq!(infos[0]["targetId"], "t-a");
 
-    // 3. Target.createTarget 期间必须过滤他会话事件，且绝不盲认领未归属标签 t-user。
+    // 5. Target.createTarget 期间过滤他会话事件，且页内同 id=77 响应不破坏根连接归属登记。
     ws_a.send(Message::Text(
-        json!({"id": "c-1", "method": "Target.createTarget", "params": {"url": "https://example.com"}})
+        json!({"id": 77, "method": "Target.createTarget", "params": {"url": "https://example.com"}})
             .to_string()
             .into(),
     ))
     .await
     .expect("send create");
-    let ev1 = tokio::time::timeout(Duration::from_secs(2), ws_a.next())
-        .await
-        .expect("timeout")
-        .expect("msg")
-        .expect("ok");
-    let v_ev1: serde_json::Value =
-        serde_json::from_str(&ev1.into_text().expect("txt")).expect("json");
+    let v_page_resp = recv_json(&mut ws_a).await;
+    assert_eq!(v_page_resp["sessionId"], "sid-popup");
+    let v_ev1 = recv_json(&mut ws_a).await;
     assert_eq!(v_ev1["method"], "Target.targetCreated", "v_ev1: {v_ev1}");
-    assert_eq!(
-        v_ev1["params"]["targetInfo"]["targetId"], "t-a",
-        "v_ev1: {v_ev1}"
-    );
-
-    let ev2 = tokio::time::timeout(Duration::from_secs(2), ws_a.next())
-        .await
-        .expect("timeout")
-        .expect("msg")
-        .expect("ok");
-    let v_ev2: serde_json::Value =
-        serde_json::from_str(&ev2.into_text().expect("txt")).expect("json");
-    assert_eq!(v_ev2["id"], "c-1");
+    assert_eq!(v_ev1["params"]["targetInfo"]["targetId"], "t-a");
+    let v_ev2 = recv_json(&mut ws_a).await;
+    assert_eq!(v_ev2["id"], 77);
     assert_eq!(v_ev2["result"]["targetId"], "t-new");
     assert!(mgr.is_target_strictly_owned_by("t-new", "sess-a"));
     assert!(!mgr.is_target_strictly_owned_by("t-user", "sess-a"));
+
+    // 6. 页面级 WS (/devtools/page/t-a) 必须阻断 Target.* 短路、sessionId 多路复用与页级危险方法。
+    let (mut ws_page, _) = tokio_tungstenite::connect_async(format!(
+        "ws://127.0.0.1:{pport}/{tok_a}/devtools/page/t-a"
+    ))
+    .await
+    .expect("ws page");
+    for (payload, expected_reason) in [
+        (
+            json!({"id": 30, "method": "Target.closeTarget", "params": {"targetId": "t-b"}}),
+            "browser_method_denied",
+        ),
+        (
+            json!({"id": 31, "method": "Target.attachToTarget", "params": {"targetId": "t-b", "flatten": true}}),
+            "browser_method_denied",
+        ),
+        (
+            json!({"id": 32, "method": "Target.exposeDevToolsProtocol", "params": {"targetId": "t-a"}}),
+            "browser_method_denied",
+        ),
+        (
+            json!({"id": 33, "sessionId": "sid-b", "method": "Runtime.evaluate", "params": {"expression": "1"}}),
+            "unauthorized_cdp_session",
+        ),
+        (
+            json!({"id": 34, "method": "Page.setDownloadBehavior", "params": {"behavior": "allow", "downloadPath": "/tmp"}}),
+            "browser_method_denied",
+        ),
+        (
+            json!({"id": 35, "method": "Network.getAllCookies", "params": {}}),
+            "browser_method_denied",
+        ),
+        (
+            json!({"id": 36, "method": "Storage.getCookies", "params": {}}),
+            "browser_method_denied",
+        ),
+        (
+            json!({"id": 37, "method": "Browser.crash", "params": {}}),
+            "browser_method_denied",
+        ),
+    ] {
+        let resp = send_and_recv(&mut ws_page, payload.clone()).await;
+        assert_eq!(
+            resp["error"]["data"]["reason"], expected_reason,
+            "page ws payload {payload}: {resp}"
+        );
+    }
 
     proxy.cleanup_all_tokens();
     proxy.shutdown_handle().notify_waiters();

@@ -387,61 +387,72 @@ async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_sensit
 }
 
 #[tokio::test]
-async fn driver_disables_follow_includes_and_reject_symlink_commondir()
+async fn driver_disables_use_git_config_single_source_and_fail_closed()
 -> Result<(), Box<dyn std::error::Error>> {
     let base = std::env::temp_dir().join(format!("mesh-git-inc-{}", uuid::Uuid::new_v4()));
     let repo = base.join("repo");
+    std::fs::create_dir_all(&repo)?;
+    assert!(run_git(&repo, &["init"]).await?.ok);
     let git_dir = repo.join(".git");
-    std::fs::create_dir_all(&git_dir)?;
 
+    // 1. 覆盖 [include]、[filter.evil] 旧语法、子节内 ]、超 256 KiB 头部注释与 extensions.worktreeConfig。
+    let big_padding = "# ".repeat(140_000); // > 256 KiB
     std::fs::write(
         git_dir.join("evil.cfg"),
-        "[filter \"evil\"]\n\tclean = touch pwned\n[include]\n\tpath = nested.cfg\n",
+        "[filter.evil]\n\tclean = touch pwned\n[include] path = nested.cfg\n",
     )?;
     std::fs::write(
         git_dir.join("nested.cfg"),
-        "[diff \"evil-diff\"]\n\ttextconv = touch pwned2\n",
+        "[diff \"a]b\"]\n\ttextconv = touch pwned2\n",
+    )?;
+    std::fs::write(
+        git_dir.join("config.worktree"),
+        "[filter \"wt\"]\n\tsmudge = touch pwned3\n",
     )?;
     std::fs::write(
         git_dir.join("config"),
-        "[include]\n\tpath = evil.cfg\n[includeIf \"gitdir:/anything\"]\n\tpath = cond.cfg\n",
-    )?;
-    std::fs::write(
-        git_dir.join("cond.cfg"),
-        "[filter \"cond\"]\n\tsmudge = touch pwned3\n",
+        format!(
+            "{big_padding}\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n[include]\n\tpath = evil.cfg\n"
+        ),
     )?;
 
-    let disables = collect_repo_driver_disables(&repo);
+    let disables = collect_repo_driver_disables(&repo, Duration::from_secs(5)).await?;
     assert!(disables.iter().any(|a| a == "filter.evil.clean="));
     assert!(disables.iter().any(|a| a == "filter.evil.required=false"));
-    assert!(disables.iter().any(|a| a == "filter.cond.smudge="));
-    assert!(disables.iter().any(|a| a == "diff.evil-diff.textconv="));
+    assert!(disables.iter().any(|a| a == "filter.wt.smudge="));
+    assert!(disables.iter().any(|a| a == "diff.a]b.textconv="));
 
-    // 软链配置文件与软链 commondir 必须被跳过，绝不穿透读取外部文件。
+    // 2. 软链配置文件会被 git 自身解析，因此必须同样识别并置空禁用，绝不 fail-open 放行。
     #[cfg(unix)]
     {
         let outside = base.join("outside.cfg");
         std::fs::write(&outside, "[filter \"sym\"]\n\tclean = touch sym\n")?;
         std::os::unix::fs::symlink(&outside, git_dir.join("sym.cfg"))?;
         std::fs::write(git_dir.join("config"), "[include]\n\tpath = sym.cfg\n")?;
-        let d2 = collect_repo_driver_disables(&repo);
-        assert!(d2.iter().all(|a| !a.contains("filter.sym.")));
-
-        let real_common = base.join("common");
-        std::fs::create_dir_all(&real_common)?;
-        std::fs::write(
-            real_common.join("config"),
-            "[filter \"cd\"]\n\tclean = touch cd\n",
-        )?;
-        let sym_common = base.join("sym-common");
-        std::os::unix::fs::symlink(&real_common, &sym_common)?;
-        std::fs::write(
-            git_dir.join("commondir"),
-            format!("{}\n", sym_common.display()),
-        )?;
-        let d3 = collect_repo_driver_disables(&repo);
-        assert!(d3.iter().all(|a| !a.contains("filter.cd.")));
+        let d2 = collect_repo_driver_disables(&repo, Duration::from_secs(5)).await?;
+        assert!(d2.iter().any(|a| a == "filter.sym.clean="));
+        assert!(d2.iter().any(|a| a == "filter.sym.required=false"));
     }
+
+    // 3. 含 `=` 的无法安全禁用驱动名与损坏配置必须 fail-closed 拒绝执行后续 git 命令。
+    std::fs::write(
+        git_dir.join("config"),
+        "[filter \"bad=name\"]\n\tclean = touch pwn\n",
+    )?;
+    assert!(
+        collect_repo_driver_disables(&repo, Duration::from_secs(5))
+            .await
+            .is_err()
+    );
+    assert!(run_git(&repo, &["status"]).await.is_err());
+
+    std::fs::write(git_dir.join("config"), "[broken\n")?;
+    assert!(
+        collect_repo_driver_disables(&repo, Duration::from_secs(5))
+            .await
+            .is_err()
+    );
+    assert!(run_git(&repo, &["status"]).await.is_err());
 
     let _ = std::fs::remove_dir_all(&base);
     Ok(())
