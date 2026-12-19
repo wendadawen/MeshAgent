@@ -12,6 +12,16 @@ import styles from "./SessionRow.module.css";
 
 const HOVER_PREFETCH_MS = 150;
 
+/** 移动端双行会话行固定高度，与 SessionRow.module.css 中窄屏 .row 高度保持单一真源对齐。 */
+export const MOBILE_ROW_HEIGHT = 56;
+
+const VENDOR_SHORT: Record<Session["provider"], string> = {
+  agy: "Antigravity",
+  codex: "Codex",
+  claude: "Claude",
+  mock: "Mock",
+};
+
 function canHoverPrefetch(): boolean {
   return (
     typeof window !== "undefined" &&
@@ -69,6 +79,7 @@ function RowTime(props: { running: boolean; runStartedAt: number | null; updated
 
 export const SessionRow = memo(function SessionRow(props: {
   session: Session;
+  narrow?: boolean;
   active: boolean;
   unread: boolean;
   pinned: boolean;
@@ -146,6 +157,17 @@ export const SessionRow = memo(function SessionRow(props: {
     : busyChildCount > 0
       ? `${childCount} 个协作 · ${busyChildCount} 进行中`
       : `${childCount} 个协作`;
+  const stateHint = props.narrow
+    ? waitingCollab && session.status !== "waiting_approval"
+      ? { text: "协作待处理", cls: styles.stateWarn }
+      : session.status === "waiting_approval"
+        ? { text: "等待审批", cls: styles.stateWarn }
+        : tone === "error"
+          ? { text: "执行失败", cls: styles.stateErr }
+          : session.status === "running"
+            ? { text: "执行中", cls: styles.stateRun }
+            : null
+    : null;
 
   return (
     <div
@@ -168,18 +190,21 @@ export const SessionRow = memo(function SessionRow(props: {
           props.onSelect(session.id);
         }}
       >
-        <StatusDot tone={tone} title={toneTitle} />
-        <span className={styles.titleBox}>
-          <span className={styles.title}>{titleOf(session)}</span>
-          {props.note ? <span className={styles.note}>{props.note}</span> : null}
+        <span className={styles.rowTop}>
+          {tone !== "idle" ? <StatusDot tone={tone} title={toneTitle} /> : null}
+          <span className={styles.titleBox}>
+            <span className={styles.title}>{titleOf(session)}</span>
+            {!props.narrow && props.note ? <span className={styles.note}>{props.note}</span> : null}
+          </span>
+          <span className={styles.timeSlot}>
+            <RowTime
+              running={running}
+              runStartedAt={props.runStartedAt}
+              updatedAt={session.updated_at}
+            />
+          </span>
         </span>
-        <span className={styles.meta}>
-          {childCount > 0 ? (
-            <span className={childBadgeCls} title={childBadgeTitle} aria-label={childBadgeTitle}>
-              <Icon name="branch" size={10} />
-              <span>{childCount}</span>
-            </span>
-          ) : null}
+        <span className={styles.subMeta}>
           <span
             className={styles.vendorWrap}
             title={
@@ -193,11 +218,19 @@ export const SessionRow = memo(function SessionRow(props: {
               <span className={styles.aliveBadge} aria-label="进程常驻" />
             ) : null}
           </span>
-          <RowTime
-            running={running}
-            runStartedAt={props.runStartedAt}
-            updatedAt={session.updated_at}
-          />
+          {props.narrow ? (
+            <span className={styles.vendorLabel}>{VENDOR_SHORT[session.provider]}</span>
+          ) : null}
+          {props.narrow && props.note ? <span className={styles.subNote}>{props.note}</span> : null}
+          {childCount > 0 ? (
+            <span className={childBadgeCls} title={childBadgeTitle} aria-label={childBadgeTitle}>
+              <Icon name="branch" size={10} />
+              <span>{childCount}</span>
+            </span>
+          ) : null}
+          {stateHint ? (
+            <span className={`${styles.stateHint} ${stateHint.cls}`}>{stateHint.text}</span>
+          ) : null}
         </span>
       </button>
       {hasActions ? (
@@ -236,7 +269,12 @@ export const SessionRow = memo(function SessionRow(props: {
               <Icon name="more" size={14} />
             </IconButton>
             {menuOpen ? (
-              <Popover placement="below-end">
+              <Popover
+                placement="below-end"
+                mobileSheet
+                sheetTitle={titleOf(session)}
+                onDismiss={closeMenu}
+              >
                 {canPin ? (
                   <MenuItem
                     icon="pin"

@@ -19,10 +19,15 @@
   display: flex;
   flex: 1;
   align-items: center;
-  gap: 9px;
+  gap: 6px;
   min-width: 0;
   height: 100%;
   text-align: left;
+}
+
+.rowTop,
+.subMeta {
+  display: contents;
 }
 
 .rowOn {
@@ -34,9 +39,10 @@
   padding-block: var(--space-2);
 }
 
-/* 视觉退让分级：空闲与运行中适度退暗，待审批/未读失败/未读完成清晰前推。 */
+/* 视觉层级分级：空闲保持清晰可读（不再发灰），待审批/未读失败/未读完成清晰前推。 */
 .attIdle .title {
-  color: var(--color-text-3);
+  color: var(--color-text-2);
+  font-weight: 450;
 }
 
 .attIdle.rowOn .title {
@@ -45,11 +51,13 @@
 }
 
 .attRunning .title {
-  color: var(--color-text-2);
+  color: var(--color-text);
+  font-weight: 450;
 }
 
 .attRunning.rowOn .title {
   color: var(--color-text);
+  font-weight: 500;
 }
 
 .attUnread .title {
@@ -92,6 +100,7 @@
   flex: 1;
   flex-direction: column;
   min-width: 0;
+  margin-right: 2px;
 }
 
 .title {
@@ -109,16 +118,18 @@
   white-space: nowrap;
 }
 
-.meta {
-  display: flex;
+.timeSlot {
+  display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 6px;
+  order: 3;
 }
 
 .childBadge {
   display: inline-flex;
+  flex: none;
   align-items: center;
+  order: 1;
   gap: 2px;
   height: 16px;
   padding: 0 5px;
@@ -144,8 +155,28 @@
 .vendorWrap {
   position: relative;
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
+  order: 2;
+}
+
+.vendorLabel,
+.subNote,
+.stateHint {
+  display: none;
+}
+
+.stateRun {
+  color: var(--color-accent);
+}
+
+.stateWarn {
+  color: var(--color-warn-fg);
+}
+
+.stateErr {
+  color: var(--color-err-fg);
 }
 
 .aliveBadge {
@@ -190,8 +221,12 @@
 }
 
 @media (min-width: 960px) and (hover: hover) and (pointer: fine) {
-  .row:hover .meta,
-  .row[data-menu-open] .meta {
+  .row:hover .childBadge,
+  .row:hover .vendorWrap,
+  .row:hover .timeSlot,
+  .row[data-menu-open] .childBadge,
+  .row[data-menu-open] .vendorWrap,
+  .row[data-menu-open] .timeSlot {
     display: none;
   }
 
@@ -247,24 +282,113 @@
 
 @media (max-width: 959px) {
   .moreWrap > button {
-    width: 32px;
-    height: 32px;
+    width: 28px;
+    height: 28px;
     border-radius: var(--radius-md);
+    color: var(--color-text-4);
   }
   .row {
-    height: auto;
-    min-height: 40px;
+    height: 56px;
+    margin: 0;
     gap: 4px;
-    padding: 0 4px 0 14px;
+    padding: 0 4px 0 10px;
+  }
+  .row::after {
+    content: "";
+    position: absolute;
+    right: 10px;
+    bottom: 0;
+    left: 10px;
+    height: 1px;
+    background: var(--color-line);
+    pointer-events: none;
+  }
+  .row:last-child::after,
+  .attWaiting::after,
+  .attError::after {
+    display: none;
+  }
+  .rowSub {
+    height: 56px;
+    padding-block: 0;
   }
   .rowMain {
-    gap: 8px;
-    padding-block: 6px;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: center;
+    gap: 4px;
+    padding-block: 7px;
+  }
+  .rowTop {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    width: 100%;
+    line-height: 20px;
+  }
+  .subMeta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    height: 18px;
+  }
+  .titleBox {
+    margin-right: 0;
   }
   .title {
-    font-size: var(--fs-ui);
+    font-size: var(--fs-body);
+    line-height: 20px;
+  }
+  .attIdle .title {
+    color: var(--color-text);
+    font-weight: 450;
+  }
+  .attRunning .title {
+    color: var(--color-text);
+    font-weight: 500;
+  }
+  .timeSlot,
+  .vendorWrap,
+  .childBadge {
+    order: 0;
+  }
+  .timeSlot {
+    margin-left: auto;
   }
   .time {
+    min-width: auto;
     color: var(--color-text-3);
+  }
+  .vendorLabel {
+    display: inline;
+    flex: none;
+    font-size: var(--fs-2xs);
+    color: var(--color-text-3);
+    white-space: nowrap;
+  }
+  .subNote {
+    display: inline;
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    font-size: var(--fs-2xs);
+    color: var(--color-text-4);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .subNote::before {
+    content: "·";
+    margin-right: 6px;
+    color: var(--color-text-4);
+  }
+  .stateHint {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    font-size: var(--fs-2xs);
+    font-weight: 500;
+    white-space: nowrap;
   }
 }

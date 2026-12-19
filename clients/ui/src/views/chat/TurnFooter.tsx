@@ -102,6 +102,9 @@ export const TurnFooter = memo(function TurnFooter(props: {
         </div>
       );
     }
+    if (turn.parts.at(-1)?.kind === "think") {
+      return null;
+    }
     const waited = turn.parts.reduce(
       (ms, p) =>
         (p.kind === "approval" || p.kind === "question") && p.resolvedAt
@@ -127,7 +130,7 @@ export const TurnFooter = memo(function TurnFooter(props: {
   const dur = compactDuration(turn.durationMs);
   const quiet = !props.isLast && turn.state === "done";
   const copy = hasCopyText ? (
-    <IconButton size="sm" className={styles.footCopy} title="复制回答" onClick={onCopyReply}>
+    <IconButton size="row" className={styles.footCopy} title="复制回答" onClick={onCopyReply}>
       <Icon name="copy" size={13} />
     </IconButton>
   ) : null;

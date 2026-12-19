@@ -133,7 +133,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
       );
       const collab = screen.getByRole("region", { name: "协作会话" });
       // 默认聚焦当前未结清批次（3项：进行中1、出错1、待回执完成1），已结清1项自动归入历史。
-      expect(within(collab).getByText("1/3")).toBeTruthy();
+      expect(within(collab).getByText(/完成 1\/3/)).toBeTruthy();
       expect(within(collab).getByText(/进行中 1/)).toBeTruthy();
       expect(within(collab).getByText(/出错 1/)).toBeTruthy();
       expect(within(collab).getByText(/历史 1/)).toBeTruthy();

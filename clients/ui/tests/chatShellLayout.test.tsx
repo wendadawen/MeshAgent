@@ -286,15 +286,19 @@ describe("P0-4: ChatView Cmd/Ctrl+F 按工作区焦点归属放行", () => {
 });
 
 describe("P1-2: 窄屏单新建入口、@提及门控与点击、NewChat Portal 目录选择器", () => {
-  it("窄屏 Sidebar 仅保留底部 SidebarFab，不再渲染顶部重复的「新建会话」主按钮", () => {
+  it("窄屏 Sidebar 在顶栏右侧保留唯一「新建会话」入口，不再渲染悬浮 FAB 或重复主按钮", () => {
     const s1 = makeSession({ id: "s1" });
     useMesh.setState({ sessions: [s1], activeId: s1.id });
 
     const { container } = render(<Sidebar narrow active onCollapse={() => {}} />);
     expect(container.querySelector('button[class*="newBtn"]')).toBeNull();
-    const fabs = container.querySelectorAll('button[class*="fab"]');
-    expect(fabs).toHaveLength(1);
-    expect(fabs[0]?.getAttribute("aria-label")).toBe("新建会话");
+    expect(container.querySelector('button[class*="fab"]')).toBeNull();
+    const topNewBtns = container.querySelectorAll('[class*="top"] button[aria-label="新建会话"]');
+    expect(topNewBtns).toHaveLength(1);
+    fireEvent.click(topNewBtns[0]!);
+    expect(useMesh.getState().activeId).toBeNull();
+    expect(useMesh.getState().newChat).not.toBeNull();
+    expect(useMesh.getState().narrowView).toBe("chat");
   });
 
   it("无项目会话（cwd=null）输 @ 不打空 RPC；有项目会话点击候选项支持 onClick 插入路径", async () => {

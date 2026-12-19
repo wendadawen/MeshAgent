@@ -209,17 +209,18 @@
 
 .send,
 .stop {
+  position: relative;
   display: inline-flex;
   flex: none;
   align-items: center;
   justify-content: center;
-  gap: var(--space-2);
-  min-inline-size: 32px;
-  min-block-size: 32px;
-  border-radius: var(--radius-lg);
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-full);
   transition:
-    background 0.2s,
-    transform 0.1s;
+    background 0.16s var(--ease),
+    box-shadow 0.16s var(--ease),
+    transform 0.1s var(--ease);
 }
 
 .send {
@@ -236,20 +237,29 @@
 .stop:disabled {
   background: var(--color-active);
   color: var(--color-text-4);
+  box-shadow: none;
 }
 
 .stop {
-  background: var(--color-text);
-  color: var(--color-bg);
+  background: var(--color-err-soft);
+  color: var(--color-err-fg);
+  box-shadow: inset 0 0 0 1px var(--color-line);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .stop:hover:not(:disabled) {
+    box-shadow: inset 0 0 0 1px var(--color-err);
+  }
 }
 
 .modeChip {
+  position: relative;
   display: inline-flex;
   flex: none;
   align-items: center;
-  height: 24px;
-  padding: 0 var(--space-2);
-  border-radius: var(--radius-sm);
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-full);
   background: var(--color-surface-sub);
   box-shadow: inset 0 0 0 1px var(--color-line);
   font-size: var(--fs-2xs);
@@ -278,6 +288,12 @@
 
 .mpop {
   width: 320px;
+}
+
+.mpanel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
 }
 
 .msearch {
@@ -361,12 +377,18 @@
 
 .mfoot {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   padding: 6px 10px 4px;
   font-size: var(--fs-2xs);
   color: var(--color-text-4);
+}
+
+.mfootIdle,
+.mfootConfirm {
+  min-width: 0;
 }
 
 .mparams {
@@ -383,53 +405,66 @@
   }
 
   .qchip {
-    min-height: var(--touch-target);
-    padding: 0 4px 0 10px;
-  }
-
-  .qchip button {
-    width: var(--touch-target);
-    height: var(--touch-target);
+    min-height: 34px;
+    padding: 2px 4px 2px 10px;
   }
 
   .ctl {
-    flex-wrap: wrap;
-    gap: 4px;
+    flex-wrap: nowrap;
+    gap: var(--space-1);
     padding: 4px 8px 6px;
   }
 
-  .tools > button {
-    min-width: var(--touch-target);
-    min-height: var(--touch-target);
-    border-radius: var(--radius-md);
+  .tools {
+    flex: 1 1 0;
+    gap: var(--space-1);
   }
 
   .chip {
-    min-height: var(--touch-target);
-    gap: 4px;
-    padding: 0 8px;
+    position: relative;
+    height: 30px;
+    min-height: 30px;
+    gap: 5px;
+    padding: 0 10px 0 8px;
+    border-radius: var(--radius-full);
+    background: var(--color-surface-sub);
+    box-shadow: inset 0 0 0 1px var(--color-line);
+    color: var(--color-text);
+  }
+
+  .chip::before {
+    content: "";
+    position: absolute;
+    inset: -6px -2px;
   }
 
   .perm {
-    min-width: var(--touch-target);
+    width: 30px;
+    min-width: 30px;
     justify-content: center;
     padding: 0;
+    color: var(--color-text-2);
+  }
+
+  .perm.chipAsk {
+    color: var(--color-warn);
   }
 
   .actions {
     flex-wrap: nowrap;
     margin-inline-start: auto;
-    gap: 4px;
+    gap: 6px;
   }
 
-  .actions > button {
-    min-height: var(--touch-target);
-    min-block-size: var(--touch-target);
+  .actions > button::before {
+    content: "";
+    position: absolute;
+    inset: -6px -3px;
   }
 
-  .send,
-  .stop {
-    min-inline-size: var(--touch-target);
+  .modeChip {
+    height: 26px;
+    padding: 0 9px;
   }
 
   .grip,
@@ -438,20 +473,86 @@
   }
 
   .grow > textarea {
-    min-height: calc(var(--lh-input) + 10px);
-    max-height: min(calc(var(--lh-input) * 6 + 12px), 28dvh);
-    padding: 9px 14px 3px;
-    font-size: var(--fs-input-touch);
+    min-height: calc(var(--lh-input) + 11px);
+    max-height: min(calc(var(--lh-input) * 6 + 11px), 26dvh);
+    padding: 8px 12px 3px;
+    font-size: var(--fs-body);
   }
 
   .box[data-empty="true"] .grow > textarea {
-    min-height: calc(var(--lh-input) + 8px);
-    padding: 8px 14px 2px;
+    min-height: calc(var(--lh-input) + 10px);
+    padding: 8px 12px 2px;
+  }
+
+  .mpop {
+    width: 100%;
+    min-height: 46dvh;
+    max-height: 76dvh;
+  }
+
+  .mpanel {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .msearch {
+    height: 34px;
+    margin: 6px 4px;
+    padding: 0 10px;
+  }
+
+  .mlist {
+    flex: 1;
+    min-height: 120px;
+    max-height: none;
   }
 
   .mrow,
   .mopt {
-    min-height: var(--touch-target);
+    min-height: 40px;
+    padding: 0 var(--space-4);
+    border-radius: var(--radius-md);
+  }
+
+  .moptCol {
+    gap: var(--space-2);
+    padding: 8px var(--space-4);
+  }
+
+  .moptCol [role="radiogroup"] {
+    display: flex;
+    flex-wrap: nowrap;
+    width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .moptCol [role="radiogroup"] button {
+    flex: 1 0 auto;
+    height: 28px;
+    padding: 0 8px;
+    font-size: var(--fs-sm);
+  }
+
+  .mparams,
+  .mfootIdle {
+    display: none;
+  }
+
+  .mfoot {
+    padding: var(--space-2) var(--space-2) 0;
+  }
+
+  .mfootConfirm {
+    padding: var(--space-3) var(--space-2) var(--space-1);
+    border-top: 1px solid var(--color-line);
+  }
+
+  .mfootConfirm > button {
+    width: 100%;
+    height: 38px;
+    border-radius: var(--radius-lg);
+    font-size: var(--fs-ui);
   }
 }
 

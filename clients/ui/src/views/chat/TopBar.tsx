@@ -162,96 +162,112 @@ export const TopBar = memo(
           ) : null}
         </div>
 
-        {session.parent_id ? (
-          <button
-            type="button"
-            className={styles.ctx}
-            title={parent ? `返回主会话：${titleOf(parent)}` : "返回主会话"}
-            aria-label="返回主会话"
-            onClick={() => selectSession(session.parent_id!)}
-          >
-            <Icon name="back" size={12} />
-            <span>{props.narrow ? "主会话" : "返回主会话"}</span>
-          </button>
-        ) : childCount > 0 ? (
-          <div className={styles.anchor} ref={collabRef}>
+        <div className={styles.right}>
+          {session.parent_id ? (
             <button
               type="button"
-              className={collabOpen ? `${styles.ctx} ${styles.ctxOn}` : styles.ctx}
-              title={`查看子会话（${childCount}）`}
-              aria-label={`子会话（${childCount}）`}
-              aria-expanded={collabOpen}
+              className={styles.ctx}
+              title={parent ? `返回主会话：${titleOf(parent)}` : "返回主会话"}
+              aria-label="返回主会话"
+              onClick={() => selectSession(session.parent_id!)}
+            >
+              <Icon name="back" size={12} />
+              <span>{props.narrow ? "主会话" : "返回主会话"}</span>
+            </button>
+          ) : childCount > 0 ? (
+            <div className={styles.anchor} ref={collabRef}>
+              <button
+                type="button"
+                className={collabOpen ? `${styles.ctx} ${styles.ctxOn}` : styles.ctx}
+                title={`查看子会话（${childCount}）`}
+                aria-label={`子会话（${childCount}）`}
+                aria-expanded={collabOpen}
+                onClick={() => {
+                  setInfoOpen(false);
+                  setCollabOpen((v) => !v);
+                }}
+              >
+                <Icon name="branch" size={12} />
+                <span>{props.narrow ? `${childCount}` : `子会话 ${childCount}`}</span>
+                {collabDotTone ? (
+                  <span className={`${styles.quotaDot} ${collabDotTone}`} aria-hidden="true" />
+                ) : null}
+              </button>
+              {collabOpen ? (
+                <Popover
+                  placement="below-end"
+                  mobileSheet
+                  sheetTitle="子会话"
+                  onDismiss={closeCollab}
+                  className={styles.collabPop}
+                >
+                  <CollaborationPopover session={session} onClose={closeCollab} />
+                </Popover>
+              ) : null}
+            </div>
+          ) : null}
+
+          <div className={styles.anchor} ref={infoRef}>
+            <button
+              type="button"
+              className={infoOpen ? `${styles.ctx} ${styles.ctxOn}` : styles.ctx}
+              title={ctxTitle}
+              aria-label={`会话与额度，${ctxTitle}`}
+              aria-expanded={infoOpen}
               onClick={() => {
-                setInfoOpen(false);
-                setCollabOpen((v) => !v);
+                setCollabOpen(false);
+                setInfoOpen((v) => !v);
               }}
             >
-              <Icon name="branch" size={12} />
-              <span>{props.narrow ? `${childCount}` : `子会话 ${childCount}`}</span>
-              {collabDotTone ? (
-                <span className={`${styles.quotaDot} ${collabDotTone}`} aria-hidden="true" />
+              {pct === null ? null : (
+                <span className={styles.ctxBar}>
+                  <ProgressBar percent={pct} variant="thin" warnAt={70} />
+                </span>
+              )}
+              <span>{props.narrow && pct !== null ? `${Math.round(pct)}%` : ctx}</span>
+              {quotaDotTone ? (
+                <span className={`${styles.quotaDot} ${quotaDotTone}`} aria-hidden="true" />
               ) : null}
             </button>
-            {collabOpen ? (
-              <Popover placement="below-end" className={styles.collabPop}>
-                <CollaborationPopover session={session} onClose={closeCollab} />
+            {infoOpen ? (
+              <Popover
+                placement="below-end"
+                mobileSheet
+                sheetTitle="会话与额度"
+                onDismiss={closeInfo}
+                className={styles.info}
+              >
+                <SessionInfo session={session} onClose={closeInfo} />
               </Popover>
             ) : null}
           </div>
-        ) : null}
 
-        <div className={styles.anchor} ref={infoRef}>
-          <button
-            type="button"
-            className={infoOpen ? `${styles.ctx} ${styles.ctxOn}` : styles.ctx}
-            title={ctxTitle}
-            aria-label={`会话与额度，${ctxTitle}`}
-            aria-expanded={infoOpen}
-            onClick={() => {
-              setCollabOpen(false);
-              setInfoOpen((v) => !v);
-            }}
-          >
-            {pct === null ? null : (
-              <span className={styles.ctxBar}>
-                <ProgressBar percent={pct} variant="thin" warnAt={70} />
-              </span>
-            )}
-            <span>{props.narrow && pct !== null ? `${Math.round(pct)}%` : ctx}</span>
-            {quotaDotTone ? (
-              <span className={`${styles.quotaDot} ${quotaDotTone}`} aria-hidden="true" />
+          <div className={styles.iconGroup}>
+            {props.onToggleSearch ? (
+              <IconButton
+                title="搜索当前会话"
+                active={Boolean(props.searchOpen)}
+                onClick={props.onToggleSearch}
+              >
+                <Icon name="search" size={15} />
+              </IconButton>
             ) : null}
-          </button>
-          {infoOpen ? (
-            <Popover placement="below-end" className={styles.info}>
-              <SessionInfo session={session} onClose={closeInfo} />
-            </Popover>
-          ) : null}
+            {!props.narrow && panelOpen ? (
+              <IconButton
+                title={panelMaximized ? "还原工作区" : "最大化工作区"}
+                active={panelMaximized}
+                onClick={() => togglePanelMaximized(session.id)}
+              >
+                <Icon name={panelMaximized ? "collapseAll" : "maximize"} size={14} />
+              </IconButton>
+            ) : null}
+            {props.narrow || !panelOpen ? (
+              <IconButton title="展开工作区" onClick={() => togglePanel(session.id, props.narrow)}>
+                <Icon name="panelR" />
+              </IconButton>
+            ) : null}
+          </div>
         </div>
-
-        {props.onToggleSearch ? (
-          <IconButton
-            title="搜索当前会话"
-            active={Boolean(props.searchOpen)}
-            onClick={props.onToggleSearch}
-          >
-            <Icon name="search" size={15} />
-          </IconButton>
-        ) : null}
-        {!props.narrow && panelOpen ? (
-          <IconButton
-            title={panelMaximized ? "还原工作区" : "最大化工作区"}
-            active={panelMaximized}
-            onClick={() => togglePanelMaximized(session.id)}
-          >
-            <Icon name={panelMaximized ? "collapseAll" : "maximize"} size={14} />
-          </IconButton>
-        ) : null}
-        {props.narrow || !panelOpen ? (
-          <IconButton title="展开工作区" onClick={() => togglePanel(session.id, props.narrow)}>
-            <Icon name="panelR" />
-          </IconButton>
-        ) : null}
       </header>
     );
   },

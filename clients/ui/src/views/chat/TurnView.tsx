@@ -12,13 +12,13 @@ import {
   type FadeState,
   type ToolGroupItem,
 } from "../../components/ToolCard";
-import { toolDuration } from "../../state/format";
+import { tick, toolDuration } from "../../state/format";
 import { handleMarkdownLink } from "../../state/linkRouter";
 import { assistantReplyText } from "../../state/timelineHelpers";
 import { useMesh } from "../../state/store";
 import type { Part, ProviderKind, ToolPart, TurnEntry } from "../../state/types";
 import { writeClipboard } from "../../state/ui";
-import { useSmoothText } from "../hooks";
+import { useNow, useSmoothText } from "../hooks";
 import { UserMessage } from "./UserMessage";
 import { TurnFooter } from "./TurnFooter";
 import dockStyles from "./DecisionDock.module.css";
@@ -108,6 +108,16 @@ export const TurnView = memo(function TurnView(props: {
   );
   const isChild = props.isChild ?? storeIsChild;
   const live = turn.state === "live";
+  const waitedMs = live
+    ? turn.parts.reduce(
+        (ms, p) =>
+          (p.kind === "approval" || p.kind === "question") && p.resolvedAt
+            ? ms + p.resolvedAt - p.ts
+            : ms,
+        0,
+      )
+    : 0;
+  const liveStartTs = live ? turn.ts + waitedMs : undefined;
   const [expanded, setExpanded] = useState(false);
   const stepsScrollRef = useRef<HTMLDivElement>(null);
   const [stepsFade, setStepsFade] = useState<FadeState>("none");
@@ -229,6 +239,8 @@ export const TurnView = memo(function TurnView(props: {
               isChild={isChild}
               part={block.part}
               live={live && block.isTail}
+              startTs={live && block.isTail ? liveStartTs : undefined}
+              active={props.active}
             />
           </div>
         ),
@@ -282,13 +294,22 @@ const PartView = memo(function PartView(props: {
   isChild: boolean;
   part: Part;
   live: boolean;
+  startTs?: number;
+  active?: boolean;
 }) {
   const { part, sessionId, isChild } = props;
   switch (part.kind) {
     case "steer":
       return <UserMessage steer entry={part} />;
     case "think":
-      return <Thinking text={part.text} live={props.live} />;
+      return (
+        <Thinking
+          text={part.text}
+          live={props.live}
+          startTs={props.startTs}
+          active={props.active}
+        />
+      );
     case "text": {
       const text = assistantReplyText(part.text, props.live);
       return text ? <LiveMarkdown sessionId={sessionId} text={text} live={props.live} /> : null;
@@ -377,17 +398,27 @@ function tailWindow(text: string): string {
   return `…${text.slice(start)}`;
 }
 
-const Thinking = memo(function Thinking(props: { text: string; live: boolean }) {
+const Thinking = memo(function Thinking(props: {
+  text: string;
+  live: boolean;
+  startTs?: number;
+  active?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const shown = useSmoothText(props.text, props.live);
   const liveTail = useMemo(() => (props.live ? tailWindow(shown) : ""), [props.live, shown]);
+  const now = useNow(
+    props.live && props.active !== false && props.startTs !== undefined ? 1000 : null,
+  );
+  const elapsed = props.live && props.startTs !== undefined ? tick(now - props.startTs) : null;
 
   if (props.live) {
     return (
       <div>
         <div className={styles.thinkHead}>
           <Icon name="spark" size={13} className={styles.thinkSpin} />
-          <span className={styles.shimmer}>思考中…</span>
+          <span className={styles.shimmer}>思考中</span>
+          {elapsed ? <span className={styles.thinkElapsed}>· {elapsed}</span> : null}
         </div>
         {liveTail ? (
           <div className={styles.thinkLiveWrap}>

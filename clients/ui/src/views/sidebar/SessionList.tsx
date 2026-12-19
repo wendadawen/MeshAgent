@@ -23,7 +23,7 @@ import { attentionOf } from "../../state/triage";
 import type { Session } from "../../state/types";
 import { useConfirmAction } from "../hooks";
 import { ArchiveConfirmDialog, buildArchivePlan, type ArchivePlan } from "./archiveConfirm";
-import { SessionRow } from "./SessionRow";
+import { MOBILE_ROW_HEIGHT, SessionRow } from "./SessionRow";
 import { createSidebarShiftGuard } from "./shiftGuard";
 import { SidebarVirtualList } from "./SidebarVirtualList";
 import styles from "./Sidebar.module.css";
@@ -261,6 +261,7 @@ export function SessionList(props: {
     <SessionRow
       key={s.id}
       session={s}
+      narrow={props.narrow}
       active={!props.narrow && s.id === activeId}
       unread={s.unread}
       pinned={s.pinned_at !== null}
@@ -325,7 +326,7 @@ export function SessionList(props: {
         {hits.length ? (
           <SidebarVirtualList
             items={hits}
-            rowHeight={46}
+            rowHeight={props.narrow ? MOBILE_ROW_HEIGHT : 46}
             scrollRef={scrollRef}
             renderItem={(h) => row(h.session, h.note)}
           />
@@ -353,7 +354,7 @@ export function SessionList(props: {
         {activeSessions.length ? (
           <SidebarVirtualList
             items={activeSessions}
-            rowHeight={46}
+            rowHeight={props.narrow ? MOBILE_ROW_HEIGHT : 46}
             scrollRef={scrollRef}
             renderItem={(s) => row(s, s.cwd ? baseName(s.cwd) : "无项目")}
           />
@@ -373,7 +374,7 @@ export function SessionList(props: {
         {recentRest.length ? <div className={styles.sec}>最近活跃</div> : null}
         <SidebarVirtualList
           items={recentRest}
-          rowHeight={46}
+          rowHeight={props.narrow ? MOBILE_ROW_HEIGHT : 46}
           scrollRef={scrollRef}
           renderItem={(s) => row(s, s.cwd ? baseName(s.cwd) : undefined)}
         />
@@ -459,26 +460,28 @@ export function SessionList(props: {
                 </span>
               ) : null}
               <span className={styles.groupActs} onClick={(e) => e.stopPropagation()}>
-                {armed === g.key ? (
-                  <Button
-                    size="xs"
-                    variant="danger"
-                    disabled={!online || checkingArchive}
-                    onClick={() => trigger(g.key, () => requestArchive(g.sessions, g.name))}
-                  >
-                    归档 {g.sessions.length}
-                  </Button>
-                ) : (
-                  <IconButton
-                    size="row"
-                    className={styles.groupAct}
-                    disabled={!online || checkingArchive}
-                    title={`归档「${g.name}」全部 ${g.sessions.length} 个会话`}
-                    onClick={() => trigger(g.key, () => requestArchive(g.sessions, g.name))}
-                  >
-                    <Icon name="archive" size={14} />
-                  </IconButton>
-                )}
+                {!props.narrow ? (
+                  armed === g.key ? (
+                    <Button
+                      size="xs"
+                      variant="danger"
+                      disabled={!online || checkingArchive}
+                      onClick={() => trigger(g.key, () => requestArchive(g.sessions, g.name))}
+                    >
+                      归档 {g.sessions.length}
+                    </Button>
+                  ) : (
+                    <IconButton
+                      size="row"
+                      className={styles.groupAct}
+                      disabled={!online || checkingArchive}
+                      title={`归档「${g.name}」全部 ${g.sessions.length} 个会话`}
+                      onClick={() => trigger(g.key, () => requestArchive(g.sessions, g.name))}
+                    >
+                      <Icon name="archive" size={14} />
+                    </IconButton>
+                  )
+                ) : null}
                 <IconButton
                   size="row"
                   className={styles.groupAct}

@@ -84,10 +84,11 @@ it("输入舱始终仅展示单个动作按钮：忙且空白显示停止，输�
   render(<Composer session={running} />);
   const input = screen.getByRole("textbox");
 
-  // 忙且输入为空：仅展示单个停止按钮，不出现多余的排队/插话按钮。
+  // 忙且输入为空：仅展示单个停止按钮，不出现多余的排队/插话按钮与模式切换胶囊。
   const stop = screen.getByRole("button", { name: "停止当前执行" });
   expect(screen.queryByRole("button", { name: "加入排队" })).toBeNull();
   expect(screen.queryByRole("button", { name: "插话" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /当前模式：/ })).toBeNull();
 
   // 停止始终针对原会话，且保留其他状态。
   useMesh.setState({ activeId: "s2" });
@@ -97,10 +98,11 @@ it("输入舱始终仅展示单个动作按钮：忙且空白显示停止，输�
     session_id: session.id,
   });
 
-  // 输入内容后停止键保持常驻，与插话按钮并排。
+  // 输入内容后停止键保持常驻，与插话按钮及模式切换胶囊并排。
   fireEvent.change(input, { target: { value: "还在写，先别发" } });
   expect(screen.getByRole("button", { name: "停止当前执行" })).toBeTruthy();
   expect(screen.getByRole("button", { name: "插话" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /当前模式：插话/ })).toBeTruthy();
   expect(screen.queryByRole("button", { name: "加入排队" })).toBeNull();
 });
 

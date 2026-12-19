@@ -181,7 +181,7 @@ describe("协作批次聚焦、历史收纳与单项停止", () => {
 
     render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
     const collab = screen.getByRole("region", { name: "协作会话" });
-    expect(within(collab).getByText("0/2")).toBeTruthy();
+    expect(within(collab).queryByText("0/2")).toBeNull();
     expect(within(collab).getByText(/待处理 1/)).toBeTruthy();
     expect(within(collab).getByText(/进行中 1/)).toBeTruthy();
     expect(within(collab).getByText(/历史 6/)).toBeTruthy();

@@ -55,8 +55,10 @@ export function HubMenu() {
         <Icon name="updown" size={13} className={styles.hostIco} />
       </button>
       {open ? (
-        <Popover placement="below-start">
-          <MenuTitle>Hub</MenuTitle>
+        <Popover placement="below-start" mobileSheet sheetTitle="切换 Hub" onDismiss={close}>
+          <div className={ibxStyles.desktopOnly}>
+            <MenuTitle>Hub</MenuTitle>
+          </div>
           {hubs.map((hub) =>
             hub.hubId === current?.hubId ? (
               <MenuItem
@@ -151,6 +153,7 @@ export function InboxMenu() {
         <InboxPopover
           items={items}
           online={interactive}
+          onDismiss={close}
           onOpen={(id) => {
             close();
             selectSession(id);
@@ -164,6 +167,7 @@ export function InboxMenu() {
 function InboxPopover(props: {
   items: PendingItem[];
   online: boolean;
+  onDismiss: () => void;
   onOpen: (sessionId: string) => void;
 }) {
   const sessions = useMesh((s) => s.sessions);
@@ -178,8 +182,16 @@ function InboxPopover(props: {
 
   const list = props.items;
   return (
-    <Popover placement="below-start" className={ibxStyles.ibx}>
-      <MenuTitle>待处理 · {list.length}</MenuTitle>
+    <Popover
+      placement="below-start"
+      mobileSheet
+      sheetTitle={`待处理 · ${list.length}`}
+      onDismiss={props.onDismiss}
+      className={ibxStyles.ibx}
+    >
+      <div className={ibxStyles.desktopOnly}>
+        <MenuTitle>待处理 · {list.length}</MenuTitle>
+      </div>
       {list.map((item) => {
         const s = sessions.find((x) => x.id === item.sessionId);
         const parent = s?.parent_id ? sessions.find((x) => x.id === s.parent_id) : null;

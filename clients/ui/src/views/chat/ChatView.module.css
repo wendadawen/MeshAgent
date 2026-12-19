@@ -135,8 +135,8 @@
   border-radius: var(--radius-full);
   background: var(--color-surface);
   box-shadow:
-    var(--shadow-float),
-    0 0 0 1px var(--color-line);
+    var(--shadow-pop),
+    0 0 0 1px var(--color-line-strong);
   font-size: var(--fs-sm);
   color: var(--color-text-2);
   transform: translateX(-50%);
@@ -145,6 +145,10 @@
 
 .jumpNew {
   color: var(--color-accent);
+  font-weight: 500;
+  box-shadow:
+    var(--shadow-pop),
+    0 0 0 1px var(--color-accent-ring);
 }
 
 @keyframes jump-in {
@@ -164,6 +168,7 @@
   }
 
   .jump {
+    bottom: calc(100% + 12px);
     justify-content: center;
     min-width: 34px;
     height: 34px;

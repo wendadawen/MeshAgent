@@ -2,7 +2,6 @@
 // 顶栏待处理分诊跳转、Mod+K 快切、Ctrl+Tab 乒乓、布局持久化与最大化、窄屏 FAB 与 Bottom Sheet。
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Dialog } from "../src/components/overlays";
 import * as actionsMod from "../src/state/actions";
@@ -23,7 +22,7 @@ import { QuickSwitcher } from "../src/views/sidebar/QuickSwitcher";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { SessionRow } from "../src/views/sidebar/SessionRow";
 import { SHIFT_GUARD_MS, createSidebarShiftGuard } from "../src/views/sidebar/shiftGuard";
-import { SidebarFab } from "../src/views/sidebar/Sidebar";
+import { Sidebar } from "../src/views/sidebar/Sidebar";
 import { DEFAULT_TEST_CAPS, testConnectedState } from "./fixtures/bridge";
 import { resetMeshState, testSession } from "./fixtures/domain";
 
@@ -427,10 +426,21 @@ describe("顶栏待处理分诊、Mod+K 快切、Ctrl+Tab 乒乓与工作区最�
   });
 });
 
-describe("窄屏 Dialog Bottom Sheet 与移动端 SidebarFab", () => {
+describe("窄屏 Dialog Bottom Sheet 与移动端顶栏新建入口", () => {
+  beforeEach(() => {
+    vi.spyOn(connection, "capabilities").mockReturnValue(DEFAULT_TEST_CAPS);
+    resetMeshState({
+      hubId: "hub-1",
+      hubName: "本机 Hub",
+      connection: testConnectedState("hub-1", "本机 Hub"),
+      narrowView: "list",
+    });
+  });
+
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   it("Dialog 包含 Bottom Sheet 顶部拖拽把手指示条并正常关闭", () => {
@@ -446,50 +456,30 @@ describe("窄屏 Dialog Bottom Sheet 与移动端 SidebarFab", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("SidebarFab 下滚缩圆为纯图标，回顶或停顿后恢复展开", () => {
-    vi.useFakeTimers();
-    const scrollEl = document.createElement("div");
-    let scrollTop = 0;
-    Object.defineProperty(scrollEl, "scrollTop", {
-      get: () => scrollTop,
-      set: (v: number) => {
-        scrollTop = v;
-      },
-    });
-    const scrollRef = createRef<HTMLDivElement>();
-    (scrollRef as { current: HTMLDivElement | null }).current = scrollEl;
-    const onClick = vi.fn();
+  it("窄屏 Sidebar 在顶栏提供新建会话入口并移除悬浮 FAB 与项目行整组归档按钮", () => {
+    const openNewSpy = vi.spyOn(actionsMod, "openNewChat").mockImplementation(() => {});
+    const s1 = makeSession({ id: "m1", title: "移动端会话", cwd: "/tmp/proj-a" });
+    useMesh.setState({ sessions: [s1], activeId: s1.id });
 
-    const view = render(<SidebarFab scrollRef={scrollRef} onClick={onClick} />);
-    const fab = view.getByRole("button", { name: "新建会话" });
-    expect(fab.getAttribute("data-compact")).toBeNull();
+    const view = render(<Sidebar narrow active onCollapse={() => {}} />);
+    expect(view.container.querySelector('button[class*="fab"]')).toBeNull();
+    expect(view.container.querySelector('button[title^="归档「proj-a」"]')).toBeNull();
 
-    // 向下滚动超过阈值 -> 缩圆
+    const topBar = view.container.querySelector('[class*="top"]');
+    const newBtn = topBar?.querySelector<HTMLButtonElement>('button[aria-label="新建会话"]');
+    expect(newBtn).toBeTruthy();
+    expect(newBtn?.disabled).toBe(false);
+
+    fireEvent.click(newBtn!);
+    expect(openNewSpy).toHaveBeenCalledTimes(1);
+
+    // 离线时顶栏新建会话按钮自动禁用。
     act(() => {
-      scrollTop = 80;
-      scrollEl.dispatchEvent(new Event("scroll"));
+      useMesh.setState({
+        connection: { state: "disconnected", reason: null },
+        reconnectGrace: null,
+      });
     });
-    expect(fab.getAttribute("data-compact")).toBe("true");
-
-    // 停顿超过 650ms -> 恢复
-    act(() => {
-      vi.advanceTimersByTime(650);
-    });
-    expect(fab.getAttribute("data-compact")).toBeNull();
-
-    // 再次下滚缩圆，然后回到顶部 -> 立即恢复
-    act(() => {
-      scrollTop = 120;
-      scrollEl.dispatchEvent(new Event("scroll"));
-    });
-    expect(fab.getAttribute("data-compact")).toBe("true");
-    act(() => {
-      scrollTop = 0;
-      scrollEl.dispatchEvent(new Event("scroll"));
-    });
-    expect(fab.getAttribute("data-compact")).toBeNull();
-
-    fireEvent.click(fab);
-    expect(onClick).toHaveBeenCalledTimes(1);
+    expect(newBtn?.disabled).toBe(true);
   });
 });

@@ -183,12 +183,12 @@ export const Collaboration = memo(function Collaboration({ session }: { session:
   }
 
   const primaryList = ctrl.hasActiveBatch ? ctrl.active : ctrl.history;
-  const busyHint =
-    stats.running > 0 && stats.waiting > 0
-      ? `${stats.running} 项运行中 · ${stats.waiting} 项待处理`
-      : stats.waiting > 0
-        ? `${stats.waiting} 项待处理`
-        : `${stats.running} 项运行中`;
+  const doneLabel =
+    stats.done > 0
+      ? stats.done < stats.total
+        ? `完成 ${stats.done}/${stats.total}`
+        : `已完成 ${stats.done}`
+      : null;
 
   return (
     <section className={styles.panel} aria-label="协作会话">
@@ -203,41 +203,33 @@ export const Collaboration = memo(function Collaboration({ session }: { session:
             <Icon name={open ? "chevD" : "chevR"} size={13} />
           </span>
           <span className={styles.title}>协作</span>
-          <span className={styles.ratio}>
-            {stats.done}/{stats.total}
-          </span>
           <span className={styles.counts}>
             {stats.waiting > 0 ? (
               <span className={styles.warn}>· 待处理 {stats.waiting}</span>
             ) : null}
-            {stats.preparing > 0 ? (
-              <span className={styles.muted}>· 准备中 {stats.preparing}</span>
-            ) : null}
             {stats.running > 0 ? (
               <span className={styles.active}>· 进行中 {stats.running}</span>
+            ) : null}
+            {stats.preparing > 0 ? (
+              <span className={styles.muted}>· 准备中 {stats.preparing}</span>
             ) : null}
             {stats.error > 0 ? <span className={styles.error}>· 出错 {stats.error}</span> : null}
             {stats.interrupted > 0 ? (
               <span className={styles.muted}>· 已中断 {stats.interrupted}</span>
             ) : null}
+            {doneLabel ? <span className={styles.muted}>· {doneLabel}</span> : null}
             {ctrl.hasActiveBatch && ctrl.history.length > 0 ? (
               <span className={styles.muted}>· 历史 {ctrl.history.length}</span>
             ) : null}
           </span>
         </button>
+        {open && ctrl.canStopAll ? (
+          <StopAllButton disabled={!ctrl.connected || ctrl.busyStop} onClick={ctrl.handleStopAll} />
+        ) : null}
       </div>
 
       {open ? (
         <div className={styles.drawer}>
-          {ctrl.canStopAll ? (
-            <div className={styles.toolbar}>
-              <span className={styles.toolbarHint}>{busyHint}</span>
-              <StopAllButton
-                disabled={!ctrl.connected || ctrl.busyStop}
-                onClick={ctrl.handleStopAll}
-              />
-            </div>
-          ) : null}
           <div className={styles.scrollBody}>
             <CollabListBody ctrl={ctrl} primaryList={primaryList} noun="协作" />
           </div>
@@ -334,9 +326,9 @@ export const CollaborationPopover = memo(function CollaborationPopover(props: {
     <div className={styles.popoverWrap} aria-label="子会话弹层">
       <div className={styles.popoverHead}>
         <span className={styles.popoverTitle}>
-          子会话
+          <span className={styles.popoverTitleText}>子会话</span>
           <span className={styles.ratio}>
-            {stats.done}/{stats.total}
+            {stats.done > 0 ? `完成 ${stats.done}/${stats.total}` : `共 ${stats.total} 项`}
           </span>
         </span>
         {ctrl.canStopAll ? (
@@ -418,28 +410,32 @@ const ChildRow = memo(function ChildRow(props: {
             </span>
           ) : null}
         </button>
-        {props.canOpen ? (
-          <IconButton
-            size="sm"
-            className={styles.childActionBtn}
-            aria-label="打开子会话完整对话"
-            title="打开子会话完整对话"
-            onClick={() => props.onOpenChild(child.child_id)}
-          >
-            <Icon name="external" size={12} />
-          </IconButton>
-        ) : null}
-        {canStop ? (
-          <IconButton
-            size="sm"
-            className={styles.childStopBtn}
-            disabled={!props.connected || props.stopping}
-            aria-label={`停止 ${titleText}`}
-            title="停止此协作项"
-            onClick={() => props.onStopChild(child.child_id)}
-          >
-            <Icon name="stop" size={11} />
-          </IconButton>
+        {props.canOpen || canStop ? (
+          <div className={styles.childActions}>
+            {props.canOpen ? (
+              <IconButton
+                size="sm"
+                className={styles.childActionBtn}
+                aria-label="打开子会话完整对话"
+                title="打开子会话完整对话"
+                onClick={() => props.onOpenChild(child.child_id)}
+              >
+                <Icon name="external" size={12} />
+              </IconButton>
+            ) : null}
+            {canStop ? (
+              <IconButton
+                size="sm"
+                className={styles.childStopBtn}
+                disabled={!props.connected || props.stopping}
+                aria-label={`停止 ${titleText}`}
+                title="停止此协作项"
+                onClick={() => props.onStopChild(child.child_id)}
+              >
+                <Icon name="stop" size={11} />
+              </IconButton>
+            ) : null}
+          </div>
         ) : null}
       </div>
 

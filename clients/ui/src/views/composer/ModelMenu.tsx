@@ -132,7 +132,13 @@ export function ModelMenu({
   };
 
   return (
-    <Popover placement="above-start" className={styles.mpop}>
+    <Popover
+      placement="above-start"
+      mobileSheet
+      sheetTitle="选择模型"
+      onDismiss={onClose}
+      className={styles.mpop}
+    >
       <div className={styles.agents} role="tablist" aria-label="选择 Agent">
         {providers
           .filter((p) => p.available)
@@ -157,7 +163,7 @@ export function ModelMenu({
             </button>
           ))}
       </div>
-      <div role="tabpanel" aria-label={VENDOR_NAME[choice.provider]}>
+      <div className={styles.mpanel} role="tabpanel" aria-label={VENDOR_NAME[choice.provider]}>
         {showSearch ? (
           <div className={styles.msearch}>
             <Icon name="search" size={13} />
@@ -280,7 +286,15 @@ export function ModelMenu({
           </div>
         ) : null}
       </div>
-      <div className={styles.mfoot}>
+      <div
+        className={
+          draft
+            ? `${styles.mfoot} ${styles.mfootConfirm}`
+            : busy
+              ? styles.mfoot
+              : `${styles.mfoot} ${styles.mfootIdle}`
+        }
+      >
         <span className={styles.mparams}>
           {modelParams(
             choice.model,

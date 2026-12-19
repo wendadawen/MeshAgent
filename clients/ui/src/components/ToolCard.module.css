@@ -252,20 +252,29 @@
   }
 }
 
-@media (max-width: 959px) {
+@media (max-width: 959px), (pointer: coarse) {
   .head {
-    min-height: 36px;
+    position: relative;
+    min-height: 30px;
+    padding: 2px var(--space-2) 2px 2px;
   }
-}
 
-@media (pointer: coarse) {
-  .head {
-    min-height: var(--touch-target);
+  .head::before {
+    content: "";
+    position: absolute;
+    inset: -4px 0;
   }
 
   .copyBtn {
-    min-width: var(--touch-target);
-    min-height: var(--touch-target);
+    position: relative;
+    width: 26px;
+    height: 26px;
+  }
+
+  .copyBtn::before {
+    content: "";
+    position: absolute;
+    inset: -6px;
   }
 }
 

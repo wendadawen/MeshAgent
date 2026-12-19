@@ -80,3 +80,19 @@
   gap: 6px;
   margin-top: 6px;
 }
+
+.desktopOnly {
+  display: contents;
+}
+
+@media (max-width: 959px) {
+  .ibx {
+    width: 100%;
+    max-height: 78dvh;
+    overflow: hidden;
+  }
+
+  .desktopOnly {
+    display: none;
+  }
+}
