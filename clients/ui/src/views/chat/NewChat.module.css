@@ -1,4 +1,4 @@
-/* 新建会话 Hero 布局：标题、内联项目胶囊与输入舱居中合一，目录选择器按需浮层弹出。 */
+/* 新建会话页样式：柔和厂商氛围微光、Agent 分段切换、工作目录卡片与移动端底部固定输入舱。 */
 
 .screen {
   position: relative;
@@ -7,25 +7,68 @@
   flex-direction: column;
   min-height: 0;
   min-width: 0;
+  background: var(--color-bg);
+}
+
+.screen[data-vendor] {
+  background-image: radial-gradient(
+    ellipse 78% 42% at 50% 0%,
+    color-mix(in srgb, var(--vc) 9%, transparent),
+    transparent 74%
+  );
 }
 
 .header {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  z-index: var(--z-top);
   display: flex;
+  flex: none;
   align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
   height: var(--top-h);
   padding: 0 var(--space-3);
-  pointer-events: none;
 }
 
 .header button {
   min-width: var(--touch-target);
   min-height: var(--touch-target);
-  pointer-events: auto;
+}
+
+.hubBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 60%;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-full);
+  background: var(--color-surface);
+  box-shadow:
+    var(--shadow-1),
+    0 0 0 1px var(--color-line);
+  font-size: var(--fs-sm);
+  color: var(--color-text-2);
+}
+
+.hubDotOn,
+.hubDotOff {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-full);
+}
+
+.hubDotOn {
+  background: var(--color-ok);
+}
+
+.hubDotOff {
+  background: var(--color-text-4);
+}
+
+.hubName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .stage {
@@ -36,15 +79,14 @@
   justify-content: center;
   min-height: 0;
   overflow-y: auto;
-  padding: var(--space-7) var(--space-5) var(--space-8);
+  padding: var(--space-6) var(--space-5) var(--space-7);
 }
 
 .heroWrap {
   display: flex;
   flex-direction: column;
   align-items: center;
-  width: min(100%, var(--read-w));
-  margin-top: calc(var(--space-6) * -1);
+  width: min(100%, 640px);
   gap: var(--space-5);
 }
 
@@ -56,104 +98,225 @@
   text-align: center;
 }
 
+.emblemWrap {
+  display: grid;
+  place-items: center;
+}
+
+.emblemWrap > span {
+  width: 56px;
+  height: 56px;
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--vc) 13%, var(--color-surface));
+  box-shadow:
+    0 10px 26px -10px color-mix(in srgb, var(--vc) 48%, transparent),
+    0 0 0 1px color-mix(in srgb, var(--vc) 22%, var(--color-line));
+  transition:
+    background 0.2s var(--ease),
+    box-shadow 0.2s var(--ease);
+}
+
 .title {
-  margin: var(--space-2) 0 0;
+  margin: var(--space-1) 0 0;
   font-size: var(--fs-2xl);
-  font-weight: 500;
+  font-weight: 600;
   letter-spacing: var(--ls-display);
   line-height: 1.25;
   color: var(--color-text);
 }
 
-.projectBar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-2);
-  max-width: 100%;
+.subtitle {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
 }
 
-.pathPill {
+.agentBar {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-  max-width: 320px;
-  height: 30px;
-  padding: 0 var(--space-3) 0 var(--space-3);
+  gap: 3px;
+  max-width: 100%;
+  padding: 3px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  touch-action: pan-x;
   border-radius: var(--radius-full);
+  background: var(--color-surface-sub);
+  box-shadow: inset 0 0 0 1px var(--color-line);
+}
+
+.agentSeg {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px 0 8px;
+  border-radius: var(--radius-full);
+  font-size: var(--fs-ui);
+  font-weight: 450;
+  color: var(--color-text-3);
+  white-space: nowrap;
+  transition:
+    background 0.16s var(--ease),
+    color 0.16s var(--ease),
+    box-shadow 0.16s var(--ease);
+}
+
+.agentSegOn {
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-weight: 560;
+  box-shadow:
+    var(--shadow-1),
+    0 0 0 1px var(--color-line);
+}
+
+.dirCard {
+  width: 100%;
+  overflow: hidden;
+  border-radius: var(--radius-2xl);
   background: var(--color-surface);
   box-shadow:
     var(--shadow-1),
     0 0 0 1px var(--color-line);
-  font-size: var(--fs-ui);
-  color: var(--color-text-2);
-  transition:
-    background 0.14s var(--ease),
-    box-shadow 0.14s var(--ease),
-    color 0.14s var(--ease);
 }
 
-.pathPill span {
+.dirRow {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  padding: var(--space-4);
+  border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
+  text-align: left;
+  transition: background 0.14s var(--ease);
+}
+
+.dirRow:active {
+  background: var(--color-active);
+}
+
+.dirIcon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-sub);
+  color: var(--color-text-3);
+}
+
+.dirIconOn {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.dirMeta {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.dirName {
   overflow: hidden;
+  font-size: var(--fs-body);
+  font-weight: 560;
+  color: var(--color-text);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.pathIco {
-  flex: none;
+.dirPath {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
   color: var(--color-text-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.pathChev {
-  flex: none;
-  color: var(--color-text-4);
-}
-
-.noneBtn {
+.dirAction {
   display: inline-flex;
   flex: none;
   align-items: center;
-  height: 30px;
-  padding: 0 var(--space-3);
-  border-radius: var(--radius-full);
+  gap: 2px;
   font-size: var(--fs-sm);
   color: var(--color-text-3);
+}
+
+.quickBar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: var(--space-2) var(--space-4) var(--space-3);
+  overflow-x: auto;
+  scrollbar-width: none;
+  touch-action: pan-x;
+  overscroll-behavior-x: contain;
+  border-top: 1px solid var(--color-line);
+  background: var(--color-bg-side);
+}
+
+.quickChip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-full);
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-line);
+  font-size: var(--fs-sm);
+  color: var(--color-text-2);
+  white-space: nowrap;
   transition:
     background 0.14s var(--ease),
-    color 0.14s var(--ease);
+    color 0.14s var(--ease),
+    box-shadow 0.14s var(--ease);
 }
 
-.noneBtn[aria-pressed="true"],
-.pathPill[aria-expanded="true"] {
+.quickChip:disabled {
+  opacity: 0.45;
+}
+
+.quickChipOn {
   background: var(--color-accent-soft);
-  color: var(--color-accent);
   box-shadow: 0 0 0 1px var(--color-accent-ring);
+  color: var(--color-accent);
+  font-weight: 500;
 }
 
-.pathPill[aria-expanded="true"] .pathIco,
-.pathPill[aria-expanded="true"] .pathChev {
-  color: var(--color-accent);
+@media (hover: hover) {
+  .agentBar::-webkit-scrollbar,
+  .quickBar::-webkit-scrollbar {
+    display: none;
+  }
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .pathPill:hover {
-    background: var(--color-surface-hover);
+  .agentSeg:not(.agentSegOn):hover {
     color: var(--color-text);
-    box-shadow:
-      var(--shadow-1),
-      0 0 0 1px var(--color-line-strong);
   }
 
-  .noneBtn:hover {
+  .dirRow:hover {
     background: var(--color-hover);
-    color: var(--color-text-2);
+  }
+
+  .quickChip:not(.quickChipOn):not(:disabled):hover {
+    background: var(--color-surface-hover);
+    color: var(--color-text);
+    box-shadow: 0 0 0 1px var(--color-line-strong);
   }
 }
 
-.pathPill:focus-visible,
-.noneBtn:focus-visible {
+.agentSeg:focus-visible,
+.dirRow:focus-visible,
+.quickChip:focus-visible {
   outline: none;
   box-shadow: inset 0 0 0 2px var(--color-accent-ring);
 }
@@ -161,6 +324,12 @@
 .compose {
   width: 100%;
   margin-top: var(--space-1);
+}
+
+.mobileCompose {
+  flex: none;
+  padding: var(--space-2) var(--space-3) calc(var(--space-3) + env(safe-area-inset-bottom, 0px));
+  background: var(--color-bg);
 }
 
 .status {
@@ -171,16 +340,34 @@
 
 @media (max-width: 959px) {
   .stage {
-    padding: var(--space-8) var(--space-4) var(--space-6);
+    padding: var(--space-4) var(--space-4) var(--space-5);
   }
 
   .heroWrap {
-    margin-top: 0;
     gap: var(--space-4);
   }
 
-  .pathPill,
-  .noneBtn {
-    height: 36px;
+  .title {
+    font-size: var(--fs-xl);
+  }
+
+  .agentSeg {
+    height: 34px;
+    padding: 0 12px 0 8px;
+  }
+
+  .dirRow {
+    padding: 12px 14px;
+  }
+
+  .quickChip {
+    height: 30px;
+    padding: 0 12px;
+  }
+
+  .dialogConfirm {
+    width: 100%;
+    height: 42px;
+    border-radius: var(--radius-lg);
   }
 }

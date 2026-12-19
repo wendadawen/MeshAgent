@@ -1,15 +1,22 @@
-// 新建会话 Hero 页：居中极简标题 + 内联项目路径胶囊 + 悬浮输入舱合一，目录选择器按需经 Dialog 弹出。
-import { useCallback, useEffect, useRef, useState } from "react";
+// 新建会话页：融合 Agent 快捷切换、工作目录卡片与最近项目一键直选，移动端底部固定输入舱。
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
 import { startChat } from "../../state/actions";
-import { baseName } from "../../state/format";
+import type { NewChatDraft } from "../../state/drafts";
+import { baseName, homePath, VENDOR_NAME } from "../../state/format";
 import { listDirs } from "../../state/hubActions";
-import { resolveNewChatChoice } from "../../state/modelPrefs";
+import {
+  filterVisibleModels,
+  prefToSelection,
+  resolveNewChatChoice,
+  resolveProviderModel,
+} from "../../state/modelPrefs";
 import { resolveLastChoice, usePrefs } from "../../state/prefs";
 import { useMesh } from "../../state/store";
-import type { NewChatDraft } from "../../state/drafts";
+import type { ProviderKind } from "../../state/types";
 import { setNarrowView, updateNewChat } from "../../state/ui";
 import { Composer } from "../composer/Composer";
 import { DirPicker } from "../dialogs/DirPicker";
@@ -23,9 +30,11 @@ export function NewChat(props: {
   onExpand: () => void;
 }) {
   const hubId = useMesh((s) => s.hubId);
+  const hubName = useMesh((s) => s.hubName);
   const connected = useMesh((s) => s.connection.state === "connected");
   const providers = useMesh((s) => s.providers);
   const modelPrefs = useMesh((s) => s.modelPrefs);
+  const sessions = useMesh((s) => s.sessions);
   const [last] = useState(() => {
     const prefs = usePrefs.getState();
     const hub = useMesh.getState().hubId;
@@ -36,9 +45,11 @@ export function NewChat(props: {
   const [initial] = useState(props.draft.dir);
   const [pickerInitial, setPickerInitial] = useState<string | null>(props.draft.dir);
   const [dir, setDir] = useState<string | null>(null);
+  const [validatingDir, setValidatingDir] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const dirRef = useRef<string | null>(dir);
   dirRef.current = dir;
+  const quickReqRef = useRef(0);
 
   const onDirChange = useCallback(
     (path: string | null) => {
@@ -70,15 +81,130 @@ export function NewChat(props: {
     };
   }, [noDir, connected, hubId, initial, pickerOpen, onDirChange]);
 
+  useEffect(
+    () => () => {
+      quickReqRef.current += 1;
+    },
+    [],
+  );
+
   useModalBack(() => setPickerOpen(false), pickerOpen);
+
+  const availableProviders = useMemo(
+    () =>
+      providers
+        .filter((p) => p.available)
+        .map((p) => ({
+          provider: p,
+          models: filterVisibleModels(p.models, undefined, {
+            hiddenIds: modelPrefs.hidden_models?.[p.kind],
+            pinnedIds: modelPrefs.pinned_models?.[p.kind],
+          }),
+        }))
+        .filter((entry) => entry.models.length > 0),
+    [providers, modelPrefs],
+  );
+
+  const recentDirs = useMemo(
+    () =>
+      [...new Set(sessions.filter((s) => s.cwd && !s.parent_id).map((s) => s.cwd ?? ""))].slice(
+        0,
+        4,
+      ),
+    [sessions],
+  );
 
   const resolved = resolveNewChatChoice(providers, modelPrefs, selected ?? null);
   const choice = resolved?.choice ?? null;
   const mode = permission ?? last.permission;
-  const projectLabel = noDir ? "选择项目" : dir ? baseName(dir) : "选择项目";
+  const projectLabel = noDir ? "未挂载项目" : dir ? baseName(dir) : "选择项目";
+
+  const handleSelectProvider = useCallback(
+    (kind: ProviderKind) => {
+      const target = availableProviders.find((entry) => entry.provider.kind === kind);
+      if (!target) return;
+      const saved = modelPrefs.by_provider[kind];
+      const prior =
+        selected && selected.provider === kind
+          ? selected
+          : saved
+            ? prefToSelection(saved)
+            : undefined;
+      const next = resolveProviderModel(target.provider, target.models, prior);
+      if (!next.model) return;
+      updateNewChat(key, { selected: { provider: kind, ...next.selection } });
+    },
+    [availableProviders, modelPrefs, selected, key],
+  );
+
+  const handleQuickDir = useCallback(
+    async (targetPath: string) => {
+      if (!connected) return;
+      const reqId = ++quickReqRef.current;
+      updateNewChat(key, { noDir: false, dir: targetPath });
+      setPickerInitial(targetPath);
+      setValidatingDir(targetPath);
+      try {
+        const next = await listDirs(targetPath);
+        if (reqId !== quickReqRef.current) return;
+        if (!next.selection_error) {
+          setPickerInitial(next.current);
+          onDirChange(next.current);
+        } else {
+          onDirChange(null);
+          setPickerOpen(true);
+        }
+      } catch {
+        if (reqId !== quickReqRef.current) return;
+        onDirChange(null);
+        setPickerOpen(true);
+      } finally {
+        if (reqId === quickReqRef.current) setValidatingDir(null);
+      }
+    },
+    [connected, key, onDirChange],
+  );
+
+  const subtitle = choice
+    ? noDir
+      ? `自由对话 · ${VENDOR_NAME[choice.provider]}`
+      : dir
+        ? `将在「${baseName(dir)}」中使用 ${VENDOR_NAME[choice.provider]}`
+        : `选好项目目录，直接发消息开始`
+    : "请先在设置中配置可用 Agent";
+
+  const composerNode = choice ? (
+    <Composer
+      start={{
+        choice: { ...choice, id: key, permission: mode },
+        ready: noDir || Boolean(dir),
+        onChoose: (next) => updateNewChat(key, { selected: next }),
+        onPermission: (next) => updateNewChat(key, { permission: next }),
+        onSend: (draft) =>
+          startChat(
+            key,
+            {
+              provider: choice.provider,
+              model: choice.model,
+              effort: choice.effort,
+              fast: choice.fast,
+              thinking: choice.thinking,
+              contextTier: choice.context_tier,
+              dir: noDir ? null : dir,
+              permission: mode,
+            },
+            draft,
+          ),
+      }}
+    />
+  ) : (
+    <p className={styles.status} role="status">
+      {providers.length ? "没有可用模型，请在设置中检查 Agent。" : "正在读取 Agent…"}
+    </p>
+  );
 
   return (
-    <section className={styles.screen}>
+    <section className={styles.screen} data-vendor={choice?.provider}>
       {props.narrow || props.collapsed ? (
         <header className={styles.header}>
           {props.narrow ? (
@@ -90,20 +216,52 @@ export function NewChat(props: {
               <Icon name="sidebar" size={15} />
             </IconButton>
           )}
+          {hubName ? (
+            <span className={styles.hubBadge}>
+              <span className={connected ? styles.hubDotOn : styles.hubDotOff} aria-hidden="true" />
+              <span className={styles.hubName}>{hubName}</span>
+            </span>
+          ) : null}
         </header>
       ) : null}
 
       <div className={styles.stage}>
         <div className={styles.heroWrap}>
           <div className={styles.hero}>
-            {choice ? <VendorMark kind={choice.provider} size="tile" /> : null}
+            {choice ? (
+              <div className={styles.emblemWrap} data-vendor={choice.provider}>
+                <VendorMark kind={choice.provider} size="hero" />
+              </div>
+            ) : null}
             <h1 className={styles.title}>新建会话</h1>
+            <p className={styles.subtitle}>{subtitle}</p>
           </div>
 
-          <div className={styles.projectBar}>
+          {availableProviders.length > 1 && choice ? (
+            <div className={styles.agentBar} role="radiogroup" aria-label="选择 Agent">
+              {availableProviders.map(({ provider }) => {
+                const active = choice.provider === provider.kind;
+                return (
+                  <button
+                    key={provider.kind}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    className={active ? `${styles.agentSeg} ${styles.agentSegOn}` : styles.agentSeg}
+                    onClick={() => handleSelectProvider(provider.kind)}
+                  >
+                    <VendorMark kind={provider.kind} size="mark" />
+                    <span>{VENDOR_NAME[provider.kind]}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+
+          <div className={styles.dirCard}>
             <button
               type="button"
-              className={styles.pathPill}
+              className={styles.dirRow}
               title={dir ?? "选择项目目录"}
               aria-expanded={pickerOpen}
               onClick={() => {
@@ -111,65 +269,83 @@ export function NewChat(props: {
                 setPickerOpen((v) => !v);
               }}
             >
-              <Icon name="folder" size={14} className={styles.pathIco} />
-              <span>{projectLabel}</span>
-              <Icon name={pickerOpen ? "chevD" : "chevR"} size={13} className={styles.pathChev} />
+              <span
+                className={!noDir && dir ? `${styles.dirIcon} ${styles.dirIconOn}` : styles.dirIcon}
+                aria-hidden="true"
+              >
+                <Icon name="folder" size={16} />
+              </span>
+              <span className={styles.dirMeta}>
+                <span className={styles.dirName}>{projectLabel}</span>
+                <span className={styles.dirPath}>
+                  {noDir
+                    ? "不挂载工作区，自由发起对话"
+                    : validatingDir
+                      ? `正在校验 ${baseName(validatingDir)}…`
+                      : dir
+                        ? homePath(dir)
+                        : "点击浏览本机目录"}
+                </span>
+              </span>
+              <span className={styles.dirAction}>
+                <span>{dir ? "切换" : "浏览"}</span>
+                <Icon name={pickerOpen ? "chevD" : "chevR"} size={13} />
+              </span>
             </button>
-            <button
-              type="button"
-              className={styles.noneBtn}
-              aria-pressed={noDir}
-              onClick={() => {
-                updateNewChat(key, { noDir: true, dir: null });
-                setDir(null);
-                setPickerOpen(false);
-              }}
-            >
-              无项目
-            </button>
+
+            <div className={styles.quickBar}>
+              <button
+                type="button"
+                className={noDir ? `${styles.quickChip} ${styles.quickChipOn}` : styles.quickChip}
+                aria-pressed={noDir}
+                onClick={() => {
+                  quickReqRef.current += 1;
+                  setValidatingDir(null);
+                  updateNewChat(key, { noDir: true, dir: null });
+                  setDir(null);
+                  setPickerOpen(false);
+                }}
+              >
+                无项目
+              </button>
+              {recentDirs.map((path) => {
+                const active = !noDir && dir === path;
+                return (
+                  <button
+                    key={path}
+                    type="button"
+                    disabled={!connected}
+                    aria-pressed={active}
+                    className={
+                      active ? `${styles.quickChip} ${styles.quickChipOn}` : styles.quickChip
+                    }
+                    onClick={() => void handleQuickDir(path)}
+                  >
+                    <Icon name="folder" size={12} />
+                    <span>{baseName(path)}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
-          <div className={styles.compose}>
-            {choice ? (
-              <Composer
-                start={{
-                  choice: { ...choice, id: key, permission: mode },
-                  ready: noDir || Boolean(dir),
-                  onChoose: (selected) => updateNewChat(key, { selected }),
-                  onPermission: (permission) => updateNewChat(key, { permission }),
-                  onSend: (draft) =>
-                    startChat(
-                      key,
-                      {
-                        provider: choice.provider,
-                        model: choice.model,
-                        effort: choice.effort,
-                        fast: choice.fast,
-                        thinking: choice.thinking,
-                        contextTier: choice.context_tier,
-                        dir: noDir ? null : dir,
-                        permission: mode,
-                      },
-                      draft,
-                    ),
-                }}
-              />
-            ) : (
-              <p className={styles.status} role="status">
-                {providers.length ? "没有可用模型，请在设置中检查 Agent。" : "正在读取 Agent…"}
-              </p>
-            )}
-          </div>
+          {!props.narrow ? <div className={styles.compose}>{composerNode}</div> : null}
         </div>
       </div>
+
+      {props.narrow ? <div className={styles.mobileCompose}>{composerNode}</div> : null}
 
       {!noDir && pickerOpen ? (
         <Dialog
           title="选择项目目录"
           onClose={() => setPickerOpen(false)}
           footer={
-            <Button variant="primary" onClick={() => setPickerOpen(false)}>
-              {dir ? "使用此目录" : "完成"}
+            <Button
+              variant="primary"
+              className={styles.dialogConfirm}
+              onClick={() => setPickerOpen(false)}
+            >
+              {dir ? `使用「${baseName(dir)}」` : "完成"}
             </Button>
           }
         >

@@ -1,6 +1,6 @@
 // 目录选择：最近项目芯片 + 以 ~ 开头的可点击面包屑 + 子目录列表 + 已选路径。
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { isComposing } from "../../components/keys";
@@ -35,6 +35,7 @@ export function DirPicker(props: {
   );
 
   const reqIdRef = useRef(0);
+  const crumbRef = useRef<HTMLSpanElement | null>(null);
   const lastPathRef = useRef<string | null>(props.initial);
   const didInitRef = useRef(false);
   const prevScopeRef = useRef({ hubId, initial: props.initial });
@@ -162,25 +163,36 @@ export function DirPicker(props: {
 
   const navDisabled = !connected || loading;
 
+  // 每次目录切换后自动滚至面包屑末尾，始终露出当前目录名并支持右划回看祖先路径。
+  useLayoutEffect(() => {
+    const el = crumbRef.current;
+    if (el) el.scrollLeft = el.scrollWidth;
+  }, [listing?.current]);
+
   return (
     <>
       {recent.length > 0 ? (
-        <div className={styles.recent}>
-          {recent.map((dir) => (
-            <button
-              key={dir}
-              type="button"
-              disabled={navDisabled}
-              title={dir}
-              className={
-                selected === dir ? `${styles.recentChip} ${styles.recentChipOn}` : styles.recentChip
-              }
-              onClick={() => void enter(dir)}
-            >
-              <Icon name="folder" size={13} />
-              {baseName(dir)}
-            </button>
-          ))}
+        <div className={styles.recentWrap}>
+          <div className={styles.recentLabel}>最近项目</div>
+          <div className={styles.recent}>
+            {recent.map((dir) => (
+              <button
+                key={dir}
+                type="button"
+                disabled={navDisabled}
+                title={dir}
+                className={
+                  selected === dir
+                    ? `${styles.recentChip} ${styles.recentChipOn}`
+                    : styles.recentChip
+                }
+                onClick={() => void enter(dir)}
+              >
+                <Icon name="folder" size={12} />
+                <span>{baseName(dir)}</span>
+              </button>
+            ))}
+          </div>
         </div>
       ) : null}
       <div className={styles.fs}>
@@ -192,7 +204,7 @@ export function DirPicker(props: {
           >
             <Icon name="back" size={15} />
           </IconButton>
-          <span className={styles.crumb}>
+          <span ref={crumbRef} className={styles.crumb}>
             {crumbs.map((c, i) => (
               <span key={c.path}>
                 {i > 0 ? <span className={styles.crumbSep}>/</span> : null}
