@@ -451,6 +451,39 @@ describe("设备配对、平等管理与身份安全边界", () => {
       expect(screen.queryByText(/不可用时自动回落直连/)).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "查看说明" }));
       expect(screen.getByText(/不可用时自动回落直连/)).toBeTruthy();
+      expect(screen.getByRole("combobox", { name: "更新源" })).toBeTruthy();
+    } finally {
+      env.stop();
+    }
+  });
+
+  it("窄屏设置首页展示实时摘要；通用页保留「本 Link」且点击编辑提示可改名；空闲休眠带选择器标题", async () => {
+    const self = makeLink({ id: "l-phone", name: "V2507A" });
+    const env = await setupMockBridge({
+      hub: REMOTE_HUB,
+      currentLink: self,
+      links: [self],
+      caps: { platform: "android", hasHardwareKeyboard: false, canStartLocalHub: false },
+    });
+    try {
+      useUpdater.setState({
+        supported: true,
+        state: { status: "idle", current: "0.8.2" },
+      });
+      const { unmount } = render(<SettingsView narrow collapsed={false} onExpand={() => {}} />);
+      expect(screen.getByText("跟随系统")).toBeTruthy();
+      expect(screen.getByText(REMOTE_HUB.name)).toBeTruthy();
+      expect(screen.getByText("v0.8.2")).toBeTruthy();
+
+      // 进入通用页：保留「本 Link」分组并支持通过右侧编辑提示进入改名
+      fireEvent.click(screen.getByRole("button", { name: /通用/ }));
+      expect(screen.getByText("本 Link")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "修改名称" }));
+      expect((screen.getByDisplayValue("V2507A") as HTMLInputElement).value).toBe("V2507A");
+      unmount();
+
+      render(<HubServicePage />);
+      expect(screen.getByRole("combobox", { name: "空闲休眠" })).toBeTruthy();
     } finally {
       env.stop();
     }

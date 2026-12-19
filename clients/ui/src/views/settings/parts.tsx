@@ -27,6 +27,7 @@ export function Row(props: {
   sub?: ReactNode;
   hint?: string;
   mono?: boolean;
+  stacked?: boolean;
   icon?: ReactNode;
   onClick?: () => void;
   children?: ReactNode;
@@ -58,12 +59,13 @@ export function Row(props: {
       {props.children}
     </>
   );
+  const rowCls = props.stacked ? `${styles.row} ${styles.rowStacked}` : styles.row;
   return props.onClick ? (
-    <button type="button" className={`${styles.row} ${styles.click}`} onClick={props.onClick}>
+    <button type="button" className={`${rowCls} ${styles.click}`} onClick={props.onClick}>
       {body}
     </button>
   ) : (
-    <div className={styles.row}>{body}</div>
+    <div className={rowCls}>{body}</div>
   );
 }
 

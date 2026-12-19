@@ -38,6 +38,7 @@ export function GeneralPage() {
   const setPrefs = usePrefs((s) => s.set);
   const currentLink = useMesh((s) => s.currentLink);
   const connected = useMesh((s) => s.connection.state === "connected");
+  const [editingName, setEditingName] = useState(false);
   const caps = capabilities();
   const sendKeys: readonly (readonly [SendKey, string])[] = [
     ["enter", "Enter"],
@@ -49,14 +50,36 @@ export function GeneralPage() {
       <Card>
         <Row label="名称">
           {currentLink ? (
-            <EditableText
-              value={currentLink.name}
-              disabled={!connected}
-              onCommit={(name) => void renameCurrentLink(name)}
-              title={connected ? "点击改名" : undefined}
-              className={connected ? `${styles.nameValue} ${styles.editable}` : styles.nameValue}
-              inputClassName={styles.nameInput}
-            />
+            <span
+              className={
+                editingName
+                  ? `${styles.nameEditWrap} ${styles.nameEditWrapActive}`
+                  : styles.nameEditWrap
+              }
+            >
+              <EditableText
+                value={currentLink.name}
+                disabled={!connected}
+                onCommit={(name) => void renameCurrentLink(name)}
+                onEditingChange={setEditingName}
+                title={connected ? "点击改名" : undefined}
+                className={connected ? `${styles.nameValue} ${styles.editable}` : styles.nameValue}
+                inputClassName={styles.nameInput}
+              />
+              {connected && !editingName ? (
+                <button
+                  type="button"
+                  className={styles.editCue}
+                  aria-label="修改名称"
+                  onClick={(e) => {
+                    const target = e.currentTarget.previousElementSibling;
+                    if (target instanceof HTMLElement) target.click();
+                  }}
+                >
+                  <Icon name="compose" size={13} />
+                </button>
+              ) : null}
+            </span>
           ) : (
             <Value tone="off">{connected ? "正在确认身份…" : "未连接 Hub"}</Value>
           )}
@@ -64,14 +87,14 @@ export function GeneralPage() {
       </Card>
       <Group title="外观" />
       <Card>
-        <Row label="主题">
+        <Row label="主题" stacked>
           <Segmented<ThemePref>
             value={theme}
             options={THEMES}
             onChange={(next) => setPrefs({ theme: next })}
           />
         </Row>
-        <Row label="字体大小">
+        <Row label="字体大小" stacked>
           <Segmented
             value={String(fontScale)}
             options={FONT_SCALES}
@@ -83,7 +106,7 @@ export function GeneralPage() {
         <>
           <Group title="输入" />
           <Card>
-            <Row label="发送消息">
+            <Row label="发送消息" stacked>
               <Segmented<SendKey>
                 value={sendKey}
                 options={sendKeys}

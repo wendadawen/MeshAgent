@@ -183,8 +183,9 @@ it("GitTab 支持分支总改动、同仓库并发提示、跳文件面板与 Wo
 
   render(<GitTab session={s1} />);
 
-  // 同仓库并发提示条
+  // 同仓库并发提示条及其紧凑入口
   expect(await screen.findByText(/另有 1 个会话正在同一仓库工作/)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "建 Worktree" })).toBeTruthy();
 
   // 未提交列表一键跳到 FilesTab
   fireEvent.click(screen.getByRole("button", { name: "1 项未提交" }));

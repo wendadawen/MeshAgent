@@ -352,18 +352,38 @@
 }
 
 @media (max-width: 959px) {
-  .header button,
-  .actions button,
-  .procRow > button.actionBtn,
-  .logBar button {
-    min-inline-size: var(--touch-target);
-    min-block-size: var(--touch-target);
-    font-size: var(--fs-ui);
+  .header {
+    padding: 6px 10px;
+  }
+
+  .taskItem {
+    padding: 10px 12px;
+    gap: 4px;
+  }
+
+  .actions {
+    gap: 6px;
+  }
+
+  .actionBtn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 28px;
+    padding: 0 8px;
+    font-size: var(--fs-sm);
+  }
+
+  .actionBtn::before {
+    content: "";
+    position: absolute;
+    inset: -8px -4px;
   }
 
   .treeToggle,
   .procSummary {
-    min-block-size: var(--touch-target);
+    min-block-size: 40px;
   }
 
   .taskName,

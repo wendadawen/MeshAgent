@@ -57,6 +57,21 @@
   .wrap input,
   .compact input,
   .bar input {
-    font-size: var(--fs-input-touch);
+    font-size: var(--fs-body);
+    line-height: 1.3;
+  }
+
+  .box {
+    height: 32px;
+    padding: 0 9px;
+  }
+
+  .bar {
+    height: 34px;
+    padding: 0 10px;
+  }
+
+  .compact {
+    height: 28px;
   }
 }

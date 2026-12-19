@@ -31,27 +31,47 @@ export const GitModeBar = memo(function GitModeBar(props: {
   const { viewMode, ignoreWhitespace } = props;
   return (
     <div className={styles.modeBar}>
-      <button
-        type="button"
-        className={
-          viewMode === "history" ? `${styles.modeBtn} ${styles.modeBtnOn}` : styles.modeBtn
-        }
-        onClick={() => props.onSelectMode("history")}
-      >
-        工作区与历史
-      </button>
-      <button
-        type="button"
-        className={viewMode === "branch" ? `${styles.modeBtn} ${styles.modeBtnOn}` : styles.modeBtn}
-        onClick={() => props.onSelectMode("branch")}
-      >
-        分支总改动
-      </button>
+      <div className={styles.modeSeg}>
+        <button
+          type="button"
+          aria-label="工作区与历史"
+          aria-pressed={viewMode === "history"}
+          className={
+            viewMode === "history" ? `${styles.modeBtn} ${styles.modeBtnOn}` : styles.modeBtn
+          }
+          onClick={() => props.onSelectMode("history")}
+        >
+          <span className={styles.modeFull} aria-hidden="true">
+            工作区与历史
+          </span>
+          <span className={styles.modeShort} aria-hidden="true">
+            历史
+          </span>
+        </button>
+        <button
+          type="button"
+          aria-label="分支总改动"
+          aria-pressed={viewMode === "branch"}
+          className={
+            viewMode === "branch" ? `${styles.modeBtn} ${styles.modeBtnOn}` : styles.modeBtn
+          }
+          onClick={() => props.onSelectMode("branch")}
+        >
+          <span className={styles.modeFull} aria-hidden="true">
+            分支总改动
+          </span>
+          <span className={styles.modeShort} aria-hidden="true">
+            分支改动
+          </span>
+        </button>
+      </div>
       <span className={styles.modeSpacer} />
-      <IgnoreWsToggle active={ignoreWhitespace} onToggle={props.onToggleIgnoreWhitespace} />
-      <Button size="xs" onClick={props.onOpenWorktree}>
-        Worktree
-      </Button>
+      <div className={styles.modeActions}>
+        <IgnoreWsToggle active={ignoreWhitespace} onToggle={props.onToggleIgnoreWhitespace} />
+        <Button size="xs" onClick={props.onOpenWorktree}>
+          Worktree
+        </Button>
+      </div>
     </div>
   );
 });
@@ -63,13 +83,15 @@ export const ConcurrentRepoBanner = memo(function ConcurrentRepoBanner(props: {
   if (props.count <= 0) return null;
   return (
     <div className={styles.concurrentBanner} role="status">
-      <Icon name="alert" size={13} />
+      <Icon name="alert" size={13} className={styles.concurrentIcon} />
       <span className={styles.concurrentText}>
-        另有 {props.count} 个会话正在同一仓库工作，如需隔离可为本会话创建独立 Worktree
+        另有 {props.count} 个会话正在同一仓库工作
+        <span className={styles.concurrentHint}>，如需隔离可为本会话创建独立 Worktree</span>
       </span>
-      <Button size="xs" onClick={props.onCreateWorktree}>
-        创建 Worktree
-      </Button>
+      <button type="button" className={styles.concurrentAction} onClick={props.onCreateWorktree}>
+        <span>建 Worktree</span>
+        <Icon name="chevR" size={12} />
+      </button>
     </div>
   );
 });

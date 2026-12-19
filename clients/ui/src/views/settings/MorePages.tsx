@@ -508,6 +508,7 @@ export function AboutPage() {
           <Card>
             <Row label="更新源" hint={mirrorHint}>
               <Select
+                title="更新源"
                 value={config.mode}
                 disabled={busy || mirrorLock.busy}
                 groups={[{ options: MIRROR_MODES }]}

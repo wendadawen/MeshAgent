@@ -1,130 +1,4 @@
-.wrap {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-height: 0;
-}
-
-.top {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 6px;
-  height: var(--top-h);
-  padding: 0 10px 0 16px;
-}
-
-.topTitle {
-  font-size: var(--fs-body);
-  font-weight: 600;
-}
-
-.body {
-  display: flex;
-  flex: 1;
-  min-height: 0;
-}
-
-.nav {
-  flex: none;
-  width: 210px;
-  padding: 8px;
-  overflow: auto;
-  border-right: 1px solid var(--color-line);
-}
-
-.navHead {
-  padding: 10px 10px 4px;
-  overflow: hidden;
-  font-size: var(--fs-2xs);
-  font-weight: 500;
-  color: var(--color-text-4);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.navSep {
-  height: 1px;
-  margin: 6px 8px;
-  background: var(--color-line);
-}
-
-.navBtn {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  height: 34px;
-  padding: 0 10px;
-  border-radius: var(--radius-md);
-  font-size: var(--fs-ui);
-  color: var(--color-text-2);
-  transition:
-    background 0.16s var(--ease-spring),
-    color 0.16s var(--ease-spring),
-    transform 0.12s var(--ease);
-}
-
-.navBtn:active {
-  transform: scale(0.985);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .navBtn:hover {
-    background: var(--color-hover);
-    color: var(--color-text);
-  }
-}
-
-.navOn {
-  background: var(--color-active);
-  font-weight: 500;
-  color: var(--color-text);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .navOn:hover {
-    background: var(--color-active);
-    font-weight: 500;
-    color: var(--color-text);
-  }
-}
-
-.navIco {
-  color: var(--color-text-3);
-}
-
-.navChev {
-  display: none;
-  margin-left: auto;
-  color: var(--color-text-4);
-}
-
-.content {
-  flex: 1;
-  min-width: 0;
-  padding: 24px 32px 60px;
-  overflow: auto;
-}
-
-.contentIn {
-  max-width: 680px;
-  margin: 0 auto;
-  animation: settings-page-in 0.22s var(--ease-spring);
-}
-
-@keyframes settings-page-in {
-  from {
-    opacity: 0;
-    transform: translateY(6px);
-  }
-}
-
-.heading {
-  margin-bottom: 6px;
-  font-size: var(--fs-xl);
-  font-weight: 620;
-}
+/* 设置子页通用排版：分组标题、圆角卡片、设置行、表单与移动端分组底板层次。 */
 
 .detailHead {
   display: flex;
@@ -175,6 +49,10 @@
   min-height: 50px;
   padding: 11px 14px;
   text-align: left;
+}
+
+.rowStacked {
+  gap: 12px;
 }
 
 .row + .row,
@@ -298,9 +176,21 @@
   white-space: nowrap;
 }
 
+.nameEditWrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  max-width: 65%;
+  min-width: 0;
+}
+
+.nameEditWrapActive {
+  width: min(220px, 65%);
+}
+
 .nameValue {
-  max-width: 60%;
-  margin-right: -6px;
+  min-width: 0;
   padding: 2px 6px;
   overflow: hidden;
   border-radius: var(--radius-sm);
@@ -310,9 +200,35 @@
   white-space: nowrap;
 }
 
+.editCue {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin-right: -4px;
+  border-radius: var(--radius-sm);
+  color: var(--color-text-4);
+  transition: color 0.14s var(--ease);
+}
+
+.editCue::before {
+  content: "";
+  position: absolute;
+  inset: -8px -6px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .editCue:hover {
+    color: var(--color-text-2);
+    background: var(--color-hover);
+  }
+}
+
 .nameInput {
-  width: min(220px, 60%);
-  margin-right: -6px;
+  width: 100%;
   padding: 2px 6px;
   border-radius: var(--radius-sm);
   background: var(--color-surface);
@@ -524,42 +440,55 @@
 }
 
 @media (max-width: 959px) {
-  .nav {
-    width: 100%;
-    border: 0;
+  .group {
+    margin: 18px 0 6px;
+    padding: 0 4px;
   }
 
-  .navChev {
-    display: block;
+  .group:first-child {
+    margin-top: 4px;
   }
 
-  .content {
-    padding: 12px 16px 60px;
+  .card {
+    border-radius: var(--radius-xl);
+    background: var(--color-surface);
+    box-shadow: 0 0 0 1px var(--color-line);
   }
 
-  .body .content,
-  .sub .nav {
-    display: none;
+  .hintNote {
+    background: var(--color-surface-sub);
   }
 
-  .sub .content {
-    display: block;
+  .row {
+    min-height: 48px;
+    padding: 12px 14px;
+    flex-wrap: wrap;
   }
 
-  .sub .contentIn {
-    animation: settings-push-in 0.26s var(--ease-spring);
-  }
-
-  @keyframes settings-push-in {
-    from {
-      opacity: 0;
-      transform: translateX(16px);
-    }
-  }
-
-  .row,
   .hstat {
     flex-wrap: wrap;
+  }
+
+  .rowStacked {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .rowStacked [role="radiogroup"] {
+    display: flex;
+    width: 100%;
+    flex-wrap: nowrap;
+    padding: 3px;
+    border-radius: var(--radius-lg);
+  }
+
+  .rowStacked [role="radio"] {
+    flex: 1 1 0;
+    min-width: 0;
+    height: 32px;
+    padding: 0 6px;
+    font-size: var(--fs-ui);
   }
 
   .linkActs {
@@ -568,11 +497,10 @@
 
   .linkActs > button {
     flex: 1 1 0;
-    min-height: var(--touch-target);
   }
 
   .checkRow {
-    min-height: var(--touch-target);
+    min-height: 42px;
   }
 }
 

@@ -179,6 +179,7 @@ export function HubServicePage() {
         </Row>
         <Row label="空闲休眠" hint="超时自动休眠后台进程，下次发消息时恢复。">
           <Select
+            title="空闲休眠"
             value={String(idleMinutes ?? "")}
             disabled={!online || idleMinutes === null}
             groups={[{ options: idleOptions(idleMinutes) }]}
@@ -413,7 +414,7 @@ export function NetworkPage() {
     <>
       <Group title="连接" />
       <Card>
-        <Row label="连接方式" sub={meta} hint="自动优先局域网直连，不通时走中继。">
+        <Row label="连接方式" sub={meta} hint="自动优先局域网直连，不通时走中继。" stacked>
           {current ? (
             <Segmented
               value={current.networkMode}

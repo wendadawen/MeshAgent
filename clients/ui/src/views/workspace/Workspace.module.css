@@ -178,17 +178,29 @@
 }
 
 @media (max-width: 959px) {
-  .tabBar > button,
-  .fixedTabs > button {
-    min-inline-size: var(--touch-target);
-    min-block-size: var(--touch-target);
-    justify-content: center;
+  .tabBar {
+    height: 44px;
+    padding: 0 8px 0 6px;
+    background: var(--color-bg);
+  }
+
+  .tab {
+    height: 100%;
+    padding: 0 10px;
+    font-size: var(--fs-ui);
   }
 
   .tabClose {
-    margin-right: 0;
-    min-width: var(--touch-target);
-    min-height: var(--touch-target);
+    position: relative;
+    width: 22px;
+    height: 22px;
+    margin-right: 2px;
+  }
+
+  .tabClose::before {
+    content: "";
+    position: absolute;
+    inset: -10px -6px;
   }
 
   .dynTab {
@@ -198,8 +210,7 @@
   }
 
   .tabBtn {
-    max-width: calc(3 * var(--touch-target));
-    min-width: var(--touch-target);
-    justify-content: center;
+    max-width: 136px;
+    padding: 0 4px 0 8px;
   }
 }

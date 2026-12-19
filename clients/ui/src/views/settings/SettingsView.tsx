@@ -7,8 +7,10 @@ import { Button, IconButton, Tag } from "../../components/controls";
 import { registerBackHandler } from "../../state/back";
 import { clock, formatResetIn, VENDOR_NAME } from "../../state/format";
 import { useHubStatus } from "../../state/selectors";
+import { usePrefs, type ThemePref } from "../../state/prefs";
 import { useMesh } from "../../state/store";
 import type { ProviderQuota } from "../../state/types";
+import { useUpdater } from "../../state/updater";
 import { isBurnPaceFast } from "../chat/QuotaPopover";
 import { useQuotaLoader } from "../chat/useQuotaLoader";
 import { useNow } from "../hooks";
@@ -18,7 +20,7 @@ import { GeneralPage, HubsPage, NotifyPage } from "./LinkPages";
 import { AboutPage, McpPage } from "./MorePages";
 import { Card, EmptyRow, Group, Value } from "./parts";
 import moreStyles from "./MorePages.module.css";
-import styles from "./Settings.module.css";
+import navStyles from "./SettingsNav.module.css";
 
 type Page =
   | "general"
@@ -51,6 +53,18 @@ const TITLES = Object.fromEntries(
 
 const LINK_IDENTITY_PAGES = new Set<Page>(["host", "links", "mcp"]);
 
+const THEME_LABELS: Record<ThemePref, string> = {
+  system: "跟随系统",
+  light: "亮色",
+  dark: "暗色",
+};
+
+const NETWORK_MODE_LABELS = {
+  auto: "自动",
+  lan_only: "仅局域网",
+  relay_only: "仅中继",
+} as const;
+
 export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExpand: () => void }) {
   const requested = useMesh((s) => s.settingsPage);
   const [page, setPage] = useState<Page | null>(
@@ -58,7 +72,14 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
   );
   const [agent, setAgent] = useState<string | null>(null);
   const currentLink = useMesh((s) => s.currentLink);
-  const { localStopped } = useHubStatus();
+  const hubName = useMesh((s) => s.hubName);
+  const hubsCount = useMesh((s) => s.hubs.length);
+  const providers = useMesh((s) => s.providers);
+  const connection = useMesh((s) => s.connection);
+  const theme = usePrefs((s) => s.theme);
+  const notify = usePrefs((s) => s.notify);
+  const updateCurrent = useUpdater((s) => s.state.current);
+  const { current: currentHub, online, localStopped } = useHubStatus();
 
   useEffect(() => {
     if (!requested) return;
@@ -108,20 +129,50 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
     else if (props.narrow && activePage) setPage(null);
     else useMesh.setState({ mode: "chat", narrowView: "list" });
   };
-  const navButton = ([key, label, icon]: [Page, string, IconName]) => (
-    <button
-      key={key}
-      type="button"
-      className={
-        !props.narrow && current === key ? `${styles.navBtn} ${styles.navOn}` : styles.navBtn
-      }
-      onClick={() => go(key)}
-    >
-      <Icon name={icon} size={15} className={styles.navIco} />
-      {label}
-      <Icon name="chevR" size={13} className={styles.navChev} />
-    </button>
-  );
+  const notifyEnabledCount =
+    Number(notify.approval) + Number(notify.done) + Number(notify.failed) + Number(notify.sound);
+  const notifySummary =
+    notifyEnabledCount === 0
+      ? "已关闭"
+      : notifyEnabledCount === 4
+        ? "已开启"
+        : `已开 ${notifyEnabledCount} 项`;
+  const appVer = updateCurrent
+    ? `v${updateCurrent}`
+    : connection.state === "connected"
+      ? `v${connection.server.version}`
+      : undefined;
+  const availAgents = providers.filter((p) => p.available).length;
+  const navSummary: Partial<Record<Page, string>> = {
+    general: THEME_LABELS[theme],
+    notify: notifySummary,
+    hubs: hubsCount === 0 ? "未添加" : hubName || `${hubsCount} 个`,
+    host: online ? "在线" : localStopped ? "已停止" : currentHub ? "离线" : undefined,
+    network: currentHub ? NETWORK_MODE_LABELS[currentHub.networkMode] : undefined,
+    agents: providers.length > 0 ? `${availAgents} 可用` : undefined,
+    about: appVer,
+  };
+
+  const navButton = ([key, label, icon]: [Page, string, IconName]) => {
+    const summary = props.narrow ? navSummary[key] : undefined;
+    return (
+      <button
+        key={key}
+        type="button"
+        className={
+          !props.narrow && current === key
+            ? `${navStyles.navBtn} ${navStyles.navOn}`
+            : navStyles.navBtn
+        }
+        onClick={() => go(key)}
+      >
+        <Icon name={icon} size={props.narrow ? 16 : 15} className={navStyles.navIco} />
+        <span className={navStyles.navLabel}>{label}</span>
+        {summary ? <span className={navStyles.navMeta}>{summary}</span> : null}
+        <Icon name="chevR" size={14} className={navStyles.navChev} />
+      </button>
+    );
+  };
 
   const content = () => {
     if (current === "agents" && agent)
@@ -151,18 +202,18 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
   };
 
   return (
-    <section className={styles.wrap}>
-      <header className={styles.top}>
+    <section className={navStyles.wrap}>
+      <header className={navStyles.top}>
         {props.narrow ? (
           <IconButton title="返回" onClick={back}>
-            <Icon name="back" />
+            <Icon name="back" size={18} />
           </IconButton>
         ) : props.collapsed ? (
           <IconButton title="展开侧栏" onClick={props.onExpand}>
             <Icon name="sidebar" />
           </IconButton>
         ) : null}
-        <span className={styles.topTitle}>
+        <span className={navStyles.topTitle}>
           {props.narrow && activePage
             ? current === "agents" && agent
               ? (VENDOR_NAME[agent as keyof typeof VENDOR_NAME] ?? agent)
@@ -170,20 +221,24 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
             : "设置"}
         </span>
       </header>
-      <div className={props.narrow && activePage ? `${styles.body} ${styles.sub}` : styles.body}>
-        <nav className={styles.nav}>
-          <div className={styles.navHead}>Link</div>
-          {LINK_PAGES.map(navButton)}
-          <div className={styles.navHead}>Hub</div>
-          {visibleHubPages.map(navButton)}
-          <div className={styles.navSep} />
-          {navButton(["about", "关于", "info"])}
+      <div
+        className={
+          props.narrow && activePage ? `${navStyles.body} ${navStyles.sub}` : navStyles.body
+        }
+      >
+        <nav className={navStyles.nav}>
+          <div className={navStyles.navHead}>Link</div>
+          <div className={navStyles.navGroup}>{LINK_PAGES.map(navButton)}</div>
+          <div className={navStyles.navHead}>Hub</div>
+          <div className={navStyles.navGroup}>{visibleHubPages.map(navButton)}</div>
+          <div className={navStyles.navSep} />
+          <div className={navStyles.navAboutGroup}>{navButton(["about", "关于", "info"])}</div>
         </nav>
-        <div className={styles.content}>
+        <div className={navStyles.content}>
           {showContent ? (
-            <div key={`${current}:${agent ?? ""}`} className={styles.contentIn}>
+            <div key={`${current}:${agent ?? ""}`} className={navStyles.contentIn}>
               {props.narrow || (current === "agents" && agent) ? null : (
-                <h1 className={styles.heading}>{TITLES[current]}</h1>
+                <h1 className={navStyles.heading}>{TITLES[current]}</h1>
               )}
               {content()}
             </div>

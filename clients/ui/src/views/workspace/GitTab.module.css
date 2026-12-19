@@ -4,13 +4,17 @@
 }
 
 .dirtyChip {
+  display: inline-flex;
   flex: none;
-  padding: 2px 8px;
+  align-items: center;
+  height: 28px;
+  padding: 0 9px;
   border-radius: var(--radius-full);
   background: var(--color-warn-soft);
   font-size: var(--fs-2xs);
-  color: var(--color-warn);
+  color: var(--color-warn-fg);
   font-weight: 560;
+  white-space: nowrap;
 }
 
 .dirtyChipOn {
@@ -273,34 +277,81 @@
   gap: 6px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--color-line);
+  background: var(--color-bg);
+}
+
+.modeSeg {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  height: 30px;
+  padding: 2px;
+  border-radius: var(--radius-md);
   background: var(--color-surface-sub);
+  box-shadow: inset 0 0 0 1px var(--color-line);
 }
 
 .modeBtn {
-  padding: 2px 8px;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 9px;
   border-radius: var(--radius-sm);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-2);
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+  white-space: nowrap;
+  transition:
+    background-color 0.14s var(--ease-spring),
+    color 0.14s var(--ease-spring),
+    box-shadow 0.14s var(--ease-spring);
 }
 
 .modeBtnOn {
   background: var(--color-surface);
-  color: var(--color-accent);
-  font-weight: 600;
-  box-shadow: 0 0 0 1px var(--color-line-strong);
+  color: var(--color-text);
+  font-weight: 560;
+  box-shadow:
+    0 0 0 1px var(--color-line),
+    var(--shadow-1);
+}
+
+.modeFull {
+  display: inline;
+}
+
+.modeShort {
+  display: none;
 }
 
 .modeSpacer {
   flex: 1;
+  min-width: 4px;
+}
+
+.modeActions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.modeActions > button {
+  height: 30px;
+  padding: 0 9px;
+  font-size: var(--fs-sm);
+  border-radius: var(--radius-md);
 }
 
 .concurrentBanner {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   margin: 6px 10px 2px;
-  padding: 6px 10px;
+  padding: 5px 10px;
   border-radius: var(--radius-md);
   background: var(--color-warn-soft);
   border: 1px solid var(--color-warn-ring);
@@ -308,9 +359,34 @@
   color: var(--color-warn-fg);
 }
 
+.concurrentIcon {
+  flex: none;
+}
+
 .concurrentText {
   flex: 1;
   min-width: 0;
+}
+
+.concurrentHint {
+  display: inline;
+}
+
+.concurrentAction {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-warn-ring);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  color: var(--color-warn-fg);
+  white-space: nowrap;
 }
 
 .moreBar {
@@ -326,5 +402,101 @@
 
   .fileRow:hover {
     background: var(--color-hover);
+  }
+
+  .modeBtn:not(.modeBtnOn):hover {
+    color: var(--color-text-2);
+  }
+
+  .concurrentAction:hover {
+    background: var(--color-surface-hover);
+  }
+}
+
+@media (max-width: 959px), (pointer: coarse) {
+  .branchSelect button[aria-haspopup="listbox"] {
+    position: relative;
+    height: 32px;
+    min-height: 32px;
+    border-radius: var(--radius-md);
+    font-size: var(--fs-ui);
+  }
+
+  .branchSelect button[aria-haspopup="listbox"]::before {
+    content: "";
+    position: absolute;
+    inset: -6px 0;
+  }
+
+  .dirtyChip {
+    position: relative;
+    height: 32px;
+    padding: 0 10px;
+    font-size: var(--fs-sm);
+  }
+
+  .dirtyChip::before {
+    content: "";
+    position: absolute;
+    inset: -6px -4px;
+  }
+
+  .modeBtn::before {
+    content: "";
+    position: absolute;
+    inset: -6px -2px;
+  }
+}
+
+@media (max-width: 959px) {
+  .modeFull {
+    display: none;
+  }
+
+  .modeShort {
+    display: inline;
+  }
+
+  .modeBtn {
+    padding: 0 8px;
+  }
+
+  .modeActions > button {
+    height: 30px;
+    padding: 0 8px;
+  }
+
+  .concurrentBanner {
+    min-height: 34px;
+    margin: 0;
+    padding: 5px 10px;
+    border: 0;
+    border-bottom: 1px solid var(--color-warn-ring);
+    border-radius: 0;
+    font-size: var(--fs-sm);
+  }
+
+  .concurrentText {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .concurrentHint {
+    display: none;
+  }
+
+  .concurrentAction {
+    height: 24px;
+    padding: 0 2px;
+    background: transparent;
+    box-shadow: none;
+    font-size: var(--fs-sm);
+  }
+
+  .concurrentAction::before {
+    content: "";
+    position: absolute;
+    inset: -8px -6px;
   }
 }

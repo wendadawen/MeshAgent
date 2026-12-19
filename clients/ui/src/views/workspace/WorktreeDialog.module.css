@@ -114,12 +114,11 @@
 @media (max-width: 959px), (pointer: coarse) {
   .input,
   .inputShort {
-    min-height: var(--touch-target);
-    font-size: var(--fs-input-touch);
+    min-height: 36px;
+    font-size: var(--fs-body);
   }
 
-  .checkRow,
-  .item button {
-    min-height: var(--touch-target);
+  .checkRow {
+    min-height: 36px;
   }
 }

@@ -105,8 +105,9 @@
   box-shadow: var(--shadow-pop);
 }
 
-@media (max-width: 959px), (pointer: coarse) {
-  .actionsEnd button {
-    min-height: var(--touch-target);
+@media (max-width: 959px) {
+  .paneHeader {
+    padding: 6px 10px;
+    gap: 6px;
   }
 }

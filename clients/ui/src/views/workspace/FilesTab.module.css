@@ -102,8 +102,22 @@
 }
 
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
+  .row {
+    min-height: 36px;
+    font-size: var(--fs-ui);
+  }
+
   .refBtn {
+    position: relative;
+    width: 28px;
+    height: 28px;
     opacity: 0.72;
+  }
+
+  .refBtn::before {
+    content: "";
+    position: absolute;
+    inset: -6px;
   }
 }
 
