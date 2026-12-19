@@ -3,15 +3,26 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 
-export function createImportReader(root) {
+const tsCache = new Map();
+
+/** 按工作区加载已安装的 TypeScript 编译器；未安装依赖时返回 null。 */
+export function loadTypeScript(root) {
+  if (tsCache.has(root)) return tsCache.get(root);
   const tsDir = [
     path.join(root, "clients/node_modules/typescript"),
     path.join(root, "clients/ui/node_modules/typescript"),
   ].find((dir) => fs.existsSync(dir));
-  if (!tsDir) return readImportsWithoutTs;
-  const ts = createRequire(import.meta.url)(tsDir);
+  const ts = tsDir ? createRequire(import.meta.url)(tsDir) : null;
+  tsCache.set(root, ts);
+  return ts;
+}
+
+export function createImportReader(root) {
+  const ts = loadTypeScript(root);
+  if (!ts) return readImportsWithoutTs;
   return (source, file) => {
-    const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest);
+    const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+    const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, false, kind);
     const refs = [];
     const visit = (node) => {
       if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
@@ -26,7 +37,11 @@ export function createImportReader(root) {
       } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
         const spec = node.arguments[0];
         if (spec && ts.isStringLiteralLike(spec)) refs.push({ spec: spec.text, typeOnly: false });
-      } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal)) {
+      } else if (
+        ts.isImportTypeNode(node) &&
+        ts.isLiteralTypeNode(node.argument) &&
+        ts.isStringLiteral(node.argument.literal)
+      ) {
         refs.push({ spec: node.argument.literal.text, typeOnly: true });
       }
       ts.forEachChild(node, visit);
@@ -38,7 +53,10 @@ export function createImportReader(root) {
 
 // 仅提取模块声明与字面量动态导入；先跳过注释和普通字符串，避免把展示的代码示例当依赖。
 export function readImportsWithoutTs(source) {
-  const tokens = source.match(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|[\w$]+|[^\s]/g) ?? [];
+  const tokens =
+    source.match(
+      /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|[\w$]+|[^\s]/g,
+    ) ?? [];
   const code = tokens.filter((t) => !t.startsWith("//") && !t.startsWith("/*"));
   const refs = [];
   const literal = (t) => t && /^["'`]/.test(t) && !t.includes("${");
@@ -59,7 +77,12 @@ export function readImportsWithoutTs(source) {
       if (code[j] === "{") {
         const end = code.indexOf("}", j + 1);
         if (end < 0) continue;
-        const names = code.slice(j + 1, end).join(" ").split(",").map((s) => s.trim()).filter(Boolean);
+        const names = code
+          .slice(j + 1, end)
+          .join(" ")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
         if (j === start && names.length && names.every((name) => /^type\s+/.test(name))) typeOnly = true;
         j = end + 1;
       } else if (code[j] === "*") {
@@ -72,13 +95,43 @@ export function readImportsWithoutTs(source) {
   return refs;
 }
 
+/** 将 state/ 相对导入路径解析为 stateFileSet 中的真实模块键（覆盖 .ts/.tsx/index.ts/index.tsx）。 */
+export function resolveStateImport(resolvedRelPath, stateFileSet) {
+  if (!resolvedRelPath.startsWith("clients/ui/src/state/")) return null;
+  const raw = resolvedRelPath.slice("clients/ui/src/state/".length).replace(/\/+$/, "");
+  if (!raw) return null;
+  const normalized = raw.replace(/\.(?:mjs|js)$/, ".ts").replace(/\.jsx$/, ".tsx");
+  const candidates = [
+    raw,
+    normalized,
+    `${raw}.ts`,
+    `${raw}.tsx`,
+    `${raw}/index.ts`,
+    `${raw}/index.tsx`,
+  ];
+  for (const cand of candidates) {
+    if (stateFileSet.has(cand)) return cand;
+  }
+  return null;
+}
+
 export function checkLayerImport(file, { spec, typeOnly }, fail) {
   const source = file.split("/")[3];
   if (!spec.startsWith(".")) {
-    if (spec.startsWith("@tauri-apps/")) fail("ui-layer", `${file} 禁止直接引用 Tauri API: ${spec}`);
+    if (source !== "bridge" && spec.startsWith("@tauri-apps/")) {
+      fail("ui-layer", `${file} 禁止直接引用 Tauri API: ${spec}`);
+    }
     return;
   }
-  const target = path.posix.join(path.posix.dirname(file), spec).split("/")[3];
+  const resolved = path.posix.join(path.posix.dirname(file), spec);
+  if (
+    !file.startsWith("clients/ui/src/protocol/") &&
+    (resolved === "clients/ui/src/protocol/generated" ||
+      resolved.startsWith("clients/ui/src/protocol/generated/"))
+  ) {
+    fail("ui-layer", `${file} 禁止绕过 protocol/index.ts 直接导入 ${spec}`);
+  }
+  const target = resolved.split("/")[3];
   if (source === "components" && ["state", "bridge", "views"].includes(target)) {
     fail("ui-layer", `${file} 纯展示组件禁止引用 ${spec}`);
   } else if (source === "state" && ["components", "views"].includes(target)) {

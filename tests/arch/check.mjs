@@ -6,6 +6,17 @@ import path from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { checkFrontendRules, checkTauriCommandContract } from "./frontend.mjs";
+import {
+  checkRustHygieneSource,
+  checkServerLayerSource,
+  hasWorkspaceLints,
+  parseCargoMeshDependencies,
+  parseToml,
+  stripRustTestSection,
+  stripRustTriviaAndLiterals,
+} from "./rust.mjs";
+
+export { stripRustTestSection };
 
 const ROOT = process.cwd();
 const errors = [];
@@ -43,173 +54,12 @@ function rel(file) {
   return path.relative(ROOT, file).replaceAll(path.sep, "/");
 }
 
-/** 跳过 Rust 注释、字符串、原始字符串与字符字面量，返回跳过后的下标（未命中返回 -1）。 */
-function skipRustTriviaOrLiteral(src, i) {
-  const ch = src[i];
-  const next = src[i + 1];
-  if (ch === "/" && next === "/") {
-    const nl = src.indexOf("\n", i + 2);
-    return nl === -1 ? src.length : nl + 1;
-  }
-  if (ch === "/" && next === "*") {
-    let depth = 1;
-    let p = i + 2;
-    while (p < src.length && depth > 0) {
-      if (src[p] === "/" && src[p + 1] === "*") {
-        depth += 1;
-        p += 2;
-      } else if (src[p] === "*" && src[p + 1] === "/") {
-        depth -= 1;
-        p += 2;
-      } else {
-        p += 1;
-      }
-    }
-    return p;
-  }
-  // 原始字符串：r"...", r#"..."#, br#"..."#, cr#"..."#
-  let rawStart = -1;
-  if (ch === "r") rawStart = i + 1;
-  else if ((ch === "b" || ch === "c") && next === "r") rawStart = i + 2;
-  if (rawStart !== -1 && (src[rawStart] === '"' || src[rawStart] === "#")) {
-    let p = rawStart;
-    while (src[p] === "#") p += 1;
-    if (src[p] === '"') {
-      const hashes = p - rawStart;
-      const closeToken = `"${"#".repeat(hashes)}`;
-      const end = src.indexOf(closeToken, p + 1);
-      return end === -1 ? src.length : end + closeToken.length;
-    }
-  }
-  // 普通/字节/C 字符串："...", b"...", c"..."
-  let strStart = -1;
-  if (ch === '"') strStart = i;
-  else if ((ch === "b" || ch === "c") && next === '"') strStart = i + 1;
-  if (strStart !== -1) {
-    let p = strStart + 1;
-    while (p < src.length) {
-      if (src[p] === "\\") {
-        p += 2;
-      } else if (src[p] === '"') {
-        return p + 1;
-      } else {
-        p += 1;
-      }
-    }
-    return src.length;
-  }
-  // 字符/字节字面量：'a', '\n', b'x'（不误吞生命周期 'a）
-  let charStart = -1;
-  if (ch === "'") charStart = i;
-  else if (ch === "b" && next === "'") charStart = i + 1;
-  if (charStart !== -1) {
-    if (src[charStart + 1] === "\\") {
-      let p = charStart + 2;
-      while (p < src.length && src[p] !== "'" && src[p] !== "\n") {
-        p += src[p] === "\\" ? 2 : 1;
-      }
-      if (src[p] === "'") return p + 1;
-    } else if (src[charStart + 1] && src[charStart + 1] !== "\n" && src[charStart + 2] === "'") {
-      return charStart + 3;
-    }
-  }
-  return -1;
-}
-
-function skipWsAndComments(src, i) {
-  let p = i;
-  while (p < src.length) {
-    if (/\s/.test(src[p])) {
-      p += 1;
-      continue;
-    }
-    if ((src[p] === "/" && src[p + 1] === "/") || (src[p] === "/" && src[p + 1] === "*")) {
-      p = skipRustTriviaOrLiteral(src, p);
-      continue;
-    }
-    break;
-  }
-  return p;
-}
-
-/**
- * 精准剥离 Rust 文件中的 `#[cfg(test)] mod xxx;` 与 `#[cfg(test)] mod xxx { ... }`，
- * 保留其后的全部生产代码（绝不截断，也不误吞顶层 `#[cfg(test)] use ...;`）。
- */
-export function stripRustTestSection(content) {
-  let out = "";
-  let i = 0;
-  while (i < content.length) {
-    const skipped = skipRustTriviaOrLiteral(content, i);
-    if (skipped !== -1) {
-      out += content.slice(i, skipped);
-      i = skipped;
-      continue;
-    }
-    if (content[i] === "#" && content[i + 1] === "[") {
-      const cfgMatch = content.slice(i).match(/^#\[\s*cfg\s*\(\s*test\s*\)\s*\]/);
-      if (cfgMatch) {
-        let p = skipWsAndComments(content, i + cfgMatch[0].length);
-        // 跳过夹在 #[cfg(test)] 与 mod 之间的其他外部属性（如 #[allow(...)]、#[path = "..."]）
-        while (content[p] === "#" && content[p + 1] === "[") {
-          let bDepth = 1;
-          p += 2;
-          while (p < content.length && bDepth > 0) {
-            const lit = skipRustTriviaOrLiteral(content, p);
-            if (lit !== -1) {
-              p = lit;
-              continue;
-            }
-            if (content[p] === "[") bDepth += 1;
-            else if (content[p] === "]") bDepth -= 1;
-            p += 1;
-          }
-          p = skipWsAndComments(content, p);
-        }
-        const modMatch = content
-          .slice(p)
-          .match(/^(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\b/);
-        if (modMatch) {
-          p = skipWsAndComments(content, p + modMatch[0].length);
-          if (content[p] === ";") {
-            const end = p + 1;
-            out += content.slice(i, end).replace(/[^\n]/g, "");
-            i = end;
-            continue;
-          }
-          if (content[p] === "{") {
-            let depth = 1;
-            p += 1;
-            while (p < content.length && depth > 0) {
-              const lit = skipRustTriviaOrLiteral(content, p);
-              if (lit !== -1) {
-                p = lit;
-                continue;
-              }
-              if (content[p] === "{") depth += 1;
-              else if (content[p] === "}") depth -= 1;
-              p += 1;
-            }
-            out += content.slice(i, p).replace(/[^\n]/g, "");
-            i = p;
-            continue;
-          }
-        }
-      }
-    }
-    out += content[i];
-    i += 1;
-  }
-  return out;
-}
-
-function readWorkspaceMembers() {
-  const rootCargo = fs.readFileSync(path.join(ROOT, "Cargo.toml"), "utf8");
-  const wsSection = rootCargo.match(/^\[workspace\][\s\S]*?(?=^\[|(?![\s\S]))/m)?.[0] ?? "";
-  const membersMatch = wsSection.match(/\bmembers\s*=\s*\[([\s\S]*?)\]/);
-  if (!membersMatch) return [];
-  const noComments = membersMatch[1].replace(/#.*$/gm, "");
-  return [...noComments.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+function readWorkspaceMembers(root = ROOT) {
+  const rootCargo = fs.readFileSync(path.join(root, "Cargo.toml"), "utf8");
+  const doc = parseToml(rootCargo);
+  return Array.isArray(doc.workspace?.members)
+    ? doc.workspace.members.filter((m) => typeof m === "string")
+    : [];
 }
 
 // 1. 检查 Rust 包级单向依赖白名单（并动态核对根 Cargo.toml 全部 workspace members 均已登记）
@@ -252,9 +102,8 @@ function checkCrateDag() {
       fail("crate-dag", `crate-dag 白名单指向不存在的包清单 ${manifestRel}`);
       continue;
     }
-    const text = fs.readFileSync(full, "utf8");
-    const matches = [...text.matchAll(/^\s*(mesh-[a-z0-9_-]+)\s*=/gm)].map((m) => m[1]);
-    for (const dep of matches) {
+    const deps = parseCargoMeshDependencies(fs.readFileSync(full, "utf8"));
+    for (const dep of deps) {
       if (!allowed.includes(dep)) {
         fail("crate-dag", `${manifestRel} 禁止依赖 ${dep}（仅允许: ${allowed.join(", ") || "无"}）`);
       }
@@ -267,37 +116,32 @@ function checkServerLayers() {
   const rules = [
     {
       dir: "crates/server/src/storage",
-      forbid: [
-        /(?:crate|super)::workspace\b/,
-        /(?:crate|super)::sessions\b/,
-        /(?:crate|super)::gateway\b/,
-        /(?:crate|super)::team\b/,
-      ],
+      forbidModules: ["workspace", "sessions", "gateway", "team"],
+      forbidSqlx: false,
       desc: "storage 底座禁止依赖 workspace/sessions/gateway/team",
     },
     {
       dir: "crates/server/src/workspace",
-      forbid: [
-        /(?:crate|super)::storage\b/,
-        /(?:crate|super)::sessions\b/,
-        /(?:crate|super)::gateway\b/,
-        /(?:crate|super)::team\b/,
-      ],
+      forbidModules: ["storage", "sessions", "gateway", "team"],
+      forbidSqlx: false,
       desc: "workspace 底座禁止依赖 storage/sessions/gateway/team",
     },
     {
       dir: "crates/server/src/sessions",
-      forbid: [/(?:crate|super)::gateway\b/, /(?:crate|super)::team\b/, /\bsqlx::/],
+      forbidModules: ["gateway", "team"],
+      forbidSqlx: true,
       desc: "sessions 核心禁止反向依赖 gateway/team 或绕过 Store 直接调用 sqlx",
     },
     {
       dir: "crates/server/src/gateway",
-      forbid: [/(?:crate|super)::team\b/, /\bsqlx::/],
+      forbidModules: ["team"],
+      forbidSqlx: true,
       desc: "gateway 入口禁止直接依赖 team 或绕过 Store 调用 sqlx",
     },
     {
       dir: "crates/server/src/team",
-      forbid: [/(?:crate|super)::gateway\b/, /\bsqlx::/],
+      forbidModules: ["gateway"],
+      forbidSqlx: true,
       desc: "team 编排层禁止反向依赖 gateway 或绕过 Store 调用 sqlx",
     },
   ];
@@ -305,12 +149,7 @@ function checkServerLayers() {
   for (const rule of rules) {
     const files = walkFiles(path.join(ROOT, rule.dir), (f) => f.endsWith(".rs"));
     for (const file of files) {
-      const prod = stripRustTestSection(fs.readFileSync(file, "utf8"));
-      for (const pattern of rule.forbid) {
-        if (pattern.test(prod)) {
-          fail("server-layer", `${rel(file)} 违反规则：${rule.desc}（命中 ${pattern}）`);
-        }
-      }
+      checkServerLayerSource(fs.readFileSync(file, "utf8"), rel(file), rule, fail);
     }
   }
 }
@@ -339,62 +178,191 @@ function isRustTestOnlyFile(relPath) {
   );
 }
 
-// 4. 检查 Rust 生产代码禁止 unwrap / expect / panic / todo / unimplemented / dbg / unsafe
+// 4. 检查 Rust 生产代码红线（含 clients/*/src-tauri/build.rs）及成员 [lints] workspace = true
 function checkRustHygiene() {
+  const clientBuildScripts = [];
+  const clientsDir = path.join(ROOT, "clients");
+  if (fs.existsSync(clientsDir)) {
+    for (const entry of fs.readdirSync(clientsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const buildRs = path.join(clientsDir, entry.name, "src-tauri/build.rs");
+      if (fs.existsSync(buildRs)) clientBuildScripts.push(buildRs);
+    }
+  }
   const rsFiles = [
     ...walkFiles(path.join(ROOT, "crates"), (f) => f.endsWith(".rs")),
     ...walkFiles(path.join(ROOT, "clients/desktop/src-tauri/src"), (f) => f.endsWith(".rs")),
     ...walkFiles(path.join(ROOT, "clients/mobile/src-tauri/src"), (f) => f.endsWith(".rs")),
+    ...clientBuildScripts,
   ];
   for (const file of rsFiles) {
     const r = rel(file);
     if (isRustTestOnlyFile(r)) continue;
-    const raw = fs.readFileSync(file, "utf8");
-    const prod = stripRustTestSection(raw);
-    const strippedComments = prod
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .split("\n")
-      .filter((line) => !line.trimStart().startsWith("//"))
-      .join("\n");
-    if (/\.unwrap\s*\(/.test(strippedComments)) {
-      fail("rust-no-unwrap", `${r} 生产代码禁止使用 .unwrap()`);
-    }
-    if (/\.expect\s*\(/.test(strippedComments)) {
-      fail("rust-no-expect", `${r} 生产代码禁止使用 .expect()`);
-    }
-    if (/\bpanic!\s*\(/.test(strippedComments)) {
-      fail("rust-no-panic", `${r} 生产代码禁止使用 panic!()`);
-    }
-    if (/\b(?:todo!|unimplemented!|dbg!)\s*\(/.test(strippedComments)) {
-      fail("rust-no-todo", `${r} 生产代码禁止使用 todo!()/unimplemented!()/dbg!()`);
-    }
-    if (/\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)/.test(strippedComments)) {
-      fail("rust-no-unsafe", `${r} 生产代码禁止使用 unsafe`);
-    }
-    if (/#\[\s*allow\([^)]*too_many_arguments[^)]*\)\s*\]/.test(strippedComments)) {
-      fail("rust-no-too-many-args", `${r} 生产代码禁止使用 #[allow(clippy::too_many_arguments)]，请收敛为参数结构体`);
+    checkRustHygieneSource(fs.readFileSync(file, "utf8"), r, fail);
+  }
+
+  for (const member of readWorkspaceMembers()) {
+    const manifestRel = `${member}/Cargo.toml`;
+    const full = path.join(ROOT, manifestRel);
+    if (!fs.existsSync(full)) continue;
+    if (!hasWorkspaceLints(fs.readFileSync(full, "utf8"))) {
+      fail("rust-workspace-lints", `${manifestRel} 必须声明 [lints] workspace = true 以继承根工作区 clippy 红线`);
     }
   }
 }
 
-// 5. 校验全仓版本号与共享安全配置单一真源（唯一发版版本号位于根 Cargo.toml 的 [workspace.metadata.meshagent]）
+/** 校验 README.md / README.zh-CN.md 中的 Rust MSRV 要求与根 Cargo.toml 保持一致。 */
+export function checkReadmeMsrvSync(root, failFn) {
+  const rootCargo = parseToml(fs.readFileSync(path.join(root, "Cargo.toml"), "utf8"));
+  const msrv = rootCargo.workspace?.package?.["rust-version"];
+  if (typeof msrv !== "string" || !msrv) {
+    failFn("msrv-sync", "根 Cargo.toml 缺少 [workspace.package].rust-version");
+    return;
+  }
+  for (const docRel of ["README.md", "README.zh-CN.md"]) {
+    const abs = path.join(root, docRel);
+    if (!fs.existsSync(abs)) {
+      failFn("msrv-sync", `缺少文档 ${docRel}`);
+      continue;
+    }
+    const text = fs.readFileSync(abs, "utf8");
+    const m = text.match(/Rust\s*(?:≥|>=)\s*(\d+\.\d+(?:\.\d+)?)/);
+    if (!m) {
+      failFn("msrv-sync", `${docRel} 缺少 Rust 版本要求声明（应与 Cargo.toml rust-version = "${msrv}" 一致）`);
+    } else if (m[1] !== msrv) {
+      failFn("msrv-sync", `${docRel} 声明 Rust ≥ ${m[1]}，与根 Cargo.toml rust-version = "${msrv}" 不一致`);
+    }
+  }
+}
+
+function toSnakeCase(name) {
+  return name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+}
+
+function extractRustEnumVariants(src, enumName) {
+  const code = stripRustTriviaAndLiterals(stripRustTestSection(src));
+  const m = code.match(new RegExp(`\\bpub\\s+enum\\s+${enumName}(?:<[^>]*>)?\\s*\\{`));
+  if (!m) return null;
+  let i = m.index + m[0].length;
+  let depth = 1;
+  while (i < code.length && depth > 0) {
+    if (code[i] === "{") depth += 1;
+    else if (code[i] === "}") depth -= 1;
+    i += 1;
+  }
+  const body = code.slice(m.index + m[0].length, i - 1);
+  // 仅收集顶层变体名（跳过 #[...] 属性与变体字段体，保留变体名与 `{` 间的空白）
+  const variants = new Set();
+  let curDepth = 0;
+  let bDepth = 0;
+  let p = 0;
+  while (p < body.length) {
+    const ch = body[p];
+    if (ch === "[") {
+      bDepth += 1;
+      p += 1;
+    } else if (ch === "]") {
+      bDepth -= 1;
+      p += 1;
+    } else if (ch === "{" || ch === "(") {
+      curDepth += 1;
+      p += 1;
+    } else if (ch === "}" || ch === ")") {
+      curDepth -= 1;
+      p += 1;
+    } else if (curDepth === 0 && bDepth === 0 && /[A-Z]/.test(ch)) {
+      let end = p + 1;
+      while (end < body.length && /[A-Za-z0-9_]/.test(body[end])) end += 1;
+      variants.add(toSnakeCase(body.slice(p, end)));
+      p = end;
+    } else {
+      p += 1;
+    }
+  }
+  return variants;
+}
+
+function extractTsBridgeEventKinds(ifaceTs) {
+  const m = ifaceTs.match(/\bexport\s+type\s+BridgeEvent\s*=/);
+  if (!m) return new Set();
+  let i = m.index + m[0].length;
+  let depth = 0;
+  while (i < ifaceTs.length) {
+    if (ifaceTs[i] === "{") depth += 1;
+    else if (ifaceTs[i] === "}") depth -= 1;
+    else if (ifaceTs[i] === ";" && depth === 0) break;
+    i += 1;
+  }
+  const block = ifaceTs.slice(m.index + m[0].length, i);
+  return new Set([...block.matchAll(/\bkind\s*:\s*["']([a-z0-9_]+)["']/g)].map((x) => x[1]));
+}
+
+/** 校验 Rust 与前端桥接事件通道名 `"mesh://bridge-event"` 及 BridgeEvent 联合事件集合双向一致。 */
+export function checkBridgeIpcContract(root, failFn) {
+  const bridgeRsPath = path.join(root, "crates/connector/src/bridge.rs");
+  const updaterStatePath = path.join(root, "crates/updater/src/state.rs");
+  const ifacePath = path.join(root, "clients/ui/src/bridge/interface.ts");
+  const tauriPath = path.join(root, "clients/ui/src/bridge/tauri.ts");
+  for (const abs of [bridgeRsPath, updaterStatePath, ifacePath, tauriPath]) {
+    if (!fs.existsSync(abs)) {
+      failFn("bridge-ipc-sync", `缺少桥接契约文件 ${path.relative(root, abs)}`);
+      return;
+    }
+  }
+  const bridgeRs = fs.readFileSync(bridgeRsPath, "utf8");
+  const updaterRs = fs.readFileSync(updaterStatePath, "utf8");
+  const ifaceTs = fs.readFileSync(ifacePath, "utf8");
+  const tauriTs = fs.readFileSync(tauriPath, "utf8");
+
+  const rustChan = bridgeRs.match(/\bpub\s+const\s+BRIDGE_EVENT_NAME\s*:\s*&str\s*=\s*"([^"]+)"/)?.[1];
+  const tsChan = ifaceTs.match(/\bexport\s+const\s+BRIDGE_EVENT_CHANNEL\s*=\s*["']([^"']+)["']/)?.[1];
+  if (!rustChan) {
+    failFn("bridge-ipc-sync", "crates/connector/src/bridge.rs 缺少 pub const BRIDGE_EVENT_NAME");
+  }
+  if (!tsChan) {
+    failFn("bridge-ipc-sync", "clients/ui/src/bridge/interface.ts 缺少 export const BRIDGE_EVENT_CHANNEL");
+  }
+  if (rustChan && tsChan && rustChan !== tsChan) {
+    failFn(
+      "bridge-ipc-sync",
+      `桥接事件通道名漂移：Rust BRIDGE_EVENT_NAME="${rustChan}" != TS BRIDGE_EVENT_CHANNEL="${tsChan}"`,
+    );
+  }
+  if (tsChan && !/\blisten\s*(?:<[^>]*>)?\s*\(\s*BRIDGE_EVENT_CHANNEL\b/.test(tauriTs)) {
+    failFn("bridge-ipc-sync", "clients/ui/src/bridge/tauri.ts 必须通过 BRIDGE_EVENT_CHANNEL 监听桥接事件");
+  }
+
+  // 双向核对 BridgeEvent kind 集合 = BridgeEventDto ∪ UpdateBridgeEvent
+  const bridgeKinds = extractRustEnumVariants(bridgeRs, "BridgeEventDto");
+  const updaterKinds = extractRustEnumVariants(updaterRs, "UpdateBridgeEvent");
+  const tsKinds = extractTsBridgeEventKinds(ifaceTs);
+  if (bridgeKinds && updaterKinds && tsKinds.size > 0) {
+    const rustKinds = new Set([...bridgeKinds, ...updaterKinds]);
+    for (const k of rustKinds) {
+      if (!tsKinds.has(k)) {
+        failFn("bridge-ipc-sync", `clients/ui/src/bridge/interface.ts BridgeEvent 缺少 Rust 侧事件 kind "${k}"`);
+      }
+    }
+    for (const k of tsKinds) {
+      if (!rustKinds.has(k)) {
+        failFn("bridge-ipc-sync", `clients/ui/src/bridge/interface.ts BridgeEvent 包含 Rust 侧不存在的 kind "${k}"`);
+      }
+    }
+  }
+}
+
+// 5. 校验全仓版本号、MSRV、桥接通道与共享安全配置单一真源
 function checkSingleSourceConfigs() {
-  const rootCargo = fs.readFileSync(path.join(ROOT, "Cargo.toml"), "utf8");
-  const sectionMatch = (name) => {
-    const escaped = name.replaceAll(".", "\\.");
-    const m = rootCargo.match(new RegExp(`^\\[${escaped}\\][\\s\\S]*?(?=^\\[|(?![\\s\\S]))`, "m"));
-    return m?.[0] ?? "";
-  };
-  const releaseVer = sectionMatch("workspace.metadata.meshagent").match(
-    /^\s*version\s*=\s*"([^"]+)"/m,
-  )?.[1];
-  if (!releaseVer || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(releaseVer)) {
+  const rootCargoText = fs.readFileSync(path.join(ROOT, "Cargo.toml"), "utf8");
+  const rootCargo = parseToml(rootCargoText);
+  const releaseVer = rootCargo.workspace?.metadata?.meshagent?.version;
+  if (typeof releaseVer !== "string" || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(releaseVer)) {
     fail(
       "version-sync",
       `根 Cargo.toml 缺少合法的 [workspace.metadata.meshagent].version（当前: ${releaseVer ?? "缺失"}）`,
     );
   }
-  const crateVer = sectionMatch("workspace.package").match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1];
+  const crateVer = rootCargo.workspace?.package?.version;
   if (crateVer !== "0.1.0") {
     fail(
       "version-sync",
@@ -444,6 +412,8 @@ function checkSingleSourceConfigs() {
   if (!embeddedKey || embeddedKey !== desktopKey) {
     fail("config-sync", "crates/updater EMBEDDED_PUBKEY 与桌面端 tauri.conf.json 更新公钥不一致");
   }
+  checkReadmeMsrvSync(ROOT, fail);
+  checkBridgeIpcContract(ROOT, fail);
 }
 
 // 6. 校验强耦合 CSS-ABI 依赖（KaTeX HTML 生成器与 CSS 样式表）版本一致，防止类名裂脑导致静默排版崩坏

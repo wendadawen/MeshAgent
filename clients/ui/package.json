@@ -8,8 +8,8 @@
     "dev:mock": "VITE_MESH_BRIDGE=mock vite",
     "check": "tsc --noEmit",
     "test": "vitest run",
-    "fmt": "prettier --write \"src/**/*.{ts,tsx,css}\"",
-    "fmt:check": "prettier --check \"src/**/*.{ts,tsx,css}\"",
+    "fmt": "prettier --write \"{src,tests}/**/*.{ts,tsx}\" \"src/**/*.css\"",
+    "fmt:check": "prettier --check \"{src,tests}/**/*.{ts,tsx}\" \"src/**/*.css\"",
     "build": "npm run check && npm run bundle",
     "bundle": "vite build",
     "preview": "vite preview"
