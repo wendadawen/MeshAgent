@@ -1,12 +1,12 @@
 // 画布预览的生命周期：独立 Worker、受限渲染结果、用户事件与局部状态恢复。
 
 import { useEffect, useRef, useState } from "react";
+import { useDocumentTheme } from "../../../components/asyncHooks";
 import { Button } from "../../../components/controls";
 import { CanvasContent, type CanvasRenderer } from "./CanvasNodes";
 import { parseCanvasReply, type CanvasReply, type CanvasRequest } from "./types";
 import styles from "./CanvasPreview.module.css";
 
-const currentTheme = () => (document.documentElement.dataset.theme === "dark" ? "dark" : "light");
 const MAX_STATE_CHARS = 262_144;
 
 function readLocalState(key: string) {
@@ -36,6 +36,9 @@ export default function CanvasPreview(props: {
   const [attempt, setAttempt] = useState(0);
   const container = useRef<HTMLDivElement>(null);
   const sendRequest = useRef<((request: CanvasRequest) => void) | null>(null);
+  const theme = useDocumentTheme();
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
 
   useEffect(() => {
     let disposed = false;
@@ -117,7 +120,7 @@ export default function CanvasPreview(props: {
           source,
           data,
           localState: readLocalState(storageKey),
-          theme: currentTheme(),
+          theme: themeRef.current,
         };
         post(request);
       } catch (err) {
@@ -126,23 +129,17 @@ export default function CanvasPreview(props: {
     };
     timer = setTimeout(() => finishError("画布加载超时，请重试"), 20000);
     void run();
-    const observer = new MutationObserver(() => {
-      if (!instance || disposed) return;
-      const request: CanvasRequest = { type: "theme", theme: currentTheme() };
-      post(request);
-    });
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-theme"],
-    });
     return () => {
       disposed = true;
-      observer.disconnect();
       clearTimeout(timer);
       instance?.terminate();
       sendRequest.current = null;
     };
   }, [source, identity, loadData, refreshTick, attempt]);
+
+  useEffect(() => {
+    sendRequest.current?.({ type: "theme", theme });
+  }, [theme]);
 
   useEffect(() => {
     const root = container.current;

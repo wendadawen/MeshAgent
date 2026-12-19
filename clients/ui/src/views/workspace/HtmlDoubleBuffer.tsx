@@ -1,6 +1,7 @@
 // HTML 双缓冲零白屏热重载容器：维护前后两帧 sandbox iframe，支持滚动位置保留、深浅色主题同步与外链安全门控。
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useDocumentTheme } from "../../components/asyncHooks";
 import { Button } from "../../components/controls";
 import { canNativeHtmlPreview } from "../../state/connection";
 import {
@@ -8,7 +9,9 @@ import {
   createBlobHtmlPreview,
   type HtmlPreviewResource,
 } from "./usePreviewAssets";
+import layout from "../../components/layout.module.css";
 import styles from "./HtmlDoubleBuffer.module.css";
+import chrome from "./workspaceChrome.module.css";
 
 interface BufferSlot {
   key: number;
@@ -49,45 +52,12 @@ export function sanitizeExternalPreviewUrl(raw: unknown): string | null {
   }
 }
 
-function readCurrentTheme(): "light" | "dark" {
-  return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
-}
-
 function postToFrame(frame: HTMLIFrameElement | null, message: Record<string, unknown>) {
   try {
     frame?.contentWindow?.postMessage(message, "*");
   } catch {
     // 沙箱帧卸载或受限时静默忽略。
   }
-}
-
-/**
- * 仅用于非 Tauri 纯网页 UTF-8 Blob 回落模式的最小桥接脚本（遵循白名单外链策略）。
- * 桌面/移动端原生 `meshpreview://` 统一由 Rust `crates/connector/src/html_preview.rs` 注入，不重复注入。
- */
-const FALLBACK_BRIDGE_MARKER = "data-mesh-preview-bridge";
-const FALLBACK_BRIDGE_SCRIPT =
-  '<script data-mesh-preview-bridge>(function(){"use strict";var p=window.parent,r=0,lx=-1,ly=-1,E=/^https?:\\/\\//i;' +
-  'function c(v){return String(v||"").replace(/[\\u0000-\\u001f\\u007f]/g,"").trim();}' +
-  'function m(d){try{if(p&&p!==window)p.postMessage(d,"*");}catch(_){}}' +
-  'window.addEventListener("scroll",function(){if(!r)r=requestAnimationFrame(function(){r=0;var x=scrollX||0,y=scrollY||0;if(x!==lx||y!==ly){lx=x;ly=y;m({type:"mesh-preview-scroll",x:x,y:y});}});},{passive:true});' +
-  'window.addEventListener("message",function(e){if(e.source!==p||!e.data||typeof e.data!=="object")return;var d=e.data;' +
-  'if(d.type==="mesh-preview-theme"&&(d.theme==="dark"||d.theme==="light")){document.documentElement.setAttribute("data-theme",d.theme);document.documentElement.style.colorScheme=d.theme;}' +
-  'else if(d.type==="mesh-preview-restore-scroll"){var x=Number(d.x),y=Number(d.y);if(isFinite(x)&&isFinite(y)){scrollTo(x,y);requestAnimationFrame(function(){scrollTo(x,y);lx=scrollX||0;ly=scrollY||0;m({type:"mesh-preview-scroll-restored"});});}}});' +
-  'document.addEventListener("click",function(e){var t=e.target;if(t&&t.nodeType!==1)t=t.parentElement;var a=t&&t.closest?t.closest("a,area"):null;if(!a)return;var h=a.getAttribute("href");if(h===null)return;var u=c(h);if(u.charAt(0)==="#")return;e.preventDefault();e.stopPropagation();m({type:E.test(u)?"mesh-preview-external-link":"mesh-preview-blocked-link",href:u});},true);' +
-  "})();</script>";
-
-function withFallbackBridge(html: string): string {
-  if (html.includes(FALLBACK_BRIDGE_MARKER)) return html;
-  const lower = html.toLowerCase();
-  const doctypeStart = lower.indexOf("<!doctype");
-  if (doctypeStart >= 0) {
-    const doctypeEnd = lower.indexOf(">", doctypeStart);
-    if (doctypeEnd >= 0) {
-      return `${html.slice(0, doctypeEnd + 1)}${FALLBACK_BRIDGE_SCRIPT}${html.slice(doctypeEnd + 1)}`;
-    }
-  }
-  return `${FALLBACK_BRIDGE_SCRIPT}${html}`;
 }
 
 export function HtmlDoubleBuffer(props: {
@@ -111,6 +81,9 @@ export function HtmlDoubleBuffer(props: {
   const revisionRef = useRef(0);
   const scrollRef = useRef({ x: 0, y: 0 });
   const pendingSwapRef = useRef<PendingSwap | null>(null);
+  const theme = useDocumentTheme();
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
 
   const writeSlots = useCallback((next: [BufferSlot | null, BufferSlot | null]) => {
     slotsRef.current = next;
@@ -118,72 +91,54 @@ export function HtmlDoubleBuffer(props: {
   }, []);
 
   const cancelPendingTimers = useCallback(() => {
-    const pending = pendingSwapRef.current;
-    if (!pending) return;
-    if (pending.scrollTimer !== null) clearTimeout(pending.scrollTimer);
-    if (pending.swapTimer !== null) clearTimeout(pending.swapTimer);
-    if (pending.raf1 !== null) cancelAnimationFrame(pending.raf1);
-    if (pending.raf2 !== null) cancelAnimationFrame(pending.raf2);
-    pending.scrollTimer = null;
-    pending.swapTimer = null;
-    pending.raf1 = null;
-    pending.raf2 = null;
+    const p = pendingSwapRef.current;
+    if (!p) return;
+    if (p.scrollTimer !== null) clearTimeout(p.scrollTimer);
+    if (p.swapTimer !== null) clearTimeout(p.swapTimer);
+    if (p.raf1 !== null) cancelAnimationFrame(p.raf1);
+    if (p.raf2 !== null) cancelAnimationFrame(p.raf2);
+    p.scrollTimer = p.swapTimer = p.raf1 = p.raf2 = null;
   }, []);
 
-  const abortStandby = useCallback(
-    (slotIdx: 0 | 1, key: number, notice?: string) => {
-      const pending = pendingSwapRef.current;
-      if (!pending || pending.swapped || pending.slotIdx !== slotIdx || pending.key !== key) {
-        return;
-      }
+  const matchPending = (slotIdx: 0 | 1, key: number): PendingSwap | null => {
+    const p = pendingSwapRef.current;
+    return p && !p.swapped && p.slotIdx === slotIdx && p.key === key ? p : null;
+  };
+
+  const finalizeSwap = useCallback(
+    (slotIdx: 0 | 1, key: number, commit: boolean, notice?: string) => {
+      const pending = matchPending(slotIdx, key);
+      if (!pending) return;
       pending.swapped = true;
       cancelPendingTimers();
       pendingSwapRef.current = null;
-      if (notice) setStaleNotice(notice);
-      const curSlots = slotsRef.current;
-      const stale = curSlots[slotIdx];
-      if (!stale || stale.key !== key) return;
-      const next: [BufferSlot | null, BufferSlot | null] = [...curSlots];
-      next[slotIdx] = null;
-      writeSlots(next);
-      stale.resource.release();
-    },
-    [cancelPendingTimers, writeSlots],
-  );
-
-  const commitSwap = useCallback(
-    (slotIdx: 0 | 1, key: number) => {
-      const pending = pendingSwapRef.current;
-      if (!pending || pending.swapped || pending.slotIdx !== slotIdx || pending.key !== key) {
-        return;
-      }
-      pending.swapped = true;
-      cancelPendingTimers();
-      pendingSwapRef.current = null;
-      setStaleNotice(null);
+      setStaleNotice(commit ? null : (notice ?? null));
 
       const curSlots = slotsRef.current;
-      const oldIdx: 0 | 1 = slotIdx === 0 ? 1 : 0;
-      const oldSlot = curSlots[oldIdx];
-      const nextSlot = curSlots[slotIdx];
-      if (!nextSlot || nextSlot.key !== key) return;
-
+      const target = curSlots[slotIdx];
+      if (!target || target.key !== key) return;
       const updated: [BufferSlot | null, BufferSlot | null] = [...curSlots];
-      updated[oldIdx] = null;
-      activeIdxRef.current = slotIdx;
-      setActiveIdx(slotIdx);
-      writeSlots(updated);
-      oldSlot?.resource.release();
+      if (commit) {
+        const oldIdx: 0 | 1 = slotIdx === 0 ? 1 : 0;
+        const oldSlot = curSlots[oldIdx];
+        updated[oldIdx] = null;
+        activeIdxRef.current = slotIdx;
+        setActiveIdx(slotIdx);
+        writeSlots(updated);
+        oldSlot?.resource.release();
+      } else {
+        updated[slotIdx] = null;
+        writeSlots(updated);
+        target.resource.release();
+      }
     },
     [cancelPendingTimers, writeSlots],
   );
 
   const scheduleTwoRafSwap = useCallback(
     (slotIdx: 0 | 1, key: number) => {
-      const pending = pendingSwapRef.current;
-      if (!pending || pending.swapped || pending.slotIdx !== slotIdx || pending.key !== key) {
-        return;
-      }
+      const pending = matchPending(slotIdx, key);
+      if (!pending) return;
       if (pending.scrollTimer !== null) {
         clearTimeout(pending.scrollTimer);
         pending.scrollTimer = null;
@@ -193,11 +148,11 @@ export function HtmlDoubleBuffer(props: {
         pending.raf1 = null;
         pending.raf2 = requestAnimationFrame(() => {
           pending.raf2 = null;
-          commitSwap(slotIdx, key);
+          finalizeSwap(slotIdx, key, true);
         });
       });
     },
-    [commitSwap],
+    [finalizeSwap],
   );
 
   // 加载新版 HTML 到空闲帧，旧帧保持可见直到新帧加载、恢复滚动并绘制两帧后原子切屏。
@@ -245,13 +200,14 @@ export function HtmlDoubleBuffer(props: {
         scrollTimer: null,
         // 仅在帧已就绪（loaded）时强制切屏；未就绪则保留旧帧防白屏，并提示用户可重试最新内容。
         swapTimer: setTimeout(() => {
-          const cur = pendingSwapRef.current;
-          if (!cur || cur.slotIdx !== standbyIdx || cur.key !== key) return;
-          if (cur.loaded) {
-            commitSwap(standbyIdx, key);
-          } else {
-            abortStandby(standbyIdx, key, "新内容渲染超时，当前仍显示上一版预览");
-          }
+          const cur = matchPending(standbyIdx, key);
+          if (!cur) return;
+          finalizeSwap(
+            standbyIdx,
+            key,
+            cur.loaded,
+            cur.loaded ? undefined : "新内容渲染超时，当前仍显示上一版预览",
+          );
         }, SWAP_TIMEOUT_MS),
         raf1: null,
         raf2: null,
@@ -263,7 +219,7 @@ export function HtmlDoubleBuffer(props: {
     };
 
     if (!canNativeHtmlPreview()) {
-      const resource = createBlobHtmlPreview(withFallbackBridge(html));
+      const resource = createBlobHtmlPreview(html);
       if (resource) mountResource(resource);
       else handleAcquireFailure();
       return () => {
@@ -286,7 +242,7 @@ export function HtmlDoubleBuffer(props: {
     return () => {
       disposed = true;
     };
-  }, [html, reloadNonce, cancelPendingTimers, commitSwap, abortStandby, writeSlots]);
+  }, [html, reloadNonce, cancelPendingTimers, finalizeSwap, writeSlots]);
 
   // 组件卸载时取消定时器并立即释放全部前后台预览句柄。
   useEffect(() => {
@@ -300,20 +256,11 @@ export function HtmlDoubleBuffer(props: {
     };
   }, [cancelPendingTimers]);
 
-  // 监听主应用深浅色主题切换并同步给当前挂载的所有 iframe。
+  // 同步主应用深浅色主题给当前挂载的所有 iframe。
   useEffect(() => {
-    const syncTheme = () => {
-      const theme = readCurrentTheme();
-      postToFrame(frameRefs.current[0], { type: "mesh-preview-theme", theme });
-      postToFrame(frameRefs.current[1], { type: "mesh-preview-theme", theme });
-    };
-    const observer = new MutationObserver(syncTheme);
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-theme"],
-    });
-    return () => observer.disconnect();
-  }, []);
+    postToFrame(frameRefs.current[0], { type: "mesh-preview-theme", theme });
+    postToFrame(frameRefs.current[1], { type: "mesh-preview-theme", theme });
+  }, [theme]);
 
   // 监听 iframe 上报的滚动位置、回执、外链确认与危险协议拦截。
   useEffect(() => {
@@ -363,10 +310,10 @@ export function HtmlDoubleBuffer(props: {
 
   const handleFrameLoad = (slotIdx: 0 | 1, key: number) => {
     const frame = frameRefs.current[slotIdx];
-    postToFrame(frame, { type: "mesh-preview-theme", theme: readCurrentTheme() });
+    postToFrame(frame, { type: "mesh-preview-theme", theme: themeRef.current });
 
-    const pending = pendingSwapRef.current;
-    if (!pending || pending.slotIdx !== slotIdx || pending.key !== key) return;
+    const pending = matchPending(slotIdx, key);
+    if (!pending) return;
     pending.loaded = true;
 
     const { x, y } = scrollRef.current;
@@ -381,9 +328,8 @@ export function HtmlDoubleBuffer(props: {
   };
 
   const handleFrameError = (slotIdx: 0 | 1, key: number) => {
-    const pending = pendingSwapRef.current;
-    if (pending && pending.slotIdx === slotIdx && pending.key === key) {
-      abortStandby(slotIdx, key, "新内容加载失败，当前仍显示上一版预览");
+    if (matchPending(slotIdx, key)) {
+      finalizeSwap(slotIdx, key, false, "新内容加载失败，当前仍显示上一版预览");
       return;
     }
     if (activeIdxRef.current === slotIdx) {
@@ -394,14 +340,14 @@ export function HtmlDoubleBuffer(props: {
   const hasAnySlot = Boolean(slots[0] || slots[1]);
 
   return (
-    <div className={styles.root}>
+    <div className={`${chrome.paneFlex} ${styles.root}`}>
       <div className={styles.stage}>
         {loadError && !hasAnySlot ? (
-          <div className={styles.empty} role="alert">
+          <div className={chrome.paneEmpty} role="alert">
             {loadError}
           </div>
         ) : !hasAnySlot ? (
-          <div className={styles.empty}>正在加载 HTML…</div>
+          <div className={chrome.paneEmpty}>正在加载 HTML…</div>
         ) : null}
         {([0, 1] as const).map((idx) => {
           const slot = slots[idx];
@@ -431,7 +377,7 @@ export function HtmlDoubleBuffer(props: {
 
       {staleNotice ? (
         <div className={`${styles.banner} ${styles.bannerWarn}`} role="status">
-          <span className={styles.bannerText}>{staleNotice}</span>
+          <span className={`${layout.truncateFlex} ${styles.bannerText}`}>{staleNotice}</span>
           <div className={styles.bannerActions}>
             <Button size="xs" variant="primary" onClick={() => setReloadNonce((n) => n + 1)}>
               重试
@@ -450,7 +396,7 @@ export function HtmlDoubleBuffer(props: {
           }
           role="status"
         >
-          <span className={styles.bannerText} title={linkPrompt.url}>
+          <span className={`${layout.truncateFlex} ${styles.bannerText}`} title={linkPrompt.url}>
             {linkPrompt.kind === "blocked"
               ? `已阻止不安全链接：${linkPrompt.url}`
               : `外部链接：${linkPrompt.url}`}

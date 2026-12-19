@@ -149,3 +149,15 @@ export function highlightLine(line: string, lang: string | null): ReactNode {
     return line || " ";
   }
 }
+
+/** 返回包含关键词（不区分大小写）的 1-based 行号列表。 */
+export function findMatchingLineNumbers(lines: readonly string[], query: string): number[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [];
+  const raw = query.toLowerCase();
+  const hits: number[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if ((lines[i] ?? "").toLowerCase().includes(raw)) hits.push(i + 1);
+  }
+  return hits;
+}

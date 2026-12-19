@@ -3,6 +3,7 @@
 import type { KeyboardEvent, ReactNode, RefObject } from "react";
 import { Icon } from "../../components/Icon";
 import { isComposing } from "../../components/keys";
+import layout from "../../components/layout.module.css";
 import styles from "./FilterInput.module.css";
 
 interface FilteredLogResult {
@@ -76,7 +77,7 @@ export function FilterInput(props: {
       ) : props.value ? (
         <button
           type="button"
-          className={styles.clear}
+          className={layout.clearIconBtn}
           aria-label={props.clearLabel ?? "清空"}
           onClick={() => {
             props.onChange("");

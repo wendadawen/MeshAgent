@@ -45,15 +45,6 @@
   color: var(--color-text-3);
 }
 
-.triggerText,
-.optLabel {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .pop {
   width: min(320px, calc(100vw - 16px));
   padding: 0;
@@ -88,16 +79,6 @@
   font-size: var(--fs-2xs);
   color: var(--color-text-3);
   font-variant-numeric: tabular-nums;
-}
-
-.clearBtn {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 18px;
-  height: 18px;
-  border-radius: var(--radius-sm);
-  color: var(--color-text-3);
 }
 
 .list {
@@ -166,10 +147,6 @@
   .trigger:hover:not(:disabled) {
     background: var(--color-hover);
   }
-  .clearBtn:hover {
-    background: var(--color-hover);
-    color: var(--color-text);
-  }
 }
 
 @media (pointer: coarse) {
@@ -181,10 +158,5 @@
   .searchRow input {
     min-height: var(--touch-target);
     font-size: var(--fs-input-touch);
-  }
-
-  .clearBtn {
-    min-width: var(--touch-target);
-    min-height: var(--touch-target);
   }
 }

@@ -4,6 +4,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./Icon";
 import { useCompositionGuard } from "./keys";
 import { MenuTitle, Popover, registerEscapeHandler, suppressNextClick } from "./overlays";
+import layout from "./layout.module.css";
 import styles from "./SearchableSelect.module.css";
 
 interface SelectOption {
@@ -170,7 +171,7 @@ export function SearchableSelect(props: {
         onClick={toggleOpen}
       >
         {icon ? <Icon name={icon} size={13} className={styles.leadIcon} /> : null}
-        <span className={styles.triggerText}>{selectedOption?.label ?? placeholder}</span>
+        <span className={layout.truncateFlex}>{selectedOption?.label ?? placeholder}</span>
         <Icon name="chevD" size={13} className={styles.chev} />
       </button>
 
@@ -201,7 +202,7 @@ export function SearchableSelect(props: {
                   <span className={styles.count}>{flatOptions.length}</span>
                   <button
                     type="button"
-                    className={styles.clearBtn}
+                    className={layout.clearIconBtn}
                     aria-label="清空搜索"
                     onClick={() => {
                       setQuery("");
@@ -243,7 +244,7 @@ export function SearchableSelect(props: {
                           onMouseEnter={() => setActiveIdx(idx)}
                           onClick={() => commit(o.value)}
                         >
-                          <span className={styles.optLabel}>{o.label}</span>
+                          <span className={layout.truncateFlex}>{o.label}</span>
                           {o.meta ? <span className={styles.optMeta}>{o.meta}</span> : null}
                           <span className={styles.optCheck}>
                             {selected ? <Icon name="check" size={13} /> : null}

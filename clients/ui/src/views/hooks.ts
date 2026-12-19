@@ -4,18 +4,44 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
+import { useSlotGuard, type SlotGuard } from "../components/asyncHooks";
 import { registerEscapeHandler, suppressNextClick } from "../components/overlays";
 import { registerBackHandler } from "../state/back";
+import { currentHubEpoch, isHubEpoch } from "../state/connection";
 import { NARROW_MEDIA_QUERY } from "../state/format";
+import { useMesh } from "../state/store";
 
 export const clamp = (value: number, min: number, max: number) =>
   Math.max(min, Math.min(max, value));
+
+/** 绑定当前 Hub 代际（及可选 hubId）的分槽位防竞态守卫，切 Hub 后在途回包自动失效。 */
+export function useHubSlotGuard<K extends string = string>(hubId?: string | null): SlotGuard<K> {
+  const base = useSlotGuard<K>();
+  const hubRef = useRef(hubId);
+  hubRef.current = hubId;
+  return useMemo(
+    () => ({
+      ...base,
+      begin: (slot: K) => {
+        const isCurrent = base.begin(slot);
+        const epoch = currentHubEpoch();
+        const pinnedHub = hubRef.current;
+        return () =>
+          isCurrent() &&
+          isHubEpoch(epoch) &&
+          (pinnedHub === undefined || useMesh.getState().hubId === pinnedHub);
+      },
+    }),
+    [base],
+  );
+}
 
 interface SharedClock {
   now: number;

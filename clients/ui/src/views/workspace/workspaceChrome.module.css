@@ -1,0 +1,112 @@
+/* 工作区各标签页与预览器共用的面板骨架、工具栏、列表、空态、等宽截断与右键菜单原语。 */
+
+.root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  outline: none;
+}
+
+.root[hidden] {
+  display: none;
+}
+
+.root [data-git="M"] {
+  --git-fg: var(--color-warn);
+  --git-bg: var(--color-warn-soft);
+}
+
+.root [data-git="U"],
+.root [data-git="A"] {
+  --git-fg: var(--color-ok);
+  --git-bg: var(--color-ok-soft);
+}
+
+.root [data-git="R"] {
+  --git-fg: var(--color-accent);
+  --git-bg: var(--color-accent-soft);
+}
+
+.root [data-git="D"],
+.root [data-git="C"] {
+  --git-fg: var(--color-err);
+  --git-bg: var(--color-err-soft);
+}
+
+.paneFlex {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.paneHeader {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.paneList {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.paneEmpty {
+  padding: 20px 12px;
+  text-align: center;
+  font-size: var(--fs-sm);
+  color: var(--color-text-4);
+  overflow-wrap: anywhere;
+}
+
+.monoTrunc {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--color-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.actionsEnd {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.miniChip {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-sub);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.contextMenu {
+  position: fixed;
+  left: var(--ctx-x, 12px);
+  top: var(--ctx-y, 12px);
+  z-index: var(--z-popover);
+  min-width: 176px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  border: 1px solid var(--color-line-strong);
+  box-shadow: var(--shadow-pop);
+}
+
+@media (max-width: 959px), (pointer: coarse) {
+  .actionsEnd button {
+    min-height: var(--touch-target);
+  }
+}

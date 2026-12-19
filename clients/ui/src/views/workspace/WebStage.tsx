@@ -10,6 +10,7 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { observeElementResize } from "../../components/asyncHooks";
 import { isComposing } from "../../components/keys";
 import { reportError } from "../../state/errors";
 import { copyAsyncText } from "../../state/ui";
@@ -37,6 +38,7 @@ import {
   type StageZoomState,
 } from "./webViewport";
 import styles from "./WebTab.module.css";
+import chrome from "./workspaceChrome.module.css";
 
 interface WebStageProps {
   stageRef: RefObject<HTMLDivElement | null>;
@@ -146,7 +148,7 @@ export function WebStage(props: WebStageProps) {
     [onFirstPaint],
   );
 
-  const resetZoom = useCallback(() => {
+  const resetZoomRefs = useCallback(() => {
     zoomRef.current = IDENTITY_ZOOM;
     appliedFrameVarsRef.current = { w: 0, h: 0 };
     canvasSizeRef.current = null;
@@ -154,9 +156,13 @@ export function WebStage(props: WebStageProps) {
       window.cancelAnimationFrame(resizeRafRef.current);
       resizeRafRef.current = null;
     }
+  }, []);
+
+  const resetZoom = useCallback(() => {
+    resetZoomRefs();
     setZoomPercent(100);
     drawFrame();
-  }, [drawFrame]);
+  }, [resetZoomRefs, drawFrame]);
 
   const sendInput = useCallback(
     (
@@ -174,10 +180,8 @@ export function WebStage(props: WebStageProps) {
 
   const inputQueue = useMemo(() => createContinuousInputQueue(sendInput), [sendInput]);
 
-  const resetInteractionState = useCallback(() => {
+  const clearMediaAndDrag = useCallback(() => {
     scopeSeqRef.current += 1;
-    paintedRef.current = false;
-    setPhase("empty");
     decodingRef.current = false;
     pendingFrameRef.current = null;
     disposeStageImage(latestImgRef.current);
@@ -189,16 +193,16 @@ export function WebStage(props: WebStageProps) {
     }
     activeDragRef.current = null;
     inputQueue.clear();
+  }, [inputQueue]);
+
+  const resetInteractionState = useCallback(() => {
+    clearMediaAndDrag();
+    paintedRef.current = false;
+    setPhase("empty");
     lastClickRef.current = null;
     lastMoveAtRef.current = 0;
     lastTapAtRef.current = 0;
-    zoomRef.current = IDENTITY_ZOOM;
-    appliedFrameVarsRef.current = { w: 0, h: 0 };
-    canvasSizeRef.current = null;
-    if (resizeRafRef.current !== null) {
-      window.cancelAnimationFrame(resizeRafRef.current);
-      resizeRafRef.current = null;
-    }
+    resetZoomRefs();
     setZoomPercent(100);
     imeComposingRef.current = false;
     lastImePosRef.current = null;
@@ -208,26 +212,13 @@ export function WebStage(props: WebStageProps) {
       if (document.activeElement === ime) ime.blur();
     }
     clearStageCanvas(canvasRef.current);
-  }, [inputQueue]);
+  }, [clearMediaAndDrag, resetZoomRefs]);
 
   // 切换会话、Hub、目标页面或断线时立即清理旧画面、拖拽、缩放与输入法状态。
   useLayoutEffect(() => {
     resetInteractionState();
-    return () => {
-      scopeSeqRef.current += 1;
-      decodingRef.current = false;
-      pendingFrameRef.current = null;
-      disposeStageImage(latestImgRef.current);
-      latestImgRef.current = null;
-      cursorPulseRef.current = null;
-      if (cursorRafRef.current !== null) {
-        window.cancelAnimationFrame(cursorRafRef.current);
-        cursorRafRef.current = null;
-      }
-      activeDragRef.current = null;
-      inputQueue.clear();
-    };
-  }, [scopeKey, resetInteractionState, inputQueue]);
+    return clearMediaAndDrag;
+  }, [scopeKey, resetInteractionState, clearMediaAndDrag]);
 
   // 单槽背压离屏解码（createImageBitmap 优先 + 及时 close 释放位图内存；不支持时平滑回落 Image）。
   const pumpDecode = useCallback(() => {
@@ -301,23 +292,18 @@ export function WebStage(props: WebStageProps) {
     const canvas = canvasRef.current;
     if (!canvas) return;
     drawFrame();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver((entries) => {
+    const off = observeElementResize(canvas, (entries) => {
       const box = entries[0]?.contentRect;
-      if (box && box.width > 0 && box.height > 0) {
-        canvasSizeRef.current = { width: box.width, height: box.height };
-      } else {
-        canvasSizeRef.current = null;
-      }
+      canvasSizeRef.current =
+        box && box.width > 0 && box.height > 0 ? { width: box.width, height: box.height } : null;
       if (resizeRafRef.current !== null) return;
       resizeRafRef.current = window.requestAnimationFrame(() => {
         resizeRafRef.current = null;
         drawFrame(true);
       });
     });
-    ro.observe(canvas);
     return () => {
-      ro.disconnect();
+      off();
       if (resizeRafRef.current !== null) {
         window.cancelAnimationFrame(resizeRafRef.current);
         resizeRafRef.current = null;
@@ -561,7 +547,7 @@ export function WebStage(props: WebStageProps) {
             onContextMenu={(e) => e.preventDefault()}
           />
         ) : (
-          <div className={styles.empty}>{emptyText ?? "等待画面…"}</div>
+          <div className={chrome.paneEmpty}>{emptyText ?? "等待画面…"}</div>
         )}
       </div>
       {zoomPercent > 100 ? (

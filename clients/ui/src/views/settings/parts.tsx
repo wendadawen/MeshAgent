@@ -81,9 +81,10 @@ export function ModelCheckRow(props: {
   checked: boolean;
   disabled?: boolean;
   extra?: ReactNode;
+  trailing?: ReactNode;
   onToggle: () => void;
 }) {
-  return (
+  const button = (
     <button
       type="button"
       role="checkbox"
@@ -98,5 +99,12 @@ export function ModelCheckRow(props: {
       <span className={styles.checkName}>{props.label}</span>
       {props.extra}
     </button>
+  );
+  if (!props.trailing) return button;
+  return (
+    <div className={styles.checkRowWrap}>
+      {button}
+      {props.trailing}
+    </div>
   );
 }

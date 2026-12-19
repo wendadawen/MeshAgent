@@ -9,6 +9,7 @@ import { baseName, homePath } from "../../state/format";
 import { listDirs, type DirListing } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
 import { FilterInput } from "../workspace/FilterInput";
+import layout from "../../components/layout.module.css";
 import styles from "./Dialogs.module.css";
 
 export function DirPicker(props: {
@@ -228,9 +229,9 @@ export function DirPicker(props: {
         />
         <div className={styles.fsList}>
           {!connected && !listing ? (
-            <div className={styles.fsEmpty}>正在连接 Hub，连接后自动加载目录…</div>
+            <div className={layout.menuEmpty}>正在连接 Hub，连接后自动加载目录…</div>
           ) : loading && !listing ? (
-            <div className={styles.fsEmpty}>正在读取目录…</div>
+            <div className={layout.menuEmpty}>正在读取目录…</div>
           ) : error ? (
             <div className={styles.fsError} role="alert">
               <span>{listing ? `${error}（当前仍显示上一目录）` : error}</span>
@@ -246,9 +247,9 @@ export function DirPicker(props: {
             </div>
           ) : null}
           {!loading && listing && listing.entries.length === 0 ? (
-            <div className={styles.fsEmpty}>无子目录</div>
+            <div className={layout.menuEmpty}>无子目录</div>
           ) : !loading && listing && visibleEntries.length === 0 ? (
-            <div className={styles.fsEmpty}>没有匹配的子目录</div>
+            <div className={layout.menuEmpty}>没有匹配的子目录</div>
           ) : null}
           {visibleEntries.map((e) => (
             <button

@@ -21,7 +21,7 @@ import * as hub from "../src/state/hubActions";
 import { DirPicker } from "../src/views/dialogs/DirPicker";
 import { HubServicePage } from "../src/views/settings/HubPages";
 import { FilesTab } from "../src/views/workspace/FilesTab";
-import { findMatchingLineNumbers } from "../src/views/workspace/FileSearchBar";
+import { findMatchingLineNumbers } from "../src/views/workspace/filePreviewHelpers";
 import { GitTab } from "../src/views/workspace/GitTab";
 import { TasksTab } from "../src/views/workspace/TasksTab";
 

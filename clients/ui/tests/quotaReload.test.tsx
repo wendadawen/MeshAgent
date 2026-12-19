@@ -8,7 +8,7 @@ import type { ProviderQuota } from "../src/protocol";
 import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { isBurnPaceFast, QuotaPopover, resolveSessionQuota } from "../src/views/chat/QuotaPopover";
-import { UsagePage } from "../src/views/settings/UsagePage";
+import { UsagePage } from "../src/views/settings/SettingsView";
 
 const connected = {
   state: "connected" as const,

@@ -1,6 +1,7 @@
 // 工作区「网页」视图：地址栏导航、实时画布接管与会话/Hub/断线严格隔离。
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { observeElementResize } from "../../components/asyncHooks";
 import { Button } from "../../components/controls";
 import { capabilities, isOnThisMachine } from "../../state/connection";
 import { errorLine, reportError, toError } from "../../state/errors";
@@ -33,7 +34,6 @@ import {
   isBlankBrowserUrl,
   matchesWebTabEvent,
   normalizeWebUrl,
-  observeElementResize,
   scheduleScopedTimer,
   viewportKey,
   type StageFrameSink,
@@ -41,6 +41,7 @@ import {
   type WebScopeGuard,
 } from "./webViewport";
 import styles from "./WebTab.module.css";
+import chrome from "./workspaceChrome.module.css";
 
 function isHubOnline(hubId: string | null): boolean {
   if (!hubId) return false;
@@ -424,7 +425,7 @@ export function WebTab(props: {
   useEffect(() => {
     if (!hubId || !connected || nativeMode || !target?.id) return;
     void syncViewport();
-    return observeElementResize(stageRef.current, () => void syncViewport());
+    return observeElementResize(stageRef.current, () => void syncViewport(), 220);
   }, [hubId, connected, nativeMode, target?.id, syncViewport]);
 
   const goToUrl = async () => {
@@ -490,7 +491,7 @@ export function WebTab(props: {
   const stageScopeKey = `${hubId ?? ""}:${session.id}:${target?.id ?? ""}:${connected ? "1" : "0"}`;
 
   return (
-    <div className={styles.root}>
+    <div className={chrome.root}>
       <WebNavBar
         connected={connected}
         hasTarget={Boolean(target)}

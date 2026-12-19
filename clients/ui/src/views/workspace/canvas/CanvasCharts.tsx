@@ -1,6 +1,7 @@
 // 声明式画布图表：仅使用已校验的有限数值和 SVG 图形，不执行画布提供的代码。
 
 import { useEffect, useState } from "react";
+import { observeElementResize } from "../../../components/asyncHooks";
 import { array, recordOf, text } from "./types";
 import styles from "./CanvasPreview.module.css";
 
@@ -83,10 +84,7 @@ export function CanvasChart({
     if (!containerEl) return;
     const measure = () => setMeasuredWidth(Math.max(360, Math.floor(containerEl.clientWidth)));
     measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(containerEl);
-    return () => observer.disconnect();
+    return observeElementResize(containerEl, measure);
   }, [containerEl]);
   const readingKey = chartReadingKey(type, props);
   useEffect(() => {
@@ -417,31 +415,24 @@ export function CanvasChart({
           const value = finite(line.value);
           if (value < min || value > max) return null;
           const color = chartColor(0, line.tone ?? "neutral");
-          return horizontal ? (
+          const px = horizontal ? x(value) : left;
+          const py = horizontal ? top : y(value);
+          return (
             <g key={index}>
               <line
-                x1={x(value)}
-                y1={top}
-                x2={x(value)}
-                y2={top + plotH}
+                x1={px}
+                y1={py}
+                x2={horizontal ? px : left + plotW}
+                y2={horizontal ? top + plotH : py}
                 stroke={color}
                 strokeDasharray="5 4"
               />
-              <text x={x(value)} y={top + 12} textAnchor="middle" className={styles.chartLabel}>
-                {text(line.label)}
-              </text>
-            </g>
-          ) : (
-            <g key={index}>
-              <line
-                x1={left}
-                y1={y(value)}
-                x2={left + plotW}
-                y2={y(value)}
-                stroke={color}
-                strokeDasharray="5 4"
-              />
-              <text x={left + 5} y={y(value) - 5} className={styles.chartLabel}>
+              <text
+                x={horizontal ? px : left + 5}
+                y={horizontal ? top + 12 : py - 5}
+                textAnchor={horizontal ? "middle" : undefined}
+                className={styles.chartLabel}
+              >
                 {text(line.label)}
               </text>
             </g>

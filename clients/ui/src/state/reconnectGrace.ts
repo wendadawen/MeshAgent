@@ -82,15 +82,11 @@ export function transitionReconnectGrace(
   return { prevGrace, nextGrace: null };
 }
 
-/** 若处于静默重连宽限期，短时等待连接恢复后再发出写操作，避免闪断瞬间误报红错。 */
-export function waitForReconnectIfQuiet(
+function waitForMeshState(
   epoch: number,
-  timeoutMs = RECONNECT_SEND_WAIT_MS,
+  decide: (s: ReturnType<typeof useMesh.getState>) => boolean | null,
+  timeoutMs: number,
 ): Promise<boolean> {
-  const state = useMesh.getState();
-  if (!isHubEpoch(epoch)) return Promise.resolve(false);
-  if (state.connection.state === "connected") return Promise.resolve(true);
-  if (!isQuietReconnecting(state)) return Promise.resolve(false);
   return new Promise((resolve) => {
     let settled = false;
     const finish = (ok: boolean) => {
@@ -105,11 +101,32 @@ export function waitForReconnectIfQuiet(
     waiters.add(abort);
     const unsub = useMesh.subscribe((s) => {
       if (!isHubEpoch(epoch)) return finish(false);
-      if (s.connection.state === "connected") return finish(true);
-      if (s.connection.state !== "reconnecting") return finish(false);
+      const outcome = decide(s);
+      if (outcome !== null) finish(outcome);
     });
     const timer = window.setTimeout(() => finish(false), timeoutMs);
   });
+}
+
+/** 若处于静默重连宽限期，短时等待连接恢复后再发出写操作，避免闪断瞬间误报红错。 */
+export function waitForReconnectIfQuiet(
+  epoch: number,
+  timeoutMs = RECONNECT_SEND_WAIT_MS,
+): Promise<boolean> {
+  const state = useMesh.getState();
+  if (!isHubEpoch(epoch)) return Promise.resolve(false);
+  if (state.connection.state === "connected") return Promise.resolve(true);
+  if (!isQuietReconnecting(state)) return Promise.resolve(false);
+  return waitForMeshState(
+    epoch,
+    (s) =>
+      s.connection.state === "connected"
+        ? true
+        : s.connection.state !== "reconnecting"
+          ? false
+          : null,
+    timeoutMs,
+  );
 }
 
 /**
@@ -124,25 +141,16 @@ export async function awaitQuietReconnectAfterDisconnect(
   const cur = useMesh.getState();
   if (isQuietReconnecting(cur)) return waitForReconnectIfQuiet(epoch);
   if (cur.connection.state !== "connected") return false;
-  const enteredQuiet = await new Promise<boolean>((resolve) => {
-    let settled = false;
-    const finish = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timer);
-      waiters.delete(abort);
-      unsub();
-      resolve(ok);
-    };
-    const abort = () => finish(false);
-    waiters.add(abort);
-    const unsub = useMesh.subscribe((s) => {
-      if (!isHubEpoch(epoch)) return finish(false);
-      if (s.connection.state === "reconnecting") return finish(s.reconnectGrace !== null);
-      if (s.connection.state !== "connected") return finish(false);
-    });
-    const timer = window.setTimeout(() => finish(false), settleMs);
-  });
+  const enteredQuiet = await waitForMeshState(
+    epoch,
+    (s) =>
+      s.connection.state === "reconnecting"
+        ? s.reconnectGrace !== null
+        : s.connection.state !== "connected"
+          ? false
+          : null,
+    settleMs,
+  );
   if (!enteredQuiet || !isHubEpoch(epoch)) return false;
   return waitForReconnectIfQuiet(epoch);
 }

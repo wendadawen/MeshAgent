@@ -149,10 +149,64 @@
   .head:hover {
     background: var(--color-hover);
   }
+
+  .toggle:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+}
+
+.bubbleWrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  max-width: 80%;
+}
+
+.bubbleWrap .bubbleFull {
+  max-width: 100%;
+}
+
+.collapsed {
+  position: relative;
+  max-height: 180px;
+  overflow: hidden;
+}
+
+.collapsed::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 44px;
+  background: linear-gradient(to bottom, transparent, var(--color-bubble));
+  pointer-events: none;
+}
+
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin-top: var(--space-1);
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
 }
 
 @media (max-width: 959px) {
   .tag {
     display: none;
+  }
+
+  .bubbleWrap {
+    max-width: 88%;
+  }
+
+  .toggle {
+    min-height: 28px;
+    padding: 0 var(--space-3);
   }
 }

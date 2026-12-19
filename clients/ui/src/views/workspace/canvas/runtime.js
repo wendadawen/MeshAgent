@@ -72,7 +72,6 @@
     ...tokens,
     tokens,
     kind: themeKind,
-    brand: "cursor",
     radius: { none: 0, xs: 2, sm: 4, md: 6, lg: 8, xl: 12, full: 9999 },
     palette: {
       foreground: tokens.text.primary,

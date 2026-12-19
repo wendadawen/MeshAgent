@@ -1,6 +1,14 @@
 // 通用异步交互生命周期 Hook：挂载态守卫、单槽防重入提交锁与按键防重入提交锁。
 
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type RefObject,
+} from "react";
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   return (
@@ -144,4 +152,108 @@ export function useCopyFeedback(onCopy?: (text: string) => Promise<boolean>) {
   );
 
   return { copied, copy };
+}
+
+export interface SlotGuard<K extends string = string> {
+  /** 开启槽位新一轮请求并返回实时判活函数；卸载或同槽位再次 begin/invalidate 后立即失效。 */
+  begin: (slot: K) => () => boolean;
+  /** 仅使指定槽位在途请求失效。 */
+  invalidate: (slot: K) => void;
+  /** 使全部槽位在途请求失效。 */
+  invalidateAll: () => void;
+  /** 当前组件是否仍处于已挂载态。 */
+  isMounted: () => boolean;
+}
+
+/** 分槽位异步防竞态守卫：替代组件内手工维护 seqRef / mountedRef。 */
+export function useSlotGuard<K extends string = string>(): SlotGuard<K> {
+  const mountedRef = useMountedRef();
+  const seqsRef = useRef<Map<K, number>>(new Map());
+
+  useEffect(() => {
+    const seqs = seqsRef.current;
+    return () => {
+      seqs.clear();
+    };
+  }, []);
+
+  return useMemo(
+    () => ({
+      begin: (slot: K) => {
+        const next = (seqsRef.current.get(slot) ?? 0) + 1;
+        seqsRef.current.set(slot, next);
+        return () => mountedRef.current && seqsRef.current.get(slot) === next;
+      },
+      invalidate: (slot: K) => {
+        seqsRef.current.set(slot, (seqsRef.current.get(slot) ?? 0) + 1);
+      },
+      invalidateAll: () => {
+        seqsRef.current.clear();
+      },
+      isMounted: () => mountedRef.current,
+    }),
+    [mountedRef],
+  );
+}
+
+/** 统一封装 ResizeObserver（兼容无 ResizeObserver 的测试环境，可选防抖），返回取消监听函数。 */
+export function observeElementResize(
+  el: Element | null,
+  onResize: (entries: ResizeObserverEntry[]) => void,
+  debounceMs = 0,
+): () => void {
+  if (!el || typeof ResizeObserver === "undefined") return () => undefined;
+  let timer = 0;
+  const observer = new ResizeObserver((entries) => {
+    if (debounceMs > 0) {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => onResize(entries), debounceMs);
+    } else {
+      onResize(entries);
+    }
+  });
+  observer.observe(el);
+  return () => {
+    if (timer) window.clearTimeout(timer);
+    observer.disconnect();
+  };
+}
+
+export type DocumentTheme = "light" | "dark";
+
+const themeListeners = new Set<() => void>();
+let themeObserver: MutationObserver | null = null;
+
+function readDocumentTheme(): DocumentTheme {
+  if (typeof document === "undefined") return "light";
+  return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+}
+
+function subscribeDocumentTheme(listener: () => void): () => void {
+  themeListeners.add(listener);
+  if (
+    !themeObserver &&
+    typeof document !== "undefined" &&
+    typeof MutationObserver !== "undefined"
+  ) {
+    themeObserver = new MutationObserver(() => {
+      for (const fn of themeListeners) fn();
+    });
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+  }
+  return () => {
+    themeListeners.delete(listener);
+    if (themeListeners.size === 0 && themeObserver) {
+      themeObserver.disconnect();
+      themeObserver = null;
+    }
+  };
+}
+
+/** 单例订阅根节点的 data-theme 属性，供 Mermaid / HTML 预览 / Canvas 共用。 */
+export function useDocumentTheme(): DocumentTheme {
+  return useSyncExternalStore(subscribeDocumentTheme, readDocumentTheme, () => "light");
 }

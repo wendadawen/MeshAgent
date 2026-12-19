@@ -45,8 +45,18 @@ export function QuestionStepper(props: {
   enableHotkeys?: boolean;
   /** 聚焦输入框时数字快捷键的修饰键文案（按平台传 "⌥" 或 "Alt+"，默认 "Alt+"）。 */
   altKeyLabel?: string;
+  /** 单题单选直提模式：点击选项或按 1–9 立即提交，自定义输入保留“回答”按钮。 */
+  instantSingle?: boolean;
 }) {
-  const { items, draft, onDraftChange, submitting, onSubmit, enableHotkeys = true } = props;
+  const {
+    items,
+    draft,
+    onDraftChange,
+    submitting,
+    onSubmit,
+    enableHotkeys = true,
+    instantSingle = false,
+  } = props;
   const altKeyLabel = props.altKeyLabel ?? "Alt+";
   const autoAdvanceMs = props.autoAdvanceMs ?? DEFAULT_AUTO_ADVANCE_MS;
   const total = items.length;
@@ -81,6 +91,11 @@ export function QuestionStepper(props: {
   const selectOption = useCallback(
     (targetItem: QuestionItem, optionId: string) => {
       if (submitting) return;
+      if (instantSingle) {
+        const option = targetItem.options.find((o) => o.id === optionId);
+        if (option) onSubmit(option.label);
+        return;
+      }
       clearAdvanceTimer();
       const cur = draft.picked[targetItem.id] ?? [];
       if (targetItem.multi_select) {
@@ -101,12 +116,27 @@ export function QuestionStepper(props: {
         }, autoAdvanceMs);
       }
     },
-    [submitting, clearAdvanceTimer, draft.picked, onDraftChange, safeStep, total, autoAdvanceMs],
+    [
+      submitting,
+      instantSingle,
+      onSubmit,
+      clearAdvanceTimer,
+      draft.picked,
+      onDraftChange,
+      safeStep,
+      total,
+      autoAdvanceMs,
+    ],
   );
 
   const hasAnyAnswer = items.some((it) => buildItemAnswer(it, draft).length > 0);
   const currentAnswered = item ? buildItemAnswer(item, draft).length > 0 : false;
   const isLast = safeStep >= total - 1;
+
+  const submitSingle = useCallback(() => {
+    const text = draft.singleDraft.trim();
+    if (text && !submitting) onSubmit(text);
+  }, [draft.singleDraft, submitting, onSubmit]);
 
   const submitAll = useCallback(() => {
     if (!hasAnyAnswer || submitting) return;
@@ -223,13 +253,17 @@ export function QuestionStepper(props: {
                   type="button"
                   disabled={submitting}
                   aria-label={o.label}
-                  aria-pressed={on}
-                  className={on ? `${styles.option} ${styles.optionOn}` : styles.option}
+                  aria-pressed={instantSingle ? undefined : on}
+                  className={
+                    !instantSingle && on ? `${styles.option} ${styles.optionOn}` : styles.option
+                  }
                   onClick={() => selectOption(item, o.id)}
                 >
-                  <span className={item.multi_select ? styles.optCheck : styles.optRadio}>
-                    {on ? <Icon name="check" size={11} /> : null}
-                  </span>
+                  {instantSingle ? null : (
+                    <span className={item.multi_select ? styles.optCheck : styles.optRadio}>
+                      {on ? <Icon name="check" size={11} /> : null}
+                    </span>
+                  )}
                   <span className={styles.optLabel}>{o.label}</span>
                   {hotkey ? (
                     <kbd className={styles.kbd} aria-hidden="true">
@@ -242,60 +276,92 @@ export function QuestionStepper(props: {
           </div>
         ) : null}
 
-        <input
-          className={styles.input}
-          value={draft.customs[item.id] ?? ""}
-          disabled={submitting}
-          placeholder="补充说明"
-          onFocus={() => setCustomFocused(true)}
-          onBlur={() => setCustomFocused(false)}
-          onChange={(e) => {
-            clearAdvanceTimer();
-            onDraftChange({ customs: { ...draft.customs, [item.id]: e.target.value } });
-          }}
-          onCompositionStart={ime.onCompositionStart}
-          onCompositionEnd={ime.onCompositionEnd}
-          onKeyDown={(e) => {
-            if (ime.shouldIgnoreKeyDown(e)) return;
-            if (isPlainEnter(e) && isLast && hasAnyAnswer) {
-              e.preventDefault();
-              submitAll();
-            }
-          }}
-        />
-      </div>
-
-      <div className={styles.footer}>
-        {total > 1 ? (
-          <Button
-            size="sm"
-            disabled={submitting || safeStep === 0}
-            onClick={() => goStep(safeStep - 1)}
-          >
-            上一题
-          </Button>
-        ) : null}
-        <span className={styles.spacer} />
-        {!isLast ? (
-          <Button
-            size="sm"
-            variant={currentAnswered ? "primary" : undefined}
-            disabled={submitting}
-            onClick={() => goStep(safeStep + 1)}
-          >
-            下一题
-          </Button>
+        {instantSingle ? (
+          <div className={styles.customRow}>
+            <input
+              className={styles.input}
+              value={draft.singleDraft}
+              disabled={submitting}
+              placeholder="其他回答"
+              onFocus={() => setCustomFocused(true)}
+              onBlur={() => setCustomFocused(false)}
+              onChange={(e) => onDraftChange({ singleDraft: e.target.value })}
+              onCompositionStart={ime.onCompositionStart}
+              onCompositionEnd={ime.onCompositionEnd}
+              onKeyDown={(e) => {
+                if (ime.shouldIgnoreKeyDown(e)) return;
+                if (isPlainEnter(e)) {
+                  e.preventDefault();
+                  submitSingle();
+                }
+              }}
+            />
+            <Button
+              size="sm"
+              disabled={submitting || !draft.singleDraft.trim()}
+              onClick={submitSingle}
+            >
+              回答
+            </Button>
+          </div>
         ) : (
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={submitting || !hasAnyAnswer}
-            onClick={submitAll}
-          >
-            提交回答
-          </Button>
+          <input
+            className={styles.input}
+            value={draft.customs[item.id] ?? ""}
+            disabled={submitting}
+            placeholder="补充说明"
+            onFocus={() => setCustomFocused(true)}
+            onBlur={() => setCustomFocused(false)}
+            onChange={(e) => {
+              clearAdvanceTimer();
+              onDraftChange({ customs: { ...draft.customs, [item.id]: e.target.value } });
+            }}
+            onCompositionStart={ime.onCompositionStart}
+            onCompositionEnd={ime.onCompositionEnd}
+            onKeyDown={(e) => {
+              if (ime.shouldIgnoreKeyDown(e)) return;
+              if (isPlainEnter(e) && isLast && hasAnyAnswer) {
+                e.preventDefault();
+                submitAll();
+              }
+            }}
+          />
         )}
       </div>
+
+      {instantSingle ? null : (
+        <div className={styles.footer}>
+          {total > 1 ? (
+            <Button
+              size="sm"
+              disabled={submitting || safeStep === 0}
+              onClick={() => goStep(safeStep - 1)}
+            >
+              上一题
+            </Button>
+          ) : null}
+          <span className={styles.spacer} />
+          {!isLast ? (
+            <Button
+              size="sm"
+              variant={currentAnswered ? "primary" : undefined}
+              disabled={submitting}
+              onClick={() => goStep(safeStep + 1)}
+            >
+              下一题
+            </Button>
+          ) : (
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={submitting || !hasAnyAnswer}
+              onClick={submitAll}
+            >
+              提交回答
+            </Button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

@@ -19,6 +19,7 @@ import {
 import { useVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ProviderKind, Session } from "../../state/types";
+import layout from "../../components/layout.module.css";
 import styles from "./Composer.module.css";
 
 const MODEL_SEARCH_THRESHOLD = 8;
@@ -180,7 +181,7 @@ export function ModelMenu({
             {query ? (
               <button
                 type="button"
-                className={styles.msearchClear}
+                className={layout.clearIconBtn}
                 aria-label="清空搜索"
                 onClick={() => setQuery("")}
               >
@@ -192,7 +193,7 @@ export function ModelMenu({
 
         <div className={styles.mlist}>
           {filteredModels.length === 0 ? (
-            <div className={styles.mempty}>无匹配模型</div>
+            <div className={layout.menuEmpty}>无匹配模型</div>
           ) : (
             filteredModels.map((model) => {
               const modelTiers = model.context_tiers ?? [];
@@ -218,7 +219,7 @@ export function ModelMenu({
                   }
                 >
                   <span className={styles.mname}>{model.label}</span>
-                  <span className={styles.mmeta}>{meta.join(" · ")}</span>
+                  <span className={layout.menuMeta}>{meta.join(" · ")}</span>
                   <span className={styles.mcheck}>
                     {model.id === choice.model ? <Icon name="check" size={14} /> : null}
                   </span>

@@ -232,44 +232,72 @@ export const Collaboration = memo(function Collaboration({ session }: { session:
           {ctrl.canStopAll ? (
             <div className={styles.toolbar}>
               <span className={styles.toolbarHint}>{busyHint}</span>
-              <button
-                type="button"
-                className={styles.stopAllBtn}
+              <StopAllButton
                 disabled={!ctrl.connected || ctrl.busyStop}
-                title="停止主会话及全部运行中的协作"
                 onClick={ctrl.handleStopAll}
-              >
-                <Icon name="stop" size={11} />
-                停止全部
-              </button>
+              />
             </div>
           ) : null}
-
           <div className={styles.scrollBody}>
-            {ctrl.renderChildList(primaryList, "协作项列表")}
-
-            {ctrl.hasActiveBatch && ctrl.history.length > 0 ? (
-              <div className={styles.historyBlock}>
-                <button
-                  type="button"
-                  className={styles.historyToggle}
-                  aria-expanded={ctrl.showHistory}
-                  onClick={() => ctrl.setShowHistory((v) => !v)}
-                >
-                  <span className={styles.chev}>
-                    <Icon name={ctrl.showHistory ? "chevD" : "chevR"} size={12} />
-                  </span>
-                  <span>历史协作（{ctrl.history.length}）</span>
-                </button>
-                {ctrl.showHistory ? ctrl.renderChildList(ctrl.history, "历史协作列表") : null}
-              </div>
-            ) : null}
+            <CollabListBody ctrl={ctrl} primaryList={primaryList} noun="协作" />
           </div>
         </div>
       ) : null}
     </section>
   );
 });
+
+function StopAllButton(props: { disabled: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      className={styles.stopAllBtn}
+      disabled={props.disabled}
+      title="停止主会话及全部运行中的协作"
+      onClick={props.onClick}
+    >
+      <Icon name="stop" size={11} />
+      停止全部
+    </button>
+  );
+}
+
+function CollabListBody(props: {
+  ctrl: ReturnType<typeof useCollabListState>;
+  primaryList: CollabChild[];
+  noun: "协作" | "子会话";
+  emptyText?: string;
+}) {
+  const { ctrl, primaryList, noun } = props;
+  const primaryLabel = noun === "协作" ? "协作项列表" : "子会话列表";
+  return (
+    <>
+      {primaryList.length === 0 && props.emptyText ? (
+        <div className={styles.emptyNote}>{props.emptyText}</div>
+      ) : (
+        ctrl.renderChildList(primaryList, primaryLabel)
+      )}
+      {ctrl.hasActiveBatch && ctrl.history.length > 0 ? (
+        <div className={styles.historyBlock}>
+          <button
+            type="button"
+            className={styles.historyToggle}
+            aria-expanded={ctrl.showHistory}
+            onClick={() => ctrl.setShowHistory((v) => !v)}
+          >
+            <span className={styles.chev}>
+              <Icon name={ctrl.showHistory ? "chevD" : "chevR"} size={12} />
+            </span>
+            <span>
+              历史{noun}（{ctrl.history.length}）
+            </span>
+          </button>
+          {ctrl.showHistory ? ctrl.renderChildList(ctrl.history, `历史${noun}列表`) : null}
+        </div>
+      ) : null}
+    </>
+  );
+}
 
 /** 顶栏常驻子会话弹层：始终可浏览当前主会话全部活跃与历史子会话，支持按轮回放与进入完整对话。 */
 export const CollaborationPopover = memo(function CollaborationPopover(props: {
@@ -312,40 +340,16 @@ export const CollaborationPopover = memo(function CollaborationPopover(props: {
           </span>
         </span>
         {ctrl.canStopAll ? (
-          <button
-            type="button"
-            className={styles.stopAllBtn}
-            disabled={!ctrl.connected || ctrl.busyStop}
-            title="停止主会话及全部运行中的协作"
-            onClick={ctrl.handleStopAll}
-          >
-            <Icon name="stop" size={11} />
-            停止全部
-          </button>
+          <StopAllButton disabled={!ctrl.connected || ctrl.busyStop} onClick={ctrl.handleStopAll} />
         ) : null}
       </div>
       <div className={styles.popoverBody}>
-        {primaryList.length === 0 ? (
-          <div className={styles.emptyNote}>暂无子会话</div>
-        ) : (
-          ctrl.renderChildList(primaryList, "子会话列表")
-        )}
-        {ctrl.hasActiveBatch && ctrl.history.length > 0 ? (
-          <div className={styles.historyBlock}>
-            <button
-              type="button"
-              className={styles.historyToggle}
-              aria-expanded={ctrl.showHistory}
-              onClick={() => ctrl.setShowHistory((v) => !v)}
-            >
-              <span className={styles.chev}>
-                <Icon name={ctrl.showHistory ? "chevD" : "chevR"} size={12} />
-              </span>
-              <span>历史子会话（{ctrl.history.length}）</span>
-            </button>
-            {ctrl.showHistory ? ctrl.renderChildList(ctrl.history, "历史子会话列表") : null}
-          </div>
-        ) : null}
+        <CollabListBody
+          ctrl={ctrl}
+          primaryList={primaryList}
+          noun="子会话"
+          emptyText="暂无子会话"
+        />
       </div>
     </div>
   );

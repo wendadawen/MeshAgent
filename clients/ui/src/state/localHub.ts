@@ -45,16 +45,21 @@ export async function adoptLocalHubWith(b: ClientBridge): Promise<HubEntry[]> {
   return b.listHubs();
 }
 
-/** 启动同机 Hub：本 Link 还没有 Hub 时顺带完成首次配对，否则仅在仍停留在原 Hub 时立即重连。 */
-export async function startLocalHubWith(
+async function runLocalHubLifecycle(
   b: ClientBridge,
   connectHub: (hubId: string) => Promise<void>,
   isCurrent: () => boolean,
+  beforeStart?: () => Promise<void>,
+  adoptWhenEmpty = false,
 ): Promise<void> {
   if (useMesh.getState().localHubBusy) return;
   const originHubId = useMesh.getState().hubId;
   useMesh.setState({ localHubBusy: true });
   try {
+    if (beforeStart) {
+      await beforeStart();
+      if (!isCurrent()) return;
+    }
     await b.startLocalHub();
     if (!isCurrent()) return;
     await refreshLocalHubStatus(b, isCurrent);
@@ -64,7 +69,7 @@ export async function startLocalHubWith(
       if (hubId === originHubId) await connectHub(originHubId);
       return;
     }
-    if (hubId) return;
+    if (!adoptWhenEmpty || hubId) return;
     const adopted = hubs.length > 0 ? hubs : await adoptLocalHubWith(b);
     if (!isCurrent()) return;
     useMesh.setState({ hubs: adopted });
@@ -74,41 +79,34 @@ export async function startLocalHubWith(
   }
 }
 
+/** 启动同机 Hub：本 Link 还没有 Hub 时顺带完成首次配对，否则仅在仍停留在原 Hub 时立即重连。 */
+export function startLocalHubWith(
+  b: ClientBridge,
+  connectHub: (hubId: string) => Promise<void>,
+  isCurrent: () => boolean,
+): Promise<void> {
+  return runLocalHubLifecycle(b, connectHub, isCurrent, undefined, true);
+}
+
 /** 优雅停止旧版同机 Hub，确认进程退出后以最新内嵌版本重新拉起，仅当仍停留原 Hub 时重连。 */
-export async function restartLocalHubWith(
+export function restartLocalHubWith(
   b: ClientBridge,
   stopHub: () => Promise<void>,
   connectHub: (hubId: string) => Promise<void>,
   isCurrent: () => boolean,
 ): Promise<void> {
-  if (useMesh.getState().localHubBusy) return;
-  const originHubId = useMesh.getState().hubId;
-  useMesh.setState({ localHubBusy: true });
-  try {
+  return runLocalHubLifecycle(b, connectHub, isCurrent, async () => {
     await stopHub();
     if (!isCurrent()) return;
     const deadline = Date.now() + 5_000;
-    let stillRunning = true;
     while (Date.now() < deadline && isCurrent()) {
       const status = await b.localHubStatus();
       if (!isCurrent()) return;
-      if (!status.running) {
-        stillRunning = false;
-        break;
-      }
+      if (!status.running) return;
       await new Promise<void>((resolve) => window.setTimeout(resolve, 100));
     }
-    if (!isCurrent()) return;
-    if (stillRunning) {
+    if (isCurrent()) {
       throw fail("local_hub_start_failed", "同机 Hub 未在时限内退出，已中止重启");
     }
-    await b.startLocalHub();
-    if (!isCurrent()) return;
-    await refreshLocalHubStatus(b, isCurrent);
-    if (isCurrent() && originHubId && useMesh.getState().hubId === originHubId) {
-      await connectHub(originHubId);
-    }
-  } finally {
-    if (isCurrent()) useMesh.setState({ localHubBusy: false });
-  }
+  });
 }

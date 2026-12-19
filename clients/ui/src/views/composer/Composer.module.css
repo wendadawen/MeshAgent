@@ -303,22 +303,6 @@
   color: var(--color-text-4);
 }
 
-.msearchClear {
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: 18px;
-  height: 18px;
-  color: var(--color-text-3);
-}
-
-.mempty {
-  padding: 16px 10px;
-  text-align: center;
-  font-size: var(--fs-sm);
-  color: var(--color-text-4);
-}
-
 .mlist {
   max-height: 320px;
   overflow-y: auto;
@@ -346,13 +330,6 @@
 .mname {
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.mmeta {
-  margin-left: auto;
-  padding-left: 16px;
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
 }
 
 .mcheck {

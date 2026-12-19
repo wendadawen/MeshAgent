@@ -50,13 +50,6 @@
   color: var(--color-text-2);
 }
 
-.actions {
-  display: flex;
-  gap: var(--space-2);
-  justify-content: flex-end;
-  flex-wrap: wrap;
-}
-
 .list {
   display: flex;
   flex-direction: column;
@@ -113,19 +106,9 @@
 
 .path {
   margin-top: 2px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   color: var(--color-text-3);
-}
-
-.empty {
-  padding: 20px;
-  text-align: center;
-  font-size: var(--fs-sm);
-  color: var(--color-text-4);
 }
 
 @media (max-width: 959px), (pointer: coarse) {
@@ -136,7 +119,6 @@
   }
 
   .checkRow,
-  .actions button,
   .item button {
     min-height: var(--touch-target);
   }

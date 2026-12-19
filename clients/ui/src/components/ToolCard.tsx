@@ -9,7 +9,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { useCopyFeedback } from "./asyncHooks";
+import { observeElementResize, useCopyFeedback } from "./asyncHooks";
 import { Icon, type IconName } from "./Icon";
 import styles from "./ToolCard.module.css";
 
@@ -284,11 +284,8 @@ export const ToolGroup = memo(function ToolGroup(props: {
 
   useLayoutEffect(() => {
     updateFade();
-    const el = scrollRef.current;
-    if (!expanded || !el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(updateFade);
-    ro.observe(el);
-    return () => ro.disconnect();
+    if (!expanded) return;
+    return observeElementResize(scrollRef.current, updateFade);
   }, [expanded, visible.length, updateFade]);
 
   const onChildToggle = useCallback(() => {

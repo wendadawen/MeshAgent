@@ -1,8 +1,9 @@
 // Mermaid 流程图与图表渲染块：按需懒加载 mermaid，流式输出期间平滑显示源码，完成后渲染 SVG 并支持源码切换。
 
 import { memo, useEffect, useId, useRef, useState } from "react";
-import { useCopyFeedback } from "./asyncHooks";
+import { useCopyFeedback, useDocumentTheme } from "./asyncHooks";
 import { Icon } from "./Icon";
+import layout from "./layout.module.css";
 import styles from "./MermaidBlock.module.css";
 
 export { useCopyFeedback };
@@ -42,35 +43,6 @@ function loadMermaid(): Promise<MermaidApi> {
       });
   }
   return mermaidLoader;
-}
-
-function currentMermaidTheme(): "dark" | "neutral" {
-  return document.documentElement.dataset.theme === "dark" ? "dark" : "neutral";
-}
-
-// 模块级单例 MutationObserver：N 张图表共享同一个全局 data-theme 监听，避免重复订阅。
-let themeObserver: MutationObserver | null = null;
-const themeListeners = new Set<(theme: "dark" | "neutral") => void>();
-
-function subscribeMermaidTheme(listener: (theme: "dark" | "neutral") => void): () => void {
-  themeListeners.add(listener);
-  if (!themeObserver && typeof MutationObserver !== "undefined") {
-    themeObserver = new MutationObserver(() => {
-      const next = currentMermaidTheme();
-      themeListeners.forEach((fn) => fn(next));
-    });
-    themeObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-theme"],
-    });
-  }
-  return () => {
-    themeListeners.delete(listener);
-    if (themeListeners.size === 0 && themeObserver) {
-      themeObserver.disconnect();
-      themeObserver = null;
-    }
-  };
 }
 
 const SVG_DROP_TAGS = new Set(["script", "foreignobject", "iframe", "object", "embed"]);
@@ -129,14 +101,11 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
   const rawId = useId();
   const renderId = `mmd-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const hostRef = useRef<HTMLDivElement>(null);
-  const [theme, setTheme] = useState<"dark" | "neutral">(currentMermaidTheme);
+  const theme = useDocumentTheme() === "dark" ? "dark" : "neutral";
   const [showSource, setShowSource] = useState(false);
   const [status, setStatus] = useState<"idle" | "ready" | "error">("idle");
   const [svgMarkup, setSvgMarkup] = useState<string | null>(null);
   const { copied, copy } = useCopyFeedback(onCopy);
-
-  // 跟随应用亮暗主题自动重绘图表（共享模块级单例 observer）。
-  useEffect(() => subscribeMermaidTheme(setTheme), []);
 
   // 流式输出完成后懒加载 mermaid 并渲染 SVG；语法未闭合或非法时平滑回落源码。
   useEffect(() => {
@@ -194,11 +163,15 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
   const renderDiagram = !streaming && !showSource && status === "ready" && svgMarkup !== null;
 
   return (
-    <div className={styles.wrap}>
+    <div className={layout.codeSurface}>
       <div className={styles.head}>
         <span className={styles.lang}>mermaid</span>
-        {streaming ? <span className={styles.note}>生成完成后渲染图表</span> : null}
-        {status === "error" ? <span className={styles.note}>语法待完善 · 已显示源码</span> : null}
+        {streaming ? (
+          <span className={`${layout.truncate} ${styles.note}`}>生成完成后渲染图表</span>
+        ) : null}
+        {status === "error" ? (
+          <span className={`${layout.truncate} ${styles.note}`}>语法待完善 · 已显示源码</span>
+        ) : null}
         <span className={styles.spacer} />
         {status === "ready" ? (
           <button

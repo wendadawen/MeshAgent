@@ -5,6 +5,22 @@ import { Icon } from "../../components/Icon";
 import { Button } from "../../components/controls";
 import styles from "./GitTab.module.css";
 
+export const IgnoreWsToggle = memo(function IgnoreWsToggle(props: {
+  active: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <Button
+      size="xs"
+      variant={props.active ? "primary" : "ghost"}
+      aria-pressed={props.active}
+      onClick={props.onToggle}
+    >
+      忽略空白
+    </Button>
+  );
+});
+
 export const GitModeBar = memo(function GitModeBar(props: {
   viewMode: "history" | "branch";
   ignoreWhitespace: boolean;
@@ -32,14 +48,7 @@ export const GitModeBar = memo(function GitModeBar(props: {
         分支总改动
       </button>
       <span className={styles.modeSpacer} />
-      <Button
-        size="xs"
-        variant={ignoreWhitespace ? "primary" : "ghost"}
-        aria-pressed={ignoreWhitespace}
-        onClick={props.onToggleIgnoreWhitespace}
-      >
-        忽略空白
-      </Button>
+      <IgnoreWsToggle active={ignoreWhitespace} onToggle={props.onToggleIgnoreWhitespace} />
       <Button size="xs" onClick={props.onOpenWorktree}>
         Worktree
       </Button>

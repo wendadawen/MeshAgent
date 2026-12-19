@@ -1,14 +1,12 @@
 // 前端入口：选定通信桥并建立 Hub 连接，同步本地偏好，渲染带异常隔离边界的应用骨架。
 
 import { useEffect } from "react";
-import { createBridge } from "./bridge";
+import { loadBridge } from "./bridge";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { startConnection } from "./state/connection";
 import { useApplyPrefs } from "./state/prefs";
 import { useMesh } from "./state/store";
 import { AppShell } from "./views/AppShell";
-
-const bridge = createBridge();
 
 function PrefsSync() {
   useApplyPrefs();
@@ -16,7 +14,17 @@ function PrefsSync() {
 }
 
 export function App() {
-  useEffect(() => startConnection(bridge), []);
+  useEffect(() => {
+    let active = true;
+    let stop: (() => void) | undefined;
+    void loadBridge().then((bridge) => {
+      if (active) stop = startConnection(bridge);
+    });
+    return () => {
+      active = false;
+      stop?.();
+    };
+  }, []);
   return (
     <ErrorBoundary
       onReset={() =>

@@ -4,6 +4,7 @@ import { createContext, useContext, useState, type ReactNode } from "react";
 import { useCopyFeedback } from "./asyncHooks";
 import { Icon } from "./Icon";
 import { MermaidBlock } from "./MermaidBlock";
+import layout from "./layout.module.css";
 import styles from "./Markdown.module.css";
 
 export interface HastNode {
@@ -54,7 +55,7 @@ export function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
   const showLang = lang && lang.toLowerCase() !== "text";
 
   return (
-    <div className={styles.cb}>
+    <div className={layout.codeSurface}>
       <div className={styles.cbHead}>
         {showLang ? <span className={styles.cbLang}>{lang}</span> : null}
         <div className={styles.cbActions}>

@@ -10,6 +10,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { observeElementResize } from "../../components/asyncHooks";
 import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
 import { highlightLine, MAX_HIGHLIGHT_CHARS, MAX_LINE_HIGHLIGHT_LEN } from "./filePreviewHelpers";
 import { ReviewBatchDock, ReviewSelectionBar } from "./ReviewQuoteBar";
@@ -124,13 +125,10 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
         setRowHeight((prev) => (Math.abs(prev - h) < 0.01 ? prev : h));
       }
     }
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => {
+    return observeElementResize(el, () => {
       const ch = el.clientHeight;
       setViewHeight((prev) => (prev === ch ? prev : ch));
     });
-    ro.observe(el);
-    return () => ro.disconnect();
   }, [filePath, lines.length]);
 
   useEffect(() => {

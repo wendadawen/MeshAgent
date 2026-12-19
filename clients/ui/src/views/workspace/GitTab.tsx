@@ -1,6 +1,6 @@
 // 工作区「Git」标签页（只读增强）：本地/远程分支筛选、未提交改动直看 Diff、提交搜索、拓扑提交图与按文件查看单次提交 Diff。
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Tag } from "../../components/controls";
 import { SearchableSelect } from "../../components/SearchableSelect";
@@ -16,18 +16,59 @@ import {
   type GitGraphResult,
 } from "../../state/workspace";
 import { openWorkspaceFile } from "../../state/ui";
-import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { useMesh } from "../../state/store";
-import { useNow } from "../hooks";
+import { useHubSlotGuard, useNow } from "../hooks";
 import { FilterInput } from "./FilterInput";
 import { GitCommitDetailPane, GitDirtyDiffPane } from "./GitCommitDetail";
 import { ConcurrentRepoBanner, GitModeBar } from "./GitHeaderExtras";
-import { buildBranchGroups, countConcurrentRepoSessions, layoutGitGraph } from "./gitGraph";
-import { CommitRail } from "./gitRail";
+import {
+  buildBranchGroups,
+  countConcurrentRepoSessions,
+  layoutGitGraph,
+  type GraphRow,
+} from "./gitGraph";
 import { WorktreeDialog } from "./WorktreeDialog";
+import layout from "../../components/layout.module.css";
 import styles from "./GitTab.module.css";
+import chrome from "./workspaceChrome.module.css";
 
 const EMPTY_REFS: readonly string[] = [];
+const LANE_W = 12;
+const ROW_VIEW_H = 24;
+const laneX = (lane: number) => 6 + lane * LANE_W;
+
+const CommitRail = memo(function CommitRail({ row }: { row: GraphRow }) {
+  const width = row.columns * LANE_W;
+  const x = laneX(row.lane);
+  const merge = row.commit.parents.length > 1;
+  return (
+    <svg
+      className={styles.graphSvg}
+      width={width}
+      height={ROW_VIEW_H}
+      viewBox={`0 0 ${width} ${ROW_VIEW_H}`}
+      aria-hidden="true"
+    >
+      {row.edges.map(({ from, to, color, part }, i) => {
+        const a = laneX(from);
+        const b = laneX(to);
+        const start = part === "out" ? 12 : 0;
+        const end = part === "in" ? 12 : ROW_VIEW_H;
+        const d =
+          a === b
+            ? `M${a} ${start}V${end}`
+            : part === "in"
+              ? `M${a} 0 Q${a} 12 ${b} 12`
+              : `M${a} 12 Q${b} 12 ${b} ${ROW_VIEW_H}`;
+        return <path key={i} d={d} data-track={color} />;
+      })}
+      <g data-track={row.color}>
+        <circle cx={x} cy={12} r={merge ? 4.5 : 4} className={merge ? styles.merge : styles.node} />
+        {merge ? <circle cx={x} cy={12} r={1.9} fill="currentColor" /> : null}
+      </g>
+    </svg>
+  );
+});
 
 export function GitTab(props: { session: Session; active?: boolean }) {
   const { session, active = true } = props;
@@ -69,27 +110,13 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   const [loadingFileDiff, setLoadingFileDiff] = useState(false);
   const [detailFileErr, setDetailFileErr] = useState<string | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
-  const mountedRef = useRef(true);
-  const graphReqRef = useRef(0);
-  const detailReqRef = useRef(0);
-  const fileDiffReqRef = useRef(0);
+  const guard = useHubSlotGuard<"graph" | "detail" | "fileDiff">();
   const prevConnectedRef = useRef(connected);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      graphReqRef.current += 1;
-      detailReqRef.current += 1;
-      fileDiffReqRef.current += 1;
-    };
-  }, []);
 
   const reload = useCallback(
     async (branchVal: string, queryVal: string, limitVal: number) => {
       if (useMesh.getState().connection.state !== "connected") return;
-      const epoch = currentHubEpoch();
-      const seq = (graphReqRef.current += 1);
+      const alive = guard.begin("graph");
       setLoading(true);
       try {
         const data = await loadGitGraph(
@@ -98,15 +125,14 @@ export function GitTab(props: { session: Session; active?: boolean }) {
           branchVal || null,
           queryVal.trim() || null,
         );
-        if (mountedRef.current && graphReqRef.current === seq && isHubEpoch(epoch)) setGraph(data);
+        if (alive()) setGraph(data);
       } catch (err) {
-        if (mountedRef.current && graphReqRef.current === seq && isHubEpoch(epoch))
-          reportError(err);
+        if (alive()) reportError(err);
       } finally {
-        if (mountedRef.current && graphReqRef.current === seq) setLoading(false);
+        if (alive()) setLoading(false);
       }
     },
-    [session.id],
+    [session.id, guard],
   );
 
   useEffect(() => {
@@ -114,7 +140,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
     prevConnectedRef.current = connected;
     if (!connected) {
       if (justDisconnected) {
-        graphReqRef.current += 1;
+        guard.invalidate("graph");
         setLoading(false);
       }
       return;
@@ -127,19 +153,19 @@ export function GitTab(props: { session: Session; active?: boolean }) {
     );
     return () => {
       window.clearTimeout(timer);
-      graphReqRef.current += 1;
+      guard.invalidate("graph");
     };
-  }, [reload, selectedBranch, searchText, limit, connected, session.cwd]);
+  }, [reload, selectedBranch, searchText, limit, connected, session.cwd, guard]);
 
   const closeDirtyDiff = useCallback(() => {
-    detailReqRef.current += 1;
+    guard.invalidate("detail");
     setLoadingDetail(false);
     setDirtyDiff(null);
-  }, []);
+  }, [guard]);
 
   const closeDetail = useCallback(() => {
-    detailReqRef.current += 1;
-    fileDiffReqRef.current += 1;
+    guard.invalidate("detail");
+    guard.invalidate("fileDiff");
     setLoadingDetail(false);
     setLoadingFileDiff(false);
     setDetail(null);
@@ -147,28 +173,23 @@ export function GitTab(props: { session: Session; active?: boolean }) {
     setDetailFileDiffs({});
     setDetailFileErr(null);
     setDetailFileFilter("");
-  }, []);
+  }, [guard]);
 
   const reloadBranchDiff = useCallback(
     async (ws: boolean) => {
       if (useMesh.getState().connection.state !== "connected") return;
-      const epoch = currentHubEpoch();
-      const seq = (detailReqRef.current += 1);
+      const alive = guard.begin("detail");
       setLoadingBranchDiff(true);
       try {
         const res = await loadGitBranchDiff(session.id, null, undefined, ws);
-        if (mountedRef.current && detailReqRef.current === seq && isHubEpoch(epoch)) {
-          setBranchDiff(res);
-        }
+        if (alive()) setBranchDiff(res);
       } catch (err) {
-        if (mountedRef.current && detailReqRef.current === seq && isHubEpoch(epoch)) {
-          reportError(err);
-        }
+        if (alive()) reportError(err);
       } finally {
-        if (mountedRef.current && detailReqRef.current === seq) setLoadingBranchDiff(false);
+        if (alive()) setLoadingBranchDiff(false);
       }
     },
-    [session.id],
+    [session.id, guard],
   );
 
   useEffect(() => {
@@ -181,9 +202,8 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   );
 
   const openCommit = async (sha: string, ws = ignoreWs) => {
-    const epoch = currentHubEpoch();
-    const seq = (detailReqRef.current += 1);
-    fileDiffReqRef.current += 1;
+    const alive = guard.begin("detail");
+    guard.invalidate("fileDiff");
     setLoadingDetail(true);
     setLoadingFileDiff(false);
     setDetailFileDiffs({});
@@ -192,14 +212,14 @@ export function GitTab(props: { session: Session; active?: boolean }) {
       const d = ws
         ? await loadGitCommit(session.id, sha, undefined, true)
         : await loadGitCommit(session.id, sha);
-      if (mountedRef.current && detailReqRef.current === seq && isHubEpoch(epoch)) {
+      if (alive()) {
         setDetail(d);
         setDetailFile(null);
       }
     } catch (err) {
-      if (mountedRef.current && detailReqRef.current === seq && isHubEpoch(epoch)) reportError(err);
+      if (alive()) reportError(err);
     } finally {
-      if (mountedRef.current && detailReqRef.current === seq) setLoadingDetail(false);
+      if (alive()) setLoadingDetail(false);
     }
   };
 
@@ -208,14 +228,12 @@ export function GitTab(props: { session: Session; active?: boolean }) {
     (path: string | null) => {
       const next = path !== null && detailFile === path ? null : path;
       setDetailFile(next);
-      const seq = (fileDiffReqRef.current += 1);
+      const alive = guard.begin("fileDiff");
       setDetailFileErr(null);
       if (!next || !detail || !detail.truncated || detailFileDiffs[next]) {
         setLoadingFileDiff(false);
         return;
       }
-      const epoch = currentHubEpoch();
-      const commitSeq = detailReqRef.current;
       const sha = detail.sha;
       setLoadingFileDiff(true);
       void (async () => {
@@ -223,48 +241,31 @@ export function GitTab(props: { session: Session; active?: boolean }) {
           const res = ignoreWs
             ? await loadGitCommit(session.id, sha, next, true)
             : await loadGitCommit(session.id, sha, next);
-          if (
-            mountedRef.current &&
-            fileDiffReqRef.current === seq &&
-            detailReqRef.current === commitSeq &&
-            isHubEpoch(epoch)
-          ) {
+          if (alive()) {
             setDetailFileDiffs((prev) => ({
               ...prev,
               [next]: { diff: res.diff, truncated: res.truncated },
             }));
           }
         } catch (err) {
-          if (
-            mountedRef.current &&
-            fileDiffReqRef.current === seq &&
-            detailReqRef.current === commitSeq &&
-            isHubEpoch(epoch)
-          ) {
+          if (alive()) {
             reportError(err);
             setDetailFileErr("加载该文件 Diff 失败，可再次点击重试");
           }
         } finally {
-          if (
-            mountedRef.current &&
-            fileDiffReqRef.current === seq &&
-            detailReqRef.current === commitSeq
-          ) {
-            setLoadingFileDiff(false);
-          }
+          if (alive()) setLoadingFileDiff(false);
         }
       })();
     },
-    [detail, detailFile, detailFileDiffs, ignoreWs, session.id],
+    [detail, detailFile, detailFileDiffs, ignoreWs, session.id, guard],
   );
 
   const openDirtyDiff = async (file: GitStatusFile | null, ws = ignoreWs) => {
-    const epoch = currentHubEpoch();
-    const seq = (detailReqRef.current += 1);
+    const alive = guard.begin("detail");
     setLoadingDetail(true);
     try {
       const res = await loadGitDiff(session.id, file?.path ?? null, Boolean(file?.staged), ws);
-      if (mountedRef.current && detailReqRef.current === seq && isHubEpoch(epoch)) {
+      if (alive()) {
         setDirtyDiff({
           title: file ? `${file.staged ? "已暂存 · " : ""}${file.path}` : "全部未提交改动",
           path: file?.path ?? null,
@@ -274,9 +275,9 @@ export function GitTab(props: { session: Session; active?: boolean }) {
         });
       }
     } catch (err) {
-      if (mountedRef.current && detailReqRef.current === seq && isHubEpoch(epoch)) reportError(err);
+      if (alive()) reportError(err);
     } finally {
-      if (mountedRef.current && detailReqRef.current === seq) setLoadingDetail(false);
+      if (alive()) setLoadingDetail(false);
     }
   };
 
@@ -372,8 +373,8 @@ export function GitTab(props: { session: Session; active?: boolean }) {
           onClose={() => setWtOpen(false)}
         />
       ) : null}
-      <div hidden={showingSub} className={styles.root}>
-        <div className={styles.header}>
+      <div hidden={showingSub} className={chrome.root}>
+        <div className={chrome.paneHeader}>
           <div className={styles.branchSelect}>
             <SearchableSelect
               value={selectedBranch}
@@ -383,7 +384,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               searchPlaceholder="搜索分支…"
               emptyText="没有匹配的分支"
               onChange={(v) => {
-                detailReqRef.current += 1;
+                guard.invalidate("detail");
                 setLoadingDetail(false);
                 setSelectedBranch(v);
                 setLimit(80);
@@ -421,7 +422,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
 
         {viewMode === "branch" ? (
           loadingBranchDiff ? (
-            <div className={styles.empty}>正在计算分支总改动…</div>
+            <div className={chrome.paneEmpty}>正在计算分支总改动…</div>
           ) : branchDiff ? (
             <GitDirtyDiffPane
               sessionId={session.id}
@@ -440,7 +441,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               note={branchDiff.note}
             />
           ) : (
-            <div className={styles.empty}>暂无分支改动数据</div>
+            <div className={chrome.paneEmpty}>暂无分支改动数据</div>
           )
         ) : (
           <>
@@ -452,7 +453,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               onChange={setSearchText}
             />
 
-            <div className={styles.list}>
+            <div className={`${chrome.paneList} ${styles.list}`}>
               {dirtyOpen && graph && graph.dirty_files.length > 0 ? (
                 <div className={styles.dirtyBox}>
                   <div className={styles.dirtyHead}>
@@ -484,7 +485,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                         <span className={styles.fileStatus} data-st={f.status}>
                           {f.status}
                         </span>
-                        <span className={styles.filePath}>{f.path}</span>
+                        <span className={layout.truncateFlex}>{f.path}</span>
                         {f.staged ? <Tag accent>暂存</Tag> : null}
                       </button>
                       <IconButton
@@ -498,11 +499,11 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                 </div>
               ) : null}
 
-              {loadingDetail ? <div className={styles.empty}>正在加载…</div> : null}
+              {loadingDetail ? <div className={chrome.paneEmpty}>正在加载…</div> : null}
               {loading && !graph ? (
-                <div className={styles.empty}>正在读取 Git…</div>
+                <div className={chrome.paneEmpty}>正在读取 Git…</div>
               ) : rows.length === 0 ? (
-                <div className={styles.empty}>暂无提交记录</div>
+                <div className={chrome.paneEmpty}>暂无提交记录</div>
               ) : (
                 <>
                   {rows.map((row) => {

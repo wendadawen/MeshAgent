@@ -77,13 +77,6 @@
   text-overflow: ellipsis;
 }
 
-.miMeta {
-  margin-left: auto;
-  padding-left: 16px;
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
-}
-
 .miCheck {
   flex: none;
   width: 14px;

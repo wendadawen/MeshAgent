@@ -23,7 +23,7 @@ import { QuickSwitcher } from "../src/views/sidebar/QuickSwitcher";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { SessionRow } from "../src/views/sidebar/SessionRow";
 import { SHIFT_GUARD_MS, createSidebarShiftGuard } from "../src/views/sidebar/shiftGuard";
-import { SidebarFab } from "../src/views/sidebar/SidebarFab";
+import { SidebarFab } from "../src/views/sidebar/Sidebar";
 import { testConnectedState } from "./fixtures/bridge";
 import { testSession } from "./fixtures/domain";
 

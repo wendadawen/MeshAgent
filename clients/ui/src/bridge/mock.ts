@@ -307,10 +307,13 @@ export function createMockBridge(
         return { type: "session", ...cur };
       }
       case "set_session_permission":
-        patch(command.session_id, { permission: command.permission });
-        return { type: "ok" };
       case "rename_session":
-        patch(command.session_id, { title: command.title });
+        patch(
+          command.session_id,
+          command.type === "rename_session"
+            ? { title: command.title }
+            : { permission: command.permission },
+        );
         return { type: "ok" };
       case "pin_session": {
         const s = find(command.session_id);
@@ -351,8 +354,7 @@ export function createMockBridge(
       }
       case "compact_session": {
         const sid = command.session_id;
-        idSeq += 1;
-        const turnId = `k${Date.now()}-${idSeq}`;
+        const turnId = `k${Date.now()}-${++idSeq}`;
         const cur = find(sid);
         const used = Math.round((cur?.context_used ?? 0) * 0.2);
         push(sid, { type: "turn_started", turn_id: turnId, kind: "compact" });
@@ -370,7 +372,6 @@ export function createMockBridge(
             interrupted: false,
             durationMs: 900,
             model: null,
-            usage: null,
           }),
         );
         patch(sid, { context_used: used });

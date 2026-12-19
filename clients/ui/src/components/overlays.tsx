@@ -9,9 +9,11 @@ import {
   type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
+import { observeElementResize } from "./asyncHooks";
 import { Icon, type IconName } from "./Icon";
 import { Button } from "./controls";
 import { isNativeImeEvent } from "./keys";
+import layout from "./layout.module.css";
 import styles from "./overlays.module.css";
 
 const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ");
@@ -120,9 +122,7 @@ export function clampToViewport(
 export function useViewportReposition(targetRef: RefObject<HTMLElement | null>, place: () => void) {
   useLayoutEffect(() => {
     place();
-    const el = targetRef.current;
-    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(place) : null;
-    if (el && ro) ro.observe(el);
+    const offResize = observeElementResize(targetRef.current, place);
     let rafId = 0;
     const schedulePlace = (ev?: Event) => {
       if (
@@ -146,7 +146,7 @@ export function useViewportReposition(targetRef: RefObject<HTMLElement | null>, 
     vv?.addEventListener("scroll", schedulePlace);
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
-      ro?.disconnect();
+      offResize();
       window.removeEventListener("resize", schedulePlace);
       window.removeEventListener("scroll", schedulePlace, true);
       vv?.removeEventListener("resize", schedulePlace);
@@ -296,7 +296,7 @@ export function MenuItem(props: {
     >
       {props.icon ? <Icon name={props.icon} size={15} className={styles.miIco} /> : null}
       <span className={styles.miLabel}>{props.label}</span>
-      {props.meta !== undefined ? <span className={styles.miMeta}>{props.meta}</span> : null}
+      {props.meta !== undefined ? <span className={layout.menuMeta}>{props.meta}</span> : null}
       {props.checked !== undefined ? (
         <span className={styles.miCheck}>
           {props.checked ? <Icon name="check" size={14} /> : null}

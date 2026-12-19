@@ -9,7 +9,7 @@ import { formatBytes } from "../../state/format";
 import { useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
 import { readServerLog } from "../../state/workspace";
-import { useModalBack } from "../hooks";
+import { useHubSlotGuard, useModalBack } from "../hooks";
 import { FilterInput, filterLogLines } from "../workspace/FilterInput";
 import styles from "./Settings.module.css";
 
@@ -26,17 +26,8 @@ export function ServerLogModal(props: {
   const [sizeBytes, setSizeBytes] = useState(0);
   const [filter, setFilter] = useState("");
   const preRef = useRef<HTMLPreElement>(null);
-  const mountedRef = useRef(true);
-  const reqSeqRef = useRef(0);
+  const guard = useHubSlotGuard<"log">();
   const initialHubRef = useRef(hubId);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      reqSeqRef.current += 1;
-    };
-  }, []);
 
   useEffect(() => {
     if (hubId !== initialHubRef.current || !online) {
@@ -45,30 +36,25 @@ export function ServerLogModal(props: {
   }, [hubId, online, props.onClose]);
 
   const load = useCallback(async () => {
-    const epoch = conn.currentHubEpoch();
-    const seq = (reqSeqRef.current += 1);
+    const alive = guard.begin("log");
     setLoading(true);
     try {
       const res = await readServerLog(500);
-      if (!mountedRef.current || !conn.isHubEpoch(epoch) || reqSeqRef.current !== seq) return;
+      if (!alive()) return;
       setContent(res.content);
       setTruncated(res.truncated);
       setSizeBytes(res.size_bytes);
       requestAnimationFrame(() => {
-        if (mountedRef.current && preRef.current) {
+        if (guard.isMounted() && preRef.current) {
           preRef.current.scrollTop = preRef.current.scrollHeight;
         }
       });
     } catch (err) {
-      if (mountedRef.current && conn.isHubEpoch(epoch) && reqSeqRef.current === seq) {
-        reportError(err);
-      }
+      if (alive()) reportError(err);
     } finally {
-      if (mountedRef.current && conn.isHubEpoch(epoch) && reqSeqRef.current === seq) {
-        setLoading(false);
-      }
+      if (alive()) setLoading(false);
     }
-  }, []);
+  }, [guard]);
 
   useModalBack(props.onClose);
   useEffect(() => {

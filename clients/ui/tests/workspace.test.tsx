@@ -9,7 +9,7 @@ import * as workspace from "../src/state/workspace";
 import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
 import { HubServicePage } from "../src/views/settings/HubPages";
-import { UsagePage } from "../src/views/settings/UsagePage";
+import { UsagePage } from "../src/views/settings/SettingsView";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { GitTab } from "../src/views/workspace/GitTab";
 import { TasksTab } from "../src/views/workspace/TasksTab";

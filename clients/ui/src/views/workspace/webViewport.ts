@@ -168,24 +168,6 @@ export function scheduleScopedTimer(
   timers.push(id);
 }
 
-export function observeElementResize(
-  el: HTMLElement | null,
-  onResize: () => void,
-  debounceMs = 220,
-): () => void {
-  if (!el || typeof ResizeObserver === "undefined") return () => undefined;
-  let timer = 0;
-  const ro = new ResizeObserver(() => {
-    window.clearTimeout(timer);
-    timer = window.setTimeout(onResize, debounceMs);
-  });
-  ro.observe(el);
-  return () => {
-    window.clearTimeout(timer);
-    ro.disconnect();
-  };
-}
-
 export const IDENTITY_ZOOM: StageZoomState = { scale: 1, tx: 0, ty: 0 };
 
 export interface TouchGesture {

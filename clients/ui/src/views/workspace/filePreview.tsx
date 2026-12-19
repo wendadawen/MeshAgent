@@ -20,8 +20,13 @@ import { useMarkdownImages, usePreviewUrl } from "./usePreviewAssets";
 import { useDismiss } from "../hooks";
 import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FileDiffView } from "./FileDiffView";
-import { FileSearchBar, findMatchingLineNumbers } from "./FileSearchBar";
-import { EXT_LANG, fileExt, fileName, parseDelimited } from "./filePreviewHelpers";
+import {
+  EXT_LANG,
+  fileExt,
+  fileName,
+  findMatchingLineNumbers,
+  parseDelimited,
+} from "./filePreviewHelpers";
 import { formatFileMention } from "./filesTreeHelpers";
 import { HtmlDoubleBuffer } from "./HtmlDoubleBuffer";
 import { ImageZoomView } from "./ImageZoomView";
@@ -32,6 +37,7 @@ import {
 } from "./markdownHighlight";
 import { VirtualCodeLines } from "./VirtualCodeLines";
 import styles from "./FilesTab.module.css";
+import chrome from "./workspaceChrome.module.css";
 
 const PdfPreview = lazy(() => import("./PdfPreview"));
 const CanvasPreview = lazy(() => import("./canvas/CanvasPreview"));
@@ -288,7 +294,7 @@ export function FilePreviewPane(props: {
     <div
       ref={rootRef}
       tabIndex={-1}
-      className={isFullscreen ? `${styles.root} ${styles.fullscreen}` : styles.root}
+      className={isFullscreen ? `${chrome.root} ${styles.fullscreen}` : chrome.root}
       data-fullscreen-overlay={isFullscreen || undefined}
       role={isFullscreen ? "dialog" : undefined}
       aria-modal={isFullscreen ? "true" : undefined}
@@ -308,7 +314,7 @@ export function FilePreviewPane(props: {
           <Icon name={isFullscreen ? "x" : "back"} size={14} />
         </IconButton>
         {isAbsoluteFilePath(file.path) ? <span className={styles.extChip}>外部</span> : null}
-        <span className={styles.previewPath} title={file.path}>
+        <span className={chrome.monoTrunc} title={file.path}>
           {isAbsoluteFilePath(file.path) ? fileName(file.path) : file.path}
         </span>
         {gitStatus && !isAbsoluteFilePath(file.path) ? (
@@ -316,7 +322,7 @@ export function FilePreviewPane(props: {
             {gitStatus}
           </span>
         ) : null}
-        {file.truncated ? <span className={styles.truncChip}>已截断</span> : null}
+        {file.truncated ? <span className={chrome.miniChip}>已截断</span> : null}
         {canDiff ? (
           <Button
             size="xs"
@@ -424,37 +430,29 @@ export function FilePreviewPane(props: {
       </div>
 
       {searchOpen && !file.binary ? (
-        isMdPreview ? (
-          <InlineSearchBar
-            query={searchQuery}
-            total={mdSearchTotal}
-            activeIndex={safeMdHitIdx}
-            placeholder="在文件内查找…"
-            inputAriaLabel="在渲染正文内查找"
-            barAriaLabel="Markdown 渲染态搜索"
-            variant="boxed"
-            clearable
-            prevTitle="上一处（Shift+Enter）"
-            nextTitle="下一处（Enter）"
-            closeTitle="关闭搜索（Esc）"
-            onChange={setSearchQuery}
-            onPrev={() => setActiveHitIdx((i) => (i - 1 + mdSearchTotal) % mdSearchTotal)}
-            onNext={() => setActiveHitIdx((i) => (i + 1) % mdSearchTotal)}
-            onClose={closeSearch}
-          />
-        ) : (
-          <FileSearchBar
-            query={searchQuery}
-            onQueryChange={setSearchQuery}
-            total={matchedLineNos.length}
-            activeIndex={safeHitIdx}
-            onPrev={() =>
-              setActiveHitIdx((i) => (i - 1 + matchedLineNos.length) % matchedLineNos.length)
-            }
-            onNext={() => setActiveHitIdx((i) => (i + 1) % matchedLineNos.length)}
-            onClose={closeSearch}
-          />
-        )
+        <InlineSearchBar
+          query={searchQuery}
+          total={isMdPreview ? mdSearchTotal : matchedLineNos.length}
+          activeIndex={isMdPreview ? safeMdHitIdx : safeHitIdx}
+          placeholder="在文件内查找…"
+          inputAriaLabel={isMdPreview ? "在渲染正文内查找" : "在文件内查找"}
+          barAriaLabel={isMdPreview ? "Markdown 渲染态搜索" : "文件内搜索"}
+          variant="boxed"
+          clearable
+          prevTitle="上一处（Shift+Enter）"
+          nextTitle="下一处（Enter）"
+          closeTitle="关闭搜索（Esc）"
+          onChange={setSearchQuery}
+          onPrev={() => {
+            const count = isMdPreview ? mdSearchTotal : matchedLineNos.length;
+            setActiveHitIdx((i) => (i - 1 + count) % count);
+          }}
+          onNext={() => {
+            const count = isMdPreview ? mdSearchTotal : matchedLineNos.length;
+            setActiveHitIdx((i) => (i + 1) % count);
+          }}
+          onClose={closeSearch}
+        />
       ) : null}
 
       {canDiff && viewMode === "diff" ? (
@@ -465,35 +463,35 @@ export function FilePreviewPane(props: {
           refreshTick={refreshTick}
         />
       ) : inlinePdf && file.data_base64 ? (
-        <Suspense fallback={<div className={styles.empty}>正在加载 PDF…</div>}>
+        <Suspense fallback={<div className={chrome.paneEmpty}>正在加载 PDF…</div>}>
           <PdfPreview base64={file.data_base64} onDownload={handleDownload} />
         </Suspense>
       ) : isPdf && pdfUrl ? (
         <iframe title={file.path} src={pdfUrl} className={styles.docFrame} />
-      ) : isImage && imgSrc ? (
+      ) : (isImage || (isSvg && viewMode === "preview")) && imgSrc ? (
         <ImageZoomView
           src={imgSrc}
           alt={file.path}
-          meta={`${file.mime_type} · ${formatBytes(file.size)}`}
+          meta={`${isSvg ? "SVG" : file.mime_type} · ${formatBytes(file.size)}`}
           classNames={{
             stage: styles.imageStage,
             img: styles.imagePreview,
             meta: styles.imageMeta,
             lightboxBtn: styles.imageBtn,
           }}
-          onOpenLightbox={() => openLightbox(imgSrc)}
+          onOpenLightbox={() => openLightbox(isSvg ? (svgInlineHref ?? imgSrc) : imgSrc)}
         />
       ) : file.binary ? (
-        <div className={styles.empty}>
+        <div className={chrome.paneEmpty}>
           {file.mime_type && file.truncated
             ? `文件超过 20 MB 预览上限（${formatBytes(file.size)}）`
             : `二进制文件 · ${formatBytes(file.size)}`}
         </div>
       ) : isCanvas && viewMode === "preview" ? (
         file.truncated ? (
-          <div className={styles.empty}>画布源文件超过完整预览上限，请查看源码</div>
+          <div className={chrome.paneEmpty}>画布源文件超过完整预览上限，请查看源码</div>
         ) : (
-          <Suspense fallback={<div className={styles.empty}>正在加载画布…</div>}>
+          <Suspense fallback={<div className={chrome.paneEmpty}>正在加载画布…</div>}>
             <CanvasPreview
               source={file.content}
               identity={JSON.stringify([hubId, sessionId, file.path])}
@@ -506,7 +504,7 @@ export function FilePreviewPane(props: {
         )
       ) : isHtml && viewMode === "preview" ? (
         file.truncated ? (
-          <div className={styles.empty}>HTML 已截断，无法安全预览完整页面，请下载原文件</div>
+          <div className={chrome.paneEmpty}>HTML 已截断，无法安全预览完整页面，请下载原文件</div>
         ) : (
           <HtmlDoubleBuffer
             title={file.path}
@@ -526,22 +524,7 @@ export function FilePreviewPane(props: {
           />
         </div>
       ) : isSvg && viewMode === "preview" ? (
-        imgSrc ? (
-          <ImageZoomView
-            src={imgSrc}
-            alt={file.path}
-            meta={`SVG · ${formatBytes(file.size)}`}
-            classNames={{
-              stage: styles.imageStage,
-              img: styles.imagePreview,
-              meta: styles.imageMeta,
-              lightboxBtn: styles.imageBtn,
-            }}
-            onOpenLightbox={() => openLightbox(svgInlineHref ?? imgSrc)}
-          />
-        ) : (
-          <div className={styles.empty}>正在加载 SVG…</div>
-        )
+        <div className={chrome.paneEmpty}>正在加载 SVG…</div>
       ) : isTable && viewMode === "preview" && tableRows.length > 0 ? (
         <div className={styles.tableWrap}>
           <table className={styles.csvTable}>

@@ -18,7 +18,7 @@ import {
 } from "../../components/overlays";
 import { registerBackHandler } from "../../state/back";
 import type { FileEntry } from "../../state/types";
-import styles from "./FileContextMenu.module.css";
+import chrome from "./workspaceChrome.module.css";
 
 export interface FileContextMenuState {
   entry: FileEntry;
@@ -114,7 +114,7 @@ export const FileContextMenu = memo(function FileContextMenu(props: {
       ref={ref}
       tabIndex={-1}
       data-mesh-popover=""
-      className={styles.menu}
+      className={chrome.contextMenu}
       role="menu"
       aria-label="文件操作菜单"
       onKeyDown={handleKeyDown}

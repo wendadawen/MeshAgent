@@ -223,14 +223,6 @@
   background: var(--color-line);
 }
 
-.cb {
-  max-width: 100%;
-  overflow: hidden;
-  border-radius: var(--radius-lg);
-  background: var(--color-code-bg);
-  box-shadow: 0 0 0 1px var(--color-line);
-}
-
 .cbHead {
   display: flex;
   align-items: center;

@@ -1,4 +1,4 @@
-// 浏览器模拟桥的工作区与日志处理器（文件树、Git、进程树、宿主机浏览器实况）。
+// 浏览器模拟桥的工作区与日志处理器（文件树、Git、任务、宿主机浏览器实况）。
 
 import type {
   CdpTargetInfo,
@@ -9,7 +9,6 @@ import type {
   GitCommitInfo,
   Reply,
   Session,
-  SessionProcessEntry,
 } from "../protocol";
 import { MOCK_LOG_PATH } from "./mockData";
 import { mockError } from "./mockHub";
@@ -19,39 +18,22 @@ interface MockWorkspaceDeps {
   pushEphemeral: (sid: string | null, event: Event) => void;
 }
 
+const DIRTY_PATH = "crates/server/src/lib.rs";
 const SAMPLE_FILES: Record<string, string> = {
   "README.md": "# MeshAgent\n\n多端同步的 AI Agent 协作桌面与移动工作台。\n",
   "Cargo.toml": '[workspace]\nmembers = ["crates/protocol", "crates/server"]\n',
-  "crates/server/src/lib.rs":
+  [DIRTY_PATH]:
     '//! Hub 核心服务端入口。\n\npub async fn start_server() {\n    println!("MeshAgent Hub ready");\n}\n',
-  "clients/ui/src/App.tsx":
-    'export function App() {\n  return <main className="app">MeshAgent</main>;\n}\n',
 };
 
-const SAMPLE_COMMITS: GitCommitInfo[] = [
-  {
-    sha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
-    short_sha: "a1b2c3d",
-    parents: ["99887766554433221100ffeeddccbbaa99887766"],
-    author: "MeshAgent Dev",
-    timestamp: Date.now() - 1_800_000,
-    message: "feat: 工作区与多端协同增强",
-    refs: ["HEAD -> main"],
-  },
-  {
-    sha: "99887766554433221100ffeeddccbbaa99887766",
-    short_sha: "9988776",
-    parents: [],
-    author: "MeshAgent Dev",
-    timestamp: Date.now() - 86_400_000,
-    message: "chore: 初始化核心工作区",
-    refs: ["tag: v0.5.1"],
-  },
-];
-
-const CLI_CMD: Record<string, string> = {
-  codex: "codex app-server",
-  agy: "agy acp",
+const SAMPLE_COMMIT: GitCommitInfo = {
+  sha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+  short_sha: "a1b2c3d",
+  parents: [],
+  author: "MeshAgent Dev",
+  timestamp: Date.now() - 1_800_000,
+  message: "feat: 工作区初始化",
+  refs: ["HEAD -> main"],
 };
 
 const mkTab = (id: string, title: string, url: string, port = 9222): CdpTargetInfo => ({
@@ -61,12 +43,9 @@ const mkTab = (id: string, title: string, url: string, port = 9222): CdpTargetIn
   ws_url: `ws://127.0.0.1:${port}/devtools/page/${id}`,
 });
 
-function encodeUtf8Base64(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin);
-}
+const utf8Len = (s: string) => new TextEncoder().encode(s).length;
+const toBase64 = (s: string) =>
+  btoa(Array.from(new TextEncoder().encode(s), (b) => String.fromCharCode(b)).join(""));
 
 export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
   const procKilled = new Set<number>();
@@ -75,47 +54,50 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
   const mockTabs = new Map<string, CdpTargetInfo[]>();
   const mockControl = new Map<string, "ai" | "human">();
 
-  function requireOwner(sessionId: string): string {
+  const requireOwner = (sessionId: string): string => {
     const s = deps.find(sessionId);
     if (!s) throw mockError("not_found");
     if (s.archived) throw mockError("session_archived");
     return s.parent_id ?? s.id;
-  }
-
-  function ownerTabs(owner: string): CdpTargetInfo[] {
-    return mockTabs.get(owner) ?? [];
-  }
+  };
+  const ownerTabs = (owner: string) => mockTabs.get(owner) ?? [];
+  const setOwnerTabs = (owner: string, next: CdpTargetInfo[], active: string | null) => {
+    if (next.length === 0) mockTabs.delete(owner);
+    else mockTabs.set(owner, next);
+    deps.pushEphemeral(owner, {
+      type: "web_targets_changed",
+      owner_id: owner,
+      active_target_id: active,
+    });
+  };
 
   function listDir(rel: string): FileEntry[] {
     const prefix = rel ? `${rel}/` : "";
     const dirs = new Set<string>();
     const files: FileEntry[] = [];
-    const dirtyPath = "crates/server/src/lib.rs";
     for (const [path, content] of Object.entries(SAMPLE_FILES)) {
       if (!path.startsWith(prefix)) continue;
       const rest = path.slice(prefix.length);
       const slash = rest.indexOf("/");
       if (slash >= 0) dirs.add(rest.slice(0, slash));
-      else {
+      else
         files.push({
           name: rest,
           path,
           is_dir: false,
-          size: new TextEncoder().encode(content).length,
-          ...(path === dirtyPath ? { git_status: "M" } : {}),
+          size: utf8Len(content),
+          ...(path === DIRTY_PATH ? { git_status: "M" } : {}),
         });
-      }
     }
     return [
       ...[...dirs].sort().map((name) => {
         const dirPath = `${prefix}${name}`;
-        const hasDirty = dirtyPath.startsWith(`${dirPath}/`);
         return {
           name,
           path: dirPath,
           is_dir: true,
           size: 0,
-          ...(hasDirty ? { git_status: "M" } : {}),
+          ...(DIRTY_PATH.startsWith(`${dirPath}/`) ? { git_status: "M" } : {}),
         };
       }),
       ...files.sort((a, b) => a.name.localeCompare(b.name)),
@@ -136,7 +118,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           type: "workspace_file",
           path: command.path,
           content,
-          size: new TextEncoder().encode(content).length,
+          size: utf8Len(content),
           truncated: false,
           binary: false,
           mime_type: null,
@@ -146,7 +128,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
       case "workspace_read_file_chunk": {
         const content = SAMPLE_FILES[command.path];
         if (content === undefined) throw mockError("not_found", command.path);
-        const size = new TextEncoder().encode(content).length;
+        const size = utf8Len(content);
         if (command.offset !== 0 && command.offset !== size) throw mockError("invalid_input");
         return {
           type: "file_chunk",
@@ -155,7 +137,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           revision: "sample",
           offset: command.offset,
           size,
-          data_base64: command.offset === 0 ? encodeUtf8Base64(content) : "",
+          data_base64: command.offset === 0 ? toBase64(content) : "",
         };
       }
       case "workspace_search_files": {
@@ -172,34 +154,53 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
       }
       case "workspace_git_graph": {
         const q = (command.search ?? "").trim().toLowerCase();
-        const commits = q
-          ? SAMPLE_COMMITS.filter((c) =>
-              `${c.message} ${c.short_sha} ${c.author}`.toLowerCase().includes(q),
-            )
-          : SAMPLE_COMMITS;
+        const commits =
+          q && !`${SAMPLE_COMMIT.message} ${SAMPLE_COMMIT.short_sha}`.toLowerCase().includes(q)
+            ? []
+            : [SAMPLE_COMMIT];
         return {
           type: "workspace_git_graph",
           current_branch: "main",
-          dirty_files: [{ path: "crates/server/src/lib.rs", status: "M", staged: false }],
+          dirty_files: [{ path: DIRTY_PATH, status: "M", staged: false }],
           dirty_dirs: ["crates", "crates/server", "crates/server/src"],
           repo_root: "/workspace/meshagent",
           branches: [
-            { name: "main", current: true, remote: false, ahead: 1, behind: 0 },
+            { name: "main", current: true, remote: false, ahead: 0, behind: 0 },
             { name: "origin/main", current: false, remote: true, ahead: 0, behind: 0 },
           ],
           commits,
         };
       }
-      case "workspace_git_branch_diff": {
+      case "workspace_git_diff": {
+        const file = command.path ?? DIRTY_PATH;
         return {
-          type: "workspace_git_branch_diff",
-          current_branch: "feat/demo",
-          base_ref: command.base_ref ?? "main",
-          files: [{ status: "M", path: "crates/server/src/lib.rs", additions: 2, deletions: 1 }],
-          diff: `diff --git a/crates/server/src/lib.rs b/crates/server/src/lib.rs\n--- a/crates/server/src/lib.rs\n+++ b/crates/server/src/lib.rs\n@@ -1,3 +1,4 @@\n //! Hub 核心服务端入口。\n-println!("old");\n+println!("new");\n+println!("branch");\n`,
+          type: "workspace_git_diff",
+          diff: `--- a/${file}\n+++ b/${file}\n@@ -1 +1,2 @@\n //! Hub\n+println!("updated");\n`,
           truncated: false,
         };
       }
+      case "workspace_git_branch_diff":
+        return {
+          type: "workspace_git_branch_diff",
+          current_branch: "main",
+          base_ref: command.base_ref ?? "main",
+          files: [{ status: "M", path: DIRTY_PATH, additions: 1, deletions: 0 }],
+          diff: "",
+          truncated: false,
+        };
+      case "workspace_git_commit":
+        return {
+          type: "workspace_git_commit",
+          sha: SAMPLE_COMMIT.sha,
+          author: SAMPLE_COMMIT.author,
+          timestamp: SAMPLE_COMMIT.timestamp,
+          message: SAMPLE_COMMIT.message,
+          files: command.path
+            ? []
+            : [{ status: "M", path: DIRTY_PATH, additions: 1, deletions: 0 }],
+          diff: "",
+          truncated: false,
+        };
       case "workspace_worktree_list":
         return {
           type: "workspace_worktrees",
@@ -207,10 +208,10 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
             {
               path: "/workspace/meshagent",
               branch: "main",
-              head_sha: "a1b2c3d4e5f6",
+              head_sha: "a1b2c3d",
               is_main: true,
               is_managed: false,
-              dirty: true,
+              dirty: false,
               active_sessions: 1,
             },
           ],
@@ -218,9 +219,9 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
       case "workspace_worktree_create":
         return {
           type: "workspace_worktree_created",
-          path: `/workspace/meshagent/.meshagent-worktrees/${(command.branch_name ?? "wt-demo").replaceAll("/", "-")}`,
-          branch: command.branch_name ?? "wt-demo",
-          head_sha: "a1b2c3d4e5f6",
+          path: `/workspace/meshagent/.meshagent-worktrees/${(command.branch_name ?? "wt").replaceAll("/", "-")}`,
+          branch: command.branch_name ?? "wt",
+          head_sha: "a1b2c3d",
           is_main: false,
           is_managed: true,
           dirty: false,
@@ -230,57 +231,30 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         return { type: "workspace_worktree_removed", removed: true };
       case "workspace_worktree_prune":
         return { type: "workspace_worktree_pruned", removed: [], skipped: [] };
-      case "workspace_git_diff": {
-        const file = command.path ?? "crates/server/src/lib.rs";
-        return {
-          type: "workspace_git_diff",
-          diff: `--- a/${file}\n+++ b/${file}\n@@ -1,2 +1,3 @@\n //! Hub 核心服务端入口。\n+println!("updated");\n`,
-          truncated: false,
-        };
-      }
-      case "workspace_git_commit": {
-        const commit = SAMPLE_COMMITS.find((c) => c.sha === command.sha) ?? SAMPLE_COMMITS[0]!;
-        const target = command.path ?? "crates/server/src/lib.rs";
-        return {
-          type: "workspace_git_commit",
-          sha: commit.sha,
-          author: commit.author,
-          timestamp: commit.timestamp,
-          message: commit.message,
-          files: command.path
-            ? []
-            : [{ status: "M", path: "crates/server/src/lib.rs", additions: 12, deletions: 3 }],
-          diff: `diff --git a/${target} b/${target}\n--- a/${target}\n+++ b/${target}\n@@ -1,3 +1,5 @@\n //! Hub 核心服务端入口。\n+pub async fn start_server() {}\n`,
-          truncated: false,
-        };
-      }
-      case "session_process_tree": {
-        const provider = deps.find(command.session_id)?.provider;
-        const base: SessionProcessEntry[] = [
-          {
-            pid: 4100,
-            ppid: 1,
-            command: (provider && CLI_CMD[provider]) || provider || "agent",
-            cpu_percent_tenths: 12,
-            memory_bytes: 98 * 1024 * 1024,
-            elapsed: "12:04",
-            is_root: true,
-          },
-          {
-            pid: 4188,
-            ppid: 4100,
-            command: "cargo test -p mesh-server --lib",
-            cpu_percent_tenths: 45,
-            memory_bytes: 214 * 1024 * 1024,
-            elapsed: "00:32",
-            is_root: false,
-          },
-        ];
+      case "session_process_tree":
         return {
           type: "session_process_tree",
-          processes: base.filter((p) => !procKilled.has(p.pid)),
+          processes: [
+            {
+              pid: 4100,
+              ppid: 1,
+              command: deps.find(command.session_id)?.provider ?? "agent",
+              cpu_percent_tenths: 10,
+              memory_bytes: 98 * 1024 * 1024,
+              elapsed: "01:00",
+              is_root: true,
+            },
+            {
+              pid: 4188,
+              ppid: 4100,
+              command: "cargo test -p mesh-server --lib",
+              cpu_percent_tenths: 45,
+              memory_bytes: 214 * 1024 * 1024,
+              elapsed: "00:32",
+              is_root: false,
+            },
+          ].filter((p) => !procKilled.has(p.pid)),
         };
-      }
       case "kill_session_process":
         procKilled.add(command.pid);
         return { type: "ok" };
@@ -294,7 +268,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
               id: "bg-demo01",
               name: "监控发布流水线",
               kind: "command",
-              command: "gh run watch --exit-status",
+              command: "watch",
               status: stopped ? "stopped" : "running",
               pid: 5120,
               exit_code: null,
@@ -309,7 +283,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         return {
           type: "bg_task_log",
           task_id: command.task_id,
-          log: "正在监听 GitHub Actions 流水线...\n✓ CI passed\n⏳ Release build in progress...\n",
+          log: "正在监听 GitHub Actions 流水线...\n✓ CI passed\n",
           truncated: false,
         };
       case "bg_task_stop":
@@ -325,76 +299,43 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           size_bytes: 68,
         };
       case "web_browser_status": {
-        const allTargets = [...mockTabs.values()].flat();
-        return {
-          type: "web_browser",
-          port: allTargets.length > 0 ? 9222 : 0,
-          targets: allTargets,
-        };
+        const targets = [...mockTabs.values()].flat();
+        return { type: "web_browser", port: targets.length > 0 ? 9222 : 0, targets };
       }
-      case "web_browser_close": {
-        const owner = requireOwner(command.session_id);
-        mockTabs.delete(owner);
-        deps.pushEphemeral(owner, {
-          type: "web_targets_changed",
-          owner_id: owner,
-          active_target_id: null,
-        });
+      case "web_browser_close":
+        setOwnerTabs(requireOwner(command.session_id), [], null);
         return { type: "ok" };
-      }
       case "web_browser_ensure": {
         const owner = requireOwner(command.session_id);
         let tabs = ownerTabs(owner);
         if (tabs.length === 0) {
-          tabSeq += 1;
-          tabs = [mkTab(`tab-${tabSeq}`, "MeshAgent Preview", "https://example.com/")];
+          tabs = [mkTab(`tab-${++tabSeq}`, "MeshAgent Preview", "https://example.com/")];
           mockTabs.set(owner, tabs);
         }
         return { type: "web_browser", port: 9222, targets: tabs };
       }
-      case "web_cdp_targets": {
-        const owner = requireOwner(command.session_id);
-        return { type: "web_cdp_targets", targets: ownerTabs(owner) };
-      }
+      case "web_cdp_targets":
+        return { type: "web_cdp_targets", targets: ownerTabs(requireOwner(command.session_id)) };
       case "web_cdp_new_tab": {
         const owner = requireOwner(command.session_id);
-        tabSeq += 1;
         const created = mkTab(
-          `tab-${tabSeq}`,
+          `tab-${++tabSeq}`,
           command.url || "新标签页",
           command.url || "about:blank",
           command.port,
         );
-        mockTabs.set(owner, [...ownerTabs(owner), created]);
-        deps.pushEphemeral(owner, {
-          type: "web_targets_changed",
-          owner_id: owner,
-          active_target_id: created.id,
-        });
+        setOwnerTabs(owner, [...ownerTabs(owner), created], created.id);
         return { type: "web_cdp_target", ...created };
       }
       case "web_cdp_close_tab": {
         const owner = requireOwner(command.session_id);
-        const remaining = ownerTabs(owner).filter((t) => t.id !== command.target_id);
-        if (remaining.length === 0) mockTabs.delete(owner);
-        else mockTabs.set(owner, remaining);
-        deps.pushEphemeral(owner, {
-          type: "web_targets_changed",
-          owner_id: owner,
-          active_target_id: null,
-        });
+        setOwnerTabs(
+          owner,
+          ownerTabs(owner).filter((t) => t.id !== command.target_id),
+          null,
+        );
         return { type: "ok" };
       }
-      case "web_browser_focus":
-      case "web_cdp_attach":
-      case "web_cdp_set_file_input":
-        requireOwner(command.session_id);
-        return { type: "ok" };
-      case "web_cdp_resize":
-      case "web_cdp_detach":
-      case "web_cdp_input":
-      case "web_cdp_navigate":
-        return { type: "ok" };
       case "web_cdp_extract_selection":
         return { type: "web_cdp_text", text: "MeshAgent Preview" };
       case "web_control_get": {
@@ -413,13 +354,20 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           session_id: owner,
           holder: command.holder,
           updated_at: Date.now(),
-          ...(command.holder === "human"
-            ? { reason: "用户正在亲自操作网页，请等待交还控制权后再继续写操作" }
-            : {}),
+          ...(command.holder === "human" ? { reason: "用户正在亲自操作网页" } : {}),
         };
         deps.pushEphemeral(owner, { type: "web_control_changed", state });
         return { type: "web_control", ...state };
       }
+      case "web_browser_focus":
+      case "web_cdp_attach":
+      case "web_cdp_set_file_input":
+        requireOwner(command.session_id);
+        return { type: "ok" };
+      case "web_cdp_resize":
+      case "web_cdp_detach":
+      case "web_cdp_input":
+      case "web_cdp_navigate":
       case "web_cdp_frame_ack":
       case "web_cdp_handle_dialog":
       case "web_cdp_select_option":

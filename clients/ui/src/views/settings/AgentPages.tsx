@@ -20,7 +20,7 @@ import { filterVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { AutoCompactSpec, ProviderKind } from "../../state/types";
 import { Delegation } from "./Delegation";
-import { Card, EmptyRow, Group, Row, Value } from "./parts";
+import { Card, EmptyRow, Group, ModelCheckRow, Row, Value } from "./parts";
 import agentStyles from "./AgentPages.module.css";
 import styles from "./Settings.module.css";
 
@@ -234,56 +234,37 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
                   const checked = isEnabled(m.id);
                   const pinnedNow = isPinned(m.id);
                   return (
-                    <div
+                    <ModelCheckRow
                       key={m.id}
-                      className={
-                        checked
-                          ? agentStyles.modelRow
-                          : `${agentStyles.modelRow} ${agentStyles.modelRowOff}`
+                      label={m.label}
+                      checked={checked}
+                      disabled={!canEdit || modelBusy}
+                      extra={m.supports_image ? null : <Tag>不收图片</Tag>}
+                      onToggle={() =>
+                        void runModelEdit(() => toggleProviderModel(provider.kind, m.id))
                       }
-                    >
-                      <button
-                        type="button"
-                        role="checkbox"
-                        aria-checked={checked}
-                        disabled={!canEdit || modelBusy}
-                        className={agentStyles.modelCheck}
-                        onClick={() =>
-                          void runModelEdit(() => toggleProviderModel(provider.kind, m.id))
-                        }
-                      >
-                        <span
-                          className={
-                            checked
-                              ? `${agentStyles.modelBox} ${agentStyles.modelBoxOn}`
-                              : agentStyles.modelBox
-                          }
-                        >
-                          {checked ? <Icon name="check" size={12} /> : null}
-                        </span>
-                        <span className={agentStyles.modelName}>{m.label}</span>
-                        {m.supports_image ? null : <Tag>不收图片</Tag>}
-                      </button>
-                      {checked ? (
-                        <button
-                          type="button"
-                          disabled={!canEdit || modelBusy}
-                          aria-label={pinnedNow ? `取消置顶 ${m.label}` : `置顶 ${m.label}`}
-                          aria-pressed={pinnedNow}
-                          title={pinnedNow ? "取消置顶" : "置顶常用"}
-                          className={
-                            pinnedNow
-                              ? `${agentStyles.pinBtn} ${agentStyles.pinBtnOn}`
-                              : agentStyles.pinBtn
-                          }
-                          onClick={() =>
-                            void runModelEdit(() => togglePinnedModel(provider.kind, m.id))
-                          }
-                        >
-                          <Icon name="pin" size={12} />
-                        </button>
-                      ) : null}
-                    </div>
+                      trailing={
+                        checked ? (
+                          <button
+                            type="button"
+                            disabled={!canEdit || modelBusy}
+                            aria-label={pinnedNow ? `取消置顶 ${m.label}` : `置顶 ${m.label}`}
+                            aria-pressed={pinnedNow}
+                            title={pinnedNow ? "取消置顶" : "置顶常用"}
+                            className={
+                              pinnedNow
+                                ? `${agentStyles.pinBtn} ${agentStyles.pinBtnOn}`
+                                : agentStyles.pinBtn
+                            }
+                            onClick={() =>
+                              void runModelEdit(() => togglePinnedModel(provider.kind, m.id))
+                            }
+                          >
+                            <Icon name="pin" size={12} />
+                          </button>
+                        ) : undefined
+                      }
+                    />
                   );
                 })
               )}

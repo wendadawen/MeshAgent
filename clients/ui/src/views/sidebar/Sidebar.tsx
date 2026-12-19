@@ -1,6 +1,6 @@
 // 左侧栏：Hub、新建会话、搜索、待处理、会话列表、已归档抽屉与设置入口。
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, Segmented, StatusDot } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
@@ -13,7 +13,6 @@ import { useMesh } from "../../state/store";
 import { openDialog, openSettings } from "../../state/ui";
 import { isActiveTopSession, SessionList, type SessionViewFilter } from "./SessionList";
 import { SessionRow, SidebarActiveCtx } from "./SessionRow";
-import { SidebarFab } from "./SidebarFab";
 import { HubMenu, InboxMenu } from "./SidebarMenus";
 import { SidebarVirtualList } from "./SidebarVirtualList";
 import styles from "./Sidebar.module.css";
@@ -240,5 +239,69 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
         )}
       </div>
     </SidebarActiveCtx.Provider>
+  );
+}
+
+const COMPACT_SCROLL_THRESHOLD = 16;
+const DIRECTION_DELTA = 4;
+const IDLE_EXPAND_MS = 650;
+
+/** 移动端侧栏悬浮新建按钮：下滚缩圆为纯图标，回顶或停顿后恢复展开。 */
+export function SidebarFab(props: {
+  scrollRef: RefObject<HTMLDivElement | null>;
+  disabled?: boolean;
+  onClick: () => void;
+}) {
+  const { scrollRef } = props;
+  const [compact, setCompact] = useState(false);
+  const lastTopRef = useRef(0);
+  const idleTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    lastTopRef.current = el.scrollTop;
+    const clearIdle = () => {
+      if (idleTimerRef.current !== null) {
+        window.clearTimeout(idleTimerRef.current);
+        idleTimerRef.current = null;
+      }
+    };
+    const onScroll = () => {
+      const top = el.scrollTop;
+      const delta = top - lastTopRef.current;
+      lastTopRef.current = top;
+      clearIdle();
+      if (top <= COMPACT_SCROLL_THRESHOLD) {
+        setCompact(false);
+        return;
+      }
+      if (delta > DIRECTION_DELTA) setCompact(true);
+      else if (delta < -DIRECTION_DELTA) setCompact(false);
+      idleTimerRef.current = window.setTimeout(() => {
+        idleTimerRef.current = null;
+        setCompact(false);
+      }, IDLE_EXPAND_MS);
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      clearIdle();
+    };
+  }, [scrollRef]);
+
+  return (
+    <button
+      type="button"
+      className={compact ? `${styles.fab} ${styles.fabCompact}` : styles.fab}
+      data-compact={compact ? "true" : undefined}
+      disabled={props.disabled}
+      aria-label="新建会话"
+      title="新建会话"
+      onClick={props.onClick}
+    >
+      <Icon name="compose" size={18} />
+      <span className={styles.fabLabel}>新建</span>
+    </button>
   );
 }

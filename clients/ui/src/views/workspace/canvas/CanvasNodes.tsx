@@ -109,6 +109,20 @@ function svgAttrValue(key: string, value: string | number): string | number | un
   return value.length <= 30000 ? value : undefined;
 }
 
+const BOX_CLASSES: Record<string, string | undefined> = {
+  Stack: styles.stack,
+  Row: styles.row,
+  Grid: styles.grid,
+  CardBody: styles.cardBody,
+};
+const TAG_WRAPPERS: Record<string, [keyof HTMLElementTagNameMap, string | undefined]> = {
+  H1: ["h1", styles.h1],
+  H2: ["h2", styles.h2],
+  H3: ["h3", styles.h3],
+  Code: ["code", styles.code],
+};
+const RAW_HTML_TAGS = new Set("div span strong em p small label pre ul ol li".split(" "));
+
 function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasRenderer }) {
   const p = node.props;
   const content = (value: unknown) => <CanvasContent value={value} renderer={renderer} />;
@@ -156,35 +170,32 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
     onBlur: eventId(p.onBlur) ? () => send("onBlur", { eventType: "focus" }) : undefined,
   };
 
+  if (Object.hasOwn(BOX_CLASSES, node.type)) return box(BOX_CLASSES[node.type]);
+  if (Object.hasOwn(TAG_WRAPPERS, node.type)) {
+    const [tag, cls] = TAG_WRAPPERS[node.type]!;
+    return createElement(tag, { ref: apply, className: `${styles.node} ${cls ?? ""}` }, children);
+  }
+  if (RAW_HTML_TAGS.has(node.type)) {
+    return createElement(
+      node.type,
+      {
+        ref: apply,
+        className: styles.node,
+        title: text(p.title) || undefined,
+        role: text(p.role) || undefined,
+        tabIndex: p.tabIndex === 0 || p.tabIndex === -1 ? p.tabIndex : undefined,
+        "data-canvas-view": viewId,
+        ...rawEvents,
+      },
+      children,
+    );
+  }
+
   switch (node.type) {
-    case "Stack":
-      return box(styles.stack);
-    case "Row":
-      return box(styles.row);
-    case "Grid":
-      return box(styles.grid);
     case "Divider":
       return <hr ref={apply} className={`${styles.node} ${styles.divider}`} />;
     case "Spacer":
       return <span className={styles.spacer} />;
-    case "H1":
-      return (
-        <h1 ref={apply} className={`${styles.node} ${styles.h1}`}>
-          {children}
-        </h1>
-      );
-    case "H2":
-      return (
-        <h2 ref={apply} className={`${styles.node} ${styles.h2}`}>
-          {children}
-        </h2>
-      );
-    case "H3":
-      return (
-        <h3 ref={apply} className={`${styles.node} ${styles.h3}`}>
-          {children}
-        </h3>
-      );
     case "Text":
       return (
         <span
@@ -196,12 +207,6 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
         >
           {children}
         </span>
-      );
-    case "Code":
-      return (
-        <code ref={apply} className={`${styles.node} ${styles.code}`}>
-          {children}
-        </code>
       );
     case "Link":
     case "a":
@@ -250,8 +255,6 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
           <span className={styles.trailing}>{content(p.trailing)}</span>
         </div>,
       );
-    case "CardBody":
-      return box(styles.cardBody);
     case "Button":
     case "IconButton":
       return (
@@ -474,30 +477,6 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
     case "LineChart":
     case "PieChart":
       return <CanvasChart type={node.type} props={p} />;
-    case "div":
-    case "span":
-    case "strong":
-    case "em":
-    case "p":
-    case "small":
-    case "label":
-    case "pre":
-    case "ul":
-    case "ol":
-    case "li":
-      return createElement(
-        node.type,
-        {
-          ref: apply,
-          className: styles.node,
-          title: text(p.title) || undefined,
-          role: text(p.role) || undefined,
-          tabIndex: p.tabIndex === 0 || p.tabIndex === -1 ? p.tabIndex : undefined,
-          "data-canvas-view": viewId,
-          ...rawEvents,
-        },
-        children,
-      );
     default: {
       if (!svgTags.has(node.type))
         return <span className={styles.unsupported}>画布包含尚不支持的组件 {node.type}</span>;

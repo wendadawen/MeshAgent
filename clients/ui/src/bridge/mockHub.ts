@@ -1,11 +1,11 @@
-// 浏览器模拟桥的 Hub 侧：本 Link 保存的 Hub、同机 Hub 启停、配对、Link 管理、Hub 设置与外置 MCP。
+// 浏览器模拟桥的 Hub 侧：本 Link 保存的 Hub、同机 Hub 启停、配对、Link 管理与 Hub 设置。
 
 import type {
   Command,
-  Event,
-  EventEnvelope,
   ErrorCode,
   ErrorPayload,
+  Event,
+  EventEnvelope,
   ExternalMcpServer,
   HubSettings,
   LinkInfo,
@@ -15,7 +15,6 @@ import type {
 import type { HubEntry, HubNetworkPatch, LocalHubStatus } from "./interface";
 import { MOCK_DATA_DIR, MOCK_LOG_PATH } from "./mockData";
 
-/** 模拟桥与真实通信桥一致，失败时以错误载荷拒绝。 */
 export function mockError(code: ErrorCode, detail = ""): ErrorPayload {
   return { code, detail };
 }
@@ -23,19 +22,16 @@ export function mockError(code: ErrorCode, detail = ""): ErrorPayload {
 export const MOCK_HUB_ID = "mock-hub";
 const FIRST_CODE = "ma1-mock-first";
 const LINK_NAME = "MacBook Pro";
-const RESERVED_MCP_TEAM = /^mesh_team($|[_-])/;
-const RESERVED_MCP_BG = /^mesh_bg($|[_-])/;
-const RESERVED_MCP_BROWSER = /^browser($|[_-])/;
 
-function stripRelayUrl(raw: string): string | null {
-  return raw.trim().split("?")[0]?.replace(/\/+$/, "") || null;
-}
+const stripRelayUrl = (raw: string): string | null =>
+  raw.trim().split("?")[0]?.replace(/\/+$/, "") || null;
 
 function cleanModels(raw: HubSettings["delegated_models"]): HubSettings["delegated_models"] {
-  const entries = Object.entries(raw)
-    .map(([k, ids]) => [k, [...new Set((ids ?? []).map((id) => id.trim()).filter(Boolean))]])
-    .filter(([, ids]) => (ids as string[]).length > 0);
-  return Object.fromEntries(entries);
+  return Object.fromEntries(
+    Object.entries(raw)
+      .map(([k, ids]) => [k, [...new Set((ids ?? []).map((id) => id.trim()).filter(Boolean))]])
+      .filter(([, ids]) => (ids as string[]).length > 0),
+  );
 }
 
 function cleanCompact(raw: HubSettings["auto_compact"]): HubSettings["auto_compact"] {
@@ -57,12 +53,12 @@ function cleanCompact(raw: HubSettings["auto_compact"]): HubSettings["auto_compa
       out[key] = `${Number(percent[1])}%`;
       continue;
     }
-    const number = value.replace(/[,_]/g, "");
-    const scaled = /^([+]?([0-9]+\.?[0-9]*|\.[0-9]+)(?:e[+-]?\d+)?)\s*([km])$/i.exec(number);
+    const num = value.replace(/[,_]/g, "");
+    const scaled = /^([+]?([0-9]+\.?[0-9]*|\.[0-9]+)(?:e[+-]?\d+)?)\s*([km])$/i.exec(num);
     const tokens = scaled
       ? Math.round(Number(scaled[1]) * (scaled[3]?.toLowerCase() === "k" ? 1000 : 1e6))
-      : /^\+?\d+$/.test(number)
-        ? Number(number)
+      : /^\+?\d+$/.test(num)
+        ? Number(num)
         : 0;
     if (tokens < (key === "claude" ? 100000 : 1000) || tokens > 100000000)
       throw mockError("invalid_input", "自动压缩策略无效");
@@ -102,7 +98,6 @@ interface MockHub {
   updateHubNetwork(hubId: string, patch: HubNetworkPatch): HubEntry;
   localHubStatus(): LocalHubStatus;
   startLocalHub(): void;
-  /** Hub 侧指令；不归 Hub 侧处理的返回 null。 */
   answer(command: Command): Reply | null;
 }
 
@@ -133,7 +128,7 @@ export function createMockHub(
     relayUrl: settings.relay_url,
     networkMode: "auto",
   });
-  const self = () => links.find((link) => link.id === selfId) ?? null;
+  const self = () => links.find((l) => l.id === selfId) ?? null;
   const setRunning = (next: boolean) => {
     running = next;
     onRunningChange();
@@ -148,7 +143,7 @@ export function createMockHub(
     const link: LinkInfo = { id: crypto.randomUUID(), name: LINK_NAME, last_seen_at: Date.now() };
     links = [...links, link];
     selfId = link.id;
-    saved = [...saved.filter((hub) => hub.hubId !== MOCK_HUB_ID), entry()];
+    saved = [...saved.filter((h) => h.hubId !== MOCK_HUB_ID), entry()];
     return entry();
   }
 
@@ -235,27 +230,18 @@ export function createMockHub(
         return { type: "external_mcps", servers: externalMcps };
       case "save_external_mcp": {
         const clean = command.server.name.trim();
-        const lower = clean.toLowerCase();
-        if (!clean) throw mockError("invalid_input", "MCP 名称不能为空");
-        if (RESERVED_MCP_TEAM.test(lower))
-          throw mockError("invalid_input", "mesh_team 为内置总控保留名称");
-        if (RESERVED_MCP_BG.test(lower))
-          throw mockError("invalid_input", "mesh_bg 为内置后台任务保留名称");
-        if (RESERVED_MCP_BROWSER.test(lower))
-          throw mockError("invalid_input", "browser 为内置浏览器保留名称");
+        if (!clean) throw mockError("invalid_input");
         externalMcps = [
           ...externalMcps.filter((m) => m.name !== clean),
           { ...command.server, name: clean },
-        ].sort((a, b) => a.name.localeCompare(b.name));
+        ];
         onInvalidate?.("mcps");
         return { type: "external_mcps", servers: externalMcps };
       }
-      case "delete_external_mcp": {
-        if (!externalMcps.some((m) => m.name === command.name)) throw mockError("not_found");
+      case "delete_external_mcp":
         externalMcps = externalMcps.filter((m) => m.name !== command.name);
         onInvalidate?.("mcps");
         return { type: "external_mcps", servers: externalMcps };
-      }
       default:
         return null;
     }
@@ -275,19 +261,18 @@ export function createMockHub(
     listHubs: () => [...saved],
     pairHub,
     removeHub: (hubId) => {
-      saved = saved.filter((hub) => hub.hubId !== hubId);
+      saved = saved.filter((h) => h.hubId !== hubId);
     },
     updateHubNetwork: (hubId, patch) => {
-      const target = saved.find((hub) => hub.hubId === hubId);
+      const target = saved.find((h) => h.hubId === hubId);
       if (!target) throw mockError("hub_not_found");
-      const relayUrl =
-        patch.relayUrl !== undefined ? stripRelayUrl(patch.relayUrl ?? "") : target.relayUrl;
       const next: HubEntry = {
         ...target,
         networkMode: patch.networkMode ?? target.networkMode,
-        relayUrl,
+        relayUrl:
+          patch.relayUrl !== undefined ? stripRelayUrl(patch.relayUrl ?? "") : target.relayUrl,
       };
-      saved = saved.map((hub) => (hub.hubId === hubId ? next : hub));
+      saved = saved.map((h) => (h.hubId === hubId ? next : h));
       return next;
     },
     localHubStatus: () => ({
@@ -300,7 +285,6 @@ export function createMockHub(
   };
 }
 
-/** 与 Hub 一样，只返回仍需真人处理的请求，不读取模拟历史。 */
 export function mockPending(
   runs: ReadonlyMap<string, { pending?: Event }>,
   archived: (id: string) => boolean,
@@ -319,7 +303,6 @@ export function mockPending(
   return reply;
 }
 
-/** 同一 get_session 请求依靠游标区分首屏详情与轻量历史页。 */
 export function mockHistoryPage(
   history: EventEnvelope[],
   sessionId: string,

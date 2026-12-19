@@ -1,15 +1,16 @@
 // 单文件预览内嵌 Git Diff 视图：支持忽略空白（-w）、双栏行号选行引用与行内批注暂存回流。
 
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useState } from "react";
 import { DiffLines, type DiffLineClickInfo } from "../../components/DiffLines";
-import { Button } from "../../components/controls";
-import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { errorText, toError } from "../../state/errors";
 import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
 import { useMesh } from "../../state/store";
 import { loadGitDiff } from "../../state/workspace";
+import { useHubSlotGuard } from "../hooks";
+import { IgnoreWsToggle } from "./GitHeaderExtras";
 import { ReviewBatchDock, ReviewSelectionBar } from "./ReviewQuoteBar";
 import styles from "./FilesTab.module.css";
+import chrome from "./workspaceChrome.module.css";
 
 interface DiffState {
   loading: boolean;
@@ -36,19 +37,14 @@ export const FileDiffView = memo(function FileDiffView(props: {
     staged: preferStaged,
     error: null,
   });
-  const reqRef = useRef(0);
+  const guard = useHubSlotGuard<"diff">(hubId);
 
   useEffect(() => {
     setSelection(null);
   }, [path, ignoreWs, refreshTick]);
 
   useEffect(() => {
-    let alive = true;
-    const epoch = currentHubEpoch();
-    const seq = (reqRef.current += 1);
-    const valid = () =>
-      alive && isHubEpoch(epoch) && useMesh.getState().hubId === hubId && reqRef.current === seq;
-
+    const valid = guard.begin("diff");
     setState((prev) => ({ ...prev, loading: true, error: null }));
     void (async () => {
       try {
@@ -67,13 +63,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
             res = fallback;
           }
         }
-        setState({
-          loading: false,
-          diff: res.diff,
-          truncated: res.truncated,
-          staged,
-          error: null,
-        });
+        setState({ loading: false, diff: res.diff, truncated: res.truncated, staged, error: null });
       } catch (err) {
         if (!valid()) return;
         setState({
@@ -86,36 +76,26 @@ export const FileDiffView = memo(function FileDiffView(props: {
       }
     })();
 
-    return () => {
-      alive = false;
-      reqRef.current += 1;
-    };
-  }, [hubId, sessionId, path, preferStaged, ignoreWs, refreshTick]);
+    return () => guard.invalidate("diff");
+  }, [guard, hubId, sessionId, path, preferStaged, ignoreWs, refreshTick]);
 
   const handleLineClick = useCallback((info: DiffLineClickInfo) => {
     setSelection((prev) => nextLineSelection(prev, info.filePath, info.line, info.shiftKey));
   }, []);
 
   if (state.loading) {
-    return <div className={styles.empty}>正在加载 Diff…</div>;
+    return <div className={chrome.paneEmpty}>正在加载 Diff…</div>;
   }
   if (state.error) {
-    return <div className={styles.empty}>加载 Diff 失败：{state.error}</div>;
+    return <div className={chrome.paneEmpty}>加载 Diff 失败：{state.error}</div>;
   }
 
   return (
-    <div className={styles.diffWrap}>
+    <div className={chrome.paneFlex}>
       <div className={styles.diffMeta}>
         <span>{state.staged ? "已暂存变更" : "工作区变更"}</span>
-        {state.truncated ? <span className={styles.truncChip}>已截断</span> : null}
-        <Button
-          size="xs"
-          variant={ignoreWs ? "primary" : "ghost"}
-          aria-pressed={ignoreWs}
-          onClick={() => setIgnoreWs((v) => !v)}
-        >
-          忽略空白
-        </Button>
+        {state.truncated ? <span className={chrome.miniChip}>已截断</span> : null}
+        <IgnoreWsToggle active={ignoreWs} onToggle={() => setIgnoreWs((v) => !v)} />
       </div>
       {selection ? (
         <ReviewSelectionBar
@@ -125,7 +105,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
         />
       ) : null}
       {!state.diff.trim() ? (
-        <div className={styles.empty}>{ignoreWs ? "忽略空白后暂无差异" : "暂无文本差异"}</div>
+        <div className={chrome.paneEmpty}>{ignoreWs ? "忽略空白后暂无差异" : "暂无文本差异"}</div>
       ) : (
         <DiffLines
           diff={state.diff}

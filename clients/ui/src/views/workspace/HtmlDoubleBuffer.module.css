@@ -1,11 +1,6 @@
 /* HTML 双缓冲预览层：前台可见、后台预载帧透明不可交互，外链安全确认条悬浮底部。 */
 
 .root {
-  position: relative;
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-height: 0;
   background: var(--color-surface);
 }
 
@@ -37,16 +32,6 @@
   pointer-events: none;
 }
 
-.empty {
-  display: flex;
-  flex: 1;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-  color: var(--color-text-3);
-  font-size: var(--fs-sm);
-}
-
 .banner {
   display: flex;
   flex: none;
@@ -66,11 +51,6 @@
 }
 
 .bannerText {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   font-family: var(--font-mono);
 }
 

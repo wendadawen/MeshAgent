@@ -11,10 +11,11 @@ import {
   formatFileMention,
   gitStatusTitle,
   resolveCompactFolderChain,
+  useSymbolIcons,
   type FileTreeFilter,
 } from "./filesTreeHelpers";
-import { useSymbolIcons } from "./symbolIcons";
 import styles from "./FilesTab.module.css";
+import chrome from "./workspaceChrome.module.css";
 
 type CompactFolderResult = ReturnType<typeof resolveCompactFolderChain>;
 
@@ -149,7 +150,9 @@ export function FileTree(props: {
 
   if (!rootEntries) return null;
   if (nodes.length === 0) {
-    return <div className={styles.empty}>{filter.dirtyOnly ? "暂无未提交改动" : "目录为空"}</div>;
+    return (
+      <div className={chrome.paneEmpty}>{filter.dirtyOnly ? "暂无未提交改动" : "目录为空"}</div>
+    );
   }
 
   const visible = virtualized ? nodes.slice(start, end + 1) : nodes;

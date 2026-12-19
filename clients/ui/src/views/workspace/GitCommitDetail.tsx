@@ -11,9 +11,12 @@ import type { GitCommitDetail as GitCommitDetailData } from "../../state/types";
 import { copyText, insertToComposer, openWorkspaceFile } from "../../state/ui";
 import { formatFileMention } from "./filesTreeHelpers";
 import { FilterInput } from "./FilterInput";
+import { IgnoreWsToggle } from "./GitHeaderExtras";
 import { filterDiffByFile } from "./gitGraph";
 import { ReviewBatchDock, ReviewSelectionBar } from "./ReviewQuoteBar";
+import layout from "../../components/layout.module.css";
 import styles from "./GitTab.module.css";
+import chrome from "./workspaceChrome.module.css";
 
 export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
   sessionId: string;
@@ -44,21 +47,14 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
   );
 
   return (
-    <div className={styles.root}>
-      <div className={styles.header}>
+    <div className={chrome.root}>
+      <div className={chrome.paneHeader}>
         <IconButton title="返回" onClick={props.onClose}>
           <Icon name="back" size={14} />
         </IconButton>
-        <span className={styles.detailTitle}>{props.title}</span>
+        <span className={chrome.monoTrunc}>{props.title}</span>
         {hideIgnoreWhitespace ? null : (
-          <Button
-            size="xs"
-            variant={ignoreWhitespace ? "primary" : "ghost"}
-            aria-pressed={ignoreWhitespace}
-            onClick={props.onToggleIgnoreWhitespace}
-          >
-            忽略空白
-          </Button>
+          <IgnoreWsToggle active={ignoreWhitespace} onToggle={props.onToggleIgnoreWhitespace} />
         )}
         {path ? (
           <>
@@ -87,7 +83,7 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
       ) : null}
       <div className={styles.detailBody}>
         {truncated ? <div className={styles.sectionLabel}>前 256 KB</div> : null}
-        {props.note ? <div className={styles.empty}>{props.note}</div> : null}
+        {props.note ? <div className={chrome.paneEmpty}>{props.note}</div> : null}
         {diff ? (
           <DiffLines
             diff={diff}
@@ -106,7 +102,7 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
             onOpenFile={handleOpenFile}
           />
         ) : !props.note ? (
-          <div className={styles.empty}>
+          <div className={chrome.paneEmpty}>
             {ignoreWhitespace ? "忽略空白后无文本差异" : "无文本差异"}
           </div>
         ) : null}
@@ -175,8 +171,8 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
   );
 
   return (
-    <div className={styles.root}>
-      <div className={styles.header}>
+    <div className={chrome.root}>
+      <div className={chrome.paneHeader}>
         <IconButton title="返回" onClick={props.onClose}>
           <Icon name="back" size={14} />
         </IconButton>
@@ -191,14 +187,7 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
         <span className={styles.detailMeta}>
           {detail.author} · {relAgo(detail.timestamp, now)}
         </span>
-        <Button
-          size="xs"
-          variant={ignoreWhitespace ? "primary" : "ghost"}
-          aria-pressed={ignoreWhitespace}
-          onClick={props.onToggleIgnoreWhitespace}
-        >
-          忽略空白
-        </Button>
+        <IgnoreWsToggle active={ignoreWhitespace} onToggle={props.onToggleIgnoreWhitespace} />
       </div>
       {selection ? (
         <ReviewSelectionBar
@@ -249,7 +238,7 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
                 <span className={styles.fileStatus} data-st={f.status}>
                   {f.status}
                 </span>
-                <span className={styles.filePath}>{f.path}</span>
+                <span className={layout.truncateFlex}>{f.path}</span>
                 <span className={styles.fileStat}>
                   +{f.additions} -{f.deletions}
                 </span>
@@ -275,11 +264,11 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
         </div>
         <div className={styles.sectionLabel}>Diff{shownTruncated ? "（前 256 KB）" : ""}</div>
         {useRemoteFile && loadingFileDiff && !remoteFile ? (
-          <div className={styles.empty}>正在加载文件 Diff…</div>
+          <div className={chrome.paneEmpty}>正在加载文件 Diff…</div>
         ) : useRemoteFile && detailFileErr && !remoteFile ? (
-          <div className={styles.empty}>{detailFileErr}</div>
+          <div className={chrome.paneEmpty}>{detailFileErr}</div>
         ) : shownDiff === null ? (
-          <div className={styles.empty}>未找到该文件的文本差异</div>
+          <div className={chrome.paneEmpty}>未找到该文件的文本差异</div>
         ) : shownDiff ? (
           <DiffLines
             diff={shownDiff}
@@ -298,7 +287,7 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
             onOpenFile={handleOpenFile}
           />
         ) : (
-          <div className={styles.empty}>
+          <div className={chrome.paneEmpty}>
             {ignoreWhitespace ? "忽略空白后无文本差异" : "无文本差异"}
           </div>
         )}

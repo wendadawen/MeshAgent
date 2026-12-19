@@ -1,44 +1,11 @@
-// 浏览器模拟桥的初始数据：三家真实 CLI（Antigravity、Codex、Claude Code）、示例会话与历史事件。
+// 浏览器模拟桥的初始数据：三家 CLI（Antigravity、Codex、Claude Code）与最小示例会话。
 
-import type {
-  Reply,
-  DirEntryInfo,
-  Event,
-  ModelInfo,
-  ProviderInfo,
-  QuestionItem,
-  Session,
-} from "../protocol";
-
-type TurnUsage = NonNullable<Extract<Event, { type: "turn_finished" }>["usage"]>;
+import type { DirEntryInfo, Event, ModelInfo, ProviderInfo, Reply, Session } from "../protocol";
 
 export const HOME = "/Users/me";
 const PROJECT = `${HOME}/code/MeshAgent`;
 export const MOCK_DATA_DIR = `${HOME}/.meshagent/v4`;
 export const MOCK_LOG_PATH = `${MOCK_DATA_DIR}/server.log`;
-
-export const DEMO_USAGE: TurnUsage = {
-  input_tokens: 3200,
-  output_tokens: 420,
-  total_tokens: 3620,
-  cache_read_tokens: 2400,
-  cache_creation_tokens: 0,
-};
-
-export const DEMO_QUESTION_ITEMS: QuestionItem[] = [
-  {
-    id: "q-0",
-    prompt: "要继续修改文件吗？",
-    options: [
-      { id: "a", label: "继续修改" },
-      { id: "b", label: "先不改" },
-    ],
-    multi_select: false,
-  },
-];
-
-export const DEMO_REPLY_OK =
-  "## 结论\n\n目录结构清晰，入口在 `crates/server`：\n\n```12:15:crates/server/src/lib.rs\npub fn start() {}\n```\n\n- 共 4 个包\n- **没有**循环依赖";
 
 export function turnDoneEvent(
   turnId: string,
@@ -49,7 +16,6 @@ export function turnDoneEvent(
     durationMs: number;
     waitMs?: number;
     model?: string | null;
-    usage: TurnUsage | null;
   },
 ): Event {
   return {
@@ -75,7 +41,7 @@ export function turnDoneEvent(
               .join(" · ")
           : null,
     provider: s?.provider ?? null,
-    usage: opts.usage,
+    usage: null,
   };
 }
 
@@ -165,10 +131,7 @@ export const DIRS: Record<string, DirEntryInfo[]> = {
     { name: "code", path: `${HOME}/code` },
     { name: "Documents", path: `${HOME}/Documents` },
   ],
-  [`${HOME}/code`]: [
-    { name: "MeshAgent", path: PROJECT },
-    { name: "api-gateway", path: `${HOME}/code/api-gateway` },
-  ],
+  [`${HOME}/code`]: [{ name: "MeshAgent", path: PROJECT }],
 };
 
 export function makeSession(
@@ -211,7 +174,7 @@ export function initialSessions(): Session[] {
     }),
     makeSession({
       id: "s-codex",
-      title: "连续三次审批测试",
+      title: "审批测试",
       provider: "codex",
       model: "gpt-5",
       permission: "ask",
@@ -220,20 +183,11 @@ export function initialSessions(): Session[] {
     }),
     makeSession({
       id: "s-claude",
-      title: "迁移 schema 失败",
+      title: "迁移 schema",
       provider: "claude",
       model: "sonnet",
       status: "error",
       updated_at: ago(1500),
-    }),
-    makeSession({
-      id: "s-loose",
-      title: "Rust 生命周期",
-      provider: "agy",
-      model: "gemini-2.5-pro",
-      effort: "high",
-      cwd: null,
-      updated_at: ago(300),
     }),
     makeSession({
       id: "s-old",
@@ -246,119 +200,40 @@ export function initialSessions(): Session[] {
   ];
 }
 
-const CITATION_REPLY =
-  '配置文件在这里：\n\n```1:7:/Users/me/.gemini/config/settings.json\n{\n  "permissions": { "allow": ["ls"] }\n}\n```\n\n- `permissions.allow` 控制无需确认的命令\n- 改完后**重启会话**生效';
-
-/** 每个会话的示例历史事件。 */
+/** 最小种子历史：供模拟桥首屏及单测审批示例复用。 */
 export function seedEvents(): { sessionId: string; event: Event }[] {
-  const out: { sessionId: string; event: Event }[] = [];
-  const add = (sessionId: string, events: Event[]) =>
-    events.forEach((event) => out.push({ sessionId, event }));
-  const done = (turnId: string, ms: number, model: string): Event => ({
-    type: "turn_finished",
-    turn_id: turnId,
-    ok: true,
-    interrupted: false,
-    error: null,
-    duration_ms: ms,
-    wait_ms: 0,
-    model,
-    provider: null,
-    usage: {
-      input_tokens: 16_200,
-      output_tokens: 820,
-      total_tokens: 17_020,
-      cache_read_tokens: 12_800,
-      cache_creation_tokens: 900,
+  return [
+    { sessionId: "s-agy", event: { type: "user_message", text: "检查配置", images: [] } },
+    { sessionId: "s-agy", event: { type: "turn_started", turn_id: "c1", kind: "chat" } },
+    { sessionId: "s-agy", event: { type: "text_delta", text: "配置正常。" } },
+    {
+      sessionId: "s-agy",
+      event: turnDoneEvent("c1", undefined, {
+        ok: true,
+        interrupted: false,
+        durationMs: 1200,
+        model: "gemini-2.5-pro · high",
+      }),
     },
-  });
-  const tool = (id: string, name: string, input: string, ok: boolean, output: string): Event[] => [
-    { type: "tool_started", call_id: id, name, input_summary: input },
-    { type: "tool_finished", call_id: id, ok, output_summary: output },
-  ];
-
-  add("s-agy", [
-    { type: "user_message", text: "cli 的权限配置在哪里？", images: [] },
-    { type: "turn_started", turn_id: "c1", kind: "chat" },
-    { type: "thinking_delta", text: "先读取 Antigravity CLI 的配置文件，确认权限字段的位置。" },
-    ...tool(
-      "c1-read",
-      "read",
-      "Read /Users/me/.gemini/config/settings.json",
-      true,
-      '{\n  "permissions": { "allow": ["ls"] }\n}',
-    ),
-    { type: "text_delta", text: CITATION_REPLY },
-    done("c1", 12_400, "gemini-2.5-pro · high"),
-  ]);
-
-  const appr: Event[] = [
-    { type: "user_message", text: "连续发起 3 次权限审批", images: [] },
-    { type: "turn_started", turn_id: "x1", kind: "chat" },
-  ];
-  [
-    ["uname -m", "arm64"],
-    ["sw_vers -productVersion", "27.0"],
-    ["date +%Y-%m-%d", "2026-12-05"],
-  ].forEach(([cmd, res], i) => {
-    const id = `ap${i}`;
-    const summary = `/bin/zsh -lc '${cmd}'`;
-    appr.push(
-      {
+    {
+      sessionId: "s-codex",
+      event: {
         type: "approval_requested",
         request: {
-          id,
+          id: "ap0",
           session_id: "s-codex",
           tool_name: "shell",
-          summary,
-          detail: `第 ${i + 1} 次审批`,
+          summary: "uname -m",
+          detail: "示例审批",
           created_at: 0,
         },
       },
-      { type: "approval_resolved", approval_id: id, decision: "allow" },
-      ...tool(`x1-${i}`, "shell", summary, true, res ?? ""),
-      { type: "text_delta", text: `第 ${i + 1} 次审批通过。\n\n` },
-    );
-  });
-  appr.push(done("x1", 37_700, "gpt-5 · medium"));
-  add("s-codex", appr);
-
-  add("s-claude", [
-    { type: "user_message", text: "把 storage 的 schema 迁移到 v7。", images: [] },
-    { type: "turn_started", turn_id: "e1", kind: "chat" },
-    ...tool(
-      "e1-sh",
-      "Bash",
-      "cargo run -p mesh-server -- migrate --to 7",
-      false,
-      "error: migration 0007_threads.sql failed\n  duplicate column name: thread_id",
-    ),
-    { type: "text_delta", text: "迁移失败：`thread_id` 列已存在，需要先把迁移改为幂等写法。" },
-    {
-      type: "turn_finished",
-      turn_id: "e1",
-      ok: false,
-      interrupted: false,
-      error: { code: "turn_failed", detail: "进程退出码 101" },
-      duration_ms: 4_100,
-      wait_ms: 0,
-      model: "sonnet · high",
-      provider: "claude",
-      usage: null,
     },
-  ]);
-
-  add("s-loose", [
-    { type: "user_message", text: "什么时候必须显式写生命周期标注？", images: [] },
-    { type: "turn_started", turn_id: "l1", kind: "chat" },
     {
-      type: "text_delta",
-      text: "当函数返回引用、且编译器无法推断它借用自哪个参数时，必须显式标注：\n\n```rust\nfn longest<'a>(a: &'a str, b: &'a str) -> &'a str {\n    if a.len() > b.len() { a } else { b }\n}\n```",
+      sessionId: "s-codex",
+      event: { type: "approval_resolved", approval_id: "ap0", decision: "allow" },
     },
-    done("l1", 6_300, "gemini-2.5-pro · high"),
-  ]);
-
-  return out;
+  ];
 }
 
 export function mockProcesses(sessions: Session[]): Reply {

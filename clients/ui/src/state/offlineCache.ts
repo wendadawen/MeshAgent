@@ -320,15 +320,18 @@ async function evictOverflowTimelines(hubId: string) {
   for (const key of drop) await store.deleteTimeline(key);
 }
 
-export async function readShellCache(hubId: string | null): Promise<HubShellSnapshot | null> {
-  const cleanHub = cleanId(hubId);
-  if (!cleanHub) return null;
+async function readValidatedCache<T>(
+  cleanHub: string,
+  read: () => Promise<T | null>,
+  validate: (raw: T) => boolean,
+  remove: () => Promise<void>,
+): Promise<T | null> {
   const readGen = getHubGen(cleanHub);
   const readAllGen = globalWriteGen;
   const readSeq = getHubWriteSeq(cleanHub);
-  const raw = await backend().readShell(cleanHub);
+  const raw = await read();
   if (raw === null) return null;
-  if (!isValidShellSnapshot(raw, cleanHub)) {
+  if (!validate(raw)) {
     const canDelete =
       getHubGen(cleanHub) === readGen &&
       globalWriteGen === readAllGen &&
@@ -338,8 +341,7 @@ export async function readShellCache(hubId: string | null): Promise<HubShellSnap
       await trackHubWrite(
         cleanHub,
         async (isCurrent) => {
-          if (!isCurrent()) return;
-          await backend().deleteShell(cleanHub);
+          if (isCurrent()) await remove();
         },
         false,
       );
@@ -349,6 +351,17 @@ export async function readShellCache(hubId: string | null): Promise<HubShellSnap
   return raw;
 }
 
+export async function readShellCache(hubId: string | null): Promise<HubShellSnapshot | null> {
+  const cleanHub = cleanId(hubId);
+  if (!cleanHub) return null;
+  return readValidatedCache(
+    cleanHub,
+    () => backend().readShell(cleanHub),
+    (raw) => isValidShellSnapshot(raw, cleanHub),
+    () => backend().deleteShell(cleanHub),
+  );
+}
+
 export async function readTimelineCache(
   hubId: string | null,
   sessionId: string | null,
@@ -356,29 +369,13 @@ export async function readTimelineCache(
   const cleanHub = cleanId(hubId);
   const cleanSid = cleanId(sessionId);
   if (!cleanHub || !cleanSid) return null;
-  const readGen = getHubGen(cleanHub);
-  const readAllGen = globalWriteGen;
-  const readSeq = getHubWriteSeq(cleanHub);
-  const raw = await backend().readTimeline(cleanHub, cleanSid);
-  if (raw === null) return null;
-  if (!isValidTimelineSnapshot(raw, cleanHub, cleanSid)) {
-    const canDelete =
-      getHubGen(cleanHub) === readGen &&
-      globalWriteGen === readAllGen &&
-      getHubWriteSeq(cleanHub) === readSeq &&
-      !inFlightWrites.has(cleanHub);
-    if (canDelete) {
-      await trackHubWrite(
-        cleanHub,
-        async (isCurrent) => {
-          if (!isCurrent()) return;
-          await backend().deleteTimeline(timelineKey(cleanHub, cleanSid));
-        },
-        false,
-      );
-    }
-    return null;
-  }
+  const raw = await readValidatedCache(
+    cleanHub,
+    () => backend().readTimeline(cleanHub, cleanSid),
+    (data) => isValidTimelineSnapshot(data, cleanHub, cleanSid),
+    () => backend().deleteTimeline(timelineKey(cleanHub, cleanSid)),
+  );
+  if (!raw) return null;
   return {
     ...raw,
     timeline: { ...raw.timeline, loaded: false, loadingMore: false, loadEarlierFailed: false },

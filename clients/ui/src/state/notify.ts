@@ -33,6 +33,39 @@ export function bindNotifyPrefs(bridge: ClientBridge): () => void {
   });
 }
 
+function subscribeSessionVisibility(
+  onStore: () => void,
+  onVisibility: () => void,
+  windowListeners?: Record<string, () => void>,
+): () => void {
+  const offStore = useMesh.subscribe((state, prev) => {
+    if (
+      state.hubId !== prev.hubId ||
+      state.activeId !== prev.activeId ||
+      state.mode !== prev.mode ||
+      state.narrowView !== prev.narrowView
+    ) {
+      onStore();
+    }
+  });
+  const narrow =
+    typeof window !== "undefined" ? window.matchMedia?.(NARROW_MEDIA_QUERY) : undefined;
+  if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
+  if (typeof window !== "undefined" && windowListeners) {
+    for (const [evt, fn] of Object.entries(windowListeners)) window.addEventListener(evt, fn);
+  }
+  narrow?.addEventListener?.("change", onVisibility);
+  return () => {
+    offStore();
+    if (typeof document !== "undefined")
+      document.removeEventListener("visibilitychange", onVisibility);
+    if (typeof window !== "undefined" && windowListeners) {
+      for (const [evt, fn] of Object.entries(windowListeners)) window.removeEventListener(evt, fn);
+    }
+    narrow?.removeEventListener?.("change", onVisibility);
+  };
+}
+
 /** 同步移动端前台当前正直视的 `(hubId, sessionId)` 到原生通知层，切会话/切页/退后台时自动更新或清空。 */
 export function bindActiveSessionSync(bridge: ClientBridge): () => void {
   if (!bridge.capabilities.nativeBackgroundNotify || !bridge.syncActiveSession) {
@@ -41,7 +74,6 @@ export function bindActiveSessionSync(bridge: ClientBridge): () => void {
   const sync = bridge.syncActiveSession;
   let lastKey: string | null = null;
   let hiddenByPage = false;
-
   const push = (forceNull = false) => {
     const s = useMesh.getState();
     const visible = typeof document === "undefined" || !document.hidden;
@@ -59,49 +91,20 @@ export function bindActiveSessionSync(bridge: ClientBridge): () => void {
     lastKey = key;
     void sync(target).catch(() => undefined);
   };
-
   const onVisibility = () => push();
-  const onPageHide = () => {
-    hiddenByPage = true;
-    push(true);
-  };
-  const onPageShow = () => {
-    hiddenByPage = false;
-    push();
-  };
-  const narrow =
-    typeof window !== "undefined" ? window.matchMedia?.(NARROW_MEDIA_QUERY) : undefined;
   push();
-
-  const offStore = useMesh.subscribe((state, prev) => {
-    if (
-      state.hubId !== prev.hubId ||
-      state.activeId !== prev.activeId ||
-      state.mode !== prev.mode ||
-      state.narrowView !== prev.narrowView
-    ) {
+  const off = subscribeSessionVisibility(push, onVisibility, {
+    pagehide: () => {
+      hiddenByPage = true;
+      push(true);
+    },
+    pageshow: () => {
+      hiddenByPage = false;
       push();
-    }
+    },
   });
-  if (typeof document !== "undefined") {
-    document.addEventListener("visibilitychange", onVisibility);
-  }
-  if (typeof window !== "undefined") {
-    window.addEventListener("pagehide", onPageHide);
-    window.addEventListener("pageshow", onPageShow);
-  }
-  narrow?.addEventListener?.("change", onVisibility);
-
   return () => {
-    offStore();
-    if (typeof document !== "undefined") {
-      document.removeEventListener("visibilitychange", onVisibility);
-    }
-    if (typeof window !== "undefined") {
-      window.removeEventListener("pagehide", onPageHide);
-      window.removeEventListener("pageshow", onPageShow);
-    }
-    narrow?.removeEventListener?.("change", onVisibility);
+    off();
     if (lastKey !== "") {
       lastKey = "";
       void sync(null).catch(() => undefined);
@@ -117,28 +120,8 @@ export function bindNotifyToastCleanup(): () => void {
     if (typeof document.hasFocus === "function" && !document.hasFocus()) return;
     dismissNotifyToastsForSession(s.hubId, s.activeId);
   };
-  const offStore = useMesh.subscribe((state, prev) => {
-    if (
-      state.hubId !== prev.hubId ||
-      state.activeId !== prev.activeId ||
-      state.mode !== prev.mode ||
-      state.narrowView !== prev.narrowView
-    ) {
-      flush();
-    }
-  });
-  const narrow =
-    typeof window !== "undefined" ? window.matchMedia?.(NARROW_MEDIA_QUERY) : undefined;
-  if (typeof document !== "undefined") document.addEventListener("visibilitychange", flush);
-  if (typeof window !== "undefined") window.addEventListener("focus", flush);
-  narrow?.addEventListener?.("change", flush);
   flush();
-  return () => {
-    offStore();
-    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", flush);
-    if (typeof window !== "undefined") window.removeEventListener("focus", flush);
-    narrow?.removeEventListener?.("change", flush);
-  };
+  return subscribeSessionVisibility(flush, flush, { focus: flush });
 }
 
 /** 按本 Link 的通知开关决定是否弹应用内可点击 Toast、系统原生通知与提示音（单通道提醒，避免重复打扰）。 */

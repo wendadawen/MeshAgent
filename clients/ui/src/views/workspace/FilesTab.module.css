@@ -1,15 +1,3 @@
-.root {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  min-height: 0;
-  outline: none;
-}
-
-.root[hidden] {
-  display: none;
-}
-
 .fullscreen {
   position: fixed;
   inset: 0;
@@ -31,19 +19,7 @@
   background: var(--color-surface);
 }
 
-.toolbar {
-  display: flex;
-  flex: none;
-  gap: 6px;
-  align-items: center;
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--color-line);
-}
-
 .list {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
   padding: 6px 4px;
 }
 
@@ -135,29 +111,6 @@
   opacity: 0.5;
 }
 
-/* Git 状态统一色板变量，供行名、角标、目录圆点与预览头部复用。 */
-.root [data-git="M"] {
-  --git-fg: var(--color-warn);
-  --git-bg: var(--color-warn-soft);
-}
-
-.root [data-git="U"],
-.root [data-git="A"] {
-  --git-fg: var(--color-ok);
-  --git-bg: var(--color-ok-soft);
-}
-
-.root [data-git="R"] {
-  --git-fg: var(--color-accent);
-  --git-bg: var(--color-accent-soft);
-}
-
-.root [data-git="D"],
-.root [data-git="C"] {
-  --git-fg: var(--color-err);
-  --git-bg: var(--color-err-soft);
-}
-
 .row[data-git] .name {
   color: var(--git-fg, inherit);
 }
@@ -232,13 +185,6 @@
   color: var(--color-accent);
 }
 
-.matchPathText {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .matchPreview {
   font-family: var(--font-mono);
   font-size: var(--fs-sm);
@@ -262,26 +208,6 @@
   flex: none;
 }
 
-.previewPath {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  font-family: var(--font-mono);
-  font-size: var(--fs-sm);
-  color: var(--color-text);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.truncChip {
-  flex: none;
-  padding: 1px 6px;
-  border-radius: var(--radius-sm);
-  background: var(--color-surface-sub);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-}
-
 .extChip {
   flex: none;
   padding: 1px 6px;
@@ -301,14 +227,6 @@
   font-size: var(--fs-2xs);
   font-weight: 700;
   color: var(--git-fg, var(--color-text-3));
-}
-
-.diffWrap {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-height: 0;
-  overflow: hidden;
 }
 
 .diffMeta {
@@ -462,13 +380,6 @@
   flex: none;
   height: var(--v-h, 0px);
   pointer-events: none;
-}
-
-.empty {
-  padding: 28px 14px;
-  text-align: center;
-  font-size: var(--fs-sm);
-  color: var(--color-text-4);
 }
 
 @media (hover: hover) and (pointer: fine) {

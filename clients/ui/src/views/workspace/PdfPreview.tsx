@@ -10,11 +10,13 @@ import {
 } from "pdfjs-dist/legacy/build/pdf.mjs";
 import workerUrl from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?url";
 import { Icon } from "../../components/Icon";
+import { observeElementResize } from "../../components/asyncHooks";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Button, IconButton } from "../../components/controls";
 import { base64ToBytes } from "../../state/bytes";
 import { collectCrossNodeMatches } from "./markdownHighlight";
 import styles from "./PdfPreview.module.css";
+import chrome from "./workspaceChrome.module.css";
 
 const MAX_RENDER_PIXELS = 12_000_000;
 const MAX_RENDER_EDGE = 4096;
@@ -256,10 +258,7 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
     if (!el) return;
     const measure = () => setWidth(el.clientWidth);
     measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(el);
-    return () => observer.disconnect();
+    return observeElementResize(el, measure);
   }, []);
 
   // 离屏 Canvas 渲染 + 叠加透明可选文本层。
@@ -451,7 +450,7 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
   const outlineTitle = useMemo(() => `目录 (${outline.length})`, [outline.length]);
 
   return (
-    <div className={styles.root}>
+    <div className={chrome.paneFlex}>
       {pdf ? (
         <div className={styles.toolbar}>
           {hasOutline ? (
@@ -565,11 +564,11 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
 
         <div ref={scrollRef} className={styles.scroll} aria-busy={rendering && !error}>
           {error ? (
-            <div className={styles.message} role="alert">
+            <div className={chrome.paneEmpty} role="alert">
               PDF 预览失败：{error}
             </div>
           ) : null}
-          {rendering && !error ? <div className={styles.message}>正在加载 PDF…</div> : null}
+          {rendering && !error ? <div className={chrome.paneEmpty}>正在加载 PDF…</div> : null}
           <div ref={stageRef} className={styles.pageStage} hidden={rendering || Boolean(error)}>
             <canvas
               ref={bindCanvas}

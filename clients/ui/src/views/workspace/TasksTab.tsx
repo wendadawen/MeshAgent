@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
+import { useSlotGuard } from "../../components/asyncHooks";
 import { IconButton } from "../../components/controls";
 import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../state/concurrency";
 import { reportError, toError } from "../../state/errors";
@@ -26,6 +27,7 @@ import {
   shortProcessName,
 } from "./taskHelpers";
 import styles from "./TasksTab.module.css";
+import chrome from "./workspaceChrome.module.css";
 
 function bgStatusMeta(task: BgTaskInfo): {
   label: string;
@@ -98,12 +100,10 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   const runningBgCount = bgTasks.filter((t) => t.status === "running").length;
   const now = useNow(active && runningBgCount > 0 ? 1000 : null);
 
-  const mountedRef = useRef(true);
+  const guard = useSlotGuard();
   const ownersRef = useRef(owners);
   ownersRef.current = owners;
   const snapshotRef = useRef<Task[]>([]);
-  const seqRef = useRef({ tasks: 0, tree: 0, ownerGen: 0 });
-  const ownerGenRef = useRef(new Map<string, number>());
   const liveRef = useRef({
     confirmArmed,
     refresh: async () => undefined as void,
@@ -130,23 +130,11 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
     [disarmMissing],
   );
 
-  useEffect(() => {
-    mountedRef.current = true;
-    const ownerGen = ownerGenRef.current;
-    return () => {
-      mountedRef.current = false;
-      seqRef.current.tasks += 1;
-      seqRef.current.tree += 1;
-      ownerGen.clear();
-    };
-  }, []);
-
   const refresh = useCallback(async () => {
     if (!connected) return;
-    const seq = (seqRef.current.tasks += 1);
+    const alive = guard.begin("tasks");
     const targetOwners = [...owners];
-    const gen = (seqRef.current.ownerGen += 1);
-    for (const owner of targetOwners) ownerGenRef.current.set(owner, gen);
+    const ownerAlive = new Map(targetOwners.map((owner) => [owner, guard.begin(`owner:${owner}`)]));
     setLoading(true);
     try {
       const fetched = new Map<string, Task[]>();
@@ -157,7 +145,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
         targetOwners,
         RPC_FANOUT_CONCURRENCY,
         async (owner) => {
-          if (ownerGenRef.current.get(owner) !== gen) return;
+          if (!ownerAlive.get(owner)?.()) return;
           try {
             const tasks = await listBgTasks(owner);
             fetched.set(
@@ -173,14 +161,14 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
             }
           }
         },
-        () => mountedRef.current && seqRef.current.tasks === seq,
+        alive,
       );
-      if (!mountedRef.current || seqRef.current.tasks !== seq) return;
+      if (!alive()) return;
       for (const err of errors) reportError(err);
       const prev = snapshotRef.current;
       const next: Task[] = [];
       for (const owner of targetOwners) {
-        if (ownerGenRef.current.get(owner) === gen && fetched.has(owner)) {
+        if (ownerAlive.get(owner)?.() && fetched.has(owner)) {
           next.push(...(fetched.get(owner) ?? []));
         } else {
           next.push(...prev.filter((t) => t.owner === owner));
@@ -191,24 +179,18 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
       setTaskSnapshot(merged);
       syncTaskUi(merged);
     } finally {
-      if (mountedRef.current && seqRef.current.tasks === seq) setLoading(false);
+      if (alive()) setLoading(false);
     }
-  }, [connected, owners, syncTaskUi]);
+  }, [connected, owners, syncTaskUi, guard]);
 
   /** 增量刷新单个会话的后台任务：响应 `bg_tasks_changed` 时仅发 1 次 RPC，避免全组重拉。 */
   const refreshOwner = useCallback(
     async (owner: string) => {
       if (!connected) return;
-      const gen = (seqRef.current.ownerGen += 1);
-      ownerGenRef.current.set(owner, gen);
+      const alive = guard.begin(`owner:${owner}`);
       try {
         const tasks = await listBgTasks(owner);
-        if (
-          !mountedRef.current ||
-          ownerGenRef.current.get(owner) !== gen ||
-          !ownersRef.current.includes(owner)
-        )
-          return;
+        if (!alive() || !ownersRef.current.includes(owner)) return;
         const fresh = tasks.map((task) => ({ ...task, owner, key: taskKey(owner, task.id) }));
         const merged = sortTasks([
           ...snapshotRef.current.filter((t) => t.owner !== owner),
@@ -218,30 +200,30 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
         setTaskSnapshot(merged);
         syncTaskUi(merged);
       } catch (err) {
-        if (mountedRef.current && ownerGenRef.current.get(owner) === gen) reportError(err);
+        if (alive()) reportError(err);
       }
     },
-    [connected, syncTaskUi],
+    [connected, syncTaskUi, guard],
   );
 
   const refreshTree = useCallback(async () => {
     if (!treeOpen || !connected) return;
-    const seq = (seqRef.current.tree += 1);
+    const alive = guard.begin("tree");
     setTreeLoading(true);
     try {
       const processes = await listSessionProcessTree(session.id);
-      if (!mountedRef.current || seqRef.current.tree !== seq) return;
+      if (!alive()) return;
       setList(processes);
       disarmMissing(
         "proc:",
         processes.some((p) => procKeyOf(p.pid) === liveRef.current.confirmArmed),
       );
     } catch (err) {
-      if (mountedRef.current && seqRef.current.tree === seq) reportError(err);
+      if (alive()) reportError(err);
     } finally {
-      if (mountedRef.current && seqRef.current.tree === seq) setTreeLoading(false);
+      if (alive()) setTreeLoading(false);
     }
-  }, [session.id, connected, treeOpen, disarmMissing]);
+  }, [session.id, connected, treeOpen, disarmMissing, guard]);
 
   liveRef.current.refresh = refresh;
   liveRef.current.refreshOwner = refreshOwner;
@@ -264,9 +246,9 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
     });
     return () => {
       off();
-      seqRef.current.tasks += 1;
+      guard.invalidate("tasks");
     };
-  }, [connected, owners, refresh, refreshOwner]);
+  }, [connected, owners, refresh, refreshOwner, guard]);
 
   const runAction = async (
     key: string,
@@ -277,17 +259,17 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
     setBusyKeys((cur) => (cur.includes(key) ? cur : [...cur, key]));
     try {
       await action();
-      if (mountedRef.current) await onDone();
+      if (guard.isMounted()) await onDone();
     } catch (err) {
-      if (mountedRef.current) reportError(err);
+      if (guard.isMounted()) reportError(err);
     } finally {
-      if (mountedRef.current) setBusyKeys((cur) => cur.filter((k) => k !== key));
+      if (guard.isMounted()) setBusyKeys((cur) => cur.filter((k) => k !== key));
     }
   };
 
   const toggleTree = () => {
     if (treeOpen) {
-      seqRef.current.tree += 1;
+      guard.invalidate("tree");
       setTreeLoading(false);
       setList([]);
       setExpandedPids([]);
@@ -328,7 +310,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   const summaryText = summaryParts.length > 0 ? summaryParts.join(" · ") : "后台任务";
 
   return (
-    <div className={styles.root}>
+    <div className={chrome.root}>
       <div className={styles.header}>
         <span className={styles.summary}>{summaryText}</span>
         <IconButton
@@ -343,7 +325,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
         </IconButton>
       </div>
 
-      <div className={styles.list}>
+      <div className={`${chrome.paneList} ${styles.list}`}>
         {bgTasks.length > 0 ? (
           <div className={styles.section}>
             <div className={styles.sectionHead}>
@@ -478,7 +460,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
                             size={11}
                             className={styles.procChev}
                           />
-                          <span className={styles.procName} title={p.command}>
+                          <span className={chrome.monoTrunc} title={p.command}>
                             {shortProcessName(p.command)}
                           </span>
                           <span className={styles.procMetric}>

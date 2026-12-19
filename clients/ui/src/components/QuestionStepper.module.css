@@ -134,6 +134,17 @@
   color: var(--color-text-3);
 }
 
+.customRow {
+  display: flex;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+}
+
+.customRow .input {
+  flex: 1;
+  width: auto;
+}
+
 .input {
   width: 100%;
   min-width: 0;

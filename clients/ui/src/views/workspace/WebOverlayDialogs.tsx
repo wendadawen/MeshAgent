@@ -11,6 +11,7 @@ import type {
   WebSelectOption,
 } from "../../protocol";
 import styles from "./WebOverlayDialogs.module.css";
+import chrome from "./workspaceChrome.module.css";
 
 export interface ActiveWebDialog {
   tabId: string;
@@ -148,7 +149,7 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
             }}
           />
         ) : null}
-        <div className={styles.actions}>
+        <div className={chrome.actionsEnd}>
           {dialog.dialogType !== "alert" ? (
             <Button size="sm" variant="ghost" onClick={() => onRespondDialog(false)}>
               取消
@@ -201,7 +202,7 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
             }
           }}
         />
-        <div className={styles.actions}>
+        <div className={chrome.actionsEnd}>
           <Button size="sm" variant="ghost" onClick={onCancelFiles}>
             取消
           </Button>
@@ -263,7 +264,7 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
           })}
         </div>
         {selectMenu.multiple ? (
-          <div className={styles.actions}>
+          <div className={chrome.actionsEnd}>
             <Button size="sm" variant="primary" onClick={() => onSubmitSelect(selectedSet)}>
               应用选择
             </Button>

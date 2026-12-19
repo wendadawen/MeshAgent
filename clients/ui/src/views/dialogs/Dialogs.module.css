@@ -132,13 +132,6 @@
   white-space: nowrap;
 }
 
-.fsEmpty {
-  padding: 16px 10px;
-  font-size: var(--fs-sm);
-  color: var(--color-text-4);
-  text-align: center;
-}
-
 .fsError {
   display: flex;
   flex-direction: column;

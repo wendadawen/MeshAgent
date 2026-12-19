@@ -1,10 +1,3 @@
-.root {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  min-height: 0;
-}
-
 .header {
   display: flex;
   flex: none;
@@ -21,9 +14,6 @@
 }
 
 .list {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
   display: flex;
   flex-direction: column;
 }
@@ -293,17 +283,6 @@
   color: var(--color-text-4);
 }
 
-.procName {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  font-family: var(--font-mono);
-  font-size: var(--fs-sm);
-  color: var(--color-text);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .procMetric {
   flex: none;
   font-family: var(--font-mono);
@@ -388,7 +367,7 @@
   }
 
   .taskName,
-  .procName {
+  .procSummary > span {
     font-size: var(--fs-ui);
   }
 

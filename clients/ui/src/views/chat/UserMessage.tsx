@@ -13,7 +13,6 @@ import type { Draft } from "../../state/types";
 import { copyText, openLightbox } from "../../state/ui";
 import styles from "./Flow.module.css";
 import wakeStyles from "./SystemWake.module.css";
-import msgStyles from "./UserMessage.module.css";
 
 const LONG_MSG_CHARS = 600;
 const LONG_MSG_LINES = 10;
@@ -86,19 +85,19 @@ export const UserMessage = memo(function UserMessage({
       <ImageAttachments images={entry.images} onOpen={openLightbox} />
       {entry.text ? (
         foldable ? (
-          <div className={msgStyles.bubbleWrap} data-user-long={collapsed ? "collapsed" : "open"}>
+          <div className={wakeStyles.bubbleWrap} data-user-long={collapsed ? "collapsed" : "open"}>
             <div
               className={
                 collapsed
-                  ? `${styles.bubble} ${msgStyles.bubbleFull} ${msgStyles.collapsed}`
-                  : `${styles.bubble} ${msgStyles.bubbleFull}`
+                  ? `${styles.bubble} ${wakeStyles.bubbleFull} ${wakeStyles.collapsed}`
+                  : `${styles.bubble} ${wakeStyles.bubbleFull}`
               }
             >
               {entry.text}
             </div>
             <button
               type="button"
-              className={msgStyles.toggle}
+              className={wakeStyles.toggle}
               aria-expanded={!collapsed}
               onClick={toggleExpand}
             >

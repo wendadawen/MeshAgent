@@ -1,9 +1,9 @@
 // 「Hub」设置：Hub 服务、Link 管理、网络与中继。
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { create as createQr } from "qrcode";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
-import { QrCode } from "../../components/QrCode";
 import { useMountedRef } from "../../components/asyncHooks";
 import {
   Button,
@@ -26,7 +26,38 @@ import { useConfirmAction, useNow } from "../hooks";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import { ProcessCard } from "./ProcessCard";
 import { ServerLogModal } from "./ServerLogModal";
+import moreStyles from "./MorePages.module.css";
 import styles from "./Settings.module.css";
+
+function QrCode(props: { value: string; label?: string }) {
+  const qr = useMemo(() => {
+    if (!props.value) return null;
+    try {
+      const m = createQr(props.value, { errorCorrectionLevel: "M" }).modules;
+      const cmds: string[] = [];
+      for (let y = 0; y < m.size; y += 1) {
+        for (let x = 0; x < m.size; x += 1) {
+          if (m.data[y * m.size + x]) cmds.push(`M${x} ${y}h1v1h-1z`);
+        }
+      }
+      return { size: m.size, path: cmds.join("") };
+    } catch {
+      return null;
+    }
+  }, [props.value]);
+  if (!qr) return null;
+  return (
+    <div className={moreStyles.qrBox} role="img" aria-label={props.label ?? "二维码"}>
+      <svg
+        className={moreStyles.qrSvg}
+        viewBox={`0 0 ${qr.size} ${qr.size}`}
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        <path className={moreStyles.qrFg} d={qr.path} />
+      </svg>
+    </div>
+  );
+}
 
 const NETWORK_MODES = [
   ["auto", "自动"],

@@ -14,7 +14,9 @@ import {
   removeWorktree,
 } from "../../state/workspace";
 import { useModalBack } from "../hooks";
+import layout from "../../components/layout.module.css";
 import styles from "./WorktreeDialog.module.css";
+import chrome from "./workspaceChrome.module.css";
 
 export const WorktreeDialog = memo(function WorktreeDialog(props: {
   sessionId: string;
@@ -179,7 +181,7 @@ export const WorktreeDialog = memo(function WorktreeDialog(props: {
               {isBusySession ? "（会话运行中不可切换）" : ""}
             </span>
           </label>
-          <div className={styles.actions}>
+          <div className={chrome.actionsEnd}>
             <Button size="xs" variant="primary" disabled={busy} onClick={() => void handleCreate()}>
               创建隔离 Worktree
             </Button>
@@ -191,9 +193,9 @@ export const WorktreeDialog = memo(function WorktreeDialog(props: {
 
         <div className={styles.list}>
           {loading ? (
-            <div className={styles.empty}>正在读取 Worktree…</div>
+            <div className={chrome.paneEmpty}>正在读取 Worktree…</div>
           ) : items.length === 0 ? (
-            <div className={styles.empty}>暂无 Worktree</div>
+            <div className={chrome.paneEmpty}>暂无 Worktree</div>
           ) : (
             items.map((wt) => (
               <div key={wt.path} className={styles.item}>
@@ -207,7 +209,7 @@ export const WorktreeDialog = memo(function WorktreeDialog(props: {
                       <span className={styles.chip}>{wt.active_sessions} 个会话</span>
                     ) : null}
                   </div>
-                  <div className={styles.path} title={wt.path}>
+                  <div className={`${layout.truncate} ${styles.path}`} title={wt.path}>
                     {wt.path}
                   </div>
                 </div>
