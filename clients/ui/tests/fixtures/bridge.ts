@@ -30,6 +30,10 @@ export const DEFAULT_TEST_CAPS: BridgeCapabilities = {
   hasHardwareKeyboard: true,
 };
 
+export function testCaps(patch?: Partial<BridgeCapabilities>): BridgeCapabilities {
+  return { ...DEFAULT_TEST_CAPS, ...patch };
+}
+
 export const DEFAULT_TEST_UPDATE_STATE: UpdateState = {
   status: "idle",
   current: "0.6.5",

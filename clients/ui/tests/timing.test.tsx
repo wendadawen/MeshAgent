@@ -14,25 +14,24 @@ import {
 } from "../src/state/timing";
 import type { TurnEntry } from "../src/state/types";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
-import { testEnvelope } from "./fixtures/domain";
+import {
+  testApprovalEvent,
+  testApprovalResolvedEvent,
+  testEnvelope,
+  testTurnFinished,
+} from "./fixtures/domain";
 
 const env = (seq: number, ts: number, event: Event) => testEnvelope(seq, "s1", event, ts);
 
 const finish = (
   over: Partial<Extract<Event, { type: "turn_finished" }>> = {},
-): Extract<Event, { type: "turn_finished" }> => ({
-  type: "turn_finished",
-  turn_id: "t1",
-  ok: true,
-  interrupted: false,
-  error: null,
-  duration_ms: 2000,
-  wait_ms: 0,
-  model: "claude-4",
-  provider: "claude",
-  usage: null,
-  ...over,
-});
+): Extract<Event, { type: "turn_finished" }> =>
+  testTurnFinished("t1", true, {
+    duration_ms: 2000,
+    model: "claude-4",
+    provider: "claude",
+    ...over,
+  });
 
 const usage = (input: number, output: number, extra: Partial<TurnUsage> = {}): TurnUsage => ({
   input_tokens: input,
@@ -158,22 +157,12 @@ describe("turn timing", () => {
     const turn = foldTurn([
       env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
       env(2, 1500, { type: "tool_started", call_id: "c1", name: "bash", input_summary: "test" }),
-      env(3, 1600, {
-        type: "approval_requested",
-        request: {
-          id: "ap1",
-          session_id: "s1",
-          tool_name: "bash",
-          summary: "test",
-          detail: null,
-          created_at: 1600,
-        },
-      }),
-      env(4, 31_600, {
-        type: "approval_resolved",
-        approval_id: "ap1",
-        decision: "allow",
-      }),
+      env(
+        3,
+        1600,
+        testApprovalEvent("ap1", "s1", { tool_name: "bash", summary: "test", created_at: 1600 }),
+      ),
+      env(4, 31_600, testApprovalResolvedEvent("ap1")),
       env(5, 32_600, { type: "tool_finished", call_id: "c1", ok: true, output_summary: "ok" }),
       env(6, 33_100, { type: "text_delta", text: "第一段简短输出内容" }),
       env(7, 33_600, { type: "text_delta", text: "第二段简短输出内容用于估算" }),

@@ -6,7 +6,7 @@ import type { ClientBridge, HubEntry } from "../src/bridge/interface";
 import { createMockBridge } from "../src/bridge/mock";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import { MOCK_HUB_ID } from "../src/bridge/mockHub";
-import type { Command, ModelPrefs, Reply, Session } from "../src/protocol";
+import type { ModelPrefs, Reply } from "../src/protocol";
 import {
   openNewChat,
   selectSession,
@@ -26,7 +26,9 @@ import { useMesh } from "../src/state/store";
 import { ChatView } from "../src/views/chat/ChatView";
 import { NewChat } from "../src/views/chat/NewChat";
 import { ModelMenu } from "../src/views/composer/ModelMenu";
-import { createTestBridge, testConnectedState, testHub } from "./fixtures/bridge";
+import { testConnectedState, testHub } from "./fixtures/bridge";
+import { resetMeshState } from "./fixtures/domain";
+import { createMultiHubHarness } from "./fixtures/harness";
 
 interface HubNode {
   entry: HubEntry;
@@ -51,9 +53,6 @@ async function makeHub(
 
 function makeMultiHubBridge(nodes: HubNode[], onGetSettings?: (hubId: string) => Promise<void>) {
   const byId = new Map(nodes.map((n) => [n.entry.hubId, n]));
-  const commands: { hubId: string; command: Command }[] = [];
-  let seq = 0;
-
   const stateOf = async (hubId: string) => {
     const n = byId.get(hubId)!;
     const st = await n.mock.getHubState(MOCK_HUB_ID);
@@ -61,55 +60,33 @@ function makeMultiHubBridge(nodes: HubNode[], onGetSettings?: (hubId: string) =>
       ? { ...st, server: { ...st.server, node_id: hubId, name: n.entry.name } }
       : st;
   };
-
-  let emitBridge: (event: Parameters<Parameters<ClientBridge["subscribe"]>[0]>[0]) => void = () =>
-    undefined;
-  const emitSettings = (hubId: string) => {
-    seq += 1;
-    emitBridge({
-      kind: "envelope",
-      hubId,
-      envelope: {
-        seq,
-        ts: Date.now(),
-        session_id: null,
-        event: { type: "hub_invalidated", scope: "settings" },
+  const h = createMultiHubHarness({
+    hubs: nodes.map((n) => n.entry),
+    emitDisconnect: false,
+    bridge: {
+      base: nodes[0]!.mock,
+      getHubState: stateOf,
+      connect: async (hubId) => {
+        h.emit({ kind: "state_changed", hubId, connection: await stateOf(hubId) });
       },
-    });
-  };
-
-  const record = (
-    n: HubNode,
-    s: Pick<Session, "provider" | "model" | "effort" | "fast" | "thinking" | "context_tier">,
-  ) => {
-    n.modelPrefs = rememberModelPref(n.modelPrefs, s.provider, toModelPref(s));
-    emitSettings(n.entry.hubId);
-  };
-
-  const { bridge, emit } = createTestBridge({
-    base: nodes[0]!.mock,
-    listHubs: async () => nodes.map((n) => n.entry),
-    connect: async (hubId) => {
-      const connection = await stateOf(hubId);
-      emit({ kind: "state_changed", hubId, connection });
+      disconnect: async () => undefined,
     },
-    disconnect: async () => undefined,
-    getHubState: stateOf,
-    invoke: async (hubId, command): Promise<Reply> => {
-      commands.push({ hubId, command });
+    onInvoke: async (hubId, command): Promise<Reply> => {
       const n = byId.get(hubId)!;
       if (command.type === "get_hub_settings") {
         await onGetSettings?.(hubId);
         const reply = await n.mock.invoke(MOCK_HUB_ID, command);
-        if (reply.type !== "hub_settings") return reply;
-        return { ...reply, name: n.entry.name, model_prefs: n.modelPrefs };
+        return reply.type === "hub_settings"
+          ? { ...reply, name: n.entry.name, model_prefs: n.modelPrefs }
+          : reply;
       }
       const reply = await n.mock.invoke(MOCK_HUB_ID, command);
       if (
         (command.type === "create_session" || command.type === "switch_session_agent") &&
         reply.type === "session"
       ) {
-        record(n, reply);
+        n.modelPrefs = rememberModelPref(n.modelPrefs, reply.provider, toModelPref(reply));
+        h.emitEnvelope(n.entry.hubId, null, { type: "hub_invalidated", scope: "settings" });
       } else if (
         command.type === "set_session_model" &&
         (reply.type === "ok" || reply.type === "session")
@@ -123,30 +100,24 @@ function makeMultiHubBridge(nodes: HubNode[], onGetSettings?: (hubId: string) =>
           list.type === "sessions"
             ? list.sessions.find((x) => x.id === command.session_id)
             : undefined;
-        if (s) record(n, s);
+        if (s) {
+          n.modelPrefs = rememberModelPref(n.modelPrefs, s.provider, toModelPref(s));
+          h.emitEnvelope(n.entry.hubId, null, { type: "hub_invalidated", scope: "settings" });
+        }
       }
       return reply;
     },
   });
-  emitBridge = emit;
-
-  return { bridge, commands, emitSettings };
+  return {
+    bridge: h.bridge,
+    commands: h.invoked,
+    emitSettings: (hubId: string) =>
+      h.emitEnvelope(hubId, null, { type: "hub_invalidated", scope: "settings" }),
+  };
 }
 
 beforeEach(() => {
-  useMesh.setState({
-    hubs: [],
-    hubId: null,
-    connection: { state: "disconnected", reason: null },
-    providers: [],
-    sessions: [],
-    activeId: null,
-    newChat: null,
-    mode: "chat",
-    drafts: {},
-    modelPrefs: EMPTY_MODEL_PREFS,
-    currentLink: null,
-  });
+  resetMeshState();
   usePrefs.setState({ lastHubId: null, last: { permission: "auto", dir: null }, lastByHub: {} });
 });
 

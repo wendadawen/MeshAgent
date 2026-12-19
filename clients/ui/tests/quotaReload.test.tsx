@@ -9,22 +9,12 @@ import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { isBurnPaceFast, QuotaPopover, resolveSessionQuota } from "../src/views/chat/QuotaPopover";
 import { UsagePage } from "../src/views/settings/SettingsView";
+import { testConnectedState, testServerInfo } from "./fixtures/bridge";
 
-const connected = {
-  state: "connected" as const,
-  server: {
-    node_id: "h1",
-    name: "Hub",
-    version: "1",
-    platform: "macos",
-    data_dir: "/tmp",
-    log_path: "",
-  },
-  latestSeq: 1,
+const connected = testConnectedState("h1", "Hub", {
+  server: testServerInfo("h1", "Hub", { version: "1", data_dir: "/tmp", log_path: "" }),
   latencyMs: 1,
-  via: "lan" as const,
-  link: null,
-};
+});
 
 const disconnected = { state: "disconnected" as const, reason: null };
 

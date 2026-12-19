@@ -10,20 +10,8 @@ import type { FileContent, FileEntry, FileSearchMatch, Session } from "../src/st
 import * as workspace from "../src/state/workspace";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
-import { deferred } from "./fixtures/domain";
-
-function makeFile(path: string, content: string, extra?: Partial<FileContent>): FileContent {
-  return {
-    path,
-    content,
-    size: content.length,
-    truncated: false,
-    binary: false,
-    mime_type: null,
-    data_base64: null,
-    ...extra,
-  };
-}
+import { deferred, testFile as makeFile } from "./fixtures/domain";
+import { bootMockBridge } from "./fixtures/stubs";
 
 function makeEntry(path: string, isDir = false, size = 42): FileEntry {
   return {
@@ -43,13 +31,11 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
   let baseSession: Session;
 
   beforeEach(async () => {
-    useMesh.setState({ panels: {}, mode: "chat", toasts: [], composerInsert: null });
-    stopBoot = startConnection(createMockBridge());
-    await waitFor(() => {
-      expect(useMesh.getState().connection.state).toBe("connected");
-      expect(useMesh.getState().sessions.length).toBeGreaterThan(0);
+    const boot = await bootMockBridge({
+      mesh: { panels: {}, mode: "chat", toasts: [], composerInsert: null },
     });
-    baseSession = useMesh.getState().sessions[0]!;
+    stopBoot = boot.stop;
+    baseSession = boot.sessions[0]!;
   });
 
   afterEach(() => {

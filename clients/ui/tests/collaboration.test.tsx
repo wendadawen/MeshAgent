@@ -19,23 +19,20 @@ import * as connection from "../src/state/connection";
 import * as rpc from "../src/state/rpc";
 import { ingest, useMesh } from "../src/state/store";
 import { ChatView } from "../src/views/chat/ChatView";
-import { deferred, testEnvelope } from "./fixtures/domain";
+import {
+  deferred,
+  testApprovalEvent,
+  testEnvelope,
+  testQuestionEvent,
+  testTurnFinished,
+} from "./fixtures/domain";
+import { stubMatchMedia } from "./fixtures/stubs";
 
 const env = (seq: number, session_id: string, event: MeshEvent) =>
   testEnvelope(seq, session_id, event, 1000 + seq);
 
-const turnDone = (turn_id: string): MeshEvent => ({
-  type: "turn_finished",
-  turn_id,
-  ok: true,
-  interrupted: false,
-  error: null,
-  duration_ms: 100,
-  wait_ms: 0,
-  model: null,
-  provider: null,
-  usage: null,
-});
+const turnDone = (turn_id: string): MeshEvent =>
+  testTurnFinished(turn_id, true, { duration_ms: 100 });
 
 const setSessionStatus = (id: string, status: Session["status"]) =>
   act(() =>
@@ -76,11 +73,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
   }
 
   beforeEach(() => {
-    vi.stubGlobal("matchMedia", () => ({
-      matches: false,
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    }));
+    stubMatchMedia(false);
   });
 
   afterEach(() => {
@@ -430,28 +423,23 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     // 2) 通知抑制：附着子 turn_finished 不发通知，真人审批/提问与独立会话保留通知
     expect(ingest([env(seq + 6, "s-collab-4", turnDone(runningTurn.turn_id))])).toEqual([]);
     const human = ingest([
-      env(seq + 7, "s-collab-4", {
-        type: "approval_requested",
-        request: {
-          id: "ap-1",
-          session_id: "s-collab-4",
+      env(
+        seq + 7,
+        "s-collab-4",
+        testApprovalEvent("ap-1", "s-collab-4", {
           tool_name: "bash",
           summary: "ls",
-          detail: null,
           created_at: 1027,
-        },
-      }),
-      env(seq + 8, "s-collab-4", {
-        type: "question_requested",
-        request: {
-          id: "q-1",
-          session_id: "s-collab-4",
+        }),
+      ),
+      env(
+        seq + 8,
+        "s-collab-4",
+        testQuestionEvent("q-1", "s-collab-4", {
           items: [{ id: "qi-1", prompt: "请选择方案", options: [], multi_select: false }],
-          deferred: false,
-          awaiting_parent: false,
           created_at: 1028,
-        },
-      }),
+        }),
+      ),
     ]);
     expect(human.map((a) => a.kind)).toEqual(["approval", "question"]);
     expect(ingest([env(seq + 9, "s-agy", turnDone("solo-t1"))]).map((a) => a.kind)).toEqual([

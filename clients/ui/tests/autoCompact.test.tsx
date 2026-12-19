@@ -4,6 +4,8 @@ import { PROVIDERS } from "../src/bridge/mockData";
 import { useMesh } from "../src/state/store";
 import type { ProviderInfo } from "../src/state/types";
 import { AgentDetail } from "../src/views/settings/AgentPages";
+import { testConnectedState } from "./fixtures/bridge";
+import { resetMeshState } from "./fixtures/domain";
 
 const hubActions = vi.hoisted(() => ({
   setProviderAutoCompact: vi.fn(async () => {}),
@@ -26,13 +28,11 @@ const codexWithPercent: ProviderInfo = {
 
 beforeEach(() => {
   hubActions.setProviderAutoCompact.mockClear();
-  useMesh.setState({
+  resetMeshState({
     hubId: "h1",
     idleMinutes: 30,
     providers: PROVIDERS.map((p) => (p.kind === "codex" ? codexWithPercent : p)),
-    autoCompact: {},
-    connection: {
-      state: "connected",
+    connection: testConnectedState("h1", "测试 Hub", {
       server: {
         node_id: "h1",
         name: "测试 Hub",
@@ -41,12 +41,8 @@ beforeEach(() => {
         data_dir: "/tmp",
         log_path: "/tmp/hub.log",
       },
-      latestSeq: 1,
       latencyMs: 5,
-      via: "lan",
-      link: null,
-    },
-    currentLink: null,
+    }),
   });
 });
 

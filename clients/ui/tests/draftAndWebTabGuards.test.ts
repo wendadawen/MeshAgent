@@ -25,7 +25,7 @@ import { filterDiffByFile } from "../src/views/workspace/gitGraph";
 import { isInternalInfraProcess } from "../src/views/workspace/taskHelpers";
 import { normalizeWebUrl } from "../src/views/workspace/webViewport";
 import { createTestBridge } from "./fixtures/bridge";
-import { deferred } from "./fixtures/domain";
+import { deferred, resetMeshState } from "./fixtures/domain";
 
 const IDLE_CONFIG: UpdateConfig = {
   mode: "direct",
@@ -39,7 +39,7 @@ function hub(url: string): HubEntry {
 
 describe("第 4 轮前端守卫", () => {
   beforeEach(() => {
-    useMesh.setState({
+    resetMeshState({
       hubId: "hub",
       hubs: [hub("ws://192.168.1.8:39771/ws")],
       sessions: [
@@ -51,10 +51,6 @@ describe("第 4 轮前端守卫", () => {
           cwd: "/proj",
         }),
       ],
-      panels: {},
-      toasts: [],
-      fileOpenRequest: null,
-      localHubBusy: false,
       localHub: { supported: true, running: true, pairingCode: null },
     });
     useUpdater.setState({

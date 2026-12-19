@@ -37,9 +37,10 @@ import {
   clearReviewAnnotationsForHub,
   listReviewAnnotations,
 } from "../src/state/reviewAnnotations";
-import { createEmptyHubState, dismissToast, useMesh } from "../src/state/store";
+import { dismissToast, useMesh } from "../src/state/store";
 import { fillComposer } from "../src/state/ui";
 import { createTestBridge, testConnectedState, testHub, testHubSettings } from "./fixtures/bridge";
+import { resetMeshState } from "./fixtures/domain";
 
 const HUB_A = testHub("hub-a", "Hub A");
 const HUB_B = testHub("hub-b", "Hub B");
@@ -51,13 +52,7 @@ beforeEach(() => {
   clearReviewAnnotationsForHub("hub-a");
   clearReviewAnnotationsForHub("hub-b");
   usePrefs.setState({ lastHubId: null, lastByHub: {} });
-  useMesh.setState({
-    ...createEmptyHubState(),
-    hubs: [],
-    hubId: null,
-    connection: { state: "disconnected", reason: null },
-    toasts: [],
-  });
+  resetMeshState();
 });
 
 afterEach(() => {

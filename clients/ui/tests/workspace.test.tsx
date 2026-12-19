@@ -6,7 +6,6 @@ import { createMockBridge } from "../src/bridge/mock";
 import { QuestionCard } from "../src/components/DecisionCards";
 import { Markdown } from "../src/components/Markdown";
 import * as workspace from "../src/state/workspace";
-import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
 import { HubServicePage } from "../src/views/settings/HubPages";
 import { UsagePage } from "../src/views/settings/SettingsView";
@@ -16,19 +15,16 @@ import { TasksTab } from "../src/views/workspace/TasksTab";
 import { Workspace } from "../src/views/workspace/Workspace";
 import { emitWorkspaceEvent } from "../src/state/workspaceEvents";
 import { togglePanel } from "../src/state/ui";
+import { bootMockBridge } from "./fixtures/stubs";
 
 describe("工作区套件、提问卡片与服务日志", () => {
   let stopBoot: (() => void) | null = null;
   let bridge: ReturnType<typeof createMockBridge> | null = null;
 
   beforeEach(async () => {
-    useMesh.setState({ panels: {}, mode: "chat", quotas: [] });
-    bridge = createMockBridge();
-    stopBoot = startConnection(bridge);
-    await waitFor(() => {
-      expect(useMesh.getState().connection.state).toBe("connected");
-      expect(useMesh.getState().sessions.length).toBeGreaterThan(0);
-    });
+    const boot = await bootMockBridge({ mesh: { panels: {}, mode: "chat", quotas: [] } });
+    bridge = boot.bridge;
+    stopBoot = boot.stop;
   });
 
   afterEach(() => {

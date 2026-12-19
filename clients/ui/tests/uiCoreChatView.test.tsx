@@ -27,7 +27,7 @@ import { ChatView } from "../src/views/chat/ChatView";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
 import { Composer } from "../src/views/composer/Composer";
 import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
-import { deferred, testEnvelope } from "./fixtures/domain";
+import { deferred, resetMeshState, testDetail, testEnvelope, testTurn } from "./fixtures/domain";
 
 const HUB_A = testHub("hub-a", "Hub A", { lanUrls: ["ws://127.0.0.1:4132/ws"] });
 const FULL_IMG: ImageAttachment = { name: "shot.png", mime_type: "image/png", data_base64: "QUFB" };
@@ -37,18 +37,8 @@ const sess = (id: string, title: string, extra?: Partial<Session>) =>
   makeSession({ id, title, provider: "claude", model: "sonnet", ...extra });
 
 const env = testEnvelope;
-
-function detailOf(session: Session, events: EventEnvelope[], hasMore = false): Reply {
-  return {
-    type: "session_detail",
-    session,
-    events,
-    has_more: hasMore,
-    queue: [],
-    pending_approvals: [],
-    pending_questions: [],
-  };
-}
+const detailOf = (session: Session, events: EventEnvelope[], hasMore = false): Reply =>
+  testDetail(session, events, { has_more: hasMore });
 
 describe("对话与输入核心交互回归", () => {
   let stopConn: (() => void) | null = null;
@@ -57,24 +47,7 @@ describe("对话与输入核心交互回归", () => {
     loadingBuffers.clear();
     resetNotificationTarget();
     usePrefs.setState({ lastHubId: null, lastByHub: {} });
-    useMesh.setState({
-      hubs: [],
-      hubId: null,
-      connection: { state: "disconnected", reason: null },
-      sessions: [],
-      activeId: null,
-      newChat: null,
-      mode: "chat",
-      narrowView: "chat",
-      timelines: {},
-      sessionLoadErrors: {},
-      sessionLoadGen: 0,
-      drafts: {},
-      hubDrafts: {},
-      queues: {},
-      toasts: [],
-      lastSeq: 0,
-    });
+    resetMeshState({ narrowView: "chat" });
   });
 
   afterEach(() => {
@@ -324,26 +297,17 @@ describe("对话与输入核心交互回归", () => {
     const sendGate = deferred<boolean>();
     const sendSpy = vi.spyOn(actions, "send").mockImplementation(() => sendGate.promise);
 
-    const errTurn: TurnEntry = {
-      kind: "turn",
+    const errTurn: TurnEntry = testTurn({
       key: "turn-err-1",
-      ts: 1000,
       parts: [],
       state: "error",
       error: { code: "unknown", detail: "网络异常" },
       finishedAt: 2000,
       durationMs: 1000,
-      waitMs: 0,
       provider: "claude",
       model: "sonnet",
-      usage: null,
       retry: { text: "重发原文", images: [] },
-      compactFrom: null,
-      genMs: 0,
-      genEstTokens: 0,
-      lastStreamAt: null,
-      streamSamples: [],
-    };
+    });
 
     useMesh.setState({ connection: testConnectedState("hub-a", "Hub A") });
     render(<TurnFooter sessionId="s1" turn={errTurn} isLast />);

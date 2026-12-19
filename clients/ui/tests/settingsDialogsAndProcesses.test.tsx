@@ -15,25 +15,19 @@ import { formatShellArgs, parseShellArgs } from "../src/views/settings/mcpArgs";
 import { AboutPage, McpPage } from "../src/views/settings/MorePages";
 import { initUpdater } from "../src/state/updater";
 import { bumpHubEpoch } from "../src/state/rpc";
-import { createTestBridge } from "./fixtures/bridge";
+import { createTestBridge, testConnectedState, testServerInfo } from "./fixtures/bridge";
 import { ProcessCard } from "../src/views/settings/ProcessCard";
 import { deferred } from "./fixtures/domain";
 
-const makeConnected = (hubId: string) => ({
-  state: "connected" as const,
-  server: {
-    node_id: hubId,
-    name: `Hub ${hubId}`,
-    version: "0.7.2",
-    platform: "macos",
-    data_dir: "/tmp",
-    log_path: "/tmp/hub.log",
-  },
-  latestSeq: 1,
-  latencyMs: 5,
-  via: "lan" as const,
-  link: null,
-});
+const makeConnected = (hubId: string) =>
+  testConnectedState(hubId, `Hub ${hubId}`, {
+    server: testServerInfo(hubId, `Hub ${hubId}`, {
+      version: "0.7.2",
+      data_dir: "/tmp",
+      log_path: "/tmp/hub.log",
+    }),
+    latencyMs: 5,
+  });
 
 afterEach(() => {
   cleanup();

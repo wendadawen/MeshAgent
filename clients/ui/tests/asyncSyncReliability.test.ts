@@ -11,17 +11,19 @@ import { fail } from "../src/state/errors";
 import { resetNotificationTarget } from "../src/state/notificationTarget";
 import { usePrefs } from "../src/state/prefs";
 import { ensureLoaded } from "../src/state/sessionLoad";
-import {
-  clearSessionMergeState,
-  createEmptyHubState,
-  ingest,
-  loadingBuffers,
-  useMesh,
-} from "../src/state/store";
+import { clearSessionMergeState, ingest, loadingBuffers, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import { openSettings, setDraft } from "../src/state/ui";
-import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
-import { deferred, testEnvelope } from "./fixtures/domain";
+import { testConnectedState, testHub } from "./fixtures/bridge";
+import {
+  deferred,
+  resetMeshState,
+  testDetail,
+  testEnvelope,
+  testTurn,
+  testTurnFinished,
+} from "./fixtures/domain";
+import { createMultiHubHarness } from "./fixtures/harness";
 
 const HUB_A = testHub("hub-a", "Hub A");
 const HUB_B = testHub("hub-b", "Hub B");
@@ -46,30 +48,23 @@ function makeHarness(options: {
   onConnect?: (hubId: string) => Promise<void> | void;
   onInvoke?: (hubId: string, cmd: Command) => Promise<Reply> | Reply | undefined;
 }) {
-  const hubs = options.hubs ?? [HUB_A];
-  const sessionsByHub = options.sessionsByHub ?? { "hub-a": [sess("s1", "会话 1")] };
-  const states = new Map<string, HubConnectionState>(
-    hubs.map((h) => [h.hubId, options.states?.[h.hubId] ?? testConnectedState(h.hubId, h.name)]),
-  );
-  const invoked: Array<{ hubId: string; cmd: Command }> = [];
-  const { bridge, emit } = createTestBridge({
-    listHubs: async () => hubs,
-    connect: async (hubId) => {
-      await options.onConnect?.(hubId);
-    },
-    getHubState: async (hubId) => states.get(hubId) ?? { state: "disconnected", reason: null },
-    invoke: async (hubId, cmd) => {
-      invoked.push({ hubId, cmd });
-      const custom = options.onInvoke?.(hubId, cmd);
-      if (custom !== undefined) return await custom;
-      const hub = hubs.find((h) => h.hubId === hubId);
-      return defaultHubReply(cmd, {
-        name: hub?.name ?? "Hub",
-        sessions: sessionsByHub[hubId] ?? [],
-      });
-    },
+  const h = createMultiHubHarness({
+    hubs: options.hubs ?? [HUB_A],
+    sessionsByHub: options.sessionsByHub ?? { "hub-a": [sess("s1", "会话 1")] },
+    initialStates: options.states,
+    defaultConnected: true,
+    onConnect: (hubId) => options.onConnect?.(hubId),
+    bridge: { disconnect: async () => undefined },
+    onInvoke: options.onInvoke ? (hubId, cmd) => options.onInvoke?.(hubId, cmd) : undefined,
   });
-  return { bridge, emit, invoked, states };
+  return {
+    bridge: h.bridge,
+    emit: h.emit,
+    states: h.states,
+    get invoked() {
+      return h.invoked.map((x) => ({ hubId: x.hubId, cmd: x.command }));
+    },
+  };
 }
 
 let stopConn: (() => void) | null = null;
@@ -79,22 +74,7 @@ beforeEach(() => {
   clearSessionMergeState();
   resetNotificationTarget();
   usePrefs.setState({ lastHubId: null, lastByHub: {} });
-  useMesh.setState({
-    ...createEmptyHubState(),
-    hubs: [],
-    hubId: null,
-    hubName: "Hub",
-    connection: { state: "disconnected", reason: null },
-    newChat: null,
-    mode: "chat",
-    settingsPage: null,
-    narrowView: "list",
-    drafts: {},
-    hubDrafts: {},
-    dialog: null,
-    lightbox: null,
-    toasts: [],
-  });
+  resetMeshState();
 });
 
 afterEach(() => {
@@ -122,28 +102,15 @@ describe("前端异步消息与重连追赶可靠性", () => {
           loaded: true,
           lastSeq: 1,
           entries: [
-            {
-              kind: "turn",
+            testTurn({
               key: "t1",
               turnId: "t1",
               hasStart: true,
               ts: 10_001,
               parts: [{ kind: "text", id: "p1", text: "前半句" }],
-              state: "live",
-              error: null,
-              finishedAt: null,
-              durationMs: 0,
-              waitMs: 0,
               provider: "claude",
               model: "sonnet",
-              usage: null,
-              retry: null,
-              compactFrom: null,
-              genMs: 0,
-              genEstTokens: 0,
-              lastStreamAt: null,
-              streamSamples: [],
-            },
+            }),
           ],
           open: 0,
         },
@@ -160,18 +127,11 @@ describe("前端异步消息与重连追赶可靠性", () => {
     h.emit({
       kind: "envelope",
       hubId: "hub-a",
-      envelope: env(3, "s1", {
-        type: "turn_finished",
-        turn_id: "t1",
-        ok: true,
-        interrupted: false,
-        error: null,
-        duration_ms: 10,
-        wait_ms: 0,
-        model: "sonnet",
-        provider: "claude",
-        usage: null,
-      }),
+      envelope: env(
+        3,
+        "s1",
+        testTurnFinished("t1", true, { duration_ms: 10, model: "sonnet", provider: "claude" }),
+      ),
     });
     await connectHub("hub-a");
 
@@ -410,15 +370,9 @@ describe("前端异步消息与重连追赶可靠性", () => {
         queue: [{ id: "q-live", text: "实时排队", images: [], queued_at: 20 }],
       }),
     ]);
-    detailReq.resolve({
-      type: "session_detail",
-      session: s1,
-      events: [env(10, "s1", { type: "user_message", text: "历史", images: [] })],
-      has_more: false,
-      queue: [],
-      pending_approvals: [],
-      pending_questions: [],
-    });
+    detailReq.resolve(
+      testDetail(s1, [env(10, "s1", { type: "user_message", text: "历史", images: [] })]),
+    );
     await pLoad;
     expect(useMesh.getState().queues.s1?.map((q) => q.id)).toEqual(["q-live"]);
   });

@@ -38,18 +38,12 @@ import {
 } from "../src/state/offlineCache";
 import { currentHubEpoch, setBridge } from "../src/state/rpc";
 import { createMemoryOfflineCacheBackend } from "./fixtures/offlineCacheHarness";
-import {
-  createEmptyHubState,
-  loadingBuffers,
-  restoreSessionList,
-  toast,
-  useMesh,
-} from "../src/state/store";
+import { loadingBuffers, restoreSessionList, toast, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
 import { applyTimelineBatch, forgetTimelines } from "../src/state/timelineCache";
 import { fillComposer, setDraft, syncDraftText } from "../src/state/ui";
 import { createTestBridge, testConnectedState, testHub, testHubSettings } from "./fixtures/bridge";
-import { deferred, testEnvelope } from "./fixtures/domain";
+import { deferred, resetMeshState, testDetail, testEnvelope } from "./fixtures/domain";
 
 function sess(id: string, title = id, overrides: Partial<Session> = {}): Session {
   return makeSession({ id, title, provider: "claude", model: "sonnet", ...overrides });
@@ -70,15 +64,7 @@ beforeEach(() => {
   forgetTimelines();
   loadingBuffers.clear();
   setDocHidden(false);
-  useMesh.setState({
-    ...createEmptyHubState(),
-    hubs: [],
-    hubId: null,
-    connection: { state: "disconnected", reason: null },
-    toasts: [],
-    drafts: {},
-    hubDrafts: {},
-  });
+  resetMeshState();
 });
 
 afterEach(() => {
@@ -317,15 +303,9 @@ describe("二、状态层 P1/P2 与 Bridge 契约对齐", () => {
     await Promise.resolve();
     expect(useMesh.getState().timelines.s1).toBeUndefined();
 
-    detailGate.resolve({
-      type: "session_detail",
-      session: sess("s1", "主会话", { status: "waiting_approval", updated_at: 999 }),
-      events: [],
-      has_more: false,
-      pending_approvals: [],
-      pending_questions: [],
-      queue: [],
-    });
+    detailGate.resolve(
+      testDetail(sess("s1", "主会话", { status: "waiting_approval", updated_at: 999 })),
+    );
     await loadP;
 
     // hydrateHubOffline 跳过已归档的 lastActiveId

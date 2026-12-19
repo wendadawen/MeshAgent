@@ -3,7 +3,7 @@
 
 import { waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HubConnectionState, UpdateConfig, UpdateState } from "../src/bridge/interface";
+import type { UpdateConfig, UpdateState } from "../src/bridge/interface";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import type { CdpTargetInfo, Command, Reply, Session } from "../src/protocol";
 import {
@@ -48,14 +48,9 @@ import {
   syncWebTabs,
 } from "../src/state/ui";
 import { initUpdater, saveUpdateConfig, useUpdater } from "../src/state/updater";
-import {
-  createTestBridge,
-  defaultHubReply,
-  testConnectedState,
-  testHub,
-  testHubSettings,
-} from "./fixtures/bridge";
-import { deferred, testEnvelope } from "./fixtures/domain";
+import { createTestBridge, testConnectedState, testHub, testHubSettings } from "./fixtures/bridge";
+import { deferred, resetMeshState, testDetail, testEnvelope } from "./fixtures/domain";
+import { createMultiHubHarness } from "./fixtures/harness";
 
 const HUB_A = testHub("hub-a", "Hub A", { lanUrls: ["ws://127.0.0.1:4132/ws"] });
 const HUB_B = testHub("hub-b", "Hub B", { lanUrls: ["ws://192.168.1.9:4132/ws"] });
@@ -70,34 +65,14 @@ function makeHarness(
   onInvoke?: (hubId: string, cmd: Command) => Promise<Reply> | Reply | undefined,
   hubs = [HUB_A, HUB_B],
 ) {
-  const states = new Map<string, HubConnectionState>();
-  const invoked: Array<{ hubId: string; command: Command }> = [];
-  const { bridge, emit } = createTestBridge({
-    listHubs: async () => hubs,
-    connect: async (hubId) => {
-      const entry = hubs.find((h) => h.hubId === hubId) ?? HUB_A;
-      const st = testConnectedState(entry.hubId, entry.name, { latestSeq: 100 });
-      states.set(hubId, st);
-      emit({ kind: "state_changed", hubId, connection: st });
-    },
-    disconnect: async (hubId) => {
-      const st: HubConnectionState = { state: "disconnected", reason: null };
-      states.set(hubId, st);
-      emit({ kind: "state_changed", hubId, connection: st });
-    },
-    getHubState: async (hubId) => states.get(hubId) ?? { state: "disconnected", reason: null },
-    invoke: async (hubId, cmd) => {
-      invoked.push({ hubId, command: cmd });
-      const custom = onInvoke?.(hubId, cmd);
-      if (custom !== undefined) return custom;
-      return defaultHubReply(cmd, {
-        name: hubId,
-        sessions: sessionsByHub[hubId] ?? [],
-        providers: PROVIDERS,
-      });
-    },
+  return createMultiHubHarness({
+    hubs,
+    sessionsByHub,
+    providers: PROVIDERS,
+    connectState: (_hubId, entry) =>
+      testConnectedState(entry.hubId, entry.name, { latestSeq: 100 }),
+    onInvoke: onInvoke ? (hubId, cmd) => onInvoke(hubId, cmd) : undefined,
   });
-  return { bridge, emit, invoked };
 }
 
 describe("UI state 核心缺陷回归", () => {
@@ -109,24 +84,7 @@ describe("UI state 核心缺陷回归", () => {
     clearSessionMergeState();
     resetNotificationTarget();
     usePrefs.setState({ lastHubId: null, lastByHub: {} });
-    useMesh.setState({
-      hubs: [],
-      hubId: null,
-      connection: { state: "disconnected", reason: null },
-      sessions: [],
-      activeId: null,
-      newChat: null,
-      timelines: {},
-      sessionLoadErrors: {},
-      sessionLoadGen: 0,
-      collabTurnEvents: {},
-      panels: {},
-      drafts: {},
-      hubDrafts: {},
-      queues: {},
-      toasts: [],
-      lastSeq: 0,
-    });
+    resetMeshState();
   });
 
   afterEach(() => {
@@ -338,15 +296,9 @@ describe("UI state 核心缺陷回归", () => {
       env(15, "s1", { type: "context_updated", used: 777, limit: 4000 }),
       env(16, "s1", { type: "context_updated", used: 0, limit: 0, measured: false }),
     ]);
-    detailD.resolve({
-      type: "session_detail",
-      session: s1New,
-      events: [env(10, "s1", { type: "user_message", text: "你好", images: [] })],
-      has_more: false,
-      queue: [],
-      pending_approvals: [],
-      pending_questions: [],
-    });
+    detailD.resolve(
+      testDetail(s1New, [env(10, "s1", { type: "user_message", text: "你好", images: [] })]),
+    );
     await pLoad;
     expect(useMesh.getState().sessions.find((x) => x.id === "s1")).toMatchObject({
       context_used: 777,

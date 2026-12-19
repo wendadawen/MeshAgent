@@ -9,6 +9,7 @@ import { FileDiffView } from "../src/views/workspace/FileDiffView";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { GitTab } from "../src/views/workspace/GitTab";
 import { testConnectedState } from "./fixtures/bridge";
+import { resetMeshState } from "./fixtures/domain";
 
 const MULTI_FILE_DIFF = [
   "diff --git a/src/a.ts b/src/a.ts",
@@ -28,13 +29,7 @@ const MULTI_FILE_DIFF = [
 ].join("\n");
 
 beforeEach(() => {
-  useMesh.setState({
-    connection: testConnectedState("hub", "Hub"),
-    composerInsert: null,
-    fileOpenRequest: null,
-    sessions: [],
-    panels: {},
-  });
+  resetMeshState({ connection: testConnectedState("hub", "Hub") });
   clearReviewAnnotations("s1");
   clearReviewAnnotations("s2");
 });

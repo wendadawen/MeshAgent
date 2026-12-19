@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { looksLikeWorkspaceFileRef, Markdown } from "../src/components/Markdown";
 import { handleMarkdownLink } from "../src/state/linkRouter";
 import { useMesh } from "../src/state/store";
+import { testSession } from "./fixtures/domain";
 
 describe("正文反引号文件路径识别与直达跳转", () => {
   afterEach(() => {
@@ -123,29 +124,14 @@ describe("正文反引号文件路径识别与直达跳转", () => {
   it("handleMarkdownLink 解析冒号行范围 files.rs:10-25 并发出带起止行号的文件打开请求", () => {
     useMesh.setState({
       sessions: [
-        {
+        testSession({
           id: "s-1",
           title: "测试",
-          provider: "codex",
           model: "gpt-5.4",
-          effort: null,
-          fast: false,
-          thinking: false,
-          context_tier: null,
-          cwd: "/repo",
           permission: "auto",
-          status: "idle",
-          external_id: null,
-          parent_id: null,
-          archived: false,
-          unread: false,
-          pinned_at: null,
-          context_used: 0,
-          context_limit: 0,
-          process_alive: false,
           created_at: 1000,
           updated_at: 1000,
-        },
+        }),
       ],
       fileOpenRequest: null,
       panels: {},

@@ -36,7 +36,7 @@ import {
 import * as previewAssets from "../src/views/workspace/usePreviewAssets";
 import * as viewport from "../src/views/workspace/webViewport";
 import { testConnectedState } from "./fixtures/bridge";
-import { testSession } from "./fixtures/domain";
+import { resetMeshState, testSession } from "./fixtures/domain";
 
 const mkFile = (path: string, content: string): FileContent => ({
   path,
@@ -76,15 +76,7 @@ const mkSession = (id: string, extra?: Partial<Session>) =>
 describe("P0-1/P0-4/P1-1: Portal 浮层、容器标记与顶栏最大化按钮", () => {
   beforeEach(() => {
     usePrefs.setState({ panelMaximized: false, panelExpanded: true });
-    useMesh.setState({
-      hubId: "hub-a",
-      connection: testConnectedState("hub-a", "HubA"),
-      mode: "chat",
-      sessions: [],
-      panels: {},
-      activeId: null,
-      toasts: [],
-    });
+    resetMeshState({ hubId: "hub-a", connection: testConnectedState("hub-a", "HubA") });
   });
   afterEach(() => {
     cleanup();

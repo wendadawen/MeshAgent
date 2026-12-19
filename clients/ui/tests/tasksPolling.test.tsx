@@ -3,28 +3,22 @@
 import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
-import { useMesh } from "../src/state/store";
 import type { BgTaskInfo, Session } from "../src/state/types";
 import * as workspace from "../src/state/workspace";
 import { emitWorkspaceEvent } from "../src/state/workspaceEvents";
 import { TasksTab } from "../src/views/workspace/TasksTab";
-import { deferred, flushMicrotasks as flushRawMicrotasks, testTask } from "./fixtures/domain";
+import { testConnectedState, testServerInfo } from "./fixtures/bridge";
+import {
+  deferred,
+  flushMicrotasks as flushRawMicrotasks,
+  resetMeshState,
+  testTask,
+} from "./fixtures/domain";
 
-const CONNECTED_STATE = {
-  state: "connected" as const,
-  server: {
-    node_id: "hub-poll",
-    name: "测试 Hub",
-    version: "0.7.4",
-    platform: "macos",
-    data_dir: "/tmp",
-    log_path: "/tmp/hub.log",
-  },
-  latestSeq: 1,
+const CONNECTED_STATE = testConnectedState("hub-poll", "测试 Hub", {
+  server: testServerInfo("hub-poll", "测试 Hub", { version: "0.7.4" }),
   latencyMs: 5,
-  via: "lan" as const,
-  link: null,
-};
+});
 
 const makeTask = (partial: Partial<BgTaskInfo> & { id: string; name: string }) =>
   testTask({ pid: 2048, ...partial });
@@ -46,13 +40,10 @@ describe("TasksTab 运行中任务日志轮询与清理", () => {
       provider: "codex",
       model: "gpt-5",
     });
-    useMesh.setState({
+    resetMeshState({
       hubId: "hub-poll",
       connection: CONNECTED_STATE,
       sessions: [session],
-      panels: {},
-      mode: "chat",
-      toasts: [],
     });
   });
 

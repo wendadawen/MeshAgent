@@ -18,6 +18,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import { createTauriBridge } from "../src/bridge/tauri";
+import { testConnectedState, testServerInfo } from "./fixtures/bridge";
 import { deferred } from "./fixtures/domain";
 
 interface TestAndroidWindow extends Window {
@@ -113,21 +114,9 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
     const makeConnected = (hubId: string, name: string): BridgeEvent => ({
       kind: "state_changed",
       hubId,
-      connection: {
-        state: "connected",
-        server: {
-          node_id: hubId,
-          name,
-          version: "0.7.2",
-          platform: "macos",
-          data_dir: "/tmp",
-          log_path: "",
-        },
-        latestSeq: 1,
-        latencyMs: 3,
-        via: "lan",
-        link: null,
-      },
+      connection: testConnectedState(hubId, name, {
+        server: testServerInfo(hubId, name, { version: "0.7.2", data_dir: "/tmp", log_path: "" }),
+      }),
     });
 
     emitEvent!({ payload: makeConnected("hub-a", "主机 A") });
@@ -162,20 +151,12 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
       },
     );
 
-    const connected = (hubId: string, name: string) => ({
-      state: "connected" as const,
-      server: {
-        node_id: hubId,
-        name,
-        version: "0.7.5",
-        platform: "macos",
-        data_dir: "/tmp",
-        log_path: "",
-      },
-      latestSeq: 5,
-      latencyMs: 2,
-      via: "lan" as const,
-    });
+    const connected = (hubId: string, name: string) =>
+      testConnectedState(hubId, name, {
+        server: testServerInfo(hubId, name, { version: "0.7.5", data_dir: "/tmp", log_path: "" }),
+        latestSeq: 5,
+        latencyMs: 2,
+      });
 
     // 1. 初始化对账：当前无任何在线 Hub，立即调用 stopKeepAlive 清理重建残留僵尸前台服务。
     let hubStateReply: ReturnType<typeof connected> | { state: "disconnected"; reason: null } = {

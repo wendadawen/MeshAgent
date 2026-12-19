@@ -9,6 +9,7 @@ import {
 import { makeSession } from "../../src/bridge/mockData";
 import { mockError } from "../../src/bridge/mockHub";
 import type { CollabChild, CollabTurn, Command, Event, Reply, Session } from "../../src/protocol";
+import { testTurnFinished } from "./domain";
 
 export type MockScenario = "default" | "collaboration";
 export const COLLAB_PARENT_ID = "s-collab";
@@ -21,18 +22,14 @@ function resolveScenario(explicit?: MockScenario): MockScenario {
 
 const isBusy = (s: Session) => s.status === "running" || s.status === "waiting_approval";
 const strip = (t: CollabTurn): CollabTurn => ({ ...t, summary: null, error: null });
-const fin = (id: string, s: Session, ok: boolean, interrupted = false, detail?: string): Event => ({
-  type: "turn_finished",
-  turn_id: id,
-  ok,
-  interrupted,
-  duration_ms: 3_000,
-  wait_ms: 0,
-  provider: s.provider,
-  model: s.model,
-  usage: null,
-  error: detail ? { code: "turn_failed", detail } : null,
-});
+const fin = (id: string, s: Session, ok: boolean, interrupted = false, detail?: string): Event =>
+  testTurnFinished(id, ok, {
+    interrupted,
+    duration_ms: 3_000,
+    provider: s.provider,
+    model: s.model,
+    error: detail ? { code: "turn_failed", detail } : null,
+  });
 
 const SEEDS = [
   ["协议核对", "claude", "sonnet", "idle", "done", true, "快照与分页边界已核对。"],

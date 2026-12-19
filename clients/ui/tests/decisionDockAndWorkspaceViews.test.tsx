@@ -13,7 +13,7 @@ import {
   patchQuestionDraft,
   resetQuestionDraftsForTest,
 } from "../src/state/questionDrafts";
-import { createEmptyHubState, ingest, useMesh } from "../src/state/store";
+import { ingest, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
 import type { FileContent, PendingItem } from "../src/state/types";
 import * as workspace from "../src/state/workspace";
@@ -34,7 +34,12 @@ import { WebOverlayDialogs } from "../src/views/workspace/WebOverlayDialogs";
 import { Workspace } from "../src/views/workspace/Workspace";
 import { WorktreeDialog } from "../src/views/workspace/WorktreeDialog";
 import { DEFAULT_TEST_CAPS, testConnectedState } from "./fixtures/bridge";
-import { testSession } from "./fixtures/domain";
+import {
+  resetMeshState,
+  testApprovalEvent,
+  testQuestionEvent,
+  testSession,
+} from "./fixtures/domain";
 
 const noop = () => undefined;
 
@@ -80,14 +85,10 @@ const mkGraph = (branch: string, repo_root: string, path: string) => ({
 beforeEach(() => {
   window.localStorage.clear();
   resetQuestionDraftsForTest();
-  useMesh.setState({
-    ...createEmptyHubState(),
+  resetMeshState({
     hubId: "hub-1",
     connection: testConnectedState("hub-1", "Hub"),
     providers: PROVIDERS,
-    drafts: {},
-    hubDrafts: {},
-    toasts: [],
   });
   vi.spyOn(connection, "capabilities").mockReturnValue(DEFAULT_TEST_CAPS);
   vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });
@@ -108,24 +109,17 @@ describe("P0: DecisionDock 草稿保护、真实 PendingItem、缓存同步与�
       timelines: {
         s1: mkTimeline("s1", [
           { type: "turn_started", turn_id: "t1", kind: "chat" },
-          {
-            type: "question_requested",
-            request: {
-              id: "q1",
-              session_id: "s1",
-              created_at: 100,
-              items: [
-                {
-                  id: "i1",
-                  prompt: "选择部署方式",
-                  options: [{ id: "o1", label: "灰度" }],
-                  multi_select: false,
-                },
-              ],
-              deferred: false,
-              awaiting_parent: false,
-            },
-          },
+          testQuestionEvent("q1", "s1", {
+            created_at: 100,
+            items: [
+              {
+                id: "i1",
+                prompt: "选择部署方式",
+                options: [{ id: "o1", label: "灰度" }],
+                multi_select: false,
+              },
+            ],
+          }),
         ]),
       },
     });
@@ -227,17 +221,12 @@ describe("P0: DecisionDock 草稿保护、真实 PendingItem、缓存同步与�
           ...s.timelines,
           c1: mkTimeline("c1", [
             { type: "turn_started", turn_id: "t1", kind: "chat" },
-            {
-              type: "approval_requested",
-              request: {
-                id: "ap1",
-                session_id: "c1",
-                created_at: 100,
-                tool_name: "shell_exec",
-                summary: "ls -la",
-                detail: "检查文件",
-              },
-            },
+            testApprovalEvent("ap1", "c1", {
+              created_at: 100,
+              tool_name: "shell_exec",
+              summary: "ls -la",
+              detail: "检查文件",
+            }),
           ]),
         },
       }));

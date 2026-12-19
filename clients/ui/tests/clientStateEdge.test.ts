@@ -22,7 +22,7 @@ import {
   testHub,
   testLink,
 } from "./fixtures/bridge";
-import { deferred, testEnvelope } from "./fixtures/domain";
+import { deferred, resetMeshState, testEnvelope, testQuestionEvent } from "./fixtures/domain";
 
 const HUB_A = testHub("hub-a", "Hub A", { lanUrls: ["ws://127.0.0.1:4132/ws"] });
 const HUB_B = testHub("hub-b", "Hub B", { lanUrls: ["ws://192.168.1.9:4132/ws"] });
@@ -35,18 +35,7 @@ describe("client 队列、归档、草稿与更新边界回归", () => {
   beforeEach(() => {
     resetNotificationTarget();
     usePrefs.setState({ lastHubId: null, lastByHub: {} });
-    useMesh.setState({
-      hubs: [],
-      hubId: null,
-      connection: { state: "disconnected", reason: null },
-      sessions: [],
-      activeId: null,
-      newChat: null,
-      queues: {},
-      drafts: {},
-      hubDrafts: {},
-      toasts: [],
-    });
+    resetMeshState();
   });
 
   afterEach(() => {
@@ -134,17 +123,7 @@ describe("client 队列、归档、草稿与更新边界回归", () => {
     const out = batcher.processBatch(
       "hub-a",
       [
-        env(6, "s1", {
-          type: "question_requested",
-          request: {
-            id: "q-def",
-            session_id: "s1",
-            items: [{ id: "q-0", prompt: "确认？", options: [], multi_select: false }],
-            deferred: true,
-            awaiting_parent: false,
-            created_at: 1,
-          },
-        }),
+        env(6, "s1", testQuestionEvent("q-def", "s1", { deferred: true })),
         env(10, "s1", {
           type: "session_updated",
           session: makeSession({

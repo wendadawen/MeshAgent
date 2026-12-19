@@ -25,23 +25,17 @@ import { WebKeyboardBar } from "../src/views/workspace/WebKeyboardBar";
 import { WebStage } from "../src/views/workspace/WebStage";
 import * as webViewport from "../src/views/workspace/webViewport";
 import { Workspace } from "../src/views/workspace/Workspace";
+import { testConnectedState, testServerInfo } from "./fixtures/bridge";
 import { deferred, type Deferred } from "./fixtures/domain";
 
-const CONNECTED_STATE = {
-  state: "connected" as const,
-  server: {
-    node_id: "hub-1",
-    name: "测试 Hub",
+const CONNECTED_STATE = testConnectedState("hub-1", "测试 Hub", {
+  server: testServerInfo("hub-1", "测试 Hub", {
     version: "0.7.2",
-    platform: "macos",
     data_dir: "/tmp",
     log_path: "/tmp/hub.log",
-  },
-  latestSeq: 1,
+  }),
   latencyMs: 5,
-  via: "lan" as const,
-  link: null,
-};
+});
 
 afterEach(() => {
   cleanup();

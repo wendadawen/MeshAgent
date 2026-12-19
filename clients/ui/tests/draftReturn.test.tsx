@@ -2,7 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { HubConnectionState, HubEntry, NotifyTarget } from "../src/bridge/interface";
+import type { HubEntry, NotifyTarget } from "../src/bridge/interface";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import type { Command, ImageAttachment, Reply, Session } from "../src/protocol";
 import { openNewChat, selectSession, send, startChat } from "../src/state/actions";
@@ -13,8 +13,9 @@ import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
 import { draftOf, setDraft } from "../src/state/ui";
 import { Composer } from "../src/views/composer/Composer";
-import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
-import { deferred } from "./fixtures/domain";
+import { testConnectedState, testHub } from "./fixtures/bridge";
+import { deferred, resetMeshState, testDetail } from "./fixtures/domain";
+import { createMultiHubHarness } from "./fixtures/harness";
 
 const BASE_TS = 1_700_000_000_000;
 const SESSION_BASE = { provider: "agy", model: "gemini-2.5-pro" } as const;
@@ -36,64 +37,33 @@ interface HubFixture {
 }
 
 function createHarness(fixtures: HubFixture[]) {
-  let hubs = fixtures.map((f) => f.entry);
   const map = new Map(fixtures.map((f) => [f.entry.hubId, f]));
-  const states = new Map<string, HubConnectionState>();
-  const invoked: Array<{ hubId: string; command: Command }> = [];
-  const { bridge, emit } = createTestBridge({
-    listHubs: async () => [...hubs],
-    pairHub: async (code) => {
-      const target = map.get(code)?.entry ?? makeHub(code, code);
-      if (!hubs.some((h) => h.hubId === target.hubId)) hubs = [...hubs, target];
-      return target;
-    },
-    removeHub: async (hubId) => {
-      hubs = hubs.filter((h) => h.hubId !== hubId);
-      states.delete(hubId);
-    },
-    connect: async (hubId) => {
-      const entry = map.get(hubId)!.entry;
-      const next = testConnectedState(hubId, entry.name, { latencyMs: 2 });
-      states.set(hubId, next);
-      emit({ kind: "state_changed", hubId, connection: next });
-    },
-    disconnect: async (hubId) => {
-      const next: HubConnectionState = { state: "disconnected", reason: null };
-      states.set(hubId, next);
-      emit({ kind: "state_changed", hubId, connection: next });
-    },
-    getHubState: async (hubId) => states.get(hubId) ?? { state: "disconnected", reason: null },
-    invoke: async (hubId, command) => {
-      invoked.push({ hubId, command });
+  const h = createMultiHubHarness({
+    hubs: fixtures.map((f) => f.entry),
+    providers: PROVIDERS,
+    connectState: (hubId, entry) => testConnectedState(hubId, entry.name, { latencyMs: 2 }),
+    settingsByHub: Object.fromEntries(fixtures.map((f) => [f.entry.hubId, { idle_minutes: 0 }])),
+    pairHub: (code) => map.get(code)?.entry ?? makeHub(code, code),
+    onInvoke: (hubId, command) => {
       const fix = map.get(hubId);
       const custom = fix?.onInvoke?.(command);
       if (custom !== undefined) return custom;
-      if (command.type === "list_sessions" && fix?.pendingList) {
-        return fix.pendingList.promise;
+      if (command.type === "list_sessions") {
+        return fix?.pendingList
+          ? fix.pendingList.promise
+          : { type: "sessions", sessions: fix?.sessions ?? [] };
       }
       if (command.type === "get_session") {
-        return {
-          type: "session_detail",
-          session:
-            fix?.sessions.find((s) => s.id === command.session_id) ??
+        return testDetail(
+          fix?.sessions.find((s) => s.id === command.session_id) ??
             testSession(command.session_id, "默认会话", BASE_TS),
-          events: [],
-          has_more: false,
-          queue: [],
-          pending_approvals: [],
-          pending_questions: [],
-        };
+        );
       }
-      return defaultHubReply(command, {
-        name: fix?.entry.name ?? hubId,
-        sessions: fix?.sessions ?? [],
-        providers: PROVIDERS,
-        settings: { idle_minutes: 0 },
-      });
+      return undefined;
     },
   });
-  const tap = (target: NotifyTarget) => act(() => emit({ kind: "notification_clicked", target }));
-  return { bridge, map, invoked, tap };
+  const tap = (target: NotifyTarget) => act(() => h.emit({ kind: "notification_clicked", target }));
+  return { bridge: h.bridge, map, invoked: h.invoked, tap };
 }
 
 describe("draftReturn 草稿往返保护", () => {
@@ -102,22 +72,7 @@ describe("draftReturn 草稿往返保护", () => {
   beforeEach(() => {
     window.localStorage.clear();
     usePrefs.setState({ lastHubId: null, lastByHub: {} });
-    useMesh.setState({
-      hubs: [],
-      hubId: null,
-      connection: { state: "disconnected", reason: null },
-      sessions: [],
-      activeId: null,
-      newChat: null,
-      mode: "chat",
-      settingsPage: null,
-      narrowView: "list",
-      timelines: {},
-      drafts: {},
-      hubDrafts: {},
-      queues: {},
-      notificationTarget: null,
-    });
+    resetMeshState();
     resetNotificationTarget();
   });
 

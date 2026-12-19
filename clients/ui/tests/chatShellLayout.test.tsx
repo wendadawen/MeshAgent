@@ -6,9 +6,8 @@ import { PROVIDERS } from "../src/bridge/mockData";
 import { dispatchBack } from "../src/state/back";
 import * as connection from "../src/state/connection";
 import { usePrefs } from "../src/state/prefs";
-import { createEmptyHubState, ingest, useMesh } from "../src/state/store";
-import { EMPTY_TIMELINE } from "../src/state/timeline";
-import type { ProviderQuota, Session, Timeline, TurnEntry } from "../src/state/types";
+import { ingest, useMesh } from "../src/state/store";
+import type { ProviderQuota, Session, TurnEntry } from "../src/state/types";
 import * as ui from "../src/state/ui";
 import { AppShell } from "../src/views/AppShell";
 import { ChatView } from "../src/views/chat/ChatView";
@@ -21,41 +20,22 @@ import { Composer } from "../src/views/composer/Composer";
 import { formatModeToggleHint } from "../src/views/composer/ComposerActions";
 import { ProcessCard } from "../src/views/settings/ProcessCard";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
-import { testSession } from "./fixtures/domain";
+import { testCaps, testConnectedState } from "./fixtures/bridge";
+import {
+  resetMeshState,
+  testApprovalEvent,
+  testEnvelope,
+  testSession,
+  testTimeline as makeTimeline,
+  testTurn,
+} from "./fixtures/domain";
+import { stubMatchMedia } from "./fixtures/stubs";
 
 const makeSession = (overrides: Partial<Session> = {}) =>
   testSession({ title: "主会话", model: "m1", ...overrides });
 
-function makeTimeline(entries: TurnEntry[] = []): Timeline {
-  return {
-    ...EMPTY_TIMELINE,
-    entries,
-    loaded: true,
-    firstSeq: 1,
-    lastSeq: 1,
-  };
-}
-
-function stubMatchMedia(narrow: boolean) {
-  vi.stubGlobal("matchMedia", () => ({
-    matches: narrow,
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-  }));
-}
-
 function mockCaps(overrides: Partial<ReturnType<typeof connection.capabilities>> = {}) {
-  vi.spyOn(connection, "capabilities").mockReturnValue({
-    platform: "macos",
-    canStartLocalHub: false,
-    canNativeNotify: false,
-    nativeBackgroundNotify: false,
-    canManageBatteryOptimization: false,
-    canAutoUpdate: false,
-    canScanQr: false,
-    hasHardwareKeyboard: true,
-    ...overrides,
-  });
+  vi.spyOn(connection, "capabilities").mockReturnValue(testCaps(overrides));
 }
 
 beforeEach(() => {
@@ -63,28 +43,10 @@ beforeEach(() => {
   stubMatchMedia(false);
   mockCaps();
   usePrefs.setState({ sideCollapsed: false, panelExpanded: false, panelMaximized: false });
-  useMesh.setState({
-    ...createEmptyHubState(),
+  resetMeshState({
     hubId: "hub-1",
-    connection: {
-      state: "connected",
-      server: {
-        node_id: "hub-1",
-        name: "测试 Hub",
-        version: "1",
-        platform: "macos",
-        data_dir: "/tmp",
-        log_path: "",
-      },
-      latestSeq: 0,
-      latencyMs: 1,
-      via: "lan",
-      link: null,
-    },
+    connection: testConnectedState("hub-1", "测试 Hub", { latestSeq: 0, latencyMs: 1 }),
     providers: PROVIDERS,
-    drafts: {},
-    hubDrafts: {},
-    toasts: [],
   });
 });
 
@@ -181,28 +143,18 @@ describe("P0-2: DecisionDock 子会话待决冒泡单一真源与订阅收缩", 
     stage = 2;
     act(() => {
       ingest([
-        {
-          seq: 10,
-          ts: 1990,
-          session_id: child.id,
-          event: { type: "text_delta", text: "后台处理中…" },
-        },
-        {
-          seq: 11,
-          ts: 2001,
-          session_id: child.id,
-          event: {
-            type: "approval_requested",
-            request: {
-              id: "ap-2",
-              session_id: child.id,
-              tool_name: "bash",
-              summary: "cargo test --lib",
-              detail: "二次审批",
-              created_at: 2001,
-            },
-          },
-        },
+        testEnvelope(10, child.id, { type: "text_delta", text: "后台处理中…" }, 1990),
+        testEnvelope(
+          11,
+          child.id,
+          testApprovalEvent("ap-2", child.id, {
+            tool_name: "bash",
+            summary: "cargo test --lib",
+            detail: "二次审批",
+            created_at: 2001,
+          }),
+          2001,
+        ),
       ]);
     });
 
@@ -437,24 +389,12 @@ describe("P1-3 & P2-1/P2-2: SessionInfo 实时同步、原生剪贴板、非 Mac
 
   it("TurnView 向 ToolCard 与 ToolGroup 透传统一 writeClipboard 原生剪贴板", async () => {
     const copySpy = vi.spyOn(ui, "writeClipboard").mockResolvedValue(true);
-    const turn: TurnEntry = {
-      kind: "turn",
+    const turn: TurnEntry = testTurn({
       key: "t-copy",
-      ts: 1000,
       state: "done",
-      error: null,
       finishedAt: 2000,
       durationMs: 1000,
-      waitMs: 0,
-      provider: "codex",
       model: "m1",
-      usage: null,
-      retry: null,
-      compactFrom: null,
-      genMs: 0,
-      genEstTokens: 0,
-      lastStreamAt: null,
-      streamSamples: [],
       parts: [
         {
           kind: "tool",
@@ -467,7 +407,7 @@ describe("P1-3 & P2-1/P2-2: SessionInfo 实时同步、原生剪贴板、非 Mac
           durationMs: 50,
         },
       ],
-    };
+    });
 
     render(<TurnView sessionId="s1" turn={turn} isLast />);
     fireEvent.click(screen.getByRole("button", { name: /终端/ }));

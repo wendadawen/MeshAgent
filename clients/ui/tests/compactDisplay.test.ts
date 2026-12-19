@@ -3,22 +3,11 @@
 import { describe, expect, it } from "vitest";
 import type { Event } from "../src/protocol";
 import { foldEvents } from "../src/state/timeline";
-import { testEnvelope } from "./fixtures/domain";
+import { testEnvelope, testTurnFinished } from "./fixtures/domain";
 
 const env = (seq: number, event: Event) => testEnvelope(seq, "s-1", event, 1000 + seq);
 
-const done = (turn_id: string): Event => ({
-  type: "turn_finished",
-  turn_id,
-  ok: true,
-  interrupted: false,
-  error: null,
-  duration_ms: 1000,
-  wait_ms: 0,
-  model: null,
-  provider: null,
-  usage: null,
-});
+const done = (turn_id: string): Event => testTurnFinished(turn_id, true, { duration_ms: 1000 });
 
 describe("foldEvents 压缩回合注记展示", () => {
   it("压缩后水位真正下降时展示精确降幅", () => {

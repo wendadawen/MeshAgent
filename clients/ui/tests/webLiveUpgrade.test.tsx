@@ -2,9 +2,7 @@
 
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createMockBridge } from "../src/bridge/mock";
-import type { CdpTargetInfo, Command } from "../src/protocol";
-import { startConnection } from "../src/state/connection";
+import type { Command } from "../src/protocol";
 import { useMesh } from "../src/state/store";
 import type { Session } from "../src/state/types";
 import { syncWebTabs } from "../src/state/ui";
@@ -16,11 +14,7 @@ import {
   paintAiCursorPulse,
 } from "../src/views/workspace/webFrameDecoder";
 import { WebTab } from "../src/views/workspace/WebTab";
-import * as viewport from "../src/views/workspace/webViewport";
-
-function makeTarget(id: string, title: string, url: string): CdpTargetInfo {
-  return { id, title, url, ws_url: `ws://127.0.0.1:9222/devtools/page/${id}` };
-}
+import { bootMockBridge, stubWebStage, testWebTarget as makeTarget } from "./fixtures/stubs";
 
 function BoundWebTab(props: { session: Session }) {
   const tabs = useMesh((s) => s.panels[props.session.id]?.tabs);
@@ -31,7 +25,6 @@ function BoundWebTab(props: { session: Session }) {
 
 describe("Phase 5-D1 网页实况控制锁、无头代理浮层、离屏解码与 AI 光标", () => {
   let stopConnection: (() => void) | null = null;
-  let bridge: ReturnType<typeof createMockBridge>;
   let session: Session;
   let cmds: Command[] = [];
   let attachedTabId = "";
@@ -39,32 +32,20 @@ describe("Phase 5-D1 网页实况控制锁、无头代理浮层、离屏解码�
   beforeEach(async () => {
     cmds = [];
     attachedTabId = "";
-    vi.stubGlobal(
-      "Image",
-      class {
-        complete = true;
-        naturalWidth = 10;
-        decode() {
-          return Promise.resolve();
-        }
+    stubWebStage();
+    const boot = await bootMockBridge({
+      mesh: { panels: {}, mode: "chat", toasts: [] },
+      wrapBridge: (b) => {
+        const rawInvoke = b.invoke.bind(b);
+        vi.spyOn(b, "invoke").mockImplementation(async (hubId, command) => {
+          cmds.push(command);
+          if (command.type === "web_cdp_attach") attachedTabId = command.tab_id;
+          return rawInvoke(hubId, command);
+        });
       },
-    );
-    vi.spyOn(viewport, "paintStageCanvas").mockImplementation((_canvas, _img, zoom) => zoom);
-    vi.spyOn(viewport, "clearStageCanvas").mockImplementation(() => undefined);
-    useMesh.setState({ panels: {}, mode: "chat", toasts: [] });
-    bridge = createMockBridge();
-    const rawInvoke = bridge.invoke.bind(bridge);
-    vi.spyOn(bridge, "invoke").mockImplementation(async (hubId, command) => {
-      cmds.push(command);
-      if (command.type === "web_cdp_attach") attachedTabId = command.tab_id;
-      return rawInvoke(hubId, command);
     });
-    stopConnection = startConnection(bridge);
-    await waitFor(() => {
-      expect(useMesh.getState().connection.state).toBe("connected");
-      expect(useMesh.getState().sessions.length).toBeGreaterThan(0);
-    });
-    session = useMesh.getState().sessions[0]!;
+    stopConnection = boot.stop;
+    session = boot.sessions[0]!;
   });
 
   afterEach(() => {

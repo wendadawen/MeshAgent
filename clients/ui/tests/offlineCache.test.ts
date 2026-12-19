@@ -21,8 +21,9 @@ import {
   writeTimelineCacheNow,
 } from "../src/state/offlineCache";
 import { currentHubEpoch } from "../src/state/rpc";
-import { createEmptyHubState, loadingBuffers, useMesh } from "../src/state/store";
+import { loadingBuffers, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
+import { resetMeshState } from "./fixtures/domain";
 import {
   HUB_A,
   HUB_B,
@@ -40,13 +41,7 @@ describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护
   beforeEach(() => {
     mem = createMemoryOfflineCacheBackend();
     setOfflineCacheBackend(mem);
-    useMesh.setState({
-      ...createEmptyHubState(),
-      hubs: [],
-      hubId: null,
-      connection: { state: "disconnected", reason: null },
-      toasts: [],
-    });
+    resetMeshState();
   });
 
   afterEach(() => {

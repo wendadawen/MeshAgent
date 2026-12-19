@@ -11,6 +11,7 @@ import {
   type AndroidWebMessageEvent,
 } from "../src/bridge/androidNative";
 import { registerHostResume, type HubConnectionState } from "../src/bridge/interface";
+import { testConnectedState, testServerInfo } from "./fixtures/bridge";
 
 interface BridgeCall {
   id: number;
@@ -52,21 +53,10 @@ function createMockAndroidBridge(
 }
 
 function makeConnected(hubId: string, name: string): HubConnectionState {
-  return {
-    state: "connected",
-    server: {
-      node_id: hubId,
-      name,
-      version: "0.7.5",
-      platform: "macos",
-      data_dir: "/tmp",
-      log_path: "",
-    },
-    latestSeq: 1,
+  return testConnectedState(hubId, name, {
+    server: testServerInfo(hubId, name, { version: "0.7.5", data_dir: "/tmp", log_path: "" }),
     latencyMs: 5,
-    via: "lan",
-    link: null,
-  };
+  });
 }
 
 describe("androidNative WebMessage 单通道桥接与保活防僵尸停服", () => {

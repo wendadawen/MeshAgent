@@ -13,14 +13,9 @@ import { useMesh } from "../src/state/store";
 import { setDraft } from "../src/state/ui";
 import { ConnBanner } from "../src/views/AppShell";
 import { Composer } from "../src/views/composer/Composer";
-import {
-  createTestBridge,
-  defaultHubReply,
-  testConnectedState,
-  testHub,
-  testLink,
-} from "./fixtures/bridge";
+import { createTestBridge, testConnectedState, testHub, testLink } from "./fixtures/bridge";
 import { flushMicrotasks } from "./fixtures/domain";
+import { createMultiHubHarness } from "./fixtures/harness";
 
 const HUB = testHub("hub-1", "主力 Mac");
 const SESSION = makeSession({
@@ -51,27 +46,26 @@ describe("短闪断静默宽限与无感恢复", () => {
     connectedState?: HubConnectionState;
   }) {
     const sent: Command[] = [];
-    let currentConn: HubConnectionState =
+    const initial =
       opts?.connectedState ??
       testConnectedState(HUB.hubId, HUB.name, { via: "relay", latencyMs: 36, latestSeq: 10 });
-    const { bridge, emit } = createTestBridge({
-      listHubs: async () => [HUB],
-      getHubState: async () => currentConn,
-      invoke: async (_hubId, cmd): Promise<Reply> => {
+    const h = createMultiHubHarness({
+      hubs: [HUB],
+      sessionsByHub: { [HUB.hubId]: [SESSION] },
+      providers: PROVIDERS,
+      initialStates: { [HUB.hubId]: initial },
+      onInvoke: async (_hubId, cmd) => {
         sent.push(cmd);
         const custom = opts?.onInvoke?.(cmd);
         if (custom !== undefined) return await custom;
         if (cmd.type === "send_message") {
           return { type: "message_accepted", queued: false, queue_id: null };
         }
-        return defaultHubReply(cmd, { name: HUB.name, sessions: [SESSION], providers: PROVIDERS });
+        return undefined;
       },
     });
-    stopConn = startConnection(bridge);
-    const setConn = (next: HubConnectionState) => {
-      currentConn = next;
-      act(() => emit({ kind: "state_changed", hubId: HUB.hubId, connection: next }));
-    };
+    stopConn = startConnection(h.bridge);
+    const setConn = (next: HubConnectionState) => act(() => h.setState(HUB.hubId, next));
     return { sent, setConn };
   }
 

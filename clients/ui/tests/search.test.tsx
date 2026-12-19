@@ -10,7 +10,7 @@ import { ToolCard } from "../src/components/ToolCard";
 import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
 import { downloadFile } from "../src/state/downloads";
-import type { Entry, ModelInfo } from "../src/state/types";
+import type { Entry } from "../src/state/types";
 import { findMatchingEntryKeys } from "../src/views/chat/ChatSearchBar";
 import { QuotaPopover } from "../src/views/chat/QuotaPopover";
 import { resolveImageMime } from "../src/views/composer/ComposerParts";
@@ -18,6 +18,7 @@ import { ModelMenu } from "../src/views/composer/ModelMenu";
 import { openNewChat } from "../src/state/actions";
 import { ChatView } from "../src/views/chat/ChatView";
 import * as hub from "../src/state/hubActions";
+import { testModel as makeModel, testTurn } from "./fixtures/domain";
 import { DirPicker } from "../src/views/dialogs/DirPicker";
 import { HubServicePage } from "../src/views/settings/HubPages";
 import { FilesTab } from "../src/views/workspace/FilesTab";
@@ -161,24 +162,12 @@ describe("搜索与筛选能力", () => {
   it("ChatSearchBar 的匹配函数支持消息、回复与工具内容多关键词匹配", () => {
     const entries: Entry[] = [
       { key: "u1", kind: "user", ts: 1, text: "帮我查一下 relay 加密握手", images: [] },
-      {
+      testTurn({
         key: "t1",
-        kind: "turn",
         ts: 2,
         state: "done",
-        error: null,
         finishedAt: 3,
         durationMs: 1,
-        waitMs: 0,
-        provider: "codex",
-        model: "gpt-5",
-        usage: null,
-        retry: null,
-        compactFrom: null,
-        genMs: 0,
-        genEstTokens: 0,
-        lastStreamAt: null,
-        streamSamples: [],
         parts: [
           { id: "p1", kind: "text", text: "已核对 X25519 密钥交换与防重放校验" },
           {
@@ -192,7 +181,7 @@ describe("搜索与筛选能力", () => {
             durationMs: 1,
           },
         ],
-      },
+      }),
     ];
     expect(findMatchingEntryKeys(entries, "relay 握手")).toEqual(["u1"]);
     expect(findMatchingEntryKeys(entries, "x25519 防重放")).toEqual(["t1"]);
@@ -235,18 +224,6 @@ describe("搜索与筛选能力", () => {
 
   it("ModelMenu 模型数达到 8 个时自动展示搜索框并过滤模型列表", () => {
     const session = useMesh.getState().sessions[0]!;
-    const makeModel = (id: string, label: string): ModelInfo => ({
-      id,
-      label,
-      efforts: [],
-      default_effort: null,
-      supports_fast: false,
-      supports_thinking: false,
-      default_thinking: false,
-      supports_image: true,
-      context_tiers: [],
-      default_context_tier: null,
-    });
     const manyModels = Array.from({ length: 9 }, (_, i) =>
       makeModel(`model-${i + 1}`, i === 6 ? "Claude Opus 4.6" : `Model ${i + 1}`),
     );

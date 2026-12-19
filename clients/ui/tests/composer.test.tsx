@@ -8,38 +8,20 @@ import { SessionInfo } from "../src/views/chat/SessionInfo";
 import { Composer } from "../src/views/composer/Composer";
 import * as ComposerParts from "../src/views/composer/ComposerParts";
 import type { ImageAttachment, Reply } from "../src/protocol";
+import { testCaps, testConnectedState } from "./fixtures/bridge";
+import { resetMeshState } from "./fixtures/domain";
 
 const session = makeSession({ id: "s1", title: "输入测试", provider: "codex", model: "mock" });
 
 beforeEach(() => {
   window.localStorage.clear();
   usePrefs.setState({ sendKey: "enter" });
-  useMesh.setState({
+  resetMeshState({
     hubId: "hub-a",
-    hubs: [],
     sessions: [session],
     providers: PROVIDERS,
     activeId: session.id,
-    timelines: {},
-    drafts: {},
-    hubDrafts: {},
-    dialog: null,
-    lightbox: null,
-    connection: {
-      state: "connected",
-      server: {
-        node_id: "hub",
-        name: "测试",
-        version: "1",
-        platform: "macos",
-        data_dir: "/tmp",
-        log_path: "",
-      },
-      latestSeq: 0,
-      latencyMs: 1,
-      via: "lan",
-      link: null,
-    },
+    connection: testConnectedState("hub", "测试", { latestSeq: 0, latencyMs: 1 }),
   });
   vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });
 });
@@ -253,16 +235,15 @@ it("Mac 发送快捷键仅响应设定组合，忽略 Alt/多余修饰键", asyn
 });
 
 it("手机无硬件键盘时回车换行不误发，组词提交后点击发送准确发出且停止不强弹键盘", async () => {
-  vi.spyOn(connection, "capabilities").mockReturnValue({
-    platform: "ios",
-    canStartLocalHub: false,
-    canNativeNotify: true,
-    nativeBackgroundNotify: true,
-    canManageBatteryOptimization: false,
-    canAutoUpdate: false,
-    canScanQr: true,
-    hasHardwareKeyboard: false,
-  });
+  vi.spyOn(connection, "capabilities").mockReturnValue(
+    testCaps({
+      platform: "ios",
+      canNativeNotify: true,
+      nativeBackgroundNotify: true,
+      canScanQr: true,
+      hasHardwareKeyboard: false,
+    }),
+  );
   const running = { ...session, status: "running" as const };
   useMesh.setState({ sessions: [running], activeId: running.id });
   render(<Composer session={running} />);

@@ -24,8 +24,8 @@ import { SessionList } from "../src/views/sidebar/SessionList";
 import { SessionRow } from "../src/views/sidebar/SessionRow";
 import { SHIFT_GUARD_MS, createSidebarShiftGuard } from "../src/views/sidebar/shiftGuard";
 import { SidebarFab } from "../src/views/sidebar/Sidebar";
-import { testConnectedState } from "./fixtures/bridge";
-import { testSession } from "./fixtures/domain";
+import { DEFAULT_TEST_CAPS, testConnectedState } from "./fixtures/bridge";
+import { resetMeshState, testSession } from "./fixtures/domain";
 
 const makeSession = (overrides: Partial<Session> & { id: string; title: string }) =>
   testSession({
@@ -59,20 +59,11 @@ describe("侧栏视觉退让、PREVIEW=3、shiftGuard 与悬停预加载", () =>
       panelMaximized: false,
       sidebarFilter: "project",
     });
-    useMesh.setState({
+    resetMeshState({
       hubId: "hub-1",
       hubName: "本机 Hub",
       connection: testConnectedState("hub-1", "本机 Hub"),
-      sessions: [],
-      activeId: null,
-      mode: "chat",
       narrowView: "chat",
-      panels: {},
-      dialog: null,
-      lightbox: null,
-      runStartedAt: {},
-      pendingVersion: 0,
-      toasts: [],
     });
   });
 
@@ -241,32 +232,12 @@ describe("顶栏待处理分诊、Mod+K 快切、Ctrl+Tab 乒乓与工作区最�
       panelMaximized: false,
       sidebarFilter: "project",
     });
-    vi.spyOn(connection, "capabilities").mockReturnValue({
-      platform: "macos",
-      canStartLocalHub: false,
-      canNativeNotify: false,
-      nativeBackgroundNotify: false,
-      canManageBatteryOptimization: false,
-      canAutoUpdate: false,
-      canScanQr: false,
-      hasHardwareKeyboard: true,
-    });
-    useMesh.setState({
+    vi.spyOn(connection, "capabilities").mockReturnValue(DEFAULT_TEST_CAPS);
+    resetMeshState({
       hubId: "hub-1",
       hubName: "本机 Hub",
       connection: testConnectedState("hub-1", "本机 Hub"),
-      sessions: [],
-      activeId: null,
-      mode: "chat",
       narrowView: "chat",
-      panels: {},
-      dialog: null,
-      lightbox: null,
-      quotas: [],
-      collabs: {},
-      runStartedAt: {},
-      pendingVersion: 0,
-      toasts: [],
     });
   });
 

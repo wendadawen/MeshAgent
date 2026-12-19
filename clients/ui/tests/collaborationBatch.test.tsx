@@ -15,6 +15,8 @@ import {
 import * as connection from "../src/state/connection";
 import { ingest, useMesh } from "../src/state/store";
 import { ChatView } from "../src/views/chat/ChatView";
+import { stubMatchMedia } from "./fixtures/stubs";
+import { testApprovalEvent, testEnvelope } from "./fixtures/domain";
 
 function makeTurn(
   childId: string,
@@ -42,11 +44,7 @@ describe("协作批次聚焦、历史收纳与单项停止", () => {
   let stopBoot: (() => void) | null = null;
 
   beforeEach(() => {
-    vi.stubGlobal("matchMedia", () => ({
-      matches: false,
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    }));
+    stubMatchMedia(false);
   });
 
   afterEach(() => {
@@ -257,22 +255,16 @@ describe("协作批次聚焦、历史收纳与单项停止", () => {
     if (!child) throw new Error("缺少运行中子会话");
     act(() => {
       ingest([
-        {
-          seq: useMesh.getState().lastSeq + 1,
-          ts: Date.now(),
-          session_id: child.id,
-          event: {
-            type: "approval_requested",
-            request: {
-              id: "ap-run",
-              session_id: child.id,
-              tool_name: "bash",
-              summary: "ls",
-              detail: null,
-              created_at: Date.now(),
-            },
-          },
-        },
+        testEnvelope(
+          useMesh.getState().lastSeq + 1,
+          child.id,
+          testApprovalEvent("ap-run", child.id, {
+            tool_name: "bash",
+            summary: "ls",
+            created_at: Date.now(),
+          }),
+          Date.now(),
+        ),
       ]);
     });
     await waitFor(() => expect(turnCalls).toHaveLength(2));

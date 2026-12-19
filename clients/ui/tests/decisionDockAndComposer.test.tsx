@@ -8,7 +8,7 @@ import {
 } from "../src/components/DecisionCommandPreview";
 import { ApprovalCard } from "../src/components/DecisionCards";
 import { PROVIDERS } from "../src/bridge/mockData";
-import { createEmptyHubState, useMesh } from "../src/state/store";
+import { useMesh } from "../src/state/store";
 import * as connection from "../src/state/connection";
 import {
   clearPersistedDraftsForHub,
@@ -20,8 +20,7 @@ import {
   patchQuestionDraft,
   resetQuestionDraftsForTest,
 } from "../src/state/questionDrafts";
-import { EMPTY_TIMELINE } from "../src/state/timeline";
-import type { ImageAttachment, Session, Timeline, TurnEntry } from "../src/state/types";
+import type { ImageAttachment, Session, TurnEntry } from "../src/state/types";
 import { Collaboration } from "../src/views/chat/Collaboration";
 import { DecisionDock } from "../src/views/chat/DecisionDock";
 import { TurnView } from "../src/views/chat/TurnView";
@@ -31,7 +30,13 @@ import { ACTION_GUARD_MS } from "../src/views/composer/ComposerActions";
 import * as ComposerParts from "../src/views/composer/ComposerParts";
 import { imageFingerprint } from "../src/views/composer/composerImages";
 import { applyAtMention, detectAtMention } from "../src/views/composer/FileMentionPopover";
-import { testSession, testTurn } from "./fixtures/domain";
+import { DEFAULT_TEST_CAPS, testConnectedState } from "./fixtures/bridge";
+import {
+  resetMeshState,
+  testSession,
+  testTimeline as makeTimeline,
+  testTurn,
+} from "./fixtures/domain";
 
 const makeSession = (overrides: Partial<Session> = {}) =>
   testSession({ title: "主会话", model: "m1", ...overrides });
@@ -39,41 +44,13 @@ const makeSession = (overrides: Partial<Session> = {}) =>
 const makeTurn = (overrides: Partial<TurnEntry> & Pick<TurnEntry, "key" | "parts">) =>
   testTurn({ model: "m1", ...overrides });
 
-function makeTimeline(entries: TurnEntry[]): Timeline {
-  return {
-    ...EMPTY_TIMELINE,
-    entries,
-    loaded: true,
-    firstSeq: 1,
-    lastSeq: 1,
-  };
-}
-
 beforeEach(() => {
   window.localStorage.clear();
   resetQuestionDraftsForTest();
-  useMesh.setState({
-    ...createEmptyHubState(),
+  resetMeshState({
     hubId: "hub-1",
-    connection: {
-      state: "connected",
-      server: {
-        node_id: "hub-1",
-        name: "测试",
-        version: "1",
-        platform: "macos",
-        data_dir: "/tmp",
-        log_path: "",
-      },
-      latestSeq: 0,
-      latencyMs: 1,
-      via: "lan",
-      link: null,
-    },
+    connection: testConnectedState("hub-1", "测试", { latestSeq: 0, latencyMs: 1 }),
     providers: PROVIDERS,
-    drafts: {},
-    hubDrafts: {},
-    toasts: [],
   });
   vi.spyOn(connection, "invoke").mockImplementation(async (req) => {
     if (req.type === "workspace_search_files") {
@@ -87,16 +64,7 @@ beforeEach(() => {
     }
     return { type: "ok" };
   });
-  vi.spyOn(connection, "capabilities").mockReturnValue({
-    platform: "macos",
-    canStartLocalHub: false,
-    canNativeNotify: false,
-    nativeBackgroundNotify: false,
-    canManageBatteryOptimization: false,
-    canAutoUpdate: false,
-    canScanQr: false,
-    hasHardwareKeyboard: true,
-  });
+  vi.spyOn(connection, "capabilities").mockReturnValue(DEFAULT_TEST_CAPS);
 });
 
 afterEach(() => {

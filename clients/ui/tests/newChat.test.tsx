@@ -3,12 +3,13 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import * as connection from "../src/state/connection";
 import { openNewChat, selectSession, startChat } from "../src/state/actions";
-import { EMPTY_MODEL_PREFS } from "../src/state/modelPrefs";
 import { usePrefs } from "../src/state/prefs";
 import { restoreSessionList, useMesh } from "../src/state/store";
 import { ChatView } from "../src/views/chat/ChatView";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import type { Reply } from "../src/protocol";
+import { testConnectedState } from "./fixtures/bridge";
+import { resetMeshState } from "./fixtures/domain";
 
 const previous = makeSession({
   id: "old",
@@ -28,32 +29,13 @@ const input = {
 };
 const draft = { text: "这是第一条消息", images: [] };
 beforeEach(() => {
-  useMesh.setState({
+  resetMeshState({
     hubId: "hub",
     sessions: [previous],
     providers: PROVIDERS,
-    modelPrefs: EMPTY_MODEL_PREFS,
     activeId: previous.id,
-    newChat: null,
-    mode: "chat",
-    drafts: {},
-    hubDrafts: {},
     timelines: { new: { ...EMPTY_TIMELINE, loaded: true } },
-    connection: {
-      state: "connected",
-      server: {
-        node_id: "hub",
-        name: "test",
-        version: "1",
-        platform: "macos",
-        data_dir: "/tmp",
-        log_path: "",
-      },
-      latestSeq: 0,
-      latencyMs: 0,
-      via: "lan",
-      link: null,
-    },
+    connection: testConnectedState("hub", "test", { latestSeq: 0, latencyMs: 0 }),
   });
   usePrefs.setState({ last: { permission: "auto", dir: null }, lastByHub: {} });
   vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });

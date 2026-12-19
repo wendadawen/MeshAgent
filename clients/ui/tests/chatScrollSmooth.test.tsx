@@ -12,6 +12,7 @@ import {
   type ScrollNotificationTarget,
 } from "../src/views/chat/chatWindow";
 import { useChatScroll } from "../src/views/chat/useChatScroll";
+import { testTurn } from "./fixtures/domain";
 
 afterEach(() => {
   cleanup();
@@ -398,27 +399,17 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
   it("同会话通知优先于旧搜索焦点，消费后不退回旧命中", () => {
     const geo = scrollGeometry();
     const entries = makeLongEntries(120);
-    entries[100] = {
-      kind: "turn",
+    entries[100] = testTurn({
       key: "e-100",
       turnId: "target",
       ts: 10,
       parts: [],
       state: "done",
-      error: null,
       finishedAt: 20,
       durationMs: 10,
-      waitMs: 0,
       provider: null,
       model: null,
-      usage: null,
-      retry: null,
-      compactFrom: null,
-      genMs: 0,
-      genEstTokens: 0,
-      lastStreamAt: null,
-      streamSamples: [],
-    };
+    });
     const props = { entries, lastSeq: 120, activeMatchKey: "e-2" };
     const view = render(<Harness {...props} />);
     const box = view.getByTestId("scroll");

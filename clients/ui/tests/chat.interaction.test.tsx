@@ -21,7 +21,14 @@ import { UsagePage } from "../src/views/settings/SettingsView";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { SessionRow, toneOf } from "../src/views/sidebar/SessionRow";
 import { testConnectedState, testLink } from "./fixtures/bridge";
-import { testSession } from "./fixtures/domain";
+import {
+  resetMeshState,
+  testApprovalEvent,
+  testEnvelope,
+  testModel,
+  testSession,
+  testTurnFinished,
+} from "./fixtures/domain";
 
 const makeSession = (id: string, title: string, provider: Session["provider"] = "agy") =>
   testSession({
@@ -42,20 +49,14 @@ const makeSession = (id: string, title: string, provider: Session["provider"] = 
 beforeEach(() => {
   const s1 = makeSession("s-a", "会话 A", "agy");
   const s2 = makeSession("s-b", "会话 B", "claude");
-  useMesh.setState({
+  resetMeshState({
     hubId: "hub-1",
-    connection: { state: "disconnected", reason: null },
     sessions: [s1, s2],
     activeId: s1.id,
-    mode: "chat",
     timelines: {
       [s1.id]: { ...EMPTY_TIMELINE, loaded: true },
       [s2.id]: { ...EMPTY_TIMELINE, loaded: true },
     },
-    providers: [],
-    queues: {},
-    drafts: {},
-    runStartedAt: {},
   });
 });
 
@@ -234,18 +235,7 @@ describe("ChatView & Sidebar core interactions", () => {
           native_steer: true,
           native_compact: false,
           models: [
-            {
-              id: "gpt-5",
-              label: "GPT-5",
-              efforts: ["low", "high"],
-              default_effort: "high",
-              supports_fast: false,
-              supports_thinking: false,
-              default_thinking: false,
-              supports_image: true,
-              context_tiers: [],
-              default_context_tier: null,
-            },
+            testModel("gpt-5", "GPT-5", { efforts: ["low", "high"], default_effort: "high" }),
           ],
           default_model: "gpt-5",
           auto_compact: {
@@ -407,47 +397,21 @@ describe("ChatView & Sidebar core interactions", () => {
           decision: "allow",
         },
       },
-      {
-        seq: 21,
-        ts: 2100,
-        session_id: "s-alive",
-        event: {
-          type: "turn_finished",
-          turn_id: "t1",
-          ok: true,
-          interrupted: false,
-          error: null,
-          duration_ms: 500,
-          wait_ms: 0,
-          model: "gpt-5",
-          provider: "codex",
-          usage: null,
-        },
-      },
+      testEnvelope(
+        21,
+        "s-alive",
+        testTurnFinished("t1", true, { duration_ms: 500, model: "gpt-5", provider: "codex" }),
+        2100,
+      ),
     ];
     const older: EventEnvelope[] = [
-      {
-        seq: 10,
-        ts: 1000,
-        session_id: "s-alive",
-        event: { type: "turn_started", turn_id: "t1", kind: "chat" },
-      },
-      {
-        seq: 11,
-        ts: 1100,
-        session_id: "s-alive",
-        event: {
-          type: "approval_requested",
-          request: {
-            id: "ap-x",
-            session_id: "s-alive",
-            tool_name: "shell",
-            summary: "echo hi",
-            detail: null,
-            created_at: 1100,
-          },
-        },
-      },
+      testEnvelope(10, "s-alive", { type: "turn_started", turn_id: "t1", kind: "chat" }, 1000),
+      testEnvelope(
+        11,
+        "s-alive",
+        testApprovalEvent("ap-x", "s-alive", { summary: "echo hi", created_at: 1100 }),
+        1100,
+      ),
     ];
     const stitched = prependOlderEvents(older, false, foldEvents(newer));
     const turn = stitched.entries.find((e) => e.kind === "turn");
@@ -493,18 +457,7 @@ describe("ChatView & Sidebar core interactions", () => {
           finishRefresh = resolve;
         }),
     );
-    const model = {
-      id: "gemini-2.5-pro",
-      label: "Gemini 2.5 Pro",
-      supports_image: true,
-      efforts: [],
-      default_effort: null,
-      supports_fast: false,
-      supports_thinking: false,
-      default_thinking: false,
-      context_tiers: [],
-      default_context_tier: null,
-    };
+    const model = testModel("gemini-2.5-pro", "Gemini 2.5 Pro");
     useMesh.setState({
       connection: testConnectedState("h1", "mac", { latencyMs: 5 }),
       currentLink: testLink("l1", "mac", { last_seen_at: 0 }),

@@ -18,9 +18,15 @@ import {
   setOfflineCacheBackend,
   writeShellCacheNow,
 } from "../src/state/offlineCache";
-import { createEmptyHubState, loadingBuffers, useMesh } from "../src/state/store";
+import { loadingBuffers, useMesh } from "../src/state/store";
 import { applyTimelineBatch, forgetTimelines, resumeTimeline } from "../src/state/timelineCache";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
+import {
+  resetMeshState,
+  testApprovalEvent,
+  testQuestionEvent,
+  testTurnFinished,
+} from "./fixtures/domain";
 import {
   HUB_A,
   HUB_B,
@@ -51,13 +57,7 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
     mem = createMemoryOfflineCacheBackend();
     setOfflineCacheBackend(mem);
     clearAllNotifyToasts();
-    useMesh.setState({
-      ...createEmptyHubState(),
-      hubs: [],
-      hubId: null,
-      connection: { state: "disconnected", reason: null },
-      toasts: [],
-    });
+    resetMeshState();
     setWindowFocus(true, false);
   });
 
@@ -155,17 +155,7 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
       kind: "envelope_batch",
       hubId: "hub-a",
       envelopes: [
-        env(20, "s2", {
-          type: "approval_requested",
-          request: {
-            id: "ap-1",
-            session_id: "s2",
-            tool_name: "shell",
-            summary: "ls",
-            detail: null,
-            created_at: 20,
-          },
-        }),
+        env(20, "s2", testApprovalEvent("ap-1", "s2", { summary: "ls", created_at: 20 })),
       ],
     });
     expect(notifySpy).not.toHaveBeenCalled();
@@ -185,28 +175,15 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
       kind: "envelope_batch",
       hubId: "hub-a",
       envelopes: [
-        env(21, "s2", {
-          type: "approval_requested",
-          request: {
-            id: "ap-2",
-            session_id: "s2",
-            tool_name: "shell",
-            summary: "pwd",
-            detail: null,
-            created_at: 21,
-          },
-        }),
-        env(22, "s2", {
-          type: "question_requested",
-          request: {
-            id: "q-2",
-            session_id: "s2",
+        env(21, "s2", testApprovalEvent("ap-2", "s2", { summary: "pwd", created_at: 21 })),
+        env(
+          22,
+          "s2",
+          testQuestionEvent("q-2", "s2", {
             items: [{ id: "i1", prompt: "确认？", options: [], multi_select: false }],
-            deferred: false,
-            awaiting_parent: false,
             created_at: 22,
-          },
-        }),
+          }),
+        ),
       ],
     });
     expect(useMesh.getState().toasts).toHaveLength(2);
@@ -283,17 +260,7 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
       kind: "envelope_batch",
       hubId: "hub-a",
       envelopes: [
-        env(30, "s2", {
-          type: "approval_requested",
-          request: {
-            id: "ap-turn",
-            session_id: "s2",
-            tool_name: "shell",
-            summary: "rm",
-            detail: null,
-            created_at: 30,
-          },
-        }),
+        env(30, "s2", testApprovalEvent("ap-turn", "s2", { summary: "rm", created_at: 30 })),
       ],
     });
     expect(activeNotifyToastKeys()).toHaveLength(1);
@@ -301,18 +268,16 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
       kind: "envelope_batch",
       hubId: "hub-a",
       envelopes: [
-        env(31, "s2", {
-          type: "turn_finished",
-          turn_id: "t-1",
-          ok: false,
-          interrupted: true,
-          error: null,
-          duration_ms: 10,
-          wait_ms: 0,
-          model: null,
-          provider: "claude",
-          usage: null,
-        }),
+        env(
+          31,
+          "s2",
+          testTurnFinished("t-1", false, {
+            interrupted: true,
+            error: null,
+            duration_ms: 10,
+            provider: "claude",
+          }),
+        ),
       ],
     });
     expect(activeNotifyToastKeys()).toHaveLength(0);
@@ -322,17 +287,7 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
       kind: "envelope_batch",
       hubId: "hub-a",
       envelopes: [
-        env(32, "s2", {
-          type: "approval_requested",
-          request: {
-            id: "ap-lag",
-            session_id: "s2",
-            tool_name: "shell",
-            summary: "ls",
-            detail: null,
-            created_at: 32,
-          },
-        }),
+        env(32, "s2", testApprovalEvent("ap-lag", "s2", { summary: "ls", created_at: 32 })),
       ],
     });
     expect(activeNotifyToastKeys()).toHaveLength(1);

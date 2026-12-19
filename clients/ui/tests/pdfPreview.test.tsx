@@ -1,24 +1,13 @@
 // PDF 翻页渲染保护、高 DPR 文本层缩放对齐、跨 span 短语高亮与切文件复位搜索测试。
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PdfPreview from "../src/views/workspace/PdfPreview";
+import { createPdfTextLayerMock } from "./fixtures/stubs";
 
 const pdfMock = vi.hoisted(() => {
   const finish = new Map<number, () => void>();
   const cancel = vi.fn();
-  const TextLayer = vi.fn(function (
-    this: { render: () => Promise<void>; cancel: () => void },
-    opts: { container: HTMLElement; textContentSource: { items: { str: string }[] } },
-  ) {
-    this.render = async () => {
-      for (const item of opts.textContentSource.items) {
-        const span = document.createElement("span");
-        span.textContent = item.str;
-        opts.container.appendChild(span);
-      }
-    };
-    this.cancel = () => undefined;
-  });
+  const TextLayer = vi.fn();
   let autoResolve = false;
   let pageWidth = 600;
   let pageHeight = 800;
@@ -74,6 +63,10 @@ vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
 }));
 
 const origDpr = window.devicePixelRatio;
+
+beforeEach(() => {
+  pdfMock.TextLayer.mockImplementation(createPdfTextLayerMock());
+});
 
 afterEach(() => {
   cleanup();

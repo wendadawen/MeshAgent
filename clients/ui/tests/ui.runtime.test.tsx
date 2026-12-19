@@ -2,7 +2,7 @@
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { BridgeCapabilities, HubConnectionState, HubEntry } from "../src/bridge/interface";
+import type { BridgeCapabilities, HubEntry } from "../src/bridge/interface";
 import { ErrorBoundary } from "../src/components/ErrorBoundary";
 import { Markdown } from "../src/components/Markdown";
 import { Popover } from "../src/components/overlays";
@@ -19,13 +19,15 @@ import { ProcessCard } from "../src/views/settings/ProcessCard";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
 import { TurnView } from "../src/views/chat/TurnView";
 import {
-  createTestBridge,
   defaultHubReply,
   testConnectedState,
   testHub,
   testLink,
   testServerInfo,
 } from "./fixtures/bridge";
+import { resetMeshState, testEnvelope, testTurn, testTurnFinished } from "./fixtures/domain";
+import { createMultiHubHarness } from "./fixtures/harness";
+import { stubMatchMedia } from "./fixtures/stubs";
 
 const SAMPLE_HUB: HubEntry = testHub("hub-1", "主力 Mac", {
   lanUrls: ["ws://192.168.1.2:4132/ws"],
@@ -68,7 +70,7 @@ function makeFakeBridge(
   capsOverride: Partial<BridgeCapabilities> = {},
   onInvoke?: (command: Command) => Reply,
 ) {
-  let state: HubConnectionState = testConnectedState("hub-1", "主力 Mac", {
+  const initialState = testConnectedState("hub-1", "主力 Mac", {
     server: testServerInfo("hub-1", "主力 Mac", { version: "0.3.5" }),
     link: SAMPLE_LINKS[0]!,
     latencyMs: 5,
@@ -78,81 +80,65 @@ function makeFakeBridge(
     if (command.type === "list_dirs") {
       return { type: "dirs", current: "/tmp", parent: "/", entries: [] };
     }
-    return defaultHubReply(command, {
-      name: "主力 Mac",
-      providers: SAMPLE_PROVIDERS,
-      links: SAMPLE_LINKS,
-    });
+    return h.invoked.length >= 0 ? defaultReplyFor(command) : { type: "ok" };
   });
-  const { bridge, emit } = createTestBridge({
+  const defaultReplyFor = (command: Command): Reply => {
+    if (command.type === "list_providers")
+      return { type: "providers", providers: SAMPLE_PROVIDERS };
+    if (command.type === "list_links") return { type: "links", links: SAMPLE_LINKS };
+    return { type: "ok" };
+  };
+  const h = createMultiHubHarness({
+    hubs: [SAMPLE_HUB],
+    providers: SAMPLE_PROVIDERS,
+    links: SAMPLE_LINKS,
+    initialStates: { "hub-1": initialState },
     capabilities: { canStartLocalHub: true, ...capsOverride },
-    listHubs: async () => [SAMPLE_HUB],
-    pairHub: async () => SAMPLE_HUB,
-    updateHubNetwork: async () => SAMPLE_HUB,
-    getHubState: async () => state,
-    invoke,
-    getUpdateState: async () => ({ status: "idle", current: "0.3.5" }),
-    checkUpdate: async () => ({ status: "up_to_date", current: "0.3.5" }),
-    getUpdateConfig: async () => ({
-      mode: "direct",
-      customUrl: "",
-      autoCheck: true,
-    }),
+    bridge: {
+      pairHub: async () => SAMPLE_HUB,
+      updateHubNetwork: async () => SAMPLE_HUB,
+      invoke,
+      getUpdateState: async () => ({ status: "idle", current: "0.3.5" }),
+      checkUpdate: async () => ({ status: "up_to_date", current: "0.3.5" }),
+      getUpdateConfig: async () => ({ mode: "direct", customUrl: "", autoCheck: true }),
+    },
   });
   const connect = vi.fn(async () => {
-    state = testConnectedState("hub-1", "主力 Mac", {
+    h.setState(
+      "hub-1",
+      testConnectedState("hub-1", "主力 Mac", {
+        server: testServerInfo("hub-1", "主力 Mac", {
+          version: "0.3.5",
+          data_dir: "/Users/me/.meshagent",
+          log_path: "/Users/me/.meshagent/server.log",
+        }),
+        link: SAMPLE_LINKS[0]!,
+        latestSeq: 2,
+        latencyMs: 4,
+      }),
+    );
+  });
+  h.bridge.connect = connect;
+  return { bridge: h.bridge, connect, invoke, emit: h.emit };
+}
+
+beforeEach(() => {
+  stubMatchMedia(false);
+  resetMeshState({
+    hubs: [SAMPLE_HUB],
+    hubId: "hub-1",
+    hubName: "主力 Mac",
+    connection: testConnectedState("hub-1", "主力 Mac", {
       server: testServerInfo("hub-1", "主力 Mac", {
         version: "0.3.5",
         data_dir: "/Users/me/.meshagent",
         log_path: "/Users/me/.meshagent/server.log",
       }),
-      link: SAMPLE_LINKS[0]!,
-      latestSeq: 2,
-      latencyMs: 4,
-    });
-    emit({ kind: "state_changed", hubId: "hub-1", connection: state });
-  });
-  bridge.connect = connect;
-  return { bridge, connect, invoke, emit };
-}
-
-beforeEach(() => {
-  Object.defineProperty(window, "matchMedia", {
-    writable: true,
-    value: vi.fn().mockImplementation((query: string) => ({
-      matches: false,
-      media: query,
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    })),
-  });
-  useMesh.setState({
-    hubs: [SAMPLE_HUB],
-    hubId: "hub-1",
-    hubName: "主力 Mac",
-    connection: {
-      state: "connected",
-      server: {
-        node_id: "hub-1",
-        name: "主力 Mac",
-        version: "0.3.5",
-        platform: "macos",
-        data_dir: "/Users/me/.meshagent",
-        log_path: "/Users/me/.meshagent/server.log",
-      },
-      latestSeq: 1,
       latencyMs: 5,
-      via: "lan",
-      link: null,
-    },
+    }),
     currentLink: SAMPLE_LINKS[0] ?? null,
     links: SAMPLE_LINKS,
     providers: SAMPLE_PROVIDERS,
-    quotas: [],
-    processes: [],
-    sessions: [],
-    autoCompact: {},
-    modelPrefs: { by_provider: {} },
   });
   usePrefs.setState({ lastByHub: {} });
 });
@@ -310,30 +296,14 @@ describe("核心页面与状态机运行时防回归", () => {
   it("分页起点为孤立 TurnStarted 时不被误吞为压缩注记，且前置切换注记正常保留", () => {
     const page = foldEvents(
       [
-        {
-          seq: 50,
-          ts: 1,
-          session_id: "s1",
-          event: { type: "turn_started", turn_id: "t50", kind: "chat" },
-        },
-        { seq: 51, ts: 2, session_id: "s1", event: { type: "text_delta", text: "完整正文回答" } },
-        {
-          seq: 52,
-          ts: 3,
-          session_id: "s1",
-          event: {
-            type: "turn_finished",
-            turn_id: "t50",
-            ok: true,
-            interrupted: false,
-            error: null,
-            duration_ms: 10,
-            wait_ms: 0,
-            model: "claude-4",
-            provider: "agy",
-            usage: null,
-          },
-        },
+        testEnvelope(50, "s1", { type: "turn_started", turn_id: "t50", kind: "chat" }, 1),
+        testEnvelope(51, "s1", { type: "text_delta", text: "完整正文回答" }, 2),
+        testEnvelope(
+          52,
+          "s1",
+          testTurnFinished("t50", true, { duration_ms: 10, model: "claude-4", provider: "agy" }),
+          3,
+        ),
       ],
       EMPTY_TIMELINE,
     );
@@ -417,17 +387,11 @@ describe("核心页面与状态机运行时防回归", () => {
         <TurnFooter
           sessionId="s1"
           isLast
-          turn={{
-            kind: "turn",
+          turn={testTurn({
             key: "t1",
-            ts: 1000,
             finishedAt: 3000,
             durationMs: 2000,
-            waitMs: 0,
             state: "done",
-            error: null,
-            retry: null,
-            compactFrom: null,
             provider: "agy",
             model: "claude-4",
             usage: {
@@ -439,10 +403,7 @@ describe("核心页面与状态机运行时防回归", () => {
             },
             parts: [{ kind: "text", id: "p-1", text: "ok" }],
             genMs: 2000,
-            genEstTokens: 0,
-            lastStreamAt: null,
-            streamSamples: [],
-          }}
+          })}
         />,
       );
       expect(container.textContent).not.toContain("tok/s");
@@ -475,24 +436,22 @@ describe("核心页面与状态机运行时防回归", () => {
       ev(6, 6800, { type: "tool_finished", call_id: "c2", ok: true, output_summary: "ok" }),
       ev(7, 7000, { type: "text_delta", text: "第一段输出内容测试" }),
       ev(8, 8000, { type: "text_delta", text: "第二段输出内容测试" }),
-      ev(9, 8100, {
-        type: "turn_finished",
-        turn_id: "t1",
-        ok: true,
-        interrupted: false,
-        error: null,
-        duration_ms: 7100,
-        wait_ms: 0,
-        model: "claude-4",
-        provider: "agy",
-        usage: {
-          input_tokens: 100,
-          output_tokens: 50,
-          total_tokens: 150,
-          cache_read_tokens: 0,
-          cache_creation_tokens: 0,
-        },
-      }),
+      ev(
+        9,
+        8100,
+        testTurnFinished("t1", true, {
+          duration_ms: 7100,
+          model: "claude-4",
+          provider: "agy",
+          usage: {
+            input_tokens: 100,
+            output_tokens: 50,
+            total_tokens: 150,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+          },
+        }),
+      ),
     ]);
     const turn = tl.entries[0];
     expect(turn?.kind).toBe("turn");

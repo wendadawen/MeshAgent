@@ -4,7 +4,6 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../src/bridge/mock";
 import type { CdpTargetInfo, Command } from "../src/protocol";
-import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
 import type { Session } from "../src/state/types";
 import {
@@ -20,11 +19,9 @@ import * as viewport from "../src/views/workspace/webViewport";
 import { WebStage } from "../src/views/workspace/WebStage";
 import { WebTab, closeSessionWebBrowser } from "../src/views/workspace/WebTab";
 import { Workspace } from "../src/views/workspace/Workspace";
+import { testConnectedState, testServerInfo } from "./fixtures/bridge";
 import { deferred } from "./fixtures/domain";
-
-function makeTarget(id: string, title: string, url: string): CdpTargetInfo {
-  return { id, title, url, ws_url: `ws://127.0.0.1:9222/devtools/page/${id}` };
-}
+import { bootMockBridge, stubWebStage, testWebTarget as makeTarget } from "./fixtures/stubs";
 
 function emitFrame(sessionId: string, tabId: string, url: string, b64 = "iVBORw0KGgo=") {
   emitWorkspaceEvent({
@@ -56,24 +53,11 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
   let baseSession: Session;
 
   beforeEach(async () => {
-    vi.stubGlobal(
-      "Image",
-      class {
-        decode() {
-          return Promise.resolve();
-        }
-      },
-    );
-    vi.spyOn(viewport, "paintStageCanvas").mockImplementation((_canvas, _img, zoom) => zoom);
-    vi.spyOn(viewport, "clearStageCanvas").mockImplementation(() => undefined);
-    useMesh.setState({ panels: {}, mode: "chat", toasts: [] });
-    bridge = createMockBridge();
-    stopConnection = startConnection(bridge);
-    await waitFor(() => {
-      expect(useMesh.getState().connection.state).toBe("connected");
-      expect(useMesh.getState().sessions.length).toBeGreaterThan(0);
-    });
-    baseSession = useMesh.getState().sessions[0]!;
+    stubWebStage();
+    const boot = await bootMockBridge({ mesh: { panels: {}, mode: "chat", toasts: [] } });
+    bridge = boot.bridge;
+    stopConnection = boot.stop;
+    baseSession = boot.sessions[0]!;
   });
 
   afterEach(() => {
@@ -249,21 +233,14 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
     act(() => {
       useMesh.setState({
         hubId: "hub-2",
-        connection: {
-          state: "connected",
-          server: {
-            node_id: "hub-2",
-            name: "Hub 2",
+        connection: testConnectedState("hub-2", "Hub 2", {
+          server: testServerInfo("hub-2", "Hub 2", {
             version: "1",
-            platform: "macos",
             data_dir: "/tmp/hub2",
             log_path: "/tmp/hub2/hub.log",
-          },
-          latestSeq: 1,
+          }),
           latencyMs: 5,
-          via: "lan",
-          link: null,
-        },
+        }),
       });
     });
     await act(async () => {

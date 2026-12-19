@@ -7,23 +7,18 @@ import { useMesh } from "../src/state/store";
 import { NetworkPage } from "../src/views/settings/HubPages";
 import { parseEnvLines } from "../src/views/settings/mcpArgs";
 import { McpPage } from "../src/views/settings/MorePages";
+import { testConnectedState, testServerInfo } from "./fixtures/bridge";
 import { deferred } from "./fixtures/domain";
 
-const connected = (hubId: string) => ({
-  state: "connected" as const,
-  server: {
-    node_id: hubId,
-    name: `Hub ${hubId}`,
-    version: "0.7.2",
-    platform: "macos",
-    data_dir: "/tmp",
-    log_path: "/tmp/hub.log",
-  },
-  latestSeq: 1,
-  latencyMs: 5,
-  via: "lan" as const,
-  link: null,
-});
+const connected = (hubId: string) =>
+  testConnectedState(hubId, `Hub ${hubId}`, {
+    server: testServerInfo(hubId, `Hub ${hubId}`, {
+      version: "0.7.2",
+      data_dir: "/tmp",
+      log_path: "/tmp/hub.log",
+    }),
+    latencyMs: 5,
+  });
 
 const hub = (hubId: string, relayUrl: string | null) => ({
   hubId,

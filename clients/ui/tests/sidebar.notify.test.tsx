@@ -16,7 +16,15 @@ import { SessionList } from "../src/views/sidebar/SessionList";
 import { toneOf } from "../src/views/sidebar/SessionRow";
 import * as workspaceMod from "../src/state/workspace";
 import { createTestBridge, testConnectedState } from "./fixtures/bridge";
-import { testSession } from "./fixtures/domain";
+import {
+  resetMeshState,
+  testApprovalEvent,
+  testEnvelope,
+  testQuestionEvent,
+  testSession,
+  testTurnFinished,
+} from "./fixtures/domain";
+import { sampleQuotas } from "./fixtures/stubs";
 
 const makeSession = (overrides: Partial<Session> & { id: string; title: string }) =>
   testSession({
@@ -31,18 +39,7 @@ const makeSession = (overrides: Partial<Session> & { id: string; title: string }
 
 describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
   beforeEach(() => {
-    useMesh.setState({
-      hubId: "hub-1",
-      connection: testConnectedState("hub-1", "Hub"),
-      sessions: [],
-      activeId: null,
-      mode: "chat",
-      queues: {},
-      collabs: {},
-      runStartedAt: {},
-      quotas: [],
-      toasts: [],
-    });
+    resetMeshState({ hubId: "hub-1", connection: testConnectedState("hub-1", "Hub") });
   });
 
   afterEach(() => {
@@ -178,64 +175,32 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     const s1 = makeSession({ id: "s-notify", title: "架构排查" });
     useMesh.setState({ hubId: "hub-real", sessions: [s1], activeId: "other", mode: "chat" });
     const alerts = ingest([
-      {
-        seq: 10,
-        ts: 1000,
-        session_id: "s-notify",
-        event: {
-          type: "turn_finished",
-          turn_id: "turn-42",
-          ok: true,
-          interrupted: false,
-          error: null,
-          duration_ms: 120,
-          wait_ms: 0,
-          model: null,
-          provider: "codex",
-          usage: null,
-        },
-      },
-      {
-        seq: 11,
-        ts: 1001,
-        session_id: "s-notify",
-        event: {
-          type: "approval_requested",
-          request: {
-            id: "ap-7",
-            session_id: "s-notify",
-            tool_name: "shell",
-            summary: "SECRET_TOKEN=xyz rm -rf /tmp/a",
-            detail: "/Users/secret/key",
-            created_at: 1001,
-          },
-        },
-      },
-      {
-        seq: 12,
-        ts: 1002,
-        session_id: "s-notify",
-        event: {
-          type: "question_requested",
-          request: {
-            id: "q-9",
-            session_id: "s-notify",
-            items: [{ id: "q-0", prompt: "请确认机密配置", options: [], multi_select: false }],
-            deferred: false,
-            awaiting_parent: false,
-            created_at: 1002,
-          },
-        },
-      },
-      {
-        seq: 13,
-        ts: 1003,
-        session_id: "s-notify",
-        event: {
-          type: "request_escalated",
-          request_id: "q-escalated",
-        },
-      },
+      testEnvelope(
+        10,
+        "s-notify",
+        testTurnFinished("turn-42", true, { duration_ms: 120, provider: "codex" }),
+        1000,
+      ),
+      testEnvelope(
+        11,
+        "s-notify",
+        testApprovalEvent("ap-7", "s-notify", {
+          summary: "SECRET_TOKEN=xyz rm -rf /tmp/a",
+          detail: "/Users/secret/key",
+          created_at: 1001,
+        }),
+        1001,
+      ),
+      testEnvelope(
+        12,
+        "s-notify",
+        testQuestionEvent("q-9", "s-notify", {
+          items: [{ id: "q-0", prompt: "请确认机密配置", options: [], multi_select: false }],
+          created_at: 1002,
+        }),
+        1002,
+      ),
+      testEnvelope(13, "s-notify", { type: "request_escalated", request_id: "q-escalated" }, 1003),
     ]);
     announceAlerts(bridge, alerts);
     expect(notify).toHaveBeenNthCalledWith(1, "架构排查", "已完成", {
@@ -312,33 +277,10 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
       model: "claude-sonnet-4",
     });
     const future = Date.now() + 2 * 3_600_000;
-    const mkBucket = (label: string, remaining_percent: number, scope?: string) => ({
-      label,
-      ...(scope ? { scope } : {}),
-      source: "official" as const,
-      remaining_percent,
-      resets_at: future,
-    });
     useMesh.setState({
       sessions: [geminiSession, claudeSession],
       activeId: geminiSession.id,
-      quotas: [
-        {
-          provider: "codex",
-          logged_in: true,
-          plan_label: "Plus",
-          buckets: [mkBucket("5 小时", 78), mkBucket("7 天", 36)],
-        },
-        {
-          provider: "agy",
-          logged_in: true,
-          plan_label: "Antigravity",
-          buckets: [
-            mkBucket("Gemini · 5 小时", 84, "gemini"),
-            mkBucket("Claude / GPT · 5 小时", 0, "claude_gpt"),
-          ],
-        },
-      ],
+      quotas: sampleQuotas(future),
     });
 
     // 1. Gemini 模型会话通过顶栏单一上下文入口展示 Gemini 池 84%，不拿 Claude 池 0% 误报，点开可见全厂商官方额度
@@ -474,39 +416,22 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
       fin(8, "p-main", "t-queued"),
       fin(9, "p-main", "t-stop", true, true),
       fin(10, "p-main", "t-fail", false),
-      {
-        seq: 11,
-        ts: 2_011,
-        session_id: "c-1",
-        event: {
-          type: "approval_requested",
-          request: {
-            id: "ap-1",
-            session_id: "c-1",
-            tool_name: "shell",
-            summary: "run",
-            detail: "",
-            created_at: 2_011,
-          },
-        },
-      },
-      {
-        seq: 12,
-        ts: 2_012,
-        session_id: "p-main",
-        event: {
-          type: "question_requested",
-          request: {
-            id: "qs-1",
-            session_id: "p-main",
-            items: [{ id: "q-0", prompt: "确认？", options: [], multi_select: false }],
-            deferred: false,
-            awaiting_parent: false,
-            created_at: 2_012,
-          },
-        },
-      },
-      { seq: 13, ts: 2_013, session_id: "p-main", event: { type: "queue_updated", queue: [] } },
+      testEnvelope(
+        11,
+        "c-1",
+        testApprovalEvent("ap-1", "c-1", { summary: "run", detail: "", created_at: 2_011 }),
+        2_011,
+      ),
+      testEnvelope(
+        12,
+        "p-main",
+        testQuestionEvent("qs-1", "p-main", {
+          items: [{ id: "q-0", prompt: "确认？", options: [], multi_select: false }],
+          created_at: 2_012,
+        }),
+        2_012,
+      ),
+      testEnvelope(13, "p-main", { type: "queue_updated", queue: [] }, 2_013),
     ]);
     expect(mixed.map((a) => [a.kind, a.target?.turnId ?? a.target?.requestId])).toEqual([
       ["failed", "t-fail"],

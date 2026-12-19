@@ -2,10 +2,9 @@
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useMesh } from "../src/state/store";
 import type { Session } from "../src/state/types";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
-import { testSession } from "./fixtures/domain";
+import { resetMeshState, testSession } from "./fixtures/domain";
 
 const makeSession = (overrides: Partial<Session> & { id: string; title: string }) =>
   testSession({
@@ -19,10 +18,9 @@ const makeSession = (overrides: Partial<Session> & { id: string; title: string }
 
 describe("侧栏会话快捷筛选（项目 / 活跃 / 最近）", () => {
   beforeEach(() => {
-    useMesh.setState({
+    resetMeshState({
       hubId: "hub-1",
       hubName: "本机 Hub",
-      connection: { state: "disconnected", reason: null },
       sessions: [
         makeSession({ id: "s-idle", title: "静止会话", cwd: "/tmp/alpha", updated_at: 9_000 }),
         makeSession({
@@ -55,11 +53,6 @@ describe("侧栏会话快捷筛选（项目 / 活跃 / 最近）", () => {
           updated_at: 3_000,
         }),
       ],
-      activeId: null,
-      mode: "chat",
-      runStartedAt: {},
-      pendingVersion: 0,
-      toasts: [],
     });
   });
 

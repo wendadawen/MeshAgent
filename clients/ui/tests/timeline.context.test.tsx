@@ -16,7 +16,8 @@ import { calcFinishedTokRate, calcLiveTokRate, calcTurnLlmMs } from "../src/stat
 import { calcTurnTiming } from "../src/state/timing";
 import type { TurnEntry } from "../src/state/types";
 import { TopBar } from "../src/views/chat/TopBar";
-import { testEnvelope, testSession } from "./fixtures/domain";
+import { testEnvelope, testSession, testTurnFinished } from "./fixtures/domain";
+import { sampleQuotas } from "./fixtures/stubs";
 
 const env = (seq: number, event: Event, ts = 1_700_000_000_000 + seq * 60_000) =>
   testEnvelope(seq, "s1", event, ts);
@@ -55,18 +56,14 @@ describe("timeline contextHistory & cross-page stitching", () => {
       env(6, { type: "tool_finished", call_id: "c1", ok: true, output_summary: "ok" }),
       env(7, { type: "text_delta", text: "后半段" }),
       env(8, { type: "context_updated", used: 68_000, limit: 1_000_000 }),
-      env(9, {
-        type: "turn_finished",
-        turn_id: "t1",
-        ok: true,
-        interrupted: false,
-        error: null,
-        duration_ms: 1200,
-        wait_ms: 0,
-        model: "claude-opus",
-        provider: "claude",
-        usage: null,
-      }),
+      env(
+        9,
+        testTurnFinished("t1", true, {
+          duration_ms: 1200,
+          model: "claude-opus",
+          provider: "claude",
+        }),
+      ),
     ];
 
     const current = foldEvents(newerPage, EMPTY_TIMELINE);
@@ -153,24 +150,21 @@ describe("timeline contextHistory & cross-page stitching", () => {
       env(10, { type: "user_message", text: "最新一轮", images: [] }),
       env(11, { type: "turn_started", turn_id: "t5", kind: "chat" }),
       env(12, { type: "context_updated", used: 366_000, limit: 1_048_576 }),
-      env(13, {
-        type: "turn_finished",
-        turn_id: "t5",
-        ok: true,
-        interrupted: false,
-        error: null,
-        duration_ms: 800,
-        wait_ms: 0,
-        model: "gemini-2.5-pro",
-        provider: "agy",
-        usage: {
-          input_tokens: 40_000,
-          output_tokens: 8_000,
-          total_tokens: 48_000,
-          cache_read_tokens: 0,
-          cache_creation_tokens: 0,
-        },
-      }),
+      env(
+        13,
+        testTurnFinished("t5", true, {
+          duration_ms: 800,
+          model: "gemini-2.5-pro",
+          provider: "agy",
+          usage: {
+            input_tokens: 40_000,
+            output_tokens: 8_000,
+            total_tokens: 48_000,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+          },
+        }),
+      ),
     ];
     const seeded = seedSessionStats(foldEvents(page2, EMPTY_TIMELINE), {
       as_of_seq: 13,
@@ -197,24 +191,21 @@ describe("timeline contextHistory & cross-page stitching", () => {
     const olderPage: EventEnvelope[] = [
       env(1, { type: "user_message", text: "早期一轮", images: [] }),
       env(2, { type: "turn_started", turn_id: "t1", kind: "chat" }),
-      env(3, {
-        type: "turn_finished",
-        turn_id: "t1",
-        ok: true,
-        interrupted: false,
-        error: null,
-        duration_ms: 500,
-        wait_ms: 0,
-        model: "gemini-2.5-pro",
-        provider: "agy",
-        usage: {
-          input_tokens: 100_000,
-          output_tokens: 10_000,
-          total_tokens: 110_000,
-          cache_read_tokens: 0,
-          cache_creation_tokens: 0,
-        },
-      }),
+      env(
+        3,
+        testTurnFinished("t1", true, {
+          duration_ms: 500,
+          model: "gemini-2.5-pro",
+          provider: "agy",
+          usage: {
+            input_tokens: 100_000,
+            output_tokens: 10_000,
+            total_tokens: 110_000,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+          },
+        }),
+      ),
     ];
     const afterPrepend = prependOlderEvents(olderPage, false, seeded);
     expect(afterPrepend.turnCount).toBe(32);
@@ -390,18 +381,7 @@ describe("timeline contextHistory & cross-page stitching", () => {
       env(3, { type: "text_delta", text: "后半页第二段流式输出内容" }, 11_100),
       env(
         4,
-        {
-          type: "turn_finished",
-          turn_id: "t9",
-          ok: true,
-          interrupted: false,
-          error: null,
-          duration_ms: 1200,
-          wait_ms: 0,
-          model: "claude-4",
-          provider: "claude",
-          usage: null,
-        },
+        testTurnFinished("t9", true, { duration_ms: 1200, model: "claude-4", provider: "claude" }),
         11_200,
       ),
     ];
@@ -437,41 +417,13 @@ describe("timeline contextHistory & cross-page stitching", () => {
         ...over,
       });
     const future = Date.now() + 2 * 3_600_000;
-    const mkBucket = (label: string, remaining_percent: number, scope?: string) => ({
-      label,
-      ...(scope ? { scope } : {}),
-      remaining_percent,
-      resets_at: future,
-    });
     const geminiSession = mkSession({});
     const claudeOnAgy = mkSession({ id: "s-claude", model: "claude-sonnet-4" });
     useMesh.setState({
       sessions: [geminiSession, claudeOnAgy],
       activeId: geminiSession.id,
       mode: "chat",
-      quotas: [
-        {
-          provider: "codex",
-          logged_in: true,
-          plan_label: "Plus",
-          buckets: [mkBucket("5 小时", 78), mkBucket("7 天", 36)],
-        },
-        {
-          provider: "claude",
-          logged_in: false,
-          plan_label: null,
-          buckets: [],
-        },
-        {
-          provider: "agy",
-          logged_in: true,
-          plan_label: "Antigravity",
-          buckets: [
-            mkBucket("Gemini · 5 小时", 84, "gemini"),
-            mkBucket("Claude / GPT · 5 小时", 0, "claude_gpt"),
-          ],
-        },
-      ],
+      quotas: sampleQuotas(future, true),
     });
 
     const view = render(

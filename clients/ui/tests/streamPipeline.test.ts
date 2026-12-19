@@ -18,6 +18,7 @@ import { ingest, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
 import { onWorkspaceEvent } from "../src/state/workspaceEvents";
 import { createTestBridge, testConnectedState } from "./fixtures/bridge";
+import { testDetail, testQuestionEvent, testTurnFinished } from "./fixtures/domain";
 import { testEnvelope } from "./fixtures/domain";
 
 const initial = useMesh.getState();
@@ -122,18 +123,7 @@ it("同批创建、忙闲切换与归档依次生效，通知只看当时状态"
     hubId: "h",
     queues: { s: [{ id: "m", text: "队列", images: [], queued_at: 1 }] },
   });
-  const done: Event = {
-    type: "turn_finished",
-    turn_id: "t",
-    ok: true,
-    interrupted: false,
-    usage: null,
-    provider: null,
-    model: null,
-    error: null,
-    wait_ms: 0,
-    duration_ms: 1,
-  };
+  const done: Event = testTurnFinished("t", true, { duration_ms: 1 });
   const alerts = ingest([
     env(1, { type: "session_updated", session: child }, "s"),
     env(2, done),
@@ -196,21 +186,7 @@ it("后台只记增量和提醒，通知直接切换也能按序补折一次，�
     env(2, { type: "text_delta", text: "前🚀" }, "s"),
     env(3, { type: "stream_rollback", channel: "text", chars: 1 }, "s"),
     env(4, { type: "text_delta", text: "后" }, "s"),
-    env(
-      5,
-      {
-        type: "question_requested",
-        request: {
-          id: "q",
-          session_id: "s",
-          created_at: 50,
-          items: [],
-          awaiting_parent: false,
-          deferred: true,
-        },
-      },
-      "s",
-    ),
+    env(5, testQuestionEvent("q", "s", { created_at: 50, items: [], deferred: true }), "s"),
   ];
   const alerts = ingest(events);
   expect(alerts.map((a) => a.kind)).toEqual(["question"]);
@@ -256,15 +232,7 @@ it("窄屏列表与设置页不热折叠，首次返回一次补齐；切 Hub �
 
 it("超限时保留活跃快照，回到会话只重载一次，不能在缺口后继续折叠", async () => {
   liveSetup();
-  const invoke = vi.fn(async (): Promise<Reply> => ({
-    type: "session_detail",
-    session: parent,
-    queue: [],
-    has_more: false,
-    events: [text(300, "权威内容")],
-    pending_approvals: [],
-    pending_questions: [],
-  }));
+  const invoke = vi.fn(async (): Promise<Reply> => testDetail(parent, [text(300, "权威内容")]));
   setBridge(createTestBridge({ invoke }).bridge);
   const old = useMesh.getState().timelines.p;
   useMesh.setState({ mode: "settings" });
@@ -288,15 +256,7 @@ it("缓存命中也提升最近访问顺序，24 份满后淘汰最久未访问�
     createTestBridge({
       invoke: async (_, cmd) => {
         if (cmd.type !== "get_session") throw Error("不应请求其他资源");
-        return {
-          type: "session_detail",
-          session: { ...parent, id: cmd.session_id },
-          events: [],
-          queue: [],
-          pending_questions: [],
-          pending_approvals: [],
-          has_more: false,
-        };
+        return testDetail({ ...parent, id: cmd.session_id });
       },
     }).bridge,
   );

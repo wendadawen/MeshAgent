@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BridgeCapabilities, HubConnectionState, HubEntry } from "../src/bridge/interface";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import { createMockHub } from "../src/bridge/mockHub";
-import type { Command, LinkInfo, Reply } from "../src/protocol";
+import type { LinkInfo, Reply } from "../src/protocol";
 import { dispatchBack } from "../src/state/back";
 import * as connectionMod from "../src/state/connection";
 import { startConnection } from "../src/state/connection";
@@ -20,13 +20,8 @@ import { HubServicePage, LinksPage } from "../src/views/settings/HubPages";
 import { GeneralPage } from "../src/views/settings/LinkPages";
 import { AboutPage, McpPage } from "../src/views/settings/MorePages";
 import { SettingsView } from "../src/views/settings/SettingsView";
-import {
-  createTestBridge,
-  defaultHubReply,
-  testConnectedState,
-  testHub,
-  testLink,
-} from "./fixtures/bridge";
+import { testCaps, testConnectedState, testHub, testLink } from "./fixtures/bridge";
+import { createMultiHubHarness } from "./fixtures/harness";
 
 const LOCAL_HUB: HubEntry = testHub("hub-local", "本机 Mac", {
   lanUrls: ["ws://127.0.0.1:4132/ws"],
@@ -51,28 +46,29 @@ async function setupMockBridge(opts: {
   holdCurrentLink?: boolean;
 }) {
   let links = [...opts.links];
-  const sent: Command[] = [];
   let releaseLinks: ((reply: Reply) => void) | null = null;
   const canStartLocalHub = opts.caps?.canStartLocalHub ?? true;
-  let connection: HubConnectionState = testConnectedState(opts.hub.hubId, opts.hub.name, {
+  const initialState = testConnectedState(opts.hub.hubId, opts.hub.name, {
     link: opts.holdCurrentLink ? null : opts.currentLink,
     latencyMs: 5,
   });
 
-  const { bridge, emit } = createTestBridge({
+  const h = createMultiHubHarness({
+    hubs: opts.hubs ?? [opts.hub],
+    providers: PROVIDERS,
+    initialStates: { [opts.hub.hubId]: initialState },
     capabilities: { canStartLocalHub, ...opts.caps },
-    listHubs: vi.fn(async () => opts.hubs ?? [opts.hub]),
-    pairHub: vi.fn(async () => opts.hub),
-    updateHubNetwork: vi.fn(async () => opts.hub),
-    getHubState: vi.fn(async () => connection),
-    localHubStatus: vi.fn(async () => ({
-      supported: canStartLocalHub,
-      running: true,
-      pairingCode: null,
-    })),
-    openLocalPath: canStartLocalHub ? vi.fn(async () => undefined) : undefined,
-    invoke: vi.fn(async (_hubId: string, command: Command): Promise<Reply> => {
-      sent.push(command);
+    bridge: {
+      pairHub: vi.fn(async () => opts.hub),
+      updateHubNetwork: vi.fn(async () => opts.hub),
+      localHubStatus: vi.fn(async () => ({
+        supported: canStartLocalHub,
+        running: true,
+        pairingCode: null,
+      })),
+      openLocalPath: canStartLocalHub ? vi.fn(async () => undefined) : undefined,
+    },
+    onInvoke: (_hubId, command) => {
       if (command.type === "create_pairing_code") {
         return {
           type: "pairing_code",
@@ -92,16 +88,15 @@ async function setupMockBridge(opts: {
         links = links.filter((item) => item.id !== command.link_id);
         return { type: "ok" };
       }
-      return defaultHubReply(command, { name: opts.hub.name, providers: PROVIDERS });
-    }),
+      return undefined;
+    },
   });
-
   usePrefs.setState({
     lastHubId: opts.hub.hubId,
     last: { permission: "auto", dir: null },
     lastByHub: {},
   });
-  const stop = startConnection(bridge);
+  const stop = startConnection(h.bridge);
   await waitFor(() => {
     const s = useMesh.getState();
     expect(s.hubId).toBe(opts.hub.hubId);
@@ -111,24 +106,27 @@ async function setupMockBridge(opts: {
       expect(s.links).toHaveLength(links.length);
     }
   });
-  sent.length = 0;
+  h.invoked.length = 0;
 
   return {
     stop,
-    sent,
+    get sent() {
+      return h.invoked.map((x) => x.command);
+    },
     emitState: (next: HubConnectionState) => {
-      connection = next;
-      act(() => emit({ kind: "state_changed", hubId: opts.hub.hubId, connection: next }));
+      act(() => h.setState(opts.hub.hubId, next));
     },
     confirmLink: (link: LinkInfo) => {
       act(() => {
-        emit({ kind: "state_changed", hubId: opts.hub.hubId, connection: { state: "connecting" } });
-        connection = testConnectedState(opts.hub.hubId, opts.hub.name, {
-          link,
-          latestSeq: 2,
-          latencyMs: 5,
+        h.emit({
+          kind: "state_changed",
+          hubId: opts.hub.hubId,
+          connection: { state: "connecting" },
         });
-        emit({ kind: "state_changed", hubId: opts.hub.hubId, connection });
+        h.setState(
+          opts.hub.hubId,
+          testConnectedState(opts.hub.hubId, opts.hub.name, { link, latestSeq: 2, latencyMs: 5 }),
+        );
       });
     },
     resolveLateLinks: (items: LinkInfo[]) => {
@@ -373,16 +371,9 @@ describe("设备配对、平等管理与身份安全边界", () => {
   });
 
   it("AddHubDialog 配对提交正常，扫码返回顺序先退出扫码再关闭弹窗", async () => {
-    vi.spyOn(connectionMod, "capabilities").mockReturnValue({
-      platform: "android",
-      canStartLocalHub: false,
-      canNativeNotify: false,
-      nativeBackgroundNotify: false,
-      canManageBatteryOptimization: false,
-      canAutoUpdate: false,
-      canScanQr: true,
-      hasHardwareKeyboard: false,
-    });
+    vi.spyOn(connectionMod, "capabilities").mockReturnValue(
+      testCaps({ platform: "android", canScanQr: true, hasHardwareKeyboard: false }),
+    );
     vi.spyOn(connectionMod, "requestCamera").mockResolvedValue(false);
     const addHubSpy = vi.spyOn(hubActions, "addHub").mockResolvedValue(true);
 

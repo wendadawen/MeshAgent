@@ -2,10 +2,8 @@
 
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createMockBridge } from "../src/bridge/mock";
 import { makeSession } from "../src/bridge/mockData";
 import { RPC_FANOUT_CONCURRENCY } from "../src/state/concurrency";
-import { startConnection } from "../src/state/connection";
 import { errorText, fail } from "../src/state/errors";
 import { useMesh } from "../src/state/store";
 import type { EventEnvelope } from "../src/protocol";
@@ -14,6 +12,7 @@ import * as workspace from "../src/state/workspace";
 import { buildArchivePlan } from "../src/views/sidebar/archiveConfirm";
 import { TasksTab } from "../src/views/workspace/TasksTab";
 import { testTask } from "./fixtures/domain";
+import { bootMockBridge } from "./fixtures/stubs";
 
 const makeTask = (id: string, name: string) => testTask({ id, name, pid: 2000 });
 
@@ -23,13 +22,9 @@ describe("多子会话并发扇出限流与增量刷新回归", () => {
   let children: Session[];
 
   beforeEach(async () => {
-    useMesh.setState({ panels: {}, mode: "chat", toasts: [] });
-    stopBoot = startConnection(createMockBridge());
-    await waitFor(() => {
-      expect(useMesh.getState().connection.state).toBe("connected");
-      expect(useMesh.getState().sessions.length).toBeGreaterThan(0);
-    });
-    parent = useMesh.getState().sessions[0]!;
+    const boot = await bootMockBridge({ mesh: { panels: {}, mode: "chat", toasts: [] } });
+    stopBoot = boot.stop;
+    parent = boot.sessions[0]!;
     children = Array.from({ length: 40 }, (_, i) =>
       makeSession({
         id: `child-${i}`,

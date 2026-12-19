@@ -7,6 +7,7 @@ import { foldEvents } from "../src/state/timeline";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
 import { ModelMenu } from "../src/views/composer/ModelMenu";
 import { testConnectedState } from "./fixtures/bridge";
+import { testTurnFinished } from "./fixtures/domain";
 
 const actions = vi.hoisted(() => ({
   switchSessionAgent: vi.fn(),
@@ -75,18 +76,12 @@ describe("Agent 切换和断流续接", () => {
       { type: "turn_started", turn_id: "t1", kind: "chat" },
       { type: "tool_started", call_id: "c1", name: "Bash", input_summary: "git tag v1" },
       { type: "tool_finished", call_id: "c1", ok: true, output_summary: "" },
-      {
-        type: "turn_finished",
-        turn_id: "t1",
-        ok: false,
-        interrupted: false,
+      testTurnFinished("t1", false, {
         error: { code: "agent_connection", detail: "unexpected EOF during chunk size line" },
         duration_ms: 100,
-        wait_ms: 0,
         model: "sonnet",
         provider: "claude",
-        usage: null,
-      },
+      }),
     ];
     const envelopes: EventEnvelope[] = events.map((event, seq) => ({
       event,

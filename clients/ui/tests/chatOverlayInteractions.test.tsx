@@ -35,52 +35,19 @@ import { McpPage } from "../src/views/settings/MorePages";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { InboxMenu } from "../src/views/sidebar/SidebarMenus";
 import { testConnectedState } from "./fixtures/bridge";
-import { deferred } from "./fixtures/domain";
+import { deferred, resetMeshState, testTurn } from "./fixtures/domain";
 
-function baseTurn(overrides: Partial<TurnEntry> = {}): TurnEntry {
-  return {
-    kind: "turn",
-    key: "turn-1",
-    ts: 1000,
-    parts: [],
-    state: "live",
-    error: null,
-    finishedAt: null,
-    durationMs: 0,
-    waitMs: 0,
-    provider: "codex",
-    model: "gpt-5",
-    usage: null,
-    retry: null,
-    compactFrom: null,
-    genMs: 0,
-    genEstTokens: 0,
-    lastStreamAt: null,
-    streamSamples: [],
-    ...overrides,
-  };
-}
+const baseTurn = (overrides: Partial<TurnEntry> = {}): TurnEntry =>
+  testTurn({ key: "turn-1", parts: [], ...overrides });
 
 beforeEach(() => {
-  useMesh.setState({
+  resetMeshState({
     hubId: "h1",
     hubName: "Hub 1",
     connection: testConnectedState("h1", "Hub 1"),
-    sessions: [],
-    activeId: null,
-    mode: "chat",
     narrowView: "chat",
     providers: PROVIDERS,
-    autoCompact: {},
     idleMinutes: 30,
-    processes: [],
-    externalMcps: [],
-    queues: {},
-    drafts: {},
-    timelines: {},
-    sessionLoadErrors: {},
-    pendingVersion: 0,
-    toasts: [],
   });
 });
 

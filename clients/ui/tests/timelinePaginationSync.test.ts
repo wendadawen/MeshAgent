@@ -25,7 +25,12 @@ import {
 import { calcTurnLlmMs, calcTurnTiming } from "../src/state/timing";
 import type { Alert, Timeline } from "../src/state/types";
 import { createTestBridge, testConnectedState, testHub, testHubSettings } from "./fixtures/bridge";
-import { testEnvelope } from "./fixtures/domain";
+import {
+  testEnvelope,
+  testQuestionEvent,
+  testQuestionResolvedEvent,
+  testTurnFinished,
+} from "./fixtures/domain";
 
 const ipc = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: ipc.invoke }));
@@ -49,33 +54,11 @@ function gate<T>() {
 }
 const env = (seq: number, event: Event) => testEnvelope(seq, "s", event, seq * 500);
 const start = env(1, { type: "turn_started", kind: "chat", turn_id: "t" });
-const end = env(11, {
-  type: "turn_finished",
-  turn_id: "t",
-  ok: true,
-  interrupted: false,
-  error: null,
-  usage: null,
-  provider: null,
-  model: null,
-  duration_ms: 5000,
-  wait_ms: 0,
-});
+const end = env(11, testTurnFinished("t", true, { duration_ms: 5000 }));
 const text = (seq: number, body: string) => env(seq, { type: "text_delta", text: body });
 const question = (seq: number, deferred = false) =>
-  env(seq, {
-    type: "question_requested",
-    request: {
-      id: "q",
-      session_id: "s",
-      items: [],
-      created_at: seq * 500,
-      awaiting_parent: false,
-      deferred,
-    },
-  });
-const answer = (seq: number) =>
-  env(seq, { type: "question_resolved", question_id: "q", answer: "确认", resolved_by: "human" });
+  env(seq, testQuestionEvent("q", "s", { items: [], created_at: seq * 500, deferred }));
+const answer = (seq: number) => env(seq, testQuestionResolvedEvent("q", { answer: "确认" }));
 const tool = env(2, { type: "tool_started", call_id: "q", name: "Read", input_summary: "file" });
 const rollback = (seq: number, channel: "text" | "thinking") =>
   env(seq, { type: "stream_rollback", channel, chars: 1 });

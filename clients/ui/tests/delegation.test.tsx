@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import type { HubConnectionState, HubEntry } from "../src/bridge/interface";
+import type { HubEntry } from "../src/bridge/interface";
 import { mockError } from "../src/bridge/mockHub";
 import type {
   Command,
@@ -17,14 +17,9 @@ import { useMesh } from "../src/state/store";
 import { AgentsPage } from "../src/views/settings/AgentPages";
 import { Delegation } from "../src/views/settings/Delegation";
 import { HubServicePage } from "../src/views/settings/HubPages";
-import {
-  createTestBridge,
-  defaultHubReply,
-  testConnectedState,
-  testHub,
-  testHubSettings,
-  testLink,
-} from "./fixtures/bridge";
+import { testConnectedState, testHub, testHubSettings, testLink } from "./fixtures/bridge";
+import { testModel } from "./fixtures/domain";
+import { createMultiHubHarness } from "./fixtures/harness";
 
 afterEach(() => {
   cleanup();
@@ -57,18 +52,7 @@ const prov = (
   default_model: models[0]?.[0] ?? null,
   native_steer: false,
   native_compact: false,
-  models: models.map(([id, label]) => ({
-    id,
-    label,
-    efforts: [],
-    default_effort: null,
-    supports_fast: false,
-    supports_thinking: false,
-    default_thinking: false,
-    supports_image: true,
-    context_tiers: [],
-    default_context_tier: null,
-  })),
+  models: models.map(([id, label]) => testModel(id, label)),
   auto_compact: { mode: "fixed_default", default_label: "~512K" },
 });
 
@@ -91,63 +75,46 @@ function makeBridge(
   hubs: Record<string, Fixture>,
   onInvoke?: (hubId: string, cmd: Command) => Promise<Reply> | Reply | undefined,
 ) {
-  const states = new Map<string, HubConnectionState>();
   const updates: { hubId: string; cmd: Extract<Command, { type: "update_hub_settings" }> }[] = [];
-
-  const { bridge, emit } = createTestBridge({
-    listHubs: async () => Object.values(hubs).map((h) => h.entry),
-    pairHub: async () => {
-      throw mockError("unsupported");
-    },
-    updateHubNetwork: async (hubId, patch) => {
-      hubs[hubId]!.entry = {
-        ...hubs[hubId]!.entry,
-        relayUrl: patch.relayUrl ?? hubs[hubId]!.entry.relayUrl,
-      };
-      return hubs[hubId]!.entry;
-    },
-    connect: async (hubId) => {
-      const conn = testConnectedState(hubId, hubs[hubId]!.settings.name, {
+  const h = createMultiHubHarness({
+    hubs: Object.values(hubs).map((x) => x.entry),
+    providersByHub: Object.fromEntries(Object.entries(hubs).map(([k, v]) => [k, v.providers])),
+    connectState: (hubId) =>
+      testConnectedState(hubId, hubs[hubId]!.settings.name, {
         latencyMs: 1,
         link: testLink("l1", "Mac"),
-      });
-      states.set(hubId, conn);
-      emit({ kind: "state_changed", hubId, connection: conn });
+      }),
+    bridge: {
+      pairHub: async () => {
+        throw mockError("unsupported");
+      },
     },
-    disconnect: async (hubId) => {
-      const conn: HubConnectionState = { state: "disconnected", reason: null };
-      states.set(hubId, conn);
-      emit({ kind: "state_changed", hubId, connection: conn });
-    },
-    getHubState: async (hubId) => states.get(hubId) ?? { state: "disconnected", reason: null },
-    invoke: async (hubId, cmd) => {
+    onInvoke: async (hubId, cmd) => {
       const hit = await onInvoke?.(hubId, cmd);
       if (hit) return hit;
-      const h = hubs[hubId]!;
+      const fix = hubs[hubId]!;
+      if (cmd.type === "get_hub_settings") {
+        return { type: "hub_settings", ...fix.settings };
+      }
       if (cmd.type === "update_hub_settings") {
         updates.push({ hubId, cmd });
-        h.settings = {
-          ...h.settings,
-          name: cmd.name ?? h.settings.name,
-          idle_minutes: cmd.idle_minutes ?? h.settings.idle_minutes,
-          delegated_models: cmd.delegated_models ?? h.settings.delegated_models,
-          relay_url: cmd.relay_url !== null ? cmd.relay_url || null : h.settings.relay_url,
-          auto_compact: cmd.auto_compact ?? h.settings.auto_compact,
-          browser_mcp_enabled: cmd.browser_mcp_enabled ?? h.settings.browser_mcp_enabled,
+        fix.settings = {
+          ...fix.settings,
+          name: cmd.name ?? fix.settings.name,
+          idle_minutes: cmd.idle_minutes ?? fix.settings.idle_minutes,
+          delegated_models: cmd.delegated_models ?? fix.settings.delegated_models,
+          relay_url: cmd.relay_url !== null ? cmd.relay_url || null : fix.settings.relay_url,
+          auto_compact: cmd.auto_compact ?? fix.settings.auto_compact,
+          browser_mcp_enabled: cmd.browser_mcp_enabled ?? fix.settings.browser_mcp_enabled,
         };
-        return { type: "hub_settings", ...h.settings };
+        return { type: "hub_settings", ...fix.settings };
       }
-      return defaultHubReply(cmd, {
-        name: h.settings.name,
-        providers: h.providers,
-        settings: h.settings,
-      });
+      return undefined;
     },
   });
-
   const pushEvent = (hubId: string, envelope: EventEnvelope) =>
-    emit({ kind: "envelope", hubId, envelope });
-  return { bridge, updates, pushEvent };
+    h.emit({ kind: "envelope", hubId, envelope });
+  return { bridge: h.bridge, updates, pushEvent };
 }
 
 it("默认不授权且与模型显示独立；改其他设置不丢授权；撤到空发 {} 并同步他端撤权", async () => {

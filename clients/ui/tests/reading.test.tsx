@@ -7,6 +7,9 @@ import { foldEvents } from "../src/state/timeline";
 import type { Event as MeshEvent } from "../src/protocol";
 import { ChatView } from "../src/views/chat/ChatView";
 import { AppShell } from "../src/views/AppShell";
+import { testConnectedState } from "./fixtures/bridge";
+import { resetMeshState, testTurnFinished } from "./fixtures/domain";
+import { stubMatchMedia } from "./fixtures/stubs";
 
 const session = makeSession({
   id: "s1",
@@ -24,19 +27,7 @@ function reply(done: boolean) {
     { type: "tool_finished", call_id: "read", ok: true, output_summary: "ok" },
     { type: "text_delta", text: "这是最终结论" },
   ];
-  if (done)
-    events.push({
-      type: "turn_finished",
-      turn_id: "t1",
-      provider: null,
-      model: null,
-      ok: true,
-      interrupted: false,
-      error: null,
-      duration_ms: 200,
-      wait_ms: 0,
-      usage: null,
-    });
+  if (done) events.push(testTurnFinished("t1", true, { duration_ms: 200 }));
   return {
     ...foldEvents(
       events.map((event, i) => ({ event, seq: i + 1, session_id: session.id, ts: 1000 + i })),
@@ -45,38 +36,14 @@ function reply(done: boolean) {
   };
 }
 beforeEach(() => {
-  vi.stubGlobal("matchMedia", () => ({
-    matches: true,
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-  }));
-  useMesh.setState({
+  stubMatchMedia(true);
+  resetMeshState({
     hubId: "test",
     activeId: session.id,
-    mode: "chat",
     narrowView: "chat",
     sessions: [session],
-    dialog: null,
-    lightbox: null,
-    drafts: {},
     timelines: { s1: reply(true) },
-    queues: {},
-    providers: [],
-    connection: {
-      state: "connected",
-      server: {
-        node_id: "hub",
-        name: "test",
-        version: "1",
-        platform: "macos",
-        data_dir: "/tmp",
-        log_path: "",
-      },
-      latestSeq: 7,
-      latencyMs: 1,
-      via: "lan",
-      link: null,
-    },
+    connection: testConnectedState("hub", "test", { latestSeq: 7, latencyMs: 1 }),
   });
   vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });
 });
@@ -136,18 +103,7 @@ it("插话留在原轮，折叠后仍可看到用户输入；来自其他轮次�
     { type: "user_steered", turn_id: "elsewhere", text: "其他会话", images: [] },
     { type: "user_steered", turn_id: "here", text: "只改必要的内容", images: [] },
     { type: "text_delta", text: "已完成" },
-    {
-      type: "turn_finished",
-      turn_id: "here",
-      ok: true,
-      interrupted: false,
-      error: null,
-      duration_ms: 200,
-      wait_ms: 0,
-      model: null,
-      provider: null,
-      usage: null,
-    },
+    testTurnFinished("here", true, { duration_ms: 200 }),
   ];
   const t = foldEvents(
     events.map((event, i) => ({ event, ts: 1000 + i, seq: i + 1, session_id: "s1" })),

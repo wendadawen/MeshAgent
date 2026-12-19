@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../src/bridge/mock";
 import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
-import type { FileContent, Session } from "../src/state/types";
+import type { Session } from "../src/state/types";
 import {
   HtmlDoubleBuffer,
   sanitizeExternalPreviewUrl,
@@ -24,6 +24,8 @@ import {
   applyMarkdownSearchHighlight,
   clearMarkdownSearchHighlight,
 } from "../src/views/workspace/markdownHighlight";
+import { testFile as makeFile } from "./fixtures/domain";
+import { createPdfTextLayerMock } from "./fixtures/stubs";
 
 const pdfMocks = vi.hoisted(() => {
   const getDocument = vi.fn();
@@ -40,19 +42,6 @@ vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
 vi.mock("pdfjs-dist/legacy/build/pdf.worker.min.mjs?url", () => ({
   default: "mock-worker.js",
 }));
-
-function makeFile(path: string, content: string, extra?: Partial<FileContent>): FileContent {
-  return {
-    path,
-    content,
-    size: content.length,
-    truncated: false,
-    binary: false,
-    mime_type: null,
-    data_base64: null,
-    ...extra,
-  };
-}
 
 async function flushTwoRafs() {
   await act(async () => {
@@ -353,19 +342,7 @@ describe("PdfPreview 文本层、跨页搜索与目录大纲交互", () => {
   beforeEach(() => {
     pdfMocks.getDocument.mockReset();
     pdfMocks.TextLayer.mockReset();
-    pdfMocks.TextLayer.mockImplementation(function (
-      this: { render: () => Promise<void>; cancel: () => void },
-      opts: { container: HTMLElement; textContentSource: { items: { str: string }[] } },
-    ) {
-      this.render = async () => {
-        for (const item of opts.textContentSource.items) {
-          const span = document.createElement("span");
-          span.textContent = item.str;
-          opts.container.appendChild(span);
-        }
-      };
-      this.cancel = () => undefined;
-    });
+    pdfMocks.TextLayer.mockImplementation(createPdfTextLayerMock());
     HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
       drawImage: vi.fn(),
     })) as unknown as typeof HTMLCanvasElement.prototype.getContext;

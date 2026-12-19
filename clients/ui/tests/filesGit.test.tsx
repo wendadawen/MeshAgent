@@ -2,8 +2,6 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createMockBridge } from "../src/bridge/mock";
-import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
 import type { FileEntry } from "../src/state/types";
 import { togglePanel } from "../src/state/ui";
@@ -11,18 +9,13 @@ import * as workspace from "../src/state/workspace";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { resolveCompactFolderChain } from "../src/views/workspace/filesTreeHelpers";
 import { Workspace } from "../src/views/workspace/Workspace";
+import { bootMockBridge } from "./fixtures/stubs";
 
 describe("FilesTab Git 状态、筛选与单文件 Diff 预览", () => {
   let stopBoot: (() => void) | null = null;
 
   beforeEach(async () => {
-    useMesh.setState({ panels: {}, mode: "chat" });
-    const bridge = createMockBridge();
-    stopBoot = startConnection(bridge);
-    await waitFor(() => {
-      expect(useMesh.getState().connection.state).toBe("connected");
-      expect(useMesh.getState().sessions.length).toBeGreaterThan(0);
-    });
+    stopBoot = (await bootMockBridge({ mesh: { panels: {}, mode: "chat" } })).stop;
   });
 
   afterEach(() => {

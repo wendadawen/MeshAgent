@@ -12,12 +12,11 @@ import {
 } from "../src/state/linkRouter";
 import { useMesh } from "../src/state/store";
 import * as ui from "../src/state/ui";
+import { resetMeshState } from "./fixtures/domain";
 
 describe("linkRouter", () => {
   beforeEach(() => {
-    useMesh.setState({
-      hubId: null,
-      hubs: [],
+    resetMeshState({
       sessions: [
         makeSession({
           id: "s1",
@@ -27,9 +26,6 @@ describe("linkRouter", () => {
           cwd: "/Users/me/code/demo-app",
         }),
       ],
-      panels: {},
-      fileOpenRequest: null,
-      toasts: [],
     });
   });
 

@@ -2,22 +2,28 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HubConnectionState, HubEntry, NotifyTarget } from "../src/bridge/interface";
+import type { HubEntry, NotifyTarget } from "../src/bridge/interface";
 import { createTauriBridge } from "../src/bridge/tauri";
-import type { Command, Event as MeshEvent, EventEnvelope, Reply, Session } from "../src/protocol";
+import type { Event as MeshEvent, EventEnvelope, Reply, Session } from "../src/protocol";
 import { openNewChat, selectSession, send } from "../src/state/actions";
 import { removeHub, startConnection } from "../src/state/connection";
 import { resetNotificationTarget } from "../src/state/notificationTarget";
 import { useMesh } from "../src/state/store";
 import { openSettings } from "../src/state/ui";
 import { ChatView } from "../src/views/chat/ChatView";
-import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
+import { testConnectedState, testHub } from "./fixtures/bridge";
 import {
   deferred,
+  resetMeshState,
+  testApprovalEvent,
+  testDetail,
   testEnvelope,
+  testQuestionEvent,
   testSession as mkDomainSession,
+  testTurnFinished,
   type Deferred,
 } from "./fixtures/domain";
+import { createMultiHubHarness } from "./fixtures/harness";
 
 const tauriInvokeMock = vi.fn();
 const tauriListenMock = vi.fn();
@@ -28,36 +34,12 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: (...args: unknown[]) => tauriListenMock(...args),
 }));
 
-const connectedState = (hubId: string, name: string, latestSeq = 10): HubConnectionState =>
-  testConnectedState(hubId, name, { latestSeq });
-
 const envelopes = (sessionId: string, events: MeshEvent[]): EventEnvelope[] =>
   events.map((event, i) => testEnvelope(i + 1, sessionId, event));
-
-const turnFin = (turn_id: string, ok = true): MeshEvent => ({
-  type: "turn_finished",
-  turn_id,
-  ok,
-  interrupted: false,
-  error: ok ? null : { code: "turn_failed", detail: "超时" },
-  duration_ms: 80,
-  wait_ms: 0,
-  model: null,
-  provider: null,
-  usage: null,
-});
-
-const approvalEv = (id: string, session_id: string, summary = "echo"): MeshEvent => ({
-  type: "approval_requested",
-  request: {
-    id,
-    session_id,
-    tool_name: "shell",
-    summary,
-    detail: null,
-    created_at: 1,
-  },
-});
+const turnFin = (turn_id: string, ok = true): MeshEvent =>
+  testTurnFinished(turn_id, ok, { duration_ms: 80 });
+const approvalEv = (id: string, session_id: string, summary = "echo"): MeshEvent =>
+  testApprovalEvent(id, session_id, { summary });
 
 const BASE_TS = 1_700_000_000_000;
 const SESSION_BASE = { provider: "agy", model: "gemini-2.5-pro" } as const;
@@ -90,45 +72,28 @@ function createHarness(
     deferListHubs?: Deferred<HubEntry[]>;
   },
 ) {
-  let hubs = fixtures.map((f) => f.entry);
   const fixtureMap = new Map(fixtures.map((f) => [f.entry.hubId, f]));
-  const states = new Map<string, HubConnectionState>();
-  const invoked: Array<{ hubId: string; command: Command }> = [];
-  const connectCalls: string[] = [];
   let pendingOnce = options?.pendingNotification ?? null;
-  const deferConnect = options?.deferConnectFor ?? new Set<string>();
-  const connectDeferred = new Map<string, Deferred<void>>();
-
-  const { bridge, emit } = createTestBridge({
+  const h = createMultiHubHarness({
+    hubs: fixtures.map((f) => f.entry),
     capabilities: { canNativeNotify: true },
-    listHubs: () =>
-      options?.deferListHubs ? options.deferListHubs.promise : Promise.resolve([...hubs]),
-    removeHub: async (hubId) => {
-      hubs = hubs.filter((h) => h.hubId !== hubId);
+    deferConnectFor: options?.deferConnectFor,
+    emitDisconnect: false,
+    connectState: (hubId, entry) => testConnectedState(hubId, entry.name, { latestSeq: 10 }),
+    settingsByHub: Object.fromEntries(fixtures.map((f) => [f.entry.hubId, { idle_minutes: 0 }])),
+    bridge: {
+      ...(options?.deferListHubs ? { listHubs: () => options.deferListHubs!.promise } : {}),
+      notify: vi.fn().mockResolvedValue(undefined),
+      takePendingNotification: vi.fn(async () => {
+        const next = pendingOnce;
+        pendingOnce = null;
+        return next;
+      }),
+    },
+    onRemoveHub: (hubId) => {
       fixtureMap.delete(hubId);
-      states.set(hubId, { state: "disconnected", reason: null });
     },
-    connect: async (hubId) => {
-      connectCalls.push(hubId);
-      const fix = fixtureMap.get(hubId);
-      if (!fix) throw new Error("hub_removed");
-      if (deferConnect.has(hubId)) {
-        const d = deferred<void>();
-        connectDeferred.set(hubId, d);
-        states.set(hubId, { state: "connecting" });
-        await d.promise;
-        return;
-      }
-      const next = connectedState(hubId, fix.entry.name);
-      states.set(hubId, next);
-      emit({ kind: "state_changed", hubId, connection: next });
-    },
-    disconnect: async (hubId) => {
-      states.set(hubId, { state: "disconnected", reason: null });
-    },
-    getHubState: async (hubId) => states.get(hubId) ?? { state: "disconnected", reason: null },
-    invoke: async (hubId, command) => {
-      invoked.push({ hubId, command });
+    onInvoke: (hubId, command) => {
       const fix = fixtureMap.get(hubId);
       if (!fix) throw new Error("hub_not_found");
       if (command.type === "list_sessions") {
@@ -139,61 +104,18 @@ function createHarness(
       if (command.type === "get_session") {
         const session = fix.sessions.find((s) => s.id === command.session_id);
         if (!session) throw new Error("not_found");
-        return {
-          type: "session_detail",
-          session: { ...session },
-          events: fix.eventsBySession?.[session.id] ?? [],
-          has_more: false,
-          queue: [],
-          pending_approvals: [],
-          pending_questions: [],
-          collab: [],
-        };
+        return testDetail({ ...session }, fix.eventsBySession?.[session.id] ?? [], { collab: [] });
       }
-      return defaultHubReply(command, {
-        name: fix.entry.name,
-        settings: { idle_minutes: 0 },
-      });
+      return undefined;
     },
-    notify: vi.fn().mockResolvedValue(undefined),
-    takePendingNotification: vi.fn(async () => {
-      const next = pendingOnce;
-      pendingOnce = null;
-      return next;
-    }),
   });
-  const tap = (target: NotifyTarget) => act(() => emit({ kind: "notification_clicked", target }));
-
-  const finishConnect = (hubId: string) => {
-    const fix = fixtureMap.get(hubId);
-    if (!fix) return;
-    const next = connectedState(hubId, fix.entry.name);
-    states.set(hubId, next);
-    connectDeferred.get(hubId)?.resolve();
-    emit({ kind: "state_changed", hubId, connection: next });
-  };
-  return { bridge, emit, tap, invoked, connectCalls, finishConnect, fixtureMap };
+  const tap = (target: NotifyTarget) => act(() => h.emit({ kind: "notification_clicked", target }));
+  return { ...h, tap, fixtureMap };
 }
 
 function resetStore() {
   resetNotificationTarget();
-  useMesh.setState({
-    hubs: [],
-    hubId: null,
-    connection: { state: "disconnected", reason: null },
-    sessions: [],
-    activeId: null,
-    newChat: null,
-    mode: "chat",
-    settingsPage: null,
-    narrowView: "chat",
-    timelines: {},
-    drafts: {},
-    notificationTarget: null,
-    dialog: null,
-    lightbox: null,
-    toasts: [],
-  });
+  resetMeshState({ narrowView: "chat" });
 }
 
 const stubUa = (ua: string) =>
@@ -304,24 +226,17 @@ describe("通知点击定位与跨主机导航", () => {
       approvalEv("ap-old", "s1", "echo old"),
       { type: "approval_resolved", approval_id: "ap-old", decision: "allow" },
       approvalEv("ap-live", "s1", "echo live"),
-      {
-        type: "question_requested",
-        request: {
-          id: "q-live",
-          session_id: "s1",
-          items: [
-            {
-              id: "qi-live",
-              prompt: "选择发布渠道？",
-              options: [{ id: "o1", label: "内测" }],
-              multi_select: false,
-            },
-          ],
-          deferred: false,
-          awaiting_parent: false,
-          created_at: 3,
-        },
-      },
+      testQuestionEvent("q-live", "s1", {
+        items: [
+          {
+            id: "qi-live",
+            prompt: "选择发布渠道？",
+            options: [{ id: "o1", label: "内测" }],
+            multi_select: false,
+          },
+        ],
+        created_at: 3,
+      }),
     ]);
     const eventsDone = envelopes("s-done", [
       { type: "turn_started", turn_id: "td1", kind: "chat" },
@@ -409,7 +324,7 @@ describe("通知点击定位与跨主机导航", () => {
       h.emit({
         kind: "state_changed",
         hubId: "hub-a",
-        connection: connectedState("hub-a", "Hub A", 20),
+        connection: testConnectedState("hub-a", "Hub A", { latestSeq: 20 }),
       });
     });
     expect(box.scrollTop).toBe(90);

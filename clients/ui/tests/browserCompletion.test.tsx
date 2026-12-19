@@ -6,6 +6,7 @@ import { assistantReplyText } from "../src/state/timelineHelpers";
 import * as ui from "../src/state/ui";
 import { entrySearchText } from "../src/views/chat/ChatSearchBar";
 import { TurnView } from "../src/views/chat/TurnView";
+import { testTurnFinished } from "./fixtures/domain";
 
 function turnFor(events: Event[]) {
   const [turn] = foldEvents(
@@ -43,18 +44,7 @@ describe("浏览收尾标记", () => {
     const turn = turnFor([
       ...chunks,
       { type: "text_delta", text: "可以。正文从这里开始。" },
-      {
-        type: "turn_finished",
-        turn_id: "t1",
-        ok: true,
-        interrupted: false,
-        error: null,
-        duration_ms: 10,
-        wait_ms: 0,
-        model: null,
-        provider: "codex",
-        usage: null,
-      },
+      testTurnFinished("t1", true, { duration_ms: 10, provider: "codex" }),
     ]);
     view.rerender(<TurnView sessionId="s1" turn={turn} isLast />);
     expect(view.getByText("可以。正文从这里开始。")).toBeTruthy();

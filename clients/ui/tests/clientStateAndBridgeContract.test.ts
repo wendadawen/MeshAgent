@@ -28,21 +28,20 @@ import {
   toggleProviderModel,
   upgradeLocalHub,
 } from "../src/state/hubActions";
-import { EMPTY_MODEL_PREFS } from "../src/state/modelPrefs";
 import { resetNotificationTarget } from "../src/state/notificationTarget";
 import { usePrefs } from "../src/state/prefs";
 import { ingest, loadingBuffers, restoreSessionList, useMesh } from "../src/state/store";
 import { foldEvents } from "../src/state/timeline";
 import { setDraft } from "../src/state/ui";
+import { testConnectedState, testHub, testHubSettings, testLink } from "./fixtures/bridge";
 import {
-  createTestBridge,
-  defaultHubReply,
-  testConnectedState,
-  testHub,
-  testHubSettings,
-  testLink,
-} from "./fixtures/bridge";
-import { deferred, testEnvelope } from "./fixtures/domain";
+  deferred,
+  resetMeshState,
+  testApprovalEvent,
+  testDetail,
+  testEnvelope,
+} from "./fixtures/domain";
+import { createMultiHubHarness } from "./fixtures/harness";
 
 const HUB_A = testHub("hub-a", "Hub A", { lanUrls: ["ws://127.0.0.1:4132/ws"] });
 const HUB_B = testHub("hub-b", "Hub B", { lanUrls: ["ws://192.168.1.9:4132/ws"] });
@@ -59,20 +58,8 @@ const env = testEnvelope;
 const settingsOf = (name: string, extra?: Partial<HubSettings>): HubSettings =>
   testHubSettings(name, extra);
 
-const detailOf = (
-  session: Session,
-  events: EventEnvelope[] = [],
-  collab?: CollabChild[],
-): Reply => ({
-  type: "session_detail",
-  session,
-  events,
-  has_more: false,
-  queue: [],
-  pending_approvals: [],
-  pending_questions: [],
-  ...(collab ? { collab } : {}),
-});
+const detailOf = (session: Session, events: EventEnvelope[] = [], collab?: CollabChild[]): Reply =>
+  testDetail(session, events, collab ? { collab } : undefined);
 
 function makeHarness(opts: {
   hubs?: HubEntry[];
@@ -81,50 +68,23 @@ function makeHarness(opts: {
   pairHub?: (code: string) => Promise<HubEntry>;
   onInvoke?: (hubId: string, cmd: Command) => Promise<Reply> | Reply | undefined;
 }) {
-  let hubs = [...(opts.hubs ?? [HUB_A, HUB_B])];
-  const states = new Map<string, HubConnectionState>();
-  const connectCalls: string[] = [];
-
-  const { bridge, emit } = createTestBridge({
+  const h = createMultiHubHarness({
+    hubs: opts.hubs ?? [HUB_A, HUB_B],
+    sessionsByHub: opts.sessionsByHub,
+    providers: PROVIDERS,
+    links: [SELF_LINK],
     capabilities: { canStartLocalHub: true, canAutoUpdate: true },
-    listHubs: async () => [...hubs],
-    pairHub: async (code) => {
-      const entry = opts.pairHub ? await opts.pairHub(code) : HUB_A;
-      if (!hubs.some((h) => h.hubId === entry.hubId)) hubs = [...hubs, entry];
-      return entry;
+    connectState: (_hubId, entry) => connectedOf(entry),
+    pairHub: opts.pairHub ?? (() => HUB_A),
+    bridge: {
+      localHubStatus: () =>
+        opts.localHub
+          ? opts.localHub()
+          : Promise.resolve({ supported: true, running: true, pairingCode: null }),
     },
-    removeHub: async (hubId) => {
-      hubs = hubs.filter((h) => h.hubId !== hubId);
-      states.delete(hubId);
-    },
-    connect: async (hubId) => {
-      connectCalls.push(hubId);
-      const st = connectedOf(hubs.find((h) => h.hubId === hubId) ?? HUB_A);
-      states.set(hubId, st);
-      emit({ kind: "state_changed", hubId, connection: st });
-    },
-    disconnect: async (hubId) => {
-      const st: HubConnectionState = { state: "disconnected", reason: null };
-      states.set(hubId, st);
-      emit({ kind: "state_changed", hubId, connection: st });
-    },
-    getHubState: async (hubId) => states.get(hubId) ?? { state: "disconnected", reason: null },
-    localHubStatus: () =>
-      opts.localHub
-        ? opts.localHub()
-        : Promise.resolve({ supported: true, running: true, pairingCode: null }),
-    invoke: async (hubId, cmd): Promise<Reply> => {
-      const custom = await opts.onInvoke?.(hubId, cmd);
-      if (custom) return custom;
-      return defaultHubReply(cmd, {
-        name: hubId,
-        sessions: opts.sessionsByHub?.[hubId] ?? [],
-        providers: PROVIDERS,
-        links: [SELF_LINK],
-      });
-    },
+    onInvoke: opts.onInvoke ? (hubId, cmd) => opts.onInvoke?.(hubId, cmd) : undefined,
   });
-  return { bridge, emit, connectCalls, setHubs: (next: HubEntry[]) => (hubs = next) };
+  return { bridge: h.bridge, emit: h.emit, connectCalls: h.connectCalls, setHubs: h.setHubs };
 }
 
 describe("client 状态与桥接终审回归", () => {
@@ -134,35 +94,7 @@ describe("client 状态与桥接终审回归", () => {
     resetNotificationTarget();
     loadingBuffers.clear();
     usePrefs.setState({ lastHubId: null, lastByHub: {} });
-    useMesh.setState({
-      hubs: [],
-      hubId: null,
-      hubName: "Hub",
-      connection: { state: "disconnected", reason: null },
-      idleMinutes: null,
-      delegatedModels: {},
-      autoCompact: {},
-      modelPrefs: EMPTY_MODEL_PREFS,
-      currentLink: null,
-      links: [],
-      externalMcps: [],
-      providers: [],
-      sessions: [],
-      activeId: null,
-      newChat: null,
-      mode: "chat",
-      queues: {},
-      timelines: {},
-      collabs: {},
-      collabDirty: {},
-      collabTurnEvents: {},
-      drafts: {},
-      hubDrafts: {},
-      notificationTarget: null,
-      toasts: [],
-      lastSeq: 0,
-      localHubBusy: false,
-    });
+    resetMeshState();
   });
 
   afterEach(() => {
@@ -401,17 +333,7 @@ describe("client 状态与桥接终审回归", () => {
     await waitFor(() => expect(useMesh.getState().sessions[0]?.id).toBe("sa"));
 
     const tl = foldEvents([
-      env(1, "sa", {
-        type: "approval_requested",
-        request: {
-          id: "ap-h",
-          session_id: "sa",
-          tool_name: "bash",
-          summary: "ls",
-          detail: null,
-          created_at: 1,
-        },
-      }),
+      env(1, "sa", testApprovalEvent("ap-h", "sa", { tool_name: "bash", summary: "ls" })),
     ]);
     useMesh.setState({ activeId: "sa", timelines: { sa: { ...tl, loaded: true } } });
     const [pInt, pStop, pHist] = [interrupt("sa"), stopHub(), decide("sa", "ap-h", "deny")];

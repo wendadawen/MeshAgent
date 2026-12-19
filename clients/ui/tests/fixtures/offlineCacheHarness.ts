@@ -7,8 +7,9 @@ import type {
   OfflineCacheBackend,
   TimelineSnapshot,
 } from "../../src/state/offlineCache";
-import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./bridge";
-import { deferred, testEnvelope, testSession } from "./domain";
+import { testConnectedState, testHub } from "./bridge";
+import { deferred, testDetail, testEnvelope, testSession } from "./domain";
+import { createMultiHubHarness } from "./harness";
 
 export { deferred };
 
@@ -28,15 +29,7 @@ export function env(
 }
 
 export function detailOf(session: Session, events: EventEnvelope[]): Reply {
-  return {
-    type: "session_detail",
-    session,
-    events,
-    has_more: false,
-    pending_approvals: [],
-    pending_questions: [],
-    queue: [],
-  };
+  return testDetail(session, events);
 }
 
 /** 供单测注入的内存缓存后端，完整模拟分层读写、分桶清理与 schemaVersion 升级场景。 */
@@ -86,28 +79,12 @@ export function makeHarness(options: {
   sessionsByHub?: Record<string, Session[]>;
   onInvoke?: (hubId: string, cmd: Command) => Promise<Reply> | Reply | undefined;
 }) {
-  const hubs = options.hubs ?? [HUB_A];
-  const sessionsByHub = options.sessionsByHub ?? {};
-  const t = createTestBridge({
+  return createMultiHubHarness({
+    hubs: options.hubs ?? [HUB_A],
+    sessionsByHub: options.sessionsByHub,
+    defaultConnected: true,
     capabilities: { canNativeNotify: true, nativeBackgroundNotify: false },
-    listHubs: async () => hubs,
-    connect: async (hubId) => {
-      const hub = hubs.find((h) => h.hubId === hubId) ?? HUB_A;
-      t.emit({ kind: "state_changed", hubId, connection: testConnectedState(hubId, hub.name) });
-    },
-    disconnect: async () => undefined,
-    getHubState: async (hubId) => {
-      const hub = hubs.find((h) => h.hubId === hubId) ?? HUB_A;
-      return testConnectedState(hubId, hub.name, { latestSeq: 10 });
-    },
-    invoke: async (hubId, cmd) => {
-      const custom = options.onInvoke?.(hubId, cmd);
-      if (custom !== undefined) return custom;
-      return defaultHubReply(cmd, {
-        name: hubs.find((h) => h.hubId === hubId)?.name ?? "Hub",
-        sessions: sessionsByHub[hubId] ?? [],
-      });
-    },
+    connectState: (hubId, entry) => testConnectedState(hubId, entry.name, { latestSeq: 10 }),
+    onInvoke: options.onInvoke ? (hubId, cmd) => options.onInvoke?.(hubId, cmd) : undefined,
   });
-  return t;
 }

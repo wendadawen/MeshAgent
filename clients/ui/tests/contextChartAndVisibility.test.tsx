@@ -3,7 +3,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { ContextChart } from "../src/components/ContextChart";
-import type { ContextSample, ModelInfo, ProviderInfo } from "../src/protocol";
+import type { ContextSample, ProviderInfo } from "../src/protocol";
 import {
   filterVisibleModels,
   normalizeModelPrefs,
@@ -14,20 +14,7 @@ afterEach(() => {
   cleanup();
 });
 
-function makeModel(id: string, label: string): ModelInfo {
-  return {
-    id,
-    label,
-    efforts: [],
-    default_effort: null,
-    supports_fast: false,
-    supports_thinking: false,
-    default_thinking: false,
-    supports_image: true,
-    context_tiers: [],
-    default_context_tier: null,
-  };
-}
+import { testModel as makeModel } from "./fixtures/domain";
 
 describe("B0-2 黑名单可见性与置顶", () => {
   const models = [

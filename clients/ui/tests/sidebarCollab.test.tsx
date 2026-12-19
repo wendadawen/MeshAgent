@@ -11,7 +11,7 @@ import * as workspaceMod from "../src/state/workspace";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
 import { testConnectedState } from "./fixtures/bridge";
-import { testSession, testTask } from "./fixtures/domain";
+import { resetMeshState, testSession, testTask } from "./fixtures/domain";
 
 const makeSession = (overrides: Partial<Session> & { id: string; title: string }) =>
   testSession({
@@ -28,16 +28,10 @@ const makeBgTask = (overrides: Partial<BgTaskInfo> & { id: string }) =>
 
 describe("侧栏主会话视图与父归档整体确认", () => {
   beforeEach(() => {
-    useMesh.setState({
+    resetMeshState({
       hubId: "hub-1",
       hubName: "本机 Hub",
       connection: testConnectedState("hub-1", "本机 Hub"),
-      sessions: [],
-      activeId: null,
-      mode: "chat",
-      runStartedAt: {},
-      pendingVersion: 0,
-      toasts: [],
     });
   });
 

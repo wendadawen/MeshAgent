@@ -3,14 +3,24 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HubConnectionState, HubEntry } from "../src/bridge/interface";
 import { makeSession, seedEvents } from "../src/bridge/mockData";
-import type { ApprovalRequest, Event as MeshEvent, Reply, Session } from "../src/protocol";
+import type { ApprovalRequest, Event as MeshEvent, Session } from "../src/protocol";
 import { createAlertBatcher } from "../src/state/alertBatch";
 import { connectHub, startConnection } from "../src/state/connection";
 import { ingest, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import type { Alert } from "../src/state/types";
-import { createTestBridge, defaultHubReply, testConnectedState } from "./fixtures/bridge";
-import { deferred, testEnvelope } from "./fixtures/domain";
+import { testConnectedState } from "./fixtures/bridge";
+import {
+  deferred,
+  resetMeshState,
+  testApprovalEvent,
+  testApprovalResolvedEvent,
+  testEnvelope,
+  testQuestionEvent,
+  testQuestionResolvedEvent,
+  testTurnFinished,
+} from "./fixtures/domain";
+import { createMultiHubHarness } from "./fixtures/harness";
 
 const SAMPLE_APPROVAL: ApprovalRequest = (() => {
   const found = seedEvents().find(
@@ -30,53 +40,23 @@ const testSession = (id: string, title: string, at: number, extra?: Partial<Sess
 
 const env = testEnvelope;
 
-const approvalReq = (id: string, session_id: string): MeshEvent => ({
-  type: "approval_requested",
-  request: { ...SAMPLE_APPROVAL, id, session_id },
-});
-
-const approvalRes = (approval_id: string): MeshEvent => ({
-  type: "approval_resolved",
-  approval_id,
-  decision: "allow",
-});
-
+const approvalReq = (id: string, session_id: string): MeshEvent =>
+  testApprovalEvent(id, session_id, {
+    tool_name: SAMPLE_APPROVAL.tool_name,
+    summary: SAMPLE_APPROVAL.summary,
+    detail: SAMPLE_APPROVAL.detail,
+    created_at: SAMPLE_APPROVAL.created_at,
+  });
+const approvalRes = testApprovalResolvedEvent;
 const questionReq = (
   id: string,
   session_id: string,
   deferred = false,
   awaiting_parent = false,
-): MeshEvent => ({
-  type: "question_requested",
-  request: {
-    id,
-    session_id,
-    items: [{ id: "q-0", prompt: "继续？", options: [], multi_select: false }],
-    deferred,
-    awaiting_parent,
-    created_at: 1,
-  },
-});
-
-const questionRes = (question_id: string): MeshEvent => ({
-  type: "question_resolved",
-  question_id,
-  answer: "ok",
-  resolved_by: "human",
-});
-
-const turnFin = (turn_id: string, ok = true, interrupted = false): MeshEvent => ({
-  type: "turn_finished",
-  turn_id,
-  ok,
-  interrupted,
-  error: ok ? null : { code: "turn_failed", detail: "超时" },
-  duration_ms: 50,
-  wait_ms: 0,
-  model: null,
-  provider: null,
-  usage: null,
-});
+): MeshEvent => testQuestionEvent(id, session_id, { deferred, awaiting_parent });
+const questionRes = (question_id: string): MeshEvent => testQuestionResolvedEvent(question_id);
+const turnFin = (turn_id: string, ok = true, interrupted = false): MeshEvent =>
+  testTurnFinished(turn_id, ok, { interrupted });
 
 const mkAlert = (hubId: string, sessionId: string, kind: Alert["kind"], id: string): Alert => ({
   title: sessionId,
@@ -93,32 +73,30 @@ const connected = (hubId: string, name: string, latestSeq: number): HubConnectio
   testConnectedState(hubId, name, { latestSeq });
 
 function createBridgeHarness(hubs: HubEntry[], sessionsByHub: Record<string, Session[]>) {
-  const states = new Map<string, HubConnectionState>(
-    hubs.map((h) => [h.hubId, connected(h.hubId, h.name, 10)]),
-  );
   const notify = vi.fn().mockResolvedValue(undefined);
-  const invoked: Array<{ hubId: string; type: string }> = [];
   const getHubStateOverride = new Map<string, () => Promise<HubConnectionState>>();
-
-  const { bridge, emit } = createTestBridge({
+  const h = createMultiHubHarness({
+    hubs,
+    sessionsByHub,
+    defaultConnected: true,
+    connectState: (hubId, entry) => connected(hubId, entry.name, 10),
+    settingsByHub: Object.fromEntries(hubs.map((x) => [x.hubId, { idle_minutes: 0 }])),
     capabilities: { canNativeNotify: true },
-    listHubs: async () => hubs,
-    getHubState: (hubId) =>
-      getHubStateOverride.get(hubId)?.() ??
-      Promise.resolve(states.get(hubId) ?? { state: "disconnected", reason: null }),
-    invoke: async (hubId, command): Promise<Reply> => {
-      invoked.push({ hubId, type: command.type });
-      const entry = hubs.find((h) => h.hubId === hubId);
-      return defaultHubReply(command, {
-        name: entry?.name ?? "Hub",
-        sessions: sessionsByHub[hubId] ?? [],
-        settings: { idle_minutes: 0 },
-      });
-    },
-    notify,
+    bridge: { connect: async () => undefined, disconnect: async () => undefined, notify },
   });
-
-  return { bridge, emit, notify, invoked, states, getHubStateOverride };
+  h.bridge.getHubState = (hubId) =>
+    getHubStateOverride.get(hubId)?.() ??
+    Promise.resolve(h.states.get(hubId) ?? { state: "disconnected", reason: null });
+  return {
+    bridge: h.bridge,
+    emit: h.emit,
+    notify,
+    states: h.states,
+    getHubStateOverride,
+    get invoked() {
+      return h.invoked.map((x) => ({ hubId: x.hubId, type: x.command.type }));
+    },
+  };
 }
 
 describe("alertBatch 纯状态机收敛与隔离", () => {
@@ -335,20 +313,7 @@ describe("connection.ts 批处理集成与主机切换防串台", () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
-    useMesh.setState({
-      hubs: [],
-      hubId: null,
-      hubName: "Hub",
-      connection: { state: "disconnected", reason: null },
-      sessions: [],
-      activeId: null,
-      timelines: {},
-      collabs: {},
-      collabDirty: {},
-      notificationTarget: null,
-      lastSeq: 0,
-      toasts: [],
-    });
+    resetMeshState();
   });
 
   afterEach(() => {

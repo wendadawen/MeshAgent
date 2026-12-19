@@ -3,7 +3,7 @@ import type { Event, EventEnvelope } from "../src/protocol";
 import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
 import { trimTrailingChars } from "../src/state/timelineHelpers";
 import type { TurnEntry } from "../src/state/types";
-import { testEnvelope } from "./fixtures/domain";
+import { testEnvelope, testTurnFinished } from "./fixtures/domain";
 
 const env = (seq: number, ts: number, event: Event) => testEnvelope(seq, "s1", event, ts);
 
@@ -50,18 +50,11 @@ describe("流式草稿回滚与跨页缝合", () => {
       env(9, 4000, { type: "text_delta", text: draft3 }),
       env(10, 4500, { type: "stream_rollback", channel: "text", chars: codePoints(draft3) }),
       env(11, 5000, { type: "text_delta", text: finalDraft }),
-      env(12, 5500, {
-        type: "turn_finished",
-        turn_id: "t1",
-        ok: true,
-        interrupted: false,
-        error: null,
-        duration_ms: 4500,
-        wait_ms: 0,
-        model: "gpt-5",
-        provider: "codex",
-        usage: null,
-      }),
+      env(
+        12,
+        5500,
+        testTurnFinished("t1", true, { duration_ms: 4500, model: "gpt-5", provider: "codex" }),
+      ),
     ]);
 
     const turn = firstTurn(tl.entries);
@@ -106,18 +99,7 @@ describe("流式草稿回滚与跨页缝合", () => {
       env(6, 1500, { type: "stream_rollback", channel: "text", chars: 7 }),
       env(7, 1501, { type: "stream_rollback", channel: "thinking", chars: 2 }),
       env(8, 1600, { type: "text_delta", text: "最终正式回复" }),
-      env(9, 1700, {
-        type: "turn_finished",
-        turn_id: "t1",
-        ok: true,
-        interrupted: false,
-        error: null,
-        duration_ms: 700,
-        wait_ms: 0,
-        model: null,
-        provider: null,
-        usage: null,
-      }),
+      env(9, 1700, testTurnFinished("t1", true, { duration_ms: 700 })),
     ];
 
     const newer = foldEvents(newerEvents, EMPTY_TIMELINE);
