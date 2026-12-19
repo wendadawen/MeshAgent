@@ -1,7 +1,6 @@
 // 应用骨架：宽屏「侧栏 + 主区 + 右侧工作区」三栏，窄屏三页滑动切换；全局快捷键与拖动调宽。
 
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { Icon } from "../components/Icon";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { isNativeImeEvent } from "../components/keys";
 import { Lightbox, Toasts } from "../components/overlays";
@@ -17,13 +16,7 @@ import {
   recordMruSession,
   resetMruSessions,
 } from "../state/triage";
-import {
-  closeDialog,
-  openLightbox,
-  setNarrowView,
-  setPanelMaximized,
-  togglePanelMaximized,
-} from "../state/ui";
+import { closeDialog, openLightbox, setNarrowView, togglePanelMaximized } from "../state/ui";
 import { ChatView } from "./chat/ChatView";
 import { ConnBanner } from "./ConnBanner";
 import { UpdateBanner } from "./UpdateBanner";
@@ -237,7 +230,7 @@ export function AppShell() {
 
   const modalOpen = dialog !== null || lightbox !== null || quickOpen;
   const platform = capabilities().platform;
-  const isMacDesktop = !narrow && platform === "macos";
+  const isMac = platform === "macos";
   const panelLayoutOpen = !narrow && mode === "chat" && panelOpen;
   const panelLayoutMax = panelLayoutOpen && panelMaximized;
   const panelMount = narrow ? view === "panel" : panelLayoutOpen;
@@ -257,7 +250,7 @@ export function AppShell() {
       data-panel={panelLayoutOpen || undefined}
       data-panel-max={panelLayoutMax || undefined}
     >
-      {isMacDesktop ? (
+      {isMac ? (
         <div className={styles.macDragBar} data-tauri-drag-region aria-hidden="true" />
       ) : null}
       <aside className={styles.side} inert={!sideShown}>
@@ -299,7 +292,12 @@ export function AppShell() {
           )}
         </div>
       </main>
-      <aside ref={panelRef} className={styles.panel} inert={!panelShown}>
+      <aside
+        ref={panelRef}
+        className={styles.panel}
+        data-workspace-panel="true"
+        inert={!panelShown}
+      >
         <div
           className={styles.panelDrag}
           title="拖动调整宽度，双击还原"
@@ -307,17 +305,6 @@ export function AppShell() {
           onDoubleClick={() => setPrefs({ panelWidth: SIZE.panel.def })}
         />
         <div className={styles.panelIn}>
-          {panelLayoutMax ? (
-            <button
-              type="button"
-              className={styles.panelMaxRestore}
-              title="还原工作区（Mod+Alt+E）"
-              onClick={() => setPanelMaximized(false)}
-            >
-              <Icon name="collapseAll" size={13} />
-              <span>还原</span>
-            </button>
-          ) : null}
           <ErrorBoundary onReset={() => setNarrowView("chat")}>
             {panelMount ? (
               <Suspense fallback={null}>

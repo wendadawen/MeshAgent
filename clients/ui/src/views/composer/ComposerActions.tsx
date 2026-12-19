@@ -2,9 +2,40 @@
 
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
+import type { Session } from "../../state/types";
 import styles from "./Composer.module.css";
 
 export const ACTION_GUARD_MS = 500;
+
+/** 按平台格式化插话/排队切换快捷键提示，绝不暴露内部占位词。 */
+export function formatModeToggleHint(sendKey: "enter" | "mod", platform: string): string {
+  const isMac = platform === "macos";
+  return sendKey === "mod"
+    ? isMac
+      ? "⇧⌘Enter"
+      : "Ctrl+Shift+Enter"
+    : isMac
+      ? "⌘Enter"
+      : "Ctrl+Enter";
+}
+
+export function sameComposerSession(a: Session | undefined, b: Session | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.id === b.id &&
+    a.provider === b.provider &&
+    a.model === b.model &&
+    a.effort === b.effort &&
+    a.fast === b.fast &&
+    a.thinking === b.thinking &&
+    a.context_tier === b.context_tier &&
+    a.cwd === b.cwd &&
+    a.permission === b.permission &&
+    a.status === b.status &&
+    a.archived === b.archived
+  );
+}
 
 /** 停止/发送落盘后的 500ms 防误连击冷却锁（防止双击误发或停后同位误点发送）。 */
 export function useActionCooldown(resetKey: string) {

@@ -35,22 +35,9 @@ function modelPoolFor(provider: ProviderKind, model: string): string | null {
 
 function matchesModelPool(provider: ProviderKind, model: string, bucket: QuotaBucket): boolean {
   const target = modelPoolFor(provider, model);
-  if (bucket.scope) {
-    if (provider === "agy") return bucket.scope === target;
-    return bucket.scope === "global" || (target !== null && bucket.scope === target);
-  }
-  // 兼容未下发结构化 scope 的旧版 Hub。
-  const lower = bucket.label.toLowerCase();
-  if (provider === "agy") {
-    return target === "claude_gpt"
-      ? lower.includes("claude") || lower.includes("gpt")
-      : lower.includes("gemini");
-  }
-  if (provider === "claude") {
-    if (lower.includes("sonnet")) return target === "sonnet";
-    if (lower.includes("opus")) return target === "opus";
-  }
-  return true;
+  if (!bucket.scope) return false;
+  if (provider === "agy") return bucket.scope === target;
+  return bucket.scope === "global" || (target !== null && bucket.scope === target);
 }
 
 function shortQuotaTag(bucket: QuotaBucket): string {
@@ -73,15 +60,7 @@ function shortQuotaTag(bucket: QuotaBucket): string {
   if (id === "seven_day" || id.endsWith("_7d")) return "7d";
   if (bucket.window_duration_mins === 300) return "5h";
   if (bucket.window_duration_mins === 10_080) return "7d";
-  // 仅当旧版 Hub 缺少结构化字段时兜底解析文案。
-  const label = bucket.label;
-  const lower = label.toLowerCase();
-  if (lower.includes("gemini")) return "Gemini";
-  if (lower.includes("claude")) return "Claude";
-  if (lower.includes("gpt")) return "GPT";
-  if (label.includes("5 小时")) return "5h";
-  if (label.includes("7 天")) return "7d";
-  return label.split("·")[0]?.trim() || label;
+  return bucket.label.split("·")[0]?.trim() || bucket.label;
 }
 
 /** 基于窗口总时长与剩余时间推算消耗节奏是否明显偏快（克制阈值防刚开窗误报）。 */

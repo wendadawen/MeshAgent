@@ -21,10 +21,11 @@ import {
   type ChildState,
 } from "../../state/collaboration";
 import { compactDuration, modelLabel } from "../../state/format";
-import { useModels } from "../../state/selectors";
+import { useModels, useSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { foldEvents } from "../../state/timeline";
 import type { Session } from "../../state/types";
+import { useNow } from "../hooks";
 import { ReadOnlyEntry } from "./CollabTurnBody";
 import styles from "./Collaboration.module.css";
 
@@ -41,18 +42,6 @@ const STATE_VIEW: Record<
 };
 
 const EMPTY_OPEN_TURNS: Readonly<Record<string, boolean>> = {};
-
-/** 仅当存在运行中/等待中/准备中子会话时每秒刷新一次时钟，空闲时零定时器开销。 */
-function useLiveNow(active: boolean): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!active) return;
-    setNow(Date.now());
-    const id = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, [active]);
-  return now;
-}
 
 /** 计算子会话展示耗时：活跃轮次显示实时运行时长，已结束显示末轮耗时。 */
 function childElapsedLabel(child: CollabChild, state: ChildState, now: number): string | null {
@@ -111,7 +100,7 @@ function useCollabListState(
       }),
     [active],
   );
-  const liveNow = useLiveNow(hasLiveChild);
+  const liveNow = useNow(hasLiveChild ? 1000 : null);
   const canStopAll = canInterruptAll(session, children);
 
   const handleToggleChild = useCallback((childId: string) => {
@@ -287,7 +276,9 @@ export const CollaborationPopover = memo(function CollaborationPopover(props: {
   session: Session;
   onClose?: () => void;
 }) {
-  const { session, onClose } = props;
+  const { onClose } = props;
+  const liveSession = useSession(props.session.id);
+  const session = liveSession ?? props.session;
   const storedCollab = useMesh((s) => s.collabs[session.id]);
   const sessions = useMesh((s) => s.sessions);
 

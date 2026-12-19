@@ -53,7 +53,7 @@ export function ApprovalCard(props: {
   onOpenSource?: () => void;
   docked?: boolean;
   onCollapse?: () => void;
-  onDecide: (decision: ApprovalDecision) => void | Promise<unknown>;
+  onDecide?: (decision: ApprovalDecision) => void | Promise<unknown>;
 }) {
   const { busy: submitting, run } = useSubmitLock();
   const pending = props.decision === null && !props.cancelled;
@@ -111,12 +111,16 @@ export function ApprovalCard(props: {
             variant="primary"
             size="sm"
             disabled={submitting}
-            onClick={() => run(() => props.onDecide("allow"))}
+            onClick={() => run(() => props.onDecide?.("allow"))}
           >
             <Icon name="check" size={14} />
             允许执行
           </Button>
-          <Button size="sm" disabled={submitting} onClick={() => run(() => props.onDecide("deny"))}>
+          <Button
+            size="sm"
+            disabled={submitting}
+            onClick={() => run(() => props.onDecide?.("deny"))}
+          >
             拒绝
           </Button>
         </div>
@@ -142,7 +146,7 @@ export function QuestionCard(props: {
   onDraftChange?: (patch: Partial<QuestionDraftState>) => void;
   autoAdvanceMs?: number;
   enableHotkeys?: boolean;
-  onAnswer: (answer: string) => void | Promise<unknown>;
+  onAnswer?: (answer: string) => void | Promise<unknown>;
 }) {
   const { busy: submitting, run } = useSubmitLock();
   const ime = useCompositionGuard();
@@ -187,7 +191,7 @@ export function QuestionCard(props: {
 
   const submitSingle = useCallback(() => {
     const text = draft.singleDraft.trim();
-    if (text && !submitting) run(() => onAnswer(text));
+    if (text && !submitting) run(() => onAnswer?.(text));
   }, [draft.singleDraft, submitting, run, onAnswer]);
 
   // 单题单选同样支持数字键 1–9 快速直选（自定义框聚焦时需配合 Alt/Ctrl，绝不劫持外部输入框与顶层浮层）。
@@ -210,7 +214,7 @@ export function QuestionCard(props: {
         return;
       }
       e.preventDefault();
-      run(() => onAnswer(option.label));
+      run(() => onAnswer?.(option.label));
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -281,7 +285,7 @@ export function QuestionCard(props: {
                   disabled={submitting}
                   aria-label={o.label}
                   className={styles.option}
-                  onClick={() => run(() => props.onAnswer(o.label))}
+                  onClick={() => run(() => props.onAnswer?.(o.label))}
                 >
                   <span className={styles.optLabel}>{o.label}</span>
                   {idx < 9 ? (
@@ -327,7 +331,7 @@ export function QuestionCard(props: {
           submitting={submitting}
           autoAdvanceMs={props.autoAdvanceMs}
           enableHotkeys={props.enableHotkeys}
-          onSubmit={(text) => run(() => props.onAnswer(text))}
+          onSubmit={(text) => run(() => props.onAnswer?.(text))}
         />
       )}
     </div>

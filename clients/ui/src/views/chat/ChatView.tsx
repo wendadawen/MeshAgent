@@ -136,9 +136,12 @@ function ActiveChatView(props: {
         !e.defaultPrevented &&
         !isNativeImeEvent(e)
       ) {
-        // 对话框或全屏覆盖层打开、以及窄屏未在对话页时不抢焦点。
+        // 对话框或全屏覆盖层打开、窄屏未在对话页、或焦点位于工作区面板内时不抢焦点。
         if (document.querySelector('[role="dialog"], [data-fullscreen-overlay]')) return;
         if (props.narrow && useMesh.getState().narrowView !== "chat") return;
+        const inWorkspace = (node: EventTarget | null) =>
+          node instanceof Element && Boolean(node.closest("[data-workspace-panel]"));
+        if (inWorkspace(e.target) || inWorkspace(document.activeElement)) return;
         e.preventDefault();
         setSearchOpen(true);
       }

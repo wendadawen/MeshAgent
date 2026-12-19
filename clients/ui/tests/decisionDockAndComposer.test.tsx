@@ -2,7 +2,10 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DecisionCommandPreview, splitHeadTailCommand } from "../src/components/DecisionCommandPreview";
+import {
+  DecisionCommandPreview,
+  splitHeadTailCommand,
+} from "../src/components/DecisionCommandPreview";
 import { ApprovalCard } from "../src/components/DecisionCards";
 import { makeSession as baseMakeSession, PROVIDERS } from "../src/bridge/mockData";
 import { createEmptyHubState, useMesh } from "../src/state/store";
@@ -257,6 +260,26 @@ describe("停靠决策卡与子会话原地审批", () => {
       },
     });
 
+    vi.spyOn(connection, "invoke").mockImplementation(async (req) => {
+      if (req.type === "list_pending") {
+        return {
+          type: "pending",
+          approvals: [
+            {
+              id: "cap-1",
+              session_id: child.id,
+              tool_name: "bash",
+              summary: "cargo test",
+              detail: null,
+              created_at: 1501,
+            },
+          ],
+          questions: [],
+        };
+      }
+      return { type: "ok" };
+    });
+
     render(
       <>
         <Collaboration session={parent} />
@@ -264,7 +287,7 @@ describe("停靠决策卡与子会话原地审批", () => {
       </>,
     );
 
-    expect(screen.getByText(/子会话 · 修复单测/)).toBeTruthy();
+    expect(await screen.findByText(/子会话 · 修复单测/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "允许执行" }));
     await waitFor(() =>
       expect(connection.invoke).toHaveBeenCalledWith({
@@ -447,9 +470,13 @@ describe("输入舱心流、@提及、剪贴板与 Hub 草稿持久化", () => {
     useMesh.setState({ sessions: [session], activeId: session.id });
     render(<Composer session={session} />);
     const input = screen.getByRole("textbox") as HTMLTextAreaElement;
-    fireEvent.change(input, { target: { value: "查看 @Comp", selectionStart: 8, selectionEnd: 8 } });
+    fireEvent.change(input, {
+      target: { value: "查看 @Comp", selectionStart: 8, selectionEnd: 8 },
+    });
 
-    await waitFor(() => expect(screen.getByRole("listbox", { name: "提及工作区文件" })).toBeTruthy());
+    await waitFor(() =>
+      expect(screen.getByRole("listbox", { name: "提及工作区文件" })).toBeTruthy(),
+    );
     await waitFor(() => expect(screen.getByText("Composer.tsx")).toBeTruthy());
 
     // 先按 Esc 关闭菜单（不应触发中断）。
@@ -485,9 +512,7 @@ describe("输入舱心流、@提及、剪贴板与 Hub 草稿持久化", () => {
       },
     });
     expect(input.value).toBe("截图说明文字");
-    await waitFor(() =>
-      expect(useMesh.getState().drafts[session.id]?.images).toHaveLength(1),
-    );
+    await waitFor(() => expect(useMesh.getState().drafts[session.id]?.images).toHaveLength(1));
     expect(useMesh.getState().toasts.some((t) => t.text.includes("重复图片"))).toBe(true);
   });
 

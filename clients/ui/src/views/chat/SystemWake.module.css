@@ -151,7 +151,7 @@
   }
 }
 
-@media (max-width: 600px) {
+@media (max-width: 959px) {
   .tag {
     display: none;
   }

@@ -80,7 +80,7 @@ it.each(["/compact", "/clear", "/model", "/help", "/tmp/file.md"])(
 );
 
 it("从会话信息手动压缩上下文，运行中或归档后禁用", async () => {
-  const view = render(<SessionInfo session={session} />);
+  render(<SessionInfo session={session} />);
   const button = screen.getByRole("button", { name: "压缩上下文" });
   fireEvent.click(button);
   await waitFor(() =>
@@ -89,9 +89,9 @@ it("从会话信息手动压缩上下文，运行中或归档后禁用", async (
       session_id: session.id,
     }),
   );
-  view.rerender(<SessionInfo session={{ ...session, status: "running" }} />);
+  act(() => useMesh.setState({ sessions: [{ ...session, status: "running" }] }));
   expect(button.hasAttribute("disabled")).toBe(true);
-  view.rerender(<SessionInfo session={{ ...session, archived: true }} />);
+  act(() => useMesh.setState({ sessions: [{ ...session, archived: true }] }));
   expect(button.hasAttribute("disabled")).toBe(true);
 });
 
@@ -164,18 +164,21 @@ it("支持原生插话的 Agent 在忙时输入单钮提交走 steer，不支持
 
   vi.mocked(connection.invoke).mockClear();
   const runningNoSteer = { ...session, provider: "mock" as const, status: "running" as const };
-  useMesh.setState({
-    providers: [
-      ...PROVIDERS,
-      {
-        ...PROVIDERS[0]!,
-        kind: "mock",
-        label: "Mock",
-        native_steer: false,
-        native_compact: false,
-      },
-    ],
-  });
+  act(() =>
+    useMesh.setState({
+      sessions: [runningNoSteer],
+      providers: [
+        ...PROVIDERS,
+        {
+          ...PROVIDERS[0]!,
+          kind: "mock",
+          label: "Mock",
+          native_steer: false,
+          native_compact: false,
+        },
+      ],
+    }),
+  );
   view.rerender(
     <>
       <Composer session={runningNoSteer} />

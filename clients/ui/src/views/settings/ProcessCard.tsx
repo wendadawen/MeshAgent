@@ -202,6 +202,7 @@ export function ProcessCard(props: { online: boolean }) {
                         s.effort,
                         s.fast,
                         s.thinking,
+                        s.context_tier,
                       )}
                     </small>
                   </div>

@@ -325,8 +325,9 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
       model: "claude-opus-5-5",
     });
     const future = Date.now() + 2 * 3_600_000;
-    const mkBucket = (label: string, remaining_percent: number) => ({
+    const mkBucket = (label: string, remaining_percent: number, scope?: string) => ({
       label,
+      ...(scope ? { scope } : {}),
       source: "official" as const,
       remaining_percent,
       resets_at: future,
@@ -345,7 +346,10 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
           provider: "agy",
           logged_in: true,
           plan_label: "Antigravity",
-          buckets: [mkBucket("Gemini · 5 小时", 84), mkBucket("Claude / GPT · 5 小时", 0)],
+          buckets: [
+            mkBucket("Gemini · 5 小时", 84, "gemini"),
+            mkBucket("Claude / GPT · 5 小时", 0, "claude_gpt"),
+          ],
         },
       ],
     });

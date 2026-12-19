@@ -109,6 +109,16 @@
   display: inline-flex;
   flex: none;
   align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: var(--radius-full);
+  background: transparent;
+  transition: opacity 0.14s var(--ease-spring);
+}
+
+.triageChip {
+  display: inline-flex;
+  align-items: center;
   gap: var(--space-2);
   height: 26px;
   padding: 0 var(--space-3);
@@ -117,7 +127,6 @@
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  transition: opacity 0.14s var(--ease-spring);
 }
 
 .triageDot {
@@ -273,27 +282,37 @@
 
 @media (max-width: 959px) {
   .top {
-    padding-inline: var(--space-2);
+    padding-inline: var(--space-1);
     gap: 0;
   }
   .top > button,
   .ctx,
   .triagePill {
-    min-inline-size: var(--touch-target);
     min-block-size: var(--touch-target);
     justify-content: center;
   }
+  .top > button {
+    min-inline-size: 40px;
+  }
   .triagePill {
     min-inline-size: 36px;
-    padding-inline: var(--space-2);
+  }
+  .triageChip {
+    gap: var(--space-1);
+    height: 24px;
+    padding: 0 var(--space-2);
   }
   .ctx {
+    min-inline-size: 36px;
+    gap: var(--space-1);
     background: transparent;
-    padding-inline: var(--space-2);
-    font-size: var(--fs-sm);
+    padding-inline: var(--space-1);
+    font-size: var(--fs-xs);
   }
   .title {
-    font-size: var(--fs-lg);
+    margin-left: 0;
+    padding: 2px var(--space-1);
+    font-size: var(--fs-body);
   }
   .path,
   .ctxBar {

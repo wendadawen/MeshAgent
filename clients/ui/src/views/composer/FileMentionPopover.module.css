@@ -4,7 +4,7 @@
   bottom: calc(100% + var(--space-2));
   left: 0;
   z-index: var(--z-popover);
-  max-height: 260px;
+  max-height: min(260px, 38dvh);
   display: flex;
   flex-direction: column;
   overflow: hidden;

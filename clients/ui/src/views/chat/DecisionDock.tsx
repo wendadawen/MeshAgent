@@ -3,10 +3,12 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { ApprovalCard, QuestionCard } from "../../components/DecisionCards";
 import { Icon } from "../../components/Icon";
-import { answer, decide, ensureLoaded, selectSession } from "../../state/actions";
+import { answer, decide, selectSession } from "../../state/actions";
+import { reportError } from "../../state/errors";
+import { loadPending } from "../../state/hubActions";
 import { useQuestionDraft } from "../../state/questionDrafts";
 import { useMesh } from "../../state/store";
-import type { ApprovalPart, QuestionPart, Session, Timeline } from "../../state/types";
+import type { ApprovalPart, PendingItem, QuestionPart, Session, Timeline } from "../../state/types";
 import styles from "./DecisionDock.module.css";
 
 export interface DockedDecisionItem {
@@ -86,62 +88,170 @@ const DockedQuestionItem = memo(function DockedQuestionItem(props: {
   );
 });
 
+function lookupCachedPart(
+  sessionId: string,
+  requestId: string,
+): ApprovalPart | QuestionPart | null {
+  const tl = useMesh.getState().timelines[sessionId];
+  if (!tl) return null;
+  for (let i = tl.entries.length - 1; i >= 0; i -= 1) {
+    const entry = tl.entries[i];
+    if (!entry || entry.kind !== "turn") continue;
+    for (let j = entry.parts.length - 1; j >= 0; j -= 1) {
+      const part = entry.parts[j];
+      if (part && (part.kind === "approval" || part.kind === "question") && part.id === requestId) {
+        return part;
+      }
+    }
+  }
+  return null;
+}
+
+function pendingItemToDocked(item: PendingItem, sourceTitle: string): DockedDecisionItem {
+  const cached = lookupCachedPart(item.sessionId, item.id);
+  if (item.kind === "approval") {
+    return {
+      key: `${item.sessionId}:${item.id}`,
+      sessionId: item.sessionId,
+      requestId: item.id,
+      isChild: true,
+      sourceTitle,
+      ts: item.ts,
+      part: {
+        kind: "approval",
+        id: item.id,
+        ts: item.ts,
+        tool: cached?.kind === "approval" ? cached.tool : "操作",
+        command: item.command,
+        reason: item.reason,
+        decision: null,
+        by: "human",
+        resolvedAt: null,
+        cancelled: false,
+      },
+    };
+  }
+  const items =
+    cached?.kind === "question" && cached.items.length > 0
+      ? cached.items
+      : [
+          {
+            id: item.id,
+            prompt: item.prompt,
+            options: item.options,
+            multi_select: false,
+          },
+        ];
+  return {
+    key: `${item.sessionId}:${item.id}`,
+    sessionId: item.sessionId,
+    requestId: item.id,
+    isChild: true,
+    sourceTitle,
+    ts: item.ts,
+    part: {
+      kind: "question",
+      id: item.id,
+      ts: item.ts,
+      items,
+      deferred: false,
+      answer: null,
+      by: "human",
+      awaitingParent: false,
+      resolvedAt: null,
+      cancelled: false,
+    },
+  };
+}
+
 export const DecisionDock = memo(function DecisionDock({ session }: { session: Session }) {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
-  const timelines = useMesh((s) => s.timelines);
-  const sessions = useMesh((s) => s.sessions);
-  const collabs = useMesh((s) => s.collabs[session.id]);
-
-  // 汇总当前主会话的直属子会话元数据，用于在子会话卡在等待审批时按需补拉其待决请求。
-  const childTargets = useMemo(() => {
-    if (session.parent_id) return [];
-    const map = new Map<string, { id: string; title: string; waiting: boolean }>();
-    for (const c of collabs ?? []) {
-      map.set(c.child_id, {
-        id: c.child_id,
-        title: c.title || "子会话",
-        waiting: !c.archived && c.status === "waiting_approval",
-      });
-    }
-    for (const s of sessions) {
-      if (s.parent_id !== session.id) continue;
-      const existing = map.get(s.id);
-      map.set(s.id, {
-        id: s.id,
-        title: s.title || existing?.title || "子会话",
-        waiting: (!s.archived && s.status === "waiting_approval") || Boolean(existing?.waiting),
-      });
-    }
-    return [...map.values()];
-  }, [session.id, session.parent_id, collabs, sessions]);
-
-  // 对尚未加载时间线的 waiting_approval 子会话自动触发一次加载，确保审批/提问冒泡到主会话输入舱上方。
-  useEffect(() => {
-    if (!connected || childTargets.length === 0) return;
-    for (const child of childTargets) {
-      if (child.waiting && !timelines[child.id]?.loaded) {
-        void ensureLoaded(child.id);
+  const ownTimeline = useMesh((s) => s.timelines[session.id]);
+  const pendingVersion = useMesh((s) => s.pendingVersion);
+  // 仅序列化当前主会话直属子会话的 id/等待态/标题，避免无关会话流式更新触发重渲。
+  const childDigest = useMesh((s) => {
+    if (session.parent_id) return "";
+    const map = new Map<string, { title: string; waiting: boolean }>();
+    const list = s.collabs[session.id];
+    if (list) {
+      for (const c of list) {
+        map.set(c.child_id, {
+          title: c.title || "子会话",
+          waiting: !c.archived && c.status === "waiting_approval",
+        });
       }
     }
-  }, [connected, childTargets, timelines]);
+    for (const x of s.sessions) {
+      if (x.parent_id !== session.id) continue;
+      const existing = map.get(x.id);
+      map.set(x.id, {
+        title: x.title || existing?.title || "子会话",
+        waiting: (!x.archived && x.status === "waiting_approval") || Boolean(existing?.waiting),
+      });
+    }
+    if (map.size === 0) return "";
+    let out = "";
+    for (const [id, meta] of map) {
+      if (out) out += "\n";
+      out += `${id}\0${meta.waiting ? "1" : "0"}\0${meta.title}`;
+    }
+    return out;
+  });
+
+  const { childTitleMap, waitingChildIds } = useMemo(() => {
+    const titleMap = new Map<string, string>();
+    const waiting: string[] = [];
+    if (childDigest) {
+      for (const line of childDigest.split("\n")) {
+        const [id, waitFlag, ...titleParts] = line.split("\0");
+        if (!id) continue;
+        titleMap.set(id, titleParts.join("\0") || "子会话");
+        if (waitFlag === "1") waiting.push(id);
+      }
+    }
+    return { childTitleMap: titleMap, waitingChildIds: waiting.join(",") };
+  }, [childDigest]);
+  const hasWaitingChild = waitingChildIds.length > 0;
+  const [childPending, setChildPending] = useState<PendingItem[]>([]);
+  const refreshKey = `${hubId ?? ""}|${session.id}|${pendingVersion}|${waitingChildIds}`;
+
+  // 子会话待决冒泡以服务端 list_pending 为唯一真源，随 pendingVersion 与等待态变化增量刷新。
+  useEffect(() => {
+    if (session.parent_id || !hasWaitingChild) {
+      setChildPending([]);
+      return;
+    }
+    if (!connected) return;
+    let stale = false;
+    loadPending()
+      .then((list) => {
+        if (!stale) setChildPending(list.filter((it) => childTitleMap.has(it.sessionId)));
+      })
+      .catch(reportError);
+    return () => {
+      stale = true;
+    };
+  }, [refreshKey, session.parent_id, hasWaitingChild, connected, childTitleMap]);
 
   const items = useMemo<DockedDecisionItem[]>(() => {
     const own = extractPendingFromTimeline(
-      timelines[session.id],
+      ownTimeline,
       session.id,
       Boolean(session.parent_id),
       null,
       false,
     );
     const bubbled: DockedDecisionItem[] = [];
-    for (const child of childTargets) {
-      bubbled.push(
-        ...extractPendingFromTimeline(timelines[child.id], child.id, true, child.title, true),
-      );
+    if (!session.parent_id && hasWaitingChild) {
+      for (const item of childPending) {
+        const title = childTitleMap.get(item.sessionId);
+        if (!title) continue;
+        bubbled.push(pendingItemToDocked(item, title));
+      }
     }
     return [...own, ...bubbled].sort((a, b) => a.ts - b.ts);
-  }, [timelines, session.id, session.parent_id, childTargets]);
+  }, [ownTimeline, session.id, session.parent_id, hasWaitingChild, childPending, childTitleMap]);
 
   const [collapsed, setCollapsed] = useState(false);
   const [activeKey, setActiveKey] = useState<string | null>(null);

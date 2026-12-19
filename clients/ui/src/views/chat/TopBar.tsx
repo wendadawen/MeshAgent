@@ -107,12 +107,12 @@ export const TopBar = memo(
       : "";
     const ctxTitle = quotaNote ? `上下文 ${ctx} · ${quotaNote}` : `上下文 ${ctx}`;
 
-    const triageCls =
+    const triageChipCls =
       triage.topLevel === "waiting"
-        ? `${styles.triagePill} ${styles.triageWait}`
+        ? `${styles.triageChip} ${styles.triageWait}`
         : triage.topLevel === "error"
-          ? `${styles.triagePill} ${styles.triageErr}`
-          : `${styles.triagePill} ${styles.triageUnread}`;
+          ? `${styles.triageChip} ${styles.triageErr}`
+          : `${styles.triageChip} ${styles.triageUnread}`;
 
     return (
       <header className={styles.top}>
@@ -129,13 +129,15 @@ export const TopBar = memo(
         {triage.count > 0 && triage.next ? (
           <button
             type="button"
-            className={triageCls}
+            className={styles.triagePill}
             title={`跳到下一待处理：${titleOf(triage.next.session)}`}
             aria-label={`待处理 ${triage.count}，跳到下一待处理会话`}
             onClick={() => selectSession(triage.next!.session.id)}
           >
-            <span className={styles.triageDot} aria-hidden="true" />
-            <span>{props.narrow ? triage.count : `待处理 ${triage.count}`}</span>
+            <span className={triageChipCls}>
+              <span className={styles.triageDot} aria-hidden="true" />
+              <span>{props.narrow ? triage.count : `待处理 ${triage.count}`}</span>
+            </span>
           </button>
         ) : null}
 
@@ -266,6 +268,13 @@ export const TopBar = memo(
     prev.session.cwd === next.session.cwd &&
     prev.session.provider === next.session.provider &&
     prev.session.model === next.session.model &&
+    prev.session.status === next.session.status &&
+    prev.session.process_alive === next.session.process_alive &&
+    prev.session.effort === next.session.effort &&
+    prev.session.fast === next.session.fast &&
+    prev.session.thinking === next.session.thinking &&
+    prev.session.context_tier === next.session.context_tier &&
+    prev.session.auto_compact_threshold === next.session.auto_compact_threshold &&
     prev.session.context_used === next.session.context_used &&
     prev.session.context_limit === next.session.context_limit,
 );

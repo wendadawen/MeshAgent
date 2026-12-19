@@ -30,7 +30,12 @@ import {
 } from "../../state/ui";
 import { clamp, useDismiss, useDragSize } from "../hooks";
 import { Attachments, QueueBar } from "./ComposerParts";
-import { ComposerActions, useActionCooldown } from "./ComposerActions";
+import {
+  ComposerActions,
+  formatModeToggleHint,
+  sameComposerSession,
+  useActionCooldown,
+} from "./ComposerActions";
 import { addComposerImages, insertClipboardTextAndImages } from "./composerImages";
 import {
   applyAtMention,
@@ -52,23 +57,6 @@ type FirstMessage = {
   onPermission: (permission: PermissionMode) => void;
   onSend: (draft: Draft) => Promise<boolean>;
 };
-
-function sameComposerSession(a: Session | undefined, b: Session | undefined): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return (
-    a.id === b.id &&
-    a.provider === b.provider &&
-    a.model === b.model &&
-    a.effort === b.effort &&
-    a.fast === b.fast &&
-    a.thinking === b.thinking &&
-    a.context_tier === b.context_tier &&
-    a.permission === b.permission &&
-    a.status === b.status &&
-    a.archived === b.archived
-  );
-}
 
 export const Composer = memo(
   function Composer(
@@ -137,9 +125,10 @@ export const Composer = memo(
     const model = models.find((m) => m.id === session.model);
     const imagesOk = model?.supports_image ?? true;
     const hasInput = hasText || draftImages.length > 0;
-    const showMention = Boolean(!props.start && !archived && mention);
+    const canMention = Boolean(!props.start && !archived && props.session?.cwd);
+    const showMention = Boolean(canMention && mention);
     const mentionState = useFileMentionResults(sid, mention, showMention);
-    const toggleHint = sendKey === "mod" ? "⇧⌘Enter" : "⌘Enter";
+    const toggleHint = formatModeToggleHint(sendKey, capabilities().platform);
 
     const focusInput = useCallback(() => {
       const el = input.current;
@@ -201,13 +190,13 @@ export const Composer = memo(
 
     const syncMention = useCallback(
       (value: string, cursor: number | null) => {
-        if (props.start || archived || cursor === null) {
+        if (!canMention || cursor === null) {
           setMention(null);
           return;
         }
         setMention(detectAtMention(value, cursor));
       },
-      [props.start, archived],
+      [canMention],
     );
 
     const pickMention = useCallback(

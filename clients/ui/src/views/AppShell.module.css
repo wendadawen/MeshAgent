@@ -12,7 +12,7 @@
   --panel-open-w: max(280px, min(var(--panel-w), calc(100vw - 300px)));
 }
 
-/* 仅 macOS 桌面融顶栏模式下预留红绿灯避让高度与顶部拖拽区，三栏顶线对齐且不影响移动端安全区。 */
+/* macOS 融顶栏在宽窄屏均保留红绿灯避让高度与顶部拖拽区，三栏顶线对齐且不影响移动端安全区。 */
 .macDragBar {
   position: absolute;
   top: 0;
@@ -22,9 +22,9 @@
   height: var(--macos-titlebar-h);
 }
 
-.app[data-platform="macos"]:not([data-narrow]) .sideIn,
-.app[data-platform="macos"]:not([data-narrow]) .main,
-.app[data-platform="macos"]:not([data-narrow]) .panelIn {
+.app[data-platform="macos"] .sideIn,
+.app[data-platform="macos"] .main,
+.app[data-platform="macos"] .panelIn {
   padding-top: var(--macos-titlebar-h);
 }
 
@@ -171,37 +171,6 @@
 
 .app[data-panel-max] .panelDrag {
   display: none;
-}
-
-.panelMaxRestore {
-  position: absolute;
-  top: var(--space-2);
-  right: var(--space-3);
-  z-index: var(--z-drag);
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  height: 26px;
-  padding: 0 var(--space-3);
-  border-radius: var(--radius-full);
-  background: var(--color-surface);
-  box-shadow:
-    var(--shadow-1),
-    0 0 0 1px var(--color-line);
-  font-size: var(--fs-2xs);
-  font-weight: 500;
-  color: var(--color-text-2);
-}
-
-.app[data-platform="macos"]:not([data-narrow]) .panelMaxRestore {
-  top: calc(var(--macos-titlebar-h) + var(--space-2));
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .panelMaxRestore:hover {
-    background: var(--color-surface-hover);
-    color: var(--color-text);
-  }
 }
 
 .panelIn {

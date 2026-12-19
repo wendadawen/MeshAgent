@@ -100,15 +100,17 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
         </div>
 
         <div className={styles.actions}>
-          <button
-            type="button"
-            className={styles.newBtn}
-            disabled={!online}
-            onClick={() => openNewChat()}
-          >
-            <Icon name="compose" size={14} />
-            新建会话
-          </button>
+          {!props.narrow ? (
+            <button
+              type="button"
+              className={styles.newBtn}
+              disabled={!online}
+              onClick={() => openNewChat()}
+            >
+              <Icon name="compose" size={14} />
+              新建会话
+            </button>
+          ) : null}
           <label className={styles.search}>
             <Icon name="search" size={14} />
             <input

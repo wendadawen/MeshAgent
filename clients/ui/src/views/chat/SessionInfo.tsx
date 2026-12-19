@@ -63,7 +63,9 @@ function Row(props: { label: string; children: ReactNode; title?: string }) {
 }
 
 export function SessionInfo(props: { session: Session; onClose?: () => void }) {
-  const { session } = props;
+  // 直读 store 最新会话态，避免被上游 TopBar memo 冻结运行态、进程态或模型参数。
+  const liveSession = useSession(props.session.id);
+  const session = liveSession ?? props.session;
   const models = useModels(session.provider);
   const canCompact = useMesh(
     (s) => s.providers.find((p) => p.kind === session.provider)?.native_compact,

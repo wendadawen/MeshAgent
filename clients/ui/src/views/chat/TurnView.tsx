@@ -5,7 +5,6 @@ import { ApprovalCard, QuestionCard } from "../../components/DecisionCards";
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
 import { ToolCard, ToolGroup, toolSummary, type ToolGroupItem } from "../../components/ToolCard";
-import { answer, decide } from "../../state/actions";
 import { toolDuration } from "../../state/format";
 import { handleMarkdownLink } from "../../state/linkRouter";
 import { assistantReplyText } from "../../state/timelineHelpers";
@@ -276,8 +275,12 @@ const ToolGroupBlock = memo(function ToolGroupBlock(props: {
         : null,
     [parts],
   );
-  return <ToolGroup items={items} totalDuration={totalDuration} live={live} />;
+  return (
+    <ToolGroup items={items} totalDuration={totalDuration} live={live} onCopy={writeClipboard} />
+  );
 });
+
+/** 已结案决策卡不会渲染交互按钮，避免为不可达分支反复创建闭包或依赖写操作。 */
 
 const PartView = memo(function PartView(props: {
   sessionId: string;
@@ -303,6 +306,7 @@ const PartView = memo(function PartView(props: {
           output={part.output}
           ok={part.ok}
           duration={part.durationMs === null ? null : toolDuration(part.durationMs)}
+          onCopy={writeClipboard}
         />
       );
     case "approval":
@@ -325,7 +329,6 @@ const PartView = memo(function PartView(props: {
           by={part.by}
           isChild={isChild}
           cancelled={part.cancelled}
-          onDecide={(d) => decide(sessionId, part.id, d)}
         />
       );
     case "question":
@@ -348,7 +351,6 @@ const PartView = memo(function PartView(props: {
           isChild={isChild}
           awaitingParent={part.awaitingParent}
           cancelled={part.cancelled}
-          onAnswer={(text) => answer(sessionId, part.id, text)}
         />
       );
   }

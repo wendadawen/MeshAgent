@@ -448,8 +448,9 @@ describe("timeline contextHistory & cross-page stitching", () => {
       ...over,
     });
     const future = Date.now() + 2 * 3_600_000;
-    const mkBucket = (label: string, remaining_percent: number) => ({
+    const mkBucket = (label: string, remaining_percent: number, scope?: string) => ({
       label,
+      ...(scope ? { scope } : {}),
       remaining_percent,
       resets_at: future,
     });
@@ -476,7 +477,10 @@ describe("timeline contextHistory & cross-page stitching", () => {
           provider: "agy",
           logged_in: true,
           plan_label: "Antigravity",
-          buckets: [mkBucket("Gemini · 5 小时", 84), mkBucket("Claude / GPT · 5 小时", 0)],
+          buckets: [
+            mkBucket("Gemini · 5 小时", 84, "gemini"),
+            mkBucket("Claude / GPT · 5 小时", 0, "claude_gpt"),
+          ],
         },
       ],
     });

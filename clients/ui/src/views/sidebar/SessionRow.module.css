@@ -75,6 +75,18 @@
   font-weight: 600;
 }
 
+.rowOn.attWaiting {
+  box-shadow:
+    inset 2.5px 0 0 var(--color-warn),
+    inset 0 0 0 1px var(--color-warn-ring);
+}
+
+.rowOn.attError {
+  box-shadow:
+    inset 2.5px 0 0 var(--color-err),
+    inset 0 0 0 1px var(--color-err);
+}
+
 .titleBox {
   display: flex;
   flex: 1;
@@ -215,6 +227,12 @@
   }
   .rowOn:hover {
     background: var(--color-active);
+  }
+  .rowOn.attWaiting:hover {
+    background: var(--color-warn-soft);
+  }
+  .rowOn.attError:hover {
+    background: var(--color-err-soft);
   }
   .pinOn:hover {
     color: var(--color-accent);

@@ -3,7 +3,7 @@
 .fab {
   position: absolute;
   right: var(--space-4);
-  bottom: calc(var(--space-4) + env(safe-area-inset-bottom, 0px));
+  bottom: var(--space-4);
   z-index: var(--z-dock);
   display: inline-flex;
   align-items: center;

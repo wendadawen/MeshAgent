@@ -441,11 +441,11 @@ describe("顶栏待处理分诊、Mod+K 快切、Ctrl+Tab 乒乓与工作区最�
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "快速切换会话" })).toBeNull();
 
-    // Mod+Alt+E 最大化工作区，并显示悬浮还原按钮。
+    // Mod+Alt+E 切换桌面端工作区最大化 / 还原，且 AppShell 不再渲染遮挡顶栏的悬浮还原按钮（不含 Mod 文案）。
     fireEvent.keyDown(window, { key: "e", metaKey: true, altKey: true });
     expect(usePrefs.getState().panelMaximized).toBe(true);
-    const restoreBtn = view.getByTitle("还原工作区（Mod+Alt+E）");
-    fireEvent.click(restoreBtn);
+    expect(view.queryByTitle(/Mod\+Alt\+E/)).toBeNull();
+    fireEvent.keyDown(window, { key: "e", metaKey: true, altKey: true });
     expect(usePrefs.getState().panelMaximized).toBe(false);
 
     // Mod+Shift+J 一键跳到未读待处理会话。

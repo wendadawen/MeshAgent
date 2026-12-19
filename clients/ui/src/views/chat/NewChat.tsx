@@ -1,5 +1,6 @@
 // 新建会话 Hero 页：居中极简标题 + 内联项目路径胶囊 + 悬浮输入舱合一，目录选择器按需弹出。
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { registerEscapeHandler } from "../../components/overlays";
@@ -12,6 +13,7 @@ import type { NewChatDraft } from "../../state/drafts";
 import { setNarrowView, updateNewChat } from "../../state/ui";
 import { Composer } from "../composer/Composer";
 import { DirPicker } from "../dialogs/DirPicker";
+import { useModalBack } from "../hooks";
 import styles from "./NewChat.module.css";
 
 export function NewChat(props: {
@@ -32,6 +34,7 @@ export function NewChat(props: {
   const [initial] = useState(props.draft.dir);
   const [dir, setDir] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const backdropDownRef = useRef(false);
 
   const onDirChange = useCallback(
     (path: string | null) => {
@@ -40,6 +43,8 @@ export function NewChat(props: {
     },
     [key],
   );
+
+  useModalBack(() => setPickerOpen(false), pickerOpen);
 
   useEffect(() => {
     if (!pickerOpen) return;
@@ -140,44 +145,59 @@ export function NewChat(props: {
         </div>
       </div>
 
-      {/* 保持 DirPicker 挂载以便静默向 Hub 校验初始目录，视觉上仅在点击项目胶囊时以浮层弹出。 */}
-      {!noDir ? (
-        <div
-          className={pickerOpen ? styles.pickerOverlay : undefined}
-          hidden={!pickerOpen}
-          role={pickerOpen ? "dialog" : undefined}
-          aria-modal={pickerOpen ? "true" : undefined}
-          aria-label={pickerOpen ? "选择项目目录" : undefined}
-          onClick={
-            pickerOpen
-              ? (e) => {
-                  if (e.target === e.currentTarget) setPickerOpen(false);
-                }
-              : undefined
-          }
-        >
-          <div className={styles.pickerSheet}>
-            <div className={styles.pickerHead}>
-              <span className={styles.pickerTitle}>选择项目目录</span>
-              <IconButton title="关闭" onClick={() => setPickerOpen(false)}>
-                <Icon name="x" size={14} />
-              </IconButton>
-            </div>
-            <div className={styles.pickerBody}>
-              <DirPicker initial={initial} selected={dir} onChange={onDirChange} />
-            </div>
-            <div className={styles.pickerFoot}>
-              <button
-                type="button"
-                className={styles.pickerDone}
-                onClick={() => setPickerOpen(false)}
-              >
-                {dir ? "使用此目录" : "完成"}
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+      {/* 通过 body Portal 脱离 .main 裁剪层，同时保持 DirPicker 挂载以便静默向 Hub 校验初始目录。 */}
+      {!noDir
+        ? createPortal(
+            <div
+              className={pickerOpen ? styles.pickerOverlay : undefined}
+              hidden={!pickerOpen}
+              role={pickerOpen ? "dialog" : undefined}
+              aria-modal={pickerOpen ? "true" : undefined}
+              aria-label={pickerOpen ? "选择项目目录" : undefined}
+              onPointerDown={
+                pickerOpen
+                  ? (e) => {
+                      backdropDownRef.current = e.target === e.currentTarget;
+                    }
+                  : undefined
+              }
+              onPointerCancel={() => {
+                backdropDownRef.current = false;
+              }}
+              onClick={
+                pickerOpen
+                  ? (e) => {
+                      const fromBackdrop = backdropDownRef.current;
+                      backdropDownRef.current = false;
+                      if (fromBackdrop && e.target === e.currentTarget) setPickerOpen(false);
+                    }
+                  : undefined
+              }
+            >
+              <div className={styles.pickerSheet}>
+                <div className={styles.pickerHead}>
+                  <span className={styles.pickerTitle}>选择项目目录</span>
+                  <IconButton title="关闭" onClick={() => setPickerOpen(false)}>
+                    <Icon name="x" size={14} />
+                  </IconButton>
+                </div>
+                <div className={styles.pickerBody}>
+                  <DirPicker initial={initial} selected={dir} onChange={onDirChange} />
+                </div>
+                <div className={styles.pickerFoot}>
+                  <button
+                    type="button"
+                    className={styles.pickerDone}
+                    onClick={() => setPickerOpen(false)}
+                  >
+                    {dir ? "使用此目录" : "完成"}
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
     </section>
   );
 }

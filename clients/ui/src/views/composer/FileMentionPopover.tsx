@@ -162,10 +162,8 @@ export const FileMentionPopover = memo(function FileMentionPopover(props: {
                 aria-selected={selected}
                 className={selected ? `${styles.row} ${styles.rowActive}` : styles.row}
                 onMouseEnter={() => onHoverIndex(idx)}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  onSelect(match.path);
-                }}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => onSelect(match.path)}
               >
                 <span className={styles.name}>{name}</span>
                 {dir ? <span className={styles.dir}>{dir}</span> : null}
