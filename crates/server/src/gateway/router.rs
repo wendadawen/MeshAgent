@@ -411,6 +411,9 @@ async fn dispatch_inner(
         Command::PinSession { session_id, pinned } => Ok(Reply::Session(Box::new(
             state.sessions.pin_session(&session_id, pinned).await?,
         ))),
+        Command::ReorderPinnedSessions { session_ids } => Ok(Reply::Sessions {
+            sessions: state.sessions.reorder_pinned_sessions(&session_ids).await?,
+        }),
         Command::MarkSessionRead { session_id } => Ok(Reply::Session(Box::new(
             state.sessions.mark_session_read(&session_id).await?,
         ))),

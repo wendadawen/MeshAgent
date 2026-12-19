@@ -12,7 +12,14 @@ import {
 import { Icon } from "../../components/Icon";
 import { useMountedRef } from "../../components/asyncHooks";
 import { Button, IconButton, StatusDot, type DotTone } from "../../components/controls";
-import { archive, ensureLoaded, openNewChat, pin, selectSession } from "../../state/actions";
+import {
+  archive,
+  ensureLoaded,
+  openNewChat,
+  pin,
+  reorderPinned,
+  selectSession,
+} from "../../state/actions";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../state/concurrency";
 import { baseName, titleOf, VENDOR_NAME } from "../../state/format";
@@ -23,29 +30,13 @@ import { attentionOf } from "../../state/triage";
 import type { Session } from "../../state/types";
 import { useConfirmAction } from "../hooks";
 import { ArchiveConfirmDialog, buildArchivePlan, type ArchivePlan } from "./archiveConfirm";
-import { MOBILE_ROW_HEIGHT, SessionRow } from "./SessionRow";
+import { PinnedList } from "./PinnedList";
+import { SessionRow } from "./SessionRow";
 import { createSidebarShiftGuard } from "./shiftGuard";
 import { SidebarVirtualList } from "./SidebarVirtualList";
 import styles from "./Sidebar.module.css";
 
 const PREVIEW = 3;
-
-export type SessionViewFilter = "project" | "active" | "recent";
-
-/** 顶层活跃会话：自身在跑或待审批、有未读，或底下还有未归档的忙子项。 */
-export function isActiveTopSession(
-  session: Session,
-  busyChildParents: ReadonlySet<string>,
-): boolean {
-  return (
-    !session.parent_id &&
-    !session.archived &&
-    (session.status === "running" ||
-      session.status === "waiting_approval" ||
-      session.unread ||
-      busyChildParents.has(session.id))
-  );
-}
 
 interface Group {
   key: string;
@@ -110,13 +101,11 @@ export function searchMainSessions(
 
 export function SessionList(props: {
   query: string;
-  filter?: SessionViewFilter;
   narrow: boolean;
   scrollRef?: RefObject<HTMLDivElement | null>;
 }) {
   const fallbackScrollRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = props.scrollRef ?? fallbackScrollRef;
-  const filter = props.filter ?? "project";
   const hubId = useMesh((s) => s.hubId);
   const online = useMesh(isInteractive);
   const sessions = useMesh((s) => s.sessions);
@@ -151,7 +140,7 @@ export function SessionList(props: {
 
   useEffect(() => {
     markUserLayoutChange();
-  }, [filter, props.query, markUserLayoutChange]);
+  }, [props.query, markUserLayoutChange]);
 
   const {
     top,
@@ -245,6 +234,15 @@ export function SessionList(props: {
     [markUserLayoutChange],
   );
 
+  const handleReorderPinned = useCallback(
+    (sessionIds: string[]) => {
+      if (useMesh.getState().connection.state !== "connected") return;
+      markUserLayoutChange();
+      void reorderPinned(sessionIds);
+    },
+    [markUserLayoutChange],
+  );
+
   const handleArchive = useCallback(
     (sessionId: string) => {
       const state = useMesh.getState();
@@ -305,20 +303,6 @@ export function SessionList(props: {
     (s: Session) => s.status === "waiting_approval" || waitingCollabParents.has(s.id),
     [waitingCollabParents],
   );
-  const activeSessions = useMemo(() => {
-    if (q || filter !== "active") return [];
-    return top
-      .filter((s) => isActiveTopSession(s, busyCollabParents))
-      .sort((a, b) => {
-        const rank = (s: Session) =>
-          needsHuman(s) ? 0 : s.status === "running" || busyCollabParents.has(s.id) ? 1 : 2;
-        return rank(a) - rank(b) || b.updated_at - a.updated_at;
-      });
-  }, [q, filter, top, busyCollabParents, needsHuman]);
-  const recentRest = useMemo(() => {
-    if (q || filter !== "recent") return [];
-    return top.filter((s) => s.pinned_at === null).sort((a, b) => b.updated_at - a.updated_at);
-  }, [q, filter, top]);
 
   if (q) {
     return (
@@ -348,46 +332,17 @@ export function SessionList(props: {
     );
   }
 
-  if (filter === "active") {
-    return (
-      <>
-        <div className={styles.sec}>活跃会话</div>
-        {activeSessions.length ? (
-          <SidebarVirtualList
-            items={activeSessions}
-            rowHeight={props.narrow ? MOBILE_ROW_HEIGHT : 34}
-            scrollRef={scrollRef}
-            renderItem={(s) => row(s)}
-          />
-        ) : (
-          <div className={styles.empty}>当前没有进行中或未读会话</div>
-        )}
-        {modal}
-      </>
-    );
-  }
-
-  if (filter === "recent") {
-    return (
-      <>
-        {pins.length ? <div className={styles.sec}>置顶</div> : null}
-        {pins.map((s) => row(s))}
-        {recentRest.length ? <div className={styles.sec}>最近活跃</div> : null}
-        <SidebarVirtualList
-          items={recentRest}
-          rowHeight={props.narrow ? MOBILE_ROW_HEIGHT : 34}
-          scrollRef={scrollRef}
-          renderItem={(s) => row(s)}
-        />
-        {modal}
-      </>
-    );
-  }
-
   return (
     <>
       {pins.length ? <div className={styles.sec}>置顶</div> : null}
-      {pins.map((s) => row(s))}
+      {pins.length ? (
+        <PinnedList
+          items={pins}
+          enabled={online && !checkingArchive}
+          renderItem={(s) => row(s)}
+          onReorder={handleReorderPinned}
+        />
+      ) : null}
       {groups.some((g) => g.dir !== null) ? <div className={styles.sec}>项目</div> : null}
       {groups.map((g) => {
         const isClosed = Boolean(closed[g.key]);

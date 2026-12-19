@@ -542,6 +542,49 @@ export function archive(sessionId: string, archived: boolean) {
 export const pin = (sessionId: string, pinned: boolean) =>
   run(() => mutate({ type: "pin_session", session_id: sessionId, pinned }));
 
+/** 拖拽重排置顶会话：先乐观落盘本地顺序避免闪回，失败时按原时间戳无损回滚。 */
+export function reorderPinned(sessionIds: string[]) {
+  if (sessionIds.length < 2) return Promise.resolve();
+  const prevPinnedAt = new Map<string, number | null>();
+  const maxExisting = useMesh
+    .getState()
+    .sessions.reduce((m, s) => Math.max(m, s.pinned_at ?? 0), 0);
+  const top = Math.max(Date.now(), maxExisting, sessionIds.length);
+  const nextById = new Map(sessionIds.map((id, idx) => [id, top - idx]));
+
+  useMesh.setState((s) => ({
+    sessions: s.sessions.map((item) => {
+      const next = nextById.get(item.id);
+      if (next === undefined || item.pinned_at === null) return item;
+      prevPinnedAt.set(item.id, item.pinned_at);
+      return { ...item, pinned_at: next };
+    }),
+  }));
+
+  return runEpoch(
+    async (epoch) => {
+      const reply = await invoke({ type: "reorder_pinned_sessions", session_ids: sessionIds });
+      if (!isHubEpoch(epoch) || reply.type !== "sessions") return;
+      useMesh.setState((s) => ({
+        sessions: reply.sessions.reduce(upsertFreshSession, s.sessions),
+      }));
+    },
+    undefined,
+    (err, epoch) => {
+      if (isHubEpoch(epoch) && prevPinnedAt.size > 0) {
+        useMesh.setState((s) => ({
+          sessions: s.sessions.map((item) =>
+            prevPinnedAt.has(item.id)
+              ? { ...item, pinned_at: prevPinnedAt.get(item.id) ?? null }
+              : item,
+          ),
+        }));
+      }
+      reportError(err);
+    },
+  );
+}
+
 export const compact = (sessionId: string) =>
   run(async () => {
     if (isBusy(sessionId)) throw fail("session_busy");

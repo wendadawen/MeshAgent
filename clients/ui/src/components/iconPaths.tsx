@@ -119,6 +119,16 @@ export const ICONS = {
       <path d="M8.2 15.8L3.8 20.2" />
     </>
   ),
+  grip: (
+    <>
+      <circle cx="9" cy="6.5" r="0.9" />
+      <circle cx="15" cy="6.5" r="0.9" />
+      <circle cx="9" cy="12" r="0.9" />
+      <circle cx="15" cy="12" r="0.9" />
+      <circle cx="9" cy="17.5" r="0.9" />
+      <circle cx="15" cy="17.5" r="0.9" />
+    </>
+  ),
   alert: (
     <>
       <path d="M12 9.5v4M12 16.8v.2" />

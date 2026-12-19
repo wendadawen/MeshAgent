@@ -2,16 +2,14 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
-import { IconButton, Segmented, StatusDot } from "../../components/controls";
+import { IconButton, StatusDot } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { archive, openNewChat, selectSession } from "../../state/actions";
 import { capabilities } from "../../state/connection";
-import { usePrefs } from "../../state/prefs";
 import { isInteractive } from "../../state/reconnectGrace";
-import { sessionGroups } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { openDialog, openSettings } from "../../state/ui";
-import { isActiveTopSession, SessionList, type SessionViewFilter } from "./SessionList";
+import { SessionList } from "./SessionList";
 import { MOBILE_ROW_HEIGHT, SessionRow, SidebarActiveCtx } from "./SessionRow";
 import { HubMenu, InboxMenu } from "./SidebarMenus";
 import { SidebarVirtualList } from "./SidebarVirtualList";
@@ -20,10 +18,6 @@ import styles from "./Sidebar.module.css";
 export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: () => void }) {
   const sideActive = props.active ?? true;
   const [query, setQuery] = useState("");
-  const viewFilter = usePrefs((s) => s.sidebarFilter);
-  const setViewFilter = useCallback((next: SessionViewFilter) => {
-    usePrefs.getState().set({ sidebarFilter: next });
-  }, []);
   const [archOpen, setArchOpen] = useState(false);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const archScrollRef = useRef<HTMLDivElement | null>(null);
@@ -42,8 +36,7 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
   const handleRestore = useCallback((sessionId: string) => {
     void archive(sessionId, false);
   }, []);
-  const { aliveCount, archived, kidsByParent, topCount, activeCount } = useMemo(() => {
-    const { top, busyParents } = sessionGroups(sessions);
+  const { aliveCount, archived, kidsByParent } = useMemo(() => {
     const kids = new Map<string, number>();
     const arch: typeof sessions = [];
     let alive = 0;
@@ -54,16 +47,10 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
         else arch.push(s);
       }
     }
-    let active = 0;
-    for (const s of top) {
-      if (isActiveTopSession(s, busyParents)) active += 1;
-    }
     return {
       aliveCount: alive,
       archived: arch,
       kidsByParent: kids,
-      topCount: top.length,
-      activeCount: active,
     };
   }, [sessions]);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
@@ -145,28 +132,9 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
           <InboxMenu />
         </div>
 
-        {!query.trim() && topCount > 0 ? (
-          <div className={styles.filterWrap}>
-            <Segmented
-              value={viewFilter}
-              onChange={setViewFilter}
-              options={[
-                ["project", "项目"],
-                ["active", activeCount > 0 ? `活跃 ${activeCount}` : "活跃"],
-                ["recent", "最近"],
-              ]}
-            />
-          </div>
-        ) : null}
-
         <div className={styles.listWrap}>
           <div ref={listScrollRef} className={styles.list}>
-            <SessionList
-              query={query}
-              filter={viewFilter}
-              narrow={props.narrow}
-              scrollRef={listScrollRef}
-            />
+            <SessionList query={query} narrow={props.narrow} scrollRef={listScrollRef} />
           </div>
         </div>
 

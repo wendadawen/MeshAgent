@@ -352,6 +352,47 @@ async fn pin_session_syncs_without_bumping_updated_at_and_clears_on_archive() ->
     )
     .await?;
 
+    // 重排多个置顶会话：持久化新顺序、忽略无效/未置顶项、保留并发新增置顶且不改 updated_at
+    let s1 = manager
+        .create_session(mock_params(
+            h.cwd(),
+            Some("置顶一".into()),
+            Some(PermissionMode::Auto),
+        ))
+        .await?;
+    let s2 = manager
+        .create_session(mock_params(
+            h.cwd(),
+            Some("置顶二".into()),
+            Some(PermissionMode::Auto),
+        ))
+        .await?;
+    let s3 = manager
+        .create_session(mock_params(
+            h.cwd(),
+            Some("置顶三".into()),
+            Some(PermissionMode::Auto),
+        ))
+        .await?;
+    let s1_upd = s1.updated_at;
+    manager.pin_session(&s1.id, true).await?;
+    manager.pin_session(&s2.id, true).await?;
+    manager.pin_session(&s3.id, true).await?;
+    let reordered = manager
+        .reorder_pinned_sessions(&[
+            s2.id.clone(),
+            "not-found".into(),
+            session.id.clone(),
+            s1.id.clone(),
+            s2.id.clone(),
+        ])
+        .await?;
+    let ids: Vec<&str> = reordered.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, vec![s2.id.as_str(), s1.id.as_str(), s3.id.as_str()]);
+    assert!(reordered[0].pinned_at > reordered[1].pinned_at);
+    assert!(reordered[1].pinned_at > reordered[2].pinned_at);
+    assert_eq!(reordered[1].updated_at, s1_upd);
+
     manager.shutdown_all().await;
     Ok(())
 }

@@ -1,0 +1,130 @@
+// 侧栏精简（去除筛选栏）与置顶会话拖拽/键盘重排测试：覆盖乐观重排、RPC 落盘、防误触打开与失败回滚。
+
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as connection from "../src/state/connection";
+import { useMesh } from "../src/state/store";
+import type { Session } from "../src/state/types";
+import { moveItem, resolveDropIndex } from "../src/views/sidebar/PinnedList";
+import { Sidebar } from "../src/views/sidebar/Sidebar";
+import { testConnectedState } from "./fixtures/bridge";
+import { resetMeshState, testSession } from "./fixtures/domain";
+
+const makePinned = (id: string, title: string, pinned_at: number): Session =>
+  testSession({
+    id,
+    title,
+    model: "gpt-5.4",
+    cwd: "/tmp/proj-a",
+    permission: "auto",
+    pinned_at,
+    created_at: 1_000,
+    updated_at: 2_000,
+  });
+
+describe("侧栏精简与置顶会话拖拽重排", () => {
+  beforeEach(() => {
+    resetMeshState({
+      hubId: "hub-1",
+      hubName: "本机 Hub",
+      connection: testConnectedState("hub-1", "本机 Hub"),
+      sessions: [
+        makePinned("p1", "置顶一", 3_000),
+        makePinned("p2", "置顶二", 2_000),
+        makePinned("p3", "置顶三", 1_000),
+        testSession({ id: "n1", title: "普通会话", cwd: "/tmp/proj-a", updated_at: 2_500 }),
+      ],
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("纯算法正确计算拖拽落点与数组重排", () => {
+    expect(resolveDropIndex(0, 45, [20, 60, 100])).toBe(1);
+    expect(resolveDropIndex(0, 90, [20, 60, 100])).toBe(2);
+    expect(resolveDropIndex(2, -45, [20, 60, 100])).toBe(1);
+    expect(resolveDropIndex(2, -90, [20, 60, 100])).toBe(0);
+    expect(moveItem(["a", "b", "c"], 0, 2)).toEqual(["b", "c", "a"]);
+    expect(moveItem(["a", "b", "c"], 2, 0)).toEqual(["c", "a", "b"]);
+  });
+
+  it("移除「项目 / 活跃 / 最近」筛选栏，并通过抓手拖拽与上下键重排置顶顺序", async () => {
+    const invokeSpy = vi
+      .spyOn(connection, "invoke")
+      .mockResolvedValue({ type: "sessions", sessions: [] });
+
+    const view = render(<Sidebar narrow onCollapse={() => {}} />);
+
+    // 不再渲染三段筛选条
+    expect(screen.queryByRole("radio", { name: "项目" })).toBeNull();
+    expect(screen.queryByRole("radio", { name: /活跃/ })).toBeNull();
+    expect(screen.queryByRole("radio", { name: "最近" })).toBeNull();
+
+    const pinOrder = () =>
+      [...view.container.querySelectorAll("[data-pin-id]")].map((el) =>
+        el.getAttribute("data-pin-id"),
+      );
+    expect(pinOrder()).toEqual(["p1", "p2", "p3"]);
+
+    // 1. 抓手键盘下移：把 p1 移到第二位
+    const handle1 = view.container.querySelector('[data-pin-handle="p1"]') as HTMLElement;
+    expect(handle1).not.toBeNull();
+    fireEvent.keyDown(handle1, { key: "ArrowDown" });
+    expect(pinOrder()).toEqual(["p2", "p1", "p3"]);
+    await waitFor(() =>
+      expect(invokeSpy).toHaveBeenCalledWith({
+        type: "reorder_pinned_sessions",
+        session_ids: ["p2", "p1", "p3"],
+      }),
+    );
+
+    // 2. 指针拖拽抓手：把第三位 p3 拖回首位
+    const pinEls = [...view.container.querySelectorAll("[data-pin-id]")] as HTMLElement[];
+    pinEls.forEach((el, idx) => {
+      vi.spyOn(el, "getBoundingClientRect").mockReturnValue({
+        x: 0,
+        y: idx * 42,
+        top: idx * 42,
+        bottom: (idx + 1) * 42,
+        left: 0,
+        right: 300,
+        width: 300,
+        height: 42,
+        toJSON: () => ({}),
+      });
+    });
+
+    const handle3 = view.container.querySelector('[data-pin-handle="p3"]') as HTMLElement;
+    fireEvent.pointerDown(handle3, { pointerId: 1, button: 0, clientX: 10, clientY: 105 });
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 10, clientY: 15 });
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 10, clientY: 15 });
+
+    expect(pinOrder()).toEqual(["p3", "p2", "p1"]);
+    await waitFor(() =>
+      expect(invokeSpy).toHaveBeenLastCalledWith({
+        type: "reorder_pinned_sessions",
+        session_ids: ["p3", "p2", "p1"],
+      }),
+    );
+  });
+
+  it("重排 RPC 失败时自动回滚至原置顶顺序", async () => {
+    vi.spyOn(connection, "invoke").mockRejectedValueOnce(new Error("网络异常"));
+    const view = render(<Sidebar narrow={false} onCollapse={() => {}} />);
+
+    const handle1 = view.container.querySelector('[data-pin-handle="p1"]') as HTMLElement;
+    fireEvent.keyDown(handle1, { key: "ArrowDown" });
+
+    // 先乐观变更为 [p2, p1, p3]，失败后自动回滚为 [p1, p2, p3]
+    await waitFor(() => {
+      const order = [...view.container.querySelectorAll("[data-pin-id]")].map((el) =>
+        el.getAttribute("data-pin-id"),
+      );
+      expect(order).toEqual(["p1", "p2", "p3"]);
+    });
+    expect(useMesh.getState().sessions.find((s) => s.id === "p1")?.pinned_at).toBe(3_000);
+  });
+});

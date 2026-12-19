@@ -56,7 +56,6 @@ describe("侧栏视觉退让、PREVIEW=3、shiftGuard 与悬停预加载", () =>
       sideCollapsed: false,
       panelExpanded: false,
       panelMaximized: false,
-      sidebarFilter: "project",
     });
     resetMeshState({
       hubId: "hub-1",
@@ -229,7 +228,6 @@ describe("顶栏待处理分诊、Mod+K 快切、Ctrl+Tab 乒乓与工作区最�
       sideCollapsed: false,
       panelExpanded: false,
       panelMaximized: false,
-      sidebarFilter: "project",
     });
     vi.spyOn(connection, "capabilities").mockReturnValue(DEFAULT_TEST_CAPS);
     resetMeshState({

@@ -323,6 +323,40 @@ export function createMockBridge(
         }
         return { type: "ok" };
       }
+      case "reorder_pinned_sessions": {
+        const current = [...sessions.values()]
+          .filter((s) => !s.archived && !s.parent_id && s.pinned_at !== null)
+          .sort((a, b) => (b.pinned_at ?? 0) - (a.pinned_at ?? 0));
+        const pinnedIds = new Set(current.map((s) => s.id));
+        const ordered: string[] = [];
+        const seen = new Set<string>();
+        for (const id of command.session_ids) {
+          if (pinnedIds.has(id) && !seen.has(id)) {
+            seen.add(id);
+            ordered.push(id);
+          }
+        }
+        for (const s of current) {
+          if (!seen.has(s.id)) {
+            seen.add(s.id);
+            ordered.push(s.id);
+          }
+        }
+        const maxExisting = current.reduce((m, s) => Math.max(m, s.pinned_at ?? 0), 0);
+        const top = Math.max(Date.now(), maxExisting, ordered.length);
+        const updated = [];
+        for (let i = 0; i < ordered.length; i += 1) {
+          const s = find(ordered[i]!);
+          if (!s) continue;
+          const target = top - i;
+          if (s.pinned_at !== target) {
+            s.pinned_at = target;
+            push(s.id, { type: "session_updated", session: { ...s } });
+          }
+          updated.push({ ...s });
+        }
+        return { type: "sessions", sessions: updated };
+      }
       case "mark_session_read": {
         const s = need(command.session_id);
         if (s.unread) {

@@ -1,0 +1,87 @@
+/* 置顶会话拖拽重排列表：桌面端悬停在左槽显示抓手，移动端左侧常驻低噪抓手并支持整行长按拖动。 */
+
+.list {
+  position: relative;
+}
+
+.item {
+  position: relative;
+  transition: transform 0.16s var(--ease-spring);
+}
+
+.item[data-shift="up"] {
+  transform: translateY(calc(var(--pin-step, 34px) * -1));
+}
+
+.item[data-shift="down"] {
+  transform: translateY(var(--pin-step, 34px));
+}
+
+.dragging {
+  z-index: var(--z-drag);
+  transition: none;
+  transform: translateY(var(--drag-y, 0px)) scale(1.012);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  box-shadow:
+    var(--shadow-pop),
+    0 0 0 1px var(--color-accent-ring);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  border-radius: var(--radius-sm);
+  color: var(--color-text-4);
+  opacity: 0;
+  cursor: grab;
+  touch-action: none;
+  transition:
+    opacity 0.14s var(--ease),
+    color 0.14s var(--ease);
+}
+
+.handle:active,
+.dragging .handle {
+  opacity: 1;
+  color: var(--color-accent);
+  cursor: grabbing;
+}
+
+.handle:focus-visible {
+  opacity: 1;
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--color-accent-ring);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .item:hover .handle {
+    opacity: 0.72;
+  }
+
+  .handle:hover {
+    opacity: 1;
+    color: var(--color-text-2);
+  }
+}
+
+@media (max-width: 959px), (hover: none), (pointer: coarse) {
+  .itemDraggable > :last-child {
+    padding-left: 26px;
+  }
+
+  .handle {
+    left: 2px;
+    width: 22px;
+    opacity: 0.42;
+  }
+}
