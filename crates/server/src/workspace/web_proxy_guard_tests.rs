@@ -307,3 +307,182 @@ async fn client_guard_rejects_negative_ids_null_create_id_and_scopes_other_sessi
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn get_target_info_allows_browser_self_query_and_enforces_target_ownership() {
+    let (dir, mgr) = make_mgr("target-info");
+    mgr.record_ai_tab_owner("t-a", "sess-a");
+    mgr.record_ai_tab_owner("t-b", "sess-b");
+    let mut guard = ProxyGuardState::new();
+
+    // 他会话开启人机锁时，无 targetId / 空 / null 的 Target.getTargetInfo 均在浏览器级 WS 放行。
+    mgr.set_control("sess-b", WebControlHolder::Human);
+    for req in [
+        json!({"id": 1, "method": "Target.getTargetInfo"}),
+        json!({"id": 2, "method": "Target.getTargetInfo", "params": {}}),
+        json!({"id": 3, "method": "Target.getTargetInfo", "params": {"targetId": Value::Null}}),
+        json!({"id": 4, "method": "Target.getTargetInfo", "params": {"targetId": ""}}),
+    ] {
+        let mut msg = req.clone();
+        let res = inspect_client_cdp_command(
+            &mgr,
+            "sess-a",
+            "Target.getTargetInfo",
+            &mut msg,
+            "",
+            &mut guard,
+        )
+        .await;
+        assert!(
+            res.is_none(),
+            "浏览器自身 Target.getTargetInfo 应放行: {req} -> {res:?}"
+        );
+    }
+
+    // 携带本会话 targetId 放行；携带他会话 targetId 必须严格按 cross_session_denied 拒绝。
+    let mut own_tid =
+        json!({"id": 5, "method": "Target.getTargetInfo", "params": {"targetId": "t-a"}});
+    assert!(
+        inspect_client_cdp_command(
+            &mgr,
+            "sess-a",
+            "Target.getTargetInfo",
+            &mut own_tid,
+            "",
+            &mut guard,
+        )
+        .await
+        .is_none()
+    );
+
+    let mut other_tid =
+        json!({"id": 6, "method": "Target.getTargetInfo", "params": {"targetId": "t-b"}});
+    let err = inspect_client_cdp_command(
+        &mgr,
+        "sess-a",
+        "Target.getTargetInfo",
+        &mut other_tid,
+        "",
+        &mut guard,
+    )
+    .await
+    .expect("other session targetId must be denied");
+    assert_eq!(err["error"]["data"]["reason"], "cross_session_denied");
+
+    // 非字符串 targetId 拒绝，避免绕过归属解析落入 BrowserGlobal。
+    let mut bad_tid =
+        json!({"id": 7, "method": "Target.getTargetInfo", "params": {"targetId": 123}});
+    let bad_err = inspect_client_cdp_command(
+        &mgr,
+        "sess-a",
+        "Target.getTargetInfo",
+        &mut bad_tid,
+        "",
+        &mut guard,
+    )
+    .await
+    .expect("non-string targetId must be denied");
+    assert_eq!(
+        bad_err["error"]["data"]["reason"],
+        "unauthorized_cdp_session"
+    );
+
+    // 页面级 WS 仍禁止调用 Target.getTargetInfo。
+    let mut on_page = json!({"id": 8, "method": "Target.getTargetInfo"});
+    let page_err = inspect_client_cdp_command(
+        &mgr,
+        "sess-a",
+        "Target.getTargetInfo",
+        &mut on_page,
+        "t-a",
+        &mut guard,
+    )
+    .await
+    .expect("page ws must deny Target.getTargetInfo");
+    assert_eq!(page_err["error"]["data"]["reason"], "browser_method_denied");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn create_target_replays_own_pre_reply_attached_event_and_drops_other_session() {
+    let (dir, mgr) = make_mgr("defer-create");
+    let mut guard = ProxyGuardState::new();
+
+    let mut create_req =
+        json!({"id": 9, "method": "Target.createTarget", "params": {"url": "about:blank"}});
+    assert!(
+        inspect_client_cdp_command(
+            &mgr,
+            "sess-a",
+            "Target.createTarget",
+            &mut create_req,
+            "",
+            &mut guard,
+        )
+        .await
+        .is_none()
+    );
+
+    // Chrome 在 Target.createTarget 响应前推送本会话新建页与并发他会话页的 attachedToTarget。
+    let own_attach = json!({
+        "method": "Target.attachedToTarget",
+        "params": {
+            "sessionId": "sid-new",
+            "targetInfo": {"targetId": "t-new", "type": "page"},
+            "waitingForDebugger": false
+        }
+    });
+    let other_attach = json!({
+        "method": "Target.attachedToTarget",
+        "params": {
+            "sessionId": "sid-other",
+            "targetInfo": {"targetId": "t-other", "type": "page"},
+            "waitingForDebugger": true
+        }
+    });
+    assert!(matches!(
+        filter_upstream_cdp_message(&mgr, "sess-a", own_attach, &mut guard),
+        UpstreamAction::Drop
+    ));
+    assert!(matches!(
+        filter_upstream_cdp_message(&mgr, "sess-a", other_attach, &mut guard),
+        UpstreamAction::Drop
+    ));
+    assert!(!guard.session_targets.contains_key("sid-new"));
+    assert!(!guard.session_targets.contains_key("sid-other"));
+
+    // 响应到达后：仅回放 t-new 的附着事件 + createTarget 响应，且向上游释放 sid-other。
+    match filter_upstream_cdp_message(
+        &mgr,
+        "sess-a",
+        json!({"id": 9, "result": {"targetId": "t-new"}}),
+        &mut guard,
+    ) {
+        UpstreamAction::ForwardMany {
+            to_client,
+            to_upstream,
+        } => {
+            assert_eq!(to_client.len(), 2);
+            assert_eq!(to_client[0]["method"], "Target.attachedToTarget");
+            assert_eq!(to_client[0]["params"]["sessionId"], "sid-new");
+            assert_eq!(to_client[1]["id"], 9);
+            assert_eq!(to_client[1]["result"]["targetId"], "t-new");
+            assert_eq!(to_upstream.len(), 2);
+            assert_eq!(to_upstream[0]["method"], "Runtime.runIfWaitingForDebugger");
+            assert_eq!(to_upstream[0]["sessionId"], "sid-other");
+            assert_eq!(to_upstream[1]["method"], "Target.detachFromTarget");
+            assert_eq!(to_upstream[1]["params"]["sessionId"], "sid-other");
+        }
+        _ => panic!("必须通过 ForwardMany 先回放本会话新建页附着事件再返回 createTarget 响应"),
+    }
+    assert!(mgr.is_target_strictly_owned_by("t-new", "sess-a"));
+    assert!(!mgr.is_target_strictly_owned_by("t-other", "sess-a"));
+    assert_eq!(
+        guard.session_targets.get("sid-new").map(String::as_str),
+        Some("t-new")
+    );
+    assert!(!guard.session_targets.contains_key("sid-other"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

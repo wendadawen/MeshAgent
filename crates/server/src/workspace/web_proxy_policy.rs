@@ -1,10 +1,86 @@
-//! 回环 CDP 代理的方法白名单/黑名单、请求 ID 规范与下载目录隔离策略。
+//! 回环 CDP 代理的方法白名单/黑名单、请求 ID 规范、会话状态追踪与下载目录隔离策略。
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::fs_util::ensure_real_dir;
+
+pub(in crate::workspace::web_proxy) const MAX_TRACKED_CDP_SESSIONS: usize = 256;
+pub(in crate::workspace::web_proxy) const MAX_PENDING_CREATE_IDS: usize = 64;
+const MAX_DEFERRED_CREATE_EVENTS: usize = 64;
+const INTERNAL_ID_BASE: i64 = -1_000_000_000;
+const INTERNAL_ID_MIN: i64 = -2_000_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::workspace::web_proxy) enum ResolvedTarget<'a> {
+    Target(&'a str),
+    BrowserGlobal,
+    UnknownSession,
+}
+
+/// 单条 CDP WebSocket 连接的鉴权与会话路由状态。
+pub(in crate::workspace::web_proxy) struct ProxyGuardState {
+    pub(in crate::workspace::web_proxy) session_targets: HashMap<String, String>,
+    pub(in crate::workspace::web_proxy) pending_create_ids: HashSet<(String, String)>,
+    pub(super) deferred_create_events: VecDeque<(String, Value)>,
+    internal_request_ids: HashSet<i64>,
+    internal_request_order: VecDeque<i64>,
+    next_internal_id: i64,
+}
+
+impl ProxyGuardState {
+    pub(in crate::workspace::web_proxy) fn new() -> Self {
+        Self {
+            session_targets: HashMap::new(),
+            pending_create_ids: HashSet::new(),
+            deferred_create_events: VecDeque::new(),
+            internal_request_ids: HashSet::new(),
+            internal_request_order: VecDeque::new(),
+            next_internal_id: INTERNAL_ID_BASE,
+        }
+    }
+
+    pub(super) fn alloc_internal_id(&mut self) -> i64 {
+        let id = self.next_internal_id;
+        self.next_internal_id = if self.next_internal_id <= INTERNAL_ID_MIN {
+            INTERNAL_ID_BASE
+        } else {
+            self.next_internal_id - 1
+        };
+        while self.internal_request_order.len() >= MAX_TRACKED_CDP_SESSIONS {
+            if let Some(oldest) = self.internal_request_order.pop_front() {
+                self.internal_request_ids.remove(&oldest);
+            }
+        }
+        self.internal_request_order.push_back(id);
+        self.internal_request_ids.insert(id);
+        id
+    }
+
+    pub(super) fn take_internal_id(&mut self, id: i64) -> bool {
+        if self.internal_request_ids.remove(&id) {
+            self.internal_request_order.retain(|&entry| entry != id);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub(in crate::workspace::web_proxy) enum UpstreamAction {
+    Forward,
+    Rewrite(Value),
+    /// 顺序向客户端回放多条消息（如新建标签页的挂起附着事件 + createTarget 响应）并按需补发上游控制帧。
+    ForwardMany {
+        to_client: Vec<Value>,
+        to_upstream: Vec<Value>,
+    },
+    Drop,
+    /// 丢弃上游事件，并由代理向上游 Chrome 补发内部控制指令（如释放在途调试器挂起并解绑他会话）。
+    DropAndSendUpstream(Vec<Value>),
+}
 
 /// 在浏览器级与页面级连接均永久禁止的危险/越权 CDP 方法。
 pub(super) const FORBIDDEN_METHODS: &[&str] = &[
@@ -31,12 +107,15 @@ pub(super) const FORBIDDEN_METHODS: &[&str] = &[
 ];
 
 /// `BrowserGlobal` 域默认拒绝白名单：仅放行 `@playwright/mcp` 必需且受代理约束的方法。
+/// 注：`Target.getTargetInfo` 仅在省略或置空 `targetId`（查询浏览器自身信息）时落入 `BrowserGlobal`；
+/// 携带非空 `targetId` 时仍由 `resolve_cdp_target_id` 路由为 `Target(tid)` 并执行严格跨会话归属校验。
 const BROWSER_GLOBAL_METHODS: &[&str] = &[
     "Browser.getVersion",
     "Browser.setDownloadBehavior",
     "Target.setAutoAttach",
     "Target.setDiscoverTargets",
     "Target.getTargets",
+    "Target.getTargetInfo",
     "Target.createTarget",
 ];
 
@@ -66,6 +145,7 @@ pub(super) fn is_owner_isolated_browser_global_method(method: &str) -> bool {
     matches!(
         method,
         "Target.getTargets"
+            | "Target.getTargetInfo"
             | "Target.createTarget"
             | "Target.setDiscoverTargets"
             | "Target.setAutoAttach"
@@ -150,4 +230,126 @@ pub(super) fn sanitize_download_behavior(
         }
         _ => Err("安全限制：不支持的浏览器下载行为"),
     }
+}
+
+fn lookup_session<'a>(
+    session_targets: &'a HashMap<String, String>,
+    sid: &str,
+) -> ResolvedTarget<'a> {
+    session_targets
+        .get(sid)
+        .map_or(ResolvedTarget::UnknownSession, |tid| {
+            ResolvedTarget::Target(tid.as_str())
+        })
+}
+
+pub(in crate::workspace::web_proxy) fn resolve_cdp_target_id<'a>(
+    method: &str,
+    val: &'a Value,
+    session_targets: &'a HashMap<String, String>,
+    page_target_id: &'a str,
+) -> ResolvedTarget<'a> {
+    if !page_target_id.is_empty() {
+        return ResolvedTarget::Target(page_target_id);
+    }
+    if let Some(sid_val) = val.get("sessionId").filter(|v| !v.is_null()) {
+        return sid_val
+            .as_str()
+            .map_or(ResolvedTarget::UnknownSession, |sid| {
+                lookup_session(session_targets, sid)
+            });
+    }
+    if method == "Target.detachFromTarget" {
+        if let Some(sid) = val
+            .pointer("/params/sessionId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return lookup_session(session_targets, sid);
+        }
+        return val
+            .pointer("/params/targetId")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .map_or(ResolvedTarget::UnknownSession, ResolvedTarget::Target);
+    }
+    if is_target_scoped_method(method)
+        && let Some(tid_val) = val.pointer("/params/targetId").filter(|v| !v.is_null())
+    {
+        return match tid_val.as_str() {
+            Some("") => ResolvedTarget::BrowserGlobal,
+            Some(tid) => ResolvedTarget::Target(tid),
+            None => ResolvedTarget::UnknownSession,
+        };
+    }
+    ResolvedTarget::BrowserGlobal
+}
+
+/// 丢弃 `Target.attachedToTarget`；若目标处于调试暂停态，补发释放与解绑指令防止永久挂死。
+pub(super) fn drop_attached_target(
+    val: &Value,
+    sid: &str,
+    guard: &mut ProxyGuardState,
+) -> UpstreamAction {
+    if val
+        .pointer("/params/waitingForDebugger")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        let run_id = guard.alloc_internal_id();
+        let detach_id = guard.alloc_internal_id();
+        return UpstreamAction::DropAndSendUpstream(vec![
+            json!({"id": run_id, "sessionId": sid, "method": "Runtime.runIfWaitingForDebugger", "params": {}}),
+            json!({"id": detach_id, "method": "Target.detachFromTarget", "params": {"sessionId": sid}}),
+        ]);
+    }
+    UpstreamAction::Drop
+}
+
+pub(super) fn collect_drop_cmds(ev: &Value, guard: &mut ProxyGuardState, out: &mut Vec<Value>) {
+    if ev.get("method").and_then(Value::as_str) == Some("Target.attachedToTarget")
+        && let Some(sid) = ev
+            .pointer("/params/sessionId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        && let UpstreamAction::DropAndSendUpstream(cmds) = drop_attached_target(ev, sid, guard)
+    {
+        out.extend(cmds);
+    }
+}
+
+/// `Target.createTarget` 在途期间暂存未认领页级事件（Chrome 会在响应前先推 `Target.attachedToTarget`），
+/// 直到响应确认 `targetId` 后仅回放本会话创建的标签事件，避免竞态丢事件或跨会话泄漏。
+pub(super) fn maybe_defer_create_event(
+    guard: &mut ProxyGuardState,
+    val: Value,
+) -> Option<UpstreamAction> {
+    if guard.pending_create_ids.is_empty() || val.get("sessionId").is_some() {
+        return None;
+    }
+    let tid = val
+        .pointer("/params/targetInfo/targetId")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())?;
+    if val
+        .pointer("/params/targetInfo/type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t != "page")
+    {
+        return None;
+    }
+    let mut to_upstream = Vec::new();
+    while guard.deferred_create_events.len() >= MAX_DEFERRED_CREATE_EVENTS {
+        if let Some((_, evicted)) = guard.deferred_create_events.pop_front() {
+            collect_drop_cmds(&evicted, guard, &mut to_upstream);
+        }
+    }
+    guard
+        .deferred_create_events
+        .push_back((tid.to_owned(), val));
+    Some(if to_upstream.is_empty() {
+        UpstreamAction::Drop
+    } else {
+        UpstreamAction::DropAndSendUpstream(to_upstream)
+    })
 }

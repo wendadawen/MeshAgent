@@ -18,6 +18,8 @@ mod mock;
 pub(crate) mod process;
 pub(crate) mod question;
 pub(crate) mod quota;
+#[cfg(test)]
+mod real_smoke;
 pub(crate) mod redact;
 mod registry;
 mod registry_cache;

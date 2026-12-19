@@ -416,8 +416,23 @@ fn resume_mcp_nonblocking_and_managed_mcp_detection() {
     apply_resume_mcp_env(&mut custom, true, true);
     assert_eq!(custom[0].1, "1");
 
-    assert!(build_probe_args(false).contains(&"--strict-mcp-config".to_string()));
-    assert!(!build_probe_args(true).contains(&"--strict-mcp-config".to_string()));
+    let strict_args = build_probe_args(false);
+    let managed_args = build_probe_args(true);
+    assert!(strict_args.contains(&"--strict-mcp-config".to_string()));
+    assert!(!managed_args.contains(&"--strict-mcp-config".to_string()));
+    for args in [&strict_args, &managed_args] {
+        let idx = args
+            .iter()
+            .position(|a| a == "--mcp-config")
+            .expect("探针参数必须包含 --mcp-config");
+        let raw_cfg = args
+            .get(idx + 1)
+            .expect("--mcp-config 后必须紧跟空 MCP 配置 JSON");
+        assert_eq!(raw_cfg, r#"{"mcpServers":{}}"#);
+        let parsed: serde_json::Value =
+            serde_json::from_str(raw_cfg).expect("--mcp-config 载荷必须为合法 JSON");
+        assert_eq!(parsed, json!({ "mcpServers": {} }));
+    }
 
     let probe_env = build_probe_env();
     assert!(probe_env.contains(&("ENABLE_CLAUDEAI_MCP_SERVERS".into(), "false".into())));

@@ -1,8 +1,8 @@
 //! 回环 CDP 代理的指令鉴权、人机锁拦截、URL/下载目录校验与会话映射追踪。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::workspace::web::WebPreviewManager;
 use crate::workspace::web_control::{human_lock_error_response, is_cdp_write_method};
@@ -10,80 +10,18 @@ use crate::workspace::web_http::validate_cdp_navigate_url;
 
 #[path = "web_proxy_policy.rs"]
 mod policy;
+pub(super) use policy::{
+    MAX_PENDING_CREATE_IDS, MAX_TRACKED_CDP_SESSIONS, ProxyGuardState, ResolvedTarget,
+    UpstreamAction, resolve_cdp_target_id,
+};
 use policy::{
-    cdp_id_key, has_top_level_session_id, is_browser_global_allowed_method,
-    is_globally_forbidden_method, is_owner_isolated_browser_global_method, is_reserved_client_id,
-    is_target_scoped_method, sanitize_download_behavior,
+    cdp_id_key, collect_drop_cmds, drop_attached_target, has_top_level_session_id,
+    is_browser_global_allowed_method, is_globally_forbidden_method,
+    is_owner_isolated_browser_global_method, is_reserved_client_id, maybe_defer_create_event,
+    sanitize_download_behavior,
 };
 
-pub(super) const MAX_TRACKED_CDP_SESSIONS: usize = 256;
-pub(super) const MAX_PENDING_CREATE_IDS: usize = 64;
-const INTERNAL_ID_BASE: i64 = -1_000_000_000;
-const INTERNAL_ID_MIN: i64 = -2_000_000_000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ResolvedTarget<'a> {
-    Target(&'a str),
-    BrowserGlobal,
-    UnknownSession,
-}
-
-/// 单条 CDP WebSocket 连接的鉴权与会话路由状态。
-pub(super) struct ProxyGuardState {
-    pub(super) session_targets: HashMap<String, String>,
-    pub(super) pending_create_ids: HashSet<(String, String)>,
-    internal_request_ids: HashSet<i64>,
-    internal_request_order: VecDeque<i64>,
-    next_internal_id: i64,
-}
-
-impl ProxyGuardState {
-    pub(super) fn new() -> Self {
-        Self {
-            session_targets: HashMap::new(),
-            pending_create_ids: HashSet::new(),
-            internal_request_ids: HashSet::new(),
-            internal_request_order: VecDeque::new(),
-            next_internal_id: INTERNAL_ID_BASE,
-        }
-    }
-
-    fn alloc_internal_id(&mut self) -> i64 {
-        let id = self.next_internal_id;
-        self.next_internal_id = if self.next_internal_id <= INTERNAL_ID_MIN {
-            INTERNAL_ID_BASE
-        } else {
-            self.next_internal_id - 1
-        };
-        while self.internal_request_order.len() >= MAX_TRACKED_CDP_SESSIONS {
-            if let Some(oldest) = self.internal_request_order.pop_front() {
-                self.internal_request_ids.remove(&oldest);
-            }
-        }
-        self.internal_request_order.push_back(id);
-        self.internal_request_ids.insert(id);
-        id
-    }
-
-    fn take_internal_id(&mut self, id: i64) -> bool {
-        if self.internal_request_ids.remove(&id) {
-            self.internal_request_order.retain(|&entry| entry != id);
-            true
-        } else {
-            false
-        }
-    }
-}
-
 pub(super) use crate::workspace::web_control::cdp_error_response as cdp_proxy_error;
-
-pub(super) enum UpstreamAction {
-    Forward,
-    Rewrite(Value),
-    Drop,
-    /// 丢弃上游事件，并由代理向上游 Chrome 补发内部控制指令（如释放在途调试器挂起并解绑他会话）。
-    DropAndSendUpstream(Vec<Value>),
-}
 
 pub(super) async fn inspect_client_cdp_command(
     web: &WebPreviewManager,
@@ -281,58 +219,6 @@ pub(super) async fn inspect_client_cdp_command(
     None
 }
 
-fn lookup_session<'a>(
-    session_targets: &'a HashMap<String, String>,
-    sid: &str,
-) -> ResolvedTarget<'a> {
-    session_targets
-        .get(sid)
-        .map_or(ResolvedTarget::UnknownSession, |tid| {
-            ResolvedTarget::Target(tid.as_str())
-        })
-}
-
-pub(super) fn resolve_cdp_target_id<'a>(
-    method: &str,
-    val: &'a Value,
-    session_targets: &'a HashMap<String, String>,
-    page_target_id: &'a str,
-) -> ResolvedTarget<'a> {
-    if !page_target_id.is_empty() {
-        return ResolvedTarget::Target(page_target_id);
-    }
-    if let Some(sid_val) = val.get("sessionId").filter(|v| !v.is_null()) {
-        return sid_val
-            .as_str()
-            .map_or(ResolvedTarget::UnknownSession, |sid| {
-                lookup_session(session_targets, sid)
-            });
-    }
-    if method == "Target.detachFromTarget" {
-        if let Some(sid) = val
-            .pointer("/params/sessionId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            return lookup_session(session_targets, sid);
-        }
-        return val
-            .pointer("/params/targetId")
-            .and_then(Value::as_str)
-            .filter(|t| !t.is_empty())
-            .map_or(ResolvedTarget::UnknownSession, ResolvedTarget::Target);
-    }
-    if is_target_scoped_method(method)
-        && let Some(tid) = val
-            .pointer("/params/targetId")
-            .and_then(Value::as_str)
-            .filter(|t| !t.is_empty())
-    {
-        return ResolvedTarget::Target(tid);
-    }
-    ResolvedTarget::BrowserGlobal
-}
-
 async fn should_block_for_human_lock(
     web: &WebPreviewManager,
     owner_id: &str,
@@ -383,23 +269,6 @@ fn ensure_owned_or_inherited(web: &WebPreviewManager, owner_id: &str, target_inf
             .is_some_and(|opener| web.try_inherit_tab_owner(tid, opener, owner_id))
 }
 
-/// 丢弃 `Target.attachedToTarget`；若目标处于调试暂停态，补发释放与解绑指令防止永久挂死。
-fn drop_attached_target(val: &Value, sid: &str, guard: &mut ProxyGuardState) -> UpstreamAction {
-    if val
-        .pointer("/params/waitingForDebugger")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        let run_id = guard.alloc_internal_id();
-        let detach_id = guard.alloc_internal_id();
-        return UpstreamAction::DropAndSendUpstream(vec![
-            json!({"id": run_id, "sessionId": sid, "method": "Runtime.runIfWaitingForDebugger", "params": {}}),
-            json!({"id": detach_id, "method": "Target.detachFromTarget", "params": {"sessionId": sid}}),
-        ]);
-    }
-    UpstreamAction::Drop
-}
-
 pub(super) fn filter_upstream_cdp_message(
     web: &WebPreviewManager,
     owner_id: &str,
@@ -413,14 +282,12 @@ pub(super) fn filter_upstream_cdp_message(
     {
         return UpstreamAction::Drop;
     }
-    // 仅通过根连接的 Target.createTarget 响应登记归属，复合键避免被页内同 id 响应误删。
+    // 仅通过根连接的 Target.createTarget 响应登记归属，并回放此前暂存的同 targetId 附着/创建事件。
     if val.get("method").is_none()
         && let Some(id_key) = cdp_id_key(&val)
         && guard.pending_create_ids.remove(&id_key)
-        && let Some(tid) = val.pointer("/result/targetId").and_then(Value::as_str)
-        && !tid.is_empty()
     {
-        web.record_ai_tab_owner(tid, owner_id);
+        return handle_create_target_response(web, owner_id, val, guard);
     }
     // 过滤 Target.getTargets 响应中的 result.targetInfos，绝不泄露其他会话标签。
     if let Some(infos) = val
@@ -442,17 +309,29 @@ pub(super) fn filter_upstream_cdp_message(
         return UpstreamAction::Forward;
     };
     match method {
-        "Target.targetCreated" => forward_if(
-            val.pointer("/params/targetInfo")
-                .is_some_and(|info| ensure_owned_or_inherited(web, owner_id, info)),
-        ),
-        "Target.targetInfoChanged" => forward_if(is_owned_tid(
-            web,
-            owner_id,
-            val.pointer("/params/targetInfo/targetId")
-                .and_then(Value::as_str),
-        )),
-        "Target.attachedToTarget" => filter_attached_to_target(web, owner_id, &val, guard),
+        "Target.targetCreated" => {
+            if val
+                .pointer("/params/targetInfo")
+                .is_some_and(|info| ensure_owned_or_inherited(web, owner_id, info))
+            {
+                UpstreamAction::Forward
+            } else {
+                maybe_defer_create_event(guard, val).unwrap_or(UpstreamAction::Drop)
+            }
+        }
+        "Target.targetInfoChanged" => {
+            if is_owned_tid(
+                web,
+                owner_id,
+                val.pointer("/params/targetInfo/targetId")
+                    .and_then(Value::as_str),
+            ) {
+                UpstreamAction::Forward
+            } else {
+                maybe_defer_create_event(guard, val).unwrap_or(UpstreamAction::Drop)
+            }
+        }
+        "Target.attachedToTarget" => filter_attached_to_target(web, owner_id, &val, guard, true),
         "Target.detachedFromTarget" => forward_if(
             val.pointer("/params/sessionId")
                 .and_then(Value::as_str)
@@ -469,11 +348,63 @@ pub(super) fn filter_upstream_cdp_message(
     }
 }
 
+fn handle_create_target_response(
+    web: &WebPreviewManager,
+    owner_id: &str,
+    val: Value,
+    guard: &mut ProxyGuardState,
+) -> UpstreamAction {
+    let created_tid = val
+        .pointer("/result/targetId")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
+    if let Some(tid) = created_tid.as_deref() {
+        web.record_ai_tab_owner(tid, owner_id);
+    }
+    if guard.deferred_create_events.is_empty() {
+        return UpstreamAction::Forward;
+    }
+    let mut to_client = Vec::new();
+    let mut to_upstream = Vec::new();
+    let mut remaining = VecDeque::new();
+    let drain_all = guard.pending_create_ids.is_empty();
+    while let Some((tid, ev)) = guard.deferred_create_events.pop_front() {
+        if created_tid.as_deref() == Some(tid.as_str()) {
+            match ev.get("method").and_then(Value::as_str) {
+                Some("Target.attachedToTarget") => {
+                    match filter_attached_to_target(web, owner_id, &ev, guard, false) {
+                        UpstreamAction::Forward => to_client.push(ev),
+                        UpstreamAction::DropAndSendUpstream(cmds) => to_upstream.extend(cmds),
+                        _ => {}
+                    }
+                }
+                Some("Target.targetCreated" | "Target.targetInfoChanged") => to_client.push(ev),
+                _ => {}
+            }
+        } else if drain_all {
+            collect_drop_cmds(&ev, guard, &mut to_upstream);
+        } else {
+            remaining.push_back((tid, ev));
+        }
+    }
+    guard.deferred_create_events = remaining;
+    if to_client.is_empty() && to_upstream.is_empty() {
+        return UpstreamAction::Forward;
+    }
+    to_client.push(val);
+    UpstreamAction::ForwardMany {
+        to_client,
+        to_upstream,
+    }
+}
+
 fn filter_attached_to_target(
     web: &WebPreviewManager,
     owner_id: &str,
     val: &Value,
     guard: &mut ProxyGuardState,
+    allow_defer: bool,
 ) -> UpstreamAction {
     let Some(sid) = val
         .pointer("/params/sessionId")
@@ -502,6 +433,8 @@ fn filter_attached_to_target(
         parent_tid.clone()
     } else if ensure_owned_or_inherited(web, owner_id, info) {
         tid.to_owned()
+    } else if allow_defer && let Some(deferred) = maybe_defer_create_event(guard, val.clone()) {
+        return deferred;
     } else {
         return drop_attached_target(val, sid, guard);
     };

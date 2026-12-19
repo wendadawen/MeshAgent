@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{Sink, StreamExt};
 use mesh_protocol::ExternalMcpServer;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -348,16 +348,20 @@ async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
                             UpstreamAction::Rewrite(rewritten) => {
                                 Some(Message::Text(rewritten.to_string().into()))
                             }
+                            UpstreamAction::ForwardMany {
+                                to_client,
+                                to_upstream,
+                            } => {
+                                if !send_all_json(&mut u_sink, to_upstream).await
+                                    || !send_all_json(&mut c_sink, to_client).await
+                                {
+                                    break;
+                                }
+                                None
+                            }
                             UpstreamAction::Drop => None,
                             UpstreamAction::DropAndSendUpstream(cmds) => {
-                                let mut failed = false;
-                                for cmd in cmds {
-                                    if !send_ws_timed(&mut u_sink, Message::Text(cmd.to_string().into())).await {
-                                        failed = true;
-                                        break;
-                                    }
-                                }
-                                if failed {
+                                if !send_all_json(&mut u_sink, cmds).await {
                                     break;
                                 }
                                 None
@@ -517,6 +521,15 @@ impl AsyncWrite for PrefixedStream {
     }
 }
 
+async fn send_all_json(sink: &mut (impl Sink<Message> + Unpin), frames: Vec<Value>) -> bool {
+    for frame in frames {
+        if !send_ws_timed(sink, Message::Text(frame.to_string().into())).await {
+            return false;
+        }
+    }
+    true
+}
+
 async fn wait_revoked(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|&revoked| revoked).await;
 }
@@ -558,3 +571,7 @@ async fn write_http_json(stream: &mut TcpStream, status: u16, body: &Value) -> s
 #[cfg(test)]
 #[path = "web_proxy_isolation_tests.rs"]
 mod proxy_isolation_tests;
+
+#[cfg(test)]
+#[path = "web_proxy_smoke.rs"]
+mod proxy_smoke_tests;

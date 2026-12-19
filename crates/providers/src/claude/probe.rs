@@ -81,7 +81,7 @@ pub(super) fn build_probe_args(managed_mcp_exists: bool) -> Vec<String> {
         "--settings".to_string(),
         r#"{"disableAllHooks":true}"#.to_string(),
         "--mcp-config".to_string(),
-        "{}".to_string(),
+        r#"{"mcpServers":{}}"#.to_string(),
     ];
     // 存在企业受管 `managed-mcp.json` 时，Claude Code 会拒绝 `--strict-mcp-config` 并在 init 前退出。
     if !managed_mcp_exists {
