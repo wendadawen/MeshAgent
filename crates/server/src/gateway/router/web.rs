@@ -1,6 +1,7 @@
 //! 统一网页与托管浏览器 RPC 路由：
 //! 合并浏览器启停、标签管理、实况附着、控制权锁、自适应帧确认与无头弹窗/下拉/文件选择代理；
-//! 全部 CDP 控制操作均经 `cdp_*_owned` 核验连接与会话归属。
+//! 全量 `Web*` 入口统一经 `require_active_session` 校验活跃并归一化到根 `owner_id`，
+//! 归属与连接隔离完全下沉至 `WebPreviewManager` 的 `(conn_id, tab_id)` 键空间。
 
 use std::path::PathBuf;
 
@@ -11,8 +12,11 @@ use crate::gateway::AppState;
 use crate::workspace::CdpViewport;
 use crate::workspace::web_dialog::validate_file_input_paths_async;
 
-/// 校验发起网页操作的会话仍处于活跃未归档态，阻止已归档会话的迟到刷新触碰托管浏览器。
-async fn require_active_session(state: &AppState, session_id: &str) -> Result<(), ErrorPayload> {
+/// 校验发起网页操作的会话仍处于活跃未归档态，并返回归一化根 `owner_id = parent_id.unwrap_or(id)`。
+async fn require_active_session(
+    state: &AppState,
+    session_id: &str,
+) -> Result<String, ErrorPayload> {
     let sid = session_id.trim();
     if sid.is_empty() {
         return Err(ErrorPayload::new(ErrorCode::InvalidInput, "缺少关联会话"));
@@ -25,11 +29,7 @@ async fn require_active_session(state: &AppState, session_id: &str) -> Result<()
     if session.archived {
         return Err(ErrorCode::SessionArchived.into());
     }
-    Ok(())
-}
-
-fn owned_session_for_tab(state: &AppState, conn_id: uuid::Uuid, tab_id: &str) -> String {
-    state.web_tab_owner(conn_id, tab_id).unwrap_or_default()
+    Ok(session.parent_id.unwrap_or(session.id))
 }
 
 /// 若指令属于 `Web*` 网页/浏览器指令则统一在此处理，否则原样交回工作区路由。
@@ -42,9 +42,15 @@ pub(super) async fn dispatch_if_web(
         Command::WebBrowserStatus => Ok(ok(Reply::WebBrowser(
             state.web_preview.browser_status().await,
         ))),
-        Command::WebBrowserClose => {
-            state.web_preview.close_browser().await;
-            Ok(ok(Reply::Ok))
+        Command::WebBrowserClose { session_id } => {
+            let owner = match require_active_session(state, &session_id).await {
+                Ok(owner) => owner,
+                Err(err) => return Ok(fail(err)),
+            };
+            match state.web_preview.close_browser_for_owner(&owner).await {
+                Ok(()) => Ok(ok(Reply::Ok)),
+                Err(err) => Ok(fail(err)),
+            }
         }
         Command::WebBrowserEnsure { session_id } => {
             if let Err(err) = require_active_session(state, &session_id).await {
@@ -56,10 +62,11 @@ pub(super) async fn dispatch_if_web(
             }
         }
         Command::WebCdpTargets { port, session_id } => {
-            if let Err(err) = require_active_session(state, &session_id).await {
-                return Ok(fail(err));
-            }
-            match state.web_preview.cdp_targets(port).await {
+            let owner = match require_active_session(state, &session_id).await {
+                Ok(owner) => owner,
+                Err(err) => return Ok(fail(err)),
+            };
+            match state.web_preview.cdp_targets_for_owner(port, &owner).await {
                 Ok(targets) => Ok(ok(Reply::WebCdpTargets { targets })),
                 Err(err) => Ok(fail(err)),
             }
@@ -69,25 +76,33 @@ pub(super) async fn dispatch_if_web(
             url,
             session_id,
         } => {
-            let session = match state.sessions.get_session(&session_id).await {
-                Ok(s) => s,
+            let owner = match require_active_session(state, &session_id).await {
+                Ok(owner) => owner,
                 Err(err) => return Ok(fail(err)),
             };
-            if session.archived {
-                return Ok(fail(ErrorCode::SessionArchived));
-            }
-            let owner = session.parent_id.as_deref().unwrap_or(&session.id);
             match state
                 .web_preview
-                .cdp_new_tab_for_session(port, url.as_deref(), owner)
+                .cdp_new_tab_for_session(port, url.as_deref(), &owner)
                 .await
             {
                 Ok(target) => Ok(ok(Reply::WebCdpTarget(target))),
                 Err(err) => Ok(fail(err)),
             }
         }
-        Command::WebCdpCloseTab { port, target_id } => {
-            match state.web_preview.cdp_close_tab(port, &target_id).await {
+        Command::WebCdpCloseTab {
+            port,
+            target_id,
+            session_id,
+        } => {
+            let owner = match require_active_session(state, &session_id).await {
+                Ok(owner) => owner,
+                Err(err) => return Ok(fail(err)),
+            };
+            match state
+                .web_preview
+                .cdp_close_tab_for_owner(port, &target_id, &owner)
+                .await
+            {
                 Ok(()) => Ok(ok(Reply::Ok)),
                 Err(err) => Ok(fail(err)),
             }
@@ -98,12 +113,13 @@ pub(super) async fn dispatch_if_web(
             session_id,
             action,
         } => {
-            if let Err(err) = require_active_session(state, &session_id).await {
-                return Ok(fail(err));
-            }
+            let owner = match require_active_session(state, &session_id).await {
+                Ok(owner) => owner,
+                Err(err) => return Ok(fail(err)),
+            };
             match state
                 .web_preview
-                .focus_browser_tab(port, &target_id, action)
+                .focus_browser_tab_for_owner(port, &target_id, &owner, action)
                 .await
             {
                 Ok(()) => Ok(ok(Reply::Ok)),
@@ -119,25 +135,22 @@ pub(super) async fn dispatch_if_web(
             device_scale_factor,
             mobile,
         } => {
-            if let Err(err) = require_active_session(state, &session_id).await {
-                return Ok(fail(err));
-            }
+            let owner = match require_active_session(state, &session_id).await {
+                Ok(owner) => owner,
+                Err(err) => return Ok(fail(err)),
+            };
             let viewport =
                 CdpViewport::from_request(max_width, max_height, device_scale_factor, mobile);
             match state
                 .web_preview
-                .cdp_attach(conn_id, &session_id, &tab_id, &ws_url, viewport)
+                .cdp_attach(conn_id, &owner, &session_id, &tab_id, &ws_url, viewport)
                 .await
             {
-                Ok(()) => {
-                    state.record_web_tab_owner(conn_id, &tab_id, &session_id);
-                    Ok(ok(Reply::Ok))
-                }
+                Ok(()) => Ok(ok(Reply::Ok)),
                 Err(err) => Ok(fail(err)),
             }
         }
         Command::WebCdpDetach { tab_id } => {
-            state.remove_web_tab_owner(conn_id, &tab_id);
             state
                 .web_preview
                 .cdp_detach_for_conn(conn_id, &tab_id)
@@ -151,11 +164,10 @@ pub(super) async fn dispatch_if_web(
             device_scale_factor,
             mobile,
         } => {
-            let sid = owned_session_for_tab(state, conn_id, &tab_id);
             let viewport = CdpViewport::from_request(width, height, device_scale_factor, mobile);
             match state
                 .web_preview
-                .cdp_resize_owned(conn_id, &sid, &tab_id, viewport)
+                .cdp_resize_owned(conn_id, &tab_id, viewport)
                 .await
             {
                 Ok(()) => Ok(ok(Reply::Ok)),
@@ -163,10 +175,9 @@ pub(super) async fn dispatch_if_web(
             }
         }
         Command::WebCdpInput { tab_id, input } => {
-            let sid = owned_session_for_tab(state, conn_id, &tab_id);
             match state
                 .web_preview
-                .cdp_input_owned(conn_id, &sid, &tab_id, input)
+                .cdp_input_owned(conn_id, &tab_id, input)
                 .await
             {
                 Ok(()) => Ok(ok(Reply::Ok)),
@@ -174,10 +185,9 @@ pub(super) async fn dispatch_if_web(
             }
         }
         Command::WebCdpNavigate { tab_id, action } => {
-            let sid = owned_session_for_tab(state, conn_id, &tab_id);
             match state
                 .web_preview
-                .cdp_navigate_owned(conn_id, &sid, &tab_id, action)
+                .cdp_navigate_owned(conn_id, &tab_id, action)
                 .await
             {
                 Ok(()) => Ok(ok(Reply::Ok)),
@@ -185,10 +195,9 @@ pub(super) async fn dispatch_if_web(
             }
         }
         Command::WebCdpExtractSelection { tab_id } => {
-            let sid = owned_session_for_tab(state, conn_id, &tab_id);
             match state
                 .web_preview
-                .cdp_extract_selection_owned(conn_id, &sid, &tab_id)
+                .cdp_extract_selection_owned(conn_id, &tab_id)
                 .await
             {
                 Ok(text) => Ok(ok(Reply::WebCdpText { text })),
@@ -196,29 +205,25 @@ pub(super) async fn dispatch_if_web(
             }
         }
         Command::WebControlGet { session_id } => {
-            if session_id.trim().is_empty() {
-                return Ok(fail(ErrorPayload::new(
-                    ErrorCode::InvalidInput,
-                    "缺少会话 ID",
-                )));
-            }
-            Ok(ok(Reply::WebControl(
-                state.web_preview.get_control(&session_id),
-            )))
+            let owner = match require_active_session(state, &session_id).await {
+                Ok(owner) => owner,
+                Err(err) => return Ok(fail(err)),
+            };
+            Ok(ok(Reply::WebControl(state.web_preview.get_control(&owner))))
         }
         Command::WebControlSet { session_id, holder } => {
-            if let Err(err) = state.sessions.get_session(&session_id).await {
-                return Ok(fail(err));
-            }
+            let owner = match require_active_session(state, &session_id).await {
+                Ok(owner) => owner,
+                Err(err) => return Ok(fail(err)),
+            };
             Ok(ok(Reply::WebControl(
-                state.web_preview.set_control(&session_id, holder),
+                state.web_preview.set_control(&owner, holder),
             )))
         }
         Command::WebCdpFrameAck { tab_id, frame_id } => {
-            let sid = owned_session_for_tab(state, conn_id, &tab_id);
             match state
                 .web_preview
-                .cdp_frame_ack_owned(conn_id, &sid, &tab_id, frame_id)
+                .cdp_frame_ack_owned(conn_id, &tab_id, frame_id)
                 .await
             {
                 Ok(()) => Ok(ok(Reply::Ok)),
@@ -230,10 +235,9 @@ pub(super) async fn dispatch_if_web(
             accept,
             prompt_text,
         } => {
-            let sid = owned_session_for_tab(state, conn_id, &tab_id);
             match state
                 .web_preview
-                .cdp_handle_dialog_owned(conn_id, &sid, &tab_id, accept, prompt_text)
+                .cdp_handle_dialog_owned(conn_id, &tab_id, accept, prompt_text)
                 .await
             {
                 Ok(()) => Ok(ok(Reply::Ok)),
@@ -245,10 +249,9 @@ pub(super) async fn dispatch_if_web(
             selector_id,
             indices,
         } => {
-            let sid = owned_session_for_tab(state, conn_id, &tab_id);
             match state
                 .web_preview
-                .cdp_select_option_owned(conn_id, &sid, &tab_id, selector_id, indices)
+                .cdp_select_option_owned(conn_id, &tab_id, selector_id, indices)
                 .await
             {
                 Ok(()) => Ok(ok(Reply::Ok)),
@@ -261,6 +264,16 @@ pub(super) async fn dispatch_if_web(
             backend_node_id,
             paths,
         } => {
+            if let Err(err) = require_active_session(state, &session_id).await {
+                return Ok(fail(err));
+            }
+            if let Err(err) = state
+                .web_preview
+                .verify_attached_tab(conn_id, &tab_id, &session_id)
+                .await
+            {
+                return Ok(fail(err));
+            }
             let root = match state.sessions.session_working_dir(&session_id).await {
                 Ok(dir) => dir,
                 Err(err) => return Ok(fail(err)),

@@ -4,20 +4,20 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use mesh_protocol::{CdpTargetInfo, WebBrowserInfo, WebCdpNavAction};
+use mesh_protocol::{CdpTargetInfo, WebBrowserInfo};
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use super::{CdpSocket, WebPreviewManager, connect_cdp_socket, now_millis};
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_browser::{
-    ManagedBrowser, cdp_close_tab, cdp_create_tab, launch_managed_browser, probe_cdp_port,
+    cdp_close_tab, cdp_create_tab, launch_managed_browser, probe_cdp_port,
 };
 use crate::workspace::web_cdp::parse_cdp_target;
 use crate::workspace::web_http::{
-    HTTP_TIMEOUT, cdp_browser_endpoint, cdp_list_targets, cdp_version_json, validate_target_id,
+    HTTP_TIMEOUT, cdp_browser_endpoint, cdp_list_targets, cdp_version_json,
 };
-use crate::workspace::web_window::{cdp_call_buffered, focus_page_in_window, page_renders};
+use crate::workspace::web_window::{cdp_call_buffered, page_renders};
 
 #[path = "web_monitor.rs"]
 mod monitor;
@@ -115,7 +115,10 @@ impl WebPreviewManager {
         let endpoint = self.browser_endpoint_for_port(port).await?;
         let live = self.raw_cdp_targets(port).await?;
         self.last_port.store(port, Ordering::Relaxed);
-        *self.browser_endpoint.lock().await = Some(endpoint.clone());
+        *self
+            .browser_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(endpoint.clone());
         self.sync_zero_tab_state(live.is_empty());
         if let Err(err) = self.ensure_monitor(&endpoint).await {
             tracing::warn!(port, "监听 Chrome 标签事件失败: {err}");
@@ -139,8 +142,8 @@ impl WebPreviewManager {
         self.cdp_new_tab_for_session(port, url, "").await
     }
 
-    /// 汇总当前所有已附着及正在附着中的目标标签 ID，避免配额回收误关活跃标签。
-    async fn active_target_ids(&self) -> HashSet<String> {
+    /// 汇总当前所有已附着、正在附着中及受人机锁保护的目标标签 ID，避免配额回收误关活跃或人工操作标签。
+    async fn protected_target_ids(&self, live: &[CdpTargetInfo]) -> HashSet<String> {
         let mut active: HashSet<String> = self
             .cdp_tabs
             .lock()
@@ -155,11 +158,19 @@ impl WebPreviewManager {
                 .values()
                 .map(|p| p.target_id.clone()),
         );
+        if self.controls.has_any_human_lock() {
+            for t in live {
+                if self.is_target_human_locked(&t.id).await {
+                    active.insert(t.id.clone());
+                }
+            }
+        }
         active
     }
 
-    /// 供 CDP 代理在 AI 发起 `Target.createTarget` 前执行单会话与全局配额回收。
+    /// 供 CDP 代理在 AI 发起 `Target.createTarget` 前执行单会话与全局配额回收（持 `browser` 锁并跳过人机锁标签）。
     pub(in crate::workspace) async fn enforce_ai_tab_quota(&self, owner_session_id: &str) {
+        let _guard = self.browser.lock().await;
         let port = self.last_port.load(Ordering::Relaxed);
         if port == 0 {
             return;
@@ -167,15 +178,18 @@ impl WebPreviewManager {
         let Ok(live) = self.raw_cdp_targets(port).await else {
             return;
         };
-        let active = self.active_target_ids().await;
+        let protected = self.protected_target_ids(&live).await;
         let evict_ids = {
-            let mut quota = self.quota.lock().await;
+            let mut quota = self.quota.lock().unwrap_or_else(|e| e.into_inner());
             quota.prune_missing(&live);
-            quota.eviction_candidates_for_add(owner_session_id, &live, &active, 1)
+            quota.eviction_candidates_for_add(owner_session_id, &live, &protected, 1)
         };
         for eid in evict_ids {
             if cdp_close_tab(port, &eid).await.is_ok() {
-                self.quota.lock().await.remove_tab(&eid);
+                self.quota
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove_tab(&eid);
             }
         }
     }
@@ -193,90 +207,43 @@ impl WebPreviewManager {
         self.check_instance(port).await?;
         let now = now_millis();
         if let Ok(live) = self.raw_cdp_targets(port).await {
-            let active = self.active_target_ids().await;
-            let (reused, evict_ids) = self.quota.lock().await.cdp_new_tab_quota_prepare(
-                owner_session_id,
-                &live,
-                &active,
-                url.is_none(),
-                now,
-            );
+            let protected = self.protected_target_ids(&live).await;
+            let (reused, evict_ids) = self
+                .quota
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cdp_new_tab_quota_prepare(owner_session_id, &live, &protected, url.is_none(), now);
             if let Some(target) = reused {
                 self.notify_targets_changed(Some(target.id.clone()));
                 return Ok(target);
             }
             for eid in evict_ids {
                 if cdp_close_tab(port, &eid).await.is_ok() {
-                    self.quota.lock().await.remove_tab(&eid);
+                    self.quota
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove_tab(&eid);
                 }
             }
         }
         let target = open_target(port, url).await?;
         self.quota
             .lock()
-            .await
+            .unwrap_or_else(|e| e.into_inner())
             .record_tab(&target.id, owner_session_id, now);
         self.zero_tab_since_ms.store(0, Ordering::Relaxed);
         self.notify_targets_changed(Some(target.id.clone()));
         Ok(target)
     }
 
-    pub async fn cdp_close_tab(&self, port: u16, target_id: &str) -> Result<(), WorkspaceError> {
-        let safe_id = validate_target_id(target_id)?;
-        let _guard = self.browser.lock().await;
-        self.check_instance(port).await?;
-        self.detach_target_streams(safe_id).await;
-        cdp_close_tab(port, safe_id).await?;
-        self.quota.lock().await.remove_tab(safe_id);
-        self.notify_targets_changed(None);
-        if self
-            .raw_cdp_targets(port)
-            .await
-            .is_ok_and(|live| live.is_empty())
-        {
-            self.arm_zero_tab_timer();
-        }
-        Ok(())
-    }
-
-    /// 在宿主机真实 Chrome 窗口中聚焦指定标签页，可选顺带执行导航动作。
-    pub async fn focus_browser_tab(
-        &self,
-        port: u16,
-        target_id: &str,
-        action: Option<WebCdpNavAction>,
-    ) -> Result<(), WorkspaceError> {
-        self.touch_activity();
-        let safe_id = validate_target_id(target_id)?;
-        let (page_ws, browser_ws, chrome_pid) = {
-            let guard = self.browser.lock().await;
-            self.check_instance(port).await?;
-            let live = self.raw_cdp_targets(port).await?;
-            let target = live
-                .into_iter()
-                .find(|t| t.id == safe_id)
-                .ok_or_else(|| WorkspaceError::BrowserConnection("网页标签已关闭".into()))?;
-            let bws = self.browser_endpoint_for_port(port).await.ok();
-            let pid = guard
-                .as_ref()
-                .filter(|b| b.headed)
-                .and_then(ManagedBrowser::pid);
-            (target.ws_url, bws, pid)
-        };
-        self.quota.lock().await.touch_tab(safe_id, now_millis());
-        let navigated = action.is_some();
-        focus_page_in_window(browser_ws.as_deref(), safe_id, &page_ws, action, chrome_pid).await?;
-        if navigated {
-            self.notify_targets_changed(Some(safe_id.to_owned()));
-        }
-        Ok(())
-    }
-
     async fn reset_browser_meta(&self) {
         self.last_port.store(0, Ordering::Relaxed);
         self.zero_tab_since_ms.store(0, Ordering::Relaxed);
-        *self.browser_endpoint.lock().await = None;
-        self.quota.lock().await.clear();
+        *self
+            .browser_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.quota.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     fn sync_zero_tab_state(&self, empty: bool) {
@@ -299,7 +266,12 @@ impl WebPreviewManager {
     async fn handle_browser_exited(&self, endpoint: &str) {
         let should_clear = {
             let mut guard = self.browser.lock().await;
-            let same = self.browser_endpoint.lock().await.as_deref() == Some(endpoint);
+            let same = self
+                .browser_endpoint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+                == Some(endpoint);
             if same {
                 guard.take();
                 self.reset_browser_meta().await;
@@ -332,7 +304,13 @@ impl WebPreviewManager {
 
         let managed = {
             let mut guard = self.browser.lock().await;
-            if self.browser_endpoint.lock().await.as_deref() != Some(endpoint) {
+            if self
+                .browser_endpoint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+                != Some(endpoint)
+            {
                 return true;
             }
             let Some(browser) = guard.as_mut() else {
@@ -378,10 +356,16 @@ impl WebPreviewManager {
         true
     }
 
-    async fn check_instance(&self, port: u16) -> Result<(), WorkspaceError> {
+    pub(super) async fn check_instance(&self, port: u16) -> Result<(), WorkspaceError> {
         if port > 0 && self.last_port.load(Ordering::Relaxed) == port {
             let endpoint = cdp_browser_endpoint(port).await?;
-            if self.browser_endpoint.lock().await.as_deref() == Some(endpoint.as_str()) {
+            if self
+                .browser_endpoint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+                == Some(endpoint.as_str())
+            {
                 return Ok(());
             }
         }
@@ -390,7 +374,10 @@ impl WebPreviewManager {
         ))
     }
 
-    async fn browser_endpoint_for_port(&self, port: u16) -> Result<String, WorkspaceError> {
+    pub(super) async fn browser_endpoint_for_port(
+        &self,
+        port: u16,
+    ) -> Result<String, WorkspaceError> {
         cdp_browser_endpoint(port).await
     }
 

@@ -411,15 +411,17 @@ async fn verify_pairing(
     }
     // 目标端禁止自撤；另一端撤销后在线连接立刻退出且旧凭证无法重连；剩余唯一端同样禁止自撤。
     pairing::revoke_and_verify_kicked(
-        first,
-        hub_id,
-        &link.id,
-        &token,
-        &peer,
-        "e2e-peer",
+        pairing::RevokeCheck {
+            revoker: first,
+            revoker_hub: hub_id,
+            target_id: &link.id,
+            target_token: &token,
+            target_pool: &peer,
+            target_hub: "e2e-peer",
+            ws_url,
+            pub_key,
+        },
         &mut peer_events,
-        ws_url,
-        pub_key,
     )
     .await?;
 

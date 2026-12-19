@@ -22,7 +22,9 @@ export function mockError(code: ErrorCode, detail = ""): ErrorPayload {
 export const MOCK_HUB_ID = "mock-hub";
 const FIRST_CODE = "ma1-mock-first";
 const LINK_NAME = "MacBook Pro";
-const RESERVED_MCP = /^mesh_(?:team|bg)($|[_-])/;
+const RESERVED_MCP_TEAM = /^mesh_team($|[_-])/;
+const RESERVED_MCP_BG = /^mesh_bg($|[_-])/;
+const RESERVED_MCP_BROWSER = /^browser($|[_-])/;
 
 function stripRelayUrl(raw: string): string | null {
   return raw.trim().split("?")[0]?.replace(/\/+$/, "") || null;
@@ -174,11 +176,11 @@ export function createMockHub(
             command.delegated_models != null
               ? cleanModels(command.delegated_models)
               : settings.delegated_models,
-          relay_url:
-            command.relay_url !== null ? cleanRelay(command.relay_url) : settings.relay_url,
-          auto_compact: command.auto_compact
-            ? cleanCompact(command.auto_compact)
-            : settings.auto_compact,
+          relay_url: command.relay_url != null ? cleanRelay(command.relay_url) : settings.relay_url,
+          auto_compact:
+            command.auto_compact != null
+              ? cleanCompact(command.auto_compact)
+              : settings.auto_compact,
           browser_mcp_enabled: command.browser_mcp_enabled ?? settings.browser_mcp_enabled,
           model_prefs: {
             ...(settings.model_prefs ?? { by_provider: {} }),
@@ -235,9 +237,14 @@ export function createMockHub(
         return { type: "external_mcps", servers: externalMcps };
       case "save_external_mcp": {
         const clean = command.server.name.trim();
-        if (!clean || RESERVED_MCP.test(clean.toLowerCase())) {
+        const lower = clean.toLowerCase();
+        if (!clean) throw mockError("invalid_input", "MCP 名称不能为空");
+        if (RESERVED_MCP_TEAM.test(lower))
           throw mockError("invalid_input", "mesh_team 为内置总控保留名称");
-        }
+        if (RESERVED_MCP_BG.test(lower))
+          throw mockError("invalid_input", "mesh_bg 为内置后台任务保留名称");
+        if (RESERVED_MCP_BROWSER.test(lower))
+          throw mockError("invalid_input", "browser 为内置浏览器保留名称");
         externalMcps = [
           ...externalMcps.filter((m) => m.name !== clean),
           { ...command.server, name: clean },
@@ -261,10 +268,10 @@ export function createMockHub(
     server: () => ({
       node_id: MOCK_HUB_ID,
       name: settings.name,
-      version: "0.1.0",
+      version: "0.8.0",
       platform: "macos",
-      data_dir: "/Users/me/.meshagent",
-      log_path: "/Users/me/.meshagent/server.log",
+      data_dir: "/Users/me/.meshagent/v4",
+      log_path: "/Users/me/.meshagent/v4/server.log",
     }),
     currentLink: self,
     listHubs: () => [...saved],

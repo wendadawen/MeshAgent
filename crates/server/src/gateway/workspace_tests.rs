@@ -69,9 +69,9 @@ async fn mentioned_texts_reassemble_streaming_deltas_and_ignore_user_messages() 
         "/Users/me/code/demo-app/triage_report.md",
         "/Users/me/code/demo-app/tool_verified.md",
     ] {
-        assert!(agent_path_mentioned(&store, &ids, Path::new(path), path).await);
+        assert!(agent_path_mentioned(&store, &ids, Path::new(path)).await);
     }
     let injected = "/Users/me/private/injected.txt";
-    assert!(!agent_path_mentioned(&store, &ids, Path::new(injected), injected).await);
+    assert!(!agent_path_mentioned(&store, &ids, Path::new(injected)).await);
     Ok(())
 }

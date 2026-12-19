@@ -81,11 +81,7 @@ async fn resolve_file(
                 .unwrap_or_else(|_| root.clone());
             let in_root = !has_parent_dir
                 && (requested.starts_with(&root) || requested.starts_with(&canon_root));
-            if !absolute
-                || in_root
-                || (!has_parent_dir && policy.is_artifact(&requested))
-                || session_mentions_file(state, session_id, &requested, raw).await
-            {
+            if !absolute || in_root || (!has_parent_dir && policy.is_artifact(&requested)) {
                 return Err(ErrorPayload::new(
                     ErrorCode::PathNotFound,
                     "源文件已移动或删除",
@@ -114,7 +110,7 @@ async fn resolve_file(
         return Ok(ScopedFile::new(canon, None));
     }
     // 项目外文件仍须由本会话的 Agent 提及。
-    if session_mentions_file(state, session_id, &canon, raw).await {
+    if session_mentions_file(state, session_id, &canon).await {
         return Ok(ScopedFile::new(canon, None));
     }
     Err(denied())
@@ -159,72 +155,111 @@ pub(super) async fn read_workspace_file_chunk(
     }
 }
 
-/// 仅采信本会话及父会话的 Agent 输出，按历史游标逐页查找，避免旧产物链接随事件增多失效。
-async fn session_mentions_file(
-    state: &AppState,
-    session_id: &str,
-    path: &Path,
-    raw_path: &str,
-) -> bool {
+/// 仅采信本会话及父会话的 Agent 输出，按有界页数/字节数倒序流式滚动匹配，防止 OOM 与无界扫库。
+async fn session_mentions_file(state: &AppState, session_id: &str, path: &Path) -> bool {
     let mut ids = vec![session_id.to_owned()];
     if let Ok(session) = state.sessions.get_session(session_id).await
         && let Some(pid) = session.parent_id
     {
         ids.push(pid);
     }
-    agent_path_mentioned(state.store.as_ref(), &ids, path, raw_path).await
+    agent_path_mentioned(state.store.as_ref(), &ids, path).await
+}
+
+fn trim_utf8_prefix(buf: &str, max_bytes: usize) -> &str {
+    if buf.len() <= max_bytes {
+        return buf;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !buf.is_char_boundary(end) {
+        end -= 1;
+    }
+    &buf[..end]
 }
 
 async fn agent_path_mentioned(
     store: &dyn crate::storage::Store,
     session_ids: &[String],
     path: &Path,
-    raw_path: &str,
 ) -> bool {
-    let (path, raw_path) = (path.to_owned(), raw_path.to_owned());
+    const MAX_SCAN_PAGES: usize = 32;
+    const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_WINDOW_BYTES: usize = 64 * 1024;
+
+    let path = path.to_owned();
     let Ok(mentions) =
-        tokio::task::spawn_blocking(move || external_files::MentionPaths::new(&path, &raw_path))
-            .await
+        tokio::task::spawn_blocking(move || external_files::MentionPaths::new(&path)).await
     else {
         return false;
     };
+    let overlap = mentions.max_needle_bytes().clamp(512, 8192);
+    let mut total_scanned = 0usize;
+
     for sid in session_ids {
         let mut before = None;
-        let mut reversed_chunks = Vec::new();
-        loop {
+        // 倒序读取流式增量，保留右侧重叠前缀拼回跨片段被截断的路径。
+        let mut rolling_suffix = String::new();
+        for _ in 0..MAX_SCAN_PAGES {
+            if total_scanned >= MAX_SCAN_BYTES {
+                break;
+            }
             let Ok(events) = store.list_session_events_before(sid, before, 512).await else {
                 break;
             };
             let Some(first) = events.first() else { break };
             before = Some(first.seq);
-            let mut texts = Vec::new();
-            // 倒序扫描可尽早找到近期链接。跨分页的流式文本在回合边界重新拼接。
             for env in events.into_iter().rev() {
+                if total_scanned >= MAX_SCAN_BYTES {
+                    break;
+                }
                 match env.event {
                     Event::TurnStarted { .. } => {
-                        reversed_chunks.reverse();
-                        texts.push(reversed_chunks.concat());
-                        reversed_chunks.clear();
+                        if !rolling_suffix.is_empty() && mentions.matches_text(&rolling_suffix) {
+                            return true;
+                        }
+                        rolling_suffix.clear();
                     }
-                    Event::TextDelta { text } => reversed_chunks.push(text),
-                    Event::ToolStarted { input_summary, .. } => texts.push(input_summary),
+                    Event::TextDelta { text } => {
+                        total_scanned = total_scanned.saturating_add(text.len());
+                        let mut combined = String::with_capacity(
+                            text.len()
+                                .saturating_add(rolling_suffix.len())
+                                .min(MAX_WINDOW_BYTES + overlap),
+                        );
+                        combined.push_str(&text);
+                        combined.push_str(&rolling_suffix);
+                        if mentions.matches_text(&combined) {
+                            return true;
+                        }
+                        rolling_suffix = trim_utf8_prefix(&combined, overlap).to_owned();
+                    }
+                    Event::ToolStarted { input_summary, .. } => {
+                        total_scanned = total_scanned.saturating_add(input_summary.len());
+                        if mentions.matches_text(&input_summary) {
+                            return true;
+                        }
+                    }
                     Event::ToolFinished {
                         output_summary,
                         input_summary,
                         ..
                     } => {
-                        texts.push(output_summary);
-                        texts.extend(input_summary);
+                        total_scanned = total_scanned.saturating_add(output_summary.len());
+                        if mentions.matches_text(&output_summary) {
+                            return true;
+                        }
+                        if let Some(inp) = input_summary {
+                            total_scanned = total_scanned.saturating_add(inp.len());
+                            if mentions.matches_text(&inp) {
+                                return true;
+                            }
+                        }
                     }
                     _ => {}
                 }
             }
-            if mentions.matches(&texts) {
-                return true;
-            }
         }
-        reversed_chunks.reverse();
-        if mentions.matches(&[reversed_chunks.concat()]) {
+        if !rolling_suffix.is_empty() && mentions.matches_text(&rolling_suffix) {
             return true;
         }
     }

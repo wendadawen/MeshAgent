@@ -5,8 +5,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use chrono::Utc;
 use mesh_protocol::{Event, EventEnvelope};
@@ -58,6 +58,7 @@ async fn connect_cdp_socket(url: &str) -> Result<CdpSocket, WorkspaceError> {
 struct PendingAttach {
     generation: u64,
     conn_id: uuid::Uuid,
+    owner_id: String,
     session_id: String,
     target_id: String,
     cancel: oneshot::Sender<()>,
@@ -66,6 +67,7 @@ struct PendingAttach {
 struct CdpSessionHandle {
     conn_id: uuid::Uuid,
     generation: u64,
+    owner_id: String,
     session_id: String,
     target_id: String,
     ctrl_tx: mpsc::Sender<CdpControl>,
@@ -78,19 +80,23 @@ impl Drop for CdpSessionHandle {
     }
 }
 
+type TabKey = (uuid::Uuid, String);
+
 fn detach_matching(
-    map: &mut HashMap<String, CdpSessionHandle>,
+    map: &mut HashMap<TabKey, CdpSessionHandle>,
     mut pred: impl FnMut(&CdpSessionHandle) -> bool,
 ) {
     map.retain(|_, handle| !pred(handle));
 }
 
 fn check_cdp_limits(
-    map: &HashMap<String, CdpSessionHandle>,
+    map: &HashMap<TabKey, CdpSessionHandle>,
+    conn_id: uuid::Uuid,
     session_id: &str,
     tab_id: &str,
 ) -> Result<(), WorkspaceError> {
-    let replacing = map.get(tab_id);
+    let key = (conn_id, tab_id.to_owned());
+    let replacing = map.get(&key);
     let total = map.len() - usize::from(replacing.is_some());
     if total >= MAX_CDP_GLOBAL {
         return Err(WorkspaceError::Io(format!(
@@ -114,10 +120,10 @@ pub struct WebPreviewManager {
     data_dir: PathBuf,
     browser: Arc<Mutex<Option<ManagedBrowser>>>,
     monitor: Arc<Mutex<Option<BrowserMonitor>>>,
-    browser_endpoint: Arc<Mutex<Option<String>>>,
+    browser_endpoint: Arc<StdMutex<Option<String>>>,
     last_port: Arc<AtomicU16>,
-    cdp_tabs: Arc<Mutex<HashMap<String, CdpSessionHandle>>>,
-    pending: Arc<Mutex<HashMap<String, PendingAttach>>>,
+    cdp_tabs: Arc<Mutex<HashMap<TabKey, CdpSessionHandle>>>,
+    pending: Arc<Mutex<HashMap<TabKey, PendingAttach>>>,
     frames: Arc<Mutex<HashMap<uuid::Uuid, Arc<WebFrames>>>>,
     next_gen: Arc<AtomicU64>,
     last_recover_ms: Arc<AtomicU64>,
@@ -127,7 +133,7 @@ pub struct WebPreviewManager {
     idle_shutdown_ms: Arc<AtomicU64>,
     reaper_wake: Arc<Notify>,
     controls: WebControlRegistry,
-    quota: Arc<Mutex<SessionTabQuota>>,
+    quota: Arc<StdMutex<SessionTabQuota>>,
     ephemeral_tx: broadcast::Sender<EventEnvelope>,
 }
 
@@ -137,7 +143,7 @@ impl WebPreviewManager {
             data_dir,
             browser: Arc::new(Mutex::new(None)),
             monitor: Arc::new(Mutex::new(None)),
-            browser_endpoint: Arc::new(Mutex::new(None)),
+            browser_endpoint: Arc::new(StdMutex::new(None)),
             last_port: Arc::new(AtomicU16::new(0)),
             cdp_tabs: Arc::new(Mutex::new(HashMap::new())),
             pending: Arc::default(),
@@ -196,13 +202,18 @@ impl WebPreviewManager {
     /// 会话归档时回收该会话持有的实况推流、控制权锁与标签配额账本。
     pub async fn detach_for_session(&self, session_id: &str) {
         self.controls.remove(session_id);
-        self.quota.lock().await.remove_session(session_id);
+        self.quota
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_session(session_id);
         let mut tabs = self.cdp_tabs.lock().await;
         self.pending
             .lock()
             .await
-            .retain(|_, req| req.session_id != session_id);
-        detach_matching(&mut tabs, |h| h.session_id == session_id);
+            .retain(|_, req| req.session_id != session_id && req.owner_id != session_id);
+        detach_matching(&mut tabs, |h| {
+            h.session_id == session_id || h.owner_id == session_id
+        });
     }
 
     /// 仅用于测试：自定义零标签宽限与空闲回收阈值，无需真实等待数分钟。
@@ -220,21 +231,24 @@ impl WebPreviewManager {
         *self.browser.lock().await = Some(browser);
     }
 
-    /// 一键优雅退出托管浏览器（落盘 Cookie、释放全部内存与 Dock 图标，并通知全部客户端清空标签栏）。
+    /// 一键优雅退出托管浏览器（仅内部停机或测试调用；落盘 Cookie、释放全部内存与监控任务）。
     pub async fn close_browser(&self) {
         self.clear_all_streams().await;
-        self.quota.lock().await.clear();
         let managed = {
             let mut guard = self.browser.lock().await;
             self.last_port.store(0, Ordering::Relaxed);
             self.zero_tab_since_ms.store(0, Ordering::Relaxed);
-            *self.browser_endpoint.lock().await = None;
+            *self
+                .browser_endpoint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            self.quota.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let _ = self.monitor.lock().await.take();
             guard.take()
         };
         if let Some(mut b) = managed {
             b.shutdown().await;
         }
-        self.monitor.lock().await.take();
         self.notify_targets_changed(None);
     }
 
@@ -315,10 +329,11 @@ impl WebPreviewManager {
         }
     }
 
-    /// 附着指定 CDP 页面并开启按需高清 screencast 推流（主要供手机远程或面板内嵌预览使用）。
+    /// 附着指定 CDP 页面并开启按需高清 screencast 推流（键按 `(conn_id, tab_id)` 隔离，禁止跨连接/跨会话抢占）。
     pub async fn cdp_attach(
         &self,
         conn_id: uuid::Uuid,
+        owner_id: &str,
         session_id: &str,
         tab_id: &str,
         ws_url: &str,
@@ -330,18 +345,21 @@ impl WebPreviewManager {
             .parse::<Uri>()
             .map_err(|_| WorkspaceError::InvalidPath("浏览器调试地址无效".into()))?;
         let (_, req_target_id) = Self::parse_page_target(&endpoint)?;
+        self.verify_or_claim_target_owner(&req_target_id, owner_id)?;
+        let tab_key = (conn_id, tab_id.to_owned());
         let (cancel, mut cancelled) = oneshot::channel();
         let generation = {
             let map = self.cdp_tabs.lock().await;
             let mut pending = self.pending.lock().await;
             pending.retain(|_, req| !req.cancel.is_closed());
-            check_cdp_limits(&map, session_id, tab_id)?;
+            check_cdp_limits(&map, conn_id, session_id, tab_id)?;
             let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
             pending.insert(
-                tab_id.to_owned(),
+                tab_key.clone(),
                 PendingAttach {
                     generation,
                     conn_id,
+                    owner_id: owner_id.to_owned(),
                     session_id: session_id.to_owned(),
                     target_id: req_target_id,
                     cancel,
@@ -359,22 +377,24 @@ impl WebPreviewManager {
             let mut map = self.cdp_tabs.lock().await;
             let mut pending = self.pending.lock().await;
             if !pending
-                .get(tab_id)
+                .get(&tab_key)
                 .is_some_and(|req| req.generation == generation)
             {
                 return Err(superseded());
             }
-            pending.remove(tab_id);
+            pending.remove(&tab_key);
             let (ws_stream, port, target_id) = result?;
             self.verify_port(port)?;
-            check_cdp_limits(&map, session_id, tab_id)?;
+            self.verify_or_claim_target_owner(&target_id, owner_id)?;
+            check_cdp_limits(&map, conn_id, session_id, tab_id)?;
             let frames = self.web_frames(conn_id).await;
             frames.attach(generation, tab_id);
             map.insert(
-                tab_id.to_owned(),
+                tab_key.clone(),
                 CdpSessionHandle {
                     conn_id,
                     generation,
+                    owner_id: owner_id.to_owned(),
                     session_id: session_id.to_owned(),
                     target_id: target_id.clone(),
                     ctrl_tx,
@@ -383,12 +403,16 @@ impl WebPreviewManager {
             );
             (frames, ws_stream, port, target_id)
         };
-        self.quota.lock().await.touch_tab(&target_id, now_millis());
+        self.quota
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .touch_tab(&target_id, now_millis());
 
         let mgr = self.clone();
         let tabs = Arc::clone(&self.cdp_tabs);
         let sid = session_id.to_owned();
         let tid = tab_id.to_owned();
+        let drop_key = tab_key;
 
         let tx = self.ephemeral_tx.clone();
         tokio::spawn(async move {
@@ -407,10 +431,13 @@ impl WebPreviewManager {
             .await;
             {
                 let mut map = tabs.lock().await;
-                if !map.get(&tid).is_some_and(|h| h.generation == generation) {
+                if !map
+                    .get(&drop_key)
+                    .is_some_and(|h| h.generation == generation)
+                {
                     return;
                 }
-                map.remove(&tid);
+                map.remove(&drop_key);
                 if matches!(exit, CdpLoopExit::Normal)
                     || mgr.last_port.load(Ordering::Relaxed) != port
                 {
@@ -439,20 +466,40 @@ impl WebPreviewManager {
         Ok(())
     }
 
+    /// 预检 `(conn_id, tab_id)` 是否已附着且归属 `session_id`（避免路径探测 oracle）。
+    pub async fn verify_attached_tab(
+        &self,
+        conn_id: uuid::Uuid,
+        tab_id: &str,
+        session_id: &str,
+    ) -> Result<(), WorkspaceError> {
+        let map = self.cdp_tabs.lock().await;
+        let handle = map
+            .get(&(conn_id, tab_id.to_owned()))
+            .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?;
+        if handle.session_id != session_id {
+            return Err(WorkspaceError::InvalidPath(
+                "安全限制：无权操作其他会话或连接的浏览器标签".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) async fn cdp_ctrl(
         &self,
+        conn_id: uuid::Uuid,
         tab_id: &str,
-        caller: Option<(uuid::Uuid, &str)>,
+        expected_session_id: Option<&str>,
         control: CdpControl,
     ) -> Result<(), WorkspaceError> {
         self.touch_activity();
         let target_id = {
             let map = self.cdp_tabs.lock().await;
             let handle = map
-                .get(tab_id)
+                .get(&(conn_id, tab_id.to_owned()))
                 .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?;
-            if let Some((conn_id, session_id)) = caller
-                && (handle.conn_id != conn_id || handle.session_id != session_id)
+            if let Some(session_id) = expected_session_id
+                && handle.session_id != session_id
             {
                 return Err(WorkspaceError::InvalidPath(
                     "安全限制：无权操作其他会话或连接的浏览器标签".into(),
@@ -466,7 +513,10 @@ impl WebPreviewManager {
             touch_lru.then(|| handle.target_id.clone())
         };
         if let Some(tid) = target_id {
-            self.quota.lock().await.touch_tab(&tid, now_millis());
+            self.quota
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .touch_tab(&tid, now_millis());
         }
         Ok(())
     }
@@ -487,17 +537,10 @@ impl WebPreviewManager {
     }
 
     pub async fn cdp_detach_for_conn(&self, conn_id: uuid::Uuid, tab_id: &str) {
+        let key = (conn_id, tab_id.to_owned());
         let mut map = self.cdp_tabs.lock().await;
-        let mut pending = self.pending.lock().await;
-        if pending
-            .get(tab_id)
-            .is_some_and(|req| req.conn_id == conn_id)
-        {
-            pending.remove(tab_id);
-        }
-        if map.get(tab_id).is_some_and(|h| h.conn_id == conn_id) {
-            map.remove(tab_id);
-        }
+        self.pending.lock().await.remove(&key);
+        map.remove(&key);
     }
 }
 

@@ -222,6 +222,37 @@ impl SnapshotStore {
         found
     }
 
+    /// 停机取消专用落盘：若旧快照元数据超限导致常规编码报 `InvalidData`，自动裁剪超长字段确保 `stop()` 永不被锁死。
+    pub(super) async fn write_stop_snapshot(
+        &self,
+        session_id: String,
+        mut snapshot: SessionSnapshot,
+    ) -> io::Result<()> {
+        match self
+            .write_or_remove(session_id.clone(), Some(snapshot.clone()))
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                for rec in &mut snapshot.tasks {
+                    rec.log.clear();
+                    if let Some(p) = rec.wake_pending.as_mut()
+                        && p.len() > 1024
+                    {
+                        let (tail, _) = super::guard::truncate_utf8_tail(p, 1024);
+                        *p = tail.to_owned();
+                    }
+                    if rec.command.len() > 1024 {
+                        let (tail, _) = super::guard::truncate_utf8_tail(&rec.command, 1024);
+                        rec.command = tail.to_owned();
+                    }
+                }
+                self.write_or_remove(session_id, Some(snapshot)).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     pub(super) fn load_session_sync(
         &self,
         session_id: &str,

@@ -528,7 +528,7 @@ mod tests {
         assert!(first.ws_url.starts_with(&ws_prefix));
         let vp = crate::workspace::CdpViewport::from_request(1280, 800, Some(2), Some(false));
         let frames = mgr.web_frames(uuid::Uuid::nil()).await;
-        mgr.cdp_attach(uuid::Uuid::nil(), "s1", "t1", &first.ws_url, vp)
+        mgr.cdp_attach(uuid::Uuid::nil(), "s1", "s1", "t1", &first.ws_url, vp)
             .await
             .expect("cdp_attach");
 

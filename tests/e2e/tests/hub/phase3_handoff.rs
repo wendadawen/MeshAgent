@@ -1,4 +1,4 @@
-//! 第 3 阶段端到端测试：会话中途无损切换 Agent 上下文交接 + 厂商额度来源。
+//! 第 3 阶段端到端测试：会话中途切换 Agent（不注入复杂历史转录正文）+ 厂商额度来源。
 
 use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, send_text, wait_for_event};
 use mesh_protocol::{Command, Event, ModelSelection, ProviderKind, Reply};

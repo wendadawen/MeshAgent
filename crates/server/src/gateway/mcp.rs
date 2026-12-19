@@ -2,7 +2,7 @@
 
 use mesh_protocol::{ErrorCode, ErrorPayload, ExternalMcpServer};
 
-use crate::sessions::TEAM_MCP_NAME;
+use crate::sessions::{BROWSER_MCP_NAME, TEAM_MCP_NAME};
 use crate::workspace::BG_MCP_NAME;
 
 /// 禁止外部 MCP 通过环境变量向宿主机子进程注入动态链接器或进程劫持变量。
@@ -16,7 +16,7 @@ const FORBIDDEN_ENV_KEYS: &[&str] = &[
     "DYLD_FORCE_FLAT_NAMESPACE",
 ];
 
-const RESERVED_MCP_PREFIXES: &[&str] = &[TEAM_MCP_NAME, BG_MCP_NAME];
+const RESERVED_MCP_PREFIXES: &[&str] = &[TEAM_MCP_NAME, BG_MCP_NAME, BROWSER_MCP_NAME];
 
 /// 规范化并严格校验外部 MCP 配置，防止与内置总控名称碰撞或向驱动注入非法参数。
 pub(crate) fn validate_and_normalize_mcp(
@@ -152,6 +152,10 @@ mod tests {
             "MESH_BG",
             "mesh_bg_runner",
             "mesh_bg-2",
+            "browser",
+            "BROWSER",
+            "browser_extra",
+            "browser-v2",
         ] {
             assert!(
                 validate_and_normalize_mcp(server(bad)).is_err(),
@@ -159,7 +163,6 @@ mod tests {
             );
         }
         assert!(validate_and_normalize_mcp(server("my_mcp")).is_ok());
-        assert!(validate_and_normalize_mcp(server("browser")).is_ok());
     }
 
     #[test]

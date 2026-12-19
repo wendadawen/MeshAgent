@@ -16,8 +16,7 @@ use super::{
 };
 use crate::workspace::web_dialog::{
     build_apply_select_expr, handle_js_dialog_params, parse_file_chooser_intercepted,
-    parse_js_dialog_opening, parse_select_probe_result, validate_file_input_paths,
-    validate_file_input_paths_async,
+    parse_js_dialog_opening, parse_select_probe_result, validate_file_input_paths_async,
 };
 
 fn target(id: &str, url: &str) -> CdpTargetInfo {
@@ -110,13 +109,28 @@ fn control_registry_locks_writes_and_allows_reads() {
         "Input.insertText",
         "Page.navigate",
         "Page.reload",
+        "Page.captureScreenshot",
+        "Page.getResourceContent",
         "Page.handleJavaScriptDialog",
         "DOM.setFileInputFiles",
+        "DOM.getOuterHTML",
+        "DOM.getAttributes",
+        "DOM.requestChildNodes",
         "Target.createTarget",
         "Target.closeTarget",
+        "Target.getTargets",
+        "Target.getTargetInfo",
+        "Target.attachToTarget",
+        "Target.detachFromTarget",
+        "Target.setAutoAttach",
         "Target.sendMessageToTarget",
         "Runtime.evaluate",
         "Runtime.callFunctionOn",
+        "Runtime.getProperties",
+        "Runtime.releaseObject",
+        "Runtime.releaseObjectGroup",
+        "Network.enable",
+        "Network.getResponseBody",
         "Network.setCookie",
         "Storage.clearDataForOrigin",
         "DOMStorage.setDOMStorageItem",
@@ -124,17 +138,15 @@ fn control_registry_locks_writes_and_allows_reads() {
     ] {
         assert!(
             is_cdp_write_method(write_method),
-            "人工锁期间必须拦截写/执行方法 {write_method}"
+            "人工锁期间必须拦截写/执行/高敏方法 {write_method}"
         );
     }
     for read_method in [
         "Page.enable",
-        "Page.captureScreenshot",
         "Accessibility.getFullAXTree",
         "DOM.getDocument",
         "DOM.describeNode",
-        "Target.getTargets",
-        "Target.attachToTarget",
+        "Target.setDiscoverTargets",
         "Runtime.enable",
         "Page.getNavigationHistory",
         "Console.enable",
@@ -234,8 +246,8 @@ fn session_tab_quota_reuses_blank_and_evicts_lru_idle_tabs() {
     assert!(q2.owner_of("e-0").is_none());
 }
 
-#[test]
-fn cdp_dialog_select_and_file_chooser_helpers_roundtrip_and_confine_paths() {
+#[tokio::test]
+async fn cdp_dialog_select_and_file_chooser_helpers_roundtrip_and_confine_paths() {
     let ev = parse_js_dialog_opening(
         "tab-1",
         &json!({"type":"prompt","message":"请输入名称","defaultPrompt":"默认","url":"https://a.test"}),
@@ -300,19 +312,38 @@ fn cdp_dialog_select_and_file_chooser_helpers_roundtrip_and_confine_paths() {
     std::fs::write(&ok_file, "ok").unwrap();
     std::fs::write(&bad_file, "secret").unwrap();
 
-    let validated = validate_file_input_paths(&root, &["docs/a.txt".into()]).unwrap();
+    let validated =
+        validate_file_input_paths_async(root.clone(), outside.clone(), vec!["docs/a.txt".into()])
+            .await
+            .unwrap();
     assert_eq!(validated.len(), 1);
-    assert!(validate_file_input_paths(&root, &["../secret.txt".into()]).is_err());
-    assert!(validate_file_input_paths(&root, &[bad_file.to_string_lossy().into_owned()]).is_err());
-    assert!(validate_file_input_paths(&root, &["docs".into()]).is_err());
-    assert!(validate_file_input_paths(&root, &[]).is_err());
+    for denied in [
+        vec!["../secret.txt".into()],
+        vec![bad_file.to_string_lossy().into_owned()],
+        vec!["docs".into()],
+        vec![],
+    ] {
+        assert!(
+            validate_file_input_paths_async(root.clone(), outside.clone(), denied)
+                .await
+                .is_err()
+        );
+    }
 
     // 敏感凭据与 `.git/` 内部文件即便在工作区内也必须被拦截。
     std::fs::write(root.join(".env"), "SECRET=1").unwrap();
     std::fs::create_dir_all(root.join(".git")).unwrap();
     std::fs::write(root.join(".git/config"), "[core]").unwrap();
-    assert!(validate_file_input_paths(&root, &[".env".into()]).is_err());
-    assert!(validate_file_input_paths(&root, &[".git/config".into()]).is_err());
+    assert!(
+        validate_file_input_paths_async(root.clone(), outside.clone(), vec![".env".into()])
+            .await
+            .is_err()
+    );
+    assert!(
+        validate_file_input_paths_async(root.clone(), outside.clone(), vec![".git/config".into()])
+            .await
+            .is_err()
+    );
 
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&outside);

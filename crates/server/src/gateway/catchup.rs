@@ -91,7 +91,13 @@ impl<'a> CatchupPage<'a> {
             if *skip != Some(true) && !self.budget.try_consume(env) {
                 let target = match target_seq {
                     Some(t) => t.max(cursor),
-                    None => state.store.latest_seq().await.unwrap_or(cursor).max(cursor),
+                    None => match state.store.latest_seq().await {
+                        Ok(latest) => latest.max(cursor),
+                        Err(err) => {
+                            tracing::warn!("查询最新序号失败，断开连接以待客户端续传: {err}");
+                            return (cursor, false, true);
+                        }
+                    },
                 };
                 tracing::info!(
                     cursor,

@@ -21,15 +21,13 @@ async fn session_root_dir(state: &AppState, session_id: &str) -> Result<PathBuf,
         .map_err(ErrorPayload::from)
 }
 
-async fn active_session_cwds(state: &AppState) -> Vec<String> {
-    state
+async fn active_session_cwds(state: &AppState) -> Result<Vec<String>, ErrorPayload> {
+    let sessions = state
         .sessions
         .list_sessions(false, None)
         .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|s| s.cwd)
-        .collect()
+        .map_err(ErrorPayload::from)?;
+    Ok(sessions.into_iter().filter_map(|s| s.cwd).collect())
 }
 
 /// 根会话归档时释放托管后台任务、凭据、CDP 代理归属、在途网页推流与干净的受管 Worktree。
@@ -47,14 +45,12 @@ pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str, comm
     if let Some(proxy) = &state.web_proxy {
         proxy.revoke_owner(session_id);
     }
-    state.clear_web_tab_owners_for_session(session_id);
     tokio::join!(state.web_preview.detach_for_session(session_id), async {
         state.bg_tasks.stop_for_session(session_id).await;
         match state.store.list_child_sessions(session_id, true).await {
             Ok(children) => {
                 for child in children {
                     state.bg_mcp.revoke_session(&child.id);
-                    state.clear_web_tab_owners_for_session(&child.id);
                     state.bg_tasks.stop_for_session(&child.id).await;
                     state.web_preview.detach_for_session(&child.id).await;
                 }
@@ -66,11 +62,21 @@ pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str, comm
         && session.parent_id.is_none()
         && let Some(cwd) = session.cwd.as_deref().filter(|s| !s.trim().is_empty())
     {
-        let active_cwds = active_session_cwds(state).await;
-        match worktree::cleanup_archived_worktree(Path::new(cwd), &active_cwds).await {
-            Ok((true, _)) => tracing::info!(session_id, cwd, "已安全回收归档会话的受管 Worktree"),
-            Ok((false, _)) => {}
-            Err(err) => tracing::warn!(session_id, cwd, "回收归档会话受管 Worktree 失败: {err}"),
+        match active_session_cwds(state).await {
+            Ok(active_cwds) => {
+                match worktree::cleanup_archived_worktree(Path::new(cwd), &active_cwds).await {
+                    Ok((true, _)) => {
+                        tracing::info!(session_id, cwd, "已安全回收归档会话的受管 Worktree")
+                    }
+                    Ok((false, _)) => {}
+                    Err(err) => {
+                        tracing::warn!(session_id, cwd, "回收归档会话受管 Worktree 失败: {err}")
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(session_id, cwd, %err, "查询活跃会话工作目录失败，中止归档 Worktree 回收");
+            }
         }
     }
 }
@@ -225,7 +231,10 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
-            let cwds = active_session_cwds(state).await;
+            let cwds = match active_session_cwds(state).await {
+                Ok(cwds) => cwds,
+                Err(err) => return fail(err),
+            };
             match state.git.list_worktrees(&root, &cwds).await {
                 Ok(worktrees) => ok(Reply::WorkspaceWorktrees { worktrees }),
                 Err(err) => fail(err),
@@ -280,6 +289,14 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
                     .set_session_cwd(&session_id, info.path.clone())
                     .await
                 {
+                    if let Err(rollback_err) =
+                        state.git.remove_worktree(&root, &info.path, &[]).await
+                    {
+                        tracing::warn!(
+                            path = %info.path,
+                            "绑定 Worktree 失败后回滚删除失败: {rollback_err}"
+                        );
+                    }
                     return fail(err);
                 }
                 info.active_sessions = info.active_sessions.saturating_add(1);
@@ -291,7 +308,10 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
-            let cwds = active_session_cwds(state).await;
+            let cwds = match active_session_cwds(state).await {
+                Ok(cwds) => cwds,
+                Err(err) => return fail(err),
+            };
             match state.git.remove_worktree(&root, &path, &cwds).await {
                 Ok((removed, reason)) => ok(Reply::WorkspaceWorktreeRemoved { removed, reason }),
                 Err(err) => fail(err),
@@ -302,7 +322,10 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
-            let cwds = active_session_cwds(state).await;
+            let cwds = match active_session_cwds(state).await {
+                Ok(cwds) => cwds,
+                Err(err) => return fail(err),
+            };
             match state.git.prune_worktrees(&root, &cwds).await {
                 Ok((removed, skipped)) => ok(Reply::WorkspaceWorktreePruned { removed, skipped }),
                 Err(err) => fail(err),

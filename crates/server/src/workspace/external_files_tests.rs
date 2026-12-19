@@ -105,55 +105,6 @@ fn sensitive_path_blocks_credentials_and_hub_internals() {
 }
 
 #[test]
-fn canvas_reference_is_scoped_to_exact_project_and_plain_files()
--> Result<(), Box<dyn std::error::Error>> {
-    let scratch = std::env::temp_dir().join(format!("mesh-canvas-{}", uuid::Uuid::new_v4()));
-    let home = scratch.join("home");
-    let project = scratch.join("project.v1");
-    std::fs::create_dir_all(&home)?;
-    std::fs::create_dir_all(&project)?;
-    let canonical_project = std::fs::canonicalize(&project)?;
-    let key: String = to_slash_string(&canonical_project)
-        .trim_start_matches('/')
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let canvas_dir = std::fs::canonicalize(&home)?
-        .join(".cursor/projects")
-        .join(key)
-        .join("canvases");
-    std::fs::create_dir_all(&canvas_dir)?;
-    let source = canvas_dir.join("analysis.canvas.tsx");
-    std::fs::write(&source, "export default function Canvas() {}")?;
-    let data = canvas_dir.join("analysis.canvas.data.json");
-    assert_eq!(
-        cursor_canvas_artifact_in(&source, &project, &home),
-        Some((source.clone(), source.clone()))
-    );
-    assert_eq!(
-        cursor_canvas_artifact_in(&data, &project, &home),
-        Some((data.clone(), source.clone()))
-    );
-    assert!(cursor_canvas_artifact_in(&canvas_dir.join("auth.json"), &project, &home).is_none());
-    assert!(cursor_canvas_artifact_in(&source, &home, &home).is_none());
-    #[cfg(unix)]
-    {
-        let private = home.join("private.txt");
-        std::fs::write(&private, "private")?;
-        std::os::unix::fs::symlink(&private, &data)?;
-        assert!(cursor_canvas_artifact_in(&data, &project, &home).is_none());
-    }
-    std::fs::remove_dir_all(&scratch)?;
-    Ok(())
-}
-
-#[test]
 fn encoded_report_directory_allows_only_its_own_images() {
     let path = Path::new("/tmp/report space/chart.png");
     let raw = "/tmp/report space/chart.png";

@@ -253,63 +253,6 @@ pub(crate) fn is_sensitive_path(path: &Path, data_dir: &Path) -> bool {
     PathPolicy::new(data_dir).is_sensitive(path)
 }
 
-/// Cursor 画布仅由所属项目的会话显式引用后读取。只识别固定目录中的单个画布源文件及其数据文件。
-/// 返回规范化后的候选文件路径和对应的源文件；不把整个编辑器目录加入通用产物白名单。
-pub fn cursor_canvas_artifact(requested: &Path, project_root: &Path) -> Option<(PathBuf, PathBuf)> {
-    cursor_canvas_artifact_in(requested, project_root, &home_dir().ok()?)
-}
-
-fn cursor_canvas_artifact_in(
-    requested: &Path,
-    project_root: &Path,
-    home: &Path,
-) -> Option<(PathBuf, PathBuf)> {
-    let name = requested.file_name()?.to_str()?;
-    if name.starts_with('.') {
-        return None;
-    }
-    let source_name = if name.ends_with(".canvas.tsx") {
-        name.to_owned()
-    } else {
-        format!("{}.canvas.tsx", name.strip_suffix(".canvas.data.json")?)
-    };
-    let home = std::fs::canonicalize(home).ok()?;
-    let project = std::fs::canonicalize(project_root).ok()?;
-    // Cursor 使用工作区路径的目录键（分隔符与版本号中的点转换为连字符）。
-    let key: String = project
-        .to_str()?
-        .replace('\\', "/")
-        .trim_start_matches('/')
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let directory = home.join(".cursor/projects").join(key).join("canvases");
-    let canonical_directory = std::fs::canonicalize(&directory).ok()?;
-    if canonical_directory != directory
-        || std::fs::canonicalize(requested.parent()?).ok()? != canonical_directory
-    {
-        return None;
-    }
-    let source = directory.join(source_name);
-    if std::fs::canonicalize(&source).ok()? != source || !source.is_file() {
-        return None;
-    }
-    let target = directory.join(name);
-    // 允许合法画布的数据文件尚未创建；若存在则必须是原目录中的普通文件。
-    match std::fs::symlink_metadata(&target) {
-        Ok(meta) if meta.is_file() && std::fs::canonicalize(&target).ok()? == target => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        _ => return None,
-    }
-    Some((target, source))
-}
-
 fn is_path_body_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\' | '%' | '~')
 }
@@ -342,7 +285,7 @@ fn contains_path_with_boundary(text: &str, needle: &str) -> bool {
     false
 }
 
-fn candidate_path_needles(canon_path: &Path, raw_path: &str, home: Option<&Path>) -> Vec<String> {
+fn candidate_path_needles(canon_path: &Path, home: Option<&Path>) -> Vec<String> {
     let mut out = Vec::new();
     let push_unique = |out: &mut Vec<String>, s: String| {
         if !s.is_empty() && !out.contains(&s) {
@@ -353,10 +296,6 @@ fn candidate_path_needles(canon_path: &Path, raw_path: &str, home: Option<&Path>
     push_unique(&mut out, canon_str.clone());
     if let Some(stripped) = canon_str.strip_prefix("/private/") {
         push_unique(&mut out, format!("/{stripped}"));
-    }
-    let raw_norm = raw_path.trim().replace('\\', "/");
-    if !raw_norm.is_empty() && !raw_norm.contains("..") {
-        push_unique(&mut out, raw_norm);
     }
     if let Some(home) = home
         && let Ok(rel) = canon_path.strip_prefix(home)
@@ -385,15 +324,15 @@ pub(crate) struct MentionPaths {
 }
 
 impl MentionPaths {
-    pub(crate) fn new(path: &Path, raw: &str) -> Self {
+    pub(crate) fn new(path: &Path) -> Self {
         let home = home_dir()
             .ok()
             .map(|dir| std::fs::canonicalize(&dir).unwrap_or(dir));
-        let needles = candidate_path_needles(path, raw, home.as_deref());
+        let needles = candidate_path_needles(path, home.as_deref());
         let dir_prefixes = if is_preview_image_path(path)
             && let Some(parent) = path.parent()
         {
-            candidate_path_needles(parent, "", home.as_deref())
+            candidate_path_needles(parent, home.as_deref())
                 .into_iter()
                 .map(|p| format!("{}/", p.trim_end_matches('/')))
                 .collect()
@@ -406,61 +345,76 @@ impl MentionPaths {
         }
     }
 
-    /// 图片允许引用精确同目录下的 Markdown 或 HTML 文档。
-    pub(crate) fn matches(&self, texts: &[String]) -> bool {
-        if texts.iter().any(|text| {
-            self.needles
-                .iter()
-                .any(|n| contains_path_with_boundary(text, n))
-        }) {
+    /// 返回候选路径的最大字节长度（用于流式滚动窗口的重叠保留）。
+    pub(crate) fn max_needle_bytes(&self) -> usize {
+        self.needles
+            .iter()
+            .chain(&self.dir_prefixes)
+            .map(String::len)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(256)
+    }
+
+    /// 对单段文本执行边界匹配与精确同目录 Markdown/HTML 匹配（支持流式滚动窗口）。
+    pub(crate) fn matches_text(&self, text: &str) -> bool {
+        if self
+            .needles
+            .iter()
+            .any(|n| contains_path_with_boundary(text, n))
+        {
             return true;
         }
-        for text in texts {
-            for prefix in &self.dir_prefixes {
-                let mut offset = 0;
-                while let Some(rel) = text[offset..].find(prefix.as_str()) {
-                    let idx = offset + rel;
-                    let rest = &text[idx + prefix.len()..];
-                    let boundary = text[..idx]
-                        .chars()
-                        .next_back()
-                        .is_none_or(|c| !is_path_body_char(c));
-                    let token: String = rest
-                        .chars()
-                        .take_while(|c| {
-                            !c.is_whitespace() && !matches!(c, ')' | ']' | '"' | '\'' | '>' | '#')
-                        })
-                        .collect();
-                    // 严禁跨子目录匹配（防止提及 /a/b/doc.md 时放行祖先目录 /a/secret.png）
-                    let lower = token.to_ascii_lowercase();
-                    if boundary
-                        && !token.contains('/')
-                        && !token.contains('\\')
-                        && !lower.contains("%2f")
-                        && !lower.contains("%5c")
-                        && (lower.ends_with(".md")
-                            || lower.ends_with(".markdown")
-                            || lower.ends_with(".mdx")
-                            || lower.ends_with(".html")
-                            || lower.ends_with(".htm"))
-                    {
-                        return true;
-                    }
-                    offset = idx + prefix.len();
+        for prefix in &self.dir_prefixes {
+            let mut offset = 0;
+            while let Some(rel) = text[offset..].find(prefix.as_str()) {
+                let idx = offset + rel;
+                let rest = &text[idx + prefix.len()..];
+                let boundary = text[..idx]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !is_path_body_char(c));
+                let token: String = rest
+                    .chars()
+                    .take_while(|c| {
+                        !c.is_whitespace() && !matches!(c, ')' | ']' | '"' | '\'' | '>' | '#')
+                    })
+                    .collect();
+                // 严禁跨子目录匹配（防止提及 /a/b/doc.md 时放行祖先目录 /a/secret.png）
+                let lower = token.to_ascii_lowercase();
+                if boundary
+                    && !token.contains('/')
+                    && !token.contains('\\')
+                    && !lower.contains("%2f")
+                    && !lower.contains("%5c")
+                    && (lower.ends_with(".md")
+                        || lower.ends_with(".markdown")
+                        || lower.ends_with(".mdx")
+                        || lower.ends_with(".html")
+                        || lower.ends_with(".htm"))
+                {
+                    return true;
                 }
+                offset = idx + prefix.len();
             }
         }
         false
+    }
+
+    /// 图片允许引用精确同目录下的 Markdown 或 HTML 文档。
+    #[cfg(test)]
+    pub(crate) fn matches(&self, texts: &[String]) -> bool {
+        texts.iter().any(|text| self.matches_text(text))
     }
 }
 
 #[cfg(test)]
 pub(crate) fn is_path_mentioned_in_texts(
     canon_path: &Path,
-    raw_path: &str,
+    _raw_path: &str,
     texts: &[String],
 ) -> bool {
-    MentionPaths::new(canon_path, raw_path).matches(texts)
+    MentionPaths::new(canon_path).matches(texts)
 }
 
 #[cfg(test)]

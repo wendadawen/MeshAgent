@@ -308,7 +308,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
       case "read_server_log":
         return {
           type: "server_log",
-          path: "/Users/me/.meshagent/server.log",
+          path: "/Users/me/.meshagent/v4/server.log",
           content: "2026-12-08T07:00:00Z INFO mesh_server: MeshAgent Hub 已启动\n",
           truncated: false,
           size_bytes: 68,

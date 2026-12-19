@@ -38,10 +38,15 @@ fn token_book_issues_reuses_resolves_and_revokes() -> Result<(), std::io::Error>
     let a = book
         .ensure("a/1", &dir.0, "team-", 1)
         .ok_or(std::io::ErrorKind::Other)?;
-    assert_eq!(
-        a.file_name().and_then(|n| n.to_str()),
-        Some("team-a_1.token")
-    );
+    let a_name = a
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(std::io::ErrorKind::Other)?;
+    assert!(a_name.starts_with("team-") && a_name.ends_with(".token"));
+    let a_underscore = book
+        .ensure("a_1", &dir.0, "team-", 3)
+        .ok_or(std::io::ErrorKind::Other)?;
+    assert_ne!(a, a_underscore, "不同键不得因字符折叠发生文件名碰撞");
     let token = std::fs::read_to_string(&a)?;
     let b = book
         .ensure("b", &dir.0, "team-", 2)

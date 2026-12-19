@@ -307,7 +307,11 @@ pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Val
                 ),
             ]
         }
-        WebCdpInputEvent::Text { text } => vec![("Input.insertText", json!({ "text": text }))],
+        WebCdpInputEvent::Text { text } => {
+            const MAX_INSERT_TEXT_CHARS: usize = 16_384;
+            let bounded: String = text.chars().take(MAX_INSERT_TEXT_CHARS).collect();
+            vec![("Input.insertText", json!({ "text": bounded }))]
+        }
     }
 }
 

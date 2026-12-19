@@ -17,6 +17,7 @@ use crate::workspace::web::WebFrames;
 /// 交错补齐单步批量上限，确保大积压重连期间及时让出给入站心跳、紧急指令与撤销。
 const CATCHUP_CHUNK_LIMIT: u32 = 16;
 const VISIBLE_SEQ_SCAN_PAGE: u32 = 64;
+const MAX_VISIBLE_SEQ_SCAN_PAGES: usize = 32;
 const CHILD_CACHE_CAP: usize = 512;
 const CONTROL_QUEUE_CAP: usize = 64;
 const DATA_QUEUE_CAP: usize = 64;
@@ -25,10 +26,11 @@ const DATA_QUEUE_CAP: usize = 64;
 mod stream_filter;
 pub(super) use stream_filter::CatchupBudget;
 
-/// 单连接级子会话归属缓存：全局流仅推送子会话的状态、审批、提问与协作进度，不广播其海量正文与工具输出。
+/// 单连接级子会话归属 LRU 缓存：全局流仅推送子会话的状态、审批、提问与协作进度，不广播其海量正文与工具输出。
 #[derive(Default)]
 pub(super) struct ChildSessionCache {
-    entries: HashMap<String, bool>,
+    entries: HashMap<String, (bool, u64)>,
+    tick: u64,
 }
 
 impl ChildSessionCache {
@@ -48,12 +50,14 @@ impl ChildSessionCache {
     }
 
     async fn is_child(&mut self, state: &AppState, sid: &str) -> bool {
-        if let Some(&is_child) = self.entries.get(sid) {
-            return is_child;
+        if let Some((is_child, last_used)) = self.entries.get_mut(sid) {
+            self.tick = self.tick.wrapping_add(1);
+            *last_used = self.tick;
+            return *is_child;
         }
         let Ok(session) = state.sessions.get_session(sid).await else {
-            // 存储瞬时报错不写入缓存，避免将子会话误标为顶层并持续泄露其海量正文事件。
-            return false;
+            // 存储瞬时报错 fail-closed（视为子会话跳过正文）且不写入缓存，防止子会话海量正文泄露。
+            return true;
         };
         let is_child = session.parent_id.is_some();
         self.record(sid, is_child);
@@ -61,10 +65,18 @@ impl ChildSessionCache {
     }
 
     fn record(&mut self, sid: &str, is_child: bool) {
-        if self.entries.len() >= CHILD_CACHE_CAP && !self.entries.contains_key(sid) {
-            self.entries.clear();
+        self.tick = self.tick.wrapping_add(1);
+        if self.entries.len() >= CHILD_CACHE_CAP
+            && !self.entries.contains_key(sid)
+            && let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&lru_key);
         }
-        self.entries.insert(sid.to_owned(), is_child);
+        self.entries.insert(sid.to_owned(), (is_child, self.tick));
     }
 }
 
@@ -428,7 +440,10 @@ async fn visible_latest_seq_with_budget(
     budget: usize,
 ) -> Result<u64, StoreError> {
     let mut through = raw_latest_seq;
-    while through > 0 {
+    for _ in 0..MAX_VISIBLE_SEQ_SCAN_PAGES {
+        if through == 0 {
+            break;
+        }
         let page = state
             .store
             .recent_event_headers(through, VISIBLE_SEQ_SCAN_PAGE)

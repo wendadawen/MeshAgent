@@ -1,64 +1,205 @@
-//! 幂等请求按键原子占位。首个请求失败或取消时，Drop 同步释放占位，等待者重新竞争。
+//! 幂等请求按键原子占位（带参数指纹校验与字节上限）。首个请求失败或取消时，Drop 同步释放占位，等待者重新竞争。
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mesh_protocol::Reply;
+use mesh_protocol::{ErrorCode, ErrorPayload, Reply, RpcResult};
 use tokio::sync::watch;
 
 const MAX_COMPLETED: usize = 256;
+const MAX_COMPLETED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SINGLE_ENTRY_BYTES: usize = 512 * 1024;
 const MAX_INFLIGHT: usize = 256;
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 const TTL: Duration = Duration::from_secs(300);
 
+pub(super) async fn join_detached(handle: tokio::task::JoinHandle<RpcResult>) -> RpcResult {
+    handle.await.unwrap_or_else(|err| {
+        RpcResult::Err(ErrorPayload::new(ErrorCode::Storage, err.to_string()))
+    })
+}
+
+/// 将服务端写操作脱离连接取消边界执行，并登记停机跟踪，确保落盘、回滚与广播完整收敛。
+pub(super) async fn run_detached<F>(tasks: &Arc<crate::gateway::DetachedTasks>, fut: F) -> RpcResult
+where
+    F: std::future::Future<Output = RpcResult> + Send + 'static,
+{
+    let permit = tasks.track();
+    join_detached(tokio::spawn(async move {
+        let _permit = permit;
+        fut.await
+    }))
+    .await
+}
+
+/// 先原子占位幂等键与参数指纹，再将占位句柄移入独立任务执行；断连只放弃等回包，服务端完成后自动封存结果。
+pub(super) async fn run_detached_idempotent<F>(
+    tasks: &Arc<crate::gateway::DetachedTasks>,
+    cache: &Arc<IdempotencyCache>,
+    key: Option<String>,
+    fingerprint: String,
+    fut: F,
+) -> RpcResult
+where
+    F: std::future::Future<Output = RpcResult> + Send + 'static,
+{
+    let reservation = match cache.reserve(key, fingerprint).await {
+        Ok(guard) => guard,
+        Err(ReserveOutcome::Hit(cached)) => return RpcResult::Ok(cached),
+        Err(ReserveOutcome::Conflict) => {
+            return RpcResult::Err(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                "幂等键已被不同参数的请求占用",
+            ));
+        }
+    };
+    run_detached(tasks, async move {
+        let result = fut.await;
+        if let RpcResult::Ok(reply) = &result {
+            reservation.complete(reply);
+        }
+        result
+    })
+    .await
+}
+
+pub(super) fn idem_key(raw: Option<&str>, prefix: &str) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|k| !k.is_empty() && k.len() <= MAX_IDEMPOTENCY_KEY_LEN)
+        .map(|k| format!("{prefix}:{k}"))
+}
+
+pub(super) fn idem_fingerprint<T: serde::Serialize>(value: &T) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(value).unwrap_or_default();
+    hex::encode(Sha256::digest(bytes))
+}
+
+pub(super) enum ReserveOutcome {
+    Hit(Box<Reply>),
+    Conflict,
+}
+
 enum Entry {
-    InFlight(watch::Sender<Option<Reply>>),
-    Completed(Instant, Box<Reply>),
+    InFlight {
+        fingerprint: String,
+        tx: watch::Sender<Option<Reply>>,
+    },
+    Completed {
+        at: Instant,
+        fingerprint: String,
+        bytes: usize,
+        reply: Box<Reply>,
+    },
+}
+
+#[derive(Default)]
+struct CacheInner {
+    entries: HashMap<String, Entry>,
+    total_bytes: usize,
+}
+
+impl CacheInner {
+    fn prune_expired(&mut self) {
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|_, entry| match entry {
+            Entry::Completed { at, bytes, .. } if at.elapsed() >= TTL => {
+                removed_bytes = removed_bytes.saturating_add(*bytes);
+                false
+            }
+            _ => true,
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+    }
+
+    fn evict_oldest_completed(&mut self) -> bool {
+        let oldest = self
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| match entry {
+                Entry::Completed { at, .. } => Some((key, *at)),
+                Entry::InFlight { .. } => None,
+            })
+            .min_by_key(|(_, at)| *at)
+            .map(|(key, _)| key.clone());
+        let Some(key) = oldest else {
+            return false;
+        };
+        if let Some(Entry::Completed { bytes, .. }) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        }
+        true
+    }
 }
 
 pub(crate) struct IdempotencyCache {
-    entries: Mutex<HashMap<String, Entry>>,
+    inner: Mutex<CacheInner>,
 }
 
 pub(super) struct Reservation {
     cache: Arc<IdempotencyCache>,
     key: Option<String>,
+    fingerprint: String,
 }
 
 impl IdempotencyCache {
     pub(super) fn new() -> Self {
         Self {
-            entries: Mutex::default(),
+            inner: Mutex::default(),
         }
     }
 
     pub(super) async fn reserve(
         self: &Arc<Self>,
         key: Option<String>,
-    ) -> Result<Reservation, Box<Reply>> {
+        fingerprint: String,
+    ) -> Result<Reservation, ReserveOutcome> {
         while let Some(k) = &key {
             let mut waiter = {
-                let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-                entries.retain(
-                    |_, entry| !matches!(entry, Entry::Completed(at, _) if at.elapsed() >= TTL),
-                );
-                match entries.get(k) {
-                    Some(Entry::Completed(at, reply)) if at.elapsed() < TTL => {
-                        return Err(reply.clone());
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.prune_expired();
+                match inner.entries.get(k) {
+                    Some(Entry::Completed {
+                        at,
+                        fingerprint: existing_fp,
+                        reply,
+                        ..
+                    }) if at.elapsed() < TTL => {
+                        if existing_fp != &fingerprint {
+                            return Err(ReserveOutcome::Conflict);
+                        }
+                        return Err(ReserveOutcome::Hit(reply.clone()));
                     }
-                    Some(Entry::InFlight(sender)) => sender.subscribe(),
+                    Some(Entry::InFlight {
+                        fingerprint: existing_fp,
+                        tx,
+                    }) => {
+                        if existing_fp != &fingerprint {
+                            return Err(ReserveOutcome::Conflict);
+                        }
+                        tx.subscribe()
+                    }
                     _ => {
-                        let inflight = entries
+                        let inflight = inner
+                            .entries
                             .values()
-                            .filter(|e| matches!(e, Entry::InFlight(_)))
+                            .filter(|e| matches!(e, Entry::InFlight { .. }))
                             .count();
                         if inflight >= MAX_INFLIGHT {
                             // 在途占位达上限时放弃缓存占位直接执行，避免断连重试打爆内存。
                             return Ok(Reservation {
                                 cache: Arc::clone(self),
                                 key: None,
+                                fingerprint,
                             });
                         }
-                        entries.insert(k.clone(), Entry::InFlight(watch::channel(None).0));
+                        inner.entries.insert(
+                            k.clone(),
+                            Entry::InFlight {
+                                fingerprint: fingerprint.clone(),
+                                tx: watch::channel(None).0,
+                            },
+                        );
                         break;
                     }
                 }
@@ -66,12 +207,13 @@ impl IdempotencyCache {
             if waiter.changed().await.is_ok()
                 && let Some(reply) = waiter.borrow().clone()
             {
-                return Err(Box::new(reply));
+                return Err(ReserveOutcome::Hit(Box::new(reply)));
             }
         }
         Ok(Reservation {
             cache: Arc::clone(self),
             key,
+            fingerprint,
         })
     }
 }
@@ -79,28 +221,39 @@ impl IdempotencyCache {
 impl Reservation {
     pub(super) fn complete(mut self, reply: &Reply) {
         let Some(key) = self.key.take() else { return };
-        let mut entries = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.retain(|_, entry| !matches!(entry, Entry::Completed(at, _) if at.elapsed() >= TTL));
-        let mut completed = 0;
-        let oldest = entries
-            .iter()
-            .filter_map(|(key, entry)| match entry {
-                Entry::Completed(at, _) => {
-                    completed += 1;
-                    Some((key, at))
-                }
-                Entry::InFlight(_) => None,
-            })
-            .min_by_key(|(_, at)| *at)
-            .map(|(key, _)| key.clone());
-        if completed >= MAX_COMPLETED
-            && let Some(oldest) = oldest
-        {
-            entries.remove(&oldest);
+        let bytes = serde_json::to_vec(reply)
+            .map(|v| v.len())
+            .unwrap_or(MAX_SINGLE_ENTRY_BYTES + 1);
+        let mut inner = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune_expired();
+        if bytes > MAX_SINGLE_ENTRY_BYTES {
+            if let Some(Entry::InFlight { tx, .. }) = inner.entries.remove(&key) {
+                let _ = tx.send(Some(reply.clone()));
+            }
+            return;
         }
-        if let Some(Entry::InFlight(tx)) = entries.insert(
+        loop {
+            let completed = inner
+                .entries
+                .values()
+                .filter(|e| matches!(e, Entry::Completed { .. }))
+                .count();
+            if completed < MAX_COMPLETED && inner.total_bytes + bytes <= MAX_COMPLETED_BYTES {
+                break;
+            }
+            if !inner.evict_oldest_completed() {
+                break;
+            }
+        }
+        inner.total_bytes = inner.total_bytes.saturating_add(bytes);
+        if let Some(Entry::InFlight { tx, .. }) = inner.entries.insert(
             key,
-            Entry::Completed(Instant::now(), Box::new(reply.clone())),
+            Entry::Completed {
+                at: Instant::now(),
+                fingerprint: self.fingerprint.clone(),
+                bytes,
+                reply: Box::new(reply.clone()),
+            },
         ) {
             let _ = tx.send(Some(reply.clone()));
         }
@@ -111,9 +264,10 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         if let Some(key) = &self.key {
             self.cache
-                .entries
+                .inner
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .entries
                 .remove(key);
         }
     }
@@ -124,18 +278,23 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn concurrent_waiters_share_success_and_retry_after_cancellation() {
+    async fn concurrent_waiters_share_success_and_reject_mismatched_fingerprint() {
         let cache = Arc::new(IdempotencyCache::new());
-        let reserve = || cache.reserve(Some("同键".into()));
-        let first = reserve().await.unwrap();
-        let mut next = std::pin::pin!(reserve());
+        let reserve = |fp: &str| cache.reserve(Some("同键".into()), fp.to_owned());
+        let first = reserve("fp-a").await.ok().unwrap();
+        assert!(matches!(
+            reserve("fp-b").await,
+            Err(ReserveOutcome::Conflict)
+        ));
+        let mut next = std::pin::pin!(reserve("fp-a"));
         assert!(futures_util::poll!(&mut next).is_pending());
         drop(first);
         let retry = tokio::time::timeout(Duration::from_secs(1), next)
             .await
             .unwrap()
+            .ok()
             .unwrap();
-        let mut waiter = std::pin::pin!(reserve());
+        let mut waiter = std::pin::pin!(reserve("fp-a"));
         assert!(futures_util::poll!(&mut waiter).is_pending());
         // 占位句柄可安全跨 tokio::spawn 移动并完成写入，唤醒并发等待者。
         tokio::spawn(async move {
@@ -146,8 +305,15 @@ mod tests {
         let shared = tokio::time::timeout(Duration::from_secs(1), waiter)
             .await
             .unwrap();
-        assert!(matches!(shared, Err(r) if matches!(*r, Reply::Ok)));
-        assert!(matches!(reserve().await, Err(r) if matches!(*r, Reply::Ok)));
+        assert!(matches!(shared, Err(ReserveOutcome::Hit(r)) if matches!(*r, Reply::Ok)));
+        assert!(matches!(
+            reserve("fp-a").await,
+            Err(ReserveOutcome::Hit(r)) if matches!(*r, Reply::Ok)
+        ));
+        assert!(matches!(
+            reserve("fp-b").await,
+            Err(ReserveOutcome::Conflict)
+        ));
     }
 
     async fn wait_event(

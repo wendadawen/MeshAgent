@@ -14,7 +14,9 @@ use mesh_transport::sanitize_relay_url_for_pairing;
 
 use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
-use crate::gateway::idempotency::IdempotencyCache;
+use crate::gateway::idempotency::{
+    idem_fingerprint, idem_key, join_detached, run_detached, run_detached_idempotent,
+};
 use crate::gateway::settings;
 use crate::gateway::workspace;
 use crate::sessions::{CreateSessionParams, SwitchAgentParams};
@@ -113,24 +115,36 @@ pub(crate) async fn dispatch(
             Ok(links) => ok(Reply::Links { links }),
             Err(error) => fail(error),
         },
-        Command::RenameCurrentLink { name } => match state.auth.rename_link(link_id, &name).await {
-            Ok(info) => {
-                notify_hub(state, HubScope::Links).await;
-                ok(Reply::Link(info))
-            }
-            Err(error) => fail(error),
-        },
+        Command::RenameCurrentLink { name } => {
+            let detached = Arc::clone(state);
+            let link_id = link_id.to_owned();
+            run_detached(&state.detached_tasks, async move {
+                match detached.auth.rename_link(&link_id, &name).await {
+                    Ok(info) => {
+                        notify_hub(&detached, HubScope::Links).await;
+                        ok(Reply::Link(info))
+                    }
+                    Err(error) => fail(error),
+                }
+            })
+            .await
+        }
         // 鉴权通过后由连接层在响应写出时发出停机通知。
         Command::StopHub => ok(Reply::Ok),
         Command::RevokeLink { link_id: target } => {
-            match state.auth.revoke_link(link_id, &target).await {
-                Ok(true) => {
-                    notify_hub(state, HubScope::Links).await;
-                    ok(Reply::Ok)
+            let detached = Arc::clone(state);
+            let link_id = link_id.to_owned();
+            run_detached(&state.detached_tasks, async move {
+                match detached.auth.revoke_link(&link_id, &target).await {
+                    Ok(true) => {
+                        notify_hub(&detached, HubScope::Links).await;
+                        ok(Reply::Ok)
+                    }
+                    Ok(false) => fail(ErrorPayload::new(ErrorCode::NotFound, target)),
+                    Err(error) => fail(error),
                 }
-                Ok(false) => fail(ErrorPayload::new(ErrorCode::NotFound, target)),
-                Err(error) => fail(error),
-            }
+            })
+            .await
         }
         Command::ListProviders { force_refresh } => {
             let providers = if force_refresh {
@@ -181,30 +195,37 @@ pub(crate) async fn dispatch(
             idempotency_key,
         } => {
             let key = idem_key(idempotency_key.as_deref(), &format!("create:{link_id}"));
+            let fp = idem_fingerprint(&("create", provider, &selection, &cwd, &title, permission));
             let detached = Arc::clone(state);
-            run_detached_idempotent(&state.detached_tasks, &state.idempotency, key, async move {
-                match detached
-                    .sessions
-                    .create_session(CreateSessionParams {
-                        provider,
-                        model: selection.model,
-                        effort: selection.effort,
-                        fast: selection.fast,
-                        thinking: selection.thinking,
-                        context_tier: selection.context_tier,
-                        cwd,
-                        title,
-                        permission,
-                    })
-                    .await
-                {
-                    Ok(session) => {
-                        model_prefs::remember_session_model(&detached, &session).await;
-                        ok(Reply::Session(Box::new(session)))
+            run_detached_idempotent(
+                &state.detached_tasks,
+                &state.idempotency,
+                key,
+                fp,
+                async move {
+                    match detached
+                        .sessions
+                        .create_session(CreateSessionParams {
+                            provider,
+                            model: selection.model,
+                            effort: selection.effort,
+                            fast: selection.fast,
+                            thinking: selection.thinking,
+                            context_tier: selection.context_tier,
+                            cwd,
+                            title,
+                            permission,
+                        })
+                        .await
+                    {
+                        Ok(session) => {
+                            model_prefs::remember_session_model(&detached, &session).await;
+                            ok(Reply::Session(Box::new(session)))
+                        }
+                        Err(error) => fail(error),
                     }
-                    Err(error) => fail(error),
-                }
-            })
+                },
+            )
             .await
         }
         Command::SwitchSessionAgent {
@@ -259,17 +280,24 @@ pub(crate) async fn dispatch(
                 idempotency_key.as_deref(),
                 &format!("send:{link_id}:{session_id}"),
             );
+            let fp = idem_fingerprint(&("send", &session_id, &text, &images, steer));
             let detached = Arc::clone(state);
-            run_detached_idempotent(&state.detached_tasks, &state.idempotency, key, async move {
-                match detached
-                    .sessions
-                    .send_message(&session_id, &text, images, steer)
-                    .await
-                {
-                    Ok((queued, queue_id)) => ok(Reply::MessageAccepted { queued, queue_id }),
-                    Err(error) => fail(error),
-                }
-            })
+            run_detached_idempotent(
+                &state.detached_tasks,
+                &state.idempotency,
+                key,
+                fp,
+                async move {
+                    match detached
+                        .sessions
+                        .send_message(&session_id, &text, images, steer)
+                        .await
+                    {
+                        Ok((queued, queue_id)) => ok(Reply::MessageAccepted { queued, queue_id }),
+                        Err(error) => fail(error),
+                    }
+                },
+            )
             .await
         }
         Command::PromoteQueuedMessage {
@@ -410,24 +438,32 @@ pub(crate) async fn dispatch(
                 Ok(item) => item,
                 Err(error) => return fail(error),
             };
-            if let Err(error) = state.store.save_external_mcp(&normalized).await {
-                return fail(error);
-            }
-            after_mcp_change(state).await
+            let detached = Arc::clone(state);
+            run_detached(&state.detached_tasks, async move {
+                if let Err(error) = detached.store.save_external_mcp(&normalized).await {
+                    return fail(error);
+                }
+                after_mcp_change(&detached).await
+            })
+            .await
         }
         Command::DeleteExternalMcp { name } => {
-            let trimmed = name.trim();
-            match state.store.delete_external_mcp(trimmed).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    return fail(ErrorPayload::new(
-                        ErrorCode::NotFound,
-                        format!("外部 MCP 不存在: {trimmed}"),
-                    ));
+            let detached = Arc::clone(state);
+            run_detached(&state.detached_tasks, async move {
+                let trimmed = name.trim();
+                match detached.store.delete_external_mcp(trimmed).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return fail(ErrorPayload::new(
+                            ErrorCode::NotFound,
+                            format!("外部 MCP 不存在: {trimmed}"),
+                        ));
+                    }
+                    Err(error) => return fail(error),
                 }
-                Err(error) => return fail(error),
-            }
-            after_mcp_change(state).await
+                after_mcp_change(&detached).await
+            })
+            .await
         }
         Command::ReadServerLog { tail_lines } => {
             let dir = PathBuf::from(&state.meta.data_dir);
@@ -466,60 +502,11 @@ pub(super) fn spawn_archive(
         let result = state.sessions.archive_session(&session_id, archived).await;
         if archived {
             workspace::cleanup_if_archived(&state, &session_id, result.is_ok()).await;
+        } else if result.is_ok() {
+            state.bg_tasks.reopen_session(&session_id);
         }
         session_reply(result)
     })
-}
-
-async fn join_detached(handle: tokio::task::JoinHandle<RpcResult>) -> RpcResult {
-    handle
-        .await
-        .unwrap_or_else(|err| fail(ErrorPayload::new(ErrorCode::Storage, err.to_string())))
-}
-
-/// 将服务端写操作脱离连接取消边界执行，并登记停机跟踪，确保落盘、回滚与广播完整收敛。
-async fn run_detached<F>(tasks: &Arc<crate::gateway::DetachedTasks>, fut: F) -> RpcResult
-where
-    F: Future<Output = RpcResult> + Send + 'static,
-{
-    let permit = tasks.track();
-    join_detached(tokio::spawn(async move {
-        let _permit = permit;
-        fut.await
-    }))
-    .await
-}
-
-/// 先原子占位幂等键，再将占位句柄移入独立任务执行；断连只放弃等回包，服务端完成后自动封存结果。
-async fn run_detached_idempotent<F>(
-    tasks: &Arc<crate::gateway::DetachedTasks>,
-    cache: &Arc<IdempotencyCache>,
-    key: Option<String>,
-    fut: F,
-) -> RpcResult
-where
-    F: Future<Output = RpcResult> + Send + 'static,
-{
-    let reservation = match cache.reserve(key).await {
-        Ok(guard) => guard,
-        Err(cached) => return RpcResult::Ok(cached),
-    };
-    run_detached(tasks, async move {
-        let result = fut.await;
-        if let RpcResult::Ok(reply) = &result {
-            reservation.complete(reply);
-        }
-        result
-    })
-    .await
-}
-
-const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
-
-fn idem_key(raw: Option<&str>, prefix: &str) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|k| !k.is_empty() && k.len() <= MAX_IDEMPOTENCY_KEY_LEN)
-        .map(|k| format!("{prefix}:{k}"))
 }
 
 fn session_reply(

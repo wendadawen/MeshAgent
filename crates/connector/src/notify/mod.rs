@@ -478,39 +478,7 @@ fn effective_session_id<'a>(envelope_sid: Option<&'a str>, event: &'a Event) -> 
 
 /// 系统通知只显示与 Link 一致的短文案，不把原始诊断信息送到锁屏。
 fn error_text(code: mesh_protocol::ErrorCode) -> &'static str {
-    use mesh_protocol::ErrorCode;
-    match code {
-        ErrorCode::Unauthorized => "本 Link 的凭证已失效，请重新配对",
-        ErrorCode::Forbidden => "本 Link 没有权限执行此操作",
-        ErrorCode::ProtocolMismatch => "Hub 与本 Link 版本不一致，请把两端更新到同一版本",
-        ErrorCode::Unsupported => "当前 Hub 版本不支持该操作，请更新 Hub",
-        ErrorCode::PairingCodeInvalid => "配对码无效或已被使用",
-        ErrorCode::PairingCodeExpired => "配对码已过期，请重新生成",
-        ErrorCode::PairingCodeLimit => "待使用的配对码太多，请稍后再生成",
-        ErrorCode::NotFound => "内容不存在或已被删除",
-        ErrorCode::SessionArchived => "会话已归档",
-        ErrorCode::SessionBusy => "会话正在生成，请稍后再试",
-        ErrorCode::RateLimited => "请求过于频繁，请稍后重试",
-        ErrorCode::SessionIdle => "当前没有正在生成的回答",
-        ErrorCode::PathNotFound => "目录或文件不存在",
-        ErrorCode::ProviderUnavailable => "Agent 暂时不可用",
-        ErrorCode::TurnFailed => "本轮执行失败",
-        ErrorCode::AgentConnection => "Agent 的 API 连接中断",
-        ErrorCode::AgentExited => "Agent 进程意外退出",
-        ErrorCode::InvalidInput => "输入内容无效",
-        ErrorCode::Storage => "Hub 数据读写失败",
-        ErrorCode::Workspace => "Hub 工作区操作失败",
-        ErrorCode::FileAccessDenied => "文件预览受限",
-        ErrorCode::BrowserConnection => "网页连接失败",
-        ErrorCode::HubNotFound => "本 Link 没有保存该 Hub",
-        ErrorCode::Disconnected => "Hub 未连接",
-        ErrorCode::Timeout => "请求超时",
-        ErrorCode::Transport => "无法连接 Hub",
-        ErrorCode::HubKeyMismatch => "Hub 公钥指纹与配对记录不匹配，请确认安全后重新配对",
-        ErrorCode::HubStore => "Hub 列表读写失败",
-        ErrorCode::LocalHubStartFailed => "Hub 启动失败",
-        ErrorCode::Unknown => "操作失败",
-    }
+    code.user_message()
 }
 
 #[cfg(test)]

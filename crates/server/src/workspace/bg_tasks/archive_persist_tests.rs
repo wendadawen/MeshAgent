@@ -54,7 +54,13 @@ async fn stop_for_session_cleans_concurrent_persist_and_allows_subsequent_create
         "已清理的并发新建定时器不得触发唤醒"
     );
 
-    // 归档清理完成后，正常后续新建仍可持久化并按期唤醒一次。
+    // 归档状态下晚到新建必须被 closed_sessions 拒绝；取消归档 reopen_session 后恢复正常新建与唤醒。
+    assert!(
+        h.schedule_timer("s1", "晚到新建", Duration::from_millis(40), "应被拒绝")
+            .await
+            .is_err()
+    );
+    h.mgr.reopen_session("s1");
     let (next, next_ref, _) = h
         .schedule_timer("s1", "后续新建", Duration::from_millis(40), "正常后续唤醒")
         .await?;
@@ -122,7 +128,7 @@ async fn stop_for_session_cleans_persist_during_wake_drain_and_serializes_archiv
         "等待唤醒闸门期间不得持有 io_lock"
     );
 
-    // 归档在唤醒闸门等待期间并发进入持久化的任务，必须在归档返回前被一致清理。
+    // 归档已置位 closed_sessions，等待唤醒闸门期间晚到的新建必须直接拒绝，绝不重新落盘。
     let mid = tokio::time::timeout(
         Duration::from_secs(2),
         mgr.schedule_timer_duration(
@@ -133,12 +139,8 @@ async fn stop_for_session_cleans_persist_during_wake_drain_and_serializes_archiv
         ),
     )
     .await
-    .map_err(|_| "闸门期并发新建超时".to_owned())?
-    .map_err(|e| e.to_string())?;
-    let mid_task = mgr
-        .find_task("s1", &mid.id)
-        .await
-        .map_err(|e| e.to_string())?;
+    .map_err(|_| "闸门期并发新建超时".to_owned())?;
+    assert!(mid.is_err(), "归档中会话必须拒绝晚到新建");
 
     let _ = release_tx.send(());
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -151,11 +153,9 @@ async fn stop_for_session_cleans_persist_during_wake_drain_and_serializes_archiv
         .unwrap_or_else(|e| e.into_inner())
         .push("archive_done");
     wait_task_exit(&first_task).await?;
-    wait_task_exit(&mid_task).await?;
 
     let recorded = order.lock().unwrap_or_else(|e| e.into_inner()).clone();
     assert_eq!(recorded, vec!["wake_done", "archive_done"]);
-    assert_eq!(mid_task.snapshot().status, BgTaskStatus::Stopped);
     assert!(mgr.list("s1").await.is_empty());
     assert!(!data_dir.path().join("runtime/bg-tasks/s1.json").exists());
     // 所有活跃任务与归档退出后，弱引用会话锁表自动回收，不保留永久墓碑。

@@ -252,50 +252,36 @@ impl WebControlRegistry {
     }
 }
 
-/// 严格只读 CDP 方法白名单：人工接管期间仅放行明确无副作用的观察/订阅方法；
-/// `Runtime.evaluate` / `Runtime.callFunctionOn` / `Target.sendMessageToTarget` /
-/// Cookie/Storage 写操作及 `Browser.close` 等一律拒绝。
+/// 严格只读 CDP 方法白名单：人工接管期间仅放行明确无副作用、且不泄露用户输入凭据或阻塞新页面的轻量观察方法；
+/// `Runtime.evaluate`/`getProperties`/`releaseObject*`、`Page.captureScreenshot`/`getResourceContent`、
+/// `DOM.getOuterHTML`/`getAttributes`/`requestChildNodes`、`Network.enable`/`getResponseBody`、
+/// `Target.setAutoAttach`/`attachToTarget`/`detachFromTarget`/`getTargets`/`getTargetInfo` 及 `Browser.close` 等一律拒绝。
 pub fn is_cdp_readonly_method(method: &str) -> bool {
     matches!(
         method,
         "Page.enable"
-            | "Page.captureScreenshot"
             | "Page.getFrameTree"
             | "Page.getNavigationHistory"
             | "Page.getLayoutMetrics"
             | "Page.getResourceTree"
-            | "Page.getResourceContent"
             | "DOM.enable"
             | "DOM.getDocument"
             | "DOM.describeNode"
-            | "DOM.getOuterHTML"
             | "DOM.getBoxModel"
             | "DOM.getContentQuads"
             | "DOM.querySelector"
             | "DOM.querySelectorAll"
-            | "DOM.getAttributes"
             | "DOM.resolveNode"
-            | "DOM.requestChildNodes"
             | "Accessibility.enable"
             | "Accessibility.getFullAXTree"
             | "Accessibility.getPartialAXTree"
             | "Accessibility.getRootAXNode"
             | "Accessibility.getChildAXNodes"
             | "Accessibility.queryAXTree"
-            | "Target.getTargets"
-            | "Target.getTargetInfo"
-            | "Target.attachToTarget"
-            | "Target.detachFromTarget"
             | "Target.setDiscoverTargets"
-            | "Target.setAutoAttach"
             | "Runtime.enable"
-            | "Runtime.getProperties"
-            | "Runtime.releaseObject"
-            | "Runtime.releaseObjectGroup"
             | "Console.enable"
             | "Log.enable"
-            | "Network.enable"
-            | "Network.getResponseBody"
             | "Browser.getVersion"
             | "CSS.enable"
             | "CSS.getComputedStyleForNode"
@@ -414,6 +400,13 @@ impl SessionTabQuota {
         self.tabs
             .get(target_id)
             .map(|m| m.owner_session_id.as_str())
+    }
+
+    /// 检查除 `owner_session_id` 外是否还有其他会话持有受管标签页。
+    pub fn has_other_owner_tabs(&self, owner_session_id: &str) -> bool {
+        self.tabs
+            .values()
+            .any(|m| !m.owner_session_id.is_empty() && m.owner_session_id != owner_session_id)
     }
 
     pub fn prune_missing(&mut self, live_targets: &[CdpTargetInfo]) {

@@ -17,10 +17,10 @@ import type {
   WebBrowserInfo,
   WebCdpInputEvent,
   WebCdpNavAction,
+  WebControlHolder,
+  WebControlState,
   WorktreeInfo,
 } from "../protocol";
-import type { WebControlHolder } from "../protocol/generated/WebControlHolder";
-import type { WebControlState } from "../protocol/generated/WebControlState";
 import { invoke } from "./connection";
 import { expectReply } from "./rpc";
 export { onWorkspaceEvent } from "./workspaceEvents";
@@ -228,7 +228,8 @@ export async function getWebBrowserStatus(): Promise<WebBrowserInfo> {
   return info;
 }
 
-export const closeWebBrowser = () => callOk({ type: "web_browser_close" });
+export const closeWebBrowser = (sessionId: string) =>
+  callOk({ type: "web_browser_close", session_id: sessionId });
 
 export async function ensureWebBrowser(sessionId: string): Promise<WebBrowserInfo> {
   const { type: _, ...info } = await call(
@@ -255,8 +256,8 @@ export async function createWebTab(
   return target;
 }
 
-export const closeCdpTab = (port: number, targetId: string) =>
-  callOk({ type: "web_cdp_close_tab", port, target_id: targetId });
+export const closeCdpTab = (port: number, targetId: string, sessionId: string) =>
+  callOk({ type: "web_cdp_close_tab", port, target_id: targetId, session_id: sessionId });
 
 export const focusBrowserTab = (
   port: number,

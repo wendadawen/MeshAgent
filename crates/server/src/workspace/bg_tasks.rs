@@ -1,6 +1,6 @@
 //! Hub 托管后台命令与定时唤醒引擎（零跨层依赖：完成后经回调通知上层唤醒对应会话）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use mesh_protocol::{BgTaskInfo, BgTaskKind, BgTaskStatus, Event, EventEnvelope};
-use tokio::sync::{Mutex, Notify, broadcast, watch};
+use tokio::sync::{Mutex, broadcast, watch};
 
 use crate::workspace::bg_util::build_shell_command;
 use crate::workspace::traits::WorkspaceError;
@@ -58,10 +58,16 @@ async fn wait_commands(tasks: &[Arc<ManagedTask>]) {
     }
 }
 
+/// 单条命令/定时唤醒 JSON 转义后的字节上限（64 KiB 正文 + 2 字节引号），确保单会话满配额元数据恒低于 4 MiB。
+const MAX_TASK_TEXT_JSON_BYTES: usize = 64 * 1024 + 2;
+
 fn check_text_limit(text: &str) -> Result<(), WorkspaceError> {
-    if text.len() > 64 * 1024 {
+    let encoded_len = serde_json::to_vec(text)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    if encoded_len > MAX_TASK_TEXT_JSON_BYTES {
         return Err(WorkspaceError::InvalidPath(
-            "后台命令或定时唤醒内容不得超过 64 KiB".into(),
+            "后台命令或定时唤醒内容（含 JSON 转义）不得超过 64 KiB".into(),
         ));
     }
     Ok(())
@@ -85,6 +91,8 @@ pub type BgWakeCallback = Arc<
 pub struct BackgroundTaskManager {
     store: SnapshotStore,
     tasks: Arc<Mutex<HashMap<String, SessionTasks>>>,
+    /// 已归档/关闭会话封禁集（在 `io_lock` 内置位与校验，阻止晚到 `spawn_command`/`bg_mcp` 重新落盘）。
+    closed_sessions: Arc<StdMutex<HashSet<String>>>,
     /// 按会话隔离的唤醒闸门（弱引用自动回收，严格位于 `io_lock` 与 `tasks` 之前）。
     wake_gates: SessionLockMap,
     /// 按会话隔离的快照落盘锁（弱引用自动回收，严格位于 `wake_gate` 之后、`tasks` 之前）。
@@ -101,12 +109,28 @@ impl BackgroundTaskManager {
         Arc::new(Self {
             store,
             tasks: Arc::new(Mutex::new(HashMap::new())),
+            closed_sessions: Arc::new(StdMutex::new(HashSet::new())),
             wake_gates: SessionLockMap::default(),
             io_locks: SessionLockMap::default(),
             ephemeral_tx,
             on_wake: Arc::new(StdMutex::new(None)),
             stopping: watch::channel(false).0,
         })
+    }
+
+    /// 取消归档会话时解除后台任务封禁。
+    pub fn reopen_session(&self, session_id: &str) {
+        self.closed_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+    }
+
+    pub(crate) fn is_session_closed(&self, session_id: &str) -> bool {
+        self.closed_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(session_id)
     }
 
     /// 启动恢复：仅恢复有效未归档会话的持久化命令与定时器，并清理失效快照。
@@ -124,21 +148,6 @@ impl BackgroundTaskManager {
         self.stopping.subscribe()
     }
 
-    /// 同步调用者使用的通知适配器；任务及 MCP 服务始终只观察同一个 watch 状态。
-    pub fn shutdown_handle(&self) -> Arc<Notify> {
-        let notify = Arc::new(Notify::new());
-        let signal = super::loopback_mcp::arm_shutdown(&notify);
-        let stopping = self.stopping.clone();
-        let mut stopped = stopping.subscribe();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = signal => { stopping.send_replace(true); }
-                _ = stopped.wait_for(|&value| value) => {}
-            }
-        });
-        notify
-    }
-
     /// 在指定目录以后台托管方式启动一条 Shell 命令，退出后自动按需唤醒所属会话。
     pub async fn spawn_command(
         self: &Arc<Self>,
@@ -152,6 +161,9 @@ impl BackgroundTaskManager {
         let cmd_text = command.trim().to_owned();
         if cmd_text.is_empty() {
             return Err(WorkspaceError::InvalidPath("后台命令不能为空".into()));
+        }
+        if self.is_session_closed(session_id) {
+            return Err(WorkspaceError::Io("会话已归档，无法启动后台任务".into()));
         }
         if !tokio::fs::metadata(&cwd).await.is_ok_and(|m| m.is_dir()) {
             return Err(WorkspaceError::NotFound(format!(
@@ -205,26 +217,17 @@ impl BackgroundTaskManager {
         let sid = session_id.to_owned();
         let task_run = Arc::clone(&task);
         tokio::spawn(async move {
-            let outcome = tokio::select! {
-                biased;
-                _ = wait_cancelled(&mut cancel_rx) => {
-                    mesh_execution::terminate(&mut child).await;
-                    CommandOutcome::Cancelled
-                }
-                _ = wait_cancelled(&mut stopping) => {
-                    mesh_execution::terminate(&mut child).await;
-                    CommandOutcome::Shutdown
-                }
-                res = child.wait() => CommandOutcome::Exited(res),
-            };
+            let (outcome, descendants) = task::wait_child_with_pre_reap_group(
+                &mut child,
+                pid,
+                &mut cancel_rx,
+                &mut stopping,
+            )
+            .await;
             if !task::drain_log_pumps([out_pump, err_pump]).await
                 && matches!(outcome, CommandOutcome::Exited(_))
-                && let Some(pid) = pid
-                && task::has_live_process_group(pid).await
             {
-                // 组长进程已被 child.wait() 回收，但未退出的孙子进程仍保有同 PGID；
-                // POSIX 内核在进程组存活期间不复用该 PGID，核实存在同组存活进程后再强清。
-                mesh_execution::kill_process_group_now(pid);
+                task::reap_verified_descendants(pid, &descendants).await;
             }
             let ctx = TaskCtx {
                 session_id: &sid,
@@ -280,13 +283,14 @@ impl BackgroundTaskManager {
             )));
         }
 
+        let stopping = self.stopping.subscribe();
         let (task, cancel_rx) =
             ManagedTask::new(BgTaskKind::Timer, name, text, None, None, Some(delay));
         let (info, wake_gate) = self
             .persist_and_insert(session_id, Arc::clone(&task))
             .await?;
         self.emit_changed(session_id);
-        self.spawn_timer_driver(session_id.to_owned(), task, wake_gate, cancel_rx);
+        self.spawn_timer_driver(session_id.to_owned(), task, wake_gate, cancel_rx, stopping);
         Ok(info)
     }
 
@@ -297,10 +301,10 @@ impl BackgroundTaskManager {
         task_run: Arc<ManagedTask>,
         wake_gate: Arc<Mutex<()>>,
         mut cancel_rx: watch::Receiver<bool>,
+        mut stopping: watch::Receiver<bool>,
     ) {
         // 定时器必有 fire_at；缺失（畸形快照）按已到点处理。
         let fire_at = task_run.fire_at.unwrap_or(i64::MIN);
-        let mut stopping = self.stopping.subscribe();
 
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
@@ -410,9 +414,9 @@ impl BackgroundTaskManager {
             (task, now, snap)
         };
 
-        // 取消必须先成功落盘，否则返回错误且不篡改内存状态，避免重启后复活。
+        // 取消必须先成功落盘，否则返回错误且不篡改内存状态；若旧快照超限则降级裁剪元数据，绝不让 stop 被锁死。
         self.store
-            .write_or_remove(session_id.to_owned(), Some(prospective))
+            .write_stop_snapshot(session_id.to_owned(), prospective)
             .await
             .map_err(|err| WorkspaceError::Io(format!("持久化取消状态失败: {err}")))?;
 
@@ -447,6 +451,10 @@ impl BackgroundTaskManager {
         let mut commands = Vec::new();
         let pending_gate = {
             let _io_guard = io_lock.lock().await;
+            self.closed_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session_id.to_owned());
             let removed_gate =
                 take_and_cancel_session(&self.tasks, session_id, &mut commands).await;
             let wake_gate = removed_gate.or_else(|| self.wake_gates.get_existing(session_id));
@@ -491,6 +499,9 @@ impl BackgroundTaskManager {
         let prospective = {
             if *self.stopping.borrow() {
                 return Err(WorkspaceError::Io("Hub 正在停机，无法启动后台任务".into()));
+            }
+            if self.is_session_closed(session_id) {
+                return Err(WorkspaceError::Io("会话已归档，无法启动后台任务".into()));
             }
             let guard = self.tasks.lock().await;
             check_capacity_locked(&guard, session_id)?;

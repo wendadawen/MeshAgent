@@ -32,6 +32,7 @@ async fn resolve_main_repo_root(dir: &Path) -> Result<PathBuf, WorkspaceError> {
 
 /// 将受管目录写入 `<git-common-dir>/info/exclude`（幂等），避免污染仓库 `.gitignore` 与 `git status`。
 async fn ensure_excluded(main_repo: &Path) {
+    const MAX_EXCLUDE_BYTES: u64 = 256 * 1024;
     let Ok(out) = run_git(main_repo, &["rev-parse", "--git-common-dir"]).await else {
         return;
     };
@@ -47,27 +48,73 @@ async fn ensure_excluded(main_repo: &Path) {
             main_repo.join(p)
         }
     };
-    let exclude_path = common_dir.join("info").join("exclude");
     let entry = format!("{MANAGED_DIR_NAME}/");
-    let current = tokio::fs::read_to_string(&exclude_path)
-        .await
-        .unwrap_or_default();
-    if current
-        .lines()
-        .any(|l| l.trim() == entry || l.trim() == MANAGED_DIR_NAME)
-    {
-        return;
-    }
-    if let Some(parent) = exclude_path.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    let mut updated = current;
-    if !updated.is_empty() && !updated.ends_with('\n') {
+    let res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind, Write};
+        let common_meta = std::fs::symlink_metadata(&common_dir)?;
+        if common_meta.file_type().is_symlink() || !common_meta.is_dir() {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "git common dir 为符号链接或非目录",
+            ));
+        }
+        let info_dir = common_dir.join("info");
+        crate::workspace::private_fs::ensure_real_dir(&info_dir, false)?;
+        let exclude_path = info_dir.join("exclude");
+        let current = match std::fs::symlink_metadata(&exclude_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "info/exclude 为符号链接或非普通文件",
+                    ));
+                }
+                if meta.len() > MAX_EXCLUDE_BYTES {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "info/exclude 超过大小上限",
+                    ));
+                }
+                std::fs::read_to_string(&exclude_path)?
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(err),
+        };
+        if current
+            .lines()
+            .any(|l| l.trim() == entry || l.trim() == MANAGED_DIR_NAME)
+        {
+            return Ok(());
+        }
+        let mut updated = current;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(&entry);
         updated.push('\n');
+        let tmp_path = info_dir.join(format!(".exclude.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(updated.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&tmp_path, &exclude_path)
+        })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        write_res
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::warn!(repo = %main_repo.display(), %err, "更新 info/exclude 失败"),
+        Err(err) => {
+            tracing::warn!(repo = %main_repo.display(), %err, "更新 info/exclude 阻塞任务异常")
+        }
     }
-    updated.push_str(&entry);
-    updated.push('\n');
-    let _ = tokio::fs::write(&exclude_path, updated).await;
 }
 
 /// 校验并规范化分支名，同时生成安全的扁平目录 slug（阻断 `..` 与路径穿越）。

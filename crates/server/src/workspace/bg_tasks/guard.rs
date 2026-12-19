@@ -232,16 +232,6 @@ impl IdempotencyCache {
         }
     }
 
-    /// 命中有效去重记录时刷新 LRU 顺序，并在对象副本上标记 `deduplicated: true`。
-    pub fn get(&self, session_id: &str, tool: &str, request_id: &str) -> Option<Value> {
-        self.get_at(session_id, tool, request_id, Instant::now())
-    }
-
-    /// 仅在工具执行成功后写入幂等记录；失败请求绝不缓存以便模型修正重试。
-    pub fn insert(&self, session_id: &str, tool: &str, request_id: &str, value: Value) {
-        self.insert_at(session_id, tool, request_id, value, Instant::now());
-    }
-
     /// 原子占位：若已有完成记录返回 `Err(deduplicated)`；若同键正在执行则等待结果；否则获得执行守卫。
     pub async fn reserve(
         &self,
@@ -308,6 +298,7 @@ impl IdempotencyCache {
         st.total_bytes = 0;
     }
 
+    #[cfg(test)]
     fn get_at(
         &self,
         session_id: &str,
@@ -326,6 +317,7 @@ impl IdempotencyCache {
             .get_completed(&key, now)
     }
 
+    #[cfg(test)]
     fn insert_at(
         &self,
         session_id: &str,
@@ -491,7 +483,7 @@ mod tests {
         let g_retry = waiter2.await.expect("join").expect("acquired after drop");
         g_retry.complete(json!({ "id": "bg-2" }));
         assert_eq!(
-            cache.get("s1", "run", "retry-key"),
+            cache.reserve("s1", "run", "retry-key").await.err(),
             Some(json!({ "id": "bg-2", "deduplicated": true }))
         );
     }

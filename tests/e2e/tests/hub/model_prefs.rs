@@ -226,15 +226,15 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
         Some(&p_pro_mid)
     );
 
-    // 4. 幂等重放与各类失败均不得覆盖最新偏好。
+    // 4. 幂等重放与各类失败（含同键异参冲突）均不得覆盖最新偏好。
     let Reply::Session(s2_dup) = rpc(
         &pool_a,
         "a",
         create_cmd(
             ProviderKind::Mock,
-            pref("mock-fast", Some("low"), true, false, None),
+            pref("mock-fast", Some("low"), true, true, Some("1m")),
             None,
-            None,
+            Some(PermissionMode::Ask),
             Some("idem-s2"),
         ),
     )
@@ -244,6 +244,13 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
     };
     assert_eq!(s2_dup.id, s2.id);
     for bad_cmd in [
+        create_cmd(
+            ProviderKind::Mock,
+            pref("mock-fast", Some("low"), true, false, None),
+            None,
+            None,
+            Some("idem-s2"),
+        ),
         create_cmd(
             ProviderKind::Claude,
             pref("sonnet", None, false, false, None),

@@ -20,7 +20,7 @@ pub struct ModelSelection {
     pub fast: bool,
     #[serde(default)]
     pub thinking: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub context_tier: Option<String>,
 }

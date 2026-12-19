@@ -98,7 +98,16 @@ pub(super) async fn reclaim_stale_profile_lock(profile_dir: &Path) -> bool {
     let lock_path = profile_dir.join("SingletonLock");
     let target = match tokio::fs::read_link(&lock_path).await {
         Ok(path) => path.to_string_lossy().into_owned(),
-        Err(_) => return remove_singleton_files(profile_dir).await,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return remove_singleton_files(profile_dir).await;
+        }
+        Err(err) => {
+            tracing::warn!(
+                profile = %profile_dir.display(),
+                "读取浏览器 SingletonLock 失败，拒绝自动清理: {err}"
+            );
+            return false;
+        }
     };
     let Some(pid) = parse_singleton_lock_pid(&target) else {
         tracing::warn!(
@@ -108,10 +117,21 @@ pub(super) async fn reclaim_stale_profile_lock(profile_dir: &Path) -> bool {
         return false;
     };
 
-    let Some(cmdline) = read_process_cmdline(pid).await else {
-        // 锁指向的进程已不在，安全清除陈旧锁文件。
+    let initial_identity = mesh_execution::process_identity(pid).await;
+    if initial_identity.is_none() {
+        // 明确确认锁指向的进程已退出，才安全清除陈旧锁文件。
         tracing::info!(pid, profile = %profile_dir.display(), "清理已退出孤儿浏览器残留 SingletonLock");
         return remove_singleton_files(profile_dir).await;
+    }
+
+    let Some(cmdline) = read_process_cmdline(pid).await else {
+        // 进程仍存在但读取命令行失败（超时或 ps 不可用），严禁误删锁文件。
+        tracing::warn!(
+            pid,
+            profile = %profile_dir.display(),
+            "无法核实存活进程命令行，拒绝清理 SingletonLock"
+        );
+        return false;
     };
 
     let canon_dir = tokio::fs::canonicalize(profile_dir).await.ok();
@@ -131,16 +151,22 @@ pub(super) async fn reclaim_stale_profile_lock(profile_dir: &Path) -> bool {
     );
     if let Some(port) = parse_debug_port(&cmdline) {
         request_browser_close(port).await;
-        if wait_process_exit(pid, Duration::from_millis(1200)).await {
+        if wait_process_exit(pid, initial_identity.as_ref(), Duration::from_millis(1200)).await {
             let _ = remove_singleton_files(profile_dir).await;
             return true;
         }
     }
 
+    if mesh_execution::process_identity(pid).await != initial_identity {
+        return false;
+    }
     let _ = mesh_execution::kill_pid(pid, ProcessSignal::Term);
-    if !wait_process_exit(pid, TERM_WAIT).await {
+    if !wait_process_exit(pid, initial_identity.as_ref(), TERM_WAIT).await {
+        if mesh_execution::process_identity(pid).await != initial_identity {
+            return false;
+        }
         let _ = mesh_execution::kill_pid(pid, ProcessSignal::Kill);
-        if !wait_process_exit(pid, KILL_WAIT).await {
+        if !wait_process_exit(pid, initial_identity.as_ref(), KILL_WAIT).await {
             tracing::warn!(pid, "等待孤儿隔离浏览器退出超时");
             return false;
         }
@@ -156,7 +182,7 @@ pub(super) async fn reclaim_stale_profile_lock(_profile_dir: &Path) -> bool {
 
 #[cfg(unix)]
 async fn read_process_cmdline(pid: u32) -> Option<String> {
-    let mut cmd = Command::new("/bin/ps");
+    let mut cmd = Command::new("ps");
     cmd.args(["-ww", "-p", &pid.to_string(), "-o", "args="])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -178,10 +204,15 @@ async fn process_alive(pid: u32) -> bool {
 }
 
 #[cfg(unix)]
-async fn wait_process_exit(pid: u32, timeout: Duration) -> bool {
+async fn wait_process_exit(
+    pid: u32,
+    expected_identity: Option<&(u32, String)>,
+    timeout: Duration,
+) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if !process_alive(pid).await {
+        let cur = mesh_execution::process_identity(pid).await;
+        if cur.is_none() || cur.as_ref() != expected_identity {
             return true;
         }
         if tokio::time::Instant::now() >= deadline {

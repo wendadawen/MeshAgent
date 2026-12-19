@@ -8,7 +8,6 @@ use std::time::Duration;
 use mesh_protocol::ExternalMcpServer;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
 
 use crate::workspace::bg_tasks::BackgroundTaskManager;
 use crate::workspace::bg_tasks::guard::{
@@ -168,6 +167,9 @@ impl BgMcpServer {
         tool: &str,
         args: &Value,
     ) -> Result<String, String> {
+        if self.bg.is_session_closed(sid) {
+            return Err("会话已归档，后台任务工具已禁用".into());
+        }
         match tool {
             "mesh_bg_run" => {
                 let req_id = optional_req_id(args)?;
@@ -287,11 +289,6 @@ impl BgMcpServer {
             }
             _ => Err(format!("未知后台任务工具: {tool}")),
         }
-    }
-
-    /// 惰性返回停机通知适配器（仅在外部测试/兼容调用时按需创建，不在 `start` 时空跑转发协程）。
-    pub fn shutdown_handle(&self) -> Arc<Notify> {
-        self.bg.shutdown_handle()
     }
 }
 
@@ -419,7 +416,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mesh-bg-mcp-{}", Uuid::new_v4()));
         let (tx, _) = broadcast::channel(8);
         let bg = BackgroundTaskManager::new(tx, dir.clone());
-        let srv = BgMcpServer::start(bg, dir.clone()).await?;
+        let srv = BgMcpServer::start(Arc::clone(&bg), dir.clone()).await?;
 
         let token_a = srv
             .ensure_cred("sess-a", dir.clone())
@@ -480,7 +477,7 @@ mod tests {
         .await;
         assert!(!revoked.ok);
 
-        srv.shutdown_handle().notify_waiters();
+        bg.begin_shutdown();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while token_b.exists() && tokio::time::Instant::now() < deadline {
             tokio::task::yield_now().await;
@@ -545,7 +542,7 @@ mod tests {
         assert!(log_text.len() <= 14);
         assert_eq!(logs["truncated"], true);
 
-        srv.shutdown_handle().notify_waiters();
+        bg.begin_shutdown();
         let _ = bg.stop("sess-1", &task_id).await;
         bg.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

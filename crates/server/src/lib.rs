@@ -244,6 +244,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
 
     let team_cleanup = Arc::clone(&team);
     let bg_cleanup = Arc::clone(&bg_mcp);
+    let proxy_cleanup = Arc::clone(&web_proxy);
     let handle = gateway::serve(
         GatewayConfig {
             bind_addr: config.bind_addr,
@@ -265,6 +266,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
             on_shutdown: vec![
                 Box::new(move || team_cleanup.cleanup_all_tokens()),
                 Box::new(move || bg_cleanup.cleanup_all_tokens()),
+                Box::new(move || proxy_cleanup.cleanup_all_tokens()),
             ],
         },
     )
@@ -281,6 +283,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
             tokio::join!(bg_tasks.shutdown(), sessions.shutdown_all());
             team.cleanup_all_tokens();
             bg_mcp.cleanup_all_tokens();
+            web_proxy.cleanup_all_tokens();
             drop(data_lock);
             Err(err)
         }

@@ -85,7 +85,7 @@ impl<Meta> Default for TokenBook<Meta> {
 }
 
 impl<Meta> TokenBook<Meta> {
-    /// 为 `key` 签发或复用令牌，落盘到 `dir/<prefix><key>.token` 并刷新绑定元数据；写盘失败返回 `None`。
+    /// 为 `key` 签发或复用令牌，落盘到 `dir/<prefix><sha256>.token` 并刷新绑定元数据；写盘失败返回 `None`。
     pub fn ensure(&mut self, key: &str, dir: &Path, prefix: &str, meta: Meta) -> Option<PathBuf> {
         if let Some(entry) = self.entries.get_mut(key)
             && let Some(file) = entry.file.as_ref()
@@ -95,17 +95,7 @@ impl<Meta> TokenBook<Meta> {
             return Some(file.clone());
         }
         let value = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let safe_key: String = key
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let file = dir.join(format!("{prefix}{safe_key}.token"));
+        let file = dir.join(token_file_name(prefix, key));
         write_private_atomic(&file, value.as_bytes()).ok()?;
         self.entries.insert(
             key.to_owned(),
@@ -113,6 +103,33 @@ impl<Meta> TokenBook<Meta> {
                 value,
                 file: Some(file.clone()),
                 meta,
+            },
+        );
+        Some(file)
+    }
+
+    /// 为 `key` 签发或复用落盘令牌（仅首次创建时调用 `make_meta` 构造元数据，兼容已有纯内存条目升级落盘）。
+    pub fn ensure_file_with(
+        &mut self,
+        key: &str,
+        dir: &Path,
+        prefix: &str,
+        make_meta: impl FnOnce() -> Meta,
+    ) -> Option<PathBuf> {
+        let file = dir.join(token_file_name(prefix, key));
+        if let Some(entry) = self.entries.get_mut(key) {
+            write_private_atomic(&file, entry.value.as_bytes()).ok()?;
+            entry.file = Some(file.clone());
+            return Some(file);
+        }
+        let value = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        write_private_atomic(&file, value.as_bytes()).ok()?;
+        self.entries.insert(
+            key.to_owned(),
+            TokenEntry {
+                value,
+                file: Some(file.clone()),
+                meta: make_meta(),
             },
         );
         Some(file)
@@ -172,6 +189,12 @@ impl<Meta> TokenBook<Meta> {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+fn token_file_name(prefix: &str, key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(Sha256::digest(key.as_bytes()));
+    format!("{prefix}{}.token", &digest[..32])
 }
 
 fn remove_token_file(file: &Path) {

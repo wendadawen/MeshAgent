@@ -424,6 +424,8 @@ pub(super) fn run_cdp_loop_shutdown_msgs(
     ]
 }
 
+const MAX_PENDING_EVALS: usize = 32;
+
 pub(super) async fn dispatch_extract_selection(
     eval_id: u64,
     reply: oneshot::Sender<Result<String, WorkspaceError>>,
@@ -434,7 +436,7 @@ pub(super) async fn dispatch_extract_selection(
     if reply.is_closed() {
         return true;
     }
-    if pending_evals.len() >= 32 {
+    if pending_evals.len() >= MAX_PENDING_EVALS {
         let _ = reply.send(Err(WorkspaceError::Io("提取页面文本请求过多".into())));
         return true;
     }

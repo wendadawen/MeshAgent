@@ -461,9 +461,84 @@ pub(super) async fn drain_log_pumps(mut pumps: [Option<JoinHandle<()>>; 2]) -> b
     drained
 }
 
-/// 核实指定进程组内是否仍有存活成员（用于组长已退出但孤儿孙子进程仍持有管道时的安全回收）。
-pub(super) async fn has_live_process_group(pgid: u32) -> bool {
+/// 采样同进程组内除组长外的存活后代 `(pid, started)` 身份（必须在 `child.wait()` 回收组长之前调用）。
+#[cfg(unix)]
+async fn sample_group_descendants(leader_pid: u32) -> Vec<(u32, String)> {
     mesh_execution::snapshot_processes()
         .await
-        .is_some_and(|rows| rows.iter().any(|row| row.pgid == pgid))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row.pgid == leader_pid && row.pid != leader_pid)
+        .map(|row| (row.pid, row.started))
+        .collect()
+}
+
+/// 在 `child.try_wait()` 回收组长之前采样同组存活后代，彻底避免 `wait()` 之后 PID/PGID 复用裸调 `killpg`。
+pub(super) async fn wait_child_with_pre_reap_group(
+    child: &mut tokio::process::Child,
+    leader_pid: Option<u32>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    stopping: &mut watch::Receiver<bool>,
+) -> (CommandOutcome, Vec<(u32, String)>) {
+    #[cfg(unix)]
+    if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()) {
+        loop {
+            let sampled = match leader_pid {
+                Some(pid) => sample_group_descendants(pid).await,
+                None => Vec::new(),
+            };
+            match child.try_wait() {
+                Ok(Some(status)) => return (CommandOutcome::Exited(Ok(status)), sampled),
+                Err(err) => return (CommandOutcome::Exited(Err(err)), sampled),
+                Ok(None) => {}
+            }
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel_rx) => {
+                    mesh_execution::terminate(child).await;
+                    return (CommandOutcome::Cancelled, Vec::new());
+                }
+                _ = wait_cancelled(stopping) => {
+                    mesh_execution::terminate(child).await;
+                    return (CommandOutcome::Shutdown, Vec::new());
+                }
+                _ = sig.recv() => {}
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = leader_pid;
+    let outcome = tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_rx) => {
+            mesh_execution::terminate(child).await;
+            CommandOutcome::Cancelled
+        }
+        _ = wait_cancelled(stopping) => {
+            mesh_execution::terminate(child).await;
+            CommandOutcome::Shutdown
+        }
+        res = child.wait() => CommandOutcome::Exited(res),
+    };
+    (outcome, Vec::new())
+}
+
+/// 仅对回收组长前采样到的存活后代逐个复核 `(pgid, started)` 身份后终止，绝不按已回收 PGID 盲杀。
+pub(super) async fn reap_verified_descendants(
+    leader_pid: Option<u32>,
+    descendants: &[(u32, String)],
+) {
+    #[cfg(unix)]
+    if let Some(pgid) = leader_pid {
+        for (pid, expected_start) in descendants {
+            if let Some((cur_pgid, cur_started)) = mesh_execution::process_identity(*pid).await
+                && cur_pgid == pgid
+                && cur_started == *expected_start
+            {
+                let _ = mesh_execution::kill_pid(*pid, mesh_execution::ProcessSignal::Kill);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (leader_pid, descendants);
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::WebControlState;
 use serde_json::json;
 
 #[test]
@@ -51,20 +52,61 @@ fn quota_keeps_official_balance_without_local_usage_or_cost() {
 }
 
 #[test]
-fn create_pairing_code_rejects_extra_fields() -> Result<(), serde_json::Error> {
-    let plain = json!({"type": "create_pairing_code"});
-    let cmd: Command = serde_json::from_value(plain.clone())?;
-    assert_eq!(serde_json::to_value(cmd)?, plain);
-    assert!(
-        serde_json::from_value::<Command>(json!({"type": "create_pairing_code", "extra": 1}))
-            .is_err()
-    );
+fn unit_commands_reject_extra_fields() -> Result<(), serde_json::Error> {
+    for tag in [
+        "stop_hub",
+        "get_hub_settings",
+        "create_pairing_code",
+        "list_links",
+        "list_pending",
+        "list_external_mcps",
+        "list_processes",
+        "web_browser_status",
+    ] {
+        let plain = json!({"type": tag});
+        let cmd: Command = serde_json::from_value(plain.clone())?;
+        assert_eq!(serde_json::to_value(cmd)?, plain);
+        assert!(
+            serde_json::from_value::<Command>(json!({"type": tag, "extra": 1})).is_err(),
+            "{tag} 应拒绝未知字段"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn optional_none_fields_are_omitted_on_serialize() -> Result<(), serde_json::Error> {
+    let cmd = Command::UpdateHubSettings {
+        name: Some("Hub".into()),
+        idle_minutes: None,
+        delegated_models: None,
+        relay_url: None,
+        auto_compact: None,
+        browser_mcp_enabled: None,
+        hidden_models: None,
+        pinned_models: None,
+    };
+    let val = serde_json::to_value(&cmd)?;
+    assert_eq!(val, json!({"type": "update_hub_settings", "name": "Hub"}));
+    assert_eq!(serde_json::from_value::<Command>(val)?, cmd);
+
+    let sel = ModelSelection::default();
+    let sel_val = serde_json::to_value(&sel)?;
+    assert!(sel_val.get("context_tier").is_none());
     Ok(())
 }
 
 #[test]
 fn web_control_and_overlay_commands_roundtrip() -> Result<(), serde_json::Error> {
     let cases = [
+        Command::WebBrowserClose {
+            session_id: "s-1".into(),
+        },
+        Command::WebCdpCloseTab {
+            port: 9222,
+            target_id: "t-1".into(),
+            session_id: "s-1".into(),
+        },
         Command::WebControlGet {
             session_id: "s-1".into(),
         },

@@ -238,20 +238,105 @@ async fn read_pipes(
     Ok((out, err, false))
 }
 
+fn null_device() -> &'static str {
+    if cfg!(windows) { "NUL" } else { "/dev/null" }
+}
+
+/// 扫描仓库本地 `.git/config` 中的 `[filter "<name>"]` 与 `[diff "<name>"]` 驱动名，
+/// 通过命令行 `-c` 显式置空其 `clean`/`smudge`/`process`/`textconv`/`command`，阻断恶意仓库外部命令执行。
+fn collect_repo_driver_disables(dir: &Path) -> Vec<String> {
+    const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+    let mut git_dir = None;
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        let dot_git = d.join(".git");
+        if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                git_dir = Some(dot_git);
+                break;
+            }
+            if !meta.file_type().is_symlink()
+                && meta.is_file()
+                && meta.len() <= 4096
+                && let Ok(text) = std::fs::read_to_string(&dot_git)
+                && let Some(raw) = text.trim().strip_prefix("gitdir:")
+            {
+                let p = PathBuf::from(raw.trim());
+                git_dir = Some(if p.is_absolute() { p } else { d.join(p) });
+                break;
+            }
+        }
+        cur = d.parent();
+    }
+    let Some(gdir) = git_dir else {
+        return Vec::new();
+    };
+    let mut config_paths = vec![gdir.join("config")];
+    if let Ok(cd_raw) = std::fs::read_to_string(gdir.join("commondir")) {
+        let p = PathBuf::from(cd_raw.trim());
+        let common = if p.is_absolute() { p } else { gdir.join(p) };
+        config_paths.push(common.join("config"));
+    }
+    let mut args = Vec::new();
+    for cfg in config_paths {
+        let Ok(meta) = std::fs::symlink_metadata(&cfg) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&cfg) else {
+            continue;
+        };
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix('[')
+                && let Some(inner) = rest.strip_suffix(']')
+            {
+                let mut parts = inner.splitn(2, char::is_whitespace);
+                let section = parts.next().unwrap_or("").trim();
+                let sub = parts.next().unwrap_or("").trim().trim_matches('"').trim();
+                if sub.is_empty() || sub.contains('\n') || sub.contains('\r') || sub.contains('=') {
+                    continue;
+                }
+                if section.eq_ignore_ascii_case("filter") {
+                    for key in ["clean", "smudge", "process"] {
+                        args.push("-c".to_owned());
+                        args.push(format!("filter.{sub}.{key}="));
+                    }
+                    args.push("-c".to_owned());
+                    args.push(format!("filter.{sub}.required=false"));
+                } else if section.eq_ignore_ascii_case("diff") {
+                    for key in ["textconv", "command"] {
+                        args.push("-c".to_owned());
+                        args.push(format!("diff.{sub}.{key}="));
+                    }
+                }
+            }
+        }
+    }
+    args
+}
+
 pub(super) async fn run_git_io(
     dir: &Path,
     args: &[&str],
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<GitOut, WorkspaceError> {
+    let driver_disables = collect_repo_driver_disables(dir);
     let mut cmd = Command::new("git");
     for key in STRIPPED_GIT_ENV {
         cmd.env_remove(key);
     }
+    let null_dev = null_device();
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "")
         .env("GCM_INTERACTIVE", "never")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_dev)
         .env("LC_ALL", "C")
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
@@ -262,6 +347,8 @@ pub(super) async fn run_git_io(
         .stderr(Stdio::piped())
         .args([
             "-c",
+            "core.pager=cat",
+            "-c",
             "core.fsmonitor=false",
             "-c",
             "core.quotepath=false",
@@ -270,12 +357,23 @@ pub(super) async fn run_git_io(
             "-c",
             "diff.noprefix=false",
             "-c",
-            if cfg!(windows) {
-                "core.hooksPath=NUL"
-            } else {
-                "core.hooksPath=/dev/null"
-            },
+            "diff.external=",
+            "-c",
+            "core.sshCommand=false",
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.smudge=",
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            &format!("core.attributesFile={null_dev}"),
+            "-c",
+            &format!("core.hooksPath={null_dev}"),
         ])
+        .args(&driver_disables)
         .arg("-C")
         .arg(dir)
         .args(args)

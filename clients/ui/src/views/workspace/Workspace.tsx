@@ -167,7 +167,7 @@ const Panel = memo(
       knownHeadedRef.current = undefined;
       syncWebTabs(session.id, 0, []);
       try {
-        await closeWebBrowser();
+        await closeWebBrowser(session.id);
       } catch (err) {
         reportError(err);
       }
@@ -180,7 +180,7 @@ const Panel = memo(
       bumpWebSyncGen(session.id);
       closeTab(session.id, item.id);
       if (item.cdpPort && targetId) {
-        void closeCdpTab(item.cdpPort, targetId)
+        void closeCdpTab(item.cdpPort, targetId, session.id)
           .catch(() => undefined)
           .finally(() => {
             finishWebTargetClosing(session.id, targetId);

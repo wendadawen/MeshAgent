@@ -144,8 +144,22 @@ struct IgnoreRule {
 
 impl SimpleIgnore {
     fn with_dir(&self, root: &Path, dir: &Path) -> Self {
+        const MAX_GITIGNORE_BYTES: u64 = 128 * 1024;
+        const MAX_IGNORE_RULES: usize = 2048;
+        if self.rules.len() >= MAX_IGNORE_RULES {
+            return self.clone();
+        }
         let path = dir.join(".gitignore");
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return self.clone();
+        };
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_file()
+            || meta.len() > MAX_GITIGNORE_BYTES
+        {
+            return self.clone();
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
             return self.clone();
         };
         let base_rel = dir
@@ -155,6 +169,9 @@ impl SimpleIgnore {
             .unwrap_or_default();
         let mut next = self.clone();
         for line in text.lines() {
+            if next.rules.len() >= MAX_IGNORE_RULES {
+                break;
+            }
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;

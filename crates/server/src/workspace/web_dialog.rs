@@ -10,6 +10,17 @@ use crate::workspace::traits::WorkspaceError;
 
 /// 单次文件选择允许回填的最大文件数量。
 const MAX_UPLOAD_FILES: usize = 16;
+const MAX_DIALOG_TEXT_CHARS: usize = 4096;
+const MAX_DIALOG_URL_CHARS: usize = 2048;
+const MAX_FILE_ACCEPT_ITEMS: usize = 64;
+const MAX_FILE_ACCEPT_CHARS: usize = 128;
+const MAX_SELECT_ID_CHARS: usize = 128;
+const MAX_SELECT_OPTIONS: usize = 512;
+const MAX_SELECT_TEXT_CHARS: usize = 512;
+
+fn clip_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
 
 /// 解析 CDP `Page.javascriptDialogOpening` 事件为协议事件。
 pub fn parse_js_dialog_opening(tab_id: &str, params: &Value) -> Option<Event> {
@@ -20,21 +31,19 @@ pub fn parse_js_dialog_opening(tab_id: &str, params: &Value) -> Option<Event> {
         "beforeunload" => WebDialogKind::Beforeunload,
         _ => return None,
     };
-    let message = params
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    let message = clip_chars(
+        params.get("message").and_then(Value::as_str).unwrap_or(""),
+        MAX_DIALOG_TEXT_CHARS,
+    );
     let default_prompt = params
         .get("defaultPrompt")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() || dialog_type == WebDialogKind::Prompt)
-        .map(str::to_owned);
-    let url = params
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+        .map(|s| clip_chars(s, MAX_DIALOG_TEXT_CHARS));
+    let url = clip_chars(
+        params.get("url").and_then(Value::as_str).unwrap_or(""),
+        MAX_DIALOG_URL_CHARS,
+    );
     Some(Event::WebDialogOpening {
         tab_id: tab_id.to_owned(),
         dialog_type,
@@ -48,7 +57,7 @@ pub fn parse_js_dialog_opening(tab_id: &str, params: &Value) -> Option<Event> {
 pub fn handle_js_dialog_params(accept: bool, prompt_text: Option<&str>) -> Value {
     let mut params = json!({ "accept": accept });
     if let Some(text) = prompt_text {
-        params["promptText"] = Value::String(text.to_owned());
+        params["promptText"] = Value::String(clip_chars(text, MAX_DIALOG_TEXT_CHARS));
     }
     params
 }
@@ -66,7 +75,8 @@ pub fn parse_file_chooser_intercepted(tab_id: &str, params: &Value) -> Option<Ev
         .map(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
-                .map(str::to_owned)
+                .take(MAX_FILE_ACCEPT_ITEMS)
+                .map(|s| clip_chars(s, MAX_FILE_ACCEPT_CHARS))
                 .collect()
         })
         .unwrap_or_default();
@@ -111,7 +121,10 @@ pub fn build_select_probe_expr(x: i32, y: i32, selector_id: &str) -> String {
 /// 解析 `<select>` 探测表达式返回值为协议事件。
 pub fn parse_select_probe_result(tab_id: &str, x: i32, y: i32, val: &Value) -> Option<Event> {
     let obj = val.pointer("/result/result/value")?.as_object()?;
-    let selector_id = obj.get("selector_id")?.as_str()?.to_owned();
+    let selector_id = clip_chars(obj.get("selector_id")?.as_str()?, MAX_SELECT_ID_CHARS);
+    if selector_id.is_empty() {
+        return None;
+    }
     let multiple = obj
         .get("multiple")
         .and_then(Value::as_bool)
@@ -120,14 +133,14 @@ pub fn parse_select_probe_result(tab_id: &str, x: i32, y: i32, val: &Value) -> O
         .get("options")?
         .as_array()?
         .iter()
+        .take(MAX_SELECT_OPTIONS)
         .filter_map(|item| {
             Some(WebSelectOption {
-                label: item.get("label")?.as_str()?.to_owned(),
-                value: item
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
+                label: clip_chars(item.get("label")?.as_str()?, MAX_SELECT_TEXT_CHARS),
+                value: clip_chars(
+                    item.get("value").and_then(Value::as_str).unwrap_or(""),
+                    MAX_SELECT_TEXT_CHARS,
+                ),
                 index: item.get("index")?.as_u64()? as u32,
                 selected: item
                     .get("selected")
@@ -267,15 +280,6 @@ fn validate_paths_with_policy(
     Ok(resolved)
 }
 
-/// 严格校验待上传文件路径（同步入口，供既有同步路由调用）：
-/// 必须在会话工作区根目录内，同时拦截敏感凭据、`.git/` 路径段与非 UTF-8 路径。
-pub fn validate_file_input_paths(
-    workspace_root: &Path,
-    raw_paths: &[String],
-) -> Result<Vec<String>, WorkspaceError> {
-    validate_paths_with_policy(Some(workspace_root), Path::new(""), raw_paths)
-}
-
 /// 异步校验待上传文件路径（卸载 `canonicalize` 至阻塞池，并接入含 `data_dir` 的完整 `PathPolicy`）。
 pub async fn validate_file_input_paths_async(
     workspace_root: PathBuf,
@@ -287,14 +291,4 @@ pub async fn validate_file_input_paths_async(
     })
     .await
     .map_err(|err| WorkspaceError::Io(format!("文件上传路径校验任务异常: {err}")))?
-}
-
-/// 异步按 `data_dir` 敏感策略复检已规范化上传路径，阻止 Hub 私有目录与凭据文件经文件选择器外泄。
-pub(crate) async fn validate_upload_paths_against_policy(
-    data_dir: PathBuf,
-    raw_paths: Vec<String>,
-) -> Result<Vec<String>, WorkspaceError> {
-    tokio::task::spawn_blocking(move || validate_paths_with_policy(None, &data_dir, &raw_paths))
-        .await
-        .map_err(|err| WorkspaceError::Io(format!("文件上传安全复检任务异常: {err}")))?
 }

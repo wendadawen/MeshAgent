@@ -431,8 +431,7 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
         .await
         .map_err(|e| e.to_string())?;
 
-    pre.shutdown_handle().notify_waiters();
-    tokio::task::yield_now().await;
+    pre.shutdown().await;
 
     let snap_dir = data.path().join("runtime").join("bg-tasks");
     let canon_snap = std::fs::canonicalize(snap_dir.join(format!("{s_active}.json")))

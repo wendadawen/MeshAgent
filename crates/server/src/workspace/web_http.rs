@@ -41,32 +41,60 @@ pub(super) fn normalize_loopback_ws_url(raw: &str) -> Result<String, WorkspaceEr
 
 /// 校验并规范化浏览器导航网址（支持任意 `http://` / `https://` 与裸域名自动补全，严禁 `file://` / `javascript:` / `chrome://`）。
 pub(super) fn validate_cdp_navigate_url(raw: &str) -> Result<String, WorkspaceError> {
+    use tokio_tungstenite::tungstenite::http::Uri;
+
     let trimmed = raw.trim();
-    if trimmed.is_empty() || has_forbidden_ctrl_or_ws(trimmed) {
+    if trimmed.is_empty() || trimmed.len() > 4096 || has_forbidden_ctrl_or_ws(trimmed) {
         return Err(WorkspaceError::InvalidPath("导航地址无效".into()));
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
+    let before_delim = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    let has_explicit_scheme = if let Some((scheme, rest)) = before_delim.split_once(':') {
+        let valid_scheme = !scheme.is_empty()
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        let is_port = !rest.is_empty()
+            && rest.parse::<u16>().is_ok()
+            && !matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "javascript" | "data" | "file" | "chrome" | "about" | "blob" | "vbscript"
+            );
+        valid_scheme && !is_port
+    } else {
+        false
+    };
+    if has_explicit_scheme {
+        let uri = trimmed
+            .parse::<Uri>()
+            .map_err(|_| WorkspaceError::InvalidPath("导航地址格式无效".into()))?;
+        let scheme = uri.scheme_str().unwrap_or("");
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return Err(WorkspaceError::InvalidPath(
+                "仅允许访问 http:// 或 https:// 网址".into(),
+            ));
+        }
+        if uri.host().is_none_or(str::is_empty) {
+            return Err(WorkspaceError::InvalidPath("导航地址缺少有效主机名".into()));
+        }
         return Ok(trimmed.to_owned());
     }
-    if lower.contains("://")
-        || lower.starts_with("javascript:")
-        || lower.starts_with("data:")
-        || lower.starts_with("file:")
-        || lower.starts_with("chrome:")
-        || lower.starts_with("about:")
-    {
-        return Err(WorkspaceError::InvalidPath(
-            "仅允许访问 http:// 或 https:// 网址".into(),
-        ));
-    }
-    if lower.starts_with("localhost")
-        || lower.starts_with("127.0.0.1")
-        || lower.starts_with("[::1]")
-    {
+    let probe = format!("https://{trimmed}");
+    let uri = probe
+        .parse::<Uri>()
+        .map_err(|_| WorkspaceError::InvalidPath("导航地址格式无效".into()))?;
+    let host = uri
+        .host()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| WorkspaceError::InvalidPath("导航地址缺少有效主机名".into()))?;
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "[::1]"
+        || host == "::1";
+    if is_loopback {
         Ok(format!("http://{trimmed}"))
     } else {
-        Ok(format!("https://{trimmed}"))
+        Ok(probe)
     }
 }
 
@@ -310,8 +338,17 @@ mod tests {
             validate_cdp_navigate_url("localhost:5173").ok(),
             Some("http://localhost:5173".to_owned())
         );
+        assert_eq!(
+            validate_cdp_navigate_url("localhost.attacker.com/login").ok(),
+            Some("https://localhost.attacker.com/login".to_owned())
+        );
+        assert_eq!(
+            validate_cdp_navigate_url("example.com/?next=https://foo.test").ok(),
+            Some("https://example.com/?next=https://foo.test".to_owned())
+        );
         assert!(validate_cdp_navigate_url("file:///etc/passwd").is_err());
         assert!(validate_cdp_navigate_url("javascript:alert(1)").is_err());
+        assert!(validate_cdp_navigate_url("javascript:123").is_err());
         assert!(validate_cdp_navigate_url("chrome://settings").is_err());
         assert!(validate_target_id("ABC-123_def").is_ok());
         assert!(validate_target_id("../bad").is_err());

@@ -31,7 +31,7 @@ async fn shutdown_then_sibling_commit_preserves_timer_across_first_new_submissio
     // 不启动真实命令，精确控制命令的终态提交发生在定时器驱动退出之后。
     let (cmd, _rx) = ManagedTask::new(BgTaskKind::Command, None, "命令".into(), None, None, None);
     let (_, gate) = h.mgr.persist_and_insert("s1", cmd.clone()).await.unwrap();
-    h.mgr.shutdown_handle().notify_waiters();
+    h.mgr.begin_shutdown();
     timeout(Duration::from_secs(2), timer_task.cancel.closed())
         .await
         .unwrap();

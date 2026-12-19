@@ -113,12 +113,12 @@ impl KeepAwake {
             release_off_runtime(h);
         }
         if need_spawn {
+            let guard = SpawningResetGuard::new(Arc::clone(&self.inner));
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                let inner = Arc::clone(&self.inner);
                 let spawner = Arc::clone(&self.spawner);
-                rt.spawn_blocking(move || complete_spawn(&inner, &spawner));
+                rt.spawn_blocking(move || complete_spawn(guard, &spawner));
             } else {
-                complete_spawn(&self.inner, &self.spawner);
+                complete_spawn(guard, &self.spawner);
             }
         }
         KeepAwakeGuard {
@@ -205,11 +205,36 @@ impl KeepAwake {
     }
 }
 
-fn complete_spawn(inner: &Mutex<Inner>, spawner: &AwakeSpawner) {
+/// 确保即使 `spawn_blocking` 在运行时退出时被直接丢弃或 panic，`spawning` 也会复位为 `false`。
+struct SpawningResetGuard {
+    inner: Arc<Mutex<Inner>>,
+    disarmed: bool,
+}
+
+impl SpawningResetGuard {
+    fn new(inner: Arc<Mutex<Inner>>) -> Self {
+        Self {
+            inner,
+            disarmed: false,
+        }
+    }
+}
+
+impl Drop for SpawningResetGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.spawning = false;
+        }
+    }
+}
+
+fn complete_spawn(mut guard: SpawningResetGuard, spawner: &AwakeSpawner) {
     let spawned = spawner();
     let extra = {
-        let mut state = inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = guard.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.spawning = false;
+        guard.disarmed = true;
         if state.active > 0 && state.held.is_none() {
             state.held = spawned;
             None

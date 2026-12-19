@@ -65,13 +65,25 @@ pub fn write_private_atomic(target: &Path, payload: &[u8]) -> io::Result<()> {
         let mut file = open_private_new(&tmp_path)?;
         file.write_all(payload)?;
         file.flush()?;
+        file.sync_all()?;
         // 仅允许原子 rename 替换；失败时绝不删除原文件重试，保住旧数据。
-        fs::rename(&tmp_path, target)
+        fs::rename(&tmp_path, target)?;
+        sync_parent_dir(parent);
+        Ok(())
     })();
     if write_res.is_err() {
         let _ = fs::remove_file(&tmp_path);
     }
     write_res
+}
+
+fn sync_parent_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(handle) = fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 /// 仅当目标为已核实的普通文件时删除；不存在视为成功，拒绝删除软链或目录。

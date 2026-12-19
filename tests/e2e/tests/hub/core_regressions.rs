@@ -290,25 +290,271 @@ async fn web_control_and_owned_cdp_enforce_ownership_and_block_sensitive_upload(
         );
     }
 
-    // 3. WebCdpSetFileInput 经异步敏感路径策略拦截工作区内 .env 与越界路径。
+    // 3. WebCdpSetFileInput 先校验活跃会话与附着归属，再校验工作区与敏感路径（拒绝 .env 与软链逃逸）。
+    let outside = TempDir::create()?;
+    std::fs::write(outside.path().join("outside-secret.txt"), "top-secret")
+        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        outside.path().join("outside-secret.txt"),
+        work.path().join("escape.txt"),
+    )
+    .map_err(|e| e.to_string())?;
+
+    for bad_path in [".env", "escape.txt", "missing-file.txt"] {
+        let err = pool
+            .send_command(
+                "e2e-web",
+                Command::WebCdpSetFileInput {
+                    tab_id: "unattached-tab".into(),
+                    session_id: session_id.clone(),
+                    backend_node_id: 1,
+                    paths: vec![bad_path.into()],
+                },
+            )
+            .await
+            .expect_err("未附着标签必须被归属预检统一拦截");
+        assert!(
+            matches!(err, ConnectorError::Remote(ref p) if p.code == ErrorCode::InvalidInput),
+            "期望未附着标签统一报 InvalidInput，实际: {err}"
+        );
+    }
+
+    // 直接验证异步上传路径策略：放行工作区内普通文件，严拒软链逃逸与敏感凭据。
+    assert!(
+        mesh_server::workspace::web_dialog::validate_file_input_paths_async(
+            work.path().to_path_buf(),
+            data.path().to_path_buf(),
+            vec!["safe.txt".into()],
+        )
+        .await
+        .is_ok()
+    );
+    for forbidden in [".env", "escape.txt"] {
+        #[cfg(not(unix))]
+        if forbidden == "escape.txt" {
+            continue;
+        }
+        assert!(
+            mesh_server::workspace::web_dialog::validate_file_input_paths_async(
+                work.path().to_path_buf(),
+                data.path().to_path_buf(),
+                vec![forbidden.into()],
+            )
+            .await
+            .is_err(),
+            "上传校验必须拦截 {forbidden}"
+        );
+    }
+
+    // 4. 另起一活跃会话 B：在会话 A 持有人机锁期间，会话 B 禁止关闭共享浏览器。
+    let other_session = create_session(&pool, "e2e-web", work.path()).await?;
     let err = pool
         .send_command(
             "e2e-web",
-            Command::WebCdpSetFileInput {
-                tab_id: "unattached-tab".into(),
-                session_id: session_id.clone(),
-                backend_node_id: 1,
-                paths: vec![".env".into()],
+            Command::WebBrowserClose {
+                session_id: other_session.clone(),
             },
         )
         .await
-        .expect_err("敏感文件 .env 必须被文件上传校验拒绝");
+        .expect_err("存在人工接管锁时禁止跨会话关闭共享浏览器");
     assert!(
-        matches!(err, ConnectorError::Remote(ref p) if p.code == ErrorCode::InvalidInput || p.code == ErrorCode::FileAccessDenied),
-        "期望拒绝敏感文件上传，实际: {err}"
+        matches!(err, ConnectorError::Remote(ref p) if p.code == ErrorCode::InvalidInput),
+        "期望拒绝跨会话关浏览器，实际: {err}"
     );
 
+    // 5. 归档会话后，WebControlSet / WebBrowserClose / WebCdpCloseTab 均须返回 SessionArchived。
+    let _ = rpc(
+        &pool,
+        "e2e-web",
+        Command::ArchiveSession {
+            session_id: session_id.clone(),
+            archived: true,
+        },
+    )
+    .await?;
+    for archived_cmd in [
+        Command::WebControlSet {
+            session_id: session_id.clone(),
+            holder: WebControlHolder::Human,
+        },
+        Command::WebBrowserClose {
+            session_id: session_id.clone(),
+        },
+        Command::WebCdpCloseTab {
+            port: 9222,
+            target_id: "t-1".into(),
+            session_id: session_id.clone(),
+        },
+    ] {
+        let err = pool
+            .send_command("e2e-web", archived_cmd)
+            .await
+            .expect_err("已归档会话不得操作网页控制权或浏览器");
+        assert!(
+            matches!(err, ConnectorError::Remote(ref p) if p.code == ErrorCode::SessionArchived),
+            "期望 SessionArchived，实际: {err}"
+        );
+    }
+
     let _ = pool.disconnect("e2e-web").await;
+    running.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn parent_child_web_control_shares_root_lock_and_proxy_blocks_cross_session()
+-> Result<(), String> {
+    use mesh_protocol::{PermissionMode, Session, SessionStatus};
+    use mesh_server::storage::{SqliteStore, Store};
+    use mesh_server::workspace::{WebCdpProxy, WebPreviewManager};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let data = TempDir::create()?;
+    let parent_id = "sess-parent-web";
+    let child_id = "sess-child-web";
+    {
+        let store = SqliteStore::open(data.path())
+            .await
+            .map_err(|e| e.to_string())?;
+        for (id, parent) in [(parent_id, None), (child_id, Some(parent_id))] {
+            store
+                .save_session(&Session {
+                    id: id.into(),
+                    title: id.into(),
+                    provider: ProviderKind::Mock,
+                    model: "mock-fast".into(),
+                    effort: None,
+                    fast: false,
+                    thinking: false,
+                    context_tier: None,
+                    agent_models: Default::default(),
+                    cwd: None,
+                    permission: PermissionMode::Auto,
+                    status: SessionStatus::Idle,
+                    external_id: None,
+                    parent_id: parent.map(str::to_owned),
+                    archived: false,
+                    unread: false,
+                    pinned_at: None,
+                    context_used: None,
+                    context_limit: 0,
+                    auto_compact_threshold: None,
+                    process_alive: false,
+                    created_at: 100,
+                    updated_at: 100,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    let mut running = Running::boot(data.path()).await?;
+    let (pool, _) = connect(
+        running.ws_url(),
+        running.pub_key(),
+        Some(running.token()),
+        "e2e-web-pc",
+    )
+    .await?;
+
+    // 1. 子会话置人机锁必须归一化到根父会话，父会话查询同步看到 Human 且 session_id 指向根会话。
+    let Reply::WebControl(child_set) = rpc(
+        &pool,
+        "e2e-web-pc",
+        Command::WebControlSet {
+            session_id: child_id.into(),
+            holder: WebControlHolder::Human,
+        },
+    )
+    .await?
+    else {
+        return Err("子会话 WebControlSet 返回类型不符".into());
+    };
+    assert_eq!(child_set.session_id, parent_id);
+    assert_eq!(child_set.holder, WebControlHolder::Human);
+
+    let Reply::WebControl(parent_get) = rpc(
+        &pool,
+        "e2e-web-pc",
+        Command::WebControlGet {
+            session_id: parent_id.into(),
+        },
+    )
+    .await?
+    else {
+        return Err("父会话 WebControlGet 返回类型不符".into());
+    };
+    assert_eq!(parent_get.session_id, parent_id);
+    assert_eq!(parent_get.holder, WebControlHolder::Human);
+
+    // 2. WebCdpProxy 跨会话 WS 握手拒绝、非法 target_id 拒绝、令牌吊销与无明文 argv 令牌文件。
+    let (tx, _) = tokio::sync::broadcast::channel(8);
+    let mgr = WebPreviewManager::new(data.path().to_path_buf(), tx);
+    let proxy = WebCdpProxy::start(mgr.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    let ep_a = proxy.endpoint_for_owner(parent_id);
+    let ep_b = proxy.endpoint_for_owner("sess-other");
+    let rest_a = ep_a
+        .strip_prefix("http://127.0.0.1:")
+        .ok_or("ep_a 格式错误")?;
+    let (port_str, tok_a) = rest_a.split_once('/').ok_or("ep_a 缺少令牌")?;
+    let tok_b = ep_b.rsplit('/').next().ok_or("ep_b 缺少令牌")?;
+    let port: u16 = port_str.parse().map_err(|_| "端口解析失败")?;
+
+    let send_raw = |req: String| async move {
+        let mut s = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .map_err(|e| e.to_string())?;
+        s.write_all(req.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; 512];
+        let n = timeout(Duration::from_secs(2), s.read(&mut buf))
+            .await
+            .map_err(|_| "proxy 响应超时".to_owned())?
+            .map_err(|e| e.to_string())?;
+        Ok::<String, String>(String::from_utf8_lossy(&buf[..n]).into_owned())
+    };
+
+    // 跨会话尝试 WS 握手连接未归属自己的页面必须返回 403。
+    let ws_cross = send_raw(format!(
+        "GET /{tok_b}/devtools/page/target-of-a HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    ))
+    .await?;
+    assert!(
+        ws_cross.starts_with("HTTP/1.1 403"),
+        "跨会话页面 WS 必须 403，实际: {ws_cross}"
+    );
+
+    // 吊销后同会话令牌立即 403。
+    proxy.revoke_owner(parent_id);
+    let revoked_http = send_raw(format!(
+        "GET /{tok_a}/json/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    ))
+    .await?;
+    assert!(
+        revoked_http.starts_with("HTTP/1.1 403"),
+        "吊销后必须 403，实际: {revoked_http}"
+    );
+
+    // mcp_for_owner 不得将令牌放入 argv，应通过私有令牌文件环境变量传递。
+    let mcp = proxy
+        .mcp_for_owner("sess-other", data.path())
+        .ok_or("mcp_for_owner 返回 None")?;
+    assert!(mcp.args.iter().all(|a| !a.contains(tok_b)));
+    assert!(
+        mcp.env
+            .iter()
+            .any(|(k, v)| k == "MESH_BROWSER_CDP_TOKEN_FILE" && Path::new(v).is_file())
+    );
+
+    proxy.cleanup_all_tokens();
+    proxy.shutdown_handle().notify_waiters();
+    mgr.shutdown_all().await;
+    let _ = pool.disconnect("e2e-web-pc").await;
     running.shutdown();
     Ok(())
 }

@@ -137,7 +137,7 @@ async fn restore_session(
                 continue;
             }
             if let Some(cancel_rx) = item.future_timer {
-                timers_to_spawn.push((Arc::clone(&item.task), cancel_rx));
+                timers_to_spawn.push((Arc::clone(&item.task), cancel_rx, mgr.subscribe_shutdown()));
             }
             if item.task.pending().is_some() {
                 pending.push(Arc::clone(&item.task));
@@ -158,12 +158,13 @@ async fn restore_session(
     }
     mgr.emit_changed(session_id);
 
-    for (task, cancel_rx) in timers_to_spawn {
+    for (task, cancel_rx, stopping) in timers_to_spawn {
         mgr.spawn_timer_driver(
             session_id.to_owned(),
             task,
             Arc::clone(&wake_gate),
             cancel_rx,
+            stopping,
         );
     }
 

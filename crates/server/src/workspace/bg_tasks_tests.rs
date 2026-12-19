@@ -355,7 +355,7 @@ async fn shutdown_immediately_after_schedule_never_missed() -> Result<(), String
         )
         .await?;
 
-    h.mgr.shutdown_handle().notify_waiters();
+    h.mgr.begin_shutdown();
     wait_task_exit(&task).await?;
     tokio::time::advance(Duration::from_millis(200)).await;
 

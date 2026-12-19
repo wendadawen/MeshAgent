@@ -505,7 +505,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
             url={target.url}
             onFocusWindow={() => void openNativeWindow()}
             onEmbedPreview={() => setEmbedPreview(true)}
-            onCloseBrowser={() => void closeWebBrowser().catch(reportError)}
+            onCloseBrowser={() => void closeWebBrowser(session.id).catch(reportError)}
           />
         ) : (
           <>

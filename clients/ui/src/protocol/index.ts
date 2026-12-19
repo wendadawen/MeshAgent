@@ -16,6 +16,7 @@ export type { LinkInfo } from "./generated/LinkInfo";
 export type { DirEntryInfo } from "./generated/DirEntryInfo";
 export type { ErrorCode } from "./generated/ErrorCode";
 export type { ErrorPayload } from "./generated/ErrorPayload";
+export { ERROR_MESSAGES } from "./generated/errorMessages";
 export type { Event } from "./generated/Event";
 export type { EventEnvelope } from "./generated/EventEnvelope";
 export type { ExternalMcpServer } from "./generated/ExternalMcpServer";

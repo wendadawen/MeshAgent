@@ -19,7 +19,7 @@ use crate::gateway::stream_sync::{
 };
 
 /// 未认证连接最长存活时长与单帧大小上限（仅用于单次兑换配对码）。
-const UNAUTH_CONN_TTL: Duration = Duration::from_secs(15);
+const UNAUTH_CONN_TTL: Duration = Duration::from_secs(8);
 const UNAUTH_MAX_FRAME_BYTES: usize = 16 * 1024;
 /// 已认证连接读空闲超时（远大于 20s/30s 心跳周期，清理僵尸半开连接）。
 const CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -42,16 +42,18 @@ async fn handshake(
     peer: &str,
     state: &Arc<AppState>,
 ) -> Result<Handshake, Option<ErrorPayload>> {
-    // 持有预握手槽直至鉴权与握手查库全部完成，防止伪造 token 绕过并发限流。
-    let _pre_hello_permit = Arc::clone(&state.pre_hello_conns)
-        .try_acquire_owned()
-        .map_err(|_| {
-            Some(ErrorPayload::new(
-                ErrorCode::Transport,
-                "握手并发连接已达上限，请稍后重试",
-            ))
-        })?;
-    let (protocol_version, hello_token, since_seq) = read_hello(channel).await.map_err(Some)?;
+    // 预握手槽仅覆盖 read_hello 读帧阶段，读完即释放，绝不在鉴权或查库期间阻塞正常 Link 登录。
+    let (protocol_version, hello_token, since_seq) = {
+        let _pre_hello_permit = Arc::clone(&state.pre_hello_conns)
+            .try_acquire_owned()
+            .map_err(|_| {
+                Some(ErrorPayload::new(
+                    ErrorCode::RateLimited,
+                    "握手并发连接已达上限，请稍后重试",
+                ))
+            })?;
+        read_hello(channel).await.map_err(Some)?
+    };
     if protocol_version != PROTOCOL_VERSION {
         let detail = format!("Hub {PROTOCOL_VERSION}，Link {protocol_version}");
         return Err(Some(ErrorPayload::new(ErrorCode::ProtocolMismatch, detail)));
@@ -76,7 +78,7 @@ async fn handshake(
             .try_acquire_owned()
             .map_err(|_| {
                 Some(ErrorPayload::new(
-                    ErrorCode::Transport,
+                    ErrorCode::RateLimited,
                     "未认证配对连接数已达上限，请稍后重试",
                 ))
             })?;
@@ -202,7 +204,6 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     // 等全部附着请求退出后回收，避免并发提交把已断开连接的流重新插入。
     cancel_tx.closed().await;
     state.web_preview.detach_for_conn(conn_id).await;
-    state.clear_web_tab_owners_for_conn(conn_id);
     drop(writer);
     let mut writer_task = writer_task;
     if tokio::time::timeout(Duration::from_secs(2), &mut writer_task)

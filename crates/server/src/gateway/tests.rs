@@ -8,14 +8,14 @@ use tokio::sync::Mutex;
 
 pub(super) struct TempDir {
     path: PathBuf,
-    stop: Option<Arc<Notify>>,
+    bg_tasks: Option<Arc<BackgroundTaskManager>>,
     _shutdown_tx: watch::Sender<bool>,
 }
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            stop.notify_waiters();
+        if let Some(bg) = self.bg_tasks.take() {
+            bg.begin_shutdown();
         }
         let _ = std::fs::remove_dir_all(&self.path);
     }
@@ -69,7 +69,7 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
     let bg_mcp = BgMcpServer::start(Arc::clone(&bg_tasks), data_dir.clone()).await?;
     let dir = TempDir {
         path: data_dir.clone(),
-        stop: Some(bg_mcp.shutdown_handle()),
+        bg_tasks: Some(Arc::clone(&bg_tasks)),
         _shutdown_tx: shutdown_tx,
     };
     Ok((
@@ -80,7 +80,6 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
             git: Arc::new(LocalGitOps::with_data_dir(data_dir.clone())),
             web_preview: WebPreviewManager::new(data_dir, ephemeral_tx.clone()),
             web_proxy: None,
-            web_tab_owners: StdMutex::new(HashMap::new()),
             bg_tasks,
             bg_mcp,
             ephemeral_tx,
@@ -277,7 +276,9 @@ async fn archive_cleanup_survives_dropped_caller_and_partial_failure() {
             .archived
     );
     assert!(state.bg_tasks.list(sid).await.is_empty());
-    // 主会话已归档但级联报错时，仍按库中状态清理残留；重复清理无害。
+    // 已归档会话必须拒绝晚到后台任务；重复清理无害。
+    assert!(schedule().await.is_err());
+    state.bg_tasks.reopen_session(sid);
     schedule().await.unwrap();
     workspace::cleanup_if_archived(&state, sid, false).await;
     workspace::cleanup_if_archived(&state, sid, false).await;

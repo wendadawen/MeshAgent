@@ -195,7 +195,7 @@ impl AuthService {
 
     /// 核销配对码并签发 Link 凭证。明文凭证只返回这一次，库中仅存哈希。
     ///
-    /// 超限时施加 100ms 焦油坑退避但仍允许核销内存中的合法 244-bit 一次性配对码，
+    /// 超限时无睡眠快拒非法请求，但仍允许核销内存中合法 244-bit 一次性配对码，
     /// 防止共享 `"pair:relay"` 桶被恶意探测永久锁死远端正常配对。
     pub async fn redeem_pairing_code(
         &self,
@@ -205,9 +205,6 @@ impl AuthService {
     ) -> Result<(LinkInfo, String), AuthError> {
         let bucket = format!("pair:{}", rate_limit_bucket(peer));
         let limited = self.check_rate_limit(&bucket).await.is_err();
-        if limited {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
         let link_name = valid_name(link_name)?;
         let payload = match PairingPayload::decode(code) {
             Ok(p) if p.node_id == self.node_id => p,
@@ -280,7 +277,7 @@ impl AuthService {
     /// 按凭证哈希查找已配对 Link：
     /// - 先做 64 位十六进制格式校验（零 SHA-256 / 零 SQLite 拦截任意畸形大串）；
     /// - 命中内存有效哈希集合的合法设备永远直通；
-    /// - 未命中且限流桶已满时施加 100ms 焦油坑退避，避免 SQLite 洪水同时不误杀冷重启后的合法设备。
+    /// - 未命中且限流桶已满时无睡眠快速拒绝，避免 SQLite 洪水或阻塞握手并发槽。
     pub async fn authenticate(&self, peer: &str, token: &str) -> Result<Principal, AuthError> {
         let bucket = format!("auth:{}", rate_limit_bucket(peer));
         let valid_shape = token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit());
@@ -298,9 +295,8 @@ impl AuthService {
             let guard = self.valid_token_hashes.read().await;
             (guard.0, guard.1.contains(&hash))
         };
-        let limited = !in_cache && self.check_rate_limit(&bucket).await.is_err();
-        if limited {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        if !in_cache && self.check_rate_limit(&bucket).await.is_err() {
+            return Err(AuthError::RateLimited);
         }
         if let Some(link) = self.store.find_link_by_token_hash(&hash).await? {
             if !in_cache {
@@ -324,11 +320,7 @@ impl AuthService {
             self.valid_token_hashes.write().await.1.remove(&hash);
         }
         self.record_auth_failure(&bucket).await;
-        Err(if limited {
-            AuthError::RateLimited
-        } else {
-            AuthError::Unauthorized
-        })
+        Err(AuthError::Unauthorized)
     }
 
     async fn check_rate_limit(&self, bucket: &str) -> Result<(), AuthError> {
@@ -348,14 +340,21 @@ impl AuthService {
         let mut guard = self.auth_failures.lock().await;
         let now = Instant::now();
         prune_auth_failures(&mut guard, now);
-        if !guard.contains_key(bucket)
-            && guard.len() >= AUTH_FAIL_MAX_BUCKETS
-            && let Some(oldest_key) = guard
+        if !guard.contains_key(bucket) && guard.len() >= AUTH_FAIL_MAX_BUCKETS {
+            // 优先驱逐未达限流阈值的低频试探桶，绝不让伪造源把正在被限流的活跃攻击桶挤出。
+            let victim = guard
                 .iter()
-                .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
-                .map(|(k, _)| k.clone())
-        {
-            guard.remove(&oldest_key);
+                .filter(|(_, q)| q.len() < AUTH_FAIL_LIMIT)
+                .min_by_key(|(_, q)| (q.len(), q.back().copied().unwrap_or(now)))
+                .or_else(|| {
+                    guard
+                        .iter()
+                        .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(key) = victim {
+                guard.remove(&key);
+            }
         }
         let q = guard.entry(bucket.to_owned()).or_default();
         if q.len() < AUTH_FAIL_LIMIT {

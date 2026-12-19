@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 //! 端到端配对、权限拒绝与原始帧验证辅助。
 //!
 //! 所有已配对连接均经临时 Hub 正常签发和核销一次性配对码建立，不向数据库写入旧角色。
@@ -292,44 +290,54 @@ pub async fn assert_retired_role_commands_rejected(
     Ok(())
 }
 
+/// 撤销踢下线校验所需的调用上下文（收口入参，避免长参数列表）。
+pub struct RevokeCheck<'a> {
+    pub revoker: &'a HubPool,
+    pub revoker_hub: &'a str,
+    pub target_id: &'a str,
+    pub target_token: &'a str,
+    pub target_pool: &'a HubPool,
+    pub target_hub: &'a str,
+    pub ws_url: &'a str,
+    pub pub_key: &'a str,
+}
+
 /// 验证目标端禁止自撤；随后由另一端撤销，确认在线连接立刻退出且旧凭证无法重连。
-#[allow(clippy::too_many_arguments)]
 pub async fn revoke_and_verify_kicked(
-    revoker: &HubPool,
-    revoker_hub: &str,
-    target_id: &str,
-    target_token: &str,
-    target_pool: &HubPool,
-    target_hub: &str,
+    check: RevokeCheck<'_>,
     target_events: &mut broadcast::Receiver<HubEvent>,
-    ws_url: &str,
-    pub_key: &str,
 ) -> Result<(), String> {
     assert_remote_code(
-        target_pool,
-        target_hub,
+        check.target_pool,
+        check.target_hub,
         Command::RevokeLink {
-            link_id: target_id.to_owned(),
+            link_id: check.target_id.to_owned(),
         },
         ErrorCode::InvalidInput,
     )
     .await?;
     rpc(
-        revoker,
-        revoker_hub,
+        check.revoker,
+        check.revoker_hub,
         Command::RevokeLink {
-            link_id: target_id.to_owned(),
+            link_id: check.target_id.to_owned(),
         },
     )
     .await?;
     wait_disconnected_code(
-        target_pool,
-        target_hub,
+        check.target_pool,
+        check.target_hub,
         target_events,
         ErrorCode::Unauthorized,
         false,
     )
     .await?;
-    let _ = target_pool.disconnect(target_hub).await;
-    assert_connect_rejected(ws_url, pub_key, target_token, ErrorCode::Unauthorized).await
+    let _ = check.target_pool.disconnect(check.target_hub).await;
+    assert_connect_rejected(
+        check.ws_url,
+        check.pub_key,
+        check.target_token,
+        ErrorCode::Unauthorized,
+    )
+    .await
 }

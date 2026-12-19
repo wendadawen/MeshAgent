@@ -13,16 +13,77 @@ use mesh_server::gateway::auth::FIRST_PAIRING_FILE;
 use mesh_server::start_server;
 use mesh_transport::{Dialer, MeshDialer, NoiseKeypair, PairingPayload};
 use mesh_wss_relay::{RelayConfig, serve as serve_relay};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use tokio::time::timeout;
+
+/// 透明回环观测代理：监听 Hub 向中继发起的 `GET /hub` 握手并在收到 `HTTP/1.1 101` 时发出显式就绪信号，消除轮询。
+async fn spawn_relay_observer(
+    upstream: std::net::SocketAddr,
+) -> Result<
+    (
+        std::net::SocketAddr,
+        Arc<Notify>,
+        tokio::task::JoinHandle<()>,
+    ),
+    String,
+> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("绑定观测代理端口失败: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("读取观测代理端口失败: {e}"))?;
+    let hub_ready = Arc::new(Notify::new());
+    let notify = Arc::clone(&hub_ready);
+    let task = tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let notify = Arc::clone(&notify);
+            tokio::spawn(async move {
+                let Ok(mut server) = TcpStream::connect(upstream).await else {
+                    return;
+                };
+                let mut req_buf = [0u8; 4096];
+                let Ok(n) = client.read(&mut req_buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let is_hub = String::from_utf8_lossy(&req_buf[..n])
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.starts_with("GET /hub"));
+                if server.write_all(&req_buf[..n]).await.is_err() {
+                    return;
+                }
+                if is_hub {
+                    let mut resp_buf = [0u8; 4096];
+                    let Ok(rn) = server.read(&mut resp_buf).await else {
+                        return;
+                    };
+                    if rn == 0 || client.write_all(&resp_buf[..rn]).await.is_err() {
+                        return;
+                    }
+                    if String::from_utf8_lossy(&resp_buf[..rn]).starts_with("HTTP/1.1 101") {
+                        notify.notify_waiters();
+                    }
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    Ok((addr, hub_ready, task))
+}
 
 #[tokio::test]
 async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
-    // 1. 启动带口令校验的本地 WSS 盲转中继
+    // 1. 启动带口令校验的本地 WSS 盲转中继 + 显式就绪观测代理
     let relay_listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("绑定中继端口失败: {e}"))?;
-    let relay_addr = relay_listener
+    let raw_relay_addr = relay_listener
         .local_addr()
         .map_err(|e| format!("获取中继地址失败: {e}"))?;
     let relay_task = tokio::spawn(async move {
@@ -35,6 +96,10 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
         )
         .await;
     });
+    let (relay_addr, relay_hub_ready, observer_task) = spawn_relay_observer(raw_relay_addr).await?;
+    let relay_ready_wait = relay_hub_ready.notified();
+    tokio::pin!(relay_ready_wait);
+    relay_ready_wait.as_mut().enable();
 
     // 2. 启动真实 Hub 并用首次配对码配对首个 Link
     let dir = TempDir::create()?;
@@ -114,20 +179,25 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
     relay_only_payload.lan_addrs = vec![dead_addr.to_string()];
     let relay_only_code = relay_only_payload.encode().map_err(|e| e.to_string())?;
 
-    // 等待 Hub 控制通道连上中继（按节拍重试配对直到连通，最长 5 秒，避免无节流自旋）
+    // 等待 Hub 控制通道在中继完成 WebSocket 升级注册（显式信号，零轮询）。
+    timeout(Duration::from_secs(5), relay_ready_wait)
+        .await
+        .map_err(|_| "等待 Hub 控制通道接入 WSS 中继超时".to_string())?;
     let mobile_pool = HubPool::new(Arc::clone(&dialer));
-    let mobile_cfg = timeout(Duration::from_secs(5), async {
-        let mut tick = tokio::time::interval(Duration::from_millis(25));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            if let Ok(cfg) = mobile_pool.pair(&relay_only_code, "测试手机").await {
-                return cfg;
-            }
+    let mobile_cfg = match mobile_pool.pair(&relay_only_code, "测试手机").await {
+        Ok(cfg) => cfg,
+        Err(_) => {
+            // 仅处理 101 写出与 relay 内存表 insert 之间的极短并发交错，单次让出后直连。
+            tokio::task::yield_now().await;
+            timeout(
+                Duration::from_secs(5),
+                mobile_pool.pair(&relay_only_code, "测试手机"),
+            )
+            .await
+            .map_err(|_| "经 WSS 中继配对超时".to_string())?
+            .map_err(|e| format!("经 WSS 中继配对失败: {e}"))?
         }
-    })
-    .await
-    .map_err(|_| "经 WSS 中继配对超时".to_string())?;
+    };
     let mobile_token = mobile_cfg.token.clone().ok_or("中继配对未返回凭证")?;
 
     let mut mobile_events = mobile_pool.subscribe();
@@ -332,6 +402,7 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
     let _ = desktop_pool.disconnect(&hub_node_id).await;
     let _ = mobile_pool.disconnect(&hub_node_id).await;
     handle.shutdown_async().await;
+    observer_task.abort();
     relay_task.abort();
 
     // 重启 Hub 后撤销保持持久化：旧凭证不可登录，留存端可重新配对新平等设备。

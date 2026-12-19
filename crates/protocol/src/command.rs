@@ -6,20 +6,13 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use ts_rs::TS;
 
-use crate::collab::CollabChild;
 use crate::error::ErrorPayload;
-use crate::event::EventEnvelope;
 use crate::model::{
-    ApprovalDecision, ApprovalRequest, DirEntryInfo, ExternalMcpServer, HubSettings,
-    ImageAttachment, LinkInfo, ModelSelection, PermissionMode, ProviderInfo, ProviderKind,
-    ProviderQuota, QuestionRequest, QueuedMessage, Session, SessionProcessInfo, SessionStats,
+    ApprovalDecision, ExternalMcpServer, ImageAttachment, ModelSelection, PermissionMode,
+    ProviderKind,
 };
-use crate::workspace::{
-    BgTaskInfo, CdpTargetInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchDiff,
-    GitBranchInfo, GitCommitDetail, GitCommitInfo, GitStatusFile, SessionProcessEntry,
-    WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebControlHolder, WebControlState,
-    WorktreeInfo,
-};
+pub use crate::reply::Reply;
+use crate::workspace::{WebCdpInputEvent, WebCdpNavAction, WebControlHolder};
 
 /// 拒绝单元指令附带未知字段，避免非法参数被静默忽略。
 fn reject_extra_fields<'de, D>(deserializer: D) -> Result<(), D::Error>
@@ -46,28 +39,33 @@ pub enum RpcResult {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
     /// 停止 Hub 服务（停止后只能在 Hub 所在机器上重新启动）。
+    #[serde(deserialize_with = "reject_extra_fields")]
     StopHub,
     /// 获取 Hub 可调设置。
+    #[serde(deserialize_with = "reject_extra_fields")]
     GetHubSettings,
     /// 修改 Hub 可调设置（未填字段保持不变）。
     UpdateHubSettings {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional = nullable))]
         name: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional = nullable))]
         idle_minutes: Option<u32>,
         /// 更新全局允许主 Agent 调度的模型清单（省略保持不变；显式传空集合清空授权）。
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         delegated_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
         /// 修改 WSS 中继地址；传入空字符串表示清空并关闭远程中继。
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional = nullable))]
         relay_url: Option<String>,
         /// 更新各厂商自动压缩策略（空字符串表示恢复该厂商 CLI 默认值）。
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         auto_compact: Option<BTreeMap<ProviderKind, String>>,
         /// 开关内置隔离浏览器 MCP（省略保持不变）。
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         browser_mcp_enabled: Option<bool>,
         /// 更新各厂商隐藏模型黑名单（省略保持不变；显式传空表清空全部隐藏）。
@@ -85,6 +83,7 @@ pub enum Command {
     /// 使用一次性配对码换取 Link 凭证。
     RedeemPairingCode { code: String, link_name: String },
     /// 列出已配对 Link。
+    #[serde(deserialize_with = "reject_extra_fields")]
     ListLinks,
     /// 修改发起请求的 Link 自己的名称。
     RenameCurrentLink { name: String },
@@ -116,7 +115,7 @@ pub enum Command {
         cwd: Option<String>,
         title: Option<String>,
         permission: Option<PermissionMode>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         idempotency_key: Option<String>,
     },
@@ -128,6 +127,7 @@ pub enum Command {
         selection: ModelSelection,
     },
     /// 当前 Hub 全部未归档会话中等待真人处理的请求，不读取历史或统计。
+    #[serde(deserialize_with = "reject_extra_fields")]
     ListPending,
     /// 仅查询父会话的协作概况，不读取正文，也不消费回执。
     GetCollabSnapshot { parent_id: String },
@@ -155,7 +155,7 @@ pub enum Command {
         #[serde(default)]
         images: Vec<ImageAttachment>,
         steer: bool,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         idempotency_key: Option<String>,
     },
@@ -178,10 +178,10 @@ pub enum Command {
         parent_id: String,
         child_id: String,
         turn_id: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional, type = "number | null"))]
         after_seq: Option<u64>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional = nullable))]
         limit: Option<u32>,
     },
@@ -207,7 +207,7 @@ pub enum Command {
         fast: Option<bool>,
         #[serde(default)]
         thinking: Option<bool>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         context_tier: Option<String>,
     },
@@ -217,6 +217,7 @@ pub enum Command {
         permission: PermissionMode,
     },
     /// 列出 Hub 通用外部 MCP 配置。
+    #[serde(deserialize_with = "reject_extra_fields")]
     ListExternalMcps,
     /// 新增或更新外部 MCP 配置。
     SaveExternalMcp { server: ExternalMcpServer },
@@ -233,6 +234,7 @@ pub enum Command {
     /// 触发上下文压缩（`/compact`）。
     CompactSession { session_id: String },
     /// 列出当前 Hub 下所有存活的后台 CLI 子进程（PID、内存、闲置时长）。
+    #[serde(deserialize_with = "reject_extra_fields")]
     ListProcesses,
     /// 手动启动（预热）单个会话的后台 CLI 子进程。
     WakeSession { session_id: String },
@@ -278,7 +280,7 @@ pub enum Command {
     WorkspaceGitCommit {
         session_id: String,
         sha: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         path: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -290,7 +292,7 @@ pub enum Command {
         session_id: String,
         #[serde(default)]
         base_ref: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         path: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -327,9 +329,10 @@ pub enum Command {
     /// 读取 Hub 服务日志尾部内容（桌面端与手机端通用排障）。
     ReadServerLog { tail_lines: Option<u32> },
     /// 查询 Hub 宿主机托管浏览器当前状态与全部存活页面（只读，绝不自动启动浏览器）。
+    #[serde(deserialize_with = "reject_extra_fields")]
     WebBrowserStatus,
     /// 优雅关闭 Hub 宿主机托管浏览器并释放全部网页标签与后台内存（登录态落盘保留）。
-    WebBrowserClose,
+    WebBrowserClose { session_id: String },
     /// 确保 Hub 宿主机托管浏览器已就绪并返回当前全部存活页面（按需拉起，共享登录态）。
     WebBrowserEnsure { session_id: String },
     /// 列出 Hub 本机 CDP 调试端口上当前全部存活的浏览器标签页。
@@ -341,7 +344,11 @@ pub enum Command {
         session_id: String,
     },
     /// 关闭 Hub 宿主机浏览器中的指定标签页（最后一个页面关闭后自动退出浏览器）。
-    WebCdpCloseTab { port: u16, target_id: String },
+    WebCdpCloseTab {
+        port: u16,
+        target_id: String,
+        session_id: String,
+    },
     /// 在宿主机真实浏览器窗口中聚焦指定标签页（可选同时执行地址栏导航、后退、前进或刷新）。
     WebBrowserFocus {
         port: u16,
@@ -358,10 +365,10 @@ pub enum Command {
         ws_url: String,
         max_width: u32,
         max_height: u32,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         device_scale_factor: Option<u8>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         mobile: Option<bool>,
     },
@@ -370,10 +377,10 @@ pub enum Command {
         tab_id: String,
         width: u32,
         height: u32,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         device_scale_factor: Option<u8>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         mobile: Option<bool>,
     },
@@ -426,165 +433,6 @@ pub enum Command {
         backend_node_id: u64,
         paths: Vec<String>,
     },
-}
-
-/// 对应指令的强类型返回载荷。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(TS))]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Reply {
-    Ok,
-    HubSettings(HubSettings),
-    PairingCode {
-        code: String,
-        #[cfg_attr(test, ts(type = "number"))]
-        expires_at: i64,
-    },
-    Paired {
-        token: String,
-    },
-    Links {
-        links: Vec<LinkInfo>,
-    },
-    Link(LinkInfo),
-    Providers {
-        providers: Vec<ProviderInfo>,
-    },
-    Quotas {
-        quotas: Vec<ProviderQuota>,
-    },
-    Dirs {
-        current: String,
-        parent: Option<String>,
-        entries: Vec<DirEntryInfo>,
-        /// 当前目录可浏览但不能用于新建会话时，给出原因。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
-        selection_error: Option<String>,
-    },
-    Sessions {
-        sessions: Vec<Session>,
-    },
-    Session(Box<Session>),
-    Pending {
-        approvals: Vec<ApprovalRequest>,
-        questions: Vec<QuestionRequest>,
-    },
-    CollabSnapshot {
-        collab: Vec<CollabChild>,
-    },
-    /// 向前翻页只发送事件与游标终止标记，不带实时状态或全量统计。
-    SessionHistoryPage {
-        events: Vec<EventEnvelope>,
-        has_more: bool,
-    },
-    SessionDetail {
-        session: Box<Session>,
-        events: Vec<EventEnvelope>,
-        /// 是否还有更早的历史事件可继续向前翻页。
-        #[serde(default)]
-        has_more: bool,
-        queue: Vec<QueuedMessage>,
-        pending_approvals: Vec<ApprovalRequest>,
-        #[serde(default)]
-        pending_questions: Vec<QuestionRequest>,
-        /// 会话权威全量统计与上下文变化曲线（仅首次加载最新页时下发，向前翻页为空）。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
-        stats: Option<SessionStats>,
-        /// 顶层会话的协作子会话及轮次状态快照（仅顶层最新页下发，向前翻页或子会话省略/为空）。
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        #[cfg_attr(test, ts(as = "Option<Vec<CollabChild>>", optional))]
-        collab: Vec<CollabChild>,
-    },
-    /// 单轮协作的只读受限事件快照分页结果。
-    CollabTurnEvents {
-        events: Vec<EventEnvelope>,
-        #[serde(default)]
-        has_more: bool,
-    },
-    MessageAccepted {
-        queued: bool,
-        queue_id: Option<String>,
-    },
-    /// 撤回排队消息后返回包含原始图片附件的完整排队项，供前端无损还原至输入框。
-    QueuedMessage {
-        message: Box<QueuedMessage>,
-    },
-    Processes {
-        processes: Vec<SessionProcessInfo>,
-    },
-    ExternalMcps {
-        servers: Vec<ExternalMcpServer>,
-    },
-    WorkspaceFiles {
-        entries: Vec<FileEntry>,
-    },
-    WorkspaceFile(FileContent),
-    FileChunk(FileChunk),
-    WorkspaceSearch {
-        matches: Vec<FileSearchMatch>,
-    },
-    WorkspaceGitGraph {
-        current_branch: Option<String>,
-        #[serde(default)]
-        dirty_files: Vec<GitStatusFile>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
-        dirty_dirs: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
-        repo_root: Option<String>,
-        branches: Vec<GitBranchInfo>,
-        commits: Vec<GitCommitInfo>,
-    },
-    WorkspaceGitDiff {
-        diff: String,
-        truncated: bool,
-    },
-    WorkspaceGitCommit(GitCommitDetail),
-    WorkspaceGitBranchDiff(GitBranchDiff),
-    WorkspaceWorktrees {
-        worktrees: Vec<WorktreeInfo>,
-    },
-    WorkspaceWorktreeCreated(WorktreeInfo),
-    WorkspaceWorktreeRemoved {
-        removed: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
-        reason: Option<String>,
-    },
-    WorkspaceWorktreePruned {
-        removed: Vec<String>,
-        skipped: Vec<String>,
-    },
-    SessionProcessTree {
-        processes: Vec<SessionProcessEntry>,
-    },
-    BgTasks {
-        tasks: Vec<BgTaskInfo>,
-    },
-    BgTaskLog {
-        task_id: String,
-        log: String,
-        truncated: bool,
-    },
-    ServerLog {
-        path: String,
-        content: String,
-        truncated: bool,
-        #[cfg_attr(test, ts(type = "number"))]
-        size_bytes: u64,
-    },
-    WebBrowser(WebBrowserInfo),
-    WebCdpTargets {
-        targets: Vec<CdpTargetInfo>,
-    },
-    WebCdpTarget(CdpTargetInfo),
-    WebCdpText {
-        text: String,
-    },
-    WebControl(WebControlState),
 }
 
 #[cfg(test)]
