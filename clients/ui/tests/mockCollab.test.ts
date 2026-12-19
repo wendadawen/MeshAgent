@@ -16,8 +16,8 @@ async function boot(scenario?: MockScenario) {
   });
   const call = (cmd: Command) => bridge.invoke(MOCK_HUB_ID, cmd);
   const fail = (cmd: Command, code: string) => expect(call(cmd)).rejects.toMatchObject({ code });
-  const detail = async (id: string, before_seq: number | null = null) => {
-    const r = await call({ type: "get_session", session_id: id, before_seq, limit: null });
+  const detail = async (id: string) => {
+    const r = await call({ type: "get_session", session_id: id, limit: null });
     if (r.type !== "session_detail") throw new Error("expected session_detail");
     return r;
   };
@@ -77,7 +77,6 @@ describe("mockCollab 显式协作模拟场景", () => {
     });
     expect(older.type).toBe("session_history_page");
     expect(Object.keys(older).sort()).toEqual(["events", "has_more", "type"]);
-    expect((await detail(COLLAB_PARENT_ID, 999)).collab).toEqual([]);
     expect((await detail("s-collab-1")).collab).toEqual([]);
 
     const t1 = d.collab?.find((c) => c.child_id === "s-collab-1")?.turns[0];

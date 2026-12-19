@@ -322,7 +322,7 @@ async fn two_stage_force_stop_unlocks_hung_driver_and_clears_pending() -> TestRe
     // 第一段：优雅打断，驱动未响应时会话仍处于忙碌且挂有待审批/提问。
     manager.interrupt_session(&s.id).await?;
     assert_eq!(interrupts.load(Ordering::SeqCst), 1);
-    let mid = manager.get_session_detail(&s.id, None, None).await?;
+    let mid = manager.get_session_detail(&s.id, None).await?;
     assert_ne!(mid.session.status, SessionStatus::Idle);
     assert!(!mid.pending_approvals.is_empty());
     assert!(!mid.pending_questions.is_empty());
@@ -341,7 +341,7 @@ async fn two_stage_force_stop_unlocks_hung_driver_and_clears_pending() -> TestRe
     })
     .await?;
     assert_eq!(done.session_id.as_deref(), Some(s.id.as_str()));
-    let after = manager.get_session_detail(&s.id, None, None).await?;
+    let after = manager.get_session_detail(&s.id, None).await?;
     assert_eq!(after.session.status, SessionStatus::Idle);
     assert!(after.pending_approvals.is_empty());
     assert!(after.pending_questions.is_empty());
@@ -577,7 +577,7 @@ async fn initial_history_respects_two_mib_guard_and_keeps_latest_complete_turn()
         .await?;
     let u2_seq = saved[4].seq;
 
-    let detail = manager.get_session_detail(&s.id, None, Some(300)).await?;
+    let detail = manager.get_session_detail(&s.id, Some(300)).await?;
     assert!(detail.has_more);
     assert_eq!(detail.events.first().map(|e| e.seq), Some(u2_seq));
     assert_eq!(detail.events.len(), 3);

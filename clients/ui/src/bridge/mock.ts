@@ -167,8 +167,7 @@ export function createMockBridge(
       case "get_session": {
         const s = need(command.session_id);
         const pending = runs.get(s.id)?.pending;
-        const before = command.before_seq;
-        const page = mockHistoryPage(history, s.id, before, command.limit ?? 300);
+        const page = mockHistoryPage(history, s.id, null, command.limit ?? 300);
         return {
           type: "session_detail",
           session: { ...s },
@@ -176,7 +175,7 @@ export function createMockBridge(
           queue: [...(queues.get(s.id) ?? [])],
           pending_approvals: pending?.type === "approval_requested" ? [pending.request] : [],
           pending_questions: pending?.type === "question_requested" ? [pending.request] : [],
-          collab: before === null && !s.parent_id ? (ext?.listCollab?.(s.id) ?? []) : [],
+          collab: !s.parent_id ? (ext?.listCollab?.(s.id) ?? []) : [],
         };
       }
       case "create_session": {

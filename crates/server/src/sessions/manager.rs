@@ -225,7 +225,6 @@ impl SessionManager {
     pub async fn get_session_detail(
         &self,
         session_id: &str,
-        before_seq: Option<u64>,
         limit: Option<u32>,
     ) -> Result<SessionDetail, SessionError> {
         let live = self.lives.lock().await.get(session_id).cloned();
@@ -241,7 +240,7 @@ impl SessionManager {
             let session = self.stored_session(session_id).await?;
             (session, Vec::new(), Vec::new(), Vec::new())
         };
-        let (raw, has_more, stats) = self.history_page(&session.id, before_seq, limit).await?;
+        let (raw, has_more, stats) = self.history_page(&session.id, None, limit).await?;
         let session = self.engine.enrich(session).await;
         Ok(SessionDetail {
             session,

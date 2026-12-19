@@ -351,7 +351,7 @@ async fn collab_turn_updated_never_enters_chat_user_messages_or_rewakes() -> Tes
     let detail = ctx
         .h
         .manager
-        .get_session_detail(&parent_id, None, Some(200))
+        .get_session_detail(&parent_id, Some(200))
         .await?;
     assert_eq!(ctx.collab_events(&detail.events).len(), 3);
     let user_msgs: Vec<&str> = detail

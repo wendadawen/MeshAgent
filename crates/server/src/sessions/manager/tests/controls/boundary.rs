@@ -123,7 +123,7 @@ async fn owned_child_question_and_escalate_recheck_ownership_and_archive() -> Te
         Err(SessionError::InvalidInput(_))
     ));
     assert!(
-        m.get_session_detail(&child_a, None, None)
+        m.get_session_detail(&child_a, None)
             .await?
             .pending_questions
             .iter()

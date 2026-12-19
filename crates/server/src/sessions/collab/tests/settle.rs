@@ -48,7 +48,7 @@ async fn committed_promotion_failure_is_not_replayed_and_drains_both_queues() ->
         *h.sent.lock().await,
         ["[BLOCK]", "[LAUNCH_ERR]", "普通排队", "系统提醒"]
     );
-    let page = h.manager.get_session_detail(&sid, None, None).await?;
+    let page = h.manager.get_session_detail(&sid, None).await?;
     assert!(page.queue.is_empty());
     assert_eq!(page.events.iter().filter(|env| matches!(&env.event, Event::UserMessage { text, .. } if text == "[LAUNCH_ERR]")).count(), 1);
     Ok(())
@@ -75,7 +75,7 @@ async fn cold_promotion_open_failure_commits_message_and_reports_failed_turn() -
             ..
         }
     ));
-    let after = h.manager.get_session_detail(&sid, None, None).await?;
+    let after = h.manager.get_session_detail(&sid, None).await?;
     assert!(after.queue.is_empty());
     assert_eq!(*h.sent.lock().await, ["[BLOCK]"]);
     assert_eq!(

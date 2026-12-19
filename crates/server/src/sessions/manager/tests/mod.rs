@@ -170,7 +170,7 @@ async fn creates_session_and_runs_turn() -> Result<(), String> {
     );
 
     let detail = manager
-        .get_session_detail(&no_proj.id, None, None)
+        .get_session_detail(&no_proj.id, None)
         .await
         .map_err(|err| err.to_string())?;
     assert_eq!(detail.session.status, SessionStatus::Idle);
@@ -289,7 +289,7 @@ async fn queues_steers_and_cancels() -> Result<(), String> {
     assert_eq!(removed.id, drop_id);
     assert_eq!(removed.text, "drop");
     let detail = manager
-        .get_session_detail(&session.id, None, None)
+        .get_session_detail(&session.id, None)
         .await
         .map_err(|err| err.to_string())?;
     assert!(detail.queue.is_empty());
@@ -305,7 +305,7 @@ async fn queues_steers_and_cancels() -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     assert!(queued);
     let queued = manager
-        .get_session_detail(&session.id, None, None)
+        .get_session_detail(&session.id, None)
         .await
         .map_err(|err| err.to_string())?
         .queue;
@@ -332,7 +332,7 @@ async fn queues_steers_and_cancels() -> Result<(), String> {
         vec!["block".to_owned(), "later".to_owned(), "now".to_owned()]
     );
     let detail = manager
-        .get_session_detail(&session.id, None, None)
+        .get_session_detail(&session.id, None)
         .await
         .map_err(|err| err.to_string())?;
     assert!(detail.queue.is_empty());
@@ -414,18 +414,15 @@ async fn small_history_pages_do_not_expose_overscanned_turns()
     events.push(message("长回合"));
     events.extend((0..132).map(|_| delta()));
     let persisted = h.store.save_session_events(&session, events).await?;
-    let page = h
-        .manager
-        .get_session_detail(&session.id, None, Some(1))
-        .await?;
+    let page = h.manager.get_session_detail(&session.id, Some(1)).await?;
     assert_eq!(page.events, &persisted[5..]);
     assert!(page.has_more);
-    let previous = h
+    let (prev_events, prev_has_more) = h
         .manager
-        .get_session_detail(&session.id, Some(persisted[5].seq), Some(1))
+        .get_session_history(&session.id, persisted[5].seq, Some(1))
         .await?;
-    assert_eq!(previous.events, &persisted[2..5]);
-    assert!(previous.has_more);
+    assert_eq!(prev_events, &persisted[2..5]);
+    assert!(prev_has_more);
     Ok(())
 }
 
@@ -461,7 +458,7 @@ async fn stats_cache_uses_only_missing_ranges_and_never_counts_overlap_twice()
         .store
         .save_session_events(&session, vec![user(), done("t1"), user(), done("t2")])
         .await?;
-    let load = || h.manager.get_session_detail(&session.id, None, Some(1));
+    let load = || h.manager.get_session_detail(&session.id, Some(1));
     let (first, second) = tokio::join!(load(), load());
     let first = first?.stats.ok_or("缺少统计")?;
     assert_eq!(first.turn_count, 2);

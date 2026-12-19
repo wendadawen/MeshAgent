@@ -34,7 +34,7 @@ async fn count_user_messages(
     session_id: &str,
 ) -> Result<usize, String> {
     let detail = sessions
-        .get_session_detail(session_id, None, Some(400))
+        .get_session_detail(session_id, Some(400))
         .await
         .map_err(|e| e.to_string())?;
     Ok(detail
@@ -349,7 +349,7 @@ async fn child_question_never_writes_user_message_or_old_queue_and_escalates_whe
         "暂停态子提问不得写入 UserMessage"
     );
     let sys_turns_while_paused = sessions
-        .get_session_detail(&parent.id, None, Some(400))
+        .get_session_detail(&parent.id, Some(400))
         .await
         .map_err(|e| e.to_string())?
         .events

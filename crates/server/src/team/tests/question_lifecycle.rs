@@ -383,7 +383,7 @@ pub(super) async fn system_turn_count(
     sid: &str,
 ) -> Result<usize, String> {
     Ok(sessions
-        .get_session_detail(sid, None, Some(200))
+        .get_session_detail(sid, Some(200))
         .await
         .map_err(err)?
         .events

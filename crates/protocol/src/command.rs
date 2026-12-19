@@ -131,12 +131,9 @@ pub enum Command {
     ListPending,
     /// 仅查询父会话的协作概况，不读取正文，也不消费回执。
     GetCollabSnapshot { parent_id: String },
-    /// 获取单个会话详情与分段历史事件流（`before_seq` 为空取最新一段，`limit` 控制每页事件上限）。
+    /// 获取单个会话详情与最新一段历史事件流（`limit` 控制每页事件上限，向前翻页请使用 `GetSessionHistory`）。
     GetSession {
         session_id: String,
-        #[serde(default)]
-        #[cfg_attr(test, ts(type = "number | null"))]
-        before_seq: Option<u64>,
         #[serde(default)]
         limit: Option<u32>,
     },

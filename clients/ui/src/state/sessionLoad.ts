@@ -84,7 +84,6 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
     const reply = await invoke({
       type: "get_session",
       session_id: sessionId,
-      before_seq: null,
       limit: null,
     });
     if (!isHubEpoch(epoch) || loadingBuffers.get(sessionId) !== buffer) return;

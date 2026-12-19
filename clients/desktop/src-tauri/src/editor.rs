@@ -159,7 +159,6 @@ pub async fn mesh_open_workspace_editor(
             &hub_id,
             Command::GetSession {
                 session_id: session_id.clone(),
-                before_seq: None,
                 limit: Some(1),
             },
         )

@@ -72,7 +72,6 @@ pub async fn session_events(
         hub_id,
         Command::GetSession {
             session_id: session_id.to_owned(),
-            before_seq: None,
             limit: Some(500),
         },
     )

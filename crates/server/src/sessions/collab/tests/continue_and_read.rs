@@ -304,7 +304,7 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
     //    绝不发布 Event::UserMessage，保留主 Agent 实际回复，不进 system_queue。
     let user_msgs_before = h
         .manager
-        .get_session_detail(&parent_id, None, Some(200))
+        .get_session_detail(&parent_id, Some(200))
         .await?
         .events
         .iter()
@@ -344,10 +344,7 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
     .await?;
     wait_turn_finished(&mut rx, &parent_id, None).await?;
 
-    let detail_after = h
-        .manager
-        .get_session_detail(&parent_id, None, Some(200))
-        .await?;
+    let detail_after = h.manager.get_session_detail(&parent_id, Some(200)).await?;
     let user_msgs_after: Vec<&str> = detail_after
         .events
         .iter()
@@ -404,7 +401,7 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
     wait_turn_finished(&mut rx, &parent_id, None).await?;
     let final_user_msgs: Vec<String> = h
         .manager
-        .get_session_detail(&parent_id, None, Some(200))
+        .get_session_detail(&parent_id, Some(200))
         .await?
         .events
         .into_iter()
@@ -507,7 +504,7 @@ async fn all_eight_turns_handled_triggers_zero_wakeup_and_bounds_driver_prompt()
 
     let user_before = h
         .manager
-        .get_session_detail(&parent_id, None, Some(200))
+        .get_session_detail(&parent_id, Some(200))
         .await?
         .events
         .iter()
@@ -556,7 +553,7 @@ async fn all_eight_turns_handled_triggers_zero_wakeup_and_bounds_driver_prompt()
     assert!(delivered.ends_with('…'));
     let user_after = h
         .manager
-        .get_session_detail(&parent_id, None, Some(200))
+        .get_session_detail(&parent_id, Some(200))
         .await?
         .events
         .iter()

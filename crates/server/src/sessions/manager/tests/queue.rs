@@ -76,7 +76,7 @@ async fn assert_state(
     status: Option<SessionStatus>,
     expected_queue: &[&str],
 ) -> TestResult {
-    let detail = m.get_session_detail(sid, None, None).await?;
+    let detail = m.get_session_detail(sid, None).await?;
     if let Some(expected) = status {
         assert_eq!(detail.session.status, expected);
     }
@@ -297,7 +297,7 @@ async fn queue_previews_strip_images_but_cancel_and_launch_keep_originals() -> T
         .await?;
     m.send_message(&sid, "续跑", vec![image.clone()], false)
         .await?;
-    let detail = m.get_session_detail(&sid, None, None).await?;
+    let detail = m.get_session_detail(&sid, None).await?;
     let preview = ImageAttachment {
         data_base64: String::new(),
         ..image.clone()

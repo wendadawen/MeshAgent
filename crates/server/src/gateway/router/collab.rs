@@ -43,18 +43,13 @@ pub(super) async fn get_session_history(
 pub(super) async fn get_session(
     state: &AppState,
     session_id: &str,
-    before_seq: Option<u64>,
     limit: Option<u32>,
 ) -> RpcResult {
-    let detail = match state
-        .sessions
-        .get_session_detail(session_id, before_seq, limit)
-        .await
-    {
+    let detail = match state.sessions.get_session_detail(session_id, limit).await {
         Ok(detail) => detail,
         Err(error) => return fail(error),
     };
-    let collab = if before_seq.is_none() && detail.session.parent_id.is_none() {
+    let collab = if detail.session.parent_id.is_none() {
         match state.sessions.list_collab_children(session_id).await {
             Ok(children) => children,
             Err(error) => return fail(error),

@@ -72,7 +72,7 @@ pub enum SessionStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 pub struct ModelInfo {
-    /// 模型族基础 ID（如 `grok-4.7`、`gpt-5.6-sol`、`gemini-4-neon`、`sonnet`）。
+    /// 模型族基础 ID（如 `gpt-5`、`gemini-2.5-pro`、`sonnet`）。
     pub id: String,
     /// 面向界面展示的友好名称。
     pub label: String,

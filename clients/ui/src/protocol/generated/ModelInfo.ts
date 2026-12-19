@@ -5,7 +5,7 @@
  */
 export type ModelInfo = { 
 /**
- * 模型族基础 ID（如 `grok-4.7`、`gpt-5.6-sol`、`gemini-4-neon`、`sonnet`）。
+ * 模型族基础 ID（如 `gpt-5`、`gemini-2.5-pro`、`sonnet`）。
  */
 id: string, 
 /**

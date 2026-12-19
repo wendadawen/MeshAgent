@@ -262,11 +262,9 @@ pub(crate) async fn dispatch(
         }
         Command::ListPending => collab::list_pending(state).await,
         Command::GetCollabSnapshot { parent_id } => collab::snapshot(state, &parent_id).await,
-        Command::GetSession {
-            session_id,
-            before_seq,
-            limit,
-        } => collab::get_session(state, &session_id, before_seq, limit).await,
+        Command::GetSession { session_id, limit } => {
+            collab::get_session(state, &session_id, limit).await
+        }
         Command::GetSessionHistory {
             session_id,
             before_seq,

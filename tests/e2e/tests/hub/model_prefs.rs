@@ -32,7 +32,6 @@ async fn session_of(pool: &HubPool, hub: &str, id: &str) -> Result<Session, Stri
         hub,
         Command::GetSession {
             session_id: id.into(),
-            before_seq: None,
             limit: Some(10),
         },
     )

@@ -455,7 +455,7 @@ it("Mock 可恢复真实待决，拒绝错号和错类型，按开轮模型和�
   const call = await bootMock();
   const session_id = "s-codex";
   const detail = async () => {
-    const reply = await call({ type: "get_session", session_id, before_seq: null, limit: 100 });
+    const reply = await call({ type: "get_session", session_id, limit: 100 });
     if (reply.type !== "session_detail") throw new Error("会话响应错误");
     return reply;
   };
@@ -518,7 +518,7 @@ it("Mock 压缩边界、配置校验、K/M 规范化和 UTF-8 文件大小对齐
   ])
     await expect(call({ ...patch, ...data })).rejects.toMatchObject({ code: "invalid_input" });
   await call({ type: "compact_session", session_id });
-  const detail = await call({ type: "get_session", session_id, before_seq: null, limit: 5 });
+  const detail = await call({ type: "get_session", session_id, limit: 5 });
   if (detail.type !== "session_detail") throw new Error("缺少会话详情");
   expect(foldEvents(detail.events).contextCompactions).toBe(1);
   const path = "README.md";

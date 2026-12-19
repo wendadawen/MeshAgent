@@ -54,7 +54,7 @@ async fn approval_and_interrupt_hold_queue() -> TestResult {
         )
     })
     .await?;
-    let detail = manager.get_session_detail(&session.id, None, None).await?;
+    let detail = manager.get_session_detail(&session.id, None).await?;
     assert_eq!(detail.queue.len(), 1);
     assert_eq!(detail.session.status, SessionStatus::Idle);
     assert!(detail.pending_approvals.is_empty());
@@ -66,14 +66,14 @@ async fn approval_and_interrupt_hold_queue() -> TestResult {
     assert_eq!(removed, detail.queue[0]);
 
     send_hold(&manager, &mut rx, &session.id, "block").await?;
-    let pending = manager.get_session_detail(&session.id, None, None).await?;
+    let pending = manager.get_session_detail(&session.id, None).await?;
     assert_eq!(pending.session.status, SessionStatus::WaitingApproval);
     assert_eq!(pending.pending_approvals.len(), 1);
     manager
         .respond_approval(&session.id, "ap-1", ApprovalDecision::Allow)
         .await?;
     wait_ok(&mut rx).await?;
-    let done = manager.get_session_detail(&session.id, None, None).await?;
+    let done = manager.get_session_detail(&session.id, None).await?;
     assert_eq!(done.session.status, SessionStatus::Idle);
     assert!(done.pending_approvals.is_empty());
     assert_eq!(
@@ -92,7 +92,7 @@ async fn compact_runs_lifecycle_and_rejects_busy() -> TestResult {
     let session = manager.create_session(mock_params(cwd, None, None)).await?;
     manager.compact_session(&session.id).await?;
     wait_ok(&mut rx).await?;
-    let detail = manager.get_session_detail(&session.id, None, None).await?;
+    let detail = manager.get_session_detail(&session.id, None).await?;
     assert_eq!(detail.session.status, SessionStatus::Idle);
     assert_eq!(detail.session.context_used, Some(32));
 
@@ -122,7 +122,7 @@ async fn compact_rejects_unsupported_provider_without_fake_failed_turn() -> Test
         "{err:?}"
     );
 
-    let detail = manager.get_session_detail(&session.id, None, None).await?;
+    let detail = manager.get_session_detail(&session.id, None).await?;
     assert_eq!(detail.session.status, SessionStatus::Idle);
     assert!(!detail.session.unread);
     assert!(opens.lock().await.is_empty(), "不支持压缩时不应拉起驱动");
@@ -179,7 +179,7 @@ async fn sleep_preserves_thread_and_history_and_rejects_busy() -> TestResult {
     assert_eq!(slept.external_id, before.external_id);
     assert_eq!(slept.context_used, before.context_used);
     assert!(manager.driver_of(&session.id).await.is_none());
-    let after = manager.get_session_detail(&session.id, None, None).await?;
+    let after = manager.get_session_detail(&session.id, None).await?;
     assert!(
         after
             .events
@@ -211,15 +211,11 @@ async fn get_session_detail_paginates_on_turn_boundaries() -> TestResult {
         run_ok(&manager, &mut rx, &session.id, prompt).await?;
     }
 
-    let full = manager
-        .get_session_detail(&session.id, None, Some(200))
-        .await?;
+    let full = manager.get_session_detail(&session.id, Some(200)).await?;
     assert!(!full.has_more);
     assert!(full.events.len() >= 9);
 
-    let latest = manager
-        .get_session_detail(&session.id, None, Some(5))
-        .await?;
+    let latest = manager.get_session_detail(&session.id, Some(5)).await?;
     assert!(latest.has_more);
     assert!(matches!(
         latest.events.first().map(|e| &e.event),
@@ -230,15 +226,15 @@ async fn get_session_detail_paginates_on_turn_boundaries() -> TestResult {
     let mut cursor = latest.events.first().map(|e| e.seq);
     let mut has_more = latest.has_more;
     while has_more {
-        let page = manager
-            .get_session_detail(&session.id, cursor, Some(5))
+        let before = cursor.ok_or("缺少翻页游标")?;
+        let (mut next, more) = manager
+            .get_session_history(&session.id, before, Some(5))
             .await?;
-        assert!(!page.events.is_empty());
-        let mut next = page.events;
+        assert!(!next.is_empty());
         next.extend(collected);
         collected = next;
         cursor = collected.first().map(|e| e.seq);
-        has_more = page.has_more;
+        has_more = more;
     }
     assert_eq!(
         collected.iter().map(|e| e.seq).collect::<Vec<_>>(),
@@ -279,9 +275,7 @@ async fn switch_agent_is_idempotent_and_sends_direct_turns() -> TestResult {
     manager.switch_session_agent(switch()).await?;
     manager.switch_session_agent(switch()).await?;
 
-    let detail = manager
-        .get_session_detail(&session.id, None, Some(100))
-        .await?;
+    let detail = manager.get_session_detail(&session.id, Some(100)).await?;
     assert_eq!(
         detail
             .events
@@ -361,7 +355,7 @@ async fn pin_session_syncs_without_bumping_updated_at_and_clears_on_archive() ->
 
     // 完成一轮对话自动置 unread=true，跨端 mark_session_read 消除未读且不改 updated_at
     run_ok(&manager, &mut rx, &session.id, "测一下已读同步").await?;
-    let after_turn = manager.get_session_detail(&session.id, None, None).await?;
+    let after_turn = manager.get_session_detail(&session.id, None).await?;
     assert!(after_turn.session.unread);
     let finished_at = after_turn.session.updated_at;
 
@@ -427,7 +421,7 @@ async fn dispatch_is_bound_to_owner_and_never_enters_user_queue() -> TestResult 
         Err(SessionError::Busy)
     ));
     assert!(
-        m.get_session_detail(&child.id, None, None)
+        m.get_session_detail(&child.id, None)
             .await?
             .queue
             .is_empty()
@@ -576,20 +570,17 @@ async fn history_byte_budget_returns_latest_tail_and_cursor_keeps_every_event() 
         };
         seqs.push(h.store.append_event(Some(&session.id), event).await?.seq);
     }
-    let mut page = h
-        .manager
-        .get_session_detail(&session.id, None, Some(300))
-        .await?;
+    let mut page = h.manager.get_session_detail(&session.id, Some(300)).await?;
     assert!(page.has_more);
     assert_eq!(page.events.len(), 1);
     assert_eq!(page.events[0].seq, seqs[1]);
-    let previous = h
+    let (prev_events, prev_has_more) = h
         .manager
-        .get_session_detail(&session.id, Some(seqs[1]), Some(300))
+        .get_session_history(&session.id, seqs[1], Some(300))
         .await?;
-    assert!(!previous.has_more && previous.events.last().map(|e| e.seq) == Some(seqs[0]));
+    assert!(!prev_has_more && prev_events.last().map(|e| e.seq) == Some(seqs[0]));
     // 即使单个事件也超预算，仍必须保留它并让游标能推进。
-    page.events.insert(0, previous.events[0].clone());
+    page.events.insert(0, prev_events[0].clone());
     let (tail, trimmed) = h.store.finish_history_page(page.events, 1).await?;
     assert!(trimmed && tail.len() == 1 && tail[0].seq == seqs[1]);
     assert!(!h.store.finish_history_page(tail, 1).await?.1);

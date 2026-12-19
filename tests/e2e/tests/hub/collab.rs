@@ -23,12 +23,10 @@ async fn get_detail(
     pool: &HubPool,
     hub: &str,
     sid: &str,
-    before_seq: Option<u64>,
     limit: Option<u32>,
 ) -> Result<(Session, Vec<EventEnvelope>, Vec<CollabChild>), String> {
     let cmd = Command::GetSession {
         session_id: sid.into(),
-        before_seq,
         limit,
     };
     match rpc(pool, hub, cmd).await? {
@@ -266,7 +264,7 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
     .await?;
 
     // 1. 顶层最新页返回 collab；向前翻页与子会话详情不带 collab。
-    let (_, parent_evs, collab) = get_detail(&pool, hub, &parent_id, None, Some(50)).await?;
+    let (_, parent_evs, collab) = get_detail(&pool, hub, &parent_id, Some(50)).await?;
     assert_eq!(collab.len(), 2);
     let c_det = find_collab(&collab, &child_detach)?;
     assert!(c_det.turns[0].turn_id == turn_detach_id && c_det.turns[0].handled_at.is_none());
@@ -289,13 +287,7 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
         matches!(older,Reply::SessionHistoryPage{events,..} if events.iter().all(|e| e.seq<before)),
         "向前翻页应只携带游标前的历史，不应携带 collab"
     );
-    let (_, _, legacy_older_collab) =
-        get_detail(&pool, hub, &parent_id, Some(before), Some(10)).await?;
-    assert!(
-        legacy_older_collab.is_empty(),
-        "兼容旧版 GetSession(before_seq) 翻页也不应携带 collab"
-    );
-    let (_, _, child_view) = get_detail(&pool, hub, &child_detach, None, Some(20)).await?;
+    let (_, _, child_view) = get_detail(&pool, hub, &child_detach, Some(20)).await?;
     assert!(child_view.is_empty(), "子会话不应携带 collab");
 
     // 2. GetCollabTurnEvents 支持只读分页、拒绝跨父/任意来源，且绝不消费 handled_at。
@@ -328,7 +320,7 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
         let cmd = turn_events_cmd(p, c, &turn_detach_id, None, Some(50));
         expect_code(&pool, hub, cmd, code).await;
     }
-    let (_, _, after_read) = get_detail(&pool, hub, &parent_id, None, Some(10)).await?;
+    let (_, _, after_read) = get_detail(&pool, hub, &parent_id, Some(10)).await?;
     assert_eq!(
         find_collab(&after_read, &child_detach)?.turns[0].handled_at,
         None
@@ -351,7 +343,7 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
         Reply::Ok
     );
     wait_finished(&mut events, &child_stay, Some(true)).await?;
-    let (other_live, _, _) = get_detail(&pool, hub, &other_parent, None, Some(5)).await?;
+    let (other_live, _, _) = get_detail(&pool, hub, &other_parent, Some(5)).await?;
     assert_eq!(
         other_live.status,
         SessionStatus::Running,

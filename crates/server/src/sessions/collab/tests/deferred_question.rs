@@ -121,7 +121,7 @@ async fn parent_answering_deferred_question_starts_tracked_collab_turn() -> Test
     );
     assert!(
         h.manager
-            .get_session_detail(&child_id, None, None)
+            .get_session_detail(&child_id, None)
             .await?
             .pending_questions
             .iter()
@@ -248,7 +248,7 @@ async fn human_reply_keeps_deferred_question_when_launch_fails_and_resolves_on_s
             .await
             .is_err()
     );
-    let detail = h.manager.get_session_detail(&child_id, None, None).await?;
+    let detail = h.manager.get_session_detail(&child_id, None).await?;
     assert!(detail.pending_questions.iter().any(|q| q.id == "q-def"));
     assert!(
         !detail
@@ -270,7 +270,7 @@ async fn human_reply_keeps_deferred_question_when_launch_fails_and_resolves_on_s
     wait_turn_finished(&mut rx, &child_id, None).await?;
     assert!(
         h.manager
-            .get_session_detail(&child_id, None, None)
+            .get_session_detail(&child_id, None)
             .await?
             .pending_questions
             .is_empty()

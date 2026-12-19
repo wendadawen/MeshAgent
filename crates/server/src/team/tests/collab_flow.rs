@@ -138,7 +138,7 @@ async fn four_children_eight_rounds_actively_read_triggers_zero_wakeups() -> Res
     assert_eq!(sys_turns, 0, "4 项 8 轮全部主动读取后，父空闲不得再唤醒");
 
     let detail = sessions
-        .get_session_detail(&parent.id, None, Some(400))
+        .get_session_detail(&parent.id, Some(400))
         .await
         .map_err(|e| e.to_string())?;
     let user_msgs = detail
@@ -251,7 +251,7 @@ async fn four_children_eight_rounds_unhandled_merges_into_single_continue() -> R
     assert_eq!(sys_turns, 1, "4 项 8 轮未处理必须且只能合并续跑 1 次");
 
     let detail = sessions
-        .get_session_detail(&parent.id, None, Some(400))
+        .get_session_detail(&parent.id, Some(400))
         .await
         .map_err(|e| e.to_string())?;
     let user_msgs = detail

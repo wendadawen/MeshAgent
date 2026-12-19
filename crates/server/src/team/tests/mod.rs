@@ -198,7 +198,7 @@ pub(super) async fn count_parent_system_turns(
     })
     .await?;
     let detail = sessions
-        .get_session_detail(parent_id, None, Some(400))
+        .get_session_detail(parent_id, Some(400))
         .await
         .map_err(|e| e.to_string())?;
     Ok(detail
