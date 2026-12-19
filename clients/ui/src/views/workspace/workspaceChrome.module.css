@@ -76,6 +76,29 @@
   white-space: nowrap;
 }
 
+.monoScroll {
+  flex: 1;
+  min-width: 0;
+  padding-inline: 2px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  line-height: 32px;
+  color: var(--color-text);
+  white-space: nowrap;
+}
+
+@media (hover: hover) {
+  .monoScroll::-webkit-scrollbar {
+    display: none;
+  }
+}
+
 .actionsEnd {
   display: flex;
   flex-wrap: wrap;

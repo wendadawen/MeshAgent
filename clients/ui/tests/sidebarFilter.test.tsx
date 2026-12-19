@@ -69,14 +69,16 @@ describe("侧栏会话快捷筛选（项目 / 活跃 / 最近）", () => {
 
     fireEvent.click(activeTab);
     expect(screen.queryByText("静止会话")).toBeNull();
-    const titles = [...view.container.querySelectorAll('[class*="rowSub"]')].map((n) =>
+    expect(view.container.querySelector('[class*="rowSub"]')).toBeNull();
+    const titles = [...view.container.querySelectorAll("[data-session-id]")].map((n) =>
       n.getAttribute("title"),
     );
     expect(titles).toEqual(["待审批会话", "带忙子项的主会话", "未读会话"]);
 
-    // 切换至「最近」平铺视图：按 updated_at 倒序展示全部 4 个顶层会话。
+    // 切换至「最近」平铺视图：按 updated_at 倒序展示全部 4 个顶层会话，同样保持简洁单行。
     fireEvent.click(screen.getByRole("radio", { name: "最近" }));
-    const recentTitles = [...view.container.querySelectorAll('[class*="rowSub"]')].map((n) =>
+    expect(view.container.querySelector('[class*="rowSub"]')).toBeNull();
+    const recentTitles = [...view.container.querySelectorAll("[data-session-id]")].map((n) =>
       n.getAttribute("title"),
     );
     expect(recentTitles).toEqual(["静止会话", "未读会话", "带忙子项的主会话", "待审批会话"]);

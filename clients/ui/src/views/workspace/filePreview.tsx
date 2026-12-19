@@ -314,7 +314,7 @@ export function FilePreviewPane(props: {
           <Icon name={isFullscreen ? "x" : "back"} size={14} />
         </IconButton>
         {isAbsoluteFilePath(file.path) ? <span className={styles.extChip}>外部</span> : null}
-        <span className={chrome.monoTrunc} title={file.path}>
+        <span key={file.path} className={chrome.monoScroll} title={file.path}>
           {isAbsoluteFilePath(file.path) ? fileName(file.path) : file.path}
         </span>
         {gitStatus && !isAbsoluteFilePath(file.path) ? (

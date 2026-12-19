@@ -466,4 +466,35 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     });
     await waitFor(() => expect(revokeHtmlPreview).toHaveBeenCalledWith("preview-late"));
   });
+
+  it("长文件路径顶部栏支持横向滚动查看且切文件后重置位置", () => {
+    const longPath = "vllm/model_executor/layers/quantization/compressed_tensors/moe.py";
+    const view = render(
+      <FilePreviewPane
+        sessionId={baseSession.id}
+        file={makeFile(longPath, "print(1)")}
+        onBack={() => {}}
+        onRefresh={() => {}}
+      />,
+    );
+
+    const pathEl = view.container.querySelector('[class*="monoScroll"]') as HTMLElement | null;
+    expect(pathEl).not.toBeNull();
+    expect(pathEl?.textContent).toBe(longPath);
+    expect(pathEl?.getAttribute("title")).toBe(longPath);
+    if (pathEl) pathEl.scrollLeft = 180;
+
+    const nextPath = "vllm/model_executor/layers/linear.py";
+    view.rerender(
+      <FilePreviewPane
+        sessionId={baseSession.id}
+        file={makeFile(nextPath, "print(2)")}
+        onBack={() => {}}
+        onRefresh={() => {}}
+      />,
+    );
+    const nextPathEl = view.container.querySelector('[class*="monoScroll"]') as HTMLElement | null;
+    expect(nextPathEl?.textContent).toBe(nextPath);
+    expect(nextPathEl?.scrollLeft).toBe(0);
+  });
 });

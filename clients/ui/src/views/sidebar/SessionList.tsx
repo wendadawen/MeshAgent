@@ -23,7 +23,7 @@ import { attentionOf } from "../../state/triage";
 import type { Session } from "../../state/types";
 import { useConfirmAction } from "../hooks";
 import { ArchiveConfirmDialog, buildArchivePlan, type ArchivePlan } from "./archiveConfirm";
-import { SessionRow } from "./SessionRow";
+import { MOBILE_ROW_HEIGHT, SessionRow } from "./SessionRow";
 import { createSidebarShiftGuard } from "./shiftGuard";
 import { SidebarVirtualList } from "./SidebarVirtualList";
 import styles from "./Sidebar.module.css";
@@ -355,9 +355,9 @@ export function SessionList(props: {
         {activeSessions.length ? (
           <SidebarVirtualList
             items={activeSessions}
-            rowHeight={props.narrow ? 48 : 46}
+            rowHeight={props.narrow ? MOBILE_ROW_HEIGHT : 34}
             scrollRef={scrollRef}
-            renderItem={(s) => row(s, s.cwd ? baseName(s.cwd) : "无项目")}
+            renderItem={(s) => row(s)}
           />
         ) : (
           <div className={styles.empty}>当前没有进行中或未读会话</div>
@@ -371,13 +371,13 @@ export function SessionList(props: {
     return (
       <>
         {pins.length ? <div className={styles.sec}>置顶</div> : null}
-        {pins.map((s) => row(s, s.cwd ? baseName(s.cwd) : undefined))}
+        {pins.map((s) => row(s))}
         {recentRest.length ? <div className={styles.sec}>最近活跃</div> : null}
         <SidebarVirtualList
           items={recentRest}
-          rowHeight={props.narrow ? 48 : 46}
+          rowHeight={props.narrow ? MOBILE_ROW_HEIGHT : 34}
           scrollRef={scrollRef}
-          renderItem={(s) => row(s, s.cwd ? baseName(s.cwd) : undefined)}
+          renderItem={(s) => row(s)}
         />
         {modal}
       </>

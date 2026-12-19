@@ -52,7 +52,9 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
         <IconButton title="返回" onClick={props.onClose}>
           <Icon name="back" size={14} />
         </IconButton>
-        <span className={chrome.monoTrunc}>{props.title}</span>
+        <span key={props.title} className={chrome.monoScroll} title={props.title}>
+          {props.title}
+        </span>
         {hideIgnoreWhitespace ? null : (
           <IgnoreWsToggle active={ignoreWhitespace} onToggle={props.onToggleIgnoreWhitespace} />
         )}
