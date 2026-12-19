@@ -286,6 +286,23 @@ mod tests {
             keep_ap.cancelled.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         ));
+        let mut turn_q = slots.allocate(Some(&NotifyTarget {
+            hub_id: "a".into(),
+            session_id: Some("s-q".into()),
+            kind: NotifyTargetKind::Question,
+            turn_id: None,
+            request_id: Some("q-1".into()),
+        }));
+        slots.dismiss_session_decisions("a", "s-q", false);
+        assert!(matches!(
+            turn_q.cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        slots.dismiss_session_decisions("a", "s-q", true);
+        assert!(matches!(
+            turn_q.cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
     }
 
     #[test]
