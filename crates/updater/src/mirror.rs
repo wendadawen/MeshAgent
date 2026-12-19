@@ -1,10 +1,11 @@
 //! 更新下载加速配置与地址重写：默认优先使用内置国内 GitHub 镜像，不通时自动回落至系统代理与直连。
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+use crate::util::save_json_atomic;
 
 /// 内置国内 GitHub Release 加速镜像（安装包与清单强制验签，镜像仅转发字节流）。
 pub const BUILTIN_MIRRORS: &[&str] = &["https://ghfast.top/", "https://gh-proxy.org/"];
@@ -299,28 +300,7 @@ pub async fn load_config(path: &Path) -> UpdaterConfig {
 }
 
 pub async fn save_config(path: &Path, cfg: &UpdaterConfig) -> Result<(), String> {
-    static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|err| format!("创建配置目录失败: {err}"))?;
-    }
-    let body = serde_json::to_string_pretty(cfg).map_err(|err| err.to_string())?;
-    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("updater.json");
-    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    if let Err(err) = tokio::fs::write(&tmp, body).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(format!("写入临时更新配置失败: {err}"));
-    }
-    if let Err(err) = tokio::fs::rename(&tmp, path).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(format!("保存更新配置失败: {err}"));
-    }
-    Ok(())
+    save_json_atomic(path, cfg, "更新配置").await
 }
 
 #[cfg(test)]

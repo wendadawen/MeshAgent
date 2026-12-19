@@ -184,22 +184,25 @@ async fn dial_and_handshake(
     }
 }
 
-/// 半开旧连接被替代连接接管：立刻中止旧 IO 避免阻塞 1s close，结算旧在途 RPC 并释放帧槽。
+/// 半开旧连接被替代连接接管：立刻停用帧槽权限并中止旧 IO 避免阻塞 1s close，结算旧在途 RPC 并释放帧槽。
 pub(super) fn retire_dead_conn(
     mut old_io: ConnIo,
     old_pending: Pending,
     frames: &FrameSlots,
     hub_id: &str,
 ) {
+    old_io.deactivate_frames();
     old_io.abort_tasks();
-    for (id, tx) in old_pending {
+    for (id, waiter) in old_pending {
         frames.reject(hub_id, id);
-        let _ = tx.send(Err(ConnectorError::Disconnected(hub_id.to_owned())));
+        let _ = waiter
+            .reply_tx
+            .send(Err(ConnectorError::Disconnected(hub_id.to_owned())));
     }
 }
 
-/// 健康的旧中继连接被局域网连接接管：若无在途 RPC 立即后台优雅关闭；
-/// 若仍有在途 RPC，则有界排空旧连接响应后再关闭，杜绝在途请求被误杀。
+/// 健康的旧连接被新连接接管：立即停用其帧槽写入权限；若无在途 RPC 立即后台优雅关闭；
+/// 若仍有在途 RPC，则有界排空旧连接 `ServerFrame::Response` 后再关闭，绝不触碰 `FrameSlots` 帧票据。
 pub(super) fn spawn_drain_healthy_conn(
     drain_tasks: &mut JoinSet<()>,
     mut old_io: ConnIo,
@@ -208,6 +211,7 @@ pub(super) fn spawn_drain_healthy_conn(
     hub_id: String,
     drain_timeout: Duration,
 ) {
+    old_io.deactivate_frames();
     if old_pending.is_empty() {
         drain_tasks.spawn(async move {
             old_io
@@ -224,7 +228,8 @@ pub(super) fn spawn_drain_healthy_conn(
                 biased;
                 _ = tokio::time::sleep_until(deadline) => break,
                 incoming = old_io.incoming.recv() => match incoming {
-                    Some(Ok(Incoming::Preview(ticket))) => frames.release(ticket),
+                    // 旧连接已停用帧槽写入，排空期仅转发在途 RPC 响应，严禁释放/干扰新连接帧票据。
+                    Some(Ok(Incoming::Preview(_))) => {}
                     Some(Ok(Incoming::Wire(frame))) => {
                         if let ServerFrame::Response { id, result } = *frame
                             && let Some(waiter) = old_pending.remove(&id)
@@ -234,7 +239,7 @@ pub(super) fn spawn_drain_healthy_conn(
                                 RpcResult::Err(err) => Err(ConnectorError::Remote(err)),
                             };
                             let failed = mapped.is_err();
-                            if waiter.send(mapped).is_err() || failed {
+                            if waiter.reply_tx.send(mapped).is_err() || failed {
                                 frames.reject(&hub_id, id);
                             }
                         }
@@ -243,11 +248,14 @@ pub(super) fn spawn_drain_healthy_conn(
                 },
             }
         }
-        for id in old_pending.keys() {
-            frames.reject(&hub_id, *id);
-        }
-        old_io
-            .shutdown(&SessionEnd::Cancelled, old_pending, &hub_id)
-            .await;
+        let end = if old_pending.is_empty() {
+            SessionEnd::Cancelled
+        } else {
+            for id in old_pending.keys() {
+                frames.reject(&hub_id, *id);
+            }
+            SessionEnd::Lost("旧连接排空超时".into())
+        };
+        old_io.shutdown(&end, old_pending, &hub_id).await;
     });
 }

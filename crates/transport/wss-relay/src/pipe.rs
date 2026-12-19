@@ -7,9 +7,10 @@ use futures_util::{SinkExt, StreamExt, stream};
 use mesh_transport::shared::{WS_WRITE_TIMEOUT, send_fragmented};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::Notify;
+use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
 use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Bytes;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::Data;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tracing::{debug, warn};
@@ -17,7 +18,6 @@ use tracing::{debug, warn};
 use crate::guard::{LimitedStream, PrefixedStream};
 
 const RELAY_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
-const BRIDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// 桥接数据通道单侧静默探活周期：对端超过该时长无任何入站帧时主动发送 WebSocket Ping。
 const BRIDGE_PING_INTERVAL: Duration = Duration::from_secs(20);
 /// 连续错失 3 次 Ping 回执（第 4 轮静默，约 60–80 秒，与 `/hub` 控制通道一致）即判定死桥并回收，
@@ -34,7 +34,6 @@ pub(crate) struct BridgeEnd {
 
 #[derive(Clone, Copy)]
 struct BridgeTiming {
-    idle_timeout: Duration,
     ping_interval: Duration,
     max_missed_pongs: u8,
 }
@@ -42,7 +41,6 @@ struct BridgeTiming {
 impl Default for BridgeTiming {
     fn default() -> Self {
         Self {
-            idle_timeout: BRIDGE_IDLE_TIMEOUT,
             ping_interval: BRIDGE_PING_INTERVAL,
             max_missed_pongs: BRIDGE_MAX_MISSED_PONGS,
         }
@@ -80,20 +78,12 @@ async fn pipe_bidirectional_with_timing<S: AsyncRead + AsyncWrite + Unpin>(
     let (mut hub_tx, hub_rx) = hub_ws.split();
     // 早到帧也走同一个泵，保序且不阻塞反向流量。
     let link_rx = stream::iter(early.into_iter().map(Ok)).chain(link_rx);
-    let activity = Notify::new();
     let link_seen = AtomicBool::new(false);
     let hub_seen = AtomicBool::new(false);
     let to_hub = AtomicU64::new(0);
     let to_link = AtomicU64::new(0);
-    let idle = async {
-        while timeout(timing.idle_timeout, activity.notified())
-            .await
-            .is_ok()
-        {}
-    };
     let to_hub_ctx = PumpContext {
         direction: "link→hub",
-        activity: &activity,
         src_seen: &link_seen,
         dst_seen: &hub_seen,
         forwarded_bytes: &to_hub,
@@ -101,7 +91,6 @@ async fn pipe_bidirectional_with_timing<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let to_link_ctx = PumpContext {
         direction: "hub→link",
-        activity: &activity,
         src_seen: &hub_seen,
         dst_seen: &link_seen,
         forwarded_bytes: &to_link,
@@ -110,10 +99,6 @@ async fn pipe_bidirectional_with_timing<S: AsyncRead + AsyncWrite + Unpin>(
     let reason = tokio::select! {
         r = pump(link_rx, &mut hub_tx, to_hub_ctx) => r,
         r = pump(hub_rx, &mut link_tx, to_link_ctx) => r,
-        _ = idle => {
-            debug!("中继桥接双向空闲超时");
-            "idle_timeout"
-        }
     };
     tokio::join!(close_ws(&mut hub_tx, "hub"), close_ws(&mut link_tx, "link"));
     BridgeEnd {
@@ -125,7 +110,6 @@ async fn pipe_bidirectional_with_timing<S: AsyncRead + AsyncWrite + Unpin>(
 
 struct PumpContext<'a> {
     direction: &'static str,
-    activity: &'a Notify,
     src_seen: &'a AtomicBool,
     dst_seen: &'a AtomicBool,
     forwarded_bytes: &'a AtomicU64,
@@ -133,9 +117,73 @@ struct PumpContext<'a> {
 }
 
 async fn pump(
-    mut reader: impl StreamExt<Item = Result<Message, WsError>> + Unpin,
+    reader: impl StreamExt<Item = Result<Message, WsError>> + Unpin,
     writer: &mut (impl SinkExt<Message, Error = WsError> + Unpin),
     ctx: PumpContext<'_>,
+) -> &'static str {
+    // 用容量 1 的有界通道解耦读流与分片写流：大消息在写端慢速分片发送期间，读端仍持续消费
+    // 对端 Ping/Pong 并刷新 src_seen，杜绝 >60–80s 健康大帧传输被反向探活误杀。
+    let (tx, mut rx) = mpsc::channel::<(Bytes, Data)>(1);
+    let read_fut = read_pump(reader, tx, ctx.direction, ctx.src_seen);
+    let write_fut = write_pump(&mut rx, writer, &ctx);
+    tokio::pin!(read_fut);
+    tokio::pin!(write_fut);
+    tokio::select! {
+        reason = &mut write_fut => reason,
+        reason = &mut read_fut => {
+            let _ = timeout(RELAY_CLOSE_TIMEOUT, &mut write_fut).await;
+            reason
+        }
+    }
+}
+
+async fn read_pump(
+    mut reader: impl StreamExt<Item = Result<Message, WsError>> + Unpin,
+    tx: mpsc::Sender<(Bytes, Data)>,
+    direction: &'static str,
+    src_seen: &AtomicBool,
+) -> &'static str {
+    let to_link = direction == "hub→link";
+    while let Some(item) = reader.next().await {
+        let msg = match item {
+            Ok(msg) => msg,
+            Err(err) => {
+                debug!(direction, error = %err, "中继读取失败");
+                return if to_link {
+                    "hub_read_error"
+                } else {
+                    "link_read_error"
+                };
+            }
+        };
+        src_seen.store(true, Ordering::Release);
+        let bytes = msg.len();
+        let (payload, opcode) = match msg {
+            Message::Binary(data) => (data, Data::Binary),
+            Message::Text(data) => (data.into(), Data::Text),
+            Message::Close(frame) => {
+                debug!(direction, bytes, code = ?frame.map(|f| f.code), "中继收到对端关闭帧");
+                return if to_link { "hub_close" } else { "link_close" };
+            }
+            // Ping/Pong 只属于当前这条连接，继续读取会驱动协议栈刷出自动回执。
+            _ => continue,
+        };
+        if tx.send((payload, opcode)).await.is_err() {
+            return if to_link {
+                "link_write_error"
+            } else {
+                "hub_write_error"
+            };
+        }
+    }
+    debug!(direction, "中继对端已断开");
+    if to_link { "hub_eof" } else { "link_eof" }
+}
+
+async fn write_pump(
+    rx: &mut mpsc::Receiver<(Bytes, Data)>,
+    writer: &mut (impl SinkExt<Message, Error = WsError> + Unpin),
+    ctx: &PumpContext<'_>,
 ) -> &'static str {
     let mut ticker = interval_at(
         Instant::now() + ctx.timing.ping_interval,
@@ -174,36 +222,12 @@ async fn pump(
                     }
                 }
             }
-            item = reader.next() => item,
+            item = rx.recv() => item,
         };
-        let Some(item) = item else {
-            debug!(direction, "中继对端已断开");
+        let Some((payload, opcode)) = item else {
             return if to_link { "hub_eof" } else { "link_eof" };
         };
-        let msg = match item {
-            Ok(msg) => msg,
-            Err(err) => {
-                debug!(direction, error = %err, "中继读取失败");
-                return if to_link {
-                    "hub_read_error"
-                } else {
-                    "link_read_error"
-                };
-            }
-        };
-        ctx.src_seen.store(true, Ordering::Release);
-        ctx.activity.notify_one();
-        let bytes = msg.len();
-        let (payload, opcode) = match msg {
-            Message::Binary(data) => (data, Data::Binary),
-            Message::Text(data) => (data.into(), Data::Text),
-            Message::Close(frame) => {
-                debug!(direction, bytes, code = ?frame.map(|f| f.code), "中继收到对端关闭帧");
-                return if to_link { "hub_close" } else { "link_close" };
-            }
-            // Ping/Pong 只属于当前这条连接，继续读取会驱动协议栈刷出自动回执。
-            _ => continue,
-        };
+        let bytes = payload.len();
         if let Err(err) = send_fragmented(writer, payload, opcode).await {
             warn!(direction, bytes, error = %err, "中继转发失败");
             return if to_link {
@@ -268,7 +292,6 @@ mod tests {
         let left = WebSocketStream::from_raw_socket(left_raw, Role::Server, None).await;
         let (mut hub, right) = pair().await;
         let timing = BridgeTiming {
-            idle_timeout: Duration::from_secs(60),
             ping_interval: Duration::from_millis(25),
             max_missed_pongs: 2,
         };
@@ -316,7 +339,6 @@ mod tests {
         let (link, left) = pair().await;
         let (hub, right) = pair().await;
         let timing = BridgeTiming {
-            idle_timeout: Duration::from_secs(60),
             ping_interval: Duration::from_millis(25),
             max_missed_pongs: 1,
         };
@@ -373,5 +395,68 @@ mod tests {
         let timing = BridgeTiming::default();
         assert_eq!(timing.ping_interval, Duration::from_secs(20));
         assert_eq!(timing.max_missed_pongs, 3);
+    }
+
+    #[tokio::test]
+    async fn slow_large_transfer_does_not_trigger_false_ping_timeout_on_sender() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let (mut link, left) = pair().await;
+        let (mut hub, right) = pair().await;
+        let timing = BridgeTiming {
+            ping_interval: Duration::from_millis(20),
+            max_missed_pongs: 2,
+        };
+        let bridge = tokio::spawn(pipe_bidirectional_with_timing(
+            left,
+            right,
+            Vec::new(),
+            timing,
+        ));
+        let large = vec![42u8; 160 * 1024];
+        let expected = large.clone();
+        let release_hub = Arc::new(Notify::new());
+        let wait_release = Arc::clone(&release_hub);
+
+        // Hub 故意等 Link 完成 4 轮 Ping/Pong（远超 max_missed_pongs = 2）后再开始消费大帧，
+        // 验证写端分片背压期间读泵仍持续刷新 link_seen，绝不误杀健康大文件上传。
+        let hub_task = tokio::spawn(async move {
+            wait_release.notified().await;
+            loop {
+                match hub.next().await {
+                    Some(Ok(Message::Ping(d))) => hub.send(Message::Pong(d)).await.expect("Pong"),
+                    Some(Ok(Message::Binary(data))) => {
+                        assert_eq!(data.as_ref(), expected.as_slice());
+                        break;
+                    }
+                    other => panic!("期望完整大帧，实际: {other:?}"),
+                }
+            }
+            hub
+        });
+
+        let end = timeout(Duration::from_secs(3), async {
+            link.send(Message::binary(large)).await.expect("发送大帧");
+            let mut pongs = 0usize;
+            while pongs < 4 {
+                match link.next().await {
+                    Some(Ok(Message::Ping(d))) => {
+                        link.send(Message::Pong(d)).await.expect("回 Pong");
+                        pongs += 1;
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    other => panic!("大帧写背压期间 Link 不应被误杀: {other:?}"),
+                }
+            }
+            release_hub.notify_one();
+            let _hub = hub_task.await.expect("Hub 接收大帧");
+            link.close(None).await.expect("关闭");
+            bridge.await.expect("桥接退出")
+        })
+        .await
+        .expect("慢速大帧测试超时");
+        assert_eq!(end.reason, "link_close");
+        assert!(end.to_hub >= (160 * 1024) as u64);
     }
 }

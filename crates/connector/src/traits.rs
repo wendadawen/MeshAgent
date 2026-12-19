@@ -152,10 +152,8 @@ pub enum ConnectionState {
         server: ServerInfo,
         latest_seq: u64,
         latency_ms: Option<u64>,
-        #[serde(default)]
         via: ConnectionVia,
         /// 握手 `Welcome` 下发的本端 Link 信息（免去建连后额外一次 `CurrentLink` RTT）。
-        #[serde(default)]
         link: Option<LinkInfo>,
     },
     Reconnecting {

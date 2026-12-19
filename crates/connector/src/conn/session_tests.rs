@@ -8,7 +8,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::super::beat::{reap_abandoned, resumed};
-use super::super::io::{ConnIo, ConnTasks, OutboundHeartbeat, OutboundRpc, Pending};
+use super::super::io::{ConnIo, ConnTasks, OutboundHeartbeat, OutboundRpc, Pending, PendingWaiter};
 use super::*;
 use crate::frames::FrameSlots;
 use crate::traits::ConnectorError;
@@ -40,13 +40,20 @@ async fn lost_session_discards_writer_backlog_instead_of_draining_it() {
         heartbeat_tx,
         outgoing,
         sent_hb_seq: Arc::new(AtomicU64::new(0)),
+        frame_gen: Arc::new(AtomicU64::new(0)),
         tasks: Some(ConnTasks {
             reader: tokio::spawn(std::future::pending()),
             writer,
         }),
     };
     let (reply, result) = oneshot::channel();
-    let pending = Pending::from([(1, reply)]);
+    let pending = Pending::from([(
+        1,
+        PendingWaiter {
+            reply_tx: reply,
+            submitted_at: Instant::now(),
+        },
+    )]);
     assert!(
         io.outgoing
             .try_send(OutboundRpc {
@@ -95,7 +102,23 @@ fn abandoned_attach_releases_its_ticket_but_not_a_newer_attach() {
     };
     let (old, old_rx) = oneshot::channel();
     let (new, new_rx) = oneshot::channel();
-    let mut pending = Pending::from([(1, old), (2, new)]);
+    let now = Instant::now();
+    let mut pending = Pending::from([
+        (
+            1,
+            PendingWaiter {
+                reply_tx: old,
+                submitted_at: now,
+            },
+        ),
+        (
+            2,
+            PendingWaiter {
+                reply_tx: new,
+                submitted_at: now,
+            },
+        ),
+    ]);
     slots.command("h", 1, &attach);
     slots.command("h", 2, &attach);
     drop(old_rx);
@@ -201,4 +224,237 @@ async fn writer_skips_expired_rpc_and_prioritizes_heartbeat() {
     assert_eq!(io.sent_hb_seq(), 1);
     io.shutdown(&SessionEnd::Cancelled, Pending::new(), "h")
         .await;
+}
+
+#[test]
+fn inflight_silent_check_waits_after_rpc_submission_not_zero_ms() {
+    use super::super::ConnTiming;
+    use super::super::beat::{Beat, next_inflight_check_at};
+
+    let timing = ConnTiming::default();
+    let t0 = Instant::now();
+    let submitted = t0 + Duration::from_secs(10);
+    let (tx1, _rx1) = oneshot::channel();
+    let (tx2, _rx2) = oneshot::channel();
+    let pending = Pending::from([
+        (
+            1,
+            PendingWaiter {
+                reply_tx: tx1,
+                submitted_at: submitted,
+            },
+        ),
+        (
+            2,
+            PendingWaiter {
+                reply_tx: tx2,
+                submitted_at: submitted + Duration::from_secs(1),
+            },
+        ),
+    ]);
+    let beat = Beat::Idle {
+        next: submitted + timing.heartbeat_interval,
+    };
+
+    // 空闲 10s 后新发 RPC：静默检查必须从提交时刻起算，绝不能按 t0 + 2s 在 0ms 误触发。
+    assert_eq!(
+        next_inflight_check_at(&pending, &beat, t0, None, &timing),
+        Some(submitted + timing.inflight_silent_check)
+    );
+    // 若提交后有下行帧晚于提交时刻，则顺延至最新下行时刻 + 静默阈值。
+    let inbound = submitted + Duration::from_secs(1);
+    assert_eq!(
+        next_inflight_check_at(&pending, &beat, inbound, None, &timing),
+        Some(inbound + timing.inflight_silent_check)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn probe_extends_deadline_when_writer_is_busy_with_large_upload() {
+    use async_trait::async_trait;
+    use mesh_protocol::{Command, Reply, ServerInfo};
+    use mesh_transport::{Channel, Dialer, Endpoint, TransportError};
+    use tokio::sync::{Notify, broadcast, watch};
+
+    use super::super::{ConnArgs, ConnTiming, PendingRpc, spawn_conn};
+    use crate::traits::{ConnectionState, HubConfig, HubEvent, NetworkMode};
+
+    struct SlowUploadChannel {
+        sent: mpsc::UnboundedSender<ClientFrame>,
+        inbound: tokio::sync::Mutex<mpsc::UnboundedReceiver<ServerFrame>>,
+        upload_started: Arc<Notify>,
+        upload_gate: tokio::sync::Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait]
+    impl Channel for SlowUploadChannel {
+        async fn send(&self, payload: Vec<u8>) -> Result<(), TransportError> {
+            let frame: ClientFrame = serde_json::from_slice(&payload).expect("decode client");
+            let is_req = matches!(frame, ClientFrame::Request { .. });
+            let _ = self.sent.send(frame);
+            if is_req && let Some(gate) = self.upload_gate.lock().await.take() {
+                self.upload_started.notify_one();
+                let _ = gate.await;
+            }
+            Ok(())
+        }
+        async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
+            Ok(self
+                .inbound
+                .lock()
+                .await
+                .recv()
+                .await
+                .map(|f| serde_json::to_vec(&f).expect("encode server")))
+        }
+        async fn close(&self) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn peer_label(&self) -> String {
+            "slow-upload".into()
+        }
+    }
+
+    struct SingleDialer(tokio::sync::Mutex<Option<Box<dyn Channel>>>);
+    #[async_trait]
+    impl Dialer for SingleDialer {
+        async fn connect(&self, _: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
+            self.0
+                .lock()
+                .await
+                .take()
+                .ok_or_else(|| TransportError::Io("exhausted".into()))
+        }
+    }
+
+    let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
+    let (in_tx, in_rx) = mpsc::unbounded_channel();
+    let upload_started = Arc::new(Notify::new());
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let ch = Box::new(SlowUploadChannel {
+        sent: sent_tx,
+        inbound: tokio::sync::Mutex::new(in_rx),
+        upload_started: Arc::clone(&upload_started),
+        upload_gate: tokio::sync::Mutex::new(Some(gate_rx)),
+    });
+    let (events_tx, mut events_rx) = broadcast::channel(32);
+    let (state_tx, state_rx) = watch::channel((ConnectionState::Connecting, 0));
+    let (rpc_tx, rpc_rx) = mpsc::channel(8);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (_wake_tx, wake_rx) = watch::channel(0u64);
+    let active_gens = Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(
+        "h-up".to_owned(),
+        1u64,
+    )])));
+    let timing = ConnTiming {
+        heartbeat_interval: Duration::from_secs(60),
+        heartbeat_timeout: Duration::from_secs(2),
+        probe_timeout: Duration::from_millis(50),
+        inflight_silent_check: Duration::from_millis(30),
+        inflight_probe_cooldown: Duration::from_millis(500),
+        ..ConnTiming::default()
+    };
+    let join = spawn_conn(
+        ConnArgs {
+            config: HubConfig {
+                hub_id: "h-up".into(),
+                name: "Hub".into(),
+                lan_urls: vec!["ws://127.0.0.1:1/ws".into()],
+                relay_url: None,
+                hub_pub_key: Some("pk".into()),
+                token: Some("tok".into()),
+                network_mode: NetworkMode::LanOnly,
+            },
+            dialer: Arc::new(SingleDialer(tokio::sync::Mutex::new(Some(ch)))),
+            events_tx,
+            frames: Arc::new(FrameSlots::default()),
+            cursors: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            active_gens,
+            conn_gen: 1,
+            initial_seq: 0,
+            initial_synced: false,
+            timing,
+        },
+        state_tx,
+        rpc_rx,
+        cancel_rx,
+        wake_rx,
+    );
+
+    assert!(matches!(
+        sent_rx.recv().await,
+        Some(ClientFrame::Hello { .. })
+    ));
+    let _ = in_tx.send(ServerFrame::Welcome {
+        protocol_version: mesh_protocol::PROTOCOL_VERSION,
+        server: ServerInfo {
+            node_id: "h-up".into(),
+            name: "Hub".into(),
+            version: "0.8.0".into(),
+            platform: "macos".into(),
+            data_dir: "/tmp".into(),
+            log_path: "/tmp/h.log".into(),
+        },
+        latest_seq: 1,
+        link: None,
+    });
+    let Some(ClientFrame::Heartbeat { ts }) = sent_rx.recv().await else {
+        panic!("预期首次心跳");
+    };
+    let _ = in_tx.send(ServerFrame::HeartbeatAck { ts });
+    loop {
+        if let Ok(HubEvent::StateChanged {
+            state:
+                ConnectionState::Connected {
+                    latency_ms: Some(_),
+                    ..
+                },
+            ..
+        }) = events_rx.recv().await
+        {
+            break;
+        }
+    }
+    let epoch = state_rx.borrow().1;
+
+    // 空闲超过 inflight_silent_check（100ms > 30ms）后再发大上传，0ms 不得立刻误触发探活。
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let (reply_tx, reply_rx) = oneshot::channel();
+    rpc_tx
+        .send(PendingRpc {
+            session_epoch: epoch,
+            command: Command::ListLinks,
+            deadline: Instant::now() + Duration::from_secs(10),
+            reply_tx,
+        })
+        .await
+        .expect("提交大上传 RPC");
+    upload_started.notified().await;
+    let Some(ClientFrame::Request { id, .. }) = sent_rx.recv().await else {
+        panic!("预期大上传请求");
+    };
+
+    // 推进超过 30ms 静默阈值进入 Beat::Probe，再推进 70ms 超过 50ms probe_timeout：
+    // 因写端正在发送大消息（sent_hb_seq < hb_seq），必须顺延探活截止而非误杀断连。
+    tokio::time::advance(Duration::from_millis(40)).await;
+    tokio::time::advance(Duration::from_millis(70)).await;
+    assert!(
+        matches!(state_rx.borrow().0, ConnectionState::Connected { .. }),
+        "健康大上传期间 Beat::Probe 不得误杀连接"
+    );
+
+    // 放行大上传后，排队中的探活心跳应立即写出并成功回包，RPC 正常完成。
+    let _ = gate_tx.send(());
+    let Some(ClientFrame::Heartbeat { ts: probe_ts }) = sent_rx.recv().await else {
+        panic!("大上传结束后应写出排队中的探活心跳");
+    };
+    let _ = in_tx.send(ServerFrame::HeartbeatAck { ts: probe_ts });
+    let _ = in_tx.send(ServerFrame::Response {
+        id,
+        result: RpcResult::Ok(Box::new(Reply::Links { links: vec![] })),
+    });
+    assert!(matches!(reply_rx.await, Ok(Ok(Reply::Links { .. }))));
+
+    let _ = cancel_tx.send(true);
+    let _ = join.await;
 }

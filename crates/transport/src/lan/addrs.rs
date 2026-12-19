@@ -66,8 +66,8 @@ fn rank_lan_addrs(addrs: &mut [SocketAddr]) {
 
 fn lan_priority(ip: Ipv4Addr) -> u8 {
     let [a, b, _, _] = ip.octets();
-    // 198.18.0.0/15 常见于代理 TUN 虚拟网卡，169.254.0.0/16 为链路本地地址，排在最后。
-    if (a == 198 && (b == 18 || b == 19)) || ip.is_link_local() {
+    // 198.18.0.0/15 常见于代理 TUN 虚拟网卡，排在最后。
+    if a == 198 && (b == 18 || b == 19) {
         return 3;
     }
     // 100.64.0.0/10 常见于 Tailscale/CGNAT，次于物理私网。
@@ -117,15 +117,19 @@ mod tests {
 
     #[test]
     fn rfc1918_lan_ip_ranks_before_tun_and_cgnat() {
+        assert!(!is_allowed_lan_addr(SocketAddr::new(
+            Ipv4Addr::new(169, 254, 1, 9).into(),
+            39771,
+        )));
         let mut ranked = [
             Ipv4Addr::new(198, 18, 0, 1),
             Ipv4Addr::new(100, 64, 0, 2),
             Ipv4Addr::new(10, 162, 127, 43),
-            Ipv4Addr::new(169, 254, 1, 9),
         ]
         .map(|ip| SocketAddr::new(ip.into(), 39771));
         rank_lan_addrs(&mut ranked);
         assert_eq!(ranked[0].ip(), Ipv4Addr::new(10, 162, 127, 43));
         assert_eq!(ranked[1].ip(), Ipv4Addr::new(100, 64, 0, 2));
+        assert_eq!(ranked[2].ip(), Ipv4Addr::new(198, 18, 0, 1));
     }
 }

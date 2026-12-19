@@ -21,8 +21,12 @@ pub(super) const MAX_PENDING_RPCS: usize = 256;
 /// 独立心跳通道容量：心跳只占少量槽位，永不被业务 RPC 队列堵死。
 const HEARTBEAT_QUEUE_CAP: usize = 4;
 
-pub(super) type Pending =
-    HashMap<u64, oneshot::Sender<Result<mesh_protocol::Reply, ConnectorError>>>;
+pub(super) struct PendingWaiter {
+    pub(super) reply_tx: oneshot::Sender<Result<mesh_protocol::Reply, ConnectorError>>,
+    pub(super) submitted_at: Instant,
+}
+
+pub(super) type Pending = HashMap<u64, PendingWaiter>;
 
 pub(super) enum Incoming {
     Wire(Box<ServerFrame>),
@@ -56,6 +60,7 @@ pub(super) struct ConnIo {
     pub(super) heartbeat_tx: mpsc::Sender<OutboundHeartbeat>,
     pub(super) outgoing: mpsc::Sender<OutboundRpc>,
     pub(super) sent_hb_seq: Arc<AtomicU64>,
+    pub(super) frame_gen: Arc<AtomicU64>,
     pub(super) tasks: Option<ConnTasks>,
 }
 
@@ -69,31 +74,39 @@ impl ConnIo {
         let (outgoing, mut out_rx) = mpsc::channel::<OutboundRpc>(MAX_PENDING_RPCS);
         let sent_hb_seq = Arc::new(AtomicU64::new(0));
         let sent_hb_writer = Arc::clone(&sent_hb_seq);
+        // 新建连接在握手晋升前默认不具备写 FrameSlots 权限，杜绝未晋升或排空期旧连接污染画面槽。
+        let frame_gen = Arc::new(AtomicU64::new(0));
+        let frame_gen_reader = Arc::clone(&frame_gen);
 
         let reader = tokio::spawn(async move {
             loop {
                 let item = match reader_ch.recv().await {
-                    Ok(Some(bytes)) => decode_server(&bytes).map(|frame| match frame {
-                        ServerFrame::Event { envelope }
-                            if matches!(envelope.event, Event::WebScreencastFrame { .. }) =>
-                        {
-                            frames.offer(&hub, envelope).map(Incoming::Preview)
-                        }
-                        frame => {
-                            if let ServerFrame::Event { envelope } = &frame {
-                                match &envelope.event {
-                                    Event::WebPreviewFailed { tab_id, .. } => {
-                                        frames.detach(&hub, tab_id)
-                                    }
-                                    Event::WebTargetsChanged { owner_id, .. } => {
-                                        frames.invalidate(&hub, owner_id)
-                                    }
-                                    _ => {}
-                                }
+                    Ok(Some(bytes)) => {
+                        let conn_gen = frame_gen_reader.load(Ordering::Acquire);
+                        decode_server(&bytes).map(|frame| match frame {
+                            ServerFrame::Event { envelope }
+                                if matches!(envelope.event, Event::WebScreencastFrame { .. }) =>
+                            {
+                                frames
+                                    .offer_for_conn(&hub, conn_gen, envelope)
+                                    .map(Incoming::Preview)
                             }
-                            Some(Incoming::Wire(Box::new(frame)))
-                        }
-                    }),
+                            frame => {
+                                if let ServerFrame::Event { envelope } = &frame {
+                                    match &envelope.event {
+                                        Event::WebPreviewFailed { tab_id, .. } => {
+                                            frames.detach_for_conn(&hub, conn_gen, tab_id)
+                                        }
+                                        Event::WebTargetsChanged { owner_id, .. } => {
+                                            frames.invalidate_for_conn(&hub, conn_gen, owner_id)
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Some(Incoming::Wire(Box::new(frame)))
+                            }
+                        })
+                    }
                     Ok(None) => Err(SessionEnd::Lost("连接已关闭".into())),
                     Err(err) => Err(SessionEnd::Lost(err.to_string())),
                 };
@@ -153,8 +166,17 @@ impl ConnIo {
             heartbeat_tx,
             outgoing,
             sent_hb_seq,
+            frame_gen,
             tasks: Some(ConnTasks { reader, writer }),
         }
+    }
+
+    pub(super) fn activate_frames(&self, conn_gen: u64) {
+        self.frame_gen.store(conn_gen, Ordering::Release);
+    }
+
+    pub(super) fn deactivate_frames(&self) {
+        self.frame_gen.store(0, Ordering::Release);
     }
 
     pub(super) fn sent_hb_seq(&self) -> u64 {
@@ -191,8 +213,10 @@ impl ConnIo {
 }
 
 pub(super) fn fail_pending(pending: Pending, hub_id: &str) {
-    for (_, tx) in pending {
-        let _ = tx.send(Err(ConnectorError::Disconnected(hub_id.to_owned())));
+    for (_, waiter) in pending {
+        let _ = waiter
+            .reply_tx
+            .send(Err(ConnectorError::Disconnected(hub_id.to_owned())));
     }
 }
 

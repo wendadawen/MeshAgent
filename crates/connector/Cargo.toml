@@ -6,6 +6,7 @@ name = "mesh-connector"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [lints]
 workspace = true
@@ -21,3 +22,4 @@ tracing.workspace = true               # 运行日志
 
 [dev-dependencies]
 async-trait.workspace = true           # 测试替身实现 Dialer
+tokio = { workspace = true, features = ["test-util"] } # 确定性虚拟时钟单测

@@ -20,7 +20,6 @@ android = [
     "dep:minisign-verify",
     "dep:reqwest",
     "dep:rustls",
-    "dep:semver",
     "dep:sha2",
     "dep:tracing",
     "dep:webpki-roots",
@@ -33,7 +32,7 @@ hex = { workspace = true, optional = true }
 minisign-verify = { version = "0.3", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"], optional = true }
 rustls = { workspace = true, optional = true }
-semver = { version = "1", optional = true }
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, optional = true }

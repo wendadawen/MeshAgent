@@ -204,6 +204,7 @@ impl Dialer for ScriptedDialer {
 pub(super) struct TestConn {
     pub(super) events: broadcast::Receiver<HubEvent>,
     pub(super) state_rx: watch::Receiver<(ConnectionState, u64)>,
+    pub(super) frames: Arc<FrameSlots>,
     pub(super) rpc_tx: mpsc::Sender<PendingRpc>,
     pub(super) cancel_tx: watch::Sender<bool>,
     pub(super) wake_tx: watch::Sender<u64>,
@@ -220,6 +221,7 @@ pub(super) fn spawn_test_conn(
     let (rpc_tx, rpc_rx) = mpsc::channel(16);
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let (wake_tx, wake_rx) = watch::channel(0u64);
+    let frames = Arc::new(FrameSlots::default());
     let active_gens = Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(
         config.hub_id.clone(),
         1u64,
@@ -229,7 +231,7 @@ pub(super) fn spawn_test_conn(
             config,
             dialer,
             events_tx: events,
-            frames: Arc::new(FrameSlots::default()),
+            frames: Arc::clone(&frames),
             cursors: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             active_gens,
             conn_gen: 1,
@@ -245,6 +247,7 @@ pub(super) fn spawn_test_conn(
     TestConn {
         events: events_rx,
         state_rx,
+        frames,
         rpc_tx,
         cancel_tx,
         wake_tx,

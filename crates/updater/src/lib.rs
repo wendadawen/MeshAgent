@@ -8,6 +8,7 @@ mod android;
 mod install_record;
 mod mirror;
 mod state;
+mod util;
 #[cfg(feature = "android")]
 mod verify;
 
@@ -18,11 +19,9 @@ pub use android::{
     VerifiedAndroidRelease, check_android_update, cleanup_stale_apks, download_verified_apk,
 };
 pub use install_record::{
-    INSTALL_GRACE_MS, INSTALL_RECORD_FILE_NAME, InstallRecord, InstallRecordOutcome,
-    MAX_AUTO_INSTALL_ATTEMPTS, clear_install_record_in_dir, evaluate_install_record,
-    evaluate_install_record_in_dir, format_suppressed_message, is_record_suppressed,
-    is_version_suppressed, load_install_record, load_install_record_in_dir, now_unix_ms,
-    record_install_attempt, record_install_attempt_in_dir,
+    INSTALL_GRACE_MS, InstallRecord, InstallRecordOutcome, MAX_AUTO_INSTALL_ATTEMPTS,
+    clear_install_record_in_dir, evaluate_install_record_in_dir, format_suppressed_message,
+    is_version_suppressed, load_install_record_in_dir, now_unix_ms, record_install_attempt_in_dir,
 };
 pub use mirror::{
     MirrorMode, UpdaterConfig, UpdaterConfigDto, apply_mirror_prefix, build_check_attempts,

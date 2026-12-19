@@ -175,3 +175,11 @@ async fn apk_download_future_reuses_verified_cache_with_bounded_size() {
     assert_eq!(progress, [100]);
     assert!(!wrong_hash);
 }
+
+#[test]
+fn non_newer_mirror_manifest_continues_probing_while_direct_stops() {
+    assert!(should_probe_next_after_non_newer(Some(
+        "https://ghfast.top/"
+    )));
+    assert!(!should_probe_next_after_non_newer(None));
+}

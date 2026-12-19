@@ -83,11 +83,11 @@ impl NotifyEngine {
             .on_connected(latest_seq);
     }
 
-    /// 广播 `Lagged` 后对账在线 Hub 游标：新上线或检测到清库重建（序号倒退）时立即复位并同步。
+    /// 广播 `Lagged` 后对账在线 Hub 游标：新上线、清库重建（序号倒退）或切链跳号时同步补齐窗口。
     pub fn reconcile_connected(&self, hub_id: &str, latest_seq: u64, was_connected: bool) {
         let mut hubs = lock_unpoisoned(&self.hubs);
         let state = hubs.entry(hub_id.to_owned()).or_default();
-        if !was_connected || state.last_seen_seq > latest_seq {
+        if !was_connected || state.last_seen_seq != latest_seq {
             state.on_connected(latest_seq);
         }
     }
@@ -267,7 +267,9 @@ impl NotifyEngine {
     }
 }
 
-/// 跟踪已连接集合：仅在真正从断开/重连切到已连接时触发 `on_connected`，避免心跳刷新清空补齐窗口。
+/// 跟踪已连接集合并同步游标：
+/// - 稳态心跳刷新携带的 `latest_seq` 与本地 `last_seen_seq` 相等，不重置现有补齐窗口；
+/// - 建连、重连或无感切链带来序号回退（清库重建）或跳号（休眠补齐）时，均交由 `on_connected` 复位或开启补齐抑制窗口。
 pub fn apply_connection_state(
     connected_hubs: &mut HashSet<String>,
     engine: &NotifyEngine,
@@ -276,9 +278,8 @@ pub fn apply_connection_state(
 ) {
     match state {
         ConnectionState::Connected { latest_seq, .. } => {
-            if connected_hubs.insert(hub_id.to_owned()) {
-                engine.on_connected(hub_id, *latest_seq);
-            }
+            connected_hubs.insert(hub_id.to_owned());
+            engine.on_connected(hub_id, *latest_seq);
         }
         ConnectionState::Connecting
         | ConnectionState::Disconnected { .. }
@@ -324,14 +325,15 @@ pub async fn run_notify_consumer<F, Fut>(
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                 tracing::warn!(
                     skipped,
-                    "原生通知事件流滞后，结算已暂存补齐通知并按快照对账连接态"
+                    "原生通知事件流滞后，先重建订阅边界并按快照对账连接态，再投递补齐汇总"
                 );
+                let Some(pool) = owner.upgrade() else { break };
+                rx = pool.subscribe();
+                let snapshots = pool.snapshot_states();
+                reconcile_connection_states(&mut connected_hubs, &engine, &snapshots);
                 for payload in engine.drain_catchups() {
                     deliver(payload, "补齐汇总通知发送失败").await;
                 }
-                let Some(pool) = owner.upgrade() else { break };
-                let snapshots = pool.snapshot_states();
-                reconcile_connection_states(&mut connected_hubs, &engine, &snapshots);
                 continue;
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

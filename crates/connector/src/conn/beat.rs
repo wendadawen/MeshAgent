@@ -29,7 +29,10 @@ pub(super) enum Beat {
     Probe {
         deadline: Instant,
         token_ts: i64,
+        hb_seq: u64,
         sent_at: Instant,
+        /// 若大消息写队列尚未轮到发送该探活心跳，允许顺延一次周期（底层仍有单帧 15s 超时兜底）。
+        extended: bool,
         /// 唤醒/休眠恢复后的替代建连竞速触发时刻；在途静默探活或已收到下行帧时为 `None`。
         race_at: Option<Instant>,
     },
@@ -44,6 +47,7 @@ pub(super) fn disarm_probe_race(beat: &mut Beat, replacement: &mut Option<Replac
 }
 
 /// 计算下一次在途请求静默主动探活时刻（无在途请求或已在 `Probe` 时返回 `None`）。
+/// 以 `last_inbound_at.max(inflight_since)` 为起点，避免空闲超过阈值后任意新 RPC 在 0ms 误触发探活。
 pub(super) fn next_inflight_check_at(
     pending: &Pending,
     beat: &Beat,
@@ -51,10 +55,11 @@ pub(super) fn next_inflight_check_at(
     last_inflight_probe_at: Option<Instant>,
     timing: &ConnTiming,
 ) -> Option<Instant> {
-    if pending.is_empty() || matches!(beat, Beat::Probe { .. }) {
+    if matches!(beat, Beat::Probe { .. }) {
         return None;
     }
-    let silent_at = last_inbound_at + timing.inflight_silent_check;
+    let inflight_since = pending.values().map(|w| w.submitted_at).min()?;
+    let silent_at = last_inbound_at.max(inflight_since) + timing.inflight_silent_check;
     Some(match last_inflight_probe_at {
         Some(last) => silent_at.max(last + timing.inflight_probe_cooldown),
         None => silent_at,
@@ -111,8 +116,8 @@ pub(super) fn resumed(
 
 /// 附着指令在发送时即预建帧槽。调用方超时退出后，RPC 和它的预留槽必须一起回收。
 pub(super) fn reap_abandoned(pending: &mut Pending, frames: &FrameSlots, hub: &str) {
-    pending.retain(|&id, reply| {
-        if reply.is_closed() {
+    pending.retain(|&id, waiter| {
+        if waiter.reply_tx.is_closed() {
             frames.reject(hub, id);
             return false;
         }

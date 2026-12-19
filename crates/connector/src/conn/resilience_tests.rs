@@ -41,6 +41,7 @@ async fn wake_half_open_races_replacement_and_switches_without_disconnect_event(
         cancel_tx,
         wake_tx,
         join,
+        ..
     } = spawn_test_conn(dialer, lan_config(), timing);
 
     finish_hello(&mut peer1, 1).await;
@@ -435,6 +436,149 @@ async fn relay_only_mode_never_probes_lan_for_switchback() {
         relay_peer.send(&ServerFrame::HeartbeatAck { ts });
     }
     assert_eq!(lan_dials.load(Ordering::Relaxed), 0);
+
+    let _ = cancel_tx.send(true);
+    let _ = timeout(BOUND, join).await;
+}
+
+#[tokio::test]
+async fn replacement_cutover_drains_inflight_rpc_and_isolates_frame_slots() {
+    use mesh_protocol::{Event, EventEnvelope};
+
+    let dialer = Arc::new(ScriptedDialer::new());
+    let (ch1, mut peer1) = mock_pair("old");
+    let (ch2, mut peer2) = mock_pair("new");
+    dialer.push_lan(DialStep::Ready(ch1));
+    dialer.push_lan(DialStep::Ready(ch2));
+
+    let timing = ConnTiming {
+        heartbeat_interval: Duration::from_secs(60),
+        heartbeat_timeout: Duration::from_secs(60),
+        probe_timeout: Duration::from_secs(5),
+        probe_race_delay: Duration::from_millis(30),
+        ..ConnTiming::default()
+    };
+    let TestConn {
+        mut events,
+        state_rx,
+        frames,
+        rpc_tx,
+        cancel_tx,
+        wake_tx,
+        join,
+    } = spawn_test_conn(dialer, lan_config(), timing);
+
+    finish_hello(&mut peer1, 1).await;
+    wait_state(&mut events, |s| {
+        matches!(s, ConnectionState::Connected { .. })
+    })
+    .await;
+    let ClientFrame::Heartbeat { ts } = peer1.next_frame().await else {
+        panic!("预期首次心跳");
+    };
+    peer1.send(&ServerFrame::HeartbeatAck { ts });
+    let epoch = state_rx.borrow().1;
+
+    // 附着标签页并在旧连接上提交一条高延迟在途 RPC。
+    let (attach_tx, attach_rx) = oneshot::channel();
+    rpc_tx
+        .send(PendingRpc {
+            session_epoch: epoch,
+            command: Command::WebCdpAttach {
+                tab_id: "t1".into(),
+                session_id: "s1".into(),
+                ws_url: String::new(),
+                max_width: 100,
+                max_height: 100,
+                device_scale_factor: None,
+                mobile: None,
+            },
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            reply_tx: attach_tx,
+        })
+        .await
+        .expect("提交附着");
+    let ClientFrame::Request { id: attach_id, .. } = peer1.next_frame().await else {
+        panic!("预期附着请求");
+    };
+    peer1.send(&ServerFrame::Response {
+        id: attach_id,
+        result: RpcResult::Ok(Box::new(Reply::Ok)),
+    });
+    assert!(matches!(timeout(BOUND, attach_rx).await, Ok(Ok(Ok(_)))));
+
+    let (rpc_reply_tx, rpc_reply_rx) = oneshot::channel();
+    rpc_tx
+        .send(PendingRpc {
+            session_epoch: epoch,
+            command: Command::ListLinks,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            reply_tx: rpc_reply_tx,
+        })
+        .await
+        .expect("提交在途 RPC");
+    let ClientFrame::Request { id: slow_id, .. } = peer1.next_frame().await else {
+        panic!("预期在途请求");
+    };
+
+    let make_frame = |tag: &str| ServerFrame::Event {
+        envelope: EventEnvelope {
+            seq: 0,
+            ts: 1,
+            session_id: Some("s1".into()),
+            event: Event::WebScreencastFrame {
+                tab_id: "t1".into(),
+                target_url: String::new(),
+                title: String::new(),
+                image_base64: tag.into(),
+                width: 100,
+                height: 100,
+                frame_id: None,
+            },
+        },
+    };
+
+    // 唤醒后旧连接不回心跳，新连接 30ms 后完成握手接管（ReplacementDone）。
+    wake_tx.send_modify(|s| *s = s.wrapping_add(1));
+    assert!(matches!(
+        peer1.next_frame().await,
+        ClientFrame::Heartbeat { .. }
+    ));
+    finish_hello(&mut peer2, 2).await;
+    wait_state(&mut events, |s| {
+        assert!(!matches!(
+            s,
+            ConnectionState::Reconnecting { .. } | ConnectionState::Disconnected { .. }
+        ));
+        matches!(s, ConnectionState::Connected { latest_seq: 2, .. })
+    })
+    .await;
+
+    // 排空期旧连接晚到的画面帧必须被忽略，但旧连接上的在途 RPC 响应必须安全送达。
+    peer1.send(&make_frame("stale-from-old"));
+    peer1.send(&ServerFrame::Response {
+        id: slow_id,
+        result: RpcResult::Ok(Box::new(Reply::Links { links: vec![] })),
+    });
+    assert!(matches!(
+        timeout(BOUND, rpc_reply_rx)
+            .await
+            .expect("等待旧连接排空响应"),
+        Ok(Ok(Reply::Links { .. }))
+    ));
+
+    // 新连接推来新画面帧必须立即被消费且只能收到新帧（无孤儿票据死锁、无旧帧污染）。
+    peer2.send(&make_frame("fresh-from-new"));
+    let (hub, env) = timeout(BOUND, frames.recv())
+        .await
+        .expect("等待新连接画面帧");
+    assert_eq!(hub, "hub-r");
+    match env.event {
+        Event::WebScreencastFrame { image_base64, .. } => {
+            assert_eq!(image_base64, "fresh-from-new");
+        }
+        other => panic!("预期画面帧，实际: {other:?}"),
+    }
 
     let _ = cancel_tx.send(true);
     let _ = timeout(BOUND, join).await;

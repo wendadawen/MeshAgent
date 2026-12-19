@@ -55,6 +55,8 @@ impl ConnMachine {
             Ok(view) => {
                 self.consecutive_rewakes = 0;
                 self.session_seq = self.session_seq.wrapping_add(1).max(1);
+                let frame_gen = self.args.frames.activate_conn(self.hub_id());
+                io.activate_frames(frame_gen);
                 self.publish_connected(&view);
                 self.steady(&mut io, view, &mut pending).await
             }
@@ -224,7 +226,7 @@ impl ConnMachine {
                         RpcResult::Err(err) => Err(ConnectorError::Remote(err)),
                     };
                     let failed = mapped.is_err();
-                    if waiter.send(mapped).is_err() || failed {
+                    if waiter.reply_tx.send(mapped).is_err() || failed {
                         self.args.frames.reject(self.hub_id(), id);
                     }
                 }

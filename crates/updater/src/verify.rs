@@ -3,8 +3,9 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use minisign_verify::{PublicKey, Signature};
-use semver::Version;
 use serde::Deserialize;
+
+pub(crate) use crate::util::{is_newer_version, parse_semver};
 
 /// Android 发布更新清单（由 CI 生成并经 minisign 签名）。
 #[derive(Debug, Clone, Deserialize)]
@@ -44,23 +45,6 @@ fn decode_maybe_base64(raw: &str) -> Result<String, String> {
         .decode(trimmed)
         .map_err(|err| format!("Base64 解码失败: {err}"))?;
     String::from_utf8(decoded).map_err(|err| format!("UTF-8 解码失败: {err}"))
-}
-
-/// 解析版本号（自动剥离可选前缀 `v` / `V`），严格按 semver 规则比较（正确处理 `-beta.1 < 正式版`）。
-pub fn parse_semver(raw: &str) -> Result<Version, String> {
-    let clean = raw
-        .trim()
-        .strip_prefix('v')
-        .or_else(|| raw.trim().strip_prefix('V'))
-        .unwrap_or_else(|| raw.trim());
-    Version::parse(clean).map_err(|err| format!("无效版本号 `{raw}`: {err}"))
-}
-
-/// 判断远端版本是否严格高于当前版本。
-pub fn is_newer_version(current: &str, remote: &str) -> Result<bool, String> {
-    let cur = parse_semver(current)?;
-    let rem = parse_semver(remote)?;
-    Ok(rem.cmp_precedence(&cur).is_gt())
 }
 
 /// 校验 64 位十六进制 SHA-256 摘要格式。

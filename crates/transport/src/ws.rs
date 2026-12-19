@@ -307,9 +307,14 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Channel for WsChannel<S> {
                 }
                 Some(Ok(Message::Ping(_))) => {
                     // 若 send 正在持锁发送大帧，其内部 flush 会一并刷出 tungstenite 自动排队的 Pong，
-                    // 不必在 2s 抢锁失败时误杀健康大帧传输；仅在写锁空闲时主动限时刷出。
+                    // 不必在 2s 抢锁失败时误杀健康大帧传输；仅在写锁空闲时主动限时刷出，并响应主动关闭信号。
                     if let Ok(mut writer) = self.writer.try_lock() {
-                        match timeout(WS_WRITE_TIMEOUT, writer.flush()).await {
+                        let flushed = tokio::select! {
+                            biased;
+                            _ = closed_rx.changed() => return Err(TransportError::Closed),
+                            res = timeout(WS_WRITE_TIMEOUT, writer.flush()) => res,
+                        };
+                        match flushed {
                             Ok(Ok(())) => {}
                             Ok(Err(err)) => {
                                 self.mark_closed();

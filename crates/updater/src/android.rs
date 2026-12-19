@@ -59,6 +59,7 @@ pub async fn check_android_update(
     let proxy = system_proxy_url();
     let attempts = build_check_attempts(cfg, proxy.is_some());
     let mut last_error: Option<String> = None;
+    let mut saw_up_to_date = false;
 
     for (prefix, use_proxy) in attempts {
         let client = match build_client(
@@ -118,6 +119,15 @@ pub async fn check_android_update(
             return Err("更新清单缺少有效的 SHA-256 校验值".into());
         }
         if !is_newer_version(current_version, &manifest.version)? {
+            if should_probe_next_after_non_newer(prefix.as_deref()) {
+                tracing::debug!(
+                    prefix = ?prefix,
+                    version = %manifest.version,
+                    "第三方镜像返回非更新版本，继续探测后续源防止陈旧缓存冻结更新"
+                );
+                saw_up_to_date = true;
+                continue;
+            }
             return Ok(None);
         }
         let notes = manifest
@@ -134,7 +144,16 @@ pub async fn check_android_update(
         }));
     }
 
+    if saw_up_to_date {
+        return Ok(None);
+    }
     Err(last_error.unwrap_or_else(|| "无法连接到更新服务".into()))
+}
+
+/// 第三方镜像可能缓存旧版有效签名清单：返回 `<= current` 时必须继续探测直连或后续源，
+/// 仅当官方直连源（`prefix.is_none()`）也确认无更新或全部源结束后才判定已最新。
+fn should_probe_next_after_non_newer(prefix: Option<&str>) -> bool {
+    prefix.is_some()
 }
 
 /// 下载并流式校验 APK SHA-256，返回已落盘可安装的本地 APK 路径。

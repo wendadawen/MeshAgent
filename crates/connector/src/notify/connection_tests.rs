@@ -44,8 +44,8 @@ fn connecting_transition_rearms_catchup_and_handles_hub_reset_without_breaking_h
         1
     );
 
-    // 心跳刷新重复推 Connected 不得重新开启补齐窗口。
-    apply_connection_state(&mut connected_hubs, &engine, "h1", &connected(20));
+    // 稳态心跳刷新携带当前已追平的 latest_seq，不得误开启补齐窗口。
+    apply_connection_state(&mut connected_hubs, &engine, "h1", &connected(11));
     assert_eq!(
         send(
             &engine,
@@ -53,6 +53,44 @@ fn connecting_transition_rearms_catchup_and_handles_hub_reset_without_breaking_h
             12,
             Some("s1"),
             finish("t2", true, false, None)
+        )
+        .len(),
+        1
+    );
+
+    // 无感切链（不经 Connecting/Reconnecting）若休眠唤醒跳号，必须建立补齐抑制窗口避免历史风暴。
+    apply_connection_state(&mut connected_hubs, &engine, "h1", &connected(30));
+    assert!(
+        send(
+            &engine,
+            "h1",
+            15,
+            Some("s1"),
+            finish("t-cutover-old", true, false, None)
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        send(
+            &engine,
+            "h1",
+            31,
+            Some("s1"),
+            finish("t-cutover-live", true, false, None)
+        )
+        .len(),
+        1
+    );
+
+    // 无感切链若遇 Hub 清库重建导致序号回退，必须立即复位游标，不能永久静音。
+    apply_connection_state(&mut connected_hubs, &engine, "h1", &connected(3));
+    assert_eq!(
+        send(
+            &engine,
+            "h1",
+            4,
+            Some("s1"),
+            finish("t-cutover-reset", true, false, None)
         )
         .len(),
         1
@@ -195,9 +233,10 @@ async fn lagged_consumer_reconciles_db_reset_and_disconnected_hubs() {
         "Lagged 对账后清库重连的后续事件不得被旧游标永久静音"
     );
 
-    // 2. 端到端验证 run_notify_consumer 触发真实广播 Lagged 后自动对账清库重连。
+    // 2. 端到端验证 run_notify_consumer 触发真实广播 Lagged 后先重建订阅再对账，旧尾部过期 StateChanged 不会覆写。
     let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
     pool.set_test_slot_state("h-reset", connected(100));
+    pool.set_test_slot_state("h-sync", connected(10));
     let live_engine = Arc::new(NotifyEngine::new());
     let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
     let task = tokio::spawn(run_notify_consumer(
@@ -209,8 +248,15 @@ async fn lagged_consumer_reconciles_db_reset_and_disconnected_hubs() {
         },
     ));
     tokio::task::yield_now().await;
-    // 先让 consumer 真实记录 h-reset 已在线且 last_seen_seq 推进到 101。
+    // 先让 consumer 真实记录 h-reset 已在线且 last_seen_seq 推进到 101，同时在 h-sync 挂一条补齐审批作确定性同步栅栏。
     pool.send_test_state("h-reset", connected(100));
+    pool.send_test_state("h-sync", connected(10));
+    pool.send_test_envelope(
+        "h-sync",
+        5,
+        Some("s-sync"),
+        super::tests::approval("a-sync", "s-sync", "Read", None),
+    );
     pool.send_test_envelope("h-reset", 101, Some("s1"), finish("old", true, false, None));
     let before = tokio::time::timeout(std::time::Duration::from_secs(2), seen_rx.recv())
         .await
@@ -218,9 +264,18 @@ async fn lagged_consumer_reconciles_db_reset_and_disconnected_hubs() {
         .expect("通知通道");
     assert_eq!(before.body, "已完成");
 
-    // 模拟清库重连（latest_seq 回退至 2）被 Lagged 跳过，随后到来 seq=3 的新完工事件。
+    // 模拟清库重连（latest_seq 回退至 2）被 Lagged 跳过，且旧广播尾部夹带一条过期 Connected(100) 状态帧。
     pool.set_test_slot_state("h-reset", connected(2));
     pool.broadcast_test_lag("h-reset");
+    pool.send_test_state("h-reset", connected(100));
+    // 等待 Lagged 触发重订 + 对账 + 补齐汇总投递，证明订阅边界与对账已完成。
+    let lag_summary = tokio::time::timeout(std::time::Duration::from_secs(2), seen_rx.recv())
+        .await
+        .expect("等待 Lagged 汇总通知超时")
+        .expect("通知通道");
+    assert!(lag_summary.body.contains("待处理的审批或提问"));
+
+    // 随后到来的 seq=3 新完工事件必须正常通知（未被旧尾部 Connected(100) 覆写）。
     pool.send_test_envelope(
         "h-reset",
         3,
@@ -233,6 +288,7 @@ async fn lagged_consumer_reconciles_db_reset_and_disconnected_hubs() {
         .expect("通知通道");
     assert_eq!(got.body, "已完成");
     pool.remove_test_slot("h-reset");
+    pool.remove_test_slot("h-sync");
     drop(pool);
     tokio::time::timeout(std::time::Duration::from_secs(2), task)
         .await
