@@ -47,16 +47,25 @@ pub(super) fn compact_inline(text: &str, max_chars: usize) -> String {
     out
 }
 
+#[derive(Default)]
+pub(super) struct TeamTokens {
+    book: TokenBook<()>,
+    issued_parents: HashSet<String>,
+}
+
 /// 对话内协作协调器。
 pub struct TeamCoordinator {
     sessions: Arc<SessionManager>,
     data_dir: PathBuf,
     rpc_addr: SocketAddr,
     /// 每个顶层父会话独立绑定的环回鉴权令牌（杜绝跨父会话越权与子会话冒充）。
-    tokens: StdMutex<TokenBook<()>>,
+    tokens: StdMutex<TeamTokens>,
     delegation_enabled: Arc<AtomicBool>,
     /// 串行化全局派工授权刷新，并记录会话侧最近已同步的 MCP 入口模式（`true` = `mesh_team`）。
     delegation_refresh: Mutex<bool>,
+    /// `recover_after_lag` 单飞合并标记：防止广播滞后风暴并发重扫，同时确保滞后尾波补跑一次。
+    lag_recovery_running: AtomicBool,
+    lag_recovery_pending: AtomicBool,
     escalation_timeout: Duration,
     /// 仅记录已成功唤醒或正在尝试唤醒父会话的提问键，防止父轮次结束后重复唤醒同一待决提问。
     notified_questions: Mutex<HashSet<QuestionKey>>,
@@ -140,9 +149,11 @@ impl TeamCoordinator {
             sessions,
             data_dir,
             rpc_addr,
-            tokens: StdMutex::new(TokenBook::default()),
+            tokens: StdMutex::new(TeamTokens::default()),
             delegation_enabled: Arc::new(AtomicBool::new(initial_enabled)),
             delegation_refresh: Mutex::new(initial_enabled),
+            lag_recovery_running: AtomicBool::new(false),
+            lag_recovery_pending: AtomicBool::new(false),
             escalation_timeout,
             notified_questions: Mutex::new(HashSet::new()),
             inflight_spawns: StdMutex::new(HashMap::new()),
@@ -262,10 +273,11 @@ impl TeamCoordinator {
 
     /// 在持有令牌簿锁期间原子更新授权标志；关闭全局授权时吊销全部已签发协作令牌。
     fn apply_delegation_flag(&self, enabled: bool) {
-        let mut book = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         self.delegation_enabled.store(enabled, Ordering::SeqCst);
         if !enabled {
-            book.revoke_all();
+            tokens.book.revoke_all();
+            tokens.issued_parents.clear();
         }
     }
 
@@ -299,12 +311,14 @@ impl TeamCoordinator {
 
     /// 为指定顶层父会话签发或复用独立令牌，并原子落盘至 `<data_dir>/runtime/`（`0o600`）。
     fn ensure_session_token_file(&self, parent_id: &str) -> Option<PathBuf> {
-        let mut book = self.tokens.lock().ok()?;
+        let mut tokens = self.tokens.lock().ok()?;
         if !self.delegation_enabled.load(Ordering::SeqCst) {
             return None;
         }
         let runtime_dir = ensure_runtime_subdir(&self.data_dir, None).ok()?;
-        book.ensure(parent_id, &runtime_dir, "team-", ())
+        let path = tokens.book.ensure(parent_id, &runtime_dir, "team-", ())?;
+        tokens.issued_parents.insert(parent_id.to_owned());
+        Some(path)
     }
 
     /// 按常量时间比对令牌反查其唯一绑定的 `parent_id`，防止任意伪造 `session_id` 或越权调用。
@@ -312,25 +326,38 @@ impl TeamCoordinator {
         if candidate.is_empty() || !self.delegation_enabled.load(Ordering::SeqCst) {
             return None;
         }
-        let book = self.tokens.lock().ok()?;
-        book.resolve(candidate)
+        let tokens = self.tokens.lock().ok()?;
+        tokens
+            .book
+            .resolve(candidate)
             .map(|(parent_id, _)| parent_id.to_owned())
+    }
+
+    /// 返回当前已签发令牌的父会话 ID 快照（供事件滞后恢复差集清理残留凭据文件）。
+    pub(super) fn issued_token_parents(&self) -> Vec<String> {
+        self.tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .issued_parents
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// 父会话归档时立即吊销其独立令牌、清理去重缓存并删除磁盘凭据文件。
     pub(super) fn revoke_session_token(&self, parent_id: &str) {
         self.dedup.remove_session(parent_id);
-        if let Ok(mut book) = self.tokens.lock() {
-            book.revoke(parent_id);
+        if let Ok(mut tokens) = self.tokens.lock() {
+            tokens.book.revoke(parent_id);
+            tokens.issued_parents.remove(parent_id);
         }
     }
 
     /// 停机或析构时回收全部由本实例签发的私有令牌文件。
     pub fn cleanup_all_tokens(&self) {
-        self.tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .revoke_all();
+        let mut tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        tokens.book.revoke_all();
+        tokens.issued_parents.clear();
     }
 
     /// 为并发 `mesh_team_spawn_child` 预留运行槽位（按运行中子会话与在途 spawn 去重并集计数，防止并发击穿并发上限）。

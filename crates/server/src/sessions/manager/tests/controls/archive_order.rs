@@ -169,8 +169,12 @@ async fn cascade_child_failure_continues_cleanup_returns_error_and_recovers_on_r
     dispatch_collab_round(m, &mut rx, (&parent.id, &child_ok), "block", false).await?;
 
     // 1) 归档时让 child_fail 触发真实 SQLite 编码落盘失败：
-    //    不得伪报成功，但仍继续停机并归档 child_ok，且不碰已独立会话；故障未消前重试仍如实报错。
+    //    不得伪报成功，但仍继续停机并归档 child_ok，且不碰已独立会话；故障未消前重试仍如实报错，
+    //    且 child_fail 的内存队列/待决审批/当前回合在 DB 提交失败时不被提前丢弃。
     let fail_live = m.live_for(&child_fail).await?;
+    m.send_message(&child_fail, "待保留排队消息", Vec::new(), false)
+        .await?;
+    assert_eq!(fail_live.inner.lock().await.queue.len(), 1);
     fail_live.inner.lock().await.session.context_used = Some(u64::MAX);
 
     assert!(matches!(
@@ -184,6 +188,12 @@ async fn cascade_child_failure_continues_cleanup_returns_error_and_recovers_on_r
     assert!(m.driver_of(&child_ok).await.is_none());
     assert!(m.driver_of(&child_fail).await.is_none());
     assert!(!m.get_session(&child_fail).await?.archived);
+    {
+        let st = fail_live.inner.lock().await;
+        assert_eq!(st.queue.len(), 1, "DB 失败不得提前清空用户队列");
+        assert!(st.current_turn.is_some(), "DB 失败不得提前清空当前回合");
+        assert!(!st.pending.is_empty(), "DB 失败不得提前清空待决审批");
+    }
     assert!(
         h.store
             .get_session(&child_fail)
@@ -197,12 +207,34 @@ async fn cascade_child_failure_continues_cleanup_returns_error_and_recovers_on_r
         Err(SessionError::Storage(_))
     ));
 
-    // 清除故障后重试归档：补齐失败子项并成功收敛。
+    // 清除故障后重试归档：补齐失败子项并单事务落盘 SessionUpdated + TurnFinished + QueueUpdated。
     fail_live.inner.lock().await.session.context_used = None;
     drop(fail_live);
+    let seq_before_retry = h.store.latest_seq().await?;
     let archived = m.archive_session(&parent.id, true).await?;
     assert!(archived.archived);
     assert!(m.get_session(&child_fail).await?.archived);
+    let retry_events = h
+        .store
+        .list_session_events_range(&child_fail, Some(seq_before_retry + 1), None, 20)
+        .await?;
+    assert!(
+        retry_events
+            .iter()
+            .any(|e| matches!(&e.event, Event::SessionUpdated { session } if session.archived))
+    );
+    assert!(retry_events.iter().any(|e| matches!(
+        &e.event,
+        Event::TurnFinished {
+            interrupted: true,
+            ..
+        }
+    )));
+    assert!(
+        retry_events
+            .iter()
+            .any(|e| matches!(&e.event, Event::QueueUpdated { queue } if queue.is_empty()))
+    );
     assert!(
         h.store
             .get_session(&child_fail)

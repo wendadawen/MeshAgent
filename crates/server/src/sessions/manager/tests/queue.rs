@@ -143,29 +143,30 @@ async fn interrupt_keeps_user_queue_held_while_system_reminders_survive() -> Tes
     assert!(m.send_system_message(&sid, "timer-queued".into()).await?);
 
     m.interrupt_session(&sid).await?;
-    assert_eq!(collect_turns(&mut rx, true, 1).await?, [TurnKind::System]);
+    assert!(collect_turns(&mut rx, true, 0).await?.is_empty());
     assert_eq!(h.interrupts.load(Ordering::SeqCst), 1);
-    assert_eq!(*h.log.lock().await, ["block", "timer-queued"]);
+    // 手动 Stop 同时搁置用户队列与系统唤醒队列，绝不在收尾时立刻拉起新 CLI 轮次。
+    assert_eq!(*h.log.lock().await, ["block"]);
     assert_state(m, &sid, Some(SessionStatus::Idle), &["user-held"]).await?;
 
-    // 打断空闲后又到达新的独立定时器/命令提醒：仍应执行，且不能顺带拉起被搁置的用户排队。
+    // 打断空闲后又到达新的独立定时器/命令提醒：直接执行本条，但不顺带解闸旧的搁置队列。
     assert!(
         !m.send_system_message(&sid, "timer-after-stop".into())
             .await?
     );
     assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::System]);
-    assert_eq!(
-        *h.log.lock().await,
-        ["block", "timer-queued", "timer-after-stop"]
-    );
+    assert_eq!(*h.log.lock().await, ["block", "timer-after-stop"]);
     assert_state(m, &sid, Some(SessionStatus::Idle), &["user-held"]).await?;
 
-    // 用户手动立即发送被搁置的排队消息后，应以普通对话轮次正常执行并清空队列。
+    // 用户手动立即发送被搁置的排队消息后解闸：先以普通对话轮次执行，再顺序补跑此前搁置的系统提醒。
     m.promote_queued_message(&sid, &held_id).await?;
-    assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::Chat]);
+    assert_eq!(
+        collect_turns(&mut rx, false, 2).await?,
+        [TurnKind::Chat, TurnKind::System]
+    );
     assert_eq!(
         *h.log.lock().await,
-        ["block", "timer-queued", "timer-after-stop", "user-held"]
+        ["block", "timer-after-stop", "user-held", "timer-queued"]
     );
     assert_state(m, &sid, Some(SessionStatus::Idle), &[]).await?;
     let _ = tokio::fs::remove_dir_all(&h.dir).await;
@@ -273,7 +274,7 @@ async fn held_queue_survives_driver_reaping_and_resumes_only_on_user_input() -> 
 }
 
 #[tokio::test]
-async fn stopping_cold_turn_with_installed_driver_settles_locally_and_runs_system_queue()
+async fn stopping_cold_turn_with_installed_driver_settles_locally_and_holds_system_queue()
 -> TestResult {
     let h = harness().await?;
     let (m, (sid, mut rx)) = (&h.manager, open_session(&h).await?);
@@ -299,11 +300,24 @@ async fn stopping_cold_turn_with_installed_driver_settles_locally_and_runs_syste
     stopped?;
     interrupted?;
     assert_eq!(h.interrupts.load(Ordering::SeqCst), 0);
-    assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::System]);
-    assert_eq!(*h.log.lock().await, ["系统提醒"]);
+    // 手动 Stop 后不得立刻续跑 system_queue，两条排队消息都应保持搁置直到用户后续主动发消息。
+    assert!(h.log.lock().await.is_empty());
     assert_state(m, &sid, Some(SessionStatus::Idle), &["待处理"]).await?;
-    assert_eq!(live.inner.lock().await.gate, QueueGate::Held);
+    {
+        let state = live.inner.lock().await;
+        assert_eq!(state.gate, QueueGate::Held);
+        assert_eq!(state.system_queue.len(), 1);
+    }
+    // 撤回用户排队消息时仍有搁置的系统唤醒，闸门保持 Held。
     assert_eq!(m.cancel_queued_message(&sid, &held).await?.text, "待处理");
+    assert_eq!(live.inner.lock().await.gate, QueueGate::Held);
+    // 用户后续发新消息才解闸，待新消息完成后顺序续跑被搁置的系统提醒。
+    m.send_message(&sid, "主动恢复", Vec::new(), false).await?;
+    assert_eq!(
+        collect_turns(&mut rx, false, 2).await?,
+        [TurnKind::Chat, TurnKind::System]
+    );
+    assert_eq!(*h.log.lock().await, ["主动恢复", "系统提醒"]);
     let state = live.inner.lock().await;
     assert!(state.gate == QueueGate::Open && !state.cold_launching() && state.turn_id().is_none());
     drop(state);

@@ -97,6 +97,7 @@ impl SqliteStore {
         start_seq: Option<u64>,
         end_seq: Option<u64>,
         event_types: Option<&[&str]>,
+        order: ReadOrder,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
         if limit == 0
@@ -109,14 +110,7 @@ impl SqliteStore {
         }
         let start = as_i64(start_seq.unwrap_or(0), "start_seq")?;
         let end = codec::opt_i64(end_seq, "end_seq")?.unwrap_or(i64::MAX);
-        self.event_page(
-            Some(session_id),
-            start,
-            end,
-            ReadOrder::Asc,
-            event_types,
-            limit,
-        )
-        .await
+        self.event_page(Some(session_id), start, end, order, event_types, limit)
+            .await
     }
 }

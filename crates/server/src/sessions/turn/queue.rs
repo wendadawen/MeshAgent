@@ -136,7 +136,7 @@ async fn park_failed_launch(engine: &Engine, live: &LiveSession, next: Next) {
     let parked = live
         .edit_queue(engine, |state| {
             state.restore(next);
-            if !state.queue.is_empty() {
+            if !state.queue.is_empty() || !state.system_queue.is_empty() {
                 state.gate = QueueGate::Held;
             }
             Ok(())

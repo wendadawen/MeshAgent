@@ -243,3 +243,67 @@ async fn stale_running_and_unread_snapshots_cannot_overwrite_or_broadcast_after_
     let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_turn_reserve_does_not_clobber_concurrent_mark_session_read()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = harness().await?;
+    let m = Arc::new(h.manager);
+    let session = m.create_session(mock_params(None, None, None)).await?;
+    let live = m.live_for(&session.id).await?;
+    // 预置未读状态并落盘，模拟一轮结束后等待用户阅读。
+    {
+        let mut state = live.inner.lock().await;
+        state.session.unread = true;
+        let (rev, snap) = state.snapshot();
+        drop(state);
+        live.persist_snapshot(&m.engine, rev, &snap, None).await?;
+    }
+    assert!(m.get_session(&session.id).await?.unread);
+
+    // 精确复现并发交错：reserve_turn 拿到 persist_gate 并克隆含故障字段的快照后卡在 publish_lock，
+    // 期间 mark_session_read 修改内存 unread=false 并排队等 persist_gate。
+    live.inner.lock().await.session.context_used = Some(u64::MAX);
+    let pub_guard = m.engine.publish_lock.lock().await;
+    let send_task = tokio::spawn({
+        let (m, sid) = (Arc::clone(&m), session.id.clone());
+        async move {
+            m.send_message(&sid, "必然写库失败", Vec::new(), false)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while live.persist_gate.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    // 清除内存故障字段使并发 mark_session_read 构造出合法快照，并在 persist_gate 上排队。
+    live.inner.lock().await.session.context_used = None;
+    let read_task = tokio::spawn({
+        let (m, sid) = (Arc::clone(&m), session.id.clone());
+        async move { m.mark_session_read(&sid).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while live.inner.lock().await.session.unread {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+
+    // 放行 publish_lock：reserve_turn 写库失败返回 Err，mark_session_read 随即落盘 unread=false。
+    drop(pub_guard);
+    assert!(send_task.await?.is_err());
+    let read_res = read_task.await??;
+    assert!(!read_res.unread);
+
+    let mem = m.get_session(&session.id).await?;
+    let db = h.store.get_session(&session.id).await?.ok_or("会话缺失")?;
+    assert!(!mem.unread && !db.unread);
+    assert_eq!(mem.status, SessionStatus::Idle);
+    assert_eq!(db.status, SessionStatus::Idle);
+
+    m.shutdown_all().await;
+    let _ = tokio::fs::remove_dir_all(&h.dir).await;
+    Ok(())
+}

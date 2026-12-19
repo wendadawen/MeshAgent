@@ -4,7 +4,8 @@ use futures_util::TryStreamExt;
 use mesh_protocol::{ErrorCode, ErrorPayload, Event, EventEnvelope, Session};
 use sqlx::SqlitePool;
 
-use super::codec::{EventRow, codec_err, query_err, write_event, write_session};
+use super::attachments::{PreparedEvent, cleanup_unreferenced_blobs, encode_for_storage};
+use super::codec::{EventRow, codec_err, insert_prepared_event, query_err, write_session};
 use super::collab::close_running_turns;
 use crate::storage::traits::{AgentProfile, StoreError};
 
@@ -55,7 +56,8 @@ enum SessionTxExtra {
     ClearAutoContinuePaused,
 }
 
-/// 统一 `BEGIN IMMEDIATE -> write_session -> 可选附加列更新 -> 批量 write_event -> commit` 事务骨架。
+/// 统一「事务前预编码附件 -> BEGIN IMMEDIATE -> 纯 SQL 写入会话/扩展列/事件 -> commit」骨架；
+/// 若预编码中断或事务回滚，立即回收本次新建且未被数据库引用的附件文件。
 async fn write_session_and_events(
     pool: &SqlitePool,
     attachments_dir: Option<&std::path::Path>,
@@ -63,38 +65,61 @@ async fn write_session_and_events(
     events: Vec<Event>,
     extra: SessionTxExtra,
 ) -> Result<Vec<EventEnvelope>, StoreError> {
-    let mut tx = pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(query_err)?;
-    write_session(&mut *tx, session).await?;
-    match extra {
-        SessionTxExtra::None => {}
-        SessionTxExtra::AgentProfiles(profiles_json) => {
-            sqlx::query("UPDATE sessions SET agent_profiles_json = ? WHERE id = ?")
-                .bind(profiles_json)
+    let mut prepared_events: Vec<PreparedEvent> = Vec::with_capacity(events.len());
+    let mut created_blobs = Vec::new();
+    for event in events {
+        match encode_for_storage(attachments_dir, event).await {
+            Ok(prepared) => {
+                created_blobs.extend(prepared.created_blobs.iter().cloned());
+                prepared_events.push(prepared);
+            }
+            Err(err) => {
+                cleanup_unreferenced_blobs(pool, &created_blobs).await;
+                return Err(err);
+            }
+        }
+    }
+
+    let tx_res: Result<Vec<EventEnvelope>, StoreError> = async {
+        let mut tx = pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(query_err)?;
+        write_session(&mut *tx, session).await?;
+        match extra {
+            SessionTxExtra::None => {}
+            SessionTxExtra::AgentProfiles(profiles_json) => {
+                sqlx::query("UPDATE sessions SET agent_profiles_json = ? WHERE id = ?")
+                    .bind(profiles_json)
+                    .bind(&session.id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(query_err)?;
+            }
+            SessionTxExtra::ClearAutoContinuePaused => {
+                sqlx::query(
+                    "UPDATE sessions SET auto_continue_paused = 0 \
+                     WHERE id = ? AND auto_continue_paused != 0",
+                )
                 .bind(&session.id)
                 .execute(&mut *tx)
                 .await
                 .map_err(query_err)?;
+            }
         }
-        SessionTxExtra::ClearAutoContinuePaused => {
-            sqlx::query(
-                "UPDATE sessions SET auto_continue_paused = 0 \
-                 WHERE id = ? AND auto_continue_paused != 0",
-            )
-            .bind(&session.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(query_err)?;
+        let mut envelopes = Vec::with_capacity(prepared_events.len());
+        for prepared in prepared_events {
+            envelopes.push(insert_prepared_event(&mut *tx, Some(&session.id), prepared).await?);
         }
+        tx.commit().await.map_err(query_err)?;
+        Ok(envelopes)
     }
-    let mut envelopes = Vec::with_capacity(events.len());
-    for event in events {
-        envelopes.push(write_event(&mut *tx, attachments_dir, Some(&session.id), event).await?);
+    .await;
+
+    if tx_res.is_err() {
+        cleanup_unreferenced_blobs(pool, &created_blobs).await;
     }
-    tx.commit().await.map_err(query_err)?;
-    Ok(envelopes)
+    tx_res
 }
 
 /// 在单个 `BEGIN IMMEDIATE` 事务内原子写入会话快照、各 Agent 线程档案与切换事件。
@@ -165,7 +190,6 @@ pub(super) async fn save_session_events_and_resume(
 /// 任一步失败整体回滚，保证“状态已复位但缺收尾事件”的中间态不会落盘；重复调用无忙碌会话时为空操作。
 pub(super) async fn reset_busy_sessions(
     pool: &SqlitePool,
-    attachments_dir: Option<&std::path::Path>,
     now: i64,
 ) -> Result<Vec<String>, StoreError> {
     let mut tx = pool
@@ -180,7 +204,7 @@ pub(super) async fn reset_busy_sessions(
     .fetch_all(&mut *tx)
     .await
     .map_err(query_err)?;
-    // 先写事件再闭合协作轮次，使被中断轮次的 end_seq 覆盖到该收尾事件。
+    // 先写事件再闭合协作轮次，使被中断轮次的 end_seq 覆盖到该收尾事件；TurnFinished 无附件，纯内存编码。
     for id in &ids {
         let event = Event::TurnFinished {
             turn_id: format!("recovered-{now}"),
@@ -196,7 +220,8 @@ pub(super) async fn reset_busy_sessions(
             provider: None,
             usage: None,
         };
-        write_event(&mut *tx, attachments_dir, Some(id), event).await?;
+        let prepared = encode_for_storage(None, event).await?;
+        insert_prepared_event(&mut *tx, Some(id), prepared).await?;
     }
     close_running_turns(&mut tx, None, now).await?;
     tx.commit().await.map_err(query_err)?;

@@ -299,7 +299,9 @@ fn complete_cold_turn(
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     // 显式装箱切断「启动 → 冷启动 → 收尾续跑 → 启动」的异步类型环，使 `Send` 可判定。
     Box::pin(async move {
-        let ensure_res = live.ensure_driver(&engine).await;
+        let ensure_res = live
+            .ensure_driver_for_turn(&engine, Some(&turn.turn_id))
+            .await;
         let _action = live.action.lock().await;
         let driver = {
             let mut state = live.inner.lock().await;

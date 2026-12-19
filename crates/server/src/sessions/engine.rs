@@ -134,20 +134,57 @@ pub(super) async fn persist_and_publish(
 }
 
 impl LiveSession {
-    /// 归档/恢复先落盘再换入内存，失败时保留原归档位以便重试。
+    /// 单事务提交归档/恢复（含 `SessionUpdated` 与可选的 `TurnFinished`/`QueueUpdated`），
+    /// 仅在数据库落盘成功后精准更新内存字段与清理队列/待决审批，绝不覆写并发状态或提前丢态。
     pub(super) async fn commit_archive(
         &self,
         engine: &Engine,
         next: &Session,
-    ) -> Result<(), SessionError> {
+        mut extra_events: Vec<Event>,
+        archiving: bool,
+    ) -> Result<Session, SessionError> {
         let mut last = self.persist_gate.lock().await;
-        persist(engine, next).await?;
-        {
+        let mut enriched = next.clone();
+        engine.enrich_session(&mut enriched).await;
+        let mut events = Vec::with_capacity(1 + extra_events.len());
+        events.push(Event::SessionUpdated {
+            session: Box::new(enriched),
+        });
+        events.append(&mut extra_events);
+        let _guard = engine.publish_lock.lock().await;
+        let saved = engine
+            .store
+            .save_session_events(next, events)
+            .await
+            .map_err(map_store)?;
+        let committed = {
             let mut state = self.inner.lock().await;
-            state.session = next.clone();
+            if archiving {
+                let _ = state.finish_turn_state(false, true);
+                state.queue.clear();
+                state.system_queue.clear();
+                state.pending.clear();
+                state.pending_questions.clear();
+                state.gate = crate::sessions::queue_state::QueueGate::Open;
+                state.session.archived = true;
+                state.session.pinned_at = None;
+                state.session.status = mesh_protocol::SessionStatus::Idle;
+                state.session.process_alive = false;
+                state.session.unread = false;
+                state.session.updated_at = next.updated_at;
+            } else {
+                state.session.archived = false;
+                state.session.status = mesh_protocol::SessionStatus::Idle;
+                state.session.unread = false;
+                state.session.updated_at = next.updated_at;
+            }
             *last = state.advance_rev();
+            state.session.clone()
+        };
+        for envelope in saved {
+            let _ = engine.events.send(envelope);
         }
-        publish_session(engine, next).await
+        Ok(committed)
     }
 
     /// 会话内有序提交。历史快照可以丢弃，独立的审批、上下文等业务事件仍须发布。

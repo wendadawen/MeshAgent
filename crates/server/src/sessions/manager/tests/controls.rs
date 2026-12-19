@@ -164,6 +164,19 @@ async fn interrupt_pauses_parent_only_and_user_resume_clears_pause() -> TestResu
 
     m.interrupt_session(&parent.id).await?;
     wait_done(&mut rx, &parent.id, true).await?;
+    // 手动 Stop 后不得立刻自动拉起 system_queue，保持暂停与搁置直至用户显式继续。
+    assert_eq!(m.get_session(&parent.id).await?.status, SessionStatus::Idle);
+    assert!(h.store.is_auto_continue_paused(&parent.id).await?);
+    for sid in [&child, &other.id] {
+        assert_eq!(
+            m.get_session(sid).await?.status,
+            SessionStatus::WaitingApproval
+        );
+    }
+
+    // 用户显式提升排队消息后解除暂停与闸门，先跑用户消息再顺序补跑搁置的 timer-wake。
+    m.promote_queued_message(&parent.id, &held_id).await?;
+    wait_done(&mut rx, &parent.id, false).await?;
     wait_ev(&mut rx, &parent.id, |e| {
         matches!(
             e,
@@ -174,17 +187,6 @@ async fn interrupt_pauses_parent_only_and_user_resume_clears_pause() -> TestResu
         )
     })
     .await?;
-    wait_done(&mut rx, &parent.id, false).await?;
-
-    assert!(h.store.is_auto_continue_paused(&parent.id).await?);
-    for sid in [&child, &other.id] {
-        assert_eq!(
-            m.get_session(sid).await?.status,
-            SessionStatus::WaitingApproval
-        );
-    }
-
-    m.promote_queued_message(&parent.id, &held_id).await?;
     wait_done(&mut rx, &parent.id, false).await?;
     assert!(!h.store.is_auto_continue_paused(&parent.id).await?);
 

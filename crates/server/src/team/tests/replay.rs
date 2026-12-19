@@ -57,9 +57,11 @@ async fn make_manual_harness() -> Result<ManualHarness, String> {
         sessions: Arc::clone(&sessions),
         data_dir,
         rpc_addr: "127.0.0.1:0".parse().map_err(err)?,
-        tokens: std::sync::Mutex::new(crate::workspace::loopback_mcp::TokenBook::default()),
+        tokens: std::sync::Mutex::new(crate::team::TeamTokens::default()),
         delegation_enabled: Arc::new(AtomicBool::new(true)),
         delegation_refresh: Mutex::new(true),
+        lag_recovery_running: AtomicBool::new(false),
+        lag_recovery_pending: AtomicBool::new(false),
         escalation_timeout: Duration::from_secs(30),
         notified_questions: Mutex::new(HashSet::new()),
         inflight_spawns: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -225,6 +227,100 @@ async fn duplicate_and_late_completions_only_publish_and_wake_once()
         .list_session_events_range(&child, None, None, 200)
         .await?;
     assert!(!child_events.iter().any(|e| matches!(&e.event, Event::TurnFinished {turn_id,ok:true,..} if turn_id == &third.to_string() || turn_id == "turn")));
+    coord.shutdown();
+    sessions.shutdown_all().await;
+    std::fs::remove_dir_all(base)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recover_after_lag_revokes_archived_parent_tokens_and_coalesces_concurrent_calls()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::team::events::recover_after_lag;
+
+    let (_store, sessions, coord, _release, work, base) = make_manual_harness().await?;
+    let active_parent = create_parent(&sessions, &work, "活跃父", PermissionMode::Auto).await?;
+    let archived_parent = create_parent(&sessions, &work, "归档父", PermissionMode::Auto).await?;
+
+    // 仅为两父会话签发磁盘令牌文件（不启动事件循环，模拟滞后期间漏收归档事件）。
+    let active_mcps = coord.mcp_for_session(&active_parent);
+    let archived_mcps = coord.mcp_for_session(&archived_parent);
+    let token_path = |mcps: &[mesh_protocol::ExternalMcpServer]| -> Option<PathBuf> {
+        mcps.first().and_then(|s| {
+            s.args
+                .windows(2)
+                .find(|w| w[0] == "--token-file")
+                .map(|w| PathBuf::from(&w[1]))
+        })
+    };
+    let active_file = token_path(&active_mcps).ok_or("活跃父未签发令牌文件")?;
+    let archived_file = token_path(&archived_mcps).ok_or("归档父未签发令牌文件")?;
+    assert!(active_file.is_file() && archived_file.is_file());
+
+    // 归档其中一个父会话（无事件循环消费 SessionUpdated，模拟事件滞后丢失）。
+    assert!(
+        sessions
+            .archive_session(&archived_parent.id, true)
+            .await?
+            .archived
+    );
+    assert!(archived_file.is_file(), "滞后前残留令牌文件仍在磁盘");
+
+    // 并发触发多次 recover_after_lag：单飞合并执行，且差集吊销已归档父会话令牌、保留活跃父令牌。
+    tokio::join!(
+        recover_after_lag(&coord),
+        recover_after_lag(&coord),
+        recover_after_lag(&coord)
+    );
+    assert!(
+        !archived_file.exists(),
+        "滞后恢复应删除已归档父会话的磁盘令牌"
+    );
+    assert!(active_file.is_file(), "活跃父会话令牌必须保留");
+    assert_eq!(coord.issued_token_parents(), vec![active_parent.id.clone()]);
+
+    coord.shutdown();
+    sessions.shutdown_all().await;
+    std::fs::remove_dir_all(base)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn spawn_dispatch_failure_archives_child_and_broadcasts_archived_event()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_store, sessions, coord, _release, work, base) = make_manual_harness().await?;
+    let parent = create_parent(&sessions, &work, "父会话", PermissionMode::Auto).await?;
+    let mut rx = sessions.subscribe();
+    // 置位停机屏障令首轮 dispatch_collab_turn 失败，触发 tools.rs 的 archive_owned_child 回收。
+    sessions.shutdown_all().await;
+    let res = coord
+        .call_tool(
+            &parent.id,
+            "mesh_team_spawn_child",
+            &serde_json::json!({
+                "provider": "mock",
+                "model": "mock-fast",
+                "task": "必然派发失败",
+            }),
+        )
+        .await;
+    assert!(res.is_err());
+
+    // 上层/订阅方应收到该孤儿子会话 archived=true 的 SessionUpdated 广播。
+    let archived_child = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let env = rx.recv().await.map_err(err)?;
+            if let Event::SessionUpdated { session } = env.event
+                && session.parent_id.as_deref() == Some(parent.id.as_str())
+                && session.archived
+            {
+                return Ok::<_, String>(session.id);
+            }
+        }
+    })
+    .await??;
+    assert!(sessions.get_session(&archived_child).await?.archived);
+
     coord.shutdown();
     sessions.shutdown_all().await;
     std::fs::remove_dir_all(base)?;

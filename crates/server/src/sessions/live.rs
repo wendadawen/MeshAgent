@@ -41,7 +41,7 @@ pub(super) struct LiveState {
     session_rev: u64,
     pub driver: Option<Arc<dyn DriverSession>>,
     pub queue: VecDeque<QueuedMessage>,
-    /// 系统唤醒专用队列：不混入用户排队消息胶囊、出队保持 `TurnKind::System`，且不受用户队列闸门搁置。
+    /// 系统唤醒专用队列：不混入用户排队消息胶囊、出队保持 `TurnKind::System`，并与用户队列共用暂停闸门。
     pub system_queue: VecDeque<String>,
     pub pending: Vec<ApprovalRequest>,
     pub pending_questions: Vec<QuestionRequest>,
@@ -296,10 +296,19 @@ impl LiveSession {
         self: &'a Arc<Self>,
         engine: &'a Engine,
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
+        self.ensure_driver_for_turn(engine, None)
+    }
+
+    /// 带可选冷启动轮次绑定地拉起驱动：若绑定的轮次已被停止或替换，立即取消而不重试拉起新进程。
+    pub(super) fn ensure_driver_for_turn<'a>(
+        self: &'a Arc<Self>,
+        engine: &'a Engine,
+        expected_turn_id: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
         Box::pin(async move {
             for _ in 0..=MAX_LAUNCH_RETRIES {
-                // 已归档或停机会在每轮开头照常报错，不会被重试吞掉。
-                if self.ensure_driver_once(engine).await? {
+                // 已归档、停机或绑定轮次取消会在每轮开头照常报错，不会被重试吞掉。
+                if self.ensure_driver_once(engine, expected_turn_id).await? {
                     return Ok(());
                 }
             }
@@ -310,7 +319,11 @@ impl LiveSession {
     }
 
     /// 单次拉起尝试：`Ok(true)` 表示驱动已就绪，`Ok(false)` 表示期间会话参数变更、本次拉起已作废需重试。
-    async fn ensure_driver_once(self: &Arc<Self>, engine: &Engine) -> Result<bool, SessionError> {
+    async fn ensure_driver_once(
+        self: &Arc<Self>,
+        engine: &Engine,
+        expected_turn_id: Option<&str>,
+    ) -> Result<bool, SessionError> {
         let _init = self.driver_init.lock().await;
         if engine.is_shutting_down() {
             return Err(SessionError::Provider(
@@ -323,6 +336,9 @@ impl LiveSession {
             let mut state = self.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
+            }
+            if expected_turn_id.is_some_and(|tid| state.turn_id() != Some(tid)) {
+                return Err(SessionError::Idle);
             }
             // 冷启动回合尚未投递给驱动，旧脏驱动不算在用，必须允许就地退役重建。
             let in_use = !state.cold_launching()
@@ -379,35 +395,50 @@ impl LiveSession {
             auto_compact: auto_compact.clone(),
             system_prompt,
         };
-        let (boxed, mut rx) = match provider.open(spec).await {
+        let (boxed, rx) = match provider.open(spec).await {
             Ok(pair) => pair,
             Err(err) => return Err(provider_err(err)),
         };
         let driver: Arc<dyn DriverSession> = Arc::from(boxed);
-        let mut deferred_startup = Vec::new();
         if session.external_id.is_some() {
-            // 先预热确认原生线程可恢复，并仅应用元数据启动事件；其余事件留待安装驱动后由事件泵顺序消费。
+            // 仅预热确认原生线程可恢复；所有启动期事件留在 rx 内，装好驱动后统一交事件泵在 enter_gen 内顺序处理。
             if let Err(err) = driver.warm_up().await {
                 stop_driver(driver).await;
                 return Err(provider_err(err));
             }
-            if launch_obsolete(&*self.inner.lock().await, &session, start_gen) {
-                stop_driver(driver).await;
-                return Ok(false);
-            }
-            match pump::apply_startup_events(engine, self, &mut rx).await {
-                Ok(pending) => deferred_startup = pending,
-                Err(err) => {
-                    stop_driver(driver).await;
-                    return Err(err);
-                }
-            }
         }
         let alive_now = driver.process_status().await.alive;
+        let latest_auto_compact = {
+            let (provider_kind, context_limit) = {
+                let state = self.inner.lock().await;
+                (state.session.provider, state.session.context_limit)
+            };
+            engine
+                .resolved_auto_compact_for(provider_kind, context_limit)
+                .await
+        };
         let now = now_ms();
         let (generation, session_to_emit) = {
             let mut state = self.inner.lock().await;
-            if engine.is_shutting_down() || launch_obsolete(&state, &session, start_gen) {
+            if engine.is_shutting_down() {
+                drop(state);
+                stop_driver(driver).await;
+                return Err(SessionError::Provider(
+                    "Hub 正在停机，已拒绝启动新进程".into(),
+                ));
+            }
+            if expected_turn_id.is_some_and(|tid| state.turn_id() != Some(tid)) {
+                drop(state);
+                stop_driver(driver).await;
+                return Err(SessionError::Idle);
+            }
+            if launch_obsolete(
+                &state,
+                &session,
+                start_gen,
+                &auto_compact,
+                &latest_auto_compact,
+            ) {
                 drop(state);
                 stop_driver(driver).await;
                 return Ok(false);
@@ -437,7 +468,7 @@ impl LiveSession {
         let engine = engine.clone();
         let live = Arc::clone(self);
         tokio::spawn(async move {
-            pump::run_pump(rx, deferred_startup, engine, live, generation).await;
+            pump::run_pump(rx, engine, live, generation).await;
         });
         Ok(true)
     }
@@ -513,9 +544,16 @@ impl LiveSession {
     }
 }
 
-fn launch_obsolete(state: &LiveState, expected: &Session, start_gen: u64) -> bool {
+fn launch_obsolete(
+    state: &LiveState,
+    expected: &Session,
+    start_gen: u64,
+    expected_auto_compact: &Option<String>,
+    latest_auto_compact: &Option<String>,
+) -> bool {
     let s = &state.session;
     state.driver_gen != start_gen
+        || state.mcp_dirty
         || s.archived
         || s.provider != expected.provider
         || s.model != expected.model
@@ -524,6 +562,9 @@ fn launch_obsolete(state: &LiveState, expected: &Session, start_gen: u64) -> boo
         || s.thinking != expected.thinking
         || s.context_tier != expected.context_tier
         || s.permission != expected.permission
+        || s.external_id != expected.external_id
+        || s.cwd != expected.cwd
+        || latest_auto_compact != expected_auto_compact
 }
 
 /// 所有摘除旧驱动入口的统一收尾：回收进程（`wait` 决定是否等待退出）并交还待广播的离线快照。

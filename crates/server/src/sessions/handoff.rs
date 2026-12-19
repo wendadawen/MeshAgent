@@ -9,7 +9,6 @@ use crate::sessions::continuity::{SummaryRenderOptions, render_event_summary};
 use crate::sessions::engine::Engine;
 use crate::storage::AgentProfile;
 
-const MAX_SWITCH_SCAN: u32 = 64;
 const MAX_SCAN_EVENTS: u32 = 512;
 const MAX_HANDOFF_BYTES: usize = 24 * 1024;
 const MAX_TOOL_INPUT_BYTES: usize = 256;
@@ -84,12 +83,12 @@ pub(super) async fn prepare_cross_agent_handoff(
         let end_seq = before_seq.saturating_sub(1);
         let switches = match engine
             .store
-            .list_session_events_range_by_types(
+            .list_session_events_range_by_types_desc(
                 session_id,
                 Some(start_seq),
                 Some(end_seq),
                 &["agent_switched"],
-                MAX_SWITCH_SCAN,
+                1,
             )
             .await
         {
@@ -99,7 +98,7 @@ pub(super) async fn prepare_cross_agent_handoff(
                 return (None, None);
             }
         };
-        let switched_to_me = switches.iter().rev().any(|env| {
+        let switched_to_me = switches.first().is_some_and(|env| {
             matches!(
                 env.event,
                 Event::AgentSwitched { to_provider, .. } if to_provider == provider
@@ -138,7 +137,7 @@ pub(super) async fn prepare_cross_agent_handoff(
 
     let recent = match engine
         .store
-        .list_session_events_before(session_id, Some(delta_end), MAX_SCAN_EVENTS)
+        .history_candidates(session_id, Some(delta_end), MAX_SCAN_EVENTS)
         .await
     {
         Ok(events) => events,

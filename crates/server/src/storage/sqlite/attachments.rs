@@ -1,6 +1,7 @@
 //! 会话图片附件外置存储：将 `events.payload_json` 中的 base64 图片按 SHA-256 落盘至 `<data_dir>/attachments/`，
 //! 数据库内仅保留紧凑引用。
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,20 +9,35 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use mesh_protocol::{Event, EventEnvelope, ImageAttachment};
 use sha2::{Digest, Sha256};
+use sqlx::SqlitePool;
 use tracing::warn;
 
 use crate::storage::secrets::{ensure_private_dir, write_private_atomic};
-use crate::storage::sqlite::codec::codec_err;
+use crate::storage::sqlite::codec::{codec_err, event_type_name, query_err};
 use crate::storage::traits::StoreError;
 
 const BLOB_REF_PREFIX: &str = "mesh-blob:sha256:";
 
-fn blob_path(attachments_dir: &Path, hex_digest: &str) -> Option<PathBuf> {
-    if hex_digest.len() != 64
-        || !hex_digest
+/// 本次新建的外置附件记录：`(blob_ref, 磁盘路径)`。
+pub(super) type CreatedBlob = (String, PathBuf);
+
+/// 事务前预编码好的持久化事件（含本次新建的附件路径，供事务回滚时清理）。
+pub(super) struct PreparedEvent {
+    pub(super) event: Event,
+    pub(super) event_type: &'static str,
+    pub(super) payload: String,
+    pub(super) created_blobs: Vec<CreatedBlob>,
+}
+
+fn is_hex_digest(hex_digest: &str) -> bool {
+    hex_digest.len() == 64
+        && hex_digest
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+}
+
+fn blob_path(attachments_dir: &Path, hex_digest: &str) -> Option<PathBuf> {
+    if !is_hex_digest(hex_digest) {
         return None;
     }
     Some(
@@ -31,22 +47,23 @@ fn blob_path(attachments_dir: &Path, hex_digest: &str) -> Option<PathBuf> {
     )
 }
 
-fn store_blob(attachments_dir: &Path, raw: &[u8]) -> Result<String, StoreError> {
+fn store_blob(attachments_dir: &Path, raw: &[u8]) -> Result<(String, Option<PathBuf>), StoreError> {
     let hex_digest = hex::encode(Sha256::digest(raw));
     let Some(path) = blob_path(attachments_dir, &hex_digest) else {
         return Err(StoreError::Query("生成附件摘要路径失败".into()));
     };
+    let blob_ref = format!("{BLOB_REF_PREFIX}{hex_digest}");
     if path.is_file() {
-        return Ok(format!("{BLOB_REF_PREFIX}{hex_digest}"));
+        return Ok((blob_ref, None));
     }
     ensure_private_dir(attachments_dir)?;
     if let Err(err) = write_private_atomic(&path, raw) {
         if path.is_file() {
-            return Ok(format!("{BLOB_REF_PREFIX}{hex_digest}"));
+            return Ok((blob_ref, None));
         }
         return Err(err);
     }
-    Ok(format!("{BLOB_REF_PREFIX}{hex_digest}"))
+    Ok((blob_ref, Some(path)))
 }
 
 fn event_has_image(event: &Event, pred: impl Fn(&ImageAttachment) -> bool) -> bool {
@@ -81,6 +98,7 @@ fn visit_event_images_mut<E>(
 fn externalize_slice(
     attachments_dir: &Path,
     imgs: &mut [ImageAttachment],
+    created: &mut Vec<CreatedBlob>,
 ) -> Result<bool, StoreError> {
     let mut changed = false;
     for img in imgs {
@@ -94,7 +112,11 @@ fn externalize_slice(
         if raw.is_empty() {
             continue;
         }
-        img.data_base64 = store_blob(attachments_dir, &raw)?;
+        let (blob_ref, created_path) = store_blob(attachments_dir, &raw)?;
+        if let Some(path) = created_path {
+            created.push((blob_ref.clone(), path));
+        }
+        img.data_base64 = blob_ref;
         changed = true;
     }
     Ok(changed)
@@ -129,40 +151,193 @@ fn has_inline_image(event: &Event) -> bool {
     })
 }
 
-/// 文件落盘、摘要与大块 Base64 转码不占用 Tokio 工作线程。普通文字流不切换线程。
+/// 文件落盘、摘要与大块 Base64 转码在开启 SQLite 写事务前完成，普通文字流不切换线程。
 pub(super) async fn encode_for_storage(
     dir: Option<&Path>,
     event: Event,
-) -> Result<(Event, String), StoreError> {
+) -> Result<PreparedEvent, StoreError> {
+    let Some(event_type) = event_type_name(&event) else {
+        return Err(StoreError::Codec("瞬态工作区事件禁止写入持久事件流".into()));
+    };
     if let Some(dir) = dir
         && has_inline_image(&event)
     {
         let dir = dir.to_owned();
         return tokio::task::spawn_blocking(move || {
-            let slim = externalize_for_storage(&dir, &event)?;
+            let (slim, created_blobs) = externalize_for_storage(&dir, &event)?;
             let payload =
                 serde_json::to_string(slim.as_ref().unwrap_or(&event)).map_err(codec_err)?;
-            Ok((event, payload))
+            Ok(PreparedEvent {
+                event,
+                event_type,
+                payload,
+                created_blobs,
+            })
         })
         .await
         .map_err(|err| StoreError::Query(format!("写入图片附件失败：{err}")))?;
     }
     let payload = serde_json::to_string(&event).map_err(codec_err)?;
-    Ok((event, payload))
+    Ok(PreparedEvent {
+        event,
+        event_type,
+        payload,
+        created_blobs: Vec::new(),
+    })
+}
+
+/// 写事务失败回滚后，回收本次新落盘且数据库中无任何已提交引用的附件文件。
+pub(super) async fn cleanup_unreferenced_blobs(pool: &SqlitePool, blobs: &[CreatedBlob]) {
+    if blobs.is_empty() {
+        return;
+    }
+    let mut seen = HashSet::with_capacity(blobs.len());
+    let mut to_remove = Vec::new();
+    for (blob_ref, path) in blobs {
+        if !seen.insert(blob_ref.as_str()) {
+            continue;
+        }
+        let referenced: Result<bool, _> = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM events \
+             WHERE event_type IN ('user_message', 'user_steered', 'queue_updated') \
+             AND instr(payload_json, ?) > 0)",
+        )
+        .bind(blob_ref)
+        .fetch_one(pool)
+        .await;
+        if matches!(referenced, Ok(false)) {
+            to_remove.push(path.clone());
+        }
+    }
+    if to_remove.is_empty() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        for path in to_remove {
+            if let Err(err) = fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(path = %path.display(), "回滚清理外置附件失败: {err}");
+            }
+            if let Some(parent) = path.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+    })
+    .await;
+}
+
+fn collect_blob_digests(payload: &str, out: &mut HashSet<String>) {
+    for (idx, _) in payload.match_indices(BLOB_REF_PREFIX) {
+        let rest = &payload[idx + BLOB_REF_PREFIX.len()..];
+        if let Some(digest) = rest.get(..64)
+            && is_hex_digest(digest)
+        {
+            out.insert(digest.to_owned());
+        }
+    }
+}
+
+/// 扫描并删除磁盘中不再被任何已提交事件引用的孤儿附件（跳过软链），返回删除文件数。
+pub(super) async fn prune_orphan_blobs(
+    pool: &SqlitePool,
+    attachments_dir: &Path,
+) -> Result<usize, StoreError> {
+    if !attachments_dir.exists() {
+        return Ok(0);
+    }
+    let payloads: Vec<String> = sqlx::query_scalar(
+        "SELECT payload_json FROM events \
+         WHERE event_type IN ('user_message', 'user_steered', 'queue_updated') \
+         AND instr(payload_json, ?) > 0",
+    )
+    .bind(BLOB_REF_PREFIX)
+    .fetch_all(pool)
+    .await
+    .map_err(query_err)?;
+    let mut referenced = HashSet::new();
+    for payload in &payloads {
+        collect_blob_digests(payload, &mut referenced);
+    }
+    let root = attachments_dir.to_owned();
+    tokio::task::spawn_blocking(move || prune_orphan_blobs_sync(&root, &referenced))
+        .await
+        .map_err(|err| StoreError::Query(format!("清理孤儿附件失败：{err}")))?
+}
+
+fn prune_orphan_blobs_sync(root: &Path, referenced: &HashSet<String>) -> Result<usize, StoreError> {
+    let mut removed = 0usize;
+    let buckets = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(StoreError::Query(format!("读取附件目录失败：{err}"))),
+    };
+    for bucket in buckets.flatten() {
+        let bucket_path = bucket.path();
+        let Ok(meta) = fs::symlink_metadata(&bucket_path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&bucket_path) else {
+            continue;
+        };
+        for entry in files.flatten() {
+            let file_path = entry.path();
+            let Ok(fmeta) = fs::symlink_metadata(&file_path) else {
+                continue;
+            };
+            if !fmeta.file_type().is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(digest) = name
+                .to_str()
+                .and_then(|s| s.strip_suffix(".bin"))
+                .filter(|d| is_hex_digest(d))
+            else {
+                continue;
+            };
+            if !referenced.contains(digest) {
+                match fs::remove_file(&file_path) {
+                    Ok(()) => removed += 1,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => warn!(path = %file_path.display(), "删除孤儿附件失败: {err}"),
+                }
+            }
+        }
+        let _ = fs::remove_dir(&bucket_path);
+    }
+    Ok(removed)
 }
 
 pub(super) fn has_blob(event: &Event) -> bool {
     event_has_image(event, |img| img.data_base64.starts_with(BLOB_REF_PREFIX))
 }
 
-/// 落盘前将事件中的内联 base64 图片外置为内容寻址文件，返回仅供写入数据库的精简副本。
-fn externalize_for_storage(dir: &Path, event: &Event) -> Result<Option<Event>, StoreError> {
+/// 落盘前将事件中的内联 base64 图片外置为内容寻址文件，返回仅供写入数据库的精简副本与本次新建的附件路径。
+fn externalize_for_storage(
+    dir: &Path,
+    event: &Event,
+) -> Result<(Option<Event>, Vec<CreatedBlob>), StoreError> {
     if !has_inline_image(event) {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
     let mut cloned = event.clone();
-    let changed = visit_event_images_mut(&mut cloned, |imgs| externalize_slice(dir, imgs))?;
-    Ok(changed.then_some(cloned))
+    let mut created = Vec::new();
+    let changed = match visit_event_images_mut(&mut cloned, |imgs| {
+        externalize_slice(dir, imgs, &mut created)
+    }) {
+        Ok(changed) => changed,
+        Err(err) => {
+            for (_, path) in created {
+                let _ = fs::remove_file(path);
+            }
+            return Err(err);
+        }
+    };
+    Ok((changed.then_some(cloned), created))
 }
 
 /// 读出历史事件后还原外置图片引用为协议要求的标准 base64（旧库内联 base64 原样透传）。

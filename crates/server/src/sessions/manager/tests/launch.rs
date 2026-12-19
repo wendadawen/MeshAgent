@@ -103,3 +103,130 @@ async fn busy_send_clears_pause_before_queueing() -> TestResult {
     assert!(!h.store.is_auto_continue_paused(&sid).await?);
     Ok(())
 }
+
+#[tokio::test]
+async fn cold_stop_bumps_driver_gen_and_cancels_inflight_open_without_retry() -> TestResult {
+    let root = std::env::temp_dir().join(format!("mesh-cold-stop-{}", uuid::Uuid::new_v4()));
+    let (data_dir, work_dir) = (root.join("data"), root.join("work"));
+    tokio::fs::create_dir_all(&data_dir).await?;
+    tokio::fs::create_dir_all(&work_dir).await?;
+    let (entered, release): Gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (opens, log) = (LaunchLog::default(), Arc::new(Mutex::new(Vec::new())));
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(FakeDriver {
+        opens: Arc::clone(&opens),
+        log: Arc::clone(&log),
+        open_gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+        ..FakeDriver::new(ProviderKind::Mock)
+    }));
+    let store = Arc::new(SqliteStore::open_in_memory().await?);
+    let m = SessionManager::new(store, Arc::new(registry), data_dir);
+    let cwd = Some(work_dir.to_string_lossy().into_owned());
+    let sid = m.create_session(mock_params(cwd, None, None)).await?.id;
+    let mut rx = m.subscribe();
+
+    m.send_message(&sid, "冷启动待打断", Vec::new(), false)
+        .await?;
+    entered.notified().await;
+    let gen_before = m.live_for(&sid).await?.inner.lock().await.driver_gen;
+
+    m.interrupt_session(&sid).await?;
+    wait_event(&mut rx, |e| {
+        matches!(
+            e,
+            Event::TurnFinished {
+                interrupted: true,
+                ..
+            }
+        )
+    })
+    .await?;
+    assert!(m.live_for(&sid).await?.inner.lock().await.driver_gen > gen_before);
+
+    // 放行在途 open：不得重试拉起第二次，也不得安装驱动或投递被取消的消息。
+    release.notify_one();
+    let live = m.live_for(&sid).await?;
+    let _init = live.driver_init.lock().await;
+    assert_eq!(opens.lock().await.len(), 1);
+    assert!(live.inner.lock().await.driver.is_none());
+    assert!(log.lock().await.is_empty());
+
+    m.shutdown_all().await;
+    let _ = tokio::fs::remove_dir_all(&root).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn launch_obsolete_retries_on_mcp_dirty_cwd_external_id_and_fails_fast_on_shutdown()
+-> TestResult {
+    let root = std::env::temp_dir().join(format!("mesh-obsolete-{}", uuid::Uuid::new_v4()));
+    let (data_dir, work_dir, work_dir2) = (root.join("data"), root.join("w1"), root.join("w2"));
+    tokio::fs::create_dir_all(&data_dir).await?;
+    tokio::fs::create_dir_all(&work_dir).await?;
+    tokio::fs::create_dir_all(&work_dir2).await?;
+    let (entered, release): Gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (opens, log) = (LaunchLog::default(), Arc::new(Mutex::new(Vec::new())));
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(FakeDriver {
+        opens: Arc::clone(&opens),
+        log: Arc::clone(&log),
+        open_gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+        ..FakeDriver::new(ProviderKind::Mock)
+    }));
+    let store = Arc::new(SqliteStore::open_in_memory().await?);
+    let m = SessionManager::new(store, Arc::new(registry), data_dir);
+    let sid = m
+        .create_session(mock_params(
+            Some(work_dir.to_string_lossy().into_owned()),
+            None,
+            None,
+        ))
+        .await?
+        .id;
+    let mut rx = m.subscribe();
+
+    m.send_message(&sid, "检测作废", Vec::new(), false).await?;
+    // 第 1 次 open 期间改 mcp_dirty + cwd -> 必须作废重试。
+    entered.notified().await;
+    {
+        let live = m.live_for(&sid).await?;
+        let mut st = live.inner.lock().await;
+        st.mcp_dirty = true;
+        st.session.cwd = Some(work_dir2.to_string_lossy().into_owned());
+    }
+    release.notify_one();
+
+    // 第 2 次 open 期间改 external_id -> 再次作废重试。
+    entered.notified().await;
+    m.live_for(&sid)
+        .await?
+        .inner
+        .lock()
+        .await
+        .session
+        .external_id = Some("ext-new".into());
+    release.notify_one();
+
+    // 第 3 次 open 期间置停机标志 -> 直接返回 Err 不再重试。
+    entered.notified().await;
+    m.engine.shutting_down.store(true, Ordering::SeqCst);
+    release.notify_one();
+
+    wait_event(&mut rx, |e| {
+        matches!(
+            e,
+            Event::TurnFinished {
+                ok: false,
+                interrupted: false,
+                ..
+            }
+        )
+    })
+    .await?;
+    assert_eq!(opens.lock().await.len(), 3);
+    assert!(m.driver_of(&sid).await.is_none());
+    assert!(log.lock().await.is_empty());
+
+    let _ = tokio::fs::remove_dir_all(&root).await;
+    Ok(())
+}

@@ -8,18 +8,18 @@ use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, LiveState};
 
-/// 单批合并的系统唤醒字符上限；积压超长时自动分批，绝不丢弃最旧消息。
+/// 单批合并的系统唤醒字符上限；积压超长时自动分批，不截断已入队消息（入队总条数受 `MAX_SYSTEM_QUEUE` 保护）。
 const MAX_WAKE_BATCH_CHARS: usize = 12_000;
 const WAKE_SEPARATOR: &str = "\n\n";
 
-/// 用户队列闸门，取代互相牵制的「搁置标志 + 提升槽位」双轨状态。
+/// 会话排队闸门（统一约束用户队列与系统唤醒队列），取代互相牵制的双轨状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::sessions) enum QueueGate {
-    /// 当前轮次收尾后按 FIFO 自动续跑。
+    /// 当前轮次收尾后按 FIFO 自动续跑（先用户队列，后系统唤醒）。
     Open,
-    /// 手动打断或续跑启动失败后搁置，直到主动发送、提升或清空。
+    /// 手动打断、异常退出或续跑启动失败后搁置，直到用户后续发新消息、提升或清空。
     Held,
-    /// 队首消息已被提升为下一轮：收尾后优先启动，期间拒绝插话。
+    /// 队首用户消息已被提升为下一轮：收尾后优先启动，期间拒绝插话。
     Promoting,
 }
 
@@ -48,8 +48,11 @@ impl LiveState {
         self.queue.remove(pos).ok_or_else(not_found)
     }
 
-    /// 决定收尾后的下一项：用户队列优先，其次把积压的系统唤醒合并为一轮。
+    /// 决定收尾后的下一项：搁置态一律停步；否则用户队列优先，其次把积压的系统唤醒合并为一轮。
     pub(in crate::sessions) fn take_next(&mut self) -> Next {
+        if self.gate == QueueGate::Held {
+            return Next::Idle;
+        }
         let user_ready = match self.gate {
             QueueGate::Promoting => true,
             QueueGate::Open => !self.queue.is_empty(),
@@ -76,9 +79,12 @@ impl LiveState {
     }
 
     /// 是否仍有会自动触发新一轮的排队工作（决定驱动能否休眠、会话能否驱逐）。
-    /// 续跑失败后的 Error 态不再自动重试系统唤醒，否则驱动将永远无法回收。
+    /// 搁置态及续跑失败后的 Error 态均不再自动续跑，驱动必须可回收。
     pub(in crate::sessions) fn has_pending_work(&self) -> bool {
-        (!self.queue.is_empty() && self.gate != QueueGate::Held)
+        if self.gate == QueueGate::Held {
+            return false;
+        }
+        !self.queue.is_empty()
             || (!self.system_queue.is_empty() && self.session.status != SessionStatus::Error)
     }
 }

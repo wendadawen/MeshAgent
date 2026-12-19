@@ -54,7 +54,19 @@ impl SqliteStore {
         tighten_private_file(&db_path)?;
         tighten_private_file(&data_dir.join("mesh.db-wal"))?;
         tighten_private_file(&data_dir.join("mesh.db-shm"))?;
+        // 启动时自动清理上次异常崩溃或事务回滚可能遗留的孤儿图片附件。
+        if let Err(err) = store.prune_orphan_attachments().await {
+            tracing::warn!("启动清理孤儿图片附件失败: {err}");
+        }
         Ok(store)
+    }
+
+    /// 清理磁盘中已无任何持久化事件引用的孤儿外置图片附件，返回删除的文件数量。
+    pub async fn prune_orphan_attachments(&self) -> Result<usize, StoreError> {
+        let Some(dir) = self.attachments_dir.as_deref() else {
+            return Ok(0);
+        };
+        attachments::prune_orphan_blobs(&self.pool, dir).await
     }
 
     /// 单连接内存库，供单元测试快速往返。
@@ -239,7 +251,7 @@ impl Store for SqliteStore {
     }
 
     async fn reset_busy_sessions(&self, now: i64) -> Result<Vec<String>, StoreError> {
-        queries::reset_busy_sessions(&self.pool, self.attachments_dir.as_deref(), now).await
+        queries::reset_busy_sessions(&self.pool, now).await
     }
 
     async fn list_child_sessions(
@@ -419,7 +431,7 @@ impl Store for SqliteStore {
         end_seq: Option<u64>,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        self.session_events_range(session_id, start_seq, end_seq, None, limit)
+        self.session_events_range(session_id, start_seq, end_seq, None, ReadOrder::Asc, limit)
             .await
     }
 
@@ -431,8 +443,34 @@ impl Store for SqliteStore {
         event_types: &[&str],
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        self.session_events_range(session_id, start_seq, end_seq, Some(event_types), limit)
-            .await
+        self.session_events_range(
+            session_id,
+            start_seq,
+            end_seq,
+            Some(event_types),
+            ReadOrder::Asc,
+            limit,
+        )
+        .await
+    }
+
+    async fn list_session_events_range_by_types_desc(
+        &self,
+        session_id: &str,
+        start_seq: Option<u64>,
+        end_seq: Option<u64>,
+        event_types: &[&str],
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        self.session_events_range(
+            session_id,
+            start_seq,
+            end_seq,
+            Some(event_types),
+            ReadOrder::HistoryCandidates,
+            limit,
+        )
+        .await
     }
 
     async fn latest_seq(&self) -> Result<u64, StoreError> {

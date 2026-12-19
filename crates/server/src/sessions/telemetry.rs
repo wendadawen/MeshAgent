@@ -75,13 +75,13 @@ impl ActiveTurn {
     }
 
     /// 结算本轮的 `(执行用时ms, 等待人工耗时ms)`，等待耗时不计入执行用时。
-    pub(super) fn timing(mut self) -> (u64, u64) {
-        self.flush_wait();
+    pub(super) fn timing(&self) -> (u64, u64) {
+        let extra_wait = self
+            .wait_started_at
+            .map_or(0, |started| started.elapsed().as_millis() as u64);
+        let wait_ms = self.wait_accumulated_ms.saturating_add(extra_wait);
         let total_ms = self.started_at.elapsed().as_millis() as u64;
-        (
-            total_ms.saturating_sub(self.wait_accumulated_ms),
-            self.wait_accumulated_ms,
-        )
+        (total_ms.saturating_sub(wait_ms), wait_ms)
     }
 }
 

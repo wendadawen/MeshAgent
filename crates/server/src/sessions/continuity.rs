@@ -165,7 +165,7 @@ pub(super) async fn recover_disconnected_tail(
 ) -> Option<DisconnectedTail> {
     let events = match engine
         .store
-        .list_session_events_before(session_id, Some(before_seq), MAX_SCAN_EVENTS)
+        .history_candidates(session_id, Some(before_seq), MAX_SCAN_EVENTS)
         .await
     {
         Ok(events) => events,

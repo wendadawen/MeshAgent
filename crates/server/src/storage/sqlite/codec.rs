@@ -437,24 +437,20 @@ pub(super) async fn write_session<'a>(
     Ok(())
 }
 
-pub(super) async fn write_event<'a>(
+/// 纯 SQL 写入已预编码的事件（不含磁盘 I/O 与 base64 解码，供事务内直接调用）。
+pub(super) async fn insert_prepared_event<'a>(
     db: impl Executor<'a, Database = Sqlite>,
-    attachments_dir: Option<&std::path::Path>,
     session_id: Option<&'a str>,
-    event: Event,
+    prepared: super::attachments::PreparedEvent,
 ) -> Result<EventEnvelope, StoreError> {
-    let Some(event_type) = event_type_name(&event) else {
-        return Err(StoreError::Codec("瞬态工作区事件禁止写入持久事件流".into()));
-    };
     let ts = chrono::Utc::now().timestamp_millis();
-    let (event, payload) = super::attachments::encode_for_storage(attachments_dir, event).await?;
     let result = sqlx::query(
         "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES (?, ?, ?, ?)",
     )
     .bind(ts)
     .bind(session_id)
-    .bind(event_type)
-    .bind(payload)
+    .bind(prepared.event_type)
+    .bind(prepared.payload)
     .execute(db)
     .await
     .map_err(query_err)?;
@@ -463,6 +459,24 @@ pub(super) async fn write_event<'a>(
         seq,
         ts,
         session_id: session_id.map(str::to_owned),
-        event,
+        event: prepared.event,
     })
+}
+
+/// 单条事件落盘：先在库外完成附件编码与落盘，再执行 SQL 写入；写入失败立即回收本次新建附件。
+pub(super) async fn write_event(
+    pool: &sqlx::SqlitePool,
+    attachments_dir: Option<&std::path::Path>,
+    session_id: Option<&str>,
+    event: Event,
+) -> Result<EventEnvelope, StoreError> {
+    let prepared = super::attachments::encode_for_storage(attachments_dir, event).await?;
+    let created_blobs = prepared.created_blobs.clone();
+    match insert_prepared_event(pool, session_id, prepared).await {
+        Ok(env) => Ok(env),
+        Err(err) => {
+            super::attachments::cleanup_unreferenced_blobs(pool, &created_blobs).await;
+            Err(err)
+        }
+    }
 }

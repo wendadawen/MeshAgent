@@ -1,10 +1,10 @@
-//! 轮次占位：在 `publish_lock` 内原子落盘 `Running` 快照与启动事件，失败时回滚内存态。
+//! 轮次占位：在 `publish_lock` 内原子落盘 `Running` 快照与启动事件，仅在落盘成功后精准提交内存字段。
 
 use std::sync::Arc;
 
 use mesh_protocol::{
-    CollabTurn, CollabTurnStatus, ErrorCode, ErrorPayload, Event, ImageAttachment, Session,
-    SessionStatus, TurnKind,
+    CollabTurn, CollabTurnStatus, ErrorCode, ErrorPayload, Event, ImageAttachment, SessionStatus,
+    TurnKind,
 };
 use mesh_providers::DriverSession;
 use uuid::Uuid;
@@ -16,14 +16,6 @@ use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::queue_state::QueueGate;
 use crate::sessions::telemetry::ActiveTurn;
-
-async fn rollback_reserved_turn(live: &LiveSession, prev_session: &Session, prev_gate: QueueGate) {
-    let mut state = live.inner.lock().await;
-    state.session = prev_session.clone();
-    state.advance_rev();
-    state.current_turn = None;
-    state.gate = prev_gate;
-}
 
 /// 占位并落盘一轮的参数（尚未向驱动投递）。
 pub(super) struct ReserveSpec<'a> {
@@ -57,8 +49,8 @@ pub(super) async fn reserve_turn(
         require_driver,
     } = spec;
     let mut gate = live.persist_gate.lock().await;
-    let (driver, turn_id, (rev, session), prev_session, prev_gate) = {
-        let mut state = live.inner.lock().await;
+    let (driver, turn_id, active_turn, auto_title, open_gate, updated_at, session) = {
+        let state = live.inner.lock().await;
         if state.session.archived {
             return Err(SessionError::Archived.into());
         }
@@ -69,34 +61,44 @@ pub(super) async fn reserve_turn(
         if require_driver && driver.is_none() {
             return Err(SessionError::Provider("会话驱动未就绪".into()).into());
         }
-        let prev_session = state.session.clone();
-        let prev_gate = state.gate;
-        if kind == TurnKind::Chat
+        let auto_title = if kind == TurnKind::Chat
             && let Some((text, images)) = &user_payload
             && state.session.title.is_empty()
-            && let Some(title) = title_from_message(text, images)
         {
-            state.session.title = title;
-        }
+            title_from_message(text, images)
+        } else {
+            None
+        };
         let turn_id = collab
             .as_ref()
             .map(|c| c.turn_id)
             .unwrap_or_else(Uuid::new_v4)
             .to_string();
-        state.current_turn = Some(ActiveTurn::new(
+        let active_turn = ActiveTurn::new(
             turn_id.clone(),
             kind,
             &state.session,
             collab.is_some(),
             !require_driver,
-        ));
-        if kind == TurnKind::Chat && collab.is_none() {
-            state.gate = QueueGate::Open;
+        );
+        let open_gate = kind == TurnKind::Chat && collab.is_none();
+        let updated_at = now_ms();
+        let mut session = state.session.clone();
+        if let Some(title) = &auto_title {
+            session.title = title.clone();
         }
-        state.session.status = SessionStatus::Running;
-        state.session.unread = false;
-        state.session.updated_at = now_ms();
-        (driver, turn_id, state.snapshot(), prev_session, prev_gate)
+        session.status = SessionStatus::Running;
+        session.unread = false;
+        session.updated_at = updated_at;
+        (
+            driver,
+            turn_id,
+            active_turn,
+            auto_title,
+            open_gate,
+            updated_at,
+            session,
+        )
     };
 
     let session_id = session.id.clone();
@@ -115,23 +117,31 @@ pub(super) async fn reserve_turn(
         kind,
     });
 
-    // 在单把 `publish_lock` 内以单事务原子落盘会话快照、按需解除暂停标记与启动事件，再顺序广播。
+    // 在单把 `publish_lock` 内以单事务原子落盘会话快照、按需解除暂停标记与启动事件，
+    // 落盘成功后再精准提交本轮修改的字段，避免失败回滚或整结构覆盖踩掉并发 `mark_session_read`。
     let (saved_collab, user_msg_seq) = {
         let guard = engine.publish_lock.lock().await;
-        let envelopes = match engine
+        let envelopes = engine
             .store
             .save_session_events_and_resume(&session, events, clear_auto_continue_paused)
             .await
-            .map_err(engine::map_store)
+            .map_err(engine::map_store)?;
         {
-            Ok(envelopes) => envelopes,
-            Err(err) => {
-                drop(guard);
-                rollback_reserved_turn(live, &prev_session, prev_gate).await;
-                return Err(err.into());
+            let mut state = live.inner.lock().await;
+            if let Some(title) = auto_title
+                && state.session.title.is_empty()
+            {
+                state.session.title = title;
             }
-        };
-        *gate = rev;
+            state.current_turn = Some(active_turn);
+            if open_gate {
+                state.gate = QueueGate::Open;
+            }
+            state.session.status = SessionStatus::Running;
+            state.session.unread = false;
+            state.session.updated_at = updated_at;
+            *gate = state.advance_rev();
+        }
         drop(gate);
         let user_msg_seq = envelopes
             .iter()

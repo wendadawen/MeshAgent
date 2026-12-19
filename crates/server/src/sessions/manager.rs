@@ -377,7 +377,10 @@ impl SessionManager {
         let _action = live.action.lock().await;
         live.edit_queue(&self.engine, |state| {
             let removed = state.take_queued(queue_id)?;
-            if state.queue.is_empty() && state.gate == QueueGate::Held {
+            if state.queue.is_empty()
+                && state.system_queue.is_empty()
+                && state.gate == QueueGate::Held
+            {
                 state.gate = QueueGate::Open;
             }
             Ok(removed)

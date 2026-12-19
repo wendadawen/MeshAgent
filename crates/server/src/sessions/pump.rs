@@ -84,24 +84,12 @@ fn trim_trailing_chars(buf: &mut String, count: usize) -> usize {
 /// 持续消费单个活跃驱动会话的事件流，直到驱动关闭。
 pub(super) async fn run_pump(
     mut rx: mpsc::UnboundedReceiver<DriverEvent>,
-    deferred_startup: Vec<DriverEvent>,
     engine: Engine,
     live: Arc<LiveSession>,
     generation: u64,
 ) {
     let mut batch = DeltaBatch::default();
-    let mut startup = std::collections::VecDeque::from(deferred_startup);
     loop {
-        if let Some(event) = startup.pop_front() {
-            let Some(_action) = enter_gen(&live, generation).await else {
-                return;
-            };
-            if let Err(err) = handle_event(&engine, &live, event).await {
-                abort_pump(&engine, &live, generation, err).await;
-                return;
-            }
-            continue;
-        }
         tokio::select! {
             biased;
             _ = wait_deadline(batch.deadline) => {
@@ -226,7 +214,7 @@ async fn abort_pump(engine: &Engine, live: &LiveSession, generation: u64, err: S
         if state.driver_gen != generation {
             return;
         }
-        if !state.queue.is_empty() {
+        if !state.queue.is_empty() || !state.system_queue.is_empty() {
             state.gate = QueueGate::Held;
         }
     }
@@ -258,31 +246,6 @@ async fn abort_pump(engine: &Engine, live: &LiveSession, generation: u64, err: S
     if let Err(save_err) = result {
         tracing::warn!("事件泵异常收尾失败: {save_err}");
     }
-}
-
-/// 启动阶段仅消费与回合无关的元数据事件；回合/审批/提问事件保留至装好驱动后由事件泵顺序处理。
-pub(super) async fn apply_startup_events(
-    engine: &Engine,
-    live: &Arc<LiveSession>,
-    rx: &mut mpsc::UnboundedReceiver<DriverEvent>,
-) -> Result<Vec<DriverEvent>, SessionError> {
-    let mut deferred = Vec::new();
-    while let Ok(event) = rx.try_recv() {
-        let is_metadata = matches!(
-            event,
-            DriverEvent::ProcessStateChanged { .. }
-                | DriverEvent::SessionReset { .. }
-                | DriverEvent::ExternalId { .. }
-                | DriverEvent::ContextWindow { .. }
-                | DriverEvent::ContextUpdated { .. }
-        );
-        if is_metadata {
-            handle_event(engine, live, event).await?;
-        } else {
-            deferred.push(event);
-        }
-    }
-    Ok(deferred)
 }
 
 async fn handle_event(
@@ -481,6 +444,13 @@ async fn commit_turn(
         (!ok && !interrupted).then(|| error.unwrap_or_else(|| ErrorCode::TurnFailed.into()));
     let (collab_parent, finished) = {
         let mut state = live.inner.lock().await;
+        // 打断收尾时兜底置位暂停闸门，防止打断期间新进的系统唤醒在同次收尾立刻续跑（Promoting 不受影响）。
+        if interrupted
+            && state.gate == QueueGate::Open
+            && (!state.queue.is_empty() || !state.system_queue.is_empty())
+        {
+            state.gate = QueueGate::Held;
+        }
         let collab_parent = state
             .dispatched()
             .then(|| state.session.parent_id.clone())
@@ -518,6 +488,10 @@ async fn on_driver_closed(
         let was_alive = state.session.process_alive;
         state.session.process_alive = false;
         if is_busy(state.session.status) {
+            // 底层进程异常退出（AgentExited）后若仅余系统唤醒队列，搁置闸门避免同次收尾继续自动拉起新轮次。
+            if state.queue.is_empty() && !state.system_queue.is_empty() {
+                state.gate = QueueGate::Held;
+            }
             None
         } else if was_alive {
             state.session.updated_at = now_ms();

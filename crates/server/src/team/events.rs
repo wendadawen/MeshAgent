@@ -135,8 +135,31 @@ async fn handle_session_updated(coord: &Arc<TeamCoordinator>, s: Session) {
     }
 }
 
-/// 事件滞后后以存储真源补挂：先刷新全局派工授权，裁剪过期提问去重键，再补唤醒待决提问并补扫终态未处理协作轮次。
+/// 事件滞后后以存储真源补挂（single-flight 防重入合并）：
+/// 先刷新全局派工授权，裁剪过期提问去重键，补唤醒待决提问，吊销滞后期间已归档父会话残留磁盘令牌，再补扫终态未处理协作轮次。
 pub(super) async fn recover_after_lag(coord: &Arc<TeamCoordinator>) {
+    coord.lag_recovery_pending.store(true, Ordering::SeqCst);
+    if coord
+        .lag_recovery_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    struct ResetRunning<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for ResetRunning<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = ResetRunning(&coord.lag_recovery_running);
+    while coord.lag_recovery_pending.swap(false, Ordering::SeqCst) {
+        recover_after_lag_once(coord).await;
+    }
+}
+
+async fn recover_after_lag_once(coord: &Arc<TeamCoordinator>) {
+    let issued_parents = coord.issued_token_parents();
     if !coord.refresh_delegation().await {
         coord.retain_notified_questions(&HashSet::new()).await;
         escalate_pending_questions(coord, None).await;
@@ -158,7 +181,24 @@ pub(super) async fn recover_after_lag(coord: &Arc<TeamCoordinator>) {
         try_wake_question(coord, &item).await;
     }
     if let Ok(sessions) = coord.sessions.list_sessions(false, None).await {
-        for parent in sessions.into_iter().filter(|s| s.parent_id.is_none()) {
+        let active_parents: Vec<Session> = sessions
+            .into_iter()
+            .filter(|s| s.parent_id.is_none())
+            .collect();
+        let active_ids: HashSet<&str> = active_parents.iter().map(|s| s.id.as_str()).collect();
+        for pid in issued_parents {
+            if !active_ids.contains(pid.as_str()) {
+                let stale = match coord.sessions.get_session(&pid).await {
+                    Ok(s) => s.archived || s.parent_id.is_some(),
+                    Err(SessionError::NotFound(_)) => true,
+                    Err(_) => false,
+                };
+                if stale {
+                    coord.revoke_session_token(&pid);
+                }
+            }
+        }
+        for parent in active_parents {
             if let Ok(turns) = coord
                 .sessions
                 .list_collab_turns(&parent.id, None, true)

@@ -193,8 +193,15 @@ impl SessionManager {
                 return Err(SessionError::Archived);
             }
             if is_busy(state.session.status) {
-                if state.system_queue.len() >= MAX_SYSTEM_QUEUE {
-                    state.system_queue.pop_front();
+                if state.system_queue.len() >= MAX_SYSTEM_QUEUE
+                    && let Some(dropped) = state.system_queue.pop_front()
+                {
+                    tracing::warn!(
+                        session_id,
+                        max_len = MAX_SYSTEM_QUEUE,
+                        dropped_chars = dropped.chars().count(),
+                        "系统唤醒队列已达上限，已淘汰最旧一条待处理唤醒"
+                    );
                 }
                 state.system_queue.push_back(trimmed.to_owned());
                 true

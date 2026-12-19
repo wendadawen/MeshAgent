@@ -215,13 +215,46 @@ async fn system_turn_after_disconnect_carries_unfinished_request_with_neutral_la
     assert!(
         matches!(crash.event, Event::TurnFinished { error: Some(err), .. } if err.code == ErrorCode::AgentExited)
     );
-    // 断流后先跑的是系统唤醒轮：它不能耗掉未完成用户请求的续接边界。
+    // AgentExited 异常退出后不再自动续跑 system_queue，保持 Held 状态等待用户后续操作。
+    {
+        let live = h.manager.live_for(&sid).await?;
+        let _action = live.action.lock().await;
+        let state = live.inner.lock().await;
+        assert_eq!(state.gate, crate::sessions::queue_state::QueueGate::Held);
+        assert_eq!(state.system_queue.len(), 1);
+    }
+    assert_eq!(h.sent.lock().await.len(), 2);
+
+    // 显式在空闲/断流态发起一次系统唤醒轮：它携带未完成用户请求且使用中性标签 `[本轮最新输入]`。
+    assert!(
+        !h.manager
+            .send_system_message(&sid, "显式系统提醒".into())
+            .await?
+    );
     let done = wait_turn_finished(&mut rx, &sid, None).await?;
     assert!(matches!(done.event, Event::TurnFinished { ok: true, .. }));
     let sent = h.sent.lock().await;
     assert_eq!(sent.len(), 3);
     assert!(sent[2].contains("[用户未完成请求]\n[CRASH]"), "{}", sent[2]);
-    assert!(sent[2].ends_with("[本轮最新输入]\n系统提醒"), "{}", sent[2]);
+    assert!(
+        sent[2].ends_with("[本轮最新输入]\n显式系统提醒"),
+        "{}",
+        sent[2]
+    );
+    drop(sent);
+
+    // 用户后续发新消息才解闸，待新消息完成后顺序续跑此前因 AgentExited 搁置的「系统提醒」。
+    h.manager
+        .send_message(&sid, "用户继续", Vec::new(), false)
+        .await?;
+    for _ in 0..2 {
+        let done = wait_turn_finished(&mut rx, &sid, None).await?;
+        assert!(matches!(done.event, Event::TurnFinished { ok: true, .. }));
+    }
+    let sent = h.sent.lock().await;
+    assert_eq!(sent.len(), 5);
+    assert!(sent[3].ends_with("用户继续"));
+    assert_eq!(sent[4], "系统提醒");
     Ok(())
 }
 

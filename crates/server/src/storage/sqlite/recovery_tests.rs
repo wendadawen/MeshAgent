@@ -240,3 +240,136 @@ async fn list_session_events_range_by_types_filters_and_paginates() -> Result<()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn rolled_back_session_events_clean_new_blobs_without_removing_committed_ones()
+-> Result<(), Box<dyn std::error::Error>> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use mesh_protocol::ImageAttachment;
+    use sha2::{Digest, Sha256};
+
+    let dir = std::env::temp_dir().join(format!("mesh-blob-rb-{}", uuid::Uuid::new_v4()));
+    let store = SqliteStore::open(&dir).await?;
+    let committed_bytes = vec![0x11; 64];
+    let rollback_bytes = vec![0x22; 64];
+    let committed_digest = hex::encode(Sha256::digest(&committed_bytes));
+    let rollback_digest = hex::encode(Sha256::digest(&rollback_bytes));
+    let committed_path = dir
+        .join("attachments")
+        .join(&committed_digest[..2])
+        .join(format!("{committed_digest}.bin"));
+    let rollback_path = dir
+        .join("attachments")
+        .join(&rollback_digest[..2])
+        .join(format!("{rollback_digest}.bin"));
+
+    // 先落盘一条已提交的图片事件。
+    store
+        .append_event(
+            Some("s1"),
+            Event::UserMessage {
+                text: "已提交".into(),
+                images: vec![ImageAttachment {
+                    name: "keep.png".into(),
+                    mime_type: "image/png".into(),
+                    data_base64: STANDARD.encode(&committed_bytes),
+                }],
+            },
+        )
+        .await?;
+    assert!(committed_path.is_file());
+
+    // 构造必定在写事务内失败的会话（context_used 超出 i64 范围），同时携带新图与已存在图。
+    let mut bad_session = sample_session("s1", "bad", "/tmp", 1, false);
+    bad_session.status = SessionStatus::Running;
+    bad_session.context_used = Some(u64::MAX);
+    let err = store
+        .save_session_events(
+            &bad_session,
+            vec![Event::UserMessage {
+                text: "回滚".into(),
+                images: vec![
+                    ImageAttachment {
+                        name: "new.png".into(),
+                        mime_type: "image/png".into(),
+                        data_base64: STANDARD.encode(&rollback_bytes),
+                    },
+                    ImageAttachment {
+                        name: "dup.png".into(),
+                        mime_type: "image/png".into(),
+                        data_base64: STANDARD.encode(&committed_bytes),
+                    },
+                ],
+            }],
+        )
+        .await;
+    assert!(err.is_err());
+    // 回滚后本次新建附件立即被回收，已提交事件引用的附件必须保留。
+    assert!(!rollback_path.exists());
+    assert!(committed_path.is_file());
+
+    // 模拟历史崩溃遗留的孤儿附件：重启 open 时应自动清理，且不误删仍被引用的附件。
+    let orphan_digest = "f".repeat(64);
+    let orphan_dir = dir.join("attachments").join("ff");
+    std::fs::create_dir_all(&orphan_dir)?;
+    let orphan_path = orphan_dir.join(format!("{orphan_digest}.bin"));
+    std::fs::write(&orphan_path, b"orphan")?;
+    assert!(orphan_path.is_file());
+
+    drop(store);
+    let reopened = SqliteStore::open(&dir).await?;
+    assert!(!orphan_path.exists());
+    assert!(committed_path.is_file());
+    assert_eq!(reopened.prune_orphan_attachments().await?, 0);
+
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_session_events_range_by_types_desc_finds_latest_past_64_switches()
+-> Result<(), Box<dyn std::error::Error>> {
+    use mesh_protocol::ProviderKind;
+
+    let store = SqliteStore::open_in_memory().await?;
+    let mut last_seq = 0;
+    for i in 0..70u32 {
+        let to_provider = if i == 69 {
+            ProviderKind::Claude
+        } else {
+            ProviderKind::Mock
+        };
+        let env = store
+            .append_event(
+                Some("s1"),
+                Event::AgentSwitched {
+                    to_provider,
+                    to_model: "m2".into(),
+                    resumed: Some(false),
+                },
+            )
+            .await?;
+        last_seq = env.seq;
+    }
+    let latest = store
+        .list_session_events_range_by_types_desc(
+            "s1",
+            Some(1),
+            Some(last_seq),
+            &["agent_switched"],
+            1,
+        )
+        .await?;
+    assert_eq!(latest.len(), 1);
+    assert_eq!(latest[0].seq, last_seq);
+    assert!(matches!(
+        latest[0].event,
+        Event::AgentSwitched {
+            to_provider: ProviderKind::Claude,
+            ..
+        }
+    ));
+    Ok(())
+}

@@ -236,6 +236,21 @@ pub trait Store: Send + Sync {
         event_types: &[&str],
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError>;
+    /// 按闭区间 `[start_seq, end_seq]` 及事件类型白名单倒序查询单会话最新事件（返回 `seq DESC`，不水合外置大附件）。
+    async fn list_session_events_range_by_types_desc(
+        &self,
+        session_id: &str,
+        start_seq: Option<u64>,
+        end_seq: Option<u64>,
+        event_types: &[&str],
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let mut events = self
+            .list_session_events_range_by_types(session_id, start_seq, end_seq, event_types, limit)
+            .await?;
+        events.reverse();
+        Ok(events)
+    }
     /// 获取当前最新事件序号（空库返回 0）。
     async fn latest_seq(&self) -> Result<u64, StoreError>;
     /// 按序逐条读取 `(after_seq, through_seq]` 内遥测事件。读取可能中断，调用方只在成功后提交草稿。

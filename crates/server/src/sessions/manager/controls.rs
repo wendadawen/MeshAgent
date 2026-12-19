@@ -449,7 +449,7 @@ async fn control_locked(
     live: &Arc<LiveSession>,
     ctl: Control<'_>,
 ) -> Result<(), SessionError> {
-    let (session_id, driver, turn_id, prev_gate, already_interrupting) = {
+    let (session_id, driver, turn_id, prev_gate, already_interrupting, cold_launching) = {
         let state = live.inner.lock().await;
         if state.session.archived {
             return Err(SessionError::Archived);
@@ -467,11 +467,12 @@ async fn control_locked(
         }
         (
             state.session.id.clone(),
-            // 尚未投递的冷启动没有可打断的驱动，直接本地收尾，后台按 turn_id 放弃旧轮次。
+            // 尚未投递的冷启动没有可打断的驱动，直接本地收尾，后台按 turn_id/driver_gen 放弃旧轮次。
             state.driver.clone().filter(|_| !cold_launching),
             state.turn_id().map(str::to_owned),
             state.gate,
             already_interrupting,
+            cold_launching,
         )
     };
     let newly_paused = match ctl {
@@ -486,7 +487,7 @@ async fn control_locked(
     if matches!(ctl, Control::Stop { .. }) && already_interrupting {
         {
             let mut state = live.inner.lock().await;
-            if !state.queue.is_empty() {
+            if !state.queue.is_empty() || !state.system_queue.is_empty() {
                 state.gate = QueueGate::Held;
             }
         }
@@ -502,8 +503,12 @@ async fn control_locked(
     match ctl {
         Control::Stop { .. } => {
             let mut state = live.inner.lock().await;
-            if !state.queue.is_empty() {
+            if !state.queue.is_empty() || !state.system_queue.is_empty() {
                 state.gate = QueueGate::Held;
+            }
+            // 冷启动期尚未安装驱动时递增代际，立刻作废后台在途 `ensure_driver`。
+            if cold_launching && state.driver.is_none() {
+                state.driver_gen = state.driver_gen.saturating_add(1);
             }
             if let Some(turn) = state.current_turn.as_mut() {
                 turn.interrupting = true;

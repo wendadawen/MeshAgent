@@ -8,7 +8,6 @@ use tokio::sync::Mutex;
 
 use super::collab::publish_collab_turn_locked;
 use super::engine::{self, now_ms};
-use super::queue_state::QueueGate;
 use super::{SessionError, SessionManager};
 use crate::storage::StoreError;
 
@@ -284,10 +283,11 @@ impl SessionManager {
                     return Err(err);
                 }
             };
-            let publish_result = live.commit_archive(&self.engine, &next).await;
+            let publish_result = live
+                .commit_archive(&self.engine, &next, Vec::new(), false)
+                .await;
             self.evict_idle_live_if_unshared(session_id, &live).await;
-            publish_result?;
-            return Ok(next);
+            return publish_result;
         }
 
         let check = {
@@ -314,58 +314,51 @@ impl SessionManager {
             ArchiveAction::Proceed => {}
         }
         let _ = live.force_stop().await;
-        let (next, had_queue, interrupted) = {
-            let mut state = live.inner.lock().await;
-            let interrupted = state.finish_turn_state(false, true);
-            let had_queue = !state.queue.is_empty();
-            state.queue.clear();
-            state.system_queue.clear();
-            state.pending.clear();
-            state.pending_questions.clear();
-            state.gate = QueueGate::Open;
-            state.session.status = SessionStatus::Idle;
-            state.session.process_alive = false;
+        // 仅预览待提交快照与伴随事件，内存队列/待决审批延后至单事务落盘成功后再清空。
+        let (next, extra_events) = {
+            let state = live.inner.lock().await;
             let mut next = state.session.clone();
+            let mut extra_events = Vec::with_capacity(2);
+            if let Some(turn) = state.current_turn.as_ref() {
+                if turn.reset_context_on_finish {
+                    next.context_limit = 0;
+                }
+                if turn
+                    .compact
+                    .as_ref()
+                    .is_some_and(|compact| !compact.measured_post && compact.boundary_emitted)
+                {
+                    next.context_used = None;
+                }
+                let (duration_ms, wait_ms) = turn.timing();
+                extra_events.push(Event::TurnFinished {
+                    turn_id: turn.id.clone(),
+                    ok: false,
+                    interrupted: true,
+                    error: None,
+                    duration_ms,
+                    wait_ms,
+                    model: Some(turn.model_label.clone()),
+                    provider: Some(turn.provider),
+                    usage: None,
+                });
+            }
+            if !state.queue.is_empty() {
+                extra_events.push(Event::QueueUpdated { queue: Vec::new() });
+            }
+            next.status = SessionStatus::Idle;
+            next.process_alive = false;
             next.archived = true;
             next.pinned_at = None;
             next.unread = false;
             next.updated_at = now_ms();
-            (next, had_queue, interrupted)
+            (next, extra_events)
         };
-        let publish_result = async {
-            live.commit_archive(&self.engine, &next).await?;
-            if let Some(turn) = interrupted {
-                engine::publish(
-                    &self.engine,
-                    Some(session_id),
-                    Event::TurnFinished {
-                        turn_id: turn.turn_id,
-                        ok: false,
-                        interrupted: true,
-                        error: None,
-                        duration_ms: turn.duration_ms,
-                        wait_ms: turn.wait_ms,
-                        model: Some(turn.model_label),
-                        provider: Some(turn.provider),
-                        usage: None,
-                    },
-                )
-                .await?;
-            }
-            if had_queue {
-                engine::publish(
-                    &self.engine,
-                    Some(session_id),
-                    Event::QueueUpdated { queue: Vec::new() },
-                )
-                .await?;
-            }
-            Ok::<(), SessionError>(())
-        }
-        .await;
+        let publish_result = live
+            .commit_archive(&self.engine, &next, extra_events, true)
+            .await;
         self.evict_idle_live_if_unshared(session_id, &live).await;
-        publish_result?;
-        Ok(next)
+        publish_result
     }
 
     async fn evict_idle_live_if_unshared(
