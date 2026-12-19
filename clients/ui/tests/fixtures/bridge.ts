@@ -77,6 +77,7 @@ export function testConnectedState(
   return {
     state: "connected",
     server: testServerInfo(hubId, name),
+    link: null,
     latestSeq: 1,
     latencyMs: 3,
     via: "lan",

@@ -1,6 +1,6 @@
 // 浮层类积木：Portal 视口自适应弹层与菜单项、弹窗、提示条、大图预览。
 
-import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { Icon, type IconName } from "./Icon";
 import { Button } from "./controls";
@@ -179,10 +179,55 @@ export function MenuSep() {
 const FOCUSABLE_SELECTOR =
   'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
 
+const focusTrapStack: HTMLElement[] = [];
+
 function restoreFocus(el: Element | null) {
   if (el instanceof HTMLElement && el.isConnected) {
     el.focus({ preventScroll: true });
   }
+}
+
+/** 共享焦点陷阱：激活时自动移入焦点、拦截 Tab 在容器内循环并在退出时归还焦点；多层叠放仅顶层生效。 */
+export function useFocusTrap(containerRef: RefObject<HTMLElement | null>, active = true) {
+  useEffect(() => {
+    if (!active) return;
+    const container = containerRef.current;
+    if (!container) return;
+    const prevFocus = document.activeElement;
+    focusTrapStack.push(container);
+    if (!container.contains(prevFocus)) {
+      container.focus({ preventScroll: true });
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Tab" || e.defaultPrevented) return;
+      if (focusTrapStack[focusTrapStack.length - 1] !== container) return;
+      const nodes = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      if (nodes.length === 0) {
+        e.preventDefault();
+        container.focus({ preventScroll: true });
+        return;
+      }
+      const first = nodes[0]!;
+      const last = nodes[nodes.length - 1]!;
+      const cur = document.activeElement;
+      if (e.shiftKey) {
+        if (cur === first || !container.contains(cur) || cur === container) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (cur === last || !container.contains(cur)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      const idx = focusTrapStack.lastIndexOf(container);
+      if (idx >= 0) focusTrapStack.splice(idx, 1);
+      restoreFocus(prevFocus);
+    };
+  }, [containerRef, active]);
 }
 
 export function MenuItem(props: {
@@ -226,45 +271,17 @@ export function Dialog(props: {
   const backdropDownRef = useRef(false);
   const close = useRef(onClose);
   close.current = onClose;
+  useFocusTrap(dialogRef, true);
   useEffect(() => {
-    const prevFocus = document.activeElement;
-    const dlg = dialogRef.current;
-    if (dlg && !dlg.contains(prevFocus)) {
-      dlg.focus({ preventScroll: true });
-    }
     const offEscape = registerEscapeHandler(() => {
       close.current();
       return true;
     }, 1);
     return () => {
       offEscape();
-      restoreFocus(prevFocus);
     };
   }, []);
-  const onDialogKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.key !== "Tab") return;
-    const dlg = dialogRef.current;
-    if (!dlg) return;
-    const nodes = Array.from(dlg.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
-    if (nodes.length === 0) {
-      e.preventDefault();
-      dlg.focus({ preventScroll: true });
-      return;
-    }
-    const first = nodes[0]!;
-    const last = nodes[nodes.length - 1]!;
-    const active = document.activeElement;
-    if (e.shiftKey) {
-      if (active === first || !dlg.contains(active) || active === dlg) {
-        e.preventDefault();
-        last.focus();
-      }
-    } else if (active === last || !dlg.contains(active)) {
-      e.preventDefault();
-      first.focus();
-    }
-  };
-  return (
+  return createPortal(
     <div
       className={styles.ovl}
       onPointerDown={(e) => {
@@ -286,7 +303,6 @@ export function Dialog(props: {
         role="dialog"
         aria-modal="true"
         aria-label={props.title}
-        onKeyDown={onDialogKeyDown}
       >
         <span className={styles.sheetHandle} aria-hidden="true" />
         <div className={styles.dlgHead}>
@@ -298,7 +314,8 @@ export function Dialog(props: {
         <div className={styles.dlgBody}>{props.children}</div>
         {props.footer ? <div className={styles.dlgFoot}>{props.footer}</div> : null}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -364,21 +381,23 @@ export function Toasts(props: {
 
 export function Lightbox(props: { src: string; onClose: () => void; onDownload?: () => void }) {
   const { onClose, onDownload } = props;
+  const boxRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+  useFocusTrap(boxRef, true);
   useEffect(() => {
-    const prevFocus = document.activeElement;
     const offEscape = registerEscapeHandler(() => {
       closeRef.current();
       return true;
     }, 3);
     return () => {
       offEscape();
-      restoreFocus(prevFocus);
     };
   }, []);
-  return (
+  return createPortal(
     <div
+      ref={boxRef}
+      tabIndex={-1}
       className={styles.lightbox}
       role="dialog"
       aria-modal="true"
@@ -402,6 +421,7 @@ export function Lightbox(props: { src: string; onClose: () => void; onDownload?:
           <Icon name="x" size={18} />
         </button>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

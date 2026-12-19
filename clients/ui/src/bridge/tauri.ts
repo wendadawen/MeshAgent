@@ -21,6 +21,7 @@ import {
   saveAndroidFile,
 } from "./androidNative";
 import {
+  BRIDGE_EVENT_CHANNEL,
   registerHostResume,
   type BridgeEvent,
   type ClientBridge,
@@ -37,8 +38,6 @@ import {
   type UpdateConfig,
   type UpdateState,
 } from "./interface";
-
-const BRIDGE_EVENT_NAME = "mesh://bridge-event";
 
 function detectHostPlatform(): HostPlatform {
   const ua = navigator.userAgent;
@@ -187,7 +186,7 @@ export function createTauriBridge(): ClientBridge {
     subscribe(listener: (event: BridgeEvent) => void): () => void {
       let active = true;
       let unlisten: (() => void) | null = null;
-      const ready = listen<BridgeEvent>(BRIDGE_EVENT_NAME, (event) => {
+      const ready = listen<BridgeEvent>(BRIDGE_EVENT_CHANNEL, (event) => {
         if (!active) return;
         if (event.payload.kind === "stream_lagged") {
           void reconcileKeepAlive();

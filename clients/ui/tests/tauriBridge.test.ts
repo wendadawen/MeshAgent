@@ -133,6 +133,7 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
         latestSeq: 1,
         latencyMs: 3,
         via: "lan",
+        link: null,
       },
     });
 

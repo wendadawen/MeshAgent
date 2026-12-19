@@ -104,8 +104,8 @@ afterEach(() => {
 
 describe("P0/P1 对话与浮层核心修复", () => {
   it("TurnView 审批与提问透传 Promise，请求在途时真正禁用按钮防双击", async () => {
-    const decideGate = deferred<void>();
-    const answerGate = deferred<void>();
+    const decideGate = deferred<boolean>();
+    const answerGate = deferred<boolean>();
     const decideSpy = vi.spyOn(actions, "decide").mockImplementation(() => decideGate.promise);
     const answerSpy = vi.spyOn(actions, "answer").mockImplementation(() => answerGate.promise);
 
@@ -160,7 +160,7 @@ describe("P0/P1 对话与浮层核心修复", () => {
     fireEvent.click(optBtn);
     expect(answerSpy).toHaveBeenCalledTimes(1);
     expect(optBtn.disabled).toBe(true);
-    await act(async () => { decideGate.resolve(); answerGate.resolve(); await Promise.resolve(); });
+    await act(async () => { decideGate.resolve(true); answerGate.resolve(true); await Promise.resolve(); });
     await waitFor(() => expect(optBtn.disabled).toBe(false));
   });
 

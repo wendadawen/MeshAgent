@@ -19,6 +19,46 @@ interface Usage {
 }
 const recent = new Map<string, Usage>();
 
+/** 按 (hubId, sessionId) 维护离线水合代际号：线上加载、waiting_approval 清空、重连重置或删会话时递增作废旧回调。 */
+const hydrationGens = new Map<string, number>();
+let globalHydrationGen = 0;
+
+export interface HydrationToken {
+  global: number;
+  session: number;
+}
+
+const hydrationKey = (hubId: string, sessionId: string) => `${hubId}\0${sessionId}`;
+
+export function captureHydrationGen(hubId: string, sessionId: string): HydrationToken {
+  return {
+    global: globalHydrationGen,
+    session: hydrationGens.get(hydrationKey(hubId, sessionId)) ?? 0,
+  };
+}
+
+export function isHydrationCurrent(
+  hubId: string,
+  sessionId: string,
+  token: HydrationToken,
+): boolean {
+  return (
+    globalHydrationGen === token.global &&
+    (hydrationGens.get(hydrationKey(hubId, sessionId)) ?? 0) === token.session
+  );
+}
+
+export function invalidateSessionHydration(hubId: string | null, sessionId: string) {
+  if (!hubId) return;
+  const key = hydrationKey(hubId, sessionId);
+  hydrationGens.set(key, (hydrationGens.get(key) ?? 0) + 1);
+}
+
+export function invalidateAllHydrations() {
+  globalHydrationGen += 1;
+  hydrationGens.clear();
+}
+
 /** 保守估算字符串与事件对象开销；不重新序列化图片或扫描历史。 */
 function estimate(env: EventEnvelope) {
   const e = env.event;
@@ -86,6 +126,7 @@ export function touchTimeline(id: string) {
 export function forgetTimelines(next?: Timelines) {
   if (!next) {
     recent.clear();
+    invalidateAllHydrations();
     return;
   }
   for (const id of recent.keys()) if (!next[id]) recent.delete(id);
@@ -128,7 +169,7 @@ export function resumeTimeline(id: string, tl: Timeline): Timeline {
   const entry = recent.get(id);
   if (!entry) return tl;
   // 超限后拒绝在有缺口的时间线上继续推进游标，保留原快照直至首页重载完成。
-  if (entry.stale) return tl.loaded ? { ...tl, loaded: false, loadingMore: false } : tl;
+  if (entry.stale) return { ...tl, loaded: false, loadingMore: false };
   if (!entry.pending.length) return tl;
   const next = foldEvents(entry.pending, tl);
   if (next !== tl) {
@@ -176,7 +217,7 @@ export function applyTimelineBatch(
     if (next !== base) trackPage(id, events);
     return next;
   }
-  if (entry.stale) return tl;
+  if (entry.stale) return { ...tl, loaded: false, loadingMore: false };
   for (const env of events) {
     if (env.seq <= (entry.pending.at(-1)?.seq ?? tl.lastSeq)) continue;
     const bytes = estimate(env);
@@ -189,7 +230,7 @@ export function applyTimelineBatch(
     entry.pendingBytes += bytes;
     entry.pending.push(env);
   }
-  if (!entry.stale && events.some(decision) && entry.pending.every(controlOnly))
-    return resumeTimeline(id, tl);
+  if (entry.stale) return { ...tl, loaded: false, loadingMore: false };
+  if (events.some(decision) && entry.pending.every(controlOnly)) return resumeTimeline(id, tl);
   return tl;
 }

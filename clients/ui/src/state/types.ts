@@ -295,6 +295,7 @@ export type PendingItem =
       sessionId: string;
       ts: number;
       id: string;
+      tool: string;
       command: string;
       reason: string | null;
     }
@@ -303,6 +304,8 @@ export type PendingItem =
       sessionId: string;
       ts: number;
       id: string;
+      items: QuestionItem[];
+      deferred: boolean;
       prompt: string;
       options: QuestionOption[];
     };

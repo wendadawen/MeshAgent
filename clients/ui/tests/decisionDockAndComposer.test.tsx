@@ -96,6 +96,7 @@ beforeEach(() => {
       latestSeq: 0,
       latencyMs: 1,
       via: "lan",
+      link: null,
     },
     providers: PROVIDERS,
     drafts: {},

@@ -1,6 +1,6 @@
 // 多题提问 1/N 步进向导：单选 200ms 自动翻下一页（末题留给确认）、数字键 1–9 直选（纯展示）。
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { QuestionItem } from "../protocol";
 import { Button } from "./controls";
 import { Icon } from "./Icon";
@@ -43,12 +43,18 @@ export function QuestionStepper(props: {
   autoAdvanceMs?: number;
   /** 仅当为当前活跃待处理卡（如停靠或独立挂载）时绑定数字快捷键 1–9。 */
   enableHotkeys?: boolean;
+  /** 聚焦输入框时数字快捷键的修饰键文案（按平台传 "⌥" 或 "Alt+"，默认 "Alt+"）。 */
+  altKeyLabel?: string;
 }) {
   const { items, draft, onDraftChange, submitting, onSubmit, enableHotkeys = true } = props;
+  const altKeyLabel = props.altKeyLabel ?? "Alt+";
   const autoAdvanceMs = props.autoAdvanceMs ?? DEFAULT_AUTO_ADVANCE_MS;
   const total = items.length;
   const safeStep = Math.min(Math.max(0, draft.step), Math.max(0, total - 1));
   const item = items[safeStep];
+  const baseId = useId();
+  const panelId = `${baseId}-panel`;
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const advanceTimerRef = useRef<number | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const [customFocused, setCustomFocused] = useState(false);
@@ -141,7 +147,19 @@ export function QuestionStepper(props: {
 
   if (!item) return null;
   const sel = draft.picked[item.id] ?? [];
-  const hintPrefix = customFocused ? "⌥" : "";
+  const hintPrefix = customFocused ? altKeyLabel : "";
+
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    let next: number | null = null;
+    if (e.key === "ArrowRight") next = (idx + 1) % total;
+    else if (e.key === "ArrowLeft") next = (idx - 1 + total) % total;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = total - 1;
+    if (next === null) return;
+    e.preventDefault();
+    goStep(next);
+    tabRefs.current[next]?.focus({ preventScroll: true });
+  };
 
   return (
     <div ref={rootRef} className={styles.wrap} data-question-stepper="true">
@@ -163,12 +181,19 @@ export function QuestionStepper(props: {
               return (
                 <button
                   key={it.id}
+                  ref={(el) => {
+                    tabRefs.current[idx] = el;
+                  }}
+                  id={`${baseId}-tab-${idx}`}
                   type="button"
                   role="tab"
+                  tabIndex={idx === safeStep ? 0 : -1}
                   aria-selected={idx === safeStep}
+                  aria-controls={panelId}
                   aria-label={`第 ${idx + 1} 题`}
                   className={cls}
                   onClick={() => goStep(idx)}
+                  onKeyDown={(e) => handleTabKeyDown(e, idx)}
                 />
               );
             })}
@@ -176,62 +201,69 @@ export function QuestionStepper(props: {
         </div>
       ) : null}
 
-      <div className={styles.question}>
-        {item.prompt}
-        {item.multi_select ? <span className={styles.multiTag}>多选</span> : null}
-      </div>
-
-      {item.options.length > 0 ? (
-        <div className={styles.options}>
-          {item.options.map((o, idx) => {
-            const on = sel.includes(o.id);
-            const hotkey = idx < 9 ? `${hintPrefix}${idx + 1}` : null;
-            return (
-              <button
-                key={o.id}
-                type="button"
-                disabled={submitting}
-                aria-label={o.label}
-                aria-pressed={on}
-                className={on ? `${styles.option} ${styles.optionOn}` : styles.option}
-                onClick={() => selectOption(item, o.id)}
-              >
-                <span className={item.multi_select ? styles.optCheck : styles.optRadio}>
-                  {on ? <Icon name="check" size={11} /> : null}
-                </span>
-                <span className={styles.optLabel}>{o.label}</span>
-                {hotkey ? (
-                  <kbd className={styles.kbd} aria-hidden="true">
-                    {hotkey}
-                  </kbd>
-                ) : null}
-              </button>
-            );
-          })}
+      <div
+        id={total > 1 ? panelId : undefined}
+        role={total > 1 ? "tabpanel" : undefined}
+        aria-labelledby={total > 1 ? `${baseId}-tab-${safeStep}` : undefined}
+        className={styles.panel}
+      >
+        <div className={styles.question}>
+          {item.prompt}
+          {item.multi_select ? <span className={styles.multiTag}>多选</span> : null}
         </div>
-      ) : null}
 
-      <input
-        className={styles.input}
-        value={draft.customs[item.id] ?? ""}
-        disabled={submitting}
-        placeholder="补充说明"
-        onFocus={() => setCustomFocused(true)}
-        onBlur={() => setCustomFocused(false)}
-        onChange={(e) => {
-          clearAdvanceTimer();
-          onDraftChange({ customs: { ...draft.customs, [item.id]: e.target.value } });
-        }}
-        onCompositionStart={ime.onCompositionStart}
-        onCompositionEnd={ime.onCompositionEnd}
-        onKeyDown={(e) => {
-          if (ime.shouldIgnoreKeyDown(e)) return;
-          if (isPlainEnter(e) && isLast && hasAnyAnswer) {
-            e.preventDefault();
-            submitAll();
-          }
-        }}
-      />
+        {item.options.length > 0 ? (
+          <div className={styles.options}>
+            {item.options.map((o, idx) => {
+              const on = sel.includes(o.id);
+              const hotkey = idx < 9 ? `${hintPrefix}${idx + 1}` : null;
+              return (
+                <button
+                  key={o.id}
+                  type="button"
+                  disabled={submitting}
+                  aria-label={o.label}
+                  aria-pressed={on}
+                  className={on ? `${styles.option} ${styles.optionOn}` : styles.option}
+                  onClick={() => selectOption(item, o.id)}
+                >
+                  <span className={item.multi_select ? styles.optCheck : styles.optRadio}>
+                    {on ? <Icon name="check" size={11} /> : null}
+                  </span>
+                  <span className={styles.optLabel}>{o.label}</span>
+                  {hotkey ? (
+                    <kbd className={styles.kbd} aria-hidden="true">
+                      {hotkey}
+                    </kbd>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+
+        <input
+          className={styles.input}
+          value={draft.customs[item.id] ?? ""}
+          disabled={submitting}
+          placeholder="补充说明"
+          onFocus={() => setCustomFocused(true)}
+          onBlur={() => setCustomFocused(false)}
+          onChange={(e) => {
+            clearAdvanceTimer();
+            onDraftChange({ customs: { ...draft.customs, [item.id]: e.target.value } });
+          }}
+          onCompositionStart={ime.onCompositionStart}
+          onCompositionEnd={ime.onCompositionEnd}
+          onKeyDown={(e) => {
+            if (ime.shouldIgnoreKeyDown(e)) return;
+            if (isPlainEnter(e) && isLast && hasAnyAnswer) {
+              e.preventDefault();
+              submitAll();
+            }
+          }}
+        />
+      </div>
 
       <div className={styles.footer}>
         {total > 1 ? (

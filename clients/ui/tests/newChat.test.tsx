@@ -52,6 +52,7 @@ beforeEach(() => {
       latestSeq: 0,
       latencyMs: 0,
       via: "lan",
+      link: null,
     },
   });
   usePrefs.setState({ last: { permission: "auto", dir: null }, lastByHub: {} });

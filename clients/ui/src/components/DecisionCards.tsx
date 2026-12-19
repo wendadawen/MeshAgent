@@ -146,6 +146,8 @@ export function QuestionCard(props: {
   onDraftChange?: (patch: Partial<QuestionDraftState>) => void;
   autoAdvanceMs?: number;
   enableHotkeys?: boolean;
+  /** 聚焦输入框时数字快捷键的修饰键文案（按平台传 "⌥" 或 "Alt+"，默认 "Alt+"）。 */
+  altKeyLabel?: string;
   onAnswer?: (answer: string) => void | Promise<unknown>;
 }) {
   const { busy: submitting, run } = useSubmitLock();
@@ -247,7 +249,8 @@ export function QuestionCard(props: {
   const cls = [styles.card, styles.ask, props.docked ? styles.docked : ""]
     .filter(Boolean)
     .join(" ");
-  const hintPrefix = inputFocused ? "⌥" : "";
+  const altKeyLabel = props.altKeyLabel ?? "Alt+";
+  const hintPrefix = inputFocused ? altKeyLabel : "";
 
   return (
     <div
@@ -331,6 +334,7 @@ export function QuestionCard(props: {
           submitting={submitting}
           autoAdvanceMs={props.autoAdvanceMs}
           enableHotkeys={props.enableHotkeys}
+          altKeyLabel={altKeyLabel}
           onSubmit={(text) => run(() => props.onAnswer?.(text))}
         />
       )}

@@ -12,6 +12,9 @@ import type {
   ServerInfo,
 } from "../protocol";
 
+/** 原生宿主推给前端的统一桥接事件通道名（与 crates/connector 保持单一真源）。 */
+export const BRIDGE_EVENT_CHANNEL = "mesh://bridge-event";
+
 /** 本机可用的外部工作区编辑器，由原生壳固定映射到对应应用。 */
 export type WorkspaceEditor = "vscode" | "cursor";
 
@@ -31,8 +34,8 @@ export interface HubEntry {
 /** 修改单个 Hub 本机网络偏好的入参（未传字段保持不变）。 */
 export interface HubNetworkPatch {
   networkMode?: NetworkMode;
-  /** 空字符串表示清空本地保存的中继地址。 */
-  relayUrl?: string;
+  /** 空字符串或 null 表示清空本地保存的中继地址。 */
+  relayUrl?: string | null;
 }
 
 /** Hub 连接状态快照（`reason` 为 Hub 拒绝连接的原因，如凭证已被撤销；主动断开时为 null）。 */
@@ -42,7 +45,7 @@ export type HubConnectionState =
   | {
       state: "connected";
       server: ServerInfo;
-      link?: LinkInfo | null;
+      link: LinkInfo | null;
       latestSeq: number;
       latencyMs: number | null;
       via: ConnectionVia;
@@ -66,7 +69,7 @@ export type BridgeEvent =
   | { kind: "state_changed"; hubId: string; connection: HubConnectionState }
   | { kind: "envelope"; hubId: string; envelope: EventEnvelope }
   | { kind: "envelope_batch"; hubId: string; envelopes: EventEnvelope[] }
-  | { kind: "stream_lagged" }
+  | { kind: "stream_lagged"; hubId?: string }
   | { kind: "update_changed"; update: UpdateState }
   | { kind: "notification_clicked"; target: NotifyTarget };
 

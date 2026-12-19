@@ -168,12 +168,12 @@ describe("P1-D4: MermaidBlock 配置键、串行队列与离屏错误容器清�
 describe("P1-D6a & P1-D6b: Dialog 遮罩防穿透与 SearchableSelect 返回键拦截", () => {
   it("Dialog 仅在遮罩起手并点击遮罩时关闭，防止触控穿透和拖选出界误关", () => {
     const onClose = vi.fn();
-    const { container } = render(
+    const { baseElement } = render(
       <Dialog title="测试弹窗" onClose={onClose}>
         <p>正文内容</p>
       </Dialog>,
     );
-    const backdrop = container.firstElementChild as HTMLElement;
+    const backdrop = baseElement.querySelector('[role="dialog"]')?.parentElement as HTMLElement;
     const content = screen.getByText("正文内容");
 
     // 仅 pointerDown 不应立即卸载遮罩

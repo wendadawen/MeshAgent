@@ -388,7 +388,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
 
     openDialog({ kind: "addHub" });
     const view = render(<Dialogs />);
-    expect(view.container.textContent).toContain("添加 Hub");
+    expect(view.baseElement.textContent).toContain("添加 Hub");
 
     fireEvent.click(view.getByRole("button", { name: "扫码" }));
     expect(view.getByRole("dialog", { name: "扫码配对" })).toBeTruthy();

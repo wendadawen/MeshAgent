@@ -1,4 +1,4 @@
-// 界面统一的时间、时长、token、路径与模型名格式（纯函数，格式见 UI_SPEC）。
+// 界面统一的时间、时长、token、路径与模型名格式（纯函数）。
 
 import type { ModelInfo, ProviderKind, Session, SessionStatus } from "./types";
 
@@ -74,13 +74,13 @@ export function idleCountdownText(
   lastActiveAt: number,
   now: number,
   idleMinutes: number | null,
-  _style?: "dot" | "compact",
+  style?: "dot" | "compact",
 ): string {
   if (status === "running" || status === "waiting_approval") {
     return "运行中";
   }
   const idleMs = Math.max(0, now - lastActiveAt);
-  const compact = _style === "compact";
+  const compact = style === "compact";
   const elapsed = compact ? compactDuration(idleMs) : duration(idleMs);
   const base = compact ? elapsed : `闲置 ${elapsed}`;
   if (!idleMinutes || idleMinutes <= 0) return base;

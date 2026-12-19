@@ -7,7 +7,14 @@ import { errorText, reportError, toError, unexpected } from "./errors";
 import { readTimelineCache, scheduleTimelineCacheWrite } from "./offlineCache";
 import { expectReply } from "./rpc";
 import { loadingBuffers, resumeVisibleTimeline, useMesh, type LoadingBuffer } from "./store";
-import { touchTimeline, trackPage, pruneTimelines } from "./timelineCache";
+import {
+  captureHydrationGen,
+  invalidateSessionHydration,
+  isHydrationCurrent,
+  pruneTimelines,
+  touchTimeline,
+  trackPage,
+} from "./timelineCache";
 import {
   EMPTY_TIMELINE,
   foldEvents,
@@ -51,12 +58,20 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
   const s0 = useMesh.getState();
   if (!s0.hubId || s0.timelines[sessionId]?.loaded || loadingBuffers.has(sessionId)) return;
   const targetHubId = s0.hubId;
-  if (!s0.timelines[sessionId]) {
-    // 切换至尚未加载的会话时异步水合离线快照，仅在尚未到达线上真源时填充避免覆盖新数据。
+  const targetSess = s0.sessions.find((x) => x.id === sessionId);
+  if (!s0.timelines[sessionId] && targetSess?.status !== "waiting_approval") {
+    // 切换至尚未加载的会话时异步水合离线快照，绑定 (hubId, sessionId) 水合代际防过期回包覆写。
+    const hydrationToken = captureHydrationGen(targetHubId, sessionId);
     void readTimelineCache(targetHubId, sessionId).then((snap) => {
-      if (!snap || !isHubEpoch(epoch)) return;
+      if (
+        !snap ||
+        !isHubEpoch(epoch) ||
+        !isHydrationCurrent(targetHubId, sessionId, hydrationToken)
+      )
+        return;
       useMesh.setState((s) => {
         if (s.hubId !== targetHubId || s.timelines[sessionId]) return s;
+        if (s.sessions.find((x) => x.id === sessionId)?.status === "waiting_approval") return s;
         return { timelines: { ...s.timelines, [sessionId]: snap.timeline } };
       });
     });
@@ -101,12 +116,14 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
         loadingMore: false,
         loadEarlierFailed: false,
       };
+      // 线上历史已就位：先作废该会话未结算的旧离线水合，并在 setState 外统计页体积避免 updater 副作用。
+      invalidateSessionHydration(targetHubId, sessionId);
+      trackPage(sessionId, detail.events, true);
+      trackPage(
+        sessionId,
+        buffer.events.filter((e) => e.event.type !== "collab_turn_updated" && e.seq > detailSeq),
+      );
       useMesh.setState((s) => {
-        trackPage(sessionId, detail.events, true);
-        trackPage(
-          sessionId,
-          buffer.events.filter((e) => e.seq > base.lastSeq),
-        );
         const merged = pruneTimelines({ ...s.timelines, [sessionId]: timeline }, s.activeId);
         const { [sessionId]: _errCleared, ...restErrors } = s.sessionLoadErrors;
         const sessions =
@@ -224,17 +241,20 @@ export async function loadEarlier(sessionId: string) {
       failed = true;
       throw unexpected(detail);
     }
-    useMesh.setState((s) => {
-      const latest = s.timelines[sessionId];
-      if (!latest || !latest.loadingMore || latest.firstSeq !== beforeSeq) return s;
+    const latest = useMesh.getState().timelines[sessionId];
+    if (latest && latest.loadingMore && latest.firstSeq === beforeSeq) {
       applied = true;
       const next = prependOlderEvents(detail.events, detail.has_more, latest);
       trackPage(
         sessionId,
-        detail.events.filter((e) => e.seq < beforeSeq),
+        detail.events.filter((e) => e.event.type !== "collab_turn_updated" && e.seq < beforeSeq),
       );
-      return { timelines: pruneTimelines({ ...s.timelines, [sessionId]: next }, s.activeId) };
-    });
+      useMesh.setState((s) => {
+        const cur = s.timelines[sessionId];
+        if (!cur || !cur.loadingMore || cur.firstSeq !== beforeSeq) return s;
+        return { timelines: pruneTimelines({ ...s.timelines, [sessionId]: next }, s.activeId) };
+      });
+    }
   } catch (err) {
     failed = true;
     if (ownsPage()) reportError(err);

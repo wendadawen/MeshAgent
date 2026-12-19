@@ -72,7 +72,7 @@
   box-shadow: inset 0 0 0 2px var(--color-accent-ring);
 }
 
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .clear:hover {
     color: var(--color-text);
     background: var(--color-hover);

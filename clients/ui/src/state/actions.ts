@@ -442,40 +442,46 @@ export { interruptAll };
 
 const inFlightRequests = new Set<string>();
 
-export function decide(sessionId: string, approvalId: string, decision: ApprovalDecision) {
+export function decide(
+  sessionId: string,
+  approvalId: string,
+  decision: ApprovalDecision,
+): Promise<boolean> {
   return withLock(
     inFlightRequests,
     `${currentHubEpoch()}:approval:${sessionId}:${approvalId}`,
-    undefined,
+    false,
     () => {
       clearNotificationTarget();
-      return run(() =>
-        mutate({
+      return runEpoch(async () => {
+        await mutate({
           type: "respond_approval",
           session_id: sessionId,
           approval_id: approvalId,
           decision,
-        }),
-      );
+        });
+        return true;
+      }, false);
     },
   );
 }
 
-export function answer(sessionId: string, questionId: string, text: string) {
+export function answer(sessionId: string, questionId: string, text: string): Promise<boolean> {
   return withLock(
     inFlightRequests,
     `${currentHubEpoch()}:question:${sessionId}:${questionId}`,
-    undefined,
+    false,
     () => {
       clearNotificationTarget();
-      return run(() =>
-        mutate({
+      return runEpoch(async () => {
+        await mutate({
           type: "respond_question",
           session_id: sessionId,
           question_id: questionId,
           answer: text,
-        }),
-      );
+        });
+        return true;
+      }, false);
     },
   );
 }

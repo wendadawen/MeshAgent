@@ -44,6 +44,7 @@ beforeEach(() => {
       latestSeq: 1,
       latencyMs: 5,
       via: "lan",
+      link: null,
     },
     currentLink: null,
   });

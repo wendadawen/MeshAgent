@@ -188,7 +188,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
       ],
       questions: [],
     });
-    const decideSpy = vi.spyOn(actionsMod, "decide").mockResolvedValue(undefined);
+    const decideSpy = vi.spyOn(actionsMod, "decide").mockResolvedValue(true);
     const sessions = [
       makeSession({ id: "p1", title: "普通1", cwd: "/tmp/app" }),
       makeSession({ id: "p2", title: "普通2", cwd: "/tmp/app" }),

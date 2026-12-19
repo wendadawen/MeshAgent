@@ -75,6 +75,7 @@ beforeEach(() => {
       latestSeq: 7,
       latencyMs: 1,
       via: "lan",
+      link: null,
     },
   });
   vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });

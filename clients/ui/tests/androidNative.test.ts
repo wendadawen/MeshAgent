@@ -64,6 +64,7 @@ function makeConnected(hubId: string, name: string): HubConnectionState {
     latestSeq: 1,
     latencyMs: 5,
     via: "lan",
+    link: null,
   };
 }
 

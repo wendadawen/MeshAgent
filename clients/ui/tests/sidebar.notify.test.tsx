@@ -301,12 +301,12 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     // AddHubDialog 空提交就地报错且不弹 Toast
     useMesh.setState({ toasts: [] });
     const dlg = render(<AddHubDialog />);
-    const connectBtn = Array.from(dlg.container.querySelectorAll("button")).find(
+    const connectBtn = Array.from(dlg.baseElement.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "连接",
     );
     expect(connectBtn).toBeDefined();
     if (connectBtn) fireEvent.click(connectBtn);
-    expect(dlg.container.querySelector('[role="alert"]')?.textContent).toBe("请输入配对码");
+    expect(dlg.baseElement.querySelector('[role="alert"]')?.textContent).toBe("请输入配对码");
     expect(useMesh.getState().toasts).toHaveLength(0);
     dlg.unmount();
   });

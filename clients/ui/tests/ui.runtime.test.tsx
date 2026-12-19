@@ -144,6 +144,7 @@ beforeEach(() => {
       latestSeq: 1,
       latencyMs: 5,
       via: "lan",
+      link: null,
     },
     currentLink: SAMPLE_LINKS[0] ?? null,
     links: SAMPLE_LINKS,

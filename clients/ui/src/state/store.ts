@@ -21,6 +21,7 @@ import { EMPTY_MODEL_PREFS } from "./modelPrefs";
 import {
   applyTimelineBatch,
   forgetTimelines,
+  invalidateSessionHydration,
   pruneTimelines,
   resumeTimeline,
   touchTimeline,
@@ -215,7 +216,16 @@ const ERROR_TOAST_MS = 4000;
 const TOAST_MAX = 3;
 let toastSeq = 0;
 
-/** 弹出提示；错误与轻回执在语义和视觉上分离，带原始说明的错误不自动消失需手动关闭。 */
+function appendCappedToast(list: Toast[], item: Toast): Toast[] {
+  const next = [...list, item];
+  while (next.length > TOAST_MAX) {
+    const dropIdx = next.slice(0, -1).findIndex((entry) => !entry.action);
+    next.splice(dropIdx >= 0 ? dropIdx : 0, 1);
+  }
+  return next;
+}
+
+/** 弹出提示；全局最多同屏显示 3 条（普通 + 通知合并封顶），带原始说明的错误不自动消失需手动关闭。 */
 export function toast(
   text: string,
   icon: ToastIcon = "check",
@@ -225,13 +235,7 @@ export function toast(
 ) {
   const id = (toastSeq += 1);
   const item = { id, text, icon, tone, detail, action };
-  useMesh.setState((s) => {
-    const active = s.toasts.filter((entry) => entry.action);
-    const notices = s.toasts.filter((entry) => !entry.action);
-    return {
-      toasts: action ? [...s.toasts, item] : [...active, ...[...notices, item].slice(-TOAST_MAX)],
-    };
-  });
+  useMesh.setState((s) => ({ toasts: appendCappedToast(s.toasts, item) }));
   if (!detail && !action) {
     window.setTimeout(() => dismissToast(id), tone === "error" ? ERROR_TOAST_MS : TOAST_MS);
   }
@@ -274,6 +278,8 @@ export function upsertFreshSession(list: Session[], incoming: Session): Session[
 
 /** 重连时合并会话列表：按 updated_at 保留较新元数据与在途新建会话，并仅让等待态会话重拉详情。 */
 export function restoreSessionList(list: Session[], listToken?: number) {
+  const invalidatedIds = new Set<string>();
+  const currentHubId = useMesh.getState().hubId;
   useMesh.setState((s) => {
     const localById = new Map(s.sessions.map((x) => [x.id, x]));
     const incomingIds = new Set<string>();
@@ -290,6 +296,7 @@ export function restoreSessionList(list: Session[], listToken?: number) {
         mergedList.push(local);
       } else {
         localCreatedSeq.delete(local.id);
+        invalidatedIds.add(local.id);
       }
     }
     const sessions = sortSessions(mergedList);
@@ -299,6 +306,7 @@ export function restoreSessionList(list: Session[], listToken?: number) {
     for (const session of [...s.sessions, ...sessions]) {
       if (session.status === "waiting_approval") {
         delete timelines[session.id];
+        invalidatedIds.add(session.id);
         const pending = loadingBuffers.get(session.id);
         if (pending) pending.stale = true;
       }
@@ -322,6 +330,7 @@ export function restoreSessionList(list: Session[], listToken?: number) {
           : (sessions.find((x) => !x.archived && !x.parent_id)?.id ?? null),
     };
   });
+  for (const sid of invalidatedIds) invalidateSessionHydration(currentHubId, sid);
 }
 
 export interface LoadingBuffer {
@@ -414,6 +423,15 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
     }
   }
   if (regular.length === 0) return alerts;
+  const activeHubId = useMesh.getState().hubId;
+  for (const env of regular) {
+    if (
+      env.event.type === "session_updated" &&
+      (env.event.session.status === "waiting_approval" || env.event.session.archived)
+    ) {
+      invalidateSessionHydration(activeHubId, env.event.session.id);
+    }
+  }
   useMesh.setState((s) => {
     const batchSessions = new SessionBatch(s.sessions);
     let {

@@ -102,7 +102,7 @@
   align-items: center;
   gap: var(--space-1);
   margin-left: auto;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-3);
   white-space: nowrap;
 }
@@ -130,7 +130,7 @@
 
 .question {
   margin: var(--space-3) 0 var(--space-3);
-  font-size: var(--fs-md);
+  font-size: var(--fs-ui);
 }
 
 .questionDone {
@@ -243,6 +243,10 @@
 }
 
 @media (pointer: coarse) {
+  .kbd {
+    display: none;
+  }
+
   .collapseBtn,
   .collapseBtnInline {
     min-width: var(--touch-target);

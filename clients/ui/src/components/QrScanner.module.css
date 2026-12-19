@@ -35,7 +35,7 @@
 }
 
 .title {
-  font-size: var(--fs-md);
+  font-size: var(--fs-ui);
   font-weight: 600;
 }
 
@@ -101,7 +101,7 @@
 }
 
 .errorBox h3 {
-  font-size: var(--fs-md);
+  font-size: var(--fs-ui);
   font-weight: 600;
 }
 

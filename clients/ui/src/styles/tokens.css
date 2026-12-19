@@ -56,8 +56,15 @@
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
 
+  --z-base: 1;
+  --z-pane: 2;
+  --z-pane-top: 3;
   --z-dock: 4;
+  --z-panel-inline: 4;
   --z-top: 5;
+  --z-side: 6;
+  --z-web-overlay: 6;
+  --z-resize: 11;
   --z-drag: 12;
   --z-dialog: 60;
   --z-popover: 65;

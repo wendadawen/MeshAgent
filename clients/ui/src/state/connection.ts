@@ -51,7 +51,7 @@ import {
   toast,
   useMesh,
 } from "./store";
-import { forgetTimelines } from "./timelineCache";
+import { forgetTimelines, invalidateAllHydrations } from "./timelineCache";
 import type { Timeline } from "./types";
 import { clearWebTargetSyncState } from "./ui";
 import { initUpdater, onUpdateEvent } from "./updater";
@@ -91,6 +91,7 @@ function resetHubEpoch(drainMode: "discard" | "sync_only" = "discard") {
   clearCollabRefreshes();
   clearHubFlights();
   clearReconnectGrace();
+  invalidateAllHydrations();
   const epoch = rpc.bumpHubEpoch();
   clearQuotaThrottle();
   return epoch;
@@ -110,14 +111,21 @@ export function startConnection(b: ClientBridge): () => void {
   notifyNav.resetNotificationTarget();
   clearAllNotifyToasts();
   alertBatch.reset();
-  setNotifyToastNavigator((target) => {
-    if (notifyNav.receiveNotificationClick(target, connectFromNotification, rpc.currentHubEpoch)) {
+  const handleNotificationClick = (target: unknown) => {
+    const ok = notifyNav.receiveNotificationClick(
+      target,
+      connectFromNotification,
+      rpc.currentHubEpoch,
+    );
+    if (ok) {
       const opened = useMesh.getState().activeId;
       if (opened && useMesh.getState().collabDirty[opened]) {
         void refreshCollabIfDirty(opened, rpc.currentHubEpoch());
       }
     }
-  });
+    return ok;
+  };
+  setNotifyToastNavigator(handleNotificationClick);
   const pending: EventEnvelope[] = [];
   let pendingHubId: string | null = null;
   let pendingEpoch = 0;
@@ -161,20 +169,9 @@ export function startConnection(b: ClientBridge): () => void {
   const off = b.subscribe((event) => {
     if (!rpc.isGeneration(gen)) return;
     if (event.kind === "update_changed") return onUpdateEvent(event.update);
-    if (event.kind === "stream_lagged") return onStreamLagged();
+    if (event.kind === "stream_lagged") return onStreamLagged(event.hubId);
     if (event.kind === "notification_clicked") {
-      if (
-        notifyNav.receiveNotificationClick(
-          event.target,
-          connectFromNotification,
-          rpc.currentHubEpoch,
-        )
-      ) {
-        const opened = useMesh.getState().activeId;
-        if (opened && useMesh.getState().collabDirty[opened]) {
-          void refreshCollabIfDirty(opened, rpc.currentHubEpoch());
-        }
-      }
+      handleNotificationClick(event.target);
       return;
     }
     if (event.hubId !== useMesh.getState().hubId) return;
@@ -235,6 +232,9 @@ export function startConnection(b: ClientBridge): () => void {
     }
     for (const [sid, draft] of Object.entries(state.drafts)) {
       if (prev.drafts[sid] !== draft) persistHubDraft(state.hubId, sid, draft.text);
+    }
+    for (const sid of Object.keys(prev.drafts)) {
+      if (!(sid in state.drafts)) persistHubDraft(state.hubId, sid, "");
     }
   });
   useMesh.setState({
@@ -577,10 +577,10 @@ function onConnection(next: HubConnectionState) {
   }
 }
 
-/** 桥接广播溢出导致漏帧时，清理当前 Hub 过期通知 Toast、原地保留旧画面并触发全量对账重拉。 */
-function onStreamLagged() {
+/** 桥接广播溢出导致漏帧时，仅处理归属当前 Hub 的漏帧事件：清过期通知、原地保旧画面并全量对账重拉。 */
+function onStreamLagged(laggedHubId?: string) {
   const hubId = useMesh.getState().hubId;
-  if (!hubId) return;
+  if (!hubId || (laggedHubId && laggedHubId !== hubId)) return;
   dismissNotifyToastsForHub(hubId);
   announceAlerts(rpc.getBridge(), alertBatch.flushCatchup(hubId));
   markLiveStateStaleForRecovery();

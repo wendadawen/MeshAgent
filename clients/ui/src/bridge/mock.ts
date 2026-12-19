@@ -443,8 +443,8 @@ export function createMockBridge(
     requestIgnoreBatteryOptimizations: noop,
     requestCamera: okTrue,
     openExternal: async (url) => void window.open(url, "_blank", "noopener,noreferrer"),
-    getUpdateState: async () => ({ status: "idle", current: "0.1.0" }),
-    checkUpdate: async () => ({ status: "up_to_date", current: "0.1.0" }),
+    getUpdateState: async () => ({ status: "idle", current: hub.server().version }),
+    checkUpdate: async () => ({ status: "up_to_date", current: hub.server().version }),
     installUpdate: noop,
     getUpdateConfig: async () => updateConfig,
     setUpdateConfig: async (input) => (

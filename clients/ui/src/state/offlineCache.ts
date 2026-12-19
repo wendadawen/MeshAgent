@@ -2,49 +2,38 @@
 // 内置 schemaVersion 校验与损坏自愈、有界 LRU 淘汰、体积截断与无 IndexedDB 环境静默降级。
 
 import { cleanId } from "./format";
-import type { Entry, ImageAttachment, Part, Session, Timeline, TurnEntry } from "./types";
+import {
+  CACHE_DB_NAME,
+  CACHE_SCHEMA_VERSION,
+  MAX_SESSIONS_IN_SHELL,
+  MAX_TIMELINES_PER_HUB,
+  MAX_TOTAL_TIMELINES,
+  OFFLINE_CACHE_LIMITS,
+  compactTimelineForCache,
+  isValidShellSnapshot,
+  isValidTimelineSnapshot,
+  type HubShellSnapshot,
+  type TimelineSnapshot,
+  type TimelineSnapshotMeta,
+} from "./offlineCacheCodec";
+import type { Session, Timeline } from "./types";
 
-export const CACHE_DB_NAME = "meshagent-offline-cache";
-export const CACHE_SCHEMA_VERSION = 2;
+export {
+  CACHE_DB_NAME,
+  CACHE_SCHEMA_VERSION,
+  OFFLINE_CACHE_LIMITS,
+  compactTimelineForCache,
+  type HubShellSnapshot,
+  type TimelineSnapshot,
+  type TimelineSnapshotMeta,
+};
 
 const SHELL_STORE = "shells";
 const TIMELINE_STORE = "timelines";
 const TIMELINE_META_STORE = "timeline_meta";
 
-const MAX_SESSIONS_IN_SHELL = 200;
-const MAX_TIMELINES_PER_HUB = 16;
-const MAX_TOTAL_TIMELINES = 32;
-const MAX_TIMELINE_ENTRIES = 60;
-const MAX_IMAGE_BASE64_CHARS = 1024;
-const MAX_TEXT_CHARS = 8192;
-const MAX_SERIALIZED_BYTES = 256 * 1024;
-
 const SHELL_WRITE_DEBOUNCE_MS = 250;
 const TIMELINE_WRITE_DEBOUNCE_MS = 350;
-
-export interface HubShellSnapshot {
-  schemaVersion: number;
-  hubId: string;
-  sessions: Session[];
-  lastActiveId: string | null;
-  updatedAt: number;
-}
-
-export interface TimelineSnapshot {
-  schemaVersion: number;
-  key: string;
-  hubId: string;
-  sessionId: string;
-  timeline: Timeline;
-  updatedAt: number;
-}
-
-export interface TimelineSnapshotMeta {
-  key: string;
-  hubId: string;
-  sessionId: string;
-  updatedAt: number;
-}
 
 export interface OfflineCacheBackend {
   readShell(hubId: string): Promise<HubShellSnapshot | null>;
@@ -96,9 +85,17 @@ function deleteDatabase(factory: IDBFactory, name: string): Promise<void> {
   });
 }
 
+class IndexedDbBlockedError extends Error {
+  constructor() {
+    super("IndexedDB open blocked");
+    this.name = "IndexedDbBlockedError";
+  }
+}
+
 function openIndexedDb(factory: IDBFactory, name: string, version: number): Promise<IDBDatabase> {
   return new Promise((res, rej) => {
     const req = factory.open(name, version);
+    let settled = false;
     req.onupgradeneeded = () => {
       const db = req.result;
       for (const s of Array.from(db.objectStoreNames)) db.deleteObjectStore(s);
@@ -109,13 +106,28 @@ function openIndexedDb(factory: IDBFactory, name: string, version: number): Prom
       meta.createIndex("hubId", "hubId", { unique: false });
       meta.createIndex("updatedAt", "updatedAt", { unique: false });
     };
-    req.onsuccess = () => res(req.result);
-    req.onerror = () => rej(req.error ?? new Error("IndexedDB open failed"));
-    req.onblocked = () => rej(new Error("IndexedDB open blocked"));
+    req.onsuccess = () => {
+      if (settled) {
+        req.result.close();
+        return;
+      }
+      settled = true;
+      res(req.result);
+    };
+    req.onerror = () => {
+      if (settled) return;
+      settled = true;
+      rej(req.error ?? new Error("IndexedDB open failed"));
+    };
+    req.onblocked = () => {
+      if (settled) return;
+      settled = true;
+      rej(new IndexedDbBlockedError());
+    };
   });
 }
 
-/** 创建基于浏览器原生 IndexedDB 的后端；异常或版本冲突时自动清库重建一次，失败静默降级。 */
+/** 创建基于浏览器原生 IndexedDB 的后端；区分临时阻断与真实损坏，损坏时清库重建一次，失败静默降级。 */
 export function createIndexedDbBackend(
   factory?: IDBFactory,
   dbName = CACHE_DB_NAME,
@@ -134,13 +146,22 @@ export function createIndexedDbBackend(
     };
     return db;
   };
-  const ensureDb = async () => {
+  const ensureDb = async (): Promise<IDBDatabase | null> => {
     if (disabled) return null;
     if (!dbPromise) {
-      dbPromise = openOnce().catch(async () => {
+      const pending = openOnce().catch(async (err) => {
+        if (err instanceof IndexedDbBlockedError) {
+          if (dbPromise === pending) dbPromise = null;
+          return null;
+        }
         await deleteDatabase(idb, dbName);
-        return openOnce().catch(() => ((disabled = true), null));
+        return openOnce().catch((retryErr) => {
+          if (dbPromise === pending) dbPromise = null;
+          if (!(retryErr instanceof IndexedDbBlockedError)) disabled = true;
+          return null;
+        });
       });
+      dbPromise = pending;
     }
     return dbPromise;
   };
@@ -210,10 +231,11 @@ export function createIndexedDbBackend(
         }
       }),
     clearAll: async () => {
-      if (dbPromise) {
-        (await dbPromise.catch(() => null))?.close();
-        dbPromise = null;
-      }
+      await drainAllWritesForClear();
+      const prev = dbPromise;
+      dbPromise = null;
+      disabled = false;
+      if (prev) (await prev.catch(() => null))?.close();
       await deleteDatabase(idb, dbName);
     },
   };
@@ -268,17 +290,23 @@ interface DebouncedWrite {
 
 let activeBackend: OfflineCacheBackend | null = null;
 const pendingWrites = new Map<string, DebouncedWrite>();
-/** 按 Hub 维护写入代际号与在途写集合，阻断删除后异步写回复活已删 Hub。 */
+/** 维护全局与按 Hub 写入代际号及在途写集合，阻断删除/清空后异步写回复活残余数据。 */
+let globalWriteGen = 0;
 const hubWriteGen = new Map<string, number>();
 const inFlightWrites = new Map<string, Set<Promise<unknown>>>();
 
 const getHubGen = (hubId: string) => hubWriteGen.get(hubId) ?? 0;
 
-function trackHubWrite(hubId: string, run: (gen: number) => Promise<void>): Promise<void> {
+function trackHubWrite(
+  hubId: string,
+  run: (isCurrent: () => boolean) => Promise<void>,
+): Promise<void> {
   const gen = getHubGen(hubId);
+  const allGen = globalWriteGen;
+  const isCurrent = () => getHubGen(hubId) === gen && globalWriteGen === allGen;
   const bucket = inFlightWrites.get(hubId) ?? new Set<Promise<unknown>>();
   inFlightWrites.set(hubId, bucket);
-  const task = run(gen).finally(() => {
+  const task = run(isCurrent).finally(() => {
     bucket.delete(task);
     if (bucket.size === 0) inFlightWrites.delete(hubId);
   });
@@ -286,144 +314,27 @@ function trackHubWrite(hubId: string, run: (gen: number) => Promise<void>): Prom
   return task;
 }
 
+async function drainAllWritesForClear(): Promise<void> {
+  globalWriteGen += 1;
+  for (const h of new Set([
+    ...hubWriteGen.keys(),
+    ...Array.from(pendingWrites.values(), (v) => v.hubId),
+    ...inFlightWrites.keys(),
+  ])) {
+    hubWriteGen.set(h, getHubGen(h) + 1);
+  }
+  cancelAllCacheWrites();
+  const pending = Array.from(inFlightWrites.values()).flatMap((s) => Array.from(s));
+  if (pending.length) await Promise.allSettled(pending);
+}
+
 const backend = (): OfflineCacheBackend => (activeBackend ??= createIndexedDbBackend());
 
 export function setOfflineCacheBackend(custom: OfflineCacheBackend | null) {
+  globalWriteGen += 1;
   cancelAllCacheWrites();
   hubWriteGen.clear();
   activeBackend = custom;
-}
-
-const truncateText = (text: string, limit = MAX_TEXT_CHARS) =>
-  text.length > limit ? `${text.slice(0, limit)}…` : text;
-
-const compactImages = (images: ImageAttachment[]) =>
-  images.filter(
-    (img) => img.data_base64.length > 0 && img.data_base64.length <= MAX_IMAGE_BASE64_CHARS,
-  );
-
-function compactPart(part: Part): Part {
-  switch (part.kind) {
-    case "steer":
-      return { ...part, text: truncateText(part.text), images: compactImages(part.images) };
-    case "text":
-    case "think":
-      return { ...part, text: truncateText(part.text) };
-    case "tool":
-      return {
-        ...part,
-        input: truncateText(part.input),
-        output: part.output === null ? null : truncateText(part.output),
-      };
-    case "approval":
-      return { ...part, command: truncateText(part.command) };
-    case "question":
-      return part;
-  }
-}
-
-function compactEntry(entry: Entry): Entry {
-  if (entry.kind === "user")
-    return { ...entry, text: truncateText(entry.text), images: compactImages(entry.images) };
-  if (entry.kind === "note") return { ...entry, text: truncateText(entry.text) };
-  if (entry.kind !== "turn") return entry;
-  const turn: TurnEntry = {
-    ...entry,
-    parts: entry.parts.map(compactPart),
-    retry: entry.retry
-      ? { text: truncateText(entry.retry.text), images: compactImages(entry.retry.images) }
-      : null,
-    streamSamples: [],
-  };
-  return turn;
-}
-
-function sliceTimelineTail(entries: Entry[], open: number | null, maxCount: number) {
-  if (entries.length <= maxCount) return { entries, open, trimmed: false };
-  const drop = entries.length - maxCount;
-  return {
-    entries: entries.slice(drop),
-    open: open !== null && open >= drop ? open - drop : null,
-    trimmed: true,
-  };
-}
-
-function firstSeqOf(entries: Entry[]): number | null {
-  for (const e of entries) {
-    const seq = Number(/^[a-z]+(\d+)$/.exec(e.key)?.[1] ?? 0);
-    if (Number.isSafeInteger(seq) && seq > 0) return seq;
-  }
-  return null;
-}
-
-/** 精简时间线以便安全落盘：保留最近 N 条、剔除超大图片与冗长输出、裁头时同步更新 firstSeq 并标记 loaded=false。 */
-export function compactTimelineForCache(timeline: Timeline): Timeline | null {
-  const compacted = timeline.entries.map(compactEntry);
-  let sliced = sliceTimelineTail(compacted, timeline.open, MAX_TIMELINE_ENTRIES);
-  const lastUser = timeline.lastUser
-    ? {
-        text: truncateText(timeline.lastUser.text),
-        images: compactImages(timeline.lastUser.images),
-      }
-    : null;
-  const contextHistory = timeline.contextHistory.slice(-40);
-  const build = (): Timeline => ({
-    ...timeline,
-    entries: sliced.entries,
-    open: sliced.open,
-    firstSeq: sliced.trimmed ? firstSeqOf(sliced.entries) : timeline.firstSeq,
-    loaded: false,
-    loadingMore: false,
-    loadEarlierFailed: false,
-    hasMore: timeline.hasMore || sliced.trimmed,
-    lastUser,
-    contextHistory,
-  });
-  let candidate = build();
-  // 超出单会话字节预算时从头部逐步裁减旧条目，绝不撑爆移动端存储配额。
-  while (sliced.entries.length > 0) {
-    let size = 0;
-    try {
-      size = JSON.stringify(candidate).length * 2;
-    } catch {
-      return null;
-    }
-    if (size <= MAX_SERIALIZED_BYTES) return candidate;
-    const nextCount = Math.floor(sliced.entries.length / 2);
-    if (nextCount === 0) return null;
-    sliced = sliceTimelineTail(sliced.entries, sliced.open, nextCount);
-    candidate = build();
-  }
-  return null;
-}
-
-function isValidShellSnapshot(raw: unknown, hubId: string): raw is HubShellSnapshot {
-  const r = raw && typeof raw === "object" ? (raw as Partial<HubShellSnapshot>) : null;
-  return Boolean(
-    r &&
-    r.schemaVersion === CACHE_SCHEMA_VERSION &&
-    r.hubId === hubId &&
-    Array.isArray(r.sessions) &&
-    typeof r.updatedAt === "number",
-  );
-}
-
-function isValidTimelineSnapshot(
-  raw: unknown,
-  hubId: string,
-  sessionId: string,
-): raw is TimelineSnapshot {
-  const r = raw && typeof raw === "object" ? (raw as Partial<TimelineSnapshot>) : null;
-  return Boolean(
-    r &&
-    r.schemaVersion === CACHE_SCHEMA_VERSION &&
-    r.hubId === hubId &&
-    r.sessionId === sessionId &&
-    typeof r.updatedAt === "number" &&
-    r.timeline &&
-    typeof r.timeline === "object" &&
-    Array.isArray(r.timeline.entries),
-  );
 }
 
 async function evictOverflowTimelines(hubId: string) {
@@ -445,7 +356,7 @@ export async function readShellCache(hubId: string | null): Promise<HubShellSnap
   if (!cleanHub) return null;
   const raw = await backend().readShell(cleanHub);
   if (raw === null) return null;
-  if (!isValidShellSnapshot(raw, cleanHub)) return (await backend().clearAll(), null);
+  if (!isValidShellSnapshot(raw, cleanHub)) return (await backend().deleteHub(cleanHub), null);
   return raw;
 }
 
@@ -458,7 +369,10 @@ export async function readTimelineCache(
   if (!cleanHub || !cleanSid) return null;
   const raw = await backend().readTimeline(cleanHub, cleanSid);
   if (raw === null) return null;
-  if (!isValidTimelineSnapshot(raw, cleanHub, cleanSid)) return (await backend().clearAll(), null);
+  if (!isValidTimelineSnapshot(raw, cleanHub, cleanSid)) {
+    await backend().deleteTimeline(timelineKey(cleanHub, cleanSid));
+    return null;
+  }
   return {
     ...raw,
     timeline: { ...raw.timeline, loaded: false, loadingMore: false, loadEarlierFailed: false },
@@ -472,8 +386,8 @@ export async function writeShellCacheNow(
 ): Promise<void> {
   const cleanHub = cleanId(hubId);
   if (!cleanHub) return;
-  await trackHubWrite(cleanHub, async (gen) => {
-    if (getHubGen(cleanHub) !== gen) return;
+  await trackHubWrite(cleanHub, async (isCurrent) => {
+    if (!isCurrent()) return;
     await backend().writeShell({
       schemaVersion: CACHE_SCHEMA_VERSION,
       hubId: cleanHub,
@@ -494,8 +408,8 @@ export async function writeTimelineCacheNow(
   if (!cleanHub || !cleanSid || !timeline.loaded) return;
   const compact = compactTimelineForCache(timeline);
   if (!compact) return;
-  await trackHubWrite(cleanHub, async (gen) => {
-    if (getHubGen(cleanHub) !== gen) return;
+  await trackHubWrite(cleanHub, async (isCurrent) => {
+    if (!isCurrent()) return;
     await backend().writeTimeline({
       schemaVersion: CACHE_SCHEMA_VERSION,
       key: timelineKey(cleanHub, cleanSid),
@@ -504,7 +418,7 @@ export async function writeTimelineCacheNow(
       timeline: compact,
       updatedAt: Date.now(),
     });
-    if (getHubGen(cleanHub) !== gen) return;
+    if (!isCurrent()) return;
     await evictOverflowTimelines(cleanHub);
   });
 }
@@ -587,11 +501,8 @@ export async function clearHubOfflineCache(hubId: string | null): Promise<void> 
   await backend().deleteHub(cleanHub);
 }
 
-export const OFFLINE_CACHE_LIMITS = {
-  MAX_TIMELINES_PER_HUB,
-  MAX_TOTAL_TIMELINES,
-  MAX_TIMELINE_ENTRIES,
-  MAX_TEXT_CHARS,
-  MAX_IMAGE_BASE64_CHARS,
-  MAX_SERIALIZED_BYTES,
-} as const;
+/** 清空全部 Hub 持久化离线缓存：先递增代际、取消防抖写并等待在途写入收敛，防止残余数据回写。 */
+export async function clearAllOfflineCache(): Promise<void> {
+  await drainAllWritesForClear();
+  await backend().clearAll();
+}

@@ -47,6 +47,7 @@ const makeConnected = (hubId: string) => ({
   latestSeq: 1,
   latencyMs: 5,
   via: "lan" as const,
+  link: null,
 });
 
 afterEach(() => {

@@ -186,3 +186,12 @@
     color: var(--color-accent);
   }
 }
+
+@media (max-width: 959px), (pointer: coarse) {
+  .toolbarBtn,
+  .fileActionBtn {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--touch-target);
+  }
+}

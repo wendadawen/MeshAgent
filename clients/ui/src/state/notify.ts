@@ -44,8 +44,14 @@ export function bindActiveSessionSync(bridge: ClientBridge): () => void {
 
   const push = (forceNull = false) => {
     const s = useMesh.getState();
+    const visible = typeof document === "undefined" || !document.hidden;
     const target =
-      !forceNull && !hiddenByPage && s.hubId && s.activeId && isViewingSession(s, s.activeId)
+      !forceNull &&
+      !hiddenByPage &&
+      visible &&
+      s.hubId &&
+      s.activeId &&
+      isViewingSession(s, s.activeId)
         ? { hubId: s.hubId, sessionId: s.activeId }
         : null;
     const key = target ? `${target.hubId}\0${target.sessionId}` : "";

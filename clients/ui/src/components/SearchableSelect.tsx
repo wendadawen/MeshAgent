@@ -1,6 +1,6 @@
 // 纯展示可搜索下拉选择器：支持分组、多关键词模糊筛选与键盘上下选择。
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./Icon";
 import { useCompositionGuard } from "./keys";
 import { MenuTitle, Popover, registerEscapeHandler, suppressNextClick } from "./overlays";
@@ -43,6 +43,8 @@ export function SearchableSelect(props: {
     disabled,
   } = props;
 
+  const baseId = useId();
+  const listId = `${baseId}-listbox`;
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
@@ -76,6 +78,7 @@ export function SearchableSelect(props: {
 
   const flatOptions = useMemo(() => filteredGroups.flatMap((g) => g.options), [filteredGroups]);
   const currentIdx = flatOptions.length === 0 ? 0 : Math.min(activeIdx, flatOptions.length - 1);
+  const activeOptionId = flatOptions.length > 0 ? `${baseId}-opt-${currentIdx}` : undefined;
 
   useEffect(() => {
     if (!open) return;
@@ -128,6 +131,8 @@ export function SearchableSelect(props: {
       return;
     }
     if (e.key === "Tab") {
+      e.preventDefault();
+      triggerRef.current?.focus({ preventScroll: true });
       setOpen(false);
       return;
     }
@@ -161,6 +166,7 @@ export function SearchableSelect(props: {
         title={title ?? selectedOption?.label}
         aria-haspopup="listbox"
         aria-expanded={open}
+        aria-controls={open ? listId : undefined}
         onClick={toggleOpen}
       >
         {icon ? <Icon name={icon} size={13} className={styles.leadIcon} /> : null}
@@ -175,6 +181,11 @@ export function SearchableSelect(props: {
               <Icon name="search" size={13} />
               <input
                 ref={inputRef}
+                role="combobox"
+                aria-expanded={open}
+                aria-controls={listId}
+                aria-autocomplete="list"
+                aria-activedescendant={activeOptionId}
                 value={query}
                 placeholder={searchPlaceholder}
                 aria-label={searchPlaceholder}
@@ -204,7 +215,7 @@ export function SearchableSelect(props: {
               ) : null}
             </div>
 
-            <div ref={listRef} className={styles.list} role="listbox">
+            <div ref={listRef} id={listId} className={styles.list} role="listbox">
               {filteredGroups.length === 0 ? (
                 <div className={styles.empty}>{emptyText}</div>
               ) : (
@@ -217,6 +228,7 @@ export function SearchableSelect(props: {
                       return (
                         <button
                           key={`${g.label ?? gi}-${o.value}`}
+                          id={`${baseId}-opt-${idx}`}
                           type="button"
                           role="option"
                           aria-selected={selected}

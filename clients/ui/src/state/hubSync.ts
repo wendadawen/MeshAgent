@@ -9,6 +9,7 @@ import * as notifyNav from "./notificationTarget";
 import { readShellCache, readTimelineCache, scheduleShellCacheWrite } from "./offlineCache";
 import { currentHubEpoch, invoke, isHubEpoch, updateHubNetwork } from "./rpc";
 import { captureSessionListToken, restoreSessionList, useMesh } from "./store";
+import { captureHydrationGen, isHydrationCurrent } from "./timelineCache";
 
 let syncSeq = 0;
 const appliedSync = {
@@ -175,23 +176,35 @@ export async function hydrateHubOffline(hubId: string, epoch: number) {
   const shell = await readShellCache(hubId);
   if (!shell || !isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return;
   let pickedActiveId: string | null = null;
+  const validShellLast =
+    shell.lastActiveId &&
+    shell.sessions.some((item) => item.id === shell.lastActiveId && !item.archived)
+      ? shell.lastActiveId
+      : null;
   useMesh.setState((s) => {
     if (s.hubId !== hubId || isSessionsScopeSynced(epoch) || s.sessions.length > 0) {
       return s;
     }
-    const candidate = shell.lastActiveId;
-    const validActive =
-      candidate && shell.sessions.some((item) => item.id === candidate) ? candidate : null;
-    const activeId = s.activeId ?? (s.newChat || s.notificationTarget ? null : validActive);
+    const activeId = s.activeId ?? (s.newChat || s.notificationTarget ? null : validShellLast);
     pickedActiveId = activeId;
     return { sessions: shell.sessions, ...(activeId ? { activeId } : {}) };
   });
-  const targetSid = pickedActiveId ?? shell.lastActiveId;
-  if (!targetSid) return;
+  const targetSid = pickedActiveId ?? validShellLast;
+  if (!targetSid || isSessionsScopeSynced(epoch)) return;
+  const hydrationToken = captureHydrationGen(hubId, targetSid);
   const tlSnap = await readTimelineCache(hubId, targetSid);
-  if (!tlSnap || !isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return;
+  if (
+    !tlSnap ||
+    !isHubEpoch(epoch) ||
+    !isHydrationCurrent(hubId, targetSid, hydrationToken) ||
+    useMesh.getState().hubId !== hubId
+  ) {
+    return;
+  }
   useMesh.setState((s) => {
-    if (s.hubId !== hubId || s.timelines[targetSid]) return s;
+    if (s.hubId !== hubId || isSessionsScopeSynced(epoch) || s.timelines[targetSid]) return s;
+    const liveSess = s.sessions.find((item) => item.id === targetSid);
+    if (liveSess && (liveSess.archived || liveSess.status === "waiting_approval")) return s;
     return { timelines: { ...s.timelines, [targetSid]: tlSnap.timeline } };
   });
 }

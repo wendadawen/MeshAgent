@@ -23,6 +23,7 @@ const connected = {
   latestSeq: 1,
   latencyMs: 1,
   via: "lan" as const,
+  link: null,
 };
 
 const disconnected = { state: "disconnected" as const, reason: null };

@@ -397,6 +397,7 @@ export async function loadPending(): Promise<PendingItem[]> {
     sessionId: a.session_id,
     ts: a.created_at,
     id: a.id,
+    tool: a.tool_name,
     command: a.summary,
     reason: a.detail,
   }));
@@ -409,6 +410,8 @@ export async function loadPending(): Promise<PendingItem[]> {
       sessionId: q.session_id,
       ts: q.created_at,
       id: q.id,
+      items: q.items,
+      deferred: q.deferred,
       prompt: single
         ? (first?.prompt ?? "")
         : q.items

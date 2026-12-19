@@ -273,7 +273,9 @@ it("超限时保留活跃快照，回到会话只重载一次，不能在缺口�
   const old = useMesh.getState().timelines.p;
   useMesh.setState({ mode: "settings" });
   ingest(Array.from({ length: 280 }, (_, i) => text(i + 1, "增量")));
-  expect(useMesh.getState().timelines.p).toBe(old);
+  // 溢出后立即标 loaded=false（保留原 entries 供界面展示），避免后台读取方把有缺口时间线误当已完整加载。
+  expect(useMesh.getState().timelines.p?.entries).toBe(old?.entries);
+  expect(useMesh.getState().timelines.p?.loaded).toBe(false);
   useMesh.setState({ mode: "chat" });
   expect(useMesh.getState().timelines.p?.loaded).toBe(false);
   await Promise.all([ensureLoaded("p"), ensureLoaded("p")]);

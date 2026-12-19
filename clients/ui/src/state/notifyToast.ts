@@ -22,7 +22,7 @@ interface TrackedNotifyToast {
   timer?: ReturnType<typeof setTimeout>;
 }
 
-export type NotifyToastNavigator = (target: NotifyTarget) => void;
+export type NotifyToastNavigator = (target: NotifyTarget) => boolean | void;
 
 let navigator: NotifyToastNavigator | null = null;
 const tracked = new Map<string, TrackedNotifyToast>();
@@ -112,8 +112,8 @@ export function showNotifyToast(alert: Alert, bodyText: string): number | null {
   const toastId = toast(label, icon, "", tone, {
     label: "前往查看",
     onClick: () => {
-      removeEntry(key);
-      navigator?.(target);
+      if (!navigator) return;
+      if (navigator(target) !== false) removeEntry(key);
     },
   });
 
