@@ -18,7 +18,11 @@ use serde::Serialize;
 pub const HTML_PREVIEW_SCHEME: &str = "meshpreview";
 
 /// 预览文档专用断网安全策略：允许自包含 HTML 的内联脚本/样式与内嵌资源，严格禁止联网、子帧、Worker、表单与插件。
-pub const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data:; style-src 'unsafe-inline' blob: data:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; child-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'self'";
+/// 按 W3C CSP3，`frame-ancestors` 仅放行 Tauri 主窗口跨源宿主，避免 `'self'` 导致真实 WebView 拒载全部预览 iframe。
+#[cfg(not(debug_assertions))]
+pub const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data:; style-src 'unsafe-inline' blob: data:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; child-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost";
+#[cfg(debug_assertions)]
+pub const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data:; style-src 'unsafe-inline' blob: data:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; child-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost http://localhost:1420 http://127.0.0.1:1420";
 
 const MAX_ENTRIES: usize = 16;
 const MAX_HTML_BYTES: usize = 10 * 1024 * 1024;
@@ -31,7 +35,7 @@ const BRIDGE_MARKER: &str = "data-mesh-preview-bridge";
 /// - 白名单拦截 `click` 与中键 `auxclick` 导航（仅放行 `#` 页内锚点；`http://`/`https://` 交宿主确认；其余全部含 `//`、`<area>`、SVG `xlink:href` 彻底阻断）
 /// - 以不可写不可配置的 `Object.defineProperty` 锁定 `window.open`
 /// - 说明：预览 iframe 运行于 `sandbox="allow-scripts"` 不透明源，无法指定精确 `targetOrigin`，
-///   因而使用 `postMessage(m, "*")`；但响应头强制 `frame-ancestors 'self'`，外泄面仅限于本应用宿主窗口。
+///   因而使用 `postMessage(m, "*")`；但响应头强制 `frame-ancestors` 仅放行本应用 Tauri 宿主源，外泄面仅限于本应用宿主窗口。
 pub const HTML_PREVIEW_BRIDGE_SCRIPT: &str = concat!(
     r##"<style data-mesh-preview-theme>:where(html[data-theme="dark"]){color-scheme:dark;background:#141518;color:#e4e4e7}:where(html[data-theme="light"]){color-scheme:light}</style>"##,
     r##"<script data-mesh-preview-bridge>(function(){"use strict";"##,

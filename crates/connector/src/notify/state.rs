@@ -72,16 +72,21 @@ pub(super) struct HubNotifyState {
 }
 
 impl HubNotifyState {
-    pub(super) fn on_connected(&mut self, latest_seq: u64) {
-        if self.last_seen_seq > latest_seq {
+    /// 同步连接就绪序号；若发生清库重置（序号倒退）或新的补齐跳号目标则返回 `true`。
+    pub(super) fn on_connected(&mut self, latest_seq: u64) -> bool {
+        let reset = self.last_seen_seq > latest_seq;
+        if reset {
             *self = Self::default();
         }
-        if latest_seq > 0 && self.last_seen_seq < latest_seq {
+        let prev_catchup = self.catchup_until;
+        let jumped = latest_seq > 0 && self.last_seen_seq < latest_seq;
+        if jumped {
             self.catchup_until = Some(latest_seq);
         } else if self.catchup_pending.is_empty() {
             self.catchup_until = None;
             self.catchup_deferred.clear();
         }
+        reset || (jumped && prev_catchup != Some(latest_seq))
     }
 
     pub(super) fn is_request_resolved(&self, session_id: Option<&str>, request_id: &str) -> bool {
@@ -266,6 +271,7 @@ impl HubNotifyState {
 
     /// 用 `ListPending` 快照对账未决审批与提问：
     /// 仅剩 1 条有效待决时保留真实 `tool_name` 与会话标题，多条时聚合为单条 Hub 摘要。
+    /// 不清空 `catchup_until`，以便 `Lagged` 补齐流尚未追至目标序号前继续抑制历史通知风暴。
     pub(super) fn reconcile_pending(
         &mut self,
         hub_id: &str,
@@ -273,7 +279,6 @@ impl HubNotifyState {
         approvals: &[ApprovalRequest],
         questions: &[QuestionRequest],
     ) -> Option<NotificationPayload> {
-        self.catchup_until = None;
         self.clear_catchup_pending();
         if !prefs.approval {
             return None;

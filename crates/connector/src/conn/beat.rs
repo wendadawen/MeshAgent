@@ -134,6 +134,10 @@ pub(super) fn advance_beat_on_timeout(
         }
         return Err(SessionEnd::Lost("心跳超时".into()));
     }
+    // 心跳本身已出队且正在写底层通道：未被前序大帧阻塞，按 deadline 准时判死避免半开死链超时翻倍。
+    if io.is_writing_hb(hb_seq) {
+        return Err(SessionEnd::Lost("心跳超时".into()));
+    }
     // 心跳尚未发出：只要底层写通道相对上次检查点有真实分片推进即可继续顺延；
     // 若尚未观测到分片推进但确实有单帧在写，则仅允许按 `window` 受限顺延一次且不得超过 `write_started + WS_WRITE_TIMEOUT`。
     let step_limit = window.min(WS_WRITE_TIMEOUT);

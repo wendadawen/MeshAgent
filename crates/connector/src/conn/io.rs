@@ -116,6 +116,7 @@ pub(super) struct ConnIo {
     pub(super) channel: Option<Arc<dyn Channel>>,
     pub(super) sent_hb_seq: Arc<AtomicU64>,
     pub(super) sent_hb_at_us: Arc<AtomicU64>,
+    pub(super) writing_hb_seq: Arc<AtomicU64>,
     pub(super) write_started_us: Arc<AtomicU64>,
     pub(super) last_write_progress_us: Arc<AtomicU64>,
     pub(super) frame_gen: Arc<AtomicU64>,
@@ -134,10 +135,12 @@ impl ConnIo {
         let (outgoing, mut out_rx) = mpsc::channel::<OutboundRpc>(MAX_PENDING_RPCS);
         let sent_hb_seq = Arc::new(AtomicU64::new(0));
         let sent_hb_at_us = Arc::new(AtomicU64::new(0));
+        let writing_hb_seq = Arc::new(AtomicU64::new(0));
         let write_started_us = Arc::new(AtomicU64::new(0));
         let last_write_progress_us = Arc::new(AtomicU64::new(0));
         let sent_hb_writer = Arc::clone(&sent_hb_seq);
         let sent_hb_at_writer = Arc::clone(&sent_hb_at_us);
+        let writing_hb_writer = Arc::clone(&writing_hb_seq);
         let write_started_writer = Arc::clone(&write_started_us);
         let progress_writer = Arc::clone(&last_write_progress_us);
         // 新建连接在握手晋升前默认不具备写 FrameSlots 权限，杜绝未晋升或排空期旧连接污染画面槽。
@@ -224,9 +227,15 @@ impl ConnIo {
                 let Some((payload, hb_seq)) = next else {
                     continue;
                 };
+                if let Some(seq) = hb_seq {
+                    writing_hb_writer.store(seq, Ordering::Release);
+                }
                 write_started_writer.store(elapsed_us(base), Ordering::Release);
                 let send_res = writer_ch.send(payload).await;
                 write_started_writer.store(0, Ordering::Release);
+                if hb_seq.is_some() {
+                    writing_hb_writer.store(0, Ordering::Release);
+                }
                 if send_res.is_err() {
                     break;
                 }
@@ -239,6 +248,7 @@ impl ConnIo {
                 }
             }
             write_started_writer.store(0, Ordering::Release);
+            writing_hb_writer.store(0, Ordering::Release);
             hb_writer.close();
             let _ = writer_ch.close().await;
         });
@@ -251,6 +261,7 @@ impl ConnIo {
             channel: Some(channel),
             sent_hb_seq,
             sent_hb_at_us,
+            writing_hb_seq,
             write_started_us,
             last_write_progress_us,
             frame_gen,
@@ -270,6 +281,11 @@ impl ConnIo {
     pub(super) fn write_started_at(&self) -> Option<Instant> {
         let us = self.write_started_us.load(Ordering::Acquire);
         (us > 0).then(|| self.base + Duration::from_micros(us))
+    }
+
+    /// 当前写任务是否正在发送 `seq` 号心跳本身（用于区分「心跳卡在发送」与「前序大帧排队」）。
+    pub(super) fn is_writing_hb(&self, seq: u64) -> bool {
+        seq > 0 && self.writing_hb_seq.load(Ordering::Acquire) == seq
     }
 
     /// 若 `seq` 号心跳已实际写上底层连接，返回其精确单调上线时刻。

@@ -45,6 +45,7 @@ async fn lost_session_discards_writer_backlog_instead_of_draining_it() {
         channel: None,
         sent_hb_seq: Arc::new(AtomicU64::new(0)),
         sent_hb_at_us: Arc::new(AtomicU64::new(0)),
+        writing_hb_seq: Arc::new(AtomicU64::new(0)),
         write_started_us: Arc::new(AtomicU64::new(0)),
         last_write_progress_us: Arc::new(AtomicU64::new(0)),
         frame_gen: Arc::new(AtomicU64::new(0)),

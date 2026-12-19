@@ -8,7 +8,7 @@ use futures_util::{SinkExt, StreamExt, stream};
 use mesh_transport::shared::{MAX_WS_FRAME_BYTES, WS_MESSAGE_TIMEOUT, WS_WRITE_TIMEOUT};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout, timeout_at};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Bytes;
@@ -27,9 +27,14 @@ const BRIDGE_PING_INTERVAL: Duration = Duration::from_secs(20);
 const BRIDGE_MAX_MISSED_PONGS: u8 = 3;
 /// 分片级转发通道容量（每片 ≤ 64 KiB），消除整消息排队槽导致的 3 倍内存放大。
 const CHUNK_CHANNEL_CAP: usize = 4;
+/// 超过通道整窗（4×64 KiB = 256 KiB）的大消息在写端排空并释放底内存前不预读下一条消息，
+/// 避免 36 MiB 级连续上传在堆上双份驻留，同时保留窗口内小/中消息的 Ping/Pong 响应能力。
+const LARGE_DRAIN_GATE_BYTES: usize = CHUNK_CHANNEL_CAP * MAX_WS_FRAME_BYTES;
 /// 全局在途转发字节预算（256 MiB，按 4 KiB 为 1 计量单位），防止多桥大消息并发耗尽内存。
 const BUDGET_UNIT_BYTES: usize = 4 * 1024;
 const GLOBAL_INFLIGHT_UNITS: usize = (256 * 1024 * 1024) / BUDGET_UNIT_BYTES;
+/// 大消息等待全局在途预算的上限：超时即断开该慢桥，杜绝无限停读并屏蔽反向 Ping。
+const BUDGET_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn global_inflight_budget() -> &'static Arc<Semaphore> {
     static BUDGET: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -42,6 +47,8 @@ struct RelayChunk {
     fin: bool,
     /// 仅挂载在消息末片，写端刷出并释放该消息后立即归还全局在途字节配额。
     _budget: Option<OwnedSemaphorePermit>,
+    /// 仅挂载在大消息末片，写端排空该片后释放通道通知读泵再读下一条大消息，避免堆上双份驻留。
+    _drained: Option<oneshot::Sender<()>>,
 }
 
 struct PauseGuard<'a>(&'a AtomicBool);
@@ -71,6 +78,8 @@ pub(crate) struct BridgeEnd {
 struct BridgeTiming {
     ping_interval: Duration,
     max_missed_pongs: u8,
+    budget: Arc<Semaphore>,
+    budget_wait_timeout: Duration,
     #[cfg(test)]
     paused_tick_tx: Option<mpsc::UnboundedSender<()>>,
 }
@@ -80,6 +89,8 @@ impl Default for BridgeTiming {
         Self {
             ping_interval: BRIDGE_PING_INTERVAL,
             max_missed_pongs: BRIDGE_MAX_MISSED_PONGS,
+            budget: Arc::clone(global_inflight_budget()),
+            budget_wait_timeout: BUDGET_WAIT_TIMEOUT,
             #[cfg(test)]
             paused_tick_tx: None,
         }
@@ -175,7 +186,14 @@ async fn pump(
     // 分片级（≤64 KiB）有界流解耦读写：取消整消息排队槽以压低内存峰值，同时在读泵受下游写背压
     // 暂停消费时通过 `src_read_paused` 通知反向探活，避免多帧背压期间误杀健康发送端。
     let (tx, mut rx) = mpsc::channel::<RelayChunk>(CHUNK_CHANNEL_CAP);
-    let read_fut = read_pump(reader, tx, ctx.direction, ctx.src_seen, ctx.src_read_paused);
+    let read_fut = read_pump(
+        reader,
+        tx,
+        ctx.direction,
+        ctx.src_seen,
+        ctx.src_read_paused,
+        &ctx.timing,
+    );
     let write_fut = write_pump(&mut rx, writer, &ctx);
     tokio::pin!(read_fut);
     tokio::pin!(write_fut);
@@ -192,17 +210,44 @@ async fn pump(
 
 async fn acquire_inflight_budget(
     bytes: usize,
-    src_read_paused: &AtomicBool,
-) -> Option<OwnedSemaphorePermit> {
+    budget: &Arc<Semaphore>,
+    wait_timeout: Duration,
+    to_link: bool,
+) -> Result<Option<OwnedSemaphorePermit>, &'static str> {
+    // 单帧小消息（≤64 KiB）豁免全局大消息信号量，彻底杜绝大传输造成全服心跳/RPC 队头饿死。
+    if bytes <= MAX_WS_FRAME_BYTES {
+        return Ok(None);
+    }
     let units = u32::try_from(bytes.div_ceil(BUDGET_UNIT_BYTES).max(1))
         .unwrap_or(u32::MAX)
         .min(u32::try_from(GLOBAL_INFLIGHT_UNITS).unwrap_or(u32::MAX));
-    let budget = global_inflight_budget();
     if let Ok(permit) = Arc::clone(budget).try_acquire_many_owned(units) {
-        return Some(permit);
+        return Ok(Some(permit));
     }
+    // 等预算期间不置 `src_read_paused`，并加有界超时：避免无限停读同时屏蔽反向 Ping 探活。
+    match timeout(wait_timeout, Arc::clone(budget).acquire_many_owned(units)).await {
+        Ok(Ok(permit)) => Ok(Some(permit)),
+        Ok(Err(_)) | Err(_) => Err(if to_link {
+            "hub_budget_timeout"
+        } else {
+            "link_budget_timeout"
+        }),
+    }
+}
+
+async fn wait_prev_large_drained(
+    prev: Option<oneshot::Receiver<()>>,
+    tx: &mpsc::Sender<RelayChunk>,
+    src_read_paused: &AtomicBool,
+) -> bool {
+    let Some(done_rx) = prev else {
+        return true;
+    };
     let _paused = PauseGuard::enter(src_read_paused);
-    Arc::clone(budget).acquire_many_owned(units).await.ok()
+    tokio::select! {
+        _ = done_rx => !tx.is_closed(),
+        _ = tx.closed() => false,
+    }
 }
 
 async fn send_chunk(
@@ -226,9 +271,21 @@ async fn read_pump(
     direction: &'static str,
     src_seen: &AtomicBool,
     src_read_paused: &AtomicBool,
+    timing: &BridgeTiming,
 ) -> &'static str {
     let to_link = direction == "hub→link";
-    while let Some(item) = reader.next().await {
+    let mut prev_large_drained: Option<oneshot::Receiver<()>> = None;
+    loop {
+        if !wait_prev_large_drained(prev_large_drained.take(), &tx, src_read_paused).await {
+            return if to_link {
+                "link_write_error"
+            } else {
+                "hub_write_error"
+            };
+        }
+        let Some(item) = reader.next().await else {
+            break;
+        };
         let msg = match item {
             Ok(msg) => msg,
             Err(err) => {
@@ -252,7 +309,30 @@ async fn read_pump(
             // Ping/Pong 只属于当前这条连接，继续读取会驱动协议栈刷出自动回执。
             _ => continue,
         };
-        let mut budget = acquire_inflight_budget(bytes, src_read_paused).await;
+        let mut budget = match acquire_inflight_budget(
+            bytes,
+            &timing.budget,
+            timing.budget_wait_timeout,
+            to_link,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(reason) => {
+                warn!(
+                    direction,
+                    bytes, reason, "中继等待大消息在途预算超时，断开慢桥"
+                );
+                return reason;
+            }
+        };
+        let mut drained_tx = if bytes > LARGE_DRAIN_GATE_BYTES {
+            let (dtx, drx) = oneshot::channel();
+            prev_large_drained = Some(drx);
+            Some(dtx)
+        } else {
+            None
+        };
         // 拆为 ≤64 KiB 分片流式推给写泵，空消息同样发单个 FIN 帧。
         loop {
             let part = payload.split_to(payload.len().min(MAX_WS_FRAME_BYTES));
@@ -262,6 +342,7 @@ async fn read_pump(
                 opcode,
                 fin,
                 _budget: if fin { budget.take() } else { None },
+                _drained: if fin { drained_tx.take() } else { None },
             };
             if !send_chunk(&tx, chunk, src_read_paused).await {
                 return if to_link {

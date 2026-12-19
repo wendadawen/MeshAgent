@@ -78,11 +78,12 @@ impl NotifyEngine {
     }
 
     /// 连接就绪时同步游标：若检测到 Hub 建库重置（序号倒退）则复位该 Hub 全部状态，并标记补齐抑制窗口。
-    pub fn on_connected(&self, hub_id: &str, latest_seq: u64) {
+    /// 发生清库重置或补齐跳号时返回 `true`。
+    pub fn on_connected(&self, hub_id: &str, latest_seq: u64) -> bool {
         lock_unpoisoned(&self.hubs)
             .entry(hub_id.to_owned())
             .or_default()
-            .on_connected(latest_seq);
+            .on_connected(latest_seq)
     }
 
     /// 广播 `Lagged` 后对账在线 Hub 游标：新上线、清库重建（序号倒退）或切链跳号时同步补齐窗口。
@@ -296,22 +297,24 @@ impl NotifyEngine {
 
 /// 跟踪已连接集合并同步游标：
 /// - 稳态心跳刷新携带的 `latest_seq` 与本地 `last_seen_seq` 相等，不重置现有补齐窗口；
-/// - 建连、重连或无感切链带来序号回退（清库重建）或跳号（休眠补齐）时，均交由 `on_connected` 复位或开启补齐抑制窗口。
+/// - 建连、重连或无感切链带来序号回退（清库重建）或跳号（休眠补齐）时，均交由 `on_connected` 复位或开启补齐抑制窗口；
+/// - 断连、清库重置或跳号时返回 `true`，通知消费者作废并中止在途待决对账。
 pub fn apply_connection_state(
     connected_hubs: &mut HashSet<String>,
     engine: &NotifyEngine,
     hub_id: &str,
     state: &ConnectionState,
-) {
+) -> bool {
     match state {
         ConnectionState::Connected { latest_seq, .. } => {
             connected_hubs.insert(hub_id.to_owned());
-            engine.on_connected(hub_id, *latest_seq);
+            engine.on_connected(hub_id, *latest_seq)
         }
         ConnectionState::Connecting
         | ConnectionState::Disconnected { .. }
         | ConnectionState::Reconnecting { .. } => {
             connected_hubs.remove(hub_id);
+            true
         }
     }
 }
@@ -334,27 +337,32 @@ pub fn reconcile_connection_states(
 }
 
 type PendingReconcileResult = Option<(String, u64, Vec<ApprovalRequest>, Vec<QuestionRequest>)>;
+type ReconcileSlot = (u64, tokio::task::AbortHandle);
 
-fn bump_reconcile_gen(gens: &mut HashMap<String, u64>, hub_id: &str) -> u64 {
-    let entry = gens.entry(hub_id.to_owned()).or_insert(0);
-    *entry = entry.wrapping_add(1).max(1);
-    *entry
+fn cancel_reconcile(gens: &mut HashMap<String, ReconcileSlot>, hub_id: &str) {
+    if let Some((_, handle)) = gens.remove(hub_id) {
+        handle.abort();
+    }
 }
 
 fn spawn_pending_reconcile(
     tasks: &mut JoinSet<PendingReconcileResult>,
-    gens: &mut HashMap<String, u64>,
+    gens: &mut HashMap<String, ReconcileSlot>,
+    next_epoch: &mut u64,
     owner: &Weak<HubPool>,
     hub_id: String,
 ) {
-    let epoch = bump_reconcile_gen(gens, &hub_id);
+    cancel_reconcile(gens, &hub_id);
+    *next_epoch = next_epoch.wrapping_add(1).max(1);
+    let epoch = *next_epoch;
     let Some(pool) = owner.upgrade() else {
         return;
     };
-    tasks.spawn(async move {
+    let hub_for_task = hub_id.clone();
+    let handle = tasks.spawn(async move {
         let fetched = tokio::time::timeout(
             Duration::from_secs(5),
-            pool.send_command(&hub_id, Command::ListPending),
+            pool.send_command(&hub_for_task, Command::ListPending),
         )
         .await;
         // 查询完毕立刻释放强引用，避免拖延连接池关闭。
@@ -363,18 +371,19 @@ fn spawn_pending_reconcile(
             Ok(Ok(Reply::Pending {
                 approvals,
                 questions,
-            })) => Some((hub_id, epoch, approvals, questions)),
+            })) => Some((hub_for_task, epoch, approvals, questions)),
             Ok(Ok(_)) => None,
             Ok(Err(err)) => {
-                tracing::debug!(hub = %hub_id, "重同步拉取待决对账失败: {err}");
+                tracing::debug!(hub = %hub_for_task, "重同步拉取待决对账失败: {err}");
                 None
             }
             Err(_) => {
-                tracing::debug!(hub = %hub_id, "重同步拉取待决对账超时");
+                tracing::debug!(hub = %hub_for_task, "重同步拉取待决对账超时");
                 None
             }
         }
     });
+    gens.insert(hub_id, (epoch, handle));
 }
 
 /// 独立的原生通知消费者循环：订阅 `HubPool` 并经由 `NotifyEngine` 产出通知载荷交由平台层展示。
@@ -390,18 +399,22 @@ pub async fn run_notify_consumer<F, Fut>(
     let owner = Arc::downgrade(&pool);
     drop(pool);
     let mut connected_hubs: HashSet<String> = HashSet::new();
-    let mut reconcile_gens: HashMap<String, u64> = HashMap::new();
+    let mut next_epoch: u64 = 0;
+    let mut reconcile_gens: HashMap<String, ReconcileSlot> = HashMap::new();
     let mut reconcile_tasks: JoinSet<PendingReconcileResult> = JoinSet::new();
     loop {
         let event = tokio::select! {
             biased;
             Some(done) = reconcile_tasks.join_next(), if !reconcile_tasks.is_empty() => {
                 if let Ok(Some((hub_id, epoch, approvals, questions))) = done
-                    && reconcile_gens.get(&hub_id).copied() == Some(epoch)
-                    && connected_hubs.contains(&hub_id)
-                    && let Some(payload) = engine.reconcile_pending(&hub_id, &approvals, &questions)
+                    && reconcile_gens.get(&hub_id).map(|(e, _)| *e) == Some(epoch)
                 {
-                    deliver(payload, "重同步待决对账通知发送失败").await;
+                    reconcile_gens.remove(&hub_id);
+                    if connected_hubs.contains(&hub_id)
+                        && let Some(payload) = engine.reconcile_pending(&hub_id, &approvals, &questions)
+                    {
+                        deliver(payload, "重同步待决对账通知发送失败").await;
+                    }
                 }
                 continue;
             }
@@ -419,7 +432,7 @@ pub async fn run_notify_consumer<F, Fut>(
                     let prev_connected = connected_hubs.clone();
                     reconcile_connection_states(&mut connected_hubs, &engine, &snapshots);
                     for vanished in prev_connected.difference(&connected_hubs) {
-                        bump_reconcile_gen(&mut reconcile_gens, vanished);
+                        cancel_reconcile(&mut reconcile_gens, vanished);
                     }
                     for payload in engine.drain_catchups() {
                         deliver(payload, "补齐汇总通知发送失败").await;
@@ -429,6 +442,7 @@ pub async fn run_notify_consumer<F, Fut>(
                         spawn_pending_reconcile(
                             &mut reconcile_tasks,
                             &mut reconcile_gens,
+                            &mut next_epoch,
                             &owner,
                             hub_id,
                         );
@@ -440,10 +454,9 @@ pub async fn run_notify_consumer<F, Fut>(
         };
         match event {
             HubEvent::StateChanged { hub_id, state } => {
-                if !matches!(state, ConnectionState::Connected { .. }) {
-                    bump_reconcile_gen(&mut reconcile_gens, &hub_id);
+                if apply_connection_state(&mut connected_hubs, &engine, &hub_id, &state) {
+                    cancel_reconcile(&mut reconcile_gens, &hub_id);
                 }
-                apply_connection_state(&mut connected_hubs, &engine, &hub_id, &state);
             }
             HubEvent::Envelope { hub_id, envelope } => {
                 for payload in engine.process_envelope(&hub_id, &envelope) {
@@ -452,11 +465,18 @@ pub async fn run_notify_consumer<F, Fut>(
             }
             HubEvent::StreamLagged { hub_id, latest_seq } => {
                 engine.on_stream_resync(&hub_id, latest_seq);
-                spawn_pending_reconcile(&mut reconcile_tasks, &mut reconcile_gens, &owner, hub_id);
+                spawn_pending_reconcile(
+                    &mut reconcile_tasks,
+                    &mut reconcile_gens,
+                    &mut next_epoch,
+                    &owner,
+                    hub_id,
+                );
             }
         }
     }
     reconcile_tasks.abort_all();
+    reconcile_gens.clear();
 }
 
 fn effective_session_id<'a>(envelope_sid: Option<&'a str>, event: &'a Event) -> Option<&'a str> {
@@ -488,3 +508,5 @@ mod tests;
 
 #[cfg(test)]
 mod connection_tests;
+#[cfg(test)]
+mod reconcile_tests;

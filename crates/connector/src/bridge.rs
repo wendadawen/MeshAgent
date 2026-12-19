@@ -72,6 +72,13 @@ impl NameSyncQueue {
         self.notify.notify_one();
     }
 
+    fn remove(&self, hub_id: &str) {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(hub_id);
+    }
+
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.notify.notify_waiters();
@@ -239,6 +246,21 @@ impl HubClient {
     }
 }
 
+/// 保证 `run_event_forwarder` 被取消或提前返回时回收后台改名写盘任务，杜绝泄漏与强引用驻留。
+struct NameSyncGuard {
+    queue: Arc<NameSyncQueue>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for NameSyncGuard {
+    fn drop(&mut self) {
+        self.queue.close();
+        if let Some(worker) = self.worker.take() {
+            worker.abort();
+        }
+    }
+}
+
 /// 统一桥接事件转发循环：消费 `HubPool` 事件并异步无阻塞同步变更后的 Hub 名称；
 /// 当广播通道发生 `Lagged` 时，发出 `StreamLagged` 并重推所有 Hub 的最新 `StateChanged` 快照以消除失步。
 pub async fn run_event_forwarder<F>(pool: Arc<HubPool>, hubs: Arc<FileHubStore>, mut emit: F)
@@ -273,6 +295,10 @@ where
             }
         }
     });
+    let mut sync_guard = NameSyncGuard {
+        queue: Arc::clone(&sync_queue),
+        worker: Some(sync_worker),
+    };
     let sync_and_emit_state = |hub_id: String,
                                state: ConnectionState,
                                synced_names: &mut HashMap<String, String>,
@@ -281,6 +307,7 @@ where
         if matches!(state, ConnectionState::Disconnected { .. }) {
             active_hubs.remove(&hub_id);
             synced_names.remove(&hub_id);
+            sync_queue.remove(&hub_id);
         } else {
             active_hubs.insert(hub_id.clone());
         }
@@ -388,7 +415,9 @@ where
         }
     }
     sync_queue.close();
-    let _ = sync_worker.await;
+    if let Some(worker) = sync_guard.worker.take() {
+        let _ = worker.await;
+    }
 }
 
 #[cfg(test)]

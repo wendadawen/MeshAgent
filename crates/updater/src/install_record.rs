@@ -172,6 +172,21 @@ pub async fn clear_install_record_in_dir(app_data_dir: Option<&Path>) {
     }
 }
 
+/// 安装失败时恢复本轮尝试前的历史安装记录（此前无记录则删除当前记录），复用单一原子落盘真源。
+pub async fn restore_install_record_in_dir(
+    app_data_dir: Option<&Path>,
+    previous: Option<&InstallRecord>,
+) {
+    let Some(prev) = previous else {
+        clear_install_record_in_dir(app_data_dir).await;
+        return;
+    };
+    let Some(dir) = app_data_dir else {
+        return;
+    };
+    let _ = save_json_atomic(&dir.join(INSTALL_RECORD_FILE_NAME), prev, "安装记录").await;
+}
+
 /// 核对应用配置目录中的安装记录并自动清理已成功升级或损坏的记录。
 pub async fn evaluate_install_record_in_dir(
     app_data_dir: Option<&Path>,

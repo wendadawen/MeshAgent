@@ -189,8 +189,8 @@ impl ConnMachine {
             let woke_from_sleep = !matches!(
                 wake,
                 Wake::Cancel
-                    | Wake::ReplacementDone(_)
-                    | Wake::SwitchbackDone(_)
+                    | Wake::ReplacementDone(Ok(_) | Err(ReplacementErr::Rejected(_)))
+                    | Wake::SwitchbackDone(Ok(_))
                     | Wake::Rpc(None)
                     | Wake::Incoming(None | Some(Err(_)))
             ) && resumed(last_tick, now, self.args.timing.heartbeat_interval);
@@ -206,7 +206,14 @@ impl ConnMachine {
                 ) {
                     break end;
                 }
-                if matches!(wake, Wake::Timer | Wake::ProbeNow | Wake::DrainReaped) {
+                if matches!(
+                    wake,
+                    Wake::Timer
+                        | Wake::ProbeNow
+                        | Wake::DrainReaped
+                        | Wake::SwitchbackDone(Err(_))
+                        | Wake::ReplacementDone(Err(ReplacementErr::Transient(_)))
+                ) {
                     continue;
                 }
             }

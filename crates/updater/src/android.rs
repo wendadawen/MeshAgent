@@ -153,6 +153,30 @@ pub async fn check_android_update(
     Err(last_error.unwrap_or_else(|| "无法连接到更新服务".into()))
 }
 
+/// 临时 `.apk.part` RAII 清理守卫：下载 Future 被取消或异常退出时自动删除残片，避免滞留至进程重启。
+struct PartFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PartFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// 下载并流式校验 APK SHA-256，返回已落盘可安装的本地 APK 路径。
 pub async fn download_verified_apk<F>(
     release: &VerifiedAndroidRelease,
@@ -185,6 +209,7 @@ where
         release.version,
         std::process::id()
     ));
+    let mut part_guard = PartFileGuard::new(part_path.clone());
     let proxy = system_proxy_url();
     let attempts = build_download_attempts(
         release.winning_prefix.as_deref(),
@@ -221,6 +246,17 @@ where
                 if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
                     let _ = tokio::fs::remove_file(&part_path).await;
                     return Err(format!("落盘安装包失败: {err}"));
+                }
+                part_guard.disarm();
+                #[cfg(unix)]
+                {
+                    let dir = dest_dir.to_path_buf();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(d) = std::fs::File::open(dir) {
+                            let _ = d.sync_all();
+                        }
+                    })
+                    .await;
                 }
                 return Ok(final_path);
             }
@@ -431,7 +467,10 @@ where
     if total > MAX_APK_BYTES {
         return Err("安装包超出安全大小上限".into());
     }
-    let mut file = tokio::fs::File::create(part_path)
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(part_path)
         .await
         .map_err(|err| format!("创建临时安装包失败: {err}"))?;
     let mut hasher = Sha256::new();
@@ -468,9 +507,9 @@ where
             on_progress(pct);
         }
     }
-    file.flush()
+    file.sync_all()
         .await
-        .map_err(|err| format!("刷新临时安装包失败: {err}"))?;
+        .map_err(|err| format!("同步临时安装包失败: {err}"))?;
     Ok((hex::encode(hasher.finalize()), last_percent))
 }
 

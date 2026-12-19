@@ -482,3 +482,76 @@ async fn drain_healthy_conn_reaps_abandoned_waiter_before_timeout() {
     .expect("放弃的在途请求应触发排空任务提前退出");
     assert!(started.elapsed() < Duration::from_secs(2));
 }
+
+#[tokio::test(start_paused = true)]
+async fn stuck_heartbeat_send_itself_times_out_at_deadline_without_doubling() {
+    struct BlockHeartbeatChannel {
+        sent: mpsc::UnboundedSender<ClientFrame>,
+        inbound: Mutex<mpsc::UnboundedReceiver<ServerFrame>>,
+        gate: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+    #[async_trait]
+    impl Channel for BlockHeartbeatChannel {
+        async fn send(&self, payload: Vec<u8>) -> Result<(), TransportError> {
+            let frame: ClientFrame = serde_json::from_slice(&payload).expect("解码");
+            let is_hb = matches!(frame, ClientFrame::Heartbeat { .. });
+            let _ = self.sent.send(frame);
+            if is_hb && let Some(rx) = self.gate.lock().await.take() {
+                let _ = rx.await;
+            }
+            Ok(())
+        }
+        async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
+            let mut rx = self.inbound.lock().await;
+            match rx.recv().await {
+                Some(f) => Ok(Some(serde_json::to_vec(&f).expect("编码"))),
+                None => Ok(None),
+            }
+        }
+        async fn close(&self) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn peer_label(&self) -> String {
+            "hb-block".into()
+        }
+    }
+
+    let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
+    let (_in_tx, in_rx) = mpsc::unbounded_channel();
+    let (_gate_tx, gate_rx) = oneshot::channel();
+    let ch = Box::new(BlockHeartbeatChannel {
+        sent: sent_tx,
+        inbound: Mutex::new(in_rx),
+        gate: Mutex::new(Some(gate_rx)),
+    });
+    let io = ConnIo::start(ch, Arc::new(FrameSlots::default()), "h-hb".into());
+    send_heartbeat(&io.heartbeat, 300, 1).expect("心跳入队");
+    assert!(matches!(
+        sent_rx.recv().await,
+        Some(ClientFrame::Heartbeat { .. })
+    ));
+    tokio::task::yield_now().await;
+    assert!(io.is_writing_hb(1), "心跳本身应处于底层发送中");
+
+    let hb_timeout = Duration::from_secs(15);
+    let probe_limit = Duration::from_secs(4);
+    let start = Instant::now();
+    let mut beat = Beat::Probe {
+        deadline: start + probe_limit,
+        token_ts: 300,
+        hb_seq: 1,
+        sent_at: start,
+        progress_mark: start,
+        stalled_extended: false,
+        wired: false,
+        race_at: None,
+        fresh_after: None,
+    };
+    tokio::time::advance(probe_limit).await;
+    assert!(
+        advance_beat_on_timeout(&mut beat, &io, Instant::now(), hb_timeout, probe_limit).is_err(),
+        "心跳本身卡在发送时必须在 deadline 准时判死，不得顺延翻倍"
+    );
+    io.shutdown(&SessionEnd::Cancelled, Pending::new(), "h-hb")
+        .await;
+}

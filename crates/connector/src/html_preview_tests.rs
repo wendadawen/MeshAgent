@@ -138,7 +138,10 @@ fn bridge_script_and_csp_enforce_offline_sandbox_and_link_whitelist() {
     assert!(HTML_PREVIEW_CSP.contains("form-action 'none'"));
     assert!(HTML_PREVIEW_CSP.contains("base-uri 'none'"));
     assert!(HTML_PREVIEW_CSP.contains("object-src 'none'"));
-    assert!(HTML_PREVIEW_CSP.contains("frame-ancestors 'self'"));
+    assert!(!HTML_PREVIEW_CSP.contains("frame-ancestors 'self'"));
+    assert!(HTML_PREVIEW_CSP.contains(
+        "frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost"
+    ));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-external-link"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-blocked-link"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("closest(\"a,area\")"));
@@ -201,4 +204,87 @@ fn rejects_invalid_ids_and_oversize_html() {
     let store = HtmlPreviewStore::new();
     let huge = "a".repeat(MAX_HTML_BYTES + 1);
     assert!(store.register(huge).is_err());
+}
+
+#[test]
+fn csp_allows_tauri_host_ancestors_without_self() {
+    assert!(!HTML_PREVIEW_CSP.contains("frame-ancestors 'self'"));
+    assert!(HTML_PREVIEW_CSP.contains("frame-ancestors "));
+    assert!(HTML_PREVIEW_CSP.contains("tauri://localhost"));
+    assert!(HTML_PREVIEW_CSP.contains("http://tauri.localhost"));
+    assert!(HTML_PREVIEW_CSP.contains("https://tauri.localhost"));
+    #[cfg(debug_assertions)]
+    {
+        assert!(HTML_PREVIEW_CSP.contains("http://localhost:1420"));
+        assert!(HTML_PREVIEW_CSP.contains("http://127.0.0.1:1420"));
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(!HTML_PREVIEW_CSP.contains("localhost:1420"));
+        assert!(!HTML_PREVIEW_CSP.contains("127.0.0.1:1420"));
+    }
+}
+
+#[test]
+fn strips_meta_refresh_with_html_char_refs() {
+    let cases = [
+        r#"<meta http-equiv="&#x72;efresh" content="0;url=https://evil.example">"#,
+        r#"<meta http-equiv="&#114;efresh" content="0;url=https://evil.example">"#,
+        r#"<meta http-equiv="&#114efresh" content="0;url=https://evil.example">"#,
+        r#"<meta http-equiv="&#x20;&#x52;e&#102;resh&Tab;" content="0;url=https://evil.example">"#,
+        r#"<meta http-equiv=&#9;refresh&#10; content=0;url=https://evil.example>"#,
+    ];
+    for html in cases {
+        let out = inject_preview_bridge(html);
+        assert!(
+            !out.contains("evil.example"),
+            "未剥离实体编码 refresh: {html} => {out}"
+        );
+    }
+}
+
+#[test]
+fn strips_meta_refresh_past_unquoted_and_closing_tag_quotes() {
+    let attr_quote =
+        r#"<div a=1"><meta http-equiv=refresh content=0;url=https://evil.example><b y=">"#;
+    let out1 = inject_preview_bridge(attr_quote);
+    assert!(
+        !out1.contains("evil.example"),
+        "未加引号属性引号绕过: {out1}"
+    );
+
+    let close_quote =
+        r#"</div "><meta http-equiv=refresh content=0;url=https://evil.example><i ">"#;
+    let out2 = inject_preview_bridge(close_quote);
+    assert!(!out2.contains("evil.example"), "闭合标签引号绕过: {out2}");
+
+    let oreilly = "<img alt=O'Reilly><head><title>ok</title></head>";
+    let out3 = inject_preview_bridge(oreilly);
+    let head_pos = out3.find("<head>").expect("应保留 head");
+    let bridge_pos = out3.find(BRIDGE_MARKER).expect("应注入桥接脚本");
+    assert!(
+        bridge_pos > head_pos && bridge_pos < out3.find("<title>").expect("应保留 title"),
+        "单引号未破坏 insert_at: {out3}"
+    );
+}
+
+#[test]
+fn strips_meta_refresh_across_foreign_svg_and_math_contexts() {
+    let svg_case = r#"<svg><title></svg><meta http-equiv="refresh" content="0;url=https://evil.example"></title>"#;
+    let out1 = inject_preview_bridge(svg_case);
+    assert!(!out1.contains("evil.example"), "SVG title 逃逸绕过: {out1}");
+
+    let math_case = r#"<math><style></math><meta http-equiv="refresh" content="0;url=https://evil.example"></style>"#;
+    let out2 = inject_preview_bridge(math_case);
+    assert!(
+        !out2.contains("evil.example"),
+        "MathML style 逃逸绕过: {out2}"
+    );
+
+    let cdata_case = r#"<svg><![CDATA[<meta http-equiv="refresh" content="0;url=https://safe.example">]]></svg><meta http-equiv="refresh" content="0;url=https://evil.example">"#;
+    let out3 = inject_preview_bridge(cdata_case);
+    assert!(
+        !out3.contains("evil.example"),
+        "CDATA 后 refresh 应被剥离: {out3}"
+    );
 }
