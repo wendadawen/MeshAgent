@@ -27,10 +27,9 @@ import { normalizeWebUrl } from "../src/views/workspace/webViewport";
 import { createTestBridge } from "./fixtures/bridge";
 
 const IDLE_CONFIG: UpdateConfig = {
-  mode: "auto",
+  mode: "direct",
   customUrl: "",
   autoCheck: false,
-  builtinMirrors: [],
 };
 
 function deferred<T>() {
@@ -295,17 +294,15 @@ describe("第 4 轮前端守卫", () => {
     const second = saveUpdateConfig({ customUrl: "https://b.example/y" });
     await vi.waitFor(() => expect(calls).toHaveLength(1));
     calls[0]?.({
-      mode: "auto",
+      mode: "direct",
       customUrl: "https://a.example/x",
       autoCheck: false,
-      builtinMirrors: [],
     });
     await vi.waitFor(() => expect(calls).toHaveLength(2));
     calls[1]?.({
-      mode: "auto",
+      mode: "direct",
       customUrl: "https://b.example/y",
       autoCheck: false,
-      builtinMirrors: [],
     });
     await Promise.all([first, second]);
     expect(useUpdater.getState().config.customUrl).toBe("https://b.example/y");

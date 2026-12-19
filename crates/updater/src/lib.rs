@@ -1,6 +1,6 @@
 //! 客户端统一更新核心引擎（桌面端与移动端共用）。
 //!
-//! 统一维护内置国内加速镜像、配置持久化、minisign 公钥验签、semver 比较与 Android APK 安全下载，
+//! 统一维护更新源路由、配置持久化、minisign 公钥验签、semver 比较与 Android APK 安全下载，
 //! 彻底消除双端更新路由漂移与 Kotlin 手搓校验。
 
 #[cfg(feature = "android")]

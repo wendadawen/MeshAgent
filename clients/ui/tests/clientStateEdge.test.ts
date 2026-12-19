@@ -185,10 +185,9 @@ describe("client 队列、归档、草稿与更新边界回归", () => {
     const { bridge: updBridge } = createTestBridge({
       capabilities: { canAutoUpdate: true },
       getUpdateConfig: async () => ({
-        mode: "auto",
+        mode: "direct",
         customUrl: "",
         autoCheck: true,
-        builtinMirrors: [],
       }),
       checkUpdate: async () =>
         (checkN += 1) === 1

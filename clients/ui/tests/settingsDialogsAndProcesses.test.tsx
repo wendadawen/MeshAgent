@@ -414,12 +414,10 @@ it("镜像保存成功后采用原生端规范化 URL，不遗留脏态", async 
       mode: "custom",
       customUrl: "https://old.example/",
       autoCheck: false,
-      builtinMirrors: [],
     }),
     setUpdateConfig: async (input) => ({
       ...input,
       customUrl: `${input.customUrl}/`,
-      builtinMirrors: [],
     }),
   });
   await initUpdater(bridge);

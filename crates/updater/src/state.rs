@@ -225,7 +225,7 @@ mod tests {
             apply_config_in_dir(
                 None,
                 SetUpdateConfigInput {
-                    mode: MirrorMode::Auto,
+                    mode: MirrorMode::Direct,
                     custom_url: String::new(),
                     auto_check: false,
                 },

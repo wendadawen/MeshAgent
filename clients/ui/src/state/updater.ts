@@ -34,10 +34,9 @@ export function isInstallNotAppliedError(state: UpdateState): boolean {
 }
 
 const DEFAULT_CONFIG: UpdateConfig = {
-  mode: "auto",
+  mode: "direct",
   customUrl: "",
   autoCheck: true,
-  builtinMirrors: [],
 };
 
 let activeBridge: ClientBridge | null = null;

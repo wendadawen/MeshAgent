@@ -451,16 +451,15 @@ describe("设备配对、平等管理与身份安全边界", () => {
       useUpdater.setState({
         supported: true,
         config: {
-          mode: "auto",
+          mode: "direct",
           customUrl: "",
           autoCheck: true,
-          builtinMirrors: ["https://ghfast.top/", "https://gh-proxy.org/"],
         },
       });
       render(<AboutPage />);
-      expect(screen.queryByText(/内置镜像/)).toBeNull();
+      expect(screen.queryByText(/自定义镜像不通时自动回落直连/)).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "查看说明" }));
-      expect(screen.getByText(/内置镜像：https:\/\/ghfast\.top\//)).toBeTruthy();
+      expect(screen.getByText(/自定义镜像不通时自动回落直连/)).toBeTruthy();
     } finally {
       env.stop();
     }

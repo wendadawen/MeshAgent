@@ -63,10 +63,9 @@ export function createMockBridge(
   let idSeq = 0;
   let connected = false;
   let updateConfig: UpdateConfig = {
-    mode: "auto",
+    mode: "direct",
     customUrl: "",
     autoCheck: true,
-    builtinMirrors: ["https://ghfast.top/", "https://gh-proxy.org/"],
   };
 
   const emit = (event: BridgeEvent) => listeners.forEach((fn) => fn(event));

@@ -104,8 +104,8 @@ mod tests {
     #[tokio::test]
     async fn stale_mirror_non_newer_probes_next_source_until_direct() -> Result<(), String> {
         let attempts = vec![
-            (Some("https://ghfast.top/".into()), false),
-            (Some("https://gh-proxy.org/".into()), false),
+            (Some("https://mirror-a.example.com/".into()), false),
+            (Some("https://mirror-b.example.com/".into()), false),
             (None, false),
         ];
         let mut visited = Vec::new();

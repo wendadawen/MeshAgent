@@ -94,10 +94,9 @@ function makeFakeBridge(
     getUpdateState: async () => ({ status: "idle", current: "0.3.5" }),
     checkUpdate: async () => ({ status: "up_to_date", current: "0.3.5" }),
     getUpdateConfig: async () => ({
-      mode: "auto",
+      mode: "direct",
       customUrl: "",
       autoCheck: true,
-      builtinMirrors: [],
     }),
   });
   const connect = vi.fn(async () => {

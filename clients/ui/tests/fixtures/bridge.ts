@@ -36,10 +36,9 @@ export const DEFAULT_TEST_UPDATE_STATE: UpdateState = {
 };
 
 export const DEFAULT_TEST_UPDATE_CONFIG: UpdateConfig = {
-  mode: "auto",
+  mode: "direct",
   customUrl: "",
   autoCheck: false,
-  builtinMirrors: [],
 };
 
 export function testHub(hubId: string, name: string, patch?: Partial<HubEntry>): HubEntry {
@@ -180,7 +179,7 @@ export function createTestBridge(overrides: TestBridgeOverrides = {}) {
     checkUpdate: async () => DEFAULT_TEST_UPDATE_STATE,
     installUpdate: noop,
     getUpdateConfig: async () => DEFAULT_TEST_UPDATE_CONFIG,
-    setUpdateConfig: async (input) => ({ ...input, builtinMirrors: [] }),
+    setUpdateConfig: async (input) => ({ ...input }),
   };
 
   const bridge: ClientBridge = {

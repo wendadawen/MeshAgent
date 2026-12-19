@@ -15,7 +15,7 @@ afterEach(() => {
   useUpdater.setState({
     supported: true,
     state: { status: "idle", current: "0.7.0" },
-    config: { mode: "auto", customUrl: "", autoCheck: true, builtinMirrors: [] },
+    config: { mode: "direct", customUrl: "", autoCheck: true },
     dismissedVersion: null,
     installing: false,
   });
@@ -40,10 +40,9 @@ describe("updaterFlow", () => {
       capabilities: { canAutoUpdate: true },
       getUpdateState: async () => ({ status: "idle", current: "0.7.0" }),
       getUpdateConfig: async () => ({
-        mode: "auto",
+        mode: "direct",
         customUrl: "",
         autoCheck: false,
-        builtinMirrors: [],
       }),
       installUpdate,
     });
@@ -69,10 +68,9 @@ describe("updaterFlow", () => {
       capabilities: { canAutoUpdate: true },
       getUpdateState: async () => ({ status: "idle", current: "0.7.0" }),
       getUpdateConfig: async () => ({
-        mode: "auto",
+        mode: "direct",
         customUrl: "",
         autoCheck: false,
-        builtinMirrors: [],
       }),
       installUpdate,
     });
@@ -144,10 +142,9 @@ describe("updaterFlow", () => {
       capabilities: { canAutoUpdate: true },
       getUpdateState: async () => ({ status: "idle", current: "0.7.0" }),
       getUpdateConfig: async () => ({
-        mode: "auto",
+        mode: "direct",
         customUrl: "",
         autoCheck: false,
-        builtinMirrors: [],
       }),
       installUpdate,
     });
@@ -191,10 +188,9 @@ describe("updaterFlow", () => {
       capabilities: { canAutoUpdate: true },
       getUpdateState: async () => ({ status: "error", current: "0.7.0", message: warning }),
       getUpdateConfig: async () => ({
-        mode: "auto",
+        mode: "direct",
         customUrl: "",
         autoCheck: true,
-        builtinMirrors: [],
       }),
       checkUpdate,
     });

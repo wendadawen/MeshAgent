@@ -501,7 +501,7 @@ describe("UI state 核心缺陷回归", () => {
       },
     });
     useUpdater.setState({
-      config: { mode: "auto", customUrl: "", autoCheck: true, builtinMirrors: [] },
+      config: { mode: "direct", customUrl: "", autoCheck: true },
     });
     const pInit = initUpdater(updBridge);
     const pSave1 = saveUpdateConfig({ autoCheck: false });
@@ -514,10 +514,10 @@ describe("UI state 核心缺陷回归", () => {
       customUrl: "https://saved.example/",
       autoCheck: true,
     };
-    initCfgD.resolve({ ...initial, builtinMirrors: [] });
+    initCfgD.resolve({ ...initial });
     await waitFor(() => expect(savedInputs).toHaveLength(1));
     expect(savedInputs[0]).toEqual({ ...initial, autoCheck: false });
-    save1D.resolve({ ...initial, autoCheck: false, builtinMirrors: [] });
+    save1D.resolve({ ...initial, autoCheck: false });
 
     await waitFor(() => expect(savedInputs).toHaveLength(2));
     expect(savedInputs[1]).toEqual({
@@ -529,7 +529,6 @@ describe("UI state 核心缺陷回归", () => {
       mode: "custom",
       customUrl: "https://mirror.example",
       autoCheck: false,
-      builtinMirrors: [],
     });
     await Promise.all([pSave1, pSave2]);
 

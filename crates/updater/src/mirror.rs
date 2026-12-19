@@ -1,4 +1,4 @@
-//! 更新下载加速配置与地址重写：默认优先使用内置国内 GitHub 镜像，不通时自动回落至系统代理与直连。
+//! 更新下载路由与地址校验：默认直连 GitHub（优先系统代理，失败回落直连），可选用户主动配置的自定义 HTTPS 镜像。
 
 use std::path::Path;
 
@@ -6,9 +6,6 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::util::{cleanup_stale_tmps, save_json_atomic};
-
-/// 内置国内 GitHub Release 加速镜像（安装包与清单强制验签，镜像仅转发字节流）。
-pub const BUILTIN_MIRRORS: &[&str] = &["https://ghfast.top/", "https://gh-proxy.org/"];
 
 /// 允许重写加速与重定向的 GitHub 官方主机白名单。
 pub const GITHUB_HOSTS: &[&str] = &[
@@ -24,7 +21,6 @@ pub const GITHUB_HOSTS: &[&str] = &[
 #[serde(rename_all = "lowercase")]
 pub enum MirrorMode {
     #[default]
-    Auto,
     Direct,
     Custom,
 }
@@ -48,7 +44,7 @@ fn default_auto_check() -> bool {
 impl Default for UpdaterConfig {
     fn default() -> Self {
         Self {
-            mode: MirrorMode::Auto,
+            mode: MirrorMode::Direct,
             custom_url: String::new(),
             auto_check: true,
         }
@@ -62,7 +58,6 @@ pub struct UpdaterConfigDto {
     pub mode: MirrorMode,
     pub custom_url: String,
     pub auto_check: bool,
-    pub builtin_mirrors: &'static [&'static str],
 }
 
 impl UpdaterConfigDto {
@@ -71,7 +66,6 @@ impl UpdaterConfigDto {
             mode: cfg.mode,
             custom_url: cfg.custom_url.clone(),
             auto_check: cfg.auto_check,
-            builtin_mirrors: BUILTIN_MIRRORS,
         }
     }
 }
@@ -217,19 +211,10 @@ fn build_route_attempts(
             attempts.push(item);
         }
     };
-    match cfg.mode {
-        MirrorMode::Auto => {
-            for mirror in BUILTIN_MIRRORS {
-                push((Some((*mirror).to_owned()), false));
-            }
-        }
-        MirrorMode::Custom => {
-            // 自定义镜像模式严格只走用户配置的镜像与直连兜底，绝不静默请求第三方内置公共镜像。
-            if let Some(custom) = normalize_mirror_prefix(&cfg.custom_url) {
-                push((Some(custom), false));
-            }
-        }
-        MirrorMode::Direct => {}
+    if cfg.mode == MirrorMode::Custom
+        && let Some(custom) = normalize_mirror_prefix(&cfg.custom_url)
+    {
+        push((Some(custom), false));
     }
     if has_proxy {
         push((None, true));
@@ -338,59 +323,55 @@ mod tests {
             "https://github.com/wendadawen/MeshAgent/releases/latest/download/latest.json",
         )
         .unwrap();
-        let rewritten = apply_mirror_prefix(Some("https://ghfast.top"), &gh);
+        let rewritten = apply_mirror_prefix(Some("https://mirror.example.com"), &gh);
         assert_eq!(
             rewritten.as_str(),
-            "https://ghfast.top/https://github.com/wendadawen/MeshAgent/releases/latest/download/latest.json"
+            "https://mirror.example.com/https://github.com/wendadawen/MeshAgent/releases/latest/download/latest.json"
         );
 
         let other = Url::parse("https://example.com/file.tar.gz").unwrap();
         assert_eq!(
-            apply_mirror_prefix(Some("https://ghfast.top"), &other),
+            apply_mirror_prefix(Some("https://mirror.example.com"), &other),
             other
         );
     }
 
     #[test]
-    fn auto_mode_tries_builtin_mirrors_before_proxy_and_direct() {
+    fn direct_mode_uses_proxy_then_direct_without_third_party_mirrors() {
         let attempts = build_check_attempts(&UpdaterConfig::default(), true);
-        assert_eq!(
-            attempts,
-            vec![
-                (Some("https://ghfast.top/".into()), false),
-                (Some("https://gh-proxy.org/".into()), false),
-                (None, true),
-                (None, false),
-            ]
-        );
+        assert_eq!(attempts, vec![(None, true), (None, false)]);
     }
 
     #[test]
-    fn download_attempts_prefer_winning_mirror_and_split_proxy_vs_direct() {
+    fn download_attempts_prefer_custom_mirror_and_split_proxy_vs_direct() {
         let orig = Url::parse(
             "https://github.com/wendadawen/MeshAgent/releases/download/v0.2.0/MeshAgent.app.tar.gz",
         )
         .unwrap();
-        let attempts = build_download_attempts(
-            Some("https://gh-proxy.org/"),
-            &UpdaterConfig::default(),
-            true,
-            &orig,
+        let cfg = UpdaterConfig {
+            mode: MirrorMode::Custom,
+            custom_url: "https://mirror.example.com/".into(),
+            auto_check: true,
+        };
+        let attempts =
+            build_download_attempts(Some("https://mirror.example.com/"), &cfg, true, &orig);
+        assert_eq!(attempts.len(), 3);
+        assert!(
+            attempts[0]
+                .0
+                .as_str()
+                .starts_with("https://mirror.example.com/")
         );
-        assert_eq!(attempts.len(), 4);
-        assert!(attempts[0].0.as_str().starts_with("https://gh-proxy.org/"));
         assert!(!attempts[0].2);
-        assert!(attempts[1].0.as_str().starts_with("https://ghfast.top/"));
-        assert!(!attempts[1].2);
+        assert_eq!(attempts[1].0, orig);
+        assert!(attempts[1].2);
         assert_eq!(attempts[2].0, orig);
-        assert!(attempts[2].2);
-        assert_eq!(attempts[3].0, orig);
-        assert!(!attempts[3].2);
+        assert!(!attempts[2].2);
     }
 
     #[test]
     fn previous_custom_mirror_cannot_reenter_after_config_change() {
-        for mode in [MirrorMode::Auto, MirrorMode::Direct, MirrorMode::Custom] {
+        for mode in [MirrorMode::Direct, MirrorMode::Custom] {
             let cfg = UpdaterConfig {
                 mode,
                 custom_url: "https://new.example/".into(),
@@ -493,7 +474,7 @@ mod tests {
             ]
         );
         assert!(should_probe_next_after_non_newer(Some(
-            "https://ghfast.top/"
+            "https://my-mirror.example.com/"
         )));
         assert!(!should_probe_next_after_non_newer(None));
         let ep = crate::desktop_default_endpoint().expect("默认端点有效");
@@ -519,7 +500,7 @@ mod tests {
             set.spawn(async move {
                 let cfg = UpdaterConfig {
                     mode: if idx % 2 == 0 {
-                        MirrorMode::Auto
+                        MirrorMode::Direct
                     } else {
                         MirrorMode::Custom
                     },

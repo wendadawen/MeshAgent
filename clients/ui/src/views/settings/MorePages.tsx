@@ -30,7 +30,6 @@ import moreStyles from "./MorePages.module.css";
 import styles from "./Settings.module.css";
 
 const MIRROR_MODES: { value: UpdateMirrorMode; label: string }[] = [
-  { value: "auto", label: "自动" },
   { value: "direct", label: "直连 GitHub" },
   { value: "custom", label: "自定义镜像" },
 ];
@@ -422,10 +421,7 @@ export function AboutPage() {
     update.status === "downloading" ||
     update.status === "installing";
   const dirtyCustomUrl = customUrl.trim() !== config.customUrl;
-  const mirrorHint =
-    config.builtinMirrors.length > 0
-      ? `安装包校验签名，镜像不通自动回落直连。内置镜像：${config.builtinMirrors.join("、")}`
-      : "安装包校验签名，镜像不通自动回落直连。";
+  const mirrorHint = "安装包均校验官方签名；自定义镜像不通时自动回落直连。";
 
   const saveMirror = (patch: Parameters<typeof saveUpdateConfig>[0]) => {
     mirrorLock.run(async () => {

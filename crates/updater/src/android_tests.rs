@@ -43,14 +43,14 @@ async fn cleanup_compares_apks_without_build_metadata() {
 
 #[test]
 fn mirror_client_fast_fails_redirect_to_github_host() {
-    let same_mirror = Url::parse("https://ghfast.top/asset.apk").unwrap();
+    let same_mirror = Url::parse("https://mirror.example.com/asset.apk").unwrap();
     let gh = Url::parse("https://objects.githubusercontent.com/asset.apk").unwrap();
     let evil = Url::parse("https://evil.example/asset.apk").unwrap();
-    let insecure = Url::parse("http://ghfast.top/asset.apk").unwrap();
-    assert!(decide_redirect(Some("ghfast.top"), &same_mirror, 0).is_ok());
-    assert!(decide_redirect(Some("ghfast.top"), &gh, 0).is_err());
-    assert!(decide_redirect(Some("ghfast.top"), &evil, 0).is_err());
-    assert!(decide_redirect(Some("ghfast.top"), &insecure, 0).is_err());
+    let insecure = Url::parse("http://mirror.example.com/asset.apk").unwrap();
+    assert!(decide_redirect(Some("mirror.example.com"), &same_mirror, 0).is_ok());
+    assert!(decide_redirect(Some("mirror.example.com"), &gh, 0).is_err());
+    assert!(decide_redirect(Some("mirror.example.com"), &evil, 0).is_err());
+    assert!(decide_redirect(Some("mirror.example.com"), &insecure, 0).is_err());
     assert!(decide_redirect(None, &gh, 0).is_ok());
     assert!(decide_redirect(None, &evil, 0).is_err());
     assert!(decide_redirect(None, &gh, MAX_REDIRECTS).is_err());
@@ -193,7 +193,7 @@ async fn apk_download_future_reuses_verified_cache_with_bounded_size() {
 #[test]
 fn non_newer_mirror_manifest_continues_probing_while_direct_stops() {
     assert!(should_probe_next_after_non_newer(Some(
-        "https://ghfast.top/"
+        "https://mirror.example.com/"
     )));
     assert!(!should_probe_next_after_non_newer(None));
 }
