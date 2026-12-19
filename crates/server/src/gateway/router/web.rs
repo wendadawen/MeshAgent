@@ -231,6 +231,6 @@ pub(super) async fn dispatch_or_workspace(
                 .await?;
             Ok(Reply::Ok)
         }
-        other => workspace::dispatch(state, other).await,
+        other => Box::pin(workspace::dispatch(state, other)).await,
     }
 }

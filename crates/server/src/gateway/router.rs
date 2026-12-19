@@ -32,7 +32,7 @@ pub(crate) async fn dispatch(
     peer: &str,
     command: Command,
 ) -> RpcResult {
-    match dispatch_inner(state, conn_id, principal, peer, command).await {
+    match Box::pin(dispatch_inner(state, conn_id, principal, peer, command)).await {
         Ok(reply) => ok(reply),
         Err(err) => fail(err),
     }
@@ -470,7 +470,7 @@ async fn dispatch_inner(
                 size_bytes,
             })
         }
-        other => web::dispatch_or_workspace(state, conn_id, other).await,
+        other => Box::pin(web::dispatch_or_workspace(state, conn_id, other)).await,
     }
 }
 

@@ -239,7 +239,7 @@ async fn read_optional<R: AsyncRead + Unpin>(
         return Ok(String::new());
     };
     let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
+    let mut chunk = vec![0u8; 4096];
     loop {
         let n = reader.read(&mut chunk).await?;
         if n == 0 {

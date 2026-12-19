@@ -158,7 +158,7 @@ pub(super) async fn read_http_head<R: tokio::io::AsyncRead + Unpin>(
     timeout: Duration,
 ) -> std::io::Result<(Vec<u8>, usize)> {
     let mut raw = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 4096];
+    let mut chunk = vec![0u8; 4096];
     let deadline = tokio::time::Instant::now() + timeout;
     while raw.len() < max_bytes {
         let start = raw.len().saturating_sub(3);

@@ -221,7 +221,7 @@ async fn read_pipes(
     mut stderr: impl AsyncRead + Unpin,
 ) -> std::io::Result<(Vec<u8>, Vec<u8>, bool)> {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let (mut out_buf, mut err_buf) = ([0; 8192], [0; 4096]);
+    let (mut out_buf, mut err_buf) = (vec![0u8; 8192], vec![0u8; 4096]);
     let (mut out_done, mut err_done) = (false, false);
     while !out_done || !err_done {
         let out_cap = out_buf.len().min(STDOUT_LIMIT + 1 - out.len());

@@ -427,7 +427,7 @@ pub(super) fn spawn_log_pump<R: AsyncRead + Unpin + Send + 'static>(
     task: Arc<ManagedTask>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut buf = [0u8; 4096];
+        let mut buf = vec![0u8; 4096];
         while let Ok(n) = reader.read(&mut buf).await {
             if n == 0 {
                 break;
