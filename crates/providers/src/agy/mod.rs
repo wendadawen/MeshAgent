@@ -1,5 +1,6 @@
 //! Antigravity (`agy`) CLI 驱动适配：直接复用标准 ACP 常驻会话引擎（`agy acp`）。
 
+mod epoch_cache;
 mod probe_cache;
 mod quota;
 

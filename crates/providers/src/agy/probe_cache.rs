@@ -3,15 +3,14 @@
 //! 仅缓存有效且非空的模型探测结果并施以有界 TTL（不超过 `ProviderRegistry` 周期），
 //! 失败时进入冷却期防止 1GB 单文件自解压风暴；短命令执行与禁自动更新统一复用 `crate::process`。
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use mesh_protocol::ModelInfo;
-use tokio::sync::Mutex;
 
 use crate::acp::AcpModel;
+use crate::agy::epoch_cache::{CacheAction, EpochTtlCache};
 
 pub(super) const CACHE_TTL: Duration = Duration::from_secs(60);
 pub(super) const FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
@@ -66,30 +65,31 @@ impl CachedProbe {
     }
 }
 
-#[derive(Default)]
-struct CacheInner {
-    /// 仅在 `clear()` 时递增，隔离跨强制刷新的旧探测回写。
-    clear_epoch: u64,
-    /// 按指纹维护的单调探测代号，避免不同指纹并发探测彼此误作废。
-    probe_epochs: HashMap<BinaryFingerprint, u64>,
-    entries: HashMap<BinaryFingerprint, (Instant, CachedProbe)>,
-    failures: HashMap<BinaryFingerprint, Instant>,
+fn classify_probe(result: &CachedProbe) -> CacheAction<CachedProbe> {
+    if result.is_usable() {
+        CacheAction::Store(result.clone())
+    } else {
+        CacheAction::Cooldown
+    }
 }
 
 /// 实例级二进制指纹缓存与失败冷却管理器（挂在 `AgyAdapter` 实例上，零全局静态态）。
-#[derive(Default)]
 pub(super) struct ProbeCache {
-    inner: Mutex<CacheInner>,
+    inner: EpochTtlCache<BinaryFingerprint, CachedProbe>,
+}
+
+impl Default for ProbeCache {
+    fn default() -> Self {
+        Self {
+            inner: EpochTtlCache::new(CACHE_TTL, Some(FAILURE_COOLDOWN)),
+        }
+    }
 }
 
 impl ProbeCache {
     /// 清空全部指纹缓存与失败冷却（供强制刷新穿透）。
     pub(super) async fn clear(&self) {
-        let mut guard = self.inner.lock().await;
-        guard.clear_epoch = guard.clear_epoch.wrapping_add(1);
-        guard.probe_epochs.clear();
-        guard.entries.clear();
-        guard.failures.clear();
+        self.inner.clear().await;
     }
 
     /// 命中未过期指纹缓存直接返回；失败处于 60 秒冷却期内直接返回空；否则锁外执行探测后以完成时刻回写并清理过期条目。
@@ -102,11 +102,12 @@ impl ProbeCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = CachedProbe>,
     {
-        self.get_or_probe_with_clock(fingerprint, Instant::now, probe_fn)
+        self.inner
+            .get_or_fetch_with_clock(fingerprint, Instant::now, probe_fn, classify_probe)
             .await
     }
 
-    /// 带时钟注入的可测版本：读取前与探测完成后各采一次时钟，避免探测耗时吞噬 TTL。
+    #[cfg(test)]
     pub(super) async fn get_or_probe_with_clock<C, F, Fut>(
         &self,
         fingerprint: &BinaryFingerprint,
@@ -118,39 +119,9 @@ impl ProbeCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = CachedProbe>,
     {
-        let before = now_fn();
-        let (clear_epoch, probe_epoch) = {
-            let mut guard = self.inner.lock().await;
-            prune_expired(&mut guard, before);
-            if let Some((_, cached)) = guard.entries.get(fingerprint) {
-                return cached.clone();
-            }
-            if guard.failures.contains_key(fingerprint) {
-                return CachedProbe::default();
-            }
-            let clear_epoch = guard.clear_epoch;
-            let slot = guard.probe_epochs.entry(fingerprint.clone()).or_insert(0);
-            *slot = slot.wrapping_add(1);
-            (clear_epoch, *slot)
-        };
-        let result = probe_fn().await;
-        let finished_at = now_fn();
-        let mut guard = self.inner.lock().await;
-        if guard.clear_epoch != clear_epoch
-            || guard.probe_epochs.get(fingerprint).copied() != Some(probe_epoch)
-        {
-            return result;
-        }
-        prune_expired(&mut guard, finished_at);
-        if result.is_usable() {
-            guard.failures.remove(fingerprint);
-            guard
-                .entries
-                .insert(fingerprint.clone(), (finished_at, result.clone()));
-        } else if !guard.entries.contains_key(fingerprint) {
-            guard.failures.insert(fingerprint.clone(), finished_at);
-        }
-        result
+        self.inner
+            .get_or_fetch_with_clock(fingerprint, now_fn, probe_fn, classify_probe)
+            .await
     }
 
     #[cfg(test)]
@@ -164,18 +135,10 @@ impl ProbeCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = CachedProbe>,
     {
-        self.get_or_probe_with_clock(fingerprint, || now, probe_fn)
+        self.inner
+            .get_or_fetch_with(fingerprint, now, probe_fn, classify_probe)
             .await
     }
-}
-
-fn prune_expired(inner: &mut CacheInner, now: Instant) {
-    inner
-        .entries
-        .retain(|_, (cached_at, _)| now.saturating_duration_since(*cached_at) < CACHE_TTL);
-    inner
-        .failures
-        .retain(|_, failed_at| now.saturating_duration_since(*failed_at) < FAILURE_COOLDOWN);
 }
 
 #[cfg(test)]
@@ -208,7 +171,6 @@ mod tests {
         let fp2 = BinaryFingerprint::new_for_test(PathBuf::from("/bin/agy"), 2048, 200);
         let t0 = Instant::now();
 
-        // 仅有 version 但模型为空时绝不视为可用，进入失败冷却。
         let partial = CachedProbe {
             version: Some("1.5.26".into()),
             ..Default::default()
@@ -227,7 +189,6 @@ mod tests {
         assert_eq!(first.version.as_deref(), Some("1.5.26"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // TTL 内相同指纹命中缓存。
         let second = {
             let calls = Arc::clone(&calls);
             cache
@@ -240,7 +201,6 @@ mod tests {
         assert_eq!(second.version.as_deref(), Some("1.5.26"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // 超过 TTL 后允许重新探测，不会永久锁死旧模型清单。
         let expired = {
             let calls = Arc::clone(&calls);
             cache
@@ -253,7 +213,6 @@ mod tests {
         assert_eq!(expired.version.as_deref(), Some("1.5.27"));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-        // 文件大小或 mtime 变化立即触发重新探测。
         let upgraded = {
             let calls = Arc::clone(&calls);
             cache
@@ -289,7 +248,6 @@ mod tests {
         assert!(!failed.is_usable());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // 冷却期内直接短路，不再触发探测。
         let suppressed = {
             let calls = Arc::clone(&calls);
             cache
@@ -302,7 +260,6 @@ mod tests {
         assert!(!suppressed.is_usable());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // 超过 60 秒后允许重试并成功写入缓存。
         let recovered = {
             let calls = Arc::clone(&calls);
             cache
@@ -324,7 +281,6 @@ mod tests {
         let t0 = Instant::now();
         let clock = Arc::new(std::sync::Mutex::new(t0));
 
-        // 模拟探测耗时 10 秒：写入时间戳应为完成时刻 t0+10s，因此在 t0+65s（距完成仅 55s）仍命中缓存。
         let c1 = Arc::clone(&clock);
         let c2 = Arc::clone(&clock);
         let _ = cache
@@ -351,155 +307,14 @@ mod tests {
         assert!(hit.is_usable());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-        // 过期后写入新指纹应自动清理旧条目；clear() 应立即穿透失败冷却。
         let _ = cache
             .get_or_probe_with(&fp_new, t0 + Duration::from_secs(120), || async {
                 CachedProbe::default()
             })
             .await;
-        assert!(!cache.inner.lock().await.entries.contains_key(&fp_old));
-        assert!(cache.inner.lock().await.failures.contains_key(&fp_new));
+        assert!(cache.inner.entry(&fp_old).await.is_none());
+        assert!(cache.inner.has_cooldown(&fp_new).await);
         cache.clear().await;
-        assert!(cache.inner.lock().await.failures.is_empty());
-    }
-
-    #[tokio::test]
-    async fn clear_during_inflight_probe_discards_stale_failure_cooldown() {
-        let cache = Arc::new(ProbeCache::default());
-        let fp = BinaryFingerprint::new_for_test(PathBuf::from("/bin/agy-race"), 3, 3);
-        let started = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-
-        let task = tokio::spawn({
-            let cache = Arc::clone(&cache);
-            let fp = fp.clone();
-            let started = Arc::clone(&started);
-            let release = Arc::clone(&release);
-            async move {
-                cache
-                    .get_or_probe(&fp, move || async move {
-                        started.notify_one();
-                        release.notified().await;
-                        CachedProbe::default()
-                    })
-                    .await
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(2), started.notified())
-            .await
-            .expect("探测启动");
-        cache.clear().await;
-        release.notify_one();
-        let _ = tokio::time::timeout(Duration::from_secs(2), task)
-            .await
-            .expect("探测完成")
-            .expect("无 panic");
-        assert!(
-            !cache.inner.lock().await.failures.contains_key(&fp),
-            "clear() 之前的过期失败不得回写冷却表"
-        );
-    }
-
-    #[tokio::test]
-    async fn concurrent_probes_bump_epoch_so_older_failure_cannot_overwrite_newer_cache() {
-        let cache = Arc::new(ProbeCache::default());
-        let fp = BinaryFingerprint::new_for_test(PathBuf::from("/bin/agy-dual"), 4, 4);
-        let a_started = Arc::new(tokio::sync::Notify::new());
-        let a_release = Arc::new(tokio::sync::Notify::new());
-
-        // 航班 A 先进入探测并挂起；随后航班 B 进入探测并成功返回；最后 A 以失败返回不得覆盖 B 或写冷却表。
-        let task_a = tokio::spawn({
-            let cache = Arc::clone(&cache);
-            let fp = fp.clone();
-            let a_started = Arc::clone(&a_started);
-            let a_release = Arc::clone(&a_release);
-            async move {
-                cache
-                    .get_or_probe(&fp, move || async move {
-                        a_started.notify_one();
-                        a_release.notified().await;
-                        CachedProbe::default()
-                    })
-                    .await
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(2), a_started.notified())
-            .await
-            .expect("A 启动");
-
-        let res_b = cache
-            .get_or_probe(&fp, || async { usable_probe("2.0.0") })
-            .await;
-        assert_eq!(res_b.version.as_deref(), Some("2.0.0"));
-
-        a_release.notify_one();
-        let _ = tokio::time::timeout(Duration::from_secs(2), task_a)
-            .await
-            .expect("A 完成")
-            .expect("无 panic");
-        let inner = cache.inner.lock().await;
-        assert_eq!(
-            inner
-                .entries
-                .get(&fp)
-                .and_then(|(_, v)| v.version.as_deref()),
-            Some("2.0.0")
-        );
-        assert!(
-            !inner.failures.contains_key(&fp),
-            "并发旧探测失败不得污染新探测后的失败冷却表"
-        );
-    }
-
-    #[tokio::test]
-    async fn concurrent_probes_for_distinct_fingerprints_do_not_cancel_each_other() {
-        let cache = Arc::new(ProbeCache::default());
-        let fp_a = BinaryFingerprint::new_for_test(PathBuf::from("/bin/agy-a"), 10, 10);
-        let fp_b = BinaryFingerprint::new_for_test(PathBuf::from("/bin/agy-b"), 20, 20);
-        let a_started = Arc::new(tokio::sync::Notify::new());
-        let a_release = Arc::new(tokio::sync::Notify::new());
-
-        let task_a = tokio::spawn({
-            let cache = Arc::clone(&cache);
-            let fp_a = fp_a.clone();
-            let a_started = Arc::clone(&a_started);
-            let a_release = Arc::clone(&a_release);
-            async move {
-                cache
-                    .get_or_probe(&fp_a, move || async move {
-                        a_started.notify_one();
-                        a_release.notified().await;
-                        usable_probe("1.0.0")
-                    })
-                    .await
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(2), a_started.notified())
-            .await
-            .expect("A 启动");
-        let res_b = cache
-            .get_or_probe(&fp_b, || async { usable_probe("2.0.0") })
-            .await;
-        assert_eq!(res_b.version.as_deref(), Some("2.0.0"));
-        a_release.notify_one();
-        let _ = tokio::time::timeout(Duration::from_secs(2), task_a)
-            .await
-            .expect("A 完成")
-            .expect("无 panic");
-        let inner = cache.inner.lock().await;
-        assert_eq!(
-            inner
-                .entries
-                .get(&fp_a)
-                .and_then(|(_, v)| v.version.as_deref()),
-            Some("1.0.0")
-        );
-        assert_eq!(
-            inner
-                .entries
-                .get(&fp_b)
-                .and_then(|(_, v)| v.version.as_deref()),
-            Some("2.0.0")
-        );
+        assert!(cache.inner.cooldowns_empty().await);
     }
 }

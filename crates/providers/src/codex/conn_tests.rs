@@ -195,27 +195,19 @@ async fn thread_closed_and_old_rpc_exit_preserve_new_turn_and_new_conn_pending()
         &json!({ "itemId": "t2-item" }),
         "keep".into(),
     );
+    let approval =
+        |rpc: &Arc<crate::stdio::jsonrpc::JsonRpcClient>, id: u64| super::PendingApproval {
+            rpc: Arc::clone(rpc),
+            rpc_id: json!(id),
+            kind: CodexApprovalKind::Standard,
+        };
     let _ = state
         .approvals
-        .insert_if(
-            || true,
-            super::PendingApproval {
-                rpc: Arc::clone(&old_rpc),
-                rpc_id: json!(1),
-                kind: CodexApprovalKind::Standard,
-            },
-        )
+        .insert_if(|| true, approval(&old_rpc, 1))
         .await;
     let _ = state
         .approvals
-        .insert_if(
-            || true,
-            super::PendingApproval {
-                rpc: Arc::clone(&new_rpc),
-                rpc_id: json!(2),
-                kind: CodexApprovalKind::Standard,
-            },
-        )
+        .insert_if(|| true, approval(&new_rpc, 2))
         .await;
     let _ = state
         .questions
@@ -242,22 +234,20 @@ async fn thread_closed_and_old_rpc_exit_preserve_new_turn_and_new_conn_pending()
         ),
         "不得清空活跃新轮 T2 的流式去重状态"
     );
-    assert_eq!(
-        state
-            .approvals
-            .drain_if(|a| Arc::ptr_eq(&a.rpc, &new_rpc))
-            .await
-            .len(),
-        1
-    );
-    assert_eq!(
-        state
-            .questions
-            .drain_if(|q| Arc::ptr_eq(&q.rpc, &new_rpc))
-            .await
-            .len(),
-        1
-    );
+    crate::test_support::assert_drained_count(
+        &state.approvals,
+        1,
+        |a| Arc::ptr_eq(&a.rpc, &new_rpc),
+        "新连接审批不得被误撤",
+    )
+    .await;
+    crate::test_support::assert_drained_count(
+        &state.questions,
+        1,
+        |q| Arc::ptr_eq(&q.rpc, &new_rpc),
+        "新连接提问不得被误撤",
+    )
+    .await;
     while let Ok(ev) = rx.try_recv() {
         assert!(!matches!(ev, DriverEvent::TurnFinished { .. }));
     }
@@ -304,14 +294,13 @@ async fn codex_pump_closed_ignores_new_turn_and_keeps_new_conn_pending() {
         .expect("无 panic");
 
     assert!(state.flags.running(t2));
-    assert_eq!(
-        state
-            .approvals
-            .drain_if(|a| Arc::ptr_eq(&a.rpc, &new_rpc))
-            .await
-            .len(),
-        1
-    );
+    crate::test_support::assert_drained_count(
+        &state.approvals,
+        1,
+        |a| Arc::ptr_eq(&a.rpc, &new_rpc),
+        "新连接审批不得被误撤",
+    )
+    .await;
     while let Ok(ev) = rx.try_recv() {
         assert!(!matches!(ev, DriverEvent::TurnFinished { .. }));
     }

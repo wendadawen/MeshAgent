@@ -72,14 +72,7 @@ async fn obsolete_background_task_does_not_write_user_input() {
 async fn install_channel_records_applied_state_and_activates_pump() {
     let (state, mut events) = ClaudeState::for_test(PermissionMode::Auto, None);
     let (ch, inbound, _peer) = duplex_ndjson(1024);
-    let (activate, activated) = oneshot::channel();
-    let pump = tokio::spawn(pump_claude(
-        Arc::clone(&state),
-        Arc::clone(&ch),
-        inbound,
-        activated,
-        None,
-    ));
+    let (activate, pump) = spawn_gated_pump(&state, &ch, inbound);
     let installed = state
         .install_channel(LaunchedChannel {
             channel: Arc::clone(&ch),
@@ -113,15 +106,7 @@ async fn install_channel_records_applied_state_and_activates_pump() {
 async fn set_model_during_active_turn_defers_control_frame_to_next_turn() {
     let (state, mut events) = ClaudeState::for_test(PermissionMode::Auto, None);
     let (ch, inbound, mut peer) = duplex_ndjson(8192);
-    let (activate, activated) = oneshot::channel();
-    activate.send(()).expect("激活");
-    let pump = tokio::spawn(pump_claude(
-        Arc::clone(&state),
-        Arc::clone(&ch),
-        inbound,
-        activated,
-        None,
-    ));
+    let pump = spawn_activated_pump(&state, &ch, inbound);
     state.channel.set(Arc::clone(&ch)).await;
     state.model_state.lock().await.applied_model = "sonnet".into();
     let session = ClaudeSession::from_state(Arc::clone(&state));
@@ -178,14 +163,7 @@ async fn set_model_during_active_turn_defers_control_frame_to_next_turn() {
 async fn cancelled_initializer_closes_unactivated_channel() {
     let (state, _events) = ClaudeState::for_test(PermissionMode::Auto, None);
     let (channel, inbound, _peer) = duplex_ndjson(1024);
-    let (activate, ready) = oneshot::channel();
-    let pump = tokio::spawn(pump_claude(
-        state,
-        Arc::clone(&channel),
-        inbound,
-        ready,
-        None,
-    ));
+    let (activate, pump) = spawn_gated_pump(&state, &channel, inbound);
     drop(activate);
     wait_pump(pump).await;
     assert!(channel.is_closed());
@@ -226,84 +204,53 @@ async fn old_channel_exit_keeps_new_turn_and_new_conn_pending_requests() {
     let t2 = state.flags.try_begin_turn().expect("begin T2");
     assert!(state.flags.bind_conn(t2, 99));
 
+    let approval = |ch: &Arc<NdjsonChannel>, id: &str| PendingApproval {
+        channel: Arc::clone(ch),
+        request_id: id.into(),
+        input: json!({}),
+    };
+    let question = |ch: &Arc<NdjsonChannel>, id: &str| PendingQuestion {
+        channel: Arc::clone(ch),
+        request_id: id.into(),
+        question_keys: vec!["k".into()],
+        input: json!({}),
+    };
     let _old_a = state
         .approvals
-        .insert_if(
-            || true,
-            PendingApproval {
-                channel: Arc::clone(&old_ch),
-                request_id: "old-a".into(),
-                input: json!({}),
-            },
-        )
+        .insert_if(|| true, approval(&old_ch, "old-a"))
         .await;
     let _new_a = state
         .approvals
-        .insert_if(
-            || true,
-            PendingApproval {
-                channel: Arc::clone(&new_ch),
-                request_id: "new-a".into(),
-                input: json!({}),
-            },
-        )
+        .insert_if(|| true, approval(&new_ch, "new-a"))
         .await;
     let _old_q = state
         .questions
-        .insert_if(
-            || true,
-            PendingQuestion {
-                channel: Arc::clone(&old_ch),
-                request_id: "old-q".into(),
-                question_keys: vec!["k".into()],
-                input: json!({}),
-            },
-        )
+        .insert_if(|| true, question(&old_ch, "old-q"))
         .await;
     let _new_q = state
         .questions
-        .insert_if(
-            || true,
-            PendingQuestion {
-                channel: Arc::clone(&new_ch),
-                request_id: "new-q".into(),
-                question_keys: vec!["k".into()],
-                input: json!({}),
-            },
-        )
+        .insert_if(|| true, question(&new_ch, "new-q"))
         .await;
 
-    let (activate, activated) = oneshot::channel();
-    activate.send(()).expect("激活");
-    let pump = tokio::spawn(pump_claude(
-        Arc::clone(&state),
-        Arc::clone(&old_ch),
-        old_inbound,
-        activated,
-        None,
-    ));
+    let pump = spawn_activated_pump(&state, &old_ch, old_inbound);
     old_ch.shutdown().await;
     wait_pump(pump).await;
 
     assert!(state.flags.running(t2), "旧通道退出绝不能斩杀新轮 T2");
-    assert_eq!(
-        state
-            .approvals
-            .drain_if(|item| Arc::ptr_eq(&item.channel, &new_ch))
-            .await
-            .len(),
+    assert_drained_count(
+        &state.approvals,
         1,
-        "新通道审批不得被旧通道退出误撤"
-    );
-    assert_eq!(
-        state
-            .questions
-            .drain_if(|q| Arc::ptr_eq(&q.channel, &new_ch))
-            .await
-            .len(),
+        |item| Arc::ptr_eq(&item.channel, &new_ch),
+        "新通道审批不得被旧通道退出误撤",
+    )
+    .await;
+    assert_drained_count(
+        &state.questions,
         1,
-        "新通道提问不得被旧通道退出误撤"
-    );
+        |q| Arc::ptr_eq(&q.channel, &new_ch),
+        "新通道提问不得被旧通道退出误撤",
+    )
+    .await;
     while let Ok(ev) = events.try_recv() {
         assert!(!matches!(ev, DriverEvent::TurnFinished { .. }));
     }
@@ -354,15 +301,7 @@ async fn interrupt_racing_before_user_frame_reissues_interrupt_after_send() {
         let mut m = state.model_state.lock().await;
         m.applied_thinking = Some(false);
     }
-    let (activate, ready) = oneshot::channel();
-    activate.send(()).expect("激活");
-    let pump = tokio::spawn(pump_claude(
-        Arc::clone(&state),
-        Arc::clone(&ch),
-        inbound,
-        ready,
-        None,
-    ));
+    let pump = spawn_activated_pump(&state, &ch, inbound);
 
     let session = ClaudeSession::from_state(Arc::clone(&state));
     // 发送超大 user 帧触发阻塞写入，趁 `sent_turn` 已发布、写入未完成时打断，验证写完后补发 interrupt 帧。

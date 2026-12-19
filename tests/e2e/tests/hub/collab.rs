@@ -1,8 +1,11 @@
 //! 对话内协作协议与网关端到端测试：顶层最新页协作状态、按轮只读受限事件快照、
 //! 停止全部范围隔离与平等 Link 协作控制及未配对/撤销拒绝。
 
-use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, pairing, rpc, wait_for_event};
-use mesh_connector::{ConnectorError, HubEvent, HubPool};
+use crate::common::{
+    EVENT_TIMEOUT, Running, TempDir, pairing, rpc, rpc_expect, send_text, wait_for_event,
+    wait_text_delta, wait_turn_finished,
+};
+use mesh_connector::{HubEvent, HubPool};
 use mesh_protocol::{
     CollabChild, CollabTurn, CollabTurnStatus, Command, ErrorCode, Event, EventEnvelope,
     PermissionMode, ProviderKind, Reply, Session, SessionStatus, TurnKind,
@@ -11,33 +14,21 @@ use mesh_server::storage::{SqliteStore, Store};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-async fn expect_code(pool: &HubPool, hub: &str, cmd: Command, code: ErrorCode) {
-    let res = pool.send_command(hub, cmd).await;
-    assert!(
-        matches!(res, Err(ConnectorError::Remote(ref p)) if p.code == code),
-        "预期 {code:?}，实际 {res:?}"
-    );
-}
-
 async fn get_detail(
     pool: &HubPool,
     hub: &str,
     sid: &str,
     limit: Option<u32>,
 ) -> Result<(Session, Vec<EventEnvelope>, Vec<CollabChild>), String> {
-    let cmd = Command::GetSession {
-        session_id: sid.into(),
-        limit,
-    };
-    match rpc(pool, hub, cmd).await? {
-        Reply::SessionDetail {
-            session,
-            events,
-            collab,
-            ..
-        } => Ok((*session, events, collab)),
-        _ => Err("GetSession 未返回 SessionDetail".into()),
-    }
+    Ok(rpc_expect!(
+        pool,
+        hub,
+        Command::GetSession {
+            session_id: sid.into(),
+            limit,
+        },
+        Reply::SessionDetail { session, events, collab, .. } => (*session, events, collab)
+    ))
 }
 
 async fn read_events(
@@ -49,11 +40,12 @@ async fn read_events(
     after_seq: Option<u64>,
     limit: Option<u32>,
 ) -> Result<(Vec<EventEnvelope>, bool), String> {
-    let cmd = turn_events_cmd(parent_id, child_id, turn_id, after_seq, limit);
-    match rpc(pool, hub, cmd).await? {
-        Reply::CollabTurnEvents { events, has_more } => Ok((events, has_more)),
-        _ => Err("GetCollabTurnEvents 未返回 CollabTurnEvents".into()),
-    }
+    Ok(rpc_expect!(
+        pool,
+        hub,
+        turn_events_cmd(parent_id, child_id, turn_id, after_seq, limit),
+        Reply::CollabTurnEvents { events, has_more } => (events, has_more)
+    ))
 }
 
 fn turn_events_cmd(
@@ -72,42 +64,9 @@ fn turn_events_cmd(
     }
 }
 
-async fn send_msg(pool: &HubPool, hub: &str, sid: &str, text: &str) -> Result<(), String> {
-    let cmd = Command::SendMessage {
-        session_id: sid.into(),
-        text: text.into(),
-        images: Vec::new(),
-        steer: false,
-        idempotency_key: None,
-    };
-    let _ = rpc(pool, hub, cmd).await?;
-    Ok(())
-}
-
-async fn wait_delta(rx: &mut broadcast::Receiver<HubEvent>, sid: &str) -> Result<(), String> {
-    wait_for_event(rx, EVENT_TIMEOUT, |e| {
-        e.session_id.as_deref() == Some(sid) && matches!(e.event, Event::TextDelta { .. })
-    })
-    .await?;
-    Ok(())
-}
-
 async fn wait_started(rx: &mut broadcast::Receiver<HubEvent>, sid: &str) -> Result<(), String> {
     wait_for_event(rx, EVENT_TIMEOUT, |e| {
         e.session_id.as_deref() == Some(sid) && matches!(e.event, Event::TurnStarted { .. })
-    })
-    .await?;
-    Ok(())
-}
-
-async fn wait_finished(
-    rx: &mut broadcast::Receiver<HubEvent>,
-    sid: &str,
-    want_interrupted: Option<bool>,
-) -> Result<(), String> {
-    wait_for_event(rx, EVENT_TIMEOUT, |e| {
-        e.session_id.as_deref() == Some(sid)
-            && matches!(e.event, Event::TurnFinished { interrupted, .. } if want_interrupted.is_none_or(|w| w == interrupted))
     })
     .await?;
     Ok(())
@@ -255,13 +214,7 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
 
     let running = Running::boot(data.path()).await?;
     let hub = "e2e-collab-admin";
-    let (pool, mut events) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(running.token()),
-        hub,
-    )
-    .await?;
+    let (pool, mut events) = running.connect(hub).await?;
 
     // 1. 顶层最新页返回 collab；向前翻页与子会话详情不带 collab。
     let (_, parent_evs, collab) = get_detail(&pool, hub, &parent_id, Some(50)).await?;
@@ -318,7 +271,7 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
         (&parent_id, &other_parent, ErrorCode::NotFound),
     ] {
         let cmd = turn_events_cmd(p, c, &turn_detach_id, None, Some(50));
-        expect_code(&pool, hub, cmd, code).await;
+        pairing::assert_remote_code(&pool, hub, cmd, code).await?;
     }
     let (_, _, after_read) = get_detail(&pool, hub, &parent_id, Some(10)).await?;
     assert_eq!(
@@ -327,9 +280,9 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
     );
 
     // 3. 停止全部：父空闲但直属子忙时可打断直属子，且不影响无关独立会话。
-    send_msg(&pool, hub, &other_parent, "[slow] 持续任务").await?;
-    wait_delta(&mut events, &other_parent).await?;
-    send_msg(&pool, hub, &child_stay, "[slow] 持续任务").await?;
+    send_text(&pool, hub, &other_parent, "[slow] 持续任务", false).await?;
+    wait_text_delta(&mut events, &other_parent, "", EVENT_TIMEOUT).await?;
+    send_text(&pool, hub, &child_stay, "[slow] 持续任务", false).await?;
     wait_started(&mut events, &child_stay).await?;
     assert_eq!(
         rpc(
@@ -342,14 +295,15 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
         .await?,
         Reply::Ok
     );
-    wait_finished(&mut events, &child_stay, Some(true)).await?;
+    let (_, interrupted) = wait_turn_finished(&mut events, &child_stay, EVENT_TIMEOUT).await?;
+    assert!(interrupted);
     let (other_live, _, _) = get_detail(&pool, hub, &other_parent, Some(5)).await?;
     assert_eq!(
         other_live.status,
         SessionStatus::Running,
         "停止全部不得误停无关独立会话"
     );
-    expect_code(
+    pairing::assert_remote_code(
         &pool,
         hub,
         Command::InterruptSessionAll {
@@ -357,7 +311,7 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
         },
         ErrorCode::SessionIdle,
     )
-    .await;
+    .await?;
 
     let _ = rpc(
         &pool,
@@ -394,13 +348,7 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
 
     let running = Running::boot(data.path()).await?;
     let (first_hub, peer_hub) = ("e2e-collab-first", "e2e-collab-peer");
-    let (first_pool, mut first_events) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(running.token()),
-        first_hub,
-    )
-    .await?;
+    let (first_pool, mut first_events) = running.connect(first_hub).await?;
 
     // 1. 未配对连接一律拒绝协作读取与停止全部指令。
     pairing::assert_unpaired_unauthorized(
@@ -416,15 +364,9 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
     .await?;
 
     // 2. 第二台真实配对端平等拥有协作读/停止全部能力，同时仍严格遵守父子会话归属。
-    let (_, _, peer_pool, _) = pairing::pair_link(
-        &first_pool,
-        first_hub,
-        running.ws_url(),
-        running.pub_key(),
-        peer_hub,
-        "协作测试端",
-    )
-    .await?;
+    let (_, _, peer_pool, _) = running
+        .pair_link(&first_pool, first_hub, peer_hub, "协作测试端")
+        .await?;
     let (snap, _) = read_events(
         &peer_pool,
         peer_hub,
@@ -436,18 +378,25 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
     )
     .await?;
     assert!(!snap.is_empty());
-    expect_code(
+    pairing::assert_remote_code(
         &peer_pool,
         peer_hub,
         turn_events_cmd(&auto_p, &ask_of_ask, &turn_id, None, Some(50)),
         ErrorCode::NotFound,
     )
-    .await;
+    .await?;
 
-    send_msg(&peer_pool, peer_hub, &ask_of_auto, "[slow] 协作子运行中").await?;
+    send_text(
+        &peer_pool,
+        peer_hub,
+        &ask_of_auto,
+        "[slow] 协作子运行中",
+        false,
+    )
+    .await?;
     wait_started(&mut first_events, &ask_of_auto).await?;
-    send_msg(&peer_pool, peer_hub, &auto_p, "[slow] 自动父运行中").await?;
-    wait_delta(&mut first_events, &auto_p).await?;
+    send_text(&peer_pool, peer_hub, &auto_p, "[slow] 自动父运行中", false).await?;
+    wait_text_delta(&mut first_events, &auto_p, "", EVENT_TIMEOUT).await?;
     let mut child_events = first_pool.subscribe();
     assert_eq!(
         rpc(
@@ -460,8 +409,16 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
         .await?,
         Reply::Ok
     );
-    wait_finished(&mut first_events, &auto_p, Some(true)).await?;
-    wait_finished(&mut child_events, &ask_of_auto, Some(true)).await?;
+    assert!(
+        wait_turn_finished(&mut first_events, &auto_p, EVENT_TIMEOUT)
+            .await?
+            .1
+    );
+    assert!(
+        wait_turn_finished(&mut child_events, &ask_of_auto, EVENT_TIMEOUT)
+            .await?
+            .1
+    );
     let _ = auto_of_ask;
     let _ = peer_pool.disconnect(peer_hub).await;
     let _ = first_pool.disconnect(first_hub).await;

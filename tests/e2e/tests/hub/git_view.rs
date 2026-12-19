@@ -3,7 +3,6 @@
 use std::path::Path;
 
 use crate::common::*;
-use mesh_connector::ConnectorError;
 use mesh_protocol::{Command, ErrorCode, GitStatusFile, Reply};
 
 fn write_file(path: &Path, content: &str) -> Result<(), String> {
@@ -102,20 +101,10 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
     }
 
     let running = Running::boot(&hub_dir).await?;
-    let (pool, _events) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(running.token()),
-        "gitview",
-    )
-    .await?;
+    let (pool, _events) = running.connect("gitview").await?;
     let sid = create_session(&pool, "gitview", &project_dir).await?;
 
-    let Reply::WorkspaceGitGraph {
-        dirty_files,
-        commits,
-        ..
-    } = rpc(
+    let (dirty_files, commits) = rpc_expect!(
         &pool,
         "gitview",
         Command::WorkspaceGitGraph {
@@ -124,11 +113,8 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             branch: None,
             search: None,
         },
-    )
-    .await?
-    else {
-        return Err("期望 WorkspaceGitGraph 响应".into());
-    };
+        Reply::WorkspaceGitGraph { dirty_files, commits, .. } => (dirty_files, commits)
+    );
 
     assert!(!dirty_files.is_empty());
     assert!(
@@ -197,7 +183,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
     for (path, staged, status, must_contain, must_not_contain) in expectations {
         let entry = find_status(&dirty_files, path, *staged)?;
         assert_eq!(entry.status, *status, "路径 {path} 状态不符");
-        let Reply::WorkspaceGitDiff { diff, .. } = rpc(
+        let diff = rpc_expect!(
             &pool,
             "gitview",
             Command::WorkspaceGitDiff {
@@ -206,11 +192,8 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
                 staged: entry.staged,
                 ignore_whitespace: false,
             },
-        )
-        .await?
-        else {
-            return Err("期望 WorkspaceGitDiff 响应".into());
-        };
+            Reply::WorkspaceGitDiff { diff, .. } => diff
+        );
         assert!(
             diff.contains(must_contain),
             "路径 {path} (staged={staged}) diff 缺少 {must_contain:?}，实际:\n{diff}"
@@ -224,7 +207,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
     }
 
     // 全部未提交差异不得泄露敏感文件，但应包含普通改动
-    let Reply::WorkspaceGitDiff { diff: all_diff, .. } = rpc(
+    let all_diff = rpc_expect!(
         &pool,
         "gitview",
         Command::WorkspaceGitDiff {
@@ -233,11 +216,8 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             staged: false,
             ignore_whitespace: false,
         },
-    )
-    .await?
-    else {
-        return Err("期望全量 WorkspaceGitDiff 响应".into());
-    };
+        Reply::WorkspaceGitDiff { diff, .. } => diff
+    );
     assert!(all_diff.contains("+root-v2") && all_diff.contains("+sub-v2"));
     assert!(!all_diff.contains("ROOT_SECRET") && !all_diff.contains("SUB_SECRET"));
 
@@ -262,33 +242,23 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
     #[cfg(unix)]
     sensitive_paths.push("alias.txt");
     for sensitive in sensitive_paths {
-        let err = pool
-            .send_command(
-                "gitview",
-                Command::WorkspaceGitDiff {
-                    session_id: sid.clone(),
-                    path: Some(sensitive.into()),
-                    staged: false,
-                    ignore_whitespace: false,
-                },
-            )
-            .await;
-        assert!(
-            matches!(
-                err,
-                Err(ConnectorError::Remote(ref payload))
-                    if matches!(
-                        payload.code,
-                        ErrorCode::FileAccessDenied
-                    )
-            ),
-            "敏感路径 {sensitive} 必须被拒绝，实际: {err:?}"
-        );
+        pairing::assert_remote_code(
+            &pool,
+            "gitview",
+            Command::WorkspaceGitDiff {
+                session_id: sid.clone(),
+                path: Some(sensitive.into()),
+                staged: false,
+                ignore_whitespace: false,
+            },
+            ErrorCode::FileAccessDenied,
+        )
+        .await?;
     }
 
     // 提交详情在子目录会话下也应正确列出含中文与空格的文件并过滤敏感文件
     let head = commits.first().ok_or("缺少初始提交")?;
-    let Reply::WorkspaceGitCommit(detail) = rpc(
+    let detail = rpc_expect!(
         &pool,
         "gitview",
         Command::WorkspaceGitCommit {
@@ -297,11 +267,8 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             path: None,
             ignore_whitespace: false,
         },
-    )
-    .await?
-    else {
-        return Err("期望 WorkspaceGitCommit 响应".into());
-    };
+        Reply::WorkspaceGitCommit(detail) => detail
+    );
     assert!(
         detail
             .files
@@ -312,7 +279,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
     assert!(!detail.diff.contains("ROOT_SECRET"));
 
     // 提交详情按单文件精确拉取应返回该文件 diff 并持续拦截敏感路径
-    let Reply::WorkspaceGitCommit(single) = rpc(
+    let single = rpc_expect!(
         &pool,
         "gitview",
         Command::WorkspaceGitCommit {
@@ -321,11 +288,8 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             path: Some("子目录 app/中文 说明.txt".into()),
             ignore_whitespace: false,
         },
-    )
-    .await?
-    else {
-        return Err("期望单文件 WorkspaceGitCommit 响应".into());
-    };
+        Reply::WorkspaceGitCommit(single) => single
+    );
     assert!(single.diff.contains("中文 说明.txt"));
     assert!(single.diff.contains("+sub-staged-v1"));
     assert!(!single.truncated);
@@ -339,52 +303,36 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
     ] {
         assert!(!single.diff.contains(other), "单文件回包混入了 {other}");
     }
-    let sensitive_commit = pool
-        .send_command(
-            "gitview",
-            Command::WorkspaceGitCommit {
-                session_id: sid,
-                sha: head.sha.clone(),
-                path: Some(".env".into()),
-                ignore_whitespace: false,
-            },
-        )
-        .await;
-    assert!(
-        matches!(
-            sensitive_commit,
-            Err(ConnectorError::Remote(ref payload))
-                if payload.code == ErrorCode::FileAccessDenied
-        ),
-        "单文件提交详情必须拦截敏感路径，实际: {sensitive_commit:?}"
-    );
+    pairing::assert_remote_code(
+        &pool,
+        "gitview",
+        Command::WorkspaceGitCommit {
+            session_id: sid,
+            sha: head.sha.clone(),
+            path: Some(".env".into()),
+            ignore_whitespace: false,
+        },
+        ErrorCode::FileAccessDenied,
+    )
+    .await?;
 
     // 非 Git 目录保持原契约：git_graph 报 Workspace 错误，git_diff 返回空差异
     let non_git_dir = tmp.path().join("非仓库 目录");
     write_file(&non_git_dir.join("note.txt"), "plain\n")?;
     let non_git_sid = create_session(&pool, "gitview", &non_git_dir).await?;
-    let non_git_graph = pool
-        .send_command(
-            "gitview",
-            Command::WorkspaceGitGraph {
-                session_id: non_git_sid.clone(),
-                limit: Some(20),
-                branch: None,
-                search: None,
-            },
-        )
-        .await;
-    assert!(
-        matches!(
-            non_git_graph,
-            Err(ConnectorError::Remote(ref payload)) if payload.code == ErrorCode::Workspace
-        ),
-        "非 Git 目录应返回 Workspace 错误，实际: {non_git_graph:?}"
-    );
-    let Reply::WorkspaceGitDiff {
-        diff: non_git_diff,
-        truncated,
-    } = rpc(
+    pairing::assert_remote_code(
+        &pool,
+        "gitview",
+        Command::WorkspaceGitGraph {
+            session_id: non_git_sid.clone(),
+            limit: Some(20),
+            branch: None,
+            search: None,
+        },
+        ErrorCode::Workspace,
+    )
+    .await?;
+    let (non_git_diff, truncated) = rpc_expect!(
         &pool,
         "gitview",
         Command::WorkspaceGitDiff {
@@ -393,11 +341,8 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             staged: false,
             ignore_whitespace: false,
         },
-    )
-    .await?
-    else {
-        return Err("期望非 Git 目录 WorkspaceGitDiff 响应".into());
-    };
+        Reply::WorkspaceGitDiff { diff, truncated } => (diff, truncated)
+    );
     assert!(non_git_diff.is_empty() && !truncated);
 
     Ok(())

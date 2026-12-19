@@ -94,11 +94,7 @@ async fn verify_queue_interrupt(
         },
     )
     .await?;
-    wait_for_event(events, EVENT_TIMEOUT, |env| {
-        env.session_id.as_deref() == Some(session_id)
-            && matches!(env.event, Event::TurnFinished { ok: false, .. })
-    })
-    .await?;
+    wait_turn_finished(&mut *events, session_id, EVENT_TIMEOUT).await?;
     Ok(())
 }
 
@@ -367,9 +363,12 @@ async fn verify_pairing(
     if link_json.get("level").is_some() || link.name != "e2e-phone" {
         return Err(format!("新配对应返回无等级平等 Link 信息: {link:?}"));
     }
-    let Reply::Links { links } = rpc(&peer, "e2e-peer", Command::ListLinks).await? else {
-        return Err("新配对平等 Link 无法调用 ListLinks".into());
-    };
+    let links = rpc_expect!(
+        &peer,
+        "e2e-peer",
+        Command::ListLinks,
+        Reply::Links { links } => links
+    );
     if !links.iter().any(|item| item.id == first_info.id)
         || !links.iter().any(|item| item.id == link.id)
     {
@@ -395,17 +394,14 @@ async fn verify_pairing(
     ) {
         return Err("新配对平等 Link 无法生成配对码".into());
     }
-    let Reply::Link(renamed) = rpc(
+    let renamed = rpc_expect!(
         &peer,
         "e2e-peer",
         Command::RenameCurrentLink {
             name: "e2e-phone-2".into(),
         },
-    )
-    .await?
-    else {
-        return Err("RenameCurrentLink 返回类型不符".into());
-    };
+        Reply::Link(renamed) => renamed
+    );
     if renamed.name != "e2e-phone-2" {
         return Err(format!("Link 重命名未生效: {renamed:?}"));
     }
@@ -425,9 +421,12 @@ async fn verify_pairing(
     )
     .await?;
 
-    let Reply::Links { links } = rpc(first, hub_id, Command::ListLinks).await? else {
-        return Err("撤销后 ListLinks 失败".into());
-    };
+    let links = rpc_expect!(
+        first,
+        hub_id,
+        Command::ListLinks,
+        Reply::Links { links } => links
+    );
     if links.len() != 1 || links[0].id != first_info.id {
         return Err(format!("撤销后应只剩发起端，实际: {links:?}"));
     }
@@ -444,13 +443,7 @@ async fn verify_pairing(
 }
 
 async fn verify_lifecycle(data_dir: &Path, running: &Running, cwd: &Path) -> Result<(), String> {
-    let (pool, mut events) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(running.token()),
-        "e2e-admin",
-    )
-    .await?;
+    let (pool, mut events) = running.connect("e2e-admin").await?;
     verify_baseline(&pool, "e2e-admin").await?;
     let session_id = create_session(&pool, "e2e-admin", cwd).await?;
     let (queued, _) = send_text(&pool, "e2e-admin", &session_id, "你好 MeshAgent", false).await?;

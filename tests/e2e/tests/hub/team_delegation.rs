@@ -2,10 +2,13 @@
 
 use std::collections::BTreeMap;
 
-use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, pairing, rpc, wait_for_event};
+use crate::common::{
+    EVENT_TIMEOUT, Running, TempDir, pairing, rpc_expect, send_text, wait_invalidated,
+    wait_process_exited, wait_text_delta, wait_turn_ok,
+};
 use mesh_protocol::{
-    Command, ErrorCode, Event, ExternalMcpServer, HubScope, ModelSelection, PermissionMode,
-    ProviderKind, Reply,
+    Command, ErrorCode, ExternalMcpServer, HubScope, ModelSelection, PermissionMode, ProviderKind,
+    Reply,
 };
 
 #[tokio::test]
@@ -14,13 +17,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
     let mut running = Running::boot(data.path()).await?;
     let admin_token = running.token().to_owned();
 
-    let (admin_pool, mut admin_events) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(&admin_token),
-        "e2e-p4-admin",
-    )
-    .await?;
+    let (admin_pool, mut admin_events) = running.connect("e2e-p4-admin").await?;
 
     // 1. 首端新增/查询外部 MCP，并校验保留名拦截与控制面广播。
     pairing::assert_remote_code(
@@ -38,74 +35,57 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
     )
     .await?;
 
-    let Reply::ExternalMcps { servers } = admin_pool
-        .send_command(
-            "e2e-p4-admin",
-            Command::SaveExternalMcp {
-                server: ExternalMcpServer {
-                    name: "playwright".into(),
-                    command: "npx".into(),
-                    args: vec!["-y".into(), "@playwright/mcp@latest".into()],
-                    env: vec![("HEADLESS".into(), "1".into())],
-                },
+    let servers = rpc_expect!(
+        &admin_pool,
+        "e2e-p4-admin",
+        Command::SaveExternalMcp {
+            server: ExternalMcpServer {
+                name: "playwright".into(),
+                command: "npx".into(),
+                args: vec!["-y".into(), "@playwright/mcp@latest".into()],
+                env: vec![("HEADLESS".into(), "1".into())],
             },
-        )
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Err("SaveExternalMcp 未返回 ExternalMcps".into());
-    };
+        },
+        Reply::ExternalMcps { servers } => servers
+    );
     assert_eq!(servers.len(), 1);
     assert_eq!(servers[0].name, "playwright");
 
-    wait_for_event(&mut admin_events, EVENT_TIMEOUT, |env| {
-        matches!(
-            env.event,
-            Event::HubInvalidated {
-                scope: HubScope::Mcps
-            }
-        )
-    })
-    .await?;
+    wait_invalidated(&mut admin_events, HubScope::Mcps, EVENT_TIMEOUT).await?;
 
     // 2. 全局独立派工授权默认空，与 hidden_models / pinned_models 完全隔离。
-    let Reply::HubSettings(initial_settings) = admin_pool
-        .send_command("e2e-p4-admin", Command::GetHubSettings)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Err("GetHubSettings 未返回 HubSettings".into());
-    };
+    let initial_settings = rpc_expect!(
+        &admin_pool,
+        "e2e-p4-admin",
+        Command::GetHubSettings,
+        Reply::HubSettings(s) => s
+    );
     assert!(
         initial_settings.delegated_models.is_empty(),
         "全局派工授权默认必须为空"
     );
 
-    let Reply::HubSettings(after_visibility) = admin_pool
-        .send_command(
-            "e2e-p4-admin",
-            Command::UpdateHubSettings {
-                name: None,
-                relay_url: None,
-                idle_minutes: None,
-                hidden_models: Some(BTreeMap::from([(
-                    ProviderKind::Mock,
-                    vec!["mock-pro".into()],
-                )])),
-                pinned_models: Some(BTreeMap::from([(
-                    ProviderKind::Mock,
-                    vec!["mock-fast".into()],
-                )])),
-                delegated_models: None,
-                auto_compact: None,
-                browser_mcp_enabled: None,
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Err("UpdateHubSettings 未返回 HubSettings".into());
-    };
+    let after_visibility = rpc_expect!(
+        &admin_pool,
+        "e2e-p4-admin",
+        Command::UpdateHubSettings {
+            name: None,
+            relay_url: None,
+            idle_minutes: None,
+            hidden_models: Some(BTreeMap::from([(
+                ProviderKind::Mock,
+                vec!["mock-pro".into()],
+            )])),
+            pinned_models: Some(BTreeMap::from([(
+                ProviderKind::Mock,
+                vec!["mock-fast".into()],
+            )])),
+            delegated_models: None,
+            auto_compact: None,
+            browser_mcp_enabled: None,
+        },
+        Reply::HubSettings(s) => s
+    );
     assert!(
         after_visibility.delegated_models.is_empty(),
         "修改 hidden_models / pinned_models 不得隐式开启 delegated_models"
@@ -146,21 +126,16 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
     .await?;
 
     let peer_hub = "e2e-p4-peer";
-    let (_, _, peer_pool, _) = pairing::pair_link(
-        &admin_pool,
-        "e2e-p4-admin",
-        running.ws_url(),
-        running.pub_key(),
-        peer_hub,
-        "普通手机",
-    )
-    .await?;
+    let (_, _, peer_pool, _) = running
+        .pair_link(&admin_pool, "e2e-p4-admin", peer_hub, "普通手机")
+        .await?;
 
-    let Reply::ExternalMcps { servers: peer_seen } =
-        rpc(&peer_pool, peer_hub, Command::ListExternalMcps).await?
-    else {
-        return Err("第二端 ListExternalMcps 未返回 ExternalMcps".into());
-    };
+    let peer_seen = rpc_expect!(
+        &peer_pool,
+        peer_hub,
+        Command::ListExternalMcps,
+        Reply::ExternalMcps { servers } => servers
+    );
     assert_eq!(peer_seen.len(), 1);
     assert_eq!(peer_seen[0].name, "playwright");
     pairing::assert_remote_code(
@@ -189,93 +164,62 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
     )
     .await?;
 
-    let Reply::ExternalMcps { servers: after_del } = rpc(
+    let after_del = rpc_expect!(
         &peer_pool,
         peer_hub,
         Command::DeleteExternalMcp {
             name: "playwright".into(),
         },
-    )
-    .await?
-    else {
-        return Err("DeleteExternalMcp 未返回 ExternalMcps".into());
-    };
+        Reply::ExternalMcps { servers } => servers
+    );
     assert!(after_del.is_empty());
     let _ = peer_pool.disconnect(peer_hub).await;
 
     // 5. 热进程空闲态动态开启全局派工授权（含空白/重复/空厂商清洗与其它设置不覆写），并验证持久化与清空。
-    let Reply::Session(session) = admin_pool
-        .send_command(
-            "e2e-p4-admin",
-            Command::CreateSession {
-                provider: ProviderKind::Mock,
-                selection: ModelSelection::default(),
-                cwd: None,
-                title: Some("全局授权热切会话".into()),
-                permission: Some(PermissionMode::Auto),
-                idempotency_key: None,
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Err("创建主会话失败".into());
-    };
-
-    let _ = admin_pool
-        .send_command(
-            "e2e-p4-admin",
-            Command::SendMessage {
-                session_id: session.id.clone(),
-                text: "[mcps]".into(),
-                images: vec![],
-                steer: false,
-                idempotency_key: None,
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let before_mcps = wait_for_event(&mut admin_events, EVENT_TIMEOUT, |env| {
-        env.session_id.as_deref() == Some(session.id.as_str())
-            && matches!(&env.event, Event::TextDelta { text } if text.contains("mcps="))
-    })
-    .await?;
-    assert!(
-        matches!(&before_mcps.event, Event::TextDelta { text } if text.contains("mcps=") && !text.contains("mesh_team") && !text.contains("mesh_history")),
-        "未授权时主会话不应挂载 mesh_team 或已删 mesh_history，实际: {:?}",
-        before_mcps.event
+    let session = rpc_expect!(
+        &admin_pool,
+        "e2e-p4-admin",
+        Command::CreateSession {
+            provider: ProviderKind::Mock,
+            selection: ModelSelection::default(),
+            cwd: None,
+            title: Some("全局授权热切会话".into()),
+            permission: Some(PermissionMode::Auto),
+            idempotency_key: None,
+        },
+        Reply::Session(session) => session
     );
-    wait_for_event(&mut admin_events, EVENT_TIMEOUT, |env| {
-        env.session_id.as_deref() == Some(session.id.as_str())
-            && matches!(env.event, Event::TurnFinished { ok: true, .. })
-    })
-    .await?;
 
-    let Reply::HubSettings(granted) = admin_pool
-        .send_command(
-            "e2e-p4-admin",
-            Command::UpdateHubSettings {
-                name: None,
-                relay_url: None,
-                idle_minutes: None,
-                hidden_models: None,
-                pinned_models: None,
-                delegated_models: Some(BTreeMap::from([
-                    (
-                        ProviderKind::Mock,
-                        vec![" mock-fast ".into(), "mock-fast".into(), "".into()],
-                    ),
-                    (ProviderKind::Agy, vec!["  ".into()]),
-                ])),
-                auto_compact: None,
-                browser_mcp_enabled: None,
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Err("开启 delegated_models 失败".into());
-    };
+    send_text(&admin_pool, "e2e-p4-admin", &session.id, "[mcps]", false).await?;
+    let before_mcps =
+        wait_text_delta(&mut admin_events, &session.id, "mcps=", EVENT_TIMEOUT).await?;
+    assert!(
+        !before_mcps.contains("mesh_team") && !before_mcps.contains("mesh_history"),
+        "未授权时主会话不应挂载 mesh_team 或已删 mesh_history，实际: {before_mcps}"
+    );
+    wait_turn_ok(&mut admin_events, &session.id, EVENT_TIMEOUT).await?;
+
+    let granted = rpc_expect!(
+        &admin_pool,
+        "e2e-p4-admin",
+        Command::UpdateHubSettings {
+            name: None,
+            relay_url: None,
+            idle_minutes: None,
+            hidden_models: None,
+            pinned_models: None,
+            delegated_models: Some(BTreeMap::from([
+                (
+                    ProviderKind::Mock,
+                    vec![" mock-fast ".into(), "mock-fast".into(), "".into()],
+                ),
+                (ProviderKind::Agy, vec!["  ".into()]),
+            ])),
+            auto_compact: None,
+            browser_mcp_enabled: None,
+        },
+        Reply::HubSettings(s) => s
+    );
     let expected_delegated = BTreeMap::from([(ProviderKind::Mock, vec!["mock-fast".to_owned()])]);
     assert_eq!(granted.delegated_models, expected_delegated);
     assert_eq!(
@@ -284,7 +228,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
     );
 
     // 修改其它设置不得覆盖既有授权。
-    let Reply::HubSettings(after_idle) = rpc(
+    let after_idle = rpc_expect!(
         &admin_pool,
         "e2e-p4-admin",
         Command::UpdateHubSettings {
@@ -297,75 +241,35 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
             auto_compact: None,
             browser_mcp_enabled: None,
         },
-    )
-    .await?
-    else {
-        return Err("更新 idle_minutes 未返回 HubSettings".into());
-    };
+        Reply::HubSettings(s) => s
+    );
     assert_eq!(after_idle.idle_minutes, 45);
     assert_eq!(after_idle.delegated_models, expected_delegated);
-    wait_for_event(&mut admin_events, EVENT_TIMEOUT, |env| {
-        matches!(
-            env.event,
-            Event::HubInvalidated {
-                scope: HubScope::Settings
-            }
-        )
-    })
-    .await?;
+    wait_invalidated(&mut admin_events, HubScope::Settings, EVENT_TIMEOUT).await?;
     // 等待空闲热进程因 mark_all_mcp_dirty 卸载，确保下一轮按新授权重建。
-    wait_for_event(&mut admin_events, EVENT_TIMEOUT, |env| {
-        env.session_id.as_deref() == Some(session.id.as_str())
-            && matches!(&env.event, Event::SessionUpdated { session: s } if !s.process_alive)
-    })
-    .await?;
+    wait_process_exited(&mut admin_events, &session.id, EVENT_TIMEOUT).await?;
 
-    let _ = admin_pool
-        .send_command(
-            "e2e-p4-admin",
-            Command::SendMessage {
-                session_id: session.id.clone(),
-                text: "[mcps]".into(),
-                images: vec![],
-                steer: false,
-                idempotency_key: None,
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let after_mcps = wait_for_event(&mut admin_events, EVENT_TIMEOUT, |env| {
-        env.session_id.as_deref() == Some(session.id.as_str())
-            && matches!(&env.event, Event::TextDelta { text } if text.contains("mcps="))
-    })
-    .await?;
+    send_text(&admin_pool, "e2e-p4-admin", &session.id, "[mcps]", false).await?;
+    let after_mcps =
+        wait_text_delta(&mut admin_events, &session.id, "mcps=", EVENT_TIMEOUT).await?;
     assert!(
-        matches!(&after_mcps.event, Event::TextDelta { text } if text.contains("mcps=mesh_team")),
-        "授权后主会话应热切换到 mesh_team，实际: {:?}",
-        after_mcps.event
+        after_mcps.contains("mcps=mesh_team"),
+        "授权后主会话应热切换到 mesh_team，实际: {after_mcps}"
     );
-    wait_for_event(&mut admin_events, EVENT_TIMEOUT, |env| {
-        env.session_id.as_deref() == Some(session.id.as_str())
-            && matches!(env.event, Event::TurnFinished { ok: true, .. })
-    })
-    .await?;
+    wait_turn_ok(&mut admin_events, &session.id, EVENT_TIMEOUT).await?;
 
     // 重启 Hub 验证 delegated_models / hidden_models / idle_minutes 持久化，再以显式 {} 清空并确认热进程无死锁卸载。
     let _ = admin_pool.disconnect("e2e-p4-admin").await;
     running.shutdown();
 
     let mut restarted = Running::restart(data.path(), admin_token).await?;
-    let (admin_pool2, mut admin_events2) = connect(
-        restarted.ws_url(),
-        restarted.pub_key(),
-        Some(restarted.token()),
+    let (admin_pool2, mut admin_events2) = restarted.connect("e2e-p4-admin").await?;
+    let reloaded = rpc_expect!(
+        &admin_pool2,
         "e2e-p4-admin",
-    )
-    .await?;
-    let Reply::HubSettings(reloaded) =
-        rpc(&admin_pool2, "e2e-p4-admin", Command::GetHubSettings).await?
-    else {
-        return Err("重启后 GetHubSettings 未返回 HubSettings".into());
-    };
+        Command::GetHubSettings,
+        Reply::HubSettings(s) => s
+    );
     assert_eq!(reloaded.delegated_models, expected_delegated);
     assert_eq!(
         reloaded.model_prefs.hidden_models,
@@ -374,25 +278,10 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
     assert_eq!(reloaded.idle_minutes, 45);
 
     // 唤醒会话进程后清空授权，验证热进程无死锁卸载且保留 hidden_models。
-    rpc(
-        &admin_pool2,
-        "e2e-p4-admin",
-        Command::SendMessage {
-            session_id: session.id.clone(),
-            text: "[mcps]".into(),
-            images: vec![],
-            steer: false,
-            idempotency_key: None,
-        },
-    )
-    .await?;
-    wait_for_event(&mut admin_events2, EVENT_TIMEOUT, |env| {
-        env.session_id.as_deref() == Some(session.id.as_str())
-            && matches!(env.event, Event::TurnFinished { ok: true, .. })
-    })
-    .await?;
+    send_text(&admin_pool2, "e2e-p4-admin", &session.id, "[mcps]", false).await?;
+    wait_turn_ok(&mut admin_events2, &session.id, EVENT_TIMEOUT).await?;
 
-    let Reply::HubSettings(revoked) = rpc(
+    let revoked = rpc_expect!(
         &admin_pool2,
         "e2e-p4-admin",
         Command::UpdateHubSettings {
@@ -405,21 +294,14 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
             auto_compact: None,
             browser_mcp_enabled: None,
         },
-    )
-    .await?
-    else {
-        return Err("清空 delegated_models 失败".into());
-    };
+        Reply::HubSettings(s) => s
+    );
     assert!(revoked.delegated_models.is_empty());
     assert_eq!(
         revoked.model_prefs.hidden_models,
         after_visibility.model_prefs.hidden_models
     );
-    wait_for_event(&mut admin_events2, EVENT_TIMEOUT, |env| {
-        env.session_id.as_deref() == Some(session.id.as_str())
-            && matches!(&env.event, Event::SessionUpdated { session: s } if !s.process_alive)
-    })
-    .await?;
+    wait_process_exited(&mut admin_events2, &session.id, EVENT_TIMEOUT).await?;
 
     let _ = admin_pool2.disconnect("e2e-p4-admin").await;
     restarted.shutdown();

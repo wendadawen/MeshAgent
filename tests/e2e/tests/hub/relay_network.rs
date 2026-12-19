@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common::{
-    EVENT_TIMEOUT, Running, TempDir, connect, current_link, pairing, rpc, server_config,
-    wait_connected, wait_for_event,
+    EVENT_TIMEOUT, Running, TempDir, current_link, pairing, rpc, rpc_expect, send_text,
+    server_config, session_cmd, wait_connected, wait_turn_ok,
 };
 use mesh_connector::{ConnectionState, ConnectionVia, HubPool};
-use mesh_protocol::{Command, ErrorCode, Event, ModelSelection, ProviderKind, Reply, ServerFrame};
+use mesh_protocol::{Command, ErrorCode, ModelSelection, ProviderKind, Reply, ServerFrame};
 use mesh_server::gateway::auth::FIRST_PAIRING_FILE;
 use mesh_server::start_server;
 use mesh_transport::{Dialer, MeshDialer, NoiseKeypair, PairingPayload};
@@ -168,12 +168,12 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
             if s.relay_url.as_deref() == Some(format!("ws://{relay_addr}").as_str())
     ));
 
-    let Reply::PairingCode {
-        code: mobile_code, ..
-    } = rpc(&desktop_pool, &hub_node_id, Command::CreatePairingCode).await?
-    else {
-        return Err("生成配对码返回类型不符".into());
-    };
+    let mobile_code = rpc_expect!(
+        &desktop_pool,
+        &hub_node_id,
+        Command::CreatePairingCode,
+        Reply::PairingCode { code, .. } => code
+    );
     let parsed = PairingPayload::decode(&mobile_code).map_err(|e| e.to_string())?;
     assert_eq!(parsed.hub_pub_key, hub_pub_key);
     assert_eq!(
@@ -233,41 +233,20 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
 
     // 4.5 验证经 WSS 中继双向传输 > 64 KiB 大帧（覆盖 /hub 显式 unlock 放行与 RFC 6455 64 KiB 分片重组）
     let work_dir = TempDir::create()?;
-    let Reply::Session(session) = rpc(
+    let session = rpc_expect!(
         &mobile_pool,
         &hub_node_id,
-        Command::CreateSession {
-            provider: ProviderKind::Mock,
-            selection: ModelSelection::default(),
-            cwd: Some(work_dir.path().display().to_string()),
-            title: Some("relay-large-frame".into()),
-            permission: None,
-            idempotency_key: None,
-        },
-    )
-    .await?
-    else {
-        return Err("经中继创建会话返回类型不符".into());
-    };
+        session_cmd(
+            ProviderKind::Mock,
+            Some(work_dir.path()),
+            Some("relay-large-frame"),
+            ModelSelection::default(),
+        ),
+        Reply::Session(session) => session
+    );
     let large_text = "R".repeat(96 * 1024);
-    let large_reply = rpc(
-        &mobile_pool,
-        &hub_node_id,
-        Command::SendMessage {
-            session_id: session.id.clone(),
-            text: large_text,
-            images: Vec::new(),
-            steer: false,
-            idempotency_key: None,
-        },
-    )
-    .await?;
-    assert!(matches!(large_reply, Reply::MessageAccepted { .. }));
-    wait_for_event(&mut desktop_events, EVENT_TIMEOUT, |env| {
-        env.session_id.as_deref() == Some(session.id.as_str())
-            && matches!(env.event, Event::TurnFinished { ok: true, .. })
-    })
-    .await?;
+    let _ = send_text(&mobile_pool, &hub_node_id, &session.id, &large_text, false).await?;
+    wait_turn_ok(&mut desktop_events, &session.id, EVENT_TIMEOUT).await?;
 
     // 5. 公钥钉扎防中间人校验：伪造期望公钥时连接必须被 HubKeyMismatch 拒绝
     let fake_key = NoiseKeypair::generate()
@@ -291,9 +270,12 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
     // 6. 两端平等、不能自撤、并发互撤至少保留一端、落后补齐拒绝被撤销端且重启后保持生效
     let desktop_info = current_link(&desktop_pool, &hub_node_id).await?;
     for (pool, info) in [(&desktop_pool, &desktop_info), (&mobile_pool, &mobile_info)] {
-        let Reply::Links { links } = rpc(pool, &hub_node_id, Command::ListLinks).await? else {
-            return Err("ListLinks 返回类型不符".into());
-        };
+        let links = rpc_expect!(
+            pool,
+            &hub_node_id,
+            Command::ListLinks,
+            Reply::Links { links } => links
+        );
         assert_eq!(links.len(), 2);
         assert!(matches!(
             rpc(pool, &hub_node_id, Command::CreatePairingCode).await?,
@@ -360,9 +342,12 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
             .await
             .is_err()
     );
-    let Reply::Links { links } = rpc(survivor_pool, &hub_node_id, Command::ListLinks).await? else {
-        return Err("并发互撤后 ListLinks 返回类型不符".into());
-    };
+    let links = rpc_expect!(
+        survivor_pool,
+        &hub_node_id,
+        Command::ListLinks,
+        Reply::Links { links } => links
+    );
     assert_eq!(links.len(), 1);
     assert_eq!(&links[0].id, survivor_id);
     pairing::assert_remote_code(
@@ -428,26 +413,16 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
         ErrorCode::Unauthorized,
     )
     .await?;
-    let (survivor2, _) = connect(
-        restarted.ws_url(),
-        restarted.pub_key(),
-        Some(restarted.token()),
-        "hub-survivor",
-    )
-    .await?;
-    let (repaired_info, _, repaired_pool, _) = pairing::pair_link(
-        &survivor2,
-        "hub-survivor",
-        restarted.ws_url(),
-        restarted.pub_key(),
+    let (survivor2, _) = restarted.connect("hub-survivor").await?;
+    let (repaired_info, _, repaired_pool, _) = restarted
+        .pair_link(&survivor2, "hub-survivor", "hub-repaired", "重新配对手机")
+        .await?;
+    let links = rpc_expect!(
+        &repaired_pool,
         "hub-repaired",
-        "重新配对手机",
-    )
-    .await?;
-    let Reply::Links { links } = rpc(&repaired_pool, "hub-repaired", Command::ListLinks).await?
-    else {
-        return Err("重新配对后 ListLinks 失败".into());
-    };
+        Command::ListLinks,
+        Reply::Links { links } => links
+    );
     assert_eq!(links.len(), 2);
     assert!(links.iter().any(|l| l.id == survivor_id));
     assert!(links.iter().any(|l| l.id == repaired_info.id));

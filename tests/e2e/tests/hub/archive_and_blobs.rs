@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use mesh_connector::ConnectorError;
 use mesh_protocol::{
     Command, ErrorCode, Event, ImageAttachment, ModelSelection, PermissionMode, ProviderKind,
     Reply, Session, SessionStatus,
@@ -73,27 +72,18 @@ async fn unarchive_parent_reopens_bg_tasks_for_parent_and_child() -> Result<(), 
     }
 
     let mut running = Running::boot(data.path()).await?;
-    let (pool, _) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(running.token()),
-        "e2e-r3-bg",
-    )
-    .await?;
+    let (pool, _) = running.connect("e2e-r3-bg").await?;
 
     // 先归档父会话（级联归档子会话），直接核验真实运行中 Hub 的 bg_tasks 闸门已封禁父子会话。
-    let Reply::Session(archived) = rpc(
+    let archived = rpc_expect!(
         &pool,
         "e2e-r3-bg",
         Command::ArchiveSession {
             session_id: parent_id.into(),
             archived: true,
         },
-    )
-    .await?
-    else {
-        return Err("ArchiveSession(true) 返回类型不符".into());
-    };
+        Reply::Session(archived) => archived
+    );
     assert!(archived.archived);
 
     let real_bg = running
@@ -119,18 +109,15 @@ async fn unarchive_parent_reopens_bg_tasks_for_parent_and_child() -> Result<(), 
     );
 
     // 取消归档父会话（级联恢复子会话），端到端核验 router -> reopen_if_active 已重开父子闸门。
-    let Reply::Session(restored) = rpc(
+    let restored = rpc_expect!(
         &pool,
         "e2e-r3-bg",
         Command::ArchiveSession {
             session_id: parent_id.into(),
             archived: false,
         },
-    )
-    .await?
-    else {
-        return Err("ArchiveSession(false) 返回类型不符".into());
-    };
+        Reply::Session(restored) => restored
+    );
     assert!(!restored.archived);
 
     assert!(
@@ -148,17 +135,14 @@ async fn unarchive_parent_reopens_bg_tasks_for_parent_and_child() -> Result<(), 
         "解档后真实 Hub 的子会话必须允许新建后台任务"
     );
     for sid in [parent_id, child_id] {
-        let Reply::BgTasks { tasks } = rpc(
+        let tasks = rpc_expect!(
             &pool,
             "e2e-r3-bg",
             Command::BgTaskList {
                 session_id: sid.into(),
             },
-        )
-        .await?
-        else {
-            return Err("BgTaskList 返回类型不符".into());
-        };
+            Reply::BgTasks { tasks } => tasks
+        );
         assert_eq!(
             tasks.len(),
             1,
@@ -167,23 +151,20 @@ async fn unarchive_parent_reopens_bg_tasks_for_parent_and_child() -> Result<(), 
     }
 
     // 顺手校验超长幂等键在网关层显式返回 InvalidInput。
-    let err = pool
-        .send_command(
-            "e2e-r3-bg",
-            Command::CreateSession {
-                provider: ProviderKind::Mock,
-                selection: ModelSelection::default(),
-                cwd: None,
-                title: Some("oversized-idem".into()),
-                permission: None,
-                idempotency_key: Some("x".repeat(129)),
-            },
-        )
-        .await;
-    assert!(
-        matches!(err, Err(ConnectorError::Remote(ref p)) if p.code == ErrorCode::InvalidInput),
-        "超长幂等键必须显式返回 InvalidInput，实际: {err:?}"
-    );
+    pairing::assert_remote_code(
+        &pool,
+        "e2e-r3-bg",
+        Command::CreateSession {
+            provider: ProviderKind::Mock,
+            selection: ModelSelection::default(),
+            cwd: None,
+            title: Some("oversized-idem".into()),
+            permission: None,
+            idempotency_key: Some("x".repeat(129)),
+        },
+        ErrorCode::InvalidInput,
+    )
+    .await?;
 
     let _ = pool.disconnect("e2e-r3-bg").await;
     running.shutdown();

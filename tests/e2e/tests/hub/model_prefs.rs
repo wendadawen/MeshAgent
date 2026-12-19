@@ -4,55 +4,36 @@
 
 use std::collections::BTreeMap;
 
-use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, pairing, wait_for_event};
-use mesh_connector::{HubEvent, HubPool};
+use crate::common::{EVENT_TIMEOUT, Running, TempDir, pairing, rpc, rpc_expect, wait_invalidated};
 use mesh_protocol::{
-    Command, Event, HubScope, ModelPref, ModelPrefs, ModelSelection, PermissionMode, ProviderKind,
-    Reply, Session,
+    Command, HubScope, ModelPref, ModelPrefs, ModelSelection, PermissionMode, ProviderKind, Reply,
+    Session,
 };
 use mesh_server::storage::{SqliteStore, Store};
-use tokio::sync::broadcast;
 
-async fn rpc(pool: &HubPool, hub: &str, cmd: Command) -> Result<Reply, String> {
-    pool.send_command(hub, cmd)
-        .await
-        .map_err(|err| format!("RPC 失败: {err}"))
+async fn prefs(pool: &mesh_connector::HubPool, hub: &str) -> Result<ModelPrefs, String> {
+    Ok(rpc_expect!(
+        pool,
+        hub,
+        Command::GetHubSettings,
+        Reply::HubSettings(settings) => settings.model_prefs
+    ))
 }
 
-async fn prefs(pool: &HubPool, hub: &str) -> Result<ModelPrefs, String> {
-    match rpc(pool, hub, Command::GetHubSettings).await? {
-        Reply::HubSettings(settings) => Ok(settings.model_prefs),
-        other => Err(format!("GetHubSettings 返回异常: {other:?}")),
-    }
-}
-
-async fn session_of(pool: &HubPool, hub: &str, id: &str) -> Result<Session, String> {
-    match rpc(
+async fn session_of(
+    pool: &mesh_connector::HubPool,
+    hub: &str,
+    id: &str,
+) -> Result<Session, String> {
+    Ok(*rpc_expect!(
         pool,
         hub,
         Command::GetSession {
             session_id: id.into(),
             limit: Some(10),
         },
-    )
-    .await?
-    {
-        Reply::SessionDetail { session, .. } => Ok(*session),
-        other => Err(format!("GetSession 返回异常: {other:?}")),
-    }
-}
-
-async fn wait_settings(rx: &mut broadcast::Receiver<HubEvent>) -> Result<(), String> {
-    wait_for_event(rx, EVENT_TIMEOUT, |env| {
-        matches!(
-            env.event,
-            Event::HubInvalidated {
-                scope: HubScope::Settings
-            }
-        )
-    })
-    .await?;
-    Ok(())
+        Reply::SessionDetail { session, .. } => session
+    ))
 }
 
 fn pref(
@@ -99,17 +80,9 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
     let data1 = TempDir::create()?;
     let project_dir = TempDir::create()?;
     let mut hub1 = Running::boot(data1.path()).await?;
-    let (pool_a, _) = connect(hub1.ws_url(), hub1.pub_key(), Some(hub1.token()), "a").await?;
+    let (pool_a, _) = hub1.connect("a").await?;
 
-    let (_, _, pool_b, mut events_b) = pairing::pair_link(
-        &pool_a,
-        "a",
-        hub1.ws_url(),
-        hub1.pub_key(),
-        "b",
-        "e2e-phone",
-    )
-    .await?;
+    let (_, _, pool_b, mut events_b) = hub1.pair_link(&pool_a, "a", "b", "e2e-phone").await?;
 
     // 1. 初始为空，浏览厂商与会话不得写入偏好。
     let _ = rpc(
@@ -133,7 +106,7 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
 
     // 2. 显式新建（含不支持参数与 cwd/permission）：规范化落盘、跨端同步且不含敏感/非模型字段。
     let project_str = project_dir.path().to_string_lossy().into_owned();
-    let Reply::Session(s1) = rpc(
+    let s1 = rpc_expect!(
         &pool_a,
         "a",
         create_cmd(
@@ -143,12 +116,9 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
             Some(PermissionMode::Auto),
             None,
         ),
-    )
-    .await?
-    else {
-        return Err("创建 S1 失败".into());
-    };
-    wait_settings(&mut events_b).await?;
+        Reply::Session(s1) => s1
+    );
+    wait_invalidated(&mut events_b, HubScope::Settings, EVENT_TIMEOUT).await?;
     let p_pro_high = pref("mock-pro", Some("high"), false, true, Some("1m"));
     assert_eq!(
         prefs(&pool_b, "b").await?,
@@ -173,7 +143,7 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
     assert!(!raw_meta.contains(&project_str));
 
     // 3. 新建 S2（带幂等键）与换模型（SetSessionModel）更新偏好，已有会话 S1 保持自身配置。
-    let Reply::Session(s2) = rpc(
+    let s2 = rpc_expect!(
         &pool_a,
         "a",
         create_cmd(
@@ -183,12 +153,9 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
             Some(PermissionMode::Ask),
             Some("idem-s2"),
         ),
-    )
-    .await?
-    else {
-        return Err("创建 S2 失败".into());
-    };
-    wait_settings(&mut events_b).await?;
+        Reply::Session(s2) => s2
+    );
+    wait_invalidated(&mut events_b, HubScope::Settings, EVENT_TIMEOUT).await?;
     let s1_now = session_of(&pool_a, "a", &s1.id).await?;
     assert_eq!(
         (
@@ -199,7 +166,7 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
         ("mock-pro", Some("high"), Some("1m"))
     );
 
-    let Reply::Session(_) = rpc(
+    rpc_expect!(
         &pool_a,
         "a",
         Command::SetSessionModel {
@@ -210,12 +177,9 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
             thinking: Some(false),
             context_tier: Some("200k".into()),
         },
-    )
-    .await?
-    else {
-        return Err("SetSessionModel 失败".into());
-    };
-    wait_settings(&mut events_b).await?;
+        Reply::Session(_) => ()
+    );
+    wait_invalidated(&mut events_b, HubScope::Settings, EVENT_TIMEOUT).await?;
     let p_pro_mid = pref("mock-pro", Some("medium"), false, false, Some("200k"));
     assert_eq!(
         prefs(&pool_b, "b")
@@ -226,7 +190,7 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
     );
 
     // 4. 幂等重放与各类失败（含同键异参冲突）均不得覆盖最新偏好。
-    let Reply::Session(s2_dup) = rpc(
+    let s2_dup = rpc_expect!(
         &pool_a,
         "a",
         create_cmd(
@@ -236,11 +200,8 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
             Some(PermissionMode::Ask),
             Some("idem-s2"),
         ),
-    )
-    .await?
-    else {
-        return Err("幂等重放失败".into());
-    };
+        Reply::Session(s2_dup) => s2_dup
+    );
     assert_eq!(s2_dup.id, s2.id);
     for bad_cmd in [
         create_cmd(
@@ -292,7 +253,7 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
     );
 
     // 5. SwitchSessionAgent 成功更新偏好并广播；UpdateHubSettings 原样保留 model_prefs。
-    let Reply::Session(_) = rpc(
+    rpc_expect!(
         &pool_a,
         "a",
         Command::SwitchSessionAgent {
@@ -306,12 +267,9 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
                 context_tier: None,
             },
         },
-    )
-    .await?
-    else {
-        return Err("SwitchSessionAgent 失败".into());
-    };
-    wait_settings(&mut events_b).await?;
+        Reply::Session(_) => ()
+    );
+    wait_invalidated(&mut events_b, HubScope::Settings, EVENT_TIMEOUT).await?;
     let p_final = pref("mock-fast", Some("high"), true, false, None);
     let _ = rpc(
         &pool_a,
@@ -337,7 +295,7 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
         },
     )
     .await?;
-    wait_settings(&mut events_b).await?;
+    wait_invalidated(&mut events_b, HubScope::Settings, EVENT_TIMEOUT).await?;
     let prefs_b = prefs(&pool_b, "b").await?;
     assert_eq!(prefs_b.by_provider.get(&ProviderKind::Mock), Some(&p_final));
     assert_eq!(
@@ -357,7 +315,7 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
     hub1.shutdown();
 
     let hub1_r = Running::restart(data1.path(), token_a).await?;
-    let (pool_r, _) = connect(hub1_r.ws_url(), hub1_r.pub_key(), Some(hub1_r.token()), "r").await?;
+    let (pool_r, _) = hub1_r.connect("r").await?;
     assert_eq!(
         prefs(&pool_r, "r").await?,
         ModelPrefs {
@@ -371,7 +329,7 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
 
     let data2 = TempDir::create()?;
     let hub2 = Running::boot(data2.path()).await?;
-    let (pool_2, _) = connect(hub2.ws_url(), hub2.pub_key(), Some(hub2.token()), "h2").await?;
+    let (pool_2, _) = hub2.connect("h2").await?;
     assert_eq!(prefs(&pool_2, "h2").await?, ModelPrefs::default());
     let _ = pool_2.disconnect("h2").await;
     Ok(())

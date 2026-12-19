@@ -3,8 +3,7 @@
 use crate::common::*;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use mesh_connector::{ConnectorError, HubPool};
-use mesh_protocol::{Command, ErrorCode, Event, Reply, RpcResult};
+use mesh_protocol::{Command, ErrorCode, Reply, RpcResult};
 
 fn preview(session: &str, path: &str) -> Command {
     Command::WorkspaceReadFile {
@@ -20,11 +19,6 @@ fn chunk(session: &str, path: &str, offset: u64, revision: Option<String>) -> Co
         offset,
         revision,
     }
-}
-
-async fn assert_denied(pool: &HubPool, hub: &str, command: Command, code: ErrorCode) {
-    let response = pool.send_command(hub, command).await;
-    assert!(matches!(response, Err(ConnectorError::Remote(ref error)) if error.code == code));
 }
 
 async fn assert_legacy_share_rejected(
@@ -57,22 +51,10 @@ async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() ->
     let tmp = TempDir::create()?;
     let hub_dir = tmp.path().join("hub");
     let running = Running::boot(&hub_dir).await?;
-    let (first, mut events) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(running.token()),
-        "first",
-    )
-    .await?;
-    let (_, _, peer, _) = pairing::pair_link(
-        &first,
-        "first",
-        running.ws_url(),
-        running.pub_key(),
-        "peer",
-        "测试手机",
-    )
-    .await?;
+    let (first, mut events) = running.connect("first").await?;
+    let (_, _, peer, _) = running
+        .pair_link(&first, "first", "peer", "测试手机")
+        .await?;
 
     let project = tmp.path().join("project");
     std::fs::create_dir(&project).map_err(|err| err.to_string())?;
@@ -83,15 +65,14 @@ async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() ->
             (hub_dir.as_path(), false),
             (project.as_path(), true),
         ] {
-            let cmd = Command::ListDirs {
-                path: Some(dir.display().to_string()),
-            };
-            let Reply::Dirs {
-                selection_error, ..
-            } = rpc(pool, hub, cmd).await?
-            else {
-                return Err("未返回目录选择状态".into());
-            };
+            let selection_error = rpc_expect!(
+                pool,
+                hub,
+                Command::ListDirs {
+                    path: Some(dir.display().to_string()),
+                },
+                Reply::Dirs { selection_error, .. } => selection_error
+            );
             assert_eq!(selection_error.is_none(), allowed);
         }
         assert!(create_session(pool, hub, tmp.path()).await.is_err());
@@ -107,13 +88,13 @@ async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() ->
     // 移除交接归档特权洞口后，Hub 内部会话目录一律受保护，任何会话与 Link 均不可读取。
     for (pool, hub) in [(&first, "first"), (&peer, "peer")] {
         for target_sid in [&sid, &other_sid] {
-            assert_denied(
+            pairing::assert_remote_code(
                 pool,
                 hub,
                 preview(target_sid, &archive),
                 ErrorCode::FileAccessDenied,
             )
-            .await;
+            .await?;
         }
     }
     // 快检仍跨两片并验证短尾片；默认及完整验收保留超出预览上限的大文件。
@@ -126,25 +107,24 @@ async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() ->
     let mut original = pattern.repeat(size.div_ceil(pattern.len()));
     original.truncate(size);
     std::fs::write(project.join("完整报告.bin"), &original).map_err(|err| err.to_string())?;
-    let Reply::WorkspaceFile(file) = rpc(&peer, "peer", preview(&sid, "完整报告.bin")).await?
-    else {
-        return Err("没有返回文件预览".into());
-    };
+    let file = rpc_expect!(
+        &peer,
+        "peer",
+        preview(&sid, "完整报告.bin"),
+        Reply::WorkspaceFile(file) => file
+    );
     assert!(file.binary && file.data_base64.is_none());
     assert_eq!(file.size, size as u64);
 
     let mut offset = 0_u64;
     let mut revision = None;
     while offset < file.size {
-        let Reply::FileChunk(part) = rpc(
+        let part = rpc_expect!(
             &peer,
             "peer",
             chunk(&sid, &file.path, offset, revision.clone()),
-        )
-        .await?
-        else {
-            return Err("没有返回原始分片".into());
-        };
+            Reply::FileChunk(part) => part
+        );
         assert_eq!(part.offset, offset);
         assert_eq!(part.size, original.len() as u64);
         assert_eq!(part.file_name, "完整报告.bin");
@@ -175,41 +155,43 @@ async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() ->
         false,
     )
     .await?;
-    wait_for_event(&mut events, EVENT_TIMEOUT, |env| {
-        env.session_id.as_deref() == Some(sid.as_str())
-            && matches!(env.event, Event::TurnFinished { ok: true, .. })
-    })
-    .await?;
+    wait_turn_ok(&mut events, &sid, EVENT_TIMEOUT).await?;
     for (pool, hub) in [(&first, "first"), (&peer, "peer")] {
-        let Reply::WorkspaceFile(ext_file) = rpc(pool, hub, preview(&sid, &absolute)).await? else {
-            return Err(format!("已配对 Link {hub} 未能预览本会话提及的外部文件"));
-        };
+        let ext_file = rpc_expect!(
+            pool,
+            hub,
+            preview(&sid, &absolute),
+            Reply::WorkspaceFile(ext_file) => ext_file
+        );
         let ext_json = serde_json::to_value(&ext_file).map_err(|err| err.to_string())?;
         assert!(
             ext_json.get("shared_with_write").is_none(),
             "FileContent 不应残留 shared_with_write 字段"
         );
-        let Reply::FileChunk(part) = rpc(pool, hub, chunk(&sid, &absolute, 0, None)).await? else {
-            return Err("没有返回外部报告分片".into());
-        };
+        let part = rpc_expect!(
+            pool,
+            hub,
+            chunk(&sid, &absolute, 0, None),
+            Reply::FileChunk(part) => part
+        );
         assert_eq!(
             BASE64.decode(part.data_base64).map_err(|e| e.to_string())?,
             raw
         );
-        assert_denied(
+        pairing::assert_remote_code(
             pool,
             hub,
             preview(&other_sid, &absolute),
             ErrorCode::FileAccessDenied,
         )
-        .await;
-        assert_denied(
+        .await?;
+        pairing::assert_remote_code(
             pool,
             hub,
             chunk(&other_sid, &absolute, 0, None),
             ErrorCode::FileAccessDenied,
         )
-        .await;
+        .await?;
     }
     // 未配对连接不得读取任何工作区或外部文件。
     pairing::assert_unpaired_unauthorized(
@@ -228,20 +210,20 @@ async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() ->
     let hub_db = hub_dir.join("mesh.db").to_string_lossy().into_owned();
     for (pool, hub) in [(&first, "first"), (&peer, "peer")] {
         for blocked in [".env", hub_db.as_str()] {
-            assert_denied(
+            pairing::assert_remote_code(
                 pool,
                 hub,
                 preview(&sid, blocked),
                 ErrorCode::FileAccessDenied,
             )
-            .await;
-            assert_denied(
+            .await?;
+            pairing::assert_remote_code(
                 pool,
                 hub,
                 chunk(&sid, blocked, 0, None),
                 ErrorCode::FileAccessDenied,
             )
-            .await;
+            .await?;
         }
     }
     #[cfg(unix)]
@@ -249,13 +231,13 @@ async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() ->
         std::os::unix::fs::symlink(&report, project.join("report-link.json"))
             .map_err(|e| e.to_string())?;
         for (pool, hub) in [(&first, "first"), (&peer, "peer")] {
-            assert_denied(
+            pairing::assert_remote_code(
                 pool,
                 hub,
                 preview(&sid, "report-link.json"),
                 ErrorCode::InvalidInput,
             )
-            .await;
+            .await?;
         }
     }
 

@@ -101,6 +101,18 @@ pub(crate) async fn recv_event(rx: &mut mpsc::UnboundedReceiver<DriverEvent>) ->
         .expect("驱动事件通道已关闭")
 }
 
+/// 断言 `PendingMap` 中匹配谓词的条目数恰好为 `expected`（同时排空匹配项验证隔离性）。
+pub(crate) async fn assert_drained_count<T, F>(
+    map: &crate::session_kit::PendingMap<T>,
+    expected: usize,
+    pred: F,
+    msg: &str,
+) where
+    F: FnMut(&T) -> bool,
+{
+    assert_eq!(map.drain_if(pred).await.len(), expected, "{msg}");
+}
+
 /// 构造默认字段齐全的测试用 `ModelInfo`。
 pub(crate) fn test_model_info(id: &str, label: &str) -> ModelInfo {
     ModelInfo {

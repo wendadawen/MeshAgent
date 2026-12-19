@@ -564,4 +564,4 @@ pub(super) use crate::claude::pump::handle_inbound_message;
 
 #[cfg(test)]
 #[path = "conn_tests.rs"]
-mod tests;
+pub(super) mod tests;

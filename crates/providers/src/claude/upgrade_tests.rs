@@ -1,13 +1,13 @@
 //! Claude Code 动态初始化、参数配置与升级能力单元测试（零外部重进程、零固定 `sleep`）。
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use mesh_protocol::{ErrorCode, PermissionMode};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::claude::conn::ClaudeState;
+use crate::claude::conn::tests::{spawn_activated_pump, wait_pump};
 use crate::claude::control::{EXIT_REASON_PREFIX, RESULT_ERROR_PREFIX, resume_session_missing};
 use crate::claude::dynamic::{
     apply_resume_mcp_env, build_flag_settings_request, build_launch_settings_json,
@@ -16,7 +16,6 @@ use crate::claude::dynamic::{
 };
 use crate::claude::map::ClaudeTurnParser;
 use crate::claude::probe::{ClaudeInitCache, build_probe_args, build_probe_env};
-use crate::claude::pump::pump_claude;
 use crate::claude::quota::parse_claude_rate_limits_with_overage;
 use crate::claude::result_class::{classify_result, extract_user_facing_errors};
 use crate::claude::session::ClaudeSession;
@@ -206,15 +205,7 @@ async fn set_model_hot_applies_effort_and_fast_without_restarting_process() {
     let (state, mut events) = make_session_state().await;
     let (ch, inbound, mut peer) = duplex_ndjson(8192);
     state.channel.set(Arc::clone(&ch)).await;
-    let (activate, activated) = oneshot::channel();
-    activate.send(()).expect("激活");
-    let pump = tokio::spawn(pump_claude(
-        Arc::clone(&state),
-        Arc::clone(&ch),
-        inbound,
-        activated,
-        None,
-    ));
+    let pump = spawn_activated_pump(&state, &ch, inbound);
 
     let responder = tokio::spawn(async move {
         let req = peer.recv().await;
@@ -258,7 +249,7 @@ async fn set_model_hot_applies_effort_and_fast_without_restarting_process() {
     assert!(m.applied_model.is_empty());
     assert_eq!(m.applied_fast, None);
     drop(m);
-    let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
+    wait_pump(pump).await;
 }
 
 #[tokio::test]
@@ -266,15 +257,7 @@ async fn set_model_falls_back_to_restart_when_apply_flag_settings_unsupported() 
     let (state, _events) = make_session_state().await;
     let (ch, inbound, mut peer) = duplex_ndjson(8192);
     state.channel.set(Arc::clone(&ch)).await;
-    let (activate, activated) = oneshot::channel();
-    activate.send(()).expect("激活");
-    let pump = tokio::spawn(pump_claude(
-        Arc::clone(&state),
-        Arc::clone(&ch),
-        inbound,
-        activated,
-        None,
-    ));
+    let pump = spawn_activated_pump(&state, &ch, inbound);
 
     let responder = tokio::spawn(async move {
         let req = peer.recv().await;
@@ -297,7 +280,7 @@ async fn set_model_falls_back_to_restart_when_apply_flag_settings_unsupported() 
         .expect("不支持时应平滑回退重启");
     responder.await.expect("responder 完成");
     assert!(ch.is_closed());
-    let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
+    wait_pump(pump).await;
 }
 
 #[test]

@@ -39,6 +39,24 @@ impl Running {
             handle.stop_requested().await;
         }
     }
+
+    pub async fn pair_link(
+        &self,
+        issuer: &HubPool,
+        issuer_hub: &str,
+        peer_hub: &str,
+        link_name: &str,
+    ) -> Result<(LinkInfo, String, HubPool, broadcast::Receiver<HubEvent>), String> {
+        super::pairing::pair_link(
+            issuer,
+            issuer_hub,
+            &self.ws_url,
+            &self.pub_key,
+            peer_hub,
+            link_name,
+        )
+        .await
+    }
 }
 
 pub struct EventPage {
@@ -88,14 +106,12 @@ pub async fn create_session(pool: &HubPool, hub_id: &str, cwd: &Path) -> Result<
     let reply = rpc(
         pool,
         hub_id,
-        Command::CreateSession {
-            provider: ProviderKind::Mock,
-            selection: ModelSelection::default(),
-            cwd: Some(cwd.display().to_string()),
-            title: Some("e2e-seed".into()),
-            permission: None,
-            idempotency_key: None,
-        },
+        super::session_cmd(
+            ProviderKind::Mock,
+            Some(cwd),
+            Some("e2e-seed"),
+            ModelSelection::default(),
+        ),
     )
     .await?;
     let session = session_from(reply)?;

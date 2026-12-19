@@ -64,13 +64,7 @@ async fn verify_turn2(
     external_id: &str,
     seq_after_turn1: u64,
 ) -> Result<(), String> {
-    let (pool, mut events) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(running.token()),
-        "e2e-resume",
-    )
-    .await?;
+    let (pool, mut events) = running.connect("e2e-resume").await?;
     let (session, _) = session_events(&pool, "e2e-resume", session_id).await?;
     if session.id != session_id || session.external_id.as_deref() != Some(external_id) {
         return Err(format!("重启后会话未保留: {session:?}"));
@@ -118,13 +112,7 @@ async fn verify_turn2(
 async fn admin_link_can_stop_hub() -> Result<(), String> {
     let temp = TempDir::create()?;
     let mut running = Running::boot(temp.path()).await?;
-    let (pool, _events) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(running.token()),
-        "e2e-stop",
-    )
-    .await?;
+    let (pool, _events) = running.connect("e2e-stop").await?;
     let reply = rpc(&pool, "e2e-stop", Command::StopHub).await?;
     let stopped = timeout(EVENT_TIMEOUT, running.stop_requested()).await;
     running.shutdown();
@@ -141,13 +129,7 @@ async fn restart_resume_and_reconnect_catchup() -> Result<(), String> {
     let work = TempDir::create()?;
     let mut running = Running::boot(temp.path()).await?;
     let turn1 = {
-        let (pool, mut events) = connect(
-            running.ws_url(),
-            running.pub_key(),
-            Some(running.token()),
-            "e2e-admin",
-        )
-        .await?;
+        let (pool, mut events) = running.connect("e2e-admin").await?;
         let result = finish_turn1(&running, &pool, &mut events, work.path()).await;
         let disconnected = pool
             .disconnect("e2e-admin")
@@ -216,13 +198,7 @@ async fn assert_running_untouched(
 async fn listener_conflict_does_not_recover_another_hubs_active_sessions() -> Result<(), String> {
     let (data, work) = (TempDir::create()?, TempDir::create()?);
     let mut running = Running::boot(data.path()).await?;
-    let (pool, _) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(running.token()),
-        "e2e-bind",
-    )
-    .await?;
+    let (pool, _) = running.connect("e2e-bind").await?;
     let id = create_session(&pool, "e2e-bind", work.path()).await?;
     pool.disconnect("e2e-bind")
         .await
@@ -252,13 +228,7 @@ async fn duplicate_hub_in_same_data_dir_is_blocked_by_lock_without_resetting_ses
 -> Result<(), String> {
     let (data, work) = (TempDir::create()?, TempDir::create()?);
     let mut running = Running::boot(data.path()).await?;
-    let (pool, _) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(running.token()),
-        "e2e-lock",
-    )
-    .await?;
+    let (pool, _) = running.connect("e2e-lock").await?;
     let id = create_session(&pool, "e2e-lock", work.path()).await?;
     let (store, before) = mark_session_running(data.path(), &id).await?;
 
@@ -319,18 +289,14 @@ async fn bg_list(
     hub_id: &str,
     session_id: &str,
 ) -> Result<Vec<mesh_protocol::BgTaskInfo>, String> {
-    match rpc(
+    Ok(rpc_expect!(
         pool,
         hub_id,
         Command::BgTaskList {
             session_id: session_id.to_owned(),
         },
-    )
-    .await?
-    {
-        Reply::BgTasks { tasks } => Ok(tasks),
-        other => Err(format!("期望 BgTasks，实际 {other:?}")),
-    }
+        Reply::BgTasks { tasks } => tasks
+    ))
 }
 
 #[tokio::test]
@@ -344,13 +310,7 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
     let data = TempDir::create()?;
     let work = TempDir::create()?;
     let mut running = Running::boot(data.path()).await?;
-    let (pool, _) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(running.token()),
-        "e2e-bg-seed",
-    )
-    .await?;
+    let (pool, _) = running.connect("e2e-bg-seed").await?;
     let s_active = create_session(&pool, "e2e-bg-seed", work.path()).await?;
     let s_archived = create_session(&pool, "e2e-bg-seed", work.path()).await?;
     let _ = rpc(
@@ -442,13 +402,7 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
 
     // 第一次重启：核实命令不重跑、逾期只补一次、归档不复活、未来定时器可取消。
     let mut running = Running::restart(data.path(), token.clone()).await?;
-    let (pool, mut events) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(running.token()),
-        "e2e-bg-r1",
-    )
-    .await?;
+    let (pool, mut events) = running.connect("e2e-bg-r1").await?;
 
     let tasks = bg_list(&pool, "e2e-bg-r1", &s_active).await?;
     let find = |id: &str| {
@@ -462,53 +416,43 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
     let interrupted = find(&running_cmd.id)?;
     assert_eq!(interrupted.status, BgTaskStatus::Stopped);
     assert_eq!(interrupted.pid, None);
-    match rpc(
+    let log = rpc_expect!(
         &pool,
         "e2e-bg-r1",
         Command::BgTaskLog {
             session_id: s_active.clone(),
             task_id: running_cmd.id.clone(),
         },
-    )
-    .await?
-    {
-        Reply::BgTaskLog { log, .. } => assert!(log.contains("Hub 重启中断")),
-        other => return Err(format!("期望 BgTaskLog，实际 {other:?}")),
-    }
+        Reply::BgTaskLog { log, .. } => log
+    );
+    assert!(log.contains("Hub 重启中断"));
     assert_eq!(find(&cancelled_tmr.id)?.status, BgTaskStatus::Stopped);
     assert_eq!(find(&future_tmr.id)?.status, BgTaskStatus::Running);
     assert_eq!(find(&overdue_tmr.id)?.status, BgTaskStatus::Completed);
 
-    match rpc(
+    let done_log = rpc_expect!(
         &pool,
         "e2e-bg-r1",
         Command::BgTaskLog {
             session_id: s_active.clone(),
             task_id: done_cmd.id.clone(),
         },
-    )
-    .await?
-    {
-        Reply::BgTaskLog { log, .. } => assert!(log.contains("bg_done_output")),
-        other => return Err(format!("期望 BgTaskLog，实际 {other:?}")),
-    }
+        Reply::BgTaskLog { log, .. } => log
+    );
+    assert!(done_log.contains("bg_done_output"));
 
     assert!(bg_list(&pool, "e2e-bg-r1", &s_archived).await?.is_empty());
     assert!(!snap_dir.join(format!("{s_archived}.json")).exists());
 
-    match rpc(
+    rpc_expect!(
         &pool,
         "e2e-bg-r1",
         Command::BgTaskStop {
             session_id: s_active.clone(),
             task_id: future_tmr.id.clone(),
         },
-    )
-    .await?
-    {
-        Reply::Ok => {}
-        other => return Err(format!("期望 Ok，实际 {other:?}")),
-    }
+        Reply::Ok => ()
+    );
 
     // 先查历史，若补发回合尚未结束则通过事件通道等待 TurnFinished（禁用固定 sleep）。
     let mut active_events = session_events(&pool, "e2e-bg-r1", &s_active).await?.1;
@@ -517,11 +461,7 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
             .any(|e| matches!(e.event, Event::TurnFinished { ok: true, .. }))
     };
     if !has_done(&active_events) {
-        let _ = wait_for_event(&mut events, EVENT_TIMEOUT, |e| {
-            e.session_id.as_deref() == Some(&s_active)
-                && matches!(e.event, Event::TurnFinished { ok: true, .. })
-        })
-        .await?;
+        wait_turn_ok(&mut events, &s_active, EVENT_TIMEOUT).await?;
         active_events = session_events(&pool, "e2e-bg-r1", &s_active).await?.1;
     }
     let count_overdue = |evs: &[mesh_protocol::EventEnvelope]| {
@@ -560,13 +500,7 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
 
     // 第二次重启：逾期不重放，已取消未来定时器不复活。
     let mut running2 = Running::restart(data.path(), token).await?;
-    let (pool2, _) = connect(
-        running2.ws_url(),
-        running2.pub_key(),
-        Some(running2.token()),
-        "e2e-bg-r2",
-    )
-    .await?;
+    let (pool2, _) = running2.connect("e2e-bg-r2").await?;
     let tasks2 = bg_list(&pool2, "e2e-bg-r2", &s_active).await?;
     assert_eq!(
         tasks2

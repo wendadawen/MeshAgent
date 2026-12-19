@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mesh_connector::{ConnectionState, HubConfig, HubEvent, HubPool};
-use mesh_protocol::{Command, Event, EventEnvelope, Reply, Session};
+use mesh_protocol::{
+    Command, Event, EventEnvelope, HubScope, ModelSelection, ProviderKind, Reply, Session,
+};
 use mesh_server::gateway::auth::FIRST_PAIRING_FILE;
 use mesh_server::{ServerConfig, ServerHandle, start_server};
 use mesh_transport::{Dialer, MeshDialer};
@@ -101,6 +103,13 @@ impl Running {
 
     pub fn token(&self) -> &str {
         &self.token
+    }
+
+    pub async fn connect(
+        &self,
+        hub_id: &str,
+    ) -> Result<(HubPool, broadcast::Receiver<HubEvent>), String> {
+        connect(&self.ws_url, &self.pub_key, Some(&self.token), hub_id).await
     }
 }
 
@@ -201,6 +210,113 @@ pub async fn rpc(pool: &HubPool, hub_id: &str, command: Command) -> Result<Reply
     pool.send_command(hub_id, command)
         .await
         .map_err(|err| format!("指令 {label} 失败: {err}"))
+}
+
+#[allow(unused_macros)]
+macro_rules! rpc_expect {
+    ($pool:expr, $hub:expr, $cmd:expr, $pat:pat => $out:expr) => {{
+        let reply = $crate::common::rpc($pool, $hub, $cmd).await?;
+        match reply {
+            $pat => $out,
+            other => return Err(format!("期望 {}，实际 {other:?}", stringify!($pat)).into()),
+        }
+    }};
+}
+#[allow(unused_imports)]
+pub(crate) use rpc_expect;
+
+pub fn session_cmd(
+    provider: ProviderKind,
+    cwd: Option<&Path>,
+    title: Option<&str>,
+    selection: ModelSelection,
+) -> Command {
+    Command::CreateSession {
+        provider,
+        selection,
+        cwd: cwd.map(|p| p.display().to_string()),
+        title: title.map(ToOwned::to_owned),
+        permission: None,
+        idempotency_key: None,
+    }
+}
+
+#[allow(dead_code)]
+pub async fn wait_turn_finished(
+    rx: &mut broadcast::Receiver<HubEvent>,
+    session_id: &str,
+    timeout_after: Duration,
+) -> Result<(bool, bool), String> {
+    let env = wait_for_event(rx, timeout_after, |e| is_turn_finished(e, session_id)).await?;
+    match env.event {
+        Event::TurnFinished {
+            ok, interrupted, ..
+        } => Ok((ok, interrupted)),
+        other => Err(format!("期望 TurnFinished，实际 {other:?}")),
+    }
+}
+
+#[allow(dead_code)]
+pub async fn wait_turn_ok(
+    rx: &mut broadcast::Receiver<HubEvent>,
+    session_id: &str,
+    timeout_after: Duration,
+) -> Result<(), String> {
+    let (ok, interrupted) = wait_turn_finished(rx, session_id, timeout_after).await?;
+    if ok && !interrupted {
+        Ok(())
+    } else {
+        Err(format!(
+            "期望轮次成功结束，实际 ok={ok} interrupted={interrupted}"
+        ))
+    }
+}
+
+#[allow(dead_code)]
+pub async fn wait_invalidated(
+    rx: &mut broadcast::Receiver<HubEvent>,
+    scope: HubScope,
+    timeout_after: Duration,
+) -> Result<(), String> {
+    wait_for_event(
+        rx,
+        timeout_after,
+        |e| matches!(e.event, Event::HubInvalidated { scope: s } if s == scope),
+    )
+    .await
+    .map(|_| ())
+}
+
+#[allow(dead_code)]
+pub async fn wait_process_exited(
+    rx: &mut broadcast::Receiver<HubEvent>,
+    session_id: &str,
+    timeout_after: Duration,
+) -> Result<(), String> {
+    wait_for_event(rx, timeout_after, |e| {
+        e.session_id.as_deref() == Some(session_id)
+            && matches!(&e.event, Event::SessionUpdated { session } if !session.process_alive)
+    })
+    .await
+    .map(|_| ())
+}
+
+#[allow(dead_code)]
+pub async fn wait_text_delta(
+    rx: &mut broadcast::Receiver<HubEvent>,
+    session_id: &str,
+    needle: &str,
+    timeout_after: Duration,
+) -> Result<String, String> {
+    let env = wait_for_event(rx, timeout_after, |e| {
+        e.session_id.as_deref() == Some(session_id)
+            && matches!(&e.event, Event::TextDelta { text } if text.contains(needle))
+    })
+    .await?;
+    match env.event {
+        Event::TextDelta { text } => Ok(text),
+        other => Err(format!("期望 TextDelta，实际 {other:?}")),
+    }
 }
 
 pub fn session_from(reply: Reply) -> Result<Session, String> {

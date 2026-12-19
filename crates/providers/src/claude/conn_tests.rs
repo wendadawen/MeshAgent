@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::*;
 use crate::claude::session::ClaudeSession;
 use crate::stdio::ndjson::NdjsonChannel;
-use crate::test_support::{duplex_ndjson, recv_event};
+use crate::test_support::{assert_drained_count, duplex_ndjson, recv_event};
 use crate::traits::{DriverEvent, DriverSession};
 
 fn activated_rx() -> oneshot::Receiver<()> {
@@ -18,7 +18,37 @@ fn activated_rx() -> oneshot::Receiver<()> {
     rx
 }
 
-async fn wait_pump(handle: tokio::task::JoinHandle<()>) {
+pub(in crate::claude) fn spawn_activated_pump(
+    state: &Arc<ClaudeState>,
+    ch: &Arc<NdjsonChannel>,
+    inbound: mpsc::Receiver<Value>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(pump_claude(
+        Arc::clone(state),
+        Arc::clone(ch),
+        inbound,
+        activated_rx(),
+        None,
+    ))
+}
+
+pub(in crate::claude) fn spawn_gated_pump(
+    state: &Arc<ClaudeState>,
+    ch: &Arc<NdjsonChannel>,
+    inbound: mpsc::Receiver<Value>,
+) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (activate, activated) = oneshot::channel();
+    let pump = tokio::spawn(pump_claude(
+        Arc::clone(state),
+        Arc::clone(ch),
+        inbound,
+        activated,
+        None,
+    ));
+    (activate, pump)
+}
+
+pub(in crate::claude) async fn wait_pump(handle: tokio::task::JoinHandle<()>) {
     tokio::time::timeout(Duration::from_secs(2), handle)
         .await
         .expect("等待泵退出超时")
@@ -104,20 +134,8 @@ async fn stale_channel_frames_cannot_corrupt_or_finish_active_turn() {
     let (new_ch, new_rx, mut new_peer) = duplex_ndjson(8192);
     bind_test_turn(&state, &new_ch).await;
 
-    let old_pump = tokio::spawn(pump_claude(
-        Arc::clone(&state),
-        Arc::clone(&old_ch),
-        old_rx,
-        activated_rx(),
-        None,
-    ));
-    let new_pump = tokio::spawn(pump_claude(
-        Arc::clone(&state),
-        Arc::clone(&new_ch),
-        new_rx,
-        activated_rx(),
-        None,
-    ));
+    let old_pump = spawn_activated_pump(&state, &old_ch, old_rx);
+    let new_pump = spawn_activated_pump(&state, &new_ch, new_rx);
 
     // 旧通道陆续发来审批请求、init、正文和 result，均不得干扰当前轮次。
     old_peer
@@ -214,13 +232,7 @@ async fn cancelled_and_idle_turns_deny_control_requests_and_suppress_late_output
     bind_test_turn(&state, &ch).await;
     state.flags.mark_cancelled();
 
-    let pump = tokio::spawn(pump_claude(
-        Arc::clone(&state),
-        Arc::clone(&ch),
-        rx,
-        activated_rx(),
-        None,
-    ));
+    let pump = spawn_activated_pump(&state, &ch, rx);
 
     peer.send(&json!({
         "type": "control_request",
@@ -333,13 +345,7 @@ async fn control_response_only_resolves_waiter_of_same_channel() {
         .unwrap_or_else(|e| e.into_inner())
         .insert("req-1".into(), (Arc::as_ptr(&new_ch) as usize, tx));
 
-    let old_pump = tokio::spawn(pump_claude(
-        Arc::clone(&state),
-        Arc::clone(&old_ch),
-        old_rx,
-        activated_rx(),
-        None,
-    ));
+    let old_pump = spawn_activated_pump(&state, &old_ch, old_rx);
     old_peer
         .send(&json!({
             "type": "control_response",
@@ -355,13 +361,7 @@ async fn control_response_only_resolves_waiter_of_same_channel() {
         "旧通道的 control_response 不得解开新通道的等待者"
     );
 
-    let new_pump = tokio::spawn(pump_claude(
-        Arc::clone(&state),
-        Arc::clone(&new_ch),
-        new_rx,
-        activated_rx(),
-        None,
-    ));
+    let new_pump = spawn_activated_pump(&state, &new_ch, new_rx);
     new_peer
         .send(&json!({
             "type": "control_response",
@@ -386,14 +386,7 @@ async fn handshake_failure_stays_isolated_and_reset_precedes_new_external_id() {
 
     // 1. 失败的 --resume 通道在未激活前发出 init 与错误 result，不得清空 external_id 或提前结束轮次。
     let (bad_ch, bad_rx, mut bad_peer) = duplex_ndjson(4096);
-    let (bad_act_tx, bad_act_rx) = oneshot::channel();
-    let bad_pump = tokio::spawn(pump_claude(
-        Arc::clone(&state),
-        Arc::clone(&bad_ch),
-        bad_rx,
-        bad_act_rx,
-        None,
-    ));
+    let (bad_act_tx, bad_pump) = spawn_gated_pump(&state, &bad_ch, bad_rx);
 
     bad_peer
         .send(&json!({ "type": "system", "subtype": "init", "session_id": "sid-bad" }))
@@ -412,14 +405,7 @@ async fn handshake_failure_stays_isolated_and_reset_precedes_new_external_id() {
 
     // 2. 回退新建通道握手期间提前到达 system/init，安装后必须先发 SessionReset 再发新 ExternalId。
     let (ok_ch, ok_rx, mut ok_peer) = duplex_ndjson(4096);
-    let (ok_act_tx, ok_act_rx) = oneshot::channel();
-    let ok_pump = tokio::spawn(pump_claude(
-        Arc::clone(&state),
-        Arc::clone(&ok_ch),
-        ok_rx,
-        ok_act_rx,
-        None,
-    ));
+    let (ok_act_tx, ok_pump) = spawn_gated_pump(&state, &ok_ch, ok_rx);
 
     ok_peer
         .send(&json!({ "type": "system", "subtype": "init", "session_id": "sid-fresh" }))

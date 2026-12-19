@@ -31,13 +31,7 @@ async fn ahead_since_seq_receives_explicit_stream_resync_frame() -> Result<(), S
     let data = TempDir::create()?;
     let work = TempDir::create()?;
     let mut running = Running::boot(data.path()).await?;
-    let (pool, _) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(running.token()),
-        "e2e-resync",
-    )
-    .await?;
+    let (pool, _) = running.connect("e2e-resync").await?;
 
     let _session_id = create_session(&pool, "e2e-resync", work.path()).await?;
 
@@ -91,33 +85,33 @@ async fn worktree_bind_and_archive_cleanup_removes_clean_and_protects_dirty() ->
     run_git(&repo, &["commit", "-m", "init"])?;
 
     let mut running = Running::boot(&data).await?;
-    let (pool, _) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(running.token()),
+    let (pool, _) = running.connect("e2e-wt").await?;
+
+    let make_session = |title: &str| {
+        session_cmd(
+            ProviderKind::Mock,
+            Some(&repo),
+            Some(title),
+            ModelSelection {
+                model: Some("mock-fast".into()),
+                ..Default::default()
+            },
+        )
+    };
+    let s_clean = rpc_expect!(
+        &pool,
         "e2e-wt",
-    )
-    .await?;
+        make_session("干净会话"),
+        Reply::Session(s) => s
+    );
+    let s_dirty = rpc_expect!(
+        &pool,
+        "e2e-wt",
+        make_session("脏会话"),
+        Reply::Session(s) => s
+    );
 
-    let make_session = |title: &str| Command::CreateSession {
-        provider: ProviderKind::Mock,
-        selection: ModelSelection {
-            model: Some("mock-fast".into()),
-            ..Default::default()
-        },
-        cwd: Some(repo.to_string_lossy().into_owned()),
-        title: Some(title.into()),
-        permission: None,
-        idempotency_key: None,
-    };
-    let Reply::Session(s_clean) = rpc(&pool, "e2e-wt", make_session("干净会话")).await? else {
-        return Err("创建 s_clean 失败".into());
-    };
-    let Reply::Session(s_dirty) = rpc(&pool, "e2e-wt", make_session("脏会话")).await? else {
-        return Err("创建 s_dirty 失败".into());
-    };
-
-    let Reply::WorkspaceWorktreeCreated(wt_clean) = rpc(
+    let wt_clean = rpc_expect!(
         &pool,
         "e2e-wt",
         Command::WorkspaceWorktreeCreate {
@@ -126,12 +120,9 @@ async fn worktree_bind_and_archive_cleanup_removes_clean_and_protects_dirty() ->
             base_ref: None,
             bind_session: true,
         },
-    )
-    .await?
-    else {
-        return Err("创建 wt_clean 失败".into());
-    };
-    let Reply::WorkspaceWorktreeCreated(wt_dirty) = rpc(
+        Reply::WorkspaceWorktreeCreated(wt) => wt
+    );
+    let wt_dirty = rpc_expect!(
         &pool,
         "e2e-wt",
         Command::WorkspaceWorktreeCreate {
@@ -140,11 +131,8 @@ async fn worktree_bind_and_archive_cleanup_removes_clean_and_protects_dirty() ->
             base_ref: None,
             bind_session: true,
         },
-    )
-    .await?
-    else {
-        return Err("创建 wt_dirty 失败".into());
-    };
+        Reply::WorkspaceWorktreeCreated(wt) => wt
+    );
 
     assert!(Path::new(&wt_clean.path).is_dir());
     assert!(Path::new(&wt_dirty.path).is_dir());
@@ -194,41 +182,29 @@ async fn web_control_and_owned_cdp_enforce_ownership_and_block_sensitive_upload(
     std::fs::write(work.path().join("safe.txt"), "ok").map_err(|e| e.to_string())?;
 
     let mut running = Running::boot(data.path()).await?;
-    let (pool, _) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(running.token()),
-        "e2e-web",
-    )
-    .await?;
+    let (pool, _) = running.connect("e2e-web").await?;
     let session_id = create_session(&pool, "e2e-web", work.path()).await?;
 
     // 1. WebControlGet / WebControlSet 正常切换 AI <-> Human 控制权。
-    let Reply::WebControl(initial) = rpc(
+    let initial = rpc_expect!(
         &pool,
         "e2e-web",
         Command::WebControlGet {
             session_id: session_id.clone(),
         },
-    )
-    .await?
-    else {
-        return Err("WebControlGet 返回类型不符".into());
-    };
+        Reply::WebControl(c) => c
+    );
     assert_eq!(initial.holder, WebControlHolder::Ai);
 
-    let Reply::WebControl(taken) = rpc(
+    let taken = rpc_expect!(
         &pool,
         "e2e-web",
         Command::WebControlSet {
             session_id: session_id.clone(),
             holder: WebControlHolder::Human,
         },
-    )
-    .await?
-    else {
-        return Err("WebControlSet 返回类型不符".into());
-    };
+        Reply::WebControl(c) => c
+    );
     assert_eq!(taken.holder, WebControlHolder::Human);
 
     // 2. 未附着标签的 CDP 控制指令全部走 cdp_*_owned 并显式拒绝。
@@ -271,22 +247,18 @@ async fn web_control_and_owned_cdp_enforce_ownership_and_block_sensitive_upload(
     .map_err(|e| e.to_string())?;
 
     for bad_path in [".env", "escape.txt", "missing-file.txt"] {
-        let err = pool
-            .send_command(
-                "e2e-web",
-                Command::WebCdpSetFileInput {
-                    tab_id: "unattached-tab".into(),
-                    session_id: session_id.clone(),
-                    backend_node_id: 1,
-                    paths: vec![bad_path.into()],
-                },
-            )
-            .await
-            .expect_err("未附着标签必须被归属预检统一拦截");
-        assert!(
-            matches!(err, ConnectorError::Remote(ref p) if p.code == ErrorCode::InvalidInput),
-            "期望未附着标签统一报 InvalidInput，实际: {err}"
-        );
+        pairing::assert_remote_code(
+            &pool,
+            "e2e-web",
+            Command::WebCdpSetFileInput {
+                tab_id: "unattached-tab".into(),
+                session_id: session_id.clone(),
+                backend_node_id: 1,
+                paths: vec![bad_path.into()],
+            },
+            ErrorCode::InvalidInput,
+        )
+        .await?;
     }
 
     // 直接验证异步上传路径策略：放行工作区内普通文件，严拒软链逃逸与敏感凭据。
@@ -318,19 +290,15 @@ async fn web_control_and_owned_cdp_enforce_ownership_and_block_sensitive_upload(
 
     // 4. 另起一活跃会话 B：在会话 A 持有人机锁期间，会话 B 禁止关闭共享浏览器。
     let other_session = create_session(&pool, "e2e-web", work.path()).await?;
-    let err = pool
-        .send_command(
-            "e2e-web",
-            Command::WebBrowserClose {
-                session_id: other_session.clone(),
-            },
-        )
-        .await
-        .expect_err("存在人工接管锁时禁止跨会话关闭共享浏览器");
-    assert!(
-        matches!(err, ConnectorError::Remote(ref p) if p.code == ErrorCode::InvalidInput),
-        "期望拒绝跨会话关浏览器，实际: {err}"
-    );
+    pairing::assert_remote_code(
+        &pool,
+        "e2e-web",
+        Command::WebBrowserClose {
+            session_id: other_session.clone(),
+        },
+        ErrorCode::InvalidInput,
+    )
+    .await?;
 
     // 5. 归档会话后，WebControlSet / WebBrowserClose / WebCdpCloseTab 均须返回 SessionArchived。
     let _ = rpc(
@@ -356,14 +324,8 @@ async fn web_control_and_owned_cdp_enforce_ownership_and_block_sensitive_upload(
             session_id: session_id.clone(),
         },
     ] {
-        let err = pool
-            .send_command("e2e-web", archived_cmd)
-            .await
-            .expect_err("已归档会话不得操作网页控制权或浏览器");
-        assert!(
-            matches!(err, ConnectorError::Remote(ref p) if p.code == ErrorCode::SessionArchived),
-            "期望 SessionArchived，实际: {err}"
-        );
+        pairing::assert_remote_code(&pool, "e2e-web", archived_cmd, ErrorCode::SessionArchived)
+            .await?;
     }
 
     let _ = pool.disconnect("e2e-web").await;
@@ -420,41 +382,29 @@ async fn parent_child_web_control_shares_root_lock_and_proxy_blocks_cross_sessio
     }
 
     let mut running = Running::boot(data.path()).await?;
-    let (pool, _) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(running.token()),
-        "e2e-web-pc",
-    )
-    .await?;
+    let (pool, _) = running.connect("e2e-web-pc").await?;
 
     // 1. 子会话置人机锁必须归一化到根父会话，父会话查询同步看到 Human 且 session_id 指向根会话。
-    let Reply::WebControl(child_set) = rpc(
+    let child_set = rpc_expect!(
         &pool,
         "e2e-web-pc",
         Command::WebControlSet {
             session_id: child_id.into(),
             holder: WebControlHolder::Human,
         },
-    )
-    .await?
-    else {
-        return Err("子会话 WebControlSet 返回类型不符".into());
-    };
+        Reply::WebControl(c) => c
+    );
     assert_eq!(child_set.session_id, parent_id);
     assert_eq!(child_set.holder, WebControlHolder::Human);
 
-    let Reply::WebControl(parent_get) = rpc(
+    let parent_get = rpc_expect!(
         &pool,
         "e2e-web-pc",
         Command::WebControlGet {
             session_id: parent_id.into(),
         },
-    )
-    .await?
-    else {
-        return Err("父会话 WebControlGet 返回类型不符".into());
-    };
+        Reply::WebControl(c) => c
+    );
     assert_eq!(parent_get.session_id, parent_id);
     assert_eq!(parent_get.holder, WebControlHolder::Human);
 

@@ -108,7 +108,7 @@ async fn worker_completion_does_not_end_parent_turn() -> Result<(), Box<dyn std:
     }
     let data = TempDir::create()?;
     let hub = Running::boot(data.path()).await?;
-    let (pool, mut rx) = connect(hub.ws_url(), hub.pub_key(), Some(hub.token()), "hub").await?;
+    let (pool, mut rx) = hub.connect("hub").await?;
     let sid = session_from(
         rpc(
             &pool,

@@ -14,7 +14,7 @@ use crate::acp::elicitation::{ElicitationEnvelope, parse_elicitation_request};
 use crate::acp::inbound::{handle_permission, pump_inbound};
 use crate::acp::question_flow::{PendingQuestion, handle_elicitation, handle_interaction_question};
 use crate::acp::session::AcpSession;
-use crate::test_support::duplex_rpc;
+use crate::test_support::{assert_drained_count, duplex_rpc};
 use crate::traits::{DriverSession, ProviderError, SessionDriver, TurnInput};
 
 struct DummyAdapter {
@@ -59,31 +59,20 @@ async fn pump_closed_cancels_only_closing_conn_pending_approvals_and_questions()
         )))
         .await;
 
+    let approval = |rpc: &Arc<crate::stdio::jsonrpc::JsonRpcClient>, id: u64| PendingApproval {
+        rpc: Arc::clone(rpc),
+        rpc_id: json!(id),
+        allow_option_id: None,
+        allow_is_always: false,
+        deny_option_id: None,
+    };
     let _ = state
         .approvals
-        .insert_if(
-            || true,
-            PendingApproval {
-                rpc: Arc::clone(&old_rpc),
-                rpc_id: json!(1),
-                allow_option_id: None,
-                allow_is_always: false,
-                deny_option_id: None,
-            },
-        )
+        .insert_if(|| true, approval(&old_rpc, 1))
         .await;
     let _ = state
         .approvals
-        .insert_if(
-            || true,
-            PendingApproval {
-                rpc: Arc::clone(&new_rpc),
-                rpc_id: json!(2),
-                allow_option_id: None,
-                allow_is_always: false,
-                deny_option_id: None,
-            },
-        )
+        .insert_if(|| true, approval(&new_rpc, 2))
         .await;
     let _ = state
         .questions
@@ -101,9 +90,7 @@ async fn pump_closed_cancels_only_closing_conn_pending_approvals_and_questions()
             "message": "请选择",
             "requestedSchema": {
                 "type": "object",
-                "properties": {
-                    "choice": { "type": "string", "title": "选项" }
-                }
+                "properties": { "choice": { "type": "string", "title": "选项" } }
             }
         }),
         ElicitationEnvelope::Flat,
@@ -120,7 +107,6 @@ async fn pump_closed_cancels_only_closing_conn_pending_approvals_and_questions()
             },
         )
         .await;
-    let _: Value = json!({});
 
     let pump = tokio::spawn(pump_inbound(
         Arc::clone(&state),
@@ -133,28 +119,25 @@ async fn pump_closed_cancels_only_closing_conn_pending_approvals_and_questions()
         .expect("pump 退出")
         .expect("无 panic");
 
-    assert_eq!(
-        state
-            .approvals
-            .drain_if(|a| Arc::ptr_eq(&a.rpc, &new_rpc))
-            .await
-            .len(),
+    assert_drained_count(
+        &state.approvals,
         1,
-        "新连接审批不得被旧连接关闭误撤"
-    );
+        |a| Arc::ptr_eq(&a.rpc, &new_rpc),
+        "新连接审批不得被旧连接关闭误撤",
+    )
+    .await;
     assert!(state.approvals.is_empty().await);
-    assert_eq!(
-        state
-            .questions
-            .drain_if(|q| match q {
-                PendingQuestion::Elicitation { rpc, .. }
-                | PendingQuestion::Interaction { rpc, .. } => Arc::ptr_eq(rpc, &new_rpc),
-            })
-            .await
-            .len(),
+    assert_drained_count(
+        &state.questions,
         1,
-        "新连接提问不得被旧连接关闭误撤"
-    );
+        |q| match q {
+            PendingQuestion::Elicitation { rpc, .. } | PendingQuestion::Interaction { rpc, .. } => {
+                Arc::ptr_eq(rpc, &new_rpc)
+            }
+        },
+        "新连接提问不得被旧连接关闭误撤",
+    )
+    .await;
     assert!(state.questions.is_empty().await);
 }
 

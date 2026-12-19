@@ -1,7 +1,7 @@
 //! 真实 Hub + 模拟 app-server。客户端只能请求原生插话，不能用停止伪造插话。
 #![cfg(unix)]
 use crate::common::*;
-use mesh_protocol::{Command, Event, ModelSelection, ProviderKind};
+use mesh_protocol::{Event, ModelSelection, ProviderKind};
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
@@ -63,29 +63,19 @@ async fn steer_does_not_stop_or_replay() -> Result<(), Box<dyn std::error::Error
     }
     let data = TempDir::create()?;
     let hub = Running::boot(data.path()).await?;
-    let (pool, mut rx) = connect(hub.ws_url(), hub.pub_key(), Some(hub.token()), "hub").await?;
+    let (pool, mut rx) = hub.connect("hub").await?;
     let sid = session_from(
         rpc(
             &pool,
             "hub",
-            Command::CreateSession {
-                provider: ProviderKind::Codex,
-                selection: ModelSelection::default(),
-                cwd: None,
-                title: None,
-                permission: None,
-                idempotency_key: None,
-            },
+            session_cmd(ProviderKind::Codex, None, None, ModelSelection::default()),
         )
         .await?,
     )?
     .id;
     send_text(&pool, "hub", &sid, "开始", false).await?;
-    let first = wait_for_event(&mut rx, EVENT_TIMEOUT, |env| {
-        matches!(env.event, Event::TextDelta { .. })
-    })
-    .await?;
-    assert!(matches!(&first.event,Event::TextDelta{text} if text=="已就绪"));
+    let first = wait_text_delta(&mut rx, &sid, "", EVENT_TIMEOUT).await?;
+    assert_eq!(first, "已就绪");
     assert!(send_text(&pool, "hub", &sid, "排队的请求", false).await?.0);
     assert!(
         send_text(&pool, "hub", &sid, "错误回执", true)
@@ -124,10 +114,7 @@ async fn steer_does_not_stop_or_replay() -> Result<(), Box<dyn std::error::Error
     assert_eq!(joined_text(&queued), "已就绪");
     // 旧版驱动明确不支持时只能排队，不能中断或悄悄重复投递。
     send_text(&pool, "hub", &sid, "再次开始", false).await?;
-    wait_for_event(&mut rx, EVENT_TIMEOUT, |env| {
-        matches!(env.event, Event::TextDelta { .. })
-    })
-    .await?;
+    wait_text_delta(&mut rx, &sid, "", EVENT_TIMEOUT).await?;
     assert!(send_text(&pool, "hub", &sid, "旧版", true).await?.0);
     wait_for_event(&mut rx, EVENT_TIMEOUT, |env| is_user(env, &sid, "旧版")).await?;
     pool.disconnect("hub").await?;
