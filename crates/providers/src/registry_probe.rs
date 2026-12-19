@@ -81,13 +81,24 @@ pub(super) fn apply_model_probe(
     }
 }
 
-/// 归并单次额度探测结果，瞬态失败保旧标 `stale` 且不伪刷新 `checked_at`。
+/// 归并单次额度探测结果；过期航班不覆写缓存与写盘，瞬态失败保旧标 `stale` 且不伪刷新 `checked_at`。
 pub(super) fn apply_quota_probe(
     cache: &mut HashMap<ProviderKind, CachedQuota>,
     kind: ProviderKind,
     probed: Result<ProviderQuotaSnapshot, tokio::time::error::Elapsed>,
+    is_stale: bool,
 ) -> (ProviderQuotaSnapshot, bool) {
     let now_ms = now_epoch_ms();
+    if is_stale {
+        let snap = match probed {
+            Ok(snap) => snap,
+            Err(_) => ProviderQuotaSnapshot {
+                stale: Some(true),
+                ..ProviderQuotaSnapshot::default()
+            },
+        };
+        return (snap, false);
+    }
     match probed {
         Ok(mut snap) if snap.confirmed_logged_out => {
             let had_cache = cache.remove(&kind).is_some();

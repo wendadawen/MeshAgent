@@ -58,6 +58,8 @@ struct RegistryState {
     /// 每厂商最近一次发起的模型探测 `flight_id`，用于丢弃 `force_new` 覆盖后迟到的旧航班结果。
     latest_model_flight: std::sync::Mutex<HashMap<ProviderKind, u64>>,
     inflight_quotas: InflightMap<ProviderQuotaSnapshot>,
+    /// 每厂商最近一次发起的额度探测 `flight_id`，防止并发交错或刷新穿透后旧额度航班覆写缓存。
+    latest_quota_flight: std::sync::Mutex<HashMap<ProviderKind, u64>>,
     last_snapshot: Mutex<Option<Vec<ProviderInfo>>>,
 }
 
@@ -80,6 +82,7 @@ impl RegistryState {
             inflight_models: Arc::new(std::sync::Mutex::new(HashMap::new())),
             latest_model_flight: std::sync::Mutex::new(HashMap::new()),
             inflight_quotas: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            latest_quota_flight: std::sync::Mutex::new(HashMap::new()),
             last_snapshot: Mutex::new(None),
         }
     }
@@ -182,7 +185,7 @@ impl ProviderRegistry {
                 tokio::spawn(async move {
                     let _ =
                         probe_model_singleflight(Arc::clone(&state), kind, d_model, false).await;
-                    let _ = probe_quota_singleflight(state, kind, driver).await;
+                    let _ = probe_quota_singleflight(state, kind, driver, false).await;
                 });
             }
         }
@@ -230,11 +233,11 @@ impl ProviderRegistry {
                 })
             };
             if let Some(cached) = warm {
-                let _ = ensure_quota_flight(Arc::clone(&self.state), kind, driver);
+                let _ = ensure_quota_flight(Arc::clone(&self.state), kind, driver, false);
                 tasks.spawn(async move { (idx, kind, cached) });
                 continue;
             }
-            let rx = ensure_quota_flight(Arc::clone(&self.state), kind, driver);
+            let rx = ensure_quota_flight(Arc::clone(&self.state), kind, driver, false);
             tasks.spawn(async move {
                 let snap = wait_flight(rx).await.unwrap_or(ProviderQuotaSnapshot {
                     stale: Some(true),
@@ -320,6 +323,7 @@ impl ProviderRegistry {
             if let Some(driver) = self.drivers.get(kind).cloned() {
                 if force_refresh {
                     driver.invalidate_probe_caches().await;
+                    invalidate_quota_flight(&self.state, *kind);
                 }
                 let (label, protocol) = driver.display_meta();
                 let rx = ensure_model_flight(Arc::clone(&self.state), *kind, driver, force_refresh);
@@ -428,19 +432,41 @@ async fn probe_model_singleflight(
         .unwrap_or_else(|| crate::session_kit::unavailable_provider_info(kind, label, protocol))
 }
 
+fn invalidate_quota_flight(state: &RegistryState, kind: ProviderKind) {
+    let mut inflight = state
+        .inflight_quotas
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    inflight.remove(&kind);
+    let next = state.next_flight_id.fetch_add(1, Ordering::SeqCst);
+    state
+        .latest_quota_flight
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(kind, next);
+}
+
 fn ensure_quota_flight(
     state: Arc<RegistryState>,
     kind: ProviderKind,
     driver: Arc<dyn SessionDriver>,
+    force_new: bool,
 ) -> watch::Receiver<Option<ProviderQuotaSnapshot>> {
     let mut inflight = state
         .inflight_quotas
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some((_, existing)) = inflight.get(&kind) {
+    if !force_new && let Some((_, existing)) = inflight.get(&kind) {
         return existing.clone();
     }
     let flight_id = state.next_flight_id.fetch_add(1, Ordering::SeqCst);
+    {
+        state
+            .latest_quota_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(kind, flight_id);
+    }
     let (tx, rx) = watch::channel(None);
     inflight.insert(kind, (flight_id, rx.clone()));
     drop(inflight);
@@ -455,7 +481,14 @@ fn ensure_quota_flight(
         let probed = tokio::time::timeout(QUOTA_PROBE_TIMEOUT, driver.probe_quota()).await;
         let (result, should_persist) = {
             let mut cache = task_state.quota_cache.lock().await;
-            apply_quota_probe(&mut cache, kind, probed)
+            let is_stale = task_state
+                .latest_quota_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&kind)
+                .copied()
+                .is_some_and(|latest| latest != flight_id);
+            apply_quota_probe(&mut cache, kind, probed, is_stale)
         };
         _guard.clear();
         let _ = tx.send(Some(result));
@@ -470,8 +503,9 @@ async fn probe_quota_singleflight(
     state: Arc<RegistryState>,
     kind: ProviderKind,
     driver: Arc<dyn SessionDriver>,
+    force_new: bool,
 ) -> ProviderQuotaSnapshot {
-    let rx = ensure_quota_flight(state, kind, driver);
+    let rx = ensure_quota_flight(state, kind, driver, force_new);
     wait_flight(rx).await.unwrap_or(ProviderQuotaSnapshot {
         stale: Some(true),
         ..ProviderQuotaSnapshot::default()

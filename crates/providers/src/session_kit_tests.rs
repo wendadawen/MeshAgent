@@ -252,3 +252,39 @@ async fn on_conn_closed_skips_unbound_or_new_conn_turn_and_stopped_offline_event
     );
     assert!(rx.try_recv().is_err(), "停机态不得广播 alive: false");
 }
+
+#[tokio::test]
+async fn bind_turn_is_atomic_with_detach_and_rejects_cancelled_turn() {
+    let slot = ConnSlot::default();
+    let flags = TurnFlags::default();
+    let conn = SlowConn::new();
+    slot.install(Arc::clone(&conn), &flags)
+        .await
+        .expect("安装连接");
+
+    let t1 = flags.try_begin_turn().expect("begin T1");
+    let conn_gen = slot
+        .bind_turn(&conn, &flags, t1)
+        .await
+        .expect("活跃连接绑定成功");
+    assert_eq!(flags.current_for_conn(conn_gen), Some(t1));
+
+    // 连接摘除后 bind_turn 必须返回 None，不再错误绑定旧连接代号。
+    let detached = slot
+        .take_if(|cur| Arc::ptr_eq(cur, &conn))
+        .await
+        .expect("摘除连接");
+    assert_eq!(detached.generation(), conn_gen);
+    let _ = flags.finish_turn(t1);
+    let t2 = flags.try_begin_turn().expect("begin T2");
+    assert_eq!(slot.bind_turn(&conn, &flags, t2).await, None);
+    assert_eq!(flags.current_for_conn(conn_gen), None);
+
+    // 新连接安装但轮次已取消时，bind_turn 必须拒绝绑定。
+    let conn2 = SlowConn::new();
+    slot.install(Arc::clone(&conn2), &flags)
+        .await
+        .expect("安装新连接");
+    assert_eq!(flags.mark_cancelled(), Some(t2));
+    assert_eq!(slot.bind_turn(&conn2, &flags, t2).await, None);
+}

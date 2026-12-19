@@ -519,3 +519,35 @@ async fn stderr_survives_immediate_shutdown() {
     assert!(within(rx.recv(), "等待读端结束").await.is_none());
     assert_eq!(channel.stderr_snapshot().await, "session not found");
 }
+
+#[tokio::test]
+async fn external_cancel_mid_write_trips_circuit_breaker_and_drops_writer() {
+    let s = build_setup(WRITE_TIMEOUT, 8192, None);
+    let _sw = s.server_w;
+    let mut rx = s.rx;
+    let (entered_tx, entered_rx) = oneshot::channel();
+    *s.stalled_tx.lock().expect("set stalled_tx") = Some(entered_tx);
+    *s.mode.lock().expect("set stall") = WriteMode::StallAfterPartial;
+
+    // 模拟外层短超时在半截写入中途直接 drop `send` future。
+    {
+        let payload = json!({"partial": "frame"});
+        let send_fut = s.channel.send(&payload);
+        tokio::pin!(send_fut);
+        tokio::select! {
+            biased;
+            res = &mut send_fut => panic!("预期写帧挂起，却提前返回: {res:?}"),
+            entered = within(entered_rx, "等待进入半截写挂起") => {
+                entered.expect("entered_tx");
+            }
+        }
+    }
+
+    assert!(s.channel.is_closed(), "外层取消半截写后必须立即熔断通道");
+    assert!(
+        s.channel.send(&json!({"next": 1})).await.is_err(),
+        "熔断后后续写帧必须立即失败，禁止拼接残帧"
+    );
+    assert_eq!(within(rx.recv(), "读端应随熔断关闭").await, None);
+    s.res.assert_all_released().await;
+}

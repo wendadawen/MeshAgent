@@ -317,3 +317,101 @@ async fn old_channel_exit_keeps_new_turn_and_new_conn_pending_requests() {
         assert!(!matches!(ev, DriverEvent::TurnFinished { .. }));
     }
 }
+
+#[tokio::test]
+async fn stale_channel_result_cannot_finish_new_turn_on_replaced_channel() {
+    let (state, mut events) = test_state(PermissionMode::Auto, None);
+    let (old_ch, _old_in, _old_r, _old_w) = duplex_channel(1024);
+    let (new_ch, _new_in, _new_r, _new_w) = duplex_channel(1024);
+
+    // 旧通道在槽位时先读取到代号，随后切换为新通道并开启绑定到新通道的新轮次。
+    state.channel.set(Arc::clone(&old_ch)).await;
+    state.channel.set(Arc::clone(&new_ch)).await;
+    let t2 = state.flags.try_begin_turn().expect("begin T2");
+    assert!(
+        state
+            .channel
+            .bind_turn(&new_ch, &state.flags, t2)
+            .await
+            .is_some()
+    );
+    *state.sent_turn.lock().await = t2;
+
+    // 即使直接将旧通道塞回或伪造其滞后 result 帧（其 conn_gen 与 T2 的 owner_conn_gen 不一致），也绝不能结束 T2。
+    state.channel.set(Arc::clone(&old_ch)).await;
+    let stale_result = json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "result": "stale"
+    });
+    assert!(handle_inbound_message(&state, &old_ch, &stale_result).await);
+    assert!(
+        state.flags.running(t2),
+        "不匹配 owner_conn_gen 的滞后 result 绝不能终结新轮"
+    );
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn interrupt_racing_before_user_frame_reissues_interrupt_after_send() {
+    let (state, _events) = test_state(PermissionMode::Auto, None);
+    // 使用极小双工缓冲让 user 帧写入阶段可与 interrupt 并发交错。
+    let (ch, inbound, server_r, _server_w) = duplex_channel(16);
+    state.channel.set(Arc::clone(&ch)).await;
+    {
+        let mut m = state.model_state.lock().await;
+        m.applied_thinking = Some(false);
+    }
+    let (activate, ready) = oneshot::channel();
+    activate.send(()).expect("激活");
+    let pump = tokio::spawn(pump_claude(
+        Arc::clone(&state),
+        Arc::clone(&ch),
+        inbound,
+        ready,
+        None,
+    ));
+
+    let session = ClaudeSession::from_state(Arc::clone(&state));
+    // 发送超大 user 帧触发阻塞写入，趁 `sent_turn` 已发布、写入未完成时打断，验证写完后补发 interrupt 帧。
+    let big_text = "x".repeat(256);
+    session
+        .send_turn(TurnInput::text(big_text))
+        .await
+        .expect("send_turn");
+    // 等待 sent_turn 发布（事件驱动轮询让步，无固定 sleep）。
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *state.sent_turn.lock().await == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("等待 sent_turn 发布");
+
+    // 模拟 interrupt() 抢先标记取消（且已在 user 帧之前发过空打断），此时仅靠 send_turn 写完后补发 interrupt。
+    let sent_gen = *state.sent_turn.lock().await;
+    assert_eq!(state.flags.mark_cancelled(), Some(sent_gen));
+
+    let mut lines = BufReader::new(server_r).lines();
+    let first = read_frame(&mut lines).await;
+    assert_eq!(first["type"], "user");
+    let second = read_frame(&mut lines).await;
+    assert_eq!(second["type"], "control_request");
+    assert_eq!(second["request"]["subtype"], "interrupt");
+
+    ch.shutdown().await;
+    wait_pump(pump).await;
+}
+
+#[test]
+fn distinguishes_api_connection_loss_from_other_turn_errors() {
+    assert_eq!(
+        result_error("API Error: Stream error: unexpected EOF during chunk size line".into()).code,
+        ErrorCode::AgentConnection
+    );
+    assert_eq!(
+        result_error("API Error: authentication failed".into()).code,
+        ErrorCode::TurnFailed
+    );
+}

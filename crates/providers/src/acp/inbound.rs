@@ -20,7 +20,7 @@ use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
 use crate::traits::DriverEvent;
 
 async fn owns_active_prompt(state: &AcpState, rpc: &Arc<JsonRpcClient>, params: &Value) -> bool {
-    !state.flags.is_cancelled()
+    state.flags.is_active_uncancelled()
         && state
             .active_prompt
             .lock()
@@ -37,7 +37,7 @@ pub(super) async fn pump_inbound(
     while let Some(msg) = rx.recv().await {
         match msg {
             RpcInbound::Notification { method, params } if method == "session/update" => {
-                if !state.flags.is_cancelled()
+                if state.flags.is_active_uncancelled()
                     && let Some(prompt) = state.active_prompt.lock().await.as_mut()
                     && prompt.owns(&rpc, &params)
                 {
@@ -110,13 +110,13 @@ pub(super) async fn pump_inbound(
     }
 }
 
-async fn handle_permission(
+pub(super) async fn handle_permission(
     state: &AcpState,
     rpc: &Arc<JsonRpcClient>,
     rpc_id: Value,
     params: &Value,
 ) {
-    if state.flags.is_cancelled() {
+    if !state.flags.is_active_uncancelled() {
         let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
         return;
     }
@@ -127,7 +127,7 @@ async fn handle_permission(
     }
     let parsed = parse_permission_request(params);
     if *state.permission.lock().await == PermissionMode::Auto && parsed.allow_option_id.is_some() {
-        if state.flags.is_cancelled() {
+        if !state.flags.is_active_uncancelled() {
             let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
             return;
         }
@@ -154,7 +154,7 @@ async fn handle_permission(
     };
     let Some(approval_id) = state
         .approvals
-        .insert_if(|| !state.flags.is_cancelled(), pending)
+        .insert_if(|| state.flags.is_active_uncancelled(), pending)
         .await
     else {
         let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;

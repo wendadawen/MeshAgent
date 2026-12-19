@@ -140,8 +140,25 @@ impl DriverSession for ClaudeSession {
                 return;
             }
             channel.begin_turn().await;
-            let Some(conn_gen) = state.channel.generation_of(&channel).await else {
-                let cancelled = state.flags.is_cancelled();
+            let bound_conn = {
+                let mut sent = state.sent_turn.lock().await;
+                if state.flags.running(turn_gen) {
+                    if let Some(conn_gen) = state
+                        .channel
+                        .bind_turn(&channel, &state.flags, turn_gen)
+                        .await
+                    {
+                        *sent = turn_gen;
+                        Some(conn_gen)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            let Some(conn_gen) = bound_conn else {
+                let cancelled = state.flags.is_cancelled() || state.flags.is_stopped();
                 let error = (!cancelled).then(|| {
                     redacted_error(
                         ErrorCode::AgentExited,
@@ -154,16 +171,7 @@ impl DriverSession for ClaudeSession {
                     .await;
                 return;
             };
-            {
-                let mut sent = state.sent_turn.lock().await;
-                if !state.flags.running(turn_gen) || !state.flags.bind_conn(turn_gen, conn_gen) {
-                    drop(sent);
-                    state.finish_turn(turn_gen, false, true, None, None).await;
-                    return;
-                }
-                *sent = turn_gen;
-            }
-            // 不持 `sent_turn` 跨越 stdin 写入，避免子进程stdout背压与入站泵/interrupt 互锁。
+            // 不持 `sent_turn` 跨越 stdin 写入，避免子进程 stdout 背压与入站泵/interrupt 互锁。
             let result = channel.send(&build_user_frame(&input)).await;
             if result.is_err() {
                 let mut sent = state.sent_turn.lock().await;
@@ -179,6 +187,16 @@ impl DriverSession for ClaudeSession {
                 state
                     .finish_turn(turn_gen, false, cancelled, error, None)
                     .await;
+            } else if !state.flags.running(turn_gen)
+                && !state.flags.is_stopped()
+                && state.flags.current_for_conn(conn_gen) == Some(turn_gen)
+            {
+                // `interrupt()` 可能抢在 `user` 帧写入前发出空打断，写完后补发一次确保 Claude CLI 中止本轮。
+                let frame = build_control_request(
+                    &Uuid::new_v4().to_string(),
+                    json!({ "subtype": "interrupt" }),
+                );
+                let _ = channel.send(&frame).await;
             }
         });
         Ok(())

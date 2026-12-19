@@ -62,6 +62,18 @@ fn forwardable_env(key: &str) -> bool {
         .any(|prefix| upper.starts_with(prefix))
 }
 
+/// 平台规范化环境变量键名：Unix 大小写敏感按精确原名索引，Windows 大小写不敏感按大写折叠。
+fn env_map_key(key: &str) -> String {
+    #[cfg(windows)]
+    {
+        key.to_ascii_uppercase()
+    }
+    #[cfg(not(windows))]
+    {
+        key.to_string()
+    }
+}
+
 fn push_cfg(args: &mut Vec<String>, key: &str, value: &str) {
     args.push("-c".to_string());
     args.push(format!("{key}={value}"));
@@ -99,7 +111,7 @@ pub(super) fn build_codex_launch(
                 && seen.insert(key.to_ascii_lowercase())
         })
         .collect();
-    // 按大写规范化键名统一记录首个出现的键名拼写，保证 `extra_env` 与各服务 `env_vars` 键名完全一致。
+    // Unix 保持精确键名（允许不同大小写独立共存），仅 Windows 按大写折叠并统一首个拼写。
     let mut env_owners: HashMap<String, (String, &str)> = HashMap::new();
     for server in &servers {
         for (k, v) in &server.env {
@@ -107,7 +119,7 @@ pub(super) fn build_codex_launch(
             if !forwardable_env(key) {
                 continue;
             }
-            let norm = key.to_ascii_uppercase();
+            let norm = env_map_key(key);
             if let Some((_, existing)) = env_owners.get(&norm) {
                 if *existing != v.as_str() {
                     return Err(ProviderError::InvalidInput(format!(
@@ -139,7 +151,7 @@ pub(super) fn build_codex_launch(
             if !forwardable_env(env_key) {
                 continue;
             }
-            let norm = env_key.to_ascii_uppercase();
+            let norm = env_map_key(env_key);
             let canonical_key = env_owners
                 .get(&norm)
                 .map_or(env_key, |(canonical, _)| canonical.as_str());
@@ -249,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn blocks_extended_dangerous_env_vars_and_unifies_env_var_casing() {
+    fn blocks_extended_dangerous_env_vars_and_preserves_platform_env_casing() {
         let CodexLaunch { args, extra_env } = build_codex_launch(
             &[
                 ExternalMcpServer {
@@ -283,10 +295,60 @@ mod tests {
             ],
             None,
         )
-        .expect("相同值的大小写键应统一键名");
-        assert_eq!(extra_env, vec![("token".into(), "same-val".into())]);
-        assert!(args.contains(&r#"mcp_servers.srv_a.env_vars=["token"]"#.to_string()));
-        assert!(args.contains(&r#"mcp_servers.srv_b.env_vars=["token"]"#.to_string()));
-        assert!(!args.iter().any(|a| a.contains("TOKEN")));
+        .expect("相同值的大小写键应构造成功");
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                extra_env,
+                vec![
+                    ("token".into(), "same-val".into()),
+                    ("TOKEN".into(), "same-val".into()),
+                ]
+            );
+            assert!(args.contains(&r#"mcp_servers.srv_a.env_vars=["token"]"#.to_string()));
+            assert!(args.contains(&r#"mcp_servers.srv_b.env_vars=["TOKEN"]"#.to_string()));
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(extra_env, vec![("token".into(), "same-val".into())]);
+            assert!(args.contains(&r#"mcp_servers.srv_a.env_vars=["token"]"#.to_string()));
+            assert!(args.contains(&r#"mcp_servers.srv_b.env_vars=["token"]"#.to_string()));
+        }
+        assert!(!args.iter().any(|a| a.contains("RUSTFLAGS")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_allows_distinct_cased_env_keys_in_single_and_multiple_servers() {
+        let CodexLaunch { args, extra_env } = build_codex_launch(
+            &[
+                ExternalMcpServer {
+                    name: "srv_a".into(),
+                    command: "/bin/a".into(),
+                    args: vec![],
+                    env: vec![
+                        ("api_key".into(), "lower-val".into()),
+                        ("API_KEY".into(), "upper-val".into()),
+                    ],
+                },
+                ExternalMcpServer {
+                    name: "srv_b".into(),
+                    command: "/bin/b".into(),
+                    args: vec![],
+                    env: vec![("API_KEY".into(), "upper-val".into())],
+                },
+            ],
+            None,
+        )
+        .expect("Unix 下不同大小写环境变量应独立共存");
+        assert_eq!(
+            extra_env,
+            vec![
+                ("api_key".into(), "lower-val".into()),
+                ("API_KEY".into(), "upper-val".into()),
+            ]
+        );
+        assert!(args.contains(&r#"mcp_servers.srv_a.env_vars=["api_key","API_KEY"]"#.to_string()));
+        assert!(args.contains(&r#"mcp_servers.srv_b.env_vars=["API_KEY"]"#.to_string()));
     }
 }

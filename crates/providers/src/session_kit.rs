@@ -182,10 +182,10 @@ impl TurnFlags {
         Ok(state.generation)
     }
 
-    /// 将当前活跃轮次绑定到指定连接安装代号；轮号已变化或已停机时返回 `false`。
+    /// 将当前活跃轮次绑定到指定连接安装代号；轮号变化、已取消或已停机时返回 `false`。
     pub(crate) fn bind_conn(&self, turn_gen: u64, conn_gen: u64) -> bool {
         let mut state = self.snapshot();
-        if !state.active || state.generation != turn_gen || state.stopped {
+        if !state.active || state.generation != turn_gen || state.cancelled || state.stopped {
             return false;
         }
         state.owner_conn_gen = Some(conn_gen);
@@ -273,11 +273,6 @@ impl TurnFlags {
     #[cfg(test)]
     pub(crate) fn set_active_for_test(&self, active: bool) {
         self.snapshot().active = active;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_cancelled_for_test(&self, cancelled: bool) {
-        self.snapshot().cancelled = cancelled;
     }
 }
 
@@ -474,6 +469,7 @@ impl<T: LiveProcess> ConnSlot<T> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn is_current(&self, target: &Arc<T>) -> bool {
         self.generation_of(target).await.is_some()
     }
@@ -485,6 +481,26 @@ impl<T: LiveProcess> ConnSlot<T> {
             .conn
             .as_ref()
             .is_some_and(|cur| Arc::ptr_eq(cur, target))
+            .then_some(guard.generation)
+    }
+
+    /// 持槽锁原子核对 `target` 仍为当前连接并绑定 `turn_gen`，与 `take_if` 严格互斥（锁序 `inner -> TurnFlags::state`）。
+    pub async fn bind_turn(
+        &self,
+        target: &Arc<T>,
+        flags: &TurnFlags,
+        turn_gen: u64,
+    ) -> Option<u64> {
+        let guard = self.inner.lock().await;
+        if !guard
+            .conn
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, target))
+        {
+            return None;
+        }
+        flags
+            .bind_conn(turn_gen, guard.generation)
             .then_some(guard.generation)
     }
 
@@ -571,16 +587,8 @@ where
         let error = (!cancelled).then(|| ErrorPayload::new(ErrorCode::AgentExited, stderr));
         finish_turn(turn_gen, cancelled, error).await;
     }
-    detached.conn.shutdown().await;
-    let still_empty = {
-        let guard = slot.inner.lock().await;
-        guard.conn.is_none() && guard.generation == detached.generation
-    };
-    if still_empty && !closed.flags.is_stopped() {
-        let _ = closed
-            .events
-            .send(DriverEvent::ProcessStateChanged { alive: false });
-    }
+    slot.shutdown_detached(detached, closed.events, closed.flags)
+        .await;
     true
 }
 

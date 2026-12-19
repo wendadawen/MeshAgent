@@ -335,3 +335,64 @@ async fn concurrent_set_model_serializes_service_tier_and_converges_on_latest_fa
     t2.await.unwrap().unwrap();
     assert!(!*session.state.fast.lock().await);
 }
+
+#[tokio::test]
+async fn compact_disconnected_before_bind_turn_always_finishes_turn() {
+    let (session, mut events, _peer) = setup().await;
+    let live = session.state.conn.get().await.expect("连接");
+    let turn_gen = session.begin_turn_state(true).await.expect("开始压缩");
+
+    // 模拟 ensure_ready 返回 live 后、bind_turn 前发生 thread/closed 摘槽。
+    crate::codex::conn::handle_thread_closed(&session.state, &live.rpc).await;
+    assert!(
+        session.state.flags.is_active(),
+        "未绑定连接前摘槽不会收尾该轮，需由 run_compact 兜底收尾"
+    );
+
+    run_compact_with_live(&session.state, turn_gen, live).await;
+
+    let mut finished = None;
+    while let Ok(ev) = events.try_recv() {
+        if let DriverEvent::TurnFinished {
+            ok,
+            interrupted,
+            error,
+            ..
+        } = ev
+        {
+            finished = Some((ok, interrupted, error));
+        }
+    }
+    let (ok, interrupted, error) = finished.expect("压缩断流必须发出 TurnFinished");
+    assert!(!ok);
+    assert!(!interrupted);
+    assert_eq!(error.expect("应携带退出错误").code, ErrorCode::AgentExited);
+    assert!(!session.state.flags.is_active());
+    assert!(!session.state.compacting.load(Ordering::SeqCst));
+    assert!(
+        session.begin_turn_state(false).await.is_ok(),
+        "后续新轮次不得被悬空压缩锁死"
+    );
+}
+
+#[tokio::test]
+async fn compact_cancelled_right_before_bind_turn_finishes_as_interrupted() {
+    let (session, mut events, _peer) = setup().await;
+    let live = session.state.conn.get().await.expect("连接");
+    let turn_gen = session.begin_turn_state(true).await.expect("开始压缩");
+    assert_eq!(session.state.flags.mark_cancelled(), Some(turn_gen));
+
+    run_compact_with_live(&session.state, turn_gen, live).await;
+
+    assert!(matches!(
+        events.try_recv(),
+        Ok(DriverEvent::TurnFinished {
+            ok: false,
+            interrupted: true,
+            error: None,
+            ..
+        })
+    ));
+    assert!(!session.state.flags.is_active());
+    assert!(!session.state.compacting.load(Ordering::SeqCst));
+}

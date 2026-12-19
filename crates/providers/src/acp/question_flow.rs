@@ -35,7 +35,7 @@ pub(super) async fn handle_elicitation(
     params: &Value,
     envelope: ElicitationEnvelope,
 ) {
-    if state.flags.is_cancelled() {
+    if !state.flags.is_active_uncancelled() {
         let _ = rpc
             .reply_ok(rpc_id, elicitation_cancel_response(envelope))
             .await;
@@ -55,7 +55,7 @@ pub(super) async fn handle_elicitation(
     };
     let Some(question_id) = state
         .questions
-        .insert_if(|| !state.flags.is_cancelled(), pending)
+        .insert_if(|| state.flags.is_active_uncancelled(), pending)
         .await
     else {
         let _ = rpc
@@ -77,7 +77,7 @@ pub(super) async fn handle_interaction_question(
     rpc_id: Value,
     params: &Value,
 ) {
-    if state.flags.is_cancelled() {
+    if !state.flags.is_active_uncancelled() {
         let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
         return;
     }
@@ -93,7 +93,7 @@ pub(super) async fn handle_interaction_question(
     };
     let Some(question_id) = state
         .questions
-        .insert_if(|| !state.flags.is_cancelled(), pending)
+        .insert_if(|| state.flags.is_active_uncancelled(), pending)
         .await
     else {
         let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;

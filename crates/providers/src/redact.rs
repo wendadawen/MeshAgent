@@ -133,20 +133,24 @@ fn skip_hws(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-fn match_auth_bearer_token(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
-    let mut pos = start + b"authorization".len();
-    if pos < bytes.len() && bytes[pos] == b'"' {
-        pos += 1;
+fn skip_optional_quote(bytes: &[u8], pos: usize) -> usize {
+    if pos + 1 < bytes.len() && bytes[pos] == b'\\' && matches!(bytes[pos + 1], b'"' | b'\'') {
+        pos + 2
+    } else if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
+        pos + 1
+    } else {
+        pos
     }
+}
+
+fn match_auth_bearer_token(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    let mut pos = skip_optional_quote(bytes, start + b"authorization".len());
     pos = skip_hws(bytes, pos);
     if pos >= bytes.len() || !matches!(bytes[pos], b':' | b'=') {
         return None;
     }
     pos = skip_hws(bytes, pos + 1);
-    if pos < bytes.len() && bytes[pos] == b'"' {
-        pos += 1;
-        pos = skip_hws(bytes, pos);
-    }
+    pos = skip_hws(bytes, skip_optional_quote(bytes, pos));
     if !starts_with_ignore_case(&bytes[pos..], b"bearer") {
         return None;
     }
@@ -184,6 +188,8 @@ struct KeyRule {
     prefix: &'static [u8],
     min_len: usize,
     valid: fn(u8) -> bool,
+    forbid_hyphen_before: bool,
+    require_digit_or_upper: bool,
 }
 
 fn match_api_key(bytes: &[u8], start: usize) -> Option<usize> {
@@ -192,6 +198,8 @@ fn match_api_key(bytes: &[u8], start: usize) -> Option<usize> {
             prefix,
             min_len,
             valid,
+            forbid_hyphen_before: false,
+            require_digit_or_upper: false,
         }
     }
     let rest = &bytes[start..];
@@ -199,7 +207,14 @@ fn match_api_key(bytes: &[u8], start: usize) -> Option<usize> {
         rule(b"sk-svcacct-", 20, is_key_char),
         rule(b"sk-proj-", 20, is_key_char),
         rule(b"sk-ant-", 20, is_key_char),
-        rule(b"sk-", 16, is_key_char),
+        // 通用 `sk-` 禁止 `-` 作为左边界且要求主体含数字或大写字母，避免误伤普通 kebab-case 路径/标识。
+        KeyRule {
+            prefix: b"sk-",
+            min_len: 16,
+            valid: is_key_char,
+            forbid_hyphen_before: true,
+            require_digit_or_upper: true,
+        },
         rule(b"github_pat_", 25, is_key_char),
         rule(b"ghp_", 20, |b| b.is_ascii_alphanumeric()),
         rule(b"gho_", 20, |b| b.is_ascii_alphanumeric()),
@@ -222,11 +237,20 @@ fn match_api_key(bytes: &[u8], start: usize) -> Option<usize> {
     ];
     for rule in rules {
         if rest.starts_with(rule.prefix) {
-            let mut end = start + rule.prefix.len();
+            if rule.forbid_hyphen_before && start > 0 && bytes[start - 1] == b'-' {
+                continue;
+            }
+            let body_start = start + rule.prefix.len();
+            let mut end = body_start;
             while end < bytes.len() && (rule.valid)(bytes[end]) {
                 end += 1;
             }
-            if end - start >= rule.min_len {
+            if end - start >= rule.min_len
+                && (!rule.require_digit_or_upper
+                    || bytes[body_start..end]
+                        .iter()
+                        .any(|b| b.is_ascii_digit() || b.is_ascii_uppercase()))
+            {
                 return Some(end);
             }
         }
@@ -277,5 +301,29 @@ mod tests {
 
         let prose = "The bearer authentication check passed for session claude-sonnet-4-5.";
         assert_eq!(redactor(prose), prose);
+    }
+
+    #[test]
+    fn redacts_escaped_and_single_quoted_bearer_and_avoids_kebab_sk_false_positives() {
+        let escaped = r#"{\"Authorization\": \"Bearer tok_12345\"}"#;
+        assert_eq!(
+            redact_common_tokens(escaped),
+            r#"{\"Authorization\": \"Bearer ***\"}"#
+        );
+
+        let single = "headers={'Authorization': 'Bearer shorttok'}";
+        assert_eq!(
+            redact_common_tokens(single),
+            "headers={'Authorization': 'Bearer ***'}"
+        );
+
+        // 普通 kebab-case 路径与全小写标识符不得被 `sk-` 规则误脱敏。
+        let safe_paths = "/workspace/my-sk-project-config/index.ts sk-learn-pipeline sk-loading-spinner /tmp/my-sk-1234567890abcd";
+        assert_eq!(redact_common_tokens(safe_paths), safe_paths);
+
+        // 真实通用 `sk-` 与明确前缀密钥仍正常脱敏。
+        let real_keys =
+            "a=sk-AbCdEfGhIjKlMnOp b=sk-proj-abcdefghijklmnop c=sk-ant-abcdefghijklmnop";
+        assert_eq!(redact_common_tokens(real_keys), "a=*** b=*** c=***");
     }
 }

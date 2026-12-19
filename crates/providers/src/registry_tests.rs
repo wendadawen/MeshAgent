@@ -512,6 +512,35 @@ async fn stale_model_flight_does_not_overwrite_newer_cache_or_persist() {
         cache.get(&ProviderKind::Codex).and_then(|e| e.info.stale),
         None
     );
+
+    // 过期额度航班同样不得覆写最新额度缓存或触发写盘。
+    let mut qcache = HashMap::new();
+    let fresh_q = ProviderQuotaSnapshot {
+        logged_in: true,
+        plan_label: Some("fresh".into()),
+        ..Default::default()
+    };
+    let (_, q_persist) = crate::registry_probe::apply_quota_probe(
+        &mut qcache,
+        ProviderKind::Agy,
+        Ok(fresh_q),
+        false,
+    );
+    assert!(q_persist);
+    let stale_q = ProviderQuotaSnapshot {
+        logged_in: true,
+        plan_label: Some("stale".into()),
+        ..Default::default()
+    };
+    let (_, stale_persist) =
+        crate::registry_probe::apply_quota_probe(&mut qcache, ProviderKind::Agy, Ok(stale_q), true);
+    assert!(!stale_persist);
+    assert_eq!(
+        qcache
+            .get(&ProviderKind::Agy)
+            .and_then(|e| e.snapshot.plan_label.as_deref()),
+        Some("fresh")
+    );
 }
 
 #[tokio::test]

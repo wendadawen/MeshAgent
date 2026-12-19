@@ -58,6 +58,29 @@ impl ToolSamples {
     }
 }
 
+/// 写帧中途被外层取消（如短 `timeout` drop）时的 RAII 熔断守卫：立即释放受损 writer、置关闭并后台回收子进程。
+struct WriteGuard<'a> {
+    guard: tokio::sync::MutexGuard<'a, Option<BoxWriter>>,
+    channel: &'a NdjsonChannel,
+    armed: bool,
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            *self.guard = None;
+            self.channel.abort_sync();
+            let child = Arc::clone(&self.channel.child);
+            let turn = Arc::clone(&self.channel.turn);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    reap_child(&child, &turn).await;
+                });
+            }
+        }
+    }
+}
+
 /// 常驻双向 NDJSON 通道句柄。
 pub(crate) struct NdjsonChannel {
     writer: Mutex<Option<BoxWriter>>,
@@ -318,29 +341,41 @@ impl NdjsonChannel {
             *guard = None;
             return Err(ProviderError::Process("底层子进程通道已关闭".into()));
         }
-        let Some(writer) = guard.as_mut() else {
-            return Err(ProviderError::Process("底层子进程输入管道已关闭".into()));
+        // 外层短 timeout 取消写帧时同步销毁 writer 并熔断连接，避免半截残帧留在存活管道。
+        let mut write_guard = WriteGuard {
+            guard,
+            channel: self,
+            armed: true,
         };
-
-        let result = tokio::select! {
-            biased;
-            _ = wait_closed(&mut shutdown_rx) => Err((false, "底层子进程通道已关闭".to_string())),
-            res = tokio::time::timeout(self.write_timeout, async {
-                writer.write_all(line.as_bytes()).await?;
-                writer.flush().await
-            }) => match res {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(err)) => Err((true, format!("写入子进程失败: {err}"))),
-                // 写超时可能留下半截残帧，立即熔断并清理连接，防止污染后续 JSON 行或遗漏完成信号。
-                Err(_) => Err((true, "写入子进程输入管道超时".to_string())),
+        let result = {
+            let Some(writer) = write_guard.guard.as_mut() else {
+                write_guard.armed = false;
+                return Err(ProviderError::Process("底层子进程输入管道已关闭".into()));
+            };
+            tokio::select! {
+                biased;
+                _ = wait_closed(&mut shutdown_rx) => Err((false, "底层子进程通道已关闭".to_string())),
+                res = tokio::time::timeout(self.write_timeout, async {
+                    writer.write_all(line.as_bytes()).await?;
+                    writer.flush().await
+                }) => match res {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(err)) => Err((true, format!("写入子进程失败: {err}"))),
+                    // 写超时可能留下半截残帧，立即熔断并清理连接，防止污染后续 JSON 行或遗漏完成信号。
+                    Err(_) => Err((true, "写入子进程输入管道超时".to_string())),
+                }
             }
         };
         match result {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                write_guard.armed = false;
+                Ok(())
+            }
             Err((needs_shutdown, msg)) => {
+                write_guard.armed = false;
                 // 先释放受损 writer 与互斥锁，再走统一 shutdown 避免与自身争锁。
-                *guard = None;
-                drop(guard);
+                *write_guard.guard = None;
+                drop(write_guard);
                 if needs_shutdown {
                     self.shutdown().await;
                 }

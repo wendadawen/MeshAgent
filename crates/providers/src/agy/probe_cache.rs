@@ -78,7 +78,7 @@ impl CachedProbe {
 
 #[derive(Default)]
 struct CacheInner {
-    /// 单调递增代号：`clear()` 时递增，防止清理前已发出的旧探测回写缓存或冷却表。
+    /// 单调递增代号：`clear()` 与进入实际探测分支均递增，防止并发交错的旧探测覆写缓存或冷却表。
     epoch: u64,
     entries: HashMap<BinaryFingerprint, (Instant, CachedProbe)>,
     failures: HashMap<BinaryFingerprint, Instant>,
@@ -135,6 +135,7 @@ impl ProbeCache {
             if guard.failures.contains_key(fingerprint) {
                 return CachedProbe::default();
             }
+            guard.epoch = guard.epoch.wrapping_add(1);
             guard.epoch
         };
         let result = probe_fn().await;
@@ -414,6 +415,57 @@ mod tests {
         assert!(
             !cache.inner.lock().await.failures.contains_key(&fp),
             "clear() 之前的过期失败不得回写冷却表"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_probes_bump_epoch_so_older_failure_cannot_overwrite_newer_cache() {
+        let cache = Arc::new(ProbeCache::default());
+        let fp = BinaryFingerprint::new_for_test(PathBuf::from("/bin/agy-dual"), 4, 4);
+        let a_started = Arc::new(tokio::sync::Notify::new());
+        let a_release = Arc::new(tokio::sync::Notify::new());
+
+        // 航班 A 先进入探测并挂起；随后航班 B 进入探测并成功返回；最后 A 以失败返回不得覆盖 B 或写冷却表。
+        let task_a = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            let fp = fp.clone();
+            let a_started = Arc::clone(&a_started);
+            let a_release = Arc::clone(&a_release);
+            async move {
+                cache
+                    .get_or_probe(&fp, move || async move {
+                        a_started.notify_one();
+                        a_release.notified().await;
+                        CachedProbe::default()
+                    })
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), a_started.notified())
+            .await
+            .expect("A 启动");
+
+        let res_b = cache
+            .get_or_probe(&fp, || async { usable_probe("2.0.0") })
+            .await;
+        assert_eq!(res_b.version.as_deref(), Some("2.0.0"));
+
+        a_release.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_a)
+            .await
+            .expect("A 完成")
+            .expect("无 panic");
+        let inner = cache.inner.lock().await;
+        assert_eq!(
+            inner
+                .entries
+                .get(&fp)
+                .and_then(|(_, v)| v.version.as_deref()),
+            Some("2.0.0")
+        );
+        assert!(
+            !inner.failures.contains_key(&fp),
+            "并发旧探测失败不得污染新探测后的失败冷却表"
         );
     }
 }

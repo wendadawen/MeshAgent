@@ -104,9 +104,12 @@ impl CodexSession {
     pub(super) async fn begin_turn_for_test(&self, turn_id: &str) {
         if let Ok(turn_gen) = self.begin_turn_state(false).await
             && let Some(live) = self.state.conn.get().await
-            && let Some(conn_gen) = self.state.conn.generation_of(&live).await
         {
-            self.state.flags.bind_conn(turn_gen, conn_gen);
+            let _ = self
+                .state
+                .conn
+                .bind_turn(&live, &self.state.flags, turn_gen)
+                .await;
         }
         *self.state.active_turn_id.lock().await = Some(turn_id.to_owned());
     }
@@ -144,9 +147,9 @@ impl DriverSession for CodexSession {
             "expectedTurnId": turn_id,
             "input": build_turn_input(input),
         });
-        // 自行计时以区分「超时」与「服务端明确拒绝」：只有后者才确定消息未被接收，可安全降级排队。
-        let call = live.rpc.call_detailed("turn/steer", params, None);
-        let result = match tokio::time::timeout(Duration::from_secs(5), call).await {
+        // 仅对等待回执叠加 5s 超时，绝不腰斩写帧；同时区分「超时/断链」与「服务端明确拒绝」。
+        let waiter = live.rpc.start_call("turn/steer", params).await?;
+        let result = match tokio::time::timeout(Duration::from_secs(5), waiter.wait()).await {
             Err(_) => {
                 return Err(ProviderError::Process(
                     "turn/steer 等待回执超时，未自动重发".into(),
@@ -298,39 +301,70 @@ impl DriverSession for CodexSession {
 
 async fn run_compact(state: Arc<CodexState>, turn_gen: u64) {
     if !state.flags.running(turn_gen) {
+        finish_cancelled_compact(&state, turn_gen).await;
         return;
     }
-    let (code, err) = match state.ensure_ready().await {
-        Ok(live) => {
-            // 握手期间压缩可能已被打断，绝不能给复用该连接的新轮发送旧请求。
-            if !state.flags.running(turn_gen) {
-                return;
-            }
-            if let Some(conn_gen) = state.conn.generation_of(&live).await {
-                if !state.flags.bind_conn(turn_gen, conn_gen) {
-                    return;
-                }
-            } else {
-                return;
-            }
-            let Err(err) = live
-                .rpc
-                .call(
-                    "thread/compact/start",
-                    json!({ "threadId": live.thread_id }),
-                    Some(TURN_START_TIMEOUT),
-                )
-                .await
-            else {
-                return;
-            };
-            (ErrorCode::TurnFailed, err)
+    let live = match state.ensure_ready().await {
+        Ok(live) => live,
+        Err(err) => {
+            finish_compact_error(&state, turn_gen, ErrorCode::ProviderUnavailable, err).await;
+            return;
         }
-        Err(err) => (ErrorCode::ProviderUnavailable, err),
     };
+    run_compact_with_live(&state, turn_gen, live).await;
+}
+
+async fn run_compact_with_live(state: &Arc<CodexState>, turn_gen: u64, live: Arc<LiveCodex>) {
+    // 握手期间压缩可能已被打断，或连接在绑定前已断流，必须原子绑定并兜底收尾防悬空。
+    if !state.flags.running(turn_gen) {
+        finish_cancelled_compact(state, turn_gen).await;
+        return;
+    }
+    if state
+        .conn
+        .bind_turn(&live, &state.flags, turn_gen)
+        .await
+        .is_none()
+    {
+        finish_compact_error(
+            state,
+            turn_gen,
+            ErrorCode::AgentExited,
+            ProviderError::Process("Codex 连接在发送前已断开".into()),
+        )
+        .await;
+        return;
+    }
+    if let Err(err) = live
+        .rpc
+        .call(
+            "thread/compact/start",
+            json!({ "threadId": live.thread_id }),
+            Some(TURN_START_TIMEOUT),
+        )
+        .await
+    {
+        finish_compact_error(state, turn_gen, ErrorCode::TurnFailed, err).await;
+    }
+}
+
+async fn finish_cancelled_compact(state: &CodexState, turn_gen: u64) {
+    if state.flags.current() == Some(turn_gen) && state.flags.is_cancelled() {
+        state.finish_turn(turn_gen, false, true, None).await;
+    }
+}
+
+async fn finish_compact_error(
+    state: &CodexState,
+    turn_gen: u64,
+    code: ErrorCode,
+    err: ProviderError,
+) {
     if state.flags.running(turn_gen) {
         let error = redacted_error(code, &err.to_string(), &state.mcp_servers);
         state.finish_turn(turn_gen, false, false, Some(error)).await;
+    } else {
+        finish_cancelled_compact(state, turn_gen).await;
     }
 }
 
@@ -343,11 +377,17 @@ async fn start_turn(
     if !state.flags.running(turn_gen) {
         return Err(ProviderError::Process("已打断".into()));
     }
-    let Some(conn_gen) = state.conn.generation_of(&live).await else {
-        return Err(ProviderError::Process("Codex 连接在发送前已断开".into()));
-    };
-    if !state.flags.bind_conn(turn_gen, conn_gen) {
-        return Err(ProviderError::Process("已打断".into()));
+    if state
+        .conn
+        .bind_turn(&live, &state.flags, turn_gen)
+        .await
+        .is_none()
+    {
+        return Err(ProviderError::Process(if state.flags.running(turn_gen) {
+            "Codex 连接在发送前已断开".into()
+        } else {
+            "已打断".into()
+        }));
     }
     live.rpc.begin_turn().await;
     if !state.flags.running(turn_gen) {

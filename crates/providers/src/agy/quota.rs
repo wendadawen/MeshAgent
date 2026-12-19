@@ -21,7 +21,7 @@ pub(super) const QUOTA_THROTTLE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct QuotaCacheInner {
-    /// 单调递增代号：`clear()` 时递增，防止清理前已发出的旧额度探测回写 `last`。
+    /// 单调递增代号：`clear()` 与进入实际探测分支均递增，防止并发交错的旧额度覆写新缓存。
     epoch: u64,
     last: Option<(Instant, ProviderQuotaSnapshot)>,
 }
@@ -48,12 +48,13 @@ impl AgyQuotaCache {
     {
         let before = now_fn();
         let epoch = {
-            let guard = self.inner.lock().await;
+            let mut guard = self.inner.lock().await;
             if let Some((fetched_at, snap)) = guard.last.as_ref()
                 && before.saturating_duration_since(*fetched_at) < QUOTA_THROTTLE_TTL
             {
                 return snap.clone();
             }
+            guard.epoch = guard.epoch.wrapping_add(1);
             guard.epoch
         };
         let fresh = fetch().await;
@@ -453,6 +454,62 @@ mod tests {
         assert!(
             cache.inner.lock().await.last.is_none(),
             "clear() 之前的旧额度结果不得回写缓存"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_fetches_bump_epoch_so_older_result_cannot_overwrite_newer_quota() {
+        let cache = std::sync::Arc::new(AgyQuotaCache::default());
+        let a_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let a_release = std::sync::Arc::new(tokio::sync::Notify::new());
+
+        let task_a = tokio::spawn({
+            let cache = std::sync::Arc::clone(&cache);
+            let a_started = std::sync::Arc::clone(&a_started);
+            let a_release = std::sync::Arc::clone(&a_release);
+            async move {
+                cache
+                    .get_or_fetch_with_clock(Instant::now, move || async move {
+                        a_started.notify_one();
+                        a_release.notified().await;
+                        ProviderQuotaSnapshot {
+                            logged_in: true,
+                            plan_label: Some("stale-a".into()),
+                            ..Default::default()
+                        }
+                    })
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), a_started.notified())
+            .await
+            .expect("A 启动");
+
+        let b = cache
+            .get_or_fetch_with_clock(Instant::now, || async {
+                ProviderQuotaSnapshot {
+                    logged_in: true,
+                    plan_label: Some("fresh-b".into()),
+                    ..Default::default()
+                }
+            })
+            .await;
+        assert_eq!(b.plan_label.as_deref(), Some("fresh-b"));
+
+        a_release.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_a)
+            .await
+            .expect("A 完成")
+            .expect("无 panic");
+        assert_eq!(
+            cache
+                .inner
+                .lock()
+                .await
+                .last
+                .as_ref()
+                .and_then(|(_, s)| s.plan_label.as_deref()),
+            Some("fresh-b")
         );
     }
 }

@@ -146,12 +146,12 @@ pub(super) async fn handle_inbound_message(
         resolve_control_response(state, channel, msg).await;
         return true;
     }
-    if !state.channel.is_current(channel).await {
+    let Some(conn_gen) = state.channel.generation_of(channel).await else {
         if msg_type == Some("control_request") {
             reject_control_request(channel, msg).await;
         }
         return true;
-    }
+    };
     if msg_type == Some("control_request") {
         handle_control_request(state, channel, msg).await;
         return true;
@@ -159,14 +159,15 @@ pub(super) async fn handle_inbound_message(
     if msg.get("rate_limits").is_some() || msg.get("rate_limit_info").is_some() {
         state.quota_cache.record_msg(msg);
     }
-    let turn_gen = state.flags.current();
-    let cancelled = state.flags.is_cancelled() || state.flags.is_stopped();
+    let turn_state = state.flags.current_and_cancelled_for_conn(conn_gen);
+    let turn_gen = turn_state.map(|(g, _)| g);
+    let cancelled = turn_state.is_some_and(|(_, c)| c) || state.flags.is_stopped();
     let is_init = msg_type == Some("system") && str_field(msg, "subtype") == Some("init");
     if !is_init
         && (turn_gen.is_none()
             || (cancelled && msg_type != Some("result"))
             || Some(*state.sent_turn.lock().await) != turn_gen
-            || state.flags.current() != turn_gen)
+            || state.flags.current_for_conn(conn_gen) != turn_gen)
     {
         return true;
     }
@@ -189,12 +190,17 @@ pub(super) async fn handle_inbound_message(
     }
     if let (Some(turn_gen), Some((ok, err, usage))) = (turn_gen, finish) {
         let meta = state.parser.lock().await.take_result_meta();
-        let cancelled = state.flags.is_cancelled() || state.flags.is_stopped() || meta.interrupted;
+        let cancelled = state
+            .flags
+            .current_and_cancelled_for_conn(conn_gen)
+            .is_some_and(|(g, c)| g == turn_gen && c)
+            || state.flags.is_stopped()
+            || meta.interrupted;
         let error = err
             .filter(|_| !cancelled)
             .map(|detail| result_error_with_code(&detail, meta.error_code, &state.mcp_servers));
         state
-            .finish_turn(turn_gen, ok && !cancelled, cancelled, error, usage)
+            .finish_turn_for_conn(turn_gen, channel, ok && !cancelled, cancelled, error, usage)
             .await;
     }
     true

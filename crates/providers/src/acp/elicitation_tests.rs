@@ -103,6 +103,7 @@ async fn elicitation_and_interaction_roundtrip_via_respond_question() {
     // 1. session/elicitation 端到端回包
     let (session, state, mut rx, mut lines, mut sw, rpc) =
         setup_pair(PermissionMode::Auto, false).await;
+    let _ = state.flags.try_begin_turn().expect("begin");
     *state.active_prompt.lock().await = Some(ActivePrompt::new(
         Arc::clone(&rpc),
         "sid-1".into(),

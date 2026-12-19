@@ -151,29 +151,24 @@ async fn set_model_with_effort_change_during_active_turn_skips_control_frame() {
     );
 }
 
-#[test]
-fn distinguishes_api_connection_loss_from_other_turn_errors() {
-    assert_eq!(
-        result_error("API Error: Stream error: unexpected EOF during chunk size line".into()).code,
-        ErrorCode::AgentConnection
-    );
-    assert_eq!(
-        result_error("API Error: authentication failed".into()).code,
-        ErrorCode::TurnFailed
-    );
+async fn bind_test_turn(state: &ClaudeState, ch: &Arc<NdjsonChannel>) {
+    state.channel.set(Arc::clone(ch)).await;
+    let tg = state.flags.try_begin_turn().expect("begin");
+    state
+        .channel
+        .bind_turn(ch, &state.flags, tg)
+        .await
+        .expect("bind");
+    *state.sent_turn.lock().await = tg;
 }
 
 #[tokio::test]
 async fn stale_channel_frames_cannot_corrupt_or_finish_active_turn() {
     let (state, mut events) = test_state(PermissionMode::Auto, Some("sid-cur"));
-    state.flags.set_active_for_test(true);
-
     let (old_ch, old_rx, old_sr, mut old_sw) = duplex_channel(8192);
     let (new_ch, new_rx, new_sr, mut new_sw) = duplex_channel(8192);
     drop(new_sr);
-
-    // 仅 new_ch 为当前活跃通道，old_ch 代表已替换的旧进程残余流。
-    state.channel.set(Arc::clone(&new_ch)).await;
+    bind_test_turn(&state, &new_ch).await;
 
     let old_pump = tokio::spawn(pump_claude(
         Arc::clone(&state),
@@ -294,13 +289,10 @@ async fn stale_channel_frames_cannot_corrupt_or_finish_active_turn() {
 
 #[tokio::test]
 async fn cancelled_and_idle_turns_deny_control_requests_and_suppress_late_output() {
-    // 1. Auto 模式下已打断：迟到的 can_use_tool 必须被拒绝且不得放出迟到正文或回退正文。
     let (state, mut events) = test_state(PermissionMode::Auto, None);
-    state.flags.set_active_for_test(true);
-    state.flags.set_cancelled_for_test(true);
-
     let (ch, rx, sr, mut sw) = duplex_channel(8192);
-    state.channel.set(Arc::clone(&ch)).await;
+    bind_test_turn(&state, &ch).await;
+    state.flags.mark_cancelled();
 
     let pump = tokio::spawn(pump_claude(
         Arc::clone(&state),

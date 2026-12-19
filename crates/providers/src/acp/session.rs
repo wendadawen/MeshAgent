@@ -120,7 +120,7 @@ impl DriverSession for AcpSession {
             ));
         }
         let blocks = build_prompt_blocks(input);
-        let needs_shutdown = {
+        let (turn_gen, rpc, session_id, done_tx) = {
             let guard = self.state.active_steer.lock().await;
             let Some(handle) = guard.as_ref() else {
                 return Err(ProviderError::Unsupported("当前轮次不接收原生插话".into()));
@@ -132,8 +132,7 @@ impl DriverSession for AcpSession {
                 return Err(ProviderError::Unsupported("当前 ACP 连接已变更".into()));
             }
             let (done_tx, done_rx) = oneshot::channel();
-            // 先登记等待槽位再在 `active_steer` 锁内完成 `start_call`，与 `interrupt()` 的 `take()` 串行化，
-            // 确保 `session/cancel` 绝不会先于已放行的插话 `session/prompt` 落地。
+            // 锁内仅登记等待槽并克隆句柄，立即释放 `active_steer` 再做 stdin 写 I/O，避免阻塞 interrupt/stop。
             if handle.tx.send(done_rx).is_err() {
                 return Err(ProviderError::Unsupported("当前轮次已结束".into()));
             }
@@ -141,25 +140,37 @@ impl DriverSession for AcpSession {
                 let _ = done_tx.send(None);
                 return Err(ProviderError::Unsupported("当前轮次已打断或结束".into()));
             }
-            match handle
-                .rpc
-                .start_call(
-                    "session/prompt",
-                    json!({ "sessionId": handle.session_id, "prompt": blocks }),
-                )
-                .await
-            {
-                Ok(waiter) => done_tx
-                    .send(Some(waiter))
-                    .is_err()
-                    .then(|| Arc::clone(&handle.rpc)),
-                Err(err) => {
-                    let _ = done_tx.send(None);
-                    return Err(err);
-                }
+            (
+                handle.turn_gen,
+                Arc::clone(&handle.rpc),
+                handle.session_id.clone(),
+                done_tx,
+            )
+        };
+        let waiter = match rpc
+            .start_call(
+                "session/prompt",
+                json!({ "sessionId": session_id, "prompt": blocks }),
+            )
+            .await
+        {
+            Ok(waiter) => waiter,
+            Err(err) => {
+                let _ = done_tx.send(None);
+                return Err(err);
             }
         };
-        if let Some(rpc) = needs_shutdown {
+        // 若写帧期间并发发生 interrupt/stop，先发出的取消可能早于本条 prompt，必须立即补发取消或关停。
+        if !self.state.flags.running(turn_gen) {
+            if self.state.flags.is_stopped() {
+                rpc.shutdown().await;
+            } else if !rpc.is_closed() {
+                let _ = rpc
+                    .notify("session/cancel", json!({ "sessionId": session_id }))
+                    .await;
+            }
+        }
+        if done_tx.send(Some(waiter)).is_err() {
             rpc.shutdown().await;
             return Err(ProviderError::Process(
                 "ACP 原生插话发送后主轮已退出，已关闭连接防止串轮".into(),
@@ -286,13 +297,14 @@ impl DriverSession for AcpSession {
 
     async fn stop(&self) -> Result<(), ProviderError> {
         self.state.flags.mark_stopped();
+        // 先关闭底层连接立即唤醒 `shutdown_tx` 中止在途阻塞写帧，再清理待决状态。
+        self.state.conn.shutdown().await;
         self.state.active_steer.lock().await.take();
         self.state.active_prompt.lock().await.take();
         let _ =
             tokio::time::timeout(STOP_DRAIN_TIMEOUT, self.state.cancel_pending_approvals()).await;
         let _ =
             tokio::time::timeout(STOP_DRAIN_TIMEOUT, cancel_pending_questions(&self.state)).await;
-        self.state.conn.shutdown().await;
         Ok(())
     }
 }
