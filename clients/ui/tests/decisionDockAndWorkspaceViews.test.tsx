@@ -2,7 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { makeSession as baseMakeSession, PROVIDERS } from "../src/bridge/mockData";
+import { PROVIDERS } from "../src/bridge/mockData";
 import { Dialog } from "../src/components/overlays";
 import type { EventEnvelope, Session, WorktreeInfo } from "../src/protocol";
 import * as actions from "../src/state/actions";
@@ -34,11 +34,12 @@ import { WebOverlayDialogs } from "../src/views/workspace/WebOverlayDialogs";
 import { Workspace } from "../src/views/workspace/Workspace";
 import { WorktreeDialog } from "../src/views/workspace/WorktreeDialog";
 import { DEFAULT_TEST_CAPS, testConnectedState } from "./fixtures/bridge";
+import { testSession } from "./fixtures/domain";
 
 const noop = () => undefined;
 
-const makeSession = (overrides: Partial<Session> & { id: string }): Session =>
-  baseMakeSession({ title: "测试会话", provider: "codex", model: "m1", ...overrides });
+const makeSession = (overrides: Partial<Session> & { id: string }) =>
+  testSession({ model: "m1", ...overrides });
 
 function mkTimeline(sid: string, events: EventEnvelope["event"][]) {
   return foldEvents(

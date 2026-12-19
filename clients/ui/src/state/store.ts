@@ -50,7 +50,7 @@ import type {
 } from "./types";
 
 /** 归属单台 Hub 的全部会话与控制面状态切片（切 Hub 时由 createEmptyHubState 原子清零）。 */
-export interface HubScopedState {
+interface HubScopedState {
   /** Hub 空闲休眠分钟数（0 表示不休眠），连上并拉取设置前为 null。 */
   idleMinutes: number | null;
   /** Hub 上全局允许主 Agent 调度的模型 ID 表（默认空表示全部拒绝）。 */
@@ -246,7 +246,7 @@ export function dismissToast(id: number) {
   useMesh.setState((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
 }
 
-export function sortSessions(list: Session[]): Session[] {
+function sortSessions(list: Session[]): Session[] {
   return [...list].sort((a, b) => b.updated_at - a.updated_at);
 }
 

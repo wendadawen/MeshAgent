@@ -10,7 +10,6 @@ import type {
   CollabTurn,
   Command,
   Event as MeshEvent,
-  EventEnvelope,
   Reply,
   Session,
 } from "../src/protocol";
@@ -20,21 +19,10 @@ import * as connection from "../src/state/connection";
 import * as rpc from "../src/state/rpc";
 import { ingest, useMesh } from "../src/state/store";
 import { ChatView } from "../src/views/chat/ChatView";
+import { deferred, testEnvelope } from "./fixtures/domain";
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
-}
-
-const env = (seq: number, session_id: string, event: MeshEvent): EventEnvelope => ({
-  seq,
-  ts: 1000 + seq,
-  session_id,
-  event,
-});
+const env = (seq: number, session_id: string, event: MeshEvent) =>
+  testEnvelope(seq, session_id, event, 1000 + seq);
 
 const turnDone = (turn_id: string): MeshEvent => ({
   type: "turn_finished",
@@ -544,7 +532,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
               child_id: "legacy-archived-1",
               title: "历史已归档协作",
               provider: "codex",
-              model: "gpt-6.3-astra",
+              model: "gpt-5",
               status: "idle",
               archived: true,
               turns: [],

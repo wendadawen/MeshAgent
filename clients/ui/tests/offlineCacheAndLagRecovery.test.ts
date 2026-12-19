@@ -14,7 +14,6 @@ import {
 import {
   cancelAllCacheWrites,
   clearHubOfflineCache,
-  createMemoryOfflineCacheBackend,
   readShellCache,
   setOfflineCacheBackend,
   writeShellCacheNow,
@@ -25,6 +24,7 @@ import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
 import {
   HUB_A,
   HUB_B,
+  createMemoryOfflineCacheBackend,
   deferred,
   detailOf,
   env,

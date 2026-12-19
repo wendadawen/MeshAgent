@@ -87,9 +87,9 @@ function firstNonEmptyLine(text: string): string {
   return "";
 }
 
-type FadeState = "none" | "top" | "bottom" | "both";
+export type FadeState = "none" | "top" | "bottom" | "both";
 
-function computeFade(el: HTMLElement): FadeState {
+export function computeFade(el: HTMLElement): FadeState {
   const overflow = el.scrollHeight > el.clientHeight + 2;
   if (!overflow) return "none";
   const atTop = el.scrollTop <= 2;

@@ -25,31 +25,17 @@ import { SessionRow } from "../src/views/sidebar/SessionRow";
 import { SHIFT_GUARD_MS, createSidebarShiftGuard } from "../src/views/sidebar/shiftGuard";
 import { SidebarFab } from "../src/views/sidebar/SidebarFab";
 import { testConnectedState } from "./fixtures/bridge";
+import { testSession } from "./fixtures/domain";
 
-function makeSession(overrides: Partial<Session> & { id: string; title: string }): Session {
-  return {
-    provider: "codex",
+const makeSession = (overrides: Partial<Session> & { id: string; title: string }) =>
+  testSession({
     model: "gpt-5.4",
-    effort: null,
-    fast: false,
-    thinking: false,
-    context_tier: null,
     cwd: "/tmp/proj-a",
     permission: "auto",
-    status: "idle",
-    external_id: null,
-    parent_id: null,
-    archived: false,
-    unread: false,
-    pinned_at: null,
-    context_used: 0,
-    context_limit: 0,
-    process_alive: false,
     created_at: 1_000,
     updated_at: 2_000,
     ...overrides,
-  };
-}
+  });
 
 function mockMatchMedia(hoverFine: boolean) {
   vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({

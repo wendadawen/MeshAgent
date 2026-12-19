@@ -8,6 +8,7 @@ import type { BgTaskInfo, Session } from "../src/state/types";
 import * as workspace from "../src/state/workspace";
 import { emitWorkspaceEvent } from "../src/state/workspaceEvents";
 import { TasksTab } from "../src/views/workspace/TasksTab";
+import { deferred, flushMicrotasks as flushRawMicrotasks, testTask } from "./fixtures/domain";
 
 const CONNECTED_STATE = {
   state: "connected" as const,
@@ -25,35 +26,13 @@ const CONNECTED_STATE = {
   link: null,
 };
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
-}
-
-function makeTask(partial: Partial<BgTaskInfo> & { id: string; name: string }): BgTaskInfo {
-  return {
-    kind: "command",
-    command: `run ${partial.name}`,
-    status: "running",
-    pid: 2048,
-    exit_code: null,
-    started_at: 1_700_000_000_000,
-    finished_at: null,
-    fire_at: null,
-    ...partial,
-  };
-}
+const makeTask = (partial: Partial<BgTaskInfo> & { id: string; name: string }) =>
+  testTask({ pid: 2048, ...partial });
 
 const makeLog = (task_id: string, log: string) => ({ task_id, log, truncated: false });
 
 async function flushMicrotasks() {
-  await act(async () => {
-    await Promise.resolve();
-    await Promise.resolve();
-  });
+  await act(() => flushRawMicrotasks(2));
 }
 
 describe("TasksTab 运行中任务日志轮询与清理", () => {
@@ -65,7 +44,7 @@ describe("TasksTab 运行中任务日志轮询与清理", () => {
       id: "sess-poll",
       title: "日志轮询会话",
       provider: "codex",
-      model: "gpt-5.6-sol",
+      model: "gpt-5",
     });
     useMesh.setState({
       hubId: "hub-poll",

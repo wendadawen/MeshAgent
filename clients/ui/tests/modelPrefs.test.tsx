@@ -161,7 +161,7 @@ describe("跨端模型偏好与本机隔离", () => {
     const hubB = await makeHub("hub-b", "远程工作站", {
       last_provider: "agy",
       by_provider: {
-        agy: { model: "gemini-4-neon", effort: "xhigh", fast: false, thinking: false },
+        agy: { model: "gemini-2.5-pro", effort: "xhigh", fast: false, thinking: false },
       },
     });
     let releaseSlowA: (() => void) | null = null;
@@ -194,13 +194,13 @@ describe("跨端模型偏好与本机隔离", () => {
       await switchSessionAgent({
         sessionId: sid,
         provider: "codex",
-        model: "gpt-5.6-mini",
+        model: "gpt-5-mini",
         effort: "medium",
         fast: false,
         thinking: false,
         contextTier: null,
       });
-      await setModel(sid, "gpt-5.6-sol", "xhigh", false, false, null);
+      await setModel(sid, "gpt-5", "xhigh", false, false, null);
       expect(usePrefs.getState().lastByHub["hub-a"]).toEqual({
         permission: "ask",
         dir: "/Users/me/code/MeshAgent",
@@ -227,8 +227,8 @@ describe("跨端模型偏好与本机隔离", () => {
           onExpand={() => {}}
         />,
       );
-      expect(screen.getByRole("button", { name: /GPT-5\.6 Sol/ })).toBeTruthy();
-      fireEvent.click(screen.getByRole("button", { name: /GPT-5\.6 Sol/ }));
+      expect(screen.getByRole("button", { name: /GPT-5/ })).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: /GPT-5/ }));
       fireEvent.click(screen.getByRole("tab", { name: "Claude Code" }));
       expect(screen.getByRole("radio", { name: "1M" }).getAttribute("aria-checked")).toBe("true");
       expect(screen.getByRole("radio", { name: "max" }).getAttribute("aria-checked")).toBe("true");
@@ -261,12 +261,12 @@ describe("跨端模型偏好与本机隔离", () => {
       last_provider: "agy",
       by_provider: {
         agy: {
-          model: "gemini-4-neon",
+          model: "gemini-2.5-pro",
           effort: "high",
           fast: false,
           thinking: false,
         },
-        codex: { model: "gpt-5.6-mini", effort: "high", fast: false, thinking: false },
+        codex: { model: "gpt-5-mini", effort: "high", fast: false, thinking: false },
       },
     });
     const { bridge, commands, emitSettings } = makeMultiHubBridge([hubA]);
@@ -277,7 +277,7 @@ describe("跨端模型偏好与本机隔离", () => {
       const view = render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
 
       const before = commands.length;
-      fireEvent.click(screen.getByRole("button", { name: /Gemini 4 Neon/ }));
+      fireEvent.click(screen.getByRole("button", { name: /Gemini 2.5 Pro/ }));
       fireEvent.click(screen.getByRole("tab", { name: "Codex" }));
       expect(commands.slice(before)).toEqual([]);
       expect(useMesh.getState().modelPrefs.last_provider).toBe("agy");
@@ -301,9 +301,9 @@ describe("跨端模型偏好与本机隔离", () => {
       act(() => emitSettings("hub-a"));
       await waitFor(() => expect(useMesh.getState().modelPrefs.last_provider).toBe("claude"));
 
-      expect(
-        screen.getAllByRole("button", { name: /GPT-5\.6 Mini/ }).length,
-      ).toBeGreaterThanOrEqual(1);
+      expect(screen.getAllByRole("button", { name: /GPT-5 Mini/ }).length).toBeGreaterThanOrEqual(
+        1,
+      );
       const draftKey = useMesh.getState().newChat?.key;
       view.unmount();
       const active = useMesh.getState().sessions[0]!;
@@ -311,9 +311,9 @@ describe("跨端模型偏好与本机隔离", () => {
       openNewChat();
       expect(useMesh.getState().newChat?.key).toBe(draftKey);
       render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
-      expect(
-        screen.getAllByRole("button", { name: /GPT-5\.6 Mini/ }).length,
-      ).toBeGreaterThanOrEqual(1);
+      expect(screen.getAllByRole("button", { name: /GPT-5 Mini/ }).length).toBeGreaterThanOrEqual(
+        1,
+      );
       expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("保留我的草稿");
     } finally {
       stop();
@@ -325,7 +325,7 @@ describe("跨端模型偏好与本机隔离", () => {
       id: "s-keep",
       title: "已有会话",
       provider: "agy",
-      model: "gemini-4-neon",
+      model: "gemini-2.5-pro",
       effort: "low",
       agent_models: {
         claude: {
@@ -345,7 +345,7 @@ describe("跨端模型偏好与本机隔离", () => {
       modelPrefs: {
         last_provider: "claude",
         by_provider: {
-          agy: { model: "gemini-4-neon", fast: false, thinking: false },
+          agy: { model: "gemini-2.5-pro", fast: false, thinking: false },
           claude: {
             model: "sonnet",
             effort: "low",
@@ -353,7 +353,7 @@ describe("跨端模型偏好与本机隔离", () => {
             thinking: false,
             context_tier: "200k",
           },
-          codex: { model: "gpt-5.6-mini", effort: "high", fast: false, thinking: false },
+          codex: { model: "gpt-5-mini", effort: "high", fast: false, thinking: false },
         },
       },
     });
@@ -381,13 +381,13 @@ describe("跨端模型偏好与本机隔离", () => {
             context_tier: "999m",
           },
         },
-        hidden_models: { agy: ["claude-opus-5"] },
+        hidden_models: { agy: ["claude-sonnet-4"] },
       },
       null,
     );
     expect(offline?.choice).toEqual({
       provider: "agy",
-      model: "gemini-4-neon",
+      model: "gemini-2.5-pro",
       effort: "high",
       fast: false,
       thinking: false,
@@ -400,7 +400,7 @@ describe("跨端模型偏好与本机隔离", () => {
         last_provider: "codex",
         by_provider: {
           codex: {
-            model: "gpt-5.6-mini",
+            model: "gpt-5-mini",
             effort: "invalid",
             fast: true,
             thinking: true,
@@ -412,7 +412,7 @@ describe("跨端模型偏好与本机隔离", () => {
     );
     expect(badParams?.choice).toEqual({
       provider: "codex",
-      model: "gpt-5.6-mini",
+      model: "gpt-5-mini",
       effort: "medium",
       fast: false,
       thinking: false,

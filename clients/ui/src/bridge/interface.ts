@@ -19,8 +19,8 @@ export const BRIDGE_EVENT_CHANNEL = "mesh://bridge-event";
 export type WorkspaceEditor = "vscode" | "cursor";
 
 /** 当前生效的网络链路类型。 */
-export type ConnectionVia = "lan" | "relay";
-export type NetworkMode = "auto" | "lan_only" | "relay_only";
+type ConnectionVia = "lan" | "relay";
+type NetworkMode = "auto" | "lan_only" | "relay_only";
 
 /** 本 Link 保存的 Hub（凭证只留在原生层，界面拿不到）。 */
 export interface HubEntry {

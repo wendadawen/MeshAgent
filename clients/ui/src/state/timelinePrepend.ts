@@ -11,7 +11,7 @@ export function openTurn(t: Timeline): TurnEntry | null {
 }
 
 /** 回合结束时：仍未处理的审批与同步提问视为已取消；正常结束时保留异步提问卡片待用户点击。 */
-export function settlePending(parts: Part[], keepDeferred = false): Part[] {
+function settlePending(parts: Part[], keepDeferred = false): Part[] {
   return parts.map((p) => {
     if (p.kind === "approval" && p.decision === null) return { ...p, cancelled: true };
     if (p.kind === "question" && p.answer === null && !(keepDeferred && p.deferred))
@@ -30,7 +30,7 @@ export function closeOpen(t: Timeline): Timeline {
   return { ...t, entries, open: null };
 }
 
-export function compactText(before: number, after: number | undefined) {
+function compactText(before: number, after: number | undefined) {
   return after === undefined || !before || after >= before
     ? "上下文已压缩"
     : `上下文已压缩 · ${tokens(before)} → ${tokens(after)}`;

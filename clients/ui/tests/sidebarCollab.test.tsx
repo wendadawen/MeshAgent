@@ -11,46 +11,20 @@ import * as workspaceMod from "../src/state/workspace";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
 import { testConnectedState } from "./fixtures/bridge";
+import { testSession, testTask } from "./fixtures/domain";
 
-function makeSession(overrides: Partial<Session> & { id: string; title: string }): Session {
-  return {
-    provider: "codex",
+const makeSession = (overrides: Partial<Session> & { id: string; title: string }) =>
+  testSession({
     model: "gpt-5.4",
-    effort: null,
-    fast: false,
-    thinking: false,
-    context_tier: null,
     cwd: "/tmp/mesh",
     permission: "auto",
-    status: "idle",
-    external_id: null,
-    parent_id: null,
-    archived: false,
-    unread: false,
-    pinned_at: null,
-    context_used: 0,
-    context_limit: 0,
-    process_alive: false,
     created_at: 1_000,
     updated_at: Date.now() - 60_000,
     ...overrides,
-  };
-}
+  });
 
-function makeBgTask(overrides: Partial<BgTaskInfo> & { id: string }): BgTaskInfo {
-  return {
-    name: "task",
-    kind: "command",
-    command: "npm test",
-    status: "running",
-    pid: 123,
-    exit_code: null,
-    started_at: 1_000,
-    finished_at: null,
-    fire_at: null,
-    ...overrides,
-  };
-}
+const makeBgTask = (overrides: Partial<BgTaskInfo> & { id: string }) =>
+  testTask({ command: "npm test", pid: 123, started_at: 1_000, ...overrides });
 
 describe("侧栏主会话视图与父归档整体确认", () => {
   beforeEach(() => {

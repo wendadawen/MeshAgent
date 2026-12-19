@@ -14,16 +14,10 @@ import { useMesh } from "../src/state/store";
 import { draftOf, setDraft } from "../src/state/ui";
 import { Composer } from "../src/views/composer/Composer";
 import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
-
-function deferred<T>() {
-  let resolve!: (v: T) => void;
-  let reject!: (e: unknown) => void;
-  const promise = new Promise<T>((res, rej) => ((resolve = res), (reject = rej)));
-  return { promise, resolve, reject };
-}
+import { deferred } from "./fixtures/domain";
 
 const BASE_TS = 1_700_000_000_000;
-const SESSION_BASE = { provider: "agy", model: "gemini-4-neon" } as const;
+const SESSION_BASE = { provider: "agy", model: "gemini-2.5-pro" } as const;
 const testSession = (id: string, title: string, at: number, extra?: Partial<Session>) =>
   makeSession({ id, title, ...SESSION_BASE, created_at: at - 1_000, updated_at: at, ...extra });
 

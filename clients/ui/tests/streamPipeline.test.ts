@@ -1,7 +1,7 @@
 // 原生微批、会话索引和协作重试的顺序及生命周期回归。
 import { afterEach, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
-import type { Event, EventEnvelope, Reply } from "../src/protocol";
+import type { Event, Reply } from "../src/protocol";
 import { clearCollabRefreshes } from "../src/state/collabRefresh";
 import {
   loadCollabTurnEvents,
@@ -18,6 +18,7 @@ import { ingest, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
 import { onWorkspaceEvent } from "../src/state/workspaceEvents";
 import { createTestBridge, testConnectedState } from "./fixtures/bridge";
+import { testEnvelope } from "./fixtures/domain";
 
 const initial = useMesh.getState();
 const original = getBridge();
@@ -29,12 +30,7 @@ const sibling = makeSession({
   model: "m",
   updated_at: 15,
 });
-const env = (seq: number, event: Event, sid = "p"): EventEnvelope => ({
-  seq,
-  ts: 10 * seq,
-  session_id: sid,
-  event,
-});
+const env = (seq: number, event: Event, sid = "p") => testEnvelope(seq, sid, event, 10 * seq);
 const text = (seq: number, body: string) => env(seq, { type: "text_delta", text: body });
 const stop: Array<() => void> = [];
 afterEach(() => {

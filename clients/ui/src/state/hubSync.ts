@@ -21,7 +21,7 @@ const appliedSync = {
   mcps: 0,
 };
 
-export type SyncScope = keyof typeof appliedSync;
+type SyncScope = keyof typeof appliedSync;
 export const nextSyncSeq = () => (syncSeq += 1);
 
 export function claimSyncSeq(scope: SyncScope, seq: number): boolean {
@@ -74,7 +74,7 @@ export function applyHubSettingsReply(
   }));
 }
 
-export function mergeQuotas(
+function mergeQuotas(
   current: ProviderQuota[],
   incoming: ProviderQuota[],
   provider?: ProviderKind,
@@ -167,7 +167,7 @@ function markScopeSynced(scope: ReadScope, epoch: number) {
 }
 
 /** 判断指定代际下是否已完成至少一次线上会话列表同步（用于防止旧离线缓存覆写线上真源）。 */
-export function isSessionsScopeSynced(epoch: number): boolean {
+function isSessionsScopeSynced(epoch: number): boolean {
   return syncedEpoch === epoch && syncedScopes.has("sessions");
 }
 

@@ -3,7 +3,7 @@
 import { ProgressBar } from "./controls";
 import styles from "./QuotaBuckets.module.css";
 
-export interface QuotaBucketItem {
+interface QuotaBucketItem {
   key: string;
   label: string;
   remainingPercent: number | null;

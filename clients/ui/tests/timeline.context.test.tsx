@@ -16,10 +16,10 @@ import { calcFinishedTokRate, calcLiveTokRate, calcTurnLlmMs } from "../src/stat
 import { calcTurnTiming } from "../src/state/timing";
 import type { TurnEntry } from "../src/state/types";
 import { TopBar } from "../src/views/chat/TopBar";
+import { testEnvelope, testSession } from "./fixtures/domain";
 
-function env(seq: number, event: Event, ts = 1_700_000_000_000 + seq * 60_000): EventEnvelope {
-  return { seq, ts, session_id: "s1", event };
-}
+const env = (seq: number, event: Event, ts = 1_700_000_000_000 + seq * 60_000) =>
+  testEnvelope(seq, "s1", event, ts);
 
 afterEach(cleanup);
 
@@ -161,7 +161,7 @@ describe("timeline contextHistory & cross-page stitching", () => {
         error: null,
         duration_ms: 800,
         wait_ms: 0,
-        model: "gemini-4-neon",
+        model: "gemini-2.5-pro",
         provider: "agy",
         usage: {
           input_tokens: 40_000,
@@ -205,7 +205,7 @@ describe("timeline contextHistory & cross-page stitching", () => {
         error: null,
         duration_ms: 500,
         wait_ms: 0,
-        model: "gemini-4-neon",
+        model: "gemini-2.5-pro",
         provider: "agy",
         usage: {
           input_tokens: 100_000,
@@ -233,7 +233,7 @@ describe("timeline contextHistory & cross-page stitching", () => {
           error: null,
           duration_ms: 500,
           wait_ms: 0,
-          model: "gemini-4-neon",
+          model: "gemini-2.5-pro",
           provider: "agy",
           usage: {
             input_tokens: 50_000,
@@ -298,7 +298,7 @@ describe("timeline contextHistory & cross-page stitching", () => {
       durationMs: 110_000,
       waitMs: 30_000,
       provider: "agy",
-      model: "gemini-4-neon",
+      model: "gemini-2.5-pro",
       usage: {
         input_tokens: 50_000,
         output_tokens: 7_000,
@@ -423,30 +423,19 @@ describe("timeline contextHistory & cross-page stitching", () => {
   });
 
   it("TopBar 合并额度与上下文为单一入口胶囊，展开统一呈现「上下文与会话」与「官方额度」", () => {
-    const mkSession = (over: Partial<Session>): Session => ({
-      id: "s-top",
-      title: "开发中",
-      provider: "agy",
-      model: "gemini-4-neon",
-      cwd: "/Users/me/proj",
-      status: "idle",
-      permission: "ask",
-      effort: null,
-      fast: false,
-      thinking: false,
-      context_tier: null,
-      context_used: 126_500,
-      context_limit: 1_000_000,
-      parent_id: null,
-      external_id: null,
-      unread: false,
-      pinned_at: null,
-      created_at: Date.now() - 60_000,
-      updated_at: Date.now(),
-      archived: false,
-      process_alive: false,
-      ...over,
-    });
+    const mkSession = (over: Partial<Session>) =>
+      testSession({
+        id: "s-top",
+        title: "开发中",
+        provider: "agy",
+        model: "gemini-2.5-pro",
+        cwd: "/Users/me/proj",
+        context_used: 126_500,
+        context_limit: 1_000_000,
+        created_at: Date.now() - 60_000,
+        updated_at: Date.now(),
+        ...over,
+      });
     const future = Date.now() + 2 * 3_600_000;
     const mkBucket = (label: string, remaining_percent: number, scope?: string) => ({
       label,
@@ -455,7 +444,7 @@ describe("timeline contextHistory & cross-page stitching", () => {
       resets_at: future,
     });
     const geminiSession = mkSession({});
-    const claudeOnAgy = mkSession({ id: "s-claude", model: "claude-opus-5-5" });
+    const claudeOnAgy = mkSession({ id: "s-claude", model: "claude-sonnet-4" });
     useMesh.setState({
       sessions: [geminiSession, claudeOnAgy],
       activeId: geminiSession.id,

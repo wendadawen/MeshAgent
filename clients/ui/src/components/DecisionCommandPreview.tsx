@@ -68,7 +68,7 @@ function safeSliceEnd(text: string, len: number): string {
   return text.slice(start);
 }
 
-export interface CommandSplit {
+interface CommandSplit {
   truncated: boolean;
   head: string;
   tail: string;

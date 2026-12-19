@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 
-export type SymbolIconsMod = typeof import("@react-symbols/icons/utils");
+type SymbolIconsMod = typeof import("@react-symbols/icons/utils");
 
 let cachedSymbolIcons: SymbolIconsMod | null = null;
 let loadingSymbolIcons: Promise<SymbolIconsMod> | null = null;

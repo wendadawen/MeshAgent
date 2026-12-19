@@ -497,14 +497,6 @@ class AndroidHostBridge(
         return text.substring(0, offset)
     }
 
-    private fun isWindowsReservedDevice(stem: String): Boolean {
-        val upper = stem.trimEnd(' ').uppercase(Locale.ROOT)
-        if (upper in setOf("CON", "PRN", "AUX", "NUL")) return true
-        return upper.length == 4
-            && (upper.startsWith("COM") || upper.startsWith("LPT"))
-            && upper[3] in '1'..'9'
-    }
-
     private fun sanitizeFileName(raw: String?): String {
         val base = raw
             ?.replace('\\', '/')
@@ -518,8 +510,7 @@ class AndroidHostBridge(
             }
         }.trim { it == '.' || it.isWhitespace() }
         if (cleaned.isEmpty()) return "download"
-        val firstPart = cleaned.substringBefore('.')
-        val safe = if (isWindowsReservedDevice(firstPart)) "_$cleaned" else cleaned
+        val safe = cleaned
         if (safe.toByteArray(Charsets.UTF_8).size <= MAX_NAME_BYTES) return safe
         val dot = safe.lastIndexOf('.')
         if (dot in 1 until safe.length - 1) {

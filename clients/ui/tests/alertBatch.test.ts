@@ -3,19 +3,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HubConnectionState, HubEntry } from "../src/bridge/interface";
 import { makeSession, seedEvents } from "../src/bridge/mockData";
-import type {
-  ApprovalRequest,
-  Event as MeshEvent,
-  EventEnvelope,
-  Reply,
-  Session,
-} from "../src/protocol";
+import type { ApprovalRequest, Event as MeshEvent, Reply, Session } from "../src/protocol";
 import { createAlertBatcher } from "../src/state/alertBatch";
 import { connectHub, startConnection } from "../src/state/connection";
 import { ingest, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import type { Alert } from "../src/state/types";
 import { createTestBridge, defaultHubReply, testConnectedState } from "./fixtures/bridge";
+import { deferred, testEnvelope } from "./fixtures/domain";
 
 const SAMPLE_APPROVAL: ApprovalRequest = (() => {
   const found = seedEvents().find(
@@ -29,16 +24,11 @@ const SAMPLE_APPROVAL: ApprovalRequest = (() => {
 })();
 
 const BASE_TS = 1_700_000_000_000;
-const SESSION_BASE = { provider: "agy", model: "gemini-4-neon" } as const;
+const SESSION_BASE = { provider: "agy", model: "gemini-2.5-pro" } as const;
 const testSession = (id: string, title: string, at: number, extra?: Partial<Session>) =>
   makeSession({ id, title, ...SESSION_BASE, created_at: at - 1_000, updated_at: at, ...extra });
 
-const env = (seq: number, session_id: string, event: MeshEvent): EventEnvelope => ({
-  seq,
-  ts: 10_000 + seq,
-  session_id,
-  event,
-});
+const env = testEnvelope;
 
 const approvalReq = (id: string, session_id: string): MeshEvent => ({
   type: "approval_requested",
@@ -101,14 +91,6 @@ const mkAlert = (hubId: string, sessionId: string, kind: Alert["kind"], id: stri
 
 const connected = (hubId: string, name: string, latestSeq: number): HubConnectionState =>
   testConnectedState(hubId, name, { latestSeq });
-
-function createDeferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
-}
 
 function createBridgeHarness(hubs: HubEntry[], sessionsByHub: Record<string, Session[]>) {
   const states = new Map<string, HubConnectionState>(
@@ -487,7 +469,7 @@ describe("connection.ts 批处理集成与主机切换防串台", () => {
       "hub-a": [testSession("sa", "A 会话", BASE_TS + 1_000)],
       "hub-b": [testSession("sb", "B 会话", BASE_TS + 2_000)],
     });
-    const staleHubAState = createDeferred<HubConnectionState>();
+    const staleHubAState = deferred<HubConnectionState>();
     h.getHubStateOverride.set("hub-a", () => staleHubAState.promise);
     h.states.set("hub-b", connected("hub-b", "主机 B", 42));
 

@@ -2,7 +2,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 
-export interface UseVirtualWindowOptions {
+interface UseVirtualWindowOptions {
   count: number;
   rowHeight: number;
   threshold: number;

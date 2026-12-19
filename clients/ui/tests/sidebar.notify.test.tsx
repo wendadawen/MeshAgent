@@ -16,31 +16,18 @@ import { SessionList } from "../src/views/sidebar/SessionList";
 import { toneOf } from "../src/views/sidebar/SessionRow";
 import * as workspaceMod from "../src/state/workspace";
 import { createTestBridge, testConnectedState } from "./fixtures/bridge";
+import { testSession } from "./fixtures/domain";
 
-function makeSession(overrides: Partial<Session> & { id: string; title: string }): Session {
-  return {
+const makeSession = (overrides: Partial<Session> & { id: string; title: string }) =>
+  testSession({
     provider: "agy",
-    model: "gemini-4-neon",
-    effort: null,
-    fast: false,
-    thinking: false,
-    context_tier: null,
+    model: "gemini-2.5-pro",
     cwd: "/tmp/mesh",
     permission: "auto",
-    status: "idle",
-    external_id: null,
-    parent_id: null,
-    archived: false,
-    unread: false,
-    pinned_at: null,
-    context_used: 0,
-    context_limit: 0,
-    process_alive: false,
     created_at: 1_000,
     updated_at: Date.now() - 3_600_000,
     ...overrides,
-  };
-}
+  });
 
 describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
   beforeEach(() => {
@@ -316,13 +303,13 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
       id: "s-top",
       title: "开发中",
       provider: "agy",
-      model: "gemini-4-neon",
+      model: "gemini-2.5-pro",
     });
     const claudeSession = makeSession({
       id: "s-claude",
       title: "Claude 调试",
       provider: "agy",
-      model: "claude-opus-5-5",
+      model: "claude-sonnet-4",
     });
     const future = Date.now() + 2 * 3_600_000;
     const mkBucket = (label: string, remaining_percent: number, scope?: string) => ({

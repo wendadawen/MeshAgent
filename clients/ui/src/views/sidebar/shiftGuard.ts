@@ -3,18 +3,18 @@
 export const SHIFT_GUARD_MS = 500;
 const DEFAULT_MIN_SHIFT_PX = 12;
 
-export interface ShiftGuardEntry {
+interface ShiftGuardEntry {
   id: string;
   top: number;
 }
 
-export interface SidebarShiftGuardOptions {
+interface SidebarShiftGuardOptions {
   lockMs?: number;
   minShiftPx?: number;
   now?: () => number;
 }
 
-export interface SidebarShiftGuard {
+interface SidebarShiftGuard {
   /** 记录最新渲染的可见行顺序与纵向偏移；非用户触发且发生位移的行锁定 500ms。 */
   record: (entries: readonly ShiftGuardEntry[], userInitiated?: boolean) => void;
   /** 判断指定行当前是否处于位移防误点锁定期内。 */

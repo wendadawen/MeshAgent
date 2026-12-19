@@ -1,4 +1,4 @@
-//! MeshAgent 桌面原生壳（Mac / Windows）：极薄平台层，聚焦窗口管理、本地 Hub、外部编辑器与桌面通知/更新。
+//! MeshAgent 桌面原生壳（macOS / Windows / Linux）：极薄平台层，聚焦窗口管理、本地 Hub、外部编辑器与桌面通知/更新。
 
 pub mod commands;
 pub mod device;

@@ -21,7 +21,7 @@ import { useMesh } from "../../state/store";
 import type { ApprovalPart, PendingItem, QuestionPart, Session, Timeline } from "../../state/types";
 import styles from "./DecisionDock.module.css";
 
-export interface DockedDecisionItem {
+interface DockedDecisionItem {
   key: string;
   sessionId: string;
   requestId: string;

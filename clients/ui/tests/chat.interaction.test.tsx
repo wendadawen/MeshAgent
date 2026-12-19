@@ -21,32 +21,23 @@ import { UsagePage } from "../src/views/settings/UsagePage";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { SessionRow, toneOf } from "../src/views/sidebar/SessionRow";
 import { testConnectedState, testLink } from "./fixtures/bridge";
+import { testSession } from "./fixtures/domain";
 
-function makeSession(id: string, title: string, provider: Session["provider"] = "agy"): Session {
-  return {
+const makeSession = (id: string, title: string, provider: Session["provider"] = "agy") =>
+  testSession({
     id,
     title,
     provider,
-    model: "gemini-4-neon",
+    model: "gemini-2.5-pro",
     effort: "high",
-    fast: false,
-    thinking: false,
-    context_tier: null,
     cwd: "/tmp/mesh",
     permission: "auto",
-    status: "idle",
-    external_id: null,
-    parent_id: null,
-    archived: false,
-    unread: false,
-    pinned_at: null,
     context_used: 120_000,
     context_limit: 1_048_576,
     process_alive: true,
     created_at: 1_700_000_000_000,
     updated_at: 1_700_000_000_000,
-  };
-}
+  });
 
 beforeEach(() => {
   const s1 = makeSession("s-a", "会话 A", "agy");
@@ -503,8 +494,8 @@ describe("ChatView & Sidebar core interactions", () => {
         }),
     );
     const model = {
-      id: "gemini-4-neon",
-      label: "Gemini 4 Neon",
+      id: "gemini-2.5-pro",
+      label: "Gemini 2.5 Pro",
       supports_image: true,
       efforts: [],
       default_effort: null,
@@ -527,7 +518,7 @@ describe("ChatView & Sidebar core interactions", () => {
           native_steer: false,
           native_compact: false,
           models: [model],
-          default_model: "gemini-4-neon",
+          default_model: "gemini-2.5-pro",
           auto_compact: { mode: "fixed_default", default_label: "~512K" },
         },
       ],

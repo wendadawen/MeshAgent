@@ -4,7 +4,7 @@ import { useSyncExternalStore } from "react";
 import { useMesh } from "./store";
 import { insertToComposer } from "./ui";
 
-export interface ReviewAnnotation {
+interface ReviewAnnotation {
   id: string;
   sessionId: string;
   path: string;
@@ -55,7 +55,7 @@ export function formatQuoteMention(path: string, startLine: number, endLine: num
   return `@${formatLineRangeLabel(path, startLine, endLine)}`;
 }
 
-export function formatReviewAnnotationsBatch(items: readonly ReviewAnnotation[]): string {
+function formatReviewAnnotationsBatch(items: readonly ReviewAnnotation[]): string {
   if (items.length === 0) return "";
   const lines = items.map(
     (item) =>

@@ -5,14 +5,7 @@ import { makeSession } from "../src/bridge/mockData";
 import { MOCK_HUB_ID } from "../src/bridge/mockHub";
 import type { BridgeEvent, HubConnectionState } from "../src/bridge/interface";
 import { createTauriBridge } from "../src/bridge/tauri";
-import type {
-  CollabChild,
-  Command,
-  Event,
-  EventEnvelope,
-  ProviderKind,
-  Reply,
-} from "../src/protocol";
+import type { CollabChild, Command, Event, ProviderKind, Reply } from "../src/protocol";
 import { createAlertBatcher } from "../src/state/alertBatch";
 import { childState, collabTurnKey, commitCollabSnapshot } from "../src/state/collaboration";
 import {
@@ -32,6 +25,7 @@ import {
 import { calcTurnLlmMs, calcTurnTiming } from "../src/state/timing";
 import type { Alert, Timeline } from "../src/state/types";
 import { createTestBridge, testConnectedState, testHub, testHubSettings } from "./fixtures/bridge";
+import { testEnvelope } from "./fixtures/domain";
 
 const ipc = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: ipc.invoke }));
@@ -53,12 +47,7 @@ function gate<T>() {
   });
   return { promise, resolve };
 }
-const env = (seq: number, event: Event): EventEnvelope => ({
-  seq,
-  ts: seq * 500,
-  session_id: "s",
-  event,
-});
+const env = (seq: number, event: Event) => testEnvelope(seq, "s", event, seq * 500);
 const start = env(1, { type: "turn_started", kind: "chat", turn_id: "t" });
 const end = env(11, {
   type: "turn_finished",

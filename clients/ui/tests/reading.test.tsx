@@ -12,7 +12,7 @@ const session = makeSession({
   id: "s1",
   title: "读消息",
   provider: "agy",
-  model: "gemini-4-neon",
+  model: "gemini-2.5-pro",
   unread: true,
 });
 function reply(done: boolean) {
@@ -304,13 +304,13 @@ it("切换会话不沿用上个会话滚动位置；略超一屏已完成答复�
     id: "s2",
     title: "已完成长答复",
     provider: "agy",
-    model: "gemini-4-neon",
+    model: "gemini-2.5-pro",
   });
   const s3 = makeSession({
     id: "s3",
     title: "流式执行中",
     provider: "agy",
-    model: "gemini-4-neon",
+    model: "gemini-2.5-pro",
   });
   const size = vi
     .spyOn(HTMLElement.prototype, "getBoundingClientRect")

@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mesh_connector::{
-    HtmlPreviewHandle, HtmlPreviewStore, HubClient, HubConnectionStateDto, HubEntry,
-    HubNetworkPatch,
+    ConnectionState, HtmlPreviewHandle, HtmlPreviewStore, HubClient, HubEntry, HubNetworkPatch,
 };
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply};
 use tauri::State;
@@ -90,10 +89,14 @@ fn invalid_external_url() -> ErrorPayload {
     )
 }
 
-fn spawn_detached(mut cmd: tokio::process::Command, err_prefix: &str) -> CommandResult<()> {
+pub(crate) fn spawn_detached(
+    mut cmd: tokio::process::Command,
+    err_code: ErrorCode,
+    err_prefix: &str,
+) -> CommandResult<()> {
     let mut child = cmd
         .spawn()
-        .map_err(|err| ErrorPayload::new(ErrorCode::Unknown, format!("{err_prefix}: {err}")))?;
+        .map_err(|err| ErrorPayload::new(err_code, format!("{err_prefix}: {err}")))?;
     // 异步回收短命系统打开器子进程，避免长时间运行累积 <defunct> 僵尸进程，也不阻塞主线程。
     tauri::async_runtime::spawn(async move {
         let _ = child.wait().await;
@@ -154,7 +157,7 @@ pub async fn mesh_disconnect(state: State<'_, DesktopState>, hub_id: String) -> 
 pub async fn mesh_hub_state(
     state: State<'_, DesktopState>,
     hub_id: String,
-) -> CommandResult<HubConnectionStateDto> {
+) -> CommandResult<ConnectionState> {
     Ok(state.client.hub_state(&hub_id).await)
 }
 
@@ -235,7 +238,7 @@ pub async fn mesh_open_external(url: String) -> CommandResult<()> {
         c.arg(safe_url);
         c
     };
-    spawn_detached(cmd, "打开浏览器失败")
+    spawn_detached(cmd, ErrorCode::Unknown, "打开浏览器失败")
 }
 
 /// 在系统文件管理器中打开本机 Hub 数据目录或选中其中的日志文件（严格限制在同机 data_dir 内部，防止远端任意路径注入）。
@@ -300,7 +303,7 @@ pub async fn mesh_open_local_path(
         c.arg(dir);
         c
     };
-    spawn_detached(cmd, "打开系统文件管理器失败")
+    spawn_detached(cmd, ErrorCode::Unknown, "打开系统文件管理器失败")
 }
 
 /// 登记本地 HTML 预览文档并返回隔离协议 URL（与主窗口严格 CSP 解耦，允许单文件 HTML 内联脚本）。

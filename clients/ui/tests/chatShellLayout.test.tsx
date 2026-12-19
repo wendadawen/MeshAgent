@@ -2,7 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { makeSession as baseMakeSession, PROVIDERS } from "../src/bridge/mockData";
+import { PROVIDERS } from "../src/bridge/mockData";
 import { dispatchBack } from "../src/state/back";
 import * as connection from "../src/state/connection";
 import { usePrefs } from "../src/state/prefs";
@@ -21,19 +21,10 @@ import { Composer } from "../src/views/composer/Composer";
 import { formatModeToggleHint } from "../src/views/composer/ComposerActions";
 import { ProcessCard } from "../src/views/settings/ProcessCard";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
+import { testSession } from "./fixtures/domain";
 
-function makeSession(overrides: Partial<Session> = {}): Session {
-  return baseMakeSession({
-    id: "p1",
-    title: "主会话",
-    cwd: "/repo",
-    provider: "codex",
-    model: "m1",
-    permission: "ask",
-    status: "idle",
-    ...overrides,
-  });
-}
+const makeSession = (overrides: Partial<Session> = {}) =>
+  testSession({ title: "主会话", model: "m1", ...overrides });
 
 function makeTimeline(entries: TurnEntry[] = []): Timeline {
   return {
@@ -497,7 +488,7 @@ describe("P1-3 & P2-1/P2-2: SessionInfo 实时同步、原生剪贴板、非 Mac
       },
     ];
     // 无 scope 时按最小剩余回退（不再走字符串正则匹配 Gemini），验证旧正则兜底已移除。
-    const summary = resolveSessionQuota(legacyQuotas, "agy", "gemini-4-neon");
+    const summary = resolveSessionQuota(legacyQuotas, "agy", "gemini-2.5-pro");
     expect(summary?.remaining).toBe(10);
   });
 

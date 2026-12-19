@@ -1,25 +1,22 @@
 // 离线缓存与漏帧恢复单测共享夹具：统一提供测试 Hub、延迟容器、会话/事件构造与假桥工厂。
 
-import { makeSession } from "../../src/bridge/mockData";
 import type { HubEntry } from "../../src/bridge/interface";
 import type { Command, EventEnvelope, Reply, Session } from "../../src/protocol";
-import { createTestBridge, testConnectedState, testHub, testHubSettings } from "./bridge";
+import type {
+  HubShellSnapshot,
+  OfflineCacheBackend,
+  TimelineSnapshot,
+} from "../../src/state/offlineCache";
+import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./bridge";
+import { deferred, testEnvelope, testSession } from "./domain";
+
+export { deferred };
 
 export const HUB_A: HubEntry = testHub("hub-a", "Hub A", { lanUrls: ["ws://127.0.0.1:8787/ws"] });
 export const HUB_B: HubEntry = testHub("hub-b", "Hub B", { lanUrls: ["ws://127.0.0.1:8788/ws"] });
 
-export function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
 export function sess(id: string, title = id, overrides: Partial<Session> = {}): Session {
-  return makeSession({ id, title, provider: "claude", model: "sonnet", ...overrides });
+  return testSession({ id, title, provider: "claude", model: "sonnet", ...overrides });
 }
 
 export function env(
@@ -27,7 +24,7 @@ export function env(
   sessionId: string | null,
   event: EventEnvelope["event"],
 ): EventEnvelope {
-  return { seq, ts: 1000 + seq, session_id: sessionId, event };
+  return testEnvelope(seq, sessionId, event, 1000 + seq);
 }
 
 export function detailOf(session: Session, events: EventEnvelope[]): Reply {
@@ -39,6 +36,48 @@ export function detailOf(session: Session, events: EventEnvelope[]): Reply {
     pending_approvals: [],
     pending_questions: [],
     queue: [],
+  };
+}
+
+/** 供单测注入的内存缓存后端，完整模拟分层读写、分桶清理与 schemaVersion 升级场景。 */
+export function createMemoryOfflineCacheBackend(): OfflineCacheBackend & {
+  shells: Map<string, unknown>;
+  timelines: Map<string, unknown>;
+} {
+  const shells = new Map<string, unknown>();
+  const timelines = new Map<string, unknown>();
+  const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+  return {
+    shells,
+    timelines,
+    readShell: async (h) => (shells.has(h) ? (clone(shells.get(h)) as HubShellSnapshot) : null),
+    writeShell: async (s) => void shells.set(s.hubId, clone(s)),
+    readTimeline: async (h, s) => {
+      const k = `${h}\0${s}`;
+      return timelines.has(k) ? (clone(timelines.get(k)) as TimelineSnapshot) : null;
+    },
+    writeTimeline: async (s) => void timelines.set(s.key, clone(s)),
+    listTimelineMeta: async (hubId) =>
+      Array.from(timelines.values()).flatMap((raw) => {
+        const r = raw && typeof raw === "object" ? (raw as Partial<TimelineSnapshot>) : null;
+        if (!r || typeof r.key !== "string" || typeof r.hubId !== "string") return [];
+        if (hubId && r.hubId !== hubId) return [];
+        return [
+          {
+            key: r.key,
+            hubId: r.hubId,
+            sessionId: String(r.sessionId ?? ""),
+            updatedAt: Number(r.updatedAt ?? 0),
+          },
+        ];
+      }),
+    deleteTimeline: async (k) => void timelines.delete(k),
+    deleteShell: async (h) => void shells.delete(h),
+    deleteHub: async (h) => {
+      shells.delete(h);
+      for (const k of Array.from(timelines.keys())) if (k.startsWith(`${h}\0`)) timelines.delete(k);
+    },
+    clearAll: async () => (shells.clear(), timelines.clear()),
   };
 }
 
@@ -64,20 +103,10 @@ export function makeHarness(options: {
     invoke: async (hubId, cmd) => {
       const custom = options.onInvoke?.(hubId, cmd);
       if (custom !== undefined) return custom;
-      if (cmd.type === "list_sessions") {
-        return { type: "sessions", sessions: sessionsByHub[hubId] ?? [] };
-      }
-      if (cmd.type === "list_providers") return { type: "providers", providers: [] };
-      if (cmd.type === "get_hub_settings") {
-        return {
-          type: "hub_settings",
-          ...testHubSettings(hubs.find((h) => h.hubId === hubId)?.name ?? "Hub"),
-        };
-      }
-      if (cmd.type === "list_links") return { type: "links", links: [] };
-      if (cmd.type === "list_external_mcps") return { type: "external_mcps", servers: [] };
-      if (cmd.type === "probe_provider_quotas") return { type: "quotas", quotas: [] };
-      return { type: "ok" };
+      return defaultHubReply(cmd, {
+        name: hubs.find((h) => h.hubId === hubId)?.name ?? "Hub",
+        sessions: sessionsByHub[hubId] ?? [],
+      });
     },
   });
   return t;

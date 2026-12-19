@@ -347,9 +347,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         let tabs = ownerTabs(owner);
         if (tabs.length === 0) {
           tabSeq += 1;
-          tabs = [
-            mkTab(`tab-${tabSeq}`, "MeshAgent Preview", "https://github.com/wendadawen/MeshAgent"),
-          ];
+          tabs = [mkTab(`tab-${tabSeq}`, "MeshAgent Preview", "https://example.com/")];
           mockTabs.set(owner, tabs);
         }
         return { type: "web_browser", port: 9222, targets: tabs };

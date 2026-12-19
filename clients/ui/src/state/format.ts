@@ -233,7 +233,7 @@ export function modelLabel(
   return parts.join(" · ");
 }
 
-/** Hub 记录的实际参数「grok-4.7 · 256k · medium · fast」转为展示名。 */
+/** Hub 记录的实际参数「demo-model-a · 256k · medium · fast」转为展示名。 */
 export function describeModel(models: ModelInfo[], raw: string): string {
   const [id = raw, ...rest] = raw.split(" · ");
   const tier = rest.find((p) => /^\d+[km]$/i.test(p)) ?? null;
@@ -262,7 +262,7 @@ export function formatContextTier(tier: string | null | undefined): string {
   return tier ? tier.trim().toUpperCase() : "";
 }
 
-/** 驱动下发的参数「grok-4.7 · 256K · medium · fast」 */
+/** 驱动下发的参数「demo-model-a · 256K · medium · fast」 */
 export function modelParams(
   id: string,
   effort: string | null,

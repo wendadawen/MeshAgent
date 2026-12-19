@@ -25,7 +25,7 @@ export interface ChatScrollWindowState {
   released: string | null;
 }
 
-export interface ChatScrollActionsDeps {
+interface ChatScrollActionsDeps {
   state: ChatScrollState;
   optsRef: RefObject<ChatScrollOptions>;
   scrollRef: RefObject<HTMLDivElement | null>;

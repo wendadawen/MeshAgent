@@ -23,7 +23,7 @@ const recent = new Map<string, Usage>();
 const hydrationGens = new Map<string, number>();
 let globalHydrationGen = 0;
 
-export interface HydrationToken {
+interface HydrationToken {
   global: number;
   session: number;
 }

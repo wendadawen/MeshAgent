@@ -5,31 +5,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useMesh } from "../src/state/store";
 import type { Session } from "../src/state/types";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
+import { testSession } from "./fixtures/domain";
 
-function makeSession(overrides: Partial<Session> & { id: string; title: string }): Session {
-  return {
-    provider: "codex",
+const makeSession = (overrides: Partial<Session> & { id: string; title: string }) =>
+  testSession({
     model: "gpt-5.4",
-    effort: null,
-    fast: false,
-    thinking: false,
-    context_tier: null,
     cwd: "/tmp/proj-a",
     permission: "auto",
-    status: "idle",
-    external_id: null,
-    parent_id: null,
-    archived: false,
-    unread: false,
-    pinned_at: null,
-    context_used: 0,
-    context_limit: 0,
-    process_alive: false,
     created_at: 1_000,
     updated_at: 2_000,
     ...overrides,
-  };
-}
+  });
 
 describe("侧栏会话快捷筛选（项目 / 活跃 / 最近）", () => {
   beforeEach(() => {

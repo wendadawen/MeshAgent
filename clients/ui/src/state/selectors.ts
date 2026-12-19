@@ -30,7 +30,7 @@ import {
 } from "./types";
 export { isStatusBusy };
 
-export interface HubStatus {
+interface HubStatus {
   current: HubEntry | undefined;
   online: boolean;
   /** 当前 Hub（或还没有 Hub 时）是一台已停止的同机 Hub，可以在本机启动。 */

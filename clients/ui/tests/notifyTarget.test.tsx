@@ -3,7 +3,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HubConnectionState, HubEntry, NotifyTarget } from "../src/bridge/interface";
-import { makeSession } from "../src/bridge/mockData";
 import { createTauriBridge } from "../src/bridge/tauri";
 import type { Command, Event as MeshEvent, EventEnvelope, Reply, Session } from "../src/protocol";
 import { openNewChat, selectSession, send } from "../src/state/actions";
@@ -13,6 +12,12 @@ import { useMesh } from "../src/state/store";
 import { openSettings } from "../src/state/ui";
 import { ChatView } from "../src/views/chat/ChatView";
 import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
+import {
+  deferred,
+  testEnvelope,
+  testSession as mkDomainSession,
+  type Deferred,
+} from "./fixtures/domain";
 
 const tauriInvokeMock = vi.fn();
 const tauriListenMock = vi.fn();
@@ -23,19 +28,11 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: (...args: unknown[]) => tauriListenMock(...args),
 }));
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (err: unknown) => void;
-  const promise = new Promise<T>((res, rej) => ((resolve = res), (reject = rej)));
-  return { promise, resolve, reject };
-}
-type Deferred<T> = ReturnType<typeof deferred<T>>;
-
 const connectedState = (hubId: string, name: string, latestSeq = 10): HubConnectionState =>
   testConnectedState(hubId, name, { latestSeq });
 
 const envelopes = (sessionId: string, events: MeshEvent[]): EventEnvelope[] =>
-  events.map((event, i) => ({ seq: i + 1, ts: 10_000 + i, session_id: sessionId, event }));
+  events.map((event, i) => testEnvelope(i + 1, sessionId, event));
 
 const turnFin = (turn_id: string, ok = true): MeshEvent => ({
   type: "turn_finished",
@@ -63,9 +60,9 @@ const approvalEv = (id: string, session_id: string, summary = "echo"): MeshEvent
 });
 
 const BASE_TS = 1_700_000_000_000;
-const SESSION_BASE = { provider: "agy", model: "gemini-4-neon" } as const;
+const SESSION_BASE = { provider: "agy", model: "gemini-2.5-pro" } as const;
 const testSession = (id: string, title: string, at: number, extra?: Partial<Session>) =>
-  makeSession({ id, title, ...SESSION_BASE, created_at: at - 1_000, updated_at: at, ...extra });
+  mkDomainSession({ id, title, ...SESSION_BASE, created_at: at - 1_000, updated_at: at, ...extra });
 
 const makeHub = (hubId: string, name: string): HubEntry =>
   testHub(hubId, name, { lanUrls: ["ws://127.0.0.1:9000"] });

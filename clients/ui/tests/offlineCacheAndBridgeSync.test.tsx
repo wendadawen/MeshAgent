@@ -29,7 +29,6 @@ import {
   cancelAllCacheWrites,
   clearAllOfflineCache,
   createIndexedDbBackend,
-  createMemoryOfflineCacheBackend,
   readShellCache,
   readTimelineCache,
   scheduleShellCacheWrite,
@@ -38,6 +37,7 @@ import {
   writeTimelineCacheNow,
 } from "../src/state/offlineCache";
 import { currentHubEpoch, setBridge } from "../src/state/rpc";
+import { createMemoryOfflineCacheBackend } from "./fixtures/offlineCacheHarness";
 import {
   createEmptyHubState,
   loadingBuffers,
@@ -49,24 +49,14 @@ import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
 import { applyTimelineBatch, forgetTimelines } from "../src/state/timelineCache";
 import { fillComposer, setDraft, syncDraftText } from "../src/state/ui";
 import { createTestBridge, testConnectedState, testHub, testHubSettings } from "./fixtures/bridge";
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+import { deferred, testEnvelope } from "./fixtures/domain";
 
 function sess(id: string, title = id, overrides: Partial<Session> = {}): Session {
   return makeSession({ id, title, provider: "claude", model: "sonnet", ...overrides });
 }
 
-function env(seq: number, sessionId: string | null, event: EventEnvelope["event"]): EventEnvelope {
-  return { seq, ts: 1000 + seq, session_id: sessionId, event };
-}
+const env = (seq: number, sessionId: string | null, event: EventEnvelope["event"]) =>
+  testEnvelope(seq, sessionId, event, 1000 + seq);
 
 const origHidden = Object.getOwnPropertyDescriptor(document, "hidden");
 function setDocHidden(hidden: boolean) {

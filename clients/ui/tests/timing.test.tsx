@@ -14,13 +14,9 @@ import {
 } from "../src/state/timing";
 import type { TurnEntry } from "../src/state/types";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
+import { testEnvelope } from "./fixtures/domain";
 
-const env = (seq: number, ts: number, event: Event): EventEnvelope => ({
-  seq,
-  ts,
-  session_id: "s1",
-  event,
-});
+const env = (seq: number, ts: number, event: Event) => testEnvelope(seq, "s1", event, ts);
 
 const finish = (
   over: Partial<Extract<Event, { type: "turn_finished" }>> = {},

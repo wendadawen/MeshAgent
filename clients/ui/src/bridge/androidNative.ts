@@ -185,7 +185,7 @@ export async function installAndroidLocalApk(filePath: string): Promise<string |
   throw { code: "storage", detail: res };
 }
 
-export interface AndroidKeepAliveTracker {
+interface AndroidKeepAliveTracker {
   onState(hubId: string, connection: HubConnectionState): void;
   removeHub(hubId: string): void;
   hasHub(hubId: string): boolean;

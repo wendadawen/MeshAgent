@@ -10,22 +10,7 @@ import { Dialog, suppressNextClick } from "../src/components/overlays";
 import { QrScanner } from "../src/components/QrScanner";
 import { SearchableSelect } from "../src/components/SearchableSelect";
 import { dispatchBack, registerBackHandler } from "../src/state/back";
-
-interface Deferred<T> {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (reason?: unknown) => void;
-}
-
-function deferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+import { deferred } from "./fixtures/domain";
 
 const mermaidMock = vi.hoisted(() => ({
   initialize: vi.fn(),

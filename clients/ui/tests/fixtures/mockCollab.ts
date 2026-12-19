@@ -36,9 +36,9 @@ const fin = (id: string, s: Session, ok: boolean, interrupted = false, detail?: 
 
 const SEEDS = [
   ["协议核对", "claude", "sonnet", "idle", "done", true, "快照与分页边界已核对。"],
-  ["手机视口", "agy", "gemini-4-neon", "idle", "done", false, "窄屏展开与停止不遮挡输入区。"],
-  ["桌面焦点", "agy", "gemini-4-neon", "error", "error", false, "切回主会话后焦点未恢复。"],
-  ["归档压测", "codex", "gpt-5.6-mini", "running", "running", false, "正在复核断连与归档边界..."],
+  ["手机视口", "agy", "gemini-2.5-pro", "idle", "done", false, "窄屏展开与停止不遮挡输入区。"],
+  ["桌面焦点", "agy", "gemini-2.5-pro", "error", "error", false, "切回主会话后焦点未恢复。"],
+  ["归档压测", "codex", "gpt-5-mini", "running", "running", false, "正在复核断连与归档边界..."],
 ] as const;
 
 export function createMockCollab(
@@ -97,7 +97,7 @@ export function createMockCollab(
       id: COLLAB_PARENT_ID,
       title: "多端协作发布联调",
       provider: "codex",
-      model: "gpt-5.6-sol",
+      model: "gpt-5",
       unread: true,
       context_used: 48_600,
       updated_at: ago(1),

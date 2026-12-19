@@ -5,14 +5,7 @@ import { waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HubConnectionState, UpdateConfig, UpdateState } from "../src/bridge/interface";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
-import type {
-  CdpTargetInfo,
-  Command,
-  Event as MeshEvent,
-  EventEnvelope,
-  Reply,
-  Session,
-} from "../src/protocol";
+import type { CdpTargetInfo, Command, Reply, Session } from "../src/protocol";
 import {
   answer,
   decide,
@@ -62,16 +55,7 @@ import {
   testHub,
   testHubSettings,
 } from "./fixtures/bridge";
-
-function deferred<T>() {
-  let resolve!: (v: T) => void;
-  let reject!: (e: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+import { deferred, testEnvelope } from "./fixtures/domain";
 
 const HUB_A = testHub("hub-a", "Hub A", { lanUrls: ["ws://127.0.0.1:4132/ws"] });
 const HUB_B = testHub("hub-b", "Hub B", { lanUrls: ["ws://192.168.1.9:4132/ws"] });
@@ -79,12 +63,7 @@ const HUB_B = testHub("hub-b", "Hub B", { lanUrls: ["ws://192.168.1.9:4132/ws"] 
 const sess = (id: string, title: string, extra?: Partial<Session>) =>
   makeSession({ id, title, provider: "claude", model: "sonnet", ...extra });
 
-const env = (seq: number, session_id: string, event: MeshEvent): EventEnvelope => ({
-  seq,
-  ts: 10_000 + seq,
-  session_id,
-  event,
-});
+const env = testEnvelope;
 
 function makeHarness(
   sessionsByHub: Record<string, Session[]>,

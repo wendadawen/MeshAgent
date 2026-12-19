@@ -20,16 +20,7 @@ import * as viewport from "../src/views/workspace/webViewport";
 import { WebStage } from "../src/views/workspace/WebStage";
 import { WebTab, closeSessionWebBrowser } from "../src/views/workspace/WebTab";
 import { Workspace } from "../src/views/workspace/Workspace";
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+import { deferred } from "./fixtures/domain";
 
 function makeTarget(id: string, title: string, url: string): CdpTargetInfo {
   return { id, title, url, ws_url: `ws://127.0.0.1:9222/devtools/page/${id}` };

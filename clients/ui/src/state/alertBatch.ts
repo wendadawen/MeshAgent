@@ -29,7 +29,7 @@ interface HubAlertState {
   resolvedRequests: Set<string>;
 }
 
-export interface AlertBatcher {
+interface AlertBatcher {
   onConnected(hubId: string | null, latestSeq: number, enteredConnected: boolean): void;
   processBatch(hubId: string | null, batch: EventEnvelope[], rawAlerts: Alert[]): Alert[];
   flushCatchup(hubId: string | null): Alert[];

@@ -7,9 +7,9 @@ import { useMesh, type MeshState, type ReconnectGrace } from "./store";
 /** 首次自动重连静默宽限时长（毫秒）：覆盖移动弱网 / 中继常规 0.5–2.5s 闪断恢复。 */
 export const RECONNECT_GRACE_MS = 3000;
 /** 静默宽限期内触发写操作时最多等待重连恢复的时长（毫秒）。 */
-export const RECONNECT_SEND_WAIT_MS = 4500;
+const RECONNECT_SEND_WAIT_MS = 4500;
 /** RPC 因断线先于 `state_changed(reconnecting)` 到达 JS 时，短暂等待状态迁移落位的窗口（毫秒）。 */
-export const DISCONNECT_STATE_SETTLE_MS = 150;
+const DISCONNECT_STATE_SETTLE_MS = 150;
 
 let graceTimer = 0;
 const waiters = new Set<() => void>();

@@ -9,9 +9,9 @@ import {
   turnDoneEvent,
 } from "./mockData";
 
-export type PendingEvent = Extract<Event, { type: "approval_requested" | "question_requested" }>;
+type PendingEvent = Extract<Event, { type: "approval_requested" | "question_requested" }>;
 
-export interface MockRun {
+interface MockRun {
   pending?: PendingEvent;
   snapshot: Session;
   waitMs: number;

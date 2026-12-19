@@ -12,7 +12,6 @@ import {
   clearHubOfflineCache,
   compactTimelineForCache,
   createIndexedDbBackend,
-  createMemoryOfflineCacheBackend,
   flushOfflineCacheWrites,
   readShellCache,
   readTimelineCache,
@@ -24,7 +23,15 @@ import {
 import { currentHubEpoch } from "../src/state/rpc";
 import { createEmptyHubState, loadingBuffers, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
-import { HUB_A, HUB_B, deferred, env, makeHarness, sess } from "./fixtures/offlineCacheHarness";
+import {
+  HUB_A,
+  HUB_B,
+  createMemoryOfflineCacheBackend,
+  deferred,
+  env,
+  makeHarness,
+  sess,
+} from "./fixtures/offlineCacheHarness";
 
 describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护", () => {
   let mem: ReturnType<typeof createMemoryOfflineCacheBackend>;

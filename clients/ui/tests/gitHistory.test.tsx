@@ -51,7 +51,7 @@ it("列表以单行标题为主，分支经过其他提交时不断线，点击�
     id: "git-view",
     title: "项目",
     provider: "codex",
-    model: "gpt-5.6-sol",
+    model: "gpt-5",
   });
   render(<GitTab session={session} />);
   const topic = await screen.findByRole("button", { name: /提交 topic/ });
@@ -132,7 +132,7 @@ it("整次提交 Diff 被前排大文件截断时，点选后续文件按单文�
     id: "git-trunc",
     title: "项目",
     provider: "codex",
-    model: "gpt-5.6-sol",
+    model: "gpt-5",
   });
   render(<GitTab session={session} />);
   fireEvent.click(await screen.findByRole("button", { name: /提交 big1/ }));

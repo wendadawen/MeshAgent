@@ -4,7 +4,7 @@ import { waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { HubConnectionState, HubEntry } from "../src/bridge/interface";
 import { makeSession } from "../src/bridge/mockData";
-import type { Command, Event as MeshEvent, EventEnvelope, Reply, Session } from "../src/protocol";
+import type { Command, Reply, Session } from "../src/protocol";
 import { openNewChat, selectSession, send, startChat } from "../src/state/actions";
 import { connectHub, startConnection } from "../src/state/connection";
 import { fail } from "../src/state/errors";
@@ -21,6 +21,7 @@ import {
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import { openSettings, setDraft } from "../src/state/ui";
 import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
+import { deferred, testEnvelope } from "./fixtures/domain";
 
 const HUB_A = testHub("hub-a", "Hub A");
 const HUB_B = testHub("hub-b", "Hub B");
@@ -36,22 +37,7 @@ const sess = (id: string, title: string, patch?: Partial<Session>): Session =>
     ...patch,
   });
 
-const env = (seq: number, session_id: string, event: MeshEvent): EventEnvelope => ({
-  seq,
-  ts: 10_000 + seq,
-  session_id,
-  event,
-});
-
-function deferred<T>() {
-  let resolve!: (v: T) => void;
-  let reject!: (e: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+const env = testEnvelope;
 
 function makeHarness(options: {
   hubs?: HubEntry[];

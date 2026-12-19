@@ -23,7 +23,7 @@ describe("linkRouter", () => {
           id: "s1",
           title: "测试",
           provider: "agy",
-          model: "gemini-4-neon",
+          model: "gemini-2.5-pro",
           cwd: "/Users/me/code/demo-app",
         }),
       ],

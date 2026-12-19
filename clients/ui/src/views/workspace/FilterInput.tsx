@@ -5,7 +5,7 @@ import { Icon } from "../../components/Icon";
 import { isComposing } from "../../components/keys";
 import styles from "./FilterInput.module.css";
 
-export interface FilteredLogResult {
+interface FilteredLogResult {
   active: boolean;
   text: string;
   matched: number;

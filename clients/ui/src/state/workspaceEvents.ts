@@ -2,7 +2,7 @@
 
 import type { EventEnvelope } from "../protocol";
 
-export type WorkspaceEventListener = (env: EventEnvelope) => void;
+type WorkspaceEventListener = (env: EventEnvelope) => void;
 
 const listeners = new Set<WorkspaceEventListener>();
 

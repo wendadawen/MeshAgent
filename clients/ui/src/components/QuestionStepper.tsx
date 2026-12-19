@@ -22,7 +22,7 @@ export interface QuestionDraftState {
   singleDraft: string;
 }
 
-export const DEFAULT_AUTO_ADVANCE_MS = 200;
+const DEFAULT_AUTO_ADVANCE_MS = 200;
 
 function buildItemAnswer(item: QuestionItem, draft: QuestionDraftState): string {
   const selIds = draft.picked[item.id] ?? [];

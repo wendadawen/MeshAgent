@@ -1,6 +1,6 @@
 // 纯函数 unified diff 解析器：按文件切分、统计增删行数并计算旧/新双栏行号。
 
-export type DiffLineKind = "add" | "del" | "ctx" | "hunk" | "meta";
+type DiffLineKind = "add" | "del" | "ctx" | "hunk" | "meta";
 
 export interface ParsedDiffLine {
   kind: DiffLineKind;

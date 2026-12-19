@@ -12,9 +12,9 @@ const INFERENCE_MIN_OUTPUT_TOKENS = 2;
 const INFERENCE_MIN_STREAM_MS = 300;
 
 /** 两个吐字增量块间隔超过该阈值时视为经历工具/审批空窗，不计入活跃生成耗时。 */
-export const STREAM_GAP_MAX_MS = 2000;
+const STREAM_GAP_MAX_MS = 2000;
 /** 流式实时速度滑动窗口长度（毫秒）。 */
-export const SPEED_WINDOW_MS = 2500;
+const SPEED_WINDOW_MS = 2500;
 
 export const EMPTY_TIMING: TurnTimingData = {
   firstOutputAt: null,
@@ -23,16 +23,16 @@ export const EMPTY_TIMING: TurnTimingData = {
   streamChunks: 0,
 };
 
-export interface MetricValue {
+interface MetricValue {
   value: number | null;
   estimated: boolean;
 }
 
-export interface TurnTimingSummary {
+interface TurnTimingSummary {
   ttft: MetricValue;
 }
 
-export interface InferenceStepMetrics {
+interface InferenceStepMetrics {
   index: number;
   model: string | null;
   inputTokens: number;
@@ -43,14 +43,14 @@ export interface InferenceStepMetrics {
   tps: number | null;
 }
 
-export interface TurnInferencesSummary {
+interface TurnInferencesSummary {
   steps: InferenceStepMetrics[];
   capped: boolean;
 }
 
-export type TimeRange = [number, number];
+type TimeRange = [number, number];
 
-export function mergeRanges(ranges: TimeRange[]): TimeRange[] {
+function mergeRanges(ranges: TimeRange[]): TimeRange[] {
   const valid = ranges.filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0]);
   const out: TimeRange[] = [];
   for (const [start, end] of valid) {
@@ -189,7 +189,7 @@ function safeTokenCount(n: number): number {
 }
 
 /** 统一原生推理 TPS 口径（与整轮汇总一致：`outputTokens / (streamMs / 1000)`）。 */
-export function calcInferenceTps(outputTokens: number, streamMs: number | null): number | null {
+function calcInferenceTps(outputTokens: number, streamMs: number | null): number | null {
   if (
     streamMs === null ||
     !Number.isFinite(streamMs) ||

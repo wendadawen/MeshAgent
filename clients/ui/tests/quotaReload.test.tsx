@@ -161,7 +161,7 @@ describe("额度补拉与告警阈值", () => {
       },
     ];
 
-    const summary = resolveSessionQuota(quotas, "agy", "gemini-4-neon");
+    const summary = resolveSessionQuota(quotas, "agy", "gemini-2.5-pro");
     expect(summary?.remaining).toBe(40);
     expect(summary?.shortTag).toBe("Gemini");
     expect(isBurnPaceFast(quotas[0]!.buckets[1]!, now)).toBe(true);
@@ -181,7 +181,7 @@ describe("额度补拉与告警阈值", () => {
     ).toBe(false);
 
     useMesh.setState({ quotas, connection: connected });
-    render(<QuotaPopover currentProvider="agy" currentModel="gemini-4-neon" />);
+    render(<QuotaPopover currentProvider="agy" currentModel="gemini-2.5-pro" />);
     expect(screen.getByText(/上次/)).toBeTruthy();
     expect(screen.getByText("同步失败，暂未获取")).toBeTruthy();
     expect(screen.queryByText("未登录")).toBeNull();

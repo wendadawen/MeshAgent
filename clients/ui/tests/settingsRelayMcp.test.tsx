@@ -7,14 +7,7 @@ import { useMesh } from "../src/state/store";
 import { NetworkPage } from "../src/views/settings/HubPages";
 import { parseEnvLines } from "../src/views/settings/mcpArgs";
 import { McpPage } from "../src/views/settings/MorePages";
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
-}
+import { deferred } from "./fixtures/domain";
 
 const connected = (hubId: string) => ({
   state: "connected" as const,

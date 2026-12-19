@@ -13,7 +13,7 @@ import {
   type TouchGesture,
 } from "./webViewport";
 
-export interface StageGestureDeps {
+interface StageGestureDeps {
   canvas: HTMLCanvasElement;
   attachedTabRef: RefObject<string | null>;
   frameSizeRef: RefObject<{ width: number; height: number }>;

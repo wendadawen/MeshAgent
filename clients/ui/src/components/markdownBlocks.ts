@@ -159,7 +159,7 @@ export function splitStreamingBlocks(source: string): string[] {
   return scanBlocksFrom(source);
 }
 
-export interface StreamingBlockCache {
+interface StreamingBlockCache {
   rawSource: string;
   /** 已定稿前缀在原始 `text` 中的字符偏移（不含后续正在生长的尾块）。 */
   stableOffset: number;

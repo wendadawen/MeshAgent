@@ -6,7 +6,7 @@ import type { HubConnectionState, UpdateState } from "../src/bridge/interface";
 import { createMockBridge } from "../src/bridge/mock";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import { MOCK_HUB_ID } from "../src/bridge/mockHub";
-import type { Event as MeshEvent, EventEnvelope, Reply } from "../src/protocol";
+import type { Reply } from "../src/protocol";
 import { cancelQueued, openNewChat, selectSession } from "../src/state/actions";
 import { createAlertBatcher } from "../src/state/alertBatch";
 import { connectHub, startConnection } from "../src/state/connection";
@@ -22,22 +22,12 @@ import {
   testHub,
   testLink,
 } from "./fixtures/bridge";
-
-function deferred<T>() {
-  let resolve!: (v: T) => void;
-  const promise = new Promise<T>((res) => (resolve = res));
-  return { promise, resolve };
-}
+import { deferred, testEnvelope } from "./fixtures/domain";
 
 const HUB_A = testHub("hub-a", "Hub A", { lanUrls: ["ws://127.0.0.1:4132/ws"] });
 const HUB_B = testHub("hub-b", "Hub B", { lanUrls: ["ws://192.168.1.9:4132/ws"] });
 
-const env = (seq: number, session_id: string | null, event: MeshEvent): EventEnvelope => ({
-  seq,
-  ts: 10_000 + seq,
-  session_id,
-  event,
-});
+const env = testEnvelope;
 
 describe("client 队列、归档、草稿与更新边界回归", () => {
   let stopConn: (() => void) | null = null;
@@ -84,7 +74,7 @@ describe("client 队列、归档、草稿与更新边界回归", () => {
       id: "s1",
       title: "队列会话",
       provider: "codex",
-      model: "gpt-5.6-sol",
+      model: "gpt-5",
     });
     const cancelD = deferred<Reply>();
     let cancelN = 0;
@@ -161,7 +151,7 @@ describe("client 队列、归档、草稿与更新边界回归", () => {
             id: "s1",
             title: "队列会话",
             provider: "codex",
-            model: "gpt-5.6-sol",
+            model: "gpt-5",
             archived: true,
           }),
         }),

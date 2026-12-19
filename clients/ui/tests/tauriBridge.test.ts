@@ -18,14 +18,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import { createTauriBridge } from "../src/bridge/tauri";
-
-function deferred<T>() {
-  let resolve!: (v: T) => void;
-  const promise = new Promise<T>((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
-}
+import { deferred } from "./fixtures/domain";
 
 interface TestAndroidWindow extends Window {
   MeshAndroidBridge?: AndroidWebMessageBridge;

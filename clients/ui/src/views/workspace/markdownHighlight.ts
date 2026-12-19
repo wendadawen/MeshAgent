@@ -17,7 +17,7 @@ export function createHighlightOwner(): symbol {
   return Symbol("mesh-search-highlight");
 }
 
-export interface TextMatch {
+interface TextMatch {
   startNode: Text;
   startOffset: number;
   endNode: Text;
@@ -25,7 +25,7 @@ export interface TextMatch {
   nodes: Text[];
 }
 
-export interface SearchHighlightResult {
+interface SearchHighlightResult {
   total: number;
   activeIndex: number;
   mode: "css-highlight" | "fallback" | "none";
@@ -64,7 +64,7 @@ function getCssHighlights(): {
 }
 
 /** 探测当前运行环境是否支持 CSS Custom Highlight API。 */
-export function supportsCssHighlights(): boolean {
+function supportsCssHighlights(): boolean {
   return getCssHighlights() !== null;
 }
 

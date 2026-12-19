@@ -9,30 +9,9 @@ import { useMesh } from "../src/state/store";
 import type { BgTaskInfo, Session, SessionProcessEntry } from "../src/state/types";
 import * as workspace from "../src/state/workspace";
 import { TasksTab } from "../src/views/workspace/TasksTab";
+import { deferred, testTask } from "./fixtures/domain";
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-function makeTask(partial: Partial<BgTaskInfo> & { id: string; name: string }): BgTaskInfo {
-  return {
-    kind: "command",
-    command: `run ${partial.name}`,
-    status: "running",
-    pid: 1001,
-    exit_code: null,
-    started_at: 1_700_000_000_000,
-    finished_at: null,
-    fire_at: null,
-    ...partial,
-  };
-}
+const makeTask = testTask;
 
 function makeProc(pid: number, command: string, isRoot = false): SessionProcessEntry {
   return {
@@ -49,7 +28,7 @@ function makeProc(pid: number, command: string, isRoot = false): SessionProcessE
 const makeLog = (task_id: string, log: string) => ({ task_id, log, truncated: false });
 
 const makeChildSess = (parent: Session, id: string, title: string): Session =>
-  makeSession({ id, title, provider: "codex", model: "gpt-5.6-sol", parent_id: parent.id });
+  makeSession({ id, title, provider: "codex", model: "gpt-5", parent_id: parent.id });
 
 /** 展开日志与进程树、进入停止二次确认，并触发一轮在途刷新。 */
 async function armExpandedRefresh(

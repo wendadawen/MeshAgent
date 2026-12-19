@@ -246,48 +246,6 @@ export function createIndexedDbBackend(
   };
 }
 
-/** 供单测注入的内存缓存后端，完整模拟分层读写、分桶清理与 schemaVersion 升级场景。 */
-export function createMemoryOfflineCacheBackend(): OfflineCacheBackend & {
-  shells: Map<string, unknown>;
-  timelines: Map<string, unknown>;
-} {
-  const shells = new Map<string, unknown>();
-  const timelines = new Map<string, unknown>();
-  const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
-  return {
-    shells,
-    timelines,
-    readShell: async (h) => (shells.has(h) ? (clone(shells.get(h)) as HubShellSnapshot) : null),
-    writeShell: async (s) => void shells.set(s.hubId, clone(s)),
-    readTimeline: async (h, s) => {
-      const k = timelineKey(h, s);
-      return timelines.has(k) ? (clone(timelines.get(k)) as TimelineSnapshot) : null;
-    },
-    writeTimeline: async (s) => void timelines.set(s.key, clone(s)),
-    listTimelineMeta: async (hubId) =>
-      Array.from(timelines.values()).flatMap((raw) => {
-        const r = raw && typeof raw === "object" ? (raw as Partial<TimelineSnapshot>) : null;
-        if (!r || typeof r.key !== "string" || typeof r.hubId !== "string") return [];
-        if (hubId && r.hubId !== hubId) return [];
-        return [
-          {
-            key: r.key,
-            hubId: r.hubId,
-            sessionId: String(r.sessionId ?? ""),
-            updatedAt: Number(r.updatedAt ?? 0),
-          },
-        ];
-      }),
-    deleteTimeline: async (k) => void timelines.delete(k),
-    deleteShell: async (h) => void shells.delete(h),
-    deleteHub: async (h) => {
-      shells.delete(h);
-      for (const k of Array.from(timelines.keys())) if (k.startsWith(`${h}\0`)) timelines.delete(k);
-    },
-    clearAll: async () => (shells.clear(), timelines.clear()),
-  };
-}
-
 interface DebouncedWrite {
   hubId: string;
   timer: ReturnType<typeof setTimeout>;

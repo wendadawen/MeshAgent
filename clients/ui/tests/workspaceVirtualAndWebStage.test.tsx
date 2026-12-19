@@ -25,22 +25,7 @@ import { WebKeyboardBar } from "../src/views/workspace/WebKeyboardBar";
 import { WebStage } from "../src/views/workspace/WebStage";
 import * as webViewport from "../src/views/workspace/webViewport";
 import { Workspace } from "../src/views/workspace/Workspace";
-
-interface Deferred<T> {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (reason?: unknown) => void;
-}
-
-function deferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+import { deferred, type Deferred } from "./fixtures/domain";
 
 const CONNECTED_STATE = {
   state: "connected" as const,
@@ -172,7 +157,7 @@ describe("P1-D5: 工作区关闭网页标签三路竞态隔离", () => {
       id: "sess-web-race",
       title: "网页竞态",
       provider: "codex",
-      model: "gpt-5.6-sol",
+      model: "gpt-5",
     });
     const t1: CdpTargetInfo = {
       id: "t-1",
@@ -282,7 +267,7 @@ describe("P2-8 & P1-C1: GitTab、FilesTab 断线重连恢复与 SVG Blob 预览"
       id: "sess-reconn",
       title: "重连测试",
       provider: "codex",
-      model: "gpt-5.6-sol",
+      model: "gpt-5",
     });
 
     useMesh.setState({

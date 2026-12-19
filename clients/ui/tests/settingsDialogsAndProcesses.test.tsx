@@ -17,22 +17,7 @@ import { initUpdater } from "../src/state/updater";
 import { bumpHubEpoch } from "../src/state/rpc";
 import { createTestBridge } from "./fixtures/bridge";
 import { ProcessCard } from "../src/views/settings/ProcessCard";
-
-interface Deferred<T> {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (reason?: unknown) => void;
-}
-
-function deferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+import { deferred } from "./fixtures/domain";
 
 const makeConnected = (hubId: string) => ({
   state: "connected" as const,
@@ -314,7 +299,7 @@ describe("P2-19: parseShellArgs、McpPage、ServerLogModal 与 ProcessCard", () 
       id: "p-a",
       title: "会话 A",
       provider: "codex",
-      model: "gpt-5.6-sol",
+      model: "gpt-5",
     });
     useMesh.setState({
       hubId: "h1",
@@ -326,7 +311,7 @@ describe("P2-19: parseShellArgs、McpPage、ServerLogModal 与 ProcessCard", () 
           session_id: "p-a",
           session_title: "会话 A",
           provider: "codex",
-          model: "gpt-5.6-sol",
+          model: "gpt-5",
           pid: 101,
           memory_bytes: 1024,
           status: "idle",
@@ -337,7 +322,7 @@ describe("P2-19: parseShellArgs、McpPage、ServerLogModal 与 ProcessCard", () 
           session_id: "p-b",
           session_title: "会话 B",
           provider: "codex",
-          model: "gpt-5.6-sol",
+          model: "gpt-5",
           pid: 102,
           memory_bytes: 2048,
           status: "idle",

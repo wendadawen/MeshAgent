@@ -11,7 +11,7 @@ export const MAX_TOTAL_TIMELINES = 32;
 export const MAX_TIMELINE_ENTRIES = 60;
 export const MAX_IMAGE_BASE64_CHARS = 1024;
 export const MAX_TEXT_CHARS = 8192;
-export const MAX_SERIALIZED_BYTES = 256 * 1024;
+const MAX_SERIALIZED_BYTES = 256 * 1024;
 
 export interface HubShellSnapshot {
   schemaVersion: number;

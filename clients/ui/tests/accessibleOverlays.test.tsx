@@ -9,14 +9,7 @@ import { QuestionStepper, type QuestionDraftState } from "../src/components/Ques
 import { SearchableSelect } from "../src/components/SearchableSelect";
 import * as hubActions from "../src/state/hubActions";
 import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
-
-function deferred<T>() {
-  let resolve!: (v: T) => void;
-  const promise = new Promise<T>((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
-}
+import { deferred } from "./fixtures/domain";
 
 afterEach(() => {
   cleanup();

@@ -8,7 +8,7 @@ export interface FileTreeFilter {
   showHidden: boolean;
 }
 
-export interface CompactFolderNode {
+interface CompactFolderNode {
   chain: FileEntry[];
   tail: FileEntry;
   label: string;

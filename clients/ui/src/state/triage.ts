@@ -25,7 +25,7 @@ const TRIAGE_RANK: Record<TriageLevel, number> = {
 };
 
 /** 计算单条顶层会话的可行动待处理等级；已归档或子会话返回 null。 */
-export function triageInfoOf(
+function triageInfoOf(
   session: Session,
   waitingParents: ReadonlySet<string>,
 ): { level: TriageLevel; rank: number; waitingCollab: boolean } | null {

@@ -4,7 +4,14 @@ import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "r
 import { ApprovalCard, QuestionCard } from "../../components/DecisionCards";
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
-import { ToolCard, ToolGroup, toolSummary, type ToolGroupItem } from "../../components/ToolCard";
+import {
+  ToolCard,
+  ToolGroup,
+  computeFade,
+  toolSummary,
+  type FadeState,
+  type ToolGroupItem,
+} from "../../components/ToolCard";
 import { toolDuration } from "../../state/format";
 import { handleMarkdownLink } from "../../state/linkRouter";
 import { assistantReplyText } from "../../state/timelineHelpers";
@@ -20,18 +27,6 @@ import styles from "./Flow.module.css";
 type RenderBlock =
   | { kind: "part"; part: Part; isTail: boolean }
   | { kind: "tool_group"; key: string; items: ToolPart[]; isTail: boolean };
-
-type FadeState = "none" | "top" | "bottom" | "both";
-
-function computeFade(el: HTMLElement): FadeState {
-  const overflow = el.scrollHeight > el.clientHeight + 2;
-  if (!overflow) return "none";
-  const atTop = el.scrollTop <= 2;
-  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
-  if (atTop && !atBottom) return "bottom";
-  if (!atTop && atBottom) return "top";
-  return atTop && atBottom ? "none" : "both";
-}
 
 /** 将相邻且数量 ≥ 2 的连续工具调用聚合成一组，保留与思考/正文/审批的精确交错顺序。 */
 function groupParts(parts: Part[]): RenderBlock[] {

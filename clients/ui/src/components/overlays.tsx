@@ -1,6 +1,13 @@
 // 浮层类积木：Portal 视口自适应弹层与菜单项、弹窗、提示条、大图预览。
 
-import { useEffect, useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
 import { Icon, type IconName } from "./Icon";
 import { Button } from "./controls";
@@ -82,56 +89,48 @@ export function suppressNextClick(down: PointerEvent) {
   );
 }
 
-/** 通过 Portal 挂到 body 顶层并按锚点与可视视口边界自动钳位，兼容移动端软键盘与父容器 overflow 裁切。 */
-export function Popover(props: {
-  placement: "below-start" | "below-end" | "above-start";
-  className?: string;
-  children: ReactNode;
-}) {
-  const anchorRef = useRef<HTMLSpanElement>(null);
-  const popRef = useRef<HTMLDivElement>(null);
-  const { placement } = props;
+interface ViewportRect {
+  vx: number;
+  vy: number;
+  vw: number;
+  vh: number;
+}
 
+export function getViewportRect(): ViewportRect {
+  const vv = window.visualViewport;
+  return {
+    vx: vv?.offsetLeft ?? 0,
+    vy: vv?.offsetTop ?? 0,
+    vw: vv?.width ?? window.innerWidth,
+    vh: vv?.height ?? window.innerHeight,
+  };
+}
+
+export function clampToViewport(
+  value: number,
+  size: number,
+  origin: number,
+  extent: number,
+  margin = POP_MARGIN,
+): number {
+  return Math.max(origin + margin, Math.min(value, origin + extent - size - margin));
+}
+
+/** 监听尺寸变化、窗口滚动与可视视口变化并在 rAF 内合并重定位浮层。 */
+export function useViewportReposition(targetRef: RefObject<HTMLElement | null>, place: () => void) {
   useLayoutEffect(() => {
-    const place = () => {
-      const anchor = anchorRef.current?.parentElement;
-      const pop = popRef.current;
-      if (!anchor || !pop) return;
-      const rect = anchor.getBoundingClientRect();
-      const vv = window.visualViewport;
-      const vw = vv?.width ?? window.innerWidth;
-      const vh = vv?.height ?? window.innerHeight;
-      const vx = vv?.offsetLeft ?? 0;
-      const vy = vv?.offsetTop ?? 0;
-      // 使用 offsetWidth/offsetHeight 避免 pop-in 缩放动画首帧导致尺寸低估而越界。
-      const rawW = pop.offsetWidth || pop.getBoundingClientRect().width;
-      const rawH = pop.offsetHeight || pop.getBoundingClientRect().height;
-      const w = Math.min(rawW, vw - POP_MARGIN * 2);
-      const rawLeft = placement === "below-end" ? rect.right - w : rect.left;
-      const left = Math.max(vx + POP_MARGIN, Math.min(rawLeft, vx + vw - w - POP_MARGIN));
-
-      const spaceBelow = vy + vh - rect.bottom - POP_GAP - POP_MARGIN;
-      const spaceAbove = rect.top - vy - POP_GAP - POP_MARGIN;
-      const openAbove =
-        placement === "above-start" || (rawH > spaceBelow && spaceAbove > spaceBelow);
-      const maxH = Math.max(120, openAbove ? spaceAbove : spaceBelow);
-      const h = Math.min(rawH, maxH);
-      const top = openAbove
-        ? Math.max(vy + POP_MARGIN, rect.top - POP_GAP - h)
-        : Math.min(vy + vh - h - POP_MARGIN, rect.bottom + POP_GAP);
-
-      pop.style.setProperty("--pop-x", `${Math.round(left)}px`);
-      pop.style.setProperty("--pop-y", `${Math.round(top)}px`);
-      pop.style.setProperty("--pop-max-h", `${Math.round(maxH)}px`);
-    };
-
     place();
-    const pop = popRef.current;
+    const el = targetRef.current;
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(place) : null;
-    if (pop && ro) ro.observe(pop);
+    if (el && ro) ro.observe(el);
     let rafId = 0;
     const schedulePlace = (ev?: Event) => {
-      if (ev && popRef.current && ev.target instanceof Node && popRef.current.contains(ev.target)) {
+      if (
+        ev &&
+        targetRef.current &&
+        ev.target instanceof Node &&
+        targetRef.current.contains(ev.target)
+      ) {
         return;
       }
       if (rafId) return;
@@ -153,7 +152,47 @@ export function Popover(props: {
       vv?.removeEventListener("resize", schedulePlace);
       vv?.removeEventListener("scroll", schedulePlace);
     };
+  }, [targetRef, place]);
+}
+
+/** 通过 Portal 挂到 body 顶层并按锚点与可视视口边界自动钳位，兼容移动端软键盘与父容器 overflow 裁切。 */
+export function Popover(props: {
+  placement: "below-start" | "below-end" | "above-start";
+  className?: string;
+  children: ReactNode;
+}) {
+  const anchorRef = useRef<HTMLSpanElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+  const { placement } = props;
+
+  const place = useCallback(() => {
+    const anchor = anchorRef.current?.parentElement;
+    const pop = popRef.current;
+    if (!anchor || !pop) return;
+    const rect = anchor.getBoundingClientRect();
+    const { vx, vy, vw, vh } = getViewportRect();
+    // 使用 offsetWidth/offsetHeight 避免 pop-in 缩放动画首帧导致尺寸低估而越界。
+    const rawW = pop.offsetWidth || pop.getBoundingClientRect().width;
+    const rawH = pop.offsetHeight || pop.getBoundingClientRect().height;
+    const w = Math.min(rawW, vw - POP_MARGIN * 2);
+    const rawLeft = placement === "below-end" ? rect.right - w : rect.left;
+    const left = clampToViewport(rawLeft, w, vx, vw);
+
+    const spaceBelow = vy + vh - rect.bottom - POP_GAP - POP_MARGIN;
+    const spaceAbove = rect.top - vy - POP_GAP - POP_MARGIN;
+    const openAbove = placement === "above-start" || (rawH > spaceBelow && spaceAbove > spaceBelow);
+    const maxH = Math.max(120, openAbove ? spaceAbove : spaceBelow);
+    const h = Math.min(rawH, maxH);
+    const top = openAbove
+      ? Math.max(vy + POP_MARGIN, rect.top - POP_GAP - h)
+      : Math.min(vy + vh - h - POP_MARGIN, rect.bottom + POP_GAP);
+
+    pop.style.setProperty("--pop-x", `${Math.round(left)}px`);
+    pop.style.setProperty("--pop-y", `${Math.round(top)}px`);
+    pop.style.setProperty("--pop-max-h", `${Math.round(maxH)}px`);
   }, [placement]);
+
+  useViewportReposition(popRef, place);
 
   return (
     <>

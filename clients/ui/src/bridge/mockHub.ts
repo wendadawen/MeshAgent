@@ -92,7 +92,7 @@ function cleanRelay(raw: string): string | null {
   }
 }
 
-export interface MockHub {
+interface MockHub {
   running(): boolean;
   server(): ServerInfo;
   currentLink(): LinkInfo | null;

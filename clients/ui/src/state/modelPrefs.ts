@@ -24,7 +24,7 @@ function isProviderKind(value: unknown): value is ProviderKind {
   return typeof value === "string" && VALID_PROVIDERS.has(value as ProviderKind);
 }
 
-export interface ModelVisibility {
+interface ModelVisibility {
   hiddenIds?: string[];
   pinnedIds?: string[];
 }
@@ -75,7 +75,7 @@ export function selectModel(model: ModelInfo, prior?: ModelSelection): ModelSele
   };
 }
 
-export function cleanModelPref(raw: Partial<ModelPref> | null | undefined): ModelPref | null {
+function cleanModelPref(raw: Partial<ModelPref> | null | undefined): ModelPref | null {
   if (!raw || typeof raw !== "object") return null;
   const model = typeof raw.model === "string" ? raw.model.trim() : "";
   if (!model) return null;

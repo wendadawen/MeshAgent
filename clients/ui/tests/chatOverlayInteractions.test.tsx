@@ -35,16 +35,7 @@ import { McpPage } from "../src/views/settings/MorePages";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { InboxMenu } from "../src/views/sidebar/SidebarMenus";
 import { testConnectedState } from "./fixtures/bridge";
-
-function deferred<T>() {
-  let resolve!: (v: T) => void;
-  let reject!: (e: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+import { deferred } from "./fixtures/domain";
 
 function baseTurn(overrides: Partial<TurnEntry> = {}): TurnEntry {
   return {
@@ -58,7 +49,7 @@ function baseTurn(overrides: Partial<TurnEntry> = {}): TurnEntry {
     durationMs: 0,
     waitMs: 0,
     provider: "codex",
-    model: "gpt-5.6-sol",
+    model: "gpt-5",
     usage: null,
     retry: null,
     compactFrom: null,
@@ -266,7 +257,7 @@ describe("P0/P1 对话与浮层核心修复", () => {
       id: "s1",
       title: "窄屏会话",
       provider: "codex",
-      model: "gpt-5.6-sol",
+      model: "gpt-5",
     });
     useMesh.setState({
       sessions: [session],
@@ -356,7 +347,7 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
           id: "s1",
           title: "待审批",
           provider: "codex",
-          model: "gpt-5.6-sol",
+          model: "gpt-5",
           status: "waiting_approval",
         }),
       ],
@@ -373,7 +364,7 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
       id: "s-proc",
       title: "进程会话",
       provider: "codex",
-      model: "gpt-5.6-sol",
+      model: "gpt-5",
       process_alive: false,
     });
     useMesh.setState({ sessions: [session], processes: [] });
@@ -393,7 +384,7 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
             session_id: "s-proc",
             session_title: "s",
             provider: "codex",
-            model: "gpt-5.6-sol",
+            model: "gpt-5",
             status: "idle",
             pid: 123,
             memory_bytes: 1024,
@@ -421,7 +412,7 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
           id: "s1",
           title: "目录会话",
           provider: "codex",
-          model: "gpt-5.6-sol",
+          model: "gpt-5",
           cwd: "/tmp/proj",
         }),
       ],
@@ -443,7 +434,7 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
           id: "s1",
           title: "会话1",
           provider: "codex",
-          model: "gpt-5.6-sol",
+          model: "gpt-5",
           cwd: "/tmp/same",
         }),
       ],
@@ -461,7 +452,7 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
             id: "s2",
             title: "会话2",
             provider: "codex",
-            model: "gpt-5.6-sol",
+            model: "gpt-5",
             cwd: "/tmp/same",
           }),
         ],
@@ -506,7 +497,7 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
       id: "s-q",
       title: "排队会话",
       provider: "codex",
-      model: "gpt-5.6-sol",
+      model: "gpt-5",
     });
     useMesh.setState({
       sessions: [session],

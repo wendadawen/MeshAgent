@@ -193,6 +193,45 @@ fn center_in_area(area: WorkArea, outer_w: u32, outer_h: u32) -> (i32, i32) {
     (x, y)
 }
 
+/// 将窗口尺寸夹紧在目标工作区内，并按指定坐标夹紧或居中放置。
+fn fit_in_area(
+    area: WorkArea,
+    desired: (u32, u32),
+    pos: Option<(i32, i32)>,
+    constraints: BoundsConstraints,
+    frame: FrameInsets,
+    space: CoordSpace,
+) -> WindowBounds {
+    let scale = area.threshold_scale(space);
+    let avail_w = area.width.saturating_sub(frame.width).max(1);
+    let avail_h = area.height.saturating_sub(frame.height).max(1);
+    let width = clamp_dim(desired.0, scale_u32(constraints.min_width, scale), avail_w);
+    let height = clamp_dim(desired.1, scale_u32(constraints.min_height, scale), avail_h);
+    let outer_w = width.saturating_add(frame.width);
+    let outer_h = height.saturating_add(frame.height);
+    let (x, y) = match pos {
+        Some((sx, sy)) => {
+            let min_x = area.x as i64;
+            let max_x = area.x as i64 + area.width.saturating_sub(outer_w) as i64;
+            let min_y = area.y as i64;
+            let max_y = area.y as i64 + area.height.saturating_sub(outer_h) as i64;
+            (
+                (sx as i64).clamp(min_x, max_x) as i32,
+                (sy as i64).clamp(min_y, max_y) as i32,
+            )
+        }
+        None => center_in_area(area, outer_w, outer_h),
+    };
+    WindowBounds {
+        x,
+        y,
+        width,
+        height,
+        maximized: false,
+        space,
+    }
+}
+
 /// 根据历史窗口记录与当前全部可用显示器工作区，计算启动时应当应用的安全窗口范围。
 pub fn resolve_window_bounds(
     saved: Option<WindowBounds>,
@@ -205,31 +244,17 @@ pub fn resolve_window_bounds(
     let fallback = primary.or_else(|| monitors.first().copied())?;
     let Some(saved) = saved.filter(|b| b.width > 0 && b.height > 0 && b.space == space) else {
         let scale = fallback.threshold_scale(space);
-        let avail_w = fallback.width.saturating_sub(frame.width).max(1);
-        let avail_h = fallback.height.saturating_sub(frame.height).max(1);
-        let width = clamp_dim(
-            scale_u32(constraints.default_width, scale),
-            scale_u32(constraints.min_width, scale),
-            avail_w,
-        );
-        let height = clamp_dim(
-            scale_u32(constraints.default_height, scale),
-            scale_u32(constraints.min_height, scale),
-            avail_h,
-        );
-        let (x, y) = center_in_area(
+        return Some(fit_in_area(
             fallback,
-            width.saturating_add(frame.width),
-            height.saturating_add(frame.height),
-        );
-        return Some(WindowBounds {
-            x,
-            y,
-            width,
-            height,
-            maximized: false,
+            (
+                scale_u32(constraints.default_width, scale),
+                scale_u32(constraints.default_height, scale),
+            ),
+            None,
+            constraints,
+            frame,
             space,
-        });
+        ));
     };
 
     let matched = monitors
@@ -240,65 +265,27 @@ pub fn resolve_window_bounds(
         .map(|(_, area)| area);
 
     match matched {
-        Some(target) => {
-            let scale = target.threshold_scale(space);
-            let avail_w = target.width.saturating_sub(frame.width).max(1);
-            let avail_h = target.height.saturating_sub(frame.height).max(1);
-            let width = clamp_dim(
-                saved.width,
-                scale_u32(constraints.min_width, scale),
-                avail_w,
-            );
-            let height = clamp_dim(
-                saved.height,
-                scale_u32(constraints.min_height, scale),
-                avail_h,
-            );
-            let outer_w = width.saturating_add(frame.width);
-            let outer_h = height.saturating_add(frame.height);
-            let min_x = target.x as i64;
-            let max_x = target.x as i64 + target.width.saturating_sub(outer_w) as i64;
-            let min_y = target.y as i64;
-            let max_y = target.y as i64 + target.height.saturating_sub(outer_h) as i64;
-            let x = (saved.x as i64).clamp(min_x, max_x) as i32;
-            let y = (saved.y as i64).clamp(min_y, max_y) as i32;
-            Some(WindowBounds {
-                x,
-                y,
-                width,
-                height,
-                maximized: saved.maximized,
+        Some(target) => Some(WindowBounds {
+            maximized: saved.maximized,
+            ..fit_in_area(
+                target,
+                (saved.width, saved.height),
+                Some((saved.x, saved.y)),
+                constraints,
+                frame,
                 space,
-            })
-        }
+            )
+        }),
         None => {
             // 原显示器已拔除或窗口飞出可视区：回拉居中到主屏，并解除可能失效的最大化标记。
-            let scale = fallback.threshold_scale(space);
-            let avail_w = fallback.width.saturating_sub(frame.width).max(1);
-            let avail_h = fallback.height.saturating_sub(frame.height).max(1);
-            let width = clamp_dim(
-                saved.width,
-                scale_u32(constraints.min_width, scale),
-                avail_w,
-            );
-            let height = clamp_dim(
-                saved.height,
-                scale_u32(constraints.min_height, scale),
-                avail_h,
-            );
-            let (x, y) = center_in_area(
+            Some(fit_in_area(
                 fallback,
-                width.saturating_add(frame.width),
-                height.saturating_add(frame.height),
-            );
-            Some(WindowBounds {
-                x,
-                y,
-                width,
-                height,
-                maximized: false,
+                (saved.width, saved.height),
+                None,
+                constraints,
+                frame,
                 space,
-            })
+            ))
         }
     }
 }

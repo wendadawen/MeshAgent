@@ -105,7 +105,7 @@ export type Part =
   | ApprovalPart
   | QuestionPart;
 
-export type TurnState = "live" | "done" | "stopped" | "error";
+type TurnState = "live" | "done" | "stopped" | "error";
 
 export interface StreamSample {
   ts: number;
@@ -134,7 +134,7 @@ export type OrphanDecision =
   | { kind: "escalated" };
 
 /** 跨页切分在废稿与流式回滚事件之间时暂存的未抵消字符数，向上翻页缝合时从较早页尾部扣减。 */
-export interface PendingRollback {
+interface PendingRollback {
   text: number;
   think: number;
 }

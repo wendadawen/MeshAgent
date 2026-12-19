@@ -13,7 +13,7 @@ import type {
 type TurnUsage = NonNullable<Extract<Event, { type: "turn_finished" }>["usage"]>;
 
 export const HOME = "/Users/me";
-export const PROJECT = `${HOME}/code/MeshAgent`;
+const PROJECT = `${HOME}/code/MeshAgent`;
 export const MOCK_DATA_DIR = `${HOME}/.meshagent/v4`;
 export const MOCK_LOG_PATH = `${MOCK_DATA_DIR}/server.log`;
 
@@ -104,10 +104,10 @@ export const PROVIDERS: ProviderInfo[] = [
     protocol: "ACP",
     available: true,
     version: "1.5.25",
-    default_model: "gemini-4-neon",
+    default_model: "gemini-2.5-pro",
     auto_compact: { mode: "fixed_default", default_label: "~512K" },
     models: [
-      mkModel("gemini-4-neon", "Gemini 4 Neon", { efforts: STD_EFFORTS, default_effort: "high" }),
+      mkModel("gemini-2.5-pro", "Gemini 2.5 Pro", { efforts: STD_EFFORTS, default_effort: "high" }),
     ],
   },
   {
@@ -118,7 +118,7 @@ export const PROVIDERS: ProviderInfo[] = [
     protocol: "JSON-RPC",
     available: true,
     version: "codex-cli 0.172.0",
-    default_model: "gpt-5.6-sol",
+    default_model: "gpt-5",
     auto_compact: {
       mode: "configurable",
       supports_off: true,
@@ -126,8 +126,8 @@ export const PROVIDERS: ProviderInfo[] = [
       presets: ["off", "900000"],
     },
     models: [
-      mkModel("gpt-5.6-sol", "GPT-5.6 Sol", { efforts: STD_EFFORTS, default_effort: "medium" }),
-      mkModel("gpt-5.6-mini", "GPT-5.6 Mini", {
+      mkModel("gpt-5", "GPT-5", { efforts: STD_EFFORTS, default_effort: "medium" }),
+      mkModel("gpt-5-mini", "GPT-5 Mini", {
         efforts: ["minimal", "low", "medium", "high"],
         default_effort: "medium",
         supports_image: false,
@@ -204,7 +204,7 @@ export function initialSessions(): Session[] {
       id: "s-agy",
       title: "梳理 CLI 配置",
       provider: "agy",
-      model: "gemini-4-neon",
+      model: "gemini-2.5-pro",
       effort: "high",
       context_used: 24_800,
       updated_at: ago(2),
@@ -213,7 +213,7 @@ export function initialSessions(): Session[] {
       id: "s-codex",
       title: "连续三次审批测试",
       provider: "codex",
-      model: "gpt-5.6-sol",
+      model: "gpt-5",
       permission: "ask",
       context_used: 61_200,
       updated_at: ago(9),
@@ -230,7 +230,7 @@ export function initialSessions(): Session[] {
       id: "s-loose",
       title: "Rust 生命周期",
       provider: "agy",
-      model: "gemini-4-neon",
+      model: "gemini-2.5-pro",
       effort: "high",
       cwd: null,
       updated_at: ago(300),
@@ -239,7 +239,7 @@ export function initialSessions(): Session[] {
       id: "s-old",
       title: "旧的调研",
       provider: "codex",
-      model: "gpt-5.6-mini",
+      model: "gpt-5-mini",
       archived: true,
       updated_at: ago(20_000),
     }),
@@ -289,7 +289,7 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
       '{\n  "permissions": { "allow": ["ls"] }\n}',
     ),
     { type: "text_delta", text: CITATION_REPLY },
-    done("c1", 12_400, "gemini-4-neon · high"),
+    done("c1", 12_400, "gemini-2.5-pro · high"),
   ]);
 
   const appr: Event[] = [
@@ -320,7 +320,7 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
       { type: "text_delta", text: `第 ${i + 1} 次审批通过。\n\n` },
     );
   });
-  appr.push(done("x1", 37_700, "gpt-5.6-sol · medium"));
+  appr.push(done("x1", 37_700, "gpt-5 · medium"));
   add("s-codex", appr);
 
   add("s-claude", [
@@ -355,7 +355,7 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
       type: "text_delta",
       text: "当函数返回引用、且编译器无法推断它借用自哪个参数时，必须显式标注：\n\n```rust\nfn longest<'a>(a: &'a str, b: &'a str) -> &'a str {\n    if a.len() > b.len() { a } else { b }\n}\n```",
     },
-    done("l1", 6_300, "gemini-4-neon · high"),
+    done("l1", 6_300, "gemini-2.5-pro · high"),
   ]);
 
   return out;

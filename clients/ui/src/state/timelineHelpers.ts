@@ -161,7 +161,7 @@ export function trimTrailingChars(text: string, count: number): { text: string; 
 }
 
 /** 从回合末尾回滚指定通道的未落定草稿，遇工具或其它通道边界立即停止，不越界误删已提交内容。 */
-export function rollbackParts(
+function rollbackParts(
   parts: Part[],
   kind: "text" | "think",
   chars: number,

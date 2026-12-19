@@ -2,14 +2,14 @@
 
 import { useCallback, useSyncExternalStore } from "react";
 
-export interface QuestionDraftValue {
+interface QuestionDraftValue {
   step: number;
   picked: Record<string, string[]>;
   customs: Record<string, string>;
   singleDraft: string;
 }
 
-export const EMPTY_QUESTION_DRAFT: QuestionDraftValue = {
+const EMPTY_QUESTION_DRAFT: QuestionDraftValue = {
   step: 0,
   picked: {},
   customs: {},
@@ -169,11 +169,7 @@ export function patchQuestionDraft(
 }
 
 /** 提交或取消提问后清除对应草稿。 */
-export function clearQuestionDraft(
-  hubId: string | null,
-  sessionId: string,
-  requestId: string,
-): void {
+function clearQuestionDraft(hubId: string | null, sessionId: string, requestId: string): void {
   ensureHydrated();
   const key = draftKey(hubId, sessionId, requestId);
   if (!memory.delete(key)) return;

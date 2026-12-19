@@ -9,7 +9,6 @@ import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import { MOCK_HUB_ID } from "../src/bridge/mockHub";
 import type {
   Command,
-  Event as MeshEvent,
   EventEnvelope,
   ImageAttachment,
   QueuedMessage,
@@ -28,16 +27,7 @@ import { ChatView } from "../src/views/chat/ChatView";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
 import { Composer } from "../src/views/composer/Composer";
 import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
-
-function deferred<T>() {
-  let resolve!: (v: T) => void;
-  let reject!: (e: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+import { deferred, testEnvelope } from "./fixtures/domain";
 
 const HUB_A = testHub("hub-a", "Hub A", { lanUrls: ["ws://127.0.0.1:4132/ws"] });
 const FULL_IMG: ImageAttachment = { name: "shot.png", mime_type: "image/png", data_base64: "QUFB" };
@@ -46,12 +36,7 @@ const STRIPPED_IMG: ImageAttachment = { name: "shot.png", mime_type: "image/png"
 const sess = (id: string, title: string, extra?: Partial<Session>) =>
   makeSession({ id, title, provider: "claude", model: "sonnet", ...extra });
 
-const env = (seq: number, session_id: string, event: MeshEvent): EventEnvelope => ({
-  seq,
-  ts: 10_000 + seq,
-  session_id,
-  event,
-});
+const env = testEnvelope;
 
 function detailOf(session: Session, events: EventEnvelope[], hasMore = false): Reply {
   return {

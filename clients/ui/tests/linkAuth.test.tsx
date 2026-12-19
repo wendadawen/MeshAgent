@@ -228,7 +228,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
         id: "s1",
         title: "测试",
         provider: "codex",
-        model: "gpt-5.6-sol",
+        model: "gpt-5",
         permission: "ask",
       });
       render(<Composer session={session} />);

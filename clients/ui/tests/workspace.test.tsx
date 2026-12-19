@@ -451,8 +451,8 @@ describe("工作区套件、提问卡片与服务日志", () => {
         event: {
           type: "web_screencast_frame",
           tab_id: attachedTabId,
-          target_url: "https://cn.aliyun.com/",
-          title: "阿里云",
+          target_url: "https://example.com/",
+          title: "示例站点",
           image_base64: "iVBORw0KGgo=",
           width: 1280,
           height: 800,
@@ -477,7 +477,7 @@ describe("工作区套件、提问卡片与服务日志", () => {
     // 外置窗口模式下，地址栏与后退/前进按钮均直达 web_browser_focus。
     const addr = view.getByPlaceholderText("输入网址后按回车…") as HTMLInputElement;
     fireEvent.focus(addr);
-    fireEvent.change(addr, { target: { value: "cn.aliyun.com" } });
+    fireEvent.change(addr, { target: { value: "example.com" } });
     fireEvent.keyDown(addr, { key: "Enter" });
     await waitFor(() => {
       expect(
@@ -485,7 +485,7 @@ describe("工作区套件、提问卡片与服务日志", () => {
           ([, cmd]) =>
             cmd.type === "web_browser_focus" &&
             cmd.action?.kind === "goto" &&
-            cmd.action.url === "https://cn.aliyun.com",
+            cmd.action.url === "https://example.com",
         ),
       ).toBe(true);
     });

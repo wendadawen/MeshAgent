@@ -196,27 +196,23 @@ pub async fn mesh_open_workspace_editor(
     #[cfg(not(target_os = "macos"))]
     {
         #[cfg(windows)]
-        let mut cmd = {
+        let cmd = {
             let mut c = tokio::process::Command::new(resolve_windows_editor(&editor));
             c.creation_flags(crate::local_hub::CREATE_NO_WINDOW);
             c.arg(crate::commands::strip_windows_verbatim(&target));
             c
         };
         #[cfg(not(windows))]
-        let mut cmd = {
+        let cmd = {
             let mut c = tokio::process::Command::new(editor.cli());
             c.arg(&target);
             c
         };
-        let mut child = cmd.spawn().map_err(|err| {
-            ErrorPayload::new(
-                ErrorCode::Workspace,
-                format!("无法打开 {}: {err}", editor.name()),
-            )
-        })?;
-        tauri::async_runtime::spawn(async move {
-            let _ = child.wait().await;
-        });
+        crate::commands::spawn_detached(
+            cmd,
+            ErrorCode::Workspace,
+            &format!("无法打开 {}", editor.name()),
+        )?;
     }
     Ok(())
 }

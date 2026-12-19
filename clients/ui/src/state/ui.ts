@@ -72,7 +72,7 @@ export function webTabIdForTarget(targetId: string): string {
 }
 
 /** 从真实 Chrome 页面目标提取顶栏展示标题。 */
-export function formatWebTabTitle(target: Pick<CdpTargetInfo, "title" | "url">): string {
+function formatWebTabTitle(target: Pick<CdpTargetInfo, "title" | "url">): string {
   const rawTitle = target.title.trim();
   if (rawTitle && rawTitle !== "about:blank") return rawTitle;
   const rawUrl = target.url.trim();
@@ -118,7 +118,7 @@ export function togglePanelMaximized(sessionId: string) {
   prefs.set({ panelMaximized: !prefs.panelMaximized });
 }
 
-export function setPanelMaximized(next: boolean) {
+function setPanelMaximized(next: boolean) {
   usePrefs.getState().set({ panelMaximized: next });
 }
 

@@ -20,24 +20,19 @@ import {
   testHub,
   testLink,
 } from "./fixtures/bridge";
+import { flushMicrotasks } from "./fixtures/domain";
 
 const HUB = testHub("hub-1", "主力 Mac");
 const SESSION = makeSession({
   id: "s1",
   title: "测试会话",
   provider: "codex",
-  model: "gpt-5.6-sol",
+  model: "gpt-5",
 });
 
 function StatusProbe() {
   const { meta } = useHubStatus();
   return <span data-testid="hub-meta">{meta}</span>;
-}
-
-async function flushMicrotasks(rounds = 8) {
-  for (let i = 0; i < rounds; i += 1) {
-    await Promise.resolve();
-  }
 }
 
 describe("短闪断静默宽限与无感恢复", () => {

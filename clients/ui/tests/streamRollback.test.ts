@@ -3,10 +3,9 @@ import type { Event, EventEnvelope } from "../src/protocol";
 import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
 import { trimTrailingChars } from "../src/state/timelineHelpers";
 import type { TurnEntry } from "../src/state/types";
+import { testEnvelope } from "./fixtures/domain";
 
-function env(seq: number, ts: number, event: Event): EventEnvelope {
-  return { seq, ts, session_id: "s1", event };
-}
+const env = (seq: number, ts: number, event: Event) => testEnvelope(seq, "s1", event, ts);
 
 function firstTurn(entries: ReturnType<typeof foldEvents>["entries"]): TurnEntry {
   const found = entries.find((e): e is TurnEntry => e.kind === "turn");
@@ -59,7 +58,7 @@ describe("流式草稿回滚与跨页缝合", () => {
         error: null,
         duration_ms: 4500,
         wait_ms: 0,
-        model: "gpt-6.3-astra",
+        model: "gpt-5",
         provider: "codex",
         usage: null,
       }),

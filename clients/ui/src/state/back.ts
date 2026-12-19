@@ -1,6 +1,6 @@
 // 统一返回导航栈（LIFO）：供系统返回键或快捷返回逐级关闭弹层与退回上一视图。
 
-export type BackHandler = () => boolean;
+type BackHandler = () => boolean;
 
 const stack: Array<{ id: number; handler: BackHandler }> = [];
 let seq = 0;

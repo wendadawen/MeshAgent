@@ -11,7 +11,7 @@ import { useNow } from "../hooks";
 import { useQuotaLoader } from "./useQuotaLoader";
 import styles from "./QuotaPopover.module.css";
 
-export interface SessionQuotaSummary {
+interface SessionQuotaSummary {
   remaining: number;
   shortTag: string;
   resetsAt: number | null;

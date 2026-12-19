@@ -9,25 +9,13 @@ import { startConnection } from "../src/state/connection";
 import { errorText, fail } from "../src/state/errors";
 import { useMesh } from "../src/state/store";
 import type { EventEnvelope } from "../src/protocol";
-import type { BgTaskInfo, Session } from "../src/state/types";
+import type { Session } from "../src/state/types";
 import * as workspace from "../src/state/workspace";
 import { buildArchivePlan } from "../src/views/sidebar/archiveConfirm";
 import { TasksTab } from "../src/views/workspace/TasksTab";
+import { testTask } from "./fixtures/domain";
 
-function makeTask(id: string, name: string): BgTaskInfo {
-  return {
-    id,
-    name,
-    kind: "command",
-    command: `run ${name}`,
-    status: "running",
-    pid: 2000,
-    exit_code: null,
-    started_at: 1_700_000_000_000,
-    finished_at: null,
-    fire_at: null,
-  };
-}
+const makeTask = (id: string, name: string) => testTask({ id, name, pid: 2000 });
 
 describe("多子会话并发扇出限流与增量刷新回归", () => {
   let stopBoot: (() => void) | null = null;
@@ -47,7 +35,7 @@ describe("多子会话并发扇出限流与增量刷新回归", () => {
         id: `child-${i}`,
         title: `子会话 ${i}`,
         provider: "codex",
-        model: "gpt-6.3-astra",
+        model: "gpt-5",
         parent_id: parent.id,
       }),
     );

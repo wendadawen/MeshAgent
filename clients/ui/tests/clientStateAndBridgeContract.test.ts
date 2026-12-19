@@ -8,7 +8,6 @@ import type {
   CollabChild,
   CollabTurn,
   Command,
-  Event as MeshEvent,
   EventEnvelope,
   HubSettings,
   LinkInfo,
@@ -43,30 +42,19 @@ import {
   testHubSettings,
   testLink,
 } from "./fixtures/bridge";
-
-function deferred<T>() {
-  let resolve!: (v: T) => void;
-  let reject!: (e: unknown) => void;
-  const promise = new Promise<T>((res, rej) => ((resolve = res), (reject = rej)));
-  return { promise, resolve, reject };
-}
+import { deferred, testEnvelope } from "./fixtures/domain";
 
 const HUB_A = testHub("hub-a", "Hub A", { lanUrls: ["ws://127.0.0.1:4132/ws"] });
 const HUB_B = testHub("hub-b", "Hub B", { lanUrls: ["ws://192.168.1.9:4132/ws"] });
 const SELF_LINK: LinkInfo = testLink("l-self", "Mac", { last_seen_at: 2 });
 
 const sess = (id: string, title: string, extra?: Partial<Session>) =>
-  makeSession({ id, title, provider: "codex", model: "gpt-5.6-sol", ...extra });
+  makeSession({ id, title, provider: "codex", model: "gpt-5", ...extra });
 
 const connectedOf = (entry: HubEntry): HubConnectionState =>
   testConnectedState(entry.hubId, entry.name, { link: SELF_LINK, latestSeq: 10, latencyMs: 2 });
 
-const env = (seq: number, session_id: string | null, event: MeshEvent): EventEnvelope => ({
-  seq,
-  ts: 10_000 + seq,
-  session_id,
-  event,
-});
+const env = testEnvelope;
 
 const settingsOf = (name: string, extra?: Partial<HubSettings>): HubSettings =>
   testHubSettings(name, extra);
@@ -369,7 +357,7 @@ describe("client 状态与桥接终审回归", () => {
         idle_minutes: 25,
         model_prefs: {
           last_provider: "agy",
-          by_provider: { agy: { model: "gemini-4-neon", fast: false, thinking: false } },
+          by_provider: { agy: { model: "gemini-2.5-pro", fast: false, thinking: false } },
         },
       }),
     });

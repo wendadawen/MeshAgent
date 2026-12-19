@@ -54,7 +54,7 @@ export interface ChatScrollOptions {
   onUserInteract?: () => void;
 }
 
-export interface ViewportAnchor {
+interface ViewportAnchor {
   key: string;
   /** 锚点节点在滚动内容坐标系中的顶边位置：(node.top - box.top) + box.scrollTop。
    * 用户自由滚动时该坐标严格不变，仅在节点上方发生真实布局位移时改变，彻底杜绝惯性滑动被旧锚点拽回。 */

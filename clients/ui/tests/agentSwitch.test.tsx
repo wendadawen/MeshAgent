@@ -23,7 +23,7 @@ const session = makeSession({
   id: "switch-test",
   title: "切换测试",
   provider: "codex",
-  model: "gpt-5.6-sol",
+  model: "gpt-5",
   agent_models: {
     claude: {
       model: "sonnet",

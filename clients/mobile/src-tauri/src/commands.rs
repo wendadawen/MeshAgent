@@ -6,8 +6,7 @@ use std::sync::Arc;
 
 use mesh_connector::notify::{NotifyEngine, NotifyPrefs, NotifyTarget};
 use mesh_connector::{
-    HtmlPreviewHandle, HtmlPreviewStore, HubClient, HubConnectionStateDto, HubEntry,
-    HubNetworkPatch,
+    ConnectionState, HtmlPreviewHandle, HtmlPreviewStore, HubClient, HubEntry, HubNetworkPatch,
 };
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply};
 use tauri::State;
@@ -27,11 +26,7 @@ fn default_mobile_name() -> String {
     {
         "Android 手机".to_owned()
     }
-    #[cfg(target_os = "ios")]
-    {
-        "iPhone".to_owned()
-    }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(not(target_os = "android"))]
     {
         "MeshAgent 移动端".to_owned()
     }
@@ -87,7 +82,7 @@ pub async fn mesh_disconnect(state: State<'_, MobileState>, hub_id: String) -> C
 pub async fn mesh_hub_state(
     state: State<'_, MobileState>,
     hub_id: String,
-) -> CommandResult<HubConnectionStateDto> {
+) -> CommandResult<ConnectionState> {
     Ok(state.client.hub_state(&hub_id).await)
 }
 

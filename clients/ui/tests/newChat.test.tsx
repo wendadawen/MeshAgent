@@ -14,7 +14,7 @@ const previous = makeSession({
   id: "old",
   title: "另一个任务",
   provider: "agy",
-  model: "gemini-4-neon",
+  model: "gemini-2.5-pro",
 });
 const created = { ...previous, id: "new", title: "" };
 const input = {

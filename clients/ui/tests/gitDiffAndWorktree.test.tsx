@@ -129,14 +129,14 @@ it("GitTab 支持分支总改动、同仓库并发提示、跳文件面板与 Wo
     id: "s1",
     title: "主会话",
     provider: "codex",
-    model: "gpt-5.6-sol",
+    model: "gpt-5",
     cwd: "/repo/app",
   });
   const s2 = makeSession({
     id: "s2",
     title: "并发会话",
     provider: "codex",
-    model: "gpt-5.6-sol",
+    model: "gpt-5",
     cwd: "/repo/app/sub",
   });
   useMesh.setState({ sessions: [s1, s2] });
@@ -224,7 +224,7 @@ it("FilesTab 文件树支持右键菜单、目录引用与脏目录深层展开"
     id: "s1",
     title: "项目",
     provider: "codex",
-    model: "gpt-5.6-sol",
+    model: "gpt-5",
     cwd: "/repo/app",
   });
   vi.spyOn(workspace, "listWorkspaceFiles").mockImplementation(async (_sid, rel) => {

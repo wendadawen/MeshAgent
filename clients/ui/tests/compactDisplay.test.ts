@@ -1,15 +1,11 @@
 // 手动压缩回合回放测试：防膨胀水位显示（如 agy 上报摘要调用总量 510.8k -> 516.7k）与正常降幅展示。
 
 import { describe, expect, it } from "vitest";
-import type { Event, EventEnvelope } from "../src/protocol";
+import type { Event } from "../src/protocol";
 import { foldEvents } from "../src/state/timeline";
+import { testEnvelope } from "./fixtures/domain";
 
-const env = (seq: number, event: Event): EventEnvelope => ({
-  seq,
-  ts: 1000 + seq,
-  session_id: "s-1",
-  event,
-});
+const env = (seq: number, event: Event) => testEnvelope(seq, "s-1", event, 1000 + seq);
 
 const done = (turn_id: string): Event => ({
   type: "turn_finished",

@@ -210,7 +210,7 @@ export function createSpacerWriter() {
   };
 }
 
-export interface EntryObserverController {
+interface EntryObserverController {
   sync(flowEl: HTMLDivElement | null, active: boolean): void;
   disconnect(): void;
 }

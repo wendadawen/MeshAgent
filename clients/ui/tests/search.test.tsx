@@ -171,7 +171,7 @@ describe("搜索与筛选能力", () => {
         durationMs: 1,
         waitMs: 0,
         provider: "codex",
-        model: "gpt-5.6-sol",
+        model: "gpt-5",
         usage: null,
         retry: null,
         compactFrom: null,
@@ -295,16 +295,16 @@ describe("搜索与筛选能力", () => {
   });
 
   it("ToolCard 截断超长单行命令顶栏摘要与展开预览，防止 WebKit ellipsis 溢出空白", () => {
-    const hugeCmd = `TAIJI_NO_HOT_RELOAD=1 uv run ${"A".repeat(40_000)}`;
+    const hugeCmd = `DEMO_FLAG=1 uv run ${"A".repeat(40_000)}`;
     const { getByRole, getByText } = render(
       <ToolCard name="bash" input={hugeCmd} output="ok" ok={true} duration="1.4s" />,
     );
     const headBtn = getByRole("button");
-    expect(headBtn.textContent).toContain("TAIJI_NO_HOT_RELOAD=1 uv run");
+    expect(headBtn.textContent).toContain("DEMO_FLAG=1 uv run");
     expect((headBtn.textContent ?? "").length).toBeLessThan(300);
 
     fireEvent.click(headBtn);
-    expect(getByText(/展开完整命令 · 40029 字/)).toBeTruthy();
+    expect(getByText(/展开完整命令 · 40019 字/)).toBeTruthy();
   });
 
   it("Android 原生分片保存桥与 downloadFile 能将文件写入系统下载并弹成功提示", async () => {

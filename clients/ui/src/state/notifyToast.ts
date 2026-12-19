@@ -22,7 +22,7 @@ interface TrackedNotifyToast {
   timer?: ReturnType<typeof setTimeout>;
 }
 
-export type NotifyToastNavigator = (target: NotifyTarget) => boolean | void;
+type NotifyToastNavigator = (target: NotifyTarget) => boolean | void;
 
 let navigator: NotifyToastNavigator | null = null;
 const tracked = new Map<string, TrackedNotifyToast>();
@@ -146,7 +146,7 @@ export function dismissNotifyToastsForSession(hubId: string | null, sessionId: s
 }
 
 /** 审批或提问已解决时精准撤回对应 requestId 的应用内通知 Toast。 */
-export function dismissNotifyToastForRequest(
+function dismissNotifyToastForRequest(
   hubId: string | null,
   sessionId: string | null,
   requestId: string | null | undefined,

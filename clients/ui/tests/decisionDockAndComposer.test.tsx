@@ -7,7 +7,7 @@ import {
   splitHeadTailCommand,
 } from "../src/components/DecisionCommandPreview";
 import { ApprovalCard } from "../src/components/DecisionCards";
-import { makeSession as baseMakeSession, PROVIDERS } from "../src/bridge/mockData";
+import { PROVIDERS } from "../src/bridge/mockData";
 import { createEmptyHubState, useMesh } from "../src/state/store";
 import * as connection from "../src/state/connection";
 import {
@@ -31,41 +31,13 @@ import { ACTION_GUARD_MS } from "../src/views/composer/ComposerActions";
 import * as ComposerParts from "../src/views/composer/ComposerParts";
 import { imageFingerprint } from "../src/views/composer/composerImages";
 import { applyAtMention, detectAtMention } from "../src/views/composer/FileMentionPopover";
+import { testSession, testTurn } from "./fixtures/domain";
 
-function makeSession(overrides: Partial<Session> = {}): Session {
-  return baseMakeSession({
-    id: "p1",
-    title: "主会话",
-    cwd: "/repo",
-    provider: "codex",
-    model: "m1",
-    permission: "ask",
-    status: "idle",
-    ...overrides,
-  });
-}
+const makeSession = (overrides: Partial<Session> = {}) =>
+  testSession({ title: "主会话", model: "m1", ...overrides });
 
-function makeTurn(overrides: Partial<TurnEntry> & Pick<TurnEntry, "key" | "parts">): TurnEntry {
-  return {
-    kind: "turn",
-    ts: 1000,
-    state: "live",
-    error: null,
-    finishedAt: null,
-    durationMs: 0,
-    waitMs: 0,
-    provider: "codex",
-    model: "m1",
-    usage: null,
-    retry: null,
-    compactFrom: null,
-    genMs: 0,
-    genEstTokens: 0,
-    lastStreamAt: null,
-    streamSamples: [],
-    ...overrides,
-  };
-}
+const makeTurn = (overrides: Partial<TurnEntry> & Pick<TurnEntry, "key" | "parts">) =>
+  testTurn({ model: "m1", ...overrides });
 
 function makeTimeline(entries: TurnEntry[]): Timeline {
   return {

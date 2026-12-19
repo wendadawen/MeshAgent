@@ -7,7 +7,7 @@ import type { PermissionMode } from "./types";
 
 export type ThemePref = "system" | "light" | "dark";
 export type SendKey = "enter" | "mod";
-export type SidebarFilterPref = "project" | "active" | "recent";
+type SidebarFilterPref = "project" | "active" | "recent";
 
 export interface NotifyPrefs {
   approval: boolean;
@@ -17,7 +17,7 @@ export interface NotifyPrefs {
 }
 
 /** 仅留本 Link 的新建会话默认项（模型偏好归 Hub 跨端共享，不存本地）。 */
-export interface LastChoice {
+interface LastChoice {
   permission: PermissionMode;
   dir: string | null;
 }

@@ -2,13 +2,20 @@
 
 import {
   memo,
+  useCallback,
   useEffect,
-  useLayoutEffect,
   useRef,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { createPortal } from "react-dom";
-import { MenuItem, registerEscapeHandler, suppressNextClick } from "../../components/overlays";
+import {
+  MenuItem,
+  clampToViewport,
+  getViewportRect,
+  registerEscapeHandler,
+  suppressNextClick,
+  useViewportReposition,
+} from "../../components/overlays";
 import { registerBackHandler } from "../../state/back";
 import type { FileEntry } from "../../state/types";
 import styles from "./FileContextMenu.module.css";
@@ -19,7 +26,6 @@ export interface FileContextMenuState {
   y: number;
 }
 
-const MENU_MARGIN = 8;
 const MENU_ITEM_SELECTOR = '[role^="menuitem"]:not(:disabled)';
 
 export const FileContextMenu = memo(function FileContextMenu(props: {
@@ -66,52 +72,17 @@ export const FileContextMenu = memo(function FileContextMenu(props: {
     };
   }, []);
 
-  useLayoutEffect(() => {
-    const place = () => {
-      const el = ref.current;
-      if (!el) return;
-      const vv = window.visualViewport;
-      const vx = vv?.offsetLeft ?? 0;
-      const vy = vv?.offsetTop ?? 0;
-      const vw = vv?.width ?? window.innerWidth;
-      const vh = vv?.height ?? window.innerHeight;
-      const w = el.offsetWidth || 192;
-      const h = el.offsetHeight || 136;
-      const clampedX = Math.max(vx + MENU_MARGIN, Math.min(menu.x, vx + vw - w - MENU_MARGIN));
-      const clampedY = Math.max(vy + MENU_MARGIN, Math.min(menu.y, vy + vh - h - MENU_MARGIN));
-      el.style.setProperty("--ctx-x", `${Math.round(clampedX)}px`);
-      el.style.setProperty("--ctx-y", `${Math.round(clampedY)}px`);
-    };
-
-    place();
+  const place = useCallback(() => {
     const el = ref.current;
-    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(place) : null;
-    if (el && ro) ro.observe(el);
-    let rafId = 0;
-    const schedulePlace = (ev?: Event) => {
-      if (ev && ref.current && ev.target instanceof Node && ref.current.contains(ev.target)) {
-        return;
-      }
-      if (rafId) return;
-      rafId = window.requestAnimationFrame(() => {
-        rafId = 0;
-        place();
-      });
-    };
-    window.addEventListener("resize", schedulePlace);
-    window.addEventListener("scroll", schedulePlace, { capture: true, passive: true });
-    const vv = window.visualViewport;
-    vv?.addEventListener("resize", schedulePlace);
-    vv?.addEventListener("scroll", schedulePlace);
-    return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
-      ro?.disconnect();
-      window.removeEventListener("resize", schedulePlace);
-      window.removeEventListener("scroll", schedulePlace, true);
-      vv?.removeEventListener("resize", schedulePlace);
-      vv?.removeEventListener("scroll", schedulePlace);
-    };
+    if (!el) return;
+    const { vx, vy, vw, vh } = getViewportRect();
+    const w = el.offsetWidth || 192;
+    const h = el.offsetHeight || 136;
+    el.style.setProperty("--ctx-x", `${Math.round(clampToViewport(menu.x, w, vx, vw))}px`);
+    el.style.setProperty("--ctx-y", `${Math.round(clampToViewport(menu.y, h, vy, vh))}px`);
   }, [menu.x, menu.y]);
+
+  useViewportReposition(ref, place);
 
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     const container = ref.current;

@@ -25,20 +25,13 @@ import { filterDiffByFile } from "../src/views/workspace/gitGraph";
 import { isInternalInfraProcess } from "../src/views/workspace/taskHelpers";
 import { normalizeWebUrl } from "../src/views/workspace/webViewport";
 import { createTestBridge } from "./fixtures/bridge";
+import { deferred } from "./fixtures/domain";
 
 const IDLE_CONFIG: UpdateConfig = {
   mode: "direct",
   customUrl: "",
   autoCheck: false,
 };
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
-}
 
 function hub(url: string): HubEntry {
   return { hubId: "hub", name: "Hub", lanUrls: [url], relayUrl: null, networkMode: "lan_only" };
@@ -54,7 +47,7 @@ describe("第 4 轮前端守卫", () => {
           id: "s1",
           title: "测试",
           provider: "agy",
-          model: "gemini-4-neon",
+          model: "gemini-2.5-pro",
           cwd: "/proj",
         }),
       ],

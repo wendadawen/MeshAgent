@@ -3,7 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../src/bridge/mock";
-import { makeSession } from "../src/bridge/mockData";
+import type { Session } from "../src/protocol";
 import type { CdpTargetInfo, FileContent } from "../src/state/types";
 import { dispatchBack } from "../src/state/back";
 import * as connection from "../src/state/connection";
@@ -36,6 +36,7 @@ import {
 import * as previewAssets from "../src/views/workspace/usePreviewAssets";
 import * as viewport from "../src/views/workspace/webViewport";
 import { testConnectedState } from "./fixtures/bridge";
+import { testSession } from "./fixtures/domain";
 
 const mkFile = (path: string, content: string): FileContent => ({
   path,
@@ -69,8 +70,8 @@ const mockMacCaps = () => {
 
 const noop = () => {};
 
-const mkSession = (id: string, extra?: Partial<ReturnType<typeof makeSession>>) =>
-  makeSession({ id, title: id, provider: "codex", model: "gpt-5", cwd: "/repo", ...extra });
+const mkSession = (id: string, extra?: Partial<Session>) =>
+  testSession({ id, title: id, ...extra });
 
 describe("P0-1/P0-4/P1-1: Portal 浮层、容器标记与顶栏最大化按钮", () => {
   beforeEach(() => {
