@@ -126,7 +126,7 @@ pub(super) async fn probe_claude_quota(
     finalize_quota_after_probe(snapshot, cache, init_cache, probe)
 }
 
-/// 合并轻量探针结果与进程内流式额度缓存；探针失败且无新鲜流桶时标 `transient_failure: true` 保旧磁盘缓存。
+/// 合并轻量探针结果与进程内流式额度缓存；探针未确认可用时一律标 `transient_failure: true`（不伪刷新 `checked_at`）。
 fn finalize_quota_after_probe(
     mut snapshot: ProviderQuotaSnapshot,
     cache: &ClaudeQuotaCache,
@@ -150,7 +150,7 @@ fn finalize_quota_after_probe(
         }
     }
     snapshot.buckets = cache.snapshot(true);
-    if !usage_confirmed && snapshot.buckets.is_empty() {
+    if !usage_confirmed {
         snapshot.transient_failure = true;
         snapshot.checked_at = None;
     }
@@ -458,6 +458,22 @@ mod tests {
         let failed = finalize_quota_after_probe(base.clone(), &cache, &init_cache, None);
         assert!(failed.transient_failure);
         assert!(failed.checked_at.is_none());
+
+        // 轻探针失败但进程内仍残留旧桶 -> 同样必须标 transient_failure: true 且不伪刷新 checked_at。
+        cache.record_msg(&json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "rateLimitType": "five_hour",
+                "utilization": 0.25,
+                "resetsAt": (now_epoch_ms() / 1000) + 3600
+            }
+        }));
+        let failed_with_stale_cache =
+            finalize_quota_after_probe(base.clone(), &cache, &init_cache, None);
+        assert!(!failed_with_stale_cache.buckets.is_empty());
+        assert!(failed_with_stale_cache.transient_failure);
+        assert!(failed_with_stale_cache.checked_at.is_none());
+        cache.clear();
 
         // `get_usage` 明确返回 `rate_limits_available: false` -> 非瞬态失败。
         let confirmed_none = finalize_quota_after_probe(

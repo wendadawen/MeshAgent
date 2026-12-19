@@ -102,7 +102,12 @@ impl CodexSession {
 
     #[cfg(test)]
     pub(super) async fn begin_turn_for_test(&self, turn_id: &str) {
-        let _ = self.begin_turn_state(false).await;
+        if let Ok(turn_gen) = self.begin_turn_state(false).await
+            && let Some(live) = self.state.conn.get().await
+            && let Some(conn_gen) = self.state.conn.generation_of(&live).await
+        {
+            self.state.flags.bind_conn(turn_gen, conn_gen);
+        }
         *self.state.active_turn_id.lock().await = Some(turn_id.to_owned());
     }
 }
@@ -301,6 +306,13 @@ async fn run_compact(state: Arc<CodexState>, turn_gen: u64) {
             if !state.flags.running(turn_gen) {
                 return;
             }
+            if let Some(conn_gen) = state.conn.generation_of(&live).await {
+                if !state.flags.bind_conn(turn_gen, conn_gen) {
+                    return;
+                }
+            } else {
+                return;
+            }
             let Err(err) = live
                 .rpc
                 .call(
@@ -329,6 +341,12 @@ async fn start_turn(
 ) -> Result<(), ProviderError> {
     let live = state.ensure_ready().await?;
     if !state.flags.running(turn_gen) {
+        return Err(ProviderError::Process("已打断".into()));
+    }
+    let Some(conn_gen) = state.conn.generation_of(&live).await else {
+        return Err(ProviderError::Process("Codex 连接在发送前已断开".into()));
+    };
+    if !state.flags.bind_conn(turn_gen, conn_gen) {
         return Err(ProviderError::Process("已打断".into()));
     }
     live.rpc.begin_turn().await;
@@ -397,26 +415,26 @@ async fn start_turn(
 /// 统一发送原生 `turn/interrupt`：失败或通道已关闭时兜底收尾防卡死，并回收本轮子进程树。
 async fn interrupt_live_turn(state: &CodexState, live: &LiveCodex, turn_gen: u64, turn_id: &str) {
     let children = live.rpc.turn_children().await;
-    if state.flags.current() != Some(turn_gen) {
-        return;
+    let ok = if state.flags.current() == Some(turn_gen) {
+        !live.rpc.is_closed()
+            && live
+                .rpc
+                .call(
+                    "turn/interrupt",
+                    json!({ "threadId": live.thread_id, "turnId": turn_id }),
+                    Some(Duration::from_secs(5)),
+                )
+                .await
+                .is_ok()
+    } else {
+        true
+    };
+    // 本轮 ReapScope::Turn 快照仅含本轮已验证 Identity，快返 cancelled 时也必须无条件回收。
+    if let Some(children) = children {
+        children.reap().await;
     }
-    let ok = !live.rpc.is_closed()
-        && live
-            .rpc
-            .call(
-                "turn/interrupt",
-                json!({ "threadId": live.thread_id, "turnId": turn_id }),
-                Some(Duration::from_secs(5)),
-            )
-            .await
-            .is_ok();
-    if state.flags.current() == Some(turn_gen) {
-        if let Some(children) = children {
-            children.reap().await;
-        }
-        if !ok {
-            state.finish_turn(turn_gen, false, true, None).await;
-        }
+    if !ok && state.flags.current() == Some(turn_gen) {
+        state.finish_turn(turn_gen, false, true, None).await;
     }
 }
 

@@ -363,13 +363,14 @@ impl NdjsonChannel {
         Arc::clone(&self.stderr)
     }
 
+    /// 供 `JsonRpcClient` 退出收尾时有界等待尾部 stderr 排空。
+    pub(crate) fn stderr_done(&self) -> watch::Receiver<bool> {
+        self.stderr_done.clone()
+    }
+
     pub(crate) async fn stderr_snapshot(&self) -> String {
-        if self.is_closed() {
-            let mut done = self.stderr_done.clone();
-            let _ = tokio::time::timeout(STDERR_DRAIN, done.wait_for(|&ready| ready)).await;
-        }
-        let guard = self.stderr.lock().await;
-        String::from_utf8_lossy(&guard).trim().to_string()
+        let mut done = self.stderr_done.clone();
+        read_stderr_snapshot(&self.stderr, &mut done, self.is_closed()).await
     }
 
     /// 供无 Tokio runtime 的析构兜底路径同步标记关闭并触发读端退出。
@@ -388,6 +389,19 @@ impl NdjsonChannel {
         }
         reap_child(&self.child, &self.turn).await;
     }
+}
+
+/// 统一读取 stderr 快照，按需有界等待 `stderr_done` 确保进程退出尾部诊断不丢失。
+pub(crate) async fn read_stderr_snapshot(
+    stderr: &Mutex<Vec<u8>>,
+    stderr_done: &mut watch::Receiver<bool>,
+    wait_done: bool,
+) -> String {
+    if wait_done {
+        let _ = tokio::time::timeout(STDERR_DRAIN, stderr_done.wait_for(|&ready| ready)).await;
+    }
+    let guard = stderr.lock().await;
+    String::from_utf8_lossy(&guard).trim().to_string()
 }
 
 /// 读端退出和主动关闭可能同时到达；只有取得子进程的一方能消耗本轮基线。

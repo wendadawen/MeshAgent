@@ -119,7 +119,8 @@ impl DriverSession for AcpSession {
                 "当前没有进行中的轮次可供插话".into(),
             ));
         }
-        let (turn_gen, done_tx, rpc, session_id) = {
+        let blocks = build_prompt_blocks(input);
+        let needs_shutdown = {
             let guard = self.state.active_steer.lock().await;
             let Some(handle) = guard.as_ref() else {
                 return Err(ProviderError::Unsupported("当前轮次不接收原生插话".into()));
@@ -131,44 +132,40 @@ impl DriverSession for AcpSession {
                 return Err(ProviderError::Unsupported("当前 ACP 连接已变更".into()));
             }
             let (done_tx, done_rx) = oneshot::channel();
-            // 先登记等待槽位再锁外同步写帧，确保不会因主 prompt 收尾竞态丢包，也不会在写失败时误返 Ok。
+            // 先登记等待槽位再在 `active_steer` 锁内完成 `start_call`，与 `interrupt()` 的 `take()` 串行化，
+            // 确保 `session/cancel` 绝不会先于已放行的插话 `session/prompt` 落地。
             if handle.tx.send(done_rx).is_err() {
                 return Err(ProviderError::Unsupported("当前轮次已结束".into()));
             }
-            (
-                handle.turn_gen,
-                done_tx,
-                Arc::clone(&handle.rpc),
-                handle.session_id.clone(),
-            )
-        };
-        // 写帧前复核轮次仍运行且接收端未关闭，防止与 `interrupt()`/`stop()` 竞态后发出残留 prompt。
-        if !self.state.flags.running(turn_gen) || done_tx.is_closed() {
-            let _ = done_tx.send(None);
-            return Err(ProviderError::Unsupported("当前轮次已打断或结束".into()));
-        }
-        let blocks = build_prompt_blocks(input);
-        match rpc
-            .start_call(
-                "session/prompt",
-                json!({ "sessionId": session_id, "prompt": blocks }),
-            )
-            .await
-        {
-            Ok(waiter) => {
-                if done_tx.send(Some(waiter)).is_err() {
-                    rpc.shutdown().await;
-                    return Err(ProviderError::Process(
-                        "ACP 原生插话发送后主轮已退出，已关闭连接防止串轮".into(),
-                    ));
-                }
-                Ok(())
-            }
-            Err(err) => {
+            if !self.state.flags.running(handle.turn_gen) || done_tx.is_closed() {
                 let _ = done_tx.send(None);
-                Err(err)
+                return Err(ProviderError::Unsupported("当前轮次已打断或结束".into()));
             }
+            match handle
+                .rpc
+                .start_call(
+                    "session/prompt",
+                    json!({ "sessionId": handle.session_id, "prompt": blocks }),
+                )
+                .await
+            {
+                Ok(waiter) => done_tx
+                    .send(Some(waiter))
+                    .is_err()
+                    .then(|| Arc::clone(&handle.rpc)),
+                Err(err) => {
+                    let _ = done_tx.send(None);
+                    return Err(err);
+                }
+            }
+        };
+        if let Some(rpc) = needs_shutdown {
+            rpc.shutdown().await;
+            return Err(ProviderError::Process(
+                "ACP 原生插话发送后主轮已退出，已关闭连接防止串轮".into(),
+            ));
         }
+        Ok(())
     }
 
     async fn respond_approval(
@@ -224,9 +221,8 @@ impl DriverSession for AcpSession {
                     .notify("session/cancel", json!({ "sessionId": live.session_id }))
                     .await;
             }
-            if self.state.flags.current() == Some(turn_gen)
-                && let Some(children) = children
-            {
+            // 本轮 ReapScope::Turn 快照仅含本轮已验证 Identity，快返 cancelled 时也必须无条件回收。
+            if let Some(children) = children {
                 children.reap().await;
             }
         }

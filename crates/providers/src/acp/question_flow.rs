@@ -136,9 +136,30 @@ pub(super) async fn respond_pending_question(
     }
 }
 
+impl PendingQuestion {
+    fn rpc(&self) -> &Arc<JsonRpcClient> {
+        match self {
+            Self::Elicitation { rpc, .. } | Self::Interaction { rpc, .. } => rpc,
+        }
+    }
+}
+
 /// 取消所有挂起的同步提问，防止打断/断连/收尾时服务端永久挂起。
 pub(super) async fn cancel_pending_questions(state: &AcpState) {
-    for pending in state.questions.drain().await {
+    cancel_questions(state.questions.drain().await).await;
+}
+
+/// 仅取消归属指定 `rpc` 连接的挂起同步提问，避免旧连接关闭误撤新连接提问。
+pub(super) async fn cancel_pending_questions_for(state: &AcpState, rpc: &Arc<JsonRpcClient>) {
+    let items = state
+        .questions
+        .drain_if(|item| Arc::ptr_eq(item.rpc(), rpc))
+        .await;
+    cancel_questions(items).await;
+}
+
+async fn cancel_questions(items: Vec<PendingQuestion>) {
+    for pending in items {
         match pending {
             PendingQuestion::Elicitation {
                 rpc,

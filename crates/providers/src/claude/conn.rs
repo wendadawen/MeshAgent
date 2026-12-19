@@ -443,6 +443,32 @@ impl ClaudeState {
         error: Option<ErrorPayload>,
         usage: Option<TurnUsage>,
     ) {
+        self.finish_turn_inner(turn_gen, None, ok, interrupted, error, usage)
+            .await;
+    }
+
+    pub(super) async fn finish_turn_for_conn(
+        &self,
+        turn_gen: u64,
+        channel: &Arc<NdjsonChannel>,
+        ok: bool,
+        interrupted: bool,
+        error: Option<ErrorPayload>,
+        usage: Option<TurnUsage>,
+    ) {
+        self.finish_turn_inner(turn_gen, Some(channel), ok, interrupted, error, usage)
+            .await;
+    }
+
+    async fn finish_turn_inner(
+        &self,
+        turn_gen: u64,
+        channel: Option<&Arc<NdjsonChannel>>,
+        ok: bool,
+        interrupted: bool,
+        error: Option<ErrorPayload>,
+        usage: Option<TurnUsage>,
+    ) {
         let cancelled = {
             let _gate = self.sent_turn.lock().await;
             self.flags.finish_turn(turn_gen)
@@ -450,12 +476,41 @@ impl ClaudeState {
         let Some(cancelled) = cancelled else {
             return;
         };
-        let _ = tokio::time::timeout(STOP_DRAIN_TIMEOUT, self.cancel_pending_requests(false)).await;
+        let _ = tokio::time::timeout(
+            STOP_DRAIN_TIMEOUT,
+            self.cancel_pending_requests_matching(channel, false),
+        )
+        .await;
         emit_turn_finished(&self.events, cancelled, ok, interrupted, error, usage);
     }
 
     pub(super) async fn cancel_pending_requests(&self, interrupt: bool) {
-        for item in self.approvals.drain().await {
+        self.cancel_pending_requests_matching(None, interrupt).await;
+    }
+
+    pub(super) async fn cancel_pending_requests_for(
+        &self,
+        channel: &Arc<NdjsonChannel>,
+        interrupt: bool,
+    ) {
+        self.cancel_pending_requests_matching(Some(channel), interrupt)
+            .await;
+    }
+
+    async fn cancel_pending_requests_matching(
+        &self,
+        channel: Option<&Arc<NdjsonChannel>>,
+        interrupt: bool,
+    ) {
+        let approvals = match channel {
+            Some(ch) => {
+                self.approvals
+                    .drain_if(|item| Arc::ptr_eq(&item.channel, ch))
+                    .await
+            }
+            None => self.approvals.drain().await,
+        };
+        for item in approvals {
             let reply = build_permission_response(
                 &item.request_id,
                 ApprovalDecision::Deny,
@@ -464,7 +519,15 @@ impl ClaudeState {
             );
             let _ = item.channel.send(&reply).await;
         }
-        for q in self.questions.drain().await {
+        let questions = match channel {
+            Some(ch) => {
+                self.questions
+                    .drain_if(|q| Arc::ptr_eq(&q.channel, ch))
+                    .await
+            }
+            None => self.questions.drain().await,
+        };
+        for q in questions {
             let reply = build_permission_response(
                 &q.request_id,
                 ApprovalDecision::Deny,

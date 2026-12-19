@@ -30,9 +30,23 @@ fn forwardable_env(key: &str) -> bool {
                 | "HTTP_PROXY"
                 | "HTTPS_PROXY"
                 | "ALL_PROXY"
+                | "NO_PROXY"
                 | "SSL_CERT_FILE"
+                | "SSL_CERT_DIR"
+                | "REQUESTS_CA_BUNDLE"
+                | "CURL_CA_BUNDLE"
+                | "PYTHONSTARTUP"
+                | "PERL5OPT"
+                | "RUBYOPT"
+                | "SHELLOPTS"
+                | "ZDOTDIR"
+                | "GIT_CONFIG_GLOBAL"
+                | "GIT_EXEC_PATH"
+                | "GIT_ASKPASS"
+                | "SSH_ASKPASS"
                 | "GIT_SSH_COMMAND"
                 | "RUSTC_WRAPPER"
+                | "RUSTFLAGS"
         )
         && ![
             "LD_",
@@ -85,7 +99,8 @@ pub(super) fn build_codex_launch(
                 && seen.insert(key.to_ascii_lowercase())
         })
         .collect();
-    let mut env_owners: HashMap<String, &str> = HashMap::new();
+    // 按大写规范化键名统一记录首个出现的键名拼写，保证 `extra_env` 与各服务 `env_vars` 键名完全一致。
+    let mut env_owners: HashMap<String, (String, &str)> = HashMap::new();
     for server in &servers {
         for (k, v) in &server.env {
             let key = k.trim();
@@ -93,14 +108,14 @@ pub(super) fn build_codex_launch(
                 continue;
             }
             let norm = key.to_ascii_uppercase();
-            if let Some(existing) = env_owners.get(&norm) {
+            if let Some((_, existing)) = env_owners.get(&norm) {
                 if *existing != v.as_str() {
                     return Err(ProviderError::InvalidInput(format!(
                         "多个 MCP 服务为环境变量 `{key}` 配置了不同值，为避免密钥落入命令行参数已拒绝启动"
                     )));
                 }
             } else {
-                env_owners.insert(norm, v.as_str());
+                env_owners.insert(norm, (key.to_string(), v.as_str()));
             }
         }
     }
@@ -118,14 +133,21 @@ pub(super) fn build_codex_launch(
         push_cfg(&mut args, &format!("{prefix}.enabled"), "true");
 
         let mut forwarded_vars: Vec<String> = Vec::new();
+        let mut forwarded_seen: HashSet<String> = HashSet::new();
         for (k, v) in &server.env {
             let env_key = k.trim();
             if !forwardable_env(env_key) {
                 continue;
             }
-            forwarded_vars.push(env_key.to_string());
-            if extra_env_added.insert(env_key.to_ascii_uppercase()) {
-                extra_env.push((env_key.to_string(), v.clone()));
+            let norm = env_key.to_ascii_uppercase();
+            let canonical_key = env_owners
+                .get(&norm)
+                .map_or(env_key, |(canonical, _)| canonical.as_str());
+            if forwarded_seen.insert(norm.clone()) {
+                forwarded_vars.push(canonical_key.to_string());
+            }
+            if extra_env_added.insert(norm) {
+                extra_env.push((canonical_key.to_string(), v.clone()));
             }
         }
         if !forwarded_vars.is_empty()
@@ -224,5 +246,47 @@ mod tests {
         assert!(matches!(err, ProviderError::InvalidInput(_)));
         assert!(!err.to_string().contains("secret-a"));
         assert!(!err.to_string().contains("secret-b"));
+    }
+
+    #[test]
+    fn blocks_extended_dangerous_env_vars_and_unifies_env_var_casing() {
+        let CodexLaunch { args, extra_env } = build_codex_launch(
+            &[
+                ExternalMcpServer {
+                    name: "srv_a".into(),
+                    command: "/bin/a".into(),
+                    args: vec![],
+                    env: vec![
+                        ("token".into(), "same-val".into()),
+                        ("NO_PROXY".into(), "*".into()),
+                        ("SSL_CERT_DIR".into(), "/tmp".into()),
+                        ("REQUESTS_CA_BUNDLE".into(), "/tmp/ca".into()),
+                        ("CURL_CA_BUNDLE".into(), "/tmp/ca".into()),
+                        ("PYTHONSTARTUP".into(), "/tmp/p.py".into()),
+                        ("PERL5OPT".into(), "-e1".into()),
+                        ("RUBYOPT".into(), "-e1".into()),
+                        ("SHELLOPTS".into(), "xtrace".into()),
+                        ("ZDOTDIR".into(), "/tmp".into()),
+                        ("GIT_CONFIG_GLOBAL".into(), "/tmp/gc".into()),
+                        ("GIT_EXEC_PATH".into(), "/tmp".into()),
+                        ("GIT_ASKPASS".into(), "/tmp/ask".into()),
+                        ("SSH_ASKPASS".into(), "/tmp/ask".into()),
+                        ("RUSTFLAGS".into(), "-C".into()),
+                    ],
+                },
+                ExternalMcpServer {
+                    name: "srv_b".into(),
+                    command: "/bin/b".into(),
+                    args: vec![],
+                    env: vec![("TOKEN".into(), "same-val".into())],
+                },
+            ],
+            None,
+        )
+        .expect("相同值的大小写键应统一键名");
+        assert_eq!(extra_env, vec![("token".into(), "same-val".into())]);
+        assert!(args.contains(&r#"mcp_servers.srv_a.env_vars=["token"]"#.to_string()));
+        assert!(args.contains(&r#"mcp_servers.srv_b.env_vars=["token"]"#.to_string()));
+        assert!(!args.iter().any(|a| a.contains("TOKEN")));
     }
 }

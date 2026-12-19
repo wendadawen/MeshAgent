@@ -183,3 +183,72 @@ async fn on_conn_closed_shuts_down_detached_conn_and_respects_generation() {
         Ok(DriverEvent::ProcessStateChanged { alive: false })
     ));
 }
+
+#[tokio::test]
+async fn on_conn_closed_skips_unbound_or_new_conn_turn_and_stopped_offline_event() {
+    let slot = Arc::new(ConnSlot::default());
+    let flags = Arc::new(TurnFlags::default());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    let old_conn = SlowConn::new();
+    slot.install(Arc::clone(&old_conn), &flags)
+        .await
+        .expect("安装旧连接");
+    // 新轮 T2 尚未绑定到旧连接（或已绑定其他连接代号）。
+    let t2 = flags.try_begin_turn().expect("begin T2");
+    assert!(flags.bind_conn(t2, 999));
+
+    let finish_called = AtomicBool::new(false);
+    old_conn.release.notify_one();
+    assert!(
+        on_conn_closed(
+            &slot,
+            |cur| Arc::ptr_eq(cur, &old_conn),
+            ConnClosed {
+                driver: "Test",
+                stderr: "boom",
+                mcp_servers: &[],
+                flags: &flags,
+                events: &tx,
+            },
+            |_, _, _| {
+                finish_called.store(true, Ordering::SeqCst);
+                std::future::ready(())
+            },
+        )
+        .await
+    );
+    assert!(
+        !finish_called.load(Ordering::SeqCst),
+        "旧连接收尾绝不能误杀新轮 T2"
+    );
+    assert!(flags.running(t2));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(DriverEvent::ProcessStateChanged { alive: false })
+    ));
+
+    // 主动停机态下 on_conn_closed 不得再广播 alive: false。
+    let last_conn = SlowConn::new();
+    slot.install(Arc::clone(&last_conn), &flags)
+        .await
+        .expect("安装新连接");
+    flags.mark_stopped();
+    last_conn.release.notify_one();
+    assert!(
+        on_conn_closed(
+            &slot,
+            |cur| Arc::ptr_eq(cur, &last_conn),
+            ConnClosed {
+                driver: "Test",
+                stderr: "",
+                mcp_servers: &[],
+                flags: &flags,
+                events: &tx,
+            },
+            |_, _, _| std::future::ready(()),
+        )
+        .await
+    );
+    assert!(rx.try_recv().is_err(), "停机态不得广播 alive: false");
+}

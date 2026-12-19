@@ -140,9 +140,23 @@ impl DriverSession for ClaudeSession {
                 return;
             }
             channel.begin_turn().await;
+            let Some(conn_gen) = state.channel.generation_of(&channel).await else {
+                let cancelled = state.flags.is_cancelled();
+                let error = (!cancelled).then(|| {
+                    redacted_error(
+                        ErrorCode::AgentExited,
+                        "Claude 连接在发送前已断开",
+                        &state.mcp_servers,
+                    )
+                });
+                state
+                    .finish_turn(turn_gen, false, cancelled, error, None)
+                    .await;
+                return;
+            };
             {
                 let mut sent = state.sent_turn.lock().await;
-                if !state.flags.running(turn_gen) {
+                if !state.flags.running(turn_gen) || !state.flags.bind_conn(turn_gen, conn_gen) {
                     drop(sent);
                     state.finish_turn(turn_gen, false, true, None, None).await;
                     return;
@@ -220,9 +234,7 @@ impl DriverSession for ClaudeSession {
             if self.state.flags.current() == Some(turn_gen) {
                 let _ = ch.send(&frame).await;
             }
-            if self.state.flags.current() == Some(turn_gen)
-                && let Some(children) = children
-            {
+            if let Some(children) = children {
                 children.reap().await;
             }
         }

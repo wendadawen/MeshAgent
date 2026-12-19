@@ -4,16 +4,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mesh_protocol::{ProviderInfo, ProviderKind};
 use tokio::sync::{Mutex, watch};
 
-use crate::quota::now_epoch_ms;
 use crate::registry_cache::{
     CachedProbe, CachedQuota, build_disk_cache, cache_file_path, load_warm_caches,
     write_disk_cache_atomic,
 };
+use crate::registry_probe::{apply_model_probe, apply_quota_probe};
 use crate::traits::{ProviderQuotaSnapshot, SessionDriver};
 
 /// 单厂商成功探测（可用且模型非空）的短缓存时长，避免多端连入频繁重复拉起 CLI。
@@ -55,6 +55,8 @@ struct RegistryState {
     cache: Mutex<HashMap<ProviderKind, CachedProbe>>,
     quota_cache: Mutex<HashMap<ProviderKind, CachedQuota>>,
     inflight_models: InflightMap<ProviderInfo>,
+    /// 每厂商最近一次发起的模型探测 `flight_id`，用于丢弃 `force_new` 覆盖后迟到的旧航班结果。
+    latest_model_flight: std::sync::Mutex<HashMap<ProviderKind, u64>>,
     inflight_quotas: InflightMap<ProviderQuotaSnapshot>,
     last_snapshot: Mutex<Option<Vec<ProviderInfo>>>,
 }
@@ -76,6 +78,7 @@ impl RegistryState {
             cache: Mutex::new(models),
             quota_cache: Mutex::new(quotas),
             inflight_models: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            latest_model_flight: std::sync::Mutex::new(HashMap::new()),
             inflight_quotas: Arc::new(std::sync::Mutex::new(HashMap::new())),
             last_snapshot: Mutex::new(None),
         }
@@ -109,7 +112,10 @@ impl RegistryState {
         };
         let path_for_log = path.clone();
         match tokio::task::spawn_blocking(move || write_disk_cache_atomic(&path, &disk)).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                // 仅在写盘真正成功后推进 `persisted_seq`，失败批次交由后续变更或 `flush_persist()` 重试（无自旋）。
+                self.persisted_seq.send_replace(current_seq);
+            }
             Ok(Err(err)) => {
                 tracing::warn!(path = %path_for_log.display(), "写入厂商缓存失败: {err}");
             }
@@ -117,7 +123,6 @@ impl RegistryState {
                 tracing::warn!(path = %path_for_log.display(), "厂商缓存落盘任务异常: {err}");
             }
         }
-        self.persisted_seq.send_replace(current_seq);
     }
 }
 
@@ -181,6 +186,15 @@ impl ProviderRegistry {
                 });
             }
         }
+    }
+
+    /// 冲刷尚未落盘的最新缓存快照（供优雅停机前调用，失败批次会自动重试一次而不会无限自旋）。
+    pub async fn flush_persist(&self) {
+        let target = self.state.persist_seq.load(Ordering::SeqCst);
+        if target == 0 || *self.state.persisted_seq.borrow() >= target {
+            return;
+        }
+        self.state.persist_cache(target).await;
     }
 
     #[cfg(test)]
@@ -362,6 +376,13 @@ fn ensure_model_flight(
         return existing.clone();
     }
     let flight_id = state.next_flight_id.fetch_add(1, Ordering::SeqCst);
+    {
+        state
+            .latest_model_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(kind, flight_id);
+    }
     let (tx, rx) = watch::channel(None);
     inflight.insert(kind, (flight_id, rx.clone()));
     drop(inflight);
@@ -374,8 +395,17 @@ fn ensure_model_flight(
     tokio::spawn(async move {
         let _guard = guard;
         let probed = tokio::time::timeout(MODEL_PROBE_TIMEOUT, driver.probe()).await;
-        let (result, should_persist) =
-            apply_model_probe(&task_state, kind, driver.as_ref(), probed).await;
+        let (result, should_persist) = {
+            let mut cache = task_state.cache.lock().await;
+            let is_stale = task_state
+                .latest_model_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&kind)
+                .copied()
+                .is_some_and(|latest| latest != flight_id);
+            apply_model_probe(&mut cache, kind, driver.as_ref(), probed, is_stale)
+        };
         _guard.clear();
         let _ = tx.send(Some(result));
         if should_persist {
@@ -396,63 +426,6 @@ async fn probe_model_singleflight(
     wait_flight(rx)
         .await
         .unwrap_or_else(|| crate::session_kit::unavailable_provider_info(kind, label, protocol))
-}
-
-async fn apply_model_probe(
-    state: &RegistryState,
-    kind: ProviderKind,
-    driver: &dyn SessionDriver,
-    probed: Result<ProviderInfo, tokio::time::error::Elapsed>,
-) -> (ProviderInfo, bool) {
-    let now_ms = now_epoch_ms();
-    let mut guard = state.cache.lock().await;
-    match probed {
-        Ok(mut info) if info.available && !info.models.is_empty() => {
-            info.stale = None;
-            info.checked_at = Some(now_ms);
-            guard.insert(
-                kind,
-                CachedProbe {
-                    at: Instant::now(),
-                    checked_at: now_ms,
-                    disk_warm: false,
-                    info: info.clone(),
-                },
-            );
-            (info, true)
-        }
-        // CLI 明确返回不可用（如已卸载或测试主动下线）：清除旧缓存并同步落盘。
-        Ok(mut info) if !info.available => {
-            let had_cache = guard.remove(&kind).is_some();
-            info.stale = None;
-            info.checked_at = Some(now_ms);
-            (info, had_cache)
-        }
-        // 超时或 CLI 可用但模型列表瞬态为空：有旧缓存则保旧标 `stale`，绝不抹除有效清单。
-        transient => {
-            if let Some(prev) = guard.get_mut(&kind) {
-                prev.disk_warm = false;
-                prev.info.stale = Some(true);
-                prev.info.checked_at = Some(prev.checked_at);
-                return (prev.info.clone(), false);
-            }
-            let info = match transient {
-                Ok(mut info) => {
-                    info.stale = None;
-                    info.checked_at = Some(now_ms);
-                    info
-                }
-                Err(_) => {
-                    let (label, protocol) = driver.display_meta();
-                    let mut info =
-                        crate::session_kit::unavailable_provider_info(kind, label, protocol);
-                    info.stale = Some(true);
-                    info
-                }
-            };
-            (info, false)
-        }
-    }
 }
 
 fn ensure_quota_flight(
@@ -480,7 +453,10 @@ fn ensure_quota_flight(
     tokio::spawn(async move {
         let _guard = guard;
         let probed = tokio::time::timeout(QUOTA_PROBE_TIMEOUT, driver.probe_quota()).await;
-        let (result, should_persist) = apply_quota_probe(&task_state, kind, probed).await;
+        let (result, should_persist) = {
+            let mut cache = task_state.quota_cache.lock().await;
+            apply_quota_probe(&mut cache, kind, probed)
+        };
         _guard.clear();
         let _ = tx.send(Some(result));
         if should_persist {
@@ -500,77 +476,6 @@ async fn probe_quota_singleflight(
         stale: Some(true),
         ..ProviderQuotaSnapshot::default()
     })
-}
-
-async fn apply_quota_probe(
-    state: &RegistryState,
-    kind: ProviderKind,
-    probed: Result<ProviderQuotaSnapshot, tokio::time::error::Elapsed>,
-) -> (ProviderQuotaSnapshot, bool) {
-    let now_ms = now_epoch_ms();
-    let mut guard = state.quota_cache.lock().await;
-    match probed {
-        Ok(mut snap) if snap.confirmed_logged_out => {
-            let had_cache = guard.remove(&kind).is_some();
-            snap.logged_in = false;
-            snap.buckets.clear();
-            snap.stale = None;
-            snap.checked_at = Some(now_ms);
-            snap.transient_failure = false;
-            snap.confirmed_logged_out = false;
-            (snap, had_cache)
-        }
-        Ok(snap) if snap.transient_failure => preserve_quota_on_failure(&mut guard, kind),
-        Err(_) => preserve_quota_on_failure(&mut guard, kind),
-        Ok(mut snap) if snap.logged_in => {
-            let checked_at = snap.checked_at.unwrap_or(now_ms);
-            snap.checked_at = Some(checked_at);
-            snap.stale = None;
-            snap.transient_failure = false;
-            snap.confirmed_logged_out = false;
-            guard.insert(
-                kind,
-                CachedQuota {
-                    checked_at,
-                    disk_warm: false,
-                    snapshot: snap.clone(),
-                },
-            );
-            (snap, true)
-        }
-        Ok(mut snap) => {
-            let had_cache = guard.remove(&kind).is_some();
-            snap.stale = None;
-            snap.checked_at = Some(now_ms);
-            snap.transient_failure = false;
-            snap.confirmed_logged_out = false;
-            (snap, had_cache)
-        }
-    }
-}
-
-fn preserve_quota_on_failure(
-    guard: &mut HashMap<ProviderKind, CachedQuota>,
-    kind: ProviderKind,
-) -> (ProviderQuotaSnapshot, bool) {
-    if let Some(prev) = guard.get_mut(&kind) {
-        prev.disk_warm = false;
-        prev.snapshot.stale = Some(true);
-        prev.snapshot.checked_at = Some(prev.checked_at);
-        return (prev.snapshot.clone(), false);
-    }
-    (
-        ProviderQuotaSnapshot {
-            logged_in: false,
-            plan_label: None,
-            buckets: Vec::new(),
-            checked_at: None,
-            stale: Some(true),
-            transient_failure: false,
-            confirmed_logged_out: false,
-        },
-        false,
-    )
 }
 
 #[cfg(test)]

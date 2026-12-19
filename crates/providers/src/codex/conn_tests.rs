@@ -196,3 +196,164 @@ async fn early_notifications_overflow_replies_error_to_evicted_request() {
     assert_eq!(reply["id"], 1);
     assert_eq!(reply["error"]["code"], -32603);
 }
+
+#[tokio::test]
+async fn thread_closed_and_old_rpc_exit_preserve_new_turn_and_new_conn_pending() {
+    use crate::codex::elicitation::CodexApprovalKind;
+    let (state, mut rx) = CodexState::for_test();
+    let (io_old, _p1) = tokio::io::duplex(2048);
+    let (r1, w1) = tokio::io::split(io_old);
+    let (ch1, rx1) = crate::stdio::ndjson::NdjsonChannel::from_streams(w1, r1);
+    let (old_rpc, _in1) = crate::stdio::jsonrpc::JsonRpcClient::new(ch1, rx1);
+    let old_rpc = Arc::new(old_rpc);
+
+    let (io_new, _p2) = tokio::io::duplex(2048);
+    let (r2, w2) = tokio::io::split(io_new);
+    let (ch2, rx2) = crate::stdio::ndjson::NdjsonChannel::from_streams(w2, r2);
+    let (new_rpc, _in2) = crate::stdio::jsonrpc::JsonRpcClient::new(ch2, rx2);
+    let new_rpc = Arc::new(new_rpc);
+
+    state
+        .conn
+        .set(Arc::new(super::LiveCodex {
+            rpc: Arc::clone(&old_rpc),
+            thread_id: "old-thread".into(),
+        }))
+        .await;
+    // 新轮 T2 尚未绑定到 old_rpc（模拟释锁窗口内开启的新轮）。
+    let t2 = state.flags.try_begin_turn().expect("begin T2");
+    let _ = state.turn_stream.lock().await.on_delta(
+        mesh_protocol::StreamChannel::Text,
+        &json!({ "itemId": "t2-item" }),
+        "keep".into(),
+    );
+    let _ = state
+        .approvals
+        .insert_if(
+            || true,
+            super::PendingApproval {
+                rpc: Arc::clone(&old_rpc),
+                rpc_id: json!(1),
+                kind: CodexApprovalKind::Standard,
+            },
+        )
+        .await;
+    let _ = state
+        .approvals
+        .insert_if(
+            || true,
+            super::PendingApproval {
+                rpc: Arc::clone(&new_rpc),
+                rpc_id: json!(2),
+                kind: CodexApprovalKind::Standard,
+            },
+        )
+        .await;
+    let _ = state
+        .questions
+        .insert_if(
+            || true,
+            super::PendingQuestion {
+                rpc: Arc::clone(&new_rpc),
+                rpc_id: json!(3),
+                question_keys: vec!["q".into()],
+            },
+        )
+        .await;
+
+    super::handle_thread_closed(&state, &old_rpc).await;
+    assert!(state.flags.running(t2), "thread/closed 绝不能误杀未绑定 T2");
+    assert!(
+        matches!(
+            state
+                .turn_stream
+                .lock()
+                .await
+                .on_item_completed(&json!({ "item": { "type": "agentMessage", "id": "t2-item" } })),
+            crate::codex::map::TextCompletion::Streamed { .. }
+        ),
+        "不得清空活跃新轮 T2 的流式去重状态"
+    );
+    assert_eq!(
+        state
+            .approvals
+            .drain_if(|a| Arc::ptr_eq(&a.rpc, &new_rpc))
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(
+        state
+            .questions
+            .drain_if(|q| Arc::ptr_eq(&q.rpc, &new_rpc))
+            .await
+            .len(),
+        1
+    );
+    while let Ok(ev) = rx.try_recv() {
+        assert!(!matches!(ev, DriverEvent::TurnFinished { .. }));
+    }
+}
+
+#[tokio::test]
+async fn codex_pump_closed_ignores_new_turn_and_keeps_new_conn_pending() {
+    use crate::codex::elicitation::CodexApprovalKind;
+    let (state, mut rx) = CodexState::for_test();
+    let state = Arc::new(state);
+    let (io_old, _p1) = tokio::io::duplex(2048);
+    let (r1, w1) = tokio::io::split(io_old);
+    let (ch1, rx1) = crate::stdio::ndjson::NdjsonChannel::from_streams(w1, r1);
+    let (old_rpc, old_inbound) = crate::stdio::jsonrpc::JsonRpcClient::new(ch1, rx1);
+    let old_rpc = Arc::new(old_rpc);
+
+    let (io_new, _p2) = tokio::io::duplex(2048);
+    let (r2, w2) = tokio::io::split(io_new);
+    let (ch2, rx2) = crate::stdio::ndjson::NdjsonChannel::from_streams(w2, r2);
+    let (new_rpc, _in2) = crate::stdio::jsonrpc::JsonRpcClient::new(ch2, rx2);
+    let new_rpc = Arc::new(new_rpc);
+
+    state
+        .conn
+        .set(Arc::new(super::LiveCodex {
+            rpc: Arc::clone(&old_rpc),
+            thread_id: "old".into(),
+        }))
+        .await;
+    let t2 = state.flags.try_begin_turn().expect("begin T2");
+    assert!(state.flags.bind_conn(t2, 999));
+    let _ = state
+        .approvals
+        .insert_if(
+            || true,
+            super::PendingApproval {
+                rpc: Arc::clone(&new_rpc),
+                rpc_id: json!(10),
+                kind: CodexApprovalKind::Standard,
+            },
+        )
+        .await;
+
+    let pump = tokio::spawn(super::pump_inbound(
+        Arc::clone(&state),
+        Arc::clone(&old_rpc),
+        old_inbound,
+    ));
+    old_rpc.shutdown().await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), pump)
+        .await
+        .expect("pump 退出")
+        .expect("无 panic");
+
+    assert!(state.flags.running(t2));
+    assert_eq!(
+        state
+            .approvals
+            .drain_if(|a| Arc::ptr_eq(&a.rpc, &new_rpc))
+            .await
+            .len(),
+        1
+    );
+    while let Ok(ev) = rx.try_recv() {
+        assert!(!matches!(ev, DriverEvent::TurnFinished { .. }));
+    }
+}

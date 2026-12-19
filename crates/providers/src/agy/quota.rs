@@ -19,16 +19,25 @@ use crate::traits::ProviderQuotaSnapshot;
 pub(super) const QUOTA_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const QUOTA_THROTTLE_TTL: Duration = Duration::from_secs(60);
 
+#[derive(Default)]
+struct QuotaCacheInner {
+    /// 单调递增代号：`clear()` 时递增，防止清理前已发出的旧额度探测回写 `last`。
+    epoch: u64,
+    last: Option<(Instant, ProviderQuotaSnapshot)>,
+}
+
 /// 实例级额度节流缓存（挂在 `AgyAdapter` 上，零全局静态态；严禁缓存失败或未登录态）。
 #[derive(Default)]
 pub(super) struct AgyQuotaCache {
-    last: Mutex<Option<(Instant, ProviderQuotaSnapshot)>>,
+    inner: Mutex<QuotaCacheInner>,
 }
 
 impl AgyQuotaCache {
     /// 清空额度节流缓存（供强制刷新穿透）。
     pub(super) async fn clear(&self) {
-        *self.last.lock().await = None;
+        let mut guard = self.inner.lock().await;
+        guard.epoch = guard.epoch.wrapping_add(1);
+        guard.last = None;
     }
 
     async fn get_or_fetch_with_clock<C, F, Fut>(&self, now_fn: C, fetch: F) -> ProviderQuotaSnapshot
@@ -38,21 +47,25 @@ impl AgyQuotaCache {
         Fut: Future<Output = ProviderQuotaSnapshot>,
     {
         let before = now_fn();
-        {
-            let guard = self.last.lock().await;
-            if let Some((fetched_at, snap)) = guard.as_ref()
+        let epoch = {
+            let guard = self.inner.lock().await;
+            if let Some((fetched_at, snap)) = guard.last.as_ref()
                 && before.saturating_duration_since(*fetched_at) < QUOTA_THROTTLE_TTL
             {
                 return snap.clone();
             }
-        }
+            guard.epoch
+        };
         let fresh = fetch().await;
         let finished_at = now_fn();
-        let mut guard = self.last.lock().await;
+        let mut guard = self.inner.lock().await;
+        if guard.epoch != epoch {
+            return fresh;
+        }
         if fresh.confirmed_logged_out {
-            *guard = None;
+            guard.last = None;
         } else if fresh.logged_in && !fresh.transient_failure {
-            *guard = Some((finished_at, fresh.clone()));
+            guard.last = Some((finished_at, fresh.clone()));
         }
         fresh
     }
@@ -402,5 +415,44 @@ mod tests {
             })
             .await;
         assert_eq!(bypassed.plan_label.as_deref(), Some("fresh-after-clear"));
+    }
+
+    #[tokio::test]
+    async fn clear_during_inflight_fetch_discards_stale_quota_writeback() {
+        let cache = std::sync::Arc::new(AgyQuotaCache::default());
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+
+        let task = tokio::spawn({
+            let cache = std::sync::Arc::clone(&cache);
+            let started = std::sync::Arc::clone(&started);
+            let release = std::sync::Arc::clone(&release);
+            async move {
+                cache
+                    .get_or_fetch_with_clock(Instant::now, move || async move {
+                        started.notify_one();
+                        release.notified().await;
+                        ProviderQuotaSnapshot {
+                            logged_in: true,
+                            plan_label: Some("stale-after-clear".into()),
+                            ..Default::default()
+                        }
+                    })
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("fetch 启动");
+        cache.clear().await;
+        release.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("fetch 完成")
+            .expect("无 panic");
+        assert!(
+            cache.inner.lock().await.last.is_none(),
+            "clear() 之前的旧额度结果不得回写缓存"
+        );
     }
 }

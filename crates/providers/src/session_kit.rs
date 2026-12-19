@@ -140,6 +140,8 @@ struct TurnState {
     active: bool,
     cancelled: bool,
     stopped: bool,
+    /// 当前活跃轮次绑定的连接安装代号（`ConnSlot::generation`），防止旧连接延迟收尾误杀新轮。
+    owner_conn_gen: Option<u64>,
 }
 
 #[derive(Default)]
@@ -176,7 +178,31 @@ impl TurnFlags {
             .ok_or_else(|| ProviderError::Process("会话轮次已耗尽".into()))?;
         state.active = true;
         state.cancelled = false;
+        state.owner_conn_gen = None;
         Ok(state.generation)
+    }
+
+    /// 将当前活跃轮次绑定到指定连接安装代号；轮号已变化或已停机时返回 `false`。
+    pub(crate) fn bind_conn(&self, turn_gen: u64, conn_gen: u64) -> bool {
+        let mut state = self.snapshot();
+        if !state.active || state.generation != turn_gen || state.stopped {
+            return false;
+        }
+        state.owner_conn_gen = Some(conn_gen);
+        true
+    }
+
+    /// 仅当活跃轮次确实绑定到指定连接代号时返回轮号。
+    pub(crate) fn current_for_conn(&self, conn_gen: u64) -> Option<u64> {
+        let state = self.snapshot();
+        (state.active && state.owner_conn_gen == Some(conn_gen)).then_some(state.generation)
+    }
+
+    /// 仅当活跃轮次确实绑定到指定连接代号时返回 `(轮号, 是否已取消)`。
+    pub(crate) fn current_and_cancelled_for_conn(&self, conn_gen: u64) -> Option<(u64, bool)> {
+        let state = self.snapshot();
+        (state.active && state.owner_conn_gen == Some(conn_gen))
+            .then_some((state.generation, state.cancelled))
     }
 
     pub(crate) fn current(&self) -> Option<u64> {
@@ -196,6 +222,7 @@ impl TurnFlags {
             return None;
         }
         state.active = false;
+        state.owner_conn_gen = None;
         Some(state.cancelled)
     }
 
@@ -241,11 +268,6 @@ impl TurnFlags {
         state.stopped = true;
         state.cancelled = true;
         self.cancel_signal.notify_waiters();
-    }
-
-    pub(crate) fn current_and_cancelled(&self) -> (Option<u64>, bool) {
-        let state = self.snapshot();
-        (state.active.then_some(state.generation), state.cancelled)
     }
 
     #[cfg(test)]
@@ -297,6 +319,23 @@ impl<T> PendingMap<T> {
         map.drain().map(|(_, item)| item).collect()
     }
 
+    /// 仅排空满足谓词的条目（如按连接指针隔离取消，避免误撤新连接上的待决审批与提问）。
+    pub(crate) async fn drain_if(&self, mut pred: impl FnMut(&T) -> bool) -> Vec<T> {
+        let mut map = self.items.lock().await;
+        let keys: Vec<String> = map
+            .iter()
+            .filter(|(_, item)| pred(item))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut drained = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(item) = map.remove(&key) {
+                drained.push(item);
+            }
+        }
+        drained
+    }
+
     #[cfg(test)]
     pub(crate) async fn is_empty(&self) -> bool {
         self.items.lock().await.is_empty()
@@ -343,6 +382,12 @@ impl<T> Default for SlotInner<T> {
 pub(crate) struct DetachedConn<T> {
     conn: Arc<T>,
     generation: u64,
+}
+
+impl<T> DetachedConn<T> {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 /// 常驻连接槽位：封装判活、PID 查询、旧连接归属比对与代号隔离的安全停机。
@@ -430,12 +475,17 @@ impl<T: LiveProcess> ConnSlot<T> {
     }
 
     pub(crate) async fn is_current(&self, target: &Arc<T>) -> bool {
-        self.inner
-            .lock()
-            .await
+        self.generation_of(target).await.is_some()
+    }
+
+    /// 若 `target` 仍为当前槽位连接，返回其安装代号。
+    pub(crate) async fn generation_of(&self, target: &Arc<T>) -> Option<u64> {
+        let guard = self.inner.lock().await;
+        guard
             .conn
             .as_ref()
             .is_some_and(|cur| Arc::ptr_eq(cur, target))
+            .then_some(guard.generation)
     }
 
     #[cfg(test)]
@@ -508,14 +558,16 @@ where
     let Some(detached) = slot.take_if(is_owner).await else {
         return false;
     };
-    let (turn_gen, cancelled) = closed.flags.current_and_cancelled();
+    let turn_state = closed
+        .flags
+        .current_and_cancelled_for_conn(detached.generation);
     let stderr = log_process_exit(
         closed.driver,
         closed.stderr,
         closed.mcp_servers,
         closed.flags.is_stopped(),
     );
-    if let Some(turn_gen) = turn_gen {
+    if let Some((turn_gen, cancelled)) = turn_state {
         let error = (!cancelled).then(|| ErrorPayload::new(ErrorCode::AgentExited, stderr));
         finish_turn(turn_gen, cancelled, error).await;
     }
@@ -524,7 +576,7 @@ where
         let guard = slot.inner.lock().await;
         guard.conn.is_none() && guard.generation == detached.generation
     };
-    if still_empty {
+    if still_empty && !closed.flags.is_stopped() {
         let _ = closed
             .events
             .send(DriverEvent::ProcessStateChanged { alive: false });

@@ -474,3 +474,74 @@ async fn disk_cache_file_uses_0600_permissions_on_unix() -> Result<(), String> {
     assert_eq!(mode, 0o600, "磁盘缓存必须限制为 0o600 仅当前用户可读");
     Ok(())
 }
+
+#[tokio::test]
+async fn stale_model_flight_does_not_overwrite_newer_cache_or_persist() {
+    let mut cache = HashMap::new();
+    let driver = CountingDriver::basic(ProviderKind::Codex);
+    let mut fresh = driver.probe().await;
+    fresh.version = Some("v-fresh".into());
+    let (res_fresh, persist_fresh) = crate::registry_probe::apply_model_probe(
+        &mut cache,
+        ProviderKind::Codex,
+        &driver,
+        Ok(fresh),
+        false,
+    );
+    assert!(persist_fresh);
+    assert_eq!(res_fresh.version.as_deref(), Some("v-fresh"));
+
+    // 旧航班（is_stale = true）即使携带旧版本或超时结果，也不得覆写缓存或触发写盘。
+    let mut stale = driver.probe().await;
+    stale.version = Some("v-stale".into());
+    let (_, persist_stale) = crate::registry_probe::apply_model_probe(
+        &mut cache,
+        ProviderKind::Codex,
+        &driver,
+        Ok(stale),
+        true,
+    );
+    assert!(!persist_stale);
+    assert_eq!(
+        cache
+            .get(&ProviderKind::Codex)
+            .and_then(|e| e.info.version.as_deref()),
+        Some("v-fresh")
+    );
+    assert_eq!(
+        cache.get(&ProviderKind::Codex).and_then(|e| e.info.stale),
+        None
+    );
+}
+
+#[tokio::test]
+async fn failed_persist_keeps_seq_and_flush_persist_retries() -> Result<(), String> {
+    let base = std::env::temp_dir().join(format!("mesh-reg-retry-{}", uuid::Uuid::new_v4()));
+    let blocker = base.join("runtime");
+    std::fs::create_dir_all(&blocker).map_err(|e| e.to_string())?;
+    let cache_file = crate::registry_cache::cache_file_path(&base);
+    // 将目标缓存路径预先占为目录，使原子 rename 必然失败。
+    std::fs::create_dir_all(&cache_file).map_err(|e| e.to_string())?;
+
+    let mut reg = ProviderRegistry::with_cache_dir(base.clone());
+    reg.register(Arc::new(CountingDriver::basic(ProviderKind::Codex)) as Arc<dyn SessionDriver>);
+    let _ = reg.probe_all().await;
+    // 直接尝试写盘，失败后 persisted_seq 不得推进。
+    reg.state.persist_cache(1).await;
+    assert_eq!(
+        *reg.state.persisted_seq.borrow(),
+        0,
+        "写盘失败不得推进 persisted_seq"
+    );
+
+    // 解除阻碍后调用 flush_persist() 应重试成功并推进 persisted_seq。
+    std::fs::remove_dir(&cache_file).map_err(|e| e.to_string())?;
+    reg.flush_persist().await;
+    assert!(
+        *reg.state.persisted_seq.borrow() >= 1,
+        "flush_persist 应重试并推进 persisted_seq"
+    );
+    assert!(cache_file.is_file(), "重试后缓存文件应真实落盘");
+    let _ = std::fs::remove_dir_all(&base);
+    Ok(())
+}

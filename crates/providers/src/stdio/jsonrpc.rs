@@ -13,27 +13,15 @@ use mesh_protocol::ExternalMcpServer;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::process::redact_mcp_secrets;
-use crate::stdio::ndjson::NdjsonChannel;
+use crate::redact::{SecretRedactor, build_mcp_redactor};
+use crate::stdio::ndjson::{NdjsonChannel, read_stderr_snapshot};
 use crate::traits::ProviderError;
 
 const INBOUND_CHANNEL_CAP: usize = 512;
 
-/// 出站错误与日志脱敏回调：用于剥离 MCP 环境变量密钥，防止经 JSON-RPC 错误或 stderr 泄漏。
-pub(crate) type SecretRedactor = Arc<dyn Fn(&str) -> String + Send + Sync>;
-
-/// 构造基于 MCP 环境变量表的脱敏回调。
+/// 构造基于 MCP 环境变量表与通用令牌规则的脱敏回调（始终启用通用 Bearer/API Key 脱敏）。
 pub(crate) fn mcp_redactor(servers: &[ExternalMcpServer]) -> Option<SecretRedactor> {
-    let has_secrets = servers
-        .iter()
-        .any(|s| s.env.iter().any(|(_, v)| v.trim().len() >= 4));
-    if !has_secrets {
-        return None;
-    }
-    let servers = servers.to_vec();
-    Some(Arc::new(move |text: &str| {
-        redact_mcp_secrets(text, &servers)
-    }))
+    Some(build_mcp_redactor(servers))
 }
 
 fn apply_redactor(redactor: Option<&SecretRedactor>, text: &str) -> String {
@@ -180,6 +168,7 @@ impl JsonRpcClient {
         let closed_loop = Arc::clone(&closed);
         // 仅持有弱引用与 stderr 句柄，避免超时取消丢弃客户端时循环强引用泄漏子进程。
         let stderr_loop = channel.stderr_handle();
+        let mut stderr_done_loop = channel.stderr_done();
         let ch_weak_fwd = Arc::downgrade(&channel);
         let ch_weak_dispatch = Arc::downgrade(&channel);
 
@@ -249,10 +238,8 @@ impl JsonRpcClient {
             if overflowed || consumer_dead {
                 trigger_channel_shutdown(&ch_weak_dispatch);
             }
-            let raw_stderr = {
-                let guard = stderr_loop.lock().await;
-                String::from_utf8_lossy(&guard).trim().to_string()
-            };
+            // 退出前与 `NdjsonChannel::stderr_snapshot` 保持一致，有界等待尾部 stderr 排空。
+            let raw_stderr = read_stderr_snapshot(&stderr_loop, &mut stderr_done_loop, true).await;
             let stderr = apply_redactor(redactor.as_ref(), &raw_stderr);
             let reason = if overflowed {
                 "底层常驻进程入站消息积压超限，已断开".to_string()

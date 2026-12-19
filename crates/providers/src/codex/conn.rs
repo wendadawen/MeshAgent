@@ -175,6 +175,30 @@ impl CodexState {
         interrupted: bool,
         error: Option<ErrorPayload>,
     ) {
+        self.finish_turn_inner(turn_gen, None, ok, interrupted, error)
+            .await;
+    }
+
+    pub(super) async fn finish_turn_for_conn(
+        &self,
+        turn_gen: u64,
+        rpc: &Arc<JsonRpcClient>,
+        ok: bool,
+        interrupted: bool,
+        error: Option<ErrorPayload>,
+    ) {
+        self.finish_turn_inner(turn_gen, Some(rpc), ok, interrupted, error)
+            .await;
+    }
+
+    async fn finish_turn_inner(
+        &self,
+        turn_gen: u64,
+        rpc: Option<&Arc<JsonRpcClient>>,
+        ok: bool,
+        interrupted: bool,
+        error: Option<ErrorPayload>,
+    ) {
         let mut gate = self.start_gate.lock().await;
         let Some(cancelled) = self.flags.finish_turn(turn_gen) else {
             return;
@@ -184,7 +208,7 @@ impl CodexState {
         *self.active_turn_id.lock().await = None;
         self.turn_stream.lock().await.reset();
         let usage = self.usage_tracker.lock().await.finish_turn();
-        let pending = self.take_pending().await;
+        let pending = self.take_pending_matching(rpc).await;
         emit_turn_finished(&self.events, cancelled, ok, interrupted, error, usage);
         drop(gate);
         Self::reply_cancelled(pending).await;
@@ -192,7 +216,32 @@ impl CodexState {
 
     /// 锁内摘下旧轮请求；写管道必须在释放开轮锁之后。
     pub(super) async fn take_pending(&self) -> (Vec<PendingApproval>, Vec<PendingQuestion>) {
-        (self.approvals.drain().await, self.questions.drain().await)
+        self.take_pending_matching(None).await
+    }
+
+    /// 仅摘下归属指定 `rpc` 连接的待决审批与提问，避免旧连接退出误撤新连接请求。
+    pub(super) async fn take_pending_for(
+        &self,
+        rpc: &Arc<JsonRpcClient>,
+    ) -> (Vec<PendingApproval>, Vec<PendingQuestion>) {
+        self.take_pending_matching(Some(rpc)).await
+    }
+
+    async fn take_pending_matching(
+        &self,
+        rpc: Option<&Arc<JsonRpcClient>>,
+    ) -> (Vec<PendingApproval>, Vec<PendingQuestion>) {
+        match rpc {
+            Some(target) => (
+                self.approvals
+                    .drain_if(|item| Arc::ptr_eq(&item.rpc, target))
+                    .await,
+                self.questions
+                    .drain_if(|item| Arc::ptr_eq(&item.rpc, target))
+                    .await,
+            ),
+            None => (self.approvals.drain().await, self.questions.drain().await),
+        }
     }
 
     pub(super) async fn reply_cancelled(
@@ -218,40 +267,47 @@ impl CodexState {
         }
     }
 
-    /// 经 `ready_gate` 串行摘下已失效连接并按需清理 `external_id` / 广播一次脱敏 `SessionReset`。
-    /// 必须在 `finish_turn` 之前调用，确保下一轮入口放开时绝不会复用已损坏线程。
+    /// 经 `ready_gate` 串行摘下已失效连接，持锁原子捕获归属该连接的活跃轮号，并按需清理 `external_id` / 广播一次脱敏 `SessionReset`。
+    /// 必须在 `finish_turn` 之前调用，确保下一轮入口放开时绝不会复用已损坏线程，且绝不在释锁后再读取全局 `flags.current()`。
     pub(super) async fn detach_stale_for_reset(
         &self,
         rpc: &Arc<JsonRpcClient>,
         reset_reason: Option<String>,
-    ) -> Option<DetachedConn<LiveCodex>> {
+    ) -> Option<(DetachedConn<LiveCodex>, Option<u64>)> {
         let _ready = self.ready_gate.lock().await;
         let detached = self.conn.take_if(|cur| Arc::ptr_eq(&cur.rpc, rpc)).await?;
+        let bound_turn = self.flags.current_for_conn(detached.generation());
         if let Some(reason) = reset_reason {
             self.clear_thread_and_emit_reset(reason).await;
         } else {
             *self.external_id.lock().await = None;
         }
-        Some(detached)
+        Some((detached, bound_turn))
     }
 }
 
-/// 收到 `thread/closed` 通知时先在 `ready_gate` 下摘槽并确认仍为当前连接，再清 `external_id` / 收口轮次 / 关停旧连接。
+/// 收到 `thread/closed` 通知时先在 `ready_gate` 下摘槽并原子捕获归属该 `rpc` 的轮号，再清 `external_id` / 收口轮次 / 关停旧连接。
 pub(super) async fn handle_thread_closed(state: &CodexState, rpc: &Arc<JsonRpcClient>) {
     let reason = "Codex 线程已被服务端关闭，已重置以便下轮重建".to_string();
-    let Some(detached) = state.detach_stale_for_reset(rpc, Some(reason)).await else {
+    let Some((detached, bound_turn)) = state.detach_stale_for_reset(rpc, Some(reason)).await else {
         return;
     };
-    if let Some(turn_gen) = state.flags.current() {
+    if let Some(turn_gen) = bound_turn {
         let err = ErrorPayload::new(
             ErrorCode::AgentConnection,
             "Codex 线程已关闭，本轮已结束，请重新发送消息",
         );
-        state.finish_turn(turn_gen, false, false, Some(err)).await;
+        state
+            .finish_turn_for_conn(turn_gen, rpc, false, false, Some(err))
+            .await;
     } else {
-        state.usage_tracker.lock().await.reset_thread();
-        state.turn_stream.lock().await.reset();
-        let pending = state.take_pending().await;
+        let _gate = state.start_gate.lock().await;
+        if !state.flags.is_active() {
+            state.usage_tracker.lock().await.reset_thread();
+            state.turn_stream.lock().await.reset();
+        }
+        let pending = state.take_pending_for(rpc).await;
+        drop(_gate);
         CodexState::reply_cancelled(pending).await;
     }
     state
@@ -354,10 +410,12 @@ pub(super) async fn pump_inbound(
                     |cur| Arc::ptr_eq(&cur.rpc, &rpc),
                     closed,
                     |turn_gen, interrupted, error| {
-                        state.finish_turn(turn_gen, false, interrupted, error)
+                        state.finish_turn_for_conn(turn_gen, &rpc, false, interrupted, error)
                     },
                 )
                 .await;
+                let pending = state.take_pending_for(&rpc).await;
+                CodexState::reply_cancelled(pending).await;
                 if !owned {
                     rpc.shutdown().await;
                 }

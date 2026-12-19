@@ -78,6 +78,8 @@ impl CachedProbe {
 
 #[derive(Default)]
 struct CacheInner {
+    /// 单调递增代号：`clear()` 时递增，防止清理前已发出的旧探测回写缓存或冷却表。
+    epoch: u64,
     entries: HashMap<BinaryFingerprint, (Instant, CachedProbe)>,
     failures: HashMap<BinaryFingerprint, Instant>,
 }
@@ -92,6 +94,7 @@ impl ProbeCache {
     /// 清空全部指纹缓存与失败冷却（供强制刷新穿透）。
     pub(super) async fn clear(&self) {
         let mut guard = self.inner.lock().await;
+        guard.epoch = guard.epoch.wrapping_add(1);
         guard.entries.clear();
         guard.failures.clear();
     }
@@ -123,7 +126,7 @@ impl ProbeCache {
         Fut: Future<Output = CachedProbe>,
     {
         let before = now_fn();
-        {
+        let epoch = {
             let mut guard = self.inner.lock().await;
             prune_expired(&mut guard, before);
             if let Some((_, cached)) = guard.entries.get(fingerprint) {
@@ -132,10 +135,14 @@ impl ProbeCache {
             if guard.failures.contains_key(fingerprint) {
                 return CachedProbe::default();
             }
-        }
+            guard.epoch
+        };
         let result = probe_fn().await;
         let finished_at = now_fn();
         let mut guard = self.inner.lock().await;
+        if guard.epoch != epoch {
+            return result;
+        }
         prune_expired(&mut guard, finished_at);
         if result.is_usable() {
             guard.failures.remove(fingerprint);
@@ -371,5 +378,42 @@ mod tests {
         assert!(cache.inner.lock().await.failures.contains_key(&fp_new));
         cache.clear().await;
         assert!(cache.inner.lock().await.failures.is_empty());
+    }
+
+    #[tokio::test]
+    async fn clear_during_inflight_probe_discards_stale_failure_cooldown() {
+        let cache = Arc::new(ProbeCache::default());
+        let fp = BinaryFingerprint::new_for_test(PathBuf::from("/bin/agy-race"), 3, 3);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let task = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            let fp = fp.clone();
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            async move {
+                cache
+                    .get_or_probe(&fp, move || async move {
+                        started.notify_one();
+                        release.notified().await;
+                        CachedProbe::default()
+                    })
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("探测启动");
+        cache.clear().await;
+        release.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("探测完成")
+            .expect("无 panic");
+        assert!(
+            !cache.inner.lock().await.failures.contains_key(&fp),
+            "clear() 之前的过期失败不得回写冷却表"
+        );
     }
 }

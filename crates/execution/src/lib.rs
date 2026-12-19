@@ -12,6 +12,8 @@ mod tree {
     use tokio::time::timeout;
 
     /// 非 Unix 平台的空进程树快照占位（不执行 `/bin/ps` 枚举）。
+    ///
+    /// 当前仅支持 Unix 整树回收；若后续启用 Windows 构建目标，需接入 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）。
     pub struct Children;
 
     impl Children {

@@ -223,3 +223,97 @@ async fn failed_initialize_write_reports_missing_resume_from_stderr() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn old_channel_exit_keeps_new_turn_and_new_conn_pending_requests() {
+    let (state, mut events) = test_state(PermissionMode::Ask, None);
+    let (old_ch, old_inbound, _old_r, _old_w) = duplex_channel(1024);
+    let (new_ch, _new_inbound, _new_r, _new_w) = duplex_channel(1024);
+
+    // 安装旧通道后模拟新轮 T2 绑定到新代号 99，且分别在旧/新通道挂起审批与提问。
+    state.channel.set(Arc::clone(&old_ch)).await;
+    let t2 = state.flags.try_begin_turn().expect("begin T2");
+    assert!(state.flags.bind_conn(t2, 99));
+
+    let _old_a = state
+        .approvals
+        .insert_if(
+            || true,
+            PendingApproval {
+                channel: Arc::clone(&old_ch),
+                request_id: "old-a".into(),
+                input: json!({}),
+            },
+        )
+        .await;
+    let _new_a = state
+        .approvals
+        .insert_if(
+            || true,
+            PendingApproval {
+                channel: Arc::clone(&new_ch),
+                request_id: "new-a".into(),
+                input: json!({}),
+            },
+        )
+        .await;
+    let _old_q = state
+        .questions
+        .insert_if(
+            || true,
+            PendingQuestion {
+                channel: Arc::clone(&old_ch),
+                request_id: "old-q".into(),
+                question_keys: vec!["k".into()],
+                input: json!({}),
+            },
+        )
+        .await;
+    let _new_q = state
+        .questions
+        .insert_if(
+            || true,
+            PendingQuestion {
+                channel: Arc::clone(&new_ch),
+                request_id: "new-q".into(),
+                question_keys: vec!["k".into()],
+                input: json!({}),
+            },
+        )
+        .await;
+
+    let (activate, activated) = oneshot::channel();
+    activate.send(()).expect("激活");
+    let pump = tokio::spawn(pump_claude(
+        Arc::clone(&state),
+        Arc::clone(&old_ch),
+        old_inbound,
+        activated,
+        None,
+    ));
+    old_ch.shutdown().await;
+    wait_pump(pump).await;
+
+    assert!(state.flags.running(t2), "旧通道退出绝不能斩杀新轮 T2");
+    assert_eq!(
+        state
+            .approvals
+            .drain_if(|item| Arc::ptr_eq(&item.channel, &new_ch))
+            .await
+            .len(),
+        1,
+        "新通道审批不得被旧通道退出误撤"
+    );
+    assert_eq!(
+        state
+            .questions
+            .drain_if(|q| Arc::ptr_eq(&q.channel, &new_ch))
+            .await
+            .len(),
+        1,
+        "新通道提问不得被旧通道退出误撤"
+    );
+    while let Ok(ev) = events.try_recv() {
+        assert!(!matches!(ev, DriverEvent::TurnFinished { .. }));
+    }
+}

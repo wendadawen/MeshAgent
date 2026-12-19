@@ -5,36 +5,31 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use mesh_protocol::{ApprovalDecision, ErrorPayload, ExternalMcpServer, PermissionMode, TurnUsage};
+use mesh_protocol::{ErrorPayload, ExternalMcpServer, PermissionMode, TurnUsage};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::warn;
 
 use crate::acp::AcpAdapter;
-use crate::acp::elicitation::{
-    ElicitationEnvelope, elicitation_cancel_response, is_interaction_permission,
-};
 use crate::acp::map::{
     AcpSystemPromptMode, attach_session_system_prompt, cancelled_outcome, client_capabilities,
     detect_resume_capability, detect_system_prompt_mode, map_mcp_servers, merge_session_meta,
-    parse_permission_request, permission_outcome,
 };
 use crate::acp::models::{
     AcpModel, default_resolve_model, parse_available_models, parse_default_model,
 };
 use crate::acp::prompt::ActivePrompt;
-use crate::acp::question_flow::{
-    PendingQuestion, cancel_pending_questions, handle_elicitation, handle_interaction_question,
-};
+use crate::acp::question_flow::PendingQuestion;
 use crate::process::{redact_mcp_secrets, utf8_path};
 use crate::session_kit::{
-    ConnClosed, ConnSlot, LiveProcess, PendingMap, TurnFlags, emit_turn_finished, on_conn_closed,
-    publish_external_id,
+    ConnSlot, LiveProcess, PendingMap, TurnFlags, emit_turn_finished, publish_external_id,
 };
 use crate::stdio::jsonrpc::{
-    JsonRpcClient, JsonRpcLaunch, RpcFailure, RpcInbound, RpcResponseWaiter, mcp_redactor,
+    JsonRpcClient, JsonRpcLaunch, RpcFailure, RpcResponseWaiter, mcp_redactor,
 };
 use crate::traits::{DriverEvent, ProviderError};
+
+pub(super) use crate::acp::inbound::pump_inbound;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -344,6 +339,16 @@ impl AcpState {
             let _ = item.rpc.reply_ok(item.rpc_id, cancelled_outcome()).await;
         }
     }
+
+    pub(super) async fn cancel_pending_approvals_for(&self, rpc: &Arc<JsonRpcClient>) {
+        for item in self
+            .approvals
+            .drain_if(|item| Arc::ptr_eq(&item.rpc, rpc))
+            .await
+        {
+            let _ = item.rpc.reply_ok(item.rpc_id, cancelled_outcome()).await;
+        }
+    }
 }
 
 fn attach_session_context(
@@ -446,153 +451,4 @@ pub(super) async fn open_or_load_session(
         .ok_or_else(|| ProviderError::Process("ACP session/new 未返回 sessionId".into()))?
         .to_string();
     Ok((sid, res, reset_reason))
-}
-
-async fn owns_active_prompt(state: &AcpState, rpc: &Arc<JsonRpcClient>, params: &Value) -> bool {
-    !state.flags.is_cancelled()
-        && state
-            .active_prompt
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|p| p.owns(rpc, params))
-}
-
-pub(super) async fn pump_inbound(
-    state: Arc<AcpState>,
-    rpc: Arc<JsonRpcClient>,
-    mut rx: mpsc::Receiver<RpcInbound>,
-) {
-    while let Some(msg) = rx.recv().await {
-        match msg {
-            RpcInbound::Notification { method, params } if method == "session/update" => {
-                if !state.flags.is_cancelled()
-                    && let Some(prompt) = state.active_prompt.lock().await.as_mut()
-                    && prompt.owns(&rpc, &params)
-                {
-                    prompt.update(&params).await;
-                }
-            }
-            RpcInbound::Request { id, method, params }
-                if method == "session/request_permission" =>
-            {
-                if owns_active_prompt(&state, &rpc, &params).await {
-                    handle_permission(&state, &rpc, id, &params).await;
-                } else {
-                    let _ = rpc.reply_ok(id, cancelled_outcome()).await;
-                }
-            }
-            RpcInbound::Request { id, method, params }
-                if matches!(
-                    method.as_str(),
-                    "session/elicitation" | "_session/elicitation" | "elicitation/create"
-                ) =>
-            {
-                let envelope = if method == "elicitation/create" {
-                    ElicitationEnvelope::Flat
-                } else {
-                    ElicitationEnvelope::LegacyNested
-                };
-                if owns_active_prompt(&state, &rpc, &params).await {
-                    handle_elicitation(&state, &rpc, id, &params, envelope).await;
-                } else {
-                    let _ = rpc
-                        .reply_ok(id, elicitation_cancel_response(envelope))
-                        .await;
-                }
-            }
-            RpcInbound::Request { id, method, .. } => {
-                let _ = rpc
-                    .reply_error(id, -32601, &format!("客户端未实现方法: {method}"))
-                    .await;
-            }
-            RpcInbound::Barrier(ack) => {
-                let _ = ack.send(());
-            }
-            RpcInbound::Closed { stderr } => {
-                let closed = ConnClosed {
-                    driver: "ACP",
-                    stderr: &stderr,
-                    mcp_servers: &state.mcp_servers,
-                    flags: &state.flags,
-                    events: &state.events,
-                };
-                // ACP 回合由 `run_turn` 独占收尾（区分 `AgentConnection`），
-                // 此处绝不代结 `turn_gen`，避免旧连接延迟关闭误杀下一轮 `ensure_ready` 中的新回合。
-                let owned = on_conn_closed(
-                    &state.conn,
-                    |cur| Arc::ptr_eq(&cur.rpc, &rpc),
-                    closed,
-                    |_, _, _| std::future::ready(()),
-                )
-                .await;
-                if owned {
-                    state.cancel_pending_approvals().await;
-                    cancel_pending_questions(&state).await;
-                } else {
-                    rpc.shutdown().await;
-                }
-                break;
-            }
-            RpcInbound::Notification { .. } => {}
-        }
-    }
-}
-
-async fn handle_permission(
-    state: &AcpState,
-    rpc: &Arc<JsonRpcClient>,
-    rpc_id: Value,
-    params: &Value,
-) {
-    if state.flags.is_cancelled() {
-        let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
-        return;
-    }
-    // agy 原生交互选择借道 session/request_permission，必须路由为同步提问而非审批卡。
-    if is_interaction_permission(params) {
-        handle_interaction_question(state, rpc, rpc_id, params).await;
-        return;
-    }
-    let parsed = parse_permission_request(params);
-    if *state.permission.lock().await == PermissionMode::Auto && parsed.allow_option_id.is_some() {
-        if state.flags.is_cancelled() {
-            let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
-            return;
-        }
-        let outcome = permission_outcome(
-            ApprovalDecision::Allow,
-            parsed.allow_option_id.as_deref(),
-            parsed.deny_option_id.as_deref(),
-        );
-        if rpc.reply_ok(rpc_id, outcome).await.is_ok()
-            && parsed.allow_is_always
-            && let Some(live) = state.conn.get().await
-            && Arc::ptr_eq(&live.rpc, rpc)
-        {
-            live.used_allow_always.store(true, Ordering::SeqCst);
-        }
-        return;
-    }
-    let pending = PendingApproval {
-        rpc: Arc::clone(rpc),
-        rpc_id: rpc_id.clone(),
-        allow_option_id: parsed.allow_option_id,
-        allow_is_always: parsed.allow_is_always,
-        deny_option_id: parsed.deny_option_id,
-    };
-    let Some(approval_id) = state
-        .approvals
-        .insert_if(|| !state.flags.is_cancelled(), pending)
-        .await
-    else {
-        let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
-        return;
-    };
-    let _ = state.events.send(DriverEvent::ApprovalRequested {
-        approval_id,
-        tool_name: parsed.tool_name,
-        summary: parsed.summary,
-        detail: parsed.detail,
-    });
 }

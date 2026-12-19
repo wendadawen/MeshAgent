@@ -341,22 +341,7 @@ fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
-/// 脱敏 CLI 错误输出中可能回显的外部 MCP 环境变量密钥值，避免泄露给日志或非管理员客户端。
-pub(crate) fn redact_mcp_secrets(
-    text: &str,
-    mcp_servers: &[mesh_protocol::ExternalMcpServer],
-) -> String {
-    let mut out = text.to_owned();
-    for server in mcp_servers {
-        for (_, val) in &server.env {
-            let trimmed = val.trim();
-            if trimmed.len() >= 4 {
-                out = out.replace(trimmed, "***");
-            }
-        }
-    }
-    out
-}
+pub(crate) use crate::redact::redact_mcp_secrets;
 
 /// 仅当前用户可读（`0o600`）的临时文件句柄，随 `Drop` 自动清理，避免密钥经命令行 `argv` 暴露。
 pub(crate) struct PrivateTempFile {

@@ -116,7 +116,10 @@ async fn deliver(
             .filter(|_| !cancelled)
             .map(|c| redacted_error(c.code, &c.detail, &state.mcp_servers));
         let detached = if should_reset {
-            state.detach_stale_for_reset(rpc, reset_reason).await
+            state
+                .detach_stale_for_reset(rpc, reset_reason)
+                .await
+                .map(|(detached, _)| detached)
         } else {
             None
         };

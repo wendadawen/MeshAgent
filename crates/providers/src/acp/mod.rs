@@ -5,6 +5,7 @@
 
 pub(crate) mod conn;
 pub(crate) mod elicitation;
+mod inbound;
 pub(crate) mod map;
 pub(crate) mod models;
 mod parameters;
@@ -26,6 +27,8 @@ use crate::traits::{
 
 #[cfg(test)]
 mod elicitation_tests;
+#[cfg(test)]
+mod inbound_tests;
 #[cfg(test)]
 mod upgrade_tests;
 
@@ -72,6 +75,8 @@ pub(crate) trait AcpAdapter: Send + Sync + 'static {
 pub(crate) struct AcpDriver {
     adapter: Arc<dyn AcpAdapter>,
     raw_models: Arc<Mutex<Vec<AcpModel>>>,
+    /// 单调递增探测代号：`invalidate_probe_caches` 与新 `probe` 均递增，防止旧探测覆盖新缓存。
+    probe_epoch: Mutex<u64>,
 }
 
 impl AcpDriver {
@@ -79,6 +84,7 @@ impl AcpDriver {
         Self {
             adapter: Arc::new(adapter),
             raw_models: Arc::new(Mutex::new(Vec::new())),
+            probe_epoch: Mutex::new(0),
         }
     }
 
@@ -91,13 +97,25 @@ impl AcpDriver {
     }
 
     pub(crate) async fn invalidate_probe_caches(&self) {
+        {
+            let mut epoch = self.probe_epoch.lock().await;
+            *epoch = epoch.wrapping_add(1);
+        }
         self.adapter.invalidate_probe_caches().await;
     }
 
     pub(crate) async fn probe(&self) -> ProviderInfo {
+        let epoch = {
+            let mut guard = self.probe_epoch.lock().await;
+            *guard = guard.wrapping_add(1);
+            *guard
+        };
         let (info, raw) = self.adapter.probe().await;
         if !raw.is_empty() {
-            *self.raw_models.lock().await = raw;
+            let cur = self.probe_epoch.lock().await;
+            if *cur == epoch {
+                *self.raw_models.lock().await = raw;
+            }
         }
         info
     }
