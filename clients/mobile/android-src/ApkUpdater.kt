@@ -69,11 +69,11 @@ class ApkUpdater(
             return verifyErr
         }
         if (!canInstallPackages()) {
+            savePendingApk(apk.path)
             if (!openUnknownSourcesSettings()) {
                 savePendingApk(null)
                 return "无法打开系统「安装未知应用」权限设置页，请在系统设置中手动开启后重试"
             }
-            savePendingApk(apk.path)
             return "permission:请在系统设置中允许 MeshAgent 安装应用，授权后返回将自动继续"
         }
         savePendingApk(null)

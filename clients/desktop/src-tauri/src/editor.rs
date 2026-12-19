@@ -31,6 +31,60 @@ impl WorkspaceEditor {
             Self::Cursor => "cursor",
         }
     }
+
+    #[cfg(any(windows, test))]
+    fn windows_exe(&self) -> &'static str {
+        match self {
+            Self::Vscode => "Code.exe",
+            Self::Cursor => "Cursor.exe",
+        }
+    }
+}
+
+/// 定位 Windows `code.cmd`/`cursor.cmd` 后向上查找真实的 `Code.exe`/`Cursor.exe`，
+/// 避免 `CreateProcessW` 找不到无后缀 `.cmd` 或经由 `cmd.exe` 间接拉起。
+#[cfg(any(windows, test))]
+fn resolve_editor_exe_from_cmd(cmd_path: &Path, exe_name: &str) -> Option<PathBuf> {
+    let mut dir = cmd_path.parent()?;
+    for _ in 0..4 {
+        let candidate = dir.join(exe_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        let Some(parent) = dir.parent() else {
+            break;
+        };
+        dir = parent;
+    }
+    None
+}
+
+#[cfg(windows)]
+fn resolve_windows_editor(editor: &WorkspaceEditor) -> PathBuf {
+    let exe_name = editor.windows_exe();
+    let cmd_name = format!("{}.cmd", editor.cli());
+    if let Some(paths) = std::env::var_os("PATH") {
+        let mut fallback_cmd = None;
+        for dir in std::env::split_paths(&paths) {
+            let direct_exe = dir.join(exe_name);
+            if direct_exe.is_file() {
+                return direct_exe;
+            }
+            let cmd_path = dir.join(&cmd_name);
+            if cmd_path.is_file() {
+                if let Some(exe) = resolve_editor_exe_from_cmd(&cmd_path, exe_name) {
+                    return exe;
+                }
+                if fallback_cmd.is_none() {
+                    fallback_cmd = Some(cmd_path);
+                }
+            }
+        }
+        if let Some(cmd_path) = fallback_cmd {
+            return cmd_path;
+        }
+    }
+    PathBuf::from(exe_name)
 }
 
 #[derive(Deserialize)]
@@ -142,7 +196,11 @@ pub async fn mesh_open_workspace_editor(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let mut child = tokio::process::Command::new(editor.cli())
+        #[cfg(windows)]
+        let program = resolve_windows_editor(&editor);
+        #[cfg(not(windows))]
+        let program = editor.cli();
+        let mut child = tokio::process::Command::new(program)
             .arg(&target)
             .spawn()
             .map_err(|err| {
@@ -173,5 +231,36 @@ mod tests {
         assert!(resolve_target(root, Some("../package.json")).is_err());
         assert!(resolve_target(root, Some("/etc/passwd")).is_err());
         assert!(resolve_target(root, Some("missing-file")).is_err());
+    }
+
+    #[test]
+    fn resolves_windows_editor_exe_from_cmd_ancestors() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vscode_root = dir.path().join("Microsoft VS Code");
+        let vscode_cmd = vscode_root.join("bin").join("code.cmd");
+        let vscode_exe = vscode_root.join(WorkspaceEditor::Vscode.windows_exe());
+        std::fs::create_dir_all(vscode_cmd.parent().unwrap())?;
+        std::fs::write(&vscode_cmd, b"@echo off")?;
+        std::fs::write(&vscode_exe, b"exe")?;
+        assert_eq!(
+            resolve_editor_exe_from_cmd(&vscode_cmd, WorkspaceEditor::Vscode.windows_exe()),
+            Some(vscode_exe)
+        );
+
+        let cursor_root = dir.path().join("cursor");
+        let cursor_cmd = cursor_root
+            .join("resources")
+            .join("app")
+            .join("bin")
+            .join("cursor.cmd");
+        let cursor_exe = cursor_root.join(WorkspaceEditor::Cursor.windows_exe());
+        std::fs::create_dir_all(cursor_cmd.parent().unwrap())?;
+        std::fs::write(&cursor_cmd, b"@echo off")?;
+        std::fs::write(&cursor_exe, b"exe")?;
+        assert_eq!(
+            resolve_editor_exe_from_cmd(&cursor_cmd, WorkspaceEditor::Cursor.windows_exe()),
+            Some(cursor_exe)
+        );
+        Ok(())
     }
 }

@@ -199,6 +199,7 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
                 webView.evaluateJavascript(
                     "(function(){try{return Boolean(window.__meshHandleBack&&window.__meshHandleBack())}catch(e){return false}})()",
                 ) { result ->
+                    if (isFinishing || isDestroyed || meshWebView !== webView) return@evaluateJavascript
                     if (result?.trim() != "true") {
                         moveTaskToBack(true)
                     }

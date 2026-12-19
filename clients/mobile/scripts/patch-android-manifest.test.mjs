@@ -71,6 +71,10 @@ test("patchMainActivityKt 注入安全区、返回键、通知 Intent 缓冲与�
   assert.match(once, /AndroidBridgeDispatcher\(webView, host, updater\)/);
   assert.match(once, /fitPageToVisibleArea/);
   assert.match(once, /__meshHandleBack/);
+  assert.match(
+    once,
+    /if \(isFinishing \|\| isDestroyed \|\| meshWebView !== webView\) return@evaluateJavascript/,
+  );
   assert.match(once, /ApkUpdater\(this, webView\)/);
   assert.match(once, /AndroidHostBridge\(this, webView\)/);
   assert.match(once, /host\.startNetworkMonitor\(\)/);
@@ -276,6 +280,16 @@ test("Android 原生保活、剪贴板与恢复安装源码满足关键不变量
   );
   assert.match(unknownSourcesBlock, /Log\.w\(TAG,/);
   assert.match(apkUpdater, /if \(!openUnknownSourcesSettings\(\)\)/);
+  const installBlock = apkUpdater.slice(
+    apkUpdater.indexOf("fun installLocalApk("),
+    apkUpdater.indexOf("fun onHostResume()"),
+  );
+  assert.ok(
+    installBlock.indexOf("savePendingApk(apk.path)") !== -1 &&
+      installBlock.indexOf("savePendingApk(apk.path)") <
+        installBlock.indexOf("openUnknownSourcesSettings()"),
+    "installLocalApk 应先落盘 pending_apk_path 再跳转系统权限设置页",
+  );
   assert.match(apkUpdater, /private val webView: WebView/);
   assert.match(apkUpdater, /Executors\.newSingleThreadExecutor/);
   assert.match(apkUpdater, /worker\.execute/);

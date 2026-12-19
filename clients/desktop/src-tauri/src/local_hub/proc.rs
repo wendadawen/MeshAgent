@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
 use serde::Deserialize;
 use tokio::net::TcpStream;
 
@@ -110,6 +113,8 @@ pub(super) fn launch(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(super::stop::CREATE_NO_WINDOW);
     if let Some(version) = app_version.map(str::trim).filter(|v| !v.is_empty()) {
         cmd.env("MESHAGENT_APP_VERSION", version);
     }

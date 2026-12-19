@@ -13,6 +13,7 @@ use tauri::{AppHandle, Manager};
 
 use super::UpdaterState;
 
+#[cfg(any(target_os = "macos", test))]
 const EROFS_RAW_CODE: i32 = 30;
 
 /// 已落盘并记录 SHA-256 摘要的预下载更新包。

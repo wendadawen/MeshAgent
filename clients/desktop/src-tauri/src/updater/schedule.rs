@@ -71,6 +71,8 @@ impl SchedulerHandle {
             return;
         }
         let notified = self.silent_done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if !self.silent_active.load(Ordering::Acquire) {
             return;
         }

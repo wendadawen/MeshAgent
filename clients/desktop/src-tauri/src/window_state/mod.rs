@@ -206,6 +206,7 @@ pub struct WindowStateManager {
     debouncer_started: AtomicBool,
     notify: Arc<Notify>,
     inner: Mutex<StateInner>,
+    write_lock: Mutex<()>,
 }
 
 impl WindowStateManager {
@@ -216,6 +217,7 @@ impl WindowStateManager {
             debouncer_started: AtomicBool::new(false),
             notify: Arc::new(Notify::new()),
             inner: Mutex::new(StateInner::default()),
+            write_lock: Mutex::new(()),
         })
     }
 
@@ -293,15 +295,11 @@ impl WindowStateManager {
                     .await
                     .is_ok()
                 {}
-                if let Some(bounds) = manager.take_dirty() {
-                    let path = manager.path.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Err(err) = save_window_state_atomic(&path, &bounds) {
-                            tracing::warn!("保存窗口状态失败: {err}");
-                        }
-                    })
-                    .await;
-                }
+                let writer = Arc::clone(&manager);
+                let _ = tokio::task::spawn_blocking(move || {
+                    writer.persist_dirty("保存窗口状态失败");
+                })
+                .await;
             }
         });
     }
@@ -352,7 +350,9 @@ impl WindowStateManager {
                         let Ok(size) = window.inner_size() else {
                             return;
                         };
-                        let scale = window.scale_factor().unwrap_or(1.0);
+                        let Ok(scale) = window.scale_factor() else {
+                            return;
+                        };
                         (pos, size, scale)
                     }
                     CoordSpace::Physical => {
@@ -399,12 +399,20 @@ impl WindowStateManager {
         }
     }
 
-    /// 退出或隐藏前同步刷盘，仅在存在脏状态时写盘。
+    /// 退出或隐藏前同步刷盘，串行化在途防抖写入并仅在存在脏状态时写盘。
     pub fn flush_now(&self) {
+        self.persist_dirty("退出前刷盘窗口状态失败");
+    }
+
+    fn persist_dirty(&self, err_label: &str) {
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(bounds) = self.take_dirty()
             && let Err(err) = save_window_state_atomic(&self.path, &bounds)
         {
-            tracing::warn!("退出前刷盘窗口状态失败: {err}");
+            tracing::warn!("{err_label}: {err}");
         }
     }
 
