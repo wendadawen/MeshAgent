@@ -380,6 +380,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               value={selectedBranch}
               groups={branchGroups}
               icon="branch"
+              sheetTitle="切换分支"
               wide
               searchPlaceholder="搜索分支…"
               emptyText="没有匹配的分支"

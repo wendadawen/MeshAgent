@@ -36,7 +36,7 @@ export function EditorOpenMenu(props: { sessionId: string; path?: string }) {
         <Icon name="compose" size={14} />
       </IconButton>
       {open ? (
-        <Popover placement="below-end">
+        <Popover placement="below-end" mobileSheet sheetTitle="打开方式" onDismiss={close}>
           <MenuItem
             label="Visual Studio Code"
             onClick={() => {

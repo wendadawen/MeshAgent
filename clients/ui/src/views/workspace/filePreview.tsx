@@ -383,7 +383,7 @@ export function FilePreviewPane(props: {
             <Icon name="more" size={14} />
           </IconButton>
           {moreOpen ? (
-            <Popover placement="below-end">
+            <Popover placement="below-end" mobileSheet sheetTitle="文件操作" onDismiss={closeMore}>
               <MenuItem
                 icon="refresh"
                 label="刷新"
@@ -520,6 +520,7 @@ export function FilePreviewPane(props: {
             text={file.content}
             onOpenLink={openMdLink}
             onResolveImage={resolveMdImage}
+            onPreviewImage={openLightbox}
             onCopy={writeClipboard}
           />
         </div>

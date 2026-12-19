@@ -365,3 +365,25 @@ it("触屏只拦截同一指针抬起后的合成点击，取消、新手势和�
     button.remove();
   }
 });
+
+it("carousel 代码块拆分为幻灯片画廊渲染且图片支持点击查看大图", async () => {
+  const onPreviewImage = vi.fn();
+  const onResolveImage = vi.fn(async (src: string) => `data:image/png;base64,${btoa(src)}`);
+  const md = [
+    "````carousel",
+    "![首图](/tmp/one.png)",
+    "<!-- slide -->",
+    "![次图](/tmp/two.png)",
+    "````",
+  ].join("\n");
+  const view = render(
+    <Markdown text={md} onResolveImage={onResolveImage} onPreviewImage={onPreviewImage} />,
+  );
+  const region = view.getByRole("region", { name: "幻灯片组" });
+  expect(region.textContent).toContain("1 / 2");
+  expect(region.textContent).toContain("2 / 2");
+  const firstBtn = await screen.findByTitle("查看大图：首图");
+  expect(await screen.findByTitle("查看大图：次图")).toBeTruthy();
+  fireEvent.click(firstBtn);
+  expect(onPreviewImage).toHaveBeenCalledWith(`data:image/png;base64,${btoa("/tmp/one.png")}`);
+});

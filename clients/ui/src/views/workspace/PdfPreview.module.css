@@ -17,6 +17,19 @@
   transform: rotate(180deg);
 }
 
+.toolbar .zoomBtn {
+  background: transparent;
+  box-shadow: none;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .toolbar .zoomBtn:hover:not(:disabled) {
+    background: var(--color-hover);
+  }
+}
+
 .body {
   position: relative;
   display: flex;

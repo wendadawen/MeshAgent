@@ -222,20 +222,27 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-width: var(--touch-target);
-    min-height: var(--touch-target);
+    min-height: 28px;
+    padding: 0 10px;
   }
 
   .urlInput,
   .textInput {
-    height: var(--touch-target);
+    height: 34px;
     font-size: var(--fs-input-touch);
   }
 
   .keyPill {
-    min-width: var(--touch-target);
-    min-height: var(--touch-target);
-    padding: 0 var(--space-3);
+    position: relative;
+    min-width: 32px;
+    height: 28px;
+    padding: 0 var(--space-2);
+  }
+
+  .keyPill::before {
+    content: "";
+    position: absolute;
+    inset: -6px -2px;
   }
 }
 
@@ -252,7 +259,7 @@
   }
 
   .navBar > button {
-    min-width: var(--touch-target);
-    min-height: var(--touch-target);
+    min-width: 32px;
+    min-height: 32px;
   }
 }

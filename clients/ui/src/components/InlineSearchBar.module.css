@@ -91,7 +91,7 @@
 
 @media (pointer: coarse) {
   .boxed {
-    min-height: var(--touch-target);
+    min-height: 36px;
   }
 
   .input {
@@ -99,7 +99,14 @@
   }
 
   .clear {
-    min-width: var(--touch-target);
-    min-height: var(--touch-target);
+    position: relative;
+    width: 24px;
+    height: 24px;
+  }
+
+  .clear::before {
+    content: "";
+    position: absolute;
+    inset: -10px;
   }
 }

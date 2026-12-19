@@ -27,6 +27,7 @@ export function SearchableSelect(props: {
   searchPlaceholder?: string;
   emptyText?: string;
   title?: string;
+  sheetTitle?: string;
   icon?: IconName;
   wide?: boolean;
   disabled?: boolean;
@@ -39,6 +40,7 @@ export function SearchableSelect(props: {
     searchPlaceholder = "搜索…",
     emptyText = "无匹配项",
     title,
+    sheetTitle,
     icon,
     wide,
     disabled,
@@ -83,7 +85,9 @@ export function SearchableSelect(props: {
 
   useEffect(() => {
     if (!open) return;
-    const raf = window.requestAnimationFrame(() => inputRef.current?.focus());
+    const isNarrow =
+      typeof window.matchMedia === "function" && window.matchMedia("(max-width: 959px)").matches;
+    const raf = isNarrow ? 0 : window.requestAnimationFrame(() => inputRef.current?.focus());
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target;
       if (!(target instanceof Node)) return;
@@ -99,7 +103,7 @@ export function SearchableSelect(props: {
     }, 2);
     document.addEventListener("pointerdown", onPointerDown, true);
     return () => {
-      window.cancelAnimationFrame(raf);
+      if (raf) window.cancelAnimationFrame(raf);
       offEscape();
       document.removeEventListener("pointerdown", onPointerDown, true);
     };
@@ -176,7 +180,13 @@ export function SearchableSelect(props: {
       </button>
 
       {open ? (
-        <Popover placement="below-start" className={styles.pop}>
+        <Popover
+          placement="below-start"
+          className={styles.pop}
+          mobileSheet
+          sheetTitle={sheetTitle ?? title ?? placeholder}
+          onDismiss={() => setOpen(false)}
+        >
           <div ref={popRef} data-ss-pop="" className={styles.panel} onKeyDown={handleKeyDown}>
             <div className={styles.searchRow}>
               <Icon name="search" size={13} />

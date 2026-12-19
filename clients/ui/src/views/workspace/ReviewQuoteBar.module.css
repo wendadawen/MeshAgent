@@ -125,7 +125,7 @@
 
 @media (max-width: 959px), (pointer: coarse) {
   .noteInput {
-    min-height: var(--touch-target);
+    min-height: 34px;
     font-size: var(--fs-input-touch);
   }
 }

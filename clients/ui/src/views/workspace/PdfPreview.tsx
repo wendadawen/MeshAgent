@@ -478,17 +478,27 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
           </IconButton>
           <Button
             size="xs"
+            variant="ghost"
+            className={styles.zoomBtn}
             aria-label="缩小"
             disabled={zoom <= 50}
             onClick={() => setZoom((v) => Math.max(50, v - 25))}
           >
             −
           </Button>
-          <Button size="xs" title="恢复适应宽度" onClick={() => setZoom(100)}>
+          <Button
+            size="xs"
+            variant="ghost"
+            className={styles.zoomBtn}
+            title="恢复适应宽度"
+            onClick={() => setZoom(100)}
+          >
             {zoom}%
           </Button>
           <Button
             size="xs"
+            variant="ghost"
+            className={styles.zoomBtn}
             aria-label="放大"
             disabled={zoom >= 300}
             onClick={() => setZoom((v) => Math.min(300, v + 25))}

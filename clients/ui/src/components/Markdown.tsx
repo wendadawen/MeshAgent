@@ -210,7 +210,7 @@ function SafeLink(props: { href?: string; children?: ReactNode }) {
 }
 
 function SafeImage(props: { src?: string; alt?: string }) {
-  const { onResolveImage } = useContext(MarkdownCtx);
+  const { onResolveImage, onPreviewImage } = useContext(MarkdownCtx);
   const raw = props.src?.trim() ?? "";
   const isDirect = /^(https?:|data:image\/)/i.test(raw);
   const [resolved, setResolved] = useState<string | null>(isDirect ? raw : null);
@@ -233,13 +233,24 @@ function SafeImage(props: { src?: string; alt?: string }) {
 
   if (!resolved) return null;
   const remote = /^https?:/i.test(resolved);
-  return (
+  const imgEl = (
     <img
       src={resolved}
       alt={props.alt ?? ""}
       loading="lazy"
       {...(remote ? { referrerPolicy: "no-referrer" as const } : {})}
     />
+  );
+  if (!onPreviewImage) return imgEl;
+  return (
+    <button
+      type="button"
+      className={styles.imgBtn}
+      title={props.alt ? `查看大图：${props.alt}` : "查看大图"}
+      onClick={() => onPreviewImage(resolved)}
+    >
+      {imgEl}
+    </button>
   );
 }
 
@@ -426,9 +437,17 @@ export const Markdown = memo(function Markdown(props: {
   containerRef?: RefObject<HTMLDivElement | null>;
   onOpenLink?: (url: string) => void;
   onResolveImage?: (src: string) => Promise<string | null>;
+  onPreviewImage?: (src: string) => void;
   onCopy?: (text: string) => Promise<boolean>;
 }) {
-  const { onOpenLink, onResolveImage, onCopy, streaming = false, containerRef } = props;
+  const {
+    onOpenLink,
+    onResolveImage,
+    onPreviewImage,
+    onCopy,
+    streaming = false,
+    containerRef,
+  } = props;
   const blockCacheRef = useRef(createStreamingBlockCache());
   const stickyBlocksRef = useRef<string[] | null>(null);
 
@@ -452,9 +471,20 @@ export const Markdown = memo(function Markdown(props: {
     return { blocks: null, fullSource: normalizeMathDelimiters(props.text) };
   }, [streaming, props.text]);
 
+  const slideRuntime = useMemo<MarkdownRuntime>(
+    () => ({ streaming, onOpenLink, onResolveImage, onPreviewImage, onCopy }),
+    [streaming, onOpenLink, onResolveImage, onPreviewImage, onCopy],
+  );
   const runtime = useMemo<MarkdownRuntime>(
-    () => ({ streaming, onOpenLink, onResolveImage, onCopy }),
-    [streaming, onOpenLink, onResolveImage, onCopy],
+    () => ({
+      ...slideRuntime,
+      renderSlide: (slide: string) => (
+        <MarkdownCtx.Provider value={slideRuntime}>
+          <MarkdownBlock source={normalizeMathDelimiters(slide)} light={streaming} />
+        </MarkdownCtx.Provider>
+      ),
+    }),
+    [slideRuntime, streaming],
   );
 
   return (

@@ -190,8 +190,16 @@
 @media (max-width: 959px), (pointer: coarse) {
   .toolbarBtn,
   .fileActionBtn {
+    position: relative;
     display: inline-flex;
     align-items: center;
-    min-height: var(--touch-target);
+    min-height: 28px;
+  }
+
+  .toolbarBtn::before,
+  .fileActionBtn::before {
+    content: "";
+    position: absolute;
+    inset: -6px -4px;
   }
 }

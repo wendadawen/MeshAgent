@@ -170,7 +170,15 @@
 @media (pointer: coarse) {
   .collapseBtn,
   .collapseBtnInline {
-    min-width: var(--touch-target);
-    min-height: var(--touch-target);
+    position: relative;
+    min-width: 28px;
+    min-height: 28px;
+  }
+
+  .collapseBtn::before,
+  .collapseBtnInline::before {
+    content: "";
+    position: absolute;
+    inset: -8px;
   }
 }

@@ -149,14 +149,34 @@
   }
 }
 
+@media (max-width: 959px) {
+  .pop {
+    width: 100%;
+  }
+
+  .panel {
+    max-height: none;
+  }
+}
+
 @media (pointer: coarse) {
-  .trigger,
+  .trigger {
+    position: relative;
+    min-height: 32px;
+  }
+
+  .trigger::before {
+    content: "";
+    position: absolute;
+    inset: -6px 0;
+  }
+
   .opt {
-    min-height: var(--touch-target);
+    min-height: 40px;
   }
 
   .searchRow input {
-    min-height: var(--touch-target);
+    min-height: 34px;
     font-size: var(--fs-input-touch);
   }
 }

@@ -71,7 +71,14 @@
 
 @media (pointer: coarse) {
   .act {
-    min-height: var(--touch-target);
-    padding: 0 var(--space-3);
+    position: relative;
+    height: 26px;
+    padding: 0 var(--space-2);
+  }
+
+  .act::before {
+    content: "";
+    position: absolute;
+    inset: -8px -4px;
   }
 }

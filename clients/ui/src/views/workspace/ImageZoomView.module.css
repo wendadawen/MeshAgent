@@ -54,41 +54,107 @@
 
 .toolbar {
   position: absolute;
-  bottom: var(--space-3);
+  bottom: max(var(--space-3), env(safe-area-inset-bottom, 0px));
   left: 50%;
   transform: translateX(-50%);
   display: flex;
   align-items: center;
-  gap: var(--space-1);
+  gap: 2px;
   max-width: calc(100% - 24px);
-  padding: var(--space-1) var(--space-2);
+  padding: 4px;
   border: 1px solid var(--color-line);
   border-radius: var(--radius-full);
-  background: var(--color-surface);
+  background: color-mix(in srgb, var(--color-surface) 92%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   box-shadow: var(--shadow-float);
   z-index: 2;
 }
 
 .toolbar .meta {
-  padding: 0 var(--space-2);
+  padding: 0 var(--space-2) 0 var(--space-3);
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   color: var(--color-text-3);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 160px;
+  max-width: 150px;
 }
 
-.ratio {
+.toolbar .stepBtn {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: var(--radius-full);
+  background: transparent;
+  box-shadow: none;
+  font-size: var(--fs-body);
+  font-weight: 500;
+  color: var(--color-text-2);
+}
+
+.toolbar .pillBtn {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 9px;
+  border-radius: var(--radius-full);
+  background: transparent;
+  box-shadow: none;
+  font-size: var(--fs-sm);
+  color: var(--color-text-2);
+}
+
+.toolbar .pillBtnActive {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-weight: 560;
+}
+
+.toolbar .ratio {
   min-width: 44px;
+  padding: 0 6px;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
+  color: var(--color-text);
+}
+
+.toolbar .lightboxBtn {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-full);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .toolbar .stepBtn:hover:not(:disabled),
+  .toolbar .pillBtn:hover:not(:disabled) {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+
+  .toolbar .pillBtnActive:hover:not(:disabled) {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
 }
 
 .divider {
   width: 1px;
   height: 14px;
+  margin: 0 2px;
   background: var(--color-line);
   flex: none;
+}
+
+@media (max-width: 959px) {
+  .toolbar .meta,
+  .metaDivider {
+    display: none;
+  }
+
+  .root .viewport {
+    padding: var(--space-3) var(--space-3) 64px;
+  }
 }

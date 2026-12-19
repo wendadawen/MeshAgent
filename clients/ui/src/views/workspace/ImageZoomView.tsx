@@ -282,9 +282,11 @@ export function ImageZoomView(props: {
         >
           {meta}
         </span>
-        <span className={styles.divider} aria-hidden="true" />
+        <span className={`${styles.divider} ${styles.metaDivider}`} aria-hidden="true" />
         <Button
           size="xs"
+          variant="ghost"
+          className={styles.stepBtn}
           aria-label="缩小图片"
           disabled={scale <= MIN_IMAGE_ZOOM}
           onClick={() => applyZoom(scale - ZOOM_STEP, mode)}
@@ -293,7 +295,8 @@ export function ImageZoomView(props: {
         </Button>
         <Button
           size="xs"
-          className={styles.ratio}
+          variant="ghost"
+          className={`${styles.pillBtn} ${styles.ratio}`}
           title="双击或点击切换适应窗口 / 实际尺寸"
           onClick={toggleFitActual}
         >
@@ -301,31 +304,53 @@ export function ImageZoomView(props: {
         </Button>
         <Button
           size="xs"
+          variant="ghost"
+          className={styles.stepBtn}
           aria-label="放大图片"
           disabled={scale >= MAX_IMAGE_ZOOM}
           onClick={() => applyZoom(scale + ZOOM_STEP, mode)}
         >
           +
         </Button>
-        <Button size="xs" variant={mode === "fit" ? "primary" : "ghost"} onClick={resetFit}>
+        <span className={styles.divider} aria-hidden="true" />
+        <Button
+          size="xs"
+          variant="ghost"
+          className={mode === "fit" ? `${styles.pillBtn} ${styles.pillBtnActive}` : styles.pillBtn}
+          aria-pressed={mode === "fit"}
+          onClick={resetFit}
+        >
           适应
         </Button>
         <Button
           size="xs"
-          variant={mode === "actual" && scale === 1 ? "primary" : "ghost"}
+          variant="ghost"
+          className={
+            mode === "actual" && scale === 1
+              ? `${styles.pillBtn} ${styles.pillBtnActive}`
+              : styles.pillBtn
+          }
+          aria-pressed={mode === "actual" && scale === 1}
           onClick={setActual}
         >
           100%
         </Button>
         {onOpenLightbox ? (
-          <IconButton
-            size="sm"
-            className={classNames?.lightboxBtn}
-            title="全屏查看图片"
-            onClick={onOpenLightbox}
-          >
-            <Icon name="maximize" size={13} />
-          </IconButton>
+          <>
+            <span className={styles.divider} aria-hidden="true" />
+            <IconButton
+              size="sm"
+              className={
+                classNames?.lightboxBtn
+                  ? `${classNames.lightboxBtn} ${styles.lightboxBtn}`
+                  : styles.lightboxBtn
+              }
+              title="全屏查看图片"
+              onClick={onOpenLightbox}
+            >
+              <Icon name="maximize" size={13} />
+            </IconButton>
+          </>
         ) : null}
       </div>
     </div>

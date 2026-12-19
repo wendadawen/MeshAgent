@@ -19,8 +19,12 @@ export interface MarkdownRuntime {
   streaming: boolean;
   onOpenLink?: (url: string) => void;
   onResolveImage?: (src: string) => Promise<string | null>;
+  onPreviewImage?: (src: string) => void;
   onCopy?: (text: string) => Promise<boolean>;
+  renderSlide?: (markdown: string) => ReactNode;
 }
+
+const SLIDE_SPLIT_RE = /^\s*<!--\s*slide\s*-->\s*$/im;
 
 export const MarkdownCtx = createContext<MarkdownRuntime>({ streaming: false });
 export const InPreCtx = createContext(false);
@@ -39,7 +43,7 @@ function langOf(node: HastNode | undefined): string {
 }
 
 export function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
-  const { streaming, onCopy } = useContext(MarkdownCtx);
+  const { streaming, onCopy, renderSlide } = useContext(MarkdownCtx);
   const { copied, copy } = useCopyFeedback(onCopy);
   const [wrap, setWrap] = useState(false);
 
@@ -48,6 +52,36 @@ export function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
   if (lang.toLowerCase() === "mermaid") {
     const raw = textOf(props.node).replace(/\n$/, "");
     return <MermaidBlock code={raw} streaming={streaming} onCopy={onCopy} />;
+  }
+
+  if (lang.toLowerCase() === "carousel" && renderSlide) {
+    const slides = textOf(props.node)
+      .split(SLIDE_SPLIT_RE)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (slides.length > 0) {
+      return (
+        <div className={styles.carousel} role="region" aria-label="幻灯片组">
+          {slides.map((slide, idx) => (
+            <div
+              key={idx}
+              className={
+                slides.length > 1
+                  ? styles.carouselSlide
+                  : `${styles.carouselSlide} ${styles.carouselSingle}`
+              }
+            >
+              {slides.length > 1 ? (
+                <div className={styles.carouselMeta}>
+                  {idx + 1} / {slides.length}
+                </div>
+              ) : null}
+              <div className={styles.carouselBody}>{renderSlide(slide)}</div>
+            </div>
+          ))}
+        </div>
+      );
+    }
   }
 
   // 仅在点击复制时遍历 AST 提取代码原文，避免每次渲染重复遍历高亮节点。

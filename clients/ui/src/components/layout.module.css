@@ -34,8 +34,15 @@
 
 @media (pointer: coarse) {
   .clearIconBtn {
-    min-width: var(--touch-target);
-    min-height: var(--touch-target);
+    position: relative;
+    width: 24px;
+    height: 24px;
+  }
+
+  .clearIconBtn::before {
+    content: "";
+    position: absolute;
+    inset: -10px;
   }
 }
 
