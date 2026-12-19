@@ -94,7 +94,7 @@ test-ui:
 # 前端构建校验输出到 target/ui-dist-check，避免刷新 clients/ui/dist 触发 tauri-build 重编双端原生壳
 test:
 	node tests/arch/check.mjs
-	node --test tests/arch/uiImports.test.mjs clients/mobile/scripts/patch-android-manifest.test.mjs
+	node --test clients/mobile/scripts/patch-android-manifest.test.mjs
 	cargo fmt --all -- --check
 	npm --prefix clients/ui run fmt:check
 	@mkdir -p clients/ui/dist

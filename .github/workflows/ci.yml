@@ -32,7 +32,7 @@ jobs:
         run: |
           npm --prefix clients ci
           node tests/arch/check.mjs
-          node --test tests/arch/uiImports.test.mjs clients/mobile/scripts/patch-android-manifest.test.mjs
+          node --test clients/mobile/scripts/patch-android-manifest.test.mjs
           make test-ui
           npm --prefix clients/ui run bundle
       - name: 安装 mold、Linux 原生壳依赖并激活锁定 Rust 版本

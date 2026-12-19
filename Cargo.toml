@@ -45,13 +45,14 @@ version = "0.8.0"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
-# 生产代码禁止直接触发崩溃或遗留未完成占位（测试代码允许，见 clippy.toml）
+# 生产代码禁止直接触发崩溃、过长参数列表或遗留未完成占位（测试代码允许，见 clippy.toml）
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
-todo = "deny"
-unimplemented = "deny"
+todo = "forbid"
+unimplemented = "forbid"
+too_many_arguments = "forbid"
 
 # 工作区统一锁定的第三方依赖版本
 [workspace.dependencies]
