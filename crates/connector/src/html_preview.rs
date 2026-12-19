@@ -20,9 +20,9 @@ pub const HTML_PREVIEW_SCHEME: &str = "meshpreview";
 /// 预览文档专用断网安全策略：允许自包含 HTML 的内联脚本/样式与内嵌资源，严格禁止联网、子帧、Worker、表单与插件。
 /// 按 W3C CSP3，`frame-ancestors` 仅放行 Tauri 主窗口跨源宿主，避免 `'self'` 导致真实 WebView 拒载全部预览 iframe。
 #[cfg(not(debug_assertions))]
-pub const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data:; style-src 'unsafe-inline' blob: data:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; child-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost";
+pub(crate) const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data:; style-src 'unsafe-inline' blob: data:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; child-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost";
 #[cfg(debug_assertions)]
-pub const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data:; style-src 'unsafe-inline' blob: data:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; child-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost http://localhost:1420 http://127.0.0.1:1420";
+pub(crate) const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data:; style-src 'unsafe-inline' blob: data:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; child-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost http://localhost:1420 http://127.0.0.1:1420";
 
 const MAX_ENTRIES: usize = 16;
 const MAX_HTML_BYTES: usize = 10 * 1024 * 1024;
@@ -253,7 +253,7 @@ impl HtmlPreviewStore {
 }
 
 /// 从请求路径提取合法预览令牌（仅允许小写十六进制与连字符，防止路径穿越或畸形输入）。
-pub fn parse_preview_id(raw_path: &str) -> Option<&str> {
+pub(crate) fn parse_preview_id(raw_path: &str) -> Option<&str> {
     let trimmed = raw_path.trim_start_matches('/');
     if trimmed.is_empty() || trimmed.len() > 64 {
         return None;

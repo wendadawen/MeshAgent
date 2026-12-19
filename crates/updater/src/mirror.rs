@@ -77,7 +77,7 @@ impl UpdaterConfigDto {
 }
 
 /// 规范化自定义镜像前缀：仅接受干净的 HTTPS 前缀（无账号、查询串与片段）。
-pub fn normalize_mirror_prefix(raw: &str) -> Option<String> {
+pub(crate) fn normalize_mirror_prefix(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -152,12 +152,13 @@ fn is_allowed_repo_release_url(repo: &str, url: &Url, allow_latest: bool) -> boo
 }
 
 /// 严格锁定发布资产地址必须位于本仓库的 GitHub Releases 下载路径（禁明文凭据、非默认端口与降级协议）。
-pub fn is_allowed_release_asset(repo: &str, url: &Url) -> bool {
+#[cfg(any(feature = "android", test))]
+pub(crate) fn is_allowed_release_asset(repo: &str, url: &Url) -> bool {
     is_allowed_repo_release_url(repo, url, false)
 }
 
 /// 从 GitHub Releases 更新端点提取 `owner/repo` 仓库名。
-pub fn github_repo_from_endpoint(endpoint: &Url) -> Option<String> {
+pub(crate) fn github_repo_from_endpoint(endpoint: &Url) -> Option<String> {
     if !is_clean_github_url(endpoint) || has_unsafe_release_path(endpoint) {
         return None;
     }
@@ -302,7 +303,7 @@ pub fn system_proxy_url() -> Option<Url> {
     None
 }
 
-pub async fn load_config(path: &Path) -> UpdaterConfig {
+pub(crate) async fn load_config(path: &Path) -> UpdaterConfig {
     cleanup_stale_tmps(path).await;
     let Ok(bytes) = tokio::fs::read(path).await else {
         return UpdaterConfig::default();
@@ -312,7 +313,7 @@ pub async fn load_config(path: &Path) -> UpdaterConfig {
     cfg
 }
 
-pub async fn save_config(path: &Path, cfg: &UpdaterConfig) -> Result<(), String> {
+pub(crate) async fn save_config(path: &Path, cfg: &UpdaterConfig) -> Result<(), String> {
     save_json_atomic(path, cfg, "更新配置").await
 }
 

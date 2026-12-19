@@ -16,8 +16,8 @@ pub use bridge::{
 };
 pub use conn::ConnectionProfile;
 pub use html_preview::{
-    HTML_PREVIEW_CSP, HTML_PREVIEW_SCHEME, HtmlPreviewHandle, HtmlPreviewResponse,
-    HtmlPreviewStore, build_http_preview_response, parse_preview_id,
+    HTML_PREVIEW_SCHEME, HtmlPreviewHandle, HtmlPreviewResponse, HtmlPreviewStore,
+    build_http_preview_response,
 };
 pub use pool::HubPool;
 pub use store::FileHubStore;

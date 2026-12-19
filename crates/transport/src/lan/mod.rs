@@ -21,7 +21,7 @@ pub fn lan_url(addr: &str) -> String {
 }
 
 /// 判断 IP 是否属于合法局域网/回环/私网地址（拦截公网、未指定地址、组播与 `169.254.0.0/16` 云元数据段）。
-pub fn is_allowed_lan_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_allowed_lan_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             if v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() || v4.is_link_local() {

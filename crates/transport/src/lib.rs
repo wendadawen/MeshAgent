@@ -13,7 +13,7 @@ mod ws;
 pub mod wss;
 
 pub use crypto::{NoiseKeypair, decode_public_key};
-pub use lan::{LanListener, detect_lan_addrs, is_allowed_lan_ip, lan_url};
+pub use lan::{LanListener, detect_lan_addrs, lan_url};
 pub use mesh::MeshDialer;
 pub use pairing::{PAIRING_PREFIX, PairingError, PairingPayload};
 pub use traits::{Channel, Dialer, Endpoint, Listener, TransportError};

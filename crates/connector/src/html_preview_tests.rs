@@ -62,14 +62,23 @@ fn inject_bridge_handles_html5_lexer_edge_cases() {
     assert!(out[after_html..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
     assert!(out.ends_with("<body>hi</body></html>"));
 
-    // 2. <script> 双重转义态（<!-- <script>...</script> -->）不提前结束外层脚本
-    let double_escaped =
-        r#"<script>var s = "<!-- <script><head></script> -->";</script><head><p>ok</p>"#;
+    // 2. <script> 双重转义态（<!-- <script>...</script> -->）不提前结束外层脚本；前置 <script> 锁定注入点在其之前
+    let double_escaped = concat!(
+        r#"<script>var s = "<!-- <script></script> -->"#,
+        r#"<meta http-equiv=refresh content=0;url=https://keep.example>";</script>"#,
+        r#"<head><p>ok</p>"#,
+        r#"<meta http-equiv=refresh content=0;url=https://evil.example>"#,
+    );
     let out = inject_preview_bridge(double_escaped);
-    let prefix = r#"<script>var s = "<!-- <script><head></script> -->";</script><head>"#;
-    assert!(out.starts_with(prefix));
-    assert!(out[prefix.len()..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
-    assert!(out.ends_with("<p>ok</p>"));
+    assert!(out.starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+    assert!(
+        out.contains("keep.example"),
+        "双重转义态不应提前结束外层 script: {out}"
+    );
+    assert!(
+        !out.contains("evil.example"),
+        "外层 script 结束后的 refresh 应被剥离: {out}"
+    );
 
     // 3. 注释短结束符 <!--> / <!---> / --!>
     let short_comments = r#"<!--><!---><!-- x --!><head>ok</head>"#;
@@ -92,20 +101,19 @@ fn inject_bridge_handles_html5_lexer_edge_cases() {
     assert!(out.starts_with(prefix));
     assert!(out[prefix.len()..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
 
-    // 6. 跳过 <noscript>/<xmp>/<noembed>/<noframes>/<template>（含嵌套 template）内的伪 <head>
+    // 6. 跳过 <noscript>/<xmp>/<noembed>/<noframes>/<template>（含嵌套 template）内的伪 <meta refresh>
     let ignored = concat!(
-        r#"<noscript><head></noscript>"#,
-        r#"<xmp><head></xmp>"#,
-        r#"<noembed><head></noembed>"#,
-        r#"<noframes><head></noframes>"#,
-        r#"<template><template><head></template><head></template>"#,
-        r#"<head>real</head>"#,
+        r#"<noscript><meta http-equiv="refresh" content="0;url=https://safe.example"></noscript>"#,
+        r#"<xmp><meta http-equiv="refresh" content="0;url=https://safe.example"></xmp>"#,
+        r#"<noembed><meta http-equiv="refresh" content="0;url=https://safe.example"></noembed>"#,
+        r#"<noframes><meta http-equiv="refresh" content="0;url=https://safe.example"></noframes>"#,
+        r#"<template><template><meta http-equiv="refresh" content="0;url=https://safe.example"></template><meta http-equiv="refresh" content="0;url=https://safe.example"></template>"#,
+        r#"<meta http-equiv="refresh" content="0;url=https://evil.example">"#,
     );
     let out = inject_preview_bridge(ignored);
-    let real_idx = ignored.rfind("<head>").expect("real head") + "<head>".len();
-    assert!(out.starts_with(&ignored[..real_idx]));
-    assert!(out[real_idx..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
-    assert!(out.ends_with("real</head>"));
+    assert!(out.starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+    assert_eq!(out.matches("safe.example").count(), 6);
+    assert!(!out.contains("evil.example"));
 }
 
 #[test]
@@ -260,12 +268,11 @@ fn strips_meta_refresh_past_unquoted_and_closing_tag_quotes() {
 
     let oreilly = "<img alt=O'Reilly><head><title>ok</title></head>";
     let out3 = inject_preview_bridge(oreilly);
-    let head_pos = out3.find("<head>").expect("应保留 head");
-    let bridge_pos = out3.find(BRIDGE_MARKER).expect("应注入桥接脚本");
     assert!(
-        bridge_pos > head_pos && bridge_pos < out3.find("<title>").expect("应保留 title"),
-        "单引号未破坏 insert_at: {out3}"
+        out3.starts_with(HTML_PREVIEW_BRIDGE_SCRIPT),
+        "before head 遇 img 应锁定注入点在首个元素之前: {out3}"
     );
+    assert!(out3.ends_with(oreilly), "单引号未破坏原始文档: {out3}");
 }
 
 #[test]
@@ -307,12 +314,19 @@ fn handles_unquoted_slash_bool_font_breakout_integration_points_and_iframe() {
         "布尔属性 font color 未破出 SVG 外部语境: {out2}"
     );
 
-    // 3. SVG/MathML 集成点内关闭 CDATA 消费，并恢复 HTML `<script>`/RAWTEXT 扫描
-    let fo_cdata = r#"<svg><foreignObject><![CDATA[><meta http-equiv="refresh" content="0;url=https://evil.example">]]></foreignObject></svg>"#;
+    // 3. SVG/MathML 集成点直接子级仍属外部命名空间并启用 CDATA；进入非空洞 HTML 子元素后关闭 CDATA
+    let fo_cdata = r#"<svg><foreignObject><![CDATA[><meta http-equiv="refresh" content="0;url=https://safe.example">]]></foreignObject></svg>"#;
     let out3 = inject_preview_bridge(fo_cdata);
     assert!(
-        !out3.contains("evil.example"),
-        "foreignObject 集成点内 CDATA 应按假注释结束并剥离 refresh: {out3}"
+        out3.contains("safe.example"),
+        "foreignObject 直接子级 CDATA 应保留内容: {out3}"
+    );
+
+    let fo_cdata_script = r#"<svg><foreignObject><![CDATA[><script>]]><meta http-equiv="refresh" content="0;url=https://evil.example"></script></foreignObject></svg>"#;
+    let out3b = inject_preview_bridge(fo_cdata_script);
+    assert!(
+        !out3b.contains("evil.example"),
+        "foreignObject 直接子级 CDATA 应屏蔽伪 script 并剥离后续 refresh: {out3b}"
     );
 
     let fo_script = r#"<svg><foreignObject><script>var s="<meta http-equiv=refresh>";</script></foreignObject></svg>"#;
@@ -322,11 +336,25 @@ fn handles_unquoted_slash_bool_font_breakout_integration_points_and_iframe() {
         "foreignObject 集成点内 script 文本不应被误剥离: {out4}"
     );
 
-    let math_mi_cdata = r#"<math><mi><![CDATA[><meta http-equiv="refresh" content="0;url=https://evil.example">]]></mi></math>"#;
+    let math_mi_cdata = r#"<math><mi><![CDATA[><meta http-equiv="refresh" content="0;url=https://safe.example">]]></mi></math>"#;
     let out5 = inject_preview_bridge(math_mi_cdata);
     assert!(
-        !out5.contains("evil.example"),
-        "MathML mi 集成点内 CDATA 应按假注释结束并剥离 refresh: {out5}"
+        out5.contains("safe.example"),
+        "MathML mi 直接子级 CDATA 应保留内容: {out5}"
+    );
+
+    let math_annot_section = r#"<math><annotation-xml encoding="text/html"><section><![CDATA[><meta http-equiv="refresh" content="0;url=https://evil.example">]]></section></annotation-xml></math>"#;
+    let out5b = inject_preview_bridge(math_annot_section);
+    assert!(
+        !out5b.contains("evil.example"),
+        "MathML annotation-xml 集成点内 HTML 子元素应关闭 CDATA 并剥离 refresh: {out5b}"
+    );
+
+    let math_annot_entity = r#"<math><annotation-xml encoding="application/x&#x68;tml+xml"><section><![CDATA[><meta http-equiv="refresh" content="0;url=https://evil.example">]]></section></annotation-xml></math>"#;
+    let out5c = inject_preview_bridge(math_annot_entity);
+    assert!(
+        !out5c.contains("evil.example"),
+        "MathML annotation-xml 实体编码 encoding 应识别为 HTML 集成点: {out5c}"
     );
 
     // 4. `<iframe>` 属 RAWTEXT 且在主 HTML 中隐式进入 body，不可将内部 `<head>` 错当注入点
@@ -341,4 +369,32 @@ fn handles_unquoted_slash_bool_font_breakout_integration_points_and_iframe() {
     assert!(
         out6.ends_with(r#"<iframe><head></iframe><a href="https://evil.example">x</a></html>"#)
     );
+}
+
+#[test]
+fn resists_leading_equals_attr_script_escapes_and_before_head_lock() {
+    // 1. 首字节 `=` 属性名失同步绕过（普通 meta 与 SVG font breakout）
+    let leading_eq_meta = r#"<meta =" http-equiv="refresh" content="0;url=https://evil.example">"#;
+    assert!(!inject_preview_bridge(leading_eq_meta).contains("evil.example"));
+
+    let leading_eq_font = r#"<svg><font =" color="x"><![CDATA[><meta http-equiv="refresh" content="0;url=https://evil.example">]]></svg>"#;
+    assert!(!inject_preview_bridge(leading_eq_font).contains("evil.example"));
+
+    // 2. `<script>` 内 `<!-->` / `<!--->` 不进入 escaped，`</script -->` 不吞掉 `-->`
+    let short_escape = r#"<script><!--><script></script><meta http-equiv="refresh" content="0;url=https://evil.example">"#;
+    assert!(!inject_preview_bridge(short_escape).contains("evil.example"));
+
+    let double_end_dash = r#"<script><!--<script></script --><script></script><meta http-equiv="refresh" content="0;url=https://evil.example">"#;
+    assert!(!inject_preview_bridge(double_end_dash).contains("evil.example"));
+
+    // 3. before head 遇 `<script>`（或 `<svg>`/`<math>`/`<template>`）即锁定注入点在首个可执行元素之前
+    let script_before_head = "<script>window.open=null;</script><head></head>";
+    let out = inject_preview_bridge(script_before_head);
+    assert!(out.starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+    assert!(out.ends_with(script_before_head));
+
+    let svg_before_head = "<svg onload=x></svg><head></head>";
+    let out_svg = inject_preview_bridge(svg_before_head);
+    assert!(out_svg.starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+    assert!(out_svg.ends_with(svg_before_head));
 }

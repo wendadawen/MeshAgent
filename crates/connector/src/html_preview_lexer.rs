@@ -13,15 +13,20 @@ pub(super) struct HtmlScan {
 }
 
 #[derive(Clone, Copy)]
-enum ForeignScope {
+enum ForeignScope<'a> {
     Svg,
     Math,
     Integration(&'static [u8]),
+    Html(&'a [u8]),
 }
 
-impl ForeignScope {
+impl ForeignScope<'_> {
     fn is_foreign_content(self) -> bool {
         matches!(self, Self::Svg | Self::Math)
+    }
+
+    fn allows_cdata(self) -> bool {
+        matches!(self, Self::Svg | Self::Math | Self::Integration(_))
     }
 
     fn matches_close(self, close_name: &[u8]) -> bool {
@@ -29,6 +34,7 @@ impl ForeignScope {
             Self::Svg => close_name.eq_ignore_ascii_case(b"svg"),
             Self::Math => close_name.eq_ignore_ascii_case(b"math"),
             Self::Integration(tag) => close_name.eq_ignore_ascii_case(tag),
+            Self::Html(tag) => close_name.eq_ignore_ascii_case(tag),
         }
     }
 }
@@ -45,9 +51,9 @@ pub(super) fn scan_html(html: &str) -> HtmlScan {
     let mut doctype_end: Option<usize> = None;
     let mut html_end: Option<usize> = None;
     let mut head_end: Option<usize> = None;
-    let mut seen_body = false;
+    let mut insert_locked = false;
     let mut template_depth = 0usize;
-    let mut foreign_stack: Vec<ForeignScope> = Vec::new();
+    let mut foreign_stack: Vec<ForeignScope<'_>> = Vec::new();
     let mut strip_ranges = Vec::new();
 
     while i < b.len() {
@@ -63,8 +69,12 @@ pub(super) fn scan_html(html: &str) -> HtmlScan {
         let mut in_foreign_content = foreign_stack
             .last()
             .is_some_and(|scope| scope.is_foreign_content());
-        // SVG/MathML 外部语境内的 `<![CDATA[...]]>` 需消费至 `]]>`，集成点及 HTML 语境下按假注释处理。
-        if in_foreign_content && b[i..].starts_with(b"<![CDATA[") {
+        let allows_cdata = foreign_stack
+            .last()
+            .is_some_and(|scope| scope.allows_cdata());
+        // SVG/MathML 外部语境及集成点直接子级仍属外部命名空间，`<![CDATA[...]]>` 需消费至 `]]>`；
+        // 进入集成点内非空洞 HTML 子元素或普通 HTML 语境后按假注释处理。
+        if allows_cdata && b[i..].starts_with(b"<![CDATA[") {
             i = match find_subslice(&b[i + 9..], b"]]>") {
                 Some(rel) => i + 9 + rel + 3,
                 None => b.len(),
@@ -140,9 +150,19 @@ pub(super) fn scan_html(html: &str) -> HtmlScan {
             in_foreign_content = false;
         }
 
+        // 按 HTML5 before head 规则：遇除 html/head 外任意顶层开始标签即锁定注入点，确保桥接脚本早于首个可执行元素。
+        if boundary_ok
+            && template_depth == 0
+            && foreign_stack.is_empty()
+            && !tag_name.eq_ignore_ascii_case(b"html")
+            && !tag_name.eq_ignore_ascii_case(b"head")
+        {
+            insert_locked = true;
+        }
+
         if boundary_ok
             && let Some(scope) = foreign_stack.last().copied()
-            && let Some(point) = integration_point_tag(scope, tag_name)
+            && let Some(point) = integration_point_tag(scope, tag_name, attrs)
         {
             if !self_closing {
                 foreign_stack.push(ForeignScope::Integration(point));
@@ -173,16 +193,11 @@ pub(super) fn scan_html(html: &str) -> HtmlScan {
         }
 
         if boundary_ok && template_depth == 0 {
-            if foreign_stack.is_empty() {
-                if tag_name.eq_ignore_ascii_case(b"html") && html_end.is_none() && !seen_body {
+            if foreign_stack.is_empty() && !insert_locked {
+                if tag_name.eq_ignore_ascii_case(b"html") && html_end.is_none() {
                     html_end = Some(tag_end + 1);
-                } else if tag_name.eq_ignore_ascii_case(b"head") && head_end.is_none() && !seen_body
-                {
+                } else if tag_name.eq_ignore_ascii_case(b"head") && head_end.is_none() {
                     head_end = Some(tag_end + 1);
-                } else if tag_name.eq_ignore_ascii_case(b"body")
-                    || tag_name.eq_ignore_ascii_case(b"iframe")
-                {
-                    seen_body = true;
                 }
             }
             if !in_foreign_content
@@ -201,6 +216,9 @@ pub(super) fn scan_html(html: &str) -> HtmlScan {
             i = skip_script_raw_text(b, i);
         } else if is_raw_text_tag(tag_name) {
             i = skip_raw_text(b, i, tag_name);
+        } else if !foreign_stack.is_empty() && !is_html_void_element(tag_name) {
+            // 集成点内进入非空洞 HTML 子元素后，adjusted current node 变为 HTML 命名空间，关闭 CDATA。
+            foreign_stack.push(ForeignScope::Html(tag_name));
         }
     }
 
@@ -211,16 +229,49 @@ pub(super) fn scan_html(html: &str) -> HtmlScan {
     }
 }
 
-fn integration_point_tag(scope: ForeignScope, tag_name: &[u8]) -> Option<&'static [u8]> {
+fn integration_point_tag(
+    scope: ForeignScope<'_>,
+    tag_name: &[u8],
+    attrs: &[u8],
+) -> Option<&'static [u8]> {
     let candidates: &[&[u8]] = match scope {
         ForeignScope::Svg => &[b"foreignobject", b"desc", b"title"],
-        ForeignScope::Math => &[b"mi", b"mo", b"mn", b"ms", b"mtext"],
-        ForeignScope::Integration(_) => return None,
+        ForeignScope::Math => {
+            if tag_name.eq_ignore_ascii_case(b"annotation-xml") && is_math_html_annotation(attrs) {
+                return Some(b"annotation-xml");
+            }
+            &[b"mi", b"mo", b"mn", b"ms", b"mtext"]
+        }
+        ForeignScope::Integration(_) | ForeignScope::Html(_) => return None,
     };
     candidates
         .iter()
         .copied()
         .find(|&t| tag_name.eq_ignore_ascii_case(t))
+}
+
+fn is_math_html_annotation(attrs: &[u8]) -> bool {
+    let mut matched = false;
+    visit_attrs(attrs, |name, value| {
+        if !matched && name.eq_ignore_ascii_case(b"encoding") {
+            let decoded = attrs::decode_html_attr_refs(value);
+            let trimmed = decoded.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'));
+            if trimmed.eq_ignore_ascii_case("text/html")
+                || trimmed.eq_ignore_ascii_case("application/xhtml+xml")
+            {
+                matched = true;
+            }
+        }
+    });
+    matched
+}
+
+fn is_html_void_element(tag_name: &[u8]) -> bool {
+    const VOID_TAGS: &[&[u8]] = &[
+        b"area", b"base", b"br", b"col", b"embed", b"hr", b"img", b"input", b"link", b"meta",
+        b"param", b"source", b"track", b"wbr",
+    ];
+    VOID_TAGS.iter().any(|&t| tag_name.eq_ignore_ascii_case(t))
 }
 
 fn is_html_space(c: u8) -> bool {
@@ -280,8 +331,17 @@ fn skip_script_raw_text(b: &[u8], mut i: usize) -> usize {
     while i < b.len() {
         if !escaped {
             if b[i..].starts_with(b"<!--") {
-                escaped = true;
-                i += 4;
+                let mut j = i + 4;
+                while b.get(j) == Some(&b'-') {
+                    j += 1;
+                }
+                if b.get(j) == Some(&b'>') {
+                    // `<!-->`、`<!--->` 等短结束形式保持 escaped = false。
+                    i = j + 1;
+                } else {
+                    escaped = true;
+                    i += 4;
+                }
                 continue;
             }
             if let Some(after) = match_close_tag(b, i, b"script") {
@@ -303,10 +363,12 @@ fn skip_script_raw_text(b: &[u8], mut i: usize) -> usize {
                     i += 7;
                     continue;
                 }
-            } else if let Some(after) = match_close_tag(b, i, b"script") {
-                // 双重转义态内的 `</script>` 仅退回单层转义态，不提前结束外层 `<script>`。
+            } else if starts_with_ignore_ascii_case(&b[i..], b"</script")
+                && is_tag_boundary(b.get(i + 8).copied())
+            {
+                // 双重转义态仅退回单层转义态，不调用 match_close_tag 避免吞掉 `</script -->` 中的 `-->`。
                 double_escaped = false;
-                i = after;
+                i += 9;
                 continue;
             }
         }

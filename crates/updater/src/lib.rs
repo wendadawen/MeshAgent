@@ -26,9 +26,8 @@ pub use install_record::{
 };
 pub use mirror::{
     MirrorMode, UpdaterConfig, UpdaterConfigDto, apply_mirror_prefix, build_check_attempts,
-    build_download_attempts, github_repo_from_endpoint, is_allowed_endpoint_download,
-    is_allowed_release_asset, load_config, normalize_mirror_prefix, save_config,
-    should_probe_next_after_non_newer, system_proxy_url,
+    build_download_attempts, is_allowed_endpoint_download, should_probe_next_after_non_newer,
+    system_proxy_url,
 };
 pub use state::{
     ConfigError, UpdateBridgeEvent, UpdaterCore, apply_config_in_dir, load_config_in_dir,
