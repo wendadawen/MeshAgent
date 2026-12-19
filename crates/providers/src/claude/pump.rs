@@ -102,7 +102,7 @@ pub(super) async fn pump_claude(
     )
     .await;
     // 即使旧连接未绑活跃轮次或已被替换，也只取消仍归属该退出通道的待决审批与提问。
-    state.cancel_pending_requests_for(&channel, false).await;
+    state.cancel_pending_requests(Some(&channel), false).await;
 }
 
 /// 仅唤醒归属退出通道的控制请求，杜绝旧通道退出误杀新通道正在进行的 initialize 握手。

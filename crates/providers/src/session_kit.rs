@@ -7,7 +7,7 @@ use std::sync::{Mutex as StateLock, MutexGuard};
 use std::time::Duration;
 
 use mesh_protocol::{
-    ErrorCode, ErrorPayload, ExternalMcpServer, ProviderInfo, ProviderKind, TurnUsage,
+    ErrorCode, ErrorPayload, ExternalMcpServer, ModelInfo, ProviderInfo, ProviderKind, TurnUsage,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, Notify, mpsc};
@@ -57,6 +57,27 @@ pub(crate) fn unavailable_provider_info(
         auto_compact: auto_compact_spec(kind),
         stale: None,
         checked_at: None,
+    }
+}
+
+/// 构造已就绪 CLI 的标准 `ProviderInfo`。
+pub(crate) fn available_provider_info(
+    kind: ProviderKind,
+    meta: (&str, &str),
+    version: Option<String>,
+    default_model: Option<String>,
+    models: Vec<ModelInfo>,
+    native_steer: bool,
+    native_compact: bool,
+) -> ProviderInfo {
+    ProviderInfo {
+        available: true,
+        version,
+        default_model,
+        models,
+        native_steer,
+        native_compact,
+        ..unavailable_provider_info(kind, meta.0, meta.1)
     }
 }
 
@@ -156,14 +177,11 @@ impl TurnFlags {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-
     pub(crate) fn ensure_running(&self) -> Result<(), ProviderError> {
-        if self.is_stopped() {
-            return Err(ProviderError::Process("会话已停止".into()));
-        }
-        Ok(())
+        (!self.is_stopped())
+            .then_some(())
+            .ok_or_else(|| ProviderError::Process("会话已停止".into()))
     }
-
     pub(crate) fn try_begin_turn(&self) -> Result<u64, ProviderError> {
         let mut state = self.snapshot();
         if state.stopped {
@@ -181,7 +199,6 @@ impl TurnFlags {
         state.owner_conn_gen = None;
         Ok(state.generation)
     }
-
     /// 将当前活跃轮次绑定到指定连接安装代号；轮号变化、已取消或已停机时返回 `false`。
     pub(crate) fn bind_conn(&self, turn_gen: u64, conn_gen: u64) -> bool {
         let mut state = self.snapshot();
@@ -191,30 +208,25 @@ impl TurnFlags {
         state.owner_conn_gen = Some(conn_gen);
         true
     }
-
     /// 仅当活跃轮次确实绑定到指定连接代号时返回轮号。
     pub(crate) fn current_for_conn(&self, conn_gen: u64) -> Option<u64> {
-        let state = self.snapshot();
-        (state.active && state.owner_conn_gen == Some(conn_gen)).then_some(state.generation)
+        self.current_and_cancelled_for_conn(conn_gen)
+            .map(|(g, _)| g)
     }
-
     /// 仅当活跃轮次确实绑定到指定连接代号时返回 `(轮号, 是否已取消)`。
     pub(crate) fn current_and_cancelled_for_conn(&self, conn_gen: u64) -> Option<(u64, bool)> {
         let state = self.snapshot();
         (state.active && state.owner_conn_gen == Some(conn_gen))
             .then_some((state.generation, state.cancelled))
     }
-
     pub(crate) fn current(&self) -> Option<u64> {
         let state = self.snapshot();
         state.active.then_some(state.generation)
     }
-
     pub(crate) fn running(&self, turn_gen: u64) -> bool {
         let state = self.snapshot();
         state.active && state.generation == turn_gen && !state.cancelled && !state.stopped
     }
-
     /// 原子认领本轮收尾权并返回最终取消状态；旧轮和重复收尾都没有认领权。
     pub(crate) fn finish_turn(&self, turn_gen: u64) -> Option<bool> {
         let mut state = self.snapshot();
@@ -225,24 +237,19 @@ impl TurnFlags {
         state.owner_conn_gen = None;
         Some(state.cancelled)
     }
-
     pub(crate) fn is_active(&self) -> bool {
         self.snapshot().active
     }
-
     pub(crate) fn is_cancelled(&self) -> bool {
         self.snapshot().cancelled
     }
-
     pub(crate) fn is_stopped(&self) -> bool {
         self.snapshot().stopped
     }
-
     pub(crate) fn is_active_uncancelled(&self) -> bool {
         let state = self.snapshot();
         state.active && !state.cancelled && !state.stopped
     }
-
     pub(crate) fn mark_cancelled(&self) -> Option<u64> {
         let mut state = self.snapshot();
         if !state.active || state.cancelled {
@@ -252,7 +259,6 @@ impl TurnFlags {
         self.cancel_signal.notify_waiters();
         Some(state.generation)
     }
-
     pub(crate) async fn wait_cancelled(&self, turn_gen: u64) {
         // 先注册再核对状态，打断发生在注册前也不会丢失唤醒。
         let notified = self.cancel_signal.notified();
@@ -262,14 +268,12 @@ impl TurnFlags {
             notified.await;
         }
     }
-
     pub(crate) fn mark_stopped(&self) {
         let mut state = self.snapshot();
         state.stopped = true;
         state.cancelled = true;
         self.cancel_signal.notify_waiters();
     }
-
     #[cfg(test)]
     pub(crate) fn set_active_for_test(&self, active: bool) {
         self.snapshot().active = active;
@@ -310,8 +314,12 @@ impl<T> PendingMap<T> {
     }
 
     pub(crate) async fn drain(&self) -> Vec<T> {
-        let mut map = self.items.lock().await;
-        map.drain().map(|(_, item)| item).collect()
+        self.items
+            .lock()
+            .await
+            .drain()
+            .map(|(_, item)| item)
+            .collect()
     }
 
     /// 仅排空满足谓词的条目（如按连接指针隔离取消，避免误撤新连接上的待决审批与提问）。
@@ -319,18 +327,22 @@ impl<T> PendingMap<T> {
         let mut map = self.items.lock().await;
         let keys: Vec<String> = map
             .iter()
-            .filter(|(_, item)| pred(item))
+            .filter(|&(_, item)| pred(item))
             .map(|(k, _)| k.clone())
             .collect();
-        let mut drained = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some(item) = map.remove(&key) {
-                drained.push(item);
-            }
-        }
-        drained
+        keys.into_iter().filter_map(|k| map.remove(&k)).collect()
     }
-
+    /// `target` 为 `Some` 时仅排空匹配条目，为 `None` 时全量排空。
+    pub(crate) async fn drain_matching<K>(
+        &self,
+        target: Option<&K>,
+        mut matches: impl FnMut(&T, &K) -> bool,
+    ) -> Vec<T> {
+        match target {
+            Some(key) => self.drain_if(|item| matches(item, key)).await,
+            None => self.drain().await,
+        }
+    }
     #[cfg(test)]
     pub(crate) async fn is_empty(&self) -> bool {
         self.items.lock().await.is_empty()
@@ -359,14 +371,6 @@ struct SlotInner<T> {
     /// 单调递增的连接安装代号，用于判定延迟收尾是否已被更新连接取代。
     generation: u64,
 }
-impl<T> Default for SlotInner<T> {
-    fn default() -> Self {
-        Self {
-            conn: None,
-            generation: 0,
-        }
-    }
-}
 /// 从 `ConnSlot` 摘出的连接及其安装代号，交由 `shutdown_detached` 在锁外停机并按代号广播离线。
 pub(crate) struct DetachedConn<T> {
     conn: Arc<T>,
@@ -384,7 +388,10 @@ pub(crate) struct ConnSlot<T> {
 impl<T> Default for ConnSlot<T> {
     fn default() -> Self {
         Self {
-            inner: Mutex::new(SlotInner::default()),
+            inner: Mutex::new(SlotInner {
+                conn: None,
+                generation: 0,
+            }),
         }
     }
 }
@@ -393,17 +400,15 @@ impl<T: LiveProcess> ConnSlot<T> {
     pub(crate) async fn get(&self) -> Option<Arc<T>> {
         self.inner.lock().await.conn.clone()
     }
-
     pub(crate) async fn get_alive(&self) -> Option<Arc<T>> {
         self.inner
             .lock()
             .await
             .conn
             .as_ref()
-            .filter(|conn| !conn.is_closed())
+            .filter(|c| !c.is_closed())
             .cloned()
     }
-
     /// 持槽锁原子核对连接存活且绑定指定活跃轮次 `turn_gen`，防 `warm_up()` 替换连接后把打断发错目标。
     pub(crate) async fn get_alive_for_turn(
         &self,
@@ -414,7 +419,6 @@ impl<T: LiveProcess> ConnSlot<T> {
         let conn = guard.conn.as_ref().filter(|conn| !conn.is_closed())?;
         (flags.current_for_conn(guard.generation) == Some(turn_gen)).then(|| Arc::clone(conn))
     }
-
     /// 先摘槽并释放槽锁，再等待进程回收，期间 `get_alive` / `is_current` 不被阻塞。
     pub(crate) async fn shutdown(&self) {
         let conn = self.inner.lock().await.conn.take();
@@ -422,22 +426,17 @@ impl<T: LiveProcess> ConnSlot<T> {
             conn.shutdown().await;
         }
     }
-
     /// 命中谓词时摘除并返回带代号的连接句柄（锁外由调用方回收），未命中返回 `None`。
     pub(crate) async fn take_if(
         &self,
         pred: impl FnOnce(&Arc<T>) -> bool,
     ) -> Option<DetachedConn<T>> {
         let mut guard = self.inner.lock().await;
-        if guard.conn.as_ref().is_some_and(pred) {
-            let generation = guard.generation;
-            guard
-                .conn
-                .take()
-                .map(|conn| DetachedConn { conn, generation })
-        } else {
-            None
-        }
+        let generation = guard.generation;
+        guard
+            .conn
+            .take_if(|conn| pred(conn))
+            .map(|conn| DetachedConn { conn, generation })
     }
 
     /// 主动摘槽并关停常驻进程；仅当停机完毕后槽位仍为空且无更新连接装入时，广播 `ProcessStateChanged { alive: false }`。

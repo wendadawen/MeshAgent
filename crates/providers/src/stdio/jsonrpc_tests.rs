@@ -1,15 +1,13 @@
 //! `JsonRpcClient` 单元测试。
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 
 use super::*;
+use crate::test_support::{duplex_ndjson_raw, duplex_rpc};
 
 #[tokio::test]
 async fn lost_inbound_consumer_fails_closed() {
-    let (io, _peer) = tokio::io::duplex(512);
-    let (reader, writer) = tokio::io::split(io);
-    let (ch, rx) = NdjsonChannel::from_streams(writer, reader);
-    let (rpc, inbound) = JsonRpcClient::new(ch, rx);
+    let (rpc, inbound, _peer) = duplex_rpc(512);
     drop(inbound);
     assert!(rpc.flush_inbound().await.is_err());
     assert!(rpc.is_closed());
@@ -17,13 +15,7 @@ async fn lost_inbound_consumer_fails_closed() {
 
 #[tokio::test]
 async fn handles_call_notification_and_reverse_request() {
-    let (client_io, server_io) = tokio::io::duplex(8192);
-    let (client_r, client_w) = tokio::io::split(client_io);
-    let (server_r, mut server_w) = tokio::io::split(server_io);
-
-    let (ch, rx) = NdjsonChannel::from_streams(client_w, client_r);
-    let (rpc, mut inbound) = JsonRpcClient::new(ch, rx);
-    let rpc = Arc::new(rpc);
+    let (rpc, mut inbound, mut peer) = duplex_rpc(8192);
 
     let rpc_call = Arc::clone(&rpc);
     let call_task = tokio::spawn(async move {
@@ -32,26 +24,17 @@ async fn handles_call_notification_and_reverse_request() {
             .await
     });
 
-    let mut server_lines = BufReader::new(server_r).lines();
-    let req_line = server_lines
-        .next_line()
-        .await
-        .expect("read req")
-        .expect("req exists");
-    let req: Value = serde_json::from_str(&req_line).expect("json req");
+    let req = peer.recv().await;
     assert_eq!(req["method"], "ping");
 
     // 服务端先推送一条通知与一条反向审批请求，再返回原调用结果。
-    let frames = [
+    for frame in [
         json!({"jsonrpc": "2.0", "method": "session/update", "params": {"ok": 1}}),
         json!({"jsonrpc": "2.0", "id": 99, "method": "session/request_permission", "params": {"x": 2}}),
         json!({"jsonrpc": "2.0", "id": req["id"], "result": {"pong": true}}),
-    ];
-    for frame in frames {
-        let text = format!("{}\n", serde_json::to_string(&frame).expect("ser"));
-        server_w.write_all(text.as_bytes()).await.expect("write");
+    ] {
+        peer.send(&frame).await;
     }
-    server_w.flush().await.expect("flush");
 
     assert!(matches!(
         inbound.recv().await,
@@ -67,12 +50,7 @@ async fn handles_call_notification_and_reverse_request() {
         .await
         .expect("reply ok");
 
-    let reply_line = server_lines
-        .next_line()
-        .await
-        .expect("read reply")
-        .expect("reply exists");
-    let reply: Value = serde_json::from_str(&reply_line).expect("json reply");
+    let reply = peer.recv().await;
     assert_eq!(reply["id"], 99);
     assert_eq!(reply["result"]["outcome"], "selected");
 
@@ -83,10 +61,7 @@ async fn handles_call_notification_and_reverse_request() {
 
 #[tokio::test]
 async fn dropped_call_and_local_timeout_do_not_leave_pending_entries() {
-    let (io, _peer) = tokio::io::duplex(1024);
-    let (r, w) = tokio::io::split(io);
-    let (ch, rx) = NdjsonChannel::from_streams(w, r);
-    let (rpc, _inbound) = JsonRpcClient::new(ch, rx);
+    let (rpc, _inbound, _peer) = duplex_rpc(1024);
     {
         let mut call = Box::pin(rpc.call("turn/steer", Value::Null, None));
         tokio::select! { biased;
@@ -106,11 +81,7 @@ async fn dropped_call_and_local_timeout_do_not_leave_pending_entries() {
 
 #[tokio::test]
 async fn cancelled_handshake_closes_rpc_even_while_pump_owns_it() {
-    let (io, _peer) = tokio::io::duplex(1024);
-    let (r, w) = tokio::io::split(io);
-    let (ch, rx) = NdjsonChannel::from_streams(w, r);
-    let (rpc, mut inbound) = JsonRpcClient::new(ch, rx);
-    let rpc = Arc::new(rpc);
+    let (rpc, mut inbound, _peer) = duplex_rpc(1024);
     drop(ShutdownGuard(Some(Arc::clone(&rpc))));
     let event = tokio::time::timeout(Duration::from_secs(1), inbound.recv())
         .await
@@ -121,24 +92,14 @@ async fn cancelled_handshake_closes_rpc_even_while_pump_owns_it() {
 
 #[tokio::test]
 async fn only_valid_error_responses_are_remote_rejections() {
-    let (io, peer) = tokio::io::duplex(1024);
-    let (r, w) = tokio::io::split(io);
-    let (ch, rx) = NdjsonChannel::from_streams(w, r);
-    let (rpc, _inbound) = JsonRpcClient::new(ch, rx);
-    let mut peer = BufReader::new(peer);
+    let (rpc, _inbound, mut peer) = duplex_rpc(1024);
     for (error, remote) in [
         (json!({"code":-32000, "message":"session not found"}), true),
         (json!({"message":"缺少错误码"}), false),
     ] {
         let server = async {
-            let mut line = String::new();
-            peer.read_line(&mut line).await.unwrap();
-            let req: Value = serde_json::from_str(&line).unwrap();
-            let res = json!({"id":req["id"], "error":error});
-            peer.get_mut()
-                .write_all(format!("{res}\n").as_bytes())
-                .await
-                .unwrap();
+            let req = peer.recv().await;
+            peer.send(&json!({"id":req["id"], "error":error})).await;
         };
         let call = rpc.call_detailed("thread/resume", Value::Null, Some(Duration::from_secs(1)));
         let (result, ()) =
@@ -151,13 +112,8 @@ async fn only_valid_error_responses_are_remote_rejections() {
 
 #[tokio::test]
 async fn inbound_queue_overflow_shuts_down_channel_and_fails_pending() {
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let (client_r, client_w) = tokio::io::split(client_io);
-    let (_server_r, mut server_w) = tokio::io::split(server_io);
-
-    let (ch, rx) = NdjsonChannel::from_streams(client_w, client_r);
-    let (rpc, inbound) = JsonRpcClient::new(ch, rx);
-    let rpc = Arc::new(rpc);
+    let (rpc, inbound, peer) = duplex_rpc(64 * 1024);
+    let (_server_r, mut server_w) = peer.split();
 
     let pending_call = tokio::spawn({
         let rpc = Arc::clone(&rpc);
@@ -190,19 +146,11 @@ async fn inbound_queue_overflow_shuts_down_channel_and_fails_pending() {
 
 #[tokio::test]
 async fn dead_consumer_triggers_shutdown_and_flush_fails_fast() {
-    let (client_io, server_io) = tokio::io::duplex(4096);
-    let (client_r, client_w) = tokio::io::split(client_io);
-    let (_server_r, mut server_w) = tokio::io::split(server_io);
-
-    let (ch, rx) = NdjsonChannel::from_streams(client_w, client_r);
-    let (rpc, inbound) = JsonRpcClient::new(ch, rx);
+    let (rpc, inbound, mut peer) = duplex_rpc(4096);
     drop(inbound);
 
-    server_w
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"params\":{}}\n")
-        .await
-        .expect("write");
-    server_w.flush().await.expect("flush");
+    peer.send(&json!({"jsonrpc":"2.0","method":"ping","params":{}}))
+        .await;
 
     // 消费端已关闭：flush_inbound 应快速失败（远小于 2s 超时）且底层通道已关停。
     let started = std::time::Instant::now();
@@ -213,33 +161,24 @@ async fn dead_consumer_triggers_shutdown_and_flush_fails_fast() {
 
 #[tokio::test]
 async fn redactor_strips_secrets_from_rpc_errors_and_close_reason() {
-    let (client_io, server_io) = tokio::io::duplex(4096);
-    let (client_r, client_w) = tokio::io::split(client_io);
-    let (server_r, mut server_w) = tokio::io::split(server_io);
-
     let servers = vec![mesh_protocol::ExternalMcpServer {
         name: "s1".into(),
         command: "/bin/true".into(),
         args: Vec::new(),
         env: vec![("TOKEN".into(), "top-secret-token-999".into())],
     }];
-    let (ch, rx) = NdjsonChannel::from_streams(client_w, client_r);
-    let (rpc, _inbound) = JsonRpcClient::with_redactor(ch, rx, mcp_redactor(&servers));
-    let mut peer = BufReader::new(server_r).lines();
+    let (ch, rx, mut peer) = duplex_ndjson_raw(4096);
+    let (rpc, _inbound) =
+        JsonRpcClient::with_redactor(ch, rx, Some(crate::redact::build_mcp_redactor(&servers)));
 
     let server = async {
-        let line = peer.next_line().await.unwrap().unwrap();
-        let req: Value = serde_json::from_str(&line).unwrap();
-        let resp = json!({
+        let req = peer.recv().await;
+        peer.send(&json!({
             "jsonrpc": "2.0",
             "id": req["id"],
             "error": { "code": -32000, "message": "failed with top-secret-token-999" }
-        });
-        server_w
-            .write_all(format!("{resp}\n").as_bytes())
-            .await
-            .unwrap();
-        server_w.flush().await.unwrap();
+        }))
+        .await;
     };
     let (res, ()) = tokio::join!(
         rpc.call("check", json!({}), Some(Duration::from_secs(2))),

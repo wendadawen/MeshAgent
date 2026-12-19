@@ -22,11 +22,12 @@ use crate::codex::quota::CodexQuotaCache;
 use crate::codex::stream::CodexTurnStream;
 use crate::codex::usage::CodexUsageTracker;
 use crate::process::{redact_mcp_secrets, utf8_path};
+use crate::redact::build_mcp_redactor;
 use crate::session_kit::{
     ConnClosed, ConnSlot, DetachedConn, LiveProcess, PendingMap, TurnFlags, emit_turn_finished,
     on_conn_closed, publish_external_id,
 };
-use crate::stdio::jsonrpc::{JsonRpcClient, JsonRpcLaunch, RpcFailure, RpcInbound, mcp_redactor};
+use crate::stdio::jsonrpc::{JsonRpcClient, JsonRpcLaunch, RpcFailure, RpcInbound};
 use crate::traits::{DriverEvent, ProviderError};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -114,7 +115,7 @@ impl CodexState {
                 env: &launch.extra_env,
                 init_params,
                 timeout: INIT_TIMEOUT,
-                redactor: mcp_redactor(&self.mcp_servers),
+                redactor: Some(build_mcp_redactor(&self.mcp_servers)),
             },
             |rpc, inbound_rx| {
                 tokio::spawn(pump_inbound(Arc::clone(self), rpc, inbound_rx));
@@ -208,40 +209,25 @@ impl CodexState {
         *self.active_turn_id.lock().await = None;
         self.turn_stream.lock().await.reset();
         let usage = self.usage_tracker.lock().await.finish_turn();
-        let pending = self.take_pending_matching(rpc).await;
+        let pending = self.take_pending(rpc).await;
         emit_turn_finished(&self.events, cancelled, ok, interrupted, error, usage);
         drop(gate);
         Self::reply_cancelled(pending).await;
     }
 
-    /// 锁内摘下旧轮请求；写管道必须在释放开轮锁之后。
-    pub(super) async fn take_pending(&self) -> (Vec<PendingApproval>, Vec<PendingQuestion>) {
-        self.take_pending_matching(None).await
-    }
-
-    /// 仅摘下归属指定 `rpc` 连接的待决审批与提问，避免旧连接退出误撤新连接请求。
-    pub(super) async fn take_pending_for(
-        &self,
-        rpc: &Arc<JsonRpcClient>,
-    ) -> (Vec<PendingApproval>, Vec<PendingQuestion>) {
-        self.take_pending_matching(Some(rpc)).await
-    }
-
-    async fn take_pending_matching(
+    /// 锁内摘下待决审批与提问（`rpc` 为 `Some` 时按连接隔离）；写管道必须在释放开轮锁之后。
+    pub(super) async fn take_pending(
         &self,
         rpc: Option<&Arc<JsonRpcClient>>,
     ) -> (Vec<PendingApproval>, Vec<PendingQuestion>) {
-        match rpc {
-            Some(target) => (
-                self.approvals
-                    .drain_if(|item| Arc::ptr_eq(&item.rpc, target))
-                    .await,
-                self.questions
-                    .drain_if(|item| Arc::ptr_eq(&item.rpc, target))
-                    .await,
-            ),
-            None => (self.approvals.drain().await, self.questions.drain().await),
-        }
+        (
+            self.approvals
+                .drain_matching(rpc, |item, target| Arc::ptr_eq(&item.rpc, target))
+                .await,
+            self.questions
+                .drain_matching(rpc, |item, target| Arc::ptr_eq(&item.rpc, target))
+                .await,
+        )
     }
 
     pub(super) async fn reply_cancelled(
@@ -306,7 +292,7 @@ pub(super) async fn handle_thread_closed(state: &CodexState, rpc: &Arc<JsonRpcCl
             state.usage_tracker.lock().await.reset_thread();
             state.turn_stream.lock().await.reset();
         }
-        let pending = state.take_pending_for(rpc).await;
+        let pending = state.take_pending(Some(rpc)).await;
         drop(_gate);
         CodexState::reply_cancelled(pending).await;
     }
@@ -414,7 +400,7 @@ pub(super) async fn pump_inbound(
                     },
                 )
                 .await;
-                let pending = state.take_pending_for(&rpc).await;
+                let pending = state.take_pending(Some(&rpc)).await;
                 CodexState::reply_cancelled(pending).await;
                 if !owned {
                     rpc.shutdown().await;

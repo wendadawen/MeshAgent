@@ -17,8 +17,6 @@ pub(super) struct InitAccount {
     pub email: Option<String>,
     pub workspace_id: Option<String>,
     pub subscription_type: Option<String>,
-    pub token_source: Option<String>,
-    pub api_key_source: Option<String>,
 }
 
 impl InitAccount {
@@ -71,14 +69,10 @@ pub(super) fn extract_init_account(init: &Value) -> Option<InitAccount> {
         email: pick("email"),
         workspace_id: pick("workspaceId").or_else(|| pick("workspace_id")),
         subscription_type: pick("subscriptionType").or_else(|| pick("subscription_type")),
-        token_source: pick("tokenSource").or_else(|| pick("token_source")),
-        api_key_source: pick("apiKeySource").or_else(|| pick("api_key_source")),
     };
     if account.email.is_none()
         && account.workspace_id.is_none()
         && account.subscription_type.is_none()
-        && account.token_source.is_none()
-        && account.api_key_source.is_none()
     {
         return None;
     }
@@ -95,7 +89,7 @@ fn strip_context_suffix(id: &str) -> (&str, bool) {
     }
 }
 
-/// 从 Claude Code `initialize` 控制回包解析真实模型列表与能力（含自定义/内网网关模型）。
+/// 从 Claude Code `initialize` 控制回包解析真实模型列表与能力（含自定义网关模型）。
 /// 跳过 `value == "default"` 指针项；对同基座模型的 `[1m]` 条目合并为上下文窗口档位。
 pub(super) fn parse_initialize_models(init: &Value) -> Vec<ModelInfo> {
     let payload = unwrap_control_payload(init);
@@ -313,17 +307,8 @@ pub(super) fn managed_mcp_config_path() -> &'static str {
     }
 }
 
-pub(super) fn has_managed_mcp_config_at(path: &Path) -> bool {
-    path.exists()
-}
-
 pub(super) fn has_managed_mcp_config() -> bool {
-    has_managed_mcp_config_at(Path::new(managed_mcp_config_path()))
-}
-
-/// 存在企业受管 `managed-mcp.json` 时，Claude Code 会拒绝 `--strict-mcp-config` 并在 init 前退出。
-pub(super) fn should_use_strict_mcp_config(managed_mcp_exists: bool) -> bool {
-    !managed_mcp_exists
+    Path::new(managed_mcp_config_path()).exists()
 }
 
 #[cfg(test)]

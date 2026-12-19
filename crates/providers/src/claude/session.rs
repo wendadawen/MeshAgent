@@ -240,7 +240,7 @@ impl DriverSession for ClaudeSession {
             return Ok(());
         }
         drop(sent);
-        self.state.cancel_pending_requests(true).await;
+        self.state.cancel_pending_requests(None, true).await;
         if let Some(ch) = self
             .state
             .channel
@@ -323,8 +323,11 @@ impl DriverSession for ClaudeSession {
 
     async fn stop(&self) -> Result<(), ProviderError> {
         self.state.flags.mark_stopped();
-        let _ = tokio::time::timeout(STOP_DRAIN_TIMEOUT, self.state.cancel_pending_requests(true))
-            .await;
+        let _ = tokio::time::timeout(
+            STOP_DRAIN_TIMEOUT,
+            self.state.cancel_pending_requests(None, true),
+        )
+        .await;
         self.state.channel.shutdown().await;
         Ok(())
     }

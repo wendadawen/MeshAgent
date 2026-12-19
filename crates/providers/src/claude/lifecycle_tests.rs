@@ -3,16 +3,15 @@ use crate::traits::TurnInput;
 
 #[tokio::test]
 async fn duplicate_results_cannot_end_next_turn_before_or_after_send() {
-    let (state, mut events) = test_state(PermissionMode::Auto, None);
-    let (ch, _inbound, sr, _sw) = duplex_channel(8192);
+    let (state, mut events) = ClaudeState::for_test(PermissionMode::Auto, None);
+    let (ch, _inbound, mut peer) = duplex_ndjson(8192);
     state.channel.set(Arc::clone(&ch)).await;
     let session = ClaudeSession::from_state(Arc::clone(&state));
-    let mut lines = BufReader::new(sr).lines();
     session
         .send_turn(TurnInput::text("甲"))
         .await
         .expect("甲轮");
-    assert_eq!(read_frame(&mut lines).await["type"], "user");
+    assert_eq!(peer.recv().await["type"], "user");
     let first = state.flags.current().expect("甲轮轮号");
     let old = json!({"type":"result", "uuid":"result-a"});
     handle_inbound_message(&state, &ch, &old).await;
@@ -33,7 +32,7 @@ async fn duplicate_results_cannot_end_next_turn_before_or_after_send() {
     handle_inbound_message(&state, &ch, &old).await;
     assert!(state.flags.running(second));
     drop(ready);
-    assert_eq!(read_frame(&mut lines).await["type"], "user");
+    assert_eq!(peer.recv().await["type"], "user");
     handle_inbound_message(&state, &ch, &old).await;
     state.finish_turn(first, false, true, None, None).await;
     assert!(state.flags.running(second));
@@ -48,11 +47,10 @@ async fn duplicate_results_cannot_end_next_turn_before_or_after_send() {
 
 #[tokio::test]
 async fn obsolete_background_task_does_not_write_user_input() {
-    let (state, _events) = test_state(PermissionMode::Auto, None);
-    let (ch, _inbound, sr, _sw) = duplex_channel(8192);
+    let (state, _events) = ClaudeState::for_test(PermissionMode::Auto, None);
+    let (ch, _inbound, mut peer) = duplex_ndjson(8192);
     state.channel.set(Arc::clone(&ch)).await;
     let session = ClaudeSession::from_state(Arc::clone(&state));
-    let mut lines = BufReader::new(sr).lines();
     let ready = state.ready_gate.lock().await;
     session
         .send_turn(TurnInput::text("过期输入"))
@@ -65,15 +63,15 @@ async fn obsolete_background_task_does_not_write_user_input() {
         .await
         .expect("乙轮");
     drop(ready);
-    let frame = read_frame(&mut lines).await;
+    let frame = peer.recv().await;
     assert!(frame.to_string().contains("有效输入"));
     assert_eq!(Some(*state.sent_turn.lock().await), state.flags.current());
 }
 
 #[tokio::test]
 async fn install_channel_records_applied_state_and_activates_pump() {
-    let (state, mut events) = test_state(PermissionMode::Auto, None);
-    let (ch, inbound, _sr, _sw) = duplex_channel(1024);
+    let (state, mut events) = ClaudeState::for_test(PermissionMode::Auto, None);
+    let (ch, inbound, _peer) = duplex_ndjson(1024);
     let (activate, activated) = oneshot::channel();
     let pump = tokio::spawn(pump_claude(
         Arc::clone(&state),
@@ -113,8 +111,8 @@ async fn install_channel_records_applied_state_and_activates_pump() {
 
 #[tokio::test]
 async fn set_model_during_active_turn_defers_control_frame_to_next_turn() {
-    let (state, mut events) = test_state(PermissionMode::Auto, None);
-    let (ch, inbound, sr, mut sw) = duplex_channel(8192);
+    let (state, mut events) = ClaudeState::for_test(PermissionMode::Auto, None);
+    let (ch, inbound, mut peer) = duplex_ndjson(8192);
     let (activate, activated) = oneshot::channel();
     activate.send(()).expect("激活");
     let pump = tokio::spawn(pump_claude(
@@ -127,13 +125,12 @@ async fn set_model_during_active_turn_defers_control_frame_to_next_turn() {
     state.channel.set(Arc::clone(&ch)).await;
     state.model_state.lock().await.applied_model = "sonnet".into();
     let session = ClaudeSession::from_state(Arc::clone(&state));
-    let mut lines = BufReader::new(sr).lines();
 
     session
         .send_turn(TurnInput::text("甲轮"))
         .await
         .expect("发起甲轮");
-    assert_eq!(read_frame(&mut lines).await["type"], "user");
+    assert_eq!(peer.recv().await["type"], "user");
 
     // 活跃轮中仅更新内存目标，绝不发同步 set_model 控制帧阻塞当前轮。
     session
@@ -147,11 +144,8 @@ async fn set_model_during_active_turn_defers_control_frame_to_next_turn() {
         assert_eq!(m.applied_model, "sonnet");
     }
 
-    write_frame(&mut sw, &json!({ "type": "result", "uuid": "r1" })).await;
-    let finished = tokio::time::timeout(Duration::from_secs(2), events.recv())
-        .await
-        .expect("等待甲轮结束")
-        .expect("事件通道");
+    peer.send(&json!({ "type": "result", "uuid": "r1" })).await;
+    let finished = recv_event(&mut events).await;
     assert!(matches!(
         finished,
         DriverEvent::TurnFinished { ok: true, .. }
@@ -162,19 +156,16 @@ async fn set_model_during_active_turn_defers_control_frame_to_next_turn() {
         .send_turn(TurnInput::text("乙轮"))
         .await
         .expect("发起乙轮");
-    let ctrl = read_frame(&mut lines).await;
+    let ctrl = peer.recv().await;
     assert_eq!(ctrl["type"], "control_request");
     assert_eq!(ctrl["request"]["subtype"], "set_model");
     assert_eq!(ctrl["request"]["model"], "opus[1m]");
-    write_frame(
-        &mut sw,
-        &json!({
-            "type": "control_response",
-            "response": { "subtype": "success", "request_id": ctrl["request_id"] }
-        }),
-    )
+    peer.send(&json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": ctrl["request_id"] }
+    }))
     .await;
-    let user = read_frame(&mut lines).await;
+    let user = peer.recv().await;
     assert_eq!(user["type"], "user");
     assert!(user.to_string().contains("乙轮"));
     assert_eq!(state.model_state.lock().await.applied_model, "opus[1m]");
@@ -185,8 +176,8 @@ async fn set_model_during_active_turn_defers_control_frame_to_next_turn() {
 
 #[tokio::test]
 async fn cancelled_initializer_closes_unactivated_channel() {
-    let (state, _events) = test_state(PermissionMode::Auto, None);
-    let (channel, inbound, _reader, _writer) = duplex_channel(1024);
+    let (state, _events) = ClaudeState::for_test(PermissionMode::Auto, None);
+    let (channel, inbound, _peer) = duplex_ndjson(1024);
     let (activate, ready) = oneshot::channel();
     let pump = tokio::spawn(pump_claude(
         state,
@@ -202,8 +193,8 @@ async fn cancelled_initializer_closes_unactivated_channel() {
 
 #[tokio::test]
 async fn failed_initialize_write_reports_missing_resume_from_stderr() {
-    let (state, _events) = test_state(PermissionMode::Auto, Some("old"));
-    let (channel, _inbound, _reader, _writer) = duplex_channel(1024);
+    let (state, _events) = ClaudeState::for_test(PermissionMode::Auto, Some("old"));
+    let (channel, _inbound, _peer) = duplex_ndjson(1024);
     channel
         .stderr_handle()
         .lock()
@@ -226,9 +217,9 @@ async fn failed_initialize_write_reports_missing_resume_from_stderr() {
 
 #[tokio::test]
 async fn old_channel_exit_keeps_new_turn_and_new_conn_pending_requests() {
-    let (state, mut events) = test_state(PermissionMode::Ask, None);
-    let (old_ch, old_inbound, _old_r, _old_w) = duplex_channel(1024);
-    let (new_ch, _new_inbound, _new_r, _new_w) = duplex_channel(1024);
+    let (state, mut events) = ClaudeState::for_test(PermissionMode::Ask, None);
+    let (old_ch, old_inbound, _old_peer) = duplex_ndjson(1024);
+    let (new_ch, _new_inbound, _new_peer) = duplex_ndjson(1024);
 
     // 安装旧通道后模拟新轮 T2 绑定到新代号 99，且分别在旧/新通道挂起审批与提问。
     state.channel.set(Arc::clone(&old_ch)).await;
@@ -320,9 +311,9 @@ async fn old_channel_exit_keeps_new_turn_and_new_conn_pending_requests() {
 
 #[tokio::test]
 async fn stale_channel_result_cannot_finish_new_turn_on_replaced_channel() {
-    let (state, mut events) = test_state(PermissionMode::Auto, None);
-    let (old_ch, _old_in, _old_r, _old_w) = duplex_channel(1024);
-    let (new_ch, _new_in, _new_r, _new_w) = duplex_channel(1024);
+    let (state, mut events) = ClaudeState::for_test(PermissionMode::Auto, None);
+    let (old_ch, _old_in, _old_peer) = duplex_ndjson(1024);
+    let (new_ch, _new_in, _new_peer) = duplex_ndjson(1024);
 
     // 旧通道在槽位时先读取到代号，随后切换为新通道并开启绑定到新通道的新轮次。
     state.channel.set(Arc::clone(&old_ch)).await;
@@ -355,9 +346,9 @@ async fn stale_channel_result_cannot_finish_new_turn_on_replaced_channel() {
 
 #[tokio::test]
 async fn interrupt_racing_before_user_frame_reissues_interrupt_after_send() {
-    let (state, _events) = test_state(PermissionMode::Auto, None);
+    let (state, _events) = ClaudeState::for_test(PermissionMode::Auto, None);
     // 使用极小双工缓冲让 user 帧写入阶段可与 interrupt 并发交错。
-    let (ch, inbound, server_r, _server_w) = duplex_channel(16);
+    let (ch, inbound, mut peer) = duplex_ndjson(16);
     state.channel.set(Arc::clone(&ch)).await;
     {
         let mut m = state.model_state.lock().await;
@@ -393,10 +384,9 @@ async fn interrupt_racing_before_user_frame_reissues_interrupt_after_send() {
     let sent_gen = *state.sent_turn.lock().await;
     assert_eq!(state.flags.mark_cancelled(), Some(sent_gen));
 
-    let mut lines = BufReader::new(server_r).lines();
-    let first = read_frame(&mut lines).await;
+    let first = peer.recv().await;
     assert_eq!(first["type"], "user");
-    let second = read_frame(&mut lines).await;
+    let second = peer.recv().await;
     assert_eq!(second["type"], "control_request");
     assert_eq!(second["request"]["subtype"], "interrupt");
 
@@ -407,22 +397,25 @@ async fn interrupt_racing_before_user_frame_reissues_interrupt_after_send() {
 #[test]
 fn distinguishes_api_connection_loss_from_other_turn_errors() {
     assert_eq!(
-        result_error("API Error: Stream error: unexpected EOF during chunk size line".into()).code,
+        result_error_with_code(
+            "API Error: Stream error: unexpected EOF during chunk size line",
+            None,
+            &[],
+        )
+        .code,
         ErrorCode::AgentConnection
     );
     assert_eq!(
-        result_error("API Error: authentication failed".into()).code,
+        result_error_with_code("API Error: authentication failed", None, &[]).code,
         ErrorCode::TurnFailed
     );
 }
 
 #[tokio::test]
 async fn control_request_rejects_mismatched_conn_or_sent_turn_and_allows_current() {
-    let (state, mut events) = test_state(PermissionMode::Ask, None);
-    let (old_ch, _old_in, old_sr, _old_sw) = duplex_channel(4096);
-    let (new_ch, _new_in, new_sr, _new_sw) = duplex_channel(4096);
-    let mut old_lines = BufReader::new(old_sr).lines();
-    let mut new_lines = BufReader::new(new_sr).lines();
+    let (state, mut events) = ClaudeState::for_test(PermissionMode::Ask, None);
+    let (old_ch, _old_in, mut old_peer) = duplex_ndjson(4096);
+    let (new_ch, _new_in, mut new_peer) = duplex_ndjson(4096);
     state.channel.set(Arc::clone(&new_ch)).await;
     let t1 = state.flags.try_begin_turn().expect("begin T1");
     assert!(
@@ -443,7 +436,7 @@ async fn control_request_rejects_mismatched_conn_or_sent_turn_and_allows_current
     });
     // 1. sent_turn 尚未对齐当前轮号：必须拒绝且不得弹出审批。
     handle_inbound_message(&state, &new_ch, &approval_req).await;
-    let reply = read_frame(&mut new_lines).await;
+    let reply = new_peer.recv().await;
     assert_eq!(reply["response"]["response"]["behavior"], "deny");
     assert!(state.approvals.is_empty().await);
     assert!(events.try_recv().is_err());
@@ -451,14 +444,14 @@ async fn control_request_rejects_mismatched_conn_or_sent_turn_and_allows_current
     // 2. 非当前槽位连接：必须拒绝且不得弹出审批。
     *state.sent_turn.lock().await = t1;
     handle_inbound_message(&state, &old_ch, &approval_req).await;
-    let old_reply = read_frame(&mut old_lines).await;
+    let old_reply = old_peer.recv().await;
     assert_eq!(old_reply["response"]["response"]["behavior"], "deny");
     assert!(state.approvals.is_empty().await);
 
     // 3. 槽位代号被更新且未重绑（conn_gen != owner_conn_gen）：必须拒绝。
     state.channel.set(Arc::clone(&old_ch)).await;
     handle_inbound_message(&state, &old_ch, &approval_req).await;
-    let mismatch_reply = read_frame(&mut old_lines).await;
+    let mismatch_reply = old_peer.recv().await;
     assert_eq!(mismatch_reply["response"]["response"]["behavior"], "deny");
     assert!(state.approvals.is_empty().await);
 

@@ -1,77 +1,18 @@
-//! Phase 3-B1 Codex 协议盲区补齐与 Fast Mode / 实时输出单元测试。
+//! Codex 协议适配、Fast Mode 与实时命令输出单元测试。
 //! 全部使用内存双向流与纯函数，无外部重进程、无固定 `sleep` 同步。
 
-use std::sync::Arc;
-use std::time::Duration;
-
 use mesh_protocol::{ApprovalDecision, ErrorCode, PermissionMode};
-use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
-use tokio::sync::mpsc;
+use serde_json::json;
 
-use super::conn::{CodexState, LiveCodex, pump_inbound};
+use super::conn::CodexState;
 use super::elicitation::{
     CodexApprovalKind, parse_mcp_elicitation_request, parse_permissions_request, reply_for_cancel,
     reply_for_decision,
 };
 use super::error_map::{classify_codex_error, parse_turn_completed_classified};
 use super::session::CodexSession;
-use crate::stdio::jsonrpc::JsonRpcClient;
-use crate::stdio::ndjson::NdjsonChannel;
+use crate::test_support::recv_event;
 use crate::traits::{DriverEvent, DriverSession};
-
-pub(super) async fn setup_duplex() -> (
-    CodexSession,
-    mpsc::UnboundedReceiver<DriverEvent>,
-    BufReader<DuplexStream>,
-) {
-    let (state, events) = CodexState::for_test();
-    let (io, peer) = tokio::io::duplex(8192);
-    let (r, w) = tokio::io::split(io);
-    let (ch, frames) = NdjsonChannel::from_streams(w, r);
-    let (rpc, inbound) = JsonRpcClient::new(ch, frames);
-    let rpc = Arc::new(rpc);
-    let state = Arc::new(state);
-    tokio::spawn(pump_inbound(Arc::clone(&state), Arc::clone(&rpc), inbound));
-    state
-        .conn
-        .set(Arc::new(LiveCodex {
-            rpc,
-            thread_id: "thr-1".into(),
-        }))
-        .await;
-    (
-        CodexSession::from_state_for_test(state),
-        events,
-        BufReader::new(peer),
-    )
-}
-
-pub(super) async fn send_frame(peer: &mut BufReader<DuplexStream>, value: Value) {
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        peer.get_mut().write_all(format!("{value}\n").as_bytes()),
-    )
-    .await
-    .expect("写入入站帧超时")
-    .expect("写入入站帧失败");
-}
-
-pub(super) async fn recv_frame(peer: &mut BufReader<DuplexStream>) -> Value {
-    let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(2), peer.read_line(&mut line))
-        .await
-        .expect("读取出站帧超时")
-        .expect("读取出站帧失败");
-    serde_json::from_str(&line).expect("解析 JSON-RPC 帧失败")
-}
-
-pub(super) async fn recv_event(events: &mut mpsc::UnboundedReceiver<DriverEvent>) -> DriverEvent {
-    tokio::time::timeout(Duration::from_secs(2), events.recv())
-        .await
-        .expect("等待事件超时")
-        .expect("事件通道已关闭")
-}
 
 #[test]
 fn classifies_codex_error_info_variants_and_corrupted_history() {
@@ -132,38 +73,32 @@ fn classifies_codex_error_info_variants_and_corrupted_history() {
 
 #[tokio::test]
 async fn invalid_encrypted_content_resets_thread_once_and_detaches_conn() {
-    let (session, mut events, mut peer) = setup_duplex().await;
+    let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("thr-1").await;
     *session.state().external_id.lock().await = Some("thr-1".into());
     session.begin_turn_for_test("turn-bad").await;
 
     // 同一轮先后在 error 与 turn/completed 上报坏历史，仅发一次 SessionReset。
-    send_frame(
-        &mut peer,
-        json!({
-            "method": "error",
-            "params": {
-                "threadId": "thr-1",
-                "turnId": "turn-bad",
-                "willRetry": false,
-                "error": { "message": "invalid_encrypted_content" }
-            }
-        }),
-    )
+    peer.send(&json!({
+        "method": "error",
+        "params": {
+            "threadId": "thr-1",
+            "turnId": "turn-bad",
+            "willRetry": false,
+            "error": { "message": "invalid_encrypted_content" }
+        }
+    }))
     .await;
-    send_frame(
-        &mut peer,
-        json!({
-            "method": "turn/completed",
-            "params": {
-                "threadId": "thr-1",
-                "turn": {
-                    "id": "turn-bad",
-                    "status": "failed",
-                    "error": { "codexErrorInfo": "invalid_encrypted_content", "message": "decrypt fail" }
-                }
+    peer.send(&json!({
+        "method": "turn/completed",
+        "params": {
+            "threadId": "thr-1",
+            "turn": {
+                "id": "turn-bad",
+                "status": "failed",
+                "error": { "codexErrorInfo": "invalid_encrypted_content", "message": "decrypt fail" }
             }
-        }),
-    )
+        }
+    }))
     .await;
 
     assert!(matches!(
@@ -190,65 +125,41 @@ async fn invalid_encrypted_content_resets_thread_once_and_detaches_conn() {
 
 #[tokio::test]
 async fn error_reset_flag_persists_into_generic_turn_completed_and_redacts_secrets() {
-    let (mut state, mut events) = CodexState::for_test();
+    let (mut state, events) = CodexState::for_test();
     state.mcp_servers.push(mesh_protocol::ExternalMcpServer {
         name: "secret-mcp".into(),
         command: "npx".into(),
         args: Vec::new(),
         env: vec![("API_TOKEN".into(), "super-secret-xyz".into())],
     });
-    let state = Arc::new(state);
-    let (client_io, server_io) = tokio::io::duplex(8192);
-    let (cr, cw) = tokio::io::split(client_io);
-    let (ch, raw_rx) = NdjsonChannel::from_streams(cw, cr);
-    let (rpc, inbound_rx) = JsonRpcClient::new(ch, raw_rx);
-    let rpc = Arc::new(rpc);
-    state
-        .conn
-        .set(Arc::new(LiveCodex {
-            rpc: Arc::clone(&rpc),
-            thread_id: "thr-1".into(),
-        }))
-        .await;
-    *state.external_id.lock().await = Some("thr-1".into());
-    tokio::spawn(pump_inbound(
-        Arc::clone(&state),
-        Arc::clone(&rpc),
-        inbound_rx,
-    ));
-    let session = CodexSession::from_state_for_test(state);
-    let mut peer = BufReader::new(server_io);
+    let (session, mut events, mut peer) =
+        CodexSession::attach_duplex_for_test(state, events, "thr-1").await;
+    *session.state().external_id.lock().await = Some("thr-1".into());
     session.begin_turn_for_test("turn-bad2").await;
 
     // 1. 先收到带坏历史标记与密钥回显的 error 通知。
-    send_frame(
-        &mut peer,
-        json!({
-            "method": "error",
-            "params": {
-                "threadId": "thr-1",
-                "turnId": "turn-bad2",
-                "willRetry": false,
-                "error": { "message": "invalid_encrypted_content token=super-secret-xyz" }
-            }
-        }),
-    )
+    peer.send(&json!({
+        "method": "error",
+        "params": {
+            "threadId": "thr-1",
+            "turnId": "turn-bad2",
+            "willRetry": false,
+            "error": { "message": "invalid_encrypted_content token=super-secret-xyz" }
+        }
+    }))
     .await;
     // 2. 随后 turn/completed 仅返回泛化错误，仍须沿用 reset_thread 拆链并脱敏。
-    send_frame(
-        &mut peer,
-        json!({
-            "method": "turn/completed",
-            "params": {
-                "threadId": "thr-1",
-                "turn": {
-                    "id": "turn-bad2",
-                    "status": "failed",
-                    "error": { "message": "generic failed super-secret-xyz" }
-                }
+    peer.send(&json!({
+        "method": "turn/completed",
+        "params": {
+            "threadId": "thr-1",
+            "turn": {
+                "id": "turn-bad2",
+                "status": "failed",
+                "error": { "message": "generic failed super-secret-xyz" }
             }
-        }),
-    )
+        }
+    }))
     .await;
 
     match recv_event(&mut events).await {
@@ -355,33 +266,27 @@ fn elicitation_never_returns_decline_and_permissions_maps_correctly() {
 
 #[tokio::test]
 async fn reverse_requests_elicitation_and_permissions_roundtrip_cleanly() {
-    let (session, mut events, mut peer) = setup_duplex().await;
+    let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("thr-1").await;
     *session.state().permission.lock().await = PermissionMode::Ask;
     session.begin_turn_for_test("turn-1").await;
 
     // URL 模式 elicitation 即使缺 turnId 也直接回 cancel（绝不 decline）。
-    send_frame(
-        &mut peer,
-        json!({
-            "id": 10,
-            "method": "mcpServer/elicitation/request",
-            "params": { "threadId": "thr-1", "mode": "url", "serverName": "web", "url": "https://a.test" }
-        }),
-    )
+    peer.send(&json!({
+        "id": 10,
+        "method": "mcpServer/elicitation/request",
+        "params": { "threadId": "thr-1", "mode": "url", "serverName": "web", "url": "https://a.test" }
+    }))
     .await;
-    let resp = recv_frame(&mut peer).await;
+    let resp = peer.recv().await;
     assert_eq!(resp["id"], 10);
     assert_eq!(resp["result"], json!({ "action": "cancel" }));
 
     // 省略 turnId 的确认型 elicitation：路由到活跃轮次，用户拒绝后仍回 cancel。
-    send_frame(
-        &mut peer,
-        json!({
-            "id": 11,
-            "method": "mcpServer/elicitation/request",
-            "params": { "threadId": "thr-1", "mode": "form", "serverName": "linear", "message": "继续？" }
-        }),
-    )
+    peer.send(&json!({
+        "id": 11,
+        "method": "mcpServer/elicitation/request",
+        "params": { "threadId": "thr-1", "mode": "form", "serverName": "linear", "message": "继续？" }
+    }))
     .await;
     let DriverEvent::ApprovalRequested {
         approval_id,
@@ -396,20 +301,17 @@ async fn reverse_requests_elicitation_and_permissions_roundtrip_cleanly() {
         .respond_approval(&approval_id, ApprovalDecision::Deny)
         .await
         .expect("响应拒绝");
-    let resp = recv_frame(&mut peer).await;
+    let resp = peer.recv().await;
     assert_eq!(resp["id"], 11);
     assert_eq!(resp["result"], json!({ "action": "cancel" }));
 
     // item/permissions/requestApproval 走现有审批闭环。
     let perms = json!({ "fileSystem": { "write": ["/tmp/out"] } });
-    send_frame(
-        &mut peer,
-        json!({
-            "id": 12,
-            "method": "item/permissions/requestApproval",
-            "params": { "threadId": "thr-1", "turnId": "turn-1", "permissions": perms, "reason": "写产物" }
-        }),
-    )
+    peer.send(&json!({
+        "id": 12,
+        "method": "item/permissions/requestApproval",
+        "params": { "threadId": "thr-1", "turnId": "turn-1", "permissions": perms, "reason": "写产物" }
+    }))
     .await;
     let DriverEvent::ApprovalRequested {
         approval_id,
@@ -424,7 +326,7 @@ async fn reverse_requests_elicitation_and_permissions_roundtrip_cleanly() {
         .respond_approval(&approval_id, ApprovalDecision::Allow)
         .await
         .expect("响应允许");
-    let resp = recv_frame(&mut peer).await;
+    let resp = peer.recv().await;
     assert_eq!(resp["id"], 12);
     assert_eq!(
         resp["result"],

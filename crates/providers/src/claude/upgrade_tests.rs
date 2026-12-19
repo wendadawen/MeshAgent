@@ -1,95 +1,38 @@
-//! Phase 3-B2 升级专项单元测试（零外部重进程、零固定 `sleep`）。
+//! Claude Code 动态初始化、参数配置与升级能力单元测试（零外部重进程、零固定 `sleep`）。
 
-use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{ErrorCode, PermissionMode};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
-use crate::claude::conn::{ClaudeModelState, ClaudeState};
+use crate::claude::conn::ClaudeState;
 use crate::claude::control::{EXIT_REASON_PREFIX, RESULT_ERROR_PREFIX, resume_session_missing};
 use crate::claude::dynamic::{
     apply_resume_mcp_env, build_flag_settings_request, build_launch_settings_json,
     can_apply_flag_settings_live, extract_init_account, extract_init_version,
-    has_managed_mcp_config_at, is_flag_settings_unsupported, parse_initialize_models,
-    should_use_strict_mcp_config,
+    is_flag_settings_unsupported, parse_initialize_models,
 };
 use crate::claude::map::ClaudeTurnParser;
 use crate::claude::probe::{ClaudeInitCache, build_probe_args, build_probe_env};
 use crate::claude::pump::pump_claude;
-use crate::claude::quota::{ClaudeQuotaCache, parse_claude_rate_limits_with_overage};
+use crate::claude::quota::parse_claude_rate_limits_with_overage;
 use crate::claude::result_class::{classify_result, extract_user_facing_errors};
 use crate::claude::session::ClaudeSession;
 use crate::claude::usage::parse_get_usage_response;
-use crate::session_kit::{ConnSlot, PendingMap, TurnFlags};
-use crate::stdio::ndjson::NdjsonChannel;
+use crate::test_support::duplex_ndjson;
 use crate::traits::{DriverEvent, DriverSession, ProviderError};
 
-fn make_session_state() -> (Arc<ClaudeState>, mpsc::UnboundedReceiver<DriverEvent>) {
-    let (events, rx) = mpsc::unbounded_channel();
-    let state = Arc::new(ClaudeState {
-        bin: PathBuf::from("claude"),
-        cwd: std::env::temp_dir(),
-        env: Vec::new(),
-        mcp_servers: Vec::new(),
-        auto_compact_tokens: None,
-        system_prompt: None,
-        events,
-        external_id: Mutex::new(None),
-        model_state: Mutex::new(ClaudeModelState {
-            model: "sonnet".into(),
-            effort: Some("high".into()),
-            applied_effort: Some("high".into()),
-            applied_fast: Some(false),
-            applied_thinking: Some(false),
-            applied_model: "sonnet".into(),
-            ..Default::default()
-        }),
-        permission: Mutex::new(PermissionMode::Auto),
-        channel: ConnSlot::default(),
-        ready_gate: Mutex::new(()),
-        approvals: PendingMap::default(),
-        questions: PendingMap::default(),
-        control_waiters: std::sync::Mutex::new(HashMap::new()),
-        parser: Mutex::new(ClaudeTurnParser::new(None)),
-        quota_cache: Arc::new(ClaudeQuotaCache::default()),
-        init_cache: Arc::new(ClaudeInitCache::default()),
-        flags: TurnFlags::default(),
-        sent_turn: Mutex::new(0),
-    });
+async fn make_session_state() -> (Arc<ClaudeState>, mpsc::UnboundedReceiver<DriverEvent>) {
+    let (state, rx) = ClaudeState::for_test(PermissionMode::Auto, None);
+    {
+        let mut m = state.model_state.lock().await;
+        m.effort = Some("high".into());
+        m.applied_effort = Some("high".into());
+        m.applied_thinking = Some(false);
+    }
     (state, rx)
-}
-
-fn duplex_pair() -> (
-    Arc<NdjsonChannel>,
-    mpsc::Receiver<Value>,
-    tokio::io::DuplexStream,
-    tokio::io::DuplexStream,
-) {
-    let (client_in, server_out) = tokio::io::duplex(8192);
-    let (server_in, client_out) = tokio::io::duplex(8192);
-    let (ch, rx) = NdjsonChannel::from_streams(client_in, client_out);
-    (Arc::new(ch), rx, server_out, server_in)
-}
-
-async fn write_json_line(w: &mut tokio::io::DuplexStream, frame: &Value) {
-    let line = format!("{}\n", serde_json::to_string(frame).expect("序列化"));
-    w.write_all(line.as_bytes()).await.expect("写入");
-    w.flush().await.expect("刷新");
-}
-
-async fn read_json_line(r: &mut BufReader<tokio::io::DuplexStream>) -> Value {
-    let mut line = String::new();
-    let n = tokio::time::timeout(Duration::from_secs(2), r.read_line(&mut line))
-        .await
-        .expect("读取超时")
-        .expect("读取失败");
-    assert!(n > 0, "预期读取到控制帧");
-    serde_json::from_str(&line).expect("解析 JSON")
 }
 
 #[test]
@@ -131,8 +74,8 @@ fn parses_initialize_models_capabilities_and_gateway_entries() {
                         "supportsThinkingOff": true
                     },
                     {
-                        "value": "gateway/deepseek-v4.1-flash",
-                        "displayName": "内网 DeepSeek 1M",
+                        "value": "gateway/custom-model-1m",
+                        "displayName": "Custom Gateway 1M",
                         "contextWindow": 1_000_000,
                         "supportsEffort": false
                     },
@@ -165,8 +108,8 @@ fn parses_initialize_models_capabilities_and_gateway_entries() {
     assert!(models[1].supports_thinking);
     assert_eq!(models[1].efforts.len(), 5);
 
-    assert_eq!(models[2].id, "gateway/deepseek-v4.1-flash");
-    assert_eq!(models[2].label, "内网 DeepSeek 1M");
+    assert_eq!(models[2].id, "gateway/custom-model-1m");
+    assert_eq!(models[2].label, "Custom Gateway 1M");
     assert_eq!(models[2].context_tiers, vec!["200k", "1m"]);
     assert_eq!(models[2].default_context_tier.as_deref(), Some("1m"));
 
@@ -260,8 +203,8 @@ fn live_flag_settings_helpers_cover_restart_boundaries() {
 
 #[tokio::test]
 async fn set_model_hot_applies_effort_and_fast_without_restarting_process() {
-    let (state, mut events) = make_session_state();
-    let (ch, inbound, server_in, mut server_out) = duplex_pair();
+    let (state, mut events) = make_session_state().await;
+    let (ch, inbound, mut peer) = duplex_ndjson(8192);
     state.channel.set(Arc::clone(&ch)).await;
     let (activate, activated) = oneshot::channel();
     activate.send(()).expect("激活");
@@ -274,21 +217,17 @@ async fn set_model_hot_applies_effort_and_fast_without_restarting_process() {
     ));
 
     let responder = tokio::spawn(async move {
-        let mut reader = BufReader::new(server_in);
-        let req = read_json_line(&mut reader).await;
+        let req = peer.recv().await;
         assert_eq!(req["request"]["subtype"], "apply_flag_settings");
         assert_eq!(req["request"]["settings"]["effortLevel"], "medium");
         assert_eq!(req["request"]["settings"]["fastMode"], true);
         let rid = req["request_id"].as_str().expect("request_id");
-        write_json_line(
-            &mut server_out,
-            &json!({
-                "type": "control_response",
-                "response": { "subtype": "success", "request_id": rid, "response": {} }
-            }),
-        )
+        peer.send(&json!({
+            "type": "control_response",
+            "response": { "subtype": "success", "request_id": rid, "response": {} }
+        }))
         .await;
-        (reader, server_out)
+        peer
     });
 
     let session = ClaudeSession::from_state(Arc::clone(&state));
@@ -324,8 +263,8 @@ async fn set_model_hot_applies_effort_and_fast_without_restarting_process() {
 
 #[tokio::test]
 async fn set_model_falls_back_to_restart_when_apply_flag_settings_unsupported() {
-    let (state, _events) = make_session_state();
-    let (ch, inbound, server_in, mut server_out) = duplex_pair();
+    let (state, _events) = make_session_state().await;
+    let (ch, inbound, mut peer) = duplex_ndjson(8192);
     state.channel.set(Arc::clone(&ch)).await;
     let (activate, activated) = oneshot::channel();
     activate.send(()).expect("激活");
@@ -338,20 +277,16 @@ async fn set_model_falls_back_to_restart_when_apply_flag_settings_unsupported() 
     ));
 
     let responder = tokio::spawn(async move {
-        let mut reader = BufReader::new(server_in);
-        let req = read_json_line(&mut reader).await;
+        let req = peer.recv().await;
         let rid = req["request_id"].as_str().expect("request_id");
-        write_json_line(
-            &mut server_out,
-            &json!({
-                "type": "control_response",
-                "response": {
-                    "subtype": "error",
-                    "request_id": rid,
-                    "error": "unknown subtype: apply_flag_settings"
-                }
-            }),
-        )
+        peer.send(&json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "error",
+                "request_id": rid,
+                "error": "unknown subtype: apply_flag_settings"
+            }
+        }))
         .await;
     });
 
@@ -498,21 +433,11 @@ fn resume_mcp_nonblocking_and_managed_mcp_detection() {
     apply_resume_mcp_env(&mut custom, true, true);
     assert_eq!(custom[0].1, "1");
 
-    assert!(should_use_strict_mcp_config(false));
-    assert!(!should_use_strict_mcp_config(true));
     assert!(build_probe_args(false).contains(&"--strict-mcp-config".to_string()));
     assert!(!build_probe_args(true).contains(&"--strict-mcp-config".to_string()));
 
     let probe_env = build_probe_env();
     assert!(probe_env.contains(&("ENABLE_CLAUDEAI_MCP_SERVERS".into(), "false".into())));
-
-    let dir = std::env::temp_dir().join(format!("mesh-managed-mcp-{}", uuid::Uuid::new_v4()));
-    let file = dir.join("managed-mcp.json");
-    assert!(!has_managed_mcp_config_at(&file));
-    std::fs::create_dir_all(&dir).expect("创建临时目录");
-    std::fs::write(&file, "{}").expect("写入临时文件");
-    assert!(has_managed_mcp_config_at(&file));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

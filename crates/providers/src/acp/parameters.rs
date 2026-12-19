@@ -130,7 +130,7 @@ mod tests {
     #[test]
     fn validates_config_options_and_thought_level() {
         assert!(!available(&json!({})));
-        let reply = response("gemini-4-neon");
+        let reply = response("model-alpha");
         assert!(available(&reply));
         assert_eq!(
             selection_by(

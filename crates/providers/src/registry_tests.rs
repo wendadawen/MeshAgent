@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mesh_protocol::{ModelInfo, QuotaBucket};
+use mesh_protocol::QuotaBucket;
 use tokio::sync::{Notify, mpsc};
 
 use super::*;
@@ -60,18 +60,10 @@ impl SessionDriver for CountingDriver {
         }
         let available = self.available.load(Ordering::SeqCst);
         let models = if available && self.include_models.load(Ordering::SeqCst) {
-            vec![ModelInfo {
-                id: format!("m-{n}"),
-                label: format!("Model {n}"),
-                efforts: Vec::new(),
-                default_effort: None,
-                supports_fast: false,
-                supports_thinking: false,
-                default_thinking: false,
-                supports_image: true,
-                context_tiers: Vec::new(),
-                default_context_tier: None,
-            }]
+            let mut m =
+                crate::test_support::test_model_info(&format!("m-{n}"), &format!("Model {n}"));
+            m.supports_image = true;
+            vec![m]
         } else {
             Vec::new()
         };
@@ -284,7 +276,7 @@ async fn disk_cache_warms_cold_start_and_refreshes_in_background() -> Result<(),
     assert_eq!(first[0].version.as_deref(), Some("v1"));
     let q1 = reg1.probe_quotas(Some(ProviderKind::Agy)).await;
     assert!(q1[0].1.logged_in);
-    reg1.flush_persist_for_test().await;
+    reg1.flush_persist().await;
 
     // 第二实例（模拟 Hub 重启）：驱动挂起时首次读取仍秒出旧快照并标 stale，后台静默刷新完成。
     let m_entered = Arc::new(Notify::new());
@@ -381,18 +373,7 @@ impl SessionDriver for PanickingDriver {
             available: true,
             version: Some("v-recovered".into()),
             default_model: Some("m1".into()),
-            models: vec![ModelInfo {
-                id: "m1".into(),
-                label: "M1".into(),
-                efforts: Vec::new(),
-                default_effort: None,
-                supports_fast: false,
-                supports_thinking: false,
-                default_thinking: false,
-                supports_image: false,
-                context_tiers: Vec::new(),
-                default_context_tier: None,
-            }],
+            models: vec![crate::test_support::test_model_info("m1", "M1")],
             native_steer: false,
             native_compact: false,
             auto_compact: crate::auto_compact::auto_compact_spec(self.kind),
@@ -462,7 +443,7 @@ async fn disk_cache_file_uses_0600_permissions_on_unix() -> Result<(), String> {
     let mut reg = ProviderRegistry::with_cache_dir(dir.clone());
     reg.register(driver as Arc<dyn SessionDriver>);
     let _ = reg.probe_all().await;
-    reg.flush_persist_for_test().await;
+    reg.flush_persist().await;
 
     let path = crate::registry_cache::cache_file_path(&dir);
     let mode = std::fs::metadata(&path)

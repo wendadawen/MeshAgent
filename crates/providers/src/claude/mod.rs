@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 use crate::claude::probe::{ClaudeInitCache, run_lightweight_probe};
 use crate::claude::quota::ClaudeQuotaCache;
 use crate::process::{find_binary, probe_cli_version};
-use crate::session_kit::unavailable_provider_info;
+use crate::session_kit::{available_provider_info, unavailable_provider_info};
 use crate::traits::{
     DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionDriver,
     SessionLaunchSpec,
@@ -99,20 +99,15 @@ impl SessionDriver for ClaudeDriver {
             .find(|m| m.id.eq_ignore_ascii_case("sonnet"))
             .or_else(|| models.first())
             .map(|m| m.id.clone());
-        ProviderInfo {
-            kind: ProviderKind::Claude,
-            label: CLAUDE_LABEL.into(),
-            protocol: CLAUDE_PROTOCOL.into(),
-            available: true,
+        available_provider_info(
+            ProviderKind::Claude,
+            (CLAUDE_LABEL, CLAUDE_PROTOCOL),
             version,
             default_model,
             models,
-            native_steer: false,
-            native_compact: true,
-            auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Claude),
-            stale: None,
-            checked_at: None,
-        }
+            false,
+            true,
+        )
     }
 
     async fn probe_quota(&self) -> ProviderQuotaSnapshot {

@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::claude::control::build_control_request;
 use crate::claude::dynamic::{
     InitAccount, extract_init_account, extract_init_version, has_managed_mcp_config,
-    parse_initialize_models, should_use_strict_mcp_config,
+    parse_initialize_models,
 };
 use crate::claude::usage::parse_get_usage_response;
 use crate::json_util::str_field;
@@ -83,7 +83,8 @@ pub(super) fn build_probe_args(managed_mcp_exists: bool) -> Vec<String> {
         "--mcp-config".to_string(),
         "{}".to_string(),
     ];
-    if should_use_strict_mcp_config(managed_mcp_exists) {
+    // 存在企业受管 `managed-mcp.json` 时，Claude Code 会拒绝 `--strict-mcp-config` 并在 init 前退出。
+    if !managed_mcp_exists {
         args.push("--strict-mcp-config".to_string());
     }
     args

@@ -5,59 +5,68 @@ use crate::acp::models::{AcpModel, default_resolve_model};
 fn resolves_family_plus_effort_to_acp_model_id() {
     let models = vec![
         AcpModel {
-            id: "gemini-4-neon-high".into(),
-            name: "Gemini 4 Neon (High)".into(),
+            id: "model-alpha-high".into(),
+            name: "Model Alpha (High)".into(),
         },
         AcpModel {
-            id: "gemini-4-neon-medium".into(),
-            name: "Gemini 4 Neon (Medium)".into(),
+            id: "model-alpha-medium".into(),
+            name: "Model Alpha (Medium)".into(),
         },
         AcpModel {
-            id: "claude-opus-5-high".into(),
-            name: "Claude Opus 5 (High)".into(),
+            id: "claude-sonnet-4-high".into(),
+            name: "Claude Sonnet 4 (High)".into(),
         },
     ];
     assert_eq!(
-        default_resolve_model("gemini-4-neon", Some("high"), &models).as_deref(),
-        Some("gemini-4-neon-high")
+        default_resolve_model("model-alpha", Some("high"), &models).as_deref(),
+        Some("model-alpha-high")
     );
     assert_eq!(
-        default_resolve_model("gemini-4-neon", Some("low"), &models).as_deref(),
-        Some("gemini-4-neon-high")
+        default_resolve_model("model-alpha", Some("low"), &models).as_deref(),
+        Some("model-alpha-high")
     );
     assert_eq!(
-        default_resolve_model("claude-opus-5", Some("high"), &models).as_deref(),
-        Some("claude-opus-5-high")
+        default_resolve_model("claude-sonnet-4", Some("high"), &models).as_deref(),
+        Some("claude-sonnet-4-high")
     );
-    // 禁止反向包含跨型号错路由：缺失 neon 变体不得静默落到不含 neon 的模型
-    let carbon = vec![AcpModel {
-        id: "gemini-pro-orchestrator".into(),
-        name: "Gemini Pro Orchestrator".into(),
+    // 禁止反向包含跨型号错路由：缺失 v2 变体不得静默落到不含 v2 的模型
+    let fallback_models = vec![AcpModel {
+        id: "model-orchestrator".into(),
+        name: "Model Orchestrator".into(),
     }];
     assert_eq!(
-        default_resolve_model("gemini-pro-orchestrator-neon", None, &carbon),
+        default_resolve_model("model-orchestrator-v2", None, &fallback_models),
         None
     );
 }
 
 #[test]
 fn maps_acp_session_updates_and_permission_requests() {
-    let thought = map_session_update(&json!({
-        "update": { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "思路" } }
-    }));
+    let thought = map_session_update_with_state(
+        &json!({
+            "update": { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "思路" } }
+        }),
+        true,
+    );
     assert!(matches!(thought.as_slice(), [DriverEvent::ThinkingDelta { text }] if text == "思路"));
 
-    let done = map_session_update(&json!({
-        "update": { "sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed", "rawOutput": { "stdout": "Cargo.toml\n" } }
-    }));
+    let done = map_session_update_with_state(
+        &json!({
+            "update": { "sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed", "rawOutput": { "stdout": "Cargo.toml\n" } }
+        }),
+        true,
+    );
     assert!(matches!(
         done.as_slice(),
         [DriverEvent::ToolFinished { call_id, ok: true, output_summary, .. }] if call_id == "c1" && output_summary == "Cargo.toml"
     ));
 
-    let ctx = map_session_update(&json!({
-        "update": { "sessionUpdate": "usage_update", "used": 15887, "size": 1048576 }
-    }));
+    let ctx = map_session_update_with_state(
+        &json!({
+            "update": { "sessionUpdate": "usage_update", "used": 15887, "size": 1048576 }
+        }),
+        true,
+    );
     assert!(matches!(
         ctx.as_slice(),
         [DriverEvent::ContextUpdated {

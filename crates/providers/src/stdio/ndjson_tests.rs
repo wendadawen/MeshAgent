@@ -269,26 +269,14 @@ fn tool_samples_bound_bursts_and_total_per_turn() {
 
 #[tokio::test]
 async fn roundtrips_ndjson_and_ignores_non_json_lines() {
-    let (client_io, server_io) = tokio::io::duplex(4096);
-    let (client_r, client_w) = tokio::io::split(client_io);
-    let (server_r, mut server_w) = tokio::io::split(server_io);
-
-    let (channel, mut rx) = NdjsonChannel::from_streams(client_w, client_r);
+    let (channel, mut rx, mut peer) = crate::test_support::duplex_ndjson_raw(4096);
     channel
         .send(&json!({"hello": "world"}))
         .await
         .expect("send should succeed");
-    let mut server_lines = BufReader::new(server_r).lines();
-    assert_eq!(
-        next_json(&mut server_lines).await,
-        json!({"hello": "world"})
-    );
+    assert_eq!(peer.recv().await, json!({"hello": "world"}));
 
-    server_w
-        .write_all(b"plain noise\n{\"ok\":true}\n")
-        .await
-        .expect("write back");
-    server_w.flush().await.expect("flush");
+    peer.send_raw("plain noise\n{\"ok\":true}\n").await;
     assert_eq!(rx.recv().await, Some(json!({"ok": true})));
 
     channel.shutdown().await;

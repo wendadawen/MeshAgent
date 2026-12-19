@@ -24,28 +24,15 @@ pub(super) fn apply_model_probe(
         let info = match probed {
             Ok(mut info) => {
                 if !info.available || info.models.is_empty() {
-                    if let Some(prev) = cache.get(&kind) {
-                        let mut out = prev.info.clone();
-                        out.stale = Some(true);
-                        out.checked_at = Some(prev.checked_at);
-                        return (out, false);
+                    if let Some(prev) = stale_model_from_cache(cache, kind) {
+                        return (prev, false);
                     }
                     info.stale = Some(true);
                 }
                 info
             }
-            Err(_) => {
-                if let Some(prev) = cache.get(&kind) {
-                    let mut out = prev.info.clone();
-                    out.stale = Some(true);
-                    out.checked_at = Some(prev.checked_at);
-                    return (out, false);
-                }
-                let (label, protocol) = driver.display_meta();
-                let mut info = crate::session_kit::unavailable_provider_info(kind, label, protocol);
-                info.stale = Some(true);
-                info
-            }
+            Err(_) => stale_model_from_cache(cache, kind)
+                .unwrap_or_else(|| timeout_unavailable_info(kind, driver)),
         };
         return (info, false);
     }
@@ -85,13 +72,7 @@ pub(super) fn apply_model_probe(
                     info.checked_at = Some(now_ms);
                     info
                 }
-                Err(_) => {
-                    let (label, protocol) = driver.display_meta();
-                    let mut info =
-                        crate::session_kit::unavailable_provider_info(kind, label, protocol);
-                    info.stale = Some(true);
-                    info
-                }
+                Err(_) => timeout_unavailable_info(kind, driver),
             };
             (info, false)
         }
@@ -142,15 +123,12 @@ pub(super) fn apply_quota_probe(
         Ok(mut snap) if snap.logged_in => {
             if snap.stale == Some(true) {
                 // 流式回退已超新鲜窗：不覆盖更新的磁盘/内存快照，也不触发落盘。
-                if let Some(prev) = cache.get(&kind)
-                    && snap.checked_at.is_none_or(|ts| prev.checked_at >= ts)
+                if cache
+                    .get(&kind)
+                    .is_some_and(|prev| snap.checked_at.is_none_or(|ts| prev.checked_at >= ts))
+                    && let Some(prev) = stale_quota_from_cache(cache, kind)
                 {
-                    let mut out = prev.snapshot.clone();
-                    out.stale = Some(true);
-                    out.checked_at = Some(prev.checked_at);
-                    out.transient_failure = false;
-                    out.confirmed_logged_out = false;
-                    return (out, false);
+                    return (prev, false);
                 }
                 snap.transient_failure = false;
                 snap.confirmed_logged_out = false;
@@ -180,6 +158,24 @@ pub(super) fn apply_quota_probe(
             (snap, had_cache)
         }
     }
+}
+
+fn stale_model_from_cache(
+    cache: &HashMap<ProviderKind, CachedProbe>,
+    kind: ProviderKind,
+) -> Option<ProviderInfo> {
+    let prev = cache.get(&kind)?;
+    let mut out = prev.info.clone();
+    out.stale = Some(true);
+    out.checked_at = Some(prev.checked_at);
+    Some(out)
+}
+
+fn timeout_unavailable_info(kind: ProviderKind, driver: &dyn SessionDriver) -> ProviderInfo {
+    let (label, protocol) = driver.display_meta();
+    let mut info = crate::session_kit::unavailable_provider_info(kind, label, protocol);
+    info.stale = Some(true);
+    info
 }
 
 fn stale_quota_from_cache(
@@ -222,9 +218,9 @@ fn preserve_quota_on_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::test_model_info;
     use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionLaunchSpec};
     use async_trait::async_trait;
-    use mesh_protocol::ModelInfo;
     use tokio::sync::mpsc;
 
     struct StubDriver;
@@ -242,18 +238,7 @@ mod tests {
                 crate::session_kit::unavailable_provider_info(ProviderKind::Codex, "Codex", "rpc");
             info.available = true;
             info.version = Some("v-fresh".into());
-            info.models = vec![ModelInfo {
-                id: "m".into(),
-                label: "M".into(),
-                efforts: Vec::new(),
-                default_effort: None,
-                supports_fast: false,
-                supports_thinking: false,
-                default_thinking: false,
-                supports_image: false,
-                context_tiers: Vec::new(),
-                default_context_tier: None,
-            }];
+            info.models = vec![test_model_info("m", "M")];
             info
         }
         async fn open(

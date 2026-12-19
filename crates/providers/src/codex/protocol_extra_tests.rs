@@ -1,20 +1,18 @@
-//! Phase 3-B1 Codex 协议补充测试：额度修复与实时推送、模型分页、`thread/closed`、Fast Mode 与实时命令输出。
+//! Codex 协议补充测试：额度与实时推送、模型分页、`thread/closed`、Fast Mode 与实时命令输出。
 
 use std::time::Duration;
 
 use serde_json::json;
-use tokio::io::BufReader;
 
 use super::fetch_all_codex_models;
 use super::map::{build_thread_params, parse_model_list};
 use super::output_buf::{CommandOutputBuffer, MAX_COMMAND_OUTPUT_BYTES};
-use super::protocol_tests::{recv_event, recv_frame, send_frame, setup_duplex};
 use super::quota::{
     CodexQuotaCache, is_api_key_login_status, parse_codex_rate_limits, pick_preferred_plan_label,
     should_skip_quota_probe,
 };
-use crate::stdio::jsonrpc::JsonRpcClient;
-use crate::stdio::ndjson::NdjsonChannel;
+use super::session::CodexSession;
+use crate::test_support::{duplex_rpc, recv_event};
 use crate::traits::{DriverEvent, DriverSession, TurnInput};
 
 #[test]
@@ -119,28 +117,22 @@ async fn rate_limits_updated_merges_partials_and_refreshes_cache_without_thread_
     assert!(cache.cached_snapshot(Duration::from_secs(60)).is_none());
 
     // 通过双向流验证不带 threadId 的 account/rateLimits/updated 通知可实时覆盖所属会话驱动的缓存。
-    let (session, _events, mut peer) = setup_duplex().await;
-    send_frame(
-        &mut peer,
-        json!({
-            "method": "account/rateLimits/updated",
-            "params": {
-                "rateLimits": {
-                    "limitId": "codex",
-                    "planType": "pro",
-                    "primary": { "usedPercent": 15.0, "windowDurationMins": 300 }
-                }
+    let (session, _events, mut peer) = CodexSession::setup_duplex_for_test("thr-1").await;
+    peer.send(&json!({
+        "method": "account/rateLimits/updated",
+        "params": {
+            "rateLimits": {
+                "limitId": "codex",
+                "planType": "pro",
+                "primary": { "usedPercent": 15.0, "windowDurationMins": 300 }
             }
-        }),
-    )
+        }
+    }))
     .await;
     // 以同连接后续请求的回包作为屏障，确保通知已被泵线程消费完毕。
-    send_frame(
-        &mut peer,
-        json!({ "id": 999, "method": "unknown/barrier", "params": {} }),
-    )
-    .await;
-    assert_eq!(recv_frame(&mut peer).await["id"], 999);
+    peer.send(&json!({ "id": 999, "method": "unknown/barrier", "params": {} }))
+        .await;
+    assert_eq!(peer.recv().await["id"], 999);
 
     let snap = session
         .state()
@@ -153,44 +145,34 @@ async fn rate_limits_updated_merges_partials_and_refreshes_cache_without_thread_
 
 #[tokio::test]
 async fn model_list_paginates_deduplicates_and_guards_cycles() {
-    let (io, peer) = tokio::io::duplex(8192);
-    let (r, w) = tokio::io::split(io);
-    let (ch, frames) = NdjsonChannel::from_streams(w, r);
-    let (rpc, _inbound) = JsonRpcClient::new(ch, frames);
-    let mut peer = BufReader::new(peer);
+    let (rpc, _inbound, mut peer) = duplex_rpc(8192);
 
     let server = tokio::spawn(async move {
-        let req1 = recv_frame(&mut peer).await;
+        let req1 = peer.recv().await;
         assert_eq!(req1["method"], "model/list");
         assert!(req1["params"].get("cursor").is_none());
-        send_frame(
-            &mut peer,
-            json!({
-                "id": req1["id"],
-                "result": {
-                    "data": [{ "id": "gpt-5", "serviceTiers": [{ "id": "fast" }] }],
-                    "nextCursor": "c1"
-                }
-            }),
-        )
+        peer.send(&json!({
+            "id": req1["id"],
+            "result": {
+                "data": [{ "id": "gpt-5", "serviceTiers": [{ "id": "fast" }] }],
+                "nextCursor": "c1"
+            }
+        }))
         .await;
 
-        let req2 = recv_frame(&mut peer).await;
+        let req2 = peer.recv().await;
         assert_eq!(req2["params"]["cursor"], "c1");
-        send_frame(
-            &mut peer,
-            json!({
-                "id": req2["id"],
-                "result": {
-                    "data": [
-                        { "id": "gpt-5" },
-                        { "id": "gpt-5-mini", "additionalSpeedTiers": ["priority"] }
-                    ],
-                    // 重复游标必须触发防死循环终止。
-                    "nextCursor": "c1"
-                }
-            }),
-        )
+        peer.send(&json!({
+            "id": req2["id"],
+            "result": {
+                "data": [
+                    { "id": "gpt-5" },
+                    { "id": "gpt-5-mini", "additionalSpeedTiers": ["priority"] }
+                ],
+                // 重复游标必须触发防死循环终止。
+                "nextCursor": "c1"
+            }
+        }))
         .await;
     });
 
@@ -205,15 +187,12 @@ async fn model_list_paginates_deduplicates_and_guards_cycles() {
 
 #[tokio::test]
 async fn thread_closed_resets_session_and_finishes_inflight_turn() {
-    let (session, mut events, mut peer) = setup_duplex().await;
+    let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("thr-1").await;
     *session.state().external_id.lock().await = Some("thr-1".into());
     session.begin_turn_for_test("turn-live").await;
 
-    send_frame(
-        &mut peer,
-        json!({ "method": "thread/closed", "params": { "threadId": "thr-1" } }),
-    )
-    .await;
+    peer.send(&json!({ "method": "thread/closed", "params": { "threadId": "thr-1" } }))
+        .await;
 
     assert!(matches!(
         recv_event(&mut events).await,
@@ -246,13 +225,13 @@ async fn fast_mode_propagates_to_models_thread_settings_and_turn_start() {
         "fast"
     );
 
-    let (session, _events, mut peer) = setup_duplex().await;
+    let (session, _events, mut peer) = CodexSession::setup_duplex_for_test("thr-1").await;
     let toggle = session.set_model("m-fast", Some("high"), true, false, None);
     let answer_settings = async {
-        let req = recv_frame(&mut peer).await;
+        let req = peer.recv().await;
         assert_eq!(req["method"], "thread/settings/update");
         assert_eq!(req["params"]["serviceTier"], "fast");
-        send_frame(&mut peer, json!({ "id": req["id"], "result": {} })).await;
+        peer.send(&json!({ "id": req["id"], "result": {} })).await;
     };
     let (res, ()) = tokio::join!(toggle, answer_settings);
     res.expect("切换 fast 模式");
@@ -261,14 +240,11 @@ async fn fast_mode_propagates_to_models_thread_settings_and_turn_start() {
         .send_turn(TurnInput::text("hi"))
         .await
         .expect("发起轮次");
-    let turn_req = recv_frame(&mut peer).await;
+    let turn_req = peer.recv().await;
     assert_eq!(turn_req["method"], "turn/start");
     assert_eq!(turn_req["params"]["serviceTier"], "fast");
-    send_frame(
-        &mut peer,
-        json!({ "id": turn_req["id"], "result": { "turn": { "id": "t-fast" } } }),
-    )
-    .await;
+    peer.send(&json!({ "id": turn_req["id"], "result": { "turn": { "id": "t-fast" } } }))
+        .await;
 }
 
 #[tokio::test]
@@ -284,47 +260,38 @@ async fn command_output_delta_accumulates_bounded_utf8_and_backfills_tool_finish
     assert!(buf.is_empty());
 
     // 在线集成：outputDelta 在 item/completed 缺失 aggregatedOutput 时回填；存在时优先官方输出。
-    let (session, mut events, mut peer) = setup_duplex().await;
+    let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("thr-1").await;
     session.begin_turn_for_test("turn-cmd").await;
     for (item_id, delta) in [("c1", "hello "), ("c1", "world\n"), ("c2", "streamed")] {
-        send_frame(
-            &mut peer,
-            json!({
-                "method": "item/commandExecution/outputDelta",
-                "params": { "threadId": "thr-1", "turnId": "turn-cmd", "itemId": item_id, "delta": delta }
-            }),
-        )
+        peer.send(&json!({
+            "method": "item/commandExecution/outputDelta",
+            "params": { "threadId": "thr-1", "turnId": "turn-cmd", "itemId": item_id, "delta": delta }
+        }))
         .await;
     }
-    send_frame(
-        &mut peer,
-        json!({
-            "method": "item/completed",
-            "params": {
-                "threadId": "thr-1",
-                "turnId": "turn-cmd",
-                "item": { "type": "commandExecution", "id": "c1", "status": "completed", "exitCode": 0 }
-            }
-        }),
-    )
+    peer.send(&json!({
+        "method": "item/completed",
+        "params": {
+            "threadId": "thr-1",
+            "turnId": "turn-cmd",
+            "item": { "type": "commandExecution", "id": "c1", "status": "completed", "exitCode": 0 }
+        }
+    }))
     .await;
-    send_frame(
-        &mut peer,
-        json!({
-            "method": "item/completed",
-            "params": {
-                "threadId": "thr-1",
-                "turnId": "turn-cmd",
-                "item": {
-                    "type": "commandExecution",
-                    "id": "c2",
-                    "status": "completed",
-                    "exitCode": 0,
-                    "aggregatedOutput": "official output"
-                }
+    peer.send(&json!({
+        "method": "item/completed",
+        "params": {
+            "threadId": "thr-1",
+            "turnId": "turn-cmd",
+            "item": {
+                "type": "commandExecution",
+                "id": "c2",
+                "status": "completed",
+                "exitCode": 0,
+                "aggregatedOutput": "official output"
             }
-        }),
-    )
+        }
+    }))
     .await;
 
     assert!(matches!(

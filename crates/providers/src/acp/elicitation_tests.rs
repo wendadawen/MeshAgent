@@ -11,7 +11,8 @@ use crate::acp::elicitation::{
 };
 use crate::acp::map::client_capabilities;
 use crate::acp::prompt::ActivePrompt;
-use crate::acp::upgrade_tests::{recv_event, recv_json, send_json, setup_pair};
+use crate::acp::upgrade_tests::setup_pair;
+use crate::test_support::recv_event;
 use crate::traits::{DriverEvent, DriverSession};
 
 #[test]
@@ -101,37 +102,33 @@ async fn elicitation_and_interaction_roundtrip_via_respond_question() {
     assert!(caps.pointer("/fs/writeTextFile").is_none());
 
     // 1. session/elicitation 端到端回包
-    let (session, state, mut rx, mut lines, mut sw, rpc) =
-        setup_pair(PermissionMode::Auto, false).await;
+    let (session, state, mut rx, mut peer, rpc) = setup_pair(PermissionMode::Auto, false).await;
     let _ = state.flags.try_begin_turn().expect("begin");
     *state.active_prompt.lock().await = Some(ActivePrompt::new(
         Arc::clone(&rpc),
         "sid-1".into(),
         state.events.clone(),
     ));
-    send_json(
-        &mut sw,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 41,
-            "method": "session/elicitation",
-            "params": {
-                "sessionId": "sid-1",
-                "mode": "form",
-                "requestedSchema": {
-                    "type": "object",
-                    "properties": {
-                        "q1": {
-                            "type": "string",
-                            "title": "Pick mode",
-                            "oneOf": [{ "const": "1", "title": "Fast" }, { "const": "2", "title": "Safe" }]
-                        },
-                        "q1_other": { "type": "string", "title": "Other" }
-                    }
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 41,
+        "method": "session/elicitation",
+        "params": {
+            "sessionId": "sid-1",
+            "mode": "form",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "Pick mode",
+                        "oneOf": [{ "const": "1", "title": "Fast" }, { "const": "2", "title": "Safe" }]
+                    },
+                    "q1_other": { "type": "string", "title": "Other" }
                 }
             }
-        }),
-    )
+        }
+    }))
     .await;
     let qid = match recv_event(&mut rx).await {
         DriverEvent::QuestionRequested {
@@ -150,7 +147,7 @@ async fn elicitation_and_interaction_roundtrip_via_respond_question() {
         .respond_question(&qid, "Safe")
         .await
         .expect("respond elicitation");
-    let reply = recv_json(&mut lines).await;
+    let reply = peer.recv().await;
     assert_eq!(
         reply,
         json!({
@@ -178,7 +175,7 @@ async fn elicitation_and_interaction_roundtrip_via_respond_question() {
         }
     });
     assert!(is_interaction_permission(&req["params"]));
-    send_json(&mut sw, &req).await;
+    peer.send(&req).await;
     let qid2 = match recv_event(&mut rx).await {
         DriverEvent::QuestionRequested {
             question_id,
@@ -195,7 +192,7 @@ async fn elicitation_and_interaction_roundtrip_via_respond_question() {
         .respond_question(&qid2, "Verified")
         .await
         .expect("respond interaction");
-    let reply2 = recv_json(&mut lines).await;
+    let reply2 = peer.recv().await;
     assert_eq!(
         reply2,
         json!({

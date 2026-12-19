@@ -9,20 +9,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use mesh_protocol::ExternalMcpServer;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::redact::{SecretRedactor, build_mcp_redactor};
+use crate::redact::SecretRedactor;
 use crate::stdio::ndjson::{NdjsonChannel, read_stderr_snapshot};
 use crate::traits::ProviderError;
 
 const INBOUND_CHANNEL_CAP: usize = 512;
-
-/// 构造基于 MCP 环境变量表与通用令牌规则的脱敏回调（始终启用通用 Bearer/API Key 脱敏）。
-pub(crate) fn mcp_redactor(servers: &[ExternalMcpServer]) -> Option<SecretRedactor> {
-    Some(build_mcp_redactor(servers))
-}
 
 fn apply_redactor(redactor: Option<&SecretRedactor>, text: &str) -> String {
     match redactor {

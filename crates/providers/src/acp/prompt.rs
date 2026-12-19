@@ -168,16 +168,13 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::stdio::ndjson::NdjsonChannel;
+    use crate::test_support::duplex_rpc;
 
     #[tokio::test]
     async fn deduplicates_repeated_tool_call_notifications_for_same_id() {
-        let (client_io, _server_io) = tokio::io::duplex(1024);
-        let (cr, cw) = tokio::io::split(client_io);
-        let (ch, raw_rx) = NdjsonChannel::from_streams(cw, cr);
-        let (rpc, _inbound_rx) = JsonRpcClient::new(ch, raw_rx);
+        let (rpc, _inbound_rx, _peer) = duplex_rpc(1024);
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut prompt = ActivePrompt::new(Arc::new(rpc), "s1".into(), tx);
+        let mut prompt = ActivePrompt::new(rpc, "s1".into(), tx);
         let call = json!({
             "sessionId": "s1",
             "update": {
@@ -200,12 +197,9 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_terminal_update_cannot_resurrect_tool() {
-        let (io, _peer) = tokio::io::duplex(1024);
-        let (r, w) = tokio::io::split(io);
-        let (ch, raw) = NdjsonChannel::from_streams(w, r);
-        let (rpc, _inbound) = JsonRpcClient::new(ch, raw);
+        let (rpc, _inbound, _peer) = duplex_rpc(1024);
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut prompt = ActivePrompt::new(Arc::new(rpc), "s1".into(), tx);
+        let mut prompt = ActivePrompt::new(rpc, "s1".into(), tx);
         let done = json!({"update":{"sessionUpdate":"tool_call_update", "toolCallId":"x", "status":"completed"}});
         prompt.update(&done).await;
         assert!(matches!(rx.try_recv(), Ok(DriverEvent::ToolStarted { .. })));

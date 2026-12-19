@@ -91,11 +91,6 @@ impl CodexSession {
     }
 
     #[cfg(test)]
-    pub(super) fn from_state_for_test(state: Arc<CodexState>) -> Self {
-        Self { state }
-    }
-
-    #[cfg(test)]
     pub(super) fn state(&self) -> &Arc<CodexState> {
         &self.state
     }
@@ -213,7 +208,7 @@ impl DriverSession for CodexSession {
                 turn_gen,
                 self.state.active_turn_id.lock().await.clone(),
                 self.state.compacting.load(Ordering::SeqCst),
-                self.state.take_pending().await,
+                self.state.take_pending(None).await,
             )
         };
         CodexState::reply_cancelled(pending).await;
@@ -295,7 +290,7 @@ impl DriverSession for CodexSession {
     async fn stop(&self) -> Result<(), ProviderError> {
         self.state.flags.mark_stopped();
         let _ = tokio::time::timeout(STOP_DRAIN_TIMEOUT, async {
-            CodexState::reply_cancelled(self.state.take_pending().await).await;
+            CodexState::reply_cancelled(self.state.take_pending(None).await).await;
         })
         .await;
         self.state.conn.shutdown().await;
@@ -492,6 +487,46 @@ async fn interrupt_live_turn(state: &CodexState, live: &LiveCodex, turn_gen: u64
     }
     if !ok && state.flags.current() == Some(turn_gen) {
         state.finish_turn(turn_gen, false, true, None).await;
+    }
+}
+
+#[cfg(test)]
+impl CodexSession {
+    pub(super) async fn setup_duplex_for_test(
+        thread_id: &str,
+    ) -> (
+        Self,
+        mpsc::UnboundedReceiver<DriverEvent>,
+        crate::test_support::TestPeer,
+    ) {
+        let (state, events) = CodexState::for_test();
+        Self::attach_duplex_for_test(state, events, thread_id).await
+    }
+
+    pub(super) async fn attach_duplex_for_test(
+        state: CodexState,
+        events: mpsc::UnboundedReceiver<DriverEvent>,
+        thread_id: &str,
+    ) -> (
+        Self,
+        mpsc::UnboundedReceiver<DriverEvent>,
+        crate::test_support::TestPeer,
+    ) {
+        let (rpc, inbound, peer) = crate::test_support::duplex_rpc(8192);
+        let state = Arc::new(state);
+        tokio::spawn(crate::codex::conn::pump_inbound(
+            Arc::clone(&state),
+            Arc::clone(&rpc),
+            inbound,
+        ));
+        state
+            .conn
+            .set(Arc::new(LiveCodex {
+                rpc,
+                thread_id: thread_id.into(),
+            }))
+            .await;
+        (Self { state }, events, peer)
     }
 }
 

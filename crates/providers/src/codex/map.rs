@@ -198,12 +198,6 @@ pub(crate) fn map_notification(method: &str, params: &Value) -> Vec<DriverEvent>
     }
 }
 
-#[cfg(test)]
-pub(crate) fn parse_turn_completed(params: &Value) -> (bool, bool, Option<String>) {
-    let (ok, interrupted, err) = super::error_map::parse_turn_completed_classified(params);
-    (ok, interrupted, err.map(|e| e.detail))
-}
-
 pub(crate) fn parse_approval_request(method: &str, params: &Value) -> Option<ParsedCodexApproval> {
     match method {
         "item/commandExecution/requestApproval" => {
@@ -333,8 +327,8 @@ mod tests {
     fn parses_codex_model_modalities_and_efforts() {
         let models = parse_model_list(&json!({
             "data": [{
-                "id": "gpt-5.6-sol",
-                "displayName": "GPT-5.6 Sol",
+                "id": "gpt-5",
+                "displayName": "GPT-5",
                 "contextWindow": 272000,
                 "defaultReasoningEffort": "medium",
                 "supportedReasoningEfforts": [{ "reasoningEffort": "low" }, { "reasoningEffort": "medium" }, { "reasoningEffort": "high" }],
@@ -353,7 +347,9 @@ mod tests {
             map_notification("item/agentMessage/delta", &json!({ "delta": "你好" })).is_empty()
         );
         assert_eq!(
-            parse_turn_completed(&json!({ "turn": { "status": "completed" } })),
+            crate::codex::error_map::parse_turn_completed_classified(
+                &json!({ "turn": { "status": "completed" } }),
+            ),
             (true, false, None)
         );
         let ctx = map_token_usage(&json!({

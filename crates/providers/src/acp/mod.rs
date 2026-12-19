@@ -22,7 +22,8 @@ use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::traits::{
-    DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionLaunchSpec,
+    DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionDriver,
+    SessionLaunchSpec,
 };
 
 #[cfg(test)]
@@ -53,10 +54,6 @@ pub(crate) trait AcpAdapter: Send + Sync + 'static {
     }
     /// 返回常驻 ACP 启动命令（可执行文件路径与参数）。
     fn launch_command(&self) -> Result<(PathBuf, Vec<String>), ProviderError>;
-    /// 返回拉起常驻 ACP 子进程时附加的环境变量。
-    fn launch_env(&self) -> Vec<(String, String)> {
-        Vec::new()
-    }
     /// 生成附加到 `session/new` / `session/load` / `session/resume` 的厂商扩展 `_meta`。
     fn session_meta(
         &self,
@@ -72,7 +69,7 @@ pub(crate) trait AcpAdapter: Send + Sync + 'static {
 }
 
 /// 非泛型通用 ACP `SessionDriver`，统一托管原始模型缓存。
-pub(crate) struct AcpDriver {
+pub struct AcpDriver {
     adapter: Arc<dyn AcpAdapter>,
     raw_models: Arc<Mutex<Vec<AcpModel>>>,
     /// 单调递增探测代号：`invalidate_probe_caches` 与新 `probe` 均递增，防止旧探测覆盖新缓存。
@@ -87,16 +84,19 @@ impl AcpDriver {
             probe_epoch: Mutex::new(0),
         }
     }
+}
 
-    pub(crate) fn kind(&self) -> ProviderKind {
+#[async_trait]
+impl SessionDriver for AcpDriver {
+    fn kind(&self) -> ProviderKind {
         self.adapter.kind()
     }
 
-    pub(crate) fn display_meta(&self) -> (&'static str, &'static str) {
+    fn display_meta(&self) -> (&'static str, &'static str) {
         self.adapter.display_meta()
     }
 
-    pub(crate) async fn invalidate_probe_caches(&self) {
+    async fn invalidate_probe_caches(&self) {
         {
             let mut epoch = self.probe_epoch.lock().await;
             *epoch = epoch.wrapping_add(1);
@@ -104,7 +104,7 @@ impl AcpDriver {
         self.adapter.invalidate_probe_caches().await;
     }
 
-    pub(crate) async fn probe(&self) -> ProviderInfo {
+    async fn probe(&self) -> ProviderInfo {
         let epoch = {
             let mut guard = self.probe_epoch.lock().await;
             *guard = guard.wrapping_add(1);
@@ -120,11 +120,11 @@ impl AcpDriver {
         info
     }
 
-    pub(crate) async fn probe_quota(&self) -> ProviderQuotaSnapshot {
+    async fn probe_quota(&self) -> ProviderQuotaSnapshot {
         self.adapter.probe_quota().await
     }
 
-    pub(crate) async fn open(
+    async fn open(
         &self,
         spec: SessionLaunchSpec,
     ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {

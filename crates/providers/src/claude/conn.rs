@@ -478,38 +478,21 @@ impl ClaudeState {
         };
         let _ = tokio::time::timeout(
             STOP_DRAIN_TIMEOUT,
-            self.cancel_pending_requests_matching(channel, false),
+            self.cancel_pending_requests(channel, false),
         )
         .await;
         emit_turn_finished(&self.events, cancelled, ok, interrupted, error, usage);
     }
 
-    pub(super) async fn cancel_pending_requests(&self, interrupt: bool) {
-        self.cancel_pending_requests_matching(None, interrupt).await;
-    }
-
-    pub(super) async fn cancel_pending_requests_for(
-        &self,
-        channel: &Arc<NdjsonChannel>,
-        interrupt: bool,
-    ) {
-        self.cancel_pending_requests_matching(Some(channel), interrupt)
-            .await;
-    }
-
-    async fn cancel_pending_requests_matching(
+    pub(super) async fn cancel_pending_requests(
         &self,
         channel: Option<&Arc<NdjsonChannel>>,
         interrupt: bool,
     ) {
-        let approvals = match channel {
-            Some(ch) => {
-                self.approvals
-                    .drain_if(|item| Arc::ptr_eq(&item.channel, ch))
-                    .await
-            }
-            None => self.approvals.drain().await,
-        };
+        let approvals = self
+            .approvals
+            .drain_matching(channel, |item, ch| Arc::ptr_eq(&item.channel, ch))
+            .await;
         for item in approvals {
             let reply = build_permission_response(
                 &item.request_id,
@@ -519,14 +502,10 @@ impl ClaudeState {
             );
             let _ = item.channel.send(&reply).await;
         }
-        let questions = match channel {
-            Some(ch) => {
-                self.questions
-                    .drain_if(|q| Arc::ptr_eq(&q.channel, ch))
-                    .await
-            }
-            None => self.questions.drain().await,
-        };
+        let questions = self
+            .questions
+            .drain_matching(channel, |q, ch| Arc::ptr_eq(&q.channel, ch))
+            .await;
         for q in questions {
             let reply = build_permission_response(
                 &q.request_id,
@@ -540,7 +519,46 @@ impl ClaudeState {
 }
 
 #[cfg(test)]
-pub(super) use crate::claude::control::{EXIT_REASON_PREFIX, build_claude_args, result_error};
+impl ClaudeState {
+    pub(super) fn for_test(
+        permission: PermissionMode,
+        external_id: Option<&str>,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<DriverEvent>) {
+        let (events, rx) = mpsc::unbounded_channel();
+        let ext = external_id.map(str::to_owned);
+        let state = Arc::new(Self {
+            bin: PathBuf::from("claude"),
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            mcp_servers: Vec::new(),
+            auto_compact_tokens: None,
+            system_prompt: None,
+            events,
+            external_id: Mutex::new(ext.clone()),
+            model_state: Mutex::new(ClaudeModelState {
+                model: "sonnet".into(),
+                applied_model: "sonnet".into(),
+                applied_fast: Some(false),
+                ..Default::default()
+            }),
+            permission: Mutex::new(permission),
+            channel: ConnSlot::default(),
+            ready_gate: Mutex::new(()),
+            approvals: PendingMap::default(),
+            questions: PendingMap::default(),
+            control_waiters: std::sync::Mutex::new(HashMap::new()),
+            parser: Mutex::new(ClaudeTurnParser::new(ext)),
+            quota_cache: Arc::new(ClaudeQuotaCache::default()),
+            init_cache: Arc::new(ClaudeInitCache::default()),
+            flags: TurnFlags::default(),
+            sent_turn: Mutex::new(0),
+        });
+        (state, rx)
+    }
+}
+
+#[cfg(test)]
+pub(super) use crate::claude::control::{EXIT_REASON_PREFIX, result_error_with_code};
 #[cfg(test)]
 pub(super) use crate::claude::pump::handle_inbound_message;
 

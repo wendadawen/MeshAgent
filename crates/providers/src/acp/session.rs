@@ -220,8 +220,8 @@ impl DriverSession for AcpSession {
             }
         }
         self.state.active_steer.lock().await.take();
-        self.state.cancel_pending_approvals().await;
-        cancel_pending_questions(&self.state).await;
+        self.state.cancel_pending_approvals(None).await;
+        cancel_pending_questions(&self.state, None).await;
         if let Some(live) = self.state.conn.get_alive().await
             && self.state.flags.current() == Some(turn_gen)
         {
@@ -301,10 +301,11 @@ impl DriverSession for AcpSession {
         self.state.conn.shutdown().await;
         self.state.active_steer.lock().await.take();
         self.state.active_prompt.lock().await.take();
-        let _ =
-            tokio::time::timeout(STOP_DRAIN_TIMEOUT, self.state.cancel_pending_approvals()).await;
-        let _ =
-            tokio::time::timeout(STOP_DRAIN_TIMEOUT, cancel_pending_questions(&self.state)).await;
+        let _ = tokio::time::timeout(STOP_DRAIN_TIMEOUT, async {
+            self.state.cancel_pending_approvals(None).await;
+            cancel_pending_questions(&self.state, None).await;
+        })
+        .await;
         Ok(())
     }
 }
@@ -313,8 +314,8 @@ async fn run_turn(state: Arc<AcpState>, input: TurnInput, turn_gen: u64, cancel_
     let outcome = execute_turn(&state, &input, turn_gen, cancel_grace).await;
     state.active_steer.lock().await.take();
     let prompt = state.active_prompt.lock().await.take();
-    state.cancel_pending_approvals().await;
-    cancel_pending_questions(&state).await;
+    state.cancel_pending_approvals(None).await;
+    cancel_pending_questions(&state, None).await;
 
     let (ok, interrupted, error, usage) = match outcome {
         Ok((stop_reason, usage)) if stop_reason == "cancelled" || state.flags.is_cancelled() => {

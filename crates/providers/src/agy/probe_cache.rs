@@ -15,16 +15,6 @@ use crate::acp::AcpModel;
 
 pub(super) const CACHE_TTL: Duration = Duration::from_secs(60);
 pub(super) const FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
-pub(super) const AGY_DISABLE_AUTO_UPDATE_KEY: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
-pub(super) const AGY_DISABLE_AUTO_UPDATE_VAL: &str = "true";
-
-/// 供常驻 `agy acp` 注入的环境变量列表。
-pub(super) fn agy_launch_env() -> Vec<(String, String)> {
-    vec![(
-        AGY_DISABLE_AUTO_UPDATE_KEY.to_owned(),
-        AGY_DISABLE_AUTO_UPDATE_VAL.to_owned(),
-    )]
-}
 
 /// 可执行文件指纹：规范路径 + 文件大小 + 修改时间戳（纳秒）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -196,23 +186,16 @@ mod tests {
     use super::*;
 
     fn usable_probe(version: &str) -> CachedProbe {
+        let mut model = crate::test_support::test_model_info("model-alpha", "Model Alpha");
+        model.efforts = vec!["high".into()];
+        model.default_effort = Some("high".into());
+        model.supports_image = true;
         CachedProbe {
             version: Some(version.into()),
-            models: vec![ModelInfo {
-                id: "gemini-4-neon".into(),
-                label: "Gemini 4 Neon".into(),
-                efforts: vec!["high".into()],
-                default_effort: Some("high".into()),
-                supports_fast: false,
-                supports_thinking: false,
-                default_thinking: false,
-                supports_image: true,
-                context_tiers: Vec::new(),
-                default_context_tier: None,
-            }],
+            models: vec![model],
             raw_models: vec![AcpModel {
-                id: "gemini-4-neon-high".into(),
-                name: "Gemini 4 Neon (High)".into(),
+                id: "model-alpha-high".into(),
+                name: "Model Alpha (High)".into(),
             }],
         }
     }
@@ -331,14 +314,6 @@ mod tests {
         };
         assert!(recovered.is_usable());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn launch_env_disables_auto_update() {
-        assert_eq!(
-            agy_launch_env(),
-            vec![("AGY_CLI_DISABLE_AUTO_UPDATE".to_owned(), "true".to_owned())]
-        );
     }
 
     #[tokio::test]

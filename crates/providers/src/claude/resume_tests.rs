@@ -51,7 +51,7 @@ while IFS= read -r _; do :; done
 }
 
 fn state_with_bin(bin: PathBuf) -> (Arc<ClaudeState>, mpsc::UnboundedReceiver<DriverEvent>) {
-    let (mut state, events) = test_state(PermissionMode::Auto, Some("sid-old"));
+    let (mut state, events) = ClaudeState::for_test(PermissionMode::Auto, Some("sid-old"));
     Arc::get_mut(&mut state).expect("独占状态").bin = bin;
     (state, events)
 }

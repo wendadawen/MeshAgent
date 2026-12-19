@@ -4,20 +4,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mesh_protocol::{ExternalMcpServer, PermissionMode, ProviderInfo, ProviderKind};
+use mesh_protocol::{PermissionMode, ProviderInfo, ProviderKind};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Notify, mpsc};
 
 use super::{AcpAdapter, AcpDriver, AcpModel};
-use crate::acp::conn::{AcpState, DesiredModel, LiveConn, PendingApproval, SteerHandle};
+use crate::acp::conn::{AcpState, LiveConn, PendingApproval, SteerHandle, StubAdapter};
 use crate::acp::elicitation::{ElicitationEnvelope, parse_elicitation_request};
 use crate::acp::inbound::{handle_permission, pump_inbound};
 use crate::acp::question_flow::{PendingQuestion, handle_elicitation, handle_interaction_question};
 use crate::acp::session::AcpSession;
-use crate::session_kit::{ConnSlot, PendingMap, TurnFlags};
-use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
-use crate::stdio::ndjson::NdjsonChannel;
-use crate::traits::{DriverSession, ProviderError, TurnInput};
+use crate::test_support::duplex_rpc;
+use crate::traits::{DriverSession, ProviderError, SessionDriver, TurnInput};
 
 struct DummyAdapter {
     started: Arc<Notify>,
@@ -47,46 +45,12 @@ impl AcpAdapter for DummyAdapter {
     }
 }
 
-fn mock_rpc() -> (Arc<JsonRpcClient>, mpsc::Receiver<RpcInbound>) {
-    let (io, _peer) = tokio::io::duplex(2048);
-    let (r, w) = tokio::io::split(io);
-    let (ch, rx) = NdjsonChannel::from_streams(w, r);
-    let (rpc, inbound) = JsonRpcClient::new(ch, rx);
-    (Arc::new(rpc), inbound)
-}
-
 #[tokio::test]
 async fn pump_closed_cancels_only_closing_conn_pending_approvals_and_questions() {
-    let adapter = Arc::new(DummyAdapter {
-        started: Arc::new(Notify::new()),
-        release: Arc::new(Notify::new()),
-    });
-    let (events, _rx) = mpsc::unbounded_channel();
-    let state = Arc::new(AcpState {
-        adapter,
-        cached_models: Arc::new(Mutex::new(Vec::new())),
-        cwd: std::env::temp_dir(),
-        mcp_servers: Vec::<ExternalMcpServer>::new(),
-        system_prompt: None,
-        events,
-        external_id: Mutex::new(None),
-        desired_model: Mutex::new(DesiredModel {
-            model: "default".into(),
-            effort: None,
-        }),
-        known_models: Mutex::new(Vec::new()),
-        permission: Mutex::new(PermissionMode::Ask),
-        conn: ConnSlot::default(),
-        ready_gate: Mutex::new(()),
-        approvals: PendingMap::default(),
-        questions: PendingMap::default(),
-        flags: TurnFlags::default(),
-        active_prompt: Mutex::new(None),
-        active_steer: Mutex::new(None),
-    });
+    let (state, _rx) = AcpState::for_test(Arc::new(StubAdapter), PermissionMode::Ask, None);
 
-    let (old_rpc, old_inbound) = mock_rpc();
-    let (new_rpc, _new_inbound) = mock_rpc();
+    let (old_rpc, old_inbound, _p1) = duplex_rpc(2048);
+    let (new_rpc, _new_inbound, _p2) = duplex_rpc(2048);
     state
         .conn
         .set(Arc::new(LiveConn::for_test(
@@ -226,51 +190,11 @@ async fn invalidate_probe_caches_drops_stale_raw_models_writeback() {
     assert_eq!(raw_ref.lock().await[0].id, "fresh-model");
 }
 
-fn build_test_state() -> (
-    Arc<AcpState>,
-    mpsc::UnboundedReceiver<crate::traits::DriverEvent>,
-) {
-    let adapter = Arc::new(DummyAdapter {
-        started: Arc::new(Notify::new()),
-        release: Arc::new(Notify::new()),
-    });
-    let (events, rx) = mpsc::unbounded_channel();
-    let state = Arc::new(AcpState {
-        adapter,
-        cached_models: Arc::new(Mutex::new(Vec::new())),
-        cwd: std::env::temp_dir(),
-        mcp_servers: Vec::<ExternalMcpServer>::new(),
-        system_prompt: None,
-        events,
-        external_id: Mutex::new(None),
-        desired_model: Mutex::new(DesiredModel {
-            model: "default".into(),
-            effort: None,
-        }),
-        known_models: Mutex::new(Vec::new()),
-        permission: Mutex::new(PermissionMode::Ask),
-        conn: ConnSlot::default(),
-        ready_gate: Mutex::new(()),
-        approvals: PendingMap::default(),
-        questions: PendingMap::default(),
-        flags: TurnFlags::default(),
-        active_prompt: Mutex::new(None),
-        active_steer: Mutex::new(None),
-    });
-    (state, rx)
-}
-
 #[tokio::test]
 async fn steer_blocked_write_does_not_stall_interrupt_or_stop() {
-    use tokio::io::AsyncBufReadExt;
     // 场景 1：steer 写帧阻塞在极小管道时，active_steer 锁已释放，interrupt 立刻完成且写完后补发 session/cancel。
-    let (state, _rx) = build_test_state();
-    let (client_io, server_io) = tokio::io::duplex(16);
-    let (cr, cw) = tokio::io::split(client_io);
-    let (sr, _sw) = tokio::io::split(server_io);
-    let (ch, raw_rx) = NdjsonChannel::from_streams(cw, cr);
-    let (rpc, _inbound) = JsonRpcClient::new(ch, raw_rx);
-    let rpc = Arc::new(rpc);
+    let (state, _rx) = AcpState::for_test(Arc::new(StubAdapter), PermissionMode::Ask, None);
+    let (rpc, _inbound, mut peer) = duplex_rpc(16);
     let mut live = LiveConn::for_test(Arc::clone(&rpc), "s-int".into());
     live.native_steer = true;
     state.conn.set(Arc::new(live)).await;
@@ -296,11 +220,10 @@ async fn steer_blocked_write_does_not_stall_interrupt_or_stop() {
         .expect("done_rx");
     // active_steer 锁必须已释放，interrupt 不得被阻塞。
     assert!(state.active_steer.try_lock().is_ok());
-    let mut lines = tokio::io::BufReader::new(sr).lines();
     // 先启动后台读端排空管道，随后并发打断，验证无论先后顺序最终必有落于 prompt 之后的 session/cancel。
     let reader_task = tokio::spawn(async move {
         let mut methods = Vec::new();
-        while let Ok(Some(line)) = lines.next_line().await {
+        while let Some(line) = peer.recv_line().await {
             if let Ok(v) = serde_json::from_str::<Value>(&line)
                 && let Some(m) = v.get("method").and_then(Value::as_str)
             {
@@ -336,12 +259,8 @@ async fn steer_blocked_write_does_not_stall_interrupt_or_stop() {
     );
 
     // 场景 2：steer 写帧永久阻塞（服务端完全不读管道）时，stop() 必须立刻唤醒 shutdown_tx 退出且不卡死。
-    let (state2, _rx2) = build_test_state();
-    let (client_io2, _server_io2) = tokio::io::duplex(16);
-    let (cr2, cw2) = tokio::io::split(client_io2);
-    let (ch2, raw_rx2) = NdjsonChannel::from_streams(cw2, cr2);
-    let (rpc2, _inbound2) = JsonRpcClient::new(ch2, raw_rx2);
-    let rpc2 = Arc::new(rpc2);
+    let (state2, _rx2) = AcpState::for_test(Arc::new(StubAdapter), PermissionMode::Ask, None);
+    let (rpc2, _inbound2, _peer2) = duplex_rpc(16);
     let mut live2 = LiveConn::for_test(Arc::clone(&rpc2), "s-stop".into());
     live2.native_steer = true;
     state2.conn.set(Arc::new(live2)).await;
@@ -379,8 +298,8 @@ async fn steer_blocked_write_does_not_stall_interrupt_or_stop() {
 
 #[tokio::test]
 async fn inbound_requests_reject_orphan_insert_after_non_cancelled_turn_finish() {
-    let (state, mut events) = build_test_state();
-    let (rpc, _inbound) = mock_rpc();
+    let (state, mut events) = AcpState::for_test(Arc::new(StubAdapter), PermissionMode::Ask, None);
+    let (rpc, _inbound, _peer) = duplex_rpc(2048);
     // 模拟轮次非取消报错收尾：`active = false, cancelled = false`。
     let turn_gen = state.flags.try_begin_turn().expect("begin");
     assert_eq!(state.flags.finish_turn(turn_gen), Some(false));

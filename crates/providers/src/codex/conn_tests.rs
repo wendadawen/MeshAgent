@@ -13,6 +13,7 @@ use crate::codex::quota::CodexQuotaCache;
 use crate::codex::stream::CodexTurnStream;
 use crate::codex::usage::CodexUsageTracker;
 use crate::session_kit::{ConnSlot, PendingMap, TurnFlags};
+use crate::test_support::duplex_rpc;
 use crate::traits::DriverEvent;
 
 impl CodexState {
@@ -71,17 +72,8 @@ async fn finish_turn_resets_turn_stream_dedup_state() {
 #[tokio::test]
 async fn handle_thread_closed_ignores_stale_conn_and_preserves_new_external_id() {
     let (state, mut rx) = CodexState::for_test();
-    let (io_old, _p1) = tokio::io::duplex(1024);
-    let (r1, w1) = tokio::io::split(io_old);
-    let (ch1, rx1) = crate::stdio::ndjson::NdjsonChannel::from_streams(w1, r1);
-    let (old_rpc, _in1) = crate::stdio::jsonrpc::JsonRpcClient::new(ch1, rx1);
-    let old_rpc = Arc::new(old_rpc);
-
-    let (io_new, _p2) = tokio::io::duplex(1024);
-    let (r2, w2) = tokio::io::split(io_new);
-    let (ch2, rx2) = crate::stdio::ndjson::NdjsonChannel::from_streams(w2, r2);
-    let (new_rpc, _in2) = crate::stdio::jsonrpc::JsonRpcClient::new(ch2, rx2);
-    let new_rpc = Arc::new(new_rpc);
+    let (old_rpc, _in1, _p1) = duplex_rpc(1024);
+    let (new_rpc, _in2, _p2) = duplex_rpc(1024);
 
     state
         .conn
@@ -105,11 +97,7 @@ async fn handle_thread_closed_ignores_stale_conn_and_preserves_new_external_id()
 #[tokio::test]
 async fn turn_completed_reset_detaches_conn_before_finishing_turn() {
     let (state, mut rx) = CodexState::for_test();
-    let (io, _peer) = tokio::io::duplex(2048);
-    let (r, w) = tokio::io::split(io);
-    let (ch, raw_rx) = crate::stdio::ndjson::NdjsonChannel::from_streams(w, r);
-    let (rpc, _inbound) = crate::stdio::jsonrpc::JsonRpcClient::new(ch, raw_rx);
-    let rpc = Arc::new(rpc);
+    let (rpc, _inbound, _peer) = duplex_rpc(2048);
 
     state
         .conn
@@ -157,14 +145,8 @@ async fn turn_completed_reset_detaches_conn_before_finishing_turn() {
 
 #[tokio::test]
 async fn early_notifications_overflow_replies_error_to_evicted_request() {
-    use tokio::io::AsyncBufReadExt;
     let (state, _rx) = CodexState::for_test();
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let (r, w) = tokio::io::split(client_io);
-    let (ch, raw_rx) = crate::stdio::ndjson::NdjsonChannel::from_streams(w, r);
-    let (rpc, _inbound) = crate::stdio::jsonrpc::JsonRpcClient::new(ch, raw_rx);
-    let rpc = Arc::new(rpc);
-    let mut server_lines = tokio::io::BufReader::new(server_io).lines();
+    let (rpc, _inbound, mut peer) = duplex_rpc(64 * 1024);
 
     state
         .conn
@@ -187,12 +169,7 @@ async fn early_notifications_overflow_replies_error_to_evicted_request() {
         )
         .await;
     }
-    let line = tokio::time::timeout(std::time::Duration::from_secs(2), server_lines.next_line())
-        .await
-        .expect("收到驱逐错误回包")
-        .expect("io ok")
-        .expect("line");
-    let reply: serde_json::Value = serde_json::from_str(&line).expect("json");
+    let reply = peer.recv().await;
     assert_eq!(reply["id"], 1);
     assert_eq!(reply["error"]["code"], -32603);
 }
@@ -201,17 +178,8 @@ async fn early_notifications_overflow_replies_error_to_evicted_request() {
 async fn thread_closed_and_old_rpc_exit_preserve_new_turn_and_new_conn_pending() {
     use crate::codex::elicitation::CodexApprovalKind;
     let (state, mut rx) = CodexState::for_test();
-    let (io_old, _p1) = tokio::io::duplex(2048);
-    let (r1, w1) = tokio::io::split(io_old);
-    let (ch1, rx1) = crate::stdio::ndjson::NdjsonChannel::from_streams(w1, r1);
-    let (old_rpc, _in1) = crate::stdio::jsonrpc::JsonRpcClient::new(ch1, rx1);
-    let old_rpc = Arc::new(old_rpc);
-
-    let (io_new, _p2) = tokio::io::duplex(2048);
-    let (r2, w2) = tokio::io::split(io_new);
-    let (ch2, rx2) = crate::stdio::ndjson::NdjsonChannel::from_streams(w2, r2);
-    let (new_rpc, _in2) = crate::stdio::jsonrpc::JsonRpcClient::new(ch2, rx2);
-    let new_rpc = Arc::new(new_rpc);
+    let (old_rpc, _in1, _p1) = duplex_rpc(2048);
+    let (new_rpc, _in2, _p2) = duplex_rpc(2048);
 
     state
         .conn
@@ -300,17 +268,8 @@ async fn codex_pump_closed_ignores_new_turn_and_keeps_new_conn_pending() {
     use crate::codex::elicitation::CodexApprovalKind;
     let (state, mut rx) = CodexState::for_test();
     let state = Arc::new(state);
-    let (io_old, _p1) = tokio::io::duplex(2048);
-    let (r1, w1) = tokio::io::split(io_old);
-    let (ch1, rx1) = crate::stdio::ndjson::NdjsonChannel::from_streams(w1, r1);
-    let (old_rpc, old_inbound) = crate::stdio::jsonrpc::JsonRpcClient::new(ch1, rx1);
-    let old_rpc = Arc::new(old_rpc);
-
-    let (io_new, _p2) = tokio::io::duplex(2048);
-    let (r2, w2) = tokio::io::split(io_new);
-    let (ch2, rx2) = crate::stdio::ndjson::NdjsonChannel::from_streams(w2, r2);
-    let (new_rpc, _in2) = crate::stdio::jsonrpc::JsonRpcClient::new(ch2, rx2);
-    let new_rpc = Arc::new(new_rpc);
+    let (old_rpc, old_inbound, _p1) = duplex_rpc(2048);
+    let (new_rpc, _in2, _p2) = duplex_rpc(2048);
 
     state
         .conn

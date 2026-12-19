@@ -13,15 +13,11 @@ use serde_json::{Value, json};
 use crate::acp::map::version_at_least;
 use crate::acp::models::{sort_efforts, split_effort};
 use crate::acp::{AcpAdapter, AcpDriver, AcpModel};
-use crate::agy::probe_cache::{BinaryFingerprint, CachedProbe, ProbeCache, agy_launch_env};
+use crate::agy::probe_cache::{BinaryFingerprint, CachedProbe, ProbeCache};
 use crate::agy::quota::AgyQuotaCache;
 use crate::process::{find_binary, probe_cli_version, run_short, strip_noise};
-use crate::session_kit::unavailable_provider_info;
-use crate::traits::{
-    DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionDriver,
-    SessionLaunchSpec,
-};
-use tokio::sync::mpsc;
+use crate::session_kit::{available_provider_info, unavailable_provider_info};
+use crate::traits::{ProviderError, ProviderQuotaSnapshot};
 
 /// 内层超时严格小于 `ProviderRegistry::MODEL_PROBE_TIMEOUT`（15s），防止外层强杀截断冷却记账。
 const PROBE_CMD_TIMEOUT: Duration = Duration::from_secs(12);
@@ -34,48 +30,18 @@ const EAGER_MCP_MIN_VERSION: (u32, u32, u32) = (1, 5, 26);
 const AGY_LABEL: &str = "Antigravity CLI";
 const AGY_PROTOCOL: &str = "ACP";
 
-/// Antigravity 厂商驱动（内部委托给标准 ACP 常驻引擎）。
-pub struct AgyDriver(AcpDriver);
+/// Antigravity 厂商驱动（直接别名标准 ACP 常驻引擎）。
+pub type AgyDriver = AcpDriver;
 
 impl AgyDriver {
     pub fn new() -> Self {
-        Self(AcpDriver::from_adapter(AgyAdapter::default()))
+        AcpDriver::from_adapter(AgyAdapter::default())
     }
 }
 
 impl Default for AgyDriver {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[async_trait]
-impl SessionDriver for AgyDriver {
-    fn kind(&self) -> ProviderKind {
-        self.0.kind()
-    }
-
-    fn display_meta(&self) -> (&'static str, &'static str) {
-        self.0.display_meta()
-    }
-
-    async fn invalidate_probe_caches(&self) {
-        self.0.invalidate_probe_caches().await;
-    }
-
-    async fn probe(&self) -> ProviderInfo {
-        self.0.probe().await
-    }
-
-    async fn probe_quota(&self) -> ProviderQuotaSnapshot {
-        self.0.probe_quota().await
-    }
-
-    async fn open(
-        &self,
-        spec: SessionLaunchSpec,
-    ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
-        self.0.open(spec).await
     }
 }
 
@@ -116,10 +82,6 @@ impl AcpAdapter for AgyAdapter {
         let bin = find_agy_bin()
             .ok_or_else(|| ProviderError::Unavailable("未找到 Antigravity CLI (`agy`)".into()))?;
         Ok((bin, vec!["acp".to_string()]))
-    }
-
-    fn launch_env(&self) -> Vec<(String, String)> {
-        agy_launch_env()
     }
 
     fn session_meta(
@@ -179,20 +141,15 @@ async fn probe_agy_cli(probe_cache: &ProbeCache) -> (ProviderInfo, Vec<AcpModel>
     let default_model = cached.models.first().map(|m| m.id.clone());
     let native_steer = version_at_least(cached.version.as_deref(), NATIVE_STEER_MIN_VERSION);
     (
-        ProviderInfo {
-            kind: ProviderKind::Agy,
-            label: AGY_LABEL.into(),
-            protocol: AGY_PROTOCOL.into(),
-            available: true,
-            version: cached.version,
+        available_provider_info(
+            ProviderKind::Agy,
+            (AGY_LABEL, AGY_PROTOCOL),
+            cached.version,
             default_model,
-            models: cached.models,
+            cached.models,
             native_steer,
-            native_compact: true,
-            auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Agy),
-            stale: None,
-            checked_at: None,
-        },
+            true,
+        ),
         cached.raw_models,
     )
 }
@@ -292,20 +249,20 @@ mod tests {
     #[test]
     fn groups_tab_separated_agy_models_into_families() {
         let raw = "Fetching available models...\n\
-                   gemini-4-neon-high\tGemini 4 Neon (High)\n\
-                   gemini-4-neon-medium\tGemini 4 Neon (Medium)\n\
-                   gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n\
-                   gemini-pro-orchestrator\tOrchestrator (Carbon)\n\
-                   claude-opus-5-5-high\tClaude Opus 5.5 (High)\n";
+                   model-alpha-high\tModel Alpha (High)\n\
+                   model-alpha-medium\tModel Alpha (Medium)\n\
+                   model-orchestrator-v2\tOrchestrator (V2)\n\
+                   model-orchestrator\tOrchestrator (V1)\n\
+                   claude-sonnet-4-high\tClaude Sonnet 4 (High)\n";
         let (models, raw_models) = parse_agy_models_output(raw);
         assert_eq!(raw_models.len(), 5);
         assert_eq!(models.len(), 4);
-        assert_eq!(models[0].id, "gemini-4-neon");
-        assert_eq!(models[0].label, "Gemini 4 Neon");
+        assert_eq!(models[0].id, "model-alpha");
+        assert_eq!(models[0].label, "Model Alpha");
         assert_eq!(models[0].efforts, vec!["medium", "high"]);
         assert_eq!(models[0].default_effort.as_deref(), Some("high"));
-        assert_eq!(models[1].label, "Orchestrator (Neon)");
-        assert_eq!(models[2].label, "Orchestrator (Carbon)");
-        assert_eq!(models[3].id, "claude-opus-5-5");
+        assert_eq!(models[1].label, "Orchestrator (V2)");
+        assert_eq!(models[2].label, "Orchestrator (V1)");
+        assert_eq!(models[3].id, "claude-sonnet-4");
     }
 }

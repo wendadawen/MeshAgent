@@ -258,11 +258,6 @@ pub(super) fn parse_auth_status(raw: &str) -> Option<(bool, Option<String>)> {
     Some((true, plan))
 }
 
-#[cfg(test)]
-pub(super) fn parse_claude_rate_limits(msg: &Value) -> Vec<QuotaBucket> {
-    parse_claude_rate_limits_with_overage(msg, None)
-}
-
 pub(super) fn parse_claude_rate_limits_with_overage(
     msg: &Value,
     overage_name: Option<&str>,

@@ -13,7 +13,7 @@ use crate::acp::elicitation::{
 };
 use crate::acp::map::{cancelled_outcome, parse_permission_request, permission_outcome};
 use crate::acp::question_flow::{
-    cancel_pending_questions_for, handle_elicitation, handle_interaction_question,
+    cancel_pending_questions, handle_elicitation, handle_interaction_question,
 };
 use crate::session_kit::{ConnClosed, on_conn_closed};
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
@@ -98,8 +98,8 @@ pub(super) async fn pump_inbound(
                 )
                 .await;
                 // 仅排空并取消仍归属退出连接 `rpc` 的审批与提问，防止误撤新连接请求。
-                state.cancel_pending_approvals_for(&rpc).await;
-                cancel_pending_questions_for(&state, &rpc).await;
+                state.cancel_pending_approvals(Some(&rpc)).await;
+                cancel_pending_questions(&state, Some(&rpc)).await;
                 if !owned {
                     rpc.shutdown().await;
                 }

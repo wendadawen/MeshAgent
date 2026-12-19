@@ -24,6 +24,8 @@ mod registry_cache;
 mod registry_probe;
 pub(crate) mod session_kit;
 pub(crate) mod stdio;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub(crate) mod traits;
 
 pub use agy::AgyDriver;

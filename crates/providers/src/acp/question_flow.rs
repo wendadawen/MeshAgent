@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use mesh_protocol::QuestionItem;
 use serde_json::Value;
 
 use crate::acp::conn::AcpState;
@@ -27,40 +28,23 @@ pub(super) enum PendingQuestion {
     },
 }
 
-/// 处理 `session/elicitation` / `_session/elicitation` / `elicitation/create` 反向请求。
-pub(super) async fn handle_elicitation(
+async fn enqueue_question(
     state: &AcpState,
     rpc: &Arc<JsonRpcClient>,
     rpc_id: Value,
-    params: &Value,
-    envelope: ElicitationEnvelope,
+    prepared: Option<(Vec<QuestionItem>, PendingQuestion)>,
+    cancel_reply: Value,
 ) {
-    if !state.flags.is_active_uncancelled() {
-        let _ = rpc
-            .reply_ok(rpc_id, elicitation_cancel_response(envelope))
-            .await;
+    let Some((items, pending)) = prepared else {
+        let _ = rpc.reply_ok(rpc_id, cancel_reply).await;
         return;
-    }
-    let Some(parsed) = parse_elicitation_request(params, envelope) else {
-        let _ = rpc
-            .reply_ok(rpc_id, elicitation_cancel_response(envelope))
-            .await;
-        return;
-    };
-    let items = parsed.items.clone();
-    let pending = PendingQuestion::Elicitation {
-        rpc: Arc::clone(rpc),
-        rpc_id: rpc_id.clone(),
-        parsed,
     };
     let Some(question_id) = state
         .questions
         .insert_if(|| state.flags.is_active_uncancelled(), pending)
         .await
     else {
-        let _ = rpc
-            .reply_ok(rpc_id, elicitation_cancel_response(envelope))
-            .await;
+        let _ = rpc.reply_ok(rpc_id, cancel_reply).await;
         return;
     };
     let _ = state.events.send(DriverEvent::QuestionRequested {
@@ -70,6 +54,38 @@ pub(super) async fn handle_elicitation(
     });
 }
 
+/// 处理 `session/elicitation` / `_session/elicitation` / `elicitation/create` 反向请求。
+pub(super) async fn handle_elicitation(
+    state: &AcpState,
+    rpc: &Arc<JsonRpcClient>,
+    rpc_id: Value,
+    params: &Value,
+    envelope: ElicitationEnvelope,
+) {
+    let prepared = state
+        .flags
+        .is_active_uncancelled()
+        .then(|| parse_elicitation_request(params, envelope))
+        .flatten()
+        .map(|parsed| {
+            let items = parsed.items.clone();
+            let pending = PendingQuestion::Elicitation {
+                rpc: Arc::clone(rpc),
+                rpc_id: rpc_id.clone(),
+                parsed,
+            };
+            (items, pending)
+        });
+    enqueue_question(
+        state,
+        rpc,
+        rpc_id,
+        prepared,
+        elicitation_cancel_response(envelope),
+    )
+    .await;
+}
+
 /// 处理 `interaction_*` 形态的 `session/request_permission`，路由为同步提问而非审批卡。
 pub(super) async fn handle_interaction_question(
     state: &AcpState,
@@ -77,33 +93,20 @@ pub(super) async fn handle_interaction_question(
     rpc_id: Value,
     params: &Value,
 ) {
-    if !state.flags.is_active_uncancelled() {
-        let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
-        return;
-    }
-    let Some(parsed) = parse_interaction_question(params) else {
-        let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
-        return;
-    };
-    let items = parsed.items;
-    let pending = PendingQuestion::Interaction {
-        rpc: Arc::clone(rpc),
-        rpc_id: rpc_id.clone(),
-        options: parsed.options,
-    };
-    let Some(question_id) = state
-        .questions
-        .insert_if(|| state.flags.is_active_uncancelled(), pending)
-        .await
-    else {
-        let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
-        return;
-    };
-    let _ = state.events.send(DriverEvent::QuestionRequested {
-        question_id,
-        items,
-        deferred: false,
-    });
+    let prepared = state
+        .flags
+        .is_active_uncancelled()
+        .then(|| parse_interaction_question(params))
+        .flatten()
+        .map(|parsed| {
+            let pending = PendingQuestion::Interaction {
+                rpc: Arc::clone(rpc),
+                rpc_id: rpc_id.clone(),
+                options: parsed.options,
+            };
+            (parsed.items, pending)
+        });
+    enqueue_question(state, rpc, rpc_id, prepared, cancelled_outcome()).await;
 }
 
 /// 将用户回答回传给挂起的同步 ACP 提问。
@@ -144,21 +147,12 @@ impl PendingQuestion {
     }
 }
 
-/// 取消所有挂起的同步提问，防止打断/断连/收尾时服务端永久挂起。
-pub(super) async fn cancel_pending_questions(state: &AcpState) {
-    cancel_questions(state.questions.drain().await).await;
-}
-
-/// 仅取消归属指定 `rpc` 连接的挂起同步提问，避免旧连接关闭误撤新连接提问。
-pub(super) async fn cancel_pending_questions_for(state: &AcpState, rpc: &Arc<JsonRpcClient>) {
+/// 取消挂起的同步提问；`rpc` 为 `Some` 时仅取消归属该连接的提问，为 `None` 时全量取消。
+pub(super) async fn cancel_pending_questions(state: &AcpState, rpc: Option<&Arc<JsonRpcClient>>) {
     let items = state
         .questions
-        .drain_if(|item| Arc::ptr_eq(item.rpc(), rpc))
+        .drain_matching(rpc, |item, target| Arc::ptr_eq(item.rpc(), target))
         .await;
-    cancel_questions(items).await;
-}
-
-async fn cancel_questions(items: Vec<PendingQuestion>) {
     for pending in items {
         match pending {
             PendingQuestion::Elicitation {

@@ -32,7 +32,7 @@ use tokio::sync::mpsc;
 
 use crate::codex::quota::CodexQuotaCache;
 use crate::process::{find_binary, probe_cli_version};
-use crate::session_kit::unavailable_provider_info;
+use crate::session_kit::{available_provider_info, unavailable_provider_info};
 use crate::stdio::jsonrpc::JsonRpcClient;
 use crate::traits::{
     DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionDriver,
@@ -125,20 +125,15 @@ async fn probe_codex_cli() -> ProviderInfo {
         probe_codex_models(&bin),
     );
     let default_model = models.first().map(|m| m.id.clone());
-    ProviderInfo {
-        kind: ProviderKind::Codex,
-        label: CODEX_LABEL.into(),
-        protocol: CODEX_PROTOCOL.into(),
-        available: true,
+    available_provider_info(
+        ProviderKind::Codex,
+        (CODEX_LABEL, CODEX_PROTOCOL),
         version,
         default_model,
         models,
-        native_steer: true,
-        native_compact: true,
-        auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Codex),
-        stale: None,
-        checked_at: None,
-    }
+        true,
+        true,
+    )
 }
 
 async fn probe_codex_models(bin: &Path) -> Vec<ModelInfo> {

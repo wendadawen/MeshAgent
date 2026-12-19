@@ -21,12 +21,11 @@ use crate::acp::models::{
 use crate::acp::prompt::ActivePrompt;
 use crate::acp::question_flow::PendingQuestion;
 use crate::process::{redact_mcp_secrets, utf8_path};
+use crate::redact::build_mcp_redactor;
 use crate::session_kit::{
     ConnSlot, LiveProcess, PendingMap, TurnFlags, emit_turn_finished, publish_external_id,
 };
-use crate::stdio::jsonrpc::{
-    JsonRpcClient, JsonRpcLaunch, RpcFailure, RpcResponseWaiter, mcp_redactor,
-};
+use crate::stdio::jsonrpc::{JsonRpcClient, JsonRpcLaunch, RpcFailure, RpcResponseWaiter};
 use crate::traits::{DriverEvent, ProviderError};
 
 pub(super) use crate::acp::inbound::pump_inbound;
@@ -167,7 +166,6 @@ impl AcpState {
         }
 
         let (bin, args) = self.adapter.launch_command()?;
-        let launch_env = self.adapter.launch_env();
         let cwd_text = utf8_path(&self.cwd)?;
         let saved_id = self.external_id.lock().await.clone();
         let (rpc, init, guard) = JsonRpcClient::launch_with_init(
@@ -175,13 +173,13 @@ impl AcpState {
                 bin: &bin,
                 args: &args,
                 cwd: &self.cwd,
-                env: &launch_env,
+                env: &[],
                 init_params: json!({
                     "protocolVersion": 1,
                     "clientCapabilities": client_capabilities()
                 }),
                 timeout: INIT_TIMEOUT,
-                redactor: mcp_redactor(&self.mcp_servers),
+                redactor: Some(build_mcp_redactor(&self.mcp_servers)),
             },
             |rpc, inbound_rx| {
                 tokio::spawn(pump_inbound(Arc::clone(self), rpc, inbound_rx));
@@ -334,16 +332,10 @@ impl AcpState {
         Ok(SyncOutcome::Applied)
     }
 
-    pub(super) async fn cancel_pending_approvals(&self) {
-        for item in self.approvals.drain().await {
-            let _ = item.rpc.reply_ok(item.rpc_id, cancelled_outcome()).await;
-        }
-    }
-
-    pub(super) async fn cancel_pending_approvals_for(&self, rpc: &Arc<JsonRpcClient>) {
+    pub(super) async fn cancel_pending_approvals(&self, rpc: Option<&Arc<JsonRpcClient>>) {
         for item in self
             .approvals
-            .drain_if(|item| Arc::ptr_eq(&item.rpc, rpc))
+            .drain_matching(rpc, |item, target| Arc::ptr_eq(&item.rpc, target))
             .await
         {
             let _ = item.rpc.reply_ok(item.rpc_id, cancelled_outcome()).await;
@@ -451,4 +443,64 @@ pub(super) async fn open_or_load_session(
         .ok_or_else(|| ProviderError::Process("ACP session/new 未返回 sessionId".into()))?
         .to_string();
     Ok((sid, res, reset_reason))
+}
+
+#[cfg(test)]
+pub(super) struct StubAdapter;
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl AcpAdapter for StubAdapter {
+    fn kind(&self) -> mesh_protocol::ProviderKind {
+        mesh_protocol::ProviderKind::Agy
+    }
+
+    async fn probe(&self) -> (mesh_protocol::ProviderInfo, Vec<AcpModel>) {
+        (
+            crate::session_kit::unavailable_provider_info(
+                mesh_protocol::ProviderKind::Agy,
+                "Stub",
+                "ACP",
+            ),
+            Vec::new(),
+        )
+    }
+
+    fn launch_command(&self) -> Result<(PathBuf, Vec<String>), ProviderError> {
+        Err(ProviderError::Unavailable("test stub".into()))
+    }
+}
+
+#[cfg(test)]
+impl AcpState {
+    pub(super) fn for_test(
+        adapter: Arc<dyn AcpAdapter>,
+        permission: PermissionMode,
+        external_id: Option<&str>,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<DriverEvent>) {
+        let (events, rx) = mpsc::unbounded_channel();
+        let state = Arc::new(Self {
+            adapter,
+            cached_models: Arc::new(Mutex::new(Vec::new())),
+            cwd: std::env::temp_dir(),
+            mcp_servers: Vec::new(),
+            system_prompt: None,
+            events,
+            external_id: Mutex::new(external_id.map(str::to_owned)),
+            desired_model: Mutex::new(DesiredModel {
+                model: "default".into(),
+                effort: None,
+            }),
+            known_models: Mutex::new(Vec::new()),
+            permission: Mutex::new(permission),
+            conn: ConnSlot::default(),
+            ready_gate: Mutex::new(()),
+            approvals: PendingMap::default(),
+            questions: PendingMap::default(),
+            flags: TurnFlags::default(),
+            active_prompt: Mutex::new(None),
+            active_steer: Mutex::new(None),
+        });
+        (state, rx)
+    }
 }

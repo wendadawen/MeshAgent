@@ -204,6 +204,7 @@ pub(crate) fn encode_mcp_config(servers: &[ExternalMcpServer]) -> Option<String>
 }
 
 /// 启动 Claude Code 常驻进程所需的命令行参数上下文。
+#[derive(Default)]
 pub(crate) struct ClaudeLaunchArgs<'a> {
     pub resume_id: Option<&'a str>,
     pub model: &'a str,
@@ -260,32 +261,6 @@ pub(crate) fn build_claude_args_with_options(opts: &ClaudeLaunchArgs<'_>) -> Vec
         args.push(prompt.to_string());
     }
     args
-}
-
-#[cfg(test)]
-pub(crate) fn build_claude_args(
-    resume_id: Option<&str>,
-    model: &str,
-    effort: Option<&str>,
-    mcp_config_path: Option<&str>,
-    auto_compact_tokens: Option<&str>,
-    system_prompt: Option<&str>,
-) -> Vec<String> {
-    build_claude_args_with_options(&ClaudeLaunchArgs {
-        resume_id,
-        model,
-        effort,
-        mcp_config_path,
-        auto_compact_tokens,
-        system_prompt,
-        fast: false,
-        thinking: false,
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn result_error(detail: String) -> ErrorPayload {
-    result_error_with_code(&detail, None, &[])
 }
 
 pub(crate) fn result_error_with_code(

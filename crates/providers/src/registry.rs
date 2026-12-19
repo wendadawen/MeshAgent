@@ -46,6 +46,80 @@ impl<T> Drop for InflightGuard<T> {
     }
 }
 
+struct Singleflight<T> {
+    inflight: InflightMap<T>,
+    /// 每厂商最近一次发起的探测 `flight_id`，用于丢弃覆盖后迟到的旧航班结果。
+    latest: std::sync::Mutex<HashMap<ProviderKind, u64>>,
+}
+
+impl<T: Clone + Send + Sync + 'static> Singleflight<T> {
+    fn new() -> Self {
+        Self {
+            inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            latest: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn is_stale(&self, kind: ProviderKind, flight_id: u64) -> bool {
+        self.latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&kind)
+            .copied()
+            .is_some_and(|latest| latest != flight_id)
+    }
+
+    fn invalidate(&self, kind: ProviderKind, next_flight_id: &AtomicU64) {
+        let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        inflight.remove(&kind);
+        let next = next_flight_id.fetch_add(1, Ordering::SeqCst);
+        self.latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(kind, next);
+    }
+
+    fn ensure<Fut, F>(
+        &self,
+        state: Arc<RegistryState>,
+        kind: ProviderKind,
+        force_new: bool,
+        run: F,
+    ) -> watch::Receiver<Option<T>>
+    where
+        F: FnOnce(Arc<RegistryState>, u64) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = (T, bool)> + Send + 'static,
+    {
+        let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if !force_new && let Some((_, existing)) = inflight.get(&kind) {
+            return existing.clone();
+        }
+        let flight_id = state.next_flight_id.fetch_add(1, Ordering::SeqCst);
+        self.latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(kind, flight_id);
+        let (tx, rx) = watch::channel(None);
+        inflight.insert(kind, (flight_id, rx.clone()));
+        drop(inflight);
+        let guard = InflightGuard {
+            map: Arc::clone(&self.inflight),
+            kind,
+            id: flight_id,
+        };
+        tokio::spawn(async move {
+            let _guard = guard;
+            let (result, should_persist) = run(Arc::clone(&state), flight_id).await;
+            _guard.clear();
+            let _ = tx.send(Some(result));
+            if should_persist {
+                state.schedule_persist();
+            }
+        });
+        rx
+    }
+}
+
 struct RegistryState {
     cache_path: Option<PathBuf>,
     write_lock: Mutex<()>,
@@ -54,12 +128,8 @@ struct RegistryState {
     next_flight_id: AtomicU64,
     cache: Mutex<HashMap<ProviderKind, CachedProbe>>,
     quota_cache: Mutex<HashMap<ProviderKind, CachedQuota>>,
-    inflight_models: InflightMap<ProviderInfo>,
-    /// 每厂商最近一次发起的模型探测 `flight_id`，用于丢弃 `force_new` 覆盖后迟到的旧航班结果。
-    latest_model_flight: std::sync::Mutex<HashMap<ProviderKind, u64>>,
-    inflight_quotas: InflightMap<ProviderQuotaSnapshot>,
-    /// 每厂商最近一次发起的额度探测 `flight_id`，防止并发交错或刷新穿透后旧额度航班覆写缓存。
-    latest_quota_flight: std::sync::Mutex<HashMap<ProviderKind, u64>>,
+    model_flight: Singleflight<ProviderInfo>,
+    quota_flight: Singleflight<ProviderQuotaSnapshot>,
     last_snapshot: Mutex<Option<Vec<ProviderInfo>>>,
 }
 
@@ -79,10 +149,8 @@ impl RegistryState {
             next_flight_id: AtomicU64::new(1),
             cache: Mutex::new(models),
             quota_cache: Mutex::new(quotas),
-            inflight_models: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            latest_model_flight: std::sync::Mutex::new(HashMap::new()),
-            inflight_quotas: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            latest_quota_flight: std::sync::Mutex::new(HashMap::new()),
+            model_flight: Singleflight::new(),
+            quota_flight: Singleflight::new(),
             last_snapshot: Mutex::new(None),
         }
     }
@@ -198,13 +266,6 @@ impl ProviderRegistry {
             return;
         }
         self.state.persist_cache(target).await;
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn flush_persist_for_test(&self) {
-        let target = self.state.persist_seq.load(Ordering::SeqCst);
-        let mut rx = self.state.persisted_seq.subscribe();
-        let _ = rx.wait_for(|&done| done >= target).await;
     }
 
     /// 并发探测指定或全部已注册厂商的官方登录态、套餐与实时额度（支持并发合并、瞬态保旧与冷启秒出）。
@@ -323,7 +384,9 @@ impl ProviderRegistry {
             if let Some(driver) = self.drivers.get(kind).cloned() {
                 if force_refresh {
                     driver.invalidate_probe_caches().await;
-                    invalidate_quota_flight(&self.state, *kind);
+                    self.state
+                        .quota_flight
+                        .invalidate(*kind, &self.state.next_flight_id);
                 }
                 let (label, protocol) = driver.display_meta();
                 let rx = ensure_model_flight(Arc::clone(&self.state), *kind, driver, force_refresh);
@@ -372,51 +435,17 @@ fn ensure_model_flight(
     driver: Arc<dyn SessionDriver>,
     force_new: bool,
 ) -> watch::Receiver<Option<ProviderInfo>> {
-    let mut inflight = state
-        .inflight_models
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if !force_new && let Some((_, existing)) = inflight.get(&kind) {
-        return existing.clone();
-    }
-    let flight_id = state.next_flight_id.fetch_add(1, Ordering::SeqCst);
-    {
-        state
-            .latest_model_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(kind, flight_id);
-    }
-    let (tx, rx) = watch::channel(None);
-    inflight.insert(kind, (flight_id, rx.clone()));
-    drop(inflight);
-    let guard = InflightGuard {
-        map: Arc::clone(&state.inflight_models),
+    state.model_flight.ensure(
+        Arc::clone(&state),
         kind,
-        id: flight_id,
-    };
-    let task_state = Arc::clone(&state);
-    tokio::spawn(async move {
-        let _guard = guard;
-        let probed = tokio::time::timeout(MODEL_PROBE_TIMEOUT, driver.probe()).await;
-        let (result, should_persist) = {
+        force_new,
+        move |task_state, id| async move {
+            let probed = tokio::time::timeout(MODEL_PROBE_TIMEOUT, driver.probe()).await;
             let mut cache = task_state.cache.lock().await;
-            let is_stale = task_state
-                .latest_model_flight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&kind)
-                .copied()
-                .is_some_and(|latest| latest != flight_id);
+            let is_stale = task_state.model_flight.is_stale(kind, id);
             apply_model_probe(&mut cache, kind, driver.as_ref(), probed, is_stale)
-        };
-        _guard.clear();
-        let _ = tx.send(Some(result));
-        if should_persist {
-            task_state.schedule_persist();
-        }
-    });
-    rx
+        },
+    )
 }
 
 async fn probe_model_singleflight(
@@ -432,71 +461,23 @@ async fn probe_model_singleflight(
         .unwrap_or_else(|| crate::session_kit::unavailable_provider_info(kind, label, protocol))
 }
 
-fn invalidate_quota_flight(state: &RegistryState, kind: ProviderKind) {
-    let mut inflight = state
-        .inflight_quotas
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    inflight.remove(&kind);
-    let next = state.next_flight_id.fetch_add(1, Ordering::SeqCst);
-    state
-        .latest_quota_flight
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(kind, next);
-}
-
 fn ensure_quota_flight(
     state: Arc<RegistryState>,
     kind: ProviderKind,
     driver: Arc<dyn SessionDriver>,
     force_new: bool,
 ) -> watch::Receiver<Option<ProviderQuotaSnapshot>> {
-    let mut inflight = state
-        .inflight_quotas
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if !force_new && let Some((_, existing)) = inflight.get(&kind) {
-        return existing.clone();
-    }
-    let flight_id = state.next_flight_id.fetch_add(1, Ordering::SeqCst);
-    {
-        state
-            .latest_quota_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(kind, flight_id);
-    }
-    let (tx, rx) = watch::channel(None);
-    inflight.insert(kind, (flight_id, rx.clone()));
-    drop(inflight);
-    let guard = InflightGuard {
-        map: Arc::clone(&state.inflight_quotas),
+    state.quota_flight.ensure(
+        Arc::clone(&state),
         kind,
-        id: flight_id,
-    };
-    let task_state = Arc::clone(&state);
-    tokio::spawn(async move {
-        let _guard = guard;
-        let probed = tokio::time::timeout(QUOTA_PROBE_TIMEOUT, driver.probe_quota()).await;
-        let (result, should_persist) = {
+        force_new,
+        move |task_state, id| async move {
+            let probed = tokio::time::timeout(QUOTA_PROBE_TIMEOUT, driver.probe_quota()).await;
             let mut cache = task_state.quota_cache.lock().await;
-            let is_stale = task_state
-                .latest_quota_flight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&kind)
-                .copied()
-                .is_some_and(|latest| latest != flight_id);
+            let is_stale = task_state.quota_flight.is_stale(kind, id);
             apply_quota_probe(&mut cache, kind, probed, is_stale)
-        };
-        _guard.clear();
-        let _ = tx.send(Some(result));
-        if should_persist {
-            task_state.schedule_persist();
-        }
-    });
-    rx
+        },
+    )
 }
 
 async fn probe_quota_singleflight(

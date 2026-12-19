@@ -16,12 +16,15 @@ fn parses_auth_status_and_stream_rate_limits() {
     assert_eq!(parse_auth_status("not json"), None);
     assert_eq!(parse_auth_status(r#"{"authMethod":"oauth_token"}"#), None);
 
-    let buckets = parse_claude_rate_limits(&json!({
-        "rate_limits": {
-            "five_hour": { "used_percentage": 23.5, "resets_at": 1738425600 },
-            "seven_day": { "used_percentage": 41.2, "resets_at": 1738857600 }
-        }
-    }));
+    let buckets = parse_claude_rate_limits_with_overage(
+        &json!({
+            "rate_limits": {
+                "five_hour": { "used_percentage": 23.5, "resets_at": 1738425600 },
+                "seven_day": { "used_percentage": 41.2, "resets_at": 1738857600 }
+            }
+        }),
+        None,
+    );
     assert_eq!(buckets.len(), 2);
     assert_eq!(buckets[0].id.as_deref(), Some("five_hour"));
     assert_eq!(buckets[0].scope.as_deref(), Some("global"));
@@ -214,12 +217,15 @@ fn probe_failure_without_fresh_buckets_returns_transient_failure_and_filters_inv
     assert!(confirmed_none.buckets.is_empty());
 
     // 负数利用率必须被过滤，不产生脏桶。
-    let invalid = parse_claude_rate_limits(&json!({
-        "rate_limits": {
-            "five_hour": { "used_percentage": -5.0 },
-            "seven_day": { "utilization": -0.2 }
-        }
-    }));
+    let invalid = parse_claude_rate_limits_with_overage(
+        &json!({
+            "rate_limits": {
+                "five_hour": { "used_percentage": -5.0 },
+                "seven_day": { "utilization": -0.2 }
+            }
+        }),
+        None,
+    );
     assert!(invalid.is_empty());
 }
 

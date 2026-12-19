@@ -293,12 +293,6 @@ pub(crate) fn map_mcp_servers(servers: &[ExternalMcpServer]) -> Value {
     Value::Array(items)
 }
 
-/// 将 ACP `session/update` 通知参数转换为标准 `DriverEvent` 列表。
-#[cfg(test)]
-pub(crate) fn map_session_update(params: &Value) -> Vec<DriverEvent> {
-    map_session_update_with_state(params, true)
-}
-
 /// 将 ACP `session/update` 转为标准 `DriverEvent`；若终态更新缺少前置 `tool_call`，自动补发 `ToolStarted`。
 pub(crate) fn map_session_update_with_state(
     params: &Value,
