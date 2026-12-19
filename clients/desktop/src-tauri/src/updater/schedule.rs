@@ -1,11 +1,11 @@
-//! 桌面端后台静默更新调度：启动延迟检查、每小时轮询、窗口恢复节流与静默预下载至 `Ready` 态。
+//! 桌面端后台静默更新调度：启动期同步核对安装记录、每小时轮询、窗口恢复节流与静默预下载落盘。
 //!
-//! 全程复用 `UpdaterCore` 操作互斥锁，不与用户手动检查/安装冲突；
-//! 静默检查与预下载期间不向外发射 `Checking` / `Downloading` / `Error` 干扰用户，
-//! 仅在命中 `install_record` 防循环抑制时给出提示，或在预下载验签完成后发布 `Ready` 态。
+//! 后台静默任务支持被用户手动检查/安装即时抢占取消，绝不长期持锁吞掉手动操作；
+//! 静默检查失败不推进节流时间戳，静默预下载落盘缓存目录而非堆内存常驻。
 
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use mesh_updater::{
@@ -14,8 +14,12 @@ use mesh_updater::{
     load_install_record_in_dir, now_unix_ms, system_proxy_url,
 };
 use tauri::{AppHandle, Manager};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
+use super::cache::{
+    check_install_location_writable, cleanup_stale_update_cache, remove_cache_file,
+    update_cache_dir, write_update_cache,
+};
 use super::{
     PendingUpdate, UpdaterState, check_sources, configured_endpoints, download_update_bytes,
     is_configured, publish,
@@ -30,20 +34,62 @@ pub const PERIODIC_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// 窗口重新聚焦/休眠唤醒触发检查的最小节流间隔（15 分钟）。
 pub const RESUME_THROTTLE_MS: u64 = 15 * 60 * 1000;
 
+/// 抢占后台静默任务等待其释放锁的最长超时。
+const PREEMPT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// 后台调度器共享状态句柄。
 pub struct SchedulerHandle {
     started_ms: u64,
     last_check_ms: AtomicU64,
     resume_notify: Notify,
+    silent_active: AtomicBool,
+    silent_done: Notify,
+    cancel_tx: watch::Sender<u64>,
 }
 
 impl SchedulerHandle {
     fn new(started_ms: u64) -> Self {
+        let (cancel_tx, _) = watch::channel(0_u64);
         Self {
             started_ms,
             last_check_ms: AtomicU64::new(0),
             resume_notify: Notify::new(),
+            silent_active: AtomicBool::new(false),
+            silent_done: Notify::new(),
+            cancel_tx,
         }
+    }
+
+    fn subscribe_cancel(&self) -> watch::Receiver<u64> {
+        self.cancel_tx.subscribe()
+    }
+
+    /// 抢占当前正在执行的后台静默检查/预下载，并等待其释放操作锁。
+    async fn preempt_silent(&self) {
+        self.cancel_tx
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        if !self.silent_active.load(Ordering::Acquire) {
+            return;
+        }
+        let notified = self.silent_done.notified();
+        if !self.silent_active.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = tokio::time::timeout(PREEMPT_WAIT_TIMEOUT, notified).await;
+    }
+}
+
+/// 保证操作锁先于 `silent_done` 通知释放的守卫。
+struct SilentActiveGuard<'a, G> {
+    op_guard: Option<G>,
+    handle: &'a SchedulerHandle,
+}
+
+impl<G> Drop for SilentActiveGuard<'_, G> {
+    fn drop(&mut self) {
+        let _ = self.op_guard.take();
+        self.handle.silent_active.store(false, Ordering::Release);
+        self.handle.silent_done.notify_waiters();
     }
 }
 
@@ -54,7 +100,7 @@ pub(crate) enum SilentAction {
     Noop,
     /// 命中 `install_record` 防循环抑制，跳过预下载并提示用户手动处理。
     Suppress { message: String },
-    /// 静默预下载并验签至 `Ready` 态。
+    /// 静默预下载并落盘至 `Ready` 态。
     Prefetch,
 }
 
@@ -88,16 +134,16 @@ pub(crate) fn should_trigger_resume(now_ms: u64, last_check_ms: u64, started_ms:
     last_check_ms == 0 || now_ms.saturating_sub(last_check_ms) >= RESUME_THROTTLE_MS
 }
 
-/// 将静默预下载的结果转换为待发布状态与是否应保留预下载字节。
+/// 将静默预下载落盘的结果转换为待发布状态。
 pub(crate) fn apply_prefetch_result(
     current: String,
     version: String,
     notes: Option<String>,
-    result: Result<Vec<u8>, String>,
-) -> (Option<Vec<u8>>, Option<UpdateStateDto>) {
+    result: Result<PathBuf, String>,
+) -> (Option<PathBuf>, Option<UpdateStateDto>) {
     match result {
-        Ok(bytes) => (
-            Some(bytes),
+        Ok(path) => (
+            Some(path),
             Some(UpdateStateDto::Ready {
                 current,
                 version,
@@ -108,22 +154,23 @@ pub(crate) fn apply_prefetch_result(
     }
 }
 
-/// 在桌面端 `setup()` 阶段启动后台静默更新调度与启动期 `install_record` 自检。
+/// 在桌面端 `setup()` 阶段同步核对启动期 `install_record`、清理旧缓存并启动后台静默更新调度。
 pub fn start_background_scheduler(app: AppHandle) {
     let handle = Arc::new(SchedulerHandle::new(now_unix_ms()));
     app.manage(Arc::clone(&handle));
 
-    let startup_app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        inspect_install_record_on_startup(&startup_app).await;
-    });
+    // 在前端首次调用 mesh_update_state / mesh_update_check 前同步核对，消除启动竞态闪烁。
+    tauri::async_runtime::block_on(inspect_install_record_on_startup(&app));
+    cleanup_stale_update_cache(&app);
 
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(INITIAL_CHECK_DELAY).await;
-        run_silent_check_and_prefetch(&app, &handle).await;
+        // 若冷启动期间前端已手动检查成功，跳过 15 秒重复检查。
+        if handle.last_check_ms.load(Ordering::Relaxed) == 0 {
+            run_silent_check_and_prefetch(&app, &handle).await;
+        }
 
         let mut interval = tokio::time::interval(PERIODIC_CHECK_INTERVAL);
-        // 消耗首个立即触发的 tick，避免刚做完启动检查立刻重复一次。
         interval.tick().await;
         loop {
             tokio::select! {
@@ -140,6 +187,20 @@ pub fn start_background_scheduler(app: AppHandle) {
             }
         }
     });
+}
+
+/// 手动检查/安装前抢占可能正在运行的后台静默任务。
+pub(crate) async fn preempt_silent_task(app: &AppHandle) {
+    if let Some(handle) = app.try_state::<Arc<SchedulerHandle>>() {
+        handle.preempt_silent().await;
+    }
+}
+
+/// 手动或后台检查成功后刷新节流时间戳（失败时不刷新，恢复网络后可立即重试）。
+pub(crate) fn mark_checked(app: &AppHandle) {
+    if let Some(handle) = app.try_state::<Arc<SchedulerHandle>>() {
+        handle.last_check_ms.store(now_unix_ms(), Ordering::Relaxed);
+    }
 }
 
 /// 窗口重新聚焦或 macOS `Reopen` 时唤醒后台调度器（非阻塞，内部自动节流）。
@@ -181,21 +242,33 @@ async fn run_silent_check_and_prefetch(app: &AppHandle, handle: &SchedulerHandle
         return;
     }
     let state = app.state::<UpdaterState>();
-    let Some(_guard) = state.try_lock_operation() else {
+    let Some(op_guard) = state.try_lock_operation() else {
         return;
     };
-    handle.last_check_ms.store(now_unix_ms(), Ordering::Relaxed);
+    handle.silent_active.store(true, Ordering::Release);
+    let _silent_guard = SilentActiveGuard {
+        op_guard: Some(op_guard),
+        handle,
+    };
+    let mut cancel_rx = handle.subscribe_cancel();
 
     let current = app.package_info().version.to_string();
     let proxy = system_proxy_url();
     let base_endpoints = configured_endpoints(app);
-    let checked = check_sources(app, &base_endpoints, &cfg, proxy.as_ref()).await;
+    let checked = tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => return,
+        res = check_sources(app, &base_endpoints, &cfg, proxy.as_ref()) => res,
+    };
     let Ok((Some(mut update), winning_prefix)) = checked else {
-        if let Err(err) = checked {
+        if let Ok((None, _)) = checked {
+            handle.last_check_ms.store(now_unix_ms(), Ordering::Relaxed);
+        } else if let Err(err) = checked {
             tracing::debug!(error = %err, "后台静默检查更新失败，稍后自动重试");
         }
         return;
     };
+    handle.last_check_ms.store(now_unix_ms(), Ordering::Relaxed);
 
     let version = update.version.clone();
     let notes = update.body.clone().filter(|s| !s.trim().is_empty());
@@ -214,25 +287,53 @@ async fn run_silent_check_and_prefetch(app: &AppHandle, handle: &SchedulerHandle
             publish(app, &state, UpdateStateDto::Error { current, message });
         }
         SilentAction::Prefetch => {
+            if let Err(message) = check_install_location_writable() {
+                tracing::warn!(target = %version, "当前安装目录不可写，跳过后台静默预下载");
+                publish(app, &state, UpdateStateDto::Error { current, message });
+                return;
+            }
+            let Some(cache_dir) = update_cache_dir(app) else {
+                return;
+            };
             let original_url = update.download_url.clone();
-            let result = download_update_bytes(
-                &mut update,
-                winning_prefix.as_deref(),
-                &cfg,
-                proxy.as_ref(),
-                |_| {},
-            )
-            .await;
+            let downloaded = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => return,
+                res = download_update_bytes(
+                    &mut update,
+                    winning_prefix.as_deref(),
+                    &cfg,
+                    proxy.as_ref(),
+                    |_| {},
+                ) => res,
+            };
             update.download_url = original_url;
+            let result = match downloaded {
+                Ok(bytes) => {
+                    let ver = version.clone();
+                    tokio::task::spawn_blocking(move || {
+                        write_update_cache(&cache_dir, &ver, &bytes)
+                            .map_err(|err| format!("写入更新缓存失败: {err}"))
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(format!("写入更新缓存任务异常: {err}")))
+                }
+                Err(err) => Err(err),
+            };
             if let Err(ref err) = result {
                 tracing::warn!(version = %version, error = %err, "后台静默预下载失败，静默退回等待下次重试");
             }
-            let (ready_bytes, maybe_state) = apply_prefetch_result(current, version, notes, result);
-            if let Some(bytes) = ready_bytes {
+            let (ready_file, maybe_state) = apply_prefetch_result(current, version, notes, result);
+            if let Some(path) = ready_file {
+                if let Some(old) = state.take_pending()
+                    && old.ready_file.as_ref() != Some(&path)
+                {
+                    remove_cache_file(old.ready_file);
+                }
                 state.set_pending(Some(PendingUpdate {
                     update,
                     winning_prefix,
-                    ready_bytes: Some(bytes),
+                    ready_file: Some(path),
                 }));
                 if let Some(next_state) = maybe_state {
                     publish(app, &state, next_state);
@@ -263,12 +364,10 @@ mod tests {
             }
             other => panic!("expected Suppress, got {other:?}"),
         }
-        // 新版本号不被旧失败记录抑制
         assert_eq!(
             decide_silent_action(Some(&record), "0.7.0", "0.8.1", false, t0 + 1_000),
             SilentAction::Prefetch
         );
-        // 单次失败超过宽限期也触发抑制
         let grace_record = InstallRecord {
             from_version: "0.7.0".into(),
             target_version: "0.8.0".into(),
@@ -285,12 +384,10 @@ mod tests {
             ),
             SilentAction::Suppress { .. }
         ));
-        // 同版本已经预下载就绪时跳过重复下载
         assert_eq!(
             decide_silent_action(None, "0.7.0", "0.8.0", true, t0 + 1_000),
             SilentAction::Noop
         );
-        // 正常首次发现新版本触发静默预下载
         assert_eq!(
             decide_silent_action(None, "0.7.0", "0.8.0", false, t0 + 1_000),
             SilentAction::Prefetch
@@ -299,13 +396,14 @@ mod tests {
 
     #[test]
     fn prefetch_result_transitions_to_ready_or_stays_silent_on_error() {
-        let (bytes, state) = apply_prefetch_result(
+        let pkg = PathBuf::from("/tmp/mesh-update-0.8.0.bin");
+        let (path, state) = apply_prefetch_result(
             "0.7.0".into(),
             "0.8.0".into(),
             Some("修复若干问题".into()),
-            Ok(vec![1, 2, 3]),
+            Ok(pkg.clone()),
         );
-        assert_eq!(bytes, Some(vec![1, 2, 3]));
+        assert_eq!(path, Some(pkg));
         match state {
             Some(UpdateStateDto::Ready {
                 current,
@@ -319,13 +417,13 @@ mod tests {
             other => panic!("expected Ready, got {other:?}"),
         }
 
-        let (bytes_err, state_err) = apply_prefetch_result(
+        let (path_err, state_err) = apply_prefetch_result(
             "0.7.0".into(),
             "0.8.0".into(),
             Some("notes".into()),
             Err("network timeout".into()),
         );
-        assert!(bytes_err.is_none());
+        assert!(path_err.is_none());
         assert!(state_err.is_none());
     }
 
@@ -344,5 +442,23 @@ mod tests {
             started + 20_000,
             started
         ));
+    }
+
+    #[tokio::test]
+    async fn preempt_silent_cancels_inflight_watcher_and_waits_guard_drop() {
+        let handle = Arc::new(SchedulerHandle::new(0));
+        let mut rx = handle.subscribe_cancel();
+        handle.silent_active.store(true, Ordering::Release);
+        let h2 = Arc::clone(&handle);
+        let silent = tokio::spawn(async move {
+            let _guard = SilentActiveGuard {
+                op_guard: Some(()),
+                handle: &h2,
+            };
+            let _ = rx.changed().await;
+        });
+        handle.preempt_silent().await;
+        assert!(!handle.silent_active.load(Ordering::Acquire));
+        let _ = silent.await;
     }
 }

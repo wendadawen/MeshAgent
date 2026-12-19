@@ -2,17 +2,34 @@
 //! 此处仅封装 `tauri-plugin-notification` 展示与动作点击桥接。
 
 use mesh_connector::notify::{NotificationPayload, NotifyEngine, NotifyTarget};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::AppHandle;
 use tauri_plugin_notification::{ActionPerformed, ActiveNotification, NotificationExt};
 
-/// 跟踪移动端前台正在直视的 `(hub_id, session_id)`，用于静默同会话系统通知弹窗。
-#[derive(Default)]
+/// 跟踪移动端前台正在直视的 `(hub_id, session_id)` 与原生窗口焦点态，用于静默同会话系统通知弹窗。
 pub struct ActiveSessionTracker {
     current: Mutex<Option<(String, String)>>,
+    foreground_focused: AtomicBool,
+}
+
+impl Default for ActiveSessionTracker {
+    fn default() -> Self {
+        Self {
+            current: Mutex::new(None),
+            // 首次冷启动由系统直接进入前台且 Android 忽略首次 Resumed，默认置为聚焦；
+            // 未调用 set() 前 current 为 None，不会误静默任何后台启动通知。
+            foreground_focused: AtomicBool::new(true),
+        }
+    }
 }
 
 impl ActiveSessionTracker {
+    /// 由原生窗口焦点与生命周期事件更新前台聚焦态，避免后台冻结 WebView 残留旧会话导致误静默通知。
+    pub fn set_foreground_focused(&self, focused: bool) {
+        self.foreground_focused.store(focused, Ordering::Release);
+    }
+
     /// 同步前台正在查看的会话；任一参数为空或仅含空白时清空为未聚焦状态。
     pub fn set(&self, hub_id: Option<&str>, session_id: Option<&str>) {
         let next = match (hub_id.map(str::trim), session_id.map(str::trim)) {
@@ -24,8 +41,11 @@ impl ActiveSessionTracker {
         *self.current.lock().unwrap_or_else(|e| e.into_inner()) = next;
     }
 
-    /// 判断待展示通知是否命中当前前台正盯着的同一个 `(hub_id, session_id)`。
+    /// 判断待展示通知是否命中当前前台聚焦且正盯着的同一个 `(hub_id, session_id)`。
     pub fn is_active(&self, target: Option<&NotifyTarget>) -> bool {
+        if !self.foreground_focused.load(Ordering::Acquire) {
+            return false;
+        }
         let Some(target) = target else {
             return false;
         };
@@ -235,6 +255,35 @@ mod tests {
         ));
         active.clear_hub("hub-1");
         assert!(!active.is_active(
+            NotifyTarget::new("hub-1", Some("sess-a"), NotifyTargetKind::Done, None, None).as_ref()
+        ));
+
+        // 切入后台或失焦后，即便 WebView 未及时清空会话，原生聚焦守卫也必须放行通知。
+        active.set(Some("hub-1"), Some("sess-a"));
+        active.set_foreground_focused(false);
+        let bg_payload = NotificationPayload {
+            title: "审批".into(),
+            body: String::new(),
+            target: NotifyTarget::new(
+                "hub-1",
+                Some("sess-a"),
+                NotifyTargetKind::Approval,
+                None,
+                Some("ap-2"),
+            ),
+        };
+        assert!(
+            deliver_if_not_active(&engine, &active, bg_payload, |_, _| true).await,
+            "失焦或挂起后不得静默系统通知"
+        );
+        // 失焦期间前端迟到 set() 不得绕过原生聚焦守卫。
+        active.set(Some("hub-1"), Some("sess-a"));
+        assert!(!active.is_active(
+            NotifyTarget::new("hub-1", Some("sess-a"), NotifyTargetKind::Done, None, None).as_ref()
+        ));
+        // 恢复前台聚焦后重新静默同会话通知。
+        active.set_foreground_focused(true);
+        assert!(active.is_active(
             NotifyTarget::new("hub-1", Some("sess-a"), NotifyTargetKind::Done, None, None).as_ref()
         ));
         Ok(())

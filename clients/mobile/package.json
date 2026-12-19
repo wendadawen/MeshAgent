@@ -8,10 +8,7 @@
     "android:init": "tauri android init",
     "android:icons": "tauri icon src-tauri/icons/icon-manifest.json",
     "android:dev": "tauri android dev",
-    "android:build": "tauri android build --apk",
-    "ios:init": "tauri ios init",
-    "ios:dev": "tauri ios dev",
-    "ios:build": "tauri ios build"
+    "android:build": "tauri android build --apk"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.5.0"

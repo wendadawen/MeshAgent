@@ -6,7 +6,6 @@ mod editor;
 mod file_saves;
 pub mod local_hub;
 pub mod notify;
-mod quit_guard;
 pub mod updater;
 mod window_state;
 
@@ -94,8 +93,6 @@ pub fn run() {
         .register_uri_scheme_protocol(HTML_PREVIEW_SCHEME, move |_ctx, request| {
             build_html_preview_response(&protocol_preview, &request)
         });
-    #[cfg(target_os = "macos")]
-    let builder = builder.on_menu_event(quit_guard::handle_macos_menu_event);
     #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_notification::init());
     let app = builder
@@ -108,11 +105,6 @@ pub fn run() {
                 window_state.restore(&main_win);
             }
             app.manage(window_state);
-            #[cfg(target_os = "macos")]
-            {
-                let quit_guard = quit_guard::install_macos_quit_menu(app.handle())?;
-                app.manage(quit_guard);
-            }
             let notify = Arc::new(NotificationRelay::default());
             let notifier =
                 DesktopNotifier::init(app.handle(), Arc::clone(&hubs), Arc::clone(&notify));
@@ -147,9 +139,14 @@ pub fn run() {
                 if matches!(event, tauri::WindowEvent::Focused(true)) {
                     updater::notify_window_resumed(window.app_handle());
                 }
-                if let Some(ws) = window
-                    .app_handle()
-                    .try_state::<Arc<window_state::WindowStateManager>>()
+                #[cfg(target_os = "macos")]
+                let skip_window_state = HIDE_AFTER_FULLSCREEN.load(Ordering::SeqCst);
+                #[cfg(not(target_os = "macos"))]
+                let skip_window_state = false;
+                if !skip_window_state
+                    && let Some(ws) = window
+                        .app_handle()
+                        .try_state::<Arc<window_state::WindowStateManager>>()
                 {
                     ws.handle_event(window, event);
                 }
@@ -198,18 +195,7 @@ pub fn run() {
 
     match app {
         Ok(app) => app.run(|handle, event| match event {
-            tauri::RunEvent::ExitRequested { code, .. } => {
-                #[cfg(target_os = "macos")]
-                if let Some(guard) = handle.try_state::<Arc<quit_guard::QuitGuardState>>() {
-                    let _ = guard.allow_exit_requested(code);
-                }
-                #[cfg(not(target_os = "macos"))]
-                let _ = code;
-                if let Some(ws) = handle.try_state::<Arc<window_state::WindowStateManager>>() {
-                    ws.flush_now();
-                }
-            }
-            tauri::RunEvent::Exit => {
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
                 if let Some(ws) = handle.try_state::<Arc<window_state::WindowStateManager>>() {
                     ws.flush_now();
                 }

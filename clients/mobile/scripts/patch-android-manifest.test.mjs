@@ -123,8 +123,10 @@ test("Android 原生保活、剪贴板与恢复安装源码满足关键不变量
     readFileSync(fileURLToPath(new URL(`../android-src/${name}`, import.meta.url)), "utf8");
 
   const keepAlive = readAndroidSrc("KeepAliveService.kt");
-  assert.match(keepAlive, /const val ACTION_STOP =/);
-  assert.match(keepAlive, /intent\.action == ACTION_STOP/);
+  assert.doesNotMatch(keepAlive, /ACTION_STOP/);
+  assert.match(keepAlive, /File\(ctx\.cacheDir, NET_WAKE_SOCK_NAME\)/);
+  assert.doesNotMatch(keepAlive, /ctx\.filesDir/);
+  assert.match(keepAlive, /Log\.w\(TAG,/);
   assert.match(keepAlive, /ServiceCompat\.STOP_FOREGROUND_REMOVE/);
   assert.match(keepAlive, /stopSelf\(/);
   assert.match(keepAlive, /stateGeneration/);
@@ -177,14 +179,18 @@ test("Android 原生保活、剪贴板与恢复安装源码满足关键不变量
 
   const apkUpdater = readAndroidSrc("ApkUpdater.kt");
   assert.match(apkUpdater, /endsWith\("\.apk"\)/);
-  const unknownSourcesBlock = apkUpdater.slice(apkUpdater.indexOf("private fun openUnknownSourcesSettings()"));
+  const unknownSourcesBlock = apkUpdater.slice(
+    apkUpdater.indexOf("private fun openUnknownSourcesSettings(): Boolean"),
+  );
   assert.match(unknownSourcesBlock, /activity\.isFinishing \|\| activity\.isDestroyed/);
+  assert.match(unknownSourcesBlock, /Log\.w\(TAG,/);
+  assert.match(apkUpdater, /if \(!openUnknownSourcesSettings\(\)\)/);
   assert.match(apkUpdater, /private val webView: WebView/);
   assert.match(apkUpdater, /Executors\.newSingleThreadExecutor/);
   assert.match(apkUpdater, /worker\.execute/);
   assert.match(apkUpdater, /worker\.shutdownNow\(\)/);
   assert.match(apkUpdater, /webView\.post/);
-  assert.match(apkUpdater, /evaluateJavascript/);
+  assert.doesNotMatch(apkUpdater, /mesh-apk-install-error/);
   const resumeBlock = apkUpdater.slice(
     apkUpdater.indexOf("fun onHostResume()"),
     apkUpdater.indexOf("fun destroy()"),
@@ -213,6 +219,7 @@ android {
 `;
   const once = patchBuildGradleKts(sampleTauri213);
   assert.match(once, /MESH_SKIP_GRADLE_RUST_BUILD/);
+  assert.match(once, /rustTaskAbi/);
   assert.match(once, /libmesh_mobile_lib\.so/);
   assert.match(once, /lintVital/);
   assert.match(once, /MESH_ANDROID_MINIFY/);
@@ -222,9 +229,11 @@ android {
   assert.doesNotMatch(once, /onlyIf/);
   assert.equal(patchBuildGradleKts(once), once);
 
-  const sampleLegacyAgp = 'android { buildTypes { getByName("release") { isMinifyEnabled = true } } }\n';
-  const legacyOnce = patchBuildGradleKts(sampleLegacyAgp);
-  assert.match(legacyOnce, /isMinifyEnabled = providers\.environmentVariable\("MESH_ANDROID_MINIFY"\)\.orNull == "1"/);
-  assert.doesNotMatch(legacyOnce, /isMinifyEnabled = true/);
-  assert.equal(patchBuildGradleKts(legacyOnce), legacyOnce);
+  assert.throws(
+    () =>
+      patchMainActivityKt(
+        "package dev.meshagent.mobile\nclass MainActivity : TauriActivity() {\n  // MESHAGENT_ANDROID_BRIDGES\n}\n",
+      ),
+    /桥接块标记不完整/,
+  );
 });

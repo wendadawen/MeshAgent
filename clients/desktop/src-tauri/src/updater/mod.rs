@@ -1,12 +1,17 @@
 //! 桌面端应用内自动更新薄适配层：复用 `mesh-updater` 状态机、操作互斥锁、配置与资产白名单，
-//! 此处仅保留 `tauri-plugin-updater` 下载安装与托管 Hub 停机重启。
+//! 此处仅保留 `tauri-plugin-updater` 下载安装、磁盘缓存与托管 Hub 停机重启。
 
+mod cache;
+mod install;
 mod schedule;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use mesh_connector::BRIDGE_EVENT_NAME;
 use mesh_protocol::{ErrorCode, ErrorPayload};
+#[cfg(windows)]
+use mesh_updater::clear_install_record_in_dir;
 use mesh_updater::{
     SetUpdateConfigInput, UpdateStateDto, UpdaterConfig, UpdaterConfigDto, UpdaterCore,
     apply_config_in_dir, apply_mirror_prefix, build_check_attempts, build_download_attempts,
@@ -18,6 +23,12 @@ use tauri::{AppHandle, Emitter, Manager, State, Url};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::commands::DesktopState;
+use cache::{
+    check_install_location_writable, remove_cache_file, update_cache_dir, write_update_cache,
+};
+use install::install_blocking;
+#[cfg(windows)]
+use install::install_on_windows;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
@@ -25,12 +36,22 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 pub struct PendingUpdate {
     update: Update,
     winning_prefix: Option<String>,
-    ready_bytes: Option<Vec<u8>>,
+    /// 已预下载落盘的更新包路径（避免整包常驻堆内存与安装时 `clone()`）。
+    ready_file: Option<PathBuf>,
 }
 
 impl PendingUpdate {
     pub(crate) fn is_ready_for(&self, version: &str) -> bool {
-        self.ready_bytes.is_some() && self.update.version == version
+        self.update.version == version && self.ready_file.as_ref().is_some_and(|p| p.is_file())
+    }
+
+    fn ready_summary(&self) -> Option<(String, Option<String>)> {
+        if self.ready_file.as_ref().is_some_and(|p| p.is_file()) {
+            let notes = self.update.body.clone().filter(|s| !s.trim().is_empty());
+            Some((self.update.version.clone(), notes))
+        } else {
+            None
+        }
     }
 }
 
@@ -230,9 +251,12 @@ pub async fn mesh_update_check(
             },
         ));
     }
+    // 抢占正在后台静默检查/预下载的任务，绝不因后台持锁静默吞掉用户手动点击。
+    schedule::preempt_silent_task(&app).await;
     let Some(_guard) = state.try_lock_operation() else {
         return Ok(state.snapshot(&current));
     };
+    let existing_ready = state.with_pending(|p| p.and_then(PendingUpdate::ready_summary));
     publish(
         &app,
         &state,
@@ -247,8 +271,23 @@ pub async fn mesh_update_check(
     let base_endpoints = configured_endpoints(&app);
     let checked = check_sources(&app, &base_endpoints, &cfg, proxy.as_ref()).await;
     let (maybe_update, winning_prefix) = match checked {
-        Ok(res) => res,
+        Ok(res) => {
+            schedule::mark_checked(&app);
+            res
+        }
         Err(raw) => {
+            // 离线或网络临时失败时，若磁盘已有就绪安装包，恢复 Ready 态而不破坏可安装状态。
+            if let Some((version, notes)) = existing_ready {
+                return Ok(publish(
+                    &app,
+                    &state,
+                    UpdateStateDto::Ready {
+                        current,
+                        version,
+                        notes,
+                    },
+                ));
+            }
             let message = if raw.contains("Could not fetch a valid release JSON") {
                 "未获取到更新清单（仓库尚未发布正式版本，或网络不可达）".into()
             } else {
@@ -262,13 +301,15 @@ pub async fn mesh_update_check(
         }
     };
     let Some(update) = maybe_update else {
-        state.set_pending(None);
+        if let Some(old) = state.take_pending() {
+            remove_cache_file(old.ready_file);
+        }
         return Ok(publish(&app, &state, UpdateStateDto::UpToDate { current }));
     };
 
     let version = update.version.clone();
     let notes = update.body.clone().filter(|s| !s.trim().is_empty());
-    // 同版本已在后台静默预下载就绪时，保留缓存字节并直接回到 Ready 态。
+    // 同版本已在后台静默预下载落盘就绪时，保留缓存文件并直接回到 Ready 态。
     if state.with_pending(|p| p.is_some_and(|item| item.is_ready_for(&version))) {
         return Ok(publish(
             &app,
@@ -280,10 +321,13 @@ pub async fn mesh_update_check(
             },
         ));
     }
+    if let Some(old) = state.take_pending() {
+        remove_cache_file(old.ready_file);
+    }
     state.set_pending(Some(PendingUpdate {
         update,
         winning_prefix,
-        ready_bytes: None,
+        ready_file: None,
     }));
     Ok(publish(
         &app,
@@ -302,6 +346,7 @@ pub async fn mesh_update_install(
     state: State<'_, UpdaterState>,
     desktop: State<'_, DesktopState>,
 ) -> Result<Option<String>, ErrorPayload> {
+    schedule::preempt_silent_task(&app).await;
     let Some(_guard) = state.try_lock_operation() else {
         return Ok(None);
     };
@@ -309,7 +354,7 @@ pub async fn mesh_update_install(
     let Some(PendingUpdate {
         mut update,
         winning_prefix,
-        ready_bytes,
+        mut ready_file,
     }) = state.take_pending()
     else {
         return Err(ErrorPayload::new(
@@ -317,8 +362,22 @@ pub async fn mesh_update_install(
             "没有待安装的新版本，请先检查更新",
         ));
     };
+    let original_url = update.download_url.clone();
+    let restore = |mut u: Update, cached: Option<PathBuf>| {
+        u.download_url = original_url.clone();
+        state.set_pending(Some(PendingUpdate {
+            update: u,
+            winning_prefix: winning_prefix.clone(),
+            ready_file: cached,
+        }));
+    };
+    if let Err(msg) = check_install_location_writable() {
+        restore(update, ready_file);
+        return Err(fail(&app, &state, current, ErrorCode::Storage, msg));
+    }
     let base_endpoints = configured_endpoints(&app);
     if !is_allowed_endpoint_download(&base_endpoints, &update.download_url) {
+        remove_cache_file(ready_file);
         return Err(fail(
             &app,
             &state,
@@ -332,58 +391,34 @@ pub async fn mesh_update_install(
     let dir = app.path().app_data_dir().ok();
     let cfg = load_config_in_dir(dir.as_deref()).await;
     let proxy = system_proxy_url();
-    let original_url = update.download_url.clone();
-    let restore = |mut u: Update, cached: Option<Vec<u8>>| {
-        u.download_url = original_url.clone();
-        state.set_pending(Some(PendingUpdate {
-            update: u,
-            winning_prefix: winning_prefix.clone(),
-            ready_bytes: cached,
-        }));
-    };
-    let bytes = match ready_bytes {
-        Some(cached) => cached,
-        None => {
-            let emit_progress = |percent| {
-                publish(
-                    &app,
-                    &state,
-                    UpdateStateDto::Downloading {
-                        current: current.clone(),
-                        version: version.clone(),
-                        percent,
-                    },
-                );
-            };
-            match download_update_bytes(
-                &mut update,
-                winning_prefix.as_deref(),
-                &cfg,
-                proxy.as_ref(),
-                emit_progress,
-            )
-            .await
-            {
-                Ok(b) => b,
-                Err(msg) => {
-                    restore(update, None);
-                    return Err(fail(&app, &state, current, ErrorCode::Transport, msg));
-                }
-            }
+    let bytes = match load_or_download_bytes(
+        DownloadContext {
+            app: &app,
+            state: &state,
+            current: &current,
+            version: &version,
+            winning_prefix: winning_prefix.as_deref(),
+            cfg: &cfg,
+            proxy: proxy.as_ref(),
+        },
+        &mut update,
+        &mut ready_file,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(msg) => {
+            restore(update, None);
+            return Err(fail(&app, &state, current, ErrorCode::Transport, msg));
         }
     };
 
-    if let Err(err) =
-        record_install_attempt_in_dir(dir.as_deref(), &current, &version, now_unix_ms()).await
-    {
-        tracing::warn!(error = %err, "写入更新安装记录失败，继续执行安装");
-    }
     publish(
         &app,
         &state,
         UpdateStateDto::Installing {
             current: current.clone(),
-            version,
+            version: version.clone(),
         },
     );
     // 停机、安装与重启期间持闸门阻止 mesh_start_local_hub 复活旧版 Hub；失败时自动释放回滚。
@@ -391,14 +426,36 @@ pub async fn mesh_update_install(
     let mut gate = Some(desktop.local_hub.enter_update_gate());
     #[cfg(not(windows))]
     let gate = Some(desktop.local_hub.enter_update_gate());
-    let install_bytes = bytes.clone();
+    // 非 Windows 在替换磁盘安装包前先预解析内嵌 Hub 二进制与复用态 PID，避免覆盖后路径失效。
+    #[cfg(not(windows))]
+    let stop_plan = desktop.local_hub.prepare_embedded_stop().await;
+
     #[cfg(windows)]
     let (restored_update, installed) = {
         let stopped = desktop.local_hub.stop_embedded_for_update().await;
+        let record_dir = dir.clone();
+        let current_ver = current.clone();
+        let target_ver = version.clone();
         install_on_windows(
             stopped,
             update,
-            |u| install_blocking(u, install_bytes),
+            |u| async move {
+                if let Err(err) = record_install_attempt_in_dir(
+                    record_dir.as_deref(),
+                    &current_ver,
+                    &target_ver,
+                    now_unix_ms(),
+                )
+                .await
+                {
+                    tracing::warn!(error = %err, "写入更新安装记录失败，继续执行安装");
+                }
+                let (returned, res) = install_blocking(u, bytes).await;
+                if res.is_err() {
+                    clear_install_record_in_dir(record_dir.as_deref()).await;
+                }
+                (returned, res)
+            },
             || {
                 gate.take();
             },
@@ -408,20 +465,31 @@ pub async fn mesh_update_install(
     };
     #[cfg(not(windows))]
     let (restored_update, installed) = {
-        let (returned, res) = install_blocking(update, install_bytes).await;
+        let (returned, res) = install_blocking(update, bytes).await;
         (returned, res.map_err(|err| format!("安装更新失败: {err}")))
     };
     if let Err(message) = installed {
         drop(gate);
+        let keep_cache = !message.to_ascii_lowercase().contains("signature");
+        if !keep_cache {
+            remove_cache_file(ready_file.take());
+        }
         if let Some(u) = restored_update {
-            let keep_cache = !message.to_ascii_lowercase().contains("signature");
-            restore(u, keep_cache.then_some(bytes));
+            restore(u, ready_file);
         }
         return Err(fail(&app, &state, current, ErrorCode::Storage, message));
     }
+    remove_cache_file(ready_file);
     #[cfg(not(windows))]
-    if let Err(err) = desktop.local_hub.stop_embedded_for_update().await {
-        tracing::warn!("更新已安装，重启前停止内嵌 Hub 失败: {err}");
+    {
+        if let Err(err) =
+            record_install_attempt_in_dir(dir.as_deref(), &current, &version, now_unix_ms()).await
+        {
+            tracing::warn!(error = %err, "写入更新安装记录失败，继续重启");
+        }
+        if let Err(err) = desktop.local_hub.stop_embedded_with_plan(stop_plan).await {
+            tracing::warn!("更新已安装，重启前停止内嵌 Hub 失败: {err}");
+        }
     }
     if let Some(g) = gate {
         g.commit();
@@ -429,119 +497,56 @@ pub async fn mesh_update_install(
     app.restart();
 }
 
-async fn install_blocking(update: Update, bytes: Vec<u8>) -> (Option<Update>, Result<(), String>) {
-    match tokio::task::spawn_blocking(move || {
-        let res = update.install(&bytes).map_err(|err| err.to_string());
-        (update, res)
-    })
-    .await
-    {
-        Ok((update, res)) => (Some(update), res),
-        Err(err) => (None, Err(format!("安装任务异常中止: {err}"))),
-    }
+struct DownloadContext<'a> {
+    app: &'a AppHandle,
+    state: &'a UpdaterState,
+    current: &'a str,
+    version: &'a str,
+    winning_prefix: Option<&'a str>,
+    cfg: &'a UpdaterConfig,
+    proxy: Option<&'a Url>,
 }
 
-#[cfg(any(windows, test))]
-async fn install_on_windows<T, IFut, RFut>(
-    stopped: Result<bool, String>,
-    update: T,
-    install: impl FnOnce(T) -> IFut,
-    release_gate: impl FnOnce(),
-    restart: impl FnOnce() -> RFut,
-) -> (Option<T>, Result<(), String>)
-where
-    IFut: Future<Output = (Option<T>, Result<(), String>)>,
-    RFut: Future<Output = Result<(), String>>,
-{
-    let stopped = match stopped {
-        Ok(stopped) => stopped,
-        Err(err) => {
-            release_gate();
-            return (Some(update), Err(format!("安装前停止内嵌 Hub 失败: {err}")));
-        }
-    };
-    let (returned, result) = install(update).await;
-    if let Err(err) = result {
-        release_gate();
-        let mut message = format!("安装更新失败: {err}");
-        if stopped && let Err(err) = restart().await {
-            message.push_str(&format!("；恢复内嵌 Hub 失败: {err}"));
-        }
-        return (returned, Err(message));
-    }
-    (returned, Ok(()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::install_on_windows;
-
-    #[tokio::test]
-    async fn windows_install_restores_only_the_hub_stopped_by_this_attempt() {
-        use std::cell::Cell;
-
-        for stopped in [false, true] {
-            for installed in [false, true] {
-                let mut restarted = false;
-                let released = Cell::new(false);
-                let (pending, result) = install_on_windows(
-                    Ok(stopped),
-                    "待安装",
-                    |u| async move {
-                        (
-                            Some(u),
-                            if installed {
-                                Ok(())
-                            } else {
-                                Err("磁盘不足".into())
-                            },
-                        )
-                    },
-                    || {
-                        released.set(true);
-                    },
-                    || async {
-                        assert!(released.get(), "恢复 Hub 前必须先释放更新闸门");
-                        restarted = true;
-                        Ok(())
-                    },
-                )
-                .await;
-                assert_eq!(pending, Some("待安装"));
-                assert_eq!(released.get(), !installed);
-                assert_eq!(restarted, stopped && !installed);
-                assert_eq!(result.is_ok(), installed);
+async fn load_or_download_bytes(
+    ctx: DownloadContext<'_>,
+    update: &mut Update,
+    ready_file: &mut Option<PathBuf>,
+) -> Result<Vec<u8>, String> {
+    if let Some(path) = ready_file.as_ref() {
+        let path_clone = path.clone();
+        match tokio::task::spawn_blocking(move || std::fs::read(&path_clone)).await {
+            Ok(Ok(bytes)) if !bytes.is_empty() => return Ok(bytes),
+            _ => {
+                remove_cache_file(ready_file.take());
             }
         }
-        let mut released = false;
-        let (_, result) = install_on_windows(
-            Ok(true),
-            (),
-            |u| async move { (Some(u), Err("磁盘不足".into())) },
-            || {
-                released = true;
-            },
-            || async { Err("端口占用".into()) },
-        )
-        .await;
-        assert!(released);
-        assert!(matches!(result, Err(msg) if msg.contains("磁盘不足") && msg.contains("端口占用")));
-        let mut attempted = false;
-        let mut released = false;
-        let (pending, result) = install_on_windows(
-            Err("无法停止".into()),
-            "待安装",
-            |_| async {
-                attempted = true;
-                (None, Ok(()))
-            },
-            || {
-                released = true;
-            },
-            || async { Ok(()) },
-        )
-        .await;
-        assert!(result.is_err() && !attempted && released);
-        assert_eq!(pending, Some("待安装"));
     }
+    let current_owned = ctx.current.to_owned();
+    let version_owned = ctx.version.to_owned();
+    let bytes = download_update_bytes(update, ctx.winning_prefix, ctx.cfg, ctx.proxy, |percent| {
+        publish(
+            ctx.app,
+            ctx.state,
+            UpdateStateDto::Downloading {
+                current: current_owned.clone(),
+                version: version_owned.clone(),
+                percent,
+            },
+        );
+    })
+    .await?;
+    let Some(cache_dir) = update_cache_dir(ctx.app) else {
+        return Ok(bytes);
+    };
+    let ver = ctx.version.to_owned();
+    let (bytes, saved) = tokio::task::spawn_blocking(move || {
+        let saved = write_update_cache(&cache_dir, &ver, &bytes).ok();
+        (bytes, saved)
+    })
+    .await
+    .map_err(|err| format!("写入更新缓存任务异常: {err}"))?;
+    if let Some(path) = saved {
+        *ready_file = Some(path);
+    }
+    Ok(bytes)
 }

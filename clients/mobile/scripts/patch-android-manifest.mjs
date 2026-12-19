@@ -25,12 +25,19 @@ const SKIP_DUP_RUST_START = "// MESHAGENT_SKIP_DUP_RUST";
 const SKIP_DUP_RUST_END = "// MESHAGENT_SKIP_DUP_RUST_END";
 const RELEASE_MINIFY_EXPR = 'providers.environmentVariable("MESH_ANDROID_MINIFY").orNull == "1"';
 
-// 1. tauri android build 在调用 Gradle 前已编译并软链 libmesh_mobile_lib.so，跳过 Gradle 二次重编（tauri#15910）。
+// 1. tauri android build 在调用 Gradle 前已编译并软链 libmesh_mobile_lib.so，按 ABI 精确跳过 Gradle 二次重编（tauri#15910）。
 // 2. CI 正式打包时跳过耗时的 lintVital 静态分析（不改变 APK 产物字节，节省约 25-35s）。
 const SKIP_DUP_RUST_BLOCK = `${SKIP_DUP_RUST_START}
 if (providers.environmentVariable("MESH_SKIP_GRADLE_RUST_BUILD").orNull == "1") {
-    if (layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libmesh_mobile_lib.so").asFile.exists()) {
-        tasks.matching { it.name.startsWith("rustBuild") && it.name.endsWith("Release") }.configureEach {
+    val rustTaskAbi = mapOf(
+        "rustBuildArm64Release" to "arm64-v8a",
+        "rustBuildArmRelease" to "armeabi-v7a",
+        "rustBuildX86_64Release" to "x86_64",
+        "rustBuildX86Release" to "x86",
+    )
+    tasks.matching { it.name in rustTaskAbi }.configureEach {
+        val abi = rustTaskAbi.getValue(name)
+        if (layout.projectDirectory.file("src/main/jniLibs/\$abi/libmesh_mobile_lib.so").asFile.exists()) {
             enabled = false
         }
     }
@@ -253,13 +260,15 @@ export function patchMainActivityKt(rawSource) {
   // 若已注入块标记，就地替换以支持升级后重新执行脚本刷新桥接代码。
   const startIdx = source.indexOf(`    ${BRIDGE_START}`);
   const endIdx = source.indexOf(BRIDGE_END);
+  const hasStart = source.includes(BRIDGE_START);
+  const hasEnd = source.includes(BRIDGE_END);
   if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
     source =
       source.slice(0, startIdx) +
       MAIN_ACTIVITY_BRIDGES +
       source.slice(endIdx + BRIDGE_END.length);
-  } else if (source.includes(BRIDGE_START)) {
-    return source;
+  } else if (hasStart || hasEnd) {
+    throw new Error("patch-android-manifest: MainActivity.kt 桥接块标记不完整或缩进不匹配");
   }
   for (const importLine of [
     "import android.content.Intent",
@@ -302,12 +311,10 @@ export function patchMainActivityKt(rawSource) {
 
 export function patchBuildGradleKts(rawSource) {
   // 业务逻辑全部在 Rust 与 WebView 中，默认关闭 R8 全量字节码裁剪（节省约 40-50s），需要时可通过 MESH_ANDROID_MINIFY=1 开启。
-  let source = rawSource
-    .replace(
-      /optimization\s*\{\s*enable\s*=\s*true\s*\}/,
-      `optimization {\n               enable = ${RELEASE_MINIFY_EXPR}\n            }`,
-    )
-    .replace(/\bisMinifyEnabled\s*=\s*true\b/, `isMinifyEnabled = ${RELEASE_MINIFY_EXPR}`);
+  let source = rawSource.replace(
+    /optimization\s*\{\s*enable\s*=\s*true\s*\}/,
+    `optimization {\n               enable = ${RELEASE_MINIFY_EXPR}\n            }`,
+  );
   const startIdx = source.indexOf(SKIP_DUP_RUST_START);
   const endIdx = source.indexOf(SKIP_DUP_RUST_END);
   if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
@@ -316,6 +323,9 @@ export function patchBuildGradleKts(rawSource) {
       SKIP_DUP_RUST_BLOCK +
       source.slice(endIdx + SKIP_DUP_RUST_END.length)
     );
+  }
+  if (startIdx !== -1 || endIdx !== -1) {
+    throw new Error("patch-android-manifest: build.gradle.kts 跳过重复编译块标记不完整");
   }
   const trimmed = source.replace(/\s*$/, "");
   return `${trimmed}\n\n${SKIP_DUP_RUST_BLOCK}\n`;

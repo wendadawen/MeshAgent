@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.util.Log
 import android.webkit.WebView
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -30,8 +31,8 @@ import java.util.concurrent.Executors
  */
 class KeepAliveService : Service() {
     companion object {
+        private const val TAG = "MeshKeepAlive"
         const val ACTION_START = "dev.meshagent.mobile.action.KEEP_ALIVE_START"
-        const val ACTION_STOP = "dev.meshagent.mobile.action.KEEP_ALIVE_STOP"
 
         private const val CHANNEL_ID = "meshagent_keepalive"
         private const val NOTIFICATION_ID = 41001
@@ -83,8 +84,11 @@ class KeepAliveService : Service() {
         private fun signalNativeNetworkWake() {
             val ctx = appContext ?: return
             networkWakeExecutor.execute {
-                val sockFile = File(ctx.filesDir, NET_WAKE_SOCK_NAME)
-                if (!sockFile.exists()) return@execute
+                val sockFile = File(ctx.cacheDir, NET_WAKE_SOCK_NAME)
+                if (!sockFile.exists()) {
+                    Log.w(TAG, "原生切网唤醒套接字不存在: ${sockFile.absolutePath}")
+                    return@execute
+                }
                 try {
                     LocalSocket(LocalSocket.SOCKET_STREAM).use { sock ->
                         sock.connect(
@@ -94,8 +98,8 @@ class KeepAliveService : Service() {
                             ),
                         )
                     }
-                } catch (_: Exception) {
-                    // 进程尚未初始化监听套接字或正退出时安全忽略
+                } catch (err: Exception) {
+                    Log.w(TAG, "连接原生切网唤醒套接字失败: ${err.message}", err)
                 }
             }
         }
@@ -264,14 +268,6 @@ class KeepAliveService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
             stopForegroundAndSelf(startId)
-            return START_NOT_STICKY
-        }
-        if (intent.action == ACTION_STOP) {
-            ++stateGeneration
-            desiredRunning = false
-            latestTitle = DEFAULT_TITLE
-            latestText = DEFAULT_TEXT
-            stopForegroundAndSelf(null)
             return START_NOT_STICKY
         }
 

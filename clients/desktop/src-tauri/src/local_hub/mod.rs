@@ -39,6 +39,13 @@ pub struct LocalHubOptions {
     pub graceful_stop_timeout: Option<Duration>,
 }
 
+/// 更新安装前预解析出的内嵌 Hub 停服计划（避免磁盘覆盖安装包后再反查可执行路径失败）。
+#[derive(Debug, Default)]
+pub struct EmbeddedStopPlan {
+    target: String,
+    verified_reused: Option<(u32, PathBuf)>,
+}
+
 /// 同机 Hub 管理器。
 #[derive(Debug)]
 pub struct LocalHub {
@@ -226,47 +233,78 @@ impl LocalHub {
         .await;
     }
 
-    /// 应用内自动更新安装/重启前优雅停止本应用包内嵌的同机 Hub：
-    /// 若 `self.child` 存在则优雅停止它；若处于重启复用态（`self.child` 为 `None`），
-    /// 则读取 `data_dir/server.json` 中的 `pid` 并核对可执行文件路径是否严格匹配本应用包内嵌副本，
-    /// 确认匹配后才发送优雅停机信号并等待退出与端口释放，绝不误杀外部独立安装的 `mesh-server`。
-    /// 仅在本次确实停止了内嵌副本时返回 true，供安装失败时决定是否需要恢复。
-    pub async fn stop_embedded_for_update(&self) -> Result<bool, String> {
-        let _guard = self.start_lock.lock().await;
-        let meta = proc::read_server(&self.data_dir()?).await;
+    /// 在覆盖磁盘安装包之前预解析并核验内嵌 Hub 复用态 PID 与规范路径。
+    pub async fn prepare_embedded_stop(&self) -> EmbeddedStopPlan {
+        let Ok(dir) = self.data_dir() else {
+            return EmbeddedStopPlan::default();
+        };
+        let meta = proc::read_server(&dir).await;
         let target = meta.as_ref().map(proc::tcp_target).unwrap_or_default();
         let pid = meta.and_then(|meta| meta.pid);
         let embedded = self.embedded_server_bin();
+        let verified_reused = match (pid, embedded) {
+            (Some(pid), Some(bin)) => tokio::task::spawn_blocking(move || {
+                let canon = std::fs::canonicalize(&bin).ok()?;
+                stop::process_matches_canonical(pid, &canon).then_some((pid, canon))
+            })
+            .await
+            .ok()
+            .flatten(),
+            _ => None,
+        };
+        EmbeddedStopPlan {
+            target,
+            verified_reused,
+        }
+    }
+
+    /// 应用内自动更新安装/重启前优雅停止本应用包内嵌的同机 Hub（实时预解析后停服）。
+    pub async fn stop_embedded_for_update(&self) -> Result<bool, String> {
+        let plan = self.prepare_embedded_stop().await;
+        self.stop_embedded_with_plan(plan).await
+    }
+
+    /// 按预解析的停服计划停止内嵌 Hub：若托管子进程未退出，放回 `Child` 句柄绝不泄漏。
+    pub async fn stop_embedded_with_plan(&self, plan: EmbeddedStopPlan) -> Result<bool, String> {
+        let _guard = self.start_lock.lock().await;
         let managed = lock_child(&self.child)?.take();
         let graceful_timeout = self.graceful_stop_timeout();
-        let stopped = tokio::task::spawn_blocking(move || {
-            if let Some(mut child) = managed
-                && child.try_wait().map_err(|err| err.to_string())?.is_none()
-            {
-                stop::terminate_child_gracefully(&mut child, graceful_timeout);
-                return match child.try_wait() {
-                    Ok(Some(_)) => Ok(true),
-                    Ok(None) => Err("托管 Hub 未退出".to_owned()),
-                    Err(err) => Err(format!("确认托管 Hub 退出失败: {err}")),
-                };
+        let verified_reused = plan.verified_reused;
+        let (leftover_child, stop_res) = tokio::task::spawn_blocking(move || {
+            if let Some(mut child) = managed {
+                match child.try_wait() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        stop::terminate_child_gracefully(&mut child, graceful_timeout);
+                        return match child.try_wait() {
+                            Ok(Some(_)) => (None, Ok(true)),
+                            Ok(None) => (Some(child), Err("托管 Hub 未退出".to_owned())),
+                            Err(err) => {
+                                (Some(child), Err(format!("确认托管 Hub 退出失败: {err}")))
+                            }
+                        };
+                    }
+                    Err(err) => return (Some(child), Err(err.to_string())),
+                }
             }
-            let (Some(pid), Some(bin)) = (pid, embedded) else {
-                return Ok(false);
+            let Some((pid, expected_canon)) = verified_reused else {
+                return (None, Ok(false));
             };
-            if !stop::process_matches_executable(pid, &bin) {
-                return Ok(false);
+            tracing::info!(pid, path = %expected_canon.display(), "升级前优雅停止复用态内嵌同机 Hub");
+            stop::terminate_pid_gracefully(pid, &expected_canon, graceful_timeout);
+            if stop::is_pid_alive(pid) && stop::process_matches_canonical(pid, &expected_canon) {
+                return (None, Err(format!("内嵌 Hub（PID {pid}）未退出")));
             }
-            tracing::info!(pid, path = %bin.display(), "升级前优雅停止复用态内嵌同机 Hub");
-            stop::terminate_pid_gracefully(pid, &bin, graceful_timeout);
-            if stop::process_matches_executable(pid, &bin) {
-                return Err(format!("内嵌 Hub（PID {pid}）未退出"));
-            }
-            Ok(true)
+            (None, Ok(true))
         })
         .await
-        .map_err(|err| format!("停止内嵌 Hub 的任务失败: {err}"))??;
+        .map_err(|err| format!("停止内嵌 Hub 的任务失败: {err}"))?;
+        if let Some(child) = leftover_child {
+            *lock_child(&self.child)? = Some(child);
+        }
+        let stopped = stop_res?;
         if stopped {
-            proc::wait_port_released(&target, PORT_RELEASE_WAIT).await;
+            proc::wait_port_released(&plan.target, PORT_RELEASE_WAIT).await;
         }
         Ok(stopped)
     }

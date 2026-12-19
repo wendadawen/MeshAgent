@@ -54,18 +54,18 @@ fn register_notification_action_listener(
 #[cfg(unix)]
 const NET_WAKE_SOCK_NAME: &str = "net-wake.sock";
 
-/// 在应用私有数据目录建立仅本进程可访问的 Unix 域唤醒套接字：
+/// 在应用私有缓存目录建立仅本进程可访问的 Unix 域唤醒套接字：
 /// Android 后台/息屏或 Activity 销毁导致 WebView JS 冻结时，原生网络监听仍可直接唤醒 `HubPool`。
 #[cfg(unix)]
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 fn spawn_network_wake_listener(
-    data_dir: &Path,
+    cache_dir: &Path,
     pool: Arc<HubPool>,
 ) -> std::io::Result<tauri::async_runtime::JoinHandle<()>> {
     use std::os::unix::fs::PermissionsExt;
 
-    std::fs::create_dir_all(data_dir)?;
-    let sock_path = data_dir.join(NET_WAKE_SOCK_NAME);
+    std::fs::create_dir_all(cache_dir)?;
+    let sock_path = cache_dir.join(NET_WAKE_SOCK_NAME);
     if sock_path.exists() {
         let _ = std::fs::remove_file(&sock_path);
     }
@@ -140,8 +140,11 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             let hubs = Arc::new(FileHubStore::in_app_dir(&data_dir));
             #[cfg(target_os = "android")]
-            if let Err(err) = spawn_network_wake_listener(&data_dir, Arc::clone(&pool)) {
-                tracing::warn!("启动移动端原生切网唤醒监听失败: {err}");
+            {
+                let cache_dir = app.path().app_cache_dir()?;
+                if let Err(err) = spawn_network_wake_listener(&cache_dir, Arc::clone(&pool)) {
+                    tracing::warn!("启动移动端原生切网唤醒监听失败: {err}");
+                }
             }
             let notifier = Arc::new(NotifyEngine::new());
             let active_session = Arc::new(notify::ActiveSessionTracker::default());
@@ -187,11 +190,27 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if matches!(event, tauri::WindowEvent::Destroyed)
-                && let Some(state) = window.app_handle().try_state::<MobileState>()
-            {
-                state.active_session.clear();
-                state.notifier.mark_not_ready();
+            let Some(state) = window.app_handle().try_state::<MobileState>() else {
+                return;
+            };
+            match event {
+                tauri::WindowEvent::Focused(focused) => {
+                    state.active_session.set_foreground_focused(*focused);
+                }
+                #[cfg(mobile)]
+                tauri::WindowEvent::Suspended => {
+                    state.active_session.set_foreground_focused(false);
+                }
+                #[cfg(mobile)]
+                tauri::WindowEvent::Resumed => {
+                    state.active_session.set_foreground_focused(true);
+                }
+                tauri::WindowEvent::Destroyed => {
+                    state.active_session.set_foreground_focused(false);
+                    state.active_session.clear();
+                    state.notifier.mark_not_ready();
+                }
+                _ => {}
             }
         })
         .on_page_load(|webview, payload| {

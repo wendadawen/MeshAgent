@@ -40,11 +40,19 @@ pub(super) fn default_data_dir() -> Result<PathBuf, String> {
     Err("未找到 HOME 或 USERPROFILE，无法定位数据目录".into())
 }
 
-/// 服务发现文件存在且监听端口可连通，才算 Hub 正在运行。
+/// 服务发现文件存在、记录的 PID 仍存活（若有）且监听端口可连通，才算 Hub 正在运行。
 pub(super) async fn is_ready(dir: &Path) -> bool {
     let Some(meta) = read_server(dir).await else {
         return false;
     };
+    if let Some(pid) = meta.pid {
+        let alive = tokio::task::spawn_blocking(move || super::stop::is_pid_alive(pid))
+            .await
+            .unwrap_or(false);
+        if !alive {
+            return false;
+        }
+    }
     probe_tcp(&tcp_target(&meta)).await
 }
 
@@ -240,6 +248,33 @@ mod tests {
         std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| e.to_string())?;
         assert!(super::is_executable_file(&plain));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn is_ready_rejects_stale_server_json_with_dead_pid_on_reused_port() -> Result<(), String>
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let server_json = dir.path().join("server.json");
+
+        // 模拟崩溃残留 server.json 且端口被无关服务占用（PID 不存在）-> 绝不误判为 running。
+        let stale =
+            format!(r#"{{"ws_url":"ws://{addr}/ws","listen_addr":"{addr}","pid":99999999}}"#);
+        std::fs::write(&server_json, stale).map_err(|e| e.to_string())?;
+        assert!(!super::is_ready(dir.path()).await);
+
+        // 存活 PID + 端口可连 -> 判定就绪。
+        let alive = format!(
+            r#"{{"ws_url":"ws://{addr}/ws","listen_addr":"{addr}","pid":{}}}"#,
+            std::process::id()
+        );
+        std::fs::write(&server_json, alive).map_err(|e| e.to_string())?;
+        assert!(super::is_ready(dir.path()).await);
+        drop(listener);
         Ok(())
     }
 }

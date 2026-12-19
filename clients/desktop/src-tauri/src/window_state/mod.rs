@@ -1,0 +1,367 @@
+//! 桌面主窗口尺寸与位置持久化、跨屏恢复与单循环防抖落盘。
+
+mod bounds;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tauri::{
+    LogicalPosition, LogicalSize, Manager, Monitor, PhysicalPosition, PhysicalSize, WebviewWindow,
+    Window, WindowEvent,
+};
+use tokio::sync::Notify;
+
+use bounds::safe_scale_factor;
+pub use bounds::{
+    BoundsConstraints, CoordSpace, FrameInsets, WindowBounds, WorkArea, parse_window_state,
+    resolve_window_bounds,
+};
+
+pub const WINDOW_STATE_FILE: &str = "window-state.json";
+/// 连续移动/缩放事件落盘防抖间隔。
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+/// 恢复最大化态后忽略滞后非最大化事件的最长保护窗口。
+const MAXIMIZE_RESTORE_GRACE: Duration = Duration::from_millis(600);
+
+pub fn load_window_state(path: &Path, expected_space: CoordSpace) -> Option<WindowBounds> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    parse_window_state(&raw, expected_space)
+}
+
+/// 使用同目录临时文件 + 原子 rename 写入窗口状态，避免异常退出留下半截 JSON。
+pub fn save_window_state_atomic(path: &Path, bounds: &WindowBounds) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let bytes = serde_json::to_vec_pretty(bounds).map_err(std::io::Error::other)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|err| err.error)?;
+    Ok(())
+}
+
+/// 直接从 `tauri.conf.json` 对应窗口配置读取默认与最小尺寸，消除常量双真源。
+fn constraints_from_window(window: &WebviewWindow) -> BoundsConstraints {
+    let mut out = BoundsConstraints::default();
+    if let Some(cfg) = window
+        .app_handle()
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == window.label())
+    {
+        if cfg.width > 0.0 {
+            out.default_width = cfg.width.round() as u32;
+        }
+        if cfg.height > 0.0 {
+            out.default_height = cfg.height.round() as u32;
+        }
+        if let Some(mw) = cfg.min_width.filter(|v| *v > 0.0) {
+            out.min_width = mw.round() as u32;
+        }
+        if let Some(mh) = cfg.min_height.filter(|v| *v > 0.0) {
+            out.min_height = mh.round() as u32;
+        }
+    }
+    out
+}
+
+fn monitor_to_work_area(monitor: &Monitor, space: CoordSpace) -> WorkArea {
+    let scale = safe_scale_factor(monitor.scale_factor());
+    let rect = monitor.work_area();
+    match space {
+        CoordSpace::Logical => {
+            let pos = rect.position.to_logical::<f64>(scale);
+            let size = rect.size.to_logical::<f64>(scale);
+            WorkArea {
+                x: pos.x.round() as i32,
+                y: pos.y.round() as i32,
+                width: size.width.round().max(0.0) as u32,
+                height: size.height.round().max(0.0) as u32,
+                scale,
+            }
+        }
+        CoordSpace::Physical => WorkArea {
+            x: rect.position.x,
+            y: rect.position.y,
+            width: rect.size.width,
+            height: rect.size.height,
+            scale,
+        },
+    }
+}
+
+fn read_frame_insets(window: &WebviewWindow, space: CoordSpace) -> FrameInsets {
+    let (Ok(outer), Ok(inner)) = (window.outer_size(), window.inner_size()) else {
+        return FrameInsets::default();
+    };
+    let dw = outer.width.saturating_sub(inner.width);
+    let dh = outer.height.saturating_sub(inner.height);
+    match space {
+        CoordSpace::Logical => {
+            let scale = safe_scale_factor(window.scale_factor().unwrap_or(1.0));
+            FrameInsets {
+                width: ((dw as f64) / scale).round().max(0.0) as u32,
+                height: ((dh as f64) / scale).round().max(0.0) as u32,
+            }
+        }
+        CoordSpace::Physical => FrameInsets {
+            width: dw,
+            height: dh,
+        },
+    }
+}
+
+#[derive(Default)]
+struct StateInner {
+    latest: Option<WindowBounds>,
+    maximized: bool,
+    dirty: bool,
+    maximize_grace_until: Option<Instant>,
+}
+
+impl StateInner {
+    /// 恢复最大化期间忽略系统滞后派发的非最大化事件，防止覆盖 `maximized = true`。
+    fn should_ignore_non_maximized(&mut self, now: Instant) -> bool {
+        let Some(until) = self.maximize_grace_until else {
+            return false;
+        };
+        if now < until {
+            return true;
+        }
+        self.maximize_grace_until = None;
+        false
+    }
+}
+
+/// 管理主窗口尺寸位置恢复与单循环防抖落盘。
+pub struct WindowStateManager {
+    path: PathBuf,
+    restored: AtomicBool,
+    debouncer_started: AtomicBool,
+    notify: Arc<Notify>,
+    inner: Mutex<StateInner>,
+}
+
+impl WindowStateManager {
+    pub fn in_app_dir(app_data_dir: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            path: app_data_dir.join(WINDOW_STATE_FILE),
+            restored: AtomicBool::new(false),
+            debouncer_started: AtomicBool::new(false),
+            notify: Arc::new(Notify::new()),
+            inner: Mutex::new(StateInner::default()),
+        })
+    }
+
+    /// 恢复主窗口几何尺寸与位置（冷启动或窗口重建后调用），先设位置再设尺寸并在落稳后显示窗口。
+    pub fn restore(&self, window: &WebviewWindow) {
+        let space = CoordSpace::current();
+        let monitors: Vec<WorkArea> = window
+            .available_monitors()
+            .unwrap_or_default()
+            .iter()
+            .map(|m| monitor_to_work_area(m, space))
+            .collect();
+        let primary = window
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .as_ref()
+            .map(|m| monitor_to_work_area(m, space));
+        let constraints = constraints_from_window(window);
+        let frame = read_frame_insets(window, space);
+        let saved = load_window_state(&self.path, space);
+        let resolved = resolve_window_bounds(saved, &monitors, primary, constraints, frame, space);
+        if let Some(bounds) = resolved {
+            match space {
+                CoordSpace::Logical => {
+                    let _ = window.set_position(LogicalPosition::new(bounds.x, bounds.y));
+                    let _ = window.set_size(LogicalSize::new(bounds.width, bounds.height));
+                }
+                CoordSpace::Physical => {
+                    let _ = window.set_position(PhysicalPosition::new(bounds.x, bounds.y));
+                    let _ = window.set_size(PhysicalSize::new(bounds.width, bounds.height));
+                }
+            }
+            if bounds.maximized {
+                let _ = window.maximize();
+            }
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.latest = Some(bounds);
+                guard.maximized = bounds.maximized;
+                guard.dirty = false;
+                guard.maximize_grace_until = bounds
+                    .maximized
+                    .then(|| Instant::now() + MAXIMIZE_RESTORE_GRACE);
+            }
+        }
+        let _ = window.show();
+        self.restored.store(true, Ordering::SeqCst);
+    }
+
+    /// 启动唯一后台防抖落盘循环（拖拽/缩放期间只发信号不重复 spawn 任务）。
+    fn ensure_debouncer(self: &Arc<Self>) {
+        if self.debouncer_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let manager = Arc::clone(self);
+        let notify = Arc::clone(&self.notify);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                notify.notified().await;
+                while tokio::time::timeout(SAVE_DEBOUNCE, notify.notified())
+                    .await
+                    .is_ok()
+                {}
+                if let Some(bounds) = manager.take_dirty() {
+                    let path = manager.path.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(err) = save_window_state_atomic(&path, &bounds) {
+                            tracing::warn!("保存窗口状态失败: {err}");
+                        }
+                    })
+                    .await;
+                }
+            }
+        });
+    }
+
+    /// 响应窗口移动或缩放事件，记录最新普通窗口几何状态并唤醒防抖落盘循环。
+    pub fn handle_event(self: &Arc<Self>, window: &Window, event: &WindowEvent) {
+        if !matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
+            return;
+        }
+        if !self.restored.load(Ordering::SeqCst) {
+            return;
+        }
+        if window.is_minimized().unwrap_or(false) || window.is_fullscreen().unwrap_or(false) {
+            return;
+        }
+        let is_maximized = window.is_maximized().unwrap_or(false);
+        let space = CoordSpace::current();
+        let now = Instant::now();
+        let changed = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            if is_maximized {
+                guard.maximize_grace_until = None;
+                if guard.maximized {
+                    return;
+                }
+                guard.maximized = true;
+                if let Some(ref mut latest) = guard.latest {
+                    latest.maximized = true;
+                }
+            } else {
+                if guard.should_ignore_non_maximized(now) {
+                    return;
+                }
+                let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else {
+                    return;
+                };
+                let (x, y, width, height) = match space {
+                    CoordSpace::Logical => {
+                        let scale = safe_scale_factor(window.scale_factor().unwrap_or(1.0));
+                        let lp = pos.to_logical::<f64>(scale);
+                        let ls = size.to_logical::<f64>(scale);
+                        (
+                            lp.x.round() as i32,
+                            lp.y.round() as i32,
+                            ls.width.round().max(0.0) as u32,
+                            ls.height.round().max(0.0) as u32,
+                        )
+                    }
+                    CoordSpace::Physical => (pos.x, pos.y, size.width, size.height),
+                };
+                if width == 0 || height == 0 {
+                    return;
+                }
+                guard.maximized = false;
+                guard.latest = Some(WindowBounds {
+                    x,
+                    y,
+                    width,
+                    height,
+                    maximized: false,
+                    space,
+                });
+            }
+            guard.dirty = true;
+            true
+        };
+        if changed {
+            self.ensure_debouncer();
+            self.notify.notify_one();
+        }
+    }
+
+    /// 退出或隐藏前同步刷盘，仅在存在脏状态时写盘。
+    pub fn flush_now(&self) {
+        if let Some(bounds) = self.take_dirty()
+            && let Err(err) = save_window_state_atomic(&self.path, &bounds)
+        {
+            tracing::warn!("退出前刷盘窗口状态失败: {err}");
+        }
+    }
+
+    fn take_dirty(&self) -> Option<WindowBounds> {
+        let mut guard = self.inner.lock().ok()?;
+        if !guard.dirty {
+            return None;
+        }
+        guard.dirty = false;
+        guard.latest
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maximize_grace_suppresses_queued_non_maximized_events() {
+        let t0 = Instant::now();
+        let mut state = StateInner {
+            maximized: true,
+            maximize_grace_until: Some(t0 + MAXIMIZE_RESTORE_GRACE),
+            ..Default::default()
+        };
+        assert!(state.should_ignore_non_maximized(t0 + Duration::from_millis(100)));
+        assert!(!state.should_ignore_non_maximized(t0 + MAXIMIZE_RESTORE_GRACE));
+        assert!(state.maximize_grace_until.is_none());
+    }
+
+    #[test]
+    fn atomic_save_and_corrupt_file_fallback() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(WINDOW_STATE_FILE);
+        let expected = WindowBounds {
+            x: -120,
+            y: 64,
+            width: 1280,
+            height: 800,
+            maximized: false,
+            space: CoordSpace::Logical,
+        };
+        save_window_state_atomic(&path, &expected)?;
+        assert_eq!(
+            load_window_state(&path, CoordSpace::Logical),
+            Some(expected)
+        );
+        assert_eq!(load_window_state(&path, CoordSpace::Physical), None);
+
+        std::fs::write(&path, "{not valid json")?;
+        assert_eq!(load_window_state(&path, CoordSpace::Logical), None);
+        Ok(())
+    }
+}

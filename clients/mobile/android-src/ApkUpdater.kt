@@ -6,13 +6,13 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.widget.Toast
 import androidx.core.content.FileProvider
-import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
@@ -20,6 +20,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -69,8 +70,11 @@ class ApkUpdater(
             return verifyErr
         }
         if (!canInstallPackages()) {
+            if (!openUnknownSourcesSettings()) {
+                savePendingApk(null)
+                return "无法打开系统「安装未知应用」权限设置页，请在系统设置中手动开启后重试"
+            }
             savePendingApk(apk.path)
-            openUnknownSourcesSettings()
             return "permission:请在系统设置中允许 MeshAgent 安装应用，授权后返回将自动继续"
         }
         savePendingApk(null)
@@ -120,13 +124,8 @@ class ApkUpdater(
     private fun reportResumeError(message: String) {
         Log.w(TAG, "恢复安装 APK 失败：$message")
         if (destroyed || activity.isFinishing || activity.isDestroyed) return
-        val quoted = JSONObject.quote(message)
         webView.post {
             if (destroyed || activity.isFinishing || activity.isDestroyed) return@post
-            webView.evaluateJavascript(
-                "(function(){try{window.dispatchEvent(new CustomEvent('mesh-apk-install-error',{detail:$quoted}))}catch(e){}})()",
-                null,
-            )
             Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
         }
     }
@@ -237,20 +236,40 @@ class ApkUpdater(
     private fun canInstallPackages(): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.O || activity.packageManager.canRequestPackageInstalls()
 
-    private fun openUnknownSourcesSettings() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        if (destroyed || activity.isFinishing || activity.isDestroyed) return
-        activity.runOnUiThread {
-            if (destroyed || activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-            val intent = Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${activity.packageName}"),
-            )
-            try {
-                activity.startActivity(intent)
-            } catch (_: Exception) {
-                // 部分定制系统无此入口时静默忽略
+    private fun openUnknownSourcesSettings(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+        if (destroyed || activity.isFinishing || activity.isDestroyed) return false
+        val opened = AtomicBoolean(false)
+        val open = {
+            if (!destroyed && !activity.isFinishing && !activity.isDestroyed) {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${activity.packageName}"),
+                )
+                try {
+                    activity.startActivity(intent)
+                    opened.set(true)
+                } catch (err: Exception) {
+                    Log.w(TAG, "无法打开安装未知应用权限设置页: ${err.message}", err)
+                }
             }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            open()
+            return opened.get()
+        }
+        val latch = CountDownLatch(1)
+        activity.runOnUiThread {
+            try {
+                open()
+            } finally {
+                latch.countDown()
+            }
+        }
+        return try {
+            latch.await(5, TimeUnit.SECONDS) && opened.get()
+        } catch (_: InterruptedException) {
+            false
         }
     }
 }

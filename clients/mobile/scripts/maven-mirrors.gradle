@@ -64,7 +64,6 @@ gradle.beforeProject { p ->
 
 gradle.projectsEvaluated {
   gradle.allprojects { p ->
-    try { prependMirror(p.buildscript.repositories, false) } catch (ignored) {}
     try { prependMirror(p.repositories, false) } catch (ignored) {}
   }
 }

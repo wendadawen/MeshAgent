@@ -218,12 +218,12 @@ fn sanitize_download_name(raw: &str) -> String {
         && dot < safe.len() - 1
     {
         let ext = &safe[dot..];
-        let ext = &ext[..ext.floor_char_boundary(32)];
+        let ext = &ext[..floor_char_boundary(ext, 32)];
         let stem = &safe[..dot];
-        let stem = &stem[..stem.floor_char_boundary(MAX_NAME_BYTES - ext.len())];
+        let stem = &stem[..floor_char_boundary(stem, MAX_NAME_BYTES - ext.len())];
         return format!("{stem}{ext}");
     }
-    let truncated = safe[..safe.floor_char_boundary(MAX_NAME_BYTES)]
+    let truncated = safe[..floor_char_boundary(&safe, MAX_NAME_BYTES)]
         .trim_end_matches(['.', ' '])
         .to_owned();
     if truncated.is_empty() {
@@ -231,6 +231,17 @@ fn sanitize_download_name(raw: &str) -> String {
     } else {
         truncated
     }
+}
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
 }
 
 fn publish_file(mut temp: TempPath, dir: &Path, name: &str) -> SaveResult<String> {

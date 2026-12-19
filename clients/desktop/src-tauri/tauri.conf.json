@@ -17,6 +17,7 @@
         "height": 780,
         "minWidth": 390,
         "minHeight": 600,
+        "visible": false,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
         "dragDropEnabled": false

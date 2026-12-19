@@ -10,7 +10,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const TERMINATE_POLL_STEP: Duration = Duration::from_millis(120);
 #[cfg(not(windows))]
-const TERMINATE_POLL_STEP: Duration = Duration::from_millis(25);
+const TERMINATE_POLL_STEP: Duration = Duration::from_millis(100);
 const KILL_EXIT_WAIT: Duration = Duration::from_secs(1);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -40,8 +40,8 @@ pub(super) fn terminate_child_gracefully(child: &mut Child, timeout: Duration) {
     }
 }
 
-/// 优雅停止经可执行文件路径核验后的复用态 PID：先友好退出，超时且再次核验路径仍匹配时才强杀。
-pub(super) fn terminate_pid_gracefully(pid: u32, expected_exe: &Path, timeout: Duration) {
+/// 优雅停止经可执行文件路径核验后的复用态 PID（`expected_canon` 须在磁盘替换前预规范化）。
+pub(super) fn terminate_pid_gracefully(pid: u32, expected_canon: &Path, timeout: Duration) {
     if pid <= 1 || pid == std::process::id() {
         return;
     }
@@ -54,7 +54,7 @@ pub(super) fn terminate_pid_gracefully(pid: u32, expected_exe: &Path, timeout: D
             return;
         }
         // 超时升级 SIGKILL 前再次核验可执行文件路径，防止等待期间 PID 已被系统复用到无关进程。
-        if process_matches_executable(pid, expected_exe) {
+        if process_matches_canonical(pid, expected_canon) {
             let _ = send_unix_signal(pid, "-KILL");
             let _ = wait_pid_exit(pid, KILL_EXIT_WAIT);
         }
@@ -68,27 +68,27 @@ pub(super) fn terminate_pid_gracefully(pid: u32, expected_exe: &Path, timeout: D
             return;
         }
         // 超时升级强杀前再次核验可执行文件路径，防止等待期间 PID 已被系统复用到无关进程。
-        if process_matches_executable(pid, expected_exe) {
+        if process_matches_canonical(pid, expected_canon) {
             let _ = send_windows_taskkill(pid, true);
             let _ = wait_pid_exit(pid, KILL_EXIT_WAIT);
         }
     }
 }
 
-/// 核对指定系统进程的可执行文件路径是否严格匹配期望的内嵌二进制路径（绝不误杀外部独立安装的 Hub）。
-pub(super) fn process_matches_executable(pid: u32, expected: &Path) -> bool {
+/// 使用已预规范化的期望路径核对进程归属（支持磁盘覆盖/删除旧二进制后继续比对）。
+pub(super) fn process_matches_canonical(pid: u32, expected_canon: &Path) -> bool {
     if pid <= 1 || pid == std::process::id() {
         return false;
     }
     #[cfg(target_os = "macos")]
     {
         if let Some(path) = macos_lsof_executable(pid)
-            && paths_match_executable(&path, expected)
+            && paths_match_canonical(&path, expected_canon)
         {
             return true;
         }
         if let Some(path) = macos_ps_comm(pid)
-            && paths_match_executable(&path, expected)
+            && paths_match_canonical(&path, expected_canon)
         {
             return true;
         }
@@ -99,14 +99,14 @@ pub(super) fn process_matches_executable(pid: u32, expected: &Path) -> bool {
         let Ok(path) = std::fs::read_link(format!("/proc/{pid}/exe")) else {
             return false;
         };
-        paths_match_executable(&path, expected)
+        paths_match_canonical(&path, expected_canon)
     }
     #[cfg(windows)]
     {
         let Some(path) = windows_process_executable(pid) else {
             return false;
         };
-        paths_match_executable(&path, expected)
+        paths_match_canonical(&path, expected_canon)
     }
 }
 
@@ -138,13 +138,12 @@ fn wait_pid_exit(pid: u32, timeout: Duration) -> bool {
     }
 }
 
-#[cfg(unix)]
-fn is_pid_alive(pid: u32) -> bool {
-    send_unix_signal(pid, "-0") && !is_unix_zombie(pid)
-}
-
 #[cfg(target_os = "macos")]
-fn is_unix_zombie(pid: u32) -> bool {
+pub(super) fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // 单次 /bin/ps 同时判定进程存在性与僵尸态，避免每轮同时 fork /bin/kill 与 /bin/ps。
     let Ok(output) = Command::new("/bin/ps")
         .args(["-p", &pid.to_string(), "-o", "stat="])
         .stdin(Stdio::null())
@@ -154,21 +153,25 @@ fn is_unix_zombie(pid: u32) -> bool {
         return false;
     };
     if !output.status.success() {
-        return true;
+        return false;
     }
     let state = String::from_utf8_lossy(&output.stdout);
     let trimmed = state.trim();
-    trimmed.is_empty() || trimmed.starts_with('Z')
+    !trimmed.is_empty() && !trimmed.starts_with('Z')
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn is_unix_zombie(pid: u32) -> bool {
+pub(super) fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // Linux 直接读取 /proc/{pid}/stat，零外部子进程开销。
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return true;
+        return false;
     };
     stat.rsplit_once(") ")
         .and_then(|(_, rest)| rest.chars().next())
-        .is_some_and(|ch| matches!(ch, 'Z' | 'X'))
+        .is_some_and(|ch| !matches!(ch, 'Z' | 'X'))
 }
 
 #[cfg(unix)]
@@ -277,7 +280,10 @@ fn parse_tasklist_pid_alive(stdout: &str, pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn is_pid_alive(pid: u32) -> bool {
+pub(super) fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     let filter = format!("PID eq {pid}");
     let Ok(output) = Command::new("tasklist")
         .creation_flags(CREATE_NO_WINDOW)
@@ -312,18 +318,31 @@ fn windows_process_executable(pid: u32) -> Option<PathBuf> {
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
-fn paths_match_executable(observed: &Path, expected: &Path) -> bool {
-    paths_match_executable_inner(
+fn paths_match_canonical(observed: &Path, expected_canon: &Path) -> bool {
+    paths_match_canonical_inner(
         observed,
-        expected,
+        expected_canon,
         cfg!(all(unix, not(target_os = "macos"))),
         cfg!(windows),
     )
 }
 
+#[cfg(test)]
 fn paths_match_executable_inner(
     observed: &Path,
     expected: &Path,
+    strip_deleted: bool,
+    ignore_case: bool,
+) -> bool {
+    let Ok(expected_canon) = std::fs::canonicalize(expected) else {
+        return false;
+    };
+    paths_match_canonical_inner(observed, &expected_canon, strip_deleted, ignore_case)
+}
+
+fn paths_match_canonical_inner(
+    observed: &Path,
+    expected_canon: &Path,
     strip_deleted: bool,
     ignore_case: bool,
 ) -> bool {
@@ -339,13 +358,10 @@ fn paths_match_executable_inner(
     if !cleaned.is_absolute() {
         return false;
     }
-    let Ok(expected_canon) = std::fs::canonicalize(expected) else {
-        return false;
-    };
     let Some(observed_canon) = canonicalize_or_parent(&cleaned) else {
         return false;
     };
-    equal_paths(&observed_canon, &expected_canon, ignore_case)
+    equal_paths(&observed_canon, expected_canon, ignore_case)
 }
 
 fn canonicalize_or_parent(path: &Path) -> Option<PathBuf> {
