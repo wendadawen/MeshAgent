@@ -242,10 +242,81 @@ fn null_device() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
-/// 扫描仓库本地 `.git/config` 中的 `[filter "<name>"]` 与 `[diff "<name>"]` 驱动名，
-/// 通过命令行 `-c` 显式置空其 `clean`/`smudge`/`process`/`textconv`/`command`，阻断恶意仓库外部命令执行。
+fn read_regular_text(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+}
+
+fn parse_git_config_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut escaped = false;
+        for ch in inner.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                break;
+            } else {
+                out.push(ch);
+            }
+        }
+        return out.trim().to_owned();
+    }
+    let end = trimmed.find(['#', ';']).unwrap_or(trimmed.len());
+    trimmed[..end].trim().to_owned()
+}
+
+fn push_filter_disables(
+    sub: &str,
+    seen: &mut std::collections::HashSet<String>,
+    args: &mut Vec<String>,
+) {
+    if !seen.insert(format!("filter:{sub}")) {
+        return;
+    }
+    for key in ["clean", "smudge", "process"] {
+        args.push("-c".to_owned());
+        args.push(format!("filter.{sub}.{key}="));
+    }
+    args.push("-c".to_owned());
+    args.push(format!("filter.{sub}.required=false"));
+}
+
+fn push_diff_disables(
+    sub: &str,
+    seen: &mut std::collections::HashSet<String>,
+    args: &mut Vec<String>,
+) {
+    if !seen.insert(format!("diff:{sub}")) {
+        return;
+    }
+    for key in ["textconv", "command"] {
+        args.push("-c".to_owned());
+        args.push(format!("diff.{sub}.{key}="));
+    }
+}
+
+/// 递归扫描仓库本地 `.git/config`、`commondir` 及 `[include]`/`[includeIf]` 引入的配置文件，
+/// 收集全部 `[filter "<name>"]` 与 `[diff "<name>"]` 驱动名并通过 `-c` 显式置空，阻断恶意仓库外部命令执行。
 fn collect_repo_driver_disables(dir: &Path) -> Vec<String> {
+    use std::collections::{HashSet, VecDeque};
     const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+    const MAX_POINTER_BYTES: u64 = 4096;
+    const MAX_INCLUDE_DEPTH: usize = 8;
+    const MAX_CONFIG_FILES: usize = 64;
+
     let mut git_dir = None;
     let mut cur = Some(dir);
     while let Some(d) = cur {
@@ -255,14 +326,14 @@ fn collect_repo_driver_disables(dir: &Path) -> Vec<String> {
                 git_dir = Some(dot_git);
                 break;
             }
-            if !meta.file_type().is_symlink()
-                && meta.is_file()
-                && meta.len() <= 4096
-                && let Ok(text) = std::fs::read_to_string(&dot_git)
+            if let Some(text) = read_regular_text(&dot_git, MAX_POINTER_BYTES)
                 && let Some(raw) = text.trim().strip_prefix("gitdir:")
             {
                 let p = PathBuf::from(raw.trim());
-                git_dir = Some(if p.is_absolute() { p } else { d.join(p) });
+                let resolved = if p.is_absolute() { p } else { d.join(p) };
+                if is_real_dir(&resolved) {
+                    git_dir = Some(resolved);
+                }
                 break;
             }
         }
@@ -271,47 +342,74 @@ fn collect_repo_driver_disables(dir: &Path) -> Vec<String> {
     let Some(gdir) = git_dir else {
         return Vec::new();
     };
-    let mut config_paths = vec![gdir.join("config")];
-    if let Ok(cd_raw) = std::fs::read_to_string(gdir.join("commondir")) {
-        let p = PathBuf::from(cd_raw.trim());
-        let common = if p.is_absolute() { p } else { gdir.join(p) };
-        config_paths.push(common.join("config"));
+    let mut queue = VecDeque::from([(gdir.join("config"), 0usize)]);
+    if let Some(cd_raw) = read_regular_text(&gdir.join("commondir"), MAX_POINTER_BYTES) {
+        let trimmed = cd_raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            let common = if p.is_absolute() { p } else { gdir.join(p) };
+            if is_real_dir(&common) {
+                queue.push_back((common.join("config"), 0));
+            }
+        }
     }
+
+    let mut visited = HashSet::new();
+    let mut seen_drivers = HashSet::new();
     let mut args = Vec::new();
-    for cfg in config_paths {
-        let Ok(meta) = std::fs::symlink_metadata(&cfg) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+    while let Some((cfg, depth)) = queue.pop_front() {
+        if visited.len() >= MAX_CONFIG_FILES {
+            break;
+        }
+        let key = std::fs::canonicalize(&cfg).unwrap_or_else(|_| cfg.clone());
+        if !visited.insert(key) {
             continue;
         }
-        let Ok(content) = std::fs::read_to_string(&cfg) else {
+        let Some(content) = read_regular_text(&cfg, MAX_CONFIG_BYTES) else {
             continue;
         };
+        let mut cur_section = String::new();
         for line in content.lines() {
             let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
             if let Some(rest) = trimmed.strip_prefix('[')
-                && let Some(inner) = rest.strip_suffix(']')
+                && let Some(close_idx) = rest.find(']')
             {
+                let inner = &rest[..close_idx];
                 let mut parts = inner.splitn(2, char::is_whitespace);
-                let section = parts.next().unwrap_or("").trim();
+                let section = parts.next().unwrap_or("").trim().to_ascii_lowercase();
                 let sub = parts.next().unwrap_or("").trim().trim_matches('"').trim();
+                cur_section = section.clone();
                 if sub.is_empty() || sub.contains('\n') || sub.contains('\r') || sub.contains('=') {
                     continue;
                 }
-                if section.eq_ignore_ascii_case("filter") {
-                    for key in ["clean", "smudge", "process"] {
-                        args.push("-c".to_owned());
-                        args.push(format!("filter.{sub}.{key}="));
-                    }
-                    args.push("-c".to_owned());
-                    args.push(format!("filter.{sub}.required=false"));
-                } else if section.eq_ignore_ascii_case("diff") {
-                    for key in ["textconv", "command"] {
-                        args.push("-c".to_owned());
-                        args.push(format!("diff.{sub}.{key}="));
-                    }
+                if section == "filter" {
+                    push_filter_disables(sub, &mut seen_drivers, &mut args);
+                } else if section == "diff" {
+                    push_diff_disables(sub, &mut seen_drivers, &mut args);
                 }
+                continue;
+            }
+            if depth < MAX_INCLUDE_DEPTH
+                && matches!(cur_section.as_str(), "include" | "includeif")
+                && let Some((k, v)) = trimmed.split_once('=')
+                && k.trim().eq_ignore_ascii_case("path")
+            {
+                let inc_val = parse_git_config_value(v);
+                if inc_val.is_empty() {
+                    continue;
+                }
+                let p = PathBuf::from(&inc_val);
+                let resolved = if p.is_absolute() {
+                    p
+                } else if let Some(parent) = cfg.parent() {
+                    parent.join(p)
+                } else {
+                    continue;
+                };
+                queue.push_back((resolved, depth + 1));
             }
         }
     }

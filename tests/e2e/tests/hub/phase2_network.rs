@@ -18,7 +18,26 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
-/// 透明回环观测代理：监听 Hub 向中继发起的 `GET /hub` 握手并在收到 `HTTP/1.1 101` 时发出显式就绪信号，消除轮询。
+async fn read_http_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    const MAX_HEAD: usize = 16 * 1024;
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            return Some(buf);
+        }
+        if buf.len() >= MAX_HEAD {
+            return None;
+        }
+    }
+}
+
+/// 透明回环观测代理：完整读取 Hub 向中继发起的 `GET /hub` 握手头及 `HTTP/1.1 101` 响应头后再发出就绪信号。
 async fn spawn_relay_observer(
     upstream: std::net::SocketAddr,
 ) -> Result<
@@ -44,29 +63,24 @@ async fn spawn_relay_observer(
                 let Ok(mut server) = TcpStream::connect(upstream).await else {
                     return;
                 };
-                let mut req_buf = [0u8; 4096];
-                let Ok(n) = client.read(&mut req_buf).await else {
+                let Some(req) = read_http_head(&mut client).await else {
                     return;
                 };
-                if n == 0 {
-                    return;
-                }
-                let is_hub = String::from_utf8_lossy(&req_buf[..n])
+                let is_hub = String::from_utf8_lossy(&req)
                     .lines()
                     .next()
                     .is_some_and(|line| line.starts_with("GET /hub"));
-                if server.write_all(&req_buf[..n]).await.is_err() {
+                if server.write_all(&req).await.is_err() {
                     return;
                 }
                 if is_hub {
-                    let mut resp_buf = [0u8; 4096];
-                    let Ok(rn) = server.read(&mut resp_buf).await else {
+                    let Some(resp) = read_http_head(&mut server).await else {
                         return;
                     };
-                    if rn == 0 || client.write_all(&resp_buf[..rn]).await.is_err() {
+                    if client.write_all(&resp).await.is_err() {
                         return;
                     }
-                    if String::from_utf8_lossy(&resp_buf[..rn]).starts_with("HTTP/1.1 101") {
+                    if String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 101") {
                         notify.notify_waiters();
                     }
                 }
@@ -184,20 +198,20 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
         .await
         .map_err(|_| "等待 Hub 控制通道接入 WSS 中继超时".to_string())?;
     let mobile_pool = HubPool::new(Arc::clone(&dialer));
-    let mobile_cfg = match mobile_pool.pair(&relay_only_code, "测试手机").await {
-        Ok(cfg) => cfg,
-        Err(_) => {
-            // 仅处理 101 写出与 relay 内存表 insert 之间的极短并发交错，单次让出后直连。
-            tokio::task::yield_now().await;
-            timeout(
-                Duration::from_secs(5),
-                mobile_pool.pair(&relay_only_code, "测试手机"),
-            )
-            .await
-            .map_err(|_| "经 WSS 中继配对超时".to_string())?
-            .map_err(|e| format!("经 WSS 中继配对失败: {e}"))?
+    // mesh_wss_relay 属跨 crate 盲转服务且未暴露登记钩子；此处仅在明确返回“未在线”时于有界超时内重连，其余错误立即失败。
+    let mobile_cfg = timeout(Duration::from_secs(5), async {
+        loop {
+            match mobile_pool.pair(&relay_only_code, "测试手机").await {
+                Ok(cfg) => return Ok(cfg),
+                Err(err) if err.to_string().contains("未在线") => {
+                    tokio::task::yield_now().await;
+                }
+                Err(err) => return Err(format!("经 WSS 中继配对失败: {err}")),
+            }
         }
-    };
+    })
+    .await
+    .map_err(|_| "经 WSS 中继配对超时".to_string())??;
     let mobile_token = mobile_cfg.token.clone().ok_or("中继配对未返回凭证")?;
 
     let mut mobile_events = mobile_pool.subscribe();

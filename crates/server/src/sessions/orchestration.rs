@@ -12,6 +12,7 @@ use crate::sessions::SessionError;
 use crate::sessions::engine::{self, ExtraMcpProvider, ToolAutoApproveChecker, now_ms};
 use crate::sessions::live::{is_busy, provider_err};
 use crate::sessions::manager::SessionManager;
+use crate::sessions::queue_state::QueueGate;
 use crate::sessions::turn::{TurnSpec, launch_turn};
 
 const MAX_SYSTEM_QUEUE: usize = 32;
@@ -65,6 +66,31 @@ impl SessionManager {
             self.stored_session(session_id).await?
         };
         Ok(self.engine.enrich(session).await)
+    }
+
+    /// 读取持久化存储中的会话快照（供归档/恢复收尾核实已落盘状态）。
+    pub async fn get_stored_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<Session>, SessionError> {
+        self.engine
+            .store
+            .get_session(session_id)
+            .await
+            .map_err(engine::map_store)
+    }
+
+    /// 列出指定父会话的直属子会话快照（只读透传至会话存储）。
+    pub async fn list_child_sessions(
+        &self,
+        parent_id: &str,
+        include_archived: bool,
+    ) -> Result<Vec<Session>, SessionError> {
+        self.engine
+            .store
+            .list_child_sessions(parent_id, include_archived)
+            .await
+            .map_err(engine::map_store)
     }
 
     /// 列出父会话当前处于运行中或等待审批（非终态）的未归档子会话 ID（优先取内存实时状态）。
@@ -193,6 +219,10 @@ impl SessionManager {
                 return Err(SessionError::Archived);
             }
             if is_busy(state.session.status) {
+                if state.gate == QueueGate::Held {
+                    // 搁置态不会在当前健康系统回合结束后自动出队；显式拒收以便投递方保留待送状态并在空闲后重试。
+                    return Err(SessionError::Busy);
+                }
                 if state.system_queue.len() >= MAX_SYSTEM_QUEUE
                     && let Some(dropped) = state.system_queue.pop_front()
                 {

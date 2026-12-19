@@ -194,7 +194,10 @@ pub(crate) async fn dispatch(
             permission,
             idempotency_key,
         } => {
-            let key = idem_key(idempotency_key.as_deref(), &format!("create:{link_id}"));
+            let key = match idem_key(idempotency_key.as_deref(), &format!("create:{link_id}")) {
+                Ok(key) => key,
+                Err(error) => return fail(error),
+            };
             let fp = idem_fingerprint(&("create", provider, &selection, &cwd, &title, permission));
             let detached = Arc::clone(state);
             run_detached_idempotent(
@@ -276,10 +279,13 @@ pub(crate) async fn dispatch(
             steer,
             idempotency_key,
         } => {
-            let key = idem_key(
+            let key = match idem_key(
                 idempotency_key.as_deref(),
                 &format!("send:{link_id}:{session_id}"),
-            );
+            ) {
+                Ok(key) => key,
+                Err(error) => return fail(error),
+            };
             let fp = idem_fingerprint(&("send", &session_id, &text, &images, steer));
             let detached = Arc::clone(state);
             run_detached_idempotent(
@@ -502,8 +508,8 @@ pub(super) fn spawn_archive(
         let result = state.sessions.archive_session(&session_id, archived).await;
         if archived {
             workspace::cleanup_if_archived(&state, &session_id, result.is_ok()).await;
-        } else if result.is_ok() {
-            state.bg_tasks.reopen_session(&session_id);
+        } else {
+            workspace::reopen_if_active(&state, &session_id).await;
         }
         session_reply(result)
     })

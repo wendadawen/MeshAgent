@@ -212,6 +212,24 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         }
     };
 
+    let bg_mcp_for_team = Arc::clone(&bg_mcp);
+    let bg_tasks_for_team = Arc::clone(&bg_tasks);
+    let web_preview_for_team = web_preview.clone();
+    team.set_child_archive_cleanup(Arc::new(move |child_id| {
+        let bg_mcp = Arc::clone(&bg_mcp_for_team);
+        let bg_tasks = Arc::clone(&bg_tasks_for_team);
+        let web_preview = web_preview_for_team.clone();
+        Box::pin(async move {
+            gateway::workspace::cleanup_child_resources(
+                &bg_mcp,
+                &bg_tasks,
+                &web_preview,
+                &child_id,
+            )
+            .await;
+        })
+    }));
+
     let team_for_mcp = Arc::clone(&team);
     let bg_for_mcp = Arc::clone(&bg_mcp);
     let proxy_for_mcp = Arc::clone(&web_proxy);

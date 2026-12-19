@@ -30,9 +30,38 @@ async fn active_session_cwds(state: &AppState) -> Result<Vec<String>, ErrorPaylo
     Ok(sessions.into_iter().filter_map(|s| s.cwd).collect())
 }
 
+/// 回收单个归档子会话的后台凭据、后台任务与网页预览推流（绝不触碰父会话的 `web_proxy` 与 worktree）。
+pub(crate) async fn cleanup_child_resources(
+    bg_mcp: &crate::workspace::BgMcpServer,
+    bg_tasks: &crate::workspace::BackgroundTaskManager,
+    web_preview: &crate::workspace::WebPreviewManager,
+    child_id: &str,
+) {
+    bg_mcp.revoke_session(child_id);
+    bg_tasks.stop_for_session(child_id).await;
+    web_preview.detach_for_session(child_id).await;
+}
+
+/// 取消归档收尾：无论整体是否部分报错，均按当前已落盘状态恢复未归档父会话与全部未归档子会话的后台任务闸门。
+pub(super) async fn reopen_if_active(state: &AppState, session_id: &str) {
+    match state.sessions.get_stored_session(session_id).await {
+        Ok(Some(session)) if !session.archived => state.bg_tasks.reopen_session(session_id),
+        Ok(_) => {}
+        Err(err) => tracing::warn!(session_id, %err, "核实取消归档提交状态失败"),
+    }
+    match state.sessions.list_child_sessions(session_id, false).await {
+        Ok(children) => {
+            for child in children {
+                state.bg_tasks.reopen_session(&child.id);
+            }
+        }
+        Err(err) => tracing::warn!(session_id, %err, "取消归档后查询活跃子会话失败"),
+    }
+}
+
 /// 根会话归档时释放托管后台任务、凭据、CDP 代理归属、在途网页推流与干净的受管 Worktree。
 pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str, committed: bool) {
-    let archived_session = match state.store.get_session(session_id).await {
+    let archived_session = match state.sessions.get_stored_session(session_id).await {
         Ok(Some(session)) if session.archived => Some(session),
         Ok(_) if committed => None,
         Err(err) => {
@@ -47,12 +76,16 @@ pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str, comm
     }
     tokio::join!(state.web_preview.detach_for_session(session_id), async {
         state.bg_tasks.stop_for_session(session_id).await;
-        match state.store.list_child_sessions(session_id, true).await {
+        match state.sessions.list_child_sessions(session_id, true).await {
             Ok(children) => {
                 for child in children {
-                    state.bg_mcp.revoke_session(&child.id);
-                    state.bg_tasks.stop_for_session(&child.id).await;
-                    state.web_preview.detach_for_session(&child.id).await;
+                    cleanup_child_resources(
+                        &state.bg_mcp,
+                        &state.bg_tasks,
+                        &state.web_preview,
+                        &child.id,
+                    )
+                    .await;
                 }
             }
             Err(err) => tracing::warn!(session_id, %err, "归档后查询子会话资源失败"),
@@ -385,5 +418,57 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             }
         }
         _ => fail(ErrorPayload::new(ErrorCode::InvalidInput, "未知工作区指令")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh_protocol::{PermissionMode, ProviderKind, Session, SessionStatus};
+
+    fn test_session(id: &str, parent_id: Option<&str>, archived: bool) -> Session {
+        Session {
+            id: id.into(),
+            title: id.into(),
+            provider: ProviderKind::Mock,
+            model: "mock-fast".into(),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            agent_models: Default::default(),
+            cwd: None,
+            permission: PermissionMode::Auto,
+            status: SessionStatus::Idle,
+            external_id: None,
+            parent_id: parent_id.map(str::to_owned),
+            archived,
+            unread: false,
+            pinned_at: None,
+            context_used: None,
+            context_limit: 0,
+            auto_compact_threshold: None,
+            process_alive: false,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn reopen_if_active_restores_parent_and_unarchived_children_only() {
+        let (_dir, state) = crate::gateway::tests::test_app_state().await.unwrap();
+        let parent = test_session("p-reopen", None, false);
+        let child_ok = test_session("c-ok", Some("p-reopen"), false);
+        let child_still_archived = test_session("c-arch", Some("p-reopen"), true);
+        for s in [&parent, &child_ok, &child_still_archived] {
+            state.store.save_session(s).await.unwrap();
+            state.bg_tasks.stop_for_session(&s.id).await;
+            assert!(state.bg_tasks.is_session_closed(&s.id));
+        }
+
+        reopen_if_active(&state, "p-reopen").await;
+        assert!(!state.bg_tasks.is_session_closed("p-reopen"));
+        assert!(!state.bg_tasks.is_session_closed("c-ok"));
+        assert!(state.bg_tasks.is_session_closed("c-arch"));
     }
 }

@@ -66,6 +66,7 @@ async fn make_manual_harness() -> Result<ManualHarness, String> {
         notified_questions: Mutex::new(HashSet::new()),
         inflight_spawns: std::sync::Mutex::new(std::collections::HashMap::new()),
         dedup: crate::team::dedup::SpawnDedup::default(),
+        on_child_archived: std::sync::Mutex::new(None),
         shutdown: Arc::new(Notify::new()),
     });
     sessions

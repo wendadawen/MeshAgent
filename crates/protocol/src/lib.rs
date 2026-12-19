@@ -152,7 +152,11 @@ mod ts_export {
             messages.push_str(&format!("  {key}: {msg},\n"));
         }
         messages.push_str("};\n");
-        std::fs::write(out_dir.join("errorMessages.ts"), messages)
-            .expect("写出 errorMessages.ts 失败");
+        let target = out_dir.join("errorMessages.ts");
+        if std::fs::read_to_string(&target).ok().as_deref() != Some(messages.as_str()) {
+            let tmp = out_dir.join(format!(".errorMessages.ts.{}.tmp", std::process::id()));
+            std::fs::write(&tmp, &messages).expect("写出 errorMessages.ts 临时文件失败");
+            std::fs::rename(&tmp, &target).expect("原子替换 errorMessages.ts 失败");
+        }
     }
 }

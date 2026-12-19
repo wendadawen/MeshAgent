@@ -18,9 +18,31 @@ use crate::workspace::private_fs::{
     ensure_real_dir, ensure_runtime_subdir, remove_verified_file, write_private_atomic,
 };
 
+const PLAYWRIGHT_MCP_VERSION: &str = "0.0.87";
 const PLAYWRIGHT_MCP_PACKAGE: &str = "@playwright/mcp@0.0.87";
+const BROWSER_MCP_CONFIG_PREFIX: &str = "pw-";
 pub(crate) const BROWSER_TOKEN_FILE_ENV: &str = "MESH_BROWSER_CDP_TOKEN_FILE";
 pub(crate) const BROWSER_TOKEN_ENV: &str = "MESH_BROWSER_CDP_TOKEN";
+
+/// 启动时清理上次异常退出遗留的 `runtime/browser-mcp/pw-*.json` 普通文件（跳过软链）。
+pub(crate) fn sweep_orphan_configs(cfg_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(cfg_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(BROWSER_MCP_CONFIG_PREFIX) || !name_str.ends_with(".json") {
+            continue;
+        }
+        let path = entry.path();
+        if is_real_non_symlink_file(&path) {
+            let _ = remove_verified_file(&path);
+        }
+    }
+}
 
 struct TempConfigGuard(PathBuf);
 
@@ -132,6 +154,29 @@ fn is_real_non_symlink_file(path: &Path) -> bool {
         .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
 }
 
+fn matches_playwright_mcp_version(pkg_dir: &Path) -> bool {
+    const MAX_PKG_JSON_BYTES: u64 = 64 * 1024;
+    let pkg_json = pkg_dir.join("package.json");
+    let Ok(meta) = std::fs::symlink_metadata(&pkg_json) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PKG_JSON_BYTES {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(&pkg_json) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| {
+            v.get("version")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .as_deref()
+        == Some(PLAYWRIGHT_MCP_VERSION)
+}
+
 fn find_cached_playwright_cli_in(npx_root: &Path) -> Option<PathBuf> {
     if !is_real_non_symlink_dir(npx_root) {
         return None;
@@ -149,6 +194,7 @@ fn find_cached_playwright_cli_in(npx_root: &Path) -> Option<PathBuf> {
             || !is_real_non_symlink_dir(&scope)
             || !is_real_non_symlink_dir(&pkg)
             || !is_real_non_symlink_file(&cli)
+            || !matches_playwright_mcp_version(&pkg)
         {
             continue;
         }
@@ -281,11 +327,22 @@ mod tests {
     }
 
     #[test]
-    fn finds_cached_playwright_cli_under_npx_cache_and_rejects_symlink() {
+    fn finds_cached_playwright_cli_under_npx_cache_and_rejects_symlink_or_wrong_version() {
         let dir = std::env::temp_dir().join(format!("mesh-bmcp-{}", uuid::Uuid::new_v4()));
         let cli = dir.join("abc123/node_modules/@playwright/mcp/cli.js");
-        std::fs::create_dir_all(cli.parent().expect("parent")).expect("mkdir");
+        let pkg_dir = cli.parent().expect("parent");
+        std::fs::create_dir_all(pkg_dir).expect("mkdir");
         std::fs::write(&cli, "// stub").expect("write");
+
+        // 缺少 package.json 或版本不匹配时必须拒绝复用。
+        assert_eq!(find_cached_playwright_cli_in(&dir), None);
+        std::fs::write(pkg_dir.join("package.json"), r#"{"version":"0.0.86"}"#).expect("pkg");
+        assert_eq!(find_cached_playwright_cli_in(&dir), None);
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            format!(r#"{{"version":"{PLAYWRIGHT_MCP_VERSION}"}}"#),
+        )
+        .expect("pkg ok");
         assert_eq!(find_cached_playwright_cli_in(&dir), Some(cli.clone()));
 
         #[cfg(unix)]
@@ -296,6 +353,18 @@ mod tests {
             std::os::unix::fs::symlink(&evil, &cli).expect("symlink");
             assert_eq!(find_cached_playwright_cli_in(&dir), None);
         }
+
+        // 启动清扫仅删除普通 pw-*.json 文件，保留无关文件。
+        let cfg_dir = dir.join("runtime");
+        std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+        let stale = cfg_dir.join("pw-stale.json");
+        let keep = cfg_dir.join("other.json");
+        std::fs::write(&stale, "{}").expect("stale");
+        std::fs::write(&keep, "{}").expect("keep");
+        sweep_orphan_configs(&cfg_dir);
+        assert!(!stale.exists());
+        assert!(keep.exists());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

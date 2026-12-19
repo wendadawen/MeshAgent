@@ -9,8 +9,10 @@ mod schema;
 mod tools;
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -53,6 +55,10 @@ pub(super) struct TeamTokens {
     issued_parents: HashSet<String>,
 }
 
+/// 子会话归档后的轻量资源回收回调（由 `lib.rs` 注入，保持 `team` 不反向依赖 `gateway`）。
+pub type ChildArchiveCleanupFn =
+    Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 /// 对话内协作协调器。
 pub struct TeamCoordinator {
     sessions: Arc<SessionManager>,
@@ -73,6 +79,8 @@ pub struct TeamCoordinator {
     inflight_spawns: StdMutex<HashMap<String, HashSet<String>>>,
     /// `mesh_team_spawn_child` 短期幂等去重缓存（原子占位 + 参数指纹校验，5 分钟 LRU）。
     dedup: SpawnDedup,
+    /// 派发失败回收子会话时触发的外部资源清理回调（吊销 `bg_mcp`、停 `bg_tasks`、摘除 `web_preview`）。
+    on_child_archived: StdMutex<Option<ChildArchiveCleanupFn>>,
     shutdown: Arc<Notify>,
 }
 
@@ -158,6 +166,7 @@ impl TeamCoordinator {
             notified_questions: Mutex::new(HashSet::new()),
             inflight_spawns: StdMutex::new(HashMap::new()),
             dedup: SpawnDedup::default(),
+            on_child_archived: StdMutex::new(None),
             shutdown: Arc::new(Notify::new()),
         });
 
@@ -208,6 +217,25 @@ impl TeamCoordinator {
         }
 
         Ok(coord)
+    }
+
+    /// 注入子会话归档清理回调（由 `lib.rs` 装配，不触碰父会话的 `web_proxy` 与 worktree）。
+    pub fn set_child_archive_cleanup(&self, cleanup: ChildArchiveCleanupFn) {
+        *self
+            .on_child_archived
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(cleanup);
+    }
+
+    pub(super) async fn cleanup_archived_child(&self, child_id: &str) {
+        let cb = self
+            .on_child_archived
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            cb(child_id.to_owned()).await;
+        }
     }
 
     /// 返回给 `SessionManager` 注入的会话级内置 MCP 提供器（供独立单测与集成测试复用）。

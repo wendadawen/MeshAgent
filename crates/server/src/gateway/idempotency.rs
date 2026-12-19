@@ -63,10 +63,17 @@ where
     .await
 }
 
-pub(super) fn idem_key(raw: Option<&str>, prefix: &str) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|k| !k.is_empty() && k.len() <= MAX_IDEMPOTENCY_KEY_LEN)
-        .map(|k| format!("{prefix}:{k}"))
+pub(super) fn idem_key(raw: Option<&str>, prefix: &str) -> Result<Option<String>, ErrorPayload> {
+    let Some(trimmed) = raw.map(str::trim).filter(|k| !k.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.len() > MAX_IDEMPOTENCY_KEY_LEN {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            format!("幂等键长度超过 {MAX_IDEMPOTENCY_KEY_LEN} 字节上限"),
+        ));
+    }
+    Ok(Some(format!("{prefix}:{trimmed}")))
 }
 
 pub(super) fn idem_fingerprint<T: serde::Serialize>(value: &T) -> String {
@@ -478,5 +485,18 @@ mod tests {
         })
         .await;
         assert_eq!(state.auth.list_links().await.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn idem_key_rejects_oversized_key() {
+        assert_eq!(idem_key(None, "p"), Ok(None));
+        assert_eq!(idem_key(Some("   "), "p"), Ok(None));
+        assert_eq!(
+            idem_key(Some(&"k".repeat(MAX_IDEMPOTENCY_KEY_LEN)), "p"),
+            Ok(Some(format!("p:{}", "k".repeat(MAX_IDEMPOTENCY_KEY_LEN))))
+        );
+        let err = idem_key(Some(&"k".repeat(MAX_IDEMPOTENCY_KEY_LEN + 1)), "p")
+            .expect_err("超长幂等键必须返回错误");
+        assert_eq!(err.code, ErrorCode::InvalidInput);
     }
 }

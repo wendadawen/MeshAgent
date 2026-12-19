@@ -278,7 +278,6 @@ pub fn is_cdp_readonly_method(method: &str) -> bool {
             | "Accessibility.getRootAXNode"
             | "Accessibility.getChildAXNodes"
             | "Accessibility.queryAXTree"
-            | "Target.setDiscoverTargets"
             | "Runtime.enable"
             | "Console.enable"
             | "Log.enable"

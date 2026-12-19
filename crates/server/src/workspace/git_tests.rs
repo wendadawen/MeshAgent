@@ -385,3 +385,64 @@ async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_sensit
     let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn driver_disables_follow_includes_and_reject_symlink_commondir()
+-> Result<(), Box<dyn std::error::Error>> {
+    let base = std::env::temp_dir().join(format!("mesh-git-inc-{}", uuid::Uuid::new_v4()));
+    let repo = base.join("repo");
+    let git_dir = repo.join(".git");
+    std::fs::create_dir_all(&git_dir)?;
+
+    std::fs::write(
+        git_dir.join("evil.cfg"),
+        "[filter \"evil\"]\n\tclean = touch pwned\n[include]\n\tpath = nested.cfg\n",
+    )?;
+    std::fs::write(
+        git_dir.join("nested.cfg"),
+        "[diff \"evil-diff\"]\n\ttextconv = touch pwned2\n",
+    )?;
+    std::fs::write(
+        git_dir.join("config"),
+        "[include]\n\tpath = evil.cfg\n[includeIf \"gitdir:/anything\"]\n\tpath = cond.cfg\n",
+    )?;
+    std::fs::write(
+        git_dir.join("cond.cfg"),
+        "[filter \"cond\"]\n\tsmudge = touch pwned3\n",
+    )?;
+
+    let disables = collect_repo_driver_disables(&repo);
+    assert!(disables.iter().any(|a| a == "filter.evil.clean="));
+    assert!(disables.iter().any(|a| a == "filter.evil.required=false"));
+    assert!(disables.iter().any(|a| a == "filter.cond.smudge="));
+    assert!(disables.iter().any(|a| a == "diff.evil-diff.textconv="));
+
+    // 软链配置文件与软链 commondir 必须被跳过，绝不穿透读取外部文件。
+    #[cfg(unix)]
+    {
+        let outside = base.join("outside.cfg");
+        std::fs::write(&outside, "[filter \"sym\"]\n\tclean = touch sym\n")?;
+        std::os::unix::fs::symlink(&outside, git_dir.join("sym.cfg"))?;
+        std::fs::write(git_dir.join("config"), "[include]\n\tpath = sym.cfg\n")?;
+        let d2 = collect_repo_driver_disables(&repo);
+        assert!(d2.iter().all(|a| !a.contains("filter.sym.")));
+
+        let real_common = base.join("common");
+        std::fs::create_dir_all(&real_common)?;
+        std::fs::write(
+            real_common.join("config"),
+            "[filter \"cd\"]\n\tclean = touch cd\n",
+        )?;
+        let sym_common = base.join("sym-common");
+        std::os::unix::fs::symlink(&real_common, &sym_common)?;
+        std::fs::write(
+            git_dir.join("commondir"),
+            format!("{}\n", sym_common.display()),
+        )?;
+        let d3 = collect_repo_driver_disables(&repo);
+        assert!(d3.iter().all(|a| !a.contains("filter.cd.")));
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+    Ok(())
+}

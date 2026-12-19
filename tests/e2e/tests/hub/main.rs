@@ -7,6 +7,7 @@ const DRIVERS: mesh_server::DriverSet = mesh_server::DriverSet::MockOnly;
 
 mod collab;
 mod core_regressions;
+mod core_regressions_r3;
 mod git_view;
 mod model_prefs;
 mod phase1_lifecycle;

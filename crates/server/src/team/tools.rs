@@ -290,6 +290,7 @@ async fn handle_spawn_child(
             {
                 tracing::warn!(child_id = %child.id, "归档派发失败的孤儿子会话失败: {archive_err}");
             }
+            coord.cleanup_archived_child(&child.id).await;
             return Err(format!(
                 "{}（child_id: {}，该子会话已作废并归档）",
                 map_dispatch_error(err),

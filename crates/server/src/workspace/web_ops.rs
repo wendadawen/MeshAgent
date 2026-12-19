@@ -50,31 +50,6 @@ impl WebPreviewManager {
             == Some(owner_id)
     }
 
-    pub(in crate::workspace) fn has_other_owner_tabs_sync(&self, owner_id: &str) -> bool {
-        self.quota
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .has_other_owner_tabs(owner_id)
-    }
-
-    pub(in crate::workspace) fn claim_unowned_ai_tab(
-        &self,
-        target_id: &str,
-        owner_id: &str,
-    ) -> bool {
-        if owner_id.is_empty() {
-            return false;
-        }
-        let mut quota = self.quota.lock().unwrap_or_else(|e| e.into_inner());
-        match quota.owner_of(target_id) {
-            None | Some("") => {
-                quota.record_tab(target_id, owner_id, now_millis());
-                true
-            }
-            Some(existing) => existing == owner_id,
-        }
-    }
-
     /// 核实标签归属权：若已明确归属其他会话则拒绝；无归属的初创空白页允许当前会话认领。
     pub(super) fn verify_or_claim_target_owner(
         &self,
@@ -121,11 +96,13 @@ impl WebPreviewManager {
         }
         let managed = {
             let mut guard = self.browser.lock().await;
-            if let Some(browser) = guard.as_ref()
-                && let Ok(live) = self.raw_cdp_targets(browser.port).await
-            {
+            if let Some(browser) = guard.as_ref() {
+                let live_opt = self.raw_cdp_targets(browser.port).await.ok();
                 let mut quota = self.quota.lock().unwrap_or_else(|e| e.into_inner());
-                quota.prune_missing(&live);
+                if let Some(live) = live_opt {
+                    quota.prune_missing(&live);
+                }
+                // raw_cdp_targets 瞬时失败且浏览器仍在运行时，按未裁剪的账本保守拒关。
                 if quota.has_other_owner_tabs(owner_id) {
                     return Err(WorkspaceError::InvalidPath(
                         "安全限制：其他活跃会话仍持有打开的网页标签，禁止关闭共享浏览器".into(),

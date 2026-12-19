@@ -67,13 +67,17 @@ async fn write_session_and_events(
 ) -> Result<Vec<EventEnvelope>, StoreError> {
     let mut prepared_events: Vec<PreparedEvent> = Vec::with_capacity(events.len());
     let mut created_blobs = Vec::new();
+    let mut blob_guards = Vec::new();
     for event in events {
         match encode_for_storage(attachments_dir, event).await {
-            Ok(prepared) => {
+            Ok(mut prepared) => {
                 created_blobs.extend(prepared.created_blobs.iter().cloned());
+                blob_guards.append(&mut prepared.blob_guards);
                 prepared_events.push(prepared);
             }
             Err(err) => {
+                drop(blob_guards);
+                drop(prepared_events);
                 cleanup_unreferenced_blobs(pool, &created_blobs).await;
                 return Err(err);
             }
@@ -116,6 +120,8 @@ async fn write_session_and_events(
     }
     .await;
 
+    // 事务已提交或已回滚：先释放本事务守卫，再清理无任何其他活跃守卫与已提交引用的孤儿附件。
+    drop(blob_guards);
     if tx_res.is_err() {
         cleanup_unreferenced_blobs(pool, &created_blobs).await;
     }

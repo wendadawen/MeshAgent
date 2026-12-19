@@ -174,6 +174,54 @@ async fn interrupt_keeps_user_queue_held_while_system_reminders_survive() -> Tes
 }
 
 #[tokio::test]
+async fn system_wake_during_healthy_turn_under_held_gate_returns_busy_instead_of_trapping()
+-> TestResult {
+    let h = harness().await?;
+    let (m, (sid, mut rx)) = (&h.manager, open_session(&h).await?);
+
+    // 1. 先让会话因打断进入 Held，保留旧的用户排队消息与系统提醒。
+    start_blocked(m, &mut rx, &sid, false).await?;
+    let held_id = queue_user(m, &sid, "user-held", false).await?;
+    assert!(m.send_system_message(&sid, "timer-queued".into()).await?);
+    m.interrupt_session(&sid).await?;
+    assert!(collect_turns(&mut rx, true, 0).await?.is_empty());
+
+    // 2. 空闲态下新到的健康系统唤醒直接开跑，运行期间旧队列仍处于 Held。
+    assert!(!m.send_system_message(&sid, "block".into()).await?);
+    wait_event(&mut rx, |ev| matches!(ev, Event::ApprovalRequested { .. })).await?;
+
+    // 3. 该健康系统回合运行期间再到达新唤醒 W3：必须显式返回 Busy，绝不吞入 Held 队列假报 Ok(true)。
+    assert!(matches!(
+        m.send_system_message(&sid, "wake-w3".into()).await,
+        Err(crate::sessions::SessionError::Busy)
+    ));
+
+    // 4. 当前健康系统回合正常结束后，空闲态重试 W3 立即可执行，同时旧队列仍保持 Held。
+    m.respond_approval(&sid, "ap-1", ApprovalDecision::Allow)
+        .await?;
+    wait_event(&mut rx, |ev| {
+        matches!(ev, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    assert!(!m.send_system_message(&sid, "wake-w3".into()).await?);
+    assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::System]);
+    assert_state(m, &sid, Some(SessionStatus::Idle), &["user-held"]).await?;
+
+    // 5. 用户显式提升后，旧队列与旧系统提醒按序完成。
+    m.promote_queued_message(&sid, &held_id).await?;
+    assert_eq!(
+        collect_turns(&mut rx, false, 2).await?,
+        [TurnKind::Chat, TurnKind::System]
+    );
+    assert_eq!(
+        *h.log.lock().await,
+        ["block", "block", "wake-w3", "user-held", "timer-queued"]
+    );
+    let _ = tokio::fs::remove_dir_all(&h.dir).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn promote_queued_while_busy_interrupts_and_runs_immediately() -> TestResult {
     let h = harness().await?;
     let (m, (sid, mut rx)) = (&h.manager, open_session(&h).await?);

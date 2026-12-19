@@ -21,7 +21,7 @@ use tokio_tungstenite::tungstenite::{
     protocol::WebSocketConfig,
 };
 
-use crate::workspace::browser_mcp::BROWSER_TOKEN_FILE_ENV;
+use crate::workspace::browser_mcp::{BROWSER_TOKEN_FILE_ENV, sweep_orphan_configs};
 use crate::workspace::loopback_mcp::{TokenBook, arm_shutdown, sweep_orphan_tokens};
 use crate::workspace::private_fs::ensure_runtime_subdir;
 use crate::workspace::traits::WorkspaceError;
@@ -35,7 +35,8 @@ mod guard;
 #[path = "web_proxy_handshake.rs"]
 mod handshake;
 use guard::{
-    ResolvedTarget, inspect_client_cdp_command, resolve_cdp_target_id, track_upstream_cdp_events,
+    ResolvedTarget, UpstreamAction, filter_upstream_cdp_message, inspect_client_cdp_command,
+    resolve_cdp_target_id,
 };
 use handshake::{PrefixedStream, accept_loop, handle_conn};
 
@@ -58,6 +59,9 @@ impl WebCdpProxy {
     pub async fn start(web: WebPreviewManager) -> Result<Arc<Self>, WorkspaceError> {
         if let Ok(token_dir) = ensure_runtime_subdir(web.data_dir(), Some("browser-tokens")) {
             sweep_orphan_tokens(&token_dir, BROWSER_TOKEN_PREFIX);
+        }
+        if let Ok(cfg_dir) = ensure_runtime_subdir(web.data_dir(), Some("browser-mcp")) {
+            sweep_orphan_configs(&cfg_dir);
         }
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -304,7 +308,7 @@ async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
     let (mut u_sink, mut u_rx) = up_ws.split();
     let mut last_pointer_at: Option<tokio::time::Instant> = None;
     let mut session_targets: HashMap<String, String> = HashMap::new();
-    let mut pending_create_ids: HashSet<u64> = HashSet::new();
+    let mut pending_create_ids: HashSet<String> = HashSet::new();
     loop {
         tokio::select! {
             biased;
@@ -365,20 +369,30 @@ async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
             },
             msg = u_rx.next() => match msg {
                 Some(Ok(m)) => {
-                    if let Message::Text(ref txt) = m
+                    let out = if let Message::Text(ref txt) = m
                         && let Ok(val) = serde_json::from_str::<Value>(txt)
                     {
-                        track_upstream_cdp_events(
+                        match filter_upstream_cdp_message(
                             &proxy.web,
                             &owner_id,
-                            &val,
+                            val,
                             &mut session_targets,
                             &mut pending_create_ids,
-                        );
-                    }
-                    let closing = matches!(m, Message::Close(_));
-                    if !send_ws_timed(&mut c_sink, m).await || closing {
-                        break;
+                        ) {
+                            UpstreamAction::Forward => Some(m),
+                            UpstreamAction::Rewrite(rewritten) => {
+                                Some(Message::Text(rewritten.to_string().into()))
+                            }
+                            UpstreamAction::Drop => None,
+                        }
+                    } else {
+                        Some(m)
+                    };
+                    if let Some(out) = out {
+                        let closing = matches!(out, Message::Close(_));
+                        if !send_ws_timed(&mut c_sink, out).await || closing {
+                            break;
+                        }
                     }
                 }
                 _ => break,
@@ -424,3 +438,7 @@ async fn write_http_json(stream: &mut TcpStream, status: u16, body: &Value) -> s
     stream.write_all(&json).await?;
     stream.shutdown().await
 }
+
+#[cfg(test)]
+#[path = "web_proxy_isolation_tests.rs"]
+mod proxy_isolation_tests;

@@ -38,6 +38,30 @@ fn cdp_proxy_error(
     err
 }
 
+pub(super) enum UpstreamAction {
+    Forward,
+    Rewrite(Value),
+    Drop,
+}
+
+fn is_forbidden_cdp_method(method: &str) -> bool {
+    matches!(
+        method,
+        "Target.sendMessageToTarget"
+            | "Target.setAutoAttach"
+            | "Target.disposeBrowserContext"
+            | "Browser.setDownloadBehavior"
+    )
+}
+
+fn cdp_id_key(val: &Value) -> Option<String> {
+    let id = val.get("id")?;
+    if id.is_null() {
+        return None;
+    }
+    serde_json::to_string(id).ok()
+}
+
 pub(super) async fn inspect_client_cdp_command(
     web: &WebPreviewManager,
     owner_id: &str,
@@ -45,8 +69,16 @@ pub(super) async fn inspect_client_cdp_command(
     val: &Value,
     page_target_id: &str,
     session_targets: &mut HashMap<String, String>,
-    pending_create_ids: &mut HashSet<u64>,
+    pending_create_ids: &mut HashSet<String>,
 ) -> Option<Value> {
+    if is_forbidden_cdp_method(method) {
+        return Some(cdp_proxy_error(
+            val.get("id"),
+            val.get("sessionId"),
+            "安全限制：禁止调用危险或透传型浏览器 CDP 方法",
+            "browser_method_denied",
+        ));
+    }
     let resolved = resolve_cdp_target_id(method, val, session_targets, page_target_id);
     if matches!(resolved, ResolvedTarget::UnknownSession) {
         return Some(cdp_proxy_error(
@@ -72,12 +104,12 @@ pub(super) async fn inspect_client_cdp_command(
             val.get("sessionId"),
         ));
     }
-    if method == "Browser.close" && web.has_other_owner_tabs_sync(owner_id) {
+    if method == "Browser.close" {
         return Some(cdp_proxy_error(
             val.get("id"),
             val.get("sessionId"),
-            "安全限制：其他会话仍持有网页标签，禁止关闭共享浏览器",
-            "cross_session_denied",
+            "安全限制：禁止通过 CDP 代理直接关闭共享浏览器",
+            "browser_method_denied",
         ));
     }
     if method == "Page.navigate" {
@@ -131,7 +163,7 @@ pub(super) async fn inspect_client_cdp_command(
             ));
         }
         web.enforce_ai_tab_quota(owner_id).await;
-        if let Some(req_id) = val.get("id").and_then(Value::as_u64) {
+        if let Some(req_id) = cdp_id_key(val) {
             pending_create_ids.insert(req_id);
         }
     }
@@ -185,55 +217,102 @@ async fn should_block_for_human_lock(
     }
 }
 
-pub(super) fn track_upstream_cdp_events(
+pub(super) fn filter_upstream_cdp_message(
     web: &WebPreviewManager,
     owner_id: &str,
-    val: &Value,
+    mut val: Value,
     session_targets: &mut HashMap<String, String>,
-    pending_create_ids: &mut HashSet<u64>,
-) {
-    if let Some(id) = val.get("id").and_then(Value::as_u64)
-        && pending_create_ids.remove(&id)
+    pending_create_ids: &mut HashSet<String>,
+) -> UpstreamAction {
+    // 仅通过 Target.createTarget 响应中的 result.targetId 精确登记归属，禁止盲认领。
+    if let Some(id_key) = cdp_id_key(&val)
+        && pending_create_ids.remove(&id_key)
         && let Some(tid) = val.pointer("/result/targetId").and_then(Value::as_str)
         && !tid.is_empty()
     {
         web.record_ai_tab_owner(tid, owner_id);
     }
+
+    // 过滤 Target.getTargets 响应中的 result.targetInfos，绝不泄露其他会话标签。
+    if let Some(infos) = val
+        .pointer_mut("/result/targetInfos")
+        .and_then(Value::as_array_mut)
+    {
+        infos.retain(|info| {
+            info.get("targetId")
+                .and_then(Value::as_str)
+                .is_some_and(|tid| {
+                    !tid.is_empty() && web.is_target_strictly_owned_by(tid, owner_id)
+                })
+        });
+        return UpstreamAction::Rewrite(val);
+    }
+
     let Some(method) = val.get("method").and_then(Value::as_str) else {
-        return;
+        return UpstreamAction::Forward;
     };
     match method {
+        "Target.targetCreated" | "Target.targetInfoChanged" => {
+            let owned = val
+                .pointer("/params/targetInfo/targetId")
+                .and_then(Value::as_str)
+                .is_some_and(|tid| {
+                    !tid.is_empty() && web.is_target_strictly_owned_by(tid, owner_id)
+                });
+            if owned {
+                UpstreamAction::Forward
+            } else {
+                UpstreamAction::Drop
+            }
+        }
         "Target.attachedToTarget" => {
-            if let Some(sid) = val.pointer("/params/sessionId").and_then(Value::as_str)
-                && let Some(tid) = val
-                    .pointer("/params/targetInfo/targetId")
-                    .and_then(Value::as_str)
-                && !sid.is_empty()
-                && !tid.is_empty()
-            {
-                let owned = web.is_target_strictly_owned_by(tid, owner_id)
-                    || (!pending_create_ids.is_empty() && web.claim_unowned_ai_tab(tid, owner_id));
-                if !owned {
-                    return;
-                }
-                if session_targets.len() >= MAX_TRACKED_CDP_SESSIONS {
-                    session_targets.retain(|_, t| web.is_target_strictly_owned_by(t, owner_id));
-                }
-                if session_targets.len() < MAX_TRACKED_CDP_SESSIONS {
-                    session_targets.insert(sid.to_owned(), tid.to_owned());
-                }
+            let Some(sid) = val.pointer("/params/sessionId").and_then(Value::as_str) else {
+                return UpstreamAction::Drop;
+            };
+            let Some(tid) = val
+                .pointer("/params/targetInfo/targetId")
+                .and_then(Value::as_str)
+            else {
+                return UpstreamAction::Drop;
+            };
+            if sid.is_empty() || tid.is_empty() || !web.is_target_strictly_owned_by(tid, owner_id) {
+                return UpstreamAction::Drop;
+            }
+            if session_targets.len() >= MAX_TRACKED_CDP_SESSIONS {
+                session_targets.retain(|_, t| web.is_target_strictly_owned_by(t, owner_id));
+            }
+            if session_targets.len() < MAX_TRACKED_CDP_SESSIONS {
+                session_targets.insert(sid.to_owned(), tid.to_owned());
+                UpstreamAction::Forward
+            } else {
+                UpstreamAction::Drop
             }
         }
         "Target.detachedFromTarget" => {
-            if let Some(sid) = val.pointer("/params/sessionId").and_then(Value::as_str) {
-                session_targets.remove(sid);
+            let tracked = val
+                .pointer("/params/sessionId")
+                .and_then(Value::as_str)
+                .is_some_and(|sid| session_targets.remove(sid).is_some());
+            if tracked {
+                UpstreamAction::Forward
+            } else {
+                UpstreamAction::Drop
             }
         }
         "Target.targetDestroyed" => {
-            if let Some(tid) = val.pointer("/params/targetId").and_then(Value::as_str) {
+            let tid = val.pointer("/params/targetId").and_then(Value::as_str);
+            if let Some(tid) = tid {
                 session_targets.retain(|_, mapped| mapped != tid);
             }
+            let owned = tid.is_some_and(|tid| {
+                !tid.is_empty() && web.is_target_strictly_owned_by(tid, owner_id)
+            });
+            if owned {
+                UpstreamAction::Forward
+            } else {
+                UpstreamAction::Drop
+            }
         }
-        _ => {}
+        _ => UpstreamAction::Forward,
     }
 }

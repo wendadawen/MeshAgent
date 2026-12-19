@@ -470,9 +470,12 @@ pub(super) async fn write_event(
     session_id: Option<&str>,
     event: Event,
 ) -> Result<EventEnvelope, StoreError> {
-    let prepared = super::attachments::encode_for_storage(attachments_dir, event).await?;
+    let mut prepared = super::attachments::encode_for_storage(attachments_dir, event).await?;
     let created_blobs = prepared.created_blobs.clone();
-    match insert_prepared_event(pool, session_id, prepared).await {
+    let blob_guards = std::mem::take(&mut prepared.blob_guards);
+    let res = insert_prepared_event(pool, session_id, prepared).await;
+    drop(blob_guards);
+    match res {
         Ok(env) => Ok(env),
         Err(err) => {
             super::attachments::cleanup_unreferenced_blobs(pool, &created_blobs).await;
