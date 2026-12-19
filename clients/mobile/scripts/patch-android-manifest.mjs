@@ -145,6 +145,10 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
         meshUpdater = updater
         meshHost = host
         meshBridgeDispatcher = dispatcher
+        // Android 11+ 重建 Activity 返回未知来源设置页时 onResume 可能先于 onWebViewCreate 触发，需补调一次恢复安装。
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            updater.onHostResume()
+        }
         // 仅经源锁定 WebMessageListener 暴露单通道原生桥；不支持时 fail-closed，绝不降级回全局对象注入。
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
             val allowedOrigins = mutableSetOf("http://tauri.localhost", "https://tauri.localhost")
@@ -349,6 +353,7 @@ export function patchMainActivityKt(rawSource) {
     "import androidx.activity.OnBackPressedCallback",
     "import androidx.core.view.ViewCompat",
     "import androidx.core.view.WindowInsetsCompat",
+    "import androidx.lifecycle.Lifecycle",
     "import androidx.webkit.WebViewCompat",
     "import androidx.webkit.WebViewFeature",
   ]) {

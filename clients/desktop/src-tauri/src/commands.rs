@@ -53,6 +53,27 @@ pub(crate) fn canonicalize_within(
     Ok((canon_root, canon_target))
 }
 
+/// 剥离 Windows `std::fs::canonicalize` 返回的 verbatim 前缀（先将 `\\?\UNC\` 还原为 `\\`，再剥离 `\\?\`）。
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_str(raw: &str) -> String {
+    if let Some(rest) = raw
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+        .and_then(|_| raw.get(8..))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    PathBuf::from(strip_windows_verbatim_str(&path.to_string_lossy()))
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn should_reveal_in_finder(target: &Path, is_file: bool) -> bool {
     is_file
@@ -260,10 +281,9 @@ pub async fn mesh_open_local_path(
     let cmd = {
         let _ = canon_root;
         let mut c = tokio::process::Command::new("explorer.exe");
-        let raw = canon_target.to_string_lossy();
-        let display_path = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let display_path = strip_windows_verbatim(&canon_target);
         if is_file {
-            c.arg(format!("/select,{display_path}"));
+            c.arg(format!("/select,{}", display_path.to_string_lossy()));
         } else {
             c.arg(display_path);
         }
@@ -302,7 +322,7 @@ pub fn mesh_revoke_html_preview(state: State<'_, Arc<HtmlPreviewStore>>, id: Str
 
 #[cfg(test)]
 mod tests {
-    use super::should_reveal_in_finder;
+    use super::{should_reveal_in_finder, strip_windows_verbatim_str};
     use std::path::Path;
 
     #[test]
@@ -311,5 +331,28 @@ mod tests {
         assert!(should_reveal_in_finder(Path::new("/tmp/Evil.app"), false));
         assert!(should_reveal_in_finder(Path::new("/tmp/Evil.APP"), false));
         assert!(!should_reveal_in_finder(Path::new("/tmp/logs"), false));
+    }
+
+    #[test]
+    fn strips_windows_verbatim_and_unc_prefixes() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\server\share\dir\file.rs"),
+            r"\\server\share\dir\file.rs"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\unc\server\share\dir"),
+            r"\\server\share\dir"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\Users\dev\project"),
+            r"C:\Users\dev\project"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\server\share\dir"),
+            r"\\server\share\dir"
+        );
+        assert_eq!(strip_windows_verbatim_str(r"C:\work\app"), r"C:\work\app");
+        assert_eq!(strip_windows_verbatim_str("/tmp/a/b"), "/tmp/a/b");
+        assert_eq!(strip_windows_verbatim_str("\\\\?\\\u{4e2d}"), "\u{4e2d}");
     }
 }

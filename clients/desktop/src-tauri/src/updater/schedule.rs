@@ -243,15 +243,23 @@ async fn run_silent_check_and_prefetch(app: &AppHandle, handle: &SchedulerHandle
         return;
     }
     let state = app.state::<UpdaterState>();
+    // 先订阅取消令牌再置位 `silent_active` 并抢锁，避免与手动 `preempt_silent` 在入口交错时漏判抢占或漏收取消。
+    let mut cancel_rx = handle.subscribe_cancel();
+    handle.silent_active.store(true, Ordering::Release);
+    let mut silent_guard = SilentActiveGuard {
+        op_guard: None,
+        handle,
+    };
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return;
+    }
     let Some(op_guard) = state.try_lock_operation() else {
         return;
     };
-    handle.silent_active.store(true, Ordering::Release);
-    let _silent_guard = SilentActiveGuard {
-        op_guard: Some(op_guard),
-        handle,
-    };
-    let mut cancel_rx = handle.subscribe_cancel();
+    silent_guard.op_guard = Some(op_guard);
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return;
+    }
 
     let current = app.package_info().version.to_string();
     let proxy = system_proxy_url();

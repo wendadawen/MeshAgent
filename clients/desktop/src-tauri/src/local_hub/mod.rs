@@ -5,6 +5,9 @@
 mod proc;
 mod stop;
 
+#[cfg(windows)]
+pub(crate) use stop::CREATE_NO_WINDOW;
+
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::Mutex;

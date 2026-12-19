@@ -13,7 +13,7 @@ const TERMINATE_POLL_STEP: Duration = Duration::from_millis(120);
 const TERMINATE_POLL_STEP: Duration = Duration::from_millis(100);
 const KILL_EXIT_WAIT: Duration = Duration::from_secs(1);
 #[cfg(windows)]
-pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 优雅停止本进程直接拉起的子进程：Unix 先发 `SIGTERM` 并限时轮询等待退出，超时再升级 `SIGKILL` 并回收。
 pub(super) fn terminate_child_gracefully(child: &mut Child, timeout: Duration) {

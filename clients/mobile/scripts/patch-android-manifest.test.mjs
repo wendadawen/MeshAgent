@@ -52,8 +52,13 @@ test("patchMainActivityKt 注入安全区、返回键、通知 Intent 缓冲与�
     "package dev.meshagent.mobile\n\nclass MainActivity : TauriActivity()\n";
   const once = patchMainActivityKt(raw);
   assert.match(once, /import android\.content\.Intent/);
+  assert.match(once, /import androidx\.lifecycle\.Lifecycle/);
   assert.match(once, /import androidx\.webkit\.WebViewCompat/);
   assert.match(once, /import androidx\.webkit\.WebViewFeature/);
+  assert.match(
+    once,
+    /meshUpdater = updater[\s\S]+if \(lifecycle\.currentState\.isAtLeast\(Lifecycle\.State\.RESUMED\)\) \{\s*updater\.onHostResume\(\)\s*\}/,
+  );
   assert.doesNotMatch(once, /override fun onCreate/);
   assert.doesNotMatch(once, /addJavascriptInterface/);
   assert.match(
