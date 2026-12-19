@@ -122,6 +122,9 @@ describe("搜索与筛选能力", () => {
     const view = render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
     fireEvent.change(view.getByPlaceholderText(/发消息给/), { target: { value: "检查目录" } });
     const create = view.getByRole("button", { name: "发送" }) as HTMLButtonElement;
+    await waitFor(() => expect(listing).toHaveBeenCalledWith("/gone"));
+    expect(create.disabled).toBe(true);
+    fireEvent.click(view.getByRole("button", { name: /选择项目/ }));
     await view.findByText("Documents");
     expect(listing).toHaveBeenCalledWith(null);
     expect(create.disabled).toBe(true);
@@ -132,6 +135,7 @@ describe("搜索与筛选能力", () => {
     expect(create.disabled).toBe(true);
     await view.findByText("此目录只能浏览，请选择其他目录");
     expect(create.disabled).toBe(true);
+    fireEvent.click(view.getByRole("button", { name: "完成" }));
     fireEvent.click(view.getByRole("button", { name: "无项目" }));
     expect(create.disabled).toBe(false);
   });

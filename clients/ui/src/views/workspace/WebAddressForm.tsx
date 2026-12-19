@@ -2,7 +2,7 @@
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
-import type { WebControlHolder } from "../../protocol/generated/WebControlHolder";
+import type { WebControlHolder } from "../../protocol";
 import type { WebCdpNavAction } from "../../state/types";
 import styles from "./WebTab.module.css";
 

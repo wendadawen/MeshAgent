@@ -367,7 +367,7 @@ const Panel = memo(
           {session.cwd && visited.has("git") ? (
             <div hidden={Boolean(dynamic) || tab !== "git"} className={styles.tabPane}>
               <GitTab
-                key={`${hubId ?? ""}\0${session.id}`}
+                key={`${hubId ?? ""}\0${session.id}\0${session.cwd ?? ""}`}
                 session={session}
                 active={!dynamic && tab === "git"}
               />
@@ -380,7 +380,11 @@ const Panel = memo(
           ) : null}
           {dynamic ? (
             <div key="web" className={styles.tabPane}>
-              <WebTab key={session.id} session={session} tab={dynamic} />
+              <WebTab
+                key={`${hubId ?? ""}\0${session.id}\0${dynamic.id}`}
+                session={session}
+                tab={dynamic}
+              />
             </div>
           ) : null}
         </div>

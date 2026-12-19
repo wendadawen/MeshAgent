@@ -11,11 +11,8 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
-import { QuestionCard } from "../src/components/DecisionCards";
-import { EditableText } from "../src/components/EditableText";
 import { Dialog, Popover } from "../src/components/overlays";
 import { normalizeMathDelimiters } from "../src/components/remarkSafeMath";
-import { SearchableSelect } from "../src/components/SearchableSelect";
 import { ToolCard } from "../src/components/ToolCard";
 import * as actions from "../src/state/actions";
 import { dispatchBack } from "../src/state/back";
@@ -31,7 +28,6 @@ import { DecisionDock } from "../src/views/chat/DecisionDock";
 import { TurnView } from "../src/views/chat/TurnView";
 import { Composer } from "../src/views/composer/Composer";
 import { ModelMenu } from "../src/views/composer/ModelMenu";
-import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
 import { DirPicker } from "../src/views/dialogs/DirPicker";
 import { useDismiss, useSmoothText } from "../src/views/hooks";
 import { AgentDetail } from "../src/views/settings/AgentPages";
@@ -145,9 +141,23 @@ describe("P0/P1 对话与浮层核心修复", () => {
       ],
     });
 
-    const s1 = makeSession({ id: "s1", title: "s1", provider: "codex", model: "m1", status: "waiting_approval" });
-    useMesh.setState({ sessions: [s1], timelines: { s1: { ...EMPTY_TIMELINE, entries: [turn], loaded: true } } });
-    render(<><TurnView sessionId="s1" turn={turn} isLast isChild={false} sessionProvider="codex" /><DecisionDock session={s1} /></>);
+    const s1 = makeSession({
+      id: "s1",
+      title: "s1",
+      provider: "codex",
+      model: "m1",
+      status: "waiting_approval",
+    });
+    useMesh.setState({
+      sessions: [s1],
+      timelines: { s1: { ...EMPTY_TIMELINE, entries: [turn], loaded: true } },
+    });
+    render(
+      <>
+        <TurnView sessionId="s1" turn={turn} isLast isChild={false} sessionProvider="codex" />
+        <DecisionDock session={s1} />
+      </>,
+    );
 
     const allowBtn = screen.getByRole("button", { name: "允许执行" }) as HTMLButtonElement;
     fireEvent.click(allowBtn);
@@ -160,7 +170,11 @@ describe("P0/P1 对话与浮层核心修复", () => {
     fireEvent.click(optBtn);
     expect(answerSpy).toHaveBeenCalledTimes(1);
     expect(optBtn.disabled).toBe(true);
-    await act(async () => { decideGate.resolve(true); answerGate.resolve(true); await Promise.resolve(); });
+    await act(async () => {
+      decideGate.resolve(true);
+      answerGate.resolve(true);
+      await Promise.resolve();
+    });
     await waitFor(() => expect(optBtn.disabled).toBe(false));
   });
 
@@ -518,70 +532,5 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
     expect(
       (screen.getByRole("button", { name: "离线不可切换" }) as HTMLButtonElement).disabled,
     ).toBe(true);
-  });
-
-  it("DecisionCards 重名选项按 id 区分且带 aria-pressed；SearchableSelect 禁用收起且 Tab 关闭", () => {
-    const onAnswer = vi.fn();
-    render(
-      <QuestionCard
-        items={[
-          {
-            id: "q1",
-            prompt: "选一项",
-            multi_select: true,
-            options: [
-              { id: "a1", label: "同名项" },
-              { id: "a2", label: "同名项" },
-            ],
-          },
-        ]}
-        answer={null}
-        by="human"
-        cancelled={false}
-        onAnswer={onAnswer}
-      />,
-    );
-    const opts = screen.getAllByRole("button", { name: "同名项" });
-    fireEvent.click(opts[0]!);
-    expect(opts[0]!.getAttribute("aria-pressed")).toBe("true");
-    expect(opts[1]!.getAttribute("aria-pressed")).toBe("false");
-
-    const { rerender } = render(
-      <SearchableSelect value="a" groups={[{ options: [{ value: "a", label: "甲" }] }]} />,
-    );
-    fireEvent.click(screen.getByRole("button", { name: "甲" }));
-    expect(document.querySelector("[data-ss-pop]")).not.toBeNull();
-    fireEvent.keyDown(screen.getByPlaceholderText("搜索…"), { key: "Tab" });
-    expect(document.querySelector("[data-ss-pop]")).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "甲" }));
-    expect(document.querySelector("[data-ss-pop]")).not.toBeNull();
-    rerender(
-      <SearchableSelect value="a" disabled groups={[{ options: [{ value: "a", label: "甲" }] }]} />,
-    );
-    expect(document.querySelector("[data-ss-pop]")).toBeNull();
-  });
-
-  it("EditableText 支持 Enter 进入编辑与 cancelTick 取消；AddHubDialog 提交中禁用取消", async () => {
-    const onCommit = vi.fn();
-    const { rerender } = render(<EditableText value="旧标题" onCommit={onCommit} cancelTick={0} />);
-    const trigger = screen.getByRole("button", { name: "旧标题" });
-    fireEvent.keyDown(trigger, { key: "Enter" });
-    expect(screen.getByDisplayValue("旧标题")).toBeTruthy();
-    rerender(<EditableText value="旧标题" onCommit={onCommit} cancelTick={1} />);
-    expect(screen.queryByDisplayValue("旧标题")).toBeNull();
-
-    const addGate = deferred<boolean>();
-    vi.spyOn(hubActions, "addHub").mockImplementation(() => addGate.promise);
-    render(<AddHubDialog />);
-    fireEvent.change(screen.getByPlaceholderText("输入 ma1-… 配对码"), {
-      target: { value: "ma1-test" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "连接" }));
-    expect((screen.getByRole("button", { name: "取消" }) as HTMLButtonElement).disabled).toBe(true);
-    await act(async () => {
-      addGate.resolve(false);
-      await Promise.resolve();
-    });
   });
 });

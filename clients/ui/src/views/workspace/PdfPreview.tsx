@@ -35,6 +35,8 @@ interface OutlineNode {
   items?: OutlineNode[];
 }
 
+type DestroyablePdfDoc = PDFDocumentProxy & { destroy?: () => Promise<void> };
+
 interface FlatOutlineItem {
   id: string;
   title: string;
@@ -178,6 +180,7 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
     searchCacheCharsRef.current = 0;
 
     let task: ReturnType<typeof getDocument>;
+    let resolvedDoc: DestroyablePdfDoc | null = null;
     try {
       // 变量承接参数，避免 pdf.js 类型未声明 isEvalSupported 时被多余属性检查拒绝。
       const source = {
@@ -197,7 +200,14 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
     }
     void task.promise.then(
       (doc) => {
-        if (disposed) return;
+        const destroyable = doc as DestroyablePdfDoc;
+        if (disposed) {
+          if (typeof destroyable.destroy === "function") {
+            void destroyable.destroy().catch(() => undefined);
+          }
+          return;
+        }
+        resolvedDoc = destroyable;
         setLoaded({ data: props.base64, pdf: doc });
         if (typeof doc.getOutline === "function") {
           void doc.getOutline().then(
@@ -218,9 +228,22 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
     );
     return () => {
       disposed = true;
+      const docToDestroy = resolvedDoc;
+      resolvedDoc = null;
+      if (docToDestroy && typeof docToDestroy.destroy === "function") {
+        void docToDestroy.destroy().catch(() => undefined);
+      }
       void task.destroy().catch(() => undefined);
     };
   }, [props.base64]);
+
+  const bindCanvas = useCallback((el: HTMLCanvasElement | null) => {
+    if (!el && canvasRef.current) {
+      canvasRef.current.width = 0;
+      canvasRef.current.height = 0;
+    }
+    canvasRef.current = el;
+  }, []);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -239,6 +262,13 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
     let disposed = false;
     let renderTask: RenderTask | undefined;
     let textLayer: TextLayer | undefined;
+    let offscreen: HTMLCanvasElement | null = null;
+    const releaseOffscreen = () => {
+      if (!offscreen) return;
+      offscreen.width = 0;
+      offscreen.height = 0;
+      offscreen = null;
+    };
     setError(null);
     void (async () => {
       let pdfPage: Awaited<ReturnType<PDFDocumentProxy["getPage"]>> | undefined;
@@ -258,18 +288,19 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
         );
         const viewport = pdfPage.getViewport({ scale });
         // 离屏渲染完成再替换画面，快速翻页与窗口调整不会争用同一个 canvas。
-        const offscreen = document.createElement("canvas");
+        offscreen = document.createElement("canvas");
         offscreen.width = Math.max(1, Math.ceil(viewport.width));
         offscreen.height = Math.max(1, Math.ceil(viewport.height));
         renderTask = pdfPage.render({ canvas: offscreen, viewport });
         await renderTask.promise;
-        if (disposed || !canvasRef.current || !stageRef.current) return;
+        if (disposed || !canvasRef.current || !stageRef.current || !offscreen) return;
         const canvas = canvasRef.current;
         canvas.width = offscreen.width;
         canvas.height = offscreen.height;
         const context = canvas.getContext("2d");
         if (!context) throw new Error("无法创建页面渲染画布");
         context.drawImage(offscreen, 0, 0);
+        releaseOffscreen();
         stageRef.current.style.setProperty("--pdf-width", `${zoom}%`);
         setRendered({ pdf, page, width, zoom });
 
@@ -277,7 +308,7 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
         if (textHost && typeof pdfPage.getTextContent === "function") {
           try {
             if (typeof TextLayer === "function") {
-              textHost.innerHTML = "";
+              textHost.replaceChildren();
               // 文本层缩放严格对齐画布 CSS 显示宽度（不受像素/边长上限钳制影响），消除高 DPR/高倍缩放偏移。
               const cssScale = Math.max(0.01, (width * zoom) / (natural.width * 100));
               textHost.style.setProperty("--total-scale-factor", String(cssScale));
@@ -302,6 +333,7 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
           setError(err instanceof Error ? err.message : String(err));
         }
       } finally {
+        releaseOffscreen();
         pdfPage?.cleanup();
       }
     })();
@@ -309,6 +341,7 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
       disposed = true;
       renderTask?.cancel();
       textLayer?.cancel();
+      releaseOffscreen();
     };
   }, [pdf, page, width, zoom]);
 
@@ -525,7 +558,7 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
           {rendering && !error ? <div className={styles.message}>正在加载 PDF…</div> : null}
           <div ref={stageRef} className={styles.pageStage} hidden={rendering || Boolean(error)}>
             <canvas
-              ref={canvasRef}
+              ref={bindCanvas}
               aria-label={`PDF 第 ${page} 页`}
               className={styles.page}
               hidden={rendering || Boolean(error)}

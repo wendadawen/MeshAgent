@@ -96,7 +96,7 @@
 
 .title {
   overflow: hidden;
-  font-size: var(--fs-md);
+  font-size: var(--fs-ui);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -262,7 +262,7 @@
     padding-block: 6px;
   }
   .title {
-    font-size: var(--fs-md);
+    font-size: var(--fs-ui);
   }
   .time {
     color: var(--color-text-3);

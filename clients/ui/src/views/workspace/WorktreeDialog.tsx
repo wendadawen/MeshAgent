@@ -1,7 +1,6 @@
-// 轻量按需 Worktree 管理弹窗：通过 Portal Dialog 渲染，直读实时会话状态，支持创建隔离工作树、绑定空闲会话与一键清理孤儿 Worktree。
+// 轻量按需 Worktree 管理弹窗：复用 Portal Dialog 渲染，直读实时会话状态，支持创建隔离工作树、绑定空闲会话与一键清理孤儿 Worktree。
 
-import { memo, useCallback, useEffect, useState } from "react";
-import { createPortal } from "react-dom";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
 import { reportError } from "../../state/errors";
@@ -14,18 +13,16 @@ import {
   pruneWorktrees,
   removeWorktree,
 } from "../../state/workspace";
-import { useModalBack, useNarrow } from "../hooks";
+import { useModalBack } from "../hooks";
 import styles from "./WorktreeDialog.module.css";
 
 export const WorktreeDialog = memo(function WorktreeDialog(props: {
   sessionId: string;
   currentBranch: string | null;
   onClose: () => void;
-  onCreated?: (info: WorktreeInfo, bound: boolean) => void;
 }) {
-  const { sessionId, currentBranch, onClose, onCreated } = props;
+  const { sessionId, currentBranch, onClose } = props;
   const session = useSession(sessionId);
-  const narrow = useNarrow();
   useModalBack(onClose);
 
   const [items, setItems] = useState<WorktreeInfo[]>([]);
@@ -38,32 +35,61 @@ export const WorktreeDialog = memo(function WorktreeDialog(props: {
   const canBind = Boolean(session) && !isChildSession && !isBusySession;
   const [bindSession, setBindSession] = useState(true);
 
+  const mountedRef = useRef(true);
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+  const listReqSeqRef = useRef(0);
+  const opReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      listReqSeqRef.current += 1;
+      opReqSeqRef.current += 1;
+    };
+  }, []);
+
+  const isCurrentList = (sid: string, seq: number) =>
+    mountedRef.current && sessionIdRef.current === sid && listReqSeqRef.current === seq;
+  const isCurrentOp = (sid: string, seq: number) =>
+    mountedRef.current && sessionIdRef.current === sid && opReqSeqRef.current === seq;
+
   const reload = useCallback(async () => {
+    const sid = sessionId;
+    const seq = (listReqSeqRef.current += 1);
     setLoading(true);
     try {
-      const list = await listWorktrees(sessionId);
-      setItems(list);
+      const list = await listWorktrees(sid);
+      if (isCurrentList(sid, seq)) setItems(list);
     } catch (err) {
-      reportError(err);
+      if (isCurrentList(sid, seq)) reportError(err);
     } finally {
-      setLoading(false);
+      if (isCurrentList(sid, seq)) setLoading(false);
     }
   }, [sessionId]);
 
   useEffect(() => {
+    setItems([]);
+    setBusy(false);
+    setBaseRef(currentBranch ?? "");
+    opReqSeqRef.current += 1;
     void reload();
-  }, [reload]);
+  }, [reload, currentBranch]);
 
   const handleCreate = async () => {
+    const sid = sessionId;
+    const seq = (opReqSeqRef.current += 1);
     setBusy(true);
     try {
       const shouldBind = bindSession && canBind;
       const info = await createWorktree(
-        sessionId,
+        sid,
         branchName.trim() || null,
         baseRef.trim() || null,
         shouldBind,
       );
+      if (!isCurrentOp(sid, seq)) return;
       toast(
         shouldBind
           ? `已创建并切换至隔离 Worktree（${info.branch ?? "新分支"}）`
@@ -71,19 +97,21 @@ export const WorktreeDialog = memo(function WorktreeDialog(props: {
         "check",
       );
       setBranchName("");
-      onCreated?.(info, shouldBind);
       await reload();
     } catch (err) {
-      reportError(err);
+      if (isCurrentOp(sid, seq)) reportError(err);
     } finally {
-      setBusy(false);
+      if (isCurrentOp(sid, seq)) setBusy(false);
     }
   };
 
   const handleRemove = async (wt: WorktreeInfo) => {
+    const sid = sessionId;
+    const seq = (opReqSeqRef.current += 1);
     setBusy(true);
     try {
-      const res = await removeWorktree(sessionId, wt.path);
+      const res = await removeWorktree(sid, wt.path);
+      if (!isCurrentOp(sid, seq)) return;
       if (res.removed) {
         toast("已清理托管 Worktree", "check");
         await reload();
@@ -91,16 +119,19 @@ export const WorktreeDialog = memo(function WorktreeDialog(props: {
         toast(res.reason || "未能删除该 Worktree", "alert");
       }
     } catch (err) {
-      reportError(err);
+      if (isCurrentOp(sid, seq)) reportError(err);
     } finally {
-      setBusy(false);
+      if (isCurrentOp(sid, seq)) setBusy(false);
     }
   };
 
   const handlePrune = async () => {
+    const sid = sessionId;
+    const seq = (opReqSeqRef.current += 1);
     setBusy(true);
     try {
-      const res = await pruneWorktrees(sessionId);
+      const res = await pruneWorktrees(sid);
+      if (!isCurrentOp(sid, seq)) return;
       if (res.removed.length > 0) {
         toast(`已清理 ${res.removed.length} 个孤儿 Worktree`, "check");
       } else if (res.skipped.length > 0) {
@@ -110,14 +141,14 @@ export const WorktreeDialog = memo(function WorktreeDialog(props: {
       }
       await reload();
     } catch (err) {
-      reportError(err);
+      if (isCurrentOp(sid, seq)) reportError(err);
     } finally {
-      setBusy(false);
+      if (isCurrentOp(sid, seq)) setBusy(false);
     }
   };
 
-  return createPortal(
-    <Dialog title="隔离 Worktree 管理" narrow={narrow} onClose={onClose}>
+  return (
+    <Dialog title="隔离 Worktree 管理" onClose={onClose}>
       <div className={styles.body}>
         <div className={styles.section}>
           <div className={styles.fieldRow}>
@@ -201,7 +232,6 @@ export const WorktreeDialog = memo(function WorktreeDialog(props: {
           )}
         </div>
       </div>
-    </Dialog>,
-    document.body,
+    </Dialog>
   );
 });

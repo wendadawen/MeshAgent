@@ -113,20 +113,24 @@ describe("P0-1/P0-4/P1-1: Portal 浮层、容器标记与顶栏最大化按钮",
     expect(onCloseMenu).toHaveBeenCalledTimes(1);
 
     const { container: previewHost } = render(
-      <div>
+      <aside data-workspace-panel="true">
         <FilePreviewPane
           sessionId="s1"
           file={mkFile("readme.md", "# Title")}
           onBack={noop}
           onRefresh={noop}
         />
-      </div>,
+      </aside>,
     );
+    const panelEl = previewHost.querySelector('[data-workspace-panel="true"]') as HTMLElement;
+    const beforeRoot = panelEl.firstElementChild;
     fireEvent.click(screen.getByTitle("全屏阅读"));
     const fsOverlay = document.querySelector('[data-fullscreen-overlay="true"]') as HTMLElement;
-    expect(fsOverlay.parentElement).toBe(document.body);
-    expect(fsOverlay.getAttribute("data-workspace-panel")).toBe("true");
-    expect(previewHost.contains(fsOverlay)).toBe(false);
+    expect(fsOverlay).toBe(beforeRoot);
+    expect(previewHost.contains(fsOverlay)).toBe(true);
+    expect(panelEl.getAttribute("data-fullscreen-child")).toBe("true");
+    fireEvent.click(screen.getByTitle("退出全屏"));
+    expect(panelEl.hasAttribute("data-fullscreen-child")).toBe(false);
 
     useMesh.setState({ sessions: [mkSession("s1")] });
     vi.spyOn(workspace, "listWorktrees").mockResolvedValue([]);

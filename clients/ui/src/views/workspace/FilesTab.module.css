@@ -224,7 +224,7 @@
   gap: 5px;
   max-width: 100%;
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-accent);
 }
 
@@ -237,7 +237,7 @@
 
 .matchPreview {
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-2);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -263,7 +263,7 @@
   min-width: 0;
   overflow: hidden;
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -370,7 +370,7 @@
   width: 100%;
   border-collapse: collapse;
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
 }
 
 .csvTable th,
@@ -395,7 +395,7 @@
   overflow: auto;
   padding: 6px 0;
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   line-height: 1.55;
   font-variant-ligatures: none;
 }

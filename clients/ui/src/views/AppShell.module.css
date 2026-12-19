@@ -1,5 +1,8 @@
 .app {
-  --panel-open-w: max(280px, min(var(--panel-w), calc(100vw - var(--side-w) - 300px)));
+  --panel-open-w: max(
+    var(--panel-min-w, 280px),
+    min(var(--panel-w), calc(100vw - var(--side-w) - var(--main-min-w, 300px)))
+  );
   position: relative;
   display: flex;
   width: 100%;
@@ -9,7 +12,10 @@
 }
 
 .app[data-collapsed] {
-  --panel-open-w: max(280px, min(var(--panel-w), calc(100vw - 300px)));
+  --panel-open-w: max(
+    var(--panel-min-w, 280px),
+    min(var(--panel-w), calc(100vw - var(--main-min-w, 300px)))
+  );
 }
 
 /* macOS 融顶栏在宽窄屏均保留红绿灯避让高度与顶部拖拽区，三栏顶线对齐且不影响移动端安全区。 */
@@ -33,7 +39,7 @@
   top: 0;
   bottom: 0;
   left: 0;
-  z-index: 6;
+  z-index: var(--z-side);
   width: var(--side-w);
   overflow: hidden;
   border-right: 1px solid var(--color-line);
@@ -62,10 +68,10 @@
 
 .sideDrag {
   position: absolute;
-  top: 0;
+  top: var(--macos-titlebar-h);
   right: 0;
   bottom: 0;
-  z-index: 20;
+  z-index: var(--z-resize);
   width: 10px;
   cursor: col-resize;
   touch-action: none;
@@ -132,7 +138,7 @@
   top: 0;
   right: 0;
   bottom: 0;
-  z-index: 6;
+  z-index: var(--z-side);
   width: var(--panel-open-w);
   overflow: hidden;
   border-left: 1px solid transparent;
@@ -176,7 +182,7 @@
 .panelIn {
   /* 外层合成位移仅负责滑入滑出，内部始终按真实展开宽度排版，避免逐帧重排。 */
   width: calc(var(--panel-open-w) - 1px);
-  min-width: 280px;
+  min-width: var(--panel-min-w, 280px);
   height: 100%;
   opacity: 0;
   transition: opacity 0.2s var(--ease-spring);
@@ -188,10 +194,10 @@
 
 .panelDrag {
   position: absolute;
-  top: 0;
+  top: var(--macos-titlebar-h);
   bottom: 0;
   left: 0;
-  z-index: 20;
+  z-index: var(--z-resize);
   width: 10px;
   cursor: col-resize;
   touch-action: none;
@@ -229,7 +235,7 @@
   position: absolute;
   inset: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
     env(safe-area-inset-left);
-  z-index: 1;
+  z-index: var(--z-base);
   width: auto;
   border: 0;
   contain: layout paint style;
@@ -257,7 +263,7 @@
   position: absolute;
   inset: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
     env(safe-area-inset-left);
-  z-index: 2;
+  z-index: var(--z-pane);
   margin: 0;
   contain: layout paint style;
   visibility: visible;
@@ -296,7 +302,7 @@
   position: absolute;
   inset: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
     env(safe-area-inset-left);
-  z-index: 3;
+  z-index: var(--z-pane-top);
   width: auto;
   border: 0;
   contain: layout paint style;
@@ -313,4 +319,26 @@
   transition:
     transform 0.34s var(--ease-spring),
     visibility 0s;
+}
+
+/* macOS 窄屏以 max() 合并标题栏与安全区顶距，防止 padding-top 与 inset 叠加产生双倍留白。 */
+.app[data-platform="macos"][data-narrow] .side,
+.app[data-platform="macos"][data-narrow] .main,
+.app[data-platform="macos"][data-narrow] .panel {
+  top: 0;
+}
+
+.app[data-platform="macos"][data-narrow] .sideIn,
+.app[data-platform="macos"][data-narrow] .main,
+.app[data-platform="macos"][data-narrow] .panelIn {
+  padding-top: max(var(--macos-titlebar-h), env(safe-area-inset-top, 0px));
+}
+
+/* 子预览全屏覆盖时解除面板裁切与堆叠上下文限制，让 position: fixed 覆满视口且不压过 body Portal 浮层。 */
+.panel[data-fullscreen-child],
+.app[data-narrow] .panel[data-fullscreen-child] {
+  z-index: auto;
+  overflow: visible;
+  contain: none;
+  transform: none;
 }

@@ -9,7 +9,7 @@
 .wrap input {
   flex: 1;
   min-width: 0;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text);
 }
 
@@ -63,8 +63,10 @@
   color: var(--color-text-3);
 }
 
-@media (max-width: 959px) {
+@media (max-width: 959px), (pointer: coarse) {
+  .wrap input,
+  .compact input,
   .bar input {
-    font-size: var(--fs-lg);
+    font-size: var(--fs-input-touch);
   }
 }

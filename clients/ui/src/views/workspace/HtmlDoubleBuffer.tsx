@@ -101,6 +101,8 @@ export function HtmlDoubleBuffer(props: {
   const [activeIdx, setActiveIdx] = useState<0 | 1>(0);
   const [linkPrompt, setLinkPrompt] = useState<LinkPrompt | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [staleNotice, setStaleNotice] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
 
   const frameRefs = useRef<[HTMLIFrameElement | null, HTMLIFrameElement | null]>([null, null]);
   const slotsRef = useRef<[BufferSlot | null, BufferSlot | null]>([null, null]);
@@ -129,7 +131,7 @@ export function HtmlDoubleBuffer(props: {
   }, []);
 
   const abortStandby = useCallback(
-    (slotIdx: 0 | 1, key: number) => {
+    (slotIdx: 0 | 1, key: number, notice?: string) => {
       const pending = pendingSwapRef.current;
       if (!pending || pending.swapped || pending.slotIdx !== slotIdx || pending.key !== key) {
         return;
@@ -137,6 +139,7 @@ export function HtmlDoubleBuffer(props: {
       pending.swapped = true;
       cancelPendingTimers();
       pendingSwapRef.current = null;
+      if (notice) setStaleNotice(notice);
       const curSlots = slotsRef.current;
       const stale = curSlots[slotIdx];
       if (!stale || stale.key !== key) return;
@@ -157,6 +160,7 @@ export function HtmlDoubleBuffer(props: {
       pending.swapped = true;
       cancelPendingTimers();
       pendingSwapRef.current = null;
+      setStaleNotice(null);
 
       const curSlots = slotsRef.current;
       const oldIdx: 0 | 1 = slotIdx === 0 ? 1 : 0;
@@ -202,6 +206,7 @@ export function HtmlDoubleBuffer(props: {
     let disposed = false;
     setLinkPrompt(null);
     setLoadError(null);
+    setStaleNotice(null);
 
     const handleAcquireFailure = () => {
       if (disposed || revisionRef.current !== rev) return;
@@ -238,14 +243,14 @@ export function HtmlDoubleBuffer(props: {
         loaded: false,
         swapped: false,
         scrollTimer: null,
-        // 仅在帧已就绪（loaded）时强制切屏；未就绪则放弃本次 standby，保留旧帧避免白屏。
+        // 仅在帧已就绪（loaded）时强制切屏；未就绪则保留旧帧防白屏，并提示用户可重试最新内容。
         swapTimer: setTimeout(() => {
           const cur = pendingSwapRef.current;
           if (!cur || cur.slotIdx !== standbyIdx || cur.key !== key) return;
           if (cur.loaded) {
             commitSwap(standbyIdx, key);
           } else {
-            abortStandby(standbyIdx, key);
+            abortStandby(standbyIdx, key, "新内容渲染超时，当前仍显示上一版预览");
           }
         }, SWAP_TIMEOUT_MS),
         raf1: null,
@@ -281,7 +286,7 @@ export function HtmlDoubleBuffer(props: {
     return () => {
       disposed = true;
     };
-  }, [html, cancelPendingTimers, commitSwap, abortStandby, writeSlots]);
+  }, [html, reloadNonce, cancelPendingTimers, commitSwap, abortStandby, writeSlots]);
 
   // 组件卸载时取消定时器并立即释放全部前后台预览句柄。
   useEffect(() => {
@@ -378,7 +383,7 @@ export function HtmlDoubleBuffer(props: {
   const handleFrameError = (slotIdx: 0 | 1, key: number) => {
     const pending = pendingSwapRef.current;
     if (pending && pending.slotIdx === slotIdx && pending.key === key) {
-      abortStandby(slotIdx, key);
+      abortStandby(slotIdx, key, "新内容加载失败，当前仍显示上一版预览");
       return;
     }
     if (activeIdxRef.current === slotIdx) {
@@ -423,6 +428,20 @@ export function HtmlDoubleBuffer(props: {
           );
         })}
       </div>
+
+      {staleNotice ? (
+        <div className={`${styles.banner} ${styles.bannerWarn}`} role="status">
+          <span className={styles.bannerText}>{staleNotice}</span>
+          <div className={styles.bannerActions}>
+            <Button size="xs" variant="primary" onClick={() => setReloadNonce((n) => n + 1)}>
+              重试
+            </Button>
+            <Button size="xs" variant="ghost" onClick={() => setStaleNotice(null)}>
+              关闭
+            </Button>
+          </div>
+        </div>
+      ) : null}
 
       {linkPrompt ? (
         <div

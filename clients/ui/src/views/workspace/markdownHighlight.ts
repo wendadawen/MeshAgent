@@ -8,6 +8,15 @@ const MAX_MATCHES = 5000;
 const BLOCK_SELECTOR =
   "p, li, h1, h2, h3, h4, h5, h6, blockquote, pre, tr, td, th, div, section, article";
 
+type HighlightOwner = symbol | HTMLElement;
+/** 当前持有全局 CSS.highlights 注册槽的实例标识，避免多预览并行或卸载时互相误清。 */
+let activeHighlightOwner: HighlightOwner | null = null;
+
+/** 创建独立的搜索高亮持有者 Token，供组件实例在卸载或切换时精准释放自己的全局高亮。 */
+export function createHighlightOwner(): symbol {
+  return Symbol("mesh-search-highlight");
+}
+
 export interface TextMatch {
   startNode: Text;
   startOffset: number;
@@ -171,12 +180,20 @@ export function collectMarkdownTextMatches(root: HTMLElement, query: string): Te
   return collectCrossNodeMatches(root, query);
 }
 
-/** 清理渲染态搜索高亮注册项与回落态标记。 */
-export function clearMarkdownSearchHighlight(root?: HTMLElement | null) {
-  const api = getCssHighlights();
-  if (api) {
-    api.registry.delete(MD_SEARCH_HIGHLIGHT);
-    api.registry.delete(MD_SEARCH_ACTIVE_HIGHLIGHT);
+/** 清理渲染态搜索高亮注册项与回落态标记（仅当调用方是当前持有者或无持有者时清理全局 CSS.highlights）。 */
+export function clearMarkdownSearchHighlight(root?: HTMLElement | null, owner?: symbol) {
+  const caller: HighlightOwner | null = owner ?? root ?? null;
+  const canClearGlobal =
+    caller === null || activeHighlightOwner === null || activeHighlightOwner === caller;
+  if (canClearGlobal) {
+    const api = getCssHighlights();
+    if (api) {
+      api.registry.delete(MD_SEARCH_HIGHLIGHT);
+      api.registry.delete(MD_SEARCH_ACTIVE_HIGHLIGHT);
+    }
+    if (caller === null || activeHighlightOwner === caller) {
+      activeHighlightOwner = null;
+    }
   }
   if (root) {
     delete root.dataset.mdSearchTotal;
@@ -190,10 +207,11 @@ export function applyMarkdownSearchHighlight(
   root: HTMLElement | null,
   query: string,
   activeIndex: number,
-  options?: { scroll?: boolean },
+  options?: { scroll?: boolean; owner?: symbol },
 ): SearchHighlightResult {
+  const owner = options?.owner;
   if (!root || !query.trim()) {
-    clearMarkdownSearchHighlight(root);
+    clearMarkdownSearchHighlight(root, owner);
     return { total: 0, activeIndex: 0, mode: "none" };
   }
 
@@ -204,7 +222,7 @@ export function applyMarkdownSearchHighlight(
   const matches = collectMarkdownTextMatches(root, query);
   const total = matches.length;
   if (total === 0) {
-    clearMarkdownSearchHighlight(root);
+    clearMarkdownSearchHighlight(root, owner);
     root.dataset.mdSearchTotal = "0";
     return {
       total: 0,
@@ -231,6 +249,7 @@ export function applyMarkdownSearchHighlight(
         if (i === safeIndex) activeRange = range;
         else otherRanges.push(range);
       }
+      activeHighlightOwner = owner ?? root;
       if (otherRanges.length > 0) {
         api.registry.set(MD_SEARCH_HIGHLIGHT, new api.HighlightCtor(...otherRanges));
       } else {
@@ -243,8 +262,12 @@ export function applyMarkdownSearchHighlight(
       }
       mode = "css-highlight";
     } catch {
-      api.registry.delete(MD_SEARCH_HIGHLIGHT);
-      api.registry.delete(MD_SEARCH_ACTIVE_HIGHLIGHT);
+      const holder = owner ?? root;
+      if (activeHighlightOwner === holder) {
+        api.registry.delete(MD_SEARCH_HIGHLIGHT);
+        api.registry.delete(MD_SEARCH_ACTIVE_HIGHLIGHT);
+        activeHighlightOwner = null;
+      }
       mode = "fallback";
     }
   }

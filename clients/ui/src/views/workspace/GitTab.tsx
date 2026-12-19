@@ -173,12 +173,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
 
   useEffect(() => {
     if (viewMode === "branch" && connected) void reloadBranchDiff(ignoreWs);
-  }, [viewMode, ignoreWs, connected, session.cwd, reloadBranchDiff]);
-
-  useEffect(() => {
-    closeDirtyDiff();
-    closeDetail();
-  }, [session.cwd, closeDirtyDiff, closeDetail]);
+  }, [viewMode, ignoreWs, connected, reloadBranchDiff]);
 
   const concurrentCount = useMemo(
     () => countConcurrentRepoSessions(allSessions, session.id, session.cwd, graph?.repo_root),
@@ -375,11 +370,6 @@ export function GitTab(props: { session: Session; active?: boolean }) {
           sessionId={session.id}
           currentBranch={graph?.branch ?? null}
           onClose={() => setWtOpen(false)}
-          onCreated={(_info, bound) => {
-            if (!bound) return;
-            void reload(selectedBranch, searchText, limit);
-            if (viewMode === "branch") void reloadBranchDiff(ignoreWs);
-          }}
         />
       ) : null}
       <div hidden={showingSub} className={styles.root}>

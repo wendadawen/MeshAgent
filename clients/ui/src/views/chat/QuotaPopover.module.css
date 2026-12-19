@@ -25,7 +25,7 @@
 
 .empty {
   padding: 10px 2px;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-3);
   text-align: center;
 }
@@ -67,7 +67,7 @@
 }
 
 .fallback {
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-3);
 }
 
@@ -85,7 +85,7 @@
   justify-content: space-between;
   padding: 6px 2px 2px;
   border-top: 1px solid var(--color-line);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-3);
 }
 

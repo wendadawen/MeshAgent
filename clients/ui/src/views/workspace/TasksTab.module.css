@@ -15,7 +15,7 @@
 }
 
 .summary {
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   font-weight: 560;
   color: var(--color-text-2);
 }
@@ -221,7 +221,7 @@
 .empty {
   padding: 20px 12px;
   text-align: center;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-4);
   border-bottom: 1px solid var(--color-line);
 }
@@ -237,7 +237,7 @@
   gap: 6px;
   width: 100%;
   padding: 10px 12px;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   font-weight: 560;
   color: var(--color-text-3);
   text-align: left;
@@ -245,7 +245,7 @@
 
 .treeEmpty {
   padding: 8px 12px 14px 31px;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-4);
 }
 
@@ -298,7 +298,7 @@
   min-width: 0;
   overflow: hidden;
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -350,7 +350,7 @@
   color: var(--color-text-3);
 }
 
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .actionBtn:hover:not(:disabled) {
     background: var(--color-hover);
     color: var(--color-text);
@@ -389,7 +389,7 @@
 
   .taskName,
   .procName {
-    font-size: var(--fs-md);
+    font-size: var(--fs-ui);
   }
 
   .taskSub,

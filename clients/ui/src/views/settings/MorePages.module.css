@@ -26,7 +26,7 @@
 
 .mcpCmd {
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   line-height: 1.5;
   color: var(--color-text-2);
   overflow-wrap: anywhere;
@@ -48,7 +48,7 @@
   background: var(--color-surface);
   color: var(--color-text);
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
 }
 
 .mcpEnv:focus {
@@ -58,7 +58,7 @@
 }
 
 .mcpErr {
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-err);
 }
 
@@ -82,7 +82,7 @@
   border-radius: var(--radius-md);
   background: var(--color-code-bg);
   color: var(--color-text-2);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   line-height: 1.55;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -96,7 +96,7 @@
 
 .updateWarn {
   color: var(--color-warn);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   font-weight: 500;
 }
 

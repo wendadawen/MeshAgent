@@ -30,7 +30,7 @@
   background: var(--color-surface-sub);
   box-shadow: 0 0 0 1px var(--color-line);
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text);
   transition:
     background 0.14s var(--ease),
@@ -101,7 +101,7 @@
   position: absolute;
   right: 10px;
   bottom: 10px;
-  z-index: 4;
+  z-index: var(--z-panel-inline);
   padding: 4px 10px;
   border: 1px solid var(--color-line-strong);
   border-radius: var(--radius-full);
@@ -129,7 +129,7 @@
   padding: 0 8px;
   border-radius: var(--radius-md);
   background: var(--color-surface-sub);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text);
 }
 
@@ -156,7 +156,7 @@
 }
 
 .errorText {
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-err);
 }
 
@@ -201,7 +201,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: var(--fs-md);
+  font-size: var(--fs-ui);
   font-weight: 600;
   color: var(--color-text);
 }
@@ -212,13 +212,13 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-3);
 }
 
 .nativeHint {
   max-width: 300px;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   line-height: 1.6;
   color: var(--color-text-2);
 }
@@ -229,6 +229,28 @@
   justify-content: center;
   gap: var(--space-2);
   margin-top: var(--space-2);
+}
+
+@media (max-width: 959px), (pointer: coarse) {
+  .zoomBadge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+  }
+
+  .urlInput,
+  .textInput {
+    height: var(--touch-target);
+    font-size: var(--fs-input-touch);
+  }
+
+  .keyPill {
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+    padding: 0 var(--space-3);
+  }
 }
 
 @media (max-width: 959px) {
@@ -243,24 +265,8 @@
     flex: 1 0 100%;
   }
 
-  .urlInput {
-    height: var(--touch-target);
-    font-size: var(--fs-input-touch);
-  }
-
   .navBar > button {
     min-width: var(--touch-target);
     min-height: var(--touch-target);
-  }
-
-  .textInput {
-    height: var(--touch-target);
-    font-size: var(--fs-input-touch);
-  }
-
-  .keyPill {
-    min-width: var(--touch-target);
-    min-height: var(--touch-target);
-    padding: 0 var(--space-3);
   }
 }

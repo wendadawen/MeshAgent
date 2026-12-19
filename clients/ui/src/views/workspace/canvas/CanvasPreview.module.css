@@ -233,7 +233,7 @@
 .detail {
   color: var(--color-text-3);
   font-weight: 400;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
 }
 .cardBody {
   padding: var(--cv-padding, 12px);
@@ -413,7 +413,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: 4px 14px;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-2);
 }
 .legend span {
@@ -435,7 +435,7 @@
 }
 .chartLabel {
   fill: var(--color-text-2);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   font-variant-numeric: tabular-nums;
 }
 .chartGrid {
@@ -513,5 +513,12 @@
   border-radius: var(--radius-sm);
   background: var(--color-surface-sub);
   color: var(--color-text-2);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
+}
+
+@media (max-width: 959px), (pointer: coarse) {
+  .input {
+    min-height: var(--touch-target);
+    font-size: var(--fs-input-touch);
+  }
 }

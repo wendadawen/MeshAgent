@@ -1,6 +1,6 @@
 // 离屏帧解码（优先 createImageBitmap + 及时 close 释放内存，不支持时平滑回落 Image）与 AI 光标 160ms 波纹绘制。
 
-import type { WebPointerAction } from "../../protocol/generated/WebPointerAction";
+import type { WebPointerAction } from "../../protocol";
 import type { StageFrame } from "./webViewport";
 
 export const AI_CURSOR_DURATION_MS = 160;

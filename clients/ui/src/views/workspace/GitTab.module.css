@@ -62,7 +62,7 @@
   align-items: center;
   justify-content: space-between;
   margin-bottom: 6px;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   font-weight: 560;
   color: var(--color-text-2);
 }
@@ -160,7 +160,7 @@
   max-inline-size: 100%;
   margin: 0 0.4em 0.4em 0;
   overflow-wrap: anywhere;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-accent);
 }
 
@@ -169,7 +169,7 @@
   flex: none;
   margin-inline-start: auto;
   max-inline-size: 28%;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-3);
 }
 
@@ -182,7 +182,7 @@
 @media (pointer: coarse) {
   .commitRow {
     block-size: 2.4em;
-    font-size: var(--fs-md);
+    font-size: var(--fs-ui);
   }
 }
 
@@ -191,7 +191,7 @@
   min-width: 0;
   overflow: hidden;
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -200,7 +200,7 @@
 .detailSha {
   flex: none;
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   font-weight: 600;
   color: var(--color-accent);
 }
@@ -209,7 +209,7 @@
   margin-left: auto;
   min-width: 0;
   overflow: hidden;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-3);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -234,7 +234,7 @@
   align-items: center;
   justify-content: space-between;
   margin: 10px 0 6px;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   font-weight: 560;
   color: var(--color-text-3);
 }
@@ -259,7 +259,7 @@
   border-radius: var(--radius-sm);
   background: var(--color-surface-sub);
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   text-align: left;
 }
 

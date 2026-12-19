@@ -1,6 +1,6 @@
 // 应用骨架：宽屏「侧栏 + 主区 + 右侧工作区」三栏，窄屏三页滑动切换；全局快捷键与拖动调宽。
 
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { isNativeImeEvent } from "../components/keys";
 import { Lightbox, Toasts } from "../components/overlays";
@@ -32,6 +32,8 @@ const SettingsView = lazy(() =>
 const Workspace = lazy(() =>
   import("./workspace/Workspace").then((m) => ({ default: m.Workspace })),
 );
+
+const MAIN_SAFE_MIN_WIDTH = 300;
 
 function StoreToasts() {
   const toasts = useMesh((s) => s.toasts);
@@ -114,16 +116,28 @@ export function AppShell() {
     [],
   );
 
+  useLayoutEffect(() => {
+    const el = appRef.current;
+    if (!el) return;
+    el.style.setProperty("--panel-min-w", `${SIZE.panel.min}px`);
+    el.style.setProperty("--main-min-w", `${MAIN_SAFE_MIN_WIDTH}px`);
+  }, []);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || isNativeImeEvent(e)) return;
       const mod = capabilities().platform === "macos" ? e.metaKey && !e.ctrlKey : e.ctrlKey;
       const key = e.key.toLowerCase();
       const s = useMesh.getState();
+      const hasFullscreenOverlay = () =>
+        Boolean(document.querySelector("[data-fullscreen-overlay]"));
+      const hasModalDialog = () => Boolean(document.querySelector('[role="dialog"]'));
 
       // Ctrl+Tab 在最近两个会话间快速乒乓切回（Mac 与其他平台均用物理 Ctrl+Tab，避免冲突系统 Cmd+Tab）。
       if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key === "Tab") {
-        if (s.dialog || s.lightbox || quickOpen) return;
+        if (s.dialog || s.lightbox || quickOpen || hasFullscreenOverlay() || hasModalDialog()) {
+          return;
+        }
         const targetId = getPingPongTarget(s.sessions, s.activeId);
         if (!targetId) return;
         e.preventDefault();
@@ -131,15 +145,17 @@ export function AppShell() {
         return;
       }
 
-      // Mod+K 唤出 / 关闭会话快切面板。
+      // Mod+K 唤出 / 关闭会话快切面板（全屏预览或其他模态弹窗打开时阻断）。
       if (mod && !e.shiftKey && !e.altKey && key === "k") {
-        if (s.dialog || s.lightbox) return;
+        if (s.dialog || s.lightbox || hasFullscreenOverlay() || (!quickOpen && hasModalDialog())) {
+          return;
+        }
         e.preventDefault();
         setQuickOpen((v) => !v);
         return;
       }
 
-      if (quickOpen || document.querySelector('[role="dialog"], [data-fullscreen-overlay]')) return;
+      if (quickOpen || hasModalDialog() || hasFullscreenOverlay()) return;
 
       // Mod+Shift+J 一键跳到下一待处理会话。
       if (mod && e.shiftKey && !e.altKey && key === "j") {
@@ -207,7 +223,7 @@ export function AppShell() {
     },
     apply: (w) => {
       const sideW = sideCollapsed ? 0 : usePrefs.getState().sideWidth;
-      const max = Math.max(SIZE.panel.min, window.innerWidth - sideW - 300);
+      const max = Math.max(SIZE.panel.min, window.innerWidth - sideW - MAIN_SAFE_MIN_WIDTH);
       panelPendingRef.current = clamp(Math.round(w), SIZE.panel.min, max);
       if (panelRafRef.current !== null) return;
       panelRafRef.current = window.requestAnimationFrame(() => {
@@ -221,7 +237,7 @@ export function AppShell() {
         panelRafRef.current = null;
       }
       const sideW = sideCollapsed ? 0 : usePrefs.getState().sideWidth;
-      const max = Math.max(SIZE.panel.min, window.innerWidth - sideW - 300);
+      const max = Math.max(SIZE.panel.min, window.innerWidth - sideW - MAIN_SAFE_MIN_WIDTH);
       const next = clamp(Math.round(w), SIZE.panel.min, max);
       appRef.current?.style.removeProperty("--panel-w");
       setPrefs({ panelWidth: next });

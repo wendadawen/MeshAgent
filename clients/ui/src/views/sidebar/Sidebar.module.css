@@ -38,7 +38,7 @@
 
 .hostName {
   overflow: hidden;
-  font-size: var(--fs-md);
+  font-size: var(--fs-ui);
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -184,7 +184,7 @@
   height: 32px;
   padding: 0 4px 0 10px;
   border-radius: var(--radius-md);
-  font-size: var(--fs-md);
+  font-size: var(--fs-ui);
   color: var(--color-text-2);
   cursor: pointer;
   -webkit-user-select: none;
@@ -323,7 +323,7 @@
   padding: 0 9px;
   border-radius: var(--radius-full);
   background: var(--color-surface-sub);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-2);
   white-space: nowrap;
 }
@@ -406,7 +406,10 @@
     height: 34px;
     padding-left: 32px;
   }
+}
+
+@media (max-width: 959px), (pointer: coarse) {
   .search input {
-    font-size: var(--fs-md);
+    font-size: var(--fs-input-touch);
   }
 }

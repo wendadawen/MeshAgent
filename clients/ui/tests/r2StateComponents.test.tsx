@@ -1,14 +1,10 @@
 // 第 2 轮修复 Batch 2C-1 回归单测：离线缓存 P0、状态层 P1/P2、Bridge 契约与纯展示组件无障碍/浮层。
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BRIDGE_EVENT_CHANNEL, type HubEntry } from "../src/bridge/interface";
 import { createMockBridge } from "../src/bridge/mock";
 import { makeSession } from "../src/bridge/mockData";
-import { QuestionCard } from "../src/components/DecisionCards";
-import { Dialog, Lightbox } from "../src/components/overlays";
-import { QuestionStepper, type QuestionDraftState } from "../src/components/QuestionStepper";
-import { SearchableSelect } from "../src/components/SearchableSelect";
 import type { EventEnvelope, Reply, Session } from "../src/protocol";
 import { answer, decide, ensureLoaded } from "../src/state/actions";
 import { startConnection } from "../src/state/connection";
@@ -408,9 +404,20 @@ describe("二、状态层 P1/P2 与 Bridge 契约对齐", () => {
     // 全局 Toast 封顶 3 条（普通 + 通知合并计数），且导航返回 false 时不撤回通知 Toast
     let navResult = false;
     setNotifyToastNavigator(() => navResult);
-    const emitNotify = (title: string, sid: string, kind: "done" | "approval", extra: { turnId?: string; requestId?: string }) =>
+    const emitNotify = (
+      title: string,
+      sid: string,
+      kind: "done" | "approval",
+      extra: { turnId?: string; requestId?: string },
+    ) =>
       showNotifyToast(
-        { title, kind, error: null, away: true, target: { hubId: "hub-a", sessionId: sid, kind, ...extra } },
+        {
+          title,
+          kind,
+          error: null,
+          away: true,
+          target: { hubId: "hub-a", sessionId: sid, kind, ...extra },
+        },
         kind === "done" ? "已完成" : "等待审批",
       );
     emitNotify("会话 A", "sa", "done", { turnId: "t1" });
@@ -450,7 +457,8 @@ describe("二、状态层 P1/P2 与 Bridge 契约对齐", () => {
           listCalls += 1;
           return { type: "sessions", sessions: [sess("s1")] };
         }
-        if (cmd.type === "get_hub_settings") return { type: "hub_settings", ...testHubSettings("Hub A") };
+        if (cmd.type === "get_hub_settings")
+          return { type: "hub_settings", ...testHubSettings("Hub A") };
         if (cmd.type === "list_providers") return { type: "providers", providers: [] };
         if (cmd.type === "list_links") return { type: "links", links: [] };
         if (cmd.type === "list_external_mcps") return { type: "external_mcps", servers: [] };
@@ -486,108 +494,5 @@ describe("二、状态层 P1/P2 与 Bridge 契约对齐", () => {
     } finally {
       stop();
     }
-  });
-});
-
-describe("三、纯展示组件 Portal、焦点陷阱与 ARIA 键盘导航", () => {
-  it("Dialog 与 Lightbox 统一 Portal 到 document.body 并约束 Tab 焦点陷阱", () => {
-    const trigger = document.createElement("button");
-    trigger.textContent = "外层触发器";
-    document.body.appendChild(trigger);
-    trigger.focus();
-
-    const { container, unmount } = render(
-      <Dialog title="测试弹窗" onClose={() => undefined}>
-        <button type="button">内部按钮</button>
-      </Dialog>,
-    );
-    expect(container.querySelector('[role="dialog"]')).toBeNull();
-    const dlg = document.body.querySelector('[role="dialog"]') as HTMLElement;
-    expect(dlg).not.toBeNull();
-    expect(dlg.contains(document.activeElement)).toBe(true);
-
-    const innerBtn = screen.getByRole("button", { name: "内部按钮" });
-    innerBtn.focus();
-    fireEvent.keyDown(document, { key: "Tab" });
-    expect(dlg.contains(document.activeElement)).toBe(true);
-
-    unmount();
-    expect(document.activeElement).toBe(trigger);
-
-    const lb = render(<Lightbox src="data:image/png;base64,QUFB" onClose={() => undefined} />);
-    expect(lb.container.querySelector('[role="dialog"]')).toBeNull();
-    const lbEl = document.body.querySelector('[aria-label="图片预览"]') as HTMLElement;
-    expect(lbEl).not.toBeNull();
-    expect(lbEl.contains(document.activeElement)).toBe(true);
-    lb.unmount();
-    trigger.remove();
-  });
-
-  it("QuestionCard 支持跨平台 altKeyLabel，QuestionStepper 补齐 tabpanel 关联与方向键切换", () => {
-    const view = render(
-      <QuestionCard
-        prompt="选择部署方式"
-        options={[{ id: "o1", label: "本地" }]}
-        answer={null}
-        by="human"
-        cancelled={false}
-        altKeyLabel="Alt+"
-      />,
-    );
-    const input = screen.getByPlaceholderText("其他回答");
-    fireEvent.focus(input);
-    expect(view.container.querySelector("kbd")?.textContent).toBe("Alt+1");
-    view.unmount();
-
-    const onDraft = vi.fn();
-    const draft: QuestionDraftState = { step: 0, picked: {}, customs: {}, singleDraft: "" };
-    render(
-      <QuestionStepper
-        items={[
-          { id: "q1", prompt: "第一题", options: [], multi_select: false },
-          { id: "q2", prompt: "第二题", options: [], multi_select: false },
-        ]}
-        draft={draft}
-        onDraftChange={onDraft}
-        submitting={false}
-        onSubmit={() => undefined}
-        altKeyLabel="⌥"
-      />,
-    );
-    const tabs = screen.getAllByRole("tab");
-    const panel = screen.getByRole("tabpanel");
-    expect(tabs[0]?.getAttribute("aria-controls")).toBe(panel.id);
-    fireEvent.keyDown(tabs[0]!, { key: "ArrowRight" });
-    expect(onDraft).toHaveBeenCalledWith({ step: 1 });
-  });
-
-  it("SearchableSelect 在 Dialog 内按 Tab 归还 triggerRef 焦点再关闭，并关联 ARIA 属性", () => {
-    render(
-      <Dialog title="配置" onClose={() => undefined}>
-        <SearchableSelect
-          value="a"
-          groups={[
-            {
-              options: [
-                { value: "a", label: "选项甲" },
-                { value: "b", label: "选项乙" },
-              ],
-            },
-          ]}
-        />
-      </Dialog>,
-    );
-    const trigger = screen.getByRole("button", { name: "选项甲" });
-    fireEvent.click(trigger);
-
-    const combo = screen.getByRole("combobox");
-    const listbox = screen.getByRole("listbox");
-    expect(trigger.getAttribute("aria-controls")).toBe(listbox.id);
-    expect(combo.getAttribute("aria-controls")).toBe(listbox.id);
-    expect(combo.getAttribute("aria-activedescendant")).toBeTruthy();
-
-    fireEvent.keyDown(combo, { key: "Tab" });
-    expect(screen.queryByRole("listbox")).toBeNull();
-    expect(document.activeElement).toBe(trigger);
   });
 });

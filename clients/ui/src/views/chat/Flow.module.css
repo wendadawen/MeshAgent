@@ -461,7 +461,7 @@
   justify-content: center;
   gap: var(--space-2);
   margin-top: var(--space-2);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-3);
 }
 
@@ -525,12 +525,12 @@
 .stepsMeta {
   overflow: hidden;
   text-overflow: ellipsis;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-4);
 }
 
 .steer {
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-3);
 }
 

@@ -412,7 +412,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
     <>
       {preview ? (
         <FilePreviewPane
-          key={`${preview.file.path}:${preview.line ?? 0}:${preview.endLine ?? 0}`}
+          key={`${preview.file.path}:${Boolean(preview.initialDiff)}`}
           sessionId={session.id}
           file={preview.file}
           highlightLine={preview.line}

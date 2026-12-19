@@ -295,7 +295,7 @@
 .msearch input {
   flex: 1;
   min-width: 0;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text);
 }
 
@@ -315,7 +315,7 @@
 .mempty {
   padding: 16px 10px;
   text-align: center;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-4);
 }
 
@@ -351,7 +351,7 @@
 .mmeta {
   margin-left: auto;
   padding-left: 16px;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-3);
 }
 
@@ -469,7 +469,7 @@
     min-height: calc(var(--lh-input) + 10px);
     max-height: min(calc(var(--lh-input) * 6 + 12px), 28dvh);
     padding: 9px 14px 3px;
-    font-size: var(--fs-lg);
+    font-size: var(--fs-input-touch);
   }
 
   .box[data-empty="true"] .grow > textarea {
@@ -480,6 +480,13 @@
   .mrow,
   .mopt {
     min-height: 38px;
+  }
+}
+
+@media (max-width: 959px), (pointer: coarse) {
+  .msearch input,
+  .grow > textarea {
+    font-size: var(--fs-input-touch);
   }
 }
 

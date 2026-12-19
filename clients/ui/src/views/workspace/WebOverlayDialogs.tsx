@@ -1,12 +1,15 @@
 // 无头 Chrome 交互盲区代理浮层：单浮层队列依次呈现 JS 弹窗（alert/confirm/prompt）、文件选择器与 <select> 下拉菜单。
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
-import type { WebControlHolder } from "../../protocol/generated/WebControlHolder";
-import type { WebDialogKind } from "../../protocol/generated/WebDialogKind";
-import type { WebFileChooserMode } from "../../protocol/generated/WebFileChooserMode";
-import type { WebSelectOption } from "../../protocol/generated/WebSelectOption";
+import { registerEscapeHandler } from "../../components/overlays";
+import type {
+  WebControlHolder,
+  WebDialogKind,
+  WebFileChooserMode,
+  WebSelectOption,
+} from "../../protocol";
 import styles from "./WebOverlayDialogs.module.css";
 
 export interface ActiveWebDialog {
@@ -96,6 +99,28 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
     setFilePathInput("");
   }, [fileChooser]);
 
+  const handlersRef = useRef({ onRespondDialog, onCancelFiles, onCloseSelect });
+  handlersRef.current = { onRespondDialog, onCancelFiles, onCloseSelect };
+
+  const activeKind = dialog ? "dialog" : fileChooser ? "fileChooser" : selectMenu ? "select" : null;
+  const dialogType = dialog?.dialogType ?? null;
+
+  useEffect(() => {
+    if (!activeKind) return;
+    return registerEscapeHandler(() => {
+      if (activeKind === "dialog") {
+        handlersRef.current.onRespondDialog(dialogType === "alert");
+        return true;
+      }
+      if (activeKind === "fileChooser") {
+        handlersRef.current.onCancelFiles();
+        return true;
+      }
+      handlersRef.current.onCloseSelect();
+      return true;
+    }, 2);
+  }, [activeKind, dialogType]);
+
   // 单浮层队列（优先级：JS 弹窗 > 文件选择 > 下拉菜单），避免三者同时叠于顶部造成视觉遮挡。
   if (dialog) {
     return (
@@ -120,7 +145,6 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
             onKeyDown={(e) => {
               if (ime.shouldIgnoreKeyDown(e)) return;
               if (e.key === "Enter") onRespondDialog(true, promptValue);
-              if (e.key === "Escape") onRespondDialog(false);
             }}
           />
         ) : null}

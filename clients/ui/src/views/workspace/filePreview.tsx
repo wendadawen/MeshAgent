@@ -1,13 +1,12 @@
 // 文件预览渲染器：HTML 安全沙箱预览、Markdown（含本地插图与内链跳转）、PDF、图片/SVG、CSV 表格、JSON 格式化、源码行号定位与全屏阅读。
 
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { Icon } from "../../components/Icon";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Markdown } from "../../components/Markdown";
 import { Button, IconButton } from "../../components/controls";
 import { isNativeImeEvent } from "../../components/keys";
-import { MenuItem, Popover, registerEscapeHandler } from "../../components/overlays";
+import { MenuItem, Popover, registerEscapeHandler, useFocusTrap } from "../../components/overlays";
 import { registerBackHandler } from "../../state/back";
 import { loadCanvasData } from "../../state/canvas";
 import { toast, useMesh } from "../../state/store";
@@ -26,7 +25,11 @@ import { EXT_LANG, fileExt, fileName, parseDelimited } from "./filePreviewHelper
 import { formatFileMention } from "./filesTreeHelpers";
 import { HtmlDoubleBuffer } from "./HtmlDoubleBuffer";
 import { ImageZoomView } from "./ImageZoomView";
-import { applyMarkdownSearchHighlight, clearMarkdownSearchHighlight } from "./markdownHighlight";
+import {
+  applyMarkdownSearchHighlight,
+  clearMarkdownSearchHighlight,
+  createHighlightOwner,
+} from "./markdownHighlight";
 import { VirtualCodeLines } from "./VirtualCodeLines";
 import styles from "./FilesTab.module.css";
 
@@ -87,10 +90,37 @@ export function FilePreviewPane(props: {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const mdRootRef = useRef<HTMLDivElement | null>(null);
   const moreRef = useRef<HTMLDivElement | null>(null);
+  const highlightOwnerRef = useRef<symbol | null>(null);
+  if (highlightOwnerRef.current === null) {
+    highlightOwnerRef.current = createHighlightOwner();
+  }
+  const prevTargetLineRef = useRef(targetLine);
   const resolveMdImage = useMarkdownImages(hubId, sessionId, file.path, refreshTick);
   const closeMore = useCallback(() => setMoreOpen(false), []);
   useDismiss(moreRef, moreOpen, closeMore);
   const isMdPreview = isMarkdown && viewMode === "preview";
+
+  useFocusTrap(rootRef, fullscreen);
+
+  // 同文件跳行号时不卸载重挂，若当前处于富文本预览则平滑切到源码行定位。
+  useEffect(() => {
+    const prev = prevTargetLineRef.current;
+    prevTargetLineRef.current = targetLine;
+    if (targetLine && targetLine !== prev && viewMode !== "source") {
+      setViewMode("source");
+    }
+  }, [targetLine, viewMode]);
+
+  // 全屏态仅以 CSS 覆盖视口而不 Portal 重挂子树，同时通知宿主工作区面板解除 contain/transform 裁切。
+  useEffect(() => {
+    const panel = rootRef.current?.closest("[data-workspace-panel]");
+    if (!panel || panel === rootRef.current) return;
+    if (fullscreen) panel.setAttribute("data-fullscreen-child", "true");
+    else panel.removeAttribute("data-fullscreen-child");
+    return () => {
+      panel.removeAttribute("data-fullscreen-child");
+    };
+  }, [fullscreen]);
 
   const onBackRef = useRef(props.onBack);
   onBackRef.current = props.onBack;
@@ -98,7 +128,7 @@ export function FilePreviewPane(props: {
     setSearchOpen(false);
     setSearchQuery("");
     setMdSearchTotal(0);
-    clearMarkdownSearchHighlight(mdRootRef.current);
+    clearMarkdownSearchHighlight(mdRootRef.current, highlightOwnerRef.current ?? undefined);
   }, []);
 
   useEffect(() => {
@@ -125,7 +155,9 @@ export function FilePreviewPane(props: {
           e.defaultPrevented ||
           isNativeImeEvent(e) ||
           file.binary ||
-          document.querySelector('[role="dialog"]')
+          Array.from(document.querySelectorAll('[role="dialog"]')).some(
+            (el) => el !== rootRef.current,
+          )
         )
           return;
         // 非全屏严格按焦点/事件归属接管 Cmd/Ctrl+F，避免误抢对话区快捷键。
@@ -150,7 +182,7 @@ export function FilePreviewPane(props: {
           if (searchOpen) closeSearch();
           else setFullscreen(false);
           return true;
-        }, 0)
+        }, 1)
       : null;
     window.addEventListener("keydown", onKey);
     return () => {
@@ -192,17 +224,21 @@ export function FilePreviewPane(props: {
 
   // Markdown 渲染态原地搜索高亮（零 DOM 撕裂、不踢回源码）。
   useEffect(() => {
+    const owner = highlightOwnerRef.current ?? undefined;
     if (!isMdPreview || !searchOpen) {
       setMdSearchTotal(0);
-      clearMarkdownSearchHighlight(mdRootRef.current);
+      clearMarkdownSearchHighlight(mdRootRef.current, owner);
       return;
     }
-    const result = applyMarkdownSearchHighlight(mdRootRef.current, searchQuery, activeHitIdx);
+    const result = applyMarkdownSearchHighlight(mdRootRef.current, searchQuery, activeHitIdx, {
+      owner,
+    });
     setMdSearchTotal(result.total);
   }, [isMdPreview, searchOpen, searchQuery, activeHitIdx, file.content]);
 
   useEffect(() => {
-    return () => clearMarkdownSearchHighlight(mdRootRef.current);
+    const owner = highlightOwnerRef.current ?? undefined;
+    return () => clearMarkdownSearchHighlight(mdRootRef.current, owner);
   }, []);
 
   const tableRows = useMemo(
@@ -243,13 +279,15 @@ export function FilePreviewPane(props: {
     copyText(url, "已复制链接");
   }, []);
 
-  const content = (
+  return (
     <div
       ref={rootRef}
       tabIndex={-1}
       className={fullscreen ? `${styles.root} ${styles.fullscreen}` : styles.root}
       data-fullscreen-overlay={fullscreen || undefined}
-      data-workspace-panel={fullscreen ? "true" : undefined}
+      role={fullscreen ? "dialog" : undefined}
+      aria-modal={fullscreen ? "true" : undefined}
+      aria-label={fullscreen ? `全屏预览：${fileName(file.path)}` : undefined}
     >
       <div className={styles.previewHead}>
         <IconButton
@@ -535,6 +573,4 @@ export function FilePreviewPane(props: {
       )}
     </div>
   );
-
-  return fullscreen ? createPortal(content, document.body) : content;
 }

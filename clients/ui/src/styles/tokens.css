@@ -9,12 +9,10 @@
   --font-mono:
     "SF Mono", "JetBrains Mono", Menlo, Consolas, "DejaVu Mono", "Liberation Mono", monospace;
 
-  /* 整像素字阶（--fs-xs / --fs-md 为视图层现有别名，统一指向标准字阶）。 */
+  /* 整像素标准字阶。 */
   --fs-2xs: calc(11px * var(--fz));
   --fs-sm: calc(12px * var(--fz));
-  --fs-xs: var(--fs-sm);
   --fs-ui: calc(13px * var(--fz));
-  --fs-md: var(--fs-ui);
   --fs-body: calc(14px * var(--fz));
   --fs-lg: calc(16px * var(--fz));
   --fs-input-touch: max(16px, var(--fs-lg));

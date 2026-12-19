@@ -29,7 +29,7 @@
   background: var(--color-surface);
   color: var(--color-text);
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
 }
 
 .input {
@@ -46,7 +46,7 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-2);
 }
 
@@ -89,7 +89,7 @@
 
 .branch {
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   font-weight: 600;
   color: var(--color-text);
 }
@@ -124,6 +124,20 @@
 .empty {
   padding: 20px;
   text-align: center;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-4);
+}
+
+@media (max-width: 959px), (pointer: coarse) {
+  .input,
+  .inputShort {
+    min-height: var(--touch-target);
+    font-size: var(--fs-input-touch);
+  }
+
+  .checkRow,
+  .actions button,
+  .item button {
+    min-height: var(--touch-target);
+  }
 }

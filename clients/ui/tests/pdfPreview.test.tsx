@@ -42,11 +42,13 @@ const pdfMock = vi.hoisted(() => {
     cleanup: vi.fn(),
   }));
   const destroy = vi.fn(async () => {});
+  const docDestroy = vi.fn(async () => {});
   return {
     finish,
     cancel,
     getPage,
     destroy,
+    docDestroy,
     TextLayer,
     setAutoResolve: (v: boolean) => {
       autoResolve = v;
@@ -62,7 +64,11 @@ vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
   GlobalWorkerOptions: {},
   TextLayer: pdfMock.TextLayer,
   getDocument: () => ({
-    promise: Promise.resolve({ numPages: 2, getPage: pdfMock.getPage }),
+    promise: Promise.resolve({
+      numPages: 2,
+      getPage: pdfMock.getPage,
+      destroy: pdfMock.docDestroy,
+    }),
     destroy: pdfMock.destroy,
   }),
 }));
@@ -103,8 +109,13 @@ describe("Android PDF 内嵌预览", () => {
 
     fireEvent.click(getByTitle("下载 PDF"));
     expect(download).toHaveBeenCalledOnce();
+    const canvasEl = getByLabelText("PDF 第 2 页") as HTMLCanvasElement;
+    expect(canvasEl.width).toBeGreaterThan(0);
     unmount();
     expect(pdfMock.destroy).toHaveBeenCalledOnce();
+    expect(pdfMock.docDestroy).toHaveBeenCalledOnce();
+    expect(canvasEl.width).toBe(0);
+    expect(canvasEl.height).toBe(0);
   });
 
   it("高 DPR 钳制时文本层按 CSS 宽度缩放、跨 span 短语高亮且切文件重置搜索", async () => {

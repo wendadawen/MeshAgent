@@ -1,8 +1,7 @@
 // 网页实况人机控制权锁与无头 Chrome 弹窗/<select>/文件选择代理状态钩子。
 
 import { type RefObject, useCallback, useEffect, useState } from "react";
-import type { EventEnvelope } from "../../protocol";
-import type { WebControlHolder } from "../../protocol/generated/WebControlHolder";
+import type { EventEnvelope, WebControlHolder } from "../../protocol";
 import { reportError } from "../../state/errors";
 import {
   getWebControl,

@@ -59,7 +59,7 @@
   overflow: hidden;
   border-radius: var(--radius-sm);
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-4);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -227,7 +227,7 @@
 
 .mono {
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-2);
 }
 
@@ -245,7 +245,7 @@
   padding: 2px 6px;
   border-radius: var(--radius-sm);
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text);
 }
 
@@ -280,22 +280,20 @@
   }
 }
 
+@media (max-width: 959px), (pointer: coarse) {
+  .top > button,
+  .ctx,
+  .triagePill {
+    min-inline-size: var(--touch-target);
+    min-block-size: var(--touch-target);
+    justify-content: center;
+  }
+}
+
 @media (max-width: 959px) {
   .top {
     padding-inline: var(--space-1);
     gap: 0;
-  }
-  .top > button,
-  .ctx,
-  .triagePill {
-    min-block-size: var(--touch-target);
-    justify-content: center;
-  }
-  .top > button {
-    min-inline-size: 40px;
-  }
-  .triagePill {
-    min-inline-size: 36px;
   }
   .triageChip {
     gap: var(--space-1);
@@ -303,11 +301,10 @@
     padding: 0 var(--space-2);
   }
   .ctx {
-    min-inline-size: 36px;
     gap: var(--space-1);
     background: transparent;
     padding-inline: var(--space-1);
-    font-size: var(--fs-xs);
+    font-size: var(--fs-sm);
   }
   .title {
     margin-left: 0;

@@ -102,7 +102,6 @@ export function useChatScroll(options: ChatScrollOptions) {
       entries.length > CHAT_VIRTUAL_THRESHOLD
         ? getCachedOffsets(s.offsetCache, entries, s.heights, s.heightsVersion, buildOffsets)
         : undefined,
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [entries, s.heightsVersion, win.epoch],
   );
   const range = useMemo(
@@ -278,7 +277,6 @@ export function useChatScroll(options: ChatScrollOptions) {
     const el = scroll.current;
     if (!el || !canAutoFill || el.clientHeight <= 0) return;
     if (el.scrollHeight <= el.clientHeight + AUTO_FILL_MARGIN) act.triggerLoadEarlier();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canAutoFill, firstSeq, loadingMore, options.onLoadEarlier]);
 
   useLayoutEffect(() => {

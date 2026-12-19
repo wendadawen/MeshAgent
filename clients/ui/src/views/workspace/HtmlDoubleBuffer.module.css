@@ -26,13 +26,13 @@
 }
 
 .active {
-  z-index: 2;
+  z-index: var(--z-pane);
   opacity: 1;
   pointer-events: auto;
 }
 
 .standby {
-  z-index: 1;
+  z-index: var(--z-base);
   opacity: 0;
   pointer-events: none;
 }
@@ -56,7 +56,7 @@
   border-top: 1px solid var(--color-line);
   background: var(--color-surface-sub);
   color: var(--color-text-2);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
 }
 
 .bannerWarn {

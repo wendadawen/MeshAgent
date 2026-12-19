@@ -1,11 +1,11 @@
-// 新建会话 Hero 页：居中极简标题 + 内联项目路径胶囊 + 悬浮输入舱合一，目录选择器按需弹出。
+// 新建会话 Hero 页：居中极简标题 + 内联项目路径胶囊 + 悬浮输入舱合一，目录选择器按需经 Dialog 弹出。
 import { useCallback, useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { Icon, VendorMark } from "../../components/Icon";
-import { IconButton } from "../../components/controls";
-import { registerEscapeHandler } from "../../components/overlays";
+import { Button, IconButton } from "../../components/controls";
+import { Dialog } from "../../components/overlays";
 import { startChat } from "../../state/actions";
 import { baseName } from "../../state/format";
+import { listDirs } from "../../state/hubActions";
 import { resolveNewChatChoice } from "../../state/modelPrefs";
 import { resolveLastChoice, usePrefs } from "../../state/prefs";
 import { useMesh } from "../../state/store";
@@ -22,6 +22,8 @@ export function NewChat(props: {
   collapsed: boolean;
   onExpand: () => void;
 }) {
+  const hubId = useMesh((s) => s.hubId);
+  const connected = useMesh((s) => s.connection.state === "connected");
   const providers = useMesh((s) => s.providers);
   const modelPrefs = useMesh((s) => s.modelPrefs);
   const [last] = useState(() => {
@@ -32,9 +34,11 @@ export function NewChat(props: {
   const { key, noDir, selected, permission } = props.draft;
   // 只把本次挂载后 Hub 确认过的路径交给发送逻辑，不能直接使用缓存路径。
   const [initial] = useState(props.draft.dir);
+  const [pickerInitial, setPickerInitial] = useState<string | null>(props.draft.dir);
   const [dir, setDir] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
-  const backdropDownRef = useRef(false);
+  const dirRef = useRef<string | null>(dir);
+  dirRef.current = dir;
 
   const onDirChange = useCallback(
     (path: string | null) => {
@@ -44,15 +48,29 @@ export function NewChat(props: {
     [key],
   );
 
-  useModalBack(() => setPickerOpen(false), pickerOpen);
-
+  // 未打开目录弹窗时，静默向 Hub 校验草稿初始目录有效性，避免保留隐藏的 DirPicker 实例。
   useEffect(() => {
-    if (!pickerOpen) return;
-    return registerEscapeHandler(() => {
-      setPickerOpen(false);
-      return true;
-    }, 2);
-  }, [pickerOpen]);
+    if (noDir || !connected || !initial || pickerOpen || dirRef.current !== null) return;
+    let stale = false;
+    listDirs(initial)
+      .then((next) => {
+        if (stale) return;
+        if (!next.selection_error) {
+          setPickerInitial(next.current);
+          onDirChange(next.current);
+        } else {
+          setPickerInitial(null);
+        }
+      })
+      .catch(() => {
+        if (!stale) setPickerInitial(null);
+      });
+    return () => {
+      stale = true;
+    };
+  }, [noDir, connected, hubId, initial, pickerOpen, onDirChange]);
+
+  useModalBack(() => setPickerOpen(false), pickerOpen);
 
   const resolved = resolveNewChatChoice(providers, modelPrefs, selected ?? null);
   const choice = resolved?.choice ?? null;
@@ -145,59 +163,19 @@ export function NewChat(props: {
         </div>
       </div>
 
-      {/* 通过 body Portal 脱离 .main 裁剪层，同时保持 DirPicker 挂载以便静默向 Hub 校验初始目录。 */}
-      {!noDir
-        ? createPortal(
-            <div
-              className={pickerOpen ? styles.pickerOverlay : undefined}
-              hidden={!pickerOpen}
-              role={pickerOpen ? "dialog" : undefined}
-              aria-modal={pickerOpen ? "true" : undefined}
-              aria-label={pickerOpen ? "选择项目目录" : undefined}
-              onPointerDown={
-                pickerOpen
-                  ? (e) => {
-                      backdropDownRef.current = e.target === e.currentTarget;
-                    }
-                  : undefined
-              }
-              onPointerCancel={() => {
-                backdropDownRef.current = false;
-              }}
-              onClick={
-                pickerOpen
-                  ? (e) => {
-                      const fromBackdrop = backdropDownRef.current;
-                      backdropDownRef.current = false;
-                      if (fromBackdrop && e.target === e.currentTarget) setPickerOpen(false);
-                    }
-                  : undefined
-              }
-            >
-              <div className={styles.pickerSheet}>
-                <div className={styles.pickerHead}>
-                  <span className={styles.pickerTitle}>选择项目目录</span>
-                  <IconButton title="关闭" onClick={() => setPickerOpen(false)}>
-                    <Icon name="x" size={14} />
-                  </IconButton>
-                </div>
-                <div className={styles.pickerBody}>
-                  <DirPicker initial={initial} selected={dir} onChange={onDirChange} />
-                </div>
-                <div className={styles.pickerFoot}>
-                  <button
-                    type="button"
-                    className={styles.pickerDone}
-                    onClick={() => setPickerOpen(false)}
-                  >
-                    {dir ? "使用此目录" : "完成"}
-                  </button>
-                </div>
-              </div>
-            </div>,
-            document.body,
-          )
-        : null}
+      {!noDir && pickerOpen ? (
+        <Dialog
+          title="选择项目目录"
+          onClose={() => setPickerOpen(false)}
+          footer={
+            <Button variant="primary" onClick={() => setPickerOpen(false)}>
+              {dir ? "使用此目录" : "完成"}
+            </Button>
+          }
+        >
+          <DirPicker initial={dir ?? pickerInitial} selected={dir} onChange={onDirChange} />
+        </Dialog>
+      ) : null}
     </section>
   );
 }
