@@ -1,0 +1,61 @@
+/* 统一代码语法高亮色阶（Markdown 代码块与工作区文件源码共用单一真源，复用 tokens.css 语义令牌）。 */
+
+.syntax :global(.hljs-keyword),
+.syntax :global(.hljs-selector-tag),
+.syntax :global(.hljs-meta .hljs-keyword) {
+  color: var(--syn-keyword);
+}
+
+.syntax :global(.hljs-string),
+.syntax :global(.hljs-regexp),
+.syntax :global(.hljs-template-tag) {
+  color: var(--syn-string);
+}
+
+.syntax :global(.hljs-title),
+.syntax :global(.hljs-title.function_),
+.syntax :global(.hljs-section) {
+  color: var(--syn-fn);
+}
+
+.syntax :global(.hljs-number),
+.syntax :global(.hljs-literal),
+.syntax :global(.hljs-symbol),
+.syntax :global(.hljs-bullet) {
+  color: var(--syn-num);
+}
+
+.syntax :global(.hljs-type),
+.syntax :global(.hljs-built_in),
+.syntax :global(.hljs-class .hljs-title),
+.syntax :global(.hljs-title.class_),
+.syntax :global(.hljs-selector-class),
+.syntax :global(.hljs-tag) {
+  color: var(--syn-type);
+}
+
+.syntax :global(.hljs-attr),
+.syntax :global(.hljs-attribute),
+.syntax :global(.hljs-property),
+.syntax :global(.hljs-name) {
+  color: var(--color-warn-fg);
+}
+
+.syntax :global(.hljs-comment),
+.syntax :global(.hljs-quote),
+.syntax :global(.hljs-meta) {
+  color: var(--syn-comment);
+}
+
+.syntax :global(.hljs-operator),
+.syntax :global(.hljs-punctuation) {
+  color: var(--color-text-2);
+}
+
+.syntax :global(.hljs-addition) {
+  color: var(--color-ok-fg);
+}
+
+.syntax :global(.hljs-deletion) {
+  color: var(--color-err-fg);
+}

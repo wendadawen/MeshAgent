@@ -336,30 +336,6 @@
   font-variant-ligatures: none;
 }
 
-.codeWrap :global(.hljs-keyword),
-.codeWrap :global(.hljs-built_in),
-.codeWrap :global(.hljs-literal),
-.codeWrap :global(.hljs-type),
-.codeWrap :global(.hljs-number) {
-  color: var(--color-accent);
-}
-
-.codeWrap :global(.hljs-string),
-.codeWrap :global(.hljs-regexp),
-.codeWrap :global(.hljs-addition) {
-  color: var(--color-ok);
-}
-
-.codeWrap :global(.hljs-comment),
-.codeWrap :global(.hljs-quote),
-.codeWrap :global(.hljs-meta) {
-  color: var(--color-text-3);
-}
-
-.codeWrap :global(.hljs-deletion) {
-  color: var(--color-err);
-}
-
 .codeLine {
   display: flex;
   min-width: max-content;

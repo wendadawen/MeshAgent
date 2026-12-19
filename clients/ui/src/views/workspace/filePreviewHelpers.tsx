@@ -1,61 +1,12 @@
-// 文件预览纯辅助函数：语言映射、CSV/TSV 解析与行级语法高亮。
+// 文件预览纯辅助函数：CSV/TSV 解析与复用全局语法引擎的行级高亮。
 
-import { createLowlight, common } from "lowlight";
 import type { ReactNode } from "react";
+import { detectCodeLanguage, syntaxLowlight } from "../../components/syntax";
 
-const lowlight = createLowlight(common);
+export { detectCodeLanguage };
 
 export const MAX_HIGHLIGHT_CHARS = 200_000;
 export const MAX_LINE_HIGHLIGHT_LEN = 2000;
-
-export const EXT_LANG: Record<string, string> = {
-  rs: "rust",
-  ts: "typescript",
-  tsx: "typescript",
-  mts: "typescript",
-  cts: "typescript",
-  js: "javascript",
-  jsx: "javascript",
-  mjs: "javascript",
-  cjs: "javascript",
-  py: "python",
-  go: "go",
-  java: "java",
-  kt: "kotlin",
-  kts: "kotlin",
-  c: "c",
-  h: "c",
-  cc: "cpp",
-  cpp: "cpp",
-  hpp: "cpp",
-  cs: "csharp",
-  rb: "ruby",
-  php: "php",
-  swift: "swift",
-  sh: "bash",
-  bash: "bash",
-  zsh: "bash",
-  css: "css",
-  scss: "scss",
-  less: "less",
-  html: "xml",
-  htm: "xml",
-  xml: "xml",
-  svg: "xml",
-  json: "json",
-  yaml: "yaml",
-  yml: "yaml",
-  toml: "ini",
-  ini: "ini",
-  sql: "sql",
-  md: "markdown",
-  markdown: "markdown",
-  mdx: "markdown",
-  dockerfile: "dockerfile",
-  makefile: "makefile",
-  diff: "diff",
-  patch: "diff",
-};
 
 interface HastText {
   type: "text";
@@ -143,7 +94,7 @@ function renderHast(nodes: HastNode[] | undefined, prefix: string): ReactNode[] 
 export function highlightLine(line: string, lang: string | null): ReactNode {
   if (!lang || !line || line.length > MAX_LINE_HIGHLIGHT_LEN) return line || " ";
   try {
-    const tree = lowlight.highlight(lang, line);
+    const tree = syntaxLowlight.highlight(lang, line);
     return renderHast(tree.children as HastNode[], "h");
   } catch {
     return line || " ";

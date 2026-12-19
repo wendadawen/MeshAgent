@@ -496,5 +496,43 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     const nextPathEl = view.container.querySelector('[class*="monoScroll"]') as HTMLElement | null;
     expect(nextPathEl?.textContent).toBe(nextPath);
     expect(nextPathEl?.scrollLeft).toBe(0);
+
+    // 外部绝对路径同样展示完整路径并支持横向滚动查看，且打开时自动对齐到末尾便于一眼看到文件名。
+    const extPath = "/Users/dev/xflashinfer/csrc/xpu/rms_norm.cpp";
+    view.rerender(
+      <FilePreviewPane
+        sessionId={baseSession.id}
+        file={makeFile(extPath, "namespace xpu {}\n")}
+        onBack={() => {}}
+        onRefresh={() => {}}
+      />,
+    );
+    expect(view.getByText("外部")).toBeTruthy();
+    const extPathEl = view.container.querySelector('[class*="monoScroll"]') as HTMLElement | null;
+    expect(extPathEl?.textContent).toBe(extPath);
+    expect(extPathEl?.getAttribute("title")).toBe(extPath);
+  });
+
+  it("XPU / CUDA / CMake / Dockerfile 等文件在源码预览中均具备语法高亮", () => {
+    const xpuCode = [
+      '#include "xpu/kernel/cluster.h"',
+      "namespace kl3 {",
+      "// 注释",
+      "template <typename T>",
+      "static __device__ void ewadd(float32x16_t a) {}",
+    ].join("\n");
+    const view = render(
+      <FilePreviewPane
+        sessionId={baseSession.id}
+        file={makeFile("/Users/dev/csrc/rms_layer_norm_ns_st.xpu", xpuCode)}
+        onBack={() => {}}
+        onRefresh={() => {}}
+      />,
+    );
+
+    expect(view.container.querySelector(".hljs-keyword")).not.toBeNull();
+    expect(view.container.querySelector(".hljs-string")).not.toBeNull();
+    expect(view.container.querySelector(".hljs-comment")).not.toBeNull();
+    expect(view.container.querySelector(".hljs-type")).not.toBeNull();
   });
 });

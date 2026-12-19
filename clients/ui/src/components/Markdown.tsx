@@ -34,6 +34,7 @@ import {
 } from "./MarkdownCodeBlock";
 import { remarkCjkEmphasis } from "./remarkCjkEmphasis";
 import { normalizeMathDelimiters, remarkSafeMath } from "./remarkSafeMath";
+import { SYNTAX_ALIASES, SYNTAX_LANGUAGES } from "./syntax";
 import styles from "./Markdown.module.css";
 
 export { splitStreamingBlocks };
@@ -42,7 +43,7 @@ const InLinkCtx = createContext(false);
 
 // 完整路径（含 `/`）或附带显式行号时允许的工作区文件扩展名。
 const PATH_FILE_EXT_RE =
-  /\.(?:tsx?|jsx?|mjs|cjs|rs|py|go|java|kt|kts|swift|c|cc|cpp|h|hpp|css|scss|less|html?|vue|svelte|jsonc?|toml|ya?ml|mdx?|sh|bash|zsh|sql|xml|svg|csv|tsv|pdf|txt|lock|proto|gradle|ini|cfg|conf|env|dockerfile|makefile)$/i;
+  /\.(?:tsx?|jsx?|mjs|cjs|mts|cts|rs|zig|py[iwx]?|pxd|bzl|bazel|go|java|kt|kts|scala|groovy|dart|swift|rb|php|lua|pl|pm|jl|ex|exs|erl|hs|ml|mli|clj|c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|tpp|inl|ixx|cppm|xpu|xh|cu|cuh|hip|cl|metal|sycl|mm|m|cs|css|scss|less|html?|xhtml|vue|svelte|astro|json[c5l]?|ndjson|toml|ya?ml|mdx?|tex|sh|bash|zsh|fish|ps1|bat|cmd|sql|xml|svg|plist|csv|tsv|pdf|txt|lock|proto|thrift|graphql|gql|cmake|mk|mak|ninja|gradle|ini|cfg|conf|properties|env|nix|vim|glsl|vert|frag|comp|hlsl|wgsl|ll|mlir|td|ptx|asm|s|v|sv|svh|vhd|vhdl|dockerfile|makefile|diff|patch)$/i;
 // 无 `/` 且无行号时的安全扩展名：排除易与对象属性/方法/ccTLD 域名冲突的短后缀（.env/.json/.go/.lock/.h/.c/.rs/.sh/.ts/.js/.py 等）。
 const BARE_SAFE_EXT_RE =
   /\.(?:tsx|jsx|mjs|cjs|java|kt|kts|swift|cpp|hpp|scss|less|vue|svelte|jsonc|toml|ya?ml|mdx?|bash|zsh|sql|xml|svg|csv|tsv|pdf|txt|proto|gradle|dockerfile|makefile)$/i;
@@ -328,7 +329,7 @@ const REHYPE_SANITIZE_PLUGIN: NonNullable<Options["rehypePlugins"]>[number] = [
 ];
 const REHYPE_HIGHLIGHT_PLUGIN: NonNullable<Options["rehypePlugins"]>[number] = [
   rehypeHighlight,
-  { detect: false, ignoreMissing: true },
+  { detect: false, languages: SYNTAX_LANGUAGES, aliases: SYNTAX_ALIASES },
 ];
 
 // 按内容特征缓存插件组合（bitmask）：纯文本跳过数学、HTML 清洗、KaTeX 与高亮，提速 3×+。

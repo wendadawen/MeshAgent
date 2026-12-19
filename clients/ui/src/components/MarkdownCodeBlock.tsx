@@ -6,6 +6,7 @@ import { Icon } from "./Icon";
 import { MermaidBlock } from "./MermaidBlock";
 import layout from "./layout.module.css";
 import styles from "./Markdown.module.css";
+import syntaxStyles from "./syntax.module.css";
 
 export interface HastNode {
   type: string;
@@ -113,7 +114,13 @@ export function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
           </button>
         </div>
       </div>
-      <pre className={wrap ? `${styles.pre} ${styles.preWrap}` : styles.pre}>
+      <pre
+        className={
+          wrap
+            ? `${styles.pre} ${styles.preWrap} ${syntaxStyles.syntax}`
+            : `${styles.pre} ${syntaxStyles.syntax}`
+        }
+      >
         <InPreCtx.Provider value={true}>{props.children}</InPreCtx.Provider>
       </pre>
     </div>

@@ -1,6 +1,15 @@
 // 文件预览渲染器：HTML 安全沙箱预览、Markdown（含本地插图与内链跳转）、PDF、图片/SVG、CSV 表格、JSON 格式化、源码行号定位与全屏阅读。
 
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Icon } from "../../components/Icon";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Markdown } from "../../components/Markdown";
@@ -21,7 +30,7 @@ import { useDismiss } from "../hooks";
 import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FileDiffView } from "./FileDiffView";
 import {
-  EXT_LANG,
+  detectCodeLanguage,
   fileExt,
   fileName,
   findMatchingLineNumbers,
@@ -79,8 +88,9 @@ export function FilePreviewPane(props: {
   const isImage = Boolean(
     file.mime_type && file.mime_type.startsWith("image/") && file.data_base64 && file.binary,
   );
+  const isExternal = isAbsoluteFilePath(file.path);
   const hasRichPreview = isHtml || isMarkdown || isSvg || isTable || isCanvas;
-  const canDiff = Boolean(gitStatus && !file.binary && !isAbsoluteFilePath(file.path));
+  const canDiff = Boolean(gitStatus && !file.binary && !isExternal);
 
   const [viewMode, setViewMode] = useState<"preview" | "source" | "diff">(
     props.initialDiff && canDiff ? "diff" : hasRichPreview && !targetLine ? "preview" : "source",
@@ -96,6 +106,7 @@ export function FilePreviewPane(props: {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const mdRootRef = useRef<HTMLDivElement | null>(null);
   const moreRef = useRef<HTMLDivElement | null>(null);
+  const pathScrollRef = useRef<HTMLSpanElement | null>(null);
   const highlightOwnerRef = useRef<symbol | null>(null);
   if (highlightOwnerRef.current === null) {
     highlightOwnerRef.current = createHighlightOwner();
@@ -214,7 +225,16 @@ export function FilePreviewPane(props: {
     }
   }, [file.content, file.binary, isJson, prettyJson]);
 
-  const lang = EXT_LANG[ext] ?? null;
+  const lang = useMemo(
+    () => detectCodeLanguage(file.path, file.binary ? undefined : file.content),
+    [file.path, file.binary, file.content],
+  );
+  useLayoutEffect(() => {
+    const el = pathScrollRef.current;
+    if (!el) return;
+    // 外部绝对路径默认定位到末尾（一眼看到文件名与就近目录），右划即可拉出完整前置路径；工作区相对路径从头展示。
+    el.scrollLeft = isExternal ? el.scrollWidth : 0;
+  }, [file.path, isExternal]);
   const lines = useMemo(
     () => (file.binary ? [] : displayedSource.split("\n")),
     [file.binary, displayedSource],
@@ -313,11 +333,11 @@ export function FilePreviewPane(props: {
         >
           <Icon name={isFullscreen ? "x" : "back"} size={14} />
         </IconButton>
-        {isAbsoluteFilePath(file.path) ? <span className={styles.extChip}>外部</span> : null}
-        <span key={file.path} className={chrome.monoScroll} title={file.path}>
-          {isAbsoluteFilePath(file.path) ? fileName(file.path) : file.path}
+        {isExternal ? <span className={styles.extChip}>外部</span> : null}
+        <span key={file.path} ref={pathScrollRef} className={chrome.monoScroll} title={file.path}>
+          {file.path}
         </span>
-        {gitStatus && !isAbsoluteFilePath(file.path) ? (
+        {gitStatus && !isExternal ? (
           <span className={styles.gitChip} data-git={gitStatus}>
             {gitStatus}
           </span>

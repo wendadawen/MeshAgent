@@ -14,6 +14,7 @@ import { observeElementResize } from "../../components/asyncHooks";
 import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
 import { highlightLine, MAX_HIGHLIGHT_CHARS, MAX_LINE_HIGHLIGHT_LEN } from "./filePreviewHelpers";
 import { ReviewBatchDock, ReviewSelectionBar } from "./ReviewQuoteBar";
+import syntaxStyles from "../../components/syntax.module.css";
 import styles from "./FilesTab.module.css";
 
 const VIRTUAL_THRESHOLD = 200;
@@ -265,7 +266,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
           onClear={() => setSelection(null)}
         />
       ) : null}
-      <div className={styles.codeWrap} ref={wrapRef}>
+      <div className={`${styles.codeWrap} ${syntaxStyles.syntax}`} ref={wrapRef}>
         {win.topPx > 0 ? <div ref={topSpacerRef} className={styles.virtualSpacer} /> : null}
         {rows}
         {win.bottomPx > 0 ? <div ref={bottomSpacerRef} className={styles.virtualSpacer} /> : null}
