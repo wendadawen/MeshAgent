@@ -53,7 +53,7 @@ jobs:
           FORCE_RELAY: ${{ inputs.force_relay }}
           FORCE_ANDROID: ${{ inputs.force_android }}
         run: |
-          version=$(sed -n '/^\[workspace\.metadata\.meshagent\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' Cargo.toml | head -n 1)
+          version=$(make -s version)
           test -n "$version" || { echo "无法从根 Cargo.toml 读取 [workspace.metadata.meshagent].version"; exit 1; }
 
           if [ "$REF_TYPE" = "tag" ]; then
@@ -65,12 +65,40 @@ jobs:
 
           existing=$(gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null || true)
           has_asset() { printf '%s\n' "$existing" | grep -F -qx "$1"; }
+          has_asset_glob() {
+            local name
+            while IFS= read -r name; do
+              case "$name" in
+                $1) return 0 ;;
+              esac
+            done <<< "$existing"
+            return 1
+          }
+
           need_mac="true"
-          [ "$FORCE_MAC" != "true" ] && has_asset "MeshAgent.app.tar.gz" && need_mac="false"
+          if [ "$FORCE_MAC" != "true" ] \
+            && has_asset_glob "MeshAgent_${version}_?*.dmg" \
+            && has_asset "MeshAgent.app.tar.gz" \
+            && has_asset "MeshAgent.app.tar.gz.sig" \
+            && has_asset "latest.json"; then
+            need_mac="false"
+          fi
+
+          relay_tarball="mesh-wss-relay-v${version}-linux-x86_64.tar.gz"
           need_relay="true"
-          [ "$FORCE_RELAY" != "true" ] && has_asset "mesh-wss-relay-v${version}-linux-x86_64.tar.gz" && need_relay="false"
+          if [ "$FORCE_RELAY" != "true" ] \
+            && has_asset "$relay_tarball" \
+            && has_asset "${relay_tarball}.sha256"; then
+            need_relay="false"
+          fi
+
           need_android="true"
-          [ "$FORCE_ANDROID" != "true" ] && has_asset "MeshAgent-${tag}-android-arm64.apk" && need_android="false"
+          if [ "$FORCE_ANDROID" != "true" ] \
+            && has_asset "MeshAgent-${tag}-android-arm64.apk" \
+            && has_asset "android-latest.json" \
+            && has_asset "android-latest.json.sig"; then
+            need_android="false"
+          fi
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --target "${GITHUB_SHA}" --title "MeshAgent $tag" --generate-notes
           fi
@@ -117,9 +145,9 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: target/release
-          key: target-mac-v4-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/**/src/**', 'clients/desktop/src-tauri/src/**', 'clients/desktop/src-tauri/build.rs', 'crates/*/Cargo.toml', 'clients/desktop/src-tauri/Cargo.toml') }}
+          key: target-mac-v5-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/**/src/**', 'clients/desktop/src-tauri/src/**', 'clients/desktop/src-tauri/build.rs', 'clients/desktop/src-tauri/tauri.conf.json', 'clients/desktop/src-tauri/icons/**', 'clients/desktop/src-tauri/capabilities/**', 'crates/*/Cargo.toml', 'clients/desktop/src-tauri/Cargo.toml') }}
           restore-keys: |
-            target-mac-v4-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            target-mac-v5-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
       - uses: actions/setup-node@v4
         with:
           node-version-file: clients/package.json
@@ -288,9 +316,9 @@ jobs:
             target/aarch64-linux-android/release
             target/release
             clients/mobile/src-tauri/gen/android
-          key: target-android-v5-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/protocol/src/**', 'crates/transport/src/**', 'crates/connector/src/**', 'crates/updater/src/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/icons/**', 'clients/mobile/android-src/**', 'clients/mobile/scripts/patch-android-manifest.mjs', 'crates/protocol/Cargo.toml', 'crates/transport/Cargo.toml', 'crates/connector/Cargo.toml', 'crates/updater/Cargo.toml', 'clients/mobile/src-tauri/Cargo.toml') }}
+          key: target-android-v6-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/protocol/src/**', 'crates/transport/src/**', 'crates/connector/src/**', 'crates/updater/src/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/icons/**', 'clients/mobile/src-tauri/capabilities/**', 'clients/mobile/android-src/**', 'clients/mobile/scripts/patch-android-manifest.mjs', 'crates/protocol/Cargo.toml', 'crates/transport/Cargo.toml', 'crates/connector/Cargo.toml', 'crates/updater/Cargo.toml', 'clients/mobile/src-tauri/Cargo.toml') }}
           restore-keys: |
-            target-android-v5-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            target-android-v6-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
       - uses: actions/cache@v4
         with:
           path: |
@@ -335,9 +363,9 @@ jobs:
           org.gradle.workers.max=4
           EOF
 
-          # 并发构建前端与准备 Android 原生工程；仅当缓存未命中或配置/图标变化时重新 init（跳过 3 个无用架构）与生成图标
+          # 并发构建前端与准备 Android 原生工程；仅当缓存未命中或配置/权限/图标变化时重新 init（跳过 3 个无用架构）与生成图标
           GEN_DIR="clients/mobile/src-tauri/gen/android"
-          CONF_HASH=$(sha256sum clients/mobile/src-tauri/tauri.conf.json clients/mobile/src-tauri/icons/* | sha256sum | awk '{print $1}')
+          CONF_HASH=$(find clients/mobile/src-tauri/tauri.conf.json clients/mobile/src-tauri/icons clients/mobile/src-tauri/capabilities -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')
           (
             if [ ! -f "$GEN_DIR/app/build.gradle.kts" ] || [ "$(cat "$GEN_DIR/.mesh-init-stamp" 2>/dev/null || true)" != "$CONF_HASH" ]; then
               rm -rf "$GEN_DIR"
@@ -368,15 +396,17 @@ jobs:
           [ -n "$RAW_APK" ] || RAW_APK=$(find clients/mobile/src-tauri/gen/android/app/build/outputs/apk -path "*release*" -name "*.apk" | sort | head -n 1)
           test -f "$RAW_APK"
 
+          trap 'rm -rf dist-apk' EXIT
           mkdir -p dist-apk
           APK_NAME="MeshAgent-${TAG}-android-arm64.apk"
           SIGNED="dist-apk/${APK_NAME}"
           "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" dist-apk/aligned.apk
-          echo "$KEYSTORE_B64" | base64 -d > dist-apk/release.keystore
+          (umask 077 && printf '%s\n' "$KEYSTORE_B64" | base64 -d > dist-apk/release.keystore)
           "$BUILD_TOOLS/apksigner" sign \
             --ks dist-apk/release.keystore --ks-key-alias "${KEY_ALIAS:-meshagent}" \
             --ks-pass "pass:$KEYSTORE_PASS" --key-pass "pass:${KEY_PASS:-$KEYSTORE_PASS}" \
             --out "$SIGNED" dist-apk/aligned.apk
+          rm -f dist-apk/release.keystore
           "$BUILD_TOOLS/apksigner" verify "$SIGNED"
           unzip -l "$SIGNED" | grep -q "lib/arm64-v8a/libmesh_mobile_lib.so" || {
             echo "::error::APK 内缺少 lib/arm64-v8a/libmesh_mobile_lib.so"
@@ -398,4 +428,4 @@ jobs:
           test -s "${MANIFEST}.sig"
           ls -lh "$SIGNED" "$MANIFEST" "${MANIFEST}.sig"
           gh release upload "$TAG" "$SIGNED" "$MANIFEST" "${MANIFEST}.sig" --clobber
-          rm -rf "$GEN_DIR/app/build" "$GEN_DIR/build" "$GEN_DIR/app/src/main/assets" "$GEN_DIR/app/src/main/jniLibs" target/aarch64-linux-android/release/incremental target/release/incremental
+          rm -rf dist-apk "$GEN_DIR/app/build" "$GEN_DIR/build" "$GEN_DIR/app/src/main/assets" "$GEN_DIR/app/src/main/jniLibs" target/aarch64-linux-android/release/incremental target/release/incremental

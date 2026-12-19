@@ -39,7 +39,7 @@ MeshAgent wraps the official CLIs you already authenticate with locally — **An
 Download the latest binaries from [GitHub Releases](https://github.com/wendadawen/MeshAgent/releases):
 
 - **macOS (`MeshAgent_*.dmg`)**: Drag `MeshAgent.app` to Applications. Launch the app, start the local Hub, and it pairs automatically. Supports signed in-app updates.
-- **Android (`MeshAgent_*.apk`)**: Install the APK, then scan the pairing QR code generated in desktop **Settings → Link → Pair New Device**.
+- **Android (`MeshAgent-*.apk`)**: Install the APK, then scan the pairing QR code generated in desktop **Settings → Link → Pair New Device**.
 
 ### 2. Install Local Agent CLIs (on your Hub machine)
 
@@ -59,7 +59,7 @@ By default, clients prefer direct LAN connections and automatically fall back to
 
 ## Building from Source
 
-Requires **Rust ≥ 1.88** and **Node.js ≥ 22**:
+Requires **Rust ≥ 1.89** and **Node.js ≥ 22**:
 
 ```bash
 make install        # Install frontend and desktop dependencies
