@@ -1,4 +1,4 @@
-# GitHub Actions 正式发版流水线（推荐由 make ship 在 main 分支触发以复用并刷新共享热缓存，也兼容手动推送 v* 标签）
+# GitHub Actions 正式发版流水线（支持在 GitHub Actions 手动运行 main 分支，或直接推送 v* 标签触发）
 
 name: Release
 
@@ -53,7 +53,7 @@ jobs:
           FORCE_RELAY: ${{ inputs.force_relay }}
           FORCE_ANDROID: ${{ inputs.force_android }}
         run: |
-          version=$(make -s version)
+          version=$(sed -n '/^\[workspace\.metadata\.meshagent\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p;}' Cargo.toml | head -n 1)
           test -n "$version" || { echo "无法从根 Cargo.toml 读取 [workspace.metadata.meshagent].version"; exit 1; }
 
           if [ "$REF_TYPE" = "tag" ]; then

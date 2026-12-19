@@ -66,8 +66,6 @@ make install        # Install frontend and desktop dependencies
 make dev            # Build local Hub and start desktop app in dev mode
 make fmt            # Format all Rust and frontend code
 make test-ui        # Run frontend format, typecheck, and unit tests
-make test-hub       # Run Hub E2E tests (mock driver)
-make test-sessions  # Run session lifecycle & isolation E2E tests
 make test           # Full verification suite (architecture guard, clippy, tests, builds)
 make build          # Build macOS MeshAgent.app into target/release/bundle/macos/
 ```

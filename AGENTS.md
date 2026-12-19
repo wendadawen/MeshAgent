@@ -40,11 +40,10 @@
 
 1. **开发自检**：
    - `make fmt`：格式化全部前后端代码
-   - `cargo test -p <crate> --lib`：改动包单测
-   - `make test-ui` / `make test-hub` / `make test-sessions`：按模块定向回归
+   - `cargo test -p <crate> --lib` / `make test-ui`：按包或前端定向回归
 2. **提交前与 CI 检查**：
    - `make test`：完整验收（架构守卫、格式、协议同步、Clippy、全量单测与 E2E、前端构建、桌面端与移动端检查）
-   - `make build` / `make release`：本地打包 `.app` / 正式发版打包（含 `.dmg`）；`make ship` 一键验收、推 `main` 并触发多平台云端发版
+   - `make build` / `make release`：本地打包 `.app` / 正式发版打包（含 `.dmg`）
 
 ## 4. 测试与代码规范
 

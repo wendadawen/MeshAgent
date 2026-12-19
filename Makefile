@@ -11,14 +11,13 @@ BUNDLE_BIN := $(TARGET_DIR)/bundle-bin/mesh-server
 UNAME_S := $(shell uname -s)
 HOST = $(shell rustc --print host-tuple)
 VERSION = $(shell sed -n '/^\[workspace\.metadata\.meshagent\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p;}' "$(ROOT_DIR)/Cargo.toml" | head -n 1)
-GC_DAYS ?= 7
 
 # 本机若安装了 sccache，则在正式 Release 编译（CARGO_INCREMENTAL=0）时自动复用跨目录/跨清理缓存
 SCCACHE := $(shell command -v sccache 2>/dev/null)
 RELEASE_WRAPPER := $(if $(RUSTC_WRAPPER),$(RUSTC_WRAPPER),$(SCCACHE))
 RELEASE_CARGO_ENV := $(if $(RELEASE_WRAPPER),RUSTC_WRAPPER="$(RELEASE_WRAPPER)",)
 
-.PHONY: help version install dev build release ship fmt test test-ui test-hub test-sessions gc clean
+.PHONY: help install dev build release fmt test test-ui clean
 
 help:
 	@echo ""
@@ -28,19 +27,11 @@ help:
 	@echo "  make dev              编译后台并开发模式启动桌面端"
 	@echo "  make build            本地打包 macOS 桌面应用 MeshAgent.app（内嵌后台）"
 	@echo "  make release          正式发版打包 macOS 安装包与自动更新签名"
-	@echo "  make ship             一键发版（全量验收 -> 推 main 触发 release.yml 云端自动打标发版）"
 	@echo "  make fmt              格式化全部后端与前端代码"
 	@echo "  make test-ui          前端格式、类型与行为测试（开发自检）"
-	@echo "  make test-hub         主机流程快检（纯模拟 Agent、跨片小文件）"
-	@echo "  make test-sessions    会话归属、隔离、授权和插话回归（不请求模型）"
 	@echo "  make test             完整验收（提交前必跑）"
-	@echo "  make gc               清理陈旧编译缓存（防止 target/ 膨胀）"
 	@echo "  make clean            清理全部编译缓存"
 	@echo ""
-
-# 单一版本号读取入口（供本地脚本与 release.yml 复用）
-version:
-	@printf '%s\n' "$(VERSION)"
 
 install:
 	npm --prefix clients ci
@@ -90,22 +81,6 @@ release:
 	$(VERIFY_APP)
 	@echo "发版产物目录：$(TARGET_DIR)/release/bundle/"
 
-# 一键发版：校验 main 分支与工作区干净 -> 全量验收 -> 推 main 并触发 release.yml 云端自动打标发版
-ship:
-	@set -e; \
-		branch="$$(git symbolic-ref --short -q HEAD || true)"; \
-		test "$$branch" = "main" || { echo "错误：仅允许在 main 分支执行发版（当前分支：$${branch:-detached HEAD}）" >&2; exit 1; }; \
-		test -z "$$(git status --porcelain)" || { echo "错误：工作区有未提交改动，请先提交再发版" >&2; exit 1; }; \
-		ver="$(VERSION)"; \
-		test -n "$$ver" || { echo "错误：无法从根 Cargo.toml 读取版本号" >&2; exit 1; }; \
-		tag="$${TAG:-v$$ver}"; \
-		test "$$tag" = "v$$ver" || { echo "错误：TAG=$$tag 与当前版本 v$$ver 不一致" >&2; exit 1; }; \
-		command -v gh >/dev/null 2>&1 || { echo "错误：未安装 gh CLI，无法在 main 上下文触发带缓存的云端发版" >&2; exit 1; }; \
-		$(MAKE) test; \
-		git push origin main; \
-		gh workflow run release.yml --ref main; \
-		echo "已推送 main 并触发 release.yml（ref=main），云端将自动为 $$tag 打标、打包并发布！"
-
 fmt:
 	cargo fmt --all
 	npm --prefix clients/ui run fmt
@@ -114,15 +89,6 @@ test-ui:
 	npm --prefix clients/ui run fmt:check
 	npm --prefix clients/ui run check
 	npm --prefix clients/ui test
-
-test-hub:
-	MESH_E2E_QUICK_DOWNLOAD=1 cargo test -p mesh-e2e --test hub
-
-test-sessions:
-	node tests/arch/check.mjs
-	cargo test -p mesh-execution -p mesh-providers --lib
-	cargo test -p mesh-server --lib history
-	cargo test -p mesh-e2e --test sessions
 
 # 完整验收：快速失败门禁 -> 协议导出校验 -> 前端与全工作区后端两路并行（统一特性集合，避免缓存互相覆盖）
 # 前端构建校验输出到 target/ui-dist-check，避免刷新 clients/ui/dist 触发 tauri-build 重编双端原生壳
@@ -143,21 +109,6 @@ test:
 			&& cargo build --workspace --bin mesh-server \
 			&& MESH_E2E_QUICK_DOWNLOAD=0 cargo test --workspace --exclude mesh-protocol --lib --bins --tests) & p2=$$!; \
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
-
-# 清理陈旧增量碎片与过期依赖产物，防止本机 target/ 无限膨胀
-gc:
-	@echo "清理前缓存占用："
-	@du -sh "$(TARGET_DIR)" 2>/dev/null || echo "  (无 $(TARGET_DIR))"
-	@if [ -d "$(TARGET_DIR)" ]; then \
-		rm -rf "$(TARGET_DIR)"/debug/incremental "$(TARGET_DIR)"/release/incremental; \
-		for sub in debug/deps debug/build debug/.fingerprint release/deps release/build release/.fingerprint; do \
-			if [ -d "$(TARGET_DIR)/$$sub" ]; then \
-				find "$(TARGET_DIR)/$$sub" -mindepth 1 -maxdepth 1 -mtime +$(GC_DAYS) -exec rm -rf {} +; \
-			fi; \
-		done; \
-	fi
-	@echo "清理后缓存占用（保留 $(GC_DAYS) 天内活跃编译产物）："
-	@du -sh "$(TARGET_DIR)" 2>/dev/null || echo "  (无 $(TARGET_DIR))"
 
 clean:
 	rm -rf "$(TARGET_DIR)" "$(ROOT_DIR)/clients/ui/dist"

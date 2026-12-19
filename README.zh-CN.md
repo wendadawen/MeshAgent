@@ -66,8 +66,6 @@ make install        # 首次安装前端与桌面端依赖
 make dev            # 编译本地 Hub 并启动桌面端开发模式
 make fmt            # 格式化全部 Rust 与前端代码
 make test-ui        # 前端格式、类型与单元测试
-make test-hub       # Hub 核心链路 E2E 测试（mock 驱动）
-make test-sessions  # 会话归属、续聊与进程回收回归测试
 make test           # 全量验收（架构守卫、Clippy、全量单测与 E2E、前后端构建）
 make build          # 打包本地 macOS 应用至 target/release/bundle/macos/
 ```
