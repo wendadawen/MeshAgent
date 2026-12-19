@@ -176,12 +176,16 @@ test("Android 原生入口、保活、剪贴板与恢复安装源码满足关键
   assert.match(hostBridge, /KeepAliveService\.unbindWebView\(webView\)/);
   assert.match(hostBridge, /DefaultNetworkMonitor\.acquire\(activity\)/);
   assert.match(hostBridge, /DefaultNetworkMonitor\.release\(\)/);
+  assert.match(hostBridge, /internal fun <T> runOnUiThreadBlocking\(/);
+  assert.match(hostBridge, /activity\.isFinishing \|\| activity\.isDestroyed/);
   assert.match(hostBridge, /Looper\.myLooper\(\) == Looper\.getMainLooper\(\)/);
   assert.match(hostBridge, /activity\.runOnUiThread/);
   assert.match(hostBridge, /CountDownLatch\(1\)/);
+  assert.match(hostBridge, /latch\.await\(timeoutMs, TimeUnit\.MILLISECONDS\)/);
+  assert.match(hostBridge, /Thread\.currentThread\(\)\.interrupt\(\)/);
   assert.match(
     hostBridge,
-    /latch\.await\(COPY_TIMEOUT_MS, TimeUnit\.MILLISECONDS\)/,
+    /fun copyText\(text: String\?\): Boolean[\s\S]+runOnUiThreadBlocking\(activity, COPY_TIMEOUT_MS,/,
   );
 
   const dispatcher = readAndroidSrc("AndroidBridgeDispatcher.kt");
@@ -198,17 +202,14 @@ test("Android 原生入口、保活、剪贴板与恢复安装源码满足关键
   const apkUpdater = readAndroidSrc("ApkUpdater.kt");
   assert.doesNotMatch(apkUpdater, /@JavascriptInterface/);
   assert.equal(
-    apkUpdater.match(/Thread\.currentThread\(\)\.interrupt\(\)/g)?.length,
+    apkUpdater.match(/runOnUiThreadBlocking\(activity,/g)?.length,
     2,
   );
   assert.match(apkUpdater, /endsWith\("\.apk"\)/);
   const unknownSourcesBlock = apkUpdater.slice(
     apkUpdater.indexOf("private fun openUnknownSourcesSettings(): Boolean"),
   );
-  assert.match(
-    unknownSourcesBlock,
-    /activity\.isFinishing \|\| activity\.isDestroyed/,
-  );
+  assert.match(unknownSourcesBlock, /runOnUiThreadBlocking\(activity,/);
   assert.match(unknownSourcesBlock, /Log\.w\(TAG,/);
   assert.match(apkUpdater, /if \(!openUnknownSourcesSettings\(\)\)/);
   const installBlock = apkUpdater.slice(
