@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use mesh_transport::shared::{normalize_ip, percent_decode};
+use mesh_transport::shared::{normalize_ip, percent_decode, unmap_ipv4};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -126,13 +126,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 /// 常量时间字节串比较（基于 `subtle::ConstantTimeEq`，避免编译器优化导致时序侧信道）。
 pub(crate) fn ct_eq(left: &str, right: &str) -> bool {
     bool::from(left.as_bytes().ct_eq(right.as_bytes()))
-}
-
-fn unmap_ipv4(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-        IpAddr::V4(_) => ip,
-    }
 }
 
 /// 仅当 TCP 对端属于可信反代（如本机回环 Nginx / Caddy）时解析客户端真实 IP。

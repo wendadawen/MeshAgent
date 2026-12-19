@@ -345,26 +345,4 @@ mod tests {
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
-
-    #[test]
-    fn semver_precedence_handles_prerelease_and_build_metadata() {
-        assert_eq!(
-            compare_semver("0.8.0-beta.1", "0.8.0"),
-            Some(Ordering::Less)
-        );
-        assert_eq!(
-            compare_semver("0.8.0", "0.8.0-rc.1"),
-            Some(Ordering::Greater)
-        );
-        assert_eq!(
-            compare_semver("0.8.0+build.1", "0.8.0+build.9"),
-            Some(Ordering::Equal)
-        );
-        assert_eq!(
-            compare_semver("0.8.0-alpha.2", "0.8.0-alpha.10"),
-            Some(Ordering::Less)
-        );
-        assert_eq!(compare_semver("v1.0.0", "1.0.0"), Some(Ordering::Equal));
-        assert_eq!(compare_semver("invalid", "1.0.0"), None);
-    }
 }

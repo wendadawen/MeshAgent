@@ -225,12 +225,11 @@ async fn slow_large_transfer_does_not_trigger_false_ping_timeout_on_sender() {
 async fn slow_receiver_with_three_consecutive_large_messages_is_not_killed() {
     let (mut link, left) = pair().await;
     let (mut hub, right) = pair().await;
-    let (paused_tick_tx, mut paused_tick_rx) = mpsc::unbounded_channel();
+    let (paused_tick_tx, mut paused_tick_rx) = tokio::sync::mpsc::unbounded_channel();
     let timing = BridgeTiming {
         ping_interval: Duration::from_millis(15),
         max_missed_pongs: 2,
         paused_tick_tx: Some(paused_tick_tx),
-        ..BridgeTiming::default()
     };
     let bridge = tokio::spawn(pipe_bidirectional_with_timing(
         left,
@@ -313,83 +312,4 @@ async fn read_error_cancels_blocked_writer_immediately_without_waiting_close_tim
         "读错退出耗时过长: {:?}",
         started.elapsed()
     );
-}
-
-#[tokio::test]
-async fn small_messages_bypass_exhausted_large_budget_and_large_times_out() {
-    // 模拟 Tokio batch_semaphore FIFO 队头阻塞：大请求预扣剩余许可使 permits 归零并挂起等待。
-    let budget = Arc::new(Semaphore::new(20));
-    let held = Arc::clone(&budget)
-        .try_acquire_many_owned(12)
-        .expect("预占部分许可");
-    let waiter_budget = Arc::clone(&budget);
-    let waiter_ready = Arc::new(Notify::new());
-    let waiter_ready_tx = Arc::clone(&waiter_ready);
-    let waiter = tokio::spawn(async move {
-        waiter_ready_tx.notify_one();
-        let _p = waiter_budget.acquire_many_owned(20).await;
-    });
-    waiter_ready.notified().await;
-    timeout(Duration::from_secs(1), async {
-        while budget.available_permits() > 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("等待 FIFO 大消息等待者占满并阻塞信号量");
-
-    // 1. 小消息（≤64 KiB）豁免全局大消息预算，即使信号量被大请求卡死也能立刻穿透。
-    let (mut small_link, small_left) = pair().await;
-    let (mut small_hub, small_right) = pair().await;
-    let small_timing = BridgeTiming {
-        budget: Arc::clone(&budget),
-        budget_wait_timeout: Duration::from_millis(80),
-        ..BridgeTiming::default()
-    };
-    let small_bridge = tokio::spawn(pipe_bidirectional_with_timing(
-        small_left,
-        small_right,
-        Vec::new(),
-        small_timing,
-    ));
-    timeout(Duration::from_secs(1), async {
-        small_link
-            .send(Message::binary(vec![7u8; 64]))
-            .await
-            .expect("发小帧");
-        let got = small_hub.next().await.expect("收小帧").expect("帧有效");
-        assert_eq!(got.into_data().as_ref(), &[7u8; 64]);
-        small_link.close(None).await.expect("关小帧桥");
-        let end = small_bridge.await.expect("小帧桥退出");
-        assert_eq!(end.reason, "link_close");
-    })
-    .await
-    .expect("小消息不应被大消息预算饿死");
-
-    // 2. 大消息（>64 KiB）等预算超时即断该慢桥，不再无限停读并屏蔽反向 Ping。
-    let (mut large_link, large_left) = pair().await;
-    let (_large_hub, large_right) = pair().await;
-    let large_timing = BridgeTiming {
-        budget: Arc::clone(&budget),
-        budget_wait_timeout: Duration::from_millis(60),
-        ..BridgeTiming::default()
-    };
-    let large_bridge = tokio::spawn(pipe_bidirectional_with_timing(
-        large_left,
-        large_right,
-        Vec::new(),
-        large_timing,
-    ));
-    large_link
-        .send(Message::binary(vec![3u8; MAX_WS_FRAME_BYTES + 1]))
-        .await
-        .expect("发大帧");
-    let end = timeout(Duration::from_secs(1), large_bridge)
-        .await
-        .expect("大消息等预算应有界超时")
-        .expect("大帧桥退出");
-    assert_eq!(end.reason, "link_budget_timeout");
-
-    drop(held);
-    waiter.abort();
 }

@@ -1,12 +1,14 @@
 //! 单次连接的建链、握手、视图切换、入站帧与事件去重处理。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use mesh_protocol::{
     ClientFrame, ErrorCode, ErrorPayload, EventEnvelope, LinkInfo, PROTOCOL_VERSION, RpcResult,
     ServerFrame,
 };
 use mesh_transport::Channel;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::traits::{ConnectionState, ConnectionVia, ConnectorError, NetworkMode};
@@ -45,6 +47,63 @@ pub(super) struct InboundContext<'a> {
     pub(super) replacement: &'a mut Option<ReplacementTask>,
     pub(super) received_at: Instant,
     pub(super) allow_disarm: bool,
+}
+
+/// 在已建链的 `ConnIo` 上发送 `Hello` 并等待 `Welcome`，返回初始视图、需对齐的游标与握手 RTT（毫秒）。
+pub(super) async fn handshake_conn_io(
+    io: &mut ConnIo,
+    token: Option<String>,
+    since_seq: Option<u64>,
+    via: ConnectionVia,
+    timeout: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(LiveView, Option<u64>, u64), SessionEnd> {
+    let hello = ClientFrame::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        token,
+        since_seq,
+    };
+    let sent_at = Instant::now();
+    let deadline = sent_at + timeout;
+    send_rpc(&io.outgoing, &hello, deadline)?;
+    tokio::select! {
+        biased;
+        _ = until_cancelled(cancel_rx) => Err(SessionEnd::Cancelled),
+        _ = tokio::time::sleep_until(deadline) => Err(SessionEnd::Lost("握手超时".into())),
+        incoming = io.incoming.recv() => match incoming {
+            Some(Ok(IncomingItem { kind: Incoming::Wire(frame), .. })) => match *frame {
+                ServerFrame::Welcome {
+                    server,
+                    latest_seq,
+                    link,
+                    ..
+                } => {
+                    let aligned_last_seq = since_seq
+                        .is_none_or(|seq| seq > latest_seq)
+                        .then_some(latest_seq);
+                    let rtt_ms = u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    Ok((
+                        LiveView {
+                            server,
+                            latest_seq,
+                            latency_ms: None,
+                            via,
+                            link,
+                        },
+                        aligned_last_seq,
+                        rtt_ms,
+                    ))
+                }
+                ServerFrame::Rejected { error } => Err(SessionEnd::from_rejection(error)),
+                _ => Err(SessionEnd::Lost("握手响应无效".into())),
+            },
+            Some(Ok(IncomingItem { kind: Incoming::Preview(_), .. })) => {
+                Err(SessionEnd::Lost("握手响应无效".into()))
+            }
+            Some(Err(end)) => Err(end),
+            None => Err(SessionEnd::Lost("读通道已关闭".into())),
+        },
+    }
 }
 
 impl ConnMachine {
@@ -122,49 +181,28 @@ impl ConnMachine {
             .map(|t| t + self.args.timing.rewake_debounce);
         let allow_rewake = self.consecutive_rewakes < MAX_CONSECUTIVE_REWAKES;
         let since_seq = self.synced.then_some(self.last_seq);
-        let hello = ClientFrame::Hello {
-            protocol_version: PROTOCOL_VERSION,
-            token: self.args.config.token.clone(),
-            since_seq,
-        };
-        let deadline = Instant::now() + self.args.timing.handshake_timeout;
-        send_rpc(&io.outgoing, &hello, deadline)?;
         let mut cancel_rx = self.cancel_rx.clone();
-        tokio::select! {
+        let (view, aligned_last_seq, _) = tokio::select! {
             biased;
-            _ = until_cancelled(&mut cancel_rx) => Err(SessionEnd::Cancelled),
-            _ = wait_rewake(&mut self.wake_rx, rewake_ready_at), if allow_rewake => Err(SessionEnd::Rewake),
-            _ = tokio::time::sleep_until(deadline) => Err(SessionEnd::Lost("握手超时".into())),
-            incoming = io.incoming.recv() => match incoming {
-                Some(Ok(IncomingItem { kind: Incoming::Wire(frame), .. })) => match *frame {
-                    ServerFrame::Welcome {
-                        server,
-                        latest_seq,
-                        link,
-                        ..
-                    } => {
-                        // 首次连接或 Hub 清库重建导致本地游标大于服务端最新序号时，对齐到 Welcome 序号。
-                        if since_seq.is_none_or(|seq| seq > latest_seq) {
-                            self.last_seq = latest_seq;
-                        }
-                        self.synced = true;
-                        self.save_cursor();
-                        Ok(LiveView {
-                            server,
-                            latest_seq,
-                            latency_ms: None,
-                            via,
-                            link,
-                        })
-                    }
-                    ServerFrame::Rejected { error } => Err(SessionEnd::from_rejection(error)),
-                    _ => Err(SessionEnd::Lost("握手响应无效".into())),
-                },
-                Some(Ok(IncomingItem { kind: Incoming::Preview(_), .. })) => Err(SessionEnd::Lost("握手响应无效".into())),
-                Some(Err(end)) => Err(end),
-                None => Err(SessionEnd::Lost("读通道已关闭".into())),
-            },
+            _ = wait_rewake(&mut self.wake_rx, rewake_ready_at), if allow_rewake => {
+                return Err(SessionEnd::Rewake);
+            }
+            res = handshake_conn_io(
+                io,
+                self.args.config.token.clone(),
+                since_seq,
+                via,
+                self.args.timing.handshake_timeout,
+                &mut cancel_rx,
+            ) => res?,
+        };
+        // 首次连接或 Hub 清库重建导致本地游标大于服务端最新序号时，对齐到 Welcome 序号。
+        if let Some(seq) = aligned_last_seq {
+            self.last_seq = seq;
         }
+        self.synced = true;
+        self.save_cursor();
+        Ok(view)
     }
 
     pub(super) fn apply_swapped_view(
@@ -199,37 +237,24 @@ impl ConnMachine {
         match frame {
             ServerFrame::HeartbeatAck { ts } => {
                 let matched_sent_at = match ctx.beat {
-                    Beat::WaitAck {
-                        expected_ts,
-                        hb_seq,
-                        sent_at,
-                        ..
-                    } if ts == *expected_ts => Some(ctx.io.hb_sent_at(*hb_seq).unwrap_or(*sent_at)),
-                    Beat::Probe {
-                        token_ts,
-                        hb_seq,
-                        sent_at,
-                        ..
-                    } if ts == *token_ts => Some(ctx.io.hb_sent_at(*hb_seq).unwrap_or(*sent_at)),
+                    Beat::Pending(p) if ts == p.token_ts => {
+                        Some(ctx.io.hb_sent_at(p.hb_seq).unwrap_or(p.sent_at))
+                    }
                     _ => None,
                 };
                 if let Some(sent_at) = matched_sent_at {
                     *ctx.replacement = None;
                     view.latency_ms =
                         Some(u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX));
-                    *ctx.beat = Beat::Idle {
-                        next: Instant::now() + self.args.timing.heartbeat_interval,
-                    };
+                    *ctx.beat = Beat::Idle(Instant::now() + self.args.timing.heartbeat_interval);
                     self.publish_connected(view);
                 }
                 Ok(())
             }
             ServerFrame::Response { id, result } => {
                 disarm_probe_race(ctx.beat, ctx.replacement, ctx.received_at, ctx.allow_disarm);
-                if ctx.allow_disarm && matches!(ctx.beat, Beat::WaitAck { .. }) {
-                    *ctx.beat = Beat::Idle {
-                        next: Instant::now() + self.args.timing.heartbeat_interval,
-                    };
+                if ctx.allow_disarm && ctx.beat.is_wait_ack() {
+                    *ctx.beat = Beat::Idle(Instant::now() + self.args.timing.heartbeat_interval);
                 }
                 if let Some(waiter) = pending.remove(&id) {
                     let mapped = match result {
@@ -245,20 +270,16 @@ impl ConnMachine {
             }
             ServerFrame::Event { envelope } => {
                 disarm_probe_race(ctx.beat, ctx.replacement, ctx.received_at, ctx.allow_disarm);
-                if ctx.allow_disarm && matches!(ctx.beat, Beat::WaitAck { .. }) {
-                    *ctx.beat = Beat::Idle {
-                        next: Instant::now() + self.args.timing.heartbeat_interval,
-                    };
+                if ctx.allow_disarm && ctx.beat.is_wait_ack() {
+                    *ctx.beat = Beat::Idle(Instant::now() + self.args.timing.heartbeat_interval);
                 }
                 self.on_event(envelope, view);
                 Ok(())
             }
             ServerFrame::StreamResync { latest_seq } => {
                 disarm_probe_race(ctx.beat, ctx.replacement, ctx.received_at, ctx.allow_disarm);
-                if ctx.allow_disarm && matches!(ctx.beat, Beat::WaitAck { .. }) {
-                    *ctx.beat = Beat::Idle {
-                        next: Instant::now() + self.args.timing.heartbeat_interval,
-                    };
+                if ctx.allow_disarm && ctx.beat.is_wait_ack() {
+                    *ctx.beat = Beat::Idle(Instant::now() + self.args.timing.heartbeat_interval);
                 }
                 self.on_stream_resync(latest_seq, view);
                 Ok(())

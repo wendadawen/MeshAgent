@@ -1,6 +1,5 @@
 //! 单条 Hub 长连接：局域网优先、强心跳、抖动退避重连、唤醒竞速替换、`since_seq` 续传与中继→局域网回切。
 
-mod backoff;
 mod beat;
 mod io;
 pub(crate) mod pair;
@@ -16,13 +15,13 @@ use std::time::Duration;
 
 use mesh_protocol::{Command, ErrorPayload, Reply};
 use mesh_transport::Dialer;
+use mesh_transport::shared::jitter_backoff;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubEvent};
 
-use self::backoff::{grow_backoff, jitter_backoff, random_sample};
 use self::switchback::SwitchbackState;
 
 /// 默认桌面端心跳发送间隔。超过超时仍无下行帧则视为假死。
@@ -254,7 +253,10 @@ impl ConnMachine {
                     match self.wait_backoff().await {
                         BackoffOutcome::Cancelled => break,
                         BackoffOutcome::Elapsed => {
-                            self.backoff = grow_backoff(self.backoff, self.args.timing.backoff_max);
+                            self.backoff = self
+                                .backoff
+                                .saturating_mul(2)
+                                .min(self.args.timing.backoff_max);
                         }
                         BackoffOutcome::Woke => {
                             // 切网/前台唤醒立即清零退避并重置探优失败退避，立刻重连。
@@ -309,7 +311,7 @@ impl ConnMachine {
 
     async fn wait_backoff(&mut self) -> BackoffOutcome {
         let mut cancel_rx = self.cancel_rx.clone();
-        let delay = jitter_backoff(self.backoff, self.args.timing.backoff_max, random_sample());
+        let delay = jitter_backoff(self.backoff, self.args.timing.backoff_max);
         let sleep = tokio::time::sleep(delay);
         tokio::pin!(sleep);
         loop {

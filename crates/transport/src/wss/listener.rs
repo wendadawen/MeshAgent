@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
@@ -19,7 +19,7 @@ use tracing::{debug, info, warn};
 
 use crate::crypto::{NoiseKeypair, handshake_responder};
 use crate::shared::{
-    HubCommand, RelayControlNotice, WS_WRITE_TIMEOUT, control_ws_config, ws_config,
+    HubCommand, RelayControlNotice, WS_WRITE_TIMEOUT, control_ws_config, jitter_backoff, ws_config,
 };
 use crate::traits::{Channel, Listener, TransportError};
 use crate::ws::{PRE_AUTH_READ_LIMIT, WsChannel, connect_client_ws};
@@ -98,16 +98,6 @@ impl Drop for WssListener {
 
 fn is_valid_conn_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_CONN_ID_LEN && id.bytes().all(|b| b.is_ascii_graphic())
-}
-
-fn jitter_ms(max_ms: u64) -> Duration {
-    if max_ms == 0 {
-        return Duration::ZERO;
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos() as u64);
-    Duration::from_millis(nanos % max_ms)
 }
 
 async fn hub_control_loop(
@@ -258,8 +248,8 @@ async fn hub_control_loop(
         if tx.is_closed() {
             break;
         }
-        sleep_until(Instant::now() + backoff + jitter_ms(500)).await;
-        backoff = (backoff * 2).min(MAX_BACKOFF);
+        sleep_until(Instant::now() + jitter_backoff(backoff, MAX_BACKOFF)).await;
+        backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
     }
 }
 

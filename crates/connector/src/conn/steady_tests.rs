@@ -14,7 +14,9 @@ use tokio::time::{Instant, timeout};
 use crate::frames::FrameSlots;
 use crate::traits::{ConnectionState, HubConfig, HubEvent, NetworkMode};
 
-use super::super::beat::{Beat, advance_beat_on_timeout, disarm_probe_race, send_heartbeat};
+use super::super::beat::{
+    Beat, PendingBeat, advance_beat_on_timeout, disarm_probe_race, send_heartbeat,
+};
 use super::super::io::{ConnIo, HeartbeatSlot, OutboundRpc, Pending, PendingWaiter};
 use super::super::probe::spawn_drain_healthy_conn;
 use super::super::{ConnArgs, ConnTiming, PendingRpc, SessionEnd, spawn_conn};
@@ -108,15 +110,18 @@ async fn continuous_chunk_progress_keeps_wait_ack_alive_beyond_multiple_interval
     send_heartbeat(&io.heartbeat, 100, 1).expect("心跳入队");
     let hb_timeout = Duration::from_secs(15);
     let probe_limit = Duration::from_secs(4);
-    let mut beat = Beat::WaitAck {
+    let mut beat = Beat::Pending(PendingBeat {
         deadline: Instant::now() + hb_timeout,
-        expected_ts: 100,
+        token_ts: 100,
         hb_seq: 1,
         sent_at: Instant::now(),
         progress_mark: Instant::now(),
         stalled_extended: false,
         wired: false,
-    };
+        is_probe: false,
+        race_at: None,
+        fresh_after: None,
+    });
 
     // 模拟 45s（3×心跳超时）健康分片上传：每 10s 推进一次分片写，绝不能在 30s 被误杀。
     for step in 1..=4 {
@@ -132,8 +137,13 @@ async fn continuous_chunk_progress_keeps_wait_ack_alive_beyond_multiple_interval
     }
 
     // 在 deadline 前 100ms 结束上传让心跳上线：必须按真实上线时刻重新给予完整 15s RTT 窗口。
-    let Beat::WaitAck { deadline, .. } = beat else {
-        panic!("应仍处于 WaitAck");
+    let Beat::Pending(PendingBeat {
+        deadline,
+        is_probe: false,
+        ..
+    }) = beat
+    else {
+        panic!("应仍处于常规心跳等待态");
     };
     let before_deadline = deadline.saturating_duration_since(Instant::now());
     tokio::time::advance(before_deadline.saturating_sub(Duration::from_millis(100))).await;
@@ -146,15 +156,11 @@ async fn continuous_chunk_progress_keeps_wait_ack_alive_beyond_multiple_interval
         "心跳刚上线 100ms 不得误判超时"
     );
     match beat {
-        Beat::WaitAck {
-            deadline: next_dl,
-            wired,
-            ..
-        } => {
-            assert!(wired);
-            assert_eq!(next_dl, wire_sent + hb_timeout);
+        Beat::Pending(p) if !p.is_probe => {
+            assert!(p.wired);
+            assert_eq!(p.deadline, wire_sent + hb_timeout);
         }
-        _ => panic!("应保持 WaitAck"),
+        _ => panic!("应保持常规心跳等待态"),
     }
 
     // 满真实 RTT 窗口后仍无回执，立即判死。
@@ -200,7 +206,7 @@ async fn probe_dead_write_is_bounded_by_probe_limit_not_heartbeat_timeout() {
     let hb_timeout = Duration::from_secs(15);
     let probe_limit = Duration::from_secs(4);
     let start = Instant::now();
-    let mut beat = Beat::Probe {
+    let mut beat = Beat::Pending(PendingBeat {
         deadline: start + probe_limit,
         token_ts: 200,
         hb_seq: 1,
@@ -208,17 +214,23 @@ async fn probe_dead_write_is_bounded_by_probe_limit_not_heartbeat_timeout() {
         progress_mark: start,
         stalled_extended: false,
         wired: false,
+        is_probe: true,
         race_at: None,
         fresh_after: None,
-    };
+    });
 
     // 第 4s 触发唯一一次按 probe_limit(4s) 顺延至第 8s（绝不是 4s + 15s = 19s）。
     tokio::time::advance(probe_limit).await;
     assert!(
         advance_beat_on_timeout(&mut beat, &io, Instant::now(), hb_timeout, probe_limit).is_ok()
     );
-    let Beat::Probe { deadline, .. } = beat else {
-        panic!("应仍处于 Probe");
+    let Beat::Pending(PendingBeat {
+        deadline,
+        is_probe: true,
+        ..
+    }) = beat
+    else {
+        panic!("应仍处于探活态");
     };
     assert_eq!(deadline, start + probe_limit * 2);
 
@@ -246,7 +258,7 @@ async fn wake_from_sleep_ignores_stale_buffered_frame_for_disarm() {
     let before_sleep = Instant::now();
     tokio::time::advance(Duration::from_millis(50)).await;
     let probe_started = Instant::now();
-    let mut beat = Beat::Probe {
+    let mut beat = Beat::Pending(PendingBeat {
         deadline: probe_started + Duration::from_secs(4),
         token_ts: 99,
         hb_seq: 2,
@@ -254,33 +266,43 @@ async fn wake_from_sleep_ignores_stale_buffered_frame_for_disarm() {
         progress_mark: probe_started,
         stalled_extended: false,
         wired: false,
+        is_probe: true,
         race_at: Some(probe_started + Duration::from_millis(250)),
         fresh_after: Some(probe_started),
-    };
+    });
     let mut replacement = None;
 
     // 唤醒当轮（allow_disarm = false）或休眠前滞留帧（received_at <= probe_started）均不得撤防。
     disarm_probe_race(&mut beat, &mut replacement, probe_started, false);
     assert!(matches!(
         beat,
-        Beat::Probe {
+        Beat::Pending(PendingBeat {
+            is_probe: true,
             race_at: Some(_),
             ..
-        }
+        })
     ));
     disarm_probe_race(&mut beat, &mut replacement, before_sleep, true);
     assert!(matches!(
         beat,
-        Beat::Probe {
+        Beat::Pending(PendingBeat {
+            is_probe: true,
             race_at: Some(_),
             ..
-        }
+        })
     ));
 
     // 休眠后新到达的确认帧允许撤防。
     tokio::time::advance(Duration::from_millis(10)).await;
     disarm_probe_race(&mut beat, &mut replacement, Instant::now(), true);
-    assert!(matches!(beat, Beat::Probe { race_at: None, .. }));
+    assert!(matches!(
+        beat,
+        Beat::Pending(PendingBeat {
+            is_probe: true,
+            race_at: None,
+            ..
+        })
+    ));
 }
 
 #[tokio::test(start_paused = true)]
@@ -536,7 +558,7 @@ async fn stuck_heartbeat_send_itself_times_out_at_deadline_without_doubling() {
     let hb_timeout = Duration::from_secs(15);
     let probe_limit = Duration::from_secs(4);
     let start = Instant::now();
-    let mut beat = Beat::Probe {
+    let mut beat = Beat::Pending(PendingBeat {
         deadline: start + probe_limit,
         token_ts: 300,
         hb_seq: 1,
@@ -544,9 +566,10 @@ async fn stuck_heartbeat_send_itself_times_out_at_deadline_without_doubling() {
         progress_mark: start,
         stalled_extended: false,
         wired: false,
+        is_probe: true,
         race_at: None,
         fresh_after: None,
-    };
+    });
     tokio::time::advance(probe_limit).await;
     assert!(
         advance_beat_on_timeout(&mut beat, &io, Instant::now(), hb_timeout, probe_limit).is_err(),

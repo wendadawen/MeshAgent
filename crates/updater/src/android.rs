@@ -18,7 +18,7 @@ use crate::mirror::{
     has_unsafe_path_str, is_allowed_release_asset, is_github_host,
     should_probe_next_after_non_newer, system_proxy_url,
 };
-use crate::util::download_progress_pct;
+use crate::util::{download_progress_pct, sync_parent_dir};
 use crate::verify::{
     AndroidManifest, is_newer_version, is_valid_sha256_hex, parse_semver, verify_minisign,
 };
@@ -248,16 +248,7 @@ where
                     return Err(format!("落盘安装包失败: {err}"));
                 }
                 part_guard.disarm();
-                #[cfg(unix)]
-                {
-                    let dir = dest_dir.to_path_buf();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Ok(d) = std::fs::File::open(dir) {
-                            let _ = d.sync_all();
-                        }
-                    })
-                    .await;
-                }
+                sync_parent_dir(&final_path).await;
                 return Ok(final_path);
             }
             Ok(_) => {

@@ -3,9 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_protocol::{
-    ClientFrame, ErrorCode, ErrorPayload, PROTOCOL_VERSION, RpcResult, ServerFrame,
-};
+use mesh_protocol::{ErrorCode, ErrorPayload, RpcResult, ServerFrame};
 use mesh_transport::Dialer;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
@@ -14,11 +12,11 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use crate::frames::FrameSlots;
 use crate::traits::{ConnectorError, HubConfig};
 
-use super::beat::{reap_abandoned, send_rpc};
+use super::SessionEnd;
+use super::beat::reap_abandoned;
 use super::io::{ConnIo, Incoming, IncomingItem, Pending};
 use super::routes::{DialError, dial_candidates, dial_lan_candidates};
-use super::session::LiveView;
-use super::{SessionEnd, until_cancelled};
+use super::session::{LiveView, handshake_conn_io};
 
 /// 后台完成建连与 `Hello → Welcome` 握手后的就绪连接。
 pub(super) struct ReadyConn {
@@ -107,79 +105,34 @@ async fn dial_and_handshake(
         Arc::clone(&args.frames),
         args.config.hub_id.clone(),
     );
-    let hello = ClientFrame::Hello {
-        protocol_version: PROTOCOL_VERSION,
-        token: args.config.token.clone(),
-        since_seq: args.since_seq,
-    };
-    let sent_at = Instant::now();
-    let deadline = sent_at + args.timeout;
-    if let Err(SessionEnd::Lost(msg)) = send_rpc(&io.outgoing, &hello, deadline) {
-        io.abort_tasks();
-        return Err(ReplacementErr::Transient(msg));
-    }
-
-    let res = tokio::select! {
-        biased;
-        _ = until_cancelled(&mut cancel_rx) => Err(ReplacementErr::Transient("已取消".into())),
-        _ = tokio::time::sleep_until(deadline) => Err(ReplacementErr::Transient("握手超时".into())),
-        incoming = io.incoming.recv() => match incoming {
-            Some(Ok(IncomingItem { kind: Incoming::Wire(frame), .. })) => match *frame {
-                ServerFrame::Welcome {
-                    server,
-                    latest_seq,
-                    link,
-                    ..
-                } => {
-                    let aligned_last_seq = args
-                        .since_seq
-                        .is_none_or(|seq| seq > latest_seq)
-                        .then_some(latest_seq);
-                    let latency_ms =
-                        Some(u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX));
-                    Ok(LiveView {
-                        server,
-                        latest_seq,
-                        latency_ms,
-                        via,
-                        link,
-                    })
-                    .map(|view| (view, aligned_last_seq))
-                }
-                ServerFrame::Rejected { error } => {
-                    if args.lan_only {
-                        Err(ReplacementErr::Transient(error.detail))
-                    } else {
-                        match SessionEnd::from_rejection(error) {
-                            SessionEnd::Rejected(err) => Err(ReplacementErr::Rejected(err)),
-                            SessionEnd::Lost(msg) => Err(ReplacementErr::Transient(msg)),
-                            SessionEnd::Cancelled | SessionEnd::Rewake => {
-                                Err(ReplacementErr::Transient("握手被中断".into()))
-                            }
-                        }
-                    }
-                }
-                _ => Err(ReplacementErr::Transient("握手响应无效".into())),
-            },
-            Some(Ok(IncomingItem { kind: Incoming::Preview(_), .. })) => Err(ReplacementErr::Transient("握手响应无效".into())),
-            Some(Err(SessionEnd::Lost(msg))) => Err(ReplacementErr::Transient(msg)),
-            Some(Err(SessionEnd::Rejected(err))) if !args.lan_only => {
-                Err(ReplacementErr::Rejected(err))
-            }
-            Some(Err(_)) => Err(ReplacementErr::Transient("握手被中断".into())),
-            None => Err(ReplacementErr::Transient("读通道已关闭".into())),
-        },
-    };
-
-    match res {
-        Ok((view, aligned_last_seq)) => Ok(ReadyConn {
-            io,
-            view,
-            aligned_last_seq,
-        }),
-        Err(err) => {
+    match handshake_conn_io(
+        &mut io,
+        args.config.token,
+        args.since_seq,
+        via,
+        args.timeout,
+        &mut cancel_rx,
+    )
+    .await
+    {
+        Ok((mut view, aligned_last_seq, rtt_ms)) => {
+            view.latency_ms = Some(rtt_ms);
+            Ok(ReadyConn {
+                io,
+                view,
+                aligned_last_seq,
+            })
+        }
+        Err(end) => {
             io.abort_tasks();
-            Err(err)
+            Err(match end {
+                SessionEnd::Rejected(err) if !args.lan_only => ReplacementErr::Rejected(err),
+                SessionEnd::Rejected(err) => ReplacementErr::Transient(err.detail),
+                SessionEnd::Lost(msg) => ReplacementErr::Transient(msg),
+                SessionEnd::Cancelled | SessionEnd::Rewake => {
+                    ReplacementErr::Transient("已取消".into())
+                }
+            })
         }
     }
 }

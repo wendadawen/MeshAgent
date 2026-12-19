@@ -2,13 +2,11 @@
 
 mod batch;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, EventEnvelope, Reply};
 use serde::Serialize;
-use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::notify::NotifyTarget;
@@ -20,9 +18,6 @@ use crate::traits::{ConnectionState, HubEntry, HubEvent, HubNetworkPatch};
 pub const BRIDGE_EVENT_NAME: &str = "mesh://bridge-event";
 /// 跨桥推送网页画面的最小节拍（≤ ~22fps）：WebView 慢于源帧率时由 `FrameSlots` 在 Rust 侧自动丢弃中间旧帧，绝不打爆 JS 主线程。
 const FRAME_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(45);
-
-/// 前端连接状态 DTO 与核心 [`ConnectionState`] 共享同一线协议定义，避免镜像枚举漂移。
-pub type HubConnectionStateDto = ConnectionState;
 
 /// 推给前端的统一桥接事件（桌面端与移动端共享同一线协议）。
 #[derive(Debug, Clone, Serialize)]
@@ -50,62 +45,6 @@ pub enum BridgeEventDto {
         #[serde(skip_serializing_if = "Option::is_none")]
         hub_id: Option<String>,
     },
-}
-
-/// 按 `hub_id` 合并覆盖的改名写盘队列：连续改名或慢盘期间只保留各 Hub 最新名称，永不因满队列静默丢弃。
-#[derive(Default)]
-struct NameSyncQueue {
-    pending: StdMutex<HashMap<String, String>>,
-    closed: AtomicBool,
-    notify: Notify,
-}
-
-impl NameSyncQueue {
-    fn push(&self, hub_id: String, name: String) {
-        if self.closed.load(Ordering::Acquire) {
-            return;
-        }
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(hub_id, name);
-        self.notify.notify_one();
-    }
-
-    fn remove(&self, hub_id: &str) {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(hub_id);
-    }
-
-    fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.notify.notify_waiters();
-    }
-
-    async fn pop(&self) -> Option<(String, String)> {
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let next = {
-                let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-                guard
-                    .keys()
-                    .next()
-                    .cloned()
-                    .and_then(|key| guard.remove(&key).map(|name| (key, name)))
-            };
-            if let Some(item) = next {
-                return Some(item);
-            }
-            if self.closed.load(Ordering::Acquire) {
-                return None;
-            }
-            notified.await;
-        }
-    }
 }
 
 /// 桌面端与移动端共享的 Hub 操作门面：所有本地文件读写与 fsync 统一下放到 `spawn_blocking`，绝不阻塞异步事件循环。
@@ -246,21 +185,6 @@ impl HubClient {
     }
 }
 
-/// 保证 `run_event_forwarder` 被取消或提前返回时回收后台改名写盘任务，杜绝泄漏与强引用驻留。
-struct NameSyncGuard {
-    queue: Arc<NameSyncQueue>,
-    worker: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl Drop for NameSyncGuard {
-    fn drop(&mut self) {
-        self.queue.close();
-        if let Some(worker) = self.worker.take() {
-            worker.abort();
-        }
-    }
-}
-
 /// 统一桥接事件转发循环：消费 `HubPool` 事件并异步无阻塞同步变更后的 Hub 名称；
 /// 当广播通道发生 `Lagged` 时，发出 `StreamLagged` 并重推所有 Hub 的最新 `StateChanged` 快照以消除失步。
 pub async fn run_event_forwarder<F>(pool: Arc<HubPool>, hubs: Arc<FileHubStore>, mut emit: F)
@@ -274,31 +198,6 @@ where
     drop(pool);
     let mut synced_names: HashMap<String, String> = HashMap::new();
     let mut active_hubs: HashSet<String> = HashSet::new();
-    // 按 hub_id 合并覆盖的串行写盘队列，连续改名绝不丢弃最新名称；仅在落盘成功后才记录已同步名称。
-    let sync_queue = Arc::new(NameSyncQueue::default());
-    let sync_worker_queue = Arc::clone(&sync_queue);
-    let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<(String, String)>(64);
-    let sync_store = Arc::clone(&hubs);
-    let sync_worker = tokio::spawn(async move {
-        while let Some((id, name)) = sync_worker_queue.pop().await {
-            let store = Arc::clone(&sync_store);
-            let id_save = id.clone();
-            let name_save = name.clone();
-            match tokio::task::spawn_blocking(move || store.sync_hub_name(&id_save, &name_save))
-                .await
-            {
-                Ok(Ok(_)) => {
-                    let _ = ack_tx.try_send((id, name));
-                }
-                Ok(Err(err)) => tracing::warn!("同步 Hub 名称失败: {err}"),
-                Err(err) => tracing::warn!("同步 Hub 名称任务异常退出: {err}"),
-            }
-        }
-    });
-    let mut sync_guard = NameSyncGuard {
-        queue: Arc::clone(&sync_queue),
-        worker: Some(sync_worker),
-    };
     let sync_and_emit_state = |hub_id: String,
                                state: ConnectionState,
                                synced_names: &mut HashMap<String, String>,
@@ -307,14 +206,23 @@ where
         if matches!(state, ConnectionState::Disconnected { .. }) {
             active_hubs.remove(&hub_id);
             synced_names.remove(&hub_id);
-            sync_queue.remove(&hub_id);
         } else {
             active_hubs.insert(hub_id.clone());
         }
         if let ConnectionState::Connected { ref server, .. } = state
             && synced_names.get(&hub_id).map(String::as_str) != Some(server.name.as_str())
         {
-            sync_queue.push(hub_id.clone(), server.name.clone());
+            synced_names.insert(hub_id.clone(), server.name.clone());
+            let store = Arc::clone(&hubs);
+            let id = hub_id.clone();
+            let name = server.name.clone();
+            tokio::spawn(async move {
+                match tokio::task::spawn_blocking(move || store.sync_hub_name(&id, &name)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => tracing::warn!("同步 Hub 名称失败: {err}"),
+                    Err(err) => tracing::warn!("同步 Hub 名称任务异常退出: {err}"),
+                }
+            });
         }
         emit(BridgeEventDto::StateChanged {
             hub_id,
@@ -323,11 +231,6 @@ where
     };
     let mut next_frame_at: Option<Instant> = None;
     loop {
-        while let Ok((id, name)) = ack_rx.try_recv() {
-            if active_hubs.contains(&id) {
-                synced_names.insert(id, name);
-            }
-        }
         let frame_ready = next_frame_at.is_none_or(|at| Instant::now() >= at);
         if frame_ready {
             next_frame_at = None;
@@ -341,12 +244,6 @@ where
         };
         let event = tokio::select! {
             biased;
-            Some((id, name)) = ack_rx.recv() => {
-                if active_hubs.contains(&id) {
-                    synced_names.insert(id, name);
-                }
-                continue;
-            }
             ev = input.recv() => match ev {
                 Ok(event) => event,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -413,10 +310,6 @@ where
                 });
             }
         }
-    }
-    sync_queue.close();
-    if let Some(worker) = sync_guard.worker.take() {
-        let _ = worker.await;
     }
 }
 

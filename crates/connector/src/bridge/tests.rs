@@ -101,19 +101,76 @@ fn bridge_event_and_connection_state_wire_schemas_match_frontend_contract()
 }
 
 #[tokio::test]
-async fn name_sync_queue_coalesces_latest_name_per_hub_without_dropping() {
-    let queue = NameSyncQueue::default();
-    for i in 1..=128 {
-        queue.push("h1".into(), format!("名称-{i}"));
-    }
-    queue.push("h2".into(), "另一台".into());
-    queue.close();
-    let mut got = HashMap::new();
-    while let Some((id, name)) = queue.pop().await {
-        got.insert(id, name);
-    }
-    assert_eq!(got.get("h1").map(String::as_str), Some("名称-128"));
-    assert_eq!(got.get("h2").map(String::as_str), Some("另一台"));
+async fn run_event_forwarder_syncs_changed_hub_name_to_store()
+-> Result<(), Box<dyn std::error::Error>> {
+    use tokio::sync::mpsc;
+
+    let dir = std::env::temp_dir().join(format!(
+        "mesh-connector-name-sync-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let store = Arc::new(FileHubStore::in_app_dir(&dir));
+    store.save(&HubConfig {
+        hub_id: "h1".into(),
+        name: "旧名称".into(),
+        lan_urls: vec!["ws://127.0.0.1:1/ws".into()],
+        relay_url: None,
+        hub_pub_key: Some("pk-1".into()),
+        token: Some("tok-1".into()),
+        network_mode: NetworkMode::Auto,
+    })?;
+    let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let forward_pool = Arc::clone(&pool);
+    let forward_store = Arc::clone(&store);
+    let task = tokio::spawn(async move {
+        run_event_forwarder(forward_pool, forward_store, move |ev| {
+            let _ = out_tx.send(ev);
+        })
+        .await;
+    });
+    tokio::task::yield_now().await;
+    pool.send_test_state(
+        "h1",
+        ConnectionState::Connected {
+            server: ServerInfo {
+                node_id: "h1".into(),
+                name: "新名称".into(),
+                version: "0.7.5".into(),
+                platform: "macos".into(),
+                data_dir: "/tmp".into(),
+                log_path: "/tmp/s.log".into(),
+            },
+            link: None,
+            latest_seq: 1,
+            latency_ms: Some(1),
+            via: ConnectionVia::Lan,
+        },
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+        .await?
+        .ok_or("未收到连接状态事件")?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if store
+                .list()
+                .ok()
+                .and_then(|list| list.into_iter().find(|h| h.hub_id == "h1"))
+                .is_some_and(|h| h.name == "新名称")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    drop(pool);
+    tokio::time::timeout(Duration::from_secs(2), task).await??;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
 }
 
 #[tokio::test]

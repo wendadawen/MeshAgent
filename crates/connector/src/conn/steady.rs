@@ -10,8 +10,8 @@ use tokio::time::Instant;
 use crate::traits::{ConnectionVia, ConnectorError, NetworkMode};
 
 use super::beat::{
-    Beat, advance_beat_on_timeout, disarm_probe_race, next_hb_token, next_inflight_check_at,
-    next_timer_deadline, reap_abandoned, resumed, send_heartbeat, send_rpc,
+    Beat, PendingBeat, advance_beat_on_timeout, disarm_probe_race, next_hb_token,
+    next_inflight_check_at, next_timer_deadline, reap_abandoned, resumed, send_heartbeat, send_rpc,
 };
 use super::io::{ConnIo, Incoming, IncomingItem, MAX_PENDING_RPCS, Pending, PendingWaiter};
 use super::probe::{
@@ -49,14 +49,14 @@ impl ProbeState {
         Self {
             last_hb_ts: 0,
             next_hb_seq: 0,
-            beat: Beat::Idle { next: connected_at },
+            beat: Beat::Idle(connected_at),
             replacement: None,
             switchback_task: None,
         }
     }
 
     /// 统一进入唤醒探活：`force_refresh` 为真（休眠唤醒）时无条件重发心跳并设置滞留帧防撤防基准；
-    /// 否则合并同一轮主动探活内的重复唤醒，并在存在未发出的在途 `WaitAck` 时直接复用其令牌。
+    /// 否则合并同一轮主动探活内的重复唤醒，并在存在未发出的在途常规心跳时直接复用其令牌。
     fn enter_wake_probe(
         &mut self,
         io: &ConnIo,
@@ -68,34 +68,20 @@ impl ProbeState {
         self.switchback_task = None;
         if force_refresh {
             self.replacement = None;
-        } else if let Beat::Probe { race_at, .. } = &mut self.beat {
-            if race_at.is_none() && self.replacement.is_none() {
-                *race_at = Some(now + race_delay);
+        } else if let Beat::Pending(p) = &mut self.beat {
+            if p.is_probe {
+                if p.race_at.is_none() && self.replacement.is_none() {
+                    p.race_at = Some(now + race_delay);
+                }
+                return Ok(());
             }
-            return Ok(());
-        } else if let Beat::WaitAck {
-            deadline,
-            expected_ts,
-            hb_seq,
-            sent_at,
-            progress_mark,
-            stalled_extended,
-            wired,
-        } = self.beat
-            && io.hb_sent_at(hb_seq).is_none()
-        {
-            self.beat = Beat::Probe {
-                deadline: deadline.min(now + probe_limit),
-                token_ts: expected_ts,
-                hb_seq,
-                sent_at,
-                progress_mark,
-                stalled_extended,
-                wired,
-                race_at: Some(now + race_delay),
-                fresh_after: None,
-            };
-            return Ok(());
+            if io.hb_sent_at(p.hb_seq).is_none() {
+                p.is_probe = true;
+                p.deadline = p.deadline.min(now + probe_limit);
+                p.race_at = Some(now + race_delay);
+                p.fresh_after = None;
+                return Ok(());
+            }
         }
         let (token_ts, hb_seq) = next_hb_token(&mut self.last_hb_ts, &mut self.next_hb_seq);
         send_heartbeat(&io.heartbeat, token_ts, hb_seq)?;
@@ -104,12 +90,12 @@ impl ProbeState {
             sent_at + probe_limit
         } else {
             match self.beat {
-                Beat::WaitAck { deadline, .. } => deadline.min(sent_at + probe_limit),
+                Beat::Pending(p) if !p.is_probe => p.deadline.min(sent_at + probe_limit),
                 _ => sent_at + probe_limit,
             }
         };
         let progress_mark = io.last_write_progress().unwrap_or(sent_at);
-        self.beat = Beat::Probe {
+        self.beat = Beat::Pending(PendingBeat {
             deadline: next_deadline,
             token_ts,
             hb_seq,
@@ -117,9 +103,10 @@ impl ProbeState {
             progress_mark,
             stalled_extended: false,
             wired: false,
+            is_probe: true,
             race_at: Some(sent_at + race_delay),
             fresh_after: force_refresh.then_some(sent_at),
-        };
+        });
         Ok(())
     }
 }
@@ -168,7 +155,7 @@ impl ConnMachine {
                 && has_lan
                 && probe.replacement.is_none()
                 && probe.switchback_task.is_none()
-                && !matches!(probe.beat, Beat::Probe { .. });
+                && !probe.beat.is_probe();
             let switchback_at = can_switchback.then(|| self.switchback.next_due()).flatten();
             let deadline = next_timer_deadline(&probe.beat, inflight_at, switchback_at);
 
@@ -256,9 +243,7 @@ impl ConnMachine {
                     self.apply_swapped_view(&mut view, ready.view, ready.aligned_last_seq);
                     let swapped_at = Instant::now();
                     last_inbound_at = swapped_at;
-                    probe.beat = Beat::Idle {
-                        next: swapped_at + self.args.timing.heartbeat_interval,
-                    };
+                    probe.beat = Beat::Idle(swapped_at + self.args.timing.heartbeat_interval);
                     if view.via == ConnectionVia::Relay {
                         self.switchback
                             .on_entered_relay(swapped_at, &self.args.timing);
@@ -291,9 +276,7 @@ impl ConnMachine {
                     self.apply_swapped_view(&mut view, ready.view, ready.aligned_last_seq);
                     let swapped_at = Instant::now();
                     last_inbound_at = swapped_at;
-                    probe.beat = Beat::Idle {
-                        next: swapped_at + self.args.timing.heartbeat_interval,
-                    };
+                    probe.beat = Beat::Idle(swapped_at + self.args.timing.heartbeat_interval);
                     self.switchback
                         .on_switched_to_lan(swapped_at, &self.args.timing);
                     self.publish_connected(&view);
@@ -323,10 +306,10 @@ impl ConnMachine {
                                 received_at,
                                 allow_disarm,
                             );
-                            if allow_disarm && matches!(probe.beat, Beat::WaitAck { .. }) {
-                                probe.beat = Beat::Idle {
-                                    next: last_inbound_at + self.args.timing.heartbeat_interval,
-                                };
+                            if allow_disarm && probe.beat.is_wait_ack() {
+                                probe.beat = Beat::Idle(
+                                    last_inbound_at + self.args.timing.heartbeat_interval,
+                                );
                             }
                         }
                         Some(Ok(IncomingItem {
@@ -403,11 +386,11 @@ impl ConnMachine {
                     ) {
                         break end;
                     }
-                    match probe.beat {
-                        Beat::Probe {
-                            ref mut race_at, ..
-                        } if race_at.is_some_and(|at| tick >= at) => {
-                            *race_at = None;
+                    match &mut probe.beat {
+                        Beat::Pending(p)
+                            if p.is_probe && p.race_at.is_some_and(|at| tick >= at) =>
+                        {
+                            p.race_at = None;
                             if probe.replacement.is_none() {
                                 probe.replacement = Some(spawn_replacement(ReplacementArgs {
                                     dialer: Arc::clone(&self.args.dialer),
@@ -419,64 +402,52 @@ impl ConnMachine {
                                 }));
                             }
                         }
-                        Beat::Idle { next } if tick >= next => {
-                            let (expected_ts, hb_seq) =
+                        Beat::Idle(next) if tick >= *next => {
+                            let (token_ts, hb_seq) =
                                 next_hb_token(&mut probe.last_hb_ts, &mut probe.next_hb_seq);
-                            if let Err(end) = send_heartbeat(&io.heartbeat, expected_ts, hb_seq) {
+                            if let Err(end) = send_heartbeat(&io.heartbeat, token_ts, hb_seq) {
                                 break end;
                             }
                             sent_hb = true;
                             let progress_mark = io.last_write_progress().unwrap_or(tick);
-                            probe.beat = Beat::WaitAck {
+                            probe.beat = Beat::Pending(PendingBeat {
                                 deadline: tick + self.args.timing.heartbeat_timeout,
-                                expected_ts,
+                                token_ts,
                                 hb_seq,
                                 sent_at: tick,
                                 progress_mark,
                                 stalled_extended: false,
                                 wired: false,
-                            };
+                                is_probe: false,
+                                race_at: None,
+                                fresh_after: None,
+                            });
                         }
                         _ => {}
                     }
-                    // 在途 RPC 静默达到阈值且未被节流时，复用在途 `WaitAck` 或主动发起轻探活，防止死链卡满 30s 请求超时。
+                    // 在途 RPC 静默达到阈值且未被节流时，复用在途常规心跳或主动发起轻探活，防止死链卡满 30s 请求超时。
                     if !sent_hb
                         && inflight_at.is_some_and(|at| tick >= at)
                         && !pending.is_empty()
-                        && !matches!(probe.beat, Beat::Probe { .. })
+                        && !probe.beat.is_probe()
                     {
                         last_inflight_probe_at = Some(tick);
-                        match probe.beat {
-                            Beat::WaitAck {
-                                deadline,
-                                expected_ts,
-                                hb_seq,
-                                sent_at,
-                                progress_mark,
-                                stalled_extended,
-                                wired,
-                            } => {
+                        match &mut probe.beat {
+                            Beat::Pending(p) => {
                                 // 复用既有在途心跳令牌，仅收紧截止窗口而不覆写 `token_ts`/`hb_seq` 丢弃旧回执。
-                                probe.beat = Beat::Probe {
-                                    deadline: deadline.min(tick + probe_limit),
-                                    token_ts: expected_ts,
-                                    hb_seq,
-                                    sent_at,
-                                    progress_mark,
-                                    stalled_extended,
-                                    wired,
-                                    race_at: None,
-                                    fresh_after: None,
-                                };
+                                p.is_probe = true;
+                                p.deadline = p.deadline.min(tick + probe_limit);
+                                p.race_at = None;
+                                p.fresh_after = None;
                             }
-                            Beat::Idle { .. } => {
+                            Beat::Idle(_) => {
                                 let (token_ts, hb_seq) =
                                     next_hb_token(&mut probe.last_hb_ts, &mut probe.next_hb_seq);
                                 if let Err(end) = send_heartbeat(&io.heartbeat, token_ts, hb_seq) {
                                     break end;
                                 }
                                 let progress_mark = io.last_write_progress().unwrap_or(tick);
-                                probe.beat = Beat::Probe {
+                                probe.beat = Beat::Pending(PendingBeat {
                                     deadline: tick + probe_limit,
                                     token_ts,
                                     hb_seq,
@@ -484,11 +455,11 @@ impl ConnMachine {
                                     progress_mark,
                                     stalled_extended: false,
                                     wired: false,
+                                    is_probe: true,
                                     race_at: None,
                                     fresh_after: None,
-                                };
+                                });
                             }
-                            Beat::Probe { .. } => {}
                         }
                     } else if switchback_at.is_some_and(|at| tick >= at)
                         && can_switchback

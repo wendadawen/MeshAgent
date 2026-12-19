@@ -76,22 +76,6 @@ mod tests {
     }
 
     #[test]
-    fn semver_handles_prerelease_and_v_prefix() {
-        assert!(is_newer_version("0.3.14-beta.1", "0.3.14").unwrap());
-        assert!(!is_newer_version("0.3.14", "0.3.14-rc.1").unwrap());
-        assert!(is_newer_version("v0.3.13", "v0.3.14").unwrap());
-        assert!(!is_newer_version("0.3.14", "0.3.14").unwrap());
-    }
-
-    #[test]
-    fn build_metadata_does_not_change_version_precedence() {
-        assert!(!is_newer_version("1.2.3", "1.2.3+build.2").unwrap());
-        assert!(!is_newer_version("1.2.3+build.1", "1.2.3+build.2").unwrap());
-        assert!(!is_newer_version("1.2.3-rc.1+abc", "1.2.3-rc.1+def").unwrap());
-        assert!(is_newer_version("1.2.3-rc.1+build.9", "1.2.3+build.1").unwrap());
-    }
-
-    #[test]
     fn validates_sha256_hex() {
         assert!(is_valid_sha256_hex(&"a".repeat(64)));
         assert!(!is_valid_sha256_hex(&"z".repeat(64)));

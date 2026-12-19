@@ -14,39 +14,40 @@ use super::SessionEnd;
 use super::io::{ConnIo, HeartbeatSlot, OutboundHeartbeat, OutboundRpc, Pending};
 use super::probe::ReplacementTask;
 
+/// 在途心跳与主动探活共用状态：通过 `is_probe` 区分常规心跳（普通业务帧可解除）与严格探活。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PendingBeat {
+    pub(super) deadline: Instant,
+    pub(super) token_ts: i64,
+    pub(super) hb_seq: u64,
+    pub(super) sent_at: Instant,
+    /// 排队或上次顺延时的底层写进展基准；分片持续推进时可顺延，写卡死时按期判死。
+    pub(super) progress_mark: Instant,
+    /// 无分片进展回报时，单次在途写入最多允许顺延一次（并受底层 `WS_WRITE_TIMEOUT` 封顶）。
+    pub(super) stalled_extended: bool,
+    /// 是否已观测到该心跳真正发上底层连接并按上线时刻起算 RTT 窗口。
+    pub(super) wired: bool,
+    /// `true` 表示主动探活（严格匹配单调令牌），`false` 表示常规心跳。
+    pub(super) is_probe: bool,
+    /// 唤醒/休眠恢复后的替代建连竞速触发时刻；在途静默探活或已收到确认新帧时为 `None`。
+    pub(super) race_at: Option<Instant>,
+    /// 休眠唤醒后标记的探活起点：早于或等于该时刻到达的滞留入站帧禁止提前撤防 `race_at`。
+    pub(super) fresh_after: Option<Instant>,
+}
+
 pub(super) enum Beat {
-    Idle {
-        next: Instant,
-    },
-    WaitAck {
-        deadline: Instant,
-        expected_ts: i64,
-        hb_seq: u64,
-        sent_at: Instant,
-        /// 排队或上次顺延时的底层写进展基准；分片持续推进时可顺延，写卡死时按期判死。
-        progress_mark: Instant,
-        /// 无分片进展回报时，单次在途写入最多允许顺延一次（并受底层 `WS_WRITE_TIMEOUT` 封顶）。
-        stalled_extended: bool,
-        /// 是否已观测到该心跳真正发上底层连接并按上线时刻起算 RTT 窗口。
-        wired: bool,
-    },
-    /// 前后台切换、切网、休眠恢复或在途请求静默触发的主动探活：严格匹配单调标识。
-    Probe {
-        deadline: Instant,
-        token_ts: i64,
-        hb_seq: u64,
-        sent_at: Instant,
-        /// 排队或上次顺延时的底层写进展基准；有分片进展时按 `probe_limit` 顺延。
-        progress_mark: Instant,
-        /// 无分片进展回报时，单次在途写入最多按 `probe_limit` 顺延一次（并受 `WS_WRITE_TIMEOUT` 封顶）。
-        stalled_extended: bool,
-        /// 是否已观测到该心跳真正发上底层连接并按上线时刻起算 RTT 窗口。
-        wired: bool,
-        /// 唤醒/休眠恢复后的替代建连竞速触发时刻；在途静默探活或已收到确认新帧时为 `None`。
-        race_at: Option<Instant>,
-        /// 休眠唤醒后标记的探活起点：早于或等于该时刻到达的滞留入站帧禁止提前撤防 `race_at`。
-        fresh_after: Option<Instant>,
-    },
+    Idle(Instant),
+    Pending(PendingBeat),
+}
+
+impl Beat {
+    pub(super) fn is_probe(&self) -> bool {
+        matches!(self, Self::Pending(p) if p.is_probe)
+    }
+
+    pub(super) fn is_wait_ack(&self) -> bool {
+        matches!(self, Self::Pending(p) if !p.is_probe)
+    }
 }
 
 /// 收到确认的新下行帧时取消后台替代建连竞速（休眠唤醒当轮或滞留旧帧禁止撤防）。
@@ -59,17 +60,17 @@ pub(super) fn disarm_probe_race(
     if !allow_disarm {
         return;
     }
-    if let Beat::Probe {
-        fresh_after: Some(guard),
-        ..
-    } = beat
-        && received_at <= *guard
+    if let Beat::Pending(p) = beat
+        && p.is_probe
+        && p.fresh_after.is_some_and(|guard| received_at <= guard)
     {
         return;
     }
     *replacement = None;
-    if let Beat::Probe { race_at, .. } = beat {
-        *race_at = None;
+    if let Beat::Pending(p) = beat
+        && p.is_probe
+    {
+        p.race_at = None;
     }
 }
 
@@ -84,86 +85,55 @@ pub(super) fn advance_beat_on_timeout(
     hb_timeout: Duration,
     probe_limit: Duration,
 ) -> Result<(), SessionEnd> {
-    let (deadline, hb_seq, sent_at, progress_mark, stalled_extended, wired, window) = match beat {
-        Beat::WaitAck {
-            deadline,
-            hb_seq,
-            sent_at,
-            progress_mark,
-            stalled_extended,
-            wired,
-            ..
-        } => (
-            deadline,
-            *hb_seq,
-            sent_at,
-            progress_mark,
-            stalled_extended,
-            wired,
-            hb_timeout,
-        ),
-        Beat::Probe {
-            deadline,
-            hb_seq,
-            sent_at,
-            progress_mark,
-            stalled_extended,
-            wired,
-            ..
-        } => (
-            deadline,
-            *hb_seq,
-            sent_at,
-            progress_mark,
-            stalled_extended,
-            wired,
-            probe_limit,
-        ),
-        Beat::Idle { .. } => return Ok(()),
+    let Beat::Pending(p) = beat else {
+        return Ok(());
     };
-    if tick < *deadline {
+    let window = if p.is_probe { probe_limit } else { hb_timeout };
+    if tick < p.deadline {
         return Ok(());
     }
-    if let Some(actual_sent_at) = io.hb_sent_at(hb_seq) {
+    if let Some(actual_sent_at) = io.hb_sent_at(p.hb_seq) {
         let rtt_deadline = actual_sent_at + window;
-        if !*wired && rtt_deadline > tick {
-            *wired = true;
-            *sent_at = actual_sent_at;
-            *deadline = rtt_deadline;
+        if !p.wired && rtt_deadline > tick {
+            p.wired = true;
+            p.sent_at = actual_sent_at;
+            p.deadline = rtt_deadline;
             return Ok(());
         }
         return Err(SessionEnd::Lost("心跳超时".into()));
     }
     // 心跳本身已出队且正在写底层通道：未被前序大帧阻塞，按 deadline 准时判死避免半开死链超时翻倍。
-    if io.is_writing_hb(hb_seq) {
+    if io.is_writing_hb(p.hb_seq) {
         return Err(SessionEnd::Lost("心跳超时".into()));
     }
     // 心跳尚未发出：只要底层写通道相对上次检查点有真实分片推进即可继续顺延；
     // 若尚未观测到分片推进但确实有单帧在写，则仅允许按 `window` 受限顺延一次且不得超过 `write_started + WS_WRITE_TIMEOUT`。
     let step_limit = window.min(WS_WRITE_TIMEOUT);
     if let Some(progress_at) = io.last_write_progress()
-        && progress_at > *progress_mark
+        && progress_at > p.progress_mark
     {
-        *progress_mark = progress_at;
-        *stalled_extended = false;
+        p.progress_mark = progress_at;
+        p.stalled_extended = false;
         let next_deadline = progress_at + step_limit;
         if next_deadline > tick {
-            *deadline = next_deadline;
+            p.deadline = next_deadline;
             return Ok(());
         }
     }
-    if !*stalled_extended && let Some(started_at) = io.write_started_at() {
+    if !p.stalled_extended
+        && let Some(started_at) = io.write_started_at()
+    {
         let cap = (tick + step_limit).min(started_at + WS_WRITE_TIMEOUT);
         if cap > tick {
-            *stalled_extended = true;
-            *deadline = cap;
+            p.stalled_extended = true;
+            p.deadline = cap;
             return Ok(());
         }
     }
     Err(SessionEnd::Lost("心跳超时".into()))
 }
 
-/// 计算下一次在途请求静默主动探活时刻（无在途请求或已在 `Probe` 时返回 `None`）。
+/// 计算下一次在途请求静默主动探活时刻（无在途请求或已在主动探活时返回 `None`）。
 /// 以 `last_inbound_at.max(inflight_since)` 为起点，避免空闲超过阈值后任意新 RPC 在 0ms 误触发探活。
 pub(super) fn next_inflight_check_at(
     pending: &Pending,
@@ -172,7 +142,7 @@ pub(super) fn next_inflight_check_at(
     last_inflight_probe_at: Option<Instant>,
     timing: &ConnTiming,
 ) -> Option<Instant> {
-    if matches!(beat, Beat::Probe { .. }) {
+    if beat.is_probe() {
         return None;
     }
     let inflight_since = pending.values().map(|w| w.submitted_at).min()?;
@@ -190,13 +160,10 @@ pub(super) fn next_timer_deadline(
     switchback_at: Option<Instant>,
 ) -> Instant {
     let mut due = match beat {
-        Beat::Idle { next } => *next,
-        Beat::WaitAck { deadline, .. } => *deadline,
-        Beat::Probe {
-            deadline, race_at, ..
-        } => match race_at {
-            Some(at) => (*deadline).min(*at),
-            None => *deadline,
+        Beat::Idle(next) => *next,
+        Beat::Pending(p) => match p.race_at {
+            Some(at) if p.is_probe => p.deadline.min(at),
+            _ => p.deadline,
         },
     };
     if let Some(at) = inflight_at {

@@ -19,8 +19,9 @@ RELAY_ADDR=127.0.0.1:39780 RELAY_TOKEN="your-random-token" ./mesh-wss-relay
 
 ## Environment Variables
 
-- `RELAY_ADDR`: listen address (default `0.0.0.0:39780`; use `127.0.0.1:39780` behind a local reverse proxy).
-- `RELAY_TOKEN`: required in production; only Hubs presenting the matching token may register.
+- `RELAY_ADDR`: listen address (default `127.0.0.1:39780`; keep behind a local HTTPS reverse proxy).
+- `RELAY_TOKEN`: required in production (at least 24 bytes of high-entropy random secret); only Hubs presenting the matching token may register.
+- `RELAY_TRUSTED_PROXIES`: optional comma-separated list of trusted reverse-proxy IPs whose `X-Forwarded-For` / `X-Real-IP` headers are honored for rate limiting.
 - `RELAY_ALLOW_ANONYMOUS`: set to `1` for local debugging only; never enable on a public host.
 
 ---
@@ -43,3 +44,10 @@ RELAY_ADDR=127.0.0.1:39780 RELAY_TOKEN="你的随机口令" ./mesh-wss-relay
 
 3. 用 Nginx / Caddy 为域名配置 HTTPS（开启 WebSocket 升级），反代到 `127.0.0.1:39780`。
 4. 将 `wss://你的域名?token=你的随机口令` 填入桌面端「设置 → 网络 → 远程中继地址」保存即可。
+
+## 环境变量
+
+- `RELAY_ADDR`：监听地址，默认 `127.0.0.1:39780`（建议配合本机 HTTPS 反向代理使用）。
+- `RELAY_TOKEN`：生产环境必填，须为至少 24 字节的高熵随机口令；仅携带一致口令的 Hub 可注册。
+- `RELAY_TRUSTED_PROXIES`：可选，逗号分隔的可信反向代理 IP 列表，用于读取 `X-Forwarded-For` / `X-Real-IP` 进行源 IP 限流。
+- `RELAY_ALLOW_ANONYMOUS`：仅本地调试可设为 `1`，切勿在公网开启。

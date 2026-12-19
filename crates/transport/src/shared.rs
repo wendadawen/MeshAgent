@@ -1,12 +1,14 @@
 //! 传输层与 WSS 盲转中继共用的安全原语：读字节限额流、WebSocket 安全配置、RFC 6455 分片发送、IP 归一化与 URL 解码。
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::SinkExt;
 use serde::{Deserialize, Serialize};
@@ -249,18 +251,55 @@ where
     }
 }
 
+/// 将 IPv4-mapped IPv6 地址还原为纯 IPv4，其余地址保持不变。
+pub fn unmap_ipv4(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
 /// 归一化限流 IP 键：IPv4-mapped IPv6 还原为 IPv4，IPv6 按 `/64` 网段聚合以防 `/128` 轮换绕过。
 pub fn normalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(_) => ip,
+    match unmap_ipv4(ip) {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return IpAddr::V4(mapped);
-            }
             let s = v6.segments();
             IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
         }
     }
+}
+
+/// 抖动下限（千分比）：`0.75 * base`。
+const JITTER_MIN_PERMILLE: u64 = 750;
+/// 抖动区间宽度（千分比）：覆盖 `750..=1250`，即 `±25%`。
+const JITTER_SPAN_PERMILLE: u64 = 501;
+/// 递增序号确保同一纳秒内的连续采样依然分散。
+static JITTER_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 对重连基准退避时长施加 `±25%` 随机抖动，结果严格限制在 `[0, max]` 内，防止断网恢复惊群。
+pub fn jitter_backoff(base: Duration, max: Duration) -> Duration {
+    let mut hasher = RandomState::new().build_hasher();
+    let seq = JITTER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    hasher.write_u64(seq);
+    hasher.write_u128(nanos);
+    jitter_backoff_with_sample(base, max, hasher.finish())
+}
+
+fn jitter_backoff_with_sample(base: Duration, max: Duration, sample: u64) -> Duration {
+    if base.is_zero() || max.is_zero() {
+        return Duration::ZERO;
+    }
+    let clamped = base.min(max);
+    let factor = JITTER_MIN_PERMILLE + (sample % JITTER_SPAN_PERMILLE);
+    let jittered_nanos = clamped.as_nanos().saturating_mul(u128::from(factor)) / 1000;
+    let final_nanos = jittered_nanos.min(max.as_nanos());
+    let secs = u64::try_from(final_nanos / 1_000_000_000).unwrap_or(u64::MAX);
+    let subsec = u32::try_from(final_nanos % 1_000_000_000).unwrap_or(0);
+    Duration::new(secs, subsec)
 }
 
 /// 百分比解码查询参数片段（兼容 `%XX` 十六进制字节）。
@@ -355,5 +394,40 @@ mod tests {
         .expect_err("卡死的空消息也必须超时");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(err.to_string().contains("单帧"));
+    }
+
+    #[test]
+    fn jitter_backoff_stays_within_bounds_and_varies() {
+        let max = Duration::from_secs(30);
+        let base = Duration::from_secs(4);
+        assert_eq!(
+            jitter_backoff_with_sample(base, max, 0),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            jitter_backoff_with_sample(base, max, 250),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            jitter_backoff_with_sample(base, max, 500),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            jitter_backoff_with_sample(max, max, 0),
+            Duration::from_millis(22_500)
+        );
+        assert_eq!(jitter_backoff_with_sample(max, max, 500), max);
+        assert_eq!(jitter_backoff(Duration::ZERO, max), Duration::ZERO);
+        assert_eq!(jitter_backoff(base, Duration::ZERO), Duration::ZERO);
+
+        let mut min_d = Duration::MAX;
+        let mut max_d = Duration::ZERO;
+        for _ in 0..64 {
+            let d = jitter_backoff(Duration::from_secs(10), max);
+            assert!(d >= Duration::from_millis(7_500) && d <= Duration::from_millis(12_500));
+            min_d = min_d.min(d);
+            max_d = max_d.max(d);
+        }
+        assert!(max_d > min_d, "连续采样应产生分散抖动区间");
     }
 }

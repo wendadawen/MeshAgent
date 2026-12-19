@@ -72,46 +72,15 @@ pub(super) async fn dial_lan_candidates(
     if config.network_mode != NetworkMode::Auto {
         return Err(DialError::NoEndpoints);
     }
-    let endpoints = build_lan_endpoints(config);
-    if endpoints.is_empty() {
-        return Err(DialError::NoEndpoints);
-    }
-    let mut tasks = tokio::task::JoinSet::new();
-    for endpoint in endpoints {
-        let dialer = Arc::clone(dialer);
-        tasks.spawn(async move { dialer.connect(&endpoint).await });
-    }
-    let deadline = Instant::now() + timeout;
-    let mut cancel_owned = cancel_rx.cloned();
-    let mut last_error = String::from("局域网探优超时");
-    while !tasks.is_empty() {
-        let wait_cancel = async {
-            match cancel_owned.as_mut() {
-                Some(rx) => until_cancelled(rx).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::select! {
-            biased;
-            _ = wait_cancel => {
-                tasks.abort_all();
-                return Err(DialError::Cancelled);
-            }
-            _ = sleep_until(deadline) => {
-                tasks.abort_all();
-                break;
-            }
-            Some(joined) = tasks.join_next() => match joined {
-                Ok(Ok(channel)) => {
-                    tasks.abort_all();
-                    return Ok((channel, ConnectionVia::Lan));
-                }
-                Ok(Err(err)) => last_error = err.to_string(),
-                Err(_) => {}
-            },
-        }
-    }
-    Err(DialError::Transient(last_error))
+    dial_groups(
+        dialer,
+        build_lan_endpoints(config),
+        Vec::new(),
+        timeout,
+        timeout,
+        cancel_rx,
+    )
+    .await
 }
 
 /// 按链路类型错峰并发竞速拨号（配对兑换与常驻连接共用），区分中继/局域网公钥失配与瞬态断网。
@@ -132,18 +101,35 @@ async fn dial_candidates_with_head_start(
     head_start: Duration,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<(Box<dyn Channel>, ConnectionVia), DialError> {
-    let groups = build_endpoints(config);
-    if groups.is_empty() {
-        return Err(DialError::NoEndpoints);
-    }
-
     let mut lan_endpoints = Vec::new();
     let mut relay_endpoints = Vec::new();
-    for (via, endpoints) in groups {
+    for (via, endpoints) in build_endpoints(config) {
         match via {
             ConnectionVia::Lan => lan_endpoints = endpoints,
             ConnectionVia::Relay => relay_endpoints = endpoints,
         }
+    }
+    dial_groups(
+        dialer,
+        lan_endpoints,
+        relay_endpoints,
+        handshake_timeout,
+        head_start,
+        cancel_rx,
+    )
+    .await
+}
+
+async fn dial_groups(
+    dialer: &Arc<dyn Dialer>,
+    lan_endpoints: Vec<Endpoint>,
+    mut relay_endpoints: Vec<Endpoint>,
+    handshake_timeout: Duration,
+    head_start: Duration,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> Result<(Box<dyn Channel>, ConnectionVia), DialError> {
+    if lan_endpoints.is_empty() && relay_endpoints.is_empty() {
+        return Err(DialError::NoEndpoints);
     }
     let has_relay = !relay_endpoints.is_empty();
     let overall_deadline = Instant::now() + handshake_timeout;

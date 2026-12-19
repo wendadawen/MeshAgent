@@ -78,6 +78,22 @@ pub(crate) async fn cleanup_stale_tmps(path: &Path) {
     }
 }
 
+/// 在 Unix 上将目标文件所在父目录刷盘，确保原子重命名后的目录项持久落盘。
+pub(crate) async fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir = parent.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        })
+        .await;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 /// 原子写盘 JSON 文件（`create_new` + `sync_all` + `rename` + 父目录 `sync_all` + 清理陈旧 `.tmp`）。
 pub(crate) async fn save_json_atomic<T: Serialize>(
     path: &Path,
@@ -117,16 +133,7 @@ pub(crate) async fn save_json_atomic<T: Serialize>(
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(format!("保存{label}失败: {err}"));
     }
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        let dir = parent.to_path_buf();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(d) = std::fs::File::open(dir) {
-                let _ = d.sync_all();
-            }
-        })
-        .await;
-    }
+    sync_parent_dir(path).await;
     Ok(())
 }
 
@@ -176,7 +183,12 @@ mod tests {
         assert!(is_same_version("v1.0.0+1", "1.0.0+2"));
         assert!(!is_same_version("1.0.0", "1.0.1"));
         assert!(is_newer_version("0.3.14-beta.1", "0.3.14").unwrap());
+        assert!(!is_newer_version("0.3.14", "0.3.14-rc.1").unwrap());
+        assert!(is_newer_version("v0.3.13", "v0.3.14").unwrap());
+        assert!(!is_newer_version("0.3.14", "0.3.14").unwrap());
         assert!(!is_newer_version("1.2.3+build.1", "1.2.3+build.2").unwrap());
+        assert!(!is_newer_version("1.2.3-rc.1+abc", "1.2.3-rc.1+def").unwrap());
+        assert!(is_newer_version("1.2.3-rc.1+build.9", "1.2.3+build.1").unwrap());
         assert_eq!(download_progress_pct(50, 0), None);
         assert_eq!(download_progress_pct(50, 200), Some(25));
         assert_eq!(download_progress_pct(300, 200), Some(100));

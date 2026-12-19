@@ -119,25 +119,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: 还原源码 Git 提交时间戳以命中工作区增量缓存
-        run: python3 .github/workflows/scripts/restore-mtime.py
       - run: rustup show active-toolchain
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-reg-mac-v2-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-reg-mac-v2-
-      - uses: actions/cache@v4
-        with:
-          path: target/release
-          key: target-mac-v5-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'crates/**/src/**', 'clients/desktop/src-tauri/src/**', 'clients/desktop/src-tauri/build.rs', 'clients/desktop/src-tauri/tauri.conf.json', 'clients/desktop/src-tauri/icons/**', 'clients/desktop/src-tauri/capabilities/**', 'crates/*/Cargo.toml', 'clients/desktop/src-tauri/Cargo.toml') }}
-          restore-keys: |
-            target-mac-v5-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+      - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
           node-version-file: clients/package.json
@@ -193,27 +176,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: 还原源码 Git 提交时间戳以命中工作区增量缓存
-        run: python3 .github/workflows/scripts/restore-mtime.py
       - run: rustup target add x86_64-unknown-linux-musl
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-reg-relay-v2-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-reg-relay-v2-
-      - uses: actions/cache@v4
-        with:
-          path: |
-            target/x86_64-unknown-linux-musl/release
-            target/release
-          key: target-relay-v3-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'crates/transport/**/src/**', 'crates/transport/Cargo.toml', 'crates/transport/wss-relay/Cargo.toml') }}
-          restore-keys: |
-            target-relay-v3-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+      - uses: Swatinem/rust-cache@v2
       - name: 编译静态二进制并上传
         env:
           GH_TOKEN: ${{ github.token }}
@@ -242,10 +206,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: 还原源码 Git 提交时间戳以命中工作区增量缓存
-        run: python3 .github/workflows/scripts/restore-mtime.py
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -277,23 +237,7 @@ jobs:
             echo "NDK_HOME=$NDK_DIR"
           } >> "$GITHUB_ENV"
       - run: rustup target add aarch64-linux-android
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-reg-android-v2-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-reg-android-v2-
-      - uses: actions/cache@v4
-        with:
-          path: |
-            target/aarch64-linux-android/release
-            target/release
-            clients/mobile/src-tauri/gen/android
-          key: target-android-v7-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'crates/protocol/src/**', 'crates/transport/src/**', 'crates/connector/src/**', 'crates/updater/src/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/icons/**', 'clients/mobile/src-tauri/capabilities/**', 'clients/mobile/android-src/**', 'clients/mobile/scripts/patch-android-manifest.mjs', 'crates/protocol/Cargo.toml', 'crates/transport/Cargo.toml', 'crates/connector/Cargo.toml', 'crates/updater/Cargo.toml', 'clients/mobile/src-tauri/Cargo.toml', 'clients/package-lock.json') }}
-          restore-keys: |
-            target-android-v7-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+      - uses: Swatinem/rust-cache@v2
       - uses: actions/cache@v4
         with:
           path: |
@@ -325,8 +269,7 @@ jobs:
             exit 1
           }
           npm --prefix clients ci
-          mkdir -p "$HOME/.gradle/init.d"
-          cp clients/mobile/scripts/maven-mirrors.gradle "$HOME/.gradle/init.d/maven-mirrors.gradle"
+          mkdir -p "$HOME/.gradle"
           cat <<'EOF' > "$HOME/.gradle/gradle.properties"
           org.gradle.caching=true
           org.gradle.parallel=true

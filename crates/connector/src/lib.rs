@@ -11,9 +11,7 @@ pub mod pool;
 pub mod store;
 pub mod traits;
 
-pub use bridge::{
-    BRIDGE_EVENT_NAME, BridgeEventDto, HubClient, HubConnectionStateDto, run_event_forwarder,
-};
+pub use bridge::{BRIDGE_EVENT_NAME, BridgeEventDto, HubClient, run_event_forwarder};
 pub use conn::ConnectionProfile;
 pub use html_preview::{
     HTML_PREVIEW_SCHEME, HtmlPreviewHandle, HtmlPreviewResponse, HtmlPreviewStore,

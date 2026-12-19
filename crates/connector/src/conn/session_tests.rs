@@ -260,9 +260,7 @@ fn inflight_silent_check_waits_after_rpc_submission_not_zero_ms() {
             },
         ),
     ]);
-    let beat = Beat::Idle {
-        next: submitted + timing.heartbeat_interval,
-    };
+    let beat = Beat::Idle(submitted + timing.heartbeat_interval);
 
     // 空闲 10s 后新发 RPC：静默检查必须从提交时刻起算，绝不能按 t0 + 2s 在 0ms 误触发。
     assert_eq!(

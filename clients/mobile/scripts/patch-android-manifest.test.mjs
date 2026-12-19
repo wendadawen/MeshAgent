@@ -6,7 +6,6 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   patchBuildGradleKts,
-  patchMainActivityKt,
   patchManifestXml,
 } from "./patch-android-manifest.mjs";
 
@@ -47,131 +46,58 @@ test("patchManifestXml 注入权限、adjustResize、singleTop 与 FileProvider 
   assert.equal(patchManifestXml(replaced), replaced);
 });
 
-test("patchMainActivityKt 注入安全区、返回键、通知 Intent 缓冲与权限桥接且幂等", () => {
-  const raw =
-    "package dev.meshagent.mobile\n\nclass MainActivity : TauriActivity()\n";
-  const once = patchMainActivityKt(raw);
-  assert.match(once, /import android\.content\.Intent/);
-  assert.match(once, /import androidx\.lifecycle\.Lifecycle/);
-  assert.match(once, /import androidx\.webkit\.WebViewCompat/);
-  assert.match(once, /import androidx\.webkit\.WebViewFeature/);
-  assert.match(
-    once,
-    /meshUpdater = updater[\s\S]+if \(lifecycle\.currentState\.isAtLeast\(Lifecycle\.State\.RESUMED\)\) \{\s*updater\.onHostResume\(\)\s*\}/,
-  );
-  assert.doesNotMatch(once, /override fun onCreate/);
-  assert.doesNotMatch(once, /addJavascriptInterface/);
-  assert.match(
-    once,
-    /WebViewFeature\.isFeatureSupported\(WebViewFeature\.WEB_MESSAGE_LISTENER\)/,
-  );
-  assert.match(once, /WebViewCompat\.addWebMessageListener/);
-  assert.match(once, /"MeshAndroidBridge"/);
-  assert.match(
-    once,
-    /"http:\/\/tauri\.localhost", "https:\/\/tauri\.localhost"/,
-  );
-  assert.match(once, /if \(BuildConfig\.DEBUG\)/);
-  assert.match(once, /if \(!isMainFrame\) return@addWebMessageListener/);
-  assert.match(once, /AndroidBridgeDispatcher\(webView, host, updater\)/);
-  assert.match(once, /fitPageToVisibleArea/);
-  assert.match(once, /__meshHandleBack/);
-  assert.match(
-    once,
-    /if \(isFinishing \|\| isDestroyed \|\| meshWebView !== webView\) return@evaluateJavascript/,
-  );
-  assert.match(once, /ApkUpdater\(this, webView\)/);
-  assert.match(once, /AndroidHostBridge\(this, webView\)/);
-  assert.match(once, /host\.startNetworkMonitor\(\)/);
-  assert.doesNotMatch(once, /meshHost\?\.abortAllSaveFiles\(\)/);
-  assert.equal(once.match(/meshBridgeDispatcher\?\.destroy\(\)/g)?.length, 2);
-  assert.equal(once.match(/meshHost\?\.destroy\(\)/g)?.length, 2);
-  assert.match(once, /meshHost\?\.destroy\(\)/);
-  assert.match(once, /KeepAliveService\.refreshNotification/);
-  assert.match(once, /mesh-host-resume/);
-  assert.match(once, /override fun onNewIntent\(intent: Intent\)/);
-  assert.match(once, /@Volatile private var meshPluginLoadedOnce = false/);
-  assert.match(once, /val wasPluginLoaded = meshPluginLoadedOnce/);
-  assert.match(once, /meshPluginLoadedOnce = true/);
-  assert.match(once, /if \(wasPluginLoaded && launchIntent != null\)/);
-  assert.match(
-    once,
-    /setIntent\(launchIntent\)\s+super\.onNewIntent\(launchIntent\)/,
-  );
-  assert.match(once, /meshWebViewCreated/);
-  assert.match(once, /meshPendingNotifyIntent/);
-  assert.match(once, /launchIntent !== deferred/);
-  assert.match(once, /captureNotificationIntent/);
-  assert.match(once, /clearNotificationExtras/);
-  assert.match(once, /candidate\.putExtra\(NOTIF_OBJ_EXTRA,/);
-  assert.doesNotMatch(once, /getStringExtra\(NOTIF_OBJ_EXTRA\)\.isNullOrBlank/);
-  assert.match(once, /action != "tap"/);
-  assert.equal(patchMainActivityKt(once), once);
-});
-
-test("patchMainActivityKt 兼容 Tauri CLI 2.13.0 真实模板：保留 enableEdgeToEdge、不重复 onCreate 且幂等", () => {
-  const tauri213Template = `package dev.meshagent.mobile
-
-import android.os.Bundle
-import androidx.activity.enableEdgeToEdge
-
-class MainActivity : TauriActivity() {
-  override fun onCreate(savedInstanceState: Bundle?) {
-    enableEdgeToEdge()
-    super.onCreate(savedInstanceState)
-  }
-}
-`;
-  const once = patchMainActivityKt(tauri213Template);
-  assert.match(once, /enableEdgeToEdge\(\)/);
-  assert.equal((once.match(/override fun onCreate\b/g) ?? []).length, 1);
-  assert.equal((once.match(/override fun onNewIntent\b/g) ?? []).length, 1);
-  assert.equal((once.match(/override fun onWebViewCreate\b/g) ?? []).length, 1);
-  assert.equal(patchMainActivityKt(once), once);
-});
-
-test("patchMainActivityKt 就地升级旧版桥接块时保留唯一补丁并幂等", () => {
-  const legacyPatched = `package dev.meshagent.mobile
-
-import android.content.Intent
-import android.view.ViewGroup
-import android.webkit.WebView
-import androidx.activity.OnBackPressedCallback
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
-
-class MainActivity : TauriActivity() {
-    // MESHAGENT_ANDROID_BRIDGES
-    private var legacy = true
-    // MESHAGENT_ANDROID_BRIDGES_END
-}
-`;
-  const upgraded = patchMainActivityKt(legacyPatched);
-  assert.doesNotMatch(upgraded, /private var legacy = true/);
-  assert.match(upgraded, /@Volatile private var meshPluginLoadedOnce = false/);
-  assert.match(upgraded, /ApkUpdater\(this, webView\)/);
-  assert.match(upgraded, /private fun removeBridgeListener\(target: WebView\?\)/);
-  assert.match(
-    upgraded,
-    /WebViewCompat\.removeWebMessageListener\(target, "MeshAndroidBridge"\)/,
-  );
-  assert.match(
-    upgraded,
-    /override fun onWebViewCreate\(webView: WebView\)[\s\S]+removeBridgeListener\(meshWebView\)[\s\S]+meshBackCallback\?\.remove\(\)/,
-  );
-  assert.match(
-    upgraded,
-    /override fun onDestroy\(\)[\s\S]+removeBridgeListener\(meshWebView\)[\s\S]+meshBackCallback\?\.remove\(\)/,
-  );
-  assert.equal(patchMainActivityKt(upgraded), upgraded);
-});
-
-test("Android 原生保活、剪贴板与恢复安装源码满足关键不变量", () => {
+test("Android 原生入口、保活、剪贴板与恢复安装源码满足关键不变量", () => {
   const readAndroidSrc = (name) =>
     readFileSync(
       fileURLToPath(new URL(`../android-src/${name}`, import.meta.url)),
       "utf8",
     );
+
+  const mainActivity = readAndroidSrc("MainActivity.kt");
+  assert.match(mainActivity, /enableEdgeToEdge\(\)/);
+  assert.match(
+    mainActivity,
+    /meshUpdater = updater[\s\S]+if \(lifecycle\.currentState\.isAtLeast\(Lifecycle\.State\.RESUMED\)\) \{\s*updater\.onHostResume\(\)\s*\}/,
+  );
+  assert.doesNotMatch(mainActivity, /addJavascriptInterface/);
+  assert.match(
+    mainActivity,
+    /WebViewFeature\.isFeatureSupported\(WebViewFeature\.WEB_MESSAGE_LISTENER\)/,
+  );
+  assert.match(mainActivity, /WebViewCompat\.addWebMessageListener/);
+  assert.match(mainActivity, /WebViewCompat\.removeWebMessageListener/);
+  assert.match(mainActivity, /"MeshAndroidBridge"/);
+  assert.match(
+    mainActivity,
+    /"http:\/\/tauri\.localhost", "https:\/\/tauri\.localhost"/,
+  );
+  assert.match(mainActivity, /if \(BuildConfig\.DEBUG\)/);
+  assert.match(mainActivity, /if \(!isMainFrame\) return@addWebMessageListener/);
+  assert.match(
+    mainActivity,
+    /AndroidBridgeDispatcher\(webView, host, updater\)/,
+  );
+  assert.match(mainActivity, /fitPageToVisibleArea/);
+  assert.match(mainActivity, /__meshHandleBack/);
+  assert.match(
+    mainActivity,
+    /if \(isFinishing \|\| isDestroyed \|\| meshWebView !== webView\) return@evaluateJavascript/,
+  );
+  assert.match(mainActivity, /ApkUpdater\(this, webView\)/);
+  assert.match(mainActivity, /AndroidHostBridge\(this, webView\)/);
+  assert.match(mainActivity, /host\.startNetworkMonitor\(\)/);
+  assert.equal(
+    mainActivity.match(/meshBridgeDispatcher\?\.destroy\(\)/g)?.length,
+    2,
+  );
+  assert.equal(mainActivity.match(/meshHost\?\.destroy\(\)/g)?.length, 2);
+  assert.match(mainActivity, /KeepAliveService\.refreshNotification/);
+  assert.match(mainActivity, /mesh-host-resume/);
+  assert.match(mainActivity, /@Volatile private var meshPluginLoadedOnce = false/);
+  assert.match(mainActivity, /captureNotificationIntent/);
+  assert.match(mainActivity, /clearNotificationExtras/);
+  assert.match(mainActivity, /candidate\.putExtra\(NOTIF_OBJ_EXTRA,/);
+  assert.match(mainActivity, /action != "tap"/);
 
   const keepAlive = readAndroidSrc("KeepAliveService.kt");
   assert.doesNotMatch(keepAlive, /ACTION_STOP/);
@@ -339,12 +265,4 @@ android {
   assert.match(once, /enabled = false/);
   assert.doesNotMatch(once, /onlyIf/);
   assert.equal(patchBuildGradleKts(once), once);
-
-  assert.throws(
-    () =>
-      patchMainActivityKt(
-        "package dev.meshagent.mobile\nclass MainActivity : TauriActivity() {\n  // MESHAGENT_ANDROID_BRIDGES\n}\n",
-      ),
-    /桥接块标记不完整/,
-  );
 });
