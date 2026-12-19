@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { isComposing } from "../../components/keys";
 import { reportError } from "../../state/errors";
 import { copyAsyncText } from "../../state/ui";
@@ -529,20 +530,23 @@ export function WebStage(props: WebStageProps) {
   return (
     <div className={styles.stageBox}>
       <div className={styles.stageWrap} ref={stageRef}>
-        <input
-          ref={imeInputRef}
-          type="text"
-          aria-hidden="true"
-          tabIndex={-1}
-          className={styles.imeProxy}
-          onKeyDown={handleImeKeyDown}
-          onChange={handleImeChange}
-          onCompositionStart={() => {
-            imeComposingRef.current = true;
-          }}
-          onCompositionEnd={handleImeCompositionEnd}
-          onPaste={handleImePaste}
-        />
+        {createPortal(
+          <input
+            ref={imeInputRef}
+            type="text"
+            aria-hidden="true"
+            tabIndex={-1}
+            className={styles.imeProxy}
+            onKeyDown={handleImeKeyDown}
+            onChange={handleImeChange}
+            onCompositionStart={() => {
+              imeComposingRef.current = true;
+            }}
+            onCompositionEnd={handleImeCompositionEnd}
+            onPaste={handleImePaste}
+          />,
+          document.body,
+        )}
         {hasImage ? (
           <canvas
             ref={canvasRef}

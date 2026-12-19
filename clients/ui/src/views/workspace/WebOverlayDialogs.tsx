@@ -1,7 +1,8 @@
-// 无头 Chrome 交互盲区代理浮层：JS 弹窗（alert/confirm/prompt）、<select> 下拉菜单与文件选择器。
+// 无头 Chrome 交互盲区代理浮层：单浮层队列依次呈现 JS 弹窗（alert/confirm/prompt）、文件选择器与 <select> 下拉菜单。
 
 import { useEffect, useState } from "react";
 import { Button } from "../../components/controls";
+import { useCompositionGuard } from "../../components/keys";
 import type { WebControlHolder } from "../../protocol/generated/WebControlHolder";
 import type { WebDialogKind } from "../../protocol/generated/WebDialogKind";
 import type { WebFileChooserMode } from "../../protocol/generated/WebFileChooserMode";
@@ -76,6 +77,7 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
     onCancelFiles,
   } = props;
 
+  const ime = useCompositionGuard();
   const [promptValue, setPromptValue] = useState("");
   const [selectedSet, setSelectedSet] = useState<number[]>([]);
   const [filePathInput, setFilePathInput] = useState("");
@@ -94,149 +96,158 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
     setFilePathInput("");
   }, [fileChooser]);
 
-  if (!dialog && !selectMenu && !fileChooser) return null;
-
-  return (
-    <>
-      {dialog ? (
-        <div
-          className={styles.overlayBar}
-          role="dialog"
-          aria-label={DIALOG_LABELS[dialog.dialogType]}
-        >
-          <div className={styles.headerRow}>
-            <span className={styles.badge}>{DIALOG_LABELS[dialog.dialogType]}</span>
-          </div>
-          <div className={styles.message}>{dialog.message || "网页发起了交互确认"}</div>
-          {dialog.dialogType === "prompt" ? (
-            <input
-              type="text"
-              className={styles.textField}
-              aria-label="弹窗输入内容"
-              value={promptValue}
-              onChange={(e) => setPromptValue(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") onRespondDialog(true, promptValue);
-                if (e.key === "Escape") onRespondDialog(false);
-              }}
-            />
-          ) : null}
-          <div className={styles.actions}>
-            {dialog.dialogType !== "alert" ? (
-              <Button size="sm" variant="ghost" onClick={() => onRespondDialog(false)}>
-                取消
-              </Button>
-            ) : null}
-            <Button
-              size="sm"
-              variant="primary"
-              onClick={() =>
-                onRespondDialog(true, dialog.dialogType === "prompt" ? promptValue : undefined)
-              }
-            >
-              确定
-            </Button>
-          </div>
+  // 单浮层队列（优先级：JS 弹窗 > 文件选择 > 下拉菜单），避免三者同时叠于顶部造成视觉遮挡。
+  if (dialog) {
+    return (
+      <div
+        className={styles.overlayBar}
+        role="region"
+        aria-label={DIALOG_LABELS[dialog.dialogType]}
+      >
+        <div className={styles.headerRow}>
+          <span className={styles.badge}>{DIALOG_LABELS[dialog.dialogType]}</span>
         </div>
-      ) : null}
-
-      {selectMenu ? (
-        <div className={styles.overlayBar} role="listbox" aria-label="下拉选项">
-          <div className={styles.headerRow}>
-            <span className={styles.badge}>{selectMenu.multiple ? "多选列表" : "下拉菜单"}</span>
-            <Button size="sm" variant="ghost" onClick={onCloseSelect}>
-              关闭
-            </Button>
-          </div>
-          <div className={styles.optionList}>
-            {selectMenu.options.map((opt) => {
-              const checked = selectedSet.includes(opt.index);
-              return (
-                <button
-                  key={opt.index}
-                  type="button"
-                  role="option"
-                  aria-selected={checked}
-                  disabled={opt.disabled}
-                  className={`${styles.optionBtn} ${checked ? styles.optionBtnSelected : ""}`}
-                  onClick={() => {
-                    if (!selectMenu.multiple) {
-                      onSubmitSelect([opt.index]);
-                      return;
-                    }
-                    setSelectedSet((prev) =>
-                      prev.includes(opt.index)
-                        ? prev.filter((i) => i !== opt.index)
-                        : [...prev, opt.index],
-                    );
-                  }}
-                >
-                  <span>{opt.label}</span>
-                  {checked ? <span>✓</span> : null}
-                </button>
-              );
-            })}
-          </div>
-          {selectMenu.multiple ? (
-            <div className={styles.actions}>
-              <Button size="sm" variant="primary" onClick={() => onSubmitSelect(selectedSet)}>
-                应用选择
-              </Button>
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-
-      {fileChooser ? (
-        <div className={styles.overlayBar} role="dialog" aria-label="文件选择">
-          <div className={styles.headerRow}>
-            <span className={styles.badge}>
-              {fileChooser.mode === "multiple" ? "多文件上传" : "文件上传"}
-            </span>
-          </div>
-          <div className={styles.hint}>
-            请输入工作区内的相对路径
-            {fileChooser.mode === "multiple" ? "（多个路径用逗号分隔）" : ""}
-            {fileChooser.accept.length > 0 ? ` · 类型：${fileChooser.accept.join(", ")}` : ""}
-          </div>
+        <div className={styles.message}>{dialog.message || "网页发起了交互确认"}</div>
+        {dialog.dialogType === "prompt" ? (
           <input
             type="text"
             className={styles.textField}
-            aria-label="上传文件路径"
-            placeholder="例如 docs/report.pdf"
-            value={filePathInput}
-            onChange={(e) => setFilePathInput(e.target.value)}
+            aria-label="弹窗输入内容"
+            value={promptValue}
+            onChange={(e) => setPromptValue(e.target.value)}
+            onCompositionStart={ime.onCompositionStart}
+            onCompositionEnd={ime.onCompositionEnd}
             onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                const paths = filePathInput
-                  .split(",")
-                  .map((p) => p.trim())
-                  .filter(Boolean);
-                if (paths.length > 0) onSubmitFiles(paths);
-              }
+              if (ime.shouldIgnoreKeyDown(e)) return;
+              if (e.key === "Enter") onRespondDialog(true, promptValue);
+              if (e.key === "Escape") onRespondDialog(false);
             }}
           />
-          <div className={styles.actions}>
-            <Button size="sm" variant="ghost" onClick={onCancelFiles}>
+        ) : null}
+        <div className={styles.actions}>
+          {dialog.dialogType !== "alert" ? (
+            <Button size="sm" variant="ghost" onClick={() => onRespondDialog(false)}>
               取消
             </Button>
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={!filePathInput.trim()}
-              onClick={() => {
-                const paths = filePathInput
-                  .split(",")
-                  .map((p) => p.trim())
-                  .filter(Boolean);
-                if (paths.length > 0) onSubmitFiles(paths);
-              }}
-            >
-              提交文件
+          ) : null}
+          <Button
+            size="sm"
+            variant="primary"
+            onClick={() =>
+              onRespondDialog(true, dialog.dialogType === "prompt" ? promptValue : undefined)
+            }
+          >
+            确定
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  if (fileChooser) {
+    return (
+      <div className={styles.overlayBar} role="region" aria-label="文件选择">
+        <div className={styles.headerRow}>
+          <span className={styles.badge}>
+            {fileChooser.mode === "multiple" ? "多文件上传" : "文件上传"}
+          </span>
+        </div>
+        <div className={styles.hint}>
+          请输入工作区内的相对路径
+          {fileChooser.mode === "multiple" ? "（多个路径用逗号分隔）" : ""}
+          {fileChooser.accept.length > 0 ? ` · 类型：${fileChooser.accept.join(", ")}` : ""}
+        </div>
+        <input
+          type="text"
+          className={styles.textField}
+          aria-label="上传文件路径"
+          placeholder="例如 docs/report.pdf"
+          value={filePathInput}
+          onChange={(e) => setFilePathInput(e.target.value)}
+          onCompositionStart={ime.onCompositionStart}
+          onCompositionEnd={ime.onCompositionEnd}
+          onKeyDown={(e) => {
+            if (ime.shouldIgnoreKeyDown(e)) return;
+            if (e.key === "Enter") {
+              const paths = filePathInput
+                .split(",")
+                .map((p) => p.trim())
+                .filter(Boolean);
+              if (paths.length > 0) onSubmitFiles(paths);
+            }
+          }}
+        />
+        <div className={styles.actions}>
+          <Button size="sm" variant="ghost" onClick={onCancelFiles}>
+            取消
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={!filePathInput.trim()}
+            onClick={() => {
+              const paths = filePathInput
+                .split(",")
+                .map((p) => p.trim())
+                .filter(Boolean);
+              if (paths.length > 0) onSubmitFiles(paths);
+            }}
+          >
+            提交文件
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  if (selectMenu) {
+    return (
+      <div className={styles.overlayBar} role="listbox" aria-label="下拉选项">
+        <div className={styles.headerRow}>
+          <span className={styles.badge}>{selectMenu.multiple ? "多选列表" : "下拉菜单"}</span>
+          <Button size="sm" variant="ghost" onClick={onCloseSelect}>
+            关闭
+          </Button>
+        </div>
+        <div className={styles.optionList}>
+          {selectMenu.options.map((opt) => {
+            const checked = selectedSet.includes(opt.index);
+            return (
+              <button
+                key={opt.index}
+                type="button"
+                role="option"
+                aria-selected={checked}
+                disabled={opt.disabled}
+                className={`${styles.optionBtn} ${checked ? styles.optionBtnSelected : ""}`}
+                onClick={() => {
+                  if (!selectMenu.multiple) {
+                    onSubmitSelect([opt.index]);
+                    return;
+                  }
+                  setSelectedSet((prev) =>
+                    prev.includes(opt.index)
+                      ? prev.filter((i) => i !== opt.index)
+                      : [...prev, opt.index],
+                  );
+                }}
+              >
+                <span>{opt.label}</span>
+                {checked ? <span>✓</span> : null}
+              </button>
+            );
+          })}
+        </div>
+        {selectMenu.multiple ? (
+          <div className={styles.actions}>
+            <Button size="sm" variant="primary" onClick={() => onSubmitSelect(selectedSet)}>
+              应用选择
             </Button>
           </div>
-        </div>
-      ) : null}
-    </>
-  );
+        ) : null}
+      </div>
+    );
+  }
+
+  return null;
 }

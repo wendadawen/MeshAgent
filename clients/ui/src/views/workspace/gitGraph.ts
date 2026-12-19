@@ -1,5 +1,5 @@
 // 提交已按拓扑排序。每条轨道记住要连到哪个父提交，颜色随分支走，而不是随行号走。
-import type { GitCommitInfo } from "../../state/types";
+import type { GitBranchInfo, GitCommitInfo, Session } from "../../state/types";
 
 type Track = { target: string; color: number };
 type Edge = { from: number; to: number; color: number; part: "in" | "out" | "through" };
@@ -153,4 +153,60 @@ export function filterDiffByFile(diff: string, filePath: string | null): string 
   const sections = diff.split(/(?=^diff --(?:git|cc|combined) )/m);
   const matched = sections.filter((sec) => sectionMatchesCandidates(sec, candidates));
   return matched.length > 0 ? matched.join("") : null;
+}
+
+function branchTrackMeta(b: { ahead: number; behind: number }): string | undefined {
+  const track = [b.ahead > 0 ? `↑${b.ahead}` : "", b.behind > 0 ? `↓${b.behind}` : ""]
+    .filter(Boolean)
+    .join(" ");
+  return track || undefined;
+}
+
+/** 构造 Git 分支下拉分组（全部分支 / 本地分支 / 远程分支）。 */
+export function buildBranchGroups(branches: readonly GitBranchInfo[]) {
+  const local = [...branches.filter((b) => !b.remote)].sort((a, b) =>
+    a.current === b.current ? 0 : a.current ? -1 : 1,
+  );
+  const remote = branches.filter((b) => b.remote);
+  const groups: {
+    label: string;
+    options: { value: string; label: string; meta?: string }[];
+  }[] = [{ label: "范围", options: [{ value: "", label: "全部分支" }] }];
+  if (local.length > 0) {
+    groups.push({
+      label: `本地分支 (${local.length})`,
+      options: local.map((b) => ({
+        value: b.name,
+        label: b.current ? `* ${b.name}` : b.name,
+        meta: branchTrackMeta(b),
+      })),
+    });
+  }
+  if (remote.length > 0) {
+    groups.push({
+      label: `远程分支 (${remote.length})`,
+      options: remote.map((b) => ({ value: b.name, label: b.name })),
+    });
+  }
+  return groups;
+}
+
+/** 统计除当前会话外正在同一仓库工作的未归档会话数。 */
+export function countConcurrentRepoSessions(
+  allSessions: readonly Session[],
+  sessionId: string,
+  cwd: string | null | undefined,
+  repoRoot: string | null | undefined,
+): number {
+  const myCwd = cwd?.trim();
+  const root = repoRoot?.trim();
+  if (!myCwd && !root) return 0;
+  return allSessions.filter((s) => {
+    if (s.id === sessionId || s.archived) return false;
+    const other = s.cwd?.trim();
+    if (!other) return false;
+    if (myCwd && other === myCwd) return true;
+    if (root && (other === root || other.startsWith(`${root}/`))) return true;
+    return false;
+  }).length;
 }

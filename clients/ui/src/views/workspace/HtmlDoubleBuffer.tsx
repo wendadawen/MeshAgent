@@ -20,6 +20,17 @@ interface LinkPrompt {
   url: string;
 }
 
+interface PendingSwap {
+  slotIdx: 0 | 1;
+  key: number;
+  loaded: boolean;
+  swapped: boolean;
+  scrollTimer: ReturnType<typeof setTimeout> | null;
+  swapTimer: ReturnType<typeof setTimeout> | null;
+  raf1: number | null;
+  raf2: number | null;
+}
+
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/g;
 const SWAP_TIMEOUT_MS = 5000;
 const SCROLL_RESTORE_WAIT_MS = 120;
@@ -51,43 +62,32 @@ function postToFrame(frame: HTMLIFrameElement | null, message: Record<string, un
 }
 
 /**
- * 为纯网页 UTF-8 Blob 回落模式注入与 Rust `html_preview.rs` 一致的轻量桥接脚本。
- * 桌面/移动端原生 `meshpreview://` 文档已由 Rust 端注入，跳过重复处理。
+ * 仅用于非 Tauri 纯网页 UTF-8 Blob 回落模式的最小桥接脚本（遵循白名单外链策略）。
+ * 桌面/移动端原生 `meshpreview://` 统一由 Rust `crates/connector/src/html_preview.rs` 注入，不重复注入。
  */
-const BLOB_BRIDGE_MARKER = "data-mesh-preview-bridge";
-const BLOB_BRIDGE_SCRIPT = [
-  '<script data-mesh-preview-bridge>(function(){"use strict";',
-  "var p=window.parent,raf=0,lastX=-1,lastY=-1;",
-  "var DANGER=/^(javascript|vbscript|data|blob):/i;",
-  "var EXT=/^https?:/i;",
-  'function clean(v){return String(v||"").replace(/[\\u0000-\\u001f\\u007f]/g,"").trim();}',
-  'function applyTheme(t){if(t!=="dark"&&t!=="light")return;var d=document.documentElement;d.setAttribute("data-theme",t);d.style.colorScheme=t;}',
-  'function post(m){try{if(p&&p!==window)p.postMessage(m,"*");}catch(_){}}',
-  'function reportScroll(){raf=0;var x=window.scrollX||0,y=window.scrollY||0;if(x===lastX&&y===lastY)return;lastX=x;lastY=y;post({type:"mesh-preview-scroll",x:x,y:y});}',
-  'window.addEventListener("scroll",function(){if(!raf)raf=window.requestAnimationFrame(reportScroll);},{passive:true});',
-  'window.addEventListener("message",function(e){if(e.source!==p)return;var d=e.data;if(!d||typeof d!=="object")return;',
-  'if(d.type==="mesh-preview-theme"){applyTheme(d.theme);}',
-  'else if(d.type==="mesh-preview-restore-scroll"){var x=Number(d.x),y=Number(d.y);if(isFinite(x)&&isFinite(y)){try{window.scrollTo({left:x,top:y,behavior:"auto"});}catch(_){window.scrollTo(x,y);}window.requestAnimationFrame(function(){try{window.scrollTo({left:x,top:y,behavior:"auto"});}catch(_){window.scrollTo(x,y);}lastX=window.scrollX||0;lastY=window.scrollY||0;post({type:"mesh-preview-scroll-restored"});});}}',
-  "});",
-  'document.addEventListener("click",function(e){var t=e.target;if(!t||typeof t.closest!=="function")return;var a=t.closest("a[href]");if(!a)return;var raw=clean(a.getAttribute("href"));if(!raw||raw.charAt(0)==="#")return;if(DANGER.test(raw)){e.preventDefault();e.stopPropagation();post({type:"mesh-preview-blocked-link",href:raw});return;}if(EXT.test(raw)){e.preventDefault();e.stopPropagation();post({type:"mesh-preview-external-link",href:raw});}},true);',
-  "})();</script>",
-].join("");
+const FALLBACK_BRIDGE_MARKER = "data-mesh-preview-bridge";
+const FALLBACK_BRIDGE_SCRIPT =
+  '<script data-mesh-preview-bridge>(function(){"use strict";var p=window.parent,r=0,lx=-1,ly=-1,E=/^https?:\\/\\//i;' +
+  'function c(v){return String(v||"").replace(/[\\u0000-\\u001f\\u007f]/g,"").trim();}' +
+  'function m(d){try{if(p&&p!==window)p.postMessage(d,"*");}catch(_){}}' +
+  'window.addEventListener("scroll",function(){if(!r)r=requestAnimationFrame(function(){r=0;var x=scrollX||0,y=scrollY||0;if(x!==lx||y!==ly){lx=x;ly=y;m({type:"mesh-preview-scroll",x:x,y:y});}});},{passive:true});' +
+  'window.addEventListener("message",function(e){if(e.source!==p||!e.data||typeof e.data!=="object")return;var d=e.data;' +
+  'if(d.type==="mesh-preview-theme"&&(d.theme==="dark"||d.theme==="light")){document.documentElement.setAttribute("data-theme",d.theme);document.documentElement.style.colorScheme=d.theme;}' +
+  'else if(d.type==="mesh-preview-restore-scroll"){var x=Number(d.x),y=Number(d.y);if(isFinite(x)&&isFinite(y)){scrollTo(x,y);requestAnimationFrame(function(){scrollTo(x,y);lx=scrollX||0;ly=scrollY||0;m({type:"mesh-preview-scroll-restored"});});}}});' +
+  'document.addEventListener("click",function(e){var t=e.target;if(t&&t.nodeType!==1)t=t.parentElement;var a=t&&t.closest?t.closest("a,area"):null;if(!a)return;var h=a.getAttribute("href");if(h===null)return;var u=c(h);if(u.charAt(0)==="#")return;e.preventDefault();e.stopPropagation();m({type:E.test(u)?"mesh-preview-external-link":"mesh-preview-blocked-link",href:u});},true);' +
+  "})();</script>";
 
-function injectBlobBridge(html: string): string {
-  if (html.includes(BLOB_BRIDGE_MARKER)) return html;
+function withFallbackBridge(html: string): string {
+  if (html.includes(FALLBACK_BRIDGE_MARKER)) return html;
   const lower = html.toLowerCase();
-  const headClose = lower.indexOf("</head>");
-  if (headClose >= 0) {
-    return `${html.slice(0, headClose)}${BLOB_BRIDGE_SCRIPT}${html.slice(headClose)}`;
-  }
   const doctypeStart = lower.indexOf("<!doctype");
   if (doctypeStart >= 0) {
     const doctypeEnd = lower.indexOf(">", doctypeStart);
     if (doctypeEnd >= 0) {
-      return `${html.slice(0, doctypeEnd + 1)}${BLOB_BRIDGE_SCRIPT}${html.slice(doctypeEnd + 1)}`;
+      return `${html.slice(0, doctypeEnd + 1)}${FALLBACK_BRIDGE_SCRIPT}${html.slice(doctypeEnd + 1)}`;
     }
   }
-  return `${BLOB_BRIDGE_SCRIPT}${html}`;
+  return `${FALLBACK_BRIDGE_SCRIPT}${html}`;
 }
 
 export function HtmlDoubleBuffer(props: {
@@ -100,6 +100,7 @@ export function HtmlDoubleBuffer(props: {
   const [slots, setSlots] = useState<[BufferSlot | null, BufferSlot | null]>([null, null]);
   const [activeIdx, setActiveIdx] = useState<0 | 1>(0);
   const [linkPrompt, setLinkPrompt] = useState<LinkPrompt | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const frameRefs = useRef<[HTMLIFrameElement | null, HTMLIFrameElement | null]>([null, null]);
   const slotsRef = useRef<[BufferSlot | null, BufferSlot | null]>([null, null]);
@@ -107,18 +108,12 @@ export function HtmlDoubleBuffer(props: {
   const seqRef = useRef(0);
   const revisionRef = useRef(0);
   const scrollRef = useRef({ x: 0, y: 0 });
-  const pendingSwapRef = useRef<{
-    slotIdx: 0 | 1;
-    key: number;
-    swapped: boolean;
-    scrollTimer: ReturnType<typeof setTimeout> | null;
-    swapTimer: ReturnType<typeof setTimeout> | null;
-    raf1: number | null;
-    raf2: number | null;
-  } | null>(null);
+  const pendingSwapRef = useRef<PendingSwap | null>(null);
 
-  slotsRef.current = slots;
-  activeIdxRef.current = activeIdx;
+  const writeSlots = useCallback((next: [BufferSlot | null, BufferSlot | null]) => {
+    slotsRef.current = next;
+    setSlots(next);
+  }, []);
 
   const cancelPendingTimers = useCallback(() => {
     const pending = pendingSwapRef.current;
@@ -133,6 +128,26 @@ export function HtmlDoubleBuffer(props: {
     pending.raf2 = null;
   }, []);
 
+  const abortStandby = useCallback(
+    (slotIdx: 0 | 1, key: number) => {
+      const pending = pendingSwapRef.current;
+      if (!pending || pending.swapped || pending.slotIdx !== slotIdx || pending.key !== key) {
+        return;
+      }
+      pending.swapped = true;
+      cancelPendingTimers();
+      pendingSwapRef.current = null;
+      const curSlots = slotsRef.current;
+      const stale = curSlots[slotIdx];
+      if (!stale || stale.key !== key) return;
+      const next: [BufferSlot | null, BufferSlot | null] = [...curSlots];
+      next[slotIdx] = null;
+      writeSlots(next);
+      stale.resource.release();
+    },
+    [cancelPendingTimers, writeSlots],
+  );
+
   const commitSwap = useCallback(
     (slotIdx: 0 | 1, key: number) => {
       const pending = pendingSwapRef.current;
@@ -143,21 +158,20 @@ export function HtmlDoubleBuffer(props: {
       cancelPendingTimers();
       pendingSwapRef.current = null;
 
+      const curSlots = slotsRef.current;
       const oldIdx: 0 | 1 = slotIdx === 0 ? 1 : 0;
-      const oldSlot = slotsRef.current[oldIdx];
-      const nextSlot = slotsRef.current[slotIdx];
+      const oldSlot = curSlots[oldIdx];
+      const nextSlot = curSlots[slotIdx];
       if (!nextSlot || nextSlot.key !== key) return;
 
+      const updated: [BufferSlot | null, BufferSlot | null] = [...curSlots];
+      updated[oldIdx] = null;
       activeIdxRef.current = slotIdx;
       setActiveIdx(slotIdx);
-      setSlots((prev) => {
-        const next: [BufferSlot | null, BufferSlot | null] = [...prev];
-        next[oldIdx] = null;
-        return next;
-      });
+      writeSlots(updated);
       oldSlot?.resource.release();
     },
-    [cancelPendingTimers],
+    [cancelPendingTimers, writeSlots],
   );
 
   const scheduleTwoRafSwap = useCallback(
@@ -186,6 +200,15 @@ export function HtmlDoubleBuffer(props: {
   useEffect(() => {
     const rev = (revisionRef.current += 1);
     let disposed = false;
+    setLinkPrompt(null);
+    setLoadError(null);
+
+    const handleAcquireFailure = () => {
+      if (disposed || revisionRef.current !== rev) return;
+      if (!slotsRef.current[activeIdxRef.current]) {
+        setLoadError("HTML 预览资源创建失败，请刷新重试");
+      }
+    };
 
     const mountResource = (resource: HtmlPreviewResource) => {
       if (disposed || revisionRef.current !== rev) {
@@ -197,11 +220,12 @@ export function HtmlDoubleBuffer(props: {
       const curActive = activeIdxRef.current;
 
       if (!curSlots[curActive]) {
-        const next: [BufferSlot | null, BufferSlot | null] = [null, null];
-        next[0] = { key, resource };
+        const leftover = curSlots[curActive === 0 ? 1 : 0];
+        const next: [BufferSlot | null, BufferSlot | null] = [{ key, resource }, null];
         activeIdxRef.current = 0;
         setActiveIdx(0);
-        setSlots(next);
+        writeSlots(next);
+        leftover?.resource.release();
         return;
       }
 
@@ -211,45 +235,63 @@ export function HtmlDoubleBuffer(props: {
       pendingSwapRef.current = {
         slotIdx: standbyIdx,
         key,
+        loaded: false,
         swapped: false,
         scrollTimer: null,
-        swapTimer: setTimeout(() => commitSwap(standbyIdx, key), SWAP_TIMEOUT_MS),
+        // 仅在帧已就绪（loaded）时强制切屏；未就绪则放弃本次 standby，保留旧帧避免白屏。
+        swapTimer: setTimeout(() => {
+          const cur = pendingSwapRef.current;
+          if (!cur || cur.slotIdx !== standbyIdx || cur.key !== key) return;
+          if (cur.loaded) {
+            commitSwap(standbyIdx, key);
+          } else {
+            abortStandby(standbyIdx, key);
+          }
+        }, SWAP_TIMEOUT_MS),
         raf1: null,
         raf2: null,
       };
-      setSlots((prev) => {
-        const next: [BufferSlot | null, BufferSlot | null] = [...prev];
-        next[standbyIdx] = { key, resource };
-        return next;
-      });
+      const next: [BufferSlot | null, BufferSlot | null] = [...curSlots];
+      next[standbyIdx] = { key, resource };
+      writeSlots(next);
       superseded?.resource.release();
     };
 
     if (!canNativeHtmlPreview()) {
-      const resource = createBlobHtmlPreview(injectBlobBridge(html));
+      const resource = createBlobHtmlPreview(withFallbackBridge(html));
       if (resource) mountResource(resource);
+      else handleAcquireFailure();
       return () => {
         disposed = true;
       };
     }
 
-    void acquireHtmlPreview(html).then((resource) => {
-      if (!resource) return;
-      mountResource(resource);
-    });
+    void acquireHtmlPreview(html)
+      .then((resource) => {
+        if (!resource) {
+          handleAcquireFailure();
+          return;
+        }
+        mountResource(resource);
+      })
+      .catch(() => {
+        handleAcquireFailure();
+      });
 
     return () => {
       disposed = true;
     };
-  }, [html, cancelPendingTimers, commitSwap]);
+  }, [html, cancelPendingTimers, commitSwap, abortStandby, writeSlots]);
 
   // 组件卸载时取消定时器并立即释放全部前后台预览句柄。
   useEffect(() => {
     return () => {
       cancelPendingTimers();
       pendingSwapRef.current = null;
-      slotsRef.current[0]?.resource.release();
-      slotsRef.current[1]?.resource.release();
+      const [s0, s1] = slotsRef.current;
+      slotsRef.current = [null, null];
+      s0?.resource.release();
+      s1?.resource.release();
     };
   }, [cancelPendingTimers]);
 
@@ -320,6 +362,7 @@ export function HtmlDoubleBuffer(props: {
 
     const pending = pendingSwapRef.current;
     if (!pending || pending.slotIdx !== slotIdx || pending.key !== key) return;
+    pending.loaded = true;
 
     const { x, y } = scrollRef.current;
     if (x > 0 || y > 0) {
@@ -332,12 +375,29 @@ export function HtmlDoubleBuffer(props: {
     }
   };
 
+  const handleFrameError = (slotIdx: 0 | 1, key: number) => {
+    const pending = pendingSwapRef.current;
+    if (pending && pending.slotIdx === slotIdx && pending.key === key) {
+      abortStandby(slotIdx, key);
+      return;
+    }
+    if (activeIdxRef.current === slotIdx) {
+      setLoadError("HTML 预览渲染失败，请刷新重试");
+    }
+  };
+
   const hasAnySlot = Boolean(slots[0] || slots[1]);
 
   return (
     <div className={styles.root}>
       <div className={styles.stage}>
-        {!hasAnySlot ? <div className={styles.empty}>正在加载 HTML…</div> : null}
+        {loadError && !hasAnySlot ? (
+          <div className={styles.empty} role="alert">
+            {loadError}
+          </div>
+        ) : !hasAnySlot ? (
+          <div className={styles.empty}>正在加载 HTML…</div>
+        ) : null}
         {([0, 1] as const).map((idx) => {
           const slot = slots[idx];
           if (!slot) return null;
@@ -358,6 +418,7 @@ export function HtmlDoubleBuffer(props: {
                 isActive ? `${styles.frame} ${styles.active}` : `${styles.frame} ${styles.standby}`
               }
               onLoad={() => handleFrameLoad(idx, slot.key)}
+              onError={() => handleFrameError(idx, slot.key)}
             />
           );
         })}

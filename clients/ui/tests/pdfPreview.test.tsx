@@ -1,34 +1,81 @@
-// PDF 翻页切换时必须等待对应页面绘制完成，避免显示上一页画面。
-import { act, fireEvent, render, waitFor } from "@testing-library/react";
+// PDF 翻页渲染保护、高 DPR 文本层缩放对齐、跨 span 短语高亮与切文件复位搜索测试。
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import PdfPreview from "../src/views/workspace/PdfPreview";
 
 const pdfMock = vi.hoisted(() => {
   const finish = new Map<number, () => void>();
   const cancel = vi.fn();
+  const TextLayer = vi.fn(function (
+    this: { render: () => Promise<void>; cancel: () => void },
+    opts: { container: HTMLElement; textContentSource: { items: { str: string }[] } },
+  ) {
+    this.render = async () => {
+      for (const item of opts.textContentSource.items) {
+        const span = document.createElement("span");
+        span.textContent = item.str;
+        opts.container.appendChild(span);
+      }
+    };
+    this.cancel = () => undefined;
+  });
+  let autoResolve = false;
+  let pageWidth = 600;
+  let pageHeight = 800;
+  const pageItems: Record<number, { str: string }[]> = {
+    1: [{ str: "cross" }, { str: "span" }],
+    2: [{ str: "other" }],
+  };
   const getPage = vi.fn(async (page: number) => ({
-    getViewport: ({ scale }: { scale: number }) => ({ width: 600 * scale, height: 800 * scale }),
+    getViewport: ({ scale }: { scale: number }) => ({
+      width: pageWidth * scale,
+      height: pageHeight * scale,
+      scale,
+    }),
     render: () => ({
-      promise: new Promise<void>((resolve) => finish.set(page, resolve)),
+      promise: autoResolve
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => finish.set(page, resolve)),
       cancel,
     }),
+    getTextContent: async () => ({ items: pageItems[page] ?? [] }),
     cleanup: vi.fn(),
   }));
   const destroy = vi.fn(async () => {});
-  return { finish, cancel, getPage, destroy };
+  return {
+    finish,
+    cancel,
+    getPage,
+    destroy,
+    TextLayer,
+    setAutoResolve: (v: boolean) => {
+      autoResolve = v;
+    },
+    setPageSize: (w: number, h: number) => {
+      pageWidth = w;
+      pageHeight = h;
+    },
+  };
 });
 
 vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
   GlobalWorkerOptions: {},
+  TextLayer: pdfMock.TextLayer,
   getDocument: () => ({
     promise: Promise.resolve({ numPages: 2, getPage: pdfMock.getPage }),
     destroy: pdfMock.destroy,
   }),
 }));
 
+const origDpr = window.devicePixelRatio;
+
 afterEach(() => {
+  cleanup();
   vi.restoreAllMocks();
   pdfMock.finish.clear();
+  pdfMock.setAutoResolve(false);
+  pdfMock.setPageSize(600, 800);
+  Object.defineProperty(window, "devicePixelRatio", { value: origDpr, configurable: true });
 });
 
 describe("Android PDF 内嵌预览", () => {
@@ -58,5 +105,38 @@ describe("Android PDF 内嵌预览", () => {
     expect(download).toHaveBeenCalledOnce();
     unmount();
     expect(pdfMock.destroy).toHaveBeenCalledOnce();
+  });
+
+  it("高 DPR 钳制时文本层按 CSS 宽度缩放、跨 span 短语高亮且切文件重置搜索", async () => {
+    pdfMock.setAutoResolve(true);
+    pdfMock.setPageSize(2000, 2000);
+    Object.defineProperty(window, "devicePixelRatio", { value: 3, configurable: true });
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1600);
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
+      () => ({ drawImage: vi.fn() }) as unknown as CanvasRenderingContext2D,
+    );
+
+    const view = render(<PdfPreview base64="JVBERi0=" onDownload={() => {}} />);
+    await view.findByText("1 / 2");
+    const textLayerEl = view.getByLabelText("PDF 可选文本层");
+    await waitFor(() => {
+      expect(Number(textLayerEl.style.getPropertyValue("--total-scale-factor"))).toBeCloseTo(
+        0.8,
+        4,
+      );
+    });
+
+    fireEvent.click(view.getByTitle("搜索 PDF"));
+    fireEvent.change(await view.findByLabelText("在 PDF 中查找"), {
+      target: { value: "cross span" },
+    });
+    await waitFor(() => expect(view.getByText("1 / 1")).toBeTruthy());
+    const spans = textLayerEl.querySelectorAll("span");
+    expect(spans.length).toBe(2);
+    expect(spans[0]?.className).toContain("textHitActive");
+    expect(spans[1]?.className).toContain("textHitActive");
+
+    view.rerender(<PdfPreview base64="JVBERi0x" onDownload={() => {}} />);
+    await waitFor(() => expect(view.queryByLabelText("在 PDF 中查找")).toBeNull());
   });
 });

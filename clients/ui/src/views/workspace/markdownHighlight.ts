@@ -1,14 +1,19 @@
-// Markdown 渲染态原地搜索高亮：优先使用标准 CSS.highlights API（零 DOM 撕裂、不破坏数学公式与代码高亮），
-// 在不支持 CSS.highlights 的旧 WebView / jsdom 环境中安全回落到文本节点匹配定位与滚动。
+// Markdown 与 PDF 文本层共享的跨节点原地搜索高亮：
+// 支持跨相邻行内元素（<strong>/<code>/语法高亮 <span>/PDF TextLayer span）连续匹配，
+// 优先使用标准 CSS.highlights API（零 DOM 撕裂），在不支持的环境中安全回落到元素定位与滚动。
 
 export const MD_SEARCH_HIGHLIGHT = "mesh-search";
 export const MD_SEARCH_ACTIVE_HIGHLIGHT = "mesh-search-active";
 const MAX_MATCHES = 5000;
+const BLOCK_SELECTOR =
+  "p, li, h1, h2, h3, h4, h5, h6, blockquote, pre, tr, td, th, div, section, article";
 
 export interface TextMatch {
-  node: Text;
-  start: number;
-  end: number;
+  startNode: Text;
+  startOffset: number;
+  endNode: Text;
+  endOffset: number;
+  nodes: Text[];
 }
 
 export interface SearchHighlightResult {
@@ -24,6 +29,12 @@ interface HighlightLike {
 interface CssHighlightsRegistry {
   set(name: string, highlight: unknown): void;
   delete(name: string): boolean;
+}
+
+interface TextSegment {
+  node: Text;
+  start: number;
+  end: number;
 }
 
 function getCssHighlights(): {
@@ -54,11 +65,31 @@ function isSkippableParent(el: Element | null): boolean {
   return false;
 }
 
-/** 遍历渲染态 DOM 中的可见文本节点，收集大小写不敏感的子串命中区间（跳过脚本与 KaTeX 隐藏 MathML）。 */
-export function collectMarkdownTextMatches(root: HTMLElement, query: string): TextMatch[] {
+function findSegmentIndex(segments: readonly TextSegment[], offset: number): number {
+  let lo = 0;
+  let hi = segments.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const seg = segments[mid]!;
+    if (offset < seg.start) hi = mid - 1;
+    else if (offset >= seg.end) lo = mid + 1;
+    else return mid;
+  }
+  return -1;
+}
+
+/**
+ * 跨相邻文本节点收集大小写不敏感的子串命中区间（支持 Markdown 行内标签跨越与 PDF 跨 span 短语匹配）。
+ * - `separatorBetweenNodes`: 若提供（如 PDF TextLayer 传 `" "`），则在相邻非空文本节点之间插入该分隔符；
+ *   默认按块级容器边界隔离（同块内行内节点无缝拼接，跨段落插入 `\n` 防止跨段误粘连）。
+ */
+export function collectCrossNodeMatches(
+  root: HTMLElement,
+  query: string,
+  opts?: { separatorBetweenNodes?: string },
+): TextMatch[] {
   const needle = query.trim().toLowerCase();
   if (!needle) return [];
-  const rawNeedle = query.toLowerCase();
   const doc = root.ownerDocument;
   const filter = (node: Node) => {
     if (node.nodeType !== Node.TEXT_NODE) return NodeFilter.FILTER_SKIP;
@@ -66,21 +97,78 @@ export function collectMarkdownTextMatches(root: HTMLElement, query: string): Te
     return NodeFilter.FILTER_ACCEPT;
   };
   const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT, filter);
-  const matches: TextMatch[] = [];
+
+  const segments: TextSegment[] = [];
+  const parts: string[] = [];
+  let cursor = 0;
+  let prevBlock: Element | null = null;
+  const fixedSep = opts?.separatorBetweenNodes;
+
   let current = walker.nextNode();
-  while (current && matches.length < MAX_MATCHES) {
+  while (current) {
     const textNode = current as Text;
-    const content = (textNode.nodeValue ?? "").toLowerCase();
-    let offset = 0;
-    while (offset <= content.length - rawNeedle.length && matches.length < MAX_MATCHES) {
-      const idx = content.indexOf(rawNeedle, offset);
-      if (idx < 0) break;
-      matches.push({ node: textNode, start: idx, end: idx + rawNeedle.length });
-      offset = idx + Math.max(1, rawNeedle.length);
+    const raw = textNode.nodeValue ?? "";
+    if (raw.length > 0) {
+      if (segments.length > 0) {
+        if (fixedSep !== undefined) {
+          if (fixedSep.length > 0) {
+            parts.push(fixedSep);
+            cursor += fixedSep.length;
+          }
+        } else {
+          const block = textNode.parentElement?.closest(BLOCK_SELECTOR) ?? null;
+          if (block !== prevBlock) {
+            parts.push("\n");
+            cursor += 1;
+          }
+          prevBlock = block;
+        }
+      } else if (fixedSep === undefined) {
+        prevBlock = textNode.parentElement?.closest(BLOCK_SELECTOR) ?? null;
+      }
+      const start = cursor;
+      const end = start + raw.length;
+      segments.push({ node: textNode, start, end });
+      parts.push(raw.toLowerCase());
+      cursor = end;
     }
     current = walker.nextNode();
   }
+
+  if (segments.length === 0) return [];
+  const joined = parts.join("");
+  const matches: TextMatch[] = [];
+  let offset = 0;
+
+  while (offset <= joined.length - needle.length && matches.length < MAX_MATCHES) {
+    const idx = joined.indexOf(needle, offset);
+    if (idx < 0) break;
+    const matchEnd = idx + needle.length;
+    const startSegIdx = findSegmentIndex(segments, idx);
+    const endSegIdx = findSegmentIndex(segments, matchEnd - 1);
+    if (startSegIdx >= 0 && endSegIdx >= startSegIdx) {
+      const startSeg = segments[startSegIdx]!;
+      const endSeg = segments[endSegIdx]!;
+      const nodes: Text[] = [];
+      for (let i = startSegIdx; i <= endSegIdx; i += 1) {
+        nodes.push(segments[i]!.node);
+      }
+      matches.push({
+        startNode: startSeg.node,
+        startOffset: idx - startSeg.start,
+        endNode: endSeg.node,
+        endOffset: matchEnd - endSeg.start,
+        nodes,
+      });
+    }
+    offset = idx + Math.max(1, needle.length);
+  }
   return matches;
+}
+
+/** 遍历渲染态 Markdown DOM 中的可见文本节点，收集跨行内标签的子串命中区间。 */
+export function collectMarkdownTextMatches(root: HTMLElement, query: string): TextMatch[] {
+  return collectCrossNodeMatches(root, query);
 }
 
 /** 清理渲染态搜索高亮注册项与回落态标记。 */
@@ -138,8 +226,8 @@ export function applyMarkdownSearchHighlight(
       for (let i = 0; i < matches.length; i += 1) {
         const m = matches[i]!;
         const range = root.ownerDocument.createRange();
-        range.setStart(m.node, m.start);
-        range.setEnd(m.node, m.end);
+        range.setStart(m.startNode, m.startOffset);
+        range.setEnd(m.endNode, m.endOffset);
         if (i === safeIndex) activeRange = range;
         else otherRanges.push(range);
       }
@@ -161,9 +249,11 @@ export function applyMarkdownSearchHighlight(
     }
   }
 
-  const activeParent = activeMatch?.node.parentElement ?? null;
-  if (activeParent && mode === "fallback") {
-    activeParent.setAttribute("data-md-search-active", "true");
+  const activeParent = activeMatch?.startNode.parentElement ?? null;
+  if (activeMatch && mode === "fallback") {
+    for (const node of activeMatch.nodes) {
+      node.parentElement?.setAttribute("data-md-search-active", "true");
+    }
   }
   if (activeParent && (options?.scroll ?? true)) {
     activeParent.scrollIntoView?.({ block: "center", behavior: "smooth" });

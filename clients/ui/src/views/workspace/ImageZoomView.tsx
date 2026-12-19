@@ -62,7 +62,11 @@ export function ImageZoomView(props: {
   const modeRef = useRef<"fit" | "actual">("fit");
   const panRef = useRef({ x: 0, y: 0 });
   const pointersRef = useRef<Map<number, PointerPoint>>(new Map());
-  const pinchRef = useRef<{ startDist: number; startScale: number } | null>(null);
+  const pinchRef = useRef<{
+    startDist: number;
+    startScale: number;
+    startMode: "fit" | "actual";
+  } | null>(null);
   const dragRef = useRef<{ startX: number; startY: number; baseX: number; baseY: number } | null>(
     null,
   );
@@ -71,8 +75,12 @@ export function ImageZoomView(props: {
   modeRef.current = mode;
   panRef.current = pan;
 
-  // 切换图片资源时重置到适应窗口模式。
+  // 切换图片资源时彻底重置缩放、平移与全部进行中的触控/拖拽手势引用。
   useEffect(() => {
+    pointersRef.current.clear();
+    pinchRef.current = null;
+    dragRef.current = null;
+    setPanning(false);
     setMode("fit");
     setScale(1);
     setPan({ x: 0, y: 0 });
@@ -93,7 +101,7 @@ export function ImageZoomView(props: {
     const clamped = clampImageZoom(nextScale);
     setMode(nextMode);
     setScale(clamped);
-    if (nextMode === "fit" && clamped === 1) {
+    if (nextMode === "fit" && clamped <= 1) {
       setPan({ x: 0, y: 0 });
       return;
     }
@@ -148,7 +156,11 @@ export function ImageZoomView(props: {
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.pointerType === "mouse") return;
     const target = e.currentTarget;
-    target.setPointerCapture?.(e.pointerId);
+    try {
+      target.setPointerCapture?.(e.pointerId);
+    } catch {
+      // 忽略虚拟或不支持 capture 的指针事件
+    }
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (pointersRef.current.size === 2) {
@@ -158,7 +170,11 @@ export function ImageZoomView(props: {
       if (a && b) {
         const dist = pointerDistance(a, b);
         if (dist > 0) {
-          pinchRef.current = { startDist: dist, startScale: scaleRef.current };
+          pinchRef.current = {
+            startDist: dist,
+            startScale: scaleRef.current,
+            startMode: modeRef.current,
+          };
           dragRef.current = null;
           setPanning(false);
         }
@@ -188,7 +204,7 @@ export function ImageZoomView(props: {
       if (a && b) {
         const dist = pointerDistance(a, b);
         const ratio = dist / pinchRef.current.startDist;
-        applyZoom(pinchRef.current.startScale * ratio, "actual");
+        applyZoom(pinchRef.current.startScale * ratio, pinchRef.current.startMode);
       }
       return;
     }
@@ -242,6 +258,7 @@ export function ImageZoomView(props: {
         onPointerMove={onPointerMove}
         onPointerUp={releasePointer}
         onPointerCancel={releasePointer}
+        onLostPointerCapture={releasePointer}
       >
         <img
           ref={imgRef}

@@ -1,6 +1,7 @@
 // 文件预览渲染器：HTML 安全沙箱预览、Markdown（含本地插图与内链跳转）、PDF、图片/SVG、CSV 表格、JSON 格式化、源码行号定位与全屏阅读。
 
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Icon } from "../../components/Icon";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Markdown } from "../../components/Markdown";
@@ -127,8 +128,12 @@ export function FilePreviewPane(props: {
           document.querySelector('[role="dialog"]')
         )
           return;
-        // 非全屏仅在预览容器内（或 Markdown 渲染态）接管 Cmd/Ctrl+F，避免误抢其他面板快捷键。
-        if (!fullscreen && !isMdPreview && !rootRef.current?.contains(e.target as Node | null)) {
+        // 非全屏严格按焦点/事件归属接管 Cmd/Ctrl+F，避免误抢对话区快捷键。
+        const inPreview =
+          (e.target instanceof Node && Boolean(rootRef.current?.contains(e.target))) ||
+          (document.activeElement instanceof Node &&
+            Boolean(rootRef.current?.contains(document.activeElement)));
+        if (!fullscreen && !inPreview) {
           return;
         }
         e.preventDefault();
@@ -238,11 +243,13 @@ export function FilePreviewPane(props: {
     copyText(url, "已复制链接");
   }, []);
 
-  return (
+  const content = (
     <div
       ref={rootRef}
+      tabIndex={-1}
       className={fullscreen ? `${styles.root} ${styles.fullscreen}` : styles.root}
       data-fullscreen-overlay={fullscreen || undefined}
+      data-workspace-panel={fullscreen ? "true" : undefined}
     >
       <div className={styles.previewHead}>
         <IconButton
@@ -528,4 +535,6 @@ export function FilePreviewPane(props: {
       )}
     </div>
   );
+
+  return fullscreen ? createPortal(content, document.body) : content;
 }

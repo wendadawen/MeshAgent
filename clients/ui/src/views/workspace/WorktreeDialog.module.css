@@ -1,58 +1,29 @@
-.backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: var(--z-dialog);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-  background: var(--color-scrim);
-}
-
-.card {
+.body {
   display: flex;
   flex-direction: column;
-  width: min(520px, 100%);
-  max-height: min(80vh, 560px);
-  overflow: hidden;
-  border-radius: var(--radius-lg);
-  background: var(--color-surface);
-  border: 1px solid var(--color-line-strong);
-  box-shadow: var(--shadow-pop);
-}
-
-.head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--color-line);
-}
-
-.title {
-  font-size: var(--fs-sm);
-  font-weight: 600;
-  color: var(--color-text);
+  gap: var(--space-3);
+  padding: var(--space-2) 0 var(--space-3);
 }
 
 .section {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--color-line);
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-line);
   background: var(--color-surface-sub);
 }
 
 .fieldRow {
   display: flex;
-  gap: 8px;
+  gap: var(--space-2);
   flex-wrap: wrap;
 }
 
 .input,
 .inputShort {
-  padding: 5px 8px;
+  padding: 6px 8px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--color-line-strong);
   background: var(--color-surface);
@@ -74,22 +45,23 @@
 .checkRow {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-2);
   font-size: var(--fs-xs);
   color: var(--color-text-2);
 }
 
 .actions {
   display: flex;
-  gap: 6px;
+  gap: var(--space-2);
   justify-content: flex-end;
+  flex-wrap: wrap;
 }
 
 .list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px 14px;
+  gap: var(--space-2);
+  max-height: 320px;
   overflow-y: auto;
 }
 

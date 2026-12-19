@@ -230,3 +230,37 @@
   gap: var(--space-2);
   margin-top: var(--space-2);
 }
+
+@media (max-width: 959px) {
+  .navBar {
+    flex-wrap: wrap;
+    row-gap: var(--space-1);
+    padding: var(--space-2) var(--space-3);
+  }
+
+  .urlForm {
+    order: -1;
+    flex: 1 0 100%;
+  }
+
+  .urlInput {
+    height: var(--touch-target);
+    font-size: var(--fs-input-touch);
+  }
+
+  .navBar > button {
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+  }
+
+  .textInput {
+    height: var(--touch-target);
+    font-size: var(--fs-input-touch);
+  }
+
+  .keyPill {
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+    padding: 0 var(--space-3);
+  }
+}

@@ -7,6 +7,7 @@ import { reportError } from "../../state/errors";
 import {
   getWebControl,
   handleCdpDialog,
+  onWorkspaceEvent,
   selectCdpOption,
   setCdpFileInput,
   setWebControl,
@@ -60,6 +61,20 @@ export function useWebOverlays(opts: {
     };
   }, [hubId, connected, rootOwnerId, resetOverlays]);
 
+  // 独立订阅控制权变更事件（与 nativeMode 解耦），保证切到真实 Chrome 窗口模式后状态仍实时同步。
+  useEffect(() => {
+    if (!hubId || !connected) return;
+    return onWorkspaceEvent((env) => {
+      const ev = env.event;
+      if (
+        ev.type === "web_control_changed" &&
+        (ev.state.session_id === rootOwnerId || ev.state.session_id === sessionId)
+      ) {
+        setControlHolder(ev.state.holder);
+      }
+    });
+  }, [hubId, connected, rootOwnerId, sessionId]);
+
   const toggleControl = useCallback(async () => {
     if (!hubId || !connected) return;
     const next: WebControlHolder = controlHolder === "human" ? "ai" : "human";
@@ -75,9 +90,6 @@ export function useWebOverlays(opts: {
     (env: EventEnvelope): boolean => {
       const ev = env.event;
       if (ev.type === "web_control_changed") {
-        if (ev.state.session_id === rootOwnerId || ev.state.session_id === sessionId) {
-          setControlHolder(ev.state.holder);
-        }
         return true;
       }
       if (ev.type === "web_agent_pointer") {

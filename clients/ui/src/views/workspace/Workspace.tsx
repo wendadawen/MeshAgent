@@ -3,7 +3,9 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
+import { capabilities } from "../../state/connection";
 import { reportError } from "../../state/errors";
+import { usePrefs } from "../../state/prefs";
 import { useActiveSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { CdpTargetInfo, PanelState, PanelTabItem, Session } from "../../state/types";
@@ -19,6 +21,7 @@ import {
   setNarrowView,
   syncWebTabs,
   togglePanel,
+  togglePanelMaximized,
 } from "../../state/ui";
 import {
   closeCdpTab,
@@ -51,6 +54,8 @@ const Panel = memo(
     const { session, panel } = props;
     const hubId = useMesh((s) => s.hubId);
     const connected = useMesh((s) => s.connection.state === "connected");
+    const panelMaximized = usePrefs((s) => s.panelMaximized);
+    const maxShortcut = capabilities().platform === "macos" ? "⌘⌥E" : "Ctrl+Alt+E";
     const rootOwnerId = session.parent_id ?? session.id;
     const activeDynRef = useRef<HTMLDivElement | null>(null);
     const panelRef = useRef(panel);
@@ -258,7 +263,7 @@ const Panel = memo(
     };
 
     return (
-      <div className={styles.panel}>
+      <div className={styles.panel} data-workspace-panel="true">
         <div className={styles.tabBar}>
           {props.narrow ? (
             <IconButton title="返回" onClick={() => setNarrowView("chat")}>
@@ -336,9 +341,21 @@ const Panel = memo(
             </div>
           </div>
           {props.narrow ? null : (
-            <IconButton title="收起工作区" active onClick={() => togglePanel(session.id, false)}>
-              <Icon name="panelR" />
-            </IconButton>
+            <div className={styles.panelActions}>
+              <IconButton
+                title={
+                  panelMaximized ? `还原工作区（${maxShortcut}）` : `最大化工作区（${maxShortcut}）`
+                }
+                active={panelMaximized}
+                aria-pressed={panelMaximized}
+                onClick={() => togglePanelMaximized(session.id)}
+              >
+                <Icon name="maximize" size={14} />
+              </IconButton>
+              <IconButton title="收起工作区" active onClick={() => togglePanel(session.id, false)}>
+                <Icon name="panelR" />
+              </IconButton>
+            </div>
           )}
         </div>
         <div className={styles.body}>

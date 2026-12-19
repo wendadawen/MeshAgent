@@ -1,65 +1,65 @@
-// 轻量按需 Worktree 管理弹窗：创建隔离工作树并可选绑定当前空闲会话、查看列表与一键清理孤儿 Worktree。
+// 轻量按需 Worktree 管理弹窗：通过 Portal Dialog 渲染，直读实时会话状态，支持创建隔离工作树、绑定空闲会话与一键清理孤儿 Worktree。
 
 import { memo, useCallback, useEffect, useState } from "react";
-import { Icon } from "../../components/Icon";
-import { Button, IconButton } from "../../components/controls";
+import { createPortal } from "react-dom";
+import { Button } from "../../components/controls";
+import { Dialog } from "../../components/overlays";
 import { reportError } from "../../state/errors";
+import { useSession } from "../../state/selectors";
 import { toast } from "../../state/store";
 import type { WorktreeInfo } from "../../protocol";
-import type { Session } from "../../state/types";
 import {
   createWorktree,
   listWorktrees,
   pruneWorktrees,
   removeWorktree,
 } from "../../state/workspace";
+import { useModalBack, useNarrow } from "../hooks";
 import styles from "./WorktreeDialog.module.css";
 
 export const WorktreeDialog = memo(function WorktreeDialog(props: {
-  session: Session;
+  sessionId: string;
   currentBranch: string | null;
   onClose: () => void;
   onCreated?: (info: WorktreeInfo, bound: boolean) => void;
 }) {
-  const { session, currentBranch, onClose, onCreated } = props;
+  const { sessionId, currentBranch, onClose, onCreated } = props;
+  const session = useSession(sessionId);
+  const narrow = useNarrow();
+  useModalBack(onClose);
+
   const [items, setItems] = useState<WorktreeInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [branchName, setBranchName] = useState("");
   const [baseRef, setBaseRef] = useState(currentBranch ?? "");
-  const isBusySession = session.status === "running" || session.status === "waiting_approval";
-  const [bindSession, setBindSession] = useState(!session.parent_id && !isBusySession);
+  const isBusySession = session?.status === "running" || session?.status === "waiting_approval";
+  const isChildSession = Boolean(session?.parent_id);
+  const canBind = Boolean(session) && !isChildSession && !isBusySession;
+  const [bindSession, setBindSession] = useState(true);
 
   const reload = useCallback(async () => {
     setLoading(true);
     try {
-      const list = await listWorktrees(session.id);
+      const list = await listWorktrees(sessionId);
       setItems(list);
     } catch (err) {
       reportError(err);
     } finally {
       setLoading(false);
     }
-  }, [session.id]);
+  }, [sessionId]);
 
   useEffect(() => {
     void reload();
   }, [reload]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
   const handleCreate = async () => {
     setBusy(true);
     try {
-      const shouldBind = bindSession && !session.parent_id && !isBusySession;
+      const shouldBind = bindSession && canBind;
       const info = await createWorktree(
-        session.id,
+        sessionId,
         branchName.trim() || null,
         baseRef.trim() || null,
         shouldBind,
@@ -83,7 +83,7 @@ export const WorktreeDialog = memo(function WorktreeDialog(props: {
   const handleRemove = async (wt: WorktreeInfo) => {
     setBusy(true);
     try {
-      const res = await removeWorktree(session.id, wt.path);
+      const res = await removeWorktree(sessionId, wt.path);
       if (res.removed) {
         toast("已清理托管 Worktree", "check");
         await reload();
@@ -100,7 +100,7 @@ export const WorktreeDialog = memo(function WorktreeDialog(props: {
   const handlePrune = async () => {
     setBusy(true);
     try {
-      const res = await pruneWorktrees(session.id);
+      const res = await pruneWorktrees(sessionId);
       if (res.removed.length > 0) {
         toast(`已清理 ${res.removed.length} 个孤儿 Worktree`, "check");
       } else if (res.skipped.length > 0) {
@@ -116,21 +116,9 @@ export const WorktreeDialog = memo(function WorktreeDialog(props: {
     }
   };
 
-  return (
-    <div
-      className={styles.backdrop}
-      role="dialog"
-      aria-modal="true"
-      aria-label="隔离 Worktree 管理"
-    >
-      <div className={styles.card}>
-        <div className={styles.head}>
-          <span className={styles.title}>Worktree 隔离与清理</span>
-          <IconButton title="关闭" onClick={onClose}>
-            <Icon name="x" size={14} />
-          </IconButton>
-        </div>
-
+  return createPortal(
+    <Dialog title="隔离 Worktree 管理" narrow={narrow} onClose={onClose}>
+      <div className={styles.body}>
         <div className={styles.section}>
           <div className={styles.fieldRow}>
             <input
@@ -151,8 +139,8 @@ export const WorktreeDialog = memo(function WorktreeDialog(props: {
           <label className={styles.checkRow}>
             <input
               type="checkbox"
-              checked={bindSession && !session.parent_id && !isBusySession}
-              disabled={Boolean(session.parent_id) || isBusySession}
+              checked={bindSession && canBind}
+              disabled={!canBind}
               onChange={(e) => setBindSession(e.target.checked)}
             />
             <span>
@@ -213,6 +201,7 @@ export const WorktreeDialog = memo(function WorktreeDialog(props: {
           )}
         </div>
       </div>
-    </div>
+    </Dialog>,
+    document.body,
   );
 });

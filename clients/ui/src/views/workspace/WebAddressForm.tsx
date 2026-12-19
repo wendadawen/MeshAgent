@@ -1,5 +1,9 @@
-// 网页地址输入与输入法确认：提交统一由 WebTab 处理。
-import { isComposing } from "../../components/keys";
+// 网页顶栏导航控件与地址输入（含输入法组词防护）：动作回调统一由 WebTab 驱动。
+import { Icon } from "../../components/Icon";
+import { Button, IconButton } from "../../components/controls";
+import { useCompositionGuard } from "../../components/keys";
+import type { WebControlHolder } from "../../protocol/generated/WebControlHolder";
+import type { WebCdpNavAction } from "../../state/types";
 import styles from "./WebTab.module.css";
 
 export function WebAddressForm(props: {
@@ -9,6 +13,7 @@ export function WebAddressForm(props: {
   onEditing: (editing: boolean) => void;
   onSubmit: () => void;
 }) {
+  const ime = useCompositionGuard();
   return (
     <form
       noValidate
@@ -35,8 +40,11 @@ export function WebAddressForm(props: {
         }}
         onBlur={() => props.onEditing(false)}
         onChange={(event) => props.onChange(event.target.value)}
+        onCompositionStart={ime.onCompositionStart}
+        onCompositionEnd={ime.onCompositionEnd}
         onKeyDown={(event) => {
-          if (event.key === "Enter" && !isComposing(event)) {
+          if (ime.shouldIgnoreKeyDown(event)) return;
+          if (event.key === "Enter") {
             event.preventDefault();
             if (props.disabled) return;
             props.onEditing(false);
@@ -46,5 +54,84 @@ export function WebAddressForm(props: {
         }}
       />
     </form>
+  );
+}
+
+export function WebNavBar(props: {
+  connected: boolean;
+  hasTarget: boolean;
+  urlInput: string;
+  canUseNativeWindow: boolean;
+  embedPreview: boolean;
+  controlHolder: WebControlHolder;
+  hasHardwareKeyboard: boolean;
+  showKeyboard: boolean;
+  onUrlChange: (value: string) => void;
+  onUrlEditing: (editing: boolean) => void;
+  onSubmitUrl: () => void;
+  onNavAction: (action: Extract<WebCdpNavAction, { kind: "back" | "forward" | "reload" }>) => void;
+  onOpenNativeMode: () => void;
+  onToggleControl: () => void;
+  onToggleKeyboard: () => void;
+}) {
+  const navDisabled = !props.connected || !props.hasTarget;
+  return (
+    <div className={styles.navBar}>
+      <IconButton
+        title="后退"
+        disabled={navDisabled}
+        onClick={() => props.onNavAction({ kind: "back" })}
+      >
+        <Icon name="back" size={14} />
+      </IconButton>
+      <IconButton
+        title="前进"
+        disabled={navDisabled}
+        onClick={() => props.onNavAction({ kind: "forward" })}
+      >
+        <Icon name="forward" size={14} />
+      </IconButton>
+      <WebAddressForm
+        value={props.urlInput}
+        disabled={!props.connected}
+        onChange={props.onUrlChange}
+        onEditing={props.onUrlEditing}
+        onSubmit={props.onSubmitUrl}
+      />
+      <IconButton
+        title="刷新"
+        disabled={navDisabled}
+        onClick={() => props.onNavAction({ kind: "reload" })}
+      >
+        <Icon name="refresh" size={14} />
+      </IconButton>
+      {props.canUseNativeWindow && props.embedPreview ? (
+        <IconButton
+          title="切到 Chrome 窗口"
+          disabled={navDisabled}
+          onClick={props.onOpenNativeMode}
+        >
+          <Icon name="external" size={14} />
+        </IconButton>
+      ) : null}
+      <Button
+        size="sm"
+        variant={props.controlHolder === "human" ? "primary" : "ghost"}
+        disabled={navDisabled}
+        onClick={props.onToggleControl}
+      >
+        {props.controlHolder === "human" ? "交还 AI" : "我来接管"}
+      </Button>
+      {props.hasHardwareKeyboard ? null : (
+        <IconButton
+          title="输入键盘"
+          disabled={navDisabled}
+          active={props.showKeyboard}
+          onClick={props.onToggleKeyboard}
+        >
+          <Icon name="keyboard" size={14} />
+        </IconButton>
+      )}
+    </div>
   );
 }

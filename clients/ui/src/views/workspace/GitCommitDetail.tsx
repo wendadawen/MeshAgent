@@ -1,6 +1,6 @@
 // Git 提交详情、分支总改动与未提交差异视图：支持忽略空白（-w）、选行引用、批量批注回流与一键跳原文件预览。
 
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { DiffLines, type DiffLineClickInfo } from "../../components/DiffLines";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
@@ -22,12 +22,17 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
   diff: string;
   truncated: boolean;
   ignoreWhitespace: boolean;
+  hideIgnoreWhitespace?: boolean;
   onToggleIgnoreWhitespace: () => void;
   onClose: () => void;
   note?: string | null;
 }) {
-  const { sessionId, path, diff, truncated, ignoreWhitespace } = props;
+  const { sessionId, path, diff, truncated, ignoreWhitespace, hideIgnoreWhitespace } = props;
   const [selection, setSelection] = useState<LineSelection | null>(null);
+
+  useEffect(() => {
+    setSelection(null);
+  }, [path, diff, ignoreWhitespace]);
 
   const handleLineClick = useCallback((info: DiffLineClickInfo) => {
     setSelection((prev) => nextLineSelection(prev, info.filePath, info.line, info.shiftKey));
@@ -45,14 +50,16 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
           <Icon name="back" size={14} />
         </IconButton>
         <span className={styles.detailTitle}>{props.title}</span>
-        <Button
-          size="xs"
-          variant={ignoreWhitespace ? "primary" : "ghost"}
-          aria-pressed={ignoreWhitespace}
-          onClick={props.onToggleIgnoreWhitespace}
-        >
-          -w
-        </Button>
+        {hideIgnoreWhitespace ? null : (
+          <Button
+            size="xs"
+            variant={ignoreWhitespace ? "primary" : "ghost"}
+            aria-pressed={ignoreWhitespace}
+            onClick={props.onToggleIgnoreWhitespace}
+          >
+            忽略空白
+          </Button>
+        )}
         {path ? (
           <>
             <Button size="xs" onClick={() => openWorkspaceFile(sessionId, path)}>
@@ -139,6 +146,10 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
   } = props;
   const [selection, setSelection] = useState<LineSelection | null>(null);
 
+  useEffect(() => {
+    setSelection(null);
+  }, [detail.sha, detailFile, ignoreWhitespace]);
+
   const detailFileKeyword = detailFileFilter.trim().toLowerCase();
   const visibleDetailFiles = useMemo(() => {
     if (!detailFileKeyword) return detail.files;
@@ -186,7 +197,7 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
           aria-pressed={ignoreWhitespace}
           onClick={props.onToggleIgnoreWhitespace}
         >
-          -w
+          忽略空白
         </Button>
       </div>
       {selection ? (

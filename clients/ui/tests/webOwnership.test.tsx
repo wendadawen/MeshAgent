@@ -348,7 +348,7 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
         frameSinkRef={{ current: null }}
       />,
     );
-    const ime = view.container.querySelector("input")!;
+    const ime = view.baseElement.querySelector("input")!;
     const cut = () =>
       act(async () => {
         fireEvent.keyDown(ime, { key: "x", ctrlKey: true });
@@ -385,7 +385,7 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
       />,
     );
     await act(async () => {
-      fireEvent.keyDown(view.container.querySelector("input")!, { key: "x", metaKey: true });
+      fireEvent.keyDown(view.baseElement.querySelector("input")!, { key: "x", metaKey: true });
     });
     expect(write).toHaveBeenCalledWith("文本");
     attachedTabRef.current = "tab-b";
@@ -431,7 +431,7 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
 
     // 触发滚轮 rAF 和 Cmd+X 挂起提取。
     fireEvent.wheel(canvas, { clientX: 100, clientY: 100, deltaY: 120 });
-    const ime = view.container.querySelector("input")!;
+    const ime = view.baseElement.querySelector("input")!;
     fireEvent.keyDown(ime, { key: "x", metaKey: true });
     expect(extractSpy).toHaveBeenCalledWith("old-tab");
 

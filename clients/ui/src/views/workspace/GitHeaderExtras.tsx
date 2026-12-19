@@ -38,7 +38,7 @@ export const GitModeBar = memo(function GitModeBar(props: {
         aria-pressed={ignoreWhitespace}
         onClick={props.onToggleIgnoreWhitespace}
       >
-        -w
+        忽略空白
       </Button>
       <Button size="xs" onClick={props.onOpenWorktree}>
         Worktree

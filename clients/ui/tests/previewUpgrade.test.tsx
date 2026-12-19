@@ -251,8 +251,14 @@ describe("Markdown 渲染态原地搜索（CSS.highlights 与安全回落）", (
       />,
     );
 
-    expect(view.getByRole("heading", { name: "标题 Alpha" })).toBeTruthy();
+    const heading = view.getByRole("heading", { name: "标题 Alpha" });
+    expect(heading).toBeTruthy();
+    // 焦点在预览容器外时，非全屏预览不误抢全局 Cmd+F
     fireEvent.keyDown(window, { key: "f", metaKey: true });
+    expect(view.queryByLabelText("在渲染正文内查找")).toBeNull();
+
+    // 焦点/事件位于预览容器内时，接管 Cmd+F 且不踢回源码模式
+    fireEvent.keyDown(heading, { key: "f", metaKey: true });
 
     // 仍处于渲染态预览，未强制切回源码模式
     const input = await view.findByLabelText("在渲染正文内查找");

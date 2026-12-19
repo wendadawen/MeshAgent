@@ -80,43 +80,6 @@ export async function acquireHtmlPreview(html: string): Promise<HtmlPreviewResou
   return createBlobHtmlPreview(html);
 }
 
-/** 为独立 HTML 预览生成隔离 URL：桌面/移动端优先走独立源 `meshpreview` 协议，纯网页与测试环境同步回落 UTF-8 Blob URL。 */
-export function useHtmlPreviewUrl(html: string | null | undefined): string | null {
-  const [url, setUrl] = useState<string | null>(null);
-  useEffect(() => {
-    if (html == null) {
-      setUrl(null);
-      return;
-    }
-    if (!canNativeHtmlPreview()) {
-      const resource = createBlobHtmlPreview(html);
-      setUrl(resource?.url ?? null);
-      return () => resource?.release();
-    }
-    let disposed = false;
-    let release: (() => void) | null = null;
-    setUrl(null);
-    void acquireHtmlPreview(html).then((resource) => {
-      if (disposed) {
-        resource?.release();
-        return;
-      }
-      if (resource) {
-        release = resource.release;
-        setUrl(resource.url);
-      } else {
-        setUrl(null);
-      }
-    });
-    return () => {
-      disposed = true;
-      release?.();
-      release = null;
-    };
-  }, [html]);
-  return url;
-}
-
 const IMAGE_CACHE_MAX = 48;
 
 function rememberImage(cache: Map<string, string | null>, key: string, url: string | null) {

@@ -13,6 +13,7 @@ import { Icon } from "../../components/Icon";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Button, IconButton } from "../../components/controls";
 import { base64ToBytes } from "../../state/bytes";
+import { collectCrossNodeMatches } from "./markdownHighlight";
 import styles from "./PdfPreview.module.css";
 
 const MAX_RENDER_PIXELS = 12_000_000;
@@ -20,6 +21,7 @@ const MAX_RENDER_EDGE = 4096;
 const MAX_OUTLINE_ITEMS = 200;
 const MAX_SEARCH_CACHE_CHARS = 4_000_000;
 const MAX_SEARCH_HITS = 2000;
+const SEARCH_DEBOUNCE_MS = 180;
 GlobalWorkerOptions.workerSrc = workerUrl;
 
 function resourceUrl(directory: string) {
@@ -100,21 +102,25 @@ function applyTextLayerHighlights(
     if (hitCls) span.classList.remove(hitCls);
     if (activeCls) span.classList.remove(activeCls);
   });
-  const needle = query.trim().toLowerCase();
-  if (!needle) return;
-  let seen = 0;
+  if (!query.trim()) return;
+  // 与跨页文本提取保持一致的 `" "` 节点拼接策略，确保跨 span 短语与同 span 多命中精确映射。
+  const matches = collectCrossNodeMatches(container, query, { separatorBetweenNodes: " " });
   let activeSpan: HTMLElement | null = null;
-  spans.forEach((span) => {
-    const text = (span.textContent ?? "").toLowerCase();
-    if (!text.includes(needle)) return;
-    const isTarget = activeMatchIndexInPage !== null && seen === activeMatchIndexInPage;
-    const cls = isTarget ? activeCls : hitCls;
-    if (cls) span.classList.add(cls);
-    if (isTarget) activeSpan = span;
-    seen += 1;
-  });
+  for (let i = 0; i < matches.length; i += 1) {
+    const match = matches[i]!;
+    const isTarget = activeMatchIndexInPage !== null && i === activeMatchIndexInPage;
+    for (const textNode of match.nodes) {
+      const span = textNode.parentElement?.closest("span") ?? textNode.parentElement;
+      if (!span) continue;
+      if (hitCls) span.classList.add(hitCls);
+      if (isTarget) {
+        if (activeCls) span.classList.add(activeCls);
+        if (!activeSpan) activeSpan = span;
+      }
+    }
+  }
   if (activeSpan) {
-    (activeSpan as HTMLElement).scrollIntoView?.({ block: "center", behavior: "smooth" });
+    activeSpan.scrollIntoView?.({ block: "center", behavior: "smooth" });
   }
 }
 
@@ -150,10 +156,12 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const textLayerRef = useRef<HTMLDivElement>(null);
+  const currentPageRef = useRef(page);
+  currentPageRef.current = page;
   const pageTextCacheRef = useRef<Map<number, string>>(new Map());
   const searchCacheCharsRef = useRef(0);
 
-  // 加载 PDF 文档与目录大纲。
+  // 加载 PDF 文档与目录大纲（切换文件时重置搜索态）。
   useEffect(() => {
     let disposed = false;
     setLoaded(null);
@@ -162,6 +170,8 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
     setError(null);
     setOutline([]);
     setOutlineOpen(false);
+    setSearchOpen(false);
+    setSearchQuery("");
     setSearchHits([]);
     setActiveHitIdx(0);
     pageTextCacheRef.current = new Map();
@@ -268,7 +278,8 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
           try {
             if (typeof TextLayer === "function") {
               textHost.innerHTML = "";
-              const cssScale = Math.max(0.01, scale / dpr);
+              // 文本层缩放严格对齐画布 CSS 显示宽度（不受像素/边长上限钳制影响），消除高 DPR/高倍缩放偏移。
+              const cssScale = Math.max(0.01, (width * zoom) / (natural.width * 100));
               textHost.style.setProperty("--total-scale-factor", String(cssScale));
               const textContent = await pdfPage.getTextContent();
               if (!disposed) {
@@ -301,7 +312,7 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
     };
   }, [pdf, page, width, zoom]);
 
-  // 跨页关键词搜索（带 4MB 缓存上限防爆内存）。
+  // 跨页关键词搜索（带 180ms 防抖、4MB 缓存上限，且不清理当前展示页资源）。
   useEffect(() => {
     const needle = searchQuery.trim().toLowerCase();
     if (!pdf || !searchOpen || !needle) {
@@ -310,48 +321,53 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
       return;
     }
     let cancelled = false;
-    void (async () => {
-      const hits: PdfSearchHit[] = [];
-      for (let p = 1; p <= pdf.numPages; p += 1) {
-        if (cancelled || hits.length >= MAX_SEARCH_HITS) break;
-        let text = pageTextCacheRef.current.get(p);
-        if (text === undefined) {
-          try {
-            const pdfPage = await pdf.getPage(p);
-            const content = await pdfPage.getTextContent();
-            pdfPage.cleanup();
-            text = content.items
-              .map((item) => ("str" in item ? item.str : ""))
-              .join(" ")
-              .toLowerCase();
-            if (searchCacheCharsRef.current + text.length <= MAX_SEARCH_CACHE_CHARS) {
-              pageTextCacheRef.current.set(p, text);
-              searchCacheCharsRef.current += text.length;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        const hits: PdfSearchHit[] = [];
+        for (let p = 1; p <= pdf.numPages; p += 1) {
+          if (cancelled || hits.length >= MAX_SEARCH_HITS) break;
+          let text = pageTextCacheRef.current.get(p);
+          if (text === undefined) {
+            try {
+              const pdfPage = await pdf.getPage(p);
+              const content = await pdfPage.getTextContent();
+              // 跳过当前展示页的 cleanup，避免释放正在渲染或显示的页面资源。
+              if (p !== currentPageRef.current) pdfPage.cleanup();
+              text = content.items
+                .map((item) => ("str" in item ? item.str : ""))
+                .filter((str) => str.length > 0)
+                .join(" ")
+                .toLowerCase();
+              if (searchCacheCharsRef.current + text.length <= MAX_SEARCH_CACHE_CHARS) {
+                pageTextCacheRef.current.set(p, text);
+                searchCacheCharsRef.current += text.length;
+              }
+            } catch {
+              text = "";
             }
-          } catch {
-            text = "";
+          }
+          if (cancelled) return;
+          let offset = 0;
+          let matchIndexInPage = 0;
+          while (offset <= text.length - needle.length && hits.length < MAX_SEARCH_HITS) {
+            const idx = text.indexOf(needle, offset);
+            if (idx < 0) break;
+            hits.push({ page: p, matchIndexInPage });
+            matchIndexInPage += 1;
+            offset = idx + Math.max(1, needle.length);
           }
         }
-        if (cancelled) return;
-        let offset = 0;
-        let matchIndexInPage = 0;
-        while (offset <= text.length - needle.length && hits.length < MAX_SEARCH_HITS) {
-          const idx = text.indexOf(needle, offset);
-          if (idx < 0) break;
-          hits.push({ page: p, matchIndexInPage });
-          matchIndexInPage += 1;
-          offset = idx + Math.max(1, needle.length);
+        if (!cancelled) {
+          setSearchHits(hits);
+          setActiveHitIdx(0);
+          const firstHit = hits[0];
+          if (firstHit) setPage(firstHit.page);
         }
-      }
-      if (!cancelled) {
-        setSearchHits(hits);
-        setActiveHitIdx(0);
-        const firstHit = hits[0];
-        if (firstHit) setPage(firstHit.page);
-      }
-    })();
+      })();
+    }, SEARCH_DEBOUNCE_MS);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [pdf, searchOpen, searchQuery]);
 

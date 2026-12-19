@@ -1,9 +1,9 @@
-// 选行引用与行内审查批注浮条：支持直接引用选中行区间、暂存多条批注并一键汇总回流至输入框。
+// 选行引用与行内审查批注浮条：支持直接引用选中行区间、按当前 Hub 分桶暂存多条批注并一键汇总回流至输入框。
 
 import { memo, useState, type KeyboardEvent } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
-import { isNativeImeEvent } from "../../components/keys";
+import { useCompositionGuard } from "../../components/keys";
 import {
   addReviewAnnotation,
   clearReviewAnnotations,
@@ -14,8 +14,9 @@ import {
   useReviewAnnotations,
   type LineSelection,
 } from "../../state/reviewAnnotations";
-import { toast } from "../../state/store";
+import { toast, useMesh } from "../../state/store";
 import { insertToComposer } from "../../state/ui";
+import { useNarrow } from "../hooks";
 import styles from "./ReviewQuoteBar.module.css";
 
 export const ReviewSelectionBar = memo(function ReviewSelectionBar(props: {
@@ -24,6 +25,9 @@ export const ReviewSelectionBar = memo(function ReviewSelectionBar(props: {
   onClear: () => void;
 }) {
   const { sessionId, selection, onClear } = props;
+  const hubId = useMesh((s) => s.hubId);
+  const narrow = useNarrow();
+  const ime = useCompositionGuard();
   const [composing, setComposing] = useState(false);
   const [note, setNote] = useState("");
   const label = formatLineRangeLabel(selection.path, selection.startLine, selection.endLine);
@@ -40,6 +44,7 @@ export const ReviewSelectionBar = memo(function ReviewSelectionBar(props: {
   const handleSaveNote = () => {
     const saved = addReviewAnnotation({
       sessionId,
+      hubId,
       path: selection.path,
       startLine: selection.startLine,
       endLine: selection.endLine,
@@ -53,7 +58,7 @@ export const ReviewSelectionBar = memo(function ReviewSelectionBar(props: {
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (isNativeImeEvent(e.nativeEvent)) return;
+    if (ime.shouldIgnoreKeyDown(e)) return;
     if (e.key === "Escape") {
       e.preventDefault();
       setComposing(false);
@@ -70,7 +75,7 @@ export const ReviewSelectionBar = memo(function ReviewSelectionBar(props: {
         <span className={styles.rangeTag} title={label}>
           {label}
         </span>
-        <span className={styles.hint}>Shift+点击扩展区间</span>
+        {narrow ? null : <span className={styles.hint}>Shift+点击扩展区间</span>}
         <div className={styles.actions}>
           <Button size="xs" onClick={handleQuote}>
             直接引用
@@ -92,10 +97,12 @@ export const ReviewSelectionBar = memo(function ReviewSelectionBar(props: {
           <input
             type="text"
             className={styles.noteInput}
-            placeholder="输入行内审查批注（Enter 暂存，Esc 取消）…"
+            placeholder={narrow ? "输入行内审查批注…" : "输入行内审查批注（Enter 暂存，Esc 取消）…"}
             value={note}
             autoFocus
             onChange={(e) => setNote(e.target.value)}
+            onCompositionStart={ime.onCompositionStart}
+            onCompositionEnd={ime.onCompositionEnd}
             onKeyDown={handleKeyDown}
           />
           <Button size="xs" variant="primary" disabled={!note.trim()} onClick={handleSaveNote}>
@@ -109,13 +116,14 @@ export const ReviewSelectionBar = memo(function ReviewSelectionBar(props: {
 
 export const ReviewBatchDock = memo(function ReviewBatchDock(props: { sessionId: string }) {
   const { sessionId } = props;
+  const hubId = useMesh((s) => s.hubId);
   const items = useReviewAnnotations(sessionId);
   const [expanded, setExpanded] = useState(false);
 
   if (items.length === 0) return null;
 
   const handleFlush = () => {
-    const count = flushReviewAnnotationsToComposer(sessionId);
+    const count = flushReviewAnnotationsToComposer(sessionId, hubId);
     if (count > 0) {
       toast(`已汇总回流 ${count} 条批注到输入框`, "check");
       setExpanded(false);
@@ -138,7 +146,7 @@ export const ReviewBatchDock = memo(function ReviewBatchDock(props: { sessionId:
           <Button size="xs" variant="primary" onClick={handleFlush}>
             一键汇总回流输入框
           </Button>
-          <Button size="xs" onClick={() => clearReviewAnnotations(sessionId)}>
+          <Button size="xs" onClick={() => clearReviewAnnotations(sessionId, hubId)}>
             清空
           </Button>
         </div>
@@ -153,7 +161,7 @@ export const ReviewBatchDock = memo(function ReviewBatchDock(props: { sessionId:
                 <span className={styles.dockItemNote}>{item.note}</span>
                 <IconButton
                   title="删除批注"
-                  onClick={() => removeReviewAnnotation(sessionId, item.id)}
+                  onClick={() => removeReviewAnnotation(sessionId, item.id, hubId)}
                 >
                   <Icon name="x" size={11} />
                 </IconButton>

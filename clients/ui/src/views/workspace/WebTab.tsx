@@ -1,8 +1,7 @@
 // 工作区「网页」视图：地址栏导航、实时画布接管与会话/Hub/断线严格隔离。
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Icon } from "../../components/Icon";
-import { Button, IconButton } from "../../components/controls";
+import { Button } from "../../components/controls";
 import { capabilities, isOnThisMachine } from "../../state/connection";
 import { errorLine, reportError, toError } from "../../state/errors";
 import { useMesh } from "../../state/store";
@@ -18,7 +17,7 @@ import {
   onWorkspaceEvent,
   resizeCdp,
 } from "../../state/workspace";
-import { WebAddressForm } from "./WebAddressForm";
+import { WebNavBar } from "./WebAddressForm";
 import { WebKeyboardBar } from "./WebKeyboardBar";
 import { WebNativeCard } from "./WebNativeCard";
 import { WebControlBanner, WebOverlayDialogs } from "./WebOverlayDialogs";
@@ -124,10 +123,12 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     if (inflightId && inflightId !== readyId) await detachCdp(inflightId).catch(() => undefined);
   }, []);
 
+  const resetOverlays = overlays.resetOverlays;
   const resetScope = useCallback(() => {
     lifeRef.current.scopeSeq += 1;
     pendingNavRef.current = null;
     urlEditingRef.current = false;
+    resetOverlays();
     void detachCurrent();
     if (!lifeRef.current.mounted) return;
     setError(null);
@@ -135,7 +136,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     setUrlInput("");
     setTextInput("");
     setShowKeyboard(false);
-  }, [detachCurrent]);
+  }, [detachCurrent, resetOverlays]);
 
   const refreshTargets = useCallback(async () => {
     const scope = captureScope();
@@ -309,6 +310,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
         lifeRef.current.attachSeq += 1;
         attachedTabRef.current = null;
         metaRef.current.pendingTabId = null;
+        resetOverlays();
         setError(event.detail);
         return;
       }
@@ -339,6 +341,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     captureScope,
     connectTarget,
     refreshTargets,
+    resetOverlays,
     overlays.handleOverlayEvent,
   ]);
 
@@ -469,65 +472,25 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
 
   return (
     <div className={styles.root}>
-      <div className={styles.navBar}>
-        <IconButton
-          title="后退"
-          disabled={!connected || !target}
-          onClick={() => void runNavAction({ kind: "back" })}
-        >
-          <Icon name="back" size={14} />
-        </IconButton>
-        <IconButton
-          title="前进"
-          disabled={!connected || !target}
-          onClick={() => void runNavAction({ kind: "forward" })}
-        >
-          <Icon name="forward" size={14} />
-        </IconButton>
-        <WebAddressForm
-          value={urlInput}
-          disabled={!connected}
-          onChange={setUrlInput}
-          onEditing={(editing) => {
-            urlEditingRef.current = editing;
-          }}
-          onSubmit={() => void goToUrl()}
-        />
-        <IconButton
-          title="刷新"
-          disabled={!connected || !target}
-          onClick={() => void runNavAction({ kind: "reload" })}
-        >
-          <Icon name="refresh" size={14} />
-        </IconButton>
-        {canUseNativeWindow && embedPreview ? (
-          <IconButton
-            title="切到 Chrome 窗口"
-            disabled={!connected || !target}
-            onClick={() => setEmbedPreview(false)}
-          >
-            <Icon name="external" size={14} />
-          </IconButton>
-        ) : null}
-        <Button
-          size="sm"
-          variant={overlays.controlHolder === "human" ? "primary" : "ghost"}
-          disabled={!connected || !target}
-          onClick={() => void overlays.toggleControl()}
-        >
-          {overlays.controlHolder === "human" ? "交还 AI" : "我来接管"}
-        </Button>
-        {hasHardwareKeyboard ? null : (
-          <IconButton
-            title="输入键盘"
-            disabled={!connected || !target}
-            active={showKeyboard}
-            onClick={() => setShowKeyboard((v) => !v)}
-          >
-            <Icon name="keyboard" size={14} />
-          </IconButton>
-        )}
-      </div>
+      <WebNavBar
+        connected={connected}
+        hasTarget={Boolean(target)}
+        urlInput={urlInput}
+        canUseNativeWindow={canUseNativeWindow}
+        embedPreview={embedPreview}
+        controlHolder={overlays.controlHolder}
+        hasHardwareKeyboard={hasHardwareKeyboard}
+        showKeyboard={showKeyboard}
+        onUrlChange={setUrlInput}
+        onUrlEditing={(editing) => {
+          urlEditingRef.current = editing;
+        }}
+        onSubmitUrl={() => void goToUrl()}
+        onNavAction={(action) => void runNavAction(action)}
+        onOpenNativeMode={() => setEmbedPreview(false)}
+        onToggleControl={() => void overlays.toggleControl()}
+        onToggleKeyboard={() => setShowKeyboard((v) => !v)}
+      />
 
       <WebControlBanner
         visible={connected}
