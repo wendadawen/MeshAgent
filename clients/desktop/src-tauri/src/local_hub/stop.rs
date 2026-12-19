@@ -45,33 +45,28 @@ pub(super) fn terminate_pid_gracefully(pid: u32, expected_canon: &Path, timeout:
     if pid <= 1 || pid == std::process::id() {
         return;
     }
-    #[cfg(unix)]
+    let send_signal = |force: bool| {
+        #[cfg(unix)]
+        {
+            send_unix_signal(pid, if force { "-KILL" } else { "-TERM" })
+        }
+        #[cfg(windows)]
+        {
+            send_windows_taskkill(pid, force)
+        }
+    };
     terminate_pid_with(
         PidTerminateOps {
             matches: || process_matches_canonical(pid, expected_canon),
-            send_graceful: || send_unix_signal(pid, "-TERM"),
+            send_graceful: || send_signal(false),
             wait_exit: || wait_pid_exit(pid, timeout),
             is_alive: || is_pid_alive(pid),
             send_force: || {
-                let _ = send_unix_signal(pid, "-KILL");
+                let _ = send_signal(true);
                 let _ = wait_pid_exit(pid, KILL_EXIT_WAIT);
             },
         },
-        false,
-    );
-    #[cfg(windows)]
-    terminate_pid_with(
-        PidTerminateOps {
-            matches: || process_matches_canonical(pid, expected_canon),
-            send_graceful: || send_windows_taskkill(pid, false),
-            wait_exit: || wait_pid_exit(pid, timeout),
-            is_alive: || is_pid_alive(pid),
-            send_force: || {
-                let _ = send_windows_taskkill(pid, true);
-                let _ = wait_pid_exit(pid, KILL_EXIT_WAIT);
-            },
-        },
-        true,
+        cfg!(windows),
     );
 }
 
@@ -161,8 +156,8 @@ fn process_executable_candidates(pid: u32) -> Vec<PathBuf> {
     out
 }
 
-fn observed_matches_file_name(observed: &Path, expected_name: &str) -> bool {
-    let cleaned = if cfg!(all(unix, not(target_os = "macos"))) {
+fn strip_deleted_suffix(observed: &Path, strip_deleted: bool) -> PathBuf {
+    if strip_deleted {
         observed
             .to_str()
             .and_then(|s| s.strip_suffix(" (deleted)"))
@@ -170,7 +165,11 @@ fn observed_matches_file_name(observed: &Path, expected_name: &str) -> bool {
             .unwrap_or_else(|| observed.to_path_buf())
     } else {
         observed.to_path_buf()
-    };
+    }
+}
+
+fn observed_matches_file_name(observed: &Path, expected_name: &str) -> bool {
+    let cleaned = strip_deleted_suffix(observed, cfg!(all(unix, not(target_os = "macos"))));
     let Some(name) = cleaned.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
@@ -191,13 +190,11 @@ pub(super) fn process_matches_canonical(pid: u32, expected_canon: &Path) -> bool
         .any(|path| paths_match_canonical(path, expected_canon))
 }
 
-fn wait_child_exit(child: &mut Child, timeout: Duration) -> bool {
+fn wait_until(timeout: Duration, mut check: impl FnMut() -> Option<bool>) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return true,
-            Ok(None) => {}
-            Err(_) => return false,
+        if let Some(done) = check() {
+            return done;
         }
         if Instant::now() >= deadline {
             return false;
@@ -206,17 +203,47 @@ fn wait_child_exit(child: &mut Child, timeout: Duration) -> bool {
     }
 }
 
+fn wait_child_exit(child: &mut Child, timeout: Duration) -> bool {
+    wait_until(timeout, || match child.try_wait() {
+        Ok(Some(_)) => Some(true),
+        Ok(None) => None,
+        Err(_) => Some(false),
+    })
+}
+
 fn wait_pid_exit(pid: u32, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if !is_pid_alive(pid) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(TERMINATE_POLL_STEP);
-    }
+    wait_until(timeout, || (!is_pid_alive(pid)).then_some(true))
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn silent_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.stdin(Stdio::null()).stderr(Stdio::null());
+    cmd
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
+    let output = silent_command(program).args(args).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(any(unix, windows))]
+fn command_ok(program: &str, args: &[&str]) -> bool {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 #[cfg(target_os = "macos")]
@@ -225,20 +252,11 @@ pub(super) fn is_pid_alive(pid: u32) -> bool {
         return false;
     }
     // 单次 /bin/ps 同时判定进程存在性与僵尸态，避免每轮同时 fork /bin/kill 与 /bin/ps。
-    let Ok(output) = Command::new("/bin/ps")
-        .args(["-p", &pid.to_string(), "-o", "stat="])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    let state = String::from_utf8_lossy(&output.stdout);
-    let trimmed = state.trim();
-    !trimmed.is_empty() && !trimmed.starts_with('Z')
+    let pid_arg = pid.to_string();
+    command_stdout("/bin/ps", &["-p", &pid_arg, "-o", "stat="]).is_some_and(|state| {
+        let trimmed = state.trim();
+        !trimmed.is_empty() && !trimmed.starts_with('Z')
+    })
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -265,41 +283,23 @@ fn send_unix_signal(pid: u32, signal: &str) -> bool {
     } else {
         "kill"
     };
-    Command::new(program)
-        .args([signal, &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    command_ok(program, &[signal, &pid.to_string()])
 }
 
 #[cfg(target_os = "macos")]
 fn macos_lsof_executable(pid: u32) -> Option<PathBuf> {
-    let output = Command::new("/usr/sbin/lsof")
-        .args(["-a", "-p", &pid.to_string(), "-d", "txt", "-Fn"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_lsof_txt_path(&String::from_utf8_lossy(&output.stdout))
+    let pid_arg = pid.to_string();
+    let stdout = command_stdout(
+        "/usr/sbin/lsof",
+        &["-a", "-p", &pid_arg, "-d", "txt", "-Fn"],
+    )?;
+    parse_lsof_txt_path(&stdout)
 }
 
 #[cfg(target_os = "macos")]
 fn macos_ps_comm(pid: u32) -> Option<PathBuf> {
-    let output = Command::new("/bin/ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let pid_arg = pid.to_string();
+    let text = command_stdout("/bin/ps", &["-p", &pid_arg, "-o", "comm="])?;
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
@@ -327,17 +327,12 @@ fn parse_lsof_txt_path(raw: &str) -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn send_windows_taskkill(pid: u32, force: bool) -> bool {
-    let mut cmd = Command::new("taskkill");
-    cmd.creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let pid_arg = pid.to_string();
     if force {
-        cmd.arg("/F");
+        command_ok("taskkill", &["/F", "/T", "/PID", &pid_arg])
+    } else {
+        command_ok("taskkill", &["/T", "/PID", &pid_arg])
     }
-    cmd.args(["/T", "/PID", &pid.to_string()])
-        .status()
-        .is_ok_and(|status| status.success())
 }
 
 #[cfg(any(windows, test))]
@@ -366,35 +361,17 @@ pub(super) fn is_pid_alive(pid: u32) -> bool {
         return false;
     }
     let filter = format!("PID eq {pid}");
-    let Ok(output) = Command::new("tasklist")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["/FI", &filter, "/FO", "CSV", "/NH"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    parse_tasklist_pid_alive(&String::from_utf8_lossy(&output.stdout), pid)
+    command_stdout("tasklist", &["/FI", &filter, "/FO", "CSV", "/NH"])
+        .is_some_and(|stdout| parse_tasklist_pid_alive(&stdout, pid))
 }
 
 #[cfg(windows)]
 fn windows_process_executable(pid: u32) -> Option<PathBuf> {
     let script = format!("(Get-Process -Id {pid} -ErrorAction SilentlyContinue).Path");
-    let output = Command::new("powershell.exe")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = command_stdout(
+        "powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+    )?;
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
@@ -427,15 +404,7 @@ fn paths_match_canonical_inner(
     strip_deleted: bool,
     ignore_case: bool,
 ) -> bool {
-    let cleaned = if strip_deleted {
-        observed
-            .to_str()
-            .and_then(|s| s.strip_suffix(" (deleted)"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| observed.to_path_buf())
-    } else {
-        observed.to_path_buf()
-    };
+    let cleaned = strip_deleted_suffix(observed, strip_deleted);
     if !cleaned.is_absolute() {
         return false;
     }

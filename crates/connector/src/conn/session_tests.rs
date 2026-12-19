@@ -143,40 +143,11 @@ fn abandoned_attach_releases_its_ticket_but_not_a_newer_attach() {
 
 #[tokio::test]
 async fn writer_skips_expired_rpc_and_prioritizes_heartbeat() {
-    use async_trait::async_trait;
-    use mesh_transport::{Channel, TransportError};
+    use crate::conn::test_harness::{SendGateMode, mock_pair};
 
-    struct RecordChannel {
-        sent: mpsc::UnboundedSender<Vec<u8>>,
-        block_first: tokio::sync::Mutex<Option<oneshot::Receiver<()>>>,
-    }
-
-    #[async_trait]
-    impl Channel for RecordChannel {
-        async fn send(&self, payload: Vec<u8>) -> Result<(), TransportError> {
-            let _ = self.sent.send(payload);
-            if let Some(gate) = self.block_first.lock().await.take() {
-                let _ = gate.await;
-            }
-            Ok(())
-        }
-        async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
-            std::future::pending().await
-        }
-        async fn close(&self) -> Result<(), TransportError> {
-            Ok(())
-        }
-        fn peer_label(&self) -> String {
-            "test".into()
-        }
-    }
-
-    let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
     let (gate_tx, gate_rx) = oneshot::channel();
-    let ch = Box::new(RecordChannel {
-        sent: sent_tx,
-        block_first: tokio::sync::Mutex::new(Some(gate_rx)),
-    });
+    let (ch, mut peer) = mock_pair("test");
+    let ch = Box::new(ch.with_send_gate(SendGateMode::Any, gate_rx, None));
     let io = ConnIo::start(ch, Arc::new(FrameSlots::default()), "h".into());
 
     // 先压入一条慢消息占住 writer，再压入一条已过期 RPC 与一条心跳。
@@ -186,13 +157,7 @@ async fn writer_skips_expired_rpc_and_prioritizes_heartbeat() {
             deadline: Instant::now() + Duration::from_secs(5),
         })
         .expect("首帧入队");
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
-            .await
-            .expect("等待首帧")
-            .as_deref(),
-        Some(&b"first"[..])
-    );
+    assert_eq!(peer.next_raw().await, b"first");
 
     io.outgoing
         .try_send(OutboundRpc {
@@ -215,20 +180,8 @@ async fn writer_skips_expired_rpc_and_prioritizes_heartbeat() {
 
     // 放行首帧后：心跳必须先于 fresh 发出，且 expired 必须被彻底跳过。
     let _ = gate_tx.send(());
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
-            .await
-            .expect("心跳应优先")
-            .as_deref(),
-        Some(&b"hb"[..])
-    );
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
-            .await
-            .expect("新鲜 RPC 应送达")
-            .as_deref(),
-        Some(&b"fresh"[..])
-    );
+    assert_eq!(peer.next_raw().await, b"hb");
+    assert_eq!(peer.next_raw().await, b"fresh");
     assert!(io.hb_sent_at(1).is_some());
     io.shutdown(&SessionEnd::Cancelled, Pending::new(), "h")
         .await;
@@ -277,81 +230,24 @@ fn inflight_silent_check_waits_after_rpc_submission_not_zero_ms() {
 
 #[tokio::test(start_paused = true)]
 async fn probe_extends_deadline_when_writer_is_busy_with_large_upload() {
-    use async_trait::async_trait;
-    use mesh_protocol::{Command, Reply, ServerInfo};
-    use mesh_transport::{Channel, Dialer, Endpoint, TransportError};
-    use tokio::sync::{Notify, broadcast, watch};
+    use mesh_protocol::{Command, Reply};
+    use tokio::sync::Notify;
 
-    use super::super::{ConnArgs, ConnTiming, PendingRpc, spawn_conn};
-    use crate::traits::{ConnectionState, HubConfig, HubEvent, NetworkMode};
+    use super::super::ConnTiming;
+    use crate::conn::test_harness::{
+        ScriptedDialer, SendGateMode, TestConn, connect_and_ack, empty_links_response, lan_config,
+        mock_pair, spawn_test_conn, submit_rpc,
+    };
+    use crate::traits::ConnectionState;
 
-    struct SlowUploadChannel {
-        sent: mpsc::UnboundedSender<ClientFrame>,
-        inbound: tokio::sync::Mutex<mpsc::UnboundedReceiver<ServerFrame>>,
-        upload_started: Arc<Notify>,
-        upload_gate: tokio::sync::Mutex<Option<oneshot::Receiver<()>>>,
-    }
-
-    #[async_trait]
-    impl Channel for SlowUploadChannel {
-        async fn send(&self, payload: Vec<u8>) -> Result<(), TransportError> {
-            let frame: ClientFrame = serde_json::from_slice(&payload).expect("decode client");
-            let is_req = matches!(frame, ClientFrame::Request { .. });
-            let _ = self.sent.send(frame);
-            if is_req && let Some(gate) = self.upload_gate.lock().await.take() {
-                self.upload_started.notify_one();
-                let _ = gate.await;
-            }
-            Ok(())
-        }
-        async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
-            Ok(self
-                .inbound
-                .lock()
-                .await
-                .recv()
-                .await
-                .map(|f| serde_json::to_vec(&f).expect("encode server")))
-        }
-        async fn close(&self) -> Result<(), TransportError> {
-            Ok(())
-        }
-        fn peer_label(&self) -> String {
-            "slow-upload".into()
-        }
-    }
-
-    struct SingleDialer(tokio::sync::Mutex<Option<Box<dyn Channel>>>);
-    #[async_trait]
-    impl Dialer for SingleDialer {
-        async fn connect(&self, _: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
-            self.0
-                .lock()
-                .await
-                .take()
-                .ok_or_else(|| TransportError::Io("exhausted".into()))
-        }
-    }
-
-    let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
-    let (in_tx, in_rx) = mpsc::unbounded_channel();
     let upload_started = Arc::new(Notify::new());
     let (gate_tx, gate_rx) = oneshot::channel();
-    let ch = Box::new(SlowUploadChannel {
-        sent: sent_tx,
-        inbound: tokio::sync::Mutex::new(in_rx),
-        upload_started: Arc::clone(&upload_started),
-        upload_gate: tokio::sync::Mutex::new(Some(gate_rx)),
-    });
-    let (events_tx, mut events_rx) = broadcast::channel(32);
-    let (state_tx, state_rx) = watch::channel((ConnectionState::Connecting, 0));
-    let (rpc_tx, rpc_rx) = mpsc::channel(8);
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    let (_wake_tx, wake_rx) = watch::channel(0u64);
-    let active_gens = Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(
-        "h-up".to_owned(),
-        1u64,
-    )])));
+    let (ch, mut peer) = mock_pair("slow-upload");
+    let ch = Box::new(ch.with_send_gate(
+        SendGateMode::Request,
+        gate_rx,
+        Some(Arc::clone(&upload_started)),
+    ));
     let timing = ConnTiming {
         heartbeat_interval: Duration::from_secs(60),
         heartbeat_timeout: Duration::from_secs(2),
@@ -360,83 +256,22 @@ async fn probe_extends_deadline_when_writer_is_busy_with_large_upload() {
         inflight_probe_cooldown: Duration::from_millis(500),
         ..ConnTiming::default()
     };
-    let join = spawn_conn(
-        ConnArgs {
-            config: HubConfig {
-                hub_id: "h-up".into(),
-                name: "Hub".into(),
-                lan_urls: vec!["ws://127.0.0.1:1/ws".into()],
-                relay_url: None,
-                hub_pub_key: Some("pk".into()),
-                token: Some("tok".into()),
-                network_mode: NetworkMode::LanOnly,
-            },
-            dialer: Arc::new(SingleDialer(tokio::sync::Mutex::new(Some(ch)))),
-            events_tx,
-            frames: Arc::new(FrameSlots::default()),
-            cursors: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            active_gens,
-            conn_gen: 1,
-            initial_seq: 0,
-            initial_synced: false,
-            timing,
-        },
-        state_tx,
-        rpc_rx,
-        cancel_rx,
-        wake_rx,
-    );
+    let TestConn {
+        mut events,
+        state_rx,
+        rpc_tx,
+        cancel_tx,
+        join,
+        ..
+    } = spawn_test_conn(ScriptedDialer::single(ch), lan_config(), timing);
 
-    assert!(matches!(
-        sent_rx.recv().await,
-        Some(ClientFrame::Hello { .. })
-    ));
-    let _ = in_tx.send(ServerFrame::Welcome {
-        protocol_version: mesh_protocol::PROTOCOL_VERSION,
-        server: ServerInfo {
-            node_id: "h-up".into(),
-            name: "Hub".into(),
-            version: "0.8.0".into(),
-            platform: "macos".into(),
-            data_dir: "/tmp".into(),
-            log_path: "/tmp/h.log".into(),
-        },
-        latest_seq: 1,
-        link: None,
-    });
-    let Some(ClientFrame::Heartbeat { ts }) = sent_rx.recv().await else {
-        panic!("预期首次心跳");
-    };
-    let _ = in_tx.send(ServerFrame::HeartbeatAck { ts });
-    loop {
-        if let Ok(HubEvent::StateChanged {
-            state:
-                ConnectionState::Connected {
-                    latency_ms: Some(_),
-                    ..
-                },
-            ..
-        }) = events_rx.recv().await
-        {
-            break;
-        }
-    }
-    let epoch = state_rx.borrow().1;
+    let epoch = connect_and_ack(&mut peer, &mut events, &state_rx, 1).await;
 
     // 空闲超过 inflight_silent_check（100ms > 30ms）后再发大上传，0ms 不得立刻误触发探活。
     tokio::time::advance(Duration::from_millis(100)).await;
-    let (reply_tx, reply_rx) = oneshot::channel();
-    rpc_tx
-        .send(PendingRpc {
-            session_epoch: epoch,
-            command: Command::ListLinks,
-            deadline: Instant::now() + Duration::from_secs(10),
-            reply_tx,
-        })
-        .await
-        .expect("提交大上传 RPC");
+    let reply_rx = submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(10)).await;
     upload_started.notified().await;
-    let Some(ClientFrame::Request { id, .. }) = sent_rx.recv().await else {
+    let ClientFrame::Request { id, .. } = peer.next_frame().await else {
         panic!("预期大上传请求");
     };
 
@@ -451,14 +286,11 @@ async fn probe_extends_deadline_when_writer_is_busy_with_large_upload() {
 
     // 放行大上传后，排队中的探活心跳应立即写出并成功回包，RPC 正常完成。
     let _ = gate_tx.send(());
-    let Some(ClientFrame::Heartbeat { ts: probe_ts }) = sent_rx.recv().await else {
+    let ClientFrame::Heartbeat { ts: probe_ts } = peer.next_frame().await else {
         panic!("大上传结束后应写出排队中的探活心跳");
     };
-    let _ = in_tx.send(ServerFrame::HeartbeatAck { ts: probe_ts });
-    let _ = in_tx.send(ServerFrame::Response {
-        id,
-        result: RpcResult::Ok(Box::new(Reply::Links { links: vec![] })),
-    });
+    peer.send(&ServerFrame::HeartbeatAck { ts: probe_ts });
+    peer.send(&empty_links_response(id));
     assert!(matches!(reply_rx.await, Ok(Ok(Reply::Links { .. }))));
 
     let _ = cancel_tx.send(true);

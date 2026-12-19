@@ -310,7 +310,8 @@ function checkRustLintBypasses() {
     ...walkFiles(path.join(ROOT, "crates"), (f) => f.endsWith(".rs")),
     ...walkFiles(path.join(ROOT, "clients/desktop/src-tauri"), (f) => f.endsWith(".rs")),
     ...walkFiles(path.join(ROOT, "clients/mobile/src-tauri"), (f) => f.endsWith(".rs")),
-  ];
+    path.join(ROOT, "clients/tauri_shared.rs"),
+  ].filter((f) => fs.existsSync(f));
   const bypassRe =
     /#!?\[[^\]]*\ballow\s*\([^)]*clippy::(?:unwrap_used|expect_used|panic|all|restriction)\b/;
   for (const file of rsFiles) {

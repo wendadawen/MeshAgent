@@ -359,68 +359,7 @@ async fn wait_ready(
 
 #[cfg(test)]
 impl HubPool {
-    pub(crate) fn set_test_slot_state(&self, hub_id: &str, state: ConnectionState) {
-        let mut hubs = lock(&self.hubs);
-        let (cancel_tx, _) = watch::channel(false);
-        let (wake_tx, _) = watch::channel(0u64);
-        let (_state_tx, state_rx) = watch::channel((state, 1));
-        let (rpc_tx, _rpc_rx) = mpsc::channel(1);
-        let join = tokio::spawn(std::future::pending::<()>());
-        if let Some(old) = hubs.insert(
-            hub_id.to_owned(),
-            HubSlot {
-                config: HubConfig {
-                    hub_id: hub_id.to_owned(),
-                    name: hub_id.to_owned(),
-                    lan_urls: Vec::new(),
-                    relay_url: None,
-                    hub_pub_key: None,
-                    token: None,
-                    network_mode: Default::default(),
-                },
-                cancel_tx,
-                wake_tx,
-                state_rx,
-                rpc_tx,
-                join,
-            },
-        ) {
-            old.join.abort();
-        }
-    }
-
-    pub(crate) fn remove_test_slot(&self, hub_id: &str) {
-        if let Some(slot) = lock(&self.hubs).remove(hub_id) {
-            slot.join.abort();
-        }
-    }
-
-    pub(crate) fn send_test_state(&self, hub_id: &str, state: ConnectionState) {
-        let _ = self.events_tx.send(HubEvent::StateChanged {
-            hub_id: hub_id.to_owned(),
-            state,
-        });
-    }
-
-    pub(crate) fn send_test_envelope(
-        &self,
-        hub_id: &str,
-        seq: u64,
-        session_id: Option<&str>,
-        event: mesh_protocol::Event,
-    ) {
-        let _ = self.events_tx.send(HubEvent::Envelope {
-            hub_id: hub_id.to_owned(),
-            envelope: mesh_protocol::EventEnvelope {
-                seq,
-                ts: 0,
-                session_id: session_id.map(str::to_owned),
-                event,
-            },
-        });
-    }
-
-    pub(crate) fn set_test_slot_with_rpc(
+    pub(crate) fn insert_test_slot(
         &self,
         hub_id: &str,
         state: ConnectionState,
@@ -453,6 +392,37 @@ impl HubPool {
             old.join.abort();
         }
         rpc_rx
+    }
+
+    pub(crate) fn remove_test_slot(&self, hub_id: &str) {
+        if let Some(slot) = lock(&self.hubs).remove(hub_id) {
+            slot.join.abort();
+        }
+    }
+
+    pub(crate) fn send_test_state(&self, hub_id: &str, state: ConnectionState) {
+        let _ = self.events_tx.send(HubEvent::StateChanged {
+            hub_id: hub_id.to_owned(),
+            state,
+        });
+    }
+
+    pub(crate) fn send_test_envelope(
+        &self,
+        hub_id: &str,
+        seq: u64,
+        session_id: Option<&str>,
+        event: mesh_protocol::Event,
+    ) {
+        let _ = self.events_tx.send(HubEvent::Envelope {
+            hub_id: hub_id.to_owned(),
+            envelope: mesh_protocol::EventEnvelope {
+                seq,
+                ts: 0,
+                session_id: session_id.map(str::to_owned),
+                event,
+            },
+        });
     }
 
     pub(crate) fn send_test_stream_lagged(&self, hub_id: &str, latest_seq: u64) {

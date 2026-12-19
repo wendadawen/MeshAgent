@@ -20,6 +20,8 @@ mod frame_tests;
 #[path = "reconnect_rpc_tests.rs"]
 mod reconnect_rpc_tests;
 
+use self::frame_tests::{local_hub, wait_event};
+
 fn fast_timing() -> ConnTiming {
     ConnTiming {
         heartbeat_interval: Duration::from_millis(30),
@@ -225,16 +227,15 @@ async fn drive_conn(
 
 #[tokio::test]
 async fn handshake_rpc_heartbeat_resume_and_dedup() {
-    let kp = Arc::new(NoiseKeypair::generate().expect("kp"));
-    let hub_pub = kp.public_base64();
-    let listener = LanListener::bind("127.0.0.1:0", kp).await.expect("监听");
+    let (listener, mut config) = local_hub("h1", "本机").await;
+    let url = config.lan_urls.pop().expect("url");
     let dialer: Arc<dyn Dialer> = Arc::new(MeshDialer);
-    let url = format!("ws://{}", listener.local_addr());
     let dead = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("占用端口");
     let dead_url = format!("ws://{}", dead.local_addr().expect("地址"));
     drop(dead);
+    config.lan_urls = vec![dead_url, url];
 
     let (hello_tx, mut hello_rx) = mpsc::channel(8);
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -276,17 +277,7 @@ async fn handshake_rpc_heartbeat_resume_and_dedup() {
         .expect_err("未知 Hub");
     assert!(matches!(missing, ConnectorError::HubNotFound(_)));
 
-    pool.connect(HubConfig {
-        hub_id: "h1".into(),
-        name: "本机".into(),
-        lan_urls: vec![dead_url, url],
-        relay_url: None,
-        hub_pub_key: Some(hub_pub),
-        token: Some("tok".into()),
-        network_mode: Default::default(),
-    })
-    .await
-    .expect("启动连接");
+    pool.connect(config).await.expect("启动连接");
 
     let links = pool
         .send_command("h1", Command::ListLinks)
@@ -404,11 +395,9 @@ async fn handshake_rpc_heartbeat_resume_and_dedup() {
 
 #[tokio::test]
 async fn auth_error_does_not_reconnect() {
-    let kp = Arc::new(NoiseKeypair::generate().expect("kp"));
-    let hub_pub = kp.public_base64();
-    let listener = LanListener::bind("127.0.0.1:0", kp).await.expect("监听");
+    let (listener, mut config) = local_hub("h2", "远端").await;
+    config.token = Some("nope".into());
     let dialer: Arc<dyn Dialer> = Arc::new(MeshDialer);
-    let url = format!("ws://{}", listener.local_addr());
     let (count_tx, mut count_rx) = mpsc::channel(4);
     tokio::spawn(async move {
         loop {
@@ -432,31 +421,18 @@ async fn auth_error_does_not_reconnect() {
 
     let pool = HubPool::with_timing(dialer, fast_timing());
     let mut events = pool.subscribe();
-    pool.connect(HubConfig {
-        hub_id: "h2".into(),
-        name: "远端".into(),
-        lan_urls: vec![url],
-        relay_url: None,
-        hub_pub_key: Some(hub_pub),
-        token: Some("nope".into()),
-        network_mode: Default::default(),
-    })
-    .await
-    .expect("启动连接");
+    pool.connect(config).await.expect("启动连接");
 
-    timeout(Duration::from_secs(2), async {
-        loop {
-            if let HubEvent::StateChanged {
+    wait_event(&mut events, |ev| {
+        matches!(
+            ev,
+            HubEvent::StateChanged {
                 state: ConnectionState::Disconnected { .. },
                 ..
-            } = next_event(&mut events).await
-            {
-                break;
             }
-        }
+        )
     })
-    .await
-    .expect("应进入断开");
+    .await;
     assert!(matches!(
         pool.state("h2").await,
         Some(ConnectionState::Disconnected { reason: Some(ref e) }) if e.code == ErrorCode::Unauthorized
@@ -498,15 +474,16 @@ async fn lan_failure_falls_back_to_relay_and_reports_via() {
         }
     }
 
-    let kp = Arc::new(NoiseKeypair::generate().expect("kp"));
-    let hub_pub = kp.public_base64();
-    let listener = LanListener::bind("127.0.0.1:0", kp).await.expect("监听");
-    let relay_target_url = format!("ws://{}", listener.local_addr());
+    let (listener, mut config) = local_hub("h-relay", "远程").await;
+    let relay_target_url = config.lan_urls.pop().expect("url");
     let dead = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("占用端口");
     let dead_url = format!("ws://{}", dead.local_addr().expect("地址"));
     drop(dead);
+    config.lan_urls = vec![dead_url];
+    config.relay_url = Some("wss://relay.example.com".into());
+    config.network_mode = Default::default();
 
     let (hello_tx, _hello_rx) = mpsc::channel(4);
     let list_dirs_tx = Arc::new(Mutex::new(None));
@@ -518,17 +495,7 @@ async fn lan_failure_falls_back_to_relay_and_reports_via() {
 
     let dialer: Arc<dyn Dialer> = Arc::new(RelayFallbackDialer { relay_target_url });
     let pool = HubPool::with_timing(dialer, fast_timing());
-    pool.connect(HubConfig {
-        hub_id: "h-relay".into(),
-        name: "远程".into(),
-        lan_urls: vec![dead_url],
-        relay_url: Some("wss://relay.example.com".into()),
-        hub_pub_key: Some(hub_pub),
-        token: Some("tok".into()),
-        network_mode: Default::default(),
-    })
-    .await
-    .expect("连接");
+    pool.connect(config).await.expect("连接");
 
     let links = pool
         .send_command("h-relay", Command::ListLinks)

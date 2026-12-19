@@ -4,14 +4,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{
-    ClientFrame, ErrorCode, ErrorPayload, EventEnvelope, LinkInfo, PROTOCOL_VERSION, RpcResult,
-    ServerFrame,
+    ClientFrame, ErrorCode, ErrorPayload, EventEnvelope, LinkInfo, PROTOCOL_VERSION, ServerFrame,
 };
 use mesh_transport::Channel;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::traits::{ConnectionState, ConnectionVia, ConnectorError, NetworkMode};
+use crate::traits::{ConnectionState, ConnectionVia, NetworkMode};
 
 use super::beat::{Beat, disarm_probe_race, send_rpc};
 use super::io::{ConnIo, Incoming, IncomingItem, Pending};
@@ -232,7 +231,7 @@ impl ConnMachine {
         frame: ServerFrame,
         view: &mut LiveView,
         pending: &mut Pending,
-        ctx: InboundContext<'_>,
+        mut ctx: InboundContext<'_>,
     ) -> Result<(), SessionEnd> {
         match frame {
             ServerFrame::HeartbeatAck { ts } => {
@@ -252,40 +251,35 @@ impl ConnMachine {
                 Ok(())
             }
             ServerFrame::Response { id, result } => {
-                disarm_probe_race(ctx.beat, ctx.replacement, ctx.received_at, ctx.allow_disarm);
-                if ctx.allow_disarm && ctx.beat.is_wait_ack() {
-                    *ctx.beat = Beat::Idle(Instant::now() + self.args.timing.heartbeat_interval);
-                }
-                if let Some(waiter) = pending.remove(&id) {
-                    let mapped = match result {
-                        RpcResult::Ok(reply) => Ok(*reply),
-                        RpcResult::Err(err) => Err(ConnectorError::Remote(err)),
-                    };
-                    let failed = mapped.is_err();
-                    if waiter.reply_tx.send(mapped).is_err() || failed {
-                        self.args.frames.reject(self.hub_id(), id);
-                    }
-                }
+                self.ack_inbound_activity(&mut ctx);
+                super::probe::settle_rpc_response(
+                    pending,
+                    &self.args.frames,
+                    self.hub_id(),
+                    id,
+                    result,
+                );
                 Ok(())
             }
             ServerFrame::Event { envelope } => {
-                disarm_probe_race(ctx.beat, ctx.replacement, ctx.received_at, ctx.allow_disarm);
-                if ctx.allow_disarm && ctx.beat.is_wait_ack() {
-                    *ctx.beat = Beat::Idle(Instant::now() + self.args.timing.heartbeat_interval);
-                }
+                self.ack_inbound_activity(&mut ctx);
                 self.on_event(envelope, view);
                 Ok(())
             }
             ServerFrame::StreamResync { latest_seq } => {
-                disarm_probe_race(ctx.beat, ctx.replacement, ctx.received_at, ctx.allow_disarm);
-                if ctx.allow_disarm && ctx.beat.is_wait_ack() {
-                    *ctx.beat = Beat::Idle(Instant::now() + self.args.timing.heartbeat_interval);
-                }
+                self.ack_inbound_activity(&mut ctx);
                 self.on_stream_resync(latest_seq, view);
                 Ok(())
             }
             ServerFrame::Rejected { error } => Err(SessionEnd::from_rejection(error)),
             ServerFrame::Welcome { .. } => Ok(()),
+        }
+    }
+
+    fn ack_inbound_activity(&self, ctx: &mut InboundContext<'_>) {
+        disarm_probe_race(ctx.beat, ctx.replacement, ctx.received_at, ctx.allow_disarm);
+        if ctx.allow_disarm && ctx.beat.is_wait_ack() {
+            *ctx.beat = Beat::Idle(Instant::now() + self.args.timing.heartbeat_interval);
         }
     }
 

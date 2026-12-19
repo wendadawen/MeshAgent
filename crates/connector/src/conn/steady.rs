@@ -76,15 +76,10 @@ impl ProbeState {
                 return Ok(());
             }
             if io.hb_sent_at(p.hb_seq).is_none() {
-                p.is_probe = true;
-                p.deadline = p.deadline.min(now + probe_limit);
-                p.race_at = Some(now + race_delay);
-                p.fresh_after = None;
+                promote_to_probe(p, now + probe_limit, Some(now + race_delay));
                 return Ok(());
             }
         }
-        let (token_ts, hb_seq) = next_hb_token(&mut self.last_hb_ts, &mut self.next_hb_seq);
-        send_heartbeat(&io.heartbeat, token_ts, hb_seq)?;
         let sent_at = Instant::now();
         let next_deadline = if force_refresh {
             sent_at + probe_limit
@@ -94,21 +89,49 @@ impl ProbeState {
                 _ => sent_at + probe_limit,
             }
         };
+        self.send_beat(
+            io,
+            sent_at,
+            next_deadline,
+            true,
+            Some(sent_at + race_delay),
+            force_refresh.then_some(sent_at),
+        )
+    }
+
+    fn send_beat(
+        &mut self,
+        io: &ConnIo,
+        sent_at: Instant,
+        deadline: Instant,
+        is_probe: bool,
+        race_at: Option<Instant>,
+        fresh_after: Option<Instant>,
+    ) -> Result<(), SessionEnd> {
+        let (token_ts, hb_seq) = next_hb_token(&mut self.last_hb_ts, &mut self.next_hb_seq);
+        send_heartbeat(&io.heartbeat, token_ts, hb_seq)?;
         let progress_mark = io.last_write_progress().unwrap_or(sent_at);
         self.beat = Beat::Pending(PendingBeat {
-            deadline: next_deadline,
+            deadline,
             token_ts,
             hb_seq,
             sent_at,
             progress_mark,
             stalled_extended: false,
             wired: false,
-            is_probe: true,
-            race_at: Some(sent_at + race_delay),
-            fresh_after: force_refresh.then_some(sent_at),
+            is_probe,
+            race_at,
+            fresh_after,
         });
         Ok(())
     }
+}
+
+fn promote_to_probe(p: &mut PendingBeat, deadline_cap: Instant, race_at: Option<Instant>) {
+    p.is_probe = true;
+    p.deadline = p.deadline.min(deadline_cap);
+    p.race_at = race_at;
+    p.fresh_after = None;
 }
 
 impl ConnMachine {
@@ -221,36 +244,21 @@ impl ConnMachine {
                     }
                 }
                 Wake::ReplacementDone(Ok(ready)) => {
-                    let old_io = std::mem::replace(io, ready.io);
-                    old_io.deactivate_frames();
-                    let frame_gen = self.args.frames.activate_conn(&hub_id);
-                    io.activate_frames(frame_gen);
-                    reap_abandoned(pending, &self.args.frames, &hub_id);
-                    let old_pending = std::mem::take(pending);
-                    if old_pending.is_empty() {
-                        retire_dead_conn(old_io, old_pending, &self.args.frames, &hub_id);
-                    } else {
-                        spawn_drain_healthy_conn(
-                            &mut drain_tasks,
-                            old_io,
-                            old_pending,
-                            Arc::clone(&self.args.frames),
-                            hub_id.clone(),
-                            probe_limit.min(REPLACEMENT_DRAIN_CAP),
-                        );
-                    }
                     probe.switchback_task = None;
-                    self.apply_swapped_view(&mut view, ready.view, ready.aligned_last_seq);
-                    let swapped_at = Instant::now();
-                    last_inbound_at = swapped_at;
-                    probe.beat = Beat::Idle(swapped_at + self.args.timing.heartbeat_interval);
-                    if view.via == ConnectionVia::Relay {
-                        self.switchback
-                            .on_entered_relay(swapped_at, &self.args.timing);
-                    } else {
-                        self.switchback.on_entered_lan();
-                    }
-                    self.publish_connected(&view);
+                    let mode = SwapMode::Replacement {
+                        drain_timeout: probe_limit.min(REPLACEMENT_DRAIN_CAP),
+                    };
+                    last_inbound_at = self.swap_ready_conn(
+                        ready,
+                        SwapTarget {
+                            io,
+                            pending,
+                            view: &mut view,
+                            probe: &mut probe,
+                            drain_tasks: &mut drain_tasks,
+                        },
+                        mode,
+                    );
                 }
                 Wake::ReplacementDone(Err(ReplacementErr::Rejected(error))) => {
                     break SessionEnd::from_rejection(error);
@@ -259,27 +267,17 @@ impl ConnMachine {
                     tracing::debug!(hub = %hub_id, %message, "唤醒替代建连失败，继续等待原连接探活结果");
                 }
                 Wake::SwitchbackDone(Ok(ready)) => {
-                    let old_io = std::mem::replace(io, ready.io);
-                    old_io.deactivate_frames();
-                    let frame_gen = self.args.frames.activate_conn(&hub_id);
-                    io.activate_frames(frame_gen);
-                    reap_abandoned(pending, &self.args.frames, &hub_id);
-                    let old_pending = std::mem::take(pending);
-                    spawn_drain_healthy_conn(
-                        &mut drain_tasks,
-                        old_io,
-                        old_pending,
-                        Arc::clone(&self.args.frames),
-                        hub_id.clone(),
-                        self.args.timing.request_timeout,
+                    last_inbound_at = self.swap_ready_conn(
+                        ready,
+                        SwapTarget {
+                            io,
+                            pending,
+                            view: &mut view,
+                            probe: &mut probe,
+                            drain_tasks: &mut drain_tasks,
+                        },
+                        SwapMode::Switchback,
                     );
-                    self.apply_swapped_view(&mut view, ready.view, ready.aligned_last_seq);
-                    let swapped_at = Instant::now();
-                    last_inbound_at = swapped_at;
-                    probe.beat = Beat::Idle(swapped_at + self.args.timing.heartbeat_interval);
-                    self.switchback
-                        .on_switched_to_lan(swapped_at, &self.args.timing);
-                    self.publish_connected(&view);
                 }
                 Wake::SwitchbackDone(Err(
                     ReplacementErr::Transient(message)
@@ -403,25 +401,17 @@ impl ConnMachine {
                             }
                         }
                         Beat::Idle(next) if tick >= *next => {
-                            let (token_ts, hb_seq) =
-                                next_hb_token(&mut probe.last_hb_ts, &mut probe.next_hb_seq);
-                            if let Err(end) = send_heartbeat(&io.heartbeat, token_ts, hb_seq) {
+                            if let Err(end) = probe.send_beat(
+                                io,
+                                tick,
+                                tick + self.args.timing.heartbeat_timeout,
+                                false,
+                                None,
+                                None,
+                            ) {
                                 break end;
                             }
                             sent_hb = true;
-                            let progress_mark = io.last_write_progress().unwrap_or(tick);
-                            probe.beat = Beat::Pending(PendingBeat {
-                                deadline: tick + self.args.timing.heartbeat_timeout,
-                                token_ts,
-                                hb_seq,
-                                sent_at: tick,
-                                progress_mark,
-                                stalled_extended: false,
-                                wired: false,
-                                is_probe: false,
-                                race_at: None,
-                                fresh_after: None,
-                            });
                         }
                         _ => {}
                     }
@@ -435,30 +425,14 @@ impl ConnMachine {
                         match &mut probe.beat {
                             Beat::Pending(p) => {
                                 // 复用既有在途心跳令牌，仅收紧截止窗口而不覆写 `token_ts`/`hb_seq` 丢弃旧回执。
-                                p.is_probe = true;
-                                p.deadline = p.deadline.min(tick + probe_limit);
-                                p.race_at = None;
-                                p.fresh_after = None;
+                                promote_to_probe(p, tick + probe_limit, None);
                             }
                             Beat::Idle(_) => {
-                                let (token_ts, hb_seq) =
-                                    next_hb_token(&mut probe.last_hb_ts, &mut probe.next_hb_seq);
-                                if let Err(end) = send_heartbeat(&io.heartbeat, token_ts, hb_seq) {
+                                if let Err(end) =
+                                    probe.send_beat(io, tick, tick + probe_limit, true, None, None)
+                                {
                                     break end;
                                 }
-                                let progress_mark = io.last_write_progress().unwrap_or(tick);
-                                probe.beat = Beat::Pending(PendingBeat {
-                                    deadline: tick + probe_limit,
-                                    token_ts,
-                                    hb_seq,
-                                    sent_at: tick,
-                                    progress_mark,
-                                    stalled_extended: false,
-                                    wired: false,
-                                    is_probe: true,
-                                    race_at: None,
-                                    fresh_after: None,
-                                });
                             }
                         }
                     } else if switchback_at.is_some_and(|at| tick >= at)
@@ -488,6 +462,65 @@ impl ConnMachine {
         }
         end
     }
+
+    fn swap_ready_conn(
+        &mut self,
+        ready: super::probe::ReadyConn,
+        target: SwapTarget<'_>,
+        mode: SwapMode,
+    ) -> Instant {
+        let hub_id = self.hub_id().to_owned();
+        let old_io = std::mem::replace(target.io, ready.io);
+        old_io.deactivate_frames();
+        let frame_gen = self.args.frames.activate_conn(&hub_id);
+        target.io.activate_frames(frame_gen);
+        reap_abandoned(target.pending, &self.args.frames, &hub_id);
+        let old_pending = std::mem::take(target.pending);
+        let drain_timeout = match mode {
+            SwapMode::Replacement { drain_timeout } => drain_timeout,
+            SwapMode::Switchback => self.args.timing.request_timeout,
+        };
+        if matches!(mode, SwapMode::Replacement { .. }) && old_pending.is_empty() {
+            retire_dead_conn(old_io, old_pending, &self.args.frames, &hub_id);
+        } else {
+            spawn_drain_healthy_conn(
+                target.drain_tasks,
+                old_io,
+                old_pending,
+                Arc::clone(&self.args.frames),
+                hub_id,
+                drain_timeout,
+            );
+        }
+        self.apply_swapped_view(target.view, ready.view, ready.aligned_last_seq);
+        let swapped_at = Instant::now();
+        target.probe.beat = Beat::Idle(swapped_at + self.args.timing.heartbeat_interval);
+        match mode {
+            SwapMode::Switchback => self
+                .switchback
+                .on_switched_to_lan(swapped_at, &self.args.timing),
+            SwapMode::Replacement { .. } if target.view.via == ConnectionVia::Relay => {
+                self.switchback
+                    .on_entered_relay(swapped_at, &self.args.timing);
+            }
+            SwapMode::Replacement { .. } => self.switchback.on_entered_lan(),
+        }
+        self.publish_connected(target.view);
+        swapped_at
+    }
+}
+
+struct SwapTarget<'a> {
+    io: &'a mut ConnIo,
+    pending: &'a mut Pending,
+    view: &'a mut LiveView,
+    probe: &'a mut ProbeState,
+    drain_tasks: &'a mut JoinSet<()>,
+}
+
+enum SwapMode {
+    Replacement { drain_timeout: Duration },
+    Switchback,
 }
 
 #[cfg(test)]

@@ -1,14 +1,12 @@
 //! 移动端暴露给共享前端的原生指令（与 `clients/ui/src/bridge/interface.ts` 严格对齐）。
 //!
-//! 通用 Hub 操作直接委托给 `mesh_connector::HubClient`，此处仅保留移动端通知同步与认领。
+//! 通用 Hub 操作与 HTML 预览经 `clients/tauri_shared.rs` 复用，此处仅保留移动端通知同步与认领。
 
 use std::sync::Arc;
 
+use mesh_connector::HubClient;
 use mesh_connector::notify::{NotifyEngine, NotifyPrefs, NotifyTarget};
-use mesh_connector::{
-    ConnectionState, HtmlPreviewHandle, HtmlPreviewStore, HubClient, HubEntry, HubNetworkPatch,
-};
-use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply};
+use mesh_protocol::Reply;
 use tauri::State;
 
 use crate::notify::ActiveSessionTracker;
@@ -18,8 +16,6 @@ pub struct MobileState {
     pub notifier: Arc<NotifyEngine>,
     pub active_session: Arc<ActiveSessionTracker>,
 }
-
-type CommandResult<T> = Result<T, ErrorPayload>;
 
 fn default_mobile_name() -> String {
     #[cfg(target_os = "android")]
@@ -32,76 +28,30 @@ fn default_mobile_name() -> String {
     }
 }
 
-#[tauri::command]
-pub async fn mesh_list_hubs(state: State<'_, MobileState>) -> CommandResult<Vec<HubEntry>> {
-    state.client.list_hubs().await
+impl crate::tauri_shared::HubShellState for MobileState {
+    fn client(&self) -> &HubClient {
+        &self.client
+    }
+    fn default_device_name() -> String {
+        default_mobile_name()
+    }
+    fn before_remove_hub(&self, hub_id: &str) {
+        self.active_session.clear_hub(hub_id);
+        self.notifier.clear_hub(hub_id);
+    }
+    fn after_remove_hub(&self, hub_id: &str) {
+        // 停机窗口期间连接任务仍可能吐出残留事件并回填通知状态，移除完成后再清一次彻底兜底。
+        self.notifier.clear_hub(hub_id);
+    }
+    fn observe_reply(&self, hub_id: &str, reply: &Reply) {
+        self.notifier.observe_reply(hub_id, reply);
+    }
+    fn take_pending_notification(&self) -> Option<NotifyTarget> {
+        self.notifier.take_pending()
+    }
 }
 
-#[tauri::command]
-pub async fn mesh_pair_hub(
-    state: State<'_, MobileState>,
-    code: String,
-    device_name: Option<String>,
-) -> CommandResult<HubEntry> {
-    state
-        .client
-        .pair_hub(&code, device_name.as_deref(), default_mobile_name)
-        .await
-}
-
-#[tauri::command]
-pub async fn mesh_remove_hub(state: State<'_, MobileState>, hub_id: String) -> CommandResult<()> {
-    state.active_session.clear_hub(&hub_id);
-    state.notifier.clear_hub(&hub_id);
-    let res = state.client.remove_hub(&hub_id).await;
-    // 停机窗口期间连接任务仍可能吐出残留事件并回填通知状态，移除完成后再清一次彻底兜底。
-    state.notifier.clear_hub(&hub_id);
-    res
-}
-
-#[tauri::command]
-pub async fn mesh_update_hub_network(
-    state: State<'_, MobileState>,
-    hub_id: String,
-    patch: HubNetworkPatch,
-) -> CommandResult<HubEntry> {
-    state.client.update_hub_network(&hub_id, patch).await
-}
-
-#[tauri::command]
-pub async fn mesh_connect(state: State<'_, MobileState>, hub_id: String) -> CommandResult<()> {
-    state.client.connect(&hub_id).await
-}
-
-#[tauri::command]
-pub async fn mesh_disconnect(state: State<'_, MobileState>, hub_id: String) -> CommandResult<()> {
-    state.client.disconnect(&hub_id).await
-}
-
-#[tauri::command]
-pub async fn mesh_hub_state(
-    state: State<'_, MobileState>,
-    hub_id: String,
-) -> CommandResult<ConnectionState> {
-    Ok(state.client.hub_state(&hub_id).await)
-}
-
-#[tauri::command]
-pub async fn mesh_send_command(
-    state: State<'_, MobileState>,
-    hub_id: String,
-    command: Command,
-) -> CommandResult<Reply> {
-    let reply = state.client.send_command(&hub_id, command).await?;
-    state.notifier.observe_reply(&hub_id, &reply);
-    Ok(reply)
-}
-
-/// 认领移动端冷启动期间暂存的通知点击定位目标，同时标记前端已就绪。
-#[tauri::command]
-pub fn mesh_take_pending_notification(state: State<'_, MobileState>) -> Option<NotifyTarget> {
-    state.notifier.take_pending()
-}
+crate::tauri_shared::define_shared_hub_commands!(MobileState);
 
 /// 同步前端通知开关到移动端原生通知器。
 #[tauri::command]
@@ -128,21 +78,4 @@ pub fn mesh_set_active_session(
     state
         .active_session
         .set(hub_id.as_deref(), session_id.as_deref());
-}
-
-/// 登记本地 HTML 预览文档并返回隔离协议 URL（与主窗口严格 CSP 解耦，允许单文件 HTML 内联脚本）。
-#[tauri::command]
-pub fn mesh_register_html_preview(
-    state: State<'_, Arc<HtmlPreviewStore>>,
-    html: String,
-) -> CommandResult<HtmlPreviewHandle> {
-    state
-        .register(html)
-        .map_err(|detail| ErrorPayload::new(ErrorCode::InvalidInput, detail))
-}
-
-/// 注销不再使用的本地 HTML 预览文档，释放内存。
-#[tauri::command]
-pub fn mesh_revoke_html_preview(state: State<'_, Arc<HtmlPreviewStore>>, id: String) {
-    state.revoke(&id);
 }

@@ -9,9 +9,9 @@ use std::path::PathBuf;
 use mesh_connector::BRIDGE_EVENT_NAME;
 use mesh_protocol::{ErrorCode, ErrorPayload};
 use mesh_updater::{
-    EMBEDDED_PUBKEY, SetUpdateConfigInput, UPDATES_CACHE_DIR, UpdateStateDto, UpdaterConfigDto,
-    UpdaterCore, VerifiedAndroidRelease, apply_config_in_dir, check_android_update,
-    cleanup_stale_apks, download_verified_apk, github_repo, load_config_in_dir, read_config_dto,
+    EMBEDDED_PUBKEY, UPDATES_CACHE_DIR, UpdateStateDto, UpdaterCore, VerifiedAndroidRelease,
+    check_android_update, cleanup_stale_apks, download_verified_apk, github_repo,
+    load_config_in_dir,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -19,10 +19,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 pub type UpdaterState = UpdaterCore<VerifiedAndroidRelease>;
 
 fn publish(app: &AppHandle, state: &UpdaterState, next: UpdateStateDto) -> UpdateStateDto {
-    state.publish(next, |event| {
-        let _ = app.emit(BRIDGE_EVENT_NAME, event);
-    })
+    crate::tauri_shared::publish_update_state(app, state, next)
 }
+
+crate::tauri_shared::define_shared_updater_commands!(UpdaterState);
 
 fn apk_cache_dir(app: &AppHandle) -> Option<PathBuf> {
     app.path()
@@ -40,34 +40,6 @@ pub fn spawn_startup_cleanup(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         cleanup_stale_apks(&dir, &current).await;
     });
-}
-
-#[tauri::command]
-pub fn mesh_update_state(app: AppHandle, state: State<'_, UpdaterState>) -> UpdateStateDto {
-    state.snapshot(&app.package_info().version.to_string())
-}
-
-#[tauri::command]
-pub async fn mesh_update_config(app: AppHandle) -> UpdaterConfigDto {
-    let dir = app.path().app_data_dir().ok();
-    read_config_dto(dir.as_deref()).await
-}
-
-#[tauri::command]
-pub async fn mesh_set_update_config(
-    app: AppHandle,
-    input: SetUpdateConfigInput,
-) -> Result<UpdaterConfigDto, ErrorPayload> {
-    let dir = app.path().app_data_dir().ok();
-    apply_config_in_dir(dir.as_deref(), input)
-        .await
-        .map_err(|err| {
-            err.into_coded(
-                ErrorCode::InvalidInput,
-                ErrorCode::Storage,
-                ErrorPayload::new,
-            )
-        })
 }
 
 #[tauri::command]

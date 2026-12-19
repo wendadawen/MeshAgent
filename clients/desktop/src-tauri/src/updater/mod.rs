@@ -12,11 +12,10 @@ use mesh_protocol::{ErrorCode, ErrorPayload};
 #[cfg(windows)]
 use mesh_updater::load_install_record_in_dir;
 use mesh_updater::{
-    EMBEDDED_PUBKEY, SetUpdateConfigInput, UpdateStateDto, UpdaterConfig, UpdaterConfigDto,
-    UpdaterCore, apply_config_in_dir, apply_mirror_prefix, build_check_attempts,
-    build_download_attempts, desktop_default_endpoint, download_progress_pct,
+    EMBEDDED_PUBKEY, UpdateStateDto, UpdaterConfig, UpdaterCore, apply_mirror_prefix,
+    build_check_attempts, build_download_attempts, desktop_default_endpoint, download_progress_pct,
     is_allowed_endpoint_download, is_same_version, load_config_in_dir, now_unix_ms,
-    read_config_dto, record_install_attempt_in_dir, system_proxy_url,
+    record_install_attempt_in_dir, system_proxy_url,
 };
 pub use schedule::{notify_window_resumed, start_background_scheduler};
 use tauri::{AppHandle, Emitter, Manager, State, Url};
@@ -51,11 +50,44 @@ impl PendingUpdate {
 
     fn ready_summary(&self) -> Option<(String, Option<String>)> {
         if self.ready_file.as_ref().is_some_and(|c| c.path.is_file()) {
-            let notes = self.update.body.clone().filter(|s| !s.trim().is_empty());
-            Some((self.update.version.clone(), notes))
+            Some((self.update.version.clone(), release_notes(&self.update)))
         } else {
             None
         }
+    }
+}
+
+pub(crate) fn release_notes(update: &Update) -> Option<String> {
+    update.body.clone().filter(|s| !s.trim().is_empty())
+}
+
+pub(crate) fn replace_pending(state: &UpdaterState, next: Option<PendingUpdate>) {
+    let keep_path = next
+        .as_ref()
+        .and_then(|item| item.ready_file.as_ref().map(|c| c.path.clone()));
+    if let Some(old) = state.take_pending()
+        && old.ready_file.as_ref().map(|c| &c.path) != keep_path.as_ref()
+    {
+        remove_cache_file(old.ready_file);
+    }
+    state.set_pending(next);
+}
+
+pub(crate) async fn cache_downloaded_bytes(
+    cache_dir: std::path::PathBuf,
+    version: String,
+    bytes: Vec<u8>,
+) -> (Vec<u8>, Result<CachedUpdateFile, String>) {
+    let bytes_for_hash = bytes;
+    let res = tokio::task::spawn_blocking(move || {
+        let saved = write_update_cache(&cache_dir, &version, &bytes_for_hash)
+            .map_err(|err| format!("写入更新缓存失败: {err}"));
+        (bytes_for_hash, saved)
+    })
+    .await;
+    match res {
+        Ok(pair) => pair,
+        Err(err) => (Vec::new(), Err(format!("写入更新缓存任务异常: {err}"))),
     }
 }
 
@@ -67,10 +99,10 @@ pub(crate) fn publish(
     state: &UpdaterState,
     next: UpdateStateDto,
 ) -> UpdateStateDto {
-    state.publish(next, |event| {
-        let _ = app.emit(BRIDGE_EVENT_NAME, event);
-    })
+    crate::tauri_shared::publish_update_state(app, state, next)
 }
+
+crate::tauri_shared::define_shared_updater_commands!(UpdaterState);
 
 fn fail(
     app: &AppHandle,
@@ -139,13 +171,17 @@ pub(crate) async fn download_update_bytes(
             )
             .await
         {
-            Ok(bytes) => return Ok(bytes),
+            Ok(bytes) => {
+                update.download_url = original_url;
+                return Ok(bytes);
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "更新包下载尝试失败，切换下一个地址");
                 last_error = Some(err.to_string());
             }
         }
     }
+    update.download_url = original_url;
     Err(last_error.unwrap_or_else(|| "下载更新包失败".into()))
 }
 
@@ -184,34 +220,6 @@ async fn try_check_source(
         return Err("更新清单中的安装包地址不属于官方发布仓库".into());
     }
     Ok(found)
-}
-
-#[tauri::command]
-pub fn mesh_update_state(app: AppHandle, state: State<'_, UpdaterState>) -> UpdateStateDto {
-    state.snapshot(&app.package_info().version.to_string())
-}
-
-#[tauri::command]
-pub async fn mesh_update_config(app: AppHandle) -> UpdaterConfigDto {
-    let dir = app.path().app_data_dir().ok();
-    read_config_dto(dir.as_deref()).await
-}
-
-#[tauri::command]
-pub async fn mesh_set_update_config(
-    app: AppHandle,
-    input: SetUpdateConfigInput,
-) -> Result<UpdaterConfigDto, ErrorPayload> {
-    let dir = app.path().app_data_dir().ok();
-    apply_config_in_dir(dir.as_deref(), input)
-        .await
-        .map_err(|err| {
-            err.into_coded(
-                ErrorCode::InvalidInput,
-                ErrorCode::Storage,
-                ErrorPayload::new,
-            )
-        })
 }
 
 #[tauri::command]
@@ -280,14 +288,12 @@ pub async fn mesh_update_check(
         }
     };
     let Some(update) = maybe_update else {
-        if let Some(old) = state.take_pending() {
-            remove_cache_file(old.ready_file);
-        }
+        replace_pending(&state, None);
         return Ok(publish(&app, &state, UpdateStateDto::UpToDate { current }));
     };
 
     let version = update.version.clone();
-    let notes = update.body.clone().filter(|s| !s.trim().is_empty());
+    let notes = release_notes(&update);
     // 同版本已在后台静默预下载落盘就绪时，保留缓存文件并直接回到 Ready 态。
     if state.with_pending(|p| p.is_some_and(|item| item.is_ready_for(&version))) {
         return Ok(publish(
@@ -300,14 +306,14 @@ pub async fn mesh_update_check(
             },
         ));
     }
-    if let Some(old) = state.take_pending() {
-        remove_cache_file(old.ready_file);
-    }
-    state.set_pending(Some(PendingUpdate {
-        update,
-        winning_prefix,
-        ready_file: None,
-    }));
+    replace_pending(
+        &state,
+        Some(PendingUpdate {
+            update,
+            winning_prefix,
+            ready_file: None,
+        }),
+    );
     Ok(publish(
         &app,
         &state,
@@ -518,14 +524,8 @@ async fn load_or_download_bytes(
     let Some(cache_dir) = update_cache_dir(ctx.app) else {
         return Ok(bytes);
     };
-    let ver = ctx.version.to_owned();
-    let (bytes, saved) = tokio::task::spawn_blocking(move || {
-        let saved = write_update_cache(&cache_dir, &ver, &bytes).ok();
-        (bytes, saved)
-    })
-    .await
-    .map_err(|err| format!("写入更新缓存任务异常: {err}"))?;
-    if let Some(cached) = saved {
+    let (bytes, saved) = cache_downloaded_bytes(cache_dir, ctx.version.to_owned(), bytes).await;
+    if let Ok(cached) = saved {
         *ready_file = Some(cached);
     }
     Ok(bytes)

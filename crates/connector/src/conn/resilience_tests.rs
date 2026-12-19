@@ -1,22 +1,19 @@
 //! 弱网秒连、在途静默探活、抖动退避唤醒清零与稳态「中继 → 局域网」回切确定性回归测试。
 
-#[path = "resilience_harness_tests.rs"]
-mod harness;
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use mesh_protocol::{ClientFrame, Command, Reply, RpcResult, ServerFrame};
+use mesh_protocol::{ClientFrame, Command, Event, EventEnvelope, Reply, RpcResult, ServerFrame};
 use mesh_transport::Dialer;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::Notify;
 use tokio::time::timeout;
 
-use self::harness::{
-    BOUND, DialStep, ScriptedDialer, TestConn, auto_config, finish_hello, lan_config, mock_pair,
-    spawn_test_conn, wait_state,
+use super::super::ConnTiming;
+use crate::conn::test_harness::{
+    BOUND, DialStep, ScriptedDialer, TestConn, auto_config, connect_and_ack, empty_links_response,
+    finish_hello, lan_config, mock_pair, spawn_test_conn, submit_rpc, wait_state,
 };
-use super::super::{ConnTiming, PendingRpc};
 use crate::traits::{ConnectionState, ConnectionVia, NetworkMode};
 
 #[tokio::test]
@@ -44,17 +41,7 @@ async fn wake_half_open_races_replacement_and_switches_without_disconnect_event(
         ..
     } = spawn_test_conn(dialer, lan_config(), timing);
 
-    finish_hello(&mut peer1, 1).await;
-    wait_state(&mut events, |s| {
-        matches!(s, ConnectionState::Connected { .. })
-    })
-    .await;
-    // 消耗首次自动心跳并回包进入 Idle。
-    let ClientFrame::Heartbeat { ts } = peer1.next_frame().await else {
-        panic!("预期首次心跳");
-    };
-    peer1.send(&ServerFrame::HeartbeatAck { ts });
-    let epoch = state_rx.borrow().1;
+    let epoch = connect_and_ack(&mut peer1, &mut events, &state_rx, 1).await;
 
     // 模拟切前台唤醒，但旧连接半开无任何响应：40ms 后并行替代连接应接管，远早于 10s probe_timeout。
     wake_tx.send_modify(|s| *s = s.wrapping_add(1));
@@ -79,23 +66,11 @@ async fn wake_half_open_races_replacement_and_switches_without_disconnect_event(
     assert!(matches!(next_connected, ConnectionState::Connected { .. }));
 
     // 切换后沿用原 session_epoch 的待发 RPC 必须在新连接上正常送达并获回复。
-    let (reply_tx, reply_rx) = oneshot::channel();
-    rpc_tx
-        .send(PendingRpc {
-            session_epoch: epoch,
-            command: Command::ListLinks,
-            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
-            reply_tx,
-        })
-        .await
-        .expect("提交 RPC");
+    let reply_rx = submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(5)).await;
     let ClientFrame::Request { id, .. } = peer2.next_frame().await else {
         panic!("预期 RPC 路由至新连接");
     };
-    peer2.send(&ServerFrame::Response {
-        id,
-        result: RpcResult::Ok(Box::new(Reply::Links { links: vec![] })),
-    });
+    peer2.send(&empty_links_response(id));
     assert!(matches!(
         timeout(BOUND, reply_rx).await.expect("等待响应"),
         Ok(Ok(Reply::Links { .. }))
@@ -128,21 +103,14 @@ async fn wake_probe_reply_cancels_inflight_replacement_dial() {
     };
     let TestConn {
         mut events,
+        state_rx,
         rpc_tx: _rpc_tx,
         cancel_tx,
         wake_tx,
         join,
         ..
     } = spawn_test_conn(dialer, lan_config(), timing);
-    finish_hello(&mut peer1, 1).await;
-    wait_state(&mut events, |s| {
-        matches!(s, ConnectionState::Connected { .. })
-    })
-    .await;
-    let ClientFrame::Heartbeat { ts } = peer1.next_frame().await else {
-        panic!("预期首次心跳");
-    };
-    peer1.send(&ServerFrame::HeartbeatAck { ts });
+    connect_and_ack(&mut peer1, &mut events, &state_rx, 1).await;
 
     wake_tx.send_modify(|s| *s = s.wrapping_add(1));
     let ClientFrame::Heartbeat { ts: probe_ts } = peer1.next_frame().await else {
@@ -186,27 +154,8 @@ async fn inflight_silent_rpc_triggers_throttled_active_probe() {
         ..
     } = spawn_test_conn(dialer, lan_config(), timing);
 
-    finish_hello(&mut peer1, 1).await;
-    wait_state(&mut events, |s| {
-        matches!(s, ConnectionState::Connected { .. })
-    })
-    .await;
-    let ClientFrame::Heartbeat { ts } = peer1.next_frame().await else {
-        panic!("预期首次心跳");
-    };
-    peer1.send(&ServerFrame::HeartbeatAck { ts });
-    let epoch = state_rx.borrow().1;
-
-    let (reply_tx, reply_rx) = oneshot::channel();
-    rpc_tx
-        .send(PendingRpc {
-            session_epoch: epoch,
-            command: Command::ListLinks,
-            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
-            reply_tx,
-        })
-        .await
-        .expect("提交在途请求");
+    let epoch = connect_and_ack(&mut peer1, &mut events, &state_rx, 1).await;
+    let reply_rx = submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(5)).await;
     let ClientFrame::Request { id, .. } = peer1.next_frame().await else {
         panic!("预期 RPC 请求帧");
     };
@@ -228,10 +177,7 @@ async fn inflight_silent_rpc_triggers_throttled_active_probe() {
         first_probe_at.elapsed()
     );
     peer1.send(&ServerFrame::HeartbeatAck { ts: p2 });
-    peer1.send(&ServerFrame::Response {
-        id,
-        result: RpcResult::Ok(Box::new(Reply::Links { links: vec![] })),
-    });
+    peer1.send(&empty_links_response(id));
     assert!(matches!(
         timeout(BOUND, reply_rx).await.expect("等待响应"),
         Ok(Ok(Reply::Links { .. }))
@@ -326,34 +272,17 @@ async fn relay_steady_auto_switches_back_to_lan_and_drains_inflight_rpc() {
         timing,
     );
 
-    finish_hello(&mut relay_peer, 1).await;
-    wait_state(&mut events, |s| {
-        matches!(
-            s,
-            ConnectionState::Connected {
-                via: ConnectionVia::Relay,
-                ..
-            }
-        )
-    })
-    .await;
-    let ClientFrame::Heartbeat { ts } = relay_peer.next_frame().await else {
-        panic!("预期中继首次心跳");
-    };
-    relay_peer.send(&ServerFrame::HeartbeatAck { ts });
-    let epoch = state_rx.borrow().1;
+    let epoch = connect_and_ack(&mut relay_peer, &mut events, &state_rx, 1).await;
+    assert!(matches!(
+        state_rx.borrow().0,
+        ConnectionState::Connected {
+            via: ConnectionVia::Relay,
+            ..
+        }
+    ));
 
     // 切换前在 Relay 上发出一条在途 RPC，暂不回复，待 LAN 回切完成后再回包验证无丢弃。
-    let (reply_tx, reply_rx) = oneshot::channel();
-    rpc_tx
-        .send(PendingRpc {
-            session_epoch: epoch,
-            command: Command::ListLinks,
-            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
-            reply_tx,
-        })
-        .await
-        .expect("提交中继在途 RPC");
+    let reply_rx = submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(5)).await;
     let ClientFrame::Request {
         id: relay_req_id, ..
     } = relay_peer.next_frame().await
@@ -382,10 +311,7 @@ async fn relay_steady_auto_switches_back_to_lan_and_drains_inflight_rpc() {
     .await;
 
     // 中继上的在途 RPC 依然正常收到回复，随后中继通道被优雅关闭。
-    relay_peer.send(&ServerFrame::Response {
-        id: relay_req_id,
-        result: RpcResult::Ok(Box::new(Reply::Links { links: vec![] })),
-    });
+    relay_peer.send(&empty_links_response(relay_req_id));
     assert!(matches!(
         timeout(BOUND, reply_rx).await.expect("等待中继排空响应"),
         Ok(Ok(Reply::Links { .. }))
@@ -443,8 +369,6 @@ async fn relay_only_mode_never_probes_lan_for_switchback() {
 
 #[tokio::test]
 async fn replacement_cutover_drains_inflight_rpc_and_isolates_frame_slots() {
-    use mesh_protocol::{Event, EventEnvelope};
-
     let dialer = Arc::new(ScriptedDialer::new());
     let (ch1, mut peer1) = mock_pair("old");
     let (ch2, mut peer2) = mock_pair("new");
@@ -468,36 +392,24 @@ async fn replacement_cutover_drains_inflight_rpc_and_isolates_frame_slots() {
         join,
     } = spawn_test_conn(dialer, lan_config(), timing);
 
-    finish_hello(&mut peer1, 1).await;
-    wait_state(&mut events, |s| {
-        matches!(s, ConnectionState::Connected { .. })
-    })
-    .await;
-    let ClientFrame::Heartbeat { ts } = peer1.next_frame().await else {
-        panic!("预期首次心跳");
-    };
-    peer1.send(&ServerFrame::HeartbeatAck { ts });
-    let epoch = state_rx.borrow().1;
+    let epoch = connect_and_ack(&mut peer1, &mut events, &state_rx, 1).await;
 
     // 附着标签页并在旧连接上提交一条高延迟在途 RPC。
-    let (attach_tx, attach_rx) = oneshot::channel();
-    rpc_tx
-        .send(PendingRpc {
-            session_epoch: epoch,
-            command: Command::WebCdpAttach {
-                tab_id: "t1".into(),
-                session_id: "s1".into(),
-                ws_url: String::new(),
-                max_width: 100,
-                max_height: 100,
-                device_scale_factor: None,
-                mobile: None,
-            },
-            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
-            reply_tx: attach_tx,
-        })
-        .await
-        .expect("提交附着");
+    let attach_rx = submit_rpc(
+        &rpc_tx,
+        epoch,
+        Command::WebCdpAttach {
+            tab_id: "t1".into(),
+            session_id: "s1".into(),
+            ws_url: String::new(),
+            max_width: 100,
+            max_height: 100,
+            device_scale_factor: None,
+            mobile: None,
+        },
+        Duration::from_secs(5),
+    )
+    .await;
     let ClientFrame::Request { id: attach_id, .. } = peer1.next_frame().await else {
         panic!("预期附着请求");
     };
@@ -507,16 +419,7 @@ async fn replacement_cutover_drains_inflight_rpc_and_isolates_frame_slots() {
     });
     assert!(matches!(timeout(BOUND, attach_rx).await, Ok(Ok(Ok(_)))));
 
-    let (rpc_reply_tx, rpc_reply_rx) = oneshot::channel();
-    rpc_tx
-        .send(PendingRpc {
-            session_epoch: epoch,
-            command: Command::ListLinks,
-            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
-            reply_tx: rpc_reply_tx,
-        })
-        .await
-        .expect("提交在途 RPC");
+    let rpc_reply_rx = submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(5)).await;
     let ClientFrame::Request { id: slow_id, .. } = peer1.next_frame().await else {
         panic!("预期在途请求");
     };
@@ -556,10 +459,7 @@ async fn replacement_cutover_drains_inflight_rpc_and_isolates_frame_slots() {
 
     // 排空期旧连接晚到的画面帧必须被忽略，但旧连接上的在途 RPC 响应必须安全送达。
     peer1.send(&make_frame("stale-from-old"));
-    peer1.send(&ServerFrame::Response {
-        id: slow_id,
-        result: RpcResult::Ok(Box::new(Reply::Links { links: vec![] })),
-    });
+    peer1.send(&empty_links_response(slow_id));
     assert!(matches!(
         timeout(BOUND, rpc_reply_rx)
             .await

@@ -100,62 +100,114 @@ fn bridge_event_and_connection_state_wire_schemas_match_frontend_contract()
     Ok(())
 }
 
-#[tokio::test]
-async fn run_event_forwarder_syncs_changed_hub_name_to_store()
--> Result<(), Box<dyn std::error::Error>> {
-    use tokio::sync::mpsc;
+struct TempDir(std::path::PathBuf);
 
-    let dir = std::env::temp_dir().join(format!(
-        "mesh-connector-name-sync-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    ));
-    let store = Arc::new(FileHubStore::in_app_dir(&dir));
-    store.save(&HubConfig {
-        hub_id: "h1".into(),
-        name: "旧名称".into(),
-        lan_urls: vec!["ws://127.0.0.1:1/ws".into()],
-        relay_url: None,
-        hub_pub_key: Some("pk-1".into()),
-        token: Some("tok-1".into()),
-        network_mode: NetworkMode::Auto,
-    })?;
-    let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
-    let forward_pool = Arc::clone(&pool);
-    let forward_store = Arc::clone(&store);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TempHubEnv {
+    _dir: TempDir,
+    store: Arc<FileHubStore>,
+    pool: Arc<HubPool>,
+}
+
+impl TempHubEnv {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "mesh-connector-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let store = Arc::new(FileHubStore::in_app_dir(&dir));
+        let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
+        Self {
+            _dir: TempDir(dir),
+            store,
+            pool,
+        }
+    }
+
+    fn save_hub(&self, id: &str, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+        self.store.save(&HubConfig {
+            hub_id: id.into(),
+            name: name.into(),
+            lan_urls: vec!["ws://127.0.0.1:1/ws".into()],
+            relay_url: None,
+            hub_pub_key: Some("pk-1".into()),
+            token: Some("tok-1".into()),
+            network_mode: NetworkMode::Auto,
+        })?;
+        Ok(())
+    }
+
+    async fn close_and_join(
+        self,
+        task: tokio::task::JoinHandle<()>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Self { _dir, store, pool } = self;
+        drop(pool);
+        tokio::time::timeout(Duration::from_secs(2), task).await??;
+        drop(store);
+        Ok(())
+    }
+}
+
+fn connected_state(id: &str, name: &str, latest_seq: u64, latency_ms: u64) -> ConnectionState {
+    ConnectionState::Connected {
+        server: ServerInfo {
+            node_id: id.into(),
+            name: name.into(),
+            version: "0.7.5".into(),
+            platform: "macos".into(),
+            data_dir: "/tmp".into(),
+            log_path: "/tmp/s.log".into(),
+        },
+        link: None,
+        latest_seq,
+        latency_ms: Some(latency_ms),
+        via: ConnectionVia::Lan,
+    }
+}
+
+async fn spawn_forwarder(
+    env: &TempHubEnv,
+) -> (
+    tokio::sync::mpsc::UnboundedReceiver<BridgeEventDto>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
+    let pool = Arc::clone(&env.pool);
+    let store = Arc::clone(&env.store);
     let task = tokio::spawn(async move {
-        run_event_forwarder(forward_pool, forward_store, move |ev| {
+        run_event_forwarder(pool, store, move |ev| {
             let _ = out_tx.send(ev);
         })
         .await;
     });
     tokio::task::yield_now().await;
-    pool.send_test_state(
-        "h1",
-        ConnectionState::Connected {
-            server: ServerInfo {
-                node_id: "h1".into(),
-                name: "新名称".into(),
-                version: "0.7.5".into(),
-                platform: "macos".into(),
-                data_dir: "/tmp".into(),
-                log_path: "/tmp/s.log".into(),
-            },
-            link: None,
-            latest_seq: 1,
-            latency_ms: Some(1),
-            via: ConnectionVia::Lan,
-        },
-    );
+    (out_rx, task)
+}
+
+#[tokio::test]
+async fn run_event_forwarder_syncs_changed_hub_name_to_store()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = TempHubEnv::new("name-sync-test");
+    env.save_hub("h1", "旧名称")?;
+    let (mut out_rx, task) = spawn_forwarder(&env).await;
+    env.pool
+        .send_test_state("h1", connected_state("h1", "新名称", 1, 1));
     let _ = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
         .await?
         .ok_or("未收到连接状态事件")?;
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if store
+            if env
+                .store
                 .list()
                 .ok()
                 .and_then(|list| list.into_iter().find(|h| h.hub_id == "h1"))
@@ -167,40 +219,21 @@ async fn run_event_forwarder_syncs_changed_hub_name_to_store()
         }
     })
     .await?;
-    drop(pool);
-    tokio::time::timeout(Duration::from_secs(2), task).await??;
-    let _ = std::fs::remove_dir_all(&dir);
-    Ok(())
+    env.close_and_join(task).await
 }
 
 #[tokio::test]
 async fn hub_client_runs_store_operations_and_pin_checks_async()
 -> Result<(), Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!(
-        "mesh-connector-bridge-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    ));
-    let store = Arc::new(FileHubStore::in_app_dir(&dir));
-    store.save(&HubConfig {
-        hub_id: "h1".into(),
-        name: "Mac".into(),
-        lan_urls: vec!["ws://127.0.0.1:1/ws".into()],
-        relay_url: None,
-        hub_pub_key: Some("pk-1".into()),
-        token: Some("tok-1".into()),
-        network_mode: NetworkMode::Auto,
-    })?;
-    let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
-    let client = HubClient::new(pool, Arc::clone(&store));
+    let env = TempHubEnv::new("bridge-test");
+    env.save_hub("h1", "Mac")?;
+    let client = HubClient::new(Arc::clone(&env.pool), Arc::clone(&env.store));
 
     let hubs = client.list_hubs().await?;
     assert_eq!(hubs.len(), 1);
     assert_eq!(hubs[0].hub_id, "h1");
-    assert!(store.has_hub("h1"));
-    assert!(!store.has_hub("missing"));
+    assert!(env.store.has_hub("h1"));
+    assert!(!env.store.has_hub("missing"));
     assert!(client.has_pinned_hub("h1", "pk-1").await?);
     assert!(!client.has_pinned_hub("h1", "pk-other").await?);
 
@@ -217,55 +250,25 @@ async fn hub_client_runs_store_operations_and_pin_checks_async()
 
     client.remove_hub("h1").await?;
     assert!(client.list_hubs().await?.is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 
 #[tokio::test]
 async fn run_event_forwarder_replays_snapshots_and_vanished_hubs_after_lag()
 -> Result<(), Box<dyn std::error::Error>> {
-    use tokio::sync::mpsc;
+    let env = TempHubEnv::new("lag-test");
+    let _ = env
+        .pool
+        .insert_test_slot("hub-live", connected_state("hub-live", "在线主机", 9, 2));
+    let _ = env
+        .pool
+        .insert_test_slot("hub-gone", connected_state("hub-gone", "已删主机", 9, 2));
 
-    let dir = std::env::temp_dir().join(format!(
-        "mesh-connector-lag-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    ));
-    let store = Arc::new(FileHubStore::in_app_dir(&dir));
-    let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
-    let connected = |id: &str, name: &str| ConnectionState::Connected {
-        server: ServerInfo {
-            node_id: id.into(),
-            name: name.into(),
-            version: "0.7.5".into(),
-            platform: "macos".into(),
-            data_dir: "/tmp".into(),
-            log_path: "/tmp/s.log".into(),
-        },
-        link: None,
-        latest_seq: 9,
-        latency_ms: Some(2),
-        via: ConnectionVia::Lan,
-    };
-    pool.set_test_slot_state("hub-live", connected("hub-live", "在线主机"));
-    pool.set_test_slot_state("hub-gone", connected("hub-gone", "已删主机"));
-
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
-    let forward_pool = Arc::clone(&pool);
-    let forward_store = Arc::clone(&store);
-    let task = tokio::spawn(async move {
-        run_event_forwarder(forward_pool, forward_store, move |ev| {
-            let _ = out_tx.send(ev);
-        })
-        .await;
-    });
-
-    // 让 forwarder 订阅就绪并消费初始 hub-gone 上线事件（记入 active_hubs）。
-    tokio::task::yield_now().await;
-    pool.send_test_state("hub-gone", connected("hub-gone", "已删主机"));
-    let first = tokio::time::timeout(std::time::Duration::from_secs(2), out_rx.recv())
+    let (mut out_rx, task) = spawn_forwarder(&env).await;
+    // 消费初始 hub-gone 上线事件（记入 active_hubs）。
+    env.pool
+        .send_test_state("hub-gone", connected_state("hub-gone", "已删主机", 9, 2));
+    let first = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
         .await?
         .ok_or("未收到初始状态事件")?;
     assert!(matches!(
@@ -274,13 +277,13 @@ async fn run_event_forwarder_replays_snapshots_and_vanished_hubs_after_lag()
     ));
 
     // 同一轮同步移槽并灌满广播通道，必然让 forwarder 收到真实 RecvError::Lagged。
-    pool.remove_test_slot("hub-gone");
-    pool.broadcast_test_lag("hub-live");
+    env.pool.remove_test_slot("hub-gone");
+    env.pool.broadcast_test_lag("hub-live");
 
     let mut saw_lag = false;
     let mut live_replayed = false;
     let mut gone_replayed = false;
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(ev) = out_rx.recv().await {
             match ev {
                 BridgeEventDto::StreamLagged { hub_id: None } => saw_lag = true,
@@ -307,9 +310,6 @@ async fn run_event_forwarder_replays_snapshots_and_vanished_hubs_after_lag()
         "StreamLagged 后必须为已消失 Hub 补发 Disconnected"
     );
 
-    pool.remove_test_slot("hub-live");
-    drop(pool);
-    tokio::time::timeout(Duration::from_secs(2), task).await??;
-    let _ = std::fs::remove_dir_all(&dir);
-    Ok(())
+    env.pool.remove_test_slot("hub-live");
+    env.close_and_join(task).await
 }

@@ -1,37 +1,21 @@
 //! 断线时拒绝新命令；未发送的旧命令不能转交给下一条连接。
 
+use super::frame_tests::{
+    accept_hello, local_hub, wait_connected, wait_event, wait_reconnecting, welcome,
+};
 use super::*;
 use crate::traits::NetworkMode;
 use std::sync::atomic::AtomicU32;
 use tokio::sync::Notify;
 
-fn welcome() -> ServerFrame {
-    ServerFrame::Welcome {
-        protocol_version: PROTOCOL_VERSION,
-        server: ServerInfo {
-            node_id: "hub-reconn".into(),
-            ..server_info()
-        },
-        latest_seq: 1,
-        link: None,
-    }
-}
-
-async fn wait_event(rx: &mut broadcast::Receiver<HubEvent>, pred: impl Fn(&HubEvent) -> bool) {
-    timeout(Duration::from_secs(2), async {
-        while !pred(&next_event(rx).await) {}
-    })
-    .await
-    .expect("等待连接状态超时");
+fn hub_welcome() -> ServerFrame {
+    welcome("hub-reconn", 1)
 }
 
 #[tokio::test]
 async fn reconnecting_rejects_send_command_and_blocks_stale_epoch_replay() {
-    let kp = Arc::new(NoiseKeypair::generate().expect("kp"));
-    let hub_pub = kp.public_base64();
-    let listener = LanListener::bind("127.0.0.1:0", kp).await.expect("监听");
+    let (listener, config) = local_hub("hub-reconn", "主机").await;
     let dialer: Arc<dyn Dialer> = Arc::new(MeshDialer);
-    let url = format!("ws://{}", listener.local_addr());
 
     let (drop_first_tx, drop_first_rx) = watch::channel(false);
     let (second_arrived_tx, second_arrived_rx) = oneshot::channel::<()>();
@@ -64,7 +48,7 @@ async fn reconnecting_rejects_send_command_and_blocks_stale_epoch_replay() {
                     allow.notified().await;
                 }
                 let _ = read_frame(ch.as_ref()).await;
-                write_frame(ch.as_ref(), &welcome()).await;
+                write_frame(ch.as_ref(), &hub_welcome()).await;
                 if let Some(mut stop) = stop_rx {
                     let _ = stop.wait_for(|v| *v).await;
                     let _ = ch.close().await;
@@ -99,27 +83,8 @@ async fn reconnecting_rejects_send_command_and_blocks_stale_epoch_replay() {
         },
     ));
     let mut events = pool.subscribe();
-    pool.connect(HubConfig {
-        hub_id: "hub-reconn".into(),
-        name: "主机".into(),
-        lan_urls: vec![url],
-        relay_url: None,
-        hub_pub_key: Some(hub_pub),
-        token: Some("tok".into()),
-        network_mode: NetworkMode::LanOnly,
-    })
-    .await
-    .expect("连接");
-    wait_event(&mut events, |ev| {
-        matches!(
-            ev,
-            HubEvent::StateChanged {
-                state: ConnectionState::Connected { .. },
-                ..
-            }
-        )
-    })
-    .await;
+    pool.connect(config).await.expect("连接");
+    wait_connected(&mut events).await;
 
     let (rpc_tx, old_epoch) = {
         let hubs = lock(&pool.hubs);
@@ -167,16 +132,7 @@ async fn reconnecting_rejects_send_command_and_blocks_stale_epoch_replay() {
         .expect("入队旧纪元 RPC");
 
     allow_second.notify_one();
-    wait_event(&mut events, |ev| {
-        matches!(
-            ev,
-            HubEvent::StateChanged {
-                state: ConnectionState::Connected { .. },
-                ..
-            }
-        )
-    })
-    .await;
+    wait_connected(&mut events).await;
     let stale_res = timeout(Duration::from_secs(1), stale_rx)
         .await
         .expect("旧纪元 RPC 应立即失败")
@@ -195,37 +151,9 @@ async fn reconnecting_rejects_send_command_and_blocks_stale_epoch_replay() {
     pool.disconnect("hub-reconn").await.expect("收尾断开");
 }
 
-async fn local_hub() -> (LanListener, HubConfig) {
-    let keys = Arc::new(NoiseKeypair::generate().expect("生成密钥"));
-    let key = keys.public_base64();
-    let listener = LanListener::bind("127.0.0.1:0", keys).await.expect("监听");
-    let config = HubConfig {
-        hub_id: "hub-reconn".into(),
-        name: "主机".into(),
-        lan_urls: vec![format!("ws://{}", listener.local_addr())],
-        relay_url: None,
-        hub_pub_key: Some(key),
-        token: Some("tok".into()),
-        network_mode: NetworkMode::LanOnly,
-    };
-    (listener, config)
-}
-
-async fn accept_hello(listener: &LanListener) -> Box<dyn Channel> {
-    let ch = timeout(Duration::from_secs(2), listener.accept())
-        .await
-        .expect("等待重连超时")
-        .expect("接入");
-    assert!(matches!(
-        read_frame(ch.as_ref()).await,
-        ClientFrame::Hello { .. }
-    ));
-    ch
-}
-
 #[tokio::test]
 async fn transient_handshake_rejections_back_off_until_welcome() {
-    let (listener, config) = local_hub().await;
+    let (listener, config) = local_hub("hub-reconn", "主机").await;
     let pool = HubPool::with_timing(Arc::new(MeshDialer), fast_timing());
     let mut events = pool.subscribe();
     pool.connect(config).await.expect("连接");
@@ -240,25 +168,11 @@ async fn transient_handshake_rejections_back_off_until_welcome() {
     {
         let ch = accept_hello(&listener).await;
         write_frame(ch.as_ref(), &ServerFrame::Rejected { error: code.into() }).await;
-        wait_event(&mut events, |event| {
-            matches!(event, HubEvent::StateChanged {
-                state: ConnectionState::Reconnecting { attempt }, ..
-            } if *attempt as usize == index + 1)
-        })
-        .await;
+        wait_reconnecting(&mut events, (index + 1) as u32).await;
     }
     let ch = accept_hello(&listener).await;
-    write_frame(ch.as_ref(), &welcome()).await;
-    wait_event(&mut events, |event| {
-        matches!(
-            event,
-            HubEvent::StateChanged {
-                state: ConnectionState::Connected { .. },
-                ..
-            }
-        )
-    })
-    .await;
+    write_frame(ch.as_ref(), &hub_welcome()).await;
+    wait_connected(&mut events).await;
     pool.disconnect("hub-reconn").await.expect("断开");
 }
 
@@ -266,7 +180,7 @@ async fn transient_handshake_rejections_back_off_until_welcome() {
 async fn explicit_disconnect_and_removal_publish_final_state_but_replacement_does_not() {
     use crate::{FileHubStore, HubClient};
 
-    let (listener, mut config) = local_hub().await;
+    let (listener, mut config) = local_hub("hub-reconn", "主机").await;
     let dir = std::env::temp_dir().join(format!("mesh-stop-hub-{}", std::process::id()));
     let store = Arc::new(FileHubStore::in_app_dir(&dir));
     store.save(&config).expect("保存主机");
@@ -277,23 +191,14 @@ async fn explicit_disconnect_and_removal_publish_final_state_but_replacement_doe
     for remove in [false, true] {
         client.connect(&id).await.expect("启动连接");
         let first = accept_hello(&listener).await;
-        write_frame(first.as_ref(), &welcome()).await;
-        wait_event(&mut events, |event| {
-            matches!(
-                event,
-                HubEvent::StateChanged {
-                    state: ConnectionState::Connected { .. },
-                    ..
-                }
-            )
-        })
-        .await;
+        write_frame(first.as_ref(), &hub_welcome()).await;
+        wait_connected(&mut events).await;
 
         // 不向前端暴露旧代际退出时的断开状态。
         config.token = Some("新凭证".into());
         pool.connect(config.clone()).await.expect("替换槽位");
         let second = accept_hello(&listener).await;
-        write_frame(second.as_ref(), &welcome()).await;
+        write_frame(second.as_ref(), &hub_welcome()).await;
         wait_event(&mut events, |event| {
             assert!(!matches!(
                 event,
@@ -331,7 +236,7 @@ async fn explicit_disconnect_and_removal_publish_final_state_but_replacement_doe
 async fn client_serializes_removal_and_network_replacement_with_connect() {
     use crate::{FileHubStore, HubClient, HubNetworkPatch};
 
-    let (_listener, config) = local_hub().await;
+    let (_listener, config) = local_hub("hub-reconn", "主机").await;
     let id = &config.hub_id;
     let dir = std::env::temp_dir().join(format!("mesh-lifecycle-{}", std::process::id()));
     let store = Arc::new(FileHubStore::in_app_dir(&dir));
@@ -372,7 +277,7 @@ async fn client_serializes_removal_and_network_replacement_with_connect() {
 
 #[tokio::test]
 async fn stale_wake_during_handshake_does_not_trigger_probe_on_steady_entry() {
-    let (listener, config) = local_hub().await;
+    let (listener, config) = local_hub("hub-reconn", "主机").await;
     let pool = HubPool::with_timing(
         Arc::new(MeshDialer),
         ConnTiming {
@@ -392,17 +297,8 @@ async fn stale_wake_during_handshake_does_not_trigger_probe_on_steady_entry() {
     // 第二次握手期间再次发 wake（落在防抖窗口内，不会打断握手，但会留下未消费的新代际号）。
     let second = accept_hello(&listener).await;
     pool.connect(config.clone()).await.expect("握手期残留唤醒");
-    write_frame(second.as_ref(), &welcome()).await;
-    wait_event(&mut events, |event| {
-        matches!(
-            event,
-            HubEvent::StateChanged {
-                state: ConnectionState::Connected { .. },
-                ..
-            }
-        )
-    })
-    .await;
+    write_frame(second.as_ref(), &hub_welcome()).await;
+    wait_connected(&mut events).await;
 
     // 建连后客户端发首条常规心跳；服务端只回普通 Event 不回 HeartbeatAck：
     // 若陈旧 wake 已排空，客户端处于 Beat::WaitAck 会被 Event 重置为 Idle 并在 40ms 后发出第 2 条心跳；
@@ -427,7 +323,7 @@ async fn stale_wake_during_handshake_does_not_trigger_probe_on_steady_entry() {
 
 #[tokio::test]
 async fn rapid_post_welcome_drop_keeps_backoff_until_min_healthy_duration() {
-    let (listener, config) = local_hub().await;
+    let (listener, config) = local_hub("hub-reconn", "主机").await;
     let pool = HubPool::with_timing(
         Arc::new(MeshDialer),
         ConnTiming {
@@ -445,23 +341,14 @@ async fn rapid_post_welcome_drop_keeps_backoff_until_min_healthy_duration() {
     // 前两次握手拿到 Welcome 后秒断（存活远小于 55ms），attempt 必须递增而非被 Welcome 清零。
     for expected_attempt in [1u32, 2u32] {
         let ch = accept_hello(&listener).await;
-        write_frame(ch.as_ref(), &welcome()).await;
+        write_frame(ch.as_ref(), &hub_welcome()).await;
         let _ = ch.close().await;
-        wait_event(&mut events, |event| {
-            matches!(
-                event,
-                HubEvent::StateChanged {
-                    state: ConnectionState::Reconnecting { attempt },
-                    ..
-                } if *attempt == expected_attempt
-            )
-        })
-        .await;
+        wait_reconnecting(&mut events, expected_attempt).await;
     }
 
     // 第 3 次稳定存活：连续完成 3 轮心跳（t=0, 35ms, 70ms > 55ms）后再断开，退避计数应复位为 1。
     let ch = accept_hello(&listener).await;
-    write_frame(ch.as_ref(), &welcome()).await;
+    write_frame(ch.as_ref(), &hub_welcome()).await;
     for _ in 0..3 {
         let ClientFrame::Heartbeat { ts } = read_frame(ch.as_ref()).await else {
             panic!("预期稳态心跳");
@@ -469,16 +356,7 @@ async fn rapid_post_welcome_drop_keeps_backoff_until_min_healthy_duration() {
         write_frame(ch.as_ref(), &ServerFrame::HeartbeatAck { ts }).await;
     }
     let _ = ch.close().await;
-    wait_event(&mut events, |event| {
-        matches!(
-            event,
-            HubEvent::StateChanged {
-                state: ConnectionState::Reconnecting { attempt: 1 },
-                ..
-            }
-        )
-    })
-    .await;
+    wait_reconnecting(&mut events, 1).await;
     pool.disconnect("hub-reconn").await.expect("断开");
 }
 
@@ -503,7 +381,7 @@ async fn open_channel_and_handshake_abort_immediately_on_network_wake() {
         }
     }
 
-    let (listener, config) = local_hub().await;
+    let (listener, config) = local_hub("hub-reconn", "主机").await;
     let first_started = Arc::new(Notify::new());
     let dialer = Arc::new(StallingFirstDialer {
         calls: AtomicU32::new(0),
@@ -531,16 +409,7 @@ async fn open_channel_and_handshake_abort_immediately_on_network_wake() {
     pool.connect(config).await.expect("握手期切网唤醒");
     let third = accept_hello(&listener).await;
     drop(stalled_handshake);
-    write_frame(third.as_ref(), &welcome()).await;
-    wait_event(&mut events, |event| {
-        matches!(
-            event,
-            HubEvent::StateChanged {
-                state: ConnectionState::Connected { .. },
-                ..
-            }
-        )
-    })
-    .await;
+    write_frame(third.as_ref(), &hub_welcome()).await;
+    wait_connected(&mut events).await;
     pool.disconnect("hub-reconn").await.expect("断开");
 }

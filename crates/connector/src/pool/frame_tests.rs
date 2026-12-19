@@ -1,5 +1,87 @@
 //! 回环验证入站读任务与实际 HubPool 广播：画面只进最新槽，控制事件保序可见。
-use super::*;
+use super::{
+    Arc, Channel, ClientFrame, Command, ConnectionState, Duration, Event, EventEnvelope, HubConfig,
+    HubEvent, HubPool, LanListener, Listener, MeshDialer, NoiseKeypair, PROTOCOL_VERSION, Reply,
+    RpcResult, ServerFrame, ServerInfo, broadcast, next_event, read_frame, server_info, timeout,
+    write_frame,
+};
+
+pub(super) async fn local_hub(hub_id: &str, name: &str) -> (LanListener, HubConfig) {
+    let keys = Arc::new(NoiseKeypair::generate().expect("生成密钥"));
+    let key = keys.public_base64();
+    let listener = LanListener::bind("127.0.0.1:0", keys).await.expect("监听");
+    let config = HubConfig {
+        hub_id: hub_id.into(),
+        name: name.into(),
+        lan_urls: vec![format!("ws://{}", listener.local_addr())],
+        relay_url: None,
+        hub_pub_key: Some(key),
+        token: Some("tok".into()),
+        network_mode: crate::traits::NetworkMode::LanOnly,
+    };
+    (listener, config)
+}
+
+pub(super) async fn accept_hello(listener: &LanListener) -> Box<dyn Channel> {
+    let ch = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .expect("等待连接超时")
+        .expect("接入");
+    assert!(matches!(
+        read_frame(ch.as_ref()).await,
+        ClientFrame::Hello { .. }
+    ));
+    ch
+}
+
+pub(super) fn welcome(node_id: &str, latest_seq: u64) -> ServerFrame {
+    ServerFrame::Welcome {
+        protocol_version: PROTOCOL_VERSION,
+        server: ServerInfo {
+            node_id: node_id.into(),
+            ..server_info()
+        },
+        latest_seq,
+        link: None,
+    }
+}
+
+pub(super) async fn wait_event(
+    rx: &mut broadcast::Receiver<HubEvent>,
+    pred: impl Fn(&HubEvent) -> bool,
+) {
+    timeout(Duration::from_secs(2), async {
+        while !pred(&next_event(rx).await) {}
+    })
+    .await
+    .expect("等待连接状态超时");
+}
+
+pub(super) async fn wait_connected(rx: &mut broadcast::Receiver<HubEvent>) {
+    wait_event(rx, |ev| {
+        matches!(
+            ev,
+            HubEvent::StateChanged {
+                state: ConnectionState::Connected { .. },
+                ..
+            }
+        )
+    })
+    .await;
+}
+
+pub(super) async fn wait_reconnecting(rx: &mut broadcast::Receiver<HubEvent>, expected: u32) {
+    wait_event(rx, |ev| {
+        matches!(
+            ev,
+            HubEvent::StateChanged {
+                state: ConnectionState::Reconnecting { attempt },
+                ..
+            } if *attempt == expected
+        )
+    })
+    .await;
+}
 
 fn web(event: Event) -> ServerFrame {
     ServerFrame::Event {
@@ -48,38 +130,13 @@ async fn reply_after(ch: &dyn Channel, frames: Vec<ServerFrame>) {
 }
 #[tokio::test]
 async fn preview_skips_broadcast_even_before_attach_response_and_disconnect_clears_it() {
-    let kp = Arc::new(NoiseKeypair::generate().unwrap());
-    let key = kp.public_base64();
-    let listener = LanListener::bind("127.0.0.1:0", kp).await.unwrap();
+    let (listener, config) = local_hub("h", "本机").await;
     let pool = HubPool::new(Arc::new(MeshDialer));
     let mut notifications = pool.subscribe();
-    pool.connect(HubConfig {
-        hub_id: "h".into(),
-        name: "本机".into(),
-        lan_urls: vec![format!("ws://{}", listener.local_addr())],
-        relay_url: None,
-        hub_pub_key: Some(key),
-        token: Some("tok".into()),
-        network_mode: Default::default(),
-    })
-    .await
-    .unwrap();
-    let ch = timeout(Duration::from_secs(3), listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    pool.connect(config).await.unwrap();
+    let ch = accept_hello(&listener).await;
     let ch = ch.as_ref();
-    assert!(matches!(read_frame(ch).await, ClientFrame::Hello { .. }));
-    write_frame(
-        ch,
-        &ServerFrame::Welcome {
-            protocol_version: PROTOCOL_VERSION,
-            server: server_info(),
-            latest_seq: 0,
-            link: None,
-        },
-    )
-    .await;
+    write_frame(ch, &welcome("node-1", 0)).await;
     let attach = Command::WebCdpAttach {
         session_id: "s".into(),
         tab_id: "tab".into(),

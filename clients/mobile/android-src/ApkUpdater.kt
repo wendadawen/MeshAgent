@@ -6,7 +6,6 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
-import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.webkit.WebView
@@ -15,12 +14,8 @@ import androidx.core.content.FileProvider
 import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Android 极简本地 APK 安装器：
@@ -203,14 +198,9 @@ class ApkUpdater(
 
     private fun launchSystemInstaller(apk: File): String {
         if (destroyed) return "页面已关闭"
-        val error = AtomicReference("")
-        val latch = CountDownLatch(1)
-        activity.runOnUiThread {
+        return runOnUiThreadBlocking(activity, 5_000L, "页面已关闭", "调起系统安装器超时") {
+            if (destroyed) return@runOnUiThreadBlocking "页面已关闭"
             try {
-                if (destroyed || activity.isFinishing || activity.isDestroyed) {
-                    error.set("页面已关闭")
-                    return@runOnUiThread
-                }
                 val authority = "${activity.packageName}.apkupdate.fileprovider"
                 val uri = FileProvider.getUriForFile(activity, authority, apk)
                 val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -218,19 +208,11 @@ class ApkUpdater(
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 activity.startActivity(intent)
+                ""
             } catch (err: Exception) {
-                error.set("无法调起系统安装器：${err.message ?: "未知错误"}")
-            } finally {
-                latch.countDown()
+                "无法调起系统安装器：${err.message ?: "未知错误"}"
             }
         }
-        val completed = try {
-            latch.await(5, TimeUnit.SECONDS)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            false
-        }
-        return if (completed) error.get() else "调起系统安装器超时"
     }
 
     private fun canInstallPackages(): Boolean =
@@ -238,39 +220,20 @@ class ApkUpdater(
 
     private fun openUnknownSourcesSettings(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
-        if (destroyed || activity.isFinishing || activity.isDestroyed) return false
-        val opened = AtomicBoolean(false)
-        val open = {
-            if (!destroyed && !activity.isFinishing && !activity.isDestroyed) {
-                val intent = Intent(
-                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:${activity.packageName}"),
-                )
-                try {
-                    activity.startActivity(intent)
-                    opened.set(true)
-                } catch (err: Exception) {
-                    Log.w(TAG, "无法打开安装未知应用权限设置页: ${err.message}", err)
-                }
-            }
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            open()
-            return opened.get()
-        }
-        val latch = CountDownLatch(1)
-        activity.runOnUiThread {
+        if (destroyed) return false
+        return runOnUiThreadBlocking(activity, 5_000L, false, false) {
+            if (destroyed) return@runOnUiThreadBlocking false
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${activity.packageName}"),
+            )
             try {
-                open()
-            } finally {
-                latch.countDown()
+                activity.startActivity(intent)
+                true
+            } catch (err: Exception) {
+                Log.w(TAG, "无法打开安装未知应用权限设置页: ${err.message}", err)
+                false
             }
-        }
-        return try {
-            latch.await(5, TimeUnit.SECONDS) && opened.get()
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            false
         }
     }
 }

@@ -15,10 +15,7 @@ use mesh_updater::{
 use tauri::{AppHandle, Manager};
 use tokio::sync::{Notify, watch};
 
-use super::cache::{
-    CachedUpdateFile, check_install_location_writable, cleanup_stale_update_cache,
-    remove_cache_file, update_cache_dir, write_update_cache,
-};
+use super::cache::{check_install_location_writable, cleanup_stale_update_cache, update_cache_dir};
 use super::{
     PendingUpdate, UpdaterState, check_sources, configured_endpoints, download_update_bytes,
     is_configured, publish,
@@ -133,26 +130,6 @@ pub(crate) fn should_trigger_resume(now_ms: u64, last_check_ms: u64, started_ms:
         return false;
     }
     last_check_ms == 0 || now_ms.saturating_sub(last_check_ms) >= RESUME_THROTTLE_MS
-}
-
-/// 将静默预下载落盘的结果转换为待发布状态。
-pub(crate) fn apply_prefetch_result(
-    current: String,
-    version: String,
-    notes: Option<String>,
-    result: Result<CachedUpdateFile, String>,
-) -> (Option<CachedUpdateFile>, Option<UpdateStateDto>) {
-    match result {
-        Ok(cached) => (
-            Some(cached),
-            Some(UpdateStateDto::Ready {
-                current,
-                version,
-                notes,
-            }),
-        ),
-        Err(_) => (None, None),
-    }
 }
 
 /// 在桌面端 `setup()` 阶段同步核对启动期 `install_record`、清理旧缓存并启动后台静默更新调度。
@@ -280,7 +257,7 @@ async fn run_silent_check_and_prefetch(app: &AppHandle, handle: &SchedulerHandle
     handle.last_check_ms.store(now_unix_ms(), Ordering::Relaxed);
 
     let version = update.version.clone();
-    let notes = update.body.clone().filter(|s| !s.trim().is_empty());
+    let notes = super::release_notes(&update);
     let record = load_install_record_in_dir(dir.as_deref()).await;
     let already_ready = state.with_pending(|p| p.is_some_and(|item| item.is_ready_for(&version)));
     match decide_silent_action(
@@ -304,7 +281,6 @@ async fn run_silent_check_and_prefetch(app: &AppHandle, handle: &SchedulerHandle
             let Some(cache_dir) = update_cache_dir(app) else {
                 return;
             };
-            let original_url = update.download_url.clone();
             let downloaded = tokio::select! {
                 biased;
                 _ = cancel_rx.changed() => return,
@@ -316,36 +292,36 @@ async fn run_silent_check_and_prefetch(app: &AppHandle, handle: &SchedulerHandle
                     |_| {},
                 ) => res,
             };
-            update.download_url = original_url;
             let result = match downloaded {
                 Ok(bytes) => {
-                    let ver = version.clone();
-                    tokio::task::spawn_blocking(move || {
-                        write_update_cache(&cache_dir, &ver, &bytes)
-                            .map_err(|err| format!("写入更新缓存失败: {err}"))
-                    })
-                    .await
-                    .unwrap_or_else(|err| Err(format!("写入更新缓存任务异常: {err}")))
+                    super::cache_downloaded_bytes(cache_dir, version.clone(), bytes)
+                        .await
+                        .1
                 }
                 Err(err) => Err(err),
             };
-            if let Err(ref err) = result {
-                tracing::warn!(version = %version, error = %err, "后台静默预下载失败，静默退回等待下次重试");
-            }
-            let (ready_file, maybe_state) = apply_prefetch_result(current, version, notes, result);
-            if let Some(cached) = ready_file {
-                if let Some(old) = state.take_pending()
-                    && old.ready_file.as_ref().map(|c| &c.path) != Some(&cached.path)
-                {
-                    remove_cache_file(old.ready_file);
+            match result {
+                Ok(cached) => {
+                    super::replace_pending(
+                        &state,
+                        Some(PendingUpdate {
+                            update,
+                            winning_prefix,
+                            ready_file: Some(cached),
+                        }),
+                    );
+                    publish(
+                        app,
+                        &state,
+                        UpdateStateDto::Ready {
+                            current,
+                            version,
+                            notes,
+                        },
+                    );
                 }
-                state.set_pending(Some(PendingUpdate {
-                    update,
-                    winning_prefix,
-                    ready_file: Some(cached),
-                }));
-                if let Some(next_state) = maybe_state {
-                    publish(app, &state, next_state);
+                Err(err) => {
+                    tracing::warn!(version = %version, error = %err, "后台静默预下载失败，静默退回等待下次重试");
                 }
             }
         }
@@ -405,42 +381,6 @@ mod tests {
             decide_silent_action(None, "0.7.0", "0.8.0", false, t0 + 1_000),
             SilentAction::Prefetch
         );
-    }
-
-    #[test]
-    fn prefetch_result_transitions_to_ready_or_stays_silent_on_error() {
-        let pkg = CachedUpdateFile {
-            path: std::path::PathBuf::from("/tmp/mesh-update-0.8.0.bin"),
-            sha256: [7_u8; 32],
-        };
-        let (path, state) = apply_prefetch_result(
-            "0.7.0".into(),
-            "0.8.0".into(),
-            Some("修复若干问题".into()),
-            Ok(pkg.clone()),
-        );
-        assert_eq!(path, Some(pkg));
-        match state {
-            Some(UpdateStateDto::Ready {
-                current,
-                version,
-                notes,
-            }) => {
-                assert_eq!(current, "0.7.0");
-                assert_eq!(version, "0.8.0");
-                assert_eq!(notes.as_deref(), Some("修复若干问题"));
-            }
-            other => panic!("expected Ready, got {other:?}"),
-        }
-
-        let (path_err, state_err) = apply_prefetch_result(
-            "0.7.0".into(),
-            "0.8.0".into(),
-            Some("notes".into()),
-            Err("network timeout".into()),
-        );
-        assert!(path_err.is_none());
-        assert!(state_err.is_none());
     }
 
     #[test]

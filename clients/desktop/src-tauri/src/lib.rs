@@ -6,6 +6,8 @@ mod editor;
 mod file_saves;
 pub mod local_hub;
 pub mod notify;
+#[path = "../../../tauri_shared.rs"]
+mod tauri_shared;
 pub mod updater;
 mod window_state;
 
@@ -19,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use mesh_connector::{
     BRIDGE_EVENT_NAME, ConnectionProfile, FileHubStore, HTML_PREVIEW_SCHEME, HtmlPreviewStore,
-    HubClient, HubPool, build_http_preview_response, run_event_forwarder,
+    HubClient, HubPool, run_event_forwarder,
 };
 use tauri::{AppHandle, Emitter, Manager};
 use tracing_subscriber::EnvFilter;
@@ -27,6 +29,7 @@ use tracing_subscriber::EnvFilter;
 use crate::commands::DesktopState;
 use crate::local_hub::{LocalHub, LocalHubOptions};
 use crate::notify::{DesktopNotifier, NotificationRelay};
+use crate::tauri_shared::build_html_preview_response;
 use crate::updater::UpdaterState;
 
 const MAIN_WINDOW: &str = "main";
@@ -42,32 +45,6 @@ fn reset_main_window_session(app: &AppHandle) {
             saves.abort_all().await;
         });
     }
-}
-
-/// 将共享 `mesh_connector::build_http_preview_response` 结果映射为 Tauri HTTP 响应。
-fn build_html_preview_response(
-    store: &HtmlPreviewStore,
-    request: &tauri::http::Request<Vec<u8>>,
-) -> tauri::http::Response<Vec<u8>> {
-    use tauri::http::{Response, StatusCode, header};
-
-    let res = build_http_preview_response(store, request.method().as_str(), request.uri().path());
-    let status = StatusCode::from_u16(res.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let mut builder = Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, res.content_type);
-    if let Some(csp) = res.csp {
-        builder = builder.header(header::CONTENT_SECURITY_POLICY, csp);
-    }
-    if let Some(cache) = res.cache_control {
-        builder = builder.header(header::CACHE_CONTROL, cache);
-    }
-    if let Some(nosniff) = res.x_content_type_options {
-        builder = builder.header(header::X_CONTENT_TYPE_OPTIONS, nosniff);
-    }
-    builder
-        .body(res.body)
-        .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
 /// 启动 MeshAgent 桌面应用。

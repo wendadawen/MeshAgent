@@ -194,17 +194,8 @@ pub(super) fn spawn_drain_healthy_conn(
                     // 旧连接已停用帧槽写入，排空期仅转发在途 RPC 响应，严禁释放/干扰新连接帧票据。
                     Some(Ok(IncomingItem { kind: Incoming::Preview(_), .. })) => {}
                     Some(Ok(IncomingItem { kind: Incoming::Wire(frame), .. })) => {
-                        if let ServerFrame::Response { id, result } = *frame
-                            && let Some(waiter) = old_pending.remove(&id)
-                        {
-                            let mapped = match result {
-                                RpcResult::Ok(reply) => Ok(*reply),
-                                RpcResult::Err(err) => Err(ConnectorError::Remote(err)),
-                            };
-                            let failed = mapped.is_err();
-                            if waiter.reply_tx.send(mapped).is_err() || failed {
-                                frames.reject(&hub_id, id);
-                            }
+                        if let ServerFrame::Response { id, result } = *frame {
+                            settle_rpc_response(&mut old_pending, &frames, &hub_id, id, result);
                         }
                     }
                     Some(Err(_)) | None => break,
@@ -222,4 +213,23 @@ pub(super) fn spawn_drain_healthy_conn(
         };
         old_io.shutdown(&end, old_pending, &hub_id).await;
     });
+}
+
+pub(super) fn settle_rpc_response(
+    pending: &mut Pending,
+    frames: &FrameSlots,
+    hub_id: &str,
+    id: u64,
+    result: RpcResult,
+) {
+    if let Some(waiter) = pending.remove(&id) {
+        let mapped = match result {
+            RpcResult::Ok(reply) => Ok(*reply),
+            RpcResult::Err(err) => Err(ConnectorError::Remote(err)),
+        };
+        let failed = mapped.is_err();
+        if waiter.reply_tx.send(mapped).is_err() || failed {
+            frames.reject(hub_id, id);
+        }
+    }
 }

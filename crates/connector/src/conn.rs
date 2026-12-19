@@ -8,6 +8,9 @@ mod routes;
 mod session;
 mod steady;
 mod switchback;
+#[cfg(test)]
+#[path = "conn/resilience_harness_tests.rs"]
+mod test_harness;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};

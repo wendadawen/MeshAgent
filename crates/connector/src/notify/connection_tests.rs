@@ -1,30 +1,14 @@
 use std::collections::HashSet;
 
-use mesh_protocol::{CollabChild, ProviderKind, QueuedMessage, Reply, ServerInfo, SessionStatus};
+use mesh_protocol::{CollabChild, ProviderKind, QueuedMessage, Reply, SessionStatus};
 
-use crate::traits::{ConnectionState, ConnectionVia};
+use crate::traits::ConnectionState;
 
-use super::tests::{finish, note, send, session};
-use super::{
-    NotifyEngine, apply_connection_state, reconcile_connection_states, run_notify_consumer,
+use super::reconcile_tests::{
+    approval_req, connected, question_req, recv_note, shutdown_consumer, spawn_consumer,
 };
-
-fn connected(latest_seq: u64) -> ConnectionState {
-    ConnectionState::Connected {
-        server: ServerInfo {
-            node_id: "h1".into(),
-            name: "Mac".into(),
-            version: "0.6.5".into(),
-            platform: "macos".into(),
-            data_dir: "/tmp".into(),
-            log_path: "/tmp/server.log".into(),
-        },
-        link: None,
-        latest_seq,
-        latency_ms: Some(1),
-        via: ConnectionVia::Lan,
-    }
-}
+use super::tests::{finish, note, send, session};
+use super::{NotifyEngine, apply_connection_state, reconcile_connection_states};
 
 #[test]
 fn connecting_transition_rearms_catchup_and_handles_hub_reset_without_breaking_heartbeat() {
@@ -194,7 +178,6 @@ fn session_detail_populates_queue_and_active_collab_children() {
 #[tokio::test]
 async fn lagged_consumer_reconciles_db_reset_and_disconnected_hubs() {
     use std::sync::Arc;
-    use tokio::sync::mpsc;
 
     use crate::conn::ConnectionProfile;
     use crate::pool::HubPool;
@@ -235,19 +218,10 @@ async fn lagged_consumer_reconciles_db_reset_and_disconnected_hubs() {
 
     // 2. 端到端验证 run_notify_consumer 触发真实广播 Lagged 后先重建订阅再对账，旧尾部过期 StateChanged 不会覆写。
     let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
-    pool.set_test_slot_state("h-reset", connected(100));
-    pool.set_test_slot_state("h-sync", connected(10));
+    let _ = pool.insert_test_slot("h-reset", connected(100));
+    let _ = pool.insert_test_slot("h-sync", connected(10));
     let live_engine = Arc::new(NotifyEngine::new());
-    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
-    let task = tokio::spawn(run_notify_consumer(
-        Arc::clone(&pool),
-        Arc::clone(&live_engine),
-        move |payload, _| {
-            let _ = seen_tx.send(payload);
-            std::future::ready(())
-        },
-    ));
-    tokio::task::yield_now().await;
+    let (mut seen_rx, task) = spawn_consumer(&pool, &live_engine).await;
     // 先让 consumer 真实记录 h-reset 已在线且 last_seen_seq 推进到 101，同时在 h-sync 挂一条补齐审批作确定性同步栅栏。
     pool.send_test_state("h-reset", connected(100));
     pool.send_test_state("h-sync", connected(10));
@@ -258,21 +232,15 @@ async fn lagged_consumer_reconciles_db_reset_and_disconnected_hubs() {
         super::tests::approval("a-sync", "s-sync", "Read", None),
     );
     pool.send_test_envelope("h-reset", 101, Some("s1"), finish("old", true, false, None));
-    let before = tokio::time::timeout(std::time::Duration::from_secs(2), seen_rx.recv())
-        .await
-        .expect("等待初始通知超时")
-        .expect("通知通道");
+    let before = recv_note(&mut seen_rx, "等待初始通知超时").await;
     assert_eq!(before.body, "已完成");
 
     // 模拟清库重连（latest_seq 回退至 2）被 Lagged 跳过，且旧广播尾部夹带一条过期 Connected(100) 状态帧。
-    pool.set_test_slot_state("h-reset", connected(2));
+    let _ = pool.insert_test_slot("h-reset", connected(2));
     pool.broadcast_test_lag("h-reset");
     pool.send_test_state("h-reset", connected(100));
     // 等待 Lagged 触发重订 + 对账 + 补齐汇总投递，证明订阅边界与对账已完成。
-    let lag_summary = tokio::time::timeout(std::time::Duration::from_secs(2), seen_rx.recv())
-        .await
-        .expect("等待 Lagged 汇总通知超时")
-        .expect("通知通道");
+    let lag_summary = recv_note(&mut seen_rx, "等待 Lagged 汇总通知超时").await;
     assert!(lag_summary.body.contains("待处理的审批或提问"));
 
     // 随后到来的 seq=3 新完工事件必须正常通知（未被旧尾部 Connected(100) 覆写）。
@@ -282,18 +250,9 @@ async fn lagged_consumer_reconciles_db_reset_and_disconnected_hubs() {
         Some("s1"),
         finish("after-lag", true, false, None),
     );
-    let got = tokio::time::timeout(std::time::Duration::from_secs(2), seen_rx.recv())
-        .await
-        .expect("等待 Lagged 后通知超时")
-        .expect("通知通道");
+    let got = recv_note(&mut seen_rx, "等待 Lagged 后通知超时").await;
     assert_eq!(got.body, "已完成");
-    pool.remove_test_slot("h-reset");
-    pool.remove_test_slot("h-sync");
-    drop(pool);
-    tokio::time::timeout(std::time::Duration::from_secs(2), task)
-        .await
-        .expect("释放连接池后通知循环应退出")
-        .expect("通知循环异常");
+    shutdown_consumer(pool, &["h-reset", "h-sync"], task).await;
 }
 
 #[test]
@@ -400,7 +359,6 @@ fn catchup_bounds_deferred_and_pending_and_never_displays_diagnostics() {
 #[test]
 fn stream_resync_clears_stale_catchup_and_single_reconcile_keeps_tool_name() {
     use super::tests::approval;
-    use mesh_protocol::{ApprovalRequest, QuestionRequest};
 
     let n = NotifyEngine::new();
     n.observe_reply(
@@ -424,14 +382,7 @@ fn stream_resync_clears_stale_catchup_and_single_reconcile_keeps_tool_name() {
     assert!(n.reconcile_pending("h1", &[], &[]).is_none());
 
     // 仅 1 条真实待决审批时保留真实 tool_name 与会话标题，并记录去重避免后续重复弹。
-    let req = ApprovalRequest {
-        id: "a-live".into(),
-        session_id: "s1".into(),
-        tool_name: "Bash".into(),
-        summary: "执行命令".into(),
-        detail: Some("cargo test".into()),
-        created_at: 1,
-    };
+    let req = approval_req("a-live", "s1", "Bash", 1);
     let single = n
         .reconcile_pending("h1", std::slice::from_ref(&req), &[])
         .expect("应产出单条详细通知");
@@ -444,18 +395,8 @@ fn stream_resync_clears_stale_catchup_and_single_reconcile_keeps_tool_name() {
     assert!(n.reconcile_pending("h1", &[req], &[]).is_none());
 
     // 多条待决时聚合为单条 Hub 摘要。
-    let q1 = QuestionRequest {
-        id: "q1".into(),
-        session_id: "s1".into(),
-        items: Vec::new(),
-        awaiting_parent: false,
-        deferred: false,
-        created_at: 2,
-    };
-    let q2 = QuestionRequest {
-        id: "q2".into(),
-        ..q1.clone()
-    };
+    let q1 = question_req("q1", "s1", 2);
+    let q2 = question_req("q2", "s1", 2);
     let multi = n
         .reconcile_pending("h1", &[], &[q1, q2])
         .expect("多条待决应产出汇总");
@@ -465,27 +406,17 @@ fn stream_resync_clears_stale_catchup_and_single_reconcile_keeps_tool_name() {
 
 #[tokio::test]
 async fn stream_lagged_reconcile_runs_async_without_blocking_other_hubs_and_drops_stale_gen() {
-    use mesh_protocol::{ApprovalRequest, Command};
+    use mesh_protocol::Command;
     use std::sync::Arc;
-    use tokio::sync::mpsc;
 
     use crate::conn::ConnectionProfile;
     use crate::pool::HubPool;
 
     let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
-    let mut lag_rpc_rx = pool.set_test_slot_with_rpc("h-lag", connected(10));
-    pool.set_test_slot_state("h-fast", connected(1));
+    let mut lag_rpc_rx = pool.insert_test_slot("h-lag", connected(10));
+    let _ = pool.insert_test_slot("h-fast", connected(1));
     let engine = Arc::new(NotifyEngine::new());
-    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
-    let task = tokio::spawn(run_notify_consumer(
-        Arc::clone(&pool),
-        Arc::clone(&engine),
-        move |payload, _| {
-            let _ = seen_tx.send(payload);
-            std::future::ready(())
-        },
-    ));
-    tokio::task::yield_now().await;
+    let (mut seen_rx, task) = spawn_consumer(&pool, &engine).await;
 
     pool.send_test_state("h-lag", connected(10));
     pool.send_test_state("h-fast", connected(1));
@@ -504,10 +435,7 @@ async fn stream_lagged_reconcile_runs_async_without_blocking_other_hubs_and_drop
         Some("s-fast"),
         finish("t-fast", true, false, None),
     );
-    let got = tokio::time::timeout(std::time::Duration::from_secs(1), seen_rx.recv())
-        .await
-        .expect("异步对账不应阻塞其他 Hub 事件")
-        .expect("应收到实时完工通知");
+    let got = recv_note(&mut seen_rx, "异步对账不应阻塞其他 Hub 事件").await;
     assert_eq!(got.body, "已完成");
 
     // 触发第 2 轮 StreamLagged 推进代号，随后故意先回复过期第 1 轮结果：必须被代号守卫丢弃。
@@ -517,31 +445,14 @@ async fn stream_lagged_reconcile_runs_async_without_blocking_other_hubs_and_drop
         .expect("应发起第 2 轮异步 ListPending")
         .expect("rpc");
     let _ = first_rpc.reply_tx.send(Ok(Reply::Pending {
-        approvals: vec![ApprovalRequest {
-            id: "a-stale".into(),
-            session_id: "s1".into(),
-            tool_name: "StaleTool".into(),
-            summary: String::new(),
-            detail: None,
-            created_at: 1,
-        }],
+        approvals: vec![approval_req("a-stale", "s1", "StaleTool", 1)],
         questions: Vec::new(),
     }));
     let _ = second_rpc.reply_tx.send(Ok(Reply::Pending {
-        approvals: vec![ApprovalRequest {
-            id: "a-fresh".into(),
-            session_id: "s1".into(),
-            tool_name: "FreshTool".into(),
-            summary: String::new(),
-            detail: None,
-            created_at: 2,
-        }],
+        approvals: vec![approval_req("a-fresh", "s1", "FreshTool", 2)],
         questions: Vec::new(),
     }));
-    let fresh = tokio::time::timeout(std::time::Duration::from_secs(1), seen_rx.recv())
-        .await
-        .expect("应收到新代号对账通知")
-        .expect("通知");
+    let fresh = recv_note(&mut seen_rx, "应收到新代号对账通知").await;
     assert_eq!(fresh.body, "等待审批：FreshTool");
 
     // RecvError::Lagged 同样共用异步 ListPending 路径找回缺口内待决请求。
@@ -551,27 +462,11 @@ async fn stream_lagged_reconcile_runs_async_without_blocking_other_hubs_and_drop
         .expect("RecvError::Lagged 应触发异步 ListPending")
         .expect("rpc");
     let _ = lag_rpc.reply_tx.send(Ok(Reply::Pending {
-        approvals: vec![ApprovalRequest {
-            id: "a-lagged".into(),
-            session_id: "s1".into(),
-            tool_name: "LagTool".into(),
-            summary: String::new(),
-            detail: None,
-            created_at: 3,
-        }],
+        approvals: vec![approval_req("a-lagged", "s1", "LagTool", 3)],
         questions: Vec::new(),
     }));
-    let lagged = tokio::time::timeout(std::time::Duration::from_secs(1), seen_rx.recv())
-        .await
-        .expect("应收到 Lagged 补拉通知")
-        .expect("通知");
+    let lagged = recv_note(&mut seen_rx, "应收到 Lagged 补拉通知").await;
     assert_eq!(lagged.body, "等待审批：LagTool");
 
-    pool.remove_test_slot("h-lag");
-    pool.remove_test_slot("h-fast");
-    drop(pool);
-    tokio::time::timeout(std::time::Duration::from_secs(2), task)
-        .await
-        .expect("消费者应正常退出")
-        .expect("消费者无 panic");
+    shutdown_consumer(pool, &["h-lag", "h-fast"], task).await;
 }

@@ -144,6 +144,18 @@ impl HubNotifyState {
         });
     }
 
+    fn is_pending_eligible(
+        &self,
+        session_id: Option<&str>,
+        id: &str,
+        check_archived: bool,
+    ) -> bool {
+        !id.is_empty()
+            && !(check_archived && self.sessions.archived(session_id))
+            && !self.is_request_resolved(session_id, id)
+            && !self.is_request_notified(session_id, id)
+    }
+
     fn record_catchup_request(
         &mut self,
         session_id: Option<&str>,
@@ -152,10 +164,7 @@ impl HubNotifyState {
         deferred: bool,
     ) {
         let id = raw_id.trim();
-        if id.is_empty()
-            || self.is_request_resolved(session_id, id)
-            || self.is_request_notified(session_id, id)
-        {
+        if !self.is_pending_eligible(session_id, id, false) {
             return;
         }
         let key = (session_id.map(str::to_owned), id.to_owned());
@@ -283,106 +292,58 @@ impl HubNotifyState {
         if !prefs.approval {
             return None;
         }
-        enum ActivePending<'a> {
-            Approval {
-                sid: Option<&'a str>,
-                id: &'a str,
-                tool_name: &'a str,
-            },
-            Question {
-                sid: Option<&'a str>,
-                id: &'a str,
-            },
-        }
         let mut seen: HashSet<RequestKey> = HashSet::new();
-        let mut active: Vec<(RequestKey, ActivePending<'_>)> = Vec::new();
-        for req in approvals {
-            let id = req.id.trim();
-            let sid = (!req.session_id.trim().is_empty()).then_some(req.session_id.as_str());
-            if id.is_empty()
-                || self.sessions.archived(sid)
-                || self.is_request_resolved(sid, id)
-                || self.is_request_notified(sid, id)
-            {
+        let mut active: Vec<(RequestKey, Option<&str>)> = Vec::new();
+        let items = approvals
+            .iter()
+            .map(|r| {
+                (
+                    r.id.as_str(),
+                    r.session_id.as_str(),
+                    Some(r.tool_name.trim()),
+                )
+            })
+            .chain(
+                questions
+                    .iter()
+                    .filter(|r| !r.awaiting_parent)
+                    .map(|r| (r.id.as_str(), r.session_id.as_str(), None)),
+            );
+        for (raw_id, raw_sid, tool) in items {
+            let id = raw_id.trim();
+            let sid = (!raw_sid.trim().is_empty()).then_some(raw_sid);
+            if !self.is_pending_eligible(sid, id, true) {
                 continue;
             }
             let key = (sid.map(str::to_owned), id.to_owned());
             if seen.insert(key.clone()) {
-                active.push((
-                    key,
-                    ActivePending::Approval {
-                        sid,
-                        id,
-                        tool_name: req.tool_name.trim(),
-                    },
-                ));
-            }
-        }
-        for req in questions {
-            let id = req.id.trim();
-            let sid = (!req.session_id.trim().is_empty()).then_some(req.session_id.as_str());
-            if req.awaiting_parent
-                || id.is_empty()
-                || self.sessions.archived(sid)
-                || self.is_request_resolved(sid, id)
-                || self.is_request_notified(sid, id)
-            {
-                continue;
-            }
-            let key = (sid.map(str::to_owned), id.to_owned());
-            if seen.insert(key.clone()) {
-                active.push((key, ActivePending::Question { sid, id }));
+                active.push((key, tool));
             }
         }
         if active.is_empty() {
             return None;
         }
         if active.len() == 1 {
-            let (key, item) = active.pop()?;
-            self.notified_requests.insert(key, MAX_DEDUP_KEYS);
-            return match item {
-                ActivePending::Approval { sid, id, tool_name } => {
-                    let body = if tool_name.is_empty() {
-                        "等待审批".to_owned()
-                    } else {
-                        format!("等待审批：{tool_name}")
-                    };
-                    Some(self.payload(
-                        hub_id,
-                        sid,
-                        NotifyTargetKind::Approval,
-                        body,
-                        None,
-                        Some(id),
-                    ))
-                }
-                ActivePending::Question { sid, id } => Some(self.payload(
-                    hub_id,
-                    sid,
-                    NotifyTargetKind::Question,
-                    "等待回答".to_owned(),
-                    None,
-                    Some(id),
-                )),
+            let ((sid, id), tool) = active.pop()?;
+            self.notified_requests
+                .insert((sid.clone(), id.clone()), MAX_DEDUP_KEYS);
+            let (kind, body) = match tool {
+                Some(tool_name) => (NotifyTargetKind::Approval, approval_body(tool_name)),
+                None => (NotifyTargetKind::Question, "等待回答".to_owned()),
             };
+            return Some(self.payload(hub_id, sid.as_deref(), kind, body, None, Some(&id)));
         }
-        let all_questions = active
-            .iter()
-            .all(|(_, item)| matches!(item, ActivePending::Question { .. }));
+        let all_questions = active.iter().all(|(_, tool)| tool.is_none());
         let unresolved = active.len();
         for (key, _) in active {
             self.notified_requests.insert(key, MAX_DEDUP_KEYS);
         }
-        let kind = if all_questions {
-            NotifyTargetKind::Question
-        } else {
-            NotifyTargetKind::Approval
-        };
-        Some(NotificationPayload {
-            title: "MeshAgent".to_owned(),
-            body: format!("有 {unresolved} 条待处理的审批或提问"),
-            target: NotifyTarget::hub_summary(hub_id, kind),
-        })
+        Some(build_summary_payload(
+            hub_id,
+            unresolved,
+            all_questions,
+            None,
+        ))
     }
 
     pub(super) fn drain_summary(
@@ -396,31 +357,21 @@ impl HubNotifyState {
         if unresolved == 0 || !prefs.approval {
             return None;
         }
-        let target = if unresolved == 1 {
+        let all_questions = pending.iter().all(|(_, item)| item.is_question);
+        let single_target = (unresolved == 1).then(|| {
             let ((sid, req_id), item) = pending.front()?;
-            let kind = if item.is_question {
-                NotifyTargetKind::Question
-            } else {
-                NotifyTargetKind::Approval
-            };
+            let kind = summary_kind(item.is_question);
             NotifyTarget::new(hub_id, sid.as_deref(), kind, None, Some(req_id))
-        } else {
-            let kind = if pending.iter().all(|(_, item)| item.is_question) {
-                NotifyTargetKind::Question
-            } else {
-                NotifyTargetKind::Approval
-            };
-            NotifyTarget::hub_summary(hub_id, kind)
-        };
+        });
         for (key, _) in pending {
             self.notified_requests.insert(key, MAX_DEDUP_KEYS);
         }
-        let body = format!("有 {unresolved} 条待处理的审批或提问");
-        Some(NotificationPayload {
-            title: "MeshAgent".to_owned(),
-            body,
-            target,
-        })
+        Some(build_summary_payload(
+            hub_id,
+            unresolved,
+            all_questions,
+            single_target,
+        ))
     }
 
     fn payload(
@@ -488,17 +439,11 @@ impl HubNotifyState {
                 if !self.claim_human_request(prefs, session_id, &request.id) {
                     return None;
                 }
-                let tool = request.tool_name.trim();
-                let body = if tool.is_empty() {
-                    "等待审批".to_owned()
-                } else {
-                    format!("等待审批：{tool}")
-                };
                 Some(self.payload(
                     hub_id,
                     session_id,
                     NotifyTargetKind::Approval,
-                    body,
+                    approval_body(request.tool_name.trim()),
                     None,
                     Some(&request.id),
                 ))
@@ -533,5 +478,38 @@ impl HubNotifyState {
             }
             _ => None,
         }
+    }
+}
+
+fn approval_body(tool_name: &str) -> String {
+    if tool_name.is_empty() {
+        "等待审批".to_owned()
+    } else {
+        format!("等待审批：{tool_name}")
+    }
+}
+
+fn summary_kind(all_questions: bool) -> NotifyTargetKind {
+    if all_questions {
+        NotifyTargetKind::Question
+    } else {
+        NotifyTargetKind::Approval
+    }
+}
+
+fn build_summary_payload(
+    hub_id: &str,
+    unresolved: usize,
+    all_questions: bool,
+    single_target: Option<Option<NotifyTarget>>,
+) -> NotificationPayload {
+    let target = match single_target {
+        Some(target) => target,
+        None => NotifyTarget::hub_summary(hub_id, summary_kind(all_questions)),
+    };
+    NotificationPayload {
+        title: "MeshAgent".to_owned(),
+        body: format!("有 {unresolved} 条待处理的审批或提问"),
+        target,
     }
 }

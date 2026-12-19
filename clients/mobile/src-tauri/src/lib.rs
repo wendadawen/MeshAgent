@@ -2,6 +2,8 @@
 
 pub mod commands;
 pub mod notify;
+#[path = "../../../tauri_shared.rs"]
+mod tauri_shared;
 pub mod updater;
 
 #[cfg(unix)]
@@ -11,13 +13,14 @@ use std::sync::Arc;
 use mesh_connector::notify::{NotifyEngine, run_notify_consumer};
 use mesh_connector::{
     BRIDGE_EVENT_NAME, BridgeEventDto, ConnectionProfile, FileHubStore, HTML_PREVIEW_SCHEME,
-    HtmlPreviewStore, HubClient, HubPool, build_http_preview_response, run_event_forwarder,
+    HtmlPreviewStore, HubClient, HubPool, run_event_forwarder,
 };
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 use tracing_subscriber::EnvFilter;
 
 use crate::commands::MobileState;
+use crate::tauri_shared::build_html_preview_response;
 use crate::updater::{UpdaterState, spawn_startup_cleanup};
 
 /// 注册原生通知点击监听：仅转发真实定位目标，绝不在点击时自动批准或执行命令。
@@ -112,32 +115,6 @@ fn spawn_network_wake_listener(
             }
         }
     }))
-}
-
-/// 将共享 `mesh_connector::build_http_preview_response` 结果映射为 Tauri HTTP 响应。
-fn build_html_preview_response(
-    store: &HtmlPreviewStore,
-    request: &tauri::http::Request<Vec<u8>>,
-) -> tauri::http::Response<Vec<u8>> {
-    use tauri::http::{Response, StatusCode, header};
-
-    let res = build_http_preview_response(store, request.method().as_str(), request.uri().path());
-    let status = StatusCode::from_u16(res.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let mut builder = Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, res.content_type);
-    if let Some(csp) = res.csp {
-        builder = builder.header(header::CONTENT_SECURITY_POLICY, csp);
-    }
-    if let Some(cache) = res.cache_control {
-        builder = builder.header(header::CACHE_CONTROL, cache);
-    }
-    if let Some(nosniff) = res.x_content_type_options {
-        builder = builder.header(header::X_CONTENT_TYPE_OPTIONS, nosniff);
-    }
-    builder
-        .body(res.body)
-        .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
 /// 启动 MeshAgent 移动端应用（Android / iOS 统一入口）。

@@ -31,6 +31,41 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+/** 在主线程同步执行短操作：主线程直调，子线程限时等待并正确恢复中断标志。 */
+internal fun <T> runOnUiThreadBlocking(
+    activity: Activity,
+    timeoutMs: Long,
+    onUnavailable: T,
+    onTimeout: T,
+    block: () -> T,
+): T {
+    if (activity.isFinishing || activity.isDestroyed) return onUnavailable
+    if (Looper.myLooper() == Looper.getMainLooper()) return block()
+    val result = AtomicReference(onUnavailable)
+    val latch = CountDownLatch(1)
+    try {
+        activity.runOnUiThread {
+            try {
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    result.set(block())
+                }
+            } finally {
+                latch.countDown()
+            }
+        }
+    } catch (_: Exception) {
+        return onUnavailable
+    }
+    val completed = try {
+        latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+    } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        return onUnavailable
+    }
+    return if (completed) result.get() else onTimeout
+}
 
 /**
  * Android 宿主原生能力桥接：仅由 `AndroidBridgeDispatcher` 经源锁定 `WebViewCompat.addWebMessageListener`
@@ -204,43 +239,9 @@ class AndroidHostBridge(
 
     fun copyText(text: String?): Boolean {
         val value = text ?: return false
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            return writeClipboardOnMain(value)
+        return runOnUiThreadBlocking(activity, COPY_TIMEOUT_MS, false, false) {
+            writeClipboardOnMain(value)
         }
-        if (activity.isFinishing || activity.isDestroyed) {
-            Log.w(TAG, "写入剪贴板失败：页面正在关闭或已销毁")
-            return false
-        }
-        val copied = AtomicBoolean(false)
-        val latch = CountDownLatch(1)
-        try {
-            activity.runOnUiThread {
-                try {
-                    if (activity.isFinishing || activity.isDestroyed) {
-                        Log.w(TAG, "主线程写入剪贴板中止：页面已不可用")
-                        return@runOnUiThread
-                    }
-                    copied.set(writeClipboardOnMain(value))
-                } finally {
-                    latch.countDown()
-                }
-            }
-        } catch (err: Exception) {
-            Log.w(TAG, "切主线程写入剪贴板失败：${err.message ?: "未知错误"}", err)
-            return false
-        }
-        val completed = try {
-            latch.await(COPY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            Log.w(TAG, "等待主线程写入剪贴板被中断")
-            return false
-        }
-        if (!completed) {
-            Log.w(TAG, "等待主线程写入剪贴板超时（${COPY_TIMEOUT_MS}ms）")
-            return false
-        }
-        return copied.get()
     }
 
     private fun writeClipboardOnMain(value: String): Boolean {

@@ -5,10 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mesh_connector::{
-    ConnectionState, HtmlPreviewHandle, HtmlPreviewStore, HubClient, HubEntry, HubNetworkPatch,
-};
-use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply};
+use mesh_connector::HubClient;
+use mesh_protocol::{ErrorCode, ErrorPayload};
 use tauri::State;
 use url::Url;
 
@@ -21,6 +19,29 @@ pub struct DesktopState {
     pub notify: Arc<NotificationRelay>,
     pub notifier: Arc<DesktopNotifier>,
 }
+
+impl crate::tauri_shared::HubShellState for DesktopState {
+    fn client(&self) -> &HubClient {
+        &self.client
+    }
+    fn default_device_name() -> String {
+        crate::device::device_name()
+    }
+    fn before_remove_hub(&self, hub_id: &str) {
+        self.notify.clear_hub(hub_id);
+        self.notifier.clear_hub(hub_id);
+    }
+    fn after_remove_hub(&self, hub_id: &str) {
+        // 断连与凭证删除之间仍可能收到尾事件；落盘后再清理一次。
+        self.notify.clear_hub(hub_id);
+        self.notifier.clear_hub(hub_id);
+    }
+    fn take_pending_notification(&self) -> Option<NotifyTarget> {
+        self.notify.take_pending()
+    }
+}
+
+crate::tauri_shared::define_shared_hub_commands!(DesktopState);
 
 type CommandResult<T> = Result<T, ErrorPayload>;
 
@@ -105,72 +126,6 @@ pub(crate) fn spawn_detached(
 }
 
 #[tauri::command]
-pub async fn mesh_list_hubs(state: State<'_, DesktopState>) -> CommandResult<Vec<HubEntry>> {
-    state.client.list_hubs().await
-}
-
-/// 用配对码添加 Hub：换取凭证后保存，Link 名称默认取本机设备名。
-#[tauri::command]
-pub async fn mesh_pair_hub(
-    state: State<'_, DesktopState>,
-    code: String,
-    device_name: Option<String>,
-) -> CommandResult<HubEntry> {
-    state
-        .client
-        .pair_hub(&code, device_name.as_deref(), crate::device::device_name)
-        .await
-}
-
-#[tauri::command]
-pub async fn mesh_remove_hub(state: State<'_, DesktopState>, hub_id: String) -> CommandResult<()> {
-    state.notify.clear_hub(&hub_id);
-    state.notifier.clear_hub(&hub_id);
-    let result = state.client.remove_hub(&hub_id).await;
-    // 断连与凭证删除之间仍可能收到尾事件；落盘后再清理一次。
-    state.notify.clear_hub(&hub_id);
-    state.notifier.clear_hub(&hub_id);
-    result
-}
-
-/// 更新本机保存的单个 Hub 的连接方式与中继地址配置。
-#[tauri::command]
-pub async fn mesh_update_hub_network(
-    state: State<'_, DesktopState>,
-    hub_id: String,
-    patch: HubNetworkPatch,
-) -> CommandResult<HubEntry> {
-    state.client.update_hub_network(&hub_id, patch).await
-}
-
-#[tauri::command]
-pub async fn mesh_connect(state: State<'_, DesktopState>, hub_id: String) -> CommandResult<()> {
-    state.client.connect(&hub_id).await
-}
-
-#[tauri::command]
-pub async fn mesh_disconnect(state: State<'_, DesktopState>, hub_id: String) -> CommandResult<()> {
-    state.client.disconnect(&hub_id).await
-}
-
-#[tauri::command]
-pub async fn mesh_hub_state(
-    state: State<'_, DesktopState>,
-    hub_id: String,
-) -> CommandResult<ConnectionState> {
-    Ok(state.client.hub_state(&hub_id).await)
-}
-
-#[tauri::command]
-pub async fn mesh_send_command(
-    state: State<'_, DesktopState>,
-    hub_id: String,
-    command: Command,
-) -> CommandResult<Reply> {
-    state.client.send_command(&hub_id, command).await
-}
-
-#[tauri::command]
 pub async fn mesh_local_hub_status(
     state: State<'_, DesktopState>,
 ) -> CommandResult<LocalHubStatus> {
@@ -186,12 +141,6 @@ pub fn mesh_notify(
     target: Option<NotifyTarget>,
 ) {
     state.notifier.show(title, body, target);
-}
-
-/// 显式取走启动或主窗口重建期间暂存的单条通知点击定位目标，并标记前端就绪。
-#[tauri::command]
-pub fn mesh_take_pending_notification(state: State<'_, DesktopState>) -> Option<NotifyTarget> {
-    state.notify.take_pending()
 }
 
 #[tauri::command]
@@ -304,23 +253,6 @@ pub async fn mesh_open_local_path(
         c
     };
     spawn_detached(cmd, ErrorCode::Unknown, "打开系统文件管理器失败")
-}
-
-/// 登记本地 HTML 预览文档并返回隔离协议 URL（与主窗口严格 CSP 解耦，允许单文件 HTML 内联脚本）。
-#[tauri::command]
-pub fn mesh_register_html_preview(
-    state: State<'_, Arc<HtmlPreviewStore>>,
-    html: String,
-) -> CommandResult<HtmlPreviewHandle> {
-    state
-        .register(html)
-        .map_err(|detail| ErrorPayload::new(ErrorCode::InvalidInput, detail))
-}
-
-/// 注销不再使用的本地 HTML 预览文档，释放内存。
-#[tauri::command]
-pub fn mesh_revoke_html_preview(state: State<'_, Arc<HtmlPreviewStore>>, id: String) {
-    state.revoke(&id);
 }
 
 #[cfg(test)]
