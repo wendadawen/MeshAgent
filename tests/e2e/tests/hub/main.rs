@@ -5,16 +5,16 @@ mod common;
 
 const DRIVERS: mesh_server::DriverSet = mesh_server::DriverSet::MockOnly;
 
+mod agent_handoff;
+mod archive_and_blobs;
 mod collab;
-mod core_regressions;
-mod core_regressions_r3;
 mod git_view;
+mod hub_recovery;
 mod model_prefs;
-mod phase1_lifecycle;
-mod phase1_recovery;
-mod phase2_network;
-mod phase3_handoff;
-mod phase4_team;
+mod relay_network;
+mod session_lifecycle;
 #[cfg(unix)]
 mod task_retention;
+mod team_delegation;
+mod workspace_and_sync;
 mod workspace_files;

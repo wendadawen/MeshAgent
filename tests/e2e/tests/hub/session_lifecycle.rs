@@ -479,7 +479,7 @@ async fn verify_lifecycle(data_dir: &Path, running: &Running, cwd: &Path) -> Res
 }
 
 #[tokio::test]
-async fn full_phase1_session_lifecycle() -> Result<(), String> {
+async fn full_session_lifecycle() -> Result<(), String> {
     let temp = TempDir::create()?;
     let work = TempDir::create()?;
     let mut running = Running::boot(temp.path()).await?;
