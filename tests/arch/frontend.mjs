@@ -185,7 +185,7 @@ function checkTsDiscipline(content, relPath, fail) {
 }
 
 /** 校验协议生成产物完整、无孤立幽灵文件，且严禁已退役协议类型/字段/命令回流。 */
-function checkProtocolSync(root, uiSrc, walkFiles, rel, fail) {
+function checkProtocolSync(root, uiSrc, walkFiles, rel, fail, stripRustTestSection) {
   const genDir = path.join(uiSrc, "protocol/generated");
   for (const required of [
     "Command.ts",
@@ -273,7 +273,7 @@ function checkProtocolSync(root, uiSrc, walkFiles, rel, fail) {
     }
   }
   for (const file of walkFiles(path.join(root, "crates/protocol/src"), (f) => f.endsWith(".rs"))) {
-    const prod = fs.readFileSync(file, "utf8").split("#[cfg(test)]")[0] ?? "";
+    const prod = stripRustTestSection(fs.readFileSync(file, "utf8"));
     if (
       /\b(SessionRoster|RosterRow|LinkLevel|UpdateLinkLevel|SetSessionRoster|DEFAULT_SILENT_WAKE_MINUTES|roster_row_id|worktree_branch|worktree_base_branch|GrantHistory|DetachSession|history_source_id|WebDownloadInfo|WebDownloadStatus|WebDownloadList|WebDownloadRead|WebDownloadRemove|WebDownloadRequested|search_content|QuotaSource|LocalStats|local_stats)\b|\b(?:roster|detached)\s*:/.test(
         prod,
@@ -334,11 +334,11 @@ export function checkTauriCommandContract(root, fail) {
 }
 
 /** 执行全部前端边界、协议产物、CSS 样式与测试类型守卫。 */
-export function checkFrontendRules(root, walkFiles, rel, fail) {
+export function checkFrontendRules(root, walkFiles, rel, fail, stripRustTestSection) {
   const uiSrc = path.join(root, "clients/ui/src");
   if (!fs.existsSync(uiSrc)) return;
 
-  checkProtocolSync(root, uiSrc, walkFiles, rel, fail);
+  checkProtocolSync(root, uiSrc, walkFiles, rel, fail, stripRustTestSection);
 
   // 确保 clients/ui/tsconfig.json 纳入 tests，防止单测类型漂移逃逸 tsc --noEmit。
   const tsconfigPath = path.join(root, "clients/ui/tsconfig.json");

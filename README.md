@@ -6,23 +6,22 @@ English · [简体中文](README.zh-CN.md) · [Releases](https://github.com/wend
 
 ---
 
-MeshAgent wraps the official CLIs you already authenticate with locally — **Cursor**, **Antigravity**, **Codex**, and **Claude Code** — behind a persistent Rust Hub service and connects your desktop and mobile clients over end-to-end encrypted Noise channels.
+MeshAgent wraps the official CLIs you already authenticate with locally — **Antigravity**, **Codex**, and **Claude Code** — behind a persistent Rust Hub service and connects your desktop and mobile clients over end-to-end encrypted Noise channels.
 
 ```text
 ┌──────────────────────────────┐        LAN Direct (Noise E2EE)        ┌────────────────────────┐
 │         Hub (Desktop)        │ ◄───────────────────────────────────► │  Link (macOS / Android)│
 │                              │                                       │                        │
 │  mesh-server (Rust + SQLite) │    or Self-Hosted Blind WSS Relay     │  Shared React UI       │
-│   ├─ Cursor  (agent acp)     │ ◄─────────► mesh-wss-relay ◄────────► │  Equal Paired Clients  │
-│   ├─ Agy     (agy acp)       │             (ciphertext only)         │  Push & Continuity     │
-│   ├─ Codex   (app-server)    │                                       └────────────────────────┘
-│   └─ Claude  (stream-json)   │
+│   ├─ Agy     (agy acp)       │ ◄─────────► mesh-wss-relay ◄────────► │  Equal Paired Clients  │
+│   ├─ Codex   (app-server)    │             (ciphertext only)         │  Push & Continuity     │
+│   └─ Claude  (stream-json)   │                                       └────────────────────────┘
 └──────────────────────────────┘
 ```
 
 ## Features
 
-- **Native Multi-Agent Support**: Runs your local **Cursor**, **Antigravity**, **Codex**, and **Claude Code** CLIs as warm persistent processes. Supports native mid-turn steer (Codex), message queueing, per-session sleep/wake, and clean process-tree reclamation on stop.
+- **Native Multi-Agent Support**: Runs your local **Antigravity**, **Codex**, and **Claude Code** CLIs as warm persistent processes. Supports native mid-turn steer (Codex), message queueing, per-session sleep/wake, and clean process-tree reclamation on stop.
 - **In-Thread Sub-Agent Collaboration**: Delegate parallel or multi-model subtasks via the built-in `mesh_team` MCP using models you explicitly authorize in Settings. Track progress, inspect turns, and stop individual or all subtasks inside the main conversation.
 - **Desktop & Mobile Continuity**: Pair multiple macOS and Android devices via one-time QR/pairing codes. Every paired Link is equal; sessions, read state, queues, approvals, and questions stay synchronized while unsent drafts stay local per device.
 - **Integrated Workspace**:
@@ -48,7 +47,6 @@ MeshAgent reuses your existing local CLI installations and logins — install an
 
 | Provider | CLI Command | Protocol |
 | --- | --- | --- |
-| **Cursor** | `agent` | `agent acp` |
 | **Antigravity** | `agy` | `agy acp` |
 | **Codex** | `codex` | `codex app-server --stdio` |
 | **Claude Code** | `claude` | Bidirectional `stream-json` |
@@ -83,7 +81,7 @@ Hub runtime data is stored in `~/.meshagent/v4/` by default (override via `--dat
 │   ├── protocol/    # Single source of truth for wire contracts (auto-generates TS types)
 │   ├── transport/   # Noise E2EE framing, LAN WebSocket, and blind WSS relay
 │   ├── execution/   # PATH resolution and process-tree cleanup
-│   ├── providers/   # Native CLI drivers (Cursor, Antigravity, Codex, Claude Code, Mock)
+│   ├── providers/   # Native CLI drivers (Antigravity, Codex, Claude Code, Mock)
 │   ├── server/      # Persistent Hub service (storage, workspace, sessions, team, gateway)
 │   ├── connector/   # Client-side connection manager, routing, and reconnect catch-up
 │   └── updater/     # Signed update manifest verification and mirror routing

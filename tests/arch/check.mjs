@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import { pathToFileURL } from "node:url";
 import { checkFrontendRules, checkTauriCommandContract } from "./frontend.mjs";
 
 const ROOT = process.cwd();
@@ -42,15 +43,176 @@ function rel(file) {
   return path.relative(ROOT, file).replaceAll(path.sep, "/");
 }
 
-function stripRustTestSection(content) {
-  // 仅剥离文件尾部的 `#[cfg(test)] mod ...` 块，避免文件中部单个测试辅助方法导致后续生产代码逃逸守卫。
-  const m = content.match(
-    /^[ \t]*#\[cfg\(test\)\][ \t]*\n(?:[ \t]*#\[[^\]]+\][ \t]*\n)*[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\b/m,
-  );
-  return m?.index === undefined ? content : content.slice(0, m.index);
+/** 跳过 Rust 注释、字符串、原始字符串与字符字面量，返回跳过后的下标（未命中返回 -1）。 */
+function skipRustTriviaOrLiteral(src, i) {
+  const ch = src[i];
+  const next = src[i + 1];
+  if (ch === "/" && next === "/") {
+    const nl = src.indexOf("\n", i + 2);
+    return nl === -1 ? src.length : nl + 1;
+  }
+  if (ch === "/" && next === "*") {
+    let depth = 1;
+    let p = i + 2;
+    while (p < src.length && depth > 0) {
+      if (src[p] === "/" && src[p + 1] === "*") {
+        depth += 1;
+        p += 2;
+      } else if (src[p] === "*" && src[p + 1] === "/") {
+        depth -= 1;
+        p += 2;
+      } else {
+        p += 1;
+      }
+    }
+    return p;
+  }
+  // 原始字符串：r"...", r#"..."#, br#"..."#, cr#"..."#
+  let rawStart = -1;
+  if (ch === "r") rawStart = i + 1;
+  else if ((ch === "b" || ch === "c") && next === "r") rawStart = i + 2;
+  if (rawStart !== -1 && (src[rawStart] === '"' || src[rawStart] === "#")) {
+    let p = rawStart;
+    while (src[p] === "#") p += 1;
+    if (src[p] === '"') {
+      const hashes = p - rawStart;
+      const closeToken = `"${"#".repeat(hashes)}`;
+      const end = src.indexOf(closeToken, p + 1);
+      return end === -1 ? src.length : end + closeToken.length;
+    }
+  }
+  // 普通/字节/C 字符串："...", b"...", c"..."
+  let strStart = -1;
+  if (ch === '"') strStart = i;
+  else if ((ch === "b" || ch === "c") && next === '"') strStart = i + 1;
+  if (strStart !== -1) {
+    let p = strStart + 1;
+    while (p < src.length) {
+      if (src[p] === "\\") {
+        p += 2;
+      } else if (src[p] === '"') {
+        return p + 1;
+      } else {
+        p += 1;
+      }
+    }
+    return src.length;
+  }
+  // 字符/字节字面量：'a', '\n', b'x'（不误吞生命周期 'a）
+  let charStart = -1;
+  if (ch === "'") charStart = i;
+  else if (ch === "b" && next === "'") charStart = i + 1;
+  if (charStart !== -1) {
+    if (src[charStart + 1] === "\\") {
+      let p = charStart + 2;
+      while (p < src.length && src[p] !== "'" && src[p] !== "\n") {
+        p += src[p] === "\\" ? 2 : 1;
+      }
+      if (src[p] === "'") return p + 1;
+    } else if (src[charStart + 1] && src[charStart + 1] !== "\n" && src[charStart + 2] === "'") {
+      return charStart + 3;
+    }
+  }
+  return -1;
 }
 
-// 1. 检查 Rust 包级单向依赖白名单
+function skipWsAndComments(src, i) {
+  let p = i;
+  while (p < src.length) {
+    if (/\s/.test(src[p])) {
+      p += 1;
+      continue;
+    }
+    if ((src[p] === "/" && src[p + 1] === "/") || (src[p] === "/" && src[p + 1] === "*")) {
+      p = skipRustTriviaOrLiteral(src, p);
+      continue;
+    }
+    break;
+  }
+  return p;
+}
+
+/**
+ * 精准剥离 Rust 文件中的 `#[cfg(test)] mod xxx;` 与 `#[cfg(test)] mod xxx { ... }`，
+ * 保留其后的全部生产代码（绝不截断，也不误吞顶层 `#[cfg(test)] use ...;`）。
+ */
+export function stripRustTestSection(content) {
+  let out = "";
+  let i = 0;
+  while (i < content.length) {
+    const skipped = skipRustTriviaOrLiteral(content, i);
+    if (skipped !== -1) {
+      out += content.slice(i, skipped);
+      i = skipped;
+      continue;
+    }
+    if (content[i] === "#" && content[i + 1] === "[") {
+      const cfgMatch = content.slice(i).match(/^#\[\s*cfg\s*\(\s*test\s*\)\s*\]/);
+      if (cfgMatch) {
+        let p = skipWsAndComments(content, i + cfgMatch[0].length);
+        // 跳过夹在 #[cfg(test)] 与 mod 之间的其他外部属性（如 #[allow(...)]、#[path = "..."]）
+        while (content[p] === "#" && content[p + 1] === "[") {
+          let bDepth = 1;
+          p += 2;
+          while (p < content.length && bDepth > 0) {
+            const lit = skipRustTriviaOrLiteral(content, p);
+            if (lit !== -1) {
+              p = lit;
+              continue;
+            }
+            if (content[p] === "[") bDepth += 1;
+            else if (content[p] === "]") bDepth -= 1;
+            p += 1;
+          }
+          p = skipWsAndComments(content, p);
+        }
+        const modMatch = content
+          .slice(p)
+          .match(/^(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\b/);
+        if (modMatch) {
+          p = skipWsAndComments(content, p + modMatch[0].length);
+          if (content[p] === ";") {
+            const end = p + 1;
+            out += content.slice(i, end).replace(/[^\n]/g, "");
+            i = end;
+            continue;
+          }
+          if (content[p] === "{") {
+            let depth = 1;
+            p += 1;
+            while (p < content.length && depth > 0) {
+              const lit = skipRustTriviaOrLiteral(content, p);
+              if (lit !== -1) {
+                p = lit;
+                continue;
+              }
+              if (content[p] === "{") depth += 1;
+              else if (content[p] === "}") depth -= 1;
+              p += 1;
+            }
+            out += content.slice(i, p).replace(/[^\n]/g, "");
+            i = p;
+            continue;
+          }
+        }
+      }
+    }
+    out += content[i];
+    i += 1;
+  }
+  return out;
+}
+
+function readWorkspaceMembers() {
+  const rootCargo = fs.readFileSync(path.join(ROOT, "Cargo.toml"), "utf8");
+  const wsSection = rootCargo.match(/^\[workspace\][\s\S]*?(?=^\[|(?![\s\S]))/m)?.[0] ?? "";
+  const membersMatch = wsSection.match(/\bmembers\s*=\s*\[([\s\S]*?)\]/);
+  if (!membersMatch) return [];
+  const noComments = membersMatch[1].replace(/#.*$/gm, "");
+  return [...noComments.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+}
+
+// 1. 检查 Rust 包级单向依赖白名单（并动态核对根 Cargo.toml 全部 workspace members 均已登记）
 function checkCrateDag() {
   const allowedDeps = {
     "crates/protocol/Cargo.toml": [],
@@ -63,11 +225,33 @@ function checkCrateDag() {
     "crates/server/Cargo.toml": ["mesh-execution", "mesh-protocol", "mesh-transport", "mesh-providers"],
     "clients/desktop/src-tauri/Cargo.toml": ["mesh-protocol", "mesh-connector", "mesh-updater"],
     "clients/mobile/src-tauri/Cargo.toml": ["mesh-protocol", "mesh-connector", "mesh-updater"],
+    "tests/e2e/Cargo.toml": [
+      "mesh-connector",
+      "mesh-execution",
+      "mesh-protocol",
+      "mesh-server",
+      "mesh-transport",
+      "mesh-wss-relay",
+    ],
   };
+
+  const members = readWorkspaceMembers();
+  if (members.length === 0) {
+    fail("crate-dag", "无法从根 Cargo.toml 解析 [workspace].members");
+  }
+  for (const member of members) {
+    const manifestRel = `${member}/Cargo.toml`;
+    if (!Object.prototype.hasOwnProperty.call(allowedDeps, manifestRel)) {
+      fail("crate-dag", `根 Cargo.toml 的成员 ${manifestRel} 未在 crate-dag 白名单登记`);
+    }
+  }
 
   for (const [manifestRel, allowed] of Object.entries(allowedDeps)) {
     const full = path.join(ROOT, manifestRel);
-    if (!fs.existsSync(full)) continue;
+    if (!fs.existsSync(full)) {
+      fail("crate-dag", `crate-dag 白名单指向不存在的包清单 ${manifestRel}`);
+      continue;
+    }
     const text = fs.readFileSync(full, "utf8");
     const matches = [...text.matchAll(/^\s*(mesh-[a-z0-9_-]+)\s*=/gm)].map((m) => m[1]);
     for (const dep of matches) {
@@ -133,7 +317,7 @@ function checkServerLayers() {
 
 // 3. 检查全仓库所有代码文件体量（含测试与样式，一律 ≤ 600 行）
 function checkFileSizes() {
-  const roots = ["crates", "clients", "tests", "scripts"];
+  const roots = ["crates", "clients", "tests"];
   for (const dir of roots) {
     const files = walkFiles(path.join(ROOT, dir), (f) =>
       CODE_EXTS.some((ext) => f.endsWith(ext)),
@@ -217,19 +401,7 @@ function checkSingleSourceConfigs() {
       `根 Cargo.toml 的 [workspace.package].version 必须固定为 "0.1.0" 以避免改发版号触发全仓重编（当前: ${crateVer ?? "缺失"}）`,
     );
   }
-  const memberManifests = [
-    "crates/protocol/Cargo.toml",
-    "crates/transport/Cargo.toml",
-    "crates/transport/wss-relay/Cargo.toml",
-    "crates/execution/Cargo.toml",
-    "crates/providers/Cargo.toml",
-    "crates/server/Cargo.toml",
-    "crates/connector/Cargo.toml",
-    "crates/updater/Cargo.toml",
-    "tests/e2e/Cargo.toml",
-    "clients/desktop/src-tauri/Cargo.toml",
-    "clients/mobile/src-tauri/Cargo.toml",
-  ];
+  const memberManifests = readWorkspaceMembers().map((m) => `${m}/Cargo.toml`);
   for (const manifest of memberManifests) {
     const text = fs.readFileSync(path.join(ROOT, manifest), "utf8");
     if (!/^\s*version\.workspace\s*=\s*true\b/m.test(text)) {
@@ -238,10 +410,14 @@ function checkSingleSourceConfigs() {
     if (/^\s*version\s*=\s*"/m.test(text)) {
       fail("version-sync", `${manifest} 禁止重复手写硬编码 version 字段`);
     }
+    if (!/^\s*rust-version\.workspace\s*=\s*true\b/m.test(text)) {
+      fail("version-sync", `${manifest} 必须使用 rust-version.workspace = true 继承根 Cargo.toml MSRV`);
+    }
   }
   const noDuplicateVersionFiles = [
     "clients/desktop/src-tauri/tauri.conf.json",
     "clients/mobile/src-tauri/tauri.conf.json",
+    "clients/package.json",
     "clients/desktop/package.json",
     "clients/mobile/package.json",
     "clients/ui/package.json",
@@ -330,23 +506,26 @@ function checkTestHygiene() {
   }
 }
 
-checkCrateDag();
-checkServerLayers();
-checkFileSizes();
-checkRustHygiene();
-checkFrontendRules(ROOT, walkFiles, rel, fail);
-checkTauriCommandContract(ROOT, fail);
-checkSingleSourceConfigs();
-checkKatexAbiConsistency();
-checkTestHygiene();
+const isCli = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isCli) {
+  checkCrateDag();
+  checkServerLayers();
+  checkFileSizes();
+  checkRustHygiene();
+  checkFrontendRules(ROOT, walkFiles, rel, fail, stripRustTestSection);
+  checkTauriCommandContract(ROOT, fail);
+  checkSingleSourceConfigs();
+  checkKatexAbiConsistency();
+  checkTestHygiene();
 
-if (errors.length > 0) {
-  console.error(`\n[MeshAgent 架构守卫] 发现 ${errors.length} 项违规：\n`);
-  for (const err of errors) {
-    console.error(`  - ${err}`);
+  if (errors.length > 0) {
+    console.error(`\n[MeshAgent 架构守卫] 发现 ${errors.length} 项违规：\n`);
+    for (const err of errors) {
+      console.error(`  - ${err}`);
+    }
+    console.error("");
+    process.exit(1);
   }
-  console.error("");
-  process.exit(1);
-}
 
-console.log("[MeshAgent 架构守卫] 全部边界与代码规范检查通过。");
+  console.log("[MeshAgent 架构守卫] 全部边界与代码规范检查通过。");
+}

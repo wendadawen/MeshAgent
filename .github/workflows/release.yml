@@ -299,7 +299,6 @@ jobs:
           key: ${{ runner.os }}-android-gradle-v6-${{ hashFiles('Cargo.lock', 'clients/mobile/scripts/patch-android-manifest.mjs', 'clients/mobile/android-src/**') }}
           restore-keys: |
             ${{ runner.os }}-android-gradle-v6-
-            ${{ runner.os }}-android-gradle-v5-
       - uses: actions/setup-node@v4
         with:
           node-version-file: clients/package.json

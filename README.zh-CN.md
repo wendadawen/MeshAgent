@@ -6,23 +6,22 @@
 
 ---
 
-MeshAgent 直接复用你本机已登录的官方编程助手 CLI —— **Cursor**、**Antigravity**、**Codex** 与 **Claude Code** —— 由常驻 Rust Hub 统一托管，并通过 Noise 端到端加密通道连接桌面端与手机端。
+MeshAgent 直接复用你本机已登录的官方编程助手 CLI —— **Antigravity**、**Codex** 与 **Claude Code** —— 由常驻 Rust Hub 统一托管，并通过 Noise 端到端加密通道连接桌面端与手机端。
 
 ```text
 ┌──────────────────────────────┐         局域网直连（Noise 加密）        ┌────────────────────────┐
 │         Hub（后台主机）       │ ◄───────────────────────────────────► │ Link（macOS / Android） │
 │                              │                                       │                        │
 │  mesh-server (Rust + SQLite) │       或自建盲转 WSS 中继转发          │  全端共享 React 界面    │
-│   ├─ Cursor  (agent acp)     │ ◄─────────► mesh-wss-relay ◄────────► │  多端平等配对接入      │
-│   ├─ Agy     (agy acp)       │             （仅转发密文）             │  实时同步与系统通知    │
-│   ├─ Codex   (app-server)    │                                       └────────────────────────┘
-│   └─ Claude  (stream-json)   │
+│   ├─ Agy     (agy acp)       │ ◄─────────► mesh-wss-relay ◄────────► │  多端平等配对接入      │
+│   ├─ Codex   (app-server)    │             （仅转发密文）             │  实时同步与系统通知    │
+│   └─ Claude  (stream-json)   │                                       └────────────────────────┘
 └──────────────────────────────┘
 ```
 
 ## 核心特性
 
-- **原生多 Agent 热常驻**：复用本机已登录的 **Cursor**、**Antigravity**、**Codex**、**Claude Code**。支持原生执行中插话（Codex）、消息排队、单会话休眠/唤醒，以及停止时精准回收子进程树。
+- **原生多 Agent 热常驻**：复用本机已登录的 **Antigravity**、**Codex**、**Claude Code**。支持原生执行中插话（Codex）、消息排队、单会话休眠/唤醒，以及停止时精准回收子进程树。
 - **对话内协作**：内置 `mesh_team` MCP，仅在用户于「设置 → Agents」显式授权的模型范围内派发单层子会话；主对话内集中查看进度、按轮回看与统一停止。
 - **Mac 与手机无缝接续**：通过一次性配对码/二维码平等接入多台设备；会话、已读状态、队列、审批与提问跨端同步，未发送草稿保留在各自设备本地。
 - **一体化工作区**：
@@ -48,7 +47,6 @@ MeshAgent 不接管你的账号或代理配置，按需安装并登录任意一�
 
 | Agent | 命令 | 接入协议 |
 | --- | --- | --- |
-| **Cursor** | `agent` | `agent acp` |
 | **Antigravity** | `agy` | `agy acp` |
 | **Codex** | `codex` | `codex app-server --stdio` |
 | **Claude Code** | `claude` | 双向 `stream-json` |
@@ -83,7 +81,7 @@ Hub 默认将数据存放在 `~/.meshagent/v4/`（可通过 `--data-dir` 或 `ME
 │   ├── protocol/    # 唯一通信契约源（自动导出前端 TypeScript 类型）
 │   ├── transport/   # Noise 端到端加密、局域网传输与 WSS 盲转中继
 │   ├── execution/   # PATH 补全与子进程树回收
-│   ├── providers/   # 四家原生 CLI 驱动与 Mock 驱动
+│   ├── providers/   # 三家原生 CLI 驱动与 Mock 驱动
 │   ├── server/      # Hub 后台主服务（storage / workspace / sessions / team / gateway）
 │   ├── connector/   # 客户端连接管理、路由切换与断线补齐
 │   └── updater/     # 更新镜像路由与 minisign 验签下载引擎

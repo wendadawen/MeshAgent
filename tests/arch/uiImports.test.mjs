@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { stripRustTestSection } from "./check.mjs";
 import { checkTauriCommandContract } from "./frontend.mjs";
 import { checkLayerImport, createImportReader, readImportsWithoutTs } from "./uiImports.mjs";
 
@@ -53,4 +54,42 @@ test("共用 IPC 命令仅在一端漏注册也必须被拦截", (t) => {
   checkTauriCommandContract(root, (_, msg) => errors.push(msg));
   assert.equal(errors.length, 1);
   assert.match(errors[0], /mobile.*mesh_update_check/);
+});
+
+test("stripRustTestSection 仅剥离 #[cfg(test)] mod 声明或块，绝不截断后续生产代码", () => {
+  const sample = `
+#[cfg(test)]
+use ts_rs::TS;
+
+#[cfg(test)]
+mod unit_tests;
+
+pub fn prod_after_decl() {
+    let x = Some(1).unwrap();
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+mod inline_tests {
+    fn ok() {
+        let brace = "}";
+        /* nested /* } */ comment */
+        let raw = r#"} still string"#;
+        let ch = '}';
+        let _ = (brace, raw, ch);
+        Some(1).unwrap();
+    }
+}
+
+pub fn prod_after_inline() {
+    let y = Some(2).expect("boom");
+}
+`;
+  const stripped = stripRustTestSection(sample);
+  assert.match(stripped, /use ts_rs::TS;/);
+  assert.doesNotMatch(stripped, /mod unit_tests;/);
+  assert.doesNotMatch(stripped, /mod inline_tests/);
+  assert.doesNotMatch(stripped, /still string/);
+  assert.match(stripped, /prod_after_decl[\s\S]*\.unwrap\(\)/);
+  assert.match(stripped, /prod_after_inline[\s\S]*\.expect\("boom"\)/);
 });
