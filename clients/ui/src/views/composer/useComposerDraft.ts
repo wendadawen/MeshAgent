@@ -95,7 +95,10 @@ export function useComposerDraft(opts: {
     (targetSid = sid, nextText = textRef.current, expectedHub = hubId) => {
       clearDraftTimer();
       dirtyRef.current = false;
-      if (useMesh.getState().hubId !== expectedHub) return;
+      if (useMesh.getState().hubId !== expectedHub) {
+        syncDraftTextForHub(expectedHub, targetSid, nextText);
+        return;
+      }
       syncDraftText(targetSid, nextText);
       lastSyncedStoreRef.current = useMesh.getState().drafts[targetSid];
     },
@@ -129,7 +132,7 @@ export function useComposerDraft(opts: {
   // 首次挂载确保原生 textarea 载入初始草稿文本；若内存为空则尝试从按 Hub 分桶缓存恢复。
   useLayoutEffect(() => {
     const scope = prevScopeRef.current;
-    if (!textRef.current && scope.hubId) {
+    if (!textRef.current && scope.hubId && useMesh.getState().hubId === scope.hubId) {
       const restored = loadPersistedHubDraft(scope.hubId, scope.sid);
       if (restored) {
         syncDraftText(scope.sid, restored);
@@ -154,7 +157,7 @@ export function useComposerDraft(opts: {
     }
     prevScopeRef.current = { sid, hubId };
     let fresh = useMesh.getState().drafts[sid];
-    if (!fresh?.text && hubId) {
+    if (!fresh?.text && hubId && useMesh.getState().hubId === hubId) {
       const restored = loadPersistedHubDraft(hubId, sid);
       if (restored) {
         syncDraftText(sid, restored);

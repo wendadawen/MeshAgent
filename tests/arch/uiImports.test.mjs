@@ -129,6 +129,35 @@ test("checkLayerImport：禁止 protocol/ 外直引 protocol/generated/*，并�
     ).length,
     0,
   );
+  // bridge 禁止反向依赖 state/components/views。
+  for (const dep of ["state", "components", "views"]) {
+    assert.equal(
+      collect((fail) =>
+        checkLayerImport("clients/ui/src/bridge/tauri.ts", { spec: `../${dep}/x`, typeOnly: false }, fail),
+      ).length,
+      1,
+      `bridge -> ${dep}`,
+    );
+  }
+  // state 仅允许导入 bridge/interface（含 .ts），禁止导入 bridge 其他实现。
+  for (const allowed of ["../bridge/interface", "../bridge/interface.ts"]) {
+    assert.equal(
+      collect((fail) =>
+        checkLayerImport("clients/ui/src/state/rpc.ts", { spec: allowed, typeOnly: true }, fail),
+      ).length,
+      0,
+      `state -> ${allowed}`,
+    );
+  }
+  for (const forbidden of ["../bridge/tauri", "../bridge/mock", "../bridge/androidNative.ts"]) {
+    assert.equal(
+      collect((fail) =>
+        checkLayerImport("clients/ui/src/state/rpc.ts", { spec: forbidden, typeOnly: false }, fail),
+      ).length,
+      1,
+      `state -> ${forbidden}`,
+    );
+  }
 });
 
 test("resolveStateImport 与 checkStateAcyclic：支持 state/ 下的 .tsx 与 index.ts 并拦截循环依赖", () => {
@@ -541,4 +570,12 @@ test("scanTsSource：正则字面量内引号与字符串续行符均不吞后�
     const errs = collect((fail) => checkTsDiscipline(cont, "cont.ts", fail, tsImpl));
     assert.ok(errs.some((e) => e.rule === "ts-no-ignore"), label);
   }
+
+  const jsxMulti = `<div title="a\nb" />; // @ts-ignore`;
+  const jsxScanned = scanTsSource(jsxMulti, "multi.tsx", ts);
+  assert.equal(jsxScanned.code.split("\n").length, jsxMulti.split("\n").length);
+  assert.equal(jsxScanned.comments.length, 1);
+  assert.match(jsxScanned.code, /title="\s*\n\s*"/);
+  const jsxErrs = collect((fail) => checkTsDiscipline(jsxMulti, "multi.tsx", fail, ts));
+  assert.ok(jsxErrs.some((e) => e.rule === "ts-no-ignore"));
 });

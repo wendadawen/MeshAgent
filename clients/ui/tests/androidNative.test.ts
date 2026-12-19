@@ -202,22 +202,24 @@ describe("androidNative WebMessage 单通道桥接与保活防僵尸停服", () 
     camWin.__meshCameraPermissionResult?.(true);
     await expect(second).resolves.toBe(true);
 
-    // 3. 在途相机请求遇到桥接切换（detachCurrentBridge）时自动收尾，新桥可继续申请。
-    const { bridge: bridgeB } = createMockAndroidBridge((call) =>
-      call.method === "copyText" ? { ok: true, value: true } : null,
-    );
+    // 3. 在途相机请求遇到桥接切换时，无需预先调用其他桥方法（无预热），直接再调用 requestAndroidCamera 即可自动收尾旧请求并向新桥发起新请求。
+    const { bridge: bridgeB, calls: callsB } = createMockAndroidBridge();
     win.MeshAndroidBridge = bridgeB;
-    await expect(copyAndroidText("init")).resolves.toBe(true);
     const pendingCam = requestAndroidCamera();
-    const { bridge: bridgeC } = createMockAndroidBridge((call) =>
-      call.method === "copyText" ? { ok: true, value: true } : null,
-    );
-    win.MeshAndroidBridge = bridgeC;
-    await expect(copyAndroidText("switched")).resolves.toBe(true);
-    await expect(pendingCam).resolves.toBe(false);
+    expect(callsB.filter((c) => c.method === "requestCameraPermission")).toHaveLength(1);
 
+    const { bridge: bridgeC, calls: callsC } = createMockAndroidBridge();
+    win.MeshAndroidBridge = bridgeC;
     const third = requestAndroidCamera();
+    await expect(pendingCam).resolves.toBe(false);
+    expect(callsC.filter((c) => c.method === "requestCameraPermission")).toHaveLength(1);
     camWin.__meshCameraPermissionResult?.(true);
     await expect(third).resolves.toBe(true);
+
+    // 4. 宿主卸载桥接后直接调用 requestAndroidCamera 应清理挂接并返回 true。
+    const pendingUnmount = requestAndroidCamera();
+    delete win.MeshAndroidBridge;
+    await expect(requestAndroidCamera()).resolves.toBe(true);
+    await expect(pendingUnmount).resolves.toBe(false);
   });
 });

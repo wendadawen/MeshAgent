@@ -400,7 +400,10 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
           setSearchHits(hits);
           setActiveHitIdx(0);
           const firstHit = hits[0];
-          if (firstHit) setPage(firstHit.page);
+          if (firstHit) {
+            outlineSeqRef.current += 1;
+            setPage(firstHit.page);
+          }
         }
       })();
     }, SEARCH_DEBOUNCE_MS);
@@ -425,6 +428,7 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
   }, [rendering, searchOpen, searchQuery, activeHit, page, textLayerTick]);
 
   const changePage = useCallback((next: number) => {
+    outlineSeqRef.current += 1;
     setPage(next);
     scrollRef.current?.scrollTo?.({ top: 0 });
   }, []);
@@ -436,6 +440,7 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
       setActiveHitIdx(wrapped);
       const hit = searchHits[wrapped];
       if (hit && hit.page !== page) {
+        outlineSeqRef.current += 1;
         setPage(hit.page);
       }
     },

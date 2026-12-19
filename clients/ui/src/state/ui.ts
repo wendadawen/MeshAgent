@@ -358,6 +358,9 @@ let insertTick = 0;
 export function insertToComposer(sessionId: string, text: string) {
   const clean = text.trim();
   if (!clean) return;
+  if (!isNarrowViewport() && usePrefs.getState().panelMaximized) {
+    setPanelMaximized(false);
+  }
   insertTick += 1;
   useMesh.setState((s) => ({
     composerInsert: { sessionId, text: clean, tick: insertTick },

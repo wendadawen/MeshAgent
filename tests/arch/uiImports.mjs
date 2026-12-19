@@ -134,8 +134,17 @@ export function checkLayerImport(file, { spec, typeOnly }, fail) {
   const target = resolved.split("/")[3];
   if (source === "components" && ["state", "bridge", "views"].includes(target)) {
     fail("ui-layer", `${file} 纯展示组件禁止引用 ${spec}`);
+  } else if (source === "bridge" && ["state", "components", "views"].includes(target)) {
+    fail("ui-layer", `${file} 桥接层禁止反向引用 ${spec}`);
   } else if (source === "state" && ["components", "views"].includes(target)) {
     fail("ui-layer", `${file} 状态层禁止反向引用 ${spec}`);
+  } else if (
+    source === "state" &&
+    target === "bridge" &&
+    resolved !== "clients/ui/src/bridge/interface" &&
+    resolved !== "clients/ui/src/bridge/interface.ts"
+  ) {
+    fail("ui-layer", `${file} 状态层仅允许引用 bridge/interface，禁止引用 ${spec}`);
   } else if (source === "views" && target === "bridge" && !typeOnly) {
     fail("ui-layer", `${file} 视图层禁止运行时导入 ${spec}，必须经由 state/`);
   }

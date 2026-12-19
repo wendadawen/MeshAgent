@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DiffLines } from "../src/components/DiffLines";
 import { scanDetailsDepth } from "../src/components/markdownBlocks";
 import { useCopyFeedback } from "../src/components/MermaidBlock";
+import { flushPersistedDrafts, persistHubDraft } from "../src/state/drafts";
+import { usePrefs } from "../src/state/prefs";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import {
   applyTimelineBatch,
@@ -15,6 +17,7 @@ import {
   trackPage,
 } from "../src/state/timelineCache";
 import { useMesh } from "../src/state/store";
+import { insertToComposer } from "../src/state/ui";
 import type { Entry } from "../src/state/types";
 import { needsWindowShift } from "../src/views/chat/chatScrollObserver";
 import { useChatScroll } from "../src/views/chat/useChatScroll";
@@ -313,6 +316,80 @@ describe("composer draft concurrent rollback and shrink fixes", () => {
       expect(textarea.style.getPropertyValue("--ta-h")).toBe("24px");
     } finally {
       textarea.remove();
+    }
+  });
+
+  it("flushText 在 Hub 已切换后仍把末段草稿写回 expectedHub 分桶，且挂载/切换恢复前校验 hubId", () => {
+    window.localStorage.clear();
+    const hubA = {
+      hubId: "h1",
+      name: "H1",
+      lanUrls: [],
+      relayUrl: null,
+      networkMode: "auto" as const,
+    };
+    const hubB = {
+      hubId: "h2",
+      name: "H2",
+      lanUrls: [],
+      relayUrl: null,
+      networkMode: "auto" as const,
+    };
+    useMesh.setState({
+      hubs: [hubA, hubB],
+      hubId: "h1",
+      drafts: {},
+      hubDrafts: {},
+    });
+    const textarea = document.createElement("textarea");
+    document.body.appendChild(textarea);
+    const inputRef = { current: textarea };
+
+    try {
+      // 1. flushText 在 hubId 已切走后改调 syncDraftTextForHub，不吞末段也不污染新 Hub。
+      const { result, unmount } = renderHook(() =>
+        useComposerDraft({ sid: "s1", hubId: "h1", storeDraft: undefined, inputRef }),
+      );
+      act(() => {
+        result.current.commitLocalText("H");
+        result.current.commitLocalText("Hub1 末段");
+      });
+      useMesh.setState({ hubId: "h2", drafts: { s1: { text: "Hub2 独立", images: [] } } });
+      act(() => {
+        result.current.flushText("s1", "Hub1 末段", "h1");
+      });
+      flushPersistedDrafts();
+      expect(useMesh.getState().drafts.s1?.text).toBe("Hub2 独立");
+      expect(useMesh.getState().hubDrafts.h1?.drafts.s1?.text).toBe("Hub1 末段");
+      unmount();
+
+      // 2. 挂载与切换作用域时若 store hubId 与传入 hubId 不一致，不得把旧 Hub 持久化草稿写入当前 Hub。
+      persistHubDraft("h1", "s-stale", "旧 Hub 持久化草稿");
+      useMesh.setState({ hubId: "h2", drafts: {}, hubDrafts: {} });
+      const { rerender, unmount: unmountMismatch } = renderHook(
+        ({ sid, hubId }) => useComposerDraft({ sid, hubId, storeDraft: undefined, inputRef }),
+        { initialProps: { sid: "s-stale", hubId: "h1" } },
+      );
+      expect(useMesh.getState().drafts["s-stale"]).toBeUndefined();
+      rerender({ sid: "s-stale-2", hubId: "h1" });
+      expect(useMesh.getState().drafts["s-stale-2"]).toBeUndefined();
+      unmountMismatch();
+    } finally {
+      textarea.remove();
+      window.localStorage.clear();
+      useMesh.setState({ hubs: [], hubId: null, drafts: {}, hubDrafts: {} });
+    }
+  });
+
+  it("桌面端 insertToComposer 在工作区最大化时同步退出最大化", () => {
+    const prevWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    usePrefs.setState({ panelMaximized: true });
+    try {
+      insertToComposer("s1", "@src/a.ts:1");
+      expect(usePrefs.getState().panelMaximized).toBe(false);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: prevWidth, configurable: true });
     }
   });
 });

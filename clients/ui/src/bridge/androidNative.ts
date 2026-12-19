@@ -353,7 +353,7 @@ export async function saveAndroidFile(input: SaveFileInput): Promise<string> {
 
 /** 通过 Android 原生桥申请相机动态权限，并发调用复用在途 Promise；非 Android 宿主直接返回 true。 */
 export function requestAndroidCamera(): Promise<boolean> {
-  if (!hasAndroidBridge()) return Promise.resolve(true);
+  if (!ensureAttachedBridge()) return Promise.resolve(true);
   if (pendingCameraRequest) return pendingCameraRequest;
   let settled = false;
   let req: Promise<boolean> | null = null;

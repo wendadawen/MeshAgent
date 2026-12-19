@@ -6,7 +6,7 @@ import { capabilities, isOnThisMachine } from "../../state/connection";
 import { errorLine, reportError, toError } from "../../state/errors";
 import { useMesh } from "../../state/store";
 import type { CdpTargetInfo, PanelTabItem, Session, WebCdpNavAction } from "../../state/types";
-import { getWebSyncGen, syncWebTabs } from "../../state/ui";
+import { bumpWebSyncGen, getWebSyncGen, syncWebTabs } from "../../state/ui";
 import {
   attachCdp,
   closeWebBrowser,
@@ -48,7 +48,22 @@ function isHubOnline(hubId: string | null): boolean {
   return s.hubId === hubId && s.connection.state === "connected";
 }
 
-export function WebTab(props: { session: Session; tab: PanelTabItem }) {
+/** 统一关闭会话浏览器：先递增同步代际并立即清空顶栏网页标签，防止慢列表回包复活。 */
+export async function closeSessionWebBrowser(sessionId: string): Promise<void> {
+  bumpWebSyncGen(sessionId);
+  syncWebTabs(sessionId, 0, []);
+  try {
+    await closeWebBrowser(sessionId);
+  } catch (err) {
+    reportError(err);
+  }
+}
+
+export function WebTab(props: {
+  session: Session;
+  tab: PanelTabItem;
+  onCloseBrowser?: () => void;
+}) {
   const { session, tab } = props;
   const hubId = useMesh((s) => s.hubId);
   const activeHub = useMesh((s) => s.hubs.find((h) => h.hubId === s.hubId));
@@ -509,7 +524,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
             url={target.url}
             onFocusWindow={() => void openNativeWindow()}
             onEmbedPreview={() => setEmbedPreview(true)}
-            onCloseBrowser={() => void closeWebBrowser(session.id).catch(reportError)}
+            onCloseBrowser={props.onCloseBrowser ?? (() => void closeSessionWebBrowser(session.id))}
           />
         ) : (
           <>

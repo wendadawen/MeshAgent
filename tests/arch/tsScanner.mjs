@@ -1,26 +1,16 @@
 // TypeScript / JavaScript 源码词法扫描器（优先用 TS AST 掩码字面量与正则，无 TS 时退回纯 Node 词法）。
 
-function maskRangePreservingNewlines(chars, start, end, keepLineContinuations = false) {
+function maskRangePreservingNewlines(chars, start, end) {
   for (let i = start; i < end; i += 1) {
     const ch = chars[i];
     if (ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029") continue;
-    if (
-      keepLineContinuations &&
-      ch === "\\" &&
-      i + 1 < end &&
-      (chars[i + 1] === "\n" ||
-        chars[i + 1] === "\r" ||
-        chars[i + 1] === "\u2028" ||
-        chars[i + 1] === "\u2029")
-    ) {
-      continue;
-    }
     chars[i] = " ";
   }
 }
 
 /**
  * 扫描 TS/JS 源码：有 TypeScript 时先用 AST 精准掩码字符串/正则/模板文本/JSX 文本，
+ * 并为词法扫描器维护独立 `scanChars` 对字符串与无插值模板整段掩码（含引号），避免 JSX 多行属性与续行符干扰，
  * 再用官方 `ts.createScanner` 一次性收集全部注释（含空块内注释与正则后注释）；
  * 无 TypeScript 时退回轻量词法扫描，同时保留 `noComments`（含字符串原文）避免误报。
  */
@@ -30,15 +20,14 @@ export function scanTsSource(source, relPath = "file.ts", ts = null) {
     const kind = isTsx ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
     const variant = isTsx ? ts.LanguageVariant.JSX : ts.LanguageVariant.Standard;
     const sf = ts.createSourceFile(relPath, source, ts.ScriptTarget.Latest, true, kind);
-    const literalChars = source.split("");
+    const codeChars = source.split("");
+    const scanChars = source.split("");
     const visitLiterals = (node) => {
       if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
-        maskRangePreservingNewlines(
-          literalChars,
-          node.getStart(sf) + 1,
-          node.end - 1,
-          ts.isStringLiteral(node),
-        );
+        const start = node.getStart(sf);
+        const end = node.end;
+        maskRangePreservingNewlines(codeChars, start + 1, end - 1);
+        maskRangePreservingNewlines(scanChars, start, end);
         return;
       }
       if (
@@ -48,18 +37,20 @@ export function scanTsSource(source, relPath = "file.ts", ts = null) {
         ts.isTemplateMiddle(node) ||
         ts.isTemplateTail(node)
       ) {
-        maskRangePreservingNewlines(literalChars, node.getStart(sf), node.end);
+        const start = node.getStart(sf);
+        const end = node.end;
+        maskRangePreservingNewlines(codeChars, start, end);
+        maskRangePreservingNewlines(scanChars, start, end);
         return;
       }
       ts.forEachChild(node, visitLiterals);
     };
     visitLiterals(sf);
 
-    const maskedForScan = literalChars.join("");
+    const maskedForScan = scanChars.join("");
     const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, variant, maskedForScan);
     const comments = [];
     const noCommentChars = source.split("");
-    const codeChars = literalChars;
     let tok = scanner.scan();
     while (tok !== ts.SyntaxKind.EndOfFileToken) {
       if (

@@ -7,12 +7,19 @@ import type { CdpTargetInfo, Command } from "../src/protocol";
 import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
 import type { Session } from "../src/state/types";
-import { selectTab, syncWebTabs, webTabIdForTarget } from "../src/state/ui";
+import {
+  bumpWebSyncGen,
+  getWebSyncGen,
+  selectTab,
+  syncWebTabs,
+  webTabIdForTarget,
+} from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
 import { emitWorkspaceEvent } from "../src/state/workspaceEvents";
 import * as viewport from "../src/views/workspace/webViewport";
 import { WebStage } from "../src/views/workspace/WebStage";
-import { WebTab } from "../src/views/workspace/WebTab";
+import { WebTab, closeSessionWebBrowser } from "../src/views/workspace/WebTab";
+import { Workspace } from "../src/views/workspace/Workspace";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -470,5 +477,84 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
       rafCallback?.(16);
     });
     expect(inputSpy).not.toHaveBeenCalled();
+  });
+
+  it("handleNewWebTab 锁定 startGen 防关闭后复活、合并并发标签且创建期间禁用关闭全部按钮", async () => {
+    const session = useMesh.getState().sessions[0]!;
+    const tExisting = makeTarget("t-existing", "已有页", "https://existing.example.com/");
+    const tCreated = makeTarget("t-created", "新建页", "https://created.example.com/");
+    const createD = deferred<CdpTargetInfo>();
+
+    vi.spyOn(workspace, "getWebBrowserStatus").mockResolvedValue({
+      port: 9222,
+      headed: false,
+      targets: [],
+    });
+    vi.spyOn(workspace, "ensureWebBrowser").mockResolvedValue({
+      port: 9222,
+      headed: false,
+      targets: [],
+    });
+    vi.spyOn(workspace, "listCdpTargets")
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([tCreated]);
+    vi.spyOn(workspace, "createWebTab").mockReturnValue(createD.promise);
+
+    useMesh.setState({
+      activeId: session.id,
+      mode: "chat",
+      panels: {
+        [session.id]: { open: true, tab: "files", tabs: [] },
+      },
+    });
+    const view = render(<Workspace narrow={false} />);
+    await waitFor(() => expect(workspace.getWebBrowserStatus).toHaveBeenCalled());
+
+    // 1. 首建标签期间并发同步入已有页，createWebTab 返回后应合并而非覆盖。
+    fireEvent.click(view.getByTitle("新建网页标签"));
+    await waitFor(() => expect(workspace.createWebTab).toHaveBeenCalledTimes(1));
+    act(() => {
+      syncWebTabs(session.id, 9222, [tExisting], tExisting.id);
+    });
+    // creatingWeb 期间「关闭全部网页并退出浏览器」按钮必须禁用。
+    const closeAllBtn = view.getByTitle("关闭全部网页并退出浏览器") as HTMLButtonElement;
+    expect(closeAllBtn.disabled).toBe(true);
+
+    await act(async () => {
+      createD.resolve(tCreated);
+      await createD.promise;
+    });
+    await waitFor(() => {
+      const ids = (useMesh.getState().panels[session.id]?.tabs ?? []).map((t) => t.cdpTarget?.id);
+      expect(ids).toContain("t-existing");
+      expect(ids).toContain("t-created");
+    });
+
+    // 2. 新建标签在途时若收到关闭/递增代际，迟到的 createWebTab 回包不得复活网页标签。
+    const staleCreate = deferred<CdpTargetInfo>();
+    vi.spyOn(workspace, "createWebTab").mockReturnValueOnce(staleCreate.promise);
+    fireEvent.click(view.getByTitle("新建网页标签"));
+    await waitFor(() => expect(workspace.createWebTab).toHaveBeenCalledTimes(2));
+    const genBefore = getWebSyncGen(session.id);
+    act(() => {
+      bumpWebSyncGen(session.id);
+      syncWebTabs(session.id, 0, []);
+    });
+    expect(getWebSyncGen(session.id)).toBe(genBefore + 1);
+    await act(async () => {
+      staleCreate.resolve(makeTarget("t-zombie", "僵尸页", "https://zombie.example.com/"));
+      await staleCreate.promise;
+    });
+    expect(useMesh.getState().panels[session.id]?.tabs).toEqual([]);
+
+    // 3. closeSessionWebBrowser 统一递增代际、立即清空顶栏并通知后端关闭。
+    const closeSpy = vi.spyOn(workspace, "closeWebBrowser").mockResolvedValue();
+    syncWebTabs(session.id, 9222, [tCreated], tCreated.id);
+    const genBeforeClose = getWebSyncGen(session.id);
+    await closeSessionWebBrowser(session.id);
+    expect(getWebSyncGen(session.id)).toBe(genBeforeClose + 1);
+    expect(useMesh.getState().panels[session.id]?.tabs).toEqual([]);
+    expect(closeSpy).toHaveBeenCalledWith(session.id);
   });
 });

@@ -25,7 +25,6 @@ import {
 } from "../../state/ui";
 import {
   closeCdpTab,
-  closeWebBrowser,
   createWebTab,
   ensureWebBrowser,
   getWebBrowserStatus,
@@ -35,7 +34,7 @@ import {
 import { FilesTab } from "./FilesTab";
 import { GitTab } from "./GitTab";
 import { TasksTab } from "./TasksTab";
-import { WebTab } from "./WebTab";
+import { WebTab, closeSessionWebBrowser } from "./WebTab";
 import styles from "./Workspace.module.css";
 
 export function Workspace(props: { narrow: boolean }) {
@@ -157,15 +156,9 @@ const Panel = memo(
 
     const handleCloseBrowser = async () => {
       if (!connected) return;
-      bumpWebSyncGen(session.id);
       knownPortRef.current = null;
       knownHeadedRef.current = undefined;
-      syncWebTabs(session.id, 0, []);
-      try {
-        await closeWebBrowser(session.id);
-      } catch (err) {
-        reportError(err);
-      }
+      await closeSessionWebBrowser(session.id);
     };
 
     const handleCloseTab = (item: PanelTabItem) => {
@@ -187,30 +180,46 @@ const Panel = memo(
       if (!connected || creatingWeb) return;
       const expectedHub = hubId;
       const expectedSession = session.id;
+      const startGen = getWebSyncGen(expectedSession);
       const stillSame = () =>
         scopeRef.current.hubId === expectedHub && scopeRef.current.sessionId === expectedSession;
+      const genOk = () => stillSame() && startGen === getWebSyncGen(expectedSession);
       setCreatingWeb(true);
       try {
         const existingTabs = panelRef.current.tabs;
         const existingPort = existingTabs.find((t) => t.cdpPort)?.cdpPort ?? knownPortRef.current;
         if (existingTabs.length === 0 || !existingPort) {
           const info = await ensureWebBrowser(expectedSession);
-          if (!stillSame()) return;
+          if (!genOk()) return;
           knownPortRef.current = info.port;
           const headed = Boolean(info.headed);
           knownHeadedRef.current = headed;
           const ownTargets = info.port > 0 ? await listCdpTargets(info.port, expectedSession) : [];
-          if (!stillSame()) return;
+          if (!genOk()) return;
           const visibleTargets = ownTargets.filter(
             (t) => !isWebTargetClosing(expectedSession, t.id),
           );
           if (visibleTargets.length > 0) {
             const active = visibleTargets[visibleTargets.length - 1]!;
-            syncWebTabs(expectedSession, info.port, visibleTargets, active.id, undefined, headed);
+            syncWebTabs(expectedSession, info.port, visibleTargets, active.id, startGen, headed);
           } else {
             const created = await createWebTab(info.port, expectedSession, null);
-            if (!stillSame()) return;
-            syncWebTabs(expectedSession, info.port, [created], created.id, undefined, headed);
+            if (!genOk()) return;
+            const merged = new Map<string, CdpTargetInfo>();
+            for (const t of visibleTargets) merged.set(t.id, t);
+            for (const tabItem of panelRef.current.tabs) {
+              const t = tabItem.cdpTarget;
+              if (t && !isWebTargetClosing(expectedSession, t.id)) merged.set(t.id, t);
+            }
+            if (!isWebTargetClosing(expectedSession, created.id)) merged.set(created.id, created);
+            syncWebTabs(
+              expectedSession,
+              info.port,
+              [...merged.values()],
+              created.id,
+              startGen,
+              headed,
+            );
           }
           return;
         }
@@ -220,24 +229,23 @@ const Panel = memo(
         try {
           created = await createWebTab(port, expectedSession, null);
         } catch {
+          if (!genOk()) return;
           const info = await ensureWebBrowser(expectedSession);
-          if (!stillSame()) return;
+          if (!genOk()) return;
           port = info.port;
           headed = Boolean(info.headed);
           created = await createWebTab(port, expectedSession, null);
         }
-        if (!stillSame()) return;
+        if (!genOk()) return;
         knownPortRef.current = port;
         if (headed !== undefined) knownHeadedRef.current = headed;
-        const listGen = getWebSyncGen(expectedSession);
         const liveTargets = await listCdpTargets(port, expectedSession).catch(() => null);
-        if (!stillSame()) return;
+        if (!genOk()) return;
         const baseTargets =
-          liveTargets && listGen === getWebSyncGen(expectedSession)
-            ? liveTargets
-            : panelRef.current.tabs
-                .map((t) => t.cdpTarget)
-                .filter((t): t is CdpTargetInfo => Boolean(t));
+          liveTargets ??
+          panelRef.current.tabs
+            .map((t) => t.cdpTarget)
+            .filter((t): t is CdpTargetInfo => Boolean(t));
         const visibleTargets = baseTargets.filter(
           (t) => !isWebTargetClosing(expectedSession, t.id),
         );
@@ -249,11 +257,11 @@ const Panel = memo(
           port,
           merged,
           created.id,
-          undefined,
+          startGen,
           headed ?? knownHeadedRef.current,
         );
       } catch (err) {
-        if (stillSame()) reportError(err);
+        if (genOk()) reportError(err);
       } finally {
         if (stillSame()) setCreatingWeb(false);
       }
@@ -329,7 +337,7 @@ const Panel = memo(
               {panel.tabs.length > 0 ? (
                 <IconButton
                   title="关闭全部网页并退出浏览器"
-                  disabled={!connected}
+                  disabled={!connected || creatingWeb}
                   onClick={() => void handleCloseBrowser()}
                 >
                   <Icon name="power" size={13} />
@@ -381,6 +389,7 @@ const Panel = memo(
                 key={`${hubId ?? ""}\0${session.id}\0${dynamic.id}`}
                 session={session}
                 tab={dynamic}
+                onCloseBrowser={() => void handleCloseBrowser()}
               />
             </div>
           ) : null}

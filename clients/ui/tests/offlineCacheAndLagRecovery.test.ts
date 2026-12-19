@@ -2,9 +2,7 @@
 
 import { waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HubEntry } from "../src/bridge/interface";
-import { makeSession } from "../src/bridge/mockData";
-import type { Command, EventEnvelope, Reply, Session } from "../src/protocol";
+import type { Reply } from "../src/protocol";
 import { ensureLoaded, loadEarlier, selectSession } from "../src/state/actions";
 import { connectHub, startConnection } from "../src/state/connection";
 import { announceAlerts } from "../src/state/notify";
@@ -24,81 +22,15 @@ import {
 import { createEmptyHubState, loadingBuffers, useMesh } from "../src/state/store";
 import { applyTimelineBatch, forgetTimelines, resumeTimeline } from "../src/state/timelineCache";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
-import { createTestBridge, testConnectedState, testHub, testHubSettings } from "./fixtures/bridge";
-
-const HUB_A: HubEntry = testHub("hub-a", "Hub A", { lanUrls: ["ws://127.0.0.1:8787/ws"] });
-const HUB_B: HubEntry = testHub("hub-b", "Hub B", { lanUrls: ["ws://127.0.0.1:8788/ws"] });
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-function sess(id: string, title = id, overrides: Partial<Session> = {}): Session {
-  return makeSession({ id, title, provider: "claude", model: "sonnet", ...overrides });
-}
-
-function env(seq: number, sessionId: string | null, event: EventEnvelope["event"]): EventEnvelope {
-  return { seq, ts: 1000 + seq, session_id: sessionId, event };
-}
-
-function detailOf(session: Session, events: EventEnvelope[]): Reply {
-  return {
-    type: "session_detail",
-    session,
-    events,
-    has_more: false,
-    pending_approvals: [],
-    pending_questions: [],
-    queue: [],
-  };
-}
-
-function makeHarness(options: {
-  hubs?: HubEntry[];
-  sessionsByHub?: Record<string, Session[]>;
-  onInvoke?: (hubId: string, cmd: Command) => Promise<Reply> | Reply | undefined;
-}) {
-  const hubs = options.hubs ?? [HUB_A];
-  const sessionsByHub = options.sessionsByHub ?? {};
-  const t = createTestBridge({
-    capabilities: { canNativeNotify: true, nativeBackgroundNotify: false },
-    listHubs: async () => hubs,
-    connect: async (hubId) => {
-      const hub = hubs.find((h) => h.hubId === hubId) ?? HUB_A;
-      t.emit({ kind: "state_changed", hubId, connection: testConnectedState(hubId, hub.name) });
-    },
-    disconnect: async () => undefined,
-    getHubState: async (hubId) => {
-      const hub = hubs.find((h) => h.hubId === hubId) ?? HUB_A;
-      return testConnectedState(hubId, hub.name, { latestSeq: 10 });
-    },
-    invoke: async (hubId, cmd) => {
-      const custom = options.onInvoke?.(hubId, cmd);
-      if (custom !== undefined) return custom;
-      if (cmd.type === "list_sessions") {
-        return { type: "sessions", sessions: sessionsByHub[hubId] ?? [] };
-      }
-      if (cmd.type === "list_providers") return { type: "providers", providers: [] };
-      if (cmd.type === "get_hub_settings") {
-        return {
-          type: "hub_settings",
-          ...testHubSettings(hubs.find((h) => h.hubId === hubId)?.name ?? "Hub"),
-        };
-      }
-      if (cmd.type === "list_links") return { type: "links", links: [] };
-      if (cmd.type === "list_external_mcps") return { type: "external_mcps", servers: [] };
-      if (cmd.type === "probe_provider_quotas") return { type: "quotas", quotas: [] };
-      return { type: "ok" };
-    },
-  });
-  return t;
-}
+import {
+  HUB_A,
+  HUB_B,
+  deferred,
+  detailOf,
+  env,
+  makeHarness,
+  sess,
+} from "./fixtures/offlineCacheHarness";
 
 const origHasFocus = document.hasFocus;
 const origHidden = Object.getOwnPropertyDescriptor(document, "hidden");
