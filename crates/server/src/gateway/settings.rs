@@ -1,11 +1,9 @@
 //! Hub 可调设置（名称、空闲休眠、派工模型、模型偏好、自动压缩、内置浏览器 MCP 与中继）：落盘到 meta 表，修改后即时生效。
 
-mod model_prefs;
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use mesh_protocol::{HubSettings, ProviderKind};
+use mesh_protocol::{HubSettings, ModelPref, ModelPrefs, ProviderKind};
 use mesh_providers::normalize_auto_compact;
 use mesh_transport::{sanitize_relay_url_for_pairing, validate_relay_url};
 use thiserror::Error;
@@ -15,13 +13,14 @@ use crate::gateway::AppState;
 use crate::sessions::{
     DEFAULT_IDLE_MINUTES, DELEGATED_MODELS_KEY, SessionManager, clean_delegated_models,
 };
-use crate::storage::{Store, StoreError};
+use crate::storage::{SqliteStore, StoreError};
 
 const NAME_KEY: &str = "hub_name";
 const IDLE_KEY: &str = "idle_minutes";
 const RELAY_URL_KEY: &str = "hub_relay_url";
 const AUTO_COMPACT_KEY: &str = "hub_auto_compact";
 const BROWSER_MCP_KEY: &str = "browser_mcp_enabled";
+const MODEL_PREFS_KEY: &str = "model_prefs";
 const NAME_MAX_CHARS: usize = 32;
 const IDLE_MAX_MINUTES: u32 = 24 * 60;
 
@@ -64,7 +63,7 @@ struct UpdateOutcome {
 }
 
 pub(crate) struct SettingsService {
-    store: Arc<dyn Store>,
+    store: Arc<SqliteStore>,
     current: RwLock<HubSettings>,
     update_lock: Mutex<()>,
     relay_tx: watch::Sender<Option<String>>,
@@ -72,7 +71,7 @@ pub(crate) struct SettingsService {
 
 impl SettingsService {
     /// 读取已保存的设置；从未改过名时沿用启动参数里的节点名。
-    pub async fn load(store: Arc<dyn Store>, default_name: String) -> Result<Self, StoreError> {
+    pub async fn load(store: Arc<SqliteStore>, default_name: String) -> Result<Self, StoreError> {
         let name = store
             .get_meta(NAME_KEY)
             .await?
@@ -107,8 +106,7 @@ impl SettingsService {
                 t != "0" && !t.eq_ignore_ascii_case("false")
             })
             .unwrap_or(true);
-        let model_prefs =
-            model_prefs::load_model_prefs(store.get_meta(model_prefs::MODEL_PREFS_KEY).await?);
+        let model_prefs = load_model_prefs(store.get_meta(MODEL_PREFS_KEY).await?);
         let (relay_tx, _) = watch::channel(relay_url.clone());
         Ok(Self {
             store,
@@ -132,6 +130,31 @@ impl SettingsService {
 
     pub async fn get(&self) -> HubSettings {
         self.current.read().await.clone()
+    }
+
+    /// 记录某 Agent 最近一次用户显式确认的模型配置；返回 `Ok(true)` 表示有变更并已落盘。
+    pub(crate) async fn record_model_pref(
+        &self,
+        provider: ProviderKind,
+        pref: ModelPref,
+    ) -> Result<bool, SettingsError> {
+        let cleaned =
+            clean_model_pref(pref).ok_or_else(|| SettingsError::Invalid("模型不能为空".into()))?;
+        // 与 update 共用写锁串行化落盘，绝不持 RwLock::write 跨越 SQLite I/O。
+        let _write_guard = self.update_lock.lock().await;
+        let prev = self.current.read().await.model_prefs.clone();
+        let mut next = prev.clone();
+        next.last_provider = Some(provider);
+        next.by_provider.insert(provider, cleaned);
+        if next == prev {
+            return Ok(false);
+        }
+        let encoded = serde_json::to_string(&next)
+            .map_err(|err| SettingsError::Invalid(format!("模型偏好序列化失败: {err}")))?;
+        self.store.set_meta(MODEL_PREFS_KEY, &encoded).await?;
+        let mut current = self.current.write().await;
+        current.model_prefs = next;
+        Ok(true)
     }
 
     /// 运行时由 apply 持有 update_lock，current 的写锁只保护提交后的快照替换。
@@ -177,7 +200,7 @@ impl SettingsService {
         if let Some(enabled) = patch.browser_mcp_enabled {
             next.browser_mcp_enabled = enabled;
         }
-        let encoded_model_prefs = model_prefs::apply_visibility_patch(
+        let encoded_model_prefs = apply_visibility_patch(
             &mut next.model_prefs,
             patch.hidden_models,
             patch.pinned_models,
@@ -200,7 +223,7 @@ impl SettingsService {
             (BROWSER_MCP_KEY, browser_str),
         ];
         if let Some(ref encoded) = encoded_model_prefs {
-            batch.push((model_prefs::MODEL_PREFS_KEY, encoded.as_str()));
+            batch.push((MODEL_PREFS_KEY, encoded.as_str()));
         }
         self.store.set_meta_batch(&batch).await?;
         let relay_changed = {
@@ -268,6 +291,70 @@ pub(crate) async fn apply(
     Ok(settings)
 }
 
+fn load_model_prefs(raw: Option<String>) -> ModelPrefs {
+    raw.and_then(|value| serde_json::from_str::<ModelPrefs>(&value).ok())
+        .map(clean_model_prefs)
+        .unwrap_or_default()
+}
+
+fn clean_model_pref(pref: ModelPref) -> Option<ModelPref> {
+    let model = pref.model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let effort = pref
+        .effort
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let context_tier = pref
+        .context_tier
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    Some(ModelPref {
+        model: model.to_owned(),
+        effort,
+        fast: pref.fast,
+        thinking: pref.thinking,
+        context_tier,
+    })
+}
+
+fn clean_model_prefs(raw: ModelPrefs) -> ModelPrefs {
+    let by_provider: BTreeMap<ProviderKind, ModelPref> = raw
+        .by_provider
+        .into_iter()
+        .filter_map(|(provider, pref)| clean_model_pref(pref).map(|clean| (provider, clean)))
+        .collect();
+    let last_provider = raw
+        .last_provider
+        .filter(|provider| by_provider.contains_key(provider));
+    ModelPrefs {
+        last_provider,
+        by_provider,
+        hidden_models: clean_delegated_models(raw.hidden_models),
+        pinned_models: clean_delegated_models(raw.pinned_models),
+    }
+}
+
+fn apply_visibility_patch(
+    next: &mut ModelPrefs,
+    hidden_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
+    pinned_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
+) -> Result<Option<String>, SettingsError> {
+    if hidden_models.is_none() && pinned_models.is_none() {
+        return Ok(None);
+    }
+    if let Some(map) = hidden_models {
+        next.hidden_models = clean_delegated_models(map);
+    }
+    if let Some(map) = pinned_models {
+        next.pinned_models = clean_delegated_models(map);
+    }
+    serde_json::to_string(next)
+        .map(Some)
+        .map_err(|err| SettingsError::Invalid(format!("模型偏好序列化失败: {err}")))
+}
+
 fn clean_auto_compact(
     raw: BTreeMap<ProviderKind, String>,
 ) -> Result<BTreeMap<ProviderKind, String>, SettingsError> {
@@ -296,253 +383,5 @@ fn diff_auto_compact(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::storage::SqliteStore;
-
-    #[tokio::test]
-    async fn concurrent_renames_publish_discovery_in_commit_order()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (_dir, state) = crate::gateway::tests::test_app_state().await?;
-        let mut committed = state.settings.subscribe_relay();
-        let blocked = state.discovery.write_lock.lock().await;
-        let first = apply(
-            &state,
-            SettingsPatch {
-                name: Some("先提交".into()),
-                relay_url: Some("wss://relay.example.com".into()),
-                ..Default::default()
-            },
-        );
-        let second = async {
-            committed.changed().await?;
-            // 发现文件被阻塞时仍能读最新快照，但不允许另一个写请求越过发布屏障。
-            assert_eq!(state.settings.get().await.name, "先提交");
-            assert!(state.settings.update_lock.try_lock().is_err());
-            let next = apply(
-                &state,
-                SettingsPatch {
-                    name: Some("后提交".into()),
-                    ..Default::default()
-                },
-            );
-            let (result, ()) = tokio::join!(biased; next, async { drop(blocked) });
-            Ok::<_, Box<dyn std::error::Error>>(result?)
-        };
-        let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            tokio::join!(first, second)
-        })
-        .await?;
-        assert_eq!(a?.name, "先提交");
-        assert_eq!(b?.name, "后提交");
-        let path = &state.discovery.path;
-        let file: serde_json::Value = serde_json::from_slice(&tokio::fs::read(path).await?)?;
-        assert_eq!(file["node_name"], "后提交");
-        assert_eq!(state.settings.get().await.name, "后提交");
-        assert_eq!(
-            state.store.get_meta(NAME_KEY).await?.as_deref(),
-            Some("后提交")
-        );
-        Ok(())
-    }
-
-    async fn memory_store() -> Result<Arc<dyn Store>, StoreError> {
-        Ok(Arc::new(SqliteStore::open_in_memory().await?))
-    }
-
-    #[tokio::test]
-    async fn persists_and_validates_hub_settings() -> Result<(), Box<dyn std::error::Error>> {
-        let store = memory_store().await?;
-        let service = SettingsService::load(Arc::clone(&store), "MacBook".into()).await?;
-        let initial = service.get().await;
-        assert_eq!(initial.name, "MacBook");
-        assert_eq!(initial.idle_minutes, DEFAULT_IDLE_MINUTES);
-        assert!(initial.delegated_models.is_empty());
-        assert!(initial.browser_mcp_enabled);
-
-        let mut hidden_models = BTreeMap::new();
-        hidden_models.insert(
-            ProviderKind::Agy,
-            vec![
-                " gemini-2.5-pro ".into(),
-                "gemini-2.5-pro".into(),
-                "claude-sonnet-4".into(),
-            ],
-        );
-        let mut auto_compact = BTreeMap::new();
-        auto_compact.insert(ProviderKind::Claude, "off".into());
-        auto_compact.insert(ProviderKind::Codex, "900K".into());
-        let outcome = service
-            .update(SettingsPatch {
-                name: Some("  工作站 ".into()),
-                idle_minutes: Some(0),
-                hidden_models: Some(hidden_models),
-                relay_url: Some("wss://relay.example.com".into()),
-                auto_compact: Some(auto_compact),
-                browser_mcp_enabled: Some(false),
-                ..Default::default()
-            })
-            .await?;
-        let updated = outcome.settings;
-        assert_eq!(updated.name, "工作站");
-        assert_eq!(updated.idle_minutes, 0);
-        assert!(!updated.browser_mcp_enabled);
-        assert!(outcome.browser_mcp_changed);
-        assert_eq!(
-            updated.relay_url.as_deref(),
-            Some("wss://relay.example.com")
-        );
-        assert_eq!(
-            updated.model_prefs.hidden_models.get(&ProviderKind::Agy),
-            Some(&vec![
-                "gemini-2.5-pro".to_string(),
-                "claude-sonnet-4".to_string()
-            ])
-        );
-        assert!(
-            updated.delegated_models.is_empty(),
-            "更新其他设置时绝不能静默授予 delegated_models"
-        );
-        assert_eq!(
-            updated
-                .auto_compact
-                .get(&ProviderKind::Claude)
-                .map(String::as_str),
-            Some("off")
-        );
-        assert_eq!(
-            updated
-                .auto_compact
-                .get(&ProviderKind::Codex)
-                .map(String::as_str),
-            Some("900000")
-        );
-        assert_eq!(outcome.changed_auto_compact.len(), 2);
-
-        for invalid in [
-            SettingsPatch {
-                auto_compact: Some(BTreeMap::from([(ProviderKind::Agy, "80%".into())])),
-                ..Default::default()
-            },
-            SettingsPatch {
-                name: Some("   ".into()),
-                ..Default::default()
-            },
-            SettingsPatch {
-                idle_minutes: Some(IDLE_MAX_MINUTES + 1),
-                ..Default::default()
-            },
-            SettingsPatch {
-                relay_url: Some("https://invalid".into()),
-                ..Default::default()
-            },
-            SettingsPatch {
-                auto_compact: Some(BTreeMap::from([(ProviderKind::Agy, "off".into())])),
-                ..Default::default()
-            },
-        ] {
-            assert!(service.update(invalid).await.is_err());
-        }
-        assert_eq!(service.get().await, updated);
-
-        let reloaded = SettingsService::load(store, "MacBook".into()).await?;
-        assert_eq!(reloaded.get().await, updated);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn delegated_models_isolated_persisted_and_revoked()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let store = memory_store().await?;
-        store
-            .set_meta(DELEGATED_MODELS_KEY, "{invalid-json")
-            .await?;
-
-        let service = SettingsService::load(Arc::clone(&store), "Hub".into()).await?;
-        let initial = service.get().await;
-        assert!(initial.delegated_models.is_empty());
-
-        // 显式写入派工授权：清洗空白/重复/空厂商桶。
-        let granted = service
-            .update(SettingsPatch {
-                delegated_models: Some(BTreeMap::from([
-                    (
-                        ProviderKind::Codex,
-                        vec![" gpt-5.4 ".into(), "gpt-5.4".into(), "  ".into()],
-                    ),
-                    (ProviderKind::Agy, vec![" ".into()]),
-                ])),
-                ..Default::default()
-            })
-            .await?
-            .settings;
-        assert_eq!(
-            granted.delegated_models,
-            BTreeMap::from([(ProviderKind::Codex, vec!["gpt-5.4".to_string()])])
-        );
-
-        // 更新其他字段（delegated_models = None）不能重置既有授权。
-        let after_other = service
-            .update(SettingsPatch {
-                name: Some("新名称".into()),
-                idle_minutes: Some(30),
-                hidden_models: Some(BTreeMap::from([(
-                    ProviderKind::Claude,
-                    vec!["opus".into()],
-                )])),
-                ..Default::default()
-            })
-            .await?
-            .settings;
-        assert_eq!(after_other.delegated_models, granted.delegated_models);
-        assert_eq!(
-            after_other.model_prefs.hidden_models,
-            BTreeMap::from([(ProviderKind::Claude, vec!["opus".to_string()])])
-        );
-
-        // 同次请求其它字段校验失败时，不能静默变更授权。
-        assert!(
-            service
-                .update(SettingsPatch {
-                    name: Some("   ".into()),
-                    delegated_models: Some(BTreeMap::from([(
-                        ProviderKind::Claude,
-                        vec!["sonnet".into()],
-                    )])),
-                    ..Default::default()
-                })
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            service.get().await.delegated_models,
-            granted.delegated_models
-        );
-
-        // 重载后持久化一致。
-        let reloaded = SettingsService::load(Arc::clone(&store), "Hub".into()).await?;
-        assert_eq!(reloaded.get().await, after_other);
-
-        // 显式传空集合可撤销全部派工授权，且不影响 hidden_models。
-        let revoked = reloaded
-            .update(SettingsPatch {
-                delegated_models: Some(BTreeMap::new()),
-                ..Default::default()
-            })
-            .await?
-            .settings;
-        assert!(revoked.delegated_models.is_empty());
-        assert_eq!(
-            revoked.model_prefs.hidden_models,
-            after_other.model_prefs.hidden_models
-        );
-
-        let after_revoke = SettingsService::load(store, "Hub".into()).await?;
-        assert!(after_revoke.get().await.delegated_models.is_empty());
-        assert_eq!(
-            after_revoke.get().await.model_prefs.hidden_models,
-            after_other.model_prefs.hidden_models
-        );
-        Ok(())
-    }
-}
+#[path = "settings_tests.rs"]
+mod tests;

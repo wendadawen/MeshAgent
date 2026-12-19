@@ -1,5 +1,5 @@
 //! 事件分页：统一游标推进；仅历史候选页延后装载外置附件。
-use super::codec::{EventRow, as_i64, query_err};
+use super::codec::{EVENT_COLS, EventRow, as_i64, query_err};
 use super::{EventEnvelope, SqliteStore, StoreError, attachments, codec};
 pub(super) enum ReadOrder {
     Asc,
@@ -41,7 +41,7 @@ impl SqliteStore {
         };
         let order = if backwards { "DESC" } else { "ASC" };
         let sql = format!(
-            "SELECT seq, ts, session_id, payload_json FROM events \
+            "SELECT {EVENT_COLS} FROM events \
              WHERE seq BETWEEN ? AND ? {scope} {type_filter} \
              ORDER BY seq {order} LIMIT ?"
         );

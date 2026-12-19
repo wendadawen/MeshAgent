@@ -1,22 +1,22 @@
-//! CDP 实况推流循环：混合 screencast 与静止高分屏 WebP 补帧（交互跟手 + 静止锐利防回糊）。
+//! CDP 实况推流循环：有状态 `CdpStreamLoop<S>` 混合 screencast 与静止高分屏 WebP 补帧。
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
-use mesh_protocol::WebCdpInputEvent;
+use futures_util::{Sink, SinkExt, StreamExt};
 #[cfg(test)]
 use mesh_protocol::{Event, EventEnvelope};
+use mesh_protocol::{WebCdpInputEvent, WebCdpNavAction};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_cdp::{
     CdpViewport, MAX_HI_RES_WEBP_B64_BYTES, capture_screenshot_hi_res_params,
-    capture_screenshot_jpeg_params, cdp_input_messages, merge_input,
+    capture_screenshot_jpeg_params,
 };
 use crate::workspace::web_window::history_target_entry;
 
@@ -38,16 +38,10 @@ pub(super) enum CdpLoopExit {
     FrameUnavailable,
 }
 
-pub(super) enum CdpNav {
-    Goto(String),
-    Reload,
-    Back,
-    Forward,
-}
-
-pub(super) enum CdpControl {
+/// 推流控制指令（供网关与测试统一向 `WebPreviewManager::cdp_control` 投递）。
+pub enum CdpControl {
     Input(WebCdpInputEvent),
-    Navigate(CdpNav),
+    Navigate(WebCdpNavAction),
     Resize(CdpViewport),
     ExtractSelection {
         reply: oneshot::Sender<Result<String, WorkspaceError>>,
@@ -74,17 +68,310 @@ mod ext;
 #[path = "web_frames.rs"]
 mod frames;
 pub(in crate::workspace) use ext::CdpLoopCtx;
-use ext::PendingShot;
+use ext::{FramePayload, FrameStreamState, PendingShot, SelectProbeEntry};
 pub(crate) use frames::WebFrames;
 
-pub(super) async fn send_ws_timed(
-    sink: &mut (impl futures_util::Sink<Message> + Unpin),
-    msg: Message,
-) -> bool {
+pub(super) async fn send_ws_timed(sink: &mut (impl Sink<Message> + Unpin), msg: Message) -> bool {
     matches!(
         tokio::time::timeout(WS_SEND_TIMEOUT, sink.send(msg)).await,
         Ok(Ok(()))
     )
+}
+
+struct CdpStreamLoop<S> {
+    sink: S,
+    frames: Arc<WebFrames>,
+    ctx: CdpLoopCtx,
+    vp: CdpViewport,
+    next_id: u64,
+    stream_state: FrameStreamState,
+    pending_selects: HashMap<u64, SelectProbeEntry>,
+    pending_evals: HashMap<u64, oneshot::Sender<Result<String, WorkspaceError>>>,
+    pending_history: HashMap<u64, i64>,
+    pending_shot: Option<PendingShot>,
+    nav_seq: u64,
+    has_hi_res: bool,
+    hi_res_at: Option<Instant>,
+    last_hover_at: Option<Instant>,
+    motion_seq: u64,
+    hi_res_motion_seq: u64,
+    consecutive_shot_errors: u8,
+    first_shot_error_at: Option<Instant>,
+    last_frame_at: Option<Instant>,
+    last_stream_emit_at: Option<Instant>,
+    last_motion_at: Option<Instant>,
+    last_front_at: Option<Instant>,
+    last_refine_sent_at: Option<Instant>,
+    first_frame_deadline: Instant,
+    refine_deadline: Option<Instant>,
+    cur_url: String,
+}
+
+impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
+    fn new(sink: S, frames: Arc<WebFrames>, ctx: CdpLoopCtx) -> Self {
+        let now = Instant::now();
+        let vp = ctx.viewport;
+        let stream_state = FrameStreamState::new(ctx.ephemeral_tx.is_some());
+        Self {
+            sink,
+            frames,
+            ctx,
+            vp,
+            next_id: 1,
+            stream_state,
+            pending_selects: HashMap::new(),
+            pending_evals: HashMap::new(),
+            pending_history: HashMap::new(),
+            pending_shot: None,
+            nav_seq: 0,
+            has_hi_res: false,
+            hi_res_at: None,
+            last_hover_at: None,
+            motion_seq: 0,
+            hi_res_motion_seq: 0,
+            consecutive_shot_errors: 0,
+            first_shot_error_at: None,
+            last_frame_at: None,
+            last_stream_emit_at: None,
+            last_motion_at: None,
+            last_front_at: Some(now),
+            last_refine_sent_at: None,
+            first_frame_deadline: now + FIRST_FRAME_STALL_TIMEOUT,
+            refine_deadline: None,
+            cur_url: String::new(),
+        }
+    }
+
+    async fn trigger_refine_shot(&mut self) -> Option<CdpLoopExit> {
+        self.refine_deadline = None;
+        let now = Instant::now();
+        if let Some(shot) = &self.pending_shot
+            && shot.is_current(self.motion_seq, self.nav_seq)
+            && now < shot.sent_at + SHOT_GRACE
+        {
+            self.refine_deadline = Some(shot.sent_at + SHOT_GRACE);
+            return None;
+        }
+        let Some(shot_id) = self
+            .send_cmd("Page.captureScreenshot", capture_screenshot_hi_res_params())
+            .await
+        else {
+            return Some(CdpLoopExit::Disconnected);
+        };
+        self.pending_shot = Some(PendingShot::new(shot_id, self.motion_seq, self.nav_seq));
+        self.last_refine_sent_at = Some(now);
+        None
+    }
+
+    async fn handle_cdp_text(&mut self, text: &str) -> Option<CdpLoopExit> {
+        let Ok(mut val) = serde_json::from_str::<Value>(text) else {
+            return None;
+        };
+        if let Some(id) = val.get("id").and_then(Value::as_u64) {
+            if let Some(delta) = self.pending_history.remove(&id) {
+                if let Some(entry_id) = history_target_entry(&val, delta)
+                    && self
+                        .send_cmd(
+                            "Page.navigateToHistoryEntry",
+                            json!({ "entryId": entry_id }),
+                        )
+                        .await
+                        .is_none()
+                {
+                    return Some(CdpLoopExit::Disconnected);
+                }
+                return None;
+            }
+            if let Some(reply) = self.pending_evals.remove(&id) {
+                ext::complete_eval_reply(&val, reply);
+                return None;
+            }
+            if let Some(shot) = self.pending_shot.take_if(|s| s.id == id) {
+                return self.handle_shot_reply(shot, &mut val).await;
+            }
+        }
+        if self.handle_ext_event(&val) {
+            return None;
+        }
+        let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+        match method {
+            "Input.dragIntercepted" => None,
+            "Page.frameNavigated" => {
+                if val
+                    .pointer("/params/frame/parentId")
+                    .and_then(Value::as_str)
+                    .is_none()
+                {
+                    self.reset_view_transition(true, false);
+                    self.nav_seq += 1;
+                    self.cur_url = val
+                        .pointer("/params/frame/url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let now = Instant::now();
+                    if self.last_frame_at.is_none() {
+                        self.first_frame_deadline = now + FIRST_FRAME_STALL_TIMEOUT;
+                    }
+                    self.refine_deadline = Some(now + HI_RES_REFINE_DELAY);
+                }
+                None
+            }
+            "Page.loadEventFired" => {
+                self.has_hi_res = false;
+                self.pending_shot = None;
+                self.refine_deadline = Some(Instant::now() + HI_RES_REFINE_DELAY);
+                None
+            }
+            "Page.screencastFrame" => self.handle_screencast_frame(&mut val).await,
+            _ => None,
+        }
+    }
+
+    async fn handle_shot_reply(
+        &mut self,
+        shot: PendingShot,
+        val: &mut Value,
+    ) -> Option<CdpLoopExit> {
+        if !shot.is_current(self.motion_seq, self.nav_seq) {
+            self.refine_deadline
+                .get_or_insert_with(|| Instant::now() + HI_RES_REFINE_DELAY);
+            return None;
+        }
+        if self.refine_deadline == Some(shot.sent_at + SHOT_GRACE) {
+            self.refine_deadline = Some(Instant::now() + HI_RES_REFINE_DELAY);
+        }
+        if let Some(err) = val.get("error") {
+            self.has_hi_res = false;
+            self.consecutive_shot_errors = self.consecutive_shot_errors.saturating_add(1);
+            tracing::warn!(
+                tab_id = %self.ctx.tab_id,
+                consecutive = self.consecutive_shot_errors,
+                error = %err,
+                "CDP Page.captureScreenshot 失败"
+            );
+            let first_err = *self.first_shot_error_at.get_or_insert_with(Instant::now);
+            if self.consecutive_shot_errors >= 3
+                && self.last_frame_at.is_some()
+                && first_err.elapsed() >= FIRST_FRAME_STALL_TIMEOUT
+            {
+                return Some(CdpLoopExit::FrameUnavailable);
+            }
+            self.refine_deadline = Some(Instant::now() + Duration::from_millis(300));
+            return None;
+        }
+        let Some(Value::String(data)) = val.pointer_mut("/result/data").map(Value::take) else {
+            self.refine_deadline
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
+            return None;
+        };
+        self.consecutive_shot_errors = 0;
+        self.first_shot_error_at = None;
+        if shot.hi_res && data.len() > MAX_HI_RES_WEBP_B64_BYTES {
+            let Some(shot_id) = self
+                .send_cmd("Page.captureScreenshot", capture_screenshot_jpeg_params())
+                .await
+            else {
+                return Some(CdpLoopExit::Disconnected);
+            };
+            self.pending_shot = Some(PendingShot {
+                id: shot_id,
+                sent_at: Instant::now(),
+                hi_res: false,
+                ..shot
+            });
+            return None;
+        }
+        if data.len() <= MAX_CDP_FRAME_BYTES {
+            let settled_at = Instant::now();
+            self.has_hi_res = true;
+            self.hi_res_at = Some(settled_at);
+            self.hi_res_motion_seq = self.motion_seq;
+            self.last_frame_at = Some(settled_at);
+            self.stream_state.dedup.reset();
+            let (width, height) = (self.vp.width, self.vp.height);
+            self.publish_frame(
+                settled_at,
+                FramePayload {
+                    data,
+                    width,
+                    height,
+                },
+            );
+        } else {
+            self.refine_deadline
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
+        }
+        None
+    }
+
+    async fn handle_screencast_frame(&mut self, val: &mut Value) -> Option<CdpLoopExit> {
+        let params = val.get_mut("params")?;
+        let sid_num = params.get("sessionId").and_then(Value::as_i64).unwrap_or(0);
+        if self
+            .send_cmd("Page.screencastFrameAck", json!({ "sessionId": sid_num }))
+            .await
+            .is_none()
+        {
+            return Some(CdpLoopExit::Disconnected);
+        }
+        let now = Instant::now();
+        if self.refine_deadline.is_none() {
+            let earliest = self
+                .last_refine_sent_at
+                .map(|t| t + MIN_ANIM_REFINE_INTERVAL)
+                .unwrap_or(now);
+            self.refine_deadline = Some((now + HI_RES_REFINE_DELAY).max(earliest));
+        }
+        let in_motion = self
+            .last_motion_at
+            .is_some_and(|t| now.saturating_duration_since(t) < ACTIVE_MOTION_WINDOW)
+            && self.motion_seq > self.hi_res_motion_seq;
+        if self.has_hi_res && !in_motion {
+            let hold = self
+                .hi_res_at
+                .is_some_and(|t| now.saturating_duration_since(t) < HI_RES_HOLD_WINDOW);
+            let hover_grace = self
+                .last_hover_at
+                .is_some_and(|t| now.saturating_duration_since(t) < MIN_ANIM_REFINE_INTERVAL);
+            if hold || hover_grace || self.pending_shot.is_some() {
+                return None;
+            }
+            self.has_hi_res = false;
+        }
+        if self.last_stream_emit_at.is_some_and(|t| {
+            now.saturating_duration_since(t) < self.stream_state.window.min_frame_interval()
+        }) {
+            return None;
+        }
+        if self.ctx.ephemeral_tx.is_some() {
+            let allowed = self.stream_state.window.can_send(now);
+            if !self.sync_quality_if_needed().await {
+                return Some(CdpLoopExit::Disconnected);
+            }
+            if !allowed {
+                return None;
+            }
+        }
+        if let Some(Value::String(data)) = params.get_mut("data").map(Value::take)
+            && data.len() <= MAX_CDP_FRAME_BYTES
+        {
+            let (width, height) = ext::parse_screencast_dims(params, self.vp.width, self.vp.height);
+            self.last_frame_at = Some(now);
+            self.consecutive_shot_errors = 0;
+            if self.publish_frame(
+                now,
+                FramePayload {
+                    data,
+                    width,
+                    height,
+                },
+            ) {
+                self.last_stream_emit_at = Some(now);
+            }
+        }
+        None
+    }
 }
 
 pub(super) async fn run_cdp_loop_with_ctx<S>(
@@ -96,436 +383,57 @@ pub(super) async fn run_cdp_loop_with_ctx<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let generation = ctx.generation;
-    let session_id = ctx.session_id.clone();
-    let tab_id = ctx.tab_id.clone();
-    let mut vp = ctx.viewport;
-    let ephemeral_tx: Option<broadcast::Sender<mesh_protocol::EventEnvelope>> =
-        ctx.ephemeral_tx.clone();
-    let (mut sink, mut stream) = ws.split();
-    let mut next_id: u64 = 1;
-    let send_cmd = ext::cdp_msg;
-    let mut stream_state = ext::FrameStreamState::new(ephemeral_tx.is_some());
-    let mut pending_selects: HashMap<u64, ext::SelectProbeEntry> = HashMap::new();
-    let mut nav_seq = 0_u64;
-    let (init_msgs, init_shot_id) = ext::build_init_msgs(
-        &mut next_id,
-        vp,
-        stream_state.applied_quality,
-        ephemeral_tx.is_some(),
-    );
-    let mut pending_shot = Some(PendingShot::new(init_shot_id, 0, nav_seq));
+    let (sink, mut stream) = ws.split();
+    let mut state = CdpStreamLoop::new(sink, frames, ctx);
     let mut peeked_ctrl: Option<CdpControl> = None;
-    let mut pending_evals: HashMap<u64, oneshot::Sender<Result<String, WorkspaceError>>> =
-        HashMap::new();
-    let mut pending_history: HashMap<u64, i64> = HashMap::new();
-    let mut has_hi_res = false;
-    let mut hi_res_at: Option<Instant> = None;
-    let mut last_hover_at: Option<Instant> = None;
-    let mut motion_seq: u64 = 0;
-    let mut hi_res_motion_seq: u64 = 0;
-    let mut consecutive_shot_errors: u8 = 0;
-    let mut first_shot_error_at: Option<Instant> = None;
-    let mut last_frame_at: Option<Instant> = None;
-    let mut last_stream_emit_at: Option<Instant> = None;
-    let mut last_motion_at: Option<Instant> = None;
-    let mut last_front_at: Option<Instant> = Some(Instant::now());
-    let mut last_refine_sent_at: Option<Instant> = None;
-    let mut first_frame_deadline = Instant::now() + FIRST_FRAME_STALL_TIMEOUT;
-    let mut refine_deadline: Option<Instant> = None;
-    for msg in init_msgs {
-        if ctrl_rx.is_closed() {
-            return CdpLoopExit::Normal;
-        }
-        if !send_ws_timed(&mut sink, msg).await {
-            return CdpLoopExit::Disconnected;
-        }
+    if let Err(exit) = state.apply_viewport(true, &ctrl_rx).await {
+        return exit;
     }
 
-    let mut cur_url = String::new();
-
     loop {
-        // 句柄独占发送端：移除句柄即取消，不能等待积压输入或预取指令被逐个消费。
         if ctrl_rx.is_closed() {
             break;
         }
         let refine_sleep = async {
-            if let Some(at) = refine_deadline {
+            if let Some(at) = state.refine_deadline {
                 tokio::time::sleep_until(at).await;
             } else {
                 std::future::pending::<()>().await;
             }
         };
         tokio::select! {
-            _ = tokio::time::sleep_until(first_frame_deadline), if last_frame_at.is_none() => {
-                tracing::error!(
-                    tab_id = %tab_id,
-                    "CDP 页面未能返回首帧"
-                );
+            _ = tokio::time::sleep_until(state.first_frame_deadline), if state.last_frame_at.is_none() => {
+                tracing::error!(tab_id = %state.ctx.tab_id, "CDP 页面未能返回首帧");
                 return CdpLoopExit::FrameUnavailable;
             }
             _ = refine_sleep => {
-                refine_deadline = None;
-                let now = Instant::now();
-                if let Some(shot) = &pending_shot
-                    && shot.is_current(motion_seq, nav_seq)
-                    && now < shot.sent_at + SHOT_GRACE
-                {
-                    refine_deadline = Some(shot.sent_at + SHOT_GRACE);
-                    continue;
-                }
-                let shot_id = next_id;
-                next_id += 1;
-                pending_shot = Some(PendingShot::new(shot_id, motion_seq, nav_seq));
-                last_refine_sent_at = Some(now);
-                if !send_ws_timed(
-                    &mut sink,
-                    send_cmd(shot_id, "Page.captureScreenshot", capture_screenshot_hi_res_params()),
-                ).await {
-                    return CdpLoopExit::Disconnected;
+                if let Some(exit) = state.trigger_refine_shot().await {
+                    return exit;
                 }
             }
             ctrl = async {
-                if let Some(c) = peeked_ctrl.take() {
-                    Some(c)
-                } else {
-                    ctrl_rx.recv().await
-                }
+                if let Some(c) = peeked_ctrl.take() { Some(c) } else { ctrl_rx.recv().await }
             } => {
                 if ctrl_rx.is_closed() { break; }
-                match ctrl {
-                    None => break,
-                    Some(other_ctrl) => match ext::translate_ext_control(
-                        other_ctrl,
-                        &mut next_id,
-                        &mut stream_state,
-                        vp,
-                        Instant::now(),
-                    ) {
-                        Ok(msgs) => {
-                            for msg in msgs {
-                                if !send_ws_timed(&mut sink, msg).await {
-                                    return CdpLoopExit::Disconnected;
-                                }
-                            }
-                            continue;
-                        }
-                        Err(CdpControl::Resize(next_vp)) => {
-                        if next_vp == vp {
-                            continue;
-                        }
-                        vp = next_vp;
-                        frames.invalidate(generation);
-                        stream_state.reset_for_transition();
-                        has_hi_res = false;
-                        last_stream_emit_at = None;
-                        motion_seq = motion_seq.saturating_add(1);
-                        refine_deadline = None;
-                        last_front_at = Some(Instant::now());
-                        nav_seq += 1;
-                        stream_state.applied_quality = stream_state.window.target_jpeg_quality();
-                        let (resize_msgs, shot_id) =
-                            ext::build_resize_msgs(&mut next_id, vp, stream_state.applied_quality);
-                        pending_shot = Some(PendingShot::new(shot_id, motion_seq, nav_seq));
-                        for msg in resize_msgs {
-                            if !send_ws_timed(&mut sink, msg).await {
-                                return CdpLoopExit::Disconnected;
-                            }
-                        }
-                    }
-                    Err(CdpControl::Input(mut ev)) => {
-                        // 合并通道中已积压的相邻滚轮与指针移动，消除快滑时的输入排队延迟。
-                        while let Ok(next) = ctrl_rx.try_recv() {
-                            if let CdpControl::Input(input) = &next && merge_input(&mut ev, input) {
-                                continue;
-                            }
-                            peeked_ctrl = Some(next);
-                            break;
-                        }
-                        if ctrl_rx.is_closed() { break; }
-                        let now = Instant::now();
-                        let is_hover = matches!(ev, WebCdpInputEvent::MouseMove { buttons: 0, .. });
-                        if is_hover {
-                            last_hover_at = Some(now);
-                        } else {
-                            // 普通悬停不能延长低分辨率推流窗口；实际画面变动由 screencast 触发高清补帧。
-                            motion_seq = motion_seq.saturating_add(1);
-                            last_motion_at = Some(now);
-                            refine_deadline = Some(now + HI_RES_REFINE_DELAY);
-                        }
-                        let need_front = last_front_at
-                            .is_none_or(|t| now.saturating_duration_since(t) >= BRING_TO_FRONT_INTERVAL);
-                        if need_front {
-                            last_front_at = Some(now);
-                            let msg = send_cmd(next_id, "Page.bringToFront", json!({}));
-                            next_id += 1;
-                            if !send_ws_timed(&mut sink, msg).await {
-                                return CdpLoopExit::Disconnected;
-                            }
-                        }
-                        let select_probe = ephemeral_tx.as_ref().and_then(|_| {
-                            ext::maybe_probe_select_on_click(&ev, &mut next_id, &mut pending_selects)
-                        });
-                        for (method, params) in cdp_input_messages(ev) {
-                            if ctrl_rx.is_closed() { break; }
-                            let msg = send_cmd(next_id, method, params);
-                            next_id += 1;
-                            if !send_ws_timed(&mut sink, msg).await {
-                                return CdpLoopExit::Disconnected;
-                            }
-                        }
-                        if let Some(probe) = select_probe && !send_ws_timed(&mut sink, probe).await {
-                            return CdpLoopExit::Disconnected;
-                        }
-                    }
-                    Err(CdpControl::ExtractSelection { reply }) => {
-                        let eval_id = next_id;
-                        next_id += 1;
-                        if !ext::dispatch_extract_selection(eval_id, reply, &mut pending_evals, &mut sink).await {
-                            return CdpLoopExit::Disconnected;
-                        }
-                    }
-                    Err(CdpControl::Navigate(act)) => {
-                        let now = Instant::now();
-                        if last_frame_at.is_none() {
-                            first_frame_deadline = now + FIRST_FRAME_STALL_TIMEOUT;
-                        }
-                        frames.invalidate(generation);
-                        stream_state.reset_for_transition();
-                        pending_selects.clear();
-                        has_hi_res = false;
-                        last_stream_emit_at = None;
-                        motion_seq = motion_seq.saturating_add(1);
-                        last_motion_at = Some(now);
-                        last_front_at = Some(now);
-                        pending_shot = None;
-                        refine_deadline = Some(now + HI_RES_REFINE_DELAY);
-                        let front = send_cmd(next_id, "Page.bringToFront", json!({}));
-                        next_id += 1;
-                        if !send_ws_timed(&mut sink, front).await { return CdpLoopExit::Disconnected; }
-                        if ctrl_rx.is_closed() { break; }
-                        let (method, params) = ext::build_nav_command(act, next_id, &mut pending_history);
-                        let msg = send_cmd(next_id, method, params);
-                        next_id += 1;
-                        if !send_ws_timed(&mut sink, msg).await { return CdpLoopExit::Disconnected; }
-                    }
-                    Err(_) => continue,
-                    },
+                let Some(ctrl) = ctrl else { break; };
+                if let Err(exit) = state.handle_control(ctrl, &mut ctrl_rx, &mut peeked_ctrl).await {
+                    if matches!(exit, CdpLoopExit::Normal) { break; }
+                    return exit;
                 }
             }
             frame = stream.next() => {
                 let text = match frame {
                     Some(Ok(Message::Text(t))) => t,
                     Some(Ok(Message::Ping(payload))) => {
-                        if !send_ws_timed(&mut sink, Message::Pong(payload)).await {
-                            break;
-                        }
+                        if !send_ws_timed(&mut state.sink, Message::Pong(payload)).await { break; }
                         continue;
                     }
                     Some(Ok(Message::Pong(_) | Message::Binary(_))) => continue,
                     _ => break,
                 };
-                let Ok(mut val) = serde_json::from_str::<Value>(&text) else {
-                    continue;
-                };
-                if let Some(id) = val.get("id").and_then(Value::as_u64)
-                    && let Some(delta) = pending_history.remove(&id)
-                {
-                    if let Some(entry_id) = history_target_entry(&val, delta) {
-                        let msg = send_cmd(next_id, "Page.navigateToHistoryEntry", json!({ "entryId": entry_id }));
-                        next_id += 1;
-                        if !send_ws_timed(&mut sink, msg).await {
-                            return CdpLoopExit::Disconnected;
-                        }
-                    }
-                    continue;
-                }
-                if let Some(id) = val.get("id").and_then(Value::as_u64)
-                    && let Some(reply) = pending_evals.remove(&id)
-                {
-                    ext::complete_eval_reply(&val, reply);
-                    continue;
-                }
-                if let Some(shot) = pending_shot.take_if(|s| val.get("id").and_then(Value::as_u64) == Some(s.id)) {
-                    // 拖动、滚动、导航或重排前的截图已失效，连同它的错误/降级回包一并丢弃。
-                    if !shot.is_current(motion_seq, nav_seq) {
-                        refine_deadline.get_or_insert_with(|| Instant::now() + HI_RES_REFINE_DELAY);
-                        continue;
-                    }
-                    // 只有之前被在途截图阻塞的补拍需要重新计时，不缩短持续动画的节流窗口。
-                    if refine_deadline == Some(shot.sent_at + SHOT_GRACE) {
-                        refine_deadline = Some(Instant::now() + HI_RES_REFINE_DELAY);
-                    }
-                    if let Some(err) = val.get("error") {
-                        // 加载或单页渲染切换时也可能短暂截屏失败，必须给予页面完整的恢复窗口。
-                        has_hi_res = false;
-                        consecutive_shot_errors = consecutive_shot_errors.saturating_add(1);
-                        tracing::warn!(
-                            tab_id = %tab_id,
-                            consecutive = consecutive_shot_errors,
-                            error = %err,
-                            "CDP Page.captureScreenshot 失败"
-                        );
-                        let first_err = *first_shot_error_at.get_or_insert_with(Instant::now);
-                        if consecutive_shot_errors >= 3
-                            && last_frame_at.is_some()
-                            && first_err.elapsed() >= FIRST_FRAME_STALL_TIMEOUT
-                        {
-                            return CdpLoopExit::FrameUnavailable;
-                        }
-                        refine_deadline = Some(Instant::now() + Duration::from_millis(300));
-                    } else if let Some(Value::String(data)) = val.pointer_mut("/result/data").map(Value::take) {
-                        consecutive_shot_errors = 0;
-                        first_shot_error_at = None;
-                        if shot.hi_res && data.len() > MAX_HI_RES_WEBP_B64_BYTES {
-                            // 超大相册页高分 WebP 过重时，自动回退一帧 JPEG 保持流畅。
-                            let shot_id = next_id;
-                            next_id += 1;
-                            pending_shot = Some(PendingShot { id: shot_id, sent_at: Instant::now(), hi_res: false, ..shot });
-                            if !send_ws_timed(
-                                &mut sink,
-                                send_cmd(shot_id, "Page.captureScreenshot", capture_screenshot_jpeg_params()),
-                            ).await {
-                                return CdpLoopExit::Disconnected;
-                            }
-                            continue;
-                        }
-                        if data.len() <= MAX_CDP_FRAME_BYTES {
-                            let settled_at = Instant::now();
-                            has_hi_res = true;
-                            hi_res_at = Some(settled_at);
-                            hi_res_motion_seq = motion_seq;
-                            last_frame_at = Some(settled_at);
-                            stream_state.dedup.reset();
-                            ext::publish_stream_frame(
-                                &frames,
-                                &ctx,
-                                &mut stream_state,
-                                settled_at,
-                                ext::FramePayload {
-                                    data,
-                                    url: &cur_url,
-                                    width: vp.width,
-                                    height: vp.height,
-                                },
-                            );
-                        } else {
-                            refine_deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
-                        }
-                    } else {
-                        refine_deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
-                    }
-                    continue;
-                }
-                if let Some(ref tx) = ephemeral_tx
-                    && let Some(ev) = ext::handle_ext_cdp_message(&val, &tab_id, &mut pending_selects)
-                {
-                    ext::emit_overlay_event(tx, &session_id, ev);
-                    continue;
-                }
-                let method = val.get("method").and_then(Value::as_str).unwrap_or("");
-                if method == "Input.dragIntercepted" {
-                    // 静默吞掉已拦截的原生拖放事件，彻底杜绝触发宿主机 OS 级拖拽死锁。
-                    continue;
-                }
-                if method == "Page.frameNavigated" {
-                    let is_subframe = val
-                        .pointer("/params/frame/parentId")
-                        .and_then(Value::as_str)
-                        .is_some();
-                    if !is_subframe {
-                        frames.invalidate(generation);
-                        stream_state.window.reset_in_flight();
-                        pending_selects.clear();
-                        last_stream_emit_at = None;
-                        nav_seq += 1;
-                        cur_url = val.pointer("/params/frame/url").and_then(Value::as_str).unwrap_or_default().to_owned();
-                        if last_frame_at.is_none() {
-                            first_frame_deadline = Instant::now() + FIRST_FRAME_STALL_TIMEOUT;
-                        }
-                        has_hi_res = false;
-                        refine_deadline = Some(Instant::now() + HI_RES_REFINE_DELAY);
-                    }
-                    continue;
-                }
-                if method == "Page.loadEventFired" {
-                    has_hi_res = false;
-                    pending_shot = None;
-                    refine_deadline = Some(Instant::now() + HI_RES_REFINE_DELAY);
-                    continue;
-                }
-                if method == "Page.screencastFrame" {
-                    let Some(params) = val.get_mut("params") else {
-                        continue;
-                    };
-                    let sid_num = params.get("sessionId").and_then(Value::as_i64).unwrap_or(0);
-                    let ack = send_cmd(next_id, "Page.screencastFrameAck", json!({ "sessionId": sid_num }));
-                    next_id += 1;
-                    if !send_ws_timed(&mut sink, ack).await {
-                        break;
-                    }
-                    let now = Instant::now();
-                    // 即使一帧高清截图正在等待返回，后续真实画面变动也需要安排补拍。
-                    if refine_deadline.is_none() {
-                        let earliest = last_refine_sent_at
-                            .map(|t| t + MIN_ANIM_REFINE_INTERVAL)
-                            .unwrap_or(now);
-                        refine_deadline = Some((now + HI_RES_REFINE_DELAY).max(earliest));
-                    }
-                    let in_motion = last_motion_at
-                        .is_some_and(|t| now.saturating_duration_since(t) < ACTIVE_MOTION_WINDOW)
-                        && motion_seq > hi_res_motion_seq;
-                    if has_hi_res && !in_motion {
-                        let hold = hi_res_at
-                            .is_some_and(|t| now.saturating_duration_since(t) < HI_RES_HOLD_WINDOW);
-                        let hover_grace = last_hover_at
-                            .is_some_and(|t| now.saturating_duration_since(t) < MIN_ANIM_REFINE_INTERVAL);
-                        if hold || hover_grace || pending_shot.is_some() {
-                            // 高分帧刚落地、悬停微变或高清补拍在途时保留清晰帧，避免回糊闪烁。
-                            continue;
-                        }
-                        // 超出短保护窗后页面主动发来新帧（弹窗/倒计时/动画），立刻放行不再冻屏。
-                        has_hi_res = false;
-                    }
-                    if last_stream_emit_at.is_some_and(|t| {
-                        now.saturating_duration_since(t) < stream_state.window.min_frame_interval()
-                    }) {
-                        continue;
-                    }
-                    if ephemeral_tx.is_some() {
-                        let allowed = stream_state.window.can_send(now);
-                        if let Some(restart_msgs) = ext::maybe_sync_quality(
-                            &stream_state.window,
-                            &mut stream_state.applied_quality,
-                            vp,
-                            &mut next_id,
-                        ) {
-                            for msg in restart_msgs {
-                                if !send_ws_timed(&mut sink, msg).await {
-                                    return CdpLoopExit::Disconnected;
-                                }
-                            }
-                        }
-                        if !allowed {
-                            continue;
-                        }
-                    }
-                    if let Some(Value::String(data)) = params.get_mut("data").map(Value::take)
-                        && data.len() <= MAX_CDP_FRAME_BYTES
-                    {
-                        let (width, height) = ext::parse_screencast_dims(params, vp.width, vp.height);
-                        last_frame_at = Some(now);
-                        consecutive_shot_errors = 0;
-                        if ext::publish_stream_frame(
-                            &frames,
-                            &ctx,
-                            &mut stream_state,
-                            now,
-                            ext::FramePayload { data, url: &cur_url, width, height },
-                        ) {
-                            last_stream_emit_at = Some(now);
-                        }
-                    }
+                if let Some(exit) = state.handle_cdp_text(&text).await {
+                    if matches!(exit, CdpLoopExit::Disconnected) { break; }
+                    return exit;
                 }
             }
         }
@@ -533,10 +441,7 @@ where
     if ctrl_rx.is_closed() {
         drop(peeked_ctrl);
         drop(ctrl_rx);
-        drop(pending_evals);
-        for msg in ext::run_cdp_loop_shutdown_msgs(next_id) {
-            let _ = send_ws_timed(&mut sink, msg).await;
-        }
+        state.shutdown().await;
         return CdpLoopExit::Normal;
     }
     CdpLoopExit::Disconnected

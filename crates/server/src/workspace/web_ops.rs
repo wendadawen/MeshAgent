@@ -1,12 +1,9 @@
 //! `WebPreviewManager` 的控制权锁、AI 光标、帧确认与无头弹窗/下拉/文件选择扩展方法。
 
 use std::path::Path;
-use std::sync::atomic::Ordering;
 
-use chrono::Utc;
 use mesh_protocol::{
-    CdpTargetInfo, Event, EventEnvelope, WebCdpInputEvent, WebCdpNavAction, WebControlHolder,
-    WebControlState, WebPointerAction,
+    CdpTargetInfo, Event, WebCdpNavAction, WebControlHolder, WebControlState, WebPointerAction,
 };
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -14,11 +11,8 @@ use uuid::Uuid;
 use super::{WebPreviewManager, now_millis};
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_browser::{ManagedBrowser, cdp_close_tab};
-use crate::workspace::web_cdp::CdpViewport;
-use crate::workspace::web_http::{
-    cdp_browser_endpoint, cdp_list_targets, validate_cdp_navigate_url, validate_target_id,
-};
-use crate::workspace::web_stream::{CdpControl, CdpNav};
+use crate::workspace::web_http::{cdp_browser_endpoint, cdp_list_targets, validate_target_id};
+use crate::workspace::web_stream::CdpControl;
 use crate::workspace::web_window::focus_page_in_window;
 
 impl WebPreviewManager {
@@ -127,12 +121,7 @@ impl WebPreviewManager {
                     ));
                 }
             }
-            self.last_port.store(0, Ordering::Relaxed);
-            self.zero_tab_since_ms.store(0, Ordering::Relaxed);
-            *crate::util::lock_unpoisoned(&self.browser_endpoint) = None;
-            crate::util::lock_unpoisoned(&self.quota).clear();
-            let _ = self.monitor.lock().await.take();
-            guard.take()
+            self.take_managed_for_shutdown(&mut guard).await
         };
         self.clear_all_streams().await;
         if let Some(mut b) = managed {
@@ -229,14 +218,12 @@ impl WebPreviewManager {
 
     pub fn set_control(&self, session_id: &str, holder: WebControlHolder) -> WebControlState {
         let state = self.controls.set(session_id, holder);
-        let _ = self.ephemeral_tx.send(EventEnvelope {
-            seq: 0,
-            ts: Utc::now().timestamp_millis(),
-            session_id: Some(session_id.to_owned()),
-            event: Event::WebControlChanged {
+        self.emit_event(
+            Some(session_id.to_owned()),
+            Event::WebControlChanged {
                 state: state.clone(),
             },
-        });
+        );
         state
     }
 
@@ -285,108 +272,16 @@ impl WebPreviewManager {
         y: i32,
         action: WebPointerAction,
     ) {
-        let _ = self.ephemeral_tx.send(EventEnvelope {
-            seq: 0,
-            ts: Utc::now().timestamp_millis(),
-            session_id: Some(owner_id.to_owned()),
-            event: Event::WebAgentPointer {
+        self.emit_event(
+            Some(owner_id.to_owned()),
+            Event::WebAgentPointer {
                 tab_id: String::new(),
                 target_id: target_id.to_owned(),
                 x,
                 y,
                 action,
             },
-        });
-    }
-
-    pub async fn cdp_frame_ack_owned(
-        &self,
-        conn_id: Uuid,
-        tab_id: &str,
-        frame_id: u64,
-    ) -> Result<(), WorkspaceError> {
-        self.cdp_ctrl(conn_id, tab_id, None, CdpControl::FrameAck { frame_id })
-            .await
-    }
-
-    pub async fn cdp_handle_dialog_owned(
-        &self,
-        conn_id: Uuid,
-        tab_id: &str,
-        accept: bool,
-        prompt_text: Option<String>,
-    ) -> Result<(), WorkspaceError> {
-        self.cdp_ctrl(
-            conn_id,
-            tab_id,
-            None,
-            CdpControl::HandleDialog {
-                accept,
-                prompt_text,
-            },
-        )
-        .await
-    }
-
-    pub async fn cdp_select_option_owned(
-        &self,
-        conn_id: Uuid,
-        tab_id: &str,
-        selector_id: String,
-        indices: Vec<u32>,
-    ) -> Result<(), WorkspaceError> {
-        self.cdp_ctrl(
-            conn_id,
-            tab_id,
-            None,
-            CdpControl::SelectOption {
-                selector_id,
-                indices,
-            },
-        )
-        .await
-    }
-
-    /// 将已校验安全的本地工作区路径直接投递到已核验归属的 CDP 标签页。
-    pub async fn cdp_set_file_input_owned(
-        &self,
-        conn_id: Uuid,
-        session_id: &str,
-        tab_id: &str,
-        backend_node_id: u64,
-        safe_paths: Vec<String>,
-    ) -> Result<(), WorkspaceError> {
-        self.cdp_ctrl(
-            conn_id,
-            tab_id,
-            Some(session_id),
-            CdpControl::SetFileInput {
-                backend_node_id,
-                paths: safe_paths,
-            },
-        )
-        .await
-    }
-
-    /// 动态调整已附着 CDP 页面的逻辑视口与缩放比（无需重新附着，静态页同步重绘）。
-    pub async fn cdp_resize_owned(
-        &self,
-        conn_id: Uuid,
-        tab_id: &str,
-        viewport: CdpViewport,
-    ) -> Result<(), WorkspaceError> {
-        self.cdp_ctrl(conn_id, tab_id, None, CdpControl::Resize(viewport))
-            .await
-    }
-
-    pub async fn cdp_input_owned(
-        &self,
-        conn_id: Uuid,
-        tab_id: &str,
-        input: WebCdpInputEvent,
-    ) -> Result<(), WorkspaceError> {
-        self.cdp_ctrl(conn_id, tab_id, None, CdpControl::Input(input))
-            .await
+        );
     }
 
     /// 提取已附着 CDP 页面的当前选中文本（供快捷键复制与剪切）。
@@ -396,7 +291,7 @@ impl WebPreviewManager {
         tab_id: &str,
     ) -> Result<String, WorkspaceError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.cdp_ctrl(
+        self.cdp_control(
             conn_id,
             tab_id,
             None,
@@ -407,21 +302,5 @@ impl WebPreviewManager {
             .await
             .map_err(|_| WorkspaceError::Io("提取页面选中文本超时".into()))?
             .map_err(|_| WorkspaceError::Io("CDP 实况流已断开".into()))?
-    }
-
-    pub async fn cdp_navigate_owned(
-        &self,
-        conn_id: Uuid,
-        tab_id: &str,
-        action: WebCdpNavAction,
-    ) -> Result<(), WorkspaceError> {
-        let nav = match action {
-            WebCdpNavAction::Goto { url } => CdpNav::Goto(validate_cdp_navigate_url(&url)?),
-            WebCdpNavAction::Reload => CdpNav::Reload,
-            WebCdpNavAction::Back => CdpNav::Back,
-            WebCdpNavAction::Forward => CdpNav::Forward,
-        };
-        self.cdp_ctrl(conn_id, tab_id, None, CdpControl::Navigate(nav))
-            .await
     }
 }

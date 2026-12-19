@@ -13,9 +13,9 @@ use sqlx::SqlitePool;
 use tracing::warn;
 
 use crate::fs_util::{ensure_private_dir, write_private_atomic_mkdir};
+use crate::storage::StoreError;
 use crate::storage::sqlite::codec::{codec_err, event_type_name, query_err};
 use crate::storage::sqlite::fs_err;
-use crate::storage::traits::StoreError;
 
 const BLOB_REF_PREFIX: &str = "mesh-blob:sha256:";
 
@@ -103,7 +103,7 @@ fn is_hex_digest(hex_digest: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn blob_path(attachments_dir: &Path, hex_digest: &str) -> Option<PathBuf> {
+pub(super) fn blob_path(attachments_dir: &Path, hex_digest: &str) -> Option<PathBuf> {
     if !is_hex_digest(hex_digest) {
         return None;
     }

@@ -230,48 +230,12 @@ pub(super) async fn annotate_entries(
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
-    use std::process::Command as StdCommand;
-
     use crate::workspace::files::LocalFileSystem;
-    use crate::workspace::traits::FileSystem;
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new(prefix: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&p).expect("创建临时目录");
-            Self(p)
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn git(dir: &Path, args: &[&str]) {
-        let out = StdCommand::new("git")
-            .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false"])
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .expect("运行 git 失败");
-        assert!(
-            out.status.success(),
-            "git {:?} 失败: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    use crate::workspace::test_support::{TestDir, git, git_commit};
 
     #[tokio::test]
     async fn annotates_file_status_folder_bubble_ignore_untracked_dir_and_subdir_path() {
-        let tmp = TempDir::new("mesh-files-git");
+        let tmp = TestDir::new("files-git");
         let repo = tmp.path().join("repo");
         let sub = repo.join("sub");
         let nested = sub.join("src");
@@ -287,21 +251,7 @@ mod tests {
         std::fs::write(sub.join("staged.txt"), "v1\n").expect("写 staged.txt");
         std::fs::write(sub.join("clean.txt"), "ok\n").expect("写 clean.txt");
         std::fs::write(sub.join(".env"), "SECRET=1\n").expect("写 .env");
-        git(&repo, &["add", "-A"]);
-        git(
-            &repo,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@local",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-m",
-                "init",
-            ],
-        );
+        git_commit(&repo, "init");
 
         // 构造修改、仅暂存修改、未跟踪目录（含被忽略日志）、被忽略目录及敏感文件修改
         std::fs::write(nested.join("lib.rs"), "pub fn a() { 1 }\n").expect("改 lib.rs");
@@ -371,7 +321,7 @@ mod tests {
 
     #[tokio::test]
     async fn annotates_multi_repo_parent_submodule_and_hides_symlink_secrets() {
-        let tmp = TempDir::new("mesh-files-git-nested");
+        let tmp = TestDir::new("files-git-nested");
         let fs = LocalFileSystem::with_data_dir(tmp.path().join("hub_data"));
 
         // 1) 非 Git 多仓库父目录包含子仓库：父目录列表不报错，子仓库内状态与忽略完整生效且不下发跨仓 git_path。
@@ -381,21 +331,7 @@ mod tests {
         git(&child_repo, &["init"]);
         std::fs::write(child_repo.join(".gitignore"), "*.log\n").expect("写 gitignore");
         std::fs::write(child_repo.join("src/lib.rs"), "pub fn v1() {}\n").expect("写 lib.rs");
-        git(&child_repo, &["add", "-A"]);
-        git(
-            &child_repo,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@local",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-m",
-                "init",
-            ],
-        );
+        git_commit(&child_repo, "init");
         std::fs::write(child_repo.join("src/lib.rs"), "pub fn v2() {}\n").expect("改 lib.rs");
         std::fs::write(child_repo.join("debug.log"), "ignored\n").expect("写 debug.log");
         std::fs::write(child_repo.join("new.txt"), "u\n").expect("写 new.txt");
@@ -453,21 +389,7 @@ mod tests {
         std::fs::write(submod.join("app.rs"), "v1\n").expect("写 app.rs");
         std::fs::write(submod.join(".env"), "SECRET=1\n").expect("写 submod .env");
         std::fs::write(submod.join(".env.example"), "EX=1\n").expect("写 submod 模板");
-        git(&submod, &["add", "-A"]);
-        git(
-            &submod,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@local",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-m",
-                "sub init",
-            ],
-        );
+        git_commit(&submod, "sub init");
         std::fs::write(submod.join("app.rs"), "v2\n").expect("改 app.rs");
         std::fs::write(submod.join("cache.tmp"), "x\n").expect("写 cache.tmp");
         #[cfg(unix)]

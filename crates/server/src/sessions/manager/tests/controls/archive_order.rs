@@ -8,7 +8,6 @@ use mesh_protocol::{Event, SessionStatus};
 use super::super::extra::mock_params;
 use super::{TestResult, dispatch_collab_round, harness, spawn_child, start_blocked, wait_ev};
 use crate::sessions::{SessionError, SessionManager};
-use crate::storage::Store;
 
 /// 等待同一主会话的并发归档/恢复调用拿到同一把按会话串行锁并进入排队。
 async fn wait_archive_waiter(m: &SessionManager, session_id: &str) -> TestResult {

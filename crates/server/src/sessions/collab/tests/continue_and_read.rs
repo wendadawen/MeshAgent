@@ -13,7 +13,6 @@ use super::{
     wait_turn_finished,
 };
 use crate::sessions::{PendingCollabTurn, SessionError};
-use crate::storage::Store;
 
 fn batch_prompt(tag: &str, items: &[PendingCollabTurn]) -> (String, Vec<String>) {
     let ids: Vec<String> = items.iter().map(|i| i.turn.turn_id.clone()).collect();

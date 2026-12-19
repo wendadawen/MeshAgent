@@ -1,100 +1,46 @@
 use super::*;
 use crate::workspace::git_diff_filter::RepoPaths;
-
-async fn init_temp_repo() -> Result<PathBuf, WorkspaceError> {
-    let root = std::env::temp_dir().join(format!("mesh-git-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir_all(&root)
-        .await
-        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-    assert!(run_git(&root, &["init"]).await?.ok);
-    tokio::fs::write(root.join("README.md"), "hello\n")
-        .await
-        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-    assert!(run_git(&root, &["add", "-A"]).await?.ok);
-    assert!(
-        run_git(
-            &root,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@local",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-m",
-                "init",
-            ],
-        )
-        .await?
-        .ok
-    );
-    Ok(root)
-}
+use crate::workspace::test_support::{TestDir, git, git_commit, git_commit_staged, init_git_repo};
 
 #[tokio::test]
 async fn repo_root_detects_git_repo_and_rejects_non_repo() -> Result<(), WorkspaceError> {
-    let root = init_temp_repo().await?;
+    let root = init_git_repo("git", None);
     let nested = root.join("nested");
     tokio::fs::create_dir_all(&nested)
         .await
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-    let non_git = std::env::temp_dir().join(format!("mesh-nongit-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir_all(&non_git)
-        .await
-        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    let non_git = TestDir::new("nongit");
 
-    let canonical_root = tokio::fs::canonicalize(&root)
+    let canonical_root = tokio::fs::canonicalize(root.path())
         .await
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
     assert_eq!(
-        resolve_repo_root(&root).await?,
+        resolve_repo_root(root.path()).await?,
         Some(canonical_root.clone())
     );
     assert_eq!(resolve_repo_root(&nested).await?, Some(canonical_root));
-    assert_eq!(resolve_repo_root(&non_git).await?, None);
+    assert_eq!(resolve_repo_root(non_git.path()).await?, None);
     assert_eq!(resolve_repo_root(&non_git.join("missing")).await?, None);
-
-    let _ = tokio::fs::remove_dir_all(&non_git).await;
-    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn git_graph_and_commit_detail_work_on_real_repo() -> Result<(), WorkspaceError> {
-    let root = init_temp_repo().await?;
-    tokio::fs::write(root.join("note.txt"), "line1\nline2\n")
-        .await
+    let dir = init_git_repo("git-graph", None);
+    let root = dir.path();
+    std::fs::write(root.join("note.txt"), "line1\nline2\n")
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-    assert!(run_git(&root, &["add", "note.txt"]).await?.ok);
-    assert!(
-        run_git(
-            &root,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@local",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-m",
-                "add note",
-            ],
-        )
-        .await?
-        .ok
-    );
-    tokio::fs::write(root.join("dirty.txt"), "untracked")
-        .await
+    git(root, &["add", "note.txt"]);
+    git_commit_staged(root, "add note");
+    std::fs::write(root.join("dirty.txt"), "untracked")
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
 
     let ops = LocalGitOps::with_data_dir(PathBuf::new());
-    let graph = ops.git_graph(&root, 20, None, None).await?;
+    let graph = ops.git_graph(root, 20, None, None).await?;
     assert!(!graph.branches.is_empty());
     assert_eq!(graph.dirty_files.len(), 1);
     assert_eq!(graph.dirty_files[0].path, "dirty.txt");
-    let (dirty_diff, _) = ops.git_diff(&root, Some("dirty.txt"), false, false).await?;
+    let (dirty_diff, _) = ops.git_diff(root, Some("dirty.txt"), false, false).await?;
     assert!(dirty_diff.contains("+untracked"));
     assert!(graph.commits.len() >= 2);
     let head = graph
@@ -106,19 +52,19 @@ async fn git_graph_and_commit_detail_work_on_real_repo() -> Result<(), Workspace
     // 同一仓库的提交在筛选分支上不可达时，哈希搜索也不能越过分支范围。
     let prefix = &head.sha[..12];
     assert!(
-        ops.git_graph(&root, 20, Some("HEAD~1"), Some(prefix))
+        ops.git_graph(root, 20, Some("HEAD~1"), Some(prefix))
             .await?
             .commits
             .is_empty()
     );
     assert_eq!(
-        ops.git_graph(&root, 20, Some("HEAD"), Some(prefix))
+        ops.git_graph(root, 20, Some("HEAD"), Some(prefix))
             .await?
             .commits
             .len(),
         1
     );
-    let detail = ops.git_commit_detail(&root, &head.sha, None, false).await?;
+    let detail = ops.git_commit_detail(root, &head.sha, None, false).await?;
     assert_eq!(detail.sha, head.sha);
     assert!(
         detail
@@ -127,8 +73,6 @@ async fn git_graph_and_commit_detail_work_on_real_repo() -> Result<(), Workspace
             .any(|f| f.path == "note.txt" && f.additions == 2)
     );
     assert!(detail.diff.contains("+line1"));
-
-    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
 
@@ -214,7 +158,7 @@ async fn exact_pipe_limits_are_not_truncated() {
 
 #[test]
 fn commit_rename_and_copy_preserve_exact_destination_names() {
-    let files = git_graph::parse_commit_files(
+    let files = crate::workspace::git_diff_filter::parse_commit_files(
         &RepoPaths::new(Path::new("."), Path::new("")),
         "R098\0a\0 b\t文\n \0C100\0old\0new\0A\0plain\0M\0partial",
         concat!(
@@ -241,40 +185,21 @@ fn commit_rename_and_copy_preserve_exact_destination_names() {
 #[cfg(unix)]
 #[tokio::test]
 async fn load_git_diff_blocks_symlink_bypasses_and_reads_special_filenames() {
-    let base = std::env::temp_dir().join(format!("mesh-graph-diff-{}", uuid::Uuid::new_v4()));
+    let base = TestDir::new("graph-diff");
     let repo = base.join("repo");
     let data = base.join("hub_data");
     std::fs::create_dir_all(repo.join("docs")).expect("创建 docs");
     std::fs::create_dir_all(repo.join("sub")).expect("创建 sub");
     std::fs::create_dir_all(repo.join("a")).expect("创建 a");
 
-    assert!(run_git(&repo, &["init"]).await.expect("git init").ok);
+    git(&repo, &["init"]);
     std::fs::write(repo.join(".env"), "SECRET=committed_top\n").expect("写 .env");
     std::fs::write(repo.join(".env.example"), "EXAMPLE=1\n").expect("写模板");
     std::fs::write(repo.join("sub/.env"), "SUB_SECRET=committed_sub\n").expect("写 sub/.env");
     std::fs::write(repo.join("docs/v1..v2.md"), "v1\n").expect("写 v1..v2.md");
     std::fs::write(repo.join("-notes.txt"), "n1\n").expect("写 -notes.txt");
     std::fs::write(repo.join(":draft.md"), "d1\n").expect("写 :draft.md");
-    assert!(run_git(&repo, &["add", "-A"]).await.expect("git add").ok);
-    assert!(
-        run_git(
-            &repo,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@local",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-m",
-                "init",
-            ],
-        )
-        .await
-        .expect("git commit")
-        .ok
-    );
+    git_commit(&repo, "init");
 
     // 1) `.env` 替换为指向 `.env.example` 的软链；2) `a/link` 指向 `../sub/.env`。
     std::fs::remove_file(repo.join(".env")).expect("删除 .env");
@@ -310,53 +235,31 @@ async fn load_git_diff_blocks_symlink_bypasses_and_reads_special_filenames() {
         .await
         .expect("读取 :draft.md");
     assert!(colon_diff.contains("+d2"));
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[tokio::test]
 async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_sensitive()
 -> Result<(), WorkspaceError> {
-    let root = init_temp_repo().await?;
+    let dir = init_git_repo("git-tail", None);
+    let root = dir.path();
     let huge = "0123456789abcdef".repeat(20_000); // ~320 KB > 256 KB
-    tokio::fs::write(root.join("a_huge.html"), format!("{huge}\n"))
-        .await
+    std::fs::write(root.join("a_huge.html"), format!("{huge}\n"))
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-    tokio::fs::write(root.join("z_中文日志.md"), "第一行\n第二行\n")
-        .await
+    std::fs::write(root.join("z_中文日志.md"), "第一行\n第二行\n")
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-    tokio::fs::write(root.join(".env"), "TOP_SECRET=1\n")
-        .await
+    std::fs::write(root.join(".env"), "TOP_SECRET=1\n")
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-    assert!(run_git(&root, &["add", "-A"]).await?.ok);
-    assert!(
-        run_git(
-            &root,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@local",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-m",
-                "huge html plus small note",
-            ],
-        )
-        .await?
-        .ok
-    );
+    git_commit(root, "huge html plus small note");
 
     let ops = LocalGitOps::with_data_dir(PathBuf::new());
-    let graph = ops.git_graph(&root, 10, None, None).await?;
+    let graph = ops.git_graph(root, 10, None, None).await?;
     let head = graph
         .commits
         .first()
         .ok_or_else(|| WorkspaceError::Git("missing head".into()))?;
 
     // 整次提交被前排大 HTML 截断在 256 KB，尾部小文件不在整包 diff 中。
-    let whole = ops.git_commit_detail(&root, &head.sha, None, false).await?;
+    let whole = ops.git_commit_detail(root, &head.sha, None, false).await?;
     assert!(whole.truncated);
     assert!(whole.files.iter().any(|f| f.path == "z_中文日志.md"));
     assert!(whole.files.iter().all(|f| f.path != ".env"));
@@ -364,32 +267,30 @@ async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_sensit
 
     // 按单文件拉取时，直接得到该文件的完整未截断 diff；敏感路径依然拦截。
     let tail = ops
-        .git_commit_detail(&root, &head.sha, Some("z_中文日志.md"), false)
+        .git_commit_detail(root, &head.sha, Some("z_中文日志.md"), false)
         .await?;
     assert!(!tail.truncated);
     assert!(tail.diff.contains("+第一行"));
     assert!(tail.diff.contains("+第二行"));
 
     let big = ops
-        .git_commit_detail(&root, &head.sha, Some("a_huge.html"), false)
+        .git_commit_detail(root, &head.sha, Some("a_huge.html"), false)
         .await?;
     assert!(big.truncated);
     assert!(!big.diff.is_empty());
 
     assert!(matches!(
-        ops.git_commit_detail(&root, &head.sha, Some(".env"), false)
+        ops.git_commit_detail(root, &head.sha, Some(".env"), false)
             .await,
         Err(WorkspaceError::FileAccessDenied(_))
     ));
-
-    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn driver_disables_use_git_config_single_source_and_fail_closed()
 -> Result<(), Box<dyn std::error::Error>> {
-    let base = std::env::temp_dir().join(format!("mesh-git-inc-{}", uuid::Uuid::new_v4()));
+    let base = TestDir::new("git-inc");
     let repo = base.join("repo");
     std::fs::create_dir_all(&repo)?;
     assert!(run_git(&repo, &["init"]).await?.ok);
@@ -453,8 +354,6 @@ async fn driver_disables_use_git_config_single_source_and_fail_closed()
             .is_err()
     );
     assert!(run_git(&repo, &["status"]).await.is_err());
-
-    let _ = std::fs::remove_dir_all(&base);
     Ok(())
 }
 

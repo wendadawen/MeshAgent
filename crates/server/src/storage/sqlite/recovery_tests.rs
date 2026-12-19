@@ -1,8 +1,10 @@
 //! 启动恢复事务与列表逐行容错解码单测。
 
-use super::tests::sample_session;
+use super::test_support::{
+    TempDir, sample_session, sample_turn, turn_finished_event, user_image_event,
+};
 use super::*;
-use mesh_protocol::{CollabTurn, CollabTurnStatus, ErrorCode, SessionStatus};
+use mesh_protocol::{CollabTurnStatus, ErrorCode, ExternalMcpServer, SessionStatus};
 
 async fn save_busy(
     store: &SqliteStore,
@@ -25,22 +27,9 @@ async fn seed_busy_with_running_turn(store: &SqliteStore) -> Result<(), StoreErr
     save_busy(store, "b", None, SessionStatus::WaitingApproval).await?;
     save_busy(store, "c", None, SessionStatus::Idle).await?;
     save_busy(store, "kid", Some("a"), SessionStatus::Idle).await?;
-    store
-        .upsert_collab_turn(&CollabTurn {
-            turn_id: "t1".into(),
-            parent_id: "a".into(),
-            child_id: "kid".into(),
-            round: 1,
-            status: CollabTurnStatus::Running,
-            start_seq: None,
-            end_seq: None,
-            summary: None,
-            error: None,
-            handled_at: None,
-            created_at: 5,
-            finished_at: None,
-        })
-        .await?;
+    let mut turn = sample_turn("t1", "a", "kid", 1, CollabTurnStatus::Running);
+    turn.created_at = 5;
+    store.upsert_collab_turn(&turn).await?;
     Ok(())
 }
 
@@ -200,20 +189,7 @@ async fn list_session_events_range_by_types_filters_and_paginates() -> Result<()
         )
         .await?;
     let end = store
-        .append_event(
-            Some("s1"),
-            Event::TurnFinished {
-                turn_id: "t1".into(),
-                ok: true,
-                interrupted: false,
-                error: None,
-                duration_ms: 1,
-                wait_ms: 0,
-                model: None,
-                provider: None,
-                usage: None,
-            },
-        )
+        .append_event(Some("s1"), turn_finished_event("t1", None))
         .await?;
     let types = &[
         "text_delta",
@@ -247,40 +223,21 @@ async fn rolled_back_session_events_clean_new_blobs_without_removing_committed_o
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use mesh_protocol::ImageAttachment;
-    use sha2::{Digest, Sha256};
 
-    let dir = std::env::temp_dir().join(format!("mesh-blob-rb-{}", uuid::Uuid::new_v4()));
-    let store = SqliteStore::open(&dir).await?;
+    let dir = TempDir::new("blob-rb")?;
+    let store = SqliteStore::open(dir.path()).await?;
+    let att_dir = dir.attachments_dir();
     let committed_bytes = vec![0x11; 64];
     let rollback_bytes = vec![0x22; 64];
-    let committed_digest = hex::encode(Sha256::digest(&committed_bytes));
-    let rollback_digest = hex::encode(Sha256::digest(&rollback_bytes));
-    let committed_path = dir
-        .join("attachments")
-        .join(&committed_digest[..2])
-        .join(format!("{committed_digest}.bin"));
-    let rollback_path = dir
-        .join("attachments")
-        .join(&rollback_digest[..2])
-        .join(format!("{rollback_digest}.bin"));
+    let committed_path =
+        attachments::blob_path(&att_dir, &crate::util::sha256_hex(&committed_bytes)).unwrap();
+    let rollback_path =
+        attachments::blob_path(&att_dir, &crate::util::sha256_hex(&rollback_bytes)).unwrap();
 
-    // 先落盘一条已提交的图片事件。
-    store
-        .append_event(
-            Some("s1"),
-            Event::UserMessage {
-                text: "已提交".into(),
-                images: vec![ImageAttachment {
-                    name: "keep.png".into(),
-                    mime_type: "image/png".into(),
-                    data_base64: STANDARD.encode(&committed_bytes),
-                }],
-            },
-        )
-        .await?;
+    let (committed_ev, _) = user_image_event("已提交", "keep.png", &committed_bytes);
+    store.append_event(Some("s1"), committed_ev).await?;
     assert!(committed_path.is_file());
 
-    // 构造必定在写事务内失败的会话（context_used 超出 i64 范围），同时携带新图与已存在图。
     let mut bad_session = sample_session("s1", "bad", "/tmp", 1, false);
     bad_session.status = SessionStatus::Running;
     bad_session.context_used = Some(u64::MAX);
@@ -305,26 +262,19 @@ async fn rolled_back_session_events_clean_new_blobs_without_removing_committed_o
         )
         .await;
     assert!(err.is_err());
-    // 回滚后本次新建附件立即被回收，已提交事件引用的附件必须保留。
     assert!(!rollback_path.exists());
     assert!(committed_path.is_file());
 
-    // 模拟历史崩溃遗留的孤儿附件：重启 open 时应自动清理，且不误删仍被引用的附件。
-    let orphan_digest = "f".repeat(64);
-    let orphan_dir = dir.join("attachments").join("ff");
-    std::fs::create_dir_all(&orphan_dir)?;
-    let orphan_path = orphan_dir.join(format!("{orphan_digest}.bin"));
+    let orphan_path = attachments::blob_path(&att_dir, &"f".repeat(64)).unwrap();
+    std::fs::create_dir_all(orphan_path.parent().unwrap())?;
     std::fs::write(&orphan_path, b"orphan")?;
     assert!(orphan_path.is_file());
 
     drop(store);
-    let reopened = SqliteStore::open(&dir).await?;
+    let reopened = SqliteStore::open(dir.path()).await?;
     assert!(!orphan_path.exists());
     assert!(committed_path.is_file());
     assert_eq!(reopened.prune_orphan_attachments().await?, 0);
-
-    drop(reopened);
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 

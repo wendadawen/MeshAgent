@@ -16,7 +16,7 @@ use mesh_providers::{
 use tokio::sync::{Mutex, broadcast, mpsc};
 
 use crate::sessions::{CreateSessionParams, SessionManager, SwitchAgentParams};
-use crate::storage::{SqliteStore, Store};
+use crate::storage::SqliteStore;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

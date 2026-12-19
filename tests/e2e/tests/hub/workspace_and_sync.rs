@@ -337,7 +337,7 @@ async fn web_control_and_owned_cdp_enforce_ownership_and_block_sensitive_upload(
 async fn parent_child_web_control_shares_root_lock_and_proxy_blocks_cross_session()
 -> Result<(), String> {
     use mesh_protocol::{PermissionMode, Session, SessionStatus};
-    use mesh_server::storage::{SqliteStore, Store};
+    use mesh_server::storage::SqliteStore;
     use mesh_server::workspace::{WebCdpProxy, WebPreviewManager};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;

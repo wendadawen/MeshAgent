@@ -75,25 +75,7 @@ impl ProxyGuardState {
     }
 }
 
-pub(super) fn cdp_proxy_error(
-    id: Option<&Value>,
-    session_id: Option<&Value>,
-    message: &str,
-    reason: &str,
-) -> Value {
-    let mut err = json!({
-        "id": id.cloned().unwrap_or(Value::Null),
-        "error": {
-            "code": -32000,
-            "message": message,
-            "data": { "reason": reason }
-        }
-    });
-    if let Some(sid) = session_id {
-        err["sessionId"] = sid.clone();
-    }
-    err
-}
+pub(super) use crate::workspace::web_control::cdp_error_response as cdp_proxy_error;
 
 pub(super) enum UpstreamAction {
     Forward,
@@ -317,11 +299,7 @@ pub(super) fn resolve_cdp_target_id<'a>(
     page_target_id: &'a str,
 ) -> ResolvedTarget<'a> {
     if !page_target_id.is_empty() {
-        return if has_top_level_session_id(val) {
-            ResolvedTarget::UnknownSession
-        } else {
-            ResolvedTarget::Target(page_target_id)
-        };
+        return ResolvedTarget::Target(page_target_id);
     }
     if let Some(sid_val) = val.get("sessionId").filter(|v| !v.is_null()) {
         return sid_val
@@ -374,9 +352,7 @@ async fn should_block_for_human_lock(
         ResolvedTarget::UnknownSession => true,
         // 仅在他会话持锁时拦截影响全局状态的 BrowserGlobal 方法，放行按 owner_id 隔离的 Target.* 握手与开页。
         ResolvedTarget::BrowserGlobal => !is_owner_isolated_browser_global_method(method),
-        ResolvedTarget::Target(tid) => {
-            method == "Browser.close" || web.is_target_human_locked(tid).await
-        }
+        ResolvedTarget::Target(tid) => web.is_target_human_locked(tid).await,
     }
 }
 

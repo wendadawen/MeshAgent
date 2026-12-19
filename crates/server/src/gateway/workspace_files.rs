@@ -2,9 +2,8 @@
 
 use super::session_root_dir;
 use crate::gateway::AppState;
-use crate::gateway::router::{fail, ok};
 use crate::workspace::{external_files, files};
-use mesh_protocol::{ErrorCode, ErrorPayload, Event, Reply, RpcResult};
+use mesh_protocol::{ErrorCode, ErrorPayload, Event, Reply};
 use std::path::{Path, PathBuf};
 
 struct ScopedFile {
@@ -120,18 +119,11 @@ pub(super) async fn read_workspace_file_scoped(
     state: &AppState,
     session_id: &str,
     path: &str,
-) -> RpcResult {
-    let scoped = match resolve_file(state, session_id, path).await {
-        Ok(file) => file,
-        Err(err) => return fail(err),
-    };
-    match state.fs.read_external_file(&scoped.path).await {
-        Ok(mut file) => {
-            file.path = scoped.display_path;
-            ok(Reply::WorkspaceFile(file))
-        }
-        Err(err) => fail(err),
-    }
+) -> Result<Reply, ErrorPayload> {
+    let scoped = resolve_file(state, session_id, path).await?;
+    let mut file = state.fs.read_external_file(&scoped.path).await?;
+    file.path = scoped.display_path;
+    Ok(Reply::WorkspaceFile(file))
 }
 
 pub(super) async fn read_workspace_file_chunk(
@@ -140,19 +132,13 @@ pub(super) async fn read_workspace_file_chunk(
     path: &str,
     offset: u64,
     revision: Option<&str>,
-) -> RpcResult {
-    let scoped = match resolve_file(state, session_id, path).await {
-        Ok(file) => file,
-        Err(err) => return fail(err),
-    };
-    match state
+) -> Result<Reply, ErrorPayload> {
+    let scoped = resolve_file(state, session_id, path).await?;
+    let chunk = state
         .fs
         .read_file_chunk(&scoped.path, offset, revision)
-        .await
-    {
-        Ok(chunk) => ok(Reply::FileChunk(chunk)),
-        Err(err) => fail(err),
-    }
+        .await?;
+    Ok(Reply::FileChunk(chunk))
 }
 
 /// 仅采信本会话及父会话的 Agent 输出，按有界页数/字节数倒序流式滚动匹配，防止 OOM 与无界扫库。
@@ -178,7 +164,7 @@ fn trim_utf8_prefix(buf: &str, max_bytes: usize) -> &str {
 }
 
 async fn agent_path_mentioned(
-    store: &dyn crate::storage::Store,
+    store: &crate::storage::SqliteStore,
     session_ids: &[String],
     path: &Path,
 ) -> bool {

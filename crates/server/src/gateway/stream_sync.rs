@@ -22,10 +22,6 @@ const CHILD_CACHE_CAP: usize = 512;
 const CONTROL_QUEUE_CAP: usize = 64;
 const DATA_QUEUE_CAP: usize = 64;
 
-#[path = "stream_filter.rs"]
-mod stream_filter;
-pub(super) use stream_filter::CatchupBudget;
-
 /// 单连接级子会话归属 LRU 缓存：全局流仅推送子会话的状态、审批、提问与协作进度，不广播其海量正文与工具输出。
 #[derive(Default)]
 pub(super) struct ChildSessionCache {
@@ -142,6 +138,17 @@ impl std::io::Write for FrameBuffer {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// 零堆分配统计任意可序列化值的 JSON 字节数（复用 `FrameBuffer`）。
+pub(super) fn serialized_len<T: serde::Serialize>(value: &T) -> usize {
+    let mut buf = FrameBuffer {
+        bytes: None,
+        len: 0,
+        budget: usize::MAX,
+    };
+    let _ = serde_json::to_writer(&mut buf, value);
+    buf.len
 }
 
 fn fit_frame(

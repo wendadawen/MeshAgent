@@ -1,4 +1,5 @@
 use super::*;
+use crate::workspace::test_support::TestDir;
 
 type TestRes = Result<(), Box<dyn std::error::Error>>;
 
@@ -15,7 +16,8 @@ fn ensure_safe_rel_path_accepts_special_names_and_rejects_traversal() {
 #[cfg(unix)]
 #[tokio::test]
 async fn list_files_skips_ancestor_and_self_directory_symlinks() -> TestRes {
-    let root = std::env::temp_dir().join(format!("mesh-fs-loop-{}", uuid::Uuid::new_v4()));
+    let dir = TestDir::new("fs-loop");
+    let root = dir.path();
     tokio::fs::create_dir_all(root.join("a/sub")).await?;
     tokio::fs::create_dir_all(root.join("sibling")).await?;
     tokio::fs::write(root.join("a/keep.txt"), "ok").await?;
@@ -26,7 +28,7 @@ async fn list_files_skips_ancestor_and_self_directory_symlinks() -> TestRes {
 
     let fs = LocalFileSystem::with_data_dir(PathBuf::new());
     let a_names: Vec<_> = fs
-        .list_files(&root, Some("a"))
+        .list_files(root, Some("a"))
         .await?
         .into_iter()
         .map(|e| e.name)
@@ -36,16 +38,15 @@ async fn list_files_skips_ancestor_and_self_directory_symlinks() -> TestRes {
     assert!(a_names.contains(&"to_sibling".to_owned()));
     assert!(a_names.contains(&"keep.txt".to_owned()));
 
-    let sub_entries = fs.list_files(&root, Some("a/sub")).await?;
+    let sub_entries = fs.list_files(root, Some("a/sub")).await?;
     assert!(sub_entries.is_empty(), "自指与祖先目录软链应全部跳过");
-
-    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn lists_reads_searches_and_blocks_traversal() -> TestRes {
-    let root = std::env::temp_dir().join(format!("mesh-fs-{}", uuid::Uuid::new_v4()));
+    let dir = TestDir::new("fs");
+    let root = dir.path();
     tokio::fs::create_dir_all(root.join("src")).await?;
     tokio::fs::create_dir_all(root.join("node_modules/pkg")).await?;
     tokio::fs::write(
@@ -59,11 +60,11 @@ async fn lists_reads_searches_and_blocks_traversal() -> TestRes {
     tokio::fs::write(root.join("server.key"), "hello_mesh_private_key").await?;
 
     let fs = LocalFileSystem::with_data_dir(PathBuf::new());
-    let top = fs.list_files(&root, None).await?;
+    let top = fs.list_files(root, None).await?;
     assert!(top.iter().any(|e| e.path == "src" && e.is_dir));
     assert!(top.iter().any(|e| e.path == "bin.dat" && !e.is_dir));
     // 越界访问必须被拦截
-    assert!(fs.list_files(&root, Some("../etc")).await.is_err());
+    assert!(fs.list_files(root, Some("../etc")).await.is_err());
 
     let main_rs = tokio::fs::canonicalize(root.join("src/main.rs")).await?;
     let rs = fs.read_external_file(&main_rs).await?;
@@ -74,19 +75,19 @@ async fn lists_reads_searches_and_blocks_traversal() -> TestRes {
     let bin = fs.read_external_file(&bin_dat).await?;
     assert!(bin.binary);
 
-    let by_name = fs.search_files(&root, "main.rs").await?;
+    let by_name = fs.search_files(root, "main.rs").await?;
     assert_eq!(by_name.len(), 1);
     assert_eq!(by_name[0].path, "src/main.rs");
     assert_eq!(by_name[0].line, None);
 
-    let by_content = fs.search_files(&root, "hello_mesh").await?;
+    let by_content = fs.search_files(root, "hello_mesh").await?;
     assert_eq!(by_content.len(), 1);
     assert_eq!(by_content[0].line, Some(2));
 
     let spaced = root.join(" 含空格 ");
     tokio::fs::create_dir(&spaced).await?;
     tokio::fs::write(spaced.join(" 图.svg"), "<svg/>").await?;
-    let entries = fs.list_files(&root, Some(" 含空格 ")).await?;
+    let entries = fs.list_files(root, Some(" 含空格 ")).await?;
     assert_eq!(entries[0].path, " 含空格 / 图.svg");
     let svg_path = tokio::fs::canonicalize(spaced.join(" 图.svg")).await?;
     let svg = fs.read_external_file(&svg_path).await?;
@@ -105,17 +106,15 @@ async fn lists_reads_searches_and_blocks_traversal() -> TestRes {
     // `~` 路径跳转应正确展开到用户主目录
     let home_list = fs.list_dirs(Some("~")).await?;
     assert!(!home_list.current.is_empty() && !home_list.current.contains('~'));
-
-    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn unified_search_prioritizes_filenames_and_enforces_bounds_and_security() -> TestRes {
-    let root = std::env::temp_dir().join(format!("mesh-fs-unified-{}", uuid::Uuid::new_v4()));
-    let outside = std::env::temp_dir().join(format!("mesh-fs-outside-{}", uuid::Uuid::new_v4()));
+    let dir = TestDir::new("fs-unified");
+    let outside = TestDir::new("fs-outside");
+    let root = dir.path();
     tokio::fs::create_dir_all(root.join("sub")).await?;
-    tokio::fs::create_dir_all(&outside).await?;
     // 字母序更靠前的纯内容命中文件 + 同时命中文件名与内容的文件 + 纯文件名命中文件。
     tokio::fs::write(
         root.join("a_content_only.rs"),
@@ -135,16 +134,16 @@ async fn unified_search_prioritizes_filenames_and_enforces_bounds_and_security()
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(outside.join("leak.rs"), root.join("alpha_token_link.rs"))?;
-        std::os::unix::fs::symlink(&outside, root.join("alpha_token_dir"))?;
+        std::os::unix::fs::symlink(outside.path(), root.join("alpha_token_dir"))?;
     }
     // 大文件（超过单文件内容扫描上限）不读正文，但文件名仍可命中。
     let oversized = vec![b'a'; (MAX_SEARCH_FILE_BYTES as usize) + 128];
     tokio::fs::write(root.join("big_alpha_token.txt"), oversized).await?;
 
     let fs = LocalFileSystem::with_data_dir(PathBuf::new());
-    assert!(fs.search_files(&root, "   ").await?.is_empty());
+    assert!(fs.search_files(root, "   ").await?.is_empty());
 
-    let hits = fs.search_files(&root, "ALPHA_TOKEN").await?;
+    let hits = fs.search_files(root, "ALPHA_TOKEN").await?;
     // 不得泄露敏感文件或软链目标。
     assert!(hits.iter().all(|m| {
         !m.path.contains(".env")
@@ -182,13 +181,10 @@ async fn unified_search_prioritizes_filenames_and_enforces_bounds_and_security()
     let many_lines = "cap_burst_kw line\n".repeat(MAX_SEARCH_MATCHES + 30);
     tokio::fs::write(root.join("a_many_hits.txt"), many_lines).await?;
     tokio::fs::write(root.join("zz_cap_burst_kw.rs"), "no body match\n").await?;
-    let capped = fs.search_files(&root, "cap_burst_kw").await?;
+    let capped = fs.search_files(root, "cap_burst_kw").await?;
     assert_eq!(capped.len(), MAX_SEARCH_MATCHES);
     assert_eq!(capped[0].path, "zz_cap_burst_kw.rs");
     assert_eq!(capped[0].line, None);
-
-    let _ = tokio::fs::remove_dir_all(&root).await;
-    let _ = tokio::fs::remove_dir_all(&outside).await;
     Ok(())
 }
 
@@ -196,7 +192,8 @@ async fn unified_search_prioritizes_filenames_and_enforces_bounds_and_security()
 #[tokio::test]
 async fn directory_alias_invalid_names_and_git_pointer() -> TestRes {
     use std::os::unix::ffi::OsStringExt;
-    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let dir = TestDir::new("fs-alias");
+    let root = dir.path();
     std::fs::create_dir_all(root.join("real"))?;
     std::os::unix::fs::symlink("real", root.join("alias"))?;
     std::fs::write(root.join("real/ok"), "yes")?;
@@ -207,13 +204,12 @@ async fn directory_alias_invalid_names_and_git_pointer() -> TestRes {
     std::fs::write(root.join("real").join(invalid), "hidden-needle")?;
     let fs = LocalFileSystem::with_data_dir(PathBuf::new());
     for bad in ["/", "/real", "C:\\real"] {
-        assert!(fs.list_files(&root, Some(bad)).await.is_err());
+        assert!(fs.list_files(root, Some(bad)).await.is_err());
     }
-    let items = fs.list_files(&root, Some("alias")).await?;
+    let items = fs.list_files(root, Some("alias")).await?;
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].path, "alias/ok");
     std::fs::write(root.join("real/.git"), "hidden-needle")?;
-    assert!(fs.search_files(&root, "hidden-needle").await?.is_empty());
-    std::fs::remove_dir_all(root)?;
+    assert!(fs.search_files(root, "hidden-needle").await?.is_empty());
     Ok(())
 }

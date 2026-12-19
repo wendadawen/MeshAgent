@@ -4,12 +4,11 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use mesh_protocol::{GitBranchDiff, GitCommitDetail, WorktreeInfo};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-use crate::workspace::traits::{GitGraphData, GitOps, WorkspaceError};
+use crate::workspace::traits::{GitGraphData, WorkspaceError};
 use crate::workspace::{git_branch_diff, git_graph, worktree};
 
 const STDOUT_LIMIT: usize = 2 * 1024 * 1024;
@@ -52,11 +51,8 @@ impl LocalGitOps {
     pub fn with_data_dir(data_dir: PathBuf) -> Self {
         Self { data_dir }
     }
-}
 
-#[async_trait]
-impl GitOps for LocalGitOps {
-    async fn git_graph(
+    pub async fn git_graph(
         &self,
         dir: &Path,
         limit: u32,
@@ -66,7 +62,7 @@ impl GitOps for LocalGitOps {
         git_graph::load_git_graph(dir, &self.data_dir, limit, branch, search).await
     }
 
-    async fn git_diff(
+    pub async fn git_diff(
         &self,
         dir: &Path,
         path: Option<&str>,
@@ -76,7 +72,7 @@ impl GitOps for LocalGitOps {
         git_graph::load_git_diff(dir, &self.data_dir, path, staged, ignore_whitespace).await
     }
 
-    async fn git_commit_detail(
+    pub async fn git_commit_detail(
         &self,
         dir: &Path,
         sha: &str,
@@ -86,7 +82,7 @@ impl GitOps for LocalGitOps {
         git_graph::load_git_commit_detail(dir, &self.data_dir, sha, path, ignore_whitespace).await
     }
 
-    async fn git_branch_diff(
+    pub async fn git_branch_diff(
         &self,
         dir: &Path,
         base_ref: Option<&str>,
@@ -103,7 +99,7 @@ impl GitOps for LocalGitOps {
         .await
     }
 
-    async fn list_worktrees(
+    pub async fn list_worktrees(
         &self,
         dir: &Path,
         active_session_cwds: &[String],
@@ -111,7 +107,7 @@ impl GitOps for LocalGitOps {
         worktree::list_worktrees(dir, active_session_cwds).await
     }
 
-    async fn create_worktree(
+    pub async fn create_worktree(
         &self,
         dir: &Path,
         branch_name: Option<&str>,
@@ -120,7 +116,7 @@ impl GitOps for LocalGitOps {
         worktree::create_worktree(dir, branch_name, base_ref).await
     }
 
-    async fn remove_worktree(
+    pub async fn remove_worktree(
         &self,
         dir: &Path,
         path: &str,
@@ -129,7 +125,7 @@ impl GitOps for LocalGitOps {
         worktree::remove_worktree(dir, path, active_session_cwds).await
     }
 
-    async fn prune_worktrees(
+    pub async fn prune_worktrees(
         &self,
         dir: &Path,
         active_session_cwds: &[String],
@@ -277,35 +273,10 @@ fn configure_isolated_git_env(cmd: &mut Command) {
         .env("LC_ALL", "C");
 }
 
-fn push_filter_disables(
-    sub: &str,
-    seen: &mut std::collections::HashSet<String>,
-    args: &mut Vec<String>,
-) {
-    if !seen.insert(format!("filter:{sub}")) {
-        return;
-    }
-    for key in ["clean", "smudge", "process"] {
-        args.push("-c".to_owned());
-        args.push(format!("filter.{sub}.{key}="));
-    }
-    args.push("-c".to_owned());
-    args.push(format!("filter.{sub}.required=false"));
-}
-
-fn push_diff_disables(
-    sub: &str,
-    seen: &mut std::collections::HashSet<String>,
-    args: &mut Vec<String>,
-) {
-    if !seen.insert(format!("diff:{sub}")) {
-        return;
-    }
-    for key in ["textconv", "command"] {
-        args.push("-c".to_owned());
-        args.push(format!("diff.{sub}.{key}="));
-    }
-}
+const DRIVER_DISABLE_RULES: &[(&str, &str, &[&str], bool)] = &[
+    ("filter.", "filter", &["clean", "smudge", "process"], true),
+    ("diff.", "diff", &["textconv", "command"], false),
+];
 
 fn parse_driver_disables(raw: &[u8]) -> Result<Vec<String>, WorkspaceError> {
     let mut seen = std::collections::HashSet::new();
@@ -318,67 +289,64 @@ fn parse_driver_disables(raw: &[u8]) -> Result<Vec<String>, WorkspaceError> {
         let key = std::str::from_utf8(key_bytes).map_err(|_| {
             WorkspaceError::Git("仓库包含非 UTF-8 的 Git 驱动配置，已拒绝执行".into())
         })?;
-        if let Some(rest) = key.strip_prefix("filter.") {
-            if let Some((sub, _)) = rest.rsplit_once('.')
-                && !sub.is_empty()
-            {
-                if sub.contains(['=', '\n', '\r', '\0']) {
-                    return Err(WorkspaceError::Git(
-                        "仓库包含无法安全禁用的 Git filter 驱动名，已拒绝执行".into(),
-                    ));
+        for &(prefix, label, sub_keys, clear_required) in DRIVER_DISABLE_RULES {
+            if let Some(rest) = key.strip_prefix(prefix) {
+                if let Some((sub, _)) = rest.rsplit_once('.')
+                    && !sub.is_empty()
+                {
+                    if sub.contains(['=', '\n', '\r', '\0']) {
+                        return Err(WorkspaceError::Git(format!(
+                            "仓库包含无法安全禁用的 Git {label} 驱动名，已拒绝执行"
+                        )));
+                    }
+                    if seen.insert(format!("{label}:{sub}")) {
+                        for k in sub_keys {
+                            args.push("-c".to_owned());
+                            args.push(format!("{prefix}{sub}.{k}="));
+                        }
+                        if clear_required {
+                            args.push("-c".to_owned());
+                            args.push(format!("{prefix}{sub}.required=false"));
+                        }
+                    }
                 }
-                push_filter_disables(sub, &mut seen, &mut args);
+                break;
             }
-        } else if let Some(rest) = key.strip_prefix("diff.")
-            && let Some((sub, _)) = rest.rsplit_once('.')
-            && !sub.is_empty()
-        {
-            if sub.contains(['=', '\n', '\r', '\0']) {
-                return Err(WorkspaceError::Git(
-                    "仓库包含无法安全禁用的 Git diff 驱动名，已拒绝执行".into(),
-                ));
-            }
-            push_diff_disables(sub, &mut seen, &mut args);
         }
     }
     Ok(args)
 }
 
-/// 由 `git config` 作为单一真源在只读隔离环境下枚举仓库生效的全部 `filter.*`/`diff.*` 驱动并置空禁用；
-/// 任何配置损坏、超限、超时或异常退出一律 fail-closed，拒绝执行后续 `git` 命令。
-async fn collect_repo_driver_disables(
+async fn exec_isolated_git(
     dir: &Path,
+    pre_args: &[String],
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
     timeout: Duration,
-) -> Result<Vec<String>, WorkspaceError> {
+    label: &str,
+) -> Result<(Vec<u8>, Vec<u8>, bool, Option<std::process::ExitStatus>), WorkspaceError> {
     let mut cmd = Command::new("git");
     configure_isolated_git_env(&mut cmd);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .args([
-            "--no-pager",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.pager=cat",
-            "-C",
-        ])
-        .arg(dir)
-        .args([
-            "config",
-            "--includes",
-            "--null",
-            "--get-regexp",
-            r"^(filter|diff)\.",
-        ])
-        .kill_on_drop(true);
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .args(pre_args)
+    .arg("-C")
+    .arg(dir)
+    .args(args)
+    .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
 
     let mut child = cmd
         .spawn()
-        .map_err(|err| WorkspaceError::Git(format!("启动 git config 失败: {err}")))?;
+        .map_err(|err| WorkspaceError::Git(format!("启动 {label} 失败: {err}")))?;
     let result = tokio::time::timeout(timeout, async {
+        let mut stdin = child.stdin.take();
         let stdout = child
             .stdout
             .take()
@@ -387,7 +355,18 @@ async fn collect_repo_driver_disables(
             .stderr
             .take()
             .ok_or_else(|| std::io::Error::other("缺少错误输出管道"))?;
-        let (out, err, truncated) = read_pipes(stdout, stderr).await?;
+        let write_fut = async {
+            if let (Some(bytes), Some(mut pipe)) = (stdin_bytes, stdin.take()) {
+                let _ = pipe.write_all(bytes).await;
+                let _ = pipe.shutdown().await;
+            }
+        };
+        let read = read_pipes(stdout, stderr);
+        tokio::pin!(read);
+        let (out, err, truncated) = tokio::select! {
+            result = &mut read => result?,
+            () = write_fut => read.await?,
+        };
         let status = if truncated {
             None
         } else {
@@ -399,9 +378,42 @@ async fn collect_repo_driver_disables(
     if !matches!(result, Ok(Ok((_, _, false, Some(_))))) {
         mesh_execution::terminate(&mut child).await;
     }
-    let (out, err, truncated, status) = result
-        .map_err(|_| WorkspaceError::Git("探测仓库 Git 驱动配置超时".into()))?
-        .map_err(|err| WorkspaceError::Git(format!("探测仓库 Git 驱动配置失败: {err}")))?;
+    result
+        .map_err(|_| WorkspaceError::Git(format!("{label} 超时")))?
+        .map_err(|err| WorkspaceError::Git(format!("执行 {label} 失败: {err}")))
+}
+
+/// 由 `git config` 作为单一真源在只读隔离环境下枚举仓库生效的全部 `filter.*`/`diff.*` 驱动并置空禁用；
+/// 任何配置损坏、超限、超时或异常退出一律 fail-closed，拒绝执行后续 `git` 命令。
+async fn collect_repo_driver_disables(
+    dir: &Path,
+    timeout: Duration,
+) -> Result<Vec<String>, WorkspaceError> {
+    let pre_args: Vec<String> = [
+        "--no-pager",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.pager=cat",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let (out, err, truncated, status) = exec_isolated_git(
+        dir,
+        &pre_args,
+        &[
+            "config",
+            "--includes",
+            "--null",
+            "--get-regexp",
+            r"^(filter|diff)\.",
+        ],
+        None,
+        timeout,
+        "git config 驱动安全探测",
+    )
+    .await?;
     if truncated {
         return Err(WorkspaceError::Git(
             "仓库 Git 驱动配置输出超过安全上限，已拒绝执行".into(),
@@ -431,17 +443,8 @@ pub(super) async fn run_git_io(
     timeout: Duration,
 ) -> Result<GitOut, WorkspaceError> {
     let driver_disables = collect_repo_driver_disables(dir, timeout).await?;
-    let mut cmd = Command::new("git");
-    configure_isolated_git_env(&mut cmd);
     let null_dev = null_device();
-    cmd.stdin(if stdin_bytes.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .args([
+    let mut pre_args: Vec<String> = [
         "-c",
         "core.pager=cat",
         "-c",
@@ -464,55 +467,22 @@ pub(super) async fn run_git_io(
         "filter.lfs.smudge=",
         "-c",
         "filter.lfs.process=",
-        "-c",
-        &format!("core.attributesFile={null_dev}"),
-        "-c",
-        &format!("core.hooksPath={null_dev}"),
-    ])
-    .args(&driver_disables)
-    .arg("-C")
-    .arg(dir)
-    .args(args)
-    .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    pre_args.extend([
+        "-c".to_owned(),
+        format!("core.attributesFile={null_dev}"),
+        "-c".to_owned(),
+        format!("core.hooksPath={null_dev}"),
+    ]);
+    pre_args.extend(driver_disables);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| WorkspaceError::Git(format!("启动 git 失败: {err}")))?;
-    let result = tokio::time::timeout(timeout, async {
-        let mut stdin = child.stdin.take();
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| std::io::Error::other("缺少标准输出管道"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| std::io::Error::other("缺少错误输出管道"))?;
-        let write_fut = async {
-            if let (Some(bytes), Some(mut pipe)) = (stdin_bytes, stdin.take()) {
-                let _ = pipe.write_all(bytes).await;
-                let _ = pipe.shutdown().await;
-            }
-        };
-        let read = read_pipes(stdout, stderr);
-        tokio::pin!(read);
-        let (out, err, truncated) = tokio::select! {
-            result = &mut read => result?,
-            () = write_fut => read.await?,
-        };
-        // 先读管道后 wait，截断时保留 Child 的组长编号以便整组回收。
-        let ok = truncated || child.wait().await?.success();
-        Ok::<_, std::io::Error>((out, err, truncated, ok))
-    })
-    .await;
-    if !matches!(result, Ok(Ok((_, _, false, _)))) {
-        mesh_execution::terminate(&mut child).await;
-    }
-    let (out, err, truncated, ok) = result
-        .map_err(|_| WorkspaceError::Git(format!("git {} 超时", args.join(" "))))?
-        .map_err(|err| WorkspaceError::Git(format!("执行 git 失败: {err}")))?;
+    let label = format!("git {}", args.join(" "));
+    let (out, err, truncated, status) =
+        exec_isolated_git(dir, &pre_args, args, stdin_bytes, timeout, &label).await?;
+    let ok = truncated || status.is_some_and(|s| s.success());
     // 路径输出不可用替代字符再次寻址；正文则允许展示非 UTF-8 文本的可读部分。
     let stdout = if args.contains(&"-z")
         || args.contains(&"--show-toplevel")
@@ -538,7 +508,7 @@ pub(super) async fn run_git_io(
     })
 }
 
-async fn run_git(dir: &Path, args: &[&str]) -> Result<GitOut, WorkspaceError> {
+pub(super) async fn run_git(dir: &Path, args: &[&str]) -> Result<GitOut, WorkspaceError> {
     run_git_io(dir, args, None, GIT_TIMEOUT).await
 }
 

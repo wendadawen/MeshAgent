@@ -163,6 +163,14 @@ impl WebPreviewManager {
         active
     }
 
+    async fn evict_tabs(&self, port: u16, evict_ids: Vec<String>) {
+        for eid in evict_ids {
+            if cdp_close_tab(port, &eid).await.is_ok() {
+                crate::util::lock_unpoisoned(&self.quota).remove_tab(&eid);
+            }
+        }
+    }
+
     /// 供 CDP 代理在 AI 发起 `Target.createTarget` 前执行单会话与全局配额回收（持 `browser` 锁并跳过人机锁标签）。
     pub(in crate::workspace) async fn enforce_ai_tab_quota(&self, owner_session_id: &str) {
         let _guard = self.browser.lock().await;
@@ -179,11 +187,7 @@ impl WebPreviewManager {
             quota.prune_missing(&live);
             quota.eviction_candidates_for_add(owner_session_id, &live, &protected, 1)
         };
-        for eid in evict_ids {
-            if cdp_close_tab(port, &eid).await.is_ok() {
-                crate::util::lock_unpoisoned(&self.quota).remove_tab(&eid);
-            }
-        }
+        self.evict_tabs(port, evict_ids).await;
     }
 
     /// 为指定会话打开或复用标签页，并在超出单会话/全局标签配额时自动回收最久未用的空闲非当前标签。
@@ -206,11 +210,7 @@ impl WebPreviewManager {
                 self.notify_targets_changed(Some(target.id.clone()));
                 return Ok(target);
             }
-            for eid in evict_ids {
-                if cdp_close_tab(port, &eid).await.is_ok() {
-                    crate::util::lock_unpoisoned(&self.quota).remove_tab(&eid);
-                }
-            }
+            self.evict_tabs(port, evict_ids).await;
         }
         let target = open_target(port, url).await?;
         crate::util::lock_unpoisoned(&self.quota).record_tab(&target.id, owner_session_id, now);
@@ -219,7 +219,7 @@ impl WebPreviewManager {
         Ok(target)
     }
 
-    fn reset_browser_meta(&self) {
+    pub(super) fn reset_browser_meta(&self) {
         self.last_port.store(0, Ordering::Relaxed);
         self.zero_tab_since_ms.store(0, Ordering::Relaxed);
         *crate::util::lock_unpoisoned(&self.browser_endpoint) = None;

@@ -93,14 +93,17 @@ impl Running {
         }
     }
 
+    #[allow(dead_code)]
     pub fn ws_url(&self) -> &str {
         &self.ws_url
     }
 
+    #[allow(dead_code)]
     pub fn pub_key(&self) -> &str {
         &self.pub_key
     }
 
+    #[allow(dead_code)]
     pub fn token(&self) -> &str {
         &self.token
     }

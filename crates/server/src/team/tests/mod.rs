@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::TeamCoordinator;
 use crate::sessions::{CreateSessionParams, SessionManager};
-use crate::storage::{SqliteStore, Store};
+use crate::storage::SqliteStore;
 
 pub(super) type Harness = (
     Arc<SqliteStore>,
@@ -51,7 +51,7 @@ pub(super) async fn make_harness(escalation_timeout: Duration) -> Result<Harness
     let mut providers = ProviderRegistry::new();
     providers.register(Arc::new(MockDriver::new()));
     let sessions = Arc::new(SessionManager::new(
-        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::clone(&store),
         Arc::new(providers),
         data_dir.clone(),
     ));

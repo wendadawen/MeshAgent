@@ -283,20 +283,35 @@ pub fn is_cdp_write_method(method: &str) -> bool {
     !is_cdp_readonly_method(method)
 }
 
-/// 构造返回给被锁拦截的 MCP/CDP 代理客户端的结构化错误帧。
-pub fn human_lock_error_response(id: Option<&Value>, session_id: Option<&Value>) -> Value {
+/// 构造标准 CDP `-32000` JSON-RPC 错误帧（供人机锁与 CDP 代理统一复用）。
+pub fn cdp_error_response(
+    id: Option<&Value>,
+    session_id: Option<&Value>,
+    message: &str,
+    reason: &str,
+) -> Value {
     let mut err = json!({
         "id": id.cloned().unwrap_or(Value::Null),
         "error": {
             "code": -32000,
-            "message": HUMAN_LOCK_DENIED_MSG,
-            "data": { "reason": "human_control_locked" }
+            "message": message,
+            "data": { "reason": reason }
         }
     });
     if let Some(sid) = session_id {
         err["sessionId"] = sid.clone();
     }
     err
+}
+
+/// 构造返回给被锁拦截的 MCP/CDP 代理客户端的结构化错误帧。
+pub fn human_lock_error_response(id: Option<&Value>, session_id: Option<&Value>) -> Value {
+    cdp_error_response(
+        id,
+        session_id,
+        HUMAN_LOCK_DENIED_MSG,
+        "human_control_locked",
+    )
 }
 
 /// 从 CDP 输入指令中提取 AI 光标坐标与动作类型，用于客户端绘制短暂 `160ms` 光标波纹。

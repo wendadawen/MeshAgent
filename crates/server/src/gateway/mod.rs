@@ -28,9 +28,10 @@ use tokio::sync::{Notify, Semaphore, broadcast, oneshot, watch};
 use crate::gateway::auth::AuthService;
 use crate::gateway::settings::SettingsService;
 use crate::sessions::SessionManager;
-use crate::storage::Store;
+use crate::storage::SqliteStore;
 use crate::workspace::{
-    BackgroundTaskManager, BgMcpServer, FileSystem, GitOps, WebCdpProxy, WebPreviewManager,
+    BackgroundTaskManager, BgMcpServer, LocalFileSystem, LocalGitOps, WebCdpProxy,
+    WebPreviewManager,
 };
 use crate::{ServerError, ServerHandle};
 
@@ -44,9 +45,9 @@ pub struct GatewayConfig {
 
 /// 网关运行期共享依赖（由装配入口一次性注入，收口多裸参并统一停机广播与清理钩子）。
 pub struct GatewayDeps {
-    pub store: Arc<dyn Store>,
-    pub fs: Arc<dyn FileSystem>,
-    pub git: Arc<dyn GitOps>,
+    pub store: Arc<SqliteStore>,
+    pub fs: Arc<LocalFileSystem>,
+    pub git: Arc<LocalGitOps>,
     pub providers: Arc<ProviderRegistry>,
     pub sessions: Arc<SessionManager>,
     pub ephemeral_tx: broadcast::Sender<EventEnvelope>,
@@ -140,8 +141,8 @@ impl ArchiveLocks {
 
 pub(crate) struct AppState {
     pub sessions: Arc<SessionManager>,
-    pub fs: Arc<dyn FileSystem>,
-    pub git: Arc<dyn GitOps>,
+    pub fs: Arc<LocalFileSystem>,
+    pub git: Arc<LocalGitOps>,
     pub web_preview: WebPreviewManager,
     pub web_proxy: Option<Arc<WebCdpProxy>>,
     pub bg_tasks: Arc<BackgroundTaskManager>,
@@ -149,7 +150,7 @@ pub(crate) struct AppState {
     pub ephemeral_tx: broadcast::Sender<EventEnvelope>,
     pub providers: Arc<ProviderRegistry>,
     pub auth: Arc<AuthService>,
-    pub store: Arc<dyn Store>,
+    pub store: Arc<SqliteStore>,
     pub settings: SettingsService,
     pub discovery: Discovery,
     pub meta: ServerMeta,
@@ -200,7 +201,7 @@ impl AppState {
 
 /// 唤醒已逾期定时器之前，先复位遗留忙碌状态并装配用户设置，避免误排队或重置刚开始的系统回合。
 pub(crate) async fn prepare_sessions(
-    store: Arc<dyn Store>,
+    store: Arc<SqliteStore>,
     sessions: &SessionManager,
     node_name: String,
 ) -> Result<SettingsService, ServerError> {

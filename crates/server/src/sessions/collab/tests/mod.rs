@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::sessions::orchestration::CreateChildParams;
 use crate::sessions::{CreateSessionParams, SessionManager};
-use crate::storage::{SqliteStore, Store};
+use crate::storage::SqliteStore;
 
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

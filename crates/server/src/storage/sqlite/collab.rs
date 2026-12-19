@@ -3,49 +3,13 @@
 use std::collections::HashSet;
 
 use mesh_protocol::{CollabTurn, CollabTurnStatus, Session};
-use sqlx::sqlite::SqliteRow;
-use sqlx::{FromRow, Row, Sqlite, SqlitePool, Transaction};
+use sqlx::{Sqlite, SqlitePool, Transaction};
 
 use super::codec::{
-    SESSION_COLS, decode_session_rows, enum_token, opt_i64, opt_u64, parse_enum, query_err,
+    COLLAB_TURN_COLS, CollabTurnRow, SESSION_COLS, decode_session_rows, enum_token, opt_i64,
+    opt_u64, parse_enum, query_err,
 };
-use crate::storage::traits::StoreError;
-
-const COLLAB_TURN_COLS: &str = "turn_id, parent_id, child_id, round, status, start_seq, end_seq, \
-    error, handled_at, created_at, finished_at";
-
-#[derive(Debug)]
-struct CollabTurnRow {
-    turn_id: String,
-    parent_id: String,
-    child_id: String,
-    round: i64,
-    status: String,
-    start_seq: Option<i64>,
-    end_seq: Option<i64>,
-    error: Option<String>,
-    handled_at: Option<i64>,
-    created_at: i64,
-    finished_at: Option<i64>,
-}
-
-impl<'r> FromRow<'r, SqliteRow> for CollabTurnRow {
-    fn from_row(row: &'r SqliteRow) -> Result<Self, sqlx::Error> {
-        Ok(Self {
-            turn_id: row.try_get("turn_id")?,
-            parent_id: row.try_get("parent_id")?,
-            child_id: row.try_get("child_id")?,
-            round: row.try_get("round")?,
-            status: row.try_get("status")?,
-            start_seq: row.try_get("start_seq")?,
-            end_seq: row.try_get("end_seq")?,
-            error: row.try_get("error")?,
-            handled_at: row.try_get("handled_at")?,
-            created_at: row.try_get("created_at")?,
-            finished_at: row.try_get("finished_at")?,
-        })
-    }
-}
+use crate::storage::StoreError;
 
 impl CollabTurnRow {
     fn into_turn(self) -> Result<CollabTurn, StoreError> {

@@ -1,50 +1,12 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command as StdCommand;
 
 use super::{
     create_worktree, list_worktrees, prune_worktrees, remove_worktree, sanitize_branch_and_slug,
 };
+use crate::workspace::test_support::{TestDir, git, init_git_repo};
 
 type TestRes = Result<(), Box<dyn std::error::Error>>;
-
-fn git(dir: &Path, args: &[&str]) {
-    let out = StdCommand::new("git")
-        .args(["-c", "core.fsmonitor=false"])
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .expect("run git");
-    assert!(
-        out.status.success(),
-        "git {:?} 失败: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-fn init_repo() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let root = std::env::temp_dir().join(format!("mesh-wt-test-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&root)?;
-    git(&root, &["init", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "# demo\n")?;
-    git(&root, &["add", "."]);
-    git(
-        &root,
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@local",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-m",
-            "init",
-        ],
-    );
-    Ok(root)
-}
 
 #[test]
 fn sanitize_branch_blocks_traversal_and_bad_refs() {
@@ -65,8 +27,8 @@ fn sanitize_branch_blocks_traversal_and_bad_refs() {
 
 #[tokio::test]
 async fn create_list_protect_dirty_and_prune_managed_worktrees() -> TestRes {
-    let repo = init_repo()?;
-    let canon_repo = std::fs::canonicalize(&repo)?;
+    let repo = init_git_repo("wt-test", Some("main"));
+    let canon_repo = std::fs::canonicalize(repo.path())?;
 
     let wt_clean = create_worktree(&canon_repo, Some("wt/clean"), None).await?;
     assert!(wt_clean.is_managed);
@@ -139,7 +101,6 @@ async fn create_list_protect_dirty_and_prune_managed_worktrees() -> TestRes {
         &canon_repo,
         &["worktree", "remove", "--force", &wt_dirty.path],
     );
-    let _ = std::fs::remove_dir_all(&repo);
     Ok(())
 }
 
@@ -148,13 +109,13 @@ async fn create_list_protect_dirty_and_prune_managed_worktrees() -> TestRes {
 fn is_inside_managed_dir_rejects_symlink_and_nested_subdir() -> TestRes {
     use std::os::unix::fs::symlink;
 
-    let root = std::env::temp_dir().join(format!("mesh-wt-sym-{}", uuid::Uuid::new_v4()));
-    let external = std::env::temp_dir().join(format!("mesh-wt-ext-{}", uuid::Uuid::new_v4()));
+    let root = TestDir::new("wt-sym");
+    let external = TestDir::new("wt-ext");
     let repo_sym = root.join("repo_sym");
     let repo_real = root.join("repo_real");
     std::fs::create_dir_all(&repo_sym)?;
     std::fs::create_dir_all(external.join("user-wt"))?;
-    symlink(&external, repo_sym.join(".meshagent-worktrees"))?;
+    symlink(external.path(), repo_sym.join(".meshagent-worktrees"))?;
 
     // 托管目录为指向外部的软链时必须拒绝
     assert!(!super::is_inside_managed_dir(
@@ -168,8 +129,5 @@ fn is_inside_managed_dir_rejects_symlink_and_nested_subdir() -> TestRes {
     std::fs::create_dir_all(&nested)?;
     assert!(super::is_inside_managed_dir(&repo_real, &direct));
     assert!(!super::is_inside_managed_dir(&repo_real, &nested));
-
-    let _ = std::fs::remove_dir_all(&root);
-    let _ = std::fs::remove_dir_all(&external);
     Ok(())
 }

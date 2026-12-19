@@ -151,6 +151,35 @@ impl BgMcpServer {
             .map(|(sid, cwd)| (sid.to_owned(), cwd.clone()))
     }
 
+    async fn run_idempotent<T, F, Fut>(
+        &self,
+        sid: &str,
+        tool: &str,
+        args: &Value,
+        exec: F,
+    ) -> Result<String, String>
+    where
+        T: serde::Serialize,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, String>>,
+    {
+        let guard = match optional_req_id(args)? {
+            Some(id) => match self.dedup.reserve(sid, tool, id).await {
+                Ok(g) => Some(g),
+                Err(cached) => {
+                    return serde_json::to_string_pretty(&cached).map_err(|e| e.to_string());
+                }
+            },
+            None => None,
+        };
+        let info = exec().await?;
+        let payload = with_next_hint(serde_json::to_value(&info).map_err(|e| e.to_string())?);
+        if let Some(g) = guard {
+            g.complete(payload.clone());
+        }
+        serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+    }
+
     async fn call_tool(
         &self,
         sid: &str,
@@ -161,87 +190,44 @@ impl BgMcpServer {
         if self.bg.is_session_closed(sid) {
             return Err("会话已归档，后台任务工具已禁用".into());
         }
+        let arg_trimmed = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("").trim();
         match tool {
             "mesh_bg_run" => {
-                let req_id = optional_req_id(args)?;
-                let guard = match req_id {
-                    Some(id) => match self.dedup.reserve(sid, tool, id).await {
-                        Ok(g) => Some(g),
-                        Err(cached) => {
-                            return serde_json::to_string_pretty(&cached)
-                                .map_err(|e| e.to_string());
-                        }
-                    },
-                    None => None,
-                };
-                let cmd = args
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_owned();
+                let cmd = arg_trimmed("command").to_owned();
                 let name = args.get("name").and_then(Value::as_str).map(str::to_owned);
                 let notify = args
                     .get("notify_on_finish")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                let info = self
-                    .bg
-                    .spawn_command(sid, cwd, name, cmd, notify)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let payload =
-                    with_next_hint(serde_json::to_value(&info).map_err(|e| e.to_string())?);
-                if let Some(g) = guard {
-                    g.complete(payload.clone());
-                }
-                serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+                self.run_idempotent(sid, tool, args, || async move {
+                    self.bg
+                        .spawn_command(sid, cwd, name, cmd, notify)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await
             }
             "mesh_bg_timer" => {
-                let req_id = optional_req_id(args)?;
-                let guard = match req_id {
-                    Some(id) => match self.dedup.reserve(sid, tool, id).await {
-                        Ok(g) => Some(g),
-                        Err(cached) => {
-                            return serde_json::to_string_pretty(&cached)
-                                .map_err(|e| e.to_string());
-                        }
-                    },
-                    None => None,
-                };
                 let delay_secs = args
                     .get("delay_secs")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| "缺少正整数参数 delay_secs".to_owned())?;
-                let prompt = args
-                    .get("prompt")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_owned();
+                let prompt = arg_trimmed("prompt").to_owned();
                 let name = args.get("name").and_then(Value::as_str).map(str::to_owned);
-                let info = self
-                    .bg
-                    .schedule_timer(sid, name, delay_secs, prompt)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let payload =
-                    with_next_hint(serde_json::to_value(&info).map_err(|e| e.to_string())?);
-                if let Some(g) = guard {
-                    g.complete(payload.clone());
-                }
-                serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+                self.run_idempotent(sid, tool, args, || async move {
+                    self.bg
+                        .schedule_timer(sid, name, delay_secs, prompt)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await
             }
             "mesh_bg_list" => {
                 let tasks = self.bg.list(sid).await;
                 serde_json::to_string_pretty(&json!({ "tasks": tasks })).map_err(|e| e.to_string())
             }
             "mesh_bg_logs" => {
-                let task_id = args
-                    .get("task_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
+                let task_id = arg_trimmed("task_id");
                 let tail_chars = args
                     .get("tail_chars")
                     .and_then(Value::as_u64)
@@ -266,11 +252,7 @@ impl BgMcpServer {
                 .map_err(|e| e.to_string())
             }
             "mesh_bg_stop" => {
-                let task_id = args
-                    .get("task_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
+                let task_id = arg_trimmed("task_id");
                 let info = self
                     .bg
                     .stop(sid, task_id)

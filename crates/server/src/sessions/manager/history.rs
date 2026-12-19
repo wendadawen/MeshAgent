@@ -3,7 +3,7 @@ use super::{
     DEFAULT_HISTORY_PAGE_LIMIT, HISTORY_PAGE_BYTES, MAX_HISTORY_PAGE_LIMIT, SessionManager,
 };
 use crate::sessions::{SessionError, engine, telemetry};
-use crate::storage::Store;
+use crate::storage::SqliteStore;
 use mesh_protocol::{Event, EventEnvelope, SessionStats};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -36,7 +36,7 @@ impl StatsCache {
 
     async fn snapshot(
         &self,
-        store: &dyn Store,
+        store: &SqliteStore,
         id: &str,
         events: &[EventEnvelope],
         has_more: bool,

@@ -1,7 +1,6 @@
 use super::extra::mock_params;
 use super::*;
 use crate::sessions::SwitchAgentParams;
-use crate::storage::Store;
 
 fn switch(id: &str, provider: ProviderKind) -> SwitchAgentParams {
     SwitchAgentParams {

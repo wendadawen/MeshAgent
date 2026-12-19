@@ -1,14 +1,13 @@
 //! 将 `Command` 分发到会话、目录、厂商、鉴权与存储。
 
-mod collab;
-mod model_prefs;
 mod web;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use mesh_protocol::{
-    Command, ErrorCode, ErrorPayload, Event, HubScope, HubSettings, Reply, RpcResult,
+    Command, ErrorCode, ErrorPayload, Event, HubScope, HubSettings, ModelPref, Reply, RpcResult,
+    Session,
 };
 use mesh_transport::sanitize_relay_url_for_pairing;
 
@@ -21,6 +20,10 @@ use crate::gateway::settings;
 use crate::gateway::workspace;
 use crate::sessions::{CreateSessionParams, SwitchAgentParams};
 
+const DEFAULT_COLLAB_TURN_EVENTS_LIMIT: u32 = 200;
+/// 严格小于会话层单页上限（500），保证 `page_limit + 1` 探针能准确计算 `has_more`。
+const MAX_COLLAB_TURN_EVENTS_PAGE_LIMIT: u32 = 499;
+
 /// 按身份分发一条指令。未配对连接只能兑换配对码。
 pub(crate) async fn dispatch(
     state: &Arc<AppState>,
@@ -29,15 +32,24 @@ pub(crate) async fn dispatch(
     peer: &str,
     command: Command,
 ) -> RpcResult {
+    match dispatch_inner(state, conn_id, principal, peer, command).await {
+        Ok(reply) => ok(reply),
+        Err(err) => fail(err),
+    }
+}
+
+async fn dispatch_inner(
+    state: &Arc<AppState>,
+    conn_id: uuid::Uuid,
+    principal: Option<&Principal>,
+    peer: &str,
+    command: Command,
+) -> Result<Reply, ErrorPayload> {
     let current_link = if let Some(principal) = principal {
         // 不信任握手时的快照，已撤销连接上的后续指令必须失败。
-        let info = match state.auth.link(&principal.link_id).await {
-            Ok(info) => info,
-            Err(err) => return fail(err),
-        };
-        Some(info)
+        Some(state.auth.link(&principal.link_id).await?)
     } else if !matches!(command, Command::RedeemPairingCode { .. }) {
-        return fail(ErrorCode::Unauthorized);
+        return Err(ErrorCode::Unauthorized.into());
     } else {
         None
     };
@@ -45,8 +57,9 @@ pub(crate) async fn dispatch(
     match command {
         Command::GetHubSettings => {
             // 中继注册口令（?token=...）严格只写不回显，防止设备失窃或被撤销后仍持有私有中继口令。
-            let settings = public_settings(state.settings.get().await);
-            ok(Reply::HubSettings(settings))
+            Ok(Reply::HubSettings(public_settings(
+                state.settings.get().await,
+            )))
         }
         Command::UpdateHubSettings {
             name,
@@ -69,80 +82,53 @@ pub(crate) async fn dispatch(
                 pinned_models,
             };
             // 一旦开始落盘，断连也不能中断后续发布或提前释放更新锁。
-            let detached = Arc::clone(state);
-            run_detached(&state.detached_tasks, async move {
-                match settings::apply(&detached, patch).await {
-                    Ok(settings) => {
-                        notify_hub(&detached, HubScope::Settings).await;
-                        ok(Reply::HubSettings(public_settings(settings)))
-                    }
-                    Err(error) => fail(error),
-                }
+            run_detached(state, |s| async move {
+                let updated = settings::apply(&s, patch).await?;
+                notify_hub(&s, HubScope::Settings).await;
+                Ok(Reply::HubSettings(public_settings(updated)))
             })
             .await
         }
         Command::CreatePairingCode => {
             let current = state.settings.get().await;
             let lan_addrs = state.lan_addrs();
-            match state
+            let (code, expires_at) = state
                 .auth
                 .create_pairing_code(&current.name, &lan_addrs, current.relay_url.as_deref())
-                .await
-            {
-                Ok((code, expires_at)) => ok(Reply::PairingCode { code, expires_at }),
-                Err(error) => fail(error),
-            }
+                .await?;
+            Ok(Reply::PairingCode { code, expires_at })
         }
         Command::RedeemPairingCode { code, link_name } => {
-            let detached = Arc::clone(state);
             let peer = peer.to_owned();
-            run_detached(&state.detached_tasks, async move {
-                match detached
-                    .auth
-                    .redeem_pairing_code(&peer, &code, &link_name)
-                    .await
-                {
-                    Ok((_link, token)) => {
-                        notify_hub(&detached, HubScope::Links).await;
-                        ok(Reply::Paired { token })
-                    }
-                    Err(error) => fail(error),
-                }
+            run_detached(state, |s| async move {
+                let (_link, token) = s.auth.redeem_pairing_code(&peer, &code, &link_name).await?;
+                notify_hub(&s, HubScope::Links).await;
+                Ok(Reply::Paired { token })
             })
             .await
         }
-        Command::ListLinks => match state.auth.list_links().await {
-            Ok(links) => ok(Reply::Links { links }),
-            Err(error) => fail(error),
-        },
+        Command::ListLinks => Ok(Reply::Links {
+            links: state.auth.list_links().await?,
+        }),
         Command::RenameCurrentLink { name } => {
-            let detached = Arc::clone(state);
             let link_id = link_id.to_owned();
-            run_detached(&state.detached_tasks, async move {
-                match detached.auth.rename_link(&link_id, &name).await {
-                    Ok(info) => {
-                        notify_hub(&detached, HubScope::Links).await;
-                        ok(Reply::Link(info))
-                    }
-                    Err(error) => fail(error),
-                }
+            run_detached(state, |s| async move {
+                let info = s.auth.rename_link(&link_id, &name).await?;
+                notify_hub(&s, HubScope::Links).await;
+                Ok(Reply::Link(info))
             })
             .await
         }
         // 鉴权通过后由连接层在响应写出时发出停机通知。
-        Command::StopHub => ok(Reply::Ok),
+        Command::StopHub => Ok(Reply::Ok),
         Command::RevokeLink { link_id: target } => {
-            let detached = Arc::clone(state);
             let link_id = link_id.to_owned();
-            run_detached(&state.detached_tasks, async move {
-                match detached.auth.revoke_link(&link_id, &target).await {
-                    Ok(true) => {
-                        notify_hub(&detached, HubScope::Links).await;
-                        ok(Reply::Ok)
-                    }
-                    Ok(false) => fail(ErrorPayload::new(ErrorCode::NotFound, target)),
-                    Err(error) => fail(error),
+            run_detached(state, |s| async move {
+                if !s.auth.revoke_link(&link_id, &target).await? {
+                    return Err(ErrorPayload::new(ErrorCode::NotFound, target));
                 }
+                notify_hub(&s, HubScope::Links).await;
+                Ok(Reply::Ok)
             })
             .await
         }
@@ -156,7 +142,7 @@ pub(crate) async fn dispatch(
             } else {
                 state.providers.probe_all().await
             };
-            ok(Reply::Providers { providers })
+            Ok(Reply::Providers { providers })
         }
         Command::ProbeProviderQuotas { provider } => {
             let quotas = state
@@ -173,19 +159,17 @@ pub(crate) async fn dispatch(
                     stale: snap.stale,
                 })
                 .collect();
-            ok(Reply::Quotas { quotas })
+            Ok(Reply::Quotas { quotas })
         }
         Command::ListSessions {
             include_archived,
             query,
-        } => match state
-            .sessions
-            .list_sessions(include_archived, query.as_deref())
-            .await
-        {
-            Ok(sessions) => ok(Reply::Sessions { sessions }),
-            Err(error) => fail(error),
-        },
+        } => Ok(Reply::Sessions {
+            sessions: state
+                .sessions
+                .list_sessions(include_archived, query.as_deref())
+                .await?,
+        }),
         Command::CreateSession {
             provider,
             selection,
@@ -194,41 +178,26 @@ pub(crate) async fn dispatch(
             permission,
             idempotency_key,
         } => {
-            let key = match idem_key(idempotency_key.as_deref(), &format!("create:{link_id}")) {
-                Ok(key) => key,
-                Err(error) => return fail(error),
-            };
+            let key = idem_key(idempotency_key.as_deref(), &format!("create:{link_id}"))?;
             let fp = idem_fingerprint(&("create", provider, &selection, &cwd, &title, permission));
-            let detached = Arc::clone(state);
-            run_detached_idempotent(
-                &state.detached_tasks,
-                &state.idempotency,
-                key,
-                fp,
-                async move {
-                    match detached
-                        .sessions
-                        .create_session(CreateSessionParams {
-                            provider,
-                            model: selection.model,
-                            effort: selection.effort,
-                            fast: selection.fast,
-                            thinking: selection.thinking,
-                            context_tier: selection.context_tier,
-                            cwd,
-                            title,
-                            permission,
-                        })
-                        .await
-                    {
-                        Ok(session) => {
-                            model_prefs::remember_session_model(&detached, &session).await;
-                            ok(Reply::Session(Box::new(session)))
-                        }
-                        Err(error) => fail(error),
-                    }
-                },
-            )
+            run_detached_idempotent(state, key, fp, |s| async move {
+                let session = s
+                    .sessions
+                    .create_session(CreateSessionParams {
+                        provider,
+                        model: selection.model,
+                        effort: selection.effort,
+                        fast: selection.fast,
+                        thinking: selection.thinking,
+                        context_tier: selection.context_tier,
+                        cwd,
+                        title,
+                        permission,
+                    })
+                    .await?;
+                remember_session_model(&s, &session).await;
+                Ok(Reply::Session(Box::new(session)))
+            })
             .await
         }
         Command::SwitchSessionAgent {
@@ -236,9 +205,8 @@ pub(crate) async fn dispatch(
             provider,
             selection,
         } => {
-            let detached = Arc::clone(state);
-            run_detached(&state.detached_tasks, async move {
-                match detached
+            run_detached(state, |s| async move {
+                let session = s
                     .sessions
                     .switch_session_agent(SwitchAgentParams {
                         session_id,
@@ -249,27 +217,54 @@ pub(crate) async fn dispatch(
                         thinking: selection.thinking,
                         context_tier: selection.context_tier,
                     })
-                    .await
-                {
-                    Ok(session) => {
-                        model_prefs::remember_session_model(&detached, &session).await;
-                        ok(Reply::Session(Box::new(session)))
-                    }
-                    Err(error) => fail(error),
-                }
+                    .await?;
+                remember_session_model(&s, &session).await;
+                Ok(Reply::Session(Box::new(session)))
             })
             .await
         }
-        Command::ListPending => collab::list_pending(state).await,
-        Command::GetCollabSnapshot { parent_id } => collab::snapshot(state, &parent_id).await,
+        Command::ListPending => {
+            let (approvals, questions) = state.sessions.list_pending().await;
+            Ok(Reply::Pending {
+                approvals,
+                questions,
+            })
+        }
+        Command::GetCollabSnapshot { parent_id } => Ok(Reply::CollabSnapshot {
+            collab: state.sessions.list_collab_children(&parent_id).await?,
+        }),
         Command::GetSession { session_id, limit } => {
-            collab::get_session(state, &session_id, limit).await
+            let detail = state
+                .sessions
+                .get_session_detail(&session_id, limit)
+                .await?;
+            let collab = if detail.session.parent_id.is_none() {
+                state.sessions.list_collab_children(&session_id).await?
+            } else {
+                Vec::new()
+            };
+            Ok(Reply::SessionDetail {
+                session: Box::new(detail.session),
+                events: detail.events,
+                has_more: detail.has_more,
+                queue: detail.queue,
+                pending_approvals: detail.pending_approvals,
+                pending_questions: detail.pending_questions,
+                stats: detail.stats,
+                collab,
+            })
         }
         Command::GetSessionHistory {
             session_id,
             before_seq,
             limit,
-        } => collab::get_session_history(state, &session_id, before_seq, limit).await,
+        } => {
+            let (events, has_more) = state
+                .sessions
+                .get_session_history(&session_id, before_seq, limit)
+                .await?;
+            Ok(Reply::SessionHistoryPage { events, has_more })
+        }
         Command::SendMessage {
             session_id,
             text,
@@ -277,74 +272,56 @@ pub(crate) async fn dispatch(
             steer,
             idempotency_key,
         } => {
-            let key = match idem_key(
+            let key = idem_key(
                 idempotency_key.as_deref(),
                 &format!("send:{link_id}:{session_id}"),
-            ) {
-                Ok(key) => key,
-                Err(error) => return fail(error),
-            };
+            )?;
             let fp = idem_fingerprint(&("send", &session_id, &text, &images, steer));
-            let detached = Arc::clone(state);
-            run_detached_idempotent(
-                &state.detached_tasks,
-                &state.idempotency,
-                key,
-                fp,
-                async move {
-                    match detached
-                        .sessions
-                        .send_message(&session_id, &text, images, steer)
-                        .await
-                    {
-                        Ok((queued, queue_id)) => ok(Reply::MessageAccepted { queued, queue_id }),
-                        Err(error) => fail(error),
-                    }
-                },
-            )
+            run_detached_idempotent(state, key, fp, |s| async move {
+                let (queued, queue_id) = s
+                    .sessions
+                    .send_message(&session_id, &text, images, steer)
+                    .await?;
+                Ok(Reply::MessageAccepted { queued, queue_id })
+            })
             .await
         }
         Command::PromoteQueuedMessage {
             session_id,
             queue_id,
         } => {
-            let detached = Arc::clone(state);
-            run_detached(&state.detached_tasks, async move {
-                match detached
+            run_detached(state, |s| async move {
+                let (queued, queue_id) = s
                     .sessions
                     .promote_queued_message(&session_id, &queue_id)
-                    .await
-                {
-                    Ok((queued, queue_id)) => ok(Reply::MessageAccepted { queued, queue_id }),
-                    Err(error) => fail(error),
-                }
+                    .await?;
+                Ok(Reply::MessageAccepted { queued, queue_id })
             })
             .await
         }
         Command::CancelQueuedMessage {
             session_id,
             queue_id,
-        } => match state
-            .sessions
-            .cancel_queued_message(&session_id, &queue_id)
-            .await
-        {
-            Ok(removed) => ok(Reply::QueuedMessage {
+        } => {
+            let removed = state
+                .sessions
+                .cancel_queued_message(&session_id, &queue_id)
+                .await?;
+            Ok(Reply::QueuedMessage {
                 message: Box::new(removed),
-            }),
-            Err(error) => fail(error),
-        },
+            })
+        }
         Command::InterruptSession { session_id } => {
-            let detached = Arc::clone(state);
-            run_detached(&state.detached_tasks, async move {
-                ack(detached.sessions.interrupt_session(&session_id).await)
+            run_detached(state, |s| async move {
+                s.sessions.interrupt_session(&session_id).await?;
+                Ok(Reply::Ok)
             })
             .await
         }
         Command::InterruptSessionAll { session_id } => {
-            let detached = Arc::clone(state);
-            run_detached(&state.detached_tasks, async move {
-                collab::interrupt_session_all(&detached, &session_id).await
+            run_detached(state, |s| async move {
+                s.sessions.interrupt_session_all(&session_id).await?;
+                Ok(Reply::Ok)
             })
             .await
         }
@@ -355,19 +332,35 @@ pub(crate) async fn dispatch(
             after_seq,
             limit,
         } => {
-            collab::get_turn_events(state, &parent_id, &child_id, &turn_id, after_seq, limit).await
+            let page_limit = limit
+                .unwrap_or(DEFAULT_COLLAB_TURN_EVENTS_LIMIT)
+                .clamp(1, MAX_COLLAB_TURN_EVENTS_PAGE_LIMIT);
+            let mut events = state
+                .sessions
+                .list_collab_turn_events(
+                    &parent_id,
+                    &child_id,
+                    &turn_id,
+                    after_seq,
+                    page_limit.saturating_add(1),
+                )
+                .await?;
+            let has_more = events.len() > page_limit as usize;
+            if has_more {
+                events.truncate(page_limit as usize);
+            }
+            Ok(Reply::CollabTurnEvents { events, has_more })
         }
         Command::RespondApproval {
             session_id,
             approval_id,
             decision,
         } => {
-            let detached = Arc::clone(state);
-            run_detached(&state.detached_tasks, async move {
-                ack(detached
-                    .sessions
+            run_detached(state, |s| async move {
+                s.sessions
                     .respond_approval(&session_id, &approval_id, decision)
-                    .await)
+                    .await?;
+                Ok(Reply::Ok)
             })
             .await
         }
@@ -376,12 +369,11 @@ pub(crate) async fn dispatch(
             question_id,
             answer,
         } => {
-            let detached = Arc::clone(state);
-            run_detached(&state.detached_tasks, async move {
-                ack(detached
-                    .sessions
+            run_detached(state, |s| async move {
+                s.sessions
                     .respond_question(&session_id, &question_id, &answer)
-                    .await)
+                    .await?;
+                Ok(Reply::Ok)
             })
             .await
         }
@@ -392,105 +384,93 @@ pub(crate) async fn dispatch(
             fast,
             thinking,
             context_tier,
-        } => match state
-            .sessions
-            .set_model(&session_id, &model, effort, fast, thinking, context_tier)
-            .await
-        {
-            Ok(session) => {
-                model_prefs::remember_session_model(state, &session).await;
-                ok(Reply::Session(Box::new(session)))
-            }
-            Err(error) => fail(error),
-        },
+        } => {
+            let session = state
+                .sessions
+                .set_model(&session_id, &model, effort, fast, thinking, context_tier)
+                .await?;
+            remember_session_model(state, &session).await;
+            Ok(Reply::Session(Box::new(session)))
+        }
         Command::SetSessionPermission {
             session_id,
             permission,
-        } => session_reply(state.sessions.set_permission(&session_id, permission).await),
-        Command::RenameSession { session_id, title } => {
-            session_reply(state.sessions.rename_session(&session_id, &title).await)
-        }
+        } => Ok(Reply::Session(Box::new(
+            state
+                .sessions
+                .set_permission(&session_id, permission)
+                .await?,
+        ))),
+        Command::RenameSession { session_id, title } => Ok(Reply::Session(Box::new(
+            state.sessions.rename_session(&session_id, &title).await?,
+        ))),
         Command::ArchiveSession {
             session_id,
             archived,
         } => join_detached(spawn_archive(Arc::clone(state), session_id, archived)).await,
-        Command::PinSession { session_id, pinned } => {
-            session_reply(state.sessions.pin_session(&session_id, pinned).await)
-        }
-        Command::MarkSessionRead { session_id } => {
-            session_reply(state.sessions.mark_session_read(&session_id).await)
-        }
+        Command::PinSession { session_id, pinned } => Ok(Reply::Session(Box::new(
+            state.sessions.pin_session(&session_id, pinned).await?,
+        ))),
+        Command::MarkSessionRead { session_id } => Ok(Reply::Session(Box::new(
+            state.sessions.mark_session_read(&session_id).await?,
+        ))),
         Command::CompactSession { session_id } => {
-            let detached = Arc::clone(state);
-            run_detached(&state.detached_tasks, async move {
-                ack(detached.sessions.compact_session(&session_id).await)
+            run_detached(state, |s| async move {
+                s.sessions.compact_session(&session_id).await?;
+                Ok(Reply::Ok)
             })
             .await
         }
-        Command::ListProcesses => ok(Reply::Processes {
+        Command::ListProcesses => Ok(Reply::Processes {
             processes: state.sessions.list_processes().await,
         }),
-        Command::WakeSession { session_id } => {
-            session_reply(state.sessions.wake_session(&session_id).await)
-        }
-        Command::SleepSession { session_id } => {
-            session_reply(state.sessions.sleep_session(&session_id).await)
-        }
-        Command::ListExternalMcps => list_external_mcps_reply(state).await,
+        Command::WakeSession { session_id } => Ok(Reply::Session(Box::new(
+            state.sessions.wake_session(&session_id).await?,
+        ))),
+        Command::SleepSession { session_id } => Ok(Reply::Session(Box::new(
+            state.sessions.sleep_session(&session_id).await?,
+        ))),
+        Command::ListExternalMcps => Ok(Reply::ExternalMcps {
+            servers: state.store.list_external_mcps().await?,
+        }),
         Command::SaveExternalMcp { server } => {
-            let normalized = match crate::gateway::mcp::validate_and_normalize_mcp(server) {
-                Ok(item) => item,
-                Err(error) => return fail(error),
-            };
-            let detached = Arc::clone(state);
-            run_detached(&state.detached_tasks, async move {
-                if let Err(error) = detached.store.save_external_mcp(&normalized).await {
-                    return fail(error);
-                }
-                after_mcp_change(&detached).await
+            let normalized = crate::gateway::mcp::validate_and_normalize_mcp(server)?;
+            run_detached(state, |s| async move {
+                s.store.save_external_mcp(&normalized).await?;
+                after_mcp_change(&s).await
             })
             .await
         }
         Command::DeleteExternalMcp { name } => {
-            let detached = Arc::clone(state);
-            run_detached(&state.detached_tasks, async move {
+            run_detached(state, |s| async move {
                 let trimmed = name.trim();
-                match detached.store.delete_external_mcp(trimmed).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return fail(ErrorPayload::new(
-                            ErrorCode::NotFound,
-                            format!("外部 MCP 不存在: {trimmed}"),
-                        ));
-                    }
-                    Err(error) => return fail(error),
+                if !s.store.delete_external_mcp(trimmed).await? {
+                    return Err(ErrorPayload::new(
+                        ErrorCode::NotFound,
+                        format!("外部 MCP 不存在: {trimmed}"),
+                    ));
                 }
-                after_mcp_change(&detached).await
+                after_mcp_change(&s).await
             })
             .await
         }
         Command::ReadServerLog { tail_lines } => {
             let dir = PathBuf::from(&state.meta.data_dir);
             let lines = tail_lines.unwrap_or(400);
-            match tokio::task::spawn_blocking(move || {
+            let (path, content, truncated, size_bytes) = tokio::task::spawn_blocking(move || {
                 crate::logging::read_server_log_tail(&dir, lines)
             })
             .await
-            {
-                Ok(Ok((path, content, truncated, size_bytes))) => ok(Reply::ServerLog {
-                    path,
-                    content,
-                    truncated,
-                    size_bytes,
-                }),
-                Ok(Err(err)) => fail(ErrorPayload::new(ErrorCode::Workspace, err)),
-                Err(err) => fail(ErrorPayload::new(ErrorCode::Workspace, err.to_string())),
-            }
+            .map_err(|err| ErrorPayload::new(ErrorCode::Workspace, err.to_string()))?
+            .map_err(|err| ErrorPayload::new(ErrorCode::Workspace, err))?;
+            Ok(Reply::ServerLog {
+                path,
+                content,
+                truncated,
+                size_bytes,
+            })
         }
-        other => match web::dispatch_if_web(state, conn_id, other).await {
-            Ok(result) => result,
-            Err(cmd) => workspace::dispatch(state, *cmd).await,
-        },
+        other => web::dispatch_or_workspace(state, conn_id, other).await,
     }
 }
 
@@ -499,7 +479,7 @@ pub(super) fn spawn_archive(
     state: Arc<AppState>,
     session_id: String,
     archived: bool,
-) -> tokio::task::JoinHandle<RpcResult> {
+) -> tokio::task::JoinHandle<Result<Reply, ErrorPayload>> {
     let permit = state.detached_tasks.track();
     tokio::spawn(async move {
         let _permit = permit;
@@ -516,34 +496,41 @@ pub(super) fn spawn_archive(
         };
         drop(lock);
         state.archive_locks.prune(&session_id).await;
-        session_reply(result)
+        Ok(Reply::Session(Box::new(result?)))
     })
 }
 
-fn session_reply(
-    result: Result<mesh_protocol::Session, crate::sessions::SessionError>,
-) -> RpcResult {
-    match result {
-        Ok(session) => ok(Reply::Session(Box::new(session))),
-        Err(error) => fail(error),
-    }
-}
-
-async fn list_external_mcps_reply(state: &AppState) -> RpcResult {
-    match state.store.list_external_mcps().await {
-        Ok(servers) => ok(Reply::ExternalMcps { servers }),
-        Err(error) => fail(error),
-    }
-}
-
-async fn after_mcp_change(state: &AppState) -> RpcResult {
+async fn after_mcp_change(state: &AppState) -> Result<Reply, ErrorPayload> {
     state.sessions.mark_all_mcp_dirty().await;
     notify_hub(state, HubScope::Mcps).await;
-    list_external_mcps_reply(state).await
+    Ok(Reply::ExternalMcps {
+        servers: state.store.list_external_mcps().await?,
+    })
 }
 
-fn ack(result: Result<(), crate::sessions::SessionError>) -> RpcResult {
-    result.map_or_else(fail, |()| ok(Reply::Ok))
+/// 仅在用户显式操作成功后落盘规范化模型偏好并广播设置变更，写失败绝不影响主业务结果。
+pub(super) async fn remember_session_model(state: &AppState, session: &Session) {
+    let pref = ModelPref {
+        model: session.model.clone(),
+        effort: session.effort.clone(),
+        fast: session.fast,
+        thinking: session.thinking,
+        context_tier: session.context_tier.clone(),
+    };
+    match state
+        .settings
+        .record_model_pref(session.provider, pref)
+        .await
+    {
+        Ok(true) => notify_hub(state, HubScope::Settings).await,
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(
+                provider = session.provider.as_str(),
+                "保存模型偏好失败，已忽略以保持主业务结果: {err}"
+            );
+        }
+    }
 }
 
 pub(crate) fn ok(reply: Reply) -> RpcResult {
@@ -573,3 +560,7 @@ fn public_settings(mut settings: HubSettings) -> HubSettings {
         .filter(|u| !u.is_empty());
     settings
 }
+
+#[cfg(test)]
+#[path = "router_tests.rs"]
+mod tests;

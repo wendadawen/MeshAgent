@@ -14,7 +14,6 @@ use super::{
     wait_session_ev,
 };
 use crate::sessions::{CreateChildParams, PendingCollabTurn};
-use crate::storage::Store;
 use crate::team::events::format_collab_continue_batch;
 
 async fn unhandled_len(

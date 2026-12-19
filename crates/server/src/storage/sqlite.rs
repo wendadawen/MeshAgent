@@ -4,13 +4,12 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
-use async_trait::async_trait;
-use mesh_protocol::{CollabTurn, Event, EventEnvelope, ExternalMcpServer, LinkInfo, Session};
+use mesh_protocol::{CollabTurn, Event, EventEnvelope, Session};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous};
 
 use crate::fs_util::{ensure_private_dir, precreate_private_file, tighten_private_file};
-use crate::storage::traits::{AgentProfile, Store, StoreError, StoredLink};
+use crate::storage::{AgentProfile, StoreError};
 
 fn fs_err(err: impl std::fmt::Display) -> StoreError {
     StoreError::Query(format!("私有文件读写失败: {err}"))
@@ -36,6 +35,8 @@ pub struct SqliteStore {
     blob_tracker: attachments::BlobTracker,
     #[cfg(test)]
     fail_append_event: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_touch_link: std::sync::atomic::AtomicBool,
 }
 
 impl SqliteStore {
@@ -104,12 +105,20 @@ impl SqliteStore {
             blob_tracker: attachments::BlobTracker::default(),
             #[cfg(test)]
             fail_append_event: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_touch_link: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn set_fail_append_event_for_test(&self, fail: bool) {
         self.fail_append_event
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_touch_link_for_test(&self, fail: bool) {
+        self.fail_touch_link
             .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -140,9 +149,8 @@ impl SqliteStore {
     }
 }
 
-#[async_trait]
-impl Store for SqliteStore {
-    async fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
+impl SqliteStore {
+    pub async fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
         let row: Option<(String,)> = sqlx::query_as("SELECT value FROM meta WHERE key = ?")
             .bind(key)
             .fetch_optional(&self.pool)
@@ -151,11 +159,11 @@ impl Store for SqliteStore {
         Ok(row.map(|item| item.0))
     }
 
-    async fn set_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {
+    pub async fn set_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {
         self.set_meta_batch(&[(key, value)]).await
     }
 
-    async fn set_meta_batch(&self, pairs: &[(&str, &str)]) -> Result<(), StoreError> {
+    pub async fn set_meta_batch(&self, pairs: &[(&str, &str)]) -> Result<(), StoreError> {
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -176,15 +184,18 @@ impl Store for SqliteStore {
         Ok(())
     }
 
-    async fn save_session(&self, session: &Session) -> Result<(), StoreError> {
+    pub async fn save_session(&self, session: &Session) -> Result<(), StoreError> {
         codec::write_session(&self.pool, session).await
     }
 
-    async fn get_agent_profiles(&self, session_id: &str) -> Result<Vec<AgentProfile>, StoreError> {
+    pub async fn get_agent_profiles(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<AgentProfile>, StoreError> {
         queries::get_agent_profiles(&self.pool, session_id).await
     }
 
-    async fn save_agent_profiles(
+    pub async fn save_agent_profiles(
         &self,
         session_id: &str,
         profiles: &[AgentProfile],
@@ -192,7 +203,7 @@ impl Store for SqliteStore {
         queries::save_agent_profiles(&self.pool, session_id, profiles).await
     }
 
-    async fn save_session_switch_events(
+    pub async fn save_session_switch_events(
         &self,
         session: &Session,
         profiles: &[AgentProfile],
@@ -209,7 +220,7 @@ impl Store for SqliteStore {
         .await
     }
 
-    async fn save_session_events_and_resume(
+    pub async fn save_session_events_and_resume(
         &self,
         session: &Session,
         events: Vec<Event>,
@@ -226,7 +237,17 @@ impl Store for SqliteStore {
         .await
     }
 
-    async fn session_exists(&self, session_id: &str) -> Result<bool, StoreError> {
+    /// 原子写入会话快照和对应事件（不触碰协作自动继续暂停标记）。
+    pub async fn save_session_events(
+        &self,
+        session: &Session,
+        events: Vec<Event>,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        self.save_session_events_and_resume(session, events, false)
+            .await
+    }
+
+    pub async fn session_exists(&self, session_id: &str) -> Result<bool, StoreError> {
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?)")
             .bind(session_id)
             .fetch_one(&self.pool)
@@ -234,7 +255,7 @@ impl Store for SqliteStore {
             .map_err(query_err)
     }
 
-    async fn get_session(&self, session_id: &str) -> Result<Option<Session>, StoreError> {
+    pub async fn get_session(&self, session_id: &str) -> Result<Option<Session>, StoreError> {
         let sql = format!("SELECT {SESSION_COLS} FROM sessions WHERE id = ?");
         let row: Option<SessionRow> = sqlx::query_as(&sql)
             .bind(session_id)
@@ -244,7 +265,7 @@ impl Store for SqliteStore {
         row.map(SessionRow::into_session).transpose()
     }
 
-    async fn list_sessions(
+    pub async fn list_sessions(
         &self,
         include_archived: bool,
         query: Option<&str>,
@@ -268,11 +289,11 @@ impl Store for SqliteStore {
         Ok(decode_session_rows(rows))
     }
 
-    async fn reset_busy_sessions(&self, now: i64) -> Result<Vec<String>, StoreError> {
+    pub async fn reset_busy_sessions(&self, now: i64) -> Result<Vec<String>, StoreError> {
         queries::reset_busy_sessions(&self.pool, &self.blob_tracker, now).await
     }
 
-    async fn list_child_sessions(
+    pub async fn list_child_sessions(
         &self,
         parent_id: &str,
         include_archived: bool,
@@ -280,11 +301,11 @@ impl Store for SqliteStore {
         collab::list_child_sessions(&self.pool, parent_id, include_archived).await
     }
 
-    async fn is_auto_continue_paused(&self, session_id: &str) -> Result<bool, StoreError> {
+    pub async fn is_auto_continue_paused(&self, session_id: &str) -> Result<bool, StoreError> {
         collab::is_auto_continue_paused(&self.pool, session_id).await
     }
 
-    async fn set_auto_continue_paused(
+    pub async fn set_auto_continue_paused(
         &self,
         session_id: &str,
         paused: bool,
@@ -292,15 +313,15 @@ impl Store for SqliteStore {
         collab::set_auto_continue_paused(&self.pool, session_id, paused).await
     }
 
-    async fn try_pause_auto_continue(&self, session_id: &str) -> Result<bool, StoreError> {
+    pub async fn try_pause_auto_continue(&self, session_id: &str) -> Result<bool, StoreError> {
         collab::try_pause_auto_continue(&self.pool, session_id).await
     }
 
-    async fn upsert_collab_turn(&self, turn: &CollabTurn) -> Result<CollabTurn, StoreError> {
+    pub async fn upsert_collab_turn(&self, turn: &CollabTurn) -> Result<CollabTurn, StoreError> {
         collab::upsert_turn(&self.pool, turn).await
     }
 
-    async fn get_collab_turn(
+    pub async fn get_collab_turn(
         &self,
         parent_id: &str,
         child_id: &str,
@@ -309,7 +330,7 @@ impl Store for SqliteStore {
         collab::get_turn(&self.pool, parent_id, child_id, turn_id).await
     }
 
-    async fn next_collab_round(
+    pub async fn next_collab_round(
         &self,
         parent_id: &str,
         child_id: &str,
@@ -318,7 +339,7 @@ impl Store for SqliteStore {
         collab::next_round(&self.pool, parent_id, child_id, turn_id).await
     }
 
-    async fn list_collab_turns(
+    pub async fn list_collab_turns(
         &self,
         parent_id: &str,
         child_id: Option<&str>,
@@ -327,7 +348,7 @@ impl Store for SqliteStore {
         collab::list_turns(&self.pool, parent_id, child_id, unhandled_only).await
     }
 
-    async fn mark_collab_turns_handled(
+    pub async fn mark_collab_turns_handled(
         &self,
         parent_id: &str,
         turn_ids: &[String],
@@ -336,7 +357,7 @@ impl Store for SqliteStore {
         collab::mark_turns_handled(&self.pool, parent_id, turn_ids, now).await
     }
 
-    async fn close_and_handle_parent_collab_turns(
+    pub async fn close_and_handle_parent_collab_turns(
         &self,
         parent_id: &str,
         now: i64,
@@ -344,7 +365,7 @@ impl Store for SqliteStore {
         collab::close_and_handle_parent_turns(&self.pool, parent_id, now).await
     }
 
-    async fn append_event(
+    pub async fn append_event(
         &self,
         session_id: Option<&str>,
         event: Event,
@@ -366,7 +387,7 @@ impl Store for SqliteStore {
         .await
     }
 
-    async fn list_events_since(
+    pub async fn list_events_since(
         &self,
         since_seq: u64,
         limit: u32,
@@ -378,7 +399,7 @@ impl Store for SqliteStore {
             .await
     }
 
-    async fn list_recent_events(
+    pub async fn list_recent_events(
         &self,
         before_seq: Option<u64>,
         limit: u32,
@@ -391,7 +412,7 @@ impl Store for SqliteStore {
             .await
     }
 
-    async fn recent_event_headers(
+    pub async fn recent_event_headers(
         &self,
         through: u64,
         limit: u32,
@@ -399,7 +420,7 @@ impl Store for SqliteStore {
         queries::recent_event_headers(&self.pool, through, limit).await
     }
 
-    async fn history_candidates(
+    pub async fn history_candidates(
         &self,
         session_id: &str,
         before_seq: Option<u64>,
@@ -420,7 +441,7 @@ impl Store for SqliteStore {
         Ok(page)
     }
 
-    async fn finish_history_page(
+    pub async fn finish_history_page(
         &self,
         events: Vec<EventEnvelope>,
         budget: usize,
@@ -433,7 +454,7 @@ impl Store for SqliteStore {
         .map_err(|e| StoreError::Query(format!("恢复历史图片失败：{e}")))?
     }
 
-    async fn list_session_events_before(
+    pub async fn list_session_events_before(
         &self,
         session_id: &str,
         before_seq: Option<u64>,
@@ -450,7 +471,7 @@ impl Store for SqliteStore {
         Ok(page)
     }
 
-    async fn list_session_events_range(
+    pub async fn list_session_events_range(
         &self,
         session_id: &str,
         start_seq: Option<u64>,
@@ -461,7 +482,7 @@ impl Store for SqliteStore {
             .await
     }
 
-    async fn list_session_events_range_by_types(
+    pub async fn list_session_events_range_by_types(
         &self,
         session_id: &str,
         start_seq: Option<u64>,
@@ -480,7 +501,7 @@ impl Store for SqliteStore {
         .await
     }
 
-    async fn list_session_events_range_by_types_desc(
+    pub async fn list_session_events_range_by_types_desc(
         &self,
         session_id: &str,
         start_seq: Option<u64>,
@@ -499,7 +520,7 @@ impl Store for SqliteStore {
         .await
     }
 
-    async fn latest_seq(&self) -> Result<u64, StoreError> {
+    pub async fn latest_seq(&self) -> Result<u64, StoreError> {
         let row: (i64,) = sqlx::query_as("SELECT COALESCE(MAX(seq), 0) FROM events")
             .fetch_one(&self.pool)
             .await
@@ -507,7 +528,7 @@ impl Store for SqliteStore {
         as_u64(row.0, "seq")
     }
 
-    async fn scan_session_telemetry_events(
+    pub async fn scan_session_telemetry_events(
         &self,
         session_id: &str,
         after_seq: u64,
@@ -523,49 +544,6 @@ impl Store for SqliteStore {
         )
         .await
     }
-
-    async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError> {
-        links::save(&self.pool, link).await
-    }
-
-    async fn get_link(&self, link_id: &str) -> Result<Option<LinkInfo>, StoreError> {
-        links::get(&self.pool, link_id).await
-    }
-
-    async fn find_link_by_token_hash(
-        &self,
-        token_hash: &str,
-    ) -> Result<Option<StoredLink>, StoreError> {
-        links::find_by_token_hash(&self.pool, token_hash).await
-    }
-
-    async fn list_links(&self) -> Result<Vec<LinkInfo>, StoreError> {
-        links::list(&self.pool).await
-    }
-
-    async fn touch_link(&self, link_id: &str, seen_at: i64) -> Result<(), StoreError> {
-        links::touch(&self.pool, link_id, seen_at).await
-    }
-
-    async fn rename_link(&self, link_id: &str, name: &str) -> Result<bool, StoreError> {
-        links::rename(&self.pool, link_id, name).await
-    }
-
-    async fn delete_link(&self, link_id: &str) -> Result<bool, StoreError> {
-        links::delete(&self.pool, link_id).await
-    }
-
-    async fn list_external_mcps(&self) -> Result<Vec<ExternalMcpServer>, StoreError> {
-        links::list_external_mcps(&self.pool).await
-    }
-
-    async fn save_external_mcp(&self, mcp: &ExternalMcpServer) -> Result<(), StoreError> {
-        links::save_external_mcp(&self.pool, mcp).await
-    }
-
-    async fn delete_external_mcp(&self, name: &str) -> Result<bool, StoreError> {
-        links::delete_external_mcp(&self.pool, name).await
-    }
 }
 
 #[cfg(test)]
@@ -574,5 +552,7 @@ mod collab_tests;
 mod recovery_tests;
 #[cfg(test)]
 mod schema_tests;
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod tests;

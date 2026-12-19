@@ -14,7 +14,7 @@ use uuid::Uuid;
 use super::question_lifecycle::{ScriptedDriver, err};
 use super::{TeamCoordinator, create_parent, spawn_mock_child, wait_session_ev};
 use crate::sessions::SessionManager;
-use crate::storage::{SqliteStore, Store};
+use crate::storage::SqliteStore;
 use crate::team::events::on_turn_finished;
 
 type ManualHarness = (
@@ -40,7 +40,7 @@ async fn make_manual_harness() -> Result<ManualHarness, String> {
         release: Arc::clone(&release),
     }));
     let sessions = Arc::new(SessionManager::new(
-        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::clone(&store),
         Arc::new(providers),
         data_dir.clone(),
     ));

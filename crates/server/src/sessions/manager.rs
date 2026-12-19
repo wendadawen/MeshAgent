@@ -20,7 +20,7 @@ use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::queue_state::{QueueGate, queue_snapshot};
 mod history;
 use crate::sessions::turn::{TurnSpec, enqueue, launch_turn};
-use crate::storage::Store;
+use crate::storage::SqliteStore;
 use crate::workspace::keep_awake::{KeepAwake, KeepAwakeGuard};
 
 pub use controls::SwitchAgentParams;
@@ -57,7 +57,11 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
-    pub fn new(store: Arc<dyn Store>, providers: Arc<ProviderRegistry>, data_dir: PathBuf) -> Self {
+    pub fn new(
+        store: Arc<SqliteStore>,
+        providers: Arc<ProviderRegistry>,
+        data_dir: PathBuf,
+    ) -> Self {
         let (events, _) = broadcast::channel(2048);
         let engine = Engine {
             store,

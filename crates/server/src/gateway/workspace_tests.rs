@@ -1,5 +1,5 @@
 use super::*;
-use crate::storage::{SqliteStore, Store};
+use crate::storage::SqliteStore;
 
 #[tokio::test]
 async fn mentioned_texts_reassemble_streaming_deltas_and_ignore_user_messages() -> Result<(), String>

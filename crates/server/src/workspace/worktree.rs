@@ -5,12 +5,11 @@ use std::path::{Path, PathBuf};
 
 use mesh_protocol::WorktreeInfo;
 
-use super::git::{resolve_repo_root, run_git_io, run_git_stdout as run_git};
+use super::git::{resolve_repo_root, run_git as run_git_raw, run_git_stdout as run_git};
 use super::git_graph::validate_ref_name;
 use super::traits::WorkspaceError;
 
 const MANAGED_DIR_NAME: &str = ".meshagent-worktrees";
-const WORKTREE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// 解析主仓库工作区根目录（即使传入的是某个 linked worktree，也返回主仓库路径）。
 async fn resolve_main_repo_root(dir: &Path) -> Result<PathBuf, WorkspaceError> {
@@ -130,13 +129,6 @@ fn sanitize_branch_and_slug(raw: Option<&str>) -> Result<(String, String), Works
     if validated.starts_with('/')
         || validated.ends_with('/')
         || validated.ends_with(".lock")
-        || validated.contains('\\')
-        || validated.contains(':')
-        || validated.contains('~')
-        || validated.contains('^')
-        || validated.contains('?')
-        || validated.contains('*')
-        || validated.contains('[')
         || !validated
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
@@ -164,25 +156,34 @@ fn sanitize_branch_and_slug(raw: Option<&str>) -> Result<(String, String), Works
     Ok((validated.to_owned(), slug))
 }
 
+/// 校验 `<main_repo>/.meshagent-worktrees` 为非软链真实目录且规范化后仍位于主仓库根下。
+fn verified_managed_dir(main_repo: &Path) -> Result<PathBuf, WorkspaceError> {
+    let managed_dir = main_repo.join(MANAGED_DIR_NAME);
+    let meta = std::fs::symlink_metadata(&managed_dir)
+        .map_err(|err| WorkspaceError::Io(format!("读取 Worktree 托管目录失败: {err}")))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(WorkspaceError::InvalidPath(
+            "Worktree 托管目录不可为软链接或非目录".into(),
+        ));
+    }
+    let canon_main = std::fs::canonicalize(main_repo)
+        .map_err(|err| WorkspaceError::Io(format!("规范化仓库根目录失败: {err}")))?;
+    let canon_managed = std::fs::canonicalize(&managed_dir)
+        .map_err(|err| WorkspaceError::Io(format!("规范化 Worktree 托管目录失败: {err}")))?;
+    if canon_managed != canon_main.join(MANAGED_DIR_NAME) {
+        return Err(WorkspaceError::InvalidPath(
+            "Worktree 托管目录越出仓库根目录".into(),
+        ));
+    }
+    Ok(canon_managed)
+}
+
 /// 判断规范化路径是否严格位于受管 Worktree 根目录（`<main_repo>/.meshagent-worktrees`）的直接子目录内。
 /// 显式拒绝 `.meshagent-worktrees` 为软链，阻断外部手建 Worktree 被误标为受管目录。
 pub(super) fn is_inside_managed_dir(main_repo: &Path, candidate: &Path) -> bool {
-    let managed_dir = main_repo.join(MANAGED_DIR_NAME);
-    let Ok(managed_meta) = std::fs::symlink_metadata(&managed_dir) else {
+    let Ok(canon_managed) = verified_managed_dir(main_repo) else {
         return false;
     };
-    if managed_meta.file_type().is_symlink() || !managed_meta.is_dir() {
-        return false;
-    }
-    let Ok(canon_main) = std::fs::canonicalize(main_repo) else {
-        return false;
-    };
-    let Ok(canon_managed) = std::fs::canonicalize(&managed_dir) else {
-        return false;
-    };
-    if canon_managed != canon_main.join(MANAGED_DIR_NAME) {
-        return false;
-    }
     let Ok(cand_meta) = std::fs::symlink_metadata(candidate) else {
         return false;
     };
@@ -226,7 +227,7 @@ fn count_active_sessions(
 
 async fn is_worktree_dirty(wt_path: &Path) -> bool {
     // 显式传入 status.showUntrackedFiles=normal，避免全局 git config 隐蔽未跟踪文件。
-    let Ok(out) = run_git_io(
+    let Ok(out) = run_git_raw(
         wt_path,
         &[
             "-c",
@@ -234,8 +235,6 @@ async fn is_worktree_dirty(wt_path: &Path) -> bool {
             "status",
             "--porcelain",
         ],
-        None,
-        WORKTREE_TIMEOUT,
     )
     .await
     else {
@@ -337,24 +336,12 @@ pub(super) async fn create_worktree(
         None => "HEAD".to_owned(),
     };
     let managed_dir = main_repo.join(MANAGED_DIR_NAME);
-    if let Ok(meta) = tokio::fs::symlink_metadata(&managed_dir).await
-        && (meta.file_type().is_symlink() || !meta.is_dir())
-    {
-        return Err(WorkspaceError::InvalidPath(
-            "Worktree 托管目录不可为软链接或非目录".into(),
-        ));
+    if !managed_dir.exists() && tokio::fs::symlink_metadata(&managed_dir).await.is_err() {
+        tokio::fs::create_dir_all(&managed_dir)
+            .await
+            .map_err(|err| WorkspaceError::Io(format!("创建 Worktree 托管目录失败: {err}")))?;
     }
-    tokio::fs::create_dir_all(&managed_dir)
-        .await
-        .map_err(|err| WorkspaceError::Io(format!("创建 Worktree 托管目录失败: {err}")))?;
-    let canon_managed = tokio::fs::canonicalize(&managed_dir)
-        .await
-        .map_err(|err| WorkspaceError::Io(format!("规范化 Worktree 托管目录失败: {err}")))?;
-    if canon_managed != main_repo.join(MANAGED_DIR_NAME) {
-        return Err(WorkspaceError::InvalidPath(
-            "Worktree 托管目录越出仓库根目录".into(),
-        ));
-    }
+    let canon_managed = verified_managed_dir(&main_repo)?;
     ensure_excluded(&main_repo).await;
 
     let target = canon_managed.join(&slug);
@@ -366,11 +353,9 @@ pub(super) async fn create_worktree(
     let target_str = target
         .to_str()
         .ok_or_else(|| WorkspaceError::InvalidPath("Worktree 路径不是 UTF-8".into()))?;
-    let out = run_git_io(
+    let out = run_git_raw(
         &main_repo,
         &["worktree", "add", "-b", &branch, target_str, &start_ref],
-        None,
-        WORKTREE_TIMEOUT,
     )
     .await?;
     if !out.ok {
@@ -396,6 +381,24 @@ pub(super) async fn create_worktree(
         dirty: false,
         active_sessions: 0,
     })
+}
+
+async fn remove_worktree_inner(
+    main_repo: &Path,
+    canon_target: &Path,
+    prune_after: bool,
+) -> Result<(bool, Option<String>), WorkspaceError> {
+    let target_str = canon_target
+        .to_str()
+        .ok_or_else(|| WorkspaceError::InvalidPath("Worktree 路径不是 UTF-8".into()))?;
+    let out = run_git_raw(main_repo, &["worktree", "remove", target_str]).await?;
+    if !out.ok {
+        return Ok((false, Some(out.stderr.trim().to_owned())));
+    }
+    if prune_after {
+        let _ = run_git(main_repo, &["worktree", "prune"]).await;
+    }
+    Ok((true, None))
 }
 
 /// 安全删除指定受管 Worktree（严禁删除主工作树、非受管目录、有活跃会话引用或含未提交改动的工作树）。
@@ -443,21 +446,7 @@ pub(super) async fn remove_worktree(
             Some("该 Worktree 存在未提交改动或未跟踪文件，已拒绝删除以保护代码".into()),
         ));
     }
-    let target_str = canon_target
-        .to_str()
-        .ok_or_else(|| WorkspaceError::InvalidPath("Worktree 路径不是 UTF-8".into()))?;
-    let out = run_git_io(
-        &main_repo,
-        &["worktree", "remove", target_str],
-        None,
-        WORKTREE_TIMEOUT,
-    )
-    .await?;
-    if !out.ok {
-        return Ok((false, Some(out.stderr.trim().to_owned())));
-    }
-    let _ = run_git(&main_repo, &["worktree", "prune"]).await;
-    Ok((true, None))
+    remove_worktree_inner(&main_repo, &canon_target, true).await
 }
 
 /// 批量清理所有「受管 + 干净 + 无活跃会话引用」的孤儿 Worktree。
@@ -484,7 +473,7 @@ pub(super) async fn prune_worktrees(
             skipped.push(format!("{}（有未提交改动）", wt.path));
             continue;
         }
-        match remove_worktree(&main_repo, &wt.path, active_session_cwds).await {
+        match remove_worktree_inner(&main_repo, Path::new(&wt.path), false).await {
             Ok((true, _)) => removed.push(wt.path),
             Ok((false, reason)) => {
                 skipped.push(format!("{}（{}）", wt.path, reason.unwrap_or_default()))

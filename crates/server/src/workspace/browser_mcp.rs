@@ -25,22 +25,7 @@ pub(crate) const BROWSER_TOKEN_ENV: &str = "MESH_BROWSER_CDP_TOKEN";
 
 /// 启动时清理上次异常退出遗留的 `runtime/browser-mcp/pw-*.json` 普通文件（跳过软链）。
 pub(crate) fn sweep_orphan_configs(cfg_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(cfg_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !name_str.starts_with(BROWSER_MCP_CONFIG_PREFIX) || !name_str.ends_with(".json") {
-            continue;
-        }
-        let path = entry.path();
-        if is_real_non_symlink_file(&path) {
-            let _ = remove_verified_file(&path);
-        }
-    }
+    crate::workspace::loopback_mcp::sweep_orphan_files(cfg_dir, BROWSER_MCP_CONFIG_PREFIX, ".json");
 }
 
 struct TempConfigGuard(PathBuf);
@@ -232,6 +217,14 @@ async fn forward_stdin(mut child_stdin: tokio::process::ChildStdin) -> std::io::
     Ok(())
 }
 
+fn validate_token_str(raw: &str, err_msg: &str) -> Result<String, String> {
+    let token = raw.trim();
+    if token.is_empty() || token.bytes().any(|b| b <= 0x20 || b == b'/' || b == 0x7f) {
+        return Err(err_msg.to_owned());
+    }
+    Ok(token.to_owned())
+}
+
 fn read_token_from_env() -> Result<Option<String>, String> {
     if let Ok(file) = std::env::var(BROWSER_TOKEN_FILE_ENV)
         && !file.trim().is_empty()
@@ -242,20 +235,12 @@ fn read_token_from_env() -> Result<Option<String>, String> {
         }
         let raw =
             std::fs::read_to_string(path).map_err(|err| format!("读取令牌文件失败: {err}"))?;
-        let token = raw.trim();
-        if token.is_empty() || token.bytes().any(|b| b <= 0x20 || b == b'/' || b == 0x7f) {
-            return Err("浏览器令牌文件内容无效".into());
-        }
-        return Ok(Some(token.to_owned()));
+        return validate_token_str(&raw, "浏览器令牌文件内容无效").map(Some);
     }
-    if let Ok(raw) = std::env::var(BROWSER_TOKEN_ENV) {
-        let token = raw.trim();
-        if !token.is_empty() {
-            if token.bytes().any(|b| b <= 0x20 || b == b'/' || b == 0x7f) {
-                return Err("浏览器令牌环境变量无效".into());
-            }
-            return Ok(Some(token.to_owned()));
-        }
+    if let Ok(raw) = std::env::var(BROWSER_TOKEN_ENV)
+        && !raw.trim().is_empty()
+    {
+        return validate_token_str(&raw, "浏览器令牌环境变量无效").map(Some);
     }
     Ok(None)
 }

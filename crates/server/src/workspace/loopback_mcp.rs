@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -85,27 +85,48 @@ impl<Meta> Default for TokenBook<Meta> {
 }
 
 impl<Meta> TokenBook<Meta> {
-    /// 为 `key` 签发或复用令牌，落盘到 `dir/<prefix><sha256>.token` 并刷新绑定元数据；写盘失败返回 `None`。
-    pub fn ensure(&mut self, key: &str, dir: &Path, prefix: &str, meta: Meta) -> Option<PathBuf> {
-        if let Some(entry) = self.entries.get_mut(key)
-            && let Some(file) = entry.file.as_ref()
-            && write_private_atomic(file, entry.value.as_bytes()).is_ok()
-        {
-            entry.meta = meta;
-            return Some(file.clone());
+    fn new_token() -> String {
+        format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+    }
+
+    fn upsert_entry(
+        &mut self,
+        key: &str,
+        file: Option<PathBuf>,
+        replace_meta: bool,
+        make_meta: impl FnOnce() -> Meta,
+    ) -> Option<&TokenEntry<Meta>> {
+        if let Some(entry) = self.entries.get_mut(key) {
+            if let Some(path) = file {
+                write_private_atomic(&path, entry.value.as_bytes()).ok()?;
+                entry.file = Some(path);
+            }
+            if replace_meta {
+                entry.meta = make_meta();
+            }
+            return self.entries.get(key);
         }
-        let value = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let file = dir.join(token_file_name(prefix, key));
-        write_private_atomic(&file, value.as_bytes()).ok()?;
+        let value = Self::new_token();
+        if let Some(path) = &file {
+            write_private_atomic(path, value.as_bytes()).ok()?;
+        }
         self.entries.insert(
             key.to_owned(),
             TokenEntry {
                 value,
-                file: Some(file.clone()),
-                meta,
+                file,
+                meta: make_meta(),
             },
         );
-        Some(file)
+        self.entries.get(key)
+    }
+
+    /// 为 `key` 签发或复用令牌，落盘到 `dir/<prefix><sha256>.token` 并刷新绑定元数据；写盘失败返回 `None`。
+    pub fn ensure(&mut self, key: &str, dir: &Path, prefix: &str, meta: Meta) -> Option<PathBuf> {
+        let file = dir.join(token_file_name(prefix, key));
+        self.upsert_entry(key, Some(file), true, || meta)?
+            .file
+            .clone()
     }
 
     /// 为 `key` 签发或复用落盘令牌（仅首次创建时调用 `make_meta` 构造元数据，兼容已有纯内存条目升级落盘）。
@@ -117,22 +138,9 @@ impl<Meta> TokenBook<Meta> {
         make_meta: impl FnOnce() -> Meta,
     ) -> Option<PathBuf> {
         let file = dir.join(token_file_name(prefix, key));
-        if let Some(entry) = self.entries.get_mut(key) {
-            write_private_atomic(&file, entry.value.as_bytes()).ok()?;
-            entry.file = Some(file.clone());
-            return Some(file);
-        }
-        let value = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        write_private_atomic(&file, value.as_bytes()).ok()?;
-        self.entries.insert(
-            key.to_owned(),
-            TokenEntry {
-                value,
-                file: Some(file.clone()),
-                meta: make_meta(),
-            },
-        );
-        Some(file)
+        self.upsert_entry(key, Some(file), false, make_meta)?
+            .file
+            .clone()
     }
 
     /// 为 `key` 签发或复用纯内存令牌（不落盘）；仅首次创建时调用 `make_meta` 生成绑定元数据。
@@ -140,7 +148,7 @@ impl<Meta> TokenBook<Meta> {
         if let Some(entry) = self.entries.get(key) {
             return entry.value.clone();
         }
-        let value = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let value = Self::new_token();
         self.entries.insert(
             key.to_owned(),
             TokenEntry {
@@ -202,17 +210,57 @@ fn remove_token_file(file: &Path) {
     }
 }
 
-/// 启动时清扫上次崩溃遗留的令牌文件：令牌只存在于进程内存，旧文件必然已失效。
-/// 仅处理 `dir` 下以 `prefix` 开头、`.token` 结尾的普通文件，目录不存在视为无遗留。
-pub fn sweep_orphan_tokens(dir: &Path, prefix: &str) {
+/// 启动时清扫上次崩溃遗留的运行时普通文件（按前缀与后缀筛选，跳过软链）。
+pub fn sweep_orphan_files(dir: &Path, prefix: &str, suffix: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name.starts_with(prefix) && name.ends_with(".token") {
+        if name.starts_with(prefix) && name.ends_with(suffix) {
             remove_token_file(&entry.path());
+        }
+    }
+}
+
+/// 启动时清扫上次崩溃遗留的 `.token` 凭据文件。
+pub fn sweep_orphan_tokens(dir: &Path, prefix: &str) {
+    sweep_orphan_files(dir, prefix, ".token");
+}
+
+/// 通用停机感知、并发限流、50ms 瞬时错误退避的回环 `accept` 循环（供 RPC 与 CDP 代理复用）。
+pub(crate) async fn run_bounded_accept<S, T, F, A>(
+    shutdown: S,
+    max_conns: usize,
+    label: &str,
+    mut accept: A,
+    on_accept: impl Fn(T, OwnedSemaphorePermit),
+) where
+    S: Future<Output = ()>,
+    F: Future<Output = std::io::Result<T>>,
+    A: FnMut() -> F,
+{
+    let limiter = Arc::new(Semaphore::new(max_conns));
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            res = async { accept().await } => match res {
+                Ok(conn) => {
+                    if let Ok(permit) = Arc::clone(&limiter).try_acquire_owned() {
+                        on_accept(conn, permit);
+                    }
+                }
+                Err(err) => {
+                    warn!("{label} accept 失败，50ms 后重试: {err}");
+                    tokio::select! {
+                        _ = &mut shutdown => break,
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                }
+            },
         }
     }
 }
@@ -228,33 +276,20 @@ pub async fn serve_loopback_rpc<F, Fut>(
     F: Fn(BridgeRequest) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = BridgeResponse> + Send + 'static,
 {
-    let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
-    let mut shutdown = std::pin::pin!(shutdown);
-    loop {
-        let accepted = tokio::select! {
-            _ = &mut shutdown => break,
-            res = listener.accept() => res,
-        };
-        let (stream, _) = match accepted {
-            Ok(pair) => pair,
-            Err(err) => {
-                warn!("环回 RPC accept 失败，50ms 后重试: {err}");
-                tokio::select! {
-                    _ = &mut shutdown => break,
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
-                }
-            }
-        };
-        let Ok(permit) = Arc::clone(&limiter).try_acquire_owned() else {
-            drop(stream);
-            continue;
-        };
-        let handler = Arc::clone(&handler);
-        tokio::spawn(async move {
-            let _permit = permit;
-            handle_conn(stream, conn_timeout, handler).await;
-        });
-    }
+    run_bounded_accept(
+        shutdown,
+        MAX_CONCURRENT_CONNS,
+        "环回 RPC",
+        || listener.accept(),
+        |(stream, _), permit| {
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let _permit = permit;
+                handle_conn(stream, conn_timeout, handler).await;
+            });
+        },
+    )
+    .await;
 }
 
 async fn handle_conn<F, Fut>(stream: TcpStream, conn_timeout: Duration, handler: Arc<F>)
@@ -385,11 +420,11 @@ pub async fn run_stdio_mcp_bridge(
             Ok(v) => v,
             Err(err) => {
                 let _ = out_tx
-                    .send(json!({
-                        "jsonrpc": "2.0",
-                        "id": Value::Null,
-                        "error": { "code": -32700, "message": format!("Parse error: {err}") }
-                    }))
+                    .send(jsonrpc_err(
+                        Value::Null,
+                        -32700,
+                        format!("Parse error: {err}"),
+                    ))
                     .await;
                 continue;
             }
@@ -399,91 +434,56 @@ pub async fn run_stdio_mcp_bridge(
             continue;
         };
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-        match method {
-            "initialize" => {
-                let _ = out_tx
-                    .send(json!({ "jsonrpc": "2.0", "id": id, "result": init_payload }))
+        if method == "tools/call" {
+            let tool = msg
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let arguments = msg
+                .pointer("/params/arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let tx = out_tx.clone();
+            let tok = Arc::clone(&token);
+            let timeout = config.timeout;
+            let label = config.service_label;
+            tokio::spawn(async move {
+                let resp = forward_tool_call(loopback, &tok, tool, arguments, timeout, label).await;
+                let _ = tx
+                    .send(jsonrpc_ok(
+                        id,
+                        json!({
+                            "content": [{ "type": "text", "text": resp.text }],
+                            "isError": !resp.ok
+                        }),
+                    ))
                     .await;
-            }
-            "ping" => {
-                let _ = out_tx
-                    .send(json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
-                    .await;
-            }
-            "tools/list" => {
-                let _ = out_tx
-                    .send(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": { "tools": config.tools }
-                    }))
-                    .await;
-            }
-            "resources/list" => {
-                let _ = out_tx
-                    .send(json!({ "jsonrpc": "2.0", "id": id, "result": { "resources": [] } }))
-                    .await;
-            }
-            "resources/templates/list" => {
-                let _ = out_tx
-                    .send(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": { "resourceTemplates": [] }
-                    }))
-                    .await;
-            }
-            "prompts/list" => {
-                let _ = out_tx
-                    .send(json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [] } }))
-                    .await;
-            }
-            "tools/call" => {
-                let tool = msg
-                    .pointer("/params/name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let arguments = msg
-                    .pointer("/params/arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                let tx = out_tx.clone();
-                let tok = Arc::clone(&token);
-                let timeout = config.timeout;
-                let label = config.service_label;
-                tokio::spawn(async move {
-                    let resp =
-                        forward_tool_call(loopback, &tok, tool, arguments, timeout, label).await;
-                    let _ = tx
-                        .send(json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "content": [{ "type": "text", "text": resp.text }],
-                                "isError": !resp.ok
-                            }
-                        }))
-                        .await;
-                });
-            }
-            _ => {
-                let _ = out_tx
-                    .send(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {
-                            "code": -32601,
-                            "message": format!("Method not found: {method}")
-                        }
-                    }))
-                    .await;
-            }
+            });
+            continue;
         }
+        let reply = match method {
+            "initialize" => jsonrpc_ok(id, init_payload.clone()),
+            "ping" => jsonrpc_ok(id, json!({})),
+            "tools/list" => jsonrpc_ok(id, json!({ "tools": config.tools })),
+            "resources/list" => jsonrpc_ok(id, json!({ "resources": [] })),
+            "resources/templates/list" => jsonrpc_ok(id, json!({ "resourceTemplates": [] })),
+            "prompts/list" => jsonrpc_ok(id, json!({ "prompts": [] })),
+            _ => jsonrpc_err(id, -32601, format!("Method not found: {method}")),
+        };
+        let _ = out_tx.send(reply).await;
     }
     drop(out_tx);
     let _ = writer_task.await;
     Ok(())
+}
+
+fn jsonrpc_ok(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn jsonrpc_err(id: Value, code: i64, message: String) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
 /// 向 Hub 本机环回 RPC 转发单次工具调用（显式限制响应体积与超时）。

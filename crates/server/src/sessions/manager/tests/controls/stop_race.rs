@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::super::extra::mock_params;
 use super::{TestResult, question_manager, spawn_child, wait_done, wait_ev};
 use crate::sessions::{PendingCollabTurn, SessionError};
-use crate::storage::{SqliteStore, Store};
+use crate::storage::SqliteStore;
 
 async fn grant_mock_delegation(store: &SqliteStore) -> TestResult {
     let delegated = BTreeMap::from([(ProviderKind::Mock, vec!["fake-model".to_owned()])]);

@@ -1,27 +1,12 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use mesh_protocol::{CollabTurn, CollabTurnStatus, Event, ExternalMcpServer, LinkInfo};
+use mesh_protocol::{CollabTurnStatus, Event, ExternalMcpServer, LinkInfo};
 use sqlx::sqlite::SqliteJournalMode;
 
 use super::codec::{SCHEMA, SCHEMA_VERSION, init_schema_with};
-use super::tests::sample_session;
+use super::test_support::{TempDir, sample_session, sample_turn, user_version};
 use super::*;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Result<Self, StoreError> {
-        let dir = std::env::temp_dir().join(format!("mesh-v4-{tag}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).map_err(|e| StoreError::Init(e.to_string()))?;
-        Ok(Self(dir))
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use crate::storage::StoredLink;
 
 async fn seed_raw_db(dir: &Path, wal: bool, stmts: &[&str]) -> Result<Vec<u8>, StoreError> {
     let db_path = dir.join("mesh.db");
@@ -48,7 +33,7 @@ async fn assert_rejected_untouched(
     tag: &str,
     before: &[u8],
     expect_dir_hint: bool,
-) -> Result<(), StoreError> {
+) -> Result<StoreError, StoreError> {
     let err = match SqliteStore::open(dir).await {
         Ok(_) => return Err(StoreError::Init(format!("{tag} 不应成功打开"))),
         Err(err) => err,
@@ -67,31 +52,21 @@ async fn assert_rejected_untouched(
     assert_eq!(before, after.as_slice(), "{tag} 拒绝后不得改写数据库文件");
     assert!(!dir.join("mesh.db-wal").exists(), "{tag} 不应残留 -wal");
     assert!(!dir.join("mesh.db-shm").exists(), "{tag} 不应残留 -shm");
-    Ok(())
+    Ok(err)
 }
 
 #[tokio::test]
 async fn fresh_db_initializes_v4_atomically_and_reopens_same_generation() -> Result<(), StoreError>
 {
     let mem = SqliteStore::open_in_memory().await?;
-    let mem_ver: i64 = sqlx::query_scalar("PRAGMA user_version")
-        .fetch_one(&mem.pool)
-        .await
-        .map_err(query_err)?;
-    assert_eq!(mem_ver, SCHEMA_VERSION);
+    assert_eq!(user_version(&mem.pool).await?, SCHEMA_VERSION);
 
-    // 预存在 0 字节空文件也视作空库，原子初始化为 v4 并启用 WAL。
     let zero_dir = TempDir::new("zero-byte")?;
     std::fs::write(zero_dir.0.join("mesh.db"), []).map_err(|e| StoreError::Init(e.to_string()))?;
     let zero_store = SqliteStore::open(&zero_dir.0).await?;
-    let zero_ver: i64 = sqlx::query_scalar("PRAGMA user_version")
-        .fetch_one(&zero_store.pool)
-        .await
-        .map_err(query_err)?;
-    assert_eq!(zero_ver, SCHEMA_VERSION);
+    assert_eq!(user_version(&zero_store.pool).await?, SCHEMA_VERSION);
     drop(zero_store);
 
-    // 单事务原子性：建表中途失败时已建表与 user_version 一并回滚，随后仍可正常建库。
     let atomic_dir = TempDir::new("atomic-rollback")?;
     let atomic_db = atomic_dir.0.join("mesh.db");
     let raw_pool = SqlitePoolOptions::new()
@@ -117,18 +92,10 @@ async fn fresh_db_initializes_v4_atomically_and_reopens_same_generation() -> Res
         .fetch_one(&raw_pool)
         .await
         .map_err(query_err)?;
-    let ver_after_fail: i64 = sqlx::query_scalar("PRAGMA user_version")
-        .fetch_one(&raw_pool)
-        .await
-        .map_err(query_err)?;
-    assert_eq!((objs, ver_after_fail), (0, 0));
+    assert_eq!((objs, user_version(&raw_pool).await?), (0, 0));
     raw_pool.close().await;
     let recovered = SqliteStore::open(&atomic_dir.0).await?;
-    let ver_recovered: i64 = sqlx::query_scalar("PRAGMA user_version")
-        .fetch_one(&recovered.pool)
-        .await
-        .map_err(query_err)?;
-    assert_eq!(ver_recovered, SCHEMA_VERSION);
+    assert_eq!(user_version(&recovered.pool).await?, SCHEMA_VERSION);
     drop(recovered);
 
     // 全新目录建表、写入全套同代数据、关闭后重开完整恢复，且不生成旧表与旧迁移键。
@@ -172,22 +139,12 @@ async fn fresh_db_initializes_v4_atomically_and_reopens_same_generation() -> Res
             },
         )
         .await?;
-    store
-        .upsert_collab_turn(&CollabTurn {
-            turn_id: "t-v4".into(),
-            parent_id: "p1".into(),
-            child_id: "c1".into(),
-            round: 1,
-            status: CollabTurnStatus::Done,
-            start_seq: Some(ev.seq),
-            end_seq: Some(ev.seq),
-            summary: None,
-            error: None,
-            handled_at: None,
-            created_at: 100,
-            finished_at: Some(120),
-        })
-        .await?;
+    let mut turn = sample_turn("t-v4", "p1", "c1", 1, CollabTurnStatus::Done);
+    turn.start_seq = Some(ev.seq);
+    turn.end_seq = Some(ev.seq);
+    turn.created_at = 100;
+    turn.finished_at = Some(120);
+    store.upsert_collab_turn(&turn).await?;
     store
         .save_link(&StoredLink {
             info: LinkInfo {
@@ -210,11 +167,7 @@ async fn fresh_db_initializes_v4_atomically_and_reopens_same_generation() -> Res
     drop(store);
 
     let reopened = SqliteStore::open(&dir.0).await?;
-    let reopened_ver: i64 = sqlx::query_scalar("PRAGMA user_version")
-        .fetch_one(&reopened.pool)
-        .await
-        .map_err(query_err)?;
-    assert_eq!(reopened_ver, SCHEMA_VERSION);
+    assert_eq!(user_version(&reopened.pool).await?, SCHEMA_VERSION);
     assert_eq!(
         reopened.get_meta("node_id").await?.as_deref(),
         Some("hub-v4")
@@ -332,20 +285,16 @@ async fn rejects_unversioned_legacy_and_unknown_version_dbs_without_modification
 #[tokio::test]
 async fn rejects_v4_db_missing_required_columns_without_modification() -> Result<(), StoreError> {
     let dir = TempDir::new("v4-missing-col")?;
-    let missing_col_sessions = "CREATE TABLE sessions (\
-        id TEXT PRIMARY KEY, title TEXT NOT NULL, provider TEXT NOT NULL, \
-        model TEXT NOT NULL, cwd TEXT NOT NULL, permission TEXT NOT NULL, \
-        status TEXT NOT NULL, external_id TEXT, parent_id TEXT, \
-        archived INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, context_used INTEGER, \
-        context_limit INTEGER NOT NULL DEFAULT 0, \
-        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
-        effort TEXT, fast INTEGER NOT NULL DEFAULT 0, thinking INTEGER NOT NULL DEFAULT 0, \
-        context_tier TEXT, agent_profiles_json TEXT)";
+    let sessions_ddl = SCHEMA
+        .iter()
+        .find(|s| s.starts_with("CREATE TABLE sessions "))
+        .ok_or_else(|| StoreError::Init("缺少 sessions DDL".into()))?
+        .replace(", auto_continue_paused INTEGER NOT NULL DEFAULT 0", "");
     let mut stmts: Vec<&str> = SCHEMA
         .iter()
         .map(|s| {
             if s.starts_with("CREATE TABLE sessions ") {
-                missing_col_sessions
+                sessions_ddl.as_str()
             } else {
                 *s
             }
@@ -353,16 +302,10 @@ async fn rejects_v4_db_missing_required_columns_without_modification() -> Result
         .collect();
     stmts.push("PRAGMA user_version = 4");
     let before = seed_raw_db(&dir.0, false, &stmts).await?;
-    let err = match SqliteStore::open(&dir.0).await {
-        Ok(_) => return Err(StoreError::Init("缺列 v4 库不应成功打开".into())),
-        Err(err) => err,
-    };
+    let err = assert_rejected_untouched(&dir.0, "v4-missing-col", &before, true).await?;
     assert!(
-        matches!(&err, StoreError::Init(msg) if msg.contains("auto_continue_paused") && msg.contains("目录")),
-        "缺列报错应明确指出表与列名并提示目录: {err}"
+        matches!(&err, StoreError::Init(msg) if msg.contains("auto_continue_paused")),
+        "缺列报错应明确指出列名: {err}"
     );
-    let after =
-        std::fs::read(dir.0.join("mesh.db")).map_err(|e| StoreError::Query(e.to_string()))?;
-    assert_eq!(before, after, "缺列拒绝后不得改写数据库文件");
     Ok(())
 }

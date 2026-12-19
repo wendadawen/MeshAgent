@@ -23,7 +23,7 @@ use super::{
     spawn_mock_child, wait_session_ev,
 };
 use crate::sessions::SessionManager;
-use crate::storage::{SqliteStore, Store};
+use crate::storage::SqliteStore;
 
 pub(super) fn err(e: impl ToString) -> String {
     e.to_string()
@@ -241,7 +241,7 @@ async fn make_scripted_harness(
         release: Arc::clone(&release),
     }));
     let sessions = Arc::new(SessionManager::new(
-        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::clone(&store),
         Arc::new(providers),
         data_dir.clone(),
     ));

@@ -9,7 +9,7 @@ use super::attachments::{
 };
 use super::codec::{EventRow, codec_err, insert_prepared_event, query_err, write_session};
 use super::collab::close_running_turns;
-use crate::storage::traits::{AgentProfile, StoreError};
+use crate::storage::{AgentProfile, StoreError};
 
 /// 读取会话内部保存的各 Agent 模型参数与原生线程标识。
 pub(super) async fn get_agent_profiles(
@@ -263,7 +263,7 @@ pub(super) async fn recent_event_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{SqliteStore, Store};
+    use crate::storage::SqliteStore;
 
     #[tokio::test]
     async fn telemetry_scan_respects_bounds_and_skips_broken_rows_in_order()

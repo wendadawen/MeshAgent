@@ -10,7 +10,7 @@ use mesh_protocol::{
     CollabChild, CollabTurn, CollabTurnStatus, Command, ErrorCode, Event, EventEnvelope,
     PermissionMode, ProviderKind, Reply, Session, SessionStatus, TurnKind,
 };
-use mesh_server::storage::{SqliteStore, Store};
+use mesh_server::storage::SqliteStore;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 

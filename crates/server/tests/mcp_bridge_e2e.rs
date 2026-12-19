@@ -10,7 +10,7 @@ use std::time::Duration;
 use mesh_protocol::{Event, PermissionMode, ProviderKind};
 use mesh_providers::{MockDriver, ProviderRegistry};
 use mesh_server::sessions::{CreateSessionParams, SessionManager};
-use mesh_server::storage::{SqliteStore, Store};
+use mesh_server::storage::SqliteStore;
 use mesh_server::team::TeamCoordinator;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -54,7 +54,7 @@ async fn real_mcp_bridge_subprocess_handles_protocol_and_isolates_parents() -> R
     let mut providers = ProviderRegistry::new();
     providers.register(Arc::new(MockDriver::new()));
     let sessions = Arc::new(SessionManager::new(
-        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::clone(&store),
         Arc::new(providers),
         data_dir.clone(),
     ));

@@ -7,6 +7,7 @@
 
 pub mod fs_util;
 pub mod gateway;
+pub(crate) mod idempotency;
 pub mod logging;
 pub mod sessions;
 pub mod storage;
@@ -161,8 +162,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
     );
     let enable_mock = config.drivers != DriverSet::Native;
     let fs = Arc::new(LocalFileSystem::with_data_dir(config.data_dir.clone()));
-    let git: Arc<dyn workspace::GitOps> =
-        Arc::new(LocalGitOps::with_data_dir(config.data_dir.clone()));
+    let git = Arc::new(LocalGitOps::with_data_dir(config.data_dir.clone()));
     let mut providers = ProviderRegistry::with_cache_dir(config.data_dir.clone());
     if config.drivers != DriverSet::MockOnly {
         providers.register(Arc::new(CodexDriver::new()));
@@ -177,7 +177,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         providers.spawn_background_refresh();
     }
     let sessions = Arc::new(SessionManager::new(
-        Arc::clone(&store) as Arc<dyn storage::Store>,
+        Arc::clone(&store),
         Arc::clone(&providers),
         config.data_dir.clone(),
     ));
@@ -277,7 +277,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
             node_name: config.node_name,
         },
         GatewayDeps {
-            store: Arc::clone(&store) as Arc<dyn storage::Store>,
+            store: Arc::clone(&store),
             fs,
             git,
             providers,

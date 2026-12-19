@@ -11,7 +11,7 @@ use tokio::sync::{Mutex, RwLock, broadcast};
 
 use crate::sessions::SessionError;
 use crate::sessions::live::LiveSession;
-use crate::storage::{Store, StoreError};
+use crate::storage::{SqliteStore, StoreError};
 
 /// 会话级动态额外 MCP 提供器（由装配层注入，直接接收已解析的工作目录与内置浏览器开关，避免重复推导路径或反向依赖上层）。
 pub type ExtraMcpProvider =
@@ -26,7 +26,7 @@ pub(super) type DelegatedModelsMap = BTreeMap<ProviderKind, Vec<String>>;
 /// 会话引擎在各子模块之间传递的只读依赖。
 #[derive(Clone)]
 pub(super) struct Engine {
-    pub store: Arc<dyn Store>,
+    pub store: Arc<SqliteStore>,
     pub providers: Arc<ProviderRegistry>,
     pub events: broadcast::Sender<EventEnvelope>,
     /// 串行化「SQLite 分配序号 + 广播入队」，避免并发会话推流出现乱序序号被客户端误丢。

@@ -24,7 +24,7 @@ use super::{
     spawn_mock_child, wait_session_ev,
 };
 use crate::sessions::SessionManager;
-use crate::storage::{SqliteStore, Store};
+use crate::storage::SqliteStore;
 
 struct ProbeMockDriver {
     inner: MockDriver,
@@ -388,7 +388,7 @@ async fn busy_driver_reuse_provider_toggle_concurrent_refresh_and_stale_tool_syn
     registry.register(Arc::clone(&driver) as Arc<dyn SessionDriver>);
     let providers = Arc::new(registry);
     let sessions = Arc::new(SessionManager::new(
-        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::clone(&store),
         Arc::clone(&providers),
         data_dir.clone(),
     ));
@@ -538,7 +538,7 @@ async fn startup_does_not_block_on_slow_provider_probe_when_delegated_models_con
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::clone(&driver) as Arc<dyn SessionDriver>);
     let sessions = Arc::new(SessionManager::new(
-        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::clone(&store),
         Arc::new(registry),
         data_dir.clone(),
     ));

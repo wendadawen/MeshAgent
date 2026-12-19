@@ -2,10 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, RpcResult};
+use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply};
 
 use crate::gateway::AppState;
-use crate::gateway::router::{fail, ok};
 use crate::workspace::{proc_tree, worktree};
 
 #[path = "workspace_files.rs"]
@@ -116,7 +115,7 @@ pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str) {
 }
 
 /// 分发全部工作区指令（目录、文件、Git、Worktree、进程树与后台任务）。
-pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
+pub(crate) async fn dispatch(state: &AppState, command: Command) -> Result<Reply, ErrorPayload> {
     match command {
         Command::WorkspaceReadFile { session_id, path } => {
             read_workspace_file_scoped(state, &session_id, &path).await
@@ -129,15 +128,6 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
         } => {
             read_workspace_file_chunk(state, &session_id, &path, offset, revision.as_deref()).await
         }
-        other => match dispatch_inner(state, other).await {
-            Ok(reply) => ok(reply),
-            Err(err) => fail(err),
-        },
-    }
-}
-
-async fn dispatch_inner(state: &AppState, command: Command) -> Result<Reply, ErrorPayload> {
-    match command {
         Command::ListDirs { path } => {
             let listing = state.fs.list_dirs(path.as_deref()).await?;
             let selection_error = state
@@ -350,42 +340,16 @@ async fn dispatch_inner(state: &AppState, command: Command) -> Result<Reply, Err
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mesh_protocol::{PermissionMode, ProviderKind, Session, SessionStatus};
-
-    fn test_session(id: &str, parent_id: Option<&str>, archived: bool) -> Session {
-        Session {
-            id: id.into(),
-            title: id.into(),
-            provider: ProviderKind::Mock,
-            model: "mock-fast".into(),
-            effort: None,
-            fast: false,
-            thinking: false,
-            context_tier: None,
-            agent_models: Default::default(),
-            cwd: None,
-            permission: PermissionMode::Auto,
-            status: SessionStatus::Idle,
-            external_id: None,
-            parent_id: parent_id.map(str::to_owned),
-            archived,
-            unread: false,
-            pinned_at: None,
-            context_used: None,
-            context_limit: 0,
-            auto_compact_threshold: None,
-            process_alive: false,
-            created_at: 1,
-            updated_at: 1,
-        }
-    }
+    use crate::gateway::tests::{seed_session, test_app_state};
+    use mesh_protocol::PermissionMode;
 
     #[tokio::test]
     async fn reopen_if_active_restores_parent_and_unarchived_children_only() {
-        let (_dir, state) = crate::gateway::tests::test_app_state().await.unwrap();
-        let parent = test_session("p-reopen", None, false);
-        let child_ok = test_session("c-ok", Some("p-reopen"), false);
-        let child_still_archived = test_session("c-arch", Some("p-reopen"), true);
+        let (_dir, state) = test_app_state().await.unwrap();
+        let parent = seed_session("p-reopen", None, PermissionMode::Auto, false);
+        let child_ok = seed_session("c-ok", Some("p-reopen"), PermissionMode::Auto, false);
+        let child_still_archived =
+            seed_session("c-arch", Some("p-reopen"), PermissionMode::Auto, true);
         for s in [&parent, &child_ok, &child_still_archived] {
             state.store.save_session(s).await.unwrap();
             state.bg_tasks.stop_for_session(&s.id).await;

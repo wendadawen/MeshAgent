@@ -6,66 +6,30 @@ use serde::de::DeserializeOwned;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Connection, Executor, FromRow, Row, Sqlite, SqliteConnection};
 
-pub(super) use super::rows::{EventRow, LinkInfoRow, LinkRow, SessionRow};
-use crate::storage::traits::{AgentProfile, StoreError};
+pub(super) use super::rows::{
+    COLLAB_TURN_COLS, CollabTurnRow, EVENT_COLS, EventRow, LINK_COLS, LINK_INFO_COLS, LinkInfoRow,
+    LinkRow, SESSION_COLS, SessionRow,
+};
+use crate::storage::{AgentProfile, StoreError};
 
 pub(super) const SCHEMA_VERSION: i64 = 4;
 
-const REQUIRED_TABLE_COLUMNS: &[(&str, &[&str])] = &[
-    ("meta", &["key", "value"]),
-    (
-        "sessions",
-        &[
-            "id",
-            "title",
-            "provider",
-            "model",
-            "cwd",
-            "permission",
-            "status",
-            "external_id",
-            "parent_id",
-            "archived",
-            "unread",
-            "pinned_at",
-            "context_used",
-            "context_limit",
-            "created_at",
-            "updated_at",
-            "effort",
-            "fast",
-            "thinking",
-            "context_tier",
-            "agent_profiles_json",
-            "auto_continue_paused",
-        ],
-    ),
-    (
-        "collab_turns",
-        &[
-            "turn_id",
-            "parent_id",
-            "child_id",
-            "round",
-            "status",
-            "start_seq",
-            "end_seq",
-            "error",
-            "handled_at",
-            "created_at",
-            "finished_at",
-        ],
-    ),
-    (
-        "events",
-        &["seq", "ts", "session_id", "event_type", "payload_json"],
-    ),
-    (
-        "links",
-        &["id", "name", "token_hash", "paired_at", "last_seen_at"],
-    ),
-    ("external_mcps", &["name", "payload_json"]),
-];
+fn schema_table_columns<'a>(stmts: &[&'a str]) -> Vec<(&'a str, Vec<&'a str>)> {
+    stmts
+        .iter()
+        .filter_map(|stmt| {
+            let rest = stmt.trim().strip_prefix("CREATE TABLE ")?;
+            let (table, body) = rest.split_once('(')?;
+            let cols = body
+                .trim_end()
+                .strip_suffix(')')?
+                .split(',')
+                .filter_map(|def| def.split_whitespace().next())
+                .collect();
+            Some((table.trim(), cols))
+        })
+        .collect()
+}
 
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE meta (\
@@ -103,16 +67,6 @@ pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE external_mcps (\
         name TEXT PRIMARY KEY, payload_json TEXT NOT NULL)",
 ];
-
-pub(super) const SESSION_COLS: &str = "id, title, provider, model, effort, fast, thinking, context_tier, agent_profiles_json, cwd, permission, \
-    status, external_id, parent_id, archived, unread, pinned_at, \
-    context_used, context_limit, created_at, updated_at";
-
-/// 含凭证哈希的完整 Link 列（仅鉴权查询使用）。
-pub(super) const LINK_COLS: &str = "id, name, token_hash, paired_at, last_seen_at";
-
-/// 对外展示用的 Link 列，不投影 `token_hash`。
-pub(super) const LINK_INFO_COLS: &str = "id, name, last_seen_at";
 
 pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, thinking, context_tier, cwd, \
     permission, status, external_id, parent_id, \
@@ -308,7 +262,8 @@ async fn inspect_schema(conn: &mut SqliteConnection) -> Result<SchemaState, Stor
                 .fetch_all(&mut *conn)
                 .await
                 .map_err(|err| StoreError::Init(err.to_string()))?;
-        let missing: Vec<&str> = REQUIRED_TABLE_COLUMNS
+        let required = schema_table_columns(SCHEMA);
+        let missing: Vec<&str> = required
             .iter()
             .map(|(table, _)| *table)
             .filter(|name| !existing.iter().any(|row| row == name))
@@ -319,7 +274,7 @@ async fn inspect_schema(conn: &mut SqliteConnection) -> Result<SchemaState, Stor
                 missing.join(", ")
             )));
         }
-        for (table, required_cols) in REQUIRED_TABLE_COLUMNS {
+        for (table, required_cols) in &required {
             let pragma = format!("PRAGMA table_info({table})");
             let cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
                 sqlx::query_as(&pragma)

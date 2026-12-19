@@ -552,7 +552,6 @@ async fn mcp_dirty_marked_while_busy_detaches_driver_once_turn_finishes() -> Tes
 #[tokio::test]
 async fn history_byte_budget_returns_latest_tail_and_cursor_keeps_every_event() -> TestResult {
     use crate::sessions::manager::HISTORY_PAGE_BYTES;
-    use crate::storage::Store;
     let h = harness().await?;
     let session = h
         .manager

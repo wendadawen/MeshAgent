@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 use super::question_lifecycle::{err, system_turn_count, wait_awaiting_question};
 use super::{create_parent, make_harness, set_delegated_models, spawn_mock_child, wait_session_ev};
 use crate::sessions::{CreateChildParams, CreateSessionParams, PendingCollabQuestion};
-use crate::storage::Store;
 use crate::team::events::{format_question_wake_prompt, recover_after_lag};
 
 fn mock_models() -> BTreeMap<ProviderKind, Vec<String>> {

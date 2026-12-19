@@ -1,31 +1,11 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 
 use futures_util::poll;
 use tokio::sync::{mpsc, oneshot};
-use uuid::Uuid;
 
 use super::*;
-
-pub(super) struct TestDir(PathBuf);
-
-impl TestDir {
-    pub(super) fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("mesh-bg-{prefix}-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("创建测试独立临时目录失败");
-        Self(dir)
-    }
-
-    pub(super) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+pub(super) use crate::workspace::test_support::TestDir;
 
 struct Harness {
     data_dir: TestDir,

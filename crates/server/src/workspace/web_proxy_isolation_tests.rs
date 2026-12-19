@@ -442,3 +442,62 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
     mgr.shutdown_all().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn fragmented_long_upgrade_and_header_limit() {
+    use super::{HTTP_READ_TIMEOUT, MAX_HTTP_REQ_BYTES, is_upgrade, read_http_head};
+    use tokio::io::AsyncWriteExt;
+    let (mut r, mut w) = tokio::io::duplex(37);
+    let req = format!(
+        "GET /token/ HTTP/1.1\r\nX-Long: {}\r\nuPgRaDe:\t WeBsOcKeT\r\n\r\n",
+        "a".repeat(3000)
+    );
+    let (read, write) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            read_http_head(&mut r, MAX_HTTP_REQ_BYTES, HTTP_READ_TIMEOUT),
+            w.write_all(req.as_bytes())
+        )
+    })
+    .await
+    .unwrap();
+    write.unwrap();
+    let (raw, end) = read.unwrap();
+    assert_eq!(&raw[..end], req.as_bytes());
+    assert!(is_upgrade(&req));
+    assert!(!is_upgrade(
+        "GET / HTTP/1.1\r\nX-Upgrade: websocket\r\n\r\n"
+    ));
+    assert!(
+        read_http_head(
+            &mut vec![b'x'; MAX_HTTP_REQ_BYTES + 1].as_slice(),
+            MAX_HTTP_REQ_BYTES,
+            HTTP_READ_TIMEOUT,
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn prefixed_stream_replays_long_request_to_websocket_handshake() {
+    use super::{HTTP_READ_TIMEOUT, MAX_HTTP_REQ_BYTES, TcpStream, read_http_head};
+    use tokio::io::AsyncWriteExt;
+    let (tx, _) = tokio::sync::broadcast::channel(8);
+    let web = WebPreviewManager::new(std::env::temp_dir(), tx);
+    let proxy = WebCdpProxy::start(web).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+        let req = format!(
+            "GET /invalid/devtools/browser/x HTTP/1.1\r\nHost: localhost\r\nX-Pad: {}\r\nUpgrade:\twebsocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            "x".repeat(3000)
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let (raw, _) = read_http_head(&mut client, MAX_HTTP_REQ_BYTES, HTTP_READ_TIMEOUT)
+            .await
+            .unwrap();
+        assert!(raw.starts_with(b"HTTP/1.1 403"));
+    })
+    .await
+    .unwrap();
+    proxy.shutdown_handle().notify_waiters();
+}

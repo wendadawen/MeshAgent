@@ -6,7 +6,6 @@ use super::extra::mock_params;
 use super::fake_driver::Gate;
 use super::*;
 use crate::sessions::queue_state::QueueGate;
-use crate::storage::Store;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

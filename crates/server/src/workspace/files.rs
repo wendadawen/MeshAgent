@@ -2,12 +2,11 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use async_trait::async_trait;
 use mesh_protocol::{DirEntryInfo, FileChunk, FileContent, FileEntry, FileSearchMatch};
 
 use crate::workspace::external_files;
 use crate::workspace::files_git;
-use crate::workspace::traits::{DirListing, FileSystem, WorkspaceError};
+use crate::workspace::traits::{DirListing, WorkspaceError};
 
 use super::file_content::{read_file_chunk, read_file_content};
 use super::file_search;
@@ -98,9 +97,9 @@ async fn resolve_jailed_path(
     Ok((canon_root, canon_target))
 }
 
-#[async_trait]
-impl FileSystem for LocalFileSystem {
-    async fn list_dirs(&self, path: Option<&str>) -> Result<DirListing, WorkspaceError> {
+impl LocalFileSystem {
+    /// 列出指定路径下的子目录（`path` 为空时默认用户主目录）。
+    pub async fn list_dirs(&self, path: Option<&str>) -> Result<DirListing, WorkspaceError> {
         let raw = match path.filter(|s| !s.is_empty()) {
             Some(value) if value == "~" || value.starts_with("~/") || value.starts_with("~\\") => {
                 external_files::expand_tilde_path(value)?
@@ -168,7 +167,8 @@ impl FileSystem for LocalFileSystem {
         })
     }
 
-    async fn list_files(
+    /// 列出项目根目录下指定子目录的文件与子文件夹（严格禁越界）。
+    pub async fn list_files(
         &self,
         root: &Path,
         rel_path: Option<&str>,
@@ -246,7 +246,8 @@ impl FileSystem for LocalFileSystem {
         files_git::annotate_entries(&canon_root, &target, &self.data_dir, entries).await
     }
 
-    async fn read_external_file(&self, abs_path: &Path) -> Result<FileContent, WorkspaceError> {
+    /// 预览已通过鉴权的规范化路径（自动截断大文本，图片与 PDF 按预览上限返回）。
+    pub async fn read_external_file(&self, abs_path: &Path) -> Result<FileContent, WorkspaceError> {
         let shown = abs_path
             .to_str()
             .ok_or_else(|| WorkspaceError::InvalidPath("文件路径不是 UTF-8".into()))?
@@ -254,7 +255,8 @@ impl FileSystem for LocalFileSystem {
         read_file_content(abs_path, shown).await
     }
 
-    async fn read_file_chunk(
+    /// 分片读取已鉴权的规范化文件，检查下载期间文件版本是否发生变化。
+    pub async fn read_file_chunk(
         &self,
         path: &Path,
         offset: u64,
@@ -263,7 +265,8 @@ impl FileSystem for LocalFileSystem {
         read_file_chunk(path, offset, revision).await
     }
 
-    async fn search_files(
+    /// 在项目根目录内统一搜索（文件名优先并兼顾文本内容，自动跳过 `.git`/`node_modules`/`target`）。
+    pub async fn search_files(
         &self,
         root: &Path,
         query: &str,

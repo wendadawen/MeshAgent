@@ -8,28 +8,10 @@ use mesh_protocol::{GitBranchDiff, GitStatusFile};
 use super::files::ensure_safe_rel_path;
 use super::git::{resolve_repo_root, run_git_bounded, run_git_stdout as run_git};
 use super::git_diff_filter::{filter_sensitive_diff, with_repo_paths};
-use super::git_graph::{check_diff_path, parse_commit_files, truncate_diff, validate_ref_name};
+use super::git_graph::{check_diff_path, load_patch_with_files, truncate_diff, validate_ref_name};
 use super::traits::WorkspaceError;
 
-/// 从脏文件清单提取全部祖先目录集合（升序去重，供前端文件树「仅看改动」免 BFS 一次性展开）。
-pub(super) fn collect_dirty_dirs(dirty_files: &[GitStatusFile]) -> Vec<String> {
-    let mut dirs = BTreeSet::new();
-    for file in dirty_files {
-        let mut cur = file.path.as_str();
-        while let Some((parent, _)) = cur.rsplit_once('/') {
-            if parent.is_empty() {
-                break;
-            }
-            if !dirs.insert(parent.to_owned()) {
-                break;
-            }
-            cur = parent;
-        }
-    }
-    dirs.into_iter().collect()
-}
-
-/// 当会话根目录位于仓库子目录时，将仓库相对的脏路径映射为会话根目录相对路径后聚合祖先目录。
+/// 从脏文件清单聚合祖先目录集合（升序去重）；会话根目录位于仓库子目录时自动映射为相对路径。
 pub(super) fn collect_session_dirty_dirs(
     canon_repo: &Path,
     dir: &Path,
@@ -40,22 +22,18 @@ pub(super) fn collect_session_dirty_dirs(
         .strip_prefix(canon_repo)
         .ok()
         .and_then(super::files::to_slash_path)
-        .unwrap_or_default();
-    if prefix.is_empty() {
-        return collect_dirty_dirs(dirty_files);
-    }
-    let prefix_slash = format!("{prefix}/");
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("{p}/"));
     let mut dirs = BTreeSet::new();
     for file in dirty_files {
-        let Some(rel) = file.path.strip_prefix(&prefix_slash) else {
+        let Some(mut cur) = (match prefix.as_deref() {
+            Some(p) => file.path.strip_prefix(p),
+            None => Some(file.path.as_str()),
+        }) else {
             continue;
         };
-        let mut cur = rel;
         while let Some((parent, _)) = cur.rsplit_once('/') {
-            if parent.is_empty() {
-                break;
-            }
-            if !dirs.insert(parent.to_owned()) {
+            if parent.is_empty() || !dirs.insert(parent.to_owned()) {
                 break;
             }
             cur = parent;
@@ -104,6 +82,21 @@ async fn read_current_branch(repo_root: &Path) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
+fn empty_branch_diff(
+    current_branch: Option<String>,
+    base_ref: Option<String>,
+    note: impl Into<String>,
+) -> GitBranchDiff {
+    GitBranchDiff {
+        current_branch,
+        base_ref,
+        files: Vec::new(),
+        diff: String::new(),
+        truncated: false,
+        note: Some(note.into()),
+    }
+}
+
 /// 读取当前分支相对默认或指定基线分支（`merge-base...HEAD`）的总改动文件清单与有界 diff。
 /// 在游离 HEAD、无提交、无上游基线分支或与基线无差异时优雅降级返回空清单与中文提示。
 pub(super) async fn load_git_branch_diff(
@@ -118,14 +111,7 @@ pub(super) async fn load_git_branch_diff(
         .map(ensure_safe_rel_path)
         .transpose()?;
     let Some(repo_root) = resolve_repo_root(dir).await? else {
-        return Ok(GitBranchDiff {
-            current_branch: None,
-            base_ref: None,
-            files: Vec::new(),
-            diff: String::new(),
-            truncated: false,
-            note: Some("当前目录不是 Git 仓库".into()),
-        });
+        return Ok(empty_branch_diff(None, None, "当前目录不是 Git 仓库"));
     };
     if let Some(p) = clean_path {
         check_diff_path(&repo_root, data_dir, p).await?;
@@ -138,65 +124,41 @@ pub(super) async fn load_git_branch_diff(
     };
 
     if current_branch.is_none() && resolved_base.is_none() {
-        return Ok(GitBranchDiff {
-            current_branch: None,
-            base_ref: None,
-            files: Vec::new(),
-            diff: String::new(),
-            truncated: false,
-            note: Some("当前处于游离 HEAD 且未找到默认基线分支".into()),
-        });
+        return Ok(empty_branch_diff(
+            None,
+            None,
+            "当前处于游离 HEAD 且未找到默认基线分支",
+        ));
     }
     let Some(base) = resolved_base else {
-        return Ok(GitBranchDiff {
+        return Ok(empty_branch_diff(
             current_branch,
-            base_ref: None,
-            files: Vec::new(),
-            diff: String::new(),
-            truncated: false,
-            note: Some("未找到可对比的基线分支（如 main / master）".into()),
-        });
+            None,
+            "未找到可对比的基线分支（如 main / master）",
+        ));
     };
 
-    // 确认基线分支与 HEAD 存在共同祖先。
     let merge_base = match run_git(&repo_root, &["merge-base", &base, "HEAD"]).await {
         Ok(out) => out.trim().to_owned(),
         Err(_) => {
-            return Ok(GitBranchDiff {
+            return Ok(empty_branch_diff(
                 current_branch,
-                base_ref: Some(base.clone()),
-                files: Vec::new(),
-                diff: String::new(),
-                truncated: false,
-                note: Some(format!("无法计算与基线分支 {base} 的共同祖先")),
-            });
+                Some(base.clone()),
+                format!("无法计算与基线分支 {base} 的共同祖先"),
+            ));
         }
     };
     let head_sha = run_git(&repo_root, &["rev-parse", "HEAD"])
         .await
         .ok()
         .map(|s| s.trim().to_owned());
-    if head_sha.as_deref() == Some(merge_base.as_str())
-        && current_branch.as_deref() == Some(base.as_str())
-    {
-        return Ok(GitBranchDiff {
-            current_branch,
-            base_ref: Some(base.clone()),
-            files: Vec::new(),
-            diff: String::new(),
-            truncated: false,
-            note: Some(format!("当前位于基线分支 {base}，暂无分支总改动")),
-        });
-    }
     if head_sha.as_deref() == Some(merge_base.as_str()) {
-        return Ok(GitBranchDiff {
-            current_branch,
-            base_ref: Some(base.clone()),
-            files: Vec::new(),
-            diff: String::new(),
-            truncated: false,
-            note: Some(format!("当前分支相对 {base} 暂无新提交")),
-        });
+        let msg = if current_branch.as_deref() == Some(base.as_str()) {
+            format!("当前位于基线分支 {base}，暂无分支总改动")
+        } else {
+            format!("当前分支相对 {base} 暂无新提交")
+        };
+        return Ok(empty_branch_diff(current_branch, Some(base), msg));
     }
 
     let mut diff_args = vec![
@@ -208,14 +170,9 @@ pub(super) async fn load_git_branch_diff(
     if ignore_whitespace {
         diff_args.push("-w");
     }
-    diff_args.push(&merge_base);
-    diff_args.push("HEAD");
+    diff_args.extend([merge_base.as_str(), "HEAD"]);
     if let Some(p) = clean_path {
-        diff_args.push("--");
-        diff_args.push(p);
-    }
-
-    if clean_path.is_some() {
+        diff_args.extend(["--", p]);
         let (raw_diff, capped) = run_git_bounded(&repo_root, &diff_args).await?;
         let (diff, truncated) = with_repo_paths(&repo_root, data_dir, move |paths| {
             truncate_diff(filter_sensitive_diff(paths, raw_diff))
@@ -242,13 +199,8 @@ pub(super) async fn load_git_branch_diff(
     let (numstat_out, numstat_capped) = numstat_res?;
     let (raw_diff, diff_capped) = diff_res?;
 
-    let (files, (diff, truncated)) = with_repo_paths(&repo_root, data_dir, move |paths| {
-        (
-            parse_commit_files(paths, &status_out, &numstat_out),
-            truncate_diff(filter_sensitive_diff(paths, raw_diff)),
-        )
-    })
-    .await?;
+    let (files, diff, truncated) =
+        load_patch_with_files(&repo_root, data_dir, status_out, numstat_out, raw_diff).await?;
     let empty_note = (files.is_empty() && diff.trim().is_empty())
         .then(|| format!("当前分支相对 {base} 无净改动"));
 

@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::ServerError;
 use crate::fs_util::{ensure_private_dir, tighten_private_file, write_private_atomic_mkdir};
-use crate::storage::{Store, StoreError, StoredLink};
+use crate::storage::{SqliteStore, StoreError, StoredLink};
 use crate::util::{now_ms, random_token, sha256_hex};
 
 const PAIRING_TTL_SECS: i64 = 600;
@@ -69,7 +69,7 @@ struct PendingCode {
 
 /// 节点身份、静态 Noise 密钥对、一次性配对码与 Link 凭证。
 pub struct AuthService {
-    store: Arc<dyn Store>,
+    store: Arc<SqliteStore>,
     node_id: String,
     keypair: NoiseKeypair,
     first_code_path: PathBuf,
@@ -84,7 +84,7 @@ pub struct AuthService {
 
 impl AuthService {
     /// 读取或创建 `node_id` 与持久化 Curve25519 静态密钥对（私钥独立落盘于 `secrets/noise.key`，`0o600`）。
-    pub async fn open(store: Arc<dyn Store>, data_dir: &Path) -> Result<Self, ServerError> {
+    pub async fn open(store: Arc<SqliteStore>, data_dir: &Path) -> Result<Self, ServerError> {
         ensure_private_dir(data_dir).map_err(fs_err)?;
         let node_id = match store.get_meta("node_id").await.map_err(store_err)? {
             Some(id) if !id.is_empty() => id,

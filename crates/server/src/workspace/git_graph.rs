@@ -5,13 +5,9 @@ use std::path::Path;
 use mesh_protocol::{GitBranchInfo, GitCommitDetail, GitCommitInfo, GitStatusFile};
 
 use crate::workspace::files::ensure_safe_rel_path;
-#[path = "git_graph_parse.rs"]
-mod parse;
-pub(super) use parse::parse_commit_files;
-
 use crate::workspace::git::{resolve_repo_root, run_git_bounded, run_git_stdout as run_git};
 use crate::workspace::git_diff_filter::{
-    RepoPaths, filter_sensitive_diff, parse_porcelain_z, with_repo_paths,
+    RepoPaths, filter_sensitive_diff, parse_commit_files, parse_porcelain_z, with_repo_paths,
 };
 use crate::workspace::traits::{GitGraphData, WorkspaceError};
 
@@ -423,6 +419,23 @@ pub(super) async fn load_git_diff(
     Ok((String::new(), false))
 }
 
+pub(super) async fn load_patch_with_files(
+    repo_root: &Path,
+    data_dir: &Path,
+    status_out: String,
+    numstat_out: String,
+    raw_diff: String,
+) -> Result<(Vec<mesh_protocol::GitFileChange>, String, bool), WorkspaceError> {
+    let (files, (diff, truncated)) = with_repo_paths(repo_root, data_dir, move |paths| {
+        (
+            parse_commit_files(paths, &status_out, &numstat_out),
+            truncate_diff(filter_sensitive_diff(paths, raw_diff)),
+        )
+    })
+    .await?;
+    Ok((files, diff, truncated))
+}
+
 /// 读取单次提交的作者、时间、完整消息、变更文件列表与有界 diff 原文。
 /// 传入 `path` 时仅按单文件拉取有界 diff（跳过元信息与全量文件列表），避免被同提交内的大文件截断连累。
 pub(super) async fn load_git_commit_detail(
@@ -532,13 +545,8 @@ pub(super) async fn load_git_commit_detail(
             numstat_capped = cap;
         }
     }
-    let (files, (diff, truncated)) = with_repo_paths(&repo_root, data_dir, move |paths| {
-        (
-            parse_commit_files(paths, &status_out, &numstat_out),
-            truncate_diff(filter_sensitive_diff(paths, raw_diff)),
-        )
-    })
-    .await?;
+    let (files, diff, truncated) =
+        load_patch_with_files(&repo_root, data_dir, status_out, numstat_out, raw_diff).await?;
     let truncated = truncated || diff_capped || status_capped || numstat_capped;
 
     Ok(GitCommitDetail {

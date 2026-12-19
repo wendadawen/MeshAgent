@@ -8,7 +8,7 @@ use mesh_protocol::{
     Command, ErrorCode, Event, ImageAttachment, ModelSelection, PermissionMode, ProviderKind,
     Reply, Session, SessionStatus,
 };
-use mesh_server::storage::{SqliteStore, Store};
+use mesh_server::storage::SqliteStore;
 use tokio::time::timeout;
 
 use crate::common::*;

@@ -1,39 +1,7 @@
+use super::test_support::{TempDir, sample_session, turn_finished_event};
 use super::*;
-use mesh_protocol::{PermissionMode, ProviderKind, SessionStatus};
-
-pub(super) fn sample_session(
-    id: &str,
-    title: &str,
-    cwd: &str,
-    updated_at: i64,
-    archived: bool,
-) -> Session {
-    Session {
-        id: id.to_owned(),
-        title: title.to_owned(),
-        provider: ProviderKind::Agy,
-        model: "gemini-2.5-pro".to_owned(),
-        effort: Some("medium".to_owned()),
-        fast: false,
-        thinking: false,
-        context_tier: Some("256k".to_owned()),
-        agent_models: Default::default(),
-        cwd: Some(cwd.to_owned()),
-        permission: PermissionMode::Ask,
-        status: SessionStatus::Idle,
-        external_id: None,
-        parent_id: None,
-        archived,
-        unread: false,
-        pinned_at: None,
-        context_used: Some(12),
-        context_limit: 0,
-        auto_compact_threshold: None,
-        process_alive: false,
-        created_at: 1,
-        updated_at,
-    }
-}
+use crate::storage::StoredLink;
+use mesh_protocol::{ExternalMcpServer, LinkInfo, PermissionMode, ProviderKind, SessionStatus};
 
 #[tokio::test]
 async fn session_crud_search_and_archive() -> Result<(), StoreError> {
@@ -125,24 +93,39 @@ async fn events_are_strictly_monotonic() -> Result<(), StoreError> {
     assert!(store.list_events_since(third.seq, 10).await?.is_empty());
 
     let session_events = store.list_session_events_before("s1", None, 10).await?;
-    assert_eq!(session_events.len(), 2);
-    assert_eq!(session_events[0].seq, first.seq);
-    assert_eq!(session_events[1].seq, third.seq);
+    assert_eq!(
+        session_events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![first.seq, third.seq]
+    );
+    assert_eq!(
+        store
+            .list_session_events_before("s1", None, 1)
+            .await?
+            .iter()
+            .map(|e| e.seq)
+            .collect::<Vec<_>>(),
+        vec![third.seq]
+    );
+    assert_eq!(
+        store
+            .list_session_events_before("s1", Some(third.seq), 1)
+            .await?
+            .iter()
+            .map(|e| e.seq)
+            .collect::<Vec<_>>(),
+        vec![first.seq]
+    );
+    assert!(
+        store
+            .list_session_events_before("s1", Some(first.seq), 1)
+            .await?
+            .is_empty()
+    );
 
     let turn = store
         .append_event(
             Some("s1"),
-            Event::TurnFinished {
-                turn_id: "t1".into(),
-                ok: true,
-                interrupted: false,
-                error: None,
-                duration_ms: 100,
-                wait_ms: 0,
-                model: None,
-                provider: Some(ProviderKind::Agy),
-                usage: None,
-            },
+            turn_finished_event("t1", Some(ProviderKind::Agy)),
         )
         .await?;
     let mut telemetry = Vec::new();
@@ -250,108 +233,36 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
         );
     }
 
-    let dir = std::env::temp_dir().join(format!("mesh-sqlite-{}", uuid::Uuid::new_v4()));
-    let opened = SqliteStore::open(&dir).await?;
+    let dir = TempDir::new("roundtrip")?;
+    let opened = SqliteStore::open(dir.path()).await?;
     opened.set_meta("k", "v").await?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let db_mode = std::fs::metadata(dir.join("mesh.db"))
+        let db_mode = std::fs::metadata(dir.path().join("mesh.db"))
             .map_err(|e| StoreError::Query(e.to_string()))?
             .permissions()
             .mode()
             & 0o777;
         assert_eq!(db_mode, 0o600);
     }
+    let mut busy = sample_session("c-busy", "子会话", "/tmp/wt", 20, false);
+    busy.status = SessionStatus::Running;
+    busy.external_id = Some("原生线程-1".into());
+    busy.context_used = Some(15_000);
+    opened.save_session(&busy).await?;
     drop(opened);
-    let reopened = SqliteStore::open(&dir).await?;
+
+    let reopened = SqliteStore::open(dir.path()).await?;
     assert_eq!(reopened.get_meta("k").await?.as_deref(), Some("v"));
-
-    // 持久化重开验证：父子会话与外部 MCP 跨重启无损恢复，且 reset_busy_sessions 返回准确 ID。
-    let parent = sample_session("s-parent", "主会话", "/tmp", 10, false);
-    reopened.save_session(&parent).await?;
-    let mut busy_child = sample_session("c-busy", "子会话", "/tmp/wt", 20, false);
-    busy_child.parent_id = Some("s-parent".into());
-    busy_child.status = SessionStatus::Running;
-    busy_child.external_id = Some("原生线程-1".into());
-    busy_child.context_used = Some(15_000);
-    reopened.save_session(&busy_child).await?;
-    reopened
-        .save_external_mcp(&ExternalMcpServer {
-            name: "docs".into(),
-            command: "npx".into(),
-            args: vec!["-y".into(), "docs-mcp".into()],
-            env: vec![("TOKEN".into(), "abc".into())],
-        })
-        .await?;
-    drop(reopened);
-
-    let after_restart = SqliteStore::open(&dir).await?;
-    let reset_ids = after_restart.reset_busy_sessions(99).await?;
-    assert_eq!(reset_ids, vec!["c-busy".to_string()]);
-    let c_loaded = after_restart
+    assert_eq!(reopened.reset_busy_sessions(99).await?, vec!["c-busy"]);
+    let loaded = reopened
         .get_session("c-busy")
         .await?
         .ok_or_else(|| StoreError::Query("missing c-busy".into()))?;
-    assert_eq!(c_loaded.parent_id.as_deref(), Some("s-parent"));
-    assert_eq!(c_loaded.status, SessionStatus::Idle);
-    assert_eq!(c_loaded.external_id.as_deref(), Some("原生线程-1"));
-    assert_eq!(c_loaded.context_used, Some(15_000));
-    assert_eq!(after_restart.list_external_mcps().await?.len(), 1);
-    drop(after_restart);
-    let _ = tokio::fs::remove_dir_all(&dir).await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn event_queries_paginate_strictly_across_all_scopes() -> Result<(), StoreError> {
-    let store = SqliteStore::open_in_memory().await?;
-    let s1 = store
-        .append_event(Some("s1"), Event::TextDelta { text: "a".into() })
-        .await?
-        .seq;
-    let s2 = store
-        .append_event(
-            None,
-            Event::HubInvalidated {
-                scope: mesh_protocol::HubScope::Links,
-            },
-        )
-        .await?
-        .seq;
-    let s3 = store
-        .append_event(Some("s1"), Event::TextDelta { text: "b".into() })
-        .await?
-        .seq;
-    assert_eq!(store.latest_seq().await?, s3);
-
-    // 逐页增量补齐、会话向前翻页与区间查询保持一致。
-    let p1 = store.list_events_since(0, 1).await?;
-    assert_eq!(p1.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![s1]);
-    let p2 = store.list_events_since(s1, 2).await?;
-    assert_eq!(p2.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![s2, s3]);
-    assert!(store.list_events_since(s3, 1).await?.is_empty());
-
-    let b1 = store.list_session_events_before("s1", None, 1).await?;
-    assert_eq!(b1.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![s3]);
-    let b2 = store.list_session_events_before("s1", Some(s3), 1).await?;
-    assert_eq!(b2.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![s1]);
-    assert!(
-        store
-            .list_session_events_before("s1", Some(s1), 1)
-            .await?
-            .is_empty()
-    );
-
-    let r1 = store
-        .list_session_events_range("s1", Some(s1), Some(s3), 1)
-        .await?;
-    assert_eq!(r1.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![s1]);
-    let r2 = store
-        .list_session_events_range("s1", Some(s1 + 1), Some(s3), 1)
-        .await?;
-    assert_eq!(r2.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![s3]);
-
+    assert_eq!(loaded.status, SessionStatus::Idle);
+    assert_eq!(loaded.external_id.as_deref(), Some("原生线程-1"));
+    assert_eq!(loaded.context_used, Some(15_000));
     Ok(())
 }
 

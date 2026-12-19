@@ -20,7 +20,9 @@ use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_browser::{ManagedBrowser, probe_cdp_port};
 use crate::workspace::web_cdp::CdpViewport;
 use crate::workspace::web_control::{SessionTabQuota, WebControlRegistry};
-use crate::workspace::web_http::{HTTP_TIMEOUT, normalize_loopback_ws_url, validate_target_id};
+use crate::workspace::web_http::{
+    HTTP_TIMEOUT, normalize_loopback_ws_url, validate_cdp_navigate_url, validate_target_id,
+};
 pub(crate) use crate::workspace::web_stream::WebFrames;
 use crate::workspace::web_stream::{CdpControl, CdpLoopCtx, CdpLoopExit, run_cdp_loop_with_ctx};
 
@@ -166,17 +168,35 @@ impl WebPreviewManager {
         self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
     }
 
-    /// 向全部已连接客户端广播托管浏览器标签页变更（`owner_id` 为空表示全局共享浏览器广播）。
-    pub(super) fn notify_targets_changed(&self, active_target_id: Option<String>) {
+    /// 向全局瞬态通道发送一条 `seq = 0` 控制事件。
+    pub(super) fn emit_event(&self, session_id: Option<String>, event: Event) {
         let _ = self.ephemeral_tx.send(EventEnvelope {
             seq: 0,
             ts: Utc::now().timestamp_millis(),
-            session_id: None,
-            event: Event::WebTargetsChanged {
+            session_id,
+            event,
+        });
+    }
+
+    /// 向全部已连接客户端广播托管浏览器标签页变更（`owner_id` 为空表示全局共享浏览器广播）。
+    pub(super) fn notify_targets_changed(&self, active_target_id: Option<String>) {
+        self.emit_event(
+            None,
+            Event::WebTargetsChanged {
                 owner_id: String::new(),
                 active_target_id,
             },
-        });
+        );
+    }
+
+    /// 持有 `browser` 锁期间原子清空元数据、监控器并取出待关停浏览器句柄。
+    pub(super) async fn take_managed_for_shutdown(
+        &self,
+        guard: &mut Option<ManagedBrowser>,
+    ) -> Option<ManagedBrowser> {
+        self.reset_browser_meta();
+        let _ = self.monitor.lock().await.take();
+        guard.take()
     }
 
     pub(super) async fn has_attached_streams(&self) -> bool {
@@ -233,12 +253,7 @@ impl WebPreviewManager {
         self.clear_all_streams().await;
         let managed = {
             let mut guard = self.browser.lock().await;
-            self.last_port.store(0, Ordering::Relaxed);
-            self.zero_tab_since_ms.store(0, Ordering::Relaxed);
-            *crate::util::lock_unpoisoned(&self.browser_endpoint) = None;
-            crate::util::lock_unpoisoned(&self.quota).clear();
-            let _ = self.monitor.lock().await.take();
-            guard.take()
+            self.take_managed_for_shutdown(&mut guard).await
         };
         if let Some(mut b) = managed {
             b.shutdown().await;
@@ -457,6 +472,25 @@ impl WebPreviewManager {
         Ok(())
     }
 
+    fn lookup_attached_tab<'a>(
+        map: &'a HashMap<TabKey, CdpSessionHandle>,
+        conn_id: uuid::Uuid,
+        tab_id: &str,
+        expected_session_id: Option<&str>,
+    ) -> Result<&'a CdpSessionHandle, WorkspaceError> {
+        let handle = map
+            .get(&(conn_id, tab_id.to_owned()))
+            .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?;
+        if let Some(session_id) = expected_session_id
+            && handle.session_id != session_id
+        {
+            return Err(WorkspaceError::InvalidPath(
+                "安全限制：无权操作其他会话或连接的浏览器标签".into(),
+            ));
+        }
+        Ok(handle)
+    }
+
     /// 预检 `(conn_id, tab_id)` 是否已附着且归属 `session_id`（避免路径探测 oracle）。
     pub async fn verify_attached_tab(
         &self,
@@ -465,37 +499,26 @@ impl WebPreviewManager {
         session_id: &str,
     ) -> Result<(), WorkspaceError> {
         let map = self.cdp_tabs.lock().await;
-        let handle = map
-            .get(&(conn_id, tab_id.to_owned()))
-            .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?;
-        if handle.session_id != session_id {
-            return Err(WorkspaceError::InvalidPath(
-                "安全限制：无权操作其他会话或连接的浏览器标签".into(),
-            ));
-        }
+        Self::lookup_attached_tab(&map, conn_id, tab_id, Some(session_id))?;
         Ok(())
     }
 
-    pub(super) async fn cdp_ctrl(
+    /// 向已附着且归属当前连接的 CDP 标签页投递控制指令（导航 URL 在此统一校验）。
+    pub async fn cdp_control(
         &self,
         conn_id: uuid::Uuid,
         tab_id: &str,
         expected_session_id: Option<&str>,
-        control: CdpControl,
+        mut control: CdpControl,
     ) -> Result<(), WorkspaceError> {
+        if let CdpControl::Navigate(mesh_protocol::WebCdpNavAction::Goto { ref mut url }) = control
+        {
+            *url = validate_cdp_navigate_url(url)?;
+        }
         self.touch_activity();
         let target_id = {
             let map = self.cdp_tabs.lock().await;
-            let handle = map
-                .get(&(conn_id, tab_id.to_owned()))
-                .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?;
-            if let Some(session_id) = expected_session_id
-                && handle.session_id != session_id
-            {
-                return Err(WorkspaceError::InvalidPath(
-                    "安全限制：无权操作其他会话或连接的浏览器标签".into(),
-                ));
-            }
+            let handle = Self::lookup_attached_tab(&map, conn_id, tab_id, expected_session_id)?;
             let touch_lru = matches!(control, CdpControl::Navigate(_));
             handle
                 .ctrl_tx

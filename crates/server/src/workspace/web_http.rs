@@ -151,6 +151,44 @@ pub(super) async fn cdp_http_get(port: u16, path: &str) -> Result<(u16, Vec<u8>)
     cdp_http_request("GET", port, path, HTTP_TIMEOUT).await
 }
 
+/// 有界限时读取 HTTP 头直到 `\r\n\r\n`，返回 `(已读原始字节, 头部含分隔符结束偏移)`。
+pub(super) async fn read_http_head<R: tokio::io::AsyncRead + Unpin>(
+    stream: &mut R,
+    max_bytes: usize,
+    timeout: Duration,
+) -> std::io::Result<(Vec<u8>, usize)> {
+    let mut raw = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + timeout;
+    while raw.len() < max_bytes {
+        let start = raw.len().saturating_sub(3);
+        let limit = chunk.len().min(max_bytes - raw.len());
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "读取本机 HTTP 头超时",
+            ));
+        }
+        let n = tokio::time::timeout(remain, stream.read(&mut chunk[..limit]))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "读取本机 HTTP 头超时")
+            })??;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(offset) = raw[start..].windows(4).position(|s| s == b"\r\n\r\n") {
+            return Ok((raw, start + offset + 4));
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "HTTP 头超出体积上限",
+    ))
+}
+
 /// 向本机 `127.0.0.1:<port>` 的 Chrome CDP HTTP 接口发起极简请求（仅支持 `Content-Length` 与 EOF 终止）。
 pub(super) async fn cdp_http_request(
     method: &str,
@@ -173,29 +211,11 @@ pub(super) async fn cdp_http_request(
         .map_err(|_| WorkspaceError::Io("发送本机 CDP 请求超时".into()))?
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
 
-    let mut raw = Vec::new();
     let deadline = tokio::time::Instant::now() + timeout;
-    let header_end = loop {
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        if raw.len() >= 64 * 1024 {
-            return Err(WorkspaceError::Io("本机 CDP 响应头过大".into()));
-        }
-        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remain.is_zero() {
-            return Err(WorkspaceError::Io("读取本机 CDP 响应头超时".into()));
-        }
-        let mut buf = [0u8; 4096];
-        let n = tokio::time::timeout(remain, stream.read(&mut buf))
-            .await
-            .map_err(|_| WorkspaceError::Io("读取本机 CDP 响应头超时".into()))?
-            .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-        if n == 0 {
-            return Err(WorkspaceError::Io("无效的 CDP HTTP 响应头".into()));
-        }
-        raw.extend_from_slice(&buf[..n]);
-    };
+    let (mut raw, head_end_incl) = read_http_head(&mut stream, 64 * 1024, timeout)
+        .await
+        .map_err(|err| WorkspaceError::Io(format!("读取本机 CDP 响应头失败: {err}")))?;
+    let header_end = head_end_incl - 4;
 
     let header_text = String::from_utf8_lossy(&raw[..header_end]);
     let mut lines = header_text.lines();

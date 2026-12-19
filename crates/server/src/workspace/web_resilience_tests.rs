@@ -10,6 +10,7 @@ use tokio::sync::{broadcast, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::WebPreviewManager;
+use crate::workspace::CdpControl;
 use crate::workspace::web_browser::ManagedBrowser;
 use crate::workspace::web_cdp::CdpViewport;
 use crate::workspace::web_proxy::WebCdpProxy;
@@ -94,15 +95,27 @@ async fn per_conn_tab_keys_isolate_streams_and_deny_cross_session_hijack() {
 
     // 旧连接断开只回收 conn1 自己的流，不得影响 conn2 的流。
     mgr.detach_for_conn(conn1).await;
-    assert!(mgr.cdp_resize_owned(conn1, "tab-1", vp).await.is_err());
-    assert!(mgr.cdp_resize_owned(conn2, "tab-1", vp).await.is_ok());
+    assert!(
+        mgr.cdp_control(conn1, "tab-1", None, CdpControl::Resize(vp))
+            .await
+            .is_err()
+    );
+    assert!(
+        mgr.cdp_control(conn2, "tab-1", None, CdpControl::Resize(vp))
+            .await
+            .is_ok()
+    );
 
     // 归属校验：仅允许持有该标签的连接与会话操作。
     assert!(mgr.verify_attached_tab(conn2, "tab-1", "s1").await.is_ok());
     assert!(mgr.verify_attached_tab(conn2, "tab-1", "s2").await.is_err());
 
     mgr.detach_for_conn(conn2).await;
-    assert!(mgr.cdp_resize_owned(conn2, "tab-1", vp).await.is_err());
+    assert!(
+        mgr.cdp_control(conn2, "tab-1", None, CdpControl::Resize(vp))
+            .await
+            .is_err()
+    );
 
     mgr.shutdown_all().await;
     let _ = std::fs::remove_dir_all(&dir);

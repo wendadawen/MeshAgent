@@ -142,3 +142,26 @@ async fn shutdown_armed_before_serve_starts_is_never_lost() -> Result<(), std::i
     assert!(served.is_ok(), "预注册的停机通知必须让服务循环立即退出");
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn transient_accept_error_retries_and_allows_shutdown() {
+    let stop = Notify::new();
+    let mut attempts = 0;
+    let accept = || {
+        attempts += 1;
+        std::future::ready(if attempts == 1 {
+            Err(std::io::ErrorKind::Interrupted.into())
+        } else {
+            Ok(())
+        })
+    };
+    timeout(
+        Duration::from_secs(1),
+        run_bounded_accept(stop.notified(), 8, "test", accept, |(), _permit| {
+            stop.notify_one();
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(attempts, 2);
+}

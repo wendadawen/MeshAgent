@@ -14,7 +14,6 @@ use uuid::Uuid;
 use super::extra::mock_params;
 use super::*;
 use crate::sessions::{CreateChildParams, SessionError};
-use crate::storage::Store;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 type InterruptGate = (Arc<Notify>, Arc<Notify>);

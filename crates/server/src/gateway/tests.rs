@@ -27,7 +27,7 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
     use mesh_providers::MockDriver;
 
     let data_dir = std::env::temp_dir().join(format!("mesh-gateway-{}", uuid::Uuid::new_v4()));
-    let store: Arc<dyn Store> = Arc::new(
+    let store = Arc::new(
         SqliteStore::open_in_memory()
             .await
             .map_err(|e| e.to_string())?,
@@ -288,7 +288,7 @@ async fn archive_cleanup_survives_dropped_caller_and_partial_failure() {
 
 #[tokio::test]
 async fn workspace_file_and_chunk_keep_leading_and_trailing_spaces() {
-    use mesh_protocol::{Command, RpcResult};
+    use mesh_protocol::Command;
     let (_dir, state) = test_app_state().await.unwrap();
     let sid = new_test_session(&state).await.id;
     let root = state.sessions.session_working_dir(&sid).await.unwrap();
@@ -309,10 +309,10 @@ async fn workspace_file_and_chunk_keep_leading_and_trailing_spaces() {
         revision: None,
     };
     assert!(
-        matches!(workspace::dispatch(&state, read).await, RpcResult::Ok(reply) if matches!(reply.as_ref(), Reply::WorkspaceFile(file) if file.path == path && file.content == "正确"))
+        matches!(workspace::dispatch(&state, read).await, Ok(Reply::WorkspaceFile(file)) if file.path == path && file.content == "正确")
     );
     assert!(
-        matches!(workspace::dispatch(&state, chunk).await, RpcResult::Ok(reply) if matches!(reply.as_ref(), Reply::FileChunk(file) if file.file_name == path))
+        matches!(workspace::dispatch(&state, chunk).await, Ok(Reply::FileChunk(file)) if file.file_name == path)
     );
 }
 
@@ -349,10 +349,10 @@ async fn startup_resets_stale_busy_state_before_restored_wakes() {
 
 #[derive(Default)]
 pub(super) struct SendGate {
-    arm_next_event: std::sync::atomic::AtomicBool,
-    poisoned: std::sync::atomic::AtomicBool,
-    entered: Notify,
-    release: Notify,
+    pub(super) arm_next_event: std::sync::atomic::AtomicBool,
+    pub(super) poisoned: std::sync::atomic::AtomicBool,
+    pub(super) entered: Notify,
+    pub(super) release: Notify,
 }
 
 struct PoisonGuard<'a>(&'a SendGate, bool);
@@ -429,10 +429,51 @@ impl mesh_transport::Channel for TestChannel {
     }
 }
 
-async fn within<T>(fut: impl Future<Output = T>) -> T {
+pub(super) async fn within<T>(fut: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(3), fut)
         .await
         .unwrap()
+}
+
+pub(super) fn seed_session(
+    id: &str,
+    parent_id: Option<&str>,
+    permission: mesh_protocol::PermissionMode,
+    archived: bool,
+) -> mesh_protocol::Session {
+    mesh_protocol::Session {
+        id: id.to_owned(),
+        title: format!("会话-{id}"),
+        provider: mesh_protocol::ProviderKind::Mock,
+        model: "mock-fast".into(),
+        effort: None,
+        fast: false,
+        thinking: false,
+        context_tier: None,
+        agent_models: Default::default(),
+        cwd: None,
+        permission,
+        status: mesh_protocol::SessionStatus::Idle,
+        external_id: None,
+        parent_id: parent_id.map(str::to_owned),
+        archived,
+        unread: false,
+        pinned_at: None,
+        context_used: None,
+        context_limit: 0,
+        auto_compact_threshold: None,
+        process_alive: false,
+        created_at: 10,
+        updated_at: 20,
+    }
+}
+
+pub(super) async fn dispatch_as(
+    state: &Arc<AppState>,
+    principal: Option<&auth::Principal>,
+    command: mesh_protocol::Command,
+) -> mesh_protocol::RpcResult {
+    router::dispatch(state, uuid::Uuid::nil(), principal, "local", command).await
 }
 
 pub(super) async fn pair_link(state: &AppState, name: &str) -> (mesh_protocol::LinkInfo, String) {
@@ -462,7 +503,7 @@ pub(super) async fn next_frame(rx: &mut FrameRx) -> mesh_protocol::ServerFrame {
     within(rx.recv()).await.unwrap()
 }
 
-async fn connect(
+pub(super) async fn connect(
     state: &Arc<AppState>,
     gate: Option<Arc<SendGate>>,
     token: String,
@@ -477,123 +518,20 @@ async fn connect(
     (task, tx, rx, latest_seq)
 }
 
-async fn pub_hub(state: &AppState, scope: mesh_protocol::HubScope) -> u64 {
+pub(super) async fn pub_hub(state: &AppState, scope: mesh_protocol::HubScope) -> u64 {
     let ev = mesh_protocol::Event::HubInvalidated { scope };
     state.sessions.publish_global(ev).await.unwrap();
     state.store.latest_seq().await.unwrap()
 }
 
-async fn yield_turns() {
+pub(super) async fn yield_turns() {
     for _ in 0..6 {
         tokio::task::yield_now().await;
     }
 }
 
-async fn send_hb(tx: &BytesTx, ts: i64) {
+pub(super) async fn send_hb(tx: &BytesTx, ts: i64) {
     let frame = mesh_protocol::ClientFrame::Heartbeat { ts };
     tx.send(serde_json::to_vec(&frame).unwrap()).unwrap();
     yield_turns().await;
-}
-
-#[tokio::test]
-async fn control_preempts_data_and_revocation_never_poisons_inflight_send() {
-    use mesh_protocol::{ErrorCode, HubScope, ServerFrame};
-    let (_dir, state) = test_app_state().await.unwrap();
-    let (admin, _) = pair_link(&state, "主端").await;
-    let (victim, token) = pair_link(&state, "受测端").await;
-    let gate = Arc::<SendGate>::default();
-    let (conn, in_tx, mut out, _) = connect(&state, Some(Arc::clone(&gate)), token, None).await;
-
-    // 1. 首条在途 Event 阻塞期间排队多条 Event 与 Heartbeat：HeartbeatAck 严格插队先于排队 Event。
-    gate.arm_next_event.store(true, Ordering::SeqCst);
-    pub_hub(&state, HubScope::Links).await;
-    within(gate.entered.notified()).await;
-    pub_hub(&state, HubScope::Mcps).await;
-    pub_hub(&state, HubScope::Settings).await;
-    send_hb(&in_tx, 77).await;
-    gate.release.notify_one();
-    let mut kinds = Vec::new();
-    for _ in 0..4 {
-        kinds.push(match next_frame(&mut out).await {
-            ServerFrame::Event { .. } => "ev",
-            ServerFrame::HeartbeatAck { ts: 77 } => "hb",
-            other => panic!("意外帧: {other:?}"),
-        });
-    }
-    assert_eq!(kinds, ["ev", "hb", "ev", "ev"]);
-
-    // 2. 在途 Event 发送中撤销：不 Drop 在途 send 置毒通道，完成后立刻送达 Rejected 且不泄出后续事件。
-    gate.arm_next_event.store(true, Ordering::SeqCst);
-    pub_hub(&state, HubScope::Links).await;
-    within(gate.entered.notified()).await;
-    pub_hub(&state, HubScope::Providers).await;
-    assert!(state.auth.revoke_link(&admin.id, &victim.id).await.unwrap());
-    yield_turns().await;
-    assert!(!gate.poisoned.load(Ordering::SeqCst));
-    gate.release.notify_one();
-    let f1 = next_frame(&mut out).await;
-    let f2 = next_frame(&mut out).await;
-    assert!(matches!(f1, ServerFrame::Event { .. }));
-    assert!(matches!(f2, ServerFrame::Rejected { error } if error.code == ErrorCode::Unauthorized));
-    within(conn).await.unwrap();
-    assert!(out.try_recv().is_err());
-}
-
-#[tokio::test]
-async fn welcome_visible_latest_seq_and_small_batch_catchup_with_heartbeat() {
-    use mesh_protocol::{Event, HubScope, ServerFrame};
-    let (_dir, state) = test_app_state().await.unwrap();
-    let (_, token) = pair_link(&state, "客户端").await;
-    let parent = new_test_session(&state).await;
-    let child = new_test_child(&state, &parent.id).await;
-    let (store, mut visible_seq, mut raw_seq) = (state.store.as_ref(), 0, 0);
-    for i in 0..20 {
-        let ev = Event::TextDelta {
-            text: format!("v{i}"),
-        };
-        visible_seq = store.append_event(Some(&parent.id), ev).await.unwrap().seq;
-    }
-    for i in 0..3 {
-        let ev = Event::TextDelta {
-            text: format!("c{i}"),
-        };
-        raw_seq = store.append_event(Some(&child.id), ev).await.unwrap().seq;
-    }
-    // 校验 list_recent_events 按 seq DESC 返回且支持游标向前翻页。
-    let recent = store.list_recent_events(None, 3).await.unwrap();
-    let seqs: Vec<u64> = recent.iter().map(|e| e.seq).collect();
-    assert_eq!(seqs, vec![raw_seq, raw_seq - 1, raw_seq - 2]);
-    let prev = store.list_recent_events(Some(seqs[2]), 2).await.unwrap();
-    assert!(prev.len() == 2 && prev[0].seq > prev[1].seq && prev[0].seq < seqs[2]);
-
-    // 1. since_seq == visible_seq：Welcome 下发 visible_seq 并跳过无效补齐直入实时流。
-    let (c1, in1, mut out1, w1) = connect(&state, None, token.clone(), Some(visible_seq)).await;
-    assert_eq!(w1, visible_seq);
-    send_hb(&in1, 11).await;
-    let ack = next_frame(&mut out1).await;
-    assert!(matches!(ack, ServerFrame::HeartbeatAck { ts: 11 }));
-    let live_seq = pub_hub(&state, HubScope::Settings).await;
-    let ev = next_frame(&mut out1).await;
-    assert!(matches!(ev, ServerFrame::Event { envelope } if envelope.seq == live_seq));
-    drop(in1);
-    within(c1).await.unwrap();
-
-    // 2. since_seq = 0 积压 >16 条事件：小批追赶及时让出主循环，心跳应答插队先于全量补齐送达。
-    let gate = Arc::<SendGate>::default();
-    gate.arm_next_event.store(true, Ordering::SeqCst);
-    let (c2, in2, mut out2, w2) = connect(&state, Some(Arc::clone(&gate)), token, Some(0)).await;
-    assert_eq!(w2, live_seq);
-    within(gate.entered.notified()).await;
-    send_hb(&in2, 99).await;
-    gate.release.notify_one();
-    let mut before_ack = 0usize;
-    while !matches!(
-        next_frame(&mut out2).await,
-        ServerFrame::HeartbeatAck { ts: 99 }
-    ) {
-        before_ack += 1;
-    }
-    assert!(before_ack <= 2, "前置事件过多: {before_ack}");
-    drop(in2);
-    within(c2).await.unwrap();
 }

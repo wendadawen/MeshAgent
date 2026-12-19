@@ -4,12 +4,12 @@
 
 use std::collections::BTreeMap;
 
-use crate::common::{EVENT_TIMEOUT, Running, TempDir, pairing, rpc, rpc_expect, wait_invalidated};
+use crate::common::{EVENT_TIMEOUT, Running, TempDir, rpc, rpc_expect, wait_invalidated};
 use mesh_protocol::{
     Command, HubScope, ModelPref, ModelPrefs, ModelSelection, PermissionMode, ProviderKind, Reply,
     Session,
 };
-use mesh_server::storage::{SqliteStore, Store};
+use mesh_server::storage::SqliteStore;
 
 async fn prefs(pool: &mesh_connector::HubPool, hub: &str) -> Result<ModelPrefs, String> {
     Ok(rpc_expect!(

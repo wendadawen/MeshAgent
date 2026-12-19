@@ -150,24 +150,71 @@ pub(super) fn merge_input(current: &mut WebCdpInputEvent, next: &WebCdpInputEven
     true
 }
 
+fn mouse_event(
+    kind: &str,
+    x: i32,
+    y: i32,
+    button: &str,
+    buttons: u8,
+    click_count: Option<u8>,
+) -> (&'static str, Value) {
+    let mut params = json!({
+        "type": kind,
+        "x": x,
+        "y": y,
+        "button": button,
+        "buttons": buttons,
+    });
+    if let Some(count) = click_count {
+        params["clickCount"] = json!(count);
+    }
+    ("Input.dispatchMouseEvent", params)
+}
+
+fn key_event_pair(
+    key: &str,
+    code: &str,
+    vk: u32,
+    modifiers: Option<u8>,
+    text: Option<String>,
+    commands: &[&str],
+) -> Vec<(&'static str, Value)> {
+    let build = |kind: &str| {
+        let mut payload = json!({
+            "type": kind,
+            "key": key,
+            "code": code,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+        });
+        if let Some(mods) = modifiers {
+            payload["modifiers"] = json!(mods);
+        }
+        payload
+    };
+    let mut down = build("keyDown");
+    if let Some(t) = text {
+        down["text"] = Value::String(t.clone());
+        down["unmodifiedText"] = Value::String(t);
+    }
+    if !commands.is_empty() {
+        down["commands"] = json!(commands);
+    }
+    vec![
+        ("Input.dispatchKeyEvent", down),
+        ("Input.dispatchKeyEvent", build("keyUp")),
+    ]
+}
+
 pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Value)> {
     match ev {
         WebCdpInputEvent::Click { x, y, button } => {
             let btn = normalize_mouse_button(&button);
             let mask = mouse_button_mask(btn);
             vec![
-                (
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0 }),
-                ),
-                (
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mousePressed", "x": x, "y": y, "button": btn, "buttons": mask, "clickCount": 1 }),
-                ),
-                (
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mouseReleased", "x": x, "y": y, "button": btn, "buttons": 0, "clickCount": 1 }),
-                ),
+                mouse_event("mouseMoved", x, y, "none", 0, None),
+                mouse_event("mousePressed", x, y, btn, mask, Some(1)),
+                mouse_event("mouseReleased", x, y, btn, 0, Some(1)),
             ]
         }
         WebCdpInputEvent::MouseDown {
@@ -177,18 +224,13 @@ pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Val
             click_count,
         } => {
             let btn = normalize_mouse_button(&button);
-            let mask = mouse_button_mask(btn);
-            let count = click_count.clamp(1, 3);
-            vec![(
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": "mousePressed",
-                    "x": x,
-                    "y": y,
-                    "button": btn,
-                    "buttons": mask,
-                    "clickCount": count,
-                }),
+            vec![mouse_event(
+                "mousePressed",
+                x,
+                y,
+                btn,
+                mouse_button_mask(btn),
+                Some(click_count.clamp(1, 3)),
             )]
         }
         WebCdpInputEvent::MouseMove { x, y, buttons } => {
@@ -202,37 +244,21 @@ pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Val
             } else {
                 "none"
             };
-            vec![(
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": "mouseMoved",
-                    "x": x,
-                    "y": y,
-                    "button": btn,
-                    "buttons": buttons,
-                }),
-            )]
+            vec![mouse_event("mouseMoved", x, y, btn, buttons, None)]
         }
         WebCdpInputEvent::MouseUp {
             x,
             y,
             button,
             click_count,
-        } => {
-            let btn = normalize_mouse_button(&button);
-            let count = click_count.clamp(1, 3);
-            vec![(
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": "mouseReleased",
-                    "x": x,
-                    "y": y,
-                    "button": btn,
-                    "buttons": 0,
-                    "clickCount": count,
-                }),
-            )]
-        }
+        } => vec![mouse_event(
+            "mouseReleased",
+            x,
+            y,
+            normalize_mouse_button(&button),
+            0,
+            Some(click_count.clamp(1, 3)),
+        )],
         WebCdpInputEvent::Wheel {
             x,
             y,
@@ -244,62 +270,18 @@ pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Val
         )],
         WebCdpInputEvent::Key { key } => {
             let (code, vk, text, modifiers) = map_cdp_key(&key);
-            let mut down = json!({
-                "type": "keyDown",
-                "key": key,
-                "code": code,
-                "windowsVirtualKeyCode": vk,
-                "nativeVirtualKeyCode": vk,
-            });
-            if modifiers != 0 {
-                down["modifiers"] = json!(modifiers);
-            }
-            if let Some(t) = text {
-                down["text"] = Value::String(t.clone());
-                down["unmodifiedText"] = Value::String(t);
-            }
-            let mut up = json!({
-                "type": "keyUp",
-                "key": key,
-                "code": code,
-                "windowsVirtualKeyCode": vk,
-                "nativeVirtualKeyCode": vk,
-            });
-            if modifiers != 0 {
-                up["modifiers"] = json!(modifiers);
-            }
-            vec![
-                ("Input.dispatchKeyEvent", down),
-                ("Input.dispatchKeyEvent", up),
-            ]
+            key_event_pair(
+                &key,
+                &code,
+                vk,
+                (modifiers != 0).then_some(modifiers),
+                text,
+                &[],
+            )
         }
         WebCdpInputEvent::Shortcut { key, modifiers } => {
             let (code, vk, commands) = map_cdp_shortcut(&key, modifiers);
-            let mut down = json!({
-                "type": "keyDown",
-                "key": key,
-                "code": code,
-                "modifiers": modifiers,
-                "windowsVirtualKeyCode": vk,
-                "nativeVirtualKeyCode": vk,
-            });
-            if !commands.is_empty() {
-                down["commands"] = json!(commands);
-            }
-            vec![
-                ("Input.dispatchKeyEvent", down),
-                (
-                    "Input.dispatchKeyEvent",
-                    json!({
-                        "type": "keyUp",
-                        "key": key,
-                        "code": code,
-                        "modifiers": modifiers,
-                        "windowsVirtualKeyCode": vk,
-                        "nativeVirtualKeyCode": vk,
-                    }),
-                ),
-            ]
+            key_event_pair(&key, &code, vk, Some(modifiers), None, &commands)
         }
         WebCdpInputEvent::Text { text } => {
             const MAX_INSERT_TEXT_CHARS: usize = 16_384;

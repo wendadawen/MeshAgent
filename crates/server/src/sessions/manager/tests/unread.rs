@@ -4,7 +4,6 @@ use super::extra::mock_params;
 use super::*;
 use crate::sessions::CreateChildParams;
 use crate::sessions::live::LiveSession;
-use crate::storage::Store;
 use mesh_protocol::Session;
 use uuid::Uuid;
 

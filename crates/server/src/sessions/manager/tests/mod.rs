@@ -391,7 +391,6 @@ async fn pending_reads_only_live_actionable_requests() -> Result<(), Box<dyn std
 #[tokio::test]
 async fn small_history_pages_do_not_expose_overscanned_turns()
 -> Result<(), Box<dyn std::error::Error>> {
-    use crate::storage::Store;
     let h = harness().await?;
     let session = h
         .manager
@@ -429,7 +428,6 @@ async fn small_history_pages_do_not_expose_overscanned_turns()
 #[tokio::test]
 async fn stats_cache_uses_only_missing_ranges_and_never_counts_overlap_twice()
 -> Result<(), Box<dyn std::error::Error>> {
-    use crate::storage::Store;
     use mesh_protocol::{ContextResetKind, StreamChannel, TurnUsage};
     let h = harness().await?;
     let session = h

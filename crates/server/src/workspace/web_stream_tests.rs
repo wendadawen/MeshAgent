@@ -350,7 +350,8 @@ async fn closing_a_full_control_channel_discards_buffered_input_and_navigation()
             buttons: 1,
         }))
         .unwrap();
-        ctrl.try_send(CdpControl::Navigate(CdpNav::Reload)).unwrap();
+        ctrl.try_send(CdpControl::Navigate(WebCdpNavAction::Reload))
+            .unwrap();
         drop(ctrl);
         assert!(matches!(task.await.unwrap(), CdpLoopExit::Normal));
         let first = browser.next().await.unwrap().unwrap().into_text().unwrap();
@@ -485,7 +486,9 @@ async fn init_enables_drag_interception_supports_back_forward_and_unfreezes_dyna
         assert_eq!(next_image(&rx).await, "popup-live-jpeg");
 
         // 4. 后退与前进走原生 Page.getNavigationHistory -> Page.navigateToHistoryEntry。
-        ctrl.send(CdpControl::Navigate(CdpNav::Back)).await.unwrap();
+        ctrl.send(CdpControl::Navigate(WebCdpNavAction::Back))
+            .await
+            .unwrap();
         let hist_back = next_command(&mut browser, "Page.getNavigationHistory").await;
         send_json(
             &mut browser,
@@ -498,7 +501,7 @@ async fn init_enables_drag_interception_supports_back_forward_and_unfreezes_dyna
         let nav_back = next_command(&mut browser, "Page.navigateToHistoryEntry").await;
         assert_eq!(nav_back["params"]["entryId"], 10);
 
-        ctrl.send(CdpControl::Navigate(CdpNav::Forward))
+        ctrl.send(CdpControl::Navigate(WebCdpNavAction::Forward))
             .await
             .unwrap();
         let hist_fwd = next_command(&mut browser, "Page.getNavigationHistory").await;

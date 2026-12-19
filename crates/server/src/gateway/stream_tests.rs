@@ -1,9 +1,13 @@
 //! 网关连接握手、异常帧与并发撤权单元测试。
 
 use super::{handle_connection, request_id};
-use crate::gateway::tests::{TestChannel, encode_hello, next_frame, pair_link, test_app_state};
+use crate::gateway::tests::{
+    SendGate, TestChannel, connect, encode_hello, new_test_child, new_test_session, next_frame,
+    pair_link, pub_hub, send_hb, test_app_state, within, yield_turns,
+};
 use mesh_protocol::{ErrorCode, Event, HubScope, ServerFrame};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 #[test]
 fn extracts_id_only_from_request_frames() {
@@ -116,4 +120,106 @@ async fn inflight_limit_rejects_with_rate_limited_instead_of_session_busy()
     drop(writer);
     let _ = writer_task.await;
     Ok(())
+}
+
+#[tokio::test]
+async fn control_preempts_data_and_revocation_never_poisons_inflight_send() {
+    let (_dir, state) = test_app_state().await.unwrap();
+    let (admin, _) = pair_link(&state, "主端").await;
+    let (victim, token) = pair_link(&state, "受测端").await;
+    let gate = Arc::<SendGate>::default();
+    let (conn, in_tx, mut out, _) = connect(&state, Some(Arc::clone(&gate)), token, None).await;
+
+    gate.arm_next_event.store(true, Ordering::SeqCst);
+    pub_hub(&state, HubScope::Links).await;
+    within(gate.entered.notified()).await;
+    pub_hub(&state, HubScope::Mcps).await;
+    pub_hub(&state, HubScope::Settings).await;
+    send_hb(&in_tx, 77).await;
+    gate.release.notify_one();
+    let mut kinds = Vec::new();
+    for _ in 0..4 {
+        kinds.push(match next_frame(&mut out).await {
+            ServerFrame::Event { .. } => "ev",
+            ServerFrame::HeartbeatAck { ts: 77 } => "hb",
+            other => panic!("意外帧: {other:?}"),
+        });
+    }
+    assert_eq!(kinds, ["ev", "hb", "ev", "ev"]);
+
+    gate.arm_next_event.store(true, Ordering::SeqCst);
+    pub_hub(&state, HubScope::Links).await;
+    within(gate.entered.notified()).await;
+    pub_hub(&state, HubScope::Providers).await;
+    assert!(state.auth.revoke_link(&admin.id, &victim.id).await.unwrap());
+    yield_turns().await;
+    assert!(!gate.poisoned.load(Ordering::SeqCst));
+    gate.release.notify_one();
+    assert!(matches!(
+        next_frame(&mut out).await,
+        ServerFrame::Event { .. }
+    ));
+    assert!(
+        matches!(next_frame(&mut out).await, ServerFrame::Rejected { error } if error.code == ErrorCode::Unauthorized)
+    );
+    within(conn).await.unwrap();
+    assert!(out.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn welcome_visible_latest_seq_and_small_batch_catchup_with_heartbeat() {
+    let (_dir, state) = test_app_state().await.unwrap();
+    let (_, token) = pair_link(&state, "客户端").await;
+    let parent = new_test_session(&state).await;
+    let child = new_test_child(&state, &parent.id).await;
+    let (store, mut visible_seq, mut raw_seq) = (state.store.as_ref(), 0, 0);
+    for i in 0..20 {
+        let ev = Event::TextDelta {
+            text: format!("v{i}"),
+        };
+        visible_seq = store.append_event(Some(&parent.id), ev).await.unwrap().seq;
+    }
+    for i in 0..3 {
+        let ev = Event::TextDelta {
+            text: format!("c{i}"),
+        };
+        raw_seq = store.append_event(Some(&child.id), ev).await.unwrap().seq;
+    }
+    let recent = store.list_recent_events(None, 3).await.unwrap();
+    let seqs: Vec<u64> = recent.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, vec![raw_seq, raw_seq - 1, raw_seq - 2]);
+    let prev = store.list_recent_events(Some(seqs[2]), 2).await.unwrap();
+    assert!(prev.len() == 2 && prev[0].seq > prev[1].seq && prev[0].seq < seqs[2]);
+
+    let (c1, in1, mut out1, w1) = connect(&state, None, token.clone(), Some(visible_seq)).await;
+    assert_eq!(w1, visible_seq);
+    send_hb(&in1, 11).await;
+    assert!(matches!(
+        next_frame(&mut out1).await,
+        ServerFrame::HeartbeatAck { ts: 11 }
+    ));
+    let live_seq = pub_hub(&state, HubScope::Settings).await;
+    assert!(
+        matches!(next_frame(&mut out1).await, ServerFrame::Event { envelope } if envelope.seq == live_seq)
+    );
+    drop(in1);
+    within(c1).await.unwrap();
+
+    let gate = Arc::<SendGate>::default();
+    gate.arm_next_event.store(true, Ordering::SeqCst);
+    let (c2, in2, mut out2, w2) = connect(&state, Some(Arc::clone(&gate)), token, Some(0)).await;
+    assert_eq!(w2, live_seq);
+    within(gate.entered.notified()).await;
+    send_hb(&in2, 99).await;
+    gate.release.notify_one();
+    let mut before_ack = 0usize;
+    while !matches!(
+        next_frame(&mut out2).await,
+        ServerFrame::HeartbeatAck { ts: 99 }
+    ) {
+        before_ack += 1;
+    }
+    assert!(before_ack <= 2, "前置事件过多: {before_ack}");
+    drop(in2);
+    within(c2).await.unwrap();
 }

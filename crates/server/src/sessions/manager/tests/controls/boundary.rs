@@ -10,7 +10,6 @@ use uuid::Uuid;
 use super::super::extra::mock_params;
 use super::{TestResult, question_manager, spawn_child, start_blocked, wait_done, wait_ev};
 use crate::sessions::{CreateChildParams, SessionError};
-use crate::storage::Store;
 
 #[tokio::test]
 async fn interrupt_owned_child_rechecks_ownership_and_isolates_unrelated() -> TestResult {

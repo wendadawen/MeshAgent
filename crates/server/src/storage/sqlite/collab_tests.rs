@@ -1,4 +1,4 @@
-use super::tests::sample_session;
+use super::test_support::{TempDir, append_text, sample_session, sample_turn};
 use super::*;
 use mesh_protocol::{
     CollabTurn,
@@ -27,20 +27,9 @@ fn turn(
     round: u32,
     status: CollabTurnStatus,
 ) -> CollabTurn {
-    CollabTurn {
-        turn_id: id.to_owned(),
-        parent_id: parent_id.to_owned(),
-        child_id: child_id.to_owned(),
-        round,
-        status,
-        start_seq: None,
-        end_seq: None,
-        summary: Some("不应落盘的摘要".into()),
-        error: None,
-        handled_at: None,
-        created_at: 100 + i64::from(round),
-        finished_at: None,
-    }
+    let mut t = sample_turn(id, parent_id, child_id, round, status);
+    t.summary = Some("不应落盘的摘要".into());
+    t
 }
 
 async fn seed(store: &SqliteStore, rows: &[(&str, Option<&str>, bool)]) -> Result<(), StoreError> {
@@ -70,11 +59,6 @@ async fn range_seqs(
             .list_session_events_range(cid, start, end, limit)
             .await?,
     ))
-}
-
-async fn append_text(store: &SqliteStore, session_id: &str, text: &str) -> Result<u64, StoreError> {
-    let ev = Event::TextDelta { text: text.into() };
-    Ok(store.append_event(Some(session_id), ev).await?.seq)
 }
 
 #[tokio::test]
@@ -344,8 +328,8 @@ async fn list_session_events_range_supports_bounds_and_pagination() -> Result<()
 #[tokio::test]
 async fn auto_continue_paused_and_restart_preserve_unhandled_terminal_turns()
 -> Result<(), StoreError> {
-    let dir = std::env::temp_dir().join(format!("mesh-collab-restart-{}", uuid::Uuid::new_v4()));
-    let store = SqliteStore::open(&dir).await?;
+    let dir = TempDir::new("collab-restart")?;
+    let store = SqliteStore::open(dir.path()).await?;
     let mut parent = session("p1", None, false);
     store.save_session(&parent).await?;
     seed(
@@ -405,12 +389,17 @@ async fn auto_continue_paused_and_restart_preserve_unhandled_terminal_turns()
     running_fixed_end.start_seq = Some(c1_s1);
     running_fixed_end.end_seq = Some(c1_s2);
     store.upsert_collab_turn(&running_fixed_end).await?;
+
+    let mut pre_handled = turn("t-prehandled", "p1", "c1", 5, Running);
+    pre_handled.handled_at = Some(111);
+    store.upsert_collab_turn(&pre_handled).await?;
     drop(store);
 
     // 模拟 Hub 重启：即使 sessions 全是 Idle，也必须闭合遗留 Running 轮次，
-    // 重启中断同步标为已处理，但保留已有未处理终态和 auto_continue_paused。
-    let reopened = SqliteStore::open(&dir).await?;
+    // 重启中断同步标为已处理（已带 handled_at 的不覆写），重复调用幂等，保留已有未处理终态和暂停标记。
+    let reopened = SqliteStore::open(dir.path()).await?;
     assert!(reopened.reset_busy_sessions(900).await?.is_empty());
+    assert!(reopened.reset_busy_sessions(950).await?.is_empty());
     assert!(reopened.is_auto_continue_paused("p1").await?);
     let _post_empty = append_text(&reopened, "c-empty", "after-restart").await?;
 
@@ -435,6 +424,9 @@ async fn auto_continue_paused_and_restart_preserve_unhandled_terminal_turns()
         ),
         (Interrupted, Some(c1_direct), Some(900), Some(900))
     );
+
+    let t_pre = find("t-prehandled")?;
+    assert_eq!((t_pre.status, t_pre.handled_at), (Interrupted, Some(111)));
 
     let t_noev = find("t-run-noev")?;
     assert_eq!((t_noev.status, t_noev.end_seq), (Interrupted, Some(99)));
@@ -468,32 +460,5 @@ async fn auto_continue_paused_and_restart_preserve_unhandled_terminal_turns()
 
     assert!(reopened.set_auto_continue_paused("p1", false).await?);
     assert!(!reopened.is_auto_continue_paused("p1").await?);
-
-    drop(reopened);
-    let _ = tokio::fs::remove_dir_all(&dir).await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn restart_settles_running_turns_without_reopening_handled_ones() -> Result<(), StoreError> {
-    let store = SqliteStore::open_in_memory().await?;
-    seed(&store, &[("p", None, false), ("c", Some("p"), false)]).await?;
-    for (id, round, handled_at) in [("new", 1, None), ("old", 2, Some(111))] {
-        let mut row = turn(id, "p", "c", round, Running);
-        row.handled_at = handled_at;
-        store.upsert_collab_turn(&row).await?;
-    }
-    store.reset_busy_sessions(222).await?;
-    store.reset_busy_sessions(333).await?;
-    assert!(store.list_collab_turns("p", None, true).await?.is_empty());
-    let all = store.list_collab_turns("p", None, false).await?;
-    assert_eq!(all.len(), 2);
-    for row in all {
-        assert_eq!(row.status, Interrupted);
-        assert_eq!(
-            row.handled_at,
-            Some(if row.turn_id == "old" { 111 } else { 222 })
-        );
-    }
     Ok(())
 }

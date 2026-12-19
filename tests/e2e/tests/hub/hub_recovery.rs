@@ -155,7 +155,7 @@ async fn mark_session_running(
     data_dir: &Path,
     session_id: &str,
 ) -> Result<(mesh_server::storage::SqliteStore, u64), String> {
-    use mesh_server::storage::{SqliteStore, Store};
+    use mesh_server::storage::SqliteStore;
     let store = SqliteStore::open(data_dir)
         .await
         .map_err(|err| err.to_string())?;
@@ -178,7 +178,6 @@ async fn assert_running_untouched(
     session_id: &str,
     expected_seq: u64,
 ) -> Result<(), String> {
-    use mesh_server::storage::Store;
     assert_eq!(
         store.latest_seq().await.map_err(|err| err.to_string())?,
         expected_seq

@@ -126,7 +126,7 @@ fn take_next_prefers_promoted_then_user_queue_then_merged_system_wakes() {
 async fn wake_while_busy_defers_auto_compact_rebuild_until_idle()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::sessions::SessionManager;
-    use crate::storage::{SqliteStore, Store};
+    use crate::storage::SqliteStore;
     use std::collections::BTreeMap;
     let root = std::env::temp_dir().join(format!("mesh-live-{}", uuid::Uuid::new_v4()));
     tokio::fs::create_dir_all(&root).await?;
@@ -211,7 +211,7 @@ fn finish_turn_state_clears_stale_watermark_only_when_compaction_actually_happen
 async fn dirty_driver_is_kept_by_prepare_and_retired_with_offline_snapshot_by_ensure()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::sessions::SessionManager;
-    use crate::storage::{SqliteStore, Store};
+    use crate::storage::SqliteStore;
     let root = std::env::temp_dir().join(format!("mesh-live-{}", uuid::Uuid::new_v4()));
     tokio::fs::create_dir_all(&root).await?;
     let store = Arc::new(SqliteStore::open_in_memory().await?);
