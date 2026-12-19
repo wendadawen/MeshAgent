@@ -3,9 +3,6 @@
 //! 通过 Tauri 独立自定义协议 `meshpreview://` 提供响应，避免 `blob:` iframe 继承主窗口的严格 CSP
 //! 导致单文件 HTML 报表中的内联 `<script>` 被静默拦截；同时附带独立断网沙箱 CSP，主窗口安全边界零降级。
 
-#[path = "html_preview_lexer.rs"]
-mod lexer;
-
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
@@ -125,41 +122,121 @@ fn extract_preview_path(raw: &str) -> &str {
     }
 }
 
-/// 将轻量预览桥接脚本注入 HTML 文档并剔除 `<meta http-equiv="refresh">` 自动跳转。
+/// 将轻量预览桥接脚本注入 HTML 文档头部。
 ///
-/// 严格按 HTML5 词法规则跳过注释、假注释、原始文本标签（含 `<script>` 双重转义态）与 `<template>`，
-/// 保留开头 `<!doctype ...>` 与 `<html ...>` 属性。
+/// 仅扫描文档最前缀的 BOM、空白/注释、`<!doctype ...>`、`<html ...>` 与 `<head ...>`，
+/// 既保留标准模式与 `<html>` 属性，又天然免疫正文、注释与 `<script>` 内的伪标签干扰；
+/// 外部导航拦截由宿主 Tauri CSP 的 `frame-src` 与 `HTML_PREVIEW_CSP` 响应头原生兜底。
 pub fn inject_preview_bridge(html: &str) -> String {
-    let scan = lexer::scan_html(html);
-    let insert_at = scan.insert_at;
+    let insert_at = find_bridge_insert_pos(html);
     let mut out = String::with_capacity(html.len() + HTML_PREVIEW_BRIDGE_SCRIPT.len());
-    let mut cursor = 0usize;
-    let mut inserted = false;
-
-    for range in scan.strip_ranges {
-        if !inserted && insert_at <= range.start {
-            out.push_str(&html[cursor..insert_at]);
-            out.push_str(HTML_PREVIEW_BRIDGE_SCRIPT);
-            out.push_str(&html[insert_at..range.start]);
-            inserted = true;
-        } else {
-            out.push_str(&html[cursor..range.start]);
-            if !inserted && insert_at <= range.end {
-                out.push_str(HTML_PREVIEW_BRIDGE_SCRIPT);
-                inserted = true;
-            }
-        }
-        cursor = range.end;
-    }
-
-    if !inserted {
-        out.push_str(&html[cursor..insert_at]);
-        out.push_str(HTML_PREVIEW_BRIDGE_SCRIPT);
-        out.push_str(&html[insert_at..]);
-    } else {
-        out.push_str(&html[cursor..]);
-    }
+    out.push_str(&html[..insert_at]);
+    out.push_str(HTML_PREVIEW_BRIDGE_SCRIPT);
+    out.push_str(&html[insert_at..]);
     out
+}
+
+fn find_bridge_insert_pos(html: &str) -> usize {
+    let bytes = html.as_bytes();
+    let mut pos = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
+    let mut insert_at = pos;
+
+    pos = skip_ws_and_comments(bytes, pos);
+    if let Some(after) = match_doctype(bytes, pos) {
+        insert_at = after;
+        pos = skip_ws_and_comments(bytes, after);
+    }
+    if let Some(after) = match_open_tag(bytes, pos, b"html") {
+        insert_at = after;
+        pos = skip_ws_and_comments(bytes, after);
+    }
+    if let Some(after) = match_open_tag(bytes, pos, b"head") {
+        insert_at = after;
+    }
+    insert_at
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
+    loop {
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+            pos += 1;
+        }
+        if !bytes[pos..].starts_with(b"<!--") {
+            return pos;
+        }
+        let body = pos + 4;
+        if bytes[body..].starts_with(b">") {
+            pos = body + 1;
+        } else if bytes[body..].starts_with(b"->") {
+            pos = body + 2;
+        } else if let Some(end) = find_comment_end(bytes, body) {
+            pos = end;
+        } else {
+            return bytes.len();
+        }
+    }
+}
+
+fn find_comment_end(bytes: &[u8], mut i: usize) -> Option<usize> {
+    while i + 2 < bytes.len() {
+        if bytes[i..].starts_with(b"-->") {
+            return Some(i + 3);
+        }
+        if bytes[i..].starts_with(b"--!>") {
+            return Some(i + 4);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn match_doctype(bytes: &[u8], pos: usize) -> Option<usize> {
+    let rest = bytes.get(pos..)?;
+    if rest.len() < 9 || !rest[..9].eq_ignore_ascii_case(b"<!doctype") {
+        return None;
+    }
+    if let Some(&next) = rest.get(9)
+        && !matches!(next, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'>')
+    {
+        return None;
+    }
+    let gt = rest.iter().position(|&b| b == b'>')?;
+    Some(pos + gt + 1)
+}
+
+fn match_open_tag(bytes: &[u8], pos: usize, name: &[u8]) -> Option<usize> {
+    let rest = bytes.get(pos..)?;
+    if rest.first().copied() != Some(b'<') || rest.len() <= name.len() + 1 {
+        return None;
+    }
+    if !rest[1..1 + name.len()].eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let boundary = rest[1 + name.len()];
+    if !matches!(
+        boundary,
+        b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'/' | b'>'
+    ) {
+        return None;
+    }
+    let mut i = pos + 1 + name.len();
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i + 1),
+            None => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// 注册成功后的预览句柄。
