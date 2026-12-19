@@ -135,7 +135,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: target/release
-          key: target-mac-v5-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/**/src/**', 'clients/desktop/src-tauri/src/**', 'clients/desktop/src-tauri/build.rs', 'clients/desktop/src-tauri/tauri.conf.json', 'clients/desktop/src-tauri/icons/**', 'clients/desktop/src-tauri/capabilities/**', 'crates/*/Cargo.toml', 'clients/desktop/src-tauri/Cargo.toml') }}
+          key: target-mac-v5-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'crates/**/src/**', 'clients/desktop/src-tauri/src/**', 'clients/desktop/src-tauri/build.rs', 'clients/desktop/src-tauri/tauri.conf.json', 'clients/desktop/src-tauri/icons/**', 'clients/desktop/src-tauri/capabilities/**', 'crates/*/Cargo.toml', 'clients/desktop/src-tauri/Cargo.toml') }}
           restore-keys: |
             target-mac-v5-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
       - uses: actions/setup-node@v4
@@ -211,7 +211,7 @@ jobs:
           path: |
             target/x86_64-unknown-linux-musl/release
             target/release
-          key: target-relay-v3-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/transport/**/src/**', 'crates/transport/Cargo.toml', 'crates/transport/wss-relay/Cargo.toml') }}
+          key: target-relay-v3-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'crates/transport/**/src/**', 'crates/transport/Cargo.toml', 'crates/transport/wss-relay/Cargo.toml') }}
           restore-keys: |
             target-relay-v3-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
       - name: 编译静态二进制并上传
@@ -291,7 +291,7 @@ jobs:
             target/aarch64-linux-android/release
             target/release
             clients/mobile/src-tauri/gen/android
-          key: target-android-v7-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/protocol/src/**', 'crates/transport/src/**', 'crates/connector/src/**', 'crates/updater/src/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/icons/**', 'clients/mobile/src-tauri/capabilities/**', 'clients/mobile/android-src/**', 'clients/mobile/scripts/patch-android-manifest.mjs', 'crates/protocol/Cargo.toml', 'crates/transport/Cargo.toml', 'crates/connector/Cargo.toml', 'crates/updater/Cargo.toml', 'clients/mobile/src-tauri/Cargo.toml', 'clients/package-lock.json') }}
+          key: target-android-v7-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'crates/protocol/src/**', 'crates/transport/src/**', 'crates/connector/src/**', 'crates/updater/src/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/icons/**', 'clients/mobile/src-tauri/capabilities/**', 'clients/mobile/android-src/**', 'clients/mobile/scripts/patch-android-manifest.mjs', 'crates/protocol/Cargo.toml', 'crates/transport/Cargo.toml', 'crates/connector/Cargo.toml', 'crates/updater/Cargo.toml', 'clients/mobile/src-tauri/Cargo.toml', 'clients/package-lock.json') }}
           restore-keys: |
             target-android-v7-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
       - uses: actions/cache@v4
@@ -340,7 +340,7 @@ jobs:
 
           # 并发构建前端与准备 Android 原生工程；仅当缓存未命中或配置/权限/图标变化时重新 init（跳过 3 个无用架构）与生成图标
           GEN_DIR="clients/mobile/src-tauri/gen/android"
-          CONF_HASH=$(find clients/mobile/src-tauri/tauri.conf.json clients/mobile/src-tauri/icons clients/mobile/src-tauri/capabilities clients/mobile/src-tauri/Cargo.toml Cargo.lock clients/package-lock.json -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')
+          CONF_HASH=$(find clients/mobile/src-tauri/tauri.conf.json clients/mobile/src-tauri/icons clients/mobile/src-tauri/capabilities clients/mobile/src-tauri/Cargo.toml clients/mobile/android-src clients/mobile/scripts/patch-android-manifest.mjs Cargo.lock clients/package-lock.json -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')
           (
             if [ ! -f "$GEN_DIR/app/build.gradle.kts" ] || [ "$(cat "$GEN_DIR/.mesh-init-stamp" 2>/dev/null || true)" != "$CONF_HASH" ]; then
               rm -rf "$GEN_DIR"

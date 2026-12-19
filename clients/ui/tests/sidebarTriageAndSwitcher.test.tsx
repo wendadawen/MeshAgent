@@ -397,17 +397,23 @@ describe("顶栏待处理分诊、Mod+K 快切、Ctrl+Tab 乒乓与工作区最�
     expect(selectSpy).not.toHaveBeenCalled();
     fireEvent.compositionEnd(input);
 
-    // 按目录过滤并回车跳转。
+    // 按目录过滤并验证父组件重绘传入新内联 onClose 不清空查询词，再回车跳转。
     fireEvent.change(input, { target: { value: "gamma" } });
+    view.rerender(<QuickSwitcher open onClose={() => onClose()} />);
+    expect((view.getByLabelText("搜索会话") as HTMLInputElement).value).toBe("gamma");
     fireEvent.keyDown(input, { key: "Enter" });
     expect(selectSpy).toHaveBeenCalledWith("s3");
     expect(onClose).toHaveBeenCalledTimes(1);
-
-    // 重新打开后按 Esc 取消：不跳转且归还焦点。
+    // 选定会话后关闭弹层：不得把焦点强行拉回触发按钮。
     view.rerender(<QuickSwitcher open={false} onClose={onClose} />);
+    expect(document.activeElement).not.toBe(trigger);
+
+    // 重新打开后按 Esc 取消：不跳转且关闭后归还焦点。
     trigger.focus();
     view.rerender(<QuickSwitcher open onClose={onClose} />);
     fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(2);
+    view.rerender(<QuickSwitcher open={false} onClose={onClose} />);
     expect(document.activeElement).toBe(trigger);
     trigger.remove();
   });

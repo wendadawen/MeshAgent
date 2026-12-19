@@ -229,13 +229,14 @@ describe("工作区套件、提问卡片与服务日志", () => {
     });
     await view.findByText("https://docs.example.com/");
 
-    // rootB 的独立网页标签不受 rootA 关闭浏览器影响。
+    // rootB 的独立网页标签不受 rootA 关闭浏览器影响，且绝不串入 rootA 顶栏。
     await bridge!.invoke(hubId, {
       type: "web_cdp_new_tab",
       port: 9222,
       url: "https://b.example.com/",
       session_id: rootB.id,
     });
+    expect(view.queryByText("https://b.example.com/")).toBeNull();
 
     // 点击「关闭全部网页并退出浏览器」仅清空 rootA 标签并切回文件页。
     fireEvent.click(view.getByTitle("关闭全部网页并退出浏览器"));
@@ -244,6 +245,32 @@ describe("工作区套件、提问卡片与服务日志", () => {
       expect(view.queryByText("https://docs.example.com/")).toBeNull();
       expect(useMesh.getState().panels[rootA.id]?.tabs).toEqual([]);
     });
+
+    // 即使随后收到 web_targets_changed 触发 syncFromHub 回流刷新，rootA 也绝不吞入 rootB 的网页标签。
+    const invokeSpy = vi.spyOn(bridge!, "invoke");
+    act(() => {
+      emitWorkspaceEvent({
+        seq: 0,
+        ts: Date.now(),
+        session_id: rootA.id,
+        event: {
+          type: "web_targets_changed",
+          owner_id: rootA.id,
+          active_target_id: null,
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(
+        invokeSpy.mock.calls.some(
+          ([, cmd]) => cmd.type === "web_cdp_targets" && cmd.session_id === rootA.id,
+        ),
+      ).toBe(true);
+    });
+    invokeSpy.mockRestore();
+    expect(useMesh.getState().panels[rootA.id]?.tabs).toEqual([]);
+    expect(view.queryByText("https://b.example.com/")).toBeNull();
+
     const bTargets = await bridge!.invoke(hubId, {
       type: "web_cdp_targets",
       port: 9222,

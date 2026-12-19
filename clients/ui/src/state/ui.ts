@@ -1,6 +1,12 @@
 // 只存在本 Link 内存里的界面状态操作：输入草稿、右侧工作区、视图切换。
 
-import { EMPTY_DRAFT, prependHubDraft, type NewChatDraft } from "./drafts";
+import {
+  EMPTY_DRAFT,
+  persistHubDraft,
+  prependHubDraft,
+  syncHubDraftText,
+  type NewChatDraft,
+} from "./drafts";
 import { isNarrowViewport } from "./format";
 import { usePrefs } from "./prefs";
 import { writeNativeClipboard } from "./rpc";
@@ -18,7 +24,10 @@ export function updateNewChat(key: string, patch: Partial<Omit<NewChatDraft, "ke
 
 export function setDraft(sessionId: string, draft: Draft) {
   const next: Draft = { text: draft.text, images: draft.images };
-  useMesh.setState((s) => ({ drafts: { ...s.drafts, [sessionId]: next } }));
+  useMesh.setState((s) => {
+    persistHubDraft(s.hubId, sessionId, next.text);
+    return { drafts: { ...s.drafts, [sessionId]: next } };
+  });
 }
 
 /** 仅同步草稿文本（值未变化时返回原引用，避免无意义的全局订阅扇出）。 */
@@ -26,6 +35,7 @@ export function syncDraftText(sessionId: string, text: string) {
   useMesh.setState((s) => {
     const cur = s.drafts[sessionId];
     if ((cur?.text ?? "") === text) return s;
+    persistHubDraft(s.hubId, sessionId, text);
     return {
       drafts: {
         ...s.drafts,
@@ -33,6 +43,11 @@ export function syncDraftText(sessionId: string, text: string) {
       },
     };
   });
+}
+
+/** 按归属 Hub 同步草稿文本（供切 Hub 或卸载时向旧 Hub 刷入防抖窗口内未落盘的末段输入）。 */
+export function syncDraftTextForHub(hubId: string | null, sessionId: string, text: string) {
+  useMesh.setState((s) => syncHubDraftText(s, hubId, sessionId, text));
 }
 
 export function prependDraftForHub(
@@ -259,13 +274,16 @@ export function openLightbox(src: string | null) {
 
 /** 填入草稿并让输入框获得焦点（空会话的建议用）。 */
 export function fillComposer(sessionId: string, text: string) {
-  useMesh.setState((s) => ({
-    drafts: {
-      ...s.drafts,
-      [sessionId]: { text, images: s.drafts[sessionId]?.images ?? EMPTY_DRAFT.images },
-    },
-    focusTick: s.focusTick + 1,
-  }));
+  useMesh.setState((s) => {
+    persistHubDraft(s.hubId, sessionId, text);
+    return {
+      drafts: {
+        ...s.drafts,
+        [sessionId]: { text, images: s.drafts[sessionId]?.images ?? EMPTY_DRAFT.images },
+      },
+      focusTick: s.focusTick + 1,
+    };
+  });
 }
 
 /** 跨端剪贴板写入：Android 优先走原生 ClipboardManager，其余平台走 Clipboard API 并自动回退到隐藏 textarea。 */

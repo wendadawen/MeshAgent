@@ -33,7 +33,7 @@ interface MockRunnerDeps {
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export function createMockRunner({ find, need, patch, push, queues, setQueue }: MockRunnerDeps) {
-  let queueSeq = 0;
+  let itemSeq = 0;
   const runs = new Map<string, MockRun>();
 
   const stop = (sid: string): boolean => {
@@ -73,7 +73,8 @@ export function createMockRunner({ find, need, patch, push, queues, setQueue }: 
 
   async function turn(sid: string, text: string) {
     const started = Date.now();
-    const turnId = `t${started}`;
+    itemSeq += 1;
+    const turnId = `t${started}-${itemSeq}`;
     const run: MockRun = {
       turnId,
       stopped: false,
@@ -88,8 +89,9 @@ export function createMockRunner({ find, need, patch, push, queues, setQueue }: 
 
     let ok = true;
     if (!run.stopped && find(sid)?.permission === "ask") {
+      itemSeq += 1;
       const req = {
-        id: `ap${started}`,
+        id: `ap${started}-${itemSeq}`,
         session_id: sid,
         tool_name: "shell",
         summary: "ls -la",
@@ -114,8 +116,9 @@ export function createMockRunner({ find, need, patch, push, queues, setQueue }: 
       });
     }
     if (!run.stopped && text.includes("问我")) {
+      itemSeq += 1;
       const req = {
-        id: `q${started}`,
+        id: `q${started}-${itemSeq}`,
         session_id: sid,
         items: DEMO_QUESTION_ITEMS,
         deferred: false,
@@ -180,8 +183,8 @@ export function createMockRunner({ find, need, patch, push, queues, setQueue }: 
       push(sid, { type: "user_steered", turn_id: run.turnId, text, images });
       return { type: "message_accepted", queued: false, queue_id: null };
     }
-    queueSeq += 1;
-    const item = { id: `q${Date.now()}-${queueSeq}`, text, images, queued_at: Date.now() };
+    itemSeq += 1;
+    const item = { id: `q${Date.now()}-${itemSeq}`, text, images, queued_at: Date.now() };
     setQueue(sid, [...(queues.get(sid) ?? []), item]);
     return { type: "message_accepted", queued: true, queue_id: item.id };
   }

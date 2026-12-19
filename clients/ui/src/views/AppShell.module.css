@@ -153,7 +153,7 @@
 
 .app[data-panel] .panel {
   border-left-color: var(--color-line);
-  transform: translateX(0);
+  transform: none;
   visibility: visible;
   transition:
     transform 0.26s var(--ease-spring),
@@ -335,7 +335,7 @@
 }
 
 /* 子预览全屏覆盖时解除面板裁切与堆叠上下文限制，让 position: fixed 覆满视口且不压过 body Portal 浮层。 */
-.panel[data-fullscreen-child],
+.app[data-panel] .panel[data-fullscreen-child],
 .app[data-narrow] .panel[data-fullscreen-child] {
   z-index: auto;
   overflow: visible;

@@ -83,15 +83,15 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
   const canOpenPage = (p: Page) =>
     !LINK_IDENTITY_PAGES.has(p) || currentLink !== null || (p === "host" && localStopped);
   const pageAllowed = page === null || canOpenPage(page);
+  const activePage = page !== null && pageAllowed ? page : null;
   useEffect(() => {
     if (page !== null && !pageAllowed) {
       setPage(null);
     }
   }, [page, pageAllowed]);
   const visibleHubPages = HUB_PAGES.filter(([k]) => canOpenPage(k));
-  const rawCurrent: Page = page ?? "general";
-  const current: Page = canOpenPage(rawCurrent) ? rawCurrent : "general";
-  const showContent = !props.narrow || (page !== null && pageAllowed);
+  const current: Page = activePage ?? "general";
+  const showContent = !props.narrow || activePage !== null;
 
   const go = (next: Page) => {
     setPage(next);
@@ -99,7 +99,7 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
   };
   const back = () => {
     if (agent) setAgent(null);
-    else if (props.narrow && page) setPage(null);
+    else if (props.narrow && activePage) setPage(null);
     else useMesh.setState({ mode: "chat", narrowView: "list" });
   };
   const navButton = ([key, label, icon]: [Page, string, IconName]) => (
@@ -157,14 +157,14 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
           </IconButton>
         ) : null}
         <span className={styles.topTitle}>
-          {props.narrow && page
+          {props.narrow && activePage
             ? current === "agents" && agent
               ? (VENDOR_NAME[agent as keyof typeof VENDOR_NAME] ?? agent)
               : TITLES[current]
             : "设置"}
         </span>
       </header>
-      <div className={props.narrow && page ? `${styles.body} ${styles.sub}` : styles.body}>
+      <div className={props.narrow && activePage ? `${styles.body} ${styles.sub}` : styles.body}>
         <nav className={styles.nav}>
           <div className={styles.navHead}>Link</div>
           {LINK_PAGES.map(navButton)}

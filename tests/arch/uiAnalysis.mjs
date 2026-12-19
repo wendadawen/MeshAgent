@@ -1,5 +1,9 @@
 // TypeScript AST/词法静态分析（类型纪律、Zustand selector 稳定性、JSX 样式与调用）。
 
+import { scanTsFallback, scanTsSource } from "./tsScanner.mjs";
+
+export { scanTsSource };
+
 const UNSTABLE_ARRAY_METHODS = new Set([
   "filter",
   "map",
@@ -17,181 +21,6 @@ const UNSTABLE_ARRAY_STATICS = new Set(["from", "of"]);
 const UNSTABLE_CTORS = new Set(["Map", "Set", "Array", "Object"]);
 const ZUSTAND_HOOKS = new Set(["useMesh", "usePrefs", "useUpdater"]);
 
-function maskRangePreservingNewlines(chars, start, end) {
-  for (let i = start; i < end; i += 1) {
-    if (chars[i] !== "\n" && chars[i] !== "\r") chars[i] = " ";
-  }
-}
-
-/**
- * 扫描 TS/JS 源码：有 TypeScript 时先用 AST 精准掩码字符串/正则/模板文本/JSX 文本，
- * 再用官方 `ts.createScanner` 一次性收集全部注释（含空块内注释与正则后注释）；
- * 无 TypeScript 时退回轻量词法扫描，同时保留 `noComments`（含字符串原文）避免误报。
- */
-export function scanTsSource(source, relPath = "file.ts", ts = null) {
-  if (ts) {
-    const isTsx = relPath.endsWith(".tsx");
-    const kind = isTsx ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-    const variant = isTsx ? ts.LanguageVariant.JSX : ts.LanguageVariant.Standard;
-    const sf = ts.createSourceFile(relPath, source, ts.ScriptTarget.Latest, true, kind);
-    const literalChars = source.split("");
-    const visitLiterals = (node) => {
-      if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
-        maskRangePreservingNewlines(literalChars, node.getStart(sf) + 1, node.end - 1);
-        return;
-      }
-      if (
-        ts.isRegularExpressionLiteral(node) ||
-        ts.isJsxText(node) ||
-        ts.isTemplateHead(node) ||
-        ts.isTemplateMiddle(node) ||
-        ts.isTemplateTail(node)
-      ) {
-        maskRangePreservingNewlines(literalChars, node.getStart(sf), node.end);
-        return;
-      }
-      ts.forEachChild(node, visitLiterals);
-    };
-    visitLiterals(sf);
-
-    const maskedForScan = literalChars.join("");
-    const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, variant, maskedForScan);
-    const comments = [];
-    const noCommentChars = source.split("");
-    const codeChars = literalChars;
-    let tok = scanner.scan();
-    while (tok !== ts.SyntaxKind.EndOfFileToken) {
-      if (
-        tok === ts.SyntaxKind.SingleLineCommentTrivia ||
-        tok === ts.SyntaxKind.MultiLineCommentTrivia
-      ) {
-        const start = scanner.getTokenStart();
-        const end = scanner.getTextPos();
-        comments.push(source.slice(start, end));
-        maskRangePreservingNewlines(noCommentChars, start, end);
-        maskRangePreservingNewlines(codeChars, start, end);
-      }
-      tok = scanner.scan();
-    }
-    return { code: codeChars.join(""), noComments: noCommentChars.join(""), comments };
-  }
-
-  return scanTsFallback(source);
-}
-
-/** 纯 Node 降级词法扫描：同时产出剥注释+字符串（code）与仅剥注释（noComments）。 */
-function scanTsFallback(source) {
-  let code = "";
-  let noComments = "";
-  const comments = [];
-  const tplDepths = [];
-  let i = 0;
-  const n = source.length;
-  while (i < n) {
-    const ch = source[i];
-    const next = source[i + 1];
-    if (ch === "/" && next === "/") {
-      const nl = source.indexOf("\n", i + 2);
-      const end = nl === -1 ? n : nl;
-      comments.push(source.slice(i, end));
-      code += " ";
-      noComments += " ";
-      i = end;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      const endIdx = source.indexOf("*/", i + 2);
-      const end = endIdx === -1 ? n : endIdx + 2;
-      const seg = source.slice(i, end);
-      comments.push(seg);
-      const blank = seg.replace(/[^\n]/g, "") || " ";
-      code += blank;
-      noComments += blank;
-      i = end;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      let p = i + 1;
-      while (p < n) {
-        if (source[p] === "\\") p += 2;
-        else if (source[p] === ch) {
-          p += 1;
-          break;
-        } else p += 1;
-      }
-      code += `${ch}${ch}`;
-      noComments += source.slice(i, p);
-      i = p;
-      continue;
-    }
-    if (ch === "`") {
-      code += "`";
-      noComments += "`";
-      i += 1;
-      while (i < n) {
-        if (source[i] === "\\") {
-          noComments += source.slice(i, i + 2);
-          i += 2;
-        } else if (source[i] === "$" && source[i + 1] === "{") {
-          tplDepths.push(0);
-          code += "${";
-          noComments += "${";
-          i += 2;
-          break;
-        } else if (source[i] === "`") {
-          code += "`";
-          noComments += "`";
-          i += 1;
-          break;
-        } else {
-          if (source[i] === "\n") code += "\n";
-          noComments += source[i];
-          i += 1;
-        }
-      }
-      continue;
-    }
-    if (tplDepths.length > 0) {
-      if (ch === "{") tplDepths[tplDepths.length - 1] += 1;
-      else if (ch === "}") {
-        if (tplDepths[tplDepths.length - 1] === 0) {
-          tplDepths.pop();
-          code += "}";
-          noComments += "}";
-          i += 1;
-          while (i < n) {
-            if (source[i] === "\\") {
-              noComments += source.slice(i, i + 2);
-              i += 2;
-            } else if (source[i] === "$" && source[i + 1] === "{") {
-              tplDepths.push(0);
-              code += "${";
-              noComments += "${";
-              i += 2;
-              break;
-            } else if (source[i] === "`") {
-              code += "`";
-              noComments += "`";
-              i += 1;
-              break;
-            } else {
-              if (source[i] === "\n") code += "\n";
-              noComments += source[i];
-              i += 1;
-            }
-          }
-          continue;
-        }
-        tplDepths[tplDepths.length - 1] -= 1;
-      }
-    }
-    code += ch;
-    noComments += ch;
-    i += 1;
-  }
-  return { code, noComments, comments };
-}
-
 /** 校验 TypeScript 类型纪律（禁止 any 与 @ts-ignore/@ts-expect-error/@ts-nocheck），优先走 TS AST + Scanner。 */
 export function checkTsDiscipline(content, relPath, fail, ts = null) {
   if (ts) {
@@ -204,10 +33,11 @@ export function checkTsDiscipline(content, relPath, fail, ts = null) {
         hasAny = true;
         return;
       }
-      // `interface X extends any` / `class C extends any` 中 heritage clause 表达式被解析为 Identifier
+      // `interface X extends any` / `class C extends (any)` 中 heritage clause 表达式被解析为 Identifier 或括弧表达式
       if (ts.isHeritageClause(node)) {
         for (const t of node.types) {
-          if (ts.isIdentifier(t.expression) && t.expression.text === "any") {
+          const expr = unwrapTsExpr(ts, t.expression);
+          if (expr && ts.isIdentifier(expr) && expr.text === "any") {
             hasAny = true;
             return;
           }
@@ -229,7 +59,7 @@ export function checkTsDiscipline(content, relPath, fail, ts = null) {
   const { code, comments } = scanTsFallback(content);
   if (
     /\bany\b/.test(code) &&
-    /:\s*\(*\s*any\b|\bas\s+\(*\s*any\b|\bsatisfies\s+\(*\s*any\b|\bextends\s+\(*\s*any\b|<[^>]*\bany\b[^>]*>|=>\s*\(*\s*any\b|\btype\s+\w+\s*=\s*\(*\s*any\b/.test(
+    /:\s*\(*\s*any\b|\bas\s+\(*\s*any\b|\bsatisfies\s+\(*\s*any\b|\b(?:extends|implements)\s+\(*\s*any\b|<[^>]*\bany\b[^>]*>|=>\s*\(*\s*any\b|\btype\s+\w+\s*=\s*\(*\s*any\b/.test(
       code,
     )
   ) {
@@ -436,7 +266,7 @@ export function hasInlineStyleAttr(content, relPath, ts = null) {
     return found;
   }
   const { code } = scanTsFallback(content);
-  return /\bstyle\s*=\s*\{/.test(code);
+  return /<[\w$.]+(?:[^>{}]|\{[^{}]*\})*\bstyle\s*=\s*(?:\{|["'`])/.test(code);
 }
 
 /** 提取 `.module.css` 导入绑定名与路径（同时支持默认导入与 `import * as styles`）。 */
@@ -472,7 +302,7 @@ function escapeRegExp(s) {
 }
 
 function isConnectionModuleSpec(spec) {
-  return spec.endsWith("/state/connection") || spec.endsWith("/state/connection.ts");
+  return /\/state\/connection(?:\.[cm]?[jt]s)?$/.test(spec);
 }
 
 /** 校验视图层是否绕过 state 操作函数直接导入或经命名空间调用 state/connection 的 invoke RPC。 */
@@ -510,10 +340,21 @@ export function checkViewsNoDirectInvoke(content, relPath, fail, ts = null) {
       const target = unwrapTsExpr(ts, expr);
       return target && ts.isIdentifier(target) && namespaces.has(target.text) ? target.text : null;
     };
-    const isInvokeKey = (node) =>
-      (ts.isIdentifier(node) && node.text === "invoke") ||
-      ((ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
-        node.text === "invoke");
+    const isInvokeKey = (node) => {
+      if (ts.isComputedPropertyName(node)) {
+        const inner = unwrapTsExpr(ts, node.expression);
+        return Boolean(
+          inner &&
+            (ts.isStringLiteral(inner) || ts.isNoSubstitutionTemplateLiteral(inner)) &&
+            inner.text === "invoke",
+        );
+      }
+      return (
+        (ts.isIdentifier(node) && node.text === "invoke") ||
+        ((ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
+          node.text === "invoke")
+      );
+    };
     const visit = (node) => {
       if (violatedNs) return;
       if (ts.isPropertyAccessExpression(node) && node.name.text === "invoke") {
@@ -571,7 +412,7 @@ export function checkViewsNoDirectInvoke(content, relPath, fail, ts = null) {
 
   const { noComments } = scanTsFallback(content);
   if (
-    /\bimport\s*\{[^}]*\binvoke\b[^}]*\}\s*from\s*["'][^"']*\/state\/connection(?:\.ts)?["']/.test(
+    /\bimport\s*\{[^}]*\binvoke\b[^}]*\}\s*from\s*["'][^"']*\/state\/connection(?:\.[cm]?[jt]s)?["']/.test(
       noComments,
     )
   ) {
@@ -579,7 +420,7 @@ export function checkViewsNoDirectInvoke(content, relPath, fail, ts = null) {
     return;
   }
   for (const [, ns] of noComments.matchAll(
-    /\bimport\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s+["'][^"']*\/state\/connection(?:\.ts)?["']/g,
+    /\bimport\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s+["'][^"']*\/state\/connection(?:\.[cm]?[jt]s)?["']/g,
   )) {
     const escaped = escapeRegExp(ns);
     const propInvoke = new RegExp(

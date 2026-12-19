@@ -339,6 +339,26 @@ export function restoreFailedNewChatDraft(
   return { hubDrafts: setHubCache(s.hubDrafts, targetHubId, { drafts, newChat }) };
 }
 
+/** 按归属 Hub 同步草稿文本（当前 Hub 写 live drafts，后台已配对 Hub 写 hubDrafts，已移除 Hub 忽略）。 */
+export function syncHubDraftText(
+  s: DraftSlice,
+  targetHubId: string | null,
+  sessionId: string,
+  text: string,
+): DraftPatch {
+  return patchTargetHub(s, targetHubId, (drafts, isCurrent) => {
+    const cur = drafts[sessionId];
+    if ((cur?.text ?? "") === text) return null;
+    persistHubDraft(targetHubId, sessionId, text);
+    const images = cur?.images ?? EMPTY_DRAFT.images;
+    if (!isCurrent && text.length === 0 && images.length === 0) {
+      const { [sessionId]: _empty, ...rest } = drafts;
+      return { drafts: rest };
+    }
+    return { drafts: { ...drafts, [sessionId]: { text, images } } };
+  });
+}
+
 /** 将发送失败或排队撤回的内容前置还原到归属 Hub 的目标会话；已移除的 Hub 不再复活。 */
 export function prependHubDraft(
   s: DraftSlice,

@@ -7,6 +7,7 @@ import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import type { Command, ImageAttachment, Reply, Session } from "../src/protocol";
 import { openNewChat, selectSession, send, startChat } from "../src/state/actions";
 import { connectHub, pairHub, removeHub, startConnection } from "../src/state/connection";
+import { flushPersistedDrafts, loadPersistedHubDraft } from "../src/state/drafts";
 import { resetNotificationTarget } from "../src/state/notificationTarget";
 import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
@@ -430,5 +431,63 @@ describe("draftReturn 草稿往返保护", () => {
     sendD.reject(new Error("旧周期断线"));
     expect(await p3).toBe(false);
     expect(draftOf("s1")).toEqual({ text: "", images: [] });
+  });
+
+  it("startConnection 下切 Hub 绝不跨写或清空旧 Hub localStorage 草稿，且 200ms 防抖窗口内切 Hub 保留末段输入", async () => {
+    const sA = testSession("sA", "A 会话", BASE_TS + 2_000);
+    const sB = testSession("sB", "B 会话", BASE_TS + 1_000);
+    boot([
+      { entry: makeHub("hub-a", "Hub A"), sessions: [sA] },
+      { entry: makeHub("hub-b", "Hub B"), sessions: [sB] },
+    ]);
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("sA"));
+
+    // 先分别在 Hub A 与 Hub B 写入草稿，确保两主机持久化分桶互不干扰。
+    setDraft("sA", { text: "Hub A 专属草稿", images: [] });
+    flushPersistedDrafts();
+    await connectHub("hub-b");
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("sB"));
+    setDraft("sB", { text: "Hub B 专属草稿", images: [] });
+    flushPersistedDrafts();
+
+    // 切回 Hub A 后再切 Hub B：验证 Hub A 原草稿未被清空，也未混入 Hub B 的 sB 草稿。
+    await connectHub("hub-a");
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("sA"));
+    await connectHub("hub-b");
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("sB"));
+    flushPersistedDrafts();
+    expect(loadPersistedHubDraft("hub-a", "sA")).toBe("Hub A 专属草稿");
+    expect(loadPersistedHubDraft("hub-a", "sB")).toBe("");
+    expect(loadPersistedHubDraft("hub-b", "sB")).toBe("Hub B 专属草稿");
+    expect(loadPersistedHubDraft("hub-b", "sA")).toBe("");
+
+    // 切回 Hub A 并在 Composer 的 200ms 防抖窗口内连续输入后立即切 Hub B，末段输入必须落回 Hub A 内存与持久化分桶。
+    await connectHub("hub-a");
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("sA"));
+    const view = render(<Composer session={sA} />);
+    const input = view.getByRole("textbox") as HTMLTextAreaElement;
+    expect(input.value).toBe("Hub A 专属草稿");
+    fireEvent.change(input, { target: { value: "Hub A 专属草稿+200ms末段" } });
+    // 仍在 200ms 防抖窗口内立即切往 Hub B 并切换展示的 session。
+    await act(async () => {
+      await connectHub("hub-b");
+    });
+    view.rerender(<Composer session={sB} />);
+    flushPersistedDrafts();
+    expect(useMesh.getState().hubDrafts["hub-a"]?.drafts["sA"]?.text).toBe(
+      "Hub A 专属草稿+200ms末段",
+    );
+    expect(loadPersistedHubDraft("hub-a", "sA")).toBe("Hub A 专属草稿+200ms末段");
+    expect(input.value).toBe("Hub B 专属草稿");
+
+    // 200ms 窗口内移除当前 Hub B 时，卸载/切换清理绝不得把草稿复活回 localStorage。
+    fireEvent.change(input, { target: { value: "Hub B 即将删除的末段" } });
+    await act(async () => {
+      await removeHub("hub-b");
+    });
+    view.unmount();
+    flushPersistedDrafts();
+    expect(loadPersistedHubDraft("hub-b", "sB")).toBe("");
+    expect(useMesh.getState().hubDrafts["hub-b"]).toBeUndefined();
   });
 });

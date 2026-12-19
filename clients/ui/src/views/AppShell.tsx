@@ -1,6 +1,6 @@
 // 应用骨架：宽屏「侧栏 + 主区 + 右侧工作区」三栏，窄屏三页滑动切换；全局快捷键与拖动调宽。
 
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { isNativeImeEvent } from "../components/keys";
 import { Lightbox, Toasts } from "../components/overlays";
@@ -255,6 +255,7 @@ export function AppShell() {
   const sideShown = !modalOpen && sideActive;
   const mainShown = !modalOpen && !panelLayoutMax && (!narrow || view === "chat");
 
+  const closeQuickSwitcher = useCallback(() => setQuickOpen(false), []);
   return (
     <div
       ref={appRef}
@@ -330,7 +331,7 @@ export function AppShell() {
           </ErrorBoundary>
         </div>
       </aside>
-      <QuickSwitcher open={quickOpen} onClose={() => setQuickOpen(false)} />
+      <QuickSwitcher open={quickOpen} onClose={closeQuickSwitcher} />
       <ErrorBoundary onReset={closeDialog}>
         <Dialogs />
       </ErrorBoundary>

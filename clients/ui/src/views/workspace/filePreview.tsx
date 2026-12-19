@@ -99,8 +99,13 @@ export function FilePreviewPane(props: {
   const closeMore = useCallback(() => setMoreOpen(false), []);
   useDismiss(moreRef, moreOpen, closeMore);
   const isMdPreview = isMarkdown && viewMode === "preview";
+  const isFullscreen = fullscreen && active;
 
-  useFocusTrap(rootRef, fullscreen);
+  useEffect(() => {
+    if (!active && fullscreen) setFullscreen(false);
+  }, [active, fullscreen]);
+
+  useFocusTrap(rootRef, isFullscreen);
 
   // 同文件跳行号时不卸载重挂，若当前处于富文本预览则平滑切到源码行定位。
   useEffect(() => {
@@ -115,12 +120,12 @@ export function FilePreviewPane(props: {
   useEffect(() => {
     const panel = rootRef.current?.closest("[data-workspace-panel]");
     if (!panel || panel === rootRef.current) return;
-    if (fullscreen) panel.setAttribute("data-fullscreen-child", "true");
+    if (isFullscreen) panel.setAttribute("data-fullscreen-child", "true");
     else panel.removeAttribute("data-fullscreen-child");
     return () => {
       panel.removeAttribute("data-fullscreen-child");
     };
-  }, [fullscreen]);
+  }, [isFullscreen]);
 
   const onBackRef = useRef(props.onBack);
   onBackRef.current = props.onBack;
@@ -138,14 +143,14 @@ export function FilePreviewPane(props: {
         closeSearch();
         return true;
       }
-      if (fullscreen) {
+      if (isFullscreen) {
         setFullscreen(false);
         return true;
       }
       onBackRef.current();
       return true;
     });
-  }, [active, fullscreen, searchOpen, closeSearch]);
+  }, [active, isFullscreen, searchOpen, closeSearch]);
 
   useEffect(() => {
     if (!active) return;
@@ -165,7 +170,7 @@ export function FilePreviewPane(props: {
           (e.target instanceof Node && Boolean(rootRef.current?.contains(e.target))) ||
           (document.activeElement instanceof Node &&
             Boolean(rootRef.current?.contains(document.activeElement)));
-        if (!fullscreen && !inPreview) {
+        if (!isFullscreen && !inPreview) {
           return;
         }
         e.preventDefault();
@@ -177,7 +182,7 @@ export function FilePreviewPane(props: {
         return;
       }
     };
-    const offEscape = fullscreen
+    const offEscape = isFullscreen
       ? registerEscapeHandler(() => {
           if (searchOpen) closeSearch();
           else setFullscreen(false);
@@ -189,7 +194,7 @@ export function FilePreviewPane(props: {
       offEscape?.();
       window.removeEventListener("keydown", onKey);
     };
-  }, [fullscreen, active, searchOpen, file.binary, isMdPreview, viewMode, closeSearch]);
+  }, [isFullscreen, active, searchOpen, file.binary, isMdPreview, viewMode, closeSearch]);
 
   const pdfUrl = usePreviewUrl(isPdf && !inlinePdf ? file.data_base64 : null, "application/pdf");
   const svgBlobUrl = usePreviewUrl(hasSvgInline ? file.content : null, "image/svg+xml");
@@ -283,24 +288,24 @@ export function FilePreviewPane(props: {
     <div
       ref={rootRef}
       tabIndex={-1}
-      className={fullscreen ? `${styles.root} ${styles.fullscreen}` : styles.root}
-      data-fullscreen-overlay={fullscreen || undefined}
-      role={fullscreen ? "dialog" : undefined}
-      aria-modal={fullscreen ? "true" : undefined}
-      aria-label={fullscreen ? `全屏预览：${fileName(file.path)}` : undefined}
+      className={isFullscreen ? `${styles.root} ${styles.fullscreen}` : styles.root}
+      data-fullscreen-overlay={isFullscreen || undefined}
+      role={isFullscreen ? "dialog" : undefined}
+      aria-modal={isFullscreen ? "true" : undefined}
+      aria-label={isFullscreen ? `全屏预览：${fileName(file.path)}` : undefined}
     >
       <div className={styles.previewHead}>
         <IconButton
-          title={fullscreen ? "退出全屏" : props.canStepBack ? "返回上一文件" : "返回文件树"}
+          title={isFullscreen ? "退出全屏" : props.canStepBack ? "返回上一文件" : "返回文件树"}
           onClick={() => {
-            if (fullscreen) {
+            if (isFullscreen) {
               setFullscreen(false);
             } else {
               props.onBack();
             }
           }}
         >
-          <Icon name={fullscreen ? "x" : "back"} size={14} />
+          <Icon name={isFullscreen ? "x" : "back"} size={14} />
         </IconButton>
         {isAbsoluteFilePath(file.path) ? <span className={styles.extChip}>外部</span> : null}
         <span className={styles.previewPath} title={file.path}>
@@ -361,7 +366,7 @@ export function FilePreviewPane(props: {
             <Icon name="search" size={13} />
           </IconButton>
         ) : null}
-        {fullscreen ? null : (
+        {isFullscreen ? null : (
           <IconButton title="全屏阅读" onClick={() => setFullscreen(true)}>
             <Icon name="maximize" size={13} />
           </IconButton>
@@ -387,6 +392,7 @@ export function FilePreviewPane(props: {
                 label="插入路径到输入框"
                 onClick={() => {
                   closeMore();
+                  setFullscreen(false);
                   insertToComposer(
                     sessionId,
                     formatFileMention(file.path, targetLine, highlightEndLine),

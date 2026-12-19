@@ -101,6 +101,8 @@ function detachCurrentBridge(): void {
   }
   attachedBridge = null;
   cachedDeviceModel = null;
+  win().__meshCameraPermissionResult?.(false);
+  pendingCameraRequest = null;
   lateOkHandlers.clear();
   rejectAllPending("Android 原生桥接已断开");
 }
@@ -353,13 +355,14 @@ export async function saveAndroidFile(input: SaveFileInput): Promise<string> {
 export function requestAndroidCamera(): Promise<boolean> {
   if (!hasAndroidBridge()) return Promise.resolve(true);
   if (pendingCameraRequest) return pendingCameraRequest;
-  const req = new Promise<boolean>((resolve) => {
-    let settled = false;
+  let settled = false;
+  let req: Promise<boolean> | null = null;
+  req = new Promise<boolean>((resolve) => {
     const finish = (granted: boolean) => {
       if (settled) return;
       settled = true;
       window.clearTimeout(timer);
-      if (pendingCameraRequest === req) pendingCameraRequest = null;
+      if (req && pendingCameraRequest === req) pendingCameraRequest = null;
       if (win().__meshCameraPermissionResult === finish) {
         delete win().__meshCameraPermissionResult;
       }
@@ -371,6 +374,6 @@ export function requestAndroidCamera(): Promise<boolean> {
       finish(false);
     }
   });
-  pendingCameraRequest = req;
+  if (!settled) pendingCameraRequest = req;
   return req;
 }

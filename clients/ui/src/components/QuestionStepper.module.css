@@ -185,16 +185,48 @@
     display: none;
   }
 
-  .dot {
-    position: relative;
+  .dots {
+    gap: 0;
   }
 
-  .dot::before {
-    content: "";
-    position: absolute;
-    inset: 50% 0 auto 0;
+  .dot {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: auto;
+    min-width: var(--touch-target);
     height: var(--touch-target);
-    transform: translateY(-50%);
+    border-radius: 0;
+    background: transparent;
+  }
+
+  .dot::after {
+    content: "";
+    width: 8px;
+    height: 8px;
+    border-radius: var(--radius-full);
+    background: var(--color-line-strong);
+    transition:
+      width 0.16s var(--ease),
+      background 0.16s var(--ease);
+  }
+
+  .dotDone {
+    background: transparent;
+  }
+
+  .dotDone::after {
+    background: var(--color-accent-ring);
+  }
+
+  .dotActive {
+    width: auto;
+    background: transparent;
+  }
+
+  .dotActive::after {
+    width: 18px;
+    background: var(--color-accent);
   }
 
   .option {

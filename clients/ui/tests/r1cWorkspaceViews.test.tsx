@@ -197,8 +197,36 @@ describe("P0-1/P0-4/P1-1: Portal 浮层、容器标记与顶栏最大化按钮",
     fireEvent.click(await screen.findByText("readme.md"));
     fireEvent.click(await screen.findByTitle("全屏阅读"));
     expect(outerAside.getAttribute("data-fullscreen-child")).toBe("true");
-    fireEvent.click(screen.getByTitle("退出全屏"));
+    expect(document.querySelector('[data-fullscreen-overlay="true"]')).toBeTruthy();
+
+    // 切离文件标签时立即清除全屏 dialog/overlay 与面板属性，不残留隐藏阻断层。
+    act(() => {
+      useMesh.setState((s) => ({
+        panels: {
+          ...s.panels,
+          s1: { open: true, tab: "git", tabs: [] },
+        },
+      }));
+    });
     expect(outerAside.hasAttribute("data-fullscreen-child")).toBe(false);
+    expect(document.querySelector('[data-fullscreen-overlay="true"]')).toBeNull();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+    // 切回文件标签重新进入全屏并点击「插入路径到输入框」，应同步退出全屏并推送插入请求。
+    act(() => {
+      useMesh.setState((s) => ({
+        panels: {
+          ...s.panels,
+          s1: { open: true, tab: "files", tabs: [] },
+        },
+      }));
+    });
+    fireEvent.click(await screen.findByTitle("全屏阅读"));
+    expect(outerAside.getAttribute("data-fullscreen-child")).toBe("true");
+    fireEvent.click(screen.getByTitle("更多操作"));
+    fireEvent.click(screen.getByText("插入路径到输入框"));
+    expect(outerAside.hasAttribute("data-fullscreen-child")).toBe(false);
+    expect(useMesh.getState().composerInsert?.text).toContain("readme.md");
   });
 });
 

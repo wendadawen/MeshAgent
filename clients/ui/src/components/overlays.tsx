@@ -187,8 +187,14 @@ function restoreFocus(el: Element | null) {
   }
 }
 
-/** 共享焦点陷阱：激活时自动移入焦点、拦截 Tab 在容器内循环并在退出时归还焦点；多层叠放仅顶层生效。 */
-export function useFocusTrap(containerRef: RefObject<HTMLElement | null>, active = true) {
+/** 共享焦点陷阱：激活时自动移入焦点、拦截 Tab 在容器内循环并在退出时按需归还焦点；多层叠放仅顶层生效。 */
+export function useFocusTrap(
+  containerRef: RefObject<HTMLElement | null>,
+  active = true,
+  shouldRestoreFocus?: () => boolean,
+) {
+  const shouldRestoreRef = useRef(shouldRestoreFocus);
+  shouldRestoreRef.current = shouldRestoreFocus;
   useEffect(() => {
     if (!active) return;
     const container = containerRef.current;
@@ -225,7 +231,9 @@ export function useFocusTrap(containerRef: RefObject<HTMLElement | null>, active
       document.removeEventListener("keydown", onKeyDown);
       const idx = focusTrapStack.lastIndexOf(container);
       if (idx >= 0) focusTrapStack.splice(idx, 1);
-      restoreFocus(prevFocus);
+      if (shouldRestoreRef.current ? shouldRestoreRef.current() : true) {
+        restoreFocus(prevFocus);
+      }
     };
   }, [containerRef, active]);
 }

@@ -13,6 +13,7 @@ import {
   detachCdp,
   focusBrowserTab,
   getWebBrowserStatus,
+  listCdpTargets,
   navigateCdp,
   onWorkspaceEvent,
   resizeCdp,
@@ -144,14 +145,17 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     const syncGen = getWebSyncGen(scope.sessionId);
     const info = await getWebBrowserStatus().catch(() => null);
     if (!info || !scope.isCurrent()) return;
-    liveRef.current.port = info.port > 0 ? info.port : null;
+    const port = info.port > 0 ? info.port : 0;
+    liveRef.current.port = port > 0 ? port : null;
+    const targets = port > 0 ? await listCdpTargets(port, scope.sessionId).catch(() => null) : [];
+    if (!targets || !scope.isCurrent()) return;
     syncWebTabs(
       scope.sessionId,
-      info.port,
-      info.targets,
+      port,
+      targets,
       null,
       syncGen,
-      info.port > 0 ? Boolean(info.headed) : undefined,
+      port > 0 ? Boolean(info.headed) : undefined,
     );
   }, [captureScope]);
 

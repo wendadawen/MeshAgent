@@ -50,7 +50,8 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
-  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const switchedRef = useRef(false);
   const listRef = useRef<HTMLDivElement>(null);
   const ime = useCompositionGuard();
@@ -84,44 +85,32 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
   const safeIdx = items.length > 0 ? Math.min(activeIdx, items.length - 1) : 0;
 
   const finishClose = useCallback(() => {
-    const shouldRestore = !switchedRef.current;
-    const prevEl = returnFocusRef.current;
-    returnFocusRef.current = null;
-    switchedRef.current = false;
-    onClose();
-    if (shouldRestore && prevEl && prevEl.isConnected) {
-      prevEl.focus({ preventScroll: true });
-    }
-  }, [onClose]);
+    onCloseRef.current();
+  }, []);
 
-  const pickItem = useCallback(
-    (item: QuickItem) => {
-      switchedRef.current = true;
-      selectSession(item.session.id);
-      finishClose();
-    },
-    [finishClose],
-  );
+  const pickItem = useCallback((item: QuickItem) => {
+    switchedRef.current = true;
+    selectSession(item.session.id);
+    onCloseRef.current();
+  }, []);
 
   useEffect(() => {
     if (!open) return;
     switchedRef.current = false;
-    returnFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setQuery("");
     setActiveIdx(0);
     const raf = window.requestAnimationFrame(() => inputRef.current?.focus());
     const unregEsc = registerEscapeHandler(() => {
-      finishClose();
+      onCloseRef.current();
       return true;
     }, 3);
     return () => {
       window.cancelAnimationFrame(raf);
       unregEsc();
     };
-  }, [open, finishClose]);
+  }, [open]);
 
-  useFocusTrap(panelRef, open);
+  useFocusTrap(panelRef, open, () => !switchedRef.current);
 
   useEffect(() => {
     if (!open || !listRef.current) return;

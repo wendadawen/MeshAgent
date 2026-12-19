@@ -6,6 +6,7 @@ import {
   createAndroidKeepAliveTracker,
   getAndroidDeviceModel,
   installAndroidLocalApk,
+  requestAndroidCamera,
   type AndroidWebMessageBridge,
   type AndroidWebMessageEvent,
 } from "../src/bridge/androidNative";
@@ -171,5 +172,52 @@ describe("androidNative WebMessage 单通道桥接与保活防僵尸停服", () 
     document.dispatchEvent(new Event("visibilitychange"));
     expect(handler).toHaveBeenCalledTimes(2);
     off();
+  });
+
+  it("requestAndroidCamera 同步失败不永久短路 false，切桥时释放悬空相机请求", async () => {
+    const camWin = window as TestAndroidWindow & {
+      __meshCameraPermissionResult?: (granted: boolean) => void;
+    };
+    let shouldThrow = true;
+    const bridgeA: AndroidWebMessageBridge = {
+      addEventListener() {},
+      removeEventListener() {},
+      postMessage(raw: string) {
+        const call = JSON.parse(raw) as BridgeCall;
+        if (call.method === "requestCameraPermission" && shouldThrow) {
+          throw new Error("bridge not ready");
+        }
+      },
+    };
+    win.MeshAndroidBridge = bridgeA;
+
+    // 1. 首次 postBridgeNotice 同步抛错返回 false，不得把已兑现 Promise 留在 pendingCameraRequest。
+    await expect(requestAndroidCamera()).resolves.toBe(false);
+    expect(camWin.__meshCameraPermissionResult).toBeUndefined();
+
+    // 2. 桥接恢复后再次申请相机权限应重新派发并在原生回包后解析为 true。
+    shouldThrow = false;
+    const second = requestAndroidCamera();
+    expect(typeof camWin.__meshCameraPermissionResult).toBe("function");
+    camWin.__meshCameraPermissionResult?.(true);
+    await expect(second).resolves.toBe(true);
+
+    // 3. 在途相机请求遇到桥接切换（detachCurrentBridge）时自动收尾，新桥可继续申请。
+    const { bridge: bridgeB } = createMockAndroidBridge((call) =>
+      call.method === "copyText" ? { ok: true, value: true } : null,
+    );
+    win.MeshAndroidBridge = bridgeB;
+    await expect(copyAndroidText("init")).resolves.toBe(true);
+    const pendingCam = requestAndroidCamera();
+    const { bridge: bridgeC } = createMockAndroidBridge((call) =>
+      call.method === "copyText" ? { ok: true, value: true } : null,
+    );
+    win.MeshAndroidBridge = bridgeC;
+    await expect(copyAndroidText("switched")).resolves.toBe(true);
+    await expect(pendingCam).resolves.toBe(false);
+
+    const third = requestAndroidCamera();
+    camWin.__meshCameraPermissionResult?.(true);
+    await expect(third).resolves.toBe(true);
   });
 });

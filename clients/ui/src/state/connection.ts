@@ -6,8 +6,13 @@ import type { EventEnvelope, HubScope, ProviderKind } from "../protocol";
 import { alertBatch } from "./alertBatch";
 import { clearCollabRefreshes, refreshCollabIfDirty } from "./collabRefresh";
 import { dispatchBack } from "./back";
-import type { CollabTurnEventsState } from "./collabModel";
-import { dropHubDrafts, persistHubDraft, switchHubDrafts } from "./drafts";
+import {
+  clearLoadFailuresOnReconnect,
+  invalidateLiveState,
+  markLiveStateStaleForRecovery,
+  resetInFlightLoadingStates,
+} from "./connectionRecovery";
+import { dropHubDrafts, switchHubDrafts } from "./drafts";
 import { reportError } from "./errors";
 import { NARROW_MEDIA_QUERY } from "./format";
 import {
@@ -44,7 +49,6 @@ import * as rpc from "./rpc";
 import {
   clearSessionMergeState,
   createEmptyHubState,
-  EMPTY_LIVE_STATE,
   ingest,
   loadingBuffers,
   resumeVisibleTimeline,
@@ -52,7 +56,6 @@ import {
   useMesh,
 } from "./store";
 import { forgetTimelines, invalidateAllHydrations } from "./timelineCache";
-import type { Timeline } from "./types";
 import { clearWebTargetSyncState } from "./ui";
 import { initUpdater, onUpdateEvent } from "./updater";
 import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
@@ -221,17 +224,6 @@ export function startConnection(b: ClientBridge): () => void {
   const offPrefs = bindNotifyPrefs(b);
   const offActiveSession = bindActiveSessionSync(b);
   const offNotifyToast = bindNotifyToastCleanup();
-  const offDraftSync = useMesh.subscribe((state, prev) => {
-    if (!state.hubId || state.hubId !== prev.hubId || state.drafts === prev.drafts) {
-      return;
-    }
-    for (const [sid, draft] of Object.entries(state.drafts)) {
-      if (prev.drafts[sid] !== draft) persistHubDraft(state.hubId, sid, draft.text);
-    }
-    for (const sid of Object.keys(prev.drafts)) {
-      if (!(sid in state.drafts)) persistHubDraft(state.hubId, sid, "");
-    }
-  });
   useMesh.setState({
     sessions: [],
     sessionLoadErrors: {},
@@ -243,7 +235,6 @@ export function startConnection(b: ClientBridge): () => void {
   void bootstrap(b, gen);
   void initUpdater(b);
   return () => {
-    offDraftSync();
     offNotifyToast();
     offActiveSession();
     offPrefs();
@@ -300,8 +291,18 @@ async function bootstrap(b: ClientBridge, gen: number) {
   }
 }
 
-/** 原子清空归属当前 Hub 的状态切片（切离主机时保留按 Hub 隔离的内存草稿）。 */
-function clearHubState(prevHubId: string | null, nextHubId: string | null, dropHubId?: string) {
+/** 原子清空归属当前 Hub 的状态切片并同步落定目标连接元信息（切离主机时保留按 Hub 隔离的内存草稿）。 */
+function clearHubState(
+  prevHubId: string | null,
+  nextHubId: string | null,
+  dropHubId?: string,
+  meta?: {
+    hubId: string | null;
+    hubName: string;
+    connection: HubConnectionState;
+    reconnectGrace?: null;
+  },
+) {
   loadingBuffers.clear();
   forgetTimelines();
   clearWebTargetSyncState();
@@ -316,72 +317,19 @@ function clearHubState(prevHubId: string | null, nextHubId: string | null, dropH
   useMesh.setState((s) => ({
     ...createEmptyHubState(),
     ...(dropHubId
-      ? { drafts: {}, newChat: null, hubDrafts: dropHubDrafts(s.hubDrafts, dropHubId) }
+      ? {
+          hubs: s.hubs.filter((h) => h.hubId !== dropHubId),
+          drafts: {},
+          newChat: null,
+          hubDrafts: dropHubDrafts(s.hubDrafts, dropHubId),
+        }
       : switchHubDrafts(s, prevHubId, nextHubId)),
+    ...(meta ?? {}),
     lightbox: null,
     settingsPage: null,
     dialog: s.dialog?.kind === "addHub" ? s.dialog : null,
     narrowView: s.narrowView === "panel" ? "list" : s.narrowView,
   }));
-}
-
-function mapTimelines(
-  source: Record<string, Timeline>,
-  update: (tl: Timeline) => Timeline | null,
-): Record<string, Timeline> | null {
-  let changed = false;
-  const next: Record<string, Timeline> = {};
-  for (const [id, tl] of Object.entries(source)) {
-    const updated = update(tl);
-    if (updated) {
-      changed = true;
-      next[id] = updated;
-    } else {
-      next[id] = tl;
-    }
-  }
-  return changed ? next : null;
-}
-
-/** 同 Hub 递增 epoch 时复位所有在途分页与协作事件加载态，避免旧请求因代际过期永久卡死。 */
-function resetInFlightLoadingStates() {
-  loadingBuffers.clear();
-  useMesh.setState((s) => {
-    const timelines = mapTimelines(s.timelines, (tl) =>
-      tl.loadingMore || tl.loadEarlierFailed
-        ? { ...tl, loadingMore: false, loadEarlierFailed: false }
-        : null,
-    );
-    let collabChanged = false;
-    const collabTurnEvents: Record<string, CollabTurnEventsState> = {};
-    for (const [key, item] of Object.entries(s.collabTurnEvents)) {
-      if (item.loading) {
-        collabChanged = true;
-        collabTurnEvents[key] = { ...item, loading: false };
-      } else {
-        collabTurnEvents[key] = item;
-      }
-    }
-    if (!timelines && !collabChanged) return s;
-    return {
-      ...(timelines ? { timelines } : {}),
-      ...(collabChanged ? { collabTurnEvents } : {}),
-    };
-  });
-}
-
-/** 重连恢复时清除会话首屏与向前翻页失败标记，并递增加载代际号触发自动补拉。 */
-function clearLoadFailuresOnReconnect() {
-  useMesh.setState((s) => {
-    const timelines = mapTimelines(s.timelines, (tl) =>
-      tl.loadEarlierFailed ? { ...tl, loadEarlierFailed: false } : null,
-    );
-    return {
-      ...(timelines ? { timelines } : {}),
-      sessionLoadErrors: {},
-      sessionLoadGen: s.sessionLoadGen + 1,
-    };
-  });
 }
 
 /** 选中并连接指定 Hub（在首个 await 前同步递增代际号与切换上下文，杜绝连切 Hub 竞态串台）。 */
@@ -392,11 +340,20 @@ export async function connectHub(hubId: string, options?: { fromNotification?: b
   const entry = useMesh.getState().hubs.find((hub) => hub.hubId === hubId);
   const sameHub = Boolean(prevHubId && prevHubId === hubId);
   const epoch = resetHubEpoch(sameHub ? "sync_only" : "discard");
-  if (prevHubId && prevHubId !== hubId) clearHubState(prevHubId, hubId);
-  else if (!prevHubId) useMesh.setState((s) => switchHubDrafts(s, null, hubId));
-  else resetInFlightLoadingStates();
+  const nextMeta = {
+    hubId,
+    hubName: entry?.name ?? "Hub",
+    connection: { state: "connecting" } as HubConnectionState,
+  };
   usePrefs.getState().set({ lastHubId: hubId });
-  useMesh.setState({ hubId, hubName: entry?.name ?? "Hub", connection: { state: "connecting" } });
+  if (prevHubId && prevHubId !== hubId) {
+    clearHubState(prevHubId, hubId, undefined, nextMeta);
+  } else if (!prevHubId) {
+    useMesh.setState((s) => ({ ...switchHubDrafts(s, null, hubId), ...nextMeta }));
+  } else {
+    resetInFlightLoadingStates();
+    useMesh.setState(nextMeta);
+  }
   if (!sameHub) void hydrateHubOffline(hubId, epoch);
   if (prevHubId && prevHubId !== hubId) {
     await b.disconnect(prevHubId).catch(() => {});
@@ -461,15 +418,17 @@ export async function removeHub(hubId: string) {
   const wasCurrent = useMesh.getState().hubId === hubId;
   const epoch = wasCurrent ? resetHubEpoch() : rpc.currentHubEpoch();
   if (wasCurrent) {
-    clearHubState(null, null, hubId);
-    useMesh.setState({
+    clearHubState(null, null, hubId, {
       hubId: null,
       hubName: "Hub",
       connection: { state: "disconnected", reason: null },
       reconnectGrace: null,
     });
   } else {
-    useMesh.setState((s) => ({ hubDrafts: dropHubDrafts(s.hubDrafts, hubId) }));
+    useMesh.setState((s) => ({
+      hubs: s.hubs.filter((h) => h.hubId !== hubId),
+      hubDrafts: dropHubDrafts(s.hubDrafts, hubId),
+    }));
   }
   await Promise.all([cacheCleared, b.removeHub(hubId)]);
   if (!rpc.isGeneration(gen)) return;
@@ -478,49 +437,6 @@ export async function removeHub(hubId: string) {
   useMesh.setState({ hubs });
   if (hubs.length === 0) usePrefs.getState().set({ lastHubId: null });
   if (wasCurrent && rpc.isHubEpoch(epoch) && hubs[0]) await connectHub(hubs[0].hubId);
-}
-
-/** 漏帧恢复时原地保留旧画面（禁止闪白清空），仅使加载态失效并触发后台静默重拉后原子替换。 */
-function markLiveStateStaleForRecovery() {
-  drainPendingBatch("discard");
-  clearCollabRefreshes();
-  loadingBuffers.clear();
-  forgetTimelines();
-  useMesh.setState((s) => {
-    const timelines = mapTimelines(s.timelines, (tl) => ({
-      ...tl,
-      loaded: false,
-      loadingMore: false,
-      loadEarlierFailed: false,
-    }));
-    const collabDirty = { ...s.collabDirty };
-    for (const parentId of Object.keys(s.collabs)) {
-      if (s.timelines[parentId]) collabDirty[parentId] = true;
-    }
-    return {
-      ...(timelines ? { timelines } : {}),
-      collabDirty,
-      sessionLoadErrors: {},
-      sessionLoadGen: s.sessionLoadGen + 1,
-      liveRefreshing: true,
-    };
-  });
-}
-
-/** 当事件流游标不可信（服务端序号倒退）时，统一清空实时时间线并触发重拉。 */
-function invalidateLiveState(options: { resetSessions?: boolean; nextLastSeq?: number } = {}) {
-  drainPendingBatch("discard");
-  clearCollabRefreshes();
-  if (options.resetSessions) clearHubFlights();
-  loadingBuffers.clear();
-  forgetTimelines();
-  if (options.resetSessions) clearSessionMergeState();
-  useMesh.setState((s) => ({
-    ...EMPTY_LIVE_STATE,
-    sessionLoadGen: s.sessionLoadGen + 1,
-    ...(options.resetSessions ? { sessions: [] } : {}),
-    ...(options.nextLastSeq !== undefined ? { lastSeq: options.nextLastSeq } : {}),
-  }));
 }
 
 function onConnection(next: HubConnectionState) {
@@ -549,7 +465,10 @@ function onConnection(next: HubConnectionState) {
   const seqRolledBack = lastSeq > 0 && next.latestSeq < lastSeq;
   if (seqRolledBack) {
     void clearHubOfflineCache(useMesh.getState().hubId);
-    invalidateLiveState({ resetSessions: true, nextLastSeq: next.latestSeq });
+    invalidateLiveState(() => drainPendingBatch("discard"), {
+      resetSessions: true,
+      nextLastSeq: next.latestSeq,
+    });
   } else {
     useMesh.setState({ lastSeq: Math.max(lastSeq, next.latestSeq) });
   }
@@ -578,7 +497,7 @@ function onStreamLagged(laggedHubId?: string) {
   if (!hubId || (laggedHubId && laggedHubId !== hubId)) return;
   dismissNotifyToastsForHub(hubId);
   announceAlerts(rpc.getBridge(), alertBatch.flushCatchup(hubId));
-  markLiveStateStaleForRecovery();
+  markLiveStateStaleForRecovery(() => drainPendingBatch("discard"));
   void refreshHub(true);
 }
 

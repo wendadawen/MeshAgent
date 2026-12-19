@@ -131,6 +131,7 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
   const pdf = loaded?.data === props.base64 ? loaded.pdf : null;
   const pdfRef = useRef<PDFDocumentProxy | null>(null);
   pdfRef.current = pdf;
+  const outlineSeqRef = useRef(0);
   const [page, setPage] = useState(1);
   const [zoom, setZoom] = useState(100);
   const [error, setError] = useState<string | null>(null);
@@ -168,6 +169,7 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
   // 加载 PDF 文档与目录大纲（切换文件时重置搜索态）。
   useEffect(() => {
     let disposed = false;
+    outlineSeqRef.current += 1;
     setLoaded(null);
     setRendered(null);
     setPage(1);
@@ -230,6 +232,8 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
     );
     return () => {
       disposed = true;
+      outlineSeqRef.current += 1;
+      pdfRef.current = null;
       const docToDestroy = resolvedDoc;
       resolvedDoc = null;
       if (docToDestroy && typeof docToDestroy.destroy === "function") {
@@ -540,8 +544,11 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
                 title={item.title}
                 onClick={() => {
                   if (!pdf) return;
+                  const seq = ++outlineSeqRef.current;
                   void resolveOutlinePage(pdf, item.dest).then((targetPage) => {
-                    if (pdfRef.current === pdf && targetPage) changePage(targetPage);
+                    if (outlineSeqRef.current === seq && pdfRef.current === pdf && targetPage) {
+                      changePage(targetPage);
+                    }
                   });
                 }}
               >

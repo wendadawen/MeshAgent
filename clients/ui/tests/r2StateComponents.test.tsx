@@ -47,6 +47,7 @@ import {
 } from "../src/state/store";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
 import { applyTimelineBatch, forgetTimelines } from "../src/state/timelineCache";
+import { fillComposer, setDraft, syncDraftText } from "../src/state/ui";
 import { createTestBridge, testConnectedState, testHub, testHubSettings } from "./fixtures/bridge";
 
 function deferred<T>() {
@@ -348,7 +349,7 @@ describe("二、状态层 P1/P2 与 Bridge 契约对齐", () => {
     expect(useMesh.getState().timelines["s-arch"]).toBeUndefined();
   });
 
-  it("草稿清理不吞他 Hub 待写草稿、外部改写按 updatedAt 合并，且 offDraftSync 清理消失键", async () => {
+  it("草稿清理不吞他 Hub 待写草稿、外部改写按 updatedAt 合并", async () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(10_000);
@@ -481,14 +482,17 @@ describe("二、状态层 P1/P2 与 Bridge 契约对齐", () => {
       expect(useMesh.getState().timelines.s1?.loaded).toBe(false);
       await waitFor(() => expect(listCalls).toBe(2));
 
-      // offDraftSync 同步清理从 state.drafts 移除的键
-      persistHubDraft("hub-a", "s-del", "旧文本");
+      // ui.ts 单源写入口（setDraft / syncDraftText / fillComposer）同步落盘与清空持久化键
+      setDraft("s-del", { text: "旧文本", images: [] });
       flushPersistedDrafts();
-      useMesh.setState((s) => ({
-        drafts: { "s-del": { text: "旧文本", images: [] } },
-        focusTick: s.focusTick + 1,
-      }));
-      useMesh.setState((s) => ({ drafts: {}, focusTick: s.focusTick + 1 }));
+      expect(loadPersistedHubDraft("hub-a", "s-del")).toBe("旧文本");
+      syncDraftText("s-del", "");
+      flushPersistedDrafts();
+      expect(loadPersistedHubDraft("hub-a", "s-del")).toBe("");
+      fillComposer("s-del", "建议草稿");
+      flushPersistedDrafts();
+      expect(loadPersistedHubDraft("hub-a", "s-del")).toBe("建议草稿");
+      setDraft("s-del", { text: "", images: [] });
       flushPersistedDrafts();
       expect(loadPersistedHubDraft("hub-a", "s-del")).toBe("");
     } finally {

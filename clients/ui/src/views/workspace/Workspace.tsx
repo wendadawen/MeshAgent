@@ -124,15 +124,10 @@ const Panel = memo(
           knownPortRef.current = port > 0 ? port : null;
           const headed = port > 0 ? Boolean(info.headed) : undefined;
           knownHeadedRef.current = headed;
+          const targets = port > 0 ? await listCdpTargets(port, session.id) : [];
+          if (!hubOk()) return;
           const viewingWeb = panelRef.current.tabs.some((t) => t.id === panelRef.current.tab);
-          syncWebTabs(
-            session.id,
-            port,
-            info.targets,
-            viewingWeb ? followId : null,
-            syncGen,
-            headed,
-          );
+          syncWebTabs(session.id, port, targets, viewingWeb ? followId : null, syncGen, headed);
         } catch {
           // 瞬态刷新失败不打断用户当前页面
         } finally {
@@ -204,7 +199,9 @@ const Panel = memo(
           knownPortRef.current = info.port;
           const headed = Boolean(info.headed);
           knownHeadedRef.current = headed;
-          const visibleTargets = info.targets.filter(
+          const ownTargets = info.port > 0 ? await listCdpTargets(info.port, expectedSession) : [];
+          if (!stillSame()) return;
+          const visibleTargets = ownTargets.filter(
             (t) => !isWebTargetClosing(expectedSession, t.id),
           );
           if (visibleTargets.length > 0) {

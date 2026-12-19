@@ -421,12 +421,6 @@
     padding: 4px 8px 6px;
   }
 
-  .tools {
-    flex: 1 1 auto;
-    min-width: 0;
-    gap: 2px;
-  }
-
   .tools > button {
     min-width: var(--touch-target);
     min-height: var(--touch-target);

@@ -177,6 +177,7 @@ export const Composer = memo(
       if (!hasKeyboard || archived) return;
       const state = useMesh.getState();
       if (state.dialog || state.lightbox) return;
+      if (document.querySelector("[data-fullscreen-overlay]")) return;
       focusInput();
     }, [sid, focusTick, hasKeyboard, archived, focusInput]);
 

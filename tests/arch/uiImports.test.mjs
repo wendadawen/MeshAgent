@@ -436,14 +436,23 @@ test("CSS 守卫：递归块触屏安全、拒绝否定 hover 媒体查询、拦
 });
 
 test("JSX style={...}、CSS Modules :global 剥离与 import * as、views 禁调 invoke", () => {
-  assert.equal(hasInlineStyleAttr(`export const A = () => <div style={obj} />;`, "A.tsx", ts), true);
-  assert.equal(hasInlineStyleAttr(`export const A = () => <div style={{ color: "red" }} />;`, "A.tsx", ts), true);
-  assert.equal(hasInlineStyleAttr(`export const A = () => <div className="x">style={{}}</div>;`, "A.tsx", ts), false);
-
   for (const [label, tsImpl] of [
     ["TS", ts],
     ["fallback", null],
   ]) {
+    assert.equal(hasInlineStyleAttr(`export const A = () => <div style={obj} />;`, "A.tsx", tsImpl), true, label);
+    assert.equal(
+      hasInlineStyleAttr(`export const A = () => <div style={{ color: "red" }} />;`, "A.tsx", tsImpl),
+      true,
+      label,
+    );
+    assert.equal(hasInlineStyleAttr(`export const A = () => <div style="color:red" />;`, "A.tsx", tsImpl), true, label);
+    assert.equal(
+      hasInlineStyleAttr(`export const A = () => <div className="x">style={{}}</div>;`, "A.tsx", tsImpl),
+      false,
+      label,
+    );
+
     const cssImports = extractCssModuleImports(
       `import a from "./A.module.css";\nimport * as b from "./B.module.css";`,
       "A.tsx",
@@ -459,17 +468,29 @@ test("JSX style={...}、CSS Modules :global 剥离与 import * as、views 禁调
     );
     for (const badView of [
       `import { invoke } from "../../state/connection"; invoke("x");`,
+      `import { invoke } from "../../state/connection.js"; invoke("x");`,
+      `import { invoke } from "../../state/connection.mjs"; invoke("x");`,
+      `import { invoke } from "../../state/connection.mts"; invoke("x");`,
       `import * as api from "../../state/connection"; api.invoke("x");`,
-      `import * as api from "../../state/connection"; api["invoke"]("x");`,
-      `import * as api from "../../state/connection"; api[\`invoke\`]("x");`,
+      `import * as api from "../../state/connection.js"; api["invoke"]("x");`,
+      `import * as api from "../../state/connection.mjs"; api[\`invoke\`]("x");`,
       `import * as api from "../../state/connection"; const { invoke } = api;`,
     ]) {
       const errs = collect((fail) => checkViewsNoDirectInvoke(badView, "clients/ui/src/views/A.tsx", fail, tsImpl));
       assert.equal(errs.length, 1, `${label}: ${badView}`);
     }
+    for (const badAny of [
+      `class C extends (any) {}`,
+      `class D implements any {}`,
+    ]) {
+      const errs = collect((fail) => checkTsDiscipline(badAny, "clients/ui/src/A.ts", fail, tsImpl));
+      assert.ok(errs.some((e) => e.rule === "ts-no-any"), `${label}: ${badAny}`);
+    }
   }
   for (const tsOnlyBad of [
     `import * as api from "../../state/connection"; const { "invoke": fn } = api; fn("x");`,
+    `import * as api from "../../state/connection"; const { ["invoke"]: fn } = api; fn("x");`,
+    `import * as api from "../../state/connection"; let fn; ({ ["invoke"]: fn } = api); fn("x");`,
     `import * as api from "../../state/connection"; let invoke; ({ invoke } = api); invoke("x");`,
   ]) {
     const errs = collect((fail) => checkViewsNoDirectInvoke(tsOnlyBad, "clients/ui/src/views/A.tsx", fail, ts));
@@ -492,7 +513,7 @@ test("JSX style={...}、CSS Modules :global 剥离与 import * as、views 禁调
   );
 });
 
-test("scanTsSource：正则字面量内引号不吞后续源码，注释保留行号", () => {
+test("scanTsSource：正则字面量内引号与字符串续行符均不吞后续源码，注释保留行号", () => {
   const sample = [
     `const re = /["\\r\\n]/;`,
     `export function ok() {`,
@@ -507,4 +528,17 @@ test("scanTsSource：正则字面量内引号不吞后续源码，注释保留�
   assert.doesNotMatch(res.noComments, /#ff0000/);
   assert.match(res.noComments, /#123456/);
   assert.equal(res.comments.length, 1);
+
+  const cont = `"hello\\\nworld"; console.log("leak"); // @ts-ignore`;
+  for (const [label, tsImpl] of [
+    ["TS", ts],
+    ["fallback", null],
+  ]) {
+    const scanned = scanTsSource(cont, "cont.ts", tsImpl);
+    assert.equal(scanned.code.split("\n").length, cont.split("\n").length, label);
+    assert.match(scanned.code, /console\.log\(/, label);
+    assert.equal(scanned.comments.length, 1, label);
+    const errs = collect((fail) => checkTsDiscipline(cont, "cont.ts", fail, tsImpl));
+    assert.ok(errs.some((e) => e.rule === "ts-no-ignore"), label);
+  }
 });
