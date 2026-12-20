@@ -1,0 +1,247 @@
+// Markdown 响应式宽表与对话隔离时钟回归测试：验证宽表横滑提示、时间边界精准跳变与 Flow 零重绘。
+
+import { createRef } from "react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Markdown } from "../src/components/Markdown";
+import * as format from "../src/state/format";
+import { dayLabel, nextDayLabelDelayMs, nextRelAgoDelayMs, relAgo } from "../src/state/format";
+import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
+import * as timelineHelpers from "../src/state/timelineHelpers";
+import type { TurnEntry } from "../src/state/types";
+import { Flow } from "../src/views/chat/Flow";
+import { TurnFooter } from "../src/views/chat/TurnFooter";
+import { makeSession } from "../src/bridge/mockData";
+import { testEnvelope, testTurnFinished } from "./fixtures/domain";
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe("Markdown 宽表结构与横滑边缘提示", () => {
+  it("渲染带外框容器的 GFM 表格并在溢出横滑时切换左右边缘提示", () => {
+    const md = [
+      "| 模块 | LUT | FF | BRAM | URAM |",
+      "| :--- | ---: | ---: | ---: | ---: |",
+      "| 专题 3：16 路满速 `FP32` 向量 | 12,480 | 18,920 | 24 | 4 |",
+      "| 新版单核总计 | 42,100 | 58,400 | 64 | 16 |",
+    ].join("\n");
+
+    const { container } = render(<Markdown text={md} />);
+    const table = container.querySelector("table");
+    expect(table).not.toBeNull();
+    const wrap = table!.parentElement as HTMLDivElement;
+    const frame = wrap.parentElement as HTMLDivElement;
+
+    // 模拟窄屏宽表横向溢出：初始右侧可滑，左滑到底后仅左侧可滑。
+    let scrollLeft = 0;
+    Object.defineProperty(wrap, "clientWidth", { configurable: true, get: () => 358 });
+    Object.defineProperty(wrap, "scrollWidth", { configurable: true, get: () => 560 });
+    Object.defineProperty(wrap, "scrollLeft", {
+      configurable: true,
+      get: () => scrollLeft,
+      set: (v: number) => {
+        scrollLeft = v;
+      },
+    });
+
+    fireEvent.scroll(wrap);
+    expect(frame.dataset.scrollLeft).toBeUndefined();
+    expect(frame.dataset.scrollRight).toBe("true");
+
+    scrollLeft = 100;
+    fireEvent.scroll(wrap);
+    expect(frame.dataset.scrollLeft).toBe("true");
+    expect(frame.dataset.scrollRight).toBe("true");
+
+    scrollLeft = 202;
+    fireEvent.scroll(wrap);
+    expect(frame.dataset.scrollLeft).toBe("true");
+    expect(frame.dataset.scrollRight).toBeUndefined();
+
+    // 保留 GFM 列对齐属性与表内行内代码
+    const headers = Array.from(container.querySelectorAll("th"));
+    expect(headers.map((h) => h.textContent)).toEqual(["模块", "LUT", "FF", "BRAM", "URAM"]);
+    expect(container.querySelector("td code")?.textContent).toBe("FP32");
+  });
+
+  it("支持 GFM 任务清单复选框与多段落引用渲染", () => {
+    const md = [
+      "- [x] 补齐网格分界线",
+      "- [ ] 核查窄屏首列宽度",
+      "",
+      "> 第一段说明",
+      ">",
+      "> 第二段补充",
+    ].join("\n");
+
+    const { container } = render(<Markdown text={md} />);
+    const checks = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+    expect(checks).toHaveLength(2);
+    expect(checks[0]?.checked).toBe(true);
+    expect(checks[1]?.checked).toBe(false);
+    expect(container.querySelectorAll("blockquote p")).toHaveLength(2);
+  });
+});
+
+describe("相对时间精准调度与会话流零重绘隔离", () => {
+  it("nextRelAgoDelayMs 与 nextDayLabelDelayMs 精确命中下一次文案跳变边界", () => {
+    const base = new Date(2026, 5, 10, 12, 0, 0).getTime();
+
+    // 刚刚 -> 1 分钟前 -> 2 分钟前 -> 1 小时前 -> 2 小时前 -> 昨天 -> 2 天前
+    const checkpoints = [
+      0,
+      45_000,
+      90_000,
+      3_570_000,
+      3_600_000,
+      4 * 3_600_000,
+      86_400_000,
+      172_800_000,
+    ];
+    for (const offset of checkpoints) {
+      const now = base + offset;
+      const before = relAgo(base, now);
+      const delay = nextRelAgoDelayMs(base, now);
+      expect(delay).toBeGreaterThanOrEqual(50);
+      expect(relAgo(base, now + delay)).not.toBe(before);
+    }
+
+    // 今天/昨天分隔线只在本地次日零点跳变，两天前永不调度定时器
+    const todayTs = new Date(2026, 5, 10, 9, 30, 0).getTime();
+    const todayDelay = nextDayLabelDelayMs(todayTs, base);
+    expect(todayDelay).not.toBeNull();
+    expect(dayLabel(todayTs, base)).toBe("今天 09:30");
+    expect(dayLabel(todayTs, base + todayDelay!)).toBe("昨天 09:30");
+
+    const oldTs = new Date(2026, 5, 8, 9, 30, 0).getTime();
+    expect(nextDayLabelDelayMs(oldTs, base)).toBeNull();
+  });
+
+  it("TurnFooter 跨越 1 小时与多小时边界按需更新且暂停时不回跳", () => {
+    vi.useFakeTimers();
+    const base = new Date(2026, 5, 10, 12, 0, 0).getTime();
+    vi.setSystemTime(base);
+
+    const turn = foldEvents(
+      [
+        testEnvelope(1, "s1", { type: "turn_started", turn_id: "t1", kind: "chat" }, base - 1000),
+        testEnvelope(2, "s1", { type: "text_delta", text: "完成" }, base - 500),
+        testEnvelope(3, "s1", testTurnFinished("t1", true, { duration_ms: 11_000 }), base),
+      ],
+      EMPTY_TIMELINE,
+    ).entries[0] as TurnEntry;
+
+    const { rerender } = render(<TurnFooter sessionId="s1" turn={turn} isLast active />);
+    const btn = () => screen.getByRole("button", { name: /性能详情/ });
+    expect(btn().textContent).toBe("刚刚 · 11s");
+
+    act(() => {
+      vi.advanceTimersByTime(46_000);
+    });
+    expect(btn().textContent).toBe("1 分钟前 · 11s");
+
+    act(() => {
+      vi.advanceTimersByTime(60 * 60_000);
+    });
+    expect(btn().textContent).toBe("1 小时前 · 11s");
+
+    act(() => {
+      vi.advanceTimersByTime(3 * 60 * 60_000);
+    });
+    expect(btn().textContent).toBe("4 小时前 · 11s");
+
+    // 切离屏 active=false 时冻结当前文案，绝不回跳到挂载时的「刚刚」
+    rerender(<TurnFooter sessionId="s1" turn={turn} isLast active={false} />);
+    expect(btn().textContent).toBe("4 小时前 · 11s");
+
+    // 切回前台且时间已推进 1 小时时立刻校准为「5 小时前」
+    act(() => {
+      vi.setSystemTime(base + 5 * 60 * 60_000 + 5_000);
+    });
+    rerender(<TurnFooter sessionId="s1" turn={turn} isLast active />);
+    expect(btn().textContent).toBe("5 小时前 · 11s");
+  });
+
+  it("时间跳变与无关会话元数据变更不触发 Flow 整条消息流重绘", () => {
+    vi.useFakeTimers();
+    const base = new Date(2026, 5, 10, 12, 0, 0).getTime();
+    vi.setSystemTime(base);
+
+    const session = makeSession({
+      id: "s1",
+      title: "测试会话",
+      provider: "codex",
+      model: "gpt-5",
+      updated_at: base,
+    });
+    const tl = foldEvents(
+      [
+        testEnvelope(1, "s1", { type: "user_message", text: "你好", images: [] }, base - 2000),
+        testEnvelope(2, "s1", { type: "turn_started", turn_id: "t1", kind: "chat" }, base - 1500),
+        testEnvelope(3, "s1", { type: "text_delta", text: "收到" }, base - 500),
+        testEnvelope(4, "s1", testTurnFinished("t1", true, { duration_ms: 11_000 }), base),
+      ],
+      EMPTY_TIMELINE,
+    );
+    const topSpacerRef = createRef<HTMLDivElement>();
+    const bottomSpacerRef = createRef<HTMLDivElement>();
+    const range = { start: 0, end: tl.entries.length - 1, topPx: 0, bottomPx: 0 };
+    const compactSpy = vi.spyOn(format, "compactDuration");
+    const replySpy = vi.spyOn(timelineHelpers, "assistantReplyText");
+    const sliceSpy = vi.spyOn(tl.entries, "slice");
+
+    const { rerender } = render(
+      <Flow
+        session={session}
+        entries={tl.entries}
+        loaded
+        loadingMore={false}
+        range={range}
+        topSpacerRef={topSpacerRef}
+        bottomSpacerRef={bottomSpacerRef}
+        active
+      />,
+    );
+
+    const initialCompactCalls = compactSpy.mock.calls.length;
+    const initialReplyCalls = replySpy.mock.calls.length;
+    const initialSliceCalls = sliceSpy.mock.calls.length;
+    expect(screen.getByRole("button", { name: /性能详情/ }).textContent).toBe("刚刚 · 11s");
+
+    // 推进 4 小时：相对时间从「刚刚」逐级跳变到「4 小时前」，仅叶节点文本更新，Flow / TurnView / TurnFooter 全程零重绘
+    for (const stepMs of [46_000, 60_000, 60 * 60_000, 3 * 60 * 60_000]) {
+      act(() => {
+        vi.advanceTimersByTime(stepMs);
+      });
+    }
+    expect(screen.getByRole("button", { name: /性能详情/ }).textContent).toBe("4 小时前 · 11s");
+    expect(sliceSpy).toHaveBeenCalledTimes(initialSliceCalls);
+    expect(replySpy).toHaveBeenCalledTimes(initialReplyCalls);
+    expect(compactSpy).toHaveBeenCalledTimes(initialCompactCalls);
+
+    // 仅 updated_at / context_used / process_alive 变化时 Flow 同样零重绘
+    rerender(
+      <Flow
+        session={{
+          ...session,
+          updated_at: base + 9999,
+          context_used: 5000,
+          process_alive: false,
+        }}
+        entries={tl.entries}
+        loaded
+        loadingMore={false}
+        range={range}
+        topSpacerRef={topSpacerRef}
+        bottomSpacerRef={bottomSpacerRef}
+        active
+      />,
+    );
+    expect(sliceSpy).toHaveBeenCalledTimes(initialSliceCalls);
+    expect(replySpy).toHaveBeenCalledTimes(initialReplyCalls);
+    expect(compactSpy).toHaveBeenCalledTimes(initialCompactCalls);
+  });
+});

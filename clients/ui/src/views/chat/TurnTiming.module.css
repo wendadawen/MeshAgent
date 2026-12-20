@@ -117,6 +117,7 @@
 .tableWrap {
   max-height: 220px;
   overflow: auto;
+  overscroll-behavior-x: contain;
 }
 
 .table {

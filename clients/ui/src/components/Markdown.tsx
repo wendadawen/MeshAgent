@@ -29,6 +29,7 @@ import {
   CodeBlock,
   InPreCtx,
   MarkdownCtx,
+  MarkdownTable,
   type HastNode,
   type MarkdownRuntime,
 } from "./MarkdownCodeBlock";
@@ -284,11 +285,7 @@ const MARKDOWN_COMPONENTS: Components = {
     <CodeBlock node={node as HastNode | undefined}>{children}</CodeBlock>
   ),
   code: ({ className, children }) => <InlineCode className={className}>{children}</InlineCode>,
-  table: ({ children }) => (
-    <div className={styles.tableWrap}>
-      <table>{children}</table>
-    </div>
-  ),
+  table: ({ children }) => <MarkdownTable>{children}</MarkdownTable>,
   a: ({ href, children }) => <SafeLink href={href}>{children}</SafeLink>,
   img: ({ src, alt }) => <SafeImage src={src} alt={alt} />,
 };

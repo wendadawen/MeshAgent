@@ -1,5 +1,6 @@
 // 单轮性能触发器与极简详情面板：展示模型、完成时间、TTFT、TPS、令牌与原生逐次推理表。
 
+import { memo, type ReactNode } from "react";
 import { Icon } from "../../components/Icon";
 import {
   clock,
@@ -20,8 +21,9 @@ import {
 import type { TurnEntry } from "../../state/types";
 import styles from "./TurnTiming.module.css";
 
-export function TurnTimingTrigger(props: {
-  summary: string;
+export const TurnTimingTrigger = memo(function TurnTimingTrigger(props: {
+  summary: ReactNode;
+  ariaLabel?: string;
   open: boolean;
   tone?: "default" | "error";
   title?: string;
@@ -34,6 +36,9 @@ export function TurnTimingTrigger(props: {
   ]
     .filter(Boolean)
     .join(" ");
+  const ariaLabel =
+    props.ariaLabel ??
+    (typeof props.summary === "string" ? `性能详情：${props.summary}` : "性能详情");
 
   return (
     <button
@@ -41,7 +46,7 @@ export function TurnTimingTrigger(props: {
       className={cls}
       title={props.title}
       aria-expanded={props.open}
-      aria-label={`性能详情：${props.summary}`}
+      aria-label={ariaLabel}
       onClick={props.onToggle}
     >
       {props.tone === "error" ? <Icon name="alert" size={12} /> : null}
@@ -49,9 +54,12 @@ export function TurnTimingTrigger(props: {
       <Icon name={props.open ? "chevD" : "chevR"} size={11} className={styles.triggerChev} />
     </button>
   );
-}
+});
 
-export function TurnTiming(props: { turn: TurnEntry; modelLabel?: string | null }) {
+export const TurnTiming = memo(function TurnTiming(props: {
+  turn: TurnEntry;
+  modelLabel?: string | null;
+}) {
   const { turn } = props;
   const { ttft } = calcTurnTiming(turn);
   const ttftText = ttft.value !== null ? formatTtft(ttft) : "—";
@@ -175,4 +183,4 @@ export function TurnTiming(props: { turn: TurnEntry; modelLabel?: string | null 
       ) : null}
     </div>
   );
-}
+});

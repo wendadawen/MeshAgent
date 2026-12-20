@@ -5,16 +5,73 @@ import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { send } from "../../state/actions";
 import { errorLine, errorText } from "../../state/errors";
-import { compactDuration, describeModel, fullTime, relAgo, tick } from "../../state/format";
+import {
+  compactDuration,
+  describeModel,
+  fullTime,
+  nextRelAgoDelayMs,
+  relAgo,
+  tick,
+} from "../../state/format";
 import { useModels } from "../../state/selectors";
 import { isInteractive } from "../../state/reconnectGrace";
 import { useMesh } from "../../state/store";
 import { assistantReplyText } from "../../state/timelineHelpers";
 import type { ProviderKind, TurnEntry } from "../../state/types";
 import { copyText } from "../../state/ui";
-import { useNow } from "../hooks";
+import { useNow, useScheduledText } from "../hooks";
 import styles from "./Flow.module.css";
 import { TurnTiming, TurnTimingTrigger } from "./TurnTiming";
+
+/** 独立叶节点按相对时间真实跳变边界更新文案，杜绝时间戳变化波及回合页脚与整条会话流重绘。 */
+const RelativeAgo = memo(function RelativeAgo(props: { ts: number; active?: boolean }) {
+  const { ts, active = true } = props;
+  const compute = useCallback((now: number) => relAgo(ts, now), [ts]);
+  const nextDelay = useCallback((now: number) => nextRelAgoDelayMs(ts, now), [ts]);
+  return <>{useScheduledText(compute, nextDelay, active)}</>;
+});
+
+const LiveTurnFooter = memo(function LiveTurnFooter(props: { turn: TurnEntry; active?: boolean }) {
+  const { turn } = props;
+  const now = useNow(props.active === false ? null : 1000);
+  const waiting = turn.parts.find(
+    (p) =>
+      (p.kind === "approval" && !p.cancelled && p.decision === null) ||
+      (p.kind === "question" && !p.cancelled && p.answer === null),
+  );
+  if (waiting && (waiting.kind === "approval" || waiting.kind === "question")) {
+    return (
+      <div className={styles.footWrap}>
+        <div className={`${styles.foot} ${styles.footLive}`}>
+          <span className={styles.footLiveText}>
+            <Icon name="alert" size={12} />
+            {waiting.kind === "approval" ? "等待审批" : "等待回答"} · {tick(now - waiting.ts)}
+          </span>
+        </div>
+      </div>
+    );
+  }
+  if (turn.parts.at(-1)?.kind === "think") {
+    return null;
+  }
+  const waited = turn.parts.reduce(
+    (ms, p) =>
+      (p.kind === "approval" || p.kind === "question") && p.resolvedAt
+        ? ms + p.resolvedAt - p.ts
+        : ms,
+    0,
+  );
+  return (
+    <div className={styles.footWrap}>
+      <div className={`${styles.foot} ${styles.footLive}`}>
+        <span className={styles.footLiveText}>
+          <Icon name="spin" size={12} spin className={styles.run} />
+          {tick(now - turn.ts - waited)}
+        </span>
+      </div>
+    </div>
+  );
+});
 
 export const TurnFooter = memo(function TurnFooter(props: {
   sessionId: string;
@@ -27,17 +84,8 @@ export const TurnFooter = memo(function TurnFooter(props: {
 }) {
   const { turn } = props;
   const live = turn.state === "live";
-  // 完成超 1 小时的历史回合无需每 20s 轮询刷新；离屏/不可见时冻结时钟。
-  const tickMs =
-    props.active === false
-      ? null
-      : live
-        ? 1000
-        : turn.finishedAt !== null && Date.now() - turn.finishedAt < 3_600_000
-          ? 20_000
-          : null;
-  const now = useNow(tickMs);
   const [detailOpen, setDetailOpen] = useState(false);
+  const toggleDetail = useCallback(() => setDetailOpen((v) => !v), []);
   const [retrying, setRetrying] = useState(false);
   const retryingRef = useRef(false);
   const retryTokenRef = useRef(0);
@@ -85,48 +133,11 @@ export const TurnFooter = memo(function TurnFooter(props: {
   }, [turn.parts]);
 
   if (live) {
-    const waiting = turn.parts.find(
-      (p) =>
-        (p.kind === "approval" && !p.cancelled && p.decision === null) ||
-        (p.kind === "question" && !p.cancelled && p.answer === null),
-    );
-    if (waiting && (waiting.kind === "approval" || waiting.kind === "question")) {
-      return (
-        <div className={styles.footWrap}>
-          <div className={`${styles.foot} ${styles.footLive}`}>
-            <span className={styles.footLiveText}>
-              <Icon name="alert" size={12} />
-              {waiting.kind === "approval" ? "等待审批" : "等待回答"} · {tick(now - waiting.ts)}
-            </span>
-          </div>
-        </div>
-      );
-    }
-    if (turn.parts.at(-1)?.kind === "think") {
-      return null;
-    }
-    const waited = turn.parts.reduce(
-      (ms, p) =>
-        (p.kind === "approval" || p.kind === "question") && p.resolvedAt
-          ? ms + p.resolvedAt - p.ts
-          : ms,
-      0,
-    );
-    return (
-      <div className={styles.footWrap}>
-        <div className={`${styles.foot} ${styles.footLive}`}>
-          <span className={styles.footLiveText}>
-            <Icon name="spin" size={12} spin className={styles.run} />
-            {tick(now - turn.ts - waited)}
-          </span>
-        </div>
-      </div>
-    );
+    return <LiveTurnFooter turn={turn} active={props.active} />;
   }
   if (turn.finishedAt === null) return null;
 
   const fin = turn.finishedAt;
-  const ago = relAgo(fin, now);
   const dur = compactDuration(turn.durationMs);
   const quiet = !props.isLast && turn.state === "done";
   const copy = hasCopyText ? (
@@ -135,7 +146,7 @@ export const TurnFooter = memo(function TurnFooter(props: {
     </IconButton>
   ) : null;
 
-  const renderSummaryFooter = (summaryText: string) => (
+  const renderSummaryFooter = (suffix: string, ariaSuffix: string) => (
     <div className={styles.footWrap}>
       <div
         className={
@@ -145,10 +156,16 @@ export const TurnFooter = memo(function TurnFooter(props: {
       >
         {copy}
         <TurnTimingTrigger
-          summary={summaryText}
+          summary={
+            <>
+              <RelativeAgo ts={fin} active={props.active} />
+              {suffix}
+            </>
+          }
+          ariaLabel={`性能详情：${ariaSuffix}`}
           open={detailOpen}
           title={fullTime(fin)}
-          onToggle={() => setDetailOpen((v) => !v)}
+          onToggle={toggleDetail}
         />
         {modelChanged && modelText ? (
           <span className={styles.footModel} title={modelText}>
@@ -161,7 +178,7 @@ export const TurnFooter = memo(function TurnFooter(props: {
   );
 
   if (turn.state === "stopped") {
-    return renderSummaryFooter(`${ago} · 已停止 · ${dur}`);
+    return renderSummaryFooter(` · 已停止 · ${dur}`, `已停止 · ${dur}`);
   }
 
   if (turn.state === "error") {
@@ -170,23 +187,29 @@ export const TurnFooter = memo(function TurnFooter(props: {
     const continueTurn = disconnected && turn.parts.some((part) => part.kind !== "think");
     const resumeText = "继续处理上一个未完成的请求。请先核对已经执行的操作，再从中断处继续。";
     const hasPartialTiming = turn.timing?.firstOutputAt != null || turn.usage !== null;
-    const summaryText = `${ago} · 失败 · ${dur}`;
+    const summaryNode = (
+      <>
+        <RelativeAgo ts={fin} active={props.active} />
+        {` · 失败 · ${dur}`}
+      </>
+    );
     const errMsg = disconnected ? errorText(turn.error) : errorLine(turn.error);
     return (
       <div className={styles.footWrap}>
         <div className={styles.foot}>
           {hasPartialTiming ? (
             <TurnTimingTrigger
-              summary={summaryText}
+              summary={summaryNode}
+              ariaLabel={`性能详情：失败 · ${dur}`}
               open={detailOpen}
               tone="error"
               title={fullTime(fin)}
-              onToggle={() => setDetailOpen((v) => !v)}
+              onToggle={toggleDetail}
             />
           ) : (
             <span className={styles.footErrTag} title={fullTime(fin)}>
               <Icon name="alert" size={12} />
-              {summaryText}
+              {summaryNode}
             </span>
           )}
           {errMsg ? (
@@ -230,5 +253,5 @@ export const TurnFooter = memo(function TurnFooter(props: {
     );
   }
 
-  return renderSummaryFooter(`${ago} · ${dur}`);
+  return renderSummaryFooter(` · ${dur}`, dur);
 });

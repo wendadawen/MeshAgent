@@ -32,6 +32,58 @@ export function contextPercent(session: Session): number | null {
     : null;
 }
 
+/** 独立叶节点持有额度倒计时时钟，避免每 60s 牵连整条顶栏重绘。 */
+const ContextQuotaButton = memo(function ContextQuotaButton(props: {
+  session: Session;
+  narrow: boolean;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  const { session } = props;
+  const quotas = useMesh((s) => s.quotas);
+  const quota = resolveSessionQuota(quotas, session.provider, session.model);
+  const now = useNow(!props.narrow && quota?.resetsAt != null ? 60_000 : null);
+  const ctx = contextText(session);
+  const pct = contextPercent(session);
+  const quotaReset = quota ? formatResetIn(quota.resetsAt, now) : null;
+  const quotaDepletedWithAlt = Boolean(quota && quota.remaining === 0 && quota.hasOtherAvailable);
+  const quotaDotTone =
+    quota && quota.remaining <= 5
+      ? styles.quotaDotErr
+      : quota && quota.remaining <= 20
+        ? styles.quotaDotWarn
+        : null;
+  const quotaNote = quota
+    ? quotaDepletedWithAlt
+      ? `${VENDOR_NAME[session.provider]} · ${quota.shortTag} 已用尽 · 其他可用`
+      : quota.remaining === 0
+        ? `${VENDOR_NAME[session.provider]} · ${quota.shortTag} 已用尽${quotaReset ? ` · ${quotaReset}` : ""}`
+        : `${VENDOR_NAME[session.provider]} · ${quota.shortTag} 剩余 ${quota.remaining}%${quotaReset ? ` · ${quotaReset}` : ""}`
+    : "";
+  const ctxTitle = quotaNote ? `上下文 ${ctx} · ${quotaNote}` : `上下文 ${ctx}`;
+
+  return (
+    <button
+      type="button"
+      className={props.open ? `${styles.ctx} ${styles.ctxOn}` : styles.ctx}
+      title={ctxTitle}
+      aria-label={`会话与额度，${ctxTitle}`}
+      aria-expanded={props.open}
+      onClick={props.onToggle}
+    >
+      {pct === null ? null : (
+        <span className={styles.ctxBar}>
+          <ProgressBar percent={pct} variant="thin" warnAt={70} />
+        </span>
+      )}
+      <span>{props.narrow && pct !== null ? `${Math.round(pct)}%` : ctx}</span>
+      {quotaDotTone ? (
+        <span className={`${styles.quotaDot} ${quotaDotTone}`} aria-hidden="true" />
+      ) : null}
+    </button>
+  );
+});
+
 export const TopBar = memo(
   function TopBar(props: {
     session: Session;
@@ -51,7 +103,6 @@ export const TopBar = memo(
     const panelOpen = useMesh((s) => s.panels[session.id]?.open ?? false);
     const panelMaximized = usePrefs((s) => s.panelMaximized);
     const triage = useTriageSummary(session.id);
-    const quotas = useMesh((s) => s.quotas);
     const parent = useSession(session.parent_id);
     const collabChildren = useMesh((s) =>
       !session.parent_id ? (s.collabs[session.id] ?? EMPTY_COLLAB) : EMPTY_COLLAB,
@@ -86,26 +137,10 @@ export const TopBar = memo(
         return true;
       });
     }, [editingTitle]);
-    const now = useNow(60_000);
-    const ctx = contextText(session);
-    const pct = contextPercent(session);
-    const quota = resolveSessionQuota(quotas, session.provider, session.model);
-    const quotaReset = quota ? formatResetIn(quota.resetsAt, now) : null;
-    const quotaDepletedWithAlt = Boolean(quota && quota.remaining === 0 && quota.hasOtherAvailable);
-    const quotaDotTone =
-      quota && quota.remaining <= 5
-        ? styles.quotaDotErr
-        : quota && quota.remaining <= 20
-          ? styles.quotaDotWarn
-          : null;
-    const quotaNote = quota
-      ? quotaDepletedWithAlt
-        ? `${VENDOR_NAME[session.provider]} · ${quota.shortTag} 已用尽 · 其他可用`
-        : quota.remaining === 0
-          ? `${VENDOR_NAME[session.provider]} · ${quota.shortTag} 已用尽${quotaReset ? ` · ${quotaReset}` : ""}`
-          : `${VENDOR_NAME[session.provider]} · ${quota.shortTag} 剩余 ${quota.remaining}%${quotaReset ? ` · ${quotaReset}` : ""}`
-      : "";
-    const ctxTitle = quotaNote ? `上下文 ${ctx} · ${quotaNote}` : `上下文 ${ctx}`;
+    const toggleInfo = useCallback(() => {
+      setCollabOpen(false);
+      setInfoOpen((v) => !v);
+    }, []);
 
     const triageChipCls =
       triage.topLevel === "waiting"
@@ -208,27 +243,12 @@ export const TopBar = memo(
           ) : null}
 
           <div className={styles.anchor} ref={infoRef}>
-            <button
-              type="button"
-              className={infoOpen ? `${styles.ctx} ${styles.ctxOn}` : styles.ctx}
-              title={ctxTitle}
-              aria-label={`会话与额度，${ctxTitle}`}
-              aria-expanded={infoOpen}
-              onClick={() => {
-                setCollabOpen(false);
-                setInfoOpen((v) => !v);
-              }}
-            >
-              {pct === null ? null : (
-                <span className={styles.ctxBar}>
-                  <ProgressBar percent={pct} variant="thin" warnAt={70} />
-                </span>
-              )}
-              <span>{props.narrow && pct !== null ? `${Math.round(pct)}%` : ctx}</span>
-              {quotaDotTone ? (
-                <span className={`${styles.quotaDot} ${quotaDotTone}`} aria-hidden="true" />
-              ) : null}
-            </button>
+            <ContextQuotaButton
+              session={session}
+              narrow={props.narrow}
+              open={infoOpen}
+              onToggle={toggleInfo}
+            />
             {infoOpen ? (
               <Popover
                 placement="below-end"

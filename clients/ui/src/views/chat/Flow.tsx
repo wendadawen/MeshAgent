@@ -4,10 +4,16 @@ import { memo, useCallback, useMemo, useState, type RefObject } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button } from "../../components/controls";
 import { errorLine } from "../../state/errors";
-import { dayLabel, modelLabel, tailPath, VENDOR_NAME } from "../../state/format";
+import {
+  dayLabel,
+  modelLabel,
+  nextDayLabelDelayMs,
+  tailPath,
+  VENDOR_NAME,
+} from "../../state/format";
 import { useModels } from "../../state/selectors";
-import type { Entry, ModelInfo, ProviderKind, Session, SwitchNoteMeta } from "../../state/types";
-import { useNow } from "../hooks";
+import type { Entry, ProviderKind, Session, SwitchNoteMeta } from "../../state/types";
+import { useScheduledText } from "../hooks";
 import { UserMessage } from "./UserMessage";
 import { TurnView } from "./TurnView";
 import type { ChatWindowRange } from "./chatWindow";
@@ -15,7 +21,14 @@ import styles from "./Flow.module.css";
 
 const DIVIDER_GAP = 30 * 60_000;
 
-export const Flow = memo(function Flow(props: {
+const TimeDivider = memo(function TimeDivider(props: { ts: number; active?: boolean }) {
+  const { ts, active = true } = props;
+  const compute = useCallback((now: number) => dayLabel(ts, now), [ts]);
+  const nextDelay = useCallback((now: number) => nextDayLabelDelayMs(ts, now), [ts]);
+  return <div className={styles.divider}>{useScheduledText(compute, nextDelay, active)}</div>;
+});
+
+interface FlowProps {
   session: Session;
   entries: Entry[];
   loaded: boolean;
@@ -30,10 +43,52 @@ export const Flow = memo(function Flow(props: {
   matchedKeys?: ReadonlySet<string>;
   activeMatchKey?: string | null;
   active?: boolean;
-}) {
+}
+
+function sameFlowProps(prev: FlowProps, next: FlowProps): boolean {
+  if (
+    prev.entries !== next.entries ||
+    prev.loaded !== next.loaded ||
+    prev.loadError !== next.loadError ||
+    prev.onRetryLoad !== next.onRetryLoad ||
+    prev.loadingMore !== next.loadingMore ||
+    prev.loadEarlierFailed !== next.loadEarlierFailed ||
+    prev.onRetryLoadEarlier !== next.onRetryLoadEarlier ||
+    prev.range.start !== next.range.start ||
+    prev.range.end !== next.range.end ||
+    prev.range.topPx !== next.range.topPx ||
+    prev.range.bottomPx !== next.range.bottomPx ||
+    prev.topSpacerRef !== next.topSpacerRef ||
+    prev.bottomSpacerRef !== next.bottomSpacerRef ||
+    prev.matchedKeys !== next.matchedKeys ||
+    prev.activeMatchKey !== next.activeMatchKey ||
+    prev.active !== next.active
+  ) {
+    return false;
+  }
+  if (
+    prev.session.id !== next.session.id ||
+    prev.session.provider !== next.session.provider ||
+    prev.session.parent_id !== next.session.parent_id
+  ) {
+    return false;
+  }
+  if (next.entries.length === 0) {
+    return (
+      prev.session.model === next.session.model &&
+      prev.session.effort === next.session.effort &&
+      prev.session.fast === next.session.fast &&
+      prev.session.thinking === next.session.thinking &&
+      prev.session.context_tier === next.session.context_tier &&
+      prev.session.cwd === next.session.cwd &&
+      prev.session.permission === next.session.permission
+    );
+  }
+  return true;
+}
+
+export const Flow = memo(function Flow(props: FlowProps) {
   const { session, entries, range } = props;
-  const models = useModels(session.provider);
-  const now = useNow(props.active === false ? null : 60_000);
   // 唤醒卡展开态挂在虚拟窗口外，滚出 overscan 再回来不会把高度打回折叠态。
   const [openWakes, setOpenWakes] = useState<ReadonlySet<string>>(() => new Set());
   const toggleWake = useCallback((key: string) => {
@@ -58,7 +113,7 @@ export const Flow = memo(function Flow(props: {
   }, [entries]);
   const isChild = Boolean(session.parent_id);
   if (entries.length === 0) {
-    if (props.loaded) return <EmptyChat session={session} models={models} />;
+    if (props.loaded) return <EmptyChat session={session} />;
     if (props.loadError) {
       return (
         <div className={styles.loadErr} role="alert">
@@ -113,7 +168,7 @@ export const Flow = memo(function Flow(props: {
               .filter(Boolean)
               .join(" ")}
           >
-            {divider ? <div className={styles.divider}>{dayLabel(entry.ts, now)}</div> : null}
+            {divider ? <TimeDivider ts={entry.ts} active={props.active} /> : null}
             <EntryView
               sessionId={session.id}
               sessionProvider={session.provider}
@@ -135,7 +190,7 @@ export const Flow = memo(function Flow(props: {
       ) : null}
     </>
   );
-});
+}, sameFlowProps);
 
 const EntryView = memo(function EntryView(props: {
   sessionId: string;
@@ -195,10 +250,11 @@ function NoteRow(props: { text: string; switched?: SwitchNoteMeta }) {
   );
 }
 
-function EmptyChat(props: { session: Session; models: ModelInfo[] }) {
+function EmptyChat(props: { session: Session }) {
   const { session } = props;
+  const models = useModels(session.provider);
   const modelText = modelLabel(
-    props.models,
+    models,
     session.model,
     session.effort,
     session.fast,

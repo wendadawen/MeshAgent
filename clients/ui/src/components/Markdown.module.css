@@ -1,4 +1,4 @@
-/* Markdown 富文本排版：Editorial 无框横线表格、8+ 色语法高亮与柔和流式光标。 */
+/* Markdown 富文本排版：清晰网格宽表、8+ 色语法高亮与柔和流式光标。 */
 
 .md {
   min-width: 0;
@@ -31,6 +31,10 @@
   font-size: var(--fs-body);
   font-weight: 600;
   color: var(--color-text);
+}
+
+.md > h1 {
+  margin-top: 1.4em;
 }
 
 .md > h2 {
@@ -71,6 +75,25 @@
   margin-top: 0.3em;
 }
 
+.md li > * + * {
+  margin-top: 0.45em;
+}
+
+.md :global(.contains-task-list) {
+  list-style: none;
+  padding-left: 0.15em;
+}
+
+.md :global(.task-list-item) {
+  padding-left: 0;
+}
+
+.md :global(.task-list-item) input[type="checkbox"] {
+  margin-right: 0.5em;
+  vertical-align: -0.1em;
+  accent-color: var(--color-accent);
+}
+
 .md li::marker {
   color: var(--color-text-4);
 }
@@ -93,9 +116,15 @@
 }
 
 .md blockquote {
-  padding: 2px 0 2px 14px;
-  border-left: 2px solid color-mix(in srgb, currentColor 28%, transparent);
+  padding: var(--space-2) var(--space-4);
+  border-left: 3px solid var(--color-line-strong);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: color-mix(in srgb, var(--color-surface-sub) 55%, transparent);
   color: var(--color-text-2);
+}
+
+.md blockquote > * + * {
+  margin-top: 0.55em;
 }
 
 .md :not(pre) > code {
@@ -144,10 +173,56 @@
   }
 }
 
-/* Editorial 无框表格：去外框、去竖线、去灰表头，首尾列与正文左右齐平。 */
+/* 带清晰外框、淡色表头、纵横网格线与左右横滑边缘提示的响应式宽表。 */
+.tableFrame {
+  position: relative;
+  max-width: 100%;
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  overflow: hidden;
+}
+
+.tableFrame::before,
+.tableFrame::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 2;
+  width: 24px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.16s var(--ease);
+}
+
+.tableFrame::before {
+  left: 0;
+  background: linear-gradient(
+    to right,
+    color-mix(in srgb, var(--color-text) 12%, transparent),
+    transparent
+  );
+}
+
+.tableFrame::after {
+  right: 0;
+  background: linear-gradient(
+    to left,
+    color-mix(in srgb, var(--color-text) 12%, transparent),
+    transparent
+  );
+}
+
+.tableFrame[data-scroll-left="true"]::before,
+.tableFrame[data-scroll-right="true"]::after {
+  opacity: 1;
+}
+
 .tableWrap {
   max-width: 100%;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
 }
 
@@ -157,11 +232,14 @@
   min-width: 100%;
   border-collapse: collapse;
   font-size: var(--fs-ui);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
 }
 
 .md th,
 .md td {
-  padding: var(--space-3) var(--space-5) var(--space-3) 0;
+  padding: var(--space-2) var(--space-4);
+  border-right: 1px solid var(--color-line);
   border-bottom: 1px solid var(--color-line);
   text-align: left;
   vertical-align: top;
@@ -171,7 +249,7 @@
 
 .md th:last-child,
 .md td:last-child {
-  padding-right: 0;
+  border-right: 0;
 }
 
 .md tr:last-child td {
@@ -180,26 +258,73 @@
 
 .md th {
   border-bottom-color: var(--color-line-strong);
-  background: transparent;
+  background: var(--color-surface-sub);
   font-weight: 600;
   color: var(--color-text);
   white-space: nowrap;
 }
 
+.md tbody tr:nth-child(even) td {
+  background: color-mix(in srgb, var(--color-surface-sub) 46%, transparent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .md tbody tr:hover td {
+    background: var(--color-hover);
+  }
+}
+
+.md th[align="right"],
+.md td[align="right"] {
+  text-align: right;
+}
+
+.md th[align="center"],
+.md td[align="center"] {
+  text-align: center;
+}
+
 .md td {
-  max-width: 320px;
+  max-width: 280px;
   white-space: normal;
   overflow-wrap: break-word;
 }
 
 .md th code,
 .md td code {
-  display: inline-block;
-  max-width: 100%;
-  overflow-x: auto;
-  vertical-align: bottom;
-  white-space: nowrap;
+  display: inline;
+  padding: 1px 4px;
+  font-size: 0.86em;
+  white-space: normal;
+  overflow-wrap: anywhere;
   word-break: normal;
+}
+
+@media (max-width: 959px) {
+  .md table {
+    font-size: var(--fs-sm);
+    line-height: 1.45;
+  }
+
+  .md th,
+  .md td {
+    padding: var(--space-2) 10px;
+  }
+
+  .md th {
+    max-width: 168px;
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
+
+  .md td {
+    max-width: 168px;
+  }
+
+  .md th:first-child,
+  .md td:first-child {
+    max-width: 148px;
+  }
 }
 
 .md details {
@@ -207,6 +332,10 @@
   border: 1px solid var(--color-line);
   border-radius: var(--radius-md);
   background: var(--color-surface-sub);
+}
+
+.md details > * + * {
+  margin-top: 0.65em;
 }
 
 .md summary {
@@ -226,11 +355,14 @@
   margin: 0.6em 0;
   padding: var(--space-1) 0;
   overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
 }
 
 .md hr {
   height: 1px;
+  margin: 1.2em 0;
   border: 0;
   background: var(--color-line);
 }
@@ -256,6 +388,7 @@
   display: flex;
   gap: var(--space-3);
   overflow-x: auto;
+  overscroll-behavior-x: contain;
   scroll-snap-type: x mandatory;
   -webkit-overflow-scrolling: touch;
   padding: var(--space-1) 0 var(--space-2);
@@ -361,6 +494,7 @@
 .pre {
   padding: var(--space-1) var(--space-4) var(--space-4);
   overflow-x: auto;
+  overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
   font-size: var(--fs-ui);
   font-variant-ligatures: none;

@@ -159,6 +159,10 @@
 }
 
 @media (max-width: 959px) {
+  .stage {
+    animation: none;
+  }
+
   .flow {
     padding: var(--space-4) var(--space-5) var(--space-3);
   }

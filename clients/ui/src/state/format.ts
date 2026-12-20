@@ -36,6 +36,24 @@ export function relAgo(ts: number, now: number): string {
   return `${Math.floor(s / 86400)} 天前`;
 }
 
+/** 计算 `relAgo(ts, now)` 下一次真正发生文案跳变所需的毫秒数，供叶节点精准按需调度。 */
+export function nextRelAgoDelayMs(ts: number, now: number): number {
+  const ageMs = now - ts;
+  if (ageMs < 45_000) return Math.max(50, 45_000 - ageMs + 50);
+  if (ageMs < 3_600_000) {
+    const curMin = Math.max(1, Math.round(ageMs / 60_000));
+    const nextBoundary = Math.min(3_600_000, (curMin + 0.5) * 60_000);
+    return Math.max(50, nextBoundary - ageMs + 50);
+  }
+  if (ageMs < 86_400_000) {
+    const nextBoundary = (Math.floor(ageMs / 3_600_000) + 1) * 3_600_000;
+    return Math.max(50, nextBoundary - ageMs + 50);
+  }
+  if (ageMs < 172_800_000) return Math.max(50, 172_800_000 - ageMs + 50);
+  const nextBoundary = (Math.floor(ageMs / 86_400_000) + 1) * 86_400_000;
+  return Math.max(50, nextBoundary - ageMs + 50);
+}
+
 /** 侧栏行尾：「刚刚 / 3 分钟 / 2 小时 / 昨天 / 4 天 / 2 个月」 */
 export function relShort(ts: number, now: number): string {
   const s = (now - ts) / 1000;
@@ -118,6 +136,15 @@ export function dayLabel(ts: number, now: number): string {
       ? "昨天"
       : `${d.getMonth() + 1} 月 ${d.getDate()} 日`;
   return `${day} ${clock(ts)}`;
+}
+
+/** 仅今天/昨天分隔线会在本地次日零点跳变；更早日期永不变化，返回 null 零定时器开销。 */
+export function nextDayLabelDelayMs(ts: number, now: number): number | null {
+  const n = new Date(now);
+  const yesterdayStart = new Date(n.getFullYear(), n.getMonth(), n.getDate() - 1).getTime();
+  if (ts < yesterdayStart) return null;
+  const nextMidnight = new Date(n.getFullYear(), n.getMonth(), n.getDate() + 1).getTime();
+  return Math.max(1000, nextMidnight - now + 50);
 }
 
 /** token 数「18.4k / 1.25M」 */

@@ -62,21 +62,21 @@ function getSharedClock(ms: number): SharedClock {
 
 const noopSubscribe = () => () => undefined;
 
-/** 共享单例时钟：相同刷新周期的所有组件复用同一个定时器，`ms = null` 时零定时器开销。 */
+/** 共享单例时钟：相同刷新周期的所有组件复用同一个定时器，`ms = null` 时冻结在最近一次时刻而不回跳。 */
 export function useNow(ms: number | null): number {
-  const staticNow = useRef(Date.now());
+  const lastNow = useRef(Date.now());
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
       if (ms === null || ms <= 0) return noopSubscribe();
       const clock = getSharedClock(ms);
-      clock.now = Date.now();
-      clock.listeners.add(onStoreChange);
       if (clock.timer === null) {
+        clock.now = Date.now();
         clock.timer = window.setInterval(() => {
           clock.now = Date.now();
           clock.listeners.forEach((fn) => fn());
         }, ms);
       }
+      clock.listeners.add(onStoreChange);
       return () => {
         clock.listeners.delete(onStoreChange);
         if (clock.listeners.size === 0 && clock.timer !== null) {
@@ -89,10 +89,55 @@ export function useNow(ms: number | null): number {
     [ms],
   );
   const getSnapshot = useCallback(
-    () => (ms === null || ms <= 0 ? staticNow.current : getSharedClock(ms).now),
+    () => (ms === null || ms <= 0 ? lastNow.current : getSharedClock(ms).now),
     [ms],
   );
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const now = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  lastNow.current = now;
+  return now;
+}
+
+const MAX_TIMEOUT_MS = 2_147_483_000;
+
+/** 按文本真实跳变边界单次调度定时器，仅在当前叶节点就地更新文本，不触发整条会话列表重绘。 */
+export function useScheduledText(
+  compute: (now: number) => string,
+  nextDelay: (now: number) => number | null,
+  active = true,
+): string {
+  const [text, setText] = useState(() => compute(Date.now()));
+
+  useEffect(() => {
+    if (!active) return;
+    let timer: number | null = null;
+    const clear = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const refresh = () => {
+      clear();
+      const now = Date.now();
+      const next = compute(now);
+      setText((prev) => (prev === next ? prev : next));
+      const delay = nextDelay(now);
+      if (delay !== null && Number.isFinite(delay)) {
+        timer = window.setTimeout(refresh, Math.max(50, Math.min(delay, MAX_TIMEOUT_MS)));
+      }
+    };
+    refresh();
+    const onVis = () => {
+      if (typeof document === "undefined" || !document.hidden) refresh();
+    };
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clear();
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [active, compute, nextDelay]);
+
+  return text;
 }
 
 /** 高危操作的二次点击内联确认钩子：首次点击进入待确认态并在 timeoutMs 后自动复位。 */

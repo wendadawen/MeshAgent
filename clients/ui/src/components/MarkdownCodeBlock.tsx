@@ -1,6 +1,15 @@
 // Markdown 代码块与运行时上下文：支持语言展示、自动换行切换、一键复制与 Mermaid 图表分流。
 
-import { createContext, useContext, useState, type ReactNode } from "react";
+import {
+  createContext,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useCopyFeedback } from "./asyncHooks";
 import { Icon } from "./Icon";
 import { MermaidBlock } from "./MermaidBlock";
@@ -126,3 +135,41 @@ export function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
     </div>
   );
 }
+
+/** 带网格边框与左右滚动边缘提示的 Markdown 宽表容器，确保窄屏宽表一眼可辨且横滑顺手。 */
+export const MarkdownTable = memo(function MarkdownTable(props: { children?: ReactNode }) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [edges, setEdges] = useState({ left: false, right: false });
+
+  const syncEdges = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    const left = el.scrollLeft > 1;
+    const right = maxScroll > 1 && el.scrollLeft < maxScroll - 1;
+    setEdges((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+  }, []);
+
+  useEffect(() => {
+    syncEdges();
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(syncEdges);
+    ro.observe(el);
+    const table = el.firstElementChild;
+    if (table) ro.observe(table);
+    return () => ro.disconnect();
+  }, [syncEdges]);
+
+  return (
+    <div
+      className={styles.tableFrame}
+      data-scroll-left={edges.left || undefined}
+      data-scroll-right={edges.right || undefined}
+    >
+      <div ref={scrollRef} className={styles.tableWrap} onScroll={syncEdges}>
+        <table>{props.children}</table>
+      </div>
+    </div>
+  );
+});
