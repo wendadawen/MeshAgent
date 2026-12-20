@@ -2,7 +2,7 @@
 
 **在一个统一、端到端加密的工作台里，通过 macOS 与 Android 随时控制多台机器上的本地编程助手。**
 
-[English](README.md) · 简体中文 · [下载发布版](https://github.com/wendadawen/MeshAgent/releases) · [CI 状态](https://github.com/wendadawen/MeshAgent/actions/workflows/ci.yml) · [PolyForm Noncommercial 1.0.0](LICENSE)
+[English](README.md) · 简体中文 · [下载发布版](https://github.com/wendadawen/MeshAgent/releases) · [CI 状态](https://github.com/wendadawen/MeshAgent/actions/workflows/ci.yml) · [MITNC-1.0](LICENSE)
 
 ---
 
@@ -92,6 +92,6 @@ Hub 默认将数据存放在 `~/.meshagent/v4/`（可通过 `--data-dir` 或 `ME
 
 ## 许可协议
 
-本项目采用 **[PolyForm Noncommercial License 1.0.0](LICENSE)** 协议。
+本项目采用 **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)**（`LicenseRef-MITNC-1.0`）协议。
 
-允许个人学习、研究及非商业用途免费使用与修改；未经授权禁止用于任何商业用途。
+除 Anthropic, PBC 及其关联方、爬虫、训练/评测管线与产品外，其余任何个人与组织均可按 MIT 风格条款自由使用、修改、分发与商用。完整条款见 [LICENSE](LICENSE)。

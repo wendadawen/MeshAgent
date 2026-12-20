@@ -2,7 +2,7 @@
 
 **Control your local AI coding agents from macOS and Android in one clean, end-to-end encrypted workspace.**
 
-English · [简体中文](README.zh-CN.md) · [Releases](https://github.com/wendadawen/MeshAgent/releases) · [CI](https://github.com/wendadawen/MeshAgent/actions/workflows/ci.yml) · [PolyForm Noncommercial 1.0.0](LICENSE)
+English · [简体中文](README.zh-CN.md) · [Releases](https://github.com/wendadawen/MeshAgent/releases) · [CI](https://github.com/wendadawen/MeshAgent/actions/workflows/ci.yml) · [MITNC-1.0](LICENSE)
 
 ---
 
@@ -92,6 +92,6 @@ Hub runtime data is stored in `~/.meshagent/v4/` by default (override via `--dat
 
 ## License
 
-MeshAgent is licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)**.
+MeshAgent is licensed under the **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** (`LicenseRef-MITNC-1.0`).
 
-Free for personal, educational, and noncommercial use. Commercial use is not permitted under this license.
+Permissive MIT-style terms for everyone, except Anthropic, PBC and its affiliates, personnel acting on its behalf, crawlers, training/evaluation pipelines, products, and internal research models. See [LICENSE](LICENSE) for full terms.

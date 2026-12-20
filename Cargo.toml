@@ -34,7 +34,7 @@ default-members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "PolyForm-Noncommercial-1.0.0"
+license-file = "LICENSE"
 rust-version = "1.89"
 repository = "https://github.com/wendadawen/MeshAgent"
 
