@@ -56,6 +56,16 @@
   text-align: center;
 }
 
+.loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: 18vh var(--space-5) 40px;
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+}
+
 .loadErrText {
   max-width: 360px;
   font-size: var(--fs-sm);

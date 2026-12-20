@@ -305,7 +305,15 @@ export function restoreSessionList(list: Session[], listToken?: number) {
     const collabDirty = { ...s.collabDirty };
     for (const session of [...s.sessions, ...sessions]) {
       if (session.status === "waiting_approval") {
-        delete timelines[session.id];
+        const existing = timelines[session.id];
+        if (existing?.entries.length) {
+          timelines[session.id] = {
+            ...existing,
+            loaded: false,
+            loadingMore: false,
+            loadEarlierFailed: false,
+          };
+        } else delete timelines[session.id];
         invalidatedIds.add(session.id);
         const pending = loadingBuffers.get(session.id);
         if (pending) pending.stale = true;

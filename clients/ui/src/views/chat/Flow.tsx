@@ -128,7 +128,12 @@ export const Flow = memo(function Flow(props: FlowProps) {
         </div>
       );
     }
-    return null;
+    return (
+      <div className={styles.loading} role="status" aria-live="polite">
+        <Icon name="spin" size={16} spin />
+        <span>正在加载会话…</span>
+      </div>
+    );
   }
   const last = entries.length - 1;
   const visibleEntries = entries.slice(range.start, range.end + 1);

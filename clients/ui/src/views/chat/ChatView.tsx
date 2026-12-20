@@ -20,6 +20,7 @@ import {
   retryLoadSession,
 } from "../../state/actions";
 import { registerBackHandler } from "../../state/back";
+import { subscribeHostResume } from "../../state/connection";
 import { clearNotificationTarget, consumeNotificationTarget } from "../../state/notificationTarget";
 import { sessionById, useActiveSession, useTimeline } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -44,11 +45,25 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
   const loaded = useMesh((s) => (sessionId ? Boolean(s.timelines[sessionId]?.loaded) : false));
   const loadError = useMesh((s) => (sessionId ? (s.sessionLoadErrors[sessionId] ?? null) : null));
   const loadGen = useMesh((s) => s.sessionLoadGen);
+  const [docVisible, setDocVisible] = useState(
+    () => typeof document === "undefined" || !document.hidden,
+  );
 
-  // 同时监听 `loaded` 与 `loadGen`：漏帧/重连/重试后自动触发重拉，仅在当前有失败提示时等待用户重试或重连。
   useEffect(() => {
-    if (sessionId && connected && !loaded && !loadError) void ensureLoaded(sessionId);
-  }, [sessionId, connected, loaded, loadError, loadGen]);
+    if (typeof document === "undefined") return;
+    const sync = () => setDocVisible(!document.hidden);
+    document.addEventListener("visibilitychange", sync);
+    const offResume = subscribeHostResume(sync);
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      offResume();
+    };
+  }, []);
+
+  // 同时监听 `loaded`、`docVisible` 与 `loadGen`：仅在页面前台可见时补拉，避免后台冻结期间发出的请求锁死错误态。
+  useEffect(() => {
+    if (sessionId && connected && docVisible && !loaded && !loadError) void ensureLoaded(sessionId);
+  }, [sessionId, connected, docVisible, loaded, loadError, loadGen]);
 
   if (start) return <NewChat key={start.key} draft={start} {...props} />;
   if (!session) {

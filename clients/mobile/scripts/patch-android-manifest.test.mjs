@@ -93,6 +93,11 @@ test("Android 原生入口、保活、剪贴板与恢复安装源码满足关键
   assert.equal(mainActivity.match(/meshHost\?\.destroy\(\)/g)?.length, 2);
   assert.match(mainActivity, /KeepAliveService\.refreshNotification/);
   assert.match(mainActivity, /mesh-host-resume/);
+  assert.match(mainActivity, /setRendererPriorityPolicy\(priority, false\)/);
+  assert.match(mainActivity, /WebView\.RENDERER_PRIORITY_IMPORTANT/);
+  assert.match(mainActivity, /WebView\.RENDERER_PRIORITY_BOUND/);
+  assert.match(mainActivity, /webView\.invalidate\(\)/);
+  assert.match(mainActivity, /webView\.requestLayout\(\)/);
   assert.match(mainActivity, /@Volatile private var meshPluginLoadedOnce = false/);
   assert.match(mainActivity, /captureNotificationIntent/);
   assert.match(mainActivity, /clearNotificationExtras/);

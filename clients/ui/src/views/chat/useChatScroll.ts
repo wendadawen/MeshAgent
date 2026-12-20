@@ -1,5 +1,6 @@
 // 对话滚动与虚拟窗口：贴底、翻页补偿、视口锚点防跳动、搜索与通知定位共用一套控制器。
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { subscribeHostResume } from "../../state/connection";
 import {
   buildOffsets,
   captureViewportAnchor,
@@ -147,8 +148,16 @@ export function useChatScroll(options: ChatScrollOptions) {
         if (spacerChanged) act.pinBottom(box);
       } else {
         const aligned = s.viewAnchor ? act.alignViewport(box) : null;
+        const actualTop = Math.round(box.scrollTop);
         if (aligned === null || spacerChanged) {
           s.viewAnchor = captureViewportAnchor(box, area);
+        }
+        // 时间线重载或宿主页恢复后若实际滚动位置已偏离虚拟窗口坐标，立刻回对齐防止露白垫片。
+        if (
+          (aligned === null && Math.abs(actualTop - win.top) > 2) ||
+          Math.abs(actualTop - win.top) > Math.max(120, Math.round(win.vh * 0.25))
+        ) {
+          setWin((w) => (w.top === actualTop ? w : { ...w, top: actualTop }));
         }
       }
     }
@@ -354,6 +363,24 @@ export function useChatScroll(options: ChatScrollOptions) {
       });
       for (const node of [el, flow.current, dock.current]) if (node) observer.observe(node);
     }
+    const onHostResume = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      const box = scroll.current;
+      if (!box) return;
+      syncViewH(box);
+      if (s.stick && !s.jumping) {
+        act.followBottom(box);
+        act.syncWindowTop(box, { force: true });
+      } else {
+        const actualTop = Math.round(box.scrollTop);
+        setWin((w) => (w.top === actualTop ? w : { ...w, top: actualTop }));
+        act.syncWindowTop(box, { force: true });
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onHostResume);
+    }
+    const offResume = subscribeHostResume(onHostResume);
     const unbind =
       el &&
       bindChatScrollInput(el, s, {
@@ -370,6 +397,10 @@ export function useChatScroll(options: ChatScrollOptions) {
         settleJump: act.settleJump,
       });
     return () => {
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onHostResume);
+      }
+      offResume();
       unbind?.();
       observer?.disconnect();
       entryObserver.disconnect();

@@ -146,7 +146,8 @@ export function computeChatWindow(
     start = Math.max(0, focusIndex - 10);
     end = Math.min(n - 1, focusIndex + 16);
   } else {
-    const effectiveTop = anchorTail ? Math.max(0, total - effectiveVh) : Math.max(0, scrollTop);
+    const maxTop = Math.max(0, total - effectiveVh);
+    const effectiveTop = anchorTail ? maxTop : Math.min(maxTop, Math.max(0, scrollTop));
     const minTop = Math.max(0, effectiveTop - overscan);
     const maxBottom = anchorTail ? total : effectiveTop + effectiveVh + overscan;
     start = binaryFindStart(offsets, entries, heights, minTop);

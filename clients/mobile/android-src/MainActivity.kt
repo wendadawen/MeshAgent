@@ -1,6 +1,7 @@
 package dev.meshagent.mobile
 
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.view.ViewGroup
 import android.webkit.WebView
@@ -72,6 +73,7 @@ class MainActivity : TauriActivity() {
         meshHost?.destroy()
         meshWebView = webView
         meshWebViewCreated = true
+        applyRendererPriority(webView, WebView.RENDERER_PRIORITY_IMPORTANT)
         val updater = ApkUpdater(this, webView)
         val host = AndroidHostBridge(this, webView)
         val dispatcher = AndroidBridgeDispatcher(webView, host, updater)
@@ -176,11 +178,34 @@ class MainActivity : TauriActivity() {
         ViewCompat.requestApplyInsets(content)
     }
 
+    // 切入后台时保持 WebView 渲染进程与前台保活服务同级绑定，避免系统瞬间降权回收导致切回白屏。
+    private fun applyRendererPriority(webView: WebView?, priority: Int) {
+        if (webView == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        try {
+            webView.setRendererPriorityPolicy(priority, false)
+        } catch (_: Exception) {
+            // 忽略个别定制系统 WebView 实现差异
+        }
+    }
+
+    override fun onPause() {
+        applyRendererPriority(meshWebView, WebView.RENDERER_PRIORITY_BOUND)
+        super.onPause()
+    }
+
     override fun onResume() {
         super.onResume()
+        applyRendererPriority(meshWebView, WebView.RENDERER_PRIORITY_IMPORTANT)
+        val webView = meshWebView
+        webView?.post {
+            if (!isFinishing && !isDestroyed && meshWebView === webView) {
+                webView.invalidate()
+                webView.requestLayout()
+            }
+        }
         meshUpdater?.onHostResume()
         KeepAliveService.refreshNotification(this)
-        meshWebView?.evaluateJavascript(
+        webView?.evaluateJavascript(
             "(function(){try{window.dispatchEvent(new Event('mesh-host-resume'))}catch(e){}})()",
             null,
         )

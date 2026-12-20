@@ -212,8 +212,21 @@ export function startConnection(b: ClientBridge): () => void {
   const offResume = b.onHostResume(() => {
     if (!rpc.isGeneration(gen)) return;
     resumeVisibleTimeline();
-    const { hubId, connection } = useMesh.getState();
+    const { hubId, connection, activeId, timelines, sessionLoadErrors } = useMesh.getState();
     if (!hubId) return;
+    // 回到前台若当前会话尚未加载或残留后台期失败态，立刻清错并递增加载代际恢复拉取。
+    if (
+      activeId &&
+      connection.state === "connected" &&
+      (typeof document === "undefined" || !document.hidden) &&
+      (!timelines[activeId]?.loaded || Boolean(sessionLoadErrors[activeId])) &&
+      !loadingBuffers.has(activeId)
+    ) {
+      useMesh.setState((s) => {
+        const { [activeId]: _cleared, ...restErrors } = s.sessionLoadErrors;
+        return { sessionLoadErrors: restErrors, sessionLoadGen: s.sessionLoadGen + 1 };
+      });
+    }
     const shouldWake =
       connection.state === "connecting" ||
       connection.state === "reconnecting" ||
@@ -481,7 +494,9 @@ function onConnection(next: HubConnectionState) {
   }
   if (prev !== "connected" || seqRolledBack) {
     if (prev !== "connected") {
-      // 仅在刚建立连接时用握手名与本 Link 身份初始化，避免每轮心跳覆盖改名后的状态。
+      // 仅在刚建立连接时用握手名与本 Link 身份初始化，避免每轮心跳覆盖改名后的状态；
+      // 先清空断线前遗留的在途加载槽，防止旧套接字晚到报错反咬新连接或卡住 ensureLoaded。
+      resetInFlightLoadingStates();
       clearLoadFailuresOnReconnect();
       applyHubName(useMesh.getState().hubId, next.server.name);
       useMesh.setState({ currentLink: next.link ?? null });

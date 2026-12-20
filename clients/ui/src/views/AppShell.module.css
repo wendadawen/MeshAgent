@@ -237,8 +237,8 @@
     env(safe-area-inset-left);
   z-index: var(--z-base);
   width: auto;
+  overflow: hidden;
   border: 0;
-  contain: layout paint style;
   transform: none;
   visibility: visible;
   transition:
@@ -265,7 +265,7 @@
     env(safe-area-inset-left);
   z-index: var(--z-pane);
   margin: 0;
-  contain: layout paint style;
+  overflow: hidden;
   visibility: visible;
   transition:
     transform 0.34s var(--ease-spring),
@@ -304,8 +304,8 @@
     env(safe-area-inset-left);
   z-index: var(--z-pane-top);
   width: auto;
+  overflow: hidden;
   border: 0;
-  contain: layout paint style;
   transform: translateX(100%);
   visibility: hidden;
   transition:
