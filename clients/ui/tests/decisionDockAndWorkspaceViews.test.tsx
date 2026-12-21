@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PROVIDERS } from "../src/bridge/mockData";
 import { Dialog } from "../src/components/overlays";
-import type { EventEnvelope, Session, WorktreeInfo } from "../src/protocol";
+import type { EventEnvelope, Session } from "../src/protocol";
 import * as actions from "../src/state/actions";
 import * as connection from "../src/state/connection";
 import * as hubActions from "../src/state/hubActions";
@@ -32,7 +32,6 @@ import {
 } from "../src/views/workspace/markdownHighlight";
 import { WebOverlayDialogs } from "../src/views/workspace/WebOverlayDialogs";
 import { Workspace } from "../src/views/workspace/Workspace";
-import { WorktreeDialog } from "../src/views/workspace/WorktreeDialog";
 import { DEFAULT_TEST_CAPS, testConnectedState } from "./fixtures/bridge";
 import {
   resetMeshState,
@@ -63,19 +62,8 @@ const mkFile = (path: string, content: string): FileContent => ({
   data_base64: null,
 });
 
-const mkWt = (path: string, branch: string): WorktreeInfo => ({
-  path,
+const mkGraph = (branch: string, _repoRoot: string, path: string) => ({
   branch,
-  head_sha: "abc",
-  is_main: true,
-  is_managed: false,
-  dirty: false,
-  active_sessions: 1,
-});
-
-const mkGraph = (branch: string, repo_root: string, path: string) => ({
-  branch,
-  repo_root,
   dirty_dirs: [],
   dirty_files: [{ path, status: "M", staged: false }],
   branches: [],
@@ -279,7 +267,7 @@ describe("P0: Workspace GitTab 切 cwd 彻底卸载重挂清零", () => {
   });
 });
 
-describe("P1: markdownHighlight 持有者隔离、全屏不重挂、WorktreeDialog 与 FileContextMenu", () => {
+describe("P1: markdownHighlight 持有者隔离、全屏不重挂与 FileContextMenu", () => {
   it("CSS.highlights 由持有者 Token 隔离，旧预览清理不会误删活跃预览高亮", () => {
     const store = new Map<string, unknown>();
     const registry = {
@@ -362,34 +350,6 @@ describe("P1: markdownHighlight 持有者隔离、全屏不重挂、WorktreeDial
     rerender(preview);
     fireEvent.keyDown(window, { key: "Escape" });
     expect(panel.hasAttribute("data-fullscreen-child")).toBe(false);
-  });
-
-  it("WorktreeDialog 不传 narrow 窄框且切会话后丢弃过期 listWorktrees 回包", async () => {
-    let resolveS1: (list: WorktreeInfo[]) => void = noop;
-    vi.spyOn(workspace, "listWorktrees").mockImplementation((sid) =>
-      sid === "s1"
-        ? new Promise((r) => {
-            resolveS1 = r;
-          })
-        : Promise.resolve([mkWt("/repo-s2", "feat/s2")]),
-    );
-
-    const { rerender } = render(
-      <WorktreeDialog sessionId="s1" currentBranch="main" onClose={noop} />,
-    );
-    expect(screen.getByRole("dialog", { name: "隔离 Worktree 管理" }).className).not.toContain(
-      "dlgNarrow",
-    );
-
-    rerender(<WorktreeDialog sessionId="s2" currentBranch="feat/s2" onClose={noop} />);
-    expect(await screen.findByText("feat/s2")).toBeTruthy();
-
-    await act(async () => {
-      resolveS1([mkWt("/repo-s1", "stale/s1")]);
-      await Promise.resolve();
-    });
-    expect(screen.queryByText("stale/s1")).toBeNull();
-    expect(screen.getByText("feat/s2")).toBeTruthy();
   });
 
   it("FileContextMenu 支持初始聚焦、方向键/Home/End、关闭归还焦点与缩放重算坐标", () => {

@@ -13,7 +13,7 @@ use crate::model::{
 use crate::workspace::{
     BgTaskInfo, CdpTargetInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchDiff,
     GitBranchInfo, GitCommitDetail, GitCommitInfo, GitStatusFile, SessionProcessEntry,
-    WebBrowserInfo, WebControlState, WorktreeInfo,
+    WebBrowserInfo, WebControlState,
 };
 
 /// 对应指令的强类型返回载荷。
@@ -120,9 +120,6 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
         dirty_dirs: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
-        repo_root: Option<String>,
         branches: Vec<GitBranchInfo>,
         commits: Vec<GitCommitInfo>,
     },
@@ -132,20 +129,6 @@ pub enum Reply {
     },
     WorkspaceGitCommit(GitCommitDetail),
     WorkspaceGitBranchDiff(GitBranchDiff),
-    WorkspaceWorktrees {
-        worktrees: Vec<WorktreeInfo>,
-    },
-    WorkspaceWorktreeCreated(WorktreeInfo),
-    WorkspaceWorktreeRemoved {
-        removed: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
-        reason: Option<String>,
-    },
-    WorkspaceWorktreePruned {
-        removed: Vec<String>,
-        skipped: Vec<String>,
-    },
     SessionProcessTree {
         processes: Vec<SessionProcessEntry>,
     },

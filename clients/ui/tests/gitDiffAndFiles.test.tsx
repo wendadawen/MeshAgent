@@ -119,7 +119,7 @@ it("FileDiffView 支持 -w 切换、Shift+点击区间选行与多条批注批�
   expect(screen.queryByText(/已收集/)).toBeNull();
 });
 
-it("GitTab 支持分支总改动、同仓库并发提示、跳文件面板与 Worktree 管理", async () => {
+it("GitTab 支持分支总改动与跳文件面板，且不展示 Worktree 入口与同仓库横幅", async () => {
   const s1 = makeSession({
     id: "s1",
     title: "主会话",
@@ -138,7 +138,6 @@ it("GitTab 支持分支总改动、同仓库并发提示、跳文件面板与 Wo
 
   vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
     branch: "feat/demo",
-    repo_root: "/repo/app",
     dirty_dirs: ["src"],
     dirty_files: [{ path: "src/index.ts", status: "M", staged: false }],
     branches: [],
@@ -151,44 +150,11 @@ it("GitTab 支持分支总改动、同仓库并发提示、跳文件面板与 Wo
     diff: MULTI_FILE_DIFF,
     truncated: false,
   });
-  vi.spyOn(workspace, "listWorktrees").mockResolvedValue([
-    {
-      path: "/repo/app",
-      branch: "main",
-      head_sha: "abc123",
-      is_main: true,
-      is_managed: false,
-      dirty: true,
-      active_sessions: 1,
-    },
-    {
-      path: "/repo/app/.meshagent-worktrees/wt-dirty",
-      branch: "wt/dirty",
-      head_sha: "def456",
-      is_main: false,
-      is_managed: true,
-      dirty: true,
-      active_sessions: 0,
-    },
-  ]);
-  const createWtSpy = vi.spyOn(workspace, "createWorktree").mockResolvedValue({
-    path: "/repo/app/.meshagent-worktrees/wt-new",
-    branch: "wt/new",
-    head_sha: "123456",
-    is_main: false,
-    is_managed: true,
-    dirty: false,
-    active_sessions: 1,
-  });
 
   render(<GitTab session={s1} />);
 
-  // 同仓库并发提示条及其紧凑入口
-  expect(await screen.findByText(/另有 1 个会话正在同一仓库工作/)).toBeTruthy();
-  expect(screen.getByRole("button", { name: "建 Worktree" })).toBeTruthy();
-
   // 未提交列表一键跳到 FilesTab
-  fireEvent.click(screen.getByRole("button", { name: "1 项未提交" }));
+  fireEvent.click(await screen.findByRole("button", { name: "1 项未提交" }));
   fireEvent.click(screen.getByTitle("在文件面板打开"));
   expect(useMesh.getState().fileOpenRequest?.path).toBe("src/index.ts");
   expect(useMesh.getState().panels.s1?.tab).toBe("files");
@@ -200,19 +166,8 @@ it("GitTab 支持分支总改动、同仓库并发提示、跳文件面板与 Wo
   });
   expect(await screen.findByText("main...feat/demo")).toBeTruthy();
 
-  // 打开 Worktree 弹窗：脏托管 Worktree 清理按钮禁用，新建可调用 createWorktree
-  fireEvent.click(screen.getByRole("button", { name: "Worktree" }));
-  const wtDialog = await screen.findByRole("dialog", { name: "隔离 Worktree 管理" });
-  const dirtyCleanBtn = within(wtDialog).getByRole("button", { name: "清理" }) as HTMLButtonElement;
-  expect(dirtyCleanBtn.disabled).toBe(true);
-
-  fireEvent.change(within(wtDialog).getByPlaceholderText(/新分支名/), {
-    target: { value: "wt/new" },
-  });
-  fireEvent.click(within(wtDialog).getByRole("button", { name: "创建隔离 Worktree" }));
-  await waitFor(() => {
-    expect(createWtSpy).toHaveBeenCalledWith("s1", "wt/new", "feat/demo", true);
-  });
+  expect(screen.queryByText(/正在同一仓库工作/)).toBeNull();
+  expect(screen.queryByRole("button", { name: /Worktree/i })).toBeNull();
 });
 
 it("FilesTab 文件树支持右键菜单、目录引用与脏目录深层展开", async () => {
@@ -247,7 +202,6 @@ it("FilesTab 文件树支持右键菜单、目录引用与脏目录深层展开"
     branch: "main",
     dirty_files: [{ path: "src/deep.ts", status: "M", staged: false }],
     dirty_dirs: ["src"],
-    repo_root: "/repo/app",
     branches: [],
     commits: [],
   });

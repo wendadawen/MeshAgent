@@ -1,7 +1,6 @@
-// Git 面板模式切换栏（工作区与历史 / 分支总改动 / -w / Worktree）与同仓库并发提示条。
+// Git 面板模式切换栏（工作区与历史 / 分支总改动 / 忽略空白）。
 
 import { memo } from "react";
-import { Icon } from "../../components/Icon";
 import { Button } from "../../components/controls";
 import styles from "./GitTab.module.css";
 
@@ -26,7 +25,6 @@ export const GitModeBar = memo(function GitModeBar(props: {
   ignoreWhitespace: boolean;
   onSelectMode: (mode: "history" | "branch") => void;
   onToggleIgnoreWhitespace: () => void;
-  onOpenWorktree: () => void;
 }) {
   const { viewMode, ignoreWhitespace } = props;
   return (
@@ -68,30 +66,7 @@ export const GitModeBar = memo(function GitModeBar(props: {
       <span className={styles.modeSpacer} />
       <div className={styles.modeActions}>
         <IgnoreWsToggle active={ignoreWhitespace} onToggle={props.onToggleIgnoreWhitespace} />
-        <Button size="xs" onClick={props.onOpenWorktree}>
-          Worktree
-        </Button>
       </div>
-    </div>
-  );
-});
-
-export const ConcurrentRepoBanner = memo(function ConcurrentRepoBanner(props: {
-  count: number;
-  onCreateWorktree: () => void;
-}) {
-  if (props.count <= 0) return null;
-  return (
-    <div className={styles.concurrentBanner} role="status">
-      <Icon name="alert" size={13} className={styles.concurrentIcon} />
-      <span className={styles.concurrentText}>
-        另有 {props.count} 个会话正在同一仓库工作
-        <span className={styles.concurrentHint}>，如需隔离可为本会话创建独立 Worktree</span>
-      </span>
-      <button type="button" className={styles.concurrentAction} onClick={props.onCreateWorktree}>
-        <span>建 Worktree</span>
-        <Icon name="chevR" size={12} />
-      </button>
     </div>
   );
 });

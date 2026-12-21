@@ -345,50 +345,6 @@
   border-radius: var(--radius-md);
 }
 
-.concurrentBanner {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 6px;
-  margin: 6px 10px 2px;
-  padding: 5px 10px;
-  border-radius: var(--radius-md);
-  background: var(--color-warn-soft);
-  border: 1px solid var(--color-warn-ring);
-  font-size: var(--fs-2xs);
-  color: var(--color-warn-fg);
-}
-
-.concurrentIcon {
-  flex: none;
-}
-
-.concurrentText {
-  flex: 1;
-  min-width: 0;
-}
-
-.concurrentHint {
-  display: inline;
-}
-
-.concurrentAction {
-  position: relative;
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 2px;
-  height: 24px;
-  padding: 0 7px;
-  border-radius: var(--radius-sm);
-  background: var(--color-surface);
-  box-shadow: 0 0 0 1px var(--color-warn-ring);
-  font-size: var(--fs-2xs);
-  font-weight: 600;
-  color: var(--color-warn-fg);
-  white-space: nowrap;
-}
-
 .moreBar {
   display: flex;
   justify-content: center;
@@ -406,10 +362,6 @@
 
   .modeBtn:not(.modeBtnOn):hover {
     color: var(--color-text-2);
-  }
-
-  .concurrentAction:hover {
-    background: var(--color-surface-hover);
   }
 }
 
@@ -464,39 +416,5 @@
   .modeActions > button {
     height: 30px;
     padding: 0 8px;
-  }
-
-  .concurrentBanner {
-    min-height: 34px;
-    margin: 0;
-    padding: 5px 10px;
-    border: 0;
-    border-bottom: 1px solid var(--color-warn-ring);
-    border-radius: 0;
-    font-size: var(--fs-sm);
-  }
-
-  .concurrentText {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .concurrentHint {
-    display: none;
-  }
-
-  .concurrentAction {
-    height: 24px;
-    padding: 0 2px;
-    background: transparent;
-    box-shadow: none;
-    font-size: var(--fs-sm);
-  }
-
-  .concurrentAction::before {
-    content: "";
-    position: absolute;
-    inset: -8px -6px;
   }
 }

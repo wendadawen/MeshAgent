@@ -148,7 +148,6 @@ pub(super) async fn load_git_graph(
     );
     let status_out = status_res?;
     let canon_repo = std::fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
-    let repo_root_str = Some(canon_repo.to_string_lossy().into_owned());
     let dirty_files = with_repo_paths(&repo_root, data_dir, move |paths| {
         parse_status_files_z(&status_out, paths)
     })
@@ -202,7 +201,6 @@ pub(super) async fn load_git_graph(
                 current_branch,
                 dirty_files,
                 dirty_dirs,
-                repo_root: repo_root_str,
                 branches,
                 commits: Vec::new(),
             });
@@ -247,7 +245,6 @@ pub(super) async fn load_git_graph(
         current_branch,
         dirty_files,
         dirty_dirs,
-        repo_root: repo_root_str,
         branches,
         commits,
     })

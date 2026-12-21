@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use mesh_protocol::{GitBranchDiff, GitCommitDetail, WorktreeInfo};
+use mesh_protocol::{GitBranchDiff, GitCommitDetail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::workspace::traits::{GitGraphData, WorkspaceError};
-use crate::workspace::{git_branch_diff, git_graph, worktree};
+use crate::workspace::{git_branch_diff, git_graph};
 
 const STDOUT_LIMIT: usize = 2 * 1024 * 1024;
 const STDERR_LIMIT: usize = 64 * 1024;
@@ -97,40 +97,6 @@ impl LocalGitOps {
             ignore_whitespace,
         )
         .await
-    }
-
-    pub async fn list_worktrees(
-        &self,
-        dir: &Path,
-        active_session_cwds: &[String],
-    ) -> Result<Vec<WorktreeInfo>, WorkspaceError> {
-        worktree::list_worktrees(dir, active_session_cwds).await
-    }
-
-    pub async fn create_worktree(
-        &self,
-        dir: &Path,
-        branch_name: Option<&str>,
-        base_ref: Option<&str>,
-    ) -> Result<WorktreeInfo, WorkspaceError> {
-        worktree::create_worktree(dir, branch_name, base_ref).await
-    }
-
-    pub async fn remove_worktree(
-        &self,
-        dir: &Path,
-        path: &str,
-        active_session_cwds: &[String],
-    ) -> Result<(bool, Option<String>), WorkspaceError> {
-        worktree::remove_worktree(dir, path, active_session_cwds).await
-    }
-
-    pub async fn prune_worktrees(
-        &self,
-        dir: &Path,
-        active_session_cwds: &[String],
-    ) -> Result<(Vec<String>, Vec<String>), WorkspaceError> {
-        worktree::prune_worktrees(dir, active_session_cwds).await
     }
 }
 

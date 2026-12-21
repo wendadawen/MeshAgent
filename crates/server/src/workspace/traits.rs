@@ -28,13 +28,12 @@ pub struct DirListing {
     pub entries: Vec<DirEntryInfo>,
 }
 
-/// 工作区 Git 提交图汇总数据（含本地/远程分支、未提交文件列表、脏祖先目录、仓库根与拓扑提交图）。
+/// 工作区 Git 提交图汇总数据（含本地/远程分支、未提交文件列表、脏祖先目录与拓扑提交图）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitGraphData {
     pub current_branch: Option<String>,
     pub dirty_files: Vec<GitStatusFile>,
     pub dirty_dirs: Vec<String>,
-    pub repo_root: Option<String>,
     pub branches: Vec<GitBranchInfo>,
     pub commits: Vec<GitCommitInfo>,
 }

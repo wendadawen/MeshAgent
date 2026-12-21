@@ -211,7 +211,7 @@ impl TeamCoordinator {
         Ok(coord)
     }
 
-    /// 注入子会话归档清理回调（由 `lib.rs` 装配，不触碰父会话的 `web_proxy` 与 worktree）。
+    /// 注入子会话归档清理回调（由 `lib.rs` 装配，不触碰父会话的 `web_proxy`）。
     pub fn set_child_archive_cleanup(&self, cleanup: ChildArchiveCleanupFn) {
         *crate::util::lock_unpoisoned(&self.on_child_archived) = Some(cleanup);
     }

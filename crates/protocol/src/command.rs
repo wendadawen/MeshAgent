@@ -298,23 +298,6 @@ pub enum Command {
         #[cfg_attr(test, ts(as = "Option<bool>", optional))]
         ignore_whitespace: bool,
     },
-    /// 列出当前仓库关联的全部 Git Worktree（含托管标记、脏状态与活跃会话引用数）。
-    WorkspaceWorktreeList { session_id: String },
-    /// 在安全受管目录按需创建独立 Git Worktree（可选绑定当前空闲会话 cwd）。
-    WorkspaceWorktreeCreate {
-        session_id: String,
-        #[serde(default)]
-        branch_name: Option<String>,
-        #[serde(default)]
-        base_ref: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
-        bind_session: bool,
-    },
-    /// 安全删除指定受管 Worktree（仅无未提交改动且无其他活跃会话引用时允许）。
-    WorkspaceWorktreeRemove { session_id: String, path: String },
-    /// 清理无未提交改动且无活跃会话引用的孤儿托管 Worktree。
-    WorkspaceWorktreePrune { session_id: String },
     /// 查询当前会话的真实操作系统进程树（Agent CLI 及其派生子进程）。
     SessionProcessTree { session_id: String },
     /// 优雅终止当前会话进程树中的指定派生子进程（禁止终止根进程）。

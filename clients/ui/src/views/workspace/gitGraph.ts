@@ -1,5 +1,5 @@
 // 提交已按拓扑排序。每条轨道记住要连到哪个父提交，颜色随分支走，而不是随行号走。
-import type { GitBranchInfo, GitCommitInfo, Session } from "../../state/types";
+import type { GitBranchInfo, GitCommitInfo } from "../../state/types";
 
 type Track = { target: string; color: number };
 type Edge = { from: number; to: number; color: number; part: "in" | "out" | "through" };
@@ -189,24 +189,4 @@ export function buildBranchGroups(branches: readonly GitBranchInfo[]) {
     });
   }
   return groups;
-}
-
-/** 统计除当前会话外正在同一仓库工作的未归档会话数。 */
-export function countConcurrentRepoSessions(
-  allSessions: readonly Session[],
-  sessionId: string,
-  cwd: string | null | undefined,
-  repoRoot: string | null | undefined,
-): number {
-  const myCwd = cwd?.trim();
-  const root = repoRoot?.trim();
-  if (!myCwd && !root) return 0;
-  return allSessions.filter((s) => {
-    if (s.id === sessionId || s.archived) return false;
-    const other = s.cwd?.trim();
-    if (!other) return false;
-    if (myCwd && other === myCwd) return true;
-    if (root && (other === root || other.startsWith(`${root}/`))) return true;
-    return false;
-  }).length;
 }

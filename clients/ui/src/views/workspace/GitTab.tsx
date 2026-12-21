@@ -20,14 +20,8 @@ import { useMesh } from "../../state/store";
 import { useHubSlotGuard, useNow } from "../hooks";
 import { FilterInput } from "./FilterInput";
 import { GitCommitDetailPane, GitDirtyDiffPane } from "./GitCommitDetail";
-import { ConcurrentRepoBanner, GitModeBar } from "./GitHeaderExtras";
-import {
-  buildBranchGroups,
-  countConcurrentRepoSessions,
-  layoutGitGraph,
-  type GraphRow,
-} from "./gitGraph";
-import { WorktreeDialog } from "./WorktreeDialog";
+import { GitModeBar } from "./GitHeaderExtras";
+import { buildBranchGroups, layoutGitGraph, type GraphRow } from "./gitGraph";
 import layout from "../../components/layout.module.css";
 import styles from "./GitTab.module.css";
 import chrome from "./workspaceChrome.module.css";
@@ -99,8 +93,6 @@ export function GitTab(props: { session: Session; active?: boolean }) {
     note?: string | null;
   } | null>(null);
   const [loadingBranchDiff, setLoadingBranchDiff] = useState(false);
-  const [wtOpen, setWtOpen] = useState(false);
-  const allSessions = useMesh((s) => s.sessions);
   const [detail, setDetail] = useState<GitCommitDetail | null>(null);
   const [detailFile, setDetailFile] = useState<string | null>(null);
   const [detailFileFilter, setDetailFileFilter] = useState("");
@@ -195,11 +187,6 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   useEffect(() => {
     if (viewMode === "branch" && connected) void reloadBranchDiff(ignoreWs);
   }, [viewMode, ignoreWs, connected, reloadBranchDiff]);
-
-  const concurrentCount = useMemo(
-    () => countConcurrentRepoSessions(allSessions, session.id, session.cwd, graph?.repo_root),
-    [allSessions, session.id, session.cwd, graph?.repo_root],
-  );
 
   const openCommit = async (sha: string, ws = ignoreWs) => {
     const alive = guard.begin("detail");
@@ -366,13 +353,6 @@ export function GitTab(props: { session: Session; active?: boolean }) {
           onFileFilterChange={setDetailFileFilter}
         />
       ) : null}
-      {wtOpen ? (
-        <WorktreeDialog
-          sessionId={session.id}
-          currentBranch={graph?.branch ?? null}
-          onClose={() => setWtOpen(false)}
-        />
-      ) : null}
       <div hidden={showingSub} className={chrome.root}>
         <div className={chrome.paneHeader}>
           <div className={styles.branchSelect}>
@@ -417,9 +397,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
           ignoreWhitespace={ignoreWs}
           onSelectMode={setViewMode}
           onToggleIgnoreWhitespace={() => setIgnoreWs((v) => !v)}
-          onOpenWorktree={() => setWtOpen(true)}
         />
-        <ConcurrentRepoBanner count={concurrentCount} onCreateWorktree={() => setWtOpen(true)} />
 
         {viewMode === "branch" ? (
           loadingBranchDiff ? (

@@ -163,7 +163,6 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           current_branch: "main",
           dirty_files: [{ path: DIRTY_PATH, status: "M", staged: false }],
           dirty_dirs: ["crates", "crates/server", "crates/server/src"],
-          repo_root: "/workspace/meshagent",
           branches: [
             { name: "main", current: true, remote: false, ahead: 0, behind: 0 },
             { name: "origin/main", current: false, remote: true, ahead: 0, behind: 0 },
@@ -201,36 +200,6 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           diff: "",
           truncated: false,
         };
-      case "workspace_worktree_list":
-        return {
-          type: "workspace_worktrees",
-          worktrees: [
-            {
-              path: "/workspace/meshagent",
-              branch: "main",
-              head_sha: "a1b2c3d",
-              is_main: true,
-              is_managed: false,
-              dirty: false,
-              active_sessions: 1,
-            },
-          ],
-        };
-      case "workspace_worktree_create":
-        return {
-          type: "workspace_worktree_created",
-          path: `/workspace/meshagent/.meshagent-worktrees/${(command.branch_name ?? "wt").replaceAll("/", "-")}`,
-          branch: command.branch_name ?? "wt",
-          head_sha: "a1b2c3d",
-          is_main: false,
-          is_managed: true,
-          dirty: false,
-          active_sessions: command.bind_session ? 1 : 0,
-        };
-      case "workspace_worktree_remove":
-        return { type: "workspace_worktree_removed", removed: true };
-      case "workspace_worktree_prune":
-        return { type: "workspace_worktree_pruned", removed: [], skipped: [] };
       case "session_process_tree":
         return {
           type: "session_process_tree",

@@ -1,6 +1,6 @@
-// R1-1C 工作区回归测试：Portal 浮层、顶栏最大化、实时 Worktree、HTML 双缓冲、图片缩放、PDF/Markdown 跨节点高亮、Git/Files/Web/Review 联动。
+// R1-1C 工作区回归测试：Portal 浮层、顶栏最大化、HTML 双缓冲、图片缩放、PDF/Markdown 跨节点高亮、Git/Files/Web/Review 联动。
 
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../src/bridge/mock";
 import type { Session } from "../src/protocol";
@@ -26,7 +26,6 @@ import { WebOverlayDialogs } from "../src/views/workspace/WebOverlayDialogs";
 import { WebStage } from "../src/views/workspace/WebStage";
 import { WebTab } from "../src/views/workspace/WebTab";
 import { Workspace } from "../src/views/workspace/Workspace";
-import { WorktreeDialog } from "../src/views/workspace/WorktreeDialog";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
 import {
   applyMarkdownSearchHighlight,
@@ -83,7 +82,7 @@ describe("P0-1/P0-4/P1-1: Portal 浮层、容器标记与顶栏最大化按钮",
     vi.restoreAllMocks();
   });
 
-  it("4 处工作区固定浮层均通过 Portal 挂载到 document.body 并支持返回键收起", async () => {
+  it("工作区固定浮层均通过 Portal 挂载到 document.body 并支持返回键收起", async () => {
     const onCloseMenu = vi.fn();
     const { container: menuHost } = render(
       <div>
@@ -124,20 +123,6 @@ describe("P0-1/P0-4/P1-1: Portal 浮层、容器标记与顶栏最大化按钮",
     expect(panelEl.getAttribute("data-fullscreen-child")).toBe("true");
     fireEvent.click(screen.getByTitle("退出全屏"));
     expect(panelEl.hasAttribute("data-fullscreen-child")).toBe(false);
-
-    useMesh.setState({ sessions: [mkSession("s1")] });
-    vi.spyOn(workspace, "listWorktrees").mockResolvedValue([]);
-    const onCloseWt = vi.fn();
-    const { container: wtHost } = render(
-      <div>
-        <WorktreeDialog sessionId="s1" currentBranch="main" onClose={onCloseWt} />
-      </div>,
-    );
-    const wtDlg = await screen.findByRole("dialog", { name: "隔离 Worktree 管理" });
-    expect(wtHost.contains(wtDlg)).toBe(false);
-    expect(document.body.contains(wtDlg)).toBe(true);
-    expect(dispatchBack()).toBe(true);
-    expect(onCloseWt).toHaveBeenCalledTimes(1);
 
     const { container: stageHost } = render(
       <WebStage
@@ -220,41 +205,6 @@ describe("P0-1/P0-4/P1-1: Portal 浮层、容器标记与顶栏最大化按钮",
     fireEvent.click(screen.getByText("插入路径到输入框"));
     expect(outerAside.hasAttribute("data-fullscreen-child")).toBe(false);
     expect(useMesh.getState().composerInsert?.text).toContain("readme.md");
-  });
-});
-
-const emptyWorktree = {
-  path: "/repo/.wt/a",
-  branch: "wt/a",
-  head_sha: "abc",
-  is_main: false,
-  is_managed: true,
-  dirty: false,
-  active_sessions: 1,
-};
-
-describe("P1-3: WorktreeDialog 实时响应会话状态", () => {
-  afterEach(() => {
-    cleanup();
-    vi.restoreAllMocks();
-  });
-
-  it("会话从 running 转为 idle 后无需重开弹窗即解除切换锁定", async () => {
-    const running = mkSession("s-live", { status: "running" });
-    useMesh.setState({ sessions: [running] });
-    vi.spyOn(workspace, "listWorktrees").mockResolvedValue([]);
-    const createSpy = vi.spyOn(workspace, "createWorktree").mockResolvedValue(emptyWorktree);
-
-    render(<WorktreeDialog sessionId="s-live" currentBranch="main" onClose={noop} />);
-    const dlg = await screen.findByRole("dialog", { name: "隔离 Worktree 管理" });
-    const checkbox = within(dlg).getByRole("checkbox") as HTMLInputElement;
-    expect(checkbox.disabled).toBe(true);
-
-    act(() => useMesh.setState({ sessions: [{ ...running, status: "idle" }] }));
-    expect(checkbox.disabled).toBe(false);
-    expect(checkbox.checked).toBe(true);
-    fireEvent.click(within(dlg).getByRole("button", { name: "创建隔离 Worktree" }));
-    await waitFor(() => expect(createSpy).toHaveBeenCalledWith("s-live", null, "main", true));
   });
 });
 
@@ -378,7 +328,6 @@ describe("P1-6 & P2-1: Files/Git/Web/Review 状态联动、队列与输入法防
     const session = mkSession("s-git");
     const base = {
       branch: "feat",
-      repo_root: "/repo",
       dirty_dirs: [],
       dirty_files: [],
       branches: [],

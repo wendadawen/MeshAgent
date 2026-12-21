@@ -50,7 +50,7 @@ const MAX_DIRTY_AUTO_FETCH = 20;
 const MAX_COMPACT_EXPAND_HOPS = 5;
 const REFRESH_CONCURRENCY = 4;
 
-/** 外壳按 Hub、会话与工作目录设 key，切换会话或绑定 Worktree 切换 cwd 时由 React 卸载重挂，天然丢弃旧目录树与在途请求。 */
+/** 外壳按 Hub、会话与工作目录设 key，切换会话或目录变更时由 React 卸载重挂，天然丢弃旧目录树与在途请求。 */
 export function FilesTab(props: { session: Session; active?: boolean }) {
   const hubId = useMesh((s) => s.hubId);
   return (

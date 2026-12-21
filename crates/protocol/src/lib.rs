@@ -35,7 +35,7 @@ pub use workspace::{
     FileSearchMatch, GitBranchDiff, GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange,
     GitStatusFile, SessionProcessEntry, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
     WebControlHolder, WebControlState, WebDialogKind, WebFileChooserMode, WebPointerAction,
-    WebSelectOption, WorktreeInfo,
+    WebSelectOption,
 };
 
 #[cfg(test)]
@@ -55,7 +55,7 @@ mod ts_export {
         SessionProcessEntry, SessionProcessInfo, SessionStats, SessionStatus, StreamChannel,
         TurnInference, TurnKind, TurnUsage, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
         WebControlHolder, WebControlState, WebDialogKind, WebFileChooserMode, WebPointerAction,
-        WebSelectOption, WorktreeInfo,
+        WebSelectOption,
     };
 
     #[test]
@@ -139,7 +139,6 @@ mod ts_export {
             GitFileChange,
             GitStatusFile,
             GitCommitDetail,
-            WorktreeInfo,
             SessionProcessEntry,
             WebBrowserInfo,
             CdpTargetInfo,

@@ -63,7 +63,6 @@ async fn ignore_whitespace_branch_diff_and_dirty_dirs_work() -> TestRes {
     assert!(without_ws.trim().is_empty());
 
     let graph = ops.git_graph(root, 20, None, None).await?;
-    assert!(graph.repo_root.is_some());
     for expected in ["a", "a/b", "a/b/c", "a/b/c/d", "a/b/c/d/e"] {
         assert!(
             graph.dirty_dirs.iter().any(|d| d == expected),

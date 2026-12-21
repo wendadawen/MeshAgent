@@ -31,7 +31,6 @@ mod web_stream;
 #[cfg(test)]
 mod web_test_support;
 mod web_window;
-pub mod worktree;
 
 pub use bg_mcp::{BG_MCP_NAME, BgMcpServer, is_safe_bg_tool, run_bg_mcp};
 pub use bg_tasks::{BackgroundTaskManager, BgWakeNotice};

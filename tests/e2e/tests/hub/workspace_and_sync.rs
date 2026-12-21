@@ -1,4 +1,4 @@
-//! 核心回归 E2E：显式 `StreamResync` 闭环、Worktree 归档回收与脏目录保护、WebControl 与受控文件上传安全校验。
+//! 核心回归 E2E：显式 `StreamResync` 闭环、WebControl 与受控文件上传安全校验。
 
 use std::path::Path;
 use std::time::Duration;
@@ -6,8 +6,8 @@ use std::time::Duration;
 use crate::common::*;
 use mesh_connector::ConnectorError;
 use mesh_protocol::{
-    ClientFrame, Command, ErrorCode, ModelSelection, PROTOCOL_VERSION, ProviderKind, Reply,
-    ServerFrame, WebCdpNavAction, WebControlHolder,
+    ClientFrame, Command, ErrorCode, PROTOCOL_VERSION, ProviderKind, Reply, ServerFrame,
+    WebCdpNavAction, WebControlHolder,
 };
 use mesh_transport::{Channel, Dialer, Endpoint, MeshDialer};
 use tokio::time::timeout;
@@ -66,109 +66,6 @@ async fn ahead_since_seq_receives_explicit_stream_resync_frame() -> Result<(), S
 
     let _ = ch.close().await;
     let _ = pool.disconnect("e2e-resync").await;
-    running.shutdown();
-    Ok(())
-}
-
-#[tokio::test]
-async fn worktree_bind_and_archive_cleanup_removes_clean_and_protects_dirty() -> Result<(), String>
-{
-    let tmp = TempDir::create()?;
-    let data = tmp.path().join("hub");
-    let repo = tmp.path().join("repo");
-    std::fs::create_dir_all(&repo).map_err(|e| e.to_string())?;
-    run_git(&repo, &["init", "-b", "main"])?;
-    run_git(&repo, &["config", "user.email", "e2e@example.com"])?;
-    run_git(&repo, &["config", "user.name", "E2E"])?;
-    std::fs::write(repo.join("README.md"), "hello\n").map_err(|e| e.to_string())?;
-    run_git(&repo, &["add", "README.md"])?;
-    run_git(&repo, &["commit", "-m", "init"])?;
-
-    let mut running = Running::boot(&data).await?;
-    let (pool, _) = running.connect("e2e-wt").await?;
-
-    let make_session = |title: &str| {
-        session_cmd(
-            ProviderKind::Mock,
-            Some(&repo),
-            Some(title),
-            ModelSelection {
-                model: Some("mock-fast".into()),
-                ..Default::default()
-            },
-        )
-    };
-    let s_clean = rpc_expect!(
-        &pool,
-        "e2e-wt",
-        make_session("干净会话"),
-        Reply::Session(s) => s
-    );
-    let s_dirty = rpc_expect!(
-        &pool,
-        "e2e-wt",
-        make_session("脏会话"),
-        Reply::Session(s) => s
-    );
-
-    let wt_clean = rpc_expect!(
-        &pool,
-        "e2e-wt",
-        Command::WorkspaceWorktreeCreate {
-            session_id: s_clean.id.clone(),
-            branch_name: Some("wt-clean".into()),
-            base_ref: None,
-            bind_session: true,
-        },
-        Reply::WorkspaceWorktreeCreated(wt) => wt
-    );
-    let wt_dirty = rpc_expect!(
-        &pool,
-        "e2e-wt",
-        Command::WorkspaceWorktreeCreate {
-            session_id: s_dirty.id.clone(),
-            branch_name: Some("wt-dirty".into()),
-            base_ref: None,
-            bind_session: true,
-        },
-        Reply::WorkspaceWorktreeCreated(wt) => wt
-    );
-
-    assert!(Path::new(&wt_clean.path).is_dir());
-    assert!(Path::new(&wt_dirty.path).is_dir());
-    // 脏目录写入未提交修改，归档时必须安全跳过保护用户改动。
-    std::fs::write(Path::new(&wt_dirty.path).join("uncommitted.txt"), "wip")
-        .map_err(|e| e.to_string())?;
-
-    let _ = rpc(
-        &pool,
-        "e2e-wt",
-        Command::ArchiveSession {
-            session_id: s_clean.id.clone(),
-            archived: true,
-        },
-    )
-    .await?;
-    assert!(
-        !Path::new(&wt_clean.path).exists(),
-        "归档干净的受管 Worktree 会话后应自动安全回收目录"
-    );
-
-    let _ = rpc(
-        &pool,
-        "e2e-wt",
-        Command::ArchiveSession {
-            session_id: s_dirty.id.clone(),
-            archived: true,
-        },
-    )
-    .await?;
-    assert!(
-        Path::new(&wt_dirty.path).is_dir(),
-        "归档含未提交改动的 Worktree 时必须安全跳过，绝不丢失数据"
-    );
-
-    let _ = pool.disconnect("e2e-wt").await;
     running.shutdown();
     Ok(())
 }

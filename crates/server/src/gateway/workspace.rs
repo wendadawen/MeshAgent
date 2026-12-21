@@ -1,11 +1,11 @@
-//! 统一工作区 RPC 分发：文件浏览、Git 视图、Worktree 管理、进程树观测与托管后台任务。
+//! 统一工作区 RPC 分发：文件浏览、Git 视图、进程树观测与托管后台任务。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply};
 
 use crate::gateway::AppState;
-use crate::workspace::{proc_tree, worktree};
+use crate::workspace::proc_tree;
 
 #[path = "workspace_files.rs"]
 mod files;
@@ -20,16 +20,7 @@ async fn session_root_dir(state: &AppState, session_id: &str) -> Result<PathBuf,
         .map_err(ErrorPayload::from)
 }
 
-async fn active_session_cwds(state: &AppState) -> Result<Vec<String>, ErrorPayload> {
-    let sessions = state
-        .sessions
-        .list_sessions(false, None)
-        .await
-        .map_err(ErrorPayload::from)?;
-    Ok(sessions.into_iter().filter_map(|s| s.cwd).collect())
-}
-
-/// 回收单个归档子会话的后台凭据、后台任务与网页预览推流（绝不触碰父会话的 `web_proxy` 与 worktree）。
+/// 回收单个归档子会话的后台凭据、后台任务与网页预览推流（绝不触碰父会话的 `web_proxy`）。
 pub(crate) async fn cleanup_child_resources(
     bg_mcp: &crate::workspace::BgMcpServer,
     bg_tasks: &crate::workspace::BackgroundTaskManager,
@@ -58,16 +49,16 @@ pub(super) async fn reopen_if_active(state: &AppState, session_id: &str) {
     }
 }
 
-/// 根会话归档时释放托管后台任务、凭据、CDP 代理归属、在途网页推流与干净的受管 Worktree。
+/// 根会话归档时释放托管后台任务、凭据、CDP 代理归属与在途网页推流。
 pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str) {
-    let archived_session = match state.sessions.get_stored_session(session_id).await {
-        Ok(Some(session)) if session.archived => session,
+    match state.sessions.get_stored_session(session_id).await {
+        Ok(Some(session)) if session.archived => {}
         Ok(_) => return,
         Err(err) => {
             tracing::warn!(session_id, %err, "核实归档提交状态失败");
             return;
         }
-    };
+    }
     state.bg_mcp.revoke_session(session_id);
     if let Some(proxy) = &state.web_proxy {
         proxy.revoke_owner(session_id);
@@ -89,29 +80,6 @@ pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str) {
             Err(err) => tracing::warn!(session_id, %err, "归档后查询子会话资源失败"),
         }
     });
-    if archived_session.parent_id.is_none()
-        && let Some(cwd) = archived_session
-            .cwd
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-    {
-        match active_session_cwds(state).await {
-            Ok(active_cwds) => {
-                match worktree::cleanup_archived_worktree(Path::new(cwd), &active_cwds).await {
-                    Ok((true, _)) => {
-                        tracing::info!(session_id, cwd, "已安全回收归档会话的受管 Worktree")
-                    }
-                    Ok((false, _)) => {}
-                    Err(err) => {
-                        tracing::warn!(session_id, cwd, "回收归档会话受管 Worktree 失败: {err}")
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::warn!(session_id, cwd, %err, "查询活跃会话工作目录失败，中止归档 Worktree 回收");
-            }
-        }
-    }
 }
 
 /// 分发全部工作区指令（目录、文件、Git、Worktree、进程树与后台任务）。
@@ -173,7 +141,6 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> Result<Reply
                 current_branch: data.current_branch,
                 dirty_files: data.dirty_files,
                 dirty_dirs: data.dirty_dirs,
-                repo_root: data.repo_root,
                 branches: data.branches,
                 commits: data.commits,
             })
@@ -221,77 +188,6 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> Result<Reply
                 )
                 .await?;
             Ok(Reply::WorkspaceGitBranchDiff(detail))
-        }
-        Command::WorkspaceWorktreeList { session_id } => {
-            let root = session_root_dir(state, &session_id).await?;
-            let cwds = active_session_cwds(state).await?;
-            let worktrees = state.git.list_worktrees(&root, &cwds).await?;
-            Ok(Reply::WorkspaceWorktrees { worktrees })
-        }
-        Command::WorkspaceWorktreeCreate {
-            session_id,
-            branch_name,
-            base_ref,
-            bind_session,
-        } => {
-            if bind_session {
-                let session = state.sessions.get_session(&session_id).await?;
-                if session.archived {
-                    return Err(ErrorCode::SessionArchived.into());
-                }
-                if session.parent_id.is_some() {
-                    return Err(ErrorPayload::new(
-                        ErrorCode::InvalidInput,
-                        "子会话不能单独绑定隔离 Worktree",
-                    ));
-                }
-                if matches!(
-                    session.status,
-                    mesh_protocol::SessionStatus::Running
-                        | mesh_protocol::SessionStatus::WaitingApproval
-                ) {
-                    return Err(ErrorPayload::new(
-                        ErrorCode::SessionBusy,
-                        "会话运行中暂不能切换工作目录，请等待当前轮次结束",
-                    ));
-                }
-            }
-            let root = session_root_dir(state, &session_id).await?;
-            let mut info = state
-                .git
-                .create_worktree(&root, branch_name.as_deref(), base_ref.as_deref())
-                .await?;
-            if bind_session {
-                if let Err(err) = state
-                    .sessions
-                    .set_session_cwd(&session_id, info.path.clone())
-                    .await
-                {
-                    if let Err(rollback_err) =
-                        state.git.remove_worktree(&root, &info.path, &[]).await
-                    {
-                        tracing::warn!(
-                            path = %info.path,
-                            "绑定 Worktree 失败后回滚删除失败: {rollback_err}"
-                        );
-                    }
-                    return Err(err.into());
-                }
-                info.active_sessions = info.active_sessions.saturating_add(1);
-            }
-            Ok(Reply::WorkspaceWorktreeCreated(info))
-        }
-        Command::WorkspaceWorktreeRemove { session_id, path } => {
-            let root = session_root_dir(state, &session_id).await?;
-            let cwds = active_session_cwds(state).await?;
-            let (removed, reason) = state.git.remove_worktree(&root, &path, &cwds).await?;
-            Ok(Reply::WorkspaceWorktreeRemoved { removed, reason })
-        }
-        Command::WorkspaceWorktreePrune { session_id } => {
-            let root = session_root_dir(state, &session_id).await?;
-            let cwds = active_session_cwds(state).await?;
-            let (removed, skipped) = state.git.prune_worktrees(&root, &cwds).await?;
-            Ok(Reply::WorkspaceWorktreePruned { removed, skipped })
         }
         Command::SessionProcessTree { session_id } => {
             state.sessions.get_session(&session_id).await?;

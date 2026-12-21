@@ -153,19 +153,6 @@ pub struct GitBranchDiff {
     pub note: Option<String>,
 }
 
-/// 按需创建的会话级 Git Worktree 信息（仅托管于仓库专用安全子目录）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(TS))]
-pub struct WorktreeInfo {
-    pub path: String,
-    pub branch: Option<String>,
-    pub head_sha: Option<String>,
-    pub is_main: bool,
-    pub is_managed: bool,
-    pub dirty: bool,
-    pub active_sessions: u32,
-}
-
 /// 当前会话的进程树节点。CPU 占用以 0.1% 为单位；is_root 标识不可由子进程按钮终止的 Agent 主进程。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]

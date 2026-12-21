@@ -19,7 +19,6 @@ import type {
   WebCdpNavAction,
   WebControlHolder,
   WebControlState,
-  WorktreeInfo,
 } from "../protocol";
 import { invoke } from "./connection";
 import { expectReply } from "./rpc";
@@ -29,7 +28,6 @@ export interface GitGraphResult {
   branch: string | null;
   dirty_files: GitStatusFile[];
   dirty_dirs?: string[];
-  repo_root?: string | null;
   branches: GitBranchInfo[];
   commits: GitCommitInfo[];
 }
@@ -87,7 +85,6 @@ export async function loadGitGraph(
     branch: reply.current_branch,
     dirty_files: reply.dirty_files ?? [],
     dirty_dirs: reply.dirty_dirs ?? [],
-    repo_root: reply.repo_root ?? null,
     branches: reply.branches,
     commits: reply.commits,
   };
@@ -148,52 +145,6 @@ export async function loadGitBranchDiff(
     "workspace_git_branch_diff",
   );
   return detail;
-}
-
-export async function listWorktrees(sessionId: string): Promise<WorktreeInfo[]> {
-  return (
-    await call({ type: "workspace_worktree_list", session_id: sessionId }, "workspace_worktrees")
-  ).worktrees;
-}
-
-export async function createWorktree(
-  sessionId: string,
-  branchName: string | null = null,
-  baseRef: string | null = null,
-  bindSession = false,
-): Promise<WorktreeInfo> {
-  const { type: _, ...info } = await call(
-    {
-      type: "workspace_worktree_create",
-      session_id: sessionId,
-      branch_name: branchName,
-      base_ref: baseRef,
-      ...(bindSession ? { bind_session: true } : {}),
-    },
-    "workspace_worktree_created",
-  );
-  return info;
-}
-
-export async function removeWorktree(
-  sessionId: string,
-  path: string,
-): Promise<{ removed: boolean; reason?: string }> {
-  const { removed, reason } = await call(
-    { type: "workspace_worktree_remove", session_id: sessionId, path },
-    "workspace_worktree_removed",
-  );
-  return { removed, reason };
-}
-
-export async function pruneWorktrees(
-  sessionId: string,
-): Promise<{ removed: string[]; skipped: string[] }> {
-  const { removed, skipped } = await call(
-    { type: "workspace_worktree_prune", session_id: sessionId },
-    "workspace_worktree_pruned",
-  );
-  return { removed, skipped };
 }
 
 export async function listSessionProcessTree(sessionId: string): Promise<SessionProcessEntry[]> {
