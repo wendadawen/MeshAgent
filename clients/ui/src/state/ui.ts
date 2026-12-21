@@ -399,6 +399,25 @@ export function openWorkspaceFile(
   });
 }
 
+/** 在 MeshAgent 内部「文件」标签页展开并定位到指定工作区目录。 */
+export function openWorkspaceDir(sessionId: string, dirPath: string) {
+  const clean = dirPath.trim().replace(/^\/+|\/+$/g, "");
+  if (!clean) return;
+  const tick = (workspaceReqTick += 1);
+  const narrow = isNarrowViewport();
+  useMesh.setState((s) => {
+    const prev = s.panels[sessionId] ?? DEFAULT_PANEL;
+    return {
+      panels: {
+        ...s.panels,
+        [sessionId]: { ...prev, open: true, tab: "files" },
+      },
+      narrowView: narrow ? "panel" : s.narrowView,
+      fileOpenRequest: { sessionId, path: clean, kind: "dir", tick },
+    };
+  });
+}
+
 export function clearFileOpenRequest(tick: number) {
   useMesh.setState((s) => (s.fileOpenRequest?.tick === tick ? { fileOpenRequest: null } : s));
 }

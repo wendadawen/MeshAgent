@@ -8,11 +8,12 @@ import { relAgo } from "../../state/format";
 import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
 import { toast } from "../../state/store";
 import type { GitCommitDetail as GitCommitDetailData } from "../../state/types";
-import { copyText, insertToComposer, openWorkspaceFile } from "../../state/ui";
+import { copyText, insertToComposer, openWorkspaceDir, openWorkspaceFile } from "../../state/ui";
 import { formatFileMention } from "./filesTreeHelpers";
 import { FilterInput } from "./FilterInput";
 import { IgnoreWsToggle } from "./GitHeaderExtras";
 import { filterDiffByFile } from "./gitGraph";
+import { PathBreadcrumbs } from "./PathBreadcrumbs";
 import { ReviewBatchDock, ReviewSelectionBar } from "./ReviewQuoteBar";
 import layout from "../../components/layout.module.css";
 import styles from "./GitTab.module.css";
@@ -52,9 +53,12 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
         <IconButton title="返回" onClick={props.onClose}>
           <Icon name="back" size={14} />
         </IconButton>
-        <span key={props.title} className={chrome.monoScroll} title={props.title}>
-          {props.title}
-        </span>
+        <PathBreadcrumbs
+          path={props.title}
+          onSelectDir={
+            path && props.title === path ? (dir) => openWorkspaceDir(sessionId, dir) : undefined
+          }
+        />
         {hideIgnoreWhitespace ? null : (
           <IgnoreWsToggle active={ignoreWhitespace} onToggle={props.onToggleIgnoreWhitespace} />
         )}

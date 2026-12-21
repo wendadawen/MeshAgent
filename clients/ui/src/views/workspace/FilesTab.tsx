@@ -19,9 +19,12 @@ import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FileContextMenu, type FileContextMenuState } from "./FileContextMenu";
 import { FilePreviewPane } from "./filePreview";
 import {
+  ancestorDirPaths,
+  expandToTargetDir,
   filterVisibleEntries,
   findTreeEntry,
   formatFileMention,
+  markDirsExpanded,
   pruneRecordByPrefix,
   pruneTreeToKeys,
   runWithConcurrency,
@@ -80,11 +83,24 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   const [preview, setPreview] = useState<PreviewEntry | null>(null);
   const [history, setHistory] = useState<PreviewEntry[]>([]);
   const [loadingFile, setLoadingFile] = useState(false);
+  const [focusDir, setFocusDir] = useState<{ path: string; tick: number } | null>(null);
+  const focusTickRef = useRef(0);
+  const focusTimerRef = useRef<number | null>(null);
   const [ctxMenu, setCtxMenu] = useState<FileContextMenuState | null>(null);
   const guard = useHubSlotGuard(hubId);
   const fileOpenRequest = useMesh((s) => s.fileOpenRequest);
   const filterRef = useRef({ dirtyOnly, showHidden });
   filterRef.current = { dirtyOnly, showHidden };
+
+  const clearFocusDir = useCallback(() => {
+    if (focusTimerRef.current !== null) {
+      window.clearTimeout(focusTimerRef.current);
+      focusTimerRef.current = null;
+    }
+    setFocusDir(null);
+  }, []);
+
+  useEffect(() => clearFocusDir, [clearFocusDir]);
 
   const loadDir = useCallback(
     async (rel: string, opts?: { silentMissing?: boolean }): Promise<FileEntry[] | null> => {
@@ -173,15 +189,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
           },
           alive,
         );
-        if (alive()) {
-          setExpanded((prev) => {
-            const missing = ordered.filter((p) => !prev[p]);
-            if (missing.length === 0) return prev;
-            const next = { ...prev };
-            for (const p of missing) next[p] = true;
-            return next;
-          });
-        }
+        if (alive()) setExpanded((prev) => markDirsExpanded(prev, ordered));
         return;
       }
     } catch {
@@ -215,15 +223,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
       }
     }
 
-    if (toExpand.length > 0 && alive()) {
-      setExpanded((prev) => {
-        const missing = toExpand.filter((p) => !prev[p]);
-        if (missing.length === 0) return prev;
-        const next = { ...prev };
-        for (const p of missing) next[p] = true;
-        return next;
-      });
-    }
+    if (toExpand.length > 0 && alive()) setExpanded((prev) => markDirsExpanded(prev, toExpand));
   }, [guard, loadDir, session.id]);
 
   useEffect(() => {
@@ -281,6 +281,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   const toggleDirChain = (chain: FileEntry[], ancestors: Set<string>) => {
     const head = chain[0];
     if (!head) return;
+    clearFocusDir();
     const alive = guard.begin("chain");
     if (expanded[head.path]) {
       setExpanded((prev) => {
@@ -315,6 +316,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
       },
     ) => {
       const alive = guard.begin("file");
+      clearFocusDir();
       setLoadingFile(true);
       try {
         const file = await readWorkspaceFile(session.id, rel);
@@ -343,18 +345,65 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
         if (alive()) setLoadingFile(false);
       }
     },
-    [session.id, guard],
+    [session.id, guard, clearFocusDir],
+  );
+
+  const revealDir = useCallback(
+    async (dirPath: string) => {
+      const chainDirs = ancestorDirPaths(dirPath);
+      const target = chainDirs[chainDirs.length - 1];
+      if (!target) return;
+      const alive = guard.begin("reveal");
+      guard.invalidate("file");
+      guard.invalidate("search");
+      guard.invalidate("dirty");
+      guard.invalidate("chain");
+      clearFocusDir();
+      setPreview(null);
+      setHistory([]);
+      setLoadingFile(false);
+      setQuery("");
+      setMatches(null);
+      setSearching(false);
+      setDirtyOnly(false);
+      if (target.split("/").some((part) => part.startsWith("."))) setShowHidden(true);
+      const tick = (focusTickRef.current += 1);
+      setExpanded((prev) => expandToTargetDir(prev, chainDirs));
+      setFocusDir({ path: target, tick });
+
+      const missing = ["", ...chainDirs].filter((dir) => !treeRef.current[dir]);
+      if (missing.length > 0) {
+        await runWithConcurrency(
+          missing,
+          REFRESH_CONCURRENCY,
+          async (dir) => {
+            await loadDir(dir);
+          },
+          alive,
+        );
+      }
+      if (!alive()) return;
+      focusTimerRef.current = window.setTimeout(() => {
+        focusTimerRef.current = null;
+        setFocusDir((prev) => (prev?.tick === tick ? null : prev));
+      }, 2400);
+    },
+    [guard, loadDir, clearFocusDir],
   );
 
   useEffect(() => {
     if (!fileOpenRequest || fileOpenRequest.sessionId !== session.id) return;
     clearFileOpenRequest(fileOpenRequest.tick);
+    if (fileOpenRequest.kind === "dir") {
+      void revealDir(fileOpenRequest.path);
+      return;
+    }
     void openFile(fileOpenRequest.path, {
       line: fileOpenRequest.line,
       endLine: fileOpenRequest.endLine,
       pushHistory: true,
     });
-  }, [fileOpenRequest, session.id, openFile]);
+  }, [fileOpenRequest, session.id, openFile, revealDir]);
 
   const handlePreviewBack = () => {
     guard.invalidate("file");
@@ -393,6 +442,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
           canStepBack={history.length > 0}
           active={active}
           onBack={handlePreviewBack}
+          onSelectDir={(dir) => void revealDir(dir)}
           onRefresh={() =>
             void openFile(preview.file.path, {
               line: preview.line,
@@ -438,6 +488,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
             <IconButton
               title="折叠全部目录"
               onClick={() => {
+                clearFocusDir();
                 guard.invalidate("dirty");
                 guard.invalidate("chain");
                 setExpanded({});
@@ -503,6 +554,8 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
               expanded={expanded}
               loadingDir={loadingDir}
               filter={filter}
+              visible={!preview}
+              focusDir={focusDir}
               scrollRef={listScrollRef}
               onToggle={toggleDirChain}
               onOpen={handleOpenEntry}

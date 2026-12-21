@@ -1,15 +1,6 @@
 // 文件预览渲染器：HTML 安全沙箱预览、Markdown（含本地插图与内链跳转）、PDF、图片/SVG、CSV 表格、JSON 格式化、源码行号定位与全屏阅读。
 
-import {
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Markdown } from "../../components/Markdown";
@@ -44,6 +35,7 @@ import {
   clearMarkdownSearchHighlight,
   createHighlightOwner,
 } from "./markdownHighlight";
+import { PathBreadcrumbs } from "./PathBreadcrumbs";
 import { VirtualCodeLines } from "./VirtualCodeLines";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
@@ -62,6 +54,7 @@ export function FilePreviewPane(props: {
   canStepBack?: boolean;
   active?: boolean;
   onBack: () => void;
+  onSelectDir?: (dirPath: string) => void;
   onRefresh: () => void;
 }) {
   const {
@@ -106,7 +99,6 @@ export function FilePreviewPane(props: {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const mdRootRef = useRef<HTMLDivElement | null>(null);
   const moreRef = useRef<HTMLDivElement | null>(null);
-  const pathScrollRef = useRef<HTMLSpanElement | null>(null);
   const highlightOwnerRef = useRef<symbol | null>(null);
   if (highlightOwnerRef.current === null) {
     highlightOwnerRef.current = createHighlightOwner();
@@ -229,12 +221,14 @@ export function FilePreviewPane(props: {
     () => detectCodeLanguage(file.path, file.binary ? undefined : file.content),
     [file.path, file.binary, file.content],
   );
-  useLayoutEffect(() => {
-    const el = pathScrollRef.current;
-    if (!el) return;
-    // 外部绝对路径默认定位到末尾（一眼看到文件名与就近目录），右划即可拉出完整前置路径；工作区相对路径从头展示。
-    el.scrollLeft = isExternal ? el.scrollWidth : 0;
-  }, [file.path, isExternal]);
+  const handleSelectDir = useCallback(
+    (dirPath: string) => {
+      if (!props.onSelectDir) return;
+      setFullscreen(false);
+      props.onSelectDir(dirPath);
+    },
+    [props.onSelectDir],
+  );
   const lines = useMemo(
     () => (file.binary ? [] : displayedSource.split("\n")),
     [file.binary, displayedSource],
@@ -334,9 +328,11 @@ export function FilePreviewPane(props: {
           <Icon name={isFullscreen ? "x" : "back"} size={14} />
         </IconButton>
         {isExternal ? <span className={styles.extChip}>外部</span> : null}
-        <span key={file.path} ref={pathScrollRef} className={chrome.monoScroll} title={file.path}>
-          {file.path}
-        </span>
+        <PathBreadcrumbs
+          path={file.path}
+          alignEnd={isExternal}
+          onSelectDir={isExternal || !props.onSelectDir ? undefined : handleSelectDir}
+        />
         {gitStatus && !isExternal ? (
           <span className={styles.gitChip} data-git={gitStatus}>
             {gitStatus}

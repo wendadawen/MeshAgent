@@ -90,10 +90,11 @@ interface HubScopedState {
   panels: Record<string, PanelState>;
   /** 跨组件向指定会话输入框插入引用文本的脉冲信号。 */
   composerInsert: { sessionId: string; text: string; tick: number } | null;
-  /** 跨组件请求在工作区「文件」标签页直接打开指定文件（可附带行号定位）。 */
+  /** 跨组件请求在工作区「文件」标签页直接打开指定文件或定位指定目录。 */
   fileOpenRequest: {
     sessionId: string;
     path: string;
+    kind?: "file" | "dir";
     line?: number;
     endLine?: number;
     tick: number;

@@ -115,6 +115,54 @@ export function pruneTreeToKeys(
   return pruned ? next : tree;
 }
 
+/** 将工作区相对目录路径拆为从顶层到目标目录的各级祖先路径链。 */
+export function ancestorDirPaths(dirPath: string): string[] {
+  const parts = dirPath
+    .trim()
+    .replace(/^\/+|\/+$/g, "")
+    .split("/")
+    .filter(Boolean);
+  return parts.map((_, idx) => parts.slice(0, idx + 1).join("/"));
+}
+
+/** 将目标目录集合标记为展开；全部已展开时返回原引用避免冗余重绘。 */
+export function markDirsExpanded(
+  prev: Record<string, boolean>,
+  dirs: readonly string[],
+): Record<string, boolean> {
+  const missing = dirs.filter((dir) => !prev[dir]);
+  if (missing.length === 0) return prev;
+  const next = { ...prev };
+  for (const dir of missing) next[dir] = true;
+  return next;
+}
+
+/** 定位到目标目录：展开其全部祖先与自身，并收起目标目录之下的已展开子目录以便一眼看清当前层内容。 */
+export function expandToTargetDir(
+  prev: Record<string, boolean>,
+  chainDirs: readonly string[],
+): Record<string, boolean> {
+  const target = chainDirs[chainDirs.length - 1];
+  if (!target) return prev;
+  const prefix = `${target}/`;
+  let changed = false;
+  const next: Record<string, boolean> = {};
+  for (const [dir, open] of Object.entries(prev)) {
+    if (open && dir.startsWith(prefix)) {
+      changed = true;
+    } else {
+      next[dir] = open;
+    }
+  }
+  for (const dir of chainDirs) {
+    if (!next[dir]) {
+      next[dir] = true;
+      changed = true;
+    }
+  }
+  return changed ? next : prev;
+}
+
 /** 构造插入聊天输入框的工作区文件引用（含可选行号范围）。 */
 export function formatFileMention(path: string, line?: number, endLine?: number): string {
   if (!line || line <= 0) return `@${path}`;

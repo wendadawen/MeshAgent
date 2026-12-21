@@ -1,6 +1,14 @@
 // 已加载的目录树展示：扁平化节点 + 单 CSS 变量缩进引导线 + 超过 80 行固定行高虚拟滚动，文件图标按需懒加载。
 
-import { useMemo, type DragEvent, type MouseEvent, type RefObject } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  type DragEvent,
+  type MouseEvent,
+  type RefObject,
+} from "react";
 import { Icon } from "../../components/Icon";
 import { useVirtualWindow } from "../../components/useVirtualWindow";
 import { formatBytes } from "../../state/format";
@@ -103,6 +111,8 @@ export function FileTree(props: {
   expanded: Record<string, boolean>;
   loadingDir: Record<string, boolean>;
   filter: FileTreeFilter;
+  visible?: boolean;
+  focusDir?: { path: string; tick: number } | null;
   scrollRef?: RefObject<HTMLDivElement | null>;
   onToggle: (chain: FileEntry[], ancestors: Set<string>) => void;
   onOpen: (entry: FileEntry) => void;
@@ -114,6 +124,8 @@ export function FileTree(props: {
     expanded,
     loadingDir,
     filter,
+    visible: isVisible = true,
+    focusDir = null,
     scrollRef,
     onToggle,
     onOpen,
@@ -137,6 +149,25 @@ export function FileTree(props: {
     () => (rootEntries ? flattenTree(tree, expanded, loadingDir, filter) : []),
     [rootEntries, tree, expanded, loadingDir, filter],
   );
+  const focusIdx = useMemo(() => {
+    if (!focusDir) return -1;
+    return nodes.findIndex(
+      (node) =>
+        node.kind === "dir" && node.compact.chain.some((item) => item.path === focusDir.path),
+    );
+  }, [nodes, focusDir]);
+  const scrolledTickRef = useRef<number | null>(null);
+  const alignedTickRef = useRef<number | null>(null);
+
+  useLayoutEffect(() => {
+    if (!isVisible || !focusDir || focusIdx < 0) return;
+    if (scrolledTickRef.current === focusDir.tick) return;
+    const scroller = scrollRef?.current;
+    if (!scroller) return;
+    scrolledTickRef.current = focusDir.tick;
+    scroller.scrollTop = Math.max(0, (focusIdx - 1) * ROW_HEIGHT);
+  }, [isVisible, focusDir, focusIdx, scrollRef]);
+
   const { virtualized, start, end, topPx, bottomPx, topSpacerRef, bottomSpacerRef } =
     useVirtualWindow({
       count: nodes.length,
@@ -145,8 +176,29 @@ export function FileTree(props: {
       overscan: OVERSCAN_ROWS,
       resolveScroller: () => scrollRef?.current ?? null,
       spacerCssVar: "--v-h",
-      resetKey: scrollRef,
+      resetKey: `${isVisible ? 1 : 0}:${focusDir?.tick ?? 0}:${focusIdx}`,
     });
+
+  useEffect(() => {
+    if (!isVisible || !focusDir || focusIdx < 0) return;
+    if (alignedTickRef.current === focusDir.tick) return;
+    const scroller = scrollRef?.current;
+    if (!scroller) return;
+    const target = scroller.querySelector<HTMLElement>('[data-focus-dir="true"]');
+    if (!target) return;
+    alignedTickRef.current = focusDir.tick;
+    const raf = window.requestAnimationFrame(() => {
+      const scrollerRect = scroller.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      if (scrollerRect.height <= 0 || targetRect.height <= 0) return;
+      const desiredOffset = focusIdx > 0 ? targetRect.height : 0;
+      const delta = targetRect.top - scrollerRect.top - desiredOffset;
+      if (Math.abs(delta) > 4) {
+        scroller.scrollTop = Math.max(0, scroller.scrollTop + delta);
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [isVisible, focusDir, focusIdx, start, end, scrollRef]);
 
   if (!rootEntries) return null;
   if (nodes.length === 0) {
@@ -165,8 +217,16 @@ export function FileTree(props: {
       {visible.map((node) => {
         if (node.kind === "dir") {
           const { compact, open, busy, statusTitle, depth, ancestors } = node;
+          const isFocused = Boolean(
+            focusDir && compact.chain.some((item) => item.path === focusDir.path),
+          );
           return (
-            <div key={node.key} className={styles.rowWrap}>
+            <div
+              key={node.key}
+              className={styles.rowWrap}
+              data-focus={isFocused ? "true" : undefined}
+              data-focus-dir={isFocused ? "true" : undefined}
+            >
               <button
                 type="button"
                 className={styles.row}

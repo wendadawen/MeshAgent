@@ -101,7 +101,8 @@ describe("FilesTab Git 状态、筛选与单文件 Diff 预览", () => {
 
     const { container } = render(<FilesTab session={session} />);
     fireEvent.click(await screen.findByText("lib.rs"));
-    await screen.findByText("src/lib.rs");
+    const headerPath = await screen.findByTitle("src/lib.rs");
+    expect(headerPath.textContent).toBe("src/lib.rs");
     expect(container.querySelector('[data-code-line="1"]')?.textContent).toContain("pub fn ok()");
 
     fireEvent.click(screen.getByRole("button", { name: "Diff" }));
