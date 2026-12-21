@@ -1,12 +1,6 @@
 // 通信桥单例、Hub 代际号守卫、底层 RPC 与无状态宿主能力代理：解开 connection / ui / hubSync 之间的循环依赖。
 
-import type {
-  ClientBridge,
-  HubEntry,
-  HubNetworkPatch,
-  SaveFileInput,
-  WorkspaceEditor,
-} from "../bridge/interface";
+import type { ClientBridge, HubEntry, HubNetworkPatch, SaveFileInput } from "../bridge/interface";
 import type { Command, Reply } from "../protocol";
 import { fail, reportError, unexpected } from "./errors";
 import { parseSafeHttpUrl } from "./format";
@@ -159,13 +153,9 @@ export function openLocalPath(path: string) {
   void bridge.openLocalPath(clean).catch(reportError);
 }
 
-export function openWorkspaceEditor(
-  sessionId: string,
-  editor: WorkspaceEditor,
-  relativePath?: string,
-) {
+export function openWorkspaceEditor(sessionId: string, relativePath?: string) {
   const hubId = useMesh.getState().hubId;
   if (hubId && bridge?.openWorkspaceEditor) {
-    void bridge.openWorkspaceEditor(hubId, sessionId, editor, relativePath).catch(reportError);
+    void bridge.openWorkspaceEditor(hubId, sessionId, relativePath).catch(reportError);
   }
 }

@@ -1,4 +1,4 @@
-//! 本机工作区编辑器打开：只接受已配对同机 Hub 的会话与项目内路径。
+//! 本机 VS Code 打开工作区：只接受已配对同机 Hub 的会话与项目内路径。
 
 use std::path::{Component, Path, PathBuf};
 
@@ -9,45 +9,19 @@ use tauri::State;
 
 use crate::commands::{DesktopState, canonicalize_within};
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WorkspaceEditor {
-    Vscode,
-    Cursor,
-}
+const VSCODE_NAME: &str = "Visual Studio Code";
+#[cfg(not(target_os = "macos"))]
+const VSCODE_CLI: &str = "code";
+#[cfg(any(windows, test))]
+const VSCODE_WINDOWS_EXE: &str = "Code.exe";
 
-impl WorkspaceEditor {
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Vscode => "Visual Studio Code",
-            Self::Cursor => "Cursor",
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn cli(&self) -> &'static str {
-        match self {
-            Self::Vscode => "code",
-            Self::Cursor => "cursor",
-        }
-    }
-
-    #[cfg(any(windows, test))]
-    fn windows_exe(&self) -> &'static str {
-        match self {
-            Self::Vscode => "Code.exe",
-            Self::Cursor => "Cursor.exe",
-        }
-    }
-}
-
-/// 定位 Windows `code.cmd`/`cursor.cmd` 后向上查找真实的 `Code.exe`/`Cursor.exe`，
+/// 定位 Windows `code.cmd` 后向上查找真实的 `Code.exe`，
 /// 避免 `CreateProcessW` 找不到无后缀 `.cmd` 或经由 `cmd.exe` 间接拉起。
 #[cfg(any(windows, test))]
-fn resolve_editor_exe_from_cmd(cmd_path: &Path, exe_name: &str) -> Option<PathBuf> {
+fn resolve_vscode_exe_from_cmd(cmd_path: &Path) -> Option<PathBuf> {
     let mut dir = cmd_path.parent()?;
     for _ in 0..4 {
-        let candidate = dir.join(exe_name);
+        let candidate = dir.join(VSCODE_WINDOWS_EXE);
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -60,19 +34,18 @@ fn resolve_editor_exe_from_cmd(cmd_path: &Path, exe_name: &str) -> Option<PathBu
 }
 
 #[cfg(windows)]
-fn resolve_windows_editor(editor: &WorkspaceEditor) -> PathBuf {
-    let exe_name = editor.windows_exe();
-    let cmd_name = format!("{}.cmd", editor.cli());
+fn resolve_windows_vscode() -> PathBuf {
+    let cmd_name = format!("{VSCODE_CLI}.cmd");
     if let Some(paths) = std::env::var_os("PATH") {
         let mut fallback_cmd = None;
         for dir in std::env::split_paths(&paths) {
-            let direct_exe = dir.join(exe_name);
+            let direct_exe = dir.join(VSCODE_WINDOWS_EXE);
             if direct_exe.is_file() {
                 return direct_exe;
             }
             let cmd_path = dir.join(&cmd_name);
             if cmd_path.is_file() {
-                if let Some(exe) = resolve_editor_exe_from_cmd(&cmd_path, exe_name) {
+                if let Some(exe) = resolve_vscode_exe_from_cmd(&cmd_path) {
                     return exe;
                 }
                 if fallback_cmd.is_none() {
@@ -84,7 +57,7 @@ fn resolve_windows_editor(editor: &WorkspaceEditor) -> PathBuf {
             return cmd_path;
         }
     }
-    PathBuf::from(exe_name)
+    PathBuf::from(VSCODE_WINDOWS_EXE)
 }
 
 #[derive(Deserialize)]
@@ -126,7 +99,6 @@ pub async fn mesh_open_workspace_editor(
     state: State<'_, DesktopState>,
     hub_id: String,
     session_id: String,
-    editor: WorkspaceEditor,
     relative_path: Option<String>,
 ) -> Result<(), ErrorPayload> {
     // 本机服务发现文件与配对钉扎的公钥共同校验，不能把远端 Hub 路径当成本机路径执行。
@@ -179,17 +151,17 @@ pub async fn mesh_open_workspace_editor(
     #[cfg(target_os = "macos")]
     {
         let status = tokio::process::Command::new("/usr/bin/open")
-            .args(["-a", editor.name()])
+            .args(["-a", VSCODE_NAME])
             .arg(&target)
             .status()
             .await
             .map_err(|err| {
-                ErrorPayload::new(ErrorCode::Workspace, format!("打开编辑器失败: {err}"))
+                ErrorPayload::new(ErrorCode::Workspace, format!("打开 VS Code 失败: {err}"))
             })?;
         if !status.success() {
             return Err(ErrorPayload::new(
                 ErrorCode::Workspace,
-                format!("无法打开 {}，请确认已安装", editor.name()),
+                format!("无法打开 {VSCODE_NAME}，请确认已安装"),
             ));
         }
     }
@@ -197,21 +169,21 @@ pub async fn mesh_open_workspace_editor(
     {
         #[cfg(windows)]
         let cmd = {
-            let mut c = tokio::process::Command::new(resolve_windows_editor(&editor));
+            let mut c = tokio::process::Command::new(resolve_windows_vscode());
             c.creation_flags(crate::local_hub::CREATE_NO_WINDOW);
             c.arg(crate::commands::strip_windows_verbatim(&target));
             c
         };
         #[cfg(not(windows))]
         let cmd = {
-            let mut c = tokio::process::Command::new(editor.cli());
+            let mut c = tokio::process::Command::new(VSCODE_CLI);
             c.arg(&target);
             c
         };
         crate::commands::spawn_detached(
             cmd,
             ErrorCode::Workspace,
-            &format!("无法打开 {}", editor.name()),
+            &format!("无法打开 {VSCODE_NAME}"),
         )?;
     }
     Ok(())
@@ -235,33 +207,15 @@ mod tests {
     }
 
     #[test]
-    fn resolves_windows_editor_exe_from_cmd_ancestors() -> std::io::Result<()> {
+    fn resolves_windows_vscode_exe_from_cmd_ancestors() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let vscode_root = dir.path().join("Microsoft VS Code");
         let vscode_cmd = vscode_root.join("bin").join("code.cmd");
-        let vscode_exe = vscode_root.join(WorkspaceEditor::Vscode.windows_exe());
+        let vscode_exe = vscode_root.join(VSCODE_WINDOWS_EXE);
         std::fs::create_dir_all(vscode_cmd.parent().unwrap())?;
         std::fs::write(&vscode_cmd, b"@echo off")?;
         std::fs::write(&vscode_exe, b"exe")?;
-        assert_eq!(
-            resolve_editor_exe_from_cmd(&vscode_cmd, WorkspaceEditor::Vscode.windows_exe()),
-            Some(vscode_exe)
-        );
-
-        let cursor_root = dir.path().join("cursor");
-        let cursor_cmd = cursor_root
-            .join("resources")
-            .join("app")
-            .join("bin")
-            .join("cursor.cmd");
-        let cursor_exe = cursor_root.join(WorkspaceEditor::Cursor.windows_exe());
-        std::fs::create_dir_all(cursor_cmd.parent().unwrap())?;
-        std::fs::write(&cursor_cmd, b"@echo off")?;
-        std::fs::write(&cursor_exe, b"exe")?;
-        assert_eq!(
-            resolve_editor_exe_from_cmd(&cursor_cmd, WorkspaceEditor::Cursor.windows_exe()),
-            Some(cursor_exe)
-        );
+        assert_eq!(resolve_vscode_exe_from_cmd(&vscode_cmd), Some(vscode_exe));
         Ok(())
     }
 }

@@ -12,7 +12,7 @@ afterEach(() => {
   stop = undefined;
 });
 
-it("文件工具栏能用本机编辑器打开项目与选中文件，远端 Hub 不展示入口", async () => {
+it("文件工具栏与预览顶栏一键用 VS Code 打开项目与文件，不再展示 Cursor 菜单，远端 Hub 隐藏入口", async () => {
   const bridge = createMockBridge();
   const open = vi.fn(async () => undefined);
   bridge.openWorkspaceEditor = open;
@@ -21,18 +21,23 @@ it("文件工具栏能用本机编辑器打开项目与选中文件，远端 Hub
   const session = useMesh.getState().sessions.find((item) => item.cwd)!;
   const hubId = useMesh.getState().hubId;
   const view = render(<FilesTab session={session} />);
-  fireEvent.click(view.getByTitle("在编辑器中打开"));
-  fireEvent.click(view.getByText("Visual Studio Code"));
-  expect(open).toHaveBeenCalledWith(hubId, session.id, "vscode", undefined);
+
+  fireEvent.click(view.getByTitle("在 VS Code 中打开"));
+  expect(open).toHaveBeenCalledWith(hubId, session.id, undefined);
+  expect(view.queryByText("Cursor")).toBeNull();
+
   fireEvent.click(await view.findByText("README.md"));
   await waitFor(() => expect(view.getByTitle("全屏阅读")).toBeTruthy());
-  fireEvent.click(view.getByTitle("在编辑器中打开"));
-  fireEvent.click(view.getByText("Cursor"));
-  expect(open).toHaveBeenCalledWith(hubId, session.id, "cursor", "README.md");
-  act(() =>
+  fireEvent.click(view.getByTitle("在 VS Code 中打开"));
+  expect(open).toHaveBeenCalledWith(hubId, session.id, "README.md");
+  expect(view.queryByText("Cursor")).toBeNull();
+
+  act(() => {
+    stop?.();
+    stop = undefined;
     useMesh.setState((s) => ({
       hubs: s.hubs.map((hub) => ({ ...hub, lanUrls: ["ws://192.168.1.5:39771/ws"] })),
-    })),
-  );
-  expect(view.queryByTitle("在编辑器中打开")).toBeNull();
+    }));
+  });
+  expect(view.queryByTitle("在 VS Code 中打开")).toBeNull();
 });

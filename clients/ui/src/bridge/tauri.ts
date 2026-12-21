@@ -273,8 +273,8 @@ export function createTauriBridge(): ClientBridge {
         : {}
       : {
           openLocalPath: (path: string) => invoke("mesh_open_local_path", { path }),
-          openWorkspaceEditor: (hubId, sessionId, editor, relativePath) =>
-            invoke("mesh_open_workspace_editor", { hubId, sessionId, editor, relativePath }),
+          openWorkspaceEditor: (hubId, sessionId, relativePath) =>
+            invoke("mesh_open_workspace_editor", { hubId, sessionId, relativePath }),
           saveFile: saveDesktopFile,
         }),
     ...(hasAndroidBridge()

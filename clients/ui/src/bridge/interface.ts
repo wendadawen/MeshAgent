@@ -15,9 +15,6 @@ import type {
 /** 原生宿主推给前端的统一桥接事件通道名（与 crates/connector 保持单一真源）。 */
 export const BRIDGE_EVENT_CHANNEL = "mesh://bridge-event";
 
-/** 本机可用的外部工作区编辑器，由原生壳固定映射到对应应用。 */
-export type WorkspaceEditor = "vscode" | "cursor";
-
 /** 当前生效的网络链路类型。 */
 type ConnectionVia = "lan" | "relay";
 type NetworkMode = "auto" | "lan_only" | "relay_only";
@@ -193,13 +190,8 @@ export interface ClientBridge {
   openExternal(url: string): Promise<void>;
   /** 在系统文件管理器中打开同机 Hub 数据目录或选中其中文件（仅桌面端可用）。 */
   openLocalPath?(path: string): Promise<void>;
-  /** 从已连接的同机 Hub 会话打开项目或指定的项目内相对路径。 */
-  openWorkspaceEditor?(
-    hubId: string,
-    sessionId: string,
-    editor: WorkspaceEditor,
-    relativePath?: string,
-  ): Promise<void>;
+  /** 用本机 VS Code 打开已连接同机 Hub 会话的项目目录或指定的项目内相对路径。 */
+  openWorkspaceEditor?(hubId: string, sessionId: string, relativePath?: string): Promise<void>;
   /** 通过宿主原生能力将文件写入本机下载目录（Android MediaStore / 桌面端 Downloads），返回保存后的展示文件名。 */
   saveFile?(input: SaveFileInput): Promise<string>;
   /** 通过宿主原生剪贴板写入纯文本（解决 Android WebView 拒绝 Clipboard API 的问题）。 */
