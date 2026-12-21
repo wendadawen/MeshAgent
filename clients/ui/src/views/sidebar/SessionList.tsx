@@ -372,12 +372,14 @@ export function SessionList(props: {
     <>
       {pins.length ? <div className={styles.sec}>置顶</div> : null}
       {pins.length ? (
-        <PinnedList
-          items={pins}
-          enabled={online && !checkingArchive}
-          renderItem={(s) => row(s)}
-          onReorder={handleReorderPinned}
-        />
+        <div className={styles.cardGroup}>
+          <PinnedList
+            items={pins}
+            enabled={online && !checkingArchive}
+            renderItem={(s) => row(s)}
+            onReorder={handleReorderPinned}
+          />
+        </div>
       ) : null}
       {groups.some((g) => g.dir !== null) ? <div className={styles.sec}>项目</div> : null}
       {groups.map((g) => {
@@ -423,12 +425,12 @@ export function SessionList(props: {
           return { tone, count };
         })();
         return (
-          <div key={g.key}>
+          <div key={g.key} className={styles.groupCard}>
             <div
               role="button"
               tabIndex={0}
               aria-expanded={!isClosed}
-              className={styles.group}
+              className={isClosed ? styles.group : `${styles.group} ${styles.groupOpen}`}
               title={g.dir ?? undefined}
               onClick={() => {
                 markUserLayoutChange();
@@ -486,7 +488,7 @@ export function SessionList(props: {
               </span>
             </div>
             {isClosed ? null : (
-              <>
+              <div className={styles.groupRows}>
                 {shown.map((s) => row(s, undefined, true))}
                 {hasToggle ? (
                   <button
@@ -500,7 +502,7 @@ export function SessionList(props: {
                     {isExpanded ? "收起" : `更多 (${g.sessions.length - shown.length})`}
                   </button>
                 ) : null}
-              </>
+              </div>
             )}
           </div>
         );

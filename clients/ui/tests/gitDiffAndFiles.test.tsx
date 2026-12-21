@@ -44,8 +44,10 @@ it("DiffLines 渲染双栏行号、增删统计、按文件折叠与打开原文
   render(<DiffLines diff={MULTI_FILE_DIFF} onOpenFile={onOpenFile} />);
 
   expect(screen.getByText("共 2 个文件")).toBeTruthy();
-  expect(screen.getByText("src/a.ts")).toBeTruthy();
-  expect(screen.getByText("src/b.ts")).toBeTruthy();
+  expect(screen.getByTitle("src/a.ts")).toBeTruthy();
+  expect(screen.getByTitle("src/b.ts")).toBeTruthy();
+  expect(screen.getByText("a.ts")).toBeTruthy();
+  expect(screen.getByText("b.ts")).toBeTruthy();
   expect(screen.getByText("+2")).toBeTruthy();
   expect(screen.getByText("-1")).toBeTruthy();
   expect(screen.getByText("+1")).toBeTruthy();

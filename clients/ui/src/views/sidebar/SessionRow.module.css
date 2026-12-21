@@ -5,28 +5,31 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 32px;
+  height: 34px;
   margin: 1px 0;
-  padding: 0 6px 0 22px;
+  padding: 0 8px 0 22px;
   border-radius: var(--radius-md);
   transition:
-    background 0.16s var(--ease-spring),
-    color 0.16s var(--ease-spring),
-    opacity 0.16s var(--ease-spring);
+    background-color 0.16s var(--ease-spring),
+    box-shadow 0.16s var(--ease-spring),
+    color 0.16s var(--ease-spring);
 }
 
 .rowMain {
   display: flex;
   flex: 1;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
   height: 100%;
   text-align: left;
 }
 
 .rowOn {
-  background: var(--color-active);
+  background: var(--color-surface);
+  box-shadow:
+    var(--shadow-card),
+    0 0 0 1px var(--color-line);
 }
 
 .rowSub {
@@ -203,7 +206,7 @@
     color: var(--color-err-fg);
   }
   .rowOn:hover {
-    background: var(--color-active);
+    background: var(--color-surface);
   }
   .rowOn.attWaiting:hover {
     background: var(--color-warn-soft);
@@ -235,15 +238,19 @@
   }
   .row {
     height: 48px;
-    margin: 1px 0;
+    margin: 0;
     gap: 6px;
     padding: 0 4px 0 10px;
+    border-radius: var(--radius-md);
+  }
+  .row:active {
+    background: var(--color-hover);
   }
   .rowMain {
     gap: 8px;
   }
   .rowIndented {
-    padding-left: 24px;
+    padding-left: 10px;
   }
   .rowSub {
     height: auto;

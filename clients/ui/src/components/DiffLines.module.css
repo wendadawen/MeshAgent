@@ -12,8 +12,11 @@
 .pane {
   flex: 1;
   min-height: 0;
-  overflow: auto;
-  padding: var(--space-2);
+  overflow-x: hidden;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  padding: var(--space-2) var(--space-2) max(var(--space-4), env(safe-area-inset-bottom));
   background: var(--color-surface);
   font-size: var(--fs-sm);
   line-height: 1.55;
@@ -21,6 +24,7 @@
 
 .toolbar {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
   padding: 2px var(--space-1);
@@ -41,8 +45,9 @@
 }
 
 .fileSection {
+  flex: none;
   overflow: hidden;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
   background: var(--color-surface-sub);
   box-shadow: 0 0 0 1px var(--color-line);
 }
@@ -51,7 +56,7 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding: var(--space-1) var(--space-3);
+  padding: 6px var(--space-3);
   background: var(--color-surface);
   border-bottom: 1px solid var(--color-line);
   font-family: var(--font-mono);
@@ -61,19 +66,36 @@
 .fileToggle {
   display: flex;
   align-items: center;
-  gap: var(--space-1);
+  gap: var(--space-2);
   flex: 1;
   min-width: 0;
   text-align: left;
   color: var(--color-text);
 }
 
-.fileName {
+.filePathWrap {
+  display: flex;
+  flex: 1;
+  align-items: baseline;
+  min-width: 0;
+}
+
+.fileDir {
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 560;
+  color: var(--color-text-4);
+}
+
+.fileName {
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
 }
 
 .fileStats {
@@ -103,6 +125,7 @@
 
 .fileBody {
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   padding: var(--space-1) 0;
 }
 

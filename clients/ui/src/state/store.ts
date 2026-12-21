@@ -87,13 +87,15 @@ interface HubScopedState {
   panels: Record<string, PanelState>;
   /** 跨组件向指定会话输入框插入引用文本的脉冲信号。 */
   composerInsert: { sessionId: string; text: string; tick: number } | null;
-  /** 跨组件请求在工作区「文件」标签页直接打开指定文件或定位指定目录。 */
+  /** 跨组件请求在工作区「文件」标签页直接打开指定文件（可直达 Diff 审阅）或定位指定目录。 */
   fileOpenRequest: {
     sessionId: string;
     path: string;
     kind?: "file" | "dir";
     line?: number;
     endLine?: number;
+    initialDiff?: boolean;
+    fallbackDiff?: string;
     tick: number;
   } | null;
   /** 待对话视图消费的一次性通知定位目标（消费、切会话、切 Hub 或用户主动操作后清空）。 */

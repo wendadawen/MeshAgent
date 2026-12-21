@@ -11,7 +11,7 @@ import { useMesh } from "../../state/store";
 import { openDialog, openSettings } from "../../state/ui";
 import { QuotaStrip } from "./QuotaStrip";
 import { SessionList } from "./SessionList";
-import { MOBILE_ROW_HEIGHT, SessionRow, SidebarActiveCtx } from "./SessionRow";
+import { SessionRow, SidebarActiveCtx } from "./SessionRow";
 import { HubMenu, InboxMenu } from "./SidebarMenus";
 import { SidebarVirtualList } from "./SidebarVirtualList";
 import styles from "./Sidebar.module.css";
@@ -135,11 +135,47 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
 
         <div className={styles.listWrap}>
           <div ref={listScrollRef} className={styles.list}>
+            {props.narrow && !query.trim() ? <QuotaStrip narrow /> : null}
             <SessionList query={query} narrow={props.narrow} scrollRef={listScrollRef} />
+            {props.narrow && archived.length > 0 && !query.trim() ? (
+              <div className={styles.archInline}>
+                <button
+                  type="button"
+                  className={styles.archHead}
+                  onClick={() => setArchOpen((v) => !v)}
+                >
+                  <Icon name={archOpen ? "chevD" : "chevR"} size={14} />
+                  已归档
+                  <span className={styles.archCount}>{archived.length}</span>
+                </button>
+                {archOpen ? (
+                  <div className={styles.archBody}>
+                    {archived.map((s) => {
+                      const count = kidsByParent.get(s.id) ?? 0;
+                      return (
+                        <SessionRow
+                          key={s.id}
+                          session={s}
+                          narrow
+                          active={false}
+                          unread={false}
+                          pinned={false}
+                          runStartedAt={null}
+                          note={count > 0 ? `含 ${count} 条归档协作` : undefined}
+                          actionsDisabled={!online}
+                          onSelect={handleSelect}
+                          onArchive={handleRestore}
+                        />
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         </div>
 
-        {archived.length > 0 && !query.trim() ? (
+        {!props.narrow && archived.length > 0 && !query.trim() ? (
           <div ref={archScrollRef} className={styles.arch}>
             <button
               type="button"
@@ -153,7 +189,7 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
             {archOpen ? (
               <SidebarVirtualList
                 items={archived}
-                rowHeight={props.narrow ? MOBILE_ROW_HEIGHT : 34}
+                rowHeight={36}
                 scrollRef={archScrollRef}
                 renderItem={(s) => {
                   const count = kidsByParent.get(s.id) ?? 0;
@@ -161,8 +197,8 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
                     <SessionRow
                       key={s.id}
                       session={s}
-                      narrow={props.narrow}
-                      active={!props.narrow && s.id === activeId}
+                      narrow={false}
+                      active={s.id === activeId}
                       unread={false}
                       pinned={false}
                       runStartedAt={null}
@@ -178,7 +214,7 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
           </div>
         ) : null}
 
-        <QuotaStrip narrow={props.narrow} />
+        {props.narrow ? null : <QuotaStrip />}
 
         {props.narrow ? null : (
           <div className={styles.foot}>

@@ -1,7 +1,8 @@
-// 侧栏底部官方额度速览条：常驻展示各已登录厂商剩余百分比，点击展开完整额度明细，不占对话区空间。
+// 官方额度三厂商总览卡：始终并排展示 Codex / Antigravity / Claude 剩余百分比与迷你进度条，点击展开完整明细。
 
 import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
+import { ProgressBar } from "../../components/controls";
 import { Popover } from "../../components/overlays";
 import { VENDOR_NAME } from "../../state/format";
 import { useMesh } from "../../state/store";
@@ -11,38 +12,45 @@ import { useQuotaLoader } from "../chat/useQuotaLoader";
 import { useDismiss } from "../hooks";
 import styles from "./QuotaStrip.module.css";
 
-const VENDOR_ORDER: Record<ProviderKind, number> = {
-  codex: 0,
-  agy: 1,
-  claude: 2,
-  mock: 3,
+const MAIN_PROVIDERS: readonly ProviderKind[] = ["codex", "agy", "claude"];
+
+const SHORT_NAME: Record<ProviderKind, string> = {
+  codex: "Codex",
+  agy: "Agy",
+  claude: "Claude",
+  mock: "Mock",
 };
 
-interface StripEntry {
+export interface StripEntry {
   provider: ProviderKind;
   remaining: number | null;
   label: string;
+  shortLabel: string;
 }
 
-/** 从各厂商官方额度快照提炼单行最小剩余百分比（跳过 mock 除非仅剩 mock）。 */
+/** 提炼三家主厂商（Codex / Antigravity / Claude）的最小剩余额度；无快照或未登录的厂商仍占位保持三栏整齐。 */
 export function summarizeQuotaStrip(quotas: readonly ProviderQuota[]): StripEntry[] {
-  const real = quotas.filter((q) => q.provider !== "mock" || quotas.length === 1);
-  const items: StripEntry[] = [];
-  for (const q of real) {
-    if (!q.logged_in && !q.stale) continue;
+  const onlyMock = quotas.length === 1 && quotas[0]?.provider === "mock";
+  const targets: readonly ProviderKind[] = onlyMock ? ["mock"] : MAIN_PROVIDERS;
+  const byProvider = new Map<ProviderKind, ProviderQuota>();
+  for (const q of quotas) byProvider.set(q.provider, q);
+
+  return targets.map((provider) => {
+    const q = byProvider.get(provider);
     let minPct: number | null = null;
-    for (const b of q.buckets) {
-      if (b.remaining_percent === null) continue;
-      if (minPct === null || b.remaining_percent < minPct) minPct = b.remaining_percent;
+    if (q && (q.logged_in || q.stale)) {
+      for (const b of q.buckets) {
+        if (b.remaining_percent === null) continue;
+        if (minPct === null || b.remaining_percent < minPct) minPct = b.remaining_percent;
+      }
     }
-    if (minPct === null && !q.logged_in) continue;
-    items.push({
-      provider: q.provider,
+    return {
+      provider,
       remaining: minPct,
-      label: VENDOR_NAME[q.provider],
-    });
-  }
-  return items.sort((a, b) => VENDOR_ORDER[a.provider] - VENDOR_ORDER[b.provider]);
+      label: VENDOR_NAME[provider],
+      shortLabel: SHORT_NAME[provider],
+    };
+  });
 }
 
 export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) {
@@ -62,57 +70,59 @@ export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) 
   useDismiss(anchorRef, open, close);
 
   const entries = useMemo(() => summarizeQuotaStrip(quotas), [quotas]);
-  const hasEntries = entries.length > 0;
-  if (!online && !hasEntries) return null;
+  if (!online && quotas.length === 0) return null;
 
   return (
     <div
       ref={anchorRef}
       className={props.narrow ? `${styles.wrap} ${styles.wrapNarrow}` : styles.wrap}
     >
-      <div className={styles.bar}>
+      <div className={styles.card}>
         <button
           type="button"
           className={open ? `${styles.trigger} ${styles.triggerOn}` : styles.trigger}
           aria-expanded={open}
-          title="查看各厂商官方剩余额度"
+          title="查看三家厂商官方剩余额度明细"
           onClick={() => setOpen((v) => !v)}
         >
-          {hasEntries ? (
-            <span className={styles.items}>
-              {entries.map((entry) => {
-                const toneCls =
-                  entry.remaining === null
-                    ? styles.pctMuted
-                    : entry.remaining <= 5
-                      ? styles.pctErr
-                      : entry.remaining <= 20
-                        ? styles.pctWarn
-                        : styles.pct;
-                return (
-                  <span
-                    key={entry.provider}
-                    className={styles.pill}
-                    title={
-                      entry.remaining !== null
-                        ? `${entry.label} 剩余 ${entry.remaining}%`
-                        : `${entry.label} 暂无官方额度`
-                    }
-                  >
+          <span className={styles.grid}>
+            {entries.map((entry) => {
+              const toneCls =
+                entry.remaining === null
+                  ? styles.pctMuted
+                  : entry.remaining <= 5
+                    ? styles.pctErr
+                    : entry.remaining <= 20
+                      ? styles.pctWarn
+                      : styles.pct;
+              return (
+                <span
+                  key={entry.provider}
+                  className={styles.cell}
+                  title={
+                    entry.remaining !== null
+                      ? `${entry.label} 剩余 ${entry.remaining}%`
+                      : `${entry.label} 暂无官方额度`
+                  }
+                >
+                  <span className={styles.cellTop}>
                     <VendorMark kind={entry.provider} />
                     <span className={toneCls}>
                       {entry.remaining !== null ? `${entry.remaining}%` : "—"}
                     </span>
                   </span>
-                );
-              })}
-            </span>
-          ) : (
-            <span className={styles.placeholder}>
-              <Icon name="spark" size={12} />
-              <span>{loading ? "读取官方额度…" : "官方额度"}</span>
-            </span>
-          )}
+                  <span className={styles.meterWrap}>
+                    <ProgressBar
+                      percent={entry.remaining ?? 0}
+                      variant="thin"
+                      warnAt={20}
+                      tone="remaining"
+                    />
+                  </span>
+                </span>
+              );
+            })}
+          </span>
         </button>
         <button
           type="button"
@@ -122,12 +132,12 @@ export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) 
           aria-label="刷新官方额度"
           onClick={() => void reload()}
         >
-          <Icon name="refresh" size={12} spin={loading} />
+          <Icon name="refresh" size={13} spin={loading} />
         </button>
       </div>
       {open ? (
         <Popover
-          placement="above-start"
+          placement={props.narrow ? "below-start" : "above-start"}
           mobileSheet
           sheetTitle="官方额度"
           onDismiss={close}

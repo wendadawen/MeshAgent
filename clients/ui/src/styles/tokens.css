@@ -34,13 +34,13 @@
   --space-7: 24px;
   --space-8: 32px;
 
-  /* 圆润现代圆角阶梯（贴合桌面与移动端的高级柔和质感）。 */
-  --radius-xs: 5px;
-  --radius-sm: 7px;
-  --radius-md: 9px;
-  --radius-lg: 12px;
-  --radius-xl: 16px;
-  --radius-2xl: 20px;
+  /* 圆润现代圆角阶梯（桌面悬浮画布与移动端分组卡片统一语言）。 */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+  --radius-2xl: 22px;
   --radius-full: 999px;
 
   /* 可拖动尺寸的当前值由偏好层写入，这里是默认值。 */
@@ -70,15 +70,15 @@
   --z-lightbox: 70;
   --z-toast: 80;
 
-  /* 亮色纯净中性表面深度：温润灰侧栏 #f5f5f5 → 纯白主画布 #ffffff → 分组底板 #f4f4f5 → 次级表面 #f0f0f2 → 卡片 #ffffff。 */
-  --color-bg-side: #f5f5f5;
+  /* 亮色温润陶瓷灰底板 + 纯白浮起卡片：拉开底板与卡片的层次对比，一眼通透圆润。 */
+  --color-bg-side: #f2f2f4;
   --color-bg: #ffffff;
-  --color-bg-grouped: #f4f4f5;
-  --color-surface-sub: #f0f0f2;
+  --color-bg-grouped: #f2f2f4;
+  --color-surface-sub: #ebebef;
   --color-surface: #ffffff;
-  --color-surface-hover: #f3f3f4;
-  --color-hover: rgba(10, 10, 10, 0.045);
-  --color-active: rgba(10, 10, 10, 0.075);
+  --color-surface-hover: #f5f5f7;
+  --color-hover: rgba(10, 10, 12, 0.048);
+  --color-active: rgba(10, 10, 12, 0.082);
 
   --color-text: #171717;
   --color-text-prose: #262626;
@@ -139,9 +139,9 @@
   --syn-brk-2: #15803d;
   --syn-indent-guide: rgba(15, 15, 20, 0.085);
 
-  --color-bubble: #f4f4f5;
-  --color-code-bg: #f8f8f9;
-  --color-term-bg: #f7f7f8;
+  --color-bubble: #f1f2f5;
+  --color-code-bg: #f8f8fa;
+  --color-term-bg: #f7f7f9;
   --color-toast-bg: #171717;
   --color-toast-fg: #f5f5f5;
   --color-scrim: rgba(15, 15, 18, 0.24);
@@ -159,26 +159,28 @@
 
   /* 轻盈光学阴影与 1px 柔和边缘厚度。 */
   --shadow-1: 0 1px 2px rgba(10, 10, 12, 0.045);
-  --shadow-control: 0 1px 2px rgba(10, 10, 12, 0.04), inset 0 -1px 0 rgba(10, 10, 12, 0.035);
-  --shadow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(10, 10, 12, 0.16);
+  --shadow-card: 0 1px 2px rgba(10, 10, 12, 0.045), 0 4px 14px -6px rgba(10, 10, 12, 0.07);
+  --shadow-stage: 0 1px 3px rgba(10, 10, 12, 0.04), 0 10px 28px -12px rgba(10, 10, 12, 0.1);
+  --shadow-control: 0 1px 2px rgba(10, 10, 12, 0.045), inset 0 -1px 0 rgba(10, 10, 12, 0.035);
+  --shadow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 3px rgba(10, 10, 12, 0.18);
   --shadow-primary-pressed: inset 0 1px 2px rgba(0, 0, 0, 0.22);
-  --shadow-float: 0 1px 3px rgba(10, 10, 12, 0.04), 0 8px 28px -8px rgba(10, 10, 12, 0.1);
-  --shadow-pop: 0 2px 8px rgba(10, 10, 12, 0.05), 0 18px 44px -10px rgba(10, 10, 12, 0.15);
+  --shadow-float: 0 2px 6px rgba(10, 10, 12, 0.045), 0 12px 32px -10px rgba(10, 10, 12, 0.12);
+  --shadow-pop: 0 2px 8px rgba(10, 10, 12, 0.06), 0 20px 48px -12px rgba(10, 10, 12, 0.16);
   --shadow-knob: 0 1px 3px rgba(10, 10, 12, 0.2);
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  /* 暗色零冷蓝纯中性深炭黑：侧栏 #111112 → 主画布 #161617 → 分组底板 #101011 → 次级表面 #1e1e20 → 浮层卡片 #232325。 */
-  --color-bg-side: #111112;
-  --color-bg: #161617;
-  --color-bg-grouped: #101011;
-  --color-surface-sub: #1e1e20;
-  --color-surface: #232325;
-  --color-surface-hover: #2b2b2e;
-  --color-hover: rgba(255, 255, 255, 0.055);
-  --color-active: rgba(255, 255, 255, 0.095);
+  /* 暗色深曜石外壳 + 炭黑浮起画布 + 石墨卡片：无冷蓝偏色，层次干净立体。 */
+  --color-bg-side: #0e0e10;
+  --color-bg: #161618;
+  --color-bg-grouped: #0e0e10;
+  --color-surface-sub: #232327;
+  --color-surface: #1d1d20;
+  --color-surface-hover: #28282c;
+  --color-hover: rgba(255, 255, 255, 0.06);
+  --color-active: rgba(255, 255, 255, 0.1);
 
   --color-text: #f0f0f2;
   --color-text-prose: #e2e2e5;
@@ -234,9 +236,9 @@
   --syn-brk-2: #98c379;
   --syn-indent-guide: rgba(255, 255, 255, 0.085);
 
-  --color-bubble: #232326;
-  --color-code-bg: #121213;
-  --color-term-bg: #121213;
+  --color-bubble: #25262a;
+  --color-code-bg: #121214;
+  --color-term-bg: #121214;
   --color-toast-bg: #f0f0f2;
   --color-toast-fg: #141415;
   --color-scrim: rgba(0, 0, 0, 0.54);
@@ -248,13 +250,15 @@
 
   /* 暗色 1px 顶部受光边缘 + 贴地深投影，避免暗底发灰平贴。 */
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 2px 10px -2px rgba(0, 0, 0, 0.42);
+  --shadow-stage: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 12px 32px -10px rgba(0, 0, 0, 0.62);
   --shadow-control: 0 1px 2px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  --shadow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 1px 3px rgba(0, 0, 0, 0.38);
   --shadow-primary-pressed: inset 0 1px 2px rgba(0, 0, 0, 0.32);
-  --shadow-float: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 8px 28px -6px rgba(0, 0, 0, 0.56);
+  --shadow-float: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 10px 32px -6px rgba(0, 0, 0, 0.6);
   --shadow-pop:
-    inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 2px 8px rgba(0, 0, 0, 0.4),
-    0 18px 44px -8px rgba(0, 0, 0, 0.68);
+    inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 2px 8px rgba(0, 0, 0, 0.42),
+    0 20px 48px -8px rgba(0, 0, 0, 0.72);
   --shadow-knob: 0 1px 3px rgba(0, 0, 0, 0.45);
 }
 

@@ -43,6 +43,8 @@ interface PreviewEntry {
   gitPath?: string;
   gitStaged?: boolean;
   initialDiff?: boolean;
+  fallbackDiff?: string;
+  jumpTick?: number;
 }
 
 const MAX_DIRTY_AUTO_DEPTH = 4;
@@ -313,6 +315,8 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
         keepHistory?: boolean;
         entry?: FileEntry;
         initialDiff?: boolean;
+        fallbackDiff?: string;
+        jumpTick?: number;
       },
     ) => {
       const alive = guard.begin("file");
@@ -336,7 +340,9 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
             gitStatus: meta ? meta.git_status : samePrev?.gitStatus,
             gitPath: meta ? meta.git_path : samePrev?.gitPath,
             gitStaged: meta ? meta.git_staged : samePrev?.gitStaged,
-            initialDiff: opts?.initialDiff,
+            initialDiff: opts?.initialDiff ?? samePrev?.initialDiff,
+            fallbackDiff: opts?.fallbackDiff ?? samePrev?.fallbackDiff,
+            jumpTick: opts?.jumpTick,
           });
         }
       } catch (err) {
@@ -401,6 +407,9 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
     void openFile(fileOpenRequest.path, {
       line: fileOpenRequest.line,
       endLine: fileOpenRequest.endLine,
+      initialDiff: fileOpenRequest.initialDiff,
+      fallbackDiff: fileOpenRequest.fallbackDiff,
+      jumpTick: fileOpenRequest.tick,
       pushHistory: true,
     });
   }, [fileOpenRequest, session.id, openFile, revealDir]);
@@ -439,6 +448,8 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
           gitPath={preview.gitPath}
           gitStaged={preview.gitStaged}
           initialDiff={preview.initialDiff}
+          fallbackDiff={preview.fallbackDiff}
+          jumpTick={preview.jumpTick}
           canStepBack={history.length > 0}
           active={active}
           onBack={handlePreviewBack}

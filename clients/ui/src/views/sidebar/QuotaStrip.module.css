@@ -1,47 +1,25 @@
-/* 侧栏底部官方额度速览条：紧凑圆润、低视觉噪声，移动端仅展示在会话列表底部。 */
+/* 官方额度三厂商总览卡：三栏等宽卡片 + 迷你剩余进度条；桌面端置底，移动端随列表顶部自然滚动。 */
 
 .wrap {
   position: relative;
   flex: none;
-  padding: 6px 8px 4px;
-  border-top: 1px solid var(--color-line);
+  padding: 6px 10px 4px;
 }
 
 .wrapNarrow {
-  padding: 8px 12px max(12px, env(safe-area-inset-bottom));
-  background: var(--color-bg-side);
+  padding: 4px 0 8px;
 }
 
-.wrapNarrow .trigger {
-  min-height: 38px;
-  padding: 4px 10px;
-  border-radius: var(--radius-lg);
-}
-
-.wrapNarrow .pct,
-.wrapNarrow .pctWarn,
-.wrapNarrow .pctErr,
-.wrapNarrow .pctMuted,
-.wrapNarrow .placeholder {
-  font-size: var(--fs-sm);
-}
-
-.wrapNarrow .refreshBtn {
-  width: 36px;
-  height: 36px;
-  border-radius: var(--radius-lg);
-}
-
-.wrapNarrow .refreshBtn > svg {
-  width: 17px;
-  height: 17px;
-}
-
-.bar {
+.card {
   display: flex;
-  align-items: center;
+  align-items: stretch;
   gap: 4px;
-  min-width: 0;
+  padding: 5px;
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  box-shadow:
+    var(--shadow-card),
+    0 0 0 1px var(--color-line);
 }
 
 .trigger {
@@ -49,40 +27,55 @@
   flex: 1;
   align-items: center;
   min-width: 0;
-  min-height: 30px;
-  padding: 2px 8px;
+  padding: 0;
   border-radius: var(--radius-md);
-  background: var(--color-surface-sub);
-  transition:
-    background-color 0.16s var(--ease-spring),
-    transform 0.1s var(--ease);
+  transition: transform 0.1s var(--ease);
 }
 
 .trigger:active {
-  transform: scale(0.985);
+  transform: scale(0.99);
 }
 
-.triggerOn {
+.triggerOn .cell {
   background: var(--color-active);
 }
 
-.items {
-  display: flex;
+.grid {
+  display: grid;
   flex: 1;
-  flex-wrap: nowrap;
-  align-items: center;
-  gap: 8px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
   min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
 }
 
-.pill {
-  display: inline-flex;
-  flex: none;
+.cell {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 5px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-side);
+  transition: background-color 0.16s var(--ease-spring);
+}
+
+.cellTop {
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 4px;
-  white-space: nowrap;
+  min-width: 0;
+}
+
+.meterWrap {
+  display: flex;
+  width: 100%;
+}
+
+.meterWrap > svg {
+  width: 100%;
+  height: 3.5px;
+  border-radius: var(--radius-full);
 }
 
 .pct,
@@ -91,13 +84,14 @@
 .pctMuted {
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
-  font-weight: 550;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1;
+  white-space: nowrap;
 }
 
 .pct {
-  color: var(--color-text-2);
+  color: var(--color-text);
 }
 
 .pctWarn {
@@ -112,20 +106,11 @@
   color: var(--color-text-4);
 }
 
-.placeholder {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-}
-
 .refreshBtn {
   display: grid;
   flex: none;
   place-items: center;
   width: 28px;
-  height: 28px;
   border-radius: var(--radius-md);
   color: var(--color-text-3);
   transition:
@@ -139,21 +124,56 @@
 }
 
 .refreshBtn:disabled {
-  opacity: 0.4;
+  opacity: 0.35;
 }
 
 .pop {
-  min-width: 288px;
-  max-width: 340px;
+  min-width: 296px;
+  max-width: 348px;
+}
+
+.wrapNarrow .card {
+  gap: 6px;
+  padding: 7px;
+  border-radius: var(--radius-xl);
+}
+
+.wrapNarrow .grid {
+  gap: 7px;
+}
+
+.wrapNarrow .cell {
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: var(--radius-md);
+}
+
+.wrapNarrow .meterWrap > svg {
+  height: 4px;
+}
+
+.wrapNarrow .pct,
+.wrapNarrow .pctWarn,
+.wrapNarrow .pctErr,
+.wrapNarrow .pctMuted {
+  font-size: var(--fs-sm);
+}
+
+.wrapNarrow .refreshBtn {
+  width: 38px;
+  border-radius: var(--radius-lg);
+}
+
+.wrapNarrow .refreshBtn > svg {
+  width: 17px;
+  height: 17px;
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .items::-webkit-scrollbar {
-    display: none;
+  .trigger:hover .cell {
+    background: var(--color-surface-sub);
   }
-  .trigger:hover {
-    background: var(--color-active);
-  }
+
   .refreshBtn:hover:not(:disabled) {
     background: var(--color-hover);
     color: var(--color-text);

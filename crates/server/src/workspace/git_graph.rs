@@ -321,6 +321,22 @@ async fn filtered_diff(
     .await
 }
 
+/// 当会话 cwd 位于 Git 仓库子目录且调用方传入的是相对 cwd 的路径时，自动换算为仓库根相对路径。
+fn rebase_subdir_git_path(repo_root: &Path, dir: &Path, rel: &str) -> String {
+    let canon_root = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let Ok(sub) = canon_dir.strip_prefix(&canon_root) else {
+        return rel.to_string();
+    };
+    if sub.as_os_str().is_empty() {
+        return rel.to_string();
+    }
+    if !canon_root.join(rel).exists() && canon_dir.join(rel).exists() {
+        return sub.join(rel).to_string_lossy().replace('\\', "/");
+    }
+    rel.to_string()
+}
+
 /// 读取工作区未提交改动（已暂存或未暂存）的有界 diff；对未跟踪新文件自动拼出新增预览（严禁读取敏感凭据）。
 pub(super) async fn load_git_diff(
     dir: &Path,
@@ -334,8 +350,13 @@ pub(super) async fn load_git_diff(
         .map(ensure_safe_rel_path)
         .transpose()?;
     let repo_root = resolve_repo_root(dir).await?;
+    let resolved_path: Option<String> = match (clean_path, repo_root.as_deref()) {
+        (Some(p), Some(root)) => Some(rebase_subdir_git_path(root, dir, p)),
+        (Some(p), None) => Some(p.to_string()),
+        (None, _) => None,
+    };
     let check_base = repo_root.as_deref().unwrap_or(dir);
-    if let Some(p) = clean_path {
+    if let Some(p) = resolved_path.as_deref() {
         check_diff_path(check_base, data_dir, p).await?;
     }
     let Some(repo_root) = repo_root else {
@@ -353,7 +374,7 @@ pub(super) async fn load_git_diff(
     if ignore_whitespace {
         args.push("-w");
     }
-    if let Some(p) = clean_path {
+    if let Some(p) = resolved_path.as_deref() {
         args.push("--");
         args.push(p);
     }
@@ -363,7 +384,7 @@ pub(super) async fn load_git_diff(
         return Ok((diff, capped || truncated));
     }
     // 仅在合法 Git 仓库内对未跟踪常规非敏感文本文件生成新增预览（严格校验软链接逃逸、敏感黑名单与读取上限）。
-    if !staged && let Some(p) = clean_path {
+    if !staged && let Some(p) = resolved_path.as_deref() {
         // 空 diff 也可能表示文件未变化，不能直接把完整内容当成新增预览。
         let untracked = run_git(
             &repo_root,

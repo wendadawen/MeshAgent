@@ -90,13 +90,13 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
     }
 
     if (line.startsWith("--- ")) {
-      // 兼容没有 `diff --git` 头部的合成未跟踪文件 diff。
-      if (current && inHunk) {
+      const p = stripPrefix(line.slice(4));
+      // 兼容没有 `diff --git` 头的拼接 diff：遇到新文件头（或上一块无 hunk 但换了路径）时先封口上一块，防止漏掉文件。
+      if (current && (inHunk || (current.path && p && current.path !== p))) {
         blocks.push(finalizeBlock(current, blocks.length));
         current = null;
         inHunk = false;
       }
-      const p = stripPrefix(line.slice(4));
       ensureBlock(p || fallbackPath, true);
       continue;
     }

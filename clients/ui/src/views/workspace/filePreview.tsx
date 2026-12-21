@@ -51,6 +51,8 @@ export function FilePreviewPane(props: {
   gitPath?: string;
   gitStaged?: boolean;
   initialDiff?: boolean;
+  fallbackDiff?: string;
+  jumpTick?: number;
   canStepBack?: boolean;
   active?: boolean;
   onBack: () => void;
@@ -83,7 +85,9 @@ export function FilePreviewPane(props: {
   );
   const isExternal = isAbsoluteFilePath(file.path);
   const hasRichPreview = isHtml || isMarkdown || isSvg || isTable || isCanvas;
-  const canDiff = Boolean(gitStatus && !file.binary && !isExternal);
+  const canDiff = Boolean(
+    !file.binary && !isExternal && (gitStatus || props.initialDiff || props.fallbackDiff),
+  );
 
   const [viewMode, setViewMode] = useState<"preview" | "source" | "diff">(
     props.initialDiff && canDiff ? "diff" : hasRichPreview && !targetLine ? "preview" : "source",
@@ -104,6 +108,7 @@ export function FilePreviewPane(props: {
     highlightOwnerRef.current = createHighlightOwner();
   }
   const prevTargetLineRef = useRef(targetLine);
+  const prevJumpTickRef = useRef(props.jumpTick);
   const resolveMdImage = useMarkdownImages(hubId, sessionId, file.path, refreshTick);
   const closeMore = useCallback(() => setMoreOpen(false), []);
   useDismiss(moreRef, moreOpen, closeMore);
@@ -116,14 +121,18 @@ export function FilePreviewPane(props: {
 
   useFocusTrap(rootRef, isFullscreen);
 
-  // 同文件跳行号时不卸载重挂，若当前处于富文本预览则平滑切到源码行定位。
+  // 同文件重复点击行号链接或 Diff 审阅入口时不卸载重挂，按 jumpTick 平滑切到对应视图。
   useEffect(() => {
+    const prevTick = prevJumpTickRef.current;
+    prevJumpTickRef.current = props.jumpTick;
+    if (props.jumpTick !== undefined && props.jumpTick !== prevTick) {
+      if (props.initialDiff && canDiff) return setViewMode("diff");
+      if (targetLine) return setViewMode("source");
+    }
     const prev = prevTargetLineRef.current;
     prevTargetLineRef.current = targetLine;
-    if (targetLine && targetLine !== prev && viewMode !== "source") {
-      setViewMode("source");
-    }
-  }, [targetLine, viewMode]);
+    if (targetLine && targetLine !== prev && viewMode !== "source") setViewMode("source");
+  }, [targetLine, viewMode, props.jumpTick, props.initialDiff, canDiff]);
 
   // 全屏态仅以 CSS 覆盖视口而不 Portal 重挂子树，同时通知宿主工作区面板解除 contain/transform 裁切。
   useEffect(() => {
@@ -131,9 +140,7 @@ export function FilePreviewPane(props: {
     if (!panel || panel === rootRef.current) return;
     if (isFullscreen) panel.setAttribute("data-fullscreen-child", "true");
     else panel.removeAttribute("data-fullscreen-child");
-    return () => {
-      panel.removeAttribute("data-fullscreen-child");
-    };
+    return () => panel.removeAttribute("data-fullscreen-child");
   }, [isFullscreen]);
 
   const onBackRef = useRef(props.onBack);
@@ -330,7 +337,7 @@ export function FilePreviewPane(props: {
         {isExternal ? <span className={styles.extChip}>外部</span> : null}
         <PathBreadcrumbs
           path={file.path}
-          alignEnd={isExternal}
+          alignEnd
           onSelectDir={isExternal || !props.onSelectDir ? undefined : handleSelectDir}
         />
         {gitStatus && !isExternal ? (
@@ -377,12 +384,9 @@ export function FilePreviewPane(props: {
             title="文件内搜索"
             active={searchOpen}
             onClick={() => {
-              if (searchOpen) {
-                closeSearch();
-              } else {
-                if (!isMdPreview && viewMode !== "source") setViewMode("source");
-                setSearchOpen(true);
-              }
+              if (searchOpen) return closeSearch();
+              if (!isMdPreview && viewMode !== "source") setViewMode("source");
+              setSearchOpen(true);
             }}
           >
             <Icon name="search" size={13} />
@@ -476,6 +480,7 @@ export function FilePreviewPane(props: {
           sessionId={sessionId}
           path={props.gitPath ?? file.path}
           preferStaged={Boolean(props.gitStaged)}
+          fallbackDiff={props.fallbackDiff}
           refreshTick={refreshTick}
         />
       ) : inlinePdf && file.data_base64 ? (
@@ -572,6 +577,7 @@ export function FilePreviewPane(props: {
           lang={lang}
           targetLine={targetLine}
           endLine={endLine}
+          jumpTick={props.jumpTick}
           matchedLineSet={matchedLineSet}
           activeSearchLine={activeSearchLine}
           searchJumpKey={safeHitIdx}

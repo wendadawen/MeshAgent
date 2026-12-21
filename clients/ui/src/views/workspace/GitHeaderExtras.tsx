@@ -6,6 +6,7 @@ import styles from "./GitTab.module.css";
 
 export const IgnoreWsToggle = memo(function IgnoreWsToggle(props: {
   active: boolean;
+  disabled?: boolean;
   onToggle: () => void;
 }) {
   return (
@@ -13,6 +14,7 @@ export const IgnoreWsToggle = memo(function IgnoreWsToggle(props: {
       size="xs"
       variant={props.active ? "primary" : "ghost"}
       aria-pressed={props.active}
+      disabled={props.disabled}
       onClick={props.onToggle}
     >
       忽略空白

@@ -5,7 +5,9 @@
   box-shadow:
     var(--shadow-float),
     0 0 0 1px var(--color-line);
-  transition: box-shadow 0.2s;
+  transition:
+    box-shadow 0.2s var(--ease-spring),
+    border-color 0.2s var(--ease-spring);
 }
 
 .boxWithQueue {
@@ -16,8 +18,8 @@
 .focus {
   box-shadow:
     var(--shadow-float),
-    0 0 0 1px var(--color-accent-ring),
-    0 0 0 4px var(--color-accent-soft);
+    0 0 0 1.5px var(--color-line-strong),
+    0 0 0 4px var(--color-hover);
 }
 
 .drop {
@@ -147,11 +149,14 @@
   min-width: 0;
   max-width: 100%;
   min-height: 28px;
-  padding: 0 8px;
-  border-radius: var(--radius-md);
+  padding: 0 10px;
+  border-radius: var(--radius-full);
   font-size: var(--fs-sm);
   color: var(--color-text-2);
   white-space: nowrap;
+  transition:
+    background-color 0.16s var(--ease-spring),
+    color 0.16s var(--ease-spring);
 }
 
 .chip svg {
@@ -195,12 +200,12 @@
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
+  width: 34px;
+  height: 34px;
   border-radius: var(--radius-full);
   transition:
-    background 0.16s var(--ease),
-    box-shadow 0.16s var(--ease),
+    background 0.16s var(--ease-spring),
+    box-shadow 0.16s var(--ease-spring),
     transform 0.1s var(--ease);
 }
 
@@ -372,12 +377,13 @@
   .tools > button {
     width: 36px;
     height: 36px;
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-full);
+    background: var(--color-surface-sub);
   }
 
   .tools > button > svg {
-    width: 20px;
-    height: 20px;
+    width: 19px;
+    height: 19px;
   }
 
   .chip {
@@ -385,13 +391,13 @@
     height: 36px;
     min-height: 36px;
     gap: 6px;
-    padding: 0 10px;
-    border-radius: var(--radius-lg);
-    background: transparent;
+    padding: 0 12px 0 9px;
+    border-radius: var(--radius-full);
+    background: var(--color-surface-sub);
     box-shadow: none;
     font-size: var(--fs-ui);
     font-weight: 500;
-    color: var(--color-text-2);
+    color: var(--color-text);
   }
 
   .chipLabel {
@@ -414,19 +420,20 @@
     height: 36px;
     justify-content: center;
     padding: 0;
-    border-radius: var(--radius-lg);
-    background: transparent;
+    border-radius: var(--radius-full);
+    background: var(--color-surface-sub);
     box-shadow: none;
-    color: var(--color-text-3);
+    color: var(--color-text-2);
   }
 
   .perm > svg {
-    width: 19px;
-    height: 19px;
+    width: 18px;
+    height: 18px;
   }
 
   .perm.chipAsk {
-    color: var(--color-warn);
+    background: var(--color-warn-soft);
+    color: var(--color-warn-fg);
   }
 
   .actions {

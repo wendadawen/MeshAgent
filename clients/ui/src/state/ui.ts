@@ -376,12 +376,13 @@ export function clearComposerInsert(tick: number) {
 
 let workspaceReqTick = 0;
 
-/** 在 MeshAgent 内部「文件」标签页打开工作区文件（桌面自动展开右侧工作区，窄屏自动切至面板视图）。 */
+/** 在 MeshAgent 内部「文件」标签页打开工作区文件（支持直达 Diff 审阅视图；桌面自动展开右侧工作区，窄屏自动切至面板视图）。 */
 export function openWorkspaceFile(
   sessionId: string,
   path: string,
   line?: number,
   endLine?: number,
+  opts?: { initialDiff?: boolean; fallbackDiff?: string },
 ) {
   const clean = path.trim();
   if (!clean) return;
@@ -395,7 +396,15 @@ export function openWorkspaceFile(
         [sessionId]: { ...prev, open: true, tab: "files" },
       },
       narrowView: narrow ? "panel" : s.narrowView,
-      fileOpenRequest: { sessionId, path: clean, line, endLine, tick },
+      fileOpenRequest: {
+        sessionId,
+        path: clean,
+        line,
+        endLine,
+        initialDiff: opts?.initialDiff,
+        fallbackDiff: opts?.fallbackDiff,
+        tick,
+      },
     };
   });
 }

@@ -77,6 +77,12 @@ export const ICONS = {
   folder: (
     <path d="M3.5 7.5a2 2 0 0 1 2-2h3.8l2 2h7.2a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" />
   ),
+  file: (
+    <>
+      <path d="M6.5 3.5h7l4 4v13a1.5 1.5 0 0 1-1.5 1.5h-9.5A1.5 1.5 0 0 1 5 20.5V5a1.5 1.5 0 0 1 1.5-1.5z" />
+      <path d="M13.5 3.5V8H18" />
+    </>
+  ),
   monitor: (
     <>
       <rect x="3" y="4.5" width="18" height="12" rx="2" />

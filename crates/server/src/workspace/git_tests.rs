@@ -235,6 +235,13 @@ async fn load_git_diff_blocks_symlink_bypasses_and_reads_special_filenames() {
         .await
         .expect("读取 :draft.md");
     assert!(colon_diff.contains("+d2"));
+
+    // 当会话目录是仓库子目录且传入相对子目录的路径（如 v1..v2.md）时，自动换算为 docs/v1..v2.md 读取 Diff。
+    let (sub_diff, _) =
+        git_graph::load_git_diff(&repo.join("docs"), &data, Some("v1..v2.md"), false, false)
+            .await
+            .expect("子目录路径读取 Diff");
+    assert!(sub_diff.contains("+v2"));
 }
 
 #[tokio::test]

@@ -75,6 +75,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
   lang: string | null;
   targetLine?: number;
   endLine: number;
+  jumpTick?: number;
   matchedLineSet: ReadonlySet<number>;
   activeSearchLine: number | null;
   searchJumpKey: number;
@@ -87,6 +88,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     lang,
     targetLine,
     endLine,
+    jumpTick,
     matchedLineSet,
     activeSearchLine,
     searchJumpKey,
@@ -174,7 +176,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     bottomSpacerRef.current?.style.setProperty("--v-h", `${win.bottomPx}px`);
   }, [win.topPx, win.bottomPx]);
 
-  // 首次测量提交后才记录定位结果；关闭搜索不重跳原始行，重开同一命中仍能定位。
+  // 两阶段精准定位：先用实测 DOM 行高将目标行滚入虚拟窗口，待目标 DOM 挂载后再像素级居中校准，彻底消除大文件偏行。
   useLayoutEffect(() => {
     const done = jumped.current;
     if (!activeSearchLine) done.search = "";
@@ -183,19 +185,61 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     const el = wrapRef.current;
     if (!el || !line || line < 1 || line > lines.length) return;
     const kind = activeSearchLine ? "search" : "target";
-    const mark = `${filePath}\0${line}\0${activeSearchLine ? searchJumpKey : ""}`;
+    const mark = `${filePath}\0${line}\0${activeSearchLine ? searchJumpKey : (jumpTick ?? "")}`;
     if (done[kind] === mark) return;
+
+    const hit = activeSearchLine ? searchHitRef.current : hitLineRef.current;
     if (lines.length > VIRTUAL_THRESHOLD) {
-      if (viewHeight <= 0 || el.clientHeight <= 0) return;
-      el.scrollTop = Math.max(0, (line - 1) * rowHeight - viewHeight / 2);
-      setScrollTop(el.scrollTop);
+      const ch = el.clientHeight > 0 ? el.clientHeight : viewHeight;
+      if (ch <= 0) return;
+      const firstLine = el.querySelector<HTMLElement>("[data-code-line]");
+      const measuredH = firstLine?.getBoundingClientRect().height ?? 0;
+      const effectiveRowH = measuredH >= 12 && measuredH <= 64 ? measuredH : rowHeight;
+      if (measuredH >= 12 && measuredH <= 64 && Math.abs(measuredH - rowHeight) >= 0.05) {
+        setRowHeight(measuredH);
+      }
+      if (!hit) {
+        const roughTop = Math.max(0, (line - 1) * effectiveRowH - ch / 2);
+        el.scrollTop = roughTop;
+        setScrollTop(el.scrollTop);
+        return;
+      }
+      const hitRect = hit.getBoundingClientRect();
+      const elRect = el.getBoundingClientRect();
+      if (hitRect.height > 0 && elRect.height > hitRect.height * 2) {
+        const delta = hitRect.top - elRect.top - (elRect.height - hitRect.height) / 2;
+        el.scrollTop = Math.max(0, el.scrollTop + delta);
+        setScrollTop(el.scrollTop);
+      } else {
+        el.scrollTop = Math.max(0, (line - 1) * effectiveRowH - ch / 2);
+        setScrollTop(el.scrollTop);
+      }
+      done[kind] = mark;
+      return;
+    }
+
+    if (!hit) return;
+    const hitRect = hit.getBoundingClientRect();
+    const elRect = el.getBoundingClientRect();
+    if (hitRect.height > 0 && elRect.height > hitRect.height * 2) {
+      const delta = hitRect.top - elRect.top - (elRect.height - hitRect.height) / 2;
+      el.scrollTop = Math.max(0, el.scrollTop + delta);
     } else {
-      const hit = activeSearchLine ? searchHitRef.current : hitLineRef.current;
-      if (!hit) return;
       hit.scrollIntoView?.({ block: "center" });
     }
     done[kind] = mark;
-  }, [targetLine, activeSearchLine, searchJumpKey, filePath, lines.length, rowHeight, viewHeight]);
+  }, [
+    targetLine,
+    activeSearchLine,
+    searchJumpKey,
+    jumpTick,
+    filePath,
+    lines.length,
+    rowHeight,
+    viewHeight,
+    win.start,
+    win.end,
+  ]);
 
   const renderLine = (idx: number): ReactNode => {
     const line = lines[idx] ?? "";

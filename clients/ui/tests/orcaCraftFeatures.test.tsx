@@ -45,7 +45,7 @@ afterEach(() => {
 });
 
 describe("Orca 级体验与 7 项核心能力回归", () => {
-  it("侧栏额度摘要只挑最紧缺桶并按厂商固定顺序输出", () => {
+  it("侧栏额度摘要始终并排输出三家主厂商并挑出最紧缺桶", () => {
     const quotas: ProviderQuota[] = [
       {
         provider: "claude",
@@ -66,12 +66,13 @@ describe("Orca 级体验与 7 项核心能力回归", () => {
       },
     ];
     const items = summarizeQuotaStrip(quotas);
-    expect(items).toHaveLength(2);
+    expect(items).toHaveLength(3);
     expect(items[0]).toMatchObject({ provider: "codex", remaining: 18 });
-    expect(items[1]).toMatchObject({ provider: "claude", remaining: 8 });
+    expect(items[1]).toMatchObject({ provider: "agy", remaining: null });
+    expect(items[2]).toMatchObject({ provider: "claude", remaining: 8 });
   });
 
-  it("ToolCard 展开编辑类 unified diff 渲染结构化双栏 Diff，TurnChangesBar 正确汇总文件与增删行", () => {
+  it("ToolCard 展开编辑类 unified diff 渲染结构化双栏 Diff，TurnChangesBar 完整汇总三文件并点击直达 Diff 审阅", () => {
     const diff = [
       "diff --git a/src/app.ts b/src/app.ts",
       "--- a/src/app.ts",
@@ -103,31 +104,59 @@ describe("Orca 级体验与 7 项核心能力回归", () => {
       {
         kind: "tool",
         id: "t2",
-        name: "Write",
-        input: "Write README.md",
-        output: "ok",
+        name: "edit_file",
+        input: "Edited /repo/vllm/envs.py (2 edits)",
+        output: "Made 2 replacements in /repo/vllm/envs.py starting at line 10 (+9/-5 lines).",
         ok: true,
         startedAt: 2,
+        durationMs: 6,
+      },
+      {
+        kind: "tool",
+        id: "t3",
+        name: "write_file",
+        input: "Write README.md",
+        output: "Created file README.md",
+        ok: true,
+        startedAt: 3,
         durationMs: 4,
       },
     ];
-    const summary = collectTurnFileChanges(parts);
-    expect(summary).toEqual({
-      files: [
-        { path: "src/app.ts", added: 2, removed: 1 },
-        { path: "README.md", added: 0, removed: 0 },
-      ],
-      totalAdded: 2,
-      totalRemoved: 1,
-    });
+    const summary = collectTurnFileChanges(parts, "/repo");
+    expect(
+      summary.files.map((f) => ({ path: f.path, added: f.added, removed: f.removed })),
+    ).toEqual([
+      { path: "src/app.ts", added: 2, removed: 1 },
+      { path: "vllm/envs.py", added: 9, removed: 5 },
+      { path: "README.md", added: 0, removed: 0 },
+    ]);
+    expect(summary.totalAdded).toBe(11);
+    expect(summary.totalRemoved).toBe(6);
+    expect(summary.files[0]?.diff).toContain("+const c = 3;");
 
+    useMesh.setState({ sessions: [testSession({ id: "s1", cwd: "/repo" })] });
     const view = render(<TurnChangesBar sessionId="s1" parts={parts} />);
-    expect(screen.getByText("修改了 2 个文件")).toBeTruthy();
-    expect(screen.getByText("+2")).toBeTruthy();
-    expect(screen.getByText("-1")).toBeTruthy();
-    fireEvent.click(screen.getByText("修改了 2 个文件"));
+    expect(screen.getByText("修改了 3 个文件")).toBeTruthy();
+    fireEvent.click(screen.getByText("修改了 3 个文件"));
     expect(screen.getByText("app.ts")).toBeTruthy();
+    expect(screen.getByText("envs.py")).toBeTruthy();
     expect(screen.getByText("README.md")).toBeTruthy();
+
+    // 点击文件行直达 Diff 审阅视图（附带本轮 fallbackDiff），点右侧源文件图标打开源码视图。
+    fireEvent.click(screen.getByTitle("审阅 src/app.ts 的代码变更"));
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({
+      sessionId: "s1",
+      path: "src/app.ts",
+      initialDiff: true,
+    });
+    expect(useMesh.getState().fileOpenRequest?.fallbackDiff).toContain("+const c = 3;");
+
+    fireEvent.click(screen.getByTitle("查看源文件 vllm/envs.py"));
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({
+      sessionId: "s1",
+      path: "vllm/envs.py",
+    });
+    expect(useMesh.getState().fileOpenRequest?.initialDiff).toBeUndefined();
     view.unmount();
   });
 

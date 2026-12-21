@@ -8,7 +8,7 @@
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: var(--color-bg);
+  background: var(--color-bg-side);
 }
 
 .app[data-collapsed] {
@@ -28,10 +28,16 @@
   height: var(--macos-titlebar-h);
 }
 
-.app[data-platform="macos"] .sideIn,
-.app[data-platform="macos"] .main,
-.app[data-platform="macos"] .panelIn {
+.app[data-platform="macos"] .sideIn {
   padding-top: var(--macos-titlebar-h);
+}
+
+.app[data-platform="macos"]:not([data-narrow]) .main {
+  margin-top: var(--macos-titlebar-h);
+}
+
+.app[data-platform="macos"]:not([data-narrow]) .panel {
+  top: var(--macos-titlebar-h);
 }
 
 .side {
@@ -42,7 +48,6 @@
   z-index: var(--z-side);
   width: var(--side-w);
   overflow: hidden;
-  border-right: 1px solid var(--color-line);
   background: var(--color-bg-side);
   contain: layout paint style;
   transform: translateX(0);
@@ -58,7 +63,6 @@
 }
 
 .app[data-collapsed] .side {
-  border-right-color: transparent;
   transform: translateX(-100%);
   visibility: hidden;
   transition:
@@ -80,17 +84,22 @@
 .sideDrag::after {
   content: "";
   position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: 2px;
+  top: 50%;
+  right: 3px;
+  width: 3px;
+  height: 44px;
+  border-radius: var(--radius-full);
   background: transparent;
-  transition: background 0.16s var(--ease-spring);
+  transform: translateY(-50%);
+  transition:
+    background 0.18s var(--ease-spring),
+    height 0.18s var(--ease-spring);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .sideDrag:hover::after {
-    background: var(--color-accent-ring);
+    height: 64px;
+    background: var(--color-line-strong);
   }
 }
 
@@ -104,17 +113,24 @@
   flex: 1;
   flex-direction: column;
   min-width: 0;
-  margin-left: var(--side-w);
-  margin-right: 0;
+  margin: 8px 8px 8px var(--side-w);
+  overflow: hidden;
+  border-radius: var(--radius-xl);
   background: var(--color-bg);
+  box-shadow:
+    var(--shadow-stage),
+    0 0 0 1px var(--color-line);
+  transition:
+    margin-left 0.26s var(--ease-spring),
+    margin-right 0.26s var(--ease-spring);
 }
 
 .app[data-collapsed] .main {
-  margin-left: 0;
+  margin-left: 8px;
 }
 
 .app[data-panel] .main {
-  margin-right: var(--panel-open-w);
+  margin-right: calc(var(--panel-open-w) + 8px);
 }
 
 .stageEnter {
@@ -135,16 +151,19 @@
 
 .panel {
   position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
+  top: 8px;
+  right: 8px;
+  bottom: 8px;
   z-index: var(--z-side);
-  width: var(--panel-open-w);
+  width: calc(var(--panel-open-w) - 8px);
   overflow: hidden;
-  border-left: 1px solid transparent;
+  border-radius: var(--radius-xl);
   background: var(--color-bg);
+  box-shadow:
+    var(--shadow-stage),
+    0 0 0 1px var(--color-line);
   contain: layout paint style;
-  transform: translateX(100%);
+  transform: translateX(calc(100% + 16px));
   visibility: hidden;
   transition:
     transform 0.26s var(--ease-spring),
@@ -152,7 +171,6 @@
 }
 
 .app[data-panel] .panel {
-  border-left-color: var(--color-line);
   transform: none;
   visibility: visible;
   transition:
@@ -162,12 +180,12 @@
 
 .app[data-panel-max] .panel {
   left: var(--side-w);
+  right: 8px;
   width: auto;
 }
 
 .app[data-collapsed][data-panel-max] .panel {
-  left: 0;
-  border-left-color: transparent;
+  left: 8px;
 }
 
 .app[data-panel-max] .panelIn {
@@ -181,7 +199,7 @@
 
 .panelIn {
   /* 外层合成位移仅负责滑入滑出，内部始终按真实展开宽度排版，避免逐帧重排。 */
-  width: calc(var(--panel-open-w) - 1px);
+  width: calc(var(--panel-open-w) - 8px);
   min-width: var(--panel-min-w, 280px);
   height: 100%;
   opacity: 0;
@@ -194,7 +212,7 @@
 
 .panelDrag {
   position: absolute;
-  top: var(--macos-titlebar-h);
+  top: 0;
   bottom: 0;
   left: 0;
   z-index: var(--z-resize);
@@ -206,21 +224,27 @@
 .panelDrag::after {
   content: "";
   position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  width: 2px;
+  top: 50%;
+  left: 3px;
+  width: 3px;
+  height: 44px;
+  border-radius: var(--radius-full);
   background: transparent;
-  transition: background 0.16s var(--ease-spring);
+  transform: translateY(-50%);
+  transition:
+    background 0.18s var(--ease-spring),
+    height 0.18s var(--ease-spring);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .panelDrag:hover::after {
-    background: var(--color-accent-ring);
+    height: 64px;
+    background: var(--color-line-strong);
   }
 }
 
 :global(body[data-dragging]) .side,
+:global(body[data-dragging]) .main,
 :global(body[data-dragging]) .panel,
 :global(body[data-dragging]) .panelIn {
   transition: none;
@@ -266,6 +290,8 @@
   z-index: var(--z-pane);
   margin: 0;
   overflow: hidden;
+  border-radius: 0;
+  box-shadow: none;
   visibility: visible;
   transition:
     transform 0.34s var(--ease-spring),
@@ -306,6 +332,8 @@
   width: auto;
   overflow: hidden;
   border: 0;
+  border-radius: 0;
+  box-shadow: none;
   transform: translateX(100%);
   visibility: hidden;
   transition:
@@ -339,6 +367,8 @@
 .app[data-narrow] .panel[data-fullscreen-child] {
   z-index: auto;
   overflow: visible;
+  border-radius: 0;
+  box-shadow: none;
   contain: none;
   transform: none;
 }

@@ -99,17 +99,22 @@ export const DiffFileHeader = memo(function DiffFileHeader(props: {
   onOpenFile?: (path: string) => void;
 }) {
   const { block, collapsed, onToggle, onOpenFile } = props;
+  const slashIdx = block.path.lastIndexOf("/");
+  const leaf = slashIdx >= 0 ? block.path.slice(slashIdx + 1) : block.path;
+  const dir = slashIdx >= 0 ? block.path.slice(0, slashIdx) : "";
   return (
     <div className={styles.fileHeader}>
       <button
         type="button"
         className={styles.fileToggle}
         aria-expanded={!collapsed}
+        aria-label={block.path}
         onClick={() => onToggle(block.key)}
       >
         <Icon name={collapsed ? "chevR" : "chevD"} size={12} />
-        <span className={styles.fileName} title={block.path}>
-          {block.path}
+        <span className={styles.filePathWrap} title={block.path}>
+          {dir ? <span className={styles.fileDir}>{dir}/</span> : null}
+          <span className={styles.fileName}>{leaf}</span>
         </span>
       </button>
       <span className={styles.fileStats}>
