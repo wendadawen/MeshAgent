@@ -242,6 +242,19 @@ async fn load_git_diff_blocks_symlink_bypasses_and_reads_special_filenames() {
             .await
             .expect("子目录路径读取 Diff");
     assert!(sub_diff.contains("+v2"));
+
+    // 被 .gitignore 忽略的普通新建非敏感测试文件也能生成新增预览 Diff，而敏感 .env 仍严格拒绝。
+    std::fs::write(repo.join(".gitignore"), "local_ignored_test.py\n").expect("写 gitignore");
+    std::fs::write(
+        repo.join("local_ignored_test.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .expect("写忽略的新测试文件");
+    let (ign_diff, _) =
+        git_graph::load_git_diff(&repo, &data, Some("local_ignored_test.py"), false, false)
+            .await
+            .expect("读取被忽略的新建非敏感文件 Diff");
+    assert!(ign_diff.contains("+def test_ok():"));
 }
 
 #[tokio::test]

@@ -9,6 +9,8 @@ use crate::session_kit::brief_json_value;
 use crate::traits::{DriverEvent, TurnInput};
 
 const ACP_BRIEF_KEYS: &[&str] = &[
+    "diff",
+    "patch",
     "stdout",
     "output",
     "combinedOutput",

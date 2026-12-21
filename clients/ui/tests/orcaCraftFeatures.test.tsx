@@ -30,8 +30,9 @@ import { QueueTray } from "../src/views/composer/QueueTray";
 import { QuickSwitcher } from "../src/views/sidebar/QuickSwitcher";
 import { summarizeQuotaStrip } from "../src/views/sidebar/QuotaStrip";
 import { TasksTab } from "../src/views/workspace/TasksTab";
+import { FilePreviewPane } from "../src/views/workspace/filePreview";
 import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
-import { deferred, resetMeshState, testSession, testTimeline } from "./fixtures/domain";
+import { deferred, resetMeshState, testFile, testSession, testTimeline } from "./fixtures/domain";
 
 let stopConn: (() => void) | null = null;
 
@@ -494,5 +495,45 @@ describe("Orca 级体验与 7 项核心能力回归", () => {
 
     sendGate.resolve({ type: "ok" });
     expect(await sendingPromise).toBe(true);
+  });
+
+  it("从变更卡自动直达 Diff 但工作区无未提交差异时，自动退回源码预览并给出提示而非停留空白页", async () => {
+    const s1 = testSession({ id: "s1", title: "Diff 兜底测试", updated_at: 200 });
+    const hub = testHub("hub-a", "Hub A");
+    const { bridge, emit } = createTestBridge({
+      listHubs: async () => [hub],
+      connect: async () => {
+        emit({
+          kind: "state_changed",
+          hubId: hub.hubId,
+          connection: testConnectedState("hub-a", "Hub A"),
+        });
+      },
+      getHubState: async () => testConnectedState("hub-a", "Hub A"),
+      invoke: async (_hubId, cmd: Command): Promise<Reply> => {
+        if (cmd.type === "workspace_git_diff") {
+          return { type: "workspace_git_diff", diff: "", truncated: false };
+        }
+        return defaultHubReply(cmd, { name: "Hub A", sessions: [s1] });
+      },
+    });
+    stopConn = startConnection(bridge);
+    await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
+
+    const file = testFile("tests/test_strategies.py", "def test_v011():\n    assert True\n");
+    render(
+      <FilePreviewPane
+        sessionId="s1"
+        file={file}
+        initialDiff={true}
+        onBack={() => undefined}
+        onRefresh={() => undefined}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText(/工作区暂无未提交 Diff.*已展示最新源码/)).toBeTruthy(),
+    );
+    expect(screen.getByText(/test_v011/)).toBeTruthy();
   });
 });

@@ -53,8 +53,8 @@ export function bindChatScrollInput(
   const onTouchMove = (e: TouchEvent) => {
     if (s.touch === "idle" || s.touchY === null) return;
     const y = e.touches?.[0]?.clientY;
-    // 手指向下拖动即向上翻阅历史，立即释放贴底以保留原生惯性滑动。
-    if (typeof y === "number" && y > s.touchY + 4 && el.scrollTop > 0) {
+    // 手指向下拖动超过防抖阈值（12px）即视为向上翻阅历史，释放贴底同时避免轻触抖动误取消自动跟随。
+    if (typeof y === "number" && y > s.touchY + 12 && el.scrollTop > 0) {
       s.touch = "scrolled";
       unlockStick();
     }

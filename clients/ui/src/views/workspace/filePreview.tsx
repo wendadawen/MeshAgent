@@ -1,25 +1,22 @@
 // 文件预览渲染器：HTML 安全沙箱预览、Markdown（含本地插图与内链跳转）、PDF、图片/SVG、CSV 表格、JSON 格式化、源码行号定位与全屏阅读。
 
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Icon } from "../../components/Icon";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Markdown } from "../../components/Markdown";
-import { Button, IconButton } from "../../components/controls";
 import { isNativeImeEvent } from "../../components/keys";
-import { MenuItem, Popover, registerEscapeHandler, useFocusTrap } from "../../components/overlays";
+import { registerEscapeHandler, useFocusTrap } from "../../components/overlays";
 import { registerBackHandler } from "../../state/back";
 import { loadCanvasData } from "../../state/canvas";
-import { toast, useMesh } from "../../state/store";
+import { useMesh } from "../../state/store";
 import { capabilities, openExternalUrl } from "../../state/connection";
 import { downloadWorkspaceFile } from "../../state/downloads";
 import { formatBytes } from "../../state/format";
 import { handleMarkdownLink, isAbsoluteFilePath } from "../../state/linkRouter";
 import type { FileContent } from "../../state/types";
-import { copyText, insertToComposer, openLightbox, writeClipboard } from "../../state/ui";
+import { copyText, openLightbox, writeClipboard } from "../../state/ui";
 import { useMarkdownImages, usePreviewUrl } from "./usePreviewAssets";
-import { useDismiss } from "../hooks";
-import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FileDiffView } from "./FileDiffView";
+import { FilePreviewHeader } from "./FilePreviewHeader";
 import {
   detectCodeLanguage,
   fileExt,
@@ -27,7 +24,6 @@ import {
   findMatchingLineNumbers,
   parseDelimited,
 } from "./filePreviewHelpers";
-import { formatFileMention } from "./filesTreeHelpers";
 import { HtmlDoubleBuffer } from "./HtmlDoubleBuffer";
 import { ImageZoomView } from "./ImageZoomView";
 import {
@@ -35,7 +31,6 @@ import {
   clearMarkdownSearchHighlight,
   createHighlightOwner,
 } from "./markdownHighlight";
-import { PathBreadcrumbs } from "./PathBreadcrumbs";
 import { VirtualCodeLines } from "./VirtualCodeLines";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
@@ -92,17 +87,17 @@ export function FilePreviewPane(props: {
   const [viewMode, setViewMode] = useState<"preview" | "source" | "diff">(
     props.initialDiff && canDiff ? "diff" : hasRichPreview && !targetLine ? "preview" : "source",
   );
+  const [diffAutoOpened, setDiffAutoOpened] = useState(Boolean(props.initialDiff && canDiff));
+  const [diffFallbackNotice, setDiffFallbackNotice] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const [prettyJson, setPrettyJson] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
-  const [moreOpen, setMoreOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeHitIdx, setActiveHitIdx] = useState(0);
   const [mdSearchTotal, setMdSearchTotal] = useState(0);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const mdRootRef = useRef<HTMLDivElement | null>(null);
-  const moreRef = useRef<HTMLDivElement | null>(null);
   const highlightOwnerRef = useRef<symbol | null>(null);
   if (highlightOwnerRef.current === null) {
     highlightOwnerRef.current = createHighlightOwner();
@@ -110,8 +105,6 @@ export function FilePreviewPane(props: {
   const prevTargetLineRef = useRef(targetLine);
   const prevJumpTickRef = useRef(props.jumpTick);
   const resolveMdImage = useMarkdownImages(hubId, sessionId, file.path, refreshTick);
-  const closeMore = useCallback(() => setMoreOpen(false), []);
-  useDismiss(moreRef, moreOpen, closeMore);
   const isMdPreview = isMarkdown && viewMode === "preview";
   const isFullscreen = fullscreen && active;
 
@@ -126,13 +119,33 @@ export function FilePreviewPane(props: {
     const prevTick = prevJumpTickRef.current;
     prevJumpTickRef.current = props.jumpTick;
     if (props.jumpTick !== undefined && props.jumpTick !== prevTick) {
-      if (props.initialDiff && canDiff) return setViewMode("diff");
-      if (targetLine) return setViewMode("source");
+      if (props.initialDiff && canDiff) {
+        setDiffAutoOpened(true);
+        setDiffFallbackNotice(false);
+        return setViewMode("diff");
+      }
+      if (targetLine) {
+        setDiffAutoOpened(false);
+        setDiffFallbackNotice(false);
+        return setViewMode("source");
+      }
     }
     const prev = prevTargetLineRef.current;
     prevTargetLineRef.current = targetLine;
     if (targetLine && targetLine !== prev && viewMode !== "source") setViewMode("source");
   }, [targetLine, viewMode, props.jumpTick, props.initialDiff, canDiff]);
+
+  const handleEmptyDiffFallback = useCallback(() => {
+    setDiffAutoOpened(false);
+    setDiffFallbackNotice(true);
+    setViewMode(hasRichPreview && !targetLine ? "preview" : "source");
+  }, [hasRichPreview, targetLine]);
+
+  const handleSwitchToSource = useCallback(() => {
+    setDiffAutoOpened(false);
+    setDiffFallbackNotice(false);
+    setViewMode(hasRichPreview && !targetLine ? "preview" : "source");
+  }, [hasRichPreview, targetLine]);
 
   // 全屏态仅以 CSS 覆盖视口而不 Portal 重挂子树，同时通知宿主工作区面板解除 contain/transform 裁切。
   useEffect(() => {
@@ -321,133 +334,55 @@ export function FilePreviewPane(props: {
       aria-modal={isFullscreen ? "true" : undefined}
       aria-label={isFullscreen ? `全屏预览：${fileName(file.path)}` : undefined}
     >
-      <div className={styles.previewHead}>
-        <IconButton
-          title={isFullscreen ? "退出全屏" : props.canStepBack ? "返回上一文件" : "返回文件树"}
-          onClick={() => {
-            if (isFullscreen) {
-              setFullscreen(false);
-            } else {
-              props.onBack();
-            }
-          }}
-        >
-          <Icon name={isFullscreen ? "x" : "back"} size={14} />
-        </IconButton>
-        {isExternal ? <span className={styles.extChip}>外部</span> : null}
-        <PathBreadcrumbs
-          path={file.path}
-          alignEnd
-          onSelectDir={isExternal || !props.onSelectDir ? undefined : handleSelectDir}
-        />
-        {gitStatus && !isExternal ? (
-          <span className={styles.gitChip} data-git={gitStatus}>
-            {gitStatus}
-          </span>
-        ) : null}
-        {file.truncated ? <span className={chrome.miniChip}>已截断</span> : null}
-        {canDiff ? (
-          <Button
-            size="xs"
-            variant={viewMode === "diff" ? "primary" : "ghost"}
-            onClick={() => {
-              if (viewMode === "diff") {
-                setViewMode(hasRichPreview && !targetLine ? "preview" : "source");
-              } else {
-                closeSearch();
-                setViewMode("diff");
-              }
-            }}
-          >
-            {viewMode === "diff" ? (hasRichPreview ? "预览" : "源码") : "Diff"}
-          </Button>
-        ) : null}
-        {hasRichPreview ? (
-          <Button
-            size="xs"
-            onClick={() => {
-              const next = viewMode === "preview" ? "source" : "preview";
-              setViewMode(next);
-              if (next === "preview") closeSearch();
-            }}
-          >
-            {viewMode === "preview" ? "源码" : "预览"}
-          </Button>
-        ) : null}
-        {isJson && viewMode !== "diff" ? (
-          <Button size="xs" onClick={() => setPrettyJson((v) => !v)}>
-            {prettyJson ? "原文" : "格式化"}
-          </Button>
-        ) : null}
-        {!file.binary ? (
-          <IconButton
-            title="文件内搜索"
-            active={searchOpen}
-            onClick={() => {
-              if (searchOpen) return closeSearch();
-              if (!isMdPreview && viewMode !== "source") setViewMode("source");
-              setSearchOpen(true);
-            }}
-          >
-            <Icon name="search" size={13} />
-          </IconButton>
-        ) : null}
-        {isFullscreen ? null : (
-          <IconButton title="全屏阅读" onClick={() => setFullscreen(true)}>
-            <Icon name="maximize" size={13} />
-          </IconButton>
-        )}
-        <EditorOpenMenu sessionId={sessionId} path={file.path} />
-        <div className={styles.moreAnchor} ref={moreRef}>
-          <IconButton title="更多操作" active={moreOpen} onClick={() => setMoreOpen((v) => !v)}>
-            <Icon name="more" size={14} />
-          </IconButton>
-          {moreOpen ? (
-            <Popover placement="below-end" mobileSheet sheetTitle="文件操作" onDismiss={closeMore}>
-              <MenuItem
-                icon="refresh"
-                label="刷新"
-                onClick={() => {
-                  closeMore();
-                  setRefreshTick((t) => t + 1);
-                  props.onRefresh();
-                }}
-              />
-              <MenuItem
-                icon="inter"
-                label="插入路径到输入框"
-                onClick={() => {
-                  closeMore();
-                  setFullscreen(false);
-                  insertToComposer(
-                    sessionId,
-                    formatFileMention(file.path, targetLine, highlightEndLine),
-                  );
-                  toast("已插入路径到输入框", "check");
-                }}
-              />
-              <MenuItem
-                icon="download"
-                label="下载原文件"
-                onClick={() => {
-                  closeMore();
-                  handleDownload();
-                }}
-              />
-              {!file.binary ? (
-                <MenuItem
-                  icon="copy"
-                  label="复制全文"
-                  onClick={() => {
-                    closeMore();
-                    copyText(displayedSource, "已复制文件内容");
-                  }}
-                />
-              ) : null}
-            </Popover>
-          ) : null}
-        </div>
-      </div>
+      <FilePreviewHeader
+        sessionId={sessionId}
+        filePath={file.path}
+        binary={file.binary}
+        truncated={file.truncated}
+        isExternal={isExternal}
+        gitStatus={gitStatus}
+        canDiff={canDiff}
+        hasRichPreview={hasRichPreview}
+        isJson={isJson}
+        prettyJson={prettyJson}
+        viewMode={viewMode}
+        searchOpen={searchOpen}
+        isFullscreen={isFullscreen}
+        canStepBack={props.canStepBack}
+        targetLine={targetLine}
+        highlightEndLine={highlightEndLine}
+        displayedSource={displayedSource}
+        onBack={props.onBack}
+        onExitFullscreen={() => setFullscreen(false)}
+        onEnterFullscreen={() => setFullscreen(true)}
+        onSelectDir={props.onSelectDir ? handleSelectDir : undefined}
+        onToggleDiff={() => {
+          setDiffAutoOpened(false);
+          setDiffFallbackNotice(false);
+          if (viewMode === "diff") {
+            setViewMode(hasRichPreview && !targetLine ? "preview" : "source");
+          } else {
+            closeSearch();
+            setViewMode("diff");
+          }
+        }}
+        onToggleRichPreview={() => {
+          const next = viewMode === "preview" ? "source" : "preview";
+          setViewMode(next);
+          if (next === "preview") closeSearch();
+        }}
+        onTogglePrettyJson={() => setPrettyJson((v) => !v)}
+        onToggleSearch={() => {
+          if (searchOpen) return closeSearch();
+          if (!isMdPreview && viewMode !== "source") setViewMode("source");
+          setSearchOpen(true);
+        }}
+        onRefresh={() => {
+          setRefreshTick((t) => t + 1);
+          props.onRefresh();
+        }}
+        onDownload={handleDownload}
+      />
 
       {searchOpen && !file.binary ? (
         <InlineSearchBar
@@ -475,12 +410,28 @@ export function FilePreviewPane(props: {
         />
       ) : null}
 
+      {diffFallbackNotice && viewMode !== "diff" ? (
+        <div className={styles.diffNotice}>
+          <span>工作区暂无未提交 Diff（可能已提交或无文本差异），已展示最新源码</span>
+          <button
+            type="button"
+            className={styles.diffNoticeBtn}
+            onClick={() => setDiffFallbackNotice(false)}
+          >
+            知道了
+          </button>
+        </div>
+      ) : null}
+
       {canDiff && viewMode === "diff" ? (
         <FileDiffView
           sessionId={sessionId}
           path={props.gitPath ?? file.path}
           preferStaged={Boolean(props.gitStaged)}
           fallbackDiff={props.fallbackDiff}
+          autoOpened={diffAutoOpened}
+          onEmptyAutoFallback={handleEmptyDiffFallback}
+          onSwitchToSource={handleSwitchToSource}
           refreshTick={refreshTick}
         />
       ) : inlinePdf && file.data_base64 ? (

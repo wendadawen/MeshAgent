@@ -14,7 +14,7 @@ import {
 } from "./chatWindow";
 import { canFollowBottom, getCachedOffsets, needsWindowShift } from "./chatScrollObserver";
 
-export const BOTTOM_EPSILON = 20;
+export const BOTTOM_EPSILON = 36;
 export const SHOW_JUMP = 400;
 export const TOP_LOAD_THRESHOLD = 180;
 

@@ -87,7 +87,10 @@ function Harness(props: {
         })}
         {ctrl.range.bottomPx > 0 ? <div ref={ctrl.bottomSpacerRef} /> : null}
       </div>
-      <div ref={ctrl.dock}>{ctrl.away ? <button onClick={ctrl.jump}>回到底部</button> : null}</div>
+      <div ref={ctrl.dock}>
+        {ctrl.away ? <button onClick={ctrl.jump}>回到底部</button> : null}
+        <button onClick={ctrl.followOnSend}>发送并跟随</button>
+      </div>
     </div>
   );
 }
@@ -495,5 +498,33 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
     geo.resize("e-59", 420);
     view.rerender(<Harness entries={[...entries]} lastSeq={61} />);
     expect(box.scrollTop).toBe(maxTop - 60);
+
+    // 但用户主动发送新消息后，即使刚才略高于底部未处于贴底态，也必须立即滚回最底并恢复跟随
+    fireEvent.click(view.getByText("发送并跟随"));
+    geo.flush();
+    geo.flush();
+    expect(box.scrollTop).toBe(box.scrollHeight - box.clientHeight);
+  });
+
+  it("贴底态发生内容高度短暂收缩钳制后，后续流式增高仍持续贴底跟随", () => {
+    const entries = makeLongEntries(10);
+    let scrollH = 1600;
+    const view = render(<Harness entries={entries} lastSeq={10} />);
+    const box = view.getByTestId("scroll") as HTMLDivElement;
+    Object.defineProperty(box, "clientHeight", { configurable: true, get: () => 500 });
+    Object.defineProperty(box, "scrollHeight", { configurable: true, get: () => scrollH });
+    box.scrollTop = 1100;
+    fireEvent.scroll(box);
+
+    // 模拟思考折叠或乐观气泡转正式消息导致的短暂高度收缩：浏览器将 scrollTop 向下钳制到新底边
+    scrollH = 1520;
+    box.scrollTop = 1020;
+    act(() => view.rerender(<Harness entries={entries} lastSeq={11} />));
+    expect(box.scrollTop).toBe(1020);
+
+    // 随后流式回复持续增高：绝不能因上一步钳制残留的旧 lastScrollTop 误判为用户上滑
+    scrollH = 1740;
+    act(() => view.rerender(<Harness entries={entries} lastSeq={12} />));
+    expect(box.scrollTop).toBe(1240);
   });
 });

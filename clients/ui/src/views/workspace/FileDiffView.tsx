@@ -28,9 +28,21 @@ export const FileDiffView = memo(function FileDiffView(props: {
   path: string;
   preferStaged: boolean;
   fallbackDiff?: string;
+  autoOpened?: boolean;
+  onEmptyAutoFallback?: () => void;
+  onSwitchToSource?: () => void;
   refreshTick: number;
 }) {
-  const { sessionId, path, preferStaged, fallbackDiff, refreshTick } = props;
+  const {
+    sessionId,
+    path,
+    preferStaged,
+    fallbackDiff,
+    autoOpened = false,
+    onEmptyAutoFallback,
+    onSwitchToSource,
+    refreshTick,
+  } = props;
   const hubId = useMesh((s) => s.hubId);
   const [ignoreWs, setIgnoreWs] = useState(false);
   const [retryTick, setRetryTick] = useState(0);
@@ -72,10 +84,16 @@ export const FileDiffView = memo(function FileDiffView(props: {
         }
         const liveDiff = res.diff.trim() ? res.diff : "";
         const useFallback = !liveDiff && !ignoreWs && Boolean(fallbackDiff?.trim());
+        const finalDiff = useFallback ? (fallbackDiff ?? "") : res.diff;
+        // 从对话变更卡直达 Diff 但工作区确实无未提交差异时，平滑退回源码预览并给出轻提示，避免困在空白页。
+        if (!finalDiff.trim() && autoOpened && !ignoreWs && onEmptyAutoFallback) {
+          onEmptyAutoFallback();
+          return;
+        }
         setState({
           loaded: true,
           loading: false,
-          diff: useFallback ? (fallbackDiff ?? "") : res.diff,
+          diff: finalDiff,
           truncated: useFallback ? false : res.truncated,
           staged,
           fromTurnFallback: useFallback,
@@ -108,7 +126,19 @@ export const FileDiffView = memo(function FileDiffView(props: {
     })();
 
     return () => guard.invalidate("diff");
-  }, [guard, hubId, sessionId, path, preferStaged, fallbackDiff, ignoreWs, refreshTick, retryTick]);
+  }, [
+    guard,
+    hubId,
+    sessionId,
+    path,
+    preferStaged,
+    fallbackDiff,
+    autoOpened,
+    onEmptyAutoFallback,
+    ignoreWs,
+    refreshTick,
+    retryTick,
+  ]);
 
   const handleLineClick = useCallback((info: DiffLineClickInfo) => {
     setSelection((prev) => nextLineSelection(prev, info.filePath, info.line, info.shiftKey));
@@ -142,16 +172,30 @@ export const FileDiffView = memo(function FileDiffView(props: {
       {state.error ? (
         <div className={chrome.paneEmpty}>
           <div>加载 Diff 失败：{state.error}</div>
-          <Button size="xs" onClick={() => setRetryTick((t) => t + 1)}>
-            重新加载
-          </Button>
+          <div className={styles.diffEmptyActs}>
+            <Button size="xs" onClick={() => setRetryTick((t) => t + 1)}>
+              重新加载
+            </Button>
+            {onSwitchToSource ? (
+              <Button size="xs" onClick={onSwitchToSource}>
+                查看源码
+              </Button>
+            ) : null}
+          </div>
         </div>
       ) : !state.diff.trim() ? (
         <div className={chrome.paneEmpty}>
-          <div>{ignoreWs ? "忽略空白后暂无差异" : "暂无文本差异"}</div>
-          <Button size="xs" onClick={() => setRetryTick((t) => t + 1)}>
-            重新加载
-          </Button>
+          <div>{ignoreWs ? "忽略空白后暂无差异" : "工作区暂无未提交文本差异"}</div>
+          <div className={styles.diffEmptyActs}>
+            {onSwitchToSource ? (
+              <Button size="xs" variant="primary" onClick={onSwitchToSource}>
+                查看源码
+              </Button>
+            ) : null}
+            <Button size="xs" onClick={() => setRetryTick((t) => t + 1)}>
+              重新加载
+            </Button>
+          </div>
         </div>
       ) : (
         <DiffLines

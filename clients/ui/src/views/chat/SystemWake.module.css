@@ -196,12 +196,18 @@
   color: var(--color-text-3);
 }
 
+/* 与 .umeta 复用同一绝对定位槽位，避免乐观发送气泡转为正式消息时产生高度收缩抖动。 */
 .sending {
+  position: absolute;
+  top: calc(100% + 2px);
+  right: 0;
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
+  height: 18px;
   font-size: var(--fs-2xs);
   color: var(--color-text-4);
+  pointer-events: none;
 }
 
 @media (max-width: 959px) {

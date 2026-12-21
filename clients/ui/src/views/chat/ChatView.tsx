@@ -300,7 +300,7 @@ function ChatScroll(props: {
     fresh,
     onScroll,
     jump,
-    followIfSticky,
+    followOnSend,
   } = useChatScroll({
     entries: timeline.entries,
     firstSeq: timeline.firstSeq,
@@ -366,7 +366,7 @@ function ChatScroll(props: {
             </button>
           ) : null}
           <DecisionDock session={props.session} />
-          <Composer session={props.session} onSent={followIfSticky} />
+          <Composer session={props.session} onSent={followOnSend} />
         </div>
       </div>
     </div>

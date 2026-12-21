@@ -129,8 +129,10 @@ export function canFollowBottom(
   const st = box.scrollTop;
   const dist = sh - st - ch;
   const grew = state.lastClientH > 0 && ch > state.lastClientH;
+  const shrank = state.lastScrollH > 0 && sh < state.lastScrollH;
   const minBottom = Math.max(0, state.lastScrollH - ch) - bottomEpsilon;
-  const clamped = grew && (dist <= bottomEpsilon || st >= minBottom);
+  const clamped =
+    (grew && (dist <= bottomEpsilon || st >= minBottom)) || (shrank && dist <= bottomEpsilon);
   if (st + 1 < state.lastScrollTop && !clamped) return false;
   if (dist <= bottomEpsilon && !clamped) return false;
   return true;

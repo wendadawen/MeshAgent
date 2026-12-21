@@ -383,10 +383,10 @@ pub(super) async fn load_git_diff(
         let (diff, truncated) = filtered_diff(&repo_root, data_dir, raw).await?;
         return Ok((diff, capped || truncated));
     }
-    // 仅在合法 Git 仓库内对未跟踪常规非敏感文本文件生成新增预览（严格校验软链接逃逸、敏感黑名单与读取上限）。
+    // 仅在合法 Git 仓库内对未跟踪常规非敏感文本文件生成新增预览（兼容被 .gitignore 忽略的本地新建测试文件；严格校验软链接逃逸、敏感黑名单与读取上限）。
     if !staged && let Some(p) = resolved_path.as_deref() {
-        // 空 diff 也可能表示文件未变化，不能直接把完整内容当成新增预览。
-        let untracked = run_git(
+        // 空 diff 也可能表示文件未变化，不能直接把完整内容当成新增预览；必须经 git ls-files --others 确认为未跟踪文件。
+        let mut untracked = run_git(
             &repo_root,
             &[
                 "--literal-pathspecs",
@@ -399,6 +399,13 @@ pub(super) async fn load_git_diff(
             ],
         )
         .await?;
+        if untracked.strip_suffix('\0') != Some(p) {
+            untracked = run_git(
+                &repo_root,
+                &["--literal-pathspecs", "ls-files", "--others", "-z", "--", p],
+            )
+            .await?;
+        }
         if untracked.strip_suffix('\0') != Some(p) {
             return Ok((String::new(), false));
         }

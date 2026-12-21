@@ -263,6 +263,37 @@
   color: var(--color-text-3);
 }
 
+.diffEmptyActs {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.diffNotice {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-surface-sub);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-2);
+}
+
+.diffNoticeBtn {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-line);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-2);
+}
+
 .mdWrap {
   flex: 1;
   min-height: 0;

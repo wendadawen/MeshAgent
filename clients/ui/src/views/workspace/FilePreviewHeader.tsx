@@ -1,0 +1,150 @@
+// 文件预览顶栏（从 filePreview.tsx 拆出保持单文件精简）：面包屑、Diff/源码切换、搜索、全屏与更多操作菜单。
+
+import { memo, useCallback, useRef, useState } from "react";
+import { Icon } from "../../components/Icon";
+import { Button, IconButton } from "../../components/controls";
+import { MenuItem, Popover } from "../../components/overlays";
+import { toast } from "../../state/store";
+import { copyText, insertToComposer } from "../../state/ui";
+import { useDismiss } from "../hooks";
+import { EditorOpenMenu } from "./EditorOpenMenu";
+import { formatFileMention } from "./filesTreeHelpers";
+import { PathBreadcrumbs } from "./PathBreadcrumbs";
+import styles from "./FilesTab.module.css";
+import chrome from "./workspaceChrome.module.css";
+
+export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
+  sessionId: string;
+  filePath: string;
+  binary: boolean;
+  truncated: boolean;
+  isExternal: boolean;
+  gitStatus?: string;
+  canDiff: boolean;
+  hasRichPreview: boolean;
+  isJson: boolean;
+  prettyJson: boolean;
+  viewMode: "preview" | "source" | "diff";
+  searchOpen: boolean;
+  isFullscreen: boolean;
+  canStepBack?: boolean;
+  targetLine?: number;
+  highlightEndLine?: number;
+  displayedSource: string;
+  onBack: () => void;
+  onExitFullscreen: () => void;
+  onEnterFullscreen: () => void;
+  onSelectDir?: (dirPath: string) => void;
+  onToggleDiff: () => void;
+  onToggleRichPreview: () => void;
+  onTogglePrettyJson: () => void;
+  onToggleSearch: () => void;
+  onRefresh: () => void;
+  onDownload: () => void;
+}) {
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef<HTMLDivElement | null>(null);
+  const closeMore = useCallback(() => setMoreOpen(false), []);
+  useDismiss(moreRef, moreOpen, closeMore);
+
+  return (
+    <div className={styles.previewHead}>
+      <IconButton
+        title={props.isFullscreen ? "退出全屏" : props.canStepBack ? "返回上一文件" : "返回文件树"}
+        onClick={props.isFullscreen ? props.onExitFullscreen : props.onBack}
+      >
+        <Icon name={props.isFullscreen ? "x" : "back"} size={14} />
+      </IconButton>
+      {props.isExternal ? <span className={styles.extChip}>外部</span> : null}
+      <PathBreadcrumbs
+        path={props.filePath}
+        alignEnd
+        onSelectDir={props.isExternal ? undefined : props.onSelectDir}
+      />
+      {props.gitStatus && !props.isExternal ? (
+        <span className={styles.gitChip} data-git={props.gitStatus}>
+          {props.gitStatus}
+        </span>
+      ) : null}
+      {props.truncated ? <span className={chrome.miniChip}>已截断</span> : null}
+      {props.canDiff ? (
+        <Button
+          size="xs"
+          variant={props.viewMode === "diff" ? "primary" : "ghost"}
+          onClick={props.onToggleDiff}
+        >
+          {props.viewMode === "diff" ? (props.hasRichPreview ? "预览" : "源码") : "Diff"}
+        </Button>
+      ) : null}
+      {props.hasRichPreview ? (
+        <Button size="xs" onClick={props.onToggleRichPreview}>
+          {props.viewMode === "preview" ? "源码" : "预览"}
+        </Button>
+      ) : null}
+      {props.isJson && props.viewMode !== "diff" ? (
+        <Button size="xs" onClick={props.onTogglePrettyJson}>
+          {props.prettyJson ? "原文" : "格式化"}
+        </Button>
+      ) : null}
+      {!props.binary ? (
+        <IconButton title="文件内搜索" active={props.searchOpen} onClick={props.onToggleSearch}>
+          <Icon name="search" size={13} />
+        </IconButton>
+      ) : null}
+      {props.isFullscreen ? null : (
+        <IconButton title="全屏阅读" onClick={props.onEnterFullscreen}>
+          <Icon name="maximize" size={13} />
+        </IconButton>
+      )}
+      <EditorOpenMenu sessionId={props.sessionId} path={props.filePath} />
+      <div className={styles.moreAnchor} ref={moreRef}>
+        <IconButton title="更多操作" active={moreOpen} onClick={() => setMoreOpen((v) => !v)}>
+          <Icon name="more" size={14} />
+        </IconButton>
+        {moreOpen ? (
+          <Popover placement="below-end" mobileSheet sheetTitle="文件操作" onDismiss={closeMore}>
+            <MenuItem
+              icon="refresh"
+              label="刷新"
+              onClick={() => {
+                closeMore();
+                props.onRefresh();
+              }}
+            />
+            <MenuItem
+              icon="inter"
+              label="插入路径到输入框"
+              onClick={() => {
+                closeMore();
+                props.onExitFullscreen();
+                insertToComposer(
+                  props.sessionId,
+                  formatFileMention(props.filePath, props.targetLine, props.highlightEndLine),
+                );
+                toast("已插入路径到输入框", "check");
+              }}
+            />
+            <MenuItem
+              icon="download"
+              label="下载原文件"
+              onClick={() => {
+                closeMore();
+                props.onDownload();
+              }}
+            />
+            {!props.binary ? (
+              <MenuItem
+                icon="copy"
+                label="复制全文"
+                onClick={() => {
+                  closeMore();
+                  copyText(props.displayedSource, "已复制文件内容");
+                }}
+              />
+            ) : null}
+          </Popover>
+        ) : null}
+      </div>
+    </div>
+  );
+});

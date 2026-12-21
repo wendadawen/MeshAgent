@@ -8,6 +8,7 @@ import {
   computeChatWindow,
   computePrependDelta,
   createChatScrollState,
+  distBottom,
   escAttr,
   ESTIMATED_ENTRY_H,
   findFocusIndex,
@@ -520,12 +521,33 @@ export function useChatScroll(options: ChatScrollOptions) {
     }
   };
 
-  const followIfSticky = useCallback(() => {
-    if (!s.stick) return;
+  /** 用户在贴底或近底区域（未达「回到底部」阈值）主动发消息时恢复贴底跟随并连续两帧滚到底部；远距翻看历史时不打断阅读。 */
+  const followOnSend = useCallback(() => {
+    const cur = scroll.current;
+    if (!s.stick && (!cur || distBottom(cur) > SHOW_JUMP)) return;
+    s.stick = true;
+    s.jumping = false;
+    s.skipPin = false;
+    s.suppressFollow = false;
+    s.touch = "idle";
+    s.viewAnchor = null;
+    if (s.focusKey) {
+      setWin((w) => (w.released === s.focusKey ? w : { ...w, released: s.focusKey }));
+    }
+    setPill("none");
+    forgetScrollPosition(optsRef.current.memoryKey);
     if (s.followRaf !== null) window.cancelAnimationFrame(s.followRaf);
     s.followRaf = window.requestAnimationFrame(() => {
-      s.followRaf = null;
-      if (scroll.current) act.followBottom(scroll.current);
+      const box = scroll.current;
+      if (!box || !s.stick) {
+        s.followRaf = null;
+        return;
+      }
+      act.settleJump(box);
+      s.followRaf = window.requestAnimationFrame(() => {
+        s.followRaf = null;
+        if (scroll.current && s.stick) act.pinBottom(scroll.current);
+      });
     });
   }, []);
 
@@ -555,6 +577,6 @@ export function useChatScroll(options: ChatScrollOptions) {
     fresh: pill === "fresh",
     onScroll,
     jump,
-    followIfSticky,
+    followOnSend,
   };
 }
