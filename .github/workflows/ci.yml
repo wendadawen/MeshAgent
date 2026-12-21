@@ -39,6 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
+      CARGO_INCREMENTAL: "0"
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v4
@@ -53,10 +54,16 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends \
             mold libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
         with:
-          cache-workspace-crates: "true"
-          key: ci-${{ hashFiles('crates/**', 'clients/desktop/src-tauri/src/**', 'clients/desktop/src-tauri/Cargo.toml', 'clients/desktop/src-tauri/build.rs', 'clients/desktop/src-tauri/tauri.conf.json', 'clients/desktop/src-tauri/capabilities/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**', 'tests/e2e/**') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-ci-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/**', 'clients/desktop/src-tauri/src/**', 'clients/desktop/src-tauri/Cargo.toml', 'clients/desktop/src-tauri/build.rs', 'clients/desktop/src-tauri/tauri.conf.json', 'clients/desktop/src-tauri/capabilities/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**', 'tests/e2e/**') }}
+          restore-keys: |
+            rust-ci-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            rust-ci-v1-
       - name: 后端全工作区格式、静态检查、测试与协议同步
         env:
           MESH_E2E_QUICK_DOWNLOAD: "0"

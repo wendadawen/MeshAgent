@@ -119,6 +119,8 @@ jobs:
     if: needs.prepare.outputs.need_mac == 'true'
     runs-on: macos-latest
     timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -126,10 +128,16 @@ jobs:
       - name: 还原源码提交时间戳以复用工作区缓存
         run: python3 .github/scripts/restore-git-mtime.py
       - run: rustup show active-toolchain
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
         with:
-          cache-workspace-crates: "true"
-          key: mac-${{ hashFiles('crates/**', 'clients/desktop/src-tauri/src/**', 'clients/desktop/src-tauri/Cargo.toml', 'clients/desktop/src-tauri/build.rs', 'clients/desktop/src-tauri/tauri.conf.json', 'clients/desktop/src-tauri/capabilities/**') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-mac-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/**', 'clients/desktop/src-tauri/src/**', 'clients/desktop/src-tauri/Cargo.toml', 'clients/desktop/src-tauri/build.rs', 'clients/desktop/src-tauri/tauri.conf.json', 'clients/desktop/src-tauri/capabilities/**') }}
+          restore-keys: |
+            rust-mac-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            rust-mac-v1-
       - uses: actions/setup-node@v4
         with:
           node-version-file: clients/package.json
@@ -184,6 +192,8 @@ jobs:
     if: needs.prepare.outputs.need_relay == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -191,10 +201,16 @@ jobs:
       - name: 还原源码提交时间戳以复用工作区缓存
         run: python3 .github/scripts/restore-git-mtime.py
       - run: rustup target add x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
         with:
-          cache-workspace-crates: "true"
-          key: relay-${{ hashFiles('crates/transport/**') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-relay-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/transport/**') }}
+          restore-keys: |
+            rust-relay-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            rust-relay-v1-
       - name: 编译静态二进制并上传
         env:
           GH_TOKEN: ${{ github.token }}
@@ -221,6 +237,8 @@ jobs:
     if: needs.prepare.outputs.need_android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -258,10 +276,16 @@ jobs:
             echo "NDK_HOME=$NDK_DIR"
           } >> "$GITHUB_ENV"
       - run: rustup target add aarch64-linux-android
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
         with:
-          cache-workspace-crates: "true"
-          key: android-${{ hashFiles('crates/protocol/**', 'crates/transport/src/**', 'crates/transport/Cargo.toml', 'crates/connector/**', 'crates/updater/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-android-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/protocol/**', 'crates/transport/src/**', 'crates/transport/Cargo.toml', 'crates/connector/**', 'crates/updater/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**') }}
+          restore-keys: |
+            rust-android-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            rust-android-v1-
       - uses: actions/cache@v4
         with:
           path: |
