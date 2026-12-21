@@ -341,13 +341,18 @@ impl SessionManager {
                     model: Some(turn.model_label.clone()),
                     provider: Some(turn.provider),
                     usage: None,
+                    suppress_notify: false,
                 });
             }
             if !state.queue.is_empty() {
-                extra_events.push(Event::QueueUpdated { queue: Vec::new() });
+                extra_events.push(Event::QueueUpdated {
+                    queue: Vec::new(),
+                    held: false,
+                });
             }
             next.status = SessionStatus::Idle;
             next.process_alive = false;
+            next.pending_summary = None;
             next.archived = true;
             next.pinned_at = None;
             next.unread = false;

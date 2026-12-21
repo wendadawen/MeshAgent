@@ -139,6 +139,7 @@ async fn seed_collab_turn(
         model: Some("mock-fast".into()),
         provider: Some(ProviderKind::Mock),
         usage: None,
+        suppress_notify: false,
     };
     let finished = store
         .append_event(Some(child_id), fin_ev)

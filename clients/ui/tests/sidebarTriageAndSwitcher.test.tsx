@@ -71,7 +71,7 @@ describe("侧栏视觉退让、PREVIEW=3、shiftGuard 与悬停预加载", () =>
     vi.restoreAllMocks();
   });
 
-  it("SessionRow 正确标记视觉退让分级与活跃子会话微角标（无嵌套按钮）", () => {
+  it("SessionRow 正确标记视觉退让分级，不展示突兀的历史子会话计数角标，活跃协作仅用左侧状态点表达", () => {
     const cases: { session: Session; waitingCollab?: boolean; busyChild?: number; exp: string }[] =
       [
         { session: makeSession({ id: "i", title: "空闲" }), exp: "idle" },
@@ -91,6 +91,11 @@ describe("侧栏视觉退让、PREVIEW=3、shiftGuard 与悬停预加载", () =>
           busyChild: 1,
           exp: "waiting",
         },
+        {
+          session: makeSession({ id: "rc", title: "子运行中" }),
+          busyChild: 2,
+          exp: "running",
+        },
       ];
     for (const c of cases) {
       const view = render(
@@ -101,17 +106,14 @@ describe("侧栏视觉退让、PREVIEW=3、shiftGuard 与悬停预加载", () =>
           pinned={false}
           runStartedAt={null}
           waitingCollab={c.waitingCollab}
-          childCount={c.busyChild ? 2 : 0}
           busyChildCount={c.busyChild}
           onSelect={() => {}}
         />,
       );
       const row = view.container.querySelector(`[data-session-id="${c.session.id}"]`);
       expect(row?.getAttribute("data-attention")).toBe(c.exp);
-      if (c.busyChild) {
-        expect(row?.textContent).toContain("2");
-        expect(row?.querySelector('button[title*="子会话"]')).toBeNull();
-      }
+      expect(row?.querySelector('button[title*="子会话"]')).toBeNull();
+      expect(row?.querySelector('[aria-label*="个协作"]')).toBeNull();
       view.unmount();
     }
   });

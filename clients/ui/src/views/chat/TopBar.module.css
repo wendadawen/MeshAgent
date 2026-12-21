@@ -191,19 +191,9 @@
   background: var(--color-err);
 }
 
-.collabDotActive {
-  background: var(--color-accent);
-}
-
 .info {
   width: min(348px, calc(100vw - 16px));
   padding: 10px 14px 12px;
-}
-
-.collabPop {
-  width: min(440px, calc(100vw - 16px));
-  padding: 0;
-  overflow: hidden;
 }
 
 .uh {
@@ -309,32 +299,33 @@
 
 @media (max-width: 959px) {
   .top {
-    gap: var(--space-1);
-    padding: 0 var(--space-2);
+    gap: 6px;
+    padding: 0 8px;
   }
 
   .right {
-    gap: var(--space-1);
+    gap: 6px;
   }
 
   .iconGroup {
-    gap: 2px;
+    gap: 4px;
   }
 
   .triageChip {
-    gap: var(--space-1);
-    height: 26px;
-    padding: 0 var(--space-2);
+    gap: var(--space-2);
+    height: 30px;
+    padding: 0 10px;
+    font-size: var(--fs-sm);
   }
 
   .ctx {
-    gap: var(--space-1);
-    height: 26px;
-    padding: 0 var(--space-2);
+    gap: 5px;
+    height: 32px;
+    padding: 0 11px;
     border-radius: var(--radius-full);
     background: var(--color-surface-sub);
     box-shadow: inset 0 0 0 1px var(--color-line);
-    font-size: var(--fs-2xs);
+    font-size: var(--fs-sm);
     font-weight: 500;
   }
 
@@ -358,8 +349,7 @@
     display: none;
   }
 
-  .info,
-  .collabPop {
+  .info {
     width: 100%;
     max-width: 100%;
     padding-top: 0;

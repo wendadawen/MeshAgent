@@ -220,6 +220,7 @@ impl SessionRow {
             context_limit: as_u64(self.context_limit, "context_limit")?,
             auto_compact_threshold: None,
             process_alive: false,
+            pending_summary: None,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })

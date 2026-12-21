@@ -1,0 +1,109 @@
+// 客户端图片轻量无感压缩：在选图/粘贴阶段异步缩放超大截图与照片（最长边 ≤ 2048px，转高画质 WebP），
+// 消除移动端发图时的数 MB Base64 IPC 卡顿与弱网回环延迟；保留 GIF 动图与小图原样不重编码。
+
+const MAX_EDGE_PX = 2048;
+/** 低于 350 KB 的图片本身传输极快，直接原样保留免二次编码损画质。 */
+const COMPRESS_MIN_BYTES = 350 * 1024;
+const WEBP_QUALITY = 0.85;
+const JPEG_QUALITY = 0.86;
+/** 压缩后至少缩小 10% 才采用，避免已高度优化的图片被重编码变大。 */
+const MIN_SAVING_RATIO = 0.9;
+
+/** 等比计算不超过 maxEdge 的目标整数尺寸。 */
+export function computeScaledSize(
+  width: number,
+  height: number,
+  maxEdge = MAX_EDGE_PX,
+): { width: number; height: number; scaled: boolean } {
+  if (width <= 0 || height <= 0) return { width: 0, height: 0, scaled: false };
+  const longest = Math.max(width, height);
+  if (longest <= maxEdge) return { width, height, scaled: false };
+  const ratio = maxEdge / longest;
+  return {
+    width: Math.max(1, Math.round(width * ratio)),
+    height: Math.max(1, Math.round(height * ratio)),
+    scaled: true,
+  };
+}
+
+function encodeCanvasBlob(
+  bitmap: ImageBitmap,
+  width: number,
+  height: number,
+  mime: string,
+  quality: number,
+): Promise<Blob | null> {
+  if (typeof OffscreenCanvas !== "undefined") {
+    try {
+      const canvas = new OffscreenCanvas(width, height);
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(bitmap, 0, 0, width, height);
+        return canvas.convertToBlob({ type: mime, quality }).catch(() => null);
+      }
+    } catch {
+      // 部分旧版 WebView 虽暴露 OffscreenCanvas 但不支持 2D/WebP，回落 DOM Canvas。
+    }
+  }
+  if (typeof document === "undefined") return Promise.resolve(null);
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return Promise.resolve(null);
+  ctx.drawImage(bitmap, 0, 0, width, height);
+  return new Promise((resolve) => {
+    canvas.toBlob((blob) => resolve(blob), mime, quality);
+  });
+}
+
+/** 必要时对静态大图执行异步压缩与等比缩放；任何环境不支持或压缩收益不足时无损回退原图。 */
+export async function compressImageIfNeeded(
+  file: File,
+  mime: string,
+): Promise<{ blob: Blob; mime: string }> {
+  if (
+    mime === "image/gif" ||
+    file.size <= COMPRESS_MIN_BYTES ||
+    typeof createImageBitmap !== "function"
+  ) {
+    return { blob: file, mime };
+  }
+
+  let bitmap: ImageBitmap | null = null;
+  try {
+    bitmap = await createImageBitmap(file);
+    const { width, height, scaled } = computeScaledSize(bitmap.width, bitmap.height);
+    if (width <= 0 || height <= 0) return { blob: file, mime };
+    if (!scaled && file.size <= COMPRESS_MIN_BYTES) return { blob: file, mime };
+
+    // WebP 同时兼容透明通道与文字锐度，且被 Claude / Codex / Antigravity 三家全线支持。
+    const webp = await encodeCanvasBlob(bitmap, width, height, "image/webp", WEBP_QUALITY);
+    if (
+      webp &&
+      webp.type === "image/webp" &&
+      webp.size > 0 &&
+      webp.size < file.size * MIN_SAVING_RATIO
+    ) {
+      return { blob: webp, mime: "image/webp" };
+    }
+
+    // 若当前 WebView 不支持 WebP 编码，对 JPEG 原图回落高质量 JPEG 压缩（PNG 保留透明通道不硬转 JPEG）。
+    if (mime === "image/jpeg") {
+      const jpeg = await encodeCanvasBlob(bitmap, width, height, "image/jpeg", JPEG_QUALITY);
+      if (
+        jpeg &&
+        jpeg.type === "image/jpeg" &&
+        jpeg.size > 0 &&
+        jpeg.size < file.size * MIN_SAVING_RATIO
+      ) {
+        return { blob: jpeg, mime: "image/jpeg" };
+      }
+    }
+    return { blob: file, mime };
+  } catch {
+    return { blob: file, mime };
+  } finally {
+    bitmap?.close();
+  }
+}

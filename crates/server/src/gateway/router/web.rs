@@ -31,6 +31,40 @@ pub(super) async fn dispatch_or_workspace(
     command: Command,
 ) -> Result<Reply, ErrorPayload> {
     match command {
+        Command::SetFocus {
+            session_id,
+            active,
+            desktop,
+        } => {
+            state.focus.set(conn_id, session_id, active, desktop);
+            Ok(Reply::Ok)
+        }
+        Command::SearchSessions {
+            query,
+            include_archived,
+            limit,
+        } => {
+            let hits = state
+                .sessions
+                .search_sessions(&query, include_archived, limit)
+                .await?;
+            Ok(Reply::SearchSessions { hits })
+        }
+        Command::UpdateQueuedMessage {
+            session_id,
+            queue_id,
+            text,
+        } => {
+            state
+                .sessions
+                .update_queued_message(&session_id, &queue_id, &text)
+                .await?;
+            Ok(Reply::Ok)
+        }
+        Command::ResumeQueue { session_id } => {
+            state.sessions.resume_queue(&session_id).await?;
+            Ok(Reply::Ok)
+        }
         Command::WebBrowserStatus => {
             Ok(Reply::WebBrowser(state.web_preview.browser_status().await))
         }

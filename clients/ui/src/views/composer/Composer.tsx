@@ -18,6 +18,7 @@ import { capabilities } from "../../state/connection";
 import { modelLabel, VENDOR_NAME } from "../../state/format";
 import { usePendingModel } from "../../state/modelSwitch";
 import { usePrefs } from "../../state/prefs";
+import { useQueueHeld } from "../../state/queueMeta";
 import { isInteractive } from "../../state/reconnectGrace";
 import { isBusy, useModels, useQueue } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -30,7 +31,7 @@ import {
   setDraft,
 } from "../../state/ui";
 import { clamp, useDismiss, useDragSize } from "../hooks";
-import { Attachments, QueueBar } from "./ComposerParts";
+import { Attachments } from "./ComposerParts";
 import { ComposerActions, sameComposerSession, useActionCooldown } from "./ComposerActions";
 import { addComposerImages, insertClipboardTextAndImages } from "./composerImages";
 import {
@@ -42,6 +43,7 @@ import {
   useFileMentionResults,
 } from "./FileMentionPopover";
 import { type AgentSelection, ModelMenu } from "./ModelMenu";
+import { QueueTray } from "./QueueTray";
 import { useComposerDraft } from "./useComposerDraft";
 import { useComposerQueue } from "./useComposerQueue";
 import styles from "./Composer.module.css";
@@ -69,6 +71,7 @@ export const Composer = memo(
     const composerInsert = useMesh((s) => s.composerInsert);
     const interactive = useMesh(isInteractive);
     const queue = useQueue(sid);
+    const queueHeld = useQueueHeld(sid);
     const models = useModels(session.provider);
     const sendKey = usePrefs((s) => s.sendKey);
     const setPrefs = usePrefs((s) => s.set);
@@ -381,24 +384,30 @@ export const Composer = memo(
       [sid, hubId, flushText],
     );
 
-    const { sendQueuedItem, onQueueRemove } = useComposerQueue({
-      sid,
-      hubId,
-      inputRef: input,
-      textRef,
-      flushText,
-    });
+    const { sendQueuedItem, editQueuedItem, deleteQueuedItem, resumeHeldQueue } =
+      useComposerQueue(sid);
 
-    const boxClass = [styles.box, focused ? styles.focus : "", dropping ? styles.drop : ""]
+    const boxClass = [
+      styles.box,
+      queue.length > 0 ? styles.boxWithQueue : "",
+      focused ? styles.focus : "",
+      dropping ? styles.drop : "",
+    ]
       .filter(Boolean)
       .join(" ");
     const permDisabled = archived || (!props.start && !interactive);
     return (
       <>
-        <QueueBar
+        <QueueTray
+          sessionId={sid}
           queue={queue}
+          held={queueHeld}
+          interactive={interactive}
+          archived={archived}
           onSendNow={!archived && interactive ? sendQueuedItem : undefined}
-          onRemove={onQueueRemove}
+          onEdit={editQueuedItem}
+          onDelete={deleteQueuedItem}
+          onResume={resumeHeldQueue}
         />
         <div
           ref={boxRef}
@@ -563,7 +572,9 @@ export const Composer = memo(
               sending={sending}
               stopCooling={stopCooling}
               sendCooling={sendCooling}
+              canSteer={canSteer}
               steer={steer}
+              sendKey={sendKey}
               hasKeyboard={hasKeyboard}
               onStop={stopNow}
               onSend={() => {

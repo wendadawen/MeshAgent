@@ -3,6 +3,7 @@
 pub mod auth;
 mod discovery;
 mod errors;
+pub(crate) mod focus;
 mod idempotency;
 mod mcp;
 pub mod router;
@@ -169,6 +170,8 @@ pub(crate) struct AppState {
     pub detached_tasks: Arc<DetachedTasks>,
     /// 按会话粒度串行化归档/解档与其资源清理/重开。
     pub archive_locks: ArchiveLocks,
+    /// 在线连接聚焦会话与桌面端存在感注册表。
+    pub focus: focus::FocusRegistry,
 }
 
 impl AppState {
@@ -324,6 +327,7 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         idempotency: Arc::new(IdempotencyCache::new()),
         detached_tasks: Arc::new(DetachedTasks::default()),
         archive_locks: ArchiveLocks::default(),
+        focus: focus::FocusRegistry::default(),
     });
     let handle_discovery = discovery_path.clone();
     let discovery_done = Arc::new(std::sync::atomic::AtomicBool::new(false));

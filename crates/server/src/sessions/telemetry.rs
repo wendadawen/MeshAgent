@@ -308,6 +308,7 @@ mod tests {
                     cache_creation_tokens: 0,
                     ..Default::default()
                 }),
+                suppress_notify: false,
             },
         )
     }
@@ -470,6 +471,7 @@ mod tests {
                 pinned_at: None,
                 unread: false,
                 process_alive: true,
+                pending_summary: None,
             })
         };
 

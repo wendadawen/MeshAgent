@@ -40,6 +40,7 @@ export type { HubScope } from "./generated/HubScope";
 export type { HubSettings } from "./generated/HubSettings";
 export type { Session } from "./generated/Session";
 export type { SessionProcessInfo } from "./generated/SessionProcessInfo";
+export type { SessionSearchHit } from "./generated/SessionSearchHit";
 export type { SessionStats } from "./generated/SessionStats";
 export type { SessionStatus } from "./generated/SessionStatus";
 export type { StreamChannel } from "./generated/StreamChannel";

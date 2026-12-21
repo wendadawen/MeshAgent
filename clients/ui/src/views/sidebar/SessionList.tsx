@@ -34,6 +34,7 @@ import { PinnedList } from "./PinnedList";
 import { SessionRow } from "./SessionRow";
 import { createSidebarShiftGuard } from "./shiftGuard";
 import { SidebarVirtualList } from "./SidebarVirtualList";
+import { useSessionContentSearch } from "./useSessionContentSearch";
 import styles from "./Sidebar.module.css";
 
 const PREVIEW = 3;
@@ -144,7 +145,6 @@ export function SessionList(props: {
 
   const {
     top,
-    children: childrenByParent,
     waitingParents: waitingCollabParents,
     busyParents: busyCollabParents,
   } = sessionGroups(sessions);
@@ -255,28 +255,34 @@ export function SessionList(props: {
     [requestArchive, markUserLayoutChange],
   );
 
-  const row = (s: Session, note?: string, indented = false) => (
-    <SessionRow
-      key={s.id}
-      session={s}
-      narrow={props.narrow}
-      indented={indented}
-      active={!props.narrow && s.id === activeId}
-      unread={s.unread}
-      pinned={s.pinned_at !== null}
-      runStartedAt={runStartedAt[s.id] ?? null}
-      waitingCollab={!s.archived && waitingCollabParents.has(s.id)}
-      childCount={s.archived ? 0 : (childrenByParent.get(s.id)?.length ?? 0)}
-      busyChildCount={s.archived ? 0 : (busyChildCounts.get(s.id) ?? 0)}
-      note={note}
-      actionsDisabled={!online || checkingArchive}
-      onSelect={handleSelect}
-      onPin={handlePin}
-      onArchive={handleArchive}
-      onPrefetch={handlePrefetch}
-      onRowClickGuard={handleRowClickGuard}
-    />
-  );
+  const row = (s: Session, note?: string, indented = false) => {
+    const effectiveNote =
+      note ??
+      (!s.archived && s.status === "waiting_approval" && s.pending_summary
+        ? s.pending_summary
+        : undefined);
+    return (
+      <SessionRow
+        key={s.id}
+        session={s}
+        narrow={props.narrow}
+        indented={indented}
+        active={!props.narrow && s.id === activeId}
+        unread={s.unread}
+        pinned={s.pinned_at !== null}
+        runStartedAt={runStartedAt[s.id] ?? null}
+        waitingCollab={!s.archived && waitingCollabParents.has(s.id)}
+        busyChildCount={s.archived ? 0 : (busyChildCounts.get(s.id) ?? 0)}
+        note={effectiveNote}
+        actionsDisabled={!online || checkingArchive}
+        onSelect={handleSelect}
+        onPin={handlePin}
+        onArchive={handleArchive}
+        onPrefetch={handlePrefetch}
+        onRowClickGuard={handleRowClickGuard}
+      />
+    );
+  };
 
   const { pins, groups } = useMemo(() => {
     const nextPins: Session[] = [];
@@ -299,25 +305,55 @@ export function SessionList(props: {
 
   const q = props.query.trim().toLowerCase();
   const hits = useMemo(() => (q ? searchMainSessions(sessions, q) : []), [q, sessions]);
+  const { hits: ftsHits, loading: ftsLoading } = useSessionContentSearch(
+    props.query,
+    Boolean(q),
+    true,
+    16,
+  );
+  const contentHits = useMemo(() => {
+    if (!q || ftsHits.length === 0) return [];
+    const seen = new Set(hits.map((h) => h.session.id));
+    const out: { session: Session; note: string }[] = [];
+    for (const hit of ftsHits) {
+      if (seen.has(hit.session_id)) continue;
+      const matched = sessionById(sessions, hit.session_id);
+      if (!matched || matched.parent_id) continue;
+      seen.add(matched.id);
+      const prefix = matched.archived ? "已归档 · " : "";
+      out.push({ session: matched, note: `${prefix}${hit.snippet || "对话内容命中"}` });
+    }
+    return out;
+  }, [q, ftsHits, hits, sessions]);
   const needsHuman = useCallback(
     (s: Session) => s.status === "waiting_approval" || waitingCollabParents.has(s.id),
     [waitingCollabParents],
   );
 
   if (q) {
+    const empty = hits.length === 0 && contentHits.length === 0 && !ftsLoading;
     return (
       <>
-        <div className={styles.sec}>搜索结果</div>
-        {hits.length ? (
-          <SidebarVirtualList
-            items={hits}
-            rowHeight={props.narrow ? 48 : 46}
-            scrollRef={scrollRef}
-            renderItem={(h) => row(h.session, h.note)}
-          />
-        ) : (
-          <div className={styles.empty}>没有匹配的会话</div>
-        )}
+        {hits.length > 0 ? (
+          <>
+            <div className={styles.sec}>搜索结果</div>
+            <SidebarVirtualList
+              items={hits}
+              rowHeight={props.narrow ? 48 : 46}
+              scrollRef={scrollRef}
+              renderItem={(h) => row(h.session, h.note)}
+            />
+          </>
+        ) : null}
+        {contentHits.length > 0 || ftsLoading ? (
+          <>
+            <div className={styles.sec}>
+              {ftsLoading && contentHits.length === 0 ? "正在检索对话内容…" : "对话内容命中"}
+            </div>
+            {contentHits.map((h) => row(h.session, h.note))}
+          </>
+        ) : null}
+        {empty ? <div className={styles.empty}>没有匹配的会话</div> : null}
         {modal}
       </>
     );

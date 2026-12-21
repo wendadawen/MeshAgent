@@ -1,6 +1,39 @@
 // 仅给已发布、不可变的列表建索引，批内草稿不进入缓存。
 import { shallow } from "zustand/vanilla/shallow";
-import type { Session, ProviderKind } from "./types";
+import type { NotifyTarget } from "../bridge/interface";
+import { cleanId } from "./format";
+import type { Alert, ProviderKind, Session } from "./types";
+
+export function buildAlertTarget(
+  hubId: string | null,
+  sessionId: string,
+  kind: Alert["kind"],
+  ids: { turnId?: string; requestId?: string },
+): NotifyTarget | undefined {
+  const cleanHub = cleanId(hubId);
+  const cleanSession = cleanId(sessionId);
+  if (!cleanHub || !cleanSession) return undefined;
+  const turnId = cleanId(ids.turnId);
+  const requestId = cleanId(ids.requestId);
+  return {
+    hubId: cleanHub,
+    sessionId: cleanSession,
+    kind,
+    ...(turnId ? { turnId } : {}),
+    ...(requestId ? { requestId } : {}),
+  };
+}
+
+/** 未实测的水位事件不覆盖已用量，且只在上限为正时更新上限，避免闪成 0/0。 */
+export function applyContextWatermark(
+  session: Session,
+  ev: { used: number; limit: number; measured?: boolean },
+): Session {
+  const used = ev.measured === false ? session.context_used : ev.used;
+  const limit = ev.measured === false && ev.limit <= 0 ? session.context_limit : ev.limit;
+  if (used === session.context_used && limit === session.context_limit) return session;
+  return { ...session, context_used: used, context_limit: limit };
+}
 
 const positions = new WeakMap<readonly Session[], ReadonlyMap<string, number>>();
 function sessionPositions(sessions: readonly Session[]) {

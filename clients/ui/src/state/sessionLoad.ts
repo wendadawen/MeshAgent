@@ -5,6 +5,7 @@ import { applyCollabTurnUpdated, commitCollabSnapshot } from "./collaboration";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { errorText, reportError, toError, unexpected } from "./errors";
 import { readTimelineCache, scheduleTimelineCacheWrite } from "./offlineCache";
+import { setQueueHeld } from "./queueMeta";
 import { expectReply } from "./rpc";
 import { loadingBuffers, resumeVisibleTimeline, useMesh, type LoadingBuffer } from "./store";
 import {
@@ -122,6 +123,9 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
         sessionId,
         buffer.events.filter((e) => e.event.type !== "collab_turn_updated" && e.seq > detailSeq),
       );
+      if (!hasLiveQueue) {
+        setQueueHeld(sessionId, Boolean(detail.queue_held && detail.queue.length > 0));
+      }
       useMesh.setState((s) => {
         const merged = pruneTimelines({ ...s.timelines, [sessionId]: timeline }, s.activeId);
         const { [sessionId]: _errCleared, ...restErrors } = s.sessionLoadErrors;

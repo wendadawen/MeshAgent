@@ -51,6 +51,7 @@ export type {
   Session,
   SessionProcessEntry,
   SessionProcessInfo,
+  SessionSearchHit,
   SessionStats,
   SessionStatus,
   StreamChannel,

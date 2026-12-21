@@ -1,0 +1,207 @@
+/* 无缝贴合输入舱顶部的排队托盘：顶部圆角与输入舱自然融为一体，不占额外缝隙。 */
+
+.tray {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: -1px;
+  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+  background: var(--color-surface-sub);
+  box-shadow: inset 0 0 0 1px var(--color-line);
+  overflow: hidden;
+  animation: tray-in 0.16s var(--ease);
+}
+
+.trayHeld {
+  background: var(--color-warn-soft);
+  box-shadow: inset 0 0 0 1px var(--color-warn-ring);
+}
+
+@keyframes tray-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: 28px;
+  padding: 3px 8px 3px 12px;
+  border-bottom: 1px solid var(--color-line);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.headLeft {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.headTitle {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trayHeld .headTitle {
+  color: var(--color-warn-fg);
+}
+
+.headRight {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.resumeBtn {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: var(--radius-full);
+  background: var(--color-primary-bg);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  color: var(--color-on-primary);
+  transition: background 0.14s var(--ease);
+}
+
+.resumeBtn:disabled {
+  opacity: 0.45;
+}
+
+.mobileToggle {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-2);
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  max-height: 152px;
+  overflow-y: auto;
+}
+
+.listCollapsedMobile {
+  display: flex;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 2px 6px 2px 12px;
+  font-size: var(--fs-sm);
+  color: var(--color-text-2);
+}
+
+.row + .row {
+  border-top: 1px solid var(--color-line);
+}
+
+.rowEdit {
+  padding: 3px 6px 3px 10px;
+  background: var(--color-surface);
+}
+
+.ico {
+  flex: none;
+  color: var(--color-text-4);
+}
+
+.heldIco {
+  flex: none;
+  color: var(--color-warn-fg);
+}
+
+.text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.imgBadge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--color-active);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.acts {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 1px;
+}
+
+.editInput {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-sub);
+  box-shadow: inset 0 0 0 1px var(--color-accent-ring);
+  font-size: var(--fs-sm);
+  color: var(--color-text);
+}
+
+.editInput::placeholder {
+  color: var(--color-text-4);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .resumeBtn:hover:not(:disabled) {
+    background: var(--color-primary-hover);
+  }
+}
+
+@media (max-width: 959px) {
+  .mobileToggle {
+    display: inline-flex;
+  }
+
+  .listCollapsedMobile {
+    display: none;
+  }
+
+  .row {
+    min-height: 36px;
+    padding: 2px 4px 2px 10px;
+  }
+}
+
+@media (max-width: 959px), (pointer: coarse) {
+  .editInput {
+    height: 30px;
+    font-size: var(--fs-input-touch);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tray {
+    animation: none;
+  }
+}

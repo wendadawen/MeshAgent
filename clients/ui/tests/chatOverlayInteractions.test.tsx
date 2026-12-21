@@ -474,9 +474,9 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
       drafts: { [session.id]: { text: "", images: [] } },
     });
     const comp = render(<Composer session={session} />);
-    const recallBtn = comp.container.querySelector('button[title="撤回并编辑"]')!;
-    fireEvent.click(recallBtn);
-    fireEvent.click(recallBtn);
+    const deleteBtn = comp.container.querySelector('button[title="删除排队消息"]')!;
+    fireEvent.click(deleteBtn);
+    fireEvent.click(deleteBtn);
     expect(cancelSpy).toHaveBeenCalledTimes(1);
     await act(async () => {
       cancelGate.resolve(queuedItem);

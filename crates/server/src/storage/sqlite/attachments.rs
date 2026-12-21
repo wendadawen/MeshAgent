@@ -154,7 +154,7 @@ fn event_has_image(event: &Event, pred: impl Fn(&ImageAttachment) -> bool) -> bo
         Event::UserMessage { images, .. } | Event::UserSteered { images, .. } => {
             images.iter().any(&pred)
         }
-        Event::QueueUpdated { queue } => queue.iter().any(|item| item.images.iter().any(&pred)),
+        Event::QueueUpdated { queue, .. } => queue.iter().any(|item| item.images.iter().any(&pred)),
         _ => false,
     }
 }
@@ -165,7 +165,7 @@ fn visit_event_images_mut<E>(
 ) -> Result<bool, E> {
     match event {
         Event::UserMessage { images, .. } | Event::UserSteered { images, .. } => f(images),
-        Event::QueueUpdated { queue } => {
+        Event::QueueUpdated { queue, .. } => {
             let mut changed = false;
             for item in queue {
                 if f(&mut item.images)? {

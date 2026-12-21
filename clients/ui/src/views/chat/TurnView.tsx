@@ -12,14 +12,15 @@ import {
   type FadeState,
   type ToolGroupItem,
 } from "../../components/ToolCard";
-import { tick, toolDuration } from "../../state/format";
+import { compactDuration, tick, toolDuration } from "../../state/format";
 import { handleMarkdownLink } from "../../state/linkRouter";
 import { assistantReplyText } from "../../state/timelineHelpers";
 import { useMesh } from "../../state/store";
 import type { Part, ProviderKind, ToolPart, TurnEntry } from "../../state/types";
-import { writeClipboard } from "../../state/ui";
+import { openLightbox, writeClipboard } from "../../state/ui";
 import { useNow, useSmoothText } from "../hooks";
 import { UserMessage } from "./UserMessage";
+import { TurnChangesBar } from "./TurnChangesBar";
 import { TurnFooter } from "./TurnFooter";
 import dockStyles from "./DecisionDock.module.css";
 import styles from "./Flow.module.css";
@@ -138,6 +139,10 @@ export const TurnView = memo(function TurnView(props: {
     [foldable, turn.parts],
   );
   const summary = useMemo(() => (tools.length ? toolSummary(tools) : null), [tools]);
+  const stepMeta = useMemo(() => {
+    const dur = turn.durationMs !== null ? `已耗时 ${compactDuration(turn.durationMs)}` : null;
+    return [dur, summary?.breakdown].filter(Boolean).join(" · ");
+  }, [turn.durationMs, summary]);
 
   const stepParts = useMemo(
     () =>
@@ -200,9 +205,7 @@ export const TurnView = memo(function TurnView(props: {
         >
           <Icon name={expanded ? "chevD" : "chevR"} size={13} />
           <span>{expanded ? "收起执行过程" : (summary?.title ?? "查看执行过程")}</span>
-          {summary && !expanded ? (
-            <span className={styles.stepsMeta}>{summary.breakdown}</span>
-          ) : null}
+          {stepMeta && !expanded ? <span className={styles.stepsMeta}>{stepMeta}</span> : null}
         </button>
       ) : null}
       {foldable && showSteps && stepParts.length > 0 ? (
@@ -245,6 +248,7 @@ export const TurnView = memo(function TurnView(props: {
           </div>
         ),
       )}
+      {!live ? <TurnChangesBar sessionId={props.sessionId} parts={turn.parts} /> : null}
       <TurnFooter
         sessionId={props.sessionId}
         sessionProvider={props.sessionProvider}
@@ -383,7 +387,13 @@ const LiveMarkdown = memo(function LiveMarkdown(props: {
     [props.sessionId],
   );
   return (
-    <Markdown text={shown} streaming={props.live} onOpenLink={openLink} onCopy={writeClipboard} />
+    <Markdown
+      text={shown}
+      streaming={props.live}
+      onOpenLink={openLink}
+      onPreviewImage={openLightbox}
+      onCopy={writeClipboard}
+    />
   );
 });
 

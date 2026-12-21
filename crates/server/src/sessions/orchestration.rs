@@ -193,6 +193,7 @@ impl SessionManager {
             context_limit: 0,
             auto_compact_threshold: None,
             process_alive: false,
+            pending_summary: None,
             created_at: now,
             updated_at: now,
         };
@@ -249,12 +250,13 @@ impl SessionManager {
         Ok(false)
     }
 
-    /// 由用户直接响应待处理审批请求（工具审批仅允许人裁决）。
+    /// 由用户直接响应待处理审批请求（工具审批仅允许人裁决）；拒绝时若附带简短说明，原子转为纠偏指令。
     pub async fn respond_approval(
         &self,
         session_id: &str,
         approval_id: &str,
         decision: ApprovalDecision,
+        reason: Option<String>,
     ) -> Result<(), SessionError> {
         let live = self.live_for(session_id).await?;
         live.touch().await;
@@ -280,6 +282,7 @@ impl SessionManager {
             if state.pending.is_empty() && !state.has_blocking_questions() {
                 state.session.status = SessionStatus::Running;
             }
+            crate::sessions::pump_decisions::sync_pending_summary(&mut state);
             state.session.updated_at = now_ms();
             state.snapshot()
         };
@@ -292,7 +295,22 @@ impl SessionManager {
                 decision,
             }),
         )
-        .await
+        .await?;
+        if decision == ApprovalDecision::Deny
+            && let Some(note) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let steered = crate::sessions::turn::try_steer(&self.engine, &live, note, &[]).await?;
+            if !steered {
+                let _ = crate::sessions::turn::enqueue(
+                    &self.engine,
+                    &live,
+                    note.to_owned(),
+                    Vec::new(),
+                )
+                .await?;
+            }
+        }
+        Ok(())
     }
 
     /// 由用户直接回答待处理提问请求。
@@ -432,6 +450,7 @@ impl SessionManager {
                     state.session.status = SessionStatus::Running;
                 }
             }
+            crate::sessions::pump_decisions::sync_pending_summary(&mut state);
             state.session.updated_at = now_ms();
             state.snapshot()
         };
@@ -492,7 +511,7 @@ impl SessionManager {
             Self::check_owned_child(&live.inner.lock().await.session, parent_id)?;
             self.ensure_active_top_parent(parent_id).await?;
         }
-        let changed = {
+        let updated_snapshot = {
             let mut state = live.inner.lock().await;
             let mut hit = false;
             for item in &mut state.pending_questions {
@@ -501,18 +520,25 @@ impl SessionManager {
                     hit = true;
                 }
             }
-            hit
+            if hit {
+                crate::sessions::pump_decisions::sync_pending_summary(&mut state);
+                Some(state.snapshot())
+            } else {
+                None
+            }
         };
-        if changed {
-            engine::publish(
+        if let Some((rev, session)) = updated_snapshot {
+            live.persist_snapshot(
                 &self.engine,
-                Some(session_id),
-                Event::RequestEscalated {
+                rev,
+                &session,
+                Some(Event::RequestEscalated {
                     request_id: request_id.to_owned(),
-                },
+                }),
             )
             .await?;
+            return Ok(true);
         }
-        Ok(changed)
+        Ok(false)
     }
 }

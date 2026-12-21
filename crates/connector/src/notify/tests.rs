@@ -29,6 +29,7 @@ pub(super) fn session(id: &str, title: &str, parent_id: Option<&str>) -> Session
         context_limit: 0,
         auto_compact_threshold: None,
         process_alive: false,
+        pending_summary: None,
         created_at: 0,
         updated_at: 0,
     }
@@ -57,6 +58,7 @@ fn queue_ev(ids: &[&str]) -> Event {
                 queued_at: 1,
             })
             .collect(),
+        held: false,
     }
 }
 
@@ -80,6 +82,7 @@ pub(super) fn finish(turn_id: &str, ok: bool, interrupted: bool, detail: Option<
         model: None,
         provider: None,
         usage: None,
+        suppress_notify: false,
     }
 }
 

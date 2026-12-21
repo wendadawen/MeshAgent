@@ -54,6 +54,10 @@
   text-align: center;
 }
 
+.canvasZoom {
+  cursor: zoom-in;
+}
+
 .canvas svg {
   max-width: none;
   height: auto;

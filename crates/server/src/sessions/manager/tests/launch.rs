@@ -68,7 +68,7 @@ async fn queue_launch_failure_holds_queue_marks_error_and_lets_driver_be_reaped(
 
     // 停机屏障已立：收尾续跑在入库前即被拒绝（尚未提交任何轮次），不能静默卡死。
     m.engine.shutting_down.store(true, Ordering::SeqCst);
-    m.respond_approval(&sid, "ap-1", ApprovalDecision::Allow)
+    m.respond_approval(&sid, "ap-1", ApprovalDecision::Allow, None)
         .await?;
     wait_event(
         &mut rx,

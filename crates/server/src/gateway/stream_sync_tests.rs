@@ -29,7 +29,10 @@ fn oversized_queue_response_and_events_follow_frame_budget() {
         envelope: mk_env(47, None, event),
     };
     let bytes = fit_frame(
-        ev_frame(Event::QueueUpdated { queue: vec![msg] }),
+        ev_frame(Event::QueueUpdated {
+            queue: vec![msg],
+            held: false,
+        }),
         512,
         true,
     )
@@ -38,7 +41,7 @@ fn oversized_queue_response_and_events_follow_frame_budget() {
     let ServerFrame::Event { envelope } = serde_json::from_slice(&bytes).unwrap() else {
         unreachable!()
     };
-    let Event::QueueUpdated { queue } = envelope.event else {
+    let Event::QueueUpdated { queue, .. } = envelope.event else {
         unreachable!()
     };
     assert_eq!(envelope.seq, 47);
@@ -85,6 +88,7 @@ async fn child_session_heavy_body_events_are_skipped_while_control_and_top_level
         model: None,
         provider: None,
         usage: None,
+        suppress_notify: false,
     };
     let c_hi = mk_env(1, Some(&child.id), delta("hi"));
     let c_tool = mk_env(1, Some(&child.id), tool);

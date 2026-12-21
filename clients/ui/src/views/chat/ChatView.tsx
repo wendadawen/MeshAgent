@@ -243,6 +243,7 @@ function ChatScroll(props: {
   matchedKeys: ReadonlySet<string>;
   activeMatchKey: string | null;
 }) {
+  const hubId = useMesh((s) => s.hubId);
   const timeline = useTimeline(props.session.id);
   const connected = useMesh((s) => s.connection.state === "connected");
   const loadError = useMesh((s) => s.sessionLoadErrors[props.session.id] ?? null);
@@ -311,6 +312,7 @@ function ChatScroll(props: {
     connected,
     visible,
     narrow: props.narrow,
+    memoryKey: `${hubId ?? ""}:${props.session.id}`,
     activeMatchKey: props.activeMatchKey,
     notificationTarget,
     onLoadEarlier,

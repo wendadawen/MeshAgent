@@ -1,12 +1,7 @@
 // Hub 数据与界面状态的唯一仓库，以及把实时事件批量合并进仓库的入口。
 
 import { create } from "zustand";
-import type {
-  HubConnectionState,
-  HubEntry,
-  LocalHubStatus,
-  NotifyTarget,
-} from "../bridge/interface";
+import type { HubConnectionState, HubEntry, LocalHubStatus } from "../bridge/interface";
 import type { CollabChild, EventEnvelope } from "../protocol";
 import {
   applyCollabTurnUpdated,
@@ -16,8 +11,10 @@ import {
   type CollabTurnEventsState,
 } from "./collabModel";
 import type { HubDraftCache, NewChatDraft } from "./drafts";
-import { cleanId, isNarrowViewport, titleOf } from "./format";
+import { isNarrowViewport, titleOf } from "./format";
 import { EMPTY_MODEL_PREFS } from "./modelPrefs";
+import { clearAllPendingSends, consumePendingSend } from "./pendingSends";
+import { clearQueueHeld, setQueueHeld } from "./queueMeta";
 import {
   applyTimelineBatch,
   forgetTimelines,
@@ -26,7 +23,7 @@ import {
   resumeTimeline,
   touchTimeline,
 } from "./timelineCache";
-import { SessionBatch } from "./sessionIndex";
+import { applyContextWatermark, buildAlertTarget, SessionBatch } from "./sessionIndex";
 import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
 import type {
   ActiveNotificationTarget,
@@ -377,8 +374,11 @@ export function resumeVisibleTimeline() {
 }
 
 useMesh.subscribe((s, prev) => {
-  if (s.hubId !== prev.hubId) forgetTimelines();
-  else if (s.timelines !== prev.timelines) forgetTimelines(s.timelines);
+  if (s.hubId !== prev.hubId) {
+    forgetTimelines();
+    clearQueueHeld();
+    clearAllPendingSends();
+  } else if (s.timelines !== prev.timelines) forgetTimelines(s.timelines);
   if (
     s.activeId !== prev.activeId ||
     s.narrowView !== prev.narrowView ||
@@ -387,37 +387,6 @@ useMesh.subscribe((s, prev) => {
   )
     resumeVisibleTimeline();
 });
-
-function buildAlertTarget(
-  hubId: string | null,
-  sessionId: string,
-  kind: Alert["kind"],
-  ids: { turnId?: string; requestId?: string },
-): NotifyTarget | undefined {
-  const cleanHub = cleanId(hubId);
-  const cleanSession = cleanId(sessionId);
-  if (!cleanHub || !cleanSession) return undefined;
-  const turnId = cleanId(ids.turnId);
-  const requestId = cleanId(ids.requestId);
-  return {
-    hubId: cleanHub,
-    sessionId: cleanSession,
-    kind,
-    ...(turnId ? { turnId } : {}),
-    ...(requestId ? { requestId } : {}),
-  };
-}
-
-/** 未实测的水位事件不覆盖已用量，且只在上限为正时更新上限，避免闪成 0/0。 */
-function applyContextWatermark(
-  session: Session,
-  ev: { used: number; limit: number; measured?: boolean },
-): Session {
-  const used = ev.measured === false ? session.context_used : ev.used;
-  const limit = ev.measured === false && ev.limit <= 0 ? session.context_limit : ev.limit;
-  if (used === session.context_used && limit === session.context_limit) return session;
-  return { ...session, context_used: used, context_limit: limit };
-}
 
 /** 把一批实时事件合并进仓库，返回其中值得提醒用户的动静。 */
 export function ingest(batch: EventEnvelope[]): Alert[] {
@@ -433,6 +402,7 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
   }
   if (regular.length === 0) return alerts;
   const activeHubId = useMesh.getState().hubId;
+  const consumedPending: Array<{ sid: string; text: string; imageCount: number }> = [];
   for (const env of regular) {
     if (
       env.event.type === "session_updated" &&
@@ -517,8 +487,11 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         if (pending) pending.push(env);
         else bySession.set(sid, [env]);
       }
-      if (ev.type === "queue_updated") {
+      if (ev.type === "user_message") {
+        consumedPending.push({ sid, text: ev.text, imageCount: ev.images.length });
+      } else if (ev.type === "queue_updated") {
         queues = { ...queues, [sid]: ev.queue };
+        setQueueHeld(sid, Boolean(ev.held && ev.queue.length > 0));
       } else if (ev.type === "context_updated") {
         const session = batchSessions.get(sid);
         if (session) batchSessions.upsert(applyContextWatermark(session, ev));
@@ -531,7 +504,8 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         if (
           !ev.interrupted &&
           !isCollabChild(batchSessions.sessions, collabs, sid, batchSessions.get) &&
-          (!ev.ok || (!queues[sid]?.length && !batchSessions.hasBusyChild(sid)))
+          (!ev.ok ||
+            (!ev.suppress_notify && !queues[sid]?.length && !batchSessions.hasBusyChild(sid)))
         ) {
           pushAlert(sid, ev.ok ? "done" : "failed", ev.error, { turnId: ev.turn_id });
         }
@@ -590,6 +564,9 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       pendingVersion,
     };
   });
+  for (const item of consumedPending) {
+    consumePendingSend(item.sid, item.text, item.imageCount);
+  }
   return alerts;
 }
 

@@ -10,6 +10,7 @@ import { memorySize, titleOf } from "../../state/format";
 import { useTaskOwnerIds } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { BgTaskInfo, Session, SessionProcessEntry } from "../../state/types";
+import { copyText } from "../../state/ui";
 import {
   killSessionProcess,
   listBgTasks,
@@ -18,6 +19,7 @@ import {
   stopBgTask,
 } from "../../state/workspace";
 import { useConfirmAction, useNow } from "../hooks";
+import { openLocalUrlInWebTab } from "./openWebUrl";
 import { TaskLog } from "./TaskLog";
 import {
   bgTimingText,
@@ -299,14 +301,28 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
       () => liveRef.current.refreshTree(),
     );
 
+  const openPort = (port: number) => {
+    const key = `port:${port}`;
+    if (!connected || busyKeys.includes(key)) return;
+    setBusyKeys((cur) => (cur.includes(key) ? cur : [...cur, key]));
+    void openLocalUrlInWebTab(session.id, `http://127.0.0.1:${port}`).finally(() => {
+      if (guard.isMounted()) setBusyKeys((cur) => cur.filter((k) => k !== key));
+    });
+  };
+
   const userProcs = useMemo(() => list.filter((p) => !isInternalInfraProcess(p.command)), [list]);
   const hiddenInternalCount = list.length - userProcs.length;
   const visibleProcs = showInternal ? list : userProcs;
+  const listeningPortCount = useMemo(
+    () => visibleProcs.reduce((sum, p) => sum + (p.listening_ports?.length ?? 0), 0),
+    [visibleProcs],
+  );
   const depths = useMemo(() => processDepths(visibleProcs), [visibleProcs]);
 
   const summaryParts: string[] = [];
   if (runningBgCount > 0) summaryParts.push(`${runningBgCount} 个运行中`);
   if (treeOpen && visibleProcs.length > 0) summaryParts.push(`${visibleProcs.length} 个进程`);
+  if (treeOpen && listeningPortCount > 0) summaryParts.push(`${listeningPortCount} 个端口`);
   const summaryText = summaryParts.length > 0 ? summaryParts.join(" · ") : "后台任务";
 
   return (
@@ -482,6 +498,37 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
                           </button>
                         ) : null}
                       </div>
+                      {p.listening_ports && p.listening_ports.length > 0 ? (
+                        <div className={styles.portRow}>
+                          {p.listening_ports.map((port) => {
+                            const url = `http://127.0.0.1:${port}`;
+                            const opening = busyKeys.includes(`port:${port}`);
+                            return (
+                              <span key={port} className={styles.portChip}>
+                                <button
+                                  type="button"
+                                  className={styles.portOpen}
+                                  disabled={!connected || opening}
+                                  title={`在工作区网页打开 ${url}`}
+                                  onClick={() => openPort(port)}
+                                >
+                                  <Icon name="globe" size={11} />
+                                  <span>{opening ? "打开中…" : `:${port}`}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className={styles.portCopy}
+                                  title={`复制 ${url}`}
+                                  aria-label={`复制 ${url}`}
+                                  onClick={() => void copyText(url, `已复制 ${url}`)}
+                                >
+                                  <Icon name="copy" size={10} />
+                                </button>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      ) : null}
                       {expanded ? (
                         <div className={styles.procDetail}>
                           <div className={styles.procMeta}>

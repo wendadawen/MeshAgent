@@ -36,6 +36,7 @@ fn sample_session(id: &str, parent_id: Option<&str>) -> Session {
         context_limit: 0,
         auto_compact_threshold: None,
         process_alive: false,
+        pending_summary: None,
         created_at: 100,
         updated_at: 100,
     }

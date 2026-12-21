@@ -31,6 +31,7 @@ import {
   listCdpTargets,
   onWorkspaceEvent,
 } from "../../state/workspace";
+import { CollaborationTab } from "../chat/Collaboration";
 import { FilesTab } from "./FilesTab";
 import { GitTab } from "./GitTab";
 import { TasksTab } from "./TasksTab";
@@ -54,6 +55,15 @@ const Panel = memo(
     const hubId = useMesh((s) => s.hubId);
     const connected = useMesh((s) => s.connection.state === "connected");
     const panelMaximized = usePrefs((s) => s.panelMaximized);
+    const childCount = useMesh((s) => {
+      if (session.parent_id) return 0;
+      const fromCollab = s.collabs[session.id]?.length ?? 0;
+      let fromSessions = 0;
+      for (const x of s.sessions) {
+        if (x.parent_id === session.id) fromSessions += 1;
+      }
+      return Math.max(fromCollab, fromSessions);
+    });
     const maxShortcut = capabilities().platform === "macos" ? "⌘⌥E" : "Ctrl+Alt+E";
     const rootOwnerId = session.parent_id ?? session.id;
     const activeDynRef = useRef<HTMLDivElement | null>(null);
@@ -89,8 +99,13 @@ const Panel = memo(
       ["files", "文件"],
       ...(session.cwd ? [["git", "Git"] as [string, string]] : []),
       ["tasks", "任务"],
+      ...(!session.parent_id && childCount > 0 ? [["collab", "协作"] as [string, string]] : []),
     ];
-    const tab = panel.tab === "git" && !session.cwd ? "files" : panel.tab;
+    const tab =
+      (panel.tab === "git" && !session.cwd) ||
+      (panel.tab === "collab" && (session.parent_id || childCount === 0))
+        ? "files"
+        : panel.tab;
     const dynamic = panel.tabs.find((t) => t.id === tab);
     if (!dynamic) visitedRef.current.add(tab);
     const visited = visitedRef.current;
@@ -381,6 +396,11 @@ const Panel = memo(
           {visited.has("tasks") ? (
             <div hidden={Boolean(dynamic) || tab !== "tasks"} className={styles.tabPane}>
               <TasksTab key={session.id} session={session} active={!dynamic && tab === "tasks"} />
+            </div>
+          ) : null}
+          {!session.parent_id && childCount > 0 && visited.has("collab") ? (
+            <div hidden={Boolean(dynamic) || tab !== "collab"} className={styles.tabPane}>
+              <CollaborationTab key={session.id} session={session} />
             </div>
           ) : null}
           {dynamic ? (

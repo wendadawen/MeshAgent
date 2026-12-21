@@ -63,4 +63,8 @@ auto_compact_threshold?: number,
 /**
  * 当前会话在 Hub 后台是否持有存活的常驻 CLI 子进程（纯运行态，不落盘）。
  */
-process_alive: boolean, created_at: number, updated_at: number, };
+process_alive: boolean, 
+/**
+ * 当前会话待处理审批或提问的一句话摘要（纯运行态，供侧栏与收件箱快速辨识，不落盘）。
+ */
+pending_summary?: string, created_at: number, updated_at: number, };

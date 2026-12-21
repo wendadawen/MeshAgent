@@ -140,6 +140,7 @@ fn session_detail_populates_queue_and_active_collab_children() {
         events: Vec::new(),
         has_more: false,
         queue,
+        queue_held: false,
         pending_approvals: Vec::new(),
         pending_questions: Vec::new(),
         stats: None,
@@ -173,6 +174,66 @@ fn session_detail_populates_queue_and_active_collab_children() {
         send(&n, "h1", 3, Some("p1"), finish("t2", true, false, None)),
         vec![note("主会话", "已完成")]
     );
+}
+
+#[test]
+fn cross_device_read_dismisses_info_and_desktop_presence_suppresses_done() {
+    use super::{NotifyTarget, NotifyTargetKind};
+    use mesh_protocol::Event;
+
+    let n = NotifyEngine::new();
+    let mut suppressed = finish("t-sup", true, false, None);
+    if let Event::TurnFinished {
+        suppress_notify, ..
+    } = &mut suppressed
+    {
+        *suppress_notify = true;
+    }
+    assert!(send(&n, "h1", 1, Some("s1"), suppressed).is_empty());
+
+    // 登记一条普通完成通知和一条审批通知；跨端已读仅撤回完成提醒，保留未决审批。
+    let (done_id, _) = n.register_sent_target(
+        NotifyTarget::new("h1", Some("s1"), NotifyTargetKind::Done, Some("t1"), None).unwrap(),
+    );
+    let (ap_id, _) = n.register_sent_target(
+        NotifyTarget::new(
+            "h1",
+            Some("s2"),
+            NotifyTargetKind::Approval,
+            None,
+            Some("a1"),
+        )
+        .unwrap(),
+    );
+    let mut read_s1 = session("s1", "主会话", None);
+    read_s1.unread = false;
+    let dismissed = n.dismissals_for_envelope(
+        "h1",
+        &super::tests::env(
+            2,
+            Some("s1"),
+            Event::SessionUpdated {
+                session: Box::new(read_s1),
+            },
+        ),
+    );
+    assert_eq!(dismissed, vec![done_id]);
+    let mut read_s2 = session("s2", "待审批", None);
+    read_s2.unread = false;
+    assert!(
+        n.dismissals_for_envelope(
+            "h1",
+            &super::tests::env(
+                3,
+                Some("s2"),
+                Event::SessionUpdated {
+                    session: Box::new(read_s2),
+                },
+            ),
+        )
+        .is_empty()
+    );
+    assert_eq!(n.dismiss_session("h1", "s2"), vec![ap_id]);
 }
 
 #[tokio::test]
@@ -292,7 +353,10 @@ fn archived_catchup_and_live_facts_win_over_late_rpc() {
         "h",
         6,
         Some("p"),
-        Event::QueueUpdated { queue: Vec::new() },
+        Event::QueueUpdated {
+            queue: Vec::new(),
+            held: false,
+        },
     );
     let late = Reply::SessionDetail {
         session: Box::new(session("p", "父会话", None)),
@@ -304,6 +368,7 @@ fn archived_catchup_and_live_facts_win_over_late_rpc() {
             images: vec![],
             queued_at: 0,
         }],
+        queue_held: false,
         pending_approvals: vec![],
         pending_questions: vec![],
         stats: Some(SessionStats {

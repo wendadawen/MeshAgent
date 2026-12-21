@@ -139,6 +139,7 @@ pub(super) async fn publish_turn_finished(
         model: Some(finished.model_label.clone()),
         provider: Some(finished.provider),
         usage,
+        suppress_notify: false,
     };
     let status = if interrupted {
         CollabTurnStatus::Interrupted

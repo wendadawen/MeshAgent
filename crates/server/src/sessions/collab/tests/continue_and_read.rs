@@ -429,7 +429,12 @@ async fn all_eight_turns_handled_triggers_zero_wakeup_and_bounds_driver_prompt()
 
     // 主会话恢复空闲：4 项 8 轮已全部处理，额外唤醒必须为 0 且不进 system_queue。
     h.manager
-        .respond_approval(&parent_id, "ap-1", mesh_protocol::ApprovalDecision::Allow)
+        .respond_approval(
+            &parent_id,
+            "ap-1",
+            mesh_protocol::ApprovalDecision::Allow,
+            None,
+        )
         .await?;
     wait_turn_finished(&mut rx, &parent_id, None).await?;
     let sent_before = h.sent.lock().await.len();

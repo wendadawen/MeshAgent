@@ -65,7 +65,7 @@ async fn approval_and_interrupt_hold_queue() -> TestResult {
     assert_eq!(pending.session.status, SessionStatus::WaitingApproval);
     assert_eq!(pending.pending_approvals.len(), 1);
     manager
-        .respond_approval(&session.id, "ap-1", ApprovalDecision::Allow)
+        .respond_approval(&session.id, "ap-1", ApprovalDecision::Allow, None)
         .await?;
     wait_ok(&mut rx).await?;
     let done = manager.get_session_detail(&session.id, None).await?;
@@ -512,7 +512,7 @@ async fn codex_auto_compact_percent_lifecycle() -> TestResult {
     send_hold(m, &mut rx, &s.id, "hold").await?;
     // 运行中切回 m-a，旧轮收尾上报的 400_000 不得污染新模型窗口。
     m.set_model(&s.id, "m-a", None, None, None, None).await?;
-    m.respond_approval(&s.id, "ap-hold", ApprovalDecision::Allow)
+    m.respond_approval(&s.id, "ap-hold", ApprovalDecision::Allow, None)
         .await?;
     wait_ok(&mut rx).await?;
     assert_eq!(m.get_session(&s.id).await?.context_limit, 0);

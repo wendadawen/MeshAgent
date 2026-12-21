@@ -39,6 +39,7 @@ const WAKE_TONE_CLASS: Record<SystemWakeTone, string | undefined> = {
 export const UserMessage = memo(function UserMessage({
   entry,
   steer,
+  sending,
   searching,
   wakeKey,
   wakeOpen,
@@ -46,6 +47,7 @@ export const UserMessage = memo(function UserMessage({
 }: {
   entry: Draft & { ts: number };
   steer?: boolean;
+  sending?: boolean;
   searching?: boolean;
   wakeKey?: string;
   wakeOpen?: boolean;
@@ -109,14 +111,21 @@ export const UserMessage = memo(function UserMessage({
           <div className={styles.bubble}>{entry.text}</div>
         )
       ) : null}
-      <div className={styles.umeta}>
-        <span title={fullTime(entry.ts)}>{clock(entry.ts)}</span>
-        {entry.text ? (
-          <IconButton size="sm" title="复制" onClick={() => copyText(entry.text)}>
-            <Icon name="copy" size={12} />
-          </IconButton>
-        ) : null}
-      </div>
+      {sending ? (
+        <div className={wakeStyles.sending}>
+          <Icon name="spin" size={11} spin />
+          <span>发送中…</span>
+        </div>
+      ) : (
+        <div className={styles.umeta}>
+          <span title={fullTime(entry.ts)}>{clock(entry.ts)}</span>
+          {entry.text ? (
+            <IconButton size="sm" title="复制" onClick={() => copyText(entry.text)}>
+              <Icon name="copy" size={12} />
+            </IconButton>
+          ) : null}
+        </div>
+      )}
     </div>
   );
 });

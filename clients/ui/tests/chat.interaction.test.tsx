@@ -419,10 +419,10 @@ describe("ChatView & Sidebar core interactions", () => {
     expect(part?.kind === "approval" ? part.decision : null).toBe("allow");
     expect(part?.kind === "approval" ? part.by : null).toBe("human");
 
-    // 4. 排队消息点击「撤回并编辑」后，服务端撤回成功且文本与图片完整回填至输入框
+    // 4. 排队消息点击「删除排队消息」后，服务端取消排队且绝不覆盖输入框原有草稿
     const queuedItem = {
       id: "q1",
-      text: "待修改的排队消息",
+      text: "待删除的排队消息",
       images: [{ name: "a.png", mime_type: "image/png", data_base64: "AA==" }],
       queued_at: 100,
     };
@@ -437,13 +437,13 @@ describe("ChatView & Sidebar core interactions", () => {
       connection: testConnectedState("hub-1", "Hub"),
     });
     const comp = render(<Composer session={idleAlive} />);
-    const recallBtn = comp.container.querySelector('button[title="撤回并编辑"]');
-    expect(recallBtn).not.toBeNull();
-    if (recallBtn) fireEvent.click(recallBtn);
+    const deleteBtn = comp.container.querySelector('button[title="删除排队消息"]');
+    expect(deleteBtn).not.toBeNull();
+    if (deleteBtn) fireEvent.click(deleteBtn);
     await waitFor(() => {
       expect(cancelSpy).toHaveBeenCalledWith(idleAlive.id, "q1");
-      expect(useMesh.getState().drafts[idleAlive.id]?.text).toBe("待修改的排队消息\n原有草稿");
-      expect(useMesh.getState().drafts[idleAlive.id]?.images).toHaveLength(1);
+      expect(useMesh.getState().drafts[idleAlive.id]?.text).toBe("原有草稿");
+      expect(useMesh.getState().drafts[idleAlive.id]?.images).toHaveLength(0);
     });
     cancelSpy.mockRestore();
     comp.unmount();

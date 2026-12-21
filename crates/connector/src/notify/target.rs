@@ -345,6 +345,26 @@ impl SentTargetRing {
         ids
     }
 
+    /// 撤回指定会话当前展示的普通完成/失败提醒（保留该会话尚未处理的审批与提问）。
+    pub(super) fn dismiss_session_informational(
+        &mut self,
+        hub_id: &str,
+        session_id: &str,
+    ) -> Vec<i32> {
+        let mut ids = Vec::new();
+        for entry in &mut self.entries {
+            if entry.visible
+                && Self::is_informational(entry.target.kind)
+                && entry.target.hub_id == hub_id
+                && entry.target.session_id.as_deref() == Some(session_id)
+            {
+                entry.visible = false;
+                ids.push(entry.id);
+            }
+        }
+        ids
+    }
+
     /// 应用回到前台时一键撤回全部历史普通完成/失败提醒（保留其他会话尚未处理的审批与提问）。
     pub(super) fn dismiss_informational(&mut self) -> Vec<i32> {
         let mut ids = Vec::new();

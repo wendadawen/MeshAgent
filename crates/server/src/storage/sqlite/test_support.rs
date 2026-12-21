@@ -67,6 +67,7 @@ pub(super) fn sample_session(
         context_limit: 0,
         auto_compact_threshold: None,
         process_alive: false,
+        pending_summary: None,
         created_at: 1,
         updated_at,
     }
@@ -115,6 +116,7 @@ pub(super) fn turn_finished_event(turn_id: &str, provider: Option<ProviderKind>)
         model: None,
         provider,
         usage: None,
+        suppress_notify: false,
     }
 }
 

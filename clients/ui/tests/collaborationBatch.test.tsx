@@ -15,6 +15,7 @@ import {
 import * as connection from "../src/state/connection";
 import { ingest, useMesh } from "../src/state/store";
 import { ChatView } from "../src/views/chat/ChatView";
+import { Workspace } from "../src/views/workspace/Workspace";
 import { stubMatchMedia } from "./fixtures/stubs";
 import { testApprovalEvent, testEnvelope } from "./fixtures/domain";
 
@@ -289,7 +290,7 @@ describe("协作批次聚焦、历史收纳与单项停止", () => {
     await waitFor(() => expect(turnCalls).toHaveLength(4));
   });
 
-  it("全部子会话结清隐藏底部卡片后，主会话顶栏常驻入口仍可查看历史子会话、进入完整对话并一键返回主会话", async () => {
+  it("全部子会话结清后顶栏不再放突兀胶囊，可从会话信息跳入工作区「协作」标签回放历史并往返子会话", async () => {
     useMesh.setState({ collabs: {}, collabDirty: {}, collabTurnEvents: {}, timelines: {} });
     const bridge = createCollabMockBridge("collaboration");
     stopBoot = connection.startConnection(bridge);
@@ -322,15 +323,22 @@ describe("协作批次聚焦、历史收纳与单项停止", () => {
       }));
     });
 
-    render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
+    render(
+      <>
+        <ChatView narrow={false} collapsed={false} onExpand={() => {}} />
+        <Workspace narrow={false} />
+      </>,
+    );
     expect(screen.queryByRole("region", { name: "协作会话" })).toBeNull();
+    // 顶栏不再渲染独立的「子会话（4）」突兀胶囊。
+    expect(screen.queryByRole("button", { name: /子会话（4）/ })).toBeNull();
 
-    // 主会话顶栏常驻「子会话（4）」入口必须可见，点开即可看到全部跑过的子会话并展开回放。
-    const topBtn = screen.getByRole("button", { name: "子会话（4）" });
-    fireEvent.click(topBtn);
-    const pop = screen.getByRole("list", { name: "子会话列表" });
-    const row = pop.querySelector('[data-collab-child="s-collab-1"]');
-    if (!(row instanceof HTMLElement)) throw new Error("顶栏子会话弹层缺少已完成子会话 s-collab-1");
+    // 从「会话与额度」弹层里的「子会话 · 4 项」直达右侧工作区「协作」标签查看全部历史子会话。
+    fireEvent.click(screen.getByRole("button", { name: /会话与额度/ }));
+    fireEvent.click(screen.getByRole("button", { name: "4 项" }));
+    const list = await screen.findByRole("list", { name: "子会话列表" });
+    const row = list.querySelector('[data-collab-child="s-collab-1"]');
+    if (!(row instanceof HTMLElement)) throw new Error("工作区协作标签缺少已完成子会话 s-collab-1");
     fireEvent.click(within(row).getByRole("button", { name: /协议核对/ }));
     expect(within(row).getByRole("button", { name: /第 1 轮/ })).toBeTruthy();
 

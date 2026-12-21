@@ -12,6 +12,7 @@
   /* 整像素标准字阶。 */
   --fs-2xs: calc(11px * var(--fz));
   --fs-sm: calc(12px * var(--fz));
+  --fs-code: calc(12.5px * var(--fz));
   --fs-ui: calc(13px * var(--fz));
   --fs-body: calc(14px * var(--fz));
   --fs-lg: calc(16px * var(--fz));
@@ -33,13 +34,13 @@
   --space-7: 24px;
   --space-8: 32px;
 
-  /* 圆角阶梯（含此前缺失的 --radius-xs）。 */
-  --radius-xs: 4px;
-  --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 10px;
-  --radius-xl: 14px;
-  --radius-2xl: 16px;
+  /* 圆润现代圆角阶梯（贴合桌面与移动端的高级柔和质感）。 */
+  --radius-xs: 5px;
+  --radius-sm: 7px;
+  --radius-md: 9px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-2xl: 20px;
   --radius-full: 999px;
 
   /* 可拖动尺寸的当前值由偏好层写入，这里是默认值。 */
@@ -49,7 +50,7 @@
   --top-h: 48px;
   --macos-titlebar-h: 32px;
   --touch-target: 44px;
-  --read-w: 780px;
+  --read-w: 740px;
 
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
@@ -69,32 +70,38 @@
   --z-lightbox: 70;
   --z-toast: 80;
 
-  /* 亮色 4 阶表面深度：侧栏 #f7f7f8 → 主画布 #fcfcfc → 分组页底板 #f3f4f6 → 次级表面 #f2f2f5 → 浮层/卡片 #ffffff。 */
-  --color-bg-side: #f7f7f8;
-  --color-bg: #fcfcfc;
-  --color-bg-grouped: #f3f4f6;
-  --color-surface-sub: #f2f2f5;
+  /* 亮色纯净中性表面深度：温润灰侧栏 #f5f5f5 → 纯白主画布 #ffffff → 分组底板 #f4f4f5 → 次级表面 #f0f0f2 → 卡片 #ffffff。 */
+  --color-bg-side: #f5f5f5;
+  --color-bg: #ffffff;
+  --color-bg-grouped: #f4f4f5;
+  --color-surface-sub: #f0f0f2;
   --color-surface: #ffffff;
-  --color-surface-hover: #f4f4f6;
-  --color-hover: rgba(15, 15, 20, 0.045);
-  --color-active: rgba(15, 15, 20, 0.075);
+  --color-surface-hover: #f3f3f4;
+  --color-hover: rgba(10, 10, 10, 0.045);
+  --color-active: rgba(10, 10, 10, 0.075);
 
-  --color-text: #23252a;
-  --color-text-prose: #2d3038;
-  --color-text-2: #4a4d57;
-  --color-text-3: #646670;
-  --color-text-4: #6b6d77;
+  --color-text: #171717;
+  --color-text-prose: #262626;
+  --color-text-2: #525252;
+  --color-text-3: #737373;
+  --color-text-4: #8a8a8a;
 
-  --color-line: rgba(15, 15, 20, 0.08);
-  --color-line-strong: rgba(15, 15, 20, 0.14);
+  --color-line: rgba(10, 10, 10, 0.075);
+  --color-line-strong: rgba(10, 10, 10, 0.13);
 
-  --color-accent: #0a6cf0;
-  --color-accent-bg: #0a6cf0;
-  --color-accent-hover: #085ed4;
-  --color-accent-active: #0753bd;
+  /* 高对比单色主操作按钮（让蓝/橙/绿/红语义色克制而一眼可辨）。 */
+  --color-primary-bg: #171717;
+  --color-primary-hover: #2c2c2e;
+  --color-primary-active: #0a0a0a;
+  --color-on-primary: #ffffff;
+
+  --color-accent: #1a6ef0;
+  --color-accent-bg: #1a6ef0;
+  --color-accent-hover: #145dd1;
+  --color-accent-active: #0f4fb6;
   --color-on-accent: #ffffff;
-  --color-accent-soft: rgba(10, 108, 240, 0.09);
-  --color-accent-ring: rgba(10, 108, 240, 0.42);
+  --color-accent-soft: rgba(26, 110, 240, 0.085);
+  --color-accent-ring: rgba(26, 110, 240, 0.38);
 
   /* 提交图的主线与并行分支，亮暗主题保持相同色序。 */
   --git-blue: #0868cf;
@@ -132,62 +139,67 @@
   --syn-brk-2: #15803d;
   --syn-indent-guide: rgba(15, 15, 20, 0.085);
 
-  --color-bubble: #efefef;
-  --color-code-bg: #f4f4f7;
-  --color-term-bg: #f7f7f9;
-  --color-toast-bg: #18181b;
-  --color-toast-fg: #f4f4f6;
-  --color-scrim: rgba(20, 20, 24, 0.28);
+  --color-bubble: #f4f4f5;
+  --color-code-bg: #f8f8f9;
+  --color-term-bg: #f7f7f8;
+  --color-toast-bg: #171717;
+  --color-toast-fg: #f5f5f5;
+  --color-scrim: rgba(15, 15, 18, 0.24);
   /* 全屏摄影取景等恒定深色遮罩，亮暗主题下均保持深色避免白底白字。 */
-  --color-scrim-solid: #111113;
+  --color-scrim-solid: #111112;
   --color-lightbox: rgba(0, 0, 0, 0.78);
   --color-knob: #ffffff;
   --color-qr-bg: #ffffff;
-  --color-qr-fg: #111113;
+  --color-qr-fg: #111112;
 
   --vendor-agy: #3a6ee0;
   --vendor-codex: #0f9a76;
   --vendor-claude: #d0693f;
   --vendor-mock: #7b61ff;
 
-  /* 光学阴影与 1px 边缘厚度（零渐变硬件质感）。 */
-  --shadow-1: 0 1px 2px rgba(15, 15, 20, 0.05);
-  --shadow-control: 0 1px 2px rgba(15, 15, 20, 0.05), inset 0 -1px 0 rgba(15, 15, 20, 0.04);
-  --shadow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 1px 2px rgba(10, 108, 240, 0.24);
-  --shadow-primary-pressed: inset 0 1px 2px rgba(0, 0, 0, 0.2);
-  --shadow-float: 0 1px 2px rgba(15, 15, 20, 0.04), 0 6px 24px -6px rgba(15, 15, 20, 0.12);
-  --shadow-pop: 0 2px 6px rgba(15, 15, 20, 0.06), 0 16px 40px -8px rgba(15, 15, 20, 0.16);
-  --shadow-knob: 0 1px 3px rgba(15, 15, 20, 0.22);
+  /* 轻盈光学阴影与 1px 柔和边缘厚度。 */
+  --shadow-1: 0 1px 2px rgba(10, 10, 12, 0.045);
+  --shadow-control: 0 1px 2px rgba(10, 10, 12, 0.04), inset 0 -1px 0 rgba(10, 10, 12, 0.035);
+  --shadow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(10, 10, 12, 0.16);
+  --shadow-primary-pressed: inset 0 1px 2px rgba(0, 0, 0, 0.22);
+  --shadow-float: 0 1px 3px rgba(10, 10, 12, 0.04), 0 8px 28px -8px rgba(10, 10, 12, 0.1);
+  --shadow-pop: 0 2px 8px rgba(10, 10, 12, 0.05), 0 18px 44px -10px rgba(10, 10, 12, 0.15);
+  --shadow-knob: 0 1px 3px rgba(10, 10, 12, 0.2);
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  /* 暗色 4 阶深炭黑表面：侧栏 #0f1012 → 主画布 #141518 → 分组页底板 #0e0f12 → 次级表面 #1a1c20 → 浮层/卡片 #1d1f25。 */
-  --color-bg-side: #0f1012;
-  --color-bg: #141518;
-  --color-bg-grouped: #0e0f12;
-  --color-surface-sub: #1a1c20;
-  --color-surface: #22242a;
-  --color-surface-hover: #292c34;
+  /* 暗色零冷蓝纯中性深炭黑：侧栏 #111112 → 主画布 #161617 → 分组底板 #101011 → 次级表面 #1e1e20 → 浮层卡片 #232325。 */
+  --color-bg-side: #111112;
+  --color-bg: #161617;
+  --color-bg-grouped: #101011;
+  --color-surface-sub: #1e1e20;
+  --color-surface: #232325;
+  --color-surface-hover: #2b2b2e;
   --color-hover: rgba(255, 255, 255, 0.055);
   --color-active: rgba(255, 255, 255, 0.095);
 
-  --color-text: #eceef2;
-  --color-text-prose: #dcdfe6;
-  --color-text-2: #b2b6c0;
-  --color-text-3: #959aa6;
-  --color-text-4: #868c99;
+  --color-text: #f0f0f2;
+  --color-text-prose: #e2e2e5;
+  --color-text-2: #b4b4b8;
+  --color-text-3: #8e8e93;
+  --color-text-4: #76767c;
 
-  --color-line: rgba(255, 255, 255, 0.08);
-  --color-line-strong: rgba(255, 255, 255, 0.14);
+  --color-line: rgba(255, 255, 255, 0.075);
+  --color-line-strong: rgba(255, 255, 255, 0.13);
 
-  --color-accent: #4c94ff;
-  --color-accent-bg: #2869d9;
-  --color-accent-hover: #225cc2;
+  --color-primary-bg: #ececee;
+  --color-primary-hover: #ffffff;
+  --color-primary-active: #d4d4d8;
+  --color-on-primary: #141415;
+
+  --color-accent: #5b9dff;
+  --color-accent-bg: #2a6de0;
+  --color-accent-hover: #225cc4;
   --color-accent-active: #1c4ea8;
-  --color-accent-soft: rgba(76, 148, 255, 0.14);
-  --color-accent-ring: rgba(76, 148, 255, 0.52);
+  --color-accent-soft: rgba(91, 157, 255, 0.14);
+  --color-accent-ring: rgba(91, 157, 255, 0.48);
 
   --git-blue: #59a6ff;
   --git-gold: #ffbf44;
@@ -222,12 +234,12 @@
   --syn-brk-2: #98c379;
   --syn-indent-guide: rgba(255, 255, 255, 0.085);
 
-  --color-bubble: #23252b;
-  --color-code-bg: #111215;
-  --color-term-bg: #111215;
-  --color-toast-bg: #eceef2;
-  --color-toast-fg: #141518;
-  --color-scrim: rgba(0, 0, 0, 0.56);
+  --color-bubble: #232326;
+  --color-code-bg: #121213;
+  --color-term-bg: #121213;
+  --color-toast-bg: #f0f0f2;
+  --color-toast-fg: #141415;
+  --color-scrim: rgba(0, 0, 0, 0.54);
 
   --vendor-agy: #6f9bff;
   --vendor-codex: #37c39b;
@@ -261,4 +273,10 @@
 
 [data-vendor="mock"] {
   --vc: var(--vendor-mock);
+}
+
+@media (max-width: 959px) {
+  :root {
+    --top-h: 52px;
+  }
 }

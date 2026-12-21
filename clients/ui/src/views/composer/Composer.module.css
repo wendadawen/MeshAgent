@@ -1,46 +1,3 @@
-.queue {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-bottom: 8px;
-}
-
-.qchip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 32px;
-  padding: 0 4px 0 12px;
-  border-radius: var(--radius-lg);
-  background: var(--color-surface);
-  box-shadow:
-    var(--shadow-1),
-    0 0 0 1px var(--color-line);
-  font-size: var(--fs-sm);
-  color: var(--color-text-2);
-  animation: chip-in 0.2s var(--ease);
-}
-
-@keyframes chip-in {
-  from {
-    opacity: 0;
-    transform: scale(0.92);
-  }
-}
-
-.qIco {
-  flex: none;
-  color: var(--color-text-4);
-}
-
-.qText {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .box {
   position: relative;
   border-radius: var(--radius-2xl);
@@ -49,6 +6,11 @@
     var(--shadow-float),
     0 0 0 1px var(--color-line);
   transition: box-shadow 0.2s;
+}
+
+.boxWithQueue {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
 }
 
 .focus {
@@ -156,6 +118,20 @@
   margin-inline-start: auto;
 }
 
+.keyHint {
+  display: none;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
+  white-space: nowrap;
+  user-select: none;
+}
+
+@media (min-width: 960px) and (hover: hover) and (pointer: fine) {
+  .keyHint {
+    display: inline;
+  }
+}
+
 .modelAnchor {
   position: relative;
   display: flex;
@@ -229,8 +205,15 @@
 }
 
 .send {
-  background: var(--color-accent);
-  color: var(--color-on-accent);
+  background: var(--color-primary-bg);
+  color: var(--color-on-primary);
+  box-shadow: var(--shadow-primary);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .send:hover:not(:disabled) {
+    background: var(--color-primary-hover);
+  }
 }
 
 .send:active:not(:disabled),
@@ -375,31 +358,39 @@
     margin-bottom: 0;
   }
 
-  .qchip {
-    min-height: 34px;
-    padding: 2px 4px 2px 10px;
-  }
-
   .ctl {
     flex-wrap: nowrap;
-    gap: var(--space-1);
-    padding: 4px 8px 6px;
+    gap: 6px;
+    padding: 6px 10px 10px;
   }
 
   .tools {
     flex: 1 1 0;
-    gap: var(--space-1);
+    gap: 6px;
+  }
+
+  .tools > button {
+    width: 36px;
+    height: 36px;
+    border-radius: var(--radius-lg);
+  }
+
+  .tools > button > svg {
+    width: 20px;
+    height: 20px;
   }
 
   .chip {
     position: relative;
-    height: 28px;
-    min-height: 28px;
-    gap: 4px;
-    padding: 0 6px;
-    border-radius: var(--radius-md);
+    height: 36px;
+    min-height: 36px;
+    gap: 6px;
+    padding: 0 10px;
+    border-radius: var(--radius-lg);
     background: transparent;
     box-shadow: none;
+    font-size: var(--fs-ui);
+    font-weight: 500;
     color: var(--color-text-2);
   }
 
@@ -414,17 +405,24 @@
   .chip::before {
     content: "";
     position: absolute;
-    inset: -6px -2px;
+    inset: -4px -2px;
   }
 
   .perm {
-    width: 28px;
-    min-width: 28px;
+    width: 36px;
+    min-width: 36px;
+    height: 36px;
     justify-content: center;
     padding: 0;
+    border-radius: var(--radius-lg);
     background: transparent;
     box-shadow: none;
     color: var(--color-text-3);
+  }
+
+  .perm > svg {
+    width: 19px;
+    height: 19px;
   }
 
   .perm.chipAsk {
@@ -434,13 +432,29 @@
   .actions {
     flex-wrap: nowrap;
     margin-inline-start: auto;
-    gap: 6px;
+    gap: 8px;
+  }
+
+  .send,
+  .stop {
+    width: 38px;
+    height: 38px;
+  }
+
+  .send > svg {
+    width: 19px;
+    height: 19px;
+  }
+
+  .stop > svg {
+    width: 14px;
+    height: 14px;
   }
 
   .actions > button::before {
     content: "";
     position: absolute;
-    inset: -6px -3px;
+    inset: -4px -3px;
   }
 
   .grip,
@@ -449,15 +463,15 @@
   }
 
   .grow > textarea {
-    min-height: calc(var(--lh-input) + 11px);
-    max-height: min(calc(var(--lh-input) * 6 + 11px), 26dvh);
-    padding: 8px 12px 3px;
+    min-height: calc(var(--lh-input) + 14px);
+    max-height: min(calc(var(--lh-input) * 6 + 14px), 26dvh);
+    padding: 11px 14px 4px;
     font-size: var(--fs-body);
   }
 
   .box[data-empty="true"] .grow > textarea {
-    min-height: calc(var(--lh-input) + 10px);
-    padding: 8px 12px 2px;
+    min-height: calc(var(--lh-input) + 12px);
+    padding: 10px 14px 3px;
   }
 
   .mpop {

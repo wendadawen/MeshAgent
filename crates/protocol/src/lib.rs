@@ -26,8 +26,8 @@ pub use model::{
     DecisionActor, DirEntryInfo, ExternalMcpServer, HubSettings, ImageAttachment, LinkInfo,
     MAX_TURN_INFERENCES, ModelInfo, ModelPref, ModelPrefs, ModelSelection, PermissionMode,
     ProviderInfo, ProviderKind, ProviderQuota, QuestionItem, QuestionOption, QuestionRequest,
-    QueuedMessage, QuotaBucket, ServerInfo, Session, SessionProcessInfo, SessionStats,
-    SessionStatus, TurnInference, TurnUsage,
+    QueuedMessage, QuotaBucket, ServerInfo, Session, SessionProcessInfo, SessionSearchHit,
+    SessionStats, SessionStatus, TurnInference, TurnUsage,
 };
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 pub use workspace::{
@@ -52,10 +52,10 @@ mod ts_export {
         HubSettings, ImageAttachment, LinkInfo, ModelInfo, ModelPref, ModelPrefs, ModelSelection,
         PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionItem, QuestionOption,
         QuestionRequest, QueuedMessage, QuotaBucket, Reply, ServerInfo, Session,
-        SessionProcessEntry, SessionProcessInfo, SessionStats, SessionStatus, StreamChannel,
-        TurnInference, TurnKind, TurnUsage, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
-        WebControlHolder, WebControlState, WebDialogKind, WebFileChooserMode, WebPointerAction,
-        WebSelectOption,
+        SessionProcessEntry, SessionProcessInfo, SessionSearchHit, SessionStats, SessionStatus,
+        StreamChannel, TurnInference, TurnKind, TurnUsage, WebBrowserInfo, WebCdpInputEvent,
+        WebCdpNavAction, WebControlHolder, WebControlState, WebDialogKind, WebFileChooserMode,
+        WebPointerAction, WebSelectOption,
     };
 
     #[test]
@@ -94,6 +94,7 @@ mod ts_export {
             ProviderInfo,
             Session,
             SessionProcessInfo,
+            SessionSearchHit,
             ContextResetKind,
             ContextSample,
             SessionStats,

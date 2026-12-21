@@ -36,6 +36,7 @@ fn sample_session() -> Session {
         context_limit: 0,
         auto_compact_threshold: None,
         process_alive: true,
+        pending_summary: None,
     }
 }
 

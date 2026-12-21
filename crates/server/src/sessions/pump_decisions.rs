@@ -4,7 +4,48 @@ use mesh_protocol::{ApprovalRequest, Event, QuestionItem, QuestionRequest, Sessi
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{Engine, now_ms};
-use crate::sessions::live::{LiveSession, provider_err};
+use crate::sessions::live::{LiveSession, LiveState, provider_err};
+
+/// 根据当前挂起审批/提问刷新会话的一句话待处理摘要（纯运行态，不落盘）。
+pub(in crate::sessions) fn sync_pending_summary(state: &mut LiveState) {
+    state.session.pending_summary =
+        compute_pending_summary(&state.pending, &state.pending_questions);
+}
+
+fn compute_pending_summary(
+    pending: &[ApprovalRequest],
+    questions: &[QuestionRequest],
+) -> Option<String> {
+    if let Some(req) = pending.first() {
+        let tool = req.tool_name.trim();
+        let detail = compact_line(&req.summary, 64);
+        let text = match (tool.is_empty(), detail.is_empty()) {
+            (false, false) => format!("{tool} · {detail}"),
+            (false, true) => tool.to_owned(),
+            (true, false) => detail,
+            (true, true) => "等待确认".to_owned(),
+        };
+        return Some(text);
+    }
+    let q = questions.iter().find(|item| !item.awaiting_parent)?;
+    let line = compact_line(&q.summary(), 72);
+    Some(if line.is_empty() {
+        "等待回答".to_owned()
+    } else {
+        line
+    })
+}
+
+fn compact_line(raw: &str, max_chars: usize) -> String {
+    let joined = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = joined.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
 
 pub(super) async fn on_approval(
     engine: &Engine,
@@ -59,6 +100,7 @@ pub(super) async fn on_approval(
         }
         state.mark_wait_start();
         state.session.status = SessionStatus::WaitingApproval;
+        sync_pending_summary(&mut state);
         state.session.updated_at = now_ms();
         (state.snapshot(), request)
     };
@@ -111,6 +153,7 @@ pub(super) async fn on_question(
             state.mark_wait_start();
             state.session.status = SessionStatus::WaitingApproval;
         }
+        sync_pending_summary(&mut state);
         state.session.updated_at = now_ms();
         (state.snapshot(), request)
     };

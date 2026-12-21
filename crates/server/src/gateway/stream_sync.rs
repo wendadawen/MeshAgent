@@ -168,7 +168,7 @@ fn fit_frame(
             Err(err) if err.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) => {
                 match &mut frame {
                     ServerFrame::Event { envelope } => {
-                        if !retried && let Event::QueueUpdated { queue } = &mut envelope.event {
+                        if !retried && let Event::QueueUpdated { queue, .. } = &mut envelope.event {
                             for image in queue.iter_mut().flat_map(|msg| &mut msg.images) {
                                 image.data_base64.clear();
                             }

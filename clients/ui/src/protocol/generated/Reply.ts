@@ -24,6 +24,7 @@ import type { QueuedMessage } from "./QueuedMessage";
 import type { Session } from "./Session";
 import type { SessionProcessEntry } from "./SessionProcessEntry";
 import type { SessionProcessInfo } from "./SessionProcessInfo";
+import type { SessionSearchHit } from "./SessionSearchHit";
 import type { SessionStats } from "./SessionStats";
 import type { WebBrowserInfo } from "./WebBrowserInfo";
 import type { WebControlState } from "./WebControlState";
@@ -35,11 +36,15 @@ export type Reply = { "type": "ok" } | { "type": "hub_settings" } & HubSettings 
 /**
  * 当前目录可浏览但不能用于新建会话时，给出原因。
  */
-selection_error?: string, } | { "type": "sessions", sessions: Array<Session>, } | { "type": "session" } & Session | { "type": "pending", approvals: Array<ApprovalRequest>, questions: Array<QuestionRequest>, } | { "type": "collab_snapshot", collab: Array<CollabChild>, } | { "type": "session_history_page", events: Array<EventEnvelope>, has_more: boolean, } | { "type": "session_detail", session: Session, events: Array<EventEnvelope>, 
+selection_error?: string, } | { "type": "sessions", sessions: Array<Session>, } | { "type": "search_sessions", hits: Array<SessionSearchHit>, } | { "type": "session" } & Session | { "type": "pending", approvals: Array<ApprovalRequest>, questions: Array<QuestionRequest>, } | { "type": "collab_snapshot", collab: Array<CollabChild>, } | { "type": "session_history_page", events: Array<EventEnvelope>, has_more: boolean, } | { "type": "session_detail", session: Session, events: Array<EventEnvelope>, 
 /**
  * 是否还有更早的历史事件可继续向前翻页。
  */
-has_more: boolean, queue: Array<QueuedMessage>, pending_approvals: Array<ApprovalRequest>, pending_questions: Array<QuestionRequest>, 
+has_more: boolean, queue: Array<QueuedMessage>, 
+/**
+ * 排队队列当前是否处于搁置态（需用户点击继续或发新消息解除）。
+ */
+queue_held?: boolean, pending_approvals: Array<ApprovalRequest>, pending_questions: Array<QuestionRequest>, 
 /**
  * 会话权威全量统计与上下文变化曲线（仅首次加载最新页时下发，向前翻页为空）。
  */

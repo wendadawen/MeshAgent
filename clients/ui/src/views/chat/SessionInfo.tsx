@@ -1,6 +1,6 @@
 // 会话信息弹层：分为「上下文与会话」与「官方额度」两大区块，信息紧凑克制。
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { ContextChart } from "../../components/ContextChart";
 import { Icon } from "../../components/Icon";
@@ -8,6 +8,7 @@ import { useMountedRef, useSubmitLock } from "../../components/asyncHooks";
 import { Button, ProgressBar, StatusDot } from "../../components/controls";
 import { MenuSep } from "../../components/overlays";
 import { compact, selectSession } from "../../state/actions";
+import { EMPTY_COLLAB, summarizeCollab } from "../../state/collaboration";
 import {
   formatCacheSummary,
   fullTime,
@@ -26,7 +27,7 @@ import { isBusy, useModels, useSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { EMPTY_TIMELINE } from "../../state/timeline";
 import type { Session } from "../../state/types";
-import { copyText } from "../../state/ui";
+import { copyText, openWorkspaceTab } from "../../state/ui";
 import { useNow } from "../hooks";
 import { QuotaPopover } from "./QuotaPopover";
 import { contextPercent, contextText } from "./TopBar";
@@ -50,6 +51,26 @@ function IdleCountdown(props: {
         ? "运行中"
         : idleCountdownText(props.status, props.lastActiveAt, now, props.idleMinutes, "compact")}
     </>
+  );
+}
+
+const PROMPT_CACHE_WINDOW_MS = 5 * 60_000;
+
+function PromptCacheRow(props: { finishedAt: number | null }) {
+  const { finishedAt } = props;
+  const now = useNow(finishedAt !== null ? 1000 : null);
+  if (finishedAt === null) return null;
+  const leftMs = PROMPT_CACHE_WINDOW_MS - (now - finishedAt);
+  if (leftMs <= 0) return null;
+  const secs = Math.ceil(leftMs / 1000);
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return (
+    <Row label="缓存保鲜">
+      <span className={styles.mono}>
+        剩余 {mins > 0 ? `${mins}m ${String(rem).padStart(2, "0")}s` : `${rem}s`}
+      </span>
+    </Row>
   );
 }
 
@@ -84,7 +105,32 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
       };
     }),
   );
+  // 提取 Claude 最近一次带 Prompt Cache 回合的完成时间（纯原始值，避免破坏 selector 稳定引用）。
+  const lastCacheFinishedAt = useMesh((s) => {
+    if (session.provider !== "claude") return null;
+    const entries = s.timelines[session.id]?.entries;
+    if (!entries) return null;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const e = entries[i];
+      if (e?.kind !== "turn" || e.finishedAt === null) continue;
+      if ((e.usage?.cache_read_tokens ?? 0) > 0 || (e.usage?.cache_creation_tokens ?? 0) > 0) {
+        return e.finishedAt;
+      }
+      break;
+    }
+    return null;
+  });
   const parent = useSession(session.parent_id);
+  const collabChildren = useMesh((s) =>
+    !session.parent_id ? (s.collabs[session.id] ?? EMPTY_COLLAB) : EMPTY_COLLAB,
+  );
+  const sessionChildCount = useMesh((s) =>
+    !session.parent_id
+      ? s.sessions.reduce((n, x) => n + (x.parent_id === session.id ? 1 : 0), 0)
+      : 0,
+  );
+  const childCount = Math.max(collabChildren.length, sessionChildCount);
+  const collabStats = useMemo(() => summarizeCollab(collabChildren), [collabChildren]);
   const proc = useMesh((s) => s.processes.find((p) => p.session_id === session.id) ?? null);
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const online = useMesh((s) => s.connection.state === "connected");
@@ -168,6 +214,7 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
             <span className={styles.mono}>{cacheSummary}</span>
           </Row>
         ) : null}
+        {session.provider === "claude" ? <PromptCacheRow finishedAt={lastCacheFinishedAt} /> : null}
         <Row label="回合" title={fullTime(session.created_at)}>
           {timelineStats.turnCount} 轮 · <CreatedAgo ts={session.created_at} />
         </Row>
@@ -247,6 +294,28 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
             <b>无项目</b>
           )}
         </div>
+        {!session.parent_id && childCount > 0 ? (
+          <div className={styles.ur}>
+            <span>子会话</span>
+            <button
+              type="button"
+              className={styles.upath}
+              onClick={() => {
+                props.onClose?.();
+                openWorkspaceTab(session.id, "collab");
+              }}
+            >
+              <span>
+                {collabStats.waiting > 0
+                  ? `待处理 ${collabStats.waiting} · 共 ${childCount} 项`
+                  : collabStats.running + collabStats.preparing > 0
+                    ? `进行中 ${collabStats.running + collabStats.preparing} · 共 ${childCount} 项`
+                    : `${childCount} 项`}
+              </span>
+              <Icon name="chevR" size={12} />
+            </button>
+          </div>
+        ) : null}
         {session.parent_id ? (
           <div className={styles.ur}>
             <span>来源</span>

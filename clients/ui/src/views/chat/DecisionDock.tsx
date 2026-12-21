@@ -470,8 +470,8 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
             onOpenSource={active.sourceTitle ? () => selectSession(active.sessionId) : undefined}
             docked
             onCollapse={() => setCollapsed(true)}
-            onDecide={async (d) => {
-              const ok = await decide(active.sessionId, active.requestId, d);
+            onDecide={async (d, reason) => {
+              const ok = await decide(active.sessionId, active.requestId, d, reason);
               if (ok && active.sourceTitle !== null) {
                 removeChildPending(active.sessionId, active.requestId);
               }

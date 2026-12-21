@@ -44,7 +44,7 @@ async fn tool_approval_goes_directly_to_human_while_question_routes_to_parent() 
         );
     }
     h.manager
-        .respond_approval(&ap_child, &ap_req.id, ApprovalDecision::Allow)
+        .respond_approval(&ap_child, &ap_req.id, ApprovalDecision::Allow, None)
         .await
         .map_err(err)?;
     wait_session_ev(&mut rx, &ap_child, |ev| {

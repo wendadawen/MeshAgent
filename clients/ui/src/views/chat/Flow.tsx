@@ -11,6 +11,7 @@ import {
   tailPath,
   VENDOR_NAME,
 } from "../../state/format";
+import { usePendingSends } from "../../state/pendingSends";
 import { useModels } from "../../state/selectors";
 import type { Entry, ProviderKind, Session, SwitchNoteMeta } from "../../state/types";
 import { useScheduledText } from "../hooks";
@@ -111,8 +112,9 @@ export const Flow = memo(function Flow(props: FlowProps) {
     }
     return map;
   }, [entries]);
+  const pendingSends = usePendingSends(session.id);
   const isChild = Boolean(session.parent_id);
-  if (entries.length === 0) {
+  if (entries.length === 0 && pendingSends.length === 0) {
     if (props.loaded) return <EmptyChat session={session} />;
     if (props.loadError) {
       return (
@@ -193,6 +195,13 @@ export const Flow = memo(function Flow(props: FlowProps) {
       {range.bottomPx > 0 ? (
         <div ref={props.bottomSpacerRef} className={styles.virtualSpacer} />
       ) : null}
+      {pendingSends.length > 0 && (entries.length === 0 || range.end >= last)
+        ? pendingSends.map((item) => (
+            <div key={`pending:${item.key}`} className={styles.entry}>
+              <UserMessage entry={item} sending />
+            </div>
+          ))
+        : null}
     </>
   );
 }, sameFlowProps);

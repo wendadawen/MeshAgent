@@ -1,12 +1,6 @@
 // 只存在本 Link 内存里的界面状态操作：输入草稿、右侧工作区、视图切换。
 
-import {
-  EMPTY_DRAFT,
-  persistHubDraft,
-  prependHubDraft,
-  syncHubDraftText,
-  type NewChatDraft,
-} from "./drafts";
+import { EMPTY_DRAFT, persistHubDraft, syncHubDraftText, type NewChatDraft } from "./drafts";
 import { isNarrowViewport } from "./format";
 import { usePrefs } from "./prefs";
 import { writeNativeClipboard } from "./rpc";
@@ -48,15 +42,6 @@ export function syncDraftText(sessionId: string, text: string) {
 /** 按归属 Hub 同步草稿文本（供切 Hub 或卸载时向旧 Hub 刷入防抖窗口内未落盘的末段输入）。 */
 export function syncDraftTextForHub(hubId: string | null, sessionId: string, text: string) {
   useMesh.setState((s) => syncHubDraftText(s, hubId, sessionId, text));
-}
-
-export function prependDraftForHub(
-  hubId: string | null,
-  sessionId: string,
-  draft: Draft,
-  maxImages?: number,
-) {
-  useMesh.setState((s) => prependHubDraft(s, hubId, sessionId, draft, maxImages));
 }
 
 /** 每个会话的工作区初始状态（默认无空白占位网页标签）。 */
@@ -124,6 +109,22 @@ function setPanelMaximized(next: boolean) {
 
 export function selectTab(sessionId: string, tab: PanelTab) {
   updatePanel(sessionId, (p) => ({ ...p, tab }));
+}
+
+/** 打开右侧工作区并切至指定标签页（桌面端展开工作区，窄屏切换至面板视图）。 */
+export function openWorkspaceTab(sessionId: string, tab: PanelTab) {
+  const narrow = isNarrowViewport();
+  useMesh.setState((s) => {
+    const prev = s.panels[sessionId] ?? DEFAULT_PANEL;
+    return {
+      panels: {
+        ...s.panels,
+        [sessionId]: { ...prev, open: true, tab },
+      },
+      narrowView: narrow ? "panel" : s.narrowView,
+    };
+  });
+  if (!narrow) usePrefs.getState().set({ panelExpanded: true });
 }
 
 export function closeTab(sessionId: string, tabId: string) {

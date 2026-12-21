@@ -8,11 +8,12 @@ import { useCompositionGuard } from "../../components/keys";
 import { registerEscapeHandler, useFocusTrap } from "../../components/overlays";
 import { selectSession } from "../../state/actions";
 import { baseName, titleOf } from "../../state/format";
-import { sessionGroups } from "../../state/selectors";
+import { sessionById, sessionGroups } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { attentionOf, type SessionAttention } from "../../state/triage";
 import type { Session } from "../../state/types";
 import { searchMainSessions } from "./SessionList";
+import { useSessionContentSearch } from "./useSessionContentSearch";
 import styles from "./QuickSwitcher.module.css";
 
 const ATTENTION_RANK: Record<SessionAttention, number> = {
@@ -42,6 +43,7 @@ interface QuickItem {
   session: Session;
   attention: SessionAttention;
   note?: string;
+  source: "local" | "content";
 }
 
 export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
@@ -57,18 +59,20 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
   const ime = useCompositionGuard();
   const sessions = useMesh((s) => s.sessions);
   const currentId = useMesh((s) => s.activeId);
+  const { hits: ftsHits, loading: ftsLoading } = useSessionContentSearch(query, open, true, 16);
 
-  const items = useMemo<QuickItem[]>(() => {
-    if (!open) return [];
+  const { items, localCount } = useMemo(() => {
+    if (!open) return { items: [] as QuickItem[], localCount: 0 };
     const { top, waitingParents, busyParents } = sessionGroups(sessions);
     const q = query.trim().toLowerCase();
     const raw = q
       ? searchMainSessions(sessions, q)
       : top.map((session) => ({ session, note: undefined }));
-    return raw
+    const localItems: QuickItem[] = raw
       .map(({ session, note }) => ({
         session,
         note,
+        source: "local" as const,
         attention: attentionOf(
           session,
           !session.archived && waitingParents.has(session.id),
@@ -80,7 +84,31 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
           ATTENTION_RANK[a.attention] - ATTENTION_RANK[b.attention] ||
           b.session.updated_at - a.session.updated_at,
       );
-  }, [open, query, sessions]);
+
+    if (!q || ftsHits.length === 0) {
+      return { items: localItems, localCount: localItems.length };
+    }
+    const seen = new Set(localItems.map((it) => it.session.id));
+    const contentItems: QuickItem[] = [];
+    for (const hit of ftsHits) {
+      if (seen.has(hit.session_id)) continue;
+      const matched = sessionById(sessions, hit.session_id);
+      if (!matched || matched.parent_id) continue;
+      seen.add(matched.id);
+      const prefix = matched.archived ? "已归档 · " : "";
+      contentItems.push({
+        session: matched,
+        note: `${prefix}${hit.snippet || "对话内容命中"}`,
+        source: "content",
+        attention: attentionOf(
+          matched,
+          !matched.archived && waitingParents.has(matched.id),
+          !matched.archived && busyParents.has(matched.id),
+        ),
+      });
+    }
+    return { items: [...localItems, ...contentItems], localCount: localItems.length };
+  }, [open, query, sessions, ftsHits]);
 
   const safeIdx = items.length > 0 ? Math.min(activeIdx, items.length - 1) : 0;
 
@@ -141,7 +169,7 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
             ref={inputRef}
             className={styles.input}
             value={query}
-            placeholder="切换会话或搜索项目目录…"
+            placeholder="切换会话、搜项目目录或历史对话…"
             autoComplete="off"
             aria-label="搜索会话"
             onChange={(e) => {
@@ -169,43 +197,60 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
         </div>
         <div ref={listRef} className={styles.list} role="listbox">
           {items.length === 0 ? (
-            <div className={styles.empty}>没有匹配的会话</div>
+            <div className={styles.empty}>
+              {ftsLoading ? "正在检索对话内容…" : "没有匹配的会话"}
+            </div>
           ) : (
             items.map((item, idx) => {
-              const { session, attention, note } = item;
+              const { session, attention, note, source } = item;
               const selected = idx === safeIdx;
               const tag = ATTENTION_TAG[attention];
-              const sub = note ?? (session.cwd ? baseName(session.cwd) : "无项目");
+              const sub =
+                note ??
+                (!session.archived &&
+                session.status === "waiting_approval" &&
+                session.pending_summary
+                  ? session.pending_summary
+                  : session.cwd
+                    ? baseName(session.cwd)
+                    : "无项目");
+              const showContentDivider = source === "content" && idx === localCount;
               return (
-                <button
-                  key={session.id}
-                  type="button"
-                  role="option"
-                  aria-selected={selected}
-                  data-idx={idx}
-                  data-session-id={session.id}
-                  className={selected ? `${styles.item} ${styles.itemActive}` : styles.item}
-                  onMouseEnter={() => setActiveIdx(idx)}
-                  onClick={() => pickItem(item)}
-                >
-                  <StatusDot tone={ATTENTION_TONE[attention]} />
-                  <span className={styles.body}>
-                    <span className={styles.title}>{titleOf(session)}</span>
-                    <span className={styles.sub}>{sub}</span>
-                  </span>
-                  <span className={styles.meta}>
-                    {tag ? (
-                      <span className={tag.cls ? `${styles.tag} ${tag.cls}` : styles.tag}>
-                        {tag.label}
-                      </span>
-                    ) : null}
-                    {session.id === currentId ? <span>当前</span> : null}
-                    <VendorMark kind={session.provider} />
-                  </span>
-                </button>
+                <div key={session.id}>
+                  {showContentDivider ? <div className={styles.sec}>对话内容命中</div> : null}
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={selected}
+                    data-idx={idx}
+                    data-session-id={session.id}
+                    className={selected ? `${styles.item} ${styles.itemActive}` : styles.item}
+                    onMouseEnter={() => setActiveIdx(idx)}
+                    onClick={() => pickItem(item)}
+                  >
+                    <StatusDot tone={ATTENTION_TONE[attention]} />
+                    <span className={styles.body}>
+                      <span className={styles.title}>{titleOf(session)}</span>
+                      <span className={styles.sub}>{sub}</span>
+                    </span>
+                    <span className={styles.meta}>
+                      {source === "content" ? <span className={styles.tag}>内容命中</span> : null}
+                      {tag ? (
+                        <span className={tag.cls ? `${styles.tag} ${tag.cls}` : styles.tag}>
+                          {tag.label}
+                        </span>
+                      ) : null}
+                      {session.id === currentId ? <span>当前</span> : null}
+                      <VendorMark kind={session.provider} />
+                    </span>
+                  </button>
+                </div>
               );
             })
           )}
+          {ftsLoading && items.length > 0 ? (
+            <div className={styles.sec}>正在检索对话内容…</div>
+          ) : null}
         </div>
       </div>
     </div>,

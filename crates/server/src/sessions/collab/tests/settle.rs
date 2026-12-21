@@ -103,7 +103,7 @@ async fn driver_exit_reopens_driver_and_runs_user_then_system() -> TestResult {
             .await?
     );
     h.manager
-        .respond_approval(&sid, "ap-1", ApprovalDecision::Allow)
+        .respond_approval(&sid, "ap-1", ApprovalDecision::Allow, None)
         .await?;
     wait_turn_finished(&mut rx, &sid, None).await?;
     let crash = wait_turn_finished(&mut rx, &sid, None).await?;
@@ -203,7 +203,7 @@ async fn system_turn_after_disconnect_carries_unfinished_request_with_neutral_la
             .await?
     );
     h.manager
-        .respond_approval(&sid, "ap-1", ApprovalDecision::Allow)
+        .respond_approval(&sid, "ap-1", ApprovalDecision::Allow, None)
         .await?;
     wait_turn_finished(&mut rx, &sid, None).await?;
     let crash = wait_turn_finished(&mut rx, &sid, None).await?;
@@ -301,6 +301,7 @@ async fn read_collab_turn_survives_over_8192_non_text_events_without_losing_tail
                 model: None,
                 provider: None,
                 usage: None,
+                suppress_notify: false,
             },
         )
         .await?;

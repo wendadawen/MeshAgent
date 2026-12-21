@@ -150,24 +150,28 @@
   color: var(--color-text-3);
 }
 
-.popoverWrap {
+.paneWrap {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
   font-size: var(--fs-ui);
   font-variant-numeric: tabular-nums;
   color: var(--color-text-2);
 }
 
-.popoverHead {
+.paneHead {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   min-height: 36px;
   padding: 6px 10px 6px 12px;
   border-bottom: 1px solid var(--color-line);
-  background: var(--color-surface-sub);
 }
 
-.popoverTitle {
+.paneTitle {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -176,12 +180,9 @@
   color: var(--color-text);
 }
 
-.popoverTitleText {
-  flex: none;
-}
-
-.popoverBody {
-  max-height: min(62vh, 480px);
+.paneBody {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
 }
 
@@ -419,20 +420,6 @@
   .childStopBtn {
     width: 28px;
     height: 28px;
-  }
-
-  .popoverHead {
-    min-height: 32px;
-    padding: var(--space-1) var(--space-2) var(--space-2);
-    background: transparent;
-  }
-
-  .popoverTitleText {
-    display: none;
-  }
-
-  .popoverBody {
-    max-height: none;
   }
 }
 

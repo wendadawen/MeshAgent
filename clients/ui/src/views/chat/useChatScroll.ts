@@ -18,6 +18,14 @@ import {
   type ChatScrollState,
 } from "./chatWindow";
 import {
+  captureSavedScrollPosition,
+  computeRestoredScrollTop,
+  forgetScrollPosition,
+  readScrollPosition,
+  rememberScrollPosition,
+  type SavedScrollPosition,
+} from "./scrollMemory";
+import {
   BOTTOM_EPSILON,
   cancelScrollRafs,
   createChatScrollActions,
@@ -58,14 +66,23 @@ export function useChatScroll(options: ChatScrollOptions) {
   const optsRef = useRef(options);
   optsRef.current = options;
   const ctrl = useRef<ChatScrollState | null>(null);
-  const s = (ctrl.current ??= createChatScrollState(firstSeq, lastSeq, entries.length));
+  const savedInitRef = useRef<SavedScrollPosition | null | undefined>(undefined);
+  if (savedInitRef.current === undefined) {
+    savedInitRef.current =
+      !notificationTarget && !activeMatchKey ? readScrollPosition(options.memoryKey) : null;
+  }
+  const s = (ctrl.current ??= (() => {
+    const init = createChatScrollState(firstSeq, lastSeq, entries.length);
+    if (savedInitRef.current) init.stick = false;
+    return init;
+  })());
   const [pill, setPill] = useState<"none" | "jump" | "fresh">("none");
-  const [win, setWin] = useState<ChatScrollWindowState>({
+  const [win, setWin] = useState<ChatScrollWindowState>(() => ({
     vh: 0,
-    top: 0,
+    top: savedInitRef.current?.top ?? 0,
     epoch: 0,
     released: null,
-  });
+  }));
   const actionsRef = useRef<ReturnType<typeof createChatScrollActions> | null>(null);
   const act = (actionsRef.current ??= createChatScrollActions({
     state: s,
@@ -89,7 +106,7 @@ export function useChatScroll(options: ChatScrollOptions) {
   const focusIndex = focusKey && win.released !== focusKey ? rawFocusIdx : null;
   s.focusIndex = focusIndex;
   s.vh = win.vh;
-  const anchorTail = !s.opened || (s.stick && !s.jumping);
+  const anchorTail = (!s.opened && !savedInitRef.current) || (s.stick && !s.jumping);
   // 大页插入时先把旧锚点纳入窗口，避免布局阶段只能按条数猜高度。
   const prev = s.prevFirstSeq;
   const prepending = prev !== null && firstSeq !== null && firstSeq < prev;
@@ -211,6 +228,20 @@ export function useChatScroll(options: ChatScrollOptions) {
     s.opened = true;
     if (activeMatchKey && rawFocusIdx !== null) return;
     if (measureEntryHeights(area, s.heights)) s.heightsVersion += 1;
+    const saved = savedInitRef.current;
+    savedInitRef.current = null;
+    if (saved) {
+      s.stick = false;
+      s.jumping = false;
+      act.setProgrammaticScroll(box, computeRestoredScrollTop(box, area, saved));
+      const distance = box.scrollHeight - box.scrollTop - box.clientHeight;
+      s.stick = distance <= BOTTOM_EPSILON;
+      s.viewAnchor = s.stick ? null : captureViewportAnchor(box, area);
+      setPill(s.stick ? "none" : distance > SHOW_JUMP ? "jump" : "none");
+      if (box.scrollTop <= TOP_LOAD_THRESHOLD) act.suppressTopBriefly();
+      act.syncWindowTop(box, { force: true });
+      return;
+    }
     act.alignToAnchor(box, resolveAnchor(area, null));
   }, [
     loaded,
@@ -409,6 +440,21 @@ export function useChatScroll(options: ChatScrollOptions) {
     };
   }, []);
 
+  // 卸载前在 DOM 仍可测量的 layout 阶段记录非贴底会话的阅读位置（贴底会话清除记录以始终跟底）。
+  useLayoutEffect(
+    () => () => {
+      const key = optsRef.current.memoryKey;
+      if (!key || !s.opened) return;
+      const box = scroll.current;
+      if (s.stick || !box) {
+        forgetScrollPosition(key);
+        return;
+      }
+      rememberScrollPosition(key, captureSavedScrollPosition(box, flow.current));
+    },
+    [],
+  );
+
   const onScroll = () => {
     const el = scroll.current;
     if (!el) return;
@@ -465,6 +511,7 @@ export function useChatScroll(options: ChatScrollOptions) {
     if (s.stick) {
       s.viewAnchor = null;
       setPill("none");
+      forgetScrollPosition(optsRef.current.memoryKey);
     } else if (dist > SHOW_JUMP) {
       setPill((p) => (p === "none" ? "jump" : p));
     }

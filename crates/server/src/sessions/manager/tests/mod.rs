@@ -282,7 +282,7 @@ async fn queues_steers_and_cancels() -> Result<(), String> {
     );
     assert_eq!(interrupts.load(Ordering::SeqCst), 0);
     manager
-        .respond_approval(&session.id, "ap-1", ApprovalDecision::Allow)
+        .respond_approval(&session.id, "ap-1", ApprovalDecision::Allow, None)
         .await
         .map_err(|err| err.to_string())?;
     let mut finished = 0;
@@ -413,6 +413,7 @@ async fn stats_cache_uses_only_missing_ranges_and_never_counts_overlap_twice()
             total_tokens: 7,
             ..Default::default()
         }),
+        suppress_notify: false,
     };
     let user = || Event::UserMessage {
         text: "开始".into(),

@@ -2,6 +2,8 @@
 
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
+import { capabilities } from "../../state/connection";
+import type { SendKey } from "../../state/prefs";
 import type { Session } from "../../state/types";
 import styles from "./Composer.module.css";
 
@@ -64,7 +66,9 @@ export const ComposerActions = memo(function ComposerActions(props: {
   sending: boolean;
   stopCooling: boolean;
   sendCooling: boolean;
+  canSteer: boolean;
   steer: boolean;
+  sendKey: SendKey;
   hasKeyboard: boolean;
   onStop: () => void;
   onSend: () => void;
@@ -78,7 +82,9 @@ export const ComposerActions = memo(function ComposerActions(props: {
     sending,
     stopCooling,
     sendCooling,
+    canSteer,
     steer,
+    sendKey,
     hasKeyboard,
     onStop,
     onSend,
@@ -86,9 +92,21 @@ export const ComposerActions = memo(function ComposerActions(props: {
 
   const primary = steer ? "插话" : busy ? "加入排队" : "发送";
   const showStop = busy && !archived && !hasInput;
+  const modLabel = capabilities().platform === "macos" ? "⌘" : "Ctrl+";
+  const hint =
+    canSteer && hasKeyboard && !archived
+      ? sendKey === "enter"
+        ? steer
+          ? `Enter 插话 · ${modLabel}Enter 排队`
+          : `Enter 排队 · ${modLabel}Enter 插话`
+        : steer
+          ? `${modLabel}Enter 插话 · ⇧${modLabel}Enter 排队`
+          : `${modLabel}Enter 排队 · ⇧${modLabel}Enter 插话`
+      : null;
 
   return (
     <div className={styles.actions}>
+      {hint ? <span className={styles.keyHint}>{hint}</span> : null}
       {showStop ? (
         <button
           type="button"

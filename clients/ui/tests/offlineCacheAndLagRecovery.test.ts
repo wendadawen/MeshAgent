@@ -150,6 +150,26 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
 
     const notifySpy = vi.spyOn(h.bridge, "notify");
 
+    // 0. 窗口聚焦 + 非当前会话完成/失败 -> 彻底静默，不弹浮层也不弹系统通知
+    announceAlerts(h.bridge, [
+      {
+        title: "后台审批会话",
+        kind: "done",
+        error: null,
+        away: true,
+        target: { hubId: "hub-a", sessionId: "s2", kind: "done", turnId: "t-quiet" },
+      },
+      {
+        title: "后台审批会话",
+        kind: "failed",
+        error: null,
+        away: true,
+        target: { hubId: "hub-a", sessionId: "s2", kind: "failed", turnId: "t-err" },
+      },
+    ]);
+    expect(notifySpy).not.toHaveBeenCalled();
+    expect(useMesh.getState().toasts).toHaveLength(0);
+
     // 1. 窗口聚焦 + 非当前会话审批请求 -> 弹带「前往查看」的可点击 Toast，不弹系统弹窗
     h.emit({
       kind: "envelope_batch",

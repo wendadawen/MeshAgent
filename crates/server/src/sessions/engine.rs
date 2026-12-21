@@ -168,6 +168,7 @@ impl LiveSession {
                 state.session.pinned_at = None;
                 state.session.status = mesh_protocol::SessionStatus::Idle;
                 state.session.process_alive = false;
+                state.session.pending_summary = None;
                 state.session.unread = false;
                 state.session.updated_at = next.updated_at;
             } else {

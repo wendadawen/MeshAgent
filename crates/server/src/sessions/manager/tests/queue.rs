@@ -98,7 +98,7 @@ async fn user_queue_drains_before_system_queue() -> TestResult {
     queue_user(m, &sid, "user-2", false).await?;
     assert_state(m, &sid, None, &["user-1", "user-2"]).await?;
 
-    m.respond_approval(&sid, "ap-1", ApprovalDecision::Allow)
+    m.respond_approval(&sid, "ap-1", ApprovalDecision::Allow, None)
         .await?;
     // 积压的多条系统唤醒合并为同一轮，不再逐条各占一轮。
     let kinds = collect_turns(&mut rx, false, 4).await?;
@@ -112,7 +112,7 @@ async fn user_queue_drains_before_system_queue() -> TestResult {
     start_blocked(m, &mut rx, &sid, true).await?;
     assert!(m.send_system_message(&sid, "sys-after".into()).await?);
     queue_user(m, &sid, "user-urgent", true).await?;
-    m.respond_approval(&sid, "ap-1", ApprovalDecision::Allow)
+    m.respond_approval(&sid, "ap-1", ApprovalDecision::Allow, None)
         .await?;
     let kinds = collect_turns(&mut rx, false, 3).await?;
     assert_eq!(
@@ -195,7 +195,7 @@ async fn system_wake_during_healthy_turn_under_held_gate_returns_busy_instead_of
     ));
 
     // 4. 当前健康系统回合正常结束后，空闲态重试 W3 立即可执行，同时旧队列仍保持 Held。
-    m.respond_approval(&sid, "ap-1", ApprovalDecision::Allow)
+    m.respond_approval(&sid, "ap-1", ApprovalDecision::Allow, None)
         .await?;
     wait_event(&mut rx, |ev| {
         matches!(ev, Event::TurnFinished { ok: true, .. })
@@ -303,7 +303,7 @@ async fn queue_previews_strip_images_but_cancel_and_launch_keep_originals() -> T
     }
     wait_event(
         &mut rx,
-        |event| matches!(event, Event::QueueUpdated { queue } if queue == &detail.queue),
+        |event| matches!(event, Event::QueueUpdated { queue, .. } if queue == &detail.queue),
     )
     .await?;
     let removed = m
@@ -311,7 +311,7 @@ async fn queue_previews_strip_images_but_cancel_and_launch_keep_originals() -> T
         .await?;
     assert_eq!(removed.text, "撤回");
     assert_eq!(removed.images.as_slice(), std::slice::from_ref(&image));
-    m.respond_approval(&sid, "ap-1", ApprovalDecision::Allow)
+    m.respond_approval(&sid, "ap-1", ApprovalDecision::Allow, None)
         .await?;
     wait_event(&mut rx, |event| {
         matches!(event, Event::UserMessage { text, images } if text == "续跑" && images.as_slice() == std::slice::from_ref(&image))
@@ -321,6 +321,49 @@ async fn queue_previews_strip_images_but_cancel_and_launch_keep_originals() -> T
     })
     .await?;
     m.shutdown_all().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_queued_resume_queue_and_deny_with_reason_work_end_to_end() -> TestResult {
+    let h = harness().await?;
+    let (m, (sid, mut rx)) = (&h.manager, open_session(&h).await?);
+
+    // 1. 阻塞等待审批时检查 pending_summary，拒绝并附带纠偏说明应自动入队/续跑。
+    start_blocked(m, &mut rx, &sid, false).await?;
+    let waiting = m.get_session_detail(&sid, None).await?;
+    assert!(waiting.session.pending_summary.is_some());
+    m.respond_approval(
+        &sid,
+        "ap-1",
+        ApprovalDecision::Deny,
+        Some("别改旧接口，换用新方案".into()),
+    )
+    .await?;
+    let kinds = collect_turns(&mut rx, false, 2).await?;
+    assert_eq!(kinds, [TurnKind::Chat]);
+    assert_eq!(*h.log.lock().await, ["block", "别改旧接口，换用新方案"]);
+    assert!(m.get_session(&sid).await?.pending_summary.is_none());
+
+    // 2. 排队中支持原地编辑正文；打断进入搁置态后，一键 resume_queue 立即恢复出队。
+    start_blocked(m, &mut rx, &sid, false).await?;
+    let qid = queue_user(m, &sid, "旧草稿", false).await?;
+    m.update_queued_message(&sid, &qid, "新草稿内容").await?;
+    m.interrupt_session(&sid).await?;
+    assert!(collect_turns(&mut rx, true, 0).await?.is_empty());
+    let held_detail = m.get_session_detail(&sid, None).await?;
+    assert!(held_detail.queue_held);
+    assert_eq!(held_detail.queue[0].text, "新草稿内容");
+
+    m.resume_queue(&sid).await?;
+    assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::Chat]);
+    assert_eq!(
+        *h.log.lock().await,
+        ["block", "别改旧接口，换用新方案", "block", "新草稿内容"]
+    );
+    let done_detail = m.get_session_detail(&sid, None).await?;
+    assert!(!done_detail.queue_held);
+    assert!(done_detail.queue.is_empty());
     Ok(())
 }
 

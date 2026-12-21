@@ -206,8 +206,25 @@ pub struct Session {
     /// 当前会话在 Hub 后台是否持有存活的常驻 CLI 子进程（纯运行态，不落盘）。
     #[serde(default)]
     pub process_alive: bool,
+    /// 当前会话待处理审批或提问的一句话摘要（纯运行态，供侧栏与收件箱快速辨识，不落盘）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub pending_summary: Option<String>,
     #[cfg_attr(test, ts(type = "number"))]
     pub created_at: i64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub updated_at: i64,
+}
+
+/// 跨会话全文搜索命中条目（由 Hub SQLite FTS5 索引实时返回）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+pub struct SessionSearchHit {
+    pub session_id: String,
+    pub title: String,
+    pub cwd: Option<String>,
+    pub archived: bool,
+    pub snippet: String,
     #[cfg_attr(test, ts(type = "number"))]
     pub updated_at: i64,
 }

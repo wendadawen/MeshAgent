@@ -231,7 +231,7 @@ async fn cascade_child_failure_continues_cleanup_returns_error_and_recovers_on_r
     assert!(
         retry_events
             .iter()
-            .any(|e| matches!(&e.event, Event::QueueUpdated { queue } if queue.is_empty()))
+            .any(|e| matches!(&e.event, Event::QueueUpdated { queue, .. } if queue.is_empty()))
     );
     assert!(
         h.store

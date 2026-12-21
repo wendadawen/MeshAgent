@@ -27,6 +27,12 @@ import { clearPendingModel, setModel } from "./modelSwitch";
 import { clearNotificationTarget } from "./notificationTarget";
 import { dismissNotifyToastsForSession } from "./notifyToast";
 import { scheduleShellCacheWrite } from "./offlineCache";
+import {
+  addPendingSend,
+  afterNextPaint,
+  HEAVY_IMAGE_BASE64_CHARS,
+  removePendingSend,
+} from "./pendingSends";
 import { resolveLastChoice, usePrefs } from "./prefs";
 import {
   awaitQuietReconnectAfterDisconnect,
@@ -370,6 +376,14 @@ async function sendMessageWithKey(
       return patch;
     });
   }
+  const showOptimistic = !steer && !isBusy(sessionId) && isHubGen(targetHubId, hubGen);
+  if (showOptimistic) {
+    addPendingSend({ key: idempotencyKey, sessionId, text: body, images, ts: Date.now() });
+  }
+  const imageChars = images.reduce((sum, img) => sum + img.data_base64.length, 0);
+  if (imageChars >= HEAVY_IMAGE_BASE64_CHARS) {
+    await afterNextPaint();
+  }
   try {
     await mutate(
       {
@@ -393,6 +407,8 @@ async function sendMessageWithKey(
     }
     if (isHubEpoch(epoch)) reportError(err);
     return { ok: false, uncertain };
+  } finally {
+    if (showOptimistic) removePendingSend(sessionId, idempotencyKey);
   }
 }
 
@@ -448,6 +464,7 @@ export function decide(
   sessionId: string,
   approvalId: string,
   decision: ApprovalDecision,
+  reason?: string,
 ): Promise<boolean> {
   return withLock(
     inFlightRequests,
@@ -456,11 +473,13 @@ export function decide(
     () => {
       clearNotificationTarget();
       return runEpoch(async () => {
+        const note = decision === "deny" ? reason?.trim() || undefined : undefined;
         await mutate({
           type: "respond_approval",
           session_id: sessionId,
           approval_id: approvalId,
           decision,
+          ...(note ? { reason: note } : {}),
         });
         return true;
       }, false);

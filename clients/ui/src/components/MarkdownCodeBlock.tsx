@@ -53,7 +53,7 @@ function langOf(node: HastNode | undefined): string {
 }
 
 export function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
-  const { streaming, onCopy, renderSlide } = useContext(MarkdownCtx);
+  const { streaming, onCopy, onPreviewImage, renderSlide } = useContext(MarkdownCtx);
   const { copied, copy } = useCopyFeedback(onCopy);
   const [wrap, setWrap] = useState(false);
 
@@ -61,7 +61,14 @@ export function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
 
   if (lang.toLowerCase() === "mermaid") {
     const raw = textOf(props.node).replace(/\n$/, "");
-    return <MermaidBlock code={raw} streaming={streaming} onCopy={onCopy} />;
+    return (
+      <MermaidBlock
+        code={raw}
+        streaming={streaming}
+        onCopy={onCopy}
+        onPreviewImage={onPreviewImage}
+      />
+    );
   }
 
   if (lang.toLowerCase() === "carousel" && renderSlide) {

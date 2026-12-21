@@ -248,6 +248,7 @@ async fn dispatch_inner(
                 events: detail.events,
                 has_more: detail.has_more,
                 queue: detail.queue,
+                queue_held: detail.queue_held,
                 pending_approvals: detail.pending_approvals,
                 pending_questions: detail.pending_questions,
                 stats: detail.stats,
@@ -355,10 +356,11 @@ async fn dispatch_inner(
             session_id,
             approval_id,
             decision,
+            reason,
         } => {
             run_detached(state, |s| async move {
                 s.sessions
-                    .respond_approval(&session_id, &approval_id, decision)
+                    .respond_approval(&session_id, &approval_id, decision, reason)
                     .await?;
                 Ok(Reply::Ok)
             })

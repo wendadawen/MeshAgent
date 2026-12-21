@@ -51,25 +51,25 @@
 }
 
 .primary {
-  background: var(--color-accent-bg);
-  color: var(--color-on-accent);
+  background: var(--color-primary-bg);
+  color: var(--color-on-primary);
   box-shadow: var(--shadow-primary);
 }
 
 .primary:active:not(:disabled) {
-  background: var(--color-accent-active);
+  background: var(--color-primary-active);
   box-shadow: var(--shadow-primary-pressed);
 }
 
 .primary:focus-visible {
   box-shadow:
-    inset 0 0 0 2px var(--color-on-accent),
+    inset 0 0 0 2px var(--color-on-primary),
     0 0 0 2px var(--color-accent-ring);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .primary:hover:not(:disabled) {
-    background: var(--color-accent-hover);
+    background: var(--color-primary-hover);
   }
 }
 
@@ -452,8 +452,8 @@
   fill: var(--color-err);
 }
 
-/* 触屏保留克制精致的视觉尺寸，改用透明伪元素扩展手指热区，避免所有小按钮被吹胀成方砖。 */
-@media (pointer: coarse) {
+/* 触屏与窄屏按移动人体工学等比放大按钮与图标，与正文和标题字阶协调统一。 */
+@media (max-width: 959px), (pointer: coarse) {
   .md,
   .sm,
   .xs,
@@ -462,15 +462,21 @@
   }
 
   .md {
-    height: 36px;
+    height: 40px;
+    padding: 0 16px;
+    font-size: var(--fs-body);
   }
 
   .sm {
-    height: 32px;
+    height: 36px;
+    padding: 0 14px;
+    font-size: var(--fs-ui);
   }
 
   .xs {
-    height: 28px;
+    height: 32px;
+    padding: 0 11px;
+    font-size: var(--fs-sm);
   }
 
   .seg {
@@ -479,20 +485,42 @@
   }
 
   .segBtn {
-    height: 30px;
-    padding: 0 11px;
+    height: 32px;
+    padding: 0 12px;
     font-size: var(--fs-ui);
   }
 
   .ib-md {
-    width: 32px;
-    height: 32px;
+    width: 38px;
+    height: 38px;
+    border-radius: var(--radius-lg);
   }
 
-  .ib-sm,
+  .ib-md > svg {
+    width: 20px;
+    height: 20px;
+  }
+
   .ib-row {
-    width: 26px;
-    height: 26px;
+    width: 34px;
+    height: 34px;
+    border-radius: var(--radius-md);
+  }
+
+  .ib-row > svg {
+    width: 17px;
+    height: 17px;
+  }
+
+  .ib-sm {
+    width: 30px;
+    height: 30px;
+    border-radius: var(--radius-md);
+  }
+
+  .ib-sm > svg {
+    width: 15px;
+    height: 15px;
   }
 
   .md::before,
@@ -501,11 +529,11 @@
   .ib::before {
     content: "";
     position: absolute;
-    inset: -6px -4px;
+    inset: -5px -4px;
   }
 
   .inp {
-    height: 34px;
+    height: 38px;
     font-size: var(--fs-body);
   }
 
@@ -513,8 +541,8 @@
     content: "";
     position: absolute;
     inset: 50% auto auto 50%;
-    width: 36px;
-    height: 36px;
+    width: 40px;
+    height: 40px;
     transform: translate(-50%, -50%);
   }
 }

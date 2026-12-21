@@ -125,7 +125,18 @@ async fn write_session_and_events(
 
     // 事务已提交或已回滚：先释放本事务守卫，再清理无任何其他活跃守卫与已提交引用的孤儿附件。
     drop(blob_guards);
-    if tx_res.is_err() {
+    if let Ok(ref envelopes) = tx_res {
+        super::search::index_session_meta(pool, session).await;
+        for env in envelopes {
+            super::search::index_event_if_searchable(
+                pool,
+                env.session_id.as_deref(),
+                env.seq,
+                &env.event,
+            )
+            .await;
+        }
+    } else {
         cleanup_unreferenced_blobs(pool, tracker, &created_blobs).await;
     }
     tx_res
@@ -232,6 +243,7 @@ pub(super) async fn reset_busy_sessions(
             model: None,
             provider: None,
             usage: None,
+            suppress_notify: false,
         };
         let prepared = encode_for_storage(pool, tracker, None, event).await?;
         insert_prepared_event(&mut *tx, Some(id), prepared).await?;

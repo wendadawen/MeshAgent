@@ -1,38 +1,9 @@
-// 输入舱的附属部分：排队胶囊、待发图片。
+// 输入舱的附属部分：待发图片与图片 MIME 解析。
 
 import { memo } from "react";
-import { Icon } from "../../components/Icon";
-import { IconButton, ImageAttachments } from "../../components/controls";
-import type { ImageAttachment, QueuedMessage } from "../../state/types";
-import styles from "./Composer.module.css";
-
-export const QueueBar = memo(function QueueBar(props: {
-  queue: QueuedMessage[];
-  onSendNow?: (item: QueuedMessage) => void;
-  onRemove: (item: QueuedMessage) => void;
-}) {
-  if (props.queue.length === 0) return null;
-  return (
-    <div className={styles.queue}>
-      {props.queue.map((item) => (
-        <div key={item.id} className={styles.qchip}>
-          <Icon name="queue" size={14} className={styles.qIco} />
-          <span className={styles.qText} title={item.text}>
-            {item.text || item.images[0]?.name}
-          </span>
-          {props.onSendNow ? (
-            <IconButton size="row" title="立即发送" onClick={() => props.onSendNow?.(item)}>
-              <Icon name="inter" size={14} />
-            </IconButton>
-          ) : null}
-          <IconButton size="row" title="撤回并编辑" onClick={() => props.onRemove(item)}>
-            <Icon name="x" size={13} />
-          </IconButton>
-        </div>
-      ))}
-    </div>
-  );
-});
+import { ImageAttachments } from "../../components/controls";
+import type { ImageAttachment } from "../../state/types";
+import { compressImageIfNeeded } from "./imageCompress";
 
 export const Attachments = memo(function Attachments(props: {
   images: ImageAttachment[];
@@ -69,24 +40,28 @@ export function resolveImageMime(file: File): {
   return { kind: "ignore" };
 }
 
-/** 读取图片文件为 base64（不含 data: 前缀）。 */
-export function readImage(file: File, mimeOverride?: string): Promise<ImageAttachment | null> {
+function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve) => {
     const reader = new FileReader();
-    reader.onload = () => {
-      const url = typeof reader.result === "string" ? reader.result : "";
-      const comma = url.indexOf(",");
-      resolve(
-        comma < 0
-          ? null
-          : {
-              name: file.name || "粘贴的图片.png",
-              mime_type: mimeOverride || file.type || "image/png",
-              data_base64: url.slice(comma + 1),
-            },
-      );
-    };
-    reader.onerror = () => resolve(null);
-    reader.readAsDataURL(file);
+    reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+    reader.onerror = () => resolve("");
+    reader.readAsDataURL(blob);
   });
+}
+
+/** 读取图片文件为 base64（不含 data: 前缀），对超大静态截图/照片自动无感压缩缩放以消除移动端发图卡顿。 */
+export async function readImage(
+  file: File,
+  mimeOverride?: string,
+): Promise<ImageAttachment | null> {
+  const sourceMime = mimeOverride || file.type || "image/png";
+  const { blob, mime } = await compressImageIfNeeded(file, sourceMime);
+  const url = await blobToDataUrl(blob);
+  const comma = url.indexOf(",");
+  if (comma < 0) return null;
+  return {
+    name: file.name || "粘贴的图片.png",
+    mime_type: mime,
+    data_base64: url.slice(comma + 1),
+  };
 }

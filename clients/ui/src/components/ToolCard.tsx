@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { observeElementResize, useCopyFeedback } from "./asyncHooks";
+import { DiffLines } from "./DiffLines";
 import { Icon, type IconName } from "./Icon";
 import styles from "./ToolCard.module.css";
 
@@ -18,7 +19,29 @@ const PREVIEW_CMD_CHARS = 2000;
 const EXPAND_STEP_CHARS = 20_000;
 const COLORIZE_MAX_CHARS = 20_000;
 const COLORIZE_MAX_LINES = 400;
+const INLINE_DIFF_MAX_CHARS = 120_000;
 const MAX_RENDER_CHARS = 200_000;
+const UNIFIED_HUNK_RE = /^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@/m;
+const DIFF_GIT_HEADER_RE = /^diff --git /m;
+const UNIFIED_OLD_RE = /^--- /m;
+const UNIFIED_NEW_RE = /^\+\+\+ /m;
+
+/** 识别适合直接内联渲染结构化 Diff 的工具输出（避免把超长二进制日志塞给 Diff 解析器）。 */
+export function extractInlineDiff(kindLabel: string, output: string): string | null {
+  if (!output || output.length > INLINE_DIFF_MAX_CHARS) return null;
+  if (DIFF_GIT_HEADER_RE.test(output)) return output;
+  if (UNIFIED_HUNK_RE.test(output)) {
+    if (kindLabel === "编辑") return output;
+    if (UNIFIED_OLD_RE.test(output) && UNIFIED_NEW_RE.test(output)) return output;
+  }
+  return null;
+}
+
+function guessDiffFilePath(command: string): string {
+  const firstLine = command.trim().split("\n")[0]?.trim() ?? "";
+  if (!firstLine || firstLine.length > 240 || /[\s|;&<>`"'$()]/.test(firstLine)) return "";
+  return firstLine.includes("/") || firstLine.includes(".") ? firstLine : "";
+}
 /** 折叠顶栏单行摘要上限：避免超长单行命令（如 base64 上传脚本）触发 macOS WebKit ellipsis 布局溢出变空白。 */
 const HEAD_SUMMARY_CHARS = 240;
 
@@ -129,12 +152,20 @@ export const ToolCard = memo(function ToolCard(props: {
   const canExpandMore = truncated && capLimit < MAX_RENDER_CHARS;
   const hitHardCap = output.length > MAX_RENDER_CHARS && capLimit >= MAX_RENDER_CHARS;
   const shown = truncated ? `${output.slice(0, capLimit)}…` : output;
+  const inlineDiff = useMemo(
+    () => (open && props.ok !== null ? extractInlineDiff(kind.label, output) : null),
+    [open, props.ok, kind.label, output],
+  );
+  const diffFilePath = useMemo(
+    () => (inlineDiff ? guessDiffFilePath(command) : ""),
+    [inlineDiff, command],
+  );
   const tooLargeToColorize = shown.length > COLORIZE_MAX_CHARS;
   const renderedOut = useMemo(() => {
-    if (!open || props.ok === null) return null;
+    if (!open || props.ok === null || inlineDiff !== null) return null;
     if (!shown) return "无输出";
     return tooLargeToColorize ? shown : colorize(shown);
-  }, [open, props.ok, shown, tooLargeToColorize]);
+  }, [open, props.ok, inlineDiff, shown, tooLargeToColorize]);
 
   const onCopyOut = useCallback(() => {
     const payload = output || command;
@@ -170,7 +201,7 @@ export const ToolCard = memo(function ToolCard(props: {
         <Icon name="chevR" size={12} className={styles.chev} />
       </button>
       {open ? (
-        <div className={styles.term}>
+        <div className={inlineDiff ? `${styles.term} ${styles.termDiff}` : styles.term}>
           <div className={styles.termBar}>
             <span className={styles.termTitle}>
               {command ? `${kind.prompt} ${kind.label}` : kind.label}
@@ -198,28 +229,41 @@ export const ToolCard = memo(function ToolCard(props: {
               {fullCmd ? "收起命令" : `展开完整命令 · ${command.length} 字`}
             </button>
           ) : null}
-          <pre className={styles.out}>{props.ok === null ? "执行中…" : renderedOut}</pre>
-          {long ? (
-            <button
-              type="button"
-              className={styles.more}
-              onClick={() =>
-                setShownLimit((cur) => {
-                  if (cur >= Math.min(output.length, MAX_RENDER_CHARS)) return PREVIEW_CHARS;
-                  if (output.length <= COLORIZE_MAX_CHARS) return output.length;
-                  return Math.min(output.length, MAX_RENDER_CHARS, cur + EXPAND_STEP_CHARS);
-                })
-              }
-            >
-              {canExpandMore
-                ? output.length <= COLORIZE_MAX_CHARS
-                  ? `展开全部 · ${output.length} 字`
-                  : `继续展开 · 已显示 ${capLimit} / ${output.length} 字`
-                : hitHardCap
-                  ? `收起 · 已达预览上限 ${MAX_RENDER_CHARS} / ${output.length} 字`
-                  : "收起"}
-            </button>
-          ) : null}
+          {inlineDiff !== null ? (
+            <div className={styles.diffWrap}>
+              <DiffLines
+                diff={inlineDiff}
+                variant="card"
+                filePath={diffFilePath}
+                collapsibleFiles={false}
+              />
+            </div>
+          ) : (
+            <>
+              <pre className={styles.out}>{props.ok === null ? "执行中…" : renderedOut}</pre>
+              {long ? (
+                <button
+                  type="button"
+                  className={styles.more}
+                  onClick={() =>
+                    setShownLimit((cur) => {
+                      if (cur >= Math.min(output.length, MAX_RENDER_CHARS)) return PREVIEW_CHARS;
+                      if (output.length <= COLORIZE_MAX_CHARS) return output.length;
+                      return Math.min(output.length, MAX_RENDER_CHARS, cur + EXPAND_STEP_CHARS);
+                    })
+                  }
+                >
+                  {canExpandMore
+                    ? output.length <= COLORIZE_MAX_CHARS
+                      ? `展开全部 · ${output.length} 字`
+                      : `继续展开 · 已显示 ${capLimit} / ${output.length} 字`
+                    : hitHardCap
+                      ? `收起 · 已达预览上限 ${MAX_RENDER_CHARS} / ${output.length} 字`
+                      : "收起"}
+                </button>
+              ) : null}
+            </>
+          )}
         </div>
       ) : null}
     </div>

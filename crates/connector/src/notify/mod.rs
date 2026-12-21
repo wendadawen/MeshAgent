@@ -178,6 +178,9 @@ impl NotifyEngine {
             Event::SessionUpdated { session } if session.archived => {
                 ring.dismiss_session(hub_id, &session.id)
             }
+            Event::SessionUpdated { session } if !session.unread => {
+                ring.dismiss_session_informational(hub_id, &session.id)
+            }
             Event::TurnFinished {
                 ok, interrupted, ..
             } => sid

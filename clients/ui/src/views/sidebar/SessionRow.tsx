@@ -13,7 +13,7 @@ import styles from "./SessionRow.module.css";
 const HOVER_PREFETCH_MS = 150;
 
 /** 移动端单行会话行固定高度，与 SessionRow.module.css 中窄屏 .row 高度保持单一真源对齐。 */
-export const MOBILE_ROW_HEIGHT = 42;
+export const MOBILE_ROW_HEIGHT = 48;
 
 function canHoverPrefetch(): boolean {
   return (
@@ -79,7 +79,6 @@ export const SessionRow = memo(function SessionRow(props: {
   pinned: boolean;
   runStartedAt: number | null;
   waitingCollab?: boolean;
-  childCount?: number;
   busyChildCount?: number;
   note?: string;
   actionsDisabled?: boolean;
@@ -92,8 +91,12 @@ export const SessionRow = memo(function SessionRow(props: {
   const { session, onPrefetch } = props;
   const waitingCollab = Boolean(props.waitingCollab);
   const busyChildCount = props.busyChildCount ?? 0;
-  const childCount = props.childCount ?? 0;
-  const tone: DotTone = waitingCollab ? "waiting" : toneOf(session, props.unread);
+  const baseTone: DotTone = toneOf(session, props.unread);
+  const tone: DotTone = waitingCollab
+    ? "waiting"
+    : busyChildCount > 0 && baseTone === "idle"
+      ? "running"
+      : baseTone;
   const attention: SessionAttention = attentionOf(
     { ...session, unread: props.unread },
     waitingCollab,
@@ -102,7 +105,9 @@ export const SessionRow = memo(function SessionRow(props: {
   const toneTitle =
     waitingCollab && session.status !== "waiting_approval"
       ? "协作等待审批或回答"
-      : TONE_TITLE[tone];
+      : busyChildCount > 0 && baseTone === "idle"
+        ? `协作进行中（${busyChildCount}）`
+        : TONE_TITLE[tone];
   const [menuOpen, setMenuOpen] = useState(false);
   const moreRef = useRef<HTMLSpanElement>(null);
   const prefetchTimerRef = useRef<number | null>(null);
@@ -142,17 +147,6 @@ export const SessionRow = memo(function SessionRow(props: {
     .filter(Boolean)
     .join(" ");
 
-  const childBadgeCls = waitingCollab
-    ? `${styles.childBadge} ${styles.childBadgeWait}`
-    : busyChildCount > 0
-      ? `${styles.childBadge} ${styles.childBadgeBusy}`
-      : styles.childBadge;
-  const childBadgeTitle = waitingCollab
-    ? `${childCount} 个协作 · 等待审批`
-    : busyChildCount > 0
-      ? `${childCount} 个协作 · ${busyChildCount} 进行中`
-      : `${childCount} 个协作`;
-
   return (
     <div
       className={cls}
@@ -179,12 +173,6 @@ export const SessionRow = memo(function SessionRow(props: {
           <span className={styles.title}>{titleOf(session)}</span>
           {props.note ? <span className={styles.note}>{props.note}</span> : null}
         </span>
-        {childCount > 0 ? (
-          <span className={childBadgeCls} title={childBadgeTitle} aria-label={childBadgeTitle}>
-            <Icon name="branch" size={10} />
-            <span>{childCount}</span>
-          </span>
-        ) : null}
         <span className={styles.vendorWrap} title={VENDOR_NAME[session.provider]}>
           <VendorMark kind={session.provider} />
         </span>

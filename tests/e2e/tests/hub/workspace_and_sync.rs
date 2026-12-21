@@ -270,6 +270,7 @@ async fn parent_child_web_control_shares_root_lock_and_proxy_blocks_cross_sessio
                     context_limit: 0,
                     auto_compact_threshold: None,
                     process_alive: false,
+                    pending_summary: None,
                     created_at: 100,
                     updated_at: 100,
                 })

@@ -97,6 +97,7 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
             idempotency: Arc::new(IdempotencyCache::new()),
             detached_tasks: Arc::new(DetachedTasks::default()),
             archive_locks: ArchiveLocks::default(),
+            focus: crate::gateway::focus::FocusRegistry::default(),
         }),
     ))
 }
@@ -463,6 +464,7 @@ pub(super) fn seed_session(
         context_limit: 0,
         auto_compact_threshold: None,
         process_alive: false,
+        pending_summary: None,
         created_at: 10,
         updated_at: 20,
     }

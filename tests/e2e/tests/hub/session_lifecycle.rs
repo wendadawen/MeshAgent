@@ -136,6 +136,7 @@ async fn verify_approval(
                         session_id: session_id.to_owned(),
                         approval_id: id.clone(),
                         decision: ApprovalDecision::Allow,
+                        reason: None,
                     },
                 )
                 .await?;

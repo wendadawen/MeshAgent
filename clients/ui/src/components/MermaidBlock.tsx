@@ -1,8 +1,9 @@
 // Mermaid 流程图与图表渲染块：按需懒加载 mermaid，流式输出期间平滑显示源码，完成后渲染 SVG 并支持源码切换。
 
-import { memo, useEffect, useId, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useRef, useState } from "react";
 import { useCopyFeedback, useDocumentTheme } from "./asyncHooks";
 import { Icon } from "./Icon";
+import { fixMermaidDarkContrast, svgElementToDataUrl } from "./mermaidContrast";
 import layout from "./layout.module.css";
 import styles from "./MermaidBlock.module.css";
 
@@ -64,13 +65,14 @@ function sanitizeSvgTree(root: Element) {
   for (const el of doomed) el.remove();
 }
 
-function mountSvg(container: HTMLDivElement, svgMarkup: string): boolean {
+function mountSvg(container: HTMLDivElement, svgMarkup: string, isDark: boolean): boolean {
   const doc = new DOMParser().parseFromString(svgMarkup, "image/svg+xml");
   const svg = doc.documentElement;
   if (!svg || svg.nodeName.toLowerCase() !== "svg" || doc.querySelector("parsererror")) {
     return false;
   }
   sanitizeSvgTree(svg);
+  if (isDark) fixMermaidDarkContrast(svg);
   const imported = document.importNode(svg, true);
   container.replaceChildren(imported);
   return true;
@@ -96,8 +98,9 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
   code: string;
   streaming?: boolean;
   onCopy?: (text: string) => Promise<boolean>;
+  onPreviewImage?: (src: string) => void;
 }) {
-  const { code, streaming = false, onCopy } = props;
+  const { code, streaming = false, onCopy, onPreviewImage } = props;
   const rawId = useId();
   const renderId = `mmd-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const hostRef = useRef<HTMLDivElement>(null);
@@ -157,10 +160,18 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
 
   useEffect(() => {
     if (showSource || status !== "ready" || !svgMarkup || !hostRef.current) return;
-    if (!mountSvg(hostRef.current, svgMarkup)) setStatus("error");
-  }, [showSource, status, svgMarkup]);
+    if (!mountSvg(hostRef.current, svgMarkup, theme === "dark")) setStatus("error");
+  }, [showSource, status, svgMarkup, theme]);
+
+  const handleZoom = useCallback(() => {
+    if (!onPreviewImage) return;
+    const svg = hostRef.current?.querySelector("svg");
+    if (!svg) return;
+    onPreviewImage(svgElementToDataUrl(svg));
+  }, [onPreviewImage]);
 
   const renderDiagram = !streaming && !showSource && status === "ready" && svgMarkup !== null;
+  const canZoom = renderDiagram && Boolean(onPreviewImage);
 
   return (
     <div className={layout.codeSurface}>
@@ -173,6 +184,12 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
           <span className={`${layout.truncate} ${styles.note}`}>语法待完善 · 已显示源码</span>
         ) : null}
         <span className={styles.spacer} />
+        {canZoom ? (
+          <button type="button" className={styles.act} title="放大查看图表" onClick={handleZoom}>
+            <Icon name="maximize" size={12} />
+            放大
+          </button>
+        ) : null}
         {status === "ready" ? (
           <button
             type="button"
@@ -192,7 +209,24 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
         </button>
       </div>
       {renderDiagram ? (
-        <div className={styles.canvas} ref={hostRef} />
+        <div
+          className={canZoom ? `${styles.canvas} ${styles.canvasZoom}` : styles.canvas}
+          ref={hostRef}
+          role={canZoom ? "button" : undefined}
+          tabIndex={canZoom ? 0 : undefined}
+          title={canZoom ? "点击放大查看图表" : undefined}
+          onClick={canZoom ? handleZoom : undefined}
+          onKeyDown={
+            canZoom
+              ? (e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    handleZoom();
+                  }
+                }
+              : undefined
+          }
+        />
       ) : (
         <pre className={styles.source}>
           <code>{code}</code>

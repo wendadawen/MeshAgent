@@ -235,12 +235,12 @@ pub fn ensure_live_covered(
 
 pub fn queue_contains(env: &EventEnvelope, session_id: &str, queue_id: &str) -> bool {
     env.session_id.as_deref() == Some(session_id)
-        && matches!(&env.event, Event::QueueUpdated { queue } if queue.iter().any(|item| item.id == queue_id))
+        && matches!(&env.event, Event::QueueUpdated { queue, .. } if queue.iter().any(|item| item.id == queue_id))
 }
 
 pub fn queue_without(env: &EventEnvelope, session_id: &str, queue_id: &str) -> bool {
     env.session_id.as_deref() == Some(session_id)
-        && matches!(&env.event, Event::QueueUpdated { queue } if queue.iter().all(|item| item.id != queue_id))
+        && matches!(&env.event, Event::QueueUpdated { queue, .. } if queue.iter().all(|item| item.id != queue_id))
 }
 
 /// 在隔离 Git 环境变量下执行 `git -C <dir> <args...>`，供 hub E2E 用例复用。

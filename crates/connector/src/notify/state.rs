@@ -193,7 +193,7 @@ impl HubNotifyState {
                     self.drop_session_pending(&session.id, false);
                 }
             }
-            Event::QueueUpdated { queue } => {
+            Event::QueueUpdated { queue, .. } => {
                 self.sessions
                     .record_queue(session_id, !queue.is_empty(), Some(seq))
             }
@@ -403,6 +403,7 @@ impl HubNotifyState {
                 ok,
                 interrupted,
                 error,
+                suppress_notify,
                 ..
             } => {
                 let clean_turn = turn_id.trim();
@@ -418,7 +419,7 @@ impl HubNotifyState {
                     return None;
                 }
                 let (kind, body) = if *ok {
-                    if self.sessions.has_pending_followup(session_id) {
+                    if *suppress_notify || self.sessions.has_pending_followup(session_id) {
                         return None;
                     }
                     (

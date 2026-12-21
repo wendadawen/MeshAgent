@@ -158,14 +158,24 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     });
   });
 
-  it("T2 通知仅走系统原生通知，兼容无 target 普通通知并为实时事件附带真实定位 ID（不含正文或密钥）", () => {
+  it("T2 后台窗口通知仅走系统原生通知，聚焦窗口静默不打扰完成/失败，且定位 ID 不含正文或密钥", () => {
     const notify = vi.fn().mockResolvedValue(undefined);
     const { bridge } = createTestBridge({
       capabilities: { canNativeNotify: true, nativeBackgroundNotify: false },
       notify,
     });
 
-    // 普通无 target 通知保持 2 参数调用兼容。
+    // 窗口前台聚焦时，其他会话完成/失败不弹系统通知也不弹应用内浮层。
+    const focusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    announceAlerts(bridge, [
+      { title: "MeshAgent 开发", kind: "done", error: null, away: true },
+      { title: "MeshAgent 开发", kind: "failed", error: null, away: true },
+    ]);
+    expect(notify).not.toHaveBeenCalled();
+    expect(useMesh.getState().toasts).toHaveLength(0);
+
+    // 窗口退到后台/失焦时，正常走系统原生通知，且兼容无 target 的 2 参数调用。
+    focusSpy.mockReturnValue(false);
     announceAlerts(bridge, [{ title: "MeshAgent 开发", kind: "done", error: null, away: true }]);
     expect(notify).toHaveBeenCalledWith("MeshAgent 开发", "已完成");
     expect(useMesh.getState().toasts).toHaveLength(0);

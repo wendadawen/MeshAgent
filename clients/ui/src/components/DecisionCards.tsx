@@ -1,11 +1,12 @@
 // 回答里需要人决策的卡片：审批卡（警示色）与提问卡（强调色），纯展示组件。
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ApprovalDecision, DecisionActor, QuestionItem, QuestionOption } from "../protocol";
 import { useSubmitLock } from "./asyncHooks";
 import { Button } from "./controls";
 import { DecisionCommandPreview } from "./DecisionCommandPreview";
 import { Icon } from "./Icon";
+import { useCompositionGuard } from "./keys";
 import { QuestionStepper, type QuestionDraftState } from "./QuestionStepper";
 import styles from "./DecisionCards.module.css";
 
@@ -45,11 +46,25 @@ export function ApprovalCard(props: {
   onOpenSource?: () => void;
   docked?: boolean;
   onCollapse?: () => void;
-  onDecide?: (decision: ApprovalDecision) => void | Promise<unknown>;
+  onDecide?: (decision: ApprovalDecision, reason?: string) => void | Promise<unknown>;
 }) {
   const { busy: submitting, run } = useSubmitLock();
+  const [denyOpen, setDenyOpen] = useState(false);
+  const [denyReason, setDenyReason] = useState("");
+  const denyInputRef = useRef<HTMLInputElement>(null);
+  const ime = useCompositionGuard();
   const pending = props.decision === null && !props.cancelled;
   const by = props.by === "parent_session" ? "父会话" : props.isChild ? "人工" : "";
+
+  useEffect(() => {
+    if (!denyOpen) return;
+    denyInputRef.current?.focus({ preventScroll: true });
+  }, [denyOpen]);
+
+  const submitDeny = () => {
+    const trimmed = denyReason.trim();
+    void run(() => props.onDecide?.("deny", trimmed || undefined));
+  };
   const cls = [
     styles.card,
     pending ? styles.warn : styles.settled,
@@ -95,6 +110,32 @@ export function ApprovalCard(props: {
         <DecisionCommandPreview command={props.command} compact={props.docked} />
       ) : null}
       {props.reason ? <div className={styles.reason}>{props.reason}</div> : null}
+      {pending && denyOpen ? (
+        <div className={styles.denyBox}>
+          <input
+            ref={denyInputRef}
+            type="text"
+            className={styles.denyInput}
+            value={denyReason}
+            disabled={submitting}
+            aria-label="拒绝原因"
+            placeholder="说明拒绝原因或替代方案（回车拒绝并告知模型）…"
+            onChange={(e) => setDenyReason(e.target.value)}
+            onCompositionStart={ime.onCompositionStart}
+            onCompositionEnd={ime.onCompositionEnd}
+            onKeyDown={(e) => {
+              if (ime.shouldIgnoreKeyDown(e)) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                submitDeny();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                setDenyOpen(false);
+              }
+            }}
+          />
+        </div>
+      ) : null}
       {pending ? (
         <div
           className={props.docked ? `${styles.actions} ${styles.actionsDocked}` : styles.actions}
@@ -108,13 +149,18 @@ export function ApprovalCard(props: {
             <Icon name="check" size={14} />
             允许执行
           </Button>
-          <Button
-            size="sm"
-            disabled={submitting}
-            onClick={() => run(() => props.onDecide?.("deny"))}
-          >
-            拒绝
+          <Button size="sm" disabled={submitting} onClick={submitDeny}>
+            {denyOpen && denyReason.trim() ? "拒绝并发送" : "拒绝"}
           </Button>
+          <button
+            type="button"
+            className={styles.denyToggle}
+            disabled={submitting}
+            aria-expanded={denyOpen}
+            onClick={() => setDenyOpen((v) => !v)}
+          >
+            {denyOpen ? "收起说明" : "拒绝并说明"}
+          </button>
         </div>
       ) : null}
     </div>

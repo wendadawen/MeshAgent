@@ -134,6 +134,39 @@ export function createMockBridge(
     switch (command.type) {
       case "list_providers":
         return { type: "providers", providers: PROVIDERS };
+      case "set_focus":
+        return { type: "ok" };
+      case "search_sessions": {
+        const q = command.query.trim().toLowerCase();
+        if (!q) return { type: "search_sessions", hits: [] };
+        const hits = sessions
+          .filter((s) => !s.parent_id && (command.include_archived || !s.archived))
+          .map((s) => {
+            const matchEv = history.find(
+              (e) =>
+                e.session_id === s.id &&
+                ((e.event.type === "user_message" && e.event.text.toLowerCase().includes(q)) ||
+                  (e.event.type === "text_delta" && e.event.text.toLowerCase().includes(q))),
+            );
+            const metaText = `${s.title} ${s.cwd ?? ""}`;
+            if (!matchEv && !metaText.toLowerCase().includes(q)) return null;
+            const snippet =
+              matchEv?.event.type === "user_message" || matchEv?.event.type === "text_delta"
+                ? matchEv.event.text.slice(0, 120)
+                : metaText.trim();
+            return {
+              session_id: s.id,
+              title: s.title,
+              cwd: s.cwd,
+              archived: s.archived,
+              snippet,
+              updated_at: s.updated_at,
+            };
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null)
+          .slice(0, command.limit ?? 20);
+        return { type: "search_sessions", hits };
+      }
       case "list_sessions": {
         const query = command.query?.trim().toLowerCase() ?? "";
         const filtered = sessions.filter((s) => {
@@ -258,6 +291,18 @@ export function createMockBridge(
         );
         return { type: "queued_message", message: removed };
       }
+      case "update_queued_message": {
+        const prev = queues.get(command.session_id) ?? [];
+        const exists = prev.some((q) => q.id === command.queue_id);
+        if (!exists) throw mockError("not_found");
+        setQueue(
+          command.session_id,
+          prev.map((q) => (q.id === command.queue_id ? { ...q, text: command.text.trim() } : q)),
+        );
+        return { type: "ok" };
+      }
+      case "resume_queue":
+        return { type: "ok" };
       case "respond_approval":
       case "respond_question": {
         const isAppr = command.type === "respond_approval";

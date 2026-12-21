@@ -165,6 +165,10 @@ pub struct SessionProcessEntry {
     pub memory_bytes: u64,
     pub elapsed: String,
     pub is_root: bool,
+    /// 该进程当前正在监听的本机 TCP 端口列表（升序去重，仅按需查询会话进程树时采集）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<u16>>", optional))]
+    pub listening_ports: Vec<u16>,
 }
 
 /// Hub 宿主机真实浏览器实况状态（按需拉起隔离 Chrome，并标记是否具备本机可见窗口）。

@@ -9,6 +9,7 @@ import { capabilities } from "../../state/connection";
 import { isInteractive } from "../../state/reconnectGrace";
 import { useMesh } from "../../state/store";
 import { openDialog, openSettings } from "../../state/ui";
+import { QuotaStrip } from "./QuotaStrip";
 import { SessionList } from "./SessionList";
 import { MOBILE_ROW_HEIGHT, SessionRow, SidebarActiveCtx } from "./SessionRow";
 import { HubMenu, InboxMenu } from "./SidebarMenus";
@@ -176,6 +177,8 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
             ) : null}
           </div>
         ) : null}
+
+        <QuotaStrip narrow={props.narrow} />
 
         {props.narrow ? null : (
           <div className={styles.foot}>

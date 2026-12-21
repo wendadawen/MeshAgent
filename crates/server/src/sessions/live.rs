@@ -160,6 +160,7 @@ impl LiveState {
         // 非打断、未归档的顶层会话无论成功或出错均标为未读；附着子会话与被打断回合保持已读。
         self.session.unread =
             !interrupted && !self.session.archived && self.session.parent_id.is_none();
+        crate::sessions::pump_decisions::sync_pending_summary(self);
         let now = now_ms();
         self.session.updated_at = now;
         self.mark_active(now);

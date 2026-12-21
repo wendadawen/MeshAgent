@@ -121,6 +121,13 @@ body[data-dragging="y"] {
   }
 }
 
+/* 离屏或折叠的 inert 容器内暂停所有 CSS 旋转/脉冲动画，降低移动端后台与切页电量消耗。 */
+[inert] *,
+[inert] *::before,
+[inert] *::after {
+  animation-play-state: paused !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -79,6 +79,13 @@
   overflow-y: auto;
 }
 
+.sec {
+  padding: var(--space-2) var(--space-3) var(--space-1);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  color: var(--color-text-4);
+}
+
 .item {
   display: flex;
   align-items: center;

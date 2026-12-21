@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
-use mesh_protocol::{CollabTurn, Event, EventEnvelope, Session};
+use mesh_protocol::{CollabTurn, Event, EventEnvelope, Session, SessionSearchHit};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous};
 
@@ -22,6 +22,7 @@ mod links;
 mod pages;
 mod queries;
 mod rows;
+mod search;
 use pages::ReadOrder;
 
 use codec::{
@@ -145,6 +146,8 @@ impl SqliteStore {
                 }
             }
         }
+        drop(conn);
+        search::ensure_search_fts(pool).await?;
         Ok(())
     }
 }
@@ -185,7 +188,18 @@ impl SqliteStore {
     }
 
     pub async fn save_session(&self, session: &Session) -> Result<(), StoreError> {
-        codec::write_session(&self.pool, session).await
+        codec::write_session(&self.pool, session).await?;
+        search::index_session_meta(&self.pool, session).await;
+        Ok(())
+    }
+
+    pub async fn search_sessions(
+        &self,
+        query: &str,
+        include_archived: bool,
+        limit: Option<u32>,
+    ) -> Result<Vec<SessionSearchHit>, StoreError> {
+        search::search_sessions(&self.pool, query, include_archived, limit).await
     }
 
     pub async fn get_agent_profiles(
@@ -377,14 +391,17 @@ impl SqliteStore {
         {
             return Err(StoreError::Query("模拟 TurnFinished 写盘失败".into()));
         }
-        codec::write_event(
+        let envelope = codec::write_event(
             &self.pool,
             &self.blob_tracker,
             self.attachments_dir.as_deref(),
             session_id,
             event,
         )
-        .await
+        .await?;
+        search::index_event_if_searchable(&self.pool, session_id, envelope.seq, &envelope.event)
+            .await;
+        Ok(envelope)
     }
 
     pub async fn list_events_since(

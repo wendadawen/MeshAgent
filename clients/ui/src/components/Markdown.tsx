@@ -4,11 +4,13 @@ import "katex/dist/katex.min.css";
 import {
   createContext,
   memo,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -19,12 +21,14 @@ import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
+import { extractLatexSelectionText } from "./katexCopy";
 import {
   createStreamingBlockCache,
   hasCrossBlockDefinitions,
   splitStreamingBlocks,
   updateStreamingBlocks,
 } from "./markdownBlocks";
+import { MarkdownBlockquote } from "./markdownCallout";
 import {
   CodeBlock,
   InPreCtx,
@@ -286,6 +290,7 @@ const MARKDOWN_COMPONENTS: Components = {
     <CodeBlock node={node as HastNode | undefined}>{children}</CodeBlock>
   ),
   code: ({ className, children }) => <InlineCode className={className}>{children}</InlineCode>,
+  blockquote: ({ children }) => <MarkdownBlockquote>{children}</MarkdownBlockquote>,
   table: ({ children }) => <MarkdownTable>{children}</MarkdownTable>,
   a: ({ href, children }) => <SafeLink href={href}>{children}</SafeLink>,
   img: ({ src, alt }) => <SafeImage src={src} alt={alt} />,
@@ -489,11 +494,19 @@ export const Markdown = memo(function Markdown(props: {
     [slideRuntime, streaming],
   );
 
+  const onCopySelection = useCallback((e: ClipboardEvent<HTMLDivElement>) => {
+    const latex = extractLatexSelectionText(e.currentTarget);
+    if (latex === null) return;
+    e.clipboardData.setData("text/plain", latex);
+    e.preventDefault();
+  }, []);
+
   return (
     <MarkdownCtx.Provider value={runtime}>
       <div
         ref={containerRef}
         className={streaming ? `${styles.md} ${styles.streaming}` : styles.md}
+        onCopy={onCopySelection}
       >
         {blocks && blocks.length > 1 ? (
           blocks.map((block, idx) => (

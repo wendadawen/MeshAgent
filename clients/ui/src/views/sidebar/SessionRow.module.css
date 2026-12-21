@@ -78,6 +78,11 @@
   font-weight: 600;
 }
 
+.attWaiting .note {
+  color: var(--color-warn-fg);
+  opacity: 0.85;
+}
+
 .rowOn.attWaiting {
   box-shadow:
     inset 2.5px 0 0 var(--color-warn),
@@ -120,33 +125,6 @@
   order: 3;
 }
 
-.childBadge {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  order: 1;
-  gap: 2px;
-  height: 16px;
-  padding: 0 5px;
-  border-radius: var(--radius-full);
-  background: var(--color-surface-sub);
-  font-size: var(--fs-2xs);
-  font-variant-numeric: tabular-nums;
-  line-height: 1;
-  color: var(--color-text-3);
-}
-
-.childBadgeBusy {
-  background: var(--color-accent-soft);
-  color: var(--color-accent);
-}
-
-.childBadgeWait {
-  background: var(--color-warn-soft);
-  color: var(--color-warn-fg);
-  font-weight: 600;
-}
-
 .vendorWrap {
   position: relative;
   display: inline-flex;
@@ -187,10 +165,8 @@
 }
 
 @media (min-width: 960px) and (hover: hover) and (pointer: fine) {
-  .row:hover .childBadge,
   .row:hover .vendorWrap,
   .row:hover .timeSlot,
-  .row[data-menu-open] .childBadge,
   .row[data-menu-open] .vendorWrap,
   .row[data-menu-open] .timeSlot {
     display: none;
@@ -248,24 +224,31 @@
 
 @media (max-width: 959px) {
   .moreWrap > button {
-    width: 28px;
-    height: 28px;
+    width: 36px;
+    height: 36px;
     border-radius: var(--radius-md);
-    color: var(--color-text-4);
+    color: var(--color-text-3);
+  }
+  .moreWrap > button > svg {
+    width: 18px;
+    height: 18px;
   }
   .row {
-    height: 42px;
+    height: 48px;
     margin: 1px 0;
-    gap: 4px;
+    gap: 6px;
     padding: 0 4px 0 10px;
+  }
+  .rowMain {
+    gap: 8px;
   }
   .rowIndented {
     padding-left: 24px;
   }
   .rowSub {
     height: auto;
-    min-height: 46px;
-    padding-block: 5px;
+    min-height: 52px;
+    padding-block: 6px;
   }
   .title {
     font-size: var(--fs-body);
@@ -284,7 +267,8 @@
     font-weight: 560;
   }
   .time {
-    min-width: 42px;
+    min-width: 44px;
+    font-size: var(--fs-sm);
     color: var(--color-text-3);
   }
   .timeRun {

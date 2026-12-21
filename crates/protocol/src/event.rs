@@ -87,7 +87,13 @@ pub enum Event {
         images: Vec<ImageAttachment>,
     },
     /// 排队等待发送的消息队列发生变化。
-    QueueUpdated { queue: Vec<QueuedMessage> },
+    QueueUpdated {
+        queue: Vec<QueuedMessage>,
+        /// 队列当前是否处于搁置态（如打断或续跑失败后暂停自动出队）。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+        held: bool,
+    },
     /// 新一轮模型执行开始。
     TurnStarted {
         turn_id: String,
@@ -180,6 +186,10 @@ pub enum Event {
         provider: Option<ProviderKind>,
         #[serde(default)]
         usage: Option<TurnUsage>,
+        /// 仅推送链路态使用：已有另一台桌面端正在直视该会话时置 `true`，抑制移动端重复完成通知。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+        suppress_notify: bool,
     },
     /// 网页标签 CDP 实时画面帧（JPEG/PNG Base64，`seq = 0` 瞬态帧）。
     WebScreencastFrame {

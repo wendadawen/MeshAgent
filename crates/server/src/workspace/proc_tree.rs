@@ -1,5 +1,7 @@
 //! 会话进程树只信任 Hub 的直接子进程；发信号前再次校验目标身份。
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+#[cfg(target_os = "macos")]
+use std::time::Duration;
 
 use mesh_execution::{
     ProcessSignal, ProcessSnapshot, collect_ancestors, kill_group, kill_pid, process_identity,
@@ -14,8 +16,10 @@ pub async fn list_session_processes(agent_pid: Option<u32>) -> Vec<SessionProces
         return Vec::new();
     };
     let raw = snapshot_processes().await.unwrap_or_default();
-    collect_tree(root, &raw)
-        .into_iter()
+    let tree = collect_tree(root, &raw);
+    let pids: Vec<u32> = tree.iter().map(|info| info.pid).collect();
+    let ports = collect_listening_ports(&pids).await;
+    tree.into_iter()
         .map(|info| SessionProcessEntry {
             pid: info.pid,
             ppid: info.ppid,
@@ -24,8 +28,138 @@ pub async fn list_session_processes(agent_pid: Option<u32>) -> Vec<SessionProces
             memory_bytes: info.memory_bytes,
             elapsed: info.elapsed.clone(),
             is_root: info.pid == root,
+            listening_ports: ports.get(&info.pid).cloned().unwrap_or_default(),
         })
         .collect()
+}
+
+/// 仅对已校验归属当前会话的子树 PID 按需探测监听中的 TCP 端口，绝不做全局后台轮询。
+async fn collect_listening_ports(pids: &[u32]) -> HashMap<u32, Vec<u16>> {
+    if pids.is_empty() {
+        return HashMap::new();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        collect_listening_ports_macos(pids).await
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let owned = pids.to_vec();
+        tokio::task::spawn_blocking(move || collect_listening_ports_linux(&owned))
+            .await
+            .unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        HashMap::new()
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn collect_listening_ports_macos(pids: &[u32]) -> HashMap<u32, Vec<u16>> {
+    let pid_arg = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut cmd = tokio::process::Command::new("lsof");
+    cmd.args(["-nP", "-a", "-p", &pid_arg, "-iTCP", "-sTCP:LISTEN", "-Fn"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await else {
+        return HashMap::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_lsof_listen_output(&text)
+}
+
+#[cfg(any(target_os = "macos", test))]
+/// 解析 `lsof -nP -a -p <pids> -iTCP -sTCP:LISTEN -Fn` 输出，按 PID 收集升序去重监听端口。
+fn parse_lsof_listen_output(output: &str) -> HashMap<u32, Vec<u16>> {
+    let mut by_pid: HashMap<u32, BTreeSet<u16>> = HashMap::new();
+    let mut current_pid: Option<u32> = None;
+    for line in output.lines() {
+        if let Some(rest) = line.strip_prefix('p') {
+            current_pid = rest.trim().parse::<u32>().ok();
+        } else if let Some(rest) = line.strip_prefix('n')
+            && let Some(pid) = current_pid
+            && let Some(port) = parse_endpoint_port(rest)
+        {
+            by_pid.entry(pid).or_default().insert(port);
+        }
+    }
+    by_pid
+        .into_iter()
+        .map(|(pid, set)| (pid, set.into_iter().collect()))
+        .collect()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_endpoint_port(endpoint: &str) -> Option<u16> {
+    let cleaned = endpoint.trim();
+    let (_, port_part) = cleaned.rsplit_once(':')?;
+    let digits = port_part.split_whitespace().next()?;
+    let port = digits.parse::<u16>().ok()?;
+    (port > 0).then_some(port)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_net_tcp_listen(content: &str) -> HashMap<u64, u16> {
+    let mut inode_ports = HashMap::new();
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 10 || cols[3] != "0A" {
+            continue;
+        }
+        let Some((_, hex_port)) = cols[1].rsplit_once(':') else {
+            continue;
+        };
+        let (Ok(port), Ok(inode)) = (u16::from_str_radix(hex_port, 16), cols[9].parse::<u64>())
+        else {
+            continue;
+        };
+        if port > 0 && inode > 0 {
+            inode_ports.insert(inode, port);
+        }
+    }
+    inode_ports
+}
+
+#[cfg(target_os = "linux")]
+fn collect_listening_ports_linux(pids: &[u32]) -> HashMap<u32, Vec<u16>> {
+    let mut inode_ports = HashMap::new();
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            inode_ports.extend(parse_proc_net_tcp_listen(&text));
+        }
+    }
+    if inode_ports.is_empty() {
+        return HashMap::new();
+    }
+    let mut out = HashMap::new();
+    for &pid in pids {
+        let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        let mut ports = BTreeSet::new();
+        for entry in entries.flatten() {
+            let Ok(target) = std::fs::read_link(entry.path()) else {
+                continue;
+            };
+            if let Some(s) = target.to_str()
+                && let Some(inner) = s.strip_prefix("socket:[").and_then(|v| v.strip_suffix(']'))
+                && let Ok(inode) = inner.parse::<u64>()
+                && let Some(&port) = inode_ports.get(&inode)
+            {
+                ports.insert(port);
+            }
+        }
+        if !ports.is_empty() {
+            out.insert(pid, ports.into_iter().collect());
+        }
+    }
+    out
 }
 
 pub async fn kill_session_child_process(
@@ -141,5 +275,21 @@ mod tests {
         raw[2].ppid = 1;
         assert!(collect_tree(root, &raw).is_empty());
         assert!(collect_tree(root, &raw[3..]).is_empty());
+    }
+
+    #[test]
+    fn parses_lsof_and_proc_net_tcp_listening_ports() {
+        let lsof =
+            "p4201\nf12\nn127.0.0.1:5173\nf14\nn[::1]:5173\nf15\nn*:3000\np4202\nf8\nn[::]:8080\n";
+        let parsed = parse_lsof_listen_output(lsof);
+        assert_eq!(parsed.get(&4201), Some(&vec![3000, 5173]));
+        assert_eq!(parsed.get(&4202), Some(&vec![8080]));
+
+        let proc_tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 98765 1 0 100 0 0 10 0\n\
+   1: 0100007F:1F90 0100007F:C123 01 00000000:00000000 00:00000000 00000000  1000        0 99999 1 0 100 0 0 10 0\n";
+        let inodes = parse_proc_net_tcp_listen(proc_tcp);
+        assert_eq!(inodes.get(&98765), Some(&0x1435));
+        assert_eq!(inodes.get(&99999), None);
     }
 }

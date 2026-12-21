@@ -96,12 +96,23 @@ impl LiveSession {
         engine: &Engine,
         edit: impl FnOnce(&mut LiveState) -> Result<R, SessionError>,
     ) -> Result<R, SessionError> {
-        let (session_id, queue, out) = {
+        let (session_id, queue, held, out) = {
             let mut state = self.inner.lock().await;
             let out = edit(&mut state)?;
-            (state.session.id.clone(), queue_snapshot(&state.queue), out)
+            let held = state.gate == QueueGate::Held && !state.queue.is_empty();
+            (
+                state.session.id.clone(),
+                queue_snapshot(&state.queue),
+                held,
+                out,
+            )
         };
-        engine::publish(engine, Some(&session_id), Event::QueueUpdated { queue }).await?;
+        engine::publish(
+            engine,
+            Some(&session_id),
+            Event::QueueUpdated { queue, held },
+        )
+        .await?;
         Ok(out)
     }
 }

@@ -3,4 +3,8 @@
 /**
  * 当前会话的进程树节点。CPU 占用以 0.1% 为单位；is_root 标识不可由子进程按钮终止的 Agent 主进程。
  */
-export type SessionProcessEntry = { pid: number, ppid: number, command: string, cpu_percent_tenths: number, memory_bytes: number, elapsed: string, is_root: boolean, };
+export type SessionProcessEntry = { pid: number, ppid: number, command: string, cpu_percent_tenths: number, memory_bytes: number, elapsed: string, is_root: boolean, 
+/**
+ * 该进程当前正在监听的本机 TCP 端口列表（升序去重，仅按需查询会话进程树时采集）。
+ */
+listening_ports?: Array<number>, };

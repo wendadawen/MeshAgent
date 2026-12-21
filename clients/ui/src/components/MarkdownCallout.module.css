@@ -1,0 +1,75 @@
+/* GitHub Callout 提示框样式：全部复用语义色令牌，亮/暗主题天然和谐。 */
+
+.callout {
+  padding: var(--space-3) var(--space-4);
+  border-left: 3px solid var(--color-accent);
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
+  background: var(--color-accent-soft);
+  color: var(--color-text-prose);
+}
+
+.title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.body {
+  margin-top: var(--space-1);
+}
+
+.body > :first-child {
+  margin-top: 0;
+}
+
+.body > * + * {
+  margin-top: 0.5em;
+}
+
+.note {
+  border-left-color: var(--color-accent);
+  background: var(--color-accent-soft);
+}
+
+.note .title {
+  color: var(--color-accent);
+}
+
+.tip {
+  border-left-color: var(--color-ok);
+  background: var(--color-ok-soft);
+}
+
+.tip .title {
+  color: var(--color-ok-fg);
+}
+
+.important {
+  border-left-color: var(--color-accent);
+  background: color-mix(in srgb, var(--color-accent) 11%, var(--color-surface-sub));
+}
+
+.important .title {
+  color: var(--color-accent);
+}
+
+.warning {
+  border-left-color: var(--color-warn);
+  background: var(--color-warn-soft);
+}
+
+.warning .title {
+  color: var(--color-warn-fg);
+}
+
+.caution {
+  border-left-color: var(--color-err);
+  background: var(--color-err-soft);
+}
+
+.caution .title {
+  color: var(--color-err-fg);
+}

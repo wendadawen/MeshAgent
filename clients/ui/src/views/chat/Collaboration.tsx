@@ -67,12 +67,8 @@ function childPreview(child: CollabChild): { text: string; isError: boolean } | 
   return null;
 }
 
-/** 协作列表交互态（主对话底部卡片与顶栏弹层共用）：脏快照刷新、展开态、停止锁与跳转。 */
-function useCollabListState(
-  session: Session,
-  children: readonly CollabChild[],
-  onAfterOpenChild?: () => void,
-) {
+/** 协作列表交互态（主对话底部卡片与工作区协作页共用）：脏快照刷新、展开态、停止锁与跳转。 */
+function useCollabListState(session: Session, children: readonly CollabChild[]) {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
   const dirty = useMesh((s) => Boolean(s.collabDirty[session.id]));
@@ -120,13 +116,9 @@ function useCollabListState(
     () => runStopAll(() => interruptAll(session.id)),
     [runStopAll, session.id],
   );
-  const handleOpenChild = useCallback(
-    (childId: string) => {
-      onAfterOpenChild?.();
-      selectSession(childId);
-    },
-    [onAfterOpenChild],
-  );
+  const handleOpenChild = useCallback((childId: string) => {
+    selectSession(childId);
+  }, []);
 
   const renderChildList = (list: CollabChild[], label: string) => (
     <ul className={styles.list} aria-label={label}>
@@ -291,12 +283,8 @@ function CollabListBody(props: {
   );
 }
 
-/** 顶栏常驻子会话弹层：始终可浏览当前主会话全部活跃与历史子会话，支持按轮回放与进入完整对话。 */
-export const CollaborationPopover = memo(function CollaborationPopover(props: {
-  session: Session;
-  onClose?: () => void;
-}) {
-  const { onClose } = props;
+/** 工作区「协作」标签页：完整纵向浏览当前主会话全部活跃与历史子会话，支持按轮回放、停止与跳转完整对话。 */
+export const CollaborationTab = memo(function CollaborationTab(props: { session: Session }) {
   const liveSession = useSession(props.session.id);
   const session = liveSession ?? props.session;
   const storedCollab = useMesh((s) => s.collabs[session.id]);
@@ -318,15 +306,15 @@ export const CollaborationPopover = memo(function CollaborationPopover(props: {
     }));
   }, [storedCollab, sessions, session.id]);
 
-  const ctrl = useCollabListState(session, children, onClose);
+  const ctrl = useCollabListState(session, children);
   const primaryList = ctrl.hasActiveBatch ? ctrl.active : ctrl.history;
   const stats = useMemo(() => summarizeCollab(children), [children]);
 
   return (
-    <div className={styles.popoverWrap} aria-label="子会话弹层">
-      <div className={styles.popoverHead}>
-        <span className={styles.popoverTitle}>
-          <span className={styles.popoverTitleText}>子会话</span>
+    <div className={styles.paneWrap} aria-label="子会话列表视图">
+      <div className={styles.paneHead}>
+        <span className={styles.paneTitle}>
+          <span>子会话</span>
           <span className={styles.ratio}>
             {stats.done > 0 ? `完成 ${stats.done}/${stats.total}` : `共 ${stats.total} 项`}
           </span>
@@ -335,7 +323,7 @@ export const CollaborationPopover = memo(function CollaborationPopover(props: {
           <StopAllButton disabled={!ctrl.connected || ctrl.busyStop} onClick={ctrl.handleStopAll} />
         ) : null}
       </div>
-      <div className={styles.popoverBody}>
+      <div className={styles.paneBody}>
         <CollabListBody
           ctrl={ctrl}
           primaryList={primaryList}

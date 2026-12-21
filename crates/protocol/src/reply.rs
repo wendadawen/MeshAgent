@@ -8,7 +8,8 @@ use crate::collab::CollabChild;
 use crate::event::EventEnvelope;
 use crate::model::{
     ApprovalRequest, DirEntryInfo, ExternalMcpServer, HubSettings, LinkInfo, ProviderInfo,
-    ProviderQuota, QuestionRequest, QueuedMessage, Session, SessionProcessInfo, SessionStats,
+    ProviderQuota, QuestionRequest, QueuedMessage, Session, SessionProcessInfo, SessionSearchHit,
+    SessionStats,
 };
 use crate::workspace::{
     BgTaskInfo, CdpTargetInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchDiff,
@@ -53,6 +54,9 @@ pub enum Reply {
     Sessions {
         sessions: Vec<Session>,
     },
+    SearchSessions {
+        hits: Vec<SessionSearchHit>,
+    },
     Session(Box<Session>),
     Pending {
         approvals: Vec<ApprovalRequest>,
@@ -73,6 +77,10 @@ pub enum Reply {
         #[serde(default)]
         has_more: bool,
         queue: Vec<QueuedMessage>,
+        /// 排队队列当前是否处于搁置态（需用户点击继续或发新消息解除）。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+        queue_held: bool,
         pending_approvals: Vec<ApprovalRequest>,
         #[serde(default)]
         pending_questions: Vec<QuestionRequest>,

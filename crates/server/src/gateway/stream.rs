@@ -203,6 +203,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     let _ = cancel_tx.send(true);
     // 等全部附着请求退出后回收，避免并发提交把已断开连接的流重新插入。
     cancel_tx.closed().await;
+    state.focus.remove(conn_id);
     state.web_preview.detach_for_conn(conn_id).await;
     drop(writer);
     let mut writer_task = writer_task;
@@ -416,11 +417,35 @@ async fn run_loop(
             event = next_broadcast(&mut events), if !catching_up && can_send_data => {
                 prefer_sync = false;
                 match event {
-                    Ok(envelope) if envelope.seq > sync.last_sent => {
+                    Ok(mut envelope) if envelope.seq > sync.last_sent => {
                         let seq = envelope.seq;
                         if child_cache.should_skip_for_link(state, &envelope).await {
                             sync.last_sent = seq;
                             continue;
+                        }
+                        if matches!(
+                            envelope.event,
+                            mesh_protocol::Event::TextDelta { .. }
+                                | mesh_protocol::Event::ThinkingDelta { .. }
+                                | mesh_protocol::Event::StreamRollback { .. }
+                        ) && state
+                            .focus
+                            .should_skip_delta(conn.conn_id, envelope.session_id.as_deref())
+                        {
+                            sync.last_sent = seq;
+                            continue;
+                        }
+                        if let mesh_protocol::Event::TurnFinished {
+                            ok: true,
+                            interrupted: false,
+                            ref mut suppress_notify,
+                            ..
+                        } = envelope.event
+                            && state
+                                .focus
+                                .has_other_desktop_viewing(conn.conn_id, envelope.session_id.as_deref())
+                        {
+                            *suppress_notify = true;
                         }
                         match writer.try_send_data(ServerFrame::Event { envelope }) {
                             SendState::Sent => sync.last_sent = seq,

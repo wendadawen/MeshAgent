@@ -14,6 +14,7 @@ import type {
   Session,
 } from "../../src/protocol";
 import { createEmptyHubState, useMesh, type MeshState } from "../../src/state/store";
+import { clearAllPendingSends } from "../../src/state/pendingSends";
 import { EMPTY_TIMELINE } from "../../src/state/timeline";
 import type { Timeline, TurnEntry } from "../../src/state/types";
 
@@ -41,6 +42,7 @@ export async function flushMicrotasks(rounds = 8): Promise<void> {
 
 /** 将全局 useMesh 仓库原子重置为干净初始态，并按需叠加用例覆写。 */
 export function resetMeshState(overrides: Partial<MeshState> = {}): void {
+  clearAllPendingSends();
   useMesh.setState({
     ...createEmptyHubState(),
     hubs: [],

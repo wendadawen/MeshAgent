@@ -504,16 +504,21 @@ async fn control_locked(
     let mut promoted_from: Option<(String, usize)> = None;
     match ctl {
         Control::Stop { .. } => {
-            let mut state = live.inner.lock().await;
-            if !state.queue.is_empty() || !state.system_queue.is_empty() {
-                state.gate = QueueGate::Held;
-            }
-            // 冷启动期尚未安装驱动时递增代际，立刻作废后台在途 `ensure_driver`。
-            if cold_launching && state.driver.is_none() {
-                state.driver_gen = state.driver_gen.saturating_add(1);
-            }
-            if let Some(turn) = state.current_turn.as_mut() {
-                turn.interrupting = true;
+            let held_user_queue = {
+                let mut state = live.inner.lock().await;
+                if !state.queue.is_empty() || !state.system_queue.is_empty() {
+                    state.gate = QueueGate::Held;
+                }
+                if cold_launching && state.driver.is_none() {
+                    state.driver_gen = state.driver_gen.saturating_add(1);
+                }
+                if let Some(turn) = state.current_turn.as_mut() {
+                    turn.interrupting = true;
+                }
+                !state.queue.is_empty()
+            };
+            if held_user_queue {
+                let _ = live.edit_queue(engine, |_| Ok(())).await;
             }
         }
         Control::Promote(queue_id) => {

@@ -41,6 +41,7 @@ pub struct SessionDetail {
     pub events: Vec<EventEnvelope>,
     pub has_more: bool,
     pub queue: Vec<QueuedMessage>,
+    pub queue_held: bool,
     pub pending_approvals: Vec<ApprovalRequest>,
     pub pending_questions: Vec<QuestionRequest>,
     pub stats: Option<SessionStats>,
@@ -229,17 +230,18 @@ impl SessionManager {
         limit: Option<u32>,
     ) -> Result<SessionDetail, SessionError> {
         let live = self.lives.lock().await.get(session_id).cloned();
-        let (session, queue, pending, pending_questions) = if let Some(live) = live {
+        let (session, queue, queue_held, pending, pending_questions) = if let Some(live) = live {
             let state = live.inner.lock().await;
             (
                 state.session.clone(),
                 queue_snapshot(&state.queue),
+                state.gate == QueueGate::Held && !state.queue.is_empty(),
                 state.pending.clone(),
                 state.pending_questions.clone(),
             )
         } else {
             let session = self.stored_session(session_id).await?;
-            (session, Vec::new(), Vec::new(), Vec::new())
+            (session, Vec::new(), false, Vec::new(), Vec::new())
         };
         let (raw, has_more, stats) = self.history_page(&session.id, None, limit).await?;
         let session = self.engine.enrich(session).await;
@@ -248,6 +250,7 @@ impl SessionManager {
             events: raw,
             has_more,
             queue,
+            queue_held,
             pending_approvals: pending,
             pending_questions,
             stats,
@@ -353,6 +356,9 @@ impl SessionManager {
                 }
                 !hit
             });
+            if !removed.is_empty() {
+                crate::sessions::pump_decisions::sync_pending_summary(&mut state);
+            }
             removed
         };
         for question_id in resolved {
@@ -581,6 +587,7 @@ pub(super) async fn sweep_idle(
 }
 
 mod controls;
+mod queue_ops;
 
 #[cfg(test)]
 mod tests;

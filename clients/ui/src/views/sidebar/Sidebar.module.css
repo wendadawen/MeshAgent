@@ -353,25 +353,38 @@
 
 @media (max-width: 959px) {
   .top {
-    gap: 4px;
-    padding: 0 12px;
+    gap: 6px;
+    padding: 0 10px 0 12px;
     border-bottom: 1px solid var(--color-line);
   }
   .top > button {
-    width: 32px;
-    height: 32px;
-    border-radius: var(--radius-md);
+    width: 38px;
+    height: 38px;
+    border-radius: var(--radius-lg);
   }
-  .host,
+  .top > button > svg {
+    width: 20px;
+    height: 20px;
+  }
+  .host {
+    height: 40px;
+  }
+  .hostName {
+    font-size: var(--fs-lg);
+  }
   .inbox,
   .search {
-    height: 36px;
+    height: 40px;
+  }
+  .search > svg {
+    width: 16px;
+    height: 16px;
   }
   .actions {
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding: 8px 12px 6px;
+    padding: 10px 12px 6px;
   }
   .search {
     padding: 0 12px;
@@ -392,21 +405,25 @@
     padding-bottom: max(16px, env(safe-area-inset-bottom));
   }
   .sec {
-    padding: 12px 10px 4px;
+    padding: 14px 10px 4px;
     font-size: var(--fs-sm);
   }
   .group {
-    height: 32px;
+    height: 38px;
     margin-top: 8px;
     padding: 0 4px 0 10px;
   }
   .groupAct {
-    width: 32px;
-    height: 32px;
+    width: 36px;
+    height: 36px;
     border-radius: var(--radius-md);
   }
+  .groupAct > svg {
+    width: 18px;
+    height: 18px;
+  }
   .more {
-    height: 34px;
+    height: 38px;
     padding-left: 10px;
   }
   .arch {
@@ -414,7 +431,7 @@
     background: var(--color-bg-side);
   }
   .archHead {
-    min-height: 44px;
+    min-height: 46px;
     height: auto;
     padding: 0 10px;
     color: var(--color-text-2);

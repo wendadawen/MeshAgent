@@ -106,6 +106,22 @@ pub enum Command {
         include_archived: bool,
         query: Option<String>,
     },
+    /// 跨会话全文搜索（基于 Hub SQLite FTS5 索引标题、路径与对话正文）。
+    SearchSessions {
+        query: String,
+        #[serde(default)]
+        include_archived: bool,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// 同步本连接当前聚焦的会话与前台/桌面端身份，用于服务端过滤非聚焦会话流式增量及多端防重通知。
+    SetFocus {
+        #[serde(default)]
+        session_id: Option<String>,
+        active: bool,
+        #[serde(default)]
+        desktop: bool,
+    },
     /// 新建会话（`cwd` 为空表示无项目，后台自动分配独立沙箱目录）。
     CreateSession {
         provider: ProviderKind,
@@ -166,6 +182,14 @@ pub enum Command {
         session_id: String,
         queue_id: String,
     },
+    /// 原地修改排队中尚未发送的消息正文。
+    UpdateQueuedMessage {
+        session_id: String,
+        queue_id: String,
+        text: String,
+    },
+    /// 恢复因打断或续跑失败而处于搁置态的排队队列（空闲态立即出队启动）。
+    ResumeQueue { session_id: String },
     /// 打断当前正在执行的轮次。
     InterruptSession { session_id: String },
     /// 停止全部：打断顶层主会话及其全部直属且未归档子会话（不影响后台任务）。
@@ -182,11 +206,14 @@ pub enum Command {
         #[cfg_attr(test, ts(optional = nullable))]
         limit: Option<u32>,
     },
-    /// 响应工具审批请求。
+    /// 响应工具审批请求；拒绝时可附带简短说明，由服务端立即转为纠偏指令发送。
     RespondApproval {
         session_id: String,
         approval_id: String,
         decision: ApprovalDecision,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        reason: Option<String>,
     },
     /// 回答 Agent 发起的提问。
     RespondQuestion {

@@ -196,6 +196,14 @@
   color: var(--color-text-3);
 }
 
+.sending {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
+}
+
 @media (max-width: 959px) {
   .tag {
     display: none;
@@ -203,6 +211,10 @@
 
   .bubbleWrap {
     max-width: 88%;
+  }
+
+  .collapsed {
+    max-height: 144px;
   }
 
   .toggle {

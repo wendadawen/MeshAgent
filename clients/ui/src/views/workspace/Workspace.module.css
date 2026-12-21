@@ -179,21 +179,21 @@
 
 @media (max-width: 959px) {
   .tabBar {
-    height: 44px;
+    height: var(--top-h);
     padding: 0 8px 0 6px;
     background: var(--color-bg);
   }
 
   .tab {
     height: 100%;
-    padding: 0 10px;
-    font-size: var(--fs-ui);
+    padding: 0 11px;
+    font-size: var(--fs-body);
   }
 
   .tabClose {
     position: relative;
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     margin-right: 2px;
   }
 

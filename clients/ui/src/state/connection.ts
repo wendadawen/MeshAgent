@@ -14,6 +14,7 @@ import {
 } from "./connectionRecovery";
 import { dropHubDrafts, switchHubDrafts } from "./drafts";
 import { reportError } from "./errors";
+import { bindHubFocusSync } from "./focusSync";
 import { NARROW_MEDIA_QUERY } from "./format";
 import {
   applyHubName,
@@ -239,6 +240,7 @@ export function startConnection(b: ClientBridge): () => void {
   const offPrefs = bindNotifyPrefs(b);
   const offTheme = bindSystemThemeSync(b);
   const offActiveSession = bindActiveSessionSync(b);
+  const offHubFocus = bindHubFocusSync(b);
   const offNotifyToast = bindNotifyToastCleanup(b);
   useMesh.setState({
     sessions: [],
@@ -252,6 +254,7 @@ export function startConnection(b: ClientBridge): () => void {
   void initUpdater(b);
   return () => {
     offNotifyToast();
+    offHubFocus();
     offActiveSession();
     offTheme();
     offPrefs();

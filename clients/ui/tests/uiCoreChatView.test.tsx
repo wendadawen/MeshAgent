@@ -59,7 +59,7 @@ describe("对话与输入核心交互回归", () => {
     vi.restoreAllMocks();
   });
 
-  it("P0-1：撤回排队使用服务端 queued_message 完整图片并过滤空 base64，mock 返回完整消息", async () => {
+  it("P0-1：排队删除不覆盖输入草稿、原地编辑发 update_queued_message，mock 撤回仍返回完整原图", async () => {
     const s1 = sess("s1", "图片队列");
     const fullQueued: QueuedMessage = {
       id: "q1",
@@ -67,12 +67,7 @@ describe("对话与输入核心交互回归", () => {
       images: [FULL_IMG],
       queued_at: 10,
     };
-    const mixedQueued: QueuedMessage = {
-      id: "q2",
-      text: "过滤占位图",
-      images: [STRIPPED_IMG, FULL_IMG],
-      queued_at: 20,
-    };
+    const cmds: Command[] = [];
     const { bridge, emit } = createTestBridge({
       listHubs: async () => [HUB_A],
       connect: async () => {
@@ -84,11 +79,12 @@ describe("对话与输入核心交互回归", () => {
       },
       getHubState: async () => testConnectedState("hub-a", "Hub A"),
       invoke: async (_hubId, cmd: Command): Promise<Reply> => {
+        cmds.push(cmd);
         if (cmd.type === "cancel_queued_message") {
-          return {
-            type: "queued_message",
-            message: cmd.queue_id === "q2" ? mixedQueued : fullQueued,
-          };
+          return { type: "queued_message", message: fullQueued };
+        }
+        if (cmd.type === "update_queued_message") {
+          return { type: "ok" };
         }
         return defaultHubReply(cmd, { name: "Hub A", sessions: [s1], providers: PROVIDERS });
       },
@@ -96,27 +92,39 @@ describe("对话与输入核心交互回归", () => {
     stopConn = startConnection(bridge);
     await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
 
-    // 1. 队列缓存中仅剩空 base64 占位时，撤回从服务端 queued_message 恢复完整图片。
+    // 1. 原地编辑排队消息直接下发 update_queued_message，不破坏当前草稿。
+    setDraft("s1", { text: "写到一半的草稿", images: [] });
     useMesh.setState({
       queues: { s1: [{ id: "q1", text: "带图消息", images: [STRIPPED_IMG], queued_at: 10 }] },
     });
     const view = render(<Composer session={s1} />);
-    fireEvent.click(screen.getByTitle("撤回并编辑"));
-    await waitFor(() => expect(draftOf("s1")).toEqual({ text: "带图消息", images: [FULL_IMG] }));
+    fireEvent.click(screen.getByTitle("编辑排队消息"));
+    const editInput = screen.getByLabelText("编辑排队消息") as HTMLInputElement;
+    fireEvent.change(editInput, { target: { value: "原地修改后的排队消息" } });
+    fireEvent.keyDown(editInput, { key: "Enter" });
+    await waitFor(() =>
+      expect(cmds).toContainEqual({
+        type: "update_queued_message",
+        session_id: "s1",
+        queue_id: "q1",
+        text: "原地修改后的排队消息",
+      }),
+    );
+    expect(draftOf("s1")).toEqual({ text: "写到一半的草稿", images: [] });
+
+    // 2. 删除排队消息仅发 cancel_queued_message，不覆盖已有草稿。
+    fireEvent.click(screen.getByTitle("删除排队消息"));
+    await waitFor(() =>
+      expect(cmds).toContainEqual({
+        type: "cancel_queued_message",
+        session_id: "s1",
+        queue_id: "q1",
+      }),
+    );
+    expect(draftOf("s1")).toEqual({ text: "写到一半的草稿", images: [] });
     view.unmount();
 
-    // 2. 服务端返回含空 base64 占位图的 queued_message 时自动过滤空图，不污染输入框。
-    setDraft("s1", { text: "", images: [] });
-    useMesh.setState({
-      queues: {
-        s1: [mixedQueued],
-      },
-    });
-    render(<Composer session={s1} />);
-    fireEvent.click(screen.getByTitle("撤回并编辑"));
-    await waitFor(() => expect(draftOf("s1")).toEqual({ text: "过滤占位图", images: [FULL_IMG] }));
-
-    // 3. mock 桥 cancel_queued_message 返回 queued_message（含完整原图）。
+    // 3. mock 桥 cancel_queued_message 仍返回 queued_message（含完整原图）。
     const mockBridge = createMockBridge();
     await mockBridge.pairHub("ma1-mock-first");
     await mockBridge.connect(MOCK_HUB_ID);
