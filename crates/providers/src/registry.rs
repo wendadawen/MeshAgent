@@ -16,8 +16,8 @@ use crate::registry_cache::{
 use crate::registry_probe::{apply_model_probe, apply_quota_probe};
 use crate::traits::{ProviderQuotaSnapshot, SessionDriver};
 
-/// 单厂商成功探测（可用且模型非空）的短缓存时长，避免多端连入频繁重复拉起 CLI。
-const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+/// 单厂商成功探测（可用且模型非空）的新鲜缓存时长，避免短时间内重复拉起外部 CLI。
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(300);
 const MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const QUOTA_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -138,7 +138,7 @@ impl RegistryState {
         let cache_path = cache_dir.map(|dir| cache_file_path(&dir));
         let (models, quotas) = cache_path
             .as_deref()
-            .map(|path| load_warm_caches(path, PROBE_CACHE_TTL))
+            .map(load_warm_caches)
             .unwrap_or_default();
         let (persisted_seq, _) = watch::channel(0);
         Self {
@@ -320,25 +320,22 @@ impl ProviderRegistry {
             .collect()
     }
 
-    /// 探测单个已注册厂商的可用性与模型列表（复用 TTL 缓存、冷启秒出并合并并发）。
+    /// 探测单个已注册厂商的可用性与模型列表（命中内存/磁盘缓存零等待直出，过期仅后台静默刷新）。
     pub async fn probe_one(&self, kind: ProviderKind) -> Option<ProviderInfo> {
         let driver = self.drivers.get(&kind).cloned()?;
-        let warm = {
+        let stale_cached = {
             let mut guard = self.state.cache.lock().await;
             if let Some(entry) = guard.get_mut(&kind) {
-                if entry.disk_warm {
-                    entry.disk_warm = false;
-                    Some(entry.info.clone())
-                } else if entry.at.elapsed() < PROBE_CACHE_TTL {
+                if !entry.disk_warm && entry.at.is_some_and(|at| at.elapsed() < PROBE_CACHE_TTL) {
                     return Some(entry.info.clone());
-                } else {
-                    None
                 }
+                entry.disk_warm = false;
+                Some(entry.info.clone())
             } else {
                 None
             }
         };
-        if let Some(info) = warm {
+        if let Some(info) = stale_cached {
             let _ = ensure_model_flight(Arc::clone(&self.state), kind, driver, false);
             return Some(info);
         }
@@ -362,7 +359,9 @@ impl ProviderRegistry {
             let mut guard = self.state.cache.lock().await;
             guard
                 .iter_mut()
-                .filter(|(_, entry)| entry.disk_warm || entry.at.elapsed() < PROBE_CACHE_TTL)
+                .filter(|(_, entry)| {
+                    entry.disk_warm || entry.at.is_some_and(|at| at.elapsed() < PROBE_CACHE_TTL)
+                })
                 .map(|(k, entry)| {
                     let was_warm = entry.disk_warm;
                     entry.disk_warm = false;

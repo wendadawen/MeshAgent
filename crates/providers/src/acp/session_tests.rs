@@ -462,3 +462,25 @@ async fn next_steered_waiter_cancels_and_shuts_down_on_grace_timeout() {
     assert!(matches!(next, SteerNext::Cancelled));
     assert!(rpc.is_closed(), "cancel_grace 超时后必须关停连接");
 }
+
+#[tokio::test]
+async fn set_model_during_active_turn_does_not_wait_for_ready_gate() {
+    let (session, _rx, _peer) = setup_session(PermissionMode::Auto).await;
+    let _turn_gen = session.state.flags.try_begin_turn().expect("begin turn");
+    // 模拟冷启动握手正持有 ready_gate：活跃轮中切模型必须立即更新目标并返回，不得阻塞。
+    let _ready_hold = session.state.ready_gate.lock().await;
+    tokio::time::timeout(
+        Duration::from_millis(200),
+        session.set_model("fast-next", Some("low"), false, false, None),
+    )
+    .await
+    .expect("活跃轮切模型不得阻塞于 ready_gate")
+    .expect("set_model 成功");
+    assert_eq!(
+        *session.state.desired_model.lock().await,
+        DesiredModel {
+            model: "fast-next".into(),
+            effort: Some("low".into()),
+        }
+    );
+}

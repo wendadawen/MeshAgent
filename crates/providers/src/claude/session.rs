@@ -273,6 +273,16 @@ impl DriverSession for ClaudeSession {
         let next_effort = trim_non_empty(effort);
         let next_tier = trim_non_empty(context_tier);
         let wire_model = super::claude_wire_model(model, next_tier.as_deref());
+        // 活跃轮次（含冷启动握手期）仅更新内存目标，绝不争抢 `ready_gate` 阻塞等待启动初始化。
+        if self.state.flags.is_active() {
+            let mut m = self.state.model_state.lock().await;
+            m.model = model.to_string();
+            m.context_tier = next_tier;
+            m.effort = next_effort;
+            m.fast = fast;
+            m.thinking = thinking;
+            return Ok(());
+        }
         // 与 `ensure_channel` 共用 `ready_gate` 串行化，绝不持 `model_state` 锁跨 I/O，也不会斩杀并发启动的轮次。
         let _ready = self.state.ready_gate.lock().await;
         if !self.state.flags.is_active()

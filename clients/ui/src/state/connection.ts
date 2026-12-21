@@ -27,6 +27,7 @@ import {
   syncHubScopes,
 } from "./hubSync";
 import * as localHub from "./localHub";
+import { clearAllPendingModels } from "./modelSwitch";
 import * as notifyNav from "./notificationTarget";
 import {
   announceAlerts,
@@ -92,6 +93,7 @@ export {
 function resetHubEpoch(drainMode: "discard" | "sync_only" = "discard") {
   drainPendingBatch(drainMode);
   clearCollabRefreshes();
+  clearAllPendingModels();
   clearHubFlights();
   clearReconnectGrace();
   invalidateAllHydrations();

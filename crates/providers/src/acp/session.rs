@@ -252,6 +252,11 @@ impl DriverSession for AcpSession {
             model: model.to_string(),
             effort: trim_non_empty(effort),
         };
+        // 活跃轮次（含冷启动握手期）仅更新内存目标，绝不争抢 `ready_gate` 阻塞等待连接初始化。
+        if self.state.flags.is_active() {
+            *self.state.desired_model.lock().await = next;
+            return Ok(());
+        }
         // 用 `ready_gate` 与 `ensure_ready` 串行化，绝不持 `desired_model` 锁跨越远端 RPC。
         let _ready = self.state.ready_gate.lock().await;
         if !self.state.flags.is_active()

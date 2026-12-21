@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use mesh_protocol::{ProviderInfo, ProviderKind, ProviderQuota};
 use serde_json::{Value, json};
@@ -14,7 +14,8 @@ const CACHE_REL_PATH: &str = "runtime/provider-cache.json";
 
 #[derive(Clone)]
 pub(crate) struct CachedProbe {
-    pub at: Instant,
+    /// 进程内最近一次成功探测的时刻；`None` 表示来自磁盘冷启缓存、尚未在本进程刷新。
+    pub at: Option<Instant>,
     pub checked_at: i64,
     pub disk_warm: bool,
     pub info: ProviderInfo,
@@ -36,15 +37,11 @@ pub(crate) struct DiskProviderCache {
 /// 从磁盘冷启缓存加载初始内存缓存表（标记 `disk_warm = true` 与 `stale = Some(true)`）。
 pub(crate) fn load_warm_caches(
     path: &Path,
-    probe_ttl: Duration,
 ) -> (
     HashMap<ProviderKind, CachedProbe>,
     HashMap<ProviderKind, CachedQuota>,
 ) {
     let disk = load_disk_cache(path);
-    let stale_at = Instant::now()
-        .checked_sub(probe_ttl)
-        .unwrap_or_else(Instant::now);
     let mut models = HashMap::new();
     for (kind, (checked_at, mut info)) in disk.providers {
         if !info.available || info.models.is_empty() {
@@ -55,7 +52,7 @@ pub(crate) fn load_warm_caches(
         models.insert(
             kind,
             CachedProbe {
-                at: stale_at,
+                at: None,
                 checked_at,
                 disk_warm: true,
                 info,

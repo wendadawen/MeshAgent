@@ -43,7 +43,7 @@ pub(super) fn apply_model_probe(
             cache.insert(
                 kind,
                 CachedProbe {
-                    at: Instant::now(),
+                    at: Some(Instant::now()),
                     checked_at: now_ms,
                     disk_warm: false,
                     info: info.clone(),

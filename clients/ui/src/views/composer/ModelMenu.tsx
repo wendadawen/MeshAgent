@@ -16,6 +16,7 @@ import {
   resolveProviderModel,
   selectModel,
 } from "../../state/modelPrefs";
+import { usePendingModel } from "../../state/modelSwitch";
 import { useVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ProviderKind, Session } from "../../state/types";
@@ -47,7 +48,12 @@ export function ModelMenu({
   const { busy: submitting, busyRef: submittingRef, mountedRef, run: runSubmit } = useSubmitLock();
   const [query, setQuery] = useState("");
   const ime = useCompositionGuard();
-  const choice = draft ?? session;
+  const pending = usePendingModel(onChoose ? null : session.id);
+  const activeSession = useMemo(
+    () => (pending ? { ...session, ...pending } : session),
+    [session, pending],
+  );
+  const choice = draft ?? activeSession;
   const models = useVisibleModels(choice.provider, choice.model);
   const current = models.find((model) => model.id === choice.model);
   const tiers = current?.context_tiers ?? [];
@@ -73,7 +79,7 @@ export function ModelMenu({
     if (draft) {
       setDraft({ ...draft, ...change });
     } else {
-      const next = { ...session, ...change };
+      const next = { ...activeSession, ...change };
       if (onChoose) onChoose(next);
       else
         void setModel(

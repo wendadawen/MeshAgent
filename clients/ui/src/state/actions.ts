@@ -23,6 +23,7 @@ import {
 } from "./drafts";
 import { fail, reportError, toError, unexpected } from "./errors";
 import { rememberModelPref, toModelPref } from "./modelPrefs";
+import { clearPendingModel, setModel } from "./modelSwitch";
 import { clearNotificationTarget } from "./notificationTarget";
 import { dismissNotifyToastsForSession } from "./notifyToast";
 import { scheduleShellCacheWrite } from "./offlineCache";
@@ -40,7 +41,7 @@ import { touchTimeline } from "./timelineCache";
 import { recordLocalSessionCreated, toast, upsertFreshSession, useMesh } from "./store";
 import type { Draft, QueuedMessage } from "./types";
 
-export { ensureLoaded, loadEarlier, retryLoadSession };
+export { ensureLoaded, loadEarlier, retryLoadSession, setModel };
 
 /** 仅在断线/超时/传输异常等不确定失败时保留幂等键，明确业务拒绝则下次重发生成新键。 */
 const UNCERTAIN_SEND_ERRORS: ReadonlySet<ErrorCode> = new Set([
@@ -334,6 +335,7 @@ export function switchSessionAgent(input: SwitchAgentInput): Promise<boolean> {
     );
     if (!isHubEpoch(epoch)) return false;
     const { type: _t, ...session } = reply;
+    clearPendingModel(input.sessionId);
     claimSyncSeq("modelPrefs", nextSyncSeq());
     useMesh.setState((s) => ({
       sessions: upsertFreshSession(s.sessions, session),
@@ -484,38 +486,6 @@ export function answer(sessionId: string, questionId: string, text: string): Pro
       }, false);
     },
   );
-}
-
-export function setModel(
-  sessionId: string,
-  model: string,
-  effort: string | null,
-  fast: boolean,
-  thinking: boolean,
-  contextTier?: string | null,
-) {
-  return run(async (epoch) => {
-    const reply = expectReply(
-      await invoke({
-        type: "set_session_model",
-        session_id: sessionId,
-        model,
-        effort,
-        fast,
-        thinking,
-        ...(contextTier !== undefined ? { context_tier: contextTier ?? "" } : {}),
-      }),
-      "session",
-    );
-    if (!isHubEpoch(epoch)) return;
-    const { type: _type, ...updated } = reply;
-    const pref = toModelPref(updated);
-    if (pref) claimSyncSeq("modelPrefs", nextSyncSeq());
-    useMesh.setState((s) => ({
-      sessions: upsertFreshSession(s.sessions, updated),
-      ...(pref ? { modelPrefs: rememberModelPref(s.modelPrefs, updated.provider, pref) } : {}),
-    }));
-  });
 }
 
 export const setPermission = (sessionId: string, permission: PermissionMode) =>

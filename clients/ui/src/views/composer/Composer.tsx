@@ -16,6 +16,7 @@ import { useCompositionGuard } from "../../components/keys";
 import { interrupt, send, sendQueuedNow, setPermission } from "../../state/actions";
 import { capabilities } from "../../state/connection";
 import { modelLabel, VENDOR_NAME } from "../../state/format";
+import { usePendingModel } from "../../state/modelSwitch";
 import { usePrefs } from "../../state/prefs";
 import { isInteractive } from "../../state/reconnectGrace";
 import { isBusy, useModels, useQueue } from "../../state/selectors";
@@ -112,13 +113,19 @@ export const Composer = memo(
     );
 
     const busy = isBusy(props.session);
+    const pendingModel = usePendingModel(props.start ? null : sid);
+    const activeModel = pendingModel?.model ?? session.model;
+    const activeEffort = pendingModel ? pendingModel.effort : session.effort;
+    const activeFast = pendingModel ? pendingModel.fast : session.fast;
+    const activeThinking = pendingModel ? pendingModel.thinking : session.thinking;
+    const activeContextTier = pendingModel ? pendingModel.context_tier : session.context_tier;
     const nativeSteer = useMesh(
       (s) => s.providers.find((p) => p.kind === session.provider)?.native_steer,
     );
     const canSteer = Boolean(!props.start && nativeSteer && props.session?.status === "running");
     const steer = canSteer && (modeOverride ? modeOverride === "steer" : true);
-    const model = models.find((m) => m.id === session.model);
-    const shortModelName = model?.label ?? session.model;
+    const model = models.find((m) => m.id === activeModel);
+    const shortModelName = model?.label ?? activeModel;
     const imagesOk = model?.supports_image ?? true;
     const hasInput = hasText || draftImages.length > 0;
     const canMention = Boolean(!props.start && !archived && props.session?.cwd);
@@ -319,7 +326,7 @@ export const Composer = memo(
         sessionId: sid,
         files,
         allowImages: imagesOk,
-        modelName: model?.label ?? session.model,
+        modelName: model?.label ?? activeModel,
       });
     };
 
@@ -471,7 +478,7 @@ export const Composer = memo(
                     ? "已归档会话"
                     : imagesOk
                       ? "添加图片"
-                      : `${model?.label ?? session.model} 不支持图片`
+                      : `${model?.label ?? activeModel} 不支持图片`
                 }
                 onClick={() => file.current?.click()}
               >
@@ -499,11 +506,11 @@ export const Composer = memo(
                   <span className={styles.chipLabel}>
                     {modelLabel(
                       models,
-                      session.model,
-                      session.effort,
-                      session.fast,
-                      session.thinking,
-                      session.context_tier,
+                      activeModel,
+                      activeEffort,
+                      activeFast,
+                      activeThinking,
+                      activeContextTier,
                     )}
                   </span>
                   <span className={styles.chipLabelShort}>{shortModelName}</span>

@@ -448,6 +448,28 @@ async fn handshake_failure_stays_isolated_and_reset_precedes_new_external_id() {
     wait_pump(ok_pump).await;
 }
 
+#[tokio::test]
+async fn set_model_during_active_turn_does_not_wait_for_ready_gate() {
+    let (state, _events) = ClaudeState::for_test(PermissionMode::Auto, None);
+    state.flags.set_active_for_test(true);
+    // 模拟冷启动初始化正持有 ready_gate：活跃轮中切模型必须立即更新目标并返回，不得阻塞。
+    let _ready_hold = state.ready_gate.lock().await;
+    let session = ClaudeSession::from_state(Arc::clone(&state));
+    tokio::time::timeout(
+        Duration::from_millis(200),
+        session.set_model("opus", Some("high"), true, true, Some("1m")),
+    )
+    .await
+    .expect("活跃轮切模型不得阻塞于 ready_gate")
+    .expect("set_model 成功");
+    let m = state.model_state.lock().await;
+    assert_eq!(m.model, "opus");
+    assert_eq!(m.effort.as_deref(), Some("high"));
+    assert!(m.fast);
+    assert!(m.thinking);
+    assert_eq!(m.context_tier.as_deref(), Some("1m"));
+}
+
 #[path = "lifecycle_tests.rs"]
 mod lifecycle_tests;
 #[cfg(unix)]

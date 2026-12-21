@@ -39,6 +39,8 @@ impl SessionManager {
         params: SwitchAgentParams,
     ) -> Result<Session, SessionError> {
         let live = self.live_for(&params.session_id).await?;
+        // 预热目标厂商探测缓存，避免首次冷探测持有会话 `action` 锁阻塞其余交互。
+        let _ = self.engine.providers.probe_one(params.provider).await;
         let _action = live.action.lock().await;
         let prev = {
             let state = live.inner.lock().await;
