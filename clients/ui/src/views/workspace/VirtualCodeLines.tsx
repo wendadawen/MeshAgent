@@ -12,7 +12,15 @@ import {
 } from "react";
 import { observeElementResize } from "../../components/asyncHooks";
 import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
-import { highlightLine, MAX_HIGHLIGHT_CHARS, MAX_LINE_HIGHLIGHT_LEN } from "./filePreviewHelpers";
+import {
+  computeLineIndents,
+  detectIndentStep,
+  highlightDocumentLines,
+  highlightLine,
+  MAX_HIGHLIGHT_CHARS,
+  MAX_LINE_HIGHLIGHT_LEN,
+  renderSyntaxNodes,
+} from "./filePreviewHelpers";
 import { ReviewBatchDock, ReviewSelectionBar } from "./ReviewQuoteBar";
 import syntaxStyles from "../../components/syntax.module.css";
 import styles from "./FilesTab.module.css";
@@ -107,6 +115,12 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
   // 文件切换或源码变更时清空按需高亮缓存，避免旧行号命中旧文本。
   const highlightCache = useMemo(() => new Map<number, ReactNode>(), [lines, lang]);
   const allowHighlight = Boolean(lang) && sourceLength <= MAX_HIGHLIGHT_CHARS * 4;
+  const docTokens = useMemo(
+    () => (allowHighlight ? highlightDocumentLines(lines, lang, sourceLength) : null),
+    [allowHighlight, lines, lang, sourceLength],
+  );
+  const indentStep = useMemo(() => detectIndentStep(lines, lang), [lines, lang]);
+  const lineIndents = useMemo(() => computeLineIndents(lines, indentStep), [lines, indentStep]);
 
   // 切换文件时归零滚动位置，避免沿用上一个大文件的滚顶偏移。
   useLayoutEffect(() => {
@@ -194,7 +208,13 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
       highlightCache.set(idx, cached);
       return cached;
     }
-    const rendered = highlightLine(line, lang);
+    const docLine = docTokens?.[idx];
+    const rendered =
+      docLine !== undefined
+        ? docLine.length > 0
+          ? renderSyntaxNodes(docLine, `d${idx}`)
+          : " "
+        : highlightLine(line, lang);
     if (highlightCache.size >= MAX_HIGHLIGHT_CACHE) {
       const oldest = highlightCache.keys().next().value;
       if (oldest !== undefined) highlightCache.delete(oldest);
@@ -252,7 +272,9 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
         ) : (
           <span className={styles.lineNo}>{no}</span>
         )}
-        <span className={styles.lineText}>{renderLine(i)}</span>
+        <span className={styles.lineText} data-indent={lineIndents[i] ? lineIndents[i] : undefined}>
+          {renderLine(i)}
+        </span>
       </div>,
     );
   }
@@ -266,7 +288,11 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
           onClear={() => setSelection(null)}
         />
       ) : null}
-      <div className={`${styles.codeWrap} ${syntaxStyles.syntax}`} ref={wrapRef}>
+      <div
+        className={`${styles.codeWrap} ${syntaxStyles.syntax}`}
+        data-indent-step={indentStep}
+        ref={wrapRef}
+      >
         {win.topPx > 0 ? <div ref={topSpacerRef} className={styles.virtualSpacer} /> : null}
         {rows}
         {win.bottomPx > 0 ? <div ref={bottomSpacerRef} className={styles.virtualSpacer} /> : null}

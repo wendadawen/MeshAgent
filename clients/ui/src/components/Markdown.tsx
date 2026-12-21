@@ -36,6 +36,7 @@ import {
 import { remarkCjkEmphasis } from "./remarkCjkEmphasis";
 import { normalizeMathDelimiters, remarkSafeMath } from "./remarkSafeMath";
 import { SYNTAX_ALIASES, SYNTAX_LANGUAGES } from "./syntax";
+import { rehypeEnhanceSyntax } from "./syntaxEnhance";
 import styles from "./Markdown.module.css";
 
 export { splitStreamingBlocks };
@@ -362,7 +363,10 @@ function getRehypePlugins(
       plugins.push(rehypeRaw, rehypeProtectLocalLinks, REHYPE_SANITIZE_PLUGIN);
     }
     if (hasMath) plugins.push(REHYPE_KATEX_PLUGIN);
-    if (needHighlight) plugins.push(REHYPE_HIGHLIGHT_PLUGIN);
+    if (needHighlight) {
+      plugins.push(REHYPE_HIGHLIGHT_PLUGIN);
+      plugins.push(rehypeEnhanceSyntax);
+    }
     REHYPE_CACHE.set(key, plugins);
   }
   return plugins;

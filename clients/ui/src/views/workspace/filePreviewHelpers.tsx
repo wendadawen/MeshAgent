@@ -1,25 +1,20 @@
-// 文件预览纯辅助函数：CSV/TSV 解析与复用全局语法引擎的行级高亮。
+// 文件预览纯辅助函数：CSV/TSV 解析、整文件跨行状态语法高亮与语义增强。
 
 import type { ReactNode } from "react";
 import { detectCodeLanguage, syntaxLowlight } from "../../components/syntax";
+import {
+  enhanceSyntaxNodes,
+  splitSyntaxNodesByLine,
+  type SyntaxElement,
+  type SyntaxNode,
+  type SyntaxText,
+} from "../../components/syntaxEnhance";
 
 export { detectCodeLanguage };
+export { computeLineIndents, detectIndentStep } from "../../components/syntaxEnhance";
 
 export const MAX_HIGHLIGHT_CHARS = 200_000;
 export const MAX_LINE_HIGHLIGHT_LEN = 2000;
-
-interface HastText {
-  type: "text";
-  value: string;
-}
-
-interface HastElement {
-  type: "element";
-  properties?: { className?: string[] };
-  children?: HastNode[];
-}
-
-type HastNode = HastText | HastElement | { type: string };
 
 export function fileExt(path: string): string {
   const base = path.split("/").pop()?.toLowerCase() ?? "";
@@ -72,18 +67,21 @@ export function parseDelimited(text: string, sep: string): string[][] {
   return rows;
 }
 
-function renderHast(nodes: HastNode[] | undefined, prefix: string): ReactNode[] {
+export function renderSyntaxNodes(
+  nodes: readonly SyntaxNode[] | undefined,
+  prefix: string,
+): ReactNode[] {
   if (!nodes || nodes.length === 0) return [];
   return nodes.map((node, i) => {
     if (node.type === "text" && "value" in node) {
-      return (node as HastText).value;
+      return (node as SyntaxText).value;
     }
     if (node.type === "element" && "children" in node) {
-      const el = node as HastElement;
+      const el = node as SyntaxElement;
       const cls = el.properties?.className?.join(" ");
       return (
         <span key={`${prefix}-${i}`} className={cls}>
-          {renderHast(el.children, `${prefix}-${i}`)}
+          {renderSyntaxNodes(el.children, `${prefix}-${i}`)}
         </span>
       );
     }
@@ -91,11 +89,29 @@ function renderHast(nodes: HastNode[] | undefined, prefix: string): ReactNode[] 
   });
 }
 
+/** 整文件一次高亮并按换行拆分（保留多行注释/字符串状态与跨行彩虹括号），超大文件返回 null 退回按行高亮。 */
+export function highlightDocumentLines(
+  lines: readonly string[],
+  lang: string | null,
+  sourceLength: number,
+): SyntaxNode[][] | null {
+  if (!lang || lines.length === 0 || sourceLength > MAX_HIGHLIGHT_CHARS) return null;
+  try {
+    const tree = syntaxLowlight.highlight(lang, lines.join("\n"));
+    const enhanced = enhanceSyntaxNodes(tree.children as SyntaxNode[], lang);
+    const split = splitSyntaxNodesByLine(enhanced);
+    return split.length === lines.length ? split : null;
+  } catch {
+    return null;
+  }
+}
+
 export function highlightLine(line: string, lang: string | null): ReactNode {
   if (!lang || !line || line.length > MAX_LINE_HIGHLIGHT_LEN) return line || " ";
   try {
     const tree = syntaxLowlight.highlight(lang, line);
-    return renderHast(tree.children as HastNode[], "h");
+    const enhanced = enhanceSyntaxNodes(tree.children as SyntaxNode[], lang);
+    return renderSyntaxNodes(enhanced, "h");
   } catch {
     return line || " ";
   }

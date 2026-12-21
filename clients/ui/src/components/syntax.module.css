@@ -14,14 +14,16 @@
 
 .syntax :global(.hljs-title),
 .syntax :global(.hljs-title.function_),
-.syntax :global(.hljs-section) {
+.syntax :global(.hljs-section),
+.syntax :global(.syn-call) {
   color: var(--syn-fn);
 }
 
 .syntax :global(.hljs-number),
 .syntax :global(.hljs-literal),
 .syntax :global(.hljs-symbol),
-.syntax :global(.hljs-bullet) {
+.syntax :global(.hljs-bullet),
+.syntax :global(.syn-const) {
   color: var(--syn-num);
 }
 
@@ -30,26 +32,49 @@
 .syntax :global(.hljs-class .hljs-title),
 .syntax :global(.hljs-title.class_),
 .syntax :global(.hljs-selector-class),
-.syntax :global(.hljs-tag) {
+.syntax :global(.hljs-tag),
+.syntax :global(.syn-type) {
   color: var(--syn-type);
+}
+
+.syntax :global(.syn-self) {
+  color: var(--syn-self);
 }
 
 .syntax :global(.hljs-attr),
 .syntax :global(.hljs-attribute),
 .syntax :global(.hljs-property),
-.syntax :global(.hljs-name) {
-  color: var(--color-warn-fg);
+.syntax :global(.hljs-name),
+.syntax :global(.syn-param) {
+  color: var(--syn-param);
 }
 
 .syntax :global(.hljs-comment),
-.syntax :global(.hljs-quote),
+.syntax :global(.hljs-quote) {
+  color: var(--syn-comment);
+  font-style: italic;
+}
+
 .syntax :global(.hljs-meta) {
   color: var(--syn-comment);
 }
 
 .syntax :global(.hljs-operator),
-.syntax :global(.hljs-punctuation) {
+.syntax :global(.hljs-punctuation),
+.syntax :global(.syn-op) {
   color: var(--color-text-2);
+}
+
+.syntax :global(.syn-brk-0) {
+  color: var(--syn-brk-0);
+}
+
+.syntax :global(.syn-brk-1) {
+  color: var(--syn-brk-1);
+}
+
+.syntax :global(.syn-brk-2) {
+  color: var(--syn-brk-2);
 }
 
 .syntax :global(.hljs-addition) {

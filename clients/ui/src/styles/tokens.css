@@ -118,13 +118,19 @@
   --color-search-active-bg: var(--color-warn-fg);
   --color-search-active-fg: var(--color-on-accent);
 
-  /* 独立代码高亮语义令牌（供 Markdown 与代码预览复用）。 */
-  --syn-keyword: #7c3aed;
-  --syn-string: #0f766e;
-  --syn-fn: #1d4ed8;
-  --syn-num: #b45309;
-  --syn-type: #0369a1;
-  --syn-comment: #646670;
+  /* 独立代码高亮语义令牌（One Light / VS Code 风格，供 Markdown 与代码预览复用）。 */
+  --syn-keyword: #a626a4;
+  --syn-string: #2e7d32;
+  --syn-fn: #2563eb;
+  --syn-num: #986801;
+  --syn-type: #0184bc;
+  --syn-self: #d94338;
+  --syn-param: #986801;
+  --syn-comment: #767c8a;
+  --syn-brk-0: #2563eb;
+  --syn-brk-1: #9333ea;
+  --syn-brk-2: #15803d;
+  --syn-indent-guide: rgba(15, 15, 20, 0.085);
 
   --color-bubble: #efefef;
   --color-code-bg: #f4f4f7;
@@ -203,12 +209,18 @@
   --color-search-active-bg: var(--color-warn-fg);
   --color-search-active-fg: var(--color-bg);
 
-  --syn-keyword: #c4b5fd;
-  --syn-string: #6ee7b7;
-  --syn-fn: #93c5fd;
-  --syn-num: #fcd34d;
-  --syn-type: #7dd3fc;
-  --syn-comment: #858b96;
+  --syn-keyword: #c678dd;
+  --syn-string: #98c379;
+  --syn-fn: #61afef;
+  --syn-num: #d19a66;
+  --syn-type: #56b6c2;
+  --syn-self: #e06c75;
+  --syn-param: #e5c07b;
+  --syn-comment: #7f848e;
+  --syn-brk-0: #61afef;
+  --syn-brk-1: #c678dd;
+  --syn-brk-2: #98c379;
+  --syn-indent-guide: rgba(255, 255, 255, 0.085);
 
   --color-bubble: #23252b;
   --color-code-bg: #111215;
