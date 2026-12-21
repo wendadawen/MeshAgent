@@ -16,6 +16,8 @@ VERSION = $(shell sed -n '/^\[workspace\.metadata\.meshagent\]/,/^\[/{s/^version
 SCCACHE := $(shell command -v sccache 2>/dev/null)
 RELEASE_WRAPPER := $(if $(RUSTC_WRAPPER),$(RUSTC_WRAPPER),$(SCCACHE))
 RELEASE_CARGO_ENV := $(if $(RELEASE_WRAPPER),RUSTC_WRAPPER="$(RELEASE_WRAPPER)",)
+# 本地构建默认走完整 `build`（含 tsc）；CI 发版前已跑过全量类型检查，可传 `UI_BUILD_SCRIPT=bundle` 跳过重复检查
+UI_BUILD_SCRIPT ?= build
 
 .PHONY: help install dev build release fmt test test-ui clean
 
@@ -55,7 +57,7 @@ build:
 	$(REQUIRE_DARWIN)
 	@set -e; \
 		$(RELEASE_CARGO_ENV) cargo build --release -p mesh-server & p1=$$!; \
-		npm --prefix clients/ui run build & p2=$$!; \
+		npm --prefix clients/ui run $(UI_BUILD_SCRIPT) & p2=$$!; \
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
 	mkdir -p "$(TARGET_DIR)/bundle-bin"
 	cp "$(TARGET_DIR)/release/mesh-server" "$(BUNDLE_BIN)-$(HOST)"
@@ -68,7 +70,7 @@ release:
 	$(REQUIRE_DARWIN)
 	@set -e; \
 		$(RELEASE_CARGO_ENV) cargo build --release -p mesh-server & p1=$$!; \
-		npm --prefix clients/ui run build & p2=$$!; \
+		npm --prefix clients/ui run $(UI_BUILD_SCRIPT) & p2=$$!; \
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
 	mkdir -p "$(TARGET_DIR)/bundle-bin"
 	cp "$(TARGET_DIR)/release/mesh-server" "$(BUNDLE_BIN)-$(HOST)"

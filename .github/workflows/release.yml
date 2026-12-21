@@ -1,10 +1,12 @@
-# GitHub Actions 正式发版流水线（支持在 GitHub Actions 手动运行 main 分支，或直接推送 v* 标签触发）
+# GitHub Actions 正式发版流水线（在 main 分支更新根 Cargo.toml 版本号自动触发，或手动运行 workflow_dispatch；
+# 始终运行在 main 引用上，使 macOS / Android / Linux 的 Rust、npm 与 Gradle 缓存 100% 跨版本复用）
 
 name: Release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths: ["Cargo.toml"]
   workflow_dispatch:
     inputs:
       force_mac:
@@ -119,8 +121,15 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 还原源码提交时间戳以复用工作区缓存
+        run: python3 .github/scripts/restore-git-mtime.py
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: "true"
+          key: mac-${{ hashFiles('crates/**', 'clients/desktop/src-tauri/src/**', 'clients/desktop/src-tauri/Cargo.toml', 'clients/desktop/src-tauri/build.rs', 'clients/desktop/src-tauri/tauri.conf.json', 'clients/desktop/src-tauri/capabilities/**') }}
       - uses: actions/setup-node@v4
         with:
           node-version-file: clients/package.json
@@ -139,9 +148,10 @@ jobs:
             echo "::error::正式发版缺少 TAURI_SIGNING_PRIVATE_KEY"
             exit 1
           }
+          # 后台关闭 Spotlight 避免打包 DMG 时偶发卸载冲突，不阻塞主构建链路。
+          (sudo -n mdutil -a -i off </dev/null >/dev/null 2>&1 || true) &
           npm --prefix clients ci
-          sudo mdutil -a -i off || true
-          make release
+          make release UI_BUILD_SCRIPT=bundle
           test -x target/release/bundle/macos/MeshAgent.app/Contents/MacOS/mesh-server
           ARTIFACT="target/release/bundle/macos/MeshAgent.app.tar.gz"
           test -s "$ARTIFACT" && test -s "${ARTIFACT}.sig"
@@ -176,8 +186,15 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 还原源码提交时间戳以复用工作区缓存
+        run: python3 .github/scripts/restore-git-mtime.py
       - run: rustup target add x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: "true"
+          key: relay-${{ hashFiles('crates/transport/**') }}
       - name: 编译静态二进制并上传
         env:
           GH_TOKEN: ${{ github.token }}
@@ -206,6 +223,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 还原源码提交时间戳以复用工作区缓存
+        run: python3 .github/scripts/restore-git-mtime.py
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -238,14 +259,18 @@ jobs:
           } >> "$GITHUB_ENV"
       - run: rustup target add aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: "true"
+          key: android-${{ hashFiles('crates/protocol/**', 'crates/transport/src/**', 'crates/transport/Cargo.toml', 'crates/connector/**', 'crates/updater/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**') }}
       - uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ runner.os }}-android-gradle-v6-${{ hashFiles('Cargo.lock', 'clients/mobile/scripts/patch-android-manifest.mjs', 'clients/mobile/android-src/**') }}
+            clients/mobile/src-tauri/gen/android
+          key: ${{ runner.os }}-android-gradle-v7-${{ hashFiles('Cargo.lock', 'clients/package-lock.json', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/icons/**', 'clients/mobile/src-tauri/capabilities/**', 'clients/mobile/scripts/patch-android-manifest.mjs', 'clients/mobile/android-src/**') }}
           restore-keys: |
-            ${{ runner.os }}-android-gradle-v6-
+            ${{ runner.os }}-android-gradle-v7-
       - uses: actions/setup-node@v4
         with:
           node-version-file: clients/package.json
@@ -293,7 +318,7 @@ jobs:
             fi
             node clients/mobile/scripts/patch-android-manifest.mjs
           ) & p1=$!
-          npm --prefix clients/ui run build & p2=$!
+          npm --prefix clients/ui run bundle & p2=$!
           s=0; wait "$p1" || s=1; wait "$p2" || s=1; [ "$s" -eq 0 ] || exit "$s"
 
           for attempt in 1 2; do

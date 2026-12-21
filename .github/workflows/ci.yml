@@ -1,4 +1,4 @@
-# GitHub Actions 日常自动化检查（1 台 Linux 全量闭环，零本地依赖、不卡 Mac 排队）
+# GitHub Actions 日常自动化检查（前端与后端双路并行闭环，零本地依赖、不卡 Mac 排队）
 
 name: CI
 
@@ -15,12 +15,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  ci:
-    name: 全量检查（架构守卫 + 前端 + 全工作区后端与双端原生壳）
+  frontend:
+    name: 架构守卫与前端全检
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-    env:
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -35,6 +33,19 @@ jobs:
           node --test clients/mobile/scripts/patch-android-manifest.test.mjs
           make test-ui
           npm --prefix clients/ui run bundle
+
+  backend:
+    name: 后端与双端原生壳全量检查
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 还原源码提交时间戳以复用工作区缓存
+        run: python3 .github/scripts/restore-git-mtime.py
       - name: 安装 mold、Linux 原生壳依赖并激活锁定 Rust 版本
         run: |
           sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
@@ -43,10 +54,14 @@ jobs:
             mold libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: "true"
+          key: ci-${{ hashFiles('crates/**', 'clients/desktop/src-tauri/src/**', 'clients/desktop/src-tauri/Cargo.toml', 'clients/desktop/src-tauri/build.rs', 'clients/desktop/src-tauri/tauri.conf.json', 'clients/desktop/src-tauri/capabilities/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**', 'tests/e2e/**') }}
       - name: 后端全工作区格式、静态检查、测试与协议同步
         env:
           MESH_E2E_QUICK_DOWNLOAD: "0"
         run: |
+          mkdir -p clients/ui/dist
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo build --workspace --bin mesh-server

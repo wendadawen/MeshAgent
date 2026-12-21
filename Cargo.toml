@@ -89,3 +89,7 @@ debug = 0
 # 正式构建自动裁剪调试符号（不增加编译耗时，显著缩小 macOS / Android / 中继产物）
 [profile.release]
 strip = "symbols"
+
+# 优化构建期过程宏与资产压缩（tauri-codegen 纯 Rust Brotli 9 级压缩默认 opt-level=0，提至 2 级提速 10x+）
+[profile.release.build-override]
+opt-level = 2
