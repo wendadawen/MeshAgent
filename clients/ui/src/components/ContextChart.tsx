@@ -15,11 +15,11 @@ interface ContextChartProps {
 }
 
 const VIEW_W = 280;
-const VIEW_H = 88;
-const PAD_L = 6;
-const PAD_R = 6;
-const PAD_T = 10;
-const PAD_B = 10;
+const VIEW_H = 84;
+const PAD_L = 4;
+const PAD_R = 4;
+const PAD_T = 8;
+const PAD_B = 8;
 const PLOT_W = VIEW_W - PAD_L - PAD_R;
 const BASELINE_Y = VIEW_H - PAD_B;
 
@@ -113,14 +113,32 @@ export const ContextChart = memo(function ContextChart({
         <span className={styles.title}>上下文变化</span>
         <span className={styles.stats}>
           {peak > 0 ? <span>峰值 {formatCompactTokens(peak)}</span> : null}
-          {validThreshold !== null && thresholdY === null ? (
-            <span className={styles.thresholdHint}>压缩 {formatCompactTokens(validThreshold)}</span>
-          ) : null}
           {compactions > 0 ? (
             <span className={styles.compactBadge}>压缩 {compactions} 次</span>
           ) : null}
         </span>
       </div>
+
+      {validThreshold !== null || peak > 0 ? (
+        <div className={styles.meta}>
+          {validThreshold !== null ? (
+            <span className={thresholdY !== null ? styles.thresholdLegend : styles.thresholdHint}>
+              {thresholdY !== null ? (
+                <span className={styles.thresholdSwatch} aria-hidden="true" />
+              ) : null}
+              压缩 {formatCompactTokens(validThreshold)}
+            </span>
+          ) : null}
+          {peak > 0 ? (
+            <span
+              className={styles.yMaxLabel}
+              title={`纵轴刻度上限 ${formatCompactTokens(yMax)} tokens`}
+            >
+              {formatCompactTokens(yMax)}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className={styles.canvas}>
         <svg
@@ -147,23 +165,13 @@ export const ContextChart = memo(function ContextChart({
             <line key={y} x1={PAD_L} y1={y} x2={VIEW_W - PAD_R} y2={y} className={styles.grid} />
           ))}
           {thresholdY !== null && validThreshold !== null ? (
-            <g>
-              <line
-                x1={PAD_L}
-                y1={thresholdY}
-                x2={VIEW_W - PAD_R}
-                y2={thresholdY}
-                className={styles.thresholdLine}
-              />
-              <text
-                x={VIEW_W - PAD_R}
-                y={Math.max(PAD_T + 7, thresholdY - 3)}
-                textAnchor="end"
-                className={styles.thresholdText}
-              >
-                压缩 {formatCompactTokens(validThreshold)}
-              </text>
-            </g>
+            <line
+              x1={PAD_L}
+              y1={thresholdY}
+              x2={VIEW_W - PAD_R}
+              y2={thresholdY}
+              className={styles.thresholdLine}
+            />
           ) : null}
 
           {pathsFor(coords).map((segment) => {
@@ -221,9 +229,6 @@ export const ContextChart = memo(function ContextChart({
             );
           })}
         </svg>
-        {peak > 0 ? (
-          <span className={styles.yMaxLabel}>{formatCompactTokens(yMax)} tokens</span>
-        ) : null}
       </div>
 
       <div className={styles.foot}>

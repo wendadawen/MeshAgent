@@ -91,7 +91,29 @@ describe("B0-2 ContextChart 自动压缩红线", () => {
       />,
     );
     expect(screen.getByText("压缩 850k")).toBeTruthy();
+    // 压缩线文字独立展示在画布外的图例栏，SVG 内不再叠加文字，避免与纵轴顶线刻度撞车。
+    expect(view.container.querySelector("svg text")).toBeNull();
+    expect(screen.getByText("900k")).toBeTruthy();
     view.unmount();
+
+    // 峰值接近并超过压缩阈值时（如 554k vs 512k），图例与纵轴刻度分居两侧零重叠。
+    const nearPeak = render(
+      <ContextChart
+        points={[
+          sample(1, 300_000, 1_048_576),
+          sample(2, 554_000, 1_048_576),
+          sample(3, 464_000, 1_048_576),
+        ]}
+        peak={554_000}
+        compactions={0}
+        limit={1_048_576}
+        autoCompactThreshold={512_000}
+      />,
+    );
+    expect(nearPeak.container.querySelector("svg text")).toBeNull();
+    expect(screen.getByText("压缩 512k")).toBeTruthy();
+    expect(screen.getByText("560k")).toBeTruthy();
+    nearPeak.unmount();
 
     // 阈值 >= limit 时不展示无效参考线。
     render(
