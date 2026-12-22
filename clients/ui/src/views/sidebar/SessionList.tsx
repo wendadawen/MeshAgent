@@ -255,7 +255,7 @@ export function SessionList(props: {
     [requestArchive, markUserLayoutChange],
   );
 
-  const row = (s: Session, note?: string, indented = false) => {
+  const row = (s: Session, note?: string) => {
     const effectiveNote =
       note ??
       (!s.archived && s.status === "waiting_approval" && s.pending_summary
@@ -266,7 +266,6 @@ export function SessionList(props: {
         key={s.id}
         session={s}
         narrow={props.narrow}
-        indented={indented}
         active={!props.narrow && s.id === activeId}
         unread={s.unread}
         pinned={s.pinned_at !== null}
@@ -337,12 +336,14 @@ export function SessionList(props: {
         {hits.length > 0 ? (
           <>
             <div className={styles.sec}>搜索结果</div>
-            <SidebarVirtualList
-              items={hits}
-              rowHeight={props.narrow ? 48 : 46}
-              scrollRef={scrollRef}
-              renderItem={(h) => row(h.session, h.note)}
-            />
+            <div className={styles.cardGroup}>
+              <SidebarVirtualList
+                items={hits}
+                rowHeight={props.narrow ? 48 : 46}
+                scrollRef={scrollRef}
+                renderItem={(h) => row(h.session, h.note)}
+              />
+            </div>
           </>
         ) : null}
         {contentHits.length > 0 || ftsLoading ? (
@@ -350,7 +351,11 @@ export function SessionList(props: {
             <div className={styles.sec}>
               {ftsLoading && contentHits.length === 0 ? "正在检索对话内容…" : "对话内容命中"}
             </div>
-            {contentHits.map((h) => row(h.session, h.note))}
+            {contentHits.length > 0 ? (
+              <div className={styles.cardGroup}>
+                {contentHits.map((h) => row(h.session, h.note))}
+              </div>
+            ) : null}
           </>
         ) : null}
         {empty ? <div className={styles.empty}>没有匹配的会话</div> : null}
@@ -489,7 +494,7 @@ export function SessionList(props: {
             </div>
             {isClosed ? null : (
               <div className={styles.groupRows}>
-                {shown.map((s) => row(s, undefined, true))}
+                {shown.map((s) => row(s))}
                 {hasToggle ? (
                   <button
                     type="button"

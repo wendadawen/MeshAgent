@@ -14,6 +14,8 @@
   gap: 6px;
   height: var(--top-h);
   padding: 0 10px 0 16px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-bg);
 }
 
 .topTitle {
@@ -135,6 +137,7 @@
   min-width: 0;
   padding: 24px 32px 60px;
   overflow: auto;
+  background: var(--color-bg-grouped);
 }
 
 .contentIn {

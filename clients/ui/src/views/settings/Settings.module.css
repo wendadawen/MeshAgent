@@ -34,7 +34,10 @@
 .card {
   overflow: hidden;
   border-radius: var(--radius-xl);
-  background: var(--color-surface-sub);
+  background: var(--color-surface);
+  box-shadow:
+    var(--shadow-card),
+    0 0 0 1px var(--color-line);
 }
 
 .card + .card {
@@ -447,12 +450,6 @@
 
   .group:first-child {
     margin-top: 4px;
-  }
-
-  .card {
-    border-radius: var(--radius-xl);
-    background: var(--color-surface);
-    box-shadow: 0 0 0 1px var(--color-line);
   }
 
   .hintNote {

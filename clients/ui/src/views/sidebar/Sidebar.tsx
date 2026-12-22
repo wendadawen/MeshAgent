@@ -187,29 +187,31 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
               <span className={styles.archCount}>{archived.length}</span>
             </button>
             {archOpen ? (
-              <SidebarVirtualList
-                items={archived}
-                rowHeight={36}
-                scrollRef={archScrollRef}
-                renderItem={(s) => {
-                  const count = kidsByParent.get(s.id) ?? 0;
-                  return (
-                    <SessionRow
-                      key={s.id}
-                      session={s}
-                      narrow={false}
-                      active={s.id === activeId}
-                      unread={false}
-                      pinned={false}
-                      runStartedAt={null}
-                      note={count > 0 ? `含 ${count} 条归档协作` : undefined}
-                      actionsDisabled={!online}
-                      onSelect={handleSelect}
-                      onArchive={handleRestore}
-                    />
-                  );
-                }}
-              />
+              <div className={styles.archBody}>
+                <SidebarVirtualList
+                  items={archived}
+                  rowHeight={36}
+                  scrollRef={archScrollRef}
+                  renderItem={(s) => {
+                    const count = kidsByParent.get(s.id) ?? 0;
+                    return (
+                      <SessionRow
+                        key={s.id}
+                        session={s}
+                        narrow={false}
+                        active={s.id === activeId}
+                        unread={false}
+                        pinned={false}
+                        runStartedAt={null}
+                        note={count > 0 ? `含 ${count} 条归档协作` : undefined}
+                        actionsDisabled={!online}
+                        onSelect={handleSelect}
+                        onArchive={handleRestore}
+                      />
+                    );
+                  }}
+                />
+              </div>
             ) : null}
           </div>
         ) : null}

@@ -71,8 +71,8 @@
   align-items: center;
   gap: 5px;
   height: 30px;
-  padding: 0 10px;
-  border-radius: var(--radius-md);
+  padding: 0 11px;
+  border-radius: var(--radius-full);
   font-size: var(--fs-ui);
   color: var(--color-text-3);
   white-space: nowrap;
@@ -172,8 +172,8 @@
   }
 
   .tab {
-    height: 100%;
-    padding: 0 11px;
+    height: 34px;
+    padding: 0 12px;
     font-size: var(--fs-body);
   }
 

@@ -7,7 +7,7 @@
   gap: 6px;
   height: 34px;
   margin: 1px 0;
-  padding: 0 8px 0 22px;
+  padding: 0 8px 0 10px;
   border-radius: var(--radius-md);
   transition:
     background-color 0.16s var(--ease-spring),
@@ -26,10 +26,7 @@
 }
 
 .rowOn {
-  background: var(--color-surface);
-  box-shadow:
-    var(--shadow-card),
-    0 0 0 1px var(--color-line);
+  background: var(--color-active);
 }
 
 .rowSub {
@@ -206,7 +203,7 @@
     color: var(--color-err-fg);
   }
   .rowOn:hover {
-    background: var(--color-surface);
+    background: var(--color-active);
   }
   .rowOn.attWaiting:hover {
     background: var(--color-warn-soft);
@@ -248,9 +245,6 @@
   }
   .rowMain {
     gap: 8px;
-  }
-  .rowIndented {
-    padding-left: 10px;
   }
   .rowSub {
     height: auto;

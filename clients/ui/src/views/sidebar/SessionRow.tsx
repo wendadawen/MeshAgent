@@ -73,7 +73,6 @@ function RowTime(props: { running: boolean; runStartedAt: number | null; updated
 export const SessionRow = memo(function SessionRow(props: {
   session: Session;
   narrow?: boolean;
-  indented?: boolean;
   active: boolean;
   unread: boolean;
   pinned: boolean;
@@ -140,7 +139,6 @@ export const SessionRow = memo(function SessionRow(props: {
   const cls = [
     styles.row,
     ATTENTION_CLASS[attention],
-    props.indented ? styles.rowIndented : "",
     props.note ? styles.rowSub : "",
     props.active ? styles.rowOn : "",
   ]

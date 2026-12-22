@@ -9,6 +9,10 @@
   transition: transform 0.16s var(--ease-spring);
 }
 
+.itemDraggable > :last-child {
+  padding-left: 24px;
+}
+
 .item[data-shift="up"] {
   transform: translateY(calc(var(--pin-step, 34px) * -1));
 }
