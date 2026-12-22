@@ -22,7 +22,7 @@ export interface DiffFileBlock {
   synthetic: boolean;
 }
 
-const HUNK_RE = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/;
+const HUNK_RE = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/;
 const DIFF_GIT_RE = /^diff --git a\/(.+?) b\/(.+)$/;
 
 function stripPrefix(raw: string): string {
@@ -49,6 +49,8 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
   let current: DiffFileBlock | null = null;
   let oldNo = 0;
   let newNo = 0;
+  let oldRem = 0;
+  let newRem = 0;
   let inHunk = false;
 
   const ensureBlock = (path: string, hasHeader: boolean): DiffFileBlock => {
@@ -86,22 +88,27 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
       inHunk = false;
       oldNo = 0;
       newNo = 0;
+      oldRem = 0;
+      newRem = 0;
       continue;
     }
 
-    if (line.startsWith("--- ")) {
+    const insideActiveHunk = inHunk && (oldRem > 0 || newRem > 0);
+    if (!insideActiveHunk && line.startsWith("--- ")) {
       const p = stripPrefix(line.slice(4));
       // 兼容没有 `diff --git` 头的拼接 diff：遇到新文件头（或上一块无 hunk 但换了路径）时先封口上一块，防止漏掉文件。
       if (current && (inHunk || (current.path && p && current.path !== p))) {
         blocks.push(finalizeBlock(current, blocks.length));
         current = null;
         inHunk = false;
+        oldRem = 0;
+        newRem = 0;
       }
       ensureBlock(p || fallbackPath, true);
       continue;
     }
 
-    if (line.startsWith("+++ ")) {
+    if (!insideActiveHunk && line.startsWith("+++ ")) {
       const p = stripPrefix(line.slice(4));
       const b = ensureBlock(p || fallbackPath, true);
       if (p) b.path = p;
@@ -113,7 +120,9 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
     if (hunk) {
       const b = ensureBlock(fallbackPath, false);
       oldNo = Number.parseInt(hunk[1] ?? "0", 10);
-      newNo = Number.parseInt(hunk[2] ?? "0", 10);
+      oldRem = hunk[2] !== undefined ? Number.parseInt(hunk[2], 10) : 1;
+      newNo = Number.parseInt(hunk[3] ?? "0", 10);
+      newRem = hunk[4] !== undefined ? Number.parseInt(hunk[4], 10) : 1;
       inHunk = true;
       b.lines.push({
         kind: "hunk",
@@ -154,6 +163,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
     if (inHunk && line.startsWith("+")) {
       const curNew = newNo;
       newNo += 1;
+      if (newRem > 0) newRem -= 1;
       b.added += 1;
       b.lines.push({
         kind: "add",
@@ -165,6 +175,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
     } else if (inHunk && line.startsWith("-")) {
       const curOld = oldNo;
       oldNo += 1;
+      if (oldRem > 0) oldRem -= 1;
       b.removed += 1;
       b.lines.push({
         kind: "del",
@@ -186,6 +197,8 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
       const curNew = newNo;
       oldNo += 1;
       newNo += 1;
+      if (oldRem > 0) oldRem -= 1;
+      if (newRem > 0) newRem -= 1;
       b.lines.push({
         kind: "ctx",
         oldLine: curOld,

@@ -15,6 +15,7 @@ mod claude;
 mod codex;
 pub(crate) mod diff_util;
 mod json_util;
+pub(crate) mod line_diff;
 mod mock;
 pub(crate) mod process;
 pub(crate) mod question;
