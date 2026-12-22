@@ -307,11 +307,27 @@ export function AppShell() {
               </Suspense>
             </ErrorBoundary>
           ) : (
-            <ChatView
-              narrow={narrow}
-              collapsed={sideCollapsed}
-              onExpand={() => setCollapsed(false)}
-            />
+            <ErrorBoundary
+              key={`chat:${hubId ?? "none"}:${activeId ?? "none"}`}
+              onReset={() =>
+                useMesh.setState((s) => {
+                  const nextTimelines = { ...s.timelines };
+                  if (s.activeId) delete nextTimelines[s.activeId];
+                  return {
+                    activeId: null,
+                    newChat: null,
+                    narrowView: "list",
+                    timelines: nextTimelines,
+                  };
+                })
+              }
+            >
+              <ChatView
+                narrow={narrow}
+                collapsed={sideCollapsed}
+                onExpand={() => setCollapsed(false)}
+              />
+            </ErrorBoundary>
           )}
         </div>
       </main>

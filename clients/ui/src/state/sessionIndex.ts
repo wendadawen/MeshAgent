@@ -155,3 +155,61 @@ export class SessionBatch {
     return this.list;
   }
 }
+
+let sessionMutationSeq = 0;
+const localCreatedSeq = new Map<string, number>();
+
+export function sortSessions(list: Session[]): Session[] {
+  return [...list].sort((a, b) => b.updated_at - a.updated_at);
+}
+
+/** 捕获发起 `list_sessions` 时的本地变更序号，合并列表时保留请求发出后本地新建的会话。 */
+export function captureSessionListToken(): number {
+  return sessionMutationSeq;
+}
+
+/** 记录本地新建或实时首次出现的会话序号，避免慢 `list_sessions` 回包将其误删。 */
+export function recordLocalSessionCreated(sessionId: string) {
+  sessionMutationSeq += 1;
+  localCreatedSeq.set(sessionId, sessionMutationSeq);
+}
+
+/** 切换或移除 Hub 时清空会话新鲜度追踪缓存。 */
+export function clearSessionMergeState() {
+  localCreatedSeq.clear();
+}
+
+/** 仅当新快照不旧于本地同 ID 会话时写入，防止乱序回包覆盖较新元数据。 */
+export function upsertFreshSession(list: Session[], incoming: Session): Session[] {
+  const existing = list.find((s) => s.id === incoming.id);
+  if (existing && existing.updated_at > incoming.updated_at) return list;
+  return sortSessions([incoming, ...list.filter((s) => s.id !== incoming.id)]);
+}
+
+/** 合并服务端会话列表与本地新鲜会话，返回排序后的列表与已消失需作废缓存的会话 ID。 */
+export function mergeRestoredSessions(
+  localSessions: Session[],
+  incomingList: Session[],
+  listToken?: number,
+): { sessions: Session[]; droppedIds: string[] } {
+  const localById = new Map(localSessions.map((x) => [x.id, x]));
+  const incomingIds = new Set<string>();
+  const mergedList: Session[] = [];
+  const droppedIds: string[] = [];
+  for (const incoming of incomingList) {
+    incomingIds.add(incoming.id);
+    const local = localById.get(incoming.id);
+    mergedList.push(local && local.updated_at > incoming.updated_at ? local : incoming);
+  }
+  for (const local of localSessions) {
+    if (incomingIds.has(local.id)) continue;
+    const createdAtSeq = localCreatedSeq.get(local.id);
+    if (listToken !== undefined && createdAtSeq !== undefined && createdAtSeq > listToken) {
+      mergedList.push(local);
+    } else {
+      localCreatedSeq.delete(local.id);
+      droppedIds.push(local.id);
+    }
+  }
+  return { sessions: sortSessions(mergedList), droppedIds };
+}

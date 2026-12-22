@@ -51,7 +51,22 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
 
   useEffect(() => {
     if (typeof document === "undefined") return;
-    const sync = () => setDocVisible(!document.hidden);
+    const sync = () => {
+      const visible = !document.hidden;
+      setDocVisible(visible);
+      if (visible) {
+        const s = useMesh.getState();
+        const sid = s.activeId;
+        if (
+          sid &&
+          s.connection.state === "connected" &&
+          !s.timelines[sid]?.loaded &&
+          s.sessionLoadErrors[sid]
+        ) {
+          void retryLoadSession(sid);
+        }
+      }
+    };
     document.addEventListener("visibilitychange", sync);
     const offResume = subscribeHostResume(sync);
     return () => {

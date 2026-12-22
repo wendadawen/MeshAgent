@@ -3,6 +3,7 @@
 import type { CollabTurnEventsState } from "./collabModel";
 import { clearCollabRefreshes } from "./collabRefresh";
 import { clearHubFlights } from "./hubSync";
+import { clearQueueHeld } from "./queueMeta";
 import { clearSessionMergeState, EMPTY_LIVE_STATE, loadingBuffers, useMesh } from "./store";
 import { forgetTimelines } from "./timelineCache";
 import type { Timeline } from "./types";
@@ -66,12 +67,13 @@ export function clearLoadFailuresOnReconnect() {
   });
 }
 
-/** 漏帧恢复时原地保留旧画面（禁止闪白清空），仅使加载态失效并触发后台静默重拉后原子替换。 */
+/** 漏帧恢复时原地保留旧画面（禁止闪白清空），仅使加载态失效并复位队列/计时瞬态，待后台静默重拉后原子替换。 */
 export function markLiveStateStaleForRecovery(discardPendingBatch: () => void) {
   discardPendingBatch();
   clearCollabRefreshes();
   loadingBuffers.clear();
   forgetTimelines();
+  clearQueueHeld();
   useMesh.setState((s) => {
     const timelines = mapTimelines(s.timelines, (tl) => ({
       ...tl,
@@ -85,6 +87,8 @@ export function markLiveStateStaleForRecovery(discardPendingBatch: () => void) {
     }
     return {
       ...(timelines ? { timelines } : {}),
+      queues: {},
+      runStartedAt: {},
       collabDirty,
       sessionLoadErrors: {},
       sessionLoadGen: s.sessionLoadGen + 1,
@@ -103,6 +107,7 @@ export function invalidateLiveState(
   if (options.resetSessions) clearHubFlights();
   loadingBuffers.clear();
   forgetTimelines();
+  clearQueueHeld();
   if (options.resetSessions) clearSessionMergeState();
   useMesh.setState((s) => ({
     ...EMPTY_LIVE_STATE,

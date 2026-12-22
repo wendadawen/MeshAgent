@@ -1,0 +1,208 @@
+import { act, cleanup, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
+import { markLiveStateStaleForRecovery } from "../src/state/connectionRecovery";
+import { clearQueueHeld, setQueueHeld, useQueueHeld } from "../src/state/queueMeta";
+import { createEmptyHubState, ingest, restoreSessionList, useMesh } from "../src/state/store";
+import { Flow } from "../src/views/chat/Flow";
+import { makeSession } from "../src/bridge/mockData";
+
+function QueueHeldProbe(props: { sid: string }) {
+  return <span data-testid="held">{useQueueHeld(props.sid) ? "held" : "open"}</span>;
+}
+
+function testSession(extra: Partial<Parameters<typeof makeSession>[0]> = {}) {
+  return makeSession({
+    id: "s1",
+    title: "测试会话",
+    provider: "agy",
+    model: "gemini-4-neon",
+    ...extra,
+  });
+}
+
+describe("前端 P0 自愈对账、陈旧事件拦截与静默黑洞防线", () => {
+  afterEach(() => {
+    cleanup();
+  });
+  beforeEach(() => {
+    clearQueueHeld();
+    useMesh.setState({
+      ...createEmptyHubState(),
+      hubId: "hub-1",
+      connection: {
+        state: "connected",
+        via: "lan",
+        latencyMs: null,
+        latestSeq: 100,
+        server: {
+          node_id: "n1",
+          name: "Hub",
+          version: "0.8.22",
+          platform: "macos",
+          data_dir: "",
+          log_path: "",
+        },
+        link: null,
+      },
+    });
+  });
+
+  it("已加载会话收到无匹配回合的孤儿 turn_finished 时，自动标脏触发静默重拉", () => {
+    const base = {
+      ...foldEvents(
+        [
+          {
+            seq: 10,
+            ts: 1000,
+            session_id: "s1",
+            event: { type: "user_message", text: "你好", images: [] },
+          },
+        ],
+        EMPTY_TIMELINE,
+      ),
+      loaded: true,
+    };
+    const next = foldEvents(
+      [
+        {
+          seq: 15,
+          ts: 2000,
+          session_id: "s1",
+          event: {
+            type: "turn_finished",
+            turn_id: "t-missed",
+            ok: true,
+            interrupted: false,
+            error: null,
+            duration_ms: 100,
+            wait_ms: 0,
+            model: null,
+            provider: null,
+            usage: null,
+          },
+        },
+      ],
+      base,
+    );
+    expect(next.loaded).toBe(false);
+    expect(next.entries).toHaveLength(1);
+  });
+
+  it("旧 seq 的 queue_updated 与 turn_started 不能倒灌覆写已同步的更新快照", () => {
+    const sess = testSession({ status: "idle", updated_at: 200 });
+    useMesh.setState({
+      sessions: [sess],
+      queues: { s1: [] },
+      timelines: {
+        s1: { ...EMPTY_TIMELINE, loaded: true, lastSeq: 52 },
+      },
+    });
+    setQueueHeld("s1", false, 52);
+
+    const { getByTestId } = render(<QueueHeldProbe sid="s1" />);
+    expect(getByTestId("held").textContent).toBe("open");
+
+    ingest([
+      {
+        seq: 50,
+        ts: 150,
+        session_id: "s1",
+        event: {
+          type: "queue_updated",
+          queue: [{ id: "q1", text: "旧排队", queued_at: 100, images: [] }],
+          held: true,
+        },
+      },
+      {
+        seq: 50,
+        ts: 150,
+        session_id: "s1",
+        event: { type: "turn_started", turn_id: "old-t", kind: "chat" },
+      },
+    ]);
+
+    expect(useMesh.getState().queues.s1).toEqual([]);
+    expect(useMesh.getState().runStartedAt.s1).toBeUndefined();
+    expect(getByTestId("held").textContent).toBe("open");
+  });
+
+  it("会话状态已回落 idle 但本地已加载时间线仍挂着未闭合回合时，自动标脏对账", () => {
+    const sess = testSession({ status: "running", updated_at: 100 });
+    const openTl = {
+      ...foldEvents(
+        [
+          {
+            seq: 1,
+            ts: 100,
+            session_id: "s1",
+            event: { type: "turn_started", turn_id: "t1", kind: "chat" },
+          },
+        ],
+        EMPTY_TIMELINE,
+      ),
+      loaded: true,
+    };
+    useMesh.setState({ sessions: [sess], timelines: { s1: openTl } });
+
+    restoreSessionList([testSession({ status: "idle", updated_at: 200 })]);
+    expect(useMesh.getState().timelines.s1?.loaded).toBe(false);
+  });
+
+  it("漏帧恢复同步清空 queues、queueHeld 与 runStartedAt，不残留脏控制态", () => {
+    const sess = testSession({ status: "idle" });
+    useMesh.setState({
+      sessions: [sess],
+      queues: { s1: [{ id: "q1", text: "待发", queued_at: 1, images: [] }] },
+      runStartedAt: { s1: 1234 },
+      timelines: { s1: { ...EMPTY_TIMELINE, loaded: true, lastSeq: 10 } },
+    });
+    setQueueHeld("s1", true, 10);
+
+    const { getByTestId } = render(<QueueHeldProbe sid="s1" />);
+    expect(getByTestId("held").textContent).toBe("held");
+
+    act(() => {
+      markLiveStateStaleForRecovery(() => undefined);
+    });
+    expect(useMesh.getState().queues).toEqual({});
+    expect(useMesh.getState().runStartedAt).toEqual({});
+    expect(getByTestId("held").textContent).toBe("open");
+  });
+
+  it("存在旧缓存条目但 loaded=false 且加载失败时，底部展示可见重试入口避免静默黑洞", () => {
+    const onRetry = vi.fn();
+    const sess = testSession({ status: "idle" });
+    const entries = foldEvents(
+      [
+        {
+          seq: 1,
+          ts: 100,
+          session_id: "s1",
+          event: { type: "user_message", text: "历史消息", images: [] },
+        },
+      ],
+      EMPTY_TIMELINE,
+    ).entries;
+
+    render(
+      <Flow
+        session={sess}
+        entries={entries}
+        range={{ start: 0, end: 0, topPx: 0, bottomPx: 0 }}
+        loaded={false}
+        loadError="请求超时"
+        onRetryLoad={onRetry}
+        loadingMore={false}
+        loadEarlierFailed={false}
+        topSpacerRef={{ current: null }}
+        bottomSpacerRef={{ current: null }}
+        active
+      />,
+    );
+
+    const btn = screen.getByRole("button", { name: /同步最新消息失败（请求超时），点击重试/ });
+    btn.click();
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+});

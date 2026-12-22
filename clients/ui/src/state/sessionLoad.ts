@@ -124,7 +124,7 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
         buffer.events.filter((e) => e.event.type !== "collab_turn_updated" && e.seq > detailSeq),
       );
       if (!hasLiveQueue) {
-        setQueueHeld(sessionId, Boolean(detail.queue_held && detail.queue.length > 0));
+        setQueueHeld(sessionId, Boolean(detail.queue_held && detail.queue.length > 0), detailSeq);
       }
       useMesh.setState((s) => {
         const merged = pruneTimelines({ ...s.timelines, [sessionId]: timeline }, s.activeId);

@@ -14,7 +14,12 @@ import type { HubDraftCache, NewChatDraft } from "./drafts";
 import { isNarrowViewport, titleOf } from "./format";
 import { EMPTY_MODEL_PREFS } from "./modelPrefs";
 import { clearAllPendingSends, consumePendingSend } from "./pendingSends";
-import { clearQueueHeld, setQueueHeld } from "./queueMeta";
+import {
+  applyQueueHeldUpdates,
+  clearQueueHeld,
+  isFreshQueueSeq,
+  recordQueueSeq,
+} from "./queueMeta";
 import {
   applyTimelineBatch,
   forgetTimelines,
@@ -23,7 +28,22 @@ import {
   resumeTimeline,
   touchTimeline,
 } from "./timelineCache";
-import { applyContextWatermark, buildAlertTarget, SessionBatch } from "./sessionIndex";
+import {
+  applyContextWatermark,
+  buildAlertTarget,
+  captureSessionListToken,
+  clearSessionMergeState,
+  mergeRestoredSessions,
+  recordLocalSessionCreated,
+  SessionBatch,
+  upsertFreshSession,
+} from "./sessionIndex";
+export {
+  captureSessionListToken,
+  clearSessionMergeState,
+  recordLocalSessionCreated,
+  upsertFreshSession,
+};
 import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
 import type {
   ActiveNotificationTarget,
@@ -246,66 +266,26 @@ export function dismissToast(id: number) {
   useMesh.setState((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
 }
 
-function sortSessions(list: Session[]): Session[] {
-  return [...list].sort((a, b) => b.updated_at - a.updated_at);
-}
-
-let sessionMutationSeq = 0;
-const localCreatedSeq = new Map<string, number>();
-
-/** 捕获发起 `list_sessions` 时的本地变更序号，合并列表时保留请求发出后本地新建的会话。 */
-export function captureSessionListToken(): number {
-  return sessionMutationSeq;
-}
-
-/** 记录本地新建或实时首次出现的会话序号，避免慢 `list_sessions` 回包将其误删。 */
-export function recordLocalSessionCreated(sessionId: string) {
-  sessionMutationSeq += 1;
-  localCreatedSeq.set(sessionId, sessionMutationSeq);
-}
-
-/** 切换或移除 Hub 时清空会话新鲜度追踪缓存。 */
-export function clearSessionMergeState() {
-  localCreatedSeq.clear();
-}
-
-/** 仅当新快照不旧于本地同 ID 会话时写入，防止乱序回包覆盖较新元数据。 */
-export function upsertFreshSession(list: Session[], incoming: Session): Session[] {
-  const existing = list.find((s) => s.id === incoming.id);
-  if (existing && existing.updated_at > incoming.updated_at) return list;
-  return sortSessions([incoming, ...list.filter((s) => s.id !== incoming.id)]);
-}
-
-/** 重连时合并会话列表：按 updated_at 保留较新元数据与在途新建会话，并仅让等待态会话重拉详情。 */
+/** 重连时合并会话列表：按 updated_at 保留较新元数据与在途新建会话，并让等待态或状态矛盾会话重拉详情。 */
 export function restoreSessionList(list: Session[], listToken?: number) {
   const invalidatedIds = new Set<string>();
   const currentHubId = useMesh.getState().hubId;
   useMesh.setState((s) => {
-    const localById = new Map(s.sessions.map((x) => [x.id, x]));
-    const incomingIds = new Set<string>();
-    const mergedList: Session[] = [];
-    for (const incoming of list) {
-      incomingIds.add(incoming.id);
-      const local = localById.get(incoming.id);
-      mergedList.push(local && local.updated_at > incoming.updated_at ? local : incoming);
-    }
-    for (const local of s.sessions) {
-      if (incomingIds.has(local.id)) continue;
-      const createdAtSeq = localCreatedSeq.get(local.id);
-      if (listToken !== undefined && createdAtSeq !== undefined && createdAtSeq > listToken) {
-        mergedList.push(local);
-      } else {
-        localCreatedSeq.delete(local.id);
-        invalidatedIds.add(local.id);
-      }
-    }
-    const sessions = sortSessions(mergedList);
+    const { sessions, droppedIds } = mergeRestoredSessions(s.sessions, list, listToken);
+    for (const id of droppedIds) invalidatedIds.add(id);
     const keepActive = s.activeId && sessions.some((x) => x.id === s.activeId);
     const timelines = { ...s.timelines };
     const collabDirty = { ...s.collabDirty };
     for (const session of [...s.sessions, ...sessions]) {
-      if (session.status === "waiting_approval") {
-        const existing = timelines[session.id];
+      const existing = timelines[session.id];
+      const contradicted = Boolean(
+        existing &&
+        existing.loaded &&
+        session.status !== "running" &&
+        session.status !== "waiting_approval" &&
+        (existing.open !== null || existing.userPending),
+      );
+      if (session.status === "waiting_approval" || contradicted) {
         if (existing?.entries.length) {
           timelines[session.id] = {
             ...existing,
@@ -405,6 +385,7 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
   if (regular.length === 0) return alerts;
   const activeHubId = useMesh.getState().hubId;
   const consumedPending: Array<{ sid: string; text: string; imageCount: number }> = [];
+  const heldUpdates: Array<{ sid: string; held: boolean }> = [];
   for (const env of regular) {
     if (
       env.event.type === "session_updated" &&
@@ -424,8 +405,10 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       collabTurnEvents,
       lastSeq,
       pendingVersion,
+      sessionLoadGen,
     } = s;
     const bySession = new Map<string, EventEnvelope[]>();
+    const settledSessions = new Set<string>();
     const pushAlert = (
       sid: string,
       kind: Alert["kind"],
@@ -448,6 +431,11 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         if (batchSessions.upsert(ev.session)) {
           recordLocalSessionCreated(ev.session.id);
         }
+        if (ev.session.status !== "running" && ev.session.status !== "waiting_approval") {
+          settledSessions.add(ev.session.id);
+        } else {
+          settledSessions.delete(ev.session.id);
+        }
         const patched = patchCollabOnSessionUpdated(
           collabs,
           timelines,
@@ -457,9 +445,12 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         );
         collabs = patched.collabs;
         collabTurnEvents = patched.collabTurnEvents;
-        if (ev.session.archived && queues[ev.session.id]?.length) {
-          const { [ev.session.id]: _cleared, ...restQueues } = queues;
-          queues = restQueues;
+        if (ev.session.archived) {
+          heldUpdates.push({ sid: ev.session.id, held: false });
+          if (queues[ev.session.id]?.length) {
+            const { [ev.session.id]: _cleared, ...restQueues } = queues;
+            queues = restQueues;
+          }
         }
       }
       if (ev.type === "collab_turn_updated") {
@@ -492,13 +483,18 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       if (ev.type === "user_message") {
         consumedPending.push({ sid, text: ev.text, imageCount: ev.images.length });
       } else if (ev.type === "queue_updated") {
-        queues = { ...queues, [sid]: ev.queue };
-        setQueueHeld(sid, Boolean(ev.held && ev.queue.length > 0));
+        if (isFreshQueueSeq(sid, env.seq)) {
+          recordQueueSeq(sid, env.seq);
+          queues = { ...queues, [sid]: ev.queue };
+          heldUpdates.push({ sid, held: Boolean(ev.held && ev.queue.length > 0) });
+        }
       } else if (ev.type === "context_updated") {
         const session = batchSessions.get(sid);
         if (session) batchSessions.upsert(applyContextWatermark(session, ev));
       } else if (ev.type === "turn_started") {
-        runStartedAt = { ...runStartedAt, [sid]: env.ts };
+        if (!(tl?.loaded && env.seq > 0 && env.seq <= tl.lastSeq)) {
+          runStartedAt = { ...runStartedAt, [sid]: env.ts };
+        }
       } else if (ev.type === "turn_finished") {
         const { [sid]: _done, ...rest } = runStartedAt;
         runStartedAt = rest;
@@ -532,6 +528,7 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         });
       }
     }
+    let invalidatedAny = false;
     for (const [id, events] of bySession) {
       const tl = timelines[id];
       if (!tl) continue;
@@ -539,7 +536,18 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       if (next === tl) continue;
       if (timelines === s.timelines) timelines = { ...timelines };
       timelines[id] = next;
+      if (tl.loaded && !next.loaded) invalidatedAny = true;
     }
+    // 元数据已明确进入非忙态但本地已加载时间线仍挂着未闭合回合时，自动标脏触发静默重拉对账。
+    for (const sid of settledSessions) {
+      const tl = timelines[sid];
+      if (tl?.loaded && tl.open !== null) {
+        if (timelines === s.timelines) timelines = { ...timelines };
+        timelines[sid] = { ...tl, loaded: false, loadingMore: false, loadEarlierFailed: false };
+        invalidatedAny = true;
+      }
+    }
+    if (invalidatedAny) sessionLoadGen += 1;
     if (bySession.size) timelines = pruneTimelines(timelines, s.activeId);
     const sessions = batchSessions.finish();
     if (
@@ -551,7 +559,8 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       collabDirty === s.collabDirty &&
       collabTurnEvents === s.collabTurnEvents &&
       lastSeq === s.lastSeq &&
-      pendingVersion === s.pendingVersion
+      pendingVersion === s.pendingVersion &&
+      sessionLoadGen === s.sessionLoadGen
     )
       return s;
     return {
@@ -564,8 +573,10 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       collabTurnEvents,
       lastSeq,
       pendingVersion,
+      sessionLoadGen,
     };
   });
+  applyQueueHeldUpdates(heldUpdates);
   for (const item of consumedPending) {
     consumePendingSend(item.sid, item.text, item.imageCount);
   }

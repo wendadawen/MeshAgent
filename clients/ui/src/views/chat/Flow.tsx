@@ -202,6 +202,19 @@ export const Flow = memo(function Flow(props: FlowProps) {
             </div>
           ))
         : null}
+      {!props.loaded && props.loadError ? (
+        <div className={styles.entry} role="alert">
+          <button
+            type="button"
+            className={styles.moreRetry}
+            onClick={props.onRetryLoad}
+            disabled={!props.onRetryLoad}
+          >
+            <Icon name="refresh" size={12} />
+            同步最新消息失败（{props.loadError}），点击重试
+          </button>
+        </div>
+      ) : null}
     </>
   );
 }, sameFlowProps);

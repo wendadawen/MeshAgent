@@ -391,10 +391,16 @@ function finishTurn(
     }
     t.statsSeq = env.seq;
   }
-  if (!turn && (t.loaded || t.entries.length))
-    return ev.error
-      ? push(t, { kind: "error", key: `e${env.seq}`, ts: env.ts, error: ev.error })
-      : t;
+  if (!turn && (t.loaded || t.entries.length)) {
+    if (ev.error) {
+      return push(t, { kind: "error", key: `e${env.seq}`, ts: env.ts, error: ev.error });
+    }
+    // 已加载会话收到无匹配进行中回合的正常 TurnFinished，说明此前漏掉了回合事件，标脏触发静默对账自愈。
+    if (t.loaded && !ev.interrupted) {
+      return { ...t, loaded: false, userPending: false };
+    }
+    return t;
+  }
   const state = ev.interrupted ? "stopped" : ev.ok ? "done" : "error";
   const finished: TurnEntry = {
     ...(turn ?? newTurn(t, env, false)),

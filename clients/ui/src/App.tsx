@@ -29,6 +29,8 @@ export function App() {
     <ErrorBoundary
       onReset={() =>
         useMesh.setState({
+          activeId: null,
+          newChat: null,
           dialog: null,
           lightbox: null,
           settingsPage: null,

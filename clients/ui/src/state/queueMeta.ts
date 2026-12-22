@@ -1,4 +1,4 @@
-// 排队队列搁置态纯状态切片（零状态层依赖，防止 state/ 模块环依赖）。
+// 排队队列搁置态与序号水位切片（零状态层依赖，防止 state/ 模块环依赖，并拦截 16ms 批处理旧事件倒灌）。
 
 import { create } from "zustand";
 
@@ -10,12 +10,29 @@ const useQueueMetaStore = create<QueueMetaState>()(() => ({
   held: {},
 }));
 
+const queueSeqBySession = new Map<string, number>();
+
+/** 判断指定会话的 `queue_updated` 事件序号是否新于已提交快照（seq=0 视为瞬态直通）。 */
+export function isFreshQueueSeq(sessionId: string, seq: number): boolean {
+  if (seq <= 0) return true;
+  const prev = queueSeqBySession.get(sessionId) ?? 0;
+  return seq > prev;
+}
+
+/** 记录会话已生效的队列快照序号水位。 */
+export function recordQueueSeq(sessionId: string, seq: number) {
+  if (seq <= 0) return;
+  const prev = queueSeqBySession.get(sessionId) ?? 0;
+  if (seq > prev) queueSeqBySession.set(sessionId, seq);
+}
+
 /** 读取指定会话的排队队列当前是否处于搁置态。 */
 export function useQueueHeld(sessionId: string): boolean {
   return useQueueMetaStore((s) => Boolean(s.held[sessionId]));
 }
 
-export function setQueueHeld(sessionId: string, held: boolean) {
+export function setQueueHeld(sessionId: string, held: boolean, seq = 0) {
+  if (seq > 0) recordQueueSeq(sessionId, seq);
   useQueueMetaStore.setState((s) => {
     const prev = Boolean(s.held[sessionId]);
     if (prev === held) return s;
@@ -27,6 +44,23 @@ export function setQueueHeld(sessionId: string, held: boolean) {
   });
 }
 
+/** 在 `useMesh.setState` 提交完成后批量同步多个会话的搁置态，避免 updater 内跨 store 撕裂。 */
+export function applyQueueHeldUpdates(updates: ReadonlyArray<{ sid: string; held: boolean }>) {
+  if (updates.length === 0) return;
+  useQueueMetaStore.setState((s) => {
+    let next = s.held;
+    for (const { sid, held } of updates) {
+      const prev = Boolean(next[sid]);
+      if (prev === held) continue;
+      if (next === s.held) next = { ...s.held };
+      if (held) next[sid] = true;
+      else delete next[sid];
+    }
+    return next === s.held ? s : { held: next };
+  });
+}
+
 export function clearQueueHeld() {
+  queueSeqBySession.clear();
   useQueueMetaStore.setState((s) => (Object.keys(s.held).length ? { held: {} } : s));
 }
