@@ -232,7 +232,7 @@ impl ClaudeTurnParser {
                     "text_delta" => str_field(delta, "text")
                         .filter(|s| !s.is_empty())
                         .map(|text| {
-                            self.output.record(None);
+                            self.output.record_delta(text);
                             if let Some(step) = self.active_stream.as_mut() {
                                 step.push_text(text);
                             }
@@ -316,18 +316,12 @@ impl ClaudeTurnParser {
         {
             step.confirm(msg_id, content);
         }
-        let already_emitted = self.output.already_emitted(msg_id);
         let mut assistant_text = String::new();
         for block in content {
             match str_field(block, "type").unwrap_or("") {
                 "text" => {
                     if let Some(text) = str_field(block, "text").filter(|s| !s.is_empty()) {
                         assistant_text.push_str(text);
-                        if !already_emitted {
-                            out.push(DriverEvent::TextDelta {
-                                text: text.to_string(),
-                            });
-                        }
                     }
                 }
                 "tool_use" => out.extend(self.emit_tool_started(block)),
@@ -335,8 +329,10 @@ impl ClaudeTurnParser {
             }
         }
         if current && !assistant_text.is_empty() {
+            if let Some(delta) = self.output.diff_snapshot(msg_id, &assistant_text) {
+                out.push(DriverEvent::TextDelta { text: delta });
+            }
             self.last_committed_text = Some(assistant_text);
-            self.output.record(msg_id);
         }
         out
     }
@@ -439,7 +435,7 @@ impl ClaudeTurnParser {
             && let Some(ref body) = text
             && self.last_committed_text.as_deref().map(str::trim) != Some(body.as_str())
         {
-            self.output.record(None);
+            self.output.record_delta(body);
             out.push(DriverEvent::TextDelta { text: body.clone() });
         }
         let finish = if interrupted {

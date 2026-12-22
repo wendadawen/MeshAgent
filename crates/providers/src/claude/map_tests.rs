@@ -577,3 +577,15 @@ fn rolls_back_abandoned_drafts_on_api_retry_and_abandoned_blocks() {
     assert!(res_ev.is_empty());
     assert!(matches!(finish, Some((true, None, _))));
 }
+
+#[test]
+fn same_message_id_multi_block_assistant_frames_keep_all_text_and_dedup_exact_copy() {
+    let mut parser = ClaudeTurnParser::default();
+    let mk = |t: &str| json!({ "type": "assistant", "message": { "id": "m1", "content": [{ "type": "text", "text": t }] } });
+    let (e1, _) = parser.push(&mk("第一段"));
+    let (e2, _) = parser.push(&mk("第一段"));
+    let (e3, _) = parser.push(&mk("第二段"));
+    assert!(matches!(e1.as_slice(), [DriverEvent::TextDelta { text }] if text == "第一段"));
+    assert!(e2.is_empty());
+    assert!(matches!(e3.as_slice(), [DriverEvent::TextDelta { text }] if text == "第二段"));
+}

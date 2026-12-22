@@ -67,6 +67,9 @@ const BLOCKED_HOME_DIRS: &[&str] = &[
     ".cursor",
     ".config/gh",
     ".config/gcloud",
+    ".config/meshagent",
+    ".local/share/meshagent",
+    ".meshagent",
     "Library/Keychains",
     "Library/Messages",
     "Library/Mail",
@@ -161,14 +164,24 @@ impl PathPolicy {
         if canon_path.to_str().is_none() {
             return true;
         }
+        let mut inside_safe_session_workspace = false;
         if let Some(canon_data) = self.data.as_deref() {
-            for sub in ["secrets", "bg-tokens", "runtime", "browser-profile"] {
+            for sub in [
+                "secrets",
+                "bg-tokens",
+                "runtime",
+                "browser-profile",
+                "attachments",
+            ] {
                 if path_starts_with_safe(canon_path, &canon_data.join(sub)) {
                     return true;
                 }
             }
             if is_sensitive_session_internal(canon_path, canon_data) {
                 return true;
+            }
+            if path_starts_with_safe(canon_path, &canon_data.join("sessions")) {
+                inside_safe_session_workspace = true;
             }
             if path_starts_with_safe(canon_path, canon_data)
                 && let Some(name) = canon_path.file_name().and_then(|n| n.to_str())
@@ -189,8 +202,9 @@ impl PathPolicy {
             }
         }
 
-        // 报告与技能白名单只豁免父目录；敏感文件名、私钥后缀仍须校验。
+        // 报告、技能与当前 Hub 的会话工作区白名单只豁免父目录；敏感文件名、私钥后缀仍须校验。
         if (!self.is_artifact(canon_path)
+            && !inside_safe_session_workspace
             && self
                 .private_dirs
                 .iter()
@@ -204,6 +218,8 @@ impl PathPolicy {
         }
 
         for sys_secret in [
+            "/proc",
+            "/sys",
             "/etc/passwd",
             "/etc/shadow",
             "/etc/sudoers",
@@ -225,6 +241,7 @@ impl PathPolicy {
             ".env.example" | ".env.sample" | ".env.template"
         );
         (!is_env_template && (lower == ".env" || lower.starts_with(".env.")))
+            || (lower.starts_with("meshagent-claude-mcp-") && lower.ends_with(".json"))
             || matches!(
                 lower.as_str(),
                 "id_rsa"
@@ -234,6 +251,7 @@ impl PathPolicy {
                     | "credentials"
                     | "credentials.json"
                     | "auth.json"
+                    | "hubs-v4.json"
                     | "shadow"
                     | "sudoers"
             )

@@ -23,7 +23,7 @@ pub async fn list_session_processes(agent_pid: Option<u32>) -> Vec<SessionProces
         .map(|info| SessionProcessEntry {
             pid: info.pid,
             ppid: info.ppid,
-            command: info.command.clone(),
+            command: redact_process_command(&info.command),
             cpu_percent_tenths: info.cpu_tenths,
             memory_bytes: info.memory_bytes,
             elapsed: info.elapsed.clone(),
@@ -31,6 +31,27 @@ pub async fn list_session_processes(agent_pid: Option<u32>) -> Vec<SessionProces
             listening_ports: ports.get(&info.pid).cloned().unwrap_or_default(),
         })
         .collect()
+}
+
+/// 脱敏进程命令行中的内部临时配置文件路径（如 Claude `--mcp-config`），避免通过进程列表泄漏临时密钥路径。
+fn redact_process_command(command: &str) -> String {
+    let mut out = Vec::new();
+    let mut iter = command.split_whitespace().peekable();
+    while let Some(tok) = iter.next() {
+        if tok == "--mcp-config" {
+            out.push(tok.to_owned());
+            if iter.next().is_some() {
+                out.push("<redacted>".to_owned());
+            }
+        } else if tok.starts_with("--mcp-config=") {
+            out.push("--mcp-config=<redacted>".to_owned());
+        } else if tok.contains("meshagent-claude-mcp-") {
+            out.push("<redacted>".to_owned());
+        } else {
+            out.push(tok.to_owned());
+        }
+    }
+    out.join(" ")
 }
 
 /// 仅对已校验归属当前会话的子树 PID 按需探测监听中的 TCP 端口，绝不做全局后台轮询。
@@ -62,7 +83,7 @@ async fn collect_listening_ports_macos(pids: &[u32]) -> HashMap<u32, Vec<u16>> {
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let mut cmd = tokio::process::Command::new("lsof");
+    let mut cmd = tokio::process::Command::new("/usr/sbin/lsof");
     cmd.args(["-nP", "-a", "-p", &pid_arg, "-iTCP", "-sTCP:LISTEN", "-Fn"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -291,5 +312,21 @@ mod tests {
         let inodes = parse_proc_net_tcp_listen(proc_tcp);
         assert_eq!(inodes.get(&98765), Some(&0x1435));
         assert_eq!(inodes.get(&99999), None);
+    }
+
+    #[test]
+    fn redacts_mcp_config_paths_in_process_command() {
+        assert_eq!(
+            redact_process_command(
+                "claude --mcp-config /tmp/meshagent-claude-mcp-1234.json --verbose"
+            ),
+            "claude --mcp-config <redacted> --verbose"
+        );
+        assert_eq!(
+            redact_process_command(
+                "claude --mcp-config=/var/folders/x/meshagent-claude-mcp-9.json"
+            ),
+            "claude --mcp-config=<redacted>"
+        );
     }
 }

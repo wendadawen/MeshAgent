@@ -487,11 +487,17 @@ async fn control_locked(
     };
     // 二段 Force Stop：首段优雅打断后底层 CLI 仍无响应时，先短超时停旧驱动再后台兜底，并强制收尾解锁会话。
     if matches!(ctl, Control::Stop { .. }) && already_interrupting {
-        {
+        let broadcast_held = {
             let mut state = live.inner.lock().await;
-            if !state.queue.is_empty() || !state.system_queue.is_empty() {
+            let changed = state.gate != QueueGate::Held
+                && (!state.queue.is_empty() || !state.system_queue.is_empty());
+            if changed {
                 state.gate = QueueGate::Held;
             }
+            changed && !state.queue.is_empty()
+        };
+        if broadcast_held {
+            let _ = live.edit_queue(engine, |_| Ok(())).await;
         }
         let _ = live.detach_driver_bounded(FORCE_STOP_WAIT_TIMEOUT).await;
         tracing::warn!(
@@ -553,12 +559,16 @@ async fn control_locked(
     };
     if let Err(err) = interrupt_res {
         // 保留 `turn.interrupting = true` 不回滚，使下一次停止可直接升级为二段 Force Stop。
-        {
+        let restored_held_change = {
             let mut state = live.inner.lock().await;
             if state.turn_id() == turn_id.as_deref() {
+                let changed = state.gate != prev_gate;
                 state.gate = prev_gate;
+                changed && !state.queue.is_empty()
+            } else {
+                false
             }
-        }
+        };
         if let Some((qid, orig_pos)) = promoted_from {
             let _ = live
                 .edit_queue(engine, |state| {
@@ -572,6 +582,8 @@ async fn control_locked(
                     Ok(())
                 })
                 .await;
+        } else if restored_held_change {
+            let _ = live.edit_queue(engine, |_| Ok(())).await;
         }
         if newly_paused {
             let _ = engine

@@ -49,7 +49,16 @@ pub(super) async fn reserve_turn(
         require_driver,
     } = spec;
     let mut gate = live.persist_gate.lock().await;
-    let (driver, turn_id, active_turn, auto_title, open_gate, updated_at, session) = {
+    let (
+        driver,
+        turn_id,
+        active_turn,
+        auto_title,
+        open_gate,
+        queue_after_open,
+        updated_at,
+        session,
+    ) = {
         let state = live.inner.lock().await;
         if state.session.archived {
             return Err(SessionError::Archived.into());
@@ -82,6 +91,10 @@ pub(super) async fn reserve_turn(
             !require_driver,
         );
         let open_gate = kind == TurnKind::Chat && collab.is_none();
+        let cleared_queue_held =
+            open_gate && state.gate == QueueGate::Held && !state.queue.is_empty();
+        let queue_after_open =
+            cleared_queue_held.then(|| crate::sessions::queue_state::queue_snapshot(&state.queue));
         let updated_at = now_ms();
         let mut session = state.session.clone();
         if let Some(title) = &auto_title {
@@ -96,16 +109,20 @@ pub(super) async fn reserve_turn(
             active_turn,
             auto_title,
             open_gate,
+            queue_after_open,
             updated_at,
             session,
         )
     };
 
     let session_id = session.id.clone();
-    let mut events = Vec::with_capacity(if user_payload.is_some() { 3 } else { 2 });
+    let mut events = Vec::with_capacity(if user_payload.is_some() { 4 } else { 3 });
     events.push(Event::SessionUpdated {
         session: Box::new(session.clone()),
     });
+    if let Some(queue) = queue_after_open {
+        events.push(Event::QueueUpdated { queue, held: false });
+    }
     if let Some((text, images)) = user_payload {
         events.push(Event::UserMessage {
             text: text.to_owned(),

@@ -209,14 +209,20 @@ async fn flush_batch(
 /// 已持有 action。关键事件不能可靠发布时终止本代驱动，不重放可能已提交的事件，也不续跑队列。
 async fn abort_pump(engine: &Engine, live: &LiveSession, generation: u64, err: SessionError) {
     tracing::warn!("驱动事件处理失败，停止本代事件泵: {err}");
-    {
+    let broadcast_held = {
         let mut state = live.inner.lock().await;
         if state.driver_gen != generation {
             return;
         }
-        if !state.queue.is_empty() || !state.system_queue.is_empty() {
+        let changed = state.gate != QueueGate::Held
+            && (!state.queue.is_empty() || !state.system_queue.is_empty());
+        if changed {
             state.gate = QueueGate::Held;
         }
+        changed && !state.queue.is_empty()
+    };
+    if broadcast_held {
+        let _ = live.edit_queue(engine, |_| Ok(())).await;
     }
     let offline = live.detach_driver_async().await;
     // 若原收尾已取走回合，绝不能再次发送 TurnFinished。
@@ -442,13 +448,13 @@ async fn commit_turn(
 ) -> Result<bool, SessionError> {
     let error =
         (!ok && !interrupted).then(|| error.unwrap_or_else(|| ErrorCode::TurnFailed.into()));
-    let (collab_parent, finished) = {
+    let (collab_parent, finished, broadcast_held) = {
         let mut state = live.inner.lock().await;
         // 打断收尾时兜底置位暂停闸门，防止打断期间新进的系统唤醒在同次收尾立刻续跑（Promoting 不受影响）。
-        if interrupted
+        let held_now = interrupted
             && state.gate == QueueGate::Open
-            && (!state.queue.is_empty() || !state.system_queue.is_empty())
-        {
+            && (!state.queue.is_empty() || !state.system_queue.is_empty());
+        if held_now {
             state.gate = QueueGate::Held;
         }
         let collab_parent = state
@@ -458,8 +464,11 @@ async fn commit_turn(
         let Some(finished) = state.finish_turn_state(ok, interrupted) else {
             return Ok(false);
         };
-        (collab_parent, finished)
+        (collab_parent, finished, held_now && !state.queue.is_empty())
     };
+    if broadcast_held {
+        let _ = live.edit_queue(engine, |_| Ok(())).await;
+    }
     let outcome = TurnOutcome {
         ok,
         interrupted,

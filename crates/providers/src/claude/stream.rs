@@ -1,6 +1,6 @@
 //! Claude Code 单次流式模型响应状态：追踪在途正文/思考草稿、用量与逐次推理观测。
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::Instant;
 
 use mesh_protocol::{StreamChannel, TurnInference};
@@ -15,17 +15,19 @@ pub(super) fn message_id(message: &Value) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-/// 只对同一条消息去重；缺少原生编号时退回到当前工具步骤的输出状态。
+/// 按消息编号追踪已发射文本前缀：既防止流式/重复快照重放，又避免同一 `message.id` 的多帧文本块被误吞。
 #[derive(Default)]
 pub(super) struct TextOutput {
     current: Option<String>,
-    ids: HashSet<String>,
+    texts: HashMap<String, String>,
+    current_text: String,
     pub(super) emitted: bool,
 }
 
 impl TextOutput {
     pub(super) fn begin(&mut self, id: Option<&str>) {
         self.current = id.map(str::to_owned);
+        self.current_text.clear();
         self.emitted = false;
     }
 
@@ -34,43 +36,107 @@ impl TextOutput {
         let Some(id) = id else {
             return true;
         };
-        if self.current.as_deref() != Some(id) && self.ids.contains(id) {
+        if self.current.as_deref() != Some(id) && self.texts.contains_key(id) {
             return false;
         }
         if self.current.is_none() {
             self.current = Some(id.to_owned());
-            if self.emitted {
-                self.ids.insert(id.to_owned());
+            if !self.current_text.is_empty() {
+                self.texts
+                    .entry(id.to_owned())
+                    .or_default()
+                    .push_str(&self.current_text);
             }
         }
         true
     }
 
-    pub(super) fn record(&mut self, id: Option<&str>) {
-        if let Some(id) = id {
-            self.current = Some(id.to_owned());
-        }
-        if !self.emitted || id.is_some() {
-            self.ids.extend(self.current.clone());
+    /// 记录流式增量文本，用于后续与完整/分块 `assistant` 快照对齐去重。
+    pub(super) fn record_delta(&mut self, delta: &str) {
+        if let Some(id) = &self.current {
+            self.texts.entry(id.clone()).or_default().push_str(delta);
+        } else {
+            self.current_text.push_str(delta);
         }
         self.emitted = true;
     }
 
-    pub(super) fn already_emitted(&self, id: Option<&str>) -> bool {
-        id.map_or(self.emitted, |id| self.ids.contains(id))
+    /// 对比已发射文本，仅返回尚未发射的新增块或缺失尾段；重复快照返回 `None`。
+    pub(super) fn diff_snapshot(&mut self, id: Option<&str>, text: &str) -> Option<String> {
+        if let Some(id) = id {
+            self.current = Some(id.to_owned());
+            let entry = self.texts.entry(id.to_owned()).or_default();
+            let delta = compute_text_delta(entry, text);
+            if let Some(ref d) = delta {
+                entry.push_str(d);
+            }
+            self.emitted = true;
+            delta
+        } else {
+            let delta = compute_text_delta(&self.current_text, text);
+            if let Some(ref d) = delta {
+                self.current_text.push_str(d);
+            }
+            self.emitted = true;
+            delta
+        }
     }
 
     pub(super) fn rollback(&mut self, step: &ActiveStream) -> Vec<DriverEvent> {
         if self.current.is_some() && step.id.is_some() && self.current != step.id {
             return Vec::new();
         }
-        if step.text.confirmed == 0 && !step.text.body.is_empty() {
+        let drop_chars = step.text.pending_chars();
+        if drop_chars > 0 {
             if let Some(id) = &self.current {
-                self.ids.remove(id);
+                if let Some(buf) = self.texts.get_mut(id) {
+                    truncate_tail_chars(buf, drop_chars);
+                    if buf.is_empty() {
+                        self.texts.remove(id);
+                    }
+                }
+            } else {
+                truncate_tail_chars(&mut self.current_text, drop_chars);
             }
-            self.emitted = false;
+        }
+        if step.text.confirmed == 0 && !step.text.body.is_empty() {
+            if let Some(id) = &self.current
+                && self.texts.get(id).is_none_or(String::is_empty)
+            {
+                self.texts.remove(id);
+            }
+            if self.current_text.is_empty() {
+                self.emitted = false;
+            }
         }
         step.rollback_events()
+    }
+}
+
+fn compute_text_delta(already: &str, incoming: &str) -> Option<String> {
+    if incoming.is_empty() {
+        return None;
+    }
+    if already.is_empty() {
+        return Some(incoming.to_owned());
+    }
+    if incoming == already || already.starts_with(incoming) || already.ends_with(incoming) {
+        return None;
+    }
+    if let Some(tail) = incoming.strip_prefix(already) {
+        return (!tail.is_empty()).then(|| tail.to_owned());
+    }
+    Some(incoming.to_owned())
+}
+
+fn truncate_tail_chars(buf: &mut String, drop_chars: usize) {
+    let keep = buf.chars().count().saturating_sub(drop_chars);
+    if keep == 0 {
+        buf.clear();
+        return;
+    }
+    if let Some((idx, _)) = buf.char_indices().nth(keep) {
+        buf.truncate(idx);
     }
 }
 
