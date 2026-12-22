@@ -1,7 +1,7 @@
 //! 本地 HTML 安全沙箱预览临时存储（桌面端与移动端共用）。
 //!
 //! 通过 Tauri 独立自定义协议 `meshpreview://` 提供响应，避免 `blob:` iframe 继承主窗口的严格 CSP
-//! 导致单文件 HTML 报表中的内联 `<script>` 被静默拦截；同时附带独立断网沙箱 CSP，主窗口安全边界零降级。
+//! 导致单文件 HTML 报表中的内联 `<script>` 与常规外部 CDN 资源被拦截；同时保持 iframe 独立隔离，主窗口安全边界零降级。
 
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
@@ -14,12 +14,13 @@ use serde::Serialize;
 /// Tauri 自定义协议名（macOS/Linux 为 `meshpreview://localhost/<id>`，Windows/Android 为 `http://meshpreview.localhost/<id>`）。
 pub const HTML_PREVIEW_SCHEME: &str = "meshpreview";
 
-/// 预览文档专用断网安全策略：允许自包含 HTML 的内联脚本/样式与内嵌资源，严格禁止联网、子帧、Worker、表单与插件。
+/// 预览文档专用隔离安全策略：允许内联脚本/样式、常规网络静态资源（如 KaTeX / ECharts / 字体 / 图片）与内联 Worker，
+/// 仍严格禁止子帧、表单、插件、`<base>` 改写与跨宿主嵌入；配合 `sandbox="allow-scripts"` 彻底隔离主窗口与本地文件权限。
 /// 按 W3C CSP3，`frame-ancestors` 仅放行 Tauri 主窗口跨源宿主，避免 `'self'` 导致真实 WebView 拒载全部预览 iframe。
 #[cfg(not(debug_assertions))]
-pub(crate) const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data:; style-src 'unsafe-inline' blob: data:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; child-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost";
+pub(crate) const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https: http:; style-src 'unsafe-inline' blob: data: https: http:; img-src data: blob: https: http:; font-src data: blob: https: http:; media-src data: blob: https: http:; connect-src data: blob: https: http:; worker-src blob:; child-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost";
 #[cfg(debug_assertions)]
-pub(crate) const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data:; style-src 'unsafe-inline' blob: data:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; child-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost http://localhost:1420 http://127.0.0.1:1420";
+pub(crate) const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https: http:; style-src 'unsafe-inline' blob: data: https: http:; img-src data: blob: https: http:; font-src data: blob: https: http:; media-src data: blob: https: http:; connect-src data: blob: https: http:; worker-src blob:; child-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost http://localhost:1420 http://127.0.0.1:1420";
 
 const MAX_ENTRIES: usize = 16;
 const MAX_HTML_BYTES: usize = 10 * 1024 * 1024;

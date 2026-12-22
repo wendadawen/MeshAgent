@@ -66,10 +66,17 @@ fn inject_bridge_preserves_doctype_html_head_and_resists_spoofing() {
 }
 
 #[test]
-fn bridge_script_and_csp_enforce_offline_sandbox_and_link_whitelist() {
-    assert!(HTML_PREVIEW_CSP.contains("connect-src 'none'"));
+fn bridge_script_and_csp_allow_web_assets_while_keeping_sandbox_isolation() {
+    assert!(
+        HTML_PREVIEW_CSP
+            .contains("script-src 'unsafe-inline' 'unsafe-eval' blob: data: https: http:")
+    );
+    assert!(HTML_PREVIEW_CSP.contains("style-src 'unsafe-inline' blob: data: https: http:"));
+    assert!(HTML_PREVIEW_CSP.contains("font-src data: blob: https: http:"));
+    assert!(HTML_PREVIEW_CSP.contains("img-src data: blob: https: http:"));
+    assert!(HTML_PREVIEW_CSP.contains("connect-src data: blob: https: http:"));
+    assert!(HTML_PREVIEW_CSP.contains("worker-src blob:"));
     assert!(HTML_PREVIEW_CSP.contains("child-src 'none'"));
-    assert!(HTML_PREVIEW_CSP.contains("worker-src 'none'"));
     assert!(HTML_PREVIEW_CSP.contains("form-action 'none'"));
     assert!(HTML_PREVIEW_CSP.contains("base-uri 'none'"));
     assert!(HTML_PREVIEW_CSP.contains("object-src 'none'"));
