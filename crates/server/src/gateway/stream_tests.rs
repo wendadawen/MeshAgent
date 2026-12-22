@@ -223,3 +223,62 @@ async fn welcome_visible_latest_seq_and_small_batch_catchup_with_heartbeat() {
     drop(in2);
     within(c2).await.unwrap();
 }
+
+#[tokio::test]
+async fn unfocused_or_blurred_client_still_receives_all_text_and_thinking_deltas() {
+    use mesh_protocol::{ClientFrame, Command};
+
+    let (_dir, state) = test_app_state().await.unwrap();
+    let (_, token) = pair_link(&state, "桌面端").await;
+    let session = new_test_session(&state).await;
+    let latest = state.store.latest_seq().await.unwrap();
+
+    let (conn, in_tx, mut out_rx, _) = connect(&state, None, token, Some(latest)).await;
+    // 模拟桌面端切去别的窗口（blur）或切到另一会话：上报非聚焦状态。
+    let focus_frame = ClientFrame::Request {
+        id: 42,
+        command: Command::SetFocus {
+            session_id: None,
+            active: false,
+            desktop: true,
+        },
+    };
+    in_tx
+        .send(serde_json::to_vec(&focus_frame).unwrap())
+        .unwrap();
+    assert!(matches!(
+        next_frame(&mut out_rx).await,
+        ServerFrame::Response { id: 42, .. }
+    ));
+
+    // 在客户端处于非聚焦态时发起真实会话回合：必须收到完整 TextDelta 与 TurnFinished，绝不静默丢弃。
+    state
+        .sessions
+        .send_message(&session.id, "核实回复完整性", Vec::new(), false)
+        .await
+        .unwrap();
+
+    let mut received_text = String::new();
+    let mut finished = false;
+    for _ in 0..64 {
+        let ServerFrame::Event { envelope } = next_frame(&mut out_rx).await else {
+            continue;
+        };
+        match envelope.event {
+            Event::TextDelta { text } => received_text.push_str(&text),
+            Event::TurnFinished { ok: true, .. } => {
+                finished = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(finished, "应收到回合结束事件");
+    assert!(
+        !received_text.is_empty(),
+        "非聚焦或切窗状态下仍必须完整接收 TextDelta 正文"
+    );
+
+    drop(in_tx);
+    within(conn).await.unwrap();
+}

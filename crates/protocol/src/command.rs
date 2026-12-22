@@ -114,7 +114,7 @@ pub enum Command {
         #[serde(default)]
         limit: Option<u32>,
     },
-    /// 同步本连接当前聚焦的会话与前台/桌面端身份，用于服务端过滤非聚焦会话流式增量及多端防重通知。
+    /// 同步本连接当前聚焦的会话与前台/桌面端身份，仅用于多端防重通知（绝不丢弃任何正文流事件）。
     SetFocus {
         #[serde(default)]
         session_id: Option<String>,

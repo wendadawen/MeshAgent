@@ -423,18 +423,6 @@ async fn run_loop(
                             sync.last_sent = seq;
                             continue;
                         }
-                        if matches!(
-                            envelope.event,
-                            mesh_protocol::Event::TextDelta { .. }
-                                | mesh_protocol::Event::ThinkingDelta { .. }
-                                | mesh_protocol::Event::StreamRollback { .. }
-                        ) && state
-                            .focus
-                            .should_skip_delta(conn.conn_id, envelope.session_id.as_deref())
-                        {
-                            sync.last_sent = seq;
-                            continue;
-                        }
                         if let mesh_protocol::Event::TurnFinished {
                             ok: true,
                             interrupted: false,

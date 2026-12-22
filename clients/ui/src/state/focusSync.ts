@@ -1,4 +1,4 @@
-// 向 Hub 同步本客户端的聚焦会话、前台活跃态与桌面端身份（支撑多端省流与桌面防重提醒）。
+// 向 Hub 同步本客户端的聚焦会话、前台活跃态与桌面端身份（仅用于多端防重通知，绝不丢弃任何正文流事件）。
 
 import type { ClientBridge } from "../bridge/interface";
 import { NARROW_MEDIA_QUERY } from "./format";
