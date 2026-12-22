@@ -1,4 +1,4 @@
-//! 本机目录选择与工作区只读文件浏览、预览及搜索（严格路径沙箱禁越界）。
+//! 本机目录选择与工作区只读文件浏览、预览及搜索（放开非敏感外部软链浏览，严格拦截敏感凭据）。
 
 use std::path::{Component, Path, PathBuf};
 
@@ -64,9 +64,10 @@ pub fn ensure_safe_rel_path(path: &str) -> Result<&str, WorkspaceError> {
     Ok(path)
 }
 
-async fn resolve_jailed_path(
+async fn resolve_browse_path(
     root: &Path,
     rel_path: Option<&str>,
+    data_dir: &Path,
 ) -> Result<(PathBuf, PathBuf), WorkspaceError> {
     let canon_root = tokio::fs::canonicalize(root)
         .await
@@ -90,9 +91,18 @@ async fn resolve_jailed_path(
                 _ => WorkspaceError::Io(err.to_string()),
             })?;
     if !canon_target.starts_with(&canon_root) {
-        return Err(WorkspaceError::InvalidPath(format!(
-            "路径超出项目根目录范围: {rel}"
-        )));
+        let data = data_dir.to_owned();
+        let target_check = canon_target.clone();
+        let sensitive = tokio::task::spawn_blocking(move || {
+            external_files::PathPolicy::new(&data).is_sensitive(&target_check)
+        })
+        .await
+        .unwrap_or(true);
+        if sensitive {
+            return Err(WorkspaceError::FileAccessDenied(
+                "受保护的敏感凭据路径".into(),
+            ));
+        }
     }
     Ok((canon_root, canon_target))
 }
@@ -167,19 +177,25 @@ impl LocalFileSystem {
         })
     }
 
-    /// 列出项目根目录下指定子目录的文件与子文件夹（严格禁越界）。
+    /// 列出项目根目录下指定子目录的文件与子文件夹（支持浏览指向非敏感外部目录的软链，防循环递归）。
     pub async fn list_files(
         &self,
         root: &Path,
         rel_path: Option<&str>,
     ) -> Result<Vec<FileEntry>, WorkspaceError> {
-        let (canon_root, target) = resolve_jailed_path(root, rel_path).await?;
+        let (canon_root, target) = resolve_browse_path(root, rel_path, &self.data_dir).await?;
         let meta = tokio::fs::metadata(&target)
             .await
             .map_err(|err| WorkspaceError::Io(err.to_string()))?;
         if !meta.is_dir() {
             return Err(WorkspaceError::InvalidPath("目标不是目录".into()));
         }
+        let policy = {
+            let data = self.data_dir.clone();
+            tokio::task::spawn_blocking(move || external_files::PathPolicy::new(&data))
+                .await
+                .map_err(|err| WorkspaceError::Io(err.to_string()))?
+        };
         let mut reader = tokio::fs::read_dir(&target)
             .await
             .map_err(|err| WorkspaceError::Io(err.to_string()))?;
@@ -200,11 +216,11 @@ impl LocalFileSystem {
                 continue;
             };
             let child_meta = if sym_meta.file_type().is_symlink() {
-                // 符号链接仅在解析目标仍位于工作区根内时才暴露元数据，防止探测宿主机外部文件。
                 let Ok(real) = tokio::fs::canonicalize(&child).await else {
                     continue;
                 };
-                if !real.starts_with(&canon_root) {
+                // 指向项目外的敏感凭据/私密目录软链一律隐藏；普通外部软链（如共享技能/脚本目录）允许展开。
+                if !real.starts_with(&canon_root) && policy.is_sensitive(&real) {
                     continue;
                 }
                 let Ok(meta) = tokio::fs::metadata(&real).await else {
@@ -275,7 +291,7 @@ impl LocalFileSystem {
         if needle.is_empty() {
             return Ok(Vec::new());
         }
-        let (canon_root, _) = resolve_jailed_path(root, None).await?;
+        let (canon_root, _) = resolve_browse_path(root, None, &self.data_dir).await?;
         let data_dir = self.data_dir.clone();
         file_search::search_workspace(canon_root, data_dir, needle)
             .await

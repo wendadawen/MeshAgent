@@ -1,8 +1,7 @@
-//! 项目外文件只读预览安全策略：硬拦截敏感凭据，放行 Agent 产物目录与本会话 Agent 提及路径。
+//! 只读文件预览安全策略：向已配对用户放开宿主机普通文件，硬拦截敏感凭据、私钥与 Hub 内部状态文件。
 
 use std::path::{Path, PathBuf};
 
-use crate::workspace::file_content::is_preview_image_path;
 use crate::workspace::traits::WorkspaceError;
 
 /// 判断请求路径是否为宿主机绝对路径或 `~/` 主目录路径。
@@ -75,6 +74,19 @@ const BLOCKED_HOME_DIRS: &[&str] = &[
     "Library/Application Support",
 ];
 
+/// Agent 目录内不含凭据的产物与技能子目录（仍受敏感文件名/私钥后缀拦截保护）。
+const SAFE_AGENT_SUBDIRS: &[&str] = &[
+    ".gemini/antigravity-cli/brain",
+    ".gemini/config/skills",
+    ".claude/plans",
+    ".claude/skills",
+    ".claude/commands",
+    ".cursor/plans",
+    ".cursor/skills",
+    ".codex/plans",
+    ".codex/skills",
+];
+
 const BLOCKED_HOME_FILES: &[&str] = &[
     ".netrc",
     ".git-credentials",
@@ -129,12 +141,7 @@ impl PathPolicy {
                 .flat_map(|home| names.iter().map(move |name| home.join(name)))
                 .collect()
         };
-        let mut artifacts = roots(&[
-            ".gemini/antigravity-cli/brain",
-            ".claude/plans",
-            ".cursor/plans",
-            ".codex/plans",
-        ]);
+        let mut artifacts = roots(SAFE_AGENT_SUBDIRS);
         artifacts.retain(|root| std::fs::canonicalize(root).is_ok_and(|real| real == *root));
         Self {
             data,
@@ -182,7 +189,7 @@ impl PathPolicy {
             }
         }
 
-        // 报告白名单只豁免父目录；敏感文件名、私钥后缀仍须校验。
+        // 报告与技能白名单只豁免父目录；敏感文件名、私钥后缀仍须校验。
         if (!self.is_artifact(canon_path)
             && self
                 .private_dirs
@@ -241,170 +248,6 @@ impl PathPolicy {
 #[cfg(test)]
 pub(crate) fn is_sensitive_path(path: &Path, data_dir: &Path) -> bool {
     PathPolicy::new(data_dir).is_sensitive(path)
-}
-
-fn is_path_body_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\' | '%' | '~')
-}
-
-/// 要求目标路径在正文里前后处于完整边界，避免 `/tmp/a` 误命中 `/tmp/app/x` 或 `/etc/passwd` 误命中 `/etc/passwd.sample`。
-fn contains_path_with_boundary(text: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    let mut start = 0;
-    while let Some(rel) = text[start..].find(needle) {
-        let idx = start + rel;
-        let end = idx + needle.len();
-        let prev_ok = text[..idx]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_path_body_char(c));
-        let next_ok = text[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !is_path_body_char(c));
-        if prev_ok && next_ok {
-            return true;
-        }
-        start = idx + 1;
-        while !text.is_char_boundary(start) && start < text.len() {
-            start += 1;
-        }
-    }
-    false
-}
-
-fn candidate_path_needles(canon_path: &Path, home: Option<&Path>) -> Vec<String> {
-    let mut out = Vec::new();
-    let push_unique = |out: &mut Vec<String>, s: String| {
-        if !s.is_empty() && !out.contains(&s) {
-            out.push(s);
-        }
-    };
-    let canon_str = to_slash_string(canon_path);
-    push_unique(&mut out, canon_str.clone());
-    if let Some(stripped) = canon_str.strip_prefix("/private/") {
-        push_unique(&mut out, format!("/{stripped}"));
-    }
-    if let Some(home) = home
-        && let Ok(rel) = canon_path.strip_prefix(home)
-    {
-        push_unique(&mut out, format!("~/{}", to_slash_string(rel)));
-    }
-    let paths = out.clone();
-    for path in paths {
-        let encoded = crate::workspace::web_http::percent_encode(&path, b"/:");
-        push_unique(&mut out, encoded.clone());
-        if is_absolute_path_str(&path) && !path.starts_with('~') {
-            let slash = if path.starts_with('/') { "" } else { "/" };
-            for authority in ["file://", "file://localhost"] {
-                push_unique(&mut out, format!("{authority}{slash}{path}"));
-                push_unique(&mut out, format!("{authority}{slash}{encoded}"));
-            }
-        }
-    }
-    out
-}
-
-/// 分页扫描会话时复用路径候选，避免每页重新访问主目录。
-pub(crate) struct MentionPaths {
-    needles: Vec<String>,
-    dir_prefixes: Vec<String>,
-}
-
-impl MentionPaths {
-    pub(crate) fn new(path: &Path) -> Self {
-        let home = home_dir()
-            .ok()
-            .map(|dir| std::fs::canonicalize(&dir).unwrap_or(dir));
-        let needles = candidate_path_needles(path, home.as_deref());
-        let dir_prefixes = if is_preview_image_path(path)
-            && let Some(parent) = path.parent()
-        {
-            candidate_path_needles(parent, home.as_deref())
-                .into_iter()
-                .map(|p| format!("{}/", p.trim_end_matches('/')))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        Self {
-            needles,
-            dir_prefixes,
-        }
-    }
-
-    /// 返回候选路径的最大字节长度（用于流式滚动窗口的重叠保留）。
-    pub(crate) fn max_needle_bytes(&self) -> usize {
-        self.needles
-            .iter()
-            .chain(&self.dir_prefixes)
-            .map(String::len)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(256)
-    }
-
-    /// 对单段文本执行边界匹配与精确同目录 Markdown/HTML 匹配（支持流式滚动窗口）。
-    pub(crate) fn matches_text(&self, text: &str) -> bool {
-        if self
-            .needles
-            .iter()
-            .any(|n| contains_path_with_boundary(text, n))
-        {
-            return true;
-        }
-        for prefix in &self.dir_prefixes {
-            let mut offset = 0;
-            while let Some(rel) = text[offset..].find(prefix.as_str()) {
-                let idx = offset + rel;
-                let rest = &text[idx + prefix.len()..];
-                let boundary = text[..idx]
-                    .chars()
-                    .next_back()
-                    .is_none_or(|c| !is_path_body_char(c));
-                let token: String = rest
-                    .chars()
-                    .take_while(|c| {
-                        !c.is_whitespace() && !matches!(c, ')' | ']' | '"' | '\'' | '>' | '#')
-                    })
-                    .collect();
-                // 严禁跨子目录匹配（防止提及 /a/b/doc.md 时放行祖先目录 /a/secret.png）
-                let lower = token.to_ascii_lowercase();
-                if boundary
-                    && !token.contains('/')
-                    && !token.contains('\\')
-                    && !lower.contains("%2f")
-                    && !lower.contains("%5c")
-                    && (lower.ends_with(".md")
-                        || lower.ends_with(".markdown")
-                        || lower.ends_with(".mdx")
-                        || lower.ends_with(".html")
-                        || lower.ends_with(".htm"))
-                {
-                    return true;
-                }
-                offset = idx + prefix.len();
-            }
-        }
-        false
-    }
-
-    /// 图片允许引用精确同目录下的 Markdown 或 HTML 文档。
-    #[cfg(test)]
-    pub(crate) fn matches(&self, texts: &[String]) -> bool {
-        texts.iter().any(|text| self.matches_text(text))
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn is_path_mentioned_in_texts(
-    canon_path: &Path,
-    _raw_path: &str,
-    texts: &[String],
-) -> bool {
-    MentionPaths::new(canon_path).matches(texts)
 }
 
 #[cfg(test)]

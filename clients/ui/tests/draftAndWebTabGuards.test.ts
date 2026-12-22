@@ -131,11 +131,14 @@ describe("第 4 轮前端守卫", () => {
     expect(start).toHaveBeenCalledOnce();
   });
 
-  it("链接解码后再拦控制字符，越界与非本机 file 不透传", () => {
+  it("链接解码后再拦控制字符，跨目录相对路径还原绝对路径交 Hub 校验，非本机 file 不透传", () => {
     expect(resolveRelativeWorkspacePath("notes/%00evil", "README.md")).toBeNull();
-    handleMarkdownLink("s1", "/proj/../etc/passwd");
-    expect(useMesh.getState().toasts.some((item) => item.text.includes("路径超出"))).toBe(true);
-    expect(useMesh.getState().fileOpenRequest).toBeNull();
+    handleMarkdownLink("s1", "/proj/../shared/p900_exec.py");
+    expect(useMesh.getState().fileOpenRequest?.path).toBe("/shared/p900_exec.py");
+
+    useMesh.setState({ toasts: [], fileOpenRequest: null });
+    handleMarkdownLink("s1", "../shared/p900_exec.py");
+    expect(useMesh.getState().fileOpenRequest?.path).toBe("/shared/p900_exec.py");
 
     useMesh.setState({ toasts: [], fileOpenRequest: null });
     handleMarkdownLink("s1", "file://evil.com/etc/passwd");

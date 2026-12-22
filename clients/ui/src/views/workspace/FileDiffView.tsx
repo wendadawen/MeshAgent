@@ -4,6 +4,7 @@ import { memo, useCallback, useEffect, useState } from "react";
 import { DiffLines, type DiffLineClickInfo } from "../../components/DiffLines";
 import { Button } from "../../components/controls";
 import { errorText, toError } from "../../state/errors";
+import { isAbsoluteFilePath } from "../../state/linkRouter";
 import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
 import { useMesh } from "../../state/store";
 import { loadGitDiff } from "../../state/workspace";
@@ -64,6 +65,33 @@ export const FileDiffView = memo(function FileDiffView(props: {
 
   useEffect(() => {
     const valid = guard.begin("diff");
+    // 项目外绝对路径不在当前项目 Git 仓库内：直接展示本轮捕获的工具 Diff，无 Diff 时平滑回退源码。
+    if (isAbsoluteFilePath(path)) {
+      if (fallbackDiff?.trim()) {
+        setState({
+          loaded: true,
+          loading: false,
+          diff: fallbackDiff,
+          truncated: false,
+          staged: preferStaged,
+          fromTurnFallback: true,
+          error: null,
+        });
+      } else if (autoOpened && onEmptyAutoFallback) {
+        onEmptyAutoFallback();
+      } else {
+        setState({
+          loaded: true,
+          loading: false,
+          diff: "",
+          truncated: false,
+          staged: preferStaged,
+          fromTurnFallback: false,
+          error: null,
+        });
+      }
+      return () => guard.invalidate("diff");
+    }
     setState((prev) => ({ ...prev, loading: true, error: null }));
     void (async () => {
       try {

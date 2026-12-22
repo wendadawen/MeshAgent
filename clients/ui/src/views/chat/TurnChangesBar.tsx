@@ -3,7 +3,11 @@
 import { memo, useMemo, useState } from "react";
 import { parseUnifiedDiff, type DiffFileBlock } from "../../components/diffParser";
 import { Icon } from "../../components/Icon";
-import { isAbsoluteFilePath, normalizeRelativePath } from "../../state/linkRouter";
+import {
+  isAbsoluteFilePath,
+  normalizeRelativePath,
+  resolveRelativeFromDir,
+} from "../../state/linkRouter";
 import { useMesh } from "../../state/store";
 import type { Part } from "../../state/types";
 import { openWorkspaceFile } from "../../state/ui";
@@ -58,7 +62,12 @@ function normalizeCandidatePath(raw: string, sessionCwd?: string | null): string
   }
   if (!isAbsoluteFilePath(s)) {
     const rel = normalizeRelativePath(s.split("/"));
-    return rel ?? s;
+    if (rel) return rel;
+    if (cwd && isAbsoluteFilePath(cwd)) {
+      const abs = resolveRelativeFromDir(s, cwd);
+      if (abs) return abs;
+    }
+    return s;
   }
   return s;
 }
@@ -264,17 +273,21 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
         <div className={styles.list}>
           {summary.files.map((file) => {
             const { dir, name } = splitFileLabel(file.path);
+            const external = isAbsoluteFilePath(file.path);
+            const openDiffFirst = !external || Boolean(file.diff);
             return (
               <div key={file.path} className={styles.rowWrap}>
                 <button
                   type="button"
                   className={styles.row}
-                  title={`审阅 ${file.path} 的代码变更`}
+                  title={openDiffFirst ? `审阅 ${file.path} 的代码变更` : `打开文件 ${file.path}`}
                   onClick={() =>
-                    openWorkspaceFile(sessionId, file.path, undefined, undefined, {
-                      initialDiff: true,
-                      fallbackDiff: file.diff,
-                    })
+                    openDiffFirst
+                      ? openWorkspaceFile(sessionId, file.path, undefined, undefined, {
+                          initialDiff: true,
+                          fallbackDiff: file.diff,
+                        })
+                      : openWorkspaceFile(sessionId, file.path)
                   }
                 >
                   <span className={styles.fileText}>
@@ -290,7 +303,7 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
                         ) : null}
                       </span>
                     ) : null}
-                    <span className={styles.diffTag}>Diff</span>
+                    <span className={styles.diffTag}>{openDiffFirst ? "Diff" : "查看"}</span>
                   </span>
                 </button>
                 <button

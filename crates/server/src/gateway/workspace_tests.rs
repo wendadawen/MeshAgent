@@ -1,77 +1,78 @@
 use super::*;
-use crate::storage::SqliteStore;
+use crate::workspace::test_support::TestDir;
 
 #[tokio::test]
-async fn mentioned_texts_reassemble_streaming_deltas_and_ignore_user_messages() -> Result<(), String>
-{
-    let store = SqliteStore::open_in_memory()
-        .await
-        .map_err(|e| e.to_string())?;
-    // 模拟低权限用户试图在提问里注入路径：绝不能进入放行集合
-    store
-        .append_event(
-            Some("s1"),
-            Event::UserMessage {
-                text: "请帮我看 /work/user/private/injected.txt".into(),
-                images: Vec::new(),
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    // 模拟 Agent 跨多段流式分片输出真实报告路径
-    store
-        .append_event(
-            Some("s1"),
-            Event::TextDelta {
-                text: "分析完成，见 /work/user/code/".into(),
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    for _ in 0..2050 {
-        store
-            .append_event(
-                Some("s1"),
-                Event::ToolFinished {
-                    call_id: "other".into(),
-                    ok: true,
-                    input_summary: None,
-                    output_summary: "完成".into(),
-                },
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    store
-        .append_event(
-            Some("s1"),
-            Event::TextDelta {
-                text: "demo-app/triage_report.md".into(),
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    store
-        .append_event(
-            Some("s1"),
-            Event::ToolFinished {
-                call_id: "t1".into(),
-                ok: true,
-                input_summary: Some("/work/user/code/demo-app/tool_verified.md".into()),
-                output_summary: "done".into(),
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+async fn resolve_file_allows_relative_parent_external_and_symlink_but_blocks_secrets()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root_dir = TestDir::new("gw-files");
+    let root = root_dir.path();
+    let project = root.join("workspace/demo");
+    let external = root.join("shared");
+    let data_dir = root.join("hub-data");
+    tokio::fs::create_dir_all(&project).await?;
+    tokio::fs::create_dir_all(&external).await?;
+    tokio::fs::create_dir_all(data_dir.join("secrets")).await?;
 
-    let ids = ["s1".to_owned()];
-    for path in [
-        "/work/user/code/demo-app/triage_report.md",
-        "/work/user/code/demo-app/tool_verified.md",
-    ] {
-        assert!(agent_path_mentioned(&store, &ids, Path::new(path)).await);
+    tokio::fs::write(project.join("main.rs"), "fn main() {}\n").await?;
+    tokio::fs::write(project.join(".env"), "TOKEN=secret").await?;
+    tokio::fs::write(external.join("p900_exec.py"), "print('ok')\n").await?;
+    tokio::fs::write(external.join("id_ed25519"), "PRIVATE KEY").await?;
+    tokio::fs::write(data_dir.join("secrets/hub.key"), "hub-secret").await?;
+
+    // 1. 项目内相对路径返回相对展示名
+    let inside = resolve_file_with_root(&project, &data_dir, "main.rs")
+        .await
+        .map_err(|e| e.detail)?;
+    assert_eq!(inside.display_path, "main.rs");
+
+    // 2. 跨目录相对路径 `../../shared/p900_exec.py` 正常解析放行，展示为规范化绝对路径
+    let parent_rel = resolve_file_with_root(&project, &data_dir, "../../shared/p900_exec.py")
+        .await
+        .map_err(|e| e.detail)?;
+    assert!(parent_rel.display_path.ends_with("/shared/p900_exec.py"));
+
+    // 3. 绝对路径直接放行
+    let abs_raw = external.join("p900_exec.py").to_string_lossy().into_owned();
+    let abs_ok = resolve_file_with_root(&project, &data_dir, &abs_raw)
+        .await
+        .map_err(|e| e.detail)?;
+    assert_eq!(abs_ok.path, parent_rel.path);
+
+    // 4. 指向项目外非敏感文件的软链正常放行；指向敏感凭据的软链或 `../` 一律硬拦截
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(external.join("p900_exec.py"), project.join("ext-link.py"))?;
+        std::os::unix::fs::symlink(external.join("id_ed25519"), project.join("key-link.txt"))?;
+        let sym_ok = resolve_file_with_root(&project, &data_dir, "ext-link.py")
+            .await
+            .map_err(|e| e.detail)?;
+        assert_eq!(sym_ok.path, parent_rel.path);
+
+        let sym_err = resolve_file_with_root(&project, &data_dir, "key-link.txt")
+            .await
+            .err()
+            .ok_or("指向私钥的软链必须被拦截")?;
+        assert_eq!(sym_err.code, ErrorCode::FileAccessDenied);
     }
-    let injected = "/work/user/private/injected.txt";
-    assert!(!agent_path_mentioned(&store, &ids, Path::new(injected)).await);
+
+    for blocked in [
+        ".env",
+        "../../shared/id_ed25519",
+        "../../hub-data/secrets/hub.key",
+    ] {
+        let err = resolve_file_with_root(&project, &data_dir, blocked)
+            .await
+            .err()
+            .ok_or_else(|| format!("敏感路径必须被拦截: {blocked}"))?;
+        assert_eq!(err.code, ErrorCode::FileAccessDenied);
+    }
+
+    for invalid in ["", "a\0b"] {
+        let err = resolve_file_with_root(&project, &data_dir, invalid)
+            .await
+            .err()
+            .ok_or_else(|| format!("非法路径必须被拒绝: {invalid:?}"))?;
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+    }
     Ok(())
 }

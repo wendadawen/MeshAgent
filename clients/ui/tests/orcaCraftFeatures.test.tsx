@@ -536,4 +536,33 @@ describe("Orca 级体验与 7 项核心能力回归", () => {
     );
     expect(screen.getByText(/test_v011/)).toBeTruthy();
   });
+
+  it("TurnChangesBar 将跨项目根的 ../../../ 相对路径还原为绝对路径并直开外部文件预览", () => {
+    const s1 = testSession({ id: "s-ext", cwd: "/Users/me/code/org/repo" });
+    useMesh.setState({ sessions: [s1], fileOpenRequest: null });
+    const parts: Part[] = [
+      {
+        kind: "tool",
+        id: "c-ext",
+        name: "write_file",
+        input: "../../../.gemini/antigravity-cli/brain/id/p900_exec.py",
+        output: "Wrote to ../../../.gemini/antigravity-cli/brain/id/p900_exec.py",
+        ok: true,
+        startedAt: 1,
+        durationMs: 4,
+      },
+    ];
+    const summary = collectTurnFileChanges(parts, s1.cwd);
+    expect(summary.files).toEqual([
+      { path: "/Users/me/.gemini/antigravity-cli/brain/id/p900_exec.py", added: 0, removed: 0 },
+    ]);
+
+    render(<TurnChangesBar sessionId="s-ext" parts={parts} />);
+    fireEvent.click(screen.getByRole("button", { name: /修改了 1 个文件/ }));
+    fireEvent.click(screen.getByRole("button", { name: /p900_exec\.py.*查看/ }));
+    expect(useMesh.getState().fileOpenRequest?.path).toBe(
+      "/Users/me/.gemini/antigravity-cli/brain/id/p900_exec.py",
+    );
+    expect(useMesh.getState().fileOpenRequest?.initialDiff).toBeUndefined();
+  });
 });

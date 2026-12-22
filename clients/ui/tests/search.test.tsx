@@ -117,27 +117,44 @@ describe("搜索与筛选能力", () => {
     });
   });
 
-  it("历史目录失效只退回浏览；不能选中受保护目录，也不能在跳转时沿用旧选择", async () => {
+  it("历史目录失效自动回退无项目可立即发送；弹窗禁止选中受保护目录且取消不破坏已选项目", async () => {
     const listing = vi.spyOn(hub, "listDirs").mockRejectedValueOnce(new Error("目录已删除"));
     openNewChat({ dir: "/gone" });
     const view = render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
     fireEvent.change(view.getByPlaceholderText(/发消息给/), { target: { value: "检查目录" } });
     const create = view.getByRole("button", { name: "发送" }) as HTMLButtonElement;
     await waitFor(() => expect(listing).toHaveBeenCalledWith("/gone"));
-    expect(create.disabled).toBe(true);
-    fireEvent.click(view.getByRole("button", { name: /选择项目/ }));
+    // 失效历史目录自动回退「无项目」，绝不锁死发送按钮。
+    await waitFor(() => expect(create.disabled).toBe(false));
+    expect(useMesh.getState().newChat?.noDir).toBe(true);
+    expect(useMesh.getState().newChat?.dir).toBeNull();
+
+    // 打开目录选择器选择合法子目录并确认生效。
+    fireEvent.click(view.getByTitle("选择项目目录"));
     await view.findByText("Documents");
     expect(listing).toHaveBeenCalledWith(null);
-    expect(create.disabled).toBe(true);
+    const confirmBtn = () =>
+      view.getByRole("button", { name: /使用「|请选择有效目录/ }) as HTMLButtonElement;
+    expect(confirmBtn().disabled).toBe(true);
     fireEvent.click(view.getByText("Documents"));
-    await waitFor(() => expect(create.disabled).toBe(false));
+    await waitFor(() => expect(confirmBtn().disabled).toBe(false));
+    fireEvent.click(confirmBtn());
     expect(useMesh.getState().newChat?.dir).toMatch(/Documents$/);
+    expect(useMesh.getState().newChat?.noDir).toBe(false);
+    expect(create.disabled).toBe(false);
+
+    // 再次打开切到受保护目录：确认按钮禁用且取消后保留原已选目录。
+    fireEvent.click(view.getByTitle(/Documents$/));
+    await view.findByTitle("上级");
     fireEvent.click(view.getByTitle("上级"));
-    expect(create.disabled).toBe(true);
     await view.findByText("此目录只能浏览，请选择其他目录");
-    expect(create.disabled).toBe(true);
-    fireEvent.click(view.getByRole("button", { name: "完成" }));
+    expect(confirmBtn().disabled).toBe(true);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(useMesh.getState().newChat?.dir).toMatch(/Documents$/);
+
+    // 主动点「无项目」仍可随时切换自由对话并保持可发。
     fireEvent.click(view.getByRole("button", { name: "无项目" }));
+    expect(useMesh.getState().newChat?.noDir).toBe(true);
     expect(create.disabled).toBe(false);
   });
 

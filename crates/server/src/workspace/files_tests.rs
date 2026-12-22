@@ -213,3 +213,33 @@ async fn directory_alias_invalid_names_and_git_pointer() -> TestRes {
     assert!(fs.search_files(root, "hidden-needle").await?.is_empty());
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn list_files_allows_non_sensitive_external_symlinks_and_blocks_sensitive_ones() -> TestRes {
+    let dir = TestDir::new("fs-ext-link");
+    let ext = TestDir::new("fs-ext-target");
+    let data = TestDir::new("fs-ext-data");
+    tokio::fs::create_dir_all(ext.path().join("skills")).await?;
+    tokio::fs::write(ext.path().join("skills/guide.md"), "# guide\n").await?;
+    tokio::fs::create_dir_all(data.path().join("secrets")).await?;
+    tokio::fs::write(data.path().join("secrets/hub.key"), "secret").await?;
+
+    std::os::unix::fs::symlink(ext.path().join("skills"), dir.path().join(".agents"))?;
+    std::os::unix::fs::symlink(data.path().join("secrets"), dir.path().join("bad-secrets"))?;
+
+    let fs = LocalFileSystem::with_data_dir(data.path().to_path_buf());
+    let top = fs.list_files(dir.path(), None).await?;
+    assert!(top.iter().any(|e| e.name == ".agents" && e.is_dir));
+    assert!(!top.iter().any(|e| e.name == "bad-secrets"));
+
+    let skills = fs.list_files(dir.path(), Some(".agents")).await?;
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0].path, ".agents/guide.md");
+
+    assert!(matches!(
+        fs.list_files(dir.path(), Some("bad-secrets")).await,
+        Err(WorkspaceError::FileAccessDenied(_))
+    ));
+    Ok(())
+}

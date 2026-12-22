@@ -51,7 +51,7 @@ async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() ->
     let tmp = TempDir::create()?;
     let hub_dir = tmp.path().join("hub");
     let running = Running::boot(&hub_dir).await?;
-    let (first, mut events) = running.connect("first").await?;
+    let (first, _events) = running.connect("first").await?;
     let (_, _, peer, _) = running
         .pair_link(&first, "first", "peer", "测试手机")
         .await?;
@@ -142,56 +142,36 @@ async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() ->
 
     assert_eq!(offset, size as u64);
 
-    // 本会话提及的外部文件：已配对两端均可预览与下载且无共享字段残留，未提及会话一律拒绝，无跨会话授权。
+    // 已配对两端均可直接只读预览与下载项目外普通文件（绝对路径、`../` 相对路径及项目内外部软链），无需先被 Agent 原文提及。
     let report = tmp.path().join("外部报告.json");
     let raw = b"{  \"status\" : \"ok\"  }\r\n";
     std::fs::write(&report, raw).map_err(|err| err.to_string())?;
     let absolute = report.to_string_lossy();
-    send_text(
-        &first,
-        "first",
-        &sid,
-        &format!("报告地址：`{absolute}`"),
-        false,
-    )
-    .await?;
-    wait_turn_ok(&mut events, &sid, EVENT_TIMEOUT).await?;
+    let parent_rel = "../外部报告.json";
     for (pool, hub) in [(&first, "first"), (&peer, "peer")] {
-        let ext_file = rpc_expect!(
-            pool,
-            hub,
-            preview(&sid, &absolute),
-            Reply::WorkspaceFile(ext_file) => ext_file
-        );
-        let ext_json = serde_json::to_value(&ext_file).map_err(|err| err.to_string())?;
-        assert!(
-            ext_json.get("shared_with_write").is_none(),
-            "FileContent 不应残留 shared_with_write 字段"
-        );
-        let part = rpc_expect!(
-            pool,
-            hub,
-            chunk(&sid, &absolute, 0, None),
-            Reply::FileChunk(part) => part
-        );
-        assert_eq!(
-            BASE64.decode(part.data_base64).map_err(|e| e.to_string())?,
-            raw
-        );
-        pairing::assert_remote_code(
-            pool,
-            hub,
-            preview(&other_sid, &absolute),
-            ErrorCode::FileAccessDenied,
-        )
-        .await?;
-        pairing::assert_remote_code(
-            pool,
-            hub,
-            chunk(&other_sid, &absolute, 0, None),
-            ErrorCode::FileAccessDenied,
-        )
-        .await?;
+        for req_path in [absolute.as_ref(), parent_rel] {
+            let ext_file = rpc_expect!(
+                pool,
+                hub,
+                preview(&other_sid, req_path),
+                Reply::WorkspaceFile(ext_file) => ext_file
+            );
+            let ext_json = serde_json::to_value(&ext_file).map_err(|err| err.to_string())?;
+            assert!(
+                ext_json.get("shared_with_write").is_none(),
+                "FileContent 不应残留 shared_with_write 字段"
+            );
+            let part = rpc_expect!(
+                pool,
+                hub,
+                chunk(&other_sid, req_path, 0, None),
+                Reply::FileChunk(part) => part
+            );
+            assert_eq!(
+                BASE64.decode(part.data_base64).map_err(|e| e.to_string())?,
+                raw
+            );
+        }
     }
     // 未配对连接不得读取任何工作区或外部文件。
     pairing::assert_unpaired_unauthorized(
@@ -209,7 +189,7 @@ async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() ->
     std::fs::write(project.join(".env"), "TEST_VALUE=fixture").map_err(|err| err.to_string())?;
     let hub_db = hub_dir.join("mesh.db").to_string_lossy().into_owned();
     for (pool, hub) in [(&first, "first"), (&peer, "peer")] {
-        for blocked in [".env", hub_db.as_str()] {
+        for blocked in [".env", hub_db.as_str(), "../hub/mesh.db"] {
             pairing::assert_remote_code(
                 pool,
                 hub,
@@ -230,12 +210,21 @@ async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() ->
     {
         std::os::unix::fs::symlink(&report, project.join("report-link.json"))
             .map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink(hub_dir.join("mesh.db"), project.join("db-link.txt"))
+            .map_err(|e| e.to_string())?;
         for (pool, hub) in [(&first, "first"), (&peer, "peer")] {
-            pairing::assert_remote_code(
+            let linked = rpc_expect!(
                 pool,
                 hub,
                 preview(&sid, "report-link.json"),
-                ErrorCode::InvalidInput,
+                Reply::WorkspaceFile(linked) => linked
+            );
+            assert_eq!(linked.content, String::from_utf8_lossy(raw));
+            pairing::assert_remote_code(
+                pool,
+                hub,
+                preview(&sid, "db-link.txt"),
+                ErrorCode::FileAccessDenied,
             )
             .await?;
         }

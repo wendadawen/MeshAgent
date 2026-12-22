@@ -81,7 +81,7 @@ export function FilePreviewPane(props: {
   const isExternal = isAbsoluteFilePath(file.path);
   const hasRichPreview = isHtml || isMarkdown || isSvg || isTable || isCanvas;
   const canDiff = Boolean(
-    !file.binary && !isExternal && (gitStatus || props.initialDiff || props.fallbackDiff),
+    !file.binary && ((!isExternal && (gitStatus || props.initialDiff)) || props.fallbackDiff),
   );
 
   const [viewMode, setViewMode] = useState<"preview" | "source" | "diff">(

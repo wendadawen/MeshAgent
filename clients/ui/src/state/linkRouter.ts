@@ -91,6 +91,23 @@ export function isAbsoluteFilePath(path: string): boolean {
   return s.startsWith("/") || s.startsWith("~/") || /^[a-zA-Z]:\//.test(s);
 }
 
+/** 将相对路径（允许 `../` 向上跳出）基于宿主机绝对目录解析为规范化绝对路径。 */
+export function resolveRelativeFromDir(relPath: string, absDir: string): string | null {
+  const baseNorm = absDir.replace(/\\/g, "/").replace(/\/+$/, "").trim();
+  const cleaned = relPath.replace(/\\/g, "/").trim();
+  if (!cleaned || !baseNorm || !isAbsoluteFilePath(baseNorm)) return null;
+  const driveMatch = /^([a-zA-Z]:)\/(.*)$/.exec(baseNorm);
+  const prefix = driveMatch?.[1] ? `${driveMatch[1]}/` : baseNorm.startsWith("~/") ? "~/" : "/";
+  const body = driveMatch?.[2]
+    ? driveMatch[2]
+    : baseNorm.startsWith("~/")
+      ? baseNorm.slice(2)
+      : baseNorm.slice(1);
+  const baseParts = body ? body.split("/") : [];
+  const resolved = normalizeRelativePath([...baseParts, ...cleaned.split("/")]);
+  return resolved ? `${prefix}${resolved}` : null;
+}
+
 /** 解析已完成解码且已剥离查询/锚点的相对路径（不再二次拆 `[?#]`，保留字面 `#`/`?` 文件名）。 */
 function resolveDecodedRelativePath(decodedPath: string, baseFilePath?: string): string | null {
   const cleaned = decodedPath.replace(/\\/g, "/").trim();
@@ -250,15 +267,19 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
 
   if (isAbs) {
     if (cwd && target.path.startsWith(`${cwd}/`)) {
-      const rel = normalizeRelativePath(target.path.slice(cwd.length + 1).split("/"));
-      if (!rel) {
-        toast("路径超出当前项目目录", "alert", "", "error");
+      const tail = target.path.slice(cwd.length + 1);
+      const rel = normalizeRelativePath(tail.split("/"));
+      if (rel) {
+        openWorkspaceFile(sessionId, rel, target.line, target.endLine);
         return;
       }
-      openWorkspaceFile(sessionId, rel, target.line, target.endLine);
-      return;
+      const absResolved = resolveRelativeFromDir(tail, cwd);
+      if (absResolved) {
+        openWorkspaceFile(sessionId, absResolved, target.line, target.endLine);
+        return;
+      }
     }
-    // 项目外绝对路径（如 Agy 报告、计划文档或会话提及文件）直交 Hub 受控只读鉴权与预览。
+    // 项目外绝对路径直交 Hub 敏感凭据校验后只读预览。
     openWorkspaceFile(sessionId, target.path, target.line, target.endLine);
     return;
   }
@@ -270,9 +291,22 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
   }
 
   const resolved = resolveDecodedRelativePath(target.path, baseFilePath);
-  if (!resolved) {
-    toast("路径超出当前项目目录", "alert", "", "error");
+  if (resolved) {
+    openWorkspaceFile(sessionId, resolved, target.line, target.endLine);
     return;
   }
-  openWorkspaceFile(sessionId, resolved, target.line, target.endLine);
+  // 相对路径含 `../` 跳出当前项目根时，基于当前会话工作目录还原为宿主机绝对路径交给 Hub 校验。
+  const baseDir =
+    baseFilePath && !hasAbsBase && cwd
+      ? `${cwd}/${baseFilePath.replace(/\\/g, "/").split("/").slice(0, -1).join("/")}`.replace(
+          /\/+$/,
+          "",
+        )
+      : cwd;
+  const externalAbs = baseDir ? resolveRelativeFromDir(target.path, baseDir) : null;
+  if (externalAbs) {
+    openWorkspaceFile(sessionId, externalAbs, target.line, target.endLine);
+    return;
+  }
+  toast("文件路径无效", "alert", "", "error");
 }

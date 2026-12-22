@@ -45,41 +45,50 @@ export function NewChat(props: {
   const [initial] = useState(props.draft.dir);
   const [pickerInitial, setPickerInitial] = useState<string | null>(props.draft.dir);
   const [dir, setDir] = useState<string | null>(null);
-  const [validatingDir, setValidatingDir] = useState<string | null>(null);
+  const [pickerDir, setPickerDir] = useState<string | null>(null);
+  const [validatingDir, setValidatingDir] = useState<string | null>(() =>
+    !noDir && connected && props.draft.dir ? props.draft.dir : null,
+  );
   const [pickerOpen, setPickerOpen] = useState(false);
   const dirRef = useRef<string | null>(dir);
   dirRef.current = dir;
   const quickReqRef = useRef(0);
 
-  const onDirChange = useCallback(
-    (path: string | null) => {
+  const commitDir = useCallback(
+    (path: string) => {
+      setPickerInitial(path);
       setDir(path);
-      if (path) updateNewChat(key, { dir: path });
+      updateNewChat(key, { noDir: false, dir: path });
     },
     [key],
   );
 
-  // 未打开目录弹窗时，静默向 Hub 校验草稿初始目录有效性，避免保留隐藏的 DirPicker 实例。
+  // 未打开目录弹窗时，静默向 Hub 校验草稿初始目录有效性；失效或不可选时自动回退「无项目」，绝不把发送按钮锁死。
   useEffect(() => {
     if (noDir || !connected || !initial || pickerOpen || dirRef.current !== null) return;
     let stale = false;
+    setValidatingDir(initial);
     listDirs(initial)
       .then((next) => {
         if (stale) return;
+        setValidatingDir(null);
         if (!next.selection_error) {
-          setPickerInitial(next.current);
-          onDirChange(next.current);
+          commitDir(next.current);
         } else {
           setPickerInitial(null);
+          updateNewChat(key, { noDir: true, dir: null });
         }
       })
       .catch(() => {
-        if (!stale) setPickerInitial(null);
+        if (stale) return;
+        setValidatingDir(null);
+        setPickerInitial(null);
+        updateNewChat(key, { noDir: true, dir: null });
       });
     return () => {
       stale = true;
     };
-  }, [noDir, connected, hubId, initial, pickerOpen, onDirChange]);
+  }, [noDir, connected, hubId, initial, pickerOpen, commitDir, key]);
 
   useEffect(
     () => () => {
@@ -117,7 +126,15 @@ export function NewChat(props: {
   const resolved = resolveNewChatChoice(providers, modelPrefs, selected ?? null);
   const choice = resolved?.choice ?? null;
   const mode = permission ?? last.permission;
-  const projectLabel = noDir ? "未挂载项目" : dir ? baseName(dir) : "选择项目";
+  // 任何时候只要未挂载有效项目且不在校验中，即自动处于「无项目」可发状态，消除无法点击发送的死锁态。
+  const effectiveNoDir = noDir || (!dir && !validatingDir);
+  const projectLabel = effectiveNoDir
+    ? "未挂载项目"
+    : dir
+      ? baseName(dir)
+      : validatingDir
+        ? baseName(validatingDir)
+        : "选择项目";
 
   const handleSelectProvider = useCallback(
     (kind: ProviderKind) => {
@@ -141,43 +158,42 @@ export function NewChat(props: {
     async (targetPath: string) => {
       if (!connected) return;
       const reqId = ++quickReqRef.current;
-      updateNewChat(key, { noDir: false, dir: targetPath });
       setPickerInitial(targetPath);
       setValidatingDir(targetPath);
       try {
         const next = await listDirs(targetPath);
         if (reqId !== quickReqRef.current) return;
         if (!next.selection_error) {
-          setPickerInitial(next.current);
-          onDirChange(next.current);
+          commitDir(next.current);
         } else {
-          onDirChange(null);
+          setPickerDir(null);
           setPickerOpen(true);
         }
       } catch {
         if (reqId !== quickReqRef.current) return;
-        onDirChange(null);
+        setPickerInitial(null);
+        setPickerDir(null);
         setPickerOpen(true);
       } finally {
         if (reqId === quickReqRef.current) setValidatingDir(null);
       }
     },
-    [connected, key, onDirChange],
+    [connected, commitDir],
   );
 
   const subtitle = choice
-    ? noDir
+    ? effectiveNoDir
       ? `自由对话 · ${VENDOR_NAME[choice.provider]}`
       : dir
         ? `将在「${baseName(dir)}」中使用 ${VENDOR_NAME[choice.provider]}`
-        : `选好项目目录，直接发消息开始`
+        : `正在校验项目目录…`
     : "请先在设置中配置可用 Agent";
 
   const composerNode = choice ? (
     <Composer
       start={{
         choice: { ...choice, id: key, permission: mode },
-        ready: noDir || Boolean(dir),
+        ready: effectiveNoDir || Boolean(dir),
         onChoose: (next) => updateNewChat(key, { selected: next }),
         onPermission: (next) => updateNewChat(key, { permission: next }),
         onSend: (draft) =>
@@ -190,7 +206,7 @@ export function NewChat(props: {
               fast: choice.fast,
               thinking: choice.thinking,
               contextTier: choice.context_tier,
-              dir: noDir ? null : dir,
+              dir: effectiveNoDir ? null : dir,
               permission: mode,
             },
             draft,
@@ -265,12 +281,14 @@ export function NewChat(props: {
               title={dir ?? "选择项目目录"}
               aria-expanded={pickerOpen}
               onClick={() => {
-                updateNewChat(key, { noDir: false });
+                setPickerDir(dir);
                 setPickerOpen((v) => !v);
               }}
             >
               <span
-                className={!noDir && dir ? `${styles.dirIcon} ${styles.dirIconOn}` : styles.dirIcon}
+                className={
+                  !effectiveNoDir && dir ? `${styles.dirIcon} ${styles.dirIconOn}` : styles.dirIcon
+                }
                 aria-hidden="true"
               >
                 <Icon name="folder" size={16} />
@@ -278,10 +296,10 @@ export function NewChat(props: {
               <span className={styles.dirMeta}>
                 <span className={styles.dirName}>{projectLabel}</span>
                 <span className={styles.dirPath}>
-                  {noDir
-                    ? "不挂载工作区，自由发起对话"
-                    : validatingDir
-                      ? `正在校验 ${baseName(validatingDir)}…`
+                  {validatingDir
+                    ? `正在校验 ${baseName(validatingDir)}…`
+                    : effectiveNoDir
+                      ? "不挂载工作区，自由发起对话"
                       : dir
                         ? homePath(dir)
                         : "点击浏览本机目录"}
@@ -296,8 +314,10 @@ export function NewChat(props: {
             <div className={styles.quickBar}>
               <button
                 type="button"
-                className={noDir ? `${styles.quickChip} ${styles.quickChipOn}` : styles.quickChip}
-                aria-pressed={noDir}
+                className={
+                  effectiveNoDir ? `${styles.quickChip} ${styles.quickChipOn}` : styles.quickChip
+                }
+                aria-pressed={effectiveNoDir}
                 onClick={() => {
                   quickReqRef.current += 1;
                   setValidatingDir(null);
@@ -309,7 +329,7 @@ export function NewChat(props: {
                 无项目
               </button>
               {recentDirs.map((path) => {
-                const active = !noDir && dir === path;
+                const active = !effectiveNoDir && dir === path;
                 return (
                   <button
                     key={path}
@@ -335,7 +355,7 @@ export function NewChat(props: {
 
       {props.narrow ? <div className={styles.mobileCompose}>{composerNode}</div> : null}
 
-      {!noDir && pickerOpen ? (
+      {pickerOpen ? (
         <Dialog
           title="选择项目目录"
           onClose={() => setPickerOpen(false)}
@@ -343,13 +363,18 @@ export function NewChat(props: {
             <Button
               variant="primary"
               className={styles.dialogConfirm}
-              onClick={() => setPickerOpen(false)}
+              disabled={!pickerDir}
+              onClick={() => {
+                if (!pickerDir) return;
+                commitDir(pickerDir);
+                setPickerOpen(false);
+              }}
             >
-              {dir ? `使用「${baseName(dir)}」` : "完成"}
+              {pickerDir ? `使用「${baseName(pickerDir)}」` : "请选择有效目录"}
             </Button>
           }
         >
-          <DirPicker initial={dir ?? pickerInitial} selected={dir} onChange={onDirChange} />
+          <DirPicker initial={dir ?? pickerInitial} selected={pickerDir} onChange={setPickerDir} />
         </Dialog>
       ) : null}
     </section>
