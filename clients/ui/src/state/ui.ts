@@ -5,7 +5,15 @@ import { isNarrowViewport } from "./format";
 import { usePrefs } from "./prefs";
 import { writeNativeClipboard } from "./rpc";
 import { toast, useMesh, type Dialog } from "./store";
-import type { CdpTargetInfo, Draft, NarrowView, PanelState, PanelTab, PanelTabItem } from "./types";
+import type {
+  CdpTargetInfo,
+  Draft,
+  NarrowView,
+  PanelState,
+  PanelTab,
+  PanelTabItem,
+  ReviewFileItem,
+} from "./types";
 
 export function draftOf(sessionId: string): Draft {
   return useMesh.getState().drafts[sessionId] ?? EMPTY_DRAFT;
@@ -376,13 +384,20 @@ export function clearComposerInsert(tick: number) {
 
 let workspaceReqTick = 0;
 
-/** 在 MeshAgent 内部「文件」标签页打开工作区文件（支持直达 Diff 审阅视图；桌面自动展开右侧工作区，窄屏自动切至面板视图）。 */
+/** 在 MeshAgent 内部「文件」标签页打开工作区文件（支持直达 Diff 审阅视图、回合提交锚点与多文件连续翻阅）。 */
 export function openWorkspaceFile(
   sessionId: string,
   path: string,
   line?: number,
   endLine?: number,
-  opts?: { initialDiff?: boolean; fallbackDiff?: string },
+  opts?: {
+    initialDiff?: boolean;
+    fallbackDiff?: string;
+    gitBaseSha?: string;
+    gitHeadSha?: string;
+    reviewFiles?: ReviewFileItem[];
+    reviewIndex?: number;
+  },
 ) {
   const clean = path.trim();
   if (!clean) return;
@@ -403,10 +418,43 @@ export function openWorkspaceFile(
         endLine,
         initialDiff: opts?.initialDiff,
         fallbackDiff: opts?.fallbackDiff,
+        gitBaseSha: opts?.gitBaseSha,
+        gitHeadSha: opts?.gitHeadSha,
+        reviewFiles: opts?.reviewFiles,
+        reviewIndex: opts?.reviewIndex,
         tick,
       },
     };
   });
+}
+
+/** 在工作区「Git」标签页直接打开指定提交详情并可选聚焦单个文件。 */
+export function openWorkspaceCommit(sessionId: string, sha: string, filePath?: string) {
+  const cleanSha = sha.trim();
+  if (!cleanSha) return;
+  const tick = (workspaceReqTick += 1);
+  const narrow = isNarrowViewport();
+  useMesh.setState((s) => {
+    const prev = s.panels[sessionId] ?? DEFAULT_PANEL;
+    return {
+      panels: {
+        ...s.panels,
+        [sessionId]: { ...prev, open: true, tab: "git" },
+      },
+      narrowView: narrow ? "panel" : s.narrowView,
+      gitCommitRequest: {
+        sessionId,
+        sha: cleanSha,
+        filePath: filePath?.trim() || undefined,
+        tick,
+      },
+    };
+  });
+  if (!narrow) usePrefs.getState().set({ panelExpanded: true });
+}
+
+export function clearGitCommitRequest(tick: number) {
+  useMesh.setState((s) => (s.gitCommitRequest?.tick === tick ? { gitCommitRequest: null } : s));
 }
 
 /** 在 MeshAgent 内部「文件」标签页展开并定位到指定工作区目录。 */

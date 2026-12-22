@@ -190,6 +190,14 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[cfg_attr(test, ts(as = "Option<bool>", optional))]
         suppress_notify: bool,
+        /// 本轮产生新提交时的起始 `HEAD` 哈希（仅本轮有提交且非首提交时下发）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        git_base_sha: Option<String>,
+        /// 本轮产生新提交时的结束 `HEAD` 哈希（仅本轮有提交时下发，供变更卡精准回看提交 Diff）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        git_head_sha: Option<String>,
     },
     /// 网页标签 CDP 实时画面帧（JPEG/PNG Base64，`seq = 0` 瞬态帧）。
     WebScreencastFrame {

@@ -19,6 +19,13 @@ import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FileContextMenu, type FileContextMenuState } from "./FileContextMenu";
 import { FilePreviewPane } from "./filePreview";
 import {
+  FileSearchResults,
+  makeDeletedPreviewFile,
+  reviewContextFromRequest,
+  type OpenFileOptions,
+  type PreviewEntry,
+} from "./fileReviewHelpers";
+import {
   ancestorDirPaths,
   expandToTargetDir,
   filterVisibleEntries,
@@ -28,24 +35,10 @@ import {
   pruneRecordByPrefix,
   pruneTreeToKeys,
   runWithConcurrency,
-  useSymbolIcons,
 } from "./filesTreeHelpers";
 import { FilterInput } from "./FilterInput";
-import layout from "../../components/layout.module.css";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
-
-interface PreviewEntry {
-  file: FileContent;
-  line?: number;
-  endLine?: number;
-  gitStatus?: string;
-  gitPath?: string;
-  gitStaged?: boolean;
-  initialDiff?: boolean;
-  fallbackDiff?: string;
-  jumpTick?: number;
-}
 
 const MAX_DIRTY_AUTO_DEPTH = 4;
 const MAX_DIRTY_AUTO_FETCH = 20;
@@ -67,7 +60,6 @@ export function FilesTab(props: { session: Session; active?: boolean }) {
 
 function FilesPane(props: { session: Session; hubId: string | null; active: boolean }) {
   const { session, hubId, active } = props;
-  const icons = useSymbolIcons();
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const connected = useMesh((s) => s.connection.state === "connected");
   const [tree, setTree] = useState<Record<string, FileEntry[]>>({});
@@ -306,47 +298,46 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   previewRef.current = preview;
 
   const openFile = useCallback(
-    async (
-      rel: string,
-      opts?: {
-        line?: number;
-        endLine?: number;
-        pushHistory?: boolean;
-        keepHistory?: boolean;
-        entry?: FileEntry;
-        initialDiff?: boolean;
-        fallbackDiff?: string;
-        jumpTick?: number;
-      },
-    ) => {
+    async (rel: string, opts?: OpenFileOptions) => {
       const alive = guard.begin("file");
       clearFocusDir();
       setLoadingFile(true);
+      const applyPreview = (file: FileContent, deleted = false) => {
+        const prev = previewRef.current;
+        if (opts?.pushHistory && prev && prev.file.path !== file.path) {
+          setHistory((stack) => [...stack.slice(-19), prev]);
+        } else if (!opts?.pushHistory && !opts?.keepHistory) {
+          setHistory([]);
+        }
+        const meta = opts?.entry ?? findTreeEntry(treeRef.current, file.path);
+        const samePrev = opts?.keepHistory && prev?.file.path === file.path ? prev : null;
+        setPreview({
+          file,
+          deleted,
+          line: opts?.line,
+          endLine: opts?.endLine,
+          gitStatus: file.git_status ?? meta?.git_status,
+          gitPath: file.git_path ?? meta?.git_path,
+          gitStaged: Boolean(file.git_staged || meta?.git_staged),
+          gitBaseSha: opts?.gitBaseSha ?? samePrev?.gitBaseSha,
+          gitHeadSha: opts?.gitHeadSha ?? samePrev?.gitHeadSha,
+          initialDiff: deleted ? true : (opts?.initialDiff ?? samePrev?.initialDiff),
+          fallbackDiff: opts?.fallbackDiff ?? samePrev?.fallbackDiff,
+          review: opts?.review ?? samePrev?.review,
+          jumpTick: opts?.jumpTick,
+        });
+      };
       try {
         const file = await readWorkspaceFile(session.id, rel);
-        if (alive()) {
-          const prev = previewRef.current;
-          if (opts?.pushHistory && prev && prev.file.path !== file.path) {
-            setHistory((stack) => [...stack.slice(-19), prev]);
-          } else if (!opts?.pushHistory && !opts?.keepHistory) {
-            setHistory([]);
-          }
-          const meta = opts?.entry ?? findTreeEntry(treeRef.current, file.path);
-          const samePrev = opts?.keepHistory && prev?.file.path === file.path ? prev : null;
-          setPreview({
-            file,
-            line: opts?.line,
-            endLine: opts?.endLine,
-            gitStatus: meta ? meta.git_status : samePrev?.gitStatus,
-            gitPath: meta ? meta.git_path : samePrev?.gitPath,
-            gitStaged: meta ? meta.git_staged : samePrev?.gitStaged,
-            initialDiff: opts?.initialDiff ?? samePrev?.initialDiff,
-            fallbackDiff: opts?.fallbackDiff ?? samePrev?.fallbackDiff,
-            jumpTick: opts?.jumpTick,
-          });
-        }
+        if (alive()) applyPreview(file);
       } catch (err) {
-        if (alive()) reportError(err);
+        if (!alive()) return;
+        const canReviewDeleted = Boolean(opts?.initialDiff || opts?.fallbackDiff || opts?.review);
+        if (canReviewDeleted && toError(err).code === "path_not_found") {
+          applyPreview(makeDeletedPreviewFile(rel), true);
+        } else {
+          reportError(err);
+        }
       } finally {
         if (alive()) setLoadingFile(false);
       }
@@ -409,10 +400,32 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
       endLine: fileOpenRequest.endLine,
       initialDiff: fileOpenRequest.initialDiff,
       fallbackDiff: fileOpenRequest.fallbackDiff,
+      gitBaseSha: fileOpenRequest.gitBaseSha,
+      gitHeadSha: fileOpenRequest.gitHeadSha,
+      review: reviewContextFromRequest(fileOpenRequest),
       jumpTick: fileOpenRequest.tick,
       pushHistory: true,
     });
   }, [fileOpenRequest, session.id, openFile, revealDir]);
+
+  const handleStepReview = useCallback(
+    (delta: -1 | 1) => {
+      const review = previewRef.current?.review;
+      if (!review) return;
+      const nextIdx = review.index + delta;
+      const nextItem = review.files[nextIdx];
+      if (!nextItem) return;
+      void openFile(nextItem.path, {
+        initialDiff: true,
+        fallbackDiff: nextItem.diff,
+        gitBaseSha: review.gitBaseSha,
+        gitHeadSha: review.gitHeadSha,
+        review: { ...review, index: nextIdx },
+        keepHistory: true,
+      });
+    },
+    [openFile],
+  );
 
   const handlePreviewBack = () => {
     guard.invalidate("file");
@@ -439,20 +452,25 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
     <>
       {preview ? (
         <FilePreviewPane
-          key={`${preview.file.path}:${Boolean(preview.initialDiff)}`}
+          key={`${preview.file.path}:${Boolean(preview.initialDiff)}:${Boolean(preview.deleted)}`}
           sessionId={session.id}
           file={preview.file}
+          deleted={preview.deleted}
           highlightLine={preview.line}
           highlightEndLine={preview.endLine}
           gitStatus={preview.gitStatus}
           gitPath={preview.gitPath}
           gitStaged={preview.gitStaged}
+          gitBaseSha={preview.gitBaseSha}
+          gitHeadSha={preview.gitHeadSha}
           initialDiff={preview.initialDiff}
           fallbackDiff={preview.fallbackDiff}
+          review={preview.review}
           jumpTick={preview.jumpTick}
           canStepBack={history.length > 0}
           active={active}
           onBack={handlePreviewBack}
+          onStepReview={preview.review ? handleStepReview : undefined}
           onSelectDir={(dir) => void revealDir(dir)}
           onRefresh={() =>
             void openFile(preview.file.path, {
@@ -519,46 +537,11 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
           {searching ? (
             <div className={chrome.paneEmpty}>正在搜索…</div>
           ) : matches ? (
-            matches.length === 0 ? (
-              <div className={chrome.paneEmpty}>未找到匹配项</div>
-            ) : (
-              matches.map((m, i) => {
-                const known = findTreeEntry(tree, m.path);
-                return (
-                  <button
-                    key={`${m.path}-${m.line ?? 0}-${i}`}
-                    type="button"
-                    className={styles.matchRow}
-                    onClick={() =>
-                      void openFile(m.path, { line: m.line ?? undefined, entry: known })
-                    }
-                  >
-                    <span className={styles.matchPath}>
-                      <span className={styles.fileIco}>
-                        {icons ? (
-                          <icons.FileIcon
-                            fileName={m.path.split("/").pop() ?? m.path}
-                            autoAssign
-                            width={14}
-                            height={14}
-                          />
-                        ) : null}
-                      </span>
-                      <span className={layout.truncate}>
-                        {m.path}
-                        {m.line ? `:L${m.line}` : ""}
-                      </span>
-                      {known?.git_status ? (
-                        <span className={styles.gitBadge} data-git={known.git_status}>
-                          {known.git_status}
-                        </span>
-                      ) : null}
-                    </span>
-                    {m.preview ? <span className={styles.matchPreview}>{m.preview}</span> : null}
-                  </button>
-                );
-              })
-            )
+            <FileSearchResults
+              matches={matches}
+              tree={tree}
+              onOpen={(path, line, entry) => void openFile(path, { line, entry })}
+            />
           ) : (
             <FileTree
               tree={tree}

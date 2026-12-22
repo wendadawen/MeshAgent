@@ -48,6 +48,15 @@ pub(super) async fn reserve_turn(
         clear_auto_continue_paused,
         require_driver,
     } = spec;
+    let git_base_sha = if kind == TurnKind::Compact {
+        None
+    } else {
+        let cwd = live.inner.lock().await.session.cwd.clone();
+        match cwd.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(dir) => crate::workspace::git::read_head_sha(std::path::Path::new(dir)).await,
+            None => None,
+        }
+    };
     let mut gate = live.persist_gate.lock().await;
     let (
         driver,
@@ -83,13 +92,14 @@ pub(super) async fn reserve_turn(
             .map(|c| c.turn_id)
             .unwrap_or_else(Uuid::new_v4)
             .to_string();
-        let active_turn = ActiveTurn::new(
+        let mut active_turn = ActiveTurn::new(
             turn_id.clone(),
             kind,
             &state.session,
             collab.is_some(),
             !require_driver,
         );
+        active_turn.git_base_sha = git_base_sha;
         let open_gate = kind == TurnKind::Chat && collab.is_none();
         let cleared_queue_held =
             open_gate && state.gate == QueueGate::Held && !state.queue.is_empty();

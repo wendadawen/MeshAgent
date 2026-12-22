@@ -11,4 +11,16 @@ mime_type: string | null,
 /**
  * 图片文件的 Base64 编码字节（仅在体积合规时下发）。
  */
-data_base64: string | null, };
+data_base64: string | null, 
+/**
+ * Git 变更状态（仅工作区内已跟踪改动或未跟踪文件下发），避免前端依赖目录树展开缓存。
+ */
+git_status?: string, 
+/**
+ * 当文件仅存在暂存区改动（无工作区未暂存修改）时为 true。
+ */
+git_staged?: boolean, 
+/**
+ * 相对 Git 仓库根目录的路径（仅会话位于仓库子目录且文件在当前仓库内时下发）。
+ */
+git_path?: string, };

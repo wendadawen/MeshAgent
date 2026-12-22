@@ -53,13 +53,28 @@ async fn ignore_whitespace_branch_diff_and_dirty_dirs_work() -> TestRes {
         root.join("a/b/c/d/e/deep.rs"),
         "fn f() {\n        let x = 1;\n}\n",
     )?;
-    let (with_ws, _) = ops
-        .git_diff(root, Some("a/b/c/d/e/deep.rs"), false, false)
-        .await?;
+    let with_ws = ops
+        .git_diff(
+            root,
+            crate::workspace::GitDiffQuery {
+                path: Some("a/b/c/d/e/deep.rs"),
+                ..Default::default()
+            },
+        )
+        .await?
+        .diff;
     assert!(!with_ws.trim().is_empty());
-    let (without_ws, _) = ops
-        .git_diff(root, Some("a/b/c/d/e/deep.rs"), false, true)
-        .await?;
+    let without_ws = ops
+        .git_diff(
+            root,
+            crate::workspace::GitDiffQuery {
+                path: Some("a/b/c/d/e/deep.rs"),
+                ignore_whitespace: true,
+                ..Default::default()
+            },
+        )
+        .await?
+        .diff;
     assert!(without_ws.trim().is_empty());
 
     let graph = ops.git_graph(root, 20, None, None).await?;

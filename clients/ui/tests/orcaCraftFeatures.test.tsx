@@ -512,7 +512,7 @@ describe("Orca 级体验与 7 项核心能力回归", () => {
       getHubState: async () => testConnectedState("hub-a", "Hub A"),
       invoke: async (_hubId, cmd: Command): Promise<Reply> => {
         if (cmd.type === "workspace_git_diff") {
-          return { type: "workspace_git_diff", diff: "", truncated: false };
+          return { type: "workspace_git_diff", diff: "", truncated: false, source: "empty" };
         }
         return defaultHubReply(cmd, { name: "Hub A", sessions: [s1] });
       },

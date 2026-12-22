@@ -13,8 +13,8 @@ use crate::model::{
 };
 use crate::workspace::{
     BgTaskInfo, CdpTargetInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchDiff,
-    GitBranchInfo, GitCommitDetail, GitCommitInfo, GitStatusFile, SessionProcessEntry,
-    WebBrowserInfo, WebControlState,
+    GitBranchInfo, GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffSource, GitStatusFile,
+    SessionProcessEntry, WebBrowserInfo, WebControlState,
 };
 
 /// 对应指令的强类型返回载荷。
@@ -123,6 +123,10 @@ pub enum Reply {
     },
     WorkspaceGitGraph {
         current_branch: Option<String>,
+        /// 会话工作目录相对 Git 仓库根目录的前缀（仅会话位于子目录时下发，供 Git 页精确映射打开文件路径）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        repo_prefix: Option<String>,
         #[serde(default)]
         dirty_files: Vec<GitStatusFile>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -134,6 +138,17 @@ pub enum Reply {
     WorkspaceGitDiff {
         diff: String,
         truncated: bool,
+        #[serde(default)]
+        source: GitDiffSource,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+        has_unstaged: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+        has_staged: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        commit: Option<GitDiffCommitRef>,
     },
     WorkspaceGitCommit(GitCommitDetail),
     WorkspaceGitBranchDiff(GitBranchDiff),

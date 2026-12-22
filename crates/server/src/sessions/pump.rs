@@ -474,6 +474,8 @@ async fn commit_turn(
         interrupted,
         error,
         usage,
+        git_base_sha: None,
+        git_head_sha: None,
     };
     let collab = CollabFinish::async_turn(collab_parent.as_deref());
     settle_turn(engine, live, &finished, outcome, collab).await?;

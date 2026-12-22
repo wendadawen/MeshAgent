@@ -298,6 +298,8 @@ async fn initial_history_respects_two_mib_guard_and_keeps_latest_complete_turn()
         provider: None,
         usage: None,
         suppress_notify: false,
+        git_base_sha: None,
+        git_head_sha: None,
     };
     let msg = |text: &str| Event::UserMessage {
         text: text.into(),
@@ -332,6 +334,84 @@ async fn initial_history_respects_two_mib_guard_and_keeps_latest_complete_turn()
     assert!(detail.has_more);
     assert_eq!(detail.events.first().map(|e| e.seq), Some(u2_seq));
     assert_eq!(detail.events.len(), 3);
+
+    manager.shutdown_all().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn turn_finished_records_git_commit_anchors_only_when_head_advances() -> TestResult {
+    use crate::workspace::git::read_head_sha;
+    use crate::workspace::test_support::{git, git_commit};
+
+    let commit_dir = Arc::new(Mutex::new(std::path::PathBuf::new()));
+    let hook_dir = Arc::clone(&commit_dir);
+    let drv = Arc::new(FakeDriver::from_config(FakeDriverConfig {
+        turn_hook: Some(Arc::new(move |ctx| {
+            if ctx.text == "commit mid turn"
+                && let Ok(dir) = hook_dir.try_lock()
+            {
+                std::fs::write(dir.join("a.txt"), "v2\n")
+                    .map_err(|e| mesh_providers::ProviderError::Process(e.to_string()))?;
+                git_commit(&dir, "commit during turn");
+            }
+            ctx.finish(true);
+            Ok(true)
+        })),
+        ..FakeDriverConfig::new(ProviderKind::Mock)
+    }));
+    let hub = TestHub::with_drivers("turn-git-anchor", vec![drv]).await?;
+    git(&hub.work_dir, &["init"]);
+    std::fs::write(hub.work_dir.join("a.txt"), "v1\n")?;
+    git_commit(&hub.work_dir, "init");
+    let base_sha = read_head_sha(&hub.work_dir).await.ok_or("missing base")?;
+    *commit_dir.lock().await = hub.work_dir.clone();
+
+    let manager = &hub.manager;
+    let mut rx = manager.subscribe();
+    let s = hub
+        .create_session(
+            ProviderKind::Mock,
+            None,
+            Some("提交锚点测试"),
+            Some(PermissionMode::Auto),
+        )
+        .await?;
+
+    // 1) 回合未产生新提交：git_base_sha 与 git_head_sha 均为空。
+    manager
+        .send_message(&s.id, "no commit", vec![], false)
+        .await?;
+    let ev1 = wait_event(&mut rx, |env| {
+        matches!(env.event, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    assert!(matches!(
+        ev1.event,
+        Event::TurnFinished {
+            git_base_sha: None,
+            git_head_sha: None,
+            ..
+        }
+    ));
+
+    // 2) 回合进行中产生一次新提交：收尾精确记录 base_sha..head_sha。
+    manager
+        .send_message(&s.id, "commit mid turn", vec![], false)
+        .await?;
+    let ev2 = wait_event(&mut rx, |env| {
+        matches!(env.event, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    let head_sha = read_head_sha(&hub.work_dir).await.ok_or("missing head")?;
+    assert!(matches!(
+        ev2.event,
+        Event::TurnFinished {
+            git_base_sha: Some(ref b),
+            git_head_sha: Some(ref h),
+            ..
+        } if b == &base_sha && h == &head_sha
+    ));
 
     manager.shutdown_all().await;
     Ok(())

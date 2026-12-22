@@ -48,6 +48,18 @@ pub struct FileContent {
     /// 图片文件的 Base64 编码字节（仅在体积合规时下发）。
     #[serde(default)]
     pub data_base64: Option<String>,
+    /// Git 变更状态（仅工作区内已跟踪改动或未跟踪文件下发），避免前端依赖目录树展开缓存。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub git_status: Option<String>,
+    /// 当文件仅存在暂存区改动（无工作区未暂存修改）时为 true。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub git_staged: bool,
+    /// 相对 Git 仓库根目录的路径（仅会话位于仓库子目录且文件在当前仓库内时下发）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub git_path: Option<String>,
 }
 
 /// 原始文件的有界分片。revision 在整个下载期间必须一致。
@@ -122,6 +134,53 @@ pub struct GitFileChange {
     pub status: String,
     pub additions: u32,
     pub deletions: u32,
+}
+
+/// 单文件或工作区 Diff 查询范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+#[serde(rename_all = "snake_case")]
+pub enum GitDiffScope {
+    /// 工作区未暂存改动（含未跟踪新文件预览）。
+    #[default]
+    Unstaged,
+    /// 暂存区改动（`git diff --cached`）。
+    Staged,
+    /// 相对 `HEAD` 的全部未提交改动（合并暂存与未暂存）。
+    Head,
+    /// 自动选择：优先未提交改动（双侧均有改动时看相对 `HEAD` 总变更），无未提交改动时回落回合提交区间或该文件最近一次提交。
+    Auto,
+}
+
+/// `WorkspaceGitDiff` 实际命中的差异来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+#[serde(rename_all = "snake_case")]
+pub enum GitDiffSource {
+    #[default]
+    Empty,
+    Unstaged,
+    Staged,
+    Head,
+    /// 来自本轮记录的提交范围（`base_sha..head_sha` 或首提交 `head_sha`）。
+    TurnCommit,
+    /// 工作区无未提交改动且无回合区间时，回退命中该文件最近一次提交。
+    LastCommit,
+}
+
+/// Diff 命中已提交记录时的提交摘要，供顶栏展示与一键跳转至 Git 提交详情。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+pub struct GitDiffCommitRef {
+    pub sha: String,
+    pub short_sha: String,
+    pub message: String,
+    /// 当区间包含多笔提交时记录起点短哈希，便于展示 `base..head`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub base_short_sha: Option<String>,
+    #[serde(default)]
+    pub commit_count: u32,
 }
 
 /// 单次提交详情与有界 diff 原文。

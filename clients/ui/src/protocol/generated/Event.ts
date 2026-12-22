@@ -31,4 +31,12 @@ held?: boolean, } | { "type": "turn_started", turn_id: string, kind: TurnKind, }
 /**
  * 仅推送链路态使用：已有另一台桌面端正在直视该会话时置 `true`，抑制移动端重复完成通知。
  */
-suppress_notify?: boolean, } | { "type": "web_screencast_frame", tab_id: string, target_url: string, title: string, image_base64: string, width: number, height: number, frame_id?: number, } | { "type": "web_control_changed", state: WebControlState, } | { "type": "web_agent_pointer", tab_id: string, target_id: string, x: number, y: number, action: WebPointerAction, } | { "type": "web_dialog_opening", tab_id: string, dialog_type: WebDialogKind, message: string, default_prompt?: string, url: string, } | { "type": "web_select_menu", tab_id: string, selector_id: string, x: number, y: number, multiple: boolean, options: Array<WebSelectOption>, } | { "type": "web_file_chooser", tab_id: string, backend_node_id: number, mode: WebFileChooserMode, accept: Array<string>, } | { "type": "web_preview_failed", tab_id: string, detail: string, } | { "type": "web_targets_changed", owner_id: string, active_target_id: string | null, } | { "type": "bg_tasks_changed" } | { "type": "user_steered", turn_id: string, text: string, images: Array<ImageAttachment>, };
+suppress_notify?: boolean, 
+/**
+ * 本轮产生新提交时的起始 `HEAD` 哈希（仅本轮有提交且非首提交时下发）。
+ */
+git_base_sha?: string, 
+/**
+ * 本轮产生新提交时的结束 `HEAD` 哈希（仅本轮有提交时下发，供变更卡精准回看提交 Diff）。
+ */
+git_head_sha?: string, } | { "type": "web_screencast_frame", tab_id: string, target_url: string, title: string, image_base64: string, width: number, height: number, frame_id?: number, } | { "type": "web_control_changed", state: WebControlState, } | { "type": "web_agent_pointer", tab_id: string, target_id: string, x: number, y: number, action: WebPointerAction, } | { "type": "web_dialog_opening", tab_id: string, dialog_type: WebDialogKind, message: string, default_prompt?: string, url: string, } | { "type": "web_select_menu", tab_id: string, selector_id: string, x: number, y: number, multiple: boolean, options: Array<WebSelectOption>, } | { "type": "web_file_chooser", tab_id: string, backend_node_id: number, mode: WebFileChooserMode, accept: Array<string>, } | { "type": "web_preview_failed", tab_id: string, detail: string, } | { "type": "web_targets_changed", owner_id: string, active_target_id: string | null, } | { "type": "bg_tasks_changed" } | { "type": "user_steered", turn_id: string, text: string, images: Array<ImageAttachment>, };

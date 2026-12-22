@@ -81,6 +81,9 @@ it("FileDiffView 支持 -w 切换、Shift+点击区间选行与多条批注批�
       " export { a };",
     ].join("\n"),
     truncated: false,
+    source: "unstaged",
+    has_unstaged: true,
+    has_staged: false,
   });
 
   render(<FileDiffView sessionId="s1" path="src/a.ts" preferStaged={false} refreshTick={0} />);
@@ -89,7 +92,13 @@ it("FileDiffView 支持 -w 切换、Shift+点击区间选行与多条批注批�
   // 切换忽略空白 (-w)
   fireEvent.click(screen.getByRole("button", { name: "忽略空白" }));
   await waitFor(() => {
-    expect(diffSpy).toHaveBeenCalledWith("s1", "src/a.ts", false, true);
+    expect(diffSpy).toHaveBeenCalledWith("s1", "src/a.ts", {
+      scope: "auto",
+      pathInRepo: false,
+      baseSha: undefined,
+      headSha: undefined,
+      ignoreWhitespace: true,
+    });
   });
 
   // 单行选择并 Shift+点击扩展至区间 L2-L3

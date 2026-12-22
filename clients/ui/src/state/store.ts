@@ -49,6 +49,8 @@ import type {
   ActiveNotificationTarget,
   Alert,
   ExternalMcpServer,
+  FileOpenRequest,
+  GitCommitRequest,
   LinkInfo,
   ModelPrefs,
   Draft,
@@ -107,17 +109,10 @@ interface HubScopedState {
   panels: Record<string, PanelState>;
   /** 跨组件向指定会话输入框插入引用文本的脉冲信号。 */
   composerInsert: { sessionId: string; text: string; tick: number } | null;
-  /** 跨组件请求在工作区「文件」标签页直接打开指定文件（可直达 Diff 审阅）或定位指定目录。 */
-  fileOpenRequest: {
-    sessionId: string;
-    path: string;
-    kind?: "file" | "dir";
-    line?: number;
-    endLine?: number;
-    initialDiff?: boolean;
-    fallbackDiff?: string;
-    tick: number;
-  } | null;
+  /** 跨组件请求在工作区「文件」标签页直接打开指定文件（可直达 Diff 审阅与本轮连续翻阅）或定位指定目录。 */
+  fileOpenRequest: FileOpenRequest | null;
+  /** 跨组件请求在工作区「Git」标签页打开指定提交详情并可选聚焦单个文件。 */
+  gitCommitRequest: GitCommitRequest | null;
   /** 待对话视图消费的一次性通知定位目标（消费、切会话、切 Hub 或用户主动操作后清空）。 */
   notificationTarget: ActiveNotificationTarget | null;
   /** 漏帧恢复或重连刷新期间为 true（保留旧画面原地展示，不清空闪白）。 */
@@ -203,6 +198,7 @@ export function createEmptyHubState(): HubScopedState {
     panels: {},
     composerInsert: null,
     fileOpenRequest: null,
+    gitCommitRequest: null,
     notificationTarget: null,
     liveRefreshing: false,
     lastSeq: 0,

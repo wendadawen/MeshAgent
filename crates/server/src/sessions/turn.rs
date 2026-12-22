@@ -374,17 +374,30 @@ pub(super) struct TurnOutcome {
     pub interrupted: bool,
     pub error: Option<ErrorPayload>,
     pub usage: Option<TurnUsage>,
+    pub git_base_sha: Option<String>,
+    pub git_head_sha: Option<String>,
 }
 
-/// 回合收尾公共序列：落盘会话快照（压缩轮按需补边界）并广播 `TurnFinished`。
+/// 回合收尾公共序列：探测本轮提交锚点、落盘会话快照（压缩轮按需补边界）并广播 `TurnFinished`。
 /// 落盘与广播各自尝试、互不阻断，返回首个错误；调用方负责后续排队续跑。
 pub(super) async fn settle_turn(
     engine: &Engine,
     live: &LiveSession,
     finished: &FinishedTurn,
-    outcome: TurnOutcome,
+    mut outcome: TurnOutcome,
     collab: Option<CollabFinish<'_>>,
 ) -> Result<(), SessionError> {
+    if let Some(dir) = finished
+        .session
+        .cwd
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        && let Some(head) = crate::workspace::git::read_head_sha(std::path::Path::new(dir)).await
+        && finished.git_base_sha.as_deref() != Some(head.as_str())
+    {
+        outcome.git_base_sha = finished.git_base_sha.clone();
+        outcome.git_head_sha = Some(head);
+    }
     let boundary = finished
         .emit_compact_boundary
         .then(|| context_boundary(ContextResetKind::Compact));
@@ -431,6 +444,8 @@ async fn fail_committed_launch(
         interrupted: false,
         error: Some(error),
         usage: None,
+        git_base_sha: None,
+        git_head_sha: None,
     };
     if let Err(err) = settle_turn(engine, live, &finished, outcome, collab_meta).await {
         tracing::warn!("启动失败后收尾回合出错：{err}");

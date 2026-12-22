@@ -233,6 +233,8 @@ pub(super) async fn reset_busy_sessions(
             provider: None,
             usage: None,
             suppress_notify: false,
+            git_base_sha: None,
+            git_head_sha: None,
         };
         let prepared = encode_for_storage(pool, tracker, None, event).await?;
         insert_prepared_event(&mut *tx, Some(id), prepared).await?;

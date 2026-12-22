@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply};
 
 use crate::gateway::AppState;
-use crate::workspace::proc_tree;
+use crate::workspace::{GitDiffQuery, proc_tree};
 
 #[path = "workspace_files.rs"]
 mod files;
@@ -139,6 +139,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> Result<Reply
                 .await?;
             Ok(Reply::WorkspaceGitGraph {
                 current_branch: data.current_branch,
+                repo_prefix: data.repo_prefix,
                 dirty_files: data.dirty_files,
                 dirty_dirs: data.dirty_dirs,
                 branches: data.branches,
@@ -148,15 +149,35 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> Result<Reply
         Command::WorkspaceGitDiff {
             session_id,
             path,
-            staged,
+            scope,
+            path_in_repo,
+            base_sha,
+            head_sha,
             ignore_whitespace,
         } => {
             let root = session_root_dir(state, &session_id).await?;
-            let (diff, truncated) = state
+            let res = state
                 .git
-                .git_diff(&root, path.as_deref(), staged, ignore_whitespace)
+                .git_diff(
+                    &root,
+                    GitDiffQuery {
+                        path: path.as_deref(),
+                        scope,
+                        path_in_repo,
+                        base_sha: base_sha.as_deref(),
+                        head_sha: head_sha.as_deref(),
+                        ignore_whitespace,
+                    },
+                )
                 .await?;
-            Ok(Reply::WorkspaceGitDiff { diff, truncated })
+            Ok(Reply::WorkspaceGitDiff {
+                diff: res.diff,
+                truncated: res.truncated,
+                source: res.source,
+                has_unstaged: res.has_unstaged,
+                has_staged: res.has_staged,
+                commit: res.commit,
+            })
         }
         Command::WorkspaceGitCommit {
             session_id,

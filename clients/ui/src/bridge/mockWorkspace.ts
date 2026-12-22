@@ -176,6 +176,9 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           type: "workspace_git_diff",
           diff: `--- a/${file}\n+++ b/${file}\n@@ -1 +1,2 @@\n //! Hub\n+println!("updated");\n`,
           truncated: false,
+          source: command.scope === "staged" ? "staged" : "unstaged",
+          has_unstaged: command.scope !== "staged",
+          has_staged: command.scope === "staged",
         };
       }
       case "workspace_git_branch_diff":

@@ -248,7 +248,14 @@ export const TurnView = memo(function TurnView(props: {
           </div>
         ),
       )}
-      {!live ? <TurnChangesBar sessionId={props.sessionId} parts={turn.parts} /> : null}
+      {!live ? (
+        <TurnChangesBar
+          sessionId={props.sessionId}
+          parts={turn.parts}
+          gitBaseSha={turn.gitBaseSha}
+          gitHeadSha={turn.gitHeadSha}
+        />
+      ) : null}
       <TurnFooter
         sessionId={props.sessionId}
         sessionProvider={props.sessionProvider}

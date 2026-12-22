@@ -1,6 +1,9 @@
 //! 工作区数据结构与统一错误类型。
 
-use mesh_protocol::{DirEntryInfo, GitBranchInfo, GitCommitInfo, GitStatusFile};
+use mesh_protocol::{
+    DirEntryInfo, GitBranchInfo, GitCommitInfo, GitDiffCommitRef, GitDiffScope, GitDiffSource,
+    GitStatusFile,
+};
 use thiserror::Error;
 
 /// 工作区操作错误。
@@ -28,12 +31,35 @@ pub struct DirListing {
     pub entries: Vec<DirEntryInfo>,
 }
 
-/// 工作区 Git 提交图汇总数据（含本地/远程分支、未提交文件列表、脏祖先目录与拓扑提交图）。
+/// 工作区 Git 提交图汇总数据（含本地/远程分支、子目录前缀、未提交文件列表、脏祖先目录与拓扑提交图）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitGraphData {
     pub current_branch: Option<String>,
+    pub repo_prefix: Option<String>,
     pub dirty_files: Vec<GitStatusFile>,
     pub dirty_dirs: Vec<String>,
     pub branches: Vec<GitBranchInfo>,
     pub commits: Vec<GitCommitInfo>,
+}
+
+/// 工作区或提交区间 Diff 查询参数。
+#[derive(Debug, Clone, Default)]
+pub struct GitDiffQuery<'a> {
+    pub path: Option<&'a str>,
+    pub scope: GitDiffScope,
+    pub path_in_repo: bool,
+    pub base_sha: Option<&'a str>,
+    pub head_sha: Option<&'a str>,
+    pub ignore_whitespace: bool,
+}
+
+/// 工作区或提交区间 Diff 查询结果（含命中来源、双侧脏标记与关联提交摘要）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GitDiffResult {
+    pub diff: String,
+    pub truncated: bool,
+    pub source: GitDiffSource,
+    pub has_unstaged: bool,
+    pub has_staged: bool,
+    pub commit: Option<GitDiffCommitRef>,
 }

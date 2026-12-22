@@ -9,6 +9,7 @@ import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotat
 import { toast } from "../../state/store";
 import type { GitCommitDetail as GitCommitDetailData } from "../../state/types";
 import { copyText, insertToComposer, openWorkspaceDir, openWorkspaceFile } from "../../state/ui";
+import { repoPathToWorkspacePath } from "./fileReviewHelpers";
 import { formatFileMention } from "./filesTreeHelpers";
 import { FilterInput } from "./FilterInput";
 import { IgnoreWsToggle } from "./GitHeaderExtras";
@@ -23,6 +24,7 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
   sessionId: string;
   title: string;
   path: string | null;
+  repoPrefix?: string;
   diff: string;
   truncated: boolean;
   ignoreWhitespace: boolean;
@@ -31,7 +33,8 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
   onClose: () => void;
   note?: string | null;
 }) {
-  const { sessionId, path, diff, truncated, ignoreWhitespace, hideIgnoreWhitespace } = props;
+  const { sessionId, path, repoPrefix, diff, truncated, ignoreWhitespace, hideIgnoreWhitespace } =
+    props;
   const [selection, setSelection] = useState<LineSelection | null>(null);
 
   useEffect(() => {
@@ -43,8 +46,9 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
   }, []);
 
   const handleOpenFile = useCallback(
-    (targetPath: string) => openWorkspaceFile(sessionId, targetPath),
-    [sessionId],
+    (targetPath: string) =>
+      openWorkspaceFile(sessionId, repoPathToWorkspacePath(targetPath, repoPrefix)),
+    [sessionId, repoPrefix],
   );
 
   return (
@@ -56,7 +60,9 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
         <PathBreadcrumbs
           path={props.title}
           onSelectDir={
-            path && props.title === path ? (dir) => openWorkspaceDir(sessionId, dir) : undefined
+            path && props.title === path && !repoPrefix
+              ? (dir) => openWorkspaceDir(sessionId, dir)
+              : undefined
           }
         />
         {hideIgnoreWhitespace ? null : (
@@ -64,7 +70,7 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
         )}
         {path ? (
           <>
-            <Button size="xs" onClick={() => openWorkspaceFile(sessionId, path)}>
+            <Button size="xs" onClick={() => handleOpenFile(path)}>
               打开文件
             </Button>
             <Button
@@ -121,6 +127,7 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
 export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
   sessionId: string;
   detail: GitCommitDetailData;
+  repoPrefix?: string;
   refs: readonly string[];
   now: number;
   detailFile: string | null;
@@ -137,6 +144,7 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
   const {
     sessionId,
     detail,
+    repoPrefix,
     refs,
     now,
     detailFile,
@@ -172,8 +180,9 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
   }, []);
 
   const handleOpenFile = useCallback(
-    (targetPath: string) => openWorkspaceFile(sessionId, targetPath),
-    [sessionId],
+    (targetPath: string) =>
+      openWorkspaceFile(sessionId, repoPathToWorkspacePath(targetPath, repoPrefix)),
+    [sessionId, repoPrefix],
   );
 
   return (
@@ -249,10 +258,7 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
                   +{f.additions} -{f.deletions}
                 </span>
               </button>
-              <IconButton
-                title="在文件面板打开"
-                onClick={() => openWorkspaceFile(sessionId, f.path)}
-              >
+              <IconButton title="在文件面板打开" onClick={() => handleOpenFile(f.path)}>
                 <Icon name="external" size={12} />
               </IconButton>
               <IconButton

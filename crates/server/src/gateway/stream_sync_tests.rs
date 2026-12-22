@@ -104,6 +104,8 @@ async fn child_session_heavy_body_events_are_skipped_while_control_and_top_level
         provider: None,
         usage: None,
         suppress_notify: false,
+        git_base_sha: None,
+        git_head_sha: None,
     };
     let c_hi = mk_env(1, Some(&child.id), delta("hi"));
     let c_tool = mk_env(1, Some(&child.id), tool);

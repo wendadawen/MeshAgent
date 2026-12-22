@@ -140,6 +140,8 @@ async fn seed_collab_turn(
         provider: Some(ProviderKind::Mock),
         usage: None,
         suppress_notify: false,
+        git_base_sha: None,
+        git_head_sha: None,
     };
     let finished = store
         .append_event(Some(child_id), fin_ev)

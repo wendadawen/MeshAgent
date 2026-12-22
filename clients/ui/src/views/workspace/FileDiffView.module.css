@@ -1,0 +1,146 @@
+.metaBar {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-bg);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.metaLeft {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.metaLabel {
+  flex: none;
+  font-weight: 560;
+  color: var(--color-text-2);
+  white-space: nowrap;
+}
+
+.commitSha {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--color-accent-soft);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  color: var(--color-accent);
+  white-space: nowrap;
+}
+
+.commitMsg {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-3);
+}
+
+.metaRight {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.scopeSeg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--radius-full);
+  background: var(--color-surface-sub);
+  box-shadow: inset 0 0 0 1px var(--color-line);
+}
+
+.scopeBtn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-full);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+  white-space: nowrap;
+}
+
+.scopeBtnOn {
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-weight: 560;
+  box-shadow: 0 1px 2px var(--color-shadow-xs);
+}
+
+.reviewBar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-surface-sub);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-2);
+}
+
+.reviewInfo {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.reviewCount {
+  flex: none;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.reviewHint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-3);
+}
+
+.reviewActs {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+.deletedChip {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--color-danger-soft);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  color: var(--color-danger-fg);
+}
+
+@media (max-width: 959px), (hover: none), (pointer: coarse) {
+  .scopeBtn {
+    height: 26px;
+    padding: 0 10px;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .scopeBtn:hover {
+    color: var(--color-text);
+  }
+}

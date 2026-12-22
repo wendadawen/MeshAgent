@@ -164,6 +164,9 @@ pub(super) async fn read_file_content(
                 size,
                 mime_type: Some(mime.to_owned()),
                 data_base64: Some(BASE64.encode(&raw)),
+                git_status: None,
+                git_staged: false,
+                git_path: None,
             });
         }
         return Ok(FileContent {
@@ -174,6 +177,9 @@ pub(super) async fn read_file_content(
             size,
             mime_type: Some(mime.to_owned()),
             data_base64: None,
+            git_status: None,
+            git_staged: false,
+            git_path: None,
         });
     }
 
@@ -198,6 +204,9 @@ pub(super) async fn read_file_content(
             size,
             mime_type: None,
             data_base64: None,
+            git_status: None,
+            git_staged: false,
+            git_path: None,
         });
     }
     let content = String::from_utf8_lossy(&buf).into_owned();
@@ -209,5 +218,8 @@ pub(super) async fn read_file_content(
         size,
         mime_type: preview_mime.map(str::to_owned),
         data_base64: None,
+        git_status: None,
+        git_staged: false,
+        git_path: None,
     })
 }

@@ -189,7 +189,14 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             Command::WorkspaceGitDiff {
                 session_id: sid.clone(),
                 path: Some(entry.path.clone()),
-                staged: entry.staged,
+                scope: if entry.staged {
+                    mesh_protocol::GitDiffScope::Staged
+                } else {
+                    mesh_protocol::GitDiffScope::Unstaged
+                },
+                path_in_repo: true,
+                base_sha: None,
+                head_sha: None,
                 ignore_whitespace: false,
             },
             Reply::WorkspaceGitDiff { diff, .. } => diff
@@ -213,7 +220,10 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
         Command::WorkspaceGitDiff {
             session_id: sid.clone(),
             path: None,
-            staged: false,
+            scope: mesh_protocol::GitDiffScope::Unstaged,
+            path_in_repo: true,
+            base_sha: None,
+            head_sha: None,
             ignore_whitespace: false,
         },
         Reply::WorkspaceGitDiff { diff, .. } => diff
@@ -227,7 +237,10 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
         Command::WorkspaceGitDiff {
             session_id: sid.clone(),
             path: Some("stable.txt".into()),
-            staged: false,
+            scope: mesh_protocol::GitDiffScope::Unstaged,
+            path_in_repo: true,
+            base_sha: None,
+            head_sha: None,
             ignore_whitespace: false,
         },
     )
@@ -248,7 +261,10 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             Command::WorkspaceGitDiff {
                 session_id: sid.clone(),
                 path: Some(sensitive.into()),
-                staged: false,
+                scope: mesh_protocol::GitDiffScope::Unstaged,
+                path_in_repo: true,
+                base_sha: None,
+                head_sha: None,
                 ignore_whitespace: false,
             },
             ErrorCode::FileAccessDenied,
@@ -338,10 +354,15 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
         Command::WorkspaceGitDiff {
             session_id: non_git_sid,
             path: Some("note.txt".into()),
-            staged: false,
+            scope: mesh_protocol::GitDiffScope::Unstaged,
+            path_in_repo: false,
+            base_sha: None,
+            head_sha: None,
             ignore_whitespace: false,
         },
-        Reply::WorkspaceGitDiff { diff, truncated } => (diff, truncated)
+        Reply::WorkspaceGitDiff {
+            diff, truncated, ..
+        } => (diff, truncated)
     );
     assert!(non_git_diff.is_empty() && !truncated);
 

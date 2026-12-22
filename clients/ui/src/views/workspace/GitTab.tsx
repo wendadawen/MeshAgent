@@ -15,9 +15,10 @@ import {
   loadGitGraph,
   type GitGraphResult,
 } from "../../state/workspace";
-import { openWorkspaceFile } from "../../state/ui";
+import { clearGitCommitRequest, openWorkspaceFile } from "../../state/ui";
 import { useMesh } from "../../state/store";
 import { useHubSlotGuard, useNow } from "../hooks";
+import { repoPathToWorkspacePath } from "./fileReviewHelpers";
 import { FilterInput } from "./FilterInput";
 import { GitCommitDetailPane, GitDirtyDiffPane } from "./GitCommitDetail";
 import { GitModeBar } from "./GitHeaderExtras";
@@ -103,6 +104,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   const [detailFileErr, setDetailFileErr] = useState<string | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const guard = useHubSlotGuard<"graph" | "detail" | "fileDiff">();
+  const gitCommitRequest = useMesh((s) => s.gitCommitRequest);
   const prevConnectedRef = useRef(connected);
 
   const reload = useCallback(
@@ -188,27 +190,39 @@ export function GitTab(props: { session: Session; active?: boolean }) {
     if (viewMode === "branch" && connected) void reloadBranchDiff(ignoreWs);
   }, [viewMode, ignoreWs, connected, reloadBranchDiff]);
 
-  const openCommit = async (sha: string, ws = ignoreWs) => {
-    const alive = guard.begin("detail");
-    guard.invalidate("fileDiff");
-    setLoadingDetail(true);
-    setLoadingFileDiff(false);
-    setDetailFileDiffs({});
-    setDetailFileErr(null);
-    try {
-      const d = ws
-        ? await loadGitCommit(session.id, sha, undefined, true)
-        : await loadGitCommit(session.id, sha);
-      if (alive()) {
-        setDetail(d);
-        setDetailFile(null);
+  const openCommit = useCallback(
+    async (sha: string, ws = ignoreWs, focusFile?: string) => {
+      const alive = guard.begin("detail");
+      guard.invalidate("fileDiff");
+      setLoadingDetail(true);
+      setLoadingFileDiff(false);
+      setDetailFileDiffs({});
+      setDetailFileErr(null);
+      try {
+        const d = ws
+          ? await loadGitCommit(session.id, sha, undefined, true)
+          : await loadGitCommit(session.id, sha);
+        if (alive()) {
+          setDetail(d);
+          const matched = focusFile ? d.files.find((f) => f.path === focusFile)?.path : undefined;
+          setDetailFile(matched ?? null);
+        }
+      } catch (err) {
+        if (alive()) reportError(err);
+      } finally {
+        if (alive()) setLoadingDetail(false);
       }
-    } catch (err) {
-      if (alive()) reportError(err);
-    } finally {
-      if (alive()) setLoadingDetail(false);
-    }
-  };
+    },
+    [guard, ignoreWs, session.id],
+  );
+
+  useEffect(() => {
+    if (!gitCommitRequest || gitCommitRequest.sessionId !== session.id) return;
+    clearGitCommitRequest(gitCommitRequest.tick);
+    setDirtyDiff(null);
+    setViewMode("history");
+    void openCommit(gitCommitRequest.sha, ignoreWs, gitCommitRequest.filePath);
+  }, [gitCommitRequest, session.id, ignoreWs, openCommit]);
 
   // 整次提交被截断时，点击具体文件按单文件单独拉取其 256 KB Diff，避免被前排大文件挤掉。
   const selectDetailFile = useCallback(
@@ -251,7 +265,11 @@ export function GitTab(props: { session: Session; active?: boolean }) {
     const alive = guard.begin("detail");
     setLoadingDetail(true);
     try {
-      const res = await loadGitDiff(session.id, file?.path ?? null, Boolean(file?.staged), ws);
+      const res = await loadGitDiff(session.id, file?.path ?? null, {
+        scope: file?.staged ? "staged" : "unstaged",
+        pathInRepo: true,
+        ignoreWhitespace: ws,
+      });
       if (alive()) {
         setDirtyDiff({
           title: file ? `${file.staged ? "已暂存 · " : ""}${file.path}` : "全部未提交改动",
@@ -329,6 +347,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
           sessionId={session.id}
           title={dirtyDiff.title}
           path={dirtyDiff.path}
+          repoPrefix={graph?.repo_prefix}
           diff={dirtyDiff.diff}
           truncated={dirtyDiff.truncated}
           ignoreWhitespace={ignoreWs}
@@ -339,6 +358,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
         <GitCommitDetailPane
           sessionId={session.id}
           detail={detail}
+          repoPrefix={graph?.repo_prefix}
           refs={detailRefs}
           now={now}
           detailFile={detailFile}
@@ -411,6 +431,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                   : "分支总改动"
               }
               path={null}
+              repoPrefix={graph?.repo_prefix}
               diff={branchDiff.diff}
               truncated={branchDiff.truncated}
               ignoreWhitespace={ignoreWs}
@@ -469,7 +490,12 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                       </button>
                       <IconButton
                         title="在文件面板打开"
-                        onClick={() => openWorkspaceFile(session.id, f.path)}
+                        onClick={() =>
+                          openWorkspaceFile(
+                            session.id,
+                            repoPathToWorkspacePath(f.path, graph?.repo_prefix),
+                          )
+                        }
                       >
                         <Icon name="external" size={12} />
                       </IconButton>

@@ -12,7 +12,7 @@ use crate::model::{
     ProviderKind,
 };
 pub use crate::reply::Reply;
-use crate::workspace::{WebCdpInputEvent, WebCdpNavAction, WebControlHolder};
+use crate::workspace::{GitDiffScope, WebCdpInputEvent, WebCdpNavAction, WebControlHolder};
 
 /// 拒绝单元指令附带未知字段，避免非法参数被静默忽略。
 fn reject_extra_fields<'de, D>(deserializer: D) -> Result<(), D::Error>
@@ -292,12 +292,24 @@ pub enum Command {
         #[serde(default)]
         search: Option<String>,
     },
-    /// 查询工作区未提交改动的有界 diff（`path` 为空时返回全部未提交 diff）。
+    /// 查询工作区或提交区间的有界 diff（`path` 为空时返回工作区全部改动）。
     WorkspaceGitDiff {
         session_id: String,
         path: Option<String>,
         #[serde(default)]
-        staged: bool,
+        scope: GitDiffScope,
+        /// 传入 `path` 是否已为相对 Git 仓库根目录路径（`Git` 页为 `true`，文件页/变更卡相对会话 cwd 为 `false`）。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+        path_in_repo: bool,
+        /// 可选回合起点 `HEAD` 哈希（配合 `head_sha` 在 `scope = Auto` 且工作区干净时展示本轮精确净提交差异）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        base_sha: Option<String>,
+        /// 可选回合终点 `HEAD` 哈希。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        head_sha: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[cfg_attr(test, ts(as = "Option<bool>", optional))]
         ignore_whitespace: bool,

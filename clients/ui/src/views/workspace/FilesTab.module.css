@@ -251,18 +251,6 @@
   color: var(--git-fg, var(--color-text-3));
 }
 
-.diffMeta {
-  display: flex;
-  flex: none;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--color-line);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-}
-
 .diffEmptyActs {
   display: flex;
   align-items: center;

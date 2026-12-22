@@ -17,6 +17,7 @@ import { copyText, openLightbox, writeClipboard } from "../../state/ui";
 import { useMarkdownImages, usePreviewUrl } from "./usePreviewAssets";
 import { FileDiffView } from "./FileDiffView";
 import { FilePreviewHeader } from "./FilePreviewHeader";
+import { FileReviewBar, type ReviewSessionContext } from "./fileReviewHelpers";
 import {
   detectCodeLanguage,
   fileExt,
@@ -40,17 +41,22 @@ const CanvasPreview = lazy(() => import("./canvas/CanvasPreview"));
 export function FilePreviewPane(props: {
   sessionId: string;
   file: FileContent;
+  deleted?: boolean;
   highlightLine?: number;
   highlightEndLine?: number;
   gitStatus?: string;
   gitPath?: string;
   gitStaged?: boolean;
+  gitBaseSha?: string;
+  gitHeadSha?: string;
   initialDiff?: boolean;
   fallbackDiff?: string;
+  review?: ReviewSessionContext;
   jumpTick?: number;
   canStepBack?: boolean;
   active?: boolean;
   onBack: () => void;
+  onStepReview?: (delta: -1 | 1) => void;
   onSelectDir?: (dirPath: string) => void;
   onRefresh: () => void;
 }) {
@@ -79,13 +85,21 @@ export function FilePreviewPane(props: {
     file.mime_type && file.mime_type.startsWith("image/") && file.data_base64 && file.binary,
   );
   const isExternal = isAbsoluteFilePath(file.path);
-  const hasRichPreview = isHtml || isMarkdown || isSvg || isTable || isCanvas;
+  const hasRichPreview = !props.deleted && (isHtml || isMarkdown || isSvg || isTable || isCanvas);
   const canDiff = Boolean(
-    !file.binary && ((!isExternal && (gitStatus || props.initialDiff)) || props.fallbackDiff),
+    !file.binary &&
+    (props.deleted ||
+      (!isExternal &&
+        (gitStatus || props.initialDiff || Boolean(props.gitHeadSha) || Boolean(props.review))) ||
+      props.fallbackDiff),
   );
 
   const [viewMode, setViewMode] = useState<"preview" | "source" | "diff">(
-    props.initialDiff && canDiff ? "diff" : hasRichPreview && !targetLine ? "preview" : "source",
+    (props.deleted || props.initialDiff) && canDiff
+      ? "diff"
+      : hasRichPreview && !targetLine
+        ? "preview"
+        : "source",
   );
   const [diffAutoOpened, setDiffAutoOpened] = useState(Boolean(props.initialDiff && canDiff));
   const [diffFallbackNotice, setDiffFallbackNotice] = useState(false);
@@ -340,6 +354,7 @@ export function FilePreviewPane(props: {
         binary={file.binary}
         truncated={file.truncated}
         isExternal={isExternal}
+        deleted={props.deleted}
         gitStatus={gitStatus}
         canDiff={canDiff}
         hasRichPreview={hasRichPreview}
@@ -375,7 +390,11 @@ export function FilePreviewPane(props: {
         onDownload={handleDownload}
       />
 
-      {searchOpen && !file.binary ? (
+      {props.review && props.onStepReview ? (
+        <FileReviewBar review={props.review} onStep={props.onStepReview} />
+      ) : null}
+
+      {searchOpen && !file.binary && !props.deleted ? (
         <InlineSearchBar
           query={searchQuery}
           total={isMdPreview ? mdSearchTotal : matchedLineNos.length}
@@ -418,7 +437,11 @@ export function FilePreviewPane(props: {
         <FileDiffView
           sessionId={sessionId}
           path={props.gitPath ?? file.path}
+          pathInRepo={Boolean(props.gitPath)}
           preferStaged={Boolean(props.gitStaged)}
+          deleted={props.deleted}
+          gitBaseSha={props.gitBaseSha}
+          gitHeadSha={props.gitHeadSha}
           fallbackDiff={props.fallbackDiff}
           autoOpened={diffAutoOpened}
           onEmptyAutoFallback={handleEmptyDiffFallback}

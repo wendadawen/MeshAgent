@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 struct ScopedFile {
     path: PathBuf,
     display_path: String,
+    workspace_root: Option<PathBuf>,
 }
 
 impl ScopedFile {
@@ -17,7 +18,11 @@ impl ScopedFile {
             .and_then(|root| path.strip_prefix(root).ok())
             .unwrap_or(&path);
         let display_path = shown.to_string_lossy().replace('\\', "/");
-        Self { path, display_path }
+        Self {
+            path,
+            display_path,
+            workspace_root: relative_to.map(Path::to_path_buf),
+        }
     }
 }
 
@@ -95,6 +100,12 @@ pub(super) async fn read_workspace_file_scoped(
     let scoped = resolve_file(state, session_id, path).await?;
     let mut file = state.fs.read_external_file(&scoped.path).await?;
     file.path = scoped.display_path;
+    if let Some(root) = scoped.workspace_root.as_deref() {
+        state
+            .fs
+            .annotate_file_git_status(root, &scoped.path, &mut file)
+            .await;
+    }
     Ok(Reply::WorkspaceFile(file))
 }
 

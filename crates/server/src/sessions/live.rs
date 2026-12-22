@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mesh_protocol::{
-    ApprovalRequest, ProviderKind, QuestionRequest, QueuedMessage, Session, SessionStatus, TurnKind,
+    ApprovalRequest, QuestionRequest, QueuedMessage, Session, SessionStatus, TurnKind,
 };
 use mesh_providers::{DriverSession, ProviderError, SessionLaunchSpec};
 use tokio::sync::Mutex;
@@ -17,6 +17,7 @@ use crate::sessions::engine::{Engine, now_ms};
 use crate::sessions::pump;
 use crate::sessions::queue_state::QueueGate;
 use crate::sessions::telemetry::ActiveTurn;
+pub(super) use crate::sessions::telemetry::FinishedTurn;
 
 /// 冷启动窗口内会话参数被改动时，重新拉起驱动的最大重试次数。
 const MAX_LAUNCH_RETRIES: usize = 2;
@@ -60,18 +61,6 @@ pub(super) struct LiveState {
     pub mcp_dirty: bool,
     /// 当前存活驱动启动时实际传入的自动压缩参数，用于窗口确认或切模型后重建驱动。
     pub applied_auto_compact: Option<String>,
-}
-
-/// 单轮收尾结算结果（供正常结束、启动失败与驱动异常退出三条路径共享，避免状态遗漏）。
-pub(super) struct FinishedTurn {
-    pub session: Session,
-    pub turn_id: String,
-    pub model_label: String,
-    pub provider: ProviderKind,
-    pub duration_ms: u64,
-    pub wait_ms: u64,
-    pub rev: u64,
-    pub emit_compact_boundary: bool,
 }
 
 impl LiveState {
@@ -149,8 +138,12 @@ impl LiveState {
             }
             done && !compact.boundary_emitted
         });
-        let (model_label, provider, turn_id) =
-            (turn.model_label.clone(), turn.provider, turn.id.clone());
+        let (model_label, provider, turn_id, git_base_sha) = (
+            turn.model_label.clone(),
+            turn.provider,
+            turn.id.clone(),
+            turn.git_base_sha.clone(),
+        );
         let (duration_ms, wait_ms) = turn.timing();
         self.session.status = if ok || interrupted {
             SessionStatus::Idle
@@ -174,6 +167,7 @@ impl LiveState {
             wait_ms,
             rev,
             emit_compact_boundary,
+            git_base_sha,
         })
     }
 

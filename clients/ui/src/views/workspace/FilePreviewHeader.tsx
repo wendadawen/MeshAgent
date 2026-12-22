@@ -10,6 +10,7 @@ import { useDismiss } from "../hooks";
 import { EditorOpenMenu } from "./EditorOpenMenu";
 import { formatFileMention } from "./filesTreeHelpers";
 import { PathBreadcrumbs } from "./PathBreadcrumbs";
+import diffStyles from "./FileDiffView.module.css";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
@@ -19,6 +20,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   binary: boolean;
   truncated: boolean;
   isExternal: boolean;
+  deleted?: boolean;
   gitStatus?: string;
   canDiff: boolean;
   hasRichPreview: boolean;
@@ -55,12 +57,13 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
         <Icon name={props.isFullscreen ? "x" : "back"} size={14} />
       </IconButton>
       {props.isExternal ? <span className={styles.extChip}>外部</span> : null}
+      {props.deleted ? <span className={diffStyles.deletedChip}>已删除</span> : null}
       <PathBreadcrumbs
         path={props.filePath}
         alignEnd
         onSelectDir={props.isExternal ? undefined : props.onSelectDir}
       />
-      {props.gitStatus && !props.isExternal ? (
+      {props.gitStatus && !props.isExternal && !props.deleted ? (
         <span className={styles.gitChip} data-git={props.gitStatus}>
           {props.gitStatus}
         </span>
@@ -71,12 +74,12 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
           Diff
         </Button>
       ) : null}
-      {props.hasRichPreview && props.viewMode !== "preview" ? (
+      {!props.deleted && props.hasRichPreview && props.viewMode !== "preview" ? (
         <Button size="xs" onClick={() => props.onSetViewMode("preview")}>
           预览
         </Button>
       ) : null}
-      {(props.canDiff || props.hasRichPreview) && props.viewMode !== "source" ? (
+      {!props.deleted && (props.canDiff || props.hasRichPreview) && props.viewMode !== "source" ? (
         <Button
           size="xs"
           variant={props.viewMode === "diff" && !props.hasRichPreview ? "primary" : "ghost"}
@@ -85,12 +88,12 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
           源码
         </Button>
       ) : null}
-      {props.isJson && props.viewMode !== "diff" ? (
+      {!props.deleted && props.isJson && props.viewMode !== "diff" ? (
         <Button size="xs" onClick={props.onTogglePrettyJson}>
           {props.prettyJson ? "原文" : "格式化"}
         </Button>
       ) : null}
-      {!props.binary ? (
+      {!props.deleted && !props.binary ? (
         <IconButton title="文件内搜索" active={props.searchOpen} onClick={props.onToggleSearch}>
           <Icon name="search" size={13} />
         </IconButton>
@@ -100,7 +103,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
           <Icon name="maximize" size={13} />
         </IconButton>
       )}
-      <EditorOpenMenu sessionId={props.sessionId} path={props.filePath} />
+      {props.deleted ? null : <EditorOpenMenu sessionId={props.sessionId} path={props.filePath} />}
       <div className={styles.moreAnchor} ref={moreRef}>
         <IconButton title="更多操作" active={moreOpen} onClick={() => setMoreOpen((v) => !v)}>
           <Icon name="more" size={14} />
@@ -128,15 +131,17 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
                 toast("已插入路径到输入框", "check");
               }}
             />
-            <MenuItem
-              icon="download"
-              label="下载原文件"
-              onClick={() => {
-                closeMore();
-                props.onDownload();
-              }}
-            />
-            {!props.binary ? (
+            {!props.deleted ? (
+              <MenuItem
+                icon="download"
+                label="下载原文件"
+                onClick={() => {
+                  closeMore();
+                  props.onDownload();
+                }}
+              />
+            ) : null}
+            {!props.deleted && !props.binary ? (
               <MenuItem
                 icon="copy"
                 label="复制全文"

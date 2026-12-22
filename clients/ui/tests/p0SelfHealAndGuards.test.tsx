@@ -270,4 +270,43 @@ describe("前端 P0 自愈对账、陈旧事件拦截与静默黑洞防线", () 
     expect(diff).not.toContain("--const b");
     expect(diff).not.toContain("++const b");
   });
+
+  it("TurnChangesBar 忽略 execute/read 输出的只读 git show/diff，不误报修改了文件", () => {
+    const gitShowOut = [
+      "diff --git a/vllm/fastbf16.py b/vllm/fastbf16.py",
+      "--- a/vllm/fastbf16.py",
+      "+++ b/vllm/fastbf16.py",
+      "@@ -1,2 +1,2 @@",
+      "-old()",
+      "+new()",
+    ].join("\n");
+    const summary = collectTurnFileChanges(
+      [
+        {
+          kind: "tool",
+          id: "cmd-1",
+          name: "execute",
+          input: "git show 11fcea9067e",
+          output: gitShowOut,
+          ok: true,
+          startedAt: 100,
+          durationMs: 20,
+        },
+        {
+          kind: "tool",
+          id: "read-1",
+          name: "read",
+          input: "patch.diff",
+          output: gitShowOut,
+          ok: true,
+          startedAt: 120,
+          durationMs: 5,
+        },
+      ],
+      "/repo",
+    );
+    expect(summary.files).toEqual([]);
+    expect(summary.totalAdded).toBe(0);
+    expect(summary.totalRemoved).toBe(0);
+  });
 });

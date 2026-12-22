@@ -144,12 +144,10 @@ function extractOutputHint(
   return results;
 }
 
-function rebuildBlockDiff(block: DiffFileBlock, normalizedPath: string): string | undefined {
+function extractBlockBody(block: DiffFileBlock): string | undefined {
   if (block.lines.length === 0) return undefined;
-  const header = `--- a/${normalizedPath}\n+++ b/${normalizedPath}`;
-  // parseUnifiedDiff 已在 line.text 中保留前导 `+` / `-` / ` `，直接原样拼接绝不二次加前缀。
-  const body = block.lines.map((line) => line.text).join("\n");
-  return `${header}\n${body}`;
+  // parseUnifiedDiff 已在 line.text 中保留前导 `+` / `-` / ` `，只取正文行便于同文件多次编辑归并在单文件头下。
+  return block.lines.map((line) => line.text).join("\n");
 }
 
 /** 汇总单轮中所有编辑类工具涉及的变更文件、增删行数与可供审阅的单文件 Diff。 */
@@ -157,30 +155,39 @@ export function collectTurnFileChanges(
   parts: readonly Part[],
   sessionCwd?: string | null,
 ): TurnChangesSummary {
-  const byPath = new Map<string, TurnFileChange>();
-  const addEntry = (path: string, added: number, removed: number, diff?: string) => {
+  const byPath = new Map<
+    string,
+    { path: string; added: number; removed: number; bodies: string[] }
+  >();
+  const addEntry = (path: string, added: number, removed: number, body?: string) => {
     const normalized = normalizeCandidatePath(path, sessionCwd);
     if (!normalized) return;
     const prev = byPath.get(normalized);
     if (prev) {
       prev.added += added;
       prev.removed += removed;
-      if (diff) prev.diff = prev.diff ? `${prev.diff}\n${diff}` : diff;
+      if (body) prev.bodies.push(body);
     } else {
-      byPath.set(normalized, { path: normalized, added, removed, ...(diff ? { diff } : {}) });
+      byPath.set(normalized, {
+        path: normalized,
+        added,
+        removed,
+        bodies: body ? [body] : [],
+      });
     }
   };
 
   for (const part of parts) {
     if (part.kind !== "tool" || part.ok === false) continue;
-    const isEditTool = EDIT_TOOL_RE.test(part.name.trim());
+    // 仅统计真正的编辑类工具，绝不把 `execute`/`read` 执行 `git show`/`git diff` 输出的只读 diff 误报成“修改了文件”。
+    if (!EDIT_TOOL_RE.test(part.name.trim())) continue;
     const output = part.output ?? "";
-    const inputPaths = isEditTool ? extractPathsFromInput(part.input, sessionCwd) : [];
+    const inputPaths = extractPathsFromInput(part.input, sessionCwd);
     const fallbackPath = inputPaths[0] ?? "";
     const hasDiff =
       output.length > 0 &&
       output.length <= 200_000 &&
-      (DIFF_GIT_RE.test(output) || (isEditTool && DIFF_HUNK_RE.test(output)));
+      (DIFF_GIT_RE.test(output) || DIFF_HUNK_RE.test(output));
 
     const diffPaths = new Set<string>();
     if (hasDiff) {
@@ -190,33 +197,41 @@ export function collectTurnFileChanges(
         const norm = normalizeCandidatePath(b.path, sessionCwd);
         if (!norm) continue;
         diffPaths.add(norm);
-        addEntry(norm, b.added, b.removed, rebuildBlockDiff(b, norm));
+        addEntry(norm, b.added, b.removed, extractBlockBody(b));
       }
     }
 
-    if (isEditTool) {
-      // 即使 unified diff 提取到了部分文件，也补齐同一次调用中无 diff 的新建/改写文件，避免少统计。
-      for (const hint of extractOutputHint(output, sessionCwd)) {
-        if (!diffPaths.has(hint.path)) {
-          addEntry(hint.path, hint.added, hint.removed);
-          diffPaths.add(hint.path);
-        }
+    // 即使 unified diff 提取到了部分文件，也补齐同一次调用中无 diff 的新建/改写文件，避免少统计。
+    for (const hint of extractOutputHint(output, sessionCwd)) {
+      if (!diffPaths.has(hint.path)) {
+        addEntry(hint.path, hint.added, hint.removed);
+        diffPaths.add(hint.path);
       }
-      for (const p of inputPaths) {
-        if (!diffPaths.has(p)) {
-          addEntry(p, 0, 0);
-          diffPaths.add(p);
-        }
+    }
+    for (const p of inputPaths) {
+      if (!diffPaths.has(p)) {
+        addEntry(p, 0, 0);
+        diffPaths.add(p);
       }
     }
   }
 
-  const files = [...byPath.values()];
+  const files: TurnFileChange[] = [];
   let totalAdded = 0;
   let totalRemoved = 0;
-  for (const f of files) {
-    totalAdded += f.added;
-    totalRemoved += f.removed;
+  for (const item of byPath.values()) {
+    const diff =
+      item.bodies.length > 0
+        ? `--- a/${item.path}\n+++ b/${item.path}\n${item.bodies.join("\n")}`
+        : undefined;
+    files.push({
+      path: item.path,
+      added: item.added,
+      removed: item.removed,
+      ...(diff ? { diff } : {}),
+    });
+    totalAdded += item.added;
+    totalRemoved += item.removed;
   }
   return { files, totalAdded, totalRemoved };
 }
@@ -231,14 +246,17 @@ function splitFileLabel(path: string): { dir: string; name: string } {
 export const TurnChangesBar = memo(function TurnChangesBar(props: {
   sessionId: string;
   parts: readonly Part[];
+  gitBaseSha?: string;
+  gitHeadSha?: string;
 }) {
-  const { sessionId, parts } = props;
+  const { sessionId, parts, gitBaseSha, gitHeadSha } = props;
   const sessionCwd = useMesh((s) => s.sessions.find((x) => x.id === sessionId)?.cwd ?? null);
   const [open, setOpen] = useState(false);
   const summary = useMemo(() => collectTurnFileChanges(parts, sessionCwd), [parts, sessionCwd]);
 
   if (summary.files.length === 0) return null;
   const hasStats = summary.totalAdded > 0 || summary.totalRemoved > 0;
+  const commitShort = gitHeadSha ? gitHeadSha.slice(0, 7) : null;
 
   return (
     <div className={styles.wrap} data-turn-changes>
@@ -260,15 +278,24 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
             ) : null}
           </span>
         ) : null}
-        <span className={styles.hint}>{open ? "点击审阅 Diff" : "查看变更"}</span>
+        <span className={styles.hint}>
+          {open ? "点击审阅 Diff" : commitShort ? `已提交 ${commitShort}` : "查看变更"}
+        </span>
         <Icon name={open ? "chevD" : "chevR"} size={13} className={styles.chev} />
       </button>
       {open ? (
         <div className={styles.list}>
-          {summary.files.map((file) => {
+          {summary.files.map((file, idx) => {
             const { dir, name } = splitFileLabel(file.path);
             const external = isAbsoluteFilePath(file.path);
             const openDiffFirst = !external || Boolean(file.diff);
+            const sharedOpts = {
+              fallbackDiff: file.diff,
+              gitBaseSha,
+              gitHeadSha,
+              reviewFiles: summary.files,
+              reviewIndex: idx,
+            };
             return (
               <div key={file.path} className={styles.rowWrap}>
                 <button
@@ -276,12 +303,10 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
                   className={styles.row}
                   title={openDiffFirst ? `审阅 ${file.path} 的代码变更` : `打开文件 ${file.path}`}
                   onClick={() =>
-                    openDiffFirst
-                      ? openWorkspaceFile(sessionId, file.path, undefined, undefined, {
-                          initialDiff: true,
-                          fallbackDiff: file.diff,
-                        })
-                      : openWorkspaceFile(sessionId, file.path)
+                    openWorkspaceFile(sessionId, file.path, undefined, undefined, {
+                      ...sharedOpts,
+                      ...(openDiffFirst ? { initialDiff: true } : {}),
+                    })
                   }
                 >
                   <span className={styles.fileText}>
@@ -306,7 +331,9 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
                     className={styles.srcBtn}
                     title={`查看源文件 ${file.path}`}
                     aria-label={`查看源文件 ${file.path}`}
-                    onClick={() => openWorkspaceFile(sessionId, file.path)}
+                    onClick={() =>
+                      openWorkspaceFile(sessionId, file.path, undefined, undefined, sharedOpts)
+                    }
                   >
                     <Icon name="file" size={13} />
                   </button>

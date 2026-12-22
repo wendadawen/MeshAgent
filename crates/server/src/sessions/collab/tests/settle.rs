@@ -302,6 +302,8 @@ async fn read_collab_turn_survives_over_8192_non_text_events_without_losing_tail
                 provider: None,
                 usage: None,
                 suppress_notify: false,
+                git_base_sha: None,
+                git_head_sha: None,
             },
         )
         .await?;
@@ -430,12 +432,15 @@ async fn publish_turn_finished_does_not_mark_collab_done_when_event_append_fails
         model_label: "mock-a".into(),
         provider: ProviderKind::Mock,
         emit_compact_boundary: false,
+        git_base_sha: None,
     };
     let outcome = crate::sessions::turn::TurnOutcome {
         ok: true,
         interrupted: false,
         error: None,
         usage: None,
+        git_base_sha: None,
+        git_head_sha: None,
     };
     let res = crate::sessions::collab::publish_turn_finished(
         &h.manager.engine,

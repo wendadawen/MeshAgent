@@ -87,6 +87,8 @@ async fn searches_cjk_and_assistant_turns_while_skipping_tools_and_children()
                 provider: None,
                 usage: None,
                 suppress_notify: false,
+                git_base_sha: None,
+                git_head_sha: None,
             },
         )
         .await?;
@@ -193,6 +195,8 @@ async fn searches_cjk_and_assistant_turns_while_skipping_tools_and_children()
                 provider: None,
                 usage: None,
                 suppress_notify: false,
+                git_base_sha: None,
+                git_head_sha: None,
             },
         )
         .await?;

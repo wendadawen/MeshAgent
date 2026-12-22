@@ -342,6 +342,8 @@ impl SessionManager {
                     provider: Some(turn.provider),
                     usage: None,
                     suppress_notify: false,
+                    git_base_sha: None,
+                    git_head_sha: None,
                 });
             }
             if !state.queue.is_empty() {

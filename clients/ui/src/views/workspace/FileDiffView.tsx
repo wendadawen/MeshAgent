@@ -1,4 +1,4 @@
-// 单文件预览内嵌 Git Diff 视图：支持忽略空白（-w）、原地无闪烁刷新、双栏行号选行引用与行内批注暂存回流。
+// 单文件预览内嵌 Git Diff 视图：支持智能切换工作区/已暂存/全部(HEAD)、已提交回合精确回看、一键跳 Git 提交详情与选行批注。
 
 import { memo, useCallback, useEffect, useState } from "react";
 import { DiffLines, type DiffLineClickInfo } from "../../components/DiffLines";
@@ -7,10 +7,13 @@ import { errorText, toError } from "../../state/errors";
 import { isAbsoluteFilePath } from "../../state/linkRouter";
 import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
 import { useMesh } from "../../state/store";
+import type { GitDiffCommitRef, GitDiffScope, GitDiffSource } from "../../state/types";
+import { openWorkspaceCommit } from "../../state/ui";
 import { loadGitDiff } from "../../state/workspace";
 import { useHubSlotGuard } from "../hooks";
 import { IgnoreWsToggle } from "./GitHeaderExtras";
 import { ReviewBatchDock, ReviewSelectionBar } from "./ReviewQuoteBar";
+import diffStyles from "./FileDiffView.module.css";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
@@ -19,15 +22,48 @@ interface DiffState {
   loading: boolean;
   diff: string;
   truncated: boolean;
-  staged: boolean;
+  source: GitDiffSource;
+  hasUnstaged: boolean;
+  hasStaged: boolean;
+  commit?: GitDiffCommitRef;
   fromTurnFallback: boolean;
   error: string | null;
+}
+
+const SCOPE_OPTIONS: ReadonlyArray<{ scope: GitDiffScope; label: string }> = [
+  { scope: "head", label: "全部" },
+  { scope: "unstaged", label: "工作区" },
+  { scope: "staged", label: "已暂存" },
+];
+
+function sourceLabel(state: DiffState): string {
+  if (state.fromTurnFallback) return "本轮修改差异";
+  switch (state.source) {
+    case "head":
+      return "全部未提交";
+    case "staged":
+      return "已暂存变更";
+    case "unstaged":
+      return "工作区变更";
+    case "turn_commit":
+      return state.commit && state.commit.commit_count > 1
+        ? `本轮提交 (${state.commit.commit_count} 笔)`
+        : "本轮提交";
+    case "last_commit":
+      return "最近提交";
+    default:
+      return "暂无差异";
+  }
 }
 
 export const FileDiffView = memo(function FileDiffView(props: {
   sessionId: string;
   path: string;
-  preferStaged: boolean;
+  pathInRepo?: boolean;
+  preferStaged?: boolean;
+  deleted?: boolean;
+  gitBaseSha?: string;
+  gitHeadSha?: string;
   fallbackDiff?: string;
   autoOpened?: boolean;
   onEmptyAutoFallback?: () => void;
@@ -37,7 +73,11 @@ export const FileDiffView = memo(function FileDiffView(props: {
   const {
     sessionId,
     path,
-    preferStaged,
+    pathInRepo = false,
+    preferStaged = false,
+    deleted = false,
+    gitBaseSha,
+    gitHeadSha,
     fallbackDiff,
     autoOpened = false,
     onEmptyAutoFallback,
@@ -45,6 +85,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
     refreshTick,
   } = props;
   const hubId = useMesh((s) => s.hubId);
+  const [scopeMode, setScopeMode] = useState<GitDiffScope>("auto");
   const [ignoreWs, setIgnoreWs] = useState(false);
   const [retryTick, setRetryTick] = useState(0);
   const [selection, setSelection] = useState<LineSelection | null>(null);
@@ -53,15 +94,22 @@ export const FileDiffView = memo(function FileDiffView(props: {
     loading: true,
     diff: "",
     truncated: false,
-    staged: preferStaged,
+    source: preferStaged ? "staged" : "unstaged",
+    hasUnstaged: false,
+    hasStaged: false,
     fromTurnFallback: false,
     error: null,
   });
   const guard = useHubSlotGuard<"diff">(hubId);
 
   useEffect(() => {
+    setScopeMode("auto");
+    setIgnoreWs(false);
+  }, [path, gitBaseSha, gitHeadSha]);
+
+  useEffect(() => {
     setSelection(null);
-  }, [path, ignoreWs, refreshTick, retryTick]);
+  }, [path, scopeMode, ignoreWs, refreshTick, retryTick]);
 
   useEffect(() => {
     const valid = guard.begin("diff");
@@ -73,11 +121,13 @@ export const FileDiffView = memo(function FileDiffView(props: {
           loading: false,
           diff: fallbackDiff,
           truncated: false,
-          staged: preferStaged,
+          source: "empty",
+          hasUnstaged: false,
+          hasStaged: false,
           fromTurnFallback: true,
           error: null,
         });
-      } else if (autoOpened && onEmptyAutoFallback) {
+      } else if (!deleted && autoOpened && onEmptyAutoFallback) {
         onEmptyAutoFallback();
       } else {
         setState({
@@ -85,37 +135,34 @@ export const FileDiffView = memo(function FileDiffView(props: {
           loading: false,
           diff: "",
           truncated: false,
-          staged: preferStaged,
+          source: "empty",
+          hasUnstaged: false,
+          hasStaged: false,
           fromTurnFallback: false,
           error: null,
         });
       }
       return () => guard.invalidate("diff");
     }
+
     setState((prev) => ({ ...prev, loading: true, error: null }));
     void (async () => {
       try {
-        let staged = preferStaged;
-        let res = ignoreWs
-          ? await loadGitDiff(sessionId, path, staged, true)
-          : await loadGitDiff(sessionId, path, staged);
+        const res = await loadGitDiff(sessionId, path, {
+          scope: scopeMode,
+          pathInRepo,
+          baseSha: gitBaseSha,
+          headSha: gitHeadSha,
+          ignoreWhitespace: ignoreWs,
+        });
         if (!valid()) return;
-        if (!res.diff.trim()) {
-          const fallback = ignoreWs
-            ? await loadGitDiff(sessionId, path, !staged, true)
-            : await loadGitDiff(sessionId, path, !staged);
-          if (!valid()) return;
-          if (fallback.diff.trim()) {
-            staged = !staged;
-            res = fallback;
-          }
-        }
         const liveDiff = res.diff.trim() ? res.diff : "";
-        const useFallback = !liveDiff && !ignoreWs && Boolean(fallbackDiff?.trim());
+        const isCommitOrDirty = res.source !== "empty";
+        const useFallback =
+          !liveDiff && !isCommitOrDirty && !ignoreWs && Boolean(fallbackDiff?.trim());
         const finalDiff = useFallback ? (fallbackDiff ?? "") : res.diff;
-        // 从对话变更卡直达 Diff 但工作区确实无未提交差异时，平滑退回源码预览并给出轻提示，避免困在空白页。
-        if (!finalDiff.trim() && autoOpened && !ignoreWs && onEmptyAutoFallback) {
-          onEmptyAutoFallback();
+        if (!finalDiff.trim() && !deleted && autoOpened && !ignoreWs && !isCommitOrDirty) {
+          onEmptyAutoFallback?.();
           return;
         }
         setState({
@@ -123,7 +170,10 @@ export const FileDiffView = memo(function FileDiffView(props: {
           loading: false,
           diff: finalDiff,
           truncated: useFallback ? false : res.truncated,
-          staged,
+          source: res.source,
+          hasUnstaged: res.has_unstaged,
+          hasStaged: res.has_staged,
+          commit: res.commit,
           fromTurnFallback: useFallback,
           error: null,
         });
@@ -135,7 +185,9 @@ export const FileDiffView = memo(function FileDiffView(props: {
             loading: false,
             diff: fallbackDiff,
             truncated: false,
-            staged: preferStaged,
+            source: "empty",
+            hasUnstaged: false,
+            hasStaged: false,
             fromTurnFallback: true,
             error: null,
           });
@@ -146,7 +198,9 @@ export const FileDiffView = memo(function FileDiffView(props: {
           loading: false,
           diff: "",
           truncated: false,
-          staged: preferStaged,
+          source: "empty",
+          hasUnstaged: false,
+          hasStaged: false,
           fromTurnFallback: false,
           error: errorText(toError(err)),
         });
@@ -159,7 +213,11 @@ export const FileDiffView = memo(function FileDiffView(props: {
     hubId,
     sessionId,
     path,
-    preferStaged,
+    pathInRepo,
+    deleted,
+    gitBaseSha,
+    gitHeadSha,
+    scopeMode,
     fallbackDiff,
     autoOpened,
     onEmptyAutoFallback,
@@ -176,19 +234,77 @@ export const FileDiffView = memo(function FileDiffView(props: {
     return <div className={chrome.paneEmpty}>正在加载 Diff…</div>;
   }
 
+  const showDualScope = state.hasUnstaged && state.hasStaged && !state.fromTurnFallback;
+  const activeScope: GitDiffScope =
+    scopeMode === "auto"
+      ? state.source === "staged"
+        ? "staged"
+        : state.source === "unstaged"
+          ? "unstaged"
+          : "head"
+      : scopeMode;
+  const commit = state.commit;
+  const commitRange = commit?.base_short_sha
+    ? `${commit.base_short_sha}..${commit.short_sha}`
+    : commit?.short_sha;
+
   return (
     <div className={chrome.paneFlex}>
-      <div className={styles.diffMeta}>
-        <span>
-          {state.fromTurnFallback ? "本轮修改差异" : state.staged ? "已暂存变更" : "工作区变更"}
-          {state.loading ? " · 更新中…" : ""}
-        </span>
-        {state.truncated ? <span className={chrome.miniChip}>已截断</span> : null}
-        <IgnoreWsToggle
-          active={ignoreWs}
-          disabled={state.loading}
-          onToggle={() => setIgnoreWs((v) => !v)}
-        />
+      <div className={diffStyles.metaBar}>
+        <div className={diffStyles.metaLeft}>
+          <span className={diffStyles.metaLabel}>
+            {sourceLabel(state)}
+            {state.loading ? " · 更新中…" : ""}
+          </span>
+          {commit && commitRange ? (
+            <>
+              <span className={diffStyles.commitSha}>{commitRange}</span>
+              <span className={diffStyles.commitMsg} title={commit.message}>
+                {commit.message}
+              </span>
+            </>
+          ) : null}
+          {state.truncated ? <span className={chrome.miniChip}>已截断</span> : null}
+        </div>
+        <div className={diffStyles.metaRight}>
+          {showDualScope ? (
+            <div className={diffStyles.scopeSeg} role="group" aria-label="切换差异范围">
+              {SCOPE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.scope}
+                  type="button"
+                  aria-pressed={activeScope === opt.scope}
+                  className={
+                    activeScope === opt.scope
+                      ? `${diffStyles.scopeBtn} ${diffStyles.scopeBtnOn}`
+                      : diffStyles.scopeBtn
+                  }
+                  onClick={() => setScopeMode(opt.scope)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          ) : null}
+          {commit ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() =>
+                openWorkspaceCommit(sessionId, commit.sha, pathInRepo ? path : undefined)
+              }
+            >
+              查看提交
+            </Button>
+          ) : null}
+          {!state.fromTurnFallback ? (
+            <IgnoreWsToggle
+              active={ignoreWs}
+              disabled={state.loading}
+              onToggle={() => setIgnoreWs((v) => !v)}
+            />
+          ) : null}
+        </div>
       </div>
       {selection ? (
         <ReviewSelectionBar
@@ -204,7 +320,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
             <Button size="xs" onClick={() => setRetryTick((t) => t + 1)}>
               重新加载
             </Button>
-            {onSwitchToSource ? (
+            {!deleted && onSwitchToSource ? (
               <Button size="xs" onClick={onSwitchToSource}>
                 查看源码
               </Button>
@@ -213,9 +329,15 @@ export const FileDiffView = memo(function FileDiffView(props: {
         </div>
       ) : !state.diff.trim() ? (
         <div className={chrome.paneEmpty}>
-          <div>{ignoreWs ? "忽略空白后暂无差异" : "工作区暂无未提交文本差异"}</div>
+          <div>
+            {ignoreWs
+              ? "忽略空白后暂无差异"
+              : deleted
+                ? "未找到该已删除文件的 Git 差异记录"
+                : "工作区与最近提交均暂无文本差异"}
+          </div>
           <div className={styles.diffEmptyActs}>
-            {onSwitchToSource ? (
+            {!deleted && onSwitchToSource ? (
               <Button size="xs" variant="primary" onClick={onSwitchToSource}>
                 查看源码
               </Button>

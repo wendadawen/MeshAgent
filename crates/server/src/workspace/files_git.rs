@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
-use mesh_protocol::FileEntry;
+use mesh_protocol::{FileContent, FileEntry};
 
 use crate::workspace::files::to_slash_path;
 use crate::workspace::git::{resolve_repo_root_with_timeout, run_git_io};
@@ -226,6 +226,84 @@ pub(super) async fn annotate_entries(
         entries
     })
     .await
+}
+
+/// 为单文件预览实时补充 Git 变更状态、仅暂存标记与仓库根路径（不依赖目录树是否展开，非 Git 或异常静默跳过）。
+pub(super) async fn annotate_file_content(
+    canon_root: &Path,
+    canon_file: &Path,
+    data_dir: &Path,
+    file: &mut FileContent,
+) {
+    if !canon_file.starts_with(canon_root) {
+        return;
+    }
+    let Some(parent) = canon_file.parent() else {
+        return;
+    };
+    let Ok(Some(repo_root)) = resolve_repo_root_with_timeout(parent, GIT_TREE_TIMEOUT).await else {
+        return;
+    };
+    let canon_repo = tokio::fs::canonicalize(&repo_root)
+        .await
+        .unwrap_or(repo_root);
+    let Ok(file_strip) = canon_file.strip_prefix(&canon_repo) else {
+        return;
+    };
+    let Some(repo_rel) = to_slash_path(file_strip).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let emit_git_path = canon_root.starts_with(&canon_repo);
+    let Ok(status_out) = run_git_io(
+        &canon_repo,
+        &[
+            "--literal-pathspecs",
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            &repo_rel,
+        ],
+        None,
+        GIT_TREE_TIMEOUT,
+    )
+    .await
+    else {
+        return;
+    };
+    if !status_out.ok || status_out.truncated {
+        return;
+    }
+    let display_path = file.path.clone();
+    let repo_rel_owned = repo_rel.clone();
+    let Ok((git_status, git_staged, git_path)) =
+        with_repo_paths(&canon_repo, data_dir, move |paths| {
+            if paths.sensitive(&repo_rel_owned) {
+                return (None, false, None);
+            }
+            let mut status: Option<String> = None;
+            let mut staged = false;
+            for rec in parse_porcelain_z(&status_out.stdout, paths) {
+                if rec.path != repo_rel_owned {
+                    continue;
+                }
+                if let Some((code, staged_only)) = classify_xy(rec.x, rec.y) {
+                    merge_status(&mut status, code);
+                    staged = staged_only;
+                }
+            }
+            let git_path =
+                (emit_git_path && repo_rel_owned != display_path).then_some(repo_rel_owned);
+            (status, staged, git_path)
+        })
+        .await
+    else {
+        return;
+    };
+    file.git_status = git_status;
+    file.git_staged = git_staged;
+    file.git_path = git_path;
 }
 
 #[cfg(test)]

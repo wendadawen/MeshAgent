@@ -12,9 +12,9 @@ use crate::workspace::git_diff_filter::{
 use crate::workspace::traits::{GitGraphData, WorkspaceError};
 
 const MAX_COMMITS_LIMIT: u32 = 200;
-const MAX_DIFF_BYTES: usize = 256 * 1024;
+pub(super) const MAX_DIFF_BYTES: usize = 256 * 1024;
 
-fn validate_sha(sha: &str) -> Result<&str, WorkspaceError> {
+pub(super) fn validate_sha(sha: &str) -> Result<&str, WorkspaceError> {
     let trimmed = sha.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('-')
@@ -148,6 +148,12 @@ pub(super) async fn load_git_graph(
     );
     let status_out = status_res?;
     let canon_repo = std::fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
+    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let repo_prefix = canon_dir
+        .strip_prefix(&canon_repo)
+        .ok()
+        .and_then(crate::workspace::files::to_slash_path)
+        .filter(|s| !s.is_empty());
     let dirty_files = with_repo_paths(&repo_root, data_dir, move |paths| {
         parse_status_files_z(&status_out, paths)
     })
@@ -199,6 +205,7 @@ pub(super) async fn load_git_graph(
         {
             return Ok(GitGraphData {
                 current_branch,
+                repo_prefix,
                 dirty_files,
                 dirty_dirs,
                 branches,
@@ -243,6 +250,7 @@ pub(super) async fn load_git_graph(
 
     Ok(GitGraphData {
         current_branch,
+        repo_prefix,
         dirty_files,
         dirty_dirs,
         branches,
@@ -310,7 +318,7 @@ pub(super) async fn check_diff_path(
     Ok(())
 }
 
-async fn filtered_diff(
+pub(super) async fn filtered_diff(
     repo: &Path,
     data: &Path,
     raw: String,
@@ -319,129 +327,6 @@ async fn filtered_diff(
         truncate_diff(filter_sensitive_diff(paths, raw))
     })
     .await
-}
-
-/// 当会话 cwd 位于 Git 仓库子目录且调用方传入的是相对 cwd 的路径时，自动换算为仓库根相对路径。
-fn rebase_subdir_git_path(repo_root: &Path, dir: &Path, rel: &str) -> String {
-    let canon_root = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let Ok(sub) = canon_dir.strip_prefix(&canon_root) else {
-        return rel.to_string();
-    };
-    if sub.as_os_str().is_empty() {
-        return rel.to_string();
-    }
-    if !canon_root.join(rel).exists() && canon_dir.join(rel).exists() {
-        return sub.join(rel).to_string_lossy().replace('\\', "/");
-    }
-    rel.to_string()
-}
-
-/// 读取工作区未提交改动（已暂存或未暂存）的有界 diff；对未跟踪新文件自动拼出新增预览（严禁读取敏感凭据）。
-pub(super) async fn load_git_diff(
-    dir: &Path,
-    data_dir: &Path,
-    path: Option<&str>,
-    staged: bool,
-    ignore_whitespace: bool,
-) -> Result<(String, bool), WorkspaceError> {
-    let clean_path = path
-        .filter(|s| !s.is_empty())
-        .map(ensure_safe_rel_path)
-        .transpose()?;
-    let repo_root = resolve_repo_root(dir).await?;
-    let resolved_path: Option<String> = match (clean_path, repo_root.as_deref()) {
-        (Some(p), Some(root)) => Some(rebase_subdir_git_path(root, dir, p)),
-        (Some(p), None) => Some(p.to_string()),
-        (None, _) => None,
-    };
-    let check_base = repo_root.as_deref().unwrap_or(dir);
-    if let Some(p) = resolved_path.as_deref() {
-        check_diff_path(check_base, data_dir, p).await?;
-    }
-    let Some(repo_root) = repo_root else {
-        return Ok((String::new(), false));
-    };
-    let mut args = vec![
-        "--literal-pathspecs",
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-    ];
-    if staged {
-        args.push("--cached");
-    }
-    if ignore_whitespace {
-        args.push("-w");
-    }
-    if let Some(p) = resolved_path.as_deref() {
-        args.push("--");
-        args.push(p);
-    }
-    let (raw, capped) = run_git_bounded(&repo_root, &args).await?;
-    if capped || !raw.trim().is_empty() {
-        let (diff, truncated) = filtered_diff(&repo_root, data_dir, raw).await?;
-        return Ok((diff, capped || truncated));
-    }
-    // 仅在合法 Git 仓库内对未跟踪常规非敏感文本文件生成新增预览（兼容被 .gitignore 忽略的本地新建测试文件；严格校验软链接逃逸、敏感黑名单与读取上限）。
-    if !staged && let Some(p) = resolved_path.as_deref() {
-        // 空 diff 也可能表示文件未变化，不能直接把完整内容当成新增预览；必须经 git ls-files --others 确认为未跟踪文件。
-        let mut untracked = run_git(
-            &repo_root,
-            &[
-                "--literal-pathspecs",
-                "ls-files",
-                "--others",
-                "--exclude-standard",
-                "-z",
-                "--",
-                p,
-            ],
-        )
-        .await?;
-        if untracked.strip_suffix('\0') != Some(p) {
-            untracked = run_git(
-                &repo_root,
-                &["--literal-pathspecs", "ls-files", "--others", "-z", "--", p],
-            )
-            .await?;
-        }
-        if untracked.strip_suffix('\0') != Some(p) {
-            return Ok((String::new(), false));
-        }
-        let p = p.to_owned();
-        return with_repo_paths(&repo_root, data_dir, move |paths| {
-            use std::io::Read;
-            let Some(file) = paths.worktree_file(&p) else {
-                return (String::new(), false);
-            };
-            let mut bytes = Vec::new();
-            if file
-                .take((MAX_DIFF_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
-                .is_err()
-                || bytes[..bytes.len().min(4096)].contains(&0)
-            {
-                return (String::new(), false);
-            }
-            let text = String::from_utf8_lossy(&bytes);
-            let mut synthetic = format!(
-                "--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,{} @@\n",
-                text.lines().count()
-            );
-            for line in text.lines() {
-                synthetic.push('+');
-                synthetic.push_str(line);
-                synthetic.push('\n');
-                if synthetic.len() > MAX_DIFF_BYTES {
-                    break;
-                }
-            }
-            truncate_diff(synthetic)
-        })
-        .await;
-    }
-    Ok((String::new(), false))
 }
 
 pub(super) async fn load_patch_with_files(

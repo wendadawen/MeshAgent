@@ -40,7 +40,16 @@ async fn git_graph_and_commit_detail_work_on_real_repo() -> Result<(), Workspace
     assert!(!graph.branches.is_empty());
     assert_eq!(graph.dirty_files.len(), 1);
     assert_eq!(graph.dirty_files[0].path, "dirty.txt");
-    let (dirty_diff, _) = ops.git_diff(root, Some("dirty.txt"), false, false).await?;
+    let dirty_diff = ops
+        .git_diff(
+            root,
+            GitDiffQuery {
+                path: Some("dirty.txt"),
+                ..Default::default()
+            },
+        )
+        .await?
+        .diff;
     assert!(dirty_diff.contains("+untracked"));
     assert!(graph.commits.len() >= 2);
     let head = graph
@@ -210,37 +219,85 @@ async fn load_git_diff_blocks_symlink_bypasses_and_reads_special_filenames() {
     std::fs::write(repo.join(":draft.md"), "d2\n").expect("改 :draft.md");
 
     assert!(matches!(
-        git_graph::load_git_diff(&repo, &data, Some(".env"), false, false).await,
+        git_file_diff::load_git_diff(
+            &repo,
+            &data,
+            GitDiffQuery {
+                path: Some(".env"),
+                ..Default::default()
+            },
+        )
+        .await,
         Err(WorkspaceError::FileAccessDenied(_))
     ));
     assert!(matches!(
-        git_graph::load_git_diff(&repo, &data, Some("a/link"), false, false).await,
+        git_file_diff::load_git_diff(
+            &repo,
+            &data,
+            GitDiffQuery {
+                path: Some("a/link"),
+                ..Default::default()
+            },
+        )
+        .await,
         Err(WorkspaceError::FileAccessDenied(_))
     ));
-    let (all_diff, _) = git_graph::load_git_diff(&repo, &data, None, false, false)
+    let all_diff = git_file_diff::load_git_diff(&repo, &data, GitDiffQuery::default())
         .await
-        .expect("读取全仓 diff");
+        .expect("读取全仓 diff")
+        .diff;
     assert!(!all_diff.contains("committed_top"));
     assert!(!all_diff.contains("committed_sub"));
 
-    let (v_diff, _) = git_graph::load_git_diff(&repo, &data, Some("docs/v1..v2.md"), false, false)
-        .await
-        .expect("读取 docs/v1..v2.md");
+    let v_diff = git_file_diff::load_git_diff(
+        &repo,
+        &data,
+        GitDiffQuery {
+            path: Some("docs/v1..v2.md"),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("读取 docs/v1..v2.md")
+    .diff;
     assert!(v_diff.contains("+v2"));
-    let (dash_diff, _) = git_graph::load_git_diff(&repo, &data, Some("-notes.txt"), false, false)
-        .await
-        .expect("读取 -notes.txt");
+    let dash_diff = git_file_diff::load_git_diff(
+        &repo,
+        &data,
+        GitDiffQuery {
+            path: Some("-notes.txt"),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("读取 -notes.txt")
+    .diff;
     assert!(dash_diff.contains("+n2"));
-    let (colon_diff, _) = git_graph::load_git_diff(&repo, &data, Some(":draft.md"), false, false)
-        .await
-        .expect("读取 :draft.md");
+    let colon_diff = git_file_diff::load_git_diff(
+        &repo,
+        &data,
+        GitDiffQuery {
+            path: Some(":draft.md"),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("读取 :draft.md")
+    .diff;
     assert!(colon_diff.contains("+d2"));
 
-    // 当会话目录是仓库子目录且传入相对子目录的路径（如 v1..v2.md）时，自动换算为 docs/v1..v2.md 读取 Diff。
-    let (sub_diff, _) =
-        git_graph::load_git_diff(&repo.join("docs"), &data, Some("v1..v2.md"), false, false)
-            .await
-            .expect("子目录路径读取 Diff");
+    // 当会话目录是仓库子目录且传入相对子目录的路径（如 v1..v2.md）时，精确换算为 docs/v1..v2.md 读取 Diff。
+    let sub_diff = git_file_diff::load_git_diff(
+        &repo.join("docs"),
+        &data,
+        GitDiffQuery {
+            path: Some("v1..v2.md"),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("子目录路径读取 Diff")
+    .diff;
     assert!(sub_diff.contains("+v2"));
 
     // 被 .gitignore 忽略的普通新建非敏感测试文件也能生成新增预览 Diff，而敏感 .env 仍严格拒绝。
@@ -250,10 +307,17 @@ async fn load_git_diff_blocks_symlink_bypasses_and_reads_special_filenames() {
         "def test_ok():\n    assert True\n",
     )
     .expect("写忽略的新测试文件");
-    let (ign_diff, _) =
-        git_graph::load_git_diff(&repo, &data, Some("local_ignored_test.py"), false, false)
-            .await
-            .expect("读取被忽略的新建非敏感文件 Diff");
+    let ign_diff = git_file_diff::load_git_diff(
+        &repo,
+        &data,
+        GitDiffQuery {
+            path: Some("local_ignored_test.py"),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("读取被忽略的新建非敏感文件 Diff")
+    .diff;
     assert!(ign_diff.contains("+def test_ok():"));
 }
 

@@ -33,6 +33,9 @@ export type {
   GitBranchInfo,
   GitCommitDetail,
   GitCommitInfo,
+  GitDiffCommitRef,
+  GitDiffScope,
+  GitDiffSource,
   GitFileChange,
   GitStatusFile,
   LinkInfo,
@@ -145,6 +148,9 @@ export interface TurnEntry {
   turnId?: string;
   /** 只有收到 turn_started 才有明确起点，不能把前一页的快照并入新轮次。 */
   hasStart?: boolean;
+  /** 本轮产生新提交时的起止 Git 提交哈希（供变更卡精准回看提交 Diff）。 */
+  gitBaseSha?: string;
+  gitHeadSha?: string;
   kind: "turn";
   key: string;
   ts: number;
@@ -239,6 +245,38 @@ export interface Timeline {
 export interface Draft {
   text: string;
   images: ImageAttachment[];
+}
+
+/** 回合变更连续审阅清单中的单个文件条目。 */
+export interface ReviewFileItem {
+  path: string;
+  added: number;
+  removed: number;
+  diff?: string;
+}
+
+/** 跨组件请求在工作区「文件」标签页直接打开指定文件（可直达 Diff 审阅与本轮连续翻阅）或定位指定目录。 */
+export interface FileOpenRequest {
+  sessionId: string;
+  path: string;
+  kind?: "file" | "dir";
+  line?: number;
+  endLine?: number;
+  initialDiff?: boolean;
+  fallbackDiff?: string;
+  gitBaseSha?: string;
+  gitHeadSha?: string;
+  reviewFiles?: ReviewFileItem[];
+  reviewIndex?: number;
+  tick: number;
+}
+
+/** 跨组件请求在工作区「Git」标签页打开指定提交详情并可选聚焦单个文件。 */
+export interface GitCommitRequest {
+  sessionId: string;
+  sha: string;
+  filePath?: string;
+  tick: number;
 }
 
 export type ToastIcon = "check" | "copy" | "alert" | "monitor";

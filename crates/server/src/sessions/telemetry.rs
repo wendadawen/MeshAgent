@@ -13,6 +13,19 @@ use crate::sessions::live::LiveSession;
 
 const MAX_CONTEXT_SAMPLES: usize = 200;
 
+/// 单轮收尾结算结果（供正常结束、启动失败与驱动异常退出三条路径共享，避免状态遗漏）。
+pub(super) struct FinishedTurn {
+    pub session: Session,
+    pub turn_id: String,
+    pub model_label: String,
+    pub provider: ProviderKind,
+    pub duration_ms: u64,
+    pub wait_ms: u64,
+    pub rev: u64,
+    pub emit_compact_boundary: bool,
+    pub git_base_sha: Option<String>,
+}
+
 /// 单个回合的运行期状态：回合开始时整体创建，收尾或回滚时整体丢弃。
 pub(super) struct ActiveTurn {
     pub id: String,
@@ -30,6 +43,8 @@ pub(super) struct ActiveTurn {
     pub reset_context_on_finish: bool,
     /// 手动压缩轮次追踪状态（仅 `TurnKind::Compact` 期间为 `Some`）。
     pub compact: Option<CompactTurnState>,
+    /// 本轮启动时记录的工作区 Git `HEAD` 提交哈希（供收尾检测本轮是否产生新提交）。
+    pub git_base_sha: Option<String>,
     started_at: Instant,
     wait_started_at: Option<Instant>,
     wait_accumulated_ms: u64,
@@ -56,6 +71,7 @@ impl ActiveTurn {
                 pre_used: session.context_used,
                 ..CompactTurnState::default()
             }),
+            git_base_sha: None,
             started_at: Instant::now(),
             wait_started_at: None,
             wait_accumulated_ms: 0,
@@ -309,6 +325,8 @@ mod tests {
                     ..Default::default()
                 }),
                 suppress_notify: false,
+                git_base_sha: None,
+                git_head_sha: None,
             },
         )
     }

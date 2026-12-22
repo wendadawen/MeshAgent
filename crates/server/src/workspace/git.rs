@@ -8,8 +8,8 @@ use mesh_protocol::{GitBranchDiff, GitCommitDetail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-use crate::workspace::traits::{GitGraphData, WorkspaceError};
-use crate::workspace::{git_branch_diff, git_graph};
+use crate::workspace::traits::{GitDiffQuery, GitDiffResult, GitGraphData, WorkspaceError};
+use crate::workspace::{git_branch_diff, git_file_diff, git_graph};
 
 const STDOUT_LIMIT: usize = 2 * 1024 * 1024;
 const STDERR_LIMIT: usize = 64 * 1024;
@@ -65,11 +65,9 @@ impl LocalGitOps {
     pub async fn git_diff(
         &self,
         dir: &Path,
-        path: Option<&str>,
-        staged: bool,
-        ignore_whitespace: bool,
-    ) -> Result<(String, bool), WorkspaceError> {
-        git_graph::load_git_diff(dir, &self.data_dir, path, staged, ignore_whitespace).await
+        query: GitDiffQuery<'_>,
+    ) -> Result<GitDiffResult, WorkspaceError> {
+        git_file_diff::load_git_diff(dir, &self.data_dir, query).await
     }
 
     pub async fn git_commit_detail(
@@ -155,6 +153,33 @@ pub(super) async fn resolve_repo_root_with_timeout(
         return Ok(None);
     }
     Ok(parse_repo_root_output(&out.stdout))
+}
+
+/// 快速只读探测目录当前 Git `HEAD` 提交完整哈希（非 Git 目录免起子进程，无首提交或异常静默返回 `None`）。
+pub async fn read_head_sha(dir: &Path) -> Option<String> {
+    let path = dir.to_owned();
+    let found = tokio::task::spawn_blocking(move || {
+        path.is_dir() && has_git_marker(&std::fs::canonicalize(&path).unwrap_or(path))
+    })
+    .await
+    .ok()?;
+    if !found {
+        return None;
+    }
+    let out = run_git_io(
+        dir,
+        &["rev-parse", "--verify", "-q", "HEAD"],
+        None,
+        Duration::from_secs(2),
+    )
+    .await
+    .ok()?;
+    if !out.ok || out.truncated {
+        return None;
+    }
+    let sha = out.stdout.trim();
+    ((7..=64).contains(&sha.len()) && sha.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| sha.to_owned())
 }
 
 /// 统一探测目录所在 Git 工作区根目录（单次 `rev-parse`，非工作树返回 `Ok(None)`）。

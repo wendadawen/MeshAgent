@@ -11,6 +11,9 @@ import type {
   GitBranchInfo,
   GitCommitDetail,
   GitCommitInfo,
+  GitDiffCommitRef,
+  GitDiffScope,
+  GitDiffSource,
   GitStatusFile,
   Reply,
   SessionProcessEntry,
@@ -26,10 +29,28 @@ export { onWorkspaceEvent } from "./workspaceEvents";
 
 export interface GitGraphResult {
   branch: string | null;
+  repo_prefix?: string;
   dirty_files: GitStatusFile[];
   dirty_dirs?: string[];
   branches: GitBranchInfo[];
   commits: GitCommitInfo[];
+}
+
+export interface GitDiffResult {
+  diff: string;
+  truncated: boolean;
+  source: GitDiffSource;
+  has_unstaged: boolean;
+  has_staged: boolean;
+  commit?: GitDiffCommitRef;
+}
+
+export interface GitDiffQueryOptions {
+  scope?: GitDiffScope;
+  pathInRepo?: boolean;
+  baseSha?: string;
+  headSha?: string;
+  ignoreWhitespace?: boolean;
 }
 
 async function call<T extends Reply["type"]>(
@@ -83,6 +104,7 @@ export async function loadGitGraph(
   );
   return {
     branch: reply.current_branch,
+    repo_prefix: reply.repo_prefix,
     dirty_files: reply.dirty_files ?? [],
     dirty_dirs: reply.dirty_dirs ?? [],
     branches: reply.branches,
@@ -93,20 +115,29 @@ export async function loadGitGraph(
 export async function loadGitDiff(
   sessionId: string,
   path: string | null,
-  staged: boolean,
-  ignoreWhitespace = false,
-): Promise<{ diff: string; truncated: boolean }> {
-  const { diff, truncated } = await call(
+  opts: GitDiffQueryOptions = {},
+): Promise<GitDiffResult> {
+  const reply = await call(
     {
       type: "workspace_git_diff",
       session_id: sessionId,
       path,
-      staged,
-      ...(ignoreWhitespace ? { ignore_whitespace: true } : {}),
+      scope: opts.scope ?? "unstaged",
+      ...(opts.pathInRepo ? { path_in_repo: true } : {}),
+      ...(opts.baseSha ? { base_sha: opts.baseSha } : {}),
+      ...(opts.headSha ? { head_sha: opts.headSha } : {}),
+      ...(opts.ignoreWhitespace ? { ignore_whitespace: true } : {}),
     },
     "workspace_git_diff",
   );
-  return { diff, truncated };
+  return {
+    diff: reply.diff,
+    truncated: reply.truncated,
+    source: reply.source,
+    has_unstaged: Boolean(reply.has_unstaged),
+    has_staged: Boolean(reply.has_staged),
+    commit: reply.commit,
+  };
 }
 
 export async function loadGitCommit(

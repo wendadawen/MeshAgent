@@ -97,6 +97,9 @@ describe("FilesTab Git 状态、筛选与单文件 Diff 预览", () => {
     const diffSpy = vi.spyOn(workspace, "loadGitDiff").mockResolvedValue({
       diff: "--- a/sub/src/lib.rs\n+++ b/sub/src/lib.rs\n@@ -1 +1,2 @@\n pub fn ok() {}\n+pub fn hi() {}\n",
       truncated: false,
+      source: "staged",
+      has_unstaged: false,
+      has_staged: true,
     });
 
     const { container } = render(<FilesTab session={session} />);
@@ -108,7 +111,13 @@ describe("FilesTab Git 状态、筛选与单文件 Diff 预览", () => {
     fireEvent.click(screen.getByRole("button", { name: "Diff" }));
     await screen.findByText("+pub fn hi() {}");
     expect(screen.getByText("已暂存变更")).toBeTruthy();
-    expect(diffSpy).toHaveBeenCalledWith(session.id, "sub/src/lib.rs", true);
+    expect(diffSpy).toHaveBeenCalledWith(session.id, "sub/src/lib.rs", {
+      scope: "auto",
+      pathInRepo: true,
+      baseSha: undefined,
+      headSha: undefined,
+      ignoreWhitespace: false,
+    });
 
     // 切回源码正常还原。
     fireEvent.click(screen.getByRole("button", { name: "源码" }));

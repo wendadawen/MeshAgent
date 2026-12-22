@@ -414,6 +414,8 @@ function finishTurn(
     provider: ev.provider ?? null,
     model: ev.model ?? null,
     usage: ev.usage ?? null,
+    ...(ev.git_base_sha ? { gitBaseSha: ev.git_base_sha } : {}),
+    ...(ev.git_head_sha ? { gitHeadSha: ev.git_head_sha } : {}),
   };
   if (finished.compactFrom !== null && (state === "done" || finished.compactBoundary)) {
     t.context = finished.measuredContext ?? null;

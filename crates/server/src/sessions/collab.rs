@@ -127,6 +127,8 @@ pub(super) async fn publish_turn_finished(
         interrupted,
         error,
         usage,
+        git_base_sha,
+        git_head_sha,
     } = outcome;
     let err_detail = error.as_ref().map(|e| e.detail.clone());
     let event = Event::TurnFinished {
@@ -140,6 +142,8 @@ pub(super) async fn publish_turn_finished(
         provider: Some(finished.provider),
         usage,
         suppress_notify: false,
+        git_base_sha,
+        git_head_sha,
     };
     let status = if interrupted {
         CollabTurnStatus::Interrupted

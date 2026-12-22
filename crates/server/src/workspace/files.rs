@@ -271,6 +271,16 @@ impl LocalFileSystem {
         read_file_content(abs_path, shown).await
     }
 
+    /// 为工作区内已读取的文件预览补充实时 Git 状态（非 Git 目录或工作区外文件静默跳过）。
+    pub async fn annotate_file_git_status(
+        &self,
+        canon_root: &Path,
+        canon_file: &Path,
+        file: &mut FileContent,
+    ) {
+        files_git::annotate_file_content(canon_root, canon_file, &self.data_dir, file).await;
+    }
+
     /// 分片读取已鉴权的规范化文件，检查下载期间文件版本是否发生变化。
     pub async fn read_file_chunk(
         &self,

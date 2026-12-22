@@ -117,6 +117,8 @@ pub(super) fn turn_finished_event(turn_id: &str, provider: Option<ProviderKind>)
         provider,
         usage: None,
         suppress_notify: false,
+        git_base_sha: None,
+        git_head_sha: None,
     }
 }
 
