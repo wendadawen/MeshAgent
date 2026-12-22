@@ -275,7 +275,7 @@ describe("顶栏待处理分诊、Mod+K 快切、Ctrl+Tab 乒乓与工作区最�
     ]);
   });
 
-  it("TopBar 待处理胶囊在 N=0 隐藏、N>0 点击直达最高优目标，且支持桌面工作区最大化/还原", () => {
+  it("TopBar 待处理胶囊在 N=0 隐藏、N>0 点击直达最高优目标，且不再重复渲染工作区最大化按钮", () => {
     const selectSpy = vi.spyOn(actionsMod, "selectSession").mockImplementation(() => {});
     const cur = makeSession({ id: "cur", title: "当前会话" });
     useMesh.setState({ sessions: [cur], activeId: "cur" });
@@ -305,14 +305,10 @@ describe("顶栏待处理分诊、Mod+K 快切、Ctrl+Tab 乒乓与工作区最�
     fireEvent.click(pill);
     expect(selectSpy).toHaveBeenCalledWith("w");
 
-    // 展开工作区后出现最大化按钮并持久化到 usePrefs。
+    // 展开工作区后，最大化按钮归属右侧工作区顶栏唯一持有，TopBar 不重复显示。
     act(() => togglePanel("cur", false));
     expect(usePrefs.getState().panelExpanded).toBe(true);
-    const maxBtn = view.getByTitle("最大化工作区");
-    fireEvent.click(maxBtn);
-    expect(usePrefs.getState().panelMaximized).toBe(true);
-    fireEvent.click(view.getByTitle("还原工作区"));
-    expect(usePrefs.getState().panelMaximized).toBe(false);
+    expect(view.queryByTitle("最大化工作区")).toBeNull();
   });
 
   it("QuickSwitcher 支持模糊筛选、优先级排序、方向键+回车跳转、Esc 归还焦点与输入法保护", () => {

@@ -1,47 +1,9 @@
-/* 额度页纵向卡片与会话弹层紧凑行共用的额度桶。 */
-
-.page {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 10px 14px 13px;
-  border-top: 1px solid var(--color-line);
-}
-
-.pageItem {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.pageRow {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 12px;
-  align-items: baseline;
-  justify-content: space-between;
-}
-
-.pageLabel {
-  font-size: var(--fs-sm);
-  font-weight: 500;
-  color: var(--color-text);
-}
-
-.pageMeta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: baseline;
-  font-family: var(--font-mono);
-  font-size: var(--fs-sm);
-  color: var(--color-text-2);
-}
+/* 官方额度弹层紧凑额度桶样式。 */
 
 .compact {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
 }
 
 .compactItem {
@@ -105,7 +67,8 @@
 }
 
 .detail {
-  font-size: var(--fs-sm);
+  font-size: var(--fs-2xs);
+  line-height: 1.35;
   color: var(--color-text-3);
 }
 

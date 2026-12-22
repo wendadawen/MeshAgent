@@ -1,4 +1,4 @@
-// 会话信息弹层：分为「上下文与会话」与「官方额度」两大区块，信息紧凑克制。
+// 会话信息弹层：专注呈现当前会话的上下文、用量、进程、模型与目录信息，简洁克制。
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useShallow } from "zustand/react/shallow";
@@ -6,7 +6,6 @@ import { ContextChart } from "../../components/ContextChart";
 import { Icon } from "../../components/Icon";
 import { useMountedRef, useSubmitLock } from "../../components/asyncHooks";
 import { Button, ProgressBar, StatusDot } from "../../components/controls";
-import { MenuSep } from "../../components/overlays";
 import { compact, selectSession } from "../../state/actions";
 import { EMPTY_COLLAB, summarizeCollab } from "../../state/collaboration";
 import {
@@ -29,7 +28,6 @@ import { EMPTY_TIMELINE } from "../../state/timeline";
 import type { Session } from "../../state/types";
 import { copyText, openWorkspaceTab } from "../../state/ui";
 import { useNow } from "../hooks";
-import { QuotaPopover } from "./QuotaPopover";
 import { contextPercent, contextText } from "./TopBar";
 import styles from "./TopBar.module.css";
 
@@ -337,12 +335,6 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
           </div>
         ) : null}
       </section>
-      <MenuSep />
-      <QuotaPopover
-        currentProvider={session.provider}
-        currentModel={session.model}
-        onClose={props.onClose}
-      />
     </>
   );
 }

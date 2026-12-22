@@ -559,10 +559,29 @@ describe("Orca 级体验与 7 项核心能力回归", () => {
 
     render(<TurnChangesBar sessionId="s-ext" parts={parts} />);
     fireEvent.click(screen.getByRole("button", { name: /修改了 1 个文件/ }));
+    expect(screen.queryByRole("button", { name: /查看源文件/ })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /p900_exec\.py.*查看/ }));
     expect(useMesh.getState().fileOpenRequest?.path).toBe(
       "/Users/me/.gemini/antigravity-cli/brain/id/p900_exec.py",
     );
     expect(useMesh.getState().fileOpenRequest?.initialDiff).toBeUndefined();
+  });
+
+  it("有改动的 Markdown 文件在 Diff 视图下显示「预览」与「源码」，不出现重复的「预览」按钮", async () => {
+    const md = testFile("README.md", "# 标题\n");
+    render(
+      <FilePreviewPane
+        sessionId="s1"
+        file={md}
+        gitStatus="M"
+        initialDiff={true}
+        fallbackDiff={"--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-# 旧\n+# 标题\n"}
+        onBack={() => undefined}
+        onRefresh={() => undefined}
+      />,
+    );
+    expect(screen.getAllByRole("button", { name: "预览" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "源码" })).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "Diff" })).toBeNull();
   });
 });

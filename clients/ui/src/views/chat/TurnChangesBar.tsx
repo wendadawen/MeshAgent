@@ -306,15 +306,17 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
                     <span className={styles.diffTag}>{openDiffFirst ? "Diff" : "查看"}</span>
                   </span>
                 </button>
-                <button
-                  type="button"
-                  className={styles.srcBtn}
-                  title={`查看源文件 ${file.path}`}
-                  aria-label={`查看源文件 ${file.path}`}
-                  onClick={() => openWorkspaceFile(sessionId, file.path)}
-                >
-                  <Icon name="file" size={13} />
-                </button>
+                {openDiffFirst ? (
+                  <button
+                    type="button"
+                    className={styles.srcBtn}
+                    title={`查看源文件 ${file.path}`}
+                    aria-label={`查看源文件 ${file.path}`}
+                    onClick={() => openWorkspaceFile(sessionId, file.path)}
+                  >
+                    <Icon name="file" size={13} />
+                  </button>
+                ) : null}
               </div>
             );
           })}

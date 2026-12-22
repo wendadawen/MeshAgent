@@ -143,11 +143,7 @@ export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) 
           onDismiss={close}
           className={styles.pop}
         >
-          <QuotaPopover
-            currentProvider={currentProvider}
-            currentModel={currentModel}
-            onClose={close}
-          />
+          <QuotaPopover currentProvider={currentProvider} currentModel={currentModel} />
         </Popover>
       ) : null}
     </div>

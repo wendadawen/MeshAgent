@@ -8,11 +8,10 @@ import { Popover } from "../../components/overlays";
 import { rename, selectSession } from "../../state/actions";
 import { registerBackHandler } from "../../state/back";
 import { formatResetIn, limit, tailPath, titleOf, tokens, VENDOR_NAME } from "../../state/format";
-import { usePrefs } from "../../state/prefs";
 import { useSession, useTriageSummary } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
-import { copyText, setNarrowView, togglePanel, togglePanelMaximized } from "../../state/ui";
+import { copyText, setNarrowView, togglePanel } from "../../state/ui";
 import { useDismiss, useNow } from "../hooks";
 import { resolveSessionQuota } from "./QuotaPopover";
 import { SessionInfo } from "./SessionInfo";
@@ -65,7 +64,7 @@ const ContextQuotaButton = memo(function ContextQuotaButton(props: {
       type="button"
       className={props.open ? `${styles.ctx} ${styles.ctxOn}` : styles.ctx}
       title={ctxTitle}
-      aria-label={`会话与额度，${ctxTitle}`}
+      aria-label={`会话信息，${ctxTitle}`}
       aria-expanded={props.open}
       onClick={props.onToggle}
     >
@@ -97,7 +96,6 @@ export const TopBar = memo(
     const [cancelTitleTick, setCancelTitleTick] = useState(0);
     const infoRef = useRef<HTMLDivElement>(null);
     const panelOpen = useMesh((s) => s.panels[session.id]?.open ?? false);
-    const panelMaximized = usePrefs((s) => s.panelMaximized);
     const triage = useTriageSummary(session.id);
     const parent = useSession(session.parent_id);
     const closeInfo = useCallback(() => setInfoOpen(false), []);
@@ -198,7 +196,7 @@ export const TopBar = memo(
               <Popover
                 placement="below-end"
                 mobileSheet
-                sheetTitle="会话与额度"
+                sheetTitle="会话信息"
                 onDismiss={closeInfo}
                 className={styles.info}
               >
@@ -215,15 +213,6 @@ export const TopBar = memo(
                 onClick={props.onToggleSearch}
               >
                 <Icon name="search" size={15} />
-              </IconButton>
-            ) : null}
-            {!props.narrow && panelOpen ? (
-              <IconButton
-                title={panelMaximized ? "还原工作区" : "最大化工作区"}
-                active={panelMaximized}
-                onClick={() => togglePanelMaximized(session.id)}
-              >
-                <Icon name={panelMaximized ? "collapseAll" : "maximize"} size={14} />
               </IconButton>
             ) : null}
             {props.narrow || !panelOpen ? (

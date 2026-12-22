@@ -78,19 +78,3 @@
   color: var(--color-text-4);
   white-space: nowrap;
 }
-
-.foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 6px 2px 2px;
-  border-top: 1px solid var(--color-line);
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .foot:hover {
-    color: var(--color-text);
-  }
-}

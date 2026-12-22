@@ -1,38 +1,22 @@
 // 设置页：左侧导航（Link / Hub / 关于）+ 右侧内容；窄屏为导航与内容两级页面。
 
 import { useEffect, useRef, useState } from "react";
-import { Icon, VendorMark, type IconName } from "../../components/Icon";
-import { QuotaBuckets } from "../../components/QuotaBuckets";
-import { Button, IconButton, Tag } from "../../components/controls";
+import { Icon, type IconName } from "../../components/Icon";
+import { IconButton } from "../../components/controls";
 import { registerBackHandler } from "../../state/back";
-import { clock, formatResetIn, VENDOR_NAME } from "../../state/format";
+import { VENDOR_NAME } from "../../state/format";
 import { useHubStatus } from "../../state/selectors";
 import { usePrefs, type ThemePref } from "../../state/prefs";
 import { useMesh } from "../../state/store";
-import type { ProviderQuota } from "../../state/types";
 import { useUpdater } from "../../state/updater";
-import { isBurnPaceFast } from "../chat/QuotaPopover";
-import { useQuotaLoader } from "../chat/useQuotaLoader";
-import { useNow } from "../hooks";
 import { AgentDetail, AgentsPage } from "./AgentPages";
 import { HubServicePage, LinksPage, NetworkPage } from "./HubPages";
 import { GeneralPage, HubsPage, NotifyPage } from "./LinkPages";
 import { AboutPage, McpPage } from "./MorePages";
-import { Card, EmptyRow, Group, Value } from "./parts";
-import moreStyles from "./MorePages.module.css";
 import navStyles from "./SettingsNav.module.css";
 
 type Page =
-  | "general"
-  | "notify"
-  | "hubs"
-  | "host"
-  | "links"
-  | "network"
-  | "agents"
-  | "usage"
-  | "mcp"
-  | "about";
+  "general" | "notify" | "hubs" | "host" | "links" | "network" | "agents" | "mcp" | "about";
 
 const LINK_PAGES: [Page, string, IconName][] = [
   ["general", "通用", "sliders"],
@@ -44,7 +28,6 @@ const HUB_PAGES: [Page, string, IconName][] = [
   ["links", "Link", "phone"],
   ["network", "网络", "globe"],
   ["agents", "Agents", "cpu"],
-  ["usage", "额度", "chart"],
   ["mcp", "外部 MCP", "plug"],
 ];
 const TITLES = Object.fromEntries(
@@ -192,8 +175,6 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
         return <NetworkPage />;
       case "agents":
         return <AgentsPage onOpen={setAgent} />;
-      case "usage":
-        return <UsagePage />;
       case "mcp":
         return <McpPage />;
       case "about":
@@ -246,81 +227,5 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
         </div>
       </div>
     </section>
-  );
-}
-
-function usageEmptyHint(q: ProviderQuota): string {
-  if (q.stale && !q.logged_in) {
-    return q.checked_at ? `同步失败 · 上次同步 ${clock(q.checked_at)}` : "同步失败，稍后重试";
-  }
-  if (!q.logged_in) return "未登录";
-  if (q.provider === "claude") return "首轮对话后同步";
-  return "暂无官方额度";
-}
-
-export function UsagePage() {
-  const quotas = useMesh((s) => s.quotas);
-  const { online, loading, reload } = useQuotaLoader({ onlyWhenEmpty: false });
-  const now = useNow(30_000);
-  const list = quotas.filter((q) => q.provider !== "mock" || quotas.length === 1);
-
-  return (
-    <>
-      <Group
-        title="实时额度"
-        extra={
-          <Button size="xs" disabled={!online || loading} onClick={() => void reload()}>
-            {loading ? "刷新中…" : "刷新"}
-          </Button>
-        }
-      />
-      {list.length === 0 ? (
-        <Card>
-          <EmptyRow>{loading ? "正在读取各 Agent 官方额度…" : "暂无额度数据"}</EmptyRow>
-        </Card>
-      ) : (
-        <div className={moreStyles.usageStack}>
-          {list.map((q) => (
-            <div key={q.provider} className={moreStyles.usageCard}>
-              <div className={moreStyles.usageHead}>
-                <VendorMark kind={q.provider} size="tile" />
-                <span className={moreStyles.usageTitle}>
-                  {VENDOR_NAME[q.provider]}
-                  {q.plan_label ? <Tag>{q.plan_label}</Tag> : null}
-                </span>
-                <Value tone={q.logged_in ? "ok" : "off"}>
-                  {q.stale && q.logged_in
-                    ? q.checked_at
-                      ? `上次同步 ${clock(q.checked_at)}`
-                      : "上次同步"
-                    : q.stale
-                      ? "同步失败"
-                      : q.logged_in
-                        ? "已登录"
-                        : "未登录"}
-                </Value>
-              </div>
-              {q.buckets.length > 0 ? (
-                <QuotaBuckets
-                  variant="page"
-                  zeroAt={0}
-                  lowAt={20}
-                  items={q.buckets.map((b, idx) => ({
-                    key: b.id ?? `${b.label}-${idx}`,
-                    label: b.label,
-                    remainingPercent: b.remaining_percent,
-                    resetText: formatResetIn(b.resets_at, now),
-                    detail: b.detail ?? null,
-                    paceWarn: isBurnPaceFast(b, now),
-                  }))}
-                />
-              ) : (
-                <div className={moreStyles.usageNote}>{usageEmptyHint(q)}</div>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-    </>
   );
 }

@@ -293,32 +293,24 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
       quotas: sampleQuotas(future),
     });
 
-    // 1. Gemini 模型会话通过顶栏单一上下文入口展示 Gemini 池 84%，不拿 Claude 池 0% 误报，点开可见全厂商官方额度
+    // 1. Gemini 模型会话通过顶栏上下文入口的悬停提示展示 Gemini 池 84%，弹层仅展示会话信息不重复塞官方额度
     const view = render(
       <TopBar session={geminiSession} narrow={false} collapsed={false} onExpand={() => {}} />,
     );
-    const ctxBtn = view.container.querySelector('button[aria-label^="会话与额度"]');
+    const ctxBtn = view.container.querySelector('button[aria-label^="会话信息"]');
     expect(ctxBtn).not.toBeNull();
     expect(ctxBtn?.getAttribute("title")).toContain("Gemini 剩余 84%");
     expect(view.container.textContent).not.toContain("Gemini84%");
     if (ctxBtn) fireEvent.click(ctxBtn);
-    expect(document.body.textContent).toContain("官方额度");
-    expect(document.body.textContent).toContain("剩余 36%");
-
-    const fullBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("查看官方额度"),
-    );
-    expect(fullBtn).toBeDefined();
-    if (fullBtn) fireEvent.click(fullBtn);
-    expect(useMesh.getState().mode).toBe("settings");
-    expect(useMesh.getState().settingsPage).toBe("usage");
+    expect(document.body.textContent).toContain("上下文与会话");
+    expect(document.body.textContent).not.toContain("官方额度");
     view.unmount();
 
     // 2. Claude 模型会话池子归零但 Gemini/其他厂商有余量时，单一入口提示已用尽且其他可用
     const view2 = render(
       <TopBar session={claudeSession} narrow={false} collapsed={false} onExpand={() => {}} />,
     );
-    const zeroBtn = view2.container.querySelector('button[aria-label^="会话与额度"]');
+    const zeroBtn = view2.container.querySelector('button[aria-label^="会话信息"]');
     expect(zeroBtn).not.toBeNull();
     expect(zeroBtn?.getAttribute("title")).toContain("已用尽 · 其他可用");
     view2.unmount();

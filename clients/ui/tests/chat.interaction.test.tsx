@@ -17,7 +17,7 @@ import { Composer } from "../src/views/composer/Composer";
 import { AgentDetail } from "../src/views/settings/AgentPages";
 import { Delegation } from "../src/views/settings/Delegation";
 import { McpPage } from "../src/views/settings/MorePages";
-import { UsagePage } from "../src/views/settings/SettingsView";
+import { QuotaPopover } from "../src/views/chat/QuotaPopover";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { SessionRow, toneOf } from "../src/views/sidebar/SessionRow";
 import { testConnectedState, testLink } from "./fixtures/bridge";
@@ -166,7 +166,7 @@ describe("ChatView & Sidebar core interactions", () => {
       ],
     });
     try {
-      const view = render(<UsagePage />);
+      const view = render(<QuotaPopover currentProvider="agy" currentModel="gemini-2.5-pro" />);
       const text = view.container.textContent ?? "";
       for (const expected of [
         "剩余 84%",

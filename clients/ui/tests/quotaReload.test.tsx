@@ -8,7 +8,6 @@ import type { ProviderQuota } from "../src/protocol";
 import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { isBurnPaceFast, QuotaPopover, resolveSessionQuota } from "../src/views/chat/QuotaPopover";
-import { UsagePage } from "../src/views/settings/SettingsView";
 import { testConnectedState, testServerInfo } from "./fixtures/bridge";
 
 const connected = testConnectedState("h1", "Hub", {
@@ -79,19 +78,9 @@ describe("额度补拉与告警阈值", () => {
     await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
   });
 
-  it("额度页离线不拉取，连上后补拉", async () => {
-    const refresh = vi.spyOn(hubActions, "refreshQuotas").mockResolvedValue(undefined);
-    useMesh.setState({ quotas: [], connection: disconnected });
-    render(<UsagePage />);
-    expect(refresh).not.toHaveBeenCalled();
-    act(() => useMesh.setState({ connection: connected }));
-    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
-  });
-
-  it("额度页 0% 与弹层 5% 使用各自的错误色阈值", () => {
+  it("QuotaBuckets 按各自 zeroAt / lowAt 阈值着色并支持无百分比详情", () => {
     const low = render(
       <QuotaBuckets
-        variant="page"
         zeroAt={0}
         lowAt={20}
         items={[{ key: "a", label: "套餐", remainingPercent: 5, resetText: null }]}
@@ -102,7 +91,6 @@ describe("额度补拉与告警阈值", () => {
 
     const zero = render(
       <QuotaBuckets
-        variant="compact"
         zeroAt={5}
         lowAt={20}
         items={[{ key: "a", label: "套餐", remainingPercent: 5, resetText: null }]}

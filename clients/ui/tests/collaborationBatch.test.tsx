@@ -333,8 +333,8 @@ describe("协作批次聚焦、历史收纳与单项停止", () => {
     // 顶栏不再渲染独立的「子会话（4）」突兀胶囊。
     expect(screen.queryByRole("button", { name: /子会话（4）/ })).toBeNull();
 
-    // 从「会话与额度」弹层里的「子会话 · 4 项」直达右侧工作区「协作」标签查看全部历史子会话。
-    fireEvent.click(screen.getByRole("button", { name: /会话与额度/ }));
+    // 从「会话信息」弹层里的「子会话 · 4 项」直达右侧工作区「协作」标签查看全部历史子会话。
+    fireEvent.click(screen.getByRole("button", { name: /会话信息/ }));
     fireEvent.click(screen.getByRole("button", { name: "4 项" }));
     const list = await screen.findByRole("list", { name: "子会话列表" });
     const row = list.querySelector('[data-collab-child="s-collab-1"]');

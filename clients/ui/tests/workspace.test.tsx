@@ -8,7 +8,7 @@ import { Markdown } from "../src/components/Markdown";
 import * as workspace from "../src/state/workspace";
 import { useMesh } from "../src/state/store";
 import { HubServicePage } from "../src/views/settings/HubPages";
-import { UsagePage } from "../src/views/settings/SettingsView";
+import { QuotaPopover } from "../src/views/chat/QuotaPopover";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { GitTab } from "../src/views/workspace/GitTab";
 import { TasksTab } from "../src/views/workspace/TasksTab";
@@ -284,7 +284,7 @@ describe("工作区套件、提问卡片与服务日志", () => {
     await findByText(/MeshAgent Hub 已启动/);
   });
 
-  it("UsagePage 经真实 bridge 首载与手动刷新，展示加载态且不发送排行请求", async () => {
+  it("QuotaPopover 经真实 bridge 首载与手动刷新，展示加载态且不发送排行请求", async () => {
     useMesh.setState({ quotas: [] });
     const rawInvoke = bridge!.invoke.bind(bridge);
     let release: (() => void) | null = null;
@@ -297,7 +297,7 @@ describe("工作区套件、提问卡片与服务日志", () => {
       return rawInvoke(hubId, cmd);
     });
     try {
-      const view = render(<UsagePage />);
+      const view = render(<QuotaPopover currentProvider="codex" currentModel="gpt-5" />);
       await view.findByText("正在读取各 Agent 官方额度…");
       expect((view.getByRole("button", { name: "刷新中…" }) as HTMLButtonElement).disabled).toBe(
         true,

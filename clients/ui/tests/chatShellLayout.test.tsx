@@ -376,7 +376,7 @@ describe("P1-3 & P2-1/P2-2: SessionInfo 实时同步、原生剪贴板、非 Mac
     useMesh.setState({ sessions: [s1], activeId: s1.id });
 
     render(<TopBar session={s1} narrow={false} collapsed={false} onExpand={() => {}} />);
-    fireEvent.click(screen.getByRole("button", { name: /会话与额度/ }));
+    fireEvent.click(screen.getByRole("button", { name: /会话信息/ }));
     const compactBtn = screen.getByRole("button", { name: "压缩上下文" }) as HTMLButtonElement;
     expect(compactBtn.disabled).toBe(false);
 

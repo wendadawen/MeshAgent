@@ -356,20 +356,11 @@ export function FilePreviewPane(props: {
         onExitFullscreen={() => setFullscreen(false)}
         onEnterFullscreen={() => setFullscreen(true)}
         onSelectDir={props.onSelectDir ? handleSelectDir : undefined}
-        onToggleDiff={() => {
+        onSetViewMode={(next) => {
           setDiffAutoOpened(false);
           setDiffFallbackNotice(false);
-          if (viewMode === "diff") {
-            setViewMode(hasRichPreview && !targetLine ? "preview" : "source");
-          } else {
-            closeSearch();
-            setViewMode("diff");
-          }
-        }}
-        onToggleRichPreview={() => {
-          const next = viewMode === "preview" ? "source" : "preview";
+          if (next !== "source") closeSearch();
           setViewMode(next);
-          if (next === "preview") closeSearch();
         }}
         onTogglePrettyJson={() => setPrettyJson((v) => !v)}
         onToggleSearch={() => {

@@ -1,4 +1,4 @@
-// 官方额度桶的纯展示。调用方传入已格式化文案，并各自指定剩余百分比告警阈值。
+// 官方额度桶的纯展示。调用方传入已格式化文案，支持百分比、倒计时、余额详情与不可用态。
 
 import { ProgressBar } from "./controls";
 import styles from "./QuotaBuckets.module.css";
@@ -21,48 +21,15 @@ function pctClass(rem: number, zeroAt: number, lowAt: number): string | undefine
 
 export function QuotaBuckets(props: {
   items: QuotaBucketItem[];
-  /** 剩余百分比小于等于该值时使用错误色。额度页为 0，会话弹层为 5。 */
+  /** 剩余百分比小于等于该值时使用错误色。 */
   zeroAt: number;
   /** 剩余百分比小于等于该值时使用警告色，并传给进度条。 */
   lowAt: number;
-  variant: "page" | "compact";
 }) {
-  if (props.variant === "page") {
-    return (
-      <div className={styles.page}>
-        {props.items.map((item) => {
-          const rem = item.remainingPercent;
-          return (
-            <div key={item.key} className={styles.pageItem}>
-              <div className={styles.pageRow}>
-                <span className={styles.pageLabel}>{item.label}</span>
-                <span className={styles.pageMeta}>
-                  {rem !== null ? (
-                    <span className={pctClass(rem, props.zeroAt, props.lowAt)}>剩余 {rem}%</span>
-                  ) : (
-                    <span className={styles.na}>暂不适用</span>
-                  )}
-                  {item.paceWarn && rem !== null && rem > 0 ? (
-                    <span className={styles.paceWarn}>偏快</span>
-                  ) : null}
-                  {item.resetText ? <span className={styles.na}>{item.resetText}</span> : null}
-                </span>
-              </div>
-              {rem !== null ? (
-                <ProgressBar percent={rem} variant="meter" tone="remaining" warnAt={props.lowAt} />
-              ) : null}
-              {item.detail ? <div className={styles.detail}>{item.detail}</div> : null}
-            </div>
-          );
-        })}
-      </div>
-    );
-  }
-
   return (
     <div className={styles.compact}>
       {props.items.map((item) => {
-        const rem = item.remainingPercent ?? 0;
+        const rem = item.remainingPercent;
         return (
           <div key={item.key} className={styles.compactItem}>
             <div className={styles.compactRow}>
@@ -70,11 +37,20 @@ export function QuotaBuckets(props: {
                 {item.label}
               </span>
               <span className={styles.compactMeta}>
-                {item.paceWarn && rem > 0 ? <span className={styles.paceWarn}>偏快</span> : null}
-                <span className={pctClass(rem, props.zeroAt, props.lowAt)}>剩余 {rem}%</span>
+                {item.paceWarn && rem !== null && rem > 0 ? (
+                  <span className={styles.paceWarn}>偏快</span>
+                ) : null}
+                {rem !== null ? (
+                  <span className={pctClass(rem, props.zeroAt, props.lowAt)}>剩余 {rem}%</span>
+                ) : (
+                  <span className={styles.na}>暂不适用</span>
+                )}
               </span>
             </div>
-            <ProgressBar percent={rem} variant="meter" tone="remaining" warnAt={props.lowAt} />
+            {rem !== null ? (
+              <ProgressBar percent={rem} variant="meter" tone="remaining" warnAt={props.lowAt} />
+            ) : null}
+            {item.detail ? <div className={styles.detail}>{item.detail}</div> : null}
             {item.resetText ? <div className={styles.reset}>{item.resetText}</div> : null}
           </div>
         );

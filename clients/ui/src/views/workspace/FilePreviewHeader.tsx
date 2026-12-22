@@ -35,8 +35,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   onExitFullscreen: () => void;
   onEnterFullscreen: () => void;
   onSelectDir?: (dirPath: string) => void;
-  onToggleDiff: () => void;
-  onToggleRichPreview: () => void;
+  onSetViewMode: (mode: "preview" | "source" | "diff") => void;
   onTogglePrettyJson: () => void;
   onToggleSearch: () => void;
   onRefresh: () => void;
@@ -67,18 +66,23 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
         </span>
       ) : null}
       {props.truncated ? <span className={chrome.miniChip}>已截断</span> : null}
-      {props.canDiff ? (
-        <Button
-          size="xs"
-          variant={props.viewMode === "diff" ? "primary" : "ghost"}
-          onClick={props.onToggleDiff}
-        >
-          {props.viewMode === "diff" ? (props.hasRichPreview ? "预览" : "源码") : "Diff"}
+      {props.canDiff && props.viewMode !== "diff" ? (
+        <Button size="xs" variant="ghost" onClick={() => props.onSetViewMode("diff")}>
+          Diff
         </Button>
       ) : null}
-      {props.hasRichPreview ? (
-        <Button size="xs" onClick={props.onToggleRichPreview}>
-          {props.viewMode === "preview" ? "源码" : "预览"}
+      {props.hasRichPreview && props.viewMode !== "preview" ? (
+        <Button size="xs" onClick={() => props.onSetViewMode("preview")}>
+          预览
+        </Button>
+      ) : null}
+      {(props.canDiff || props.hasRichPreview) && props.viewMode !== "source" ? (
+        <Button
+          size="xs"
+          variant={props.viewMode === "diff" && !props.hasRichPreview ? "primary" : "ghost"}
+          onClick={() => props.onSetViewMode("source")}
+        >
+          源码
         </Button>
       ) : null}
       {props.isJson && props.viewMode !== "diff" ? (

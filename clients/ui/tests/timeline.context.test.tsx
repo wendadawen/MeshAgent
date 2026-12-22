@@ -1,6 +1,6 @@
 // 时间线跨页缝合、上下文长度变化序列与曲线图组件测试。
 
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { ContextChart } from "../src/components/ContextChart";
 import { ToolCard } from "../src/components/ToolCard";
@@ -402,7 +402,7 @@ describe("timeline contextHistory & cross-page stitching", () => {
     }
   });
 
-  it("TopBar 合并额度与上下文为单一入口胶囊，展开统一呈现「上下文与会话」与「官方额度」", () => {
+  it("TopBar 会话信息入口仅展示「上下文与会话」避免与侧栏额度卡重复，同时保留顶栏低额度悬停提示", () => {
     const mkSession = (over: Partial<Session>) =>
       testSession({
         id: "s-top",
@@ -432,31 +432,21 @@ describe("timeline contextHistory & cross-page stitching", () => {
     // 顶栏不再出现独立的额度胶囊文字
     expect(view.container.textContent).not.toContain("Gemini84%");
     expect(view.container.textContent).not.toContain("额度");
-    const entryBtn = screen.getByRole("button", { name: /会话与额度/ });
+    const entryBtn = screen.getByRole("button", { name: /会话信息/ });
     expect(entryBtn.textContent).toContain("126.5k / 1M");
 
-    // 点击单一入口展开弹层，包含「上下文与会话」与「官方额度」两区
+    // 点击入口展开弹层，专注展示「上下文与会话」，不再重复内嵌官方额度区块
     fireEvent.click(entryBtn);
     const ctxSection = screen.getByRole("region", { name: "上下文与会话" });
     expect(ctxSection.textContent).toContain("126.5k / 1M");
-    const quotaSection = screen.getByRole("region", { name: "官方额度" });
-    expect(quotaSection.textContent).toContain("Antigravity");
-    expect(quotaSection.textContent).toContain("剩余 84%");
-    expect(quotaSection.textContent).toContain("Codex");
-    expect(quotaSection.textContent).toContain("剩余 36%");
-    // 未登录的非当前厂商不挤占弹层空间
-    expect(quotaSection.textContent).not.toContain("Claude Code");
-
-    fireEvent.click(within(quotaSection).getByRole("button", { name: "查看官方额度" }));
-    expect(useMesh.getState().mode).toBe("settings");
-    expect(useMesh.getState().settingsPage).toBe("usage");
+    expect(screen.queryByRole("region", { name: "官方额度" })).toBeNull();
     view.unmount();
 
     // 当前模型额度用尽但其他可用时：仍保持单一胶囊，用提示与警示点标识
     const depletedView = render(
       <TopBar session={claudeOnAgy} narrow={false} collapsed={false} onExpand={() => {}} />,
     );
-    const depletedBtn = screen.getByRole("button", { name: /会话与额度/ });
+    const depletedBtn = screen.getByRole("button", { name: /会话信息/ });
     expect(depletedBtn.getAttribute("title")).toContain("已用尽 · 其他可用");
     expect(depletedBtn.textContent).toContain("126.5k / 1M");
     expect(depletedView.container.textContent).not.toContain("当前0%");

@@ -279,7 +279,7 @@ describe("搜索与筛选能力", () => {
       ],
     });
     const { getAllByText, getByText } = render(
-      <QuotaPopover currentProvider="agy" currentModel="gemini-3" onClose={() => {}} />,
+      <QuotaPopover currentProvider="agy" currentModel="gemini-3" />,
     );
     // 厂商标题与重复 plan_label 去重后只出现一次 "Antigravity"
     expect(getAllByText("Antigravity").length).toBe(1);

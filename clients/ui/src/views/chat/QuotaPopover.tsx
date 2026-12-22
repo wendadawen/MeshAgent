@@ -6,7 +6,6 @@ import { Button, Tag } from "../../components/controls";
 import { clock, formatResetIn, VENDOR_NAME } from "../../state/format";
 import { useMesh } from "../../state/store";
 import type { ProviderKind, ProviderQuota, QuotaBucket } from "../../state/types";
-import { openSettings } from "../../state/ui";
 import { useNow } from "../hooks";
 import { useQuotaLoader } from "./useQuotaLoader";
 import styles from "./QuotaPopover.module.css";
@@ -143,22 +142,16 @@ function fallbackSummary(q: ProviderQuota): string {
     return q.checked_at ? `同步失败 · 上次 ${clock(q.checked_at)}` : "同步失败，暂未获取";
   }
   if (!q.logged_in) return "未登录";
-  return q.provider === "claude" ? "对话后获取" : "暂无官方数据";
+  return q.provider === "claude" ? "首轮对话后同步" : "暂无官方额度";
 }
 
-export function QuotaPopover(props: {
-  currentProvider: ProviderKind;
-  currentModel: string;
-  onClose?: () => void;
-}) {
+export function QuotaPopover(props: { currentProvider: ProviderKind; currentModel: string }) {
   const quotas = useMesh((s) => s.quotas);
   const { online, loading, reload } = useQuotaLoader({ onlyWhenEmpty: true });
   const now = useNow(30_000);
 
   const raw = quotas.filter((q) => q.provider !== "mock" || quotas.length === 1);
-  // 优先展示当前会话厂商、已登录或保留了 stale 缓存的厂商；全部未登录时回退原始列表。
-  const visible = raw.filter((q) => q.provider === props.currentProvider || q.logged_in || q.stale);
-  const list = [...(visible.length > 0 ? visible : raw)].sort((a, b) =>
+  const list = [...raw].sort((a, b) =>
     a.provider === props.currentProvider ? -1 : b.provider === props.currentProvider ? 1 : 0,
   );
 
@@ -172,20 +165,21 @@ export function QuotaPopover(props: {
         </Button>
       </div>
       {list.length === 0 ? (
-        <div className={styles.empty}>{loading ? "读取中…" : "暂无额度数据"}</div>
+        <div className={styles.empty}>
+          {loading ? "正在读取各 Agent 官方额度…" : "暂无额度数据"}
+        </div>
       ) : (
         <div className={styles.list}>
           {list.map((q) => {
-            const rawOfficial = q.buckets.filter((b) => b.remaining_percent !== null);
             const active = q.provider === props.currentProvider;
-            const official =
+            const buckets =
               active && (q.provider === "agy" || q.provider === "claude")
-                ? [...rawOfficial].sort((a, b) => {
+                ? [...q.buckets].sort((a, b) => {
                     const am = matchesModelPool(q.provider, props.currentModel, a) ? 0 : 1;
                     const bm = matchesModelPool(q.provider, props.currentModel, b) ? 0 : 1;
                     return am - bm;
                   })
-                : rawOfficial;
+                : q.buckets;
             return (
               <div
                 key={q.provider}
@@ -205,16 +199,16 @@ export function QuotaPopover(props: {
                     </span>
                   ) : null}
                 </div>
-                {official.length > 0 ? (
+                {buckets.length > 0 ? (
                   <QuotaBuckets
-                    variant="compact"
                     zeroAt={5}
                     lowAt={20}
-                    items={official.map((b) => ({
-                      key: bucketIdentity(b),
+                    items={buckets.map((b, idx) => ({
+                      key: `${bucketIdentity(b)}:${idx}`,
                       label: b.label,
                       remainingPercent: b.remaining_percent,
                       resetText: formatResetIn(b.resets_at, now),
+                      detail: b.detail ?? null,
                       paceWarn: isBurnPaceFast(b, now),
                     }))}
                   />
@@ -226,17 +220,6 @@ export function QuotaPopover(props: {
           })}
         </div>
       )}
-      <button
-        type="button"
-        className={styles.foot}
-        onClick={() => {
-          props.onClose?.();
-          openSettings("usage");
-        }}
-      >
-        <span>查看官方额度</span>
-        <Icon name="chevR" size={13} />
-      </button>
     </section>
   );
 }
