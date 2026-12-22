@@ -46,6 +46,7 @@ import { expectReply, runEpoch } from "./rpc";
 import { isStatusBusy } from "./selectors";
 import { ensureLoaded, loadEarlier, retryLoadSession } from "./sessionLoad";
 import { reorderPinned } from "./sessionOps";
+import { markSessionRead as markSessionReadCore } from "./sessionRead";
 import { touchTimeline } from "./timelineCache";
 import { recordLocalSessionCreated, toast, upsertFreshSession, useMesh } from "./store";
 import type { Draft, QueuedMessage } from "./types";
@@ -122,29 +123,9 @@ function isBusy(sessionId: string): boolean {
   return isStatusBusy(useMesh.getState().sessions.find((s) => s.id === sessionId)?.status);
 }
 
-const markingRead = new Set<string>();
-
-/** 标记会话已读并实时同步到 Hub（乐观消除本地未读态，并广播至其余已连接端）。 */
-export async function markSessionRead(sessionId: string) {
-  const s = useMesh.getState();
-  const target = s.sessions.find((x) => x.id === sessionId);
-  if (!target?.unread || s.connection.state !== "connected" || document.hidden) return;
-  const epoch = currentHubEpoch();
-  await withLock(markingRead, `${epoch}:${sessionId}`, undefined, async () => {
-    useMesh.setState((cur) => ({
-      sessions: cur.sessions.map((x) => (x.id === sessionId ? { ...x, unread: false } : x)),
-    }));
-    try {
-      await invoke({ type: "mark_session_read", session_id: sessionId });
-    } catch {
-      // 断线或只读端静默忽略，重连后会以 Hub 最新状态为准
-      if (isHubEpoch(epoch)) {
-        useMesh.setState((cur) => ({
-          sessions: cur.sessions.map((x) => (x.id === sessionId ? { ...x, unread: true } : x)),
-        }));
-      }
-    }
-  });
+/** 标记会话已读并实时同步到 Hub（统一经 connection.invoke 发出，便于测试与连接层拦截）。 */
+export function markSessionRead(sessionId: string, options?: { allowHidden?: boolean }) {
+  return markSessionReadCore(sessionId, { ...options, invokeFn: invoke });
 }
 
 export function selectSession(sessionId: string) {

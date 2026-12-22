@@ -57,7 +57,6 @@ interface HubFixture {
 }
 
 const NO_MUTATION_CMDS = new Set([
-  "mark_session_read",
   "respond_approval",
   "respond_question",
   "send_message",
@@ -313,7 +312,15 @@ describe("通知点击定位与跨主机导航", () => {
     const mutations = h.invoked.filter(({ command }) => NO_MUTATION_CMDS.has(command.type));
     expect(mutations).toHaveLength(0);
 
-    // 重连不重放点击；用户在当前对话主动操作才触发一次已读。
+    // 点通知进入未读会话 s1 与 s-done 时各自立消未读绿点（并发 get_session 旧快照不得把绿点覆写回来），重连与后续交互不重复发已读请求。
+    expect(useMesh.getState().sessions.find((s) => s.id === "s1")?.unread).toBe(false);
+    expect(useMesh.getState().sessions.find((s) => s.id === "s-done")?.unread).toBe(false);
+    expect(
+      h.invoked
+        .filter(({ command }) => command.type === "mark_session_read")
+        .map(({ command }) => (command.type === "mark_session_read" ? command.session_id : "")),
+    ).toEqual(["s1", "s-done"]);
+
     box.scrollTop = 90;
     act(() => {
       h.emit({
@@ -329,7 +336,7 @@ describe("通知点击定位与跨主机导航", () => {
     });
     expect(box.scrollTop).toBe(90);
     fireEvent.pointerDown(screen.getByText("审批后最终答复"));
-    expect(h.invoked.filter(({ command }) => command.type === "mark_session_read")).toHaveLength(1);
+    expect(h.invoked.filter(({ command }) => command.type === "mark_session_read")).toHaveLength(2);
     rectSpy.mockRestore();
   });
 

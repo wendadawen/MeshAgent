@@ -33,7 +33,11 @@ import {
 import { clamp, useDismiss, useDragSize } from "../hooks";
 import { Attachments } from "./ComposerParts";
 import { ComposerActions, sameComposerSession, useActionCooldown } from "./ComposerActions";
-import { addComposerImages, insertClipboardTextAndImages } from "./composerImages";
+import {
+  addComposerImages,
+  insertClipboardTextAndImages,
+  useSingleImagePicker,
+} from "./composerImages";
 import {
   applyAtMention,
   detectAtMention,
@@ -332,6 +336,7 @@ export const Composer = memo(
         modelName: model?.label ?? activeModel,
       });
     };
+    const { picking, openPicker, onInputChange } = useSingleImagePicker(file, addImages);
 
     const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
       if (archived) return;
@@ -481,7 +486,7 @@ export const Composer = memo(
           <div className={styles.ctl}>
             <div className={styles.tools}>
               <IconButton
-                disabled={archived || !imagesOk}
+                disabled={archived || !imagesOk || picking}
                 title={
                   archived
                     ? "已归档会话"
@@ -489,7 +494,7 @@ export const Composer = memo(
                       ? "添加图片"
                       : `${model?.label ?? activeModel} 不支持图片`
                 }
-                onClick={() => file.current?.click()}
+                onClick={openPicker}
               >
                 <Icon name="image" size={16} />
               </IconButton>
@@ -499,10 +504,7 @@ export const Composer = memo(
                 accept="image/*"
                 multiple
                 hidden
-                onChange={(e) => {
-                  addImages(Array.from(e.target.files ?? []));
-                  e.target.value = "";
-                }}
+                onChange={onInputChange}
               />
               <div className={styles.modelAnchor} ref={modelRef}>
                 <button

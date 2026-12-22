@@ -1,5 +1,6 @@
-// 输入舱图片附件校验、读取与按会话串行合并队列（从 Composer.tsx 拆出以保持体量精简）。
+// 输入舱图片附件校验、读取、单次选择器防重入与按会话串行合并队列（从 Composer.tsx 拆出以保持体量精简）。
 
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type RefObject } from "react";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { toast, useMesh } from "../../state/store";
 import type { ImageAttachment } from "../../state/types";
@@ -173,4 +174,100 @@ export function addComposerImages(opts: {
       setDraft(sessionId, { ...latest, images: merged });
     }
   });
+}
+
+const PICKER_NO_BLUR_FALLBACK_MS = 800;
+const PICKER_FOCUS_SETTLE_MS = 300;
+
+/** 防止连续点击图片按钮把多次系统相册/文件选择器排进队列；选完、取消或切回前台后自动解锁不卡死。 */
+export function useSingleImagePicker(
+  inputRef: RefObject<HTMLInputElement | null>,
+  onPickFiles: (files: File[]) => void,
+) {
+  const [picking, setPicking] = useState(false);
+  const busyRef = useRef(false);
+  const sawBackgroundRef = useRef(false);
+  const noBlurTimerRef = useRef<number | null>(null);
+  const settleTimerRef = useRef<number | null>(null);
+  const cleanupRef = useRef<(() => void) | null>(null);
+  const onPickRef = useRef(onPickFiles);
+  onPickRef.current = onPickFiles;
+
+  const release = useCallback(() => {
+    if (noBlurTimerRef.current !== null) {
+      window.clearTimeout(noBlurTimerRef.current);
+      noBlurTimerRef.current = null;
+    }
+    if (settleTimerRef.current !== null) {
+      window.clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = null;
+    }
+    cleanupRef.current?.();
+    cleanupRef.current = null;
+    sawBackgroundRef.current = false;
+    if (busyRef.current) {
+      busyRef.current = false;
+      setPicking(false);
+    }
+  }, []);
+
+  useEffect(() => release, [release]);
+
+  const openPicker = useCallback(() => {
+    const el = inputRef.current;
+    if (busyRef.current || !el) return;
+    busyRef.current = true;
+    sawBackgroundRef.current = false;
+    setPicking(true);
+
+    const markBackground = () => {
+      sawBackgroundRef.current = true;
+      if (noBlurTimerRef.current !== null) {
+        window.clearTimeout(noBlurTimerRef.current);
+        noBlurTimerRef.current = null;
+      }
+      if (settleTimerRef.current !== null) {
+        window.clearTimeout(settleTimerRef.current);
+        settleTimerRef.current = null;
+      }
+    };
+    const scheduleSettleRelease = () => {
+      if (!sawBackgroundRef.current || !busyRef.current) return;
+      if (settleTimerRef.current !== null) window.clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = window.setTimeout(release, PICKER_FOCUS_SETTLE_MS);
+    };
+    const onVisibility = () => {
+      if (document.hidden) markBackground();
+      else scheduleSettleRelease();
+    };
+
+    el.addEventListener("cancel", release, { once: true });
+    window.addEventListener("blur", markBackground);
+    window.addEventListener("focus", scheduleSettleRelease);
+    document.addEventListener("visibilitychange", onVisibility);
+    cleanupRef.current = () => {
+      el.removeEventListener("cancel", release);
+      window.removeEventListener("blur", markBackground);
+      window.removeEventListener("focus", scheduleSettleRelease);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+
+    noBlurTimerRef.current = window.setTimeout(() => {
+      if (!sawBackgroundRef.current) release();
+    }, PICKER_NO_BLUR_FALLBACK_MS);
+
+    el.click();
+  }, [inputRef, release]);
+
+  const onInputChange = useCallback(
+    (e: ChangeEvent<HTMLInputElement>) => {
+      release();
+      const files = Array.from(e.target.files ?? []);
+      e.target.value = "";
+      if (files.length > 0) onPickRef.current(files);
+    },
+    [release],
+  );
+
+  return { picking, openPicker, onInputChange };
 }

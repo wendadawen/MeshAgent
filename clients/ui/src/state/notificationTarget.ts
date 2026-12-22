@@ -4,6 +4,8 @@ import type { NotifyKind, NotifyTarget } from "../bridge/interface";
 import { stashCurrentNewChat } from "./drafts";
 import { toError } from "./errors";
 import { cleanId } from "./format";
+import { dismissNotifyToastsForSession } from "./notifyToast";
+import { markSessionRead } from "./sessionRead";
 import { useMesh } from "./store";
 
 const VALID_KINDS = new Set<NotifyKind>(["done", "failed", "approval", "question"]);
@@ -284,7 +286,8 @@ function resolvePendingOnCurrentHub(cur: PendingTarget, allowListFallback: boole
     return null;
   }
   pending = null;
-  // 纯导航：复用 ChatView 既有加载与滚动逻辑，不标已读、不改草稿、不自动审批或发言。
+  // 点击通知主动进入目标会话时与侧栏点选一致：撤回该会话通知条并标已读，绝不自动审批、提问或发言。
+  dismissNotifyToastsForSession(target.hubId, session.id);
   useMesh.setState((s) => ({
     ...stashCurrentNewChat(s),
     activeId: session.id,
@@ -296,6 +299,7 @@ function resolvePendingOnCurrentHub(cur: PendingTarget, allowListFallback: boole
     lightbox: null,
     notificationTarget: { ...target, id, sessionId: session.id },
   }));
+  void markSessionRead(session.id, { allowHidden: true });
   return session.id;
 }
 

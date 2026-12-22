@@ -11,11 +11,13 @@ import {
 } from "react";
 import { observeElementResize, useCopyFeedback } from "./asyncHooks";
 import { DiffLines } from "./DiffLines";
+import { parseUnifiedDiff, type ParsedDiffLine } from "./diffParser";
 import { Icon, type IconName } from "./Icon";
 import styles from "./ToolCard.module.css";
 
 const PREVIEW_CHARS = 2000;
 const PREVIEW_CMD_CHARS = 2000;
+const PREVIEW_DIFF_LINES = 7;
 const EXPAND_STEP_CHARS = 20_000;
 const COLORIZE_MAX_CHARS = 20_000;
 const COLORIZE_MAX_LINES = 400;
@@ -42,6 +44,38 @@ function guessDiffFilePath(command: string): string {
   if (!firstLine || firstLine.length > 240 || /[\s|;&<>`"'$()]/.test(firstLine)) return "";
   return firstLine.includes("/") || firstLine.includes(".") ? firstLine : "";
 }
+
+interface DiffPreviewData {
+  added: number;
+  removed: number;
+  lines: ParsedDiffLine[];
+  remaining: number;
+}
+
+/** 为代码修改工具提取默认展开的一小段核心 Diff（聚焦首个增删变更并保留 1 行前导上下文）。 */
+function buildDiffPreview(diff: string, filePath: string): DiffPreviewData | null {
+  const blocks = parseUnifiedDiff(diff, filePath);
+  if (blocks.length === 0) return null;
+  let added = 0;
+  let removed = 0;
+  let totalCodeLines = 0;
+  let primaryLines: ParsedDiffLine[] = [];
+
+  for (const b of blocks) {
+    added += b.added;
+    removed += b.removed;
+    const codeLines = b.lines.filter((l) => l.kind !== "meta" && l.kind !== "hunk");
+    totalCodeLines += codeLines.length;
+    if (primaryLines.length === 0 && codeLines.length > 0) primaryLines = codeLines;
+  }
+  if (primaryLines.length === 0) return null;
+
+  const firstChangeIdx = primaryLines.findIndex((l) => l.kind === "add" || l.kind === "del");
+  const start = firstChangeIdx > 0 ? firstChangeIdx - 1 : 0;
+  const lines = primaryLines.slice(start, start + PREVIEW_DIFF_LINES);
+  const remaining = Math.max(0, totalCodeLines - lines.length);
+  return { added, removed, lines, remaining };
+}
 /** 折叠顶栏单行摘要上限：避免超长单行命令（如 base64 上传脚本）触发 macOS WebKit ellipsis 布局溢出变空白。 */
 const HEAD_SUMMARY_CHARS = 240;
 
@@ -60,7 +94,8 @@ const KINDS: { match: RegExp; label: string; prompt: string; icon: IconName }[] 
   { match: /^(shell|execute|bash|terminal|command)$/i, label: "终端", prompt: "$", icon: "cpu" },
   { match: /^(read|view|cat|ls)$/i, label: "读取", prompt: "›", icon: "folder" },
   {
-    match: /^(edit|write|multiedit|notebookedit|delete|move|patch)$/i,
+    match:
+      /^(?:edit|write|edit_file|write_file|create_file|delete_file|update_file|replace_file_content|multi_replace_file_content|str_replace_editor|multiedit|notebookedit|delete|move|patch|apply_patch|file_change)$/i,
     label: "编辑",
     prompt: "±",
     icon: "compose",
@@ -93,7 +128,10 @@ function commandOf(input: string): string {
   } else if (unwrapped.length >= 2 && unwrapped.startsWith('"') && unwrapped.endsWith('"')) {
     unwrapped = unwrapped.slice(1, -1).replace(/\\"/g, '"');
   }
-  const rest = unwrapped.replace(/^(?:Read|Edit|Write|Delete|Move|Find|Grep|Search|Fetch)\s+/, "");
+  const rest = unwrapped.replace(
+    /^(?:Read|Edit|Write|Create|Update|Delete|Move|Find|Grep|Search|Fetch)(?:\s+File)?\s+/i,
+    "",
+  );
   return rest || unwrapped;
 }
 
@@ -132,6 +170,7 @@ export const ToolCard = memo(function ToolCard(props: {
   onToggle?: () => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [previewDismissed, setPreviewDismissed] = useState(false);
   const [shownLimit, setShownLimit] = useState(PREVIEW_CHARS);
   const [fullCmd, setFullCmd] = useState(false);
   const { copied, copy } = useCopyFeedback(props.onCopy);
@@ -152,14 +191,24 @@ export const ToolCard = memo(function ToolCard(props: {
   const canExpandMore = truncated && capLimit < MAX_RENDER_CHARS;
   const hitHardCap = output.length > MAX_RENDER_CHARS && capLimit >= MAX_RENDER_CHARS;
   const shown = truncated ? `${output.slice(0, capLimit)}…` : output;
+  const editDiff = useMemo(
+    () =>
+      props.ok !== null && kind.label === "编辑" ? extractInlineDiff(kind.label, output) : null,
+    [props.ok, kind.label, output],
+  );
   const inlineDiff = useMemo(
-    () => (open && props.ok !== null ? extractInlineDiff(kind.label, output) : null),
-    [open, props.ok, kind.label, output],
+    () => (open && props.ok !== null ? (editDiff ?? extractInlineDiff(kind.label, output)) : null),
+    [open, props.ok, editDiff, kind.label, output],
   );
   const diffFilePath = useMemo(
-    () => (inlineDiff ? guessDiffFilePath(command) : ""),
-    [inlineDiff, command],
+    () => (editDiff || inlineDiff ? guessDiffFilePath(command) : ""),
+    [editDiff, inlineDiff, command],
   );
+  const diffPreview = useMemo(
+    () => (editDiff ? buildDiffPreview(editDiff, diffFilePath) : null),
+    [editDiff, diffFilePath],
+  );
+  const showDiffPreview = !open && !previewDismissed && diffPreview !== null;
   const tooLargeToColorize = shown.length > COLORIZE_MAX_CHARS;
   const renderedOut = useMemo(() => {
     if (!open || props.ok === null || inlineDiff !== null) return null;
@@ -188,7 +237,10 @@ export const ToolCard = memo(function ToolCard(props: {
         className={styles.head}
         aria-expanded={open}
         onClick={() => {
-          setOpen((v) => !v);
+          setOpen((v) => {
+            if (v) setPreviewDismissed(true);
+            return !v;
+          });
           props.onToggle?.();
         }}
       >
@@ -197,9 +249,52 @@ export const ToolCard = memo(function ToolCard(props: {
           {kind.label}
         </span>
         <span className={styles.cmd}>{headSummary}</span>
+        {diffPreview && (diffPreview.added > 0 || diffPreview.removed > 0) ? (
+          <span className={styles.diffStats}>
+            {diffPreview.added > 0 ? (
+              <span className={styles.add}>+{diffPreview.added}</span>
+            ) : null}
+            {diffPreview.removed > 0 ? (
+              <span className={styles.del}>-{diffPreview.removed}</span>
+            ) : null}
+          </span>
+        ) : null}
         {props.duration ? <span className={styles.dur}>{props.duration}</span> : null}
         <Icon name="chevR" size={12} className={styles.chev} />
       </button>
+      {showDiffPreview ? (
+        <div
+          className={styles.diffPreview}
+          data-edit-diff-preview
+          onClick={() => {
+            setOpen(true);
+            props.onToggle?.();
+          }}
+        >
+          <pre className={styles.previewPre}>
+            {diffPreview.lines.map((line, i) => {
+              const lineNo = line.newLine ?? line.oldLine;
+              const rowCls =
+                line.kind === "add"
+                  ? `${styles.previewLine} ${styles.previewAdd}`
+                  : line.kind === "del"
+                    ? `${styles.previewLine} ${styles.previewDel}`
+                    : styles.previewLine;
+              return (
+                <div key={i} className={rowCls}>
+                  <span className={styles.previewNo}>{lineNo ?? ""}</span>
+                  <span className={styles.previewCode}>{line.text}</span>
+                </div>
+              );
+            })}
+          </pre>
+          {diffPreview.remaining > 0 ? (
+            <div className={styles.previewMore}>
+              还有 {diffPreview.remaining} 行变更 · 点击展开完整 Diff
+            </div>
+          ) : null}
+        </div>
+      ) : null}
       {open ? (
         <div className={inlineDiff ? `${styles.term} ${styles.termDiff}` : styles.term}>
           <div className={styles.termBar}>
