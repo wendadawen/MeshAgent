@@ -222,8 +222,9 @@ export function useChatScroll(options: ChatScrollOptions) {
       return;
     }
     if (s.opened) {
-      // 从隐藏视图（如窄屏列表或工作区）切回时若仍处于贴底态，立即补齐隐藏期间新增消息的高度。
-      if (s.stick && !s.jumping) act.followBottom(box);
+      // 从隐藏视图（如窄屏列表或工作区）切回时若 smooth 跳转被中断残留 jumping，主动收敛后再补齐贴底高度。
+      if (s.jumping && s.stick) act.settleJump(box);
+      else if (s.stick) act.followBottom(box);
       return;
     }
     s.opened = true;
@@ -551,18 +552,34 @@ export function useChatScroll(options: ChatScrollOptions) {
     });
   }, []);
 
+  const jumpTimerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (jumpTimerRef.current !== null) window.clearTimeout(jumpTimerRef.current);
+    },
+    [],
+  );
+
   const jump = () => {
     const el = scroll.current;
     Object.assign(s, { stick: true, jumping: true });
     if (s.focusKey) setWin((w) => ({ ...w, released: s.focusKey }));
     setPill("none");
-    if (el) {
-      const target = Math.max(0, el.scrollHeight - el.clientHeight);
-      s.jumpTarget = target;
-      el.scrollTo({ top: target, behavior: "smooth" });
-      if (target - el.scrollTop < NEAR_BOTTOM) act.settleJump(el);
-    } else {
+    if (jumpTimerRef.current !== null) window.clearTimeout(jumpTimerRef.current);
+    jumpTimerRef.current = null;
+    if (!el) {
       s.jumpTarget = 0;
+      return;
+    }
+    const target = Math.max(0, el.scrollHeight - el.clientHeight);
+    s.jumpTarget = target;
+    el.scrollTo({ top: target, behavior: "smooth" });
+    if (target - el.scrollTop < NEAR_BOTTOM) act.settleJump(el);
+    else {
+      jumpTimerRef.current = window.setTimeout(() => {
+        jumpTimerRef.current = null;
+        if (scroll.current && s.jumping && s.stick) act.settleJump(scroll.current);
+      }, 800);
     }
   };
 

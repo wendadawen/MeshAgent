@@ -147,14 +147,8 @@ function extractOutputHint(
 function rebuildBlockDiff(block: DiffFileBlock, normalizedPath: string): string | undefined {
   if (block.lines.length === 0) return undefined;
   const header = `--- a/${normalizedPath}\n+++ b/${normalizedPath}`;
-  const body = block.lines
-    .map((line) => {
-      if (line.kind === "add") return `+${line.text}`;
-      if (line.kind === "del") return `-${line.text}`;
-      if (line.kind === "ctx") return ` ${line.text}`;
-      return line.text;
-    })
-    .join("\n");
+  // parseUnifiedDiff 已在 line.text 中保留前导 `+` / `-` / ` `，直接原样拼接绝不二次加前缀。
+  const body = block.lines.map((line) => line.text).join("\n");
   return `${header}\n${body}`;
 }
 

@@ -32,6 +32,8 @@ import {
   afterNextPaint,
   HEAVY_IMAGE_BASE64_CHARS,
   removePendingSend,
+  runWithPreDispatchGate,
+  schedulePendingSendCleanup,
 } from "./pendingSends";
 import { resolveLastChoice, usePrefs } from "./prefs";
 import {
@@ -43,11 +45,12 @@ import {
 import { expectReply, runEpoch } from "./rpc";
 import { isStatusBusy } from "./selectors";
 import { ensureLoaded, loadEarlier, retryLoadSession } from "./sessionLoad";
+import { reorderPinned } from "./sessionOps";
 import { touchTimeline } from "./timelineCache";
 import { recordLocalSessionCreated, toast, upsertFreshSession, useMesh } from "./store";
 import type { Draft, QueuedMessage } from "./types";
 
-export { ensureLoaded, loadEarlier, retryLoadSession, setModel };
+export { ensureLoaded, loadEarlier, reorderPinned, retryLoadSession, setModel };
 
 /** 仅在断线/超时/传输异常等不确定失败时保留幂等键，明确业务拒绝则下次重发生成新键。 */
 const UNCERTAIN_SEND_ERRORS: ReadonlySet<ErrorCode> = new Set([
@@ -103,11 +106,16 @@ async function invokeWithQuietWait(command: Command, retryOnDisconnect = false) 
   }
 }
 
-async function mutate(command: Command, retryOnDisconnect = false) {
+async function mutateWithReply(command: Command, retryOnDisconnect = false) {
   const reply = await invokeWithQuietWait(command, retryOnDisconnect);
   if (reply.type !== "ok" && reply.type !== "session" && reply.type !== "message_accepted") {
     throw unexpected(reply);
   }
+  return reply;
+}
+
+async function mutate(command: Command, retryOnDisconnect = false): Promise<void> {
+  await mutateWithReply(command, retryOnDisconnect);
 }
 
 function isBusy(sessionId: string): boolean {
@@ -380,36 +388,52 @@ async function sendMessageWithKey(
   if (showOptimistic) {
     addPendingSend({ key: idempotencyKey, sessionId, text: body, images, ts: Date.now() });
   }
+  const st0 = useMesh.getState();
+  if (!st0.timelines[sessionId]?.loaded && st0.sessionLoadErrors[sessionId]) {
+    void ensureLoaded(sessionId);
+  }
+  const restoreDraft = (uncertain: boolean) => {
+    if (!cleared || !draftSnapshot || !isHubGen(targetHubId, hubGen)) return;
+    const base: Draft = { text: draftSnapshot.text, images: draftSnapshot.images };
+    const restored = uncertain ? attachDraftSendKey(base, idempotencyKey) : base;
+    useMesh.setState((s) => prependHubDraft(s, targetHubId, sessionId, restored));
+  };
   const imageChars = images.reduce((sum, img) => sum + img.data_base64.length, 0);
-  if (imageChars >= HEAVY_IMAGE_BASE64_CHARS) {
-    await afterNextPaint();
-  }
-  try {
-    await mutate(
-      {
-        type: "send_message",
-        session_id: sessionId,
-        text: body,
-        images,
-        steer,
-        idempotency_key: idempotencyKey,
-      },
-      true,
-    );
-    return { ok: true, uncertain: false };
-  } catch (err) {
-    const uncertain = UNCERTAIN_SEND_ERRORS.has(toError(err).code);
-    if (cleared && draftSnapshot && isHubGen(targetHubId, hubGen)) {
-      const base: Draft = { text: draftSnapshot.text, images: draftSnapshot.images };
-      const restored = uncertain ? attachDraftSendKey(base, idempotencyKey) : base;
-      // 发送失败时无损回填到归属 Hub 同周期当前草稿前部，绝不覆盖用户新敲的文字。
-      useMesh.setState((s) => prependHubDraft(s, targetHubId, sessionId, restored));
+  const prepare = imageChars >= HEAVY_IMAGE_BASE64_CHARS ? afterNextPaint : null;
+  return runWithPreDispatchGate(sessionId, prepare, async () => {
+    if (!isHubEpoch(epoch) || useMesh.getState().hubId !== targetHubId) {
+      if (showOptimistic) removePendingSend(sessionId, idempotencyKey);
+      restoreDraft(false);
+      return { ok: false, uncertain: false };
     }
-    if (isHubEpoch(epoch)) reportError(err);
-    return { ok: false, uncertain };
-  } finally {
-    if (showOptimistic) removePendingSend(sessionId, idempotencyKey);
-  }
+    let keepUntilEvent = false;
+    try {
+      const reply = await mutateWithReply(
+        {
+          type: "send_message",
+          session_id: sessionId,
+          text: body,
+          images,
+          steer,
+          idempotency_key: idempotencyKey,
+        },
+        true,
+      );
+      keepUntilEvent =
+        showOptimistic && !(reply && reply.type === "message_accepted" && reply.queued);
+      return { ok: true, uncertain: false };
+    } catch (err) {
+      const uncertain = UNCERTAIN_SEND_ERRORS.has(toError(err).code);
+      restoreDraft(uncertain);
+      if (isHubEpoch(epoch)) reportError(err);
+      return { ok: false, uncertain };
+    } finally {
+      if (showOptimistic) {
+        if (keepUntilEvent) schedulePendingSendCleanup(sessionId, idempotencyKey);
+        else removePendingSend(sessionId, idempotencyKey);
+      }
+    }
+  });
 }
 
 export async function send(
@@ -474,13 +498,16 @@ export function decide(
       clearNotificationTarget();
       return runEpoch(async () => {
         const note = decision === "deny" ? reason?.trim() || undefined : undefined;
-        await mutate({
-          type: "respond_approval",
-          session_id: sessionId,
-          approval_id: approvalId,
-          decision,
-          ...(note ? { reason: note } : {}),
-        });
+        await mutate(
+          {
+            type: "respond_approval",
+            session_id: sessionId,
+            approval_id: approvalId,
+            decision,
+            ...(note ? { reason: note } : {}),
+          },
+          true,
+        );
         return true;
       }, false);
     },
@@ -495,12 +522,15 @@ export function answer(sessionId: string, questionId: string, text: string): Pro
     () => {
       clearNotificationTarget();
       return runEpoch(async () => {
-        await mutate({
-          type: "respond_question",
-          session_id: sessionId,
-          question_id: questionId,
-          answer: text,
-        });
+        await mutate(
+          {
+            type: "respond_question",
+            session_id: sessionId,
+            question_id: questionId,
+            answer: text,
+          },
+          true,
+        );
         return true;
       }, false);
     },
@@ -530,49 +560,6 @@ export function archive(sessionId: string, archived: boolean) {
 
 export const pin = (sessionId: string, pinned: boolean) =>
   run(() => mutate({ type: "pin_session", session_id: sessionId, pinned }));
-
-/** 拖拽重排置顶会话：先乐观落盘本地顺序避免闪回，失败时按原时间戳无损回滚。 */
-export function reorderPinned(sessionIds: string[]) {
-  if (sessionIds.length < 2) return Promise.resolve();
-  const prevPinnedAt = new Map<string, number | null>();
-  const maxExisting = useMesh
-    .getState()
-    .sessions.reduce((m, s) => Math.max(m, s.pinned_at ?? 0), 0);
-  const top = Math.max(Date.now(), maxExisting, sessionIds.length);
-  const nextById = new Map(sessionIds.map((id, idx) => [id, top - idx]));
-
-  useMesh.setState((s) => ({
-    sessions: s.sessions.map((item) => {
-      const next = nextById.get(item.id);
-      if (next === undefined || item.pinned_at === null) return item;
-      prevPinnedAt.set(item.id, item.pinned_at);
-      return { ...item, pinned_at: next };
-    }),
-  }));
-
-  return runEpoch(
-    async (epoch) => {
-      const reply = await invoke({ type: "reorder_pinned_sessions", session_ids: sessionIds });
-      if (!isHubEpoch(epoch) || reply.type !== "sessions") return;
-      useMesh.setState((s) => ({
-        sessions: reply.sessions.reduce(upsertFreshSession, s.sessions),
-      }));
-    },
-    undefined,
-    (err, epoch) => {
-      if (isHubEpoch(epoch) && prevPinnedAt.size > 0) {
-        useMesh.setState((s) => ({
-          sessions: s.sessions.map((item) =>
-            prevPinnedAt.has(item.id)
-              ? { ...item, pinned_at: prevPinnedAt.get(item.id) ?? null }
-              : item,
-          ),
-        }));
-      }
-      reportError(err);
-    },
-  );
-}
 
 export const compact = (sessionId: string) =>
   run(async () => {

@@ -63,9 +63,12 @@ export function NewChat(props: {
     [key],
   );
 
-  // 未打开目录弹窗时，静默向 Hub 校验草稿初始目录有效性；失效或不可选时自动回退「无项目」，绝不把发送按钮锁死。
+  // 未打开目录弹窗时，静默向 Hub 校验草稿初始目录有效性；失效、断线或不可选时立即清校验态，绝不把发送按钮锁死。
   useEffect(() => {
-    if (noDir || !connected || !initial || pickerOpen || dirRef.current !== null) return;
+    if (noDir || !connected || !initial || pickerOpen || dirRef.current !== null) {
+      setValidatingDir(null);
+      return;
+    }
     let stale = false;
     setValidatingDir(initial);
     listDirs(initial)

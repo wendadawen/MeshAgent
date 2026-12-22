@@ -1,8 +1,10 @@
 // 排队消息原地编辑、搁置队列一键恢复与跨会话 SQLite FTS5 全文搜索 RPC。
 
-import { invoke } from "./connection";
+import { invoke, isHubEpoch } from "./connection";
+import { reportError } from "./errors";
 import { setQueueHeld } from "./queueMeta";
 import { expectReply, runEpoch } from "./rpc";
+import { upsertFreshSession, useMesh } from "./store";
 import type { SessionSearchHit } from "./types";
 
 /** 原地更新排队中的消息正文，不改变原排队位置与图片附件。 */
@@ -48,4 +50,47 @@ export async function searchSessionsFullText(
     "search_sessions",
   );
   return reply.hits;
+}
+
+/** 拖拽重排置顶会话：先乐观落盘本地顺序避免闪回，失败时按原时间戳无损回滚。 */
+export function reorderPinned(sessionIds: string[]) {
+  if (sessionIds.length < 2) return Promise.resolve();
+  const prevPinnedAt = new Map<string, number | null>();
+  const maxExisting = useMesh
+    .getState()
+    .sessions.reduce((m, s) => Math.max(m, s.pinned_at ?? 0), 0);
+  const top = Math.max(Date.now(), maxExisting, sessionIds.length);
+  const nextById = new Map(sessionIds.map((id, idx) => [id, top - idx]));
+
+  useMesh.setState((s) => ({
+    sessions: s.sessions.map((item) => {
+      const next = nextById.get(item.id);
+      if (next === undefined || item.pinned_at === null) return item;
+      prevPinnedAt.set(item.id, item.pinned_at);
+      return { ...item, pinned_at: next };
+    }),
+  }));
+
+  return runEpoch(
+    async (epoch) => {
+      const reply = await invoke({ type: "reorder_pinned_sessions", session_ids: sessionIds });
+      if (!isHubEpoch(epoch) || reply.type !== "sessions") return;
+      useMesh.setState((s) => ({
+        sessions: reply.sessions.reduce(upsertFreshSession, s.sessions),
+      }));
+    },
+    undefined,
+    (err, epoch) => {
+      if (isHubEpoch(epoch) && prevPinnedAt.size > 0) {
+        useMesh.setState((s) => ({
+          sessions: s.sessions.map((item) =>
+            prevPinnedAt.has(item.id)
+              ? { ...item, pinned_at: prevPinnedAt.get(item.id) ?? null }
+              : item,
+          ),
+        }));
+      }
+      reportError(err);
+    },
+  );
 }
