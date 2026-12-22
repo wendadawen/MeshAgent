@@ -1,7 +1,7 @@
 //! Claude Code 双向 `stream-json` 事件映射（原文落库、零 I/O，可独立单测）。
 
 use crate::json_util::{join_content_text, str_field, text_part};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use mesh_protocol::{MAX_TURN_INFERENCES, TurnInference, TurnUsage};
@@ -22,6 +22,8 @@ pub(crate) struct ClaudeTurnParser {
     /// 原生结果标识跨轮保留，迟到的重复结果不得消耗新轮。
     consumed_results: HashSet<String>,
     started_tools: HashSet<String>,
+    /// 记录本轮 `Edit`/`MultiEdit`/`Write` 预生成的兜底 unified diff，供工具完成缺少 `structuredPatch` 时补齐。
+    pending_edit_diffs: HashMap<String, String>,
     /// 最近一次流式异常收口（无 `message_delta` 且未收到 `assistant`）的在途字数，遇 `api_retry` 时回滚。
     unconfirmed_draft: Option<ActiveStream>,
     /// 最近一次已落定正文，防止 `result` 回退重复输出相同内容。
@@ -49,7 +51,7 @@ impl ClaudeTurnParser {
         self.last_session_id = None;
     }
 
-    pub(crate) fn take_result_meta(&mut self) -> ResultClassification {
+    pub(super) fn take_result_meta(&mut self) -> ResultClassification {
         std::mem::take(&mut self.last_result_meta)
     }
 
@@ -61,6 +63,7 @@ impl ClaudeTurnParser {
     pub(crate) fn reset_turn(&mut self) {
         self.output = TextOutput::default();
         self.started_tools.clear();
+        self.pending_edit_diffs.clear();
         self.unconfirmed_draft = None;
         self.last_committed_text = None;
         self.last_context_used = None;
@@ -383,9 +386,17 @@ impl ClaudeTurnParser {
                 .unwrap_or("tool")
                 .to_string();
             let ok = block.get("is_error").and_then(Value::as_bool) != Some(true);
-            let output = extract_tool_result_text(block.get("content"))
-                .map(|s| truncate_chars(&s, TOOL_PAYLOAD_GUARD_CHARS))
-                .unwrap_or_default();
+            let fallback_diff = self.pending_edit_diffs.remove(&call_id);
+            let plain = extract_tool_result_text(block.get("content")).unwrap_or_default();
+            let preferred = if ok && !crate::diff_util::looks_like_unified_diff(&plain) {
+                crate::diff_util::extract_claude_tool_result_diff(msg).or(fallback_diff)
+            } else {
+                None
+            };
+            let output = truncate_chars(
+                preferred.as_deref().unwrap_or(&plain),
+                TOOL_PAYLOAD_GUARD_CHARS,
+            );
             out.push(DriverEvent::ToolFinished {
                 call_id,
                 ok,
@@ -454,6 +465,12 @@ impl ClaudeTurnParser {
             return Vec::new();
         }
         let name = str_field(block, "name").unwrap_or("tool").to_string();
+        if self.pending_edit_diffs.len() < 64
+            && let Some(input) = block.get("input")
+            && let Some(diff) = crate::diff_util::extract_claude_edit_input_diff(&name, input)
+        {
+            self.pending_edit_diffs.insert(call_id.clone(), diff);
+        }
         let input_summary = block.get("input").map(summarize_input).unwrap_or_default();
         vec![DriverEvent::ToolStarted {
             call_id,

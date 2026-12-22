@@ -224,7 +224,7 @@ fn file_change_output(item: &Value) -> Option<String> {
             let path = trimmed_str(ch, "path")?;
             let diff = trimmed_str(ch, "diff");
             Some(match diff {
-                Some(d) => format!("--- {path}\n{d}"),
+                Some(d) => crate::diff_util::normalize_file_patch(&path, &d),
                 None => path,
             })
         })

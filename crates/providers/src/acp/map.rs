@@ -436,15 +436,23 @@ fn map_tool_update(update: &Value, tool_already_started: bool) -> Vec<DriverEven
     let call_id = str_field(update, "toolCallId")
         .unwrap_or("call")
         .to_string();
-    let output_summary = update
+    let raw_summary = update
         .get("rawOutput")
         .map(|v| brief_json_value(v, ACP_BRIEF_KEYS))
-        .filter(|s| !s.is_empty())
-        .map(|raw| truncate_chars(&raw, TOOL_PAYLOAD_GUARD_CHARS))
-        .or_else(|| {
-            extract_tool_content_text(update).map(|t| truncate_chars(&t, TOOL_PAYLOAD_GUARD_CHARS))
-        })
-        .unwrap_or_default();
+        .filter(|s| !s.is_empty());
+    let diff_content = ok
+        .then(|| crate::diff_util::extract_acp_diff_content(update))
+        .flatten();
+    let output_summary = match (raw_summary, diff_content) {
+        (Some(raw), _) if crate::diff_util::looks_like_unified_diff(&raw) => {
+            truncate_chars(&raw, TOOL_PAYLOAD_GUARD_CHARS)
+        }
+        (_, Some(diff)) => truncate_chars(&diff, TOOL_PAYLOAD_GUARD_CHARS),
+        (Some(raw), None) => truncate_chars(&raw, TOOL_PAYLOAD_GUARD_CHARS),
+        (None, None) => extract_tool_content_text(update)
+            .map(|t| truncate_chars(&t, TOOL_PAYLOAD_GUARD_CHARS))
+            .unwrap_or_default(),
+    };
     let mut events = Vec::new();
     if !tool_already_started {
         events.extend(map_tool_started(update));
@@ -489,6 +497,7 @@ fn extract_tool_content_text(obj: &Value) -> Option<String> {
             .or_else(|| str_field(item, "text"))
             .map(str::trim)
     }))
+    .or_else(|| crate::diff_util::extract_acp_diff_content(obj))
 }
 
 fn pick_option_id(options: &[Value], preferred_kinds: &[&str]) -> Option<String> {

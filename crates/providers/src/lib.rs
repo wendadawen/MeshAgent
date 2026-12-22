@@ -13,6 +13,7 @@ mod agy;
 pub mod auto_compact;
 mod claude;
 mod codex;
+pub(crate) mod diff_util;
 mod json_util;
 mod mock;
 pub(crate) mod process;

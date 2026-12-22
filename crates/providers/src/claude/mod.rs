@@ -3,7 +3,7 @@
 mod conn;
 mod control;
 mod dynamic;
-mod map;
+pub(crate) mod map;
 mod probe;
 mod pump;
 mod quota;
