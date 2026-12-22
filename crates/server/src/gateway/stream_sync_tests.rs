@@ -1,7 +1,7 @@
 //! 断线补齐、子会话正文过滤与瞬态失败恢复单元测试。
 
 use super::*;
-use mesh_protocol::{EventEnvelope, ImageAttachment, QueuedMessage};
+use mesh_protocol::{EventEnvelope, ImageAttachment, QueuedMessage, RpcResult};
 
 fn mk_env(seq: u64, sid: Option<&str>, event: Event) -> EventEnvelope {
     EventEnvelope {
@@ -51,6 +51,21 @@ fn oversized_queue_response_and_events_follow_frame_budget() {
             .unwrap()
             .is_none()
     );
+    // 无法在单帧内放下的超长正文，降级为显式 StreamResync 而非静默吞帧。
+    let resync_bytes = fit_frame(
+        ev_frame(Event::TextDelta {
+            text: "a".repeat(1024),
+        }),
+        128,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let decoded_resync: ServerFrame = serde_json::from_slice(&resync_bytes).unwrap();
+    assert!(matches!(
+        decoded_resync,
+        ServerFrame::StreamResync { latest_seq: 47 }
+    ));
 
     let resp = ServerFrame::Response {
         id: 92,
@@ -94,22 +109,30 @@ async fn child_session_heavy_body_events_are_skipped_while_control_and_top_level
     let c_tool = mk_env(1, Some(&child.id), tool);
     let c_done = mk_env(1, Some(&child.id), done);
     let p_ok = mk_env(1, Some(&parent.id), delta("ok"));
-    assert!(cache.should_skip_for_link(&state, &c_hi).await);
-    assert!(cache.should_skip_for_link(&state, &c_tool).await);
-    assert!(!cache.should_skip_for_link(&state, &c_done).await);
-    assert!(!cache.should_skip_for_link(&state, &p_ok).await);
+    assert!(cache.should_skip_for_link(&state, &c_hi).await.unwrap());
+    assert!(cache.should_skip_for_link(&state, &c_tool).await.unwrap());
+    assert!(!cache.should_skip_for_link(&state, &c_done).await.unwrap());
+    assert!(!cache.should_skip_for_link(&state, &p_ok).await.unwrap());
+    // 未知/已删除会话走 fail-open，绝不把未知会话误当子会话静默吞正文。
+    let missing_env = mk_env(2, Some("nonexistent-session-id"), delta("keep"));
+    assert!(
+        !cache
+            .should_skip_for_link(&state, &missing_env)
+            .await
+            .unwrap()
+    );
 
     let s = &state.store;
     let vis = s.append_event(Some(&parent.id), delta("ok")).await.unwrap();
-    // 隐藏子会话正文跨越多个头部扫描页，不能推进 Link 的可见水位。
-    let hidden = vec![delta(&"h".repeat(4096)); VISIBLE_SEQ_SCAN_PAGE as usize + 3];
+    // 即使尾部存在超过旧 2048 条上限的海量子会话正文，SQL 层直接过滤，仍精确返回顶层可见水位。
+    let hidden = vec![delta(&"h".repeat(128)); 2100];
     s.save_session_events(&child, hidden).await.unwrap();
     let big = delta(&"x".repeat(512));
     let huge = s.append_event(Some(&parent.id), big).await.unwrap();
     let got = visible_latest_seq_with_budget(&state, &mut cache, huge.seq, 256)
         .await
         .unwrap();
-    assert_eq!(got, vis.seq);
+    assert_eq!(got, VisibleLatest::Seq(vis.seq));
 }
 
 #[tokio::test]

@@ -125,18 +125,7 @@ async fn write_session_and_events(
 
     // 事务已提交或已回滚：先释放本事务守卫，再清理无任何其他活跃守卫与已提交引用的孤儿附件。
     drop(blob_guards);
-    if let Ok(ref envelopes) = tx_res {
-        super::search::index_session_meta(pool, session).await;
-        for env in envelopes {
-            super::search::index_event_if_searchable(
-                pool,
-                env.session_id.as_deref(),
-                env.seq,
-                &env.event,
-            )
-            .await;
-        }
-    } else {
+    if tx_res.is_err() {
         cleanup_unreferenced_blobs(pool, tracker, &created_blobs).await;
     }
     tx_res
@@ -253,14 +242,26 @@ pub(super) async fn reset_busy_sessions(
     Ok(ids)
 }
 
-pub(super) async fn recent_event_headers(
+/// 直接在 SQL 层跳过子会话高吞吐正文/工具流水，按倒序分页返回可能对 Link 可见的候选事件序号。
+pub(super) async fn recent_visible_event_seqs(
     pool: &SqlitePool,
     through: u64,
     limit: u32,
-) -> Result<Vec<(u64, Option<String>, String)>, StoreError> {
-    let rows: Vec<(i64, Option<String>, String)> = sqlx::query_as(
-        "SELECT seq, session_id, event_type FROM events WHERE seq <= ? \
-         ORDER BY seq DESC LIMIT ?",
+) -> Result<Vec<u64>, StoreError> {
+    let rows: Vec<(i64,)> = sqlx::query_as(
+        "SELECT e.seq \
+         FROM events e \
+         LEFT JOIN sessions s ON s.id = e.session_id \
+         WHERE e.seq <= ?1 \
+           AND NOT ( \
+             s.parent_id IS NOT NULL \
+             AND e.event_type IN ( \
+               'text_delta', 'thinking_delta', 'stream_rollback', \
+               'tool_started', 'tool_finished', 'user_message', 'user_steered' \
+             ) \
+           ) \
+         ORDER BY e.seq DESC \
+         LIMIT ?2",
     )
     .bind(super::codec::as_i64(through, "through")?)
     .bind(limit)
@@ -268,7 +269,7 @@ pub(super) async fn recent_event_headers(
     .await
     .map_err(query_err)?;
     rows.into_iter()
-        .map(|(seq, sid, kind)| Ok((super::codec::as_u64(seq, "seq")?, sid, kind)))
+        .map(|(seq,)| super::codec::as_u64(seq, "seq"))
         .collect()
 }
 

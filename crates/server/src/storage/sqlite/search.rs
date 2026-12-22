@@ -1,21 +1,31 @@
 //! 基于 SQLite FTS5 的零外置进程跨会话全文搜索索引。
 //!
 //! - 仅索引顶层会话的标题/路径、用户消息与助手回复文本（不索引工具原始输出与思考流，控制库体积）；
+//! - 通过 `session_search_docs` 唯一键映射表与 FTS5 `rowid` 一一对应，确保更新/删除严格 `O(log N)`；
 //! - 索引与查询阶段对中日韩字符按字切分并转为 FTS5 短语查询，兼顾 1~2 字中文精确检索与英文前缀匹配。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use mesh_protocol::{Event, Session, SessionSearchHit};
+use mesh_protocol::{Event, SessionSearchHit, StreamChannel};
 use sqlx::{Row, SqlitePool};
 
 use super::codec::{as_i64, query_err};
 use crate::storage::StoreError;
 
 /// 单条索引文本上限（字符数），防止超长粘贴撑大索引体积。
-const MAX_INDEX_CHARS: usize = 16_000;
+pub(super) const MAX_INDEX_CHARS: usize = 16_000;
 /// 默认与最大返回命中条数。
 const DEFAULT_SEARCH_LIMIT: u32 = 20;
 const MAX_SEARCH_LIMIT: u32 = 50;
+/// 检索表达式最大字符数与子句数，防止粘贴超长文本撞上 SQLite 表达式深度上限。
+const MAX_QUERY_CHARS: usize = 256;
+const MAX_QUERY_CLAUSES: usize = 32;
+/// 单轮正文索引读取分批大小与总行数安全上限。
+const TURN_SCAN_CHUNK: i64 = 1000;
+const TURN_SCAN_MAX_ROWS: usize = 20_000;
+
+pub(super) const BACKFILL_DONE_KEY: &str = "fts_backfill_v2_done";
+pub(super) const BACKFILL_CURSOR_KEY: &str = "fts_backfill_v2_cursor";
 
 const CREATE_FTS_SQL: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS session_search_fts USING fts5(\
     session_id UNINDEXED, \
@@ -25,69 +35,24 @@ const CREATE_FTS_SQL: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS session_search_
     tokenize='unicode61 remove_diacritics 2'\
 )";
 
-/// 确保 FTS5 索引表已就绪；若旧 v4 库已有会话而索引表为空，则自动一次性回填。
+const CREATE_DOCS_SQL: &str = "CREATE TABLE IF NOT EXISTS session_search_docs (\
+    doc_id INTEGER PRIMARY KEY AUTOINCREMENT, \
+    session_id TEXT NOT NULL, \
+    source_key TEXT NOT NULL, \
+    UNIQUE(session_id, source_key)\
+)";
+
+/// 毫秒级初始化 FTS5 虚表与 `rowid` 映射表；历史回填由 `SearchIndexer` 在后台分页渐进执行，绝不阻塞启动。
 pub(super) async fn ensure_search_fts(pool: &SqlitePool) -> Result<(), StoreError> {
     sqlx::query(CREATE_FTS_SQL)
         .execute(pool)
         .await
         .map_err(|err| StoreError::Init(format!("初始化全文搜索索引失败: {err}")))?;
-    let fts_has_rows: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_search_fts)")
-        .fetch_one(pool)
+    sqlx::query(CREATE_DOCS_SQL)
+        .execute(pool)
         .await
-        .map_err(query_err)?;
-    if fts_has_rows != 0 {
-        return Ok(());
-    }
-    let has_sessions: i64 =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE parent_id IS NULL)")
-            .fetch_one(pool)
-            .await
-            .map_err(query_err)?;
-    if has_sessions != 0 {
-        backfill_existing(pool).await?;
-    }
+        .map_err(|err| StoreError::Init(format!("初始化全文搜索索引映射表失败: {err}")))?;
     Ok(())
-}
-
-/// 同步更新顶层会话的标题与目录元数据索引。
-pub(super) async fn index_session_meta(pool: &SqlitePool, session: &Session) {
-    if session.parent_id.is_some() {
-        return;
-    }
-    let raw = format_session_meta(&session.title, session.cwd.as_deref().unwrap_or(""));
-    if let Err(err) = upsert_doc(pool, &session.id, "meta", &raw).await {
-        tracing::debug!(session_id = %session.id, "更新会话搜索元数据索引失败: {err}");
-    }
-}
-
-/// 按事件类型增量维护全文搜索索引：只收用户消息与回合助手正文，跳过工具输出与思考流。
-pub(super) async fn index_event_if_searchable(
-    pool: &SqlitePool,
-    session_id: Option<&str>,
-    seq: u64,
-    event: &Event,
-) {
-    let Some(sid) = session_id else {
-        return;
-    };
-    let res = match event {
-        Event::UserMessage { text, .. } | Event::UserSteered { text, .. } => {
-            if text.trim().is_empty() || !is_top_level_session(pool, sid).await {
-                return;
-            }
-            upsert_doc(pool, sid, &format!("msg:{seq}"), text).await
-        }
-        Event::TurnFinished { .. } => {
-            if !is_top_level_session(pool, sid).await {
-                return;
-            }
-            index_finished_turn_text(pool, sid, seq).await
-        }
-        _ => return,
-    };
-    if let Err(err) = res {
-        tracing::debug!(session_id = sid, seq, "更新事件搜索索引失败: {err}");
-    }
 }
 
 /// 在 FTS5 索引中执行跨会话全文搜索，返回按相关性与时间排序、按会话去重后的命中片段。
@@ -149,7 +114,7 @@ pub(super) async fn search_sessions(
     Ok(hits)
 }
 
-async fn is_top_level_session(pool: &SqlitePool, session_id: &str) -> bool {
+pub(super) async fn is_top_level_session(pool: &SqlitePool, session_id: &str) -> bool {
     let row: Result<Option<(Option<String>,)>, _> =
         sqlx::query_as("SELECT parent_id FROM sessions WHERE id = ?")
             .bind(session_id)
@@ -158,7 +123,8 @@ async fn is_top_level_session(pool: &SqlitePool, session_id: &str) -> bool {
     matches!(row, Ok(Some((None,))))
 }
 
-async fn index_finished_turn_text(
+/// 分页归集一轮内全部 `text_delta` 并按序抵消 `stream_rollback`，以 `O(log N)` 写入 FTS5。
+pub(super) async fn index_finished_turn_text(
     pool: &SqlitePool,
     session_id: &str,
     end_seq: u64,
@@ -173,158 +139,92 @@ async fn index_finished_turn_text(
     .fetch_one(pool)
     .await
     .map_err(query_err)?;
-    let lower = start_seq.unwrap_or(0);
-    let payloads: Vec<(String,)> = sqlx::query_as(
-        "SELECT payload_json FROM events \
-         WHERE session_id = ?1 AND seq > ?2 AND seq < ?3 AND event_type = 'text_delta' \
-         ORDER BY seq ASC LIMIT 4000",
-    )
-    .bind(session_id)
-    .bind(lower)
-    .bind(end_i64)
-    .fetch_all(pool)
-    .await
-    .map_err(query_err)?;
+
+    let mut cursor = start_seq.unwrap_or(0);
     let mut combined = String::new();
-    let mut chars = 0usize;
-    for (json,) in payloads {
-        if let Ok(Event::TextDelta { text }) = serde_json::from_str::<Event>(&json) {
-            for ch in text.chars() {
-                if chars >= MAX_INDEX_CHARS {
-                    break;
+    let mut scanned = 0usize;
+    while scanned < TURN_SCAN_MAX_ROWS {
+        let rows: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT seq, event_type, payload_json FROM events \
+             WHERE session_id = ?1 AND seq > ?2 AND seq < ?3 \
+               AND event_type IN ('text_delta', 'stream_rollback') \
+             ORDER BY seq ASC LIMIT ?4",
+        )
+        .bind(session_id)
+        .bind(cursor)
+        .bind(end_i64)
+        .bind(TURN_SCAN_CHUNK)
+        .fetch_all(pool)
+        .await
+        .map_err(query_err)?;
+        if rows.is_empty() {
+            break;
+        }
+        let exhausted = (rows.len() as i64) < TURN_SCAN_CHUNK;
+        for (seq, kind, json) in rows {
+            cursor = seq;
+            scanned += 1;
+            match kind.as_str() {
+                "text_delta" => {
+                    if let Ok(Event::TextDelta { text }) = serde_json::from_str::<Event>(&json) {
+                        apply_text_delta_capped(&mut combined, &text, MAX_INDEX_CHARS);
+                    }
                 }
-                combined.push(ch);
-                chars += 1;
+                "stream_rollback" => {
+                    if let Ok(Event::StreamRollback { channel, chars }) =
+                        serde_json::from_str::<Event>(&json)
+                    {
+                        apply_text_rollback(&mut combined, channel, chars);
+                    }
+                }
+                _ => {}
             }
         }
-        if chars >= MAX_INDEX_CHARS {
+        if exhausted {
             break;
         }
     }
     if !combined.trim().is_empty() {
-        upsert_doc(pool, session_id, &format!("turn:{end_seq}"), &combined).await?;
-    }
-    Ok(())
-}
-
-async fn backfill_existing(pool: &SqlitePool) -> Result<(), StoreError> {
-    let sessions: Vec<(String, String, String)> =
-        sqlx::query_as("SELECT id, title, cwd FROM sessions WHERE parent_id IS NULL")
-            .fetch_all(pool)
+        let mut tx = pool
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(query_err)?;
-    if sessions.is_empty() {
-        return Ok(());
+        upsert_doc_tx(&mut tx, session_id, &format!("turn:{end_seq}"), &combined).await?;
+        tx.commit().await.map_err(query_err)?;
     }
-    let top_ids: HashSet<&str> = sessions.iter().map(|(id, _, _)| id.as_str()).collect();
-    let rows: Vec<(i64, Option<String>, String, String)> = sqlx::query_as(
-        "SELECT seq, session_id, event_type, payload_json FROM events \
-         WHERE event_type IN ('user_message', 'user_steered', 'text_delta', 'turn_started', 'turn_finished') \
-         ORDER BY seq ASC",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(query_err)?;
-
-    let mut tx = pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(query_err)?;
-    for (id, title, cwd) in &sessions {
-        let meta = format_session_meta(title, cwd);
-        insert_doc_tx(&mut tx, id, "meta", &meta).await?;
-    }
-    let mut buffers: HashMap<String, (String, usize)> = HashMap::new();
-    for (seq, sid_opt, kind, json) in rows {
-        let Some(sid) = sid_opt.as_deref() else {
-            continue;
-        };
-        if !top_ids.contains(sid) {
-            continue;
-        }
-        match kind.as_str() {
-            "user_message" | "user_steered" => {
-                if let Ok(Event::UserMessage { text, .. } | Event::UserSteered { text, .. }) =
-                    serde_json::from_str::<Event>(&json)
-                    && !text.trim().is_empty()
-                {
-                    insert_doc_tx(&mut tx, sid, &format!("msg:{seq}"), &text).await?;
-                }
-            }
-            "turn_started" => {
-                buffers.remove(sid);
-            }
-            "text_delta" => {
-                if let Ok(Event::TextDelta { text }) = serde_json::from_str::<Event>(&json) {
-                    let entry = buffers.entry(sid.to_owned()).or_default();
-                    for ch in text.chars() {
-                        if entry.1 >= MAX_INDEX_CHARS {
-                            break;
-                        }
-                        entry.0.push(ch);
-                        entry.1 += 1;
-                    }
-                }
-            }
-            "turn_finished" => {
-                if let Some((text, _)) = buffers.remove(sid)
-                    && !text.trim().is_empty()
-                {
-                    insert_doc_tx(&mut tx, sid, &format!("turn:{seq}"), &text).await?;
-                }
-            }
-            _ => {}
-        }
-    }
-    for (sid, (text, _)) in buffers {
-        if !text.trim().is_empty() {
-            insert_doc_tx(&mut tx, &sid, "turn:open", &text).await?;
-        }
-    }
-    tx.commit().await.map_err(query_err)?;
     Ok(())
 }
 
-async fn upsert_doc(
-    pool: &SqlitePool,
-    session_id: &str,
-    source_key: &str,
-    raw: &str,
-) -> Result<(), StoreError> {
-    let bounded = truncate_chars(raw.trim(), MAX_INDEX_CHARS);
-    if bounded.is_empty() {
-        return Ok(());
+/// 按字符上限追加流式正文片段。
+pub(super) fn apply_text_delta_capped(buf: &mut String, delta: &str, max_chars: usize) {
+    let existing = buf.chars().count();
+    if existing >= max_chars {
+        return;
     }
-    let tokens = tokenize_for_fts(&bounded);
-    if tokens.is_empty() {
-        return Ok(());
+    for ch in delta.chars().take(max_chars - existing) {
+        buf.push(ch);
     }
-    let mut tx = pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(query_err)?;
-    sqlx::query("DELETE FROM session_search_fts WHERE session_id = ?1 AND source_key = ?2")
-        .bind(session_id)
-        .bind(source_key)
-        .execute(&mut *tx)
-        .await
-        .map_err(query_err)?;
-    sqlx::query(
-        "INSERT INTO session_search_fts (session_id, source_key, raw_text, tokens) \
-         VALUES (?1, ?2, ?3, ?4)",
-    )
-    .bind(session_id)
-    .bind(source_key)
-    .bind(&bounded)
-    .bind(&tokens)
-    .execute(&mut *tx)
-    .await
-    .map_err(query_err)?;
-    tx.commit().await.map_err(query_err)?;
-    Ok(())
 }
 
-async fn insert_doc_tx(
+/// 抵消流式正文回滚，确保被撤回的草稿文本绝不进入全文索引。
+pub(super) fn apply_text_rollback(buf: &mut String, channel: StreamChannel, chars: u64) {
+    if channel != StreamChannel::Text || chars == 0 {
+        return;
+    }
+    let total = buf.chars().count();
+    let drop = usize::try_from(chars).unwrap_or(usize::MAX);
+    let keep = total.saturating_sub(drop);
+    if keep == 0 {
+        buf.clear();
+        return;
+    }
+    if let Some((byte_idx, _)) = buf.char_indices().nth(keep) {
+        buf.truncate(byte_idx);
+    }
+}
+
+/// 经 `session_search_docs(session_id, source_key)` 唯一索引执行 `O(log N)` FTS5 覆写或插入，绝不全表扫。
+pub(super) async fn upsert_doc_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     session_id: &str,
     source_key: &str,
@@ -338,10 +238,36 @@ async fn insert_doc_tx(
     if tokens.is_empty() {
         return Ok(());
     }
-    sqlx::query(
-        "INSERT INTO session_search_fts (session_id, source_key, raw_text, tokens) \
-         VALUES (?1, ?2, ?3, ?4)",
+    let existing: Option<(i64,)> = sqlx::query_as(
+        "SELECT doc_id FROM session_search_docs WHERE session_id = ?1 AND source_key = ?2",
     )
+    .bind(session_id)
+    .bind(source_key)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(query_err)?;
+
+    let doc_id = if let Some((id,)) = existing {
+        sqlx::query("DELETE FROM session_search_fts WHERE rowid = ?1")
+            .bind(id)
+            .execute(&mut **tx)
+            .await
+            .map_err(query_err)?;
+        id
+    } else {
+        sqlx::query("INSERT INTO session_search_docs (session_id, source_key) VALUES (?1, ?2)")
+            .bind(session_id)
+            .bind(source_key)
+            .execute(&mut **tx)
+            .await
+            .map_err(query_err)?
+            .last_insert_rowid()
+    };
+    sqlx::query(
+        "INSERT INTO session_search_fts (rowid, session_id, source_key, raw_text, tokens) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .bind(doc_id)
     .bind(session_id)
     .bind(source_key)
     .bind(&bounded)
@@ -352,7 +278,7 @@ async fn insert_doc_tx(
     Ok(())
 }
 
-fn format_session_meta(title: &str, cwd: &str) -> String {
+pub(super) fn format_session_meta(title: &str, cwd: &str) -> String {
     match (title.trim(), cwd.trim()) {
         ("", "") => String::new(),
         (t, "") => t.to_owned(),
@@ -395,30 +321,34 @@ pub(super) fn tokenize_for_fts(text: &str) -> String {
     out.trim().to_owned()
 }
 
-/// 构造安全的 FTS5 MATCH 表达式：中文连续串用精确短语，英文词元用前缀通配，防止 FTS 语法注入。
+/// 构造安全的 FTS5 MATCH 表达式：中文连续串用精确短语，英文词元用前缀通配，并严格限制长度与子句数防表达式栈溢出。
 pub(super) fn build_fts_query(raw: &str) -> Option<String> {
+    let bounded = truncate_chars(raw.trim(), MAX_QUERY_CHARS);
     let mut clauses = Vec::new();
-    for part in raw.split_whitespace() {
+    for part in bounded.split_whitespace() {
         let mut cjk_run = Vec::new();
         let mut word_run = String::new();
         let flush_cjk = |run: &mut Vec<char>, out: &mut Vec<String>| {
-            if !run.is_empty() {
+            if !run.is_empty() && out.len() < MAX_QUERY_CLAUSES {
                 let spaced = run
                     .iter()
                     .map(char::to_string)
                     .collect::<Vec<_>>()
                     .join(" ");
                 out.push(format!("\"{spaced}\""));
-                run.clear();
             }
+            run.clear();
         };
         let flush_word = |run: &mut String, out: &mut Vec<String>| {
-            if !run.is_empty() {
+            if !run.is_empty() && out.len() < MAX_QUERY_CLAUSES {
                 out.push(format!("\"{run}\"*"));
-                run.clear();
             }
+            run.clear();
         };
         for ch in part.chars() {
+            if clauses.len() >= MAX_QUERY_CLAUSES {
+                break;
+            }
             if is_cjk(ch) {
                 flush_word(&mut word_run, &mut clauses);
                 cjk_run.push(ch);
@@ -432,6 +362,9 @@ pub(super) fn build_fts_query(raw: &str) -> Option<String> {
         }
         flush_cjk(&mut cjk_run, &mut clauses);
         flush_word(&mut word_run, &mut clauses);
+        if clauses.len() >= MAX_QUERY_CLAUSES {
+            break;
+        }
     }
     if clauses.is_empty() {
         None

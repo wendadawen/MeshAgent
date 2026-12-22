@@ -14,8 +14,8 @@ use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
 use crate::gateway::router;
 use crate::gateway::stream_sync::{
-    CatchupPage, ChildSessionCache, OutboundWriter, SendState, control_events, read_hello, reject,
-    request_id, visible_latest_seq, wait_revoked,
+    CatchupPage, ChildSessionCache, OutboundWriter, SendState, VisibleLatest, control_events,
+    read_hello, reject, request_id, visible_latest_seq, wait_revoked,
 };
 
 /// 未认证连接最长存活时长与单帧大小上限（仅用于单次兑换配对码）。
@@ -89,34 +89,53 @@ async fn handshake(
     let events = principal.as_ref().map(|_| state.sessions.subscribe());
     let ephemeral = principal.as_ref().map(|_| state.ephemeral_tx.subscribe());
     let mut child_cache = ChildSessionCache::default();
-    let (server, raw_seq, visible_seq, link) = if let Some(auth_principal) = principal.as_ref() {
-        let raw_seq = state.store.latest_seq().await.map_err(|e| Some(e.into()))?;
-        let visible_seq = visible_latest_seq(state, &mut child_cache, raw_seq)
-            .await
-            .map_err(|e| Some(e.into()))?;
-        let link = state
-            .auth
-            .link(&auth_principal.link_id)
-            .await
-            .map_err(|e| Some(e.into()))?;
-        (state.server_info().await, raw_seq, visible_seq, Some(link))
-    } else {
-        // 未认证连接最小化暴露，不泄漏 node_id、主机名、本机路径与真实事件活动序号。
-        (
-            ServerInfo {
-                node_id: String::new(),
-                name: String::new(),
-                version: state.meta.version.clone(),
-                platform: String::new(),
-                data_dir: String::new(),
-                log_path: String::new(),
-            },
-            0,
-            0,
-            None,
-        )
-    };
+    let (server, raw_seq, visible_seq, visible_exhausted, link) =
+        if let Some(auth_principal) = principal.as_ref() {
+            let raw_seq = state.store.latest_seq().await.map_err(|e| Some(e.into()))?;
+            let (visible_seq, visible_exhausted) =
+                match visible_latest_seq(state, &mut child_cache, raw_seq)
+                    .await
+                    .map_err(|e| Some(e.into()))?
+                {
+                    VisibleLatest::Seq(seq) => (seq, false),
+                    VisibleLatest::Exhausted => (raw_seq, true),
+                };
+            let link = state
+                .auth
+                .link(&auth_principal.link_id)
+                .await
+                .map_err(|e| Some(e.into()))?;
+            (
+                state.server_info().await,
+                raw_seq,
+                visible_seq,
+                visible_exhausted,
+                Some(link),
+            )
+        } else {
+            // 未认证连接最小化暴露，不泄漏 node_id、主机名、本机路径与真实事件活动序号。
+            (
+                ServerInfo {
+                    node_id: String::new(),
+                    name: String::new(),
+                    version: state.meta.version.clone(),
+                    platform: String::new(),
+                    data_dir: String::new(),
+                    log_path: String::new(),
+                },
+                0,
+                0,
+                false,
+                None,
+            )
+        };
     let sync = match (principal.is_some(), since_seq) {
+        (true, Some(_)) if visible_exhausted => SyncCursor {
+            last_sent: raw_seq,
+            catchup_until: Some(raw_seq),
+            initial_raw_seq: Some(raw_seq),
+            force_resync: true,
+        },
         (true, Some(since)) if since < visible_seq => SyncCursor {
             last_sent: since,
             catchup_until: Some(visible_seq),
@@ -419,9 +438,20 @@ async fn run_loop(
                 match event {
                     Ok(mut envelope) if envelope.seq > sync.last_sent => {
                         let seq = envelope.seq;
-                        if child_cache.should_skip_for_link(state, &envelope).await {
-                            sync.last_sent = seq;
-                            continue;
+                        match child_cache.should_skip_for_link(state, &envelope).await {
+                            Ok(true) => {
+                                sync.last_sent = seq;
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    seq,
+                                    "校验事件归属失败，转为数据库补齐而不跳过正文: {err}"
+                                );
+                                sync.catchup_until = Some(seq);
+                                continue;
+                            }
                         }
                         if let mesh_protocol::Event::TurnFinished {
                             ok: true,

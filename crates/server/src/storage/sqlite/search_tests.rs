@@ -143,5 +143,77 @@ async fn searches_cjk_and_assistant_turns_while_skipping_tools_and_children()
             .len(),
         1
     );
+
+    // 验证 StreamRollback 撤回的草稿不会被索引，且超长查询不会触发 SQLite 表达式深度报错。
+    store
+        .append_event(
+            Some("s1"),
+            Event::TurnStarted {
+                turn_id: "t2".into(),
+                kind: TurnKind::Chat,
+            },
+        )
+        .await?;
+    store
+        .append_event(
+            Some("s1"),
+            Event::TextDelta {
+                text: "保留前缀 撤回草稿TOKEN".into(),
+            },
+        )
+        .await?;
+    store
+        .append_event(
+            Some("s1"),
+            Event::StreamRollback {
+                channel: mesh_protocol::StreamChannel::Text,
+                chars: 9,
+            },
+        )
+        .await?;
+    store
+        .append_event(
+            Some("s1"),
+            Event::TextDelta {
+                text: "最终正文TOKEN".into(),
+            },
+        )
+        .await?;
+    store
+        .append_event(
+            Some("s1"),
+            Event::TurnFinished {
+                turn_id: "t2".into(),
+                ok: true,
+                interrupted: false,
+                error: None,
+                duration_ms: 5,
+                wait_ms: 0,
+                model: None,
+                provider: None,
+                usage: None,
+                suppress_notify: false,
+            },
+        )
+        .await?;
+    assert!(
+        store
+            .search_sessions("撤回草稿TOKEN", false, Some(10))
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .search_sessions("最终正文TOKEN", false, Some(10))
+            .await?
+            .len(),
+        1
+    );
+    let long_query = (0..120)
+        .map(|i| format!("w{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let _ = store.search_sessions(&long_query, true, Some(5)).await?;
+    store.wait_search_backfill().await;
     Ok(())
 }

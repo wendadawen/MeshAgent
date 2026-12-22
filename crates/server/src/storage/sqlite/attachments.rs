@@ -508,13 +508,10 @@ fn trim_history_bytes(
         bytes.0 += usize::from(!newest);
         serde_json::to_writer(&mut bytes, event)
             .map_err(|err| StoreError::Codec(format!("历史事件编码失败：{err}")))?;
-        if let Some(dir) = dir
-            && let Event::UserMessage { images, .. } | Event::UserSteered { images, .. } =
-                &event.event
-        {
-            for image in images {
+        if let Some(dir) = dir {
+            let mut add_image_bytes = |image: &mesh_protocol::ImageAttachment| {
                 let Some(digest) = image.data_base64.strip_prefix(BLOB_REF_PREFIX) else {
-                    continue;
+                    return;
                 };
                 // Base64 只含无需 JSON 转义的 ASCII，缺图与 hydrate_slice 一样按空串处理。
                 let len = blob_path(dir, digest)
@@ -524,6 +521,19 @@ fn trim_history_bytes(
                     .0
                     .saturating_sub(image.data_base64.len())
                     .saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+            };
+            match &event.event {
+                Event::UserMessage { images, .. } | Event::UserSteered { images, .. } => {
+                    for image in images {
+                        add_image_bytes(image);
+                    }
+                }
+                Event::QueueUpdated { queue, .. } => {
+                    for image in queue.iter().flat_map(|msg| &msg.images) {
+                        add_image_bytes(image);
+                    }
+                }
+                _ => {}
             }
         }
         if bytes.0 > budget {

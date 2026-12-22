@@ -3,14 +3,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use mesh_protocol::{
-    ClientFrame, ErrorCode, ErrorPayload, Event, EventEnvelope, RpcResult, ServerFrame,
-};
+use mesh_protocol::{ClientFrame, ErrorCode, ErrorPayload, Event, EventEnvelope, ServerFrame};
 use mesh_transport::Channel;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::gateway::AppState;
 use crate::gateway::auth::{AuthService, Principal};
+use crate::sessions::SessionError;
 use crate::storage::StoreError;
 use crate::workspace::web::WebFrames;
 
@@ -21,6 +20,17 @@ const MAX_VISIBLE_SEQ_SCAN_PAGES: usize = 32;
 const CHILD_CACHE_CAP: usize = 512;
 const CONTROL_QUEUE_CAP: usize = 64;
 const DATA_QUEUE_CAP: usize = 64;
+
+#[path = "frame_fit.rs"]
+mod frame_fit;
+use frame_fit::{FRAME_BUDGET, fit_frame, send_frame, serialized_len};
+
+/// 精确可见水位查询结果：区分“确实无可见事件（`Seq(0)`）”与“扫描页耗尽需强制对账（`Exhausted`）”。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VisibleLatest {
+    Seq(u64),
+    Exhausted,
+}
 
 /// 单连接级子会话归属 LRU 缓存：全局流仅推送子会话的状态、审批、提问与协作进度，不广播其海量正文与工具输出。
 #[derive(Default)]
@@ -34,30 +44,36 @@ impl ChildSessionCache {
         &mut self,
         state: &AppState,
         envelope: &EventEnvelope,
-    ) -> bool {
+    ) -> Result<bool, SessionError> {
         if let Event::SessionUpdated { session } = &envelope.event {
             self.record(&session.id, session.parent_id.is_some());
-            return false;
+            return Ok(false);
         }
         let Some(sid) = envelope.session_id.as_deref() else {
-            return false;
+            return Ok(false);
         };
-        is_heavy_session_body_event(&envelope.event) && self.is_child(state, sid).await
+        if !is_heavy_session_body_event(&envelope.event) {
+            return Ok(false);
+        }
+        self.is_child(state, sid).await
     }
 
-    async fn is_child(&mut self, state: &AppState, sid: &str) -> bool {
+    async fn is_child(&mut self, state: &AppState, sid: &str) -> Result<bool, SessionError> {
         if let Some((is_child, last_used)) = self.entries.get_mut(sid) {
             self.tick = self.tick.wrapping_add(1);
             *last_used = self.tick;
-            return *is_child;
+            return Ok(*is_child);
         }
-        let Ok(session) = state.sessions.get_session(sid).await else {
-            // 存储瞬时报错 fail-closed（视为子会话跳过正文）且不写入缓存，防止子会话海量正文泄露。
-            return true;
-        };
-        let is_child = session.parent_id.is_some();
-        self.record(sid, is_child);
-        is_child
+        match state.sessions.get_session(sid).await {
+            Ok(session) => {
+                let is_child = session.parent_id.is_some();
+                self.record(sid, is_child);
+                Ok(is_child)
+            }
+            // 会话不存在时不写入缓存且按可见处理（绝不误杀正文），瞬态存储报错则显式上抛由调用方退回补齐/断连。
+            Err(SessionError::NotFound(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     fn record(&mut self, sid: &str, is_child: bool) {
@@ -113,101 +129,6 @@ pub(super) fn control_events(
 pub(super) async fn reject(channel: &dyn Channel, error: ErrorPayload) {
     let _ = send_frame(channel, ServerFrame::Rejected { error }).await;
     let _ = channel.close().await;
-}
-
-// 与传输层 32 MiB 明文上限之间留出余量，序列化过程中即限制缓冲区增长。
-const FRAME_BUDGET: usize = 32 * 1024 * 1024 - 64 * 1024;
-
-struct FrameBuffer {
-    bytes: Option<Vec<u8>>,
-    len: usize,
-    budget: usize,
-}
-
-impl std::io::Write for FrameBuffer {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > self.budget - self.len {
-            return Err(std::io::ErrorKind::FileTooLarge.into());
-        }
-        self.len += bytes.len();
-        if let Some(buf) = &mut self.bytes {
-            buf.extend_from_slice(bytes);
-        }
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// 零堆分配统计任意可序列化值的 JSON 字节数（复用 `FrameBuffer`）。
-pub(super) fn serialized_len<T: serde::Serialize>(value: &T) -> usize {
-    let mut buf = FrameBuffer {
-        bytes: None,
-        len: 0,
-        budget: usize::MAX,
-    };
-    let _ = serde_json::to_writer(&mut buf, value);
-    buf.len
-}
-
-fn fit_frame(
-    mut frame: ServerFrame,
-    budget: usize,
-    keep_bytes: bool,
-) -> serde_json::Result<Option<Vec<u8>>> {
-    let mut buf = FrameBuffer {
-        bytes: keep_bytes.then(Vec::new),
-        len: 0,
-        budget,
-    };
-    let mut retried = false;
-    loop {
-        match serde_json::to_writer(&mut buf, &frame) {
-            Ok(()) => return Ok(Some(buf.bytes.unwrap_or_default())),
-            Err(err) if err.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) => {
-                match &mut frame {
-                    ServerFrame::Event { envelope } => {
-                        if !retried && let Event::QueueUpdated { queue, .. } = &mut envelope.event {
-                            for image in queue.iter_mut().flat_map(|msg| &mut msg.images) {
-                                image.data_base64.clear();
-                            }
-                        } else {
-                            if keep_bytes {
-                                tracing::warn!(seq = envelope.seq, "跳过超过单帧传输上限的事件");
-                            }
-                            return Ok(None);
-                        }
-                    }
-                    ServerFrame::Response { result, .. } if !retried => {
-                        *result = RpcResult::Err(ErrorPayload::new(
-                            ErrorCode::Workspace,
-                            "响应内容超过单帧传输上限",
-                        ));
-                    }
-                    _ => return Err(err),
-                }
-                retried = true;
-                buf.len = 0;
-                if let Some(bytes) = &mut buf.bytes {
-                    bytes.clear();
-                }
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-/// 仅超大事件允许跳过并推进游标；真实传输失败仍需断开连接。
-async fn send_frame(channel: &dyn Channel, frame: ServerFrame) -> bool {
-    match fit_frame(frame, FRAME_BUDGET, true) {
-        Ok(Some(bytes)) => channel.send(bytes).await.is_ok(),
-        Ok(None) => true,
-        Err(err) => {
-            tracing::warn!("编码服务端帧失败: {err}");
-            false
-        }
-    }
 }
 
 enum Terminal {
@@ -425,12 +346,12 @@ async fn run_writer(
     }
 }
 
-/// 从 `raw_latest_seq` 倒序跳过尾部对 Link 不可见的子会话正文事件与超预算帧，算出精确可见水位。
+/// 从 `raw_latest_seq` 倒序跳过对 Link 不可见的子会话正文（SQL 层直接过滤）与超预算帧，算出精确可见水位。
 pub(super) async fn visible_latest_seq(
     state: &AppState,
     child_cache: &mut ChildSessionCache,
     raw_latest_seq: u64,
-) -> Result<u64, StoreError> {
+) -> Result<VisibleLatest, StoreError> {
     visible_latest_seq_with_budget(state, child_cache, raw_latest_seq, FRAME_BUDGET).await
 }
 
@@ -439,50 +360,43 @@ async fn visible_latest_seq_with_budget(
     child_cache: &mut ChildSessionCache,
     raw_latest_seq: u64,
     budget: usize,
-) -> Result<u64, StoreError> {
+) -> Result<VisibleLatest, StoreError> {
     let mut through = raw_latest_seq;
     for _ in 0..MAX_VISIBLE_SEQ_SCAN_PAGES {
         if through == 0 {
-            break;
+            return Ok(VisibleLatest::Seq(0));
         }
         let page = state
             .store
-            .recent_event_headers(through, VISIBLE_SEQ_SCAN_PAGE)
+            .recent_visible_event_seqs(through, VISIBLE_SEQ_SCAN_PAGE)
             .await?;
-        let Some((lowest, _, _)) = page.last() else {
-            break;
+        let Some(&lowest) = page.last() else {
+            return Ok(VisibleLatest::Seq(0));
         };
         through = lowest.saturating_sub(1);
-        for (seq, sid, kind) in page {
-            // 先用轻量事件头过滤子会话的正文；只对可能可见的单件做兼容解码、附件恢复和预算校验。
-            if matches!(
-                kind.as_str(),
-                "text_delta"
-                    | "thinking_delta"
-                    | "stream_rollback"
-                    | "tool_started"
-                    | "tool_finished"
-                    | "user_message"
-                    | "user_steered"
-            ) && let Some(id) = sid
-                && child_cache.is_child(state, &id).await
-            {
-                continue;
-            }
+        for seq in page {
             let before = (seq < i64::MAX as u64).then_some(seq + 1);
             let Some(envelope) = state.store.list_recent_events(before, 1).await?.pop() else {
-                return Ok(0);
+                return Ok(VisibleLatest::Seq(0));
             };
+            let skip = child_cache
+                .should_skip_for_link(state, &envelope)
+                .await
+                .map_err(|err| StoreError::Query(err.to_string()))?;
             if envelope.seq == seq
-                && !child_cache.should_skip_for_link(state, &envelope).await
+                && !skip
                 && fit_frame(ServerFrame::Event { envelope }, budget, false)
                     .is_ok_and(|out| out.is_some())
             {
-                return Ok(seq);
+                return Ok(VisibleLatest::Seq(seq));
             }
         }
     }
-    Ok(0)
+    Ok(if through == 0 {
+        VisibleLatest::Seq(0)
+    } else {
+        VisibleLatest::Exhausted
+    })
 }
 
 #[path = "catchup.rs"]

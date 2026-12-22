@@ -125,7 +125,16 @@ impl<'a> CatchupPage<'a> {
         }
         for (env, skip) in &mut self.rows {
             if skip.is_none() {
-                *skip = Some(child_cache.should_skip_for_link(state, env).await);
+                match child_cache.should_skip_for_link(state, env).await {
+                    Ok(val) => *skip = Some(val),
+                    Err(err) => {
+                        tracing::warn!(
+                            seq = env.seq,
+                            "补齐校验事件归属失败，断开连接以待客户端续传: {err}"
+                        );
+                        return (cursor, false, true);
+                    }
+                }
             }
         }
         while let Some((env, skip)) = self.rows.front() {

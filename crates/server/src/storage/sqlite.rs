@@ -23,6 +23,7 @@ mod pages;
 mod queries;
 mod rows;
 mod search;
+mod search_worker;
 use pages::ReadOrder;
 
 use codec::{
@@ -34,6 +35,7 @@ pub struct SqliteStore {
     pool: SqlitePool,
     attachments_dir: Option<PathBuf>,
     blob_tracker: attachments::BlobTracker,
+    search: search_worker::SearchIndexer,
     #[cfg(test)]
     fail_append_event: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -100,10 +102,12 @@ impl SqliteStore {
             pool.close().await;
             return Err(err);
         }
+        let search = search_worker::SearchIndexer::spawn(pool.clone());
         Ok(Self {
             pool,
             attachments_dir,
             blob_tracker: attachments::BlobTracker::default(),
+            search,
             #[cfg(test)]
             fail_append_event: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -189,7 +193,7 @@ impl SqliteStore {
 
     pub async fn save_session(&self, session: &Session) -> Result<(), StoreError> {
         codec::write_session(&self.pool, session).await?;
-        search::index_session_meta(&self.pool, session).await;
+        self.search.enqueue_meta(session);
         Ok(())
     }
 
@@ -199,7 +203,13 @@ impl SqliteStore {
         include_archived: bool,
         limit: Option<u32>,
     ) -> Result<Vec<SessionSearchHit>, StoreError> {
+        self.search.flush(false).await;
         search::search_sessions(&self.pool, query, include_archived, limit).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_search_backfill(&self) {
+        self.search.flush(true).await;
     }
 
     pub async fn get_agent_profiles(
@@ -223,7 +233,7 @@ impl SqliteStore {
         profiles: &[AgentProfile],
         events: Vec<Event>,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        queries::save_session_switch_events(
+        let envelopes = queries::save_session_switch_events(
             &self.pool,
             &self.blob_tracker,
             self.attachments_dir.as_deref(),
@@ -231,7 +241,9 @@ impl SqliteStore {
             profiles,
             events,
         )
-        .await
+        .await?;
+        self.enqueue_search_batch(session, &envelopes);
+        Ok(envelopes)
     }
 
     pub async fn save_session_events_and_resume(
@@ -240,7 +252,7 @@ impl SqliteStore {
         events: Vec<Event>,
         clear_auto_continue_paused: bool,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        queries::save_session_events_and_resume(
+        let envelopes = queries::save_session_events_and_resume(
             &self.pool,
             &self.blob_tracker,
             self.attachments_dir.as_deref(),
@@ -248,7 +260,17 @@ impl SqliteStore {
             events,
             clear_auto_continue_paused,
         )
-        .await
+        .await?;
+        self.enqueue_search_batch(session, &envelopes);
+        Ok(envelopes)
+    }
+
+    fn enqueue_search_batch(&self, session: &Session, envelopes: &[EventEnvelope]) {
+        self.search.enqueue_meta(session);
+        for env in envelopes {
+            self.search
+                .enqueue_event(env.session_id.as_deref(), env.seq, &env.event);
+        }
     }
 
     /// 原子写入会话快照和对应事件（不触碰协作自动继续暂停标记）。
@@ -399,8 +421,8 @@ impl SqliteStore {
             event,
         )
         .await?;
-        search::index_event_if_searchable(&self.pool, session_id, envelope.seq, &envelope.event)
-            .await;
+        self.search
+            .enqueue_event(session_id, envelope.seq, &envelope.event);
         Ok(envelope)
     }
 
@@ -429,12 +451,12 @@ impl SqliteStore {
             .await
     }
 
-    pub async fn recent_event_headers(
+    pub async fn recent_visible_event_seqs(
         &self,
         through: u64,
         limit: u32,
-    ) -> Result<Vec<(u64, Option<String>, String)>, StoreError> {
-        queries::recent_event_headers(&self.pool, through, limit).await
+    ) -> Result<Vec<u64>, StoreError> {
+        queries::recent_visible_event_seqs(&self.pool, through, limit).await
     }
 
     pub async fn history_candidates(
