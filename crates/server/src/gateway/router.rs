@@ -304,13 +304,16 @@ async fn dispatch_inner(
             session_id,
             queue_id,
         } => {
-            let removed = state
-                .sessions
-                .cancel_queued_message(&session_id, &queue_id)
-                .await?;
-            Ok(Reply::QueuedMessage {
-                message: Box::new(removed),
+            run_detached(state, |s| async move {
+                let removed = s
+                    .sessions
+                    .cancel_queued_message(&session_id, &queue_id)
+                    .await?;
+                Ok(Reply::QueuedMessage {
+                    message: Box::new(removed),
+                })
             })
+            .await
         }
         Command::InterruptSession { session_id } => {
             run_detached(state, |s| async move {
@@ -387,22 +390,26 @@ async fn dispatch_inner(
             thinking,
             context_tier,
         } => {
-            let session = state
-                .sessions
-                .set_model(&session_id, &model, effort, fast, thinking, context_tier)
-                .await?;
-            remember_session_model(state, &session).await;
-            Ok(Reply::Session(Box::new(session)))
+            run_detached(state, |s| async move {
+                let session = s
+                    .sessions
+                    .set_model(&session_id, &model, effort, fast, thinking, context_tier)
+                    .await?;
+                remember_session_model(&s, &session).await;
+                Ok(Reply::Session(Box::new(session)))
+            })
+            .await
         }
         Command::SetSessionPermission {
             session_id,
             permission,
-        } => Ok(Reply::Session(Box::new(
-            state
-                .sessions
-                .set_permission(&session_id, permission)
-                .await?,
-        ))),
+        } => {
+            run_detached(state, |s| async move {
+                let session = s.sessions.set_permission(&session_id, permission).await?;
+                Ok(Reply::Session(Box::new(session)))
+            })
+            .await
+        }
         Command::RenameSession { session_id, title } => Ok(Reply::Session(Box::new(
             state.sessions.rename_session(&session_id, &title).await?,
         ))),

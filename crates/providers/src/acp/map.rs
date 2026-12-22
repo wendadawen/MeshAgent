@@ -501,6 +501,21 @@ fn pick_option_id(options: &[Value], preferred_kinds: &[&str]) -> Option<String>
     })
 }
 
+/// 白名单校验 ACP `stopReason`：仅 `"end_turn"` 视作正常成功，其余非取消结束均返回可读错误。
+pub(crate) fn stop_reason_error(reason: &str) -> Option<mesh_protocol::ErrorPayload> {
+    let detail = match reason {
+        "end_turn" => return None,
+        "max_tokens" => "本轮回复达到模型输出上限被截断（max_tokens）".to_string(),
+        "max_turn_requests" => "本轮工具调用次数达到上限已中止（max_turn_requests）".to_string(),
+        "refusal" => "模型拒绝响应本次请求（refusal）".to_string(),
+        other => format!("模型以异常原因结束本轮回复（{other}）"),
+    };
+    Some(mesh_protocol::ErrorPayload::new(
+        mesh_protocol::ErrorCode::TurnFailed,
+        detail,
+    ))
+}
+
 #[cfg(test)]
 #[path = "map_tests.rs"]
 mod tests;

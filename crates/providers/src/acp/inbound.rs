@@ -108,6 +108,7 @@ pub(super) async fn pump_inbound(
             RpcInbound::Notification { .. } => {}
         }
     }
+    rpc.mark_inbound_drained();
 }
 
 pub(super) async fn handle_permission(

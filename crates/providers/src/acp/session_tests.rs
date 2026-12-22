@@ -484,3 +484,88 @@ async fn set_model_during_active_turn_does_not_wait_for_ready_gate() {
         }
     );
 }
+
+#[tokio::test]
+async fn abnormal_stop_reason_fails_turn_with_readable_error() {
+    let (session, mut rx, mut peer) = setup_session(PermissionMode::Auto).await;
+    session
+        .send_turn(TurnInput::text("test refusal"))
+        .await
+        .expect("send_turn");
+    let prompt_req = peer.recv().await;
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": prompt_req["id"],
+        "result": { "stopReason": "max_tokens" }
+    }))
+    .await;
+    match recv_event(&mut rx).await {
+        DriverEvent::TurnFinished {
+            ok,
+            interrupted,
+            error,
+            ..
+        } => {
+            assert!(!ok && !interrupted);
+            let err = error.expect("非 end_turn 必须回报错误");
+            assert_eq!(err.code, ErrorCode::TurnFailed);
+            assert!(err.detail.contains("max_tokens"));
+        }
+        other => panic!("期望失败 TurnFinished，实际 {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn immediate_eof_after_prompt_reply_still_flushes_trailing_text_delta() {
+    let ((session, mut rx, mut peer), rpc, mut inbound_rx) =
+        setup_unpumped(PermissionMode::Auto).await;
+    session
+        .send_turn(TurnInput::text("tail"))
+        .await
+        .expect("send_turn");
+    // 先放行 execute_turn 开局复用连接前的 flush_inbound 栅栏，随后暂停消费以复现 EOF 竞态。
+    let Some(RpcInbound::Barrier(ack)) = inbound_rx.recv().await else {
+        panic!("期望开局 flush_inbound 栅栏");
+    };
+    let _ = ack.send(());
+    let prompt_req = peer.recv().await;
+    // 远端顺序写出最后一段正文、prompt 回包，然后立刻 EOF 关闭管道（此时尚未启动 pump_inbound）。
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sid-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "最后一段关键回复" }
+            }
+        }
+    }))
+    .await;
+    finish_prompt(&mut peer, &prompt_req["id"]).await;
+    drop(peer);
+    // 确定性等待底层分派循环已观察到 EOF 并置位 closed，再启动 pump_inbound。
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !rpc.is_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("等待管道关闭超时");
+    tokio::spawn(pump_inbound(Arc::clone(&session.state), rpc, inbound_rx));
+
+    let mut text = String::new();
+    let mut finished_ok = false;
+    for _ in 0..10 {
+        match recv_event(&mut rx).await {
+            DriverEvent::TextDelta { text: chunk } => text.push_str(&chunk),
+            DriverEvent::TurnFinished { ok, .. } => {
+                finished_ok = ok;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(finished_ok, "回合应正常完成");
+    assert_eq!(text, "最后一段关键回复", "EOF 前入队的尾部回复绝不能丢失");
+}

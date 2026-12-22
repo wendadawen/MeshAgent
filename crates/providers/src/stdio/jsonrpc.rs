@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::redact::SecretRedactor;
 use crate::stdio::ndjson::{NdjsonChannel, read_stderr_snapshot};
@@ -135,6 +135,7 @@ pub(crate) struct JsonRpcClient {
     inbound_notify: Arc<tokio::sync::Notify>,
     inbound_dead: Arc<AtomicBool>,
     inbound_done: Arc<AtomicBool>,
+    inbound_drained: Arc<watch::Sender<bool>>,
     closed: Arc<AtomicBool>,
 }
 
@@ -175,6 +176,8 @@ impl JsonRpcClient {
         let n_fwd = Arc::clone(&notify);
         let d_fwd = Arc::clone(&done);
         let inbound_dead = Arc::new(AtomicBool::new(false));
+        let (inbound_drained_tx, _) = watch::channel(false);
+        let inbound_drained = Arc::new(inbound_drained_tx);
         let dead_fwd = Arc::clone(&inbound_dead);
         let dead_dispatch = Arc::clone(&inbound_dead);
         let inbound_fwd = inbound_tx;
@@ -273,6 +276,7 @@ impl JsonRpcClient {
             inbound_notify: notify_client,
             inbound_dead,
             inbound_done: done_client,
+            inbound_drained,
             closed,
         };
         (client, inbound_rx)
@@ -320,29 +324,68 @@ impl JsonRpcClient {
         out
     }
 
+    /// 由消费端入站泵退出前调用，通知回合收尾逻辑已消费完尾部通知。
+    pub(crate) fn mark_inbound_drained(&self) {
+        let _ = self.inbound_drained.send(true);
+    }
+
+    /// 回合收尾专用排空：即使管道紧随回包 EOF，仍等在途尾部通知处理完毕再结束回合。
+    pub(crate) async fn drain_inbound_on_turn_end(&self) -> Result<(), ProviderError> {
+        let wait_rx = {
+            let mut q = self.inbound_queue.lock().unwrap_or_else(|e| e.into_inner());
+            let pos = if self.inbound_dead.load(Ordering::SeqCst) {
+                None
+            } else if !self.inbound_done.load(Ordering::SeqCst) {
+                Some(q.len())
+            } else if matches!(q.back(), Some(RpcInbound::Closed { .. })) {
+                Some(q.len() - 1)
+            } else {
+                None
+            };
+            pos.map(|idx| {
+                let (tx, rx) = oneshot::channel();
+                q.insert(idx, RpcInbound::Barrier(tx));
+                rx
+            })
+        };
+        if let Some(rx) = wait_rx {
+            return self.await_barrier(rx).await;
+        }
+        let mut drained_rx = self.inbound_drained.subscribe();
+        if !*drained_rx.borrow() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), drained_rx.wait_for(|d| *d)).await;
+        }
+        Ok(())
+    }
+
     /// 投递并等待入站同步栅栏，保证此前全部 `Notification` / `Request` 已由 `pump_inbound` 消费完毕。
     pub(crate) async fn flush_inbound(&self) -> Result<(), ProviderError> {
-        let (tx, rx) = oneshot::channel();
-        let queued = {
+        let wait_rx = {
             let mut q = self.inbound_queue.lock().unwrap_or_else(|e| e.into_inner());
             if self.inbound_dead.load(Ordering::SeqCst) || self.inbound_done.load(Ordering::SeqCst)
             {
-                false
+                None
             } else {
+                let (tx, rx) = oneshot::channel();
                 q.push_back(RpcInbound::Barrier(tx));
-                true
+                Some(rx)
             }
         };
-        let drained = if queued {
-            self.inbound_notify.notify_one();
-            tokio::time::timeout(Duration::from_secs(2), rx).await
-        } else {
+        let Some(rx) = wait_rx else {
             self.shutdown().await;
             return Err(ProviderError::Process(
                 "无法确认入站消息已处理完毕，已关闭连接".into(),
             ));
         };
-        if matches!(drained, Ok(Ok(()))) {
+        self.await_barrier(rx).await
+    }
+
+    async fn await_barrier(&self, rx: oneshot::Receiver<()>) -> Result<(), ProviderError> {
+        self.inbound_notify.notify_one();
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(2), rx).await,
+            Ok(Ok(()))
+        ) {
             return Ok(());
         }
         // 不能确认历史已排空时绝不复用这条连接，否则迟到的回放帧可能混入新轮次。

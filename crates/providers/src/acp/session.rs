@@ -12,7 +12,9 @@ use tracing::debug;
 
 use crate::acp::AcpAdapter;
 use crate::acp::conn::{AcpState, DesiredModel, SteerHandle, SyncOutcome};
-use crate::acp::map::{build_prompt_blocks, parse_prompt_usage, permission_outcome};
+use crate::acp::map::{
+    build_prompt_blocks, parse_prompt_usage, permission_outcome, stop_reason_error,
+};
 use crate::acp::models::AcpModel;
 use crate::acp::prompt::ActivePrompt;
 use crate::acp::question_flow::{cancel_pending_questions, respond_pending_question};
@@ -326,11 +328,14 @@ async fn run_turn(state: Arc<AcpState>, input: TurnInput, turn_gen: u64, cancel_
         Ok((stop_reason, usage)) if stop_reason == "cancelled" || state.flags.is_cancelled() => {
             (false, true, None, usage)
         }
-        Ok((_, usage)) => {
+        Ok((stop_reason, usage)) => {
             if let Some(p) = prompt {
                 p.finish();
             }
-            (true, false, None, usage)
+            match stop_reason_error(&stop_reason) {
+                Some(err) => (false, false, Some(err), usage),
+                None => (true, false, None, usage),
+            }
         }
         Err(_) if state.flags.is_cancelled() => (false, true, None, None),
         Err(err) => {
@@ -430,12 +435,10 @@ async fn execute_turn(
                 return Ok(("cancelled".into(), total_usage));
             }
         };
-        // 错误回包前的正文与工具终态也必须排空；栅栏错误不能覆盖原始 RPC 错误。
-        if !live.rpc.is_closed() {
-            let drained = live.rpc.flush_inbound().await;
-            if result.is_ok() {
-                drained?;
-            }
+        // 无论管道是否刚 EOF，必须先排空已入队的尾部通知，杜绝最后一段回复被吞。
+        let drained = live.rpc.drain_inbound_on_turn_end().await;
+        if result.is_ok() {
+            drained?;
         }
         let res = match result {
             Ok(v) => v,
@@ -584,9 +587,7 @@ async fn cancel_and_drain(
             merge_turn_usage(total_usage, parse_prompt_usage(&val));
         }
     }
-    if !rpc.is_closed() {
-        let _ = rpc.flush_inbound().await;
-    }
+    let _ = rpc.drain_inbound_on_turn_end().await;
 }
 
 #[cfg(test)]

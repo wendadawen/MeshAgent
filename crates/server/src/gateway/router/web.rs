@@ -2,8 +2,11 @@
 
 use std::path::PathBuf;
 
+use std::sync::Arc;
+
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply};
 
+use crate::gateway::idempotency::run_detached;
 use crate::gateway::{AppState, workspace};
 use crate::workspace::web_dialog::validate_file_input_paths_async;
 use crate::workspace::{CdpControl, CdpViewport};
@@ -26,7 +29,7 @@ async fn require_active_session(
 
 /// 若指令属于 `Web*` 网页/浏览器指令则统一在此处理，否则直转工作区路由。
 pub(super) async fn dispatch_or_workspace(
-    state: &AppState,
+    state: &Arc<AppState>,
     conn_id: uuid::Uuid,
     command: Command,
 ) -> Result<Reply, ErrorPayload> {
@@ -55,15 +58,20 @@ pub(super) async fn dispatch_or_workspace(
             queue_id,
             text,
         } => {
-            state
-                .sessions
-                .update_queued_message(&session_id, &queue_id, &text)
-                .await?;
-            Ok(Reply::Ok)
+            run_detached(state, |s| async move {
+                s.sessions
+                    .update_queued_message(&session_id, &queue_id, &text)
+                    .await?;
+                Ok(Reply::Ok)
+            })
+            .await
         }
         Command::ResumeQueue { session_id } => {
-            state.sessions.resume_queue(&session_id).await?;
-            Ok(Reply::Ok)
+            run_detached(state, |s| async move {
+                s.sessions.resume_queue(&session_id).await?;
+                Ok(Reply::Ok)
+            })
+            .await
         }
         Command::WebBrowserStatus => {
             Ok(Reply::WebBrowser(state.web_preview.browser_status().await))

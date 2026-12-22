@@ -409,6 +409,7 @@ pub(super) async fn pump_inbound(
             }
         }
     }
+    rpc.mark_inbound_drained();
 }
 
 pub(super) async fn handle_server_request(
