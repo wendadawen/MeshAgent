@@ -150,7 +150,6 @@ async fn run_worktree_diff(
     data_dir: &Path,
     repo_rel: Option<&str>,
     mode: WorktreeMode,
-    ignore_whitespace: bool,
 ) -> Result<(String, bool), WorkspaceError> {
     let mut args = vec![
         "--literal-pathspecs",
@@ -162,9 +161,6 @@ async fn run_worktree_diff(
         WorktreeMode::Unstaged => {}
         WorktreeMode::Staged => args.push("--cached"),
         WorktreeMode::Head => args.push("HEAD"),
-    }
-    if ignore_whitespace {
-        args.push("-w");
     }
     if let Some(p) = repo_rel {
         args.push("--");
@@ -179,7 +175,6 @@ async fn run_worktree_diff(
                 data_dir,
                 repo_rel,
                 WorktreeMode::Staged,
-                ignore_whitespace,
             ))
             .await;
         }
@@ -252,7 +247,6 @@ async fn load_turn_commit_diff(
     repo_rel: &str,
     base_sha: Option<&str>,
     head_sha: &str,
-    ignore_whitespace: bool,
 ) -> Result<Option<(String, bool, GitDiffCommitRef)>, WorkspaceError> {
     let head = match validate_sha(head_sha) {
         Ok(s) => s,
@@ -270,11 +264,15 @@ async fn load_turn_commit_diff(
     };
     let mut args = vec!["--literal-pathspecs"];
     if let Some(b) = base {
-        args.extend(["diff", "--no-ext-diff", "--no-textconv"]);
-        if ignore_whitespace {
-            args.push("-w");
-        }
-        args.extend([b, head, "--", repo_rel]);
+        args.extend([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            b,
+            head,
+            "--",
+            repo_rel,
+        ]);
     } else {
         args.extend([
             "show",
@@ -282,11 +280,10 @@ async fn load_turn_commit_diff(
             "--patch",
             "--no-ext-diff",
             "--no-textconv",
+            head,
+            "--",
+            repo_rel,
         ]);
-        if ignore_whitespace {
-            args.push("-w");
-        }
-        args.extend([head, "--", repo_rel]);
     }
     let out = run_git(repo_root, &args).await?;
     if !out.ok {
@@ -296,21 +293,6 @@ async fn load_turn_commit_diff(
     if !diff.trim().is_empty() || out.truncated {
         return Ok(Some((diff, out.truncated || truncated, meta)));
     }
-    // 开启 `-w` 时确认该提交区间确实改过此文件，避免被误踢回更早提交。
-    if ignore_whitespace {
-        let mut check = vec!["--literal-pathspecs"];
-        if let Some(b) = base {
-            check.extend(["diff", "--name-only", b, head, "--", repo_rel]);
-        } else {
-            check.extend(["show", "--format=", "--name-only", head, "--", repo_rel]);
-        }
-        if let Ok(res) = run_git(repo_root, &check).await
-            && res.ok
-            && !res.stdout.trim().is_empty()
-        {
-            return Ok(Some((String::new(), false, meta)));
-        }
-    }
     Ok(None)
 }
 
@@ -318,7 +300,6 @@ async fn load_last_commit_diff(
     repo_root: &Path,
     data_dir: &Path,
     repo_rel: &str,
-    ignore_whitespace: bool,
 ) -> Result<Option<(String, bool, GitDiffCommitRef)>, WorkspaceError> {
     let log_out = run_git(
         repo_root,
@@ -346,18 +327,17 @@ async fn load_last_commit_diff(
     if sha.is_empty() {
         return Ok(None);
     }
-    let mut args = vec![
+    let args = [
         "--literal-pathspecs",
         "show",
         "--format=",
         "--patch",
         "--no-ext-diff",
         "--no-textconv",
+        sha.as_str(),
+        "--",
+        repo_rel,
     ];
-    if ignore_whitespace {
-        args.push("-w");
-    }
-    args.extend([sha.as_str(), "--", repo_rel]);
     let (raw, capped) = run_git_bounded(repo_root, &args).await?;
     let (diff, truncated) = filtered_diff(repo_root, data_dir, raw).await?;
     Ok(Some((
@@ -422,7 +402,6 @@ pub(super) async fn load_git_diff(
                 data_dir,
                 resolved_path.as_deref(),
                 WorktreeMode::Unstaged,
-                query.ignore_whitespace,
             )
             .await?;
             let source = if diff.trim().is_empty() && !has_unstaged {
@@ -438,7 +417,6 @@ pub(super) async fn load_git_diff(
                 data_dir,
                 resolved_path.as_deref(),
                 WorktreeMode::Staged,
-                query.ignore_whitespace,
             )
             .await?;
             let source = if diff.trim().is_empty() && !has_staged {
@@ -454,7 +432,6 @@ pub(super) async fn load_git_diff(
                 data_dir,
                 resolved_path.as_deref(),
                 WorktreeMode::Head,
-                query.ignore_whitespace,
             )
             .await?;
             let source = if diff.trim().is_empty() && !has_unstaged && !has_staged {
@@ -466,14 +443,8 @@ pub(super) async fn load_git_diff(
         }
         GitDiffScope::Auto => {
             let Some(p) = resolved_path.as_deref() else {
-                let (diff, truncated) = run_worktree_diff(
-                    &repo_root,
-                    data_dir,
-                    None,
-                    WorktreeMode::Head,
-                    query.ignore_whitespace,
-                )
-                .await?;
+                let (diff, truncated) =
+                    run_worktree_diff(&repo_root, data_dir, None, WorktreeMode::Head).await?;
                 let source = if diff.trim().is_empty() {
                     GitDiffSource::Empty
                 } else {
@@ -482,48 +453,24 @@ pub(super) async fn load_git_diff(
                 return Ok(make(diff, truncated, source, None));
             };
             if has_unstaged && has_staged {
-                let (diff, truncated) = run_worktree_diff(
-                    &repo_root,
-                    data_dir,
-                    Some(p),
-                    WorktreeMode::Head,
-                    query.ignore_whitespace,
-                )
-                .await?;
+                let (diff, truncated) =
+                    run_worktree_diff(&repo_root, data_dir, Some(p), WorktreeMode::Head).await?;
                 return Ok(make(diff, truncated, GitDiffSource::Head, None));
             }
             if has_unstaged {
-                let (diff, truncated) = run_worktree_diff(
-                    &repo_root,
-                    data_dir,
-                    Some(p),
-                    WorktreeMode::Unstaged,
-                    query.ignore_whitespace,
-                )
-                .await?;
+                let (diff, truncated) =
+                    run_worktree_diff(&repo_root, data_dir, Some(p), WorktreeMode::Unstaged)
+                        .await?;
                 return Ok(make(diff, truncated, GitDiffSource::Unstaged, None));
             }
             if has_staged {
-                let (diff, truncated) = run_worktree_diff(
-                    &repo_root,
-                    data_dir,
-                    Some(p),
-                    WorktreeMode::Staged,
-                    query.ignore_whitespace,
-                )
-                .await?;
+                let (diff, truncated) =
+                    run_worktree_diff(&repo_root, data_dir, Some(p), WorktreeMode::Staged).await?;
                 return Ok(make(diff, truncated, GitDiffSource::Staged, None));
             }
             if let Some(head_sha) = query.head_sha.filter(|s| !s.trim().is_empty())
-                && let Some((diff, truncated, commit)) = load_turn_commit_diff(
-                    &repo_root,
-                    data_dir,
-                    p,
-                    query.base_sha,
-                    head_sha,
-                    query.ignore_whitespace,
-                )
-                .await?
+                && let Some((diff, truncated, commit)) =
+                    load_turn_commit_diff(&repo_root, data_dir, p, query.base_sha, head_sha).await?
             {
                 return Ok(make(
                     diff,
@@ -533,7 +480,7 @@ pub(super) async fn load_git_diff(
                 ));
             }
             if let Some((diff, truncated, commit)) =
-                load_last_commit_diff(&repo_root, data_dir, p, query.ignore_whitespace).await?
+                load_last_commit_diff(&repo_root, data_dir, p).await?
             {
                 return Ok(make(
                     diff,

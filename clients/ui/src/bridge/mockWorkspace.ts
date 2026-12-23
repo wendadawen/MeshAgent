@@ -181,15 +181,6 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           has_staged: command.scope === "staged",
         };
       }
-      case "workspace_git_branch_diff":
-        return {
-          type: "workspace_git_branch_diff",
-          current_branch: "main",
-          base_ref: command.base_ref ?? "main",
-          files: [{ status: "M", path: DIRTY_PATH, additions: 1, deletions: 0 }],
-          diff: "",
-          truncated: false,
-        };
       case "workspace_git_commit":
         return {
           type: "workspace_git_commit",

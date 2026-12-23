@@ -127,12 +127,11 @@ describe("方案 A 文件变更与 Diff 审阅全链路回归", () => {
         pathInRepo: false,
         baseSha: undefined,
         headSha: undefined,
-        ignoreWhitespace: false,
       }),
     );
   });
 
-  it("FileDiffView 回退至静态本轮修改差异时隐藏忽略空白按钮，避免误点变白板", async () => {
+  it("FileDiffView 回退至静态本轮修改差异时直接展示本轮修改提示", async () => {
     vi.spyOn(workspace, "loadGitDiff").mockResolvedValue({
       diff: "",
       truncated: false,

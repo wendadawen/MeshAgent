@@ -159,7 +159,7 @@ pub(super) async fn load_git_graph(
     })
     .await?;
     let dirty_dirs =
-        super::git_branch_diff::collect_session_dirty_dirs(&canon_repo, dir, &dirty_files);
+        super::git_diff_filter::collect_session_dirty_dirs(&canon_repo, dir, &dirty_files);
     let branch_out = match branch_res {
         Ok(out) => out,
         Err(err) => {
@@ -357,7 +357,6 @@ pub(super) async fn load_git_commit_detail(
     data_dir: &Path,
     sha: &str,
     path: Option<&str>,
-    ignore_whitespace: bool,
 ) -> Result<GitCommitDetail, WorkspaceError> {
     let sha = validate_sha(sha)?;
     let clean_path = path
@@ -369,7 +368,7 @@ pub(super) async fn load_git_commit_detail(
     };
     if let Some(p) = clean_path {
         check_diff_path(&repo_root, data_dir, p).await?;
-        let mut diff_args = vec![
+        let diff_args = [
             "--literal-pathspecs",
             "show",
             "-m",
@@ -378,11 +377,10 @@ pub(super) async fn load_git_commit_detail(
             "--patch",
             "--no-ext-diff",
             "--no-textconv",
+            sha,
+            "--",
+            p,
         ];
-        if ignore_whitespace {
-            diff_args.push("-w");
-        }
-        diff_args.extend([sha, "--", p]);
         let (raw_diff, diff_capped) = run_git_bounded(&repo_root, &diff_args).await?;
         let (diff, truncated) = filtered_diff(&repo_root, data_dir, raw_diff).await?;
         return Ok(GitCommitDetail {
@@ -414,7 +412,7 @@ pub(super) async fn load_git_commit_detail(
         "--format=",
         sha,
     ];
-    let mut diff_args = vec![
+    let diff_args = [
         "show",
         "-m",
         "--first-parent",
@@ -422,11 +420,8 @@ pub(super) async fn load_git_commit_detail(
         "--patch",
         "--no-ext-diff",
         "--no-textconv",
+        sha,
     ];
-    if ignore_whitespace {
-        diff_args.push("-w");
-    }
-    diff_args.push(sha);
     let (meta_res, status_res, numstat_res, diff_res) = tokio::join!(
         run_git(&repo_root, &meta_args),
         run_git_bounded(&repo_root, &status_args),
@@ -504,7 +499,7 @@ mod tests {
         let merge_sha = merge_sha.trim();
 
         let data_dir = Path::new("");
-        let detail = load_git_commit_detail(root, data_dir, merge_sha, None, false).await?;
+        let detail = load_git_commit_detail(root, data_dir, merge_sha, None).await?;
         assert!(
             detail
                 .files
@@ -520,8 +515,7 @@ mod tests {
         assert!(detail.diff.contains("+alpha"));
         assert!(detail.diff.contains("+from feat"));
 
-        let single =
-            load_git_commit_detail(root, data_dir, merge_sha, Some("feature.txt"), false).await?;
+        let single = load_git_commit_detail(root, data_dir, merge_sha, Some("feature.txt")).await?;
         assert!(
             single
                 .diff

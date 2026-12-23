@@ -153,7 +153,6 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> Result<Reply
             path_in_repo,
             base_sha,
             head_sha,
-            ignore_whitespace,
         } => {
             let root = session_root_dir(state, &session_id).await?;
             let res = state
@@ -166,7 +165,6 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> Result<Reply
                         path_in_repo,
                         base_sha: base_sha.as_deref(),
                         head_sha: head_sha.as_deref(),
-                        ignore_whitespace,
                     },
                 )
                 .await?;
@@ -183,32 +181,13 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> Result<Reply
             session_id,
             sha,
             path,
-            ignore_whitespace,
         } => {
             let root = session_root_dir(state, &session_id).await?;
             let detail = state
                 .git
-                .git_commit_detail(&root, &sha, path.as_deref(), ignore_whitespace)
+                .git_commit_detail(&root, &sha, path.as_deref())
                 .await?;
             Ok(Reply::WorkspaceGitCommit(detail))
-        }
-        Command::WorkspaceGitBranchDiff {
-            session_id,
-            base_ref,
-            path,
-            ignore_whitespace,
-        } => {
-            let root = session_root_dir(state, &session_id).await?;
-            let detail = state
-                .git
-                .git_branch_diff(
-                    &root,
-                    base_ref.as_deref(),
-                    path.as_deref(),
-                    ignore_whitespace,
-                )
-                .await?;
-            Ok(Reply::WorkspaceGitBranchDiff(detail))
         }
         Command::SessionProcessTree { session_id } => {
             state.sessions.get_session(&session_id).await?;

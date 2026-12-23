@@ -7,7 +7,6 @@ import type {
   FileContent,
   FileEntry,
   FileSearchMatch,
-  GitBranchDiff,
   GitBranchInfo,
   GitCommitDetail,
   GitCommitInfo,
@@ -50,7 +49,6 @@ export interface GitDiffQueryOptions {
   pathInRepo?: boolean;
   baseSha?: string;
   headSha?: string;
-  ignoreWhitespace?: boolean;
 }
 
 async function call<T extends Reply["type"]>(
@@ -126,7 +124,6 @@ export async function loadGitDiff(
       ...(opts.pathInRepo ? { path_in_repo: true } : {}),
       ...(opts.baseSha ? { base_sha: opts.baseSha } : {}),
       ...(opts.headSha ? { head_sha: opts.headSha } : {}),
-      ...(opts.ignoreWhitespace ? { ignore_whitespace: true } : {}),
     },
     "workspace_git_diff",
   );
@@ -144,7 +141,6 @@ export async function loadGitCommit(
   sessionId: string,
   sha: string,
   path?: string,
-  ignoreWhitespace = false,
 ): Promise<GitCommitDetail> {
   const { type: _, ...detail } = await call(
     {
@@ -152,28 +148,8 @@ export async function loadGitCommit(
       session_id: sessionId,
       sha,
       ...(path ? { path } : {}),
-      ...(ignoreWhitespace ? { ignore_whitespace: true } : {}),
     },
     "workspace_git_commit",
-  );
-  return detail;
-}
-
-export async function loadGitBranchDiff(
-  sessionId: string,
-  baseRef: string | null = null,
-  path?: string,
-  ignoreWhitespace = false,
-): Promise<GitBranchDiff> {
-  const { type: _, ...detail } = await call(
-    {
-      type: "workspace_git_branch_diff",
-      session_id: sessionId,
-      base_ref: baseRef,
-      ...(path ? { path } : {}),
-      ...(ignoreWhitespace ? { ignore_whitespace: true } : {}),
-    },
-    "workspace_git_branch_diff",
   );
   return detail;
 }

@@ -310,9 +310,6 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         head_sha: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
-        ignore_whitespace: bool,
     },
     /// 查询单次 Git 提交的改动文件与有界 diff（传入 `path` 时仅拉取单文件 diff）。
     WorkspaceGitCommit {
@@ -321,21 +318,6 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         path: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
-        ignore_whitespace: bool,
-    },
-    /// 查询当前分支相对默认/指定基线分支（`merge-base...HEAD`）的总改动文件清单与有界 diff。
-    WorkspaceGitBranchDiff {
-        session_id: String,
-        #[serde(default)]
-        base_ref: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
-        path: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
-        ignore_whitespace: bool,
     },
     /// 查询当前会话的真实操作系统进程树（Agent CLI 及其派生子进程）。
     SessionProcessTree { session_id: String },

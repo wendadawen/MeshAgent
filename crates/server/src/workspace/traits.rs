@@ -50,7 +50,6 @@ pub struct GitDiffQuery<'a> {
     pub path_in_repo: bool,
     pub base_sha: Option<&'a str>,
     pub head_sha: Option<&'a str>,
-    pub ignore_whitespace: bool,
 }
 
 /// 工作区或提交区间 Diff 查询结果（含命中来源、双侧脏标记与关联提交摘要）。

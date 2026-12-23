@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
 import { DiffLines } from "../src/components/DiffLines";
@@ -86,37 +86,14 @@ it("FileDiffView 支持 -w 切换、Shift+点击区间选行与多条批注批�
     has_staged: false,
   });
 
-  const { rerender } = render(
-    <FileDiffView
-      sessionId="s1"
-      path="src/a.ts"
-      preferStaged={false}
-      ignoreWs={false}
-      refreshTick={0}
-    />,
-  );
+  render(<FileDiffView sessionId="s1" path="src/a.ts" preferStaged={false} refreshTick={0} />);
   await screen.findByText("+const b = 2;");
-
-  // 通过顶栏菜单开启忽略空白 (-w) 后按 ignoreWhitespace=true 重新加载，并展示已忽略空白恢复入口
-  rerender(
-    <FileDiffView
-      sessionId="s1"
-      path="src/a.ts"
-      preferStaged={false}
-      ignoreWs={true}
-      refreshTick={0}
-    />,
-  );
-  await waitFor(() => {
-    expect(diffSpy).toHaveBeenCalledWith("s1", "src/a.ts", {
-      scope: "auto",
-      pathInRepo: false,
-      baseSha: undefined,
-      headSha: undefined,
-      ignoreWhitespace: true,
-    });
+  expect(diffSpy).toHaveBeenCalledWith("s1", "src/a.ts", {
+    scope: "auto",
+    pathInRepo: false,
+    baseSha: undefined,
+    headSha: undefined,
   });
-  expect(screen.getByText("已忽略空白")).toBeTruthy();
 
   // 单行选择并 Shift+点击扩展至区间 L2-L3
   fireEvent.click(await screen.findByRole("button", { name: "选择第 2 行" }));
@@ -147,7 +124,7 @@ it("FileDiffView 支持 -w 切换、Shift+点击区间选行与多条批注批�
   expect(screen.queryByText(/已收集/)).toBeNull();
 });
 
-it("GitTab 支持分支总改动与跳文件面板，且不展示 Worktree 入口与同仓库横幅", async () => {
+it("GitTab 单行顶栏支持未提交跳文件面板，且不展示分支总改动、忽略空白、Worktree 入口与同仓库横幅", async () => {
   const s1 = makeSession({
     id: "s1",
     title: "主会话",
@@ -171,13 +148,6 @@ it("GitTab 支持分支总改动与跳文件面板，且不展示 Worktree 入�
     branches: [],
     commits: [],
   });
-  const branchDiffSpy = vi.spyOn(workspace, "loadGitBranchDiff").mockResolvedValue({
-    current_branch: "feat/demo",
-    base_ref: "main",
-    files: [{ path: "src/index.ts", status: "M", additions: 1, deletions: 0 }],
-    diff: MULTI_FILE_DIFF,
-    truncated: false,
-  });
 
   render(<GitTab session={s1} />);
 
@@ -187,13 +157,8 @@ it("GitTab 支持分支总改动与跳文件面板，且不展示 Worktree 入�
   expect(useMesh.getState().fileOpenRequest?.path).toBe("src/index.ts");
   expect(useMesh.getState().panels.s1?.tab).toBe("files");
 
-  // 切换分支总改动
-  fireEvent.click(screen.getByRole("button", { name: "分支总改动" }));
-  await waitFor(() => {
-    expect(branchDiffSpy).toHaveBeenCalledWith("s1", null, undefined, false);
-  });
-  expect(await screen.findByText("main...feat/demo")).toBeTruthy();
-
+  expect(screen.queryByRole("button", { name: "分支总改动" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "忽略空白" })).toBeNull();
   expect(screen.queryByText(/正在同一仓库工作/)).toBeNull();
   expect(screen.queryByRole("button", { name: /Worktree/i })).toBeNull();
 });

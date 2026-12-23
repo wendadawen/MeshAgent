@@ -197,7 +197,6 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
                 path_in_repo: true,
                 base_sha: None,
                 head_sha: None,
-                ignore_whitespace: false,
             },
             Reply::WorkspaceGitDiff { diff, .. } => diff
         );
@@ -224,7 +223,6 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             path_in_repo: true,
             base_sha: None,
             head_sha: None,
-            ignore_whitespace: false,
         },
         Reply::WorkspaceGitDiff { diff, .. } => diff
     );
@@ -241,7 +239,6 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             path_in_repo: true,
             base_sha: None,
             head_sha: None,
-            ignore_whitespace: false,
         },
     )
     .await?;
@@ -265,7 +262,6 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
                 path_in_repo: true,
                 base_sha: None,
                 head_sha: None,
-                ignore_whitespace: false,
             },
             ErrorCode::FileAccessDenied,
         )
@@ -281,7 +277,6 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             session_id: sid.clone(),
             sha: head.sha.clone(),
             path: None,
-            ignore_whitespace: false,
         },
         Reply::WorkspaceGitCommit(detail) => detail
     );
@@ -302,7 +297,6 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             session_id: sid.clone(),
             sha: head.sha.clone(),
             path: Some("子目录 app/中文 说明.txt".into()),
-            ignore_whitespace: false,
         },
         Reply::WorkspaceGitCommit(single) => single
     );
@@ -326,7 +320,6 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             session_id: sid,
             sha: head.sha.clone(),
             path: Some(".env".into()),
-            ignore_whitespace: false,
         },
         ErrorCode::FileAccessDenied,
     )
@@ -358,7 +351,6 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             path_in_repo: false,
             base_sha: None,
             head_sha: None,
-            ignore_whitespace: false,
         },
         Reply::WorkspaceGitDiff {
             diff, truncated, ..

@@ -123,38 +123,6 @@ async fn dual_staged_unstaged_and_commit_range_and_last_commit_fallback()
     assert!(last_res.diff.contains("+    let w = 3;"));
     assert_eq!(last_res.commit.as_ref().map(|c| c.commit_count), Some(1));
 
-    // 4) 纯空白提交开启 -w 时停留在 TurnCommit 而非误落回更早提交。
-    let pre_ws = head_sha.clone();
-    std::fs::write(
-        root.join("app.rs"),
-        "fn main() {\n        let v = 2;\n    let w = 3;\n}\n",
-    )
-    .map_err(|e| WorkspaceError::Io(e.to_string()))?;
-    git(root, &["add", "app.rs"]);
-    git_commit_staged(root, "format only");
-    let post_ws = read_head_sha(root)
-        .await
-        .ok_or_else(|| WorkspaceError::Git("missing post_ws".into()))?;
-    let ws_res = ops
-        .git_diff(
-            root,
-            GitDiffQuery {
-                path: Some("app.rs"),
-                scope: GitDiffScope::Auto,
-                base_sha: Some(&pre_ws),
-                head_sha: Some(&post_ws),
-                ignore_whitespace: true,
-                ..Default::default()
-            },
-        )
-        .await?;
-    assert_eq!(ws_res.source, GitDiffSource::TurnCommit);
-    assert!(ws_res.diff.trim().is_empty());
-    assert_eq!(
-        ws_res.commit.as_ref().map(|c| c.sha.as_str()),
-        Some(post_ws.as_str())
-    );
-
     Ok(())
 }
 

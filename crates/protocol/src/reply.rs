@@ -12,8 +12,8 @@ use crate::model::{
     SessionStats,
 };
 use crate::workspace::{
-    BgTaskInfo, CdpTargetInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchDiff,
-    GitBranchInfo, GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffSource, GitStatusFile,
+    BgTaskInfo, CdpTargetInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
+    GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffSource, GitStatusFile,
     SessionProcessEntry, WebBrowserInfo, WebControlState,
 };
 
@@ -151,7 +151,6 @@ pub enum Reply {
         commit: Option<GitDiffCommitRef>,
     },
     WorkspaceGitCommit(GitCommitDetail),
-    WorkspaceGitBranchDiff(GitBranchDiff),
     SessionProcessTree {
         processes: Vec<SessionProcessEntry>,
     },

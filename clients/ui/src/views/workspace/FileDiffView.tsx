@@ -65,8 +65,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
   gitHeadSha?: string;
   fallbackDiff?: string;
   autoOpened?: boolean;
-  ignoreWs?: boolean;
-  onFallbackStateChange?: (isFallback: boolean) => void;
   onEmptyAutoFallback?: () => void;
   onSwitchToSource?: () => void;
   refreshTick: number;
@@ -81,8 +79,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
     gitHeadSha,
     fallbackDiff,
     autoOpened = false,
-    ignoreWs = false,
-    onFallbackStateChange,
     onEmptyAutoFallback,
     onSwitchToSource,
     refreshTick,
@@ -109,12 +105,8 @@ export const FileDiffView = memo(function FileDiffView(props: {
   }, [path, gitBaseSha, gitHeadSha]);
 
   useEffect(() => {
-    onFallbackStateChange?.(state.fromTurnFallback);
-  }, [onFallbackStateChange, state.fromTurnFallback]);
-
-  useEffect(() => {
     setSelection(null);
-  }, [path, scopeMode, ignoreWs, refreshTick, retryTick]);
+  }, [path, scopeMode, refreshTick, retryTick]);
 
   useEffect(() => {
     const valid = guard.begin("diff");
@@ -158,15 +150,13 @@ export const FileDiffView = memo(function FileDiffView(props: {
           pathInRepo,
           baseSha: gitBaseSha,
           headSha: gitHeadSha,
-          ignoreWhitespace: ignoreWs,
         });
         if (!valid()) return;
         const liveDiff = res.diff.trim() ? res.diff : "";
         const isCommitOrDirty = res.source !== "empty";
-        const useFallback =
-          !liveDiff && !isCommitOrDirty && !ignoreWs && Boolean(fallbackDiff?.trim());
+        const useFallback = !liveDiff && !isCommitOrDirty && Boolean(fallbackDiff?.trim());
         const finalDiff = useFallback ? (fallbackDiff ?? "") : res.diff;
-        if (!finalDiff.trim() && !deleted && autoOpened && !ignoreWs && !isCommitOrDirty) {
+        if (!finalDiff.trim() && !deleted && autoOpened && !isCommitOrDirty) {
           onEmptyAutoFallback?.();
           return;
         }
@@ -226,7 +216,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
     fallbackDiff,
     autoOpened,
     onEmptyAutoFallback,
-    ignoreWs,
     refreshTick,
     retryTick,
   ]);
@@ -258,8 +247,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
     state.source === "staged" ||
     Boolean(commit) ||
     state.fromTurnFallback ||
-    state.truncated ||
-    ignoreWs;
+    state.truncated;
 
   return (
     <div className={chrome.paneFlex}>
@@ -279,9 +267,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
               </>
             ) : null}
             {state.truncated ? <span className={chrome.miniChip}>已截断</span> : null}
-            {ignoreWs && !state.fromTurnFallback ? (
-              <span className={chrome.miniChip}>已忽略空白</span>
-            ) : null}
           </div>
           <div className={diffStyles.metaRight}>
             {showDualScope ? (
@@ -339,11 +324,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
       ) : !state.diff.trim() ? (
         <div className={chrome.paneEmpty}>
           <div>
-            {ignoreWs
-              ? "忽略空白后暂无差异"
-              : deleted
-                ? "未找到该已删除文件的 Git 差异记录"
-                : "工作区与最近提交均暂无文本差异"}
+            {deleted ? "未找到该已删除文件的 Git 差异记录" : "工作区与最近提交均暂无文本差异"}
           </div>
           <div className={styles.diffEmptyActs}>
             {!deleted && onSwitchToSource ? (

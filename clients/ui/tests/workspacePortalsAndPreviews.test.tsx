@@ -346,13 +346,6 @@ describe("P1-6 & P2-1: Files/Git/Web/Review 状态联动、队列与输入法防
         },
       ],
     });
-    const branchDiffSpy = vi.spyOn(workspace, "loadGitBranchDiff").mockResolvedValue({
-      current_branch: "feat",
-      base_ref: "main",
-      files: [],
-      diff: "",
-      truncated: false,
-    });
     const commitSpy = vi.spyOn(workspace, "loadGitCommit").mockResolvedValue({
       sha: "aaaa1111bbbb2222",
       author: "dev",
@@ -366,25 +359,19 @@ describe("P1-6 & P2-1: Files/Git/Web/Review 状态联动、队列与输入法防
     const view = render(<GitTab session={session} active />);
     await view.findByText("feat: demo");
 
-    fireEvent.click(view.getByRole("button", { name: "分支总改动" }));
-    await waitFor(() => expect(branchDiffSpy).toHaveBeenCalledTimes(1));
-    expect(view.getAllByRole("button", { name: "忽略空白" }).length).toBe(1);
-
-    fireEvent.click(view.getByTitle("刷新"));
-    await waitFor(() => expect(branchDiffSpy).toHaveBeenCalledTimes(2));
-
-    expect(dispatchBack()).toBe(true);
-    await view.findByText("feat: demo");
-    // 历史列表页不再展示无意义的「忽略空白」按钮
+    // 顶栏已精简为单行：不含「分支总改动」与「忽略空白」冗余按钮
+    expect(view.queryByRole("button", { name: "分支总改动" })).toBeNull();
     expect(view.queryByRole("button", { name: "忽略空白" })).toBeNull();
 
     fireEvent.click(view.getByText("feat: demo"));
     const fileItems = await view.findAllByText("src/a.ts");
     fireEvent.click(fileItems[0]!);
-    fireEvent.click(await view.findByRole("button", { name: "忽略空白" }));
     await waitFor(() => {
-      expect(commitSpy).toHaveBeenCalledWith("s-git", "aaaa1111bbbb2222", "src/a.ts", true);
+      expect(commitSpy).toHaveBeenCalledWith("s-git", "aaaa1111bbbb2222", "src/a.ts");
     });
+
+    expect(dispatchBack()).toBe(true);
+    await view.findByText("feat: demo");
   });
 
   it("WebTab 切标签清旧浮层；WebOverlayDialogs 单浮层队列且不挂 role=dialog", async () => {

@@ -116,7 +116,6 @@ describe("FilesTab Git 状态、筛选与单文件 Diff 预览", () => {
       pathInRepo: true,
       baseSha: undefined,
       headSha: undefined,
-      ignoreWhitespace: false,
     });
 
     // 切回源码正常还原。

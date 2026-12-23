@@ -179,8 +179,6 @@ describe("路径面包屑拆分与点击跳转目录", () => {
         path="crates/server/src/gateway/workspace.rs"
         diff="@@ -1 +1 @@\n-a\n+b\n"
         truncated={false}
-        ignoreWhitespace={false}
-        onToggleIgnoreWhitespace={() => {}}
         onClose={() => {}}
       />,
     );

@@ -73,7 +73,7 @@ async fn git_graph_and_commit_detail_work_on_real_repo() -> Result<(), Workspace
             .len(),
         1
     );
-    let detail = ops.git_commit_detail(root, &head.sha, None, false).await?;
+    let detail = ops.git_commit_detail(root, &head.sha, None).await?;
     assert_eq!(detail.sha, head.sha);
     assert!(
         detail
@@ -343,7 +343,7 @@ async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_sensit
         .ok_or_else(|| WorkspaceError::Git("missing head".into()))?;
 
     // 整次提交被前排大 HTML 截断在 256 KB，尾部小文件不在整包 diff 中。
-    let whole = ops.git_commit_detail(root, &head.sha, None, false).await?;
+    let whole = ops.git_commit_detail(root, &head.sha, None).await?;
     assert!(whole.truncated);
     assert!(whole.files.iter().any(|f| f.path == "z_中文日志.md"));
     assert!(whole.files.iter().all(|f| f.path != ".env"));
@@ -351,21 +351,20 @@ async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_sensit
 
     // 按单文件拉取时，直接得到该文件的完整未截断 diff；敏感路径依然拦截。
     let tail = ops
-        .git_commit_detail(root, &head.sha, Some("z_中文日志.md"), false)
+        .git_commit_detail(root, &head.sha, Some("z_中文日志.md"))
         .await?;
     assert!(!tail.truncated);
     assert!(tail.diff.contains("+第一行"));
     assert!(tail.diff.contains("+第二行"));
 
     let big = ops
-        .git_commit_detail(root, &head.sha, Some("a_huge.html"), false)
+        .git_commit_detail(root, &head.sha, Some("a_huge.html"))
         .await?;
     assert!(big.truncated);
     assert!(!big.diff.is_empty());
 
     assert!(matches!(
-        ops.git_commit_detail(root, &head.sha, Some(".env"), false)
-            .await,
+        ops.git_commit_detail(root, &head.sha, Some(".env")).await,
         Err(WorkspaceError::FileAccessDenied(_))
     ));
     Ok(())

@@ -2,7 +2,9 @@
 
 use crate::workspace::external_files::PathPolicy;
 use crate::workspace::traits::WorkspaceError;
+use mesh_protocol::GitStatusFile;
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub(super) struct RepoPaths {
@@ -308,6 +310,37 @@ pub(in crate::workspace) fn parse_commit_files(
         }
     }
     files
+}
+
+/// 从脏文件清单聚合祖先目录集合（升序去重）；会话根目录位于仓库子目录时自动映射为相对路径。
+pub(super) fn collect_session_dirty_dirs(
+    canon_repo: &Path,
+    dir: &Path,
+    dirty_files: &[GitStatusFile],
+) -> Vec<String> {
+    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let prefix = canon_dir
+        .strip_prefix(canon_repo)
+        .ok()
+        .and_then(super::files::to_slash_path)
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("{p}/"));
+    let mut dirs = BTreeSet::new();
+    for file in dirty_files {
+        let Some(mut cur) = (match prefix.as_deref() {
+            Some(p) => file.path.strip_prefix(p),
+            None => Some(file.path.as_str()),
+        }) else {
+            continue;
+        };
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if parent.is_empty() || !dirs.insert(parent.to_owned()) {
+                break;
+            }
+            cur = parent;
+        }
+    }
+    dirs.into_iter().collect()
 }
 
 #[cfg(test)]

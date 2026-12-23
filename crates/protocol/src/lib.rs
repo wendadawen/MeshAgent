@@ -32,10 +32,10 @@ pub use model::{
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 pub use workspace::{
     BgTaskInfo, BgTaskKind, BgTaskStatus, CdpTargetInfo, FileChunk, FileContent, FileEntry,
-    FileSearchMatch, GitBranchDiff, GitBranchInfo, GitCommitDetail, GitCommitInfo,
-    GitDiffCommitRef, GitDiffScope, GitDiffSource, GitFileChange, GitStatusFile,
-    SessionProcessEntry, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebControlHolder,
-    WebControlState, WebDialogKind, WebFileChooserMode, WebPointerAction, WebSelectOption,
+    FileSearchMatch, GitBranchInfo, GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffScope,
+    GitDiffSource, GitFileChange, GitStatusFile, SessionProcessEntry, WebBrowserInfo,
+    WebCdpInputEvent, WebCdpNavAction, WebControlHolder, WebControlState, WebDialogKind,
+    WebFileChooserMode, WebPointerAction, WebSelectOption,
 };
 
 #[cfg(test)]
@@ -47,15 +47,15 @@ mod ts_export {
         ApprovalDecision, ApprovalRequest, AutoCompactSpec, BgTaskInfo, BgTaskKind, BgTaskStatus,
         CdpTargetInfo, CollabChild, CollabTurn, CollabTurnStatus, Command, ContextResetKind,
         ContextSample, DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload, Event, EventEnvelope,
-        ExternalMcpServer, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchDiff,
-        GitBranchInfo, GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffScope,
-        GitDiffSource, GitFileChange, GitStatusFile, HubScope, HubSettings, ImageAttachment,
-        LinkInfo, ModelInfo, ModelPref, ModelPrefs, ModelSelection, PermissionMode, ProviderInfo,
-        ProviderKind, ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage,
-        QuotaBucket, Reply, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo,
-        SessionSearchHit, SessionStats, SessionStatus, StreamChannel, TurnInference, TurnKind,
-        TurnUsage, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebControlHolder,
-        WebControlState, WebDialogKind, WebFileChooserMode, WebPointerAction, WebSelectOption,
+        ExternalMcpServer, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
+        GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffScope, GitDiffSource,
+        GitFileChange, GitStatusFile, HubScope, HubSettings, ImageAttachment, LinkInfo, ModelInfo,
+        ModelPref, ModelPrefs, ModelSelection, PermissionMode, ProviderInfo, ProviderKind,
+        ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket,
+        Reply, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo, SessionSearchHit,
+        SessionStats, SessionStatus, StreamChannel, TurnInference, TurnKind, TurnUsage,
+        WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebControlHolder, WebControlState,
+        WebDialogKind, WebFileChooserMode, WebPointerAction, WebSelectOption,
     };
 
     #[test]
@@ -135,7 +135,6 @@ mod ts_export {
             FileContent,
             FileSearchMatch,
             GitBranchInfo,
-            GitBranchDiff,
             GitCommitInfo,
             GitDiffScope,
             GitDiffSource,

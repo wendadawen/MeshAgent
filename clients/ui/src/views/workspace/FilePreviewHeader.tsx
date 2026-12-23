@@ -40,9 +40,6 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   displayedSource: string;
   review?: ReviewSessionContext;
   onStepReview?: (delta: -1 | 1) => void;
-  ignoreWs?: boolean;
-  canToggleIgnoreWs?: boolean;
-  onToggleIgnoreWs?: () => void;
   onBack: () => void;
   onExitFullscreen: () => void;
   onEnterFullscreen: () => void;
@@ -159,16 +156,6 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
         </IconButton>
         {moreOpen ? (
           <Popover placement="below-end" mobileSheet sheetTitle="文件操作" onDismiss={closeMore}>
-            {props.viewMode === "diff" && props.canToggleIgnoreWs && props.onToggleIgnoreWs ? (
-              <MenuItem
-                icon={props.ignoreWs ? "check" : "branch"}
-                label={props.ignoreWs ? "显示空白差异" : "忽略空白"}
-                onClick={() => {
-                  closeMore();
-                  props.onToggleIgnoreWs?.();
-                }}
-              />
-            ) : null}
             {canOpenEditor ? (
               <MenuItem
                 icon="compose"

@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use mesh_protocol::{GitBranchDiff, GitCommitDetail};
+use mesh_protocol::GitCommitDetail;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::workspace::traits::{GitDiffQuery, GitDiffResult, GitGraphData, WorkspaceError};
-use crate::workspace::{git_branch_diff, git_file_diff, git_graph};
+use crate::workspace::{git_file_diff, git_graph};
 
 const STDOUT_LIMIT: usize = 2 * 1024 * 1024;
 const STDERR_LIMIT: usize = 64 * 1024;
@@ -75,26 +75,8 @@ impl LocalGitOps {
         dir: &Path,
         sha: &str,
         path: Option<&str>,
-        ignore_whitespace: bool,
     ) -> Result<GitCommitDetail, WorkspaceError> {
-        git_graph::load_git_commit_detail(dir, &self.data_dir, sha, path, ignore_whitespace).await
-    }
-
-    pub async fn git_branch_diff(
-        &self,
-        dir: &Path,
-        base_ref: Option<&str>,
-        path: Option<&str>,
-        ignore_whitespace: bool,
-    ) -> Result<GitBranchDiff, WorkspaceError> {
-        git_branch_diff::load_git_branch_diff(
-            dir,
-            &self.data_dir,
-            base_ref,
-            path,
-            ignore_whitespace,
-        )
-        .await
+        git_graph::load_git_commit_detail(dir, &self.data_dir, sha, path).await
     }
 }
 

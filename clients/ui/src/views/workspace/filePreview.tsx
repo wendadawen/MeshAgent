@@ -107,8 +107,6 @@ export function FilePreviewPane(props: {
   );
   const [diffAutoOpened, setDiffAutoOpened] = useState(Boolean(props.initialDiff && canDiff));
   const [diffFallbackNotice, setDiffFallbackNotice] = useState(false);
-  const [ignoreWs, setIgnoreWs] = useState(false);
-  const [canToggleIgnoreWs, setCanToggleIgnoreWs] = useState(!isExternal);
   const [refreshTick, setRefreshTick] = useState(0);
   const [prettyJson, setPrettyJson] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
@@ -174,11 +172,6 @@ export function FilePreviewPane(props: {
     }
     if (targetLine && targetLine !== prev && viewMode !== "source") setViewMode("source");
   }, [targetLine, viewMode, props.jumpTick, props.initialDiff, canDiff]);
-
-  useEffect(() => {
-    setIgnoreWs(false);
-    setCanToggleIgnoreWs(!isExternal);
-  }, [file.path, isExternal, props.gitBaseSha, props.gitHeadSha]);
 
   const handleEmptyDiffFallback = useCallback(() => {
     setDiffAutoOpened(false);
@@ -401,9 +394,6 @@ export function FilePreviewPane(props: {
         displayedSource={displayedSource}
         review={props.review}
         onStepReview={props.onStepReview}
-        ignoreWs={ignoreWs}
-        canToggleIgnoreWs={canToggleIgnoreWs}
-        onToggleIgnoreWs={() => setIgnoreWs((v) => !v)}
         onBack={props.onBack}
         onExitFullscreen={() => setFullscreen(false)}
         onEnterFullscreen={() => setFullscreen(true)}
@@ -478,8 +468,6 @@ export function FilePreviewPane(props: {
             gitHeadSha={props.gitHeadSha}
             fallbackDiff={props.fallbackDiff}
             autoOpened={diffAutoOpened}
-            ignoreWs={ignoreWs}
-            onFallbackStateChange={(isFallback) => setCanToggleIgnoreWs(!isFallback)}
             onEmptyAutoFallback={handleEmptyDiffFallback}
             onSwitchToSource={handleSwitchToSource}
             refreshTick={refreshTick}
