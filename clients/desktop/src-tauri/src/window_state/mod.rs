@@ -168,11 +168,11 @@ fn apply_window_bounds(window: &WebviewWindow, bounds: WindowBounds, space: Coor
     }
 }
 
-/// 同步系统深浅色对应的主画布底色，降低窗口冷启动首帧闪白。
+/// 同步系统深浅色对应的外壳底色（与 `clients/ui/src/styles/tokens.css` 的 `--color-bg-side` 保持一致），降低窗口冷启动首帧闪白。
 fn apply_theme_background(window: &WebviewWindow) {
     let color = match window.theme().ok() {
-        Some(Theme::Dark) => Color(0x14, 0x15, 0x18, 0xff),
-        _ => Color(0xfc, 0xfc, 0xfc, 0xff),
+        Some(Theme::Dark) => Color(0x0e, 0x0e, 0x10, 0xff),
+        _ => Color(0xf2, 0xf2, 0xf4, 0xff),
     };
     let _ = window.set_background_color(Some(color));
 }

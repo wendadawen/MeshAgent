@@ -17,10 +17,9 @@ use mesh_connector::{
 };
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
-use tracing_subscriber::EnvFilter;
 
 use crate::commands::MobileState;
-use crate::tauri_shared::build_html_preview_response;
+use crate::tauri_shared::{build_html_preview_response, init_tracing};
 use crate::updater::{UpdaterState, spawn_startup_cleanup};
 
 /// 注册原生通知点击监听：仅转发真实定位目标，绝不在点击时自动批准或执行命令。
@@ -120,11 +119,7 @@ fn spawn_network_wake_listener(
 /// 启动 MeshAgent 移动端应用（Android / iOS 统一入口）。
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .try_init();
+    init_tracing();
     let pool = Arc::new(HubPool::default_client(ConnectionProfile::Mobile));
     let html_preview = Arc::new(HtmlPreviewStore::new());
     let protocol_preview = Arc::clone(&html_preview);

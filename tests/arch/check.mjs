@@ -304,7 +304,7 @@ function checkFileSizes() {
   }
 }
 
-// 4. 阻止生产 Rust 代码通过 #[allow(clippy::...)] 绕过根 Cargo.toml deny 规则（unsafe/todo/too_many_arguments 已由 forbid 锁死）
+// 4. 阻止生产 Rust 代码通过 #[allow/expect(clippy::...)] 绕过根 Cargo.toml deny 规则（unsafe/todo/too_many_arguments 已由 forbid 锁死）
 function checkRustLintBypasses() {
   const rsFiles = [
     ...walkFiles(path.join(ROOT, "crates"), (f) => f.endsWith(".rs")),
@@ -313,13 +313,13 @@ function checkRustLintBypasses() {
     path.join(ROOT, "clients/tauri_shared.rs"),
   ].filter((f) => fs.existsSync(f));
   const bypassRe =
-    /#!?\[[^\]]*\ballow\s*\([^)]*clippy::(?:unwrap_used|expect_used|panic|all|restriction)\b/;
+    /#!?\[[^\]]*\b(?:allow|expect)\s*\([^)]*clippy::(?:unwrap_used|expect_used|panic|all|restriction)\b/;
   for (const file of rsFiles) {
     const r = rel(file);
     if (isRustTestOnlyFile(r)) continue;
     const code = stripRustComments(stripInlineTests(fs.readFileSync(file, "utf8")));
     if (bypassRe.test(code)) {
-      fail("rust-no-lint-bypass", `${r} 生产代码禁止通过 allow(clippy::...) 绕过崩溃红线`);
+      fail("rust-no-lint-bypass", `${r} 生产代码禁止通过 allow/expect(clippy::...) 绕过崩溃红线`);
     }
   }
 }
@@ -344,27 +344,47 @@ function checkKatexAbiConsistency() {
   }
 }
 
-// 6. 检查 E2E 模块注册完整，且 E2E/冒烟测试禁止裸 sleep 同步
+// 6. 检查 E2E 模块注册完整，且全仓 Rust 测试代码禁止裸 sleep 同步
 function checkTestHygiene() {
-  const files = new Set([
-    ...walkFiles(path.join(ROOT, "tests/e2e"), (f) => f.endsWith(".rs")),
-    ...walkFiles(ROOT, (f) => f.endsWith("_smoke.rs")),
-  ]);
-  for (const file of files) {
+  const e2eFiles = walkFiles(path.join(ROOT, "tests/e2e"), (f) => f.endsWith(".rs"));
+  for (const file of e2eFiles) {
+    if (path.basename(file) !== "main.rs") continue;
     const lines = fs.readFileSync(file, "utf8").split("\n");
-    if (path.basename(file) === "main.rs") {
-      const dir = path.dirname(file);
-      const mods = new Set(lines.map((line) => line.match(/^mod (\w+);/)?.[1]));
-      for (const name of fs.readdirSync(dir)) {
-        if (name.endsWith(".rs") && name !== "main.rs" && !mods.has(path.basename(name, ".rs"))) {
-          fail("e2e-module", `${rel(file)} 未注册同目录的 ${name}`);
-        }
+    const dir = path.dirname(file);
+    const mods = new Set(lines.map((line) => line.match(/^mod (\w+);/)?.[1]));
+    for (const name of fs.readdirSync(dir)) {
+      if (name.endsWith(".rs") && name !== "main.rs" && !mods.has(path.basename(name, ".rs"))) {
+        fail("e2e-module", `${rel(file)} 未注册同目录的 ${name}`);
       }
     }
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i] ?? "";
-      if (/\bsleep\s*\(/.test(line) && !line.includes("allow-sleep:")) {
-        fail("test-no-sleep", `${rel(file)}:${i + 1} 禁止在 E2E 和冒烟测试中使用固定 sleep`);
+  }
+
+  const rsFiles = new Set([
+    ...e2eFiles,
+    ...walkFiles(ROOT, (f) => f.endsWith("_smoke.rs")),
+    ...walkFiles(path.join(ROOT, "crates"), (f) => f.endsWith(".rs")),
+    ...walkFiles(path.join(ROOT, "clients/desktop/src-tauri"), (f) => f.endsWith(".rs")),
+    ...walkFiles(path.join(ROOT, "clients/mobile/src-tauri"), (f) => f.endsWith(".rs")),
+  ]);
+  const inlineTestRe = /^#\[cfg\(test\)\]\s*(?:\n\s*#\[[^\]]*\]\s*)*\n?\s*mod\s+tests\b/m;
+  for (const file of rsFiles) {
+    const r = rel(file);
+    const src = fs.readFileSync(file, "utf8");
+    const fullTestFile =
+      r.startsWith("tests/e2e/") || r.endsWith("_smoke.rs") || isRustTestOnlyFile(r);
+    let checkStartLine = 0;
+    let slice = src;
+    if (!fullTestFile) {
+      const m = src.match(inlineTestRe);
+      if (!m || m.index === undefined) continue;
+      checkStartLine = src.slice(0, m.index).split("\n").length - 1;
+      slice = src.slice(m.index);
+    }
+    const rawLines = slice.split("\n");
+    const codeLines = stripRustComments(slice).split("\n");
+    for (let i = 0; i < codeLines.length; i += 1) {
+      if (/\bsleep\s*\(/.test(codeLines[i] ?? "") && !(rawLines[i] ?? "").includes("allow-sleep:")) {
+        fail("test-no-sleep", `${r}:${checkStartLine + i + 1} 禁止在 Rust 测试中使用固定 sleep`);
       }
     }
   }

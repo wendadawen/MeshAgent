@@ -278,7 +278,7 @@ mod tests {
 
     enum Action {
         Pending,
-        Ok(Duration, &'static str),
+        Ok(&'static str),
         KeyMismatch(&'static str),
         Err(&'static str),
     }
@@ -301,12 +301,7 @@ mod tests {
             };
             match action {
                 Action::Pending => std::future::pending().await,
-                Action::Ok(delay, label) => {
-                    if !delay.is_zero() {
-                        tokio::time::sleep(*delay).await;
-                    }
-                    Ok(Box::new(DummyChannel(label)))
-                }
+                Action::Ok(label) => Ok(Box::new(DummyChannel(label))),
                 Action::KeyMismatch(msg) => Err(TransportError::PublicKeyMismatch((*msg).into())),
                 Action::Err(msg) => Err(TransportError::Connect((*msg).into())),
             }
@@ -355,12 +350,12 @@ mod tests {
         assert!(via(&cfg).is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stalled_lan_races_relay_after_head_start_without_waiting_full_timeout() {
         let relay_dials = Arc::new(AtomicUsize::new(0));
         let dialer: Arc<dyn Dialer> = Arc::new(StubDialer {
             lan: Action::Pending,
-            relay: Action::Ok(Duration::from_millis(10), "relay"),
+            relay: Action::Ok("relay"),
             relay_dials: Arc::clone(&relay_dials),
         });
         let start = Instant::now();
@@ -380,12 +375,12 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(500));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fast_lan_wins_without_dialing_relay() {
         let relay_dials = Arc::new(AtomicUsize::new(0));
         let dialer: Arc<dyn Dialer> = Arc::new(StubDialer {
-            lan: Action::Ok(Duration::from_millis(5), "lan"),
-            relay: Action::Ok(Duration::ZERO, "relay"),
+            lan: Action::Ok("lan"),
+            relay: Action::Ok("relay"),
             relay_dials: Arc::clone(&relay_dials),
         });
         let (ch, via) = dial_candidates_with_head_start(
@@ -403,7 +398,7 @@ mod tests {
         assert_eq!(relay_dials.load(Ordering::Relaxed), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn key_mismatch_precedence_preserved_during_happy_eyeballs() {
         let relay_dials = Arc::new(AtomicUsize::new(0));
         let lan_mismatch_relay_down: Arc<dyn Dialer> = Arc::new(StubDialer {

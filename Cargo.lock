@@ -2420,7 +2420,6 @@ dependencies = [
  "mesh-connector",
  "mesh-protocol",
  "mesh-updater",
- "serde",
  "tauri",
  "tauri-build",
  "tauri-plugin-notification",

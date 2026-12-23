@@ -22,9 +22,10 @@ use tauri::{AppHandle, Emitter, Manager, State, Url};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::commands::DesktopState;
+use crate::tauri_shared::update_cache_dir;
 use cache::{
     CachedUpdateFile, check_install_location_writable, read_verified_update_cache,
-    remove_cache_file, update_cache_dir, write_update_cache,
+    remove_cache_file, write_update_cache,
 };
 #[cfg(windows)]
 use install::install_on_windows;

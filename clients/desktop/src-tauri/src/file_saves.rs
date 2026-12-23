@@ -134,15 +134,6 @@ impl FileSaves {
     }
 
     async fn write_chunk(&self, token: u64, base64: String) -> SaveResult<()> {
-        if base64.len() > MAX_CHUNK_CHARS {
-            return Err(ErrorPayload::new(
-                ErrorCode::InvalidInput,
-                "下载分片超过大小上限",
-            ));
-        }
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(base64)
-            .map_err(storage_error)?;
         let handle = self
             .inner
             .pending
@@ -151,8 +142,32 @@ impl FileSaves {
             .get(&token)
             .cloned()
             .ok_or_else(missing_save)?;
-        let mut save = handle.lock().await;
-        save.file.write_all(&bytes).await.map_err(storage_error)
+        if base64.len() > MAX_CHUNK_CHARS {
+            drop(handle);
+            self.abort_save(token).await;
+            return Err(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                "下载分片超过大小上限",
+            ));
+        }
+        let bytes = match base64::engine::general_purpose::STANDARD.decode(base64) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                drop(handle);
+                self.abort_save(token).await;
+                return Err(storage_error(err));
+            }
+        };
+        let write_res = {
+            let mut save = handle.lock().await;
+            save.file.write_all(&bytes).await.map_err(storage_error)
+        };
+        if let Err(err) = write_res {
+            drop(handle);
+            self.abort_save(token).await;
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -220,8 +235,15 @@ fn sanitize_download_name(raw: &str) -> String {
         let ext = &safe[dot..];
         let ext = &ext[..floor_char_boundary(ext, 32)];
         let stem = &safe[..dot];
-        let stem = &stem[..floor_char_boundary(stem, MAX_NAME_BYTES - ext.len())];
-        return format!("{stem}{ext}");
+        let stem = stem[..floor_char_boundary(stem, MAX_NAME_BYTES - ext.len())]
+            .trim_end_matches(['.', ' ']);
+        let combined = format!("{stem}{ext}");
+        let trimmed = combined.trim_matches(['.', ' ']);
+        return if trimmed.is_empty() {
+            "download".to_owned()
+        } else {
+            trimmed.to_owned()
+        };
     }
     let truncated = safe[..floor_char_boundary(&safe, MAX_NAME_BYTES)]
         .trim_end_matches(['.', ' '])
@@ -320,6 +342,14 @@ mod tests {
         assert_eq!(sanitize_download_name("file.CON"), "file.CON");
         assert_eq!(sanitize_download_name("a:b*c?d.md"), "abcd.md");
         assert_eq!(sanitize_download_name("   "), "download");
+        let long_trailing = format!("{}   ...txt", "a".repeat(235));
+        let truncated = sanitize_download_name(&long_trailing);
+        assert!(truncated.len() <= 240);
+        assert!(
+            truncated.ends_with(".txt")
+                && !truncated.ends_with(" .txt")
+                && !truncated.ends_with("..txt")
+        );
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         std::fs::write(dir.path().join("report.pdf"), b"original").map_err(|e| e.to_string())?;
         let file = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
@@ -482,6 +512,38 @@ mod tests {
         drop(guard);
         let ((), result) = tokio::join!(biased; saves.abort_all(), begin);
         assert!(matches!(result, Err(e) if e.code == ErrorCode::InvalidInput));
+        assert_eq!(count_part_files(dir.path())?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn write_chunk_error_aborts_pending_save_and_cleans_part_file() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let saves = FileSaves::default();
+        let bad_b64 = saves
+            .begin_save_in_dir(dir.path().to_owned(), "bad.bin".into())
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(matches!(
+            saves.write_chunk(bad_b64, "!!!not-base64!!!".into()).await,
+            Err(e) if e.code == ErrorCode::Storage
+        ));
+        assert_eq!(count_part_files(dir.path())?, 0);
+        assert!(matches!(
+            saves.finish_save(bad_b64).await,
+            Err(e) if e.code == ErrorCode::NotFound
+        ));
+
+        let oversize = saves
+            .begin_save_in_dir(dir.path().to_owned(), "big.bin".into())
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(matches!(
+            saves
+                .write_chunk(oversize, "A".repeat(MAX_CHUNK_CHARS + 1))
+                .await,
+            Err(e) if e.code == ErrorCode::InvalidInput
+        ));
         assert_eq!(count_part_files(dir.path())?, 0);
         Ok(())
     }

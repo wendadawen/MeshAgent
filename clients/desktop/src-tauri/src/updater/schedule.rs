@@ -15,11 +15,12 @@ use mesh_updater::{
 use tauri::{AppHandle, Manager};
 use tokio::sync::{Notify, watch};
 
-use super::cache::{check_install_location_writable, cleanup_stale_update_cache, update_cache_dir};
+use super::cache::{check_install_location_writable, cleanup_stale_update_cache};
 use super::{
     PendingUpdate, UpdaterState, check_sources, configured_endpoints, download_update_bytes,
     is_configured, publish,
 };
+use crate::tauri_shared::update_cache_dir;
 
 /// 桌面端启动后延迟多久执行首次后台静默检查（避开首屏渲染与连接初始化峰值）。
 pub const INITIAL_CHECK_DELAY: Duration = Duration::from_secs(15);

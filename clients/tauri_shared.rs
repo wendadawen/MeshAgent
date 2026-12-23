@@ -9,7 +9,27 @@ pub trait HubShellState: Send + Sync + 'static {
     fn before_remove_hub(&self, hub_id: &str);
     fn after_remove_hub(&self, hub_id: &str);
     fn observe_reply(&self, _hub_id: &str, _reply: &mesh_protocol::Reply) {}
+    fn dismiss_session_notifications(&self, hub_id: &str, session_id: &str);
     fn take_pending_notification(&self) -> Option<mesh_connector::notify::NotifyTarget>;
+}
+
+/// 初始化客户端原生壳日志订阅器（遵循 `RUST_LOG`，默认 `info`）。
+pub fn init_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+}
+
+/// 返回客户端更新包磁盘缓存目录（复用 `mesh_updater::UPDATES_CACHE_DIR` 单一真源）。
+pub fn update_cache_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    use tauri::Manager;
+    app.path()
+        .app_cache_dir()
+        .ok()
+        .map(|dir| dir.join(mesh_updater::UPDATES_CACHE_DIR))
 }
 
 /// 将共享 `mesh_connector::build_http_preview_response` 结果映射为 Tauri HTTP 响应。
@@ -143,6 +163,20 @@ macro_rules! define_shared_hub_commands {
                 .await?;
             <$state as crate::tauri_shared::HubShellState>::observe_reply(&state, &hub_id, &reply);
             Ok(reply)
+        }
+
+        /// 打开或聚焦指定会话时撤回该会话留在系统通知中心的提醒卡片。
+        #[tauri::command]
+        pub fn mesh_dismiss_session_notifications(
+            state: tauri::State<'_, $state>,
+            hub_id: String,
+            session_id: String,
+        ) {
+            <$state as crate::tauri_shared::HubShellState>::dismiss_session_notifications(
+                &state,
+                &hub_id,
+                &session_id,
+            );
         }
 
         #[tauri::command]

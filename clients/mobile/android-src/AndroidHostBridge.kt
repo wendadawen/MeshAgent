@@ -552,7 +552,8 @@ class AndroidHostBridge(
         activity.runOnUiThread {
             if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
             val window = activity.window ?: return@runOnUiThread
-            val bg = if (dark) 0xFF0F1012.toInt() else 0xFFF7F7F8.toInt()
+            // 与 clients/ui/src/styles/tokens.css 的 --color-bg-side 保持单一真源。
+            val bg = if (dark) 0xFF0E0E10.toInt() else 0xFFF2F2F4.toInt()
             window.decorView.setBackgroundColor(bg)
             val controller = WindowCompat.getInsetsController(window, window.decorView)
             controller.isAppearanceLightStatusBars = !dark

@@ -49,6 +49,10 @@ impl crate::tauri_shared::HubShellState for MobileState {
     fn observe_reply(&self, hub_id: &str, reply: &Reply) {
         self.notifier.observe_reply(hub_id, reply);
     }
+    fn dismiss_session_notifications(&self, hub_id: &str, session_id: &str) {
+        let ids = self.notifier.dismiss_session(hub_id, session_id);
+        notify::cancel_ids(&self.app, ids);
+    }
     fn take_pending_notification(&self) -> Option<NotifyTarget> {
         self.notifier.take_pending()
     }
@@ -87,15 +91,4 @@ pub fn mesh_set_active_session(
         let ids = state.notifier.dismiss_session(&hub, &sid);
         notify::cancel_ids(&state.app, ids);
     }
-}
-
-/// 打开或聚焦指定会话时撤回该会话留在系统通知栏的提醒卡片。
-#[tauri::command]
-pub fn mesh_dismiss_session_notifications(
-    state: State<'_, MobileState>,
-    hub_id: String,
-    session_id: String,
-) {
-    let ids = state.notifier.dismiss_session(&hub_id, &session_id);
-    notify::cancel_ids(&state.app, ids);
 }

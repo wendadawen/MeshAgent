@@ -4,16 +4,15 @@
 // Android IPC 线程的栈空间有限，禁止内嵌过大的异步状态机。
 #![deny(clippy::large_futures)]
 
-use std::path::PathBuf;
-
 use mesh_connector::BRIDGE_EVENT_NAME;
 use mesh_protocol::{ErrorCode, ErrorPayload};
 use mesh_updater::{
-    EMBEDDED_PUBKEY, UPDATES_CACHE_DIR, UpdateStateDto, UpdaterCore, VerifiedAndroidRelease,
-    check_android_update, cleanup_stale_apks, download_verified_apk, github_repo,
-    load_config_in_dir,
+    EMBEDDED_PUBKEY, UpdateStateDto, UpdaterCore, VerifiedAndroidRelease, check_android_update,
+    cleanup_stale_apks, download_verified_apk, github_repo, load_config_in_dir,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::tauri_shared::update_cache_dir;
 
 /// 移动端更新状态容器（直接别名 `mesh_updater::UpdaterCore`）。
 pub type UpdaterState = UpdaterCore<VerifiedAndroidRelease>;
@@ -24,17 +23,10 @@ fn publish(app: &AppHandle, state: &UpdaterState, next: UpdateStateDto) -> Updat
 
 crate::tauri_shared::define_shared_updater_commands!(UpdaterState);
 
-fn apk_cache_dir(app: &AppHandle) -> Option<PathBuf> {
-    app.path()
-        .app_cache_dir()
-        .ok()
-        .map(|dir| dir.join(UPDATES_CACHE_DIR))
-}
-
 /// 启动时异步清理过期的 `.part` 与旧版 APK 缓存。
 pub fn spawn_startup_cleanup(app: AppHandle) {
     let current = app.package_info().version.to_string();
-    let Some(dir) = apk_cache_dir(&app) else {
+    let Some(dir) = update_cache_dir(&app) else {
         return;
     };
     tauri::async_runtime::spawn(async move {
@@ -103,7 +95,7 @@ pub async fn mesh_update_install(
             "没有待安装的新版本，请先检查更新",
         ));
     };
-    let Some(dest_dir) = apk_cache_dir(&app) else {
+    let Some(dest_dir) = update_cache_dir(&app) else {
         state.set_pending(Some(release));
         return Err(ErrorPayload::new(
             ErrorCode::Storage,

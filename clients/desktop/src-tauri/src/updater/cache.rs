@@ -7,11 +7,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use mesh_updater::UPDATES_CACHE_DIR;
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
 
 use super::UpdaterState;
+use crate::tauri_shared::update_cache_dir;
 
 #[cfg(any(target_os = "macos", test))]
 const EROFS_RAW_CODE: i32 = 30;
@@ -21,14 +21,6 @@ const EROFS_RAW_CODE: i32 = 30;
 pub(crate) struct CachedUpdateFile {
     pub(crate) path: PathBuf,
     pub(crate) sha256: [u8; 32],
-}
-
-/// 构造某版本更新包在缓存目录中的落盘路径（复用 `mesh_updater::UPDATES_CACHE_DIR` 单一真源）。
-pub(crate) fn update_cache_dir(app: &AppHandle) -> Option<PathBuf> {
-    app.path()
-        .app_cache_dir()
-        .ok()
-        .map(|dir| dir.join(UPDATES_CACHE_DIR))
 }
 
 fn sanitize_version(version: &str) -> String {

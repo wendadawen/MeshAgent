@@ -36,6 +36,9 @@ impl crate::tauri_shared::HubShellState for DesktopState {
         self.notify.clear_hub(hub_id);
         self.notifier.clear_hub(hub_id);
     }
+    fn dismiss_session_notifications(&self, hub_id: &str, session_id: &str) {
+        self.notifier.dismiss_session(hub_id, session_id);
+    }
     fn take_pending_notification(&self) -> Option<NotifyTarget> {
         self.notify.take_pending()
     }
@@ -141,16 +144,6 @@ pub fn mesh_notify(
     target: Option<NotifyTarget>,
 ) {
     state.notifier.show(title, body, target);
-}
-
-/// 打开或聚焦指定会话时撤回该会话留在系统通知中心的提醒卡片。
-#[tauri::command]
-pub fn mesh_dismiss_session_notifications(
-    state: State<'_, DesktopState>,
-    hub_id: String,
-    session_id: String,
-) {
-    state.notifier.dismiss_session(&hub_id, &session_id);
 }
 
 #[tauri::command]

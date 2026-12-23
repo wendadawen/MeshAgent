@@ -45,7 +45,7 @@ afterEach(() => {
   resetMeshState();
 });
 
-describe("Orca 级体验与 7 项核心能力回归", () => {
+describe("核心交互与工作区能力回归", () => {
   it("侧栏额度摘要始终并排输出三家主厂商并挑出最紧缺桶", () => {
     const quotas: ProviderQuota[] = [
       {
@@ -554,8 +554,8 @@ describe("Orca 级体验与 7 项核心能力回归", () => {
         kind: "tool",
         id: "c-ext",
         name: "write_file",
-        input: "../../../.gemini/antigravity-cli/brain/id/p900_exec.py",
-        output: "Wrote to ../../../.gemini/antigravity-cli/brain/id/p900_exec.py",
+        input: "../../../notes/scripts/helper.py",
+        output: "Wrote to ../../../notes/scripts/helper.py",
         ok: true,
         startedAt: 1,
         durationMs: 4,
@@ -563,16 +563,14 @@ describe("Orca 级体验与 7 项核心能力回归", () => {
     ];
     const summary = collectTurnFileChanges(parts, s1.cwd);
     expect(summary.files).toEqual([
-      { path: "/Users/me/.gemini/antigravity-cli/brain/id/p900_exec.py", added: 0, removed: 0 },
+      { path: "/Users/me/notes/scripts/helper.py", added: 0, removed: 0 },
     ]);
 
     render(<TurnChangesBar sessionId="s-ext" parts={parts} />);
     fireEvent.click(screen.getByRole("button", { name: /修改了 1 个文件/ }));
     expect(screen.queryByRole("button", { name: /查看源文件/ })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /p900_exec\.py.*查看/ }));
-    expect(useMesh.getState().fileOpenRequest?.path).toBe(
-      "/Users/me/.gemini/antigravity-cli/brain/id/p900_exec.py",
-    );
+    fireEvent.click(screen.getByRole("button", { name: /helper\.py.*查看/ }));
+    expect(useMesh.getState().fileOpenRequest?.path).toBe("/Users/me/notes/scripts/helper.py");
     expect(useMesh.getState().fileOpenRequest?.initialDiff).toBeUndefined();
   });
 

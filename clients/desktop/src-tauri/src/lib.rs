@@ -24,12 +24,11 @@ use mesh_connector::{
     HtmlPreviewStore, HubClient, HubPool, run_event_forwarder,
 };
 use tauri::{AppHandle, Emitter, Manager};
-use tracing_subscriber::EnvFilter;
 
 use crate::commands::DesktopState;
 use crate::local_hub::{LocalHub, LocalHubOptions};
 use crate::notify::{DesktopNotifier, NotificationRelay};
-use crate::tauri_shared::build_html_preview_response;
+use crate::tauri_shared::{build_html_preview_response, init_tracing};
 use crate::updater::UpdaterState;
 
 const MAIN_WINDOW: &str = "main";
@@ -49,11 +48,7 @@ fn reset_main_window_session(app: &AppHandle) {
 
 /// 启动 MeshAgent 桌面应用。
 pub fn run() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .try_init();
+    init_tracing();
     let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
     let html_preview = Arc::new(HtmlPreviewStore::new());
     let protocol_preview = Arc::clone(&html_preview);
