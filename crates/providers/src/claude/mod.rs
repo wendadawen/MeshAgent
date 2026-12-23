@@ -158,7 +158,11 @@ mod upgrade_tests;
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::claude_wire_model;
+    use super::map::ClaudeTurnParser;
+    use crate::traits::DriverEvent;
 
     #[test]
     fn claude_wire_model_appends_and_strips_1m_tier() {
@@ -168,5 +172,76 @@ mod tests {
         assert_eq!(claude_wire_model("opus[1m]", Some("200k")), "opus");
         assert_eq!(claude_wire_model("opus[1m]", Some("1m")), "opus[1m]");
         assert_eq!(claude_wire_model("haiku", Some("1m")), "haiku");
+    }
+
+    #[test]
+    fn context_window_matches_bracketed_1m_model_alongside_haiku() {
+        // 同轮主模型为 sonnet[1m] 且附带 haiku 小模型调用，message.model 不带 [1m] 仍须命中 1M 上限。
+        let mut parser = ClaudeTurnParser::new(None);
+        parser.push(&json!({
+            "type": "stream_event",
+            "event": {
+                "type": "message_start",
+                "message": {
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input_tokens": 12_000, "output_tokens": 1 }
+                }
+            }
+        }));
+        let (events, _) = parser.push(&json!({
+            "type": "result",
+            "usage": { "input_tokens": 12_000, "output_tokens": 50 },
+            "modelUsage": {
+                "claude-sonnet-4-6[1m]": { "contextWindow": 1_000_000 },
+                "claude-haiku-4-5-20251001": { "contextWindow": 200_000 }
+            }
+        }));
+        assert!(matches!(
+            events.as_slice(),
+            [DriverEvent::ContextUpdated {
+                used: 12_001,
+                limit: Some(1_000_000),
+            }]
+        ));
+
+        // 忽略大小写匹配 `[1M]` 后缀，且多模型均不匹配时不得误取无关模型上限。
+        parser.reset_turn();
+        parser.push(&json!({
+            "type": "assistant",
+            "message": {
+                "id": "m2",
+                "model": "claude-opus-4-6",
+                "content": [{ "type": "text", "text": "ok" }]
+            }
+        }));
+        let (opus_events, _) = parser.push(&json!({
+            "type": "result",
+            "modelUsage": {
+                "Claude-Opus-4-6[1M]": { "contextWindow": 1_000_000 },
+                "claude-haiku-4-5": { "contextWindow": 200_000 }
+            }
+        }));
+        assert!(matches!(
+            opus_events.as_slice(),
+            [DriverEvent::ContextWindow { limit: 1_000_000 }]
+        ));
+
+        parser.reset_turn();
+        parser.push(&json!({
+            "type": "assistant",
+            "message": {
+                "id": "m3",
+                "model": "claude-other",
+                "content": [{ "type": "text", "text": "ok" }]
+            }
+        }));
+        let (miss_events, _) = parser.push(&json!({
+            "type": "result",
+            "modelUsage": {
+                "claude-sonnet-4-6[1m]": { "contextWindow": 1_000_000 },
+                "claude-haiku-4-5": { "contextWindow": 200_000 }
+            }
+        }));
+        assert!(miss_events.is_empty());
     }
 }

@@ -222,9 +222,9 @@ fn file_change_output(item: &Value) -> Option<String> {
         .iter()
         .filter_map(|ch| {
             let path = trimmed_str(ch, "path")?;
-            let diff = trimmed_str(ch, "diff");
+            let diff = str_field(ch, "diff").filter(|s| !s.trim().is_empty());
             Some(match diff {
-                Some(d) => crate::diff_util::normalize_file_patch(&path, &d),
+                Some(d) => crate::diff_util::normalize_file_patch(&path, d),
                 None => path,
             })
         })
@@ -366,5 +366,39 @@ mod tests {
                 ..
             }] if output_summary == "2 tasks running"
         ));
+    }
+
+    #[test]
+    fn file_change_preserves_trailing_blank_context_line_across_multiple_files() {
+        let fc = map_tool_completed(&json!({
+            "item": {
+                "type": "fileChange",
+                "id": "fc-multi",
+                "status": "completed",
+                "changes": [
+                    {
+                        "path": "src/a.rs",
+                        "kind": "update",
+                        "diff": "@@ -1,3 +1,3 @@\n fn a() {}\n-let x = 1;\n+let x = 2;\n \n"
+                    },
+                    {
+                        "path": "src/b.rs",
+                        "kind": "update",
+                        "diff": "@@ -1,2 +1,2 @@\n-let y = 1;\n+let y = 2;\n \n"
+                    }
+                ]
+            }
+        }));
+        let [DriverEvent::ToolFinished { output_summary, .. }] = fc.as_slice() else {
+            panic!("expected ToolFinished");
+        };
+        assert_eq!(
+            output_summary,
+            concat!(
+                "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,3 +1,3 @@\n fn a() {}\n-let x = 1;\n+let x = 2;\n ",
+                "\n\n",
+                "--- a/src/b.rs\n+++ b/src/b.rs\n@@ -1,2 +1,2 @@\n-let y = 1;\n+let y = 2;\n ",
+            )
+        );
     }
 }

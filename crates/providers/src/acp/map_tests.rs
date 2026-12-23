@@ -237,3 +237,81 @@ fn detects_and_attaches_acp_system_prompt_modes() {
     assert_eq!(blocks.as_array().map(Vec::len), Some(1));
     assert_eq!(blocks[0]["text"], "hello");
 }
+
+#[test]
+fn metadata_only_raw_output_does_not_shadow_update_content_text() {
+    // 1) rawOutput 仅含元数据 {"exitCode":0} 时，不得遮蔽 update.content 中的真实输出。
+    let with_content = map_session_update_with_state(
+        &json!({
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-meta-1",
+                "status": "completed",
+                "rawOutput": { "exitCode": 0 },
+                "content": [{ "type": "content", "content": { "type": "text", "text": "test passed\n" } }]
+            }
+        }),
+        true,
+    );
+    assert!(matches!(
+        with_content.as_slice(),
+        [DriverEvent::ToolFinished { call_id, ok: true, output_summary, .. }]
+            if call_id == "c-meta-1" && output_summary == "test passed"
+    ));
+
+    // 2) 非零 exitCode 失败场景同样优先展示 update.content 真实错误信息。
+    let failed_with_content = map_session_update_with_state(
+        &json!({
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-meta-2",
+                "status": "completed",
+                "rawOutput": { "exitCode": 1 },
+                "content": [{ "type": "text", "text": "permission denied" }]
+            }
+        }),
+        true,
+    );
+    assert!(matches!(
+        failed_with_content.as_slice(),
+        [DriverEvent::ToolFinished { call_id, ok: false, output_summary, .. }]
+            if call_id == "c-meta-2" && output_summary == "permission denied"
+    ));
+
+    // 3) 仅当具名文本键和 update.content 均为空时，才回退展示原始 rawOutput JSON。
+    let fallback_json = map_session_update_with_state(
+        &json!({
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-meta-3",
+                "status": "completed",
+                "rawOutput": { "exitCode": 0 }
+            }
+        }),
+        true,
+    );
+    assert!(matches!(
+        fallback_json.as_slice(),
+        [DriverEvent::ToolFinished { call_id, ok: true, output_summary, .. }]
+            if call_id == "c-meta-3" && output_summary == r#"{"exitCode":0}"#
+    ));
+
+    // 4) 命中具名文本键时优先取该文本键。
+    let named_wins = map_session_update_with_state(
+        &json!({
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-meta-4",
+                "status": "completed",
+                "rawOutput": { "exitCode": 0, "stdout": "from stdout" },
+                "content": [{ "type": "text", "text": "from content" }]
+            }
+        }),
+        true,
+    );
+    assert!(matches!(
+        named_wins.as_slice(),
+        [DriverEvent::ToolFinished { call_id, ok: true, output_summary, .. }]
+            if call_id == "c-meta-4" && output_summary == "from stdout"
+    ));
+}

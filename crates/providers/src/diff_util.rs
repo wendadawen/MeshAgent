@@ -119,26 +119,32 @@ pub(crate) fn extract_acp_diff_content(update: &Value) -> Option<String> {
 
 /// 归一化 Codex `fileChange.changes[].diff` 为标准单文件 unified diff（补全缺失的文件头与 `@@` hunk 头）。
 pub(crate) fn normalize_file_patch(path: &str, raw_diff: &str) -> String {
-    let trimmed = raw_diff.trim();
-    if trimmed.starts_with("diff --git ") || trimmed.starts_with("--- ") {
-        return trimmed.to_owned();
+    let body = raw_diff.trim_matches(['\r', '\n']);
+    let mut lines = body.lines();
+    let has_file_header = body.starts_with("diff --git ")
+        || matches!(
+            (lines.next(), lines.next()),
+            (Some(first), Some(second)) if first.starts_with("--- ") && second.starts_with("+++ ")
+        );
+    if has_file_header {
+        return body.to_owned();
     }
-    if trimmed.lines().any(|line| line.starts_with("@@ ")) {
-        return format!("--- a/{path}\n+++ b/{path}\n{trimmed}");
+    if body.lines().any(|line| line.starts_with("@@ ")) {
+        return format!("--- a/{path}\n+++ b/{path}\n{body}");
     }
     let mut old_n = 0usize;
     let mut new_n = 0usize;
-    for line in trimmed.lines() {
+    for line in body.lines() {
         if line.starts_with('-') {
             old_n += 1;
         } else if line.starts_with('+') {
             new_n += 1;
-        } else {
+        } else if !line.starts_with('\\') {
             old_n += 1;
             new_n += 1;
         }
     }
-    format!("--- a/{path}\n+++ b/{path}\n@@ -1,{old_n} +1,{new_n} @@\n{trimmed}")
+    format!("--- a/{path}\n+++ b/{path}\n@@ -1,{old_n} +1,{new_n} @@\n{body}")
 }
 
 #[cfg(test)]
@@ -195,6 +201,44 @@ mod tests {
 
         let codex = normalize_file_patch("src/main.rs", "+println!(\"hi\");");
         assert!(codex.contains("--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,0 +1,1 @@"));
+    }
+
+    #[test]
+    fn normalize_file_patch_preserves_context_spaces_and_handles_deleted_dash_comments() {
+        // 1) 首尾上下文空格与空上下文行 `' '` 均须保留，避免 hunk 行数错位。
+        let with_hunk = normalize_file_patch(
+            "src/a.rs",
+            "\r\n@@ -1,3 +1,3 @@\n fn a() {}\n-let x = 1;\n+let x = 2;\n \r\n",
+        );
+        assert_eq!(
+            with_hunk,
+            "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,3 +1,3 @@\n fn a() {}\n-let x = 1;\n+let x = 2;\n "
+        );
+
+        let bare_context = normalize_file_patch("src/b.rs", " fn keep() {}\n-old\n+new\n \n");
+        assert_eq!(
+            bare_context,
+            "--- a/src/b.rs\n+++ b/src/b.rs\n@@ -1,3 +1,3 @@\n fn keep() {}\n-old\n+new\n "
+        );
+
+        // 2) 删除 `-- ` 注释开头的裸补丁不得被误判为已有 unified diff 文件头。
+        let sql_comment = normalize_file_patch("db/init.sql", "--- old comment\n+-- new comment\n");
+        assert_eq!(
+            sql_comment,
+            "--- a/db/init.sql\n+++ b/db/init.sql\n@@ -1,1 +1,1 @@\n--- old comment\n+-- new comment"
+        );
+        let single_del = normalize_file_patch("db/drop.sql", "--- removed comment\n");
+        assert_eq!(
+            single_del,
+            "--- a/db/drop.sql\n+++ b/db/drop.sql\n@@ -1,1 +1,0 @@\n--- removed comment"
+        );
+
+        // 3) 确实带有 `--- ` 与 `+++ ` 文件头的完整补丁保持原样且不丢尾空上下文行。
+        let full = "--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n-a\n+b\n \n";
+        assert_eq!(
+            normalize_file_patch("x.rs", full),
+            "--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n-a\n+b\n "
+        );
     }
 
     #[test]

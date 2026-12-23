@@ -541,13 +541,30 @@ fn parse_usage(usage: &Value) -> Option<TurnUsage> {
     })
 }
 
+fn strip_model_bracket_suffix(id: &str) -> &str {
+    match id.rsplit_once('[') {
+        Some((base, rest)) if rest.ends_with(']') && !base.is_empty() => base,
+        _ => id,
+    }
+}
+
 fn parse_context_window(msg: &Value, model: Option<&str>) -> Option<u64> {
     let models = msg.get("modelUsage")?.as_object()?;
-    let usage = model.and_then(|id| models.get(id)).or_else(|| {
-        (models.len() == 1)
-            .then(|| models.values().next())
-            .flatten()
-    })?;
+    let usage = model
+        .and_then(|id| {
+            models.get(id).or_else(|| {
+                let target = strip_model_bracket_suffix(id);
+                models
+                    .iter()
+                    .find(|(k, _)| strip_model_bracket_suffix(k).eq_ignore_ascii_case(target))
+                    .map(|(_, v)| v)
+            })
+        })
+        .or_else(|| {
+            (models.len() == 1)
+                .then(|| models.values().next())
+                .flatten()
+        })?;
     usage
         .get("contextWindow")
         .or_else(|| usage.get("context_window"))

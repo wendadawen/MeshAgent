@@ -179,7 +179,11 @@ pub(super) async fn load_git_graph(
         let name = parts[1].trim();
         let full_ref = parts[3].trim();
         let track = parts.get(4).copied().unwrap_or("");
-        if name.is_empty() || name.ends_with("/HEAD") || full_ref.ends_with("/HEAD") {
+        if name.is_empty()
+            || !full_ref.starts_with("refs/")
+            || name.ends_with("/HEAD")
+            || full_ref.ends_with("/HEAD")
+        {
             continue;
         }
         let remote = full_ref.starts_with("refs/remotes/");
@@ -368,6 +372,8 @@ pub(super) async fn load_git_commit_detail(
         let mut diff_args = vec![
             "--literal-pathspecs",
             "show",
+            "-m",
+            "--first-parent",
             "--format=",
             "--patch",
             "--no-ext-diff",
@@ -390,10 +396,28 @@ pub(super) async fn load_git_commit_detail(
         });
     }
     let meta_args = ["show", "-s", "--format=%H%x1f%an%x1f%at%x1f%B", sha];
-    let status_args = ["show", "--name-status", "-z", "--format=", sha];
-    let numstat_args = ["show", "--numstat", "-z", "--format=", sha];
+    let status_args = [
+        "show",
+        "-m",
+        "--first-parent",
+        "--name-status",
+        "-z",
+        "--format=",
+        sha,
+    ];
+    let numstat_args = [
+        "show",
+        "-m",
+        "--first-parent",
+        "--numstat",
+        "-z",
+        "--format=",
+        sha,
+    ];
     let mut diff_args = vec![
         "show",
+        "-m",
+        "--first-parent",
         "--format=",
         "--patch",
         "--no-ext-diff",
@@ -419,42 +443,9 @@ pub(super) async fn load_git_commit_detail(
     let timestamp = fields[2].trim().parse::<i64>().unwrap_or(0) * 1000;
     let message = fields[3].trim().to_owned();
 
-    let (mut status_out, mut status_capped) = status_res?;
-    let (mut numstat_out, mut numstat_capped) = numstat_res?;
+    let (status_out, status_capped) = status_res?;
+    let (numstat_out, numstat_capped) = numstat_res?;
     let (raw_diff, diff_capped) = diff_res?;
-    // 合并提交默认 combined diff 下 `--numstat` 常为空，回退到 `--first-parent -m` 获取文件清单。
-    if numstat_out.is_empty() && !raw_diff.is_empty() {
-        let m_status = [
-            "show",
-            "-m",
-            "--first-parent",
-            "--name-status",
-            "-z",
-            "--format=",
-            sha,
-        ];
-        let m_numstat = [
-            "show",
-            "-m",
-            "--first-parent",
-            "--numstat",
-            "-z",
-            "--format=",
-            sha,
-        ];
-        let (ms, mn) = tokio::join!(
-            run_git_bounded(&repo_root, &m_status),
-            run_git_bounded(&repo_root, &m_numstat),
-        );
-        if let Ok((out, cap)) = ms {
-            status_out = out;
-            status_capped = cap;
-        }
-        if let Ok((out, cap)) = mn {
-            numstat_out = out;
-            numstat_capped = cap;
-        }
-    }
     let (files, diff, truncated) =
         load_patch_with_files(&repo_root, data_dir, status_out, numstat_out, raw_diff).await?;
     let truncated = truncated || diff_capped || status_capped || numstat_capped;
@@ -468,4 +459,96 @@ pub(super) async fn load_git_commit_detail(
         diff,
         truncated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::test_support::{git, git_commit, init_git_repo};
+
+    #[tokio::test]
+    async fn merge_commit_detail_returns_files_and_diff_including_single_file_query()
+    -> Result<(), WorkspaceError> {
+        let dir = init_git_repo("git-merge", Some("main"));
+        let root = dir.path();
+
+        git(root, &["checkout", "-b", "feat"]);
+        std::fs::write(root.join("feature.txt"), "alpha\nbeta\n")
+            .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+        std::fs::write(root.join("README.md"), "hello\nfrom feat\n")
+            .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+        git_commit(root, "feat commit");
+
+        git(root, &["checkout", "main"]);
+        std::fs::write(root.join("main_only.txt"), "main\n")
+            .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+        git_commit(root, "main commit");
+
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "commit.gpgsign=false",
+                "merge",
+                "--no-ff",
+                "feat",
+                "-m",
+                "merge feat",
+            ],
+        );
+        let merge_sha = run_git(root, &["rev-parse", "HEAD"]).await?;
+        let merge_sha = merge_sha.trim();
+
+        let data_dir = Path::new("");
+        let detail = load_git_commit_detail(root, data_dir, merge_sha, None, false).await?;
+        assert!(
+            detail
+                .files
+                .iter()
+                .any(|f| f.path == "feature.txt" && f.status == "A" && f.additions == 2)
+        );
+        assert!(
+            detail
+                .files
+                .iter()
+                .any(|f| f.path == "README.md" && f.status == "M" && f.additions == 1)
+        );
+        assert!(detail.diff.contains("+alpha"));
+        assert!(detail.diff.contains("+from feat"));
+
+        let single =
+            load_git_commit_detail(root, data_dir, merge_sha, Some("feature.txt"), false).await?;
+        assert!(
+            single
+                .diff
+                .contains("diff --git a/feature.txt b/feature.txt")
+        );
+        assert!(single.diff.contains("+alpha"));
+        assert!(!single.diff.contains("from feat"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn detached_head_does_not_emit_pseudo_branch_entry() -> Result<(), WorkspaceError> {
+        let dir = init_git_repo("git-detached", Some("main"));
+        let root = dir.path();
+        git(root, &["checkout", "--detach", "HEAD"]);
+
+        let graph = load_git_graph(root, Path::new(""), 20, None, None).await?;
+        assert_eq!(graph.current_branch, None);
+        assert_eq!(graph.branches.len(), 1);
+        assert_eq!(graph.branches[0].name, "main");
+        assert!(!graph.branches[0].current);
+        assert!(
+            graph
+                .branches
+                .iter()
+                .all(|b| validate_ref_name(&b.name).is_ok())
+        );
+        Ok(())
+    }
 }

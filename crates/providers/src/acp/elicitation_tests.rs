@@ -95,6 +95,51 @@ fn elicitation_sorts_q1_to_q10_naturally_and_folds_other_fields() {
     assert_eq!(flat.encode_response(""), json!({ "action": "cancel" }));
 }
 
+#[test]
+fn elicitation_treats_unselected_placeholder_as_unanswered() {
+    let params = json!({
+        "sessionId": "sid-2",
+        "mode": "form",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "q1": {
+                    "type": "string",
+                    "title": "Required choice",
+                    "oneOf": [{ "const": "a", "title": "Alpha" }]
+                },
+                "q2": { "type": "string", "title": "Optional text" },
+                "q3": {
+                    "type": "string",
+                    "title": "Optional single",
+                    "oneOf": [{ "const": "1", "title": "One" }]
+                },
+                "q3_other": { "type": "string", "title": "Other" },
+                "q4": {
+                    "type": "array",
+                    "title": "Optional multi",
+                    "items": { "anyOf": [{ "const": "x", "title": "OptX" }] }
+                },
+                "q4_other": { "type": "string", "title": "Other" }
+            },
+            "required": ["q1"]
+        }
+    });
+    let parsed =
+        parse_elicitation_request(&params, ElicitationEnvelope::Flat).expect("parsed elicitation");
+
+    // 跳过可选题时前端回传 `"未选"`，不得写入文本字段或 `*_other` 字段。
+    let skipped = parsed.encode_response("1. Alpha\n2. 未选\n3. 未选\n4. 未选");
+    assert_eq!(
+        skipped,
+        json!({ "action": "accept", "content": { "q1": "a" } })
+    );
+
+    // 必填题为 `"未选"` 时视为未作答并取消。
+    let missing_required = parsed.encode_response("1. 未选\n2. note\n3. One\n4. OptX");
+    assert_eq!(missing_required, json!({ "action": "cancel" }));
+}
+
 #[tokio::test]
 async fn elicitation_and_interaction_roundtrip_via_respond_question() {
     let caps = client_capabilities();

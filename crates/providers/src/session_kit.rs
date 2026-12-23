@@ -81,26 +81,26 @@ pub(crate) fn available_provider_info(
     }
 }
 
-/// 按首选键顺序提取工具输入/输出 JSON 的可读摘要，空容器返回空串。
-pub(crate) fn brief_json_value(value: &Value, keys: &[&str]) -> String {
+/// 按首选键顺序提取 JSON 字符串或具名文本字段，未命中时不序列化原始 JSON。
+pub(crate) fn brief_json_text(value: &Value, keys: &[&str]) -> Option<String> {
     if let Some(text) = value.as_str() {
-        return text.trim().to_string();
+        return trim_non_empty(Some(text));
     }
-    for key in keys {
-        if let Some(text) = value
-            .get(*key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return text.to_string();
-        }
+    keys.iter()
+        .find_map(|key| trim_non_empty(value.get(*key).and_then(Value::as_str)))
+}
+
+/// 按首选键顺序提取工具输入/输出 JSON 的可读摘要，空字符串与空容器返回空串。
+pub(crate) fn brief_json_value(value: &Value, keys: &[&str]) -> String {
+    if let Some(text) = brief_json_text(value, keys) {
+        return text;
     }
-    let raw = value.to_string();
-    if matches!(raw.as_str(), "null" | "{}" | "[]") {
-        String::new()
-    } else {
-        raw
+    match value {
+        Value::String(_) | Value::Null => String::new(),
+        _ => match value.to_string() {
+            raw if matches!(raw.as_str(), "{}" | "[]") => String::new(),
+            raw => raw,
+        },
     }
 }
 

@@ -5,7 +5,7 @@ use mesh_protocol::{ApprovalDecision, ExternalMcpServer, TurnUsage};
 use serde_json::{Value, json};
 
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
-use crate::session_kit::brief_json_value;
+use crate::session_kit::{brief_json_text, brief_json_value};
 use crate::traits::{DriverEvent, TurnInput};
 
 const ACP_BRIEF_KEYS: &[&str] = &[
@@ -436,23 +436,24 @@ fn map_tool_update(update: &Value, tool_already_started: bool) -> Vec<DriverEven
     let call_id = str_field(update, "toolCallId")
         .unwrap_or("call")
         .to_string();
-    let raw_summary = update
-        .get("rawOutput")
-        .map(|v| brief_json_value(v, ACP_BRIEF_KEYS))
-        .filter(|s| !s.is_empty());
+    let raw_output = update.get("rawOutput");
+    let raw_text = raw_output.and_then(|v| brief_json_text(v, ACP_BRIEF_KEYS));
     let diff_content = ok
         .then(|| crate::diff_util::extract_acp_diff_content(update))
         .flatten();
-    let output_summary = match (raw_summary, diff_content) {
-        (Some(raw), _) if crate::diff_util::looks_like_unified_diff(&raw) => {
-            truncate_chars(&raw, TOOL_PAYLOAD_GUARD_CHARS)
-        }
-        (_, Some(diff)) => truncate_chars(&diff, TOOL_PAYLOAD_GUARD_CHARS),
-        (Some(raw), None) => truncate_chars(&raw, TOOL_PAYLOAD_GUARD_CHARS),
-        (None, None) => extract_tool_content_text(update)
-            .map(|t| truncate_chars(&t, TOOL_PAYLOAD_GUARD_CHARS))
-            .unwrap_or_default(),
+    let chosen = match (raw_text, diff_content) {
+        (Some(raw), _) if crate::diff_util::looks_like_unified_diff(&raw) => Some(raw),
+        (_, Some(diff)) => Some(diff),
+        (Some(raw), None) => Some(raw),
+        (None, None) => extract_tool_content_text(update).or_else(|| {
+            raw_output
+                .map(|v| brief_json_value(v, ACP_BRIEF_KEYS))
+                .filter(|s| !s.is_empty())
+        }),
     };
+    let output_summary = chosen
+        .map(|s| truncate_chars(&s, TOOL_PAYLOAD_GUARD_CHARS))
+        .unwrap_or_default();
     let mut events = Vec::new();
     if !tool_already_started {
         events.extend(map_tool_started(update));

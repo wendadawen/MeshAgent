@@ -267,7 +267,7 @@ impl ParsedElicitation {
                 .copied()
                 .map(str::trim)
                 .unwrap_or("");
-            if raw.is_empty() {
+            if raw.is_empty() || raw == "未选" {
                 if field.required || field.other_required {
                     return elicitation_cancel_response(self.envelope);
                 }
