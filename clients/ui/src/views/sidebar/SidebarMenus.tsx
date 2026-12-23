@@ -3,7 +3,7 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { useKeyedLock } from "../../components/asyncHooks";
-import { Button, StatusDot, type DotTone } from "../../components/controls";
+import { Button, StatusDot } from "../../components/controls";
 import { MenuItem, MenuSep, MenuTitle, Popover } from "../../components/overlays";
 import { answer, decide, selectSession } from "../../state/actions";
 import { reportError } from "../../state/errors";
@@ -22,26 +22,11 @@ import styles from "./Sidebar.module.css";
 export function HubMenu() {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
-  const connection = useMesh((s) => s.connection);
-  const reconnectGrace = useMesh((s) => s.reconnectGrace);
   const hubs = useMesh((s) => s.hubs);
   const hubName = useMesh((s) => s.hubName);
-  const { current, localStopped, meta } = useHubStatus();
+  const { current, meta, tone } = useHubStatus();
   const close = useCallback(() => setOpen(false), []);
   useDismiss(ref, open, close);
-
-  const tone: DotTone =
-    connection.state === "connected"
-      ? connection.via === "relay"
-        ? "relay"
-        : "online"
-      : localStopped || connection.state === "disconnected"
-        ? "offline"
-        : connection.state === "reconnecting" && reconnectGrace !== null
-          ? reconnectGrace.via === "relay"
-            ? "relay"
-            : "online"
-          : "warn";
 
   const statusTitle = current ? `连接状态：${meta}` : "未添加 Hub";
   const buttonLabel = current ? `切换 Hub：${hubName}，${meta}` : "切换或添加 Hub";
@@ -179,7 +164,7 @@ function InboxPopover(props: {
   const sessions = useMesh((s) => s.sessions);
   const active = useContext(SidebarActiveCtx);
   const now = useNow(active ? 20_000 : null);
-  const { busyKeys: busyIds, run } = useKeyedLock();
+  const { busyKeys: busyIds, run } = useKeyedLock(reportError);
 
   const submitItem = (id: string, task: () => Promise<unknown>) => {
     if (!props.online) return;

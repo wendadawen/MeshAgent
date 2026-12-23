@@ -367,10 +367,6 @@ export function isCollabAllSettledAndHandled(children: readonly CollabChild[]): 
   return children.length > 0 && children.every(isChildSettledAndHandled);
 }
 
-export function canInterruptAll(session: Session, children: readonly CollabChild[]): boolean {
-  return !session.archived && !session.parent_id && summarizeCollab(children).hasBusy;
-}
-
 export function canInterruptChild(parent: Session, child: CollabChild): boolean {
   if (parent.archived || parent.parent_id !== null || child.archived) return false;
   const state = childState(child);

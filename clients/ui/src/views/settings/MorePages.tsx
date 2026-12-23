@@ -25,7 +25,7 @@ import {
 } from "../../state/updater";
 import { useConfirmAction } from "../hooks";
 import { formatShellArgs, parseEnvLines, parseShellArgs } from "./mcpArgs";
-import { Card, EmptyRow, Group, Row, Value } from "./parts";
+import { Card, EmptyRow, formatAppVersion, Group, Row, Value } from "./parts";
 import moreStyles from "./MorePages.module.css";
 import styles from "./Settings.module.css";
 
@@ -375,11 +375,7 @@ export function AboutPage() {
     setNotesExpanded(false);
   }, [targetVersion]);
 
-  const appVer = update.current
-    ? `v${update.current}`
-    : connection.state === "connected"
-      ? `v${connection.server.version}`
-      : "—";
+  const appVer = formatAppVersion(update.current, connection) ?? "—";
 
   const statusText = (() => {
     switch (update.status) {

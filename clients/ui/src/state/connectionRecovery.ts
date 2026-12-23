@@ -92,7 +92,6 @@ export function markLiveStateStaleForRecovery(discardPendingBatch: () => void) {
       collabDirty,
       sessionLoadErrors: {},
       sessionLoadGen: s.sessionLoadGen + 1,
-      liveRefreshing: true,
     };
   });
 }

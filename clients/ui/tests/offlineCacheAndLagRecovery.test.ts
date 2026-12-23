@@ -104,15 +104,14 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
     expect(useMesh.getState().timelines.s1?.entries).toHaveLength(1);
     expect(useMesh.getState().timelines.s1?.loaded).toBe(true);
 
-    // 触发漏帧恢复：旧条目原地保留（禁止闪白清空），仅置 loaded=false 与 liveRefreshing=true
+    // 触发漏帧恢复：旧条目原地保留（禁止闪白清空），仅置 loaded=false 触发无感补拉
     h.emit({ kind: "stream_lagged" });
     const mid = useMesh.getState();
     expect(mid.timelines.s1?.entries).toHaveLength(1);
     expect(mid.timelines.s1?.loaded).toBe(false);
-    expect(mid.liveRefreshing).toBe(true);
     expect(mid.sessions[0]?.id).toBe("s1");
 
-    // 重拉回包到达后原子替换并清除刷新标志
+    // 重拉回包到达后原子替换
     const refreshP = ensureLoaded("s1");
     lagDetail.resolve(
       detailOf(s1, [
@@ -124,7 +123,6 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
     const after = useMesh.getState();
     expect(after.timelines.s1?.loaded).toBe(true);
     expect(after.timelines.s1?.entries).toHaveLength(2);
-    expect(after.liveRefreshing).toBe(false);
 
     // 切 Hub 前发出的过期 get_session 回包绝不污染新 Hub
     useMesh.setState({

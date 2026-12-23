@@ -17,7 +17,7 @@ import { Composer } from "../src/views/composer/Composer";
 import { AgentDetail } from "../src/views/settings/AgentPages";
 import { Delegation } from "../src/views/settings/Delegation";
 import { McpPage } from "../src/views/settings/MorePages";
-import { QuotaPopover } from "../src/views/chat/QuotaPopover";
+import { QuotaPopover } from "../src/views/sidebar/QuotaPopover";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { SessionRow, toneOf } from "../src/views/sidebar/SessionRow";
 import { testConnectedState, testLink } from "./fixtures/bridge";

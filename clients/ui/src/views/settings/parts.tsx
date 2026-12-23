@@ -1,8 +1,49 @@
-// 设置页通用排版：分组标题、卡片、行、空状态行。
+// 设置页通用排版与设置项标签单一真源：分组标题、卡片、行、空状态行与选项字典。
 
 import { useState, type ReactNode } from "react";
 import { Icon } from "../../components/Icon";
+import type { NotifyPrefs, ThemePref } from "../../state/prefs";
+import type { MeshState } from "../../state/store";
 import styles from "./Settings.module.css";
+
+export const THEME_OPTIONS = [
+  ["system", "跟随系统"],
+  ["light", "亮色"],
+  ["dark", "暗色"],
+] as const satisfies readonly (readonly [ThemePref, string])[];
+
+export const THEME_LABELS: Record<ThemePref, string> = Object.fromEntries(THEME_OPTIONS) as Record<
+  ThemePref,
+  string
+>;
+
+export const NETWORK_MODE_OPTIONS = [
+  ["auto", "自动"],
+  ["lan_only", "仅局域网"],
+  ["relay_only", "仅中继"],
+] as const;
+
+export type NetworkModeKey = (typeof NETWORK_MODE_OPTIONS)[number][0];
+
+export const NETWORK_MODE_LABELS: Record<NetworkModeKey, string> = Object.fromEntries(
+  NETWORK_MODE_OPTIONS,
+) as Record<NetworkModeKey, string>;
+
+export const NOTIFY_ROWS: readonly { key: keyof NotifyPrefs; label: string }[] = [
+  { key: "approval", label: "审批请求" },
+  { key: "done", label: "任务完成" },
+  { key: "failed", label: "异常与卡死" },
+  { key: "sound", label: "提示音" },
+];
+
+export function formatAppVersion(
+  updateCurrent: string | null | undefined,
+  connection: MeshState["connection"],
+): string | undefined {
+  if (updateCurrent) return `v${updateCurrent}`;
+  if (connection.state === "connected") return `v${connection.server.version}`;
+  return undefined;
+}
 
 export function Group(props: { title: string; extra?: ReactNode }) {
   return (

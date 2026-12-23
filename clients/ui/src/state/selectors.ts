@@ -39,6 +39,8 @@ interface HubStatus {
   localOutdated: { appVersion: string; serverVersion: string } | null;
   /** 一句话状态：「局域网 · 6ms」「已停止」「重连第 2 次」「离线」。 */
   meta: string;
+  /** 状态指示点语义色（全端单一真源）。 */
+  tone: "online" | "relay" | "warn" | "offline";
 }
 
 /** 当前 Hub 的连接概况（横幅、侧栏、Hub 列表与 Hub 服务页共用）。 */
@@ -77,7 +79,19 @@ export function useHubStatus(): HubStatus {
           : connection.state === "reconnecting"
             ? `重连第 ${connection.attempt} 次`
             : "离线";
-  return { current, online, localStopped, localOutdated, meta };
+  const tone: HubStatus["tone"] =
+    connection.state === "connected"
+      ? connection.via === "relay"
+        ? "relay"
+        : "online"
+      : localStopped || connection.state === "disconnected"
+        ? "offline"
+        : quietReconnecting
+          ? reconnectGrace.via === "relay"
+            ? "relay"
+            : "online"
+          : "warn";
+  return { current, online, localStopped, localOutdated, meta, tone };
 }
 
 const NO_MODELS: ModelInfo[] = [];

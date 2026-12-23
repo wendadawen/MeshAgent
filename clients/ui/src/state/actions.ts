@@ -8,7 +8,7 @@ import type {
   PermissionMode,
   ProviderKind,
 } from "../protocol";
-import { interruptAll, refreshCollabIfDirty } from "./collaboration";
+import { refreshCollabIfDirty } from "./collaboration";
 import { currentHubEpoch, currentHubGen, invoke, isHubEpoch, isHubGen } from "./connection";
 import { claimSyncSeq, nextSyncSeq } from "./hubSync";
 import {
@@ -461,8 +461,6 @@ export function cancelQueued(sessionId: string, queueId: string): Promise<Queued
 export const interrupt = (sessionId: string) =>
   run(() => mutate({ type: "interrupt_session", session_id: sessionId }));
 
-export { interruptAll };
-
 const inFlightRequests = new Set<string>();
 
 export function decide(
@@ -534,7 +532,13 @@ export function archive(sessionId: string, archived: boolean) {
       const error = toError(err);
       if (!archived || error.code !== "workspace") return reportError(error);
       const session = useMesh.getState().sessions.find((s) => s.id === sessionId);
-      toast(`子会话「${session?.title || sessionId}」归档失败`, "alert", error.detail, "error");
+      const kindLabel = session?.parent_id ? "子会话" : "会话";
+      toast(
+        `${kindLabel}「${session?.title || sessionId}」归档失败`,
+        "alert",
+        error.detail,
+        "error",
+      );
     },
   );
 }

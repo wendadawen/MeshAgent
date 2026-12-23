@@ -412,9 +412,6 @@ export function useChatScroll(options: ChatScrollOptions) {
         act.syncWindowTop(box, { force: true });
       }
     };
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onHostResume);
-    }
     const offResume = subscribeHostResume(onHostResume);
     const unbind =
       el &&
@@ -432,9 +429,6 @@ export function useChatScroll(options: ChatScrollOptions) {
         settleJump: act.settleJump,
       });
     return () => {
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onHostResume);
-      }
       offResume();
       unbind?.();
       observer?.disconnect();

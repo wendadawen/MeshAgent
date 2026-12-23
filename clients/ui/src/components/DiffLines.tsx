@@ -1,6 +1,7 @@
 // 纯展示结构化 Diff 视图：旧/新双栏行号、按文件折叠与统计、可选行引用回调；单文件超 200 行自动虚拟滚动。
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { readFontScale } from "./asyncHooks";
 import {
   DiffFileHeader,
   DiffFileSection,
@@ -18,14 +19,6 @@ const VIRTUAL_THRESHOLD = 200;
 const OVERSCAN_LINES = 40;
 const PANE_ROW_H = 19;
 const CARD_ROW_H = 17;
-
-/** 按根字号倍率 `--fz` 计算虚拟滚动行高，避免放大字号时视窗漂移裁切。 */
-function readFontScale(): number {
-  if (typeof document === "undefined" || typeof window === "undefined") return 1;
-  const raw = window.getComputedStyle(document.documentElement).getPropertyValue("--fz").trim();
-  const parsed = Number.parseFloat(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.min(3, Math.max(0.5, parsed)) : 1;
-}
 
 function findScrollContainer(el: HTMLElement, selfScroll: boolean): HTMLElement {
   if (selfScroll) return el;

@@ -12,19 +12,14 @@ import {
   subscribeHostResume,
 } from "../../state/connection";
 import { forgetHub, renameCurrentLink, switchHub } from "../../state/hubActions";
-import { usePrefs, type NotifyPrefs, type SendKey, type ThemePref } from "../../state/prefs";
+import { usePrefs, type SendKey, type ThemePref } from "../../state/prefs";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { openDialog } from "../../state/ui";
 import { useConfirmAction } from "../hooks";
-import { Card, EmptyRow, Group, Row, Value } from "./parts";
+import { Card, EmptyRow, Group, NOTIFY_ROWS, Row, THEME_OPTIONS, Value } from "./parts";
 import styles from "./Settings.module.css";
 
-const THEMES = [
-  ["system", "跟随系统"],
-  ["light", "亮色"],
-  ["dark", "暗色"],
-] as const;
 const FONT_SCALES = [
   ["0.93", "小"],
   ["1", "标准"],
@@ -90,7 +85,7 @@ export function GeneralPage() {
         <Row label="主题" stacked>
           <Segmented<ThemePref>
             value={theme}
-            options={THEMES}
+            options={THEME_OPTIONS}
             onChange={(next) => setPrefs({ theme: next })}
           />
         </Row>
@@ -142,16 +137,10 @@ export function NotifyPage() {
     };
   }, [caps.canManageBatteryOptimization]);
 
-  const rows: { key: keyof NotifyPrefs; label: string }[] = [
-    { key: "approval", label: "审批请求" },
-    { key: "done", label: "任务完成" },
-    { key: "failed", label: "异常与卡死" },
-    { key: "sound", label: "提示音" },
-  ];
   return (
     <>
       <Card>
-        {rows.map(({ key, label }) => (
+        {NOTIFY_ROWS.map(({ key, label }) => (
           <Row key={key} label={label}>
             <Switch on={notify[key]} label={label} onChange={(on) => setNotify({ [key]: on })} />
           </Row>

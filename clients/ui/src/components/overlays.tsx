@@ -165,7 +165,7 @@ export function useViewportReposition(targetRef: RefObject<HTMLElement | null>, 
   }, [targetRef, place]);
 }
 
-const NARROW_SHEET_QUERY = "(max-width: 959px)";
+export const NARROW_SHEET_QUERY = "(max-width: 959px)";
 
 function useNarrowSheet(enabled: boolean): boolean {
   const [narrow, setNarrow] = useState(

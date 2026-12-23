@@ -13,7 +13,6 @@ import {
   StatusDot,
   Tag,
   TextInput,
-  type DotTone,
 } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import * as conn from "../../state/connection";
@@ -24,7 +23,7 @@ import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
 import { useConfirmAction, useNow } from "../hooks";
-import { Card, EmptyRow, Group, Row, Value } from "./parts";
+import { Card, EmptyRow, Group, NETWORK_MODE_OPTIONS, Row, Value } from "./parts";
 import { ProcessCard } from "./ProcessCard";
 import { ServerLogModal } from "./ServerLogModal";
 import moreStyles from "./MorePages.module.css";
@@ -60,12 +59,6 @@ function QrCode(props: { value: string; label?: string }) {
   );
 }
 
-const NETWORK_MODES = [
-  ["auto", "自动"],
-  ["lan_only", "仅局域网"],
-  ["relay_only", "仅中继"],
-] as const;
-
 /** 空闲休眠可选档位；当前值不在档位里时也一并列出。 */
 function idleOptions(current: number | null) {
   const minutes = [...new Set([5, 15, 30, 60, ...(current ? [current] : [])])].sort(
@@ -80,11 +73,10 @@ function idleOptions(current: number | null) {
 export function HubServicePage() {
   const hubId = useMesh((s) => s.hubId);
   const connection = useMesh((s) => s.connection);
-  const reconnectGrace = useMesh((s) => s.reconnectGrace);
   const busy = useMesh((s) => s.localHubBusy);
   const hubName = useMesh((s) => s.hubName);
   const idleMinutes = useMesh((s) => s.idleMinutes);
-  const { current, online, localStopped, localOutdated, meta } = useHubStatus();
+  const { current, online, localStopped, localOutdated, meta, tone: dotTone } = useHubStatus();
   const { armed: stopArmed, trigger: triggerStop, disarm: disarmStop } = useConfirmAction();
   const server = connection.state === "connected" ? connection.server : null;
   const isLocal = conn.isOnThisMachine(current);
@@ -92,18 +84,6 @@ export function HubServicePage() {
   const canOpenLocal = Boolean(server && isLocal && conn.canOpenLocalPath());
   const canRestartLocal = isLocal && canLocalStart;
   const canStartHere = localStopped && canLocalStart;
-  const dotTone: DotTone =
-    connection.state === "connected"
-      ? connection.via === "relay"
-        ? "relay"
-        : "online"
-      : localStopped || connection.state === "disconnected"
-        ? "offline"
-        : connection.state === "reconnecting" && reconnectGrace !== null
-          ? reconnectGrace.via === "relay"
-            ? "relay"
-            : "online"
-          : "warn";
   const [editingName, setEditingName] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
   const closeLog = useCallback(() => setLogOpen(false), []);
@@ -155,8 +135,8 @@ export function HubServicePage() {
             {stopArmed === "stop_hub" ? (
               <small role="alert" className={canRestartLocal ? undefined : styles.warnText}>
                 {canRestartLocal
-                  ? "停止后将断开所有已连接设备，可在当前机器重新启动。"
-                  : "停止后将断开所有设备，无法远程重新启动，只能在 Hub 所在机器重新启动。"}
+                  ? "停止后将断开所有已连接 Link，可在当前机器重新启动。"
+                  : "停止后将断开所有 Link，无法远程重新启动，只能在 Hub 所在机器重新启动。"}
               </small>
             ) : null}
           </div>
@@ -448,7 +428,7 @@ export function NetworkPage() {
           {current ? (
             <Segmented
               value={current.networkMode}
-              options={NETWORK_MODES}
+              options={NETWORK_MODE_OPTIONS}
               onChange={(networkMode) => {
                 if (networkMode !== current.networkMode)
                   void hubActions.setHubNetwork({ networkMode });

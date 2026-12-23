@@ -11,8 +11,9 @@ import {
   type RefObject,
 } from "react";
 import { Icon } from "../../components/Icon";
+import { readFontScale } from "../../components/asyncHooks";
 import { useVirtualWindow } from "../../components/useVirtualWindow";
-import { formatBytes } from "../../state/format";
+import { formatBytes, NARROW_MEDIA_QUERY } from "../../state/format";
 import { usePrefs } from "../../state/prefs";
 import type { FileEntry } from "../../state/types";
 import { FILE_MENTION_DRAG_MIME } from "../../state/ui";
@@ -32,15 +33,8 @@ type CompactFolderResult = ReturnType<typeof resolveCompactFolderChain>;
 const VIRTUAL_THRESHOLD = 80;
 const DESKTOP_ROW_HEIGHT = 28;
 const MOBILE_ROW_HEIGHT = 36;
-const TOUCH_ROW_QUERY = "(max-width: 959px), (hover: none), (pointer: coarse)";
+const TOUCH_ROW_QUERY = `${NARROW_MEDIA_QUERY}, (hover: none), (pointer: coarse)`;
 const OVERSCAN_ROWS = 20;
-
-function readFontScale(fallback: number): number {
-  if (typeof document === "undefined" || typeof window === "undefined") return fallback;
-  const raw = window.getComputedStyle(document.documentElement).getPropertyValue("--fz").trim();
-  const parsed = Number.parseFloat(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.min(3, Math.max(0.5, parsed)) : fallback;
-}
 
 function useTreeRowHeight(): number {
   const fontScalePref = usePrefs((s) => s.fontScale);

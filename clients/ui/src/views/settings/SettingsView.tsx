@@ -6,13 +6,14 @@ import { IconButton } from "../../components/controls";
 import { registerBackHandler } from "../../state/back";
 import { VENDOR_NAME } from "../../state/format";
 import { useHubStatus } from "../../state/selectors";
-import { usePrefs, type ThemePref } from "../../state/prefs";
+import { usePrefs } from "../../state/prefs";
 import { useMesh } from "../../state/store";
 import { useUpdater } from "../../state/updater";
 import { AgentDetail, AgentsPage } from "./AgentPages";
 import { HubServicePage, LinksPage, NetworkPage } from "./HubPages";
 import { GeneralPage, HubsPage, NotifyPage } from "./LinkPages";
 import { AboutPage, McpPage } from "./MorePages";
+import { formatAppVersion, NETWORK_MODE_LABELS, NOTIFY_ROWS, THEME_LABELS } from "./parts";
 import navStyles from "./SettingsNav.module.css";
 
 type Page =
@@ -35,18 +36,6 @@ const TITLES = Object.fromEntries(
 ) as Record<Page, string>;
 
 const LINK_IDENTITY_PAGES = new Set<Page>(["host", "links", "mcp"]);
-
-const THEME_LABELS: Record<ThemePref, string> = {
-  system: "跟随系统",
-  light: "亮色",
-  dark: "暗色",
-};
-
-const NETWORK_MODE_LABELS = {
-  auto: "自动",
-  lan_only: "仅局域网",
-  relay_only: "仅中继",
-} as const;
 
 export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExpand: () => void }) {
   const requested = useMesh((s) => s.settingsPage);
@@ -112,19 +101,14 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
     else if (props.narrow && activePage) setPage(null);
     else useMesh.setState({ mode: "chat", narrowView: "list" });
   };
-  const notifyEnabledCount =
-    Number(notify.approval) + Number(notify.done) + Number(notify.failed) + Number(notify.sound);
+  const notifyEnabledCount = NOTIFY_ROWS.reduce((acc, r) => acc + Number(notify[r.key]), 0);
   const notifySummary =
     notifyEnabledCount === 0
       ? "已关闭"
-      : notifyEnabledCount === 4
+      : notifyEnabledCount === NOTIFY_ROWS.length
         ? "已开启"
         : `已开 ${notifyEnabledCount} 项`;
-  const appVer = updateCurrent
-    ? `v${updateCurrent}`
-    : connection.state === "connected"
-      ? `v${connection.server.version}`
-      : undefined;
+  const appVer = formatAppVersion(updateCurrent, connection);
   const availAgents = providers.filter((p) => p.available).length;
   const navSummary: Partial<Record<Page, string>> = {
     general: THEME_LABELS[theme],

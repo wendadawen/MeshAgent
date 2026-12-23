@@ -438,6 +438,7 @@ export function openWorkspaceFile(
       },
     };
   });
+  if (!narrow) usePrefs.getState().set({ panelExpanded: true });
 }
 
 /** 在工作区「Git」标签页直接打开指定提交详情并可选聚焦单个文件。 */
@@ -486,6 +487,7 @@ export function openWorkspaceDir(sessionId: string, dirPath: string) {
       fileOpenRequest: { sessionId, path: clean, kind: "dir", tick },
     };
   });
+  if (!narrow) usePrefs.getState().set({ panelExpanded: true });
 }
 
 export function clearFileOpenRequest(tick: number) {

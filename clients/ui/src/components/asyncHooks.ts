@@ -31,11 +31,21 @@ export function useMountedRef(): RefObject<boolean> {
   return mountedRef;
 }
 
+/** 按根字号倍率 `--fz` 读取当前界面缩放系数（供虚拟滚动与树行高共用）。 */
+export function readFontScale(fallback = 1): number {
+  if (typeof document === "undefined" || typeof window === "undefined") return fallback;
+  const raw = window.getComputedStyle(document.documentElement).getPropertyValue("--fz").trim();
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.min(3, Math.max(0.5, parsed)) : fallback;
+}
+
 /** 单槽防重入提交锁：支持同步/异步任务，执行期间阻止连点重入，卸载后安全释放。 */
-export function useSubmitLock() {
+export function useSubmitLock(onError?: (err: unknown) => void) {
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const mountedRef = useMountedRef();
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
 
   const run = useCallback(
     (task: () => void | Promise<unknown>) => {
@@ -45,9 +55,10 @@ export function useSubmitLock() {
       let result: void | Promise<unknown>;
       try {
         result = task();
-      } catch {
+      } catch (err) {
         busyRef.current = false;
         if (mountedRef.current) setBusy(false);
+        onErrorRef.current?.(err);
         return;
       }
       if (!isPromiseLike(result)) {
@@ -56,7 +67,9 @@ export function useSubmitLock() {
         return;
       }
       void Promise.resolve(result)
-        .catch(() => undefined)
+        .catch((err) => {
+          onErrorRef.current?.(err);
+        })
         .finally(() => {
           busyRef.current = false;
           if (mountedRef.current) setBusy(false);
@@ -69,10 +82,12 @@ export function useSubmitLock() {
 }
 
 /** 按键防重入提交锁：用于列表多项独立并发操作，追踪进行中的键集合并在卸载后安全丢弃更新。 */
-export function useKeyedLock() {
+export function useKeyedLock(onError?: (err: unknown) => void) {
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
   const busyRef = useRef<Set<string>>(new Set());
   const mountedRef = useMountedRef();
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
 
   const run = useCallback(
     (key: string, task: () => Promise<unknown>) => {
@@ -80,7 +95,9 @@ export function useKeyedLock() {
       busyRef.current.add(key);
       setBusyKeys(new Set(busyRef.current));
       void task()
-        .catch(() => undefined)
+        .catch((err) => {
+          onErrorRef.current?.(err);
+        })
         .finally(() => {
           busyRef.current.delete(key);
           if (mountedRef.current) setBusyKeys(new Set(busyRef.current));
@@ -95,21 +112,22 @@ export function useKeyedLock() {
 /** 受限 WebView 下无 Clipboard API 时的隐藏 textarea 复制回退。 */
 function copyViaTextarea(text: string): boolean {
   if (typeof document === "undefined") return false;
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.opacity = "0";
+  area.style.pointerEvents = "none";
+  document.body.appendChild(area);
   try {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    area.style.pointerEvents = "none";
-    document.body.appendChild(area);
-    area.focus();
+    area.focus({ preventScroll: true });
     area.select();
-    const ok = document.execCommand("copy");
-    area.remove();
-    return ok;
+    area.setSelectionRange(0, area.value.length);
+    return document.execCommand("copy");
   } catch {
     return false;
+  } finally {
+    area.remove();
   }
 }
 

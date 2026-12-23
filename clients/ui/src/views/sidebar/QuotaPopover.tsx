@@ -61,15 +61,13 @@ function fallbackSummary(q: ProviderQuota): string {
   return q.provider === "claude" ? "首轮对话后同步" : "暂无官方额度";
 }
 
-function QuotaPopoverContent(props: {
+export function QuotaPopover(props: {
   currentProvider: ProviderKind;
   currentModel: string;
-  online: boolean;
-  loading: boolean;
-  onReload: () => void | Promise<unknown>;
   hideMobileTitle?: boolean;
 }) {
   const quotas = useMesh((s) => s.quotas);
+  const { online, loading, reload } = useQuotaLoader({ onlyWhenEmpty: true });
   const now = useNow(30_000);
 
   const raw = quotas.filter((q) => q.provider !== "mock" || quotas.length === 1);
@@ -85,18 +83,14 @@ function QuotaPopoverContent(props: {
         }
       >
         <span className={styles.headTitle}>官方额度</span>
-        <Button
-          size="xs"
-          disabled={!props.online || props.loading}
-          onClick={() => void props.onReload()}
-        >
-          <Icon name="refresh" size={12} spin={props.loading} />
-          {props.loading ? "刷新中…" : "刷新"}
+        <Button size="xs" disabled={!online || loading} onClick={() => void reload()}>
+          <Icon name="refresh" size={12} spin={loading} />
+          {loading ? "刷新中…" : "刷新"}
         </Button>
       </div>
       {list.length === 0 ? (
         <div className={styles.empty}>
-          {props.loading ? "正在读取各 Agent 官方额度…" : "暂无额度数据"}
+          {loading ? "正在读取各 Agent 官方额度…" : "暂无额度数据"}
         </div>
       ) : (
         <div className={styles.list}>
@@ -151,52 +145,5 @@ function QuotaPopoverContent(props: {
         </div>
       )}
     </section>
-  );
-}
-
-function StandaloneQuotaPopover(props: {
-  currentProvider: ProviderKind;
-  currentModel: string;
-  hideMobileTitle?: boolean;
-}) {
-  const { online, loading, reload } = useQuotaLoader({ onlyWhenEmpty: true });
-  return (
-    <QuotaPopoverContent
-      currentProvider={props.currentProvider}
-      currentModel={props.currentModel}
-      online={online}
-      loading={loading}
-      onReload={reload}
-      hideMobileTitle={props.hideMobileTitle}
-    />
-  );
-}
-
-export function QuotaPopover(props: {
-  currentProvider: ProviderKind;
-  currentModel: string;
-  online?: boolean;
-  loading?: boolean;
-  onReload?: () => void | Promise<unknown>;
-  hideMobileTitle?: boolean;
-}) {
-  if (props.onReload !== undefined) {
-    return (
-      <QuotaPopoverContent
-        currentProvider={props.currentProvider}
-        currentModel={props.currentModel}
-        online={props.online ?? false}
-        loading={props.loading ?? false}
-        onReload={props.onReload}
-        hideMobileTitle={props.hideMobileTitle}
-      />
-    );
-  }
-  return (
-    <StandaloneQuotaPopover
-      currentProvider={props.currentProvider}
-      currentModel={props.currentModel}
-      hideMobileTitle={props.hideMobileTitle}
-    />
   );
 }

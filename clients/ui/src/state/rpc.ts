@@ -1,6 +1,12 @@
 // 通信桥单例、Hub 代际号守卫、底层 RPC 与无状态宿主能力代理：解开 connection / ui / hubSync 之间的循环依赖。
 
-import type { ClientBridge, HubEntry, HubNetworkPatch, SaveFileInput } from "../bridge/interface";
+import {
+  registerHostResume,
+  type ClientBridge,
+  type HubEntry,
+  type HubNetworkPatch,
+  type SaveFileInput,
+} from "../bridge/interface";
 import type { Command, Reply } from "../protocol";
 import { fail, reportError, unexpected } from "./errors";
 import { parseSafeHttpUrl } from "./format";
@@ -105,7 +111,7 @@ export const requestIgnoreBatteryOptimizations = () =>
   bridge ? bridge.requestIgnoreBatteryOptimizations() : Promise.resolve();
 
 export const subscribeHostResume = (handler: () => void) =>
-  bridge ? bridge.onHostResume(handler) : () => undefined;
+  bridge ? bridge.onHostResume(handler) : registerHostResume(handler);
 
 export const requestCamera = () => (bridge ? bridge.requestCamera() : Promise.resolve(true));
 

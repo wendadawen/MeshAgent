@@ -1,6 +1,7 @@
 // 网页标签视口与坐标映射：桌面侧栏始终保持桌面排版避免被缩成移动端微字，触屏窄屏自动启用高分移动排版。
 
 import type { WebCdpInputEvent } from "../../protocol";
+import { isNarrowViewport } from "../../state/format";
 
 interface WebViewportSpec {
   width: number;
@@ -287,7 +288,7 @@ export function paintStageCanvas(
       ? opts.cachedSize
       : canvas.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return null;
-  const mobile = typeof window !== "undefined" && window.innerWidth < 960;
+  const mobile = isNarrowViewport();
   const maxDpr = opts?.interactive || mobile ? 2 : 3;
   const dpr = Math.min(maxDpr, Math.max(1, window.devicePixelRatio || 2));
   const targetW = Math.max(1, Math.round(rect.width * dpr));

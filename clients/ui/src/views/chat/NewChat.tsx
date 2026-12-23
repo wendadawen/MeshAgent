@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
-import { Button, IconButton, StatusDot, type DotTone } from "../../components/controls";
+import { Button, IconButton, StatusDot } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
 import { startChat } from "../../state/actions";
 import type { NewChatDraft } from "../../state/drafts";
@@ -33,21 +33,8 @@ export function NewChat(props: {
   const hubId = useMesh((s) => s.hubId);
   const hubName = useMesh((s) => s.hubName);
   const connection = useMesh((s) => s.connection);
-  const reconnectGrace = useMesh((s) => s.reconnectGrace);
-  const { localStopped, meta: hubMeta } = useHubStatus();
+  const { meta: hubMeta, tone: hubTone } = useHubStatus();
   const connected = connection.state === "connected";
-  const hubTone: DotTone =
-    connection.state === "connected"
-      ? connection.via === "relay"
-        ? "relay"
-        : "online"
-      : localStopped || connection.state === "disconnected"
-        ? "offline"
-        : connection.state === "reconnecting" && reconnectGrace !== null
-          ? reconnectGrace.via === "relay"
-            ? "relay"
-            : "online"
-          : "warn";
   const providers = useMesh((s) => s.providers);
   const modelPrefs = useMesh((s) => s.modelPrefs);
   const sessions = useMesh((s) => s.sessions);

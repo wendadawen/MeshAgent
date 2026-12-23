@@ -215,7 +215,7 @@ function CollaborationPanel(props: { session: Session; childrenList: readonly Co
       {open ? (
         <div className={styles.drawer}>
           <div className={styles.scrollBody}>
-            <CollabListBody ctrl={ctrl} primaryList={primaryList} noun="协作" />
+            <CollabListBody ctrl={ctrl} primaryList={primaryList} />
           </div>
         </div>
       ) : null}
@@ -226,17 +226,15 @@ function CollaborationPanel(props: { session: Session; childrenList: readonly Co
 function CollabListBody(props: {
   ctrl: ReturnType<typeof useCollabListState>;
   primaryList: CollabChild[];
-  noun: "协作" | "子会话";
   emptyText?: string;
   carded?: boolean;
 }) {
-  const { ctrl, primaryList, noun, carded } = props;
-  const primaryLabel = noun === "协作" ? "协作项列表" : "子会话列表";
+  const { ctrl, primaryList, carded } = props;
   const primaryContent =
     primaryList.length === 0 && props.emptyText ? (
       <div className={styles.emptyNote}>{props.emptyText}</div>
     ) : (
-      ctrl.renderChildList(primaryList, primaryLabel)
+      ctrl.renderChildList(primaryList, "协作项列表")
     );
   const historyContent =
     ctrl.hasActiveBatch && ctrl.history.length > 0 ? (
@@ -250,13 +248,11 @@ function CollabListBody(props: {
           <span className={styles.chev}>
             <Icon name={ctrl.showHistory ? "chevD" : "chevR"} size={12} />
           </span>
-          <span>
-            历史{noun}（{ctrl.history.length}）
-          </span>
+          <span>历史协作（{ctrl.history.length}）</span>
         </button>
         {ctrl.showHistory ? (
           <div className={styles.historyList}>
-            {ctrl.renderChildList(ctrl.history, `历史${noun}列表`)}
+            {ctrl.renderChildList(ctrl.history, "历史协作列表")}
           </div>
         ) : null}
       </div>
@@ -298,23 +294,17 @@ export const CollaborationTab = memo(function CollaborationTab(props: { session:
   const stats = useMemo(() => summarizeCollab(children), [children]);
 
   return (
-    <div className={styles.paneWrap} aria-label="子会话列表视图">
+    <div className={styles.paneWrap} aria-label="协作列表视图">
       <div className={styles.paneHead}>
         <span className={styles.paneTitle}>
-          <span>子会话</span>
+          <span>协作</span>
           <span className={styles.ratio}>
             {stats.done > 0 ? `完成 ${stats.done}/${stats.total}` : `共 ${stats.total} 项`}
           </span>
         </span>
       </div>
       <div className={styles.paneBody}>
-        <CollabListBody
-          ctrl={ctrl}
-          primaryList={primaryList}
-          noun="子会话"
-          emptyText="暂无子会话"
-          carded
-        />
+        <CollabListBody ctrl={ctrl} primaryList={primaryList} emptyText="暂无协作" carded />
       </div>
     </div>
   );
@@ -389,8 +379,8 @@ const ChildRow = memo(function ChildRow(props: {
               <IconButton
                 size="sm"
                 className={styles.childActionBtn}
-                aria-label="打开子会话完整对话"
-                title="打开子会话完整对话"
+                aria-label="打开协作完整对话"
+                title="打开协作完整对话"
                 onClick={() => props.onOpenChild(child.child_id)}
               >
                 <Icon name="external" size={12} />

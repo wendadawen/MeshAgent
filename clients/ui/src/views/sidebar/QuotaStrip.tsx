@@ -1,16 +1,16 @@
 // 官方额度三厂商总览卡：始终并排展示 Codex / Antigravity / Claude 剩余百分比与迷你进度条，点击展开完整明细。
 
 import { memo, useCallback, useMemo, useRef, useState } from "react";
-import { Icon, VendorMark } from "../../components/Icon";
+import { VendorMark } from "../../components/Icon";
 import { ProgressBar } from "../../components/controls";
 import { Popover } from "../../components/overlays";
 import { VENDOR_NAME } from "../../state/format";
 import { useActiveSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ProviderKind, ProviderQuota } from "../../state/types";
-import { QuotaPopover } from "../chat/QuotaPopover";
-import { useQuotaLoader } from "../chat/useQuotaLoader";
 import { useDismiss } from "../hooks";
+import { QuotaPopover } from "./QuotaPopover";
+import { useQuotaLoader } from "./useQuotaLoader";
 import styles from "./QuotaStrip.module.css";
 
 const MAIN_PROVIDERS: readonly ProviderKind[] = ["codex", "agy", "claude"];
@@ -45,20 +45,13 @@ export function summarizeQuotaStrip(quotas: readonly ProviderQuota[]): StripEntr
   });
 }
 
-function QuotaStripPopoverBody(props: {
-  online: boolean;
-  loading: boolean;
-  onReload: () => Promise<void>;
-}) {
+function QuotaStripPopoverBody() {
   const active = useActiveSession();
   const fallbackProvider = useMesh((s) => s.providers.find((p) => p.available)?.kind ?? "codex");
   return (
     <QuotaPopover
       currentProvider={active?.provider ?? fallbackProvider}
       currentModel={active?.model ?? ""}
-      online={props.online}
-      loading={props.loading}
-      onReload={props.onReload}
       hideMobileTitle
     />
   );
@@ -66,7 +59,7 @@ function QuotaStripPopoverBody(props: {
 
 export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) {
   const quotas = useMesh((s) => s.quotas);
-  const { online, loading, reload } = useQuotaLoader({ onlyWhenEmpty: true });
+  const { online } = useQuotaLoader({ onlyWhenEmpty: true });
   const [open, setOpen] = useState(false);
   const anchorRef = useRef<HTMLDivElement>(null);
   const close = useCallback(() => setOpen(false), []);
@@ -127,16 +120,6 @@ export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) 
             })}
           </span>
         </button>
-        <button
-          type="button"
-          className={styles.refreshBtn}
-          disabled={!online || loading}
-          title="刷新官方额度"
-          aria-label="刷新官方额度"
-          onClick={() => void reload()}
-        >
-          <Icon name="refresh" size={13} spin={loading} />
-        </button>
       </div>
       {open ? (
         <Popover
@@ -146,7 +129,7 @@ export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) 
           onDismiss={close}
           className={styles.pop}
         >
-          <QuotaStripPopoverBody online={online} loading={loading} onReload={reload} />
+          <QuotaStripPopoverBody />
         </Popover>
       ) : null}
     </div>

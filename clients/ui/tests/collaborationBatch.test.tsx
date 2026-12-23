@@ -336,14 +336,14 @@ describe("协作批次聚焦、历史收纳与单项停止", () => {
     // 从「会话信息」弹层里的「子会话 · 4 项」直达右侧工作区「协作」标签查看全部历史子会话。
     fireEvent.click(screen.getByRole("button", { name: /会话信息/ }));
     fireEvent.click(screen.getByRole("button", { name: "4 项" }));
-    const list = await screen.findByRole("list", { name: "子会话列表" });
+    const list = await screen.findByRole("list", { name: "协作项列表" });
     const row = list.querySelector('[data-collab-child="s-collab-1"]');
     if (!(row instanceof HTMLElement)) throw new Error("工作区协作标签缺少已完成子会话 s-collab-1");
     fireEvent.click(within(row).getByRole("button", { name: /协议核对/ }));
     expect(within(row).getByRole("button", { name: /第 1 轮/ })).toBeTruthy();
 
-    // 点击「打开子会话完整对话」直接切入该子会话，顶栏立刻出现「返回主会话」按钮，点击一键返回主会话。
-    fireEvent.click(within(row).getByRole("button", { name: "打开子会话完整对话" }));
+    // 点击「打开协作完整对话」直接切入该子会话，顶栏立刻出现「返回主会话」按钮，点击一键返回主会话。
+    fireEvent.click(within(row).getByRole("button", { name: "打开协作完整对话" }));
     await waitFor(() => expect(useMesh.getState().activeId).toBe("s-collab-1"));
     const backBtn = await screen.findByRole("button", { name: "返回主会话" });
     fireEvent.click(backBtn);

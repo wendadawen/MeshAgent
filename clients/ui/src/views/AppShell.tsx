@@ -11,9 +11,10 @@ import { openNewChat, selectSession } from "../state/actions";
 import { registerBackHandler } from "../state/back";
 import { capabilities } from "../state/connection";
 import { downloadFile } from "../state/downloads";
-import { errorText } from "../state/errors";
+import { errorText, reportError } from "../state/errors";
 import { setHubNetwork, startHub } from "../state/hubActions";
 import { SIZE, usePrefs } from "../state/prefs";
+import { isInteractive } from "../state/reconnectGrace";
 import { useHubStatus } from "../state/selectors";
 import { dismissToast, useMesh } from "../state/store";
 import {
@@ -181,13 +182,7 @@ export function AppShell() {
       }
 
       if (!mod || e.shiftKey || e.altKey) return;
-      if (
-        key === "n" &&
-        s.hubId &&
-        s.connection.state === "connected" &&
-        !s.dialog &&
-        !s.lightbox
-      ) {
+      if (key === "n" && s.hubId && isInteractive(s) && !s.dialog && !s.lightbox) {
         e.preventDefault();
         openNewChat();
       } else if (key === "b" && !narrow) {
@@ -405,8 +400,8 @@ export function ConnBanner() {
   const hubName = useMesh((s) => s.hubName);
   const busy = useMesh((s) => s.localHubBusy);
   const { localStopped, current } = useHubStatus();
-  const switchLock = useSubmitLock();
-  const startLock = useSubmitLock();
+  const switchLock = useSubmitLock(reportError);
+  const startLock = useSubmitLock(reportError);
 
   if (busy || connection.state === "connected" || connection.state === "connecting") return null;
   if (localStopped) {

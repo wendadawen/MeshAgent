@@ -8,7 +8,7 @@ import { Markdown } from "../src/components/Markdown";
 import * as workspace from "../src/state/workspace";
 import { useMesh } from "../src/state/store";
 import { HubServicePage } from "../src/views/settings/HubPages";
-import { QuotaPopover } from "../src/views/chat/QuotaPopover";
+import { QuotaPopover } from "../src/views/sidebar/QuotaPopover";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { GitTab } from "../src/views/workspace/GitTab";
 import { TasksTab } from "../src/views/workspace/TasksTab";

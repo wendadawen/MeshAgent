@@ -143,15 +143,12 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
               })
             : s.sessions;
         const queues = hasLiveQueue ? s.queues : { ...s.queues, [sessionId]: detail.queue };
-        const liveRefreshing =
-          s.liveRefreshing && s.activeId === sessionId ? false : s.liveRefreshing;
         if (detail.session.parent_id || detail.collab === undefined) {
           return {
             sessions,
             timelines: merged,
             sessionLoadErrors: restErrors,
             queues,
-            liveRefreshing,
           };
         }
         const { [sessionId]: _dirty, ...restDirty } = s.collabDirty;
@@ -180,7 +177,6 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
           timelines: merged,
           sessionLoadErrors: restErrors,
           queues,
-          liveRefreshing,
           ...next,
         };
       });

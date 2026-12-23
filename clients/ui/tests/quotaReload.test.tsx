@@ -7,7 +7,7 @@ import bucketStyles from "../src/components/QuotaBuckets.module.css";
 import type { ProviderQuota } from "../src/protocol";
 import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
-import { isBurnPaceFast, QuotaPopover } from "../src/views/chat/QuotaPopover";
+import { isBurnPaceFast, QuotaPopover } from "../src/views/sidebar/QuotaPopover";
 import { testConnectedState, testServerInfo } from "./fixtures/bridge";
 
 const connected = testConnectedState("h1", "Hub", {

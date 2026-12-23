@@ -3,7 +3,13 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./Icon";
 import { useCompositionGuard } from "./keys";
-import { MenuTitle, Popover, registerEscapeHandler, suppressNextClick } from "./overlays";
+import {
+  MenuTitle,
+  NARROW_SHEET_QUERY,
+  Popover,
+  registerEscapeHandler,
+  suppressNextClick,
+} from "./overlays";
 import layout from "./layout.module.css";
 import styles from "./SearchableSelect.module.css";
 
@@ -86,7 +92,7 @@ export function SearchableSelect(props: {
   useEffect(() => {
     if (!open) return;
     const isNarrow =
-      typeof window.matchMedia === "function" && window.matchMedia("(max-width: 959px)").matches;
+      typeof window.matchMedia === "function" && window.matchMedia(NARROW_SHEET_QUERY).matches;
     const raf = isNarrow ? 0 : window.requestAnimationFrame(() => inputRef.current?.focus());
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target;

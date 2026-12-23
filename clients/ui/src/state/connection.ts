@@ -212,7 +212,6 @@ export function startConnection(b: ClientBridge): () => void {
   const offBack = b.onBackRequest(dispatchBack);
   const narrow = window.matchMedia?.(NARROW_MEDIA_QUERY);
   narrow?.addEventListener?.("change", resumeVisibleTimeline);
-  document.addEventListener("visibilitychange", resumeVisibleTimeline);
   const offResume = b.onHostResume(() => {
     if (!rpc.isGeneration(gen)) return;
     resumeVisibleTimeline();
@@ -262,7 +261,6 @@ export function startConnection(b: ClientBridge): () => void {
     setNotifyToastNavigator(null);
     clearAllNotifyToasts();
     narrow?.removeEventListener?.("change", resumeVisibleTimeline);
-    document.removeEventListener("visibilitychange", resumeVisibleTimeline);
     offBack();
     offResume();
     off();

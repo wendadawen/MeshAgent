@@ -234,7 +234,7 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
     const url = parseSafeHttpUrl(href);
     if (!url) return;
     if (!canOpenDownloadOnClient(url.href)) {
-      toast("该链接属于 Hub 主机本地地址，无法在当前设备打开", "alert", "", "error");
+      toast("该链接属于 Hub 本地地址，无法在当前 Link 打开", "alert", "", "error");
       return;
     }
     openExternalUrl(url.href);

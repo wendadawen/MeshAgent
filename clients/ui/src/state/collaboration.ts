@@ -2,13 +2,12 @@
 
 import { collabTurnKey, EMPTY_TURN_EVENTS } from "./collabModel";
 import { errorText, toError } from "./errors";
-import { currentHubEpoch, expectReply, invoke, isHubEpoch, runEpoch } from "./rpc";
+import { currentHubEpoch, expectReply, invoke, isHubEpoch } from "./rpc";
 import { useMesh } from "./store";
 import { cacheCollabPage } from "./timeline";
 
 export {
   applyCollabTurnUpdated,
-  canInterruptAll,
   canInterruptChild,
   childState,
   collabTurnKey,
@@ -132,12 +131,4 @@ export async function loadCollabTurnEvents(
       };
     });
   }
-}
-
-export function interruptAll(sessionId: string): Promise<boolean> {
-  if (!useMesh.getState().hubId) return Promise.resolve(false);
-  return runEpoch(async () => {
-    expectReply(await invoke({ type: "interrupt_session_all", session_id: sessionId }), "ok");
-    return true;
-  }, false);
 }

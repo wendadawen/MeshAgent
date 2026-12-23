@@ -12,7 +12,7 @@ import { useMesh } from "../src/state/store";
 import { downloadFile } from "../src/state/downloads";
 import type { Entry } from "../src/state/types";
 import { findMatchingEntryKeys } from "../src/views/chat/ChatSearchBar";
-import { QuotaPopover } from "../src/views/chat/QuotaPopover";
+import { QuotaPopover } from "../src/views/sidebar/QuotaPopover";
 import { resolveImageMime } from "../src/views/composer/ComposerParts";
 import { ModelMenu } from "../src/views/composer/ModelMenu";
 import { openNewChat } from "../src/state/actions";
