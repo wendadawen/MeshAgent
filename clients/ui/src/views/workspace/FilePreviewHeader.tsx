@@ -61,8 +61,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   const hub = useMesh((s) => s.hubs.find((item) => item.hubId === s.hubId));
   const canOpenEditor = Boolean(
     !props.deleted &&
-    !props.isExternal &&
-    sessionCwd &&
+    (props.isExternal || sessionCwd) &&
     canOpenWorkspaceEditor() &&
     isOnThisMachine(hub),
   );

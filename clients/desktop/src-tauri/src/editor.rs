@@ -1,4 +1,4 @@
-//! 本机 VS Code 打开工作区：只接受已配对同机 Hub 的会话与项目内路径。
+//! 本机 VS Code 打开工作区或本机文件：仅接受已配对同机 Hub 的会话，支持项目目录、项目内相对路径与已存在的本机外部绝对/`~/`路径。
 
 use std::path::{Component, Path, PathBuf};
 
@@ -66,30 +66,91 @@ struct LocalIdentity {
     pub_key: String,
 }
 
-fn resolve_target(root: &Path, relative: Option<&str>) -> Result<PathBuf, ErrorPayload> {
-    let candidate = match relative.filter(|path| !path.is_empty()) {
-        None => None,
-        Some(relative) => {
-            if relative.chars().any(char::is_control)
-                || !Path::new(relative)
-                    .components()
-                    .all(|part| matches!(part, Component::Normal(_)))
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+fn expand_external_path(raw: &str) -> Result<Option<PathBuf>, ErrorPayload> {
+    if raw == "~" {
+        return home_dir()
+            .map(Some)
+            .ok_or_else(|| ErrorPayload::new(ErrorCode::InvalidInput, "无法确定用户主目录"));
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        let home = home_dir()
+            .ok_or_else(|| ErrorPayload::new(ErrorCode::InvalidInput, "无法确定用户主目录"))?;
+        return Ok(Some(home.join(rest)));
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Ok(Some(path.to_path_buf()));
+    }
+    Ok(None)
+}
+
+fn resolve_target(root: Option<&Path>, file_path: Option<&str>) -> Result<PathBuf, ErrorPayload> {
+    if let Some(raw) = file_path.filter(|path| !path.is_empty()) {
+        if raw.chars().any(char::is_control) {
+            return Err(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                "路径包含非法字符",
+            ));
+        }
+        if let Some(abs) = expand_external_path(raw)? {
+            if abs
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
             {
                 return Err(ErrorPayload::new(
-                    ErrorCode::Forbidden,
-                    "只能打开项目内文件",
+                    ErrorCode::InvalidInput,
+                    "外部路径不能包含上级目录跳转",
                 ));
             }
-            Some(root.join(relative))
+            return std::fs::canonicalize(&abs)
+                .map_err(|_| ErrorPayload::new(ErrorCode::PathNotFound, "文件不存在"));
         }
-    };
+        let root = root
+            .ok_or_else(|| ErrorPayload::new(ErrorCode::InvalidInput, "当前会话未绑定项目目录"))?;
+        if !Path::new(raw)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return Err(ErrorPayload::new(
+                ErrorCode::Forbidden,
+                "只能打开项目内相对路径或本机绝对路径",
+            ));
+        }
+        let (_, target) = canonicalize_within(
+            root,
+            Some(&root.join(raw)),
+            ErrorCode::PathNotFound,
+            "项目目录不存在",
+            ErrorCode::PathNotFound,
+            "文件不存在或不在项目目录内",
+        )?;
+        return Ok(target);
+    }
+
+    let root =
+        root.ok_or_else(|| ErrorPayload::new(ErrorCode::InvalidInput, "当前会话未绑定项目目录"))?;
     let (_, target) = canonicalize_within(
         root,
-        candidate.as_deref(),
+        None,
         ErrorCode::PathNotFound,
         "项目目录不存在",
         ErrorCode::PathNotFound,
-        "只能打开项目内文件",
+        "项目目录不存在",
     )?;
     Ok(target)
 }
@@ -99,7 +160,7 @@ pub async fn mesh_open_workspace_editor(
     state: State<'_, DesktopState>,
     hub_id: String,
     session_id: String,
-    relative_path: Option<String>,
+    file_path: Option<String>,
 ) -> Result<(), ErrorPayload> {
     // 本机服务发现文件与配对钉扎的公钥共同校验，不能把远端 Hub 路径当成本机路径执行。
     let data_dir = state
@@ -138,12 +199,12 @@ pub async fn mesh_open_workspace_editor(
     let Reply::SessionDetail { session, .. } = reply else {
         return Err(ErrorPayload::new(ErrorCode::NotFound, "会话不存在"));
     };
-    let root = session
-        .cwd
-        .filter(|_| session.id == session_id)
-        .ok_or_else(|| ErrorPayload::new(ErrorCode::InvalidInput, "当前会话未绑定项目目录"))?;
+    if session.id != session_id {
+        return Err(ErrorPayload::new(ErrorCode::NotFound, "会话不存在"));
+    }
+    let root = session.cwd;
     let target = tokio::task::spawn_blocking(move || {
-        resolve_target(Path::new(&root), relative_path.as_deref())
+        resolve_target(root.as_deref().map(Path::new), file_path.as_deref())
     })
     .await
     .map_err(|err| ErrorPayload::new(ErrorCode::Workspace, format!("路径校验任务异常: {err}")))??;
@@ -194,16 +255,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn editor_only_resolves_existing_project_paths() {
+    fn editor_resolves_project_and_existing_external_paths() -> std::io::Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(
-            resolve_target(root, None).unwrap(),
+            resolve_target(Some(root), None).unwrap(),
             root.canonicalize().unwrap()
         );
-        assert!(resolve_target(root, Some("Cargo.toml")).unwrap().is_file());
-        assert!(resolve_target(root, Some("../package.json")).is_err());
-        assert!(resolve_target(root, Some("/etc/passwd")).is_err());
-        assert!(resolve_target(root, Some("missing-file")).is_err());
+        assert!(
+            resolve_target(Some(root), Some("Cargo.toml"))
+                .unwrap()
+                .is_file()
+        );
+        assert!(resolve_target(Some(root), Some("../package.json")).is_err());
+        assert!(resolve_target(Some(root), Some("missing-file")).is_err());
+        assert!(resolve_target(None, None).is_err());
+
+        // 外部绝对路径（即使会话无 cwd）也可解析已存在文件，仍拦截 `..` 与不存在路径
+        let ext_dir = tempfile::tempdir()?;
+        let ext_file = ext_dir.path().join("notes.md");
+        std::fs::write(&ext_file, b"# external")?;
+        let ext_str = ext_file.to_string_lossy().to_string();
+        assert_eq!(
+            resolve_target(None, Some(&ext_str)).unwrap(),
+            ext_file.canonicalize()?
+        );
+        let traversal = format!("{}/../notes.md", ext_dir.path().display());
+        assert!(resolve_target(None, Some(&traversal)).is_err());
+        let missing = ext_dir
+            .path()
+            .join("missing.md")
+            .to_string_lossy()
+            .to_string();
+        assert!(resolve_target(None, Some(&missing)).is_err());
+        Ok(())
     }
 
     #[test]

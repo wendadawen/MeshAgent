@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createMockBridge } from "../src/bridge/mock";
 import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
+import { FilePreviewHeader } from "../src/views/workspace/FilePreviewHeader";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 
 let stop: (() => void) | undefined;
@@ -43,4 +44,49 @@ it("文件工具栏与预览顶栏一键用 VS Code 打开项目与文件，不�
   });
   fireEvent.click(view.getByTitle("更多操作"));
   expect(view.queryByRole("menuitem", { name: /在 VS Code 中打开/ })).toBeNull();
+});
+
+it("同机 Hub 预览外部文件（含无项目目录会话）也可通过更多菜单在 VS Code 中打开", async () => {
+  const bridge = createMockBridge();
+  const open = vi.fn(async () => undefined);
+  bridge.openWorkspaceEditor = open;
+  stop = startConnection(bridge);
+  await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
+  const session = useMesh.getState().sessions[0]!;
+  const hubId = useMesh.getState().hubId;
+  act(() => {
+    useMesh.setState((s) => ({
+      sessions: s.sessions.map((item) => (item.id === session.id ? { ...item, cwd: null } : item)),
+    }));
+  });
+
+  const view = render(
+    <FilePreviewHeader
+      sessionId={session.id}
+      filePath="/tmp/external-notes.md"
+      binary={false}
+      truncated={false}
+      isExternal
+      canDiff={false}
+      hasRichPreview={false}
+      isJson={false}
+      prettyJson={false}
+      viewMode="source"
+      searchOpen={false}
+      isFullscreen={false}
+      displayedSource="# notes"
+      onBack={() => {}}
+      onExitFullscreen={() => {}}
+      onEnterFullscreen={() => {}}
+      onSetViewMode={() => {}}
+      onTogglePrettyJson={() => {}}
+      onToggleSearch={() => {}}
+      onRefresh={() => {}}
+      onDownload={() => {}}
+    />,
+  );
+
+  fireEvent.click(view.getByTitle("更多操作"));
+  fireEvent.click(view.getByRole("menuitem", { name: /在 VS Code 中打开/ }));
+  expect(open).toHaveBeenCalledWith(hubId, session.id, "/tmp/external-notes.md");
 });

@@ -193,7 +193,7 @@ export interface ClientBridge {
   /** 在系统文件管理器中打开同机 Hub 数据目录或选中其中文件（仅桌面端可用）。 */
   openLocalPath?(path: string): Promise<void>;
   /** 用本机 VS Code 打开已连接同机 Hub 会话的项目目录或指定的项目内相对路径。 */
-  openWorkspaceEditor?(hubId: string, sessionId: string, relativePath?: string): Promise<void>;
+  openWorkspaceEditor?(hubId: string, sessionId: string, filePath?: string): Promise<void>;
   /** 通过宿主原生能力将文件写入本机下载目录（Android MediaStore / 桌面端 Downloads），返回保存后的展示文件名。 */
   saveFile?(input: SaveFileInput): Promise<string>;
   /** 通过宿主原生剪贴板写入纯文本（解决 Android WebView 拒绝 Clipboard API 的问题）。 */
