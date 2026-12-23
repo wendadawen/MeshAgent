@@ -3,10 +3,13 @@
 .ibx {
   width: 320px;
   max-height: 360px;
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
 .ibxItem {
+  min-width: 0;
+  max-width: 100%;
   padding: 10px;
   border-radius: 9px;
 }
@@ -43,6 +46,7 @@
   margin: 3px 0 0 15px;
   font-size: var(--fs-2xs);
   color: var(--color-text-3);
+  overflow-wrap: anywhere;
 }
 
 .ibxCmd {
@@ -57,33 +61,80 @@
 }
 
 .ibxQ {
-  margin: 6px 0 8px;
+  margin: 6px 0 10px;
   font-size: var(--fs-sm);
+  line-height: 1.5;
+  color: var(--color-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .ibxOpts {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
   gap: 6px;
-  margin-bottom: 6px;
+  min-width: 0;
+  margin-bottom: 8px;
 }
 
 .ibxOpt {
-  height: auto;
-  min-height: 26px;
-  padding: 4px 9px;
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  background-clip: padding-box;
+  box-shadow:
+    0 0 0 1px var(--color-line-strong),
+    var(--shadow-control);
+  color: var(--color-text);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  line-height: 1.45;
   text-align: left;
   white-space: normal;
+  overflow-wrap: anywhere;
+  transition:
+    background-color 0.16s var(--ease-spring),
+    box-shadow 0.16s var(--ease-spring),
+    transform 0.12s var(--ease);
+}
+
+.ibxOpt:active:not(:disabled) {
+  background: var(--color-surface-hover);
+  transform: scale(0.99);
+}
+
+.ibxOpt:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 1px var(--color-line-strong),
+    inset 0 0 0 2px var(--color-accent-ring);
+}
+
+.ibxOpt:disabled {
+  opacity: 0.45;
 }
 
 .ibxActs {
   display: flex;
   gap: 6px;
-  margin-top: 6px;
+  margin-top: 8px;
 }
 
 .desktopOnly {
   display: contents;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ibxOpt:hover:not(:disabled) {
+    background: var(--color-surface-hover);
+    box-shadow:
+      0 0 0 1.5px var(--color-accent),
+      var(--shadow-control);
+  }
 }
 
 @media (max-width: 959px) {
@@ -95,5 +146,16 @@
 
   .desktopOnly {
     display: none;
+  }
+
+  .ibxQ {
+    font-size: var(--fs-ui);
+  }
+
+  .ibxOpt {
+    min-height: var(--touch-target);
+    padding: 10px 12px;
+    border-radius: var(--radius-lg);
+    font-size: var(--fs-ui);
   }
 }

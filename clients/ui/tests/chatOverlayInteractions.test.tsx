@@ -491,4 +491,55 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
       (screen.getByRole("button", { name: "离线不可切换" }) as HTMLButtonElement).disabled,
     ).toBe(true);
   });
+
+  it("InboxMenu 长选项使用独立多行选项按钮而非通用单行 xs Button，点击即可提交回答", async () => {
+    const longOpt =
+      "(Recommended) 确认停止 2 个 PaddleOCR-VL 服务: 1223-paddleocr-vl-prod-gpu-cluster-01";
+    const answerSpy = vi.spyOn(actions, "answer").mockResolvedValue(true);
+    vi.spyOn(hubActions, "loadPending").mockResolvedValue([
+      {
+        kind: "question",
+        sessionId: "s-q-long",
+        ts: 1000,
+        id: "q-long",
+        items: [
+          {
+            id: "i-1",
+            prompt: "请选择需要停止的服务范围：",
+            options: [
+              { id: "o-1", label: longOpt },
+              { id: "o-2", label: "暂不停止" },
+            ],
+            multi_select: false,
+          },
+        ],
+        deferred: false,
+        prompt: "请选择需要停止的服务范围：",
+        options: [
+          { id: "o-1", label: longOpt },
+          { id: "o-2", label: "暂不停止" },
+        ],
+      },
+    ]);
+    useMesh.setState({
+      sessions: [
+        makeSession({
+          id: "s-q-long",
+          title: "开源模型太极模板",
+          provider: "agy",
+          model: "gemini-3",
+          status: "waiting_approval",
+        }),
+      ],
+    });
+
+    render(<InboxMenu />);
+    const trigger = await screen.findByRole("button", { name: /待处理/ });
+    fireEvent.click(trigger);
+
+    const optBtn = await screen.findByRole("button", { name: longOpt });
+    expect(optBtn.className).not.toMatch(/\bbtn\b|\bxs\b/);
+    fireEvent.click(optBtn);
+    await waitFor(() => expect(answerSpy).toHaveBeenCalledWith("s-q-long", "q-long", longOpt));
+  });
 });

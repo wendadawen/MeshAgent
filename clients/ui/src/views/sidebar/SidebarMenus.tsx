@@ -229,21 +229,23 @@ function InboxPopover(props: {
             ) : (
               <>
                 <div className={ibxStyles.ibxQ}>{item.prompt}</div>
-                <div className={ibxStyles.ibxOpts}>
-                  {item.options.map((o) => (
-                    <Button
-                      key={o.id}
-                      size="xs"
-                      disabled={disabled}
-                      className={ibxStyles.ibxOpt}
-                      onClick={() =>
-                        submitItem(item.id, () => answer(item.sessionId, item.id, o.label))
-                      }
-                    >
-                      {o.label}
-                    </Button>
-                  ))}
-                </div>
+                {item.options.length > 0 ? (
+                  <div className={ibxStyles.ibxOpts}>
+                    {item.options.map((o) => (
+                      <button
+                        key={o.id}
+                        type="button"
+                        disabled={disabled}
+                        className={ibxStyles.ibxOpt}
+                        onClick={() =>
+                          submitItem(item.id, () => answer(item.sessionId, item.id, o.label))
+                        }
+                      >
+                        {o.label}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
                 <div className={ibxStyles.ibxActs}>
                   <span className={styles.spacer} />
                   <Button size="xs" onClick={() => props.onOpen(item.sessionId)}>

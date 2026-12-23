@@ -254,7 +254,7 @@ describe("二、状态层 P1/P2 与 Bridge 契约对齐", () => {
     failNext = false;
     expect(await answer("s1", "q-1", "答案")).toBe(true);
 
-    // loadPending 完整保留 tool、items（含 multi_select）与 deferred
+    // loadPending 完整保留 tool、items（含 multi_select）与 deferred；单题多选不暴露快捷单点选项
     const pending = await loadPending();
     const qItem = pending.find((x) => x.kind === "question");
     const aItem = pending.find((x) => x.kind === "approval");
@@ -262,6 +262,36 @@ describe("二、状态层 P1/P2 与 Bridge 契约对齐", () => {
     expect(qItem?.kind === "question" && qItem.deferred).toBe(true);
     expect(qItem?.kind === "question" && qItem.items).toHaveLength(2);
     expect(qItem?.kind === "question" && qItem.items[0]?.multi_select).toBe(true);
+
+    const { bridge: msBridge } = createTestBridge({
+      invoke: async () => ({
+        type: "pending",
+        approvals: [],
+        questions: [
+          {
+            id: "q-ms",
+            session_id: "s1",
+            created_at: 300,
+            awaiting_parent: false,
+            deferred: false,
+            items: [
+              {
+                id: "m-1",
+                prompt: "选择需要停用的节点",
+                options: [
+                  { id: "a", label: "节点 A" },
+                  { id: "b", label: "节点 B" },
+                ],
+                multi_select: true,
+              },
+            ],
+          },
+        ],
+      }),
+    });
+    setBridge(msBridge);
+    const msPending = await loadPending();
+    expect(msPending[0]?.kind === "question" && msPending[0].options).toEqual([]);
   });
 
   it("离线水合代际阻止晚到快照覆盖 waiting_approval 空位，hydrateHubOffline 过滤已归档会话", async () => {

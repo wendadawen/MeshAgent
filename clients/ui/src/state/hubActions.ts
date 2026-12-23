@@ -405,6 +405,7 @@ export async function loadPending(): Promise<PendingItem[]> {
     if (q.awaiting_parent) continue;
     const first = q.items[0];
     const single = q.items.length <= 1;
+    const quickChoice = q.items.length === 1 && !first?.multi_select;
     items.push({
       kind: "question",
       sessionId: q.session_id,
@@ -418,7 +419,7 @@ export async function loadPending(): Promise<PendingItem[]> {
             .map((item) => item.prompt.trim())
             .filter(Boolean)
             .join("\n"),
-      options: single ? (first?.options ?? []) : [],
+      options: quickChoice ? (first?.options ?? []) : [],
     });
   }
   return items.sort((a, b) => b.ts - a.ts);
