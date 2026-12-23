@@ -94,6 +94,12 @@ impl LiveState {
             .is_some_and(|turn| turn.cold_launching)
     }
 
+    pub(super) fn interrupting(&self) -> bool {
+        self.current_turn
+            .as_ref()
+            .is_some_and(|turn| turn.interrupting)
+    }
+
     pub(super) fn mark_wait_start(&mut self) {
         if let Some(turn) = self.current_turn.as_mut() {
             turn.mark_wait_start();

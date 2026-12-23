@@ -276,7 +276,7 @@ impl SessionManager {
         let lock_started = Instant::now();
         let _action = live.action.lock().await;
         let lock_wait_ms = lock_started.elapsed().as_millis() as u64;
-        let (busy, is_top_level, deferred_ids) = {
+        let (busy, is_top_level) = {
             let state = live.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
@@ -288,20 +288,10 @@ impl SessionManager {
                         .into(),
                 ));
             }
-            let busy = is_busy(state.session.status);
-            let is_top_level = state.session.parent_id.is_none();
-            // 仅记录待解决的异步提问 ID；须待回合启动成功后才真正移除，启动失败不丢提问。
-            let deferred_ids: Vec<String> = if !busy && has_deferred {
-                state
-                    .pending_questions
-                    .iter()
-                    .filter(|q| q.deferred)
-                    .map(|q| q.id.clone())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            (busy, is_top_level, deferred_ids)
+            (
+                is_busy(state.session.status),
+                state.session.parent_id.is_none(),
+            )
         };
         let outcome = if busy {
             // 先解除暂停再插话/入队：消息一旦被接受就不能再因收尾失败返回伪失败，诱发前端重发。
@@ -318,8 +308,6 @@ impl SessionManager {
         } else {
             let spec = TurnSpec::chat(text, images, is_top_level);
             launch_turn(&self.engine, &live, spec).await?;
-            self.resolve_deferred_questions(&live, session_id, &deferred_ids, text)
-                .await;
             (false, None)
         };
         tracing::debug!(
@@ -333,44 +321,6 @@ impl SessionManager {
             "send_message 完成"
         );
         Ok(outcome)
-    }
-
-    /// 回合启动成功后，将本次文字回复视为对异步提问的人工作答：移除并广播 `QuestionResolved`。
-    async fn resolve_deferred_questions(
-        &self,
-        live: &LiveSession,
-        session_id: &str,
-        question_ids: &[String],
-        answer: &str,
-    ) {
-        if question_ids.is_empty() {
-            return;
-        }
-        let resolved: Vec<String> = {
-            let mut state = live.inner.lock().await;
-            let mut removed = Vec::new();
-            state.pending_questions.retain(|q| {
-                let hit = q.deferred && question_ids.contains(&q.id);
-                if hit {
-                    removed.push(q.id.clone());
-                }
-                !hit
-            });
-            if !removed.is_empty() {
-                crate::sessions::pump_decisions::sync_pending_summary(&mut state);
-            }
-            removed
-        };
-        for question_id in resolved {
-            let event = Event::QuestionResolved {
-                question_id: question_id.clone(),
-                answer: answer.to_owned(),
-                resolved_by: mesh_protocol::DecisionActor::Human,
-            };
-            if let Err(err) = engine::publish(&self.engine, Some(session_id), event).await {
-                tracing::warn!(session_id, question_id, "广播提问已解决事件失败: {err}");
-            }
-        }
     }
 
     pub async fn cancel_queued_message(

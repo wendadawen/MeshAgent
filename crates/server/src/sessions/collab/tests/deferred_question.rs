@@ -302,3 +302,231 @@ async fn collab_continue_only_checks_configured_authorization_without_probing_mo
     wait_turn_finished(&mut rx, &parent_id, None).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn queued_reply_resolves_deferred_question_after_launch_next_delivery() -> TestResult {
+    use crate::sessions::test_support::TestHub;
+    use crate::sessions::test_support::fake_driver::{FakeDriver, FakeDriverConfig};
+    use mesh_protocol::{DecisionActor, PermissionMode, ProviderKind, QuestionItem};
+    use mesh_providers::{DriverEvent, SessionDriver};
+
+    let tx_holder: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<DriverEvent>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let holder_for_hook = Arc::clone(&tx_holder);
+    let mut cfg = FakeDriverConfig::new(ProviderKind::Mock);
+    cfg.turn_hook = Some(Arc::new(move |ctx| {
+        if ctx.text == "ask-running" {
+            if let Ok(mut slot) = holder_for_hook.lock() {
+                *slot = ctx.clone_tx();
+            }
+            ctx.emit(DriverEvent::QuestionRequested {
+                question_id: "q-def-run".into(),
+                items: vec![QuestionItem {
+                    id: "qi".into(),
+                    prompt: "请确认排队回复".into(),
+                    options: Vec::new(),
+                    multi_select: false,
+                }],
+                deferred: true,
+            });
+            return Ok(true);
+        }
+        ctx.emit(DriverEvent::TextDelta {
+            text: format!("out:{}", ctx.text),
+        });
+        ctx.finish(true);
+        Ok(true)
+    }));
+    let hub = TestHub::with_drivers(
+        "deferred-queue",
+        vec![Arc::new(FakeDriver::from_config(cfg)) as Arc<dyn SessionDriver>],
+    )
+    .await?;
+    let m = &hub.manager;
+    let mut rx = m.subscribe();
+    let s = hub
+        .create_session(
+            ProviderKind::Mock,
+            Some("fake-model"),
+            Some("排队提问"),
+            Some(PermissionMode::Auto),
+        )
+        .await?;
+
+    // 第 1 轮运行中发出异步提问但尚未结束，此时用户排队发送回复。
+    m.send_message(&s.id, "ask-running", Vec::new(), false)
+        .await?;
+    wait_event(&mut rx, |e| {
+        e.session_id.as_deref() == Some(s.id.as_str())
+            && matches!(e.event, Event::QuestionRequested { .. })
+    })
+    .await?;
+    let (queued, qid) = m
+        .send_message(&s.id, "queued-answer", Vec::new(), false)
+        .await?;
+    assert!(queued && qid.is_some());
+    // 排队期间尚未投递：异步提问与 pending_summary 必须原样保留。
+    let mid = m.get_session_detail(&s.id, None).await?;
+    assert!(mid.pending_questions.iter().any(|q| q.id == "q-def-run"));
+    assert!(mid.session.pending_summary.is_some());
+    assert!(
+        !mid.events
+            .iter()
+            .any(|e| matches!(e.event, Event::QuestionResolved { .. }))
+    );
+
+    // 第 1 轮正常结束触发 launch_next 自动出队并真正 deliver() 后，清除异步提问并广播 QuestionResolved。
+    if let Ok(guard) = tx_holder.lock()
+        && let Some(tx) = guard.as_ref()
+    {
+        let _ = tx.send(DriverEvent::TurnFinished {
+            ok: true,
+            interrupted: false,
+            error: None,
+            usage: None,
+        });
+    }
+    wait_event(&mut rx, |e| {
+        e.session_id.as_deref() == Some(s.id.as_str())
+            && matches!(
+                &e.event,
+                Event::QuestionResolved {
+                    question_id,
+                    answer,
+                    resolved_by: DecisionActor::Human,
+                } if question_id == "q-def-run" && answer == "queued-answer"
+            )
+    })
+    .await?;
+    wait_turn_finished(&mut rx, &s.id, None).await?;
+    let after = m.get_session_detail(&s.id, None).await?;
+    assert!(after.pending_questions.is_empty());
+    assert!(after.session.pending_summary.is_none());
+    m.shutdown_all().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_launch_failure_preserves_deferred_question_and_refreshes_pending_summary()
+-> TestResult {
+    use mesh_protocol::{PermissionMode, ProviderKind};
+
+    let h = setup().await?;
+    let s = h
+        .create_session(
+            ProviderKind::Mock,
+            Some("mock-a"),
+            Some("冷启动恢复"),
+            Some(PermissionMode::Auto),
+        )
+        .await?;
+    let mut rx = h.manager.subscribe();
+
+    // 1. 产生异步提问，确认 pending_summary 就绪。
+    h.manager
+        .send_message(&s.id, "[DEFERRED_Q]", Vec::new(), false)
+        .await?;
+    wait_turn_finished(&mut rx, &s.id, None).await?;
+    let initial = h.manager.get_session_detail(&s.id, None).await?;
+    assert_eq!(initial.pending_questions.len(), 1);
+    assert_eq!(initial.session.pending_summary.as_deref(), Some("请确认"));
+
+    // 2. 热启动失败恢复：pending_questions 保留且 pending_summary 同步恢复并对外广播。
+    h.fail_send.store(true, Ordering::SeqCst);
+    assert!(
+        h.manager
+            .send_message(&s.id, "warm-fail", Vec::new(), false)
+            .await
+            .is_err()
+    );
+    wait_event(&mut rx, |e| {
+        e.session_id.as_deref() == Some(s.id.as_str())
+            && matches!(e.event, Event::TurnFinished { ok: false, .. })
+    })
+    .await?;
+    let after_warm_fail = h.manager.get_session_detail(&s.id, None).await?;
+    assert!(
+        after_warm_fail
+            .pending_questions
+            .iter()
+            .any(|q| q.id == "q-def")
+    );
+    assert_eq!(
+        after_warm_fail.session.pending_summary.as_deref(),
+        Some("请确认")
+    );
+    assert!(
+        !after_warm_fail
+            .events
+            .iter()
+            .any(|e| matches!(e.event, Event::QuestionResolved { .. }))
+    );
+    h.fail_send.store(false, Ordering::SeqCst);
+
+    // 3. 卸载驱动触发冷启动，模拟后台拉起失败：绝不提前广播 QuestionResolved，且恢复后保留 pending_summary。
+    if let Some(live) = h.manager.lives.lock().await.get(&s.id).cloned() {
+        let _ = live.force_stop().await;
+    }
+    h.fail_open.store(true, Ordering::SeqCst);
+    let (queued, _) = h
+        .manager
+        .send_message(&s.id, "cold-fail", Vec::new(), false)
+        .await?;
+    assert!(!queued);
+    let mut saw_error_snapshot_with_summary = false;
+    wait_event(&mut rx, |e| {
+        if e.session_id.as_deref() != Some(s.id.as_str()) {
+            return false;
+        }
+        if let Event::SessionUpdated { session } = &e.event
+            && session.status == mesh_protocol::SessionStatus::Error
+            && session.pending_summary.as_deref() == Some("请确认")
+        {
+            saw_error_snapshot_with_summary = true;
+        }
+        matches!(e.event, Event::TurnFinished { ok: false, .. })
+    })
+    .await?;
+    assert!(
+        saw_error_snapshot_with_summary,
+        "冷启动失败广播的 SessionUpdated 必须保留异步提问 pending_summary"
+    );
+    let after_cold_fail = h.manager.get_session_detail(&s.id, None).await?;
+    assert!(
+        after_cold_fail
+            .pending_questions
+            .iter()
+            .any(|q| q.id == "q-def")
+    );
+    assert_eq!(
+        after_cold_fail.session.pending_summary.as_deref(),
+        Some("请确认")
+    );
+    assert!(
+        !after_cold_fail
+            .events
+            .iter()
+            .any(|e| matches!(e.event, Event::QuestionResolved { .. }))
+    );
+
+    // 4. 恢复冷启动成功后才清除异步提问、清空 pending_summary 并广播 QuestionResolved。
+    h.fail_open.store(false, Ordering::SeqCst);
+    h.manager
+        .send_message(&s.id, "cold-ok", Vec::new(), false)
+        .await?;
+    wait_event(&mut rx, |e| {
+        e.session_id.as_deref() == Some(s.id.as_str())
+            && matches!(
+                &e.event,
+                Event::QuestionResolved { question_id, answer, .. }
+                    if question_id == "q-def" && answer == "cold-ok"
+            )
+    })
+    .await?;
+    wait_turn_finished(&mut rx, &s.id, None).await?;
+    let final_detail = h.manager.get_session_detail(&s.id, None).await?;
+    assert!(final_detail.pending_questions.is_empty());
+    assert!(final_detail.session.pending_summary.is_none());
+    h.manager.shutdown_all().await;
+    Ok(())
+}

@@ -450,9 +450,15 @@ async fn commit_turn(
         (!ok && !interrupted).then(|| error.unwrap_or_else(|| ErrorCode::TurnFailed.into()));
     let (collab_parent, finished, broadcast_held) = {
         let mut state = live.inner.lock().await;
-        // 打断收尾时兜底置位暂停闸门，防止打断期间新进的系统唤醒在同次收尾立刻续跑（Promoting 不受影响）。
+        let resumed_during_interrupt = state
+            .current_turn
+            .as_ref()
+            .is_some_and(|turn| turn.queue_resumed_during_interrupt);
+        // 打断收尾时兜底置位暂停闸门，防止打断期间新进的系统唤醒在同次收尾立刻续跑；
+        // 若用户在打断收尾期间已显式入队或恢复队列（或处于 Promoting），不再翻回 Held。
         let held_now = interrupted
             && state.gate == QueueGate::Open
+            && !resumed_during_interrupt
             && (!state.queue.is_empty() || !state.system_queue.is_empty());
         if held_now {
             state.gate = QueueGate::Held;

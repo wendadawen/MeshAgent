@@ -66,24 +66,26 @@ fn bridge_event_and_connection_state_wire_schemas_match_frontend_contract()
     assert_eq!(patch.relay_url.as_deref(), Some(""));
 
     let connected = ConnectionState::Connected {
-        server: ServerInfo {
+        server: Box::new(ServerInfo {
             node_id: "hub-1".into(),
             name: "Mac".into(),
             version: "0.6.5".into(),
             platform: "macos".into(),
             data_dir: "/tmp".into(),
             log_path: "/tmp/s.log".into(),
-        },
+        }),
         link: None,
         latest_seq: 42,
         latency_ms: Some(12),
         via: ConnectionVia::Lan,
+        conn_gen: 3,
     };
     let val = serde_json::to_value(&connected)?;
     assert_eq!(val["state"], "connected");
     assert_eq!(val["latestSeq"], 42);
     assert_eq!(val["latencyMs"], 12);
     assert_eq!(val["via"], "lan");
+    assert_eq!(val["connGen"], 3);
     assert!(val["link"].is_null());
     assert_eq!(
         serde_json::to_value(ConnectionState::Disconnected { reason: None })?,
@@ -159,18 +161,19 @@ impl TempHubEnv {
 
 fn connected_state(id: &str, name: &str, latest_seq: u64, latency_ms: u64) -> ConnectionState {
     ConnectionState::Connected {
-        server: ServerInfo {
+        server: Box::new(ServerInfo {
             node_id: id.into(),
             name: name.into(),
             version: "0.7.5".into(),
             platform: "macos".into(),
             data_dir: "/tmp".into(),
             log_path: "/tmp/s.log".into(),
-        },
+        }),
         link: None,
         latest_seq,
         latency_ms: Some(latency_ms),
         via: ConnectionVia::Lan,
+        conn_gen: 1,
     }
 }
 

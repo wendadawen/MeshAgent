@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use mesh_protocol::{Event, ImageAttachment, QueuedMessage, SessionStatus, TurnKind};
+use mesh_protocol::{
+    DecisionActor, Event, ImageAttachment, QueuedMessage, SessionStatus, TurnKind,
+};
 use mesh_providers::{ProviderError, TurnInput};
 use uuid::Uuid;
 
@@ -28,7 +30,8 @@ pub(in crate::sessions) async fn try_steer(
         if state.session.status != SessionStatus::Running
             || state.gate != QueueGate::Open
             || state.cold_launching()
-            || state.turn_kind() != Some(TurnKind::Chat)
+            || state.interrupting()
+            || !matches!(state.turn_kind(), Some(TurnKind::Chat | TurnKind::System))
         {
             return Ok(false);
         }
@@ -47,6 +50,7 @@ pub(in crate::sessions) async fn try_steer(
     };
     match driver.steer(&input).await {
         Ok(()) => {
+            let answer = input.text.clone();
             engine::publish(
                 engine,
                 Some(&session_id),
@@ -57,6 +61,7 @@ pub(in crate::sessions) async fn try_steer(
                 },
             )
             .await?;
+            super::resolve_deferred_questions(engine, live, &answer, DecisionActor::Human).await;
             Ok(true)
         }
         Err(ProviderError::Unsupported(_)) => Ok(false),
@@ -79,9 +84,14 @@ pub(in crate::sessions) async fn enqueue(
         queued_at: now_ms(),
     };
     live.edit_queue(engine, |state| {
-        // 新排队消息解除手动搁置；正被提升的队首保持优先。
+        // 新排队消息解除手动搁置；若当前轮次正处于打断收尾，标记用户已显式续跑防收尾回手搁置。
         if state.gate == QueueGate::Held {
             state.gate = QueueGate::Open;
+        }
+        if let Some(turn) = state.current_turn.as_mut()
+            && turn.interrupting
+        {
+            turn.queue_resumed_during_interrupt = true;
         }
         state.queue.push_back(message);
         Ok(())

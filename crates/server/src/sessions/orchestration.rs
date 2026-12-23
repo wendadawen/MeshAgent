@@ -415,40 +415,31 @@ impl SessionManager {
                     crate::sessions::turn::LaunchMode::Warm,
                 )
                 .await?;
-            } else {
-                // 保持 `_action` 先启动/入队回复，仅在确认成功后才移除待回答提问并广播 QuestionResolved。
-                if is_busy(live.inner.lock().await.session.status) {
-                    crate::sessions::turn::enqueue(
-                        &self.engine,
-                        &live,
-                        answer.to_owned(),
-                        Vec::new(),
-                    )
+            } else if is_busy(live.inner.lock().await.session.status) {
+                // 异步提问的清除与 QuestionResolved 统一绑定到真正 deliver() 成功后，排队与冷启动失败均不蒸发提问。
+                crate::sessions::turn::enqueue(&self.engine, &live, answer.to_owned(), Vec::new())
                     .await?;
-                } else {
-                    let spec = TurnSpec::chat(answer, Vec::new(), false);
-                    launch_turn(&self.engine, &live, spec).await?;
-                }
+            } else {
+                let spec = TurnSpec::chat(answer, Vec::new(), false);
+                launch_turn(&self.engine, &live, spec).await?;
             }
-        } else {
-            let Some(driver) = driver else {
-                return Err(SessionError::Provider("会话驱动未就绪".into()));
-            };
-            driver
-                .respond_question(question_id, answer)
-                .await
-                .map_err(provider_err)?;
+            return Ok(());
         }
+        let Some(driver) = driver else {
+            return Err(SessionError::Provider("会话驱动未就绪".into()));
+        };
+        driver
+            .respond_question(question_id, answer)
+            .await
+            .map_err(provider_err)?;
         let (rev, session) = {
             let mut state = live.inner.lock().await;
             state
                 .pending_questions
                 .retain(|item| item.id != question_id);
-            if !is_deferred {
-                state.flush_wait_if_clear();
-                if state.pending.is_empty() && !state.has_blocking_questions() {
-                    state.session.status = SessionStatus::Running;
-                }
+            state.flush_wait_if_clear();
+            if state.pending.is_empty() && !state.has_blocking_questions() {
+                state.session.status = SessionStatus::Running;
             }
             crate::sessions::pump_decisions::sync_pending_summary(&mut state);
             state.session.updated_at = now_ms();

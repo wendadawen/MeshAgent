@@ -208,6 +208,7 @@ impl NotifyEngine {
             Reply::SessionDetail {
                 session,
                 queue,
+                pending_questions,
                 stats,
                 events,
                 collab,
@@ -224,6 +225,7 @@ impl NotifyEngine {
                     !session.archived && !queue.is_empty(),
                     seq,
                 );
+                state.record_session_deferred(&session.id, pending_questions);
                 for child in collab {
                     state.sessions.record_collab_child(&session.id, child);
                 }
@@ -300,17 +302,30 @@ impl NotifyEngine {
         state.clear_catchup_pending();
     }
 
-    /// 重同步拉取 `ListPending` 快照后对账未决审批与提问：单条保留真实工具名与标题，多条合并为摘要。
+    /// 重同步拉取 `ListPending` 快照后对账未决审批与提问：
+    /// 同步标记快照中已消失的旧审批/提问已解决并返回需撤回的通知 ID；新未决项单条保留详情、多条合并摘要。
     pub fn reconcile_pending(
         &self,
         hub_id: &str,
         approvals: &[ApprovalRequest],
         questions: &[QuestionRequest],
-    ) -> Option<NotificationPayload> {
+    ) -> (Option<NotificationPayload>, Vec<i32>) {
         let prefs = *lock_unpoisoned(&self.prefs);
-        let mut hubs = lock_unpoisoned(&self.hubs);
-        let state = hubs.entry(hub_id.to_owned()).or_default();
-        state.reconcile_pending(hub_id, prefs, approvals, questions)
+        let (payload, live_keys) = {
+            let mut hubs = lock_unpoisoned(&self.hubs);
+            let state = hubs.entry(hub_id.to_owned()).or_default();
+            state.reconcile_pending(hub_id, prefs, approvals, questions)
+        };
+        let (dismiss_ids, vanished) =
+            lock_unpoisoned(&self.sent_targets).dismiss_stale_decisions(hub_id, &live_keys);
+        if !vanished.is_empty() {
+            let mut hubs = lock_unpoisoned(&self.hubs);
+            let state = hubs.entry(hub_id.to_owned()).or_default();
+            for (sid, req_id) in vanished {
+                state.mark_request_resolved(sid.as_deref(), &req_id);
+            }
+        }
+        (payload, dismiss_ids)
     }
 
     fn degrade_resolved_request(&self, mut target: NotifyTarget) -> NotifyTarget {
@@ -460,9 +475,15 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                     reconcile_gens.remove(&hub_id);
                     if let Some((approvals, questions)) = pending
                         && connected_hubs.contains(&hub_id)
-                        && let Some(payload) = engine.reconcile_pending(&hub_id, &approvals, &questions)
                     {
-                        deliver(payload, "重同步待决对账通知发送失败").await;
+                        let (payload, stale_ids) =
+                            engine.reconcile_pending(&hub_id, &approvals, &questions);
+                        if !stale_ids.is_empty() {
+                            dismiss(stale_ids).await;
+                        }
+                        if let Some(payload) = payload {
+                            deliver(payload, "重同步待决对账通知发送失败").await;
+                        }
                     }
                 }
                 continue;

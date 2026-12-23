@@ -121,6 +121,7 @@ impl ConnMachine {
             Ok(view) => {
                 self.consecutive_rewakes = 0;
                 self.session_seq = self.session_seq.wrapping_add(1).max(1);
+                self.live_conn_gen = self.live_conn_gen.wrapping_add(1).max(1);
                 let frame_gen = self.args.frames.activate_conn(self.hub_id());
                 io.activate_frames(frame_gen);
                 self.publish_connected(&view);
@@ -338,11 +339,12 @@ impl ConnMachine {
 
     pub(super) fn publish_connected(&self, view: &LiveView) {
         self.publish(ConnectionState::Connected {
-            server: view.server.clone(),
+            server: Box::new(view.server.clone()),
             latest_seq: view.latest_seq,
             latency_ms: view.latency_ms,
             via: view.via,
             link: view.link.clone(),
+            conn_gen: self.live_conn_gen,
         });
     }
 }

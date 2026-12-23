@@ -177,6 +177,8 @@ struct ConnMachine {
     switchback: SwitchbackState,
     /// 握手成功后递增，和连接状态一起发布。
     session_seq: u64,
+    /// 底层传输连接代际号：每次握手成功或无感切链成功后单调递增，通知前端重报聚焦与重附推流。
+    live_conn_gen: u64,
 }
 
 enum BackoffOutcome {
@@ -210,6 +212,7 @@ pub(crate) fn spawn_conn(
             backoff,
             switchback: SwitchbackState::default(),
             session_seq: 0,
+            live_conn_gen: 0,
         };
         machine.run().await;
     })

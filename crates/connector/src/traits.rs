@@ -151,12 +151,15 @@ pub enum ConnectionState {
     Connecting,
     #[serde(rename_all = "camelCase")]
     Connected {
-        server: ServerInfo,
+        server: Box<ServerInfo>,
         latest_seq: u64,
         latency_ms: Option<u64>,
         via: ConnectionVia,
         /// 握手 `Welcome` 下发的本端 Link 信息（免去建连后额外一次 `CurrentLink` RTT）。
         link: Option<LinkInfo>,
+        /// 当前底层传输连接代际号：每次新建连接握手成功及无感切链成功后单调递增。
+        #[serde(default)]
+        conn_gen: u64,
     },
     Reconnecting {
         attempt: u32,

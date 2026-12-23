@@ -2,7 +2,7 @@
 //!
 //! 桌面端与移动端共用同一份白名单契约与校验规则，绝不嵌入正文、私有路径或凭据。
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -206,11 +206,25 @@ impl SentTargetRing {
 
     /// 登记或原地覆盖一条通知目标，返回 `(应使用的通知 ID, 超限被淘汰需从通知栏撤回的旧 ID 列表)`。
     pub(super) fn register(&mut self, target: NotifyTarget) -> (i32, Vec<i32>) {
-        if let Some(pos) = self.entries.iter().position(|entry| {
+        // 禁止用普通完成/失败提醒（Done/Failed）降级覆写同会话未决决策槽（Approval/Question）。
+        let incoming_info = Self::is_informational(target.kind);
+        let same_session = |entry: &SentEntry| {
             entry.visible
                 && entry.target.hub_id == target.hub_id
                 && entry.target.session_id == target.session_id
-        }) && let Some(mut existing) = self.entries.remove(pos)
+        };
+        let reusable = if incoming_info {
+            self.entries
+                .iter()
+                .position(|entry| same_session(entry) && Self::is_informational(entry.target.kind))
+        } else {
+            self.entries
+                .iter()
+                .position(|entry| same_session(entry) && !Self::is_informational(entry.target.kind))
+                .or_else(|| self.entries.iter().position(same_session))
+        };
+        if let Some(pos) = reusable
+            && let Some(mut existing) = self.entries.remove(pos)
         {
             existing.target = target;
             existing.visible = true;
@@ -363,6 +377,44 @@ impl SentTargetRing {
             }
         }
         ids
+    }
+
+    /// 撤回指定 Hub 中已从 `ListPending` 快照消失的决策通知（审批/提问与空快照时的汇总槽），
+    /// 返回 `(待撤回通知 ID 列表, 消失的 (session_id, request_id) 列表)`。
+    pub(super) fn dismiss_stale_decisions(
+        &mut self,
+        hub_id: &str,
+        live_keys: &HashSet<(Option<String>, String)>,
+    ) -> (Vec<i32>, Vec<(Option<String>, String)>) {
+        let mut ids = Vec::new();
+        let mut vanished = Vec::new();
+        for entry in &mut self.entries {
+            if !entry.visible
+                || entry.target.hub_id != hub_id
+                || Self::is_informational(entry.target.kind)
+            {
+                continue;
+            }
+            let stale = match entry.target.request_id.as_deref() {
+                Some(req_id) => {
+                    let still_live = super::state::is_key_live(
+                        live_keys,
+                        entry.target.session_id.as_deref(),
+                        req_id,
+                    );
+                    if !still_live {
+                        vanished.push((entry.target.session_id.clone(), req_id.to_owned()));
+                    }
+                    !still_live
+                }
+                None => live_keys.is_empty(),
+            };
+            if stale {
+                entry.visible = false;
+                ids.push(entry.id);
+            }
+        }
+        (ids, vanished)
     }
 
     /// 应用回到前台时一键撤回全部历史普通完成/失败提醒（保留其他会话尚未处理的审批与提问）。

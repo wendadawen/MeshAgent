@@ -505,6 +505,7 @@ impl ConnMachine {
             }
             SwapMode::Replacement { .. } => self.switchback.on_entered_lan(),
         }
+        self.live_conn_gen = self.live_conn_gen.wrapping_add(1).max(1);
         self.publish_connected(target.view);
         swapped_at
     }

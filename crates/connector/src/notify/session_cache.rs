@@ -1,6 +1,7 @@
 //! 通知的会话归属、排队事实及各自的快照新鲜度。
 use mesh_protocol::{CollabChild, Session, SessionStatus};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 const MAX_SESSION_CACHE: usize = 512;
 
 #[derive(Debug, Clone, Default)]
@@ -179,5 +180,54 @@ impl SessionCache {
             .filter(|title| !title.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| "MeshAgent".to_owned())
+    }
+}
+
+/// 有界 FIFO 去重键集合：O(1) 判重、淘汰最旧键，避免无界增长或误删刚发生的事件键。
+#[derive(Debug)]
+pub(super) struct BoundedKeySet<K> {
+    set: HashSet<K>,
+    order: VecDeque<K>,
+}
+
+impl<K> Default for BoundedKeySet<K> {
+    fn default() -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash + Clone> BoundedKeySet<K> {
+    pub(super) fn contains(&self, key: &K) -> bool {
+        self.set.contains(key)
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &K> {
+        self.order.iter()
+    }
+
+    pub(super) fn retain(&mut self, mut pred: impl FnMut(&K) -> bool) {
+        self.order.retain(|k| pred(k));
+        self.set.retain(|k| pred(k));
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+
+    pub(super) fn insert(&mut self, key: K, limit: usize) -> bool {
+        if !self.set.insert(key.clone()) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.order.len() > limit {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        true
     }
 }

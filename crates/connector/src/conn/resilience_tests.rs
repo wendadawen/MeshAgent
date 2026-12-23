@@ -42,6 +42,11 @@ async fn wake_half_open_races_replacement_and_switches_without_disconnect_event(
     } = spawn_test_conn(dialer, lan_config(), timing);
 
     let epoch = connect_and_ack(&mut peer1, &mut events, &state_rx, 1).await;
+    let initial_gen = match &state_rx.borrow().0 {
+        ConnectionState::Connected { conn_gen, .. } => *conn_gen,
+        other => panic!("预期初始 Connected，实际: {other:?}"),
+    };
+    assert_eq!(initial_gen, 1);
 
     // 模拟切前台唤醒，但旧连接半开无任何响应：40ms 后并行替代连接应接管，远早于 10s probe_timeout。
     wake_tx.send_modify(|s| *s = s.wrapping_add(1));
@@ -51,7 +56,7 @@ async fn wake_half_open_races_replacement_and_switches_without_disconnect_event(
     ));
     finish_hello(&mut peer2, 2).await;
 
-    // 验证无缝切换过程中从未经过 Reconnecting / Disconnected。
+    // 验证无缝切换过程中从未经过 Reconnecting / Disconnected，且 conn_gen 严格递增。
     let next_connected = wait_state(&mut events, |s| {
         assert!(
             !matches!(
@@ -63,7 +68,10 @@ async fn wake_half_open_races_replacement_and_switches_without_disconnect_event(
         matches!(s, ConnectionState::Connected { latest_seq: 2, .. })
     })
     .await;
-    assert!(matches!(next_connected, ConnectionState::Connected { .. }));
+    assert!(matches!(
+        next_connected,
+        ConnectionState::Connected { conn_gen, .. } if conn_gen > initial_gen
+    ));
 
     // 切换后沿用原 session_epoch 的待发 RPC 必须在新连接上正常送达并获回复。
     let reply_rx = submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(5)).await;
@@ -273,13 +281,15 @@ async fn relay_steady_auto_switches_back_to_lan_and_drains_inflight_rpc() {
     );
 
     let epoch = connect_and_ack(&mut relay_peer, &mut events, &state_rx, 1).await;
-    assert!(matches!(
-        state_rx.borrow().0,
+    let relay_gen = match &state_rx.borrow().0 {
         ConnectionState::Connected {
             via: ConnectionVia::Relay,
+            conn_gen,
             ..
-        }
-    ));
+        } => *conn_gen,
+        other => panic!("预期初始中继 Connected，实际: {other:?}"),
+    };
+    assert_eq!(relay_gen, 1);
 
     // 切换前在 Relay 上发出一条在途 RPC，暂不回复，待 LAN 回切完成后再回包验证无丢弃。
     let reply_rx = submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(5)).await;
@@ -290,9 +300,9 @@ async fn relay_steady_auto_switches_back_to_lan_and_drains_inflight_rpc() {
         panic!("预期请求走中继");
     };
 
-    // 后台 LAN 探优完成握手后无缝回切至 Lan，且不产生任何 Reconnecting/Disconnected。
+    // 后台 LAN 探优完成握手后无缝回切至 Lan，且不产生任何 Reconnecting/Disconnected，conn_gen 严格递增。
     finish_hello(&mut lan_peer, 2).await;
-    wait_state(&mut events, |s| {
+    let lan_connected = wait_state(&mut events, |s| {
         assert!(
             !matches!(
                 s,
@@ -309,6 +319,10 @@ async fn relay_steady_auto_switches_back_to_lan_and_drains_inflight_rpc() {
         )
     })
     .await;
+    assert!(matches!(
+        lan_connected,
+        ConnectionState::Connected { conn_gen, .. } if conn_gen > relay_gen
+    ));
 
     // 中继上的在途 RPC 依然正常收到回复，随后中继通道被优雅关闭。
     relay_peer.send(&empty_links_response(relay_req_id));
@@ -354,12 +368,26 @@ async fn relay_only_mode_never_probes_lan_for_switchback() {
         )
     })
     .await;
-    // 用两轮稳态心跳事件驱动等待，确认期间从未触发任何 LAN 探测。
+    // 用两轮稳态心跳事件驱动等待，确认期间从未触发任何 LAN 探测且心跳刷新不递增 conn_gen。
     for _ in 0..2 {
         let ClientFrame::Heartbeat { ts } = relay_peer.next_frame().await else {
             panic!("预期中继心跳");
         };
         relay_peer.send(&ServerFrame::HeartbeatAck { ts });
+        let ack_state = wait_state(&mut events, |s| {
+            matches!(
+                s,
+                ConnectionState::Connected {
+                    latency_ms: Some(_),
+                    ..
+                }
+            )
+        })
+        .await;
+        assert!(matches!(
+            ack_state,
+            ConnectionState::Connected { conn_gen: 1, .. }
+        ));
     }
     assert_eq!(lan_dials.load(Ordering::Relaxed), 0);
 

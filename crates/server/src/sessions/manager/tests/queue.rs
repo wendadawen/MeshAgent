@@ -445,3 +445,91 @@ async fn stopping_cold_turn_with_installed_driver_settles_locally_and_holds_syst
     m.shutdown_all().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn send_and_resume_during_interrupt_tail_do_not_steer_or_rehold() -> TestResult {
+    use crate::sessions::test_support::TestHub;
+    use crate::sessions::test_support::fake_driver::{FakeDriver, FakeDriverConfig};
+    use mesh_providers::{DriverEvent, SessionDriver};
+
+    let tx_holder: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<DriverEvent>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let holder_for_hook = Arc::clone(&tx_holder);
+    let mut cfg = FakeDriverConfig::new(ProviderKind::Mock);
+    cfg.native_steer = true;
+    cfg.hang_on_interrupt = true;
+    let log = Arc::clone(&cfg.log);
+    let steered = Arc::clone(&cfg.steered);
+    cfg.turn_hook = Some(Arc::new(move |ctx| {
+        if ctx.text == "slow" {
+            if let Ok(mut slot) = holder_for_hook.lock() {
+                *slot = ctx.clone_tx();
+            }
+            ctx.emit(DriverEvent::TextDelta {
+                text: "working".into(),
+            });
+            return Ok(true);
+        }
+        ctx.emit(DriverEvent::TextDelta {
+            text: format!("done:{}", ctx.text),
+        });
+        ctx.finish(true);
+        Ok(true)
+    }));
+    let hub = TestHub::with_drivers(
+        "interrupt-tail",
+        vec![Arc::new(FakeDriver::from_config(cfg)) as Arc<dyn SessionDriver>],
+    )
+    .await?;
+    let m = &hub.manager;
+    let mut rx = m.subscribe();
+    let s = m.create_session(mock_params(hub.cwd(), None, None)).await?;
+    let emit_interrupted = || {
+        if let Ok(guard) = tx_holder.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.send(DriverEvent::TurnFinished {
+                ok: false,
+                interrupted: true,
+                error: None,
+                usage: None,
+            });
+        }
+    };
+
+    // 场景 1：空队列点停止进入 interrupting 收尾窗口后紧接着发消息（steer=true）-> 不得插话进旧轮次，且收尾后自动续跑。
+    m.send_message(&s.id, "slow", Vec::new(), false).await?;
+    wait_event(&mut rx, |e| matches!(e, Event::TextDelta { .. })).await?;
+    m.interrupt_session(&s.id).await?;
+    let (queued, qid) = m
+        .send_message(&s.id, "after-stop", Vec::new(), true)
+        .await?;
+    assert!(queued && qid.is_some());
+    assert!(
+        steered.lock().await.is_empty(),
+        "打断收尾期不得误插话进旧轮次"
+    );
+    emit_interrupted();
+    assert_eq!(collect_turns(&mut rx, true, 1).await?, [TurnKind::Chat]);
+    assert_eq!(*log.lock().await, ["slow", "after-stop"]);
+    assert_state(m, &s.id, Some(SessionStatus::Idle), &[]).await?;
+
+    // 场景 2：有排队时点停止（进入 Held + interrupting），在旧轮次收尾前点「继续排队」-> 收尾后不得再次翻回 Held。
+    m.send_message(&s.id, "slow", Vec::new(), false).await?;
+    wait_event(&mut rx, |e| matches!(e, Event::TextDelta { .. })).await?;
+    queue_user(m, &s.id, "resume-me", false).await?;
+    m.interrupt_session(&s.id).await?;
+    assert!(m.get_session_detail(&s.id, None).await?.queue_held);
+    m.resume_queue(&s.id).await?;
+    assert!(!m.get_session_detail(&s.id, None).await?.queue_held);
+    emit_interrupted();
+    assert_eq!(collect_turns(&mut rx, true, 1).await?, [TurnKind::Chat]);
+    assert_eq!(
+        *log.lock().await,
+        ["slow", "after-stop", "slow", "resume-me"]
+    );
+    let detail = m.get_session_detail(&s.id, None).await?;
+    assert!(!detail.queue_held && detail.queue.is_empty());
+    m.shutdown_all().await;
+    Ok(())
+}

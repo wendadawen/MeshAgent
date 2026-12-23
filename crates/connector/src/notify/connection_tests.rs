@@ -444,12 +444,13 @@ fn stream_resync_clears_stale_catchup_and_single_reconcile_keeps_tool_name() {
     );
     n.on_stream_resync("h1", 25);
     assert!(n.drain_catchups().is_empty());
-    assert!(n.reconcile_pending("h1", &[], &[]).is_none());
+    assert!(n.reconcile_pending("h1", &[], &[]).0.is_none());
 
     // 仅 1 条真实待决审批时保留真实 tool_name 与会话标题，并记录去重避免后续重复弹。
     let req = approval_req("a-live", "s1", "Bash", 1);
     let single = n
         .reconcile_pending("h1", std::slice::from_ref(&req), &[])
+        .0
         .expect("应产出单条详细通知");
     assert_eq!(single.title, "发布任务");
     assert_eq!(single.body, "等待审批：Bash");
@@ -457,13 +458,14 @@ fn stream_resync_clears_stale_catchup_and_single_reconcile_keeps_tool_name() {
         single.target.as_ref().and_then(|t| t.request_id.as_deref()),
         Some("a-live")
     );
-    assert!(n.reconcile_pending("h1", &[req], &[]).is_none());
+    assert!(n.reconcile_pending("h1", &[req], &[]).0.is_none());
 
     // 多条待决时聚合为单条 Hub 摘要。
     let q1 = question_req("q1", "s1", 2);
     let q2 = question_req("q2", "s1", 2);
     let multi = n
         .reconcile_pending("h1", &[], &[q1, q2])
+        .0
         .expect("多条待决应产出汇总");
     assert_eq!(multi.title, "MeshAgent");
     assert_eq!(multi.body, "有 2 条待处理的审批或提问");

@@ -5,7 +5,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use mesh_protocol::{
-    CollabTurn, ContextResetKind, ErrorCode, ErrorPayload, ImageAttachment, TurnKind, TurnUsage,
+    CollabTurn, ContextResetKind, DecisionActor, ErrorCode, ErrorPayload, Event, ImageAttachment,
+    TurnKind, TurnUsage,
 };
 use mesh_providers::{DriverSession, ProviderError, TurnInput};
 
@@ -234,8 +235,11 @@ async fn deliver(
         kind,
         user_msg_seq,
         input,
+        collab,
         ..
     } = turn;
+    let raw_text = input.text.clone();
+    let is_collab = collab.is_some();
     let (text, handoff_commit) = match user_msg_seq {
         Some(seq) => {
             let (session_id, provider, has_native_thread) = {
@@ -288,7 +292,75 @@ async fn deliver(
     if let Some(commit) = handoff_commit {
         commit.commit(engine).await;
     }
+    if kind == TurnKind::Chat {
+        let actor = if is_collab {
+            DecisionActor::ParentSession
+        } else {
+            DecisionActor::Human
+        };
+        resolve_deferred_questions(engine, live, &raw_text, actor).await;
+    }
     Ok(())
+}
+
+/// 在对话轮次真正投递给驱动（或成功插话）后，统一清除遗留的异步提问并同步刷新摘要与广播 `QuestionResolved`。
+pub(in crate::sessions::turn) async fn resolve_deferred_questions(
+    engine: &Engine,
+    live: &LiveSession,
+    answer: &str,
+    actor: DecisionActor,
+) {
+    let (removed, snapshot) = {
+        let mut state = live.inner.lock().await;
+        let mut removed = Vec::new();
+        state.pending_questions.retain(|q| {
+            if q.deferred {
+                removed.push(q.id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if removed.is_empty() {
+            return;
+        }
+        crate::sessions::pump_decisions::sync_pending_summary(&mut state);
+        state.session.updated_at = crate::sessions::engine::now_ms();
+        (removed, state.snapshot())
+    };
+    let (rev, session) = snapshot;
+    let mut iter = removed.into_iter();
+    if let Some(first_id) = iter.next() {
+        let event = Event::QuestionResolved {
+            question_id: first_id.clone(),
+            answer: answer.to_owned(),
+            resolved_by: actor,
+        };
+        if let Err(err) = live
+            .persist_snapshot(engine, rev, &session, Some(event))
+            .await
+        {
+            tracing::warn!(
+                session_id = %session.id,
+                question_id = %first_id,
+                "广播异步提问已解决事件失败: {err}"
+            );
+        }
+    }
+    for question_id in iter {
+        let event = Event::QuestionResolved {
+            question_id: question_id.clone(),
+            answer: answer.to_owned(),
+            resolved_by: actor,
+        };
+        if let Err(err) = crate::sessions::engine::publish(engine, Some(&session.id), event).await {
+            tracing::warn!(
+                session_id = %session.id,
+                question_id,
+                "广播异步提问已解决事件失败: {err}"
+            );
+        }
+    }
 }
 
 /// 冷启动后台流程：预热驱动后在 `action` 锁内投递；期间被打断（轮次已变）则放弃投递。
@@ -419,16 +491,20 @@ async fn fail_committed_launch(
 ) {
     let finished = {
         let mut state = live.inner.lock().await;
-        // 启动失败不应吞掉上一轮遗留的异步提问（`deferred`），收尾后原样恢复以便用户再次作答。
+        // 启动失败不应吞掉上一轮遗留的异步提问（`deferred`），收尾后原样恢复并同步刷新待处理摘要。
         let kept: Vec<_> = state
             .pending_questions
             .iter()
             .filter(|q| q.deferred)
             .cloned()
             .collect();
-        let finished = state.finish_turn_state(false, false);
-        if finished.is_some() {
+        let mut finished = state.finish_turn_state(false, false);
+        if let Some(fin) = finished.as_mut()
+            && !kept.is_empty()
+        {
             state.pending_questions = kept;
+            crate::sessions::pump_decisions::sync_pending_summary(&mut state);
+            fin.session.pending_summary = state.session.pending_summary.clone();
         }
         finished
     };

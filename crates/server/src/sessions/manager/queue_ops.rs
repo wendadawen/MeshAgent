@@ -69,6 +69,11 @@ impl SessionManager {
             if state.gate == QueueGate::Held {
                 state.gate = QueueGate::Open;
             }
+            if let Some(turn) = state.current_turn.as_mut()
+                && turn.interrupting
+            {
+                turn.queue_resumed_during_interrupt = true;
+            }
             Ok(())
         })
         .await?;

@@ -36,6 +36,8 @@ pub(super) struct ActiveTurn {
     pub cold_launching: bool,
     /// 本轮是否已发出第一段优雅打断信号；再次触发停止时直接升级为 Force Stop 强停解锁。
     pub interrupting: bool,
+    /// 打断收尾期间用户是否已显式入队新消息或点击恢复队列；为真时收尾不再将闸门翻回 `Held`。
+    pub queue_resumed_during_interrupt: bool,
     /// 本轮启动时冻结的模型标签与厂商，避免运行中热切模型污染当前回合记账。
     pub model_label: String,
     pub provider: ProviderKind,
@@ -64,6 +66,7 @@ impl ActiveTurn {
             dispatched,
             cold_launching,
             interrupting: false,
+            queue_resumed_during_interrupt: false,
             model_label: engine::format_model_label(session),
             provider: session.provider,
             reset_context_on_finish: false,
