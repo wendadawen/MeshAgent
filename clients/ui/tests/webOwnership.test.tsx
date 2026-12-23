@@ -455,12 +455,10 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
 
     vi.spyOn(workspace, "getWebBrowserStatus").mockResolvedValue({
       port: 9222,
-      headed: false,
       targets: [],
     });
     vi.spyOn(workspace, "ensureWebBrowser").mockResolvedValue({
       port: 9222,
-      headed: false,
       targets: [],
     });
     vi.spyOn(workspace, "listCdpTargets")

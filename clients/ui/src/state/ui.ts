@@ -214,7 +214,6 @@ export function syncWebTabs(
   targets: CdpTargetInfo[],
   activateTargetId?: string | null,
   expectedGen?: number,
-  headed?: boolean,
 ) {
   if (expectedGen !== undefined && expectedGen !== getWebSyncGen(sessionId)) return;
   const closing = closingWebTargets.get(sessionId);
@@ -224,9 +223,6 @@ export function syncWebTabs(
     const seenTargetIds = new Set<string>();
     const nextTabs: PanelTabItem[] = [];
     let activeWasRemovedWeb = false;
-    const prevHeaded =
-      headed ??
-      p.tabs.find((item) => item.cdpPort === port && item.cdpHeaded !== undefined)?.cdpHeaded;
 
     for (const item of p.tabs) {
       const tid = item.cdpTarget?.id;
@@ -234,13 +230,11 @@ export function syncWebTabs(
       const live = targetById.get(tid);
       if (live) {
         seenTargetIds.add(tid);
-        const tabHeaded = headed ?? (item.cdpPort === port ? item.cdpHeaded : prevHeaded);
         nextTabs.push({
           ...item,
           title: formatWebTabTitle(live),
           cdpTarget: live,
           cdpPort: port,
-          ...(tabHeaded !== undefined ? { cdpHeaded: tabHeaded } : {}),
         });
       } else if (p.tab === item.id) {
         activeWasRemovedWeb = true;
@@ -254,7 +248,6 @@ export function syncWebTabs(
         title: formatWebTabTitle(t),
         cdpTarget: t,
         cdpPort: port,
-        ...(prevHeaded !== undefined ? { cdpHeaded: prevHeaded } : {}),
       }));
 
     if (addedWebTabs.length > 0) {

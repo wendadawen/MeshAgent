@@ -117,19 +117,6 @@ pub(super) async fn dispatch_or_workspace(
                 .await?;
             Ok(Reply::Ok)
         }
-        Command::WebBrowserFocus {
-            port,
-            target_id,
-            session_id,
-            action,
-        } => {
-            let owner = require_active_session(state, &session_id).await?;
-            state
-                .web_preview
-                .focus_browser_tab_for_owner(port, &target_id, &owner, action)
-                .await?;
-            Ok(Reply::Ok)
-        }
         Command::WebCdpAttach {
             session_id,
             tab_id,
@@ -189,16 +176,6 @@ pub(super) async fn dispatch_or_workspace(
                 .cdp_extract_selection_owned(conn_id, &tab_id)
                 .await?;
             Ok(Reply::WebCdpText { text })
-        }
-        Command::WebControlGet { session_id } => {
-            let owner = require_active_session(state, &session_id).await?;
-            Ok(Reply::WebControl(state.web_preview.get_control(&owner)))
-        }
-        Command::WebControlSet { session_id, holder } => {
-            let owner = require_active_session(state, &session_id).await?;
-            Ok(Reply::WebControl(
-                state.web_preview.set_control(&owner, holder),
-            ))
         }
         Command::WebCdpFrameAck { tab_id, frame_id } => {
             state

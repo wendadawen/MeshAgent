@@ -26,7 +26,6 @@ async fn mock_cdp_port(
     let (ws_tx, ws_rx) = tokio::sync::mpsc::unbounded_channel();
     let pid = page_id.to_owned();
     let (browser, port) = mock_cdp_server(
-        false,
         move |mut ws, _port| {
             let ws_tx = ws_tx.clone();
             async move {
@@ -122,9 +121,7 @@ async fn per_conn_tab_keys_isolate_streams_and_deny_cross_session_hijack() {
 }
 
 #[tokio::test]
-async fn cdp_proxy_enforces_isolation_human_lock_url_filter_and_bounds() {
-    use mesh_protocol::WebControlHolder;
-
+async fn cdp_proxy_enforces_isolation_url_filter_and_bounds() {
     let dir = std::env::temp_dir().join(format!("mesh-web-lockws-{}", uuid::Uuid::new_v4()));
     let (tx, _) = broadcast::channel(16);
     let mgr = WebPreviewManager::new(dir.clone(), tx);
@@ -141,9 +138,8 @@ async fn cdp_proxy_enforces_isolation_human_lock_url_filter_and_bounds() {
     let tok_a = uri_a.path().trim_matches('/');
     let tok_b = uri_b.path().trim_matches('/');
 
-    // 登记 t-lock 归属 sess-a，并开启 sess-a 人机锁。
+    // 登记 t-lock 归属 sess-a。
     mgr.record_ai_tab_owner("t-lock", "sess-a");
-    mgr.set_control("sess-a", WebControlHolder::Human);
 
     // 1) 跨会话直连他会话页面 WS 必须在握手阶段被 403 拒绝。
     let cross_page = tokio_tungstenite::connect_async(format!(
@@ -158,42 +154,7 @@ async fn cdp_proxy_enforces_isolation_human_lock_url_filter_and_bounds() {
     .await
     .expect("ws a");
 
-    // 2) 页面级 WS 即使伪造 params.targetId 也无法绕过本页人机锁。
-    ws_a.send(Message::Text(
-        json!({
-            "id": 1,
-            "method": "Runtime.evaluate",
-            "params": {"expression": "1+1", "targetId": "fake-unlocked"}
-        })
-        .to_string()
-        .into(),
-    ))
-    .await
-    .expect("send eval");
-    let r1 = tokio::time::timeout(Duration::from_secs(2), ws_a.next())
-        .await
-        .expect("timeout")
-        .expect("msg")
-        .expect("ok");
-    let v1: serde_json::Value = serde_json::from_str(&r1.into_text().expect("txt")).expect("json");
-    assert_eq!(v1["error"]["data"]["reason"], "human_control_locked");
-
-    // 3) 人机锁期间移除的高敏方法 Page.captureScreenshot 亦被拦截，严格只读 DOM.getDocument 放行。
-    ws_a.send(Message::Text(
-        json!({"id": 2, "method": "Page.captureScreenshot", "params": {}})
-            .to_string()
-            .into(),
-    ))
-    .await
-    .expect("send shot");
-    let r2 = tokio::time::timeout(Duration::from_secs(2), ws_a.next())
-        .await
-        .expect("timeout")
-        .expect("msg")
-        .expect("ok");
-    let v2: serde_json::Value = serde_json::from_str(&r2.into_text().expect("txt")).expect("json");
-    assert_eq!(v2["error"]["data"]["reason"], "human_control_locked");
-
+    // 2) 自有页面 WS 可正常调用 DOM.getDocument。
     ws_a.send(Message::Text(
         json!({"id": 20, "method": "DOM.getDocument", "params": {}})
             .to_string()
@@ -208,12 +169,9 @@ async fn cdp_proxy_enforces_isolation_human_lock_url_filter_and_bounds() {
         .expect("ok");
     let v20: serde_json::Value =
         serde_json::from_str(&r20.into_text().expect("txt")).expect("json");
-    assert!(
-        v20.get("result").is_some(),
-        "只读 DOM.getDocument 应放行: {v20}"
-    );
+    assert!(v20.get("result").is_some(), "DOM.getDocument 应放行: {v20}");
 
-    // 4) 浏览器级 WS：未知 sessionId fail-closed、跨会话 Target.attachToTarget 被拒、全局写域锁期被拒、非 http(s) URL 被拒。
+    // 3) 浏览器级 WS：未知 sessionId fail-closed、跨会话 Target.attachToTarget 被拒、全局危险方法 Browser.close 被拒、非 http(s) URL 被拒。
     let (mut ws_b, _) = tokio_tungstenite::connect_async(format!(
         "ws://127.0.0.1:{port}/{tok_b}/devtools/browser/b1"
     ))
@@ -233,7 +191,7 @@ async fn cdp_proxy_enforces_isolation_human_lock_url_filter_and_bounds() {
         (
             5,
             json!({"id": 5, "method": "Browser.close", "params": {}}),
-            "human_control_locked",
+            "browser_method_denied",
         ),
         (
             6,
@@ -257,8 +215,7 @@ async fn cdp_proxy_enforces_isolation_human_lock_url_filter_and_bounds() {
         );
     }
 
-    // 释放人机锁后，代理层仍必须拦截 file:/// 与 javascript: 导航及开页。
-    mgr.set_control("sess-a", WebControlHolder::Ai);
+    // 代理层必须拦截 file:/// 与 chrome:// 导航及开页。
     ws_a.send(Message::Text(
         json!({"id": 7, "method": "Page.navigate", "params": {"url": "file:///etc/passwd"}})
             .to_string()

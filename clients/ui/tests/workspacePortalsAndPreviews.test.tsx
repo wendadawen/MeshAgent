@@ -143,7 +143,6 @@ describe("P0-1/P0-4/P1-1: Portal 浮层、容器标记与顶栏最大化按钮",
     mockMacCaps();
     vi.spyOn(workspace, "getWebBrowserStatus").mockResolvedValue({
       port: 0,
-      headed: false,
       targets: [],
     });
     vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({

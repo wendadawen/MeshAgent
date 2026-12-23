@@ -399,18 +399,10 @@ describe("工作区套件、提问卡片与服务日志", () => {
     expect(container.textContent).not.toContain('"]');
   });
 
-  it("桌面同机默认直接在面板内展示网页（不抢窗口），有头模式下支持手动切换外置 Chrome 窗口", async () => {
+  it("新建网页标签直接在面板内建立无头推流，不弹出外部窗口也不展示切到 Chrome 窗口按钮", async () => {
     const session = useMesh.getState().sessions[0]!;
     const rawInvoke = bridge!.invoke.bind(bridge);
-    const invokeSpy = vi.spyOn(bridge!, "invoke").mockImplementation(async (hubId, cmd) => {
-      if (cmd.type === "web_browser_ensure" || cmd.type === "web_browser_status") {
-        const res = await rawInvoke(hubId, cmd);
-        if (res.type === "web_browser" && res.port > 0) return { ...res, headed: true };
-        return res;
-      }
-      return rawInvoke(hubId, cmd);
-    });
-    // 标记当前 Hub 为本机回环同机 Hub
+    const invokeSpy = vi.spyOn(bridge!, "invoke").mockImplementation(rawInvoke);
     useMesh.setState((s) => ({
       activeId: session.id,
       mode: "chat",
@@ -429,7 +421,6 @@ describe("工作区套件、提问卡片与服务日志", () => {
     togglePanel(session.id, false);
     const view = render(<Workspace narrow={false} />);
 
-    // 默认直接走面板内推流预览，不弹窗抢焦点、不先展示外置窗口卡片。
     fireEvent.click(view.getByTitle("新建网页标签"));
     let attachedTabId = "";
     await waitFor(() => {
@@ -437,7 +428,7 @@ describe("工作区套件、提问卡片与服务日志", () => {
       expect(hit).toBeTruthy();
       if (hit && hit[1].type === "web_cdp_attach") attachedTabId = hit[1].tab_id;
     });
-    expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_browser_focus")).toBe(false);
+    expect(view.queryByTitle("切到 Chrome 窗口")).toBeNull();
     expect(view.queryByText("等待画面…")).toBeTruthy();
     act(() => {
       emitWorkspaceEvent({
@@ -457,57 +448,6 @@ describe("工作区套件、提问卡片与服务日志", () => {
     });
     await waitFor(() => {
       expect(view.queryByText("等待画面…")).toBeNull();
-    });
-
-    // 仅当有头模式且用户主动点击「切到 Chrome 窗口」时，才断开面板内推流并允许外置窗口控制。
-    fireEvent.click(view.getByTitle("切到 Chrome 窗口"));
-    await waitFor(() => {
-      expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_cdp_detach")).toBe(true);
-    });
-    await view.findByText("在面板内预览");
-    fireEvent.click(view.getByText("切到 Chrome 窗口"));
-    await waitFor(() => {
-      expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_browser_focus")).toBe(true);
-    });
-
-    // 外置窗口模式下，地址栏与后退/前进按钮均直达 web_browser_focus。
-    const addr = view.getByPlaceholderText("输入网址后按回车…") as HTMLInputElement;
-    fireEvent.focus(addr);
-    fireEvent.change(addr, { target: { value: "example.com" } });
-    fireEvent.keyDown(addr, { key: "Enter" });
-    await waitFor(() => {
-      expect(
-        invokeSpy.mock.calls.some(
-          ([, cmd]) =>
-            cmd.type === "web_browser_focus" &&
-            cmd.action?.kind === "goto" &&
-            cmd.action.url === "https://example.com",
-        ),
-      ).toBe(true);
-    });
-    fireEvent.click(view.getByTitle("后退"));
-    await waitFor(() => {
-      expect(
-        invokeSpy.mock.calls.some(
-          ([, cmd]) => cmd.type === "web_browser_focus" && cmd.action?.kind === "back",
-        ),
-      ).toBe(true);
-    });
-    fireEvent.click(view.getByTitle("前进"));
-    await waitFor(() => {
-      expect(
-        invokeSpy.mock.calls.some(
-          ([, cmd]) => cmd.type === "web_browser_focus" && cmd.action?.kind === "forward",
-        ),
-      ).toBe(true);
-    });
-
-    // 切回「在面板内预览」立即恢复面板推流。
-    fireEvent.click(view.getByText("在面板内预览"));
-    await waitFor(() => {
-      expect(
-        invokeSpy.mock.calls.filter(([, cmd]) => cmd.type === "web_cdp_attach").length,
-      ).toBeGreaterThanOrEqual(2);
     });
     vi.unstubAllGlobals();
   });

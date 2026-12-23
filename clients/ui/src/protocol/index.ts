@@ -64,8 +64,6 @@ export type { SessionProcessEntry } from "./generated/SessionProcessEntry";
 export type { WebBrowserInfo } from "./generated/WebBrowserInfo";
 export type { WebCdpInputEvent } from "./generated/WebCdpInputEvent";
 export type { WebCdpNavAction } from "./generated/WebCdpNavAction";
-export type { WebControlHolder } from "./generated/WebControlHolder";
-export type { WebControlState } from "./generated/WebControlState";
 export type { WebDialogKind } from "./generated/WebDialogKind";
 export type { WebFileChooserMode } from "./generated/WebFileChooserMode";
 export type { WebPointerAction } from "./generated/WebPointerAction";

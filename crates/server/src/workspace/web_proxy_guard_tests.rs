@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 
-use mesh_protocol::WebControlHolder;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
@@ -254,8 +253,7 @@ async fn client_guard_rejects_negative_ids_null_create_id_and_scopes_other_sessi
         assert_eq!(err["error"]["data"]["reason"], "invalid_cdp_message");
     }
 
-    // 会话 B 持有人机锁时，会话 A 隔离后的 Target.* 放行，但全局 Browser.setDownloadBehavior 仍被拦截。
-    mgr.set_control("sess-b", WebControlHolder::Human);
+    // 正常放行 Target.* 握手与开页，且 Target.setAutoAttach 强制改写 waitForDebuggerOnStart=false。
     for (method, params) in [
         ("Target.getTargets", json!({})),
         ("Target.setDiscoverTargets", json!({"discover": true})),
@@ -268,42 +266,11 @@ async fn client_guard_rejects_negative_ids_null_create_id_and_scopes_other_sessi
         let mut msg = json!({"id": 10, "method": method, "params": params});
         let res =
             inspect_client_cdp_command(&mgr, "sess-a", method, &mut msg, "", &mut guard).await;
-        assert!(res.is_none(), "他会话锁不应误杀 {method}: {res:?}");
+        assert!(res.is_none(), "正常隔离方法应放行 {method}: {res:?}");
         if method == "Target.setAutoAttach" {
             assert_eq!(msg["params"]["waitForDebuggerOnStart"], false);
         }
     }
-    let mut dl = json!({
-        "id": 11,
-        "method": "Browser.setDownloadBehavior",
-        "params": {"behavior": "deny"}
-    });
-    let dl_err = inspect_client_cdp_command(
-        &mgr,
-        "sess-a",
-        "Browser.setDownloadBehavior",
-        &mut dl,
-        "",
-        &mut guard,
-    )
-    .await
-    .expect("global download blocked");
-    assert_eq!(dl_err["error"]["data"]["reason"], "human_control_locked");
-
-    // 会话 A 自身被锁时，Target.createTarget 同样拦截。
-    mgr.set_control("sess-a", WebControlHolder::Human);
-    let mut own_create = json!({"id": 12, "method": "Target.createTarget", "params": {"url": "https://example.com"}});
-    let own_err = inspect_client_cdp_command(
-        &mgr,
-        "sess-a",
-        "Target.createTarget",
-        &mut own_create,
-        "",
-        &mut guard,
-    )
-    .await
-    .expect("own lock blocks create");
-    assert_eq!(own_err["error"]["data"]["reason"], "human_control_locked");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -315,8 +282,7 @@ async fn get_target_info_allows_browser_self_query_and_enforces_target_ownership
     mgr.record_ai_tab_owner("t-b", "sess-b");
     let mut guard = ProxyGuardState::new();
 
-    // 他会话开启人机锁时，无 targetId / 空 / null 的 Target.getTargetInfo 均在浏览器级 WS 放行。
-    mgr.set_control("sess-b", WebControlHolder::Human);
+    // 无 targetId / 空 / null 的 Target.getTargetInfo 均在浏览器级 WS 放行。
     for req in [
         json!({"id": 1, "method": "Target.getTargetInfo"}),
         json!({"id": 2, "method": "Target.getTargetInfo", "params": {}}),

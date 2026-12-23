@@ -14,7 +14,7 @@ use crate::model::{
 use crate::workspace::{
     BgTaskInfo, CdpTargetInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
     GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffSource, GitStatusFile,
-    SessionProcessEntry, WebBrowserInfo, WebControlState,
+    SessionProcessEntry, WebBrowserInfo,
 };
 
 /// 对应指令的强类型返回载荷。
@@ -177,5 +177,4 @@ pub enum Reply {
     WebCdpText {
         text: String,
     },
-    WebControl(WebControlState),
 }

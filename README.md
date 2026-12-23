@@ -22,7 +22,7 @@ MeshAgent wraps the official CLIs you already authenticate with locally — **An
 ## Features
 
 - **Native Multi-Agent Support**: Runs your local **Antigravity**, **Codex**, and **Claude Code** CLIs as warm persistent processes. Supports native mid-turn steer (Codex), message queueing, per-session sleep/wake, and clean process-tree reclamation on stop.
-- **In-Thread Sub-Agent Collaboration**: Delegate parallel or multi-model subtasks via the built-in `mesh_team` MCP using models you explicitly authorize in Settings. Track progress, inspect turns, and stop individual or all subtasks inside the main conversation.
+- **In-Thread Sub-Agent Collaboration**: Delegate parallel or multi-model subtasks via the built-in `mesh_team` MCP using models you explicitly authorize in Settings. Track progress, inspect turns, and stop subtasks inside the main conversation.
 - **Desktop & Mobile Continuity**: Pair multiple macOS and Android devices via one-time QR/pairing codes. Every paired Link is equal; sessions, read state, queues, approvals, and questions stay synchronized while unsent drafts stay local per device.
 - **Integrated Workspace**:
   - **Files**: Unified filename & content search, virtualized large-file preview with on-demand syntax highlighting, downloads, and read-only interactive HTML/Canvas previews.

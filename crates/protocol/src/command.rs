@@ -12,7 +12,7 @@ use crate::model::{
     ProviderKind,
 };
 pub use crate::reply::Reply;
-use crate::workspace::{GitDiffScope, WebCdpInputEvent, WebCdpNavAction, WebControlHolder};
+use crate::workspace::{GitDiffScope, WebCdpInputEvent, WebCdpNavAction};
 
 /// 拒绝单元指令附带未知字段，避免非法参数被静默忽略。
 fn reject_extra_fields<'de, D>(deserializer: D) -> Result<(), D::Error>
@@ -352,15 +352,6 @@ pub enum Command {
         target_id: String,
         session_id: String,
     },
-    /// 在宿主机真实浏览器窗口中聚焦指定标签页（可选同时执行地址栏导航、后退、前进或刷新）。
-    WebBrowserFocus {
-        port: u16,
-        target_id: String,
-        session_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
-        action: Option<WebCdpNavAction>,
-    },
     /// 附着指定 CDP 页面并开启按需 screencast 推流（支持动态视口与高分屏缩放）。
     WebCdpAttach {
         session_id: String,
@@ -401,13 +392,6 @@ pub enum Command {
     },
     /// 提取已附着 CDP 页面的当前选中文本（用于快捷键复制与剪切）。
     WebCdpExtractSelection { tab_id: String },
-    /// 查询指定会话的网页控制权锁状态（AI / 人工接管）。
-    WebControlGet { session_id: String },
-    /// 显式切换会话网页控制权（人工接管后拒绝 AI 写操作但放行只读观察，交还后恢复）。
-    WebControlSet {
-        session_id: String,
-        holder: WebControlHolder,
-    },
     /// 确认已解码一帧实况画面，用于服务端按 RTT 动态调节在途帧窗。
     WebCdpFrameAck {
         tab_id: String,

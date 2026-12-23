@@ -1,5 +1,4 @@
 use super::*;
-use crate::WebControlState;
 use serde_json::json;
 
 #[test]
@@ -97,7 +96,7 @@ fn optional_none_fields_are_omitted_on_serialize() -> Result<(), serde_json::Err
 }
 
 #[test]
-fn web_control_and_overlay_commands_roundtrip() -> Result<(), serde_json::Error> {
+fn web_overlay_commands_roundtrip() -> Result<(), serde_json::Error> {
     let cases = [
         Command::WebBrowserClose {
             session_id: "s-1".into(),
@@ -106,13 +105,6 @@ fn web_control_and_overlay_commands_roundtrip() -> Result<(), serde_json::Error>
             port: 9222,
             target_id: "t-1".into(),
             session_id: "s-1".into(),
-        },
-        Command::WebControlGet {
-            session_id: "s-1".into(),
-        },
-        Command::WebControlSet {
-            session_id: "s-1".into(),
-            holder: WebControlHolder::Human,
         },
         Command::WebCdpFrameAck {
             tab_id: "t-1".into(),
@@ -139,13 +131,5 @@ fn web_control_and_overlay_commands_roundtrip() -> Result<(), serde_json::Error>
         let val = serde_json::to_value(&cmd)?;
         assert_eq!(serde_json::from_value::<Command>(val)?, cmd);
     }
-    let reply = Reply::WebControl(WebControlState {
-        session_id: "s-1".into(),
-        holder: WebControlHolder::Human,
-        updated_at: 123456,
-        reason: Some("用户已接管".into()),
-    });
-    let rval = serde_json::to_value(&reply)?;
-    assert_eq!(serde_json::from_value::<Reply>(rval)?, reply);
     Ok(())
 }

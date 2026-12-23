@@ -354,7 +354,7 @@ describe("Orca 级体验与 7 项核心能力回归", () => {
           return { type: "session_process_tree", processes: [proc] };
         }
         if (cmd.type === "web_browser_ensure") {
-          return { type: "web_browser", port: 9222, headed: false, targets: [] };
+          return { type: "web_browser", port: 9222, targets: [] };
         }
         if (cmd.type === "web_cdp_new_tab") {
           createdTab = true;

@@ -25,7 +25,6 @@ async fn mock_managed_browser(
     let next_id = Arc::new(std::sync::atomic::AtomicU32::new(10));
 
     let (browser, port) = mock_cdp_server(
-        true,
         move |mut ws, _port| {
             let pages_conn = Arc::clone(&pages_ws);
             let close_conn = Arc::clone(&close_flag);

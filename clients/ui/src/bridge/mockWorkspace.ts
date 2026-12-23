@@ -52,7 +52,6 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
   const bgStopped = new Set<string>();
   let tabSeq = 1;
   const mockTabs = new Map<string, CdpTargetInfo[]>();
-  const mockControl = new Map<string, "ai" | "human">();
 
   const requireOwner = (sessionId: string): string => {
     const s = deps.find(sessionId);
@@ -301,28 +300,6 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
       }
       case "web_cdp_extract_selection":
         return { type: "web_cdp_text", text: "MeshAgent Preview" };
-      case "web_control_get": {
-        const owner = requireOwner(command.session_id);
-        return {
-          type: "web_control",
-          session_id: owner,
-          holder: mockControl.get(owner) ?? "ai",
-          updated_at: Date.now(),
-        };
-      }
-      case "web_control_set": {
-        const owner = requireOwner(command.session_id);
-        mockControl.set(owner, command.holder);
-        const state = {
-          session_id: owner,
-          holder: command.holder,
-          updated_at: Date.now(),
-          ...(command.holder === "human" ? { reason: "用户正在亲自操作网页" } : {}),
-        };
-        deps.pushEphemeral(owner, { type: "web_control_changed", state });
-        return { type: "web_control", ...state };
-      }
-      case "web_browser_focus":
       case "web_cdp_attach":
       case "web_cdp_set_file_input":
         requireOwner(command.session_id);

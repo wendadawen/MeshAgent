@@ -1,19 +1,16 @@
-//! `WebPreviewManager` 的控制权锁、AI 光标、帧确认与无头弹窗/下拉/文件选择扩展方法。
+//! `WebPreviewManager` 的归属隔离、AI 光标与选中文本提取扩展方法。
 
 use std::path::Path;
 
-use mesh_protocol::{
-    CdpTargetInfo, Event, WebCdpNavAction, WebControlHolder, WebControlState, WebPointerAction,
-};
+use mesh_protocol::{CdpTargetInfo, Event, WebPointerAction};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::{WebPreviewManager, now_millis};
 use crate::workspace::traits::WorkspaceError;
-use crate::workspace::web_browser::{ManagedBrowser, cdp_close_tab};
-use crate::workspace::web_http::{cdp_browser_endpoint, cdp_list_targets, validate_target_id};
+use crate::workspace::web_browser::cdp_close_tab;
+use crate::workspace::web_http::{cdp_list_targets, validate_target_id};
 use crate::workspace::web_stream::CdpControl;
-use crate::workspace::web_window::focus_page_in_window;
 
 impl WebPreviewManager {
     pub(in crate::workspace) fn data_dir(&self) -> &Path {
@@ -96,15 +93,10 @@ impl WebPreviewManager {
         }
     }
 
-    /// 会话侧请求关闭托管浏览器：存在任意人机锁或其他会话存活标签时拒绝，防止跨会话误杀。
+    /// 会话侧请求关闭托管浏览器：存在其他会话存活标签时拒绝，防止跨会话误杀。
     pub async fn close_browser_for_owner(&self, owner_id: &str) -> Result<(), WorkspaceError> {
         if owner_id.is_empty() {
             return Err(WorkspaceError::InvalidPath("缺少关联会话".into()));
-        }
-        if self.controls.has_any_human_lock() {
-            return Err(WorkspaceError::InvalidPath(
-                "当前存在人工接管中的网页会话，请先交还控制权后再关闭浏览器".into(),
-            ));
         }
         let managed = {
             let mut guard = self.browser.lock().await;
@@ -159,11 +151,6 @@ impl WebPreviewManager {
                 "安全限制：无权关闭其他会话的浏览器标签".into(),
             ));
         }
-        if !self.is_human_locked(owner_id) && self.is_target_human_locked(safe_id).await {
-            return Err(WorkspaceError::InvalidPath(
-                "当前标签正处于其他会话的人工接管状态，禁止关闭".into(),
-            ));
-        }
         cdp_close_tab(port, safe_id).await?;
         self.detach_target_streams(safe_id).await;
         crate::util::lock_unpoisoned(&self.quota).remove_tab(safe_id);
@@ -194,88 +181,6 @@ impl WebPreviewManager {
             self.arm_zero_tab_timer();
         }
         Ok(())
-    }
-
-    /// 在宿主机真实 Chrome 窗口中聚焦指定标签页（先校验归属），可选顺带执行导航动作。
-    pub async fn focus_browser_tab_for_owner(
-        &self,
-        port: u16,
-        target_id: &str,
-        owner_id: &str,
-        action: Option<WebCdpNavAction>,
-    ) -> Result<(), WorkspaceError> {
-        self.touch_activity();
-        let safe_id = validate_target_id(target_id)?;
-        let (page_ws, browser_ws, chrome_pid) = {
-            let guard = self.browser.lock().await;
-            self.check_instance(port).await?;
-            self.verify_or_claim_target_owner(safe_id, owner_id)?;
-            let live = cdp_list_targets(port).await?;
-            let target = live
-                .into_iter()
-                .find(|t| t.id == safe_id)
-                .ok_or_else(|| WorkspaceError::BrowserConnection("网页标签已关闭".into()))?;
-            let bws = cdp_browser_endpoint(port).await.ok();
-            let pid = guard
-                .as_ref()
-                .filter(|b| b.headed)
-                .and_then(ManagedBrowser::pid);
-            (target.ws_url, bws, pid)
-        };
-        crate::util::lock_unpoisoned(&self.quota).touch_tab(safe_id, now_millis());
-        let navigated = action.is_some();
-        focus_page_in_window(browser_ws.as_deref(), safe_id, &page_ws, action, chrome_pid).await?;
-        if navigated {
-            self.notify_targets_changed(Some(safe_id.to_owned()));
-        }
-        Ok(())
-    }
-
-    pub fn get_control(&self, session_id: &str) -> WebControlState {
-        self.controls.get(session_id)
-    }
-
-    pub fn set_control(&self, session_id: &str, holder: WebControlHolder) -> WebControlState {
-        let state = self.controls.set(session_id, holder);
-        self.emit_event(
-            Some(session_id.to_owned()),
-            Event::WebControlChanged {
-                state: state.clone(),
-            },
-        );
-        state
-    }
-
-    pub fn is_human_locked(&self, session_id: &str) -> bool {
-        self.controls.is_human_locked(session_id)
-    }
-
-    pub fn has_any_human_lock(&self) -> bool {
-        self.controls.has_any_human_lock()
-    }
-
-    /// 核实目标标签是否归属或正附着于任意持有人机控制权锁的会话（用于跨会话保护）。
-    pub(in crate::workspace) async fn is_target_human_locked(&self, target_id: &str) -> bool {
-        if !self.controls.has_any_human_lock() {
-            return false;
-        }
-        if let Some(owner) = crate::util::lock_unpoisoned(&self.quota).owner_of(target_id)
-            && self.controls.is_human_locked(owner)
-        {
-            return true;
-        }
-        if self.cdp_tabs.lock().await.values().any(|h| {
-            h.target_id == target_id
-                && (self.controls.is_human_locked(&h.owner_id)
-                    || self.controls.is_human_locked(&h.session_id))
-        }) {
-            return true;
-        }
-        self.pending.lock().await.values().any(|p| {
-            p.target_id == target_id
-                && (self.controls.is_human_locked(&p.owner_id)
-                    || self.controls.is_human_locked(&p.session_id))
-        })
     }
 
     /// AI 经 CDP 代理创建新页面后登记归属与最近使用时间。

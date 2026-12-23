@@ -57,7 +57,7 @@ describe("Phase 5-D1 网页实况控制锁、无头代理浮层、离屏解码�
     vi.unstubAllGlobals();
   });
 
-  it("彻底移除网页接管死管道：不渲染「我来接管」且不发 web_control_get 请求", async () => {
+  it("网页视图不渲染冗余「我来接管」按钮与状态条", async () => {
     const target = makeTarget("page-lock", "控制锁测试页", "https://example.com");
     syncWebTabs(session.id, 9222, [target], target.id);
     const view = render(<BoundWebTab session={session} />);
@@ -65,7 +65,6 @@ describe("Phase 5-D1 网页实况控制锁、无头代理浮层、离屏解码�
 
     expect(view.queryByRole("button", { name: "我来接管" })).toBeNull();
     expect(view.queryByRole("status")).toBeNull();
-    expect(cmds.some((c) => c.type === "web_control_get")).toBe(false);
   });
 
   it("代理无头 JS prompt/confirm 弹窗并回传结果", async () => {

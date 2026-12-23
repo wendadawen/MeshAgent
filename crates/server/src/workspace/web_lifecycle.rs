@@ -39,7 +39,6 @@ fn empty_browser_info() -> WebBrowserInfo {
     WebBrowserInfo {
         port: 0,
         targets: Vec::new(),
-        headed: false,
     }
 }
 
@@ -47,11 +46,11 @@ impl WebPreviewManager {
     /// 只读查询托管浏览器当前状态与全部存活页面；浏览器未运行时返回空清单，绝不触发冷启动。
     /// 若浏览器进程仍在运行但 CDP 瞬时繁忙，返回连接错误而非伪造 `port=0` 空清单，避免前端误踢回「文件」页。
     pub async fn browser_status(&self) -> Result<WebBrowserInfo, WorkspaceError> {
-        let (port, headed) = {
+        let port = {
             let mut guard = self.browser.lock().await;
             if let Some(browser) = guard.as_mut() {
                 if browser.is_running() {
-                    (browser.port, browser.headed)
+                    browser.port
                 } else {
                     guard.take();
                     self.reset_browser_meta();
@@ -64,11 +63,7 @@ impl WebPreviewManager {
         match cdp_list_targets(port).await {
             Ok(targets) => {
                 self.sync_zero_tab_state(targets.is_empty());
-                Ok(WebBrowserInfo {
-                    port,
-                    targets,
-                    headed,
-                })
+                Ok(WebBrowserInfo { port, targets })
             }
             Err(err) => {
                 let mut guard = self.browser.lock().await;
@@ -93,10 +88,10 @@ impl WebPreviewManager {
     pub async fn ensure_browser(&self) -> Result<WebBrowserInfo, WorkspaceError> {
         self.touch_activity();
         let mut guard = self.browser.lock().await;
-        let (port, headed) = if let Some(browser) = guard.as_mut()
+        let port = if let Some(browser) = guard.as_mut()
             && browser.is_running()
         {
-            let (port, headed) = (browser.port, browser.headed);
+            let port = browser.port;
             if !probe_cdp_port(port).await {
                 drop(guard);
                 self.recover_unhealthy_browser(port, "").await;
@@ -104,20 +99,16 @@ impl WebPreviewManager {
                     "浏览器正在恢复，请重试连接".into(),
                 ));
             }
-            (port, headed)
+            port
         } else {
             guard.take();
             let launched = launch_managed_browser(&self.data_dir).await?;
-            let (port, headed) = (launched.port, launched.headed);
+            let port = launched.port;
             *guard = Some(launched);
-            (port, headed)
+            port
         };
         let targets = self.activate_browser(port).await?;
-        Ok(WebBrowserInfo {
-            port,
-            targets,
-            headed,
-        })
+        Ok(WebBrowserInfo { port, targets })
     }
 
     /// 绑定当前存活浏览器实例、启动实时事件监控与自动退出守卫，直接返回 Chrome 真实页面列表。
@@ -152,8 +143,8 @@ impl WebPreviewManager {
         self.cdp_new_tab_for_session(port, url, "").await
     }
 
-    /// 汇总当前所有已附着、正在附着中及受人机锁保护的目标标签 ID，避免配额回收误关活跃或人工操作标签。
-    async fn protected_target_ids(&self, live: &[CdpTargetInfo]) -> HashSet<String> {
+    /// 汇总当前所有已附着及正在附着中的目标标签 ID，避免配额回收误关活跃标签。
+    async fn protected_target_ids(&self) -> HashSet<String> {
         let mut active: HashSet<String> = self
             .cdp_tabs
             .lock()
@@ -168,13 +159,6 @@ impl WebPreviewManager {
                 .values()
                 .map(|p| p.target_id.clone()),
         );
-        if self.controls.has_any_human_lock() {
-            for t in live {
-                if self.is_target_human_locked(&t.id).await {
-                    active.insert(t.id.clone());
-                }
-            }
-        }
         active
     }
 
@@ -186,7 +170,7 @@ impl WebPreviewManager {
         }
     }
 
-    /// 供 CDP 代理在 AI 发起 `Target.createTarget` 前执行单会话与全局配额回收（持 `browser` 锁并跳过人机锁标签）。
+    /// 供 CDP 代理在 AI 发起 `Target.createTarget` 前执行单会话与全局配额回收。
     pub(in crate::workspace) async fn enforce_ai_tab_quota(&self, owner_session_id: &str) {
         let _guard = self.browser.lock().await;
         let port = self.last_port.load(Ordering::Relaxed);
@@ -196,7 +180,7 @@ impl WebPreviewManager {
         let Ok(live) = cdp_list_targets(port).await else {
             return;
         };
-        let protected = self.protected_target_ids(&live).await;
+        let protected = self.protected_target_ids().await;
         let evict_ids = {
             let mut quota = crate::util::lock_unpoisoned(&self.quota);
             quota.prune_missing(&live);
@@ -218,7 +202,7 @@ impl WebPreviewManager {
         self.check_instance(port).await?;
         let now = now_millis();
         if let Ok(live) = cdp_list_targets(port).await {
-            let protected = self.protected_target_ids(&live).await;
+            let protected = self.protected_target_ids().await;
             let (reused, evict_ids) = crate::util::lock_unpoisoned(&self.quota)
                 .cdp_new_tab_quota_prepare(owner_session_id, &live, &protected, url.is_none(), now);
             if let Some(target) = reused {

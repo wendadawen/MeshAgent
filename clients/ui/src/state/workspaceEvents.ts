@@ -15,7 +15,6 @@ export function isEphemeralWorkspaceEvent(env: EventEnvelope): boolean {
     t === "web_dialog_opening" ||
     t === "web_select_menu" ||
     t === "web_file_chooser" ||
-    t === "web_control_changed" ||
     t === "web_agent_pointer" ||
     t === "bg_tasks_changed"
   );

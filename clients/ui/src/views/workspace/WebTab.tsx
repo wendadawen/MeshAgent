@@ -1,9 +1,9 @@
-// 工作区「网页」视图：地址栏导航、实时画布接管与会话/Hub/断线严格隔离。
+// 工作区「网页」视图：地址栏导航、实时交互画布与会话/Hub/断线严格隔离。
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { observeElementResize } from "../../components/asyncHooks";
 import { Button } from "../../components/controls";
-import { capabilities, isOnThisMachine } from "../../state/connection";
+import { capabilities } from "../../state/connection";
 import { errorLine, reportError, toError } from "../../state/errors";
 import { useMesh } from "../../state/store";
 import type { CdpTargetInfo, PanelTabItem, Session, WebCdpNavAction } from "../../state/types";
@@ -12,7 +12,6 @@ import {
   attachCdp,
   closeWebBrowser,
   detachCdp,
-  focusBrowserTab,
   getWebBrowserStatus,
   listCdpTargets,
   navigateCdp,
@@ -21,7 +20,6 @@ import {
 } from "../../state/workspace";
 import { WebNavBar } from "./WebAddressForm";
 import { WebKeyboardBar } from "./WebKeyboardBar";
-import { WebNativeCard } from "./WebNativeCard";
 import { WebOverlayDialogs } from "./WebOverlayDialogs";
 import { openLocalUrlInWebTab } from "./openWebUrl";
 import type { AiCursorPulse } from "./webFrameDecoder";
@@ -61,14 +59,9 @@ export async function closeSessionWebBrowser(sessionId: string): Promise<void> {
   }
 }
 
-export function WebTab(props: {
-  session: Session;
-  tab: PanelTabItem;
-  onCloseBrowser?: () => void;
-}) {
+export function WebTab(props: { session: Session; tab: PanelTabItem }) {
   const { session, tab } = props;
   const hubId = useMesh((s) => s.hubId);
-  const activeHub = useMesh((s) => s.hubs.find((h) => h.hubId === s.hubId));
   const connected = useMesh((s) => s.connection.state === "connected");
   const connGen = useMesh((s) =>
     s.connection.state === "connected" ? (s.connection.connGen ?? 0) : 0,
@@ -77,16 +70,11 @@ export function WebTab(props: {
   const port = tab.cdpPort ?? null;
   const rootOwnerId = session.parent_id ?? session.id;
   const hasHardwareKeyboard = capabilities().hasHardwareKeyboard;
-  const canUseNativeWindow = Boolean(
-    hasHardwareKeyboard && isOnThisMachine(activeHub) && tab.cdpHeaded && port && target,
-  );
 
   const [error, setError] = useState<string | null>(null);
   const [urlInput, setUrlInput] = useState("");
   const [showKeyboard, setShowKeyboard] = useState(false);
   const [textInput, setTextInput] = useState("");
-  const [embedPreview, setEmbedPreview] = useState(true);
-  const nativeMode = canUseNativeWindow && !embedPreview;
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const frameSinkRef = useRef<StageFrameSink | null>(null);
@@ -169,14 +157,7 @@ export function WebTab(props: {
     liveRef.current.port = port > 0 ? port : null;
     const targets = port > 0 ? await listCdpTargets(port, scope.sessionId).catch(() => null) : [];
     if (!targets || !scope.isCurrent()) return;
-    syncWebTabs(
-      scope.sessionId,
-      port,
-      targets,
-      null,
-      syncGen,
-      port > 0 ? Boolean(info.headed) : undefined,
-    );
+    syncWebTabs(scope.sessionId, port, targets, null, syncGen);
   }, [captureScope]);
 
   const syncViewport = useCallback(async () => {
@@ -293,9 +274,9 @@ export function WebTab(props: {
     };
   }, []);
 
-  // 订阅实时画面帧，声明在 connectTarget 之前并依赖 nativeMode，保证切入面板内预览时先建监听再建流。
+  // 订阅实时画面帧，声明在 connectTarget 之前保证先建监听再建流。
   useEffect(() => {
-    if (!hubId || !connected || nativeMode) return;
+    if (!hubId || !connected) return;
     return onWorkspaceEvent((env) => {
       const scope = captureScope();
       if (!scope || scope.hubId !== hubId) return;
@@ -359,7 +340,6 @@ export function WebTab(props: {
   }, [
     hubId,
     connected,
-    nativeMode,
     session.id,
     rootOwnerId,
     captureScope,
@@ -369,9 +349,9 @@ export function WebTab(props: {
     overlays.handleOverlayEvent,
   ]);
 
-  // 会话、Hub、连接态（含无感切链 connGen 递增）或选定页面变化时清理旧画面与连接；桌面同机真窗口模式下跳过内嵌推流，避免挤压真实 Chrome 视口。
+  // 会话、Hub、连接态（含无感切链 connGen 递增）或选定页面变化时清理旧画面与连接。
   useEffect(() => {
-    if (!hubId || !connected || nativeMode) {
+    if (!hubId || !connected) {
       resetScope();
       return;
     }
@@ -381,41 +361,12 @@ export function WebTab(props: {
     hubId,
     connected,
     connGen,
-    nativeMode,
     session.id,
     target?.id,
     target?.ws_url,
     connectTarget,
     resetScope,
   ]);
-
-  const openNativeWindow = useCallback(
-    async (action?: WebCdpNavAction) => {
-      const scope = captureScope();
-      const curTarget = liveRef.current.target;
-      const curPort = liveRef.current.port;
-      if (!scope || !curTarget || !curPort) return;
-      try {
-        await focusBrowserTab(curPort, curTarget.id, scope.sessionId, action);
-        if (action && scope.isCurrent()) {
-          scheduleScopedTimer(lifeRef.current.timers, scope, () => void refreshTargets(), 500);
-        }
-      } catch (err) {
-        if (!scope.isCurrent()) return;
-        if (toError(err).code === "browser_connection") void refreshTargets();
-        else reportError(err);
-      }
-    },
-    [captureScope, refreshTargets],
-  );
-
-  // 用户在真实 Chrome 窗口跳转完切回 MeshAgent 时，自动同步当前网址与标签标题。
-  useEffect(() => {
-    if (!hubId || !connected || !nativeMode) return;
-    const onFocus = () => void refreshTargets();
-    window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
-  }, [hubId, connected, nativeMode, refreshTargets]);
 
   useEffect(() => {
     if (!connected) {
@@ -428,10 +379,10 @@ export function WebTab(props: {
   }, [connected, target]);
 
   useEffect(() => {
-    if (!hubId || !connected || nativeMode || !target?.id) return;
+    if (!hubId || !connected || !target?.id) return;
     void syncViewport();
     return observeElementResize(stageRef.current, () => void syncViewport(), 220);
-  }, [hubId, connected, nativeMode, target?.id, syncViewport]);
+  }, [hubId, connected, target?.id, syncViewport]);
 
   const openingUrlRef = useRef(false);
   const goToUrl = async () => {
@@ -449,10 +400,6 @@ export function WebTab(props: {
       } finally {
         openingUrlRef.current = false;
       }
-      return;
-    }
-    if (nativeMode) {
-      await openNativeWindow({ kind: "goto", url });
       return;
     }
     try {
@@ -480,7 +427,6 @@ export function WebTab(props: {
     if (!scope || !target) return;
     navBusyRef.current = true;
     try {
-      if (nativeMode) return void (await openNativeWindow(action));
       const id =
         attachedTabRef.current ??
         (metaRef.current.pendingTabId ? null : await connectTarget(target));
@@ -512,8 +458,6 @@ export function WebTab(props: {
         connected={connected}
         hasTarget={Boolean(target)}
         urlInput={urlInput}
-        canUseNativeWindow={canUseNativeWindow}
-        embedPreview={embedPreview}
         hasHardwareKeyboard={hasHardwareKeyboard}
         showKeyboard={showKeyboard}
         onUrlChange={setUrlInput}
@@ -522,56 +466,43 @@ export function WebTab(props: {
         }}
         onSubmitUrl={() => void goToUrl()}
         onNavAction={(action) => void runNavAction(action)}
-        onOpenNativeMode={() => setEmbedPreview(false)}
         onToggleKeyboard={() => setShowKeyboard((v) => !v)}
       />
 
       <div className={styles.stageShell}>
-        {nativeMode && target ? (
-          <WebNativeCard
-            title={tab.title}
-            url={target.url}
-            onFocusWindow={() => void openNativeWindow()}
-            onEmbedPreview={() => setEmbedPreview(true)}
-            onCloseBrowser={props.onCloseBrowser ?? (() => void closeSessionWebBrowser(session.id))}
-          />
-        ) : (
-          <>
-            <WebStage
-              stageRef={stageRef}
-              attachedTabRef={attachedTabRef}
-              agentPointerSinkRef={agentPointerSinkRef}
-              onFrameDecoded={markFrameReceived}
-              frameSinkRef={frameSinkRef}
-              scopeKey={stageScopeKey}
-              emptyText={emptyText}
-            />
-            <WebOverlayDialogs
-              dialog={overlays.dialog}
-              selectMenu={overlays.selectMenu}
-              fileChooser={overlays.fileChooser}
-              onRespondDialog={overlays.respondDialog}
-              onSubmitSelect={overlays.submitSelect}
-              onCloseSelect={overlays.closeSelect}
-              onSubmitFiles={overlays.submitFiles}
-              onCancelFiles={overlays.cancelFiles}
-            />
-            {connected && error ? (
-              <div className={`${styles.errorWrap} ${styles.stageError}`} role="alert">
-                <div className={styles.errorText}>{error}</div>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  onClick={() => {
-                    if (target) void connectTarget(target);
-                  }}
-                >
-                  重试连接
-                </Button>
-              </div>
-            ) : null}
-          </>
-        )}
+        <WebStage
+          stageRef={stageRef}
+          attachedTabRef={attachedTabRef}
+          agentPointerSinkRef={agentPointerSinkRef}
+          onFrameDecoded={markFrameReceived}
+          frameSinkRef={frameSinkRef}
+          scopeKey={stageScopeKey}
+          emptyText={emptyText}
+        />
+        <WebOverlayDialogs
+          dialog={overlays.dialog}
+          selectMenu={overlays.selectMenu}
+          fileChooser={overlays.fileChooser}
+          onRespondDialog={overlays.respondDialog}
+          onSubmitSelect={overlays.submitSelect}
+          onCloseSelect={overlays.closeSelect}
+          onSubmitFiles={overlays.submitFiles}
+          onCancelFiles={overlays.cancelFiles}
+        />
+        {connected && error ? (
+          <div className={`${styles.errorWrap} ${styles.stageError}`} role="alert">
+            <div className={styles.errorText}>{error}</div>
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => {
+                if (target) void connectTarget(target);
+              }}
+            >
+              重试连接
+            </Button>
+          </div>
+        ) : null}
       </div>
 
       {!hasHardwareKeyboard && connected && showKeyboard ? (

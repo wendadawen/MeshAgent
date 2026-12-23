@@ -1,11 +1,9 @@
-//! 网页实况自适应帧窗、去重、显式人机控制权锁、AI 光标提取与会话标签配额回收。
+//! 网页实况自适应帧窗、去重、AI 光标提取与会话标签配额回收。
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::Utc;
-use mesh_protocol::{CdpTargetInfo, WebControlHolder, WebControlState, WebPointerAction};
+use mesh_protocol::{CdpTargetInfo, WebPointerAction};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -22,8 +20,6 @@ const IN_FLIGHT_EXPIRE: Duration = Duration::from_secs(2);
 pub const MAX_TABS_PER_SESSION: usize = 8;
 /// 整台 Hub 默认允许保留的最大托管浏览器标签数量。
 pub const MAX_TABS_GLOBAL: usize = 32;
-/// 人工接管期间对 AI 写操作返回的统一提示。
-pub const HUMAN_LOCK_DENIED_MSG: &str = "用户正在亲自操作网页，请等待交还控制权后再继续写操作";
 
 /// 基于客户端 ACK RTT 动态调节的在途帧窗（1–6 帧）与 JPEG 质量档位。
 #[derive(Debug, Clone)]
@@ -190,100 +186,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// 显式人机控制权锁表（按根会话 ID 隔离，父子会话共享锁状态）。
-#[derive(Clone, Default)]
-pub struct WebControlRegistry {
-    inner: Arc<Mutex<HashMap<String, WebControlState>>>,
-}
-
-impl WebControlRegistry {
-    pub fn get(&self, session_id: &str) -> WebControlState {
-        let map = crate::util::lock_unpoisoned(&self.inner);
-        map.get(session_id)
-            .cloned()
-            .unwrap_or_else(|| WebControlState {
-                session_id: session_id.to_owned(),
-                holder: WebControlHolder::Ai,
-                updated_at: 0,
-                reason: None,
-            })
-    }
-
-    pub fn set(&self, session_id: &str, holder: WebControlHolder) -> WebControlState {
-        let reason = match holder {
-            WebControlHolder::Human => Some(HUMAN_LOCK_DENIED_MSG.to_owned()),
-            WebControlHolder::Ai => None,
-        };
-        let state = WebControlState {
-            session_id: session_id.to_owned(),
-            holder,
-            updated_at: Utc::now().timestamp_millis(),
-            reason,
-        };
-        crate::util::lock_unpoisoned(&self.inner).insert(session_id.to_owned(), state.clone());
-        state
-    }
-
-    pub fn is_human_locked(&self, session_id: &str) -> bool {
-        crate::util::lock_unpoisoned(&self.inner)
-            .get(session_id)
-            .is_some_and(|s| s.holder == WebControlHolder::Human)
-    }
-
-    /// 是否存在任意会话当前持有人机控制权锁（用于跨会话保护 `Browser.close` 等全局写操作）。
-    pub fn has_any_human_lock(&self) -> bool {
-        crate::util::lock_unpoisoned(&self.inner)
-            .values()
-            .any(|s| s.holder == WebControlHolder::Human)
-    }
-
-    pub fn remove(&self, session_id: &str) {
-        crate::util::lock_unpoisoned(&self.inner).remove(session_id);
-    }
-}
-
-/// 严格只读 CDP 方法白名单：人工接管期间仅放行明确无副作用、且不泄露用户输入凭据或阻塞新页面的轻量观察方法；
-/// `Runtime.evaluate`/`getProperties`/`releaseObject*`、`Page.captureScreenshot`/`getResourceContent`、
-/// `DOM.getOuterHTML`/`getAttributes`/`requestChildNodes`、`Network.enable`/`getResponseBody`、
-/// `Target.setAutoAttach`/`attachToTarget`/`detachFromTarget`/`getTargets`/`getTargetInfo` 及 `Browser.close` 等一律拒绝。
-pub fn is_cdp_readonly_method(method: &str) -> bool {
-    matches!(
-        method,
-        "Page.enable"
-            | "Page.getFrameTree"
-            | "Page.getNavigationHistory"
-            | "Page.getLayoutMetrics"
-            | "Page.getResourceTree"
-            | "DOM.enable"
-            | "DOM.getDocument"
-            | "DOM.describeNode"
-            | "DOM.getBoxModel"
-            | "DOM.getContentQuads"
-            | "DOM.querySelector"
-            | "DOM.querySelectorAll"
-            | "DOM.resolveNode"
-            | "Accessibility.enable"
-            | "Accessibility.getFullAXTree"
-            | "Accessibility.getPartialAXTree"
-            | "Accessibility.getRootAXNode"
-            | "Accessibility.getChildAXNodes"
-            | "Accessibility.queryAXTree"
-            | "Runtime.enable"
-            | "Console.enable"
-            | "Log.enable"
-            | "Browser.getVersion"
-            | "CSS.enable"
-            | "CSS.getComputedStyleForNode"
-            | "CSS.getMatchedStylesForNode"
-    )
-}
-
-/// 判定某条 CDP 方法在人工接管期间是否必须被拦截（默认拒绝，仅放行只读白名单）。
-pub fn is_cdp_write_method(method: &str) -> bool {
-    !is_cdp_readonly_method(method)
-}
-
-/// 构造标准 CDP `-32000` JSON-RPC 错误帧（供人机锁与 CDP 代理统一复用）。
+/// 构造标准 CDP `-32000` JSON-RPC 错误帧（供 CDP 代理统一复用）。
 pub fn cdp_error_response(
     id: Option<&Value>,
     session_id: Option<&Value>,
@@ -302,16 +205,6 @@ pub fn cdp_error_response(
         err["sessionId"] = sid.clone();
     }
     err
-}
-
-/// 构造返回给被锁拦截的 MCP/CDP 代理客户端的结构化错误帧。
-pub fn human_lock_error_response(id: Option<&Value>, session_id: Option<&Value>) -> Value {
-    cdp_error_response(
-        id,
-        session_id,
-        HUMAN_LOCK_DENIED_MSG,
-        "human_control_locked",
-    )
 }
 
 /// 从 CDP 输入指令中提取 AI 光标坐标与动作类型，用于客户端绘制短暂 `160ms` 光标波纹。

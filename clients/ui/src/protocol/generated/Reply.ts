@@ -28,7 +28,6 @@ import type { SessionProcessInfo } from "./SessionProcessInfo";
 import type { SessionSearchHit } from "./SessionSearchHit";
 import type { SessionStats } from "./SessionStats";
 import type { WebBrowserInfo } from "./WebBrowserInfo";
-import type { WebControlState } from "./WebControlState";
 
 /**
  * 对应指令的强类型返回载荷。
@@ -57,4 +56,4 @@ collab?: Array<CollabChild>, } | { "type": "collab_turn_events", events: Array<E
 /**
  * 会话工作目录相对 Git 仓库根目录的前缀（仅会话位于子目录时下发，供 Git 页精确映射打开文件路径）。
  */
-repo_prefix?: string, dirty_files: Array<GitStatusFile>, dirty_dirs?: Array<string>, branches: Array<GitBranchInfo>, commits: Array<GitCommitInfo>, } | { "type": "workspace_git_diff", diff: string, truncated: boolean, source: GitDiffSource, has_unstaged?: boolean, has_staged?: boolean, commit?: GitDiffCommitRef, } | { "type": "workspace_git_commit" } & GitCommitDetail | { "type": "session_process_tree", processes: Array<SessionProcessEntry>, } | { "type": "bg_tasks", tasks: Array<BgTaskInfo>, } | { "type": "bg_task_log", task_id: string, log: string, truncated: boolean, } | { "type": "server_log", path: string, content: string, truncated: boolean, size_bytes: number, } | { "type": "web_browser" } & WebBrowserInfo | { "type": "web_cdp_targets", targets: Array<CdpTargetInfo>, } | { "type": "web_cdp_target" } & CdpTargetInfo | { "type": "web_cdp_text", text: string, } | { "type": "web_control" } & WebControlState;
+repo_prefix?: string, dirty_files: Array<GitStatusFile>, dirty_dirs?: Array<string>, branches: Array<GitBranchInfo>, commits: Array<GitCommitInfo>, } | { "type": "workspace_git_diff", diff: string, truncated: boolean, source: GitDiffSource, has_unstaged?: boolean, has_staged?: boolean, commit?: GitDiffCommitRef, } | { "type": "workspace_git_commit" } & GitCommitDetail | { "type": "session_process_tree", processes: Array<SessionProcessEntry>, } | { "type": "bg_tasks", tasks: Array<BgTaskInfo>, } | { "type": "bg_task_log", task_id: string, log: string, truncated: boolean, } | { "type": "server_log", path: string, content: string, truncated: boolean, size_bytes: number, } | { "type": "web_browser" } & WebBrowserInfo | { "type": "web_cdp_targets", targets: Array<CdpTargetInfo>, } | { "type": "web_cdp_target" } & CdpTargetInfo | { "type": "web_cdp_text", text: string, };

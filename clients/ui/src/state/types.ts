@@ -318,8 +318,6 @@ export interface PanelTabItem {
   cdpTarget?: CdpTargetInfo;
   /** 该网页标签所在的 Chrome CDP 调试端口。 */
   cdpPort?: number;
-  /** 宿主机 Chrome 是否以真实可见桌面窗口运行。 */
-  cdpHeaded?: boolean;
 }
 
 export interface PanelState {

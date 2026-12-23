@@ -140,18 +140,6 @@ pub(super) fn is_target_scoped_method(method: &str) -> bool {
     TARGET_SCOPED_METHODS.contains(&method)
 }
 
-/// 已在代理层按 `owner_id` 隔离的 `BrowserGlobal` 方法：他会话人机锁不应误杀本会话正常握手与开页。
-pub(super) fn is_owner_isolated_browser_global_method(method: &str) -> bool {
-    matches!(
-        method,
-        "Target.getTargets"
-            | "Target.getTargetInfo"
-            | "Target.createTarget"
-            | "Target.setDiscoverTargets"
-            | "Target.setAutoAttach"
-    )
-}
-
 /// 以 `(sessionId, id)` 复合键索引请求响应，防止 flattened 模式下页内响应误删根连接 `pending_create_ids`。
 pub(super) fn cdp_id_key(val: &Value) -> Option<(String, String)> {
     let id = val.get("id").filter(|v| !v.is_null())?;

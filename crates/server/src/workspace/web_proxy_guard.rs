@@ -1,11 +1,10 @@
-//! 回环 CDP 代理的指令鉴权、人机锁拦截、URL/下载目录校验与会话映射追踪。
+//! 回环 CDP 代理的指令鉴权、URL/下载目录校验与会话映射追踪。
 
 use std::collections::VecDeque;
 
 use serde_json::Value;
 
 use crate::workspace::web::WebPreviewManager;
-use crate::workspace::web_control::{human_lock_error_response, is_cdp_write_method};
 use crate::workspace::web_http::validate_cdp_navigate_url;
 
 #[path = "web_proxy_policy.rs"]
@@ -16,9 +15,8 @@ pub(super) use policy::{
 };
 use policy::{
     cdp_id_key, collect_drop_cmds, drop_attached_target, has_top_level_session_id,
-    is_browser_global_allowed_method, is_globally_forbidden_method,
-    is_owner_isolated_browser_global_method, is_reserved_client_id, maybe_defer_create_event,
-    sanitize_download_behavior,
+    is_browser_global_allowed_method, is_globally_forbidden_method, is_reserved_client_id,
+    maybe_defer_create_event, sanitize_download_behavior,
 };
 
 pub(super) use crate::workspace::web_control::cdp_error_response as cdp_proxy_error;
@@ -86,15 +84,7 @@ pub(super) async fn inspect_client_cdp_command(
         );
     }
 
-    // 3. 人机控制权锁拦截（先于方法黑名单，保持锁态原因一致）。
-    if should_block_for_human_lock(web, owner_id, method, resolved).await {
-        return Some(human_lock_error_response(
-            val.get("id"),
-            val.get("sessionId"),
-        ));
-    }
-
-    // 4. 全局危险方法封堵、flattened 页会话约束与 BrowserGlobal 默认拒绝白名单。
+    // 3. 全局危险方法封堵、flattened 页会话约束与 BrowserGlobal 默认拒绝白名单。
     if is_globally_forbidden_method(method) {
         return deny(
             val,
@@ -217,29 +207,6 @@ pub(super) async fn inspect_client_cdp_command(
         _ => {}
     }
     None
-}
-
-async fn should_block_for_human_lock(
-    web: &WebPreviewManager,
-    owner_id: &str,
-    method: &str,
-    resolved: ResolvedTarget<'_>,
-) -> bool {
-    if !is_cdp_write_method(method) {
-        return false;
-    }
-    if web.is_human_locked(owner_id) {
-        return true;
-    }
-    if !web.has_any_human_lock() {
-        return false;
-    }
-    match resolved {
-        ResolvedTarget::UnknownSession => true,
-        // 仅在他会话持锁时拦截影响全局状态的 BrowserGlobal 方法，放行按 owner_id 隔离的 Target.* 握手与开页。
-        ResolvedTarget::BrowserGlobal => !is_owner_isolated_browser_global_method(method),
-        ResolvedTarget::Target(tid) => web.is_target_human_locked(tid).await,
-    }
 }
 
 fn forward_if(allow: bool) -> UpstreamAction {

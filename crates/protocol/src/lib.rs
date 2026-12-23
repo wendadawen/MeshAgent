@@ -34,8 +34,8 @@ pub use workspace::{
     BgTaskInfo, BgTaskKind, BgTaskStatus, CdpTargetInfo, FileChunk, FileContent, FileEntry,
     FileSearchMatch, GitBranchInfo, GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffScope,
     GitDiffSource, GitFileChange, GitStatusFile, SessionProcessEntry, WebBrowserInfo,
-    WebCdpInputEvent, WebCdpNavAction, WebControlHolder, WebControlState, WebDialogKind,
-    WebFileChooserMode, WebPointerAction, WebSelectOption,
+    WebCdpInputEvent, WebCdpNavAction, WebDialogKind, WebFileChooserMode, WebPointerAction,
+    WebSelectOption,
 };
 
 #[cfg(test)]
@@ -54,8 +54,8 @@ mod ts_export {
         ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket,
         Reply, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo, SessionSearchHit,
         SessionStats, SessionStatus, StreamChannel, TurnInference, TurnKind, TurnUsage,
-        WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebControlHolder, WebControlState,
-        WebDialogKind, WebFileChooserMode, WebPointerAction, WebSelectOption,
+        WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebDialogKind, WebFileChooserMode,
+        WebPointerAction, WebSelectOption,
     };
 
     #[test]
@@ -147,8 +147,6 @@ mod ts_export {
             CdpTargetInfo,
             WebCdpInputEvent,
             WebCdpNavAction,
-            WebControlHolder,
-            WebControlState,
             WebPointerAction,
             WebDialogKind,
             WebSelectOption,

@@ -19,7 +19,6 @@ pub(super) async fn write_json(socket: &mut TcpStream, body: &str) {
 
 /// 启动回环模拟 CDP 服务端并挂载占位子进程；按请求是否升级为 WebSocket 分发至对应回调。
 pub(super) async fn mock_cdp_server<WsFn, WsFut, HttpFn, HttpFut>(
-    headed: bool,
     on_ws: WsFn,
     on_http: HttpFn,
 ) -> (ManagedBrowser, u16)
@@ -36,7 +35,7 @@ where
         .kill_on_drop(true)
         .spawn()
         .expect("spawn dummy browser child");
-    let browser = ManagedBrowser::for_test(port, headed, child);
+    let browser = ManagedBrowser::for_test(port, child);
 
     let on_ws = Arc::new(on_ws);
     let on_http = Arc::new(on_http);

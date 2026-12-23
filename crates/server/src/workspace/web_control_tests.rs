@@ -3,16 +3,13 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use mesh_protocol::{
-    CdpTargetInfo, Event, WebControlHolder, WebDialogKind, WebFileChooserMode, WebPointerAction,
-};
+use mesh_protocol::{CdpTargetInfo, Event, WebDialogKind, WebFileChooserMode, WebPointerAction};
 use serde_json::json;
 use tokio::time::Instant;
 
 use super::{
-    AdaptiveFrameWindow, FrameDedup, HUMAN_LOCK_DENIED_MSG, MAX_FRAMES_IN_FLIGHT,
-    MAX_TABS_PER_SESSION, MIN_FRAMES_IN_FLIGHT, SessionTabQuota, WebControlRegistry,
-    extract_agent_pointer, human_lock_error_response, is_cdp_write_method,
+    AdaptiveFrameWindow, FrameDedup, MAX_FRAMES_IN_FLIGHT, MAX_TABS_PER_SESSION,
+    MIN_FRAMES_IN_FLIGHT, SessionTabQuota, extract_agent_pointer,
 };
 use crate::workspace::web_dialog::{
     build_apply_select_expr, handle_js_dialog_params, parse_file_chooser_intercepted,
@@ -89,87 +86,6 @@ fn frame_dedup_skips_exact_duplicates_and_resets_cleanly() {
     assert!(!dedup.is_duplicate("frame-b"));
     dedup.reset();
     assert!(!dedup.is_duplicate("frame-b"));
-}
-
-#[test]
-fn control_registry_locks_writes_and_allows_reads() {
-    let reg = WebControlRegistry::default();
-    assert!(!reg.is_human_locked("s1"));
-    assert_eq!(reg.get("s1").holder, WebControlHolder::Ai);
-
-    let locked = reg.set("s1", WebControlHolder::Human);
-    assert_eq!(locked.holder, WebControlHolder::Human);
-    assert!(reg.is_human_locked("s1"));
-    assert!(!reg.is_human_locked("s2"));
-    assert!(reg.has_any_human_lock());
-
-    for write_method in [
-        "Input.dispatchMouseEvent",
-        "Input.dispatchKeyEvent",
-        "Input.insertText",
-        "Page.navigate",
-        "Page.reload",
-        "Page.captureScreenshot",
-        "Page.getResourceContent",
-        "Page.handleJavaScriptDialog",
-        "DOM.setFileInputFiles",
-        "DOM.getOuterHTML",
-        "DOM.getAttributes",
-        "DOM.requestChildNodes",
-        "Target.createTarget",
-        "Target.closeTarget",
-        "Target.getTargets",
-        "Target.getTargetInfo",
-        "Target.attachToTarget",
-        "Target.detachFromTarget",
-        "Target.setAutoAttach",
-        "Target.setDiscoverTargets",
-        "Target.sendMessageToTarget",
-        "Runtime.evaluate",
-        "Runtime.callFunctionOn",
-        "Runtime.getProperties",
-        "Runtime.releaseObject",
-        "Runtime.releaseObjectGroup",
-        "Network.enable",
-        "Network.getResponseBody",
-        "Network.setCookie",
-        "Storage.clearDataForOrigin",
-        "DOMStorage.setDOMStorageItem",
-        "Browser.close",
-    ] {
-        assert!(
-            is_cdp_write_method(write_method),
-            "人工锁期间必须拦截写/执行/高敏方法 {write_method}"
-        );
-    }
-    for read_method in [
-        "Page.enable",
-        "Accessibility.getFullAXTree",
-        "DOM.getDocument",
-        "DOM.describeNode",
-        "Runtime.enable",
-        "Page.getNavigationHistory",
-        "Console.enable",
-    ] {
-        assert!(
-            !is_cdp_write_method(read_method),
-            "人工锁期间应放行严格只读白名单方法 {read_method}"
-        );
-    }
-
-    let err = human_lock_error_response(Some(&json!(42)), Some(&json!("sess-x")));
-    assert_eq!(err["id"], 42);
-    assert_eq!(err["sessionId"], "sess-x");
-    assert_eq!(err["error"]["code"], -32000);
-    assert_eq!(err["error"]["message"], HUMAN_LOCK_DENIED_MSG);
-    assert_eq!(err["error"]["data"]["reason"], "human_control_locked");
-
-    let unlocked = reg.set("s1", WebControlHolder::Ai);
-    assert_eq!(unlocked.holder, WebControlHolder::Ai);
-    assert!(!reg.is_human_locked("s1"));
-    assert!(!reg.has_any_human_lock());
-    reg.remove("s1");
-    assert_eq!(reg.get("s1").updated_at, 0);
 }
 
 #[test]

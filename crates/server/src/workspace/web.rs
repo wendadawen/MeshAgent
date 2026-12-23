@@ -19,7 +19,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_browser::{ManagedBrowser, probe_cdp_port};
 use crate::workspace::web_cdp::CdpViewport;
-use crate::workspace::web_control::{SessionTabQuota, WebControlRegistry};
+use crate::workspace::web_control::SessionTabQuota;
 use crate::workspace::web_http::{
     HTTP_TIMEOUT, normalize_loopback_ws_url, validate_cdp_navigate_url, validate_target_id,
 };
@@ -134,7 +134,6 @@ pub struct WebPreviewManager {
     zero_tab_grace_ms: Arc<AtomicU64>,
     idle_shutdown_ms: Arc<AtomicU64>,
     reaper_wake: Arc<Notify>,
-    controls: WebControlRegistry,
     quota: Arc<StdMutex<SessionTabQuota>>,
     ephemeral_tx: broadcast::Sender<EventEnvelope>,
 }
@@ -157,7 +156,6 @@ impl WebPreviewManager {
             zero_tab_grace_ms: Arc::new(AtomicU64::new(DEFAULT_ZERO_TAB_GRACE_MS)),
             idle_shutdown_ms: Arc::new(AtomicU64::new(DEFAULT_IDLE_SHUTDOWN_MS)),
             reaper_wake: Arc::new(Notify::new()),
-            controls: WebControlRegistry::default(),
             quota: Arc::default(),
             ephemeral_tx,
         }
@@ -219,9 +217,8 @@ impl WebPreviewManager {
         detach_matching(&mut tabs, |h| h.target_id == target_id);
     }
 
-    /// 会话归档时回收该会话持有的实况推流、控制权锁与标签配额账本。
+    /// 会话归档时回收该会话持有的实况推流与标签配额账本。
     pub async fn detach_for_session(&self, session_id: &str) {
-        self.controls.remove(session_id);
         crate::util::lock_unpoisoned(&self.quota).remove_session(session_id);
         let mut tabs = self.cdp_tabs.lock().await;
         self.pending

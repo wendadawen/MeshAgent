@@ -3,4 +3,4 @@
 /**
  * AI 远程操控网页时的轻量指针动作类型（用于前端短暂波纹轨迹）。
  */
-export type WebPointerAction = "move" | "click" | "input";
+export type WebPointerAction = "move" | "click";

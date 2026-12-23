@@ -45,7 +45,6 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
 
     // 模拟上游浏览器：覆盖 Playwright 握手、waitingForDebugger 释放、openerId 弹窗继承与复合 id 响应。
     let (browser, _port) = mock_cdp_server(
-        false,
         move |mut ws, _port| {
             let log_conn = Arc::clone(&log_srv);
             async move {

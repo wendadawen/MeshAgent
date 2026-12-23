@@ -215,16 +215,12 @@ pub struct SessionProcessEntry {
     pub listening_ports: Vec<u16>,
 }
 
-/// Hub 宿主机真实浏览器实况状态（按需拉起隔离 Chrome，并标记是否具备本机可见窗口）。
+/// Hub 宿主机隔离无头浏览器实况状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 pub struct WebBrowserInfo {
     pub port: u16,
     pub targets: Vec<CdpTargetInfo>,
-    /// 宿主机浏览器是否以真实可见桌面窗口运行（桌面端同机连接时可直接唤起原生 Chrome 窗口操作）。
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
-    pub headed: bool,
 }
 
 /// Hub 本机 CDP 浏览器可附着页面目标。
@@ -293,29 +289,6 @@ pub enum WebCdpNavAction {
     Forward,
 }
 
-/// 网页会话控制权持有者（显式人机交接，防止人操作时 AI 误点误输）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(test, derive(TS))]
-#[serde(rename_all = "snake_case")]
-pub enum WebControlHolder {
-    #[default]
-    Ai,
-    Human,
-}
-
-/// 某个会话的网页控制权锁状态。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(TS))]
-pub struct WebControlState {
-    pub session_id: String,
-    pub holder: WebControlHolder,
-    #[cfg_attr(test, ts(type = "number"))]
-    pub updated_at: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub reason: Option<String>,
-}
-
 /// AI 远程操控网页时的轻量指针动作类型（用于前端短暂波纹轨迹）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
@@ -323,7 +296,6 @@ pub struct WebControlState {
 pub enum WebPointerAction {
     Move,
     Click,
-    Input,
 }
 
 /// 无头 Chrome 拦截到的 JS 原生弹窗类型。

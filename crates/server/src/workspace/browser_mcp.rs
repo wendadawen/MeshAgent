@@ -2,7 +2,7 @@
 //!
 //! - 不内置任何浏览器自动化引擎，透传给标准外部 `@playwright/mcp`（锁定版本）；
 //! - 若本机 `~/.npm/_npx` 已缓存非软链 `@playwright/mcp/cli.js`，直接用 `node` 启动，免去常驻包装进程；
-//! - bearer 令牌绝不通过进程命令行 `argv` 传递，改为读取 `0600` 令牌文件或环境变量并写入 `0600` 临时配置。
+//! - bearer 令牌绝不通过进程命令行 `argv` 传递，强制读取 `0600` 令牌文件并写入 `0600` 临时配置。
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -21,7 +21,6 @@ use crate::fs_util::{
 const PLAYWRIGHT_MCP_VERSION: &str = "0.0.87";
 const BROWSER_MCP_CONFIG_PREFIX: &str = "pw-";
 pub(crate) const BROWSER_TOKEN_FILE_ENV: &str = "MESH_BROWSER_CDP_TOKEN_FILE";
-pub(crate) const BROWSER_TOKEN_ENV: &str = "MESH_BROWSER_CDP_TOKEN";
 
 /// 启动时清理上次异常退出遗留的 `runtime/browser-mcp/pw-*.json` 普通文件（跳过软链）。
 pub(crate) fn sweep_orphan_configs(cfg_dir: &Path) {
@@ -58,7 +57,6 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), 
 
     let mut cmd = build_playwright_command(&enriched_path, &cfg_path)?;
     cmd.env("PATH", &enriched_path)
-        .env_remove(BROWSER_TOKEN_ENV)
         .env_remove(BROWSER_TOKEN_FILE_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -225,27 +223,26 @@ fn validate_token_str(raw: &str, err_msg: &str) -> Result<String, String> {
     Ok(token.to_owned())
 }
 
-fn read_token_from_env() -> Result<Option<String>, String> {
-    if let Ok(file) = std::env::var(BROWSER_TOKEN_FILE_ENV)
-        && !file.trim().is_empty()
-    {
-        let path = Path::new(file.trim());
-        if !is_real_non_symlink_file(path) {
-            return Err("浏览器令牌文件无效或为符号链接".into());
-        }
-        let raw =
-            std::fs::read_to_string(path).map_err(|err| format!("读取令牌文件失败: {err}"))?;
-        return validate_token_str(&raw, "浏览器令牌文件内容无效").map(Some);
+fn read_token_from_file(path: &Path) -> Result<String, String> {
+    if !is_real_non_symlink_file(path) {
+        return Err("浏览器令牌文件无效或为符号链接".into());
     }
-    if let Ok(raw) = std::env::var(BROWSER_TOKEN_ENV)
-        && !raw.trim().is_empty()
-    {
-        return validate_token_str(&raw, "浏览器令牌环境变量无效").map(Some);
-    }
-    Ok(None)
+    let raw = std::fs::read_to_string(path).map_err(|err| format!("读取令牌文件失败: {err}"))?;
+    validate_token_str(&raw, "浏览器令牌文件内容无效")
 }
 
-fn resolve_cdp_endpoint(cdp_endpoint: &str) -> Result<String, String> {
+fn read_token_from_env() -> Result<String, String> {
+    let file = std::env::var(BROWSER_TOKEN_FILE_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "缺少浏览器 CDP 令牌文件（需通过 MESH_BROWSER_CDP_TOKEN_FILE 传递）".to_owned()
+        })?;
+    read_token_from_file(Path::new(&file))
+}
+
+fn resolve_cdp_endpoint_with_token(cdp_endpoint: &str, token: &str) -> Result<String, String> {
     let endpoint = cdp_endpoint.trim();
     if endpoint.is_empty() {
         return Err("缺少 Hub 签发的 --cdp-endpoint 回环代理地址".to_owned());
@@ -260,13 +257,16 @@ fn resolve_cdp_endpoint(cdp_endpoint: &str) -> Result<String, String> {
     {
         return Err("需要带有效端口的本机回环 HTTP 代理地址".into());
     }
-    let path_token = uri.path().trim_matches('/');
-    if !path_token.is_empty() {
-        return Ok(endpoint.to_owned());
+    if !uri.path().trim_matches('/').is_empty() || uri.query().is_some() {
+        return Err("CDP 代理地址不得在 URL 命令行中携带路径令牌".into());
     }
-    let token = read_token_from_env()?
-        .ok_or_else(|| "缺少浏览器 CDP 令牌（需通过令牌文件或环境变量传递）".to_owned())?;
-    Ok(format!("http://{authority}/{token}"))
+    let clean = validate_token_str(token, "浏览器令牌文件内容无效")?;
+    Ok(format!("http://{authority}/{clean}"))
+}
+
+fn resolve_cdp_endpoint(cdp_endpoint: &str) -> Result<String, String> {
+    let token = read_token_from_env()?;
+    resolve_cdp_endpoint_with_token(cdp_endpoint, &token)
 }
 
 fn find_binary(enriched_path: &OsString, names: &[&str]) -> Option<PathBuf> {
@@ -290,24 +290,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn requires_loopback_cdp_endpoint() {
+    fn requires_loopback_cdp_endpoint_without_cli_token() {
         for invalid in [
-            "http://localhost:0/t",
-            "http://localhost:65536/t",
-            "http://localhost:42/",
-            "http://localhost:42",
-            "http://user@localhost:42/t",
-            "https://localhost:42/t",
+            "http://localhost:0",
+            "http://localhost:65536",
+            "http://user@localhost:42",
+            "https://localhost:42",
+            "http://127.0.0.1:41234/tok",
+            "http://192.168.1.2:9222",
+            "",
+            "   ",
         ] {
-            assert!(resolve_cdp_endpoint(invalid).is_err(), "{invalid}");
+            assert!(
+                resolve_cdp_endpoint_with_token(invalid, "tok").is_err(),
+                "{invalid}"
+            );
         }
-        assert!(resolve_cdp_endpoint("").is_err());
-        assert!(resolve_cdp_endpoint("   ").is_err());
-        assert!(resolve_cdp_endpoint("http://192.168.1.2:9222/tok").is_err());
+        assert!(resolve_cdp_endpoint_with_token("http://127.0.0.1:41234", "bad/tok").is_err());
         assert_eq!(
-            resolve_cdp_endpoint("http://127.0.0.1:41234/tok").ok(),
+            resolve_cdp_endpoint_with_token("http://127.0.0.1:41234", "tok").ok(),
             Some("http://127.0.0.1:41234/tok".to_owned())
         );
+
+        let dir = std::env::temp_dir().join(format!("mesh-bmcp-tok-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let tok_file = dir.join("browser.tok");
+        std::fs::write(&tok_file, "secret-token\n").expect("write");
+        assert_eq!(
+            read_token_from_file(&tok_file).ok(),
+            Some("secret-token".to_owned())
+        );
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.tok");
+            std::os::unix::fs::symlink(&tok_file, &link).expect("symlink");
+            assert!(read_token_from_file(&link).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

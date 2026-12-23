@@ -60,15 +60,12 @@ export function WebNavBar(props: {
   connected: boolean;
   hasTarget: boolean;
   urlInput: string;
-  canUseNativeWindow: boolean;
-  embedPreview: boolean;
   hasHardwareKeyboard: boolean;
   showKeyboard: boolean;
   onUrlChange: (value: string) => void;
   onUrlEditing: (editing: boolean) => void;
   onSubmitUrl: () => void;
   onNavAction: (action: Extract<WebCdpNavAction, { kind: "back" | "forward" | "reload" }>) => void;
-  onOpenNativeMode: () => void;
   onToggleKeyboard: () => void;
 }) {
   const navDisabled = !props.connected || !props.hasTarget;
@@ -102,15 +99,6 @@ export function WebNavBar(props: {
       >
         <Icon name="refresh" size={14} />
       </IconButton>
-      {props.canUseNativeWindow && props.embedPreview ? (
-        <IconButton
-          title="切到 Chrome 窗口"
-          disabled={navDisabled}
-          onClick={props.onOpenNativeMode}
-        >
-          <Icon name="external" size={14} />
-        </IconButton>
-      ) : null}
       {props.hasHardwareKeyboard ? null : (
         <IconButton
           title="输入键盘"

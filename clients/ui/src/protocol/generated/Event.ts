@@ -14,7 +14,6 @@ import type { Session } from "./Session";
 import type { StreamChannel } from "./StreamChannel";
 import type { TurnKind } from "./TurnKind";
 import type { TurnUsage } from "./TurnUsage";
-import type { WebControlState } from "./WebControlState";
 import type { WebDialogKind } from "./WebDialogKind";
 import type { WebFileChooserMode } from "./WebFileChooserMode";
 import type { WebPointerAction } from "./WebPointerAction";
@@ -39,4 +38,4 @@ git_base_sha?: string,
 /**
  * 本轮产生新提交时的结束 `HEAD` 哈希（仅本轮有提交时下发，供变更卡精准回看提交 Diff）。
  */
-git_head_sha?: string, } | { "type": "web_screencast_frame", tab_id: string, target_url: string, title: string, image_base64: string, width: number, height: number, frame_id?: number, } | { "type": "web_control_changed", state: WebControlState, } | { "type": "web_agent_pointer", tab_id: string, target_id: string, x: number, y: number, action: WebPointerAction, } | { "type": "web_dialog_opening", tab_id: string, dialog_type: WebDialogKind, message: string, default_prompt?: string, url: string, } | { "type": "web_select_menu", tab_id: string, selector_id: string, x: number, y: number, multiple: boolean, options: Array<WebSelectOption>, } | { "type": "web_file_chooser", tab_id: string, backend_node_id: number, mode: WebFileChooserMode, accept: Array<string>, } | { "type": "web_preview_failed", tab_id: string, detail: string, } | { "type": "web_targets_changed", owner_id: string, active_target_id: string | null, } | { "type": "bg_tasks_changed" } | { "type": "user_steered", turn_id: string, text: string, images: Array<ImageAttachment>, };
+git_head_sha?: string, } | { "type": "web_screencast_frame", tab_id: string, target_url: string, title: string, image_base64: string, width: number, height: number, frame_id?: number, } | { "type": "web_agent_pointer", tab_id: string, target_id: string, x: number, y: number, action: WebPointerAction, } | { "type": "web_dialog_opening", tab_id: string, dialog_type: WebDialogKind, message: string, default_prompt?: string, url: string, } | { "type": "web_select_menu", tab_id: string, selector_id: string, x: number, y: number, multiple: boolean, options: Array<WebSelectOption>, } | { "type": "web_file_chooser", tab_id: string, backend_node_id: number, mode: WebFileChooserMode, accept: Array<string>, } | { "type": "web_preview_failed", tab_id: string, detail: string, } | { "type": "web_targets_changed", owner_id: string, active_target_id: string | null, } | { "type": "bg_tasks_changed" } | { "type": "user_steered", turn_id: string, text: string, images: Array<ImageAttachment>, };

@@ -38,7 +38,6 @@ export async function openLocalUrlInWebTab(sessionId: string, url: string): Prom
     const hadNoTabsBefore = (useMesh.getState().panels[sessionId]?.tabs.length ?? 0) === 0;
     const info = await ensureWebBrowser(sessionId);
     if (!stillValid() || info.port <= 0) return false;
-    const headed = Boolean(info.headed);
 
     const beforeTargets = await listCdpTargets(info.port, sessionId).catch(() => info.targets);
     if (!stillValid()) return false;
@@ -47,7 +46,7 @@ export async function openLocalUrlInWebTab(sessionId: string, url: string): Prom
     const matched = beforeVisible.find((t) => comparableLocalUrl(t.url) === wantUrl);
     if (matched) {
       const commitGen = bumpWebSyncGen(sessionId);
-      syncWebTabs(sessionId, info.port, beforeVisible, matched.id, commitGen, headed);
+      syncWebTabs(sessionId, info.port, beforeVisible, matched.id, commitGen);
       return true;
     }
 
@@ -80,7 +79,7 @@ export async function openLocalUrlInWebTab(sessionId: string, url: string): Prom
     const merged = visible.some((t) => t.id === created.id) ? visible : [...visible, created];
     // 提交前递增代际，废止更早发起的并发 syncFromHub，彻底防止新开的网页标签被旧列表覆盖踢回「文件」。
     const commitGen = bumpWebSyncGen(sessionId);
-    syncWebTabs(sessionId, info.port, merged, created.id, commitGen, headed);
+    syncWebTabs(sessionId, info.port, merged, created.id, commitGen);
     return true;
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);

@@ -1,4 +1,4 @@
-//! 核心回归 E2E：显式 `StreamResync` 闭环、WebControl 与受控文件上传安全校验。
+//! 核心回归 E2E：显式 `StreamResync` 闭环、受控 CDP 隔离与文件上传安全校验。
 
 use std::path::Path;
 use std::time::Duration;
@@ -6,8 +6,7 @@ use std::time::Duration;
 use crate::common::*;
 use mesh_connector::ConnectorError;
 use mesh_protocol::{
-    ClientFrame, Command, ErrorCode, PROTOCOL_VERSION, ProviderKind, Reply, ServerFrame,
-    WebCdpNavAction, WebControlHolder,
+    ClientFrame, Command, ErrorCode, PROTOCOL_VERSION, ServerFrame, WebCdpNavAction,
 };
 use mesh_transport::{Channel, Dialer, Endpoint, MeshDialer};
 use tokio::time::timeout;
@@ -71,8 +70,7 @@ async fn ahead_since_seq_receives_explicit_stream_resync_frame() -> Result<(), S
 }
 
 #[tokio::test]
-async fn web_control_and_owned_cdp_enforce_ownership_and_block_sensitive_upload()
--> Result<(), String> {
+async fn owned_cdp_enforces_ownership_and_blocks_sensitive_upload() -> Result<(), String> {
     let data = TempDir::create()?;
     let work = TempDir::create()?;
     std::fs::write(work.path().join(".env"), "SECRET=1").map_err(|e| e.to_string())?;
@@ -82,29 +80,7 @@ async fn web_control_and_owned_cdp_enforce_ownership_and_block_sensitive_upload(
     let (pool, _) = running.connect("e2e-web").await?;
     let session_id = create_session(&pool, "e2e-web", work.path()).await?;
 
-    // 1. WebControlGet / WebControlSet 正常切换 AI <-> Human 控制权。
-    let initial = rpc_expect!(
-        &pool,
-        "e2e-web",
-        Command::WebControlGet {
-            session_id: session_id.clone(),
-        },
-        Reply::WebControl(c) => c
-    );
-    assert_eq!(initial.holder, WebControlHolder::Ai);
-
-    let taken = rpc_expect!(
-        &pool,
-        "e2e-web",
-        Command::WebControlSet {
-            session_id: session_id.clone(),
-            holder: WebControlHolder::Human,
-        },
-        Reply::WebControl(c) => c
-    );
-    assert_eq!(taken.holder, WebControlHolder::Human);
-
-    // 2. 未附着标签的 CDP 控制指令全部走 cdp_*_owned 并显式拒绝。
+    // 1. 未附着标签的 CDP 控制指令全部走 cdp_*_owned 并显式拒绝。
     for cmd in [
         Command::WebCdpResize {
             tab_id: "unattached-tab".into(),
@@ -185,19 +161,7 @@ async fn web_control_and_owned_cdp_enforce_ownership_and_block_sensitive_upload(
         );
     }
 
-    // 4. 另起一活跃会话 B：在会话 A 持有人机锁期间，会话 B 禁止关闭共享浏览器。
-    let other_session = create_session(&pool, "e2e-web", work.path()).await?;
-    pairing::assert_remote_code(
-        &pool,
-        "e2e-web",
-        Command::WebBrowserClose {
-            session_id: other_session.clone(),
-        },
-        ErrorCode::InvalidInput,
-    )
-    .await?;
-
-    // 5. 归档会话后，WebControlSet / WebBrowserClose / WebCdpCloseTab 均须返回 SessionArchived。
+    // 3. 归档会话后，WebBrowserClose / WebCdpCloseTab 均须返回 SessionArchived。
     let _ = rpc(
         &pool,
         "e2e-web",
@@ -208,10 +172,6 @@ async fn web_control_and_owned_cdp_enforce_ownership_and_block_sensitive_upload(
     )
     .await?;
     for archived_cmd in [
-        Command::WebControlSet {
-            session_id: session_id.clone(),
-            holder: WebControlHolder::Human,
-        },
         Command::WebBrowserClose {
             session_id: session_id.clone(),
         },
@@ -231,82 +191,15 @@ async fn web_control_and_owned_cdp_enforce_ownership_and_block_sensitive_upload(
 }
 
 #[tokio::test]
-async fn parent_child_web_control_shares_root_lock_and_proxy_blocks_cross_session()
--> Result<(), String> {
-    use mesh_protocol::{PermissionMode, Session, SessionStatus};
-    use mesh_server::storage::SqliteStore;
+async fn cdp_proxy_blocks_cross_session_and_uses_token_file() -> Result<(), String> {
     use mesh_server::workspace::{WebCdpProxy, WebPreviewManager};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
     let data = TempDir::create()?;
     let parent_id = "sess-parent-web";
-    let child_id = "sess-child-web";
-    {
-        let store = SqliteStore::open(data.path())
-            .await
-            .map_err(|e| e.to_string())?;
-        for (id, parent) in [(parent_id, None), (child_id, Some(parent_id))] {
-            store
-                .save_session(&Session {
-                    id: id.into(),
-                    title: id.into(),
-                    provider: ProviderKind::Mock,
-                    model: "mock-fast".into(),
-                    effort: None,
-                    fast: false,
-                    thinking: false,
-                    context_tier: None,
-                    agent_models: Default::default(),
-                    cwd: None,
-                    permission: PermissionMode::Auto,
-                    status: SessionStatus::Idle,
-                    external_id: None,
-                    parent_id: parent.map(str::to_owned),
-                    archived: false,
-                    unread: false,
-                    pinned_at: None,
-                    context_used: None,
-                    context_limit: 0,
-                    auto_compact_threshold: None,
-                    process_alive: false,
-                    pending_summary: None,
-                    created_at: 100,
-                    updated_at: 100,
-                })
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-    }
 
-    let mut running = Running::boot(data.path()).await?;
-    let (pool, _) = running.connect("e2e-web-pc").await?;
-
-    // 1. 子会话置人机锁必须归一化到根父会话，父会话查询同步看到 Human 且 session_id 指向根会话。
-    let child_set = rpc_expect!(
-        &pool,
-        "e2e-web-pc",
-        Command::WebControlSet {
-            session_id: child_id.into(),
-            holder: WebControlHolder::Human,
-        },
-        Reply::WebControl(c) => c
-    );
-    assert_eq!(child_set.session_id, parent_id);
-    assert_eq!(child_set.holder, WebControlHolder::Human);
-
-    let parent_get = rpc_expect!(
-        &pool,
-        "e2e-web-pc",
-        Command::WebControlGet {
-            session_id: parent_id.into(),
-        },
-        Reply::WebControl(c) => c
-    );
-    assert_eq!(parent_get.session_id, parent_id);
-    assert_eq!(parent_get.holder, WebControlHolder::Human);
-
-    // 2. WebCdpProxy 跨会话 WS 握手拒绝、非法 target_id 拒绝、令牌吊销与无明文 argv 令牌文件。
+    // WebCdpProxy 跨会话 WS 握手拒绝、令牌吊销与无明文 argv 令牌文件。
     let (tx, _) = tokio::sync::broadcast::channel(8);
     let mgr = WebPreviewManager::new(data.path().to_path_buf(), tx);
     let proxy = WebCdpProxy::start(mgr.clone())
@@ -371,7 +264,5 @@ async fn parent_child_web_control_shares_root_lock_and_proxy_blocks_cross_sessio
     proxy.cleanup_all_tokens();
     proxy.shutdown_handle().notify_waiters();
     mgr.shutdown_all().await;
-    let _ = pool.disconnect("e2e-web-pc").await;
-    running.shutdown();
     Ok(())
 }

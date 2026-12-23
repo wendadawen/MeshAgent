@@ -10,9 +10,7 @@ use crate::model::{
     ApprovalDecision, ApprovalRequest, DecisionActor, ImageAttachment, ProviderKind,
     QuestionRequest, QueuedMessage, Session, TurnUsage,
 };
-use crate::workspace::{
-    WebControlState, WebDialogKind, WebFileChooserMode, WebPointerAction, WebSelectOption,
-};
+use crate::workspace::{WebDialogKind, WebFileChooserMode, WebPointerAction, WebSelectOption};
 
 /// 带全局单调递增序号的事件信封（客户端断线重连后凭 `seq` 精确补齐不漏消息）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,8 +209,6 @@ pub enum Event {
         #[cfg_attr(test, ts(type = "number", optional))]
         frame_id: Option<u64>,
     },
-    /// 会话网页控制权锁状态变更（`seq = 0` 瞬态帧）。
-    WebControlChanged { state: WebControlState },
     /// AI 正在远程操作网页的轻量光标位置事件（`seq = 0` 瞬态帧）。
     WebAgentPointer {
         tab_id: String,
