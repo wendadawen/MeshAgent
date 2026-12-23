@@ -11,6 +11,7 @@ import {
 import { useSession } from "../../state/selectors";
 import type { Part } from "../../state/types";
 import { openWorkspaceFile } from "../../state/ui";
+import { releaseChatStick } from "./chatScrollInput";
 import styles from "./TurnChangesBar.module.css";
 
 const EDIT_TOOL_RE =
@@ -264,7 +265,10 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
         type="button"
         className={styles.head}
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        onClick={(e) => {
+          if (!open) releaseChatStick(e.currentTarget);
+          setOpen((v) => !v);
+        }}
       >
         <Icon name="branch" size={14} className={styles.ico} />
         <span className={styles.label}>修改了 {summary.files.length} 个文件</span>

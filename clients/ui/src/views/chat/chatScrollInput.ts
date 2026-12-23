@@ -2,8 +2,15 @@
 import { distBottom, type ChatScrollState } from "./chatWindow";
 
 export const NEAR_BOTTOM = 90;
-/** 唤醒卡展开时冒泡，取消当前帧贴底，避免增高把卡片拉出视口。 */
+/** 折叠块展开时冒泡，避免增高触发贴底把刚展开的内容顶出视口上方。 */
 export const CHAT_RELEASE_STICK_EVENT = "mesh:release-stick";
+
+/** 通知所属对话滚动容器释放本轮贴底，防止点击展开折叠块后被自动拽到底部。 */
+export function releaseChatStick(target: EventTarget | null) {
+  if (target instanceof HTMLElement) {
+    target.dispatchEvent(new CustomEvent(CHAT_RELEASE_STICK_EVENT, { bubbles: true }));
+  }
+}
 
 export function bindChatScrollInput(
   el: HTMLDivElement,
@@ -14,6 +21,7 @@ export function bindChatScrollInput(
     syncWindowTop: (box: HTMLDivElement) => void;
     followBottom: (box: HTMLDivElement) => void;
     settleJump: (box: HTMLDivElement) => void;
+    onExpandSettled: (box: HTMLDivElement) => void;
   },
 ) {
   const ac = new AbortController();
@@ -87,6 +95,8 @@ export function bindChatScrollInput(
       s.skipRaf = window.requestAnimationFrame(() => {
         s.skipRaf = null;
         s.skipPin = false;
+        // 展开长卡片若确实把内容顶出视口底部，正式释放贴底态，防止后续流式/计时器重排把展开内容拽飞。
+        handlers.onExpandSettled(el);
       });
     });
   };

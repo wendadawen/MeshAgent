@@ -276,7 +276,10 @@ export function useChatScroll(options: ChatScrollOptions) {
       return;
     }
     s.opened = true;
-    if (activeMatchKey && rawFocusIdx !== null) return;
+    if (activeMatchKey && rawFocusIdx !== null) {
+      s.stick = false;
+      return;
+    }
     if (measureEntryHeights(area, s.heights)) s.heightsVersion += 1;
     const saved = savedInitRef.current;
     savedInitRef.current = null;
@@ -289,7 +292,7 @@ export function useChatScroll(options: ChatScrollOptions) {
       s.viewAnchor = s.stick ? null : captureViewportAnchor(box, area);
       setPill(s.stick ? "none" : distance > SHOW_JUMP ? "jump" : "none");
       if (box.scrollTop <= TOP_LOAD_THRESHOLD) act.suppressTopBriefly();
-      act.syncWindowTop(box, { force: true });
+      act.syncWindowTop(box);
       return;
     }
     act.alignToAnchor(box, resolveAnchor(area, null));
@@ -306,7 +309,7 @@ export function useChatScroll(options: ChatScrollOptions) {
     narrow,
   ]);
 
-  // 搜索定位：仅在选中匹配项切换且目标条目已加载时滚动，不在流式更新 entries 时把用户拽回。
+  // 搜索定位：等待目标条目真实挂载后再一次性居中定位，避免先按估算坐标瞬移歪掉或未挂载就提前消费命中。
   useEffect(() => {
     if (notificationTarget) return;
     if (!activeMatchKey) {
@@ -319,18 +322,23 @@ export function useChatScroll(options: ChatScrollOptions) {
       `[data-entry-key="${escAttr(activeMatchKey)}"]`,
     );
     const box = scroll.current;
-    if (!targetNode && !(box && entries.length > CHAT_VIRTUAL_THRESHOLD)) return;
+    if (!targetNode) return;
     s.lastMatchKey = activeMatchKey;
     s.jumping = s.stick = false;
     act.suppressTopBriefly();
-    if (box && entries.length > CHAT_VIRTUAL_THRESHOLD) {
-      const top = Math.max(0, (act.getOffsets().offsets[rawFocusIdx] ?? 0) - box.clientHeight / 2);
-      act.setProgrammaticScroll(box, top);
-      act.syncWindowTop(box);
-      s.viewAnchor = captureViewportAnchor(box, flow.current);
+    if (box) {
+      const boxRect = box.getBoundingClientRect();
+      const targetRect = targetNode.getBoundingClientRect();
+      if (boxRect.height > 0 && targetRect.height > 0) {
+        const delta = targetRect.top - boxRect.top - (boxRect.height - targetRect.height) / 2;
+        act.setProgrammaticScroll(box, box.scrollTop + delta);
+        s.viewAnchor = captureViewportAnchor(box, flow.current);
+        act.syncWindowTop(box);
+        return;
+      }
     }
-    targetNode?.scrollIntoView?.({ block: "center", behavior: "smooth" });
-  }, [activeMatchKey, rawFocusIdx, entries, notificationTarget]);
+    targetNode.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  }, [activeMatchKey, rawFocusIdx, entries, range.start, range.end, notificationTarget]);
 
   // 向上翻页补齐更早消息时的位置补偿。
   useLayoutEffect(() => {
@@ -421,8 +429,9 @@ export function useChatScroll(options: ChatScrollOptions) {
         const freshAnchor = captureViewportAnchor(box, flow.current);
         if (freshAnchor) s.viewAnchor = freshAnchor;
       }
+      // 尚未完成首屏定位前只同步视口高度，绝不用初始 scrollTop=0 覆盖已恢复的记忆坐标。
       const top = Math.round(box.scrollTop);
-      setWin((w) => (w.vh === ch ? w : { ...w, vh: ch, top }));
+      setWin((w) => (w.vh === ch ? w : s.opened ? { ...w, vh: ch, top } : { ...w, vh: ch }));
     };
     if (el) {
       act.syncMetrics(el);
@@ -474,6 +483,16 @@ export function useChatScroll(options: ChatScrollOptions) {
         },
         followBottom: act.followBottom,
         settleJump: act.settleJump,
+        onExpandSettled: (box) => {
+          if (!s.stick) return;
+          const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
+          if (dist > BOTTOM_EPSILON) {
+            s.stick = false;
+            s.viewAnchor = captureViewportAnchor(box, flow.current);
+            if (dist > SHOW_JUMP) setPill((p) => (p === "none" ? "jump" : p));
+            act.syncWindowTop(box);
+          }
+        },
       });
     return () => {
       offResume();
@@ -495,6 +514,8 @@ export function useChatScroll(options: ChatScrollOptions) {
         forgetScrollPosition(key);
         return;
       }
+      // 容器已被隐藏折成 0 高度时保留已有阅读记录，避免把历史定位覆盖成 0。
+      if (box.clientHeight <= 0 && box.scrollTop === 0) return;
       rememberScrollPosition(key, captureSavedScrollPosition(box, flow.current));
     },
     [],

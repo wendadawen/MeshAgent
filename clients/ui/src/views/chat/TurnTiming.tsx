@@ -1,6 +1,6 @@
 // 单轮性能触发器与精简遥测卡片：突出 TTFT / TPS 与输入、输出、缓存命中率，按需展示逐次推理明细。
 
-import { memo, type ReactNode } from "react";
+import { memo, type MouseEvent, type ReactNode } from "react";
 import { Icon } from "../../components/Icon";
 import {
   clock,
@@ -27,7 +27,7 @@ export const TurnTimingTrigger = memo(function TurnTimingTrigger(props: {
   open: boolean;
   tone?: "default" | "error";
   title?: string;
-  onToggle: () => void;
+  onToggle: (e: MouseEvent<HTMLButtonElement>) => void;
 }) {
   const cls = [
     styles.trigger,

@@ -8,7 +8,6 @@ import {
   captureViewportAnchor,
   CHAT_VIRTUAL_THRESHOLD,
   computeChatWindow,
-  distBottom,
   sameWindowIndices,
   type ChatScrollOptions,
   type ChatScrollState,
@@ -44,12 +43,14 @@ export function cancelScrollRafs(s: ChatScrollState) {
   if (s.followRaf !== null) window.cancelAnimationFrame(s.followRaf);
   if (s.windowRaf !== null) window.cancelAnimationFrame(s.windowRaf);
   if (s.resizeRaf !== null) window.cancelAnimationFrame(s.resizeRaf);
+  if (s.skipRaf !== null) window.cancelAnimationFrame(s.skipRaf);
   if (s.suppressTopRaf !== null) window.cancelAnimationFrame(s.suppressTopRaf);
   if (s.suppressFollowRaf !== null) window.cancelAnimationFrame(s.suppressFollowRaf);
   if (s.jumpTimer !== null) window.clearTimeout(s.jumpTimer);
   s.followRaf =
     s.windowRaf =
     s.resizeRaf =
+    s.skipRaf =
     s.suppressTopRaf =
     s.suppressFollowRaf =
     s.jumpTimer =
@@ -270,16 +271,21 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     }
   };
 
-  /** 用户在贴底或近底区域（未达「回到底部」阈值）主动发消息时恢复贴底跟随并连续两帧滚到底部；远距翻看历史时不打断阅读。 */
   const followOnSend = () => {
     const cur = scrollRef.current;
-    if (!s.stick && (!cur || distBottom(cur) > SHOW_JUMP)) return;
+    // 用户主动发出新消息时始终切回底部跟随，避免从长回复开头或上文追问后看不见刚发出的消息与回复。
+    if (s.skipRaf !== null) {
+      window.cancelAnimationFrame(s.skipRaf);
+      s.skipRaf = null;
+    }
     Object.assign(s, {
       stick: true,
       jumping: false,
       skipPin: false,
       suppressFollow: false,
       touch: "idle",
+      touchY: null,
+      touchStartTop: null,
       viewAnchor: null,
     });
     if (s.focusKey) {
@@ -287,6 +293,10 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     }
     setPill("none");
     forgetScrollPosition(optsRef.current.memoryKey);
+    // 若虚拟窗口尚未覆盖尾部，先触发切窗挂载尾条再贴底，消除先闪一整屏空白垫片再二次跳动。
+    if (cur && optsRef.current.entries.length > CHAT_VIRTUAL_THRESHOLD) {
+      syncWindowTop(cur, { force: true });
+    }
     if (s.followRaf !== null) window.cancelAnimationFrame(s.followRaf);
     s.followRaf = window.requestAnimationFrame(() => {
       const box = scrollRef.current;
@@ -304,7 +314,11 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
 
   const jump = () => {
     const el = scrollRef.current;
-    Object.assign(s, { stick: true, jumping: true });
+    if (s.skipRaf !== null) {
+      window.cancelAnimationFrame(s.skipRaf);
+      s.skipRaf = null;
+    }
+    Object.assign(s, { stick: true, jumping: true, skipPin: false });
     if (s.focusKey) setWin((w) => ({ ...w, released: s.focusKey }));
     setPill("none");
     if (s.jumpTimer !== null) window.clearTimeout(s.jumpTimer);

@@ -70,7 +70,8 @@ export const escAttr = (v: string) =>
 
 export function resolveAnchor(area: HTMLDivElement, target: ScrollNotificationTarget | null) {
   const q = (sel: string, root: ParentNode = area) => root.querySelector<HTMLElement>(sel);
-  if (!target) return q("[data-needs-input]") ?? q("[data-reply-start]");
+  // 待审批/待提问已统一停靠在底部 DecisionDock，普通打开会话不再把流内灰色占位条顶到屏幕最顶边。
+  if (!target) return q("[data-reply-start]");
   if (target.kind === "approval" || target.kind === "question") {
     const exact = target.requestId
       ? q(`[data-request-id="${escAttr(target.requestId)}"][data-needs-input]`)
@@ -235,9 +236,8 @@ export function resolveChatWindow(params: {
     const nextEnd = wasAtTail && tailGap <= overscan ? n - 1 : Math.min(n - 1, prevRange.end);
     return buildRangeForBounds(prevRange.start, nextEnd, entries, heights, table);
   }
-  // 首次跨过虚拟化阈值或旧窗口已失效时，必须用实时滚动坐标而非滞后 winTop，避免被拽回顶部 0。
-  const targetTop = params.winChanged && prevValid ? params.winTop : params.liveScrollTop;
-  const next = computeChatWindow(entries, heights, targetTop, viewHeight, false, null, {
+  // 自由阅读切窗或首次跨过虚拟化阈值时统一以实时滚动坐标为基准，避免任何滞后 winTop 甩偏视口。
+  const next = computeChatWindow(entries, heights, params.liveScrollTop, viewHeight, false, null, {
     narrow,
     offsets: table,
   });

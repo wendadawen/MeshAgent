@@ -26,6 +26,7 @@ import { foldEvents } from "../../state/timeline";
 import type { Session } from "../../state/types";
 import { useNow } from "../hooks";
 import { ReadOnlyEntry } from "./CollabTurnBody";
+import { releaseChatStick } from "./chatScrollInput";
 import styles from "./Collaboration.module.css";
 
 const STATE_VIEW: Record<
@@ -184,7 +185,10 @@ function CollaborationPanel(props: { session: Session; childrenList: readonly Co
           type="button"
           className={styles.summary}
           aria-expanded={open}
-          onClick={() => setOpen((v) => !v)}
+          onClick={(e) => {
+            if (!open) releaseChatStick(e.currentTarget);
+            setOpen((v) => !v);
+          }}
         >
           <span className={styles.chev}>
             <Icon name={open ? "chevD" : "chevR"} size={13} />
@@ -243,7 +247,10 @@ function CollabListBody(props: {
           type="button"
           className={styles.historyToggle}
           aria-expanded={ctrl.showHistory}
-          onClick={() => ctrl.setShowHistory((v) => !v)}
+          onClick={(e) => {
+            if (!ctrl.showHistory) releaseChatStick(e.currentTarget);
+            ctrl.setShowHistory((v) => !v);
+          }}
         >
           <span className={styles.chev}>
             <Icon name={ctrl.showHistory ? "chevD" : "chevR"} size={12} />
@@ -342,7 +349,10 @@ const ChildRow = memo(function ChildRow(props: {
           type="button"
           className={styles.childBtn}
           aria-expanded={props.open}
-          onClick={() => props.onToggleChild(child.child_id)}
+          onClick={(e) => {
+            if (!props.open) releaseChatStick(e.currentTarget);
+            props.onToggleChild(child.child_id);
+          }}
         >
           <span className={styles.childTop}>
             <span className={styles.chev}>
@@ -475,7 +485,10 @@ const TurnRow = memo(function TurnRow(props: {
         type="button"
         className={styles.turnToggle}
         aria-expanded={props.open}
-        onClick={() => props.onToggleTurn(child.child_id, turn.turn_id)}
+        onClick={(e) => {
+          if (!props.open) releaseChatStick(e.currentTarget);
+          props.onToggleTurn(child.child_id, turn.turn_id);
+        }}
       >
         <span className={styles.chev}>
           <Icon name={props.open ? "chevD" : "chevR"} size={11} />

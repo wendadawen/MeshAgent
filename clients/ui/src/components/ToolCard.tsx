@@ -23,6 +23,13 @@ const COLORIZE_MAX_CHARS = 20_000;
 const COLORIZE_MAX_LINES = 400;
 const INLINE_DIFF_MAX_CHARS = 120_000;
 const MAX_RENDER_CHARS = 200_000;
+/** 通过标准 DOM 冒泡通知上层对话滚动容器释放贴底，保持 components 纯展示零跨层依赖。 */
+const RELEASE_STICK_EVENT = "mesh:release-stick";
+function releaseStick(target: EventTarget | null) {
+  if (target instanceof HTMLElement) {
+    target.dispatchEvent(new CustomEvent(RELEASE_STICK_EVENT, { bubbles: true }));
+  }
+}
 const UNIFIED_HUNK_RE = /^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@/m;
 const DIFF_GIT_HEADER_RE = /^diff --git /m;
 const UNIFIED_OLD_RE = /^--- /m;
@@ -236,7 +243,8 @@ export const ToolCard = memo(function ToolCard(props: {
         type="button"
         className={styles.head}
         aria-expanded={open}
-        onClick={() => {
+        onClick={(e) => {
+          if (!open) releaseStick(e.currentTarget);
           setOpen((v) => {
             if (v) setPreviewDismissed(true);
             return !v;
@@ -266,7 +274,8 @@ export const ToolCard = memo(function ToolCard(props: {
         <div
           className={styles.diffPreview}
           data-edit-diff-preview
-          onClick={() => {
+          onClick={(e) => {
+            releaseStick(e.currentTarget);
             setOpen(true);
             props.onToggle?.();
           }}
@@ -320,7 +329,14 @@ export const ToolCard = memo(function ToolCard(props: {
             </div>
           ) : null}
           {longCmd ? (
-            <button type="button" className={styles.more} onClick={() => setFullCmd((v) => !v)}>
+            <button
+              type="button"
+              className={styles.more}
+              onClick={(e) => {
+                if (!fullCmd) releaseStick(e.currentTarget);
+                setFullCmd((v) => !v);
+              }}
+            >
               {fullCmd ? "收起命令" : `展开完整命令 · ${command.length} 字`}
             </button>
           ) : null}
@@ -340,13 +356,14 @@ export const ToolCard = memo(function ToolCard(props: {
                 <button
                   type="button"
                   className={styles.more}
-                  onClick={() =>
+                  onClick={(e) => {
+                    if (canExpandMore) releaseStick(e.currentTarget);
                     setShownLimit((cur) => {
                       if (cur >= Math.min(output.length, MAX_RENDER_CHARS)) return PREVIEW_CHARS;
                       if (output.length <= COLORIZE_MAX_CHARS) return output.length;
                       return Math.min(output.length, MAX_RENDER_CHARS, cur + EXPAND_STEP_CHARS);
-                    })
-                  }
+                    });
+                  }}
                 >
                   {canExpandMore
                     ? output.length <= COLORIZE_MAX_CHARS
@@ -448,7 +465,10 @@ export const ToolGroup = memo(function ToolGroup(props: {
         type="button"
         className={styles.head}
         aria-expanded={expanded}
-        onClick={() => setExpanded((v) => !v)}
+        onClick={(e) => {
+          if (!expanded) releaseStick(e.currentTarget);
+          setExpanded((v) => !v);
+        }}
       >
         <span className={styles.icoSlot}>{status}</span>
         <span className={styles.groupTitle}>{title}</span>
@@ -464,7 +484,14 @@ export const ToolGroup = memo(function ToolGroup(props: {
           onScroll={expanded ? onScroll : undefined}
         >
           {!expanded && items.length > visible.length ? (
-            <button type="button" className={styles.groupHint} onClick={() => setExpanded(true)}>
+            <button
+              type="button"
+              className={styles.groupHint}
+              onClick={(e) => {
+                releaseStick(e.currentTarget);
+                setExpanded(true);
+              }}
+            >
               已折叠前 {items.length - visible.length} 项，点击展开全部
             </button>
           ) : null}

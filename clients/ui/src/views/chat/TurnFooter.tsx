@@ -1,6 +1,6 @@
 // 回合页脚：极简降噪呈现复制与耗时，历史回合桌面端悬停显现，性能详情与跨模型切换按需呈现。
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { send } from "../../state/actions";
@@ -22,6 +22,7 @@ import { copyText } from "../../state/ui";
 import { useNow, useScheduledText } from "../hooks";
 import layout from "../../components/layout.module.css";
 import styles from "./Flow.module.css";
+import { releaseChatStick } from "./chatScrollInput";
 import { TurnTiming, TurnTimingTrigger } from "./TurnTiming";
 
 /** 独立叶节点按相对时间真实跳变边界更新文案，杜绝时间戳变化波及回合页脚与整条会话流重绘。 */
@@ -89,7 +90,13 @@ export const TurnFooter = memo(function TurnFooter(props: {
   const live = turn.state === "live";
   const [detailOpen, setDetailOpen] = useState(false);
   const [errOpen, setErrOpen] = useState(false);
-  const toggleDetail = useCallback(() => setDetailOpen((v) => !v), []);
+  const toggleDetail = useCallback(
+    (e: MouseEvent<HTMLButtonElement>) => {
+      if (!detailOpen) releaseChatStick(e.currentTarget);
+      setDetailOpen((v) => !v);
+    },
+    [detailOpen],
+  );
   const [retrying, setRetrying] = useState(false);
   const retryingRef = useRef(false);
   const retryTokenRef = useRef(0);
@@ -223,7 +230,10 @@ export const TurnFooter = memo(function TurnFooter(props: {
               className={errOpen ? `${styles.err} ${styles.errOpen}` : styles.err}
               aria-expanded={errOpen}
               title={errMsg}
-              onClick={() => setErrOpen((v) => !v)}
+              onClick={(e) => {
+                if (!errOpen) releaseChatStick(e.currentTarget);
+                setErrOpen((v) => !v);
+              }}
             >
               {errMsg}
             </button>
@@ -255,7 +265,12 @@ export const TurnFooter = memo(function TurnFooter(props: {
         </div>
         {detailOpen && hasPartialTiming ? <TurnTiming turn={turn} modelLabel={modelText} /> : null}
         {disconnected && turn.error?.detail ? (
-          <details className={styles.errorDetail}>
+          <details
+            className={styles.errorDetail}
+            onToggle={(e) => {
+              if (e.currentTarget.open) releaseChatStick(e.currentTarget);
+            }}
+          >
             <summary>连接详情</summary>
             <div className={styles.errorDetailBody}>{turn.error.detail}</div>
           </details>

@@ -412,7 +412,7 @@ it("窄屏非对话页、自动滚动与系统修饰键不代人已读；当前�
   expect(readCalls()).toEqual([[{ type: "mark_session_read", session_id: "s1" }]]);
 });
 
-it("贴底发消息导致容器增高与钳制回退时保持贴底跟随；上翻看历史时发消息与流式绝不拉回", () => {
+it("贴底发消息导致容器增高与钳制回退时保持贴底跟随；上翻看历史时流式不拉回，主动发消息直达底部", () => {
   FakeResizeObserver.instances = [];
   vi.stubGlobal("ResizeObserver", FakeResizeObserver);
   const baseEvents: MeshEvent[] = [
@@ -463,9 +463,26 @@ it("贴底发消息导致容器增高与钳制回退时保持贴底跟随；上�
   );
   expect(box.scrollTop).toBe(1140);
 
-  // 上翻查看历史后，再次发消息与收到流式输出绝不把视角拉回底部。
+  // 上翻查看历史后，下方流式输出绝不把视角拉回底部，并浮现「查看新消息」。
   box.scrollTop = 260;
   fireEvent.scroll(box);
+  metrics.scrollHeight = 1780;
+  act(() =>
+    useMesh.setState({
+      timelines: {
+        s1: makeTl([
+          { type: "user_message", text: "贴底追问", images: [] },
+          { type: "text_delta", text: "流式回复中" },
+          { type: "text_delta", text: "，新增流式输出" },
+        ]),
+      },
+    }),
+  );
+  act(() => FakeResizeObserver.flush());
+  expect(box.scrollTop).toBe(260);
+  expect(screen.getByRole("button", { name: "查看新消息" })).toBeTruthy();
+
+  // 但用户主动发出新消息时，立即回到新底部并继续贴底跟随。
   fireEvent.change(input, { target: { value: "看历史时追问" } });
   fireEvent.keyDown(input, { key: "Enter", keyCode: 13 });
   metrics.scrollHeight = 1860;
@@ -475,6 +492,7 @@ it("贴底发消息导致容器增高与钳制回退时保持贴底跟随；上�
         s1: makeTl([
           { type: "user_message", text: "贴底追问", images: [] },
           { type: "text_delta", text: "流式回复中" },
+          { type: "text_delta", text: "，新增流式输出" },
           { type: "user_message", text: "看历史时追问", images: [] },
           { type: "text_delta", text: "新的流式回复" },
         ]),
@@ -482,8 +500,8 @@ it("贴底发消息导致容器增高与钳制回退时保持贴底跟随；上�
     }),
   );
   act(() => FakeResizeObserver.flush());
-  expect(box.scrollTop).toBe(260);
-  expect(screen.getByRole("button", { name: "查看新消息" })).toBeTruthy();
+  expect(box.scrollTop).toBe(1320);
+  expect(screen.queryByRole("button", { name: "查看新消息" })).toBeNull();
 });
 
 it("切回前台时当前会话未读，点顶栏返回按钮立即消读不残留绿点", () => {

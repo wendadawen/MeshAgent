@@ -134,7 +134,8 @@ export function canFollowBottom(
   const clamped =
     (grew && (dist <= bottomEpsilon || st >= minBottom)) || (shrank && dist <= bottomEpsilon);
   if (st + 1 < state.lastScrollTop && !clamped) return false;
-  if (dist <= bottomEpsilon && !clamped) return false;
+  // 贴底态下只要距底超过 1px 即立刻追平，绝不用 36px 脱底容差吞掉单行新字、页脚或输入框增高。
+  if (dist <= 1 && !clamped) return false;
   return true;
 }
 

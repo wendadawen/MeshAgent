@@ -1,10 +1,19 @@
-// 阅读上文防跳动回归：覆盖尾部新消息、跨 24 条虚拟化阈值、下方回合折叠夹底、缩高防双扣与轻甩防反手钉底。
+// 阅读与定位防跳动回归：覆盖尾部新消息、跨虚拟化阈值、折叠夹底、跨帧回合收尾、微幅跟底、发信回底、折叠展开与搜索居中。
 
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { makeSession } from "../src/bridge/mockData";
+import { ingest, useMesh } from "../src/state/store";
+import { foldEvents } from "../src/state/timeline";
 import type { Entry } from "../src/state/types";
-import { alignToViewportAnchor, captureViewportAnchor } from "../src/views/chat/chatWindow";
+import { releaseChatStick } from "../src/views/chat/chatScrollInput";
+import {
+  alignToViewportAnchor,
+  captureViewportAnchor,
+  resolveAnchor,
+} from "../src/views/chat/chatWindow";
 import { useChatScroll } from "../src/views/chat/useChatScroll";
+import { resetMeshState, testTurnFinished } from "./fixtures/domain";
 
 afterEach(() => {
   cleanup();
@@ -22,7 +31,7 @@ function makeEntries(count: number): Entry[] {
   }));
 }
 
-function Harness(props: { entries: Entry[]; lastSeq: number }) {
+function Harness(props: { entries: Entry[]; lastSeq: number; activeMatchKey?: string | null }) {
   const ctrl = useChatScroll({
     entries: props.entries,
     firstSeq: props.entries.length > 0 ? 1 : null,
@@ -31,6 +40,7 @@ function Harness(props: { entries: Entry[]; lastSeq: number }) {
     hasMore: false,
     loadingMore: false,
     visible: true,
+    activeMatchKey: props.activeMatchKey ?? null,
     onLoadEarlier: () => undefined,
   });
   const visible = props.entries.slice(ctrl.range.start, ctrl.range.end + 1);
@@ -40,6 +50,7 @@ function Harness(props: { entries: Entry[]; lastSeq: number }) {
       data-start={ctrl.range.start}
       data-end={ctrl.range.end}
       data-top-px={ctrl.range.topPx}
+      data-away={ctrl.away ? "1" : "0"}
       ref={ctrl.scroll}
       onScroll={ctrl.onScroll}
     >
@@ -53,6 +64,9 @@ function Harness(props: { entries: Entry[]; lastSeq: number }) {
         {ctrl.range.bottomPx > 0 ? <div ref={ctrl.bottomSpacerRef} /> : null}
       </div>
       <div ref={ctrl.dock} />
+      <button type="button" data-testid="send" onClick={ctrl.followOnSend}>
+        send
+      </button>
     </div>
   );
 }
@@ -257,5 +271,157 @@ describe("阅读上文时下方跑任务与新消息防跳动", () => {
     box.scrollTop = 1092;
     fireEvent.touchEnd(window);
     expect(box.scrollTop).toBe(1092);
+  });
+
+  it("实时流里 session_updated(idle) 与 turn_finished 跨帧到达时，绝不误把时间线标成未加载重拉丢历史", () => {
+    const running = makeSession({
+      id: "s1",
+      title: "跨帧收尾",
+      provider: "agy",
+      model: "gemini-2.5-pro",
+      status: "running",
+    });
+    const idle = makeSession({
+      id: "s1",
+      title: "跨帧收尾",
+      provider: "agy",
+      model: "gemini-2.5-pro",
+      status: "idle",
+    });
+    const tl = {
+      ...foldEvents([
+        {
+          session_id: "s1",
+          seq: 1,
+          ts: 1000,
+          event: { type: "user_message", text: "很早的历史消息", images: [] },
+        },
+        {
+          session_id: "s1",
+          seq: 2,
+          ts: 1001,
+          event: { type: "turn_started", turn_id: "t1", kind: "chat" },
+        },
+        {
+          session_id: "s1",
+          seq: 3,
+          ts: 1002,
+          event: { type: "text_delta", text: "正在输出" },
+        },
+      ]),
+      loaded: true,
+    };
+    resetMeshState({
+      hubId: "h1",
+      activeId: "s1",
+      sessions: [running],
+      timelines: { s1: tl },
+    });
+
+    // 帧 1：后端先广播 session_updated(idle)，此时 turn_finished 尚未到达。
+    ingest([
+      { session_id: "s1", seq: 4, ts: 1003, event: { type: "session_updated", session: idle } },
+    ]);
+    const mid = useMesh.getState().timelines.s1;
+    expect(mid?.loaded).toBe(true);
+    expect(mid?.entries).toHaveLength(2);
+
+    // 帧 2：紧接着广播 turn_finished，自然收口且保留所有已加载上文。
+    ingest([{ session_id: "s1", seq: 5, ts: 1004, event: testTurnFinished("t1", true) }]);
+    const done = useMesh.getState().timelines.s1;
+    expect(done?.loaded).toBe(true);
+    expect(done?.open).toBeNull();
+    expect(done?.entries).toHaveLength(2);
+  });
+
+  it("贴底态单行流式增高（≤36px）立刻追平，不再被脱底容差吞掉截断最后一行", () => {
+    const geo = createGeometry(600);
+    for (let i = 0; i < 8; i += 1) geo.setHeight(`e-${i}`, 160, false);
+    const view = render(<Harness entries={makeEntries(8)} lastSeq={8} />);
+    const box = view.getByTestId("scroll") as HTMLDivElement;
+    expect(box.scrollTop).toBe(8 * 160 - 600);
+
+    // 模拟单行吐字仅增高 20px（小于 36px 容差），必须立即跟底到新底边。
+    geo.setHeight("e-7", 180, true);
+    geo.flush();
+    expect(box.scrollTop).toBe(7 * 160 + 180 - 600);
+  });
+
+  it("长虚拟列表上翻看历史时主动发消息，立即切窗挂载尾部并直达最新底部", () => {
+    const geo = createGeometry(600);
+    for (let i = 0; i < 61; i += 1) geo.setHeight(`e-${i}`, 320, false);
+    const view = render(<Harness entries={makeEntries(60)} lastSeq={60} />);
+    const box = view.getByTestId("scroll") as HTMLDivElement;
+
+    // 上翻到 e-15 阅读历史（距底远超 400px，尾部条目已卸载）。
+    geo.scrollTo(box, 15 * 320);
+    expect(Number(box.dataset.end)).toBeLessThan(59);
+
+    // 主动发送新消息：切回尾部窗口并贴底，绝不把新消息留在屏外。
+    fireEvent.click(view.getByTestId("send"));
+    view.rerender(<Harness entries={makeEntries(61)} lastSeq={61} />);
+    geo.flush();
+    geo.flush();
+
+    expect(Number(box.dataset.end)).toBe(60);
+    expect(box.scrollTop).toBe(box.scrollHeight - box.clientHeight);
+    expect(box.dataset.away).toBe("0");
+  });
+
+  it("底部展开长折叠卡片时先稳住视口，2 帧后正式释放贴底，后续流式不再把卡片拽飞", () => {
+    const geo = createGeometry(600);
+    for (let i = 0; i < 10; i += 1) geo.setHeight(`e-${i}`, 160, false);
+    const view = render(<Harness entries={makeEntries(10)} lastSeq={10} />);
+    const box = view.getByTestId("scroll") as HTMLDivElement;
+    const beforeTop = box.scrollTop;
+    expect(beforeTop).toBe(1000);
+
+    // 点击最后一条内的折叠卡片展开 740px：冒泡释放贴底，展开期间与 2 帧后均不拉回底部。
+    const tailNode = box.querySelector<HTMLElement>('[data-entry-key="e-9"]');
+    expect(tailNode).toBeTruthy();
+    act(() => releaseChatStick(tailNode));
+    geo.setHeight("e-9", 900, true);
+    geo.flush();
+    geo.flush();
+    expect(box.scrollTop).toBe(beforeTop);
+
+    // 宽限期结束后下面继续来新消息，因为已正式解除贴底，视口仍停留在展开的卡片处。
+    geo.setHeight("e-10", 400, false);
+    view.rerender(<Harness entries={makeEntries(11)} lastSeq={11} />);
+    geo.flush();
+    expect(box.scrollTop).toBe(beforeTop);
+  });
+
+  it("普通打开会话不把流内待审批占位条顶到屏幕顶边，通知精准跳转仍定位对应卡片", () => {
+    const area = document.createElement("div");
+    const pending = document.createElement("div");
+    pending.setAttribute("data-needs-input", "true");
+    pending.setAttribute("data-request-id", "req-1");
+    area.append(pending);
+
+    expect(resolveAnchor(area, null)).toBeNull();
+    expect(resolveAnchor(area, { id: 1, kind: "approval", requestId: "req-1" })).toBe(pending);
+
+    const reply = document.createElement("div");
+    reply.setAttribute("data-reply-start", "true");
+    area.append(reply);
+    expect(resolveAnchor(area, null)).toBe(reply);
+  });
+
+  it("虚拟列表中搜索定位等待目标条目挂载后一次性居中，不被估算坐标甩偏或吞掉命中", () => {
+    const geo = createGeometry(600);
+    for (let i = 0; i < 60; i += 1) geo.setHeight(`e-${i}`, 320, false);
+    const entries = makeEntries(60);
+    const view = render(<Harness entries={entries} lastSeq={60} activeMatchKey={null} />);
+    const box = view.getByTestId("scroll") as HTMLDivElement;
+
+    // 切到远在上方的搜索命中 e-10：目标进入窗口并居中落位。
+    view.rerender(<Harness entries={entries} lastSeq={60} activeMatchKey="e-10" />);
+    geo.flush();
+
+    const target = box.querySelector<HTMLElement>('[data-entry-key="e-10"]');
+    expect(target).toBeTruthy();
+    const rect = target!.getBoundingClientRect();
+    expect(Math.abs(rect.top + rect.height / 2 - 300)).toBeLessThan(2);
   });
 });

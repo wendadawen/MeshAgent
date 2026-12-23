@@ -409,7 +409,6 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       sessionLoadGen,
     } = s;
     const bySession = new Map<string, EventEnvelope[]>();
-    const settledSessions = new Set<string>();
     const pushAlert = (
       sid: string,
       kind: Alert["kind"],
@@ -431,11 +430,6 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       if (ev.type === "session_updated") {
         if (batchSessions.upsert(ev.session)) {
           recordLocalSessionCreated(ev.session.id);
-        }
-        if (ev.session.status !== "running" && ev.session.status !== "waiting_approval") {
-          settledSessions.add(ev.session.id);
-        } else {
-          settledSessions.delete(ev.session.id);
         }
         const patched = patchCollabOnSessionUpdated(
           collabs,
@@ -542,15 +536,6 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       if (timelines === s.timelines) timelines = { ...timelines };
       timelines[id] = next;
       if (tl.loaded && !next.loaded) invalidatedAny = true;
-    }
-    // 元数据已明确进入非忙态但本地已加载时间线仍挂着未闭合回合时，自动标脏触发静默重拉对账。
-    for (const sid of settledSessions) {
-      const tl = timelines[sid];
-      if (tl?.loaded && tl.open !== null) {
-        if (timelines === s.timelines) timelines = { ...timelines };
-        timelines[sid] = { ...tl, loaded: false, loadingMore: false, loadEarlierFailed: false };
-        invalidatedAny = true;
-      }
     }
     if (invalidatedAny) sessionLoadGen += 1;
     if (bySession.size) timelines = pruneTimelines(timelines, s.activeId);

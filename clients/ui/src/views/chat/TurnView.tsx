@@ -20,6 +20,7 @@ import type { Part, ProviderKind, ToolPart, TurnEntry } from "../../state/types"
 import { openLightbox, writeClipboard } from "../../state/ui";
 import { useNow, useSmoothText } from "../hooks";
 import { UserMessage } from "./UserMessage";
+import { releaseChatStick } from "./chatScrollInput";
 import { TurnChangesBar } from "./TurnChangesBar";
 import { TurnFooter } from "./TurnFooter";
 import dockStyles from "./DecisionDock.module.css";
@@ -201,7 +202,10 @@ export const TurnView = memo(function TurnView(props: {
           aria-label={[expanded ? "收起执行过程" : "查看执行过程", summary?.title]
             .filter(Boolean)
             .join(" · ")}
-          onClick={() => setExpanded((v) => !v)}
+          onClick={(e) => {
+            if (!expanded) releaseChatStick(e.currentTarget);
+            setExpanded((v) => !v);
+          }}
         >
           <Icon name={expanded ? "chevD" : "chevR"} size={13} />
           <span>{expanded ? "收起执行过程" : (summary?.title ?? "查看执行过程")}</span>
@@ -455,7 +459,10 @@ const Thinking = memo(function Thinking(props: {
         type="button"
         className={styles.thinkHead}
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        onClick={(e) => {
+          if (!open) releaseChatStick(e.currentTarget);
+          setOpen((v) => !v);
+        }}
       >
         <Icon name="chevR" size={12} className={styles.chev} />
         思考过程

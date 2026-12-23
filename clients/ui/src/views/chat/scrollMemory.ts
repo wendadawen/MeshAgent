@@ -54,10 +54,13 @@ export function captureSavedScrollPosition(
   let anchorKey: string | null = null;
   let anchorOffset = 0;
   if (area) {
-    const boxTop = box.getBoundingClientRect().top;
+    const boxRect = box.getBoundingClientRect();
+    const boxTop = boxRect.top;
+    const boxBottom = boxRect.height > 0 ? boxRect.bottom : boxTop + box.clientHeight;
     for (const node of entryNodes(area)) {
       const rect = node.getBoundingClientRect();
       if (rect.bottom > boxTop + 1 && node.dataset.entryKey) {
+        if (boxBottom > boxTop && rect.top >= boxBottom) break;
         anchorKey = node.dataset.entryKey;
         anchorOffset = rect.top - boxTop;
         break;
