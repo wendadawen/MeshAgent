@@ -463,8 +463,10 @@ impl LiveSession {
             };
             (generation, emit)
         };
-        if let Some((rev, session)) = session_to_emit {
-            let _ = self.persist_snapshot(engine, rev, &session, None).await;
+        if let Some((rev, session)) = session_to_emit
+            && let Err(err) = self.persist_snapshot(engine, rev, &session, None).await
+        {
+            tracing::warn!(session_id = %session.id, "持久化驱动上线快照失败: {err}");
         }
         let engine = engine.clone();
         let live = Arc::clone(self);
@@ -514,8 +516,10 @@ impl LiveSession {
     /// 退役已摘除的驱动并立即持久化广播离线快照，返回是否真有驱动被回收。
     async fn retire_and_persist(&self, engine: &Engine, taken: TakenDriver, wait: bool) -> bool {
         let had_driver = taken.0.is_some();
-        if let Some((rev, session)) = retire_driver(taken, wait).await {
-            let _ = self.persist_snapshot(engine, rev, &session, None).await;
+        if let Some((rev, session)) = retire_driver(taken, wait).await
+            && let Err(err) = self.persist_snapshot(engine, rev, &session, None).await
+        {
+            tracing::warn!(session_id = %session.id, "持久化驱动离线快照失败: {err}");
         }
         had_driver
     }

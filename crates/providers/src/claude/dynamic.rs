@@ -185,15 +185,13 @@ pub(super) fn parse_initialize_models(init: &Value) -> Vec<ModelInfo> {
             continue;
         }
 
-        let is_haiku = key == "haiku" || key.contains("claude-haiku");
-        let (context_tiers, default_context_tier) = if has_1m && has_200k {
+        let is_haiku = super::is_claude_haiku_id(&key);
+        let (context_tiers, default_context_tier) = if !is_haiku && has_1m && has_200k {
             (vec!["200k".into(), "1m".into()], Some("200k".into()))
-        } else if has_1m {
+        } else if !is_haiku && has_1m {
             (vec!["200k".into(), "1m".into()], Some("1m".into()))
         } else if ctx_window > 0 && ctx_window < CONTEXT_WINDOW_1M_THRESHOLD {
             (vec!["200k".into()], Some("200k".into()))
-        } else if !is_haiku && supports_effort {
-            (vec!["200k".into(), "1m".into()], Some("200k".into()))
         } else {
             (Vec::new(), None)
         };
@@ -330,6 +328,20 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].context_tiers, vec!["200k"]);
         assert_eq!(models[0].default_context_tier.as_deref(), Some("200k"));
+
+        // 未声明 contextWindow 与 [1m] 的模型不应靠 supportsEffort 臆造 1M 选项。
+        let init_no_ctx = json!({
+            "models": [{
+                "value": "custom-model",
+                "displayName": "Custom",
+                "supportsEffort": true,
+                "supportedEffortLevels": ["high"]
+            }]
+        });
+        let no_ctx = parse_initialize_models(&init_no_ctx);
+        assert_eq!(no_ctx.len(), 1);
+        assert!(no_ctx[0].context_tiers.is_empty());
+        assert!(no_ctx[0].default_context_tier.is_none());
     }
 
     #[test]

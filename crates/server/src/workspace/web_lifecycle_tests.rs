@@ -186,19 +186,23 @@ async fn target_destroyed_syncs_clients_and_auto_shuts_down_empty_browser() {
         } if owner_id.is_empty()
     ));
 
-    // 宽限期过后自动发送 Browser.close 并优雅退出浏览器。
+    // 宽限期过后自动发送 Browser.close，优雅退出后广播清空事件并重置端口为 0。
     tokio::time::timeout(Duration::from_secs(3), close_notified.notified())
         .await
         .expect("zero-tab auto shutdown should call Browser.close");
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        if mgr.browser_status().await.is_ok_and(|info| info.port == 0) {
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "浏览器状态未清空");
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
+    let shutdown_env = tokio::time::timeout(Duration::from_secs(6), rx.recv())
+        .await
+        .expect("shutdown broadcast timeout")
+        .expect("shutdown recv");
+    assert!(matches!(
+        shutdown_env.event,
+        Event::WebTargetsChanged {
+            ref owner_id,
+            active_target_id: None
+        } if owner_id.is_empty()
+    ));
+    assert_eq!(mgr.browser_status().await.expect("status").port, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

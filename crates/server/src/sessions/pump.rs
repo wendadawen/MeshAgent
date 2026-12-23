@@ -221,8 +221,8 @@ async fn abort_pump(engine: &Engine, live: &LiveSession, generation: u64, err: S
         }
         changed && !state.queue.is_empty()
     };
-    if broadcast_held {
-        let _ = live.edit_queue(engine, |_| Ok(())).await;
+    if broadcast_held && let Err(err) = live.edit_queue(engine, |_| Ok(())).await {
+        tracing::warn!("事件泵异常中止时广播队列暂停态失败: {err}");
     }
     let offline = live.detach_driver_async().await;
     // 若原收尾已取走回合，绝不能再次发送 TurnFinished。
@@ -472,8 +472,8 @@ async fn commit_turn(
         };
         (collab_parent, finished, held_now && !state.queue.is_empty())
     };
-    if broadcast_held {
-        let _ = live.edit_queue(engine, |_| Ok(())).await;
+    if broadcast_held && let Err(err) = live.edit_queue(engine, |_| Ok(())).await {
+        tracing::warn!("回合收尾时广播队列暂停态失败: {err}");
     }
     let outcome = TurnOutcome {
         ok,

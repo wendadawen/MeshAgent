@@ -1,5 +1,6 @@
 //! 将 `Command` 分发到会话、目录、厂商、鉴权与存储。
 
+mod session;
 mod web;
 
 use std::path::PathBuf;
@@ -482,7 +483,10 @@ async fn dispatch_inner(
                 size_bytes,
             })
         }
-        other => Box::pin(web::dispatch_or_workspace(state, conn_id, other)).await,
+        other => match session::try_dispatch(state, conn_id, other).await? {
+            Ok(reply) => Ok(reply),
+            Err(remaining) => Box::pin(web::dispatch_or_workspace(state, conn_id, remaining)).await,
+        },
     }
 }
 

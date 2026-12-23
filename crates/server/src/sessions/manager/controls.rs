@@ -497,7 +497,8 @@ async fn control_locked(
             changed && !state.queue.is_empty()
         };
         if broadcast_held {
-            let _ = live.edit_queue(engine, |_| Ok(())).await;
+            super::queue_ops::broadcast_queue_state(engine, live, &session_id, "二段 Force Stop")
+                .await;
         }
         let _ = live.detach_driver_bounded(FORCE_STOP_WAIT_TIMEOUT).await;
         tracing::warn!(
@@ -524,7 +525,8 @@ async fn control_locked(
                 !state.queue.is_empty()
             };
             if held_user_queue {
-                let _ = live.edit_queue(engine, |_| Ok(())).await;
+                super::queue_ops::broadcast_queue_state(engine, live, &session_id, "停止打断")
+                    .await;
             }
         }
         Control::Promote(queue_id) => {
@@ -570,26 +572,25 @@ async fn control_locked(
             }
         };
         if let Some((qid, orig_pos)) = promoted_from {
-            let _ = live
-                .edit_queue(engine, |state| {
-                    if let Some(cur) = state.queue.iter().position(|item| item.id == qid)
-                        && cur != orig_pos
-                        && let Some(item) = state.queue.remove(cur)
-                    {
-                        let dest = orig_pos.min(state.queue.len());
-                        state.queue.insert(dest, item);
-                    }
-                    Ok(())
-                })
-                .await;
+            super::queue_ops::rollback_promoted_queue_item(
+                engine,
+                live,
+                &session_id,
+                &qid,
+                orig_pos,
+            )
+            .await;
         } else if restored_held_change {
-            let _ = live.edit_queue(engine, |_| Ok(())).await;
+            super::queue_ops::broadcast_queue_state(engine, live, &session_id, "打断失败恢复")
+                .await;
         }
-        if newly_paused {
-            let _ = engine
+        if newly_paused
+            && let Err(e) = engine
                 .store
                 .set_auto_continue_paused(&session_id, false)
-                .await;
+                .await
+        {
+            tracing::warn!(session_id, "打断失败后回滚自动续跑暂停标记失败: {e}");
         }
         return Err(err);
     }

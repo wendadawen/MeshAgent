@@ -166,8 +166,8 @@ impl WebPreviewManager {
                         break;
                     }
                 }
-                Err(_) => {
-                    remaining_empty = true;
+                Err(err) => {
+                    tracing::warn!(port, target_id = %safe_id, "关页后核实剩余标签失败: {err}");
                     break;
                 }
             }

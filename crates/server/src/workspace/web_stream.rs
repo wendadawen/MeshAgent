@@ -261,12 +261,28 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
             return None;
         }
         let Some(Value::String(data)) = val.pointer_mut("/result/data").map(Value::take) else {
+            self.consecutive_shot_errors = self.consecutive_shot_errors.saturating_add(1);
+            let first_err = *self.first_shot_error_at.get_or_insert_with(Instant::now);
+            if self.consecutive_shot_errors >= 3 {
+                tracing::warn!(
+                    tab_id = %self.ctx.tab_id,
+                    consecutive = self.consecutive_shot_errors,
+                    "CDP Page.captureScreenshot 连续返回空数据，停止补帧重试"
+                );
+                if self.last_frame_at.is_none() && first_err.elapsed() >= FIRST_FRAME_STALL_TIMEOUT
+                {
+                    return Some(CdpLoopExit::FrameUnavailable);
+                }
+                if self.last_frame_at.is_some() {
+                    self.has_hi_res = true;
+                    self.hi_res_motion_seq = self.motion_seq;
+                    return None;
+                }
+            }
             self.refine_deadline
                 .get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
             return None;
         };
-        self.consecutive_shot_errors = 0;
-        self.first_shot_error_at = None;
         if shot.hi_res && data.len() > MAX_HI_RES_WEBP_B64_BYTES {
             let Some(shot_id) = self
                 .send_cmd("Page.captureScreenshot", capture_screenshot_jpeg_params())
@@ -283,6 +299,8 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
             return None;
         }
         if data.len() <= MAX_CDP_FRAME_BYTES {
+            self.consecutive_shot_errors = 0;
+            self.first_shot_error_at = None;
             let settled_at = Instant::now();
             self.has_hi_res = true;
             self.hi_res_at = Some(settled_at);
@@ -299,6 +317,24 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                 },
             );
         } else {
+            self.consecutive_shot_errors = self.consecutive_shot_errors.saturating_add(1);
+            let first_err = *self.first_shot_error_at.get_or_insert_with(Instant::now);
+            if self.consecutive_shot_errors >= 3 {
+                tracing::warn!(
+                    tab_id = %self.ctx.tab_id,
+                    bytes = data.len(),
+                    "CDP 补帧截图持续超出 4 MiB 上限，停止补帧重试"
+                );
+                if self.last_frame_at.is_none() && first_err.elapsed() >= FIRST_FRAME_STALL_TIMEOUT
+                {
+                    return Some(CdpLoopExit::FrameUnavailable);
+                }
+                if self.last_frame_at.is_some() {
+                    self.has_hi_res = true;
+                    self.hi_res_motion_seq = self.motion_seq;
+                    return None;
+                }
+            }
             self.refine_deadline
                 .get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
         }

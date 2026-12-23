@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply};
 
-use crate::gateway::idempotency::run_detached;
 use crate::gateway::{AppState, workspace};
 use crate::workspace::web_dialog::validate_file_input_paths_async;
 use crate::workspace::{CdpControl, CdpViewport};
@@ -34,45 +33,6 @@ pub(super) async fn dispatch_or_workspace(
     command: Command,
 ) -> Result<Reply, ErrorPayload> {
     match command {
-        Command::SetFocus {
-            session_id,
-            active,
-            desktop,
-        } => {
-            state.focus.set(conn_id, session_id, active, desktop);
-            Ok(Reply::Ok)
-        }
-        Command::SearchSessions {
-            query,
-            include_archived,
-            limit,
-        } => {
-            let hits = state
-                .sessions
-                .search_sessions(&query, include_archived, limit)
-                .await?;
-            Ok(Reply::SearchSessions { hits })
-        }
-        Command::UpdateQueuedMessage {
-            session_id,
-            queue_id,
-            text,
-        } => {
-            run_detached(state, |s| async move {
-                s.sessions
-                    .update_queued_message(&session_id, &queue_id, &text)
-                    .await?;
-                Ok(Reply::Ok)
-            })
-            .await
-        }
-        Command::ResumeQueue { session_id } => {
-            run_detached(state, |s| async move {
-                s.sessions.resume_queue(&session_id).await?;
-                Ok(Reply::Ok)
-            })
-            .await
-        }
         Command::WebBrowserStatus => {
             Ok(Reply::WebBrowser(state.web_preview.browser_status().await?))
         }

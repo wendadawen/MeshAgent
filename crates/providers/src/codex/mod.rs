@@ -76,6 +76,10 @@ impl SessionDriver for CodexDriver {
         quota::probe_codex_quota(&self.quota_cache).await
     }
 
+    async fn invalidate_probe_caches(&self) {
+        self.quota_cache.clear();
+    }
+
     async fn open(
         &self,
         spec: SessionLaunchSpec,

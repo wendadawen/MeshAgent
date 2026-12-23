@@ -164,8 +164,11 @@ impl WebPreviewManager {
 
     async fn evict_tabs(&self, port: u16, evict_ids: Vec<String>) {
         for eid in evict_ids {
-            if cdp_close_tab(port, &eid).await.is_ok() {
-                crate::util::lock_unpoisoned(&self.quota).remove_tab(&eid);
+            match cdp_close_tab(port, &eid).await {
+                Ok(()) => crate::util::lock_unpoisoned(&self.quota).remove_tab(&eid),
+                Err(err) => {
+                    tracing::warn!(port, target_id = %eid, "配额回收关闭空闲标签页失败: {err}");
+                }
             }
         }
     }

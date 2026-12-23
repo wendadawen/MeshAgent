@@ -3,11 +3,48 @@
 use mesh_protocol::SessionSearchHit;
 
 use crate::sessions::SessionError;
-use crate::sessions::engine;
-use crate::sessions::live::is_busy;
+use crate::sessions::engine::{self, Engine};
+use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::manager::SessionManager;
 use crate::sessions::queue_state::QueueGate;
 use crate::sessions::turn::settle_after_turn;
+
+/// 广播当前队列状态（仅记录失败告警，不阻断主状态机推进）。
+pub(in crate::sessions) async fn broadcast_queue_state(
+    engine: &Engine,
+    live: &LiveSession,
+    session_id: &str,
+    ctx: &str,
+) {
+    if let Err(err) = live.edit_queue(engine, |_| Ok(())).await {
+        tracing::warn!(session_id, "{ctx}广播队列状态失败: {err}");
+    }
+}
+
+/// 打断失败后将已提升到队首的排队消息回滚回原位置，失败时显式记录告警。
+pub(in crate::sessions) async fn rollback_promoted_queue_item(
+    engine: &Engine,
+    live: &LiveSession,
+    session_id: &str,
+    qid: &str,
+    orig_pos: usize,
+) {
+    let res = live
+        .edit_queue(engine, |state| {
+            if let Some(cur) = state.queue.iter().position(|item| item.id == qid)
+                && cur != orig_pos
+                && let Some(item) = state.queue.remove(cur)
+            {
+                let dest = orig_pos.min(state.queue.len());
+                state.queue.insert(dest, item);
+            }
+            Ok(())
+        })
+        .await;
+    if let Err(err) = res {
+        tracing::warn!(session_id, "打断失败后回滚队列插队顺序失败: {err}");
+    }
+}
 
 impl SessionManager {
     /// 原地修改排队中尚未发送的消息正文（不改变原排队位置与已附加图片；已提升队首不可改）。

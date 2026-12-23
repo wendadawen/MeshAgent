@@ -264,41 +264,6 @@ async fn init_backfill(pool: &SqlitePool) -> Result<Option<BackfillState>, Store
         return Ok(None);
     }
 
-    // 兼容从 v0.8.18~v0.8.22 升级：若 FTS5 已有全量数据而映射表为空，毫秒级补齐 rowid 映射并清掉历史 turn:open。
-    let fts_has_rows: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_search_fts)")
-        .fetch_one(pool)
-        .await
-        .map_err(query_err)?;
-    let docs_has_rows: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_search_docs)")
-        .fetch_one(pool)
-        .await
-        .map_err(query_err)?;
-    let cursor_meta: Option<(String,)> = sqlx::query_as("SELECT value FROM meta WHERE key = ?1")
-        .bind(BACKFILL_CURSOR_KEY)
-        .fetch_optional(pool)
-        .await
-        .map_err(query_err)?;
-    if fts_has_rows != 0 && docs_has_rows == 0 && cursor_meta.is_none() {
-        let mut tx = pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(query_err)?;
-        sqlx::query("DELETE FROM session_search_fts WHERE source_key = 'turn:open'")
-            .execute(&mut *tx)
-            .await
-            .map_err(query_err)?;
-        sqlx::query(
-            "INSERT OR IGNORE INTO session_search_docs (doc_id, session_id, source_key) \
-             SELECT rowid, session_id, source_key FROM session_search_fts",
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(query_err)?;
-        mark_backfill_done_tx(&mut tx).await?;
-        tx.commit().await.map_err(query_err)?;
-        return Ok(None);
-    }
-
     let sessions: Vec<(String, String, String)> =
         sqlx::query_as("SELECT id, title, cwd FROM sessions WHERE parent_id IS NULL")
             .fetch_all(pool)
@@ -314,6 +279,11 @@ async fn init_backfill(pool: &SqlitePool) -> Result<Option<BackfillState>, Store
         return Ok(None);
     }
 
+    let cursor_meta: Option<(String,)> = sqlx::query_as("SELECT value FROM meta WHERE key = ?1")
+        .bind(BACKFILL_CURSOR_KEY)
+        .fetch_optional(pool)
+        .await
+        .map_err(query_err)?;
     let cursor = cursor_meta
         .and_then(|(v,)| v.parse::<i64>().ok())
         .unwrap_or(0);

@@ -114,6 +114,11 @@ impl SessionDriver for ClaudeDriver {
         quota::probe_claude_quota(&self.quota_cache, &self.init_cache).await
     }
 
+    async fn invalidate_probe_caches(&self) {
+        self.quota_cache.clear();
+        self.init_cache.clear();
+    }
+
     async fn open(
         &self,
         spec: SessionLaunchSpec,
@@ -134,6 +139,12 @@ fn find_claude_bin() -> Result<PathBuf, ProviderError> {
         .ok_or_else(|| ProviderError::Unavailable("未找到 Claude Code CLI (`claude`)".into()))
 }
 
+/// 判断模型 ID 是否属于 Haiku 系列（不支持 `[1m]` 上下文窗口后缀）。
+pub(super) fn is_claude_haiku_id(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    lower == "haiku" || lower.contains("claude-haiku")
+}
+
 /// 将基础模型 ID 与上下文窗口档位组合为 Claude CLI 接受的线缆模型名（如 `sonnet` / `sonnet[1m]`）。
 pub(super) fn claude_wire_model(model: &str, context_tier: Option<&str>) -> String {
     let trimmed = model.trim();
@@ -145,7 +156,7 @@ pub(super) fn claude_wire_model(model: &str, context_tier: Option<&str>) -> Stri
         .map(|(head, _)| head.trim())
         .unwrap_or(trimmed);
     let want_1m = context_tier.is_some_and(|t| t.trim().eq_ignore_ascii_case("1m"));
-    if want_1m && !base.eq_ignore_ascii_case("haiku") {
+    if want_1m && !is_claude_haiku_id(base) {
         format!("{base}[1m]")
     } else {
         base.to_owned()
@@ -172,6 +183,10 @@ mod tests {
         assert_eq!(claude_wire_model("opus[1m]", Some("200k")), "opus");
         assert_eq!(claude_wire_model("opus[1m]", Some("1m")), "opus[1m]");
         assert_eq!(claude_wire_model("haiku", Some("1m")), "haiku");
+        assert_eq!(
+            claude_wire_model("claude-haiku-4-5", Some("1m")),
+            "claude-haiku-4-5"
+        );
     }
 
     #[test]
