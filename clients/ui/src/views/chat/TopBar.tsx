@@ -5,8 +5,9 @@ import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { IconButton, ProgressBar } from "../../components/controls";
 import { Popover } from "../../components/overlays";
-import { rename, selectSession } from "../../state/actions";
+import { markSessionRead, rename, selectSession } from "../../state/actions";
 import { registerBackHandler } from "../../state/back";
+import { clearNotificationTarget } from "../../state/notificationTarget";
 import { formatResetIn, limit, tailPath, titleOf, tokens, VENDOR_NAME } from "../../state/format";
 import { useSession, useTriageSummary } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -115,6 +116,20 @@ export const TopBar = memo(
     const toggleInfo = useCallback(() => {
       setInfoOpen((v) => !v);
     }, []);
+    const markVisibleRead = useCallback(() => {
+      const s = useMesh.getState();
+      if (
+        s.mode !== "chat" ||
+        s.activeId !== session.id ||
+        (props.narrow && s.narrowView !== "chat") ||
+        s.dialog ||
+        s.lightbox
+      ) {
+        return;
+      }
+      if (s.notificationTarget) clearNotificationTarget();
+      void markSessionRead(session.id);
+    }, [session.id, props.narrow]);
 
     const triageChipCls =
       triage.topLevel === "waiting"
@@ -124,9 +139,15 @@ export const TopBar = memo(
           : `${styles.triageChip} ${styles.triageUnread}`;
 
     return (
-      <header className={styles.top}>
+      <header className={styles.top} onPointerDownCapture={markVisibleRead}>
         {props.narrow ? (
-          <IconButton title="返回" onClick={() => setNarrowView("list")}>
+          <IconButton
+            title="返回"
+            onClick={() => {
+              markVisibleRead();
+              setNarrowView("list");
+            }}
+          >
             <Icon name="back" />
           </IconButton>
         ) : props.collapsed ? (
@@ -141,7 +162,10 @@ export const TopBar = memo(
             className={styles.triagePill}
             title={`跳到下一待处理：${titleOf(triage.next.session)}`}
             aria-label={`待处理 ${triage.count}，跳到下一待处理会话`}
-            onClick={() => selectSession(triage.next!.session.id)}
+            onClick={() => {
+              markVisibleRead();
+              selectSession(triage.next!.session.id);
+            }}
           >
             <span className={triageChipCls}>
               <span className={styles.triageDot} aria-hidden="true" />
@@ -178,7 +202,10 @@ export const TopBar = memo(
               className={styles.ctx}
               title={parent ? `返回主会话：${titleOf(parent)}` : "返回主会话"}
               aria-label="返回主会话"
-              onClick={() => selectSession(session.parent_id!)}
+              onClick={() => {
+                markVisibleRead();
+                selectSession(session.parent_id!);
+              }}
             >
               <Icon name="back" size={12} />
               <span>{props.narrow ? "主会话" : "返回主会话"}</span>

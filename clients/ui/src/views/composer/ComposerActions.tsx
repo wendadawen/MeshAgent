@@ -27,9 +27,10 @@ export function sameComposerSession(a: Session | undefined, b: Session | undefin
   );
 }
 
-/** 停止/发送落盘后的 500ms 防误连击冷却锁（防止双击误发或停后同位误点发送）。 */
+/** 停止/发送落盘后的 500ms 防误连击冷却锁（防止双击误发、发送后误点原地停止钮或停后同位误点发送）。 */
 export function useActionCooldown(resetKey: string) {
   const [cooling, setCooling] = useState(false);
+  const coolingRef = useRef(false);
   const timerRef = useRef<number | null>(null);
 
   const clear = useCallback(() => {
@@ -37,6 +38,7 @@ export function useActionCooldown(resetKey: string) {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+    coolingRef.current = false;
     setCooling(false);
   }, []);
 
@@ -47,14 +49,18 @@ export function useActionCooldown(resetKey: string) {
 
   const trigger = useCallback(() => {
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    coolingRef.current = true;
     setCooling(true);
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
+      coolingRef.current = false;
       setCooling(false);
     }, ACTION_GUARD_MS);
   }, []);
 
-  return { cooling, trigger };
+  const isCooling = useCallback(() => coolingRef.current, []);
+
+  return { cooling, isCooling, trigger };
 }
 
 export const ComposerActions = memo(function ComposerActions(props: {
@@ -96,12 +102,8 @@ export const ComposerActions = memo(function ComposerActions(props: {
   const hint =
     canSteer && hasKeyboard && !archived
       ? sendKey === "enter"
-        ? steer
-          ? `Enter 插话 · ${modLabel}Enter 排队`
-          : `Enter 排队 · ${modLabel}Enter 插话`
-        : steer
-          ? `${modLabel}Enter 插话 · ⇧${modLabel}Enter 排队`
-          : `${modLabel}Enter 排队 · ⇧${modLabel}Enter 插话`
+        ? `Enter 插话 · ${modLabel}Enter 排队`
+        : `${modLabel}Enter 插话 · ⇧${modLabel}Enter 排队`
       : null;
 
   return (
@@ -111,7 +113,7 @@ export const ComposerActions = memo(function ComposerActions(props: {
         <button
           type="button"
           className={styles.stop}
-          disabled={!interactive || stopCooling}
+          disabled={!interactive || stopCooling || sendCooling}
           aria-label="停止当前执行"
           title="停止当前执行（Esc）"
           onMouseDown={(e) => {

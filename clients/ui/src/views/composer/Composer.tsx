@@ -29,6 +29,7 @@ import {
   FILE_MENTION_DRAG_MIME,
   insertToComposer,
   setDraft,
+  updateDraftImages,
 } from "../../state/ui";
 import { clamp, useDismiss, useDragSize } from "../hooks";
 import { Attachments } from "./ComposerParts";
@@ -86,15 +87,10 @@ export const Composer = memo(
     const [dropping, setDropping] = useState(false);
     const [modelOpen, setModelOpen] = useState(false);
     const [sending, setSending] = useState(false);
-    const [modeOverride, setModeOverride] = useState<"steer" | "queue" | null>(null);
     const [mention, setMention] = useState<MentionMatch | null>(null);
     const sendingRef = useRef(false);
-    const { cooling: stopCooling, trigger: triggerStopCooldown } = useActionCooldown(
-      `${sid}:${session.provider}`,
-    );
-    const { cooling: sendCooling, trigger: triggerSendCooldown } = useActionCooldown(
-      `${sid}:${session.provider}`,
-    );
+    const stopCooldown = useActionCooldown(`${sid}:${session.provider}`);
+    const sendCooldown = useActionCooldown(`${sid}:${session.provider}`);
     const lastSubmittedDraftRef = useRef<Draft | null>(null);
     const dragRafRef = useRef<number | null>(null);
     const dragPendingRef = useRef(0);
@@ -130,7 +126,7 @@ export const Composer = memo(
       (s) => s.providers.find((p) => p.kind === session.provider)?.native_steer,
     );
     const canSteer = Boolean(!props.start && nativeSteer && props.session?.status === "running");
-    const steer = canSteer && (modeOverride ? modeOverride === "steer" : true);
+    const steer = canSteer;
     const model = models.find((m) => m.id === activeModel);
     const shortModelName = model?.label ?? activeModel;
     const imagesOk = model?.supports_image ?? true;
@@ -149,16 +145,11 @@ export const Composer = memo(
 
     useEffect(() => {
       setModelOpen(false);
-      setModeOverride(null);
       setMention(null);
       lastSubmittedDraftRef.current = null;
       ime.reset();
       return ime.reset;
     }, [sid, ime.reset]);
-
-    useEffect(() => {
-      if (!canSteer && modeOverride !== null) setModeOverride(null);
-    }, [canSteer, modeOverride]);
 
     // 拖拽取消（如按 Escape 或切窗口）可能不触发目标元素的 dragleave/drop，全局监听确保高亮态复位。
     useEffect(() => {
@@ -226,7 +217,7 @@ export const Composer = memo(
     const canSend =
       !archived && interactive && ready && hasInput && (imagesOk || draftImages.length === 0);
     const submit = async (inline = steer, fromClick = false) => {
-      if (fromClick && sendCooling) return;
+      if (fromClick && sendCooldown.isCooling()) return;
       flushText(sid, input.current?.value ?? textRef.current, hubId);
       const current = draftOf(sid);
       const liveInput = current.text.trim().length > 0 || current.images.length > 0;
@@ -249,7 +240,7 @@ export const Composer = memo(
       // 仅拦同条草稿的重复连击；点击发送额外加 500ms 防双击保护，新输入的 Enter 提交不受阻。
       if (lastSubmittedDraftRef.current === current) return;
       lastSubmittedDraftRef.current = current;
-      if (fromClick) triggerSendCooldown();
+      if (fromClick) sendCooldown.trigger();
       const pending = send(sid, current.text, current.images, inline, current);
       props.onSent?.();
       try {
@@ -259,12 +250,32 @@ export const Composer = memo(
       }
     };
 
-    const stopNow = useCallback(() => {
-      if (stopCooling || !interactive || archived) return;
-      triggerStopCooldown();
-      void interrupt(sid);
-      if (hasKeyboard) focusInput();
-    }, [stopCooling, interactive, archived, triggerStopCooldown, sid, hasKeyboard, focusInput]);
+    const stopNow = useCallback(
+      (fromClick = false) => {
+        if (
+          stopCooldown.isCooling() ||
+          (fromClick && sendCooldown.isCooling()) ||
+          !interactive ||
+          archived
+        ) {
+          return;
+        }
+        stopCooldown.trigger();
+        void interrupt(sid);
+        if (hasKeyboard) focusInput();
+      },
+      [
+        stopCooldown.isCooling,
+        sendCooldown.isCooling,
+        stopCooldown.trigger,
+        interactive,
+        archived,
+        sid,
+        hasKeyboard,
+        focusInput,
+      ],
+    );
+    const stopFromClick = useCallback(() => stopNow(true), [stopNow]);
 
     const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
       if (e.defaultPrevented) return;
@@ -281,7 +292,7 @@ export const Composer = memo(
           setModelOpen(false);
           return;
         }
-        if (busy && !archived && interactive && !stopCooling) {
+        if (busy && !archived && interactive && !stopCooldown.cooling) {
           e.preventDefault();
           stopNow();
         }
@@ -313,15 +324,9 @@ export const Composer = memo(
       flushText(sid, e.currentTarget.value, hubId);
       const current = draftOf(sid);
       if (current.text.trim().length > 0 || current.images.length > 0) {
-        if (wantsAltMode) {
-          setModeOverride(steer ? "queue" : "steer");
-          void submit(!steer);
-        } else {
-          void submit(steer);
-        }
-      } else if (wantsAltMode) {
-        setModeOverride(steer ? "queue" : "steer");
-      } else if (!props.start && !archived && interactive && queue.length > 0) {
+        // Enter 始终保持一致行为（支持插话则插话）；副快捷键仅让本条消息进排队，绝不偷偷反转下一次 Enter。
+        void submit(wantsAltMode ? false : steer);
+      } else if (!wantsAltMode && !props.start && !archived && interactive && queue.length > 0) {
         // 输入框为空且已有排队消息时，再按发送键立即发送队首消息（忙态由 Hub 先打断再发）。
         void sendQueuedNow(sid, queue[0]!);
       }
@@ -382,11 +387,9 @@ export const Composer = memo(
     });
     const removeImage = useCallback(
       (index: number) => {
-        flushText(sid, input.current?.value ?? textRef.current, hubId);
-        const cur = draftOf(sid);
-        setDraft(sid, { ...cur, images: cur.images.filter((_, j) => j !== index) });
+        updateDraftImages(sid, (images) => images.filter((_, j) => j !== index));
       },
-      [sid, hubId, flushText],
+      [sid],
     );
 
     const { sendQueuedItem, editQueuedItem, deleteQueuedItem, resumeHeldQueue } =
@@ -572,13 +575,13 @@ export const Composer = memo(
               hasInput={hasInput}
               canSend={canSend}
               sending={sending}
-              stopCooling={stopCooling}
-              sendCooling={sendCooling}
+              stopCooling={stopCooldown.cooling}
+              sendCooling={sendCooldown.cooling}
               canSteer={canSteer}
               steer={steer}
               sendKey={sendKey}
               hasKeyboard={hasKeyboard}
-              onStop={stopNow}
+              onStop={stopFromClick}
               onSend={() => {
                 void submit(steer, true);
                 if (hasKeyboard) focusInput();

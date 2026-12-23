@@ -194,8 +194,21 @@ function routeTarget(
 ): boolean {
   const state = useMesh.getState();
   if (pending && hasUserMovedAway(pending, state)) pending = null;
-  // 同一条点击仍在等待或尚未被对话视图消费时忽略重复触达；不设时间窗阻止用户后续重开。
-  if (sameTarget(pending?.target, target) || sameTarget(state.notificationTarget, target)) {
+  // 同一条点击仍在等待或尚未被对话视图消费时忽略重复触达；若已连上且会话已就绪则直接兜底消费，防止卡死。
+  if (sameTarget(pending?.target, target)) {
+    const epoch = currentEpoch();
+    if (
+      pending &&
+      state.hubId === target.hubId &&
+      state.connection.state === "connected" &&
+      sessionsLoadingEpoch !== epoch &&
+      pending.epoch === epoch
+    ) {
+      return resolvePendingOnCurrentHub(pending, true) !== null;
+    }
+    return false;
+  }
+  if (sameTarget(state.notificationTarget, target)) {
     return false;
   }
   if (!state.hubs.some((h) => h.hubId === target.hubId)) return false;

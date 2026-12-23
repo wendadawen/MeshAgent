@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState, type ChangeEvent, type RefObj
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { toast, useMesh } from "../../state/store";
 import type { ImageAttachment } from "../../state/types";
-import { draftOf, setDraft } from "../../state/ui";
+import { draftOf, updateDraftImages } from "../../state/ui";
 import { readImage, resolveImageMime } from "./ComposerParts";
 
 export const MAX_IMAGES = 20;
@@ -142,36 +142,37 @@ export function addComposerImages(opts: {
     if (added.length === 0 || !isHubEpoch(epoch) || useMesh.getState().hubId !== originHubId) {
       return;
     }
-    const latest = draftOf(sessionId);
-    const seenFingerprints = new Set(latest.images.map(imageFingerprint));
-    let latestBytes = latest.images.reduce((sum, img) => sum + imageByteSize(img), 0);
-    const merged = [...latest.images];
     let latestOverflow = false;
     let duplicateCount = 0;
-    for (const img of added) {
-      const fp = imageFingerprint(img);
-      if (seenFingerprints.has(fp)) {
-        duplicateCount += 1;
-        continue;
+    updateDraftImages(sessionId, (currentImages) => {
+      const seenFingerprints = new Set(currentImages.map(imageFingerprint));
+      let latestBytes = currentImages.reduce((sum, img) => sum + imageByteSize(img), 0);
+      const merged = [...currentImages];
+      latestOverflow = false;
+      duplicateCount = 0;
+      for (const img of added) {
+        const fp = imageFingerprint(img);
+        if (seenFingerprints.has(fp)) {
+          duplicateCount += 1;
+          continue;
+        }
+        if (merged.length >= MAX_IMAGES) break;
+        const size = imageByteSize(img);
+        if (latestBytes + size > MAX_TOTAL_IMAGE_BYTES) {
+          latestOverflow = true;
+          continue;
+        }
+        seenFingerprints.add(fp);
+        latestBytes += size;
+        merged.push(img);
       }
-      if (merged.length >= MAX_IMAGES) break;
-      const size = imageByteSize(img);
-      if (latestBytes + size > MAX_TOTAL_IMAGE_BYTES) {
-        latestOverflow = true;
-        continue;
-      }
-      seenFingerprints.add(fp);
-      latestBytes += size;
-      merged.push(img);
-    }
+      return merged.length !== currentImages.length ? merged : currentImages;
+    });
     if (duplicateCount > 0) {
       toast(`已跳过 ${duplicateCount} 张重复图片`, "alert");
     }
     if (latestOverflow && !totalExceeded) {
       toast("图片总大小不能超过 20 MB", "alert");
-    }
-    if (merged.length !== latest.images.length) {
-      setDraft(sessionId, { ...latest, images: merged });
     }
   });
 }

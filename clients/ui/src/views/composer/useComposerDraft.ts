@@ -176,6 +176,11 @@ export function useComposerDraft(opts: {
     const prevSynced = lastSyncedStoreRef.current?.text ?? "";
     const storeText = storeDraft?.text ?? "";
     const localText = textRef.current;
+    // 仅图片列表变更（草稿文本未变化）时绝不覆盖 DOM 中尚未落盘的防抖输入。
+    if (storeText === prevSynced) {
+      lastSyncedStoreRef.current = storeDraft;
+      return;
+    }
     // 异步发送失败触发 prependHubDraft 时，若本地仍有 200ms 内未落库的输入，保留前置回填并拼接本地尾巴。
     if (dirtyRef.current && prevSynced.trim().length > 0 && storeText.endsWith(`\n${prevSynced}`)) {
       const prefix = storeText.slice(0, storeText.length - prevSynced.length);

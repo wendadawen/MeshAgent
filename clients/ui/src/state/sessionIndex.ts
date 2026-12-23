@@ -199,7 +199,19 @@ export function mergeRestoredSessions(
   for (const incoming of incomingList) {
     incomingIds.add(incoming.id);
     const local = localById.get(incoming.id);
-    mergedList.push(local && local.updated_at > incoming.updated_at ? local : incoming);
+    if (local && local.updated_at > incoming.updated_at) {
+      mergedList.push(local);
+    } else if (
+      local &&
+      local.updated_at === incoming.updated_at &&
+      !local.unread &&
+      incoming.unread
+    ) {
+      // mark_session_read 不改 updated_at；并发 list_sessions 若早于 Hub 落盘已读，同时间戳快照不得把已消掉的未读绿点覆写回来。
+      mergedList.push({ ...incoming, unread: false });
+    } else {
+      mergedList.push(incoming);
+    }
   }
   for (const local of localSessions) {
     if (incomingIds.has(local.id)) continue;

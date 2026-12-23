@@ -8,6 +8,7 @@ import { toast, useMesh, type Dialog } from "./store";
 import type {
   CdpTargetInfo,
   Draft,
+  ImageAttachment,
   NarrowView,
   PanelState,
   PanelTab,
@@ -29,6 +30,24 @@ export function setDraft(sessionId: string, draft: Draft) {
   useMesh.setState((s) => {
     persistHubDraft(s.hubId, sessionId, next.text);
     return { drafts: { ...s.drafts, [sessionId]: next } };
+  });
+}
+
+/** 仅原子更新草稿图片列表（读取最新草稿文本，绝不覆盖异步读图期间继续输入的文字）。 */
+export function updateDraftImages(
+  sessionId: string,
+  update: (images: ImageAttachment[]) => ImageAttachment[],
+) {
+  useMesh.setState((s) => {
+    const cur = s.drafts[sessionId] ?? EMPTY_DRAFT;
+    const nextImages = update(cur.images);
+    if (nextImages === cur.images) return s;
+    return {
+      drafts: {
+        ...s.drafts,
+        [sessionId]: { text: cur.text, images: nextImages },
+      },
+    };
   });
 }
 

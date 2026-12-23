@@ -85,6 +85,7 @@ export const TurnFooter = memo(function TurnFooter(props: {
   const { turn } = props;
   const live = turn.state === "live";
   const [detailOpen, setDetailOpen] = useState(false);
+  const [errOpen, setErrOpen] = useState(false);
   const toggleDetail = useCallback(() => setDetailOpen((v) => !v), []);
   const [retrying, setRetrying] = useState(false);
   const retryingRef = useRef(false);
@@ -94,6 +95,7 @@ export const TurnFooter = memo(function TurnFooter(props: {
     retryTokenRef.current += 1;
     retryingRef.current = false;
     setRetrying(false);
+    setErrOpen(false);
     return () => {
       retryTokenRef.current += 1;
       retryingRef.current = false;
@@ -196,7 +198,7 @@ export const TurnFooter = memo(function TurnFooter(props: {
     const errMsg = disconnected ? errorText(turn.error) : errorLine(turn.error);
     return (
       <div className={styles.footWrap}>
-        <div className={styles.foot}>
+        <div className={`${styles.foot} ${styles.footErr}`}>
           {hasPartialTiming ? (
             <TurnTimingTrigger
               summary={summaryNode}
@@ -213,9 +215,15 @@ export const TurnFooter = memo(function TurnFooter(props: {
             </span>
           )}
           {errMsg ? (
-            <span className={styles.err} title={errMsg}>
+            <button
+              type="button"
+              className={errOpen ? `${styles.err} ${styles.errOpen}` : styles.err}
+              aria-expanded={errOpen}
+              title={errMsg}
+              onClick={() => setErrOpen((v) => !v)}
+            >
               {errMsg}
-            </span>
+            </button>
           ) : null}
           {props.isLast && retry ? (
             <Button

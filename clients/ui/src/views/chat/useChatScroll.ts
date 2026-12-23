@@ -64,6 +64,7 @@ export function useChatScroll(options: ChatScrollOptions) {
   const spacerWriterRef = useRef<ReturnType<typeof createSpacerWriter> | null>(null);
   const spacerWriter = (spacerWriterRef.current ??= createSpacerWriter());
   const entryObserverRef = useRef<ReturnType<typeof createEntryResizeObserver> | null>(null);
+  const jumpTimerRef = useRef<number | null>(null);
   const optsRef = useRef(options);
   optsRef.current = options;
   const ctrl = useRef<ChatScrollState | null>(null);
@@ -108,13 +109,14 @@ export function useChatScroll(options: ChatScrollOptions) {
   s.focusIndex = focusIndex;
   s.vh = win.vh;
   const anchorTail = (!s.opened && !savedInitRef.current) || (s.stick && !s.jumping);
-  // 大页插入时先把旧锚点纳入窗口，避免布局阶段只能按条数猜高度。
-  const prev = s.prevFirstSeq;
-  const prepending = prev !== null && firstSeq !== null && firstSeq < prev;
-  const anchorIndex =
-    prepending && !anchorTail && s.viewAnchor
-      ? entries.findIndex((e) => e.key === s.viewAnchor?.key)
-      : -1;
+  // 切回恢复或大页前插时先把锚点纳入窗口，避免布局阶段找不到锚点跌回估算高度。
+  const prepending = s.prevFirstSeq !== null && firstSeq !== null && firstSeq < s.prevFirstSeq;
+  const anchorKey = !s.opened
+    ? savedInitRef.current?.anchorKey
+    : prepending && !anchorTail
+      ? s.viewAnchor?.key
+      : null;
+  const anchorIndex = anchorKey ? entries.findIndex((e) => e.key === anchorKey) : -1;
   const windowFocus = focusIndex ?? (anchorIndex < 0 ? null : anchorIndex);
   const offsetsTable = useMemo(
     () =>
@@ -438,6 +440,7 @@ export function useChatScroll(options: ChatScrollOptions) {
       observer?.disconnect();
       entryObserver.disconnect();
       entryObserverRef.current = null;
+      if (jumpTimerRef.current !== null) window.clearTimeout(jumpTimerRef.current);
       cancelScrollRafs(s);
     };
   }, []);
@@ -526,12 +529,14 @@ export function useChatScroll(options: ChatScrollOptions) {
   const followOnSend = useCallback(() => {
     const cur = scroll.current;
     if (!s.stick && (!cur || distBottom(cur) > SHOW_JUMP)) return;
-    s.stick = true;
-    s.jumping = false;
-    s.skipPin = false;
-    s.suppressFollow = false;
-    s.touch = "idle";
-    s.viewAnchor = null;
+    Object.assign(s, {
+      stick: true,
+      jumping: false,
+      skipPin: false,
+      suppressFollow: false,
+      touch: "idle",
+      viewAnchor: null,
+    });
     if (s.focusKey) {
       setWin((w) => (w.released === s.focusKey ? w : { ...w, released: s.focusKey }));
     }
@@ -551,14 +556,6 @@ export function useChatScroll(options: ChatScrollOptions) {
       });
     });
   }, []);
-
-  const jumpTimerRef = useRef<number | null>(null);
-  useEffect(
-    () => () => {
-      if (jumpTimerRef.current !== null) window.clearTimeout(jumpTimerRef.current);
-    },
-    [],
-  );
 
   const jump = () => {
     const el = scroll.current;

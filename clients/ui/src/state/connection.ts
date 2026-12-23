@@ -23,6 +23,7 @@ import {
   clearQuotaThrottle,
   hydrateHubOffline,
   invalidateLinkScopes,
+  isSessionsScopeSynced,
   probeQuotasSilent,
   refreshHub,
   syncHubScopes,
@@ -510,6 +511,16 @@ function onConnection(next: HubConnectionState) {
     // 跳过已完成初始同步的大体积切片（如全量会话列表），大幅压低弱网重连流量突刺。
     const skipSynced = prev === "reconnecting" && !seqRolledBack && lastSeq > 0;
     void refreshHub(false, { skipSynced });
+  } else if (isSessionsScopeSynced(rpc.currentHubEpoch())) {
+    const epoch = rpc.currentHubEpoch();
+    const opened = notifyNav.applyNotificationOnSessionsReady(
+      useMesh.getState().hubId,
+      epoch,
+      rpc.isHubEpoch,
+    );
+    if (opened && useMesh.getState().collabDirty[opened]) {
+      void refreshCollabIfDirty(opened, epoch);
+    }
   }
 }
 

@@ -23,7 +23,8 @@ export function bindHubFocusSync(bridge: ClientBridge): () => void {
         : document.hasFocus();
     const active = !forceInactive && !pageHidden && docVisible && winFocused;
     const sessionId = active && s.activeId && isViewingSession(s, s.activeId) ? s.activeId : null;
-    const key = `${s.hubId}\0${sessionId ?? ""}\0${active ? "1" : "0"}`;
+    const connGen = s.connection.connGen ?? "";
+    const key = `${s.hubId}\0${connGen}\0${sessionId ?? ""}\0${active ? "1" : "0"}`;
     if (lastKey === key) return;
     lastKey = key;
     void bridge
@@ -52,9 +53,13 @@ export function bindHubFocusSync(bridge: ClientBridge): () => void {
   };
 
   const offStore = useMesh.subscribe((state, prev) => {
+    const prevConnGen = prev.connection.state === "connected" ? prev.connection.connGen : undefined;
+    const nextConnGen =
+      state.connection.state === "connected" ? state.connection.connGen : undefined;
     if (
       state.hubId !== prev.hubId ||
       state.connection.state !== prev.connection.state ||
+      nextConnGen !== prevConnGen ||
       state.activeId !== prev.activeId ||
       state.mode !== prev.mode ||
       state.narrowView !== prev.narrowView

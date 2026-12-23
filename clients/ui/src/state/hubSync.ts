@@ -167,8 +167,17 @@ function markScopeSynced(scope: ReadScope, epoch: number) {
 }
 
 /** 判断指定代际下是否已完成至少一次线上会话列表同步（用于防止旧离线缓存覆写线上真源）。 */
-function isSessionsScopeSynced(epoch: number): boolean {
+export function isSessionsScopeSynced(epoch: number): boolean {
   return syncedEpoch === epoch && syncedScopes.has("sessions");
+}
+
+function applyPendingNotificationIfReady(epoch: number) {
+  const opened = notifyNav.applyNotificationOnSessionsReady(
+    useMesh.getState().hubId,
+    epoch,
+    isHubEpoch,
+  );
+  if (opened && useMesh.getState().collabDirty[opened]) void refreshCollabIfDirty(opened, epoch);
 }
 
 /** 异步水合本地离线缓存（会话列表壳 + 最近活跃对话快照），绝不用旧缓存覆盖已到达的线上真源。 */
@@ -231,13 +240,7 @@ async function readScope(scope: ReadScope, epoch: number, current: () => boolean
       markScopeSynced("sessions", epoch);
       const st = useMesh.getState();
       scheduleShellCacheWrite(st.hubId, st.sessions, st.activeId);
-      const opened = notifyNav.applyNotificationOnSessionsReady(
-        useMesh.getState().hubId,
-        epoch,
-        isHubEpoch,
-      );
-      if (opened && useMesh.getState().collabDirty[opened])
-        void refreshCollabIfDirty(opened, epoch);
+      applyPendingNotificationIfReady(epoch);
     } finally {
       if (current()) notifyNav.finishSessionsLoading(epoch);
     }
@@ -334,6 +337,14 @@ export async function refreshHub(recovery = false, options?: { skipSynced?: bool
     !recovery && options?.skipSynced && syncedEpoch === epoch
       ? allScopes.filter((scope) => !syncedScopes.has(scope))
       : allScopes;
+  // 重连跳过已同步的 sessions 拉取时，仍需立刻消费重连期间暂存的系统通知定位目标。
+  if (
+    !scopes.includes("sessions") &&
+    isSessionsScopeSynced(epoch) &&
+    useMesh.getState().connection.state === "connected"
+  ) {
+    applyPendingNotificationIfReady(epoch);
+  }
   if (scopes.length === 0) return;
   const results = await Promise.allSettled(
     scopes.map((scope) => requestScope(scope, epoch, recovery ? "recovery" : "initial")),

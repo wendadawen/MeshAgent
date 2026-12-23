@@ -480,4 +480,52 @@ describe("通知点击定位与跨主机导航", () => {
     await waitFor(() => expect(useMesh.getState().hubId).toBe("hub-a"));
     expect(useMesh.getState().notificationTarget).toBeNull();
   });
+
+  it("闪断重连期间点击系统通知，重连跳过 sessions 同步后仍自动落位且允许后续再次点击", async () => {
+    const s1 = testSession("s1", "当前会话", BASE_TS + 2_000);
+    const s2 = testSession("s2", "目标会话", BASE_TS + 1_000, { unread: true });
+    const h = boot([{ entry: makeHub("hub-a", "Hub A"), sessions: [s1, s2] }]);
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("s1"));
+    const listCountBefore = h.invoked.filter(
+      ({ command }) => command.type === "list_sessions",
+    ).length;
+
+    // 模拟已同步完成后的同 Hub 闪断重连（lastSeq > 0 -> skipSynced = true 跳过 list_sessions）。
+    act(() => {
+      h.emit({
+        kind: "state_changed",
+        hubId: "hub-a",
+        connection: { state: "reconnecting", attempt: 1 },
+      });
+    });
+
+    const target: NotifyTarget = {
+      hubId: "hub-a",
+      sessionId: "s2",
+      kind: "done",
+      turnId: "t-reconn",
+    };
+    h.tap(target);
+    expect(useMesh.getState().activeId).toBe("s1");
+
+    act(() => {
+      h.emit({
+        kind: "state_changed",
+        hubId: "hub-a",
+        connection: testConnectedState("hub-a", "Hub A", { latestSeq: 12 }),
+      });
+    });
+
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("s2"));
+    expect(useMesh.getState().notificationTarget?.turnId).toBe("t-reconn");
+    expect(h.invoked.filter(({ command }) => command.type === "list_sessions").length).toBe(
+      listCountBefore,
+    );
+
+    // 消费后再次点击同一通知目标可再次触发，不因残留 pending 被 sameTarget 永久拦截。
+    act(() => useMesh.setState({ notificationTarget: null, activeId: "s1" }));
+    h.tap(target);
+    expect(useMesh.getState().activeId).toBe("s2");
+    expect(useMesh.getState().notificationTarget?.turnId).toBe("t-reconn");
+  });
 });

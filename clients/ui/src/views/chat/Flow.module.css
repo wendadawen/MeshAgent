@@ -40,12 +40,6 @@
   pointer-events: auto;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .moreRetry:hover {
-    background: var(--color-active);
-  }
-}
-
 .loadErr {
   display: flex;
   flex-direction: column;
@@ -119,14 +113,6 @@
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.14s var(--ease);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .user:hover .umeta,
-  .user:focus-within .umeta {
-    opacity: 1;
-    pointer-events: auto;
-  }
 }
 
 .note {
@@ -204,12 +190,6 @@
   }
 }
 
-@media (hover: hover) and (pointer: fine) {
-  button.thinkHead:hover {
-    color: var(--color-text-2);
-  }
-}
-
 .chev {
   transition: transform 0.18s var(--ease);
 }
@@ -280,12 +260,10 @@
 .thinkLiveWrap::before {
   content: "";
   position: absolute;
-  top: 0;
-  right: 0;
-  left: 0;
+  inset: 0 0 auto;
   z-index: 1;
   height: 1.8em;
-  background: linear-gradient(to bottom, var(--color-bg), transparent);
+  background: linear-gradient(var(--color-bg), transparent);
   pointer-events: none;
 }
 
@@ -325,13 +303,7 @@
 }
 
 .stepsBody[data-fade="both"] {
-  mask-image: linear-gradient(
-    to bottom,
-    transparent,
-    black 20px,
-    black calc(100% - 20px),
-    transparent
-  );
+  mask-image: linear-gradient(transparent, black 20px, black calc(100% - 20px), transparent);
 }
 
 .stepItem {
@@ -347,7 +319,6 @@
 
 .foot {
   display: flex;
-  flex-wrap: nowrap;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
@@ -361,26 +332,14 @@
   transition: opacity 0.16s var(--ease);
 }
 
-.footLatest[data-open="true"] {
-  opacity: 1;
-}
-
 .footQuiet {
   opacity: 0;
   transition: opacity 0.16s var(--ease);
 }
 
+.footLatest[data-open="true"],
 .footQuiet[data-open="true"] {
   opacity: 1;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .turn:hover .footQuiet,
-  .turn:focus-within .footQuiet,
-  .turn:hover .footLatest,
-  .turn:focus-within .footLatest {
-    opacity: 1;
-  }
 }
 
 .footLive {
@@ -452,12 +411,26 @@
   line-height: 1.5;
 }
 
+.footErr {
+  flex-wrap: wrap;
+}
+
 .foot > .err {
+  flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
   color: var(--color-err-fg);
+  text-align: left;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.foot > .errOpen {
+  flex: 1 0 100%;
+  order: 3;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .run {
@@ -516,6 +489,14 @@
   .footModel {
     display: none;
   }
+
+  .foot > .err {
+    flex: 1 0 100%;
+    order: 3;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
 }
 
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
@@ -565,6 +546,27 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
+  .moreRetry:hover {
+    background: var(--color-active);
+  }
+
+  .user:hover .umeta,
+  .user:focus-within .umeta {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  button.thinkHead:hover {
+    color: var(--color-text-2);
+  }
+
+  .turn:hover .footQuiet,
+  .turn:focus-within .footQuiet,
+  .turn:hover .footLatest,
+  .turn:focus-within .footLatest {
+    opacity: 1;
+  }
+
   .steps:hover {
     color: var(--color-text);
   }

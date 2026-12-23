@@ -31,19 +31,16 @@ import {
 import {
   applyContextWatermark,
   buildAlertTarget,
-  captureSessionListToken,
-  clearSessionMergeState,
   mergeRestoredSessions,
   recordLocalSessionCreated,
   SessionBatch,
-  upsertFreshSession,
 } from "./sessionIndex";
 export {
   captureSessionListToken,
   clearSessionMergeState,
   recordLocalSessionCreated,
   upsertFreshSession,
-};
+} from "./sessionIndex";
 import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
 import type {
   ActiveNotificationTarget,
@@ -351,12 +348,23 @@ export function resumeVisibleTimeline() {
   if (timelines !== s.timelines) useMesh.setState({ timelines });
 }
 
+/** 未加载完成期间到达的实时 user_message 暂存，待时间线 loaded 后补消乐观发送气泡。 */
+const deferredPendingConsumes = new Map<string, Array<{ text: string; imageCount: number }>>();
+
 useMesh.subscribe((s, prev) => {
   if (s.hubId !== prev.hubId) {
     forgetTimelines();
     clearQueueHeld();
     clearAllPendingSends();
-  } else if (s.timelines !== prev.timelines) forgetTimelines(s.timelines);
+    deferredPendingConsumes.clear();
+  } else if (s.timelines !== prev.timelines) {
+    forgetTimelines(s.timelines);
+    for (const [sid, list] of deferredPendingConsumes) {
+      if (!s.timelines[sid]?.loaded || prev.timelines[sid]?.loaded) continue;
+      deferredPendingConsumes.delete(sid);
+      for (const item of list) consumePendingSend(sid, item.text, item.imageCount);
+    }
+  }
   if (
     s.activeId !== prev.activeId ||
     s.narrowView !== prev.narrowView ||
@@ -477,7 +485,13 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         else bySession.set(sid, [env]);
       }
       if (ev.type === "user_message") {
-        consumedPending.push({ sid, text: ev.text, imageCount: ev.images.length });
+        if (tl?.loaded) consumedPending.push({ sid, text: ev.text, imageCount: ev.images.length });
+        else {
+          const item = { text: ev.text, imageCount: ev.images.length };
+          const list = deferredPendingConsumes.get(sid);
+          if (list) list.push(item);
+          else deferredPendingConsumes.set(sid, [item]);
+        }
       } else if (ev.type === "queue_updated") {
         if (isFreshQueueSeq(sid, env.seq)) {
           recordQueueSeq(sid, env.seq);
@@ -519,9 +533,7 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         pendingVersion += 1;
       } else if (ev.type === "request_escalated") {
         pendingVersion += 1;
-        pushAlert(sid, "question", null, {
-          requestId: ev.request_id,
-        });
+        pushAlert(sid, "question", null, { requestId: ev.request_id });
       }
     }
     let invalidatedAny = false;

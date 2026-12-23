@@ -146,14 +146,30 @@ export function QuestionStepper(props: {
       if (only) onSubmit(only);
       return;
     }
-    const lines = items.map((it, idx) => `${idx + 1}. ${buildItemAnswer(it, draft) || "未选"}`);
-    onSubmit(lines.join("\n"));
+    const lines = items
+      .map((it, idx) => {
+        const ans = buildItemAnswer(it, draft);
+        return ans ? `${idx + 1}. ${ans}` : null;
+      })
+      .filter((line): line is string => line !== null);
+    if (lines.length > 0) onSubmit(lines.join("\n"));
   }, [hasAnyAnswer, submitting, clearAdvanceTimer, total, items, draft, onSubmit]);
 
   useEffect(() => {
     if (!enableHotkeys || !item || submitting) return;
+    const inIgnoredZone = (node: EventTarget | null) => {
+      const el = node instanceof Element ? node : node instanceof Node ? node.parentElement : null;
+      return Boolean(el?.closest("[data-workspace-panel], [inert]"));
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || isNativeImeEvent(e) || hasBlockingOverlay(rootRef.current)) return;
+      if (
+        rootRef.current?.closest("[inert]") ||
+        inIgnoredZone(e.target) ||
+        inIgnoredZone(document.activeElement)
+      ) {
+        return;
+      }
       const num = parseDigitHotkey(e);
       if (num === null) return;
       const option = item.options[num - 1];

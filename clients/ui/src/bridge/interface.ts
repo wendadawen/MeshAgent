@@ -46,6 +46,8 @@ export type HubConnectionState =
       latestSeq: number;
       latencyMs: number | null;
       via: ConnectionVia;
+      /** 当前底层传输连接代际号：无感切链/替换建连后递增，驱动客户端重报聚焦与重附网页推流。 */
+      connGen?: number;
     }
   | { state: "reconnecting"; attempt: number };
 

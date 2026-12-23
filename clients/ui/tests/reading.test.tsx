@@ -2,6 +2,8 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
 import * as connection from "../src/state/connection";
+import { mergeRestoredSessions } from "../src/state/sessionIndex";
+import { markSessionRead } from "../src/state/sessionRead";
 import { useMesh } from "../src/state/store";
 import { foldEvents } from "../src/state/timeline";
 import type { Event as MeshEvent } from "../src/protocol";
@@ -482,4 +484,60 @@ it("贴底发消息导致容器增高与钳制回退时保持贴底跟随；上�
   act(() => FakeResizeObserver.flush());
   expect(box.scrollTop).toBe(260);
   expect(screen.getByRole("button", { name: "查看新消息" })).toBeTruthy();
+});
+
+it("切回前台时当前会话未读，点顶栏返回按钮立即消读不残留绿点", () => {
+  render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
+  fireEvent(document, new Event("visibilitychange"));
+  expect(useMesh.getState().sessions[0]?.unread).toBe(true);
+
+  fireEvent.click(screen.getByTitle("返回"));
+  expect(useMesh.getState().narrowView).toBe("list");
+  expect(useMesh.getState().sessions[0]?.unread).toBe(false);
+  expect(
+    vi.mocked(connection.invoke).mock.calls.filter(([cmd]) => cmd.type === "mark_session_read"),
+  ).toEqual([[{ type: "mark_session_read", session_id: "s1" }]]);
+});
+
+it("静默重连宽限期内标记已读不静默丢弃，乐观消读并在重连恢复后补发远端同步", async () => {
+  const invokeFn = vi.fn().mockResolvedValue({ type: "ok" as const });
+  useMesh.setState({
+    connection: { state: "reconnecting", attempt: 1 },
+    reconnectGrace: { via: "lan", meta: "局域网 · 5ms" },
+  });
+
+  const pending = markSessionRead("s1", { invokeFn });
+  expect(useMesh.getState().sessions[0]?.unread).toBe(false);
+  expect(invokeFn).not.toHaveBeenCalled();
+
+  act(() => {
+    useMesh.setState({
+      connection: testConnectedState("hub", "test", { latestSeq: 8, latencyMs: 2 }),
+      reconnectGrace: null,
+    });
+  });
+  await pending;
+  expect(invokeFn).toHaveBeenCalledExactlyOnceWith({
+    type: "mark_session_read",
+    session_id: "s1",
+  });
+  expect(useMesh.getState().sessions[0]?.unread).toBe(false);
+});
+
+it("mergeRestoredSessions 在同 updated_at 下保护本地已读不回弹，新消息更新时间戳时正常标未读", () => {
+  const localRead = makeSession({
+    id: "s1",
+    title: "已读会话",
+    provider: "agy",
+    model: "gemini-2.5-pro",
+    updated_at: 2000,
+    unread: false,
+  });
+  const staleUnread = { ...localRead, unread: true };
+  const mergedSameTs = mergeRestoredSessions([localRead], [staleUnread]);
+  expect(mergedSameTs.sessions[0]?.unread).toBe(false);
+
+  const newerUnread = { ...localRead, updated_at: 3000, unread: true };
+  const mergedNewer = mergeRestoredSessions([localRead], [newerUnread]);
+  expect(mergedNewer.sessions[0]?.unread).toBe(true);
 });
